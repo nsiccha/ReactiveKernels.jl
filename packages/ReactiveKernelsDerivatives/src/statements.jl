@@ -67,16 +67,13 @@ mutable struct Builder
     const sizes::Vector{Tuple{Symbol,Symbol}}
     const steps::Vector{Any}
     forward::Bool
-    # Work that the cells of a plate share, with an array that has an entry for each cell.
-    const shared::Dict{Symbol,Symbol}
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true,
-    Dict{Symbol,Symbol}())
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.shared)
+        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -120,12 +117,7 @@ function size_name(b::Builder, a::Symbol)
     a
 end
 
-function found(b::Builder, f, args::Vector{Any}, dotted::Bool)
-    name = written_already(b.calls, b.steps, f, args, dotted)
-    # What the cells of a plate share hands nothing back when the plate has no cell.
-    # The author's other uses of that value do, so they need a step of their own.
-    b.forward && name !== nothing && haskey(b.shared, name) ? nothing : name
-end
+found(b::Builder, f, args::Vector{Any}, dotted::Bool) = written_already(b.calls, b.steps, f, args, dotted)
 
 show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted ? "." : "", "`")
 

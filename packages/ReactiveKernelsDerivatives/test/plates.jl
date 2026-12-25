@@ -61,6 +61,16 @@ end
     end
     lp::Float64 = sum(out)
 end
+# An array the gradient flows through, read at the loop's index beside others.
+@kernel looped_schools(q::V, y::V, sigma::V) = begin
+    mu = q[1]
+    tau = exp(q[2])
+    z = q[3:end]
+    @plate for i in eachindex(y)
+        cells[i] = -((y[i] - (mu + tau * z[i])) / sigma[i])^2 / 2
+    end
+    lp::Float64 = sum(cells) - sum(abs2, q) / 2
+end
 # The cells are read as an array and not only summed.
 @kernel cells_as_array(q::V, w::V) = begin
     cells = plate(q, w) do a, b
@@ -125,6 +135,36 @@ end
     end
     lp::Float64 = sum(cells) + exp(q[1]) + log(q[2])
 end
+# Shared work in the arm of a branch that is the same for every cell.
+@kernel shared_in_an_arm(q::V, y::V, plain::Bool) = begin
+    cells = plate(y) do yi
+        plain ? yi * log(q[1]) : yi * q[2]
+    end
+    lp::Float64 = sum(cells)
+end
+# An array that all cells share, made inside them and read by an index of the cell.
+@kernel shared_array(q::V, group, y::V) = begin
+    cells = plate(group, y) do g, yi
+        effect = q[2:end] .* 2
+        yi * effect[g] + q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+# One entry of another array, which is there only if there is a cell.
+@kernel first_of_another(q::V, y::V, x::V) = begin
+    @plate for i in eachindex(y)
+        cells[i] = (y[i] - x[1]) * q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+# A number outside the cells that is infinite for `q[2] == 0`.
+@kernel infinite_outside(q::V, y::V) = begin
+    w = 1 / q[2]
+    cells = plate(y) do yi
+        (yi - q[1]) * w
+    end
+    lp::Float64 = sum(cells)
+end
 # One array of a single entry next to one of five.
 @kernel one_beside_many(q::V, y::V, x::V) = begin
     cells = plate(y, x) do yi, xi
@@ -153,6 +193,17 @@ end
     end
     cells = plate(scaled) do si
         si * q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+# The same with a branch of each cell that may not run for every cell: the plate
+# is called as it is. Julia infers its result as a `Vector` and no more.
+@kernel lazy_data_plate(q::V, y::V) = begin
+    logs = plate(y) do yi
+        yi > 0 ? log(yi) : 0.0
+    end
+    cells = plate(logs) do li
+        li * q[1]
     end
     lp::Float64 = sum(cells)
 end
@@ -210,9 +261,9 @@ end
 
 const NODE = ReactiveKernelsJS.default_node() !== nothing
 # JavaScript has no `Float32` inputs.
-function check(kernel, q, data...; name, tolerance = 1e-10, js = NODE, steps = 1e-5)
+function check(kernel, q, data...; name, tolerance = 1e-10, js = NODE, steps = 1e-5, kw...)
     T = eltype(q)
-    g = gradient(kernel)
+    g = gradient(kernel; kw...)
     value, slopes = prepare(g)(q, data...)
     reference, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
     same(a, b) = isapprox(a, b; rtol = tolerance, atol = tolerance)
@@ -242,6 +293,12 @@ end
     check(Plates.schools, toy(9, 0.4), y, 1 .+ abs.(toy(7, 0.2)); name = "schools")
     check(Plates.robust, [0.3, -0.2], y; name = "robust")
     check(Plates.looped, toy(3, 0.4), group, y; name = "`@plate for`, repeated indices")
+    check(Plates.looped_schools, toy(9, 0.4), y, 1 .+ abs.(toy(7, 0.2)); name = "`@plate for`, an array with a gradient")
+    # The index of a group can be any whole number.
+    for K in (Int64, Int32, UInt8)
+        check(Plates.shared_array, toy(4, 0.4), K.(group), y; name = "a shared array read by $K",
+            types = (; group = Vector{K}))
+    end
     check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
     check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
@@ -249,11 +306,15 @@ end
     check(Plates.zipped_and_whole, toy(4, 0.4); name = "zipped and captured")
     check(Plates.shared_branch, [0.3, -0.2], y, true; name = "a shared branch, first side")
     check(Plates.shared_branch, [0.3, -0.2], y, false; name = "a shared branch, second side")
+    check(Plates.shared_in_an_arm, [0.3, -0.2], y, true; name = "shared work in an arm, first side")
+    check(Plates.shared_in_an_arm, [0.3, -0.2], y, false; name = "shared work in an arm, second side")
+    check(Plates.first_of_another, [0.3], y, [0.4]; name = "the first entry of another array")
     check(Plates.within, [0.3, -0.2], y; name = "a condition without a gradient")
     check(Plates.may_throw, [0.3, -0.2], y; name = "shared work that may throw")
     check(Plates.inside_and_outside, [0.3, 0.7], y; name = "the same work inside and outside")
     check(Plates.weighted, [0.3, -0.2], y, toy(7, 0.1); name = "weighted cells")
     check(Plates.data_plate, [0.3, -0.2], y; name = "a plate of data alone")
+    check(Plates.lazy_data_plate, [0.3], y; name = "a plate of data with a branch in each cell")
     # One cell.
     check(Plates.normal, [0.3, -0.2], [0.4]; name = "normal, one cell")
     check(Plates.logistic, toy(2, 0.4), [1], [0.3], [1.0]; name = "logistic, one cell")
@@ -292,6 +353,18 @@ end
     for q in ([0.0, 0.0], [-1.0, 0.0], [Inf, 1.0])
         @test call(Plates.may_throw, q, Float64[]) == (q[2], [0.0, 1.0])
     end
+    # Nor does it in the arm of a branch, as an array, or read from another array.
+    for q in ([0.0, 0.0], [-1.0, 0.0], [Inf, 1.0]), plain in (true, false)
+        @test call(Plates.shared_in_an_arm, q, Float64[], plain) == (0.0, [0.0, 0.0])
+    end
+    @test call(Plates.shared_branch, [Inf, NaN], Float64[], true) == (0.0, [0.0, 0.0])
+    @test call(Plates.shared_array, [Inf, 1.0], Int[], Float64[]; types = (; group = Vector{Int})) == (0.0, [0.0, 0.0])
+    @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])
+    @test_throws BoundsError call(Plates.first_of_another, [0.3], [1.0], Float64[])
+    @test call(Plates.looped, [0.3], Int[], Float64[]) == (0.0, [0.0])
+    @test call(Plates.looped_schools, [0.3, -0.2], Float64[], Float64[]) == (-(0.3^2 + 0.2^2) / 2, [-0.3, 0.2])
+    # The way back multiplies `-Inf` by the number of cells, 0 (`hand_entries!`).
+    @test_broken call(Plates.infinite_outside, [0.3, 0.0], Float64[]) == (0.0, [0.0, 0.0])
     # What the kernel computes outside the cells as well still counts there.
     value, slopes = call(Plates.inside_and_outside, [0.3, 0.7], Float64[])
     @test value ≈ exp(0.3) + log(0.7) && slopes ≈ [exp(0.3), 1 / 0.7]
@@ -316,4 +389,12 @@ end
     @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
     @test_throws "`cells`" gradient(Plates.lazy)
     @test_throws GradientError gradient(Plates.lazy)
+end
+
+# All work that the cells share stands in one branch, there and on the way back:
+# a branch between the elementwise steps would split their loop.
+@testset "one branch for what the cells share" begin
+    source = join((string(r.source) for r in plan(gradient(Plates.shared_inside)).recipes), "\n")
+    @test count("isempty", source) == 1
+    @test count(r"\bif\b", source) == 2
 end

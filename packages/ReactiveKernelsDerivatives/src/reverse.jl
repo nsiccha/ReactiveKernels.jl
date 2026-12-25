@@ -214,9 +214,7 @@ end
 "Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
     for s in Iterators.reverse(steps)
-        if any(n -> haskey(w.b.shared, n), results_of(s))
-            hand_back_shared!(w, s)
-        elseif s isa Choice
+        if s isa Choice
             any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             c = total!(w, s.name)

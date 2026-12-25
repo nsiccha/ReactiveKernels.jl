@@ -12,31 +12,61 @@ is_active(b::Builder, a::Each) = a.name in b.active
 whole(a::Each) = a.name
 whole(a) = a
 
+"""
+A plate that no gradient flows through stays the plate it is: the gradient calls it
+as a kernel of its own. `false` where `r` is something else.
+"""
+function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
+    recipe_kind(r) === :plate && length(r.outputs) == 1 || return false
+    inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
+    any(a -> is_active(b, a), inputs) && return false
+    T = result_type(r, Type[atom_type(b, a) for a in inputs])
+    kernel = isconcretetype(T) ? kernel_of_recipe(spec, r) : nothing
+    kernel === nothing && return false
+    name = values[canon_id(p.graph, only(r.outputs).id)] = fresh!(b, only_name(r))
+    b.types[name] = T
+    over = Symbol[a for (k, a) in enumerate(inputs) if !(k in plate_parts(r).shared) && is_array(atom_type(b, a))]
+    length(over) == 1 && (b.parent[name] = size_name(b, only(over)))
+    push!(b.steps, Written(name, Expr(:call, bound!(b, string("plate_of_", name), kernel), inputs...), false))
+    true
+end
+
 "The steps of a plate. Its result is an array with an entry for each cell."
 function plate!(b::Builder, r::Recipe, inputs)
-    (; cell, shared) = plate_parts(r)
+    (; cell, shared, checks) = plate_parts(r)
     length(cell.want) == 1 || refuse("a plate whose cell has several results")
+    isempty(checks) || refuse("a plate that compares the axes of its arrays")
     any(a -> a isa Each, inputs) && refuse("a plate inside the cell of a plate")
-    values, first_array = Dict{Any,Any}(), nothing
+    id(v) = canon_id(cell.graph, v.id)
+    values, like = Dict{Any,Any}(), nothing
     for (k, (v, a)) in enumerate(zip(cell.have, inputs))
         T = atom_type(b, a)
         if !(k in shared) && !is_number(T)
             is_array(T) && is_number(eltype(T)) && isconcretetype(eltype(T)) && a isa Symbol ||
                 refuse("a plate over a ", T)
-            first_array === nothing ? (first_array = a) : same_cells!(b, first_array, a)
+            like === nothing ? (like = a) : same_cells!(b, like, a)
             a = Each(a)
         end
-        values[canon_id(cell.graph, v.id)] = a
+        values[id(v)] = a
     end
-    for q in cell.recipes
-        before = length(b.steps)
-        for_each_cell = any(v -> values[canon_id(cell.graph, v.id)] isa Each, q.inputs)
-        recipe!(b, cell, values, q)
-        first_array === nothing || for_each_cell || only_with_cells!(b, cell, values, q, before, first_array)
+    if like === nothing
+        # Without an array there is one cell, and its value is a number.
+        foreach(q -> recipe!(b, cell, values, q), cell.recipes)
+        return values[id(only(cell.want))]
     end
-    result = values[canon_id(cell.graph, only(cell.want).id)]
-    # Without an array there is one cell, and its value is a number.
-    first_array === nothing ? result : in_all_cells!(b, result, size_name(b, first_array))
+    atoms = Any[values[id(v)] for v in cell.have]
+    once, each = split_cell(cell, Type[atom_type(b, a) for a in atoms], Bool[!(a isa Each) for a in atoms])
+    waiting, waited_for = Recipe[], Set{Any}()
+    for q in once
+        any(v -> id(v) in waited_for, q.inputs) || !without_a_cell!(b, cell, values, q, like) || continue
+        push!(waiting, q)
+        foreach(v -> push!(waited_for, id(v)), q.outputs)
+    end
+    if_there_is_a_cell!(b, cell, values, waiting, like)
+    for q in each
+        without_a_cell!(b, cell, values, q, like) || if_there_is_a_cell!(b, cell, values, [q], like)
+    end
+    in_all_cells!(b, values[id(only(cell.want))], size_name(b, like))
 end
 
 # Every array of a plate has an entry for each cell, also one that meets no other
@@ -49,6 +79,75 @@ function same_cells!(b::Builder, a::Symbol, other::Symbol)
     b.parent[y] = x
     nothing
 end
+
+# --- a plate without cells ---------------------------------------------------------------
+
+# Without a cell Julia runs nothing of the cell's code, also not what all cells
+# share. Elementwise steps do nothing then either. What the cells share stands
+# before them, so what may throw there, or hand back `0 * Inf`, stands in a branch.
+
+"Lower `q` here, or leave nothing of it and return `false`: it may run only where there is a cell."
+function without_a_cell!(b::Builder, cell, values, q::Recipe, like::Symbol)
+    before = mark(b)
+    recipe!(b, cell, values, q)
+    any(s -> needs_a_cell(b, s, like), @view b.steps[before.steps+1:end]) || return true
+    take_back!(b, before)
+    false
+end
+needs_a_cell(b::Builder, s::Choice, like) =
+    any(block -> any(step -> needs_a_cell(b, step, like), block.steps), (s.yes, s.no))
+# An array with an entry for each cell has none without a cell.
+needs_a_cell(b::Builder, s, like) = size_name(b, s.name) !== size_name(b, like) &&
+    (is_active(b, s.name) || is_array(b.types[s.name]) || !cannot_fail(b, s))
+
+"Whether a call, or one entry of a dotted one, is proven to do nothing but give its value."
+cannot_fail(b::Builder, s) = false
+cannot_fail(b::Builder, s::Statement) = pure_nothrow(s.f,
+    Type[s.dotted && is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in s.args)])
+
+"Lower `recipes` into one branch that runs only where there is a cell."
+function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
+    some, none = nested(b), nested(b)
+    foreach(q -> recipe!(some, cell, values, q), recipes)
+    remember_sizes!(b, some)
+    made = Set{Symbol}(n for s in some.steps for n in results_of(s))
+    names, given, instead = Symbol[], Any[], Any[]
+    for q in recipes, v in q.outputs
+        id = canon_id(cell.graph, v.id)
+        a = whole(values[id])
+        a isa Symbol && a in made || continue
+        k = findfirst(==(a), given)
+        if k === nothing
+            T = b.types[a]
+            name = fresh!(b, a)
+            b.types[name] = T
+            is_active(b, a) && push!(b.active, name)
+            values[id] isa Each && (b.parent[name] = size_name(b, like))
+            push!(instead, without_entries!(none, T, like))
+            push!(names, name)
+            push!(given, a)
+            k = length(names)
+        end
+        values[id] = values[id] isa Each ? Each(names[k]) : names[k]
+    end
+    isempty(names) && return
+    results = Any[is_active(b, a) ? sized!(some, a, some.sizes) : a for a in given]
+    condition = write!(b, isempty, like)
+    push!(b.steps, Choice(names, condition, Block(none.steps, instead), Block(some.steps, results, some.sizes)))
+    nothing
+end
+
+# What stands for a value of type `T` where `like` is empty. Nobody reads it.
+function without_entries!(b::Builder, T::Type, like::Symbol)
+    is_number(T) && zero(T) isa T && return zero(T)
+    if is_array(T) && is_number(eltype(T))
+        name = in_all_cells!(b, zero(eltype(T)), like)
+        b.types[name] === T && return name
+    end
+    refuse("a ", T, " that the cells of a plate share")
+end
+
+# --- calls in a cell ----------------------------------------------------------------------
 
 # `value` for the cell that has `entry`: what is the same in every cell, as an
 # array with an entry for each.
@@ -108,69 +207,7 @@ function whole_in_cells!(b::Builder, r::Recipe, inputs)
     Any[one_per_cell!(b, name, inputs)]
 end
 
-# --- a plate without cells ---------------------------------------------------------------
-
-# Without a cell Julia runs nothing of the cell's code, also not what all cells
-# share. Here such work stands before the cells. What it hands back is then
-# nothing, whatever its derivative is (`0 * Inf` is `NaN`), and what may throw
-# runs only where there is a cell.
-function only_with_cells!(b::Builder, cell, values, r::Recipe, before::Int, like::Symbol)
-    steps = b.steps[before+1:end]
-    for s in steps, name in results_of(s)
-        b.shared[name] = like
-    end
-    first_one = findfirst(s -> !never_throws(b, s, like), steps)
-    first_one !== nothing && length(r.outputs) == 1 || return
-    guarded = steps[first_one:end]
-    id = canon_id(cell.graph, only(r.outputs).id)
-    result = values[id]
-    any(s -> result in results_of(s), guarded) || return
-    is_number(b.types[result]) ||
-        refuse("`", only_name(r), "`, a ", b.types[result], " that all cells of a plate share and that may throw")
-    resize!(b.steps, before + first_one - 1)
-    forget!(b.calls)
-    foreach(s -> foreach(name -> delete!(b.shared, name), results_of(s)), guarded)
-    none = write!(b, isempty, like)
-    name = values[id] = fresh!(b, result)
-    b.types[name] = b.types[result]
-    result in b.active && push!(b.active, name)
-    push!(b.steps, Choice([name], none, Block(Any[], Any[zero(b.types[result])]), Block(guarded, Any[result])))
-    nothing
-end
-never_throws(b::Builder, s, like) = false
-function never_throws(b::Builder, s::Statement, like)
-    s.f in SAFE_IN_ALL_CELLS || s.f === exp && return true
-    s.f === getindex && return s.args[1] isa Symbol && size_name(b, s.args[1]) !== size_name(b, like)
-    # A negative number has whole powers.
-    s.f === (^) && atom_type(b, s.args[1]) <: AbstractFloat && atom_type(b, s.args[2]) <: Integer
-end
-
-"Hand back what a step shared by the cells of a plate gets, if there is a cell."
-function hand_back_shared!(w::Sweep, s)
-    b = w.b
-    like = b.shared[first(results_of(s))]
-    inner = Sweep(b)
-    for name in results_of(s), (from, to) in ((w.whole, inner.whole), (w.entries, inner.entries))
-        haskey(from, name) && (to[name] = from[name])
-    end
-    isempty(inner.whole) && isempty(inner.entries) && return
-    s isa Choice ? hand_back!(inner, s) : hand_back!(inner, s, total!(inner, s.name))
-    keep(x, c) = get(b.shared, x, nothing) === like ? c : if_cells!(b, eltype(b.types[x]), like, c)
-    outside(d) = sort!([x for x in keys(d) if !(x in results_of(s))])
-    foreach(x -> foreach(c -> give!(w, x, keep(x, c)), inner.whole[x]), outside(inner.whole))
-    foreach(x -> foreach(((c, index),) -> give_entry!(w, x, keep(x, c), index), inner.entries[x]), outside(inner.entries))
-end
-if_cells!(b::Builder, T::Type, like, c::Number) = iszero(c) ? c : write!(b, if_cells, like, T(c))
-if_cells!(b::Builder, T::Type, like, c) =
-    is_number(atom_type(b, c)) ? write!(b, if_cells, like, c) : over_entries!(b, ifelse, write!(b, isempty, like), zero(T), c)
-@inline if_cells(like, c) = isempty(like) ? zero(c) : c
-
 # --- branches in a cell --------------------------------------------------------------
-
-# What can be computed for every cell, whichever side it takes: numbers in, a
-# number out, and no error.
-const SAFE_IN_ALL_CELLS = Set{Any}(Any[+, -, *, /, abs, <, <=, >, >=, ==, !=, !, &, |, min, max, ifelse,
-    isnan, isinf, isfinite, iszero, isone, in_each])
 
 "A branch that each cell decides for itself."
 function choice_in_cells!(b::Builder, s::Scope, condition::Each, yes, no; value::Bool)
@@ -187,8 +224,7 @@ function choice_in_cells!(b::Builder, s::Scope, condition::Each, yes, no; value:
     # Both sides run for every cell. For a value that carries no gradient that is
     # the same; else what the side not taken does to the gradient would count.
     any(a -> is_active(b, a), results) && refuse(here)
-    all(s -> s isa Statement && s.f in SAFE_IN_ALL_CELLS, @view b.steps[before+1:end]) ||
-        refuse(here, ", with a side that may throw")
+    all(step -> cannot_fail(b, step), @view b.steps[before+1:end]) || refuse(here, ", with a side that may throw")
     foreach(n -> s.names[n] = Unreadable(string("is set in ", here)), assigned)
     call_in_cells!(b, ifelse, GlobalRef(Base, :ifelse), Any[condition, results...])
 end
