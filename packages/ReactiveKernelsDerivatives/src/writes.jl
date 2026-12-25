@@ -166,7 +166,7 @@ function why_it_writes(sig)
     # What an object of the author's keeps for itself is not what the call is given.
     given = Bool[!of_the_author(types[1]) && can_be_written(types[1]); map(can_be_written, types[2:end])]
     any(given) || return nothing
-    asked = Asked(Dict{Any,NTuple{3,Bool}}(), "")
+    asked = WriteAnswers(Dict{Any,NTuple{3,Bool}}(), "")
     writes = try
         first(call_writes(signature_function(sig), types, given, Any, asked))
     catch e
@@ -176,7 +176,7 @@ function why_it_writes(sig)
     !writes ? nothing : isempty(asked.why) ? " writes into an array it is given" : asked.why
 end
 # The answers so far, and what is not known about a call, where that is why one is a yes.
-mutable struct Asked
+mutable struct WriteAnswers
     known::Dict{Any,NTuple{3,Bool}}
     why::String
 end
