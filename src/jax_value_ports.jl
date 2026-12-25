@@ -7,6 +7,8 @@ function _jax_port_pack(ctx, v::_PyVal)
                  for k in 1:fieldcount(T)]
         return _jax_tuple_code([_PyVal(first(p), Any) for p in parts]), Tuple(last.(parts))
     end
+    _jax_row_count(v) in ("", v.extent) || _jax_error("a branch gives a `", v.T, "` whose number of rows depends on ",
+                                             "values, which has no JAX translation yet", _jax_where(ctx))
     isempty(v.extent) && return v.code, nothing
     axes = _jax_padded_axes(v)
     axes == 0 && _jax_error("a value port with an unrepresented padded array layout",
@@ -62,22 +64,48 @@ end
 # with that length, as a port: its array beside its length. A local whose
 # length stays keeps the one it had, a name from outside, and crosses alone.
 
+# How many rows a vector of records has, where the others are padding. Its layout holds
+# that, its `extent` only the lengths of its fields. And whether `v` is or holds such a one.
+_jax_row_count(v::_PyVal) = v.origin isa _JaxRecordLayout && _jax_is_array(v.T) ? v.origin.axis_extent : ""
+_jax_counts_rows(v::_PyVal) = v.origin isa _JaxRecordLayout &&
+    (_jax_is_array(v.T) ? !isempty(v.origin.axis_extent) : _any_of(_jax_counts_rows, v.origin.fields))
+# `v` as it crosses a branch, where the local that holds it keeps the count.
+_jax_without_row_count(v::_PyVal) = !_jax_counts_rows(v) ? v : _jax_with_origin(v,
+    _jax_is_array(v.T) ? _JaxRecordLayout(v.origin.fields, "", 0) :
+    _JaxRecordLayout(map(_jax_without_row_count, v.origin.fields), v.origin.axis_extent, v.origin.padded_axes))
+# Whether `v` is or holds a vector of records that is read by its layout.
+_jax_layout_rows_in(v::_PyVal) = v.origin isa _JaxRecordLayout &&
+    (_jax_is_array(v.T) ? !isempty(v.origin.axis_extent) || _jax_nested_records(v.T) :
+     _any_of(_jax_layout_rows_in, v.origin.fields))
+# A vector of nested records from another scope, all of whose rows count.
+_jax_read_by_layout(v::_PyVal) = v.origin === nothing && _jax_nested_records(v.T) ?
+    _jax_with_origin(v, _jax_element_layout(eltype(v.T))) : v
+# What stays known of the local `v` where an arm or a step may give it another value of the
+# same lengths: how its rows are stored and how many there are, and nothing of the values.
+function _jax_handed_origin(v::_PyVal)
+    _jax_layout_rows_in(v) || return _jax_carried_origin(v)
+    fields = [_PyVal("", f.T, false, "", "", f.padded, _jax_handed_origin(f), f.field_extents) for f in v.origin.fields]
+    _JaxRecordLayout(fields, v.origin.axis_extent, v.origin.padded_axes)
+end
+
 # Whether a local has the same lengths in `a` and in `b`, by their code.
 function _jax_same_lengths(a::_PyVal, b::_PyVal)
-    isempty(a.extent) && isempty(b.extent) && return true
+    isempty(a.extent) && isempty(b.extent) && !_jax_counts_rows(a) && !_jax_counts_rows(b) && return true
     if _jax_is_tuple(a.T) && _jax_is_tuple(b.T) && fieldcount(a.T) == fieldcount(b.T)
         return _all_of(1:fieldcount(a.T)) do k
             _jax_has_lengths(fieldtype(a.T, k)) || return true
             _jax_same_lengths(_jax_record_field(a, k), _jax_record_field(b, k))
         end
     end
-    a.extent == b.extent && (isempty(a.extent) || _jax_padded_axes(a) == _jax_padded_axes(b))
+    _jax_row_count(a) == _jax_row_count(b) && a.extent == b.extent &&
+        (isempty(a.extent) || _jax_padded_axes(a) == _jax_padded_axes(b))
 end
 _jax_has_lengths(@nospecialize(T)) = _jax_is_array(T) || _jax_is_tuple(T)
 
-# The layout of the port that carries the lengths of `v`, a value of the local `n`.
+# The layout of the port that carries the lengths of `v`, a value of the local `n`, or
+# of the branch itself where `n` is nothing.
 function _jax_length_layout(ctx, n, v::_PyVal)
-    isempty(v.extent) && return nothing
+    isempty(v.extent) && !_jax_counts_rows(v) && return nothing
     if _jax_is_tuple(v.T)
         fields = Any[_jax_has_lengths(fieldtype(v.T, k)) ? _jax_length_layout(ctx, n, _jax_record_field(v, k)) : nothing
                      for k in 1:fieldcount(v.T)]
@@ -87,7 +115,7 @@ function _jax_length_layout(ctx, n, v::_PyVal)
     rows = _jax_ragged(v.T) && v.T <: Vector && eltype(v.T) <: Vector{<:Number} && !_jax_slots(v)
     rows && return _jax_group_rows(v) ? :group : :rows
     axes = _jax_slots(v) || _jax_ragged(v.T) || _jax_tuple_valued(v.T) ? 0 : _jax_padded_axes(v)
-    axes == 0 && _jax_error("`", n, "`, a `", v.T, "`, gets other lengths in a branch or a loop, ",
+    axes == 0 && _jax_error(n === nothing ? "the value" : "`$n`", ", a `", v.T, "`, gets other lengths in a branch or a loop, ",
                             "which has no JAX translation yet", _jax_where(ctx))
     axes
 end
@@ -122,7 +150,7 @@ function _jax_length_unport(ctx, code, T, layout)
         v = _jax_record_value(fields, T)
         return _PyVal(v.code, T, false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
     end
-    layout isa Symbol || return _jax_port_unpack(ctx, code, T, layout)
+    layout isa Symbol || return _jax_read_by_layout(_jax_port_unpack(ctx, code, T, layout))
     array, lengths = _jax_length_pair(code)
     layout === :rows ? _PyVal(array, T, false, lengths, "", 0) :
         _jax_group_value(array, T, _jax_length_pair(lengths)...)
@@ -172,12 +200,13 @@ end
 # The local that enters a loop's body as `name`, and what it leaves a step as.
 _jax_carried_local(ctx, name, v::_PyVal) =
     _jax_moving(v) ? _jax_length_unport(ctx, name, v.T, v.origin.layout) :
-    _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v), v.field_extents)
+    _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_handed_origin(v), v.field_extents)
 _jax_carried_left(ctx, left::_PyVal, v::_PyVal) =
     _jax_moving(v) ? _PyVal(_jax_length_port(ctx, left, v.origin.layout).code, v.T) : left
 
 function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
-    any(arm -> !isempty(arm.value.extent) || any(!isempty, arm.value.field_extents), (a, b)) ||
+    any(arm -> !isempty(arm.value.extent) || any(!isempty, arm.value.field_extents) ||
+               _jax_counts_rows(arm.value), (a, b)) ||
         return nothing
     converted = map((a, b)) do arm
         outer = ctx.scope

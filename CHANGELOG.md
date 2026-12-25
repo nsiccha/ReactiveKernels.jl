@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.349
+
+- **Fixed, wrong results:** in `jax_source`, a vector that is the value of an `if` has its
+  length, also where the arms assign another local,
+  `v = if c; n = 1; x[x .> 1]; else; n = 2; x; end`. The padding counted as entries, so
+  `sum(v)` and `length(v)` gave other values, without an error.
+- **Fixed, wrong results:** in `jax_source`, a vector of records that hold records keeps its
+  number of rows when an `if`, a loop or a function hands it out. Where a branch or a step
+  gives it another number of rows, the program is refused with a message. The padding
+  counted as rows, or the module raised a Python error, such as for `length(r)`.
+
 ## 0.2.348
 
 - `prepare` reports a name that a kernel's code uses and its module does not
