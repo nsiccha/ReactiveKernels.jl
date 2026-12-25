@@ -98,6 +98,7 @@ end
     generated = gradient_kernel(kernel; active = :q)
     g = prepare(generated)
     enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    density = prepare(extract(kernel; want = :lp))
     whole = name !== :one_number
     far = T === Float64 ? 745 : 100
     for q in (T[0.3, -1.2, 4.0], T[-0.0], T[far, -far, 0], T[710, -710])
@@ -107,6 +108,7 @@ end
         expected = whole ? y .- s : [y[1] - 2s[1]; zeros(T, length(q) - 1)]
         @test value isa T && slopes isa Vector{T}
         @test slopes ≈ expected && isfinite(value)
+        @test value ≈ first(density(q, y))
         theirs, their_slopes = enzyme(q, y)
         @test value ≈ theirs && slopes ≈ their_slopes
     end
@@ -219,6 +221,11 @@ end
         there = enzyme(Float64.(q), Float64.(y))
         # In 32 bits a long loop loses digits on both ways.
         rtol = T === Float64 ? 1e-10 : 1e-3
+        # The loop once more in more digits, and the difference of its values.
+        by_hand(a, b) = foldl((total, yk) -> (x = yk * b; max(total, x) + log1p(exp(-abs(total - x))) - a / 4), big.(y); init = 2a)
+        a, b, h = big(q[1]), big(q[2]), big"1e-20"
+        exact = [by_hand(a + h, b) - by_hand(a - h, b), by_hand(a, b + h) - by_hand(a, b - h)] ./ 2h
+        @test isapprox(value, by_hand(a, b); rtol) && isapprox(slopes, exact; rtol, atol = rtol / 100)
         @test isapprox(value, first(there); rtol) && isapprox(slopes, last(there); rtol, atol = rtol / 100)
         fixed = prepare_nonallocating(loop, q, y)
         @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0 && isapprox(last(fixed(q, y)), slopes)

@@ -113,8 +113,8 @@ slices_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args.
         args = slices_inputs(n, m)[1:length(kernel.have_names)]
         value, slope = ours(args...)
         reference, slopes = enzyme(args...)
+        @test slices_near(value, density(args...), 1e-13) && slices_near(slope, slices_central(density, args, at), 1e-6)
         @test slices_near(value, reference, 1e-13) && slices_near(slope, slopes, 1e-11)
-        @test slices_near(slope, slices_central(density, args, at), 1e-6)
         reused = prepare_nonallocating(g, args...)
         again, slopes = reused(args...)
         @test slices_near(again, value, 1e-13) && slices_near(slopes, slope, 1e-12)
