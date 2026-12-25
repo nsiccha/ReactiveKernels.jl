@@ -136,3 +136,22 @@ function literal_power!(b::Builder, s::Scope, args, dotted::Bool)
     apply!(b, ^, GlobalRef(Base, :^), Any[lower!(b, s, args[2]), typeof(power).parameters[1]], dotted)
 end
 const WRITTEN_BY_LOWERING = Set{Any}(Any[Base.materialize, Base.broadcasted, Base.literal_pow])
+
+"""
+Whether the recipe `r`, called as a whole with operands of these types, writes into one
+of them. Of a plate the recipes of its cell are asked, not the core's code around them.
+"""
+function writes_into_operands(r::Recipe, types)
+    recipe_kind(r) === :plate || return writes_into_operands(Tuple{Core.Typeof(called_function(r.op)),types...})
+    (; cell, shared) = plate_parts(r)
+    id(v) = canon_id(cell.graph, v.id)
+    known = Dict{Any,Any}(id(v) => k in shared || !(T <: Union{AbstractArray,Tuple,Ref}) ? T : eltype(T)
+        for (k, (v, T)) in enumerate(zip(cell.have, types)))
+    any(cell.recipes) do q
+        inputs = Type[get(known, id(v), valtype(v)) for v in q.inputs]
+        for v in q.outputs
+            known[id(v)] = isconcretetype(valtype(v)) || length(q.outputs) > 1 ? valtype(v) : result_type(q, inputs)
+        end
+        writes_into_operands(q, inputs)
+    end
+end

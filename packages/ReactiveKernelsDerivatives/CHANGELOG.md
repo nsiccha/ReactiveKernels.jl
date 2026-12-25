@@ -9,8 +9,12 @@
   lazy branch, an entry of a matrix, a plate inside a cell and rows are refused.
 - A called function that writes into an array it is given is refused, whatever its
   name. The function's own code is read for it, with all that it calls; a function
-  of Julia's or of its standard library counts as writing if its name ends in `!`.
-  A function that fills an array it has made itself, or a copy, is taken.
+  of Julia's or of its standard library counts as writing if its name ends in `!`,
+  also where another one is handed it, as in `foreach(reverse!, (x,))`, or if it is
+  handed the array beside a function that is not known, such as one out of a list.
+  A function that fills an array it has made itself, or a copy, is taken. Refused
+  without need are `axpy!`, `map!` and `ldiv!` into an own array while the given one
+  is only read. Not found is a write through a pointer made from a whole number.
 - The kernel of a gradient takes exactly the input types its gradient was written
   for, and throws for others. Before, a call with other element types ran a
   gradient written for different ones. An input declared for several types, such as

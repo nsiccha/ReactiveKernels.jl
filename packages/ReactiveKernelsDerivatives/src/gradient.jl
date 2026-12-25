@@ -272,7 +272,7 @@ constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? val
 
 function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
-    writes_into_operands(b, called_function(r.op), inputs, false) && refuse("`", only_name(r), "` writes into an array it is given")
+    writes_into_operands(r, Type[atom_type(b, a) for a in inputs]) && refuse("`", only_name(r), "` writes into an array it is given")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
