@@ -246,14 +246,16 @@ const SIZES = (0, 1, 3, 8, 24)
             end
         end
         # Rows that differ: DimensionMismatch, status 1. A zero on the
-        # diagonal: Julia's LAPACKException, status 4. A matrix that is not
-        # square cannot be a triangle: DimensionMismatch, status 1.
+        # diagonal: Julia's LAPACKException, from 1.11 on SingularException,
+        # status 4. A matrix that is not square cannot be a triangle:
+        # DimensionMismatch, status 1.
         A = square(3)
         @test_throws DimensionMismatch native(la_solves, :lower, A, vector(4), block(3, 2))
         @test status(la_solves, :lower, A, vector(4), block(3, 2)) == 1
         @test status(la_solves, :lower_m, A, vector(3), block(4, 2); matrix = true) == 1
         A[2, 2] = 0.0
-        @test_throws LAPACKException native(la_solves, :upper_t, A, vector(3), block(3, 2))
+        singular = VERSION < v"1.11" ? LAPACKException : SingularException
+        @test_throws singular native(la_solves, :upper_t, A, vector(3), block(3, 2))
         @test status(la_solves, :upper_t, A, vector(3), block(3, 2)) == 4
         @test_throws DimensionMismatch native(la_solves, :lower, zeros(3, 2), vector(3), block(3, 2))
         @test status(la_solves, :lower, zeros(3, 2), vector(3), block(3, 2)) == 1
@@ -272,9 +274,11 @@ const SIZES = (0, 1, 3, 8, 24)
             (s, Q2), expected = both(la_qr_pair, :Q, A)
             @test s == 0 && close(Q2, expected)
         end
-        # Columns without rows: Julia's dense QR raises ArgumentError, status 1.
+        # Columns without rows: status 1. Julia's dense QR raises ArgumentError
+        # up to 1.11 and factors such a matrix from 1.12 on; the statuses are
+        # documented as Julia 1.10's.
         # (LAPACK reports the illegal argument on standard output first.)
-        @test_throws ArgumentError redirect_stdout(devnull) do
+        VERSION < v"1.12" && @test_throws ArgumentError redirect_stdout(devnull) do
             try
                 native(la_qr, :R, zeros(0, 3))
             finally

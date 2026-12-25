@@ -33,6 +33,8 @@ are recorded in the git history only.
   ReactiveKernels. Use the declared ones of `ReactiveKernelsCpp`, such as
   `translate_call` for `_cpp_external_call` and `Operand` for `_CppValue`.
   `ReactiveKernels.ProceduresCpp` is `ReactiveKernelsCpp.ProceduresCpp`.
+  ReactiveKernelsPPL uses the declared names from its version 0.2.150 on; an
+  earlier one does not load with this version.
 - A change to the C++ back end no longer makes ReactiveKernels compile again in
   a checkout. The generated programs are unchanged.
 
