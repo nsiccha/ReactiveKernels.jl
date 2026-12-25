@@ -100,6 +100,14 @@ the columns, which `prepare_data` takes as for a product (below). A read from
 data alone is still computed by `prepare_data`, and rows of a list of data
 matrices still need a common column count.
 
+## Products with a Bool matrix
+
+A `Bool` matrix selects rows or columns (RK 0.2.331): `B * X` and `X * B` leave out
+the infinite and NaN entries of `X` that meet only `false`, for matrices of any size.
+A vector of flags does not: Julia converts it to floats, so `X * b` is NaN where
+`false` meets an infinite entry. Julia 1.11 and 1.12 give NaN for some of the products
+of two matrices too; a module gives the result of Julia 1.10 and 1.13.
+
 ## Memory of a product
 
 The storage of a product is a rectangle, so it needs a bound on each size.
