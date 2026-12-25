@@ -22,15 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.325
+## 0.2.326
 
 - **Fixed:** a method for many items (`prepare_device`), or for one without
   allocations (`prepare_nonallocating(procedure)`), could return a gradient of 0
-  without a failure when one of its kernels calls an `ad_value_and_gradient_kernel`.
-  It happened when the density combines an active number, or a new array such as
-  `[a, b]`, with an array of the method: Enzyme did not see the values that the
-  density put in the method's storage. The other derivative kernels had the same
-  defect, and so had a call in a branch in a cell of a plate.
+  without a failure, or stop with an `EnzymeRuntimeActivityError`, when one of its
+  kernels calls an `ad_value_and_gradient_kernel`. It happened when the density
+  combines an active number, or a new array such as `[a, b]`, with an array of the
+  method: Enzyme did not see the values that the density put in the method's storage.
+  The other derivative kernels had the same defect, and so had a call in a branch in
+  a cell of a plate.
 - In such a method an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`
   is now taken as `DeviceGradient` takes a gradient: inside the kernel, without
   allocations, and on a GPU. It can have several active inputs, numbers and tuples
@@ -42,9 +43,10 @@ are recorded in the git history only.
   derivative itself or has a `plate_partition`. `launch!` on a device refuses them and
   says what to use.
 - **Fixed:** the terms of an array of the method inside another value, such as
-  `Problem(data)`, a dictionary or a list with arrays of two types, were missing from a
-  derivative that got it as an argument. Julia now runs such a method with its own
-  arrays, which it allocates, as the method says when it is shown. A device refuses it.
+  `Problem(data)`, a dictionary or a list with arrays of two types, could be missing from
+  a derivative that got it as an argument, or it stopped with the same error. Julia now
+  runs such a method with its own arrays, which it allocates, as the method says when it
+  is shown. A device refuses it.
 - `prepare_device` sets storage for derivatives aside when the method takes one
   inside. `derivatives = true` is no longer needed, and `derivatives = false` leaves
   the storage out.
@@ -60,6 +62,25 @@ are recorded in the git history only.
 - **Fixed:** `prepare_nonallocating(procedure)` throws a `DimensionMismatch` when arrays of
   different sizes meet in a kernel, and an `ArgumentError` for an index out of range, as
   its documentation says. It threw an `ErrorException` that said only which call failed.
+
+## 0.2.325
+
+- **New:** `flatppl_source` translates more plates whose cells read arrays.
+  - Every cell can read a matrix of flags or integers that the kernel computes,
+    such as `same = rows .== transpose(rows)`.
+  - A cell can sum its own block of a packed parameter vector, scan over it,
+    return it, or combine it with scalars and with vectors of the same length.
+    Before, it could only read single positions of a block.
+  - An inner plate can read its cell's vector by position, as in
+    `plate(1:1) do e; v[e]; end`, for data and computed vectors, also in a condition
+    and if the cells have vectors of different lengths.
+- **Fixed, wrong results** of `flatppl_source`: an inner plate that read a tuple of its
+  cell, or the `length` of its cell's integer vector, got the values of other cells if it
+  had as many entries as the outer plate has cells. Such a tuple now translates, and the
+  length of an integer vector is refused there. Write programs with such plates again.
+- **Still refused:** an operation on whole blocks if the number of entries that the
+  cells select does not follow from an array size, and a scan over blocks of
+  different lengths. The error says so. See "FlatPPL vectors per cell".
 
 ## 0.2.324
 
