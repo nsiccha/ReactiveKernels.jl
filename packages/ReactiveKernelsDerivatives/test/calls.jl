@@ -624,6 +624,25 @@ end
     @test !any(name -> occursin("for ", written(name)), (:normal_for_a_matrix, :normal_with_a_known_scale,
         :normal_for_all_weighted, :normal_for_all_named))
 end
+# The loop took the steps of the array away, and nothing made it any more for a statement
+# that was called whole after all.
+@testset "laws of many observations: `$name` reads the array whose sum it takes" for name in (:beside_a_global, :of_a_law,
+        :whole_number, :in_a_scan, :shared_by_cells, :shared_beside_a_loop, :shared_and_called)
+    for q in ([1.3, 0.8], [0.6, 2.0]), y in ([1.5, 2.5, -1.0], [4.0, 0.5, 0.25])
+        compare(getglobal(Laws.SumsBeforeACall, name), q, y)
+    end
+end
+@testset "taking steps back leaves those that stood there, whatever was taken away in between" begin
+    b = ReactiveKernelsDerivatives.Builder(Main)
+    one, two, three = (ReactiveKernelsDerivatives.Written(n, 1.0, false) for n in (:one, :two, :three))
+    append!(b.steps, (one, two))
+    before = ReactiveKernelsDerivatives.mark(b)
+    for left in (Any[one], Any[one, three], Any[three, three, three])
+        copy!(b.steps, left)
+        ReactiveKernelsDerivatives.take_back!(b, before)
+        @test length(b.steps) == 2 && b.steps[1] === one && b.steps[2] === two
+    end
+end
 @testset "laws of many observations: a value that runs over an array is not handed on again for it" begin
     # Two such steps around the density made its pass six times slower.
     @test !occursin(r"\bafter\b", string(code_expr(gradient_kernel(Laws.normal_with_a_known_scale; active = :q))))

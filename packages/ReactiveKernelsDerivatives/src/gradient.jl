@@ -272,11 +272,12 @@ function recipe!(b::Builder, p, values, r::Recipe)
     end
 end
 
-# Where a recipe starts, and how to leave nothing of it.
-mark(b::Builder) = (; steps = length(b.steps), sizes = length(b.sizes), parent = copy(b.parent))
+# Where a recipe starts, and how to leave nothing of it. The steps before it are kept as
+# they are, not only counted: `for_a_sum!` can take some of them away.
+mark(b::Builder) = (; steps = copy(b.steps), sizes = copy(b.sizes), parent = copy(b.parent))
 function take_back!(b::Builder, before)
-    resize!(b.steps, before.steps)
-    resize!(b.sizes, before.sizes)
+    copy!(b.steps, before.steps)
+    copy!(b.sizes, before.sizes)
     copy!(b.parent, before.parent)
     nothing
 end

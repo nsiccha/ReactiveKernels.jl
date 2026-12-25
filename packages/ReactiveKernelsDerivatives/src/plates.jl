@@ -126,7 +126,7 @@ end
 function without_a_cell!(b::Builder, cell, values, q::Recipe, like::Symbol)
     before = mark(b)
     recipe!(b, cell, values, q)
-    new = @view b.steps[before.steps+1:end]
+    new = @view b.steps[length(before.steps)+1:end]
     foreach(s -> sized_like_cells!(b, s, like), new)
     any(s -> needs_a_cell(b, s, like), new) || return true
     take_back!(b, before)

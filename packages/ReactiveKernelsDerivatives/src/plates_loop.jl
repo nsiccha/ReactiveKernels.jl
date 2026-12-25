@@ -78,7 +78,7 @@ end
 # the loop, which Julia then does not run several entries at a time.
 sums_in_one_loop(b::Builder, args, before) = !b.in_cells && !b.apart &&
     !any(a -> is_active(b, a) && is_array(atom_type(b, a)), args) &&
-    any(@view b.steps[before.steps+1:end]) do s
+    any(@view b.steps[length(before.steps)+1:end]) do s
         s isa Choice ? any(n -> is_array(b.types[n]), s.names) :
             s isa Statement && s.f === ifelse && s.dotted && is_number(atom_type(b, s.args[1]))
     end
@@ -124,18 +124,14 @@ function for_a_sum!(b::Builder, value)
     loop, b.as_a_loop = b.as_a_loop, nothing
     # The whole branch would be refused for a loop in one of its arms.
     !b.in_an_arm && loop !== nothing && loop.value === value && loop.last == length(b.steps) || return value
-    before, parent = loop.before, copy(b.parent)
-    steps, sizes = b.steps[before.steps+1:end], b.sizes[before.sizes+1:end]
-    take_back!(b, before)
+    in_steps = mark(b)
+    take_back!(b, loop.before)
     try
         called_in_a_loop!(loop.body, b, loop.args)
     catch e
         e isa GradientError || rethrow()
         # Such as one over the entries of a matrix.
-        take_back!(b, before)
-        append!(b.steps, steps)
-        append!(b.sizes, sizes)
-        copy!(b.parent, parent)
+        take_back!(b, in_steps)
         value
     end
 end
