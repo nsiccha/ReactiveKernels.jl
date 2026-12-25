@@ -317,7 +317,7 @@ end
     @test ours([0.3], ones(2, 2))[2] ≈ [2 / (2 * sqrt(4.6))]
 end
 
-# A row, a column or a block of a matrix.
+# A row, a column or a block of a matrix: read from data and from a matrix that moves.
 module Slices
 using ReactiveKernels
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -328,7 +328,33 @@ const V, M = Vector{Float64}, Matrix{Float64}
     x = X[:, k]
     lp::Float64 = sum(abs2, x .* q[1]) + sum(x) * q[2]
 end
-const KERNELS = (; columns, rows, blocks, read_twice)
+@kernel of_moving(q::V, X::M, k::Int) = begin
+    A = X .* q[1] .+ q[2]
+    lp::Float64 = sum(abs2, A[:, 1]) + sum(sin.(A[k, :])) + sum(A[1:2, 1:k] .* X[1:2, 1:k])
+end
+@kernel lists_of_moving(q::V, X::M, k::Int) = begin
+    A = X .* q[1] .+ q[2]
+    lp::Float64 = sum(abs2, A[[2, 1, 2], k]) + sum(A[:, [k, 1, k]] .* X[:, 1:3]) + sum(A[:, k]) * q[1] + sum(abs2, A[1:2:3, :])
+end
+@kernel column_in_a_pass(q::V, X::M, k::Int) = begin
+    A = X .* q[1] .+ q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for j in 1:size(A, 2)
+            s += sum(abs2, A[:, j]) * q[1] + sum(sin.(A[k, :]))
+        end
+        s
+    end
+end
+@kernel column_in_an_arm(q::V, X::M, k::Int) = begin
+    A = X .* q[1] .+ q[2]
+    lp::Float64 = sum(abs2, A) + (k > 1 ? sum(abs2, A[:, k]) + A[1, 1] : sum(A[k, :]))
+end
+@kernel view_beside(q::V, X::M, k::Int) = begin
+    A = X .* q[1] .+ q[2]
+    lp::Float64 = sum(view(A, :, k)) + sum(abs2, A[:, k]) + sum(abs2, view(A, 1, :))
+end
+const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside)
 end
 @testset "a slice of a matrix: $name" for (name, kernel) in pairs(Slices.KERNELS)
     g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))

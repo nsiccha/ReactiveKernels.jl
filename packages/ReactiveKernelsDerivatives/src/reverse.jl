@@ -493,7 +493,9 @@ function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statem
         give!(w, x, c)
     elseif length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
             length(types) == 1 && atom_type(b, x) <: AbstractVector &&
-            types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool
+            types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool ||
+            length(types) == 2 && atom_type(b, x) <: Matrix &&
+            all(T -> single(T) || T === Colon || T <: AbstractVector{<:Integer} && eltype(T) !== Bool, types)
         give_entry!(w, x, c, index)
     else
         refuse("a read of ", atom_type(b, x), " at ", join(types, ", "))
