@@ -15,6 +15,19 @@ takes `Float64` only, for any floating-point number.
     ifelse(x >= 0, one(q), q) / (1 + q)
 end
 
+# One number has no loop to gain, so its value and its slope share the exponential `q`
+# of `-abs(x)`, which is never infinite. The core would compute it again if it saw the
+# `log1p` of it.
+@inline softplus_from(x, q) = max(x, zero(x)) + log1p(q)
+scalar_partials(::typeof(softplus_from), result::Symbol, (x, q)::Vector{Any}) =
+    Any[:(ifelse($x >= 0, 1, $q) / (1 + $q)), 0]
+function softplus_number!(b::Builder, x; base)
+    # As in the reverse: nothing here is a `log1p(exp(...))` of the author.
+    steps = quiet(b, false)
+    q = write!(steps, exp, write!(steps, -, write!(steps, abs, x)))
+    write!(b, softplus_from, x, q; base)
+end
+
 "The `x` of `log1p(exp(x))`, `log(1 + exp(x))` or `log(exp(x) + 1)`, or `nothing`."
 function softplus_operand(b::Builder, f, args::Vector{Any}, dotted::Bool)
     e = f === log1p ? only(args) : f === log ? one_plus(b, args, dotted) : nothing

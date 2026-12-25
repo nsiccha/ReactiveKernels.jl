@@ -33,8 +33,8 @@ function hand_back!(w::Sweep, s::Known)
 end
 
 # The same steps without a gradient in them.
-quiet(b::Builder) = Builder(b.mod, b.types, Set{Symbol}(), b.bindings, b.definitions, b.own, b.used,
-    b.calls, b.parent, b.sizes, b.steps, true, b.apart)
+quiet(b::Builder, forward::Bool = true) = Builder(b.mod, b.types, Set{Symbol}(), b.bindings, b.definitions, b.own, b.used,
+    b.calls, b.parent, b.sizes, b.steps, forward, b.apart)
 
 "The call `rule(args...)` of an owned rule into which a gradient flows, with a dot or without."
 function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any}, dotted::Bool)

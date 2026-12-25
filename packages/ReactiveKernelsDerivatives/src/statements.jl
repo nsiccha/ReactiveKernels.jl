@@ -131,8 +131,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
     if b.forward
-        x = softplus_operand(b, f, args, dotted)
-        x === nothing || return write!(b, log1pexp, x; dotted, base)
+        x = f === log1pexp && !dotted ? only(args) : softplus_operand(b, f, args, dotted)
+        x === nothing || dotted || !is_active(b, x) || return softplus_number!(b, x; base)
+        x === nothing || f === log1pexp || return write!(b, log1pexp, x; dotted, base)
         is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; base)
     end
     # A function of the author may give another value each time, like `rand`.
