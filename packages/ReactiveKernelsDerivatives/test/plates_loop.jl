@@ -403,7 +403,39 @@ end
     end
     lp::Float64 = sum(cells)
 end
-# Calls that nobody reads, and that throw where the kernel does.
+# Calls that nobody reads. The first needs the row's own entry, which is there. The second
+# needs that of another array at the same position, which may be too short. `@plate for`
+# makes that array one of the plate's own, and asks for one length before the first row.
+@kernel unread_own_entry(q::V, y::V) = begin
+    cells = plate(y) do yi
+        begin
+            abs(yi)
+            yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_entry_of_another(q::V, y::V, w::V) = begin
+    cells = plate(eachindex(y), y) do i, yi
+        begin
+            t = w[i]
+            abs(t)
+            yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unread_entry_by_index(q::V, y::V, w::V) = begin
+    @plate for i in eachindex(y)
+        cells[i] = begin
+            t = w[i]
+            abs(t)
+            y[i] > 0 ? log(y[i]) * q[1] : q[2]^2 * y[i]
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+# These throw where the kernel does.
 @kernel unread_check(q::V, y::V) = begin
     cells = plate(y) do yi
         begin
@@ -546,6 +578,18 @@ end # module
     # It leaves nothing behind, where one that can fail stays in the loop.
     written(kernel) = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
     @test !occursin("_input_check", written(L.checked_law)) && occursin("_input_check", written(L.checked_data))
+    check(L.unread_own_entry, q, y; name = "a call that nobody reads and that needs the row's entry")
+    @test !occursin("abs", written(L.unread_own_entry)) && !occursin("check", written(L.unread_own_entry))
+    for (kernel, stays, E) in ((L.unread_entry_of_another, true, BoundsError), (L.unread_entry_by_index, false, DimensionMismatch))
+        check(kernel, q, y, reverse(y); name = "a call that nobody reads and that needs an entry of another array", js = false)
+        @test occursin("abs", written(kernel)) == stays
+        native, short = prepare(kernel; want = :lp), y[1:end-1]
+        expected = try native(q, y, short) catch e; e end
+        @test expected isa E
+        for want in ((:lp, :q_bar), :q_bar)
+            @test_throws expected prepare(gradient(kernel); want)(q, y, short)
+        end
+    end
     check(L.unread_and_safe, q, y; name = "a call that nobody reads and that cannot fail")
     @test !occursin("for ", written(L.unread_and_safe)) && !occursin("isfinite", written(L.unread_and_safe))
     for (name, wrong) in ((:checked_data, y), (:checked_product, y), (:checked_once, nothing), (:unread_check, y),
