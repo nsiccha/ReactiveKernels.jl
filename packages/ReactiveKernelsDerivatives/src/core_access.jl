@@ -43,6 +43,9 @@ end
 const tie_exact_logaddexp = RK._tie_exact_logaddexp
 const shifted_logsumexp = RK._rk_logsumexp
 
+# How the core calls the check of an input.
+is_input_check(::typeof(RK._input_check)) = true
+
 # In the form that runs on a GPU nothing throws: the call gets a number that
 # says what went wrong. Arrays there have no transposed product of their own.
 @inline sizes_differ(x::DeviceArray, y) = fail!(x.arena, WRONG_SHAPE)
@@ -125,6 +128,10 @@ their order, and the positions of the inputs that every cell reads whole.
 plate_parts(r::Recipe) =
     (; cell = RK.plate_body(r), shared = RK._plate_atomic_positions(r.op), checks = r.op.axis_checks)
 
+"Whether the statement `r` of the plan `p` is a sum over a plate that the kernel adds up in the plate's own loop."
+adds_up_cells(p, r::Recipe) = length(r.inputs) == 1 && length(r.outputs) == 1 &&
+    any(q -> recipe_kind(q) === :plate && length(q.outputs) == 1 && RK._authored_plate_sum_recipe(p, q) === r, p.recipes)
+
 """
 The recipe `r` of `spec` as a kernel of its own, from the recipe's inputs to its
 only result; `nothing` where one of them has no name in `spec`.
@@ -179,8 +186,59 @@ function scalar_partials(f, result::Symbol, args::Vector{Any})
     end
 end
 
+"""
+    source_of(f, types) -> (; names, body, module_, trailing, recorded), a String, or nothing
+
+The body of the method that `f` runs for arguments of `types`: as its author
+recorded it, as a package provides it, or read back from Julia's lowered code. A
+`String` says why it cannot be read, and `nothing` that there is no one body.
+`trailing` names the tuple of the last arguments and its parts, if the body reads
+them as one.
+"""
+function source_of(f, types)
+    source = RK._traceable_source(typeof(f), types...)
+    if source !== nothing
+        # What was recorded is one method; Julia may call a more specific or a newer
+        # one. What the method's `where`, its last arguments or its keywords bind is
+        # read from the lowered code.
+        called = Base._which(Tuple{typeof(f),types...}; raise = false)
+        record = Base._which(Tuple{typeof(RK._traceable_source),Type{typeof(f)},(Type{T} for T in types)...})
+        called !== nothing && called.method.sig == source[4] && isempty(source[5]) && !source[6] &&
+            length(source) < 7 && called.method.primary_world <= record.method.primary_world &&
+            return (; names = source[1], body = source[2], module_ = source[3], trailing = nothing, recorded = true)
+    end
+    source = RK._provided_source(f, types)
+    source !== nothing && length(source) < 7 &&
+        return (; names = source[1], body = source[2], module_ = source[3], trailing = nothing, recorded = false)
+    source = RK._lowered_source(f, types)
+    source isa Union{String,Nothing} && return source
+    (; names = source[1], body = source[2], module_ = source[3], trailing = source[4], recorded = false)
+end
+
 "The global name of the function `f`, or `nothing` when it has none."
 function_name(f) = RK._const_call_ref(f)
+function_name(f::Type) = RK._const_type_ref(f)
+
+"The graph of a kernel that is called like a function, or `nothing` for anything else."
+kernel_plan(f) = nothing
+kernel_plan(f::KernelSpec) = plan(f)
+kernel_plan(f::RK._KernelPreparedChild) = f.kernel.plan
+
+"Whether `f(parameters...)` is a law or another object with methods, such as `normal`."
+is_law(f) = f isa Union{RK._KernelObjectSkeleton,RK.KernelObjectSpec}
+"The names of the parameters that `object` takes by position, or `nothing`."
+law_parameters(object) = RK._kernel_object_parameter_names(object)
+"The type of the law `object` with the named tuple type `P` of parameters."
+law_type(object, P) = RK.KernelObjectValue{typeof(object),P}
+"The graph of a law's method, from the parameters `names` and then the method's own arguments."
+function law_plan(object, names, method::Symbol)
+    try
+        plan(RK._kernel_object_value_endpoint(object, names, method))
+    catch e
+        e isa ArgumentError || rethrow()
+        refuse(e.msg)
+    end
+end
 
 "A number whose derivatives ReactiveKernels owns, as one graph with its value."
 const OwnedRule = RK.ScalarDerivativeRule
@@ -208,6 +266,8 @@ end
 "The source of a graph's operation, as `recipe_statement` gives it, or `nothing` for a plain function."
 function operation_source(op)
     f = op isa RK._KernelSourceOp ? getfield(op, :f) : op
+    # A branch keeps the source of the whole conditional beside those of its arms.
+    f isa RK._KernelBranch && getfield(f, :call) isa RK._KernelSource && (f = getfield(f, :call))
     f isa Union{RK._KernelSource,RK._KernelSplit} || return nothing
     names, body, captures = RK.Emission.operation_body(refuse, f)
     (; names, body, module_ = RK.Emission.record_module(f), captures)

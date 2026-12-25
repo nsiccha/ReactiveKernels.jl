@@ -72,13 +72,15 @@ mutable struct Builder
     forward::Bool
     # Set where the author may write into an array: two equal calls then give two.
     apart::Bool
+    # Set while the cell of a plate is written, where no loop can stand.
+    in_cells::Bool
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart)
+        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -132,7 +134,12 @@ plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write
 
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false)
+    args = Any[whole!(b, a) for a in args]
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
+    if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol
+        total = sum_in_the_loop!(b, only(args))
+        total === nothing || return total
+    end
     # What a dot makes of a triangle depends on the numbers. Its entries as a plain
     # matrix are the same numbers and always give a plain matrix.
     dotted && (!b.forward || any(a -> is_active(b, a), args)) && (args = plain!(b, args))
@@ -148,7 +155,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     known = b.forward && (!(f in ALWAYS_THE_SAME) || b.apart && dotted) ? nothing : found(b, f, args, dotted)
     moves = b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
     # A step of a rule carries no gradient, so it does not answer a call that needs one.
-    known === nothing || moves && (carries(b.types[known]) || is_followed(b.types[known])) && !is_active(b, known) || return known
+    skipped = known !== nothing && moves && (carries(b.types[known]) || is_followed(b.types[known])) && !is_active(b, known)
+    known === nothing || skipped || return known
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
@@ -173,6 +181,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # `-x` has the size of `x`, with a dot or without.
     f === (-) && length(args) == 1 && is_array(T) && only(args) isa Symbol && shaped_like!(b, name, only(args))
     b.definitions[name] = s
+    # The same call finds this step from now on.
+    skipped && (b.calls.names[call_key(f, args, dotted)] = name)
     b.forward && push!(b.own, name)
     push!(b.steps, s)
     name
@@ -357,7 +367,10 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
             once = uses[s.name] == 1 || again(s) &&
                 (eltype(b.types[s.name]) === Bool || uses[s.name] == get(by_entry, s.name, 0))
             alone = s.dotted && runs_alone(s.f) || stays(s)
-            if once && !alone && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
+            # Not every target has arrays of tuples.
+            pairs = s.dotted && uses[s.name] == 1 && eltype(b.types[s.name]) <: Tuple
+            if once && !alone && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) &&
+                    (pairs || size_of(ex) <= LONGEST)
                 again(s) && push!(cheap, s.name)
                 s.dotted && (calls_out(s) || inside(calling)) && push!(calling, s.name)
                 s.dotted && (converts(b, s) || inside(converting)) && push!(converting, s.name)

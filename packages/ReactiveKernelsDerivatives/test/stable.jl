@@ -8,6 +8,13 @@ module Stable
 using ReactiveKernels
 using LinearAlgebra: I
 using LogExpFunctions: logistic, logit, logsumexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: bernoulli
+@kernel seen_or_not(q::Vector{Float64}, far::Vector{Float64}, seen::Vector{Bool}) = begin
+    cells = plate(seen, far, q) do yi, e, a
+        bernoulli(logistic(e + a)).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
 const FORMS = [
     # Its name, the call of one number, the value, the slope, and where they are looked at.
     (:log1p_not, x -> :(log1p(-logistic($x))), x -> -log(1 + exp(x)), x -> -1 / (1 + exp(-x)), :far),
@@ -227,6 +234,10 @@ for T in (Float64, Float32)
         @kernel $(here(:beside_matrix))(q::$V) = begin
             lp::$T = begin x = 2 .* q; y = reshape(x, 1, 2); x[1] = 3; sum(y) end
         end
+        # A write that a call hides.
+        @kernel $(here(:filled_between))(q::$V) = begin
+            lp::$T = begin x = 2 .* q; e = exp.(x); fill!(x, 3); sum(log1p.(e)) end
+        end
         # `x[index]` is filled once, before the loop: nothing overwrites it.
         @kernel $(here(:gathered_in_loop))(q::$V, x::$V, index::Vector{Int}) = begin
             lp::$T = begin
@@ -382,12 +393,22 @@ end
     @test bytes(fixed, T[2, 1], T[1, 3], [2, 1, 2]) == 0
     A = T[1 2; 3 4]
     @test g(:unit_overwritten, T[2], A) == (sum(abs2, A + [2 5; 0 2]), [2 * (3 + 6)])
-    for name in (:as_vector, :as_matrix, :beside_vector, :beside_matrix, :matrix_function)
+    for name in (:as_vector, :as_matrix, :beside_vector, :beside_matrix, :filled_between, :matrix_function)
         @test_throws GradientError gradient_kernel(of(name, T); active = :q)
     end
     A = T[1 2; 3 maximum(far)]
     value, slopes = g(:matrix_entries, A)
     @test slopes isa Matrix{T} && isapprox(slopes, T.(exp.(big.(A)) ./ sum(exp.(big.(A))) .- sigmoid.(big.(A))); rtol = 8eps(T))
+end
+
+@testset "a law of a probability close to 1, as the cell of a plate" begin
+    q, far, seen = [0.1, -0.2, 0.3, 0.0, 0.5], [20.0, 34.0, 700.0, -34.0, 40.0], Bool[0, 0, 0, 1, 1]
+    for simplify in (true, false)
+        value, slopes = prepare(gradient_kernel(Stable.seen_or_not; active = :q); simplify)(q, far, seen)
+        x = big.(far .+ q)
+        @test value ≈ sum(ifelse.(seen, .-log1p.(exp.(-x)), .-log1p.(exp.(x))))
+        @test all(isapprox.(slopes, ifelse.(seen, sigmoid.(-x), .-sigmoid.(x)); rtol = 1e-13))
+    end
 end
 
 @testset "types, and what the core computes as it is written" begin

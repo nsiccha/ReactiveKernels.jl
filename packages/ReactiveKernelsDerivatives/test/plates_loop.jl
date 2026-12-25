@@ -1,0 +1,510 @@
+# Plates whose cells need a loop: `src/plates_loop.jl`. Each against Enzyme and a
+# difference quotient, without allocation, and in JavaScript (`check` of `plates.jl`).
+
+module LoopedPlates
+using ReactiveKernels
+using ReactiveKernels: _rk_logrising as logrising
+using LogExpFunctions: logaddexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+const V, M = Vector{Float64}, Matrix{Float64}
+
+# Each cell decides; `log` of a negative number throws on the side not taken.
+@kernel lazy(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+# The condition depends on what the gradient is taken in.
+@kernel active_condition(q::V, y::V) = begin
+    cells = plate(y) do yi
+        r = yi - q[1]
+        r > 0 ? sqrt(r) * q[2] : r^2
+    end
+    lp::Float64 = sum(cells)
+end
+# The cells have cotangents of their own, and none of them is 1.
+@kernel weighted(q::V, y::V, w::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+    end
+    lp::Float64 = sum(cells .* w)
+end
+@kernel sum_under_a_function(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(1 + yi) * q[1] : q[2]^2 * yi
+    end
+    lp::Float64 = exp(sum(cells) / 10) + sum(cells) + cells[1]
+end
+# Entries of matrices, by an index of the cell's own, by two, and of an active one.
+@kernel matrix_reads(q::M, X::M, row::Vector{Int}, column::Vector{Int}) = begin
+    cells = plate(row, column) do i, j
+        X[i, 2] * q[j, 1] + X[i, j] * q[i, j]^2 + q[2, j]
+    end
+    lp::Float64 = sum(cells)
+end
+# A plate in a plate. Its sum stands under `log`, so what goes back into the inner
+# cells is known only when they are all done.
+@kernel mixture(q::V, y::V) = begin
+    cells = plate(y) do yi
+        parts = plate(q) do m
+            exp(-(yi - m)^2 / 2)
+        end
+        log(sum(parts))
+    end
+    lp::Float64 = sum(cells)
+end
+# `logaddexp` of two numbers has steps of its own for its two shares.
+@kernel joined(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? logaddexp(q[1] * yi, q[2] * yi) : q[1] * yi^2
+    end
+    lp::Float64 = sum(cells)
+end
+# A function with a derivative rule of its own, on one side of a branch: the rule belongs
+# to the cell's own number, which the loop adds up.
+@kernel rule_on_one_side(q::V, y::V, k::Vector{Int}) = begin
+    cells = plate(y, k) do yi, ki
+        yi > 0 ? logrising(q[1]^2 + yi, ki) : q[2] * yi
+    end
+    lp::Float64 = sum(cells)
+end
+# Groups of different lengths, one of them empty, with an effect for each group.
+@kernel ragged(q::V, groups::Vector{V}) = begin
+    cells = plate(groups, 1:length(groups)) do group, g
+        inner = plate(group) do y
+            -(y - q[g])^2 / 2
+        end
+        sum(inner) - length(group) * q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel grouped_reads(q::V, members::Vector{Vector{Int}}, y::V) = begin
+    cells = plate(members) do rows
+        inner = plate(rows) do i
+            y[i] * q[1 + i % 2]
+        end
+        sum(inner)^2
+    end
+    lp::Float64 = sum(cells)
+end
+# Work that all cells share and that may throw.
+@kernel shared(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * log(q[1]) : yi / q[2]
+    end
+    lp::Float64 = sum(cells) + log(q[1] + 2)
+end
+# Cells that are the cells of another plate, as an array.
+@kernel cells_of_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        plate(q) do m
+            yi > 0 ? m : m * yi
+        end
+    end
+    lp::Float64 = sum(first(cells))
+end
+# The cells are read twice, and once by a later step: the running total of the loop
+# cannot stand for the array.
+@kernel read_twice(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+    end
+    lp::Float64 = sum(cells) + sum(abs2, cells)
+end
+@kernel read_by_a_step(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+    end
+    scaled = exp.(cells ./ 10) .* y
+    lp::Float64 = sum(cells) + sum(scaled)
+end
+# Only a sum over all cells is the loop's: not that of a function of them.
+@kernel sum_of_squares(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+    end
+    lp::Float64 = sum(abs2, cells)
+end
+# What the cells of a group share throws for a negative `q[1]`, and `q[3]` may not be
+# there. Neither runs for a group without cells.
+@kernel shared_in_a_group(q::V, groups::Vector{V}) = begin
+    cells = plate(groups) do group
+        inner = plate(group) do y
+            y * log(q[1]) + q[3]^2
+        end
+        sum(inner)
+    end
+    lp::Float64 = sum(cells) + q[2]
+end
+# For a group without cells this is `log(0)`, and its infinite slope meets no cell.
+@kernel log_of_a_group(q::V, groups::Vector{V}) = begin
+    cells = plate(groups) do group
+        inner = plate(group) do y
+            exp(-(y - q[1])^2 / 2) * q[2]^2
+        end
+        log(sum(inner))
+    end
+    lp::Float64 = sum(cells)
+end
+# Whole numbers of few bits: `n * n` in their own type would overflow.
+@kernel counts(q::V, groups::Vector{Vector{UInt8}}, w::Vector{Int32}) = begin
+    cells = plate(groups, w) do group, wi
+        inner = plate(group) do n
+            n > 3 ? n * q[1]^2 : wi * q[2] * n
+        end
+        sum(inner) * wi
+    end
+    lp::Float64 = sum(cells)
+end
+# Plates three deep: the innermost reads the entries of `q`, the middle one adds up,
+# and the total goes on in the same statement.
+@kernel under_log(q::V, y::V, z::V) = begin
+    cells = plate(y) do yi
+        parts = plate(z) do zi
+            inner = plate(q) do m
+                exp(-(yi - m * zi)^2 / 2)
+            end
+            sum(inner)
+        end
+        log(sum(parts))
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel times_a_number(q::V, y::V, z::V) = begin
+    cells = plate(y) do yi
+        parts = plate(z) do zi
+            inner = plate(q) do m
+                (yi - m * zi)^2
+            end
+            sum(inner)
+        end
+        3 * sum(parts) * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel by_index(q::V, y::V, z::V) = begin
+    cells = plate(y) do yi
+        parts = plate(z) do zi
+            inner = plate(eachindex(q)) do j
+                q[j]^2 * zi + q[j] * yi
+            end
+            sum(inner)
+        end
+        sum(parts)^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+# The array that carries the gradient comes second, and first: its size does not
+# depend on the values in `q`.
+@kernel regression(q::V, X::M, y::V) = begin
+    mu = X * q
+    cells = plate(y, mu) do yi, mi
+        yi > 0 ? log(yi) * mi : mi^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel regression_first(q::V, X::M, y::V) = begin
+    mu = 2 * (X * q)
+    cells = plate(mu, y) do mi, yi
+        yi > 0 ? log(yi) * mi : mi^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+# A loop of the author, a `scan` and a function with a loop, each beside an `if` that the
+# cell decides, for which the cells become a loop.
+@kernel loop_beside_an_if(q::V, y::V) = begin
+    cells = plate(y) do yi
+        a = yi > 0 ? log(yi) * q[1] : q[2] * yi
+        s = begin
+            s = 0.0
+            for t in 1:3
+                s += a * t
+            end
+            s
+        end
+        s
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel scan_beside_an_if(q::V, y::V, z::V) = begin
+    cells = plate(y) do yi
+        a = yi > 0 ? log(yi) * q[1] : q[2] * yi
+        path = scan(z; init = 0.0) do carry, x
+            c = carry * a + x
+            (c, c)
+        end
+        sum(path)
+    end
+    lp::Float64 = sum(cells)
+end
+ReactiveKernels.@traceable function repeatedly(x)
+    s = 0.0
+    for t in 1:3
+        s += x * t
+    end
+    s
+end
+@kernel called_loop_beside_an_if(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * repeatedly(q[1]) : q[2] * yi
+    end
+    lp::Float64 = sum(cells)
+end
+# A loop runs over the entries of vectors only.
+@kernel matrix_of_cells(q::V, y::M) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+# A plate that no gradient flows through, in a cell that takes the loop: it stays whole.
+@kernel plate_without_gradient(q::V, y::V, z::V) = begin
+    cells = plate(y) do yi
+        weights = plate(z) do zi
+            zi > yi ? sqrt(zi - yi) : zi^2
+        end
+        w = sum(weights)
+        yi > 0 ? log(yi) * q[1] * w : q[2] * yi + w
+    end
+    lp::Float64 = sum(cells)
+end
+# The same with a loop of the author in its cells, which no loop here takes: called whole.
+@kernel any_plate_without_gradient(q::V, y::V, z::V) = begin
+    cells = plate(y) do yi
+        weights = plate(z) do zi
+            s = begin
+                s = 0.0
+                for t in 1:2
+                    s += zi * yi^t
+                end
+                s
+            end
+            s
+        end
+        w = sum(weights)
+        yi > 0 ? log(yi) * q[1] * w : q[2] * yi + w
+    end
+    lp::Float64 = sum(cells)
+end
+# The core adds the cells up from `0.0` on, also where another step reads them again.
+# The gradient's total does the same.
+@kernel sum_alone(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2] * yi
+    end
+    total::Float64 = sum(cells)
+    lp::Float64 = 1 / total
+end
+@kernel sum_and_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2] * yi
+    end
+    lp::Float64 = 1 / sum(cells) + cells[1]
+end
+# Dotted calls in which each entry decides, so that the elementwise steps are refused:
+# beside a tuple and a `Ref`, which Julia takes apart in its own way, and beside an
+# array that is a constant of the module.
+log_or_square(x, w) = x > 0 ? log(x) * w : x^2 * w
+times_length(x, w) = x > 0 ? log(x) * length(w) : x^2
+const CONSTANT = [0.5, -1.5]
+@kernel dotted_beside_a_tuple(q::V, y::V) = begin
+    lp::Float64 = sum(log_or_square.(q, (y[1], y[2])))
+end
+@kernel dotted_beside_a_reference(q::V, y::V) = begin
+    lp::Float64 = sum(times_length.(q, Ref(y)))
+end
+@kernel dotted_beside_a_constant(q::V, y::V) = begin
+    lp::Float64 = sum(log_or_square.(q, CONSTANT)) * y[1]
+end
+# The normal law of the package. Beyond log scales of 709 each cell asks whether it
+# stands exactly at the location.
+@kernel one_scale(q::V, y::V) = begin
+    mu, sigma = q[1], exp(q[2])
+    cells = plate(y) do yi
+        normal(mu, sigma).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel scale_per_row(q::V, y::V, g::Vector{Int}) = begin
+    mu = q[1]
+    sigma = exp.(q[2:3])
+    cells = plate(y, g) do yi, gi
+        normal(mu, sigma[gi]).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel one_log_scale(q::V, y::V) = begin
+    mu, tau = q[1], q[2]
+    cells = plate(y) do yi
+        normal(; location = mu, log_scale = tau).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel log_scale_per_row(q::V, y::V, tau::V) = begin
+    mu, shift = q[1], q[2]
+    cells = plate(y, tau) do yi, ti
+        normal(; location = mu, log_scale = ti + shift).logpdf(yi)
+    end
+    lp::Float64 = sum(cells)
+end
+# All cells take one side of the outer branch, and in the other each decides.
+@kernel sides(q::V, y::V) = begin
+    s = q[2]
+    cells = plate(y) do yi
+        if s > 0
+            yi * q[1] * s
+        else
+            yi > 0 ? log(yi) * q[1] : s^2 * yi
+        end
+    end
+    lp::Float64 = sum(cells)
+end
+module Single
+using ReactiveKernels
+@kernel sides(q::Vector{Float32}, y::Vector{Float32}) = begin
+    s = q[2]
+    cells = plate(y) do yi
+        if s > 0
+            yi * q[1] * s
+        else
+            yi > 0 ? log(yi) * q[1] : s^2 * yi
+        end
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel lazy(q::Vector{Float32}, y::Vector{Float32}) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]^2 * yi
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel mixture(q::Vector{Float32}, y::Vector{Float32}) = begin
+    cells = plate(y) do yi
+        parts = plate(q) do m
+            exp(-(yi - m)^2 / 2)
+        end
+        log(sum(parts))
+    end
+    lp::Float32 = sum(cells)
+end
+end
+end # module
+
+@testset "plates that need a loop" begin
+    y, q = toy(7, 0.7), [0.3, -0.2]
+    @assert any(>(0), y) && any(<(0), y)
+    L = LoopedPlates
+    check(L.rule_on_one_side, q, y, [2, 0, 3, 1, 4, 2, 5]; name = "a function with a rule on one side of a branch")
+    check(L.joined, q, y; name = "`logaddexp` on one side of a branch")
+    # Equal arguments, where each share is a half and Enzyme's slope is wrong.
+    value, slopes = prepare(gradient(L.joined))([0.3, 0.3], y)
+    above, below = filter(>(0), y), filter(<=(0), y)
+    @test value ≈ 0.3 * sum(above) + length(above) * log(2) + 0.3 * sum(abs2, below)
+    @test slopes ≈ [sum(above) / 2 + sum(abs2, below), sum(above) / 2]
+    check(L.lazy, q, y; name = "a branch that each cell decides")
+    check(L.active_condition, q, y; name = "a branch on an active value")
+    check(L.weighted, q, y, toy(7, 0.1); name = "a branch in weighted cells")
+    check(L.sum_under_a_function, q, y; name = "the sum read twice, and one cell")
+    X = [sin(0.3i * j) for i in 1:3, j in 1:3]
+    check(L.matrix_reads, reshape(toy(9, 0.4), 3, 3), X, [1, 3, 3, 2], [2, 1, 1, 3]; name = "entries of matrices")
+    check(L.mixture, toy(3, 0.4), y; name = "a plate in a plate, under `log`")
+    check(L.ragged, toy(3, 0.4), [[0.2, 0.7], Float64[], [-1.2]]; name = "rows of different lengths")
+    check(L.grouped_reads, q, [[1, 3], [2], Int[], [3, 3, 7]], y; name = "groups of rows",
+        # The way back keeps the index `1 + i % 2` of every row, and JavaScript has no `zeros(Int, n)`.
+        js = false)
+    check(L.shared, [0.3, 0.4], y; name = "shared work beside a branch")
+    check(L.read_twice, q, y; name = "the cells read twice")
+    check(L.read_by_a_step, q, y; name = "the cells read by a later step")
+    check(L.sum_of_squares, q, y; name = "the sum of a function of the cells")
+    groups = [[0.2, 0.7], Float64[], [-1.2]]
+    check(L.shared_in_a_group, [0.4, -0.2, 0.5], groups; name = "shared work in a group")
+    check(L.log_of_a_group, [0.3, -0.2], [[0.2, 0.7], [0.1], [-1.2]]; name = "`log` of the sum of a group")
+    check(L.counts, q, [UInt8[200, 2, 255], UInt8[], UInt8[3]], Int32[3, 70_000, -2]; name = "whole numbers of few bits", js = false)
+    check(L.lazy, q, [0.4]; name = "a branch, one cell")
+    check(L.Single.lazy, Float32.(q), Float32.(y); name = "a branch, Float32", tolerance = 1.0f-5, js = false, steps = 1e-2)
+
+    for kernel in (:under_log, :times_a_number, :by_index)
+        check(getglobal(L, kernel), [0.3, -0.2, 0.5], [0.5, -1.0], [0.4, 1.3, -0.6]; name = "plates three deep: $kernel")
+    end
+    for kernel in (:loop_beside_an_if, :scan_beside_an_if, :called_loop_beside_an_if)
+        @test_throws "a loop in the cell of a plate" gradient(getglobal(L, kernel))
+    end
+    @test_throws "a plate over a Matrix{Float64}" gradient(L.matrix_of_cells)
+    check(L.plate_without_gradient, q, y, [0.4, 1.3, -0.6]; name = "a plate without a gradient in a cell")
+    let data = (y, [0.4, 1.3, -0.6])
+        value, slopes = prepare(gradient(L.any_plate_without_gradient))(q, data...)
+        reference, expected = ad_value_and_gradient_kernel(L.any_plate_without_gradient, AutoEnzyme(); active = :q, want = :lp)(q, data...)
+        @test value ≈ reference && slopes ≈ expected
+    end
+    # The inner plate makes no array. What is left is the gradient's own array, which the
+    # core does not use again where a cell calls a function it cannot read.
+    @test bytes_of_many(L.any_plate_without_gradient, q, toy(7, 0.7), toy(3, 0.1)) ==
+        bytes_of_many(L.any_plate_without_gradient, q, toy(1000, 0.7), toy(1000, 0.1))
+    # Cells that are all `-0.0`: the sign of the total decides between two infinities.
+    zeros_below = ([1.0, 0.0], [-1.0, -2.0])
+    native(kernel) = prepare(kernel; have = (:q, :y), want = :lp)(zeros_below...)
+    ours(kernel) = first(prepare(gradient(kernel))(zeros_below...))
+    @test ours(L.sum_alone) === native(L.sum_alone) === Inf
+    @test ours(L.sum_and_a_cell) === native(L.sum_and_a_cell) === Inf
+    for kernel in (:dotted_beside_a_tuple, :dotted_beside_a_reference)
+        @test_throws "neither a number nor an array" gradient(getglobal(L, kernel))
+    end
+    @test_throws "an array that has no name" gradient(L.dotted_beside_a_constant)
+    rows = [sin(0.3i * j) for i in 1:7, j in 1:2]
+    check(L.regression, q, rows, y; name = "a second array with a gradient")
+    check(L.regression_first, q, rows, y; name = "a first array with a gradient")
+    @test_throws DimensionMismatch prepare(gradient(L.regression))(q, rows, y[1:6])
+    many = toy(1000, 0.7)
+    for kernel in (:lazy, :active_condition, :shared, :read_twice, :one_scale, :one_log_scale)
+        @test bytes_of_many(getglobal(L, kernel), q, many) == 0
+    end
+    @test bytes_of_many(L.weighted, q, many, many) == 0
+    @test bytes_of_many(L.scale_per_row, [0.3, -0.4, 0.2], many, [1 + i % 2 for i in 1:1000]) == 0
+    check(L.sides, [0.3, 0.2], y; name = "a branch that all cells share")
+    check(L.sides, [0.3, -0.2], y; name = "a branch that all cells share, the other side")
+    check(L.Single.sides, [0.3f0, 0.2f0], Float32.(y); name = "a branch that all cells share, Float32", tolerance = 1.0f-5, js = false, steps = 1e-2)
+    check(L.one_scale, q, y; name = "the normal law, one scale")
+    check(L.one_log_scale, q, y; name = "the normal law, one log scale")
+    check(L.scale_per_row, [0.3, -0.4, 0.2], y, [1, 2, 2, 1, 1, 2, 1]; name = "the normal law, a scale for each row")
+    check(L.log_scale_per_row, q, y, toy(7, 0.1); name = "the normal law, a log scale for each row")
+
+    call(kernel, args...; kw...) = prepare(gradient(kernel; kw...))(args...)
+    # `z` is 0 in every cell there, and the third stands at the location: the side that
+    # it does not take has the slope `NaN`.
+    at_location = [0.5, -1.0, 0.3, 2.0]
+    for args in (([0.3, 1500.0], at_location), ([0.3, 0.0], at_location, fill(1500.0, 4)))
+        value, slopes = call(length(args) == 2 ? L.one_log_scale : L.log_scale_per_row, args...)
+        @test isapprox(value, 4 * (-1500 - log(2pi) / 2); rtol = 1e-14) && slopes == [0.0, -4.0]
+    end
+    @test call(L.one_log_scale, q, Float64[]) == (0.0, [0.0, 0.0])
+    none = Float64[]
+    @test call(L.lazy, q, none) == (0.0, [0.0, 0.0])
+    @test call(L.mixture, q, none) == (0.0, [0.0, 0.0])
+    @test call(L.ragged, q, Vector{Float64}[]) == (0.0, [0.0, 0.0])
+    # `log(-1)` and a division by zero in the shared work do not run without a cell.
+    @test call(L.shared, [-1.0, 0.0], none) == (0.0, [1.0, 0.0])
+    # In no group is there a cell: neither `log(-1)` nor `q[3]` is reached.
+    @test call(L.shared_in_a_group, [-1.0, 0.5], [none, none]) == (0.5, [0.0, 1.0])
+    # One group without cells: the value is `-Inf`, and the slopes are those of the others.
+    value, slopes = call(L.log_of_a_group, [0.3, -0.2], [[0.2, 0.7], none])
+    @test value == -Inf && slopes ≈ last(call(L.log_of_a_group, [0.3, -0.2], [[0.2, 0.7]]))
+    # `NaN` takes the second side and stays.
+    value, slopes = call(L.lazy, q, [0.5, NaN])
+    @test isnan(value) && slopes[1] == log(0.5) && isnan(slopes[2])
+    @test_throws DimensionMismatch call(L.matrix_reads, X, X, [1, 2], [1])
+    @test_throws BoundsError call(L.matrix_reads, X, X, [4], [1])
+    @test_throws "a plate whose cells give a Vector{Float64}" gradient(L.cells_of_cells)
+    # One loop for each side of a branch that all cells share. A loop that only adds up
+    # may do so in any order; one that writes into an array would allocate it then.
+    printed(kernel) = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+    @test count("for ", printed(L.one_log_scale)) == 2 == count("simdloop", printed(L.one_log_scale))
+    @test count("for ", printed(L.lazy)) == 1 && !occursin("simdloop", printed(L.lazy))
+    # One array for the gradient, however many groups there are, and none for the cells.
+    source = join((string(r.source) for r in plan(gradient(L.ragged)).recipes), "\n")
+    @test count("zeros(", source) == 1
+end
+check_webgpu("a branch that each cell decides", LoopedPlates.Single.lazy, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
+check_webgpu("a branch that all cells share", LoopedPlates.Single.sides, [0.3f0, 0.2f0], Float32.(toy(7, 0.7)))
+check_webgpu("a branch that all cells share, the other side", LoopedPlates.Single.sides, [0.3f0, -0.2f0], Float32.(toy(7, 0.7)))
+check_webgpu("a plate in a plate", LoopedPlates.Single.mixture, Float32.(toy(3, 0.4)), Float32.(toy(7, 0.7)))
