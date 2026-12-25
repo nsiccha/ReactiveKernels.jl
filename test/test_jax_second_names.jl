@@ -1,3 +1,4 @@
+using LinearAlgebra: Diagonal, Symmetric
 using ReactiveKernels, Test
 
 isdefined(@__MODULE__, :rk_jax_evaluate) || include("jax_python.jl")
@@ -2150,4 +2151,293 @@ end
     refused(:(let a = copy(x), o = (; f = second_default_sum!); o.f(a) end), "leaves out the keyword `b`")
     refused(:(let a = copy(x), o = (; k = 2.0); second_default_by!(a; o...) end), "the keyword argument `o...`")
     @test second_compared(jax_second_handed_on, [1.0, 3.0, 4.0]).y == 11.0 .+ [2.0, 6.0, 8.0]
+end
+
+# An index vector that the kernel is given may have one position twice. In Julia both
+# places of the view are then one entry; the translation has two, and says so when it runs.
+@traceable second_add_one!(v) = begin
+    v .+= 1
+    nothing
+end
+@traceable second_add_at!(w, at) = begin
+    v = view(w, at)
+    v .+= 1
+    nothing
+end
+@kernel jax_second_indexed(x::Vector{Float64}, ix::Vector{Int}) = begin
+    all_at_once = let a = copy(x), v = view(a, ix); v .+= 1; a end
+    one = let a = copy(x), v = view(a, ix); v[1] = 7.0; collect(v) end
+    loop = let a = copy(x), v = view(a, ix); for k in 1:2, i in eachindex(v); v[i] += k; end; a end
+    helper = let a = copy(x), v = view(a, ix); second_add_one!(v); a end
+    inside = let a = copy(x); second_add_at!(a, ix); a end
+    columns = let a = x .* x', v = view(a, :, ix); v .*= 2; vec(a) end
+    computed = let a = copy(x), k = map(i -> i + 0, ix), v = view(a, k); v .+= 1; a end
+    views = let a = copy(x); @views a[ix] .+= 1; a end
+end
+# Julia's values with a repeat too: nothing is written through the view, or not here, or
+# the index cannot have one.
+@kernel jax_second_indexed_apart(x::Vector{Float64}, ix::Vector{Int}) = begin
+    into_the_array = let a = copy(x), v = view(a, ix); a .+= 1; collect(v) end
+    entry_of_the_array = let a = copy(x), v = view(a, ix); a[1] = 7.0; collect(v) end
+    copied = let a = copy(x); a[ix] .+= 1; a end
+    not_taken = let a = copy(x), v = view(a, ix); if x[1] > 100; v .+= 1; end; a end
+    sorted = let a = copy(x), k = sortperm(x), v = view(a, k); v .+= 1; a end
+    range = let a = copy(x), v = view(a, 1:2); v .+= 1; a end
+end
+@testset "a store through a view whose index has a position twice" begin
+    x = [1.0, 3.0, 2.0]
+    checks(source) = count("_rk_positions_apart(", string(source)) - count("def _rk_positions_apart(", string(source))
+    names = Tuple(o.name for o in outputs(jax_second_indexed))
+    sources = [jax_source(jax_second_indexed; want) for want in names]
+    # One check for each view, and none in a loop.
+    @test all(==(1), map(checks, sources))
+    loop = string(sources[findfirst(==(:loop), names)])
+    @test findlast("_rk_positions_apart(", loop).start < findfirst("def loop_body", loop).start
+    names_apart = Tuple(o.name for o in outputs(jax_second_indexed_apart))
+    apart = jax_source(jax_second_indexed_apart; want = names_apart)
+    @test checks(apart) == 1
+    if rk_jax_available()
+        for ix in ([3, 1, 2], [2, 1])
+            native = prepare(jax_second_indexed; want = names)(copy(x), copy(ix))
+            emitted = rk_jax_evaluate(jax_source(jax_second_indexed; want = names), :kernel, (x, ix)).value
+            for (name, n, e) in zip(names, native, emitted)
+                @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
+            end
+        end
+        native = prepare(jax_second_indexed_apart; want = names_apart)(copy(x), [1, 1, 3])
+        emitted = rk_jax_evaluate(apart, :kernel, (x, [1, 1, 3])).value
+        for (name, n, e) in zip(names_apart, native, emitted)
+            @test (name, vec(collect(Float64, e))) == (name, vec(collect(Float64, n)))
+        end
+        for source in sources
+            message = try
+                rk_jax_evaluate(source, :kernel, (x, [1, 1, 3]))
+                "no error"
+            catch err
+                sprint(showerror, err)
+            end
+            @test occursin("has a position twice", message)
+        end
+    else
+        @test_skip rk_jax_available()
+    end
+end
+
+# An array that a call gives back, wraps, or puts into a list or a record, and lists that a
+# loop fills.
+@traceable second_handed_back(u) = u
+@traceable second_put_again(u) = begin r = [u, 2 .* u]; r[2] = u; r end
+@traceable second_put_in_a_loop(u) = begin r = [2 .* u, 3 .* u]; for k in 1:2; r[k] = u; end; r end
+@traceable second_moved(u) = begin r = [u, 2 .* u]; r[1] = 3 .* u; r[2] = u; r end
+@traceable second_made_in_a_loop(u) = begin r = [2 .* u, 3 .* u]; for k in 1:2; q = k .* u; r[k] = q; end; r end
+@traceable second_one_place(u) = begin r = [2 .* u, 3 .* u]; for k in 1:2; r[1] = u; end; r end
+@traceable second_perhaps(u) = begin r = [2 .* u, 3 .* u]; if u[1] > 0; r[1] = u; end; r end
+@traceable second_perhaps_replaced(u) = begin r = [2 .* u, u]; if u[1] > 0; r[1] = u; end; r[1] = 3 .* u; r end
+@traceable second_perhaps_twice(u) = begin r = [2 .* u, 3 .* u]; if u[1] > 0; r[1] = u; r[2] = u; end; r end
+@traceable second_perhaps_other(u) = begin r = [u, 3 .* u]; if u[1] > 0; r[2] = u; end; r end
+@traceable second_two_fields(u) = (; p = u, q = u)
+@traceable second_two_arrays(u) = (; p = u, q = 2 .* u)
+@traceable second_field_and_other!(s) = begin w = s.p; w .+= 1; sum(s.q) end
+@kernel jax_second_through_calls(x::Vector{Float64}) = begin
+    back = let a = copy(x), b = second_handed_back(a); b .+= 1; sum(a) end
+    from_list = let a = copy(x), b = get([a], 1, x); b .+= 1; sum(a) end
+    default = let a = copy(x), b = get([2 .* x], 5, a); b .+= 1; sum(a) end
+    # Nothing is shared.
+    not_the_default = let a = copy(x), b = get([2 .* x], 1, a); a .+= 1; sum(a) + sum(b) end
+    only_read = let a = copy(x), r = [a, 2 .* x], b = get(r, 1, x); r[2] .+= 1; sum(a) + sum(b) + sum(r[2]) end
+    number = let a = copy(x), b = get(a, 2, 0.0), c = get(() -> 0.0, a, 7); a .+= 1; b + c + sum(a) end
+    tuple = let a = copy(x), t = ntuple(k -> k .* a, Val(2)), b = t[1]; b .+= 1; sum(a) + sum(t[2]) end
+    moved = let a = copy(x), r = second_moved(a); r[1] .+= 1; sum(r[2]) end
+    made = let a = copy(x), r = second_made_in_a_loop(a); r[1] .+= 1; sum(r[2]) end
+    one_place = let a = copy(x), r = second_one_place(a); r[1] .+= 1; sum(r[2]) end
+    fields = let a = copy(x), s = second_two_arrays(a); second_field_and_other!(s) end
+    wrapped = let a = copy(x), d = Diagonal(a), b = 2 .* a; b .+= 1; sum(d * b) end
+    wrapped_before = let a = copy(x), y = Diagonal(a) * x; a .+= 1; sum(y) + sum(a) end
+    scaled = let a = copy(x), r = [copy(x), 2 .* x]
+        for k in 1:2; r[k] = 2 .* a; end
+        r[1] .+= 1
+        sum(r[2])
+    end
+    copied = let a = copy(x), r = [copy(x), 2 .* x]
+        for k in 1:2; r[k] = copy(a); end
+        r[1] .+= 1
+        sum(r[2]) + sum(a)
+    end
+end
+@testset "an array that a call gives back, wraps or puts into something" begin
+    native = second_compared(jax_second_through_calls, [1.0, 2.0, 4.0])
+    @test (native.back, native.from_list, native.default, native.not_the_default) == (10.0, 10.0, 10.0, 24.0)
+    @test (native.only_read, native.number) == (31.0, 12.0)
+    @test (native.tuple, native.moved, native.made, native.fields, native.one_place) == (21.0, 7.0, 14.0, 14.0, 21.0)
+    @test (native.wrapped, native.wrapped_before, native.scaled, native.copied) == (49.0, 31.0, 14.0, 14.0)
+    # Each is one that JAX emission once gave the old values of an array.
+    refused(ex, message) = begin
+        spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}) = begin
+            y = $ex
+        end))
+        found = try
+            jax_source(spec; want = :y)
+            "translated"
+        catch e
+            e isa JAXEmissionError ? sprint(showerror, e) : rethrow()
+        end
+        @test (ex, occursin(message, found) ? message : found) == (ex, message)
+    end
+    shared(n) = "writes into an array that `$n` shares, and `$n` is read afterwards"
+    refused(:(let a = copy(x), d = Diagonal(a); a .+= 1; sum(d) end), shared(:d))
+    refused(:(let a = x .* x', d = Symmetric(a); a[1, 2] = 9.0; sum(d) end), shared(:d))
+    refused(:(let a = copy(x), t = ntuple(k -> a, Val(2)), b = t[1]; b .+= 1; sum(t[2]) end), "writes into an array that")
+    # `get` gives an entry of the list or what stands in for it: `b` may be either.
+    for value in (:(get(r, 1, x)), :(get(r, length(x) - 2, x)), :(get(() -> 3 .* x, r, 1)), :(get(() -> a, [2 .* x], length(x))),
+                  :(get([a, 2 .* x], length(x) - 2, x)), :(get(g, r, 5)))
+        refused(:(let a = copy(x), g = () -> a, r = [a, 2 .* x], b = $value; b .+= 1; sum(a) end), shared(:a))
+    end
+    refused(:(let a = copy(x), r = [a, 2 .* x], b = get(r, 1, x); a .+= 1; sum(b) end), shared(:b))
+    refused(:(let a = copy(x), r = second_put_again(a); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(let a = copy(x), r = second_put_in_a_loop(a); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    # A branch may put it at a second place, or only at one.
+    for helper in (:second_perhaps_twice, :second_perhaps_other)
+        refused(:(let a = copy(x), r = $helper(a); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    end
+    for helper in (:second_perhaps, :second_perhaps_replaced)
+        refused(:(let a = copy(x), r = $helper(a); r[1] .+= 1; sum(r[2]) end), "translated")
+    end
+    refused(:(let a = copy(x), s = second_two_fields(a); second_field_and_other!(s) end), "gives the function as `s` too")
+    # A loop puts one array at each place, or the array of the place before.
+    filled(value, store) = :(let a = copy(x), o = (; q = a), r = [copy(x), 2 .* x], f = w -> (w .+= 1; nothing)
+        for k in 1:2; r[k] = $value; end
+        $store
+        sum(r[2])
+    end)
+    for value in (:(second_handed_back(a)), :(vec(a)), :(o.q)), store in (:(r[1] .+= 1), :(f(r[1])))
+        refused(filled(value, store), shared(:r))
+    end
+    for store in (:(r[1] .+= 1), :(f(r[1])))
+        refused(:(let r = [copy(x), 2 .* x, 3 .* x], f = w -> (w .+= 1; nothing)
+            for k in 2:3; r[k] = r[k-1]; end
+            $store
+            sum(r[3])
+        end), shared(:r))
+    end
+end
+
+# A counter that a `while` loop steps one way is at another position in each pass, as the
+# variable of a `for` loop is.
+@kernel jax_second_counters(x::Vector{Float64}) = begin
+    up = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 1
+        while k <= 3; s += f(view(a, :, k)); k += 1; end
+        s
+    end
+    down = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 3
+        while k >= 1; s += f(view(a, :, k)); k = k - 1; end
+        s
+    end
+    typed = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k::Int = 1
+        while k <= 3; s += f(view(a, :, k)); k += 1; end
+        s
+    end
+    first = let a = x .* x', f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 0
+        while k < 3; k += 1; s += f(view(a, :, k)); end
+        s
+    end
+    list = let r = [copy(x), 2 .* x], f = w -> begin w .+= 1; sum(w) end, s = 0.0, k = 1
+        while k <= 2; s += f(r[k]); k += 1; end
+        s
+    end
+    # `fill` of an array is a list that has it at each place.
+    filled = let r = fill(2 .* x, 3), s = 0.0
+        for k in 1:3; s += k * sum(r[k]); end
+        s
+    end
+end
+@traceable second_calls_itself(r, n) = n == 0 ? sum(r) : second_calls_itself(2 .* r, n - 1)
+# The length of `fill(x, n)` is an argument, a length or a number that the data give.
+@traceable second_filled_first(x, n) = begin
+    r = fill(x, n)
+    sum(r[1])
+end
+@traceable second_filled_rows(x, n) = begin
+    r = fill(x, n)
+    s = 0.0
+    for k in 1:n; s += k * sum(r[k]); end
+    s
+end
+@traceable second_filled_replaced(x, n) = begin
+    r = fill(x, n)
+    r[1] = 5 .* x
+    sum(r[1]) + 10 * sum(r[2])
+end
+@traceable second_filled_store(x, n) = begin
+    r = fill(x, n)
+    r[1] .+= 1
+    sum(r[2])
+end
+@kernel jax_second_filled(x::Vector{Float64}) = begin
+    as_long = second_filled_first(x, 3)
+    longer = second_filled_first(x, 4)
+    weighted = second_filled_rows(x, 4)
+    by_length = second_filled_rows(x, length(x))
+    replaced = second_filled_replaced(x, 3)
+    selected = second_filled_rows(x[x .> 1.5], 3)
+    counted = sum(fill(x, length(x[x .> 1.5]))[1])
+    # Two rows of the three that the array has room for.
+    stacked = sum(stack(fill(x, length(x[x .> 1.5]))))
+    mapped = sum(map(sum, fill(x, length(x[x .> 1.5]))))
+    lengths = let r = fill(x, 4); length(r) + 10 * length(r[2]); end
+    cells = plate(x, Ref(x)) do xi, u; xi * second_filled_first(u, 2); end
+    in_cells = sum(cells)
+end
+@testset "counters of `while` loops, `fill` of an array and functions that call themselves" begin
+    native = second_compared(jax_second_counters, [1.0, 2.0, 4.0])
+    @test values(native) == (58.0, 58.0, 58.0, 58.0, 27.0, 84.0)
+    native = second_compared(jax_second_filled, [1.0, 2.0, 4.0])
+    @test values(native) == (7.0, 7.0, 70.0, 42.0, 105.0, 36.0, 7.0, 14.0, 14.0, 34, 49.0)
+    refused(ex, message) = begin
+        spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}) = begin
+            y = $ex
+        end))
+        found = try
+            jax_source(spec; want = :y)
+            "translated"
+        catch e
+            e isa JAXEmissionError ? sprint(showerror, e) : rethrow()
+        end
+        @test (ex, occursin(message, found) ? message : found) == (ex, message)
+    end
+    # Two stores at one position, by what the loop does or may do with its counter.
+    counted(start, condition, body...) = :(let a = x .* x', b = copy(x), r = [b, b], s = 0.0, n = 0, m = length(x) - 3
+        f = w -> begin w .+= 1; sum(w) end
+        $start
+        while $condition; $(body...); end
+        s + sum(a[:, 1])
+    end)
+    column, place = :(s += f(view(a, :, k))), :(s += f(r[k]))
+    shared(name) = "writes into an array that `$name` shares, and `$name` is read afterwards"
+    refused(counted(:(k = 1), :(k <= 3), column, :(k += 1)), shared(:a))
+    refused(counted(:(k = 1), :(k <= 2), place, :(k += 1)), shared(:r))
+    for (condition, body) in ((:(k <= 2), (column, column, :(k += 1))),
+                              (:(n < 4), (column, :(k += 1), column, :(k -= 1), :(n += 1))),
+                              (:(n < 4), (column, :(if n > 1; k += 1; end), :(n += 1))),
+                              (:(n < 3), (column, :(k += m), :(n += 1))),
+                              (:(n < 3), (column, :(k += 1), :(k = 1), :(n += 1))))
+        ex = counted(:(k = 1), condition, body...)
+        # Only the loop itself reads the columns.
+        ex.args[2].args[end] = :s
+        refused(ex, shared(:a))
+    end
+    again = :(let a = x .* x', s = 0.0
+        f = w -> begin w .+= 1; sum(w) end
+        for j in 1:2
+            k = 1
+            while k <= 3; s += f(view(a, :, k)); k += 1; end
+        end
+        s
+    end)
+    refused(again, shared(:a))
+    refused(:(let a = copy(x), r = fill(a, 2); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(let a = copy(x), n = length(x), r = fill(a, n); r[1] .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(let a = copy(x), n = length(x), r = fill(a, n); a .+= 1; sum(r[2]) end), shared(:r))
+    refused(:(second_filled_store(copy(x), 3)), shared(:r))
+    refused(:(let a = copy(x); sum(fill(a, 2, 3)[2, 3]) end), "`fill` of this array has no JAX translation")
+    refused(:(second_calls_itself(x, 2)), "the function `second_calls_itself` calls itself")
 end

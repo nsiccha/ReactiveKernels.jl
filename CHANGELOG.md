@@ -22,6 +22,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.326
+
+- **Fixed, wrong results:** in `jax_source`, a store through a view at an index vector,
+  `v = view(a, ix); v .+= 1` or `@views a[ix] .+= 1`, checks when the module runs that
+  `ix` names no position twice, and raises where it does. In Julia both places of such a
+  position are one entry. The module gave other values, without an error. The check is
+  made where the store is, once before a loop, and not for an index that the source
+  shows to have no repeats, as a range or `sortperm(x)`.
+- **Fixed, wrong results:** in `jax_source`, more ways to get a second name of an array
+  are known, where that name kept the old values without an error. `b = f(a)` of a helper
+  that returns its argument gives `a` the stores into `b`. The kernel is refused where
+  `b = get(list, k, c)`, a wrapper such as `Diagonal(a)`, `ntuple(k -> a, Val(2))`, a list
+  that a helper builds and then changes, a record with one array in two fields, or a loop
+  such as `for k in 2:n; r[k] = r[k-1]; end` leaves an array under a name that no statement
+  can give the store.
+- **Fixed, wrong results:** in `jax_source`, a list of arrays keeps the lengths of its rows
+  after an `if` that replaces one of them or writes into one, `if c; r[1] = 5 .* x; end`.
+  `sum(r[1])` then counted only as many entries as the list has rows, `length(r[2])` gave
+  all lengths, and `sum(r[2])` raised a Python error.
+- **Fixed:** in `jax_source`, a `while` loop that steps its own counter, `k += 1`, and in
+  which a local function writes into column `k` translates again, as a `for` loop does. It
+  was refused since 0.2.316.
+- **Fixed, wrong results:** `jax_source` translates `fill(x, n)` of a vector as the list of
+  `n` times that vector, for any `n` that an allocation takes. The module spread the entries
+  of `x` over the places instead: a wrong value without an error where `n` is `length(x)`,
+  and an error when it ran elsewhere. A function that calls itself is refused with a message,
+  instead of a `StackOverflowError`.
+
 ## 0.2.325
 
 - **New:** `flatppl_source` translates more plates whose cells read arrays.
