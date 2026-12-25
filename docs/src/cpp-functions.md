@@ -41,7 +41,7 @@ holds another value. It also names a body that assigns a local of the scope
 around it, a destructured, optional, keyword or splatted parameter, and a call
 with other argument counts or types than the function declares.
 
-From 0.2.333 a local function with a name may have default arguments and keywords, as in
+From 0.2.336 a local function with a name may have default arguments and keywords, as in
 `g(a, p = 2a; q = 1.0) = a * p + q`. A default is computed at the call, from the arguments
 before it. The name needs one definition, and every use of it must be a call after that:
 for `map(g, x)`, write `map(a -> g(a), x)`.
