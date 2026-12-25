@@ -2740,8 +2740,11 @@ Base.@nospecializeinfer function _ad_call(
     active_selector = _ad_active_selector(kernel, active)
     _ad_validate_kernel(kernel, active_selector, resolved;
                         scalar_output, retain)
-    call, external_values =
-        _ad_kernel_call(kernel, resolved, Val(active_selector), splitting)
+    # Looked up when it runs. Inferred here, for no kernel in particular, it
+    # brought a version of the lowering it can reach into the image, and this
+    # function with it depended on calls other packages add methods to.
+    call, external_values = Base.inferencebarrier(_ad_kernel_call)(
+        kernel, resolved, Val(active_selector), splitting)
     call = _ad_packed_operands_call(call, active_selector,
         (_ad_box_plan(resolved, Val(_ad_plan_position(kernel)))..., external_values...))
     constant = _ad_constant_outputs(
