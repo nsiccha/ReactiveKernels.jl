@@ -8,6 +8,7 @@ import Enzyme
 
 module Plates
 using ReactiveKernels
+using ReactiveKernels: rk_log1pexp
 using LinearAlgebra: dot
 const V, M = Vector{Float64}, Matrix{Float64}
 
@@ -232,6 +233,14 @@ end
     end
     lp::Float64 = sum(q .* logs)
 end
+# Calls of a rule that ReactiveKernels owns: for each cell, and one all cells share.
+@kernel owned_rule(q::V, y::V) = begin
+    cells = plate(y) do yi
+        eta = q[1] + q[2] * yi
+        yi * eta - rk_log1pexp(eta) + yi * rk_log1pexp(q[2])
+    end
+    lp::Float64 = sum(cells)
+end
 # `exp` inside the cells of a number from outside the plate, and of a constant.
 @kernel outer_log_scale(q::V, y::V) = begin
     t = q[2]
@@ -377,6 +386,7 @@ end
     check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
     check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
     check(Plates.outer_log_scale, [0.3, -0.2], y; name = "`exp` of a number from outside")
+    check(Plates.owned_rule, [0.3, -0.2], y; name = "an owned rule in the cells")
     check(Plates.shared_arithmetic, [0.3, -0.2], y; name = "shared arithmetic inside the cells")
     check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
     check(Plates.only_the_entry, toy(4, 0.4); name = "the entry itself")
@@ -438,6 +448,7 @@ end
     end
     @test call(Plates.shared_branch, [Inf, NaN], Float64[], true) == (0.0, [0.0, 0.0])
     @test call(Plates.shared_array, [Inf, 1.0], Int[], Float64[]; types = (; group = Vector{Int})) == (0.0, [0.0, 0.0])
+    @test call(Plates.owned_rule, [0.3, Inf], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.outer_log_scale, [0.3, 800.0], Float64[]) == (0.0, [0.0, 0.0])
     @test call(Plates.constant_scale, [0.3], Float64[]) == (0.0, [0.0])
     @test call(Plates.first_of_another, [0.3], Float64[], Float64[]) == (0.0, [0.0])

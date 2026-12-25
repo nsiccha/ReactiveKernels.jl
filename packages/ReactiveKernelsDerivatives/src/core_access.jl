@@ -110,3 +110,37 @@ function scalar_partials(f, result::Symbol, args::Vector{Any})
         nothing
     end
 end
+
+"The global name of the function `f`, or `nothing` when it has none."
+function_name(f) = RK._const_call_ref(f)
+
+"A number whose derivatives ReactiveKernels owns, as one graph with its value."
+const OwnedRule = RK.ScalarDerivativeRule
+
+"""
+    rule_cut(rule, flags) -> (; names, steps, results)
+
+The graph of an owned rule for its value and its derivatives in the flagged
+inputs. `names` are its inputs, and `results` the names of the value and of those
+derivatives. A step has a `kind`: `:call` runs `what` on `args` and sets `output`,
+`:declare` gives `output` the type `what`, and `:check` runs a check of `args`.
+"""
+function rule_cut(rule::RK.ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts}, flags) where {Name,N,Inputs,Primal,Cuts}
+    mask = RK._activity_mask(flags, 1)
+    names, body, results = Cuts[mask]
+    operations = getfield(rule, :cut_ops)[mask]
+    steps = map(body) do (output, op, args)
+        op === :local ? (; kind = :declare, output, what = RK._rule_step_declared_type(args), args = ()) :
+            output === nothing ? (; kind = :check, output, what = RK._rule_step_check(op), args) :
+            (; kind = :call, output, what = operations[op], args)
+    end
+    (; names, steps, results)
+end
+
+"The source of a graph's operation, as `recipe_statement` gives it, or `nothing` for a plain function."
+function operation_source(op)
+    f = op isa RK._KernelSourceOp ? getfield(op, :f) : op
+    f isa Union{RK._KernelSource,RK._KernelSplit} || return nothing
+    names, body, captures = RK.Emission.operation_body(refuse, f)
+    (; names, body, module_ = RK.Emission.record_module(f), captures)
+end

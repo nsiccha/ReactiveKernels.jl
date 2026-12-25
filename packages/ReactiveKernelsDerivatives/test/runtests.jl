@@ -6,4 +6,5 @@ using Test
     include("checks.jl")
     include("repeated.jl")
     include("plates.jl")
+    include("rules.jl")
 end
