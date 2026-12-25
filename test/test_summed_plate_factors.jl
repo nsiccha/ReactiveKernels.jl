@@ -1173,7 +1173,11 @@ end
     end
     total::Float64 = sum(rows)
 end
-# The same lines as statements of the cell, without a block around them.
+# The same lines as statements of the cell, without a block around them. A
+# statement of a cell is a recipe: where nothing reads it, nobody computes it,
+# with and without `simplify`, so `statement_unread` and
+# `shared_statement_unread` throw for no input. One that an arm reads is
+# computed for every cell.
 @kernel statement_unread(y::Vector{Float64}, q::Vector{Float64}) = begin
     rows = plate(y) do yi
         t = sqrt(yi * q[1])
@@ -1227,7 +1231,6 @@ end
 
     @testset "$name" for (name, spec, expected) in (
             ("a block's line read in an arm", line_read_in_an_arm, 0.25 * sum(sqrt.(1.5 .* positive))),
-            ("a statement that nothing reads", statement_unread, 0.25 * sum(positive)),
             ("a statement read in an arm", statement_read_in_an_arm, 0.25 * sum(sqrt.(1.5 .* positive))))
         @test throws(spec, y, q)
         ours, written = both(spec, positive, q)
@@ -1251,20 +1254,27 @@ end
 
     @testset "a shared line" begin
         negative = [-1.5, 0.25]
-        for (spec, args) in ((shared_line_in_the_other_arm, (1.0,)), (shared_line_in_the_other_arm, (-1.0,)),
-                             (shared_statement_unread, ()))
-            @test throws(spec, positive, negative, args...)
+        for s in (1.0, -1.0)
+            @test throws(shared_line_in_the_other_arm, positive, negative, s)
             # Without a cell nothing computes the line.
-            @test both(spec, Float64[], negative, args...) == (0.0, 0.0)
+            @test both(shared_line_in_the_other_arm, Float64[], negative, s) == (0.0, 0.0)
         end
         ours, written = both(shared_line_in_the_other_arm, y, q, 1.0)
         @test ours ≈ written ≈ 0.25 * sum(y)
         ours, written = both(shared_line_in_the_other_arm, y, q, -1.0)
         @test ours ≈ written ≈ 3 * sqrt(1.5)
-        ours, written = both(shared_statement_unread, y, q)
-        @test ours ≈ written ≈ 0.25 * sum(y)
         @test _factored(prepare(shared_line_in_the_other_arm))
-        @test _factored(prepare(shared_statement_unread))
+    end
+
+    @testset "a statement that nothing reads is not computed" begin
+        negative = [-1.5, 0.25]
+        for (spec, args) in ((statement_unread, (y, q)), (shared_statement_unread, (y, q)),
+                             (shared_statement_unread, (positive, negative)))
+            ours, written = both(spec, args...)
+            @test ours ≈ written ≈ args[2][2] * sum(args[1])
+            @test _factored(prepare(spec))
+        end
+        @test both(statement_unread, Float64[], q) == (0.0, 0.0)
     end
 
     @testset "an unread line inside an arm" begin
@@ -1314,20 +1324,9 @@ end
     end
     total::Float64 = sum(rows)
 end
-# An arm sets a name of the cell again, and code behind the arm reads it.
-@kernel name_set_again_in_an_arm(y::Vector{Float64}, q::Vector{Float64}) = begin
-    rows = plate(y) do yi
-        t = yi
-        u = if yi > 0
-            t = 2.0 * yi
-            t * q[1]
-        else
-            0.0
-        end
-        q[2] * (t + u)
-    end
-    total::Float64 = sum(rows)
-end
+# An arm sets a name of the cell again, and code behind the arm reads it. The
+# cell is one block: as statements of the cell, `@kernel` refuses the second
+# assignment, because a cell's statements are recipes.
 @kernel name_set_again_in_a_block(y::Vector{Float64}, q::Vector{Float64}) = begin
     rows = plate(y) do yi
         begin
@@ -1365,6 +1364,7 @@ end
         ours, written = both(spec, positive, q)
         @test ours ≈ written ≈ 0.25 * sum(positive)
         @test both(spec, Float64[], q) == (0.0, 0.0)
+        @test _factored(prepare(spec))
     end
 
     @testset "in a `let`, read behind a shared condition" begin
@@ -1375,12 +1375,13 @@ end
         ours, written = both(renamed_statement_behind_and, positive, q, 0.0)
         @test ours ≈ written ≈ sum(yi * (sqrt(1.5yi) > 1 ? 1.0 : 0.25) for yi in positive)
         @test both(renamed_statement_behind_and, Float64[], q, 1.0) == (0.0, 0.0)
+        @test _factored(prepare(renamed_statement_behind_and))
     end
 
     # The factored sum went on with the value the name had in front of the arm:
-    # 1.5 where 1.875 is right.
-    @testset "$name" for (name, spec) in (("an arm sets a name again", name_set_again_in_an_arm),
-                                          ("the same in a block", name_set_again_in_a_block))
+    # 1.5 where 1.875 is right. Such a cell keeps its own loop.
+    @testset "an arm sets a name again" begin
+        spec = name_set_again_in_a_block
         ours, written = both(spec, [0.5, 1.0], q)
         @test ours ≈ written ≈ 1.875
         # No cell takes the arm.
@@ -1389,6 +1390,7 @@ end
         ours, written = both(spec, y, q)
         @test ours ≈ written ≈ 0.25 * (2.5 - 1.0 + 10.0)
         @test both(spec, Float64[], q) == (0.0, 0.0)
+        @test !_factored(prepare(spec))
     end
 end
 
