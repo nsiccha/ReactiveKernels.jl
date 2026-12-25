@@ -19,6 +19,10 @@ include("example_models.jl")
 
 # --- all obstacles of one kernel --------------------------------------------------------
 
+# The census follows a type here that the package does not follow yet; its call failed, not the package's.
+const COULD_NOT_FOLLOW = "the census could not follow: "
+const UNMATCHED = Ref(0)     # bodies whose inputs are not those of their plate or scan
+
 struct Obstacle
     place::String        # "" for the kernel itself, "plate" or "scan" for a body, "plate/plate" …
     cause::String
@@ -60,7 +64,7 @@ end
 function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "", guessed = false)
     found = Obstacle[]
     note(message) = push!(found, Obstacle(place, cause(message), message, guessed))
-    note(e::Exception) = note(e isa GradientError ? e.message : "CRASH: " * first(sprint(showerror, e), 200))
+    note(e::Exception) = note(e isa GradientError ? e.message : COULD_NOT_FOLLOW * first(sprint(showerror, e), 200))
     mods = unique!(Module[s.module_ for s in map(RKD.recipe_statement, p.recipes) if s !== nothing])
     b = RKD.Builder(length(mods) == 1 ? only(mods) : RKD)
     values = Dict{Any,Any}()
@@ -87,6 +91,7 @@ function obstacles(p::Plan, active::Vector{Bool}, types::Vector{Type}, place = "
             kind = recipe_kind(r)
             body = kind === :plate ? plate_body(r) : scan_body(r)
             matched = length(body.have) == length(inputs)
+            matched || (UNMATCHED[] += 1)
             inner = matched ? copy(flows) : fill(true, length(body.have))
             kind === :scan && any(flows) && (inner[1] = true)
             inner_types = matched ? body_types(r, input_types) : Type[first(stand_in(RK.valtype(v))) for v in body.have]
@@ -163,12 +168,21 @@ function report_trust(io, rows)
     invented = filter(r -> !isempty(r.found), accepted)
     missed = filter(r -> !any(o -> o.cause == r.first, r.found), refused)
     println(io, "control of the list of obstacles")
+    println(io, lpad(UNMATCHED[], 5), "  plate or scan bodies whose inputs could not be matched, so that their types are guessed")
     println(io, lpad(length(faults), 5), "  models whose obstacles could not be listed")
     foreach(((k, n),) -> println(io, lpad(n, 9), "  ", k), count_by(last, faults))
     println(io, lpad(length(invented), 5), " of ", length(accepted), " accepted models with an obstacle that is not there")
     foreach(r -> println(io, "         ", r.name, ": ", r.structure), invented)
     println(io, lpad(length(missed), 5), " of ", length(refused), " refused models whose first refusal is not in the list")
     foreach(r -> println(io, "         ", r.name, ": ", r.first), missed)
+    # Where the dotted spelling is taken, a plate's body has nothing that is refused.
+    for r in refused
+        endswith(r.name, " (rows)") || continue
+        any(a -> a.name == replace(r.name, "(rows)" => "(arrays)"), accepted) || continue
+        inside = filter(o -> !isempty(o.place), r.found)
+        println(io, "         ", r.name, ", taken as arrays: ", isempty(inside) ? "nothing refused in its body" :
+            join(unique(o.cause for o in inside), "; "))
+    end
     !isempty(refused) && length(faults) >= length(refused) &&
         error("the census listed the obstacles of no model: ", last(first(faults)))
 end
@@ -181,6 +195,9 @@ count_by(f, xs) = (d = Dict{String,Int}(); foreach(x -> (k = f(x); d[k] = get(d,
     sort!(collect(d); by = p -> (-p.second, p.first)))
 
 function census(models, not_built; io = stdout)
+    UNMATCHED[] = 0
+    chosen = filter(m -> !isempty(m.active) && !(only(m.active) in USUAL_NAMES), models)
+    isempty(chosen) || println(io, "active input chosen by its type: ", join((string(m.name, " ", only(m.active)) for m in chosen), ", "))
     rows = map(models) do m
         result, message = Base.invokelatest(outcome, m)
         found = result == "not examined" ? Obstacle[] : Base.invokelatest(all_obstacles, m)

@@ -36,8 +36,9 @@ function density_of(kernel::KernelSpec)
 end
 # The parameters by their usual names, else the first input whose declared type is
 # one of floating-point numbers.
+const USUAL_NAMES = (:unconstrained, :q)
 function position_of(kernel::KernelSpec)
-    for name in (:unconstrained, :q)
+    for name in USUAL_NAMES
         name in kernel.have_names && return (name,)
     end
     p = plan(kernel; want = (density_of(kernel),))
