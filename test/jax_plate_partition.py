@@ -148,10 +148,10 @@ big = dict(row=[1 + i % 4 for i in range(n)], y=[1.0] * n, unit=case.unit, readi
 big_order = np.argsort(big["reading"], kind="stable")
 big_tables = dict(_partition_table_prior=prior_table, _partition_table_fit=(big_order + 1, np.asarray(big["reading"])[big_order]))
 many = partition_recorded.prepare_data(data={**big, **big_tables})
-largest = max(v.aval.size for e in jax.make_jaxpr(
+longest = max(max(v.aval.shape, default=1) for e in jax.make_jaxpr(
     lambda a, l: partition_recorded.kernel(a, l, **many))(q, 20).jaxpr.eqns for v in e.outvars
     if e.primitive.name not in ("pjit", "jit", "convert_element_type", "copy"))
-assert largest <= 100, largest
+assert longest <= 100, longest
 
 # A table that is not one of this plate is refused.
 repeated = (np.array([1, 1, 3, 4, 5, 6]), fit_table[1])

@@ -1150,6 +1150,127 @@ end
         @test isempty(kernel_graph(long_form_function).recipes[2].inputs)
         @test prepare(long_form_function)(1) == 9
 
+        # A parameter is a name of the function's body only: the statement
+        # around it still reads the input that has the same name.
+        inputs(k) = Tuple(v.name for v in only(kernel_graph(k).recipes).inputs)
+        same_name = (
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    g(c) = c + 1.0
+                    g(c)
+                end
+                return y
+            end),
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    function g(c)
+                        c + 1.0
+                    end
+                    g(c)
+                end
+                return y
+            end),
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    g(c::T) where {T} = c + one(T)
+                    g(c)
+                end
+                return y
+            end),
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    g(; c = 5.0) = c + 1.0
+                    g(; c = c)
+                end
+                return y
+            end),
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    g(c...) = sum(c)
+                    g(c, 1.0)
+                end
+                return y
+            end),
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    g = function (c)
+                        c + 1.0
+                    end
+                    g(c)
+                end
+                return y
+            end),
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    g(c)::Float64 = c + 1.0
+                    g(c)
+                end
+                return y
+            end),
+            (@kernel begin
+                c::Float64
+                y::Float64 = begin
+                    g(c) = c
+                    total = 1.0
+                    for _ in 1:2
+                        total += g(c) / 2
+                    end
+                    total
+                end
+                return y
+            end),
+        )
+        for k in same_name
+            @test inputs(k) == (:c,)
+            @test prepare(k)(1.0) == 2.0
+            @test prepare(k)(3.0) == 4.0
+        end
+
+        # The body of `g(…)::T = …` is a function body too. Its parameter was
+        # read as the input or, here, as the statement's own result.
+        annotated = @kernel begin
+            c::Float64
+            y::Float64 = begin
+                g(y)::Float64 = y + 1.0
+                g(c)
+            end
+            return y
+        end
+        @test inputs(annotated) == (:c,)
+        @test prepare(annotated)(1.0) == 2.0
+
+        # Julia evaluates a return type in the body, so it may be an input.
+        for k in ((@kernel begin
+                      T::DataType
+                      c::Float64
+                      y = begin
+                          g(c)::T = c + 1
+                          g(c)
+                      end
+                      return y
+                  end),
+                  (@kernel begin
+                      T::DataType
+                      c::Float64
+                      y = begin
+                          function g(c)::T
+                              c + 1
+                          end
+                          g(c)
+                      end
+                      return y
+                  end))
+            @test Set(inputs(k)) == Set((:T, :c))
+            @test prepare(k)(Float32, 1.0) === 2.0f0
+        end
+
         short_default_capture = @kernel begin
             a::Int
             y::Int = begin
