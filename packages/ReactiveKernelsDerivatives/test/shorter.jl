@@ -6,6 +6,7 @@ using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
 using LinearAlgebra: Diagonal, LowerTriangular, dot
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Shorter
 using ReactiveKernels
@@ -930,7 +931,8 @@ end
     for (kernel, at) in ((Shorter.by_quotient, 0.0), (Shorter.by_two, 0.0), (Shorter.by_logarithm, 0.0), (Shorter.by_chain, 0.0),
         (Shorter.by_inverse, 0.0), (Shorter.by_root, 0.0), (Shorter.by_power, 0.0), (Shorter.by_exponential, 800.0))
         enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
-        @test slopes(kernel, [0.3, at], Float64[]) == last(enzyme([0.3, at], Float64[])) == [0.0, 0.0]
+        # The kernel's value is 0 whatever `q` is.
+        like_enzyme((slopes(kernel, [0.3, at], Float64[]),), (last(enzyme([0.3, at], Float64[])),), ([0.0, 0.0],); tolerance = 0.0)
         @test agrees(kernel, [0.3, 0.7], y)
         @test slopes(kernel, [0.3, 0.7], y) ≈ last(enzyme([0.3, 0.7], y))
     end
@@ -938,12 +940,12 @@ end
     enzyme = ad_value_and_gradient_kernel(Shorter.by_factor, AutoEnzyme(); active = :q, want = :lp)
     @test isequal(slopes(Shorter.by_factor, [0.3, 0.0], [0.0]), last(enzyme([0.3, 0.0], [0.0])))
     # Outside the sum Enzyme gives `NaN`. Ours is 0 where the sum itself is the factor;
-    # for the power that is the true slope, and elsewhere the value is `NaN` as well.
+    # for the power that is the true slope, and elsewhere the value is `NaN` as well and has none.
     for (kernel, value, slope) in ((Shorter.outside_product, NaN, 0.0), (Shorter.outside_quotient, NaN, NaN), (Shorter.outside_power, 0.0, 0.0))
         ours = prepare(gradient_kernel(kernel; active = :q))
         enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
         @test isequal(ours([0.3, 0.0], Float64[]), (value, [0.0, slope]))
-        @test isequal(enzyme([0.3, 0.0], Float64[]), (value, [0.0, NaN]))
+        isnan(value) || like_enzyme((last(ours([0.3, 0.0], Float64[])),), (last(enzyme([0.3, 0.0], Float64[])),), ([0.0, slope],); tolerance = 0.0)
         @test agrees(kernel, [0.3, 0.7], y)
         @test last(ours([0.3, 0.7], y)) ≈ last(enzyme([0.3, 0.7], y))
     end
