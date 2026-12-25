@@ -66,6 +66,22 @@ the variable where that is not possible: another `c` hides the one `f` reads, th
 receives `f` writes the array it reads, or `f` is part of another value, as in
 `Base.Fix2(f, 2.0)`. Make the function where it is used instead.
 
+From RK 0.2.332 a local function may have a name of its own, `g(a, p) = a * p` or
+`function g(a, p) … end`, with default arguments and keywords:
+
+```julia
+@traceable function shifted(x)
+    g(a, p = 2a; q = p + 1) = a * p + q
+    g(x[1]) + g(x[2], 3.0) + g(x[2]; q = 1.0)
+end
+```
+
+As in Julia, a default is computed at the call, from the arguments before it and the
+variables around the definition. `JAXEmissionError` names the signature of a function
+that calls itself, whose name has a second definition or another value, or that is called
+with `g(args...)`. It also names one with defaults or keywords that is used other than in
+a call after its definition, as in `map(g, x)`. Write `map(a -> g(a), x)` there.
+
 ## Reads outside an array in JAX
 
 From 0.2.95, `jax_source` translates the superposition cell of

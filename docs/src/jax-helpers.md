@@ -48,7 +48,9 @@ local and structurally identical bodies share a helper.
 Callee loops over data stay runtime loops, maps or scans. Destructuring,
 default, keyword or vararg lambda parameters, `return` inside a lambda,
 rebinding or mutating outer locals, and returning or storing a callable as a
-runtime value raise `JAXEmissionError`.
+runtime value raise `JAXEmissionError`. A
+[local function with a name](jax-base-operations.md#Local-functions-and-variables-that-change)
+may have defaults and keywords.
 
 One recipe can supply a singleton function or type (`f = abs`) for another
 to call (`y = f(x)`). The exporter resolves `f` during translation.
