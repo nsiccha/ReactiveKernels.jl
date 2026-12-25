@@ -3,7 +3,7 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
-import Enzyme
+import Enzyme, ReactiveKernelsJS
 
 module LoopKernels
 using ReactiveKernels
@@ -638,6 +638,117 @@ end
     t * q[3]
 end
 
+# The sum goes on in both arms, and a loop inside the loop adds to it.
+@kernel sum_in_arms(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            if y[t] > 0
+                s += log1p(exp(q[1] * y[t]))
+            else
+                s -= q[2] * y[t]^2
+            end
+        end
+        s
+    end
+end
+@kernel sum_in_loops(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in eachindex(y)
+            for j in 1:2
+                s += sin(q[j] * y[t])
+            end
+        end
+        s
+    end
+end
+# The arms read the sum itself as well, so that it is no mere sum.
+@kernel sum_read_in_arms(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.1
+        for t in eachindex(y)
+            s = y[t] > 0 ? s + q[1] * y[t] : s + q[2] * s
+        end
+        s
+    end
+end
+# An index and a condition that the reverse needs again.
+@kernel index_again(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = 0.1
+        for t in eachindex(y)
+            x = tanh(q[rem(t, 2) + 1] * x + y[t])
+        end
+        x
+    end
+end
+@kernel condition_again(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = 0.1
+        for t in eachindex(y)
+            x = exp(x) > y[t] ? q[1] * x + y[t] : sin(q[2] * x)
+        end
+        x
+    end
+end
+# What the condition was to be computed from is needed elsewhere too.
+@kernel condition_shares(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = 0.1
+        for t in eachindex(y)
+            v = 2 * y[t]
+            large = v + exp(x) > 1
+            w = v + 3
+            x = large ? tanh(q[1] * x * w) : sin(q[2] * x)
+        end
+        x
+    end
+end
+# A slope that goes on as a product, with a difference and beside another reader.
+@kernel slope_in_factors(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = q[1], 0.0
+        for t in eachindex(y)
+            r = y[t] - x
+            s -= r^2 / 2 - x * y[t]
+            x = q[2] * x + q[1]
+        end
+        s
+    end
+end
+# Two loops write the same entries: what the first one wrote has no part in the sum
+# of the second.
+@kernel written_twice(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = zeros(length(y))
+        s = 0.0
+        for t in eachindex(y)
+            x[t] = sin(q[1] * y[t])
+        end
+        for t in eachindex(y)
+            s += x[t]^2
+        end
+        for t in eachindex(y)
+            x[t] = q[2] * y[t]
+        end
+        for t in eachindex(y)
+            s += x[t] * y[t]
+        end
+        s
+    end
+end
+@kernel around_the_mean(q::V, y::V) = begin
+    phi = tanh(q[2])
+    lp::Float64 = begin
+        x, s = q[1], 0.0
+        for t in eachindex(y)
+            x = q[1] + phi * (x - q[1]) + y[t]
+            s -= (y[t] - x)^2 / 2
+        end
+        s
+    end
+end
 # Names set in the arms, one of which throws, and a check in every pass.
 @kernel checks_in_loop(q::V, y::V) = begin
     lp::Float64 = begin
@@ -1025,6 +1136,24 @@ const LOOPS = [
     (LK.branch_in_loop, :y, n -> ([0.3, 0.4], series(n))),
     (LK.assigned_in_branch, :q, n -> ([0.3], series(n))),
     (LK.assigned_in_branch, :y, n -> ([0.3], series(n))),
+    (LK.sum_in_arms, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_in_arms, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_in_loops, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_in_loops, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_read_in_arms, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.sum_read_in_arms, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.index_again, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.index_again, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_again, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_again, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_shares, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.condition_shares, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.written_twice, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.written_twice, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.around_the_mean, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.around_the_mean, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.slope_in_factors, :q, n -> ([0.3, 0.4], series(n))),
+    (LK.slope_in_factors, :y, n -> ([0.3, 0.4], series(n))),
     (LK.checks_in_loop, :q, n -> ([0.3, 0.4], series(n))),
     (LK.checks_in_loop, :y, n -> ([0.3, 0.4], series(n))),
     (LK.checks_inbounds, :q, n -> ([0.3, 0.4], series(n))),
@@ -1143,6 +1272,38 @@ end
     @test loops(LK.smoothing, :q) == 2
     # An array written once for each entry is its own record.
     @test !occursin("_kept", source(LK.latent_ar1, :q))
+    # A sum goes on through the arms of a branch, whose condition is asked once in a
+    # pass, and through a loop inside.
+    for active in (:q, :y)
+        @test loops(LK.sum_in_arms, active) == 1
+        @test length(collect(eachmatch(r"\bif ", source(LK.sum_in_arms, active)))) == 1
+        @test loops(LK.sum_in_loops, active) == 2
+    end
+    @test loops(LK.sum_read_in_arms, :q) == 2
+    # No index and no `Bool` is kept, only the numbers that they come from.
+    @test !occursin(r"zeros\((Core\.)?(Int|Bool)", source(LK.index_again, :q) * source(LK.condition_again, :q))
+    # `log1p(exp(x))` and its slope share the exponential.
+    @test length(collect(eachmatch(r"\bexp\(", source(LK.sum_in_arms, :q)))) == 1
+    # What `phi * c` and `c` add up to in all passes takes one sum.
+    @test !occursin(r"_sum \+ \(", source(LK.around_the_mean, :q))
+    # The entries of a scan are written once each, so what they hand back is read where it is.
+    @test !occursin("copy(", source(LK.scan_ar1, :z))
+    # On the way back a product goes into the sum that reads it, the value stays as written.
+    @test occursin("muladd(", source(LK.slope_in_factors, :q))
+    density, slope = split(source(LK.slope_in_factors, :q), "for back"; limit = 2)
+    @test !occursin("muladd", density) && occursin("muladd", slope)
+end
+
+@testset "loops: in JavaScript" begin
+    if ReactiveKernelsJS.default_node() !== nothing
+        for (kernel, q) in ((LK.observed_ar1, [0.3, 0.4, -0.2]), (LK.sum_in_arms, [0.3, 0.4]), (LK.index_again, [0.3, 0.4]),
+                (LK.condition_again, [0.3, 0.4]), (LK.slope_in_factors, [0.3, 0.4]), (LK.around_the_mean, [0.3, 0.4])), n in (0, 7)
+            g = gradient_kernel(kernel; active = :q, want = :lp)
+            value, slope = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, series(n))])).value
+            reference, slopes = prepare(g)(q, series(n))
+            @test near(value, reference, 1e-13) && near(slope, slopes, 1e-12)
+        end
+    end
 end
 
 @testset "loops: what is refused, and why" begin

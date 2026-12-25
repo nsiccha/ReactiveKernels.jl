@@ -136,6 +136,7 @@ end
 # What an arm of a branch may do so far: compute.
 function only_computes(steps)
     isempty(stored_arrays(steps)) || refuse("a write into an array inside a branch")
+    # `finish!` relies on this too: the way back through a branch works on copies.
     any(a -> a isa Loop, steps) && refuse("a loop inside a branch")
 end
 
