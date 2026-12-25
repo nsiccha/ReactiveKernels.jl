@@ -27,6 +27,15 @@ function each_entry!(body, b::Builder, ref, args, entries)
         end
     end
     result = body(cell, operands)
+    result isa Parts && refuse("a function that gives several values for every entry")
+    never(cell, result) && refuse("a function that always throws")
+    any(s -> s isa Region, cell.steps) && refuse("a loop inside a function that runs over entries")
+    here(a) = a isa Symbol ? get(meaning, a, a) : a
+    if all(s -> s isa Statement, cell.steps)
+        # Without a branch each step over all entries has its own derivative.
+        lifted!(b, cell, live(Block(cell.steps, Any[result])), meaning, args)
+        return over_all!(b, here(result), args)
+    end
     partials = Any[nothing for _ in args]
     if is_active(cell, result)
         cell.forward = false
@@ -39,7 +48,6 @@ function each_entry!(body, b::Builder, ref, args, entries)
             partials[k] = p === nothing ? 0 : p
         end
     end
-    here(a) = a isa Symbol ? get(meaning, a, a) : a
     q, before = quiet(b), length(b.steps)
     lifted!(q, cell, live(Block(cell.steps, Any[result; filter(!isnothing, partials)])), meaning, args)
     value = over_all!(q, here(result), args)
@@ -56,10 +64,42 @@ function over_all!(b::Builder, value, args)
     value
 end
 
+# Whether one call can stand for a call at every entry, and for none.
+function runs_once(b::Builder, s::Statement)
+    e = effects(b, s)
+    s.f in ALWAYS_THE_SAME && !can_throw(b, s) || all(ok -> ok(e), (Core.Compiler.is_consistent,
+        Core.Compiler.is_effect_free, Core.Compiler.is_nothrow, Core.Compiler.is_terminates))
+end
+function for_every_entry!(b::Builder, s::Statement, operands, args)
+    k = findfirst(a -> is_number(atom_type(b, a)), operands)
+    k === nothing && refuse("a function that runs over entries, where ", show_call(s.ref, false), " reads none of them")
+    Any[operands[1:k-1]; over_all!(b, operands[k], args); operands[k+1:end]]
+end
+
+"""
+A call that gives a tuple for every entry. Not every target has arrays of tuples:
+one loop over vectors fills an array for each part. For other arrays the call is
+written where a part is read, and runs again there.
+"""
+function several!(b::Builder, s::Statement, operands, T::Type, args)
+    arrays = Symbol[a for a in operands if a isa Symbol && is_array(b.types[a])]
+    isempty(arrays) && return call!(b, s.f, s.ref, operands)
+    all(a -> b.types[a] <: AbstractVector, arrays) && isconcretetype(T) && all(is_number, fieldtypes(T)) ||
+        return Statement(s.name, s.f, s.ref, operands, true)
+    # A loop reads by place, so the sizes are compared in front of it.
+    sizes = Tuple{Symbol,Symbol}[(size_name(b, arrays[1]), size_name(b, a)) for a in arrays[2:end]]
+    n = sized!(b, write!(b, length, arrays[1]; base = :n), filter!(((x, y),) -> x !== y, sizes))
+    bases = Symbol[Symbol(s.name, "_", k) for k in 1:fieldcount(T)]
+    parts = filled!(b, bases, fieldtypes(T), n) do body, k
+        both = call!(body, s.f, s.ref, Any[a in arrays ? write!(body, getindex, a, k) : a for a in operands])
+        Any[write!(body, getindex, both, j) for j in 1:fieldcount(T)]
+    end
+    foreach(a -> b.parent[a] = size_name(b, arrays[1]), parts.atoms)
+    parts
+end
+
 "The steps of one entry, each over all entries. `meaning` says what a name of the entry's steps is here."
 function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool = false)
-    # Not every target has arrays of tuples. A call that gives several values is
-    # written where one of them is read, so that it runs inside that loop.
     here(a) = a isa Symbol ? there(get(meaning, a, a)) : a
     there(a) = a
     there(s::Statement) = call!(b, s.f, s.ref, s.args; dotted = true)
@@ -69,7 +109,13 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
             chosen && can_throw(cell, s) &&
                 refuse("a branch inside a function that runs over entries, where ", show_call(s.ref, false), " can throw")
             operands = Any[here(a) for a in s.args]
-            meaning[s.name] = cell.types[s.name] <: Tuple ? Statement(s.name, s.f, s.ref, operands, true) :
+            if s.f === getindex && operands[1] isa Parts
+                meaning[s.name] = part(operands...)
+                continue
+            end
+            # Julia calls nothing for arrays without entries.
+            any(a -> is_array(atom_type(b, a)), operands) || runs_once(cell, s) || (operands = for_every_entry!(b, s, operands, args))
+            meaning[s.name] = cell.types[s.name] <: Tuple ? several!(b, s, operands, cell.types[s.name], args) :
                 call!(b, s.f, s.ref, operands; dotted = true)
         elseif is_number(atom_type(b, here(s.condition)))
             # One arm for all entries.

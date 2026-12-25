@@ -1,0 +1,143 @@
+# Kernels that call functions, for the number type `T` of the module this file is
+# included in.
+
+using ReactiveKernels
+using LinearAlgebra: dot
+
+const V = Vector{T}
+
+# --- helpers whose source is recorded, and plain ones ------------------------------
+
+ReactiveKernels.@traceable softened(x, s) = begin
+    z = x / s
+    z * z / (1 + abs(z))
+end
+plain(x, s) = (z = x - s; z * exp(-z^2))
+nested_twice(x, s) = plain(softened(x, s), s) + x
+with_default(x, s = 2) = s * x^2
+function returns_early(x, s)
+    x < 0 && return -x * s
+    y = x > 1 ? x * s : x + s
+    return y * y
+end
+function several(x, s)
+    total, product = x + s, x * s
+    return total, (product, x / s)
+end
+uses_several(x, s) = ((total, rest) = several(x, s); total * rest[1] - rest[2])
+any_number_of(xs...) = xs[1] * xs[2] + length(xs)
+ReactiveKernels.@traceable squared_distance(x, y) = sum(abs2, x .- y) / length(x)
+standardized(x, m) = (x .- m) ./ exp.(m .* 2)
+picks_method(x, k::AbstractFloat) = x * k
+picks_method(x, k::Integer) = x * k * k
+ReactiveKernels.@traceable declares_result(x)::Float32 = x / 2
+ReactiveKernels.@traceable whole_number(x)::Int = round(x)
+ignores_entries(x, s) = 2s
+constant_entries(x) = 3.0
+# Throws for a scale below zero, but only where an entry calls it.
+times_log(x, s) = x * log(s)
+ReactiveKernels.@traceable function sum_in_a_loop(x)
+    s = zero(eltype(x))
+    for i in eachindex(x)
+        s += x[i]^2
+    end
+    s
+end
+
+@kernel recorded(q::V, y::V) = begin
+    lp = softened(q[1], q[2])
+end
+@kernel lowered(q::V, y::V) = begin
+    lp = plain(q[1], q[2]) * nested_twice(q[2], q[1])
+end
+@kernel default_argument(q::V, y::V) = begin
+    lp = with_default(q[1]) + with_default(q[2], y[1])
+end
+@kernel early_return(q::V, y::V) = begin
+    lp = returns_early(q[1], q[2]) + returns_early(-q[1], q[2]) + returns_early(4 * q[1], q[2])
+end
+@kernel tuple_result(q::V, y::V) = begin
+    lp = uses_several(q[1], q[2])
+end
+@kernel last_arguments(q::V, y::V) = begin
+    lp = any_number_of(q[1], q[2], y[1])
+end
+@kernel whole_arrays(q::V, y::V) = begin
+    lp = -squared_distance(q, y) + sum(standardized(q, y[1])) + sum(standardized(y, q[1]))
+end
+@kernel dotted_helper(q::V, y::V) = begin
+    lp = sum(plain.(q, y)) + sum(softened.(q, q[1]))
+end
+@kernel converted_result(q::V, y::V) = begin
+    lp = q[1] * declares_result(q[2])
+end
+@kernel only_for_entries(q::V, y::V) = begin
+    lp = sum(times_log.(q, y[1]))
+end
+@kernel loop_in_a_helper(q::V, y::V) = begin
+    lp = sum_in_a_loop(q .* y) * q[1]
+end
+# The whole number does not move with `q[2]`.
+@kernel rounded_result(q::V, y::V) = begin
+    lp = q[1] * whole_number(q[2]) + q[2] * y[1]
+end
+@kernel shape_of_the_call(q::V, y::V) = begin
+    lp = sum(ignores_entries.(q, y[1] * q[2])) + sum(constant_entries.(q)) * q[1]
+end
+
+# A kernel inside an expression, and in one arm of a branch.
+@kernel square_and_more(x::T, s::T) = begin
+    z = x * s
+    r = z * z + exp(x)
+end
+@kernel calls_a_kernel(q::V, y::V) = begin
+    lp = 2 * square_and_more(q[1], q[2]) + (y[1] > 0 ? square_and_more(q[2], y[1]) : q[1])
+end
+# A function that is a value: one without data, and one that closed over a number.
+calls_a_value(f) = @kernel with_a_value(q::V, y::V) = begin
+    lp = f(q[1]) * f(q[2]) + y[1]
+end
+const of_a_value = calls_a_value(x -> x^2 + exp(x))
+const of_a_closure = let slope = T(3)
+    calls_a_value(x -> slope * x + x^2)
+end
+# Data that a function closed over, over all entries.
+over_all_entries(f) = @kernel over_entries(q::V, y::V) = begin
+    lp = sum(f.(q) .* y)
+end
+const of_captured_data = let weights = (T(3), T(2))
+    over_all_entries(x -> weights[1] * x + x^2 * weights[2])
+end
+@kernel chooses(q::Vector{Float64}, k) = begin
+    lp = picks_method(q[1], k)
+end
+
+# --- helpers that cannot be taken apart ----------------------------------------------
+
+calls_itself(x, n) = n == 0 ? x : calls_itself(x * x, n - 1)
+fills!(out, x) = (out .= x .* 2; out)
+fills_a_new_one(x) = (out = zeros(length(x)); fills!(out, x); sum(out))
+through_the_bits(x) = reinterpret(Float64, reinterpret(Int64, x) + 0) * 2.0
+bits_of(x) = reinterpret(Int64, x)
+bits_two_calls_away(x) = bits_of(x) + 0
+from_far_bits(x) = reinterpret(Float64, bits_two_calls_away(x)) * 2.0
+one_for_each(x) = x * rand()
+total_of(x) = (s = zero(eltype(x)); for v in x; s += v; end; s)
+@kernel recursive(q::Vector{Float64}) = begin
+    lp = calls_itself(q[1], 3)
+end
+@kernel writes_an_array(q::Vector{Float64}) = begin
+    lp = fills_a_new_one(q)
+end
+@kernel reads_bits(q::Vector{Float64}) = begin
+    lp = through_the_bits(q[1])
+end
+@kernel reads_far_bits(q::Vector{Float64}) = begin
+    lp = from_far_bits(q[1])
+end
+@kernel draws(q::Vector{Float64}) = begin
+    lp = sum(one_for_each.(q))
+end
+@kernel has_a_loop(q::Vector{Float64}) = begin
+    lp = total_of(q)
+end

@@ -25,16 +25,20 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and
-named tuples, kernels called from the kernel, and `for` loops over a range, `eachindex`, `enumerate`,
+named tuples, functions and kernels that the kernel calls, and `for` loops over a range, `eachindex`, `enumerate`,
 `zip` or a vector. A loop may carry numbers from one pass to the next and write
 into arrays that its statement makes with `zeros`, `ones`, `fill` or `copy`. The
 number of passes is data. So is that of a `scan`, whose carry and output are
 numbers. A loop whose number of passes depends on `active`, a `while` loop,
 `break`, plates, a scan's `history`, matrix factorizations and functions
-without a known derivative raise a [`GradientError`](@ref) that names them. The
+that have no known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names them. The
 arrays of one elementwise expression must have one size: where Julia would
 repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An assignment
 that nobody reads is not run, also not for the error it would throw.
+
+A function that has no derivative of its own is taken apart into the steps of its
+body. The gradient holds that body as it is on the day the gradient is written: a
+new definition of the function reaches it only when `gradient_kernel` runs again.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
@@ -202,6 +206,10 @@ function bound!(b::Builder, name, value)
     b.types[n] = Core.Typeof(value)
     n
 end
+
+# A value known while the reverse is written: a number as it is, else by name.
+known_value(b::Builder, a) = a isa Symbol ? get(b.bindings, a, nothing) : a
+constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? value : bound!(b, name, value)
 
 function called_whole!(b::Builder, r::Recipe, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)

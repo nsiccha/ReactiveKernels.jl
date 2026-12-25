@@ -13,6 +13,7 @@ Enzyme = "0.13"
 LogExpFunctions = "0.3.6, 1.0.2"
 MutatingFunctions = "0.1.10"
 ReactiveKernels = "0.2.318"
+SpecialFunctions = "2"
 julia = "1.10"
 
 [extras]
@@ -22,7 +23,8 @@ LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["DifferentiationInterface", "Enzyme", "LogExpFunctions", "MutatingFunctions", "ReactiveKernelsDistributionKernels", "ReactiveKernelsJS", "Test"]
+test = ["DifferentiationInterface", "Enzyme", "LogExpFunctions", "MutatingFunctions", "ReactiveKernelsDistributionKernels", "ReactiveKernelsJS", "SpecialFunctions", "Test"]

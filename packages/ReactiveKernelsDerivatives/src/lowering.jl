@@ -67,11 +67,16 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
         value = lower!(b, s, args[2])
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
-        s.names[name] = value
+        s.names[name] = with_local_type!(b, s, name, value)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing
         lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
-        foreach(a -> Meta.isexpr(a, :(=), 2) && lower!(b, s, a), args)
+        for a in args
+            # `local x::T` converts whatever is assigned to `x` later.
+            typed = Meta.isexpr(a, :(=), 2) ? a.args[1] : a
+            Meta.isexpr(typed, :(::), 2) && (s.names[type_slot(typed.args[1])] = lower!(b, s, typed.args[2]))
+            Meta.isexpr(a, :(=), 2) && lower!(b, s, a)
+        end
         nothing
     elseif head === :let
         lower_let!(lower!, b, s, args)
@@ -94,6 +99,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         owner = module_of(s, args[1])
         owner === nothing || return GlobalRef(owner, args[2].value)
         whole = lower!(b, s, args[1])
+        held = of_known!(b, getproperty, Any[whole, args[2]])
+        held === nothing || return held
         whole isa Parts ? part(whole, args[2].value) : write!(b, getproperty, whole, args[2])
     elseif head === :ref
         lower_read!(b, s, args)
@@ -167,11 +174,12 @@ end
 
 # The function a call names, and how to name it.
 function callee(b::Builder, s::Scope, x)
-    atom = x isa Expr ? lower!(b, s, x) : x isa Symbol ? lower!(b, s, x) : x
+    atom = x isa Expr ? lower!(b, s, x) : x isa Symbol ? lower!(b, s, x) : x isa QuoteNode ? x.value : x
     atom isa GlobalRef && return getglobal(atom.mod, atom.name), atom
     atom isa Symbol && haskey(b.bindings, atom) && return b.bindings[atom], atom
-    atom isa Function && return atom, reference!(b, atom)
-    atom isa Type && return atom, GlobalRef(parentmodule(atom), nameof(atom))
+    atom isa Union{Function,Type} && return atom, reference!(b, atom)
+    (destructured_element(atom) !== nothing || operation_source(atom) !== nothing) && return atom, :operation
+    kernel_plan(atom) === nothing || return atom, :kernel
     refuse("a call of `", x, "`, which is not a function known when the gradient is written")
 end
 
@@ -188,8 +196,16 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         end
     end
     f, ref = callee(b, s, head)
-    f isa KernelSpec && refuse("the kernel `", head, "` is called inside an expression or a branch; ",
-        "give its result a name of its own")
+    p = kernel_plan(f)
+    if p !== nothing
+        dotted && refuse("a call of the kernel `", head, "` with a dot")
+        return called_kernel!(b, p, head, Any[lower!(b, s, a) for a in args])
+    end
+    f in WRITTEN_BY_LOWERING && return written_by_lowering!(b, s, f, args)
+    if ref === :operation
+        dotted && refuse("an operation of a graph with a dot")
+        return operation!(b, f, Any[lower!(b, s, a) for a in args])
+    end
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
@@ -205,17 +221,34 @@ function changes_its_operands(f)
     endswith(name, '!') && name != "!"
 end
 
+"""
+A part of a value that is known when the gradient is written, such as the data that
+a function closed over: it is known too. `nothing` for any other call.
+"""
+function of_known!(b::Builder, f, args)
+    f in (getfield, getproperty, getindex) && length(args) == 2 || return nothing
+    whole, k = known_value(b, args[1]), args[2] isa QuoteNode ? args[2].value : args[2]
+    has_it = whole isa Function ? f !== getindex && k isa Symbol :
+        whole isa Union{Tuple,NamedTuple} && k isa Union{Int,Symbol}
+    has_it && (k isa Symbol ? hasfield(typeof(whole), k) : k in 1:nfields(whole)) || return nothing
+    constant!(b, k isa Symbol ? k : :part, getfield(whole, k))
+end
+
 # `*`, `+`, `-` and `/` of arrays that work entry by entry are written that way,
 # and a product of several factors two at a time. A product that ends in a matrix
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
+    held = dotted ? nothing : of_known!(b, f, args)
+    held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
     ismissing(packed_names(f)) || return Parts(args, packed_names(f))
     any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
-    args = Any[whole!(b, a) for a in args]
     types = Type[atom_type(b, a) for a in args]
+    # The type is known here.
+    f in (eltype, typeof) && !dotted && length(args) == 1 && isconcretetype(types[1]) &&
+        return reference!(b, f === typeof ? types[1] : eltype(types[1]))
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
             last_ones = apply!(b, f, ref, args[end-1:end], dotted)
@@ -236,16 +269,22 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     end
     f isa OwnedRule && b.forward && any(a -> is_active(b, a), args) &&
         return ruled!(b, f, ref, args, dotted && any(is_array, types))
-    call!(b, f, ref, args; dotted)
+    result = opened!(b, f, ref, args, dotted)
+    result === nothing ? call!(b, f, ref, args; dotted) : result
 end
 
 # `x[i]`, with `end` and `:`.
 function lower_read!(b::Builder, s::Scope, args)
     array = lower!(b, s, args[1])
     if array isa Parts
-        k = length(args) == 2 ? lower!(b, s, args[2] === :end ? length(array.atoms) : args[2]) : nothing
+        k = length(args) == 2 ? lower!(b, s, with_end(args[2], length(array.atoms))) : nothing
         k isa Union{Int,QuoteNode} && return part(array, k isa QuoteNode ? k.value : k)
         array = whole!(b, array)
+    end
+    known = known_value(b, array)
+    if known isa Union{Tuple,NamedTuple} && length(args) == 2
+        held = of_known!(b, getindex, Any[array, lower!(b, s, with_end(args[2], length(known)))])
+        held === nothing || return held
     end
     inside = copy(s)
     index = map(enumerate(args[2:end])) do (k, i)

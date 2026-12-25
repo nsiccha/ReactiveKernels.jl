@@ -17,6 +17,14 @@
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
   such as `rk_log1pexp` and the log-gamma function of the distributions: on
   numbers, with a dot over arrays, and as `sum(f, x)`.
+- A function that the kernel calls and that has no derivative of its own is taken
+  apart into the steps of its body, on numbers, on whole arrays and with a dot. So
+  is a kernel called inside an expression or a branch, and a function that a value
+  holds. The `logpdf`, `logcdf` and `logccdf` of the laws in
+  ReactiveKernelsDistributionKernels work this way. A function that calls itself,
+  writes into its arguments or reads the bits of a number is refused by name.
+- `eltype(x)` and `typeof(x)`, as in `zero(eltype(x))`, are taken where the
+  gradient flows through `x`.
 
 ## 0.1.1
 

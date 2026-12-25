@@ -274,6 +274,8 @@ function entry_rule!(w::Sweep, s::Statement, c)
     end
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
+    kept = s.f === convert ? s.args[2] : s.f in (after, identity) ? s.args[1] : nothing
+    kept === nothing || return is_active(b, kept) ? hand_entries!(w, s, kept, c) : nothing
     rule, partials = rule_of(s)
     partials === nothing && refuse("no derivative is known for ", rule.call)
     for (x, p) in zip(s.args, partials)

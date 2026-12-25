@@ -15,7 +15,7 @@ module ReactiveKernelsDerivatives
 
 using LinearAlgebra: LinearAlgebra, dot
 import ReactiveKernels
-using ReactiveKernels: KernelSpec, Recipe, canon_id, plan, recipe_kind, valtype
+using ReactiveKernels: KernelSpec, Plan, Recipe, canon_id, plan, recipe_kind, valtype
 
 export gradient_kernel, GradientError
 
@@ -44,6 +44,7 @@ include("scans.jl")
 include("branches.jl")
 include("entries.jl")
 include("rules.jl")
+include("calls.jl")
 include("gradient.jl")
 
 end

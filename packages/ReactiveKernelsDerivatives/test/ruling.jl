@@ -110,6 +110,11 @@ end
 @kernel rising_of_all(q::V, k::AbstractVector{<:Integer}) = begin
     lp = sum(logrising.(q, k))
 end
+# Of 79 parts: the call that gives value and derivative together is longer than what
+# a statement may hold.
+@eval @kernel long_argument(q::V, k::AbstractVector{<:Integer}) = begin
+    lp = sum(logrising.($(foldl((x, _) -> :(abs.($x)), 1:26; init = :q)), k))
+end
 # One shape for all counts, and one count for all shapes.
 @kernel one_shape(q::V, k::AbstractVector{<:Integer}) = begin
     lp = sum(logrising.(q[1], k)) + sum(logrising.(q, k[1]))

@@ -126,6 +126,7 @@ show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted 
 
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
+    args = Any[whole!(b, a) for a in args]
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
@@ -133,7 +134,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     known = b.forward && (!(f in ALWAYS_THE_SAME) || b.apart && dotted) ? nothing : found(b, f, args, dotted)
     moves = b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
     # A step of a rule carries no gradient, so it does not answer a call that needs one.
-    known === nothing || moves && carries(b.types[known]) && !is_active(b, known) || return known
+    skipped = known !== nothing && moves && carries(b.types[known]) && !is_active(b, known)
+    known === nothing || skipped || return known
     T = dotted ? Base.promote_op(broadcast, Core.Typeof(f), types...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(f, types...)
@@ -152,6 +154,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     dotted && is_array(T) && one_size!(b, name, ref, args, types)
     s = Statement(name, f, ref, args, dotted)
     b.definitions[name] = s
+    # The same call finds this step from now on.
+    skipped && (b.calls.names[call_key(f, args, dotted)] = name)
     b.forward && push!(b.own, name)
     push!(b.steps, s)
     name
@@ -289,7 +293,10 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         if s isa Statement
             ex = spelled(b, s, Any[operand(a) for a in s.args])
             once = uses[s.name] == 1 || again(s) && eltype(b.types[s.name]) === Bool
-            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && !stays(s) && size_of(ex) <= LONGEST
+            # Not every target has arrays of tuples.
+            pairs = s.dotted && uses[s.name] == 1 && eltype(b.types[s.name]) <: Tuple
+            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && !stays(s) &&
+                    (pairs || size_of(ex) <= LONGEST)
                 again(s) && push!(cheap, s.name)
                 moved[s.name] = ex
             else
