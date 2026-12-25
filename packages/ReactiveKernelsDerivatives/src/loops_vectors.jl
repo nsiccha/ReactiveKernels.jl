@@ -22,7 +22,11 @@ is_column(s::Store) = length(s.index) == 2 && first(s.index) == ALL_ROWS
 function put_column!(b::Builder, m::Symbol, x::Symbol, k)
     is_active(b, x) && push!(b.active, m)
     push!(b.steps, Store(m, x, Any[ALL_ROWS, k], false))
-    # The author's vector goes on under two names, so nobody may write into it any more.
+    # The author's vector goes on under two names.
+    shared!(b, x)
+end
+"Note that another value shows the memory of the array `x`, so that nobody may write into it any more."
+function shared!(b::Builder, x::Symbol)
     mark = fresh!(b, :shares)
     b.types[mark] = Nothing
     b.definitions[mark] = Statement(mark, shares, GlobalRef(@__MODULE__, :shares), Any[x], false)
@@ -97,7 +101,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
             V <: AbstractVector && eltype(V) === T ||
                 refuse("a loop in which `", bases[j], "` is a ", atom_type(b, seeds[j]), " and then a ", V)
             # The next pass would write into the vector that this one hands on.
-            x in stored_arrays(inner.steps) && refuse("a loop that hands on `", x, "`, a vector it writes into; hand on a copy")
+            isdisjoint(memory(inner, x), stored_arrays(inner.steps)) || refuse("a loop that hands on `", x, "`, a vector it writes into; hand on a copy")
             alone = length(findall(l -> next[l] === x, of)) == 1
             alone && put_where_made!(inner, m, x, after) || put_column!(inner, m, x, after)
         end
@@ -165,7 +169,7 @@ end
 
 "Whether `f` only reads an array it is given, and hands on nothing of it."
 only_reads(f) = any(g -> g === f, (sum, prod, maximum, minimum, dot, logsumexp, length, size, eachindex, firstindex, lastindex,
-    getindex, copy, +, -, *, as_row, entries_of, row_sums, column_sums, totals_of_rows, totals_of_columns,
+    getindex, copy, +, -, *, as_row, as_column, entries_of, row_sums, column_sums, totals_of_rows, totals_of_columns,
     logsumexp_of_rows, logsumexp_of_columns))
 "The names in the expression `x` whose arrays its value may be, or that a call in it gets hold of."
 handed(x) = Symbol[]
@@ -344,50 +348,75 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     else
         V <: AbstractArray && ndims(V) == ndims(T) && eltype(V) === eltype(T) || refuse("a write of a ", V, " into all of `", target, "`, a ", T)
         # What a dot has just made is new. What a name has, two names would have after this.
-        d = get(b.definitions, value, nothing)
-        d isa Statement && d.dotted && !any(a -> shows(b, a, value), held(s)) || (value = write!(b, copy, value; base = target))
-        size_name(b, value) === size_name(b, array) || (value = write!(b, with_one_size, value, array, value; base = target))
+        d, one_size = get(b.definitions, value, nothing), size_name(b, value) === size_name(b, array)
+        d isa Statement && d.dotted && !any(a -> value in memory(b, a), held(s)) || (value = write!(b, copy, value; base = target))
+        one_size || (value = write!(b, with_one_size, value, array, value; base = target))
         root = size_name(b, array)
         value === root || (b.parent[value] = root)
     end
     s.names[target] = value
 end
-"Refuse a write into all of `array`, known as `name`, unless the statement made it and no other name has it."
+"Refuse a write into all of `array`, known as `name`, unless the statement made it and no other value shows its memory."
 function not_shared(b::Builder, s::Scope, name::Symbol, array)
-    column_of(b, array) === nothing ? own_array(b, name, array) : shows_nowhere(b, name, array)
-    one_name(s, name)
+    # An earlier `x .= w` may have checked the size of what it made: that is one array under two names.
+    d = get(b.definitions, array, nothing)
+    made = d isa Statement && d.f === with_one_size && first(d.args) isa Symbol ? first(d.args) : array
+    column_of(b, array) === nothing && own_array(b, name, made; but = array)
+    shows_nowhere(b, name, array)
+    mine = memory(b, array)
+    count(part -> !isdisjoint(memory(b, part), mine), Iterators.flatten(map(pieces, held(s)))) == 1 ||
+        refuse("a write into `", name, "`, which another value may share")
 end
-"What the names have here, those that a `let` hides and vectors that were one before a loop ended included."
-held(s::Scope) = Iterators.flatten((values(s.names), s.hidden))
-one_name(s::Scope, name::Symbol) = sum(a -> times_in(a, s.names[name]), held(s)) == 1 ||
-    refuse("a write into `", name, "`, which another value may share")
-"Whether `a` shows the memory of `array`: it is that array, a view of it, or a tuple or a law with one of them."
-function shows(b::Builder, a, array, seen = Set{Symbol}())
-    a isa Symbol || return any(x -> x isa Symbol && shows(b, x, array, seen), pieces(a))
-    a === array && return true
-    haskey(b.types, a) && !is_number(b.types[a]) && !(a in seen) || return false
-    push!(seen, a)
-    d = get(b.definitions, a, nothing)
-    d === nothing && return false
-    d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY)) && return false
-    # What checks a size hands on its first argument.
-    d isa Statement && d.f in (with_one_size, with_rows_of, with_columns_of) && return shows(b, first(d.args), array, seen)
-    any(x -> shows(b, x, array, seen), d isa Choice ? [d.yes.results; d.no.results] : names_read((d,)))
-end
+"The values that the names have here, those that a `let` hides included."
+held(s::Scope) = Any[collect(values(s.names)); s.hidden]
 """
-The arrays among `names` that share memory with another value: one that a name in `seen` has,
-or one that no name in sight tells of.
+The names of all arrays whose memory the value `a` may show: its own, what it is a view of, those
+in a tuple or a law. `:elsewhere` stands for what no step here has made. A write into one of two
+values can show in the other only if they have a name in common.
 """
-function not_alone(b::Builder, s::Scope, names, seen)
-    filter(names) do n
-        x = s.names[n]
-        x isa Symbol && haskey(b.types, x) && is_array(b.types[x]) || return false
-        shared(a) = shows(b, a, x) || any(part -> part isa Symbol && shows(b, x, part), pieces(a))
-        any(m -> m !== n && shared(s.names[m]), seen) || any(shared, s.hidden)
+function memory(b::Builder, a, found = Set{Symbol}())
+    if !(a isa Symbol)
+        foreach(x -> x !== a ? memory(b, x, found) : is_array(atom_type(b, a)) && push!(found, :elsewhere), pieces(a))
+        return found
     end
+    (isbitstype(get(b.types, a, Nothing)) || a in found) && return found
+    push!(found, a)
+    d = get(b.definitions, a, nothing)
+    (d === nothing || makes_new(b, d)) && return found
+    if d isa Union{Choice,Region}
+        k = findfirst(==(a), d.names)
+        foreach(x -> memory(b, x, found), d isa Choice ? (d.yes.results[k], d.no.results[k]) : (d.results[k],))
+    elseif d isa Statement && d.f in (with_one_size, with_rows_of, with_columns_of)
+        # What checks a size hands on its first argument.
+        memory(b, first(d.args), found)
+    else
+        d isa Statement && any(f -> f === d.f, (vec, view, reshape, adjoint, transpose, identity, getindex, getproperty)) || push!(found, :elsewhere)
+        foreach(x -> memory(b, x, found), names_read((d,)))
+    end
+    found
 end
-"How often the array `x` is in `a`, itself or as a part of a tuple or of a law."
-times_in(a, x) = count(part -> part === x, pieces(a))
+"Whether the step `d` gives an array that shows nothing of what the step reads."
+makes_new(::Builder, d) = false
+makes_new(::Builder, d::Written) = d.new
+function makes_new(b::Builder, d::Statement)
+    only_numbers_in(b.types[d.name]) || return false
+    d.dotted && return true
+    # `+x` is `x`, and an entry of a list of arrays is one of them.
+    d.f in (+, *) && length(d.args) == 1 && return false
+    d.f === getindex && return only_numbers_in(atom_type(b, first(d.args)))
+    only_reads(d.f) || d.f in MAKES_NEW || any(f -> f === d.f, OWN_MEMORY) || any(f -> f === d.f, MAKES_ARRAY)
+end
+"""
+Which of the values `of` are arrays whose memory another value may show: another one of them, one
+of `beside`, what no step here has made, or one that `shared!` was told of.
+"""
+function not_alone(b::Builder, of, beside)
+    each, rest = Any[memory(b, a) for a in of], Set{Symbol}((:elsewhere,))
+    foreach(a -> memory(b, a, rest), beside)
+    union!(rest, (only(d.args) for d in values(b.definitions) if d isa Statement && d.f === shares))
+    Int[j for j in eachindex(of) if is_array(atom_type(b, of[j])) &&
+        (!isdisjoint(each[j], rest) || any(k -> k != j && !isdisjoint(each[j], each[k]), eachindex(of)))]
+end
 "What `a` is made of: the parts of a tuple, the parameters of a law, or `a` itself."
 pieces(a) = Any[a]
 pieces(p::Parts) = reduce(vcat, map(pieces, p.atoms); init = Any[])

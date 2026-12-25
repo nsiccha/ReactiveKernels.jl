@@ -144,11 +144,9 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     declared = local_names!(Set{Symbol}(), args[2])
     own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
     append!(inside.hidden, (s.names[name] for name in own if haskey(s.names, name)))
-    before = length(inside.hidden)
     foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
     foreach(name -> inside.names[name] = NOT_SET, declared)
     result = lower_body!(b, inside, args[2])
-    append!(s.hidden, inside.hidden[before+1:end])
     for (name, value) in inside.names
         haskey(s.names, name) && !(name in own) && (s.names[name] = value)
     end

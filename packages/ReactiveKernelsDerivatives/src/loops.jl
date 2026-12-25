@@ -234,45 +234,45 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     end
     filled = intersect(carried, filled_names!(Set{Symbol}(), body))
     foreach(n -> not_shared(b, s, n, s.names[n]), filled)
-    # Vectors that are one after the loop, though each has a column of its own: those of the
-    # last pass, or those from before where no pass runs.
-    stay = filter(n -> !(n in own), collect(keys(s.names)))
-    one_before, one_after = not_alone(b, s, carried, keys(s.names)), Symbol[]
     passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
+    # Each carried vector has a column of its own in a pass, also where another value has the same
+    # vector: since before the loop, or since the last pass. No write into one of these is taken.
+    beside = Any[Any[a for (n, a) in s.names if !(n in carried)]; s.hidden]
+    shared = Set{Int}(not_alone(b, leaves(whole), beside))
     bases = reduce(vcat, map(leaf_names, carried, seeds); init = Any[])
     overwritten = Set{Symbol}()
     finals = loop!(b, passes, [bases; :check], [leaves(whole); nothing]) do inner, position, inside
-        local scope, check
+        local scope, check, next
         start = snapshot(inner)
         while true
             scope = copy(s)
             foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
             foreach(n -> scope.names[n] = NOT_SET, own)
+            foreach(j -> shared!(inner, inside[j]), shared)
             # A later pass finds in an array what an earlier one wrote.
             foreach(a -> out_of_date!(inner, a), overwritten)
             bind!(inner, scope, position)
             check = lower_statement!(inner, scope, body)
+            for n in carried
+                scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
+                same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
+                    " and then a ", atom_type(b, scope.names[n]))
+            end
+            next = leaves(Parts(Any[scope.names[n] for n in carried]))
             more = filter(a -> !(a in overwritten) && any(d -> is_read_from(d..., a), first(start)[3]), stored_arrays(inner.steps))
-            isempty(more) && break
+            now_shared = setdiff(not_alone(inner, next, beside), shared)
+            isempty(more) && isempty(now_shared) && break
             union!(overwritten, more)
+            union!(shared, now_shared)
             restore!(inner, start)
             empty!(inner.sizes)
         end
-        for n in carried
-            scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
-            same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
-                " and then a ", atom_type(b, scope.names[n]))
-        end
-        # In the next pass these names would still have one vector.
-        foreach(n -> one_name(scope, n), filled)
-        one_after = not_alone(inner, scope, carried, stay)
-        foreach(n -> refuse("a write into `", n, "`, which another value may share"), intersect(filled, one_after))
-        Any[leaves(Parts(Any[scope.names[n] for n in carried])); check]
+        Any[next; check]
     end
+    foreach(j -> shared!(b, finals[j]), shared)
     foreach((n, a) -> s.names[n] = a, carried, with_leaves(whole, finals[1:end-1]).atoms)
-    append!(s.hidden, (s.names[n] for n in union(one_before, one_after)))
     last(finals)
 end
 
@@ -515,15 +515,16 @@ made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
 # `x[i] = value` for an array that the statement itself has made.
 const OWN_MEMORY = Any[getindex, copy, collect, length, size, axes, eachindex, +, -, *, /, similar]
 const MAKES_ARRAY = Any[zeros, ones, fill, copy, collect, similar, Base.vect]
-"Refuse a write into `array`, known as `name`, unless the statement made it and nothing else shows its memory."
-function own_array(b::Builder, name, array)
+"Refuse a write into `array`, known as `name`, unless the statement made it and nothing else, `but` aside, shows its memory."
+function own_array(b::Builder, name, array; but = nothing)
     made = array isa Symbol ? get(b.definitions, array, nothing) : nothing
     made isa Statement && (made.dotted || any(f -> f === made.f, MAKES_ARRAY)) && b.types[array] <: Array ||
         refuse("a write into `", name, "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
-    shows_nowhere(b, name, array)
+    shows_nowhere(b, name, array; but)
 end
-function shows_nowhere(b::Builder, name, array)
+function shows_nowhere(b::Builder, name, array; but = nothing)
     for (other, d) in b.definitions
+        other === but && continue
         # A view shares its memory, and what it shows changes with this write.
         reads = d isa Statement ? array in d.args : d isa Written ? array in names_read((d,)) :
             d isa Choice && any(arm -> array in arm.results, (d.yes, d.no))

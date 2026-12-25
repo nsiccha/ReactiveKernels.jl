@@ -8,6 +8,7 @@ import Enzyme, ReactiveKernelsJS
 module VectorKernels
 using ReactiveKernels
 using LogExpFunctions: logsumexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const V, M = Vector{Float64}, Matrix{Float64}
 
 @kernel smooth(q::V, y::V) = begin
@@ -260,6 +261,37 @@ end
         sum(x) * q[1]
     end
 end
+# Filled from an array whose size only the run knows, and written into again.
+@kernel filled_twice(q::V, y::V, z::V) = begin
+    lp::Float64 = begin
+        x = q .+ 0.0
+        x .= z
+        x .*= q[1]
+        for t in eachindex(y)
+            x .= z
+            x .+= y[t] .* q
+        end
+        sum(abs2, x) + sum(z)
+    end
+end
+@kernel seen_between_two(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = q .+ 0.0
+        x .= y
+        u = view(x, 1:2)
+        x .*= q[1]
+        sum(u) + sum(x)
+    end
+end
+@kernel named_between_two(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = q .+ 0.0
+        x .= y
+        u = x
+        x .*= q[1]
+        sum(u) + sum(x)
+    end
+end
 # One work array for two loops.
 @kernel one_work_array(q::V, y::V) = begin
     lp::Float64 = begin
@@ -300,6 +332,44 @@ end
         end
         x .= x .* 2.0
         sum(abs2, x)
+    end
+end
+
+# The pass writes into a vector that no other name has: `b` starts with a copy, and the two
+# work arrays change places.
+@kernel starts_with_a_copy(q::V, y::V) = begin
+    lp::Float64 = begin
+        a = copy(q)
+        b = copy(a)
+        for t in eachindex(y)
+            x = b
+            b = q .* y[t]
+            x .= 2 .* x
+        end
+        sum(abs2, a) + sum(abs2, b)
+    end
+end
+@kernel change_places(q::V, y::V) = begin
+    lp::Float64 = begin
+        now, next = copy(q), zeros(length(q))
+        for t in eachindex(y)
+            next .= sin.(now) .+ y[t] .* q
+            now, next = next, now
+        end
+        sum(abs2, now) + sum(next)
+    end
+end
+
+# A law and one of its methods have names beside the loop.
+@kernel beside_a_law(q::V, y::V) = begin
+    lp::Float64 = begin
+        law = normal(q[1], 2.0)
+        density = law.logpdf
+        x = copy(q)
+        for t in eachindex(y)
+            x .= x ./ 2 .+ y[t]
+        end
+        density(0.3) + sum(abs2, x)
     end
 end
 
@@ -421,6 +491,74 @@ end
         sum(z)
     end
 end
+# The first pass writes into `a`, by a name that the pass gives.
+@kernel one_before_the_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        a = copy(q)
+        b = a
+        for t in eachindex(y)
+            x = b
+            b = q .* y[t]
+            x .= 2 .* x
+        end
+        sum(a) + sum(b)
+    end
+end
+# From the second pass on `x` is the vector that `w` is.
+@kernel one_since_the_last_pass(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, z, s = copy(q), copy(q), 0.0
+        for t in eachindex(y)
+            w = z
+            z = q .* y[t]
+            w .= 2 .* w
+            s += sum(x)
+            x = z
+        end
+        s
+    end
+end
+# Two views of an array that has no name any more.
+@kernel two_views(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, z = copy(q), copy(q)
+        for t in eachindex(y)
+            w = x .* y[t]
+            x = vec(w)
+            z = view(w, 1:length(w))
+        end
+        x .= 2 .* x
+        sum(z)
+    end
+end
+@kernel part_of_a_tuple(q::V, y::V) = begin
+    lp::Float64 = begin
+        p, z = (copy(q), 0.0), copy(q)
+        for t in eachindex(y)
+            x = p[1] .* y[t]
+            p = (x, 1.0)
+            z = x
+        end
+        x = p[1]
+        p = 0.0
+        x .= 2 .* x
+        sum(z)
+    end
+end
+# The next pass writes into what `z` shows.
+@kernel shows_a_work_array(q::V, y::V) = begin
+    lp::Float64 = begin
+        work, z, s = zeros(length(q)), copy(q), 0.0
+        for t in eachindex(y)
+            for j in eachindex(q)
+                work[j] = q[j] * y[t]
+            end
+            s += sum(z)
+            z = vec(work)
+        end
+        s
+    end
+end
 @kernel in_a_tuple(q::V, y::V) = begin
     lp::Float64 = begin
         x = copy(q)
@@ -489,8 +627,10 @@ vectors_moves(n) = [log((1 + (i == j) + i / 7) / n) for i in 1:n, j in 1:n]
 const VECTORS = [
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2)) for k in (VK.smooth, VK.last_only, VK.by_entry,
         VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before,
-        VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array) for active in (:q, :y)];
+        VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array,
+        VK.starts_with_a_copy, VK.change_places, VK.beside_a_law) for active in (:q, :y)];
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
+    [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
         for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)]
 ]
@@ -622,11 +762,12 @@ end
         e isa GradientError ? sprint(showerror, e) : rethrow()
     end
     for kernel in (VK.two_names, VK.in_a_tuple, VK.through_a_view, VK.view_handed_on, VK.hidden_by_let, VK.one_after_the_loop,
-            VK.one_without_a_pass)
+            VK.one_without_a_pass, VK.seen_between_two, VK.named_between_two, VK.one_before_the_loop, VK.one_since_the_last_pass,
+            VK.two_views, VK.part_of_a_tuple)
         @test occursin("another value may share", message(kernel))
     end
     @test occursin("hands on", message(VK.entry_of_carried))
-    for kernel in (VK.made_and_filled, VK.copied_and_changed)
+    for kernel in (VK.made_and_filled, VK.copied_and_changed, VK.shows_a_work_array)
         @test occursin("hand on a copy", message(kernel))
     end
     @test occursin("anew in every pass", message(VK.in_a_loop))
