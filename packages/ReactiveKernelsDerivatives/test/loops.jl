@@ -1927,9 +1927,8 @@ end
     like_enzyme((slope,), (slopes,), (true_ones,); tolerance = 1.0f-5)
 end
 
-# Slopes as shares of the true ones: `like_enzyme` has an absolute tolerance below 1, and
-# takes 0 for 3e-30.
-shares(slopes, exact) = ([s == e ? 1.0 : Float64(s) / e for (s, e) in zip(slopes, exact)],)
+# Each slope against itself: beside the usual limit 0 passes for 3e-30.
+by_itself(slopes) = max.(1e-40, abs.(slopes))
 # `z / sigma` is added up as `z`, which can be too small or too large for the 32 bits of
 # `mu` where the slope is not.
 @testset "loops: a parameter of 32 bits and data of 64" begin
@@ -1940,17 +1939,17 @@ shares(slopes, exact) = ([s == e ? 1.0 : Float64(s) / e for (s, e) in zip(slopes
     for (q, y) in ((Float32[0, 1f-30], fill(1e-80, 3)), (Float32[0, 1f30], fill(1e80, 3)), (Float32[0.3, 0.8], [1.0, 2.0, -0.5]))
         # The density is a square in `mu`, so that a central difference has no error of its own.
         h = big(sum(abs, y))
-        exact = (Float32((density(q[1] + h, q[2], y) - density(q[1] - h, q[2], y)) / 2h),
-            Float32(sum(abs2, big.(y) .- q[1]) / big(q[2])^3))
-        reference = shares(last(enzyme(q, y)), exact)
+        exact = Float32[(density(q[1] + h, q[2], y) - density(q[1] - h, q[2], y)) / 2h,
+            sum(abs2, big.(y) .- q[1]) / big(q[2])^3]
+        reference = last(enzyme(q, y))
         for run in (prepare(g), prepare_nonallocating(g, q, y))
             slopes = last(run(q, y))
             @test slopes isa Vector{Float32}
-            like_enzyme(shares(slopes, exact), reference, (ones(2),); tolerance = 1.0f-5)
+            like_enzyme((slopes,), (reference,), (exact,); tolerance = 1.0f-5, size_of = by_itself)
         end
         slopes = of_numbers(q[1], q[2], y)[2:3]
         @test slopes isa NTuple{2,Float32}
-        like_enzyme(shares(slopes, exact), reference, (ones(2),); tolerance = 1.0f-5)
+        like_enzyme(([slopes...],), (reference,), (exact,); tolerance = 1.0f-5, size_of = by_itself)
     end
     @test prepare(g)(Float32[0.3, 0.8], Float64[]) == (0.0, Float32[0, 0])
     # Numbers in the source and what stands before the loop's result keep their 64 bits too.
@@ -1962,7 +1961,7 @@ shares(slopes, exact) = ([s == e ? 1.0 : Float64(s) / e for (s, e) in zip(slopes
         for run in (prepare(g), prepare_nonallocating(g, Float32[2], data...))
             slopes = last(run(Float32[2], data...))
             @test slopes isa Vector{Float32}
-            like_enzyme(shares(slopes, slope), shares(reference, slope), ([1.0],); tolerance = 1.0f-5)
+            like_enzyme((slopes,), (reference,), ([slope],); tolerance = 1.0f-5, size_of = by_itself)
         end
     end
 end
