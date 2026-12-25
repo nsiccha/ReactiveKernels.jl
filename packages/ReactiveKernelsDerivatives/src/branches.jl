@@ -2,7 +2,11 @@
 
 "`value`, once `check` is through. A check that fails throws before that."
 @inline after(value, check) = value
-array_rule!(w::Sweep, ::typeof(after), s::Statement, c) = give!(w, s.args[1], c)
+# The cotangent waits for the check too, for whoever asks for the gradient alone.
+function array_rule!(w::Sweep, ::typeof(after), s::Statement, c)
+    c isa Number && (c = eltype(w.b.types[s.name])(c))
+    give!(w, s.args[1], write!(w.b, after, c, s.args[2]))
+end
 
 # An expression that always throws has this type, and fits wherever a value does.
 never(b::Builder, a) = a isa Symbol && b.types[a] === Union{}
@@ -39,20 +43,34 @@ function lower_statement!(b::Builder, s::Scope, ex)
         return choice!(b, s, condition, arms...; value = false)
     elseif head === :macrocall
         return lower_statement!(b, s, macroexpand(s.mod, ex))
-    elseif head === :call
+    elseif head in (:call, :ref)
+        before = length(b.steps)
         result = lower!(b, s, ex)
         never(b, result) && return result
-        step = get(b.definitions, result, nothing)
-        step isa Statement || return nothing
+        steps = b.steps[before+1:end]
         # What it does beside its result would be lost.
-        effects = Base.infer_effects(step.f, Tuple{(atom_type(b, a) for a in step.args)...})
-        Core.Compiler.is_effect_free(effects) || refuse("the result of ", show_call(step.ref, step.dotted), " is not used")
-        Core.Compiler.is_nothrow(effects) && return nothing
-        return write!(b, after, nothing, result; base = :check)
+        foreach(step -> only_gives_its_result(b, step), steps)
+        # A call that was written before is found again, so what the result reads counts too.
+        needed = live(Block(b.steps, Any[result]))
+        return any(step -> can_throw(b, step), needed) ? write!(b, after, nothing, result; base = :check) : nothing
     end
     lower!(b, s, ex)
     nothing
 end
+
+# What the compiler knows about a step. A dotted one makes a new array and else does
+# what its function does with the entries.
+effects(b::Builder, s::Statement) = Base.infer_effects(s.f,
+    Tuple{(s.dotted && is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in s.args))...})
+can_throw(b::Builder, s::Statement) = b.types[s.name] === Union{} || s.dotted && count(a -> is_array(atom_type(b, a)), s.args) > 1 ||
+    !Core.Compiler.is_nothrow(effects(b, s))
+can_throw(b::Builder, s::Choice) = any(block -> any(step -> can_throw(b, step), block.steps), (s.yes, s.no))
+can_throw(b::Builder, s) = true
+only_gives_its_result(b::Builder, s::Statement) = Core.Compiler.is_effect_free(effects(b, s)) ||
+    refuse("the result of ", show_call(s.ref, s.dotted), " is not used")
+only_gives_its_result(b::Builder, s::Choice) =
+    foreach(block -> foreach(step -> only_gives_its_result(b, step), block.steps), (s.yes, s.no))
+only_gives_its_result(b::Builder, s) = refuse("a call whose result is not used")
 
 """
 Lower a branch and return what it gives: its value, or with `value = false` its
@@ -94,6 +112,13 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         for name in sort!(collect(union(keys(arms[1].names), keys(arms[2].names))))
             before = get(s.names, name, NOT_SET)
             atoms = map((arm, ended) -> ended ? arm.result : get(arm.names, name, NOT_SET), arms, ends)
+            if any(ends)
+                # Only the other arm goes on from here. What it has not computed itself
+                # is the same outside.
+                atom = atoms[findfirst(!, ends)]
+                atom === before && continue
+                atom isa Symbol || (s.names[name] = atom; continue)
+            end
             all(a -> a === before, atoms) && continue
             atoms[1] === atoms[2] && (s.names[name] = atoms[1]; continue)
             unreadable = findfirst(a -> a isa Unreadable, atoms)

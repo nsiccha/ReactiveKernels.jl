@@ -86,6 +86,8 @@ is_array(T::Type) = T <: AbstractArray
 is_number(T::Type) = T <: Number
 "Whether a value of this type can carry a derivative."
 carries(T::Type) = T <: AbstractFloat || T <: AbstractArray{<:AbstractFloat}
+# The type of what never returns is below every other type.
+carries(::Type{Union{}}) = false
 """
 Whether a value of this type has no part that could carry a derivative. What is
 neither this nor `carries` (a tuple of numbers, say) is refused where the

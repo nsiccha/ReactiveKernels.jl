@@ -64,7 +64,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         value = lower!(b, s, args[2])
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = value
-    elseif args[1] isa Symbol && length(args) == 2 && updates(head) !== nothing
+    elseif length(args) == 2 && args[1] isa Symbol && updates(head) !== nothing
         lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
         foreach(a -> Meta.isexpr(a, :(=), 2) && lower!(b, s, a), args)

@@ -62,6 +62,39 @@ end
         r * r
     end
 end
+# A function under a name, a tuple without parts, and calls that nobody reads.
+@kernel after_a_check(q::V, k::Int) = begin
+    lp = begin
+        g = exp
+        k >= 0 || throw(DomainError(k))
+        nothing_here = ()
+        q[1] * 2
+        abs(sqrt(q[2]))
+        g(q[1]) * q[2]
+    end
+end
+# The root is written once, by a line that nobody reads either.
+@kernel computed_before(q::V, k::Int) = begin
+    lp = begin
+        root = sqrt(q[2])
+        abs(sqrt(q[2]))
+        q[k]
+        q[1] * 2
+    end
+end
+fail(x) = throw(DomainError(x, "too far out"))
+@kernel fails_with_a_value(q::V, k::Int) = begin
+    lp = k < 0 ? (w = q .* q; fail(sum(w))) : sum(q .* q .* q)
+end
+@kernel whole_numbers(q::V, k::Int32) = begin
+    lp = k > 0 ? k * (k * q[1]) : q[2]
+end
+@kernel prints_nobody_reads(q::V, k::Int) = begin
+    lp = begin
+        push!([1], k)
+        q[1]
+    end
+end
 @kernel not_in_every_arm(q::V, k::Int) = begin
     lp = begin
         if k > 0
