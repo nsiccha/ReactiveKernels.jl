@@ -258,6 +258,13 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# The rule gives two numbers for each `k`, and the cells share them.
+@kernel shared_rule_of_two(q::V, k::Vector{Int}, y::V) = begin
+    cells = plate(y) do yi
+        yi * sum(logrising.(1 + q[1]^2, k)) * q[2]
+    end
+    lp::Float64 = sum(cells)
+end
 @kernel owned_rule_of_all(q::V, k::Vector{Int}, y::V) = begin
     cells = plate(y) do yi
         sum(logrising(1 + q[1]^2 * yi^2, k))
@@ -411,6 +418,7 @@ end
     check(Plates.outer_log_scale, [0.3, -0.2], y; name = "`exp` of a number from outside")
     check(Plates.owned_rule, [0.3, -0.2], y; name = "an owned rule in the cells")
     check(Plates.owned_rule_of_two, [0.3, -0.2], [3, 1, 0, 2, 5, 1, 4], y; name = "an owned rule of two numbers")
+    check(Plates.shared_rule_of_two, [0.3, -0.2], [3, 1, 0, 2, 5, 1, 4], y; name = "an owned rule that the cells share")
     check(Plates.shared_arithmetic, [0.3, -0.2], y; name = "shared arithmetic inside the cells")
     check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
     check(Plates.only_the_entry, toy(4, 0.4); name = "the entry itself")
@@ -527,7 +535,8 @@ end
 # All work that the cells share stands in one branch, there and on the way back:
 # a branch between the elementwise steps would split their loop.
 @testset "one branch for what the cells share" begin
-    for kernel in (Plates.shared_inside, Plates.shared_arithmetic, Plates.owned_rule, Plates.owned_rule_of_two)
+    for kernel in (Plates.shared_inside, Plates.shared_arithmetic, Plates.owned_rule, Plates.owned_rule_of_two,
+            Plates.shared_rule_of_two)
         source = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
         @test count(r"\bif\b", source) == 2
     end

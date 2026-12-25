@@ -185,7 +185,12 @@ function recipe!(b::Builder, p, values, r::Recipe)
         elseif recipe_kind(r) === :scan && flows
             Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) === :plate
-            Any[plate!(b, r, inputs)]
+            outside, b.in_cells = b.in_cells, true
+            try
+                Any[plate!(b, r, inputs)]
+            finally
+                b.in_cells = outside
+            end
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
         elseif !ismissing(packed_names(r.op))

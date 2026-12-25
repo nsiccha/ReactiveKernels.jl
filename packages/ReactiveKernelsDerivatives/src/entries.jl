@@ -15,7 +15,7 @@ function each_entry!(body, b::Builder, ref, args, entries)
     all(a -> (T = atom_type(b, a); is_array(T) || is_number(T) || T <: Union{Type,Function}), args) ||
         refuse(show_call(ref, true), " runs over something that is neither a number nor an array")
     cell = Builder(b.mod, b.types, copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
-        b.used, Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart)
+        b.used, Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart, b.in_cells)
     meaning = Dict{Symbol,Any}()
     operands = Any[]
     for (a, T) in zip(args, entries)
@@ -81,13 +81,13 @@ end
 
 """
 A call that gives a tuple for every entry. Not every target has arrays of tuples:
-one loop over vectors fills an array for each part. For other arrays the call is
-written where a part is read, and runs again there.
+one loop over vectors fills an array for each part. For other arrays, and in the
+cell of a plate, the call is written where a part is read, and runs again there.
 """
 function several!(b::Builder, s::Statement, operands, T::Type, args)
     arrays = Symbol[a for a in operands if a isa Symbol && is_array(b.types[a])]
     isempty(arrays) && return call!(b, s.f, s.ref, operands)
-    all(a -> b.types[a] <: AbstractVector, arrays) && isconcretetype(T) && all(is_number, fieldtypes(T)) ||
+    !b.in_cells && all(a -> b.types[a] <: AbstractVector, arrays) && isconcretetype(T) && all(is_number, fieldtypes(T)) ||
         return Statement(s.name, s.f, s.ref, operands, true)
     # A loop reads by place, so the sizes are compared in front of it.
     sizes = Tuple{Symbol,Symbol}[(size_name(b, arrays[1]), size_name(b, a)) for a in arrays[2:end]]
