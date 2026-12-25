@@ -58,6 +58,8 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     source = source_of(f, entries)
     source === nothing && return nothing
     source isa String && refuse("no derivative is known for ", show_call(ref, dotted), ": ", source)
+    # Julia may leave the zeros of a triangle out; its entries as a plain matrix are the same.
+    dotted && (args = plain!(b, args))
     # The same function with other types is another method, such as the one that
     # fills in a default.
     key = (f, entries)

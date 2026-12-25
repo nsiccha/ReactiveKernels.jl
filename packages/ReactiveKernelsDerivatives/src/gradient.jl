@@ -28,6 +28,12 @@ and a vector or a matrix, reads such as `effect[group]`, branches, tuples and na
 tuples, functions and kernels that the kernel calls, plates whose cells compute with
 numbers, and `for` loops over a range, `eachindex`, `enumerate`, `zip` or a vector.
 
+Of linear algebra it covers `cholesky`, `rk_cholesky_lower`, `logdet` of a
+factorization or a triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`,
+`UpperTriangular`, `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`; JavaScript
+and WebGPU have no form of the factorization and the triangles, and refuse a kernel
+with them.
+
 A loop may carry numbers from one pass to the next and write into arrays that its
 statement makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is
 data. So is that of a `scan`, whose carry and output are numbers. A loop whose
@@ -40,11 +46,18 @@ that neither side throws, as for arithmetic and comparisons; what it proves can
 differ between Julia versions. Loops, scans and plates inside a cell and other
 branches of a cell are refused.
 
-These, matrix factorizations and functions that have no known derivative and cannot
-be taken apart raise a [`GradientError`](@ref) that names them. The arrays of one
-elementwise expression or one plate must have one size: where Julia would repeat an
-axis of length 1, the kernel throws a `DimensionMismatch`. An assignment that nobody
-reads is not run, also not for the error it would throw.
+These, other factorizations and functions that have no known derivative and cannot
+be taken apart raise a [`GradientError`](@ref) that names them.
+
+The matrices of one elementwise expression must have one size, and so must the
+arrays of one plate. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
+`dims` may stand beside matrices, with one number per row or per column. Where Julia
+would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`. An
+assignment that nobody reads is not run, also not for the error it would throw.
+
+A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
+triangle and zeros in the other. An entry that stands for two places has the sum of
+both, as with Enzyme.
 
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is on the day the gradient is written: a
@@ -117,7 +130,7 @@ end
 # counts as not, which costs a copy.
 function made_here(b::Builder, c, steps = b.steps)
     s = get(b.definitions, c, nothing)
-    s isa Statement && return s.dotted || s.f === transposed_times || s.f === (*)
+    s isa Statement && return s.dotted || s.f in (transposed_times, *, \, solve_factored)
     any(steps) do s
         s isa Written && return s.new && s.name === c
         if s isa Region
@@ -199,8 +212,9 @@ function recipe!(b::Builder, p, values, r::Recipe)
             Any[Parts(inputs, packed_names(r.op))]
         elseif destructured_element(r.op) !== nothing && only(inputs) isa Parts
             Any[part(only(inputs), destructured_element(r.op))]
-        elseif r.op isa Function
-            Any[apply!(b, r.op, reference!(b, r.op), inputs, false)]
+        elseif called_function(r.op) isa Union{Function,Type}
+            f = called_function(r.op)
+            Any[apply!(b, f, f isa Type ? type_name(f) : reference!(b, f), inputs, false)]
         else
             refuse("an operation of type ", typeof(r.op))
         end
@@ -258,7 +272,7 @@ constant!(b::Builder, name, value) = value isa Union{Number,Function,Type} ? val
 
 function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
-    writes_into_operands(b, r.op, inputs, false) && refuse("`", only_name(r), "` writes into an array it is given")
+    writes_into_operands(b, called_function(r.op), inputs, false) && refuse("`", only_name(r), "` writes into an array it is given")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])

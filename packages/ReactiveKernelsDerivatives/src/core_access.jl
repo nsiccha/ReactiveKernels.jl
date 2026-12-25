@@ -4,6 +4,7 @@
 # `ReactiveKernels.Emission.operation_body`; these functions then call that.
 
 const RK = ReactiveKernels
+const logsumexp = RK.LogExpFunctions.logsumexp
 using ReactiveKernels.ProceduresDevice: DeviceArray, WRONG_SHAPE, allocate, fail!
 using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic
 
@@ -56,6 +57,9 @@ function recipe_statement(r::Recipe)
     (; source = r.source, names = RK._recipe_source_names(r), module_ = mod,
        captures = RK._source_captures(record))
 end
+
+"The function a recipe without a source calls: a `Type` is kept in an object of its own."
+called_function(op) = op isa RK._TypeOperation ? RK._type_operation_type(op) : op
 
 "The function that makes a named tuple with these names from its values."
 record_of(names::Tuple) = RK._KernelRecord{names}()

@@ -1,0 +1,310 @@
+# Arrays with different axes in one step, and `K + s * I`. Toy data. Each gradient
+# is compared with a central difference of the density and with Enzyme.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
+import ReactiveKernelsJS, MutatingFunctions, Enzyme
+using DifferentiationInterface: AutoEnzyme
+using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+
+module Axes
+using ReactiveKernels, LinearAlgebra
+using LogExpFunctions: logsumexp
+const V, M = Vector{Float64}, Matrix{Float64}
+
+@kernel by_column(A::M, x::V, y::V) = begin
+    lp::Float64 = sum(sin, A .- x) + sum(A .* x) + sum(cos, y[1] .* (x .+ A .* A))
+end
+@kernel by_row(A::M, x::V, y::V) = begin
+    lp::Float64 = sum(sin, A .- y') + sum(A .* y') + sum(y' ./ exp.(A)) + sum(abs2, x .* y')
+end
+@kernel column_and_row(A::M, x::V, y::V) = begin
+    D = abs2.(x .- x')
+    lp::Float64 = sum(exp, -D) + sum(x .+ y') + sum(sin, x .+ A .* transpose(y))
+end
+@kernel sums_of_rows(A::M, x::V, y::V) = begin
+    s = sum(exp.(A); dims = 2)
+    lp::Float64 = sum(log.(s)) + sum(sin, A ./ s) + sum(abs2, A; dims = 2)[1, 1] * y[2]
+end
+@kernel sums_of_columns(A::M, x::V, y::V) = begin
+    s = sum(A, dims = 1)
+    lp::Float64 = sum(sin, s) + sum(A .* s) + sum(vec(s) .* y) + sum(abs2, exp.(s) .- y')
+end
+@kernel log_softmax(A::M, x::V, y::V) = begin
+    P = A .- logsumexp(A; dims = 2)
+    lp::Float64 = sum(P .* A) + sum(sin, logsumexp(A; dims = 1)) - sum(logsumexp(A .* x; dims = 2))
+end
+@kernel shapes(A::M, x::V, y::V) = begin
+    X = reshape(y, 1, length(y))
+    lp::Float64 = sum(sin, A .* reshape(vec(A), size(A, 1), size(A, 2))) + sum(X) + sum(cos, vec(A)[2:end]) + sum(abs2, A * reshape(y, :, 1))
+end
+@kernel products(A::M, x::V, y::V) = begin
+    lp::Float64 = dot(A, A .* 2) + dot(x, A, y) + sum(sin, x' * A) + dot(x, x) * tr(A * A') + sum(cos, x * y') + dot(A, sin.(A))
+end
+@kernel plus_identity(A::M, x::V, y::V) = begin
+    K = A * A' + exp(x[1]) * I
+    H = 2.0 * (x * x') - I
+    lp::Float64 = logdet(cholesky(Symmetric(K))) + sum(sin, H) + sum(cos, K .* (x[1] .+ (1 - x[1]) * I(length(x)))) + sum(sin, I + K)
+end
+# `2 * y'` is a row, and `2 .* y'` a matrix with one row.
+@kernel rows(A::M, x::V, y::V) = begin
+    lp::Float64 = (2 * y') * (A' * x) + (x[1] * y' - y' / 3) * y + sum(sin, (y' - x' * A) * A') + sum(-y') +
+        sum(exp.(y') .* A) + sum(sin, exp.(y') * A') + sum((2 .* y') * y)
+end
+const KERNELS = (; by_column, by_row, column_and_row, sums_of_rows, sums_of_columns, log_softmax, shapes, products, plus_identity, rows)
+end
+
+include("differences.jl")
+
+points_with(n, k) = (Float64[sin(i + 2j) + (i == j) for i in 1:n, j in 1:k], Float64[cos(i) for i in 1:n], Float64[1 / 2 + sin(i) for i in 1:k])
+@testset "several axes" begin
+@testset "$name, $n rows and $k columns" for (name, kernel) in pairs(Axes.KERNELS), (n, k) in ((4, 3), (1, 2), (3, 5), (5, 5))
+    args = points_with(n, k)
+    g = gradient_kernel(kernel; active = (:A, :x, :y))
+    value, slopes... = prepare(g)(args...)
+    density = prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    @test value ≈ f(args...)
+    for i in 1:3
+        @test size(slopes[i]) == size(args[i])
+        @test close_to(slopes[i], difference(f, args, i); tolerance = 1e-8)
+    end
+    theirs = try ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :x, :y), want = :lp)(args...) catch e; e end
+    theirs isa Exception ? println("  Enzyme does not take ", name, ": ", first(sprint(showerror, theirs), 150)) :
+        @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+    reusing = prepare_nonallocating(g, points_with(4, 3)...)
+    @test all(close_to(a, b; tolerance = 1e-13) for (a, b) in zip(Tuple(reusing(args...))[2:end], slopes))
+end
+@testset "no bytes: $name" for (name, kernel) in pairs(Axes.KERNELS)
+    args = points_with(4, 3)
+    reusing = prepare_nonallocating(gradient_kernel(kernel; active = (:A, :x, :y)), args...)
+    reusing(args...); reusing(args...)
+    if name === :shapes && VERSION < v"1.11"
+        # Julia 1.10 makes an array header for each `reshape` and `vec`, also in the
+        # density. Six of them, and no numbers.
+        @test allocated(reusing, args) <= 6 * 96
+    else
+        @test allocated(reusing, args) == 0
+    end
+end
+
+if ReactiveKernelsJS.default_node() !== nothing
+    @testset "the same gradient in JavaScript: $name" for name in (:by_column, :by_row, :column_and_row, :sums_of_rows, :sums_of_columns)
+        g, args = gradient_kernel(Axes.KERNELS[name]; active = (:A, :x, :y)), points_with(4, 3)
+        printed = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
+        @test all(close_to(a, b; tolerance = 1e-12) for (a, b) in zip(Tuple(printed)[2:end], Tuple(prepare(g)(args...))[2:end]))
+    end
+end
+@testset "no JavaScript: $name" for name in (:log_softmax, :shapes, :products, :plus_identity, :rows)
+    @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(gradient_kernel(Axes.KERNELS[name]; active = (:A, :x, :y)); name = :f)
+end
+@testset "no WebGPU: $name" for (name, kernel) in pairs(Axes.KERNELS)
+    args = map(x -> Float32.(x), points_with(4, 3))
+    @test_throws ProcedureError wgsl_source(gradient_kernel(kernel; active = (:A, :x, :y)), args...)
+end
+end
+
+# The rules that ReactiveKernels owns, over arrays with different axes and over a triangle.
+module RulesOverAxes
+using ReactiveKernels, LinearAlgebra
+using ReactiveKernels: rk_log1pexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: logbeta
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel beside_a_column(A::M, x::V, y::V) = begin
+    a, b = exp.(A), exp.(x)
+    lp::Float64 = sum(logbeta.(a, b)) + sum(sin, logbeta.(b, a)) + sum(A .* logbeta.(x[1]^2 + 1, b))
+end
+@kernel beside_a_row(A::M, x::V, y::V) = begin
+    lp::Float64 = sum(logbeta.(exp.(A), exp.(y'))) + sum(sin, rk_log1pexp.(A .* y')) + sum(rk_log1pexp.(y') .* A)
+end
+@kernel along_an_axis(A::M, x::V, y::V) = begin
+    lp::Float64 = sum(abs2, sum(rk_log1pexp, A; dims = 1)) + sum(rk_log1pexp.(sum(A; dims = 2)) .* A)
+end
+@kernel over_a_triangle(A::M, x::V, y::V) = begin
+    L = LowerTriangular(A * A')
+    lp::Float64 = sum(rk_log1pexp.(L)) + sum(sin, rk_log1pexp.(L .* x)) + rk_log1pexp(logdet(cholesky(Symmetric(A * A' + I))))
+end
+const KERNELS = (; beside_a_column, beside_a_row, along_an_axis, over_a_triangle)
+end
+@testset "rules over several axes" begin
+@testset "$name, $n rows and $k columns" for (name, kernel) in pairs(RulesOverAxes.KERNELS), (n, k) in ((4, 3), (1, 2), (3, 5))
+    args = points_with(n, k)
+    g, density = gradient_kernel(kernel; active = (:A, :x, :y)), prepare(extract(kernel; want = :lp))
+    value, slopes... = prepare(g)(args...)
+    f(args...) = density(args...)
+    @test value ≈ f(args...)
+    @test all(i -> close_to(slopes[i], difference(f, args, i); tolerance = 1e-8), 1:3)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :x, :y), want = :lp)(args...)
+    @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+    reusing = prepare_nonallocating(g, points_with(4, 3)...)
+    @test all(close_to(a, b; tolerance = 1e-13) for (a, b) in zip(Tuple(reusing(args...))[2:end], slopes))
+    reusing(args...)
+    @test allocated(reusing, args) == 0
+end
+end
+
+# What stands for a sum over one axis, or for its cotangent, still has one row or one
+# column: behind a branch, a minus without a dot, a check, or a plate.
+module AxesKept
+using ReactiveKernels
+const V, M = Vector{Float64}, Matrix{Float64}
+# A sum of the columns that a branch reads from outside.
+@kernel read_in_an_arm(A::M, y::V, flag::Bool) = begin
+    s = sum(A; dims = 1)
+    lp::Float64 = if flag
+        sum(sin.(s) .* A)
+    else
+        sum(abs2, s)
+    end
+end
+# A sum of the columns that a branch gives.
+@kernel given_by_the_arms(A::M, y::V, flag::Bool) = begin
+    s = if flag
+        sum(A; dims = 1)
+    else
+        2 .* sum(A; dims = 1)
+    end
+    lp::Float64 = sum(s .* sin.(A))
+end
+@kernel columns_given(A::M, y::V, flag::Bool) = begin
+    s = if flag
+        sum(A; dims = 2)
+    else
+        sum(sin, A; dims = 2)
+    end
+    lp::Float64 = sum(s .* A) + sum(y)
+end
+@kernel negated(A::M, y::V, flag::Bool) = begin
+    s = -sum(A; dims = 1)
+    r = -(sum(A; dims = 2))
+    lp::Float64 = sum(s .* sin.(A)) + sum(r .* A) + sum(y)
+end
+# A branch that the cells share, in a plate over a row.
+@kernel a_plate_over_a_row(A::M, y::V, flag::Bool) = begin
+    totals = sum(A; dims = 1)
+    cells = plate(totals) do t
+        if flag
+            sin(t)
+        else
+            t * t
+        end
+    end
+    lp::Float64 = sum(cells .* A) + sum(y)
+end
+@kernel shared_work_that_may_throw(A::M, y::V, flag::Bool) = begin
+    totals = sum(abs2, A; dims = 1)
+    k = y[1]
+    cells = plate(totals) do t
+        t * log(k)
+    end
+    lp::Float64 = sum(cells .* A) + sum(y)
+end
+const KERNELS = (; read_in_an_arm, given_by_the_arms, columns_given, negated, a_plate_over_a_row, shared_work_that_may_throw)
+end
+@testset "axes are kept" begin
+@testset "$name, $flag, $n rows and $k columns" for (name, kernel) in pairs(AxesKept.KERNELS), flag in (true, false), (n, k) in ((3, 4), (1, 3), (3, 1))
+    args = (Float64[1 + sin(i + 2j) / 2 for i in 1:n, j in 1:k], Float64[3 / 2 + cos(i) for i in 1:n], flag)
+    g, density = gradient_kernel(kernel; active = (:A, :y)), prepare(extract(kernel; want = :lp))
+    value, slopes... = prepare(g)(args...)
+    f(args...) = density(args...)
+    @test value ≈ f(args...)
+    @test all(i -> close_to(slopes[i], difference(f, args, i); tolerance = 1e-8), 1:2)
+    reusing = prepare_nonallocating(g, args...)
+    @test all(close_to(a, b; tolerance = 1e-13) for (a, b) in zip(Tuple(reusing(args...))[2:end], slopes))
+    @test allocated(reusing, args) == 0
+end
+@testset "Enzyme: $name" for (name, kernel) in pairs(AxesKept.KERNELS)
+    args = (Float64[1 + sin(i + 2j) / 2 for i in 1:3, j in 1:4], Float64[3 / 2 + cos(i) for i in 1:3], true)
+    _, slopes... = prepare(gradient_kernel(kernel; active = (:A, :y)))(args...)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :y), want = :lp)(args...)
+    @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+end
+end
+
+@testset "a number that counts for each of no rows" begin
+    @kernel no_columns(A::Matrix{Float64}, x::Vector{Float64}, w::Vector{Float64}) = begin
+        lp::Float64 = sum(A .+ x) * w[1] + sum(abs2, x)
+    end
+    A, x = zeros(3, 0), [1.0, 2.0, 3.0]
+    @test prepare(gradient_kernel(no_columns; active = :x))(A, x, [Inf])[2] == 2 .* x
+    @test prepare(gradient_kernel(no_columns; active = :x))(A, x, [2.0]) == (14, 2 .* x)
+end
+@testset "rows of two kinds" begin
+    @kernel two_kinds(x::Vector{Float64}, m::Vector{Float64}, y::Vector{Float64}) = begin
+        r = (x' + transpose(m)) * y
+        lp::Float64 = sum(sin, r) + (x' + m') * y
+    end
+    args = ([1.0, 2.0], [0.5, -1.0], [0.3, 0.7])
+    f(args...) = Base.invokelatest(prepare(extract(two_kinds; want = :lp)), args...)
+    value, slopes... = prepare(gradient_kernel(two_kinds; active = (:x, :m, :y)))(args...)
+    @test value ≈ f(args...)
+    @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-8), 1:3)
+end
+
+# The slope of each is a sum over other rows, and is counted along an axis or a diagonal.
+module CountsOfTwoKinds
+using ReactiveKernels, LinearAlgebra
+const M, V = Matrix{Float64}, Vector{Float64}
+@kernel along_an_axis(A::M, m::V, y::V) = begin; lp::Float64 = sum(y) * sum(m .+ A); end
+@kernel along_both(A::M, m::V, y::V) = begin; lp::Float64 = sum(y) * sum(m .+ A) + sum(y) * sum(A .* 2 .- m) * m[1]; end
+@kernel on_a_diagonal(A::M, m::V, y::V) = begin
+    lp::Float64 = sum(y) * sum(Matrix(m[1] * I, length(m), 2)) + sum(y) * sum(A * A' + m[1] * I)
+end
+@kernel by_a_quotient(A::M, m::V, y::V) = begin; lp::Float64 = sum(sum(y) / m[1] .* (m .+ A)); end
+const KERNELS = (; along_an_axis, along_both, on_a_diagonal, by_a_quotient)
+end
+@testset "a sum over rows meets a count along an axis: $name" for (name, kernel) in pairs(CountsOfTwoKinds.KERNELS)
+    g = gradient_kernel(kernel; active = (:A, :m, :y))
+    density = prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    for (rows, columns, others) in ((3, 2, 4), (1, 1, 1), (3, 0, 4), (3, 2, 0))
+        args = (Float64[sin(i + 2j) for i in 1:rows, j in 1:columns], Float64[cos(i) for i in 1:rows], Float64[1 / 2 + i for i in 1:others])
+        value, slopes... = prepare(g)(args...)
+        @test value ≈ f(args...)
+        theirs = Tuple(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)[2])
+        @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, theirs))
+        @test all(k -> isempty(args[k]) || close_to(slopes[k], difference(f, args, k); tolerance = 1e-7), 1:3)
+        reusing = prepare_nonallocating(g, args...)
+        reusing(args...); reusing(args...)
+        @test allocated(reusing, args) == 0
+    end
+end
+
+# A matrix without rows or columns beside a vector: no entries, whatever the vector has.
+# The slope behind each sum is infinite at `q[2] == 0`.
+module NoEntries
+using ReactiveKernels
+const M, V = Matrix{Float64}, Vector{Float64}
+@kernel vector_first(q::V, m::V, A::M) = begin; lp::Float64 = sum(m .* (A .* (1 / q[2]))); end
+@kernel matrix_first(q::V, m::V, A::M) = begin; lp::Float64 = sum((A .* (1 / q[2])) .* m); end
+@kernel both_active(q::V, m::V, A::M) = begin; lp::Float64 = sum((m .* q[1]) .* (A .* (1 / q[2]))); end
+@kernel by_row(q::V, m::V, A::M) = begin; lp::Float64 = sum(m' .* (A' .* (1 / q[2]))); end
+@kernel two_sums(q::V, m::V, A::M) = begin; lp::Float64 = sum(sin.(m .+ q[1]) .* A) * q[1] + sum(m .* (A .* (2 / q[2]))); end
+@kernel column_and_row(q::V, x::V, y::V) = begin; lp::Float64 = sum(x .+ y') * q[1]^0.5; end
+const KERNELS = (; vector_first, matrix_first, both_active, by_row, two_sums)
+end
+@testset "a matrix without entries beside a vector: $name" for (name, kernel) in pairs(NoEntries.KERNELS)
+    g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    for (rows, columns) in ((3, 0), (0, 2), (0, 0))
+        args = ([0.5, 0.0], ones(rows), ones(rows, columns))
+        @test prepare(g)(args...) == (0.0, [0.0, 0.0])
+        @test enzyme(args...)[2] == [0.0, 0.0]
+    end
+    args = ([0.5, 0.7], [0.3, -1.0, 2.0], [1.0 2.0; 0.5 -1.0; 3.0 0.1])
+    value, slope = prepare(g)(args...)
+    @test value ≈ f(args...)
+    @test close_to(slope, difference(f, args, 1); tolerance = 1e-8)
+    @test close_to(slope, enzyme(args...)[2]; tolerance = 1e-11)
+    reusing = prepare_nonallocating(g, args...)
+    reusing(args...); reusing(args...)
+    @test allocated(reusing, args) == 0
+end
+@testset "a column and a row without entries" begin
+    # Enzyme gives `NaN` for a number outside the sum; the true slope is 0.
+    ours, density = prepare(gradient_kernel(NoEntries.column_and_row; active = :q)), prepare(extract(NoEntries.column_and_row; want = :lp))
+    @test ours([0.0], [1.0, 2.0], Float64[]) == (0.0, [0.0])
+    @test ours([0.0], Float64[], [1.0, 2.0]) == (0.0, [0.0])
+    args = ([0.4], [1.0, 2.0], [0.5, 0.1, -3.0])
+    @test close_to(ours(args...)[2], difference((a...) -> density(a...), args, 1); tolerance = 1e-8)
+end

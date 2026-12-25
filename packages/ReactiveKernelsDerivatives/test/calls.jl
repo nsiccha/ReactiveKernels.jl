@@ -369,6 +369,13 @@ end
     end
 end
 
+@testset "calls: a function over the entries of a triangle, $(M.T)" for M in (In64, In32)
+    compare(M.over_a_triangle, M.T[0.3, -0.4], M.T[2.0, 1.5])
+end
+@testset "calls: a field of an object that can be called, $(M.T)" for M in (In64, In32)
+    compare(M.field_of_a_callable, M.T[0.3, -0.4], M.Counter(2, [0]))
+end
+
 @testset "calls: an input check of the core is read as the call it makes" begin
     check(f, types...) = ReactiveKernelsDerivatives.takes_bits(Tuple{typeof(ReactiveKernels._input_check),typeof(f),types...})
     @test check(Whole.keeps, Float64)

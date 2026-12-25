@@ -2,7 +2,7 @@
 # included in.
 
 using ReactiveKernels
-using LinearAlgebra: dot
+using LinearAlgebra: dot, LowerTriangular
 
 const V = Vector{T}
 
@@ -115,9 +115,9 @@ end
     end
     lp = sum(cells)
 end
-total_along(x) = sum(x; dims = 1)[1]
+total_from(x) = sum(x; init = zero(eltype(x)))
 @kernel keyword_of_base(q::V, y::V) = begin
-    lp = total_along(q)
+    lp = total_from(q)
 end
 
 # The same helpers in the cells of a plate: over its arrays, with what the cells
@@ -326,6 +326,24 @@ end
 end
 
 # --- helpers that write ---------------------------------------------------------------
+
+# Neither is 0 at 0: under a dot they run over the zeros of a triangle too.
+above_zero(x) = x * x + cos(x)
+ReactiveKernels.@traceable branches_at_zero(x) = x > 0 ? x * x : 1 - x
+@kernel over_a_triangle(q::V, y::V) = begin
+    A = q * y'
+    lp = sum(above_zero.(LowerTriangular(A))) * q[1] + sum(branches_at_zero.(LowerTriangular(A)))
+end
+# Reading a field does not call the object.
+mutable struct Counter
+    by::T
+    calls::Vector{Int}
+end
+(c::Counter)(x) = (c.calls[1] += 1; x * c.by)
+by_of(c, x) = c.by * x
+@kernel field_of_a_callable(q::V, c::Counter) = begin
+    lp = by_of(c, q[1]) * q[2] + c.by
+end
 
 ReactiveKernels.@traceable put(x, q, v) = begin
     for k in eachindex(x)

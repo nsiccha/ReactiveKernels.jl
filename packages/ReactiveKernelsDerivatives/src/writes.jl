@@ -67,6 +67,7 @@ function call_writes(f, types, given, T, known)
         name = f isa Function ? String(nameof(f)) : ""
         f in STORES && return true, shares
         endswith(name, '!') && name != "!" && return f in WRITES_FIRST ? given[2] : any(given), shares
+        f in ONLY_LOOKS && return false, shares
         # Julia's function calls the ones it is handed, with what else it is handed. One that
         # another holds, as `Base.Fix1(put, x)` does, is called with what stands beside it.
         for k in eachindex(types), F in held_in(types[k])
