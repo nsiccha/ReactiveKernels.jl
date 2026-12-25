@@ -57,8 +57,9 @@ are recorded in the git history only.
   `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did
   not always reach `r`, nor one into `r` reach `rows`. The same held for rows from
   `append!`, `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Nor
-  did a record or vector that holds `v` see a later `push!(v, x)`: this is refused now, so
-  put a `copy(v)` there. Where the other name is read
+  did a record or vector that holds `v` see a later `push!(v, x)`, nor `rows` one to
+  `w = rows[1]`, to `q` in `for q in rows` or to `get!(d, k, v)`. These are refused now:
+  put a `copy` there, or store the grown vector again. Where the other name is read
   afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
   instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
   This also refuses a few such programs with `push!` that came out right.
