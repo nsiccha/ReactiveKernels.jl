@@ -240,6 +240,8 @@ in_all_cells!(b::Builder, a, like::Symbol) = write!(b, in_each, like, a; dotted 
 "A call in a cell with an operand that has an entry for each cell."
 function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
     f === getindex && return read_in_cells!(b, ref, args; base)
+    is_input_check(f) && return checked_in_cells!(b, f, args)
+    f === after && refuse_without_loop("a check that all cells of a plate share")
     if f === convert
         T = type_named(b, args[1])
         T === atom_type(b, args[2]) && return args[2]
@@ -249,6 +251,10 @@ function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
     only_numbers(b, ref, args)
     one_per_cell!(b, call!(b, f, ref, Any[whole(a) for a in args]; dotted = true, base), args)
 end
+# The check of an input gives nothing and carries no gradient. One that these types
+# always pass has nothing to do. Another stays where it is written, in a loop.
+checked_in_cells!(b::Builder, f, args) = pure_nothrow(f, Type[atom_type(b, a) for a in args]) ? nothing :
+    refuse_without_loop("a check that can fail in the cell of a plate")
 # With a dot a call would take the entries of a shared array apart, one for each cell.
 only_numbers(b::Builder, ref, args) = for a in args
     T = atom_type(b, a)

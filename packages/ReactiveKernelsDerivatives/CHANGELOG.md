@@ -11,6 +11,10 @@
   side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
   give an array are refused. In any plate, also in one without an array, which has a
   single cell, a statement with a loop cannot call a function with a loop.
+- A check of an input in a cell, such as the one the Student-t law makes of its
+  standardized value. One that the types always pass is left out. Any other stays where
+  it is written, and its cells run in a loop; so does a call on a line of its own that
+  nobody reads and that can fail, such as `positive(yi)`.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
 - A branch that all cells of such a plate share comes out of its loop: one loop for
@@ -149,7 +153,9 @@
   1,000.
 - The slope of `x^k` in `x` is 0 for `k = 0`, also at `x = 0`, where it was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
-  as `push!`.
+  as `push!`. One that can fail throws where the kernel throws, but an assignment that
+  nobody reads does not: with `t = sqrt(q[1])` and `t` unused the gradient gives a
+  number where the kernel throws.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
   such as `rk_log1pexp` and the log-gamma function of the distributions: on
   numbers, with a dot over arrays, and as `sum(f, x)`.
