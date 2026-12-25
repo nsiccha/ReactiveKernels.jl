@@ -4,7 +4,9 @@
 The FlatPPL back end of ReactiveKernels. Load it to call
 `ReactiveKernels.flatppl_source` and `ReactiveKernels.flatppl_segments`. A
 translation of a function of your own is a method of
-`translate_call(ctx, f, args)`, or `nothing` to read its Julia source.
+`translate_call(ctx, f, args)`, or `nothing` to read its Julia source. To have
+FlatPPL alone read a graph in place of that source, return
+`call(ctx, prepared, args)` for a prepared kernel.
 """
 module ReactiveKernelsFlatPPL
 
@@ -51,6 +53,10 @@ const refuse = RK._FlatPPL.unsupported
 const helper! = RK._FlatPPL.once!
 const literal = RK._FlatPPL.literal_value
 const to_real = RK._FlatPPL.to_real
+# `call(ctx, g, args)` translates a call of another function or of a prepared
+# kernel `g` with these operands. Never pass the function that your method
+# translates: `call` asks that method again, without end.
+const call = RK._FlatPPL.call!
 const never_negative = RK._FlatPPL.never_negative
 const nonnegative! = RK._FlatPPL.nonnegative!
 

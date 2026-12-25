@@ -101,6 +101,41 @@ fd(f, x; h = 1e-6) = (f(x + h) - f(x - h)) / 2h
     end
 end
 
+# A list of arrays keeps the lengths of its rows after a branch that replaces one of them,
+# or writes into one. `sum(r[1])` counted as many entries as the list has rows.
+@traceable jax_form_first_row(u, least) = begin r = [2 .* u, 3 .* u]; if u[1] > least; r[1] = 5 .* u; end; r end
+@kernel jax_form_rows(x::Vector{Float64}, least::Float64) = begin
+    replaced = let r = [2 .* x, 3 .* x]; if x[1] > least; r[1] = 5 .* x; end; sum(r[1]) end
+    beside = let r = [2 .* x, 3 .* x]; if x[1] > least; r[1] = 5 .* x; end; sum(r[2]) end
+    either = let r = [2 .* x, 3 .* x]; if x[1] > least; r[1] = 5 .* x; else; r[2] = 7 .* x; end; sum(r[1]) + 10 * sum(r[2]) end
+    written = let r = [2 .* x, 3 .* x]; if x[1] > least; r[1] .+= 1; end; sum(r[1]) + 10 * sum(r[2]) end
+    short = let r = [2 .* x, 3 .* x]; x[1] > least && (r[1] = 5 .* x); sum(r[1]) + 10 * sum(r[2]) end
+    helper = let r = jax_form_first_row(x, least); sum(r[1]) + 10 * sum(r[2]) end
+    lengths = let r = [2 .* x, 3 .* x]; if x[1] > least; r[1] = 5 .* x; end; 1.0 * length(r) + 10 * length(r[2]) end
+    total = replaced + beside + either + written + short + helper + lengths
+end
+@testset "jax_source: a list keeps its row lengths after a branch that replaces a row" begin
+    want = (:replaced, :beside, :either, :written, :short, :helper, :lengths)
+    x = [1.0, 2.0, 4.0]
+    native(least) = prepare(jax_form_rows; have = (:x, :least), want)(x, least)
+    @test values(native(0.0)) == (35.0, 21.0, 245.0, 227.0, 245.0, 245.0, 32.0)
+    @test values(native(3.0)) == (14.0, 21.0, 504.0, 224.0, 224.0, 224.0, 32.0)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        src = jax_source(jax_form_rows; have = (:x, :least), want)
+        for least in (0.0, 3.0)
+            @test Tuple(rk_jax_evaluate(src, "kernel", (x, least)).value) == values(native(least))
+        end
+        total = prepare(jax_form_rows; have = (:x, :least), want = :total)
+        src = jax_source(jax_form_rows; have = (:x, :least), want = :total)
+        for least in (0.0, 3.0)
+            slope = [fd(u -> total([x[1:k-1]; u; x[k+1:3]], least), x[k]) for k in 1:3]
+            @test rk_jax_evaluate(src, "kernel", (x, least); grad = true).grad ≈ slope rtol = 1e-6
+        end
+    end
+end
+
 # A `plate` in an arm of a branch, in a loop, and in the cell of another one there.
 @kernel jax_form_lazy_plates(a::Float64, x::Vector{Float64}) = begin
     asked = a > 0 ? sum(plate(x) do v
