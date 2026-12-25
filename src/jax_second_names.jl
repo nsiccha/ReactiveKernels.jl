@@ -791,6 +791,54 @@ function _jax_each_added(f, ex)
         _each(a -> _jax_each_added(f, a), ex.args)
 end
 
+# `push!(v, x)` for the analysis: a store into `v` alone, `v .= _JaxGrowth(:v)`. A name that
+# lacks it is one of the grown vector. `target` is `v` as the source spells it.
+struct _JaxGrowth
+    target::Any
+end
+# The calls that change the length of the vector they are given, and which argument it is.
+const _JAX_RESIZING = (push! = 1, append! = 1, filter! = 2, unique! = 1)
+# `source` with a store after each such call; the same object where there is none.
+function _jax_with_growth(ex, callee, symbols)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    args = Any[_jax_with_growth(a, callee, symbols) for a in ex.args]
+    made = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
+    ex.head === :call && !_any_of(a -> Meta.isexpr(a, :...), ex.args) || return made
+    f = callee(ex.args[1])
+    at = findfirst(name -> f === getfield(Base, name), keys(_JAX_RESIZING))
+    at === nothing && return made
+    # The place of the vector among the arguments, `; keywords` aside.
+    places = findall(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args)[2:end]
+    length(places) >= _JAX_RESIZING[at] || return made
+    k = places[_JAX_RESIZING[at]]
+    target, growth = args[k], _JaxGrowth(ex.args[k])
+    target isa Symbol && return Expr(:block, made, Expr(:.=, target, growth), target)
+    name = _jax_unused_name(symbols, "grown vector")
+    Expr(:block, Expr(:(=), name, target), Expr(:call, args[1:k-1]..., name, args[k+1:end]...), Expr(:.=, name, growth), name)
+end
+_jax_growth(a::_JaxAddedStore) = Meta.isexpr(a.missed.site, :.=, 2) && a.missed.site.args[2] isa _JaxGrowth ?
+    a.missed.site.args[2] : nothing
+# Whether the name of `a` has the vector that grows, or has it as an entry or a field. A view
+# of it keeps its length.
+function _jax_growth_reaches(a::_JaxAddedStore)
+    for (l, up) in a.missed.steps
+        l.kind in (:same, :shape, :captured, :other) || return up && l.kind in (:entry, :field)
+    end
+    !isempty(a.missed.steps)
+end
+# Names that keep a vector of another length than Julia's: those that `source` reads after
+# the vector grew under another name.
+function _jax_grown_names(source, names, callee; options...)
+    grown = _jax_with_growth(source, callee, _jax_all_symbols!(Set{Symbol}(names), source))
+    found = _JaxAddedStore[]
+    grown === source && return found
+    _jax_each_added(_jax_complete_writes(grown, names, callee; options...)) do a
+        _jax_growth(a) !== nothing && _jax_growth_reaches(a) && push!(found, a)
+        nothing
+    end
+    found
+end
+
 # Whether `ex` has a store into an array or a call, which may make one.
 _jax_stores_or_calls(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (_jax_dotted_store(ex) || ex.head === :call && _jax_names_writer(ex.args[1]) ||

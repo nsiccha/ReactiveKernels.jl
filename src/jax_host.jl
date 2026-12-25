@@ -48,16 +48,14 @@ mutable struct _HostState
                          # `(name, "")`: a vector that may be one NumPy array
     missed::Vector{_JaxAddedStore} # the names of an array that the source
                          # reads after it stored through another one
-    holds::Set{Tuple{String,String}} # a record or vector and the name of an array put
-                         # there, of which it has what the array was then
-    carried::Set{String} # names that hold in a loop's body what the last pass left
-    regrown::Set{String} # those of them that the body grew
+    grown::Vector{_JaxAddedStore} # those of a vector that it reads after the vector
+                         # grew under another name (`_jax_grown_names`)
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
-               _JaxAddedStore[], Set{Tuple{String,String}}(), Set{String}(), Set{String}())
+               _JaxAddedStore[], _JaxAddedStore[])
 # Whether the Python expression `code` reads an array that this frame, one around
 # it or its caller writes in place.
 _host_reads_written(h::_HostState, code::AbstractString) =
@@ -117,111 +115,34 @@ _host_written_arguments(ctx, passed) =
 # `name` now holds what `from` holds (`nothing`: a value of its own).
 function _host_share!(h::_HostState, name::AbstractString, from)
     filter!(p -> p[1] != name && p[2] != name, h.shares)
-    filter!(p -> p[1] != name && p[2] != name, h.holds)
-    delete!(h.carried, name)
     from === nothing && return
-    union!(h.holds, [(String(name), i) for (n, i) in h.holds if n == from])
     others = [p[2] for p in h.shares if p[1] == from]
     for o in (from, others...)
         o == name && continue
         push!(h.shares, (name, o), (o, name))
     end
 end
-# The entries of the Python expression `code` for a tuple, list, dictionary or `np.stack` of them.
-function _host_entries(code::AbstractString)
-    stacked = match(r"^j?np\.stack\((\[.*\])\)$", code)
-    stacked === nothing || return _host_entries(stacked[1])
-    ncodeunits(code) > 2 && first(code) in "([{" && last(code) in ")]}" || return SubString{String}[]
-    entries, depth, quoted, start = SubString{String}[], 0, false, 2
-    inner = prevind(code, lastindex(code))
-    for i in eachindex(code)
-        c = code[i]
-        c == '"' && (quoted = !quoted)
-        (quoted || i == 1 || i > inner) && continue
-        depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0
-        # `(a) + (b)` is no tuple.
-        depth < 0 && return SubString{String}[]
-        c == ',' && depth == 0 && (push!(entries, strip(SubString(code, start, prevind(code, i)))); start = nextind(code, i))
-    end
-    start <= inner && push!(entries, strip(SubString(code, start, inner)))
-    map(e -> replace(e, r"^(\"[^\"]*\"\s*:|[A-Za-z_][A-Za-z_0-9]*=)\s*" => ""), entries)
-end
-# The element and the `for` clauses of a comprehension, or `nothing` for any other `code`.
-function _host_comprehension(code::AbstractString)
-    startswith(code, "[") || return nothing
-    depth, quoted = 0, false
-    for i in eachindex(code)
-        c = code[i]
-        c == '"' && (quoted = !quoted)
-        quoted && continue
-        depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0
-        depth == 0 && return nothing
-        depth == 1 && startswith(SubString(code, i), " for ") || continue
-        return (SubString(code, 2, prevind(code, i)), SubString(code, i + 5, prevind(code, lastindex(code))))
-    end
-    nothing
-end
-# The names of this frame's arrays that `code` is, or holds as a record or vector. With
-# `entries`, only what it holds: `append!(rows, more)` puts the entries of `more` there.
-function _host_held_names!(names, h::_HostState, code::AbstractString; entries::Bool = false)
-    # A growing vector is put there as the array of its entries (`_host_read`).
-    alone = match(r"^(?:np\.asarray\(([A-Za-z_][A-Za-z_0-9]*)(?:, dtype=[A-Za-z_0-9.]+)?\)|([A-Za-z_][A-Za-z_0-9]*))$", code)
-    if alone !== nothing
-        name = String(something(alone[1], alone[2]))
-        entries ? _host_held_by!(names, h, name) : name in h.frame && push!(names, name)
-        return names
-    end
-    # `[(q, v) for q in rows]` holds `v` and what `rows` does, and not `rows` itself.
-    made = _host_comprehension(code)
-    if made === nothing
-        _each(e -> _host_held_names!(names, h, e), _host_entries(code))
-    else
-        _host_held_names!(names, h, made[1])
-        _each(m -> _host_held_by!(names, h, m), _py_names(made[2]))
-    end
-    names
-end
-_host_held_by!(names, h::_HostState, name) = union!(names, String[i for (n, i) in h.holds if n == name])
-# `v` was put into the record or vector `name` of type `T`, or is what it is made of now. A
-# vector or a set of numbers holds no array: `append!(name, v)` and `name[1:2] = v` copy.
-function _host_note_held!(h::_HostState, name::AbstractString, @nospecialize(T), v::_PyVal; entries::Bool = false)
-    (_jax_is_scalar(v.T) || _host_is_numeric_array(T) || T isa Type && T <: AbstractSet{<:Number}) && return
-    for item in _host_held_names!(Set{String}(), h, v.code; entries)
-        item == name && continue
-        push!(h.holds, (name, item))
-        union!(h.holds, [(String(name), i) for (n, i) in h.holds if n == item])
+# The vector that `ex` names, `code` here, is about to grow or shrink. Julia changes the one
+# vector, which every name, record or list of it has. The host has a list of its own for `ex`,
+# unless each of the names that lack the change (`_jax_grown_names`) is one of that list.
+function _host_grows!(ctx::_JaxContext, ex, code::AbstractString,
+                      lacking = filter(a -> _jax_growth(a).target == ex, ctx.host.grown))
+    for a in lacking
+        any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
+        code in ctx.host.lists && _host_one_list(ctx, a) && continue
+        name = Symbol(first(split(String(a.name), ' ')))
+        _jax_error("changing the length of `", ex, "`, a vector that ", haskey(ctx.locals, name) ?
+                   string("`", name, "` has too") : "has another name", " and that is read there afterwards, has no host ",
+                   "translation: Julia changes the one vector of both, and the host has a copy of it there ",
+                   "(put a `copy` there)", _jax_where(ctx))
     end
 end
-# The name `s` with the code `code` is about to grow. Julia grows the one array, also
-# where a record or a vector has it.
-function _host_grows!(ctx::_JaxContext, s, code::AbstractString)
-    h = ctx.host
-    for name in [String(code); [o for (n, o) in h.shares if n == code]]
-        name in h.carried && push!(h.regrown, name)
-        for (holder, item) in h.holds
-            item == name && _host_growth_error(ctx, s, holder)
+function _host_one_list(ctx::_JaxContext, a::_JaxAddedStore)
+    all(((l, _),) -> l.kind === :same && haskey(ctx.locals, l.part) && haskey(ctx.locals, l.whole), a.missed.steps) &&
+        all(_host_joined_names(ctx, a)) do (x, y)
+            p, q = ctx.locals[x].code, ctx.locals[y].code
+            p == q || (p, q) in ctx.host.shares
         end
-    end
-end
-function _host_growth_error(ctx::_JaxContext, s, holder)
-    names = [String(n) for (n, l) in ctx.locals if l.code == holder]
-    _jax_error("growing `", s, "`, an array that `", isempty(names) ? holder : first(names), "` holds too, has no ",
-               "host translation: Julia grows the one vector of both, and the host has a copy of it there ",
-               "(put a `copy` there)", _jax_where(ctx))
-end
-# The body of a loop: its next pass may grow what this one put into a record or vector.
-function _host_growing_pass!(body, ctx::_JaxContext)
-    h = ctx.host
-    carried, regrown = copy(h.carried), copy(h.regrown)
-    union!(empty!(h.carried), h.frame)
-    empty!(h.regrown)
-    body()
-    for (holder, item) in h.holds
-        item in h.regrown && _host_growth_error(ctx, item, holder)
-    end
-    intersect!(h.carried, carried)
-    union!(intersect!(h.regrown, carried), regrown)
-    nothing
 end
 # A parameter about to be copied for an in-place write: Julia writes the
 # caller's value, so the caller owns this argument (`_host_function_call`). One that is
@@ -242,8 +163,7 @@ _host_listed(ctx::_JaxContext, code::AbstractString) =
 # after each, and may be one if it may be after either. With `owned`, it is
 # also its frame's allocation after both only if it is after each.
 _host_facts(h::_HostState) =
-    (copy(h.lists), copy(h.maybe), copy(h.safe), copy(h.deep), copy(h.shares), copy(h.apart),
-     copy(h.holds), copy(h.carried), copy(h.regrown))
+    (copy(h.lists), copy(h.maybe), copy(h.safe), copy(h.deep), copy(h.shares), copy(h.apart))
 function _host_join_facts!(h::_HostState, a, b; owned::Bool = false)
     lists = intersect(a[1], b[1])
     maybe = setdiff(union(a[1], b[1], a[2], b[2]), lists)
@@ -251,9 +171,6 @@ function _host_join_facts!(h::_HostState, a, b; owned::Bool = false)
     empty!(h.maybe); union!(h.maybe, maybe)
     empty!(h.shares); union!(h.shares, a[5], b[5])
     empty!(h.apart); union!(h.apart, a[6], b[6])
-    empty!(h.holds); union!(h.holds, a[7], b[7])
-    empty!(h.carried); union!(h.carried, a[8], b[8])
-    empty!(h.regrown); union!(h.regrown, a[9], b[9])
     owned || return
     empty!(h.safe); union!(h.safe, intersect(a[3], b[3]))
     empty!(h.deep); union!(h.deep, intersect(a[4], b[4]))
@@ -473,6 +390,8 @@ function _host_note_names!(ctx::_JaxContext, source, names; live = ())
         memo = _jax_written_arguments(ctx),
         followed = get!(() -> IdDict{Any,Set{Symbol}}(), ctx.mod.helper_names, :followed_stores))
     _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
+    append!(ctx.host.grown, _jax_grown_names(source, names, head -> _jax_call_callee(ctx, head); live,
+                                             memo = _jax_written_arguments(ctx)))
     # What a vector of arrays is that comes from outside, is not known here.
     isempty(ctx.host.missed) || _each(values(ctx.locals)) do v
         _host_rows(v.T) && !(v.code in ctx.host.lists) && push!(ctx.host.apart, (v.code, ""))
@@ -532,7 +451,6 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     if name != v.code
         _jax_emit!(ctx, name * " = " * v.code)
         _host_share!(h, name, any(l -> l.code == v.code, values(ctx.locals)) ? v.code : nothing)
-        _host_note_held!(h, name, v.T, v)
     end
     listed ? push!(h.lists, name) : delete!(h.lists, name)
     !listed && v.code in h.maybe ? push!(h.maybe, name) : delete!(h.maybe, name)
@@ -604,7 +522,6 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
         length(lhs.args) == 2 || _jax_error("a dictionary key of several indices", _jax_where(ctx))
         key = _jax_expr(ctx, lhs.args[2])
         _jax_emit!(ctx, target.code * "[" * key.code * "] = " * v.code)
-        _host_note_held!(ctx.host, target.code, target.T, v)
         return
     end
     target = _host_own!(ctx, s)
@@ -612,7 +529,6 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     startswith(indexed.code, target.code * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
     _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, target, v).code)
-    _host_note_held!(ctx.host, target.code, target.T, v)
     # An array of rows takes a copy of the row, a list the row itself.
     isempty(ctx.host.missed) || !_host_rows(target.T) || _host_row_list(ctx.host, target.code) ||
         _each(m -> push!(ctx.host.apart, (target.code, String(m))), _py_names(v.code))
@@ -815,11 +731,7 @@ function _host_listify!(ctx::_JaxContext, s::Symbol)
     _host_copying!(ctx.host, v.code, :list)
     name = _host_name!(ctx, s)
     _jax_emit!(ctx, name * " = list(" * v.code * ")")
-    # The list still is the array that a record has, and holds what it did.
-    holds, carried = copy(h.holds), name in h.carried
     _host_share!(h, name, nothing)
-    union!(h.holds, holds)
-    carried && push!(h.carried, name)
     _host_note_rows!(h, name, v)
     delete!(h.apart, (name, ""))
     push!(ctx.host.lists, name)
@@ -836,7 +748,7 @@ end
 function _host_grown_target!(ctx::_JaxContext, f, ex)
     s, c = _host_target(ctx, ex)
     c.T isa Type && c.T <: AbstractSet && return c
-    s === nothing || _host_grows!(ctx, s, c.code)
+    _host_grows!(ctx, ex, c.code)
     c.code in ctx.host.lists && return c
     if s !== nothing
         push!(ctx.host.growing, s)
@@ -1225,7 +1137,7 @@ function _host_body!(ctx::_JaxContext, body)
 end
 function _host_loop_body!(ctx::_JaxContext, body)
     _jax_hide_body_locals!(ctx, body)
-    _host_growing_pass!(() -> _host_body!(ctx, body), ctx)
+    _host_body!(ctx, body)
     _host_check_rows!(ctx, nothing; owned = true)
 end
 
@@ -1298,7 +1210,7 @@ function _host_nested_function!(ctx::_JaxContext, hint, params::Vector{Symbol}, 
         union!(host.lists, h.lists); union!(host.maybe, h.maybe)
         _host_inside!(host, h)
         host.views = h.views
-        host.missed = h.missed
+        host.missed, host.grown = h.missed, h.grown
         ctx.host = host
     end
     ctx.scope = inner
@@ -1598,7 +1510,8 @@ function _host_filter(ctx::_JaxContext, f, positional)
     s, c = f === filter! ? _host_target(ctx, positional[2]) : (nothing, _host_raw(ctx, positional[2]))
     _jax_is_array(c.T) && _jax_rank(c.T) == 1 ||
         _jax_error("`", f, "` of a `", c.T, "` has no host translation", _jax_where(ctx))
-    s === nothing || (_host_grows!(ctx, s, c.code); c = _host_listify!(ctx, s))
+    f === filter! && _host_grows!(ctx, positional[2], c.code)
+    s === nothing || (c = _host_listify!(ctx, s))
     x, fs, vs = gensym(:x), gensym(:keep), gensym(:values)
     saved = copy(ctx.locals)
     element, clauses = try
@@ -1664,7 +1577,6 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
                  ".update(" * _host_set_keys(ctx, v) * ")") :
                 (f === push! ? ".append(" : ".extend(") * v.code * ")"
             _jax_emit!(ctx, _py_atom(c.code) * code)
-            _host_note_held!(ctx.host, c.code, c.T, v; entries = f === append!)
             isempty(ctx.host.missed) || !_host_rows(c.T) || !_host_stacks(v.code) ||
                 _each(m -> push!(ctx.host.apart, (c.code, String(m))), _py_names(v.code))
         end
@@ -2584,7 +2496,11 @@ function _host_mutable_argument!(ctx::_JaxContext, f, v::_PyVal, kind::Symbol)
         _jax_translation_only(l) && continue
         l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code ||
             continue
-        kind in (:list, :deep_list) && (_host_grows!(ctx, s, l.code); _host_listify!(ctx, s))
+        if kind in (:list, :deep_list)
+            # For the analysis a call that grows its argument is a store into it.
+            _host_grows!(ctx, s, l.code, filter(a -> a.missed.written === s && _jax_growth_reaches(a), ctx.host.missed))
+            _host_listify!(ctx, s)
+        end
         kind in (:deep, :deep_list) && _host_own_deep!(ctx, s)
         kind === :own && _host_own!(ctx, s)
         return ctx.locals[s]
