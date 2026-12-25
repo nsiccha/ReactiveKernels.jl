@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module In64
 const T = Float64
@@ -16,8 +17,8 @@ const T = Float32
 include("branching.jl")
 end
 
-central(f, x::Vector) = map(eachindex(x)) do i
-    h = cbrt(eps()) * max(1, abs(x[i]))
+central(f, x::Vector{T}) where {T} = map(eachindex(x)) do i
+    h = cbrt(eps(T)) * max(1, abs(x[i]))
     up, down = copy(x), copy(x)
     up[i] += h
     down[i] -= h
@@ -35,10 +36,8 @@ end
     for k in ks, q in (T[0.5, 1.25], T[1.5, 0.25])
         value, given = slope(q, k)
         @test typeof(value) === T && given isa Vector{T}
-        theirs, expected = reference(q, k)
-        @test value ≈ theirs rtol = 8eps(T)
-        @test given ≈ expected rtol = 16eps(T)
-        T === Float64 && @test given ≈ central(x -> density(x, k), q) rtol = 1e-7
+        @test value ≈ density(q, k) rtol = 8eps(T)
+        like_enzyme((given,), (last(reference(q, k)),), (central(x -> density(x, k), q),); tolerance = 16eps(T), known = T === Float64 ? 1e-7 : 1e-2)
     end
 end
 

@@ -6,6 +6,12 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions, ReactiveKernelsJS
+# In a module, since it has an `allocated` of its own.
+module Differences
+using Test
+include("differences.jl")
+end
+using .Differences: like_enzyme
 
 module In64
 const T = Float64
@@ -26,14 +32,15 @@ central(f, x::Vector; step = cbrt(eps())) = map(eachindex(x)) do i
     down[i] -= h
     (f(up) - f(down)) / (up[i] - down[i])
 end
-function compare(kernel, q::Vector{T}, data...; step = cbrt(eps())) where {T}
+# Against the kernel itself and its differences, and against Enzyme.
+function compare(kernel, q::Vector{T}, data...; step = cbrt(eps(T))) where {T}
     value, given = prepare(gradient_kernel(kernel; active = :q))(q, data...)
-    theirs, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
-    @test typeof(value) === typeof(theirs) && given isa Vector{T}
-    @test value ≈ theirs rtol = 16eps(T)
-    @test given ≈ expected rtol = 64eps(T) atol = 64eps(T)
+    theirs = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...))
     density = prepare(kernel)
-    T === Float64 && @test given ≈ central(x -> density(x, data...), q; step) rtol = 1e-6 atol = 1e-9
+    right = density(q, data...)
+    @test typeof(value) === typeof(right) && given isa Vector{T}
+    @test value ≈ right rtol = 16eps(T)
+    like_enzyme((given,), (theirs,), (central(x -> density(x, data...), q; step),); tolerance = 64eps(T), known = T === Float64 ? 1e-6 : 1e-2)
 end
 
 allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
@@ -42,7 +49,7 @@ allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @all
         :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :text_of_an_error, :read_from_the_data, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
         :calls_a_kernel, :of_a_value, :of_a_closure, :of_a_reference)
     # A step that a value rounded to 32 bits still shows.
-    step = name === :converted_result ? 2.0^-7 : cbrt(eps())
+    step = name === :converted_result ? 2.0^-7 : cbrt(eps(M.T))
     foreach(q -> compare(getglobal(M, name), q, M.T[0.75, -0.5]; step), (M.T[0.5, 1.25], M.T[1.5, 0.25]))
 end
 

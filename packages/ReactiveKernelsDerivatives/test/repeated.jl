@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Repeated
 using ReactiveKernels
@@ -73,9 +74,8 @@ enzyme_slopes(kernel, args...) =
         @test nearly(prepare(once)(args...), prepare(each)(args...))
     end
     value, slopes = prepare(once)(q, y)
-    reference, expected = enzyme_slopes(Repeated.shared, q, y)
-    @test value ≈ reference && slopes ≈ expected
-    @test slopes ≈ exp.(q) .* (y .- 1) .+ y .- q
+    @test value ≈ prepare(Repeated.shared)(q, y)
+    like_enzyme((slopes,), (last(enzyme_slopes(Repeated.shared, q, y)),), (exp.(q) .* (y .- 1) .+ y .- q,))
 end
 
 @testset "what only looks the same stays apart" begin

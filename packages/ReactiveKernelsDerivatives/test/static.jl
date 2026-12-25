@@ -3,6 +3,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Static
 using ReactiveKernels, LinearAlgebra
@@ -55,7 +56,9 @@ end
 @testset "static: against Enzyme, $name" for name in (:data_under_a_dot, :a_dotted_difference, :carries_a_slope)
     kernel, data = getglobal(Static, name), ([1.5, 2.5], S2(0.7, -1.2))
     ours, theirs = gradient_kernel(kernel; active = :q), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
-    @test all(map(≈, ours([0.3, 0.8], data...), theirs([0.3, 0.8], data...)))
+    value, slope = ours([0.3, 0.8], data...)
+    @test value ≈ kernel([0.3, 0.8], data...)
+    like_enzyme((slope,), (last(theirs([0.3, 0.8], data...)),), (difference(kernel, ([0.3, 0.8], data...), 1),); known = 1e-6)
 end
 @testset "static: without an entry, and with sizes that differ" begin
     @test against_differences(Static.of_no_entry, Float64[], Static.S0()) == Float64[]
@@ -420,13 +423,12 @@ Base.reshape(p::Silent, n::Tuple) = p
 times((a, x)) = a * x
 add_up(z) = sum(times, z)
 of_two(z) = sum(z[1] .* z[2])
-of_a_view(z) = sum(view(z[1], z[2]))
 struct Inside{T}
     z::T
 end
 for (name, T, a) in ((:added_up, :OfPair, :(sum(times, z))), (:dotted, :OfPair, :(sum(times.(z)))), (:collected, :OfPair, :(sum(map(times, collect(z))))), (:the_first, :OfPair, :(times(first(z)))), (:in_a_helper, :OfPair, :(add_up(z))),
         (:in_a_field, :(Inside{OfPair}), :(sum(times, z.z))), (:in_a_tuple, :(Tuple{OfPair,Int}), :(add_up(z[1]))), (:of_a_tuple, :(Tuple{Pair2,V}), :(sum(maximum, z))),
-        (:julias_view, :(Tuple{Silent,Vector{Int}}), :(of_a_view(z))), (:julias, :OfSilent, :(add_up(z))), (:julias_tuple, :(Tuple{Silent,V}), :(of_two(z))), (:julias_field, :(Inside{OfSilent}), :(add_up(z.z))), (:julias_sum, :OfSilent, :(sum(times, z))))
+        (:julias_view, :(typeof(view(Silent(1.0, 2.0), [1]))), :(sum(z))), (:julias, :OfSilent, :(add_up(z))), (:julias_tuple, :(Tuple{Silent,V}), :(of_two(z))), (:julias_field, :(Inside{OfSilent}), :(add_up(z.z))), (:julias_sum, :OfSilent, :(sum(times, z))))
     @eval @kernel $name(q::V, z::$T) = begin
         lp = $a * q[1] + sum(abs2, q)
     end
@@ -441,7 +443,7 @@ of_held(name, y) = name === :of_a_tuple ? (Held.Pair2(1.0, 2.0), y) : name === :
     @test_throws r"that holds an array beside a `Pair2`, and your method of `(iterate|sum)` for it may write" gradient_kernel(getglobal(Held, name); active = :q)
 end
 @testset "static: an object that holds both arrays is taken without an own method for it, $name" for name in (:julias, :julias_sum, :julias_tuple, :julias_field, :julias_view)
-    against_differences(getglobal(Held, name), [0.3, 0.8], name === :julias_view ? (Held.Silent(1.0, 2.0), [2, 2, 1]) : of_held(name, [1.5, 2.5]))
+    against_differences(getglobal(Held, name), [0.3, 0.8], name === :julias_view ? view(Held.Silent(1.0, 2.0), [2, 2, 1]) : of_held(name, [1.5, 2.5]))
 end
 
 # Entry by entry the slope of this product would be half of the right one.

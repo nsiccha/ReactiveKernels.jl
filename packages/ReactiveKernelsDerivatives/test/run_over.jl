@@ -18,8 +18,10 @@ end
 Base.broadcastable(a::Scale) = Ref(a)
 scaled(a, x) = a.by * x^2
 applied(f, x) = f(x)
+larger((a, b)) = max(a, b)
 for (name, c) in ((:largest_of_pairs, :(sum(maximum, zip(w, x)))), (:smallest_of_pairs, :(sum(minimum, zip(w, x)))), (:first_of_pairs, :(sum(first, zip(w, x)))),
-        (:lengths_of_pairs, :(sum(length, zip(w, x)))), (:of_an_input, :(sum(maximum, z))), (:counted, :(sum(maximum, enumerate(x)))), (:by_index, :(sum(first, pairs(x)))),
+        (:lengths_of_pairs, :(sum(length, zip(w, x)))), (:larger_ones, :(sum(larger, zip(w, x)))), (:of_an_input, :(sum(larger, z))), (:largest_of_input, :(sum(maximum, z))),
+        (:counted, :(sum(first, enumerate(x)))), (:largest_of_count, :(sum(maximum, enumerate(x)))), (:by_index, :(sum(first, pairs(x)))),
         (:of_a_tuple, :(sum(abs2, (w[1], x[1])))), (:over_arrays, :(sum(max.(w, x)))),
         (:dotted_pairs, :(sum(maximum.(zip(w, x))))), (:dotted_input, :(sum(maximum.(z)))), (:dotted_count, :(sum(maximum.(enumerate(x))))), (:in_a_ref, :(sum(length.(Ref(w))))))
     @eval @kernel $name(q::V, w::V, x::V, z::Z) = begin; lp::Float64 = $c * q[1] + sum(abs2, q); end
@@ -45,9 +47,21 @@ end
     args = (q, w, x, zip(w, x))
     for kernel in (getglobal(RunOver, name), getglobal(RunOver, Symbol(name, :_alone)))
         value, slope = prepare(gradient_kernel(kernel; active = :q))(args...)
-        @test value ≈ c * 0.3 + 0.73 && slope ≈ [c + 0.6, 1.6]
-        @test value ≈ kernel(args...) && close_to(slope, difference((a...) -> kernel(a...), args, 1); tolerance = 1e-9)
-        @test close_to(slope, ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(args...)[2]; tolerance = 1e-12)
+        @test value ≈ kernel(args...) ≈ c * 0.3 + 0.73 && close_to(slope, difference((a...) -> kernel(a...), args, 1); tolerance = 1e-9)
+        like_enzyme((slope,), (ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(args...)[2],), ([c + 0.6, 1.6],))
+    end
+end
+# Not every version of Julia works out the type of these sums. They were the largest or the least of all.
+@testset "a sum over what is no array is right or refused: $name" for (name, c) in (:largest_of_pairs => 1.3, :smallest_of_pairs => 0.4, :largest_of_input => 1.3, :largest_of_count => 3.0)
+    q, w, x = [0.3, 0.8], [0.3, 0.8], [0.5, 0.1]
+    for kernel in (getglobal(RunOver, name), getglobal(RunOver, Symbol(name, :_alone)))
+        g = try
+            gradient_kernel(kernel; active = :q)
+        catch e
+            e isa GradientError && occursin("does not follow from its", sprint(showerror, e)) || rethrow()
+            nothing
+        end
+        @test g === nothing || all(map(≈, prepare(g)(q, w, x, zip(w, x)), (c * 0.3 + 0.73, [c + 0.6, 1.6])))
     end
 end
 # Julia runs over these and the plain call does not, so the gradient would be that of another kernel.

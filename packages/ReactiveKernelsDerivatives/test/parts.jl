@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using DifferentiationInterface: AutoEnzyme
 using MutatingFunctions
 import Enzyme, ReactiveKernelsJS
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Kernels
 using ReactiveKernels
@@ -353,9 +354,8 @@ named(kernel) = only(n for n in names(K; all = true) if isdefined(K, n) && getfi
     enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
     for other in others
         value, slope = ours(Q, other)
-        reference, slopes = enzyme(Q, other)
-        @test near(value, reference, 1e-13) && near(slope, slopes, 1e-12)
-        @test near(slope, central(q -> density(q, other), Q), 1e-7)
+        @test near(value, density(Q, other), 1e-13)
+        like_enzyme((slope,), (last(enzyme(Q, other)),), (central(q -> density(q, other), Q),); tolerance = 1e-12, known = 1e-7)
         reused = prepare_nonallocating(g, Q, other)
         @test near(last(reused(Q, other)), slope, 1e-12)
         @test bytes(reused, Q, other) == 0
