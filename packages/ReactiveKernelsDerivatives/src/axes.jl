@@ -132,7 +132,11 @@ function over_axes!(w::Sweep, s, x, c)
         return let T = eltype(b.types[x]), count = write!(b, size, s.name, kind === :column ? 2 : 1)
             counted!(b, T, times!(b, T, c, count), count)
         end
-    b.types[x] <: AbstractVector ? write!(b, row_sums, c) : b.types[x] <: RowVector ? write!(b, column_sums, c) :
+    if b.types[x] <: AbstractVector
+        solved = solved_row_sums!(b, eltype(b.types[x]), c)
+        return solved === nothing ? write!(b, row_sums, c) : first(solved)
+    end
+    b.types[x] <: RowVector ? write!(b, column_sums, c) :
         write!(b, kind === :column ? totals_of_rows : totals_of_columns, c)
 end
 # Without a dot a row stays one: `2 * y'` is `(2 * y)'`, and `y' + z'` is `(y + z)'`. Of

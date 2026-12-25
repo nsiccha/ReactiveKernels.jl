@@ -87,11 +87,11 @@ function add_upper!(out, c)
 end
 # To the entries that `Symmetric(A)` or `Symmetric(A, :L)` reads, the parts of both
 # places at which each can be read.
-function add_folded!(out, c, uplo)
+function add_folded!(out, c, uplo, s = true)
     for j in 1:size(out, 2)
-        out[j, j] += entry_of(c, j, j)
+        out[j, j] += s * entry_of(c, j, j)
         for i in 1:j-1
-            both = entry_of(c, i, j) + entry_of(c, j, i)
+            both = s * (entry_of(c, i, j) + entry_of(c, j, i))
             uplo === :U ? (out[i, j] += both) : (out[j, i] += both)
         end
     end
@@ -176,6 +176,21 @@ function add_symmetric_square!(out::Matrix{T}, uplo, s, x::StridedVecOrMat{T}) w
     end
     out
 end
+
+# With so many columns for each row, `Z * Z'` and two solves with a square matrix are
+# faster than one solve with `Z`. Timed with OpenBLAS on one thread, with 2 to 50 rows
+# and 1 to 1,000 columns.
+const COLUMNS_FOR_EACH_ROW = 2
+many_columns(Z) = size(Z, 2) > COLUMNS_FOR_EACH_ROW * size(Z, 1)
+# `Z * Z'`, and `X * X'` for `X = U \ Z` without `X`.
+ReactiveKernels.@traceable squares(Z) = add_squares!(zeros(eltype(Z), size(Z, 1), size(Z, 1)), Z)
+ReactiveKernels.@traceable squares_solved(U, Z) =
+    solve_both_sides!(U, add_squares!(zeros(eltype(Z), size(Z, 1), size(Z, 1)), Z))
+add_squares!(out, Z) = mul!(out, Z, transpose(Z), true, true)
+# For the few rows that a covariance with many columns has, `gemm!` is faster than `syrk!`.
+add_squares!(out::Matrix{T}, Z::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
+    BLAS.gemm!('N', 'T', one(T), Z, Z, one(T), out)
+solve_both_sides!(U, S) = rdiv!(ldiv!(U, S), transpose(U))
 
 """
     add_inverse!(out, C, k) -> out
@@ -281,9 +296,11 @@ from_lower(A) = Symmetric(A, :L)
 # Written twice, these are computed once.
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
-    from_lower, checked_symmetric, diagonal, dense, unit_matrix, scaled_unit, transposed_times])
+    from_lower, checked_symmetric, diagonal, dense, unit_matrix, scaled_unit, transposed_times,
+    many_columns, squares, squares_solved])
 # These give arrays of their own, so what they read may be written into afterwards.
-append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, transposed_times])
+append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, transposed_times,
+    squares, squares_solved])
 
 # --- from the author's calls to steps ----------------------------------------------------
 
@@ -717,7 +734,9 @@ function multiple_of(b::Builder, c, y)
     end
     s.f === (*) && length(s.args) == 2 || return nothing
     for (k, other) in (s.args, reverse(s.args))
-        other === y && is_number(atom_type(b, k)) && return k
+        is_number(atom_type(b, k)) && other isa Symbol || continue
+        inner = multiple_of(b, other, y)
+        inner === nothing || return times!(b, eltype(b.types[y]), k, inner)
     end
     nothing
 end
@@ -739,11 +758,61 @@ function hand_back_unfactored!(w::Sweep, s::Statement)
     k === nothing || (new = added(new, Update(GlobalRef(@__MODULE__, :add_inverse!)), Any[s.name, k]))
     for (c, _) in entries
         kind, factor, x = c.direct
-        kind === :square && (new = added(new, Update(GlobalRef(@__MODULE__, :add_symmetric_square!)), Any[QuoteNode(uplo), factor, x]))
+        kind === :square || continue
+        S = squares_apart!(w, x)
+        new = S === nothing ? added(new, Update(GlobalRef(@__MODULE__, :add_symmetric_square!)), Any[QuoteNode(uplo), factor, x]) :
+            added(new, Update(GlobalRef(@__MODULE__, :add_folded!)),
+                Any[S, QuoteNode(uplo), for_columns!(b, T, factor, last(b.definitions[x].args))])
     end
     give_entry!(w, A, Fresh(new, Matrix{T}), Any[])
     true
 end
+# `x * x'` for the matrix `x = U \ z` of the rule for `z = L \ y`, where nothing else of the
+# reverse reads `x`: with many columns the solves come after the product. Else `nothing`.
+function squares_apart!(w::Sweep, x)
+    b = w.b
+    U, z = b.definitions[x].args
+    w.inside === nothing && b.types[z] <: Matrix && by_row_sums(w, b.definitions[z].args[2]) || return nothing
+    many, few = nested(b), nested(b)
+    of_many, of_few = write!(many, squares_solved, U, z), write!(few, squares, write!(few, \, U, z))
+    name = fresh!(b, :squares)
+    b.types[name] = b.types[of_many]
+    push!(b.steps, Choice([name], write!(b, many_columns, z), Block(many.steps, Any[of_many], many.sizes),
+        Block(few.steps, Any[of_few], few.sizes)))
+    name
+end
+# Whether the reverse of `y` reads its cotangent by the sums over its rows alone, as for
+# `Y .- m`, as far as that is known here: no other use of `y` has handed anything back.
+function by_row_sums(w::Sweep, y)
+    b = w.b
+    is_active(b, y) || return true
+    s = get(b.definitions, y, nothing)
+    length(get(w.whole, y, ())) < 2 && !haskey(w.entries, y) && s isa Statement && s.dotted && s.f in (+, -) &&
+        all(a -> !is_active(b, a) || b.types[a] <: AbstractVector, s.args)
+end
+# The sums over the rows of a multiple of `U \ z` are the same multiple of `U \ (those of z)`:
+# a solve with one column. These sums and `z`, or `nothing` where `c` is something else.
+function solved_row_sums!(b::Builder, T::Type, c)
+    s = c in b.own ? nothing : get(b.definitions, c, nothing)
+    s isa Statement || return nothing
+    if s.f === (\) && atom_type(b, s.args[1]) <: Triangle && atom_type(b, s.args[2]) <: AbstractMatrix
+        U, z = s.args
+        return write!(b, \, U, write!(b, row_sums, z)), z
+    elseif s.f === (-) && length(s.args) == 1
+        solved = solved_row_sums!(b, T, only(s.args))
+        return solved === nothing ? nothing : (negative!(b, T, first(solved)), last(solved))
+    elseif s.f === (*) && s.dotted && length(s.args) == 2
+        for (k, x) in (s.args, reverse(s.args))
+            is_number(atom_type(b, k)) && x isa Symbol || continue
+            solved = solved_row_sums!(b, T, x)
+            return solved === nothing ? nothing : (times!(b, T, first(solved), for_columns!(b, T, k, last(solved))), last(solved))
+        end
+    end
+    nothing
+end
+# The factor `k` of what comes from the columns of `z`: 0 where there are none, also if
+# `k` is infinite.
+for_columns!(b::Builder, T::Type, k, z) = k isa Number ? k : counted!(b, T, k, write!(b, size, z, 2))
 array_rule!(w::Sweep, ::Union{typeof(cholesky),typeof(ReactiveKernels.rk_cholesky_lower)}, s::Statement, c) =
     give_factored!(w, first(read_by(w.b, s.name)), s, c)
 function give_factored!(w::Sweep, A, s::Statement, c)
