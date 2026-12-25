@@ -37,6 +37,8 @@ end
 # Data of 32 bits, and all of 32 bits but for the 0, which makes the call one of 64.
 @kernel student_by32(q::Vector{Float64}, s::Float32) = begin lp::Float64 = _student_log1p(3.0, (exp(q[1]) - 0.0) / s) end
 @kernel student_all32(q::Vector{Float32}, s::Float32, nu::Float32) = begin lp::Float64 = _student_log1p(nu, (exp(q[1]) - 0.0) / s) end
+@kernel student_nu32(q::Vector{Float64}, nu::Float32) = begin lp::Float64 = _student_log1p(nu, exp(q[1])) end
+@kernel student_of_whole(k::Vector{Int}, nu::Float32) = begin lp::Float64 = sum(_student_log1p.(nu, exp.(k))) end
 @kernel student_whole(k::Vector{Int}, q::Vector{Float32}, nu::Float32) = begin lp::Float64 = sum(_student_log1p.(nu, exp.(k .+ q))) end
 # Here the shape is a value that the cells share, and may have none.
 @kernel gamma_of_shared(q::Vector{Float64}, m::Vector{Int}) = begin
@@ -552,12 +554,24 @@ its_slope(a, m) = sum((1 / (big(a) + j) for j in 0:m-1); init = big(0.0))
         t = (exp(big(x)) / s)^2 / 3
         @test all(isapprox.(prepare(gradient_kernel(Stable.student_by32; active = :q))([x], s), (log1p(t), [2t / (1 + t)]); rtol = 1e-14))
     end
+    for x in (1.0, -5.0, 712.0), nu in (3.0f0, 0.7f0)
+        t = exp(2 * big(x)) / nu
+        @test all(isapprox.(prepare(gradient_kernel(Stable.student_nu32; active = :q))([x], nu), (log1p(t), [2t / (1 + t)]); rtol = 1e-14))
+    end
     for x in (1.0f0, -5.0f0, 100.0f0)
         t = (exp(big(x)) / 0.1f0)^2 / 3
         value, slopes = prepare(gradient_kernel(Stable.student_all32; active = :q))([x], 0.1f0, 3.0f0)
-        @test value ≈ only(prepare(Stable.student_all32)([x], 0.1f0, 3.0f0)) rtol = 1e-14
+        # The kernel itself takes `log(nu)` in 32 bits.
+        @test value ≈ log1p(t) rtol = 1e-14
+        @test value ≈ only(prepare(Stable.student_all32)([x], 0.1f0, 3.0f0)) rtol = 1e-7
         @test slopes isa Vector{Float32} && slopes ≈ [2t / (1 + t)]
     end
+    # The exponential of whole numbers is one of 64 bits.
+    value, slope = prepare(gradient_kernel(Stable.student_of_whole; active = :nu))([1, 712], 3.0f0)
+    t = exp.(2 .* big.([1, 712])) ./ 3
+    @test value ≈ only(prepare(Stable.student_of_whole)([1, 712], 3.0f0)) rtol = 1e-7
+    @test value ≈ sum(log1p.(t)) rtol = 1e-14
+    @test slope isa Float32 && slope ≈ -sum(t ./ (1 .+ t)) / 3
     value, slopes = prepare(gradient_kernel(Stable.student_whole; active = :q))([1, 100], Float32[0.5, 0.5], 3.0f0)
     @test value ≈ only(prepare(Stable.student_whole)([1, 100], Float32[0.5, 0.5], 3.0f0)) && slopes isa Vector{Float32} && slopes[2] ≈ 2
     # An infinite number of degrees of freedom is the normal prior.

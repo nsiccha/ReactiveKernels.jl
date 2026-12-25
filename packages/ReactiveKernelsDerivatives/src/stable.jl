@@ -4,13 +4,15 @@
 # `x = 34`, and beyond 800 it is not a number. So these steps follow the core. It is
 # asked how it computes a call that the gradient flows through, and that is taken apart.
 #
-# The value beside the gradient is then the core's, bit for bit, with two exceptions.
+# The value beside the gradient is then the core's, bit for bit, with three exceptions.
 # `log1pexp` of one number, also written as `log1p(exp(x))` or `log(1 + exp(x))`, shares the
 # slope's exponential (`softplus_number!`) and is at most 2 units in the last place from
 # the exact one. And `loggamma(a + m) - loggamma(a)` is not the core's one function in the
 # same places: here also for a fractional `m` above 32 and where the sum or one of the calls
 # has a name, there also where many entries share an `a` that is written with dots or made
-# in the cell of a plate. The one function is the more exact for a large `a`.
+# in the cell of a plate. The one function is the more exact for a large `a`. And a Student
+# prior reads a `nu` of 32 bits in the type of its result, where the core takes `log(nu)`
+# in 32 bits: the value here has the digits of 64.
 #
 # What the core computes this way does not depend on the kernel being prepared with
 # `simplify = false`: the density that comes with the gradient is this one then too.
@@ -117,12 +119,13 @@ function at_log_abs!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     x, over... = form.f === at_exp ? form.operands[3:3] :
         form.f === at_exp_over && form.operands[4] isa Number && iszero(form.operands[4]) ? form.operands[3:5] : return nothing
     more = form.operands[(form.f === at_exp ? 4 : 6):end]
-    T = float(promote_type(entry(x), map(entry, over)...))
-    Base.promote_op(g, T, map(entry, more)...) === Base.promote_op(f, map(entry, args)...) || return nothing
-    as_float(a) = entry(a) === T ? a : a isa Number ? T(a) : with_entries!(b, T, a)
-    x = as_float(x)
-    isempty(over) || (x = call(-, x, call(log, call(abs, as_float(last(over))))))
-    call(g, x, more...)
+    T, R = float(promote_type(entry(x), map(entry, over)...)), Base.promote_op(f, map(entry, args)...)
+    R <: AbstractFloat && Base.promote_op(g, T, map(_ -> R, more)...) === R || return nothing
+    as(S, a) = entry(a) === S ? a : a isa Number ? S(a) : with_entries!(b, S, a)
+    x = as(T, x)
+    isempty(over) || (x = call(-, x, call(log, call(abs, as(T, last(over))))))
+    # The core takes `log(nu)` of a `nu` of 32 bits in 32 bits, also where the result has 64.
+    call(g, x, Any[as(R, a) for a in more]...)
 end
 
 # `loggamma(a + m) - loggamma(a)` goes to 0 beside its two terms where `a` is large, and so
