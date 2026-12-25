@@ -110,7 +110,16 @@ end
         sum(normal(q[2] * k, 1.5).logpdf.(column))
     end)
 end
-const KERNELS = (; law_of_entries, weights, shared_work, decides, decides_by_row, reference, classes, shares, by_entries, by_row, far_out, two_matrices, used_outside)
+# The derivative of an entry is chosen, and the cell gives the column a name.
+decided(x) = x > 0 ? x : 2x
+@kernel by_name(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), y) do column, k
+        l = decided.(column)
+        sum(l) * q[2] * k
+    end)
+end
+const KERNELS = (; by_name, law_of_entries, weights, shared_work, decides, decides_by_row, reference, classes, shares, by_entries, by_row, far_out, two_matrices, used_outside)
 # What a cell makes from a shared branch has an entry for each cell, not for each row.
 @kernel after_a_choice(q::V, X::M) = begin
     A = X .* q[1]
@@ -172,6 +181,14 @@ end
     A = X .* q[1]
     lp::Float64 = sum(plate(eachcol(A), eachcol(Y), eachcol(Z)) do column, y, z
         dot(y, z) * sum(column) * q[2]
+    end)
+end
+# Without a column the density has no value here: the core cannot tell the type of a cell.
+@kernel law_by_name(q::V, X::M) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A)) do column
+        l = normal(q[2], 1.5).logpdf.(column)
+        sum(l)
     end)
 end
 @kernel gives_a_column(q::V, X::M) = begin
@@ -256,6 +273,7 @@ end
     for kernel in (P.after_a_choice, P.after_a_choice_twice), A in (X, none, single)
         @test agrees(kernel, q, A)
     end
+    @test agrees(P.law_by_name, q, X) && agrees(P.law_by_name, q, X[1:1, :])
     @test agrees(P.of_a_matrix_exponential, q, X[1:2, :], [0.0 1; 0 0])
     for c in (true, false)
         @test agrees(P.chosen, q, X, c) && agrees(P.chosen, q, none, c)

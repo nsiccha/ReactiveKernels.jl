@@ -60,6 +60,8 @@ Whether the step `s` gives an array with a column or an entry for each cell: it 
 over_all_cells!(over::Set{Symbol}, b::Builder, s) = false
 over_all_cells!(over::Set{Symbol}, b::Builder, s::Statement) =
     is_array(b.types[s.name]) && any(a -> a isa Symbol && a in over, s.args) && (push!(over, s.name); true)
+# It stands behind the step that gives the value.
+over_all_cells!(over::Set{Symbol}, ::Builder, s::Known) = s.name in over
 over_all_cells(values) = any(a -> a isa Column, Base.values(values)) ?
     Set{Symbol}(whole(a) for a in Base.values(values) if a isa Union{Each,Column}) : Set{Symbol}()
 

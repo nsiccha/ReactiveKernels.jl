@@ -216,7 +216,7 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
         # A tuple comes through part by part.
         values[id] = with_leaves(values[id], map(leaves(values[id])) do a
             is_made(whole(a)) || return a
-            a isa Column && refuse("a column that a cell of a plate makes from what all cells share")
+            a isa Column && refuse_without_loop("a column that a cell of a plate makes from what all cells share")
             a isa Each || return through(a)
             Each(shaped_like!(b, through(a.name, nothing), like))
         end)
