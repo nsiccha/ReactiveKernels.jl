@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.342
+
+- `Procedures.peeled_repeat` takes a loop without a first pass of its own: leave
+  out `first`, and `body` runs for 1 to the count. Its steps then stand once in the
+  procedure and in what is printed from it, and `finish` may read what they assign.
+  A step of HMC printed as C++ or JAX calls its target at one place instead of two.
+- `Procedures.Repeat(…; at_least_once = true)` is the loop behind it. A count of zero
+  fails (`REPEAT_NONE`), so what every pass assigns has a value after the loop, on
+  every target and through every transform.
+
 ## 0.2.341
 
 - **Fixed:** `jax_source` translates a branch on the type of what a function argument or a
