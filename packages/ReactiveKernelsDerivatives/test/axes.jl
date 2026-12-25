@@ -360,7 +360,29 @@ end
     A = X .* q[1] .+ q[2]
     lp::Float32 = sum(abs2, X[:, 1] .* q[1]) + sum(abs2, A[:, k]) + sum(A[1:2, :])
 end
-const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside)
+@kernel parts_only(q::V, X::M, k::Int) = begin
+    A = exp.(X .* q[1] .- q[2]) .* X .+ X .^ 2
+    lp::Float64 = sum(A[:, k]) * A[2, 1] + sum(sin, A[1, :] .* X[1, :]) + sum(abs2, A[:, k]) + A[2, 1]
+end
+# Parts that share entries, a part beside the whole matrix, and parts without entries at `k == 2`.
+@kernel overlapping(q::V, X::M, k::Int) = begin
+    A = sin.(X .* q[1]) .+ q[2]
+    lp::Float64 = sum(abs2, A[1:2, :]) + sum(cos, A[:, 1]) + A[1, 1]^3 + sum(abs2, A[[1, 1, 2], k])
+end
+@kernel beside_the_whole(q::V, X::M, k::Int) = begin
+    A = sin.(X .* q[1]) .+ q[2]
+    lp::Float64 = sum(abs2, A) + sum(A[:, k]) * q[1] + sum(abs2, A[1, :])
+end
+@kernel without_entries(q::V, X::M, k::Int) = begin
+    A = sin.(X .* q[1]) .+ q[2]
+    lp::Float64 = sum(A[:, 1:k-2]) + sum(abs2, A[3:k, :]) + A[1, 1] * q[1]
+end
+# Julia repeats the one row of the first matrix.
+@kernel repeated_row(q::V, X::M, k::Int) = begin
+    A = (X[1:1, :] .* X) .* q[1]
+    lp::Float64 = sum(sin, A[k, :]) + sum(abs2, A[:, 1]) * q[2]
+end
+const KERNELS = (; columns, rows, blocks, read_twice, of_moving, lists_of_moving, column_in_a_pass, column_in_an_arm, view_beside, parts_only, overlapping, beside_the_whole, without_entries, repeated_row)
 end
 @testset "a slice of a matrix: $name" for (name, kernel) in pairs(Slices.KERNELS)
     g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
@@ -405,4 +427,19 @@ end
         @test same(ours, theirs(kernel, args...; active = (:q, :X)))
         @test close_to(ours[3], difference((a...) -> density(a...), args, 2); tolerance = 1e-7)
     end
+end
+@testset "parts of a matrix: the gradient in the matrix, and no zeros for the whole of it" begin
+    q, X = [0.3, -0.4], Float64[sin(i + 2j) for i in 1:5, j in 1:4]
+    for kernel in (Slices.parts_only, Slices.of_moving, Slices.view_beside, Slices.overlapping, Slices.beside_the_whole, Slices.without_entries)
+        density = prepare(extract(kernel; want = :lp))
+        f(args...) = density(args...)
+        slope = prepare(gradient_kernel(kernel; active = :X))(q, X, 2)[2]
+        @test close_to(slope, difference(f, (q, X, 2), 2); tolerance = 1e-7)
+        @test close_to(slope, ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :X, want = :lp)(q, X, 2)[2]; tolerance = 1e-11)
+    end
+    # An entry that is not read has no say, also where it is infinite.
+    X[5, 4] = Inf
+    @test all(isfinite, prepare(gradient_kernel(Slices.parts_only; active = :q))(q, X, 2)[2])
+    steps(kernel) = [string(r.source) for r in gradient_kernel(kernel; active = :q).graph.recipes]
+    @test !any(contains("add_at!(Base.zero.(v"), steps(Slices.parts_only)) && !any(contains("add_at!(Base.zero.(v"), steps(Slices.view_beside))
 end
