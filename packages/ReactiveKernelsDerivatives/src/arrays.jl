@@ -41,6 +41,34 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Int
     out
 end
 
+# A column or a row of a matrix.
+function add_at!(out::AbstractMatrix, values::AbstractVector, ::Colon, j::Integer)
+    size(out, 1) == length(values) || sizes_differ(out, values)
+    for i in 1:length(values)
+        out[i, j] += values[i]
+    end
+    out
+end
+function add_at!(out::AbstractMatrix, value::Number, ::Colon, j::Integer)
+    for i in 1:size(out, 1)
+        out[i, j] += value
+    end
+    out
+end
+function add_at!(out::AbstractMatrix, values::AbstractVector, i::Integer, ::Colon)
+    size(out, 2) == length(values) || sizes_differ(out, values)
+    for j in 1:length(values)
+        out[i, j] += values[j]
+    end
+    out
+end
+function add_at!(out::AbstractMatrix, value::Number, i::Integer, ::Colon)
+    for j in 1:size(out, 2)
+        out[i, j] += value
+    end
+    out
+end
+
 # The same for an entry that is there only if `runs`: one arm of a branch reads it.
 @inline add_if!(out::AbstractVector, runs::Bool, value::Number, index::Integer) =
     runs ? add_at!(out, value, index) : out

@@ -5,6 +5,7 @@ using Test
     include("branches.jl")
     include("checks.jl")
     include("loops.jl")
+    include("vectors.jl")
     include("parts.jl")
     include("repeated.jl")
     include("plates.jl")

@@ -42,7 +42,7 @@ pure(::Written) = true       # it writes only into an array of its own
 pure(s::Choice) = all(pure, s.yes.steps) && all(pure, s.no.steps)
 # A copy is made because a second array is wanted.
 # (Two arrays made to be written into are two.)
-found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar))
+found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar, columns))
 
 """
     Builder
@@ -263,6 +263,8 @@ function spelled(b::Builder, s::Statement, args)
     # The names are quoted, so that none is taken for a variable.
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
+    # Written so, a column or a row takes the place of the one before it in a loop.
+    s.f === getindex && any(a -> atom_type(b, a) === Colon, s.args) && return Expr(:ref, args...)
     s.dotted || return Expr(:call, spelled(b, s.ref), args...)
     s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
     head = s.f === exp ? NATIVE_EXP : spelled(b, s.ref)
@@ -322,7 +324,8 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
         s isa Statement && s.dotted && foreach(a -> count_names!(by_entry, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
-        s isa Union{Store,StoreAll} && count_names!(read_by_calls, s.value)
+        # A whole column gets a name first: then its array takes the place of the last one.
+        s isa Union{Store,StoreAll} && !(s isa Store && is_column(s)) && count_names!(read_by_calls, s.value)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
     stays(s) = s.name in stored || any(a -> a isa Symbol && a in stored, s.args)

@@ -1,0 +1,325 @@
+# A vector that a loop carries from pass to pass. The way back reads what it was in every
+# pass, so all of them stand in one matrix: a column for the start and one for each pass. A
+# pass reads one column and writes the next one, so nothing is made anew for the next pass.
+
+"Room for `count` vectors of `n` numbers side by side, each written once and whole."
+ReactiveKernels.@traceable columns(T, n, count) = zeros(T, n, count)
+
+const WHOLE = GlobalRef(Base, :(:))
+is_columns(b::Builder, m) = m isa Symbol && (d = get(b.definitions, m, nothing); d isa Statement && d.f === columns)
+"The matrix of `columns` and the place in it that the vector `x` was read from, or `nothing`."
+function column_of(b::Builder, x)
+    s = x isa Symbol ? get(b.definitions, x, nothing) : nothing
+    s isa Statement && s.f === getindex && length(s.args) == 3 && s.args[2] == WHOLE && is_columns(b, s.args[1]) ?
+        (s.args[1], s.args[3]) : nothing
+end
+is_column(s::Store) = length(s.index) == 2 && first(s.index) == WHOLE
+
+function put_column!(b::Builder, m::Symbol, x::Symbol, k)
+    is_active(b, x) && push!(b.active, m)
+    push!(b.steps, Store(m, x, Any[WHOLE, k], false))
+    # The author's vector goes on under two names, so nobody may write into it any more.
+    mark = fresh!(b, :shares)
+    b.types[mark] = Nothing
+    b.definitions[mark] = Statement(mark, shares, GlobalRef(@__MODULE__, :shares), Any[x], false)
+end
+shares(x) = nothing
+
+"`loop!` where some of the `seeds` are vectors."
+function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
+    of = findall(a -> is_array(atom_type(b, a)), seeds)
+    numbers = setdiff(eachindex(seeds), of)
+    kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
+    for (j, T) in zip(of, kinds)
+        atom_type(b, seeds[j]) <: AbstractVector && T <: Number && isbitstype(T) ||
+            refuse("a loop that carries `", bases[j], "`, a ", atom_type(b, seeds[j]), ", from pass to pass")
+    end
+    count = write!(b, +, passes, 1; base = :count)
+    rooms = Any[write!(b, columns, type_name(T), write!(b, length, seeds[j]; base = :n), count; base = bases[j]) for (j, T) in zip(of, kinds)]
+    foreach((m, j) -> put_column!(b, m, seeds[j], 1), rooms, of)
+    function column!(inner, m, k, j)
+        x = write!(inner, getindex, m, WHOLE, k; base = bases[j])
+        like = size_name(inner, seeds[j])
+        x === like || (inner.parent[x] = like)
+        x
+    end
+    finals = loop!(b, passes, bases[numbers], seeds[numbers]) do inner, k, inside
+        values = Vector{Any}(undef, length(seeds))
+        values[numbers] = inside
+        foreach((m, j) -> values[j] = column!(inner, m, k, j), rooms, of)
+        next = body(inner, k, values)
+        after = write!(inner, +, k, 1; base = :next)
+        for (m, j, T) in zip(rooms, of, kinds)
+            x = next[j]
+            V = atom_type(b, x)
+            V <: AbstractVector && eltype(V) === T ||
+                refuse("a loop in which `", bases[j], "` is a ", atom_type(b, seeds[j]), " and then a ", V)
+            # The next pass would write into the vector that this one hands on.
+            x in stored_arrays(inner.steps) && refuse("a loop that hands on `", x, "`, a vector it writes into; hand on a copy")
+            put_column!(inner, m, x, after)
+        end
+        next[numbers]
+    end
+    values = Vector{Any}(undef, length(seeds))
+    values[numbers] = finals
+    foreach((m, j) -> values[j] = column!(b, m, count, j), rooms, of)
+    values
+end
+
+"""
+Put the check of each pair in `sizes` behind the elementwise step of the pass `b` that asks
+for it: a loop hands on no value that all of its passes give, which could carry the check.
+"""
+function check_in_pass!(b::Builder, sizes)
+    steps = b.steps
+    same = Dict{Symbol,Symbol}()
+    root(a) = haskey(same, a) ? root(same[a]) : a
+    # What is known of the size of `a` without the pairs that are still to be checked.
+    function size_of(a)
+        while haskey(b.parent, a) && !((b.parent[a], a) in sizes)
+            a = b.parent[a]
+        end
+        root(a)
+    end
+    for (x, y) in sizes
+        at = findfirst(steps) do s
+            s isa Statement && s.dotted && s.name in b.active && is_array(b.types[s.name]) || return false
+            of = Symbol[size_of(a) for a in s.args if a isa Symbol && is_array(b.types[a])]
+            root(x) in of && root(y) in of
+        end
+        at === nothing && refuse("a loop with elementwise expressions over arrays whose sizes cannot be compared")
+        s = steps[at]
+        raw = fresh!(b, s.name)
+        b.types[raw] = b.types[s.name]
+        push!(b.active, raw)
+        shaped_like!(b, raw, s.name)
+        b.definitions[raw] = Statement(raw, s.f, s.ref, s.args, s.dotted)
+        check = size_check(b, x, y)
+        b.definitions[s.name] = Statement(s.name, check, GlobalRef(@__MODULE__, nameof(check)), Any[raw, x, y], false)
+        splice!(steps, at:at, Any[b.definitions[raw], b.definitions[s.name]])
+        get(b.parent, y, nothing) === x && (same[root(y)] = root(x))
+    end
+end
+
+"""
+Tell `b` what the pass or the statement `inner` has found out about the sizes of its own
+arrays, for the way back. What it has found out about arrays from outside may not hold there.
+"""
+function keep_sizes!(b::Builder, inner::Builder)
+    made = Set{Symbol}()
+    each_step(s -> union!(made, (n for n in results_of(s) if is_array(b.types[n]))), inner.steps)
+    isempty(made) && return
+    outside = sort!(Symbol[x for x in keys(b.types) if !(x in made) && is_array(b.types[x])])
+    for n in made
+        like = size_name(inner, n)
+        k = like in made ? findfirst(x -> size_name(inner, x) === like, outside) : nothing
+        k === nothing || (like = size_name(b, outside[k]))
+        like === n || (b.parent[n] = like)
+    end
+end
+
+# --- a column is read where it stands ------------------------------------------------------
+
+"Whether `f` only reads an array it is given, and hands on nothing of it."
+only_reads(f) = any(g -> g === f, (sum, prod, maximum, minimum, dot, logsumexp, length, size, eachindex, firstindex, lastindex,
+    getindex, copy, +, -, *, as_row, entries_of, row_sums, column_sums, totals_of_rows, totals_of_columns,
+    logsumexp_of_rows, logsumexp_of_columns))
+"The names in the expression `x` whose arrays its value may be, or that a call in it gets hold of."
+handed(x) = Symbol[]
+handed(x::Symbol) = Symbol[x]
+function handed(x::Expr)
+    # An entry, and what a dot makes, is new.
+    (x.head === :ref || x.head === :. && Meta.isexpr(last(x.args), :tuple)) && return Symbol[]
+    x.head === :call || return reduce(vcat, map(handed, x.args); init = Symbol[])
+    f = first(x.args)
+    f isa Symbol && startswith(String(f), '.') && return Symbol[]
+    # These write into their first argument and read the others.
+    adds = f isa GlobalRef && f.mod === @__MODULE__() && f.name in (:add_in_order!, :add_all!, :add_at!)
+    reduce(vcat, map(handed, adds ? x.args[2:2] : x.args[2:end]); init = Symbol[])
+end
+"""
+Read a column of a matrix through a `view` where no other name gets hold of it and nothing
+writes into it from then on: a copy would cost as much as the step that reads it.
+"""
+function read_in_place!(b::Builder, steps, results)
+    stored = stored_arrays(steps)
+    # A column of `columns`, or of what is handed back to it, is written before it is read.
+    rests(m) = m isa Symbol && (!(m in stored) || is_columns(b, m))
+    handed_on = Set{Symbol}(a for a in results if a isa Symbol)
+    also!(list) = union!(handed_on, Symbol[a for a in list if a isa Symbol])
+    each_step(steps) do s
+        if s isa Statement
+            s.dotted || only_reads(s.f) || also!(s.f in (with_one_size, with_rows_of, with_columns_of) ? s.args[1:1] : s.args)
+        elseif s isa Written
+            union!(handed_on, handed(s.expression))
+        elseif s isa Loop
+            also!(s.seeds); also!(s.body.results)
+        elseif s isa Region
+            also!(s.results)
+        elseif s isa Choice
+            also!(s.yes.results); also!(s.no.results)
+        end
+    end
+    function views!(steps, inside = false)
+        for (k, s) in enumerate(steps)
+            # Written as they are, these would take a new array each time.
+            if inside && s isa Statement && s.f === vec && atom_type(b, only(s.args)) <: AbstractMatrix && axes_of(b, only(s.args)) !== :full
+                steps[k] = Statement(s.name, entries_of, GlobalRef(@__MODULE__, :entries_of), s.args, false)
+            elseif s isa Statement && s.dotted && s.f === (^) && s.args[2] === 2 && eltype(b.types[s.name]) <: Real &&
+                    eltype(atom_type(b, s.args[1])) <: Real
+                steps[k] = Statement(s.name, abs2, GlobalRef(Base, :abs2), s.args[1:1], true)
+            elseif s isa Statement && s.f === similar && length(s.args) == 1 && b.types[s.name] === atom_type(b, only(s.args)) &&
+                    eltype(b.types[s.name]) <: Number
+                # Whatever stands there is written over before it is read.
+                steps[k] = Statement(s.name, zero, GlobalRef(Base, :zero), s.args, true)
+            end
+            s isa Statement && s.f === getindex && any(a -> atom_type(b, a) === Colon, s.args) && rests(s.args[1]) && !(s.name in handed_on) &&
+                (steps[k] = Statement(s.name, view, GlobalRef(Base, :view), s.args, false))
+            s isa Loop && views!(s.body.steps, true)
+            s isa Choice && (views!(s.yes.steps, inside); views!(s.no.steps, inside))
+        end
+    end
+    views!(steps)
+end
+
+# --- the arrays of a pass on the way back --------------------------------------------------
+
+"Whether `f` gives the same array again from the same arguments."
+makes_again(f) = any(g -> g === f, NEVER_THROWS) || any(g -> g === f, MAY_THROW) ||
+    any(g -> g === f, (muladd, with_one_size, with_rows_of, with_columns_of, of_kind, ifelse, max, min, copy, identity, convert,
+        vec, adjoint, transpose, logsumexp_of_rows, logsumexp_of_columns, totals_of_rows, totals_of_columns))
+"The column of the pass that the array `a` was written into, as the step that reads it, or `nothing`."
+function stored_column(steps, a::Symbol)
+    k = findfirst(s -> s isa Store && s.value === a && is_column(s), steps)
+    k === nothing ? nothing : Statement(a, getindex, GlobalRef(Base, :getindex), Any[steps[k].array; steps[k].index], false)
+end
+
+"""
+The number of entries of `a`, an array of a pass with one for each row or column of a matrix,
+or a vector, computed by `rooms` in front of the loop. `nothing` where nothing there has that size.
+"""
+function length_before(w::Sweep, rooms, a::Symbol)
+    b, s = w.b, get(w.b.definitions, a, nothing)
+    s isa Statement && s.f === vec && length(s.args) == 1 && b.types[only(s.args)] <: AbstractMatrix && axes_of(b, only(s.args)) !== :full &&
+        return length_before(w, rooms, only(s.args))
+    same(x, y) = haskey(b.types, x) && size_name(b, x) === size_name(b, y)
+    # In an order of its own, so that a kernel is always written in the same way.
+    outside = sort!(Symbol[x for x in w.inside.before if haskey(b.types, x) && is_array(b.types[x]) && !(x in w.inside.loop.carried)])
+    if s isa Statement && haskey(TOTALS, s.f)
+        k = findfirst(x -> ndims(b.types[x]) == 2 && axes_of(b, x) === :full && same(x, only(s.args)), outside)
+        return k === nothing ? nothing : step!(b, rooms, :n, size, outside[k], TOTALS[s.f] === :row ? 2 : 1)
+    end
+    ndims(b.types[a]) == 1 || return nothing
+    k = findfirst(x -> ndims(b.types[x]) == 1 && same(x, a), outside)
+    k === nothing ? nothing : step!(b, rooms, :n, length, outside[k])
+end
+
+# `vec` and `reshape` make a new array over the same memory, which takes bytes in every pass.
+"The entries of `A`, a matrix with one row or one column, as a vector of its own."
+ReactiveKernels.@traceable entries_of(A) = copy_entries!(zeros(eltype(A), length(A)), A)
+"The vector `x` as a matrix with one row."
+ReactiveKernels.@traceable as_row(x) = copy_entries!(zeros(eltype(x), 1, length(x)), x)
+function copy_entries!(out, x)
+    for i in 1:length(x)
+        out[i] = x[i]
+    end
+    out
+end
+"Whether `a`, an array that the steps `made` of a pass give, takes a function that costs more than to read it."
+function is_costly(b::Builder, made, a)
+    s = a isa Symbol ? get(made, a, nothing) : nothing
+    s isa Statement && is_array(b.types[a]) || return false
+    any(f -> f === s.f, AGAIN) || s.f in (getindex, copy, identity, vec, of_kind, with_one_size, with_rows_of, with_columns_of, muladd) ||
+        return true
+    any(x -> is_costly(b, made, x), s.args)
+end
+"The step for `f(args...)`, put at the end of `steps`."
+function step!(b::Builder, steps, base, f, args...)
+    own = nested(b)
+    name = write!(own, f, args...; base)
+    append!(steps, own.steps)
+    name
+end
+"The whole number `a` of a pass, computed by `rooms` in front of the loop, or `nothing` where it may differ."
+function before!(w::Sweep, rooms, a)
+    b = w.b
+    a isa Symbol && !(a in w.inside.before && !(a in w.inside.loop.carried) && a !== w.inside.loop.position) || return a
+    s = get(b.definitions, a, nothing)
+    s isa Statement && !s.dotted && any(f -> f === s.f, (length, size, eachindex, lastindex, firstindex, (:), +, -, min, max)) || return nothing
+    args = Any[before!(w, rooms, x) for x in s.args]
+    nothing in args && return nothing
+    own = nested(b)
+    name = call!(own, s.f, s.ref, args; base = a)
+    append!(rooms, own.steps)
+    name
+end
+"""
+Keep the array `a` of every pass of the loop `l` in the columns of one matrix with `n` rows.
+`rooms` get the steps that make it in front of the loop, the pass writes into it, and the
+steps that read it are handed back. `nothing` where it stays as it was.
+"""
+function keep_column!(w::Sweep, rooms, l::Loop, a::Symbol, n)
+    b, T = w.b, eltype(w.b.types[a])
+    isbitstype(T) && w.inside.depth == 1 && n !== nothing || return nothing
+    room = step!(b, rooms, string(a, "_all"), columns, type_name(T), n, l.passes)
+    flat = ndims(b.types[a]) == 1 ? a : step!(b, w.inside.forward, string(a, "_flat"), entries_of, a)
+    push!(w.inside.forward, Store(room, flat, Any[WHOLE, l.position], false))
+    flat === a && return Any[Statement(a, getindex, GlobalRef(Base, :getindex), Any[room, WHOLE, l.position], false)]
+    back = Any[]
+    column = step!(b, back, string(a, "_flat"), getindex, room, WHOLE, l.position)
+    push!(back, Statement(a, as_row, GlobalRef(@__MODULE__, :as_row), Any[column], false))
+end
+
+# --- `x .= value` for a vector that the statement itself has made ------------------------
+
+"The function of an update such as `x .+= y`, `identity` for `x .= y`, or `nothing`."
+function updates_all(head::Symbol)
+    head === :(.=) && return identity
+    text = String(head)
+    length(text) > 2 && startswith(text, '.') && endswith(text, '=') || return nothing
+    f = Symbol(text[2:prevind(text, end)])
+    f in (:+, :-, :*, :/) ? getglobal(Base, f) : nothing
+end
+is_filled(x::Expr) = updates_all(x.head) !== nothing && length(x.args) == 2
+
+"""
+`x .= value` gives the name `x` another vector instead of writing into the one it has.
+Nobody can tell the two apart as long as no other name has that one, which is checked.
+"""
+function lower_fill!(b::Builder, s::Scope, ex::Expr)
+    target, source = ex.args
+    target isa Symbol || refuse("`", target, " ", ex.head, " …`: only a whole vector can be written at once")
+    array = lower!(b, s, target)
+    not_shared(b, s, target, array)
+    f = updates_all(ex.head)
+    value = lower!(b, s, source)
+    f === identity || (value = over_entries!(b, f, array, value))
+    T, V = b.types[array], atom_type(b, value)
+    if is_number(V)
+        value = over_entries!(b, of_kind, array, value)
+    else
+        V <: AbstractArray && ndims(V) == ndims(T) && eltype(V) === eltype(T) || refuse("a write of a ", V, " into all of `", target, "`, a ", T)
+        d = get(b.definitions, value, nothing)
+        d isa Statement && d.dotted || (value = write!(b, copy, value; base = target))
+        size_name(b, value) === size_name(b, array) || (value = write!(b, with_one_size, value, array, value; base = target))
+        b.parent[value] = size_name(b, array)
+    end
+    s.names[target] = value
+end
+"Refuse a write into all of `array`, known as `name`, unless the statement made it and no other name has it."
+function not_shared(b::Builder, s::Scope, name::Symbol, array)
+    column_of(b, array) === nothing ? own_array(b, name, array) : shows_nowhere(b, name, array)
+    one_name(s, name)
+end
+one_name(s::Scope, name::Symbol) = sum(a -> times_in(a, s.names[name]), values(s.names)) == 1 ||
+    refuse("a write into `", name, "`, which another value may share")
+"How often the array `x` is in `a`, itself or as a part of a tuple."
+times_in(a, x) = a isa Parts ? sum(part -> times_in(part, x), a.atoms; init = 0) : Int(a === x)
+"The names that `x` writes into as a whole."
+filled_names!(names, x) = names
+function filled_names!(names, x::Expr)
+    x.head in (:->, :function, :quote) && return names
+    is_filled(x) && x.args[1] isa Symbol && push!(names, x.args[1])
+    foreach(a -> filled_names!(names, a), x.args)
+    names
+end

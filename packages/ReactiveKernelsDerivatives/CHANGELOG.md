@@ -25,6 +25,10 @@
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
+- A loop may carry a vector from step to step, as the forward pass of a hidden Markov
+  model does: as a new vector (`alpha = …`), written over (`alpha .= work`), or as the
+  carry of a `scan`. It is refused where the loop stands in another loop and where a
+  second name holds the same vector.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also

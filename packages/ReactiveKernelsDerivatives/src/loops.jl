@@ -122,6 +122,7 @@ function has_loop(x::Expr)
     x.head in (:quote, :inert, :->, :function) && return false
     x.head in (:for, :while) && return true
     (x.head === :(=) || updates(x.head) !== nothing) && is_entry(x.args[1]) && return true
+    is_filled(x) && return true
     any(has_loop, x.args)
 end
 
@@ -154,6 +155,7 @@ function region_of!(fill, b::Builder, bases)
         is_active(b, a) && push!(b.active, name)
         push!(names, name)
     end
+    keep_sizes!(b, inner)
     push!(b.steps, Region(names, inner.steps, results))
     made_by!(b, last(b.steps))
     with_leaves(value, names)
@@ -171,7 +173,7 @@ end
 assigned_names!(names, x) = names
 function assigned_names!(names, x::Expr)
     x.head in (:->, :function, :quote, :generator, :comprehension) && return names
-    if x.head === :(=) || updates(x.head) !== nothing
+    if x.head === :(=) || updates(x.head) !== nothing || is_filled(x)
         for target in targets(x.args[1])
             name = bound_name(target)
             name === nothing || name in names || push!(names, name)
@@ -228,6 +230,8 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         # It has no value before the loop, so none after a loop without a pass.
         a isa Unreadable && refuse("`", n, "` ", a.why)
     end
+    filled = intersect(carried, filled_names!(Set{Symbol}(), body))
+    foreach(n -> not_shared(b, s, n, s.names[n]), filled)
     passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
@@ -243,6 +247,8 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
             same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
                 " and then a ", atom_type(b, scope.names[n]))
         end
+        # In the next pass these names would still have one vector.
+        foreach(n -> one_name(scope, n), filled)
         Any[leaves(Parts(Any[scope.names[n] for n in carried])); check]
     end
     foreach((n, a) -> s.names[n] = a, carried, with_leaves(whole, finals[1:end-1]).atoms)
@@ -259,11 +265,8 @@ such from the start, so the body can be written more than once.
 """
 function loop!(body, b::Builder, passes, bases, seeds)
     reads_active(b, passes) && refuse("a loop whose number of passes depends on an input that the gradient is taken in")
+    any(a -> is_array(atom_type(b, a)), seeds) && return loop_with_vectors!(body, b, passes, bases, seeds)
     types = Type[atom_type(b, a) for a in seeds]
-    # What such a name shows could change with a write into an array it once stood for.
-    for (n, T) in zip(bases, types)
-        T <: AbstractArray && refuse("a loop that carries the array `", n, "` from pass to pass")
-    end
     active = Bool[is_active(b, a) for a in seeds]
     saved = snapshot(b)
     arrays = Set{Symbol}()
@@ -297,7 +300,8 @@ function loop!(body, b::Builder, passes, bases, seeds)
             union!(b.active, arrays)
             continue
         end
-        isempty(inner.sizes) || refuse("a loop with elementwise expressions over several arrays")
+        check_in_pass!(inner, inner.sizes)
+        keep_sizes!(b, inner)
         leaves_loop!(b, inner.steps, Set{Symbol}((position, inside...)), passes)
         # What is `nothing` after every pass need not be carried.
         gone = isempty(next) || last(next) !== nothing || types[end] !== Nothing ? 0 : 1
@@ -469,19 +473,28 @@ made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
 # `x[i] = value` for an array that the statement itself has made.
 const OWN_MEMORY = Any[getindex, copy, collect, length, size, axes, eachindex, +, -, *, /, similar]
 const MAKES_ARRAY = Any[zeros, ones, fill, copy, collect, similar, Base.vect]
-function lower_store!(b::Builder, s::Scope, target, source)
-    Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
-    array = lower!(b, s, target.args[1])
+"Refuse a write into `array`, known as `name`, unless the statement made it and nothing else shows its memory."
+function own_array(b::Builder, name, array)
     made = array isa Symbol ? get(b.definitions, array, nothing) : nothing
     made isa Statement && (made.dotted || any(f -> f === made.f, MAKES_ARRAY)) && b.types[array] <: Array ||
-        refuse("a write into `", target.args[1], "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
+        refuse("a write into `", name, "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
+    shows_nowhere(b, name, array)
+end
+function shows_nowhere(b::Builder, name, array)
     for (other, d) in b.definitions
         # A view shares its memory, and what it shows changes with this write.
         reads = d isa Statement ? array in d.args : d isa Written ? array in names_read((d,)) :
             d isa Choice && any(arm -> array in arm.results, (d.yes, d.no))
-        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY))) &&
-            refuse("a write into `", target.args[1], "`, which another value may share")
+        # What checks a size hands on its first argument.
+        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY) ||
+                d.f in (with_one_size, with_rows_of, with_columns_of) && first(d.args) !== array)) &&
+            refuse("a write into `", name, "`, which another value may share")
     end
+end
+function lower_store!(b::Builder, s::Scope, target, source)
+    Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
+    array = lower!(b, s, target.args[1])
+    own_array(b, target.args[1], array)
     n = length(target.args) - 1
     index = Any[lower!(b, s, with_end(i, target.args[1], k, n)) for (k, i) in enumerate(target.args[2:end])]
     n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
@@ -541,6 +554,7 @@ function lines_of(b::Builder, r::Region, uses, operand, stored)
     read = [k for (k, n) in enumerate(r.names) if haskey(uses, n)]
     names, results = r.names[read], r.results[read]
     steps = needed_steps!(Set{Symbol}(a for a in results if a isa Symbol), r.steps)
+    read_in_place!(b, steps, results)
     lines, atoms = written(b, Block(steps, results); steps, stored = stored_arrays(steps))
     value = Expr(:block, lines..., length(atoms) == 1 ? only(atoms) : Expr(:tuple, atoms...))
     Any[Expr(:(=), length(names) == 1 ? only(names) : Expr(:tuple, names...), value)]

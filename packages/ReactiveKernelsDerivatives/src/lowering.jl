@@ -68,6 +68,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         value = lower!(b, s, args[2])
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = value
+    elseif is_filled(ex)
+        lower_fill!(b, s, ex)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing
         lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
@@ -269,6 +271,10 @@ function lower_read!(b::Builder, s::Scope, args)
         i === :(:) && return GlobalRef(Base, :(:))
         lower!(b, inside, with_end(i, args[1], k, length(args) - 1))
     end
+    # An entry of a vector that a loop carries is one of the matrix that all of them are in.
+    column = column_of(b, array)
+    column === nothing || length(index) != 1 || !(atom_type(b, only(index)) <: Integer) || atom_type(b, only(index)) === Bool ||
+        return write!(b, getindex, column[1], only(index), column[2])
     write!(b, getindex, array, index...)
 end
 with_end(x, array, k, n) = x

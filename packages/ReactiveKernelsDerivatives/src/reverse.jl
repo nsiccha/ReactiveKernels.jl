@@ -18,6 +18,8 @@ Sweep(b::Builder, inside = nothing) =
 
 give!(w::Sweep, x, ::Nothing) = nothing
 function give!(w::Sweep, x, c)
+    column = is_active(w.b, x) ? column_of(w.b, x) : nothing
+    column === nothing || return give_entry!(w, column[1], c, Any[WHOLE, column[2]])
     is_active(w.b, x) && w.inside !== nothing && x in w.inside.shadows.written && return give_written!(w, x, c)
     is_active(w.b, x) && push!(get!(Vector{Any}, w.whole, x), c)
     nothing
@@ -332,7 +334,7 @@ end
 
 function hand_back!(w::Sweep, s::Statement, c)
     # What such an array holds at first does not move.
-    any(f -> f === s.f, (zeros, ones, similar)) && return
+    any(f -> f === s.f, (zeros, ones, similar, columns)) && return
     s.f === fill && return give!(w, s.args[1], summed!(w.b, eltype(w.b.types[s.name]), filled!(w.b, s.name, c)))
     types = Type[atom_type(w.b, a) for a in s.args]
     # `Matrix(s * I, n, n)` makes an array of numbers alone.
@@ -493,7 +495,8 @@ function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statem
         give!(w, x, c)
     elseif length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
             length(types) == 1 && atom_type(b, x) <: AbstractVector &&
-            types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool
+            types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool ||
+            atom_type(b, x) <: AbstractMatrix && length(types) == 2 && Colon in types && any(single, types)
         give_entry!(w, x, c, index)
     else
         refuse("a read of ", atom_type(b, x), " at ", join(types, ", "))
