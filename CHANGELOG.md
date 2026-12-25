@@ -42,6 +42,10 @@ are recorded in the git history only.
 - **Fixed, an error for a valid program:** `jax_source` translates a dotted call of a
   function that a local value holds, such as `d.cdf.(x)` for `d = lognormal(mu, sigma)`
   or `o.f.(x)` for a named tuple `o`. It stopped with "`d` is not defined in module".
+- **Fixed, an error for a valid program:** `jax_source` translates `reduce(vcat, z)`
+  again where every cell of `z` joins one shared vector with a row of the data, as in
+  `z = plate(b, Ref(s)) do y, t; vcat(t, y); end`. Since 0.2.329 it stopped with
+  "flattening a ragged value whose lengths are not those of a prepared ragged input".
 - **Fixed:** with `plate_layout = :chains`, a `jax_source` module can stack the
   rows that the cells of a nested plate compute. An example is
   `sites = plate(ks) do k; k .* t; end` inside `plate(ts) do t`. The call

@@ -14675,7 +14675,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         empty *= " and " * shape * " == " * first(shapes)
     end
     function result_extent(extent, lengths)
-        outer(e) = _jax_outer_extent(e, cell_params, args, axes; field_lengths)
+        outer(e; shared::Bool = false) = _jax_outer_extent(e, cell_params, args, axes; field_lengths, shared)
         if haskey(row_layouts, extent)
             size_key = something(outer(extent), lengths)
             ctx.scope.chain_layouts[size_key] = row_layouts[extent]
@@ -14837,7 +14837,7 @@ function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer,
     function width(n)
         m = match(r"^([A-Za-z_]\w*)\.shape\[0\]$", n)
         k = m === nothing ? nothing : findfirst(==(m[1]), params)
-        k === nothing || axes[k] != "0" ? outer(n) : _py_atom(args[k]) * ".shape[1]"
+        k === nothing || axes[k] != "0" ? outer(n; shared = true) : _py_atom(args[k]) * ".shape[1]"
     end
     _jax_joined_total(total, joined, map(width, joined.widths), _py_atom(lengths) * ".shape[0]")
 end
@@ -14908,10 +14908,10 @@ end
 # is "0"), or `nothing` when it reads anything else or reads a mapped argument
 # by more than its value (`row.shape`, `row[i]`). An extent that reads no mapped
 # argument (the length of a row the cells share) is one length for every cell,
-# not the plate's vector of them, and is `nothing` too. No extent (a field that
-# is not padded, beside one that is) stays none.
+# not the plate's vector of them, and is `nothing` too, unless `shared` asks for
+# it. No extent (a field that is not padded, beside one that is) stays none.
 function _jax_outer_extent(extent::AbstractString, params, args, axes;
-                           field_lengths = Dict{String,Tuple{String,String}}())
+                           field_lengths = Dict{String,Tuple{String,String}}(), shared::Bool = false)
     isempty(extent) && return ""
     mapping = Dict(_zip(params, _zip(args, axes)))
     out = IOBuffer()
@@ -14938,7 +14938,7 @@ function _jax_outer_extent(extent::AbstractString, params, args, axes;
         per_cell |= axis == "0"
         print(out, _py_atom(arg))
     end
-    per_cell || return nothing
+    per_cell || shared || return nothing
     print(out, SubString(extent, last))
     String(take!(out))
 end
