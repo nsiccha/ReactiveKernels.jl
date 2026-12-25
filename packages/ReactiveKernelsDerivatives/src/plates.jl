@@ -152,7 +152,7 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     ids = [canon_id(cell.graph, v.id) for q in recipes for v in q.outputs]
     # The core multiplies instead of dividing by `exp(t)` if it sees the `exp`. This
     # may follow the branch: it never throws. `t` always comes through the branch, also
-    # from outside the plate: without a cell it is 0 there, and `exp(t)` is not infinite.
+    # from outside the plate: without a cell it is 1 there, and `exp(t)` is not infinite.
     powers = Dict{Any,Any}()
     for id in ids
         s = get(b.definitions, whole(values[id]), nothing)
@@ -178,10 +178,11 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     end
 end
 
-# What stands for a value of type `T` where `like` is empty. Nobody reads it.
+# What stands for a value of type `T` where `like` is empty: 1 for a number. The way
+# back divides a sum of no entries by it, and 0 / 0 would be the gradient.
 function without_entries!(b::Builder, T::Type, like::Symbol)
     T === Union{} && refuse("work that the cells of a plate share and that always throws")
-    is_number(T) && zero(T) isa T && return zero(T)
+    is_number(T) && one(T) isa T && return one(T)
     if is_array(T) && is_number(eltype(T))
         name = in_all_cells!(b, zero(eltype(T)), like)
         b.types[name] === T && return name
