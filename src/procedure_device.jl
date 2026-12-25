@@ -146,9 +146,9 @@ function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, kno
 end
 _traced_function(f, known) = f isa Function && !(f isa _Fill) ? _traced(f, known) : nothing
 @inline _with_arena(arena, f) = f
-@inline _each_part(g, b) = _PlainBranch(g(b.call), g(b.condition), g(b.then_arm), g(b.else_arm))
 @inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena, ProceduresDevice._entries(_with_arena, arena, f.derivatives))
-@inline _with_arena(arena, f::_PlainBranch) = _each_part(part -> _with_arena(arena, part), f)
+# Without a function for the four: Julia would give up on the type of a branch in a branch.
+@inline _with_arena(arena, f::_PlainBranch) = _PlainBranch(_with_arena(arena, f.call), _with_arena(arena, f.condition), _with_arena(arena, f.then_arm), _with_arena(arena, f.else_arm))
 # A branch over bound data makes one plate of each arm, and `_LaneGather` picks the
 # arm's entries of a live argument. Which view it returns depends on the number of
 # cells, its errors are thrown, and it asks for a `Base.RefValue`, which a GPU does

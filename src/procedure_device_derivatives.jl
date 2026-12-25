@@ -130,7 +130,7 @@ _with_moved(move, x::Union{Tuple,NamedTuple}) = map(y -> _with_moved(move, y), x
 _with_moved(move, x::AbstractArray) = move(x)
 _with_moved(move, k::_WholeKernel) = move(k)
 _with_moved(move, f::_InArena) = _InArena(f.f, _with_moved(move, f.derivatives))
-_with_moved(move, b::_PlainBranch) = _each_part(f -> _with_moved(move, f), b)
+_with_moved(move, b::_PlainBranch) = _PlainBranch(_with_moved(move, ProceduresDevice.within(b))...)
 _with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))
 ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 

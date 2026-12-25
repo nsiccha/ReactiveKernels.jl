@@ -545,6 +545,8 @@ end
         m = prepare_nonallocating(p)
         m(Q[:, 1], DATA, true)
         @test occursin("isa Vector", sprint(show, m)) && !occursin("holds an array", sprint(show, m))
+        # No run found that the rest of the method needs them too.
+        @test (@atomic m.later.callees) === nothing
     end
     # They can ask for one inside another value, and for a view, a test and an entry of a
     # list, which are no `Vector`.
@@ -553,8 +555,9 @@ end
         a_view = on ? asking_for_a_view(q, view(data, 1:2)) : 1.0
         a_test = on ? asking_for_a_test(q, data .> 0) : 3.0
         an_entry = on ? asking_for_an_entry(q, [view(data, 1:2)]) : 4.0
+        a_list = on ? asking_for_an_entry(q, [view(data, 1:k) for k in 2:2]) : 5.0
     end
-    for (want, data) in ((:record, Shared(DATA)), (:record, Q), (:a_view, Q), (:a_test, Q), (:an_entry, Q))
+    for (want, data) in ((:record, Shared(DATA)), (:record, Q), (:a_view, Q), (:a_test, Q), (:an_entry, Q), (:a_list, Q))
         p = method(inside_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
         @test in_storage(p) && (interpret(p, Q[:, 1], DATA, true) == -1.0) == (want !== :record)
         same_as_julia(p, (Q, data, [true, false, true]), (zeros(3),); named = false, allocates = true)
