@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.336
+
+- `prepare` reports a name that a kernel's code uses and its module does not
+  define, such as a misspelled function. Until now `prepare` succeeded without a
+  word, and the first call threw `UndefVarError`. It now also warns, once per
+  process for each name and place:
+
+  ```
+  `nowhere` is not defined in module `Main`; the recipe `y = nowhere(x + 1)` will
+  throw unless it is defined before it runs.
+  ```
+
+  The check covers recipes, plate cells, scan steps, nested functions and child
+  kernels, and needs no input types. What a prepared kernel computes does not
+  change, and a name defined after `prepare` still works. To refuse such a kernel
+  with an `UnboundNameError` instead, pass `unbound_names = :error` to `prepare`,
+  `prepare!` or `prepare_nonallocating`, or set the preference
+  `unbound_names = "error"` for a whole project. The ordinary functions a kernel
+  calls are not read.
+
 ## 0.2.335
 
 - **Breaking:** FlatPPL is now a package of its own, `ReactiveKernelsFlatPPL`

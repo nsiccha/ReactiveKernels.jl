@@ -13529,9 +13529,9 @@ end
 # kernel they return; a nested plate's cell kernel is checked as a callee of
 # the program that calls it.
 _check_nonallocating(@nospecialize(kernel::NonAllocatingKernel), ::Nothing) =
-    _check_uninferred_values(kernel)
+    (_check_unbound_names(getfield(kernel, :plan)); _check_uninferred_values(kernel))
 _check_nonallocating(@nospecialize(kernel::NonAllocatingKernel), @nospecialize(have_types::Tuple)) =
-    _check_uninferred_values(kernel, have_types)
+    (_check_unbound_names(getfield(kernel, :plan)); _check_uninferred_values(kernel, have_types))
 
 # The body a kernel compiles from its step program (`k.ast`): the same statements,
 # reading the two tables, cache tuple and driver from the one reference each call
@@ -13556,8 +13556,8 @@ function _nonallocating_body(ast::Expr)
 end
 
 """
-    prepare(p::Plan; passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
-    prepare(g::Graph; have, want, passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
+    prepare(p::Plan; passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> PreparedKernel
+    prepare(g::Graph; have, want, passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> PreparedKernel
 
 Ergonomic composition of `plan -> lower -> transform -> compile`. `passes` is a
 tuple of AST passes applied before compilation.
@@ -13688,12 +13688,25 @@ for it, with for example
 which writes `[ReactiveKernels] type_stability = "error"` to its
 `LocalPreferences.toml`. A keyword applies to the preparations its call makes,
 nested ones included, and cached preparations are kept per setting.
+
+Preparation also checks that the names the kernel's own code reads are defined:
+a misspelled function in a recipe, in a plate cell or in a nested function would
+otherwise surface as an `UndefVarError` at the first call that reaches it.
+`unbound_names` is what preparation does with such a name: `:warn` (the default)
+logs a warning once per process, naming the name, its module and its recipe, and
+preparation succeeds, since the name may be defined before the kernel runs or be
+read only by a branch no call takes; `:error` throws an
+[`UnboundNameError`](@ref) naming every one. `nothing` takes the setting of an
+enclosing preparation or the project's preference `unbound_names`, as above. The
+check needs no input types and evaluates nothing. It does not read the ordinary
+functions the kernel calls.
 """
 function prepare(p::Plan; passes = (), bound = (), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
-                 type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
-                 _nonallocating = nothing)
+                 type_stability_level = nothing, unbound_names = nothing,
+                 branch_arms = nothing, simplify = nothing, bound_statistics = nothing,
+                 _data_cache = nothing, _nonallocating = nothing)
+    _with_unbound_names(unbound_names) do
     _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
@@ -13703,9 +13716,11 @@ function prepare(p::Plan; passes = (), bound = (), binding_cache = nothing, on_e
             kernel isa _NonallocatingSelected &&
                 return _prepare_selected_nonallocating(_nonallocating, kernel.plan,
                                                        exemplars, passes)
+            _check_unbound_names(kernel.plan)
             _check_uninferred_values(kernel)
             kernel
         end
+    end
     end
     end
 end
@@ -13830,11 +13845,12 @@ end
 
 function prepare(g::Graph; have = (), want = (), passes = (), bound = (), binding_cache = nothing,
                  on_error = nothing, exemplars = nothing, type_stability = nothing,
-                 type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
-                 _nonallocating = nothing)
+                 type_stability_level = nothing, unbound_names = nothing,
+                 branch_arms = nothing, simplify = nothing, bound_statistics = nothing,
+                 _data_cache = nothing, _nonallocating = nothing)
     # One type for every selection's width before the closure captures them.
     haves, wants, binding = _value_list(have), _value_list(want), _bound_list(bound)
+    _with_unbound_names(unbound_names) do
     _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
@@ -13848,11 +13864,12 @@ function prepare(g::Graph; have = (), want = (), passes = (), bound = (), bindin
         end
     end
     end
+    end
 end
 
 """
-    prepare_nonallocating(p::Plan, exemplars...; passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing) -> NonAllocatingKernel
-    prepare_nonallocating(g::Graph, exemplars...; have, want, passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing) -> NonAllocatingKernel
+    prepare_nonallocating(p::Plan, exemplars...; passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> NonAllocatingKernel
+    prepare_nonallocating(g::Graph, exemplars...; have, want, passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> NonAllocatingKernel
 
 Optional MutatingFunctions-backed preparation interface. Install and load
 `MutatingFunctions` alongside `ReactiveKernels` to activate the package
