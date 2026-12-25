@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.319
+
+- **Faster:** `prepare_nonallocating` of a `scan` whose step makes an array with
+  a call on a line of its own, such as `c = copy(xs)` or `z = cumsum(c)`, where
+  that line reads only shared values. The line runs once, before the first step,
+  and made a new array at every call. It now fills the same one again. So does
+  such a line in a first step that runs before the loop, as with `init = 0` and
+  a `Float64` carry. The values a call returns do not change. If the scan
+  collects such arrays, the next call can overwrite them, as it already could
+  for a dotted call such as `c = 2 .* xs`. Copy a result before you pass it to a
+  later call of the same kernel or keep it past one.
+
 ## 0.2.318
 
 - **Fixed:** a statement of a `@kernel` can define a local function whose parameter
