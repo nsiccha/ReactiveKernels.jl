@@ -64,6 +64,19 @@ end
     end
     total = sum(totals)
 end
+# `fixed` has the length of `b` in every cell and records none, beside a row that has one.
+@kernel mixed_rows(ks::V, ts::Rows, b::V) = begin
+    totals = plate(ts) do t
+        sites = plate(ks) do k
+            (; row = k .* t, fixed = k .* b)
+        end
+        reads = plate(sites) do s
+            sum(s.row) * s.fixed[4] + sum(abs2, s.fixed)
+        end
+        sum(sites[1].row) * sum(reads)
+    end
+    total = sum(totals)
+end
 @kernel shared_row(ks::V, ts::Rows, slot::Vector{Int}) = begin
     sites = plate(ks) do k
         k .* ts[1]
@@ -94,6 +107,12 @@ end
 
 @testset "rows that share the length of the cell around them" begin
     rk_jax_test_cases(CASES)
+end
+# A record with a field that has no lengths is not read by position yet. `jax_source`
+# says so; it does not write a module that fails when it is called. A version that
+# supports the read moves this program to `CASES`.
+@testset "a record of a row and a fixed-length vector, read by position" begin
+    @test_throws JAXEmissionError jax_source(mixed_rows; have = (:ks, :ts, :b), data = (:ts, :b), want = :total)
 end
 
 end

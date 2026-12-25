@@ -14662,9 +14662,11 @@ end
 # is "0"), or `nothing` when it reads anything else or reads a mapped argument
 # by more than its value (`row.shape`, `row[i]`). An extent that reads no mapped
 # argument (the length of a row the cells share) is one length for every cell,
-# not the plate's vector of them, and is `nothing` too.
+# not the plate's vector of them, and is `nothing` too. No extent (a field that
+# is not padded, beside one that is) stays none.
 function _jax_outer_extent(extent::AbstractString, params, args, axes;
                            field_lengths = Dict{String,Tuple{String,String}}())
+    isempty(extent) && return ""
     mapping = Dict(_zip(params, _zip(args, axes)))
     out = IOBuffer()
     last = 1
