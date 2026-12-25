@@ -199,7 +199,7 @@ end
 array_rule!(w::Sweep, ::Union{typeof(with_rows_of),typeof(with_columns_of)}, s::Statement, c) = give!(w, s.args[1], c)
 array_rule!(w::Sweep, ::Union{typeof(totals_of_rows),typeof(totals_of_columns)}, s::Statement, c) =
     give!(w, only(s.args), is_number(atom_type(w.b, c)) ? c : over_entries!(w.b, of_kind, only(s.args), c))
-array_rule!(w::Sweep, ::Union{typeof(logsumexp),typeof(logsumexp_of_rows),typeof(logsumexp_of_columns)}, s::Statement, c) =
+array_rule!(w::Sweep, ::Union{typeof(logsumexp_of_rows),typeof(logsumexp_of_columns)}, s::Statement, c) =
     give!(w, only(s.args), over_entries!(w.b, share_of, only(s.args), s.name, c))
 array_rule!(w::Sweep, ::Union{typeof(reshape),typeof(vec)}, s::Statement, c) =
     is_number(atom_type(w.b, c)) ? give!(w, first(s.args), c) : give_update!(w, first(s.args), add_in_order!, c)

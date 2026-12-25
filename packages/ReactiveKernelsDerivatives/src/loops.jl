@@ -234,6 +234,10 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     end
     filled = intersect(carried, filled_names!(Set{Symbol}(), body))
     foreach(n -> not_shared(b, s, n, s.names[n]), filled)
+    # Vectors that are one after the loop, though each has a column of its own: those of the
+    # last pass, or those from before where no pass runs.
+    stay = filter(n -> !(n in own), collect(keys(s.names)))
+    one_before, one_after = not_alone(b, s, carried, keys(s.names)), Symbol[]
     passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
@@ -263,9 +267,12 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         end
         # In the next pass these names would still have one vector.
         foreach(n -> one_name(scope, n), filled)
+        one_after = not_alone(inner, scope, carried, stay)
+        foreach(n -> refuse("a write into `", n, "`, which another value may share"), intersect(filled, one_after))
         Any[leaves(Parts(Any[scope.names[n] for n in carried])); check]
     end
     foreach((n, a) -> s.names[n] = a, carried, with_leaves(whole, finals[1:end-1]).atoms)
+    append!(s.hidden, (s.names[n] for n in union(one_before, one_after)))
     last(finals)
 end
 

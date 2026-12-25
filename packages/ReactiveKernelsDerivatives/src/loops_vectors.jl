@@ -42,8 +42,9 @@ function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
     # `x .= w` copies `w`, and so does writing it into the column. A copy that nothing reads is not made.
     before = at > 1 ? b.steps[at-1] : nothing
     if s.f === with_one_size && is_copy(before) && s.args[1] === s.args[3] === before.name
-        w = only(before.args)
-        s = Statement(x, s.f, s.ref, Any[w, s.args[2], w], false)
+        # The column takes only as many entries as it has, which is what the step checks. It must not
+        # stay: it would hand on `w`, which could not be written into again.
+        s = Statement(x, copy, before.ref, before.args, false)
     end
     if is_copy(s)
         value = only(s.args)
@@ -255,8 +256,9 @@ end
 # `vec` and `reshape` make a new array over the same memory, which takes bytes in every pass.
 "The entries of `A`, a matrix with one row or one column, as a vector of its own."
 ReactiveKernels.@traceable entries_of(A) = copy_entries!(zeros(eltype(A), length(A)), A)
-"The vector `x` as a matrix with one row."
+"The vector `x` as a matrix with one row, or with one column."
 ReactiveKernels.@traceable as_row(x) = copy_entries!(zeros(eltype(x), 1, length(x)), x)
+ReactiveKernels.@traceable as_column(x) = copy_entries!(zeros(eltype(x), length(x), 1), x)
 function copy_entries!(out, x)
     for i in 1:length(x)
         out[i] = x[i]
@@ -298,7 +300,8 @@ steps that read it are handed back. `nothing` where it stays as it was.
 """
 function keep_column!(w::Sweep, rooms, l::Loop, a::Symbol, n)
     b, T = w.b, eltype(w.b.types[a])
-    isbitstype(T) && w.inside.depth == 1 && n !== nothing || return nothing
+    shape = ndims(b.types[a]) == 1 ? copy : axes_of(b, a) === :row ? as_row : axes_of(b, a) === :column ? as_column : nothing
+    isbitstype(T) && w.inside.depth == 1 && n !== nothing && shape !== nothing || return nothing
     room = step!(b, rooms, string(a, "_all"), columns, type_name(T), n, l.passes)
     # The author's `vec(a)` is that vector already; nothing may write into it.
     there = findfirst(s -> s isa Statement && s.f === vec && s.args == Any[a], w.inside.forward)
@@ -308,7 +311,7 @@ function keep_column!(w::Sweep, rooms, l::Loop, a::Symbol, n)
     flat === a && return Any[Statement(a, getindex, GlobalRef(Base, :getindex), Any[room, ALL_ROWS, l.position], false)]
     back = Any[]
     column = step!(b, back, string(a, "_flat"), getindex, room, ALL_ROWS, l.position)
-    push!(back, Statement(a, as_row, GlobalRef(@__MODULE__, :as_row), Any[column], false))
+    push!(back, Statement(a, shape, GlobalRef(@__MODULE__, nameof(shape)), Any[column], false))
 end
 
 # --- `x .= value` for a vector that the statement itself has made ------------------------
@@ -340,10 +343,12 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         value = over_entries!(b, of_kind, array, value)
     else
         V <: AbstractArray && ndims(V) == ndims(T) && eltype(V) === eltype(T) || refuse("a write of a ", V, " into all of `", target, "`, a ", T)
+        # What a dot has just made is new. What a name has, two names would have after this.
         d = get(b.definitions, value, nothing)
-        d isa Statement && d.dotted || (value = write!(b, copy, value; base = target))
+        d isa Statement && d.dotted && !any(a -> shows(b, a, value), held(s)) || (value = write!(b, copy, value; base = target))
         size_name(b, value) === size_name(b, array) || (value = write!(b, with_one_size, value, array, value; base = target))
-        b.parent[value] = size_name(b, array)
+        root = size_name(b, array)
+        value === root || (b.parent[value] = root)
     end
     s.names[target] = value
 end
@@ -352,10 +357,40 @@ function not_shared(b::Builder, s::Scope, name::Symbol, array)
     column_of(b, array) === nothing ? own_array(b, name, array) : shows_nowhere(b, name, array)
     one_name(s, name)
 end
-one_name(s::Scope, name::Symbol) = sum(a -> times_in(a, s.names[name]), values(s.names)) == 1 ||
+"What the names have here, those that a `let` hides and vectors that were one before a loop ended included."
+held(s::Scope) = Iterators.flatten((values(s.names), s.hidden))
+one_name(s::Scope, name::Symbol) = sum(a -> times_in(a, s.names[name]), held(s)) == 1 ||
     refuse("a write into `", name, "`, which another value may share")
-"How often the array `x` is in `a`, itself or as a part of a tuple."
-times_in(a, x) = a isa Parts ? sum(part -> times_in(part, x), a.atoms; init = 0) : Int(a === x)
+"Whether `a` shows the memory of `array`: it is that array, a view of it, or a tuple or a law with one of them."
+function shows(b::Builder, a, array, seen = Set{Symbol}())
+    a isa Symbol || return any(x -> x isa Symbol && shows(b, x, array, seen), pieces(a))
+    a === array && return true
+    haskey(b.types, a) && !is_number(b.types[a]) && !(a in seen) || return false
+    push!(seen, a)
+    d = get(b.definitions, a, nothing)
+    d === nothing && return false
+    d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY)) && return false
+    # What checks a size hands on its first argument.
+    d isa Statement && d.f in (with_one_size, with_rows_of, with_columns_of) && return shows(b, first(d.args), array, seen)
+    any(x -> shows(b, x, array, seen), d isa Choice ? [d.yes.results; d.no.results] : names_read((d,)))
+end
+"""
+The arrays among `names` that share memory with another value: one that a name in `seen` has,
+or one that no name in sight tells of.
+"""
+function not_alone(b::Builder, s::Scope, names, seen)
+    filter(names) do n
+        x = s.names[n]
+        x isa Symbol && haskey(b.types, x) && is_array(b.types[x]) || return false
+        shared(a) = shows(b, a, x) || any(part -> part isa Symbol && shows(b, x, part), pieces(a))
+        any(m -> m !== n && shared(s.names[m]), seen) || any(shared, s.hidden)
+    end
+end
+"How often the array `x` is in `a`, itself or as a part of a tuple or of a law."
+times_in(a, x) = count(part -> part === x, pieces(a))
+"What `a` is made of: the parts of a tuple, the parameters of a law, or `a` itself."
+pieces(a) = Any[a]
+pieces(p::Parts) = reduce(vcat, map(pieces, p.atoms); init = Any[])
 "The names that `x` writes into as a whole."
 filled_names!(names, x) = names
 function filled_names!(names, x::Expr)

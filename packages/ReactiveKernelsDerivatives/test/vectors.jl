@@ -230,6 +230,79 @@ end
     end
 end
 
+# `x .= w` copies: what is written into one of the two later does not show in the other.
+@kernel filled_from_a_name(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        w = x .* 2
+        x .= w
+        w[1] = 5.0
+        sum(abs2, x) + sum(w) * sum(y)
+    end
+end
+@kernel filled_in_a_pass(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = copy(q), 0.0
+        for t in eachindex(y)
+            w = x .* y[t] .+ 0.5
+            x .= w
+            x .+= q[1]
+            s += sum(w) * x[1]
+        end
+        s + sum(abs2, x)
+    end
+end
+@kernel filled_with_its_size(q::V, y::V) = begin
+    lp::Float64 = begin
+        w = y .+ y
+        x = q[1] .* w
+        x .= w
+        sum(x) * q[1]
+    end
+end
+# One work array for two loops.
+@kernel one_work_array(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, w = q .+ 0.0, zeros(length(q))
+        for t in eachindex(y)
+            for j in eachindex(q)
+                w[j] = x[j] * y[t] / 4 + q[j]
+            end
+            x .= w
+        end
+        s = sum(abs2, x)
+        for t in eachindex(y)
+            for j in eachindex(q)
+                w[j] = x[j]^2 / 4 + y[t] * q[j]
+            end
+            x .= w
+        end
+        s + sum(x)
+    end
+end
+@kernel of_another_size(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, w = q .+ 0.0, zeros(length(q) + 1)
+        for t in eachindex(y)
+            w[1] = x[1] * y[t]
+            x .= w
+        end
+        sum(x)
+    end
+end
+# What a pass calls the vector is gone after the loop.
+@kernel filled_after_the_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = q .+ 0.0
+        for t in eachindex(y)
+            w = x .* y[t]
+            x = w
+        end
+        x .= x .* 2.0
+        sum(abs2, x)
+    end
+end
+
 # --- a hidden Markov model whose states share one vector of log weights ---
 
 @kernel hmm_in_place(q::V, y::V, moves::M) = begin
@@ -252,6 +325,25 @@ end
         logsumexp(alpha)
     end
     lp::Float64 = seen - sum(abs2, q) / 2
+end
+# One number per row: the array of a pass comes back as a column.
+@kernel hmm_by_rows(q::V, y::V, moves::M) = begin
+    seen::Float64 = let alpha = -(y[1] .- q) .^ 2 ./ 2
+        for t in 2:length(y)
+            alpha = vec(logsumexp(alpha .+ moves; dims = 2)) .- (y[t] .- q) .^ 2 ./ 2
+        end
+        logsumexp(alpha)
+    end
+    lp::Float64 = seen - sum(abs2, q) / 2
+end
+@kernel squares_of_rows(q::V, y::V, moves::M) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        for t in eachindex(y)
+            x = cos.(vec(sum(x .* moves; dims = 2) .^ 2) ./ 20) .+ y[t] .* q
+        end
+        sum(abs2, x)
+    end
 end
 @kernel hmm_scan(q::V, y::V, moves::M) = begin
     start = -(y[1] .- q) .^ 2 ./ 2
@@ -282,6 +374,51 @@ end
             x .= x .* y[t]
         end
         sum(x) + sum(z)
+    end
+end
+# The same by a view, by a name that a `let` hides, and by names that the last pass gave.
+@kernel view_handed_on(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, z, s = copy(q), copy(q), 0.0
+        for t in eachindex(y)
+            x .= x .* y[t]
+            s += sum(z)
+            z = vec(x)
+        end
+        s
+    end
+end
+@kernel hidden_by_let(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        z = x
+        let z = 0.0
+            x .= 2 .* x
+        end
+        sum(z) + sum(y)
+    end
+end
+@kernel one_after_the_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, z = copy(q), copy(q)
+        for t in eachindex(y)
+            x = x .* y[t]
+            z = x
+        end
+        x .= 2 .* x
+        sum(z)
+    end
+end
+# If no pass runs, the two still have one vector.
+@kernel one_without_a_pass(q::V, y::V) = begin
+    lp::Float64 = begin
+        x = copy(q)
+        z = x
+        for t in eachindex(y)
+            x = x .* y[t]
+        end
+        x .= 2 .* x
+        sum(z)
     end
 end
 @kernel in_a_tuple(q::V, y::V) = begin
@@ -340,6 +477,10 @@ end
     column = q[:, 2]
     lp::Float64 = sum(column .* q[:, 1]) + logsumexp(q[:, 2]) + sum(abs2, q[1, :]) * y[1]
 end
+# The same reads in what JavaScript has.
+@kernel column_and_row(q::M, y::V) = begin
+    lp::Float64 = sum(q[:, 2] .* q[:, 1]) + sum(q[:, 3]) + sum(abs2, q[1, :]) * y[1]
+end
 end
 
 const VK = VectorKernels
@@ -347,9 +488,11 @@ vectors_series(n) = [0.4 * sin(1.7k) + 0.3 for k in 1:n]
 vectors_moves(n) = [log((1 + (i == j) + i / 7) / n) for i in 1:n, j in 1:n]
 const VECTORS = [
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2)) for k in (VK.smooth, VK.last_only, VK.by_entry,
-        VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before) for active in (:q, :y)];
+        VK.filled_up, VK.updated, VK.two_vectors, VK.array_again, VK.array_of_data, VK.in_one_arm, VK.counted, VK.in_state, VK.read_before,
+        VK.filled_from_a_name, VK.filled_in_a_pass, VK.filled_after_the_loop, VK.one_work_array) for active in (:q, :y)];
+    (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
-        for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_scan) for active in (:q, :y, :moves)]
+        for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)]
 ]
 vectors_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))
@@ -417,12 +560,19 @@ end
     end
 end
 
+@testset "vectors: a write of another size" begin
+    ours = prepare(gradient_kernel(VK.of_another_size; active = :q, want = :lp))
+    @test_throws DimensionMismatch ours([0.3, 0.4], [1.0])
+    @test_throws DimensionMismatch prepare(extract(VK.of_another_size; want = :lp))([0.3, 0.4], [1.0])
+    @test ours([0.3, 0.4], Float64[]) == (0.7, [1.0, 1.0])
+end
+
 @testset "vectors: what a pass hands on is copied once" begin
     gradient = gradient_kernel(VK.filled_up; active = :q, want = :lp)
     loop = string(only(r.source for r in gradient.graph.recipes if occursin("for k", string(r.source))))
     # `x .= w` writes `w` into the column of the next pass, and the way back reads that column.
     @test !occursin("copy(", loop) && length(collect(eachmatch(r"\[:, next\] = ", loop))) == 1
-    @test !occursin(r"_bar(_\d+)? = \w+\.\(", loop)
+    @test !occursin("of_kind.(", loop)
 end
 
 @testset "vectors: JavaScript, $name" for name in (:smooth, :by_entry, :filled_up, :updated, :two_vectors, :in_one_arm)
@@ -432,6 +582,16 @@ end
         there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
         here = prepare(g)(args...)
         @test first(there) ≈ first(here) && last(there) ≈ last(here)
+    end
+end
+@testset "vectors: JavaScript, a column and a row of a matrix" begin
+    if ReactiveKernelsJS.default_node() !== nothing
+        g = gradient_kernel(VK.column_and_row; active = :q, want = :lp)
+        args = ([0.3 -0.2 1.1; 0.7 0.4 -0.6], [1.5])
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
+        here = prepare(g)(args...)
+        @test first(there) ≈ first(here) && last(there) ≈ last(here)
+        @test last(here) ≈ [-0.2 + 2 * 1.5 * 0.3 0.3 - 2 * 1.5 * 0.2 1 + 2 * 1.5 * 1.1; 0.4 0.7 1]
     end
 end
 
@@ -461,7 +621,8 @@ end
     catch e
         e isa GradientError ? sprint(showerror, e) : rethrow()
     end
-    for kernel in (VK.two_names, VK.in_a_tuple, VK.through_a_view)
+    for kernel in (VK.two_names, VK.in_a_tuple, VK.through_a_view, VK.view_handed_on, VK.hidden_by_let, VK.one_after_the_loop,
+            VK.one_without_a_pass)
         @test occursin("another value may share", message(kernel))
     end
     @test occursin("hands on", message(VK.entry_of_carried))

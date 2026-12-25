@@ -17,6 +17,8 @@ atom_type(::Builder, m::LawMethod) = refuse("the method `", m.name, "` of a law 
 is_active(b::Builder, l::Law) = is_active(b, l.parameters)
 whole!(::Builder, l::Law) = refuse("a law is handed on whole")
 leaves(l::Law) = refuse("a law as the result of a statement with a loop")
+pieces(l::Law) = pieces(l.parameters)
+pieces(m::LawMethod) = pieces(m.law)
 
 function law!(b::Builder, object, head, args::Vector{Any}, names, values)
     isempty(names) || isempty(args) || refuse("the law `", head, "` with some parameters by name and some by position")

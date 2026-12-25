@@ -1,12 +1,17 @@
 # From what the author wrote to steps. Only the forms listed here are taken
 # apart. Anything else that the gradient flows through is refused by name.
 
-"What names mean inside one recipe."
+"""
+What names mean inside one recipe. `hidden`: values that no name in sight tells of, such as
+that of a name which a `let` binds anew. A write into a whole vector asks for them.
+"""
 struct Scope
     names::Dict{Symbol,Any}
     mod::Module
+    hidden::Vector{Any}
 end
-Base.copy(s::Scope) = Scope(copy(s.names), s.mod)
+Scope(names, mod) = Scope(names, mod, Any[])
+Base.copy(s::Scope) = Scope(copy(s.names), s.mod, copy(s.hidden))
 "What a name holds that cannot be read here, and why."
 struct Unreadable
     why::String
@@ -134,13 +139,16 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     inside = copy(s)
     bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
     check = nothing
-    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
     # What the head of the `let` binds or its body declares `local` is new.
     # Any other name of the outside is the same variable inside.
     declared = local_names!(Set{Symbol}(), args[2])
-    foreach(name -> inside.names[name] = NOT_SET, declared)
     own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
+    append!(inside.hidden, (s.names[name] for name in own if haskey(s.names, name)))
+    before = length(inside.hidden)
+    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
+    foreach(name -> inside.names[name] = NOT_SET, declared)
     result = lower_body!(b, inside, args[2])
+    append!(s.hidden, inside.hidden[before+1:end])
     for (name, value) in inside.names
         haskey(s.names, name) && !(name in own) && (s.names[name] = value)
     end
