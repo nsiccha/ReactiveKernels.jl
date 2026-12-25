@@ -318,7 +318,7 @@ function _joined_step(ctx::_JoinedContext, statement)
         ctx.prog.caches[j] isa Base.RefValue || return nothing
     A = _nonalloc_slot_value(eltype(ctx.prog.caches[j]))
     A isa DataType && A <: Union{Vector{<:Base.IEEEFloat},Matrix{<:Base.IEEEFloat}} && isconcretetype(A) &&
-        !(name in ctx.apart) || return nothing
+        !_symbol_in(name, ctx.apart) || return nothing
     # A number among its operands may come from a call that writes.
     _joined_writes(ctx, value.args[4]) && return nothing
     vectors, reads = Symbol[], Set{Symbol}()
