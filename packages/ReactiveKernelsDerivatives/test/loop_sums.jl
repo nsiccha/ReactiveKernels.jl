@@ -306,8 +306,8 @@ end # module
                          (L.one_over_called_cells, 1), (L.one_over_cells_read_by_row, 1))
         kernel, slope = prepare(spec), prepare(gradient(spec))
         for n in (0, 1, 2, 100)
-            y = haskey(spec.ports, :groups) ? [fill(-0.0, n)] : fill(-0.0, n)
-            @test first(slope([1.0, 0.0], y)) === kernel([1.0, 0.0], y) === (n == 0 ? Inf : sign * Inf)
+            entries = haskey(spec.ports, :groups) ? [fill(-0.0, n)] : fill(-0.0, n)
+            @test first(slope([1.0, 0.0], entries)) === kernel([1.0, 0.0], entries) === (n == 0 ? Inf : sign * Inf)
         end
     end
     for (spec, k) in ((L.of_counts, Int[]), (L.of_counts, [3]), (L.of_shares, Int[]), (L.of_shares, [3]))
