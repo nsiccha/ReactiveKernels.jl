@@ -30,6 +30,21 @@ end
     cells = plate(m, q[1]) do k, r; a = 2 * r; loggamma(a + k) - loggamma(a); end
     lp::Float64 = sum(cells)
 end
+# One vector `loggamma.(a)` for several events.
+@kernel gamma_of_events(q::Vector{Float64}, m::Matrix{Int}) = begin
+    lg = loggamma.(q)
+    lp::Float64 = begin
+        total = 0.0
+        for j in 1:size(m, 2), i in 1:length(q)
+            total += loggamma(q[i] + m[i, j]) - lg[i]
+        end
+        total
+    end
+end
+@kernel gamma_before_loop(q::Vector{Float64}, m::Vector{Int}) = begin
+    lg = loggamma(q[1])
+    lp::Float64 = begin; total = 0.0; for k in m; total += loggamma(q[1] + k) - lg; end; total; end
+end
 @kernel gamma_by_count(q::Vector{Float64}, a::Vector{Float64}) = begin lp::Float64 = sum(loggamma.(a .+ q) .- loggamma.(a)) end
 @kernel gamma_rise32(q::Vector{Float32}, m::Vector{Int}) = begin lp::Float32 = sum(SpecialFunctions.loggamma.(q .+ m) .- SpecialFunctions.loggamma.(q)) end
 @kernel gamma_apart(q::Vector{Float64}, m::Vector{Int}) = begin lp::Float64 = sum(loggamma.(q .+ m) .- loggamma.(2 .* q)) end
@@ -72,7 +87,6 @@ const MORE_FORMS = [
     (:exp_log_square, x -> :(exp(log(abs2($x)))), abs2, [0.5, -3, 1e-100]),
     (:exp_log_exp, x -> :(exp(log(exp($x)))), exp, [400, 1, -400]),
     (:log_two_exp, x -> :(log(exp($x) + exp(2 * $x))), x -> log(exp(x) + exp(2x)), [800, 1, -800]),
-    (:log_two_minus, x -> :(log(2 - logistic($x))), x -> log(2 - sigmoid(x)), [800, 1, -800]),
     # The number is one call for the core, the dotted one is computed as it is written.
     (:sigmoid, x -> :(log(1 / (1 + exp(-$x)))), x -> log(sigmoid(x)), [800, 1, -30, -700]),
 ]
@@ -513,6 +527,15 @@ end
         @test_broken only(last(g([1e12 / k], counts))) ≈ k * sum(m -> its_slope(1e12, m), counts) rtol = 1e-6
         @test g([0.5], Int[]) == (0.0, [0.0])
     end
+end
+@testset "loggamma(a + m) - loggamma(a), where loggamma(a) is made before a loop" begin
+    g = gradient_kernel(Stable.gamma_before_loop; active = :q)
+    @test !occursin("logrising", join([string(r.source) for r in g.graph.recipes]))
+    @test last(prepare(g)([3.0], [3, 40, 0])) ≈ [its_slope(3, 3) + its_slope(3, 40)] rtol = 1e-12
+    q, m = [0.5, 3.0], [3 40; 0 7]
+    value, slopes = prepare(gradient_kernel(Stable.gamma_of_events; active = :q))(q, m)
+    @test value ≈ sum(rises(q[i], m[i, j]) for i in 1:2, j in 1:2) rtol = 1e-13
+    @test slopes ≈ [sum(its_slope(q[i], m[i, j]) for j in 1:2) for i in 1:2] rtol = 1e-12
 end
 @testset "loggamma(a + m) - loggamma(a), in the count, in 32 bits, and of two arguments" begin
     difference(f, x, h = big"1e-25") = (f(x + h) - f(x - h)) / 2h

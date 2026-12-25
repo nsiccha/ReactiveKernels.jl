@@ -7,9 +7,10 @@
 # The value beside the gradient is then the core's, bit for bit, with two exceptions.
 # `log1pexp` of one number, also written as `log1p(exp(x))` or `log(1 + exp(x))`, shares the
 # slope's exponential (`softplus_number!`) and is at most 2 units in the last place from
-# the exact one. And `loggamma(a + m) - loggamma(a)` is the core's one function also where
-# the core takes the plain difference: for a fractional `m` above 32, or where the sum or
-# one of the calls has a name of its own. The value here is then the more exact one.
+# the exact one. And `loggamma(a + m) - loggamma(a)` is not the core's one function in the
+# same places: here also for a fractional `m` above 32 and where the sum or one of the calls
+# has a name, there also where many entries share an `a` that is written with dots or made
+# in the cell of a plate. The one function is the more exact for a large `a`.
 #
 # What the core computes this way does not depend on the kernel being prepared with
 # `simplify = false`: the density that comes with the gradient is this one then too.
@@ -101,9 +102,10 @@ function gamma_difference!(b::Builder, ref, args, dotted; base)
     made(a) = a isa Symbol ? get(b.definitions, a, nothing) : nothing
     calls = map(made, args)
     length(args) == 2 && all(s -> s isa Statement && s.ref isa GlobalRef && is_loggamma(s.f), calls) || return nothing
-    # Not where many entries share the number `a`. There `loggamma(a)` runs once, and the one
-    # function took four times as long for counts above 32. The core takes the plain
-    # difference in the cells of such a plate too.
+    # Not where `loggamma(a)` runs once for many differences: made before a loop, or with one
+    # number `a` for many entries. The one function took four times as long there for counts
+    # above 32. The core takes the plain difference too if `a` comes from outside the plate.
+    all(s -> any(x -> x === s, b.steps), calls) || return nothing
     is_array(atom_type(b, args[1])) == is_array(atom_type(b, args[2])) == dotted || return nothing
     # The core sees the two together where their calls stand in the difference, and the sum
     # in its call. The other operand keeps its name, also where it is a sum itself.
