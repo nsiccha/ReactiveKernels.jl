@@ -39,8 +39,10 @@
 # - Plain reverse mode for Enzyme. If it fails on a model, that is its result.
 #   A spelling with a plate is also prepared with the core's own reverse for
 #   plates, in both its settings (`with_plate_reverse`), which is off by default
-#   and so has columns of its own. The fastest way that is right counts; one that
-#   is wrong is shown as wrong and not timed.
+#   and so has columns of its own. The core may say "rule" for a plate and still
+#   leave the rule out of the finished gradient. Such a way is plain Enzyme: it is
+#   shown as "no rule" and not timed again.
+# - The fastest way that is right counts; one that is wrong is shown and not timed.
 # - A generated gradient that allocates counts with its mean over all rounds, as
 #   the garbage collector almost never runs in the best one. Enzyme always counts
 #   with its best round.
@@ -85,6 +87,17 @@ enzyme(kernel, args, way = "enzyme") = map(density(kernel, args)) do prepared
     () -> with_plate_reverse(PLATE_REVERSE[way]) do
         InPlace(prepare_ad(prepared(), REVERSE, args...; active = :q), similar(args[1]))
     end
+end
+# How many generated plate rules a finished gradient contains, wherever they are stored.
+function rules_in(x, seen = Base.IdSet{Any}())
+    (x in seen || x isa Union{Module,Type,Symbol,Number,String,Array{<:Number}}) && return 0
+    push!(seen, x)
+    x isa Union{ReactiveKernels._PlateSumRule,ReactiveKernels._PlateSumRuleOnePass} && return 1
+    x isa Vector && return sum(i -> isassigned(x, i) ? rules_in(x[i], seen) : 0, eachindex(x); init = 0)
+    # The body of a generated function is in none of its fields.
+    n = x isa ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGeneratedFunction ?
+        rules_in(ReactiveKernels._program_expression(x), seen) : 0
+    n + sum(i -> isdefined(x, i) ? rules_in(getfield(x, i), seen) : 0, 1:nfields(x); init = 0)
 end
 function generated(kernel, args)
     gradient = gradient_kernel(kernel; active = :q, want = :lp)
@@ -207,6 +220,10 @@ function measure(m, n)
             end
             g, (v, slope), why = got
             way == "generated" || (row[way] = "ok")
+            if way in ("enzyme_plates", "enzyme_vector")
+                row[way * "_rules"] = rules_in(g.prepared)
+                row[way * "_rules"] == 0 && (row[way] = "no rule"; continue)
+            end
             isempty(why) || (row[way * "_without_allocation"] = "failed: " * why)
             row[way * "_same_value"], row[way * "_value_difference"] = same_value(v, value, n), Float64(abs(v - value))
             slopes === nothing || ((row[way * "_error_to_differences"], _) = largest_error(slope, slopes))
@@ -249,9 +266,9 @@ function verdict(row, way)
     by_differences = haskey(row, way * "_error_to_differences") ? row[way * "_error_to_differences"] <= 1e-6 : nothing
     by_enzyme = haskey(row, way * "_error_to_enzyme") ? row[way * "_error_to_enzyme"] <= 1e-10 : nothing
     by_enzyme === nothing && by_differences === nothing && return "not checked"
-    # Differences alone do not show that a finite gradient is wrong: they fail at a kink.
+    # A small error against differences alone does not show that a gradient is wrong: they are off at a kink.
     by_enzyme === nothing && return by_differences ? "right by differences" :
-        isfinite(row[way * "_error_to_differences"]) ? "off from differences" : "WRONG"
+        row[way * "_error_to_differences"] <= 1e-3 ? "off from differences" : "WRONG"
     by_differences === nothing && return by_enzyme ? "right by Enzyme, no differences" : "WRONG"
     by_enzyme && by_differences ? "right" : by_enzyme ? "agrees with Enzyme, off from differences" :
         by_differences ? "off from Enzyme, right by differences" : "WRONG"
@@ -434,7 +451,7 @@ function scoreboard(; output = nothing, only_models = String[], sizes = Int[], f
             end
             get!(Dict{String,Any}, results, m.name)["points_$n"] = rows
             println(stderr, "run ", i, ": ", m.name, " at ", n, ": ", join((string(s, " ", r["generated"], ", ", verdict(r, "generated"),
-                join(string(", Enzyme", WAY_NAMES[w], " ", verdict(r, w)) for w in ENZYME_WAYS[2:3] if haskey(r, w))) for (s, r) in rows), "; "))
+                join(string(", Enzyme", WAY_NAMES[w], " ", r[w] == "ok" ? verdict(r, w) : r[w]) for w in ENZYME_WAYS[2:3] if haskey(r, w))) for (s, r) in rows), "; "))
             save()
         end
         head["load_run_$(i)_end"] = collect(Sys.loadavg())
