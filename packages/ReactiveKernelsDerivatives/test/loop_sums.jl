@@ -3,8 +3,17 @@
 
 module LoopSums
 using ReactiveKernels
+using ReactiveKernels: _rk_logrising as logrising
 const V = Vector{Float64}
 
+# A function with a derivative rule of its own: the rule belongs to the array that the
+# function's loop fills, so no total may take that array's place. Without a gradient it may.
+@kernel of_a_rule(q::V, k::Vector{Int}) = begin
+    lp::Float64 = 2 * sum(logrising.(q, k))
+end
+@kernel of_a_rule_of_data(q::V, y::V, k::Vector{Int}) = begin
+    lp::Float64 = q[1] * sum(logrising.(y, k)) + q[2]
+end
 # The sum of an array that the author's own loop fills, and that is read again.
 @kernel own_loop(q::V, y::V) = begin
     cells = begin
@@ -159,6 +168,8 @@ end # module
 @testset "the sum of an array from a loop" begin
     y, q = toy(7, 0.7), [0.3, -0.2]
     L = LoopSums
+    check(L.of_a_rule, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule")
+    check(L.of_a_rule_of_data, q, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule, data alone")
     check(L.own_loop, q, y; name = "the sum of an array from a loop")
     check(L.written_again, q, y; name = "an entry written again after the loop")
     check(L.some_left_out, q, y; name = "a loop that leaves entries out")

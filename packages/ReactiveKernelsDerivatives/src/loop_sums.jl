@@ -8,9 +8,9 @@ made, and the gradient needs no second one of its size.
 """
 function sum_in_the_loop!(b::Builder, x::Symbol)
     region = get(b.definitions, x, nothing)
-    region isa Region || return total_of!(b, b.steps, x)
+    region isa Region || return total_of!(b, b.steps, x, is_active(b, x))
     any(s -> s === region, b.steps) || return nothing
-    final = total_of!(b, region.steps, region.results[findfirst(==(x), region.names)])
+    final = total_of!(b, region.steps, region.results[findfirst(==(x), region.names)], is_active(b, x))
     final === nothing && return nothing
     total = fresh!(b, :total)
     b.types[total] = b.types[final]
@@ -38,9 +38,10 @@ function count_of(b::Builder, n::Symbol)
     (:length_of, size_name(b, x))
 end
 # The same for an array that one of `steps` fills, where each entry is written once:
-# `x = zeros(T, passes)`, and one `x[k] = value` in every pass.
-total_of!(b::Builder, steps, x) = nothing
-function total_of!(b::Builder, steps, x::Symbol)
+# `x = zeros(T, passes)`, and one `x[k] = value` in every pass. `active`: whether the
+# gradient flows through the sum.
+total_of!(b::Builder, steps, x, active) = nothing
+function total_of!(b::Builder, steps, x::Symbol, active::Bool)
     made, T = get(b.definitions, x, nothing), eltype(b.types[x])
     made isa Statement && made.f === zeros && T <: AbstractFloat && b.types[x] <: AbstractVector || return nothing
     writers = filter(s -> x in stored_arrays((s,)), steps)
@@ -51,6 +52,9 @@ function total_of!(b::Builder, steps, x::Symbol)
     length(writes) == 1 && any(s -> s === only(writes), l.body.steps) || return nothing
     write = only(writes)
     write isa Store && !write.adds && write.index == Any[l.position] || return nothing
+    # Where a function's own rule gives the derivative, it belongs to the array: the loop
+    # computes without a gradient, and so would its total.
+    is_active(b, write.value) === active || return nothing
     sofar, final = fresh!(b, :sofar), fresh!(b, :total)
     for n in (sofar, final)
         b.types[n] = T
