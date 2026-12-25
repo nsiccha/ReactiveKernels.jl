@@ -249,12 +249,26 @@ end
     lp::Float64 = -sum(abs2, Z) / 2 - size(Y, 2) * sum(log, diag(factor.L)) - sum(abs2, q) / 2
 end
 
+@kernel mvnormal_plus_identity(q::V, Y::M) = begin
+    scale = exp.(q[4:6])
+    rho = 0.9 * logistic(q[7])
+    factor = cholesky(Symmetric((scale * scale') .* (rho .+ (1 - rho) * I(3))))
+    Z = factor.L \ (Y .- q[1:3])
+    lp::Float64 = -sum(abs2, Z) / 2 - size(Y, 2) * logdet(factor) / 2 - sum(abs2, q) / 2
+end
+
 # A Gaussian process with a squared-exponential kernel: q = log length, log size, log noise.
 @kernel gp_cholesky(q::V, D2::M, y::V) = begin
     K::M = exp(2 * q[2]) .* exp.(-D2 ./ (2 * exp(2 * q[1]))) .+ (exp(2 * q[3]) + 1e-8) .* Matrix(1.0I, length(y), length(y))
     factor = cholesky(Symmetric(K))
     z::V = factor.L \ y
     lp::Float64 = -sum(abs2, z) / 2 - sum(log, diag(factor.L)) - sum(abs2, q) / 2
+end
+@kernel gp_plus_identity(q::V, D2::M, y::V) = begin
+    K = exp(2 * q[2]) * exp.(-D2 / (2 * exp(2 * q[1])))
+    factor = cholesky(Symmetric(K + (exp(2 * q[3]) + 1e-8) * I))
+    z = factor.L \ y
+    lp::Float64 = -sum(abs2, z) / 2 - logdet(factor) / 2 - sum(abs2, q) / 2
 end
 @kernel gp_solve(q::V, D2::M, y::V) = begin
     K::M = exp(2 * q[2]) .* exp.(-D2 ./ (2 * exp(2 * q[1]))) .+ (exp(2 * q[3]) + 1e-8) .* Matrix(1.0I, length(y), length(y))
@@ -266,6 +280,11 @@ end
 @kernel softmax_arrays(q::V, X::M, class::M) = begin
     eta::M = X * reshape(q, 2, 3)
     lp::Float64 = sum(class .* eta) - sum(log.(sum(exp.(eta); dims = 2))) - sum(abs2, q) / 2
+end
+
+@kernel softmax_logsumexp(q::V, X::M, class::M) = begin
+    eta = X * reshape(q, 2, 3)
+    lp::Float64 = sum(class .* eta) - sum(logsumexp(eta; dims = 2)) - sum(abs2, q) / 2
 end
 
 # --- counts and other families, with `logpdf` ------------------------------------------------------
@@ -379,13 +398,13 @@ const WRITTEN = [
     model("state", (loop = state_loop, scan = state_scan), n -> toy(n + 3, 0.4), n -> (toy(n, 0.7),)),
     model("walk", (arrays = walk_arrays, loop = walk_loop, scan = walk_scan), n -> toy(n + 2, 0.4), n -> (toy(n, 0.7),)),
     model("hmm", (loop = hmm_loop, scan = hmm_scan), n -> [-0.5, 0.8, 1.0, 0.5], n -> (toy(n, 0.7),)),
-    model("mvnormal", (arrays = mvnormal_cholesky,), n -> [0.1, -0.2, 0.3, 0.1, -0.1, 0.2, 0.4],
+    model("mvnormal", (arrays = mvnormal_cholesky, plus_identity = mvnormal_plus_identity), n -> [0.1, -0.2, 0.3, 0.1, -0.1, 0.2, 0.4],
         n -> ([sin(0.7i * j) + cos(1.7i) / 2 for j in 1:3, i in 1:n],)),
     # A gradient at 1,000 points factors a matrix of 1,000 by 1,000 numbers: about a
     # hundred milliseconds, and all of it LAPACK.
-    model("gp", (cholesky = gp_cholesky, solve = gp_solve), n -> [0.1, 0.2, -1.0],
+    model("gp", (cholesky = gp_cholesky, plus_identity = gp_plus_identity, solve = gp_solve), n -> [0.1, 0.2, -1.0],
         n -> ([abs2(a - b) for a in points(n), b in points(n)], toy(n, 0.7)); sizes = (10, 100, 300)),
-    model("softmax", (arrays = softmax_arrays,), n -> [0.2, -0.3, 0.1, 0.4, -0.2, 0.3],
+    model("softmax", (arrays = softmax_arrays, logsumexp = softmax_logsumexp), n -> [0.2, -0.3, 0.1, 0.4, -0.2, 0.3],
         n -> (design(n, 2), [Float64(mod1(i, 3) == j) for i in 1:n, j in 1:3])),
     model("poisson", (arrays = poisson_arrays, logpdf = poisson_logpdf), n -> [0.2, -0.3, 0.1], n -> (design(n, 3), counts(n))),
     model("negative_binomial", (arrays = negative_binomial_arrays, logpdf = negative_binomial_logpdf),
