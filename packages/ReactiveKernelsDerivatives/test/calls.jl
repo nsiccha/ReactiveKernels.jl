@@ -518,6 +518,9 @@ end
 @testset "laws of many observations: $name" for (name, y) in ((:method_with_a_dot, [0.5, 2.5, -1.0]), (:log_of_one_scale, [0.5, 2.5, -1.0]),
         (:normal_of_a_line, [0.5, 2.5, -1.0]), (:normal_of_a_line_dotted, [0.5, 2.5, -1.0]),
         (:normal_with_a_known_scale, [0.5, 2.5, -1.0]),
+        (:normal_for_all, [0.5, 2.5, -1.0]), (:normal_for_all_weighted, [0.5, 2.5, -1.0]),
+        (:normal_for_all_in_steps, [0.5, 2.5, -1.0]), (:normal_for_all_in_helpers, [0.5, 2.5, -1.0]), (:normal_for_all_in_a_helper, [0.5, 2.5, -1.0]),
+        (:normal_for_all_named, [0.5, 2.5, -1.0]), (:normal_for_all_twice, [0.5, 2.5, -1.0]), (:normal_for_a_matrix, [0.5, 2.5, -1.0]),
         (:binomial_of_a_line, [0, 3, 7]), (:normal_in_a_loop, [0.5, 2.5, -1.0]), (:counts_in_a_loop, [0.5, 2.5, -1.0]),
         # One side of the law's branch can throw: a loop runs only the one that is taken.
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
@@ -525,7 +528,8 @@ end
     # An array that is made anew in each call can stay unnoticed for a few rows.
     for observed in (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000]), q in ([1.5, 0.75], [0.6, 2.0])
         # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
-        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted, :normal_with_a_known_scale) && continue
+        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted, :normal_with_a_known_scale,
+            :normal_for_all_in_helpers) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)
@@ -605,6 +609,16 @@ end
     finally
         Core.eval(Laws, :(bent(x) = x^2))
     end
+end
+@testset "laws of many observations: one loop for a law that all rows share" begin
+    written(name) = string(code_expr(gradient_kernel(getglobal(Laws, name); active = :q)))
+    @test all((:normal_for_all, :normal_for_all_in_steps, :normal_for_all_in_a_helper)) do name
+        occursin("for ", written(name)) && !occursin(r"broadcasted\([^,]*ifelse", written(name))
+    end
+    # Over a matrix, where the gradient flows into an array and where more is done with the
+    # values than to add them up, the steps stay array by array.
+    @test !any(name -> occursin("for ", written(name)), (:normal_for_a_matrix, :normal_with_a_known_scale,
+        :normal_for_all_weighted, :normal_for_all_named))
 end
 @testset "laws of many observations: a value that runs over an array is not handed on again for it" begin
     # Two such steps around the density made its pass six times slower.

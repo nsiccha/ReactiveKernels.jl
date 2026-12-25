@@ -208,7 +208,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
                 names[name] = bound!(b, name, value)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
-            taken_apart!(b, Scope(names, statement.module_), statement.source, r)
+            only_here = Symbol[n for (n, v) in zip(statement.names, r.inputs) if read_by_one(p, values, v)]
+            taken_apart!(b, Scope(names, statement.module_, statement.source, only_here), statement.source, r)
         elseif recipe_kind(r) === :scan && flows
             Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) === :plate
@@ -226,6 +227,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
             Any[part(only(inputs), destructured_element(r.op))]
         elseif called_function(r.op) isa Union{Function,Type}
             f = called_function(r.op)
+            f === sum && length(inputs) == 1 && read_by_one(p, values, only(r.inputs)) && (inputs[1] = for_a_sum!(b, inputs[1]))
             Any[apply!(b, f, f isa Type ? type_name(f) : reference!(b, f), inputs, false)]
         else
             refuse("an operation of type ", typeof(r.op))

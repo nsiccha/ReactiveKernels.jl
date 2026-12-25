@@ -1,12 +1,15 @@
 # From what the author wrote to steps. Only the forms listed here are taken
 # apart. Anything else that the gradient flows through is refused by name.
 
-"What names mean inside one recipe."
+"What names mean inside one recipe. `body` is all that is read there, and nothing else reads the names in `only_here`."
 struct Scope
     names::Dict{Symbol,Any}
     mod::Module
+    body::Any
+    only_here::Vector{Symbol}
 end
-Base.copy(s::Scope) = Scope(copy(s.names), s.mod)
+Scope(names, mod, body = nothing) = Scope(names, mod, body, Symbol[])
+Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here)
 "What a name holds that cannot be read here, and why."
 struct Unreadable
     why::String
@@ -223,9 +226,11 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
-        return write!(b, sum, apply!(b, g, gref, Any[lower!(b, s, args[2])], true))
+        return write!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[lower!(b, s, args[2])], true)))
     end
-    apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
+    atoms = Any[lower!(b, s, a) for a in args]
+    f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1]) && (atoms[1] = for_a_sum!(b, atoms[1]))
+    apply!(b, f, ref, atoms, dotted)
 end
 
 # A call that changes what it is given. The steps say what each value is, not when.

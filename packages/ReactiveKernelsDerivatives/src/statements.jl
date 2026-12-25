@@ -74,7 +74,10 @@ mutable struct Builder
     apart::Bool
     # Set while the cell of a plate is written, where no loop can stand.
     in_cells::Bool
+    # How the last dotted call can be written as one loop instead, if that does better in a sum.
+    as_a_loop::Any
 end
+Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing)
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
     Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
 # A block of a branch. What it finds out about sizes holds only inside it.

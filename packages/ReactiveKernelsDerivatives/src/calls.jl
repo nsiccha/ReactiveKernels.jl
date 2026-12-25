@@ -83,7 +83,7 @@ function opened_body!(b::Builder, f, source, args, types)
         whole, rest = source.trailing
         names[whole] = Parts(Any[names[r] for r in rest])
     end
-    scope = Scope(names, source.module_)
+    scope = Scope(names, source.module_, source.body)
     result = has_loop(source.body) ? region!(b, scope, source.body, [:from_a_loop]) : lower!(b, scope, source.body)
     # A recorded body does not have the type that the function declares for its result.
     declared = Base.promote_op(f, types...)
