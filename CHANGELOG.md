@@ -42,9 +42,9 @@ are recorded in the git history only.
   derivative itself or has a `plate_partition`. `launch!` on a device refuses them and
   says what to use.
 - **Fixed:** the terms of an array of the method inside another value, such as
-  `Problem(data)`, were missing from a derivative that got it as an argument. Julia now
-  runs such a method with its own arrays, which it allocates, as the method says when it
-  is shown. A device refuses it.
+  `Problem(data)`, a dictionary or a list with arrays of two types, were missing from a
+  derivative that got it as an argument. Julia now runs such a method with its own
+  arrays, which it allocates, as the method says when it is shown. A device refuses it.
 - `prepare_device` sets storage for derivatives aside when the method takes one
   inside. `derivatives = true` is no longer needed, and `derivatives = false` leaves
   the storage out.

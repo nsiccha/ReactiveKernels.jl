@@ -227,15 +227,16 @@ function _filled_by_cell(loop)
     allunique(names) && length(others) == length(names) ? found : nothing
 end
 # Calls that take storage for what has no name in the cell, as in `sum(2 .* x)`.
-_takes_storage(ex, callables) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (ex.head === :call && _calls_storage(ex.args[1], callables) || any(a -> _takes_storage(a, callables), ex.args))
-_calls_storage(f::GlobalRef, callables) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at) ||
+# `may_be_one(f)` says whether the code may name a derivative kernel as `f`: where a value
+# that it took from around it is one, any name may stand for that.
+_takes_storage(ex, callables, may_be_one) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (ex.head === :call && _calls_storage(ex.args[1], callables, may_be_one) || any(a -> _takes_storage(a, callables, may_be_one), ex.args))
+_calls_storage(f::GlobalRef, callables, may_be_one) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at) ||
     f == GlobalRef(@__MODULE__, :_call_traced)
 # Also a part of a branch, `getfield(callables[k], :then_arm)`.
-_calls_storage(f, callables) = Meta.isexpr(f, :call, 3) && f.args[1] === :getfield ? _calls_storage(f.args[2], callables) :
-    # A derivative kernel can be a value that the code took from around it.
-    Meta.isexpr(f, :ref, 2) && f.args[1] === _CONSTANTS_ARG || Meta.isexpr(f, :ref, 2) && f.args[1] === _CALLABLES_ARG && f.args[2] isa Int && _is_in_arena(callables[f.args[2]])
-_is_in_arena(f) = f isa Union{_InArena,_SlotGradient,_JuliaDerivative,_DeviceKernel} || f isa _PlainBranch && any(k -> _is_in_arena(getfield(f, k)), 1:nfields(f))
+_calls_storage(f, callables, may_be_one) = may_be_one(f) || (Meta.isexpr(f, :call, 3) && f.args[1] === :getfield ? _calls_storage(f.args[2], callables, may_be_one) :
+    Meta.isexpr(f, :ref, 2) && f.args[1] === _CALLABLES_ARG && f.args[2] isa Int && _is_in_arena(callables[f.args[2]]))
+_is_in_arena(f) = f isa Union{_InArena,_SlotGradient,_JuliaDerivative,_WholeKernel} || f isa _PlainBranch && any(k -> _is_in_arena(getfield(f, k)), 1:nfields(f))
 
 # The loop's body with `after_cell` at its end, and what stands before the loop.
 function _with_after_cell(body, number, filled, left, valued, takes)
@@ -355,7 +356,7 @@ function _with_after_pass(ex, head, body, around, given, sure, outside)
     all(n -> n in outside || n in own || !haskey(names.assigned, n), again) && count(in(around.emptied), left) <= 2 || return as_written
     issubset(left, with_value) && issubset(reached, with_value) && all(_shows_arrays, _values_outside(code, union(outside, sure), around.mod)) || return as_written
     calls = _given_to_calls(code, f -> f isa Symbol && f in outside ? nothing : _value_of(f, around.mod))
-    tests = _takes_storage(code, around.callables) ? Any[true] :
+    tests = _takes_storage(code, around.callables, around.may_be_one) ? Any[true] :
         Any[Expr(:call, GlobalRef(ProceduresDevice, f), n) for (f, those) in ((:reaches_arena, calls.whole), (:entries_reach_arena, calls.parts), (:picks_several, calls.picks))
             for n in sort!(collect(those)) if n in with_value && !(goes_on && n in own) && !get(around.declared, n, false)]
     isempty(tests) && return as_written
@@ -395,12 +396,12 @@ _value_of(f, mod) = Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode && f.args[2
 
 # The code of a kernel, a function of `_ARENA` and its inputs, with that done. `mod` is the
 # module that gives a name its value where the code does not say it.
-_cells_give_back(code, callables, mod = nothing) = first(_storage_given_back(code, callables, mod))
+_cells_give_back(code, callables, may_be_one) = first(_storage_given_back(code, callables, nothing, may_be_one))
 # Also how many loops do.
-function _storage_given_back(code, callables, mod)
+function _storage_given_back(code, callables, mod, may_be_one = Returns(false))
     arguments, body = code.args[1], _loop_in_loop(code.args[2])
     inputs = _targets(arguments)
-    around = (; callables, mod, _names_in(body).declared, _names_in(body).emptied, later = _read_later(body), jumps = _jumps(body), count = Ref(0))
+    around = (; callables, may_be_one, mod, _names_in(body).declared, _names_in(body).emptied, later = _read_later(body), jumps = _jumps(body), count = Ref(0))
     body = _cells_give_back(body, around, Set{Symbol}(inputs), Set{Symbol}([inputs; _locals(body, true)]))
     Expr(code.head, arguments, body), around.count[]
 end
@@ -438,6 +439,6 @@ function _cells_give_back(ex::Expr, around, defined, outside)
     _over_cells(ex) || return _with_after_pass(ex, head, body, around, defined, within, outside)
     filled, found = _filled_by_cell(ex), _left_by_cell(ex, around.declared, around.later, within, outside)
     (filled === nothing || found === nothing) && return Expr(ex.head, head, body)
-    before, body = _with_after_cell(body, around.count[] += 1, filled, found..., _takes_storage(ex.args[2], around.callables))
+    before, body = _with_after_cell(body, around.count[] += 1, filled, found..., _takes_storage(ex.args[2], around.callables, around.may_be_one))
     Expr(:block, before, Expr(ex.head, head, body))
 end

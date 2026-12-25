@@ -25,8 +25,9 @@ function _DeviceKernel(k::PreparedKernel)
     known = IdDict{Any,Any}()
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
-    code, callables = _arena_code(k, callables, known)
-    _DeviceKernel(code, _slot_constant(k.constants), callables, lends)
+    constants = _slot_constant(k.constants)
+    code, callables = _arena_code(k, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
+    _DeviceKernel(code, constants, callables, lends)
 end
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
@@ -123,7 +124,7 @@ function _in_arena(f, source, names, mod, captured, known)
     end
     if _found_in(e -> e.head in _LOOPS, source)
         code, captures, _ = rewritten(_expanded(source, mod, _WRITTEN_OUT))
-        code, loops = _storage_given_back(Expr(:->, Expr(:tuple, names..., keys(captures)...), code), (), mod)
+        code, loops = _storage_given_back(Expr(:->, Expr(:tuple, names..., keys(captures)...), code), (), mod, f -> any(in(named), _source_symbols!(Set{Symbol}(), f)))
         code = _expanded(code.args[2], mod, (Symbol("@simd"),))
         loops > 0 && _lifts(names, code, keys(captures)) && return _InArena(_helper_record(names, code, mod, captures), derivatives)
     end
@@ -312,7 +313,7 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
-function _arena_code(k::PreparedKernel, callables, known)
+function _arena_code(k::PreparedKernel, callables, known, may_be_one)
     ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
     # The derivative kernels that the code names stand after the kernel's own callables.
     ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
@@ -321,7 +322,7 @@ function _arena_code(k::PreparedKernel, callables, known)
     around = _Surroundings(known, length(callables))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
     callables = (callables..., around.called...)
-    code = _cells_give_back(code, callables)
+    code = _cells_give_back(code, callables, may_be_one)
     compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2]))), callables
 end
 # `reduce(vcat, list)` as the last thing an expression of the kernel does: its value

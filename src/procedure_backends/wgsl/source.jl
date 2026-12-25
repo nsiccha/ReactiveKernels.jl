@@ -192,10 +192,7 @@ end
 # What needs Julia's own arrays, as the reading of a kernel or the types of a call show.
 _or_refuse(print) = try print() catch e; why = ProceduresDevice._why_julias(e); why === nothing ? rethrow() : _refuse_julias(why) end
 _refuse_julias(why::String) = _refuse("one of Julia's own arrays, which this code needs: ", why, ". An array in an item's storage is an `AbstractVector` and no `Vector`")
-_refuse_julias(c) = nothing
-_refuse_julias(c::Procedures.MappedFunction) = _refuse_julias(c.f)
-_refuse_julias(c::ProceduresDevice.DeviceGradient) = _refuse_julias(c.density)
-_refuse_julias(c::ProceduresDevice.OnJulias) = _refuse_julias(c.why)
+_refuse_julias(callee) = ProceduresDevice._first_within(c -> c isa ProceduresDevice.OnJulias ? _refuse_julias(c.why) : nothing, callee)
 # The code of one item. Each of `buffers`, `given` and `made` is a type and a value.
 function _item_code(p, u, buffers, given, made, externals; pairs = false)
     together(parts) = (P = Tuple{first.(parts)...}; (P, Parts(P, Any[last.(parts)...])))

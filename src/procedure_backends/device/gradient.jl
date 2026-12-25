@@ -75,17 +75,20 @@ struct _HeldList{E,P}
 end
 
 # Whether a value of the type `T` holds an arena or an array in one: `true`, `false`, or
-# code that looks where a field has no concrete type. Through a value that is neither an
-# array nor a tuple a derivative would not see what the density stores in that arena.
+# code that looks for it, where the type does not say so. Through a value that is neither
+# an array nor a tuple a derivative would not see what the density stores in that arena.
 const _OfASlot = Union{Arena,DeviceArray}
 # What a kernel keeps without a concrete type is its graph and its code, never a value of a call.
-_kept_by_a_kernel(inside) = !isempty(inside) && parentmodule(last(inside)) === parentmodule(@__MODULE__)
+_kept_by_a_kernel(inside) = any(T -> Base.moduleroot(parentmodule(T)) === Base.moduleroot(@__MODULE__), inside)
 function _of_a_slot(@nospecialize(T), code, inside = ())
     T <: _OfASlot && return true
-    T <: Union{Type,Module,Symbol,String} || T in inside && return false
-    isconcretetype(T) || return _kept_by_a_kernel(inside) || typeintersect(T, _OfASlot) === Union{} ? false : :($code isa $_OfASlot)
+    T <: Union{Type,Module,Symbol,AbstractString,AbstractChar,Number,Nothing,Missing} && return false
+    isconcretetype(T) && !(T in inside) || return _kept_by_a_kernel(inside) ? false : :(_holds_one_of_a_slot($code, seen))
+    if _on_heap(T)
+        held = _of_a_slot(eltype(T), code, (inside..., T))
+        return held isa Bool ? held : :(_entries_hold_one($code, seen))
+    end
     isstructtype(T) || return false
-    T <: Array && return _of_a_slot(eltype(T), code, (inside..., T)) === true
     looks = Any[]
     for (k, F) in enumerate(fieldtypes(T))
         held = _of_a_slot(F, :(getfield($code, $k)), (inside..., T))
@@ -93,6 +96,17 @@ function _of_a_slot(@nospecialize(T), code, inside = ())
         held === false || push!(looks, :(isdefined($code, $k) && $held))
     end
     isempty(looks) ? false : foldr((a, b) -> :($a || $b), looks)
+end
+_holds_one_of_a_slot(x) = _holds_one_of_a_slot(x, Base.IdSet{Any}())
+# `seen` has the mutable values on the way: one can hold itself.
+@generated function _holds_one_of_a_slot(x, seen)
+    held = _of_a_slot(x, :x)
+    held isa Bool || !ismutabletype(x) ? held : :(x in seen ? false : (push!(seen, x); $held))
+end
+_entries_hold_one(x, seen) = any(k -> isassigned(x, k) && _holds_one_of_a_slot(x[k], seen), eachindex(x))
+@generated function _without_one_of_a_slot(x)
+    held = _of_a_slot(x, :x)
+    Expr(:block, Expr(:meta, :inline), held === false ? :x : held === true ? :(_held_in_another(x)) : :(_holds_one_of_a_slot(x) ? _held_in_another(x) : x))
 end
 # With arrays of Julia's own, which a processor then runs the method with, it does.
 @noinline _held_in_another(x) = _needs_julias(string("an argument of a derivative inside a method is a `", nameof(typeof(x)),
@@ -106,10 +120,13 @@ end
 # A wrapper of an array of the slot, a view of a transposed one among them, is stored.
 @generated function _constant(arena, x)
     held = _of_a_slot(x, :x)
-    code = held === false ? :x : held === true && x <: AbstractArray ? :(_constant(arena, _stored_in(arena, x))) :
-        :($held ? _held_in_another(x) : x)
+    code = held === false ? :x : held === true && x <: AbstractArray ? :(_stored_constant(arena, _stored_in(arena, x))) :
+        :(_without_one_of_a_slot(x))
     Expr(:block, Expr(:meta, :inline), code)
 end
+@inline _stored_constant(arena, x::Union{ArenaArray,ArrayList}) = _constant(arena, x)
+# An array of records.
+@inline _stored_constant(arena, x) = _held_in_another(x)
 # Inside the derivative the constants get the arena of `q`: what the density makes
 # from them and the parameters carries derivatives.
 @inline _given(arena, x) = x

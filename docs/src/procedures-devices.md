@@ -91,7 +91,7 @@ If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for
 
 ## Gradients inside the method
 
-A kernel of the method can call an [`ad_value_and_gradient_kernel`](derivative-kernels.md) with the backend `AutoEnzyme()`, as in ordinary Julia. Enzyme then takes the gradient inside the kernel, for every item in its own storage. The call can stand in a loop or a plate, and inputs that are not active can differ between the items or be `Shared`.
+A kernel of the method can call an [`ad_value_and_gradient_kernel`](derivative-kernels.md) with the backend `AutoEnzyme()`, as in ordinary Julia. Enzyme then takes the gradient inside the kernel, for every item in its own storage, which `prepare_device` sets aside. The call can stand in a loop or a plate, and inputs that are not active can differ between the items or be `Shared`.
 
 ```@example devices
 using DifferentiationInterface
@@ -115,11 +115,9 @@ launch!(climbing, zeros(Int, 3), climbed, (positions, controls, Shared(target)))
 climbed
 ```
 
-An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. The other derivative kernels run as ordinary Julia: they give the same numbers on ordinary arrays and allocate, and a method that calls one is refused on a device. So does a gradient with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. Give a derivative the arrays of the method as arguments of their own, or in tuples and named tuples: with one inside another value, such as `Problem(data)`, a processor runs the method with Julia's own arrays, which it allocates, and a device refuses it.
+An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. Every other derivative runs as ordinary Julia, which allocates, and a device refuses the method: a pushforward, Jacobian or pullback kernel, a gradient with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. So does one that gets an array of the method inside another value, such as `Problem(data)`. Pass the array itself, or a tuple or named tuple of arrays.
 
 `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density that is not a kernel. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
-
-`prepare_device` sets storage for the derivatives aside when the method takes one inside.
 
 Elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. An array that the density stores, a matrix product among them, is different: Enzyme saves its entries in memory that it allocates. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
 

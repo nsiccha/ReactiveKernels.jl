@@ -151,6 +151,16 @@ end
     end
     p = method(twice, [:x => V], (:value, :gx, :gy, :only_y); types = (; gx = V, gy = V, only_y = V))
     same_as_julia(p, (Q,), (zeros(3), zeros(2, 3), zeros(2, 3), zeros(2, 3)))
+    # A cell gives back what such a kernel took, also one that the code took from around it.
+    @kernel plated(x::V) = begin
+        cells = plate(x) do a
+            second([a, a], [a, 2a])[2].y[1]
+        end
+    end
+    p = method(plated, [:x => V], :cells)
+    same_as_julia(p, (Q,), (zeros(2, 3),))
+    needed(n) = Dict(storage_needed(p, collect(1.0:n)))[Float64]
+    @test needed(30) - needed(20) <= 20
 end
 
 @kernel posterior(position::V, control::V, data::V, scale::Float64) = begin
@@ -213,6 +223,21 @@ end
     end
     # Storage for derivatives is set aside for a method that takes one inside, and for no other.
     @test all(isempty, m.shadows)
+    # A direction and a cotangent that are arrays of the method, whose other kernels stay in its storage.
+    along = ad_value_and_pushforward_kernel(density, AutoEnzyme(); active = :q, want = :lp)
+    @kernel residuals(q::V, data::V) = begin
+        r = 2 .* q .- data
+    end
+    back = ad_value_and_pullback_kernel(residuals, AutoEnzyme(); active = :q, want = :r)
+    @kernel both_ways(q::V, data::V, v::V) = begin
+        value, tangent = along(q, data, v)
+        r, pulled = back(q, data, v)
+    end
+    p = method(both_ways, [:q => V, :data => V, :v => V], (:value, :tangent, :r, :pulled))
+    same_as_julia(p, (Q, Shared(DATA), reverse(Q; dims = 2)), (zeros(3), zeros(3), zeros(2, 3), zeros(2, 3)); named = false, allocates = true)
+    m = prepare_nonallocating(p)
+    m(Q[:, 1], DATA, Q[:, 2])
+    @test !occursin("Julia's own arrays", sprint(show, m))
 end
 
 # --- where the call can stand, and what it cannot take ------------------------------
@@ -451,6 +476,49 @@ end
     @test !all(isempty, m.shadows)
 end
 
+# Two that ask for the type of an array get Julia's own, and so say what they say in Julia.
+@kernel asking_child(q::V, data::V) = begin
+    cells = plate(q) do a
+        number_slope(a, data)[2]
+    end
+    out = q isa Vector ? sum(cells) : -1.0
+end
+@kernel asking_in_one(q::V, data::V) = begin
+    out = q isa Vector ? sum(abs2, slope(q, data)[2]) : -1.0
+end
+@kernel joined_child(q::V, data::V, list::Vector{V}) = begin
+    cells = plate(q) do a
+        number_slope(a, data)[2]
+    end
+    out = begin
+        total = sum(cells)
+        reduce(vcat, list)
+    end
+end
+@testset "a child kernel that asks for a type, and one that joins a list" begin
+    @kernel in_arm(q::V, data::V, on::Bool) = begin
+        y = on ? asking_child(q, data) : 0.0
+        z = on ? asking_in_one(q, data) : 1.0
+    end
+    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z))
+    @test prepare_nonallocating(p)(Q[:, 1], DATA, true).y != -1.0
+    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3)); named = false, allocates = true)
+    # The gradient of a kernel that calls such a one is ordinary Julia's.
+    asked = ad_value_and_gradient_kernel(asking_in_one, AutoEnzyme(); active = :q, want = :out)
+    @test ReactiveKernels._slot_derivative(asked) isa ReactiveKernels._JuliaDerivative
+    # The caller writes into the joined list, which leaves the list as it is.
+    @kernel writes(q::V, data::V) = begin
+        y = begin
+            list = [1.0 .* q]
+            joined = joined_child(q, data, list)
+            joined[1] = 100.0
+            list[1][1] + joined[1] + joined[2]
+        end
+    end
+    @test interpret(method(writes, [:q => V, :data => V], :y), Q[:, 1], DATA) ≈ 105.0
+    same_as_julia(method(writes, [:q => V, :data => V], :y), (Q, Shared(DATA)), (zeros(3),); named = false)
+end
+
 @testset "a range, a tuple and a wrapped array" begin
     @kernel rows_density(q::V, rows::UnitRange{Int}, data::V) = begin
         lp = -sum(abs2, q[rows] .- data[rows]) / 2
@@ -509,6 +577,63 @@ end
             @test occursin("holds an array of the method", sprint(show, m))
         end
     end
+end
+
+# The type of a value need not say that it holds one.
+struct Loose
+    held::Any
+end
+data_of(p::AbstractVector{Float64}) = p
+data_of(p::AbstractVector) = data_of(p[1])
+data_of(p::Vector{Any}) = p[1]::V
+data_of(p::Dict) = p[:y]
+data_of(p::Problem) = p.y
+data_of(p::Loose) = first(p.held)::V
+@kernel of_any(a::Float64, p) = begin
+    lp = -sum(abs2, a .- data_of(p)) / 2 + 3a
+end
+@testset "an array of the method in a list, a dictionary or a value without a type" begin
+    g = ad_value_and_gradient_kernel(of_any, AutoEnzyme(); active = :a, want = :lp)
+    push = ad_value_and_pushforward_kernel(of_any, AutoEnzyme(); active = :a, want = :lp)
+    held = (y -> Any[y], y -> Dict(:y => y), y -> [Problem(y)], y -> Loose((y, 1.0)))
+    for hold in held, call in ((a, y) -> g(a, hold(y)), (a, y) -> push(a, hold(y), 1.0))
+        p = Procedure(:evaluate; inputs = [:a => Float64, :y => V], outputs = (:value, :d), types = (; value = Float64, d = Float64),
+            body = [Call((:value, :d), FunctionCallee(:call, call; outputs = 2), (:a, :y))])
+        @test interpret(p, 2.0, DATA).d ≈ 1.0
+        m = prepare_nonallocating(p)
+        for a in (2.0, 0.5)
+            @test flat(m(a, DATA)) ≈ flat(interpret(p, a, DATA))
+        end
+        @test occursin("holds an array of the method", sprint(show, m))
+    end
+    # One array of an item and one of all in a list: arrays of two types.
+    call = FunctionCallee(:call, (a, x, y) -> g(a, [x, y]); outputs = 2)
+    @kernel in_kernel(a::Float64, x::V, y::V) = begin
+        value, d = g(a, [x, y])
+    end
+    for callee in (call, KernelCallee(in_kernel; want = (:value, :d)))
+        p = Procedure(:evaluate; inputs = [:a => Float64, :x => V, :y => V], outputs = (:value, :d), types = (; value = Float64, d = Float64),
+            body = [Call((:value, :d), callee, (:a, :x, :y))])
+        same_as_julia(p, (Q[2, :], Q, Shared(DATA)), (zeros(3), zeros(3)); named = false, allocates = true)
+    end
+    # What holds none stays as it is.
+    knot = Any[1.0]
+    push!(knot, knot)
+    for x in (Any[DATA], Dict(:y => DATA), Loose((DATA, 1.0)), knot, density, prepare(density; want = :lp))
+        @test ProceduresDevice._holds_one_of_a_slot(x) === false
+        @test ReactiveKernels._ad_without_slot_arrays((x, 1.0)) === (x, 1.0)
+    end
+end
+
+@testset "a list of pairs as data" begin
+    @kernel of_pairs(q::V, pairs) = begin
+        lp = -sum(abs2(q[1] * a - b) for (a, b) in pairs) / 2 + q[2]
+    end
+    g = ad_value_and_gradient_kernel(of_pairs, AutoEnzyme(); active = :q, want = :lp)
+    @kernel paired(q::V, data::V) = begin
+        value, slope = g(q, [(a, 2a) for a in data])
+    end
+    same_as_julia(method(paired, [:q => V, :data => V], (:value, :slope)), (Q, Shared(DATA)), (zeros(3), zeros(2, 3)); named = false, allocates = true)
 end
 
 @kernel curved(q::V, data::V) = begin

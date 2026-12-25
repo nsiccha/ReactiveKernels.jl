@@ -21,8 +21,13 @@ _SlotGradient{A,I,K}(gradient::G) where {A,I,K,G} = _SlotGradient{A,I,K,G}(gradi
 function _without_slot_arrays(@nospecialize(T), code)
     held = ProceduresDevice._of_a_slot(T, code)
     held === false && return code
-    held === true && T <: AbstractArray && return T <: ProceduresDevice.ArrayList ? :(ProceduresDevice._as_julias($code)) : :(Array($code))
-    T <: Union{Tuple,NamedTuple} || return :($held ? ProceduresDevice._held_in_another($code) : $code)
+    if held === true && T <: AbstractArray && (T <: Array || !ProceduresDevice._on_heap(T))
+        own = T <: Union{Array,ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList} ?
+            GlobalRef(ProceduresDevice, :_as_julias) : Array
+        # Its entries can hold one in a value of another type.
+        return :(ProceduresDevice._without_one_of_a_slot($own($code)))
+    end
+    T <: Union{Tuple,NamedTuple} || return :(ProceduresDevice._without_one_of_a_slot($code))
     parts = Expr(:tuple, (_without_slot_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(fieldtypes(T)))...)
     T <: NamedTuple ? :(NamedTuple{$(fieldnames(T))}($parts)) : parts
 end
@@ -56,17 +61,18 @@ end
 _plain_reverse(backend) = false
 _plain_reverse(backend::DifferentiationInterface.AutoEnzyme{M,A}) where {M,A} =
     backend.mode in (nothing, EnzymeCore.Reverse, EnzymeCore.ReverseWithPrimal) && A <: Union{Nothing,EnzymeCore.Const}
+# Inside a kernel only one that calls a derivative is `OnJulias` (`_slot_form`).
 _calls_derivative(x) = ProceduresDevice._first_within(
-    y -> y isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative} ? true : nothing, x) !== nothing
+    y -> y isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative,ProceduresDevice.OnJulias} ? true : nothing, x) !== nothing
 _device_binding(g::ADDerivativeKernel) = _slot_derivative(g)
 _arena_callable(g::ADDerivativeKernel, recipe, known) = _slot_derivative(g)
-@inline _with_arena(arena, f::Union{_SlotGradient,_JuliaDerivative,_DeviceKernel}) = _BoundToArena(f, arena)
+const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
+@inline _with_arena(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel}) = _BoundToArena(f, arena)
 @inline _with_arena(arena, x::Union{Tuple,NamedTuple}) = _of_all_slots(arena, x)
 # A method of its own for each kind: Julia would take such a call inside another one for
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
-@inline (b::_BoundToArena{<:_DeviceKernel})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
-@inline (k::_DeviceKernel)(arena::ProceduresDevice.Arena, arguments::Vararg{Any,N}) where {N} = ProceduresDevice.called(arena, k, arguments...)
+@inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, g::Union{_SlotGradient,_JuliaDerivative}, arguments::Vararg{Any,N}) where {N} = g(arena, arguments...)
 
 # What stands in a slot for a value that the code of a kernel names, or `nothing` for one
@@ -75,21 +81,25 @@ _slot_form(x) = nothing
 _slot_form(g::ADDerivativeKernel) = _slot_derivative(g)
 _slot_form(x::Union{Tuple,NamedTuple}) = any(y -> _slot_form(y) !== nothing, x) ? map(_slot_constant, x) : nothing
 _slot_form(child::_KernelPreparedChild) = _slot_form(child.kernel)
+# One that asks for the type of an array gets Julia's own. The code around may write into
+# the entries of a list that another gives back.
 function _slot_form(k::PreparedKernel)
-    _asks_for_a_type(k) === nothing || return nothing
     form = _DeviceKernel(k)
-    _calls_derivative(form) ? form : nothing
+    _calls_derivative(form) ? _in_arena_or_julia(k, () -> ProceduresDevice._with_own_results(form, true)) : nothing
 end
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, op.source, op.mod, n, (), known)
-    _calls_derivative(f) ? f : nothing
+    _calls_derivative(f) || return nothing
+    record = _source_record(op.f)
+    asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(_source_params(record, n)) ∪ keys(_source_captures(record)))
+    asks === nothing ? f : ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`"))
 end
 # The values that the code of a kernel took from around it are among its constants.
 _slot_constant(x) = (form = _slot_form(x); form === nothing ? x : form)
-@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_DeviceKernel,_InArena}) = _with_arena(arena, f)
+@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
 ProceduresDevice.within(f::_InArena) = f.derivatives
@@ -103,7 +113,7 @@ ProceduresDevice.only_in_julia(g::_JuliaDerivative) = string(g.derivative, " run
 _with_moved(move, f) = f
 _with_moved(move, x::Union{Tuple,NamedTuple}) = map(y -> _with_moved(move, y), x)
 _with_moved(move, x::AbstractArray) = move(x)
-_with_moved(move, k::_DeviceKernel) = move(k)
+_with_moved(move, k::_WholeKernel) = move(k)
 _with_moved(move, f::_InArena) = _InArena(f.f, _with_moved(move, f.derivatives))
 _with_moved(move, b::_PlainBranch) = _each_part(f -> _with_moved(move, f), b)
 _with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))
