@@ -7,7 +7,8 @@ alone. Since 0.2.317 it also runs the data-only part of a statement that reads
 a parameter as well:
 
 ```@example prepared_parts
-using ReactiveKernels, SpecialFunctions
+using ReactiveKernels
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
 
 @kernel poisson(b::Vector{Float64}, X::Matrix{Float64}, y::Vector{Float64}) = begin
     eta = X * b
