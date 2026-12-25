@@ -41,3 +41,17 @@ write("requirements.txt", join(jax_requirements(source), "\n"))
 
 Installing the fork needs `git`. A package that depends on a Git commit cannot be
 published on PyPI. A container image or an environment can use it.
+
+## On a GPU
+
+An [ODE solve](jax-ode.md) and a loop with an early exit run as Triton kernels on
+a CUDA device. JAX 0.12.2 removed its own way to run them, so with that version
+and later install two more packages (about 1 GB):
+
+```text
+pip install jax-triton triton
+```
+
+`jax_requirements` does not list them, because the module also runs without them:
+an ODE solve then uses Diffrax, with a warning, and a loop is XLA's. Both are
+slower.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.49
+
+- The gradient of `hmm_logdensity` with two hidden states takes about half
+  the time. `normal_hmm_logdensity` and `exponential_hmm_logdensity` call it
+  and gain the same amount. Reverse mode no longer stores the outcome of the
+  check for lost weights at every step, and has nothing to undo for the scale
+  of a step that keeps it. Values and gradients are unchanged.
+
 ## 0.1.48
 
 - `hmm_logdensity`, and with it `normal_hmm_logdensity` and

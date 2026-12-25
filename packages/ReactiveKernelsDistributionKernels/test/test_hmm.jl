@@ -281,7 +281,8 @@ end
     @test isnan(law([0.0 -1.0; NaN -1.0], [0.7 0.3; 0.2 0.8], [0.6, 0.4]))
 
     # Once prepared, the two-state pass allocates nothing.
-    allocated(f, args...) = @allocated f(args...)
+    # Typed arguments: without them Julia 1.10 boxes the result and counts the box.
+    allocated(f::F, args::Vararg{Any,N}) where {F,N} = @allocated f(args...)
     args = (long, [0.7 0.3; 0.2 0.8], [0.6, 0.4])
     kernel = prepare_nonallocating(hmm_logdensity, args...;
         have = (:log_emissions, :transition, :initial))

@@ -237,9 +237,9 @@ struct _LoopInArena{O,R}
     op::O
     rows::R
 end
-_arena_callable(f::_PartitionLoop, recipe) = _LoopInArena(f, _arena_rows(f.rows))
+_arena_callable(f::_PartitionLoop, recipe, known) = _LoopInArena(f, _arena_rows(f.rows))
 struct _LabelInArena end
-_arena_callable(::_PartitionKnownLabel, recipe) = _LabelInArena()
+_arena_callable(::_PartitionKnownLabel, recipe, known) = _LabelInArena()
 @inline _with_arena(arena, f::Union{_LoopInArena,_LabelInArena}) = _BoundToArena(f, arena)
 @inline (f::_LoopInArena)(arena, table, label, cells, shared::Vararg{Any,N}) where {N} = @inline _partition_loop(arena, f.op, f.rows, table, label, cells, shared)
 @inline function (::_LabelInArena)(arena, label, tables::Vararg{Any,N}) where {N}

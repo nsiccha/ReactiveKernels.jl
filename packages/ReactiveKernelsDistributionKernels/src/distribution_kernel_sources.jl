@@ -2833,9 +2833,11 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
         # Chosen before dividing: an unusable sum reaches no reciprocal, whose
         # derivative divides by its square even where the quotient is unused.
         divisor = usable && rescale ? total : 1.0
-        factor = inv(divisor)
-        now_a = usable ? a * factor : 1.0
-        now_b = usable ? b * factor : 1.0
+        # Most steps keep their scale and hand their weights on as they are, so
+        # reverse mode has no product or reciprocal to undo there. A sum that
+        # keeps its scale is usable.
+        now_a = !rescale ? a : usable ? a * inv(divisor) : 1.0
+        now_b = !rescale ? b : usable ? b * inv(divisor) : 1.0
         # No step follows the last: its weights stay where they are.
         a_to_a = t == T ? 1.0 : _hmm_at(checked_transition, 1, 1, t)
         b_to_a = t == T ? 0.0 : _hmm_at(checked_transition, 2, 1, t)
@@ -2849,8 +2851,10 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
             _hmm_pair_lost(next_a, now_a, a_to_a, now_b, b_to_a) ||
             _hmm_pair_lost(next_b, now_a, a_to_b, now_b, b_to_b))
         larger = second ? checked_emissions[t, 2] : checked_emissions[t, 1]
+        # The NaN is a term of its own: a constant, so the derivative never
+        # depends on `lost` and reverse mode need not store it for every step.
         ((a = next_a, b = next_b),
-         larger + (lost ? NaN : rescale ? log(divisor) : 0.0))
+         larger + (rescale ? log(divisor) : 0.0) + (lost ? NaN : 0.0))
     end
     return sum(steps)
 end

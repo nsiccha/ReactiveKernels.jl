@@ -1,6 +1,6 @@
 # The text of one item's statements.
 
-const _TYPE_NAMES = Dict(:f32 => "f32", :i32 => "i32", :u32 => "u32", :bool => "bool")
+const _TYPE_NAMES = Dict(:f32 => "f32", :i32 => "i32", :u32 => "u32", :bool => "bool", :pair => "vec2<f32>")
 _number(x::Bool, type) = type in (:bool, nothing) ? string(x) : _number(Int(x), type)
 function _number(x::Integer, type)
     type === :f32 && return _number(Float64(x), type)
@@ -28,6 +28,8 @@ _type(p::Printer, x::Number) = _scalar(typeof(x))
 function _type(p::Printer, x::Expr)
     op, a = x.args[1], x.args[2:end]
     op in (:<, :<=, :(==), :!=, :&&, :||, :!, :is_nan, :is_inf) && return :bool
+    op === _PAIR && return :pair
+    haskey(_PAIR_FUNCTIONS, op) && return _PAIR_FUNCTIONS[op][3]
     op in (:to, :bits) && return a[1]
     op === :counter && return :i32
     op === :load && return a[1][3] ? :bool : a[1][2]
@@ -55,6 +57,10 @@ function _text(p::Printer, x::Expr, type = nothing)
     elseif op === :to
         a[1] === :bool && return string("((", text(a[2]), " & ", _number(1, _type(p, a[2])), ") != ", _number(0, _type(p, a[2])), ")")
         return a[2] isa Number ? _number(a[2], a[1]) : string(_TYPE_NAMES[a[1]], "(", text(a[2]), ")")
+    elseif op === :bits && a[2] isa AbstractFloat && a[1] in (:u32, :i32)
+        # Chrome's compiler takes the bits of `-0f` for those of `0f`.
+        bits = reinterpret(UInt32, Float32(a[2]))
+        return _number(a[1] === :u32 ? bits : reinterpret(Int32, bits), a[1])
     elseif op === :bits
         return string("bitcast<", _TYPE_NAMES[a[1]], ">(", text(a[2]), ")")
     elseif op === :select
@@ -81,8 +87,12 @@ function _text(p::Printer, x::Expr, type = nothing)
         moved = op === :shl_int ? string("(", x, " << ", n, ")") :
             signed ? string("bitcast<i32>(bitcast<u32>(", x, ") >> ", n, ")") : string("(", x, " >> ", n, ")")
         fixed ? moved : string("select(", signed ? "0i" : "0u", ", ", moved, ", ", n, " < 32u)")
+    elseif op === :taken
+        return text(a[1], type)
     else
-        return string(op, "(", join(map(y -> text(y, type), a), ", "), ")")
+        # The numbers of a pair, and what makes one, have types of their own.
+        own = op === _PAIR || haskey(_PAIR_FUNCTIONS, op)
+        return string(op, "(", join(map(y -> text(y, own ? nothing : type), a), ", "), ")")
     end
 end
 
@@ -136,16 +146,16 @@ function _statements(p::Printer, code, own, depth)
             line("}")
         else
             line(s isa Leave ? "break;" : s isa Repeat ? "continue;" : s isa Go ? string("go = ", s.to, "i;") :
-                 string("return ", _text(p, s.value, :i32), ";"))
+                 string("return ", _text(p, s.value, p.types[:return]), ";"))
         end
     end
 end
 _any(f, code) = any(s -> f(s) || s isa If && (_any(f, s.yes) || _any(f, s.no)) || s isa Loop && _any(f, s.body), code)
 
-function item_text(item::Item)
+function item_text(item::Item; head = "fn item(slot: i32) -> i32", result = :i32)
     code = structured(item)
     p = Printer(IOBuffer(), copy(item.types))
-    p.types[:go] = :i32
+    p.types[:go], p.types[:return] = :i32, result
     early = Set{Symbol}()
     places = _places!(Dict{Symbol,Set{Any}}(), code, :item, early)
     own = Set{Symbol}()
@@ -153,13 +163,13 @@ function item_text(item::Item)
         set = [q for q in all if q isa Tuple && first(q) === :set]
         length(set) == 1 && !(name in early) && all_inside(all, last(only(set))) && push!(own, name)
     end
-    println(p.io, "fn item(slot: i32) -> i32 {")
+    println(p.io, head, " {")
     _any(s -> s isa Go, code) && println(p.io, "  var go: i32 = 0i;")
     for name in sort!([n for (n, all) in places if !(n in own) && any(q -> q isa Tuple && first(q) === :set, all)]; by = string)
         println(p.io, "  var ", name, ": ", _TYPE_NAMES[p.types[name]], ";")
     end
     _statements(p, code, own, 1)
-    println(p.io, "  return 0i;\n}")
+    println(p.io, _ends(code) ? "}" : "  return 0i;\n}")
     String(take!(p.io))
 end
 all_inside(all, place) = Base.all(q -> q isa Tuple && first(q) === :set || _inside(q, place), all)
