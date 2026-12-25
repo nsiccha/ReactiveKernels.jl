@@ -25,11 +25,12 @@ are recorded in the git history only.
 ## 0.2.331
 
 - **Fixed:** a method for many items (`prepare_device`), or for one without
-  allocations (`prepare_nonallocating(procedure)`), could return a gradient of 0
-  without a failure, or stop with an `EnzymeRuntimeActivityError`, when one of its
-  kernels calls an `ad_value_and_gradient_kernel`. It happened when the density
-  combines an active number, or a new array such as `[a, b]`, with an array of the
-  method: Enzyme did not see the values that the density put in the method's storage.
+  allocations (`prepare_nonallocating(procedure)`), could return a gradient that lacks
+  terms, without a failure, when one of its kernels calls an
+  `ad_value_and_gradient_kernel`. With a newer Enzyme it stops with an
+  `EnzymeRuntimeActivityError` instead. It happened when the density combines an active
+  number, or a new array such as `[a, b]`, with an array of the method: Enzyme did not
+  see the values that the density put in the method's storage.
   The other derivative kernels had the same defect, and so had a call in a branch in
   a cell of a plate.
 - In such a method an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`
