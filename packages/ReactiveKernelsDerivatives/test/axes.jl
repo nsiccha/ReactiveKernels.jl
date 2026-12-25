@@ -289,7 +289,7 @@ end
     for (rows, columns) in ((3, 0), (0, 2), (0, 0))
         args = ([0.5, 0.0], ones(rows), ones(rows, columns))
         @test prepare(g)(args...) == (0.0, [0.0, 0.0])
-        @test enzyme(args...)[2] == [0.0, 0.0]
+        like_enzyme(([0.0, 0.0],), (enzyme(args...)[2],), ([0.0, 0.0],))
     end
     args = ([0.5, 0.7], [0.3, -1.0, 2.0], [1.0 2.0; 0.5 -1.0; 3.0 0.1])
     value, slope = prepare(g)(args...)
@@ -446,8 +446,9 @@ end
     same(ours, reference) = ours[1] ≈ reference[1] && all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(ours[2:end], reference[2:end]))
     for (kernel, args) in ((Slices.gathered, (q, X, [1, 2, 5], [4, 4, 1])), (Slices.one_of_each, (q, [X, 2X, 3X])),
             (Slices.blocks, (q, X, 0)), (Slices.columns, (q, zeros(0, 4), 2)), (Slices.of_moving, (q, X[:, 1:1], 1)))
-        g = gradient_kernel(kernel; active = :q, want = :lp)
-        @test same(prepare(g)(args...), theirs(kernel, args...))
+        g, density = gradient_kernel(kernel; active = :q, want = :lp), prepare(extract(kernel; want = :lp))
+        @test prepare(g)(args...)[1] ≈ density(args...)
+        like_enzyme(prepare(g)(args...)[2:2], theirs(kernel, args...)[2:2], (difference((a...) -> density(a...), args, 1),); known = 1e-7)
         @test same(prepare_nonallocating(g, args...)(args...), prepare(g)(args...))
         # Both are linear in `q[1]`.
         kernel in (Slices.gathered, Slices.one_of_each) && @test prepare(g)(args...)[2] ≈ [prepare(g)(args...)[1] / q[1], 0]
@@ -456,12 +457,14 @@ end
     value, slope = prepare(gradient_kernel(Slices.in_32_bits; active = :q))(args...)
     @test value isa Float32 && slope isa Vector{Float32}
     @test isapprox(slope, theirs(Slices.in_32_bits, args...)[2]; rtol = 1e-5)
+    A = X .* q[1] .+ q[2]
+    @test isapprox(slope, [2 * q[1] * sum(abs2, X[:, 1]) + 2 * dot(A[:, 2], X[:, 2]) + sum(X[1:2, :]), 2 * sum(A[:, 2]) + 2 * size(X, 2)]; rtol = 1e-5)
     for name in (:columns, :blocks, :of_moving, :lists_of_moving, :column_in_a_pass, :column_in_an_arm, :view_beside)
         kernel, args = Slices.KERNELS[name], (q, X, 2)
         density = prepare(extract(kernel; want = :lp))
         ours = prepare(gradient_kernel(kernel; active = (:q, :X), want = :lp))(args...)
         @test same(ours, theirs(kernel, args...; active = (:q, :X)))
-        @test close_to(ours[3], difference((a...) -> density(a...), args, 2); tolerance = 1e-7)
+        @test all(k -> close_to(ours[k+1], difference((a...) -> density(a...), args, k); tolerance = 1e-7), 1:2)
     end
 end
 @testset "parts of a matrix: the gradient in the matrix, and no zeros for the whole of it" begin
@@ -542,7 +545,10 @@ isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKer
     kernel = getglobal(Unreachable, name)
     value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(args...)
     theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(args...)
-    @test value == first(theirs) == -Inf && all(isfinite, slope) && slope ≈ last(theirs)
+    softmax(x) = exp.(x) ./ sum(exp.(x))
+    true_one = name === :nowhere ? zeros(3) : softmax(args[2][:, 1] .+ args[1]) .+ softmax(args[2][:, 2] .+ args[1])
+    @test value == -Inf
+    like_enzyme((slope,), (last(theirs),), (true_one,))
 end
 @testset "a state that nothing leads to, in JavaScript and WebGPU" begin
     q, p, none = [0.3, 0.7, -0.2], [0.6, 0.4, 0.0], zeros(3)
@@ -773,11 +779,17 @@ end
         @test ours(Extremes.last_smallest, :x, x) == enzyme(Extremes.last_smallest, :x, x) == [i == last(at) ? 2 : 0 for i in 1:n]
     end
     for x in ([-0.0, 0.0, -1.0], [0.0, -0.0, -1.0], [0.0, -0.0, 1.0], [-0.0, 0.0, 1.0])
-        @test ours(Extremes.first_largest, :x, x) == enzyme(Extremes.first_largest, :x, x)
-        @test ours(Extremes.last_smallest, :x, x) == enzyme(Extremes.last_smallest, :x, x)
+        @test ours(Extremes.first_largest, :x, x) == enzyme(Extremes.first_largest, :x, x) == [isequal(e, maximum(x)) ? 2 : 0 for e in x]
+        @test ours(Extremes.last_smallest, :x, x) == enzyme(Extremes.last_smallest, :x, x) == [isequal(e, minimum(x)) ? 2 : 0 for e in x]
     end
     A = [1.0 3 3 0; 2 2 1 2; 0 0.5 0.25 0.5; 3 1 0 0; 3 0 1 2]
-    @test ours(Extremes.along_both, :A, A) ≈ enzyme(Extremes.along_both, :A, A)
+    # By hand, with the first of the largest and the last of the smallest entries.
+    true_one = zeros(size(A))
+    for (lines, by_largest, by_smallest) in ((eachrow, cos, x -> -sin(x)), (eachcol, exp, x -> 2x)), (line, its) in zip(lines(A), lines(true_one))
+        its[findfirst(==(maximum(line)), line)] += by_largest(maximum(line))
+        its[findlast(==(minimum(line)), line)] += by_smallest(minimum(line))
+    end
+    @test ours(Extremes.along_both, :A, A) ≈ enzyme(Extremes.along_both, :A, A) ≈ true_one
     @test all(isnan, ours(Extremes.first_largest, :x, [1.0, NaN, 2.0]))
     # Without rows there is nothing to find in any of them.
     @test prepare(gradient_kernel(Extremes.of_each_row; active = :A))(zeros(0, 3)) == (0.0, zeros(0, 3))
