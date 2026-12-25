@@ -25,9 +25,9 @@ are recorded in the git history only.
 ## 0.2.336
 
 - **New:** `jax_source` translates a local function that has a name of its own,
-  `g(a, p) = a * p` or `function g(a, p) … end`, in a `@traceable` function or a
-  kernel. It stopped with "`a` is not defined in module"; only `g = (a, p) -> a * p`
-  was translated.
+  `g(a, p) = a * p` or `function g(a, p) … end`, in a `@traceable` function or within a
+  value of a kernel, `y = let … end`. It stopped with "`a` is not defined in module"; only
+  `g = (a, p) -> a * p` was translated.
 - **New:** `jax_source` and `cpp_source` translate default arguments and keywords of a
   local function, as in `g(a, p = 2a; q = p + 1) = a * p + q`. As in Julia, a default is
   computed at the call, from the arguments before it. A function with defaults that is

@@ -1,8 +1,8 @@
 # Local functions in JAX
 
-A `@traceable` function or a kernel may define functions of its own. `jax_source`
-translates `g = (a, p) -> …` and, from RK 0.2.336, `g(a, p) = …` and
-`function g(a, p) … end` with default arguments and keywords:
+A `@traceable` function may define functions of its own, and so may a value of a kernel,
+`y = let … end`. `jax_source` translates `g = (a, p) -> …` and, from RK 0.2.336,
+`g(a, p) = …` and `function g(a, p) … end` with default arguments and keywords:
 
 ```@example jax-local-functions
 using ReactiveKernels
@@ -18,6 +18,9 @@ end
 
 print(jax_source(shifts; have = :x, want = :y))
 ```
+
+A function written directly in the body of a kernel is a method of that kernel instead, and
+`jax_source` takes no kernel with methods. Write it within the value that calls it.
 
 As in Julia, a default is computed at the call, from the arguments before it and the
 variables around the definition. `JAXEmissionError` names the signature of a function
