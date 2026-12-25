@@ -436,6 +436,7 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         data, live = _ls_inputs(loc)
         append!(data, _ls_data_ids(c))
         unique!(data)
+        _ls_rows_narrower(p.graph.values[i] for i in Iterators.flatten((data, live))) === true && continue
         kept = union(wanted, Set(data), Set(live), Set([shared]))
         drop = union(_ls_exclusive(p, ids[m], plate, kept, dataonly),
                      _ls_exclusive(p, ids[s], plate, kept, dataonly))

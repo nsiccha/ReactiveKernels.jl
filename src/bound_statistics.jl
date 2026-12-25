@@ -736,11 +736,33 @@ _ls_location_eltype(data, live) =
 # return (`_split_plate_invariants`). Such a loop is not factored, and the
 # statistics then replace nothing.
 function _ls_location_type(data::Vector{Value}, live::Vector{Value})
-    entry(T) = T <: Number ? T : T <: AbstractArray ? eltype(T) : Any
-    entries = Any[entry(valtype(v)) for values in (data, live) for v in values]
+    entries = Any[_ls_entry_type(valtype(v)) for values in (data, live) for v in values]
     all(isconcretetype, entries) || return AbstractVector
     AbstractVector{foldl(promote_type, entries; init = Float64)}
 end
+_ls_entry_type(@nospecialize(T)) = T <: Number ? T : T <: AbstractArray ? eltype(T) : Any
+
+# The lazy location computes its rows in Float64 or wider
+# (`_ls_location_eltype`). Where the entries of the authored location are
+# narrower, as with 32-bit data beside 32-bit parameters, the statistics would
+# round its rows elsewhere and change their type, and with it the type of
+# everything that reads them. Such a location keeps its rows.
+_ls_keeps_row_type() = true
+_ls_keeps_row_type(entries::Type...) =
+    promote_type(Float64, entries...) === promote_type(entries...)
+# From the declared types of the location's data and live values: `nothing`
+# where they do not decide it, and the region then reads the types at entry
+# (`_ls_region_program`).
+function _ls_rows_narrower(values)
+    entries = Any[_ls_entry_type(valtype(v)) for v in values]
+    all(isconcretetype, entries) || return nothing
+    !_ls_keeps_row_type(entries...)
+end
+@inline _ls_keeps_rows(parts...) = _ls_keeps_row_type(map(_ls_part_type, parts)...)
+_ls_part_type(x::Number) = typeof(x)
+_ls_part_type(x::AbstractArray) = eltype(x)
+_ls_part_type(::Type{T}) where {T} = T
+_ls_part_type(x) = Any
 
 # --- binding -----------------------------------------------------------------
 
@@ -1663,6 +1685,7 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
     x = _ls_location(p, location, dataonly, false)
     x === nothing && return nothing
     data, live = _ls_inputs(x)
+    _ls_rows_narrower(g.values[i] for i in Iterators.flatten((data, live))) === true && return nothing
     S = _ls_structure(x, data, live)
     slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
     products = Tuple(unique!(Int[slot(t[2]) for t in x.terms if _ls_has_live_product(t[1].tree)]))
@@ -1977,6 +2000,28 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
                 T = get(proof, id, Any)
                 push!(checks, T !== Union{} && T <: AbstractVector)
             end
+        end
+        # The rows keep their type (`_ls_rows_narrower`). Where the declared
+        # types leave that open, the parts are read as they arrive; a part
+        # computed inside the region counts by its proven type.
+        nlive = r.op isa _LSLocationCall ? typeof(r.op).parameters[3] : length(r.inputs) - offset
+        parts = r.inputs[offset - nd + 1:offset + nlive]
+        narrower = _ls_rows_narrower(parts)
+        narrower === true && push!(checks, false)
+        if narrower === nothing
+            terms = Any[]
+            for v in parts
+                id = canon_id(g, v.id)
+                if any(a -> canon_id(g, a.id) == id, fast.have)
+                    push!(terms, names[id])
+                else
+                    proof === nothing && (proof = _plate_contract_value_types(fast))
+                    T = _ls_entry_type(get(proof, id, valtype(v)))
+                    push!(terms, isconcretetype(T) ? QuoteNode(T) : nothing)
+                end
+            end
+            push!(checks, any(isnothing, terms) ? false :
+                Expr(:call, GlobalRef(@__MODULE__, :_ls_keeps_rows), terms...))
         end
         r.op isa _LSLocationCall{_LS_DIRECT_PRODUCT} || continue
         push!(checks, _ls_product_guard(fast, r, names))
