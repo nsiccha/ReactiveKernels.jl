@@ -84,7 +84,7 @@ value does. One that it computes as it is written, such as
 In a loop, a term `-z^2 / 2` with `z = x / sigma` below 2.7e-162 (4.6e-23 in 32 bits) has the
 slope 0 in `sigma`, as it has the value 0. Between that and 2.1e-154 (1.5e-19) the slope
 loses the digits that the term has lost. For each pass and a factor of 1 that is at
-most 3.1e-154 (2.3e-19). A parameter that `sigma` is computed from loses that times the
+most 3.2e-154 (2.3e-19). A parameter that `sigma` is computed from loses that times the
 slope of `sigma` in it. A number of 32 bits that a loop hands from pass to pass, or reads
 from an array, has its slope in 32 bits too, also beside data of 64.
 

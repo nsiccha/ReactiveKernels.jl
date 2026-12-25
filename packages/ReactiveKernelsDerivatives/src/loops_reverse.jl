@@ -531,7 +531,8 @@ function squares_in(b::Builder, x, z)
     s = x isa Symbol ? get(b.definitions, x, nothing) : nothing
     is_square(s, z) && return 1
     s isa Statement && !s.dotted || return nothing
-    power(a) = a isa Real && ispow2(abs(a))
+    # Not `true` or `π`, which `ispow2` does not take, nor `UInt64(2)`, whose `-` wraps around.
+    power(a) = a isa Union{Base.BitSigned,Base.IEEEFloat} && ispow2(abs(a))
     s.f === (-) && length(s.args) == 1 && return times_of(squares_in(b, s.args[1], z), -1)
     s.f === (/) && power(s.args[2]) && return times_of(squares_in(b, s.args[1], z), s.args[2])
     s.f === (*) && length(s.args) == 2 || return nothing

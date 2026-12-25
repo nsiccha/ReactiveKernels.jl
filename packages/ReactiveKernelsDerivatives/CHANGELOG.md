@@ -165,7 +165,7 @@
   nothing else, that slope is made from the value's own sum. A term with `z` below
   2.7e-162 (4.6e-23 in 32 bits) has the slope 0 in `sigma`, as it has the value 0; between
   that and 2.1e-154 (1.5e-19) the slope loses the digits the term has lost. For each
-  pass and a factor of 1 that is at most 3.1e-154 (2.3e-19). A parameter that `sigma` is
+  pass and a factor of 1 that is at most 3.2e-154 (2.3e-19). A parameter that `sigma` is
   computed from loses that times the slope of `sigma` in it.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes

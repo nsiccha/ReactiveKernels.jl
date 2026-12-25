@@ -141,6 +141,34 @@ end
     zs = begin; out = zeros(length(y)); for t in 1:length(y); z = y[t] / sigma; out[t] = z^2 / 2 + z; end; out; end
     lp::Float64 = -sum(zs)
 end
+@kernel half_squares_true(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(true * (y[t] / sigma)^2) / 2; end; s; end
+end
+@kernel half_squares_unsigned(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s -= (y[t] / sigma)^2 / UInt64(2); end; s; end
+end
+@kernel half_squares_pi(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -(π * (y[t] / sigma)^2) / 2; end; s; end
+end
+@kernel halves_times(q::V, y::V) = begin
+    sigma = q[1]
+    lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += -0.5 * (y[t] / sigma)^2; end; s; end
+end
+@kernel half_squares_in_columns(q::V, Y::M) = begin
+    lp::Float64 = begin
+        total = 0.0
+        for g in 1:size(Y, 2)
+            sigma = exp(q[g])
+            s = 0.0
+            for t in 1:size(Y, 1); s += -(Y[t, g] / sigma)^2 / 2; end
+            total += s * q[1]
+        end
+        total
+    end
+end
 @kernel weighted_ratio(q::V, y::V, w::V) = begin
     sigma = q[1]
     lp::Float64 = begin; s = 0.0; for t in 1:length(y); s += w[t] * (y[t] / sigma); end; s; end
@@ -2127,6 +2155,14 @@ end
         @test only(slopes(LK.square_handed_on, [sigma], y)) ≈ squares - sum(y[1:end-1]) / sigma^2
     end
     @test only(slopes(LK.square_after_start, [1.0], fill(1e-3, 6))) ≈ 6e-6 rtol = 1e-14
+    # Factors that are a power of two, and others that `ispow2` or a minus sign does not take.
+    for (kernel, times) in ((LK.half_squares_true, 1), (LK.half_squares_unsigned, 1), (LK.halves_times, 1), (LK.half_squares_pi, π))
+        @test only(slopes(kernel, [2.0], y)) ≈ times * sum(abs2, y) / 8
+    end
+    # The value's own sum in a loop in a loop, with a scale for each outer pass.
+    Y, q = [0.5 -1.0 2.0; 0.25 0.75 -1.5], [0.3, 0.4, -0.2]
+    inner = vec(sum(abs2, Y; dims = 1)) .* exp.(-2 .* q)
+    @test slopes(LK.half_squares_in_columns, q, Y) ≈ inner .* q[1] .- [sum(inner) / 2, 0, 0]
     # A term `-z^2 / 2` that is too small for the numbers is 0 in the value, and its slope in
     # `sigma` is 0 with it: 3e-240 and 3f-36 by Enzyme.
     @test prepare(gradient_kernel(LK.half_squares; active = :q))([1e-100], fill(1e-270, 3)) == (0.0, [0.0])
