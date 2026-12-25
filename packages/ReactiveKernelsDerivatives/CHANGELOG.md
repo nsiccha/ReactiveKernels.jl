@@ -117,7 +117,9 @@
   1,000.
 - The slope of `x^k` in `x` is 0 for `k = 0`, also at `x = 0`, where it was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
-  as `push!`.
+  as `push!`. One that can fail throws where the kernel throws, but an assignment that
+  nobody reads does not: with `t = sqrt(q[1])` and `t` unused the gradient gives a
+  number where the kernel throws.
 - Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
   such as `rk_log1pexp` and the log-gamma function of the distributions: on
   numbers, with a dot over arrays, and as `sum(f, x)`.

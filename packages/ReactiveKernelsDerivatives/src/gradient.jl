@@ -55,8 +55,12 @@ them.
 The matrices of one elementwise expression must have one size, and so must the
 arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum` or `logsumexp` with
 `dims` may stand beside matrices, with one number per row or per column. Where Julia
-would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`. An
-assignment that nobody reads is not run, also not for the error it would throw.
+would repeat any other axis of length 1, the kernel throws a `DimensionMismatch`.
+
+An assignment that nobody reads is not run, also not for the error it would throw: with
+a line `t = sqrt(q[1])` and `t` read nowhere, the gradient gives a number for a negative
+`q[1]`, where the kernel throws, and Enzyme with it. A call on a line of its own, such as
+`sqrt(q[1])`, throws here too.
 
 Where the slope of a function is infinite or undefined at a single point and Enzyme
 gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its operands
