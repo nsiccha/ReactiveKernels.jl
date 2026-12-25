@@ -47,7 +47,8 @@ are recorded in the git history only.
   Vectors of arrays and other objects are copied anew at every call. A value frozen while
   it is a view, or a part of a vector of arrays, a `Dict` or another container, keeps its
   numbers, and so does what is computed from it. `freeze!(state, a, value)` can keep
-  `value` itself, so do not write into it afterwards.
+  `value` itself, so do not write into it afterwards; an array of the state is copied. An
+  object that holds a kernel, such as a model with its data, is shared, as the kernel is.
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this. In
   `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B`
   was reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
@@ -69,9 +70,18 @@ are recorded in the git history only.
   not reach the array of the same data in `Dict(zip(names, [v, w]))`, `collect(zip(names, [v, w]))`,
   `get!(d, k, v)`, `values(d)` or `g[1][1] = v`. Nor did `sort!(v)` or `reverse!(v)`, a local
   function `set!(t) = (v[1] = t)`, or `f(rows)` with `f = w -> for q in w; q .*= 2; end`. Where
-  the other name is read afterwards, this is a `JAXEmissionError` now.
-- **Fixed, wrong results** of `jax_source` in `prepare_data`: after `f = w -> begin w = copy(w);
-  w[1] = 0.0; sum(w) end`, a call `f(v)` replaced `v` by what the function made of it.
+  the other name is read afterwards, this is a `JAXEmissionError` now. So is `sort!(v)` or
+  `v[1] = 0.0` after `v`, built with `push!`, was put into a list, a record or a dictionary.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with functions such as `f = w -> begin
+  w[1] = 0.0; sum(w) end`. What a call `f(v)` stores into `v`, or appends to it, now reaches
+  every name of `v`. After `w = copy(w)` in the function, `f(v)` leaves `v` as it was.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with comprehensions that store into an
+  array around them, as `[begin c[1] += 1; c[1] * q end for q in x]`: each element had a
+  copy of `c`. One that gives a variable around it another value, `n += 1`, is now a
+  `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: `sort!(rows[1])`, `filter!(f, st.v)` and
+  the same of a view changed nothing. They are a `JAXEmissionError` now. Give the vector a
+  name, or store the sorted copy back.
 - **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
   it refused as if that were a view.
 - **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random

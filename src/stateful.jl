@@ -996,7 +996,9 @@ function freeze!(state::CompiledReactiveState, handle::ReactiveValue{I}, value) 
         "ReactiveProgram HAVE values are already authoritative; use set!",
     ))
     _invalidate_dependents!(state, I)
-    _install!(state, handle, value)
+    # An array of this state would go on changing with it.
+    _install!(state, handle, _shares_written_slot(state, handle, value) ?
+                             _own_slot_value(valtype(handle), convert(valtype(handle), value)) : value)
     state.valid[I] = true
     state.frozen[I] = true
     _note_override!(state, I)
@@ -1054,11 +1056,11 @@ _copy_value(x::_NoStorage) = x
 _copy_value(x::Array) = _entries_copied(eltype(x)) ? copy(x) : _copy_entry(x, IdDict())
 _copy_value(x::SubArray) = _copy_value(copy(x))
 _copy_value(x::Union{Tuple,NamedTuple}) = map(_copy_value, x)
-_copy_value(x) = isbitstype(typeof(x)) ? x : deepcopy(x)
+_copy_value(x) = _holds_program(typeof(x)) ? x : deepcopy(x)
 # The entries of an array, each array among them copied once: `held` has the copies.
 _copy_entry(x::_NoStorage, held) = x
 _copy_entry(x::Union{Tuple,NamedTuple}, held) = map(v -> _copy_entry(v, held), x)
-_copy_entry(x, held) = Base.deepcopy_internal(x, held)
+_copy_entry(x, held) = _holds_program(typeof(x)) ? x : Base.deepcopy_internal(x, held)
 function _copy_entry(x::Array, held)
     haskey(held, x) && return held[x]::typeof(x)
     held[x] = y = copy(x)
@@ -1068,6 +1070,16 @@ function _copy_entry(x::Array, held)
     end
     y
 end
+# Whether an object is a program with its data: a field of it, at any depth, is a kernel.
+# It is shared, as the kernel is, so a model with its data is not copied in every step.
+function _program_in_fields(@nospecialize(T), seen)
+    T !== Union{} && T <: Union{KernelSpec,PreparedKernel,Plan,Graph,_KernelObjectSkeleton} && return true
+    T isa DataType && isconcretetype(T) && !isbitstype(T) && !(T in seen) &&
+        !(T <: Union{AbstractArray,AbstractDict,AbstractSet,_NoStorage}) || return false
+    push!(seen, T)
+    any(F -> _program_in_fields(F, seen), fieldtypes(T))
+end
+@generated _holds_program(::Type{T}) where {T} = _program_in_fields(T, Base.IdSet{Any}())
 # Whether a copy of an array of `T`s shares nothing with it: numbers, names, `missing`.
 _entry_copied(@nospecialize(T)) = T isa Union ? _entry_copied(T.a) && _entry_copied(T.b) :
     isbitstype(T) || T === String || T === Symbol
@@ -1087,12 +1099,14 @@ end
 
 # `source` in the arrays that the state made for this slot, or in new ones of its own.
 @inline function _copy_into_slot(::Type{T}, destination, source) where {T}
+    _slot_arrays_apart(_slot_arrays(destination), _slot_arrays(source)) || return _own_slot_value(T, source)
     y = _refill(destination, source)
     y isa T ? y : _own_slot_value(T, source)
 end
 @inline _refill(destination, source) = _copy_value(source)
-@inline _refill(destination::T, source::T) where {T<:Union{Tuple,NamedTuple}} =
-    map(_refill, destination, source)
+@inline _refill(destination::T, source::T) where {T<:Tuple} = map(_refill, destination, source)
+@inline _refill(destination::T, source::T) where {T<:NamedTuple} =
+    NamedTuple{fieldnames(T)}(map(_refill, Tuple(destination), Tuple(source)))
 @inline _refill(destination::A, source::A) where {A<:AbstractArray} =
     _entries_copied(eltype(A)) && _takes_entries(destination) && axes(destination) == axes(source) ?
         copyto!(destination, source) : _copy_value(source)
@@ -1102,9 +1116,37 @@ _takes_entries(::Union{DenseArray,BitArray}) = true
 _takes_entries(x::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose,
                         LinearAlgebra.Diagonal,LinearAlgebra.Symmetric,LinearAlgebra.Hermitian,
                         LinearAlgebra.AbstractTriangular}) = _takes_entries(parent(x))
-@inline _note_own!(own, index, value) = nothing
-@inline _note_own!(own, index, value::Union{AbstractArray,Tuple,NamedTuple}) =
-    (own[index] === value || (own[index] = value); nothing)
+# The arrays of a value, those in tuples and named tuples as well, and whether each can be
+# filled without writing to another one of either value.
+@inline _slot_arrays(x) = ()
+@inline _slot_arrays(x::AbstractArray) = isbitstype(typeof(x)) ? () : (x,)
+@inline _slot_arrays(x::NamedTuple) = _slot_arrays(Tuple(x))
+@inline _slot_arrays(::Tuple{}) = ()
+@inline _slot_arrays(x::Tuple) = (_slot_arrays(first(x))..., _slot_arrays(Base.tail(x))...)
+@inline _slot_arrays_apart(::Tuple{}, ::Tuple{}) = true
+@inline _slot_arrays_apart(a::Tuple, b::Tuple) = length(a) == length(b) &&
+    _slot_array_apart(first(a), first(b), Base.tail(a), Base.tail(b)) &&
+    _slot_arrays_apart(Base.tail(a), Base.tail(b))
+@inline _slot_array_apart(x, y, ::Tuple{}, ::Tuple{}) = true
+@inline _slot_array_apart(x, y, a::Tuple, b::Tuple) =
+    !(_shares_storage(x, first(a)) || _shares_storage(x, first(b)) || _shares_storage(first(a), y)) &&
+    _slot_array_apart(x, y, Base.tail(a), Base.tail(b))
+# What `own` keeps of a value that the state made: its arrays, not the numbers beside them,
+# so that a slot with other numbers in the same arrays needs no new entry.
+@inline _own_mark(x) = nothing
+@inline _own_mark(x::AbstractArray) = x
+@inline _own_mark(x::Union{Tuple,NamedTuple}) = _slot_arrays(x)
+# Compared one by one: a tuple would be allocated to be compared whole.
+@inline _is_mark(kept, mark) = kept === mark
+@inline _is_mark(kept, mark::M) where {M<:Tuple} = kept isa M && _same_arrays(kept, mark)
+@inline _same_arrays(::Tuple{}, ::Tuple{}) = true
+@inline _same_arrays(a::Tuple, b::Tuple) = first(a) === first(b) && _same_arrays(Base.tail(a), Base.tail(b))
+@inline function _note_own!(own, index, value)
+    isbitstype(typeof(value)) && return nothing
+    mark = _own_mark(value)
+    _is_mark(own[index], mark) || (own[index] = mark)
+    nothing
+end
 
 @generated function _copy_slots(slots::S, valid::BitVector, own::Vector{Any}) where {S<:Tuple}
     body = Expr(:tuple)
@@ -1134,7 +1176,7 @@ end
         buffer = value_type <: AbstractArray ? :(inplace[$index]) : false
         copied = isbitstype(value_type) ? :(source[$index][]) : quote
             isassigned(destination[$index]) &&
-                ($buffer || own[$index] === destination[$index][]) ?
+                ($buffer || _is_mark(own[$index], _own_mark(destination[$index][]))) ?
                 _copy_into_slot($value_type, destination[$index][], source[$index][]) :
                 _own_slot_value($value_type, source[$index][])
         end
@@ -1153,7 +1195,8 @@ end
 """
     copy(state::CompiledReactiveState)
 
-An independent state with the same values. The two share no array.
+An independent state with the same values. The two share no array, except those in an object
+that holds a kernel, such as a model with its data.
 """
 function Base.copy(state::CompiledReactiveState)
     _check_state_version(state)
@@ -1177,6 +1220,7 @@ Give `destination` the values of `source`, another state of the same program. It
 fills the arrays that `destination` made itself, in an earlier `copy` or `copyto!`
 or as the buffer of a non-allocating recipe, also those in tuples and named tuples.
 Vectors of arrays, other objects and array types of packages are copied anew each time.
+An object that holds a kernel is shared, as in `copy`.
 An array that the caller gave to `destination` stays as it is, and `destination` goes on
 with one of its own.
 """

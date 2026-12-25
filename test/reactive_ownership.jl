@@ -8,6 +8,12 @@ struct NeverWritten <: AbstractVector{Float64}
 end
 Base.size(v::NeverWritten) = size(v.entries)
 Base.getindex(v::NeverWritten, i::Int) = v.entries[i]
+# A model: a program with its data.
+struct ProgramWithData{K}
+    program::K
+    data::Vector{Float64}
+end
+@kernel doubled_number(q::Float64) = begin twice = 2q end
 function test_reactive_ownership(make)
     head(v) = view(v, 1:2)
     chain = Graph()
@@ -42,6 +48,45 @@ function test_reactive_ownership(make)
         @test get!(state, total) == 24.0 && get!(state, top) == [1.0, 2.0]
         unfreeze!(state, top)
         @test get!(state, top) == [7.0, 8.0]
+    end
+    @testset "a view of the state itself can be frozen" begin
+        state = program([1.0, 2.0, 3.0])
+        freeze!(state, top, view(get!(state, x), 1:2))
+        mutate!(v -> v .= 0, state, x)
+        @test get!(state, top) == [1.0, 2.0] && get!(state, total) == 0.0
+    end
+    @testset "a tuple of views of one array is copied whole" begin
+        g, V = Graph(), typeof(view([0.0], 1:1))
+        whole, first_one, parts = value!(g, :whole, Vector{Float64}), value!(g, :first_one, Int), value!(g, :parts, Tuple{V,V})
+        add!(g, (whole, first_one) => parts, (v, k) -> (view(v, 1:2), view(v, k:k+1)))
+        state = make(g; have = (whole, first_one), want = (parts,))([1.0, 2.0, 3.0, 4.0], 2)
+        get!(state, parts)
+        other = copy(state)
+        set!(state, first_one, 3)
+        get!(state, parts)
+        copyto!(other, state)
+        @test get!(other, parts) == ([1.0, 2.0], [3.0, 4.0])
+    end
+    @testset "a tuple takes the arrays of another in the other order" begin
+        g = Graph()
+        pair, result = value!(g, :pair, Tuple{Vector{Float64},Vector{Float64}}), value!(g, :result, Float64)
+        add!(g, pair => result, p -> p[1][1] + 10 * p[2][1])
+        state = make(g; have = (pair,), want = (result,))(([1.0], [2.0]))
+        other = copy(state)
+        set!(state, pair, reverse(get!(other, pair)))
+        copyto!(other, state)
+        @test get!(other, pair) == ([2.0], [1.0]) && get!(other, result) == 12.0
+    end
+    @testset "a program with its data is shared, as on its own" begin
+        g, model = Graph(), ProgramWithData(prepare(doubled_number), [1.0, 2.0])
+        held, result = value!(g, :held, typeof(model)), value!(g, :result, Float64)
+        add!(g, held => result, m -> sum(m.data))
+        state = make(g; have = (held,), want = (result,))(model)
+        get!(state, result)
+        other = copy(state)
+        copyto!(other, state)
+        @test get!(other, held) === model && get!(other, result) == 3.0
+        @test only(values(checkpoint(state, (result,)))) == 3.0
     end
     @testset "what is computed from a frozen view follows it" begin
         g = Graph()
@@ -130,6 +175,23 @@ function test_reactive_ownership(make)
         end
         refilled && @test array(get!(destination, s)) === before
         @test isequal((one, two), kept)
+    end
+    @testset "copyto! from one state and then another allocates nothing: $(T)" for (T, one, two, value) in (
+            (Tuple{Float64,Int}, (1.0, 1), (2.0, 2), sum),
+            (Vector{Float64}, [1.0, 2.0], [3.0, 4.0], sum),
+            (@NamedTuple{loc::Vector{Float64}, n::Int}, (; loc = [1.0, 2.0], n = 1), (; loc = [3.0, 4.0], n = 2), r -> r.n * sum(r.loc)),
+            (Tuple{Vector{Float64},Vector{Float64}}, ([1.0], [2.0]), ([3.0], [4.0]), p -> p[1][1] - p[2][1]),
+            (@NamedTuple{pos::Vector{Float64}, mom::Vector{Float64}}, (; pos = [1.0], mom = [2.0]), (; pos = [3.0], mom = [4.0]), p -> p.pos[1] - p.mom[1]))
+        g = Graph()
+        s, t = value!(g, :s, T), value!(g, :t, Float64)
+        add!(g, s => t, v -> Float64(value(v)))
+        state_of = make(g; have = (s,), want = (t,))
+        destination, first_one, second = state_of(one), state_of(one), state_of(two)
+        get!(first_one, t); get!(second, t)
+        bytes(destination, source) = @allocated copyto!(destination, source)
+        bytes(destination, first_one); bytes(destination, second)
+        @test bytes(destination, first_one) == 0 && bytes(destination, second) == 0
+        @test get!(destination, s) == two && get!(destination, t) == value(two)
     end
     @testset "copyto! of a value that is its input's array" begin
         g = Graph()

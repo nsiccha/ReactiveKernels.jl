@@ -210,6 +210,33 @@ end
     v = Float64[]; push!(v, x[1]); f = w -> begin w = copy(w); push!(w, 9.0); sum(w) end; f(v) + sum(v) + 10length(v)
 end
 @traceable argument_counted(x) = begin n = 3.0; f = t -> begin t += 1; 2t end; f(n) + 10n + x[1] end
+# The argument is the array of the caller first, and then another one.
+@traceable argument_written_and_replaced(x) = begin v = copy(x); f = w -> begin w[1] = 7.0; w = 2 .* w; sum(w) end; f(v) + v[1] end
+@traceable argument_replaced_in_a_let(x) = begin v = copy(x); f = w -> begin w[1] = 9.0; let w = 2 .* w; sum(w); end; end; f(v) + v[1] end
+# What it stores into its argument reaches the caller's array, by every name of that.
+@traceable argument_written(x) = begin v = copy(x); b = v; f = (w, k) -> begin w[k] += 1.0; nothing end; f(v, 1); f(v, 1); b[1] + 10v[1] end
+@traceable arguments_exchanged(x) = begin v = copy(x); u = 2 .* x; f = (a, b) -> begin a[1] = b[1]; b[2] = a[2]; nothing end; f(v, u); v[1] + 10u[2] end
+@traceable list_argument_written(x) = begin v = Float64[]; push!(v, x[1]); f = w -> begin w[1] = 9.0; nothing end; f(v); v[1] end
+@traceable argument_grown(x) = begin v = copy(x); f = (w, t) -> begin push!(w, t); nothing end; for i in 1:3; f(v, x[i]); end; y = v .+ v; y[1] + sum(v) + 10length(v) end
+@traceable argument_of_an_argument(x) = begin v = copy(x); g = w -> begin w[1] = 9.0; nothing end; f = u -> begin g(u); u[1] end; f(v) + 10v[1] end
+# A comprehension stores into the arrays around it.
+@traceable written_in_a_comprehension(x) = begin c = zeros(1); b = c; t = [begin c[1] += 1.0; c[1] * q end for q in x]; sum(t) + 10b[1] end
+@traceable written_in_a_generator(x) = begin c = zeros(1); t = sum(begin c[1] += 1.0; c[1] * q end for q in x); t + 10c[1] end
+@traceable written_in_two_comprehensions(x) = begin c = zeros(1); t = [sum([begin c[1] += 1.0; c[1] * p end for p in x]) for q in 1:2]; sum(t) + c[1] end
+@traceable matrix_filled_in_a_comprehension(x) = begin m = zeros(2, 4); t = [begin m[1, k] = x[k]; 2m[1, k] end for k in 1:4]; sum(t) + 10sum(m) end
+@traceable names_in_a_comprehension(x) = begin
+    c, k = 5.0, 6.0
+    t = [begin let c = 2q; s = c + 1; for k in 1:3; s += q * k; end; s end end for q in x]
+    sum(t) + 10c + 100k
+end
+# A new array is sorted or filtered in place.
+@traceable new_arrays_in_order(x) = begin
+    a, b, c = sort!(x[x .> 0]), sort!(x[2:4]), sort!(vcat(x, [9.0])); d = filter!(q -> q > 0, x[2:4]); e = sort!(x[[3, 1]])
+    a[1] + 10b[1] + 100c[5] + 1000sum(d) + 1e4 * e[1] + sum(sort!(unique(x))) + x[1]
+end
+foreach(on_the_host, (argument_written_and_replaced, argument_replaced_in_a_let, argument_written, arguments_exchanged, list_argument_written,
+                      argument_grown, argument_of_an_argument, written_in_a_comprehension, written_in_a_generator,
+                      written_in_two_comprehensions, matrix_filled_in_a_comprehension, names_in_a_comprehension, new_arrays_in_order))
 foreach(on_the_host, (own_loop_in_a_local_function, argument_copied, argument_replaced, argument_replaced_in_a_branch,
                       argument_replaced_in_a_loop, argument_copied_and_grown, argument_counted, stored_again_by_index, grown_by_a_local_function, rows_put_by_a_local_function, grown_twice_at_once,
                       grown_by_a_helper, sorted_by_a_helper, grown_from_zip, groups_stored_again, numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
@@ -353,8 +380,25 @@ end
 @traceable name_of_another_array(x) = begin
     v = copy(x); rows = [v, 2 .* x]; set!(t) = (v[1] = t); let v = 2 .* x; set!(50.0 + v[1]); end; rows[1][1]
 end
-# The argument is the array of the caller first, and then another one.
-@traceable argument_written_and_replaced(x) = begin v = copy(x); f = w -> begin w[1] = 7.0; w = 2 .* w; sum(w) end; f(v) + v[1] end
+# A `do` block that filters, and other names of a list that is sorted or shortened.
+@traceable filtered_in_a_record(x) = begin v = copy(x); st = (; v); filter!(v) do q; q > 0; end; sum(st.v) end
+@traceable list_sorted_in_a_record(x) = begin v = Float64[]; push!(v, x[2]); push!(v, x[1]); st = (; v); sort!(v); st.v[1] end
+@traceable list_shortened_by_another_name(x) = begin v = Float64[]; push!(v, x[1]); push!(v, x[1]); st = (; v); w = v; unique!(w); sum(st.v) end
+# `rows` and `d` take a copy of a list, as an array.
+@traceable pushed_list_written(x) = begin rows = Vector{Float64}[]; w = Float64[]; push!(w, x[1]); push!(rows, w); w[1] = 50.0; rows[1][1] end
+@traceable stored_again_and_written(x) = begin d = Dict{Int,Vector{Float64}}(); d[1] = copy(x); w = d[1]; push!(w, 1.0); d[1] = w; w[1] = 50.0; d[1][1] end
+@traceable stored_at_a_length_that_grew(x) = begin
+    d = Dict{Int,Vector{Float64}}(); d[4] = copy(x); d[5] = 2 .* x; c = copy(x)
+    w = d[length(c)]; push!(w, 1.0); push!(c, 1.0); d[length(c)] = w; sum(d[4])
+end
+# What is sorted or filtered in place is no new array.
+@traceable entry_sorted(x) = begin rows = [copy(x), 2 .* x]; sort!(rows[1]); rows[1][1] end
+@traceable field_sorted(x) = begin st = (; v = copy(x)); sort!(st.v); st.v[1] end
+@traceable view_sorted(x) = begin v = copy(x); sort!(view(v, 2:3)); v[2] end
+@traceable entry_filtered(x) = begin rows = [copy(x), 2 .* x]; filter!(q -> q > 0, rows[1]); sum(rows[1]) end
+# Python cannot give a local from outside a comprehension another value there.
+@traceable counted_in_a_comprehension(x) = begin n = 0; t = [begin n += 1; n * q end for q in x]; sum(t) + n end
+@traceable rows_written_in_a_comprehension(x) = begin rows = [copy(x), 2 .* x]; t = [begin q[1] = 9.0; sum(q) end for q in rows]; sum(t) + rows[1][1] end
 @testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
         row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,
@@ -371,7 +415,10 @@ end
         read_before_stored_again, zipped_written, collected_zip_written, nested_put_written, got_or_put_written,
         values_written, sorted_in_rows, sorted_in_rows_by_a_helper, written_by_a_local_function,
         written_by_an_earlier_local_function, entries_written_in_place, entries_written_after_a_scope,
-        written_after_a_scope, name_of_another_number, name_of_another_array, argument_written_and_replaced)
+        written_after_a_scope, name_of_another_number, name_of_another_array,
+        filtered_in_a_record, list_sorted_in_a_record, list_shortened_by_another_name, pushed_list_written,
+        stored_again_and_written, stored_at_a_length_that_grew, entry_sorted, field_sorted, view_sorted, entry_filtered,
+        counted_in_a_comprehension, rows_written_in_a_comprehension)
     k = @eval @kernel $(Symbol(:refused_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

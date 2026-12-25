@@ -7001,6 +7001,9 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
             _jax_error("argument `", p, "` of anonymous function requires `", T, "`; got `",
                        S, "`", _jax_where(ctx))
     end
+    ctx.host !== nothing && _host_writes_arguments(ctx, f, args) &&
+        return _host_function_call(ctx, f, Symbol[f.params; f.capture_names], f.body, f.source_module,
+                                   _PyVal[args; f.captures]; source_captures = f.source_captures)
     host_args = ctx.host === nothing ? args :
         _PyVal[_jax_translation_only(a) ? a : _host_read(ctx, a) for a in args]
     bound_args = _PyVal[_jax_translation_only(a) ? a : _jax_bind!(ctx, p, a)

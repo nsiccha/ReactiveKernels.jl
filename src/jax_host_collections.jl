@@ -289,6 +289,7 @@ function _host_sort_by(ctx::_JaxContext, f, ex, by::_PyVal)
         return _host_collected(code, Int)
     end
     value = _host_collected("sorted(" * x.code * ", key=" * name * ")", eltype(x.T))
+    f === sort! && s === nothing && _host_temporary!(ctx, f, ex)
     f === sort! ? _host_rewrite_value!(ctx, s, x, value) : value
 end
 

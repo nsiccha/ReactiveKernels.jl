@@ -804,6 +804,9 @@ const _JAX_RESIZING = (push! = 1, append! = 1, filter! = 2, unique! = 1)
 # `source` with a store after each such call; the same object where there is none.
 function _jax_with_growth(ex, callee, symbols)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    # `filter!(v) do x ... end` is `filter!(x -> ..., v)`.
+    Meta.isexpr(ex, :do, 2) && Meta.isexpr(ex.args[1], :call) && callee(ex.args[1].args[1]) === filter! &&
+        (ex = _jax_desugar_do(ex.args[1], ex.args[2]))
     args = Any[_jax_with_growth(a, callee, symbols) for a in ex.args]
     made = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
     ex.head === :call && !_any_of(a -> Meta.isexpr(a, :...), ex.args) || return made
@@ -5126,8 +5129,11 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
                        _JaxMissed(w.site, s, path_there, through, there, start))
         end
     end
-    # `v = view(a, a[1]:3)` is another part of `a` once `a[1]` changes.
-    moved(l) = l.kind !== :captured && _any_of(a -> _any_of(n -> _jax_reads_entries(w, a, n), seen), l.args)
+    # `v = view(a, a[1]:3)` is another part of `a` once `a[1]` changes, and `d[length(a)]`
+    # another entry of `d` once `a` grows.
+    grows(n) = _jax_is_growth(w.site) && (n === s || haskey(ways, n) && ways[n][3] === :same)
+    reads_changed(a) = _any_of(n -> _jax_reads_entries(w, a, n, grows(n)), seen)
+    moved(l) = l.kind !== :captured && _any_of(reads_changed, l.args)
     unsure(m) = m.site === w.site && m.written === s &&
         any(((l, up),) -> (up ? l.whole : l.part) in several || !up && moved(l), m.steps) ?
             _JaxMissed(m.site, s, [(_jax_unsure(l), up) for (l, up) in m.steps], m.through, m.field, m.start, m.apart) : m
@@ -5138,7 +5144,7 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
         end
     end
     _jax_cut_links!(w, cut)
-    _jax_other_keys!(w, a -> _any_of(n -> _jax_reads_entries(w, a, n), seen))
+    _jax_other_keys!(w, reads_changed)
     for l in w.state.links
         # The other place of the same column in that view.
         l.kind === :view && l.part in seen && _jax_repeats(w, l.args) || continue
@@ -5157,10 +5163,11 @@ function _jax_names_store!(w, s::Symbol, path, dotted::Bool, inside = Tuple{_Jax
     end
     nothing
 end
-_jax_reads_entries(w, ex, s) = ex === s || ex isa Expr && !(ex.head in (:quote, :inert)) &&
+# Whether `ex` reads the entries of `s`; with `lengths`, or its length.
+_jax_reads_entries(w, ex, s, lengths = false) = ex === s || ex isa Expr && !(ex.head in (:quote, :inert)) &&
     any(ex.args) do a
-        !(a === s && ex.head === :call && any(g -> g === w.callee(ex.args[1]), _JAX_SHAPE_READERS)) &&
-            _jax_reads_entries(w, a, s)
+        !(!lengths && a === s && ex.head === :call && any(g -> g === w.callee(ex.args[1]), _JAX_SHAPE_READERS)) &&
+            _jax_reads_entries(w, a, s, lengths)
     end
 _jax_one_field(l::_JaxLink) = l.whole === l.container &&
     (l.kind === :field || l.kind === :entry && length(l.args) == 1 && only(l.args) isa Int)
