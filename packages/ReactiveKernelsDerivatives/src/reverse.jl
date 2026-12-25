@@ -302,7 +302,9 @@ end
 
 function hand_back!(w::Sweep, s::Statement, c)
     types = Type[atom_type(w.b, a) for a in s.args]
-    s.dotted || all(T -> is_number(T) || T <: Type, types) ? entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
+    # `Matrix(s * I, n, n)` makes an array of numbers alone.
+    s.dotted || !is_array(w.b.types[s.name]) && all(T -> is_number(T) || T <: Type, types) ?
+        entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
     nothing
 end
 

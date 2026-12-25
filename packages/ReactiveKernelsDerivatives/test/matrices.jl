@@ -243,21 +243,36 @@ end
         lp::Float64 = sum(sin, Matrix(exp(q[1]) * I, n, n) .+ B) + sum(cos, Matrix(2.5I, n, n) .* q[2]) +
             sum(Matrix{Float64}(2I, n, n) .* B) * q[3] + sum(exp, q[1] .* B .+ q[2] .* Matrix(1.0I, n, n))
     end
-    g, q, B = gradient_kernel(multiples; active = :q), [0.1, 0.2, -1.0], matrix_of(4)
-    f(q, B, n) = Base.invokelatest(prepare(extract(multiples; want = :lp)), q, B, n)
-    value, slope = prepare(g)(q, B, 4)
-    @test value ≈ f(q, B, 4)
-    @test close_to(slope, difference(f, (q, B, 4), 1); tolerance = 1e-8)
-    reusing = prepare_nonallocating(g, q, B, 4)
-    reusing(q, B, 4)
-    @test allocated(reusing, (q, B, 4)) == 0
+    # A `Bool` is a number like any other, and the matrix need not be square.
+    @kernel flags(q::Vector{Float64}, B::Matrix{Float64}, n::Int) = begin
+        on::Bool = q[1] > 0
+        lp::Float64 = sum(Matrix(on * I, n, n) .* B) * q[1] + sum(sin, Matrix{Float64}((q[2] > 1) * I, n, n) .+ q[2] .* B) +
+            sum(exp, Matrix(q[3] * I, n, 3)) + sum(Matrix(q[2] * I, 2, n))
+    end
+    for (kernel, n, sign) in ((multiples, 4, 1), (multiples, 1, 1), (flags, 4, 1), (flags, 4, -1), (flags, 1, 1), (flags, 1, -1))
+        g, q, B = gradient_kernel(kernel; active = :q), sign .* [0.1, 0.2, -1.0], matrix_of(n)
+        f(q, B, n) = Base.invokelatest(prepare(extract(kernel; want = :lp)), q, B, n)
+        value, slope = prepare(g)(q, B, n)
+        @test value ≈ f(q, B, n)
+        @test close_to(slope, difference(f, (q, B, n), 1); tolerance = 1e-8)
+        theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, B, n)
+        @test close_to(slope, theirs[2]; tolerance = 1e-11)
+        reusing = prepare_nonallocating(g, q, B, n)
+        reusing(q, B, n)
+        @test allocated(reusing, (q, B, n)) == 0
+    end
+    # Beside the diagonal there are zeros, also for an infinite number on it.
+    @kernel infinite(q::Vector{Float64}, B::Matrix{Float64}) = begin
+        lp::Float64 = sum(exp, Matrix(q[1] * I, 3, 3) .* 1.0) + sum(B) * q[2]
+    end
+    @test prepare(gradient_kernel(infinite; active = :q))([-Inf, 2.0], ones(3, 3)) == (6 + 18, [0, 9])
     # The number on the diagonal is added in place, without a second matrix.
     @kernel covariance(q::Vector{Float64}, B::Matrix{Float64}) = begin
-        K::Matrix{Float64} = exp(q[1]) .* B .+ exp(q[2]) .* Matrix(1.0I, 4, 4)
+        K::Matrix{Float64} = exp(q[1]) .* B .+ exp(q[2]) .* Matrix(1.0I, 4, 4) .+ Matrix(exp(q[3]) * I, 4, 4)
         lp::Float64 = logdet(cholesky(Symmetric(K)))
     end
     written = join((string(r.source) for r in gradient_kernel(covariance; active = :q).graph.recipes), "\n")
-    @test occursin("shifted(", written) && !occursin("unit_matrix(", written)
+    @test count("shifted(", written) == 2 && !occursin("unit", written)
 end
 
 @testset "number types" begin

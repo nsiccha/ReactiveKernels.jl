@@ -135,13 +135,15 @@ function over_axes!(w::Sweep, s, x, c)
     b.types[x] <: AbstractVector ? write!(b, row_sums, c) : b.types[x] <: RowVector ? write!(b, column_sums, c) :
         write!(b, kind === :column ? totals_of_rows : totals_of_columns, c)
 end
-# Without a dot a row stays one: `2 * y'` is `(2 * y)'`, and `y' + z'` is `(y + z)'`.
+# Without a dot a row stays one: `2 * y'` is `(2 * y)'`, and `y' + z'` is `(y + z)'`. Of
+# `y' + transpose(z)` Julia makes a matrix with one row.
 function row_call!(b::Builder, f, ref, args)
     arrays = findall(a -> is_array(atom_type(b, a)), args)
     below = copy(args)
     for k in arrays
         row = atom_type(b, args[k]) <: RowVector ? get(b.definitions, args[k], nothing) : nothing
         row isa Statement && row.f in (adjoint, transpose) || return nothing
+        row.f === b.definitions[args[first(arrays)]].f || return nothing
         below[k] = only(row.args)
     end
     write!(b, b.definitions[args[first(arrays)]].f, apply!(b, f, ref, below, false))

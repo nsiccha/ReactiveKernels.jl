@@ -219,3 +219,23 @@ end
     @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
 end
 end
+
+@testset "a number that counts for each of no rows" begin
+    @kernel no_columns(A::Matrix{Float64}, x::Vector{Float64}, w::Vector{Float64}) = begin
+        lp::Float64 = sum(A .+ x) * w[1] + sum(abs2, x)
+    end
+    A, x = zeros(3, 0), [1.0, 2.0, 3.0]
+    @test prepare(gradient_kernel(no_columns; active = :x))(A, x, [Inf])[2] == 2 .* x
+    @test prepare(gradient_kernel(no_columns; active = :x))(A, x, [2.0]) == (14, 2 .* x)
+end
+@testset "rows of two kinds" begin
+    @kernel two_kinds(x::Vector{Float64}, m::Vector{Float64}, y::Vector{Float64}) = begin
+        r = (x' + transpose(m)) * y
+        lp::Float64 = sum(sin, r) + (x' + m') * y
+    end
+    args = ([1.0, 2.0], [0.5, -1.0], [0.3, 0.7])
+    f(args...) = Base.invokelatest(prepare(extract(two_kinds; want = :lp)), args...)
+    value, slopes... = prepare(gradient_kernel(two_kinds; active = (:x, :m, :y)))(args...)
+    @test value ≈ f(args...)
+    @test all(k -> close_to(slopes[k], difference(f, args, k); tolerance = 1e-8), 1:3)
+end

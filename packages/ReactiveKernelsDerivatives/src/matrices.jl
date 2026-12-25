@@ -39,6 +39,13 @@ function copy_diagonal!(out, A)
     end
     out
 end
+function diagonal_sum(A)
+    total = zero(eltype(A))
+    for j in 1:min(size(A, 1), size(A, 2))
+        total += A[j, j]
+    end
+    total
+end
 # `A` with the check that `cholesky(A)` makes of a matrix not marked as symmetric.
 checked_symmetric(A) = LinearAlgebra.ishermitian(A) ? A : throw(LinearAlgebra.PosDefException(-1))
 
@@ -58,6 +65,8 @@ ReactiveKernels.@traceable shifted(A, s, rows, columns) =
 @inline with_size(A, rows, columns) = (size(A, 1) == rows == columns == size(A, 2) || sizes_differ(A, A); A)
 # `Matrix{T}(I, rows, columns)`.
 ReactiveKernels.@traceable unit_matrix(T, rows, columns) = add_to_diagonal!(zeros(T, rows, columns), true)
+# `Matrix{T}(s * I, rows, columns)`, which has zeros beside the diagonal for any `s`.
+ReactiveKernels.@traceable scaled_unit(T, rows, columns, s) = add_to_diagonal!(zeros(T, rows, columns), s)
 # The structured matrix `x` as a plain one.
 ReactiveKernels.@traceable dense(x) = add_all!(zeros(eltype(x), size(x, 1), size(x, 2)), x)
 function add_all!(out, c)
@@ -272,7 +281,7 @@ from_lower(A) = Symmetric(A, :L)
 # Written twice, these are computed once.
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
-    from_lower, checked_symmetric, diagonal, dense, unit_matrix, transposed_times])
+    from_lower, checked_symmetric, diagonal, dense, unit_matrix, scaled_unit, transposed_times])
 
 # --- from the author's calls to steps ----------------------------------------------------
 
@@ -294,11 +303,10 @@ function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
     E = M === Matrix ? eltype(T) : M isa DataType ? eltype(M) : Any
     isconcretetype(E) || return nothing
     if length(args) == 3 && T <: LinearAlgebra.UniformScaling
-        unit = write!(b, unit_matrix, type_name(E), args[2], args[3])
-        T === LinearAlgebra.UniformScaling{Bool} && return unit
         # `Matrix(1.0I, n, n)` is a common way to write `Matrix{Float64}(I, n, n)`.
-        shift = shift_of!(b, args[1])
-        return shift isa Number && isone(shift) ? unit : with_entries!(b, E, over_entries!(b, *, shift, unit))
+        s = constant(args[1]) === I ? true : shift_of!(b, args[1])
+        return s isa Number && isone(s) ? write!(b, unit_matrix, type_name(E), args[2], args[3]) :
+            write!(b, scaled_unit, type_name(E), args[2], args[3], s)
     end
     length(args) == 1 && is_structured(T) && !(T <: Cholesky) ? with_entries!(b, E, write!(b, dense, args[1])) : nothing
 end
@@ -364,12 +372,18 @@ function shift_of!(b::Builder, J)
     is_active(b, J) && refuse("a multiple of `I` that is not written as `s * I`")
     write!(b, getproperty, J, QuoteNode(:λ))
 end
-# `A .+ s .* Matrix(I, n, n)` needs no matrix for the second term.
+# `A .+ s .* Matrix(I, n, n)` and `A .+ Matrix(s * I, n, n)` need no matrix for the second term.
 function plus_unit_matrix!(b::Builder, args)
     length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
     for (A, term) in (args, reverse(args))
         atom_type(b, A) <: StridedMatrix || continue
         s = get(b.definitions, term, nothing)
+        if s isa Statement && s.f === scaled_unit
+            _, rows, columns, shift = s.args
+            rows === columns && atom_type(b, shift) === eltype(atom_type(b, term)) || continue
+            A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift)), A)
+            return write!(b, shifted, A, shift, rows, columns)
+        end
         s isa Statement && s.dotted && s.f === (*) && length(s.args) == 2 || continue
         for (shift, unit) in (s.args, reverse(s.args))
             u = get(b.definitions, unit, nothing)
@@ -560,6 +574,13 @@ function array_rule!(w::Sweep, ::typeof(shifted), s::Statement, c)
     give!(w, A, c)
     is_active(w.b, shift) && give!(w, shift, is_number(atom_type(w.b, c)) ?
         times!(w.b, w.b.types[shift], c, write!(w.b, size, A, 1)) : write!(w.b, tr, c))
+end
+function array_rule!(w::Sweep, ::typeof(scaled_unit), s::Statement, c)
+    b = w.b
+    _, rows, columns, shift = s.args
+    is_number(atom_type(b, c)) || return give!(w, shift, write!(b, diagonal_sum, c))
+    T, count = b.types[shift], write!(b, min, rows, columns)
+    give!(w, shift, counted!(b, T, times!(b, T, c, count), count))
 end
 array_rule!(w::Sweep, ::typeof(tr), s::Statement, c) = give_update!(w, only(s.args), add_to_diagonal!, c)
 array_rule!(w::Sweep, ::typeof(dense), s::Statement, c) = give!(w, only(s.args), c)

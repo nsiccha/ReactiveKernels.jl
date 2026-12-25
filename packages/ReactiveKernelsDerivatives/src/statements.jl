@@ -123,10 +123,11 @@ found(b::Builder, f, args::Vector{Any}, dotted::Bool) = written_already(b.calls,
 
 show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted ? "." : "", "`")
 
-"Write one call and return the name of its result."
 # Not `broadcast`: that makes a row of a row, where a dot makes a matrix with one row.
 with_dots(f, xs...) = f.(xs...)
 plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write!(b, dense, a) : a for a in args]
+
+"Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     # What a dot makes of a triangle depends on the numbers. Its entries as a plain
