@@ -142,7 +142,14 @@ const M64, M32 = Matrix{Float64}, Matrix{Float32}
         end
     end
     theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m, :y), want = :lp)(args...)
-    @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+    if name === :sum_of_triangle
+        # By hand: Enzyme 0.13.233 has another slope.
+        A, m, y = args
+        true_ones = ([(i >= j) + (i <= j) * y[1] + (i == j) * 2A[i, j] for i in 1:n, j in 1:n], zero(m), [k == 1 ? sum(UpperTriangular(A)) : 0.0 for k in 1:n])
+        like_enzyme(slopes, Tuple(theirs[2]), true_ones)
+    else
+        @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs[2])))
+    end
 end
 
 @testset "no bytes, and the buffers follow the sizes: $name" for (name, kernel) in pairs(Matrices.KERNELS)

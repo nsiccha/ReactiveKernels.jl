@@ -260,8 +260,7 @@ end
     for args in (input(5, 4), input(2, 1), input(name in (:first_and_second, :one_row) ? 2 : 0, 3), input(3, 60))
         value, slope = prepare(g)(args...)
         @test value ≈ f(args...)
-        @test close_to(slope, difference(f, args, 1); tolerance = 1e-6)
-        @test close_to(slope, theirs(args...)[2]; tolerance = 1e-11)
+        like_enzyme((slope,), (theirs(args...)[2],), (difference(f, args, 1),); known = 1e-6)
         reusing(args...); reusing(args...)
         @test allocated(reusing, args) == 0
         @test close_to(reusing(args...)[2], slope; tolerance = 1e-13)
@@ -304,7 +303,7 @@ end
 end
 const CHOSEN = r"a branch that gives a (Row|Column)Slices"
 @testset "columns and rows, refused: $name" for (name, why) in (:writes_an_entry => "a write into `row`",
-        :writes_a_row => r"a write into `row`|`row \.= q\[2\]`", :writes_the_matrix => "a write into `A`", :dotted => "and it is not known that this only reads it", :handed_on => "the type of the result of `sum` does not follow",
+        :writes_a_row => r"a write into `row`|`row \.= q\[2\]`", :writes_the_matrix => "a write into `A`", :dotted => "in `sum.`:", :handed_on => "the type of the result of `sum` does not follow",
         :chosen => CHOSEN, :chosen_by_if => CHOSEN, :chosen_for_a_loop => CHOSEN, :chosen_for_a_scan => CHOSEN, :chosen_for_a_plate => CHOSEN)
     @test_throws GradientError gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)
     @test_throws why gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)
@@ -401,7 +400,8 @@ end
         for n in (4, 1, 0)
             args = [0.7, 0.2], X[1:n, :], w
             value, slope = g(args...)
-            @test value ≈ f(args...) && close_to(slope, difference(f, args, 1); tolerance = 1e-6) && close_to(slope, theirs(args...)[2]; tolerance = 1e-11)
+            @test value ≈ f(args...)
+            like_enzyme((slope,), (theirs(args...)[2],), (difference(f, args, 1),); known = 1e-6)
         end
         for short in ([0.3, 1.0], [0.3])    # `follows_the_rows` repeats a single entry
             kernel === K.follows_the_rows && length(short) == 1 && continue
