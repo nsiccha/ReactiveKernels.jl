@@ -10,7 +10,7 @@ For per-cell sums and lengths, pass the original vectors to
 `flatppl_source`. Pack them with `flatppl_segments` for the model.
 
 ```@example flatppl_cells
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsFlatPPL
 @kernel totals(x) = begin
     y = plate(x) do xs
         sum(xs)
@@ -208,7 +208,7 @@ For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
 These zeros describe the ranks. Each selected block must hold one
 value. An application whose callable returns the first element for
 `Tuple{}` and the vector for `Tuple{Int}` can use
-`ReactiveKernels._FlatPPL.cell_block` in its callable hook.
+`ReactiveKernelsFlatPPL.cell_block` in its callable hook.
 
 Within a cell, `a .* exp.(b)` can precede a local gather. The selected
 vectors must have the same length within that cell. Their block numbers

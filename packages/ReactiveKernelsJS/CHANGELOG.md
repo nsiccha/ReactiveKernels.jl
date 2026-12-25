@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- A dotted call of a function that uses values around it translates, as in
+  `sum((v -> v * a).(x))`. With ReactiveKernels 0.2.333 that is also a `plate` in an
+  arm of a branch or in a loop.
+
 ## 0.1.1
 
 - The JavaScript generator's files are in this package now: `js_source`,

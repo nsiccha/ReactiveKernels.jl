@@ -5,13 +5,17 @@ functions for a core FlatPPL program. It accepts a kernel specification
 with optional `have` and `want` selections, or an existing `Plan`. The host
 program supplies the distributions, observations and queries.
 
+The generator is the package `ReactiveKernelsFlatPPL` in the repository's
+`packages/` (0.2.335 and later). Add it to your project and load it beside
+ReactiveKernels, as the examples do.
+
 ## Emit an indexed predictor
 
 Rows one and three share a group effect. Supply a named tuple or
 dictionary keyed by Julia input names.
 
 ```@example flatppl
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsFlatPPL
 @kernel lookup(x, group) = y = x[group]
 inputs = (x=[0.1, 0.2], group=[2, 1, 2])
 src = ReactiveKernels.flatppl_source(lookup, inputs; name=:predict)
@@ -116,7 +120,7 @@ translate, but `rk_cholesky_lower` does not, because it throws.
 A plate can [form a matrix in each cell](flatppl-cells.md#Form-a-matrix-in-each-cell).
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
-scalar method, including package translations through `_flatppl_function_call`.
+scalar method, including package translations through `ReactiveKernelsFlatPPL.translate_call`.
 For `Float64`, `float(x)` preserves the value. Square scalars with `x^2`
 and vectors with `x .^ 2`.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
