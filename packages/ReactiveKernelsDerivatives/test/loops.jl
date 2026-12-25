@@ -810,6 +810,9 @@ end
     @test f(LK.latent_walk, :z)(none, none) == (0.0, none)
     @test f(LK.smoothing, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
     @test f(LK.every_second, :q)([0.3, 0.4], none) == (0.3, [1.0, 0.0])
+    @test f(LK.rules_of_the_same, :q)([0.3, 0.4], none) == (0.0, [0.0, 0.0])
+    # The other loop of this one has three passes.
+    @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
     # An infinite factor of a sum over no passes.
     @test f(LK.observed_ar1, :q)([0.3, 0.4, -800.0], [1.0]) == (0.0, zeros(3))
     y = series(5)

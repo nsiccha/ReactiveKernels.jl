@@ -199,6 +199,94 @@ end
     end
     lp::Float64 = a * b^2
 end
+# Tuples in the cells of a plate, and beside it.
+@kernel in_a_cell(q::V, y::V) = begin
+    p = (; mu = q[1], scale = exp(q[2]))
+    cells = plate(y) do yi
+        r = (; low = yi - p.mu, high = yi + p.mu)
+        s = (p.scale * p.mu, 2.0)
+        r.low * r.high / s[1] + s[2]
+    end
+    lp::Float64 = sum(cells) + p.scale
+end
+total_with(p, x) = p.a * x + p.b
+@kernel whole_in_a_plate_of_data(q::V, y::V) = begin
+    p = (; a = 2.0, b = length(y) + 0.5)
+    known = plate(y) do yi
+        total_with(p, yi)
+    end
+    lp::Float64 = sum(known) * q[1] + sum(known .* q[2])
+end
+# A loop reads what a plate gives, and a plate what a loop gives.
+@kernel plate_and_loop(q::V, y::V) = begin
+    cells = plate(y) do yi
+        exp(q[1]) * yi
+    end
+    x = begin
+        x, level = zeros(length(y)), q[2]
+        for t in eachindex(y)
+            level = level * 0.5 + cells[t]
+            x[t] = level
+        end
+        x
+    end
+    ends = plate(x, y) do xi, yi
+        (xi - yi)^2 * q[2]
+    end
+    lp::Float64 = sum(ends)
+end
+@kernel loop_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        s = begin
+            s = 0.0
+            for t in 1:3
+                s += yi * q[1]
+            end
+            s
+        end
+        s
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel shared_loop_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        s = begin
+            s = 0.0
+            for t in 1:3
+                s += q[1]
+            end
+            s
+        end
+        s * yi
+    end
+    lp::Float64 = sum(cells)
+end
+# What the loop reads waits for a cell itself.
+@kernel waiting_loop_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        a = 2 * q[1]
+        s = begin
+            s = 0.0
+            for t in 1:3
+                s += a
+            end
+            s
+        end
+        s * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel waiting_scan_in_a_cell(q::V, y::V) = begin
+    cells = plate(y) do yi
+        a = 2 .* q
+        path = scan(a; init = 0.0) do carry, x
+            c = carry + x
+            (c, c)
+        end
+        sum(path) * yi
+    end
+    lp::Float64 = sum(cells)
+end
 @kernel no_such_part(q::V) = begin
     lp::Float64 = begin
         p = (; a = q[1])
@@ -244,6 +332,9 @@ const CASES = [
     (K.scan_of_a_tuple, (series(5), Float64[], series(1))),
     (K.results_of_a_kernel, (series(2), -series(2))),
     (K.handed_on, (series(5), Float64[])),
+    (K.in_a_cell, (series(5), Float64[], series(1))),
+    (K.whole_in_a_plate_of_data, (series(5), Float64[])),
+    (K.plate_and_loop, (series(5), Float64[], series(1))),
     (K.all_of_it, (series(3),)),
     (K.nested_from_a_loop, (series(5), Float64[], series(1))),
     (K.more_than_names, (series(5), Float64[], series(1))),
@@ -288,6 +379,10 @@ end
         @test_throws "runs over the parts of a tuple" gradient_kernel(kernel; active = :q, want = :lp)
     end
     @test_throws "one expression with several results" gradient_kernel(K.an_array_to_names; active = :q, want = :lp)
+    for kernel in (K.loop_in_a_cell, K.shared_loop_in_a_cell, K.waiting_loop_in_a_cell,
+            K.waiting_scan_in_a_cell)
+        @test_throws "a loop in the cell of a plate" gradient_kernel(kernel; active = :q, want = :lp)
+    end
     @test_throws DomainError prepare(gradient_kernel(K.or_throws; active = :q, want = :lp))(Q, -1)
     @test_throws "part `b` of a tuple without it" gradient_kernel(K.no_such_part; active = :q, want = :lp)
     @test_throws "a loop in which `p` is a" gradient_kernel(K.changes_names; active = :q, want = :lp)

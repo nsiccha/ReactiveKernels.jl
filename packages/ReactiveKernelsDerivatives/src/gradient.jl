@@ -24,24 +24,27 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
-tuples, kernels called from the kernel, `for` loops, and plates.
+and a vector or a matrix, reads such as `effect[group]`, branches, tuples and
+named tuples, kernels called from the kernel, plates whose cells compute with
+numbers, and `for` loops over a range, `eachindex`, `enumerate`, `zip` or a vector.
 
-- **Loops** run over a range, `eachindex`, `enumerate`, `zip` or a vector. They may
-  carry numbers from one pass to the next and write into arrays that their statement
-  makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
-  that of a `scan`, whose carry and output are numbers.
-- **Plates** have cells that compute with numbers. A plate that no gradient flows
-  through can be any plate. In the others a cell can decide a branch for itself if no
-  gradient flows through the branch and Julia proves that neither side throws, as for
-  arithmetic and comparisons; what it proves can differ between Julia versions.
+A loop may carry numbers from one pass to the next and write into arrays that its
+statement makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is
+data. So is that of a `scan`, whose carry and output are numbers. A loop whose
+number of passes depends on `active`, a `while` loop, `break` and a scan's
+`history` are refused.
 
-A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
-`history`, a plate inside a cell, other branches of a cell, matrix factorizations and
-functions without a known derivative raise a [`GradientError`](@ref) that names them.
-The arrays of one elementwise expression or one plate must have one size: where Julia
-would repeat an axis of length 1, the kernel throws a `DimensionMismatch`. An
-assignment that nobody reads is not run, also not for the error it would throw.
+A plate that no gradient flows through can be any plate. In the others a cell can
+decide a branch for itself if no gradient flows through the branch and Julia proves
+that neither side throws, as for arithmetic and comparisons; what it proves can
+differ between Julia versions. Loops, scans and plates inside a cell and other
+branches of a cell are refused.
+
+These, matrix factorizations and functions without a known derivative raise a
+[`GradientError`](@ref) that names them. The arrays of one elementwise expression
+or one plate must have one size: where Julia would repeat an axis of length 1, the
+kernel throws a `DimensionMismatch`. An assignment that nobody reads is not run,
+also not for the error it would throw.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
@@ -107,15 +110,14 @@ end
 # Whether `c` is an array that the kernel itself has just made. An unknown case
 # counts as not, which costs a copy.
 function made_here(b::Builder, c, steps = b.steps)
-    for r in steps
-        r isa Region && c in r.names || continue
-        a = r.results[findfirst(==(c), r.names)]
-        return any(s -> s isa Written && s.new && s.name === a, r.steps)
-    end
     s = get(b.definitions, c, nothing)
     s isa Statement && return s.dotted || s.f === transposed_times || s.f === (*)
     any(steps) do s
         s isa Written && return s.new && s.name === c
+        if s isa Region
+            a = c in s.names ? s.results[findfirst(==(c), s.names)] : nothing
+            return a isa Symbol && count(==(a), s.results) == 1 && any(s -> s isa Written && s.new && s.name === a, s.steps)
+        end
         s isa Choice || return false
         # Made inside both arms, and handed out once. What an arm hands on from
         # outside may be handed out there as well.
@@ -167,6 +169,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
     before = mark(b)
     results = try
         statement = recipe_statement(r)
+        any(a -> a isa Each, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
+            refuse("a loop in the cell of a plate")
         if statement !== nothing
             names = Dict{Symbol,Any}(zip(statement.names, inputs))
             for (name, value) in pairs(statement.captures)
@@ -174,10 +178,10 @@ function recipe!(b::Builder, p, values, r::Recipe)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
-        elseif recipe_kind(r) === :plate
-            Any[plate!(b, r, inputs)]
         elseif recipe_kind(r) === :scan && flows
             Any[scan!(b, r, inputs)]
+        elseif recipe_kind(r) === :plate
+            Any[plate!(b, r, inputs)]
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
         elseif !ismissing(packed_names(r.op))
@@ -212,7 +216,7 @@ function take_back!(b::Builder, before)
     resize!(b.steps, before.steps)
     resize!(b.sizes, before.sizes)
     copy!(b.parent, before.parent)
-    forget!(b.calls)
+    nothing
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
@@ -235,9 +239,9 @@ function bound!(b::Builder, name, value)
 end
 
 function called_whole!(b::Builder, r::Recipe, inputs)
+    inputs = Any[whole!(b, a) for a in inputs]
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
-    inputs = Any[whole!(b, a) for a in inputs]
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
     length(r.outputs) == 1 || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
     isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")

@@ -36,8 +36,9 @@ struct Inside
     loop::Union{Loop,Nothing}
     rewritten::Set{Symbol}
 end
-inside_arm(w, s::Choice, block::Block) = w.inside === nothing ? nothing :
-    Inside(w.inside.shadows, names_made(block.steps), block.steps, w.inside.depth + 1, nothing, written_after(w.inside, s))
+"The same for the arm of the branch `s` that has these `steps`."
+inside_arm(w, s::Choice, steps) = w.inside === nothing ? nothing :
+    Inside(w.inside.shadows, names_made(steps), steps, w.inside.depth + 1, nothing, written_after(w.inside, s))
 "The arrays that are written into once `step` has run, also by a later pass of a loop around it."
 function written_after(inside::Inside, step)
     at = findfirst(s -> s === step, inside.forward)
@@ -393,7 +394,6 @@ function moved_forward!(w::Sweep, arm::Sweep, at::Int, given)
     end
     fits && all(c -> c === nothing || known(c), given) || return false
     filter!(s -> !(s in moved), w.b.steps)
-    forget!(w.b.calls)
     splice!(inside.forward, at:at-1, moved)
     union!(inside.own, names_made(moved))
     true

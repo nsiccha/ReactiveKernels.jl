@@ -130,6 +130,11 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
+    if b.forward
+        x = softplus_operand(b, f, args, dotted)
+        x === nothing || return write!(b, log1pexp, x; dotted, base)
+        is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; base)
+    end
     # A function of the author may give another value each time, like `rand`.
     known = b.forward && (!(f in ALWAYS_THE_SAME) || b.apart && dotted) ? nothing : found(b, f, args, dotted)
     moves = b.forward && !(f in FLAT) && any(a -> is_active(b, a), args)
@@ -180,7 +185,7 @@ function one_size!(b::Builder, name, ref, args, types)
             push!(b.sizes, (first_size, other))
             b.parent[other] = first_size
         end
-    elseif length(arrays) != 1 || count(!is_number, types) != 1
+    elseif length(arrays) != count(!is_number, types) || !allequal(size_name(b, a) for a in arrays)
         # The result can be larger than any one operand: it has a size of its own.
         return
     end
@@ -243,8 +248,9 @@ function spelled(b::Builder, s::Statement, args)
     # The names are quoted, so that none is taken for a variable.
     s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
         Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
-    head = spelled(b, s.ref)
-    s.dotted || return Expr(:call, head, args...)
+    s.dotted || return Expr(:call, spelled(b, s.ref), args...)
+    s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
+    head = s.f === exp ? NATIVE_EXP : spelled(b, s.ref)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
         return Expr(:call, Symbol(".", head), args...)
     Expr(:., head, Expr(:tuple, args...))
@@ -256,15 +262,35 @@ size_of(x::Expr) = 1 + sum(size_of, x.args; init = 0)
 const LONGEST = 80
 
 # What costs less to compute again than to keep in an array of its own.
-const CHEAP = (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan)
+is_cheap(f) = f in (abs, -, +, *, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, isinf, isfinite, ifelse)
+
+# Of these the compiler makes a loop that runs several entries at a time. Any other
+# function is called entry by entry.
+is_arithmetic(f) = is_cheap(f) || f in (/, abs2, max, min, muladd, inv, sqrt, float, exp)
+calls_out(s::Statement) = s.dotted && !is_arithmetic(s.f) && !(s.f === (^) && s.args[2] isa Integer)
+reads_an_array(f) = f === exp
+# Whether it makes floating-point numbers of the whole numbers in an array.
+whole(T::Type) = T <: AbstractArray{<:Integer} && !(eltype(T) <: Bool)
+converts(b::Builder, s::Statement) = s.dotted && eltype(b.types[s.name]) <: AbstractFloat &&
+    any(a -> whole(atom_type(b, a)), s.args)
 
 """
     written(builder, block) -> (assignments, results)
 
 The block as Julia assignments. A step that is read once goes where it is read,
-so that elementwise steps become one loop, as an author would write them. So does
-a comparison of entries each time it is read: an array of `Bool` packs its bits,
-and that takes longer than comparing again.
+so that elementwise steps become one loop, as an author would write them. Cheap
+arithmetic goes there each time it is read, if only elementwise steps read it: that
+takes less time than an array of its own. So does a comparison of entries for every
+reader, as an array of `Bool` packs its bits.
+
+The operand of `exp` goes to an array first if it takes several steps. The loop that
+Julia fills an array with picks each entry's index anew, and with both in it, it runs
+one entry at a time: `exp.(q[1] .+ q[2] .* x)` took 1.8 times as long as the two loops.
+
+A loop that calls a function converts no whole numbers: these go to an array first.
+On x86 the conversion keeps half of the register it writes to, which the call before
+it has used. So each entry would wait for the last one, and `loggamma.(k .+ 1.0)`
+would take twice as long.
 
 `steps` are those of the block that count. A step that reads or makes one of the
 arrays `stored`, which other steps write into, stays where it is.
@@ -276,22 +302,46 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
     kept = Set{Symbol}(a for a in block.results if a isa Symbol)
     # Only a call's operand is a place to write another call.
     read_by_calls = Dict{Symbol,Int}()
+    by_entry = Dict{Symbol,Int}()
     for s in steps
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
+        s isa Statement && s.dotted && foreach(a -> count_names!(by_entry, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
         s isa Union{Store,StoreAll} && count_names!(read_by_calls, s.value)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
     stays(s) = s.name in stored || any(a -> a isa Symbol && a in stored, s.args)
-    again(s) = s.dotted && s.f in CHEAP && all(a -> !haskey(moved, a) || a in cheap, s.args)
+    again(s) = s.dotted && is_cheap(s.f) && all(a -> !haskey(moved, a) || a in cheap, s.args)
     operand(a) = a isa Symbol ? get(moved, a, a) : spelled(b, a)
     assignments = Any[]
+    waits(a) = a isa Symbol && haskey(moved, a) && is_array(b.types[a])
+    several_steps(a) = waits(a) && any(waits, b.definitions[a].args)
+    # The steps that wait for their reader, and have a call or a conversion inside.
+    calling, converting = Set{Symbol}(), Set{Symbol}()
+    function keep!(names, args)
+        for a in args
+            a isa Symbol && a in names && haskey(moved, a) || continue
+            push!(assignments, Expr(:(=), a, pop!(moved, a)))
+            foreach(set -> delete!(set, a), (calling, converting, cheap))
+        end
+    end
     for s in steps
         if s isa Statement
-            ex = spelled(b, s, Any[operand(a) for a in s.args])
-            once = uses[s.name] == 1 || again(s) && eltype(b.types[s.name]) === Bool
-            if once && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && !stays(s) && size_of(ex) <= LONGEST
+            inside(names) = any(a -> a isa Symbol && a in names, s.args)
+            if s.dotted
+                reads_an_array(s.f) && keep!(Set{Symbol}(a for a in s.args if several_steps(a)), s.args)
+                calls_out(s) && keep!(converting, s.args)
+                (converts(b, s) || inside(converting)) && keep!(calling, s.args)
+            end
+            args = Any[operand(a) for a in s.args]
+            ex = spelled(b, s, args)
+            once = uses[s.name] == 1 || again(s) &&
+                (eltype(b.types[s.name]) === Bool || uses[s.name] == get(by_entry, s.name, 0))
+            alone = s.dotted && runs_alone(s.f) || stays(s)
+            if once && !alone && uses[s.name] == get(read_by_calls, s.name, 0) && !(s.name in kept) && size_of(ex) <= LONGEST
                 again(s) && push!(cheap, s.name)
+                s.dotted && (calls_out(s) || inside(calling)) && push!(calling, s.name)
+                s.dotted && (converts(b, s) || inside(converting)) && push!(converting, s.name)
                 moved[s.name] = ex
             else
                 push!(assignments, Expr(:(=), s.name, ex))
