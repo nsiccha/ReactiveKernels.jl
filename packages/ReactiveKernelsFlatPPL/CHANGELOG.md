@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.5
+
+- **Fixed:** `flatppl_source` refuses a helper that calls itself with argument types
+  that grow at every call, with an error that names the helper. It did not return, or
+  overflowed the stack. This needs ReactiveKernels 0.2.336.
+
+## 0.1.4
+
+- The FlatPPL generator's files are in this package now: `flatppl_source` and
+  `flatppl_segments` work once it is loaded. The declared names are the same.
+  Its extension translates the functions of SpecialFunctions. This needs
+  ReactiveKernels 0.2.335.
+
 ## 0.1.3
 
 - **Added:** `call(ctx, g, args)` translates a call of a function or of a

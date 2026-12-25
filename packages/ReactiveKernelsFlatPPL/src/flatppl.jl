@@ -1032,7 +1032,7 @@ end
 
 # A helper with Julia source can be read in an arm. RK cannot protect the
 # operands inside a package's own translation, so an arm refuses that one
-# unless the package declares it with `_flatppl_valid_in_arm`.
+# unless the package declares it with `valid_in_arm`.
 function branch_helper(ctx, f, args)
     f isa Function && takes_values(f) && _flatppl_elementwise(ctx, f) === nothing &&
         (Base.issingletontype(typeof(f)) || f isa DerivativeCall) || return false
@@ -2204,18 +2204,18 @@ The entries of a tuple or of a vector of structs are the fields `v1`, `v2` and s
 on, read at literal positions. A field that is a size must be a dimension of the
 program. `fixed` can name a record, for all its real numbers and vectors. A
 package gives another form of its type with a method of
-`ReactiveKernels._flatppl_input`, and a graph for its function with
+`ReactiveKernelsFlatPPL.translate_input`, and a graph for its function with
 `register_source_provider!`.
 
 For example, with inputs `(:x, :group)` in that order, the call
 `src((group="bound.group", x="point.x"))` returns the expression
 `"kernel(point.x, bound.group)"`.
 
-A package can specialize `ReactiveKernels._flatppl_function_call(ctx, ::typeof(f), args)`
+A package can specialize `ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(f), args)`
 for a function it owns. The call `f(x)` passes the original argument, which
 can be a whole vector. A broadcast `f.(x)` over a real vector passes a scalar
 term. For a logistic function, for example, set `x = only(args)` and return
-`ReactiveKernels._FlatPPL.Term("invlogit(\$x)", Float64)` for a `Float64` term
+`ReactiveKernelsFlatPPL.Operand("invlogit(\$x)", Float64)` for a `Float64` term
 with `x.n === nothing`. ReactiveKernels checks the lengths and broadcasts the
 helper. Return `nothing` to translate the selected Julia method from its source.
 Check derivatives where the function saturates. A target that computes the
@@ -2277,9 +2277,9 @@ instead. RK must see that the parameter is never a negative number, as with
 `nonnegative` if the caller guarantees this for it.
 Supply valid arguments on the selected path. An arm can read an array and call
 an elementwise function such as `loggamma`. A call that a package translates
-with `_flatppl_function_call` is refused in an arm, unless the package also
-defines `ReactiveKernels._flatppl_valid_in_arm(ctx, ::typeof(f)) = true`, which
-ReactiveKernelsFlatPPL names `valid_in_arm`. The translation then receives 1 for every number where the arm is not selected, so
+with `translate_call` is refused in an arm, unless the package also
+defines `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`. The
+translation then receives 1 for every number where the arm is not selected, so
 its value and its derivatives must be finite there. The parameter check above
 and `logsumexp` are declared so. An empty scan is refused anywhere.
 The caller supplies data, distributions and queries.

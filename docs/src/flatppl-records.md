@@ -5,7 +5,7 @@ struct of your own (0.2.273 and later). FlatPPL reads it as a record. Fields can
 be numbers, vectors, matrices and further records.
 
 ```@example flatpplrecords
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsFlatPPL
 
 struct Table
     x::Vector{Float64}
@@ -42,14 +42,14 @@ that defines `getproperty`.
 ## Choose the form that a program reads
 
 A package can store its data in another form than a program should read. It then
-adds a method of `ReactiveKernels._flatppl_input` for its own type:
+adds a method of `ReactiveKernelsFlatPPL.translate_input` for its own type:
 
 ```@example flatpplrecords
 struct Neighbours
     lists::Dict{Int,Vector{Int}}
     weight::Float64
 end
-function ReactiveKernels._flatppl_input(g::Neighbours)
+function ReactiveKernelsFlatPPL.translate_input(g::Neighbours)
     own = sort!(collect(keys(g.lists)))
     (; own, nearest=[first(g.lists[k]) for k in own], g.weight)
 end
@@ -98,5 +98,5 @@ print(model_src)
 The graph and the function must agree, so test one against the other. In a
 package, register the provider in `__init__`. FlatPPL asks the providers before
 it reads any other source. JAX and C++ use the same providers, but prefer an
-`@traceable` source and do not call `_flatppl_input`. Return `nothing` for
+`@traceable` source and do not call `translate_input`. Return `nothing` for
 argument types that the graph does not fit.

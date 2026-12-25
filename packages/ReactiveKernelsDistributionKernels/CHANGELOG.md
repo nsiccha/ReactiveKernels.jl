@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.51
+## 0.1.52
 
 - **Fixed:** the slope of three laws was wrong at single numbers, where a law holds
   a parameter at a limit of `Float64`: the negative binomial's in `log_r` was 0 at
@@ -8,6 +8,12 @@
   Weibull's in `log_k` was 1 at `log_k = 709.782712893384`, and a location-scale
   law's in `log_scale` missed a term at `log_scale = -1419.565425786768`. The values
   there and the slopes beside these numbers were right.
+
+## 0.1.51
+
+- The FlatPPL form of a checked distribution parameter loads together with
+  `ReactiveKernelsFlatPPL`. `flatppl_law` needs no back end, as before. This
+  needs ReactiveKernels 0.2.335.
 
 ## 0.1.50
 

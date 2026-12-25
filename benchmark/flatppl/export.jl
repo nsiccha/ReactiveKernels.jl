@@ -1,6 +1,7 @@
 # Test bridge to BRM's research exporter. It owns the distribution, support
 # and coordinate rules. Only the deterministic predictor is emitted from RK.
 import ReactiveKernels as RK, ReactiveKernelsPPL as P
+import ReactiveKernelsFlatPPL
 import JSON
 using Test
 include("fixtures.jl")
