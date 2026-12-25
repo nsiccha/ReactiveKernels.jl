@@ -196,8 +196,10 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
         return true
     elseif st.head === :loopinfo
         # What `@simd` leaves in its loop for the compiler: the passes may run several at
-        # a time and add up in any order. It names no variable and reads nothing.
-        push!(out, copy(st))
+        # a time and add up in any order. It names no variable and reads nothing. The promise
+        # of `@simd ivdep`, that no pass reads or writes the memory of another, is left out:
+        # an array that is new in every pass of the source is one reused buffer here.
+        push!(out, Expr(:loopinfo, (a === Symbol("julia.ivdep") ? nothing : a for a in st.args)...))
         return true
     elseif st.head === :local
         # Its scope has the name already (`_body_inner_scope`).
