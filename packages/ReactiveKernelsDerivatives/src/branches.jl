@@ -43,7 +43,9 @@ function lower_statement!(b::Builder, s::Scope, ex)
         return choice!(b, s, condition, arms...; value = false)
     elseif head === :macrocall
         return lower_statement!(b, s, macroexpand(s.mod, ex))
-    elseif head in (:call, :ref)
+    elseif head === :let
+        return lower_let!(lower_statement!, b, s, args)
+    elseif head in (:call, :ref) || head === :. && length(args) == 2 && Meta.isexpr(args[2], :tuple)
         before = length(b.steps)
         result = lower!(b, s, ex)
         never(b, result) && return result

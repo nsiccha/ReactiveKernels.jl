@@ -39,6 +39,8 @@ include("softplus.jl")
 include("lowering.jl")
 include("reverse.jl")
 include("branches.jl")
+include("entries.jl")
+include("rules.jl")
 include("gradient.jl")
 
 end

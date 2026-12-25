@@ -22,6 +22,9 @@
   divided by 0; the gradient was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`.
+- Functions whose derivative ReactiveKernels owns (a `scalar_derivative_rule`),
+  such as `rk_log1pexp` and the log-gamma function of the distributions: on
+  numbers, with a dot over arrays, and as `sum(f, x)`.
 
 ## 0.1.1
 

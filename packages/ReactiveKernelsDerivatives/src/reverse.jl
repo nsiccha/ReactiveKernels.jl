@@ -286,6 +286,8 @@ function backwards!(w::Sweep, steps)
     for s in Iterators.reverse(steps)
         if s isa Choice
             any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
+        elseif s isa Known
+            hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)

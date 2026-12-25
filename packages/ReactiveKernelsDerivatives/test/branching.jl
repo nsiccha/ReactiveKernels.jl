@@ -93,6 +93,26 @@ end
         q[1] * 2
     end
 end
+# The inner branch reads `q[3]` in both arms, the outer one in one arm.
+@kernel third_in_an_arm(q::V, k::Int) = begin
+    lp = k > 0 ? (q[1] > 0 ? q[3] * 2 : q[3]) : q[1]
+end
+# A dot and a `let` on lines of their own.
+@kernel lines_of_their_own(q::V, k::Int) = begin
+    lp = begin
+        sqrt.(q)
+        let
+            k >= 0 || throw(DomainError(k))
+        end
+        q[1] * 2
+    end
+end
+@kernel prints_every_entry(q::V, k::Int) = begin
+    lp = begin
+        println.([1, k])
+        q[1]
+    end
+end
 fail(x) = throw(DomainError(x, "too far out"))
 @kernel fails_with_a_value(q::V, k::Int) = begin
     lp = k < 0 ? (w = q .* q; fail(sum(w))) : sum(q .* q .* q)
