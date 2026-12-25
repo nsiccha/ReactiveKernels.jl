@@ -25,7 +25,26 @@ function _display_expr(ex::Expr)
             args[2].head === :block && length(args[2].args) == 1
         args[2] = only(args[2].args)
     end
+    if ex.head === :. && length(args) == 2 && args[2] isa Expr && args[2].head === :tuple
+        written = _display_dotted_operator(args[1], args[2].args)
+        written === nothing || return written
+    end
     Expr(ex.head, args...)
+end
+
+# A statement written with `@.` is recorded with its dots written out, and
+# `@.` writes `a + b` as `(+).(a, b)`. Show an operator between two operands
+# the way it is written by hand, `a .+ b`. A sum or product of more operands
+# is nested from the left, as Julia reads `a .+ b .+ c`. One operand, a
+# splatted operand, a keyword, and an operator that has no dotted spelling
+# keep the call form.
+function _display_dotted_operator(op, operands)
+    op isa Symbol && Base.isbinaryoperator(op) && length(operands) >= 2 || return nothing
+    dotted = Symbol(:., op)
+    Base.isoperator(dotted) || return nothing
+    length(operands) == 2 || op === :+ || op === :* || return nothing
+    _any_of(a -> a isa Expr && a.head in (:parameters, :kw, :...), operands) && return nothing
+    foldl((left, right) -> Expr(:call, dotted, left, right), operands)
 end
 
 # Operations spliced into a source as objects (`$(QuoteNode(op))`, as composed
