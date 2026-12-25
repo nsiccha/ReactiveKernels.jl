@@ -2,9 +2,7 @@
 # written, its slope `exp(x) / (1 + exp(x))` is `Inf / Inf` for a large `x`, and
 # neither of the two loops over a vector is one the processor runs several entries
 # at a time. As one call it has a slope that is finite everywhere, and the core has
-# a loop for `log1pexp` over a vector. The core computes the density by this call
-# too, however it is written, unless it is prepared with `simplify = false`: then the
-# kernel's own value is `Inf` where `exp(x)` is, and the value beside the gradient is not.
+# a loop for `log1pexp` over a vector. `stable.jl` finds it, however it is written.
 
 """
 The slope of `log1pexp`: `partial` in the core's `_vector_softplus_joint_graph`, which
@@ -26,27 +24,6 @@ function softplus_number!(b::Builder, x; base)
     steps = quiet(b, false)
     q = write!(steps, exp, write!(steps, -, write!(steps, abs, x)))
     write!(b, softplus_from, x, q; base)
-end
-
-"The `x` of `log1p(exp(x))`, `log(1 + exp(x))` or `log(exp(x) + 1)`, or `nothing`."
-function softplus_operand(b::Builder, f, args::Vector{Any}, dotted::Bool)
-    e = f === log1p ? only(args) : f === log ? one_plus(b, args, dotted) : nothing
-    s = step_of(b, e, exp, dotted)
-    s === nothing && return nothing
-    x, T = only(s.args), eltype(atom_type(b, only(args)))
-    # `1.0 .+ exp.(x)` has 64 bits also where `x` has 32, and so has its logarithm.
-    T <: Union{Float32,Float64} && eltype(atom_type(b, x)) === T ? x : nothing
-end
-function one_plus(b::Builder, args::Vector{Any}, dotted::Bool)
-    s = length(args) == 1 ? step_of(b, only(args), +, dotted) : nothing
-    s !== nothing && length(s.args) == 2 || return nothing
-    x, y = s.args
-    is_one(x) ? y : is_one(y) ? x : nothing
-end
-# The call of `f` that made `x`, over entries where `dotted` says so.
-function step_of(b::Builder, x, f, dotted::Bool)
-    s = x isa Symbol ? get(b.definitions, x, nothing) : nothing
-    s isa Statement && s.f === f && s.dotted === dotted ? s : nothing
 end
 
 # Alone in its loop, a call of these runs several entries at a time in 64 bits. In 32

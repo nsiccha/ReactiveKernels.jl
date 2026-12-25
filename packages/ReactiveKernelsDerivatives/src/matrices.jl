@@ -303,6 +303,9 @@ union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTria
     many_columns, squares_solved])
 # These give arrays of their own, so what they read may be written into afterwards.
 append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, transposed_times, squares_solved])
+append!(SIZED_BY_ARRAYS, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, Symmetric, Hermitian,
+    LowerTriangular, UpperTriangular, Diagonal, from_lower, checked_symmetric, upper_factor, lower_factor, stored_factor,
+    stored_triangle, shifted, diagonal, dense, transposed_times])
 
 # --- from the author's calls to steps ----------------------------------------------------
 

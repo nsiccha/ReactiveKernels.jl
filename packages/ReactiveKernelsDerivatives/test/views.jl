@@ -110,6 +110,22 @@ end
         s
     end
 end
+@kernel over_a_block(q::M, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for t in view(q, 2:3, 1)
+            s += t^2 * q[1, 3]
+        end
+        s
+    end
+end
+@kernel scanned(q::V, y::V) = begin
+    x = scan(view(q, 3:length(q)), y; init = q[1]) do level, t, yt
+        new = q[2] * level + t * yt
+        (new, sin(new) - level)
+    end
+    lp::Float64 = sum(x .^ 2)
+end
 @kernel single(q::Vector{Float32}, y::Vector{Float32}) = begin
     lp::Float32 = begin
         s = 0.0f0
@@ -165,8 +181,9 @@ const VIEWS = [
     ((kernel, active, n -> ([0.4; -0.2; [0.3 - 0.2j for j in 1:n]], [sin(0.7j) for j in 1:n])) for (kernel, active) in (
         (VW.centered, :q), (VW.centered, :y), (VW.zipped, :q), (VW.zipped, :y), (VW.counted, :q), (VW.up_to_its_length, :q),
         (VW.up_to_its_length, :y), (VW.entries_twice, :q), (VW.part_of_a_part, :q), (VW.branch_in_cell, :q),
-        (VW.scale_in_cell, :q)))...,
-    ((kernel, :q, n -> ([0.2i - 0.3j for i in 1:max(n, 2), j in 1:3], Float64[])) for kernel in (VW.over_a_column, VW.over_a_row))...,
+        (VW.scale_in_cell, :q), (VW.scanned, :q), (VW.scanned, :y)))...,
+    ((kernel, :q, n -> ([0.2i - 0.3j for i in 1:max(n, 3), j in 1:3], Float64[])) for kernel in
+        (VW.over_a_column, VW.over_a_row, VW.over_a_block))...,
 ]
 views_moved(x, i, h) = (x = copy(x); x[i] += h; x)
 views_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
@@ -205,6 +222,21 @@ end
     # In Julia `3:1` is empty, and so is that part of a shorter array.
     @test f([0.3], Float64[]) == (0.0, [0.0])
     @test_throws BoundsError prepare(gradient_kernel(VW.up_to_its_length; active = :q, want = :lp))([0.3, 0.1, 2.0], Float64[])
+end
+
+@testset "views: parts of a matrix without entries" begin
+    of(kernel) = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+    for (kernel, q) in ((VW.over_a_column, zeros(0, 3)), (VW.over_a_row, zeros(3, 0)))
+        value, slope = of(kernel)(q, Float64[])
+        @test value === 0.0 && slope isa Matrix{Float64} && size(slope) == size(q)
+        reused = prepare_nonallocating(gradient_kernel(kernel; active = :q, want = :lp), q, Float64[])
+        @test last(reused(q, Float64[])) == slope && views_bytes(reused, (q, Float64[])) == 0
+    end
+    # Slopes only in the part that the loop reads.
+    @test last(of(VW.over_a_column)([1.0 2 3; 4 5 6], Float64[])) == [0 4 0; 0 10 0]
+    @test last(of(VW.over_a_row)([1.0 2 3; 4 5 6], Float64[])) == [0 0 0; 8 10 12]
+    @test last(of(VW.over_a_block)([1.0 0 2; 3 0 0; 4 0 0], Float64[])) == [0 0 25; 12 0 0; 16 0 0]
+    @test_throws BoundsError of(VW.over_a_row)(zeros(0, 3), Float64[])
 end
 
 @testset "views: a number of steps that depends on `q` is refused" for kernel in

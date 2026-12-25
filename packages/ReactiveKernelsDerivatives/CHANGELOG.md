@@ -49,9 +49,19 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
-- A loop, a `zip` or a plate whose cells decide a branch may run over a part of an
-  array, as in `theta = view(q, 3:length(q))`. A part chosen by a comparison of what
-  the gradient flows through, such as `q[q .> 0]`, is refused as the range of a loop.
+- The slope of a composition that ReactiveKernels computes as one function follows that
+  function. The slope of `log1p(-logistic(x))` was 2e-8 off at `x = 20`, 3% at 34 and
+  infinite from 40 on, without an error and beside an exact value. So were those of
+  `log(p) - log1p(-p)` with `p = logistic(x)`, and with `simplify = false` that of
+  `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
+  `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
+  value is finite. `logsumexp(x)` of a whole array is taken now.
+- DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
+  loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
+- A loop, a `zip`, a `scan` or a plate whose cells decide a branch may run over a part of
+  an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
+  comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
+  range of a loop.
 - `*(A)` of one matrix is `A` itself, as in Julia. A write into it afterwards was lost
   under the other name, and value and gradient were wrong.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
