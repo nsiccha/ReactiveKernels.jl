@@ -627,7 +627,7 @@ end
 # The loop took the steps of the array away, and nothing made it any more for a statement
 # that was called whole after all.
 @testset "laws of many observations: `$name` reads the array whose sum it takes" for name in (:beside_a_global, :of_a_law,
-        :whole_number, :in_a_scan, :shared_by_cells, :shared_beside_a_loop, :shared_and_called)
+        :whole_number, :in_a_scan, :after_a_softplus, :after_a_sum_of_exps, :shared_by_cells, :shared_beside_a_loop, :shared_and_called)
     for q in ([1.3, 0.8], [0.6, 2.0]), y in ([1.5, 2.5, -1.0], [4.0, 0.5, 0.25])
         compare(getglobal(Laws.SumsBeforeACall, name), q, y)
     end

@@ -328,6 +328,7 @@ const LAWS = (; special_functions = REAL, of_normal = REAL, of_normal_log_scale 
 module SumsBeforeACall
 using ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+import LogExpFunctions: log1pexp, logaddexp
 const V = Vector{Float64}
 bent(t, a) = a > 1 ? t * a : t + a
 odd(t, a) = t > 0 ? t * a : (a > 100 ? throw(DomainError(a)) : a)
@@ -368,6 +369,28 @@ end
         (next, next)
     end
     lp = sum(x)
+end
+# The first call of the statement is one that the slope of `log1pexp` has written already.
+@kernel after_a_softplus(q::V, y::V) = begin
+    t = q[1] - 2
+    a = log1pexp(t)
+    more::Bool = begin
+        d = abs(t)
+        any(e -> e > d, y)
+    end
+    b = abs(t) * q[2]
+    lp = more ? a + b : a - 2b
+end
+@kernel after_a_sum_of_exps(q::V, y::V) = begin
+    t = q[1] + 1.8
+    u = q[2]
+    a = logaddexp(t, u)
+    more::Bool = begin
+        d = t - u
+        any(e -> e > d, y)
+    end
+    b = (t - u) * u
+    lp = more ? a + b : a - 2b
 end
 # In the cell of a plate, at each place that takes steps back there.
 @kernel shared_by_cells(q::V, y::V) = begin

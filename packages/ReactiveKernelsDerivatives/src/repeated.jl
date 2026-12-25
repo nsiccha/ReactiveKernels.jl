@@ -36,12 +36,15 @@ Calls() = Calls(Dict{Vector{Any},Symbol}(), 0, nothing)
 "Whether a call that equals the step `s` may take the value of `s`."
 found_again(s) = false
 
-# Whoever takes steps back need not say so: the last step seen is then not in its place.
-function forget_what_is_gone!(calls::Calls, steps)
-    calls.seen == 0 && return
-    calls.seen <= length(steps) && steps[calls.seen] === calls.last && return
+# A name can be entered before its step is written, so whoever takes steps back says so.
+function forget!(calls::Calls)
     empty!(calls.names)
     calls.seen = 0
+    nothing
+end
+# Steps that were moved or replaced: the last step seen is then not in its place.
+function forget_what_is_gone!(calls::Calls, steps)
+    calls.seen == 0 || calls.seen <= length(steps) && steps[calls.seen] === calls.last || forget!(calls)
 end
 
 # What the author's own calls are merged for: reads and arithmetic.

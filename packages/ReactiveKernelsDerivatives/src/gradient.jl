@@ -279,7 +279,7 @@ function take_back!(b::Builder, before)
     copy!(b.steps, before.steps)
     copy!(b.sizes, before.sizes)
     copy!(b.parent, before.parent)
-    nothing
+    forget!(b.calls)
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
