@@ -25,6 +25,7 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     isconcretetype(T) || (T = result_type(r, Type[atom_type(b, a) for a in inputs]))
     kernel = isconcretetype(T) ? kernel_of_recipe(spec, r) : nothing
     kernel === nothing && return false
+    writes_into_operands(r, Type[atom_type(b, a) for a in inputs]) && refuse("`", only_name(r), "` writes into an array it is given")
     name = values[canon_id(p.graph, only(r.outputs).id)] = fresh!(b, only_name(r))
     b.types[name] = T
     # A tuple beside an array has a say in the number of cells too.

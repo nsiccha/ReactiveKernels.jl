@@ -171,6 +171,25 @@ end
     end
     lp::Float64 = sum(cells) + q[1]
 end
+# A plate that no gradient flows through is kept whole. A function in its cell may read an
+# array that all cells share, but not write into it: another statement may read the array
+# before the plate or after it.
+first_times(x, v) = x[1] * v
+put_first(x, v) = (x[1] = v; v)
+@kernel kept_and_reads(q::V, y::V) = begin
+    x = y .* 2
+    cells = plate(y) do yi
+        first_times(x, yi) + yi
+    end
+    lp = (sum(cells) + sum(x)) * q[1]
+end
+@kernel kept_and_writes(q::V, y::V) = begin
+    x = y .* 2
+    cells = plate(y) do yi
+        put_first(x, yi) + yi
+    end
+    lp = (sum(cells) + sum(x)) * q[1]
+end
 # No gradient flows through this condition, so both sides may be computed.
 @kernel within(q::V, y::V) = begin
     cells = plate(y) do yi
@@ -465,6 +484,7 @@ end
     check(Plates.shared_in_an_arm, [0.3, -0.2], y, true; name = "shared work in an arm, first side")
     check(Plates.shared_in_an_arm, [0.3, -0.2], y, false; name = "shared work in an arm, second side")
     check(Plates.first_of_another, [0.3], y, [0.4]; name = "the first entry of another array")
+    check(Plates.kept_and_reads, [0.3, -0.2], y; name = "cells without a gradient that read a shared array")
     check(Plates.within, [0.3, -0.2], y; name = "a condition without a gradient")
     check(Plates.may_throw, [0.3, -0.2], y; name = "shared work that may throw")
     check(Plates.inside_and_outside, [0.3, 0.7], y; name = "the same work inside and outside")
@@ -586,6 +606,7 @@ check_webgpu("`@plate for`, repeated indices", Plates.Single.groups, Float32.(to
         @test_throws "`cells`: a plate whose cells give a Vector{Float64}" gradient(kernel)
     end
     @test_throws "`logrising` of a Vector{Int64} in the cell of a plate" gradient(Plates.owned_rule_of_all)
+    @test_throws "`cells` writes into an array it is given" gradient(Plates.kept_and_writes)
     @test_throws GradientError gradient(Plates.always_throws)
     @test_throws "evalpoly" gradient(Plates.whole_array)
     @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
