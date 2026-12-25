@@ -31,7 +31,10 @@ arrays of one elementwise expression must have one size: where Julia would
 repeat an axis of length 1, the kernel throws a `DimensionMismatch`.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
-does not declare, such as `types = (; x = Vector{Float64})`.
+does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
+takes exactly these types: a call with others throws. An input declared for several,
+such as `AbstractVector{Float64}` or `Real`, is taken as `Vector{Float64}` or
+`Float64` unless `types` says otherwise.
 """
 function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} = nothing,
                          types::NamedTuple = NamedTuple())
@@ -50,11 +53,15 @@ function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} =
     names = Dict{Symbol,Symbol}()
     for (name, v) in zip(spec.have_names, p.have)
         T = haskey(types, name) ? types[name] : typical_type(name, valtype(v))
+        T isa Type && isconcretetype(T) && T <: valtype(v) || refuse("the input `", name, "` is a ", valtype(v),
+            ", and `types` gives ", T, " for it; give the type of the values it is called with")
         n = names[name] = fresh!(b, name)
         n === name || refuse("the input name `", name, "`")
         b.types[n] = T
         values[canon_id(p.graph, v.id)] = n
-        push!(signature, valtype(v) === Any ? n : Expr(:(::), n, valtype(v)))
+        # The reverse is right for this type only: a function can have other methods
+        # for others, and whole numbers wrap around.
+        push!(signature, Expr(:(::), n, T))
         name in wrt || continue
         carries(T) || refuse("the input `", name, "` is a ", T, ", not a floating-point number or array")
         push!(b.active, n)
