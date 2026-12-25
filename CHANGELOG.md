@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.345
+
+- **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line
+  of the cell throws, as the kernel does without `simplify`. In
+  `plate(y) do yi; t = sqrt(yi * a); yi * b end` nothing reads `t`, and in
+  `t = sqrt(yi * a); b * (yi > 0 ? t : 0.0)` only some cells read it. Julia computes the line
+  for every cell and throws a `DomainError` for a negative `yi`. The sum computed it only
+  where it was read, or not at all, and returned a number. The same holds for a line that all
+  cells share, such as `t = sqrt(a)`, and for a line that is read only behind a condition on
+  shared values (`(s == 0 && t > 1) ? 1.0 : b`). A line that cannot throw costs nothing:
+  Julia removes it.
+
 ## 0.2.344
 
 - **Fixed, wrong results:** in `jax_source`, a vector that an `if` or a loop gives another

@@ -1138,4 +1138,146 @@ end
     @test k(y, q) ≈ prepare(block_unread_product; simplify = false)(y, q) ≈ 0.375
 end
 
+# Lines that are read, but not by code that every cell runs. Julia computes
+# each line for every cell, so each kernel throws for a negative `y` (the
+# third for a negative `q[1]`). The factored loop computed the line only where
+# it was read, and returned a number.
+# Read in an arm of a cell's own condition.
+@kernel line_read_in_an_arm(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(yi * q[1])
+            q[2] * (yi > 0 ? t : 0.0)
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# Read behind a shared condition, which the factored loop assumes to be false.
+@kernel line_read_behind_and(y::Vector{Float64}, q::Vector{Float64}, s::Float64) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(yi * q[1])
+            w = (s == 0 && t > 1) ? 1.0 : q[2]
+            yi * w
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# A line that the cells share, read in the arm that the factored loop does not assume.
+@kernel shared_line_in_the_other_arm(y::Vector{Float64}, q::Vector{Float64}, s::Float64) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(q[1])
+            s > 0 ? yi * q[2] : t
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# The same lines as statements of the cell, without a block around them.
+@kernel statement_unread(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(yi * q[1])
+        yi * q[2]
+    end
+    total::Float64 = sum(rows)
+end
+@kernel statement_read_in_an_arm(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(yi * q[1])
+        q[2] * (yi > 0 ? t : 0.0)
+    end
+    total::Float64 = sum(rows)
+end
+@kernel shared_statement_unread(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(q[1])
+        yi * q[2]
+    end
+    total::Float64 = sum(rows)
+end
+# An unread line inside an arm: a cell computes it only where it takes the arm.
+@kernel arm_unread_product(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        q[2] * (yi > 0 ? (begin t = yi * q[1]; yi end) : 0.0)
+    end
+    total::Float64 = sum(rows)
+end
+@kernel arm_unread_root(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        q[2] * (yi > 0 ? yi : (begin t = sqrt(yi); 0.0 end))
+    end
+    total::Float64 = sum(rows)
+end
+
+@testset "the factored sum computes a line that only some cells read" begin
+    y, q = [0.5, -1.0, 2.0], [1.5, 0.25]
+    positive = abs.(y)
+    # The kernel as written (`simplify = false`) decides what is right.
+    both(spec, args...) = (prepare(spec)(args...), prepare(spec; simplify = false)(args...))
+    function thrown(k, args...)
+        try
+            k(args...)
+        catch err
+            return typeof(err)
+        end
+        nothing
+    end
+    throws(spec, args...) = thrown(prepare(spec), args...) === DomainError &&
+        thrown(prepare(spec; simplify = false), args...) === DomainError
+
+    @testset "$name" for (name, spec, expected) in (
+            ("a block's line read in an arm", line_read_in_an_arm, 0.25 * sum(sqrt.(1.5 .* positive))),
+            ("a statement that nothing reads", statement_unread, 0.25 * sum(positive)),
+            ("a statement read in an arm", statement_read_in_an_arm, 0.25 * sum(sqrt.(1.5 .* positive))))
+        @test throws(spec, y, q)
+        ours, written = both(spec, positive, q)
+        @test ours ≈ written ≈ expected
+        @test both(spec, Float64[], q) == (0.0, 0.0)
+        @test _factored(prepare(spec))
+    end
+
+    @testset "read behind a shared condition" begin
+        # `s == 0` is false, as the factored loop assumes: the line is not read.
+        @test throws(line_read_behind_and, y, q, 1.0)
+        ours, written = both(line_read_behind_and, positive, q, 1.0)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+        # `s == 0` holds: the plate's own loop runs and reads the line.
+        @test throws(line_read_behind_and, y, q, 0.0)
+        ours, written = both(line_read_behind_and, positive, q, 0.0)
+        @test ours ≈ written ≈ sum(yi * (sqrt(1.5yi) > 1 ? 1.0 : 0.25) for yi in positive)
+        @test both(line_read_behind_and, Float64[], q, 1.0) == (0.0, 0.0)
+        @test _factored(prepare(line_read_behind_and))
+    end
+
+    @testset "a shared line" begin
+        negative = [-1.5, 0.25]
+        for (spec, args) in ((shared_line_in_the_other_arm, (1.0,)), (shared_line_in_the_other_arm, (-1.0,)),
+                             (shared_statement_unread, ()))
+            @test throws(spec, positive, negative, args...)
+            # Without a cell nothing computes the line.
+            @test both(spec, Float64[], negative, args...) == (0.0, 0.0)
+        end
+        ours, written = both(shared_line_in_the_other_arm, y, q, 1.0)
+        @test ours ≈ written ≈ 0.25 * sum(y)
+        ours, written = both(shared_line_in_the_other_arm, y, q, -1.0)
+        @test ours ≈ written ≈ 3 * sqrt(1.5)
+        ours, written = both(shared_statement_unread, y, q)
+        @test ours ≈ written ≈ 0.25 * sum(y)
+        @test _factored(prepare(shared_line_in_the_other_arm))
+        @test _factored(prepare(shared_statement_unread))
+    end
+
+    @testset "an unread line inside an arm" begin
+        # The shared factor still leaves the sum.
+        @test _factored(prepare(arm_unread_product))
+        ours, written = both(arm_unread_product, y, q)
+        @test ours ≈ written ≈ 0.25 * 2.5
+        # The line throws only for a cell that takes its arm.
+        @test _factored(prepare(arm_unread_root))
+        @test throws(arm_unread_root, y, q)
+        ours, written = both(arm_unread_root, positive, q)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+    end
+end
+
 end

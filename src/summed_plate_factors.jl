@@ -162,6 +162,9 @@ mutable struct _SPFCtx
     parts::Vector{Pair{Any,Symbol}}  # a shared part's call => its local
     factors::Vector{Pair{Any,Symbol}}  # a factor an addition folds into the cell => its local
     held::Vector{Any}              # a cell's own condition under which it selects a shared value
+    # Each read of a name through its term: the name, the term, and `guarded` there.
+    seen::Vector{Tuple{Symbol,_SPFTerm,Int}}
+    lines::Int                     # lines kept in front of a value under a condition, to name them
 end
 
 _spf_ref(name::Symbol) = GlobalRef(Base, name)
@@ -228,7 +231,11 @@ _spf_times(s, x::_SPFTerm, orig) = _spf_isshared(x) ? _spf_shared(orig) :
 # The term of expression `e`, its names read through `env`.
 function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
     if e isa Symbol
-        haskey(env, e) && return env[e]
+        if haskey(env, e)
+            term = env[e]
+            push!(ctx.seen, (e, term, ctx.guarded))
+            return term
+        end
         e === ctx.index && return _spf_cell(e)
         e in ctx.percell && throw(_SPFAbort())
         return _spf_shared(e)
@@ -246,13 +253,14 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         # value reads it. A name it assigns stays out of `env`, so a read of
         # it after the block aborts the pass.
         inner = length(statements) == 1 ? env : copy(env)
-        for (k, s) in enumerate(statements[1:end-1])
+        lines = Pair{Symbol,_SPFTerm}[]
+        for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || throw(_SPFAbort())
             term = _spf_term(s.args[2], inner, ctx)
             inner[s.args[1]] = term
-            _spf_read_later(s.args[1], statements, k) || _spf_unread!(ctx, term)
+            push!(lines, s.args[1] => term)
         end
-        return _spf_term(statements[end], inner, ctx)
+        return _spf_with_lines(_spf_term(statements[end], inner, ctx), lines, ctx)
     elseif head === :let
         return _spf_let(e, env, ctx)
     elseif head === :&& || head === :||
@@ -381,9 +389,9 @@ end
 # What reading a term adds to the context, to be undone when the reading is
 # not taken.
 _spf_state(ctx::_SPFCtx) = (length(ctx.atoms), length(ctx.reads), length(ctx.effects),
-    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held))
+    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held), length(ctx.seen))
 function _spf_restore!(ctx::_SPFCtx, state)
-    atoms, reads, effects, guarded, parts, factors, held = state
+    atoms, reads, effects, guarded, parts, factors, held, seen = state
     resize!(ctx.atoms, atoms)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
@@ -391,6 +399,7 @@ function _spf_restore!(ctx::_SPFCtx, state)
     resize!(ctx.parts, parts)
     resize!(ctx.factors, factors)
     resize!(ctx.held, held)
+    resize!(ctx.seen, seen)
     ctx
 end
 
@@ -505,38 +514,51 @@ function _spf_let(e::Expr, env, ctx)
     list = Meta.isexpr(bindings, :block) ? Any[b for b in bindings.args if !(b isa LineNumberNode)] :
         Any[bindings]
     inner = copy(env)
-    for (k, b) in enumerate(list)
+    lines = Pair{Symbol,_SPFTerm}[]
+    for b in list
         Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || throw(_SPFAbort())
         term = _spf_term(b.args[2], inner, ctx)
         # A name in a context that is not algebra reads its value as written.
         inner[b.args[1]] = term
-        _spf_read_later(b.args[1], Any[list; Any[e.args[2]]], k) || _spf_unread!(ctx, term)
+        push!(lines, b.args[1] => term)
     end
-    _spf_term(e.args[2], inner, ctx)
+    _spf_with_lines(_spf_term(e.args[2], inner, ctx), lines, ctx)
 end
 
-# Whether anything after statement `k` reads `name` before assigning it again.
-# The left side of a later assignment writes the name and does not read it.
-function _spf_read_later(name::Symbol, statements, k::Int)
-    for s in @view statements[k+1:end]
-        assigned = Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol
-        name in _spf_names!(Set{Symbol}(), assigned ? s.args[2] : s) && return true
-        assigned && s.args[1] === name && return false
+# Whether code read `name` while it stood for `term`: code under `depth`
+# conditions, or any code.
+_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm, depth::Int) =
+    _any_of(s -> s[1] === name && s[2] === term && s[3] == depth, ctx.seen)
+_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm) =
+    _any_of(s -> s[1] === name && s[2] === term, ctx.seen)
+
+# The value of a block or `let` with the lines `lines`, each a name and its
+# term. Julia computes every line, and a line may throw: `t = sqrt(y)` in a
+# cell with a negative `y`. A name stands for its term where code reads it. So
+# a line that nothing reads was lost from the factored loop, and a line read
+# only under a condition (`y > 0 ? t : 0.0`) was computed only there: the
+# kernel returned a number where its own loop throws. A line stays where the
+# block's own code reads it, which runs whenever the block does. Every other
+# line is computed as well. Where every cell runs the block, every cell
+# computes the line, as it computes an operand that a decided `ifelse` does
+# not use (`ctx.effects`), and Julia removes it where it cannot throw. Where a
+# cell runs the block only under a condition, the line stays in front of the
+# value, and the block is read as written.
+function _spf_with_lines(value::_SPFTerm, lines::Vector{Pair{Symbol,_SPFTerm}}, ctx::_SPFCtx)
+    lost = _SPFTerm[term for (name, term) in lines
+                    if term.orig isa Expr && !_spf_seen(ctx, name, term, ctx.guarded)]
+    isempty(lost) && return value
+    if ctx.guarded == 0
+        foreach(term -> push!(ctx.effects, term.orig), lost)
+        return value
     end
-    false
-end
-# A name of a block or `let` that nothing reads. Julia still computes its
-# value, which may throw: `t = sqrt(y)` in a cell with a negative `y`. Bound
-# to its term and then left out, the line was lost from the factored loop, and
-# the kernel returned a number where its own loop throws. Every cell keeps the
-# value instead, as it keeps an operand that a decided `ifelse` does not use
-# (`ctx.effects`), and Julia removes it where it cannot throw. Code that a cell
-# evaluates only under a condition cannot be kept for every cell: such a cell
-# stays as written.
-function _spf_unread!(ctx::_SPFCtx, term::_SPFTerm)
-    ctx.guarded == 0 || throw(_SPFAbort())
-    push!(ctx.effects, term.orig)
-    nothing
+    statements = Any[]
+    for term in lost
+        ctx.lines += 1
+        push!(statements, Expr(:(=), Symbol(ctx.prefix, "_line_", ctx.lines), term.orig))
+    end
+    orig = Expr(:block, statements..., value.orig)
+    _spf_isshared(value) && all(_spf_isshared, lost) ? _spf_shared(orig) : _spf_cell(orig)
 end
 
 # A plate cell's read of an argument at its index: one local per distinct read,
@@ -786,11 +808,14 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     push!(percell, index)
     ctx = _SPFCtx(index, percell, Pair{Any,Bool}[], Pair{Any,Symbol}[],
                   Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0, Pair{Any,Symbol}[],
-                  Pair{Any,Symbol}[], Any[])
+                  Pair{Any,Symbol}[], Any[], Tuple{Symbol,_SPFTerm,Int}[], 0)
     env = Dict{Symbol,_SPFTerm}()
     kept = Pair{Symbol,Any}[]
     # Operands a decided `ifelse` does not use: every cell still computes them.
     unused = Set{Symbol}()
+    # The statements whose value the cells share: a local for the value as
+    # written, the statement's name and its term.
+    shared = Tuple{Symbol,Symbol,_SPFTerm}[]
     try
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || return nothing
@@ -805,6 +830,11 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
             empty!(ctx.effects)
             if _spf_isshared(term)
                 env[name] = term
+                if term.orig isa Expr
+                    local_name = Symbol(ctx.prefix, "_shared_", length(shared) + 1)
+                    push!(shared, (local_name, name, term))
+                    push!(kept, local_name => term.orig)
+                end
             else
                 push!(kept, name => term.orig)
                 # Structure worth taking out is read as algebra; otherwise
@@ -827,6 +857,18 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     held = unique(ctx.held)
     needed = union!(_spf_names!(Set{Symbol}(), t), unused)
     foreach(condition -> _spf_names!(needed, condition), held)
+    # Julia runs every statement of a cell, and a statement may throw. One that
+    # nothing reads stays in the cell. So does a shared one that is read only
+    # under a condition: its value is written out where it is read, so it
+    # would be computed only there. A shared one that code of every cell reads
+    # is computed there, or once for all cells as part of `a` or `c`.
+    for (name, _) in kept
+        name !== value && _symbol_haskey(env, name) && !_spf_seen(ctx, name, env[name]) &&
+            push!(needed, name)
+    end
+    for (local_name, name, term) in shared
+        _spf_seen(ctx, name, term, 0) || push!(needed, local_name)
+    end
     keep = Pair{Symbol,Any}[]
     for (name, rhs) in reverse(kept)
         name in needed || continue
