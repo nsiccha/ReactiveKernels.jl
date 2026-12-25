@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module ViewKernels
 using ReactiveKernels
@@ -202,8 +203,11 @@ views_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args..
         args = inputs(n)
         value, slope = ours(args...)
         reference, slopes = enzyme(args...)
-        @test views_near(value, reference, 1e-13) && views_near(slope, slopes, 1e-11)
-        @test views_near(slope, views_central(density, args, at), 1e-6)
+        @test views_near(value, density(args...), 1e-13)
+        @test views_near(value, reference, 1e-13)
+        true_ones = views_central(density, args, at)
+        @test views_near(slope, true_ones, 1e-6)
+        like_enzyme((slope,), (slopes,), (true_ones,); known = 1e-6)
         @test typeof(slope) == typeof(args[at])
         reused = prepare_nonallocating(g, args...)
         again, slopes = reused(args...)

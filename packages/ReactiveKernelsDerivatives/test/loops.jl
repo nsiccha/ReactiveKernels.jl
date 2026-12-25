@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 # Two functions of one maker have one name, and neither a name of its own in a module.
 module Twice
@@ -1858,8 +1859,12 @@ const NOT_REUSED = (LK.checks_in_loop, LK.beside_a_ref)
         args = inputs(n)
         value, slope = ours(args...)
         reference, slopes = enzyme(args...)
-        @test near(value, reference, 1e-13) && near(slope, slopes, 1e-11)
-        @test near(slope, central(density, args, at), 1e-6)
+        @test near(value, density(args...), 1e-13)
+        @test near(value, reference, 1e-13)
+        true_ones = central(density, args, at)
+        @test near(slope, true_ones, 1e-6)
+        # `[x;]` is an array for a number too.
+        like_enzyme(([slope;],), ([slopes;],), ([true_ones;],); known = 1e-6)
         @test typeof(slope) == typeof(args[at])
         reused = prepare_nonallocating(gradient_kernel(kernel; active, want = :lp), args...)
         # The core takes `log(exp(x))` as `x` in one of the two programs only.
@@ -1914,9 +1919,16 @@ end
     value, slope = prepare(gradient_kernel(LK.single; active = :q))(q, y)
     reference, slopes = ad_value_and_gradient_kernel(LK.single, AutoEnzyme(); active = :q, want = :lp)(q, y)
     @test (value, slope) isa Tuple{Float32,Vector{Float32}}
-    @test near(value, reference, 1.0f-5) && near(slope, slopes, 1.0f-5)
+    in_64(q) = (x = s = 0.0; for yt in y; x = tanh(q[1]) * x + q[2] * yt; s -= (yt - x)^2 / 2; end; s)
+    @test near(value, in_64(Float64.(q)), 1.0f-5)
+    @test near(value, reference, 1.0f-5)
+    true_ones = central(in_64, (Float64.(q),), 1)
+    @test near(slope, true_ones, 1.0f-5)
+    like_enzyme((slope,), (slopes,), (true_ones,); tolerance = 1.0f-5)
 end
 
+# Each slope against itself: beside the usual limit 0 passes for 3e-30.
+by_itself(slopes) = max.(1e-40, abs.(slopes))
 # `z / sigma` is added up as `z`, which can be too small or too large for the 32 bits of
 # `mu` where the slope is not.
 @testset "loops: a parameter of 32 bits and data of 64" begin
@@ -1927,14 +1939,17 @@ end
     for (q, y) in ((Float32[0, 1f-30], fill(1e-80, 3)), (Float32[0, 1f30], fill(1e80, 3)), (Float32[0.3, 0.8], [1.0, 2.0, -0.5]))
         # The density is a square in `mu`, so that a central difference has no error of its own.
         h = big(sum(abs, y))
-        slope = Float32((density(q[1] + h, q[2], y) - density(q[1] - h, q[2], y)) / 2h)
+        exact = Float32[(density(q[1] + h, q[2], y) - density(q[1] - h, q[2], y)) / 2h,
+            sum(abs2, big.(y) .- q[1]) / big(q[2])^3]
         reference = last(enzyme(q, y))
         for run in (prepare(g), prepare_nonallocating(g, q, y))
             slopes = last(run(q, y))
-            @test slopes isa Vector{Float32} && slopes[1] ≈ slope && isapprox(slopes, reference; rtol = 1.0f-5)
+            @test slopes isa Vector{Float32}
+            like_enzyme((slopes,), (reference,), (exact,); tolerance = 1.0f-5, size_of = by_itself)
         end
         slopes = of_numbers(q[1], q[2], y)[2:3]
-        @test slopes isa NTuple{2,Float32} && slopes[1] ≈ slope && isapprox(slopes[2], reference[2]; rtol = 1.0f-5)
+        @test slopes isa NTuple{2,Float32}
+        like_enzyme(([slopes...],), (reference,), (exact,); tolerance = 1.0f-5, size_of = by_itself)
     end
     @test prepare(g)(Float32[0.3, 0.8], Float64[]) == (0.0, Float32[0, 0])
     # Numbers in the source and what stands before the loop's result keep their 64 bits too.
@@ -1942,11 +1957,11 @@ end
             (LK.small_total, 3f-10, fill(1e50, 3)), (LK.two_shares, 3f-10, fill(3e50, 3), fill(2e50, 3)), (LK.small_addend, 3f-30, zeros(3), 1f-30))
         g = gradient_kernel(kernel; active = :q, want = :lp)
         reference = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(Float32[2], data...))
-        # Enzyme takes the slope of `q[1] / sigma`, a number of 32 bits, in 32 bits.
-        @test only(reference) ≈ (kernel === LK.small_addend ? 0 : slope)
+        # In `small_addend` Enzyme takes the slope of `q[1] / sigma`, a number of 32 bits, in 32 bits, and gives 0.
         for run in (prepare(g), prepare_nonallocating(g, Float32[2], data...))
             slopes = last(run(Float32[2], data...))
-            @test slopes isa Vector{Float32} && only(slopes) ≈ slope
+            @test slopes isa Vector{Float32}
+            like_enzyme((slopes,), (reference,), ([slope],); tolerance = 1.0f-5, size_of = by_itself)
         end
     end
 end

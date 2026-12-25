@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Softplus
 using ReactiveKernels
@@ -98,6 +99,7 @@ end
     generated = gradient_kernel(kernel; active = :q)
     g = prepare(generated)
     enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    density = prepare(extract(kernel; want = :lp))
     whole = name !== :one_number
     far = T === Float64 ? 745 : 100
     for q in (T[0.3, -1.2, 4.0], T[-0.0], T[far, -far, 0], T[710, -710])
@@ -108,7 +110,9 @@ end
         @test value isa T && slopes isa Vector{T}
         @test slopes ≈ expected && isfinite(value)
         theirs, their_slopes = enzyme(q, y)
-        @test value ≈ theirs && slopes ≈ their_slopes
+        @test value ≈ first(density(q, y))
+        @test value ≈ theirs
+        like_enzyme((slopes,), (their_slopes,), (expected,); tolerance = sqrt(eps(T)))
     end
     whole && @test g(T[], T[]) == (0, T[])
     @test isequal(last(g(T[NaN], T[1])), T[NaN])
@@ -219,7 +223,13 @@ end
         there = enzyme(Float64.(q), Float64.(y))
         # In 32 bits a long loop loses digits on both ways.
         rtol = T === Float64 ? 1e-10 : 1e-3
-        @test isapprox(value, first(there); rtol) && isapprox(slopes, last(there); rtol, atol = rtol / 100)
+        # The loop once more in more digits, and the difference of its values.
+        by_hand(a, b) = foldl((total, yk) -> (x = yk * b; max(total, x) + log1p(exp(-abs(total - x))) - a / 4), big.(y); init = 2a)
+        a, b, h = big(q[1]), big(q[2]), big"1e-20"
+        exact = [by_hand(a + h, b) - by_hand(a - h, b), by_hand(a, b + h) - by_hand(a, b - h)] ./ 2h
+        @test isapprox(value, by_hand(a, b); rtol) && isapprox(slopes, exact; rtol, atol = rtol / 100)
+        @test isapprox(value, first(there); rtol)
+        like_enzyme((slopes,), (last(there),), (Float64.(exact),); tolerance = rtol)
         fixed = prepare_nonallocating(loop, q, y)
         @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0 && isapprox(last(fixed(q, y)), slopes)
         # JavaScript takes numbers of 64 bits only.
