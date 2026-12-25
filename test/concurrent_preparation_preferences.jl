@@ -15,6 +15,7 @@ mktempdir() do dir
         cell_locality = "ignore"
         branch_arms = "all"
         ad_allocations = "warn"
+        unbound_names = "error"
         plate_reverse = "on"
         """)
     pushfirst!(LOAD_PATH, dir)
@@ -37,14 +38,14 @@ mktempdir() do dir
                 end
                 (result, RK._simplify(), RK._bound_statistics(), RK._type_stability(),
                  RK._type_stability_level(), RK._cell_locality_preference(), RK._branch_arms(),
-                 RK._ad_allocations(), RK._plate_reverse_enabled())
+                 RK._ad_allocations(), RK._unbound_names(), RK._plate_reverse_enabled())
             end
         end
         foreach(_ -> take!(ready), workers)
         notify(start)
         for (i, result) in enumerate(fetch.(tasks))
             @test result == ((3.0, isodd(i), isodd(i)), false, false, :error,
-                             :values, :ignore, :all, :warn, true)
+                             :values, :ignore, :all, :warn, :error, true)
         end
     finally
         popfirst!(LOAD_PATH)

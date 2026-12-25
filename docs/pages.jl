@@ -3,6 +3,7 @@ const SITE_PAGES = [
     "Guides" => [
         "Graphs and queries" => "graphs.md",
         "Merged kernels" => "merging.md",
+        "Undefined names" => "undefined-names.md",
         "Bound data" => "bound-data.md",
         "Position batching" => "position-batching.md",
         "Sequential recurrences" => "scan.md",
