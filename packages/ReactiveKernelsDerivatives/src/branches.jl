@@ -13,6 +13,7 @@ never(b::Builder, a) = a isa Symbol && b.types[a] === Union{}
 
 # Two checks as one, and a value that waits for a check.
 both!(b::Builder, x, y) = x === nothing ? y : y === nothing || never(b, x) ? x : never(b, y) ? y : write!(b, after, x, y; base = :check)
+checked!(b::Builder, p::Parts, check) = never(b, check) ? check : like(p, Any[checked!(b, a, check) for a in p.atoms])
 function checked!(b::Builder, value, check)
     check === nothing || never(b, value) ? value : never(b, check) || value === nothing ? check : begin
         name = write!(b, after, value, check; base = value isa Symbol ? value : :v)
@@ -94,6 +95,12 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
     # What the arms give, one pair of atoms for each name of the branch.
     names, pairs = Symbol[], Any[]
     function give(base, atoms)
+        if any(a -> a isa Parts, atoms)
+            # Each part of a tuple is a result of its own.
+            whole = atoms[1] isa Parts ? atoms[1] : atoms[2]
+            of(a, k) = a isa Parts ? a.atoms[k] : a
+            return like(whole, Any[give(name, map(a -> of(a, k), atoms)) for (k, name) in enumerate(part_names(base, whole))])
+        end
         types = Type[atom_type(b, a) for a in atoms]
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)

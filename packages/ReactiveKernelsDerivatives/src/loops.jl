@@ -125,16 +125,11 @@ function has_loop(x::Expr)
     any(has_loop, x.args)
 end
 
-"The statement `source` as one region of `b`, with one name for each of its `count` results."
-function region!(b::Builder, s::Scope, source, count::Int, bases)
+"The statement `source` as one region of `b`, with a name for each of its results."
+function region!(b::Builder, s::Scope, source, bases)
     region_of!(b, bases) do inner
         inner.apart = true
-        lines = Meta.isexpr(source, :block) ? filter(a -> !(a isa LineNumberNode), source.args) : Any[source]
-        count == 1 && return Any[lower!(inner, s, source)]
-        check = lower_statement!(inner, s, Expr(:block, lines[1:end-1]...))
-        never(b, check) && return Any[check for _ in 1:count]
-        Meta.isexpr(last(lines), :tuple, count) || refuse("one expression with several results")
-        Any[checked!(inner, lower!(inner, s, a), check) for a in last(lines).args]
+        lower!(inner, s, source)
     end
 end
 
@@ -147,8 +142,10 @@ end
 "What `fill` writes into a builder of its own, as one region of `b`."
 function region_of!(fill, b::Builder, bases)
     inner = nested(b)
-    results = fill(inner)
-    results = Any[sized!(inner, a, inner.sizes) for a in results]
+    value = fill(inner)
+    never(b, value) && refuse("a statement with a loop or a write that always throws")
+    results = Any[sized!(inner, a, inner.sizes) for a in leaves(value)]
+    length(bases) == length(results) || (bases = leaf_names(only(bases), value))
     names = Symbol[]
     for (base, a) in zip(bases, results)
         name = fresh!(b, base)
@@ -158,7 +155,7 @@ function region_of!(fill, b::Builder, bases)
     end
     push!(b.steps, Region(names, inner.steps, results))
     made_by!(b, last(b.steps))
-    names
+    with_leaves(value, names)
 end
 
 # Leaving a loop early makes the number of passes depend on values.
@@ -174,7 +171,7 @@ assigned_names!(names, x) = names
 function assigned_names!(names, x::Expr)
     x.head in (:->, :function, :quote, :generator, :comprehension) && return names
     if x.head === :(=) || updates(x.head) !== nothing
-        for target in (Meta.isexpr(x.args[1], :tuple) ? x.args[1].args : x.args[1:1])
+        for target in targets(x.args[1])
             name = bound_name(target)
             name === nothing || name in names || push!(names, name)
         end
@@ -232,18 +229,23 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         a isa Unreadable && refuse("`", n, "` ", a.why)
     end
     passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
-    finals = loop!(b, passes, [carried; :check], [seeds; nothing]) do inner, position, inside
+    # Each part of a carried tuple is carried on its own.
+    whole = Parts(seeds)
+    bases = reduce(vcat, map(leaf_names, carried, seeds); init = Any[])
+    finals = loop!(b, passes, [bases; :check], [leaves(whole); nothing]) do inner, position, inside
         scope = copy(s)
-        foreach((n, a) -> scope.names[n] = a, carried, inside)
+        foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
         foreach(n -> scope.names[n] = NOT_SET, own)
         bind!(inner, scope, position)
         check = lower_statement!(inner, scope, body)
         for n in carried
             scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
+            same_parts(scope.names[n], s.names[n]) || refuse("a loop in which `", n, "` is a ", atom_type(b, s.names[n]),
+                " and then a ", atom_type(b, scope.names[n]))
         end
-        Any[Any[scope.names[n] for n in carried]; check]
+        Any[leaves(Parts(Any[scope.names[n] for n in carried])); check]
     end
-    foreach((n, a) -> s.names[n] = a, carried, finals)
+    foreach((n, a) -> s.names[n] = a, carried, with_leaves(whole, finals[1:end-1]).atoms)
     last(finals)
 end
 
@@ -407,16 +409,6 @@ function each_entry!(b::Builder, each)
     end
     T <: Array || T <: AbstractRange || refuse("a loop over a ", T)
     passes, (inner, k, base) -> write!(inner, getindex, each, k; base)
-end
-"`a, b = x, y`: every value is computed before a name changes."
-function lower_several!(b::Builder, s::Scope, names, values)
-    length(names) == length(values) && all(n -> bound_name(n) !== nothing, names) || refuse("the assignment `",
-        Expr(:(=), Expr(:tuple, names...), Expr(:tuple, values...)), "`")
-    atoms = Any[lower!(b, s, x) for x in values]
-    held = [fresh!(b, :several) for _ in atoms]
-    foreach((h, a) -> s.names[h] = a, held, atoms)
-    foreach((n, h) -> lower!(b, s, Expr(:(=), n, h)), names, held)
-    foreach(h -> delete!(s.names, h), held)
 end
 set_variable!(scope::Scope, name::Symbol, value) = name === :_ || (scope.names[name] = value)
 

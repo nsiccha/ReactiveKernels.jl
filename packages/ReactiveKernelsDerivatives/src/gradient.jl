@@ -24,8 +24,8 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, kernels
-called from the kernel, and `for` loops over a range, `eachindex`, `enumerate`,
+and a vector or a matrix, reads such as `effect[group]`, branches, tuples and
+named tuples, kernels called from the kernel, and `for` loops over a range, `eachindex`, `enumerate`,
 `zip` or a vector. A loop may carry numbers from one pass to the next and write
 into arrays that its statement makes with `zeros`, `ones`, `fill` or `copy`. The
 number of passes is data. So is that of a `scan`, whose carry and output are
@@ -156,9 +156,11 @@ function recipe!(b::Builder, p, values, r::Recipe)
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
         elseif recipe_kind(r) === :scan && flows
-            scan!(b, r, inputs)
+            Any[scan!(b, r, inputs)]
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
+        elseif destructured_element(r.op) !== nothing && only(inputs) isa Parts
+            Any[part(only(inputs), destructured_element(r.op))]
         elseif r.op isa Function
             Any[apply!(b, r.op, GlobalRef(parentmodule(r.op), nameof(r.op)), inputs, false)]
         else
@@ -174,22 +176,18 @@ function recipe!(b::Builder, p, values, r::Recipe)
     end
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
-        if isconcretetype(T) && atom_type(b, a) !== T
-            type = is_number(T) ? GlobalRef(parentmodule(T), nameof(T)) : bound!(b, :declared_type, T)
-            a = write!(b, convert, type, a)
-        end
+        isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
         values[canon_id(p.graph, v.id)] = a
     end
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
-    if has_loop(source)
-        return Vector{Any}(region!(b, s, source, length(r.outputs), [v.name for v in r.outputs]))
-    elseif length(r.outputs) == 1
-        return Any[lower!(b, s, source)]
-    end
-    Meta.isexpr(source, :tuple, length(r.outputs)) || refuse("one expression with several results")
-    Any[lower!(b, s, a) for a in source.args]
+    names = Symbol[v.name for v in r.outputs]
+    value = has_loop(source) ? region!(b, s, source, names) : lower!(b, s, source)
+    length(names) == 1 && return Any[value]
+    never(b, value) && return Any[value for _ in names]
+    value isa Parts && length(value.atoms) == length(names) || refuse("one expression with several results")
+    value.atoms
 end
 
 function bound!(b::Builder, name, value)
@@ -204,6 +202,7 @@ end
 
 function called_whole!(b::Builder, r::Recipe, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
+    inputs = Any[whole!(b, a) for a in inputs]
     types = Type[atom_type(b, a) for a in inputs]
     T = Base.promote_op(r.op, types...)
     length(r.outputs) == 1 || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")

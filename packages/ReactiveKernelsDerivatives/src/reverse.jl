@@ -252,7 +252,7 @@ function hand_back!(w::Sweep, s::Statement, c)
     any(f -> f === s.f, (zeros, ones, similar)) && return
     s.f === fill && return give!(w, s.args[1], summed!(w.b, eltype(w.b.types[s.name]), filled!(w.b, s.name, c)))
     types = Type[atom_type(w.b, a) for a in s.args]
-    s.dotted || all(T -> is_number(T) || T <: Type, types) ? entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
+    s.dotted || s.f !== Base.vect && all(T -> is_number(T) || T <: Type, types) ? entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
     nothing
 end
 

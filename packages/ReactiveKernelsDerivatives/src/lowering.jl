@@ -60,8 +60,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         checked!(b, lower!(b, s, last(steps)), check)
     elseif head === :(=) && is_entry(args[1])
         lower_store!(b, s, args[1], args[2])
-    elseif head === :(=) && Meta.isexpr(args[1], :tuple) && Meta.isexpr(args[2], :tuple)
-        lower_several!(b, s, args[1].args, args[2].args)
+    elseif head === :(=) && Meta.isexpr(args[1], :tuple)
+        assign_parts!(b, s, args[1].args, lower!(b, s, args[2]))
     elseif head === :(=)
         name = args[1] isa Symbol ? args[1] : Meta.isexpr(args[1], :(::), 2) ? args[1].args[1] : nothing
         name isa Symbol || refuse("the assignment `", ex, "`: only a single name can be assigned")
@@ -104,14 +104,16 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         lower_call!(b, s, args[1], args[2].args, true)
     elseif head === :. && length(args) == 2 && args[2] isa QuoteNode
         owner = module_of(s, args[1])
-        owner === nothing ? write!(b, getproperty, lower!(b, s, args[1]), args[2]) : GlobalRef(owner, args[2].value)
+        owner === nothing || return GlobalRef(owner, args[2].value)
+        whole = lower!(b, s, args[1])
+        whole isa Parts ? part(whole, args[2].value) : write!(b, getproperty, whole, args[2])
     elseif head === :ref
         lower_read!(b, s, args)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
         write!(b, Base.vect, (lower!(b, s, a) for a in args)...)
-    elseif head === :tuple && !any(a -> Meta.isexpr(a, (:(=), :parameters, :...)), args)
-        write!(b, tuple, (lower!(b, s, a) for a in args)...)
+    elseif head === :tuple
+        parts!(b, s, args)
     elseif head === Symbol("'")
         write!(b, adjoint, lower!(b, s, args[1]))
     elseif head === :macrocall
@@ -143,6 +145,7 @@ end
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
     T isa Type && atom_type(b, value) <: T && return value
+    value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
     write!(b, convert, type, value)
 end
@@ -195,6 +198,9 @@ end
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === identity && !dotted && return only(args)
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
+    ismissing(packed_names(f)) || return Parts(args, packed_names(f))
+    any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
+    args = Any[whole!(b, a) for a in args]
     types = Type[atom_type(b, a) for a in args]
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
         if !dotted && types[end] <: AbstractVector && types[end-1] <: AbstractMatrix
@@ -220,6 +226,11 @@ end
 # `x[i]`, with `end` and `:`.
 function lower_read!(b::Builder, s::Scope, args)
     array = lower!(b, s, args[1])
+    if array isa Parts
+        k = length(args) == 2 ? lower!(b, s, args[2] === :end ? length(array.atoms) : args[2]) : nothing
+        k isa Union{Int,QuoteNode} && return part(array, k isa QuoteNode ? k.value : k)
+        array = whole!(b, array)
+    end
     inside = copy(s)
     index = map(enumerate(args[2:end])) do (k, i)
         i === :(:) && return GlobalRef(Base, :(:))

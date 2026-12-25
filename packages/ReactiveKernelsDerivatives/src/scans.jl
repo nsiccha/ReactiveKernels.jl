@@ -3,7 +3,7 @@
 # taken apart into the `Loop` of `loops.jl`, so it has no reverse of its own.
 
 """
-    scan!(builder, recipe, inputs) -> [output]
+    scan!(builder, recipe, inputs) -> output
 
 The steps of the scan `recipe`. Its sequences must have the same axes, as in the
 scan itself. The array of outputs is as long as they are, and one longer with the
@@ -18,13 +18,14 @@ function scan!(b::Builder, r::Recipe, inputs)
             refuse("a scan with a loop in its step")
     end
     seed, each, shared = first(inputs), inputs[scan.each], inputs[scan.shared]
-    is_number(atom_type(b, seed)) || refuse("a scan that carries a ", atom_type(b, seed))
+    all(a -> is_number(atom_type(b, a)), leaves(seed)) || refuse("a scan that carries a ", atom_type(b, seed))
+    scan.includes_init && seed isa Parts && refuse("a scan with `include_init` that carries a tuple")
     region_of!(b, Any[only_name(r)]) do inner
         parts = [each_entry!(inner, x) for x in each]
         passes = length(each) == 1 ? first(only(parts)) : write!(inner, common_length, each...; base = :n)
         out = Ref{Any}(nothing)
-        loop!(inner, passes, [:carry], Any[seed]) do body, k, inside
-            values = Dict{Any,Any}(zip(scan.have, Any[only(inside); [entry(body, k, :x) for (_, entry) in parts]; shared]))
+        loop!(inner, passes, leaf_names(:carry, seed), leaves(seed)) do body, k, inside
+            values = Dict{Any,Any}(zip(scan.have, Any[with_leaves(seed, inside); [entry(body, k, :x) for (_, entry) in parts]; shared]))
             foreach(q -> recipe!(body, scan.plan, values, q), scan.plan.recipes)
             next, output = values[scan.want[1]], values[scan.want[2]]
             T = atom_type(b, output)
@@ -35,8 +36,9 @@ function scan!(b::Builder, r::Recipe, inputs)
             array = out[] = write!(inner, zeros, type_name(T), size; base = only_name(r))
             scan.includes_init && store!(inner, array, seed, Any[1])
             store!(body, array, output, Any[scan.includes_init ? write!(body, +, k, 1) : k])
-            Any[next]
+            same_parts(next, seed) || refuse("a scan that carries a ", atom_type(b, seed), " and then a ", atom_type(b, next))
+            leaves(next)
         end
-        Any[out[]]
+        out[]
     end
 end

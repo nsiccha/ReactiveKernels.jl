@@ -105,7 +105,7 @@ neither this nor `carries` (a tuple of numbers, say) is refused where the
 gradient flows into it, as the way out of it could not be followed.
 """
 is_discrete(T::Type) = T <: Union{Integer,AbstractArray{<:Integer},Nothing,Symbol,AbstractChar,AbstractString,Type,Colon,Exception} ||
-    T <: Tuple && isconcretetype(T) && all(is_discrete, fieldtypes(T))
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(is_discrete, fieldtypes(T))
 is_active(b::Builder, a) = a isa Symbol && a in b.active
 
 # Functions whose result does not move with their argument, except in jumps.
@@ -230,7 +230,15 @@ function spelled(b::Builder, ref::GlobalRef)
     n in b.used || !isdefined(b.mod, n) || getglobal(b.mod, n) !== getglobal(ref.mod, n) ? ref : n
 end
 spelled(::Builder, x) = x
+"In place of a function's name: a named tuple with these names is made."
+struct Record
+    names::Vector{Symbol}
+end
+Base.show(io::IO, r::Record) = print(io, "(; ", join(r.names, ", "), ")")
 function spelled(b::Builder, s::Statement, args)
+    # The names are quoted, so that none is taken for a variable.
+    s.ref isa Record && return Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
+        Expr(:tuple, map(QuoteNode, s.ref.names)...)), Expr(:tuple, args...))
     head = spelled(b, s.ref)
     s.dotted || return Expr(:call, head, args...)
     head isa Symbol && Base.isoperator(head) && length(args) <= 2 &&
