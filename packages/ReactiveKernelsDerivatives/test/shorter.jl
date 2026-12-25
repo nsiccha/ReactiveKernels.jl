@@ -1028,3 +1028,19 @@ end
         end
     end
 end
+
+# A shader computes with 32 bits.
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "the way back through a small matrix, in WebGPU" begin
+    g = gradient_kernel(Shorter.line32; active = :q)
+    q, X, y = Float32[0.2, -0.3, 0.1, 0.4, -0.1], Float32[0.25 * mod(i + 3j, 4) - 0.1 * mod(i * j, 7) for i in 1:3, j in 1:5], Float32[0.7, -0.2, 0.5]
+    source = wgsl_source(g, q, X, y)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; q, X, y), 1)
+        @test all(iszero, got["failures"]) && isapprox(got["q_bar"], transpose(X) * (y - X * q); rtol = 1e-5)
+        @test only(got["lp"]) ≈ -sum(abs2, y - X * q) / 2 rtol = 1e-5
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end
