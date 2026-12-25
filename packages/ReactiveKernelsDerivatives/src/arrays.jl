@@ -77,7 +77,8 @@ function add_all!(array::AbstractArray, value::Number)
 end
 
 # How many passes a scan over several sequences makes; they must have one length.
-common_length(xs::AbstractVector...) = length(eachindex(xs...))
+@inline common_length(n::Int, x::AbstractVector) =
+    length(x) == n ? n : throw(DimensionMismatch("the sequences have different lengths"))
 
 # What a loop of `passes` passes hands back, `value`: nothing without a pass, also
 # where a factor of `value` is infinite.

@@ -260,6 +260,10 @@ such from the start, so the body can be written more than once.
 function loop!(body, b::Builder, passes, bases, seeds)
     reads_active(b, passes) && refuse("a loop whose number of passes depends on an input that the gradient is taken in")
     types = Type[atom_type(b, a) for a in seeds]
+    # What such a name shows could change with a write into an array it once stood for.
+    for (n, T) in zip(bases, types)
+        T <: AbstractArray && refuse("a loop that carries the array `", n, "` from pass to pass")
+    end
     active = Bool[is_active(b, a) for a in seeds]
     saved = snapshot(b)
     arrays = Set{Symbol}()

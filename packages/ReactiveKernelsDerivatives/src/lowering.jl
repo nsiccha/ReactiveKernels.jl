@@ -74,19 +74,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         foreach(a -> Meta.isexpr(a, :(=), 2) && lower!(b, s, a), args)
         nothing
     elseif head === :let
-        inside = copy(s)
-        bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
-        foreach(a -> lower!(b, inside, a), bindings)
-        # What the head of the `let` binds or its body declares `local` is new.
-        # Any other name of the outside is the same variable inside.
-        declared = local_names!(Set{Symbol}(), args[2])
-        foreach(name -> inside.names[name] = NOT_SET, declared)
-        own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
-        result = lower!(b, inside, args[2])
-        for (name, value) in inside.names
-            haskey(s.names, name) && !(name in own) && (s.names[name] = value)
-        end
-        result
+        lower_let!(lower!, b, s, args)
     elseif head === :(::) && length(args) == 2
         lower!(b, s, args[1])
     elseif head === :if || head === :elseif
@@ -117,8 +105,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === Symbol("'")
         write!(b, adjoint, lower!(b, s, args[1]))
     elseif head === :macrocall
-        # `@simd` only says that the order of the passes does not matter.
-        args[1] === Symbol("@simd") ? lower!(b, s, last(args)) : lower!(b, s, macroexpand(s.mod, ex))
+        lower!(b, s, without_macro(s, ex))
     elseif head === :for || head === :while
         lower_loop!(b, s, ex)
     elseif head === :string
@@ -130,6 +117,30 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     else
         refuse("`", ex, "` (", head, ")")
     end
+end
+
+# What `lower_body!` gives for the body of a `let`.
+function lower_let!(lower_body!, b::Builder, s::Scope, args)
+    inside = copy(s)
+    bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
+    check = nothing
+    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
+    # What the head of the `let` binds or its body declares `local` is new.
+    # Any other name of the outside is the same variable inside.
+    declared = local_names!(Set{Symbol}(), args[2])
+    foreach(name -> inside.names[name] = NOT_SET, declared)
+    own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
+    result = lower_body!(b, inside, args[2])
+    for (name, value) in inside.names
+        haskey(s.names, name) && !(name in own) && (s.names[name] = value)
+    end
+    checked!(b, result, check)
+end
+
+# `@inbounds` and `@simd` say how fast something may run, not what it does.
+function without_macro(s::Scope, ex::Expr)
+    name = ex.args[1] isa GlobalRef ? ex.args[1].name : Meta.isexpr(ex.args[1], :., 2) ? ex.args[1].args[2].value : ex.args[1]
+    name in (Symbol("@inbounds"), Symbol("@simd")) ? last(ex.args) : macroexpand(s.mod, ex; recursive = false)
 end
 
 module_of(s::Scope, x) = nothing

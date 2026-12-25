@@ -381,6 +381,25 @@ end
         s + last_one
     end
 end
+@kernel checks_inbounds(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        @inbounds for t in eachindex(y)
+            y[t] < 5 || throw(DomainError(y[t], "too large"))
+            s += q[1] * y[t]
+        end
+        let a = q[2]
+            for t in eachindex(y)
+                y[t] > -5 || throw(ArgumentError("too small"))
+                s += a
+            end
+        end
+        @inbounds @simd for t in eachindex(y)
+            s += q[2] * y[t]^2
+        end
+        s
+    end
+end
 # A branch reads an entry that no later pass changes.
 @kernel branch_reads_earlier(q::V, y::V) = begin
     lp::Float64 = begin
@@ -455,6 +474,16 @@ end
         sum(v)
     end
 end
+@kernel shares_in_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, v = zeros(2), y
+        for t in 1:2
+            v = x
+        end
+        x[1] = q[1]
+        sum(v)
+    end
+end
 @kernel shares_memory(q::V) = begin
     lp::Float64 = begin
         x = zeros(3)
@@ -506,6 +535,12 @@ end
     lp::Float64 = -sum(x .^ 2) / 2
 end
 # The way back reads the gathered `sd[rows]` again.
+@kernel scan_from_whole(theta::V, y::V) = begin
+    x = scan(y, Ref(theta); init = 0, include_init = true) do s, yt, theta
+        (s + theta[1] * yt, s * theta[2] + theta[1] * yt)
+    end
+    lp::Float64 = sum(sin.(x))
+end
 @kernel scan_gather(sd::V, z::V, rows::I) = begin
     x = scan(z, eachindex(z), Ref(sd), Ref(rows); init = 0.0) do carry, zt, t, sd, rows
         new = 0.5 * carry * sd[rows][t] + zt * sd[rows][t]^2
@@ -682,12 +717,14 @@ const LOOPS = [
     (LK.assigned_in_branch, :y, n -> ([0.3], series(n))),
     (LK.checks_in_loop, :q, n -> ([0.3, 0.4], series(n))),
     (LK.checks_in_loop, :y, n -> ([0.3, 0.4], series(n))),
+    (LK.checks_inbounds, :q, n -> ([0.3, 0.4], series(n))),
     (LK.branch_reads_earlier, :q, n -> ([0.3, 0.4], series(n))),
     (LK.scan_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
     (LK.scan_ar1, :z, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
     (LK.scan_ar1, :mu, n -> ([0.3, 0.4, -0.2], series(n), [0.5, -0.2], [mod1(i, 2) for i in 1:n])),
     (LK.scan_gather, :sd, n -> ([0.5, 1.2], series(n), [mod1(i, 2) for i in 1:n])),
     (LK.scan_gather, :z, n -> ([0.5, 1.2], series(n), [mod1(i, 2) for i in 1:n])),
+    (LK.scan_from_whole, :theta, n -> ([0.5, 1.2], series(n))),
     (LK.scan_walk, :q, n -> ([0.3, 0.4], series(n))),
     (LK.scan_walk, :z, n -> ([0.3, 0.4], series(n))),
     (LK.scan_two, :q, n -> ([0.3, 0.4], series(n) ./ 2, series(n, 0.3) ./ 2)),
@@ -802,6 +839,7 @@ end
     end
     @test occursin("another value may share", message(LK.shares_memory))
     @test occursin("another value may share", message(LK.shares_after_branch))
+    @test occursin("carries the array `v`", message(LK.shares_in_loop))
 end
 
 @testset "loops: a check in a pass" begin
@@ -812,5 +850,10 @@ end
         @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0, -1.0])
         @test_throws ErrorException slope([0.3, 0.4], [1.0, 4.0, -1.0])
         @test_throws ErrorException slope([0.3, 0.4], [-5.0, -1.0])
+    end
+    for want in ((:lp, :q_bar), :q_bar, :lp)
+        slope = prepare(gradient_kernel(LK.checks_inbounds; active = :q); want)
+        @test_throws DomainError slope([0.3, 0.4], [1.0, 6.0])
+        @test_throws ArgumentError slope([0.3, 0.4], [1.0, -6.0])
     end
 end

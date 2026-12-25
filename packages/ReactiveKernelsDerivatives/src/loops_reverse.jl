@@ -403,7 +403,7 @@ end
 
 # What costs less to compute again than to keep.
 const AGAIN = Any[+, -, *, abs, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, zero, one, ifelse, min, max, convert,
-    length, first, last, (:)]
+    length, size, eachindex, firstindex, lastindex, first, last, (:)]
 # How many of these it may take to have one value again.
 const MOST_AGAIN = 6
 
@@ -427,7 +427,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
         s isa Statement || return false
         readable = s.f === getindex ? stays_readable(w, s) : s.f isa Type || any(f -> f === s.f, AGAIN) ||
             s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3
-        s.f in (getindex, length) || (readable &= !any(in(written), s.args))
+        s.f in (getindex, length, size, eachindex, firstindex, lastindex) || (readable &= !any(in(written), s.args))
         readable && all(x -> again!(new, x), s.args) && length(new) < MOST_AGAIN || return false
         push!(new, s)
         true

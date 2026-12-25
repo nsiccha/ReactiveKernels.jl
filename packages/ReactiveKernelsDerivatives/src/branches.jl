@@ -43,7 +43,12 @@ function lower_statement!(b::Builder, s::Scope, ex)
         arms = head === :&& ? (args[end], nothing) : (nothing, args[end])
         return choice!(b, s, condition, arms...; value = false)
     elseif head === :macrocall
-        return lower_statement!(b, s, args[1] === Symbol("@simd") ? last(args) : macroexpand(s.mod, ex))
+        return lower_statement!(b, s, without_macro(s, ex))
+    elseif head === :let
+        return lower_let!(lower_statement!, b, s, args)
+    elseif head === :local
+        assigned = filter(a -> Meta.isexpr(a, :(=), 2), args)
+        return foldl((check, a) -> both!(b, check, lower_statement!(b, s, a)), assigned; init = nothing)
     elseif head === :for || head === :while
         return lower_loop!(b, s, ex)
     elseif head in (:call, :ref)
@@ -57,8 +62,9 @@ function lower_statement!(b::Builder, s::Scope, ex)
         needed = live(Block(b.steps, Any[result]))
         return any(step -> can_throw(b, step), needed) ? write!(b, after, nothing, result; base = :check) : nothing
     end
-    lower!(b, s, ex)
-    nothing
+    # `x = for ... end` gives `x` the check of the loop.
+    result = lower!(b, s, ex)
+    result isa Symbol && (never(b, result) || b.types[result] === Nothing) ? result : nothing
 end
 
 # What the compiler knows about a step. A dotted one makes a new array and else does
