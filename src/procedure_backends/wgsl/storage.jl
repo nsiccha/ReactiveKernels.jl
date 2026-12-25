@@ -104,10 +104,16 @@ const _Real32 = Union{Float32,Float64}
 # number and its largest are those of 32 bits. A guard such as
 # `abs(c) >= floatmin(c)`, which the lowering of a summed plate puts in front of
 # a shared factor, then asks on the device what it asks in Julia; the 64-bit
-# numbers themselves are ones that 32 bits cannot hold. The largest pair is in
-# `pairs.jl`.
+# numbers themselves are ones that 32 bits cannot hold. A pair has the same largest
+# number here, though it can be larger by half the last digit of 32 bits:
+# `logrising.jl` asks `floatmax(a) > floatmax(Float32)` whether a number has a wider
+# range than 32 bits, and a pair has not.
 @on_gpu Base.floatmin(::Type{Float64}) = Float64(floatmin(Float32))
-@in_singles Base.floatmax(::Type{Float64}) = Float64(floatmax(Float32))
+@on_gpu Base.floatmax(::Type{Float64}) = Float64(floatmax(Float32))
+# Julia's `inv` of a complex number squares the larger part where that is above
+# `sqrt(floatmin / 2)`. Such a square can be below the smallest normal number, and a
+# device takes it for 0. The division does not square.
+@on_gpu Base.inv(w::ComplexF64) = one(w) / w
 # A device takes a number below the smallest normal one for 0, where Julia keeps some
 # of its digits. The check of a summed plate's sum of squares rests on those digits
 # (`_plate_square_sum_usable` in `summed_plate_factors.jl`), so here it asks for more.

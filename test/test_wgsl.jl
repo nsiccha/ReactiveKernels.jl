@@ -917,6 +917,17 @@ end
     end
     @test prepare(wgsl_squares; want = :total)([1.0e-19, 1.6e-19], 1.0e-19) ≈ 3.56
 end
+# Julia's `inv` of a complex number takes the short way from 7.67e-20 on, with the smallest
+# normal number of 32 bits. The square of 8e-20 is below that number.
+@kernel wgsl_inverse(a::Float64, b::Float64) = begin
+    r::Float64 = real(inv(complex(a, b)))
+end
+@testset "wgsl_precision: `inv` of a complex number whose square a device takes for 0" begin
+    for pairs in (false, true), (a, b) in ((8.0e-20, 0.0), (8.0e-20, 3.0e-20), (3.0, -4.0))
+        report = wgsl_precision(wgsl_inverse, (a, b); pairs)
+        @test only(report.results).relative < 1e-5
+    end
+end
 
 # Records and tuples per cell, that stand in the item's storage: of a comprehension and of
 # a plate, read by a scan at a place, the steps of a scan, one record in another, with

@@ -135,10 +135,6 @@ const _PAIR_FUNCTIONS = Dict{Symbol,Tuple{Any,Tuple,Symbol}}(
 macro in_pairs(definition)
     esc(:(Base.Experimental.@overlay PAIR_METHODS $definition))
 end
-# The largest pair: the largest number of 32 bits, and as its second part the largest
-# one below half of the first part's last digit.
-const _LARGEST_PAIR = 0x1p128 - 0x1p103 - 0x1p79
-@in_pairs Base.floatmax(::Type{Float64}) = _LARGEST_PAIR
 # The check of a summed plate's sum of squares, as in `storage.jl`. A pair has all its
 # digits from 2^-102 on. What a device takes for 0 while it squares a cell and adds it
 # is below 2^-123, and from 2^-74 a cell on that is less than a quarter of the last
