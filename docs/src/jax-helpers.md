@@ -28,7 +28,12 @@ ValueError(...)`. A conditional opens no scope, so a local first assigned in
 its arms is defined after it (0.1.621 and later): every arm that completes
 assigns it, and the branch returns it with the outer locals its arms assign.
 Reading one that some path leaves unassigned, where Julia raises
-`UndefVarError`, raises `JAXEmissionError`. Plain lowered helpers support
+`UndefVarError`, raises `JAXEmissionError`. An `if` or a loop can also give a
+vector another length, `if c; v = v[v .> 1]; end`: the branch or the loop then
+returns that length beside the entries. A list of vectors can get other rows
+that way, and JAX has the gradient of all but a `while`. A vector of tuples, or
+an array that is a matrix padded along another axis afterwards, raises
+`JAXEmissionError`. Plain lowered helpers support
 straight-line code, terminal forward branches, size guards, immutable closures
 and `Base.afoldl`.
 Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
