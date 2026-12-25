@@ -345,6 +345,9 @@ end
 @kernel short(q::Vector{Float32}, x, y) = begin
     lp::Float32 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 0.8f0) / 2
 end
+@kernel shared_factor(q::V, y::V, a::Float64, b::Float64) = begin
+    lp::Float64 = -sum(abs2, (y .- (q[1] + q[2]^2)) ./ a .* b) / 2
+end
 end
 module ShorterBare
 using ReactiveKernels
@@ -713,6 +716,25 @@ end
     # Other targets print the product. One row, so that there is no order of adding up.
     @test agree_elsewhere(gradient_kernel(ShorterFixed.scale; active = :q, types = floats), q, [0.7], [1.9])
     @test agree_elsewhere(gradient_kernel(ShorterFixed.quarter; active = :q, types = floats), [0.5, 0.25], [1.0, 2.0, 3.0], [1.0, 0.5, -2.0])
+end
+
+# A limit that the documentation of `gradient_kernel` names: the factor `b` that all entries
+# share is multiplied with their sum. Entry by entry, as with Enzyme, the slope is finite.
+@testset "a shared factor near the largest number" begin
+    g = gradient_kernel(ShorterFixed.shared_factor; active = :q, want = :lp)
+    enzyme = ad_value_and_gradient_kernel(ShorterFixed.shared_factor, AutoEnzyme(); active = :q, want = :lp)
+    q, y, n = [0.0, 0.0], ones(100), 100
+    # `100 * b` is above the largest number, and then below it.
+    for (b, fits) in ((floatmax() / 64, false), (floatmax() / 128, true))
+        by_entry = [sum((y .* b) ./ b), 0.0]
+        @test by_entry ≈ [n, 0] && last(enzyme(q, y, b, b)) ≈ by_entry
+        for run in (prepare(g), prepare_nonallocating(g, q, y, b, b))
+            value, slopes = run(q, y, b, b)
+            @test value ≈ -n / 2
+            # `q[2]^2` has the slope 0 here, and 0 times infinity is `NaN`.
+            @test fits ? slopes ≈ by_entry : slopes[1] == Inf && isnan(slopes[2])
+        end
+    end
 end
 
 @testset "the side that is not chosen adds nothing" begin
