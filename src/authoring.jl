@@ -7527,8 +7527,8 @@ knows, applies the prepared child instead, and so does a call with a `do`
 block. A call that the signature cannot take is refused here. Destructure the
 nested default output boundary exactly. Every call site receives fresh internal
 value identities, so repeated calls remain independent while the outer planner
-can prune or CSE their recipes. No nested runtime call remains in a prepared
-kernel.
+can prune or CSE their recipes. No runtime call of a spliced child remains in a
+prepared kernel.
 
 A child applied to elements, as in `child.(xs)`, `map(child, xs)` or
 `sum(child, xs)`, is lowered as the call `child(x)` in a comprehension is: its
