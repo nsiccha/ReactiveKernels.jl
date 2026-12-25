@@ -33,6 +33,11 @@ are recorded in the git history only.
   cells share, such as `t = sqrt(a)`, and for a line that is read only behind a condition on
   shared values (`(s == 0 && t > 1) ? 1.0 : b`). A line that cannot throw costs nothing:
   Julia removes it.
+- **Fixed, wrong results:** a sum over a plate whose cells share a factor reads the new value
+  of a name that an arm of the cell sets again. In
+  `t = yi; u = if yi > 0; t = 2.0 * yi; t * a else 0.0 end; b * (t + u)` the sum went on with
+  the first `t` behind the `if`: 1.5 where 1.875 is right, for `y = [0.5, 1.0]`, `a = 1.5`,
+  `b = 0.25`. Such a cell keeps its own loop now.
 
 ## 0.2.344
 

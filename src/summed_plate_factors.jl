@@ -251,14 +251,18 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         # writes in place of its call (`_native_plate_lane_branch_expr`).
         # Read as `let` is: each name stands for its value where the block's
         # value reads it. A name it assigns stays out of `env`, so a read of
-        # it after the block aborts the pass.
+        # it after the block aborts the pass. A block has no scope of its own:
+        # where it assigns a name that stands for a value already, code behind
+        # it reads the new value in the cells that ran the block, and `env`
+        # would still hold the old one. Such a cell keeps its own loop.
         inner = length(statements) == 1 ? env : copy(env)
-        lines = Pair{Symbol,_SPFTerm}[]
+        lines = Tuple{Symbol,_SPFTerm,Int}[]
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || throw(_SPFAbort())
+            haskey(env, s.args[1]) && throw(_SPFAbort())
             term = _spf_term(s.args[2], inner, ctx)
             inner[s.args[1]] = term
-            push!(lines, s.args[1] => term)
+            push!(lines, (s.args[1], term, length(ctx.seen)))
         end
         return _spf_with_lines(_spf_term(statements[end], inner, ctx), lines, ctx)
     elseif head === :let
@@ -514,26 +518,26 @@ function _spf_let(e::Expr, env, ctx)
     list = Meta.isexpr(bindings, :block) ? Any[b for b in bindings.args if !(b isa LineNumberNode)] :
         Any[bindings]
     inner = copy(env)
-    lines = Pair{Symbol,_SPFTerm}[]
+    lines = Tuple{Symbol,_SPFTerm,Int}[]
     for b in list
         Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || throw(_SPFAbort())
         term = _spf_term(b.args[2], inner, ctx)
         # A name in a context that is not algebra reads its value as written.
         inner[b.args[1]] = term
-        push!(lines, b.args[1] => term)
+        push!(lines, (b.args[1], term, length(ctx.seen)))
     end
     _spf_with_lines(_spf_term(e.args[2], inner, ctx), lines, ctx)
 end
 
 # Whether code read `name` while it stood for `term`: code under `depth`
-# conditions, or any code.
-_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm, depth::Int) =
-    _any_of(s -> s[1] === name && s[2] === term && s[3] == depth, ctx.seen)
+# conditions and behind the first `from` reads, or any code.
+_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm, depth::Int, from::Int = 0) =
+    _any_of(s -> s[1] === name && s[2] === term && s[3] == depth, @view ctx.seen[from+1:end])
 _spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm) =
     _any_of(s -> s[1] === name && s[2] === term, ctx.seen)
 
-# The value of a block or `let` with the lines `lines`, each a name and its
-# term. Julia computes every line, and a line may throw: `t = sqrt(y)` in a
+# The value of a block or `let` with the lines `lines`, each a name, its term
+# and the number of reads in front of it. Julia computes every line, and a line may throw: `t = sqrt(y)` in a
 # cell with a negative `y`. A name stands for its term where code reads it. So
 # a line that nothing reads was lost from the factored loop, and a line read
 # only under a condition (`y > 0 ? t : 0.0`) was computed only there: the
@@ -544,9 +548,14 @@ _spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm) =
 # not use (`ctx.effects`), and Julia removes it where it cannot throw. Where a
 # cell runs the block only under a condition, the line stays in front of the
 # value, and the block is read as written.
-function _spf_with_lines(value::_SPFTerm, lines::Vector{Pair{Symbol,_SPFTerm}}, ctx::_SPFCtx)
-    lost = _SPFTerm[term for (name, term) in lines
-                    if term.orig isa Expr && !_spf_seen(ctx, name, term, ctx.guarded)]
+# Only reads behind a line count for it: in `t = sqrt(y); let t = t; … end`
+# both lines have one name and one term, and the second line's own right side
+# is no read of it. A line that only gives a statement of the cell another name
+# (`t = x`) is kept like any other, since it is what reads the statement; a
+# shared name or number computes nothing.
+function _spf_with_lines(value::_SPFTerm, lines::Vector{Tuple{Symbol,_SPFTerm,Int}}, ctx::_SPFCtx)
+    lost = _SPFTerm[term for (name, term, from) in lines
+                    if (term.orig isa Expr || !_spf_isshared(term)) && !_spf_seen(ctx, name, term, ctx.guarded, from)]
     isempty(lost) && return value
     if ctx.guarded == 0
         foreach(term -> push!(ctx.effects, term.orig), lost)

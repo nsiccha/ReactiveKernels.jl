@@ -1280,4 +1280,116 @@ end
     end
 end
 
+# A line that only gives a statement of the cell another name: `t = x` reads
+# `x`, and nothing reads `t`. The statement was lost with it.
+@kernel renamed_statement_unread(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        x = sqrt(yi * q[1])
+        begin
+            t = x
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# The same with `let`, as an inlined recipe binds its arguments, and with the
+# new name read only behind a shared condition.
+@kernel renamed_statement_behind_and(y::Vector{Float64}, q::Vector{Float64}, s::Float64) = begin
+    rows = plate(y) do yi
+        x = sqrt(yi * q[1])
+        let t = x
+            w = (s == 0 && t > 1) ? 1.0 : q[2]
+            yi * w
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# Two lines with one name and one value: a read of the second is no read of the first.
+@kernel line_named_again(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(yi * q[1])
+        let t = t
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# An arm sets a name of the cell again, and code behind the arm reads it.
+@kernel name_set_again_in_an_arm(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = yi
+        u = if yi > 0
+            t = 2.0 * yi
+            t * q[1]
+        else
+            0.0
+        end
+        q[2] * (t + u)
+    end
+    total::Float64 = sum(rows)
+end
+@kernel name_set_again_in_a_block(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = yi
+            u = if yi > 0
+                t = 2.0 * yi
+                t * q[1]
+            else
+                0.0
+            end
+            q[2] * (t + u)
+        end
+    end
+    total::Float64 = sum(rows)
+end
+
+@testset "a line that gives a statement another name; a name that an arm sets again" begin
+    y, q = [0.5, -1.0, 2.0], [1.5, 0.25]
+    positive = abs.(y)
+    both(spec, args...) = (prepare(spec)(args...), prepare(spec; simplify = false)(args...))
+    function thrown(k, args...)
+        try
+            k(args...)
+        catch err
+            return typeof(err)
+        end
+        nothing
+    end
+    throws(spec, args...) = thrown(prepare(spec), args...) === DomainError &&
+        thrown(prepare(spec; simplify = false), args...) === DomainError
+
+    @testset "$name" for (name, spec) in (("in a block", renamed_statement_unread),
+                                          ("the same name again", line_named_again))
+        @test throws(spec, y, q)
+        ours, written = both(spec, positive, q)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+        @test both(spec, Float64[], q) == (0.0, 0.0)
+    end
+
+    @testset "in a `let`, read behind a shared condition" begin
+        @test throws(renamed_statement_behind_and, y, q, 1.0)
+        ours, written = both(renamed_statement_behind_and, positive, q, 1.0)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+        @test throws(renamed_statement_behind_and, y, q, 0.0)
+        ours, written = both(renamed_statement_behind_and, positive, q, 0.0)
+        @test ours ≈ written ≈ sum(yi * (sqrt(1.5yi) > 1 ? 1.0 : 0.25) for yi in positive)
+        @test both(renamed_statement_behind_and, Float64[], q, 1.0) == (0.0, 0.0)
+    end
+
+    # The factored sum went on with the value the name had in front of the arm:
+    # 1.5 where 1.875 is right.
+    @testset "$name" for (name, spec) in (("an arm sets a name again", name_set_again_in_an_arm),
+                                          ("the same in a block", name_set_again_in_a_block))
+        ours, written = both(spec, [0.5, 1.0], q)
+        @test ours ≈ written ≈ 1.875
+        # No cell takes the arm.
+        ours, written = both(spec, [-0.5, -1.0], q)
+        @test ours ≈ written ≈ -0.375
+        ours, written = both(spec, y, q)
+        @test ours ≈ written ≈ 0.25 * (2.5 - 1.0 + 10.0)
+        @test both(spec, Float64[], q) == (0.0, 0.0)
+    end
+end
+
 end
