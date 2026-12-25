@@ -36,7 +36,8 @@ factorizations and functions without a known derivative raise a
 The matrices of one elementwise expression must have one size. A vector, `x'`, or a
 `sum` or `logsumexp` with `dims` may stand beside them, with one number per row or
 per column. Where Julia would repeat any other axis of length 1, the kernel throws
-a `DimensionMismatch`.
+a `DimensionMismatch`. An assignment that nobody reads is not run, also not for the
+error it would throw.
 
 A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
 triangle and zeros in the other. An entry that stands for two places has the sum of
@@ -160,7 +161,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
             refuse("a ", recipe_kind(r))
         elseif called_function(r.op) isa Union{Function,Type}
             f = called_function(r.op)
-            Any[apply!(b, f, GlobalRef(parentmodule(f), nameof(f)), inputs, false)]
+            Any[apply!(b, f, f isa Type ? type_name(f) : reference!(b, f), inputs, false)]
         else
             refuse("an operation of type ", typeof(r.op))
         end

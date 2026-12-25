@@ -219,6 +219,8 @@ function backwards!(w::Sweep, steps)
     for s in Iterators.reverse(steps)
         if s isa Choice
             any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
+        elseif s isa Known
+            hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             hand_back_unfactored!(w, s) && continue
             c = total!(w, s.name)
@@ -258,10 +260,10 @@ function entry_rule!(w::Sweep, s::Statement, c)
 end
 
 # A number that an elementwise step read for every entry collects all of them.
-hand_entries!(w::Sweep, s::Statement, x, ::Nothing) = nothing
-function hand_entries!(w::Sweep, s::Statement, x, c)
+hand_entries!(w::Sweep, s, x, ::Nothing) = nothing
+function hand_entries!(w::Sweep, s, x, c)
     b = w.b
-    s.dotted && (c = over_axes!(w, s, x, c))
+    is_array(b.types[s.name]) && (c = over_axes!(w, s, x, c))
     atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         c = is_array(atom_type(b, c)) ? summed!(b, eltype(b.types[x]), c) :

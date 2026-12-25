@@ -241,6 +241,16 @@ function body(source, name)
     source[i[1]:findnext("\n}\n", source, i[1])[end]]
 end
 
+# Julia's own lowering and code written by a program name what a `throw` gives.
+@kernel js_fn_named_throw(x::V, k::Int) = begin
+    r = if k == 0
+        x[1] * x[2]
+    else
+        never = throw(DomainError(k))
+        never
+    end
+end
+
 @testset "js_source of plain-helper idioms" begin
     @testset "Node agrees with native: $name ($vectors)" for (name, k, have, want, types, cases) in CASES,
                                                              vectors in (:array, :float64array)
@@ -378,6 +388,15 @@ end
         bodies = [replace(source, r"(?m)^const _rk_bound_.*\n" => "") for source in sources]
         @test all(==(first(bodies)), bodies)
         @test occursin("_rk_bound_window.start", first(bodies))
+    end
+
+    @testset "an error that is given a name is thrown" begin
+        source = ReactiveKernels.js_source(js_fn_named_throw; have = (:x, :k), want = :r, types = (; x = V, k = Int), name = :f)
+        if NODE
+            good, bad = ReactiveKernels.js_run(source, :f, [([2.0, 5.0], 0), ([2.0, 5.0], 1)])
+            @test good.value == 10.0
+            @test bad.julia_error && bad.error == "DomainError"
+        end
     end
 
     @testset "a predicate that is not a Bool is named" begin

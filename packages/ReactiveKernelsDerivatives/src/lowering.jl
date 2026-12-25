@@ -70,19 +70,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         foreach(a -> Meta.isexpr(a, :(=), 2) && lower!(b, s, a), args)
         nothing
     elseif head === :let
-        inside = copy(s)
-        bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
-        foreach(a -> lower!(b, inside, a), bindings)
-        # What the head of the `let` binds or its body declares `local` is new.
-        # Any other name of the outside is the same variable inside.
-        declared = local_names!(Set{Symbol}(), args[2])
-        foreach(name -> inside.names[name] = NOT_SET, declared)
-        own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
-        result = lower!(b, inside, args[2])
-        for (name, value) in inside.names
-            haskey(s.names, name) && !(name in own) && (s.names[name] = value)
-        end
-        result
+        lower_let!(lower!, b, s, args)
     elseif head === :(::) && length(args) == 2
         lower!(b, s, args[1])
     elseif head === :if || head === :elseif
@@ -124,7 +112,26 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     end
 end
 
+# A `let`, whose body `lower_body!` lowers: for its value, or as a line of its own.
+function lower_let!(lower_body!, b::Builder, s::Scope, args)
+    inside = copy(s)
+    bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
+    foreach(a -> lower!(b, inside, a), bindings)
+    # What the head of the `let` binds or its body declares `local` is new.
+    # Any other name of the outside is the same variable inside.
+    declared = local_names!(Set{Symbol}(), args[2])
+    foreach(name -> inside.names[name] = NOT_SET, declared)
+    own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
+    result = lower_body!(b, inside, args[2])
+    for (name, value) in inside.names
+        haskey(s.names, name) && !(name in own) && (s.names[name] = value)
+    end
+    result
+end
+
 module_of(s::Scope, x) = nothing
+module_of(s::Scope, x::Module) = x
+module_of(s::Scope, x::GlobalRef) = isdefined(x.mod, x.name) && getglobal(x.mod, x.name) isa Module ? getglobal(x.mod, x.name) : nothing
 module_of(s::Scope, x::Symbol) =
     !haskey(s.names, x) && isdefined(s.mod, x) && getglobal(s.mod, x) isa Module ? getglobal(s.mod, x) : nothing
 function module_of(s::Scope, x::Expr)
@@ -148,7 +155,8 @@ function callee(b::Builder, s::Scope, x)
     atom = x isa Expr ? lower!(b, s, x) : x isa Symbol ? lower!(b, s, x) : x
     atom isa GlobalRef && return getglobal(atom.mod, atom.name), atom
     atom isa Symbol && haskey(b.bindings, atom) && return b.bindings[atom], atom
-    atom isa Union{Function,Type} && return atom, GlobalRef(parentmodule(atom), nameof(atom))
+    atom isa Function && return atom, reference!(b, atom)
+    atom isa Type && return atom, GlobalRef(parentmodule(atom), nameof(atom))
     refuse("a call of `", x, "`, which is not a function known when the gradient is written")
 end
 
@@ -176,7 +184,7 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     # `sum(f, x)` is `sum(f.(x))`.
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
-        return write!(b, sum, call!(b, g, gref, Any[lower!(b, s, args[2])]; dotted = true))
+        return write!(b, sum, apply!(b, g, gref, Any[lower!(b, s, args[2])], true))
     end
     apply!(b, f, ref, Any[lower!(b, s, a) for a in args], dotted)
 end
@@ -214,9 +222,13 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
                 return write!(b, dot, only(row.args), args[2])
             end
         elseif f === (+) || f === (-) || f === (*) || f === (/) && is_number(types[2])
+            row = row_call!(b, f, ref, args)
+            row === nothing || return row
             dotted = true
         end
     end
+    f isa OwnedRule && b.forward && any(a -> is_active(b, a), args) &&
+        return ruled!(b, f, ref, dotted ? plain!(b, args) : args, dotted && any(is_array, types))
     step = dotted && f === (+) ? plus_unit_matrix!(b, args) : nothing
     step === nothing ? call!(b, f, ref, args; dotted) : step
 end

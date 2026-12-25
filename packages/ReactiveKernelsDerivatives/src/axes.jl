@@ -107,7 +107,7 @@ end
 
 # The cotangent `c` of each entry of the result of `s`, added up over the axes that
 # the operand `x` does not have.
-function over_axes!(w::Sweep, s::Statement, x, c)
+function over_axes!(w::Sweep, s, x, c)
     b = w.b
     result = axes_of(b, s.name)
     # Each entry of the result has its own part, also where they are all alike.
@@ -118,6 +118,17 @@ function over_axes!(w::Sweep, s::Statement, x, c)
         return times!(b, eltype(b.types[x]), c, write!(b, size, s.name, kind === :column ? 2 : 1))
     b.types[x] <: AbstractVector ? write!(b, row_sums, c) : b.types[x] <: RowVector ? write!(b, column_sums, c) :
         write!(b, kind === :column ? totals_of_rows : totals_of_columns, c)
+end
+# Without a dot a row stays one: `2 * y'` is `(2 * y)'`, and `y' + z'` is `(y + z)'`.
+function row_call!(b::Builder, f, ref, args)
+    arrays = findall(a -> is_array(atom_type(b, a)), args)
+    below = copy(args)
+    for k in arrays
+        row = atom_type(b, args[k]) <: RowVector ? get(b.definitions, args[k], nothing) : nothing
+        row isa Statement && row.f in (adjoint, transpose) || return nothing
+        below[k] = only(row.args)
+    end
+    write!(b, b.definitions[args[first(arrays)]].f, apply!(b, f, ref, below, false))
 end
 # The cotangent of the row `x`, which is that of the vector it lies over.
 function give_row!(w::Sweep, x, c)
@@ -149,7 +160,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     f, _ = callee(b, s, head)
     if f === sum && length(rest) == 2
         g, gref = callee(b, s, rest[1])
-        x = call!(b, g, gref, Any[lower!(b, s, rest[2])]; dotted = true)
+        x = apply!(b, g, gref, Any[lower!(b, s, rest[2])], true)
     elseif f in (sum, logsumexp) && length(rest) == 1
         x = lower!(b, s, only(rest))
     else

@@ -1,0 +1,116 @@
+# A rule that ReactiveKernels owns is one graph with a value and its derivatives.
+# A call of it becomes the steps of that graph, so that value and derivatives
+# share what they have in common, and `live` leaves out what nobody reads.
+
+"""
+A value whose derivatives are known: `partials[k]` is that in `args[k]`, or
+`nothing` where none is needed. It stands behind the steps that compute them, and
+writes nothing itself. The reverse stops here and does not look at those steps.
+"""
+struct Known
+    name::Symbol
+    args::Vector{Any}
+    partials::Vector{Any}
+end
+results_of(::Known) = ()
+pure(::Known) = true
+can_throw(::Builder, ::Known) = false
+only_gives_its_result(::Builder, ::Known) = nothing
+
+function hand_back!(w::Sweep, s::Known)
+    b = w.b
+    c = total!(w, s.name)
+    # The steps that made the value get nothing.
+    delete!(w.whole, s.name)
+    delete!(w.entries, s.name)
+    c === nothing && return
+    T = eltype(b.types[s.name])
+    for (x, p) in zip(s.args, s.partials)
+        is_active(b, x) && p !== nothing || continue
+        p isa Number && iszero(p) && continue
+        hand_entries!(w, s, x, times!(b, T, c, p))
+    end
+end
+
+# The same steps without a gradient in them.
+quiet(b::Builder) = Builder(b.mod, b.types, Set{Symbol}(), b.bindings, b.definitions, b.own, b.used,
+    b.calls, b.axes, b.parent, b.sizes, b.steps, true)
+
+"The call `rule(args...)` of an owned rule into which a gradient flows, with a dot or without."
+function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any}, dotted::Bool)
+    types = Type[atom_type(b, a) for a in args]
+    entries = dotted ? Type[is_array(T) ? eltype(T) : T for T in types] : types
+    Base.promote_op(rule, entries...) === Union{} &&
+        refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    dotted || return ruled!(b, rule, ref, args)
+    each_entry!((cell, operands) -> ruled!(cell, rule, ref, operands), b, ref, args, entries)
+end
+
+# The same for one entry, as the steps of the rule's graph.
+function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any})
+    flags = Tuple(is_active(b, a) for a in args)
+    cut = rule_cut(rule, flags)
+    q = quiet(b)
+    names, types = Dict{Symbol,Any}(zip(cut.names, args)), Dict{Symbol,Type}()
+    for step in cut.steps
+        if step.kind === :declare
+            types[step.output] = step.what
+        elseif step.kind === :check
+            # The operands' types are known here, so the check is made here.
+            Base.promote_op(step.what, (atom_type(b, names[a]) for a in step.args)...) === Nothing ||
+                refuse(show_call(ref, false), " cannot be called with ", join((atom_type(b, a) for a in args), ", "))
+        else
+            outputs = step.output isa Symbol ? (step.output,) : step.output
+            values = operation!(q, step.what, Any[a isa Symbol ? names[a] : a for a in step.args], length(outputs))
+            for (name, x) in zip(outputs, values)
+                T = get(types, name, nothing)
+                names[name] = T === nothing ? x : as_number!(q, T, x)
+            end
+        end
+    end
+    results = Any[names[n] for n in cut.results]
+    value, partials = results[1], results[2:end]
+    # A graph can return an operand or a number as it is; the value needs its own name.
+    value isa Symbol && !any(a -> a === value, args) || (value = write!(q, identity, value))
+    known!(b, value, ref, args, Any[flag ? popfirst!(partials) : nothing for flag in flags])
+end
+
+"Let the gradient flow through `value` by its known derivatives, from here on."
+function known!(b::Builder, value::Symbol, ref, args::Vector{Any}, partials::Vector{Any})
+    push!(b.active, value)
+    is_array(b.types[value]) && one_size!(b, value, ref, args, Type[atom_type(b, a) for a in args])
+    push!(b.steps, Known(value, args, partials))
+    value
+end
+
+"The `n` results of one operation of a graph: its source taken apart, or a call of the function it is."
+function operation!(b::Builder, op, args::Vector{Any}, n::Int)
+    source = operation_source(op)
+    value = if source === nothing
+        apply!(b, op, reference!(b, op), args, false)
+    else
+        names = Dict{Symbol,Any}(zip(source.names, args))
+        for (name, captured) in pairs(source.captures)
+            names[name] = bound!(b, name, captured)
+        end
+        inside = Scope(names, source.module_)
+        body = source.body
+        while Meta.isexpr(body, :block) && count(a -> !(a isa LineNumberNode), body.args) == 1
+            body = only(a for a in body.args if !(a isa LineNumberNode))
+        end
+        n > 1 && Meta.isexpr(body, :tuple, n) && return Any[lower!(b, inside, a) for a in body.args]
+        lower!(b, inside, body)
+    end
+    n == 1 ? Any[value] : Any[write!(b, getindex, value, k) for k in 1:n]
+end
+
+"The number `x` as a `T`, as `convert` gives it."
+as_number!(b::Builder, T::Type, x::Number) = convert(T, x)
+as_number!(b::Builder, T::Type, x) =
+    atom_type(b, x) === T ? x : write!(b, convert, GlobalRef(parentmodule(T), nameof(T)), x)
+
+"How to name the function `f` in the steps."
+function reference!(b::Builder, f)
+    ref = function_name(f)
+    ref === nothing ? bound!(b, f isa Function ? nameof(f) : :operation, f) : ref
+end
