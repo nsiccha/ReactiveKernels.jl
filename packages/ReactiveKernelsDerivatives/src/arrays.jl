@@ -40,6 +40,23 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Int
     end
     out
 end
+# What was read as `out[i, j]`: a row, a column or a block. (`:` is a function, and Julia compiles
+# a method for one that is only handed on where its type has a name.)
+function add_at!(out::AbstractMatrix, c, i::I, j::J) where {I,J}
+    rows, columns = along(out, 1, i), along(out, 2, j)
+    checkbounds(out, rows, columns)
+    n = length(rows)
+    c isa Number || length(c) == n * length(columns) || sizes_differ(c, view(out, rows, columns))
+    for (before, column) in enumerate(columns)
+        @inbounds for k in 1:n
+            out[rows[k], column] += c isa Number ? c : c[n*(before-1)+k]
+        end
+    end
+    out
+end
+along(out, axis, ::Colon) = 1:size(out, axis)
+along(out, axis, i::Integer) = i:i
+along(out, axis, i) = i
 
 # The same for an entry that is there only if `runs`: one arm of a branch reads it.
 @inline add_if!(out::AbstractVector, runs::Bool, value::Number, index::Integer) =

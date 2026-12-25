@@ -97,6 +97,27 @@ include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
     end
 end
 
+# What reaches a column or a row of a matrix that moves is added to a whole matrix.
+@kernel column_and_row(q::Vector{Float32}, X::Matrix{Float32}, k::Int32) = begin
+    A = X .* q[1] .+ q[2]
+    lp::Float32 = sum(abs2, A[:, k]) + sum(A[1, :] .* X[1, :]) + sum(X[:, 1]) * q[2]
+end
+@testset "parts of a matrix that moves, in WebGPU" begin
+    q, X, k = Float32[1.3, -0.4], Float32[sin(i + 2j) for i in 1:5, j in 1:4], Int32(2)
+    g = gradient_kernel(column_and_row; active = :q, want = :lp)
+    source = wgsl_source(g, q, X, k)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; q, X, k = [k]), 1)
+        value, slope = prepare(g)(q, X, k)
+        @test all(iszero, got["failures"])
+        @test isapprox(only(got["lp"]), value; rtol = 1e-4)
+        @test isapprox(Float32.(vec(got["q_bar"])), slope; rtol = 1e-4)
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end
+
 # What is computed is added up, so that none of it can be left out.
 used(value::Number) = value
 used(both) = first(both) + sum(last(Tuple(both)))

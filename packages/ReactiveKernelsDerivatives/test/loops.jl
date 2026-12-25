@@ -8,6 +8,7 @@ import Enzyme
 module LoopKernels
 using ReactiveKernels
 using ReactiveKernels: rk_log1pexp, _vector_log
+using LinearAlgebra: cholesky, Symmetric, I as unit
 const V, I, M = Vector{Float64}, Vector{Int}, Matrix{Float64}
 
 # --- sums over the passes: value and gradient come from one loop ---
@@ -974,6 +975,182 @@ end
         s
     end
 end
+# A loop over an array that moves, whose size does not.
+@kernel over_a_dotted_array(q::V, x::V) = begin
+    mu = q[1] .+ q[2] .* x
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += sin(mu[i]) * x[i]
+        end
+        s
+    end
+end
+@kernel up_to_its_length(q::V, x::V) = begin
+    mu = q[1] .+ q[2] .* x
+    lp::Float64 = begin
+        s = 0.0
+        for i in 1:length(mu)
+            s += mu[i]^2
+        end
+        s
+    end
+end
+@kernel up_to_its_columns(q::V, x::V) = begin
+    A = (x .* x') .* q[1] .+ q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for j in 1:size(A, 2)
+            s += A[1, j]^2 * x[j]
+        end
+        s
+    end
+end
+@kernel size_by_input(q::V) = begin
+    mu = q[2] .+ zeros(round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]
+        end
+        s
+    end
+end
+# Here the number under the dot is the size: `zeros.(3)` has three entries.
+@kernel size_under_a_dot(q::V) = begin
+    mu = zeros.(round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += q[2] + mu[i]
+        end
+        s
+    end
+end
+@kernel beside_a_ref(q::V, x::V) = begin
+    mu = x .* Ref(2.0) .+ q[1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2 * q[2]
+        end
+        s
+    end
+end
+@kernel beside_a_tuple(q::V, x::V) = begin
+    mu = x .* (1.0, 2.0, 3.0) .* q[1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2 + q[2]
+        end
+        s
+    end
+end
+# A part of an array has the size of its index.
+@kernel beside_a_view(q::V, x::V) = begin
+    mu = q[1] .+ view(q, 1:length(x)) .* x
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2
+        end
+        s
+    end
+end
+@kernel times_a_view(q::V, X::Matrix{Float64}) = begin
+    mu = X * view(q, 1:size(X, 2)) .+ q[end]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += sin(mu[i])
+        end
+        s
+    end
+end
+@kernel over_a_column(q::V, X::Matrix{Float64}) = begin
+    A = X .* q[1] .+ q[2]
+    mu = A[:, 1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2
+        end
+        s
+    end
+end
+@kernel over_a_vec(q::V, X::Matrix{Float64}) = begin
+    mu = vec(X .* q[1]) .+ q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2
+        end
+        s
+    end
+end
+@kernel over_a_factor(q::V, x::V) = begin
+    K = q[1]^2 .* exp.(-(x .- x') .^ 2) + 0.5 * unit
+    mu = cholesky(Symmetric(K)).L * x .+ q[2]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2
+        end
+        s
+    end
+end
+@kernel over_a_solution(q::V, x::V) = begin
+    K = q[1]^2 .* exp.(-(x .- x') .^ 2) + 0.5 * unit
+    mu = cholesky(Symmetric(K)) \ (x .- q[2])
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i] * x[i]
+        end
+        s
+    end
+end
+@kernel view_by_input(q::V, x::V) = begin
+    part = view(x, 1:round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
+@kernel mask_by_input(q::V, x::V) = begin
+    part = x[x .> q[1]]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] * q[2]
+        end
+        s
+    end
+end
+@kernel column_by_input(q::V, x::V) = begin
+    part = zeros(round(Int, q[1]), 2)[:, 1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(part)
+            s += part[i] + q[2]
+        end
+        s
+    end
+end
+@kernel axis_by_input(q::V, x::V) = begin
+    A = q[2] .* x
+    lp::Float64 = begin
+        s = 0.0
+        for i in 1:size(A, round(Int, q[1]))
+            s += q[2]
+        end
+        s
+    end
+end
 end
 
 const LK = LoopKernels
@@ -1052,6 +1229,15 @@ const LOOPS = [
             LK.one_sum_then_function, LK.active_factor, LK.function_in_each_pass,
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
+    ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
+    (LK.beside_a_view, :q, n -> (series(n + 1, 0.4), series(n))),
+    (LK.times_a_view, :q, n -> (series(3, 0.4), [series(n) cos.(series(n))])),
+    (LK.over_a_column, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
+    (LK.over_a_vec, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
+    (LK.over_a_factor, :q, n -> ([0.3, 1.2], series(n))),
+    (LK.over_a_solution, :q, n -> ([0.3, 1.2], series(n))),
+    (LK.beside_a_ref, :q, n -> ([0.3, 1.2], series(n))),
+    (LK.beside_a_tuple, :q, n -> ([0.3, 1.2], series(3, n / 7))),
 ]
 moved_by(x::Number, i, h) = x + h
 moved_by(x::Array, i, h) = (x = copy(x); x[i] += h; x)
@@ -1064,7 +1250,8 @@ bytes_of(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
 
 # The core makes every array anew where a branch gives several names and one arm
 # always throws, also in a kernel written that way by hand.
-const NOT_REUSED = (LK.checks_in_loop,)
+# `Ref(2.0)` is a new object on every call, in the density too.
+const NOT_REUSED = (LK.checks_in_loop, LK.beside_a_ref)
 @testset "loops: $(kernel.want_names[1]) of $k, in $active" for (k, (kernel, active, inputs)) in enumerate(LOOPS)
     ours = prepare(gradient_kernel(kernel; active, want = :lp))
     density = prepare(extract(kernel; want = :lp))
@@ -1157,6 +1344,12 @@ end
     @test occursin("number of passes depends", message(LK.counted_by_input))
     @test occursin("number of passes depends", message(LK.chosen_by_input))
     @test occursin("number of passes depends", message(LK.counts_entries))
+    @test occursin("number of passes depends", message(LK.size_by_input))
+    @test occursin("number of passes depends", message(LK.axis_by_input))
+    @test occursin("number of passes depends", message(LK.size_under_a_dot))
+    for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input)
+        @test occursin("number of passes depends", message(kernel))
+    end
     for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
         @test message(kernel) != "nothing"
     end
