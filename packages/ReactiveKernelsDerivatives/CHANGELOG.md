@@ -37,7 +37,8 @@
   for Julia's own numbers, such as `log(::Float64)`, is not: the gradient keeps the value
   it was written with. A branch on such an answer keeps one side.
 - A called function that writes into an array it is given is refused, whatever its
-  name. The function's own code is read for it, with all that it calls. One of Julia's
+  name, and so is a statement that writes into another statement's array under a name
+  that hides it, as after `v = same(w)`. The function's own code is read for it, with all that it calls. One of Julia's
   or of its standard library is not read: it writes if its name ends in `!`, and only
   reads if Julia proves that or if it is on the package's list of functions that do,
   which has the usual ones for arrays, numbers, matrices and text. A call of any other

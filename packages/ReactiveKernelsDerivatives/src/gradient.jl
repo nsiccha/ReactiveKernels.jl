@@ -82,7 +82,9 @@ body. The gradient holds that body as it is when `gradient_kernel` is called. If
 define the function again, call `gradient_kernel` again too: the old gradient goes on to
 give the old value and the old slope, without an error, where Enzyme follows the new
 definition. A function that writes into an array it is given is refused, whatever its name. One
-that makes its array itself and hands it back is taken. Not found, so that the gradient
+that makes its array itself and hands it back is taken. A statement that writes into the
+array of another statement is refused too, also under a name of its own, such as
+`v = same(w)` where `same` hands back `w`. Not found, so that the gradient
 can be wrong without an error, is a write by a method that the function's code does not
 show: a method of an array type of another package that stands in a field declared
 `AbstractVector`, or your own method of a function such as `==` that Julia's code calls.
