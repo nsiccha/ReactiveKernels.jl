@@ -35,6 +35,10 @@ are recorded in the git history only.
   passes its trailing arguments on to itself, as `f(x, a, rest...) = f(x, rest...) + a`
   does. Each call repeated the whole list for every element, so ten arguments gave
   5.7 million characters.
+- **Fixed, an error for a valid program:** `jax_source` translates a kernel again that
+  gives a kernel object such as `d = lognormal(mu, sigma)` to a `@traceable` function
+  and reads `d` afterwards, as in `log_median(d) * d.scale`. Since 0.2.316 it stopped
+  with "passes `d` to a local function that writes into it", although nothing writes.
 
 ## 0.2.319
 
