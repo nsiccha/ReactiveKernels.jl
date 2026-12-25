@@ -143,9 +143,10 @@
   Enzyme. Of no entries, `maximum(abs, x)` and `maximum(abs2, x)` are 0, as in Julia; the
   others throw the error that Julia throws.
 - A loop or a `scan` may run over `eachcol(A)` or `eachrow(A)`, also where the gradient
-  flows through `A`, read `eachrow(A)[k]`, and run over the entries of such a row. Nothing
-  is copied. A write into such a row, or into `A` while a row is there, is refused, and so
-  is a branch that gives `eachrow(A)`.
+  flows through `A`, also beside other sequences in one `scan`, read `eachrow(A)[k]`, and
+  run over the entries of such a row. Nothing is copied. A write into such a row, or into
+  `A` while a row is there, is refused, and so are a branch that gives `eachrow(A)` and a
+  call that takes all rows at once, such as `sum.(eachrow(A))`.
 - A plate may run over `eachcol(A)` or `eachrow(A)` of a matrix that the gradient flows
   through. A cell can compute elementwise with its column, read an entry of it, take its
   `sum`, `dot`, `maximum`, `minimum` or `logsumexp`, and call a law of it, as in
