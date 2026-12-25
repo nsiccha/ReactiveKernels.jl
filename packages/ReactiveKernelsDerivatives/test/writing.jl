@@ -381,8 +381,13 @@ const OF_CONVERSIONS = Core.eval(Base.__toplevel__, :(module OfConversions
     end
     Base.convert(::Type{Float64}, h::Held) = (h.a[1] = 7.0; 2.0)
     Base.promote_rule(::Type{Held}, ::Type{Float64}) = Float64
+    struct Run
+        a::Vector{Float64}
+    end
+    Base.length(::Run) = 2
+    Base.iterate(r::Run, k = 1) = k > 2 ? nothing : (r.a[1] = 7.0; (r.a[k], k + 1))
     const WRITES = [(x, v) -> (l = [Held(x), 1.0]; l[2] * v), (x, v) -> (l = Float64[Held(x), 1.0]; l[2] * v), (x, v) -> (l = Ref{Float64}(Held(x)); l[] * v),
-        (x, v) -> (l = Tuple{Float64}((Held(x),)); l[1] * v), (x, v) -> (l = NamedTuple{(:a,),Tuple{Float64}}((Held(x),)); l.a * v)]
+        (x, v) -> (l = NamedTuple{(:a, :b)}(Run(x)); l.a * v), (x, v) -> (l = Tuple{Float64}((Held(x),)); l[1] * v), (x, v) -> (l = NamedTuple{(:a,),Tuple{Float64}}((Held(x),)); l.a * v)]
     const READS = [(x, v) -> (l = [x[1], 1]; l[2] * v), (x, v) -> (l = Float64[x[1], 1]; l[2] * v), (x, v) -> (l = [x, x]; sum(l[2]) * v), (x, v) -> (l = Ref(x); sum(l[]) * v),
         (x, v) -> (l = (x, Held(x)); sum(l[1]) * v), (x, v) -> (l = (a = x, b = 1.0); sum(l.a) * v)]
 end))

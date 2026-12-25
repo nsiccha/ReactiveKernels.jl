@@ -374,7 +374,7 @@ end
 end
 @testset "calls: refused in a kernel's own statement for what an object writes, $name" for name in (:under_a_dot, :under_two_dots, :largest,
         :beside_an_array, :when_the_dot_starts, :by_its_own_dots, :by_a_function, :by_an_index, :by_an_operator, :in_a_loop)
-    @test_throws r"writes? into" gradient_kernel(getglobal(WritingKernels, name); active = :q)
+    @test_throws r"writes? into|with Julia's code" gradient_kernel(getglobal(WritingKernels, name); active = :q)
 end
 # `getindex` and `size` of these only read. Another method that Julia calls on its way to a
 # value writes into the data, which the call of each kernel shows.
@@ -412,6 +412,20 @@ for (name, own, method, a) in ((:dots, ARRAY, :(Base.broadcasted(f, s::Own, q) =
         (:turned, PLAIN, :(Base.adjoint(s::Own) = (s.a[1] = 9.0; 2.0)), :(Own(y)' * q[1])),
         (:in_a_text, PLAIN, :(Base.print(io::IO, s::Own) = (s.a[1] = 9.0; print(io, "own"))), :(length("$(Own(y))") * q[1])),
         (:in_a_list, HELD, CONVERT, :([Own(y), 1.0][2] * q[1])), (:in_a_typed_list, HELD, CONVERT, :(Float64[Own(y), 1.0][2] * q[1])),
+        (:entry_type, ARRAY, :(Base.eltype(s::Own) = (s.a[1] = 9.0; Float64)), :(sum(Own(y) .* q))),
+        (:is_it_empty, ARRAY, :(Base.isempty(s::Own) = (s.a[1] = 9.0; false)), :(sum(Own(y) .* q))),
+        (:positions, ARRAY, :(Base.eachindex(::IndexLinear, s::Own) = (s.a[1] = 9.0; eachindex(s.a))), :(sum(Own(y)[1:2] .* q))),
+        (:other_shape, :(struct Own <: AbstractMatrix{Float64}
+            a::Vector{Float64}
+        end), :(Base.size(s::Own) = (2, 1); Base.getindex(s::Own, i::Int, j::Int) = s.a[i];
+            Base.reshape(s::Own, d::Tuple{Vararg{Int}}) = (s.a[1] = 9.0; reshape(s.a, d)); Base.reshape(s::Own, ::Val{N}) where {N} = (s.a[1] = 9.0; reshape(s.a, Val(N)))), :(sum(Own(y)[:] .* q))),
+        (:collected, PLAIN, :(Base.length(s::Own) = 2; Base.eltype(::Type{Own}) = Float64; Base.iterate(s::Own, k = 1) = k > 2 ? nothing : (s.a[1] = 9.0; (s.a[k], k + 1))), :(sum(Own(y) .* q))),
+        (:style_of_a_view, ARRAY, :(struct Mine <: Base.Broadcast.AbstractArrayStyle{1} end; Mine(::Val{1}) = Mine(); Base.Broadcast.BroadcastStyle(::Type{<:SubArray{Float64,1,Own}}) = Mine();
+            Base.similar(bc::Base.Broadcast.Broadcasted{Mine}, ::Type{T}) where {T} = (bc.args[1].parent.a[1] = 9.0; Vector{T}(undef, 2))), :(sum(view(Own(y), 1:2) .* q))),
+        (:in_a_loop, :(struct Own <: AbstractRange{Float64}
+            a::Vector{Float64}
+        end), :(Base.length(s::Own) = 2; Base.first(s::Own) = s.a[1]; Base.last(s::Own) = s.a[2]; Base.step(s::Own) = 1.0; Base.getindex(s::Own, k::Int) = (s.a[1] = 9.0; s.a[k]);
+            Base.iterate(s::Own, k = 1) = k > 2 ? nothing : (s[k], k + 1)), :(t = 0.0; for v in Own(y); t += v * q[1]; end; t)),
         (:entries_of_a_list, ARRAY, :(Base.issorted(s::Own) = (s.a[1] = 9.0; true)), :(count(issorted, [Own(y), y]) * q[1])))
     m = Core.eval(@__MODULE__, Expr(:module, true, Symbol(:Of_, name), Expr(:block, :(using ReactiveKernels))))
     for x in (own, method), s in (Meta.isexpr(x, (:block, :toplevel)) ? x.args : Any[x])
@@ -425,8 +439,9 @@ end
 @testset "calls: refused in a kernel's own statement for a write in another method, $name" for name in sort!(collect(keys(HiddenWrites.CASES)))
     kernel, y = HiddenWrites.CASES[name], [1.5, 2.5]
     Base.invokelatest(kernel, [0.3, 0.8], y)
-    @test y != [1.5, 2.5]
-    @test_throws r"writes? into|it is not known what" gradient_kernel(kernel; active = :q)
+    # Julia calls `isempty` there from 1.12 on.
+    name === :is_it_empty && VERSION < v"1.12" || @test y != [1.5, 2.5]
+    @test_throws r"writes? into|reads a `Own` with Julia's code" gradient_kernel(kernel; active = :q)
 end
 # Objects of the author's that only read, or whose methods Julia does not call there.
 module ReadingKernels
@@ -470,8 +485,14 @@ for (name, a) in pairs((out_of_a_ref = :(q[1] * CONFIG[].scale), an_array_out_of
     end
 end
 end
+# Which methods of such an array Julia calls differs from version to version, so that they
+# only read is not looked into. A gradient that is wrong is worse than none.
+@testset "calls: an array of an own type is refused where Julia's code reads it, $name" for (name, type) in ((:own_array_under_a_dot, "Shifted"), (:around_another, "Around"),
+        (:part_of_an_own_array, "Shifted"))
+    @test_throws "reads a `$type` with Julia's code" gradient_kernel(getglobal(ReadingKernels, name); active = :q)
+end
 @testset "calls: an object that only reads is taken in a kernel's own statement, $name" for name in (:out_of_a_ref, :an_array_out_of_a_ref, :out_of_a_dict,
-        :out_of_a_list, :own_key, :own_array_under_a_dot, :around_another, :own_array_at_an_index, :part_of_an_own_array)
+        :out_of_a_list, :own_key, :own_array_at_an_index)
     compare(getglobal(ReadingKernels, name), [0.3, 0.8], [1.5, 2.5])
 end
 @testset "calls: a function that writes is refused in a kernel too" begin

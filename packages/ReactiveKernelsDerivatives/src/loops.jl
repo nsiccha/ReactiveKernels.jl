@@ -435,6 +435,8 @@ which writes the entry at the position `k`.
 function each_entry!(b::Builder, each)
     T = atom_type(b, each)
     T <: AbstractVector && isconcretetype(T) && eltype(T) <: Number || refuse("a loop over a ", T)
+    own = read_by_own_methods(T)
+    own === nothing || refuse("a loop", by_own_methods(own))
     d = each isa Symbol ? get(b.definitions, each, nothing) : nothing
     passes = write!(b, length, each; base = :n)
     if T <: Base.OneTo || T <: AbstractUnitRange{Int} && d isa Statement && d.f === (:) && d.args[1] === 1

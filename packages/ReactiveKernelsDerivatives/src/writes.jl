@@ -158,7 +158,7 @@ function puts_as_is(f, types)
     fits(E) = all(T -> T <: E, types)
     f === Base.vect && return length(types) < 2 || all(isconcretetype, types) && fits(promote_type(types...))
     f isa Type && f <: Union{Tuple,NamedTuple,Base.RefValue} || return false
-    f isa DataType || return true
+    f isa DataType || return f <: Base.RefValue || fits(Union{Tuple,NamedTuple})
     fits(f <: Base.RefValue ? eltype(f) : f <: NamedTuple ? Union{f,f.parameters[2]} : f)
 end
 calls_nothing_own(f, types, veiled) = f in LOOKS_ONLY && !(f === getproperty && veiled[2]) || is_harmless(f) || puts_as_is(f, types[2:end]) ||
@@ -353,59 +353,36 @@ function has_own_method(callee)
     found = Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found isa Vector && any(m -> !by_convention(m.method.module), found)
 end
-# Whether a signature names a type `O` of the author's, or one of the author's above it.
-names_it(P, O) = P isa TypeVar ? names_it(P.ub, O) : P isa Union ? names_it(P.a, O) || names_it(P.b, O) : P isa UnionAll ? names_it(P.body, O) :
-    P isa Core.TypeofVararg ? isdefined(P, :T) && names_it(P.T, O) : P isa DataType && (is_read(P) && O <: P.name.wrapper || any(Q -> names_it(Q, O), P.parameters))
-# What else Julia's code calls on its way to a value. An author who has a method for one of
-# these does something out of the ordinary, and it is not looked into.
-const ON_THE_WAY = (Base.broadcasted, Base.Broadcast.instantiate, Base.materialize, Base.Broadcast.preprocess, Base.Broadcast.broadcast_unalias, Base.unalias,
-    Base.mightalias, Base.Broadcast.extrude, Base.Broadcast.newindexer, Base.Broadcast.newindex, Base.Broadcast._broadcast_getindex, Base.Broadcast.combine_axes,
-    Base.Broadcast._axes, Base.axes1, checkbounds, checkindex, Base.to_index, to_indices, Base._getindex, Base.unsafe_getindex, Base._unsafe_getindex, copy, copyto!)
-on_the_way(O) = findfirst(f -> any(m -> !by_convention(m.module) && names_it(m.sig, O), methods(f)), ON_THE_WAY)
 """
-What a refusal says if one of the author's methods writes that Julia's dots, or an index,
-call to read a value of type `T`, or `nothing`. That is so for an object of the author's
-and for one of Julia's arrays around such an array, as a view. For what a `Ref`, a list or
-a dictionary holds they call none.
+The type of the author's whose methods Julia's code calls to read a value of type `T`, or
+`nothing`: `T` itself, or an array inside one of Julia's, as in a view. For what a `Ref`, a
+list or a dictionary holds Julia calls none.
 """
-function why_reading_writes(T, dotted::Bool, around = ())
+function read_by_own_methods(T)
     T isa Type && !(T <: Union{Function,Type}) || return nothing
-    read = is_read(T) ? Any[T] : T <: Union{Array,Base.RefValue,AbstractDict,Tuple,NamedTuple} ? Any[] :
-        T <: AbstractArray ? filter(O -> O <: AbstractArray, own_data_in(T)) : own_data_in(T)
-    for O in read
-        isconcretetype(O) || return string(" reads a `", type_text(O), "`, and it is not known what that does")
-        other = on_the_way(O)
-        other === nothing || return string(" reads a `", type_text(O), "`, and it is not known what its method for `", nameof(ON_THE_WAY[other]), "` does")
-        calls = Any[]
-        if O <: AbstractArray
-            N = ndims(O)
-            append!(calls, ((getindex, O, ntuple(_ -> Int, N)...), (getindex, O, Int), (getindex, O, CartesianIndex{N}), (size, O), (size, O, Int), (axes, O),
-                (axes, O, Int), (length, O), (eachindex, O), (IndexStyle, O), (IndexStyle, Type{O}), (similar, O, Type{eltype(O)}, Dims{1}), (similar, O, Type{eltype(O)}, Dims{N})))
-        end
-        # A key of a dictionary, and what is read as a `Ref` is.
-        O <: AbstractArray || append!(calls, ((getindex, O), (hash, O), (hash, O, UInt), (isequal, O, O), (==, O, O)))
-        dotted && append!(calls, ((Base.broadcastable, O), (Base.dataids, O), (Base.unaliascopy, O), (Base.Broadcast.BroadcastStyle, Type{O})))
-        for (f, operands...) in calls
-            callee = Tuple{Core.Typeof(f),operands...}
-            why = has_own_method(callee) ? why_it_writes(callee, around) : nothing
-            why === nothing || return string(" reads a `", type_text(O), "`, and `", nameof(f), "`", why)
-        end
-        dotted || continue
-        given = Core.Compiler.return_type(Tuple{typeof(Base.broadcastable),O})
-        # One of the author's for which Julia has no array is collected first.
-        why = given === O || given <: Union{Array,Ref,Tuple,Number} ? nothing : isconcretetype(given) && is_read(given) ? why_reading_writes(given, true, around) :
-            why_it_writes(Tuple{typeof(Base.broadcastable),O}, around)
-        why === nothing || return why
-    end
-    nothing
+    is_read(T) && return T
+    T <: Union{Array,Base.RefValue,AbstractDict,Tuple,NamedTuple} && return nothing
+    own = T <: AbstractArray ? filter(O -> O <: AbstractArray, own_data_in(T)) : own_data_in(T)
+    isempty(own) ? nothing : first(own)
 end
-type_text(T) = nameof(Base.unwrap_unionall(T))
-# An object that brings its own way to run the dots is handed all of the operands.
-function runs_the_dots(T)
-    is_read(T) && !(T <: Function) || return false
-    given = Core.Compiler.return_type(Tuple{typeof(Base.broadcastable),T})
-    style = Core.Compiler.return_type(Tuple{Type{Base.Broadcast.BroadcastStyle},Type{given}})
-    !isconcretetype(style) || !isempty(own_data_in(style))
+# A name in an object, as in `Key(:a)`, is no array, though Julia stores it by its address.
+holds_what_can_be_written(T) = can_be_written(T) && !(isconcretetype(T) && !ismutabletype(T) && !any(holds_what_can_be_written, fieldtypes(T)))
+# Which methods Julia calls for it differs from version to version, so none is looked into.
+by_own_methods(O) = string(" reads a `", nameof(Base.unwrap_unionall(O)), "` with Julia's code, which may call any method of that type")
+"What a refusal says about an operand of type `T` under a dot, or `nothing`."
+function why_not_under_a_dot(T, around)
+    O = read_by_own_methods(T)
+    O === nothing && return nothing
+    # Julia runs over what the author's `broadcastable` gives, such as a `Ref` of the object.
+    callee = Tuple{typeof(Base.broadcastable),O}
+    if O === T && !(O <: AbstractArray) && has_own_method(callee)
+        given = Core.Compiler.return_type(callee)
+        isconcretetype(given) && read_by_own_methods(given) === nothing && !has_own_method(Tuple{Type{Base.Broadcast.BroadcastStyle},Type{given}}) &&
+            return why_it_writes(callee, around)
+    end
+    # A number that holds no array can hand none on.
+    O <: Number && !holds_what_can_be_written(O) && return nothing
+    by_own_methods(O)
 end
 # Where the statement that is written stands: in the kernel, and in the functions it is in.
 code_around(b::Builder) = Module[b.mod; [home_of(Core.Typeof(first(key))) for key in get(task_local_storage(), OPEN_CALLS, ())]]
@@ -416,10 +393,12 @@ function why_it_writes(b::Builder, f, args, dotted::Bool)
     Union{} in types && return nothing
     if dotted
         for T in types
-            why = why_reading_writes(T, true, around)
+            why = why_not_under_a_dot(T, around)
             why === nothing || return why
         end
-        why = any(runs_the_dots, types) ? why_it_writes(Tuple{typeof(Base.broadcasted),Core.Typeof(f),types...}, around) : nothing
+        # The author can have a method for the dots themselves.
+        callee = Tuple{typeof(Base.broadcasted),Core.Typeof(f),types...}
+        why = has_own_method(callee) ? why_it_writes(callee, around) : nothing
         why === nothing || return why
     end
     # A dot hands on the entries, and what a `Ref` holds.
@@ -441,12 +420,15 @@ function why_an_index_writes(b::Builder, args)
     # An operand that always throws, as above.
     Union{} in types && return nothing
     callee = Tuple{typeof(getindex),types...}
+    # The author's own method for these operands is read.
+    has_own_method(callee) && return why_it_writes(callee, around)
     # `T[a, b]` converts what it is given.
-    why = has_own_method(callee) || types[1] <: Type || !(types[1] <: AbstractDict) && leaves_open(types[1]) ? why_it_writes(callee, around) : nothing
+    why = types[1] <: Type || !(types[1] <: AbstractDict) && leaves_open(types[1]) ? why_it_writes(callee, around) : nothing
     why === nothing || return why
     for T in types
-        why = why_reading_writes(T, false, around)
-        why === nothing || return why
+        O = read_by_own_methods(T)
+        # The key of a dictionary is all that the methods for it are given.
+        O === nothing || types[1] <: AbstractDict && !holds_what_can_be_written(O) || return by_own_methods(O)
     end
     nothing
 end
