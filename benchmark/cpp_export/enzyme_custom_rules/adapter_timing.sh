@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: adapter_timing.sh <dir holding wss.cpp and plate.cpp> <LLVMEnzyme-21.so>
 # wss.cpp and plate.cpp are `cpp_source` exports of `adapter_model` (name=:wss)
-# and `adapter_plate_model` (name=:plate) from test/test_cpp_rule_adapters.jl.
+# and `adapter_plate_model` (name=:plate) from packages/ReactiveKernelsCpp/test/test_cpp_rule_adapters.jl.
 # Builds the timing driver twice, with the rules' registrations and without
 # them (static Enzyme then differentiates each rule's primal), and times one
 # gradient for n in 16, 128, 1024, 8192.

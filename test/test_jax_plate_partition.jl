@@ -1,7 +1,7 @@
 # `plate_partition` in JAX: the cells one label holds, summed. The key is
 # prepared data (`prepare_data` sorts its rows once) or an argument.
 module JAXPlatePartitionTests
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 import Enzyme
 using DifferentiationInterface: AutoEnzyme
 include("jax_python.jl")

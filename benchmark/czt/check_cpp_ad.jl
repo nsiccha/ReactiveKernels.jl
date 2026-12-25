@@ -1,7 +1,7 @@
 # Include check_integration.jl first. Match the plugin to clang/opt 21.
 # See README.md for the plugin versions tested on each entry.
 module CZTCppDerivativeChecks
-using ReactiveKernels, FourierTools, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, FourierTools, Test, Libdl
 using ..CZTIntegrationChecks: transform
 
 function with_library(test, dir, plugin, stem, source)

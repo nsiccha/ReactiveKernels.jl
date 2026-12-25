@@ -1,5 +1,5 @@
 module RuntimeDefinitionTests
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 import Enzyme
 const RK = ReactiveKernels
 

@@ -1,5 +1,5 @@
 module CZTCompilerRecordTests
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 include(joinpath(@__DIR__, "jax_python.jl"))
 
 @traceable function complex_copy(x)

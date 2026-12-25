@@ -7,7 +7,7 @@ module LoopIterationTests
 # assignment (`_single_loop_iterations`, codegen.jl). The block form is built
 # by hand below, so the checks run on every Julia version, not only where
 # hygiene makes it.
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, jax_source, compile
 include("jax_python.jl")
 

@@ -5,7 +5,7 @@ module LoopVariableTests
 # the body declares `local` ends with the pass, whatever it names outside the
 # loop. The JAX and C++ of each program give the numbers of `prepare`.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 include("jax_python.jl")
 
 const PROGRAMS = Pair{Symbol,Any}[]

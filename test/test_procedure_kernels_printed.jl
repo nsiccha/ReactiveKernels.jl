@@ -5,7 +5,7 @@ module ProcedureKernelsPrintedTests
 # are entered as their driver enters them. The methods with mapped kernels also
 # run in JAX as one kernel, and one is differentiated natively and in JAX.
 
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 using ReactiveKernels: cpp_entry
 using ReactiveKernels.Procedures
 using DifferentiationInterface: AutoEnzyme
