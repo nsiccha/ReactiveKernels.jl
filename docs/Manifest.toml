@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "d59457f33cfa5a1970ec08ae7fbd2ac36c0aa599"
+project_hash = "57bdfe53fa69e9e9da2bfc3be07c8d41b6dc5d6f"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -1169,7 +1169,7 @@ version = "1.6.0"
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
 path = ".."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.306"
+version = "0.2.335"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1205,7 +1205,21 @@ version = "0.2.306"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.45"
+version = "0.1.51"
+weakdeps = ["ReactiveKernelsFlatPPL"]
+
+    [deps.ReactiveKernelsDistributionKernels.extensions]
+    ReactiveKernelsDistributionKernelsFlatPPLExt = "ReactiveKernelsFlatPPL"
+
+[[deps.ReactiveKernelsFlatPPL]]
+deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels"]
+path = "../packages/ReactiveKernelsFlatPPL"
+uuid = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
+version = "0.1.4"
+weakdeps = ["SpecialFunctions"]
+
+    [deps.ReactiveKernelsFlatPPL.extensions]
+    ReactiveKernelsFlatPPLSpecialFunctionsExt = "SpecialFunctions"
 
 [[deps.ReactiveKernelsJS]]
 deps = ["LinearAlgebra", "Random", "ReactiveKernels"]

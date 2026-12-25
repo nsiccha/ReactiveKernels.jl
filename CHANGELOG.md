@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.335
+
+- **Breaking:** FlatPPL is now a package of its own, `ReactiveKernelsFlatPPL`
+  under `packages/`. Add it to your project and write
+  `using ReactiveKernelsFlatPPL` before `flatppl_source` or `flatppl_segments`.
+  Without it, both stop with an error that says so.
+- **Breaking:** the private names of the FlatPPL back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsFlatPPL`:
+  `translate_call` for `_flatppl_function_call`, `valid_in_arm` for
+  `_flatppl_valid_in_arm`, `elementwise` for `_flatppl_elementwise` and
+  `translate_input` for `_flatppl_input`.
+- A change to the FlatPPL back end no longer makes ReactiveKernels compile again
+  in a checkout. The generated programs are unchanged.
+
 ## 0.2.334
 
 - **Fixed, an input was overwritten:** on Julia 1.11 and later, `prepare_into` refuses an

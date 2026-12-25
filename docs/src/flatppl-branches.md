@@ -9,7 +9,7 @@ translates it to FlatPPL. This page continues the
 Keep support checks in the kernel, as in this exponential log density.
 
 ```@example flatppl_branches
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsFlatPPL
 @kernel exponential_score(x, scale) = begin
     log_scale = log(scale)
     score = x < 0 ? -Inf : -log_scale - x / scale

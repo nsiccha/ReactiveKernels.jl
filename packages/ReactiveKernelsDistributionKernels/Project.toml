@@ -1,7 +1,7 @@
 name = "ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.50"
+version = "0.1.51"
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -9,13 +9,19 @@ LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 
+[weakdeps]
+ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
+
+[extensions]
+ReactiveKernelsDistributionKernelsFlatPPLExt = "ReactiveKernelsFlatPPL"
 
 [compat]
 DifferentiationInterface = "0.7"
 Enzyme = "0.13"
 LogExpFunctions = "0.3, 1.0.2"
 MutatingFunctions = "0.1.6"
-ReactiveKernels = "0.2.306"
+ReactiveKernels = "0.2.335"
+ReactiveKernelsFlatPPL = "0.1.4"
 SpecialFunctions = "2"
 julia = "1.10"
 
@@ -28,7 +34,8 @@ Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
+ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["ADTypes", "DifferentiationInterface", "Distributions", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsJS", "Test"]
+test = ["ADTypes", "DifferentiationInterface", "Distributions", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS", "Test"]
