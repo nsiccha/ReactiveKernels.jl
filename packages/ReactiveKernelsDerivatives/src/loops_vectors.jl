@@ -71,6 +71,21 @@ function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
 end
 is_copy(s) = s isa Statement && s.f === copy && !s.dotted && length(s.args) == 1 && only(s.args) isa Symbol
 
+"""
+Whether the array `x` of a pass is `like` with more entries behind or before it, `[x; y[t]]`,
+also with elementwise steps around it. A window that moves, `[x[2:end]; y[t]]`, is not.
+"""
+function longer(b::Builder, x, like, asked = Set{Symbol}())
+    x isa Symbol && is_array(atom_type(b, x)) || return false
+    root = size_name(b, x)
+    # After `g = [z; y[t]]` and `g .+ z`, which throws, `z` has the size of `g`, which is made of `z`.
+    root in asked && return false
+    push!(asked, root)
+    s = get(b.definitions, root, nothing)
+    s isa Statement && s.f === vcat && length(s.args) > 1 &&
+        any(a -> a isa Symbol && is_array(atom_type(b, a)) && (size_name(b, a) === like || longer(b, a, like, asked)), s.args)
+end
+
 "`loop!` where some of the `seeds` are vectors."
 function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
@@ -95,11 +110,15 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
         foreach((m, j) -> values[j] = column!(inner, m, k, j), rooms, of)
         after = write!(inner, +, k, 1; base = :next)
         next = body(inner, k, values)
-        for (m, j, T) in zip(rooms, of, kinds)
+        # Asked before the first column is written: that changes what a name is made of.
+        gets_longer = Bool[longer(inner, next[j], size_name(inner, values[j])) for j in of]
+        for (m, j, T, more) in zip(rooms, of, kinds, gets_longer)
             x = next[j]
             V = atom_type(b, x)
             V <: AbstractVector && eltype(V) === T ||
                 refuse("a loop in which `", bases[j], "` is a ", atom_type(b, seeds[j]), " and then a ", V)
+            # All of them stand in one matrix.
+            more && refuse("a loop in which the vector `", bases[j], "` gets longer; fill an array that has its last length from the start")
             # The next pass would write into the vector that this one hands on.
             isdisjoint(memory(inner, x), stored_arrays(inner.steps)) || refuse("a loop that hands on `", x, "`, a vector it writes into; hand on a copy")
             alone = length(findall(l -> next[l] === x, of)) == 1

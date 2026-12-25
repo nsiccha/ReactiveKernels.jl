@@ -30,9 +30,10 @@ kernel calls, plates and `for` loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
   or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
-  carry numbers from one pass to the next and write into arrays that their statement
-  makes with `zeros`, `ones`, `fill` or `copy`. The number of passes is data. So is
-  that of a `scan`, whose carry and output are numbers.
+  carry numbers from one pass to the next, and vectors that keep their length, and write
+  into arrays that their statement makes with `zeros`, `ones`, `fill` or `copy`. The
+  number of passes is data. So is that of a `scan`, which may carry the same and whose
+  output is numbers.
 - **Plates** have cells that give one number each. A cell can decide a branch for
   itself, read entries of vectors and matrices, run over a row of data, also where the
   rows have different lengths, and contain another plate. What the cells share runs
@@ -55,11 +56,11 @@ A factor that all entries share is multiplied with the sum over the entries, not
 each entry. With `n` entries the slope can therefore be infinite or `NaN` where a number
 on the way to it, for one entry, is within a factor of `n` of the largest one.
 
-A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
-`history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate
-over the vectors of a list in `active`, other factorizations and functions that have no
-known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names
-them.
+A loop whose number of passes depends on `active`, a `while` loop, `break`, a vector
+that gets longer from pass to pass, as in `x = [x; y[t]]`, a scan's `history`, a loop or
+a scan in the cell of a plate, a cell that gives an array, a plate over the vectors of a
+list in `active`, other factorizations and functions that have no known derivative and
+cannot be taken apart raise a [`GradientError`](@ref) that names them.
 
 The matrices of one elementwise expression must have one size, and so must the
 arrays of one plate and of one dotted call of a function. In an expression a vector, `x'`, or a `sum`, `logsumexp`,
