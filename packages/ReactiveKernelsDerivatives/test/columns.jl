@@ -316,6 +316,33 @@ end
     missing_there = Expr(:call, GlobalRef(Base, :!), :(there[k]))
     @test keeps(:(s = s + x[k])) && keeps(:(s = s + $(missing_there))) && keeps(Expr(:call, !, :(there[k])))
     @test !keeps(:(x[k] = s)) && !keeps(:(x[k] += s)) && !keeps(:(s = sum(sin.(row)))) && !keeps(Expr(:call, Symbol(".*"), :row, :w))
-    @test !keeps(Expr(:call, GlobalRef(Base, :copy), :row))
+    @test !keeps(Expr(:call, GlobalRef(Base, :copy), :row)) && !keeps(:(s = s + sum(copy(row))))
     @test !keeps(Expr(:call, GlobalRef(D, :add_at!), :x, :s, :k, :(:))) && !keeps(Expr(:call, D.add_at!, :x, :s, :k, :(:)))
+end
+# The number of passes comes from the size of an array that is given its size as numbers or as a tuple.
+module SizesInATuple
+using ReactiveKernels
+const V = Vector{Float64}
+const SIZED = (by_colon = :(reshape(x[x .> q[1]], :, 1)), colon_in_tuple = :(reshape(x[x .> q[1]], (:, 1))), zeros_by_tuple = :(zeros((round(Int, q[1]), 1))),
+    fill_by_tuple = :(fill(1.0, (round(Int, q[1]), 1))), fixed = :(reshape(x .* q[1], (:, 1))), fixed_by_length = :(zeros((length(x), 1))))
+for (name, array) in pairs(SIZED)
+    @eval @kernel $name(q::V, x::V) = begin
+        lp::Float64 = begin
+            r = $array
+            s = 0.0
+            for i in 1:size(r, 1)
+                s += q[1] * i
+            end
+            s
+        end
+    end
+end
+end
+@testset "a number of passes from a size in a tuple: $name" for name in keys(SizesInATuple.SIZED)
+    kernel = getglobal(SizesInATuple, name)
+    if startswith(string(name), "fixed")
+        @test prepare(gradient_kernel(kernel; active = :q, want = :lp))([2.0], [1.0, 2, 3]) == (12.0, [6.0])
+    else
+        @test_throws "number of passes depends" gradient_kernel(kernel; active = :q, want = :lp)
+    end
 end

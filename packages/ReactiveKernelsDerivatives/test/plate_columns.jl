@@ -11,7 +11,7 @@ module ColumnPlates
 import ..@both
 using ReactiveKernels, LinearAlgebra
 using LogExpFunctions: logsumexp, logistic
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: categorical_logit, categorical_logit_ref
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: categorical_logit, categorical_logit_ref, normal
 const V, M = Vector{Float64}, Matrix{Float64}
 const V32, M32 = Vector{Float32}, Matrix{Float32}
 # The law of a class for each column, as in a regression with several classes.
@@ -103,7 +103,77 @@ end
         categorical_logit_ref(column).logpdf(class)
     end)
 end
-const KERNELS = (; weights, shared_work, decides, decides_by_row, reference, classes, shares, by_entries, by_row, far_out, two_matrices, used_outside)
+# A law of numbers for each entry of a column.
+@kernel law_of_entries(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), y) do column, k
+        sum(normal(q[2] * k, 1.5).logpdf.(column))
+    end)
+end
+const KERNELS = (; law_of_entries, weights, shared_work, decides, decides_by_row, reference, classes, shares, by_entries, by_row, far_out, two_matrices, used_outside)
+# What a cell makes from a shared branch has an entry for each cell, not for each row.
+@kernel after_a_choice(q::V, X::M) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A)) do column
+        t = sum(column) * (q[2] > 0 ? q[2] : 1.0)
+        exp(t)
+    end)
+end
+@kernel after_a_choice_twice(q::V, X::M) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A)) do column
+        t = sum(column) * (q[2] > 0 ? q[2] : 1.0)
+        t * sum(column)
+    end)
+end
+# Without a dot this `exp` is that of the matrix.
+@kernel of_a_matrix_exponential(q::V, X::M, Y::M) = begin
+    E = exp(Y)
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(E), eachcol(A)) do e, a
+        log(sum(e)) * sum(a) * q[2]
+    end)
+end
+# The core keeps a sum of powers finite where the cell takes the `exp`, and nowhere else.
+@kernel exp_outside(q::V, X::M) = begin
+    E = exp.(X .* q[1])
+    lp::Float64 = sum(plate(eachcol(E)) do e
+        log(sum(e)) * q[2]
+    end)
+end
+@kernel sum_outside(q::V, X::M) = begin
+    s = vec(sum(exp.(X .* q[1]); dims = 1))
+    lp::Float64 = sum(plate(s) do x
+        log(x) * q[2]
+    end)
+end
+@kernel chosen(q::V, X::M, c::Bool) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A)) do column
+        z = c ? 2 .* column : 3 .* column
+        sum(z) * q[2]
+    end)
+end
+@kernel chosen_of_data(q::V, X::M, Y::M, c::Bool) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), eachcol(Y)) do column, y
+        z = c ? 2 .* y : 3 .* y
+        sum(z) * sum(column) * q[2]
+    end)
+end
+# `dot` repeats no entry, also where no gradient flows into it.
+@kernel dot_with_a_vector(q::V, X::M, Y::M, a::V) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), eachcol(Y)) do column, y
+        dot(y, a) * sum(column) * q[2]
+    end)
+end
+@kernel dot_of_columns(q::V, X::M, Y::M, Z::M) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), eachcol(Y), eachcol(Z)) do column, y, z
+        dot(y, z) * sum(column) * q[2]
+    end)
+end
 @kernel gives_a_column(q::V, X::M) = begin
     A = X .* q[1]
     lp::Float64 = sum(sum(plate(eachcol(A)) do column
@@ -173,4 +243,33 @@ end
     @test_throws GradientError gradient_kernel(ColumnPlates.gives_a_column; active = :q)
     @test_throws DimensionMismatch prepare(gradient_kernel(ColumnPlates.one_length_too_many; active = :q))([1.0], A, [1, 2])
     @test_throws DimensionMismatch prepare(gradient_kernel(ColumnPlates.by_entries; active = :q))([1.0, 2.0], A, [1, 2, 1], [1.0])
+end
+@testset "columns: what the cell makes, and what comes from outside" begin
+    P = ColumnPlates
+    q, X, none, single = [0.3, 1.4], [0.1 2; 3 0.5; -1 0.2], zeros(3, 0), zeros(1, 0)
+    both(kernel) = prepare(gradient_kernel(kernel; active = :q, want = :lp)), prepare(kernel; want = :lp)
+    function agrees(kernel, args...)
+        g, f = both(kernel)
+        value, slope = g(args...)
+        isapprox(value, f(args...); atol = 1e-14) && close_to(slope, difference(f, args, 1); tolerance = 1e-6)
+    end
+    for kernel in (P.after_a_choice, P.after_a_choice_twice), A in (X, none, single)
+        @test agrees(kernel, q, A)
+    end
+    @test agrees(P.of_a_matrix_exponential, q, X[1:2, :], [0.0 1; 0 0])
+    for c in (true, false)
+        @test agrees(P.chosen, q, X, c) && agrees(P.chosen, q, none, c)
+        @test agrees(P.chosen_of_data, q, X, 2 .* X, c) && agrees(P.chosen_of_data, q, none, none, c)
+    end
+    for kernel in (P.exp_outside, P.sum_outside)
+        @test agrees(kernel, q, X)
+        g, f = both(kernel)
+        @test first(g([1.0, 1.0], [800.0 1; 800 2])) == f([1.0, 1.0], [800.0 1; 800 2]) == Inf
+    end
+    @test agrees(P.dot_with_a_vector, q, X, 2 .* X, [1.0, 2, 3]) && agrees(P.dot_of_columns, q, X, 2 .* X, X)
+    for (kernel, args) in ((P.dot_with_a_vector, (X, X, [2.0])), (P.dot_with_a_vector, (X, X[1:1, :], [1.0, 2])), (P.dot_of_columns, (X, X, X[1:1, :])))
+        g, f = both(kernel)
+        @test_throws DimensionMismatch f(q, args...)
+        @test_throws DimensionMismatch g(q, args...)
+    end
 end

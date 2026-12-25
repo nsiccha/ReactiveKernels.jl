@@ -3,10 +3,15 @@
 # steps over those entries, as if its author had dotted it: the reverse, the
 # simplifications and the printers then take it like any other step.
 
-"What a name holds inside a cell: the cell's own entry of the array `name`."
+"""
+What a name holds inside a cell: the cell's own entry of the array `name`. Where the cell
+has added up its own `exp.(column)`, `log_of` is the matrix of those columns.
+"""
 struct Each
     name::Symbol
+    log_of::Union{Nothing,Symbol}
 end
+Each(name::Symbol) = Each(name, nothing)
 atom_type(b::Builder, a::Each) = eltype(b.types[a.name])
 is_active(b::Builder, a::Each) = a.name in b.active
 whole(a::Each) = a.name
@@ -183,14 +188,15 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
     # for them without a cell.
     given, names, instead = Any[], Symbol[], Any[]
     is_made(a) = a isa Symbol && a in made
-    function through(a)
+    # Beside columns, a vector that the cells share has an entry for each row.
+    function through(a, columns = matrix_of_columns(values))
         k = findfirst(x -> x === a, given)
         k === nothing || return names[k]
         T = atom_type(b, a)
         name = fresh!(b, a isa Symbol ? a : :shared)
         b.types[name] = T
         is_active(b, a) && push!(b.active, name)
-        push!(instead, without_entries!(none, T, like, matrix_of_columns(values)))
+        push!(instead, without_entries!(none, T, like, columns))
         push!(given, a)
         push!(names, name)
         name
@@ -212,7 +218,7 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
             is_made(whole(a)) || return a
             a isa Column && refuse("a column that a cell of a plate makes from what all cells share")
             a isa Each || return through(a)
-            Each(shaped_like!(b, through(a.name), like))
+            Each(shaped_like!(b, through(a.name, nothing), like))
         end)
     end
     if !isempty(names)

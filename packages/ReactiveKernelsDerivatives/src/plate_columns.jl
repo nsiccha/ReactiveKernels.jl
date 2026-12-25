@@ -5,14 +5,17 @@
 
 """
 What a name holds inside a cell: the cell's own column, of type `T`, of the matrix `name`.
-`cells` is the range of the numbers of the cells, and `each` what the plate runs over.
+`cells` is the range of the numbers of the cells, and `each` what the plate runs over. Where
+the cell has made it by `exp.(column)`, `log_of` is the matrix of those columns.
 """
 struct Column
     name::Symbol
     T::Type
     cells::Symbol
     each::Symbol
+    log_of::Union{Nothing,Symbol}
 end
+Column(name, T, cells, each) = Column(name, T, cells, each, nothing)
 atom_type(::Builder, a::Column) = a.T
 is_active(b::Builder, a::Column) = a.name in b.active
 whole(a::Column) = a.name
@@ -43,15 +46,11 @@ beside_columns!(b::Builder, ref, args) = Any[
     a isa Column || is_number(atom_type(b, a)) || atom_type(b, a) <: Union{Type,AbstractVector{<:Number}} ? whole(a) :
     refuse_without_loop(show_call(ref, true), " of a ", atom_type(b, a), " and a column in the cell of a plate") for a in args]
 
-# `log(sum(exp.(column)))` is finite where the `exp` of an entry is not: the core computes a cell so.
+# `log(sum(exp.(column)))` is finite where the `exp` of an entry is not: the core computes a
+# cell so. It does not where the `exp` or the sum was taken outside the plate.
 function log_of_column_sums!(b::Builder, args)
-    entries = length(args) == 1 && args[1] isa Each ? args[1].name : return nothing
-    for f in (vec, totals_of_columns, exp)
-        s = get(b.definitions, entries, nothing)
-        s isa Statement && s.f === f || return nothing
-        entries = only(s.args)
-    end
-    Each(shaped_like!(b, write!(b, vec, write!(b, logsumexp_of_columns, entries)), args[1].name))
+    length(args) == 1 && args[1] isa Each && args[1].log_of !== nothing || return nothing
+    Each(shaped_like!(b, write!(b, vec, write!(b, logsumexp_of_columns, args[1].log_of)), args[1].name))
 end
 
 """
@@ -68,19 +67,25 @@ over_all_cells(values) = any(a -> a isa Column, Base.values(values)) ?
 function call_with_columns!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base = :v)
     like = the_column(args).cells
     number(name) = Each(shaped_like!(b, name, like))
-    dotted && return column_like(b, call!(b, f, ref, beside_columns!(b, ref, args); dotted = true, base), args)
+    if dotted
+        made = column_like(b, call!(b, f, ref, beside_columns!(b, ref, args); dotted = true, base), args)
+        return f === exp ? Column(made.name, made.T, made.cells, made.each, only(args).name) : made
+    end
     a = args[1]
     if f === convert && length(args) == 2 && args[2] isa Column && (T = type_named(b, a); T <: AbstractVector && eltype(T) === eltype(args[2].T))
-        return Column(args[2].name, T, like, args[2].each)
+        return Column(args[2].name, T, like, args[2].each, args[2].log_of)
     elseif length(args) == 1 && f in (sum, maximum, minimum, largest_from_zero, logsumexp, shifted_logsumexp)
         along = OVER_AN_AXIS[f === shifted_logsumexp ? logsumexp : f][1]
-        return number(write!(b, vec, write!(b, along, a.name); base))
+        total = number(write!(b, vec, write!(b, along, a.name); base))
+        return f === sum ? Each(total.name, a.log_of) : total
     elseif length(args) == 1 && f === length
         return write!(b, size, a.name, 1; base)
     elseif length(args) == 2 && f === getindex && a isa Column && (I = atom_type(b, args[2])) <: Integer && I !== Bool
         return number(write!(b, column_entries, a.name, whole(args[2]); base))
     elseif length(args) == 2 && f === LinearAlgebra.dot && all(x -> atom_type(b, x) <: AbstractVector, args)
-        return call_with_columns!(b, sum, GlobalRef(Base, :sum), Any[call_with_columns!(b, *, GlobalRef(Base, :*), args, true)], false; base)
+        total = call_with_columns!(b, sum, GlobalRef(Base, :sum), Any[call_with_columns!(b, *, GlobalRef(Base, :*), args, true)], false)
+        # The product repeats an axis of length 1, and `dot` does not.
+        return number(write!(b, with_rows_of, total.name, whole(args[1]), whole(args[2]); base))
     end
     refuse_without_loop(show_call(ref, false), " of a column in the cell of a plate, where the gradient flows through the matrix")
 end

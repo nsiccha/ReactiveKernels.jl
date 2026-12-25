@@ -113,6 +113,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
             of(a, k) = a isa Parts ? a.atoms[k] : a
             return like(whole, Any[give(name, map(a -> of(a, k), atoms)) for (k, name) in enumerate(part_names(base, whole))])
         end
+        any(a -> a isa Column, atoms) && refuse_without_loop("a branch that gives a column in the cell of a plate")
         # In the cell of a plate, one arm can give the same in every cell.
         cells = findfirst(a -> a isa Each, atoms)
         every = cells === nothing ? nothing : size_name(b, atoms[cells].name)

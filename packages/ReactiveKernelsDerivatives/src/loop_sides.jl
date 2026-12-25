@@ -30,10 +30,11 @@ marked(x::Expr) = any_part(uses_memory, x) ? unmarked(x) : x
 # `a[i] = value`, `add_at!(a, row, k, :)`, and `sin.(row)`, `row .* row` or `copy(row)`, which are arrays of their own.
 function uses_memory(x::Expr)
     x.head === :call || return x.head in (:(=), :(+=)) && Meta.isexpr(x.args[1], :ref) || x.head === :. && Meta.isexpr(x.args[end], :tuple)
+    # A function stands there as a plain name if it means the same in the author's module.
     f = x.args[1]
-    f isa Symbol && return Base.isoperator(f) && startswith(string(f), '.')
-    f isa GlobalRef && (f = getglobal(f.mod, f.name))
-    changes_its_operands(f) || any(g -> g === f, MAKES_ARRAY)
+    name = f isa GlobalRef ? f.name : f isa Function ? nameof(f) : f
+    name isa Symbol || return false
+    Base.isoperator(name) ? startswith(String(name), '.') : endswith(String(name), '!') || any(g -> nameof(g) === name, MAKES_ARRAY)
 end
 unmarked(x) = x
 unmarked(x::Expr) = Expr(x.head, (unmarked(a) for a in x.args if a != SIMD)...)
