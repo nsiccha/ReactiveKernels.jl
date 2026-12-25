@@ -58,7 +58,11 @@
   Julia version later than 1.13, a function that gives whole numbers from what the
   gradient flows through is refused, unless it reads only a shape, such as `length`.
   On every version so is one that uses `unique`, or puts whole numbers into a `Set`
-  or a `Dict`, and on 1.11 to 1.13 one that uses `push!` on an array of them.
+  or a `Dict`, takes a function out of an array, and on 1.11 to 1.13 one that uses
+  `push!` on an array of them. Not found, and then given a gradient of 0, are the
+  bits that a method of your own for one of Julia's functions, such as
+  `Base.Float64(x::Mine)`, puts into a floating-point number, where Julia's code
+  calls it, as `sum` does.
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.

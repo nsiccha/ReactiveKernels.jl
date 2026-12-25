@@ -59,6 +59,7 @@ Whatever is not known here counts as handing them out, also an error while the c
 The trail ends in a floating-point number that is made from the bits, as every `log`
 makes one, though all 32 bits of a `Float32` fit into a `Float64`. A function outside
 of Julia itself that asks for the bits is therefore refused whatever it does with them.
+`author_reads_bits` says which functions that does not reach.
 """
 function takes_bits(sig)
     f = called_function(sig)
@@ -84,6 +85,10 @@ Whether a function outside of Julia itself, the called one or one that it calls 
 hands on, applies a reader of bits to a floating-point value or is given bits by a
 function of Julia's. What it does with them then does not matter. The code is read
 before functions are inlined, where a step still shows whose source it is from.
+
+Not read is a method that the author adds to one of Julia's functions for a type of
+their own, such as `Base.Float64(x::Mine)`, where Julia's code calls it, as `sum` does.
+If it puts the bits into a floating-point number, the answer is `false` all the same.
 
 `here` is `false` for a function that is handed on, such as the body of a
 comprehension. Julia calls it later, and the types of its arguments are not known here.
@@ -135,7 +140,9 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
             author_reads_bits(callee, seen, here) && return true
             continue
         end
-        values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), types) || return true
+        # Julia's code calls what it is given, and what it is itself made of, as a `ComposedFunction` is.
+        values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), of_the_author(head) ? types : Any[head; types]) ||
+            return true
         # What the compiler has built in has no code to read.
         values[1] isa Core.Builtin && is_harmless(values[1]) && continue
         if method === nothing
@@ -146,18 +153,39 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
                 return true
             continue
         end
-        # A text is left to the bits' way, which leaves out what stands before an error.
-        here && moves && !(wide(code.ssavaluetypes[i]) <: Union{Bool,AbstractFloat,Nothing,AbstractString,Array{<:AbstractFloat}}) &&
-            !(values[1] in ONLY_PICKS) && takes_bits(callee) && return true
+        here && moves && !(values[1] in ONLY_PICKS) || continue
+        result = wide(code.ssavaluetypes[i])
+        if result === Any
+            # On the way to an error Julia 1.10 and 1.11 do not work out the types here.
+            found = Base.code_typed_by_type(callee; optimize = false)
+            isempty(found) || (result = reduce(Base.typejoin, Any[wide(last(c)) for c in found]))
+        end
+        # A text or an error is left to the bits' way, which leaves out what stands before an error.
+        result <: Union{Bool,AbstractFloat,Nothing,AbstractString,Exception,Array{<:AbstractFloat}} ||
+            !takes_bits(callee) || return true
     end
     false
 end
 """
-Whether a function of the author's of type `T` asks for bits, where it is handed to
-one of Julia's functions or stored: it is called later, with types not known here.
+Whether a function of the author's asks for bits that a value of type `T` is or holds,
+where the value is handed to one of Julia's functions or stored: the function is called
+later, with types not known here.
 """
-handed_on_reads_bits(T, seen) = of_the_author(T) && any(m -> author_reads_bits(m.spec_types, seen, false),
-    Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter()))
+handed_on_reads_bits(T, seen) = any(held_in(T)) do F
+    any(m -> author_reads_bits(m.spec_types, seen, false), Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()))
+end
+"""
+The types in `T`, itself among them, whose values can be functions that are not Julia's own.
+A tuple, an array, a `ComposedFunction` or a closure names in its type what it holds.
+"""
+function held_in(T, found = Any[])
+    T isa Union && return (held_in(T.a, found); held_in(T.b, found))
+    T isa Type && !(T in found) || return found
+    of_the_author(T) && push!(found, T)
+    named = Base.unwrap_unionall(T)
+    named isa DataType && !(named <: Type) && foreach(P -> P isa Type && held_in(P, found), named.parameters)
+    found
+end
 "Whether `f(check, args...)` is the core's way to call `check(args...)`. It is read as that call."
 is_input_check(f) = false
 of_julia(m::Module) = Base.moduleroot(m) in (Base, Core)
@@ -167,6 +195,9 @@ is_constant(code::Core.CodeInfo) = length(code.code) == 1 && only(code.code) isa
 "Whether a value of type `T` can be a function, or a type, that is not Julia's own."
 function of_the_author(T)
     T isa DataType && T <: Type && length(T.parameters) == 1 && (T = only(T.parameters))
+    # One of two, as in `(c ? f : g)(x)`: the compiler takes such a call apart, so the bits' way does not stop at it.
+    T isa Union && return any(of_the_author, Base.uniontypes(T))
+    T = Base.unwrap_unionall(T)
     T isa DataType && !of_julia(parentmodule(T))
 end
 "The function that a call with the signature `sig` calls, or `nothing` if it holds data."
