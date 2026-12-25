@@ -1698,21 +1698,29 @@ end
 # Julia parses `f(name = value)` as a keyword call, but a downstream macro-generated
 # closure cannot retain that spelling verbatim. Normalize it to the equivalent
 # `f(; name = value)` AST before endpoint and operation lowering so both authoring
-# spellings share one grammar.
+# spellings share one grammar. Keywords before a `;` come before those after it, as
+# Julia joins them, so a later `kws...` still replaces an earlier `name = value`.
 function _kernel_normalize_call_kwargs(ex)
     ex isa Expr || return ex
+    if ex.head === :function || (ex.head === :(=) && _kernel_is_method_signature(ex.args[1]))
+        return Expr(ex.head, _kernel_normalize_signature_kwargs(ex.args[1]),
+            (_kernel_normalize_call_kwargs(arg) for arg in ex.args[2:end])...)
+    end
     if ex.head === :call
         positional = Any[]
         keywords = Any[]
+        after_semicolon = Any[]
         for arg in ex.args
             if arg isa Expr && arg.head === :kw
                 push!(keywords, arg)
+            elseif arg isa Expr && arg.head === :parameters
+                append!(after_semicolon, arg.args)
             else
                 push!(positional, arg)
             end
         end
         if !isempty(keywords)
-            call_args = Any[positional[1], Expr(:parameters, keywords...),
+            call_args = Any[positional[1], Expr(:parameters, keywords..., after_semicolon...),
                             positional[2:end]...]
             return Expr(:call,
                 (_kernel_normalize_call_kwargs(arg) for arg in call_args)...)
@@ -1720,6 +1728,16 @@ function _kernel_normalize_call_kwargs(ex)
     end
     return Expr(ex.head,
         (_kernel_normalize_call_kwargs(arg) for arg in ex.args)...)
+end
+
+# The signature of a local function is no call: `name = value` before its `;` is an
+# optional positional argument and stays there. Calls inside the defaults are calls.
+function _kernel_normalize_signature_kwargs(signature)
+    signature isa Expr || return signature
+    args = Any[_kernel_normalize_call_kwargs(arg) for arg in signature.args]
+    _symbol_in(signature.head, (:where, :(::))) &&
+        (args[1] = _kernel_normalize_signature_kwargs(signature.args[1]))
+    Expr(signature.head, args...)
 end
 
 function _kernel_return_names(ex)
