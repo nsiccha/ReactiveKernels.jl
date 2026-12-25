@@ -299,8 +299,15 @@
   carry of a `scan`. It is refused where the loop stands in another loop and where a
   second name holds the same vector.
   A vector that gets longer in a pass, as in `x = [x; y[t]]`, is refused; a window that
-  moves on, `x = [x[2:end]; y[t]]`, is taken, and so is any part of a vector that a pass
-  makes, unless the pass writes into some entries of that vector.
+  moves on, `x = [x[2:end]; y[t]]`, is taken, and so is a part of a vector that a pass
+  makes, unless the pass writes into some entries of that vector or an `if` in the pass
+  gives it.
+- What a loop runs over and what it carries is as in Julia. Each pass of
+  `for i in a, j in b` finds the `i` that `a` gives, also where the pass before has set it.
+  A loop over the entries of `x` that writes into all of `x`, as in `x .= 2 .* x`, is
+  refused, and so is a carried number whose type a pass changes, as with `c = 0xff` and
+  then `c = c * 1.0`. An `Int` that becomes a `Float64`, as `s = 0` in a sum, is taken. So
+  is a `scan` with such an `init`, unless its first output has another type than the next.
 - The way back through a matrix times a vector takes less time for a small matrix, up to
   50 columns and 10,000 entries. The last digits of such a slope may differ from before.
 - The same way back takes less time for a matrix of 32 bits beside parameters of 64, whatever

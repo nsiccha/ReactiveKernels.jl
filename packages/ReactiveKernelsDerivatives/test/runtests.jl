@@ -6,6 +6,7 @@ using Test
     include("calls.jl")
     include("checks.jl")
     include("loops.jl")
+    include("loop_heads.jl")
     include("vectors.jl")
     include("views.jl")
     include("parts.jl")
