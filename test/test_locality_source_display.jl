@@ -48,4 +48,28 @@ end
     @test Core.eval(@__MODULE__, Meta.parse(displayed)) == [5, 10]
 end
 
+@testset "a dotted operator is shown the way it is written" begin
+    # `@.` writes `a + b` as `(+).(a, b)`, and that is what a kernel records.
+    shown(source) = RK._locality_source(source_recipe(source))
+    @test shown(:((+).(exp.(xs), x))) == "exp.(xs) .+ x"
+    @test shown(:((-).((*).(a, b), c))) == "a .* b .- c"
+    @test shown(:((/).((-).(a, b), (^).(b, c)))) == "(a .- b) ./ b .^ c"
+    @test shown(:((<).(a, b))) == "a .< b"
+    @test shown(:(g((-).(a, b)) + 1)) == "g(a .- b) + 1"
+    # More than two operands are nested from the left, as Julia reads them.
+    @test shown(:((+).(a, (*).(b, x), c))) == "(a .+ b .* x) .+ c"
+    # These keep the call form: one operand, a splat, a keyword, an operator
+    # without a dotted spelling, and a call that is no operator.
+    for kept in (:((-).(x)), :((+).(a...)), :((≈).(a, b; atol = 1)), :((:).(a, b)),
+                 :(f.(a, b)), :(a.b))
+        @test shown(kept) == string(kept)
+    end
+    # The shown form computes what the recorded form computes.
+    for source in (:((+).(exp.([1.0, 2.0]), 0.5)),
+                   :((+).([1.0, 2.0], (*).([3.0, 5.0], 0.5), 2.0)),
+                   :((/).((-).([1.0, 2.0], [3.0, 5.0]), (^).([3.0, 5.0], 2))))
+        @test Core.eval(@__MODULE__, Meta.parse(shown(source))) == Core.eval(@__MODULE__, source)
+    end
+end
+
 end # module

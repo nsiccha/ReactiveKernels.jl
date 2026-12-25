@@ -12,3 +12,13 @@ function commit_at(dir)
     end
 end
 version_of(pkg) = string(pkgversion(pkg), " ", commit_at(pkgdir(pkg)))
+
+# Enzyme's Julia source and its native library come from two places. An environment
+# without its preferences runs patched source on the registered library, and times
+# taken there belong to neither.
+function native_library(enzyme)
+    isdefined(enzyme, :dogfood_libenzyme) || return "registered"
+    (; declared, loaded, matches) = enzyme.dogfood_libenzyme()
+    path = loaded === nothing ? "none" : join(last(splitpath(string(loaded)), 3), "/")
+    string(matches === true ? "matches" : "DOES NOT MATCH", ", declared ", declared, ", loaded ", path)
+end
