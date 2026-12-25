@@ -28,6 +28,9 @@
   of an own type that Julia's code is handed beside the array, as in `sum(Steps(x))`,
   since it may call a method of yours that writes. `h.a`, `f.(x)` with an own object
   `f`, and a closure over such an object are taken, `h |> f` and `f ∘ g` with one are not.
+  So is a law of yours that holds only numbers, in `logpdf.(Ref(d), x)`,
+  `map(logpdf, ds, x)` and `sum(Base.Fix1(logpdf, d), x)`: its methods get one number at a
+  time there. One that holds an array is refused in these.
   A function that fills an array it has made itself, or a copy, is taken; one that does
   so by `r .= f.(x)`, `copyto!`, `mul!` or `sum!` only where no gradient flows through
   it, as over data. Refused without need are others of Julia's with a `!` into an own
