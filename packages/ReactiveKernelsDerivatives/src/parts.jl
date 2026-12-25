@@ -29,6 +29,10 @@ same_parts(a::Parts, b::Parts) = a.names == b.names && length(a.atoms) == length
 "A name for each leaf of `a`, from the name of the whole."
 leaf_names(base, a) = Any[base]
 leaf_names(base, p::Parts) = reduce(vcat, map(leaf_names, part_names(base, p), p.atoms); init = Any[])
+# The same from the names that a statement assigns, which can be fewer than the parts or more.
+leaf_names(bases::Vector, a) = length(bases) == 1 ? leaf_names(only(bases), a) : Any[join(bases, "_")]
+leaf_names(bases::Vector, p::Parts) = length(bases) == 1 ? leaf_names(only(bases), p) :
+    reduce(vcat, (leaf_names(get(bases, k, :unread), a) for (k, a) in enumerate(p.atoms)); init = Any[])
 
 "A name for each part of `p`, from the name of the whole."
 part_names(base, p::Parts) = [string(base, "_", p.names === nothing ? k : p.names[k]) for k in eachindex(p.atoms)]

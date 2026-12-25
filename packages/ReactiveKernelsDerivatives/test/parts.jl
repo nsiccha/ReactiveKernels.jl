@@ -128,6 +128,77 @@ end
         p.a * p.b
     end
 end
+@kernel or_from_a_call(q::V, y::V, k::Int) = begin
+    lp::Float64 = begin
+        p = k > 0 ? (q[1], q[2]) : extrema(y)
+        p[1] * p[2]
+    end
+end
+@kernel or_from_a_call_inside(q::V, y::V, k::Int) = begin
+    lp::Float64 = begin
+        p = k > 0 ? (; a = q[1], b = (q[1], q[2])) : (; a = q[2], b = extrema(y))
+        p.a * p.b[2]
+    end
+end
+# A dot runs over the parts of a tuple. The call without it gives something else.
+@kernel first_of_each(q::V) = begin
+    lp::Float64 = begin
+        pairs = ((q[1], 1.0), (q[2], 2.0))
+        a = first.(pairs)
+        a[1] * a[2]
+    end
+end
+@kernel sum_of_each(q::V) = begin
+    lp::Float64 = begin
+        p = (q[1], q[2])
+        last(sum.(p)) * q[1]
+    end
+end
+@kernel compared_each(q::V, lo::NTuple{2,Float64}, hi::NTuple{2,Float64}) = begin
+    lp::Float64 = begin
+        below = lo .< hi
+        q[1] * (below == (true, true) ? 1.0 : 2.0)
+    end
+end
+@kernel all_of_it(q::V, y::V) = begin
+    lp::Float64 = begin
+        p = (2.0, 3.0)
+        z = y[1:2] .* p
+        q[1] * z[1] + q[2] * z[2]
+    end
+end
+# One statement with a loop that sets several names, from what has more parts or fewer.
+@kernel nested_from_a_loop(q::V, y::V) = begin
+    (a, b) = begin
+        s, r = 0.0, 1.0
+        for t in eachindex(y)
+            s += y[t] * q[1]
+            r += q[2]^2 * y[t]^2
+        end
+        ((s, r), s * q[2])
+    end
+    lp::Float64 = a[1] / a[2] + b^2
+end
+@kernel more_than_names(q::V, y::V) = begin
+    (a, b) = begin
+        s = 0.0
+        for t in eachindex(y)
+            s += y[t] * q[1]
+        end
+        (s, s * q[2], 3.0)
+    end
+    lp::Float64 = a + b^2
+end
+@kernel an_array_to_names(q::V, y::V) = begin
+    (a, b) = begin
+        x = zeros(2)
+        for t in 1:2
+            x[t] = y[t] * q[t]
+        end
+        x
+    end
+    lp::Float64 = a * b^2
+end
 @kernel no_such_part(q::V) = begin
     lp::Float64 = begin
         p = (; a = q[1])
@@ -173,6 +244,9 @@ const CASES = [
     (K.scan_of_a_tuple, (series(5), Float64[], series(1))),
     (K.results_of_a_kernel, (series(2), -series(2))),
     (K.handed_on, (series(5), Float64[])),
+    (K.all_of_it, (series(3),)),
+    (K.nested_from_a_loop, (series(5), Float64[], series(1))),
+    (K.more_than_names, (series(5), Float64[], series(1))),
 ]
 named(kernel) = only(n for n in names(K; all = true) if isdefined(K, n) && getfield(K, n) === kernel)
 
@@ -208,6 +282,12 @@ end
     @test_throws "a branch gives" gradient_kernel(K.other_names; active = :q, want = :lp)
     @test_throws "after one arm of a branch" gradient_kernel(K.other_length; active = :q, want = :lp)
     @test_throws "one that was made elsewhere" gradient_kernel(K.from_the_data; active = :q, want = :lp)
+    @test_throws "one that was made elsewhere" gradient_kernel(K.or_from_a_call; active = :q, want = :lp)
+    @test_throws "one that was made elsewhere" gradient_kernel(K.or_from_a_call_inside; active = :q, want = :lp)
+    for kernel in (K.first_of_each, K.sum_of_each, K.compared_each)
+        @test_throws "runs over the parts of a tuple" gradient_kernel(kernel; active = :q, want = :lp)
+    end
+    @test_throws "one expression with several results" gradient_kernel(K.an_array_to_names; active = :q, want = :lp)
     @test_throws DomainError prepare(gradient_kernel(K.or_throws; active = :q, want = :lp))(Q, -1)
     @test_throws "part `b` of a tuple without it" gradient_kernel(K.no_such_part; active = :q, want = :lp)
     @test_throws "a loop in which `p` is a" gradient_kernel(K.changes_names; active = :q, want = :lp)

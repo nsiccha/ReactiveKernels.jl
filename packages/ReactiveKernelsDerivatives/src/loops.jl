@@ -145,7 +145,7 @@ function region_of!(fill, b::Builder, bases)
     value = fill(inner)
     never(b, value) && refuse("a statement with a loop or a write that always throws")
     results = Any[sized!(inner, a, inner.sizes) for a in leaves(value)]
-    length(bases) == length(results) || (bases = leaf_names(only(bases), value))
+    length(bases) == length(results) || (bases = leaf_names(bases, value))
     names = Symbol[]
     for (base, a) in zip(bases, results)
         name = fresh!(b, base)
