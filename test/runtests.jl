@@ -251,6 +251,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_record_inputs.jl",
     "test_jax_record_rows.jl",
     "test_jax_nested_rows.jl",
+    "test_jax_row_broadcasts.jl",
     "test_jax_prepared_scalar_types.jl",
     "test_jax_mapped_entries.jl",
     "test_jax_named_ranges.jl",

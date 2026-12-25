@@ -39,6 +39,20 @@ With `prepared = module.prepare_data(rows=rows)`, the total is
 such a tuple where the field is a record. The generated functions take only that form, and
 raise a `TypeError` for rows.
 
+A dotted call applies its function to each row (RK 0.2.343). These two totals are the one
+above:
+
+```julia
+@traceable amount_left(r, k) = r.dose.amount * exp(-k * r.dose.time)
+
+total = sum(amount_left.(rows, rate))
+total = sum(map(r -> amount_left(r, rate), rows))
+```
+
+Beside the rows, numbers, `Ref`s and vectors may stand, of which one with a single entry
+repeats. `jax_source` refuses a matrix or a tuple there. For rows selected by a mask, as in
+`rows[mask]`, a vector beside them has to be selected by the same mask.
+
 A field may also be a vector of numbers with a length of its own in each row, unless it is
 inside another record. Rows with a vector inside another record stay a list. A statement that
 only `prepare_data` computes can read them in any way. The generated functions can read a row

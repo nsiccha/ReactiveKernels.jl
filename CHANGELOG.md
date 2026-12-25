@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.343
+
+- `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:
+  the module applies `f` to each row, in every plate layout. Numbers, `Ref`s and
+  vectors may stand beside the rows. The module used to be written and then failed
+  in JAX. A matrix or a tuple beside the rows is refused with an error.
+
 ## 0.2.342
 
 - `Procedures.peeled_repeat` takes a loop without a first pass of its own: leave
