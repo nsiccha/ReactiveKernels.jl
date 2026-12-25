@@ -11403,7 +11403,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     # array. A captured callable and these objects live in the enclosing
     # Python scope, so their values and padding metadata are not lost in a
     # module-level helper or accidentally vectorized by NumPy/JAX.
-    if any(referenced) || f isa Union{_JaxClosure,_JaxLambda} || any(_jax_translation_only, scalars)
+    if any(referenced) || f isa Union{_JaxClosure,_JaxLambda,_JaxKernelObjectEndpoint} ||
+       any(_jax_translation_only, scalars)
         R == 0 && return _jax_call(ctx, f, scalars)
         code, E = _jax_captured_broadcast(ctx, f, scalars, padded, referenced)
         return _PyVal(code, Array{E,R}, false, _jax_extent(meta), "",
