@@ -8,7 +8,7 @@ function commit_at(dir)
         isempty(readchomp(`git -C $dir status --porcelain -- $dir`)) ? head : head * " with changes"
     catch e
         e isa InterruptException && rethrow()
-        "no git checkout"
+        "a release, not a git checkout"
     end
 end
 version_of(pkg) = string(pkgversion(pkg), " ", commit_at(pkgdir(pkg)))

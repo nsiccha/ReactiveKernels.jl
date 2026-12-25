@@ -1,7 +1,7 @@
 # The generated gradient against Enzyme on the models of `written_models.jl`.
 #
 #   julia --project=<env> scoreboard.jl --output=<file.toml> [--only=normal,ar1]
-#         [--sizes=10,100] [--first=normal,ar1]
+#         [--sizes=10,100] [--repeat=3] [--first=normal,ar1]
 #   julia --project=<env> scoreboard.jl --tables=<file.toml>
 #
 # `<env>` has what `Project.toml` in this directory lists.
@@ -12,12 +12,15 @@
 #       --project=packages/ReactiveKernelsDerivatives/bench \
 #       packages/ReactiveKernelsDerivatives/bench/scoreboard.jl --output=<file.toml>
 #
-# That runner keeps only the TOML files; `--tables` writes the two tables from one.
+# That runner keeps only the TOML files; `--tables` writes the tables from one.
 #
-# It writes three files, anew after every model: `<file>.toml` with everything, `<file>.stable.tsv` with
-# what does not depend on the machine (taken or refused and why, agreement, bytes
-# per call), to be compared between two commits with `diff`, and
-# `<file>.times.tsv` with the times.
+# It writes four files, anew after every model:
+# - `<file>.toml` with everything;
+# - `<file>.stable.tsv` with what does not depend on the machine (taken or refused
+#   and why, agreement, bytes per call), to be compared between two commits with `diff`;
+# - `<file>.ratios.tsv` with the ratio of the generated gradient's time to
+#   Enzyme's for every model and size: median, lowest and highest of the runs;
+# - `<file>.times.tsv` with the times.
 #
 # Rules of the comparison:
 # - Every way to take a gradient runs without allocation where it can: a prepared
@@ -29,6 +32,10 @@
 #   gradient that is not right.
 # - All ways are timed in turn, round after round, and the best round counts:
 #   whatever else the machine does only adds time.
+# - On a busy machine the ratio of two such times still moves between runs, so
+#   `--repeat=3` measures the whole table three times, each time prepared anew. A
+#   model is "ahead" or "behind" only if it is in every run. One run is for
+#   work in progress.
 # - Plain reverse mode for Enzyme. If it fails on a model, that is its result.
 #   A spelling with a plate is also prepared with the core's own reverse for
 #   plates, in both its settings (`with_plate_reverse`), which is off by default
@@ -48,6 +55,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, TOML
 using Printf
+using Statistics: median
 
 include("written_models.jl")
 include("causes.jl")
@@ -141,18 +149,16 @@ function in_turn(fs, args; seconds = 0.6)
     foreach(f -> block(f, args, 1), fs)
     # The best of several, as one bad estimate would give blocks that are too short.
     calls = [clamp(round(Int, 2e4 / max(minimum(_ -> block(f, args, 3), 1:5), 1.0)), 1, 2000) for f in fs]
-    best, total = fill(Inf, length(fs)), zeros(length(fs))
+    times = [Float64[] for _ in fs]
     stop, rounds = time() + seconds, 0
     while rounds < 20 || time() < stop && rounds < 400
         for (i, f) in enumerate(fs)
-            t = block(f, args, calls[i])
-            best[i] = min(best[i], t)
-            total[i] += t
+            push!(times[i], block(f, args, calls[i]))
         end
         rounds += 1
         rounds >= 5 && time() > stop + 5 && break
     end
-    best, total ./ rounds, calls
+    times, calls
 end
 
 # --- one model at one size -----------------------------------------------------------------------
@@ -202,7 +208,7 @@ function measure(m, n)
             g, (v, slope), why = got
             way == "generated" || (row[way] = "ok")
             isempty(why) || (row[way * "_without_allocation"] = "failed: " * why)
-            row[way * "_same_value"] = same_value(v, value, n)
+            row[way * "_same_value"], row[way * "_value_difference"] = same_value(v, value, n), Float64(abs(v - value))
             slopes === nothing || ((row[way * "_error_to_differences"], _) = largest_error(slope, slopes))
             reference === nothing || ((row[way * "_error_to_enzyme"], row[way * "_error_at_entry"]) = largest_error(slope, reference))
             # Only a gradient that is not wrong is timed.
@@ -223,13 +229,14 @@ function measure(m, n)
         end
     end
     isempty(fs) && return rows
-    best, mean, calls = Base.invokelatest(in_turn, fs, args)
-    for ((spelling, way), f, ns, all_rounds, n_calls) in zip(ways, fs, best, mean, calls)
-        rows[spelling][way * "_ns"] = round(ns; sigdigits = 4)
+    times, calls = Base.invokelatest(in_turn, fs, args)
+    for ((spelling, way), f, rounds, n_calls) in zip(ways, fs, times, calls)
+        rows[spelling][way * "_ns"] = round(minimum(rounds); sigdigits = 4)
+        rows[spelling][way * "_median_ns"] = round(median(rounds); sigdigits = 4)
         rows[spelling][way * "_calls_per_block"] = n_calls
         b = rows[spelling][way * "_bytes"] = Base.invokelatest(bytes, f, args)
         # The garbage collector almost never runs in the best round.
-        b == 0 || (rows[spelling][way * "_mean_ns"] = round(all_rounds; sigdigits = 4))
+        b == 0 || (rows[spelling][way * "_mean_ns"] = round(sum(rounds) / length(rounds); sigdigits = 4))
     end
     rows
 end
@@ -242,7 +249,9 @@ function verdict(row, way)
     by_differences = haskey(row, way * "_error_to_differences") ? row[way * "_error_to_differences"] <= 1e-6 : nothing
     by_enzyme = haskey(row, way * "_error_to_enzyme") ? row[way * "_error_to_enzyme"] <= 1e-10 : nothing
     by_enzyme === nothing && by_differences === nothing && return "not checked"
-    by_enzyme === nothing && return by_differences ? "right by differences" : "WRONG by differences"
+    # Differences alone do not show that a finite gradient is wrong: they fail at a kink.
+    by_enzyme === nothing && return by_differences ? "right by differences" :
+        isfinite(row[way * "_error_to_differences"]) ? "off from differences" : "WRONG"
     by_differences === nothing && return by_enzyme ? "right by Enzyme, no differences" : "WRONG"
     by_enzyme && by_differences ? "right" : by_enzyme ? "agrees with Enzyme, off from differences" :
         by_differences ? "off from Enzyme, right by differences" : "WRONG"
@@ -256,65 +265,117 @@ header() = Dict{String,Any}(
     "reactivekernels" => version_of(ReactiveKernels), "derivatives" => version_of(ReactiveKernelsDerivatives),
     "enzyme" => version_of(Enzyme), "script" => commit_at(@__DIR__),
     "julia" => string(VERSION), "host" => gethostname(), "cpu" => Sys.cpu_info()[1].model,
-    "blas" => "one thread", "load_at_start" => collect(Sys.loadavg()))
+    "blas" => "one thread")
 
 points_of(key) = parse(Int, key[length("points_")+1:end])
-function write_tables(stem, head, results)
-    lines = sort!([(m, s, points_of(k)) for (m, by_size) in results for (k, rows) in by_size for s in keys(rows)])
-    row(m, s, n) = results[m]["points_$n"][s]
-    top = ["# " * k * ": " * string(head[k]) for k in ("reactivekernels", "derivatives", "enzyme", "script", "julia") if haskey(head, k)]
-    open(stem * ".stable.tsv", "w") do io
-        foreach(l -> println(io, l), top)
-        println(io, "model\tspelling\tpoints\tgenerated\tgradient\tgenerated_bytes\t", join((string(w, "\t", w, "_gradient\t", w, "_bytes") for w in ENZYME_WAYS), '\t'), "\tsame_as_other_spellings\tdensity")
-        for (m, s, n) in lines
-            r = row(m, s, n)
-            println(io, join((m, s, n, r["generated"], verdict(r, "generated"), get(r, "generated_bytes", "-"),
-                Iterators.flatten((get(r, w, "-"), verdict(r, w), get(r, w * "_bytes", "-")) for w in ENZYME_WAYS)..., get(r, "same_as_other_spellings", "-"), r["density"]), '\t'))
-        end
-    end
-    open(stem * ".times.tsv", "w") do io
-        foreach(l -> println(io, l), [top; "# host: $(head["host"]), $(head["cpu"])"; "# ns per call, best round, and the mean where a call allocates; load $(head["load_at_start"])"])
-        println(io, "model\tspelling\tpoints\tdensity_ns\tenzyme_ns\tenzyme_plates_ns\tenzyme_vector_ns\tgenerated_ns\tenzyme_mean_ns\tgenerated_mean_ns")
-        for (m, s, n) in lines
-            r = row(m, s, n)
-            println(io, join((m, s, n, (get(r, k, "-") for k in
-                ("density_ns", "enzyme_ns", "enzyme_plates_ns", "enzyme_vector_ns", "generated_ns", "enzyme_mean_ns", "generated_mean_ns"))...), '\t'))
-        end
-    end
-end
-function write_files(output, head, results, seconds)
-    mkpath(dirname(abspath(output)))
-    open(io -> TOML.print(io, Dict("header" => head, "results" => results, "first_gradient" => seconds); sorted = true), output, "w")
-    write_tables(splitext(output)[1], head, results)
-end
-
 const WAY_NAMES = Dict("enzyme" => "", "enzyme_plates" => " with plate reverse", "enzyme_vector" => " with vector plate reverse", "generated" => "")
+
 "The fastest of these ways over all spellings, of those that are right: its time, name and bytes per call, or `nothing`."
 function fastest(rows, ways)
     time(r, w) = w == "generated" ? get(r, w * "_mean_ns", r[w * "_ns"]) : r[w * "_ns"]
     timed = [(time(r, w), s * WAY_NAMES[w], r[w * "_bytes"]) for (s, r) in rows for w in ways if haskey(r, w * "_ns") && is_right(r, w)]
     isempty(timed) ? nothing : minimum(timed)
 end
-function print_summary(results, order)
-    println("\nmodel              points  Enzyme's best                                generated's best               ratio  gradient, and spellings not taken")
-    for (m, n) in order
-        rows = results[m]["points_$n"]
-        e, g = fastest(rows, ENZYME_WAYS), fastest(rows, ("generated",))
+one_function(rows) = all(get(r, "same_as_other_spellings", true) for r in values(rows))
+
+"One model at one size over all runs: the fastest ways, the ratios and what they allow to say."
+function compared(rows_of_runs)
+    each = map(rows_of_runs) do rows
+        e, d, g = fastest(rows, ENZYME_WAYS), fastest(rows, ("enzyme",)), fastest(rows, ("generated",))
+        ratio(x) = x === nothing || g === nothing || !one_function(rows) ? nothing : g[1] / x[1]
+        (; enzyme = e, default = d, generated = g, ratio = ratio(e), to_default = ratio(d))
+    end
+    ratios = [x.ratio for x in each]
+    any(isnothing, ratios) && return (; each, middle = first(each), ratios = Float64[], to_default = nothing, says = "-")
+    says = all(<(1), ratios) ? "ahead" : all(>(1), ratios) ? "behind" : "unclear"
+    # The times shown are those of the run with the median ratio.
+    middle = each[sortperm(ratios)[(length(ratios) + 1) ÷ 2]]
+    to_default = any(x -> x.to_default === nothing, each) ? nothing : median([x.to_default for x in each])
+    (; each, middle, ratios = Float64.(ratios), to_default, says)
+end
+
+"All models and sizes of a file, in the order of `written_models.jl`, with their rows in every run."
+function measured(runs)
+    names = [m.name for m in WRITTEN]
+    keys_of = unique((m, points_of(k)) for r in values(runs) for (m, by_size) in r for k in keys(by_size))
+    sort!(keys_of; by = ((m, n),) -> (something(findfirst(==(m), names), length(names) + 1), m, n))
+    [(m, n, [runs[r][m]["points_$n"] for r in sort!(collect(keys(runs))) if haskey(runs[r], m) && haskey(runs[r][m], "points_$n")])
+     for (m, n) in keys_of]
+end
+
+function write_tables(stem, head, runs)
+    lines = measured(runs)
+    top = ["# " * k * ": " * string(head[k]) for k in ("reactivekernels", "derivatives", "enzyme", "script", "julia") if haskey(head, k)]
+    machine = [top; ["# " * k * ": " * string(head[k]) for k in sort!(collect(keys(head))) if k in ("host", "cpu") || startswith(k, "load")]]
+    write_rows(name, comments, columns, rows) = open(stem * name, "w") do io
+        foreach(l -> println(io, l), comments)
+        println(io, join(columns, '\t'))
+        for r in rows
+            length(r) == length(columns) || error("$name: a row of $(length(r)) cells for $(length(columns)) columns")
+            println(io, join(r, '\t'))
+        end
+    end
+    # What should not differ between runs is written once, or as `a / b` if it does.
+    stable(rows_of_runs, s) = map(unique(map(rows_of_runs) do rows
+        r = rows[s]
+        Any[r["generated"], verdict(r, "generated"), get(r, "generated_bytes", "-"),
+            (x for w in ENZYME_WAYS for x in (get(r, w, "-"), verdict(r, w), get(r, w * "_bytes", "-")))...,
+            get(r, "same_as_other_spellings", "-"), r["density"]]
+    end) |> all_runs -> zip(all_runs...)) do cell
+        join(unique(cell), " / ")
+    end
+    write_rows(".stable.tsv", top,
+        ["model"; "spelling"; "points"; "generated"; "gradient"; "generated_bytes";
+         [w * x for w in ENZYME_WAYS for x in ("", "_gradient", "_bytes")]; "same_as_other_spellings"; "density"],
+        [Any[m, s, n, stable(rs, s)...] for (m, n, rs) in lines for s in sort!(collect(keys(first(rs))))])
+    show_ratio(x) = x === nothing ? "-" : @sprintf("%.3f", x)
+    write_rows(".ratios.tsv", machine,
+        ["model", "points", "says", "median_ratio", "lowest", "highest", "runs", "enzyme_ns", "enzyme_way", "generated_ns", "generated_way", "median_ratio_to_default_enzyme"],
+        [begin
+            c = compared(rs)
+            part(x, i) = x === nothing ? "-" : x[i]
+            r = c.ratios
+            Any[m, n, c.says, (isempty(r) ? ("-", "-", "-") : show_ratio.((median(r), minimum(r), maximum(r))))..., length(rs),
+                part(c.middle.enzyme, 1), part(c.middle.enzyme, 2), part(c.middle.generated, 1), part(c.middle.generated, 2), show_ratio(c.to_default)]
+        end for (m, n, rs) in lines])
+    write_rows(".times.tsv", machine,
+        ["model", "spelling", "points", "way", "run", "best_round_ns", "median_round_ns", "mean_ns_if_it_allocates", "bytes"],
+        [Any[m, s, n, w, i, r[s][w * "_ns"], get(r[s], w * "_median_ns", "-"), get(r[s], w * "_mean_ns", "-"), r[s][w * "_bytes"]]
+         for (m, n, rs) in lines for s in sort!(collect(keys(first(rs)))) for w in ("density", ENZYME_WAYS..., "generated")
+         for (i, r) in enumerate(rs) if haskey(r[s], w * "_ns")])
+end
+function write_files(output, head, runs, seconds)
+    mkpath(dirname(abspath(output)))
+    open(io -> TOML.print(io, Dict("header" => head, "results" => runs, "first_gradient" => seconds); sorted = true), output, "w")
+    write_tables(splitext(output)[1], head, runs)
+end
+
+function print_summary(runs)
+    println("\nmodel              points  Enzyme's best                                generated's best               ratio (range)       says     gradient, and spellings not taken")
+    count = Dict{String,Int}()
+    for (m, n, rs) in measured(runs)
+        c = compared(rs)
+        count[c.says] = get(count, c.says, 0) + 1
         cell(x) = x === nothing ? "-" : string(@sprintf("%.4g ns, %s", x[1], x[2]), x[3] == 0 ? "" : ", $(x[3]) B")
-        one = all(get(r, "same_as_other_spellings", true) for r in values(rows))
-        notes = unique(sort!([verdict(r, "generated") for r in values(rows) if verdict(r, "generated") != "-"]))
-        one || pushfirst!(notes, "SPELLINGS DIFFER")
-        for (s, r) in sort!(collect(rows); by = first)
-            startswith(r["density"], "failed") && push!(notes, string(s, " density ", r["density"]))
-            r["generated"] == "accepted" || push!(notes, string(s, " ", r["generated"]))
-            for w in ENZYME_WAYS
-                startswith(get(r, w, "-"), "failed") && push!(notes, string(s, " Enzyme", WAY_NAMES[w], " failed"))
-                is_right(r, w) || verdict(r, w) == "-" || push!(notes, string(s, " Enzyme", WAY_NAMES[w], ": ", verdict(r, w)))
+        notes = String[]
+        for rows in rs
+            append!(notes, sort!(unique(verdict(r, "generated") for r in values(rows) if verdict(r, "generated") != "-")))
+            one_function(rows) || pushfirst!(notes, "SPELLINGS DIFFER")
+            for (s, r) in sort!(collect(rows); by = first)
+                startswith(r["density"], "failed") && push!(notes, string(s, " density ", r["density"]))
+                r["generated"] == "accepted" || push!(notes, string(s, " ", r["generated"]))
+                for w in ENZYME_WAYS
+                    startswith(get(r, w, "-"), "failed") && push!(notes, string(s, " Enzyme", WAY_NAMES[w], " failed"))
+                    is_right(r, w) || verdict(r, w) == "-" || push!(notes, string(s, " Enzyme", WAY_NAMES[w], ": ", verdict(r, w)))
+                end
             end
         end
-        println(rpad(m, 19), rpad(n, 8), rpad(cell(e), 45), rpad(cell(g), 31),
-            rpad(e === nothing || g === nothing || !one ? "-" : @sprintf("%.2f", g[1] / e[1]), 7), join(notes, "; "))
+        ratio = isempty(c.ratios) ? "-" : length(c.ratios) == 1 ? @sprintf("%.2f", only(c.ratios)) :
+            @sprintf("%.2f (%.2f to %.2f)", median(c.ratios), extrema(c.ratios)...)
+        println(rpad(m, 19), rpad(n, 8), rpad(cell(c.middle.enzyme), 45), rpad(cell(c.middle.generated), 31), rpad(ratio, 20), rpad(c.says, 9), join(unique(notes), "; "))
     end
+    println("\nof ", sum(values(count); init = 0), ": ", join((string(get(count, k, 0), " ", what) for (k, what) in
+        ("ahead" => "ahead", "behind" => "behind", "unclear" => "unclear", "-" => "not compared")), ", "), ", in ", length(runs), " run(s)")
 end
 
 # --- the time to the first gradient ---------------------------------------------------------------------
@@ -355,30 +416,35 @@ end
 option(name) = (at = findfirst(startswith("--$name="), ARGS); at === nothing ? nothing : String(split(ARGS[at], '='; limit = 2)[2]))
 list(name) = (x = option(name); x === nothing ? String[] : String.(split(x, ',')))
 
-function scoreboard(; output = nothing, only_models = String[], sizes = Int[], first_of = String[])
-    head = header()
-    results, order, seconds = Dict{String,Any}(), Tuple{String,Int}[], Dict{String,Any}()
+function scoreboard(; output = nothing, only_models = String[], sizes = Int[], first_of = String[], repeat = 1)
+    head, runs, seconds = header(), Dict{String,Any}(), Dict{String,Any}()
+    head["repeat"] = repeat
     measure((; q = n -> [0.3, -0.2], data = n -> (toy(n, 0.7),), spellings = (arrays = warm_up,)), 3)
-    for m in WRITTEN, n in m.sizes
-        (isempty(only_models) || m.name in only_models) && (isempty(sizes) || n in sizes) || continue
-        rows = result_of(() -> measure(m, n))
-        if rows isa Exception
-            println(stderr, m.name, " at ", n, ": THIS SCRIPT FAILED: ", short(rows))
-            get!(Dict{String,Any}, head, "failures_of_this_script")["$(m.name) at $n"] = short(rows)
-            continue
+    save() = output === nothing || write_files(output, head, runs, seconds)
+    for i in 1:repeat
+        results = runs["run_$i"] = Dict{String,Any}()
+        head["load_run_$(i)_start"] = collect(Sys.loadavg())
+        for m in WRITTEN, n in m.sizes
+            (isempty(only_models) || m.name in only_models) && (isempty(sizes) || n in sizes) || continue
+            rows = result_of(() -> measure(m, n))
+            if rows isa Exception
+                println(stderr, m.name, " at ", n, ": THIS SCRIPT FAILED: ", short(rows))
+                get!(Dict{String,Any}, head, "failures_of_this_script")["run $i: $(m.name) at $n"] = short(rows)
+                continue
+            end
+            get!(Dict{String,Any}, results, m.name)["points_$n"] = rows
+            println(stderr, "run ", i, ": ", m.name, " at ", n, ": ", join((string(s, " ", r["generated"], ", ", verdict(r, "generated"),
+                join(string(", Enzyme", WAY_NAMES[w], " ", verdict(r, w)) for w in ENZYME_WAYS[2:3] if haskey(r, w))) for (s, r) in rows), "; "))
+            save()
         end
-        get!(Dict{String,Any}, results, m.name)["points_$n"] = rows
-        push!(order, (m.name, n))
-        println(stderr, m.name, " at ", n, ": ", join((string(s, " ", r["generated"], ", ", verdict(r, "generated"), join((string(", Enzyme", WAY_NAMES[w], " ", verdict(r, w)) for w in ENZYME_WAYS[2:3] if haskey(r, w)))) for (s, r) in rows), "; "))
-        output === nothing || write_files(output, head, results, seconds)
+        head["load_run_$(i)_end"] = collect(Sys.loadavg())
     end
-    head["load_at_end"] = collect(Sys.loadavg())
     foreach(k -> println(k, ": ", head[k]), sort!(collect(keys(head))))
-    print_summary(results, order)
-    output === nothing || write_files(output, head, results, seconds)
+    print_summary(runs)
+    save()
     merge!(seconds, first_gradients(first_of))
-    output === nothing || write_files(output, head, results, seconds)
-    results
+    save()
+    runs
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
@@ -388,6 +454,6 @@ if abspath(PROGRAM_FILE) == @__FILE__
         read_back = TOML.parsefile(option("tables"))
         write_tables(splitext(option("tables"))[1], read_back["header"], read_back["results"])
     else
-        scoreboard(; output = option("output"), only_models = list("only"), sizes = parse.(Int, list("sizes")), first_of = list("first"))
+        scoreboard(; output = option("output"), only_models = list("only"), sizes = parse.(Int, list("sizes")), first_of = list("first"), repeat = parse(Int, something(option("repeat"), "1")))
     end
 end
