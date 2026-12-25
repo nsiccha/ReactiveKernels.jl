@@ -77,8 +77,11 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         value = lower!(b, s, args[2])
         # A second name for the entries of an older dotted call, not the first of a new one.
         before !== nothing && before === b.as_a_loop && value === before.value && (b.as_a_loop = nothing)
+        given = value
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = with_local_type!(b, s, name, value)
+        # `a = (b::Float32 = x)` gives `a` the `x` that `b` was converted from.
+        given
     elseif is_filled(ex)
         lower_fill!(b, s, ex)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing

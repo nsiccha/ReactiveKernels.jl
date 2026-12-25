@@ -52,6 +52,14 @@ differ from the kernel's. Where the terms cancel, these are the last digits of t
 terms, not of their sum, and where a part of the sum overflows, the order decides
 between `Inf` and a finite number.
 
+A number that a loop or a `scan` carries has one type in every pass. Where it starts as an
+`Int` and a pass makes a `Float64` of it, as `s = 0` in a sum, it is a `Float64` from the
+start. That differs from the kernel only for whole numbers above 2^53 and where whole
+numbers overflow. A start of another type that a pass changes, such as `c = 0xff`, is
+refused, and so is one of 32 bits, such as `c = 1f0`, unless it is 0 and every step that
+reads it computes with a number of 64 bits. A loop over the entries of `x` that writes into
+all of `x`, as in `x .= 2 .* x`, is refused too.
+
 A factor that all entries share is multiplied with the sum over the entries, not with
 each entry. With `n` entries the slope can therefore be infinite or `NaN` where a number
 on the way to it, for one entry, is within a factor of `n` of the largest one.

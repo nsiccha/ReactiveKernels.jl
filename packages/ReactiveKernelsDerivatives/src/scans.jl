@@ -28,13 +28,16 @@ function scan!(b::Builder, r::Recipe, inputs)
         for (x, (n, _)) in zip(each[2:end], parts[2:end])
             passes = write!(inner, common_length, passes, columns_in(inner, x) === nothing ? x : n; base = :n)
         end
-        out = Ref{Any}(nothing)
+        out, first_type = Ref{Any}(nothing), Ref{Any}(nothing)
         loop!(inner, passes, leaf_names(:carry, seed), leaves(seed)) do body, k, inside
             values = Dict{Any,Any}(zip(scan.have, Any[with_leaves(seed, inside); [entry(body, k, :x) for (_, entry) in parts]; shared]))
             foreach(q -> recipe!(body, scan.plan, values, q), scan.plan.recipes)
             next, output = values[scan.want[1]], values[scan.want[2]]
             T = atom_type(b, output)
             is_number(T) || refuse("a scan whose output is a ", T)
+            # The first time, the carry has the type of `init`. The scan makes its array for what the step gives then.
+            first_type[] === nothing && (first_type[] = T)
+            first_type[] === T || refuse("a scan whose first output is a ", first_type[], " and the next one a ", T, "; give `init` the type of the carry")
             scan.includes_init && (T = promote_type(T, atom_type(b, seed)))
             # The array is made before the loop, by the time its entries' type is known.
             size = scan.includes_init ? write!(inner, +, passes, 1) : passes

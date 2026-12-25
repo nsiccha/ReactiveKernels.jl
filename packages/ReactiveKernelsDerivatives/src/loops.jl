@@ -221,8 +221,12 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     ex.head === :for || refuse("a loop (`", ex.head, "`)")
     spec, body = ex.args
     if Meta.isexpr(spec, :block)
-        # `for i in a, j in b` is a loop over `j` in a loop over `i`.
+        # `for i in a, j in b` is a loop over `j` in a loop over `i`, but each of its passes
+        # finds the `i` that `a` gives, whatever the pass before has set it to.
         specs = filter(a -> !(a isa LineNumberNode), spec.args)
+        outer = setdiff!(foldl(variables!, (a.args[1] for a in specs[1:end-1]); init = Set{Symbol}()), (:_,))
+        reset = filter(in(outer), assigned_names!(Symbol[], body))
+        isempty(reset) || (body = Expr(:let, Expr(:block, (Expr(:(=), n, n) for n in reset)...), body))
         return lower_loop!(b, s, foldr((a, inner) -> Expr(:for, a, inner), specs; init = body))
     end
     refuse_jumps(body)
@@ -236,7 +240,13 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     end
     filled = intersect(carried, filled_names!(Set{Symbol}(), body))
     foreach(n -> not_shared(b, s, n, s.names[n]), filled)
-    passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2])
+    read = Any[]
+    passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2], read)
+    # `x .= …` gives `x` another vector here, and the loop would go on with the entries of the old one.
+    for n in filled, each in read
+        isdisjoint(memory(b, s.names[n]), memory(b, each)) ||
+            refuse("a loop over the entries of `", n, "` that writes into all of `", n, "`; let it run over `eachindex(", n, ")` or over a copy")
+    end
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
     # Each carried vector has a column of its own in a pass, also where another value has the same
@@ -310,6 +320,8 @@ function loop!(body, b::Builder, passes, bases, seeds)
             if T !== types[j]
                 wide = T <: Number && types[j] <: Number ? promote_type(T, types[j]) : Any
                 isconcretetype(wide) || refuse("a loop in which `", bases[j], "` is a ", types[j], " and then a ", T)
+                as_if_wide(inner, inside[j], seeds[j], T, types[j], wide) || refuse("a loop in which `", bases[j], "` is a ", types[j],
+                    " and then a ", T, ", so that its passes compute with different types; give it one type from the start")
                 wide === types[j] ? (next[j] = write!(inner, convert, type_name(wide), a)) : (types[j] = wide; again = true)
             end
             is_active(b, next[j]) && !active[j] && (active[j] = again = true)
@@ -342,6 +354,45 @@ function loop!(body, b::Builder, passes, bases, seeds)
         return gone == 0 ? finals : push!(finals, nothing)
     end
     refuse("a loop whose values have no type that stays the same")
+end
+
+"""
+Whether the pass `b` gives the same if the carried value `a` has the type `wide` in every
+pass. It starts with `seed`, of the type `before`, and a pass makes a `T` of it. An `Int`
+differs where it overflows, has more digits than `wide`, or makes another type of what it
+meets: `s / 3` is a `Float64` for an `Int`, and a `Float32` for a `Float32`. The last is
+refused. Of the others only a 0 with fewer bits is taken, where each step that reads it
+computes in `wide` in any case: `c * 1f30 * 1.0` is infinite for a `Float32`, and a number
+for a `Float64`.
+"""
+function as_if_wide(b::Builder, a::Symbol, seed, T::Type, before::Type, wide::Type)
+    same = true
+    if (T === wide ? before : T) === Int
+        each_step(b.steps) do s
+            s isa Statement && a in s.args || return
+            of(V) = Base.promote_op(s.f, (x -> (U = x === a ? V : atom_type(b, x); s.dotted && U <: AbstractArray ? eltype(U) : U)).(s.args)...)
+            same &= of(Int) === Int || of(Int) === of(wide)
+        end
+        return same
+    end
+    before in (Float16, Float32) && T === wide && is_zero(b, seed) || return false
+    each_step(b.steps) do s
+        a in names_read((s,)) || return
+        same &= s isa Store ? s.value === a && !(a in s.index) :
+            s isa Statement && s.f in (+, -, *, /) && mixes_with(b, s, a, before, wide)
+    end
+    same
+end
+is_zero(b::Builder, x) = x isa Number ? iszero(x) :
+    x isa Symbol && (d = get(b.definitions, x, nothing); d isa Statement && d.f === zero)
+"Whether the first number that the step `s` takes together with `a` makes a `wide` of it. Julia goes from left to right."
+function mixes_with(b::Builder, s::Statement, a::Symbol, T::Type, wide::Type)
+    k = findall(==(a), s.args)
+    length(k) == 1 && length(s.args) > 1 || return false
+    types = Type[(V = atom_type(b, x); V <: AbstractArray ? eltype(V) : V) for x in s.args]
+    all(V -> V <: Number, types) || return false
+    with = only(k) == 1 ? types[2] : promote_type(types[1:only(k)-1]...)
+    promote_type(T, with) === promote_type(wide, with)
 end
 
 # Calls of numbers that no value of them makes throw, and those that can.
@@ -427,19 +478,21 @@ start!(b::Builder, T::Type, a) = atom_type(b, a) === T ? a : a isa Number ? T(a)
 How many passes a loop over `iterator` makes, and what gives `variable` its value
 in each of them.
 """
-function each_pass!(b::Builder, s::Scope, variable, iterator)
+function each_pass!(b::Builder, s::Scope, variable, iterator, read = Any[])
     f = Meta.isexpr(iterator, :call) && iterator.args[1] isa Symbol && !haskey(s.names, iterator.args[1]) &&
         isdefined(s.mod, iterator.args[1]) ? getglobal(s.mod, iterator.args[1]) : nothing
     if f === enumerate && Meta.isexpr(variable, :tuple, 2) && length(iterator.args) == 2
-        passes, bind! = each_pass!(b, s, variable.args[2], iterator.args[2])
+        passes, bind! = each_pass!(b, s, variable.args[2], iterator.args[2], read)
         return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k))
     elseif f === zip && Meta.isexpr(variable, :tuple) && length(variable.args) == length(iterator.args) - 1
-        parts = [each_pass!(b, s, v, x) for (v, x) in zip(variable.args, iterator.args[2:end])]
+        parts = [each_pass!(b, s, v, x, read) for (v, x) in zip(variable.args, iterator.args[2:end])]
         passes = foldl((m, n) -> write!(b, min, m, n), first.(parts))
         return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts)
     end
     variable isa Symbol || refuse("a loop over `", iterator, "` that sets `", variable, "`")
-    passes, entry = each_entry!(b, lower!(b, s, iterator))
+    each = lower!(b, s, iterator)
+    push!(read, each)
+    passes, entry = each_entry!(b, each)
     passes, (inner, scope, k) -> set_variable!(scope, variable, entry(inner, k, variable))
 end
 """
@@ -452,7 +505,7 @@ function each_entry!(b::Builder, each)
     T <: AbstractVector && isconcretetype(T) && eltype(T) <: Number || refuse("a loop over a ", T)
     d = each isa Symbol ? get(b.definitions, each, nothing) : nothing
     passes = write!(b, length, each; base = :n)
-    if T <: Base.OneTo || T <: AbstractUnitRange{Int} && d isa Statement && d.f === (:) && d.args[1] === 1
+    if T <: Base.OneTo{Int} || T <: AbstractUnitRange{Int} && d isa Statement && d.f === (:) && d.args[1] === 1
         return passes, (inner, k, base) -> k
     elseif T <: AbstractUnitRange{Int}
         from = d isa Statement && d.f === (:) ? d.args[1] : write!(b, first, each)
@@ -545,6 +598,8 @@ function shows_nowhere(b::Builder, name, array; but = nothing)
 end
 function lower_store!(b::Builder, s::Scope, target, source)
     Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
+    set = assigned_names!(Symbol[], source)
+    any(n -> mentions(target, n), set) && refuse("the write `", target, " = …`, whose right side sets a name that `", target, "` reads")
     array = lower!(b, s, target.args[1])
     own_array(b, target.args[1], array)
     n = length(target.args) - 1
@@ -556,6 +611,7 @@ function lower_store!(b::Builder, s::Scope, target, source)
     store!(b, array, value, index)
     value
 end
+mentions(x, name::Symbol) = x === name || x isa Expr && any(a -> mentions(a, name), x.args)
 function store!(b::Builder, array::Symbol, value, index)
     T, V = eltype(b.types[array]), atom_type(b, value)
     V <: Number || refuse("a write of a ", V, " into an array of ", T)
