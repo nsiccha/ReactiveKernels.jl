@@ -62,6 +62,11 @@ A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in t
 triangle and zeros in the other. An entry that stands for two places has the sum of
 both, as with Enzyme.
 
+A composition that ReactiveKernels computes as one function, such as
+`log1p(-logistic(x))`, has the slope of that function, which keeps its digits where the
+value does. One that it computes as it is written, such as
+`log1p.(-(1 ./ (1 .+ exp.(-x))))`, loses digits for a large `x`, as with Enzyme.
+
 A function that has no derivative of its own is taken apart into the steps of its
 body. The gradient holds that body as it is on the day the gradient is written: a
 new definition of the function reaches it only when `gradient_kernel` runs again.

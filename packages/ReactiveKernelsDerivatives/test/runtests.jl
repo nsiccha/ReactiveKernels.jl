@@ -12,6 +12,7 @@ using Test
     include("rules.jl")
     include("shorter.jl")
     include("softplus.jl")
+    include("stable.jl")
     include("axes.jl")
     include("matrices.jl")
 end
