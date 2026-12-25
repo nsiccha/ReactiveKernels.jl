@@ -30,6 +30,20 @@ are recorded in the git history only.
   position are one entry. The module gave other values, without an error. The check is
   made where the store is, once before a loop, and not for an index that the source
   shows to have no repeats, as a range or `sortperm(x)`.
+- **Fixed, wrong results:** in `jax_source`, more ways to get a second name of an array
+  are known, where that name kept the old values without an error. `b = get(list, k, a)`
+  and `b = f(a)` of a helper that returns its argument give `a` the stores into `b`. The
+  kernel is refused where a wrapper such as `Diagonal(a)`, `ntuple(k -> a, Val(2))`, a list
+  that a helper builds and then changes, a record with one array in two fields, or a loop
+  such as `for k in 2:n; r[k] = r[k-1]; end` leaves an array under a name that no statement
+  can give the store.
+- **Fixed:** in `jax_source`, a `while` loop that steps its own counter, `k += 1`, and in
+  which a local function writes into column `k` translates again, as a `for` loop does. It
+  was refused since 0.2.316.
+- **Fixed:** `jax_source` translates `fill(a, 2)` of a vector as `[a, a]`; the module raised
+  an error when it ran. With a length that the source does not write, it is refused: write
+  `[a for _ in 1:n]`. A function that calls itself is refused with a message, instead of a
+  `StackOverflowError`.
 
 ## 0.2.316
 
