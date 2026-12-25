@@ -27,11 +27,14 @@ The statement `x` of a region, without the marker if it writes into an array or 
 one: the core would then allocate that array in every call.
 """
 marked(x::Expr) = any_part(uses_memory, x) ? unmarked(x) : x
-# `a[i] = value`, `add_at!(a, row, k, :)`, and `sin.(row)`, which is an array of its own.
-uses_memory(x::Expr) = x.head in (:(=), :(+=)) && Meta.isexpr(x.args[1], :ref) || x.head === :. && Meta.isexpr(x.args[end], :tuple) ||
-    x.head === :call && x.args[1] isa Union{Function,GlobalRef} && endswith(string(nameof_call(x.args[1])), "!")
-nameof_call(f::GlobalRef) = f.name
-nameof_call(f::Function) = nameof(f)
+# `a[i] = value`, `add_at!(a, row, k, :)`, and `sin.(row)`, `row .* row` or `copy(row)`, which are arrays of their own.
+function uses_memory(x::Expr)
+    x.head === :call || return x.head in (:(=), :(+=)) && Meta.isexpr(x.args[1], :ref) || x.head === :. && Meta.isexpr(x.args[end], :tuple)
+    f = x.args[1]
+    f isa Symbol && return Base.isoperator(f) && startswith(string(f), '.')
+    f isa GlobalRef && (f = getglobal(f.mod, f.name))
+    changes_its_operands(f) || any(g -> g === f, MAKES_ARRAY)
+end
 unmarked(x) = x
 unmarked(x::Expr) = Expr(x.head, (unmarked(a) for a in x.args if a != SIMD)...)
 any_part(f, x) = false

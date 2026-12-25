@@ -32,6 +32,8 @@ law_part(l::Law, name::Symbol) = name in l.parameters.names ? part(l.parameters,
 function called_law!(b::Builder, m::LawMethod, args::Vector{Any}, dotted::Bool)
     p = law_plan(m.law.object, Tuple(m.law.parameters.names), m.name)
     atoms = Any[m.law.parameters.atoms; args]
+    # A law of a column: its steps are those of the cell.
+    any(a -> a isa Column, atoms) && return called_kernel!(b, p, m.name, atoms)
     in_cells = any(a -> a isa Each, atoms)
     in_cells || dotted && any(a -> is_array(atom_type(b, a)), args) || return called_kernel!(b, p, m.name, atoms)
     in_cells && only_numbers(b, m.name, atoms)

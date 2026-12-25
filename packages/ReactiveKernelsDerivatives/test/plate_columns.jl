@@ -1,0 +1,176 @@
+# Plates over the columns or the rows of a matrix that the gradient flows through. Toy data.
+# Each gradient is compared with a central difference of the density and with Enzyme.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
+import ReactiveKernelsJS, MutatingFunctions, Enzyme
+using DifferentiationInterface: AutoEnzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+
+module ColumnPlates
+import ..@both
+using ReactiveKernels, LinearAlgebra
+using LogExpFunctions: logsumexp, logistic
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: categorical_logit, categorical_logit_ref
+const V, M = Vector{Float64}, Matrix{Float64}
+const V32, M32 = Vector{Float32}, Matrix{Float32}
+# The law of a class for each column, as in a regression with several classes.
+@kernel classes(q::V, X::M, y::Vector{Int}, a::V) = begin
+    logits = X .* q[1] .+ a .* q[2]
+    lp::Float64 = sum(plate(eachcol(logits), y) do column, class
+        categorical_logit(column).logpdf(class)
+    end)
+end
+@both @kernel shares(q::V, X::M, y::Vector{Int}, a::V) = begin
+    Z = X .* q[1]
+    totals = plate(eachcol(Z)) do z
+        logsumexp(z)
+    end
+    P = exp.(Z .- transpose(totals))
+    lp::Float64 = sum(plate(eachcol(P)) do p
+        sum((a .- 1) .* log.(max.(p, floatmin(Float64)))) * (minimum(p) > 0)
+    end) + sum(abs2, P)
+end
+# Elementwise steps of a column with a shared vector, a number of the cell and shared numbers.
+@both @kernel by_entries(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), y) do column, k
+        s = sum((column .- a) .* sin.(column .* k .+ q[2])) / length(column)
+        s + dot(column, a) + column[2] * column[k] + maximum(column) - minimum(abs2, column) * q[2]
+    end)
+end
+@both @kernel by_row(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X' .* q[1]
+    lp::Float64 = sum(plate(eachrow(A), y) do row, k
+        sum(cos, row .* a) * k + row[k]
+    end)
+end
+# `log(sum(exp.(z)))` where an `exp` is infinite and the density is not.
+@both @kernel far_out(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1] .+ 800
+    lp::Float64 = sum(plate(eachcol(A)) do z
+        log(sum(exp.(z)))
+    end)
+end
+@both @kernel two_matrices(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1]
+    B = sin.(X) .+ q[2]
+    lp::Float64 = sum(plate(eachcol(A), eachcol(B), eachcol(X)) do u, v, x
+        sum(u .* v .* x) + logsumexp(v)
+    end)
+end
+# What a cell gives is a number for each column, used once more outside.
+@both @kernel used_outside(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1]
+    s = plate(eachcol(A)) do column
+        sum(column .^ 2) + q[2]
+    end
+    lp::Float64 = sum(sin.(s)) + sum(A .* s')
+end
+# Each cell decides by its number whether it reads its column: a loop over the cells.
+@both @kernel decides(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), y) do column, k
+        (k == 1 ? q[2] : column[k - 1]) - logsumexp(column)
+    end)
+end
+@both @kernel decides_by_row(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X' .* q[1]
+    lp::Float64 = sum(plate(eachrow(A), y) do row, k
+        k == 1 ? sum(row .* a) * q[2] : row[k - 1]^2
+    end)
+end
+@kernel reference(q::V, X::M, y::Vector{Int}, a::V) = begin
+    logits = X .* q[1] .+ a .* q[2]
+    lp::Float64 = sum(plate(eachcol(logits), y) do column, class
+        categorical_logit_ref(column).logpdf(class)
+    end)
+end
+# What all cells share runs only if there is a cell: an array and a number.
+@both @kernel shared_work(q::V, X::M, y::Vector{Int}, a::V) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A)) do column
+        w = a .* q[2]
+        t = log(q[1])
+        sum(w .* column) * t
+    end)
+end
+# The number of columns comes from `reshape`, not from the entries of `q`.
+@kernel weights(q::V, X::M, y::Vector{Int}, a::V) = begin
+    W::M = reshape(view(q[1] .* X[1, :], 1:size(X, 2)), 1, size(X, 2))
+    logits = reshape(a .* q[2], length(a), 1) * W .+ a
+    lp::Float64 = sum(plate(eachcol(logits), y) do column, class
+        categorical_logit_ref(column).logpdf(class)
+    end)
+end
+const KERNELS = (; weights, shared_work, decides, decides_by_row, reference, classes, shares, by_entries, by_row, far_out, two_matrices, used_outside)
+@kernel gives_a_column(q::V, X::M) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(sum(plate(eachcol(A)) do column
+        2 .* column
+    end))
+end
+@kernel one_length_too_many(q::V, X::M, y::Vector{Int}) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), y) do column, k
+        sum(column) * k
+    end)
+end
+@kernel of_the_input(A::M, y::Vector{Int}) = begin
+    lp::Float64 = sum(plate(eachcol(A), y) do column, class
+        column[class] - logsumexp(column)
+    end)
+end
+end
+@testset "a plate over columns: $name" for (name, kernel) in pairs(ColumnPlates.KERNELS)
+    g, density = gradient_kernel(kernel; active = :q), prepare(extract(kernel; want = :lp))
+    f(args...) = density(args...)
+    theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    input(rows, columns) = ([0.3, -0.4], Float64[sin(i + 2j) for i in 1:rows, j in 1:columns],
+        Int[1 + j % rows for j in 1:columns], Float64[1 + cos(i)^2 for i in 1:rows])
+    reusing = prepare_nonallocating(g, input(5, 4)...)
+    for args in (input(5, 4), input(2, 1), input(3, 0), input(4, 60), input(70, 3))
+        value, slope = prepare(g)(args...)
+        @test value ≈ f(args...) && all(isfinite, slope)
+        @test close_to(slope, difference(f, args, 1); tolerance = 1e-6)
+        @test close_to(slope, theirs(args...)[2]; tolerance = 1e-11)
+        reusing(args...); reusing(args...)
+        @test allocated(reusing, args) == 0
+        @test close_to(reusing(args...)[2], slope; tolerance = 1e-13)
+    end
+    # The printer has no `logsumexp` of a column, and no `convert` of a view.
+    if !(name in (:shared_work, :decides_by_row, :by_entries, :by_row, :used_outside))
+        @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
+    elseif ReactiveKernelsJS.default_node() !== nothing
+        args = input(5, 4)
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
+        @test first(there) ≈ f(args...) && last(there) ≈ prepare(g)(args...)[2]
+    end
+    # The laws take numbers of 64 bits alone. The printer of WebGPU has no `logsumexp` over an
+    # axis, for which it throws a `MethodError`, no `sum` of a column and no array of the program's own.
+    isdefined(ColumnPlates, Symbol(name, 32)) || continue
+    args = input(5, 4)
+    g32, args32 = gradient_kernel(getglobal(ColumnPlates, Symbol(name, 32)); active = :q, want = :lp), map(x -> eltype(x) === Int ? x : Float32.(x), args)
+    if name !== :decides_by_row
+        @test_throws Union{WGSLEmissionError,MethodError} wgsl_source(g32, args32...)
+    else
+        source = wgsl_source(g32, args32...)
+        if rk_wgsl_available(source)
+            got = rk_wgsl_evaluate(source, (; q = args32[1], X = args32[2], y = args32[3], a = args32[4]), 1)
+            @test all(iszero, got["failures"]) && isapprox(only(got["lp"]), f(args...); rtol = 1e-4) &&
+                isapprox(Float32.(vec(got["q_bar"])), prepare(g)(args...)[2]; rtol = 1e-4)
+        else
+            @warn "no Chrome with WebGPU: the shader was printed and did not run"
+            @test_broken false
+        end
+    end
+end
+@testset "columns: the matrix itself in `active`, and what does not fit" begin
+    A, y = [0.1 2 -1; 3 0.5 2], [2, 1, 1]
+    P = exp.(A) ./ sum(exp.(A); dims = 1)
+    @test prepare(gradient_kernel(ColumnPlates.of_the_input; active = :A))(A, y)[2] ≈ [(y[k] == i) - P[i, k] for i in 1:2, k in 1:3]
+    @test_throws BoundsError prepare(gradient_kernel(ColumnPlates.of_the_input; active = :A))(A, [2, 3, 1])
+    @test_throws GradientError gradient_kernel(ColumnPlates.gives_a_column; active = :q)
+    @test_throws DimensionMismatch prepare(gradient_kernel(ColumnPlates.one_length_too_many; active = :q))([1.0], A, [1, 2])
+    @test_throws DimensionMismatch prepare(gradient_kernel(ColumnPlates.by_entries; active = :q))([1.0, 2.0], A, [1, 2, 1], [1.0])
+end

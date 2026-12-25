@@ -131,5 +131,5 @@ function with_type!(b::Builder, p::Parts, T::Type)
         p.names !== nothing && fieldnames(T) == Tuple(p.names)) || refuse("a ", atom_type(b, p), " as a ", T)
     like(p, Any[with_type!(b, a, fieldtype(T, k)) for (k, a) in enumerate(p.atoms)])
 end
-with_type!(b::Builder, a, T::Type) = atom_type(b, a) === T ? a :
+with_type!(b::Builder, a, T::Type) = atom_type(b, a) === T ? a : is_a_copy(b, a, T) ? copied!(b, a) :
     write!(b, convert, is_number(T) ? GlobalRef(parentmodule(T), nameof(T)) : bound!(b, :declared_type, T), a)

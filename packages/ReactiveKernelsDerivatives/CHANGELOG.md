@@ -89,6 +89,13 @@
   flows through `A`, read `eachrow(A)[k]`, and run over the entries of such a row. Nothing
   is copied. A write into such a row, or into `A` while a row is there, is refused, and so
   is a branch that gives `eachrow(A)`.
+- A plate may run over `eachcol(A)` or `eachrow(A)` of a matrix that the gradient flows
+  through. A cell can compute elementwise with its column, read an entry of it, take its
+  `sum`, `dot`, `maximum`, `minimum` or `logsumexp`, and call a law of it, as in
+  `categorical_logit(column).logpdf(class)`. The steps run over the whole matrix at once,
+  and where a cell decides a branch for itself, over one column after the other.
+- The number of passes of a loop may come from the size of a `reshape(x, m, n)` whose
+  entries depend on `active`. Only the numbers `m` and `n` say how many there are.
 - DiffRules 1.18.1 or later is required. With 1.16 and 1.17 the slope of `logistic(x)`
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed

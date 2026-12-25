@@ -483,6 +483,10 @@ function size_reads_active(b::Builder, a, seen)
     s.f in (getindex, view) && return any(i -> index_size_reads_active(b, first(s.args), i, seen), s.args[2:end]) ||
         entry_size_reads_active(b, s, seen)
     any(f -> f === s.f, SIZED_BY_ARRAYS) && return sizes(x for x in s.args if !is_number(atom_type(b, x)))
+    # `reshape(x, m, n)` has the size it is given, where `:` is what the size of `x` leaves.
+    s.f === reshape && return any(x -> reads_active(b, x, seen), s.args[2:end]) ||
+        any(x -> atom_type(b, x) === Colon, s.args[2:end]) && size_reads_active(b, first(s.args), seen)
+    s.f === convert && return size_reads_active(b, last(s.args), seen)
     # `similar(x)` has the size of `x`, or the one it is given. It reads no entry of `x`.
     s.f === similar && return size_reads_active(b, first(s.args), seen) || any(x -> reads_active(b, x, seen), s.args[2:end])
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.

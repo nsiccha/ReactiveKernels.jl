@@ -37,6 +37,9 @@ kernel calls, plates and `for` loops.
   itself, read entries of vectors and matrices, run over a row of data, also where the
   rows have different lengths, and contain another plate. What the cells share runs
   only if there is a cell. A plate that no gradient flows through can be any plate.
+  Over `eachcol(A)` or `eachrow(A)` of a matrix that the gradient flows through, a cell
+  can compute elementwise with its column, read an entry of it, and take its `sum`,
+  `dot`, `maximum`, `minimum` or `logsumexp`.
 - **Linear algebra:** `cholesky`, `rk_cholesky_lower`, `logdet` of a factorization or a
   triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`, `UpperTriangular`,
   `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`. JavaScript and WebGPU have no
@@ -50,7 +53,7 @@ between `Inf` and a finite number.
 
 A loop whose number of passes depends on `active`, a `while` loop, `break`, a scan's
 `history`, a loop or a scan in the cell of a plate, a cell that gives an array, a plate
-over the rows of an array in `active`, other factorizations and functions that have no
+over the vectors of a list in `active`, other factorizations and functions that have no
 known derivative and cannot be taken apart raise a [`GradientError`](@ref) that names
 them.
 
@@ -207,7 +210,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
     before = mark(b)
     results = try
         statement = recipe_statement(r)
-        any(a -> a isa Each, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
+        any(a -> a isa Union{Each,Column}, inputs) && (recipe_kind(r) === :scan || statement !== nothing && has_loop(statement.source)) &&
             refuse("a loop in the cell of a plate")
         if statement !== nothing
             names = Dict{Symbol,Any}(zip(statement.names, inputs))
@@ -302,6 +305,7 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
     why = why_it_writes(r, Type[atom_type(b, a) for a in inputs])
     why === nothing || refuse("`", only_name(r), "`", why)
+    any(a -> a isa Column, inputs) && refuse("`", only_name(r), "`, which is called whole, of a column in the cell of a plate")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])

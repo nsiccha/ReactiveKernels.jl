@@ -166,11 +166,17 @@ function module_of(s::Scope, x::Expr)
     owner isa Module && isdefined(owner, name) && getglobal(owner, name) isa Module ? getglobal(owner, name) : nothing
 end
 
+# To an array with the same entries, `convert` copies a view or a `reshape`. The core has a
+# buffer for a dotted step, and none for that `convert` or a `copy`.
+is_a_copy(b::Builder, a, T::Type) = a isa Symbol && T <: Array && (V = atom_type(b, a)) <: AbstractArray && eltype(V) === eltype(T) &&
+    Base.promote_op(copy, V) === T
+copied!(b::Builder, a) = write!(b, identity, a; dotted = true)
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
     T isa Type && atom_type(b, value) <: T && return value
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
+    T isa Type && is_a_copy(b, value, T) && return copied!(b, value)
     write!(b, convert, type, value)
 end
 

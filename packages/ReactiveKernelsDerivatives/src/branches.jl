@@ -102,6 +102,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
     # What the arms give, one pair of atoms for each name of the branch.
     names, pairs = Symbol[], Any[]
     foreach(arm -> remember_sizes!(b, arm.b), arms)
+    # Such as `eachrow(A)`: what is read of it later would count as data.
+    loses_slope(T, atoms) = b.forward && any(a -> is_active(b, a), atoms) && !(carries(T) || is_followed(T))
     function give(base, atoms)
         if any(a -> a isa Parts, atoms)
             # Each part of a tuple is a result of its own.
@@ -119,10 +121,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
         b.types[name] = T
-        moves = b.forward && any(a -> is_active(b, a), atoms)
-        # Such as `eachrow(A)`: what is read of it later would count as data.
-        moves && !(carries(T) || is_followed(T)) && refuse("a branch that gives a ", T)
-        moves && push!(b.active, name)
+        loses_slope(T, atoms) && refuse("a branch that gives a ", T)
+        b.forward && any(a -> is_active(b, a), atoms) && push!(b.active, name)
         note_axes!(b, name, atoms)
         push!(names, name)
         push!(pairs, atoms)
@@ -157,6 +157,8 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
             elseif !any(ends) && atom_type(b, atoms[1]) !== atom_type(b, atoms[2])
                 Unreadable(string("is a ", atom_type(b, atoms[1]), " after one arm of a branch and a ",
                     atom_type(b, atoms[2]), " after the other"))
+            elseif !any(ends) && !any(a -> a isa Parts, atoms) && loses_slope(atom_type(b, atoms[1]), atoms)
+                Unreadable(string("is what a branch that gives a ", atom_type(b, atoms[1]), " leaves"))
             else
                 give(name, atoms)
             end

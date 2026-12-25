@@ -9,14 +9,15 @@ says what a cell starts from: an `Each` is read anew for each cell.
 """
 function cells_in_a_loop!(b::Builder, r::Recipe, cell, values, recipes)
     id(v) = canon_id(cell.graph, v.id)
-    each = [id(v) for v in cell.have if values[id(v)] isa Each]
-    arrays = unique(Symbol[values[i].name for i in each])
+    each = [id(v) for v in cell.have if values[id(v)] isa Union{Each,Column}]
+    array_of(a) = a isa Column ? a.each : a.name
+    arrays = unique(Symbol[array_of(values[i]) for i in each])
     for x in arrays
         b.types[x] <: AbstractVector || refuse("a plate over a ", b.types[x], " whose cells take more than elementwise steps")
     end
     in_one_loop!(b, arrays, only_name(r)) do body, entry
         inside = copy(values)
-        foreach(i -> inside[i] = entry[values[i].name], each)
+        foreach(i -> inside[i] = entry[array_of(values[i])], each)
         foreach(q -> cell_recipe!(body, cell, inside, q), recipes)
         inside[id(only(cell.want))]
     end
@@ -35,7 +36,7 @@ function in_one_loop!(value, b::Builder, arrays, base)
     passes = first(parts[first(arrays)])
     for x in arrays[2:end]
         parts[x] = entries!(b, x)
-        passes = write!(b, common_length, passes, x; base = :n)
+        passes = write!(b, common_length, passes, columns_in(b, x) === nothing ? x : first(parts[x]); base = :n)
     end
     array = Ref{Any}(nothing)
     loop!(b, passes, Symbol[], Any[]) do body, k, _
@@ -110,6 +111,6 @@ end
 
 # Rows, of one length or of several, are data: nothing but their entries is read.
 function entries!(b::Builder, x::Symbol)
-    eltype(b.types[x]) <: Number && return each_entry!(b, x)
+    (eltype(b.types[x]) <: Number || columns_in(b, x) !== nothing) && return each_entry!(b, x)
     write!(b, length, x; base = :n), (body, k, base) -> write!(body, getindex, x, k; base)
 end

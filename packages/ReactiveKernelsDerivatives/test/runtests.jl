@@ -11,6 +11,7 @@ using Test
     include("repeated.jl")
     include("columns.jl")
     include("plates.jl")
+    include("plate_columns.jl")
     include("roots.jl")
     include("rules.jl")
     include("shorter.jl")

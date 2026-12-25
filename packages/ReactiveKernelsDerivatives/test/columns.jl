@@ -8,19 +8,11 @@ isdefined(@__MODULE__, :difference) || include("differences.jl")
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
 
 module ColumnLoops
+import ..@both
 using ReactiveKernels, LinearAlgebra
 using LogExpFunctions: logsumexp
 const V, M = Vector{Float64}, Matrix{Float64}
 const V32, M32 = Vector{Float32}, Matrix{Float32}
-in32(x) = x isa Float64 ? Float32(x) : x === :V ? :V32 : x === :M ? :M32 : x === :Float64 ? :Float32 :
-    x isa Expr ? Expr(x.head, map(in32, x.args)...) : x
-"The kernel, and the same with numbers of 32 bits as `name32`, for WebGPU."
-macro both(kernel)
-    short = in32(kernel)
-    call = short.args[end].args[1]
-    call.args[1] = Symbol(call.args[1], 32)
-    esc(Expr(:block, kernel, short))
-end
 @both @kernel over_columns(q::V, X::M) = begin
     A = X .* q[1]
     lp::Float64 = begin
@@ -128,7 +120,21 @@ end
         sin(row[j]) * q[2] + row[j]
     end)
 end
-const KERNELS = (; by_the_cell, one_row, over_entries, first_and_second, over_columns, with_a_carry, by_number, in_an_arm, of_data, filled, scanned)
+@both @kernel by_the_cell_with_operators(q::V, X::M) = begin
+    A = X .* q[1]
+    rows = eachrow(A)
+    lp::Float64 = sum(plate(1:size(X, 1)) do k
+        sum(rows[k] .^ 2 .- 2) * q[2]
+    end)
+end
+# The rows are data: nothing but the arrays that a pass makes would take memory.
+@both @kernel by_the_cell_of_data(q::V, X::M) = begin
+    rows = eachrow(X)
+    lp::Float64 = sum(plate(1:size(X, 1)) do k
+        sin(sum(rows[k] .* q[1])) * q[2] + sum(abs2, rows[k] .- q[1])
+    end)
+end
+const KERNELS = (; by_the_cell, by_the_cell_with_operators, by_the_cell_of_data, one_row, over_entries, first_and_second, over_columns, with_a_carry, by_number, in_an_arm, of_data, filled, scanned)
 @kernel of_the_matrix(A::M) = begin
     lp::Float64 = begin
         s = 0.0
@@ -183,6 +189,29 @@ end
             columns = eachcol(X)
         end
         sum(columns[1]) * q[2]
+    end
+end
+@kernel read_inside(q::V, X::M, c::Bool) = begin
+    A = X .* q[1]
+    lp::Float64 = begin
+        if c
+            rows = eachrow(A)
+            s = sum(rows[1])
+        else
+            rows = eachrow(X)
+            s = 0.0
+        end
+        s * q[2]
+    end
+end
+@kernel a_tuple(q::V, X::M, c::Bool) = begin
+    lp::Float64 = begin
+        if c
+            two = (q[1]^2, q[2])
+        else
+            two = (q[2], q[1])
+        end
+        two[1] * sin(two[2]) + X[1]
     end
 end
 @kernel chosen_for_a_loop(q::V, X::M, c::Bool) = begin
@@ -249,7 +278,7 @@ end
     # That of WebGPU has no `sum` of a row.
     args = input(4, 3)
     g32, args32 = gradient_kernel(getglobal(ColumnLoops, Symbol(name, 32)); active = :q, want = :lp), map(x -> Float32.(x), args)
-    if !(name in (:first_and_second, :in_an_arm, :by_the_cell, :over_entries, :one_row))
+    if !(name in (:first_and_second, :in_an_arm, :by_the_cell, :by_the_cell_with_operators, :over_entries, :one_row))
         @test_throws WGSLEmissionError wgsl_source(g32, args32...)
     else
         source = wgsl_source(g32, args32...)
@@ -263,6 +292,12 @@ end
         end
     end
 end
+@testset "rows that a branch sets and nobody reads after it" begin
+    g = prepare(gradient_kernel(ColumnLoops.read_inside; active = :q))
+    @test g([0.5, 2.0], [1.0 2; 3 4], true) == (3, [6, 1.5]) && g([0.5, 2.0], [1.0 2; 3 4], false) == (0, [0, 0])
+    g = prepare(gradient_kernel(ColumnLoops.a_tuple; active = :q))
+    @test g([0.5, 2.0], [1.0;;], true)[2] ≈ [sin(2), 0.25cos(2)] && g([0.5, 2.0], [1.0;;], false)[2] ≈ [2cos(0.5), sin(0.5)]
+end
 @testset "rows of the matrix in `active`" begin
     A = [1.0 2 3; -4 5 6]
     @test prepare(gradient_kernel(ColumnLoops.of_the_matrix; active = :A))(A) == (92, [12 13 12; 14 15 14])
@@ -273,4 +308,14 @@ const CHOSEN = r"a branch that gives a (Row|Column)Slices"
         :chosen => CHOSEN, :chosen_by_if => CHOSEN, :chosen_for_a_loop => CHOSEN, :chosen_for_a_scan => CHOSEN, :chosen_for_a_plate => CHOSEN)
     @test_throws GradientError gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)
     @test_throws why gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)
+end
+@testset "a loop over cells is marked for vector instructions unless it uses memory" begin
+    D = ReactiveKernelsDerivatives
+    loop(steps...) = Expr(:for, :(k = 1:n), Expr(:block, steps..., D.SIMD))
+    keeps(step) = D.marked(loop(step)) == loop(step)
+    missing_there = Expr(:call, GlobalRef(Base, :!), :(there[k]))
+    @test keeps(:(s = s + x[k])) && keeps(:(s = s + $(missing_there))) && keeps(Expr(:call, !, :(there[k])))
+    @test !keeps(:(x[k] = s)) && !keeps(:(x[k] += s)) && !keeps(:(s = sum(sin.(row)))) && !keeps(Expr(:call, Symbol(".*"), :row, :w))
+    @test !keeps(Expr(:call, GlobalRef(Base, :copy), :row))
+    @test !keeps(Expr(:call, GlobalRef(D, :add_at!), :x, :s, :k, :(:))) && !keeps(Expr(:call, D.add_at!, :x, :s, :k, :(:)))
 end
