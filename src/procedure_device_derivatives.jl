@@ -75,13 +75,14 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
 @inline (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice._stored_in(b.arena, b.f.f(map(_for_a_question, arguments)...))
-# An argument of a kernel that asks for the type of an array, as Julia has it. A view and
-# an array inside another value would need Julia's own arrays there.
+# An argument of a kernel that asks for the type of an array, as Julia has it. A view, a
+# list and an array inside another value would need Julia's own arrays there, and so does
+# one of `Bool`: that of `x .> 0` is a `BitArray` in Julia, that of `fill(true, 3)` is not.
 @inline _for_a_question(x) = ProceduresDevice._without_one_of_a_slot(x)
 @inline _for_a_question(x::Union{Tuple,NamedTuple}) = map(_for_a_question, x)
-@inline _for_a_question(x::ProceduresDevice.SharedArray) = x.array
-@inline _for_a_question(x::Union{ProceduresDevice._AsArray,ProceduresDevice.RecordArray,ProceduresDevice.ArrayList,Array}) =
-    only(_ad_without_slot_arrays((x,)))
+@inline _for_a_question(x::Union{ProceduresDevice._AsArray,ProceduresDevice.RecordArray}) =
+    x isa ProceduresDevice.SharedArray ? x.array : eltype(x) === Bool ?
+    ProceduresDevice._needs_julias("a kernel that asks for the type of an array gets one of `Bool`, which can be a `BitArray`") : Array(x)
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, g::Union{_SlotGradient,_JuliaDerivative}, arguments::Vararg{Any,N}) where {N} = g(arena, arguments...)
 
 # What stands in a slot for a value that the code of a kernel names, or `nothing` for one

@@ -500,6 +500,12 @@ end
 @kernel asking_for_a_view(q::V, p) = begin
     out = p isa Vector ? sum(abs2, slope(q, p)[2]) : -1.0
 end
+@kernel asking_for_a_test(q::V, mask) = begin
+    out = mask isa Vector ? sum(abs2, slope(q, 1.0 .* mask)[2]) : -1.0
+end
+@kernel asking_for_an_entry(q::V, list) = begin
+    out = list[1] isa Vector ? sum(abs2, slope(q, list[1])[2]) : -1.0
+end
 @kernel joined_in_one(q::V, data::V, list::Vector{V}) = begin
     out = begin
         value = slope(q, data)[1]
@@ -516,25 +522,37 @@ end
     end
 end
 @testset "a child kernel that asks for a type, and one that joins a list" begin
+    # Only the kernel that asks runs on Julia's own arrays, and the one that calls it in the item's storage.
+    inside(p) = only(p.body).callee
+    in_storage(p) = ReactiveKernels._device_binding(inside(p)) isa ReactiveKernels._DeviceKernel
+    types(want) = NamedTuple{(want,)}((Float64,))
     @kernel in_arm(q::V, data::V, on::Bool) = begin
-        y = on ? asking_child(q, data) : 0.0
+        y = on ? begin
+            moved = 1.0 .* q
+            asking_child(moved, data)
+        end : 0.0
         z = on ? asking_in_one(q, data) : 1.0
     end
-    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z); types = (; y = Float64, z = Float64))
-    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3)); named = false, allocates = true)
-    m = prepare_nonallocating(p)
-    @test all(!=(-1.0), values(m(Q[:, 1], DATA, true)))
-    # Only those kernels run on Julia's own arrays, and not the method.
-    @test occursin("isa Vector", sprint(show, m)) && !occursin("holds an array", sprint(show, m))
-    # They can ask for one inside another value, and for a view, which is no `Vector`.
-    @kernel inside_arm(q::V, data::V, on::Bool) = begin
-        y = on ? asking_inside(q, Problem(data)) : 2.0
-        z = on ? asking_for_a_view(q, view(data, 1:2)) : 1.0
+    for want in (:y, :z)
+        p = method(in_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
+        @test in_storage(p) && interpret(p, Q[:, 1], DATA, true) != -1.0
+        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+        m = prepare_nonallocating(p)
+        m(Q[:, 1], DATA, true)
+        @test occursin("isa Vector", sprint(show, m)) && !occursin("holds an array", sprint(show, m))
     end
-    p = method(inside_arm, [:q => V, :data => V, :on => Bool], (:y, :z); types = (; y = Float64, z = Float64))
-    @test interpret(p, Q[:, 1], DATA, true).y > 0 && interpret(p, Q[:, 1], DATA, true).z == -1.0
-    for data in (Q, Shared(DATA))
-        same_as_julia(p, (Q, data, [true, false, true]), (zeros(3), zeros(3)); named = false, allocates = true)
+    # They can ask for one inside another value, and for a view, a test and an entry of a
+    # list, which are no `Vector`.
+    @kernel inside_arm(q::V, data::V, on::Bool) = begin
+        record = on ? asking_inside(q, Problem(data)) : 2.0
+        a_view = on ? asking_for_a_view(q, view(data, 1:2)) : 1.0
+        a_test = on ? asking_for_a_test(q, data .> 0) : 3.0
+        an_entry = on ? asking_for_an_entry(q, [view(data, 1:2)]) : 4.0
+    end
+    for (want, data) in ((:record, Shared(DATA)), (:record, Q), (:a_view, Q), (:a_test, Q), (:an_entry, Q))
+        p = method(inside_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
+        @test in_storage(p) && (interpret(p, Q[:, 1], DATA, true) == -1.0) == (want !== :record)
+        same_as_julia(p, (Q, data, [true, false, true]), (zeros(3),); named = false, allocates = true)
     end
     # The gradient of a kernel that calls such a one is ordinary Julia's.
     @kernel calls_asking(q::V, data::V, on::Bool) = begin
