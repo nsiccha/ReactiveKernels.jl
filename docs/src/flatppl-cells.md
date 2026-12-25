@@ -141,6 +141,36 @@ number that the plate iterates, as in `plate(axes(Y, 1), len)`, is shared too. A
 returns a number or a vector, and the vectors are joined in cell order. Matrices supplied as a vector of matrices
 are not translated, so supply their entries as the rows of one matrix.
 
+A cell can also read a matrix of flags or integers that the kernel computes once,
+such as `same = rows .== transpose(rows)` in `sum(ifelse.(same, 1.0, exp.(-s .* D)))`.
+
+## Read a cell's vector in an inner plate
+
+An inner plate can read its cell's vector by position. The vector can be data or
+computed in the cell, and the cells can have vectors of different lengths:
+
+```@example flatppl_cells
+@kernel first_errors(a::Float64, y::Vector{Vector{Float64}}) = begin
+    out = plate(y) do v
+        c = v .- a
+        s = plate(1:2) do e
+            c[e]^2 + v[e]
+        end
+        sum(s)
+    end
+end
+groups = (a=0.5, y=[[0.3, -0.5, 0.2], [0.1, 0.4]])
+positions = ReactiveKernels.flatppl_source(first_errors, groups)
+@assert positions.dims == (2,)
+print(positions)
+```
+
+The inner plate iterates a range that all cells share, or vectors of its cell,
+such as a vector of positions. RK checks each position against the length of its
+cell's vector. In `e > 1 ? c[e-1] : 0.0` it checks only the positions that the
+condition selects. Cells need one length if the inner plate uses a whole vector,
+as in `sum(c)`, or a range that depends on the cell, such as `2:length(v)`.
+
 ## Gather positions from shared or packed vectors
 
 Pass the original integer vectors to `flatppl_source` and pack them
@@ -185,3 +215,13 @@ vectors must have the same length within that cell. Their block numbers
 and offsets can differ. The result uses the same local positions in
 each vector and preserves repeated positions. When indexing whole cells
 of this result, keep every cell in order.
+
+A cell can also sum its block, combine it with scalars and with vectors of
+the same length, return it, or scan over it. A scan needs blocks of one
+length. FlatPPL fixes array sizes when it compiles, before it sees which
+blocks a cell selects, so the number of entries of all cells must follow
+from an array size. One of these is enough:
+
+- All blocks have the same length. Cells can then select them in any order and repeat them.
+- Every block is selected exactly once.
+- The cell combines the block with a data vector of the same length.

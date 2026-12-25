@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3
+
+- **Added:** `call(ctx, g, args)` translates a call of a function or of a
+  prepared kernel `g` with the operands that a `translate_call` method received.
+  A package can so give its function a graph that FlatPPL alone reads:
+  `translate_call(ctx, ::typeof(f), args) = call(ctx, prepared, args)`. A source
+  from `register_source_provider!` is read by `jax_source` and `cpp_source` too.
+
 ## 0.1.2
 
 - New: `valid_in_arm(ctx, ::typeof(f)) = true` declares that an arm of a

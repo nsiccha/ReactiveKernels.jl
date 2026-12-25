@@ -15001,12 +15001,17 @@ end
 # A cell's extent expression `extent`, over its parameters `params`, as the
 # plate's: each parameter replaced by its argument (`args`, mapped where `axes`
 # is "0"), or `nothing` when it reads anything else or reads a mapped argument
-# by more than its value (`row.shape`, `row[i]`).
+# by more than its value (`row.shape`, `row[i]`). An extent that reads no mapped
+# argument (the length of a row the cells share) is one length for every cell,
+# not the plate's vector of them, and is `nothing` too. No extent (a field that
+# is not padded, beside one that is) stays none.
 function _jax_outer_extent(extent::AbstractString, params, args, axes;
                            field_lengths = Dict{String,Tuple{String,String}}())
+    isempty(extent) && return ""
     mapping = Dict(_zip(params, _zip(args, axes)))
     out = IOBuffer()
     last = 1
+    per_cell = false
     for m in eachmatch(r"(?<![.\w])[A-Za-z_]\w*", extent)
         print(out, SubString(extent, last, prevind(extent, m.offset)))
         last = m.offset + ncodeunits(m.match)
@@ -15025,8 +15030,10 @@ function _jax_outer_extent(extent::AbstractString, params, args, axes;
         end
         next = last <= ncodeunits(extent) ? extent[last] : ' '
         axis == "0" && next in ('.', '[') && return nothing
+        per_cell |= axis == "0"
         print(out, _py_atom(arg))
     end
+    per_cell || return nothing
     print(out, SubString(extent, last))
     String(take!(out))
 end
