@@ -11,6 +11,9 @@
   side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
   give an array are refused. In any plate, also in one without an array, which has a
   single cell, a statement with a loop cannot call a function with a loop.
+- A check of an input in a cell, such as the one the Student-t law makes of its
+  standardized value. One that the types always pass is left out; any other stays where
+  it is written, and its cells run in a loop.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
 - A branch that all cells of such a plate share comes out of its loop: one loop for

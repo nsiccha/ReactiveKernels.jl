@@ -3,9 +3,9 @@
 
 module LoopedPlates
 using ReactiveKernels
-using ReactiveKernels: _rk_logrising as logrising
+using ReactiveKernels: _input_check, _rk_logrising as logrising
 using LogExpFunctions: logaddexp
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, student_t
 const V, M = Vector{Float64}, Matrix{Float64}
 
 # Each cell decides; `log` of a negative number throws on the side not taken.
@@ -361,6 +361,34 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# The law checks its standardized value in the cell: always a `Float64`.
+@kernel checked_law(q::V, y::V) = begin
+    weights = plate(q) do qi
+        student_t(3.0, 0.0, 1.0).logpdf(qi)
+    end
+    mu, sigma = q[1], exp(q[2])
+    cells = plate(y) do yi
+        student_t(4.0, mu, sigma).logpdf(yi)
+    end
+    lp::Float64 = sum(weights) + sum(cells)
+end
+# A check that asks for the number itself, of data and of what a gradient flows through.
+positive(x) = x > 0 || throw(DomainError(x, "not positive"))
+@kernel checked_data(q::V, y::V) = begin
+    cells = plate(y) do yi
+        _input_check(positive, yi)
+        log(yi) * q[1] + q[2]^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel checked_product(q::V, y::V) = begin
+    cells = plate(y) do yi
+        t = yi * q[1]
+        _input_check(positive, t)
+        t^2 + q[2] * yi
+    end
+    lp::Float64 = sum(cells)
+end
 # All cells take one side of the outer branch, and in the other each decides.
 @kernel sides(q::V, y::V) = begin
     s = q[2]
@@ -443,6 +471,16 @@ end # module
     groups = [[0.2, 0.7], Float64[], [-1.2]]
     check(L.shared_in_a_group, [0.4, -0.2, 0.5], groups; name = "shared work in a group")
     check(L.log_of_a_group, [0.3, -0.2], [[0.2, 0.7], [0.1], [-1.2]]; name = "`log` of the sum of a group")
+    check(L.checked_law, q, y; name = "a check that always passes")
+    # It leaves nothing behind, where one that can fail stays in the loop.
+    written(kernel) = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+    @test !occursin("_input_check", written(L.checked_law)) && occursin("_input_check", written(L.checked_data))
+    for kernel in (L.checked_data, L.checked_product)
+        check(kernel, q, abs.(y); name = "a check that can fail", js = false)
+        g = prepare(gradient(kernel))
+        @test_throws DomainError(-1.0 * (kernel === L.checked_product ? q[1] : 1), "not positive") g(q, [0.5, -1.0])
+        @test g(q, Float64[]) == (0.0, [0.0, 0.0])
+    end
     check(L.counts, q, [UInt8[200, 2, 255], UInt8[], UInt8[3]], Int32[3, 70_000, -2]; name = "whole numbers of few bits", js = false)
     check(L.lazy, q, [0.4]; name = "a branch, one cell")
     check(L.Single.lazy, Float32.(q), Float32.(y); name = "a branch, Float32", tolerance = 1.0f-5, js = false, steps = 1e-2)
