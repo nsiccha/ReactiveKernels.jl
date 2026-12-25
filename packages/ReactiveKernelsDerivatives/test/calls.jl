@@ -343,24 +343,50 @@ end
         @test occursin(get(Writing.NAMED_IN_A_REFUSAL, name, ""), why(f))
     end
     foreach(f -> @test(f([0.5, 0.25], 1.0) isa Float64 && writes(f, Writing.Numbers, Float64)), Writing.NOT_KNOWN_TO_READ)
-    for (cases, start, written) in ((Writing.LEAVES_BESIDE_A_LAW, [0.5, 0.25], false), (Writing.LEAVES_A_MATRIX, [0.5 0.25; 1.0 2.0], false), (Writing.WRITES_BESIDE_A_LAW, [0.5, 0.25], true), (Writing.WRITES_UNDER_A_DOT, [0.5, 0.25], true)), (k, f) in enumerate(cases)
+    for (cases, start, written) in ((Writing.LEAVES_BESIDE_A_LAW, [0.5, 0.25], false), (Writing.LEAVES_A_MATRIX, [0.5 0.25; 1.0 2.0], false), (Writing.OF_LAWS.WRITES, [0.5, 0.25], true), (Writing.WRITES_UNDER_A_DOT, [0.5, 0.25], true)), (k, f) in enumerate(cases)
         x = copy(start)
         @test f(x, 1.0) isa Float64 && (x != start) == written
         writes(f, typeof(x), Float64) == written || println("beside a law: ", k, " of those that ", written ? "write" : "read", ", ", why(f))
         @test writes(f, typeof(x), Float64) == written
     end
-    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
-    for f in Writing.LET_THROUGH
-        x = [0.5, 0.25]
+    @test occursin(r"calls `count` for a value whose type is not known, and that may mean the method at writing.jl:\d+, which writes",
+        ReactiveKernelsDerivatives.why_it_writes(Tuple{typeof(Writing.INTO_THE_OTHER.for_julias_types),Writing.Table,Float64}))
+    for (cases, start) in ((Writing.HIDDEN, [0.5, 0.25]), (Writing.INTO_THE_OTHER, [0.5 0.25])), (name, f) in pairs(cases)
+        x = copy(start)
         f(x, 1.0)
-        @test x != [0.5, 0.25]
-        @test_broken writes(f, Writing.Numbers, Float64)
+        writes(f, typeof(x), Float64) || println("not seen: ", name)
+        @test x != start && writes(f, typeof(x), Float64)
     end
-    # The first of these is found where the helper makes the object itself, and not where it is handed one.
-    handed(h, v) = sum(h.data) * v
-    made(x, v) = handed(Writing.Loose(Writing.Changes(x)), v)
-    @test handed(Writing.Loose(Writing.Changes([0.5, 0.25])), 1.0) == made([0.5, 0.25], 1.0) == 7.25
-    @test_broken writes(handed, Writing.Loose, Float64)
+    @test writes(Writing.on_to_another, Writing.Loose, Float64) && writes(Writing.on_to_another, Writing.Untyped, Float64)
+    for (k, f) in enumerate(Writing.LEAVES_WITH_OPEN)
+        writes(f, Writing.Numbers, Float64) && println("refused without need: ", k, " with an open type, ", why(f))
+        @test f([0.5, 0.25], 1.0) isa Float64 && !writes(f, Writing.Numbers, Float64)
+    end
+    # Fields of an open type, in a package that has no type which could stand there.
+    one, another = Writing.OF_ONE_PACKAGE, Writing.OF_ANOTHER
+    model(y) = one.Model(y, [1.0 2.0; 3.0 4.0], 1:2, 2.0)
+    foreach(f -> @test(f([0.5, 0.25], model([1.0, 2.0])) isa Float64 && !writes(f, Writing.Numbers, one.Model)), one.READS)
+    @test writes(one.by_any, Writing.Numbers, Float64)
+    # Known way to a wrong gradient: an array type of another package stands there.
+    changed = [0.5, 0.25]
+    one.read_from([1.0], model(another.Changes(changed)))
+    @test changed != [0.5, 0.25]
+    @test_broken writes(one.read_from, Writing.Numbers, one.Model)
+    # From Julia 1.11 on one array can be given the memory of another.
+    if hasfield(Writing.Numbers, :ref)
+        for f in ((x, v) -> (y = [1.0, 2.0]; setfield!(y, :ref, getfield(x, :ref)); y[1] = v; 0.0), (x, v) -> (y = [1.0, 2.0]; setfield!(y, 1, Base.memoryref(x.ref.mem)); fill!(y, v); 0.0))
+            x = [0.5, 0.25]
+            f(x, 1.0)
+            @test x != [0.5, 0.25] && writes(f, Writing.Numbers, Float64)
+        end
+    end
+    # Known ways to a wrong gradient: these write, and the answer today is that they do not.
+    for (cases, start) in ((Writing.LET_THROUGH, [0.5 0.25]), (Writing.OF_LAWS.LET_THROUGH, [0.5, 0.25])), f in cases
+        x = copy(start)
+        f(x, 1.0)
+        @test x != start
+        @test_broken writes(f, typeof(x), Float64)
+    end
     # What is used up by reading it, and what text is written into.
     for (f, a) in ((sum, Iterators.Stateful([0.5, 0.25])), (first, Iterators.Stateful([0.5, 0.25])), ((io, v) -> print(io, v), IOBuffer()), ((io, v) -> join(io, (v, v)), IOBuffer()))
         call = (a, v) -> f === sum || f === first ? f(a) * v : (f(a, v); v)
