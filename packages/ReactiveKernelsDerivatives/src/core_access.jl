@@ -49,6 +49,14 @@ function recipe_statement(r::Recipe)
 end
 
 """
+    plate_parts(recipe) -> (; cell, shared)
+
+The plan of one cell of the plate `recipe`, whose inputs are the recipe's in
+their order, and the positions of the inputs that every cell reads whole.
+"""
+plate_parts(r::Recipe) = (; cell = r.op.kernel.plan, shared = RK._plate_atomic_positions(r.op))
+
+"""
     scalar_partials(f, result, args) -> Vector or nothing
 
 The derivative of `result = f(args...)`, all numbers, in each argument, as

@@ -214,7 +214,9 @@ end
 "Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
     for s in Iterators.reverse(steps)
-        if s isa Choice
+        if any(n -> haskey(w.b.shared, n), results_of(s))
+            hand_back_shared!(w, s)
+        elseif s isa Choice
             any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             c = total!(w, s.name)
@@ -242,6 +244,7 @@ function entry_rule!(w::Sweep, s::Statement, c)
         is_active(b, y) && hand_entries!(w, s, y, over_entries!(b, ifelse, condition, nought, c))
         return
     end
+    s.f === in_each && return hand_entries!(w, s, s.args[2], c)
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
     rule, partials = rule_of(s)

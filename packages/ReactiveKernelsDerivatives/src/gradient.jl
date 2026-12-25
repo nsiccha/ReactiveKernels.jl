@@ -24,11 +24,13 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 ```
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
-and a vector or a matrix, reads such as `effect[group]`, branches, and kernels
-called from the kernel. Loops, plates, scans, matrix factorizations and functions
-without a known derivative raise a [`GradientError`](@ref) that names them. The
-arrays of one elementwise expression must have one size: where Julia would
-repeat an axis of length 1, the kernel throws a `DimensionMismatch`.
+and a vector or a matrix, reads such as `effect[group]`, branches, kernels called
+from the kernel, and plates whose cells compute with numbers. Loops, scans, plates
+inside a cell, a branch that each cell of a plate decides for itself, matrix
+factorizations and functions without a known derivative raise a
+[`GradientError`](@ref) that names them. The arrays of one elementwise expression
+or one plate must have one size: where Julia would repeat an axis of length 1, the
+kernel throws a `DimensionMismatch`.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`.
@@ -128,7 +130,7 @@ end
 function recipe!(b::Builder, p, values, r::Recipe)
     inputs = Any[values[canon_id(p.graph, v.id)] for v in r.inputs]
     flows = any(a -> is_active(b, a), inputs)
-    steps = length(b.steps)
+    steps, sizes, parent = length(b.steps), length(b.sizes), copy(b.parent)
     results = try
         statement = recipe_statement(r)
         if statement !== nothing
@@ -137,6 +139,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
                 names[name] = bound!(b, name, value)
             end
             taken_apart!(b, Scope(names, statement.module_), statement.source, r)
+        elseif recipe_kind(r) === :plate
+            Any[plate!(b, r, inputs)]
         elseif recipe_kind(r) !== :ordinary
             refuse("a ", recipe_kind(r))
         elseif r.op isa Function
@@ -149,6 +153,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
         flows && refuse("`", join((v.name for v in r.outputs), ", "), "`: ", e.message)
         # No gradient flows through this one, so it can stay whole.
         resize!(b.steps, steps)
+        resize!(b.sizes, sizes)
+        copy!(b.parent, parent)
         called_whole!(b, r, inputs)
     end
     for (v, a) in zip(r.outputs, results)
@@ -180,6 +186,7 @@ function bound!(b::Builder, name, value)
 end
 
 function called_whole!(b::Builder, r::Recipe, inputs)
+    any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     types = Type[atom_type(b, a) for a in inputs]
     T = Base.promote_op(r.op, types...)

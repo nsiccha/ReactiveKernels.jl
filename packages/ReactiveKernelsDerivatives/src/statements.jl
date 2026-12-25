@@ -59,12 +59,15 @@ mutable struct Builder
     const sizes::Vector{Tuple{Symbol,Symbol}}
     const steps::Vector{Any}
     forward::Bool
+    # Work that the cells of a plate share, with an array that has an entry for each cell.
+    const shared::Dict{Symbol,Symbol}
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true,
+    Dict{Symbol,Symbol}())
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder) = Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-    copy(b.parent), Tuple{Symbol,Symbol}[], Any[], b.forward)
+    copy(b.parent), Tuple{Symbol,Symbol}[], Any[], b.forward, b.shared)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -110,6 +113,7 @@ show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted 
 
 "Write one call and return the name of its result."
 function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
+    any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `gradient_kernel` takes plates, `plate(xs...) do … end` and `@plate for`: cells
+  that compute with numbers, read outer numbers and arrays by an index of their own
+  (`effect[group[i]]`), and share work. A cell's own lazy branch, an entry of a
+  matrix, a plate inside a cell and rows are refused.
+
 ## 0.1.1
 
 - The kernel of a gradient is also checked in WebGPU: `wgsl_source` prints it,

@@ -37,5 +37,6 @@ include("statements.jl")
 include("lowering.jl")
 include("reverse.jl")
 include("gradient.jl")
+include("plates.jl")
 
 end

@@ -128,14 +128,26 @@ end
 
 # Both blocks are written apart from each other, so that only one of them runs.
 function choice!(b::Builder, s::Scope, condition, yes, no)
+    condition isa Each && return choice_in_cells!(b, s, condition, yes, no)
     assigned = Set{Symbol}()
-    blocks = map((yes, no)) do ex
+    arms = map((yes, no)) do ex
         arm, inside = nested(b), copy(s)
         result = lower!(arm, inside, ex)
         for (name, value) in inside.names
             haskey(s.names, name) && s.names[name] === value || push!(assigned, name)
         end
+        arm, result
+    end
+    # In the cell of a plate, one side can be the same in every cell.
+    cells = findfirst(((_, result),) -> result isa Each, collect(Any, arms))
+    like = cells === nothing ? nothing : size_name(arms[cells][1], arms[cells][2].name)
+    blocks = map(arms) do (arm, result)
+        like === nothing || (result = in_all_cells!(arm, result, like))
         checked = sized!(arm, result, arm.sizes)
+        # The way back through this side reads its arrays too.
+        for step in arm.steps, name in results_of(step)
+            size_name(arm, name) === name || (b.parent[name] = size_name(arm, name))
+        end
         Block(arm.steps, Any[checked], arm.sizes)
     end
     # An `if` has no names of its own, so these are seen after it.
@@ -147,7 +159,9 @@ function choice!(b::Builder, s::Scope, condition, yes, no)
     b.forward && carries(first(types)) &&
         any(block -> is_active(b, only(block.results)), blocks) && push!(b.active, name)
     push!(b.steps, Choice([name], condition, blocks...))
-    name
+    like === nothing && return name
+    b.parent[name] = like
+    Each(name)
 end
 
 # --- calls -------------------------------------------------------------------------

@@ -1,0 +1,308 @@
+# Plates in the gradient: each against Enzyme on the same kernel and against a
+# difference quotient, prepared as usual and without allocation.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, Test
+import ReactiveKernelsJS, MutatingFunctions
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
+
+module Plates
+using ReactiveKernels
+const V, M = Vector{Float64}, Matrix{Float64}
+
+@kernel normal(q::V, y::V) = begin
+    mu = q[1]
+    s = exp(q[2])
+    cells = plate(y) do yi
+        -((yi - mu) / s)^2 / 2
+    end
+    lp::Float64 = sum(cells) - length(y) * q[2]
+end
+@kernel linear(q::V, X::M, y::V) = begin
+    s = exp(q[end])
+    eta = X * q[1:end-1]
+    cells = plate(y, eta) do yi, ei
+        -((yi - ei) / s)^2 / 2
+    end
+    lp::Float64 = sum(cells) - length(y) * q[end]
+end
+@kernel logistic(q::V, group::Vector{Int}, x::V, k::V) = begin
+    a = q[1]
+    effect = q[2:end]
+    cells = plate(group, x, k) do g, xi, ki
+        eta = a + effect[g] * xi
+        ki * eta - log1p(exp(eta))
+    end
+    lp::Float64 = sum(cells) - sum(abs2, q) / 2
+end
+@kernel schools(q::V, y::V, sigma::V) = begin
+    mu = q[1]
+    tau = exp(q[2])
+    z = q[3:end]
+    cells = plate(z, y, sigma) do zi, yi, si
+        -((yi - (mu + tau * zi)) / si)^2 / 2
+    end
+    lp::Float64 = sum(cells) - sum(abs2, q) / 2 - log1p(tau^2)
+end
+@kernel robust(q::V, y::V) = begin
+    mu = q[1]
+    s = exp(q[2])
+    cells = plate(y) do yi
+        r = (yi - mu) / s
+        -ifelse(abs(r) < 1, r^2 / 2, abs(r) - 0.5)
+    end
+    lp::Float64 = sum(cells) - length(y) * q[2]
+end
+# The loop form, with an index of an index.
+@kernel looped(q::V, group::Vector{Int}, y::V) = begin
+    @plate for i in eachindex(y)
+        r = y[i] - q[group[i]]
+        out[i] = r^2 * q[1]
+    end
+    lp::Float64 = sum(out)
+end
+# The cells are read as an array and not only summed.
+@kernel cells_as_array(q::V, w::V) = begin
+    cells = plate(q, w) do a, b
+        a * b
+    end
+    lp::Float64 = sum(cells .* cells) + cells[1]
+end
+# Work shared by the cells, done inside them.
+@kernel shared_inside(q::V, y::V) = begin
+    cells = plate(y) do yi
+        s = exp(q[2])
+        -((yi - q[1]) / s)^2 / 2 - log(s)
+    end
+    lp::Float64 = sum(cells)
+end
+# Every cell has the same value, or the zipped array itself.
+@kernel same_in_each(q::V, y::V) = begin
+    cells = plate(y) do yi
+        q[1]^2
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel only_the_entry(q::V) = begin
+    cells = plate(q) do a
+        a
+    end
+    lp::Float64 = sum(cells) * q[1]
+end
+# One array both cell by cell and whole.
+@kernel zipped_and_whole(q::V) = begin
+    cells = plate(q) do a
+        (a - q[1])^2
+    end
+    lp::Float64 = sum(cells)
+end
+# The branch is the same for every cell.
+@kernel shared_branch(q::V, y::V, plain::Bool) = begin
+    cells = plate(y) do yi
+        plain ? yi * q[1] : q[2]
+    end
+    lp::Float64 = sum(cells)
+end
+# No gradient flows through this condition, so both sides may be computed.
+@kernel within(q::V, y::V) = begin
+    cells = plate(y) do yi
+        inside = 0 < yi < 1
+        inside * yi * q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+# Without cells, none of this shared work runs.
+@kernel may_throw(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi * log(q[1]) - y[1] / q[2]
+    end
+    lp::Float64 = sum(cells) + q[2]
+end
+# One array of a single entry next to one of five.
+@kernel one_beside_many(q::V, y::V, x::V) = begin
+    cells = plate(y, x) do yi, xi
+        (yi - q[1])^2
+    end
+    lp::Float64 = sum(cells)
+end
+# A whole array beside a cell's number must not be read entry by entry.
+@kernel whole_array(q::V, y::V) = begin
+    cells = plate(y) do yi
+        evalpoly(yi, q)
+    end
+    lp::Float64 = sum(cells)
+end
+# The weights keep the cells' cotangents apart.
+@kernel weighted(q::V, y::V, w::V) = begin
+    cells = plate(y) do yi
+        (yi - q[1])^2
+    end
+    lp::Float64 = sum(cells .* w)
+end
+# A plate of data alone, beside the one the gradient flows through.
+@kernel data_plate(q::V, y::V) = begin
+    scaled = plate(y) do yi
+        log(abs(yi)) / 2
+    end
+    cells = plate(scaled) do si
+        si * q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel counts(q::V, k) = begin
+    cells = plate(k) do ki
+        ki * ki * q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel unmatched(q::V, y::V, z::V) = begin
+    cells = plate(y, z) do yi, zi
+        yi * q[1]
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel lazy(q::V, y::V) = begin
+    cells = plate(y) do yi
+        yi > 0 ? log(yi) * q[1] : q[2]
+    end
+    lp::Float64 = sum(cells)
+end
+
+module Single
+using ReactiveKernels
+@kernel normal(q::Vector{Float32}, y::Vector{Float32}) = begin
+    cells = plate(y) do yi
+        -((yi - q[1]) / exp(q[2]))^2 / 2
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel groups(q::Vector{Float32}, group::Vector{Int}, x::Vector{Float32}, k::Vector{Float32}) = begin
+    effect = q[2:end]
+    @plate for i in eachindex(k)
+        eta = q[1] + effect[group[i]] * x[i]
+        cells[i] = k[i] * eta - log1p(exp(eta))
+    end
+    lp::Float32 = sum(cells)
+end
+end
+end # module
+
+toy(n, a) = [sin(a * i) + cos(1.7i) / 2 for i in 1:n]
+gradient(kernel; kw...) = gradient_kernel(kernel; active = :q, kw...)
+function quotient(kernel, q, data...)
+    f = prepare(extract(kernel; want = :lp))
+    map(eachindex(q)) do i
+        h = cbrt(eps(eltype(q)))
+        up, down = copy(q), copy(q)
+        up[i] += h
+        down[i] -= h
+        (f(up, data...) - f(down, data...)) / (up[i] - down[i])
+    end
+end
+@noinline bytes_of(f::F, args::A) where {F,A} = @allocated f(args...)
+
+const NODE = ReactiveKernelsJS.default_node() !== nothing
+# JavaScript has no `Float32` inputs.
+function check(kernel, q, data...; name, tolerance = 1e-10, js = NODE, steps = 1e-5)
+    T = eltype(q)
+    g = gradient(kernel)
+    value, slopes = prepare(g)(q, data...)
+    reference, expected = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
+    same(a, b) = isapprox(a, b; rtol = tolerance, atol = tolerance)
+    @testset "$name" begin
+        @test same(value, reference)
+        @test same(slopes, expected)
+        @test isapprox(slopes, quotient(kernel, q, data...); rtol = steps, atol = steps)
+        @test (typeof(value), typeof(slopes)) == (T, typeof(q))
+        fixed = prepare_nonallocating(g, q, data...)
+        value, slopes = fixed(q, data...)
+        @test same(value, reference) && same(slopes, expected)
+        bytes_of(fixed, (q, data...))
+        @test bytes_of(fixed, (q, data...)) == 0
+        if js
+            value, slopes = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, data...)])).value
+            @test same(value, reference) && same(slopes, expected)
+        end
+    end
+end
+
+@testset "plates against Enzyme, a quotient and JavaScript" begin
+    y = toy(7, 0.7)
+    group = [1, 3, 3, 1, 2, 3, 1]
+    check(Plates.normal, [0.3, -0.2], y; name = "normal")
+    check(Plates.linear, [0.2, -0.4, 0.1], [sin(0.3i * j) for i in 1:7, j in 1:2], y; name = "linear")
+    check(Plates.logistic, toy(5, 0.4), group, y, Float64.(isodd.(1:7)); name = "logistic")
+    check(Plates.schools, toy(9, 0.4), y, 1 .+ abs.(toy(7, 0.2)); name = "schools")
+    check(Plates.robust, [0.3, -0.2], y; name = "robust")
+    check(Plates.looped, toy(3, 0.4), group, y; name = "`@plate for`, repeated indices")
+    check(Plates.cells_as_array, toy(7, 0.4), y; name = "cells read as an array")
+    check(Plates.shared_inside, [0.3, -0.2], y; name = "shared work inside the cells")
+    check(Plates.same_in_each, [0.3, -0.2], y; name = "one value for all cells")
+    check(Plates.only_the_entry, toy(4, 0.4); name = "the entry itself")
+    check(Plates.zipped_and_whole, toy(4, 0.4); name = "zipped and captured")
+    check(Plates.shared_branch, [0.3, -0.2], y, true; name = "a shared branch, first side")
+    check(Plates.shared_branch, [0.3, -0.2], y, false; name = "a shared branch, second side")
+    check(Plates.within, [0.3, -0.2], y; name = "a condition without a gradient")
+    check(Plates.may_throw, [0.3, -0.2], y; name = "shared work that may throw")
+    check(Plates.weighted, [0.3, -0.2], y, toy(7, 0.1); name = "weighted cells")
+    check(Plates.data_plate, [0.3, -0.2], y; name = "a plate of data alone")
+    # One cell.
+    check(Plates.normal, [0.3, -0.2], [0.4]; name = "normal, one cell")
+    check(Plates.logistic, toy(2, 0.4), [1], [0.3], [1.0]; name = "logistic, one cell")
+    check(Plates.Single.normal, [0.3f0, -0.2f0], Float32.(y); name = "Float32", tolerance = 1.0f-5, js = false, steps = 1e-3)
+    check(Plates.Single.groups, Float32.(toy(4, 0.4)), group, Float32.(y), Float32.(isodd.(1:7));
+        name = "Float32, repeated indices", tolerance = 1.0f-5, js = false, steps = 1e-2)
+end
+
+# A shader computes with 32 bits.
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "a plate in WebGPU: $name" for (name, kernel, q, data) in (
+        ("normal", Plates.Single.normal, [0.3f0, -0.2f0], (Float32.(toy(7, 0.7)),)),
+        ("`@plate for`, repeated indices", Plates.Single.groups, Float32.(toy(4, 0.4)),
+            ([1, 3, 3, 1, 2, 3, 1], Float32.(toy(7, 0.7)), Float32.(isodd.(1:7)))))
+    g = gradient(kernel)
+    source = wgsl_source(g, q, data...)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, NamedTuple{Tuple(g.have_names)}((q, data...)), 1)
+        value, slopes = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
+        @test all(iszero, got["failures"])
+        @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(got["q_bar"], slopes; rtol = 1e-4)
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end
+
+@testset "plates at the edges" begin
+    call(kernel, args...; kw...) = prepare(gradient(kernel; kw...))(args...)
+    # No cells: the sum is zero and so is its part of the gradient.
+    @test call(Plates.normal, [0.3, -0.2], Float64[]) == (0.0, [0.0, 0.0])
+    @test call(Plates.logistic, [0.3, -0.2], Int[], Float64[], Float64[]) == (-(0.3^2 + 0.2^2) / 2, [-0.3, 0.2])
+    @test call(Plates.same_in_each, [0.3, -0.2], Float64[]) == (0.0, [0.0, 0.0])
+    # Without cells the cell's shared work does not run: `log(0)`, `log(-1)`
+    # and `y[1]` give neither a `NaN` nor an error.
+    for q in ([0.0, 0.0], [-1.0, 0.0], [Inf, 1.0])
+        @test call(Plates.may_throw, q, Float64[]) == (q[2], [0.0, 1.0])
+    end
+    @test call(Plates.same_in_each, [Inf, 0.0], Float64[]) == (0.0, [0.0, 0.0])
+    reference = ad_value_and_gradient_kernel(Plates.may_throw, AutoEnzyme(); active = :q, want = :lp)
+    @test reference([0.0, 0.0], Float64[]) == (0.0, [0.0, 1.0])
+    # `NaN` in the data reaches the value and the gradient.
+    value, slopes = call(Plates.normal, [0.3, -0.2], [0.1, NaN])
+    @test isnan(value) && all(isnan, slopes)
+    # Whole numbers wrap around when they get too large, as the kernel itself
+    # multiplies them; what the gradient adds up must not.
+    for K in (UInt8, Int32, Int64)
+        k = K[3, 7, 15]
+        many = repeat(k, 100)
+        @test call(Plates.counts, [0.5], many; types = (; k = Vector{K}))[2] == [100 * 283.0]
+    end
+    # Arrays of different lengths, also when they meet in no step of the cell.
+    @test_throws DimensionMismatch call(Plates.unmatched, [0.5], [1.0, 2.0], [1.0, 2.0, 3.0])
+    @test_throws DimensionMismatch call(Plates.unmatched, [0.5], [1.0, 2.0], [1.0])
+    @test_throws DimensionMismatch call(Plates.one_beside_many, [0.5], [1.0], [1.0, 2.0, 3.0, 4.0, 5.0])
+    @test_throws "evalpoly" gradient(Plates.whole_array)
+    @test_throws BoundsError call(Plates.logistic, [0.3, -0.2], [2], [1.0], [1.0])
+    @test_throws "`cells`" gradient(Plates.lazy)
+    @test_throws GradientError gradient(Plates.lazy)
+end
