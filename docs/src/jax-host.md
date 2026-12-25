@@ -1,6 +1,6 @@
 # JAX host preparation
 
-[JAX source](jax.md)'s `prepare_data` runs data-only Julia once per dataset.
+[JAX source](jax.md)'s `prepare_data` runs [data-only Julia](jax-prepared-parts.md) once per dataset.
 
 ## Data-only functions
 

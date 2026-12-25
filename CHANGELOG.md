@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.316
+## 0.2.318
 
 Kernels that were slower than the same calculation in plain Julia, found by a
 search through the whole repository, and results that differed from Julia's.
@@ -59,6 +59,109 @@ search through the whole repository, and results that differed from Julia's.
 - **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
   an array of arrays. A later change could overwrite a checkpoint, or the array given
   to `freeze!`.
+
+## 0.2.317
+
+- **Fixed, wrong results** of `jax_source`, where the module gave a number and Julia another one
+  or an error. Export a module again to get this.
+  - A row number outside a list of rows raises. `x[4]` of three rows gave the numbers of
+    another row, in the value and in the gradient.
+  - A local with a declared type converts every value it is given: `k::Int = 0.5` raises, and
+    `a::Float32 = x` rounds. So do the entries of `Int[a, b]` and of a typed comprehension.
+  - `sum` and `prod` of a generator without elements raise, as `sum(x[i] for i in 1:0)` does in
+    Julia. They gave 0 and 1. With `init` they give `init`.
+  - `prepare_data` checks the number of axes of an input that it does not return. A vector given
+    for a matrix of which it needs only `sum(M)` gave a number.
+- **Fixed, an error for a valid program:** `reduce(vcat, cells)` over rows that an index selects
+  (`x[i]` for `i` in `which`) raised unless they had as many entries as the whole input.
+- `prepare_data` finds where the entries of joined rows are, also for rows whose lengths follow
+  from several inputs. The module searched for them at every call.
+- A branch on data runs only the arm that each cell takes also where the condition has a name,
+  `censored = y <= lo`.
+- `prepare_data` computes the data-only part of a statement or of a plate's cell that also reads
+  a parameter, such as `loggamma.(y .+ 1)` in a Poisson likelihood. The functions computed it at
+  every call. The part is one more input of theirs, `total_data1` for a statement `total = ...`,
+  which `prepare_data` returns with the others.
+- A plate over rows of different lengths that sums an inner plate runs only the entries that
+  exist, also where the cell computes numbers of its row first, `mu = a + b * w`. Such a
+  statement made every row as long as the longest.
+- **Fixed:** with JAX 0.12.2, which removed Pallas' Triton backend, a module of `jax_source` ran
+  every ODE solve in Diffrax without saying so. On a CPU, Float32 solves of `rk_ode_rk45_tol` run
+  one by one again, which they need for very short steps. On a CUDA device the module now warns:
+  solves there run in Diffrax, which is slower. JAX 0.12.1 still has the backend.
+- **Faster** modules of `jax_source`. Export a module again to get this.
+  - A loop that stores a recurrence, `y[t] = a * y[t - 1] + x[t]`, or a value that it carries,
+    `s = a * s + x[t]; y[t] = s`, no longer carries the whole array. The time of its gradient grew
+    with the square of the length: with 20,000 steps it took 61 ms and takes 0.05.
+  - `prepare_data` lays out a list of data matrices for a plate that multiplies each of them,
+    `X * beta`, if they have one number of columns. Every call looked up all their entries.
+  - On a CPU, 16 or more Float64 solves of `rk_ode_rk45_tol` side by side (plate cells times
+    vmapped chains) run one by one instead of in Diffrax's joint loop. For 64 solves with 4 states
+    a value took 15.8 ms and takes 2.7, a gradient 17.6 and 4.9. With 5 cells and 64 chains, 2
+    states, the gradient took 30 ms and takes 13. The last digits can change, and compiling takes
+    longer. So systems with more than 300 numbers, states times (1 + states +
+    inputs), stay in Diffrax, and `RK_JAX_ODE_KERNEL=off` keeps all of them there.
+
+## 0.2.316
+
+- **Fixed, wrong results:** in `jax_source`, more stores through a second name of
+  an array reach it, where the other name kept the old values without an error.
+  One array may be given to a `@traceable` function for two arguments, also as a
+  view, a row of a list or a keyword: `f!(a, a)`, `v = view(a, :, 1); f!(v, a)`,
+  `f!(a; v = a)`, and `f!(a)` where `f!(a; v = a)` is the definition. A store into
+  what a local function returns reaches the array it came from,
+  `f = k -> view(a, :, k); b = f(1); b .+= 1`. A loop over `zip(a, x)` whose body
+  writes into `a` through another name of it takes each element as the passes
+  before left it.
+- **Fixed, wrong results:** in `jax_source`, a call that writes into an array and
+  gives its result to the name it wrote through, `b = a; b = f!(b)`, hands the
+  store on to the other names of the array. They took the result of the call.
+- **Fixed, wrong results:** in `jax_source`, `b = dropdims(a; dims = 2)`, and
+  `b = real(a)` and `b = conj(a)` of real numbers, are names of `a` that a store
+  reaches.
+- **Fixed, wrong results:** in `jax_source`, a local function that reads an array
+  which an argument of its call writes reads what that argument leaves:
+  `f = i -> a[1] + i; f(g!(a))`.
+- **Fixed, wrong results:** in `jax_source`, a call gives the function the array as
+  a later argument leaves it, `f(a, g!(a))`, `a .* 2 .+ g!(a)` and `a .+= g!(a)`; the
+  index of `a[k[1]] += g!(k)` is the one before the call; and what
+  a `@traceable` function wrote reaches the other names of the array where the call
+  has it under another name, in a record or as an argument: `h = g!; h(a)`,
+  `o.f(a)`, `apply(g!, a)`.
+- **Fixed, wrong results:** in `jax_source`, `u = r[2]` stays a name of the array `a`
+  of `r = [b, a]` when `r[2]` gets another array: `u .+= 1` reaches `a`.
+- **Breaking:** `jax_source` refuses the reading of an array after a store that it
+  cannot give to that name, where it gave the old values:
+  - `map` with a function that writes into the rows of a list that holds one array
+    twice, and a list that a store, a loop or a function made hold one array twice,
+    `r[2:3] = r[1:2]` or `for k in 1:2; r[k] = a; end`, or a store at `r[end]` of
+    `r = [a, a]`;
+  - a local function that is given one array under two names and writes into it, or
+    the entries of a list in turn where two of them may be one array
+    (`[a, vec(a)]`, two views of one column);
+  - a `@traceable` function that is given a list or a record which holds one array
+    twice, and writes one of the two and reads the other;
+  - a keyword argument that a function returns, `b = f(x; v = a); b .+= 1`;
+  - a local function that writes into a field of its argument, `o -> (v = o.p;
+    v .+= 1)`, where that field is read afterwards;
+  - a call whose arguments may share an array but need not,
+    `f!(a, flag ? a : copy(a))`;
+  - an array that a function without a name of its own wrote, however the call has
+    it: `g = f`, `o.f` of a record, also `o.f(o.p)`, `g = make(2.0)`, one that
+    another function is given, or `(w -> …)(a)`.
+
+  A few of these gave right values before, such as a `while` loop with a counter
+  `k` of its own in which a local function writes into column `k`;
+  `for k in 1:n` translates. Give the function a `copy`, or define it with
+  `@traceable`; the message says which.
+- In `jax_source`, `pairs` of a vector or of a list, writes into the rows that
+  `zip` hands out, `zip(eachindex(a), x)`, `zip(1:n, x)` and `enumerate(2 .* x)`
+  translate, and so does a local function that writes into a new array which
+  `sum(k -> f(a[:, k]), 1:n)` gives it.
+- In `jax_source`, a name that a loop's body declares `local` is another one than
+  that outside the loop, also where stores are handed to the names of an array. A
+  store that the outer name lacks, and that the body cannot give it, is refused:
+  `b = a; for k in 1:2; local b = copy(a); a .+= 1; end; sum(b)`.
 
 ## 0.2.315
 

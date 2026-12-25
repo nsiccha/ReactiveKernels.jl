@@ -40,7 +40,8 @@
 # in a long span) fails in diffrax as status 3; the lanes take it, as a
 # float64 solve does (snag float32-dopri5-l-54677538). A float32 RK45 solve
 # therefore runs per lane on CPU too, in Pallas' interpreter, and diffrax there
-# solves only a right-hand side the lanes do not run. The right-hand
+# solves only a right-hand side the lanes do not run. So do many float64 solves
+# side by side (`_RK_MANY_SOLVES`), where the lanes are faster. The right-hand
 # side runs from its traced jaxpr one state element at a time
 # (`_rk_soa_eval`), as Triton's power-of-two blocks require. Gradients are
 # forward-mode sensitivities: the kernel carries the tangents of the perturbed
@@ -178,19 +179,37 @@ import warnings as _warnings
 
 try:
     from jax.experimental import pallas as _pl
-    from jax.experimental.pallas import triton as _plt
 except Exception:  # an old JAX: diffrax everywhere
-    _pl = _plt = None
+    _pl = None
+try:
+    from jax.experimental.pallas import triton as _plt
+except Exception:  # JAX 0.12.2 removed it: diffrax on a GPU. Pallas' interpreter does without.
+    _plt = None
+try:
+    # Pallas' interpreter loads this when it first runs, which registers a JAX option: JAX would
+    # not find the function that it was compiling, and compile it again at its second call.
+    import jax.experimental.pallas.fuser
+except Exception:
+    pass
 
 try:
     from jax.extend.core import Literal as _RKLiteral
 except ImportError:
     from jax.core import Literal as _RKLiteral
 
-# "auto": per-lane solves on CUDA and in float32, diffrax elsewhere; "off": diffrax everywhere;
+# "auto": per-lane solves on CUDA, in float32 and for many solves together on the CPU, diffrax
+# elsewhere; "off": diffrax everywhere;
 # "interpret": the CUDA path on any backend, its kernel in Pallas' interpreter (tests).
 RK_ODE_KERNEL = _os.environ.get("RK_JAX_ODE_KERNEL", "auto")
 _RK_LANES = 32
+# From this many float64 solves side by side on, a CPU runs them faster per lane than in
+# diffrax: with 8 the two take about as long, with 64 the lanes a third of the time for the
+# values and two thirds for the gradient. One solve takes them two to three times as long.
+_RK_MANY_SOLVES = 16
+# The lanes expand a system one element at a time, so their compile time grows with the state
+# and its derivatives by the initial state and the inputs. With 12 states and 12 inputs, 300
+# numbers, a gradient compiles in 27 s instead of 7. Larger systems stay in diffrax.
+_RK_LANE_NUMBERS = 300
 _RK_LANE_WARPS = 1
 _RK_LANE_DEBUG = None  # tests: a list receives each lane kernel call's solver steps per lane
 _RK_OK, _RK_BUDGET, _RK_FAILED = 0, 2, 3
@@ -1106,7 +1125,46 @@ def _rk_ode_mode():
         return "diffrax"
     if RK_ODE_KERNEL == "interpret":
         return "interpret"
-    return "cuda" if jax.default_backend() == "gpu" else "cpu"
+    if jax.default_backend() != "gpu":
+        return "cpu"
+    if _plt is None:
+        _warnings.warn("ReactiveKernels: this JAX has no Pallas Triton backend (JAX 0.12.2 removed it), which the "
+                       "per-lane GPU solve of rk_ode_rk45_tol needs; these solves use diffrax instead, more slowly")
+        return "diffrax"
+    return "cuda"
+
+
+# The copies of a module function that run side by side (`_rk_counting_chains`).
+_RK_CHAINS = _ContextVar("rk_chains", default=1)
+
+
+def _rk_side_by_side(values):
+    # How many copies of its caller run side by side: the sizes of the `jax.vmap` axes around
+    # it, multiplied, as far as JAX traces them together with it (not outside a scan's step).
+    sizes = []
+    values = [x for x in jax.tree.leaves(values) if isinstance(x, jax.core.Tracer)]
+
+    @jax.custom_batching.custom_vmap
+    def probe(values):
+        return ()
+
+    @probe.def_vmap
+    def batched(axis_size, in_batched, values):
+        sizes.append(axis_size)
+        probe(values)
+        return (), ()
+    probe(jax.lax.stop_gradient(values))
+    return _RK_CHAINS.get() * int(np.prod(sizes, dtype=np.int64))
+
+
+def _rk_counting_chains(call, f, /, *args, **kwargs):
+    # call(f, ...), whose runtime checks trace f by itself. A solve in f then does not see a
+    # caller's `jax.vmap`, such as a sampler's over its chains, so its axes are counted here.
+    token = _RK_CHAINS.set(_rk_side_by_side((args, kwargs)))
+    try:
+        return call(f, *args, **kwargs)
+    finally:
+        _RK_CHAINS.reset(token)
 
 
 _rk_warned_ode_rtol = False
@@ -1300,8 +1358,12 @@ def _rk_ode_solve(solver, rhs, y0, t0, ts, n, reltol, abstol, maxsteps, args, ac
     def cpu_path():
         # Diffrax holds the time in one float32, so it fails where error control
         # needs a step shorter than float32's spacing at t. The lanes take it.
-        # Float64 needs no such step, and Diffrax runs every right-hand side.
-        return lane_path(True, diffrax_path) if coupled and dtype == jnp.float32 else diffrax_path()
+        # Float64 needs no such step. There both take the same steps, and the
+        # number of solves decides which is faster.
+        numbers = y0.size * (1 + y0.size + sum(jnp.size(a) for a in jax.tree.leaves(args)))
+        lanes = coupled and (dtype == jnp.float32 or mode == "cpu" and numbers <= _RK_LANE_NUMBERS and
+                             _rk_side_by_side((y0, t0, ts, args)) >= _RK_MANY_SOLVES)
+        return lane_path(True, diffrax_path) if lanes else diffrax_path()
 
     def gpu_fallback(reason):
         _warnings.warn(f"ReactiveKernels: an ODE right-hand side uses {reason}, which the per-lane GPU solve "
@@ -1343,6 +1405,10 @@ def _rk_ode_solve(solver, rhs, y0, t0, ts, n, reltol, abstol, maxsteps, args, ac
 # evaluating-the-l-662ff8c9).
 _jax_ode_solve_source() = _jax_float_type() === Float64 ? _JAX_ODE_SOLVE :
     replace(_JAX_ODE_SOLVE, "    dtype = jnp.float64\n" => "    dtype = jnp." * _jax_float_name() * "\n")
+
+# Whether the module functions count the copies of themselves (`_rk_counting_chains`): the
+# number of Float64 solves chooses their solver on a CPU.
+_jax_counts_solves(mod) = _jax_float_type() === Float64 && haskey(mod.helper_names, (:helper, "_rk_ode_solve"))
 
 _jax_ode_solver(::typeof(rk_ode_rk45_tol)) = "Dopri5"
 _jax_ode_solver(::typeof(rk_ode_bdf_tol)) = "Kvaerno5"
