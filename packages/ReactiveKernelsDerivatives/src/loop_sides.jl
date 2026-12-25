@@ -3,10 +3,21 @@
 # cells do not depend on each other, so that their sums may add up in any order, as
 # in the core's own loop for a plate.
 
-"What `definitions` says of the position of a loop whose passes may run in any order."
-struct AnyOrder end
-any_order!(b::Builder, l::Loop) = (b.definitions[l.position] = AnyOrder(); l)
+"""
+What `definitions` says of the position of a loop over all entries of `arrays`, whose
+passes may run in any order.
+"""
+struct AnyOrder
+    arrays::Vector{Symbol}
+end
 any_order(b::Builder, l::Loop) = get(b.definitions, l.position, nothing) isa AnyOrder
+"Whether the step reads an entry that is there in every pass of such a loop."
+reads_own_entry(b::Builder, s) = false
+function reads_own_entry(b::Builder, s::Statement)
+    s.f === getindex && !s.dotted && length(s.args) == 2 && s.args[2] isa Symbol || return false
+    over = get(b.definitions, s.args[2], nothing)
+    over isa AnyOrder && s.args[1] in over.arrays
+end
 
 "The expression `loop` that `l` has become, or what is written in its place."
 arranged(b::Builder, l::Loop, loop::Expr) = any_order(b, l) ? sides_apart(loop) : loop

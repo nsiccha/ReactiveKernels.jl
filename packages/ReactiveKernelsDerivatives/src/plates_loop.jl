@@ -39,6 +39,7 @@ function in_one_loop!(value, b::Builder, arrays, base)
     end
     array = Ref{Any}(nothing)
     loop!(b, passes, Symbol[], Any[]) do body, k, _
+        body.definitions[k] = AnyOrder(arrays)
         a = value(body, Dict{Symbol,Any}(x => last(parts[x])(body, k, :entry) for x in arrays))
         T = atom_type(body, a)
         T <: AbstractFloat && isconcretetype(T) || refuse("a plate whose cells give a ", T)
@@ -47,7 +48,6 @@ function in_one_loop!(value, b::Builder, arrays, base)
         store!(body, array[], a, Any[k])
         Any[]
     end
-    any_order!(b, last(b.steps))
     array[]
 end
 

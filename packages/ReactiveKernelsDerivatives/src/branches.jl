@@ -61,7 +61,7 @@ function lower_statement!(b::Builder, s::Scope, ex)
         # A call that was written before is found again, so what the result reads counts too.
         results = Any[a for a in leaves(result) if a isa Union{Symbol,Each}]
         needed = live(Block(b.steps, Any[whole(a) for a in results]))
-        any(step -> can_throw(b, step), needed) || return nothing
+        any(step -> can_throw(b, step) && !reads_own_entry(b, step), needed) || return nothing
         any(a -> a isa Each, results) && refuse_without_loop("a call that can fail and that nobody reads, in the cell of a plate")
         return foldl((check, a) -> both!(b, check, write!(b, after, nothing, a; base = :check)), results; init = nothing)
     end
