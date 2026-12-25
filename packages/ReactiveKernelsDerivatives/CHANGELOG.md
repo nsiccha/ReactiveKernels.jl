@@ -66,6 +66,11 @@
   loses its digits for a large `x`, and `loglogistic` and `log1mlogistic` have none.
   That DiffRules needs LogExpFunctions 1, so the package can no longer be installed
   beside LogExpFunctions 0.3, nor beside SpecialFunctions before 2.8.
+- The slope of a quotient is right where the quotient divided once more is 0 or infinite:
+  `log(w / exp(x))` had slope 0 instead of -1 at `x = 400`, without an error, and
+  `w * (y / exp(x))` had `NaN` at `x = 720`. The same holds for `inv(x)`, and for a
+  product below the line, as in `w / (3 * exp(x))`. A loop that divides by a number from
+  outside adds up before it divides, and can take two thirds of the time.
 - The gradient of `logistic(x)` can be printed as JavaScript, which has no `sech`. Its
   slope takes one exponential, and over an array of 1,000 numbers the gradient takes
   about 0.6 of the time.

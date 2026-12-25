@@ -175,6 +175,8 @@ behind it, so that ReactiveKernels has one table.
 function scalar_partials(f, result::Symbol, args::Vector{Any})
     # The table's `signbit` has no JavaScript.
     f === abs && return Any[:(ifelse($(only(args)) < 0, -1, 1))]
+    # As for `1 / x`. The square of a small `inv(x)` is 0.
+    f === inv && return Any[:(-$result / $(only(args)))]
     # Nor has its `sech`. With `q = exp(-abs(x))` this is `logistic(x) * logistic(-x)`.
     f === logistic && (q = :(exp(-abs($(only(args))))); return Any[:($q / abs2(1 + $q))])
     try

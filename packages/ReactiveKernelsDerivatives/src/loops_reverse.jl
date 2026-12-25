@@ -338,6 +338,27 @@ function outside_loop!(pass::LoopReverse, a)
     any(isnothing, args) ? nothing : call!(b, s.f, s.ref, args)
 end
 
+# Whether something that the pass hands on or stores reads `a`, as far as it is written.
+function stays_in(pass::LoopReverse, a)
+    steps = pass.arm.b.steps
+    read = union!(Set{Symbol}(x for x in pass.next if x isa Symbol), stored_arrays(steps))
+    needed_steps!(read, steps)
+    a in read
+end
+
+# `c` without the signs and factors that are the same in every pass. `z / y - (z / y) * w`
+# needs one sum, that of `z`.
+function varying_part(pass::LoopReverse, c)
+    s = made_by(pass.w.b, c)
+    s === nothing && return c
+    fixed(a) = outside_loop!(pass, a) !== nothing
+    s.f === (-) && length(s.args) == 1 && return varying_part(pass, only(s.args))
+    s.f === (/) && fixed(s.args[2]) && return varying_part(pass, s.args[1])
+    s.f === (*) && length(s.args) == 2 || return c
+    k = findfirst(fixed, s.args)
+    k === nothing ? c : varying_part(pass, s.args[3-k])
+end
+
 """
 The number `x` from outside gets `c` from every pass. Adds to `after` the sums of
 what differs from pass to pass, each with `x` and with the factors and signs that
@@ -354,11 +375,18 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[])
     if s !== nothing && s.f === (*) && length(s.args) == 2
         k = findfirst(a -> fixed(a) !== nothing, s.args)
         k === nothing || return running_sums!(after, pass, x, s.args[3-k], Any[factors; (*, fixed(s.args[k]))])
+        # `a * (z / y)` as `(a * z) / y`, unless the pass needs `z / y` for something else.
+        for (a, quotient) in (s.args, reverse(s.args))
+            of = made_by(b, quotient)
+            of !== nothing && of.f === (/) && fixed(of.args[2]) !== nothing && !stays_in(pass, quotient) &&
+                return running_sums!(after, pass, x, times!(pass.arm.b, T, a, of.args[1]), Any[factors; (/, fixed(of.args[2]))])
+        end
     elseif s !== nothing && s.f === (/)
         fixed(s.args[2]) === nothing || return running_sums!(after, pass, x, s.args[1], Any[factors; (/, fixed(s.args[2]))])
     elseif s !== nothing && s.f === (-) && length(s.args) == 1
         return running_sums!(after, pass, x, only(s.args), Any[factors; (-, nothing)])
-    elseif s !== nothing && s.f in (+, -) && length(s.args) == 2 && any(a -> fixed(a) !== nothing, s.args)
+    elseif s !== nothing && s.f in (+, -) && length(s.args) == 2 &&
+            (any(a -> fixed(a) !== nothing, s.args) || isequal(varying_part(pass, s.args[1]), varying_part(pass, s.args[2])))
         running_sums!(after, pass, x, s.args[1], factors)
         return running_sums!(after, pass, x, s.args[2], s.f === (-) ? Any[factors; (-, nothing)] : factors)
     end

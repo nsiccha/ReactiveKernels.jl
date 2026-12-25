@@ -21,6 +21,14 @@ const KERNELS = Dict{Symbol,KernelSpec}(name => KernelSpec(
         :overwritten => :(begin x = 2 .* q; e = exp.(x); total = 0.0; for i in eachindex(q); total += sum(log.(e)) * fs.a(y[i]); w = identity(x); w[i] = 3; end; total + q[1] * fs.b(y[1]) end),
         :complex_type => :(begin total = 0.0; for i in eachindex(q); total += q[i] * real(convert(eltype(z), 0.1)); end; total end),
         :tuple_type => :(begin total = 0.0; for i in eachindex(q); p::Pair_ = (view(y, 1:i), q[1]); total += sum(p[1]) * p[2] * q[i]; end; total end)))
+# The step of a scan is written twice as well.
+KERNELS[:after_scan] = KernelSpec(:(after_scan(q::Vector{Float64}, y::Vector{Float64}, z::Vector{ComplexF32}) = begin
+    x = scan(q, y; init = 0) do s, qi, yi
+        new = s + qi * fs.a(yi)
+        (new, new)
+    end
+    lp::Float64 = sum(x) + q[1] * fs.b(y[1])
+end); mod = @__MODULE__, bindings = (; fs))
 end
 
 module LoopKernels
@@ -1346,6 +1354,9 @@ end
     @test loops(LK.observed_ar1, :q) == 1
     @test loops(LK.observed_walk, :y) == 1
     @test loops(LK.smoothing, :q) == 2
+    # `z / sigma` is in all three slopes, and the loop adds up `z` and `z * z` alone.
+    in_loop(kernel) = count(" / ", match(r"for .*?\n    end"s, source(kernel, :q)).match)
+    @test in_loop(LK.observed_ar1) == 2
     # An array written once for each entry is its own record.
     @test !occursin("_kept", source(LK.latent_ar1, :q))
 end
@@ -1429,6 +1440,7 @@ end
     @test all(slope(:two_loops) .≈ (5 * sum(q .* y), 5 .* y))
     # The arrays that are written into are known after the first attempt only.
     @test all(slope(:overwritten) .≈ (2 * sum(q) * 2 * sum(y) + 3 * q[1] * y[1], fill(4 * sum(y), 3) .+ [3 * y[1], 0, 0]))
+    @test all(slope(:after_scan) .≈ (sum(cumsum(2 .* q .* y)) + 3 * q[1] * y[1], [3, 2, 1] .* 2 .* y .+ [3 * y[1], 0, 0]))
     @test all(slope(:complex_type) .≈ (sum(q) * 0.1f0, fill(0.1f0, 3)))
     @test all(slope(:tuple_type) .≈ (q[1] * sum(q .* cumsum(y)), q[1] .* cumsum(y) .+ [sum(q .* cumsum(y)), 0, 0]))
 end

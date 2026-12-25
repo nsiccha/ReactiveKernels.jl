@@ -29,12 +29,18 @@ const FORMS = [
     (:inv_exp, x -> :(inv(exp($x))), x -> exp(-x), x -> -exp(-x), :half),
     (:sqrt_exp, x -> :(sqrt(exp($x))), x -> exp(x / 2), x -> exp(x / 2) / 2, :far),
     (:power, x -> :(exp($x)^-2), x -> exp(-2x), x -> -2 * exp(-2x), :half),
+    # A quotient by `exp(x)`, which goes to 0 or `Inf` long before the slope does.
+    (:square_over_exp, x -> :((3 / exp($x))^2), x -> 9 * exp(-2x), x -> -18 * exp(-2x), :half),
+    (:log_over_exp, x -> :(log(3 / exp($x))), x -> log(big(3)) - x, x -> -one(x), :most),
+    (:over_unit_exp, x -> :(1.5f0 / (3 * exp($x))), x -> exp(-x) / 2, x -> -exp(-x) / 2, :most),
+    (:inv_unit_exp, x -> :(inv(3 * exp($x))), x -> exp(-x) / 3, x -> -exp(-x) / 3, :most),
     # Computed as it is written, with a slope that has one exponential.
     (:twice_logistic, x -> :(2 * logistic($x)), x -> 2 / (1 + exp(-x)), x -> 2 * exp(-x) / (1 + exp(-x))^2, :far),
 ]
 const POINTS = Dict((Float64, :far) => [5, 20, 34, 40, 700, 800, 0, -1, -40, -745, -800], (Float32, :far) => [5, 12, 16, 20, 80, 100, 0, -1, -40, -100],
     (Float64, :below) => [-1e-10, -1e-3, -1, -40, -745, -800], (Float32, :below) => [-1e-5, -1e-2, -1, -40, -100],
-    (Float64, :half) => [5, 300, 0, -5, -300], (Float32, :half) => [5, 40, 0, -5, -40])
+    (Float64, :half) => [5, 300, 0, -5, -300], (Float32, :half) => [5, 40, 0, -5, -40],
+    (Float64, :most) => [5, 300, 400, 600, 0, -5, -300, -400, -600], (Float32, :most) => [5, 40, 60, 80, 0, -5, -40, -60, -80])
 dots(x) = x
 dots(x::Expr) = x.head === :call ? (Base.isoperator(x.args[1]) ? Expr(:call, Symbol(".", x.args[1]), map(dots, x.args[2:end])...) :
     Expr(:., x.args[1], Expr(:tuple, map(dots, x.args[2:end])...))) : x
@@ -311,7 +317,7 @@ bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...
     for g in ways[[3, 4, 7, 8]]
         @test close(sum(last(g(points)) .- exactly.(slope, T, points)), zero(T)) || last(g(points)) ≈ exactly.(slope, T, points)
         @test g(T[]) == (0, T[])
-        @test isequal(g(T[NaN]), (T(NaN), T[NaN])) || name in (:odds, :log_exp)
+        @test isequal(g(T[NaN]), (T(NaN), T[NaN])) || name in (:odds, :log_exp, :log_over_exp)
     end
     fixed = prepare_nonallocating(gradient_kernel(of(string(name, "_dotted_named"), T); active = :q), points)
     @test bytes(fixed, points) == 0 && last(fixed(points)) == last(ways[4](points))

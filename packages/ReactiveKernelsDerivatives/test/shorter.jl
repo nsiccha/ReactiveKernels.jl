@@ -15,6 +15,32 @@ const V = Vector{Float64}
     z = (y .- q[1]) ./ exp(q[2])
     lp = -sum(abs2, z) / 2 - length(y) * q[2]
 end
+@kernel log_of_quotient(q::V) = begin
+    lp::Float64 = sum(log.(1 ./ (1 .+ exp.(-q))))
+end
+@kernel weighted_quotients(q::V, y::V, w::V) = begin
+    lp::Float64 = sum(w .* (y ./ exp.(q)))
+end
+@kernel weighted_numbers(q::V, y::V, w::V) = begin
+    lp::Float64 = w[1] * (y[1] / exp(q[1])) + w[2] * (y[2] / exp(q[2])) + w[3] * (y[3] / (w[2] * exp(q[3])))
+end
+# `v' * y` is a number written with `*`, and `y` is no factor of it.
+@kernel over_dot(q::V, y::V, v::V) = begin
+    w = y .* q
+    s = v' * y
+    lp::Float64 = sum(w ./ s)
+end
+@kernel over_own_dot(q::V, y::V) = begin
+    s = y' * q
+    lp::Float64 = sum((y .* q) ./ s) + sum(y ./ s) + 1 / s
+end
+# What is left after `u` cancels has the size of a row, or of a column.
+@kernel over_table(q::Matrix{Float64}, u::V, v::V) = begin
+    lp::Float64 = sum((u .* q) ./ (u .* v')) + sum((q .* v') ./ (u .* v'))
+end
+@kernel over_table_of_one(q::V, u::V, v::V) = begin
+    lp::Float64 = sum((u .* q) ./ (u .* v'))
+end
 @kernel sum_of_quotients(q::V, y::V) = begin
     lp = sum((y .- q[1]) ./ exp(q[2]))
 end
@@ -300,6 +326,40 @@ end
         @test !(sum(x) / s * s ≈ sum(x))
         @test value ≈ sum(x) && slopes ≈ [-2 / s, -sum(x)]
     end
+end
+
+# `x / y / y` is 0 for `y = exp(400)`, and what it is multiplied by brings `y` back.
+@testset "the slope of a quotient in the number below" begin
+    slopes(kernel, args...; simplify = true) = last(prepare(gradient_kernel(kernel; active = :q); simplify)(args...))
+    # The entries are far apart: each is compared by itself.
+    close(got, right) = got isa Vector{Float64} && length(got) == length(right) && all(isapprox.(got, Float64.(right); rtol = 1e-13))
+    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], Float64[])
+        @test close(slopes(Shorter.log_of_quotient, q; simplify), 1 ./ (1 .+ exp.(big.(q))))
+    end
+    @test agrees(Shorter.log_of_quotient, [-3.0, 0.5, 2.0])
+    y, w = [1e300, 1e-300, 2.0], [1.5, 3.0, 4.0]
+    for q in ([720.0, -720.0, 1.0], [800.0, -760.0, 400.0], [400.0, 0.0, -300.0])
+        right = -big.(w) .* big.(y) .* exp.(-big.(q))
+        @test close(slopes(Shorter.weighted_quotients, q, y, w), right)
+        @test close(slopes(Shorter.weighted_numbers, q, y, w), [right[1], right[2], right[3] / w[2]])
+    end
+    @test slopes(Shorter.weighted_quotients, Float64[], Float64[], Float64[]) == Float64[]
+    enzyme = ad_value_and_gradient_kernel(Shorter.weighted_quotients, AutoEnzyme(); active = :q, want = :lp)
+    near = ([0.5, -1.0], [1.0, 2.0], [3.0, -0.5])
+    @test slopes(Shorter.weighted_quotients, near...) ≈ last(enzyme(near...)) && agrees(Shorter.weighted_quotients, near...)
+end
+
+@testset "a quotient by what is no product of two entries, or has more of them" begin
+    slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
+    theirs(kernel, args...) = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(args...))
+    q, y, v = [0.5, -1.0, 2.0], [1.0, 2.0, 4.0], [3.0, 0.5, -0.25]
+    @test slopes(Shorter.over_dot, q, y, v) ≈ y ./ sum(v .* y) ≈ theirs(Shorter.over_dot, q, y, v)
+    s = sum(y .* q)
+    @test slopes(Shorter.over_own_dot, q, y) ≈ -(sum(y) + 1) .* y ./ s^2 ≈ theirs(Shorter.over_own_dot, q, y)
+    Q, u, v = [1.0 2.0 3.0; 4.0 5.0 6.0], [2.0, -3.0], [3.0, 0.5, -0.25]
+    @test slopes(Shorter.over_table, Q, u, v) ≈ [1 / a + 1 / b for a in u, b in v] ≈ theirs(Shorter.over_table, Q, u, v)
+    @test slopes(Shorter.over_table_of_one, u, u, v) ≈ fill(sum(1 ./ v), 2) ≈ theirs(Shorter.over_table_of_one, u, u, v)
+    @test slopes(Shorter.over_table, zeros(0, 3), Float64[], v) == zeros(0, 3)
 end
 
 @testset "no entries give 0, whatever they would be multiplied by" begin
