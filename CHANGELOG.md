@@ -54,8 +54,7 @@ are recorded in the git history only.
   instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
   This also refuses a few such programs with `push!` that came out right.
 - **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
-  it refused as if that were a view. A store into an array that a list holds, or that
-  `eachcol` runs over, no longer ends in a `MethodError`.
+  it refused as if that were a view.
 - **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random
   generators, as `e = randn()` or `rand(rng)`. All cells of a plate could get one number,
   and so could all calls with bound data. Take a key as an input and use
