@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.330
+
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module can stack the
+  rows that the cells of a nested plate compute. An example is
+  `sites = plate(ks) do k; k .* t; end` inside `plate(ts) do t`. The call
+  stopped with `TypeError: ... returned a value of type <class
+  'model._RKChainRow'>`, because the module computes such a row on demand and
+  JAX stacks only arrays. The other layouts were not affected.
+
 ## 0.2.329
 
 - **Fixed:** a `jax_source` module can read the rows of a plate inside a cell when

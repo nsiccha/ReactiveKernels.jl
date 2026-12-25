@@ -14313,6 +14313,9 @@ def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=Non
         lengths = (None,) * len(args) if counts is None else counts
         logical = [n for n in lengths if n is not None]
         length = _rk_broadcast_length(*logical) if logical else None
+        def arrays(result):
+            # JAX stacks arrays. A row that the cell computes on demand is not one.
+            return jax.tree.map(_rk_vcat_tail, result, is_leaf=lambda a: isinstance(a, _RKChainRow))
         def cell(i):
             def select(x, count):
                 def index(a):
@@ -14323,7 +14326,7 @@ def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=Non
                     return a[0 if a.shape[0] == 1 else i]
                 return jax.tree.map(index, x, is_leaf=lambda a: isinstance(a, _RKChainRows))
             values = tuple(select(x, n) if axis == 0 else x for x, n, axis in zip(args, lengths, axes))
-            return f(*values, i < length) if logical else f(*values)
+            return arrays(f(*values, i < length) if logical else f(*values))
         rows = [a for x, axis in zip(args, axes) if axis == 0 for a in leaves(x)
                 if isinstance(a, _RKChainRow)]
         if rows and row_dtypes is not None:
@@ -14347,7 +14350,7 @@ def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=Non
                     return jnp.empty((0, a.max_length) + a.values.shape[1:], dtype=a.values.dtype)
                 return _rk_row_values(a)
             empty = jax.tree.map(empty_operand, args, is_leaf=lambda a: isinstance(a, _RKChainRows))
-            return jax.lax.map(lambda values: f(*values), empty)
+            return jax.lax.map(lambda values: arrays(f(*values)), empty)
         if logical:
             return _rk_if_nonempty(length > 0, lambda: jax.lax.map(cell, jnp.arange(size)))
         return jax.lax.map(cell, jnp.arange(size))
