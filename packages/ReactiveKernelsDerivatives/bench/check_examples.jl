@@ -92,6 +92,18 @@ function check(m)
     end
 end
 
+"The line of one model in the table."
+function checked(m)
+    rows = result_of(() -> Base.invokelatest(check, m))
+    rows isa Exception && return (m.name, "not checked: " * short(rows), "-", "-", "-", "-", "-", "-")
+    said = unique(verdict(r, "generated") for r in rows)
+    worst(k) = maximum(r -> get(r, k, NaN), rows)
+    (m.name, all(r -> is_right(r, "generated"), rows) ? join(said, " / ") : "NOT RIGHT: " * join(said, " / "),
+        first(rows)["length"], length(rows), @sprintf("%.1e", worst("generated_error_to_enzyme")),
+        @sprintf("%.1e", worst("generated_error_to_differences")), join(unique(r["enzyme"] for r in rows), " / "),
+        join(unique(verdict(r, "enzyme") for r in rows), " / "))
+end
+
 function check_examples(; output = nothing, only_models = String[])
     models, not_built = example_models()
     examples = filter(m -> m.group == "ReactiveKernelsPPLExamples" && (isempty(only_models) || m.name in only_models), models)
@@ -103,14 +115,9 @@ function check_examples(; output = nothing, only_models = String[])
     println(length(taken), " of ", length(chosen), " example models are taken, ", length(lost), " more could not be built, ",
         length(examples) - length(chosen), " have no input to take a gradient in")
     lines = map(taken) do m
-        rows = result_of(() -> Base.invokelatest(check, m))
-        rows isa Exception && return (m.name, "not checked: " * short(rows), "-", "-", "-", "-", "-", "-")
-        said = unique(verdict(r, "generated") for r in rows)
-        worst(k) = maximum(r -> get(r, k, NaN), rows)
-        (m.name, all(r -> is_right(r, "generated"), rows) ? join(said, " / ") : "NOT RIGHT: " * join(said, " / "),
-            first(rows)["length"], length(rows), @sprintf("%.1e", worst("generated_error_to_enzyme")),
-            @sprintf("%.1e", worst("generated_error_to_differences")), join(unique(r["enzyme"] for r in rows), " / "),
-            join(unique(verdict(r, "enzyme") for r in rows), " / "))
+        line = checked(m)
+        println(stderr, join(line, " | "))
+        line
     end
     columns = ("model", "gradient", "parameters", "points", "error_to_enzyme", "error_to_differences", "enzyme", "enzyme_gradient")
     top = ["# $k: $v" for (k, v) in ("reactivekernels" => version_of(ReactiveKernels), "derivatives" => version_of(ReactiveKernelsDerivatives),
