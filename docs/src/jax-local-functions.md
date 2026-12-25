@@ -1,7 +1,7 @@
 # Local functions in JAX
 
 A `@traceable` function or a kernel may define functions of its own. `jax_source`
-translates `g = (a, p) -> …` and, from RK 0.2.333, `g(a, p) = …` and
+translates `g = (a, p) -> …` and, from RK 0.2.336, `g(a, p) = …` and
 `function g(a, p) … end` with default arguments and keywords:
 
 ```@example jax-local-functions

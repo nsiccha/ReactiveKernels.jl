@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.333
+## 0.2.336
 
 - **New:** `jax_source` translates a local function that has a name of its own,
   `g(a, p) = a * p` or `function g(a, p) … end`, in a `@traceable` function or a
@@ -33,6 +33,42 @@ are recorded in the git history only.
   computed at the call, from the arguments before it. A function with defaults that is
   used other than in a call after its definition, as in `map(g, x)`, is refused with an
   error that names its signature; write `map(a -> g(a), x)`.
+
+## 0.2.335
+
+- **Breaking:** FlatPPL is now a package of its own, `ReactiveKernelsFlatPPL`
+  under `packages/`. Add it to your project and write
+  `using ReactiveKernelsFlatPPL` before `flatppl_source` or `flatppl_segments`.
+  Without it, both stop with an error that says so.
+- **Breaking:** the private names of the FlatPPL back end are gone from
+  ReactiveKernels. Use the declared ones of `ReactiveKernelsFlatPPL`:
+  `translate_call` for `_flatppl_function_call`, `valid_in_arm` for
+  `_flatppl_valid_in_arm`, `elementwise` for `_flatppl_elementwise` and
+  `translate_input` for `_flatppl_input`.
+- A change to the FlatPPL back end no longer makes ReactiveKernels compile again
+  in a checkout. The generated programs are unchanged.
+
+## 0.2.334
+
+- **Fixed, an input was overwritten:** on Julia 1.11 and later, `prepare_into` refuses an
+  output array that a dictionary or a set among the inputs holds, as it does on Julia
+  1.10. With `t = Dict(:a => a)` as an input and `a` as the output, the call wrote its
+  result into `a` without an error.
+- **Fixed:** on Julia 1.11 and later, `prepare_workers` takes a kernel that holds a
+  dictionary or a set. It stopped with "cannot isolate a captured Ptr{Nothing}".
+
+## 0.2.333
+
+- **New:** a `plate` can stand in an arm of a branch, behind `&&` or `||`, in a loop and in a
+  function inside of a kernel: `a > 0 ? sum(plate(x) do v; v * a; end) : 0.0`. It runs only when
+  that code runs. Before, such a kernel stopped with a `MethodError` when it was called, also
+  for a `plate` in the condition of a branch. JAX, C++, JavaScript and shaders take it too.
+  Only a shader refuses a `plate` in the cell of another one there. The documentation of
+  `@kernel` says when an arm should be a kernel of its own instead.
+- **Fixed:** a function written as `g(s) = sum(plate(x) do v; v * s; end)` inside of a kernel
+  uses its own `s`. If the kernel had an input `s` too, it read that one and gave a wrong value
+  without an error. The same holds for `g(p) = sum(p)` where `p` is also a `plate`. An `@node`
+  in such a function is refused now, as it was in `function g(s) … end`.
 
 ## 0.2.332
 

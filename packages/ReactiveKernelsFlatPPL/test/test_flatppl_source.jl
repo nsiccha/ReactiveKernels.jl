@@ -162,6 +162,7 @@ module FlatPPLMoreTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, plate
 
 @kernel affine_pair(a, b, x) = begin
@@ -189,9 +190,9 @@ pick(x::SubArray) = x[2]
 
 require_scalar(x::Number, message::Symbol) = x
 require_scalar(x, message::Symbol) = throw(ArgumentError(string(message)))
-function RK._flatppl_function_call(ctx, ::typeof(require_scalar), args)
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(require_scalar), args)
     v, message = args
-    v isa RK._FlatPPL.Term && (v.n === nothing || v.mapped) && return v
+    v isa ReactiveKernelsFlatPPL._FlatPPL.Term && (v.n === nothing || v.mapped) && return v
     throw(ArgumentError(string(message)))
 end
 @kernel number(x) = y = require_scalar(x, :scalar_required)
@@ -201,11 +202,11 @@ end
 link(x::AbstractVector) = sum(x)
 link(x::Float64) = x >= 0 ? inv(1 + exp(-x)) : exp(x) / (1 + exp(x))
 link(x::Int) = x
-function RK._flatppl_function_call(ctx, ::typeof(link), args)
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(link), args)
     x = only(args)
-    x isa RK._FlatPPL.Term && x.element === Float64 && !x.mapped || return nothing
-    x.n === nothing && return RK._FlatPPL.Term("invlogit($x)", Float64)
-    RK._FlatPPL.Term("sum($x)", Float64)
+    x isa ReactiveKernelsFlatPPL._FlatPPL.Term && x.element === Float64 && !x.mapped || return nothing
+    x.n === nothing && return ReactiveKernelsFlatPPL._FlatPPL.Term("invlogit($x)", Float64)
+    ReactiveKernelsFlatPPL._FlatPPL.Term("sum($x)", Float64)
 end
 @kernel direct_link(x) = y = link(x)
 @kernel dotted_link(x) = y = link.(x)
@@ -732,6 +733,7 @@ end
 module FlatPPLScopedTests
 
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, plate
 using Test
 
@@ -770,7 +772,7 @@ end
 end
 
 @testset "Scoped checks cannot change the surrounding bindings" begin
-    F = RK._FlatPPL
+    F = ReactiveKernelsFlatPPL._FlatPPL
     x, y = F.Term("x", Float64), F.Term("y", Int)
     env = Dict{Symbol,Any}(:x => x, :y => y)
     read_scope(ex) = F.expr!(nothing, ex, env, @__MODULE__, (;))
@@ -890,15 +892,16 @@ module FlatPPLCellTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, @traceable, plate
 
 # These two methods model an application's contiguous block convention.
 ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i in 1:length(offsets)-1]
 block(x, dims::Tuple{Int}) = x
-RK._flatppl_function_call(ctx, ::typeof(ranges), args) =
-    RK._FlatPPL.block_ranges(ctx, only(args))
-RK._flatppl_function_call(ctx, ::typeof(block), args) =
-    RK._FlatPPL.cell_vector(args...)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(ranges), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.block_ranges(ctx, only(args))
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(block), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.cell_vector(args...)
 
 @kernel cells(z, offsets, dims, pick, ord, g, t, y, s) = begin
     blocks = ranges(offsets)
@@ -1150,6 +1153,7 @@ module FlatPPLPredictorTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, @traceable, plate
 
 @kernel checked(x::Float64, b::Float64, labels::AbstractVector{String}) = y = x
@@ -1235,10 +1239,10 @@ end
 ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i=1:length(offsets)-1]
 block(x, dims::Tuple{Int}) = x
 block(x, dims::Tuple{}) = x[1]
-RK._flatppl_function_call(ctx, ::typeof(ranges), args) =
-    RK._FlatPPL.block_ranges(ctx, only(args))
-RK._flatppl_function_call(ctx, ::typeof(block), args) =
-    RK._FlatPPL.cell_block(args...)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(ranges), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.block_ranges(ctx, only(args))
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(block), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.cell_block(args...)
 
 @kernel scales(s, offsets, dims, pick, t) = begin
     blocks = ranges(offsets)
@@ -2039,6 +2043,7 @@ module FlatPPLBranchTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, plate
 
 @kernel density(x, s) = begin
@@ -2089,8 +2094,8 @@ half_square(z) = 0.5 * z^2
 endless(x) = endless(x)
 @kernel recursive_arm(x) = y = x > 0 ? endless(x) : x
 translated(x) = log(x)
-RK._flatppl_function_call(ctx, ::typeof(translated), args) =
-    RK._FlatPPL.Term("log($(only(args)))", Float64)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(translated), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.Term("log($(only(args)))", Float64)
 @kernel translated_arm(x) = y = x > 0 ? translated(x) : x
 @kernel literals(x) = y = x > 0 ? 2 * identity(x) - ifelse(x > 1.0, 1 - x, x / 4) : x
 log_max() = log(floatmax(Float64))
@@ -2248,7 +2253,7 @@ end
 end
 
 @testset "Locals of an arm stay inside it" begin
-    F = RK._FlatPPL
+    F = ReactiveKernelsFlatPPL._FlatPPL
     ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
              active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
              offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}(),
@@ -3440,6 +3445,7 @@ module FlatPPLDensityTermTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 import LinearAlgebra
 import LogExpFunctions
 import SpecialFunctions
@@ -3877,11 +3883,11 @@ end
 
 # A package's own translation, which it declares valid where RK passes 1.
 root_of(x) = sqrt(x)
-function RK._flatppl_function_call(ctx, ::typeof(root_of), args)
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(root_of), args)
     x = only(args)
-    RK._FlatPPL.Term("sqrt$(x.n === nothing ? "" : ".")($x)", Float64, x.n, nothing, x.mapped)
+    ReactiveKernelsFlatPPL._FlatPPL.Term("sqrt$(x.n === nothing ? "" : ".")($x)", Float64, x.n, nothing, x.mapped)
 end
-RK._flatppl_valid_in_arm(ctx, ::typeof(root_of)) = true
+ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(root_of)) = true
 @kernel rooted(x::Vector{Float64}, s::Float64) = y = plate(x) do v
     v > 0 ? s * root_of(v) : v
 end
@@ -4048,7 +4054,7 @@ end
 end
 @kernel tupled(x::Vector{Float64}, z::Vector{Float64}, rate::Float64) = out = regrouped(x, z, rate)
 # Its bound has the type of the argument: x < oftype(float(x), loghalf).
-const log1mexp = RK._FlatPPL.LogExpFunctions.log1mexp
+const log1mexp = ReactiveKernelsFlatPPL._FlatPPL.LogExpFunctions.log1mexp
 @kernel typed_bound(x::Float64) = out = log1mexp(x)
 @traceable function nested_uses(x, s)
     a = exp.(-s .* x) .+ x
@@ -4257,8 +4263,8 @@ end
 
 # A package can translate its own function to a matrix.
 package_square(x) = reshape(x, 2, 2)
-function RK._flatppl_function_call(ctx, ::typeof(package_square), args)
-    F = RK._FlatPPL
+function ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(package_square), args)
+    F = ReactiveKernelsFlatPPL._FlatPPL
     F.stack_columns(only(args), F.Term("2", Int, nothing, (2, 2)), 2, 2, Matrix{Float64})
 end
 @kernel package_matrix(x::Vector{Float64}, y::Vector{Float64}) = begin
@@ -4666,6 +4672,7 @@ module FlatPPLCellArrayTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 import SpecialFunctions, LogExpFunctions, LinearAlgebra
 using ReactiveKernels: @kernel, plate, scan
 
@@ -4716,8 +4723,10 @@ end
 
 ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i in 1:length(offsets)-1]
 block(x, dims::Tuple{Int}) = x
-RK._flatppl_function_call(ctx, ::typeof(ranges), args) = RK._FlatPPL.block_ranges(ctx, only(args))
-RK._flatppl_function_call(ctx, ::typeof(block), args) = RK._FlatPPL.cell_vector(args...)
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(ranges), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.block_ranges(ctx, only(args))
+ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(block), args) =
+    ReactiveKernelsFlatPPL._FlatPPL.cell_vector(args...)
 
 @kernel block_scan(z, offsets, dims, pick) = begin
     blocks = ranges(offsets)

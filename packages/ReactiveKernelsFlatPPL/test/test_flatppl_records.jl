@@ -2,6 +2,7 @@ module FlatPPLRecordTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 import LinearAlgebra
 import LogExpFunctions
 import SpecialFunctions
@@ -43,7 +44,7 @@ emit(k, d; want=:y, kw...) = RK.flatppl_source(k, d; have=keys(d), want, kw...)
 native(k, d; want=:y) = Base.invokelatest(prepare(k; have=keys(d), want), d...)
 # The data of an input as its caller writes them. A tuple or a vector of
 # structs is a record of the fields v1, v2 and so on.
-data(x) = exported(RK._flatppl_input(x))
+data(x) = exported(ReactiveKernelsFlatPPL.translate_input(x))
 exported(x) = x
 exported(x::NamedTuple) = map(data, x)
 exported(x::Tuple) = NamedTuple(Symbol("v$j") => data(y) for (j, y) in enumerate(x))
@@ -220,7 +221,7 @@ fits_density(t, b) = error("an exported program runs the graph instead")
 @kernel held_fits(fits, b) = y = fits_density(fits[1].tables, b)
 
 # A package's fitted lists, and the plain arrays that its programs read.
-RK._flatppl_input(g::Neighbours) =
+ReactiveKernelsFlatPPL.translate_input(g::Neighbours) =
     (; own=sort!(collect(keys(g.lists))), first=[first(g.lists[k]) for k in sort!(collect(keys(g.lists)))], g.weight)
 function density(g::Neighbours, x, b)
     s = 0.0
@@ -245,7 +246,7 @@ end
 struct Celsius
     value::Float64
 end
-RK._flatppl_input(t::Celsius) = t.value
+ReactiveKernelsFlatPPL.translate_input(t::Celsius) = t.value
 warm(t::Celsius, b) = b * 2.0
 warm(t::Float64, b) = b * 3.0
 @kernel converted(t, b) = y = warm(t, b)
@@ -256,7 +257,7 @@ struct Rows <: AbstractVector{Float64}
 end
 Base.size(r::Rows) = (sum(length, r.parts),)
 Base.getindex(r::Rows, i::Int) = reduce(vcat, r.parts)[i]
-RK._flatppl_input(r::Rows) = reduce(vcat, r.parts)
+ReactiveKernelsFlatPPL.translate_input(r::Rows) = reduce(vcat, r.parts)
 weigh(r::Rows, b) = b * sum(r) + r[2]
 weigh(r::Vector{Float64}, b) = 0.0
 @kernel joined(r, b) = y = weigh(r, b) + sum(b .* r)
@@ -278,7 +279,7 @@ struct Shifted <: AbstractVector{Float64}
 end
 Base.size(s::Shifted) = size(s.values)
 Base.getindex(s::Shifted, i::Int) = s.values[i] + 1
-RK._flatppl_input(s::Shifted) = [s.values; 0.0]
+ReactiveKernelsFlatPPL.translate_input(s::Shifted) = [s.values; 0.0]
 
 @testset "A package gives the form that a program reads" begin
     footprint = [Support(Neighbours(Dict(1 => [2, 3], 3 => [1], 4 => [3]), 0.7), "a")]

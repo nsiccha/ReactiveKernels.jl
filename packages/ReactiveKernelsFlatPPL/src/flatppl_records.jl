@@ -21,13 +21,13 @@ struct Unreadable
 end
 
 """
-    ReactiveKernels._flatppl_input(x) = x
+    ReactiveKernelsFlatPPL.translate_input(x) = x
 
 The form in which a FlatPPL program reads the input `x`. A package adds a
 method for a type it owns whose fields are not what the program should read,
 and returns for example a `NamedTuple` of plain arrays:
 
-    ReactiveKernels._flatppl_input(g::Neighbours) = padded_tables(g)
+    ReactiveKernelsFlatPPL.translate_input(g::Neighbours) = padded_tables(g)
 
 `flatppl_source` calls it on every input and on every field below one. Code
 that writes the program's data must write the returned value too. The kernel
@@ -83,7 +83,7 @@ function bind_input!(ctx, code, x, y=_flatppl_input(x); fixed=false)
     end
     # Cells and steps select methods by the entries, so those must be the same.
     x === y || !(x isa AbstractArray) || y isa AbstractArray && eltype(x) === eltype(y) && size(x) == size(y) ||
-        unsupported("ReactiveKernels._flatppl_input returned a $(typeof(y)) for a $(typeof(x)) with other entries")
+        unsupported("ReactiveKernelsFlatPPL.translate_input returned a $(typeof(y)) for a $(typeof(x)) with other entries")
     param = typed(input(code, y), typeof(x))
     y isa Vector{Int} && (ctx.indices[param] = y)
     y isa Union{Bool,Vector{Bool},BitVector} && know!(ctx, param, y)
@@ -97,9 +97,9 @@ function bind_fields!(ctx, code, y; fixed)
     own = y isa NamedTuple ? nothing : RK._record_method(getproperty, Any[typeof(y), Symbol])
     NamedTuple{names}(map(names) do name
         own === nothing || own.library || return Unreadable(
-            "its type defines getproperty. Return its properties from ReactiveKernels._flatppl_input")
+            "its type defines getproperty. Return its properties from ReactiveKernelsFlatPPL.translate_input")
         has_field_name(name) || return Unreadable("FlatPPL cannot spell this name. " *
-            "Return another one from ReactiveKernels._flatppl_input")
+            "Return another one from ReactiveKernelsFlatPPL.translate_input")
         or_unreadable(() -> bind_input!(ctx, "$code.$name", getfield(y, name); fixed))
     end)
 end

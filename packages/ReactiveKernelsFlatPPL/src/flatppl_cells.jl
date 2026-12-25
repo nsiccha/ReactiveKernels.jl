@@ -17,7 +17,7 @@ map_cells(x::CellInput, flag) = CellInput(x.code, x.data, x.n, flag)
 contract_type(x::CellInput{T}) where {T} = x.mapped ? T : Vector{T}
 
 # A package that constructs the consecutive ranges offsets[j]+1:offsets[j+1]
-# can expose its callable by dispatch through _flatppl_function_call.
+# can expose its callable by dispatch through `translate_call`.
 struct BlockRanges <: CellOperand
     offsets::Term
     ranges::Vector{UnitRange{Int}}
