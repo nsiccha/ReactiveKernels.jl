@@ -23,7 +23,7 @@ function softplus_number!(b::Builder, x; base)
     # As in the reverse: nothing here is a `log1p(exp(...))` of the author.
     steps = quiet(b, false)
     q = write!(steps, exp, write!(steps, -, write!(steps, abs, x)))
-    write!(b, softplus_from, x, q; base)
+    write!(b, softplus_from, x, q; base, as_written = true)
 end
 
 # Alone in its loop, a call of these runs several entries at a time in 64 bits. In 32

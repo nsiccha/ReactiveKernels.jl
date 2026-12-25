@@ -1309,6 +1309,16 @@ end
         sum(abs2, W)
     end
 end
+# The way back asks a matrix that the pass writes into for its axes again.
+@kernel fills_by_axes(q::V, x::V) = begin
+    lp::Float64 = begin
+        W = zeros(2, length(x))
+        for j in axes(W, 2), i in axes(W, 1)
+            W[i, j] = q[i] * x[j]^2
+        end
+        sum(abs2, W)
+    end
+end
 # These stay as they are written.
 @kernel sized_as_another(q::V, x::V) = begin
     lp::Float64 = begin
@@ -1566,6 +1576,9 @@ const LOOPS = [
     (LK.signs_before, :y, n -> ([0.3, -0.4], series(n))),
     (LK.origin_unread, :q, n -> ([0.3, -0.4], series(n))),
     (LK.observed_ar1, :q, n -> ([0.3, 0.4, -0.2], series(n))),
+    # An entry is read in every pass and written over in some, also more than once.
+    (LK.written_around_the_sum, :q, n -> (series(n), [mod1(k^2, 3) for k in 1:n])),
+    (LK.carried_array, :q, n -> ([0.3 + n, -0.4],)),
     (LK.observed_walk, :q, n -> ([0.3], series(n))),
     (LK.observed_walk, :y, n -> ([0.3], series(n))),
     (LK.log_of_sum, :q, n -> ([0.3, -0.4], series(n))),
@@ -1661,7 +1674,7 @@ const LOOPS = [
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
     ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
-    ((kernel, active, n -> (series(3, 0.4), series(n))) for active in (:q, :x), kernel in (LK.fills_similar, LK.fills_zero, LK.two_similar, LK.fills_sized, LK.fills_sized_matrix))...,
+    ((kernel, active, n -> (series(3, 0.4), series(n))) for active in (:q, :x), kernel in (LK.fills_similar, LK.fills_zero, LK.two_similar, LK.fills_sized, LK.fills_sized_matrix, LK.fills_by_axes))...,
     (LK.fills_a_matrix, :q, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
     (LK.fills_a_matrix, :X, n -> ([0.3, 1.2], [series(n) cos.(series(n))])),
     (LK.beside_a_view, :q, n -> (series(n + 1, 0.4), series(n))),
@@ -1834,17 +1847,17 @@ end
     for kernel in (LK.view_by_input, LK.mask_by_input, LK.column_by_input, LK.range_by_input, LK.entry_by_input, LK.entry_by_position, LK.similar_by_input)
         @test occursin("number of passes depends", message(kernel))
     end
-    for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
+    for kernel in (LK.skips, LK.write_in_branch, LK.loop_in_branch)
         @test message(kernel) != "nothing"
     end
-    @testset "what a write has changed" for (kernel, active) in ((LK.written_around_the_sum, :q), (LK.branch_reads_changed, :q),
+    @testset "what a write has changed" for (kernel, active) in ((LK.branch_reads_changed, :q),
             (LK.branch_reads_changed, :y), (LK.branch_without_loop, :q), (LK.inner_reads_changed, :q),
             (LK.whole_reads_changed, :q), (LK.product_reads_changed, :q))
         @test occursin("written over", message(kernel, active))
     end
     @test occursin("another value may share", message(LK.shares_memory))
     @test occursin("another value may share", message(LK.shares_after_branch))
-    @test occursin("carries the array `v`", message(LK.shares_in_loop))
+    @test occursin("another value may share", message(LK.shares_in_loop))
 end
 
 @testset "loops: several arrays from one loop" begin

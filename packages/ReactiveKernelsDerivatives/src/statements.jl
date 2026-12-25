@@ -42,7 +42,7 @@ pure(::Written) = true       # it writes only into an array of its own
 pure(s::Choice) = all(pure, s.yes.steps) && all(pure, s.no.steps)
 # A copy is made because a second array is wanted.
 # (Two arrays made to be written into are two.)
-found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar))
+found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar, columns))
 
 """
     Builder
@@ -156,7 +156,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     value === nothing || return value
     if b.forward
         # One number: the value and the slope share an exponential.
-        f === log1pexp && !dotted && is_active(b, only(args)) && return softplus_number!(b, only(args); base)
+        f === log1pexp && !dotted && length(args) == 1 && is_number(only(types)) && is_active(b, only(args)) &&
+            return softplus_number!(b, only(args); base)
         x = as_written ? nothing : as_the_core!(b, f, ref, args, dotted; base)
         x === nothing || return x
         is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; dotted, base)
@@ -362,7 +363,8 @@ function written(b::Builder, block::Block; steps = live(block), stored = ())
         s isa Statement && foreach(a -> count_names!(read_by_calls, a), s.args)
         s isa Statement && s.dotted && foreach(a -> count_names!(by_entry, a), s.args)
         s isa Written && count_names!(read_by_calls, s.expression)
-        s isa Union{Store,StoreAll} && count_names!(read_by_calls, s.value)
+        # A whole column gets a name first: then its array takes the place of the last one.
+        s isa Union{Store,StoreAll} && !(s isa Store && is_column(s)) && count_names!(read_by_calls, s.value)
     end
     moved, cheap = Dict{Symbol,Any}(), Set{Symbol}()
     stays(s) = s.name in stored || any(a -> a isa Symbol && a in stored, s.args)

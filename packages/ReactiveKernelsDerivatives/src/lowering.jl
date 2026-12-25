@@ -1,15 +1,20 @@
 # From what the author wrote to steps. Only the forms listed here are taken
 # apart. Anything else that the gradient flows through is refused by name.
 
-"What names mean inside one recipe. `body` is all that is read there, and nothing else reads the names in `only_here`."
+"""
+What names mean inside one recipe. `body` is all that is read there, and nothing else reads the
+names in `only_here`. `hidden`: values that no name in sight tells of, such as that of a name
+which a `let` binds anew. A write into a whole vector asks for them.
+"""
 struct Scope
     names::Dict{Symbol,Any}
     mod::Module
     body::Any
     only_here::Vector{Symbol}
+    hidden::Vector{Any}
 end
-Scope(names, mod, body = nothing) = Scope(names, mod, body, Symbol[])
-Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here)
+Scope(names, mod, body = nothing, only_here = Symbol[]) = Scope(names, mod, body, only_here, Any[])
+Base.copy(s::Scope) = Scope(copy(s.names), s.mod, s.body, s.only_here, copy(s.hidden))
 "What a name holds that cannot be read here, and why."
 struct Unreadable
     why::String
@@ -74,6 +79,8 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         before !== nothing && before === b.as_a_loop && value === before.value && (b.as_a_loop = nothing)
         Meta.isexpr(args[1], :(::), 2) && (value = converted!(b, value, lower!(b, s, args[1].args[2])))
         s.names[name] = with_local_type!(b, s, name, value)
+    elseif is_filled(ex)
+        lower_fill!(b, s, ex)
     elseif length(args) == 2 && (args[1] isa Symbol || is_entry(args[1])) && updates(head) !== nothing
         lower!(b, s, Expr(:(=), args[1], Expr(:call, updates(head), args...)))
     elseif head === :local
@@ -138,12 +145,13 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     inside = copy(s)
     bindings = Meta.isexpr(args[1], :block) ? args[1].args : Any[args[1]]
     check = nothing
-    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
     # What the head of the `let` binds or its body declares `local` is new.
     # Any other name of the outside is the same variable inside.
     declared = local_names!(Set{Symbol}(), args[2])
-    foreach(name -> inside.names[name] = NOT_SET, declared)
     own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
+    append!(inside.hidden, (s.names[name] for name in own if haskey(s.names, name)))
+    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
+    foreach(name -> inside.names[name] = NOT_SET, declared)
     result = lower_body!(b, inside, args[2])
     for (name, value) in inside.names
         haskey(s.names, name) && !(name in own) && (s.names[name] = value)
@@ -366,6 +374,10 @@ function lower_read!(b::Builder, s::Scope, args)
         i === :(:) && return GlobalRef(Base, :(:))
         lower!(b, inside, with_end(i, args[1], k, length(args) - 1))
     end
+    # An entry of a vector that a loop carries is one of the matrix that all of them are in.
+    column = column_of(b, array)
+    column === nothing || length(index) != 1 || !(atom_type(b, only(index)) <: Integer) || atom_type(b, only(index)) === Bool ||
+        return write!(b, getindex, column[1], only(index), column[2])
     write!(b, getindex, array, index...)
 end
 with_end(x, array, k, n) = x

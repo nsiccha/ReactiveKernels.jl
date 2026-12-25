@@ -140,6 +140,9 @@
   an array, as in `theta = view(q, 3:length(q))` or `view(A, :, 2)`. A part chosen by a
   comparison of what the gradient flows through, such as `q[q .> 0]`, is refused as the
   range of a loop.
+- The gradient of a kernel that reads a whole row or column of a matrix it moves with prints as
+  JavaScript again.
+- A loop may run over `axes(W, 1)` of a matrix that it writes into, inside another loop.
 - An array made with `similar(x)` can be written into where the gradient flows through `x`,
   and a loop may run over it or over `zero(x)`. Both were refused. In the gradient both are
   `zeros` of the size of `x`, and `similar(x, n)` is `zeros` of the size `n`.
@@ -163,6 +166,10 @@
   minus the sum of `y`, which loses digits where every `y[t]` is close to 1. A multiple such
   as `3 * w`, and `log(w)` and `log1p(-w)` made before the loop, still have a sum each, and
   lose digits as with Enzyme.
+- A loop may carry a vector from step to step, as the forward pass of a hidden Markov
+  model does: as a new vector (`alpha = …`), written over (`alpha .= work`), or as the
+  carry of a `scan`. It is refused where the loop stands in another loop and where a
+  second name holds the same vector.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also

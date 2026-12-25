@@ -70,6 +70,8 @@ function shadow_name!(b::Builder, shadows::Shadows, x::Symbol)
     name = shadows.names[x] = fresh!(b, string(x, "_bar"))
     b.types[name] = is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}
     shaped_like!(b, name, x)
+    # Its columns too are written before they are read.
+    is_columns(b, x) && (b.definitions[name] = b.definitions[x])
     name
 end
 shadow!(w::Sweep, x::Symbol) = get(w.inside.shadows.names, x) do
@@ -202,6 +204,8 @@ function hand_back!(w::Sweep, s::Store)
     is_active(b, s.value) && give!(w, s.value, write!(b, getindex, shadow, s.index...))
     # What stood there before the write has no part in the result.
     push!(b.steps, Store(shadow, zero(eltype(b.types[shadow])), s.index, false))
+    # A column of `columns` is written once, so what is handed to it is read once.
+    is_column(s) && return (push!(shadows.unread, last(b.steps)); nothing)
     s.array in shadows.written_once && w.inside.depth == 1 && length(s.index) == 1 && steps_ahead(w, only(s.index)) !== nothing &&
         push!(shadows.unread, last(b.steps))
     nothing
@@ -219,7 +223,8 @@ first_entries_rest(b::Builder, s) = s isa Statement && (any(f -> f === s.f, (zer
 # Without the steps `unread`, a shadow that nothing else writes into is the cotangent it starts from.
 function without_unread!(back, unread)
     isempty(unread) && return
-    foreach(s -> s isa Loop && filter!(a -> !(a in unread), s.body.steps), back)
+    filter!(a -> !(a in unread), back)
+    each_step(s -> s isa Loop && filter!(a -> !(a in unread), s.body.steps), back)
     changed = stored_arrays(back)
     for (k, s) in enumerate(back)
         s isa Written && s.expression isa Expr && s.expression.args[1] == GlobalRef(Base, :copy) && !(s.name in changed) || continue
@@ -549,7 +554,10 @@ function finish!(pass::LoopReverse, given)
         return
     end
     read = union!(names_read(arm.b.steps), Symbol[a for a in pass.next if a isa Symbol])
-    again, kept = brought_back!(arm, read)
+    again, kept, rooms = brought_back!(arm, read)
+    splice!(inside.forward, at:at-1, rooms)
+    at += length(rooms)
+    union!(inside.own, names_made(rooms))
     inside.forward[at] = Loop(l.position, l.passes, l.carried, l.seeds, l.finals,
         Block(arm.inside.forward, l.body.results), [l.kept; kept], l.counter)
     union!(inside.own, first.(kept))
@@ -624,7 +632,7 @@ end
 
 # What costs less to compute again than to keep.
 const AGAIN = Any[+, -, *, abs, <, <=, >, >=, ==, !=, !, &, |, iszero, isnan, zero, one, ifelse, min, max, convert,
-    length, size, eachindex, firstindex, lastindex, first, last, (:)]
+    length, size, axes, eachindex, firstindex, lastindex, first, last, (:)]
 # Of whole numbers these are as cheap.
 const AGAIN_WHOLE = Any[rem, mod, div, fld, cld, mod1, fld1]
 # How many of these it may take to have one value again.
@@ -641,10 +649,10 @@ function brought_back!(w::Sweep, read::Set{Symbol})
     written = w.inside.shadows.written
     made = Dict{Symbol,Any}(n => s for s in forward for n in results_of(s))
     known = Set{Symbol}((l.position,))
-    steps, kept = Any[], Tuple{Symbol,Symbol}[]
+    steps, kept, rooms = Any[], Tuple{Symbol,Symbol}[], Any[]
     function runs_again(s::Statement)
         s.f === getindex && return stays_readable(w, s)
-        any(f -> f === s.f, (length, size, eachindex, firstindex, lastindex)) && return true
+        any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex)) && return true
         cheap = s.f isa Type || any(f -> f === s.f, AGAIN) || s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3 ||
             any(f -> f === s.f, AGAIN_WHOLE) && all(a -> atom_type(b, a) <: Integer, s.args)
         cheap && !any(in(written), s.args)
@@ -670,11 +678,22 @@ function brought_back!(w::Sweep, read::Set{Symbol})
     function bring!(a)
         new = Any[]
         s = get(made, a, nothing)
-        if again!(new, a)
+        column = is_array(b.types[a]) ? stored_column(forward, a) : nothing
+        if column !== nothing
+            bring_args!(column, column.args[3:3])
+            push!(steps, column)
+        elseif again!(new, a)
             append!(steps, new)
             union!(known, names_made(new))
         elseif !(b.types[a] <: AbstractFloat) && s isa Statement && runs_again(s)
             # A condition or an index: rather than it, the numbers it comes from are kept.
+            bring_args!(s, s.args)
+            push!(steps, s)
+        elseif is_array(b.types[a]) && s isa Statement && makes_again(s.f) &&
+                (s.f === getindex ? stays_readable(w, s) : !any(in(written), s.args))
+            column = is_costly(b, made, a) ? keep_column!(w, rooms, l, a, length_before(w, rooms, a)) : nothing
+            column === nothing || return (append!(steps, column); push!(known, a))
+            # An array of the pass is made again from the numbers and arrays it comes from.
             bring_args!(s, s.args)
             push!(steps, s)
         else
@@ -689,8 +708,19 @@ function brought_back!(w::Sweep, read::Set{Symbol})
         a in read || continue
         s = get(made, a, nothing)
         if s isa Loop && is_array(b.types[a])
-            # A loop inside this one runs again, with what it reads.
             a in known && continue
+            # What a loop inside this one keeps of its passes is kept for all passes of this
+            # one, if the room it takes is known before.
+            wanted = Symbol[n for n in results_of(s) if n in read]
+            if w.inside.depth == 1 && all(n -> n in first.(s.kept), wanted) && (n = before!(w, rooms, s.passes)) !== nothing
+                kept_columns = Any[keep_column!(w, rooms, l, x, n) for x in wanted]
+                if !(nothing in kept_columns)
+                    foreach(new -> append!(steps, new), kept_columns)
+                    union!(known, wanted)
+                    continue
+                end
+            end
+            # Else it runs again, with what it reads.
             needs = needed_steps!(Set{Symbol}(n for n in results_of(s) if n in read), Any[s])
             bring_args!(s, sort!(collect(union(Set{Symbol}(), map(names_from_outside, needs)...))))
             foreach(again -> check_read_again(w, s, again), needs)
@@ -700,7 +730,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
         end
         bring!(a)
     end
-    steps, kept
+    steps, kept, rooms
 end
 function keep!(b::Builder, steps, kept, l::Loop, a::Symbol)
     T = b.types[a]
@@ -715,7 +745,8 @@ end
 function stays_readable(w::Sweep, s::Statement)
     x, shadows = s.args[1], w.inside.shadows
     x in shadows.passing && return false
-    !(x in shadows.written) || !(x in written_after(w.inside, s)) || keeps_entry(w, s, s)
+    # A column of `columns` is written once, before anything reads it.
+    is_columns(w.b, x) || !(x in shadows.written) || !(x in written_after(w.inside, s)) || keeps_entry(w, s, s)
 end
 """
 Whether no later pass changes the entry that `read` reads, in the step `step` of a
@@ -724,10 +755,11 @@ from then on, and with `c == w` once it has been written.
 """
 function keeps_entry(w::Sweep, step, read::Statement)
     x, inside = read.args[1], w.inside
-    inside.loop !== nothing && !(x in inside.rewritten) && length(read.args) == 2 || return false
+    inside.loop !== nothing && !(x in inside.rewritten) &&
+        (length(read.args) == 2 || length(read.args) == 3 && is_columns(w.b, x)) || return false
     writes = findall(a -> x in stored_arrays((a,)), inside.forward)
     length(writes) == 1 && inside.forward[only(writes)] isa Store || return false
-    to, from = steps_ahead(w, only(inside.forward[only(writes)].index)), steps_ahead(w, read.args[2])
+    to, from = steps_ahead(w, last(inside.forward[only(writes)].index)), steps_ahead(w, last(read.args))
     (to === nothing || from === nothing || first(to) !== first(from)) && return false
     last(from) < last(to) || last(from) == last(to) && findfirst(a -> a === step, inside.forward) > only(writes)
 end

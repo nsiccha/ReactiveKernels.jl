@@ -18,6 +18,8 @@ Sweep(b::Builder, inside = nothing) =
 
 give!(w::Sweep, x, ::Nothing) = nothing
 function give!(w::Sweep, x, c)
+    column = is_active(w.b, x) ? column_of(w.b, x) : nothing
+    column === nothing || return give_entry!(w, column[1], c, Any[ALL_ROWS, column[2]])
     is_active(w.b, x) && w.inside !== nothing && x in w.inside.shadows.written && return give_written!(w, x, c)
     is_active(w.b, x) && push!(get!(Vector{Any}, w.whole, x), c)
     nothing
@@ -25,6 +27,9 @@ end
 function give_entry!(w::Sweep, x, c, index::Vector{Any})
     is_active(w.b, x) || return
     w.inside !== nothing && is_update(c) && return update_now!(w, x, c, index)
+    # Entries of a vector that a loop carries are entries of the matrix that all of them are in.
+    column = length(index) == 1 ? column_of(w.b, x) : nothing
+    column === nothing || return give_entry!(w, column[1], c, Any[only(index), column[2]])
     if is_shadowed(w, x)
         one = all(i -> atom_type(w.b, i) <: Integer, index)
         push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))
@@ -452,7 +457,7 @@ end
 
 function hand_back!(w::Sweep, s::Statement, c)
     # What such an array holds at first does not move.
-    any(f -> f === s.f, (zeros, ones, similar)) && return
+    any(f -> f === s.f, (zeros, ones, similar, columns)) && return
     s.f === fill && return give!(w, s.args[1], summed!(w.b, eltype(w.b.types[s.name]), filled!(w.b, s.name, c)))
     types = Type[atom_type(w.b, a) for a in s.args]
     # `Matrix(s * I, n, n)` makes an array of numbers alone.
