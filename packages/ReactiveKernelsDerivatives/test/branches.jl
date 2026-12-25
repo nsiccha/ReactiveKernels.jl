@@ -79,16 +79,17 @@ end
 end
 
 # One call of a gradient in the form that runs on a GPU, and what a second one allocates.
-@noinline bytes(m, results, inputs) = @allocated launch!(m, [-1], results, inputs)
+@noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 function on_device(g, q::V, k::Int) where {T,V<:Vector{T}}
     once = Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :k => Int], outputs = (:lp, :slope),
         body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :k))])
     p = update_in_place(once)
     m = prepare_device(p, 1; storage = storage_needed(p, q, k))
     results, inputs = (zeros(T, 1), zeros(T, length(q), 1)), (reshape(q, :, 1), [k])
-    @test all(iszero, launch!(m, [-1], results, inputs))
-    bytes(m, results, inputs)
-    @test bytes(m, results, inputs) == 0
+    numbers = [-1]
+    @test all(iszero, launch!(m, numbers, results, inputs))
+    bytes(m, numbers, results, inputs)
+    @test bytes(m, numbers, results, inputs) == 0
     results[1][1], results[2][:, 1]
 end
 @testset "branches: other targets, $name" for name in (:two_names, :only_when, :arrays_in_arms, :log_or_zero, :entry_at_an_index)
