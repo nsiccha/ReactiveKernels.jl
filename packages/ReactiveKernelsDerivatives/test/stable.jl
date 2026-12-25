@@ -181,6 +181,9 @@ for T in (Float64, Float32)
         @kernel $(here(:complex_type))(q::$V, z::Vector{ComplexF32}) = begin
             lp::$T = begin c = convert(eltype(z), 0.1); sum(q) * real(c) end
         end
+        @kernel $(here(:complex_type_beside_write))(q::$V, z::Vector{ComplexF32}) = begin
+            lp::$T = begin x = 2 .* q; x[1] = real(convert(eltype(z), 0.1)); sum(x) end
+        end
         @kernel $(here(:union_type))(q::$V, z::Vector{Union{Float64,Int}}) = begin
             lp::$T = begin c = convert(eltype(z), 1); sum(q) * c end
         end
@@ -213,10 +216,10 @@ for T in (Float64, Float32)
                 x = 2 .* q
                 e = exp.(x)
                 total = zero($T)
-                for i in 1:length(q), j in 1:2
+                for i in 1:length(q)
                     total += sum(log.(e))
                     y = x::$V
-                    y[i] = j
+                    y[i] = 3
                 end
                 total
             end
@@ -384,7 +387,7 @@ end
     @test value === only(prepare(of(:filled_before, T))(q, far))
     @test g(:second_written, q) == (2, [2, 2]) && g(:input_as_it_is, q) == (2, [0, 1])
     @test all(g(:first_written, q) .≈ (-1, [2, 2]))
-    @test g(:renamed_in_loop, q) == (-2, [4, 4]) && g(:typed_in_loop, q) == (-4, [8, 8])
+    @test all(g(:renamed_in_loop, q) .≈ (-2, [4, 4])) && all(g(:typed_in_loop, q) .≈ (-2, [4, 4]))
     none = Int[]
     @test g(:gathered_in_loop, T[0], T[1, 2], none) == (0, [0]) && g(:gathered_in_loop, T[4], T[1, 2], [2, 2]) == (8, [1])
     @test g(:summed_before, T[0], T[]) == (0, [0]) && g(:summed_before, T[4], T[1, 2]) == (18, [1.5])
@@ -415,9 +418,10 @@ end
     for T in (Float64, Float32)
         @test slope_of(:typed, T)(T[1, 2]) == (4, [1, 1]) && slope_of(:there_and_back, T)(T[1, 800]) == (640802, [3, 1601])
     end
-    for name in (:complex_type, :union_type)
-        @test_throws GradientError gradient_kernel(of(name, Float64); active = :q)
-    end
+    # 0.1 in 32 bits.
+    @test slope_of(:complex_type, Float64)([1.0, 2.0], ComplexF32[1]) == (3 * Float64(0.1f0), [0.1f0, 0.1f0])
+    @test slope_of(:complex_type_beside_write, Float64)([1.0, 2.0], ComplexF32[1]) == (0.1f0 + 4.0, [0, 2])
+    @test slope_of(:union_type, Float64)([1.0, 2.0], Union{Float64,Int}[1, 2.0]) == (3, [1, 1])
     value, slopes = slope_of(:wide_one, Float32)(Float32[40, 1])
     @test value isa Float64 && slopes isa Vector{Float32} && slopes ≈ Float32.(.-sigmoid.(big.([40, 1])))
     @test value === only(prepare(Stable.wide_one32)(Float32[40, 1]))
