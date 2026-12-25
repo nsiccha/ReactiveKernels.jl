@@ -140,7 +140,9 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
             author_reads_bits(callee, seen, here) && return true
             continue
         end
-        values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), types) || return true
+        # Julia's code calls what it is given, and what it is itself made of, as a `ComposedFunction` is.
+        values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), of_the_author(head) ? types : Any[head; types]) ||
+            return true
         # What the compiler has built in has no code to read.
         values[1] isa Core.Builtin && is_harmless(values[1]) && continue
         if method === nothing
@@ -165,11 +167,25 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
     false
 end
 """
-Whether a function of the author's of type `T` asks for bits, where it is handed to
-one of Julia's functions or stored: it is called later, with types not known here.
+Whether a function of the author's asks for bits that a value of type `T` is or holds,
+where the value is handed to one of Julia's functions or stored: the function is called
+later, with types not known here.
 """
-handed_on_reads_bits(T, seen) = of_the_author(T) && any(m -> author_reads_bits(m.spec_types, seen, false),
-    Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter()))
+handed_on_reads_bits(T, seen) = any(held_in(T)) do F
+    any(m -> author_reads_bits(m.spec_types, seen, false), Base._methods_by_ftype(Tuple{F,Vararg{Any}}, -1, Base.get_world_counter()))
+end
+"""
+The types in `T`, itself among them, whose values can be functions that are not Julia's own.
+A tuple, an array, a `ComposedFunction` or a closure names in its type what it holds.
+"""
+function held_in(T, found = Any[])
+    T isa Union && return (held_in(T.a, found); held_in(T.b, found))
+    T isa Type && !(T in found) || return found
+    of_the_author(T) && push!(found, T)
+    named = Base.unwrap_unionall(T)
+    named isa DataType && !(named <: Type) && foreach(P -> P isa Type && held_in(P, found), named.parameters)
+    found
+end
 "Whether `f(check, args...)` is the core's way to call `check(args...)`. It is read as that call."
 is_input_check(f) = false
 of_julia(m::Module) = Base.moduleroot(m) in (Base, Core)

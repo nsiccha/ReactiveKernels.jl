@@ -201,7 +201,17 @@ struct Wrapped
 end
 Base.Float64(w::Wrapped) = Float64(reinterpret(Int32, w.x))
 through_julia(x) = round(Int, sum(Float64, map(Wrapped, x)))
-const HANDED_ON = (x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
+struct Box{F}
+    held::F
+end
+# Shapes in which a helper can find `f` that was put there outside of it.
+captured(f) = map(call -> call(f), (f -> (fs = (f, twice); x -> round(Int, sum(g -> g(x[1]), fs))),
+    f -> (fs = (f, twice); x -> round(Int, sum(map(g -> g(x[1]), fs)))),
+    f -> (fs = (f, twice); x -> (t = Ref(0.0); foreach(g -> (t[] += g(x[1])), fs); round(Int, t[]))),
+    f -> (fs = (; f, twice); x -> round(Int, sum(g -> g(x[1]), fs))), f -> (fs = [f]; x -> round(Int, sum(g -> g(x[1]), fs))),
+    f -> (c = Base.Fix1(map, f); x -> round(Int, sum(c(x)))), f -> (c = f ∘ twice; x -> round(Int, c(x[1]))),
+    f -> (c = f ∘ twice; x -> round(Int, sum(map(c, x)))), f -> (b = Box((f, twice)); x -> round(Int, sum(g -> g(x[1]), b.held)))))
+const HANDED_ON = (captured(as_float)..., x -> round(Int, (x[1] > 0 ? as_float : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? as_float : twice, x))),
     x -> round(Int, each_of(as_float, x)), x -> round(Int, each_of(v -> as_float(v), x)),
     x -> round(Int, sum(Applied(as_float), x)), x -> round(Int, sum(Applied(v -> typed(v)), x)),
     x -> (h = Held(as_float); round(Int, sum(v -> h.f(v), x))), x -> round(Int, sum(h -> h.f(x[1]), [Held(as_float)])),
@@ -226,7 +236,7 @@ end
 (s::Scaled)(v) = floor(Int, v / s.by)
 rounded_type(x::Float64) = round(Int, x)
 rounded_type(x::Float32) = round(Int, 2x)
-const HARMLESS = (x -> round(Int, (x[1] > 0 ? rounded_type : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? abs2 : twice, x))),
+const HARMLESS = (captured(abs2)..., captured(rounded_type)..., x -> round(Int, (x[1] > 0 ? rounded_type : twice)(x[1])), x -> round(Int, sum(map(x[1] > 0 ? abs2 : twice, x))),
     x -> asserted(x[1]), x -> x[1] > 0 ? round(Int, x[1]) : bad(x[1]),
     x -> (_input_check(generated_size, x); length(x)), Applied(generated_size), x -> each_of(rounded_type, x),
     x -> sum(Applied(rounded_type), x), x -> _input_check(positive, x[1], x[2]), x -> forward(rounded_type, x[1]), x -> (t = x[1]; count(v -> v > t, x)),
