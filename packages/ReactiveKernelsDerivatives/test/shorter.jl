@@ -3,12 +3,13 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
 using DifferentiationInterface: AutoEnzyme
-import Enzyme
+import Enzyme, MutatingFunctions
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
 module Shorter
 using ReactiveKernels
 using ReactiveKernels: _rk_logrising as logrising
+using LogExpFunctions: logaddexp
 const V = Vector{Float64}
 @kernel scaled(q::V, y::V) = begin
     z = (y .- q[1]) ./ exp(q[2])
@@ -126,6 +127,49 @@ end
     s = flag ? sum(q[group]) : sum(ifelse.(q .> 0, 2 .* q, 1.0))
     lp = w * s
 end
+# The cells of a plate are written as elementwise steps, each beside the same dotted.
+@kernel softplus_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        eta = q[1] + q[2] * yi
+        yi * eta - log1p(exp(eta))
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel softplus_dotted(q::V, y::V) = begin
+    eta = q[1] .+ q[2] .* y
+    lp::Float64 = sum(y .* eta .- log1p.(exp.(eta)))
+end
+@kernel mixture_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        logaddexp(-(yi - q[1])^2 / 2, -(yi - q[2])^2 / 2)
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel mixture_dotted(q::V, y::V) = begin
+    lp::Float64 = sum(logaddexp.(.-(y .- q[1]) .^ 2 ./ 2, .-(y .- q[2]) .^ 2 ./ 2))
+end
+@kernel count_cells(q::V, k::Vector{Int}) = begin
+    cells = plate(k) do ki
+        ki * q[1] - called(ki + 1.0)
+    end
+    lp::Float64 = sum(cells) + q[2]
+end
+@kernel count_dotted(q::V, k::Vector{Int}) = begin
+    lp::Float64 = sum(k .* q[1] .- called.(k .+ 1.0)) + q[2]
+end
+# `log(q[1])` runs once for all cells, in a branch, as it may throw.
+@kernel weighted_cells(q::V, y::V, w::Float64) = begin
+    cells = plate(y) do yi
+        yi * log(q[1])
+    end
+    lp::Float64 = w * sum(cells)
+end
+@kernel same_cells(q::V, y::V) = begin
+    cells = plate(y) do yi
+        q[1]^2
+    end
+    lp::Float64 = sum(cells .* cells .+ y .* cells)
+end
 @kernel one_arm_throws(q::V, flag::Bool) = begin
     lp = 2 * (flag ? q[2]^2 : throw(ArgumentError("not this one")))
 end
@@ -219,22 +263,32 @@ end
     @test agrees(Shorter.sum_beside_mean, [0.3], [1.0, 2.0], [1.0, 2.0])
 end
 
+@noinline bytes(f::F, args::A) where {F,A} = (f(args...); @allocated f(args...))
+
+# Whether `g`, a gradient by `q`, gives the same in JavaScript and in the form that runs
+# on a GPU as here.
+function agree_elsewhere(g, q, data...)
+    value, slopes = prepare(g)(q, data...)
+    names = Tuple(g.have_names)
+    p = update_in_place(Procedure(:once; inputs = Pair{Symbol,DataType}[n => typeof(x) for (n, x) in zip(names, (q, data...))],
+        outputs = (:lp, :slope), body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), names)]))
+    lp, slope = zeros(1), zeros(length(q), 1)
+    m = prepare_device(p, 1; storage = storage_needed(p, q, data...))
+    column(x) = x isa AbstractArray ? reshape(x, :, 1) : [x]
+    all(iszero, launch!(m, [-1], (lp, slope), map(column, (q, data...)))) || return false
+    isequal(only(lp), value) && isequal(vec(slope), slopes) || return false
+    ReactiveKernelsJS.default_node() === nothing && return true
+    there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, data...)])).value
+    isapprox(first(there), value; nans = true) && isapprox(last(there), slopes; nans = true)
+end
+
 @testset "no entries, in JavaScript and in the form that runs on a GPU" begin
     g = gradient_kernel(Shorter.sum_of_quotients; active = :q)
     @test occursin("unless_empty", source_of(g))
-    V = Vector{Float64}
-    p = update_in_place(Procedure(:once; inputs = Pair{Symbol,DataType}[:q => V, :y => V], outputs = (:lp, :slope),
-        body = [Call((:lp, :slope), KernelCallee(g; want = (:lp, :q_bar)), (:q, :y))]))
     for (q, y) in (([0.3, 800.0], Float64[]), ([0.3, 0.5], [1.0, 2.0]))
         value, slopes = prepare(g)(q, y)
         @test isempty(y) ? slopes == [0.0, 0.0] : slopes ≈ [-2, 2 * 0.3 - 3] ./ exp(0.5)
-        lp, slope = zeros(1), zeros(2, 1)
-        m = prepare_device(p, 1; storage = storage_needed(p, q, y))
-        @test all(iszero, launch!(m, [-1], (lp, slope), (reshape(q, :, 1), reshape(y, :, 1))))
-        @test only(lp) ≈ value && vec(slope) ≈ slopes
-        ReactiveKernelsJS.default_node() === nothing && continue
-        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value
-        @test first(there) ≈ value && last(there) ≈ slopes
+        @test agree_elsewhere(g, q, y)
     end
 end
 
@@ -358,10 +412,33 @@ end
     for (w, flag) in ((1.5, true), (1.5, false), (Inf, true), (Inf, false))
         @test slopes(Shorter.weighted_arm, q, y, w, flag) ≈ last(enzyme(q, y, w, flag))
     end
-    if ReactiveKernelsJS.default_node() !== nothing
-        source = ReactiveKernels.js_source(gradient_kernel(Shorter.weighted_rows; active = :q); name = :f)
-        for flag in (true, false)
-            @test last(only(ReactiveKernels.js_run(source, :f, [(q, y, 1.5, flag)])).value) ≈ slopes(Shorter.weighted_rows, q, y, 1.5, flag)
-        end
+    g = gradient_kernel(Shorter.weighted_rows; active = :q)
+    @test occursin("scaled_slope", source_of(g))
+    for flag in (true, false)
+        @test agree_elsewhere(g, q, y, 1.5, flag)
+        @test agree_elsewhere(g, q, Float64[], Inf, flag)
     end
+end
+
+@testset "the cells of a plate are as short as dotted steps" begin
+    gradient(kernel) = gradient_kernel(kernel; active = :q)
+    q, y = [0.3, -0.7], [1.0, 0.5, -2.0]
+    for (cells, dotted, data) in ((Shorter.softplus_cells, Shorter.softplus_dotted, y),
+        (Shorter.mixture_cells, Shorter.mixture_dotted, y), (Shorter.count_cells, Shorter.count_dotted, [3, 0, 7]))
+        @test prepare(gradient(cells))(q, data) == prepare(gradient(dotted))(q, data)
+        @test agrees(cells, q, data)
+        @test bytes(prepare_nonallocating(gradient(cells), q, data), (q, data)) == 0
+    end
+    @test occursin("log1pexp.(", source_of(gradient(Shorter.softplus_cells)))
+    @test all(isfinite, last(prepare(gradient(Shorter.softplus_cells))([800.0, 1.0], y)))
+    @test occursin("log1pexp.(", source_of(gradient(Shorter.mixture_cells)))
+    @test occursin(r"called\.\(v\w*\)"m, source_of(gradient(Shorter.count_cells)))
+    # Without cells `log` of -1 does not run, and an infinite weight has nothing to weigh.
+    for w in (1.5, Inf), first in (0.3, 0.0, -1.0)
+        @test last(prepare(gradient(Shorter.weighted_cells))([first, 1.0], Float64[], w)) == [0.0, 0.0]
+    end
+    @test agrees(Shorter.weighted_cells, [0.3, 1.0], y, 1.5)
+    @test last(prepare(gradient(Shorter.weighted_cells))([0.3, 1.0], [1.0], Inf)) == [Inf, 0.0]
+    # What is the same in every cell needs no array of its own.
+    @test agrees(Shorter.same_cells, q, y) && !occursin(r"= \S*in_each\.\(\w+, \w+\)$"m, source_of(gradient(Shorter.same_cells)))
 end

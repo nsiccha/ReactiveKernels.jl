@@ -42,5 +42,6 @@ include("branches.jl")
 include("entries.jl")
 include("rules.jl")
 include("gradient.jl")
+include("plates.jl")
 
 end

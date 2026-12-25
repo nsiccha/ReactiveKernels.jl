@@ -180,12 +180,6 @@ end
 @kernel sums_a_generator(q::Vector{Float64}) = begin
     lp = -sum(v^2 for v in q)
 end
-@kernel over_a_plate(q::Vector{Float64}, m::Float64) = begin
-    cells::Vector{Float64} = plate(q) do v
-        -(v - m)^2 / 2
-    end
-    lp = sum(cells)
-end
 @kernel through_a_tuple(q::Vector{Float64}) = begin
     ends = extrema(q)
     lp = ends[2] - ends[1]
@@ -194,7 +188,7 @@ end
     lp = -sum(abs2, y .- q[1:1])
 end
 @testset "4. what has no reverse is refused by name" begin
-    for (kernel, named) in ((calls_a_loop, "total_by_loop"), (sums_a_generator, "generator"), (over_a_plate, "cells"),
+    for (kernel, named) in ((calls_a_loop, "total_by_loop"), (sums_a_generator, "generator"),
             (through_a_tuple, "extrema"))
         message = try
             gradient_kernel(kernel; active = :q)
