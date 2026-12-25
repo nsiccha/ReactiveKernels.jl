@@ -64,6 +64,8 @@ end
 function undone(b::Builder, T::Type, c, p)
     for (quotient, y) in ((c, p), (p, c))
         s = made_by(b, quotient)
+        # What is left is a sum, and that of no entries is 0 by itself.
+        s !== nothing && s.f === unless_empty && (s = made_by(b, s.args[1]))
         s !== nothing && s.f === (/) && y isa Symbol && s.args[2] === y && return floating!(b, T, s.args[1])
     end
     nothing
@@ -318,10 +320,29 @@ hand_entries!(w::Sweep, s::Statement, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s::Statement, x, c)
     b = w.b
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
-        c = is_array(atom_type(b, c)) ? summed!(b, eltype(b.types[x]), c) :
-            times!(b, eltype(b.types[x]), c, write!(b, length, size_name(b, s.name)))
+        T, array = eltype(b.types[x]), size_name(b, s.name)
+        c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, write!(b, length, array))
+        if !zero_without_entries(b, c)
+            minus, c = unsigned(b, c)
+            c = write!(b, unless_empty, c, write!(b, length, array))
+            minus && (c = negative!(b, T, c))
+        end
     end
     give!(w, x, c)
+end
+# Whether `c`, a sum over entries or their number times factors, is 0 when there are
+# none. A factor that can be infinite makes it `NaN`, and so does a division by 0.
+zero_without_entries(b::Builder, c::Number) = iszero(c)
+function zero_without_entries(b::Builder, c)
+    s = made_by(b, c)
+    s === nothing && return c isa Symbol && get(b.definitions, c, nothing) isa Statement &&
+        b.definitions[c].f in (sum, dot, length)
+    s.f in (sum, dot, length) && return true
+    s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args))
+    s.f in (*, /) && length(s.args) == 2 || return false
+    known(x) = x isa Number && isfinite(x) && !iszero(x)
+    x, y = s.args
+    known(y) && zero_without_entries(b, x) || s.f === (*) && known(x) && zero_without_entries(b, y)
 end
 
 # --- calls that take whole arrays ----------------------------------------------------------

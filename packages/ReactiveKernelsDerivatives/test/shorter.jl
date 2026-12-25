@@ -15,6 +15,12 @@ end
 @kernel sum_of_quotients(q::V, y::V) = begin
     lp = sum((y .- q[1]) ./ exp(q[2]))
 end
+@kernel weighted(q::V, y::V, w::Float64) = begin
+    lp = sum((y .- q[1]) .* w)
+end
+@kernel weighted_twice(q::V, y::V, x::V, w::Float64) = begin
+    lp = sum((y .- q[1] .* x) .* w)
+end
 @kernel same_entry(q::V) = begin
     lp = q[1] * 2 + q[end]^2 + sum(q[1:1]) * 3
 end
@@ -78,6 +84,16 @@ end
         value, slopes = g([0.0, log(10.0) * power], y)
         @test !(sum(x) / s * s ≈ sum(x))
         @test value ≈ sum(x) && slopes ≈ [-2 / s, -sum(x)]
+    end
+end
+
+@testset "no entries give 0, whatever they would be multiplied by" begin
+    none = Float64[]
+    @test last(prepare(gradient_kernel(Shorter.weighted; active = :q))([0.3], none, Inf)) == [0.0]
+    @test last(prepare(gradient_kernel(Shorter.weighted; active = :q))([0.3], [1.0, 2.0], Inf)) == [-Inf]
+    @test last(prepare(gradient_kernel(Shorter.weighted_twice; active = :q))([0.3], none, none, Inf)) == [0.0]
+    for scale in (-800.0, 800.0, Inf, 0.0), kernel in (Shorter.scaled, Shorter.sum_of_quotients)
+        @test last(prepare(gradient_kernel(kernel; active = :q))([0.3, scale], none)) == [0.0, 0.0]
     end
 end
 

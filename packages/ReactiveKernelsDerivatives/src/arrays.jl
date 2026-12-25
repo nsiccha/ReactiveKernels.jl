@@ -38,6 +38,10 @@ function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Int
     out
 end
 
+# `total`, a sum over `count` entries times something, where 0 entries give 0 whatever
+# that something is.
+@inline unless_empty(total, count) = ifelse(count == 0, zero(total), total)
+
 # `value`, once the two arrays of an elementwise expression are known to have
 # one size. Julia also accepts an axis of length 1 there and repeats it. The
 # reverse does not, so this stops instead of giving a wrong gradient.
