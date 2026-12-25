@@ -1,6 +1,6 @@
 module KernelObjectValuesTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: lognormal, gamma, weibull, normal
 import Distributions, Enzyme

@@ -4,7 +4,7 @@ In generated C++, a view sees a later write to its parent, as in Julia, in both
 runtimes (0.2.152 and later):
 
 ```@example views
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel reread(x::Vector{Float64}) = begin
     y = begin

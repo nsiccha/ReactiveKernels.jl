@@ -4,7 +4,7 @@ module LocalFunctionDefaultTests
 # around the definition. JAX, on the device and in `prepare_data`, and C++ give Julia's
 # values. What they do not translate is refused, with the function's signature.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 include("jax_python.jl")
 
 const PROGRAMS, REFUSED = Symbol[], Symbol[]

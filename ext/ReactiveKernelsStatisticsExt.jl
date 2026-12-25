@@ -16,7 +16,7 @@
 #
 # `median(x)` and `quantile(x, p; alpha, beta)` of a vector or a matrix of
 # numbers are recorded sources over `sort` (src/order_statistics.jl), in JAX as
-# for `cpp_source` (`_cpp_median`, `_cpp_quantile`, src/cpp_base_operations.jl).
+# for `cpp_source` (`_cpp_median`, `_cpp_quantile`, packages/ReactiveKernelsCpp/src/cpp_base_operations.jl).
 module ReactiveKernelsStatisticsExt
 
 using Statistics: Statistics
@@ -25,11 +25,6 @@ using ReactiveKernels: ReactiveKernels, ProceduresDevice, _JaxContext, _PyVal, _
 import ReactiveKernels: _jax_function_call, _jax_call, _plate_counted_fold
 
 _plate_counted_fold(::typeof(Statistics.mean)) = true
-
-ReactiveKernels._cpp_external_call(ctx, ::typeof(Statistics.median), args) =
-    length(args) == 1 ? ReactiveKernels._cpp_median(ctx, only(args)) : nothing
-ReactiveKernels._cpp_external_call(ctx, ::typeof(Statistics.quantile), args) =
-    length(args) == 2 ? ReactiveKernels._cpp_quantile(ctx, args...) : nothing
 
 # `median` and `quantile` of values computed in a JAX function: the recorded
 # sources of the core (src/order_statistics.jl), as for `cpp_source`.

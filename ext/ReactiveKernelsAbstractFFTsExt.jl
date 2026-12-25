@@ -1,4 +1,4 @@
-# AbstractFFTs' one-dimensional transforms in `cpp_source` (`src/cpp_fft.jl`,
+# AbstractFFTs' one-dimensional transforms in `cpp_source` (`packages/ReactiveKernelsCpp/src/cpp_fft.jl`,
 # through the vendored pocketfft header) and `jax_source` (`src/jax_fft.jl`,
 # through `jnp.fft`), and their generated native and C++ derivatives.
 #
@@ -7,7 +7,7 @@
 # is authored once below as a `derivative_rule` graph (CONTRIBUTING.md,
 # "Derivative authority"), and `cpp_source` translates a transform as a call
 # of its rule, whose C++ adapter static Enzyme calls instead of
-# differentiating pocketfft's own code (`src/cpp_rules.jl`). The graphs call
+# differentiating pocketfft's own code (`packages/ReactiveKernelsCpp/src/cpp_rules.jl`). The graphs call
 # the transforms as `_plain_<kind>`, AbstractFFTs' own natively and
 # `_cpp_fft` in C++, so the rule's cuts compute the transforms themselves.
 #
@@ -150,18 +150,6 @@ for kind in ReactiveKernels.Emission.FOURIER_KINDS,
         f in (:(AbstractFFTs.$kind), :(ReactiveKernels.$(Symbol(:_native_, kind))))
     @eval ReactiveKernels._jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal}) =
         ReactiveKernels._jax_fft(ctx, $(QuoteNode(kind)), args)
-end
-
-# `cpp_source` translates each transform, as authored and as native lowering
-# names it, as a call of its rule, and the plain calls inside the rules' graphs
-# through pocketfft (`src/cpp_fft.jl`).
-for kind in ReactiveKernels.Emission.FOURIER_KINDS
-    for f in (:(AbstractFFTs.$kind), :(ReactiveKernels.$(Symbol(:_native_, kind))))
-        @eval ReactiveKernels._cpp_external_call(ctx, ::typeof($f), args) =
-            ReactiveKernels._cpp_fourier_call(ctx, $(QuoteNode(kind)), args)
-    end
-    @eval ReactiveKernels._cpp_external_call(ctx, ::typeof(ReactiveKernels.$(Symbol(:_plain_, kind))), args) =
-        ReactiveKernels._cpp_fft(ctx, $(QuoteNode(kind)), args)
 end
 
 end

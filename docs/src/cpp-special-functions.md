@@ -38,7 +38,7 @@ write `exp(x) * besselix(nu, x)`.
 `Float64`, `Float32` or integer operand has no C++ standard library
 counterpart either. It emits the function SpecialFunctions itself calls:
 `Faddeeva_erfcx_re` of the Faddeeva Package (through openspecfun), whose
-source ReactiveKernels vendors under `src/faddeeva/`. The emitted section
+source ReactiveKernels vendors under `packages/ReactiveKernelsCpp/src/faddeeva/`. The emitted section
 keeps the package's MIT license notice and lists its three changes: both
 functions are `inline`, a NaN operand returns before an `int` conversion,
 and the constant 1 that the package returns for `|x| < 4 eps` becomes

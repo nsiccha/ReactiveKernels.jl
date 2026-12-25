@@ -5,7 +5,7 @@ module RandomDrawTests
 # Threefry2x32-20 gives the same bits natively, in emitted C++ (both
 # runtimes), in `jax_source`, and in `js_source`.
 
-using ReactiveKernels, Test, Libdl, SpecialFunctions, Statistics
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, SpecialFunctions, Statistics
 import ReactiveKernelsJS
 using ReactiveKernels: cpp_source, cpp_header, JAXEmissionError, JSEmissionError, js_source, js_run
 include(joinpath(@__DIR__, "jax_python.jl"))

@@ -2,7 +2,7 @@
 # of a mapped call takes it. `only_saves_work(condition)`: one whose first arm
 # JAX always runs. Every other target runs an ordinary branch for both.
 module JAXSeldomTests
-using ReactiveKernels, ReactiveKernels.Procedures, LinearAlgebra, Test
+using ReactiveKernels, ReactiveKernelsCpp, ReactiveKernels.Procedures, LinearAlgebra, Test
 import ReactiveKernelsJS
 include("jax_python.jl")
 

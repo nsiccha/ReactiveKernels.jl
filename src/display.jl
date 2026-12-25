@@ -47,13 +47,24 @@ end
 # splatted operand, a keyword, and an operator that has no dotted spelling
 # keep the call form. So does `..`: a dot in front of it spells `...`.
 function _display_dotted_operator(op, operands)
+    dotted = _dotted_operator(op, operands)
+    dotted === nothing && return nothing
+    length(operands) == 2 || op === :+ || op === :* || return nothing
+    foldl((left, right) -> Expr(:call, dotted, left, right), operands)
+end
+
+# The dotted operator that a dotted call of an operator can be written with:
+# `.+` for `(+).(a, b)`. `nothing` where the call has no such spelling.
+function _dotted_operator(op, operands)
     op isa Symbol && Base.isbinaryoperator(op) && length(operands) >= 2 || return nothing
-    op === :.. && return nothing
+    # `..` with a dot is `...`. `a .= b`, `a .+= b`, `a .&& b` and `a .|| b` are syntax of
+    # their own and no calls, so they are no second spelling of a dotted call.
+    op in (:.., :., :&&, :||) && return nothing
+    Base.operator_precedence(op) == Base.operator_precedence(:(=)) && op !== :~ && return nothing
     dotted = Symbol(:., op)
     Base.isoperator(dotted) || return nothing
-    length(operands) == 2 || op === :+ || op === :* || return nothing
     _any_of(a -> a isa Expr && a.head in (:parameters, :kw, :...), operands) && return nothing
-    foldl((left, right) -> Expr(:call, dotted, left, right), operands)
+    dotted
 end
 
 # Operations spliced into a source as objects (`$(QuoteNode(op))`, as composed

@@ -42,7 +42,7 @@ key, use each counter for one draw. A Bool and a uniform at the same counter
 read the same bits, so they are not independent of each other.
 
 ```@example random
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel transition_draws(seed::Int64, transition::Int64, dimension::Int64) = begin
     key = random_fold(seed, transition)

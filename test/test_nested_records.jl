@@ -3,7 +3,7 @@ module NestedRecordTests
 # A kernel with several results, called by another kernel: a named tuple with
 # one field per result, natively, in JAX, JavaScript and C++.
 
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 import ReactiveKernelsJS
 using Libdl
 using Test

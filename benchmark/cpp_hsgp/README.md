@@ -5,7 +5,7 @@ and unconstrained gradients with native `AutoEnzyme(mode=Enzyme.Reverse)`.
 It uses the ordinary static Enzyme pass, without runtime activity or a
 derivative override. This is a consumer check outside the RK unit-test
 environment; the compiler's small nested-array regressions live in
-`test/test_cpp_nested_arrays.jl`.
+`packages/ReactiveKernelsCpp/test/test_cpp_nested_arrays.jl`.
 
 The eight nonperiodic cases combine `:exp_quad`, `:matern12`, `:matern32`
 and `:matern52` with fitted `c=` and fixed `domain=`. Each compiled library

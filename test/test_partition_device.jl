@@ -2,7 +2,7 @@
 # label, in one loop that allocates nothing. The table of rows is made once,
 # with the data.
 module PartitionDeviceTests
-using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice, Test
+using ReactiveKernels, ReactiveKernelsCpp, ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice, Test
 import Enzyme
 include("plate_partition_cases.jl")
 
