@@ -75,23 +75,21 @@ interpret(descent, [1.0, -2.0], 0.5, 3; externals = (; slope = downhill))
 
 A value that only open calls read may have another type on another target. State the type it has in native Julia, such as `UInt64` for the key of a random number generator. A printed JAX function hands on what it is given, so its caller passes a JAX key.
 
-## A loop whose passes make the result
+## A loop that makes its result
 
-A loop whose count is zero does nothing, so a name that only its passes assign cannot be read after it. `peeled_repeat` says what happens instead. For a positive count `body` runs in every pass, and `finish` runs once after them and may read what `body` assigns. For a count of zero only `empty` runs.
-
-This descent gets the slope at its start, as a sampler does whose state holds the last gradient. It calls `slope` at one place, and `value` is the one of the last pass:
+What only the passes of a loop assign cannot be read after it, as the count may be zero. `peeled_repeat` has steps for that case:
 
 ```@example methods
 rounds = Procedure(:rounds; inputs = [:x => V, :g => V, :rate => Float64, :steps => Int], outputs = (:x, :value),
     body = peeled_repeat(:steps; captured = :count, positive = :any,
-        body = [
+        body = [                               # every pass
             Call(:x, move, (:x, :g, :rate)),
             Call((:value, :g), slope, :x)],
-        empty = [Literal(:value, NaN)]))
+        empty = [Literal(:value, NaN)]))       # a count of zero
 interpret(rounds, [1.0, -2.0], [-1.0, 2.0], 0.5, 3; externals = (; slope = downhill))
 ```
 
-With `first`, the first pass has steps of its own. `Repeat(…; at_least_once = true)` is the loop alone, and a count of zero is then an `ArgumentError`.
+Its `finish` holds steps for after the last pass. `Repeat(…; at_least_once = true)` is the loop alone and fails for a count of zero.
 
 ## Loops that can run together
 
