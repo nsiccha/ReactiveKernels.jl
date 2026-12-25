@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.332
+
+- **Fixed:** `prepare_data` of a `jax_source` module takes an input declared as a
+  vector of named tuples, `rows::Vector{@NamedTuple{a::Int, b::Float64}}`, as a list
+  of rows: dicts by field name, or tuples in field order. It raised `KeyError` or
+  `TypeError` for both. Columns given in place of the rows raise a `TypeError` that
+  says so.
+- **Fixed:** data-only code that `prepare_data` runs reads such a vector by row, also
+  one that a plate or a scan with named outputs computed there. `rows[i].a`,
+  `first(rows)` and a loop over a named scan's outputs could read a field in place of
+  a row: a wrong number without a message, or an `IndexError`. Export a module again
+  to get the fix.
+
 ## 0.2.331
 
 - **Fixed, wrong results** of `jax_source`: a `Bool` matrix times a matrix with infinite or
