@@ -42,7 +42,11 @@ end
 inside_arm(w, s::Choice, steps) = w.inside === nothing ? nothing :
     Inside(w.inside.shadows, names_made(steps), steps, w.inside.depth + 1, nothing, written_after(w.inside, s),
         made_before(w.inside, s))
-"The names that have their value once `step` begins to run on the way forward."
+"""
+The names that have their value once `step` begins to run on the way forward. The way
+back goes from the last step to the first, and what it moves forward stands from the step
+it is at on, so nothing is put in front of a step before its turn.
+"""
 made_before(inside::Inside, step) =
     union(inside.before, names_made(inside.forward[1:findfirst(s -> s === step, inside.forward)-1]))
 "The arrays that are written into once `step` has run, also by a later pass of a loop around it."

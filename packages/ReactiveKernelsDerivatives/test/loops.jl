@@ -570,6 +570,74 @@ end
     sum(sin.(x))
 end
 
+# Shapes of the bench lane: what the inner loop reads is not the input itself, and one
+# sum over both loops with nothing or with a function after it.
+@kernel of_a_copy(q::V, y::V) = lp::Float64 = begin
+    z = q .* q
+    s = 0.0
+    for i in eachindex(y)
+        inner = 0.0
+        for j in eachindex(z)
+            inner += z[j] * y[i]
+        end
+        s += inner
+    end
+    exp(s / 10)
+end
+@kernel one_sum(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y)
+        for j in eachindex(q)
+            s += q[j] * y[i]
+        end
+    end
+    s
+end
+@kernel one_sum_then_function(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y), j in eachindex(q)
+        s += (q[j] - y[i])^2
+    end
+    -s / 2 + log(1 + s)
+end
+@kernel active_factor(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y)
+        inner = 0.0
+        for j in eachindex(q)
+            inner += q[j]^2 * y[i]
+        end
+        s += inner
+    end
+    s * sin(q[1])
+end
+@kernel function_in_each_pass(q::V, y::V) = lp::Float64 = begin
+    s = 0.0
+    for i in eachindex(y)
+        inner = 1.0
+        for j in eachindex(q)
+            inner += (q[j] * y[i])^2
+        end
+        s += log(inner)
+    end
+    s^2 / 2
+end
+
+# The inner loop hands back numbers only, which get the factor afterwards.
+@kernel numbers_only(q::V, y::V) = lp::Float64 = begin
+    a = q[1]
+    c = q[2]
+    t = 0.0
+    for i in eachindex(y)
+        s = 0.0
+        for j in eachindex(y)
+            s += a * y[j] + c * y[i]
+        end
+        t += s
+    end
+    t * q[3]
+end
+
 # Names set in the arms, one of which throws, and a check in every pass.
 @kernel checks_in_loop(q::V, y::V) = begin
     lp::Float64 = begin
@@ -980,7 +1048,9 @@ const LOOPS = [
             LK.scaled_later, LK.squared_later, LK.in_a_third, LK.state_in_a_third))...,
     ((kernel, active, n -> (series(3), series(n, 0.4))) for active in (:q, :y), kernel in
         (LK.times_first, LK.squared_total, LK.exponential_total, LK.weighted_inner, LK.three_deep,
-            LK.factor_before, LK.factor_after, LK.reads_two_levels))...,
+            LK.factor_before, LK.factor_after, LK.reads_two_levels, LK.of_a_copy, LK.one_sum,
+            LK.one_sum_then_function, LK.active_factor, LK.function_in_each_pass,
+            LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
 ]
 moved_by(x::Number, i, h) = x + h
@@ -1027,6 +1097,7 @@ end
     # The other loop of this one has three passes.
     @test all(isapprox.(f(LK.rule_of_the_same, :q)([0.3, 0.4], none), (6 * log(0.4), [0.0, 6 / 0.4])))
     @test f(LK.squared_later, :A)(zeros(0, 0), none, none) == (0.0, zeros(0, 0))
+    @test f(LK.times_first, :q)([0.3, 0.4, 0.5], none) == (0.0, zeros(3))
     # An infinite factor of a sum over no passes.
     @test f(LK.observed_ar1, :q)([0.3, 0.4, -800.0], [1.0]) == (0.0, zeros(3))
     y = series(5)
