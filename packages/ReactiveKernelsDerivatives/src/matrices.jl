@@ -12,11 +12,11 @@ const Factored = Cholesky{<:LinearAlgebra.BlasReal,<:Matrix}
 
 "Whether an array filled like one of type `T` is not itself of type `T`."
 is_structured(T::Type) = T <: Union{LinearAlgebra.AbstractTriangular,Symmetric,Hermitian,Diagonal,
-    Transpose,Adjoint,Cholesky}
+    Transpose,Adjoint,Cholesky,LinearAlgebra.UniformScaling}
 # Whether Julia's dots look at the numbers in a `T` to choose the type of the result.
 keeps_zeros(T::Type) = T <: Union{LinearAlgebra.AbstractTriangular,Diagonal}
 # A factorization is no array, and yet a gradient flows through it.
-is_followed(T::Type) = T <: Factored
+is_followed(T::Type) = T <: Union{Factored,LinearAlgebra.UniformScaling{<:AbstractFloat}}
 
 # --- what a generated kernel calls ---------------------------------------------------
 
@@ -48,6 +48,12 @@ entry_of(c::AbstractArray, places...) = c[places...]
 
 # The plain matrix of the size of `x` with `c` at each place.
 ReactiveKernels.@traceable all_entries(x, c) = add_all!(zeros(eltype(x), size(x, 1), size(x, 2)), c)
+# `A + s * I`.
+ReactiveKernels.@traceable shifted(A, s) = add_to_diagonal!(copy(A), s, LinearAlgebra.checksquare(A))
+# `A .+ s .* Matrix(I, rows, columns)`.
+ReactiveKernels.@traceable shifted(A, s, rows, columns) =
+    add_to_diagonal!(copy(with_size(A, rows, columns)), s, rows)
+@inline with_size(A, rows, columns) = (size(A, 1) == rows == columns == size(A, 2) || sizes_differ(A, A); A)
 # `Matrix(I, rows, columns)`.
 ReactiveKernels.@traceable unit_matrix(rows, columns) = add_to_diagonal!(zeros(Bool, rows, columns), true)
 # The structured matrix `x` as a plain one.
@@ -80,8 +86,8 @@ function add_folded!(out, c, uplo)
     end
     out
 end
-function add_to_diagonal!(out, c)
-    for j in 1:min(size(out, 1), size(out, 2))
+function add_to_diagonal!(out, c, n = min(size(out, 1), size(out, 2)))
+    for j in 1:n
         out[j, j] += entry_of(c, j)
     end
     out
@@ -145,6 +151,45 @@ function add_symmetric_outer!(out::Matrix{T}, uplo, s, u::StridedVecOrMat{T}, v:
     end
     out
 end
+
+# The same for `s * x * x'`.
+function add_symmetric_square!(out, uplo, s, x)
+    add_symmetric_outer!(out, uplo, s, x, x)
+end
+function add_symmetric_square!(out::Matrix{T}, uplo, s, x::StridedVecOrMat{T}) where {T<:LinearAlgebra.BlasReal}
+    half = uplo === :U ? 'U' : 'L'
+    x isa AbstractVector ? BLAS.syr!(half, T(2s), x, out) : BLAS.syrk!(half, 'N', T(2s), x, one(T), out)
+    # An entry of the diagonal has one place, not two.
+    for k in 1:size(x, 2), j in 1:size(out, 2)
+        out[j, j] -= T(s) * abs2(x[j, k])
+    end
+    out
+end
+
+"""
+    add_inverse!(out, C, k) -> out
+
+`out`, all zeros, with what `k * sum(log, diag(C.L))` gives the triangle that
+`C = cholesky(Symmetric(A, uplo))` reads: `k / 2 * inv(A)`, the parts of both
+places of an entry together.
+"""
+function add_inverse!(out::Matrix{T}, C::Cholesky{T,Matrix{T}}, k) where {T<:LinearAlgebra.BlasReal}
+    F, upper, n = C.factors, C.uplo == 'U', size(out, 1)
+    # Timed with OpenBLAS on one thread: from here on the blocked reverse is faster.
+    n >= 100 && return factor_back!(add_inverse_diagonal!(out, k, F), C)
+    for j in 1:n, i in (upper ? (1:j) : (j:n))
+        out[i, j] = F[i, j]
+    end
+    LinearAlgebra.LAPACK.potri!(C.uplo, out)
+    for j in 1:n
+        for i in (upper ? (1:j-1) : (j+1:n))
+            out[i, j] *= T(k)
+        end
+        out[j, j] *= T(k) / 2
+    end
+    out
+end
+add_inverse!(out, L::LowerTriangular, k) = add_inverse!(out, Cholesky(parent(L), 'L', 0), k)
 
 """
     factor_back!(G, C) -> G
@@ -222,6 +267,11 @@ end
 # `Symmetric(A, :L)` in a form whose type follows from that of `A`.
 from_lower(A) = Symmetric(A, :L)
 
+# Written twice, these are computed once.
+union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
+    ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
+    from_lower, checked_symmetric, diagonal, dense, unit_matrix])
+
 # --- from the author's calls to steps ----------------------------------------------------
 
 "The step for a call that is written in another way than its author wrote it, or `nothing`."
@@ -242,6 +292,11 @@ matrix_call!(b::Builder, f::Union{typeof(tril),typeof(triu)}, args) =
 # A number times a triangle stays a triangle, and one times a diagonal matrix that.
 function matrix_call!(b::Builder, ::typeof(*), args)
     length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
+    row = get(b.definitions, args[1], nothing)
+    # `x' * A` is `(A' * x)'`.
+    row isa Statement && atom_type(b, args[1]) <: RowVector && row.f in (adjoint, transpose) &&
+        atom_type(b, args[2]) <: AbstractMatrix && !(atom_type(b, args[2]) <: RowVector) &&
+        return write!(b, row.f, write!(b, transposed_times, args[2], only(row.args)))
     k, X = is_number(atom_type(b, args[1])) ? args : reverse(args)
     is_number(atom_type(b, k)) || return nothing
     for (wrapper, entries) in ((LowerTriangular, dense), (UpperTriangular, dense), (Diagonal, diagonal))
@@ -251,6 +306,53 @@ function matrix_call!(b::Builder, ::typeof(*), args)
     end
     nothing
 end
+function matrix_call!(b::Builder, ::typeof(dot), args)
+    length(args) == 3 && return write!(b, dot, args[1], write!(b, *, args[2], args[3]))
+    # Julia takes matrices of different sizes here if they have as many entries.
+    length(args) == 2 && any(a -> is_active(b, a), args) && all(a -> a isa Symbol && atom_type(b, a) <: AbstractMatrix, args) &&
+        same_size!(b, size_name(b, args[1]), size_name(b, args[2]))
+    nothing
+end
+# `I(n)`.
+matrix_call!(b::Builder, f::LinearAlgebra.UniformScaling, args) =
+    f === I && length(args) == 1 && atom_type(b, only(args)) <: Integer ? write!(b, unit_matrix, args[1], args[1]) : nothing
+# `A + s * I`, for which there is no buffer otherwise.
+matrix_call!(b::Builder, ::typeof(+), args) = plus_identity!(b, args, identity)
+matrix_call!(b::Builder, ::typeof(-), args) = plus_identity!(b, args, -)
+function plus_identity!(b::Builder, args, sign_)
+    length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
+    A, J = sign_ === identity && atom_type(b, args[1]) <: LinearAlgebra.UniformScaling ? reverse(args) : args
+    atom_type(b, J) <: LinearAlgebra.UniformScaling && atom_type(b, A) <: AbstractMatrix || return nothing
+    d = get(b.definitions, J, nothing)
+    if d isa Statement && d.f === (*) && any(is_number, atom_type.(Ref(b), d.args)) && I in constant.(d.args)
+        shift = d.args[findfirst(a -> is_number(atom_type(b, a)), d.args)]
+    elseif is_active(b, J)
+        refuse("a multiple of `I` that is not written as `s * I`")
+    else
+        shift = write!(b, getproperty, J, QuoteNode(:λ))
+    end
+    sign_ === identity || (shift = write!(b, -, shift))
+    A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift)), A)
+    is_structured(atom_type(b, A)) && (A = write!(b, dense, A))
+    write!(b, shifted, A, shift)
+end
+# `A .+ s .* Matrix(I, n, n)` needs no matrix for the second term.
+function plus_unit_matrix!(b::Builder, args)
+    length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
+    for (A, term) in (args, reverse(args))
+        atom_type(b, A) <: StridedMatrix || continue
+        s = get(b.definitions, term, nothing)
+        s isa Statement && s.dotted && s.f === (*) && length(s.args) == 2 || continue
+        for (shift, unit) in (s.args, reverse(s.args))
+            u = get(b.definitions, unit, nothing)
+            u isa Statement && u.f === unit_matrix && is_number(atom_type(b, shift)) && u.args[1] === u.args[2] || continue
+            A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift)), A)
+            return write!(b, shifted, A, shift, u.args...)
+        end
+    end
+    nothing
+end
+constant(a) = a isa GlobalRef ? getglobal(a.mod, a.name) : nothing
 function matrix_call!(b::Builder, ::Type{Diagonal}, args)
     length(args) == 1 && atom_type(b, only(args)) <: StridedMatrix || return nothing
     call!(b, Diagonal, GlobalRef(LinearAlgebra, :Diagonal), Any[write!(b, diagonal, only(args))])
@@ -326,10 +428,32 @@ give_update!(w::Sweep, x, f, args...) =
     give_entry!(w, x, Update(GlobalRef(@__MODULE__, nameof(f))), Any[args...])
 updated(new, c::Update, args) = Expr(:call, c.f, new, args...)
 
-# What the cotangents of `x` are added to: an array of zeros, or the sum of those
-# that are whole.
-function start_of_total(b::Builder, x::Symbol, whole)
-    if is_structured(b.types[x])
+"""
+What a use of the factor of `A` hands on. `through` is the `Update` of the factor's
+own cotangent, which goes back through the factorization. `direct` is what `A` gets
+from this use alone, if no other use needs that way.
+"""
+struct FactorUpdate
+    through::Tuple{Update,Vector{Any}}
+    direct::Tuple{Symbol,Any,Any}       # :inverse, k, nothing or :square, s, x
+end
+updated(new, c::FactorUpdate, args) = updated(new, c.through...)
+
+"A new array that nothing else reads, as the cotangent of a whole matrix."
+struct Fresh
+    expression::Any
+    type::Type
+end
+updated(new, c::Fresh, args) = updated(new, Update(GlobalRef(@__MODULE__, :add_all!)), Any[c.expression])
+
+# What the cotangents of `x` are added to: one of them that is a new array, or an
+# array of zeros, or the sum of those that are whole. Takes the first out of `entries`.
+function start_of_total(b::Builder, x::Symbol, whole, entries = nothing)
+    T = b.types[x]
+    k = whole !== nothing || entries === nothing ? nothing :
+        findfirst(((c, _),) -> c isa Fresh && c.type === (is_structured(T) ? total_type(T) : T), entries)
+    k === nothing || return first(popat!(entries, k)).expression
+    if is_structured(T)
         zeros_ = Expr(:call, GlobalRef(Base, :zeros), Expr(:call, GlobalRef(Base, :eltype), x),
             Expr(:call, GlobalRef(Base, :size), x, 1), Expr(:call, GlobalRef(Base, :size), x, 2))
         return whole === nothing ? zeros_ : updated(zeros_, Update(GlobalRef(@__MODULE__, :add_all!)), Any[whole])
@@ -366,6 +490,21 @@ function give_outer_factors!(w::Sweep, s::Statement, c)
     is_active(b, x) && give!(w, x, write!(b, *, C, y))
     is_active(b, y) && give!(w, y, write!(b, transposed_times, C, x))
 end
+function array_rule!(w::Sweep, ::typeof(transposed_times), s::Statement, c)
+    b = w.b
+    A, x = s.args
+    c = filled!(b, s.name, c)
+    is_active(b, x) && give!(w, x, write!(b, *, A, c))
+    is_structured(atom_type(b, A)) && return give_outer!(w, A, 1, x, c)
+    is_active(b, A) && give!(w, A, over_entries!(b, *, x, write!(b, transpose, c)))
+end
+function array_rule!(w::Sweep, ::typeof(shifted), s::Statement, c)
+    A, shift = s.args[1:2]
+    give!(w, A, c)
+    is_active(w.b, shift) && give!(w, shift, is_number(atom_type(w.b, c)) ?
+        times!(w.b, w.b.types[shift], c, write!(w.b, size, A, 1)) : write!(w.b, tr, c))
+end
+array_rule!(w::Sweep, ::typeof(tr), s::Statement, c) = give_update!(w, only(s.args), add_to_diagonal!, c)
 array_rule!(w::Sweep, ::typeof(dense), s::Statement, c) = give!(w, only(s.args), c)
 
 array_rule!(w::Sweep, ::Type{LowerTriangular}, s::Statement, c) = give_update!(w, only(s.args), add_lower!, c)
@@ -383,19 +522,47 @@ array_rule!(w::Sweep, ::typeof(stored_factor), s::Statement, c) =
     refuse("`.factors` of a Cholesky factorization outside `diag(…)`")
 
 function array_rule!(w::Sweep, ::typeof(diagonal), s::Statement, c)
-    A = only(s.args)
-    d = get(w.b.definitions, A, nothing)
-    d isa Statement && d.f === stored_factor && (A = only(d.args))
-    give_update!(w, A, add_to_diagonal!, c)
+    b, A = w.b, only(s.args)
+    d = get(b.definitions, A, nothing)
+    d isa Statement && d.f in (stored_factor, stored_triangle) || return give_update!(w, A, add_to_diagonal!, c)
+    k = over_entries_of(b, c, s.name)
+    k === nothing ? give_update!(w, only(d.args), add_to_diagonal!, c) : give_log_diagonal!(w, only(d.args), k, A)
+end
+# The number `k` with `c == k ./ d`, where that can be read off, or `nothing`.
+function over_entries_of(b::Builder, c, d)
+    s = made_by(b, c)
+    s === nothing && return nothing
+    if s.f === (-) && length(s.args) == 1
+        k = over_entries_of(b, only(s.args), d)
+        return k === nothing ? nothing : negative!(b, eltype(b.types[d]), k)
+    end
+    s.f === (/) && s.args[2] === d && is_number(atom_type(b, s.args[1])) ? s.args[1] : nothing
+end
+# `k * sum(log, diag(X))` for a factor `X` whose entries are in `F`.
+function give_log_diagonal!(w::Sweep, X, k, F)
+    through = Update(GlobalRef(@__MODULE__, :add_inverse_diagonal!)), Any[k, F]
+    give_entry!(w, X, is_factor(w.b, X) ? FactorUpdate(through, (:inverse, k, nothing)) : first(through), last(through))
+end
+is_factor(b::Builder, X) = (s = get(b.definitions, X, nothing); s isa Statement && s.f in (cholesky, ReactiveKernels.rk_cholesky_lower))
+# The factorization whose lower factor is `L`, or `nothing`.
+function factor_below(b::Builder, L)
+    atom_type(b, L) <: LowerTriangular || return nothing
+    while !is_factor(b, L)
+        s = get(b.definitions, L, nothing)
+        s isa Statement && s.f in (transpose, adjoint, upper_factor, lower_factor) || return nothing
+        L = only(s.args)
+    end
+    L
 end
 
 function array_rule!(w::Sweep, ::typeof(logdet), s::Statement, c)
     b, A = w.b, only(s.args)
     T = atom_type(b, A)
     if T <: Factored
-        give_update!(w, A, add_inverse_diagonal!, times!(b, b.types[s.name], c, 2), write!(b, getproperty, A, QuoteNode(:factors)))
+        give_log_diagonal!(w, A, times!(b, b.types[s.name], c, 2), write!(b, stored_factor, A))
     elseif T <: Triangle
-        give_update!(w, A, add_inverse_diagonal!, c, A)
+        F = factor_below(b, A)
+        F === nothing ? give_update!(w, A, add_inverse_diagonal!, c, A) : give_log_diagonal!(w, F, c, A)
     else
         refuse("`logdet` of a ", T)
     end
@@ -405,22 +572,42 @@ function array_rule!(w::Sweep, ::typeof(\), s::Statement, c)
     b = w.b
     A, y = s.args
     atom_type(b, A) <: Triangle || refuse("a solve with a ", atom_type(b, A))
-    y_bar = write!(b, \, write!(b, transpose, A), filled!(b, s.name, c))
-    give!(w, y, y_bar)
-    give_outer!(w, A, -1, y_bar, s.name)
+    F, k = factor_below(b, A), multiple_of(b, c, s.name)
+    if F === nothing || k === nothing || !is_active(b, F)
+        y_bar = write!(b, \, write!(b, transpose, A), filled!(b, s.name, c))
+        give!(w, y, y_bar)
+        return give_outer!(w, A, -1, y_bar, s.name)
+    end
+    # Half of `k * sum(abs2, L \ y)`, which is `k * dot(y, x)` with `x = (L * L') \ y`.
+    T = eltype(b.types[s.name])
+    x = write!(b, \, write!(b, transpose, A), s.name)
+    is_active(b, y) && give!(w, y, times!(b, T, x, k))
+    minus = negative!(b, T, k)
+    upper = last(read_by(b, F)) === :U
+    through = upper ? (Update(GlobalRef(@__MODULE__, :add_upper_outer!)), Any[minus, s.name, x]) :
+        (Update(GlobalRef(@__MODULE__, :add_lower_outer!)), Any[minus, x, s.name])
+    give_entry!(w, F, FactorUpdate(through, (:square, times!(b, T, minus, 0.5), x)), Any[])
 end
+# The matrix and the triangle of it that a factorization reads.
+read_by(b::Builder, F) = b.types[F] <: Factored ? factorized(b, F) : (first(b.definitions[F].args), :L)
 
 function array_rule!(w::Sweep, ::typeof(solve_factored), s::Statement, c)
     b = w.b
     C, y = s.args
     # In `dot(y, C \ y)` the second solve would give the first one's result again.
     k = multiple_of(b, c, y)
-    y_bar = k === nothing ? write!(b, solve_factored, C, filled!(b, s.name, c)) :
-        times!(b, eltype(b.types[s.name]), s.name, k)
-    give!(w, y, y_bar)
+    if k === nothing
+        y_bar = write!(b, solve_factored, C, filled!(b, s.name, c))
+        give!(w, y, y_bar)
+        is_active(b, C) || return
+        A, uplo = factorized(b, C)
+        return give_update!(w, A, add_symmetric_outer!, QuoteNode(uplo), -1, y_bar, s.name)
+    end
+    T = eltype(b.types[s.name])
+    is_active(b, y) && give!(w, y, times!(b, T, s.name, k))
     is_active(b, C) || return
     A, uplo = factorized(b, C)
-    give_update!(w, A, add_symmetric_outer!, QuoteNode(uplo), -1, y_bar, s.name)
+    give_update!(w, A, add_symmetric_square!, QuoteNode(uplo), negative!(b, T, k), s.name)
 end
 # The number `k` with `c == k * y`, where that can be read off, or `nothing`.
 function multiple_of(b::Builder, c, y)
@@ -438,19 +625,35 @@ function multiple_of(b::Builder, c, y)
     nothing
 end
 
-array_rule!(w::Sweep, ::typeof(cholesky), s::Statement, c) =
-    give_factored!(w, first(factorized(w.b, s.name)), s, c)
-array_rule!(w::Sweep, ::typeof(ReactiveKernels.rk_cholesky_lower), s::Statement, c) =
-    give_factored!(w, first(s.args), s, c)
+# A factor that is read by its determinant and by quadratic forms alone, as in a
+# normal density: what `A` gets from those needs no way back through the factorization.
+function hand_back_unfactored!(w::Sweep, s::Statement)
+    b = w.b
+    is_factor(b, s.name) && !haskey(w.whole, s.name) || return false
+    entries = get(w.entries, s.name, nothing)
+    entries !== nothing && all(((c, _),) -> c isa FactorUpdate, entries) || return false
+    T = eltype(b.types[s.name])
+    A, uplo = read_by(b, s.name)
+    new, k = start_of_total(b, s.name, nothing), nothing
+    for (c, _) in entries
+        kind, factor, _ = c.direct
+        kind === :inverse && (k = k === nothing ? factor : plus!(b, T, k, factor))
+    end
+    k === nothing || (new = updated(new, Update(GlobalRef(@__MODULE__, :add_inverse!)), Any[s.name, k]))
+    for (c, _) in entries
+        kind, factor, x = c.direct
+        kind === :square && (new = updated(new, Update(GlobalRef(@__MODULE__, :add_symmetric_square!)), Any[QuoteNode(uplo), factor, x]))
+    end
+    give_entry!(w, A, Fresh(new, Matrix{T}), Any[])
+    true
+end
+array_rule!(w::Sweep, ::Union{typeof(cholesky),typeof(ReactiveKernels.rk_cholesky_lower)}, s::Statement, c) =
+    give_factored!(w, first(read_by(w.b, s.name)), s, c)
 function give_factored!(w::Sweep, A, s::Statement, c)
     b = w.b
-    G = fresh!(b, string(A, "_bar"))
-    b.types[G] = Matrix{eltype(b.types[s.name])}
     # The array to work in. A sum over entries that `total!` has just made is read
-    # by nobody else, so it is written in this step instead of its own.
+    # by nobody else, so it is written here instead of in a step of its own.
     new = haskey(w.entries, s.name) ? pop!(b.steps).expression : start_of_total(b, s.name, c)
-    expression = Expr(:call, GlobalRef(@__MODULE__, :factor_back!), new, s.name)
-    b.parent[G] = size_name(b, A)
-    push!(b.steps, Written(G, expression, true))
-    give!(w, A, G)
+    back = Expr(:call, GlobalRef(@__MODULE__, :factor_back!), new, s.name)
+    give_entry!(w, A, Fresh(back, Matrix{eltype(b.types[s.name])}), Any[])
 end

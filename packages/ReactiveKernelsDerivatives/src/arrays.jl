@@ -1,6 +1,9 @@
 # What a generated kernel calls beside the functions its author called. These
 # are plain Julia on purpose: a printer translates them like any other helper.
 
+# `x'` of a vector `x`.
+const RowVector{T} = Union{Adjoint{T,<:AbstractVector{T}},Transpose{T,<:AbstractVector{T}}}
+
 # A number of the kind of `like`. Broadcast over an array, it gives an array of
 # the size of `like` filled with `value`.
 @inline of_kind(like::T, value) where {T<:Number} = convert(T, value)::T

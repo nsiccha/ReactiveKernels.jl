@@ -25,10 +25,22 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, and kernels
-called from the kernel. Loops, plates, scans, matrix factorizations and functions
-without a known derivative raise a [`GradientError`](@ref) that names them. The
-arrays of one elementwise expression must have one size: where Julia would
-repeat an axis of length 1, the kernel throws a `DimensionMismatch`.
+called from the kernel. Of linear algebra it covers `cholesky`, `rk_cholesky_lower`,
+`logdet` of a factorization or a triangle, `\\` with either, `diag`, `tr`,
+`LowerTriangular`, `UpperTriangular`, `Symmetric`, `Hermitian`, `Diagonal` and
+`A + s * I`; JavaScript and WebGPU have no form of the factorization and the
+triangles, and refuse a kernel with them. Loops, plates, scans, other
+factorizations and functions without a known derivative raise a
+[`GradientError`](@ref) that names them.
+
+The matrices of one elementwise expression must have one size. A vector, `x'`, or a
+`sum` or `logsumexp` with `dims` may stand beside them, with one number per row or
+per column. Where Julia would repeat any other axis of length 1, the kernel throws
+a `DimensionMismatch`.
+
+A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in that
+triangle and zeros in the other. An entry that stands for two places has the sum of
+both, as with Enzyme.
 
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`.

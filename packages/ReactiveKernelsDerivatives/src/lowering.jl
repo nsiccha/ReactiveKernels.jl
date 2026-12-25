@@ -163,6 +163,8 @@ function callee(b::Builder, s::Scope, x)
 end
 
 function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
+    summed = dotted ? nothing : over_one_axis!(b, s, head, args)
+    summed === nothing || return summed
     any(a -> Meta.isexpr(a, (:kw, :parameters, :...)), args) &&
         refuse("the call of `", head, "` with keyword arguments or a splat")
     any(a -> Meta.isexpr(a, :->), args) && refuse("the call of `", head, "` with a function written in place")
@@ -213,7 +215,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
             dotted = true
         end
     end
-    call!(b, f, ref, args; dotted)
+    step = dotted && f === (+) ? plus_unit_matrix!(b, args) : nothing
+    step === nothing ? call!(b, f, ref, args; dotted) : step
 end
 
 # `x[i]`, with `end` and `:`.

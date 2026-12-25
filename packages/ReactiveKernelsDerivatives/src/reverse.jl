@@ -199,12 +199,14 @@ function total!(w::Sweep, x::Symbol)
     entries === nothing && return sum_
     # One new array of the kind of `x`, then each entry's part added to it, in
     # one expression.
-    new = start_of_total(b, x, sum_)
+    entries = copy(entries)
+    new = start_of_total(b, x, sum_, entries)
     for (c, index) in entries
         new = updated(new, c, index)
     end
     name = fresh!(b, string(x, "_bar"))
     b.types[name] = total_type(b.types[x])
+    haskey(b.axes, x) && (b.axes[name] = b.axes[x])
     b.parent[name] = size_name(b, x)
     push!(b.steps, Written(name, new, true))
     name
@@ -218,6 +220,7 @@ function backwards!(w::Sweep, steps)
         if s isa Choice
             any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
+            hand_back_unfactored!(w, s) && continue
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
         end
@@ -258,6 +261,8 @@ end
 hand_entries!(w::Sweep, s::Statement, x, ::Nothing) = nothing
 function hand_entries!(w::Sweep, s::Statement, x, c)
     b = w.b
+    s.dotted && (c = over_axes!(w, s, x, c))
+    atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         c = is_array(atom_type(b, c)) ? summed!(b, eltype(b.types[x]), c) :
             times!(b, eltype(b.types[x]), c, write!(b, length, size_name(b, s.name)))
@@ -278,7 +283,7 @@ array_rule!(w::Sweep, ::typeof(with_one_size), s::Statement, c) = give!(w, s.arg
 
 function array_rule!(w::Sweep, ::typeof(dot), s::Statement, c)
     x, y = s.args
-    all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || refuse("`dot` of anything but two vectors")
+    all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || all(a -> atom_type(w.b, a) <: AbstractMatrix, s.args) || refuse("`dot` of ", join((atom_type(w.b, a) for a in s.args), " and "))
     T = w.b.types[s.name]
     x === y && return give!(w, x, times!(w.b, T, times!(w.b, T, c, 2), x))
     is_active(w.b, x) && give!(w, x, times!(w.b, T, c, y))
@@ -300,7 +305,7 @@ function array_rule!(w::Sweep, ::typeof(*), s::Statement, c)
 end
 
 function array_rule!(w::Sweep, ::Union{typeof(adjoint),typeof(transpose)}, s::Statement, c)
-    atom_type(w.b, s.args[1]) <: AbstractMatrix || refuse("a row vector outside a product with a vector")
+    atom_type(w.b, s.args[1]) <: AbstractMatrix || return give_row!(w, s.name, c)
     give!(w, s.args[1], is_number(atom_type(w.b, c)) ? c : write!(w.b, transpose, c))
 end
 

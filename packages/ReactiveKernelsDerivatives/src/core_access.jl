@@ -4,6 +4,7 @@
 # `ReactiveKernels.Emission.operation_body`; these functions then call that.
 
 const RK = ReactiveKernels
+const logsumexp = RK.LogExpFunctions.logsumexp
 using ReactiveKernels.ProceduresDevice: DeviceArray, WRONG_SHAPE, allocate, fail!
 
 # In the form that runs on a GPU nothing throws: the call gets a number that

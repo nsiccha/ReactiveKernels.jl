@@ -50,6 +50,7 @@ Where steps are written. `types` holds the type of every name, `active` the
 names the gradient flows through, and `bindings` the values the kernel closed
 over. `own` holds the names of the density's own steps: the reverse reads those
 and does not take them apart. `calls` finds what this block computes already.
+`axes` names the matrices that have one row or one column by their making.
 `parent` links arrays known to have one size; `sizes` are the pairs whose
 sizes this block still has to compare. `forward` is off while the reverse is
 written.
@@ -63,17 +64,18 @@ mutable struct Builder
     const own::Set{Symbol}
     const used::Set{Symbol}
     const calls::Calls
+    const axes::Dict{Symbol,Symbol}
     const parent::Dict{Symbol,Symbol}
     const sizes::Vector{Tuple{Symbol,Symbol}}
     const steps::Vector{Any}
     forward::Bool
 end
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
     Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
-        Calls(), parent, Tuple{Symbol,Symbol}[], steps, b.forward)
+        Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward)
 
 function fresh!(b::Builder, base)
     text = replace(String(base), r"[^\p{L}\p{N}_]" => "_")
@@ -145,8 +147,11 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
             ", and no gradient is followed through that")
         (carries(T) || is_followed(T)) && push!(b.active, name)
     end
-    dotted && is_array(T) && one_size!(b, name, ref, args, types)
     s = Statement(name, f, ref, args, dotted)
+    note_axes!(b, s)
+    dotted && is_array(T) && one_size!(b, name, ref, args, types)
+    # `-x` has the size of `x`, with a dot or without.
+    f === (-) && length(args) == 1 && is_array(T) && only(args) isa Symbol && (b.parent[name] = size_name(b, only(args)))
     b.definitions[name] = s
     b.forward && push!(b.own, name)
     push!(b.steps, s)
@@ -163,6 +168,8 @@ over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; d
 function one_size!(b::Builder, name, ref, args, types)
     arrays = Symbol[a for (a, T) in zip(args, types) if is_array(T) && a isa Symbol]
     if name in b.active
+        all(T -> is_array(T) || is_number(T), types) && length(arrays) == count(is_array, types) &&
+            several_axes!(b, name, arrays) && return
         length(arrays) == count(is_array, types) &&
             all(a -> ndims(b.types[a]) == ndims(b.types[name]), arrays) || refuse(show_call(ref, true),
             " combines arrays with different numbers of axes, or an array that has no name")
@@ -186,7 +193,7 @@ end
 "`a`, handed on only when the arrays of each pair in `sizes` have one size."
 function sized!(b::Builder, a, sizes)
     for (x, y) in sizes
-        checked = write!(b, with_one_size, a, x, y; base = a isa Symbol ? a : :v)
+        checked = write!(b, size_check(b, x, y), a, x, y; base = a isa Symbol ? a : :v)
         a isa Symbol && is_array(b.types[a]) && (b.parent[checked] = size_name(b, a))
         a = checked
     end

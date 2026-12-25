@@ -13,8 +13,8 @@ stays the way to take a gradient: `ReactiveKernels.ad_value_and_gradient_kernel`
 """
 module ReactiveKernelsDerivatives
 
-using LinearAlgebra: LinearAlgebra, Adjoint, BLAS, Cholesky, Diagonal, Hermitian, LowerTriangular, Symmetric,
-    Transpose, UpperTriangular, cholesky, diag, dot, ldiv!, logdet, mul!, tril, tril!, triu, triu!
+using LinearAlgebra: LinearAlgebra, Adjoint, BLAS, Cholesky, Diagonal, Hermitian, I, LowerTriangular, Symmetric,
+    Transpose, UpperTriangular, cholesky, diag, dot, ldiv!, logdet, mul!, tr, tril, tril!, triu, triu!
 import ReactiveKernels
 using ReactiveKernels: KernelSpec, Recipe, canon_id, plan, recipe_kind, valtype
 
@@ -38,6 +38,7 @@ include("repeated.jl")
 include("statements.jl")
 include("lowering.jl")
 include("reverse.jl")
+include("axes.jl")
 include("matrices.jl")
 include("gradient.jl")
 

@@ -10,7 +10,7 @@ using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 module Matrices
 using ReactiveKernels, LinearAlgebra
 const V, M = Vector{Float64}, Matrix{Float64}
-const DISTANCES = Dict{Int,M}(n => M([abs2(i - j) / 4 for i in 1:n, j in 1:n]) for n in (1, 4, 70))
+const DISTANCES = Dict{Int,M}(n => M([abs2(i - j) / 4 for i in 1:n, j in 1:n]) for n in (1, 4, 150))
 
 @kernel normal_factor(A::M, m::V, y::V) = begin
     z = LowerTriangular(A) \ (y .- m)
@@ -103,18 +103,10 @@ end
 matrix_of(n) = Float64[(i == j) * (2.5 + i / n) + sin(i + 2j) / n for i in 1:n, j in 1:n]
 points_of(n) = (matrix_of(n), Float64[cos(i) for i in 1:n], Float64[1 / 2 + sin(i) for i in 1:n])
 
-function difference(f, args, k)
-    map(eachindex(args[k])) do i
-        moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))
-        h = 1e-4
-        (8 * (moved(h) - moved(-h)) - (moved(2h) - moved(-2h))) / 12h
-    end
-end
-close_to(a, b; tolerance) = length(a) == length(b) && all(abs.(vec(a) .- vec(b)) .<= tolerance * max(1, maximum(abs, b; init = 0.0)))
-allocated(f::F, args) where {F} = @allocated f(args...)
+include("differences.jl")
 
 @testset "a structured matrix" begin
-@testset "$name, $n rows" for (name, kernel) in pairs(Matrices.KERNELS), n in (4, 1, 70)
+@testset "$name, $n rows" for (name, kernel) in pairs(Matrices.KERNELS), n in (4, 1, 150)
     n == 1 && name === :symmetric_entries && continue
     args = points_of(n)
     g = gradient_kernel(kernel; active = (:A, :m, :y))
@@ -122,7 +114,7 @@ allocated(f::F, args) where {F} = @allocated f(args...)
     density = prepare(extract(kernel; want = :lp))
     f(args...) = density(args...)
     @test value ≈ f(args...)
-    if n < 70
+    if n < 150
         for k in 1:3
             @test close_to(slopes[k], difference(f, args, k); tolerance = 1e-8)
         end
@@ -142,8 +134,47 @@ end
     @test alike(first_ones, fresh(points_of(4)...))
     other = map(x -> x .* 1.25, points_of(4))
     @test alike(deepcopy(reusing(other...)), fresh(other...))
-    @test alike(deepcopy(reusing(points_of(70)...)), fresh(points_of(70)...))
+    @test alike(deepcopy(reusing(points_of(150)...)), fresh(points_of(150)...))
     @test alike(deepcopy(reusing(points_of(4)...)), first_ones)
+end
+
+# `cholesky(K)` and what the reverse takes from it are written once each.
+@testset "a factorization that is written twice runs once" begin
+    @kernel by_entries(A::Matrix{Float64}, y::Vector{Float64}) = begin
+        lp::Float64 = sum(sin, cholesky(Symmetric(A)).L * y) + logdet(cholesky(Symmetric(A)))
+    end
+    for (kernel, active, back, other) in ((Matrices.from_parameters, (:m, :y), "add_inverse!(", "factor_back!("),
+            (by_entries, (:A, :y), "factor_back!(", "add_inverse!("))
+        written = join((string(r.source) for r in gradient_kernel(kernel; active).graph.recipes), "\n")
+        @test count("cholesky(", written) == count(back, written) == 1
+        @test !occursin(other, written)
+    end
+    A, _, y = points_of(4)
+    density = prepare(extract(by_entries; want = :lp))
+    _, A_bar, y_bar = prepare(gradient_kernel(by_entries; active = (:A, :y)))(A, y)
+    @test close_to(A_bar, difference(density, (A, y), 1); tolerance = 1e-8)
+    @test close_to(y_bar, difference(density, (A, y), 2); tolerance = 1e-8)
+end
+
+# The gradient of a normal density needs its factor for a solve and an inverse only.
+@testset "no way back through the factorization where none is needed" begin
+    written(name) = join((string(r.source) for r in gradient_kernel(Matrices.KERNELS[name]; active = (:A, :m, :y)).graph.recipes), "\n")
+    for name in (:normal_covariance, :normal_lower_triangle, :normal_checked)
+        @test !occursin("factor_back!", written(name))
+    end
+    @test occursin("factor_back!", written(:lower_of_factor))
+end
+
+@testset "`s .* Matrix(I, n, n)` has to have the size of what it is added to" begin
+    @kernel jitter(A::Matrix{Float64}, s::Float64, n::Int) = begin
+        lp::Float64 = sum(sin, A .+ s .* Matrix(I, n, n)) + sum(cos, exp(s) .* Matrix(I, n, n) .+ A)
+    end
+    g, A = prepare(gradient_kernel(jitter; active = (:A, :s))), matrix_of(4)
+    f(A, s, n) = Base.invokelatest(prepare(extract(jitter; want = :lp)), A, s, n)
+    _, A_bar, s_bar = g(A, 0.3, 4)
+    @test close_to(A_bar, difference(f, (A, 0.3, 4), 1); tolerance = 1e-8)
+    @test s_bar ≈ (f(A, 0.3 + 1e-5, 4) - f(A, 0.3 - 1e-5, 4)) / 2e-5 rtol = 1e-7
+    @test_throws DimensionMismatch g(A, 0.3, 3)
 end
 
 @testset "number types" begin
