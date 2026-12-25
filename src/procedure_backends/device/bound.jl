@@ -279,6 +279,8 @@ function _passes!(pass, w::_Walk, at::_Point, s, facts)
     threaded = [n for n in Procedures.joined(s, facts) if !isbitstype(type_of(w.procedure, n))]
     needed = union(facts.after, s isa Repeat ? Procedures._repeat_head(s, facts.after) : facts.before)
     mark, before, head, earlier = w.steps, copy(at.use), _fork(at), nothing
+    # A loop that runs at least once is left after a pass, never before the first.
+    ahead = s isa Repeat && s.at_least_once
     for _ in 1:length(threaded)+8
         most, w.most = w.most, copy(head.use)
         after = pass(_fork(head))
@@ -291,6 +293,10 @@ function _passes!(pass, w::_Walk, at::_Point, s, facts)
             end
         end
         after.use .= min.(after.use, live)
+        if ahead
+            head, ahead = after, false
+            continue
+        end
         next = _meet(w, after, head, s, needed)
         same = next.use == head.use && all(((n, x),) -> x.fixed == head.held[n].fixed && (x.made .> mark) == (head.held[n].made .> mark) &&
             x.places == head.held[n].places, next.held)

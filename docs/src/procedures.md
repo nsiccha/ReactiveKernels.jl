@@ -75,6 +75,24 @@ interpret(descent, [1.0, -2.0], 0.5, 3; externals = (; slope = downhill))
 
 A value that only open calls read may have another type on another target. State the type it has in native Julia, such as `UInt64` for the key of a random number generator. A printed JAX function hands on what it is given, so its caller passes a JAX key.
 
+## A loop whose passes make the result
+
+A loop whose count is zero does nothing, so a name that only its passes assign cannot be read after it. `peeled_repeat` says what happens instead. For a positive count `body` runs in every pass, and `finish` runs once after them and may read what `body` assigns. For a count of zero only `empty` runs.
+
+This descent gets the slope at its start, as a sampler does whose state holds the last gradient. It calls `slope` at one place, and `value` is the one of the last pass:
+
+```@example methods
+rounds = Procedure(:rounds; inputs = [:x => V, :g => V, :rate => Float64, :steps => Int], outputs = (:x, :value),
+    body = peeled_repeat(:steps; captured = :count, positive = :any,
+        body = [
+            Call(:x, move, (:x, :g, :rate)),
+            Call((:value, :g), slope, :x)],
+        empty = [Literal(:value, NaN)]))
+interpret(rounds, [1.0, -2.0], [-1.0, 2.0], 0.5, 3; externals = (; slope = downhill))
+```
+
+With `first`, the first pass has steps of its own. `Repeat(…; at_least_once = true)` is the loop alone, and a count of zero is then an `ArgumentError`.
+
 ## Loops that can run together
 
 A loop runs in order. `independent = true` states that no pass reads or replaces a slice that another pass replaces, so a target may run all passes at once. Here each slot of a batch moves the column that `which` names, and a slot that is not `active` is padding.

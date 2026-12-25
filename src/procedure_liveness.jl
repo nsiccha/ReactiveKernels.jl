@@ -74,8 +74,11 @@ end
 function _live_step(s::Repeat, after::Set{Symbol}, keep::Bool)
     head = _repeat_head(s, after)
     body = Live[]
-    keep && _live_block(s.body, head, body)
-    before = copy(head)
+    top = keep || s.at_least_once ? _live_block(s.body, head, keep ? body : nothing) : head
+    # A loop that runs at least once is entered at the top of a pass. Any other may
+    # be left at once, so what is live after it is live before it.
+    before = copy(s.at_least_once ? top : head)
+    s.at_least_once && s.index !== nothing && delete!(before, s.index)
     push!(before, s.count)
     s.first isa Symbol && push!(before, s.first)
     Live(before, after, keep ? [body] : Vector{Live}[])

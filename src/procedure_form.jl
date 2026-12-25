@@ -46,6 +46,7 @@ const ERROR_KINDS = (argument = ArgumentError, dimension = DimensionMismatch, fa
 exception(site::ErrorSite) = ERROR_KINDS[site.kind](site.message)
 
 const REPEAT_COUNT = ErrorSite(:argument, "repeat count must be nonnegative")
+const REPEAT_NONE = ErrorSite(:argument, "repeat count must be positive")
 const SLICE_RANGE = ErrorSite(:argument, "indexed storage index is out of range")
 const SLICE_AXES = ErrorSite(:dimension, "replacement slice axes")
 const SWITCH_RANGE = ErrorSite(:argument, "switch selector is out of range")
@@ -373,7 +374,7 @@ end
 
 """
     Repeat(count, body; index = nothing, first = 1, carried = nothing, until = nothing, next = nothing,
-           independent = false)
+           independent = false, at_least_once = false)
 
 A counted loop. `count` is read once, before the first pass, and must not be
 negative. `body` runs for `first`, `first + 1`, …, `count`, with `index`
@@ -387,6 +388,11 @@ holds, and a pass at whose end it holds is the last and is not counted.
 `next` is assigned, after the loop, the number of the pass to continue with:
 the pass that was left, or the count plus one. With `until` or `next` the
 count must be below the largest number of its type.
+
+`at_least_once = true` makes a count of zero fail as a negative one does. So
+the body has run when the loop is left, and what every pass assigns may be
+read after the loop, also where nothing assigned it before. Such a loop starts
+at pass 1 and has no `until` and no `next`.
 
 `independent = true` states that the passes do not depend on each other, so
 that a target may run them in any order or all at once. What such a loop
@@ -406,12 +412,19 @@ struct Repeat <: Step
     until::Union{Symbol,Nothing}
     next::Union{Symbol,Nothing}
     independent::Bool
+    at_least_once::Bool
+    function Repeat(count::Symbol, index, first, body, carried, until, next, independent::Bool, at_least_once::Bool)
+        at_least_once && !(first === 1 && until === nothing && next === nothing) && throw(ProcedureError(
+            "`Repeat(:", count, ", …; at_least_once = true)` starts at pass 1 and is not left early: ",
+            "it takes no `first`, `until` or `next`"))
+        new(count, index, first, body, carried, until, next, independent, at_least_once)
+    end
 end
 Repeat(count::Symbol, body; index::Union{Symbol,Nothing} = nothing, first::Union{Integer,Symbol} = 1,
        carried = nothing, until::Union{Symbol,Nothing} = nothing, next::Union{Symbol,Nothing} = nothing,
-       independent::Bool = false) =
+       independent::Bool = false, at_least_once::Bool = false) =
     Repeat(count, index, first isa Symbol ? first : Int(first), _block(body), _optional_names(carried), until, next,
-        independent)
+        independent, at_least_once)
 
 """
     While(test, condition, body; carried = nothing)
@@ -451,21 +464,28 @@ struct Check <: Step
 end
 
 """
-    peeled_repeat(count; index = nothing, first, body, finish = Step[], empty = Step[],
+    peeled_repeat(count; index = nothing, first = nothing, body, finish = Step[], empty = Step[],
                   captured, positive, carried = nothing, merged = nothing) -> Vector{Step}
 
-A counted loop whose first pass differs. The count is captured before
-anything else runs. A positive count runs `first` with `index` 1, `body` for
-2 to the count, then `finish`. A count of zero runs only `empty`. `captured`
-and `positive` are two fresh names for the captured count and its test.
+A counted loop with steps of its own for a count of zero, and, if `first` is
+given, for the first pass. The count is captured before anything else runs. A
+positive count runs `first` with `index` 1, `body` for 2 to the count, then
+`finish`. Without `first`, `body` runs for 1 to the count: its steps stand in
+the procedure once, and `finish` may read what they assign. A count of zero
+runs only `empty`. `captured` and `positive` are two fresh names for the
+captured count and its test.
 """
-function peeled_repeat(count::Symbol; index::Union{Symbol,Nothing} = nothing, first, body,
+function peeled_repeat(count::Symbol; index::Union{Symbol,Nothing} = nothing, first = nothing, body,
                        finish = Step[], empty = Step[], captured::Symbol, positive::Symbol,
                        carried = nothing, merged = nothing)
     taken = Step[]
-    index === nothing || push!(taken, Literal(index, 1))
-    append!(taken, _block(first))
-    push!(taken, Repeat(captured, body; index, first = 2, carried))
+    if first === nothing
+        push!(taken, Repeat(captured, body; index, carried, at_least_once = true))
+    else
+        index === nothing || push!(taken, Literal(index, 1))
+        append!(taken, _block(first))
+        push!(taken, Repeat(captured, body; index, first = 2, carried))
+    end
     append!(taken, _block(finish))
     Step[Assign(captured, count), Positive(positive, captured), If(positive, taken, empty; merged)]
 end
@@ -480,7 +500,7 @@ with_blocks(s::Step) = s
 with_blocks(s::Switch, cases...) = Switch(s.selector, cases)
 with_blocks(s::If, yes, no) = If(s.condition, _block(yes), _block(no), s.merged, s.mark)
 with_blocks(s::Repeat, body) =
-    Repeat(s.count, s.index, s.first, _block(body), s.carried, s.until, s.next, s.independent)
+    Repeat(s.count, s.index, s.first, _block(body), s.carried, s.until, s.next, s.independent, s.at_least_once)
 with_blocks(s::While, test, body) = While(_block(test), s.condition, _block(body), s.carried)
 
 # What a step itself reads and assigns, not counting its nested blocks. A
@@ -571,13 +591,17 @@ end
     sites(step) -> Vector{ErrorSite}
 
 The failures a step can report itself, in a fixed order: a count that is
-negative; a slice index out of range, then a replacement of the wrong size; a
+negative, or not positive where a loop runs at least once; a slice index out of range, then a replacement of the wrong size; a
 selector that is no case; a mapped call without a slice, then with slices of
 different numbers, then with results of different sizes; an author's check. A call of a callee that reports
 failures of its own has one site for all of them.
 """
 sites(::Step) = ErrorSite[]
-sites(::Union{Repeat,Positive}) = [REPEAT_COUNT]
+sites(::Positive) = [REPEAT_COUNT]
+sites(s::Repeat) = [_count_site(s)]
+_count_site(s::Repeat) = s.at_least_once ? REPEAT_NONE : REPEAT_COUNT
+# The least count that does not fail.
+_least_count(s::Repeat) = s.at_least_once ? 1 : 0
 sites(::ReadSlice) = [SLICE_RANGE]
 sites(::ReplaceSlice) = [SLICE_RANGE, SLICE_AXES]
 sites(::Switch) = [SWITCH_RANGE]
