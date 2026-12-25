@@ -178,10 +178,11 @@ _host_emit_lines!(ctx::_JaxContext, lines, extra::Int = 0) =
 
 # --- locals ---------------------------------------------------------------------------
 
-# Host code holds every vector of tuples or named tuples as the sequence of its rows,
-# each the tuple of its fields: raw data, a plate's records, a scan's outputs. The
-# functions hold it as columns (`_jax_columns`).
-_host_tuple_vector(T) = T isa Type && T <: AbstractVector && eltype(T) <: Union{Tuple,NamedTuple}
+# Host code holds every vector of tuples, named tuples or immutable structs as the
+# sequence of its rows, each the tuple of its fields: raw data, a plate's records, a
+# scan's outputs. The functions hold it as columns (`_jax_columns`, `_jax_nested_records`).
+_host_tuple_vector(T) = T isa Type && T <: AbstractVector &&
+    (eltype(T) <: Union{Tuple,NamedTuple} || _record_struct(eltype(T)))
 # A local read as a value: a list is read as an array.
 _host_read(ctx::_JaxContext, v::_PyVal) = ctx.host !== nothing &&
     (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) ?
@@ -2456,12 +2457,13 @@ end
 # (`_JAX_STATIC_HOST`), at the top level and as a record's field at any depth.
 # As a leaf of the prepared data, `jax.jit` refused it before tracing, also
 # where the functions never read it (snag `unused-string-fi-a281874d`).
-# Ragged arrays and arrays of records cross in representations of their own.
+# Ragged arrays and arrays of records cross in representations of their own, structs
+# where they hold numbers alone.
 _host_only(@nospecialize(T)) = T isa Type &&
     (T <: Union{AbstractString,Symbol,Missing,Nothing} && !(T <: Union{Missing,Nothing}) ||
      _stored_array(T) && !_jax_ragged(T) && eltype(T) isa Type &&
      !(eltype(T) <: Union{Number,Char,Tuple,NamedTuple,AbstractArray}) &&
-     _host_dtype(eltype(T)) == "object")
+     !_jax_columns(T) && !_jax_nested_records(T) && _host_dtype(eltype(T)) == "object")
 
 # A string, or an array of strings or other host values, of the prepared
 # data as `jax.jit` takes it: static, a pytree node without leaves, as a
@@ -3165,6 +3167,18 @@ def _rk_columns_np(value, dtypes):
     raise TypeError("an array of %d-tuples is the tuple of its columns or an array/list of its rows, not %r"
                     % (n, type(value).__name__))
 """
+# A vector of records that hold records (`_jax_nested_records`), from the list of its rows.
+const _JAX_NESTED_COLUMNS_NP = """
+def _rk_nested_columns_np(rows, dtypes):
+    # A vector of records that hold records as the functions take it: the tuple of its
+    # fields, each one NumPy array, or such a tuple where the field is a record.
+    if isinstance(dtypes, tuple):
+        return tuple(_rk_nested_columns_np([r[k] for r in rows], d) for k, d in enumerate(dtypes))
+    return np.asarray(rows, dtype=dtypes)
+"""
+# The dtypes of the numbers in a record `E`, nested as its fields are.
+_jax_nested_dtypes(dtype, @nospecialize(E)) = _jax_is_tuple(E) ?
+    "(" * join((_jax_nested_dtypes(dtype, F) * ", " for F in fieldtypes(E))) * ")" : dtype(E)
 # The NumPy dtype of a column: a number field's, or a vector field's entries.
 _host_column_dtype(@nospecialize(F)) = _host_dtype(F isa Type && F <: AbstractArray ? eltype(F) : F)
 
@@ -3911,12 +3925,16 @@ def _rk_fields(x, names):
 """
 
 const _JAX_RECORD_ROWS = """
-def _rk_record_rows(rows, names):
-    # A vector of named tuples as a caller gives it: its rows, each read by `_rk_fields`.
-    # Its columns are refused: with as many fields as rows they would pass for rows.
-    if hasattr(rows, "keys") or isinstance(rows, tuple) and any(getattr(c, "ndim", 0) for c in rows):
-        raise TypeError("a vector of named tuples is given as the list of its rows, each a dict by "
-                        "field name or a tuple of the fields (%s), not as its columns" % ", ".join(names))
+def _rk_record_rows(rows, names, numbers=False):
+    # A vector of named tuples or structs as a caller gives it: its rows, each read by
+    # `_rk_fields`.
+    # Its columns are refused: with as many fields as rows they would pass for rows. Where
+    # the records hold `numbers` alone, at any depth, an array anywhere is a column.
+    def column(c):
+        return getattr(c, "ndim", 0) or numbers and isinstance(c, tuple) and any(column(f) for f in c)
+    if hasattr(rows, "keys") or isinstance(rows, tuple) and any(column(c) for c in rows):
+        raise TypeError("a vector of named tuples or structs is given as the list of its rows, each a dict "
+                        "by field name or a tuple of the fields (%s), not as its columns" % ", ".join(names))
     return rows
 """
 
@@ -4083,14 +4101,14 @@ def _rk_char_input(value):
         end
     end
     _jax_is_array(T) && return _host_numbers!(ctx, code, eltype(T), path)
-    if T isa Type && T <: Tuple && isconcretetype(T) || _record_struct(T)
+    if T isa Type && T <: Tuple && isconcretetype(T)
         parts = [_host_input!(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k),
-                              _host_path(path, T <: Tuple ? "[" * string(k - 1) * "]" : "." * String(fieldname(T, k))))
+                              _host_path(path, "[" * string(k - 1) * "]"))
                  for k in 1:fieldcount(T)]
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     end
     T isa Type && T <: Integer && return _host_numbers!(ctx, code, T, path; scalar = true)
-    T isa Type && T <: NamedTuple && isconcretetype(T) || return code
+    T isa Type && T <: NamedTuple && isconcretetype(T) || _record_struct(T) || return code
     fields = _jax_fresh(ctx, occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ?
                              Symbol(code, :_fields) : :fields)
     _jax_emit!(ctx, fields * " = " * _jax_named_fields!(ctx.mod, code, T))
@@ -4116,11 +4134,13 @@ function _host_input_rank!(ctx::_JaxContext, code::AbstractString, @nospecialize
     _jax_emit!(ctx, "if " * wrong * ": raise ValueError(" * repr("authored argument requires " * string(T)) * ")")
 end
 
-# The caller's vector of tuples `E`: named ones are checked to be rows, not columns.
-_host_record_rows!(::_JaxContext, code::AbstractString, @nospecialize(E)) = code
-_host_record_rows!(ctx::_JaxContext, code::AbstractString, ::Type{E}) where {E<:NamedTuple} =
-    isconcretetype(E) ? _jax_module_helper!(ctx.mod, "_rk_record_rows", _JAX_RECORD_ROWS) *
-        "(" * code * ", " * _jax_field_names_code(E) * ")" : code
+# The caller's vector of records `E`: those with field names are checked to be rows, not
+# columns.
+_host_record_rows!(ctx::_JaxContext, code::AbstractString, @nospecialize(E)) =
+    E <: NamedTuple && isconcretetype(E) || _record_struct(E) ?
+        _jax_module_helper!(ctx.mod, "_rk_record_rows", _JAX_RECORD_ROWS) *
+        "(" * code * ", " * _jax_field_names_code(E) *
+        (_jax_nested_records(Vector{E}) ? ", numbers=True)" : ")") : code
 
 # `prepare_data` over the raw data ports of `split`: the host code of its
 # prefix, returning a `dict` of the boundary values under `names` (a ragged
@@ -4327,6 +4347,10 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
             end
             dtypes = join((_host_column_dtype(F) * ", " for F in fieldtypes(eltype(T))))
             push!(entries, "\"" * name * "\": _rk_columns_np(" * v.code * ", (" * dtypes * "))")
+        elseif _jax_nested_records(T)
+            helper = _jax_module_helper!(mod, "_rk_nested_columns_np", _JAX_NESTED_COLUMNS_NP)
+            push!(entries, "\"" * name * "\": " * helper * "(" * v.code * ", " *
+                           _jax_nested_dtypes(_host_column_dtype, eltype(T)) * ")")
         else
             push!(entries, "\"" * name * "\": " * v.code)
         end

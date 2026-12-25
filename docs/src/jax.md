@@ -101,10 +101,8 @@ like `r.g` become `r_g`. The returned mapping, `**prepared` and metadata
 
 Pass read-only `PreparedData` as one argument (`jax.jit(lambda u, d: f(u, **d))(u, prepared)`) for one runtime array per dtype. Edit a `dict(prepared)` copy. JAX converts arrays on entry for traced indexing.
 
-Pass `prepare_data` a vector of tuples or named tuples of numbers or numerical
-vectors as a list of rows: tuples or, for named tuples, also dicts. It prepares
-a tuple of columns, one per field; vector fields keep their own lengths. The
-generated functions refuse rows with `TypeError`.
+Pass `prepare_data` a vector of tuples, named tuples or structs as the
+[list of its rows](jax-records.md).
 
 Static prepared values (`StaticInt`, `StaticStr`, `StaticArray`) have one class per Python process, so results of separately emitted modules holding equal ones meet in `jax.lax.cond`, `scan` or `while_loop`.
 
