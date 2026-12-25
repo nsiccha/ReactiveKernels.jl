@@ -22,8 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.333
+## 0.2.334
 
+- **Fixed, wrong results** of `jax_source`: a slice, a gather or a mask of a vector of
+  records, `rows[1:end-1]`, lost the lengths of a field that is a vector. In a shorter row,
+  a sum over that field then counted its padding. With `plate_layout = :chains` the module
+  failed inside JAX. Export a module again to get the fix.
 - **New:** `jax_source` takes a data vector of immutable structs, `rows::Vector{Obs}`, and of
   records that hold records, `rows::Vector{@NamedTuple{a::Int, inner::Obs}}`, at any depth.
   `prepare_data` takes the list of the rows, each a dict by field name or a tuple in field
@@ -32,6 +36,13 @@ are recorded in the git history only.
 - **Changed:** `prepare_data` returns a vector of nested records by columns, as it does for
   flat ones. It returned the list of the rows. A single struct in the data may be given as a
   dict by field name, as a named tuple may.
+
+## 0.2.333
+
+- **Fixed, wrong results** of `jax_source` with `plate_layout = :chains`: a vector indexed by
+  a mask, `v[mask]`, read the entry before each one that the mask selects. If the mask
+  selects the first entry, the module raised a `BoundsError`. The other layouts were right.
+  Export a module again to get the fix.
 
 ## 0.2.332
 

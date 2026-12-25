@@ -188,11 +188,11 @@ end
 @testset "jax_source: selected rows keep the lengths of their vectors" begin
     data = (([1.0], 2.0), ([2.0, 3.0, 5.0], 4.0), (Float64[], 8.0), ([7.0, 11.0], 16.0))
     # The mask selects rows 2 to 4, row 4, all rows and none.
-    cases = [(; way, kind, layout, x, spec, rows = SERIES[kind][getfield(@__MODULE__, kind)(d...) for d in data],
-                src = jax_source(spec; have = (:x, :rows), want = :total, data = (:rows,), plate_layout = layout))
+    cases = [(; way, kind, layout, x, spec, src, rows = SERIES[kind][getfield(@__MODULE__, kind)(d...) for d in data])
              for way in (:slice, :gather, :mask, :end, :entry, :plated) for kind in keys(SERIES)
-             for spec in (getfield(@__MODULE__, Symbol(way, :_, kind)),)
-             for layout in (:padded, :chains) for x in (way in (:mask, :end) ? (0.7, 0.3, 1.5, 0.2) : (0.7,))]
+             for spec in (getfield(@__MODULE__, Symbol(way, :_, kind)),) for layout in (:padded, :chains)
+             for src in (jax_source(spec; have = (:x, :rows), want = :total, data = (:rows,), plate_layout = layout),)
+             for x in (way in (:mask, :end) ? (0.7, 0.3, 1.5, 0.2) : (0.7,))]
     if rk_jax_available()
         got = rk_jax_evaluate_cases([(; c.src, args = (c.x, python(c.rows)), grad = true, prepare = true) for c in cases])
         natives = Dict(c.spec => prepare(c.spec; have = (:x, :rows), want = :total) for c in cases)
