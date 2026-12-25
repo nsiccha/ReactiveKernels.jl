@@ -21,6 +21,11 @@ function columns_in(b::Builder, a)
     d isa Statement && !d.dotted && d.f in (eachcol, eachrow) && atom_type(b, only(d.args)) <: Matrix ? d : nothing
 end
 
+"Refuse a call that takes all columns or rows of a matrix at once, where the gradient flows through them."
+only_read_one_at_a_time(b::Builder, ref, dotted, args) = any(a -> columns_in(b, a) !== nothing && is_active(b, a), args) &&
+    refuse(show_call(ref, dotted), " of all columns or rows of a matrix that the gradient flows through; ",
+        "a loop, a `scan` or a plate can read them one at a time")
+
 """
     each_column!(builder, each) -> how many, entry
 

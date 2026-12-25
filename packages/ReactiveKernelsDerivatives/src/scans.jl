@@ -23,8 +23,11 @@ function scan!(b::Builder, r::Recipe, inputs)
     scan.includes_init && seed isa Parts && refuse("a scan with `include_init` that carries a tuple")
     region_of!(b, Any[only_name(r)]) do inner
         parts = [each_entry!(inner, x) for x in each]
-        passes = length(each) == 1 ? first(only(parts)) : 
-            foldl((n, x) -> write!(inner, common_length, n, x; base = :n), each[2:end]; init = write!(inner, length, each[1]; base = :n))
+        passes = first(first(parts))
+        # The rows of a matrix are counted by the matrix: JavaScript has no `eachrow`.
+        for (x, (n, _)) in zip(each[2:end], parts[2:end])
+            passes = write!(inner, common_length, passes, columns_in(inner, x) === nothing ? x : n; base = :n)
+        end
         out = Ref{Any}(nothing)
         loop!(inner, passes, leaf_names(:carry, seed), leaves(seed)) do body, k, inside
             values = Dict{Any,Any}(zip(scan.have, Any[with_leaves(seed, inside); [entry(body, k, :x) for (_, entry) in parts]; shared]))

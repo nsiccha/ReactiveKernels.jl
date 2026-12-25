@@ -304,7 +304,7 @@ end
 end
 const CHOSEN = r"a branch that gives a (Row|Column)Slices"
 @testset "columns and rows, refused: $name" for (name, why) in (:writes_an_entry => "a write into `row`",
-        :writes_a_row => r"a write into `row`|`row \.= q\[2\]`", :writes_the_matrix => "a write into `A`", :dotted => "and it is not known that this only reads it", :handed_on => "the type of the result of `sum` does not follow",
+        :writes_a_row => r"a write into `row`|`row \.= q\[2\]`", :writes_the_matrix => "a write into `A`", :dotted => "one at a time", :handed_on => "one at a time",
         :chosen => CHOSEN, :chosen_by_if => CHOSEN, :chosen_for_a_loop => CHOSEN, :chosen_for_a_scan => CHOSEN, :chosen_for_a_plate => CHOSEN)
     @test_throws GradientError gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)
     @test_throws why gradient_kernel(getglobal(ColumnLoops, name); active = :q, want = :lp)

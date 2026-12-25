@@ -332,6 +332,9 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(f, args), Some(nothing))
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
+    dotted && any(a -> columns_in(b, a) !== nothing, args) &&
+        !is_discrete(Base.promote_op(f, (is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in args))...)) &&
+        only_read_one_at_a_time(b, ref, dotted, args)
     why = why_it_writes(b, f, args, dotted)
     if why !== nothing
         # What is not known of a function of the author's from Julia's types can be known of
