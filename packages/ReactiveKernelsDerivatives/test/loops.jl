@@ -1015,6 +1015,37 @@ end
         s
     end
 end
+# Here the number under the dot is the size: `zeros.(3)` has three entries.
+@kernel size_under_a_dot(q::V) = begin
+    mu = zeros.(round(Int, q[1]))
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += q[2] + mu[i]
+        end
+        s
+    end
+end
+@kernel beside_a_ref(q::V, x::V) = begin
+    mu = x .* Ref(2.0) .+ q[1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2 * q[2]
+        end
+        s
+    end
+end
+@kernel beside_a_tuple(q::V, x::V) = begin
+    mu = x .* (1.0, 2.0, 3.0) .* q[1]
+    lp::Float64 = begin
+        s = 0.0
+        for i in eachindex(mu)
+            s += mu[i]^2 + q[2]
+        end
+        s
+    end
+end
 @kernel axis_by_input(q::V, x::V) = begin
     A = q[2] .* x
     lp::Float64 = begin
@@ -1104,6 +1135,8 @@ const LOOPS = [
             LK.numbers_only))...,
     ((LK.starts_at_name, active, n -> (series(3) ./ 4, series(n + 2, 0.4) ./ 4)) for active in (:q, :y))...,
     ((kernel, active, n -> ([0.3, 1.2], series(n))) for active in (:q, :x), kernel in (LK.over_a_dotted_array, LK.up_to_its_length, LK.up_to_its_columns))...,
+    (LK.beside_a_ref, :q, n -> ([0.3, 1.2], series(n))),
+    (LK.beside_a_tuple, :q, n -> ([0.3, 1.2], series(3, n / 7))),
 ]
 moved_by(x::Number, i, h) = x + h
 moved_by(x::Array, i, h) = (x = copy(x); x[i] += h; x)
@@ -1116,7 +1149,8 @@ bytes_of(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
 
 # The core makes every array anew where a branch gives several names and one arm
 # always throws, also in a kernel written that way by hand.
-const NOT_REUSED = (LK.checks_in_loop,)
+# `Ref(2.0)` is a new object on every call, in the density too.
+const NOT_REUSED = (LK.checks_in_loop, LK.beside_a_ref)
 @testset "loops: $(kernel.want_names[1]) of $k, in $active" for (k, (kernel, active, inputs)) in enumerate(LOOPS)
     ours = prepare(gradient_kernel(kernel; active, want = :lp))
     density = prepare(extract(kernel; want = :lp))
@@ -1211,6 +1245,7 @@ end
     @test occursin("number of passes depends", message(LK.counts_entries))
     @test occursin("number of passes depends", message(LK.size_by_input))
     @test occursin("number of passes depends", message(LK.axis_by_input))
+    @test occursin("number of passes depends", message(LK.size_under_a_dot))
     for kernel in (LK.skips, LK.carried_array, LK.write_in_branch, LK.loop_in_branch)
         @test message(kernel) != "nothing"
     end
