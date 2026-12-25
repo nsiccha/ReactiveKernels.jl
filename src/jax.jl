@@ -4917,6 +4917,9 @@ function _jax_static_callee(mod::Module, head, shadowed)
     end
     nothing
 end
+# The argument that a function of Julia without a recorded source writes, 0 for none.
+_jax_written_position(f) = f === filter! ? 2 :
+    _any_of(g -> g === f, (push!, append!, sort!, unique!, reverse!)) ? 1 : 0
 # Whether a recorded source of `f` (`_jax_recorded_sources`) may write its
 # `k`th positional argument in place: by index (`w[i] = v`, `w[i] += v`),
 # whole (`w .= v`), or by passing it on to a callee that may. `memo` holds each `(typeof(f), k)`
@@ -4924,6 +4927,7 @@ end
 # Where only the types of a call can tell, as in `r = rows[k]; r .= 0`, the
 # answer is `perhaps`.
 function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = false)
+    k == _jax_written_position(f) && return true
     key = (typeof(f), perhaps ? -k : k)
     haskey(memo, key) && return memo[key]
     memo[key] = false

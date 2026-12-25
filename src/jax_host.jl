@@ -93,6 +93,8 @@ function _host_note_rows!(h::_HostState, name::AbstractString, v::_PyVal)
         array && push!(apart, (name, ""))
         (_host_stacks(v.code) || copy !== nothing && array) &&
             append!(apart, ((name, String(m)) for m in _py_names(v.code)))
+    elseif v.T isa Type && v.T <: AbstractDict && _host_stacks(v.code)
+        append!(apart, ((name, String(m)) for m in _py_names(v.code)))
     end
     filter!(p -> !(name in p), h.apart)
     union!(h.apart, apart)
@@ -126,7 +128,7 @@ end
 # vector, which every name, record or list of it has. The host has a list of its own for `ex`,
 # unless each of the names that lack the change (`_jax_grown_names`) is one of that list.
 function _host_grows!(ctx::_JaxContext, ex, code::AbstractString,
-                      lacking = filter(a -> _jax_growth(a).target == ex, ctx.host.grown))
+                      lacking = filter(a -> _jax_grown_target(a) == ex, ctx.host.grown))
     for a in lacking
         any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
         code in ctx.host.lists && _host_one_list(ctx, a) && continue
@@ -390,7 +392,7 @@ function _host_note_names!(ctx::_JaxContext, source, names; live = ())
         memo = _jax_written_arguments(ctx),
         followed = get!(() -> IdDict{Any,Set{Symbol}}(), ctx.mod.helper_names, :followed_stores))
     _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
-    append!(ctx.host.grown, _jax_grown_names(source, names, head -> _jax_call_callee(ctx, head); live,
+    append!(ctx.host.grown, _jax_grown_names(source, names, head -> _jax_call_callee(ctx, head), completed; live,
                                              memo = _jax_written_arguments(ctx)))
     # What a vector of arrays is that comes from outside, is not known here.
     isempty(ctx.host.missed) || _each(values(ctx.locals)) do v
@@ -2497,6 +2499,7 @@ function _host_mutable_argument!(ctx::_JaxContext, f, v::_PyVal, kind::Symbol)
         l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code ||
             continue
         if kind in (:list, :deep_list)
+            _host_grows!(ctx, s, l.code)
             # For the analysis a call that grows its argument is a store into it.
             _host_grows!(ctx, s, l.code, filter(a -> a.missed.written === s && _jax_growth_reaches(a), ctx.host.missed))
             _host_listify!(ctx, s)
