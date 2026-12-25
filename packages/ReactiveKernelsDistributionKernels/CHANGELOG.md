@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.49
+
+- `bernoulli` and `binomial` take `probit`, the standard normal quantile of
+  `p`, in place of `p`. The log density and its gradient stay finite where the
+  probability rounds to 0 or 1: an observed failure at `probit = 9` has log
+  density -43.63, and from `p` it has `-Inf`.
+- `ReactiveKernels.kernel_input_port(law, :p, DistributionKernelSources._normal_cdf)`
+  finds that input, so a model compiler can bind a probit link's predictor
+  to it.
+
 ## 0.1.48
 
 - `hmm_logdensity`, and with it `normal_hmm_logdensity` and
