@@ -186,6 +186,13 @@ end
         @test step(f, a, m, false, false) === f(a + m) - f(a)
         @test rising(a, m) ≈ reference(a, m)[1] rtol = 2e-13
     end
+    # Below half the shape the expansion would lose the slope (1.4e-9 off here), so
+    # the two digammas stand, which are accurate there.
+    let (a, m) = (1e12, -999_999_999_000.0)
+        value, da, dm = derivative_cut(rising, (true, true), a, m)
+        @test !ReactiveKernels._logrising_stirling_domain(a, m)
+        @test da ≈ reference(a, m)[2] rtol = 2e-13
+    end
     # A count above zero answers as before the change of the domain.
     for a in (0.7, 240.0, 256.0, 1e12), m in (0, 1, 33, 3.5, 40.5, Inf, NaN)
         before = (a >= 256) & isfinite(a) & (m >= 0) & isfinite(zero(a) + m)

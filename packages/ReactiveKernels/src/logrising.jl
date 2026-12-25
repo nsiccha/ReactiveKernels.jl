@@ -5,10 +5,11 @@
 # Σ_{j<m} 1/(a + j). In the ordinary shape range each chunk carries four
 # interleaved product/derivative recurrences and costs one log and one
 # division. For large shapes, both values use the summed log1p correction
-# below. Longer whole counts, and fractional counts, of a shape of at least
-# _LOGRISING_STIRLING_MIN use a differenced Stirling expansion, where
-# subtracting the two log-gammas or digammas loses the increment; other
-# counts and shapes take the `loggamma`/`digamma` difference.
+# below. Longer whole counts, fractional counts, and counts below zero down
+# to half the shape, of a shape of at least _LOGRISING_STIRLING_MIN use a
+# differenced Stirling expansion, where subtracting the two log-gammas or
+# digammas loses the increment; other counts and shapes take the
+# `loggamma`/`digamma` difference.
 # The partial in `m` is digamma(a + m). A count is data, so ordinary AD
 # selects only the `a` cut.
 # These are algorithm-selection thresholds, justified by the product overflow
