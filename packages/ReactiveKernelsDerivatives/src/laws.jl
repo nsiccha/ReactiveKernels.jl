@@ -37,7 +37,7 @@ function called_law!(b::Builder, m::LawMethod, args::Vector{Any}, dotted::Bool)
     in_cells && only_numbers(b, m.name, atoms)
     arrays = Any[whole(a) for a in atoms]
     entries = Type[(T = atom_type(b, a); is_array(T) ? eltype(T) : T) for a in arrays]
-    value = each_entry!((cell, operands) -> called_kernel!(cell, p, m.name, operands), b, m.name, arrays, entries)
+    value = for_each_entry!((cell, operands) -> called_kernel!(cell, p, m.name, operands), b, m.name, arrays, entries)
     in_cells ? one_per_cell!(b, value, atoms) : value
 end
 

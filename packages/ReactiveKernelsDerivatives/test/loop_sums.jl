@@ -4,6 +4,7 @@
 module LoopSums
 using ReactiveKernels
 using ReactiveKernels: _rk_logrising as logrising
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, negative_binomial, beta_binomial
 const V = Vector{Float64}
 
 # A function with a derivative rule of its own: the rule belongs to the array that the
@@ -13,6 +14,17 @@ const V = Vector{Float64}
 end
 @kernel of_a_rule_of_data(q::V, y::V, k::Vector{Int}) = begin
     lp::Float64 = q[1] * sum(logrising.(y, k)) + q[2]
+end
+# A law's density: without a rule, where the gradient flows through the value of each
+# entry, and through a function with a rule for each entry.
+@kernel of_a_law(q::V, y::V) = begin
+    lp::Float64 = 2 * sum(normal(q[1], exp(q[2])).logpdf.(y))
+end
+@kernel of_counts(q::V, k::Vector{Int}) = begin
+    lp::Float64 = sum(negative_binomial(q[1], q[2] / 10).logpdf.(k))
+end
+@kernel of_shares(q::V, k::Vector{Int}) = begin
+    lp::Float64 = sum(beta_binomial(7, q[1], q[2]).logpdf.(k))
 end
 # The sum of an array that the author's own loop fills, and that is read again.
 @kernel own_loop(q::V, y::V) = begin
@@ -170,6 +182,9 @@ end # module
     L = LoopSums
     check(L.of_a_rule, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule")
     check(L.of_a_rule_of_data, q, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule, data alone")
+    check(L.of_a_law, q, y; name = "the sum of a law's density")
+    check(L.of_counts, [1.7, 2.5], [2, 0, 3, 7]; name = "the sum of a law of counts, which has a rule")
+    check(L.of_shares, [1.7, 2.5], [2, 0, 3, 7]; name = "the sum of a law of shares, which has a rule")
     check(L.own_loop, q, y; name = "the sum of an array from a loop")
     check(L.written_again, q, y; name = "an entry written again after the loop")
     check(L.some_left_out, q, y; name = "a loop that leaves entries out")
