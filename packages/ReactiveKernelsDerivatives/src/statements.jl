@@ -131,7 +131,7 @@ with_dots(f, xs...) = f.(xs...)
 plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write!(b, dense, a) : a for a in args]
 
 "Write one call and return the name of its result."
-function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v)
+function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
     # What a dot makes of a triangle depends on the numbers. Its entries as a plain
     # matrix are the same numbers and always give a plain matrix.
@@ -140,8 +140,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
     if b.forward
-        x = softplus_operand(b, f, args, dotted)
-        x === nothing || return write!(b, log1pexp, x; dotted, base)
+        x = as_written ? nothing : as_the_core!(b, f, ref, args, dotted; base)
+        x === nothing || return x
         is_softplus_sum(b, f, args, dotted) && return softplus_sum!(b, args...; dotted, base)
     end
     # A function of the author may give another value each time, like `rand`.
@@ -155,6 +155,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     # A call that always throws has this type too.
     T === Union{} && (dotted || !hasmethod(f, Tuple{types...}) || Union{} in types) &&
         refuse(show_call(ref, dotted), " cannot be called with ", join(types, ", "))
+    # A type is known here.
+    T isa DataType && T <: Type{<:Number} && pure_nothrow(f, types) && return type_name(only(T.parameters))
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),
         " does not follow from its arguments' types ", join(types, ", "))
     name = fresh!(b, base)
@@ -230,8 +232,10 @@ function count_names!(uses, s::Choice)
 end
 function count_names!(uses, block::Block)
     foreach(a -> count_names!(uses, a), block.results)
-    foreach(s -> count_names!(uses, s), isempty(stored_arrays(block.steps)) ? live(block) : block.steps)
+    foreach(s -> count_names!(uses, s), written_steps(block))
 end
+"The steps of an arm that count: with a write among them all, as it counts for what follows."
+written_steps(block::Block) = isempty(stored_arrays(block.steps)) ? live(block) : block.steps
 
 "The steps of a block that its results need."
 function live(block::Block)

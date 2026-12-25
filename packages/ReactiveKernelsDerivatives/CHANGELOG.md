@@ -23,6 +23,13 @@
   not computed again, and `log1p.(exp.(x))`, `log1pexp`, `logaddexp`, `loglogistic`,
   `log1mlogistic` and `exp` over a vector run as vector code. The slope of
   `log1p(exp(x))` is finite for every `x`; it was `NaN` where `exp(x)` is infinite.
+- The slope of a composition that ReactiveKernels computes as one function follows that
+  function. The slope of `log1p(-logistic(x))` was 2e-8 off at `x = 20`, 3% at 34 and
+  infinite from 40 on, without an error and beside an exact value. So were those of
+  `log(p) - log1p(-p)` with `p = logistic(x)`, and with `simplify = false` that of
+  `log(1 - logistic(x))`. `log(logistic(x))`, `logit(logistic(x))`,
+  `log(exp(x) + exp(y))` and `log(sum(exp.(x)))` gave `NaN` or `Inf` far out, where their
+  value is finite. `logsumexp(x)` of a whole array is taken now.
 - `logaddexp` of two numbers, as in the loop of a hidden Markov model, computes its
   exponential once for the value and both slopes. Before it was computed three times.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,

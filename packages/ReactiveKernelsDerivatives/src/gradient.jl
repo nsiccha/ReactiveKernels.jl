@@ -59,6 +59,11 @@ A matrix that is read by one triangle, as by `Symmetric(A)`, has a gradient in t
 triangle and zeros in the other. An entry that stands for two places has the sum of
 both, as with Enzyme.
 
+A composition that ReactiveKernels computes as one function, such as
+`log1p(-logistic(x))`, has the slope of that function, which keeps its digits where the
+value does. One that it computes as it is written, such as
+`log1p.(-(1 ./ (1 .+ exp.(-x))))`, loses digits for a large `x`, as with Enzyme.
+
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
 takes exactly these types: a call with others throws. An input declared for several,

@@ -99,7 +99,7 @@ changes(s) = union!(stored_arrays((s,)), results_of(s))
 names_from_outside(s) = names_read((s,))
 names_from_outside(s::Region) = names_from_outside(s.steps, s.results)
 names_from_outside(s::Choice) =
-    union!(names_read((Written(:_, s.condition, false),)), (names_from_outside(a.steps, a.results) for a in (s.yes, s.no))...)
+    union!(names_read((Written(:_, s.condition, false),)), (names_from_outside(written_steps(a), a.results) for a in (s.yes, s.no))...)
 function names_from_outside(s::Loop)
     inside = names_from_outside(s.body.steps, Any[s.body.results; Any[a for (_, a) in s.kept]])
     setdiff!(inside, s.carried, (s.position,))
@@ -236,6 +236,8 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         foreach((n, a) -> scope.names[n] = a, carried, with_leaves(whole, inside[1:end-1]).atoms)
         foreach(n -> scope.names[n] = NOT_SET, own)
         bind!(inner, scope, position)
+        # A later pass finds in an array what an earlier one wrote.
+        foreach(n -> out_of_date!(inner, get(scope.names, n, nothing)), written_names!(Set{Symbol}(), body))
         check = lower_statement!(inner, scope, body)
         for n in carried
             scope.names[n] isa Unreadable && refuse("`", n, "` ", scope.names[n].why)
@@ -497,8 +499,35 @@ function store!(b::Builder, array::Symbol, value, index)
         V === T || (value = write!(b, convert, type_name(T), value))
         push!(b.active, array)
     end
+    out_of_date!(b, array)
     push!(b.steps, Store(array, value, index, false))
 end
+
+# From a write into it on, an array is no longer what the call that made it gave, and
+# what was computed from it before is a value of its own. `stable.jl` reads such calls.
+earlier(xs...) = nothing
+out_of_date!(b::Builder, x) = nothing
+function out_of_date!(b::Builder, array::Symbol)
+    is_array(b.types[array]) || return
+    for (name, s) in collect(b.definitions)
+        s isa Statement && (s.dotted || s.f === sum) && (name === array || array in s.args) || continue
+        b.definitions[name] = Statement(name, earlier, GlobalRef(@__MODULE__, :earlier), s.args, s.dotted)
+    end
+end
+"The names by which `x` may write into an array: that of a write, and the other name in `y = x`."
+written_names!(names, x) = names
+function written_names!(names, x::Expr)
+    x.head in (:->, :function, :quote) && return names
+    if x.head === :(=) || updates(x.head) !== nothing
+        array_name!(names, x.args[1])
+        (x.args[2] isa Symbol || Meta.isexpr(x.args[2], :tuple)) && variables!(names, x.args[2])
+    end
+    foreach(a -> written_names!(names, a), x.args)
+    names
+end
+array_name!(names, target) = nothing
+array_name!(names, target::Expr) = target.head in (:ref, :(::)) &&
+    (target.args[1] isa Symbol ? target.head === :ref && push!(names, target.args[1]) : array_name!(names, target.args[1]))
 
 # --- back to source ------------------------------------------------------------------
 

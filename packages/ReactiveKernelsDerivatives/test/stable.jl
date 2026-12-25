@@ -1,0 +1,313 @@
+# Compositions that the core computes as one function: the slope keeps its digits where the value does.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
+
+module Stable
+using ReactiveKernels
+using LogExpFunctions: logistic, logit, logsumexp
+const FORMS = [
+    # Its name, the call of one number, the value, the slope, and where they are looked at.
+    (:log1p_not, x -> :(log1p(-logistic($x))), x -> -log(1 + exp(x)), x -> -1 / (1 + exp(-x)), :far),
+    (:log_not, x -> :(log(1 - logistic($x))), x -> -log(1 + exp(x)), x -> -1 / (1 + exp(-x)), :far),
+    (:log_of, x -> :(log(logistic($x))), x -> -log(1 + exp(-x)), x -> 1 / (1 + exp(x)), :far),
+    (:odds, x -> :(logit(logistic($x))), x -> x, x -> one(x), :far),
+    (:log1p_not_exp, x -> :(log1p(-exp($x))), x -> log(1 - exp(x)), x -> 1 / (1 - exp(-x)), :below),
+    (:log_not_exp, x -> :(log(1 - exp($x))), x -> log(1 - exp(x)), x -> 1 / (1 - exp(-x)), :below),
+    (:log_exp, x -> :(log(exp($x))), x -> x, x -> one(x), :far),
+    (:log1p_exp, x -> :(log1p(exp($x))), x -> log(1 + exp(x)), x -> 1 / (1 + exp(-x)), :far),
+    (:log_exp_and_one, x -> :(log(exp($x) + 1)), x -> log(1 + exp(x)), x -> 1 / (1 + exp(-x)), :far),
+    (:inv_exp, x -> :(inv(exp($x))), x -> exp(-x), x -> -exp(-x), :half),
+    (:sqrt_exp, x -> :(sqrt(exp($x))), x -> exp(x / 2), x -> exp(x / 2) / 2, :far),
+    (:power, x -> :(exp($x)^-2), x -> exp(-2x), x -> -2 * exp(-2x), :half),
+]
+const POINTS = Dict((Float64, :far) => [5, 20, 34, 40, 700, 800, 0, -1, -40, -745, -800], (Float32, :far) => [5, 12, 16, 20, 80, 100, 0, -1, -40, -100],
+    (Float64, :below) => [-1e-10, -1e-3, -1, -40, -745, -800], (Float32, :below) => [-1e-5, -1e-2, -1, -40, -100],
+    (Float64, :half) => [5, 300, 0, -5, -300], (Float32, :half) => [5, 40, 0, -5, -40])
+dots(x) = x
+dots(x::Expr) = x.head === :call ? (Base.isoperator(x.args[1]) ? Expr(:call, Symbol(".", x.args[1]), map(dots, x.args[2:end])...) :
+    Expr(:., x.args[1], Expr(:tuple, map(dots, x.args[2:end])...))) : x
+# The outer call reads a name for what is inside it.
+function named(x::Expr)
+    if x.head === :.
+        first_line, inside = named(x.args[2])
+        return first_line, Expr(:., x.args[1], inside)
+    end
+    k = findfirst(a -> a isa Expr, x.args)
+    y = copy(x.args); y[k] = :inner
+    :(inner = $(x.args[k])), Expr(x.head, y...)
+end
+for T in (Float64, Float32)
+    V, M = Vector{T}, Matrix{T}
+    at(name, way) = Symbol(name, "_", way, T === Float64 ? "" : "32")
+    for (name, form, _, _, _) in FORMS
+        first_line, last_line = named(form(:(q[1])))
+        dotted_first, dotted_last = named(dots(form(:q)))
+        @eval begin
+            @kernel $(at(name, :number))(q::$V) = begin lp::$T = $(form(:(q[1]))) end
+            @kernel $(at(name, :number_named))(q::$V) = begin
+                $first_line
+                lp::$T = $last_line
+            end
+            @kernel $(at(name, :dotted))(q::$V) = begin lp::$T = sum($(dots(form(:q)))) end
+            @kernel $(at(name, :dotted_named))(q::$V) = begin
+                $dotted_first
+                lp::$T = sum($dotted_last)
+            end
+        end
+    end
+    here(name) = Symbol(name, T === Float64 ? "" : "32")
+    @eval begin
+        # With data beside it: a yes-or-no observation, written with its probability.
+        @kernel $(here(:observed))(q::$V, y::$V, far::$V) = begin
+            p = logistic.(far .+ q)
+            lp::$T = sum(y .* log.(p) .+ (1 .- y) .* log1p.(-p))
+        end
+        @kernel $(here(:grouped))(q::$V, far::$V, group::Vector{Int}) = begin
+            p = logistic.(q)
+            lp::$T = sum(log1p.(-p[group])) + sum(log1p.(-logistic.(q[group] .+ far)))
+        end
+        @kernel $(here(:whole_numbers))(q::$V, k::Vector{Int32}) = begin
+            lp::$T = sum(log1p.(-logistic.(q .* k)))
+        end
+        # Where a branch, a loop and the cell of a plate make it.
+        @kernel $(here(:in_arms))(q::$V, seen::Bool) = begin
+            p = logistic(q[1])
+            lp::$T = seen ? log(p) : log1p(-p)
+        end
+        @kernel $(here(:in_loop))(q::$V, far::$V) = begin
+            lp::$T = begin
+                total = zero($T)
+                for i in 1:length(far)
+                    p = logistic(q[1] + far[i])
+                    total += log1p(-p) * q[2]
+                end
+                total
+            end
+        end
+        # Here neither arm needs `p` itself.
+        @kernel $(here(:in_loop_arms))(q::$V, far::$V, seen::Vector{Bool}) = begin
+            lp::$T = begin
+                total = zero($T)
+                for i in 1:length(far)
+                    p = logistic(q[1] + far[i])
+                    total += seen[i] ? log(p) : log1p(-p)
+                end
+                total
+            end
+        end
+        @kernel $(here(:in_cells))(q::$V, far::$V) = begin
+            p = logistic.(q)
+            cells = plate(p, q, far) do pi, qi, e
+                log1p(-pi) + log1p(-logistic(qi + e))
+            end
+            lp::$T = sum(cells)
+        end
+        # Of several values.
+        @kernel $(here(:two_exps))(q::$V, y::$V) = begin lp::$T = sum(log.(exp.(q) .+ exp.(2 .* q .+ y))) end
+        @kernel $(here(:sum_of_exps))(q::$V, y::$V) = begin
+            e = exp.(q .+ y)
+            lp::$T = log(sum(e))
+        end
+        @kernel $(here(:logsumexp_named))(q::$V, y::$V) = begin lp::$T = logsumexp(q .+ y) end
+        @kernel $(here(:difference))(q::$V) = begin
+            p = logistic.(q)
+            lp::$T = sum(log.(p) .- log1p.(-p))
+        end
+        # `1 / (1 + exp(-x))` is `logistic(x)`, written out.
+        @kernel $(here(:written_out))(q::$V) = begin
+            s = 1 / (1 + exp(-q[1]))
+            lp::$T = log1p(-s) + 2 * log(1 / (1 + exp(-q[2])))
+        end
+        # With dots the core computes it as it is written.
+        @kernel $(here(:written_out_dotted))(q::$V) = begin
+            lp::$T = sum(log1p.(-(1 ./ (1 .+ exp.(-q))))) + sum(log.(1 ./ (1 .+ exp.(-q))))
+        end
+        # The 1 has 64 bits, whatever `q` has.
+        @kernel $(here(:wide_one))(q::$V) = begin lp = sum(log.(1.0 .- logistic.(q))) end
+        # An array that is written to between the two calls, before the first, or not at all.
+        @kernel $(here(:overwritten))(q::$V) = begin
+            lp::$T = begin
+                x = 2 .* q
+                e = exp.(x)
+                x[1] = 3
+                sum(log1p.(e)) + x[2]
+            end
+        end
+        @kernel $(here(:made_and_overwritten))(q::$V) = begin
+            lp::$T = begin
+                p = logistic.(q)
+                p[1] = 0.5
+                sum(log.(p))
+            end
+        end
+        @kernel $(here(:overwritten_later))(q::$V) = begin
+            lp::$T = begin
+                x = 2 .* q
+                e = exp.(x)
+                total = zero($T)
+                for i in 1:length(q)
+                    total += sum(log1p.(e))
+                    y = x
+                    y[i] = 3
+                end
+                total
+            end
+        end
+        @kernel $(here(:filled_before))(q::$V, far::$V) = begin
+            lp::$T = begin
+                x = zeros($T, length(far))
+                for i in 1:length(far)
+                    x[i] = far[i] + q[1]
+                end
+                sum(log1p.(-logistic.(x)))
+            end
+        end
+        # The function of a matrix, and those of its entries.
+        @kernel $(here(:matrix_function))(q::$M) = begin lp::$T = sum(log.(exp(q))) end
+        @kernel $(here(:matrix_entries))(q::$M) = begin lp::$T = log(sum(exp.(q))) + sum(log1p.(-logistic.(q))) end
+        # Nothing for the core to take together.
+        @kernel $(here(:as_written))(q::$V) = begin lp::$T = sum(sin.(logistic.(q))) + sum(log.(1 .+ q .* q)) end
+    end
+end
+end
+
+of(name, T) = getglobal(Stable, Symbol(name, T === Float64 ? "" : "32"))
+slope_of(name, T; simplify = true) = prepare(gradient_kernel(of(name, T); active = :q); simplify)
+exactly(f, T, x) = setprecision(() -> T(f(big(x))), BigFloat, 4000)
+sigmoid(x) = 1 / (1 + exp(-x))
+bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...))
+
+@testset "$name far out, $T" for (name, _, value, slope, where_) in Stable.FORMS, T in (Float64, Float32)
+    points = T.(Stable.POINTS[T, where_])
+    # As exact as the function of the last step: a few of its last digits, or the smallest numbers there are.
+    close(x, y) = isapprox(x, y; rtol = 8eps(T), atol = 4 * nextfloat(zero(T)))
+    # Prepared with `simplify = false`, the core computes the steps of the gradient as they
+    # stand there: no slope may owe its digits to the core changing them once more.
+    ways = [slope_of(string(name, "_", way), T; simplify) for simplify in (true, false) for way in (:number, :number_named, :dotted, :dotted_named)]
+    for x in points, g in ways
+        got, slopes = g(T[x])
+        @test got isa T && slopes isa Vector{T}
+        @test close(got, exactly(value, T, x)) && close(only(slopes), exactly(slope, T, x))
+    end
+    for g in ways[[3, 4, 7, 8]]
+        @test close(sum(last(g(points)) .- exactly.(slope, T, points)), zero(T)) || last(g(points)) ≈ exactly.(slope, T, points)
+        @test g(T[]) == (0, T[])
+        @test isequal(g(T[NaN]), (T(NaN), T[NaN])) || name in (:odds, :log_exp)
+    end
+    fixed = prepare_nonallocating(gradient_kernel(of(string(name, "_dotted_named"), T); active = :q), points)
+    @test bytes(fixed, points) == 0 && last(fixed(points)) == last(ways[4](points))
+end
+
+@testset "the value is the kernel's own, and Enzyme's slopes are the same, $T" for T in (Float64, Float32)
+    far = T === Float64 ? T[33, 40, 700, -700, 2] : T[14, 40, 80, -80, 2]
+    q, y = T[0.5, -0.25, 1, 0.125, -2], T[1, 0, 0, 1, 0]
+    slopes = Dict(
+        :observed => y .- sigmoid.(big.(far .+ q)),
+        :in_cells => .-sigmoid.(big.(q)) .- sigmoid.(big.(q .+ far)))
+    for (name, data) in ((:observed, (y, far)), (:in_cells, (far,)), (:grouped, (far[1:4], [2, 2, 5, 1])), (:two_exps, (far,)),
+            (:sum_of_exps, (far,)), (:in_loop, (far,)), (:difference, ()), (:whole_numbers, (Int32[3, 40, 80, -80, 0],)), (:written_out, ()))
+        kernel = of(name, T)
+        value, got = slope_of(name, T)(q, data...)
+        own = only(prepare(extract(kernel; want = (:lp,)))(q, data...))
+        @test name === :difference ? value ≈ own : value === own
+        @test got isa Vector{T}
+        haskey(slopes, name) && @test got ≈ T.(slopes[name]) rtol = 8eps(T)
+        there = slope_of(name, T; simplify = false)(q, data...)
+        @test first(there) ≈ value && isapprox(last(there), got; rtol = 8eps(T))
+        there = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
+        @test isapprox(got, last(there); rtol = 100eps(T))
+        fixed = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, data...)
+        @test bytes(fixed, q, data...) == 0 && last(fixed(q, data...)) ≈ got
+    end
+    for seen in (true, false), x in far
+        value, got = slope_of(:in_arms, T)(T[x], seen)
+        @test (value, got) == slope_of(:in_arms, T; simplify = false)(T[x], seen)
+        @test only(got) ≈ T(seen ? sigmoid(-big(x)) : -sigmoid(big(x))) rtol = 8eps(T)
+        @test value ≈ T(seen ? -log1p(exp(-big(x))) : -log1p(exp(big(x)))) rtol = 8eps(T)
+    end
+    for simplify in (true, false)
+        far, seen = T === Float64 ? T[5, 34, 700, -800, -20] : T[5, 14, 80, -90, -12], Bool[0, 0, 1, 1, 0]
+        value, slopes = slope_of(:in_loop_arms, T; simplify)(T[0], far, seen)
+        p = sigmoid.(big.(far))
+        @test value ≈ T(sum(ifelse.(seen, log.(p), log.(sigmoid.(-big.(far))))))
+        @test slopes ≈ T[sum(seen .- p)]
+    end
+    # No row of data.
+    @test slope_of(:observed, T)(T[], T[], T[]) == (0, T[]) && slope_of(:in_loop, T)(T[1, 2], T[]) == (0, [0, 0])
+    @test slope_of(:grouped, T)(T[1, 2], T[], Int[]) == (0, [0, 0])
+end
+
+@testset "log(sum(exp.(x))) and logsumexp(x), $T" for T in (Float64, Float32)
+    top = T === Float64 ? 800 : 100
+    for name in (:sum_of_exps, :logsumexp_named), x in (T[top, top - 1, 0], T[-top, -top], T[3], T[0, 1, -1])
+        value, slopes = slope_of(name, T)(x, zero(x))
+        shares = exp.(big.(x)) ./ sum(exp.(big.(x)))
+        @test value ≈ T(log(sum(exp.(big.(x))))) && slopes ≈ T.(shares)
+        fixed = prepare_nonallocating(gradient_kernel(of(name, T); active = :q), x, zero(x))
+        @test bytes(fixed, x, zero(x)) == 0
+    end
+    @test slope_of(:sum_of_exps, T)(T[], T[]) == (-Inf, T[])
+end
+
+@testset "1 ./ (1 .+ exp.(-x)) loses digits as with Enzyme, $T" for T in (Float64, Float32)
+    # The value has lost them too: at 34 it is -33.96, and the slope 3% off.
+    enzyme = ad_value_and_gradient_kernel(of(:written_out_dotted, T), AutoEnzyme(); active = :q, want = :lp)
+    for x in (T === Float64 ? T[5, 20, 34, 36, 40, 700, 800, -5, -40] : T[5, 12, 15, 20, 80, 100, -5, -20]), simplify in (true, false)
+        (value, slopes), (their_value, their_slopes) = slope_of(:written_out_dotted, T; simplify)(T[x]), enzyme(T[x])
+        @test value === their_value && isapprox(slopes, their_slopes; rtol = 4eps(T), nans = true)
+    end
+end
+
+@testset "arrays that are written to, and matrices, $T" for T in (Float64, Float32)
+    g(name, data...) = slope_of(name, T)(data...)
+    q = T[0.5, -1]
+    @test all(g(:overwritten, q) .≈ (T(sum(log1p.(exp.(2 .* big.(q)))) - 2), T.(2 .* sigmoid.(2 .* big.(q)) .+ [0, 2])))
+    @test all(g(:made_and_overwritten, q) .≈ (T(log(big(0.5)) + log(sigmoid(big(q[2])))), T[0, sigmoid(-big(q[2]))]))
+    @test all(g(:overwritten_later, q) .≈ (T(2 * sum(log1p.(exp.(2 .* big.(q))))), T.(4 .* sigmoid.(2 .* big.(q)))))
+    far = T === Float64 ? T[5, 34, 700] : T[5, 14, 80]
+    value, slopes = g(:filled_before, q, far)
+    @test slopes ≈ T[-sum(sigmoid.(big.(far) .+ q[1])), 0] rtol = 8eps(T)
+    @test value === only(prepare(of(:filled_before, T))(q, far))
+    @test_throws GradientError gradient_kernel(of(:matrix_function, T); active = :q)
+    A = T[1 2; 3 maximum(far)]
+    value, slopes = g(:matrix_entries, A)
+    @test slopes isa Matrix{T} && isapprox(slopes, T.(exp.(big.(A)) ./ sum(exp.(big.(A))) .- sigmoid.(big.(A))); rtol = 8eps(T))
+end
+
+@testset "types, and what the core computes as it is written" begin
+    value, slopes = slope_of(:wide_one, Float32)(Float32[40, 1])
+    @test value isa Float64 && slopes isa Vector{Float32} && slopes ≈ Float32.(.-sigmoid.(big.([40, 1])))
+    @test value === only(prepare(Stable.wide_one32)(Float32[40, 1]))
+    text(name) = join((string(r.source) for r in gradient_kernel(of(name, Float64); active = :q).graph.recipes), "\n")
+    @test occursin("logistic.(q)", text(:as_written)) && !occursin("logistic.(q)", replace(text(:log1p_not_dotted), "log1mlogistic" => ""))
+    q = [0.3, -2.0]
+    @test last(slope_of(:as_written, Float64)(q)) ≈ cos.(sigmoid.(q)) .* sigmoid.(q) .* sigmoid.(-q) .+ 2 .* q ./ (1 .+ q .* q)
+end
+
+@testset "in JavaScript: $name" for (name, data) in ((:observed, ([1.0, 0.0, 0.0], [33.0, 700.0, -700.0])), (:in_cells, ([33.0, 700.0, -700.0],)),
+        (:sum_of_exps, ([800.0, 0.0, 799.0],)), (:two_exps, ([800.0, 0.0, 799.0],)), (:difference, ()), (:log1p_not_exp_dotted, ()), (:written_out, ()))
+    q = [-0.5, -40.0, -1.0]
+    g = gradient_kernel(of(name, Float64); active = :q)
+    value, slopes = prepare(g)(q, data...)
+    there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, data...)])).value
+    @test all(isfinite, slopes) && first(there) ≈ value && last(there) ≈ slopes
+end
+
+# A shader computes with 32 bits.
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+@testset "in WebGPU: $name" for (name, data) in ((:observed32, (; y = Float32[1, 0, 0], far = Float32[14, 40, -40])), (:log1p_not_dotted32, (;)), (:difference32, (;)))
+    q = Float32[0.5, -0.25, 1]
+    g = gradient_kernel(getglobal(Stable, name); active = :q)
+    source = wgsl_source(g, q, data...)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; q, data...), 1)
+        value, slopes = prepare(g)(q, data...)
+        @test all(iszero, got["failures"])
+        @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(got["q_bar"], slopes; rtol = 1e-4)
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end
