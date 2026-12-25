@@ -3289,7 +3289,7 @@ end
 # The call that runs input check `check` on `args` in a lowered body.
 _input_check_call(check::InputCheck, args...) =
     Expr(:call, GlobalRef(@__MODULE__, :_input_check),
-         _authored_check(check.f) ? QuoteNode(check.f) :
+         _authored_check(check.f) ? QuoteNode(_program_check(check.f)) :
              GlobalRef(parentmodule(check.f), nameof(check.f)), args...)
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
@@ -11824,7 +11824,7 @@ end
 # `_kernel_inline_endpoint_call`), a lazy arm calls a child prepared when its
 # caller was defined (`_KernelPreparedChild`), and a spliced operation's record
 # holds the values its source captured, a prepared child among them (an
-# object's in-place endpoint, `prepared standardized`). `RuntimeGeneratedFunctions`
+# object's in-place endpoint, `prepared:standardized`). `RuntimeGeneratedFunctions`
 # hashes every field of what a body embeds into the body's content id, which
 # the callable's type carries. Some of those fields name the build rather than
 # the computation: a source operation's definition token (the process-global
@@ -11920,7 +11920,7 @@ Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
 
 Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
                                                @nospecialize(check::_AuthoredCallCheck)) =
-    typeof(check)(()) # scheduling identities do not belong in executable code
+    _program_check(check)
 
 Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
                                                         @nospecialize(op::_KernelSourceOp))
@@ -14311,6 +14311,11 @@ operations are literally absent.
 A scheduled reader returns the expressions for its shared prefix and chunk
 worker as `(; prefix, worker)`, with `nothing` for an absent prefix.
 
+`string(code_expr(x))` is Julia syntax, to read or highlight rather than to run:
+an object the expression holds, such as an input check, is `\$(QuoteNode(…))`
+around what `show` prints for it. An object of another package whose `show`
+prints something else keeps the text from parsing.
+
 A [`prepare_nonallocating`](@ref) kernel runs the cell of a plate whose cells
 return arrays as a kernel of its own, with its own buffers, and its expression
 calls that kernel. `cells = true` returns `(; program, cells)`: the kernel's own
@@ -14703,11 +14708,13 @@ end
 
 Base.show(io::IO, p::Plan) = print(io, explain(p))
 function Base.show(io::IO, k::PreparedKernel)
-    print(io, "PreparedKernel(", join([string(v.name) for v in k.inputs], ", "),
-          " -> ", join([string(v.name) for v in k.outputs], ", "), ")")
+    print(io, "PreparedKernel(")
+    _show_boundary(io, (v.name for v in k.inputs), (v.name for v in k.outputs))
+    print(io, ")")
 end
 
 function Base.show(io::IO, k::NonAllocatingKernel)
-    print(io, "NonAllocatingKernel(", join([string(v.name) for v in k.inputs], ", "),
-          " -> ", join([string(v.name) for v in k.outputs], ", "), ")")
+    print(io, "NonAllocatingKernel(")
+    _show_boundary(io, (v.name for v in k.inputs), (v.name for v in k.outputs))
+    print(io, ")")
 end

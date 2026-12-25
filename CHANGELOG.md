@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.323
+## 0.2.325
 
 Kernels that were slower than the same calculation in plain Julia, found by a
 search through the whole repository, and results that differed from Julia's.
@@ -63,6 +63,36 @@ search through the whole repository, and results that differed from Julia's.
 - **Fixed:** copies of a reactive state shared the arrays inside a tuple, a record or
   an array of arrays. A later change could overwrite a checkpoint, or the array given
   to `freeze!`.
+
+## 0.2.324
+
+- **Fixed:** the text of `code_expr`, `string(code_expr(kernel))`, is Julia syntax
+  for four kinds of program whose text did not parse:
+  - a program that checks the arguments of a composed kernel's call. The check
+    printed the values the call computes, and a generated name such as
+    `##value#1` began a comment. It now holds none of them, as the compiled
+    program already did;
+  - a program with a chained comparison, `0 <= x <= n`, whose operators printed as
+    `Base.:<=`. A chain with an operator that is not Base's is called as a
+    function of its own;
+  - on Julia 1.10, a program with a pure method called in a lazy branch, which
+    captured the method's kernel under a name with a space;
+  - a program that holds a `KernelSpec`.
+- A `Value` prints a name that Julia cannot read bare as `var"lp.scale"::Float64`.
+  A `KernelSpec` prints as `KernelSpec(x, s -> lp; ports = 3, recipes = 4)`, and
+  each kernel without inputs as `() -> lp`.
+
+## 0.2.323
+
+- **Fixed, speed:** on a GPU with JAX 0.12.2 or later, which has no Pallas Triton backend, a module
+  of `jax_source` runs its `rk_ode_rk45_tol` solves one by one again, and a loop with an early exit
+  in one kernel. The module writes its kernels as Triton functions, and the package
+  [jax-triton](https://pypi.org/project/jax-triton/) runs them:
+  `pip install jax-triton triton`. Without it the solves use Diffrax, with a warning, and the loops
+  are XLA's. For 24 plate cells and 64 chains a gradient took 42 ms in Diffrax and takes 11 with
+  2 states, 134 and 43 with 5 (RTX 5060 Ti), as fast as with JAX 0.12.1. Compiling takes longer:
+  the first call of the 5-state gradient took 6 s and takes 31. A loop of 4,000 steps took 38 ms
+  and takes 0.9. Export a module again to get this. Older versions of JAX keep Pallas.
 
 ## 0.2.322
 
