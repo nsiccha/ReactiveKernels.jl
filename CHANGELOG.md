@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.354
+
+- **Fixed:** `jax_source` keeps a size that only an `input_check!` reads,
+  whether supplied as data or computed from it. When `prepare_data` split
+  plate rows by branch or prepared values for a cell or a derivative call,
+  the kernel could silently accept an input of the wrong length.
+
 ## 0.2.353
 
 - `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:

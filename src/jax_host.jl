@@ -3338,23 +3338,6 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     (; prefix, plate)
 end
 
-# `_partial_constants` that also knows the values only `prepare_data`
-# computes (`hosted`, by id), which the program's graph does not hold.
-function _jax_partial_constants(p::Plan, owned::Set{ValueId}, residual::Vector{Recipe},
-                                hosted::Dict{ValueId,Value})
-    isempty(hosted) && return _partial_constants(p, owned, residual)
-    g = p.graph
-    constants = Value[]
-    seen = Set{ValueId}()
-    for v in Iterators.flatten(((v for r in residual for v in r.inputs), p.want))
-        cid = canon_id(g, v.id)
-        cid in owned && !(cid in seen) || continue
-        push!(seen, cid)
-        push!(constants, get(() -> g.values[cid], hosted, cid))
-    end
-    constants
-end
-
 const _JAX_PLATE_ROWS = raw"""
 def _rk_plate_rows(*sources):
     sizes = [len(source) for source in sources]
@@ -3848,7 +3831,11 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             push!(seen_recipes, r.id)
             push!(prefix, r)
         end
-        boundary = _jax_partial_constants(p, dependent, residual, hosted)
+        # Lane, cell and derivative rewrites add values outside the graph.
+        # Resolve them here so the same walk still sees input-check arguments.
+        boundary = _partial_constants(p, dependent, residual) do values, cid
+            get(() -> values[cid], hosted, cid)
+        end
         for v in boundary
             cid = canon_id(g, v.id)
             cid in seen_values && continue
