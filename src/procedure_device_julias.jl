@@ -251,7 +251,8 @@ _asks_left(ex, value) = _compares_types(ex, value) || _is_unanswered(ex, value)
 _is_unanswered(ex, value) = _names_a_type(ex) || _catches(ex) ||
     (ex isa Expr ? _isa_left(ex, value) || Meta.isexpr(ex, :., 2) && _is_firm(value(ex)) : _is_firm(ex isa Function ? ex : value(ex)))
 _takes_by_type(ex, value) = Meta.isexpr(ex, (:function, :(=)), 2) && _names_a_type(_with_argument_types(ex))
-_is_firm(@nospecialize(f)) = any(g -> g === f, (typeof, Core.Typeof, Base.promote_typeof, applicable, ismutable, isbits))
+# All that have an answer here, but `isa` (`_isa_left`) and those for the type of the entries.
+_is_firm(@nospecialize(f)) = _answer_to(f) !== nothing && !any(g -> g === f, (isa, eltype, Base.valtype, Base.keytype))
 function _isa_left(ex, value)
     ex.head === :comparison && return any(k -> value(ex.args[k]) === isa && !(value(ex.args[k+1]) isa Type), 2:2:length(ex.args)-1)
     asked = ex.head === :call && value(ex.args[1]) === isa

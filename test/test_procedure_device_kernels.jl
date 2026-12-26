@@ -1435,6 +1435,8 @@ end
     told = Float64(length(summary(x)))
     told_to = Float64(length(sprint(summary, 2 .* x)))
     shown = Float64(length(repr(MIME"text/plain"(), x)))
+    shown_to = Float64(length(sprint((io, y) -> show(io, MIME"text/plain"(), y), x)))
+    written = Float64(length(repr(x)))
     fields = Float64(nfields(2 .* x) + length(propertynames(x)))
 end
 # Functions that are only for Julia's own arrays.
