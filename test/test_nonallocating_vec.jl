@@ -229,29 +229,31 @@ kind(::AbstractVector) = 2
 end
 
 # The arms of `terms = if … end` hold steps like those of a branch that stands alone.
-bytes(k::F, args...) where {F} = (k(args...); k(args...); @allocated k(args...))
+# `Vararg{Any,N}`: with `args...` alone the number that `k` returns is boxed, 16 bytes.
+bytes(k::F, args::Vararg{Any,N}) where {F,N} = (k(args...); k(args...); @allocated k(args...))
+# Outside the set, which has a variable `column` of its own: an arm that assigns `column` would share it.
+@kernel chosen_totals(x::Matrix{Float64}, y::Vector{Float64}, n::Int) = begin
+    terms = if n == 0
+        2.0 .* y
+    else
+        vec(sum(x .* x; dims = 1)) .* sin.(y)
+    end
+    score::Float64 = sum(terms)
+end
+@kernel chosen_pair(x::Matrix{Float64}, y::Vector{Float64}, n::Int) = begin
+    (terms, column) = if n == 0
+        (2.0 .* y, 3.0 .* y)
+    else
+        column = vec(sum(x .* x; dims = 1))
+        (column .* sin.(y), column)
+    end
+    score::Float64 = sum(terms) + kind(column) * sum(column)
+end
 @testset "a vec in a branch that gives a value keeps its header" begin
-    one = @kernel chosen_totals(x::Matrix{Float64}, y::Vector{Float64}, n::Int) = begin
-        terms = if n == 0
-            2.0 .* y
-        else
-            vec(sum(x .* x; dims = 1)) .* sin.(y)
-        end
-        score::Float64 = sum(terms)
-    end
-    several = @kernel chosen_pair(x::Matrix{Float64}, y::Vector{Float64}, n::Int) = begin
-        (terms, column) = if n == 0
-            (2.0 .* y, 3.0 .* y)
-        else
-            column = vec(sum(x .* x; dims = 1))
-            (column .* sin.(y), column)
-        end
-        score::Float64 = sum(terms) + kind(column) * sum(column)
-    end
     x, y = [0.2 -1.0 0.3; 1.5 0.1 2.0], [0.4, -2.0, 1.0]
     totals(x) = [sum(abs2, x[:, j]) for j in axes(x, 2)]
-    for (spec, chosen, other) in ((one, (x, y) -> sum(totals(x) .* sin.(y)), y -> 2 * sum(y)),
-                                  (several, (x, y) -> sum(totals(x) .* sin.(y)) + sum(totals(x)), y -> 5 * sum(y)))
+    for (spec, chosen, other) in ((chosen_totals, (x, y) -> sum(totals(x) .* sin.(y)), y -> 2 * sum(y)),
+                                  (chosen_pair, (x, y) -> sum(totals(x) .* sin.(y)) + sum(totals(x)), y -> 5 * sum(y)))
         k = prepare_nonallocating(spec, x, y, 1; have = (:x, :y, :n), want = :score)
         # Other entries, the other arm, other sizes, no entries, and the first ones again.
         for (a, b) in ((x, y), (-3 .* x, y), (ones(4, 5), collect(1.0:5)), (zeros(0, 2), ones(2)), (zeros(2, 0), Float64[]), (x, y))
@@ -262,14 +264,14 @@ bytes(k::F, args...) where {F} = (k(args...); k(args...); @allocated k(args...))
         end
     end
     # Enzyme's gradient through the arm that keeps the header, and through the other one.
-    k = prepare_nonallocating(one; have = (:x, :y, :n), want = :score)
+    k = prepare_nonallocating(chosen_totals; have = (:x, :y, :n), want = :score)
     r = prepare_ad(k, AutoEnzyme(mode = Enzyme.Reverse), x, y, 1; active = :x, type_stability = :error)
     for a in (x, -3 .* x, x), n in (1, 0, 1)
         slope = n == 0 ? zero(a) : 2 .* a .* sin.(y)'
         check_gradient(k, r, (a, y, n), n == 0 ? 2 * sum(y) : sum(totals(a) .* sin.(y)), slope)
     end
     # What the kernel gave before stays a vector over its own storage.
-    k = prepare_nonallocating(several; have = (:x, :y, :n), want = (:terms, :column))
+    k = prepare_nonallocating(chosen_pair; have = (:x, :y, :n), want = (:terms, :column))
     terms, column = k(x, y, 1)
     @test column isa Vector{Float64} && column ≈ totals(x) && terms ≈ totals(x) .* sin.(y)
     @test last(k(2 .* x, y, 1)) ≈ 4 .* totals(x)
