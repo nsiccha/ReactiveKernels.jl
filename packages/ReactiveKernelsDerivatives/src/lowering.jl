@@ -410,8 +410,7 @@ end
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
-    # The exponent has a name in the code, as in `x^n`, and Julia calls `^` there. The gradient writes the number, for which Julia
-    # calls `literal_pow`, also of data.
+    # The exponent has a name in the code, as in `x^n`, and Julia calls `^` there.
     if !in_the_text && is_literal(f, args)
         refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
         T = atom_type(b, args[1])
@@ -420,6 +419,10 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
         # Julia throws for `2^n` with an `n` that is -1, and has an `Int` for `1^n`. With the number in the text both are a `Float64`.
         args[2] < 0 && entries_under_a_dot(atom_type(b, args[1])) <: Integer &&
             refuse(show_call(ref, dotted), " raises a whole number to a negative power that has a name")
+        # What a dot does with a number is asked further down.
+        value = dotted ? nothing : worked_out(f, args; by_name = true)
+        value === nothing || return value
+        args = Any[args[1], exponent!(b, args[1], args[2], dotted)]
     end
     # A call with an operand that always throws does not run. The arm throws there.
     ends = b.in_an_arm ? findfirst(a -> never(b, a), args) : nothing

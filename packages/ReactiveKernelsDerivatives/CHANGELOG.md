@@ -535,6 +535,9 @@
   method. Beside one for `abs`, `inv`, `one`, `zero`, `iszero`, `isinteger`, a comparison and the
   like the whole gradient is refused, since the package runs these for what it writes: `0.5 * x`
   had the slope 0 beside an `isinteger` that is always true.
+- `x^n` with a name for `n` has the last digit that Julia gives it, and before Julia 1.12 the sign
+  of a zero for an `n` that is 1 or -1. The gradient computed `x^2` as `x * x` there, which Julia
+  does only for a number in the text.
 
 ## 0.1.1
 

@@ -35,13 +35,16 @@ only if the gradient comes there. So does an exponential, for which the core has
 of its own, a result that is not finite, and `identity`, which the package writes to give a
 value a name.
 """
-function worked_out(f, args::Vector{Any})
+function worked_out(f, args::Vector{Any}; by_name = false)
     (f === exp || f === identity || isempty(args)) && return nothing
     xs = map(constant_number, args)
     any(isnothing, xs) && return nothing
     # For `3.0^2` Julia calls `literal_pow`, and the author can have a method for that. `1^-1` is a `Float64` by it.
-    is_literal(f, args) && ((f, xs) = (Base.literal_pow, Any[f, xs[1], Val(xs[2])]))
+    # With a name for the exponent, `by_name`, it calls `^`.
+    !by_name && is_literal(f, args) && ((f, xs) = (Base.literal_pow, Any[f, xs[1], Val(xs[2])]))
     always_gives_the_same(f, xs) || return nothing
+    # The rule for its slope does not tell whether a power stays the same: `^` comes to `inv`, for which the author can have a method.
+    by_name && !Core.Compiler.is_foldable(Base.infer_effects(f, Tuple{map(typeof, xs)...})) && return nothing
     value = try
         # By the methods there are now, which the question above asks too.
         Base.invokelatest(f, xs...)

@@ -195,6 +195,37 @@ function refuse_the_dots_of_a_power(b::Builder, f, name, x, p)
     why = why_its_dots_write(b, Base.literal_pow, Any[f, x, Val(p)])
     why === nothing || refuse("`", name, "` under a dot, with a power that stands in the code,", why)
 end
+"""
+The exponent `p` of `x^p` or `x.^p` where it has a name in the code, as in `n = -1; x^n`. Julia calls `^` there, and `literal_pow` for a number in
+the text. It keeps a name, by a step `power = identity(p)`, unless both do the same. The slope takes the number (`with_its_exponent`).
+"""
+function exponent!(b::Builder, x, p, dotted::Bool)
+    T = atom_type(b, x)
+    E = dotted ? entries_under_a_dot(T) : T
+    is_as_in_the_text(b, x, E, p, dotted) && return p
+    refuse_an_own_method(b, identity, Any[Int])
+    write!(b, identity, p; base = :power)
+end
+"The step `s`, a power `x^n` where `n` has a name by `exponent!`, with the number in place of the name."
+function with_its_exponent(b::Builder, s::Statement)
+    s.f === (^) && length(s.args) == 2 && s.args[2] isa Symbol || return s
+    named = get(b.definitions, s.args[2], nothing)
+    named isa Statement && named.f === identity && only(named.args) isa Int || return s
+    Statement(s.name, s.f, s.ref, Any[s.args[1], only(named.args)], s.dotted)
+end
+"Whether Julia gives the same for `x^p` with a name for `p` and with the number in the text. `E` is the type of `x`, or of an entry under a dot."
+function is_as_in_the_text(b::Builder, x, E, p, dotted::Bool)
+    E === Union{} && return true
+    runs_an_own_method(b, Base.literal_pow, Any[typeof(^), E, Val{p}]) && return false
+    dotted && why_its_dots_write(b, Base.literal_pow, Any[^, x, Val(p)]) !== nothing && return false
+    # Data of any other type, such as a `Rational`, runs what the author's line runs.
+    isconcretetype(E) && E <: Union{Base.IEEEFloat,Base.BitInteger,Bool} || return is_active(b, x)
+    # `2^n` throws for an `n` that is -1, and `1^n` is an `Int`. With the number in the text both are a `Float64`.
+    E <: Integer && return p >= 0
+    # `literal_pow` writes these out, as `x * x` and `inv(x)`, and calls `^` for the others. `^` computes with an error term: for `1.32e-153`
+    # and an `n` that is 2 it gives another last digit, and for `-0.0` and an `n` that is 1 a `0.0` before Julia 1.12.
+    !(p in -2:3)
+end
 const WRITTEN_BY_LOWERING = Set{Any}(Any[Base.materialize, Base.broadcasted, Base.literal_pow])
 
 """

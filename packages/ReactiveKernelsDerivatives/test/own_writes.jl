@@ -389,6 +389,29 @@ end
         try @test run(11.0) finally OfPowers.SEVEN[] = 7.0 end
     end
 end
+# Julia calls `^` for a power whose exponent has a name, and writes one in the text out. Before Julia 1.12 `z^n` loses the
+# sign of a zero for an `n` that is 1 or -1, and `z^1` does not. The last digit can be another one too.
+module NamedPowers
+using ReactiveKernels
+const ALL = Dict{Symbol,Any}()
+for (name, body) in (
+        (:sign, :(begin n = 1; (signbit(z^n) ? 7.0 : 1.0) * q[1] end)), (:sign_of_inverse, :(begin n = -1; (signbit(z^n) ? 7.0 : 1.0) * q[1] end)),
+        (:last_digit, :(begin n = 2; (z^n == z * z ? 1.0 : 7.0) * q[1] end)), (:last_digit_in_the_text, :((z^2 == z * z ? 1.0 : 7.0) * q[1])),
+        (:last_digit_under_a_dot, :(begin n = 2; zs = [z, z]; ((zs .^ n)[2] == z * z ? 1.0 : 7.0) * q[1] end)),
+        (:last_digit_of_a_constant, :(begin n = 2; (1.32e-153^n == 1.32e-153 * 1.32e-153 ? 1.0 : 7.0) * q[1] end)))
+    @eval @kernel $name(q::Vector{Float64}, z) = begin; lp::Float64 = $body; end
+    @eval ALL[$(QuoteNode(name))] = ($name, (q, z) -> $body)
+end
+end
+@testset "a power with a name for its exponent has the sign and the last digit that Julia gives it: $name" for (name, (kernel, plain)) in NamedPowers.ALL
+    for T in (Float64, Float32)
+        gradient = prepare(gradient_kernel(kernel; active = :q, want = :lp, types = (; z = T)))
+        for z in T[0.0, -0.0, Inf, 3.0, 1.32e-153, 1.17e307]
+            value = plain([3.0], z)
+            @test gradient([3.0], z) == (value, [value / 3])
+        end
+    end
+end
 # After no pass `s` is still an `Int` in Julia, and a `Float64` in the gradient. The author can have a method for the one.
 @testset "a whole number that a loop leaves, beside a method of the author's for it: $line" for (line, name, method) in (
         ("s^2 * q[1]", :literal_pow, :(Base.literal_pow(::typeof(^), x::Int, ::Val{2}) = 7x)), ("s^-1 * q[1]", :literal_pow, :(Base.literal_pow(::typeof(^), x::Int, ::Val{-1}) = 7.0x)),
