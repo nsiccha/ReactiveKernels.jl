@@ -100,6 +100,9 @@ tries_alone(x) = try; sqrt(x); catch; -1.0; end
 @eval marked(n) = (s = 0; while s < n; s += 2; $(Expr(:loopinfo, Symbol("julia.simdloop"), nothing)); end; s)
 @eval marked_in_a_for(z) = (s = 0.0; for j in Base.simd_outer_range(z); n = Base.simd_inner_length(z, j); i = 0
     while i < n; s += z[i + 1]; i += 1; $(Expr(:loopinfo, Symbol("julia.simdloop"), nothing)); end; end; s)
+# All of Julia's steps for `@simd`, with a body that sets what they run over. A `for` reads it once.
+@eval marked_over_another(r) = (s = 0.0; for i in Base.simd_outer_range(r); n = Base.simd_inner_length(r, i); if zero(n) < n; j = zero(n)
+    while j < n; x = Base.simd_index(r, i, j); s += x; r = 2 .* r; j += 1; $(Expr(:loopinfo, Symbol("julia.simdloop"), nothing)); end; end; end; s)
 # As source, the loop's variable would be new in each pass.
 the_outer_one(z) = (x = 0.0; for outer x in z; end; x)
 an_argument(z, x) = (for outer x in z; end; x)
@@ -112,7 +115,7 @@ kept_in_the_outer(z) = (s = 0.0; for x in z; local y; for (k, w) in enumerate(z)
 while_in_a_for(z) = (s = 0.0; for x in z; while s < x; s += 1; end; end; s)
 const REFUSED = [
     (counted, (5,)), (stops, (Z,)), (stops_inside, (Z,)), (returns, (Z,)), (tries, (Z,)), (tries_alone, (2.0,)),
-    (stops_both, (Z,)), (one_name, (Z,)), (marked, (5,)), (marked_in_a_for, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
+    (stops_both, (Z,)), (one_name, (Z,)), (marked, (5,)), (marked_in_a_for, (Z,)), (marked_over_another, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
 ]
 # Read by name: `y` would have to be set in front of the loop.
 const KEPT = [(kept_behind, (Z,)), (kept_for_the_next, (Z,)), (kept_for_an_arm, (Z,)), (kept_in_the_outer, (Z,)), (kept_at_once, (Z,))]

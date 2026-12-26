@@ -264,6 +264,8 @@ end
 
 # The loop `l` over `Base.simd_outer_range(r)` and the `while` in it, whose test starts at `test`
 # and whose jump back is at `back`, as one loop over `r`; `nothing` if a step is not that of `@simd`.
+# `@simd` reads the entries with `getindex` and a `for` with `iterate`: that differs for an array type
+# with an `iterate` of its own that gives something else, as it does in recorded source.
 function _lowered_simd(code, l, test, back, sparams)
     # What is computed at `x`, with the steps before it, `parts`, written into it.
     parts = BitSet()
@@ -304,6 +306,8 @@ function _lowered_simd(code, l, test, back, sparams)
         written(sets(item) ? code[item].args[2] : code[item]) == call(Base.simd_index, r, j, k) &&
         sets(next) && code[next].args[1] == k && written(code[next].args[2]) == call(+, k, 1) || return nothing
     allunique((r, j, n, k)) || return nothing
+    # Julia sets `r` in front of the loop alone. A `for` would not see it set in the body.
+    any(i -> sets(i) && code[i].args[1] == r, l.first:l.last) && return nothing
     # All else there is a part of these.
     all(i -> !(code[i] isa Expr) || i in l.own || i in steps || i in parts, l.first:item) || return nothing
     own = union(l.own, l.over.id, l.first:item, next:back)
