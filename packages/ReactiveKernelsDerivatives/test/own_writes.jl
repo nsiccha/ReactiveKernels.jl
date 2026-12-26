@@ -515,7 +515,7 @@ end
     end
 end
 
-# A variable of the code around the kernel that this code assigns more than once stands in a box of Julia's. The kernel reads what is
+# A variable of the code around the kernel that this code assigns more than once, in a branch alone or after the kernel stands in a box of Julia's. The kernel reads what is
 # in the box; the gradient was given the box itself, and `a isa Number` was false in it: 30.0 for 0.3, without an error.
 module AssignedAgain
 using ReactiveKernels
@@ -539,6 +539,10 @@ for (name, body) in (:multiplied => :(a * sum(q)), :dotted => :(sum(a .* q)), :i
         end
     end)()))
 end
+in_a_branch(c) = (if c; a = 2.0; end; @kernel of_a_branch(q::Vector{Float64}) = begin; lp::Float64 = a * q[1]; end)
+after_the_kernel(c) = (k = @kernel(before_it(q::Vector{Float64}) = begin; lp::Float64 = a * q[1]; end); a = 2.0; k)
+either_way(c) = (a = c ? 2.0 : 3.0; @kernel of_either(q::Vector{Float64}) = begin; lp::Float64 = a * q[1]; end)
+under_another_name(c) = (a = 1.0; a = 2.0; let b = a; @kernel in_a_let(q::Vector{Float64}) = begin; lp::Float64 = b * q[1]; end; end)
 end
 @testset "a variable that is assigned more than once around the kernel: $name" for (name, reads_it) in (:multiplied => true, :dotted => true, :in_an_arm => true,
         :handed_on => true, :asked_for_its_type => true, :in_a_loop => true, :in_a_rule => true, :set_inside => false, :unread => false)
@@ -548,7 +552,7 @@ end
         if reads_it && kind === :again
             @test_throws GradientError gradient_kernel(kernel; active = :q, want = :lp)
             # The core keeps an operation of a rule that captures such a box as Julia's own closure, without a source.
-            why = name === :in_a_rule ? "whose source Julia owns" : "`a` is a variable of the code around the kernel that is assigned more than once"
+            why = name === :in_a_rule ? "whose source Julia owns" : "`a` is a variable of the code around the kernel that Julia keeps in a box"
             @test_throws why gradient_kernel(kernel; active = :q, want = :lp)
         else
             plain(z) = only(prepare(kernel)(z))
@@ -558,3 +562,13 @@ end
         end
     end
 end
+@testset "a variable in a box of Julia's, by how it is assigned: $(nameof(f))" for (f, is_taken) in (AssignedAgain.in_a_branch => false, AssignedAgain.after_the_kernel => false,
+        AssignedAgain.either_way => true, AssignedAgain.under_another_name => true)
+    kernel, q = f(true), [0.3, 0.8]
+    if is_taken
+        @test prepare(gradient_kernel(kernel; active = :q, want = :lp))(q) == (0.6, [2.0, 0.0])
+    else
+        @test_throws "in a branch alone, or after the kernel; give it another name in a `let`" gradient_kernel(kernel; active = :q, want = :lp)
+    end
+end
+

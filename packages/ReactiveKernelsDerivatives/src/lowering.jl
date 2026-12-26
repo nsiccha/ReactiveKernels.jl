@@ -23,7 +23,8 @@ struct Unreadable
     why::String
 end
 const NOT_SET = Unreadable("is read before it is set")
-const ASSIGNED_AGAIN = Unreadable("is a variable of the code around the kernel that is assigned more than once; assign it once, or make it an input")
+const ASSIGNED_AGAIN = Unreadable("is a variable of the code around the kernel that Julia keeps in a box, because it is assigned more than once, " *
+    "in a branch alone, or after the kernel; give it another name in a `let` around the kernel, or make it an input")
 
 bound_name(x) = nothing
 bound_name(x::Symbol) = x

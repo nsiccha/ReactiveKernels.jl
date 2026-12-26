@@ -19,8 +19,8 @@
 - What an expression sets holds after it, and it runs once: `s += q[k += 1]` read `q[1]` each time and gave a wrong value
   and slope, as did a name set in what a `for` runs over or in the head of a `let` in a loop. A name set in the middle of a
   chain such as `1 < (k += 1) < 5`, in a `zip` that a `sum` runs over, or in the head of a `let` that binds it is refused now.
-- A kernel that reads a variable which the code around it assigns more than once is refused, with that reason. The gradient was given
-  the box in which Julia keeps such a variable, so `(a isa Number ? 1.0 : 100.0) * q[1]` came out a hundred times too large.
+- A kernel that reads a variable which the code around it assigns more than once, in a branch alone or after the kernel is refused, with
+  that reason. The gradient was given the box in which Julia keeps such a variable, so `(a isa Number ? 1.0 : 100.0) * q[1]` came out a hundred times too large.
 - `v .= f.(x, Ref(v))` is refused: Julia writes into `v` entry by entry, so each entry reads the ones before it, and the entries were
   all computed from the old `v`, which gave a wrong value and slope. The same holds for `(v,)`, `[v]`, a view of `v` in a `Ref`,
   a keyword, `M .= M .+ sum.(eachrow(M))`, and before Julia 1.12 for `Symmetric(M, :L)`. `v = f.(x, Ref(v))` computes all entries first and is taken.
