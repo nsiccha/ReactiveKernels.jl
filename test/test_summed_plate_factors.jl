@@ -10,7 +10,7 @@ module SummedPlateFactorsTest
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
 using InteractiveUtils: InteractiveUtils
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    normal, laplace, cauchy, logistic, student_t, lognormal, uniform, _scaled_residual
+    normal, laplace, cauchy, logistic, student_t, lognormal, uniform, _scaled_residual, _reciprocal_scale
 include("type_stability_audit.jl")
 using .TypeStabilityAudit: findings, ad_call_findings
 
@@ -1036,6 +1036,32 @@ const LEFT_FORMS = (
     @test k(args...) === own(args...) === sum(Base.invokelatest(f, xi, args.s, args.b) for xi in args.x)
     slope(k) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(args.x), Enzyme.Const(args.s), Enzyme.Active(args.b))[1][3]
     @test slope(k) === slope(own)
+end
+
+# Of the cell below only the exponential of its log scale is taken once for all rows. That is
+# the work of another pass; the second kernel writes it by hand.
+@kernel log_laplace_left(x::Vector{Float64}, s::Float64, b::Float64) = begin
+    rows = plate(x) do xi; -abs(_scaled_residual(xi - s, b)) - b - xi; end
+    total = sum(rows)
+    return total
+end
+@kernel log_laplace_by_hand(x::Vector{Float64}, s::Float64, b::Float64) = begin
+    r = _reciprocal_scale(b)
+    rows = plate(x) do xi; -abs(_scaled_residual(xi - s, b, r)) - b - xi; end
+    total = sum(rows)
+    return total
+end
+@testset "a cell that is left as written still takes its log scale once" begin
+    k, by_hand = prepare(log_laplace_left), prepare(log_laplace_by_hand; simplify = false)
+    @test !_factored(k)
+    @test occursin("_reciprocal_scale", _code(k))
+    slope(k, args...) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(args[1]), Enzyme.Const(args[2]), Enzyme.Active(args[3]))[1][3]
+    @testset "$(length(x)) rows from $s, b = $b" for (s, step) in ((0.8, 0.3), (1.7667072e9, 0.01)), x in (Float64[], [s + step * i for i in 1:10]), b in (0.7, -0.3)
+        @test k(x, s, b) === by_hand(x, s, b)
+        @test slope(k, x, s, b) === slope(by_hand, x, s, b)
+        bound = prepare(log_laplace_left; bound = (; x, s))
+        @test bound(b) === by_hand(x, s, b)
+    end
 end
 
 @testset "index runs group the factored cells" begin
