@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.350
+## 0.2.351
 
 - **Fixed, wrong results:** in `jax_source`, `r = c ? rows[mask] : rows[other]` has its
   number of rows where `rows` holds records of numbers. The padding counted as rows, so
@@ -33,6 +33,16 @@ are recorded in the git history only.
 - **Fixed:** in `jax_source`, these forms give Julia's value, where the module raised an
   unclear Python error: `map(f, rows[mask])` and `c ? rows[mask] : rows` for records of
   numbers, and `c ? rows[[2, 1]] : rows` for records with vectors as fields.
+
+## 0.2.350
+
+- **Fixed:** `jax_source` gave a wrong value without an error where a name keeps an array that
+  a store has replaced in its list: `(p, q) = b; b[1] = y; p[1]`, and `e = b[1]` before a call
+  of a helper that does `b[1] = y`. In Julia `p` and `e` keep the old array, and the module
+  read them from `b` again. Now they keep it. Where the helper may also write into the old
+  array, or a later store goes into it and the source does not show which names still have
+  it, the program is refused. `prepare_data` translates some programs of this kind that it
+  refused.
 
 ## 0.2.349
 
