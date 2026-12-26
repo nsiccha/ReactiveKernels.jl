@@ -16,6 +16,9 @@
   as `x .= 2x` there is. So are operands that a later operand of the same call writes into,
   `x .* (x .= v)`, and a call where an operand by keyword writes into or sets what one by
   position reads, or the other way round.
+- What an expression sets holds after it, and it runs once: `s += q[k += 1]` read `q[1]` each time and gave a wrong value
+  and slope, as did a name set in what a `for` runs over or in the head of a `let` in a loop. A name set in the middle of a
+  chain such as `1 < (k += 1) < 5`, in a `zip` that a `sum` runs over, or in the head of a `let` that binds it is refused now.
 - A function of the author's under a dot takes an array that is a constant of the module, or
   that a macro has put into the source, as it takes one that is handed in. The function was given the whole array instead of an
   entry, and the result had too few entries if it did not read the array: `sum(f.(y[1:1], y))`

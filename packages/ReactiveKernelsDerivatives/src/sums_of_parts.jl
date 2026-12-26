@@ -48,6 +48,8 @@ end
 """
 function sum_over_steps!(b::Builder, s::Scope, g, gref, x)
     in_step(s, x) === nothing && return nothing
+    # This is lowered twice, to see whether the gradient flows through it and for the loop.
+    any(sets_or_writes, run_over(s, x)) && refuse("`", x, "`, which sets or writes what the `sum` runs over; do that on a line of its own")
     before = mark(b)
     flows = any(a -> is_active(b, lower!(b, s, a)), run_over(s, x))
     take_back!(b, before)

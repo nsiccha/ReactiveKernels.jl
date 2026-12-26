@@ -105,6 +105,9 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :||
         choice!(b, s, lower!(b, s, args[1]), true, length(args) == 2 ? args[2] : Expr(:||, args[2:end]...))
     elseif head === :comparison
+        # An operand in the middle stands in two comparisons, and Julia computes it once.
+        any(sets_or_writes, args[3:2:end-2]) &&
+            refuse("`", ex, "`, which sets or writes in its middle; do that on a line of its own")
         lower!(b, s, Expr(:&&, (Expr(:call, args[k], args[k-1], args[k+1]) for k in 2:2:length(args)-1)...))
     elseif head === :call
         lower_call!(b, s, args[1], args[2:end], false)
@@ -156,7 +159,17 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
     append!(inside.hidden, (s.names[name] for name in own if haskey(s.names, name)))
     declare_own!(inside, own, Expr(:block, bindings..., args[2]))
-    foreach(a -> (check = both!(b, check, lower_statement!(b, inside, a))), bindings)
+    bound = Set{Symbol}()
+    for a in bindings
+        # `let k = (k += 1; 5)` sets the `k` outside, and then gives its name to another value.
+        Meta.isexpr(a, :(=), 2) && for n in assigned_names!(Symbol[], a.args[2])
+            n in own && !(n in bound) && haskey(s.names, n) &&
+                refuse("a `let` whose head sets `", n, "` of the outside and binds the same name; do that on a line of its own")
+        end
+        check = both!(b, check, lower_statement!(b, inside, a))
+        n = bound_name(a)
+        n === nothing || push!(bound, n)
+    end
     foreach(name -> inside.names[name] = NOT_SET, declared)
     result = lower_body!(b, inside, args[2])
     for (name, value) in inside.names
@@ -535,24 +548,24 @@ function made_like(b::Builder, x::Symbol)
     b.types[y] <: Vector && size_name(b, y) === size_name(b, x) ? y : x
 end
 
-# `x[i]`, with `end` and `:`.
+# `x[i]`, with `end` and `:`. Each index is lowered once and in the scope of the read: what `x[k += 1]` sets
+# holds from there on.
 function lower_read!(b::Builder, s::Scope, args)
     array = lower!(b, s, args[1])
+    index = nothing
     if array isa Parts
-        k = length(args) == 2 ? lower!(b, s, with_end(args[2], length(array.atoms))) : nothing
+        index = length(args) == 2 ? Any[lower_index!(b, s, with_end(args[2], length(array.atoms)))] : nothing
+        k = index === nothing ? nothing : only(index)
         k isa Union{Int,QuoteNode} && return part(array, k isa QuoteNode ? k.value : k)
         array = whole!(b, array)
     end
     known = known_value(b, array)
     if known isa Union{Tuple,NamedTuple} && length(args) == 2
-        held = of_known!(b, getindex, Any[array, lower!(b, s, with_end(args[2], length(known)))])
+        index === nothing && (index = Any[lower_index!(b, s, with_end(args[2], length(known)))])
+        held = of_known!(b, getindex, Any[array, only(index)])
         held === nothing || return held
     end
-    inside = copy(s)
-    index = map(enumerate(args[2:end])) do (k, i)
-        i === :(:) && return GlobalRef(Base, :(:))
-        lower!(b, inside, with_end(i, args[1], k, length(args) - 1))
-    end
+    index === nothing && (index = lower_indices!(b, s, args[1], array, args[2:end]))
     why = why_an_index_writes(b, Any[array; index])
     why === nothing || refuse("an index", why)
     just_written = written_there(b, array, index)
@@ -562,6 +575,18 @@ function lower_read!(b::Builder, s::Scope, args)
     column === nothing || length(index) != ndims(atom_type(b, array)) || !all(i -> (T = atom_type(b, i); T <: Integer && T !== Bool), index) ||
         return write!(b, getindex, column[1], index..., column[2])
     read_at!(b, array, index...)
+end
+lower_index!(b::Builder, s::Scope, i) = i === :(:) ? GlobalRef(Base, :(:)) : lower!(b, s, i)
+# In `f(x)[end]` Julia has the array already when it comes to `end`. Of an array with a name it asks the name.
+function lower_indices!(b::Builder, s::Scope, x, array, places)
+    name = x isa Symbol ? x : gensym(:array)
+    x isa Symbol || (s.names[name] = array)
+    index = Any[]
+    for (k, i) in enumerate(places)
+        push!(index, lower_index!(b, s, with_end(i, name, k, length(places))))
+    end
+    x isa Symbol || delete!(s.names, name)
+    index
 end
 with_end(x, array, k, n) = x
 with_end(x::Symbol, array, k, n) = x !== :end ? x :

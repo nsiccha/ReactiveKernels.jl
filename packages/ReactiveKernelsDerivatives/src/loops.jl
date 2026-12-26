@@ -180,23 +180,23 @@ function assigned_names!(names, x::Expr)
             name = bound_name(target)
             name === nothing || name in names || push!(names, name)
         end
-    elseif x.head === :let
-        # What its head binds or its body declares `local` is its own.
-        bindings = Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]]
-        own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))),
-            local_names!(Set{Symbol}(), x.args[2]))
-        foreach(n -> n in own || n in names || push!(names, n), assigned_names!(Symbol[], x.args[2]))
-        return names
-    elseif x.head === :for
-        own = local_names!(Set{Symbol}(), x.args[2])
-        foreach(v -> variables!(own, Meta.isexpr(v, :(=), 2) ? v.args[1] : nothing),
-            Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]])
-        foreach(n -> n in own || n in names || push!(names, n), assigned_names!(Symbol[], x.args[2]))
+    elseif x.head === :let || x.head === :for
+        # What its head binds or its body declares `local` is its own. What a part of the head computes runs before that
+        # part binds its name: in `for k in (k += 1; 1:k)` the first `k` is the one outside.
+        own = Set{Symbol}()
+        outside!(part) = foreach(n -> n in own || n in names || push!(names, n), assigned_names!(Symbol[], part))
+        for a in (Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]])
+            Meta.isexpr(a, :(=), 2) && !Meta.isexpr(a.args[1], (:call, :where)) && outside!(a.args[2])
+            x.head === :for ? variables!(own, Meta.isexpr(a, :(=), 2) ? a.args[1] : nothing) : (n = bound_name(a); n === nothing || push!(own, n))
+        end
+        local_names!(own, x.args[2])
+        outside!(x.args[2])
         return names
     end
     foreach(a -> assigned_names!(names, a), x.args)
     names
 end
+sets_or_writes(x) = !isempty(assigned_names!(Symbol[], x)) || !isempty(written_names!(Set{Symbol}(), x))
 variables!(names, x) = names
 variables!(names, x::Symbol) = push!(names, x)
 variables!(names, x::Expr) = (foreach(a -> variables!(names, a), x.args); names)
@@ -233,6 +233,9 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     own = local_names!(Set{Symbol}(), body)
     variables!(own, spec.args[1])
     any(in(keys(declared_types(body, own))), variables!(Set{Symbol}(), spec.args[1])) && refuse("a type declared for the variable of a loop")
+    # Before the first pass: what this sets, the loop starts with.
+    read = Any[]
+    passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2], read)
     carried = filter(n -> haskey(s.names, n) && !(n in own), assigned_names!(Symbol[], body))
     seeds = Any[s.names[n] for n in carried]
     for (n, a) in zip(carried, seeds)
@@ -241,8 +244,6 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     end
     filled = intersect(carried, filled_names!(Set{Symbol}(), body))
     foreach(n -> not_shared(b, s, n, s.names[n]), filled)
-    read = Any[]
-    passes, bind! = each_pass!(b, s, spec.args[1], spec.args[2], read)
     # `x .= …` gives `x` another vector here, and the loop would go on with the entries of the old one.
     for n in filled, each in read
         isdisjoint(memory(b, s.names[n]), memory(b, each)) ||
