@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.383
+
+- The compiled code of the JAX printer survives loading SparseArrays, StaticArrays,
+  CategoricalArrays, DataStructures, JSON or ReactiveKernelMethods, and a package
+  that compares its own type with a `Symbol`, as NLopt does. ReactiveKernelMethods
+  compiles its NUTS code in advance, where its preference `nuts_workload` is on. The
+  first JAX text of that sampler then takes 5.4 s instead of about 50 s with those
+  five packages loaded, and 1.5 s without them. ReactiveKernels itself compiles no
+  JAX text in advance, and the first one of a small kernel still takes 50 s. No
+  generated text changes.
+- The compiled code of the C++ printer also survives the methods that JSON and
+  DataStructures add to `lastindex`, `append!`, `resize!`, `keys` and
+  `IteratorSize`. In 0.2.287 it survived only those for `zip` and `foreach`.
+
 ## 0.2.382
 
 - `writes_directly(write!)` tells whether a writer from `prepare_into` can

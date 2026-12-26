@@ -90,8 +90,8 @@ _stable_lazy_node(ex) = ex isa Expr && ex.head === :call && length(ex.args) >= 2
 # Whether a lazy node of `ex` broadcasts a name of `bound`.
 function _stable_local_callee(ex, bound::Set{Symbol})
     ex isa Expr && !(ex.head in _STABLE_OPAQUE) || return false
-    _stable_lazy_node(ex) && ex.args[2] isa Symbol && ex.args[2] in bound && return true
-    any(a -> _stable_local_callee(a, bound), ex.args)
+    _stable_lazy_node(ex) && _symbol_in(ex.args[2], bound) && return true
+    _any_of(a -> _stable_local_callee(a, bound), ex.args)
 end
 function _stable_lazy_callees(ex, mod::Module)
     ex isa Expr || return ex
@@ -195,7 +195,7 @@ function _stable_producer(scope, p::Plan, v::Value)
 end
 # Whether recipe `r` gives its one input a new name (`p = b`).
 _stable_renames(r::Recipe) = r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
-    length(r.inputs) == 1 && _recipe_source_names(r) == [r.source]
+    length(r.inputs) == 1 && Any[r.source] == Any[_recipe_source_names(r)...]
 # Whether recipe `r` can go once nothing reads its value, as a statement of the
 # native program does (`_rw_drop_dead!`): a call of a pure, total inner function
 # of the rules (`exp.(a)`), or a new name for a value. Kept, its reverse could
@@ -225,7 +225,7 @@ function _stable_qualify_callees(ex, mod::Module, bound)
     args = Any[_stable_qualify_callees(a, mod, bound) for a in ex.args]
     called = ex.head === :call && !isempty(args) ||
              ex.head === :. && length(args) == 2 && args[2] isa Expr && args[2].head === :tuple
-    called && args[1] isa Symbol && !(args[1] in bound) && isdefined(mod, args[1]) &&
+    called && args[1] isa Symbol && !_symbol_in(args[1], bound) && isdefined(mod, args[1]) &&
         (args[1] = GlobalRef(mod, args[1]))
     Expr(ex.head, args...)
 end

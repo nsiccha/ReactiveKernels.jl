@@ -49,7 +49,7 @@ function _jax_derivative(ctx::_JaxContext, g::ADDerivativeKernel, owner, plan::P
         join(names, ", "), ")", operand === nothing ? "" : " and then " * operand, "; got ",
         length(args), _jax_where(ctx))
     active = _ad_kernel_active_names(g)
-    indices = Int[findfirst(==(name), names) for name in active]
+    indices = Int[findfirst(n -> n === name, names) for name in active]
     points = args[indices]
     for (name, point) in _zip(active, points)
         !point.static && _jax_float_tree(point.T) || _jax_error("the active argument `", name,
@@ -176,7 +176,7 @@ function _jax_directions(ctx, g::ADDerivativeKernel, points, direction::_PyVal)
     A isa Symbol && (_jax_check_tangent(ctx, g, only(points), direction, "direction");
                      return [direction])
     S = _jax_argument_type(direction)
-    S isa Type && S <: NamedTuple && isconcretetype(S) && Set(fieldnames(S)) == Set(A) ||
+    S isa Type && S <: NamedTuple && isconcretetype(S) && _symbol_set(fieldnames(S)) == _symbol_set(A) ||
         _jax_error("the direction of an ad_value_and_pushforward_kernel with active = ", A,
                    " is a record with the fields ", join(A, ", "), "; got a `", S, "`", _jax_where(ctx))
     direction = _jax_bind!(ctx, :direction, direction)
@@ -286,14 +286,14 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
     active = _ad_kernel_active_names(op)
     data = Bool[!(body.have[i].name in active) && canon_id(g, r.inputs[i].id) in dependent
                 for i in 1:count]
-    any(data) || return nothing
+    _any_of(identity, data) || return nothing
     bound = Set{ValueId}(canon_id(cg, body.have[i].id) for i in eachindex(data) if data[i])
     pre, _, _ = _partial_split(body, bound)
     # The recipes that read a data argument, directly or through each other.
     reach = copy(bound)
     targets = Recipe[]
     for x in pre
-        any(v -> canon_id(cg, v.id) in reach, x.inputs) || continue
+        _any_of(v -> canon_id(cg, v.id) in reach, x.inputs) || continue
         push!(targets, x)
         _each(o -> push!(reach, canon_id(cg, o.id)), x.outputs)
     end
@@ -304,7 +304,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
     needed = Set{ValueId}(canon_id(cg, v.id) for x in targets for v in x.inputs)
     for x in Iterators.reverse(pre)
         x.id in selected && continue
-        any(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
+        _any_of(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
         push!(selected, x.id)
         _each(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
     end
@@ -314,7 +314,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
     rest = Recipe[]
     for x in Iterators.reverse(body.recipes)
         x.id in target_ids && continue
-        any(o -> canon_id(cg, o.id) in need, x.outputs) || continue
+        _any_of(o -> canon_id(cg, o.id) in need, x.outputs) || continue
         push!(rest, x)
         _each(v -> push!(need, canon_id(cg, v.id)), x.inputs)
     end
@@ -333,7 +333,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
     read = Set{ValueId}(canon_id(cg, v.id) for x in computed for v in x.inputs)
     inputs = Int[i for i in eachindex(data) if data[i] && canon_id(cg, body.have[i].id) in read]
     values = Value[Value(v.name, Any) for v in frontier]
-    prefix = Recipe(_jax_ad_prefix_id(r.id), Tuple(r.inputs[i] for i in inputs), Tuple(values),
+    prefix = Recipe(_jax_ad_prefix_id(r.id), _tuple(r.inputs[i] for i in inputs), Tuple(values),
                     _JaxADPrefix(_partial_subplan(body, Value[body.have[i] for i in inputs],
                                                   frontier, computed)),
                     0.0, nothing, false)
@@ -341,7 +341,7 @@ function _jax_ad_split(g::Graph, r::Recipe, dependent::Set{ValueId}, helper_name
     # a data record whose every read `prepare_data` computed stays there.
     kept = Int[i for i in eachindex(body.have) if body.have[i].name in active ||
                canon_id(cg, body.have[i].id) in need]
-    call = Recipe(r.id, (Tuple(r.inputs[i] for i in kept)..., values..., trailing...), r.outputs,
+    call = Recipe(r.id, (_tuple(r.inputs[i] for i in kept)..., values..., trailing...), r.outputs,
                   _JaxADCall(op, _partial_subplan(body, Value[body.have[kept]; frontier], body.want, rest)),
                   r.cost, r.cse_key, r.effectful, r.source)
     (; prefix, call)

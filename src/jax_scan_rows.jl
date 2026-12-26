@@ -58,10 +58,10 @@ function _jax_subject_scan_schedule!(ctx, lengths)
 end
 
 function _jax_record_axes(ctx, body, inputs, mapped)
-    any(r -> r.op isa _AuthoredScanOp, body.recipes) || return nothing
-    map(inputs, mapped) do input, rows
+    _any_of(r -> r.op isa _AuthoredScanOp, body.recipes) || return nothing
+    _vector(Any, _zip(inputs, mapped)) do (input, rows)
         rows && input.T isa Type && input.T <: AbstractVector{<:AbstractVector{<:Number}} || return nothing
-        flat = get(ctx.scope.flat_positions, input.extent, nothing)
+        flat = get(ctx.scope.flat_positions, input.extent::String, nothing)
         (flat === nothing || flat == _JAX_FULL_ROWS || flat.prefix != 0) && return nothing
         (total = flat.total, subjects = _py_atom(input.extent) * ".shape[0]", key = _jax_ragged_port(ctx, input))
     end
@@ -72,16 +72,16 @@ end
 # at the same point in the subject program, including preceding checks.
 function _jax_record_plate_call(ctx, p, recipe, E, inputs, mapped, cell, args)
     ctx.mod.layout === :padded && _jax_numeric_tuple(E) && count(mapped) == 1 || return nothing
-    (recipe.effectful || any(r -> r.effectful, recipe.op.kernel.plan.recipes)) && return nothing
+    (recipe.effectful || _any_of(r -> r.effectful, recipe.op.kernel.plan.recipes)) && return nothing
     i = findfirst(mapped)
     v = inputs[i]
     plan = get(ctx.mod.helper_names, (:record_axis, ctx.scope, v.code, v.extent), nothing)
     plan === nothing && return nothing
-    all(x -> x.T isa Type && (x.T <: AbstractFloat || x.T <: AbstractArray{<:AbstractFloat}),
+    _all_of(x -> x.T isa Type && (x.T <: AbstractFloat || x.T <: AbstractArray{<:AbstractFloat}),
         inputs[.!mapped]) || return nothing
     length(args) == length(inputs) + 1 || return nothing
     output = canon_id(p.graph, only(recipe.outputs).id)
-    any(r -> r.op isa _AuthoredScanOp && any(x -> canon_id(p.graph, x.id) == output, r.inputs),
+    _any_of(r -> r.op isa _AuthoredScanOp && _any_of(x -> canon_id(p.graph, x.id) == output, r.inputs),
         p.recipes) || return nothing
     _jax_helper!(ctx, "_rk_if_nonempty", _JAX_IF_NONEMPTY)
     f = _jax_helper!(ctx, "_rk_record_plate", _JAX_RECORD_PLATE)
@@ -147,7 +147,7 @@ end
 function _jax_scan_row_guard(scope, table, index)
     rows = scope.scan_rows
     rows === nothing && return nothing
-    table.code in rows.tables && haskey(rows.sequences, index.code) || return nothing
+    (table.code::String) in rows.tables && haskey(rows.sequences, index.code::String) || return nothing
     step = scope.parent
     # The live-step conditional would capture a whole table even for a read
     # made at step scope. Supply that requested row alongside the guarded ones.
@@ -359,7 +359,7 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
     isempty(rows.reads) && return false
     body = join(inner.lines, "\n")
     tokens = Set(m.match for m in eachmatch(_JAX_HISTORY_TOKENS, body))
-    reads = filter(r -> r.token in tokens, rows.reads)
+    reads = filter(r -> r.token in tokens, rows.reads::Vector{_JaxScanRowRead})
     replacements = Dict(r.token => r.fallback for r in reads)
     checks = String[]
     # On a GPU the check copies its predicate to the host mid-program. Drop
@@ -421,10 +421,10 @@ function _jax_scan_row_inputs!(ctx, inner, rows, unpack, seqs, width, extent, pu
         if checked_step
             in_step += 1
         else
-            push!(checks, valid)
+            push!(checks, _field(String, valid))
             if proofs !== nothing
                 proof = _jax_scan_index_proof(ctx, rows, r, guards, extent, limit)
-                proofs = proof === nothing ? nothing : push!(proofs, proof)
+                proofs = proof === nothing ? nothing : push!(proofs, _field(String, proof))
             end
         end
         push!(seqs, values)

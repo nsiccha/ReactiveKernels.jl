@@ -104,6 +104,15 @@ _symbol_haskey(d::AbstractDict{Symbol}, k) = k isa Symbol && haskey(d, k)
 that is not a Symbol."""
 _symbol_get(d::AbstractDict{Symbol}, k, default) = k isa Symbol ? get(d, k, default) : default
 
+"""`a == b` for two pieces of source of unknown type: by `===` where either is a
+Symbol, which is equal to nothing else."""
+_same_source(a, b) = a isa Symbol || b isa Symbol ? a === b : a == b
+
+"""The Symbols of `names` in a new set, filled at run time where inference knows
+only that `names` is a collection: DataStructures extends `iterate` of a set
+whose element type is unknown."""
+_symbol_set(names) = Base.inferencebarrier(_push_each!)(Set{Symbol}(), names)::Set{Symbol}
+
 """`Dict{Symbol,V}(pairs)` for pairs whose keys inference cannot type: a loop
 that asserts each key a Symbol. `Dict`'s own constructor converts such a key
 and then compares it with the original by `isequal(::Symbol, ::Any)`."""
@@ -122,6 +131,40 @@ cannot type, it dispatches that comparison at run time, which no other
 package's `==` method invalidates. Never use it against a collection of
 Symbols: there an untyped key is the edge `_symbol_in` removes."""
 _untyped(@nospecialize(x)) = Base.inferencebarrier(x)
+
+# A table keyed by values of several types, such as `:layout` beside
+# `(:helper, name)`. `Dict{Any,V}` compares the key asked for, whose type the
+# caller knows, with a stored one of unknown type: `isequal(::Tuple{Symbol,String},
+# ::Any)`, which CategoricalArrays' `==` methods invalidate, and with it the
+# caller. Here both keys are of unknown type to the compiler, which records no
+# method then, and the lookup is compiled once for every type of key.
+struct _AnyKey
+    value::Any
+end
+Base.hash(k::_AnyKey, h::UInt) = Base.inferencebarrier(hash)(k.value, h)::UInt
+Base.isequal(a::_AnyKey, b::_AnyKey) = Base.inferencebarrier(isequal)(a.value, b.value)::Bool
+Base.:(==)(a::_AnyKey, b::_AnyKey) = isequal(a, b)
+
+"""A dictionary whose keys have several types, looked up at run time."""
+struct _AnyTable <: AbstractDict{Any,Any}
+    entries::Dict{_AnyKey,Any}
+end
+_AnyTable() = _AnyTable(Dict{_AnyKey,Any}())
+Base.length(t::_AnyTable) = length(t.entries)
+Base.copy(t::_AnyTable) = _AnyTable(copy(t.entries))
+function Base.iterate(t::_AnyTable, state...)
+    next = iterate(t.entries, state...)
+    next === nothing && return nothing
+    entry, state = next
+    return Pair{Any,Any}(entry.first.value, entry.second), state
+end
+Base.haskey(t::_AnyTable, @nospecialize(key)) = haskey(t.entries, _AnyKey(key))
+Base.get(t::_AnyTable, @nospecialize(key), @nospecialize(default)) = get(t.entries, _AnyKey(key), default)
+Base.getindex(t::_AnyTable, @nospecialize(key)) = t.entries[_AnyKey(key)]
+Base.setindex!(t::_AnyTable, @nospecialize(value), @nospecialize(key)) = (t.entries[_AnyKey(key)] = value; t)
+Base.get!(t::_AnyTable, @nospecialize(key), @nospecialize(default)) = get!(t.entries, _AnyKey(key), default)
+Base.get!(f::Function, t::_AnyTable, @nospecialize(key)) = get!(f, t.entries, _AnyKey(key))
+Base.delete!(t::_AnyTable, @nospecialize(key)) = (delete!(t.entries, _AnyKey(key)); t)
 
 """The type of each input of `p` by canonical id, `types` in `p.have` order."""
 function _have_types(p::Plan, types)
@@ -204,10 +247,11 @@ end
 
 """`unique(itr)` as a loop, for elements inference cannot type."""
 function _unique(itr)
-    found, seen = Any[], Set{Any}()
+    found, seen = Any[], Set{_AnyKey}()
     for x in itr
-        x in seen && continue
-        push!(seen, x)
+        key = _AnyKey(x)
+        key in seen && continue
+        push!(seen, key)
         push!(found, x)
     end
     return found
@@ -215,9 +259,9 @@ end
 
 """`unique!(f, list)` as a loop, for keys inference cannot type."""
 function _unique!(f, list::Vector)
-    kept, seen = 0, Set{Any}()
+    kept, seen = 0, Set{_AnyKey}()
     for k in eachindex(list)
-        key = f(list[k])
+        key = _AnyKey(f(list[k]))
         key in seen && continue
         push!(seen, key)
         list[kept += 1] = list[k]
@@ -246,6 +290,21 @@ end
 
 """`ntuple(f, n)` for a count only known at run time."""
 _ntuple(f, n::Integer) = _tuple(f(i) for i in 1:n)
+
+"""`T[f(x) for x in itr]`, or `T[x for x in itr]`. A comprehension or a `map`
+whose element type inference does not know widens its result as it goes, with the
+`similar` that CategoricalArrays extends, and a typed comprehension calls
+`convert(T, ::Any)`, which it extends for strings and numbers. Here an element
+that is not a `T` yet, such as a `SubString` for a `String`, is converted at run
+time (`_field`)."""
+function _vector(f, ::Type{T}, itr) where {T}
+    out = T[]
+    for x in itr
+        push!(out, _field(T, f(x)))
+    end
+    return out
+end
+_vector(::Type{T}, itr) where {T} = _vector(identity, T, itr)
 
 """`t[idx]` for a tuple `t` whose element types inference cannot know, `idx` a
 vector of indices or a mask. Base's `getindex(::Tuple, ::AbstractVector)`

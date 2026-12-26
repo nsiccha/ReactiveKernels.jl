@@ -14171,7 +14171,8 @@ function _prepare_selected_nonallocating(selection::_NonallocatingSelection, pla
 end
 
 # The MutatingFunctions extension supplies the method.
-_bound_prepare_nonallocating(args...; kwargs...) = prepare_nonallocating(args...; kwargs...)
+_bound_prepare_nonallocating(args...; kwargs...) =
+    Base.inferencebarrier(prepare_nonallocating)(args...; kwargs...)
 
 # `prepare` without the type-stability check, for a program RK runs once while
 # it prepares another (the data-only prefix of a bound preparation): its values

@@ -7,8 +7,11 @@
 _jax_position(@nospecialize(T)) = T isa Type && T <: CartesianIndex && isconcretetype(T)
 _jax_positions(@nospecialize(T)) = T isa Type && T <: AbstractArray && _jax_position(eltype(T))
 
+# The number of axes of a position type. StaticArrays extends `length` of a type.
+_jax_position_axes(@nospecialize(T)) = _runtime_call(length, T)::Int
+
 # The types of the columns that hold entries of type `E`.
-_jax_column_types(@nospecialize(E)) = _jax_position(E) ? ntuple(_ -> Int, length(E)) : fieldtypes(E)
+_jax_column_types(@nospecialize(E)) = _jax_position(E) ? ntuple(_ -> Int, _jax_position_axes(E)) : fieldtypes(E)
 
 const _JAX_FIRST_EXTREME = raw"""
 def _rk_first_extreme(x, axis, largest):
@@ -92,7 +95,7 @@ function _jax_call_keywords(ctx::_JaxContext,
         _jax_call(ctx, tuple, [_jax_at_positions(ctx, x, N == 1 ? [at] : _jax_position_columns(at)), at])
 end
 
-_jax_position_columns(at::_PyVal) = [_jax_column(at, k) for k in 1:length(eltype(at.T))]
+_jax_position_columns(at::_PyVal) = _vector(k -> _jax_column(at, k), _PyVal, 1:_jax_position_axes(eltype(at.T)))
 
 # `x[at]`: the entry at each position. The positions `x`'s own `argmin` gave
 # (`checked = false`) lie inside it.
@@ -108,17 +111,17 @@ function _jax_position_read(ctx::_JaxContext, x::_PyVal, i::_PyVal; target::Bool
     single || _jax_positions(i.T) || return nothing
     target && _jax_error("writing at a `", i.T, "` has no JAX translation; write with one integer per axis",
                          _jax_where(ctx))
-    length(single ? i.T : eltype(i.T)) == ndims(x.T) ||
+    _jax_position_axes(single ? i.T : eltype(i.T)) == ndims(x.T)::Int ||
         _jax_error("indexing a rank-", ndims(x.T), " array with a `", i.T, "`", _jax_where(ctx))
     i = _jax_bind!(ctx, :positions, i)
-    single && return _jax_index(ctx, x, [_jax_position_entry(i, k) for k in 1:ndims(x.T)])
+    single && return _jax_index(ctx, x, [_jax_position_entry(i, k) for k in 1:(ndims(x.T)::Int)])
     _jax_at_positions(ctx, x, _jax_position_columns(i); checked = true)
 end
 _jax_position_entry(i::_PyVal, k::Integer) = _PyVal(_py_atom(i.code) * "[" * string(k - 1) * "]", Int)
 
 # `getindex.(at, k)` of an array of positions.
 function _jax_position_column(ctx::_JaxContext, at::_PyVal, k::_PyVal)
-    _jax_int_literal(k) && 1 <= parse(Int, k.code) <= length(eltype(at.T)) ||
+    _jax_int_literal(k) && 1 <= parse(Int, k.code) <= _jax_position_axes(eltype(at.T)) ||
         _jax_error("`getindex.(at, k)` of an array of positions needs a literal axis `k`", _jax_where(ctx))
     _jax_column(at, parse(Int, k.code))
 end
