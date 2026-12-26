@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.9
+
+- **New:** a plate cell with a scan can read its own vector of positions
+  from a shared column of equal-length, nonempty integer vectors.
+
 ## 0.1.8
 
 - **Fixed:** a standalone scan step can use `x[1:m]`, `x[1:(m + 1)]` and

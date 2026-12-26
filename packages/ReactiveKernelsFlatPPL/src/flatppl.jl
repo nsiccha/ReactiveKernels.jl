@@ -1805,6 +1805,14 @@ struct CellSeries <: CellOperand
     width::Int
     fields::Union{Nothing,Tuple}
 end
+# A column of index vectors. The bounds hold for every entry of every
+# block, so they also hold after a cell chooses its block by position.
+struct IndexSeries <: CellOperand
+    code::String
+    n::Int
+    width::Int
+    bounds::Tuple{Int,Int}
+end
 # The rows or the columns of a matrix, one vector per cell. The Julia type of
 # one of them selects the method of a helper.
 struct MatrixSlices <: CellOperand
@@ -1813,9 +1821,10 @@ struct MatrixSlices <: CellOperand
     width::Int
     julia_type::Type
 end
-const Series = Union{CellSeries,MatrixSlices}
+const Series = Union{CellSeries,IndexSeries,MatrixSlices}
 Base.print(io::IO, x::Series) = print(io, x.code)
 rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields)
+rename(x::IndexSeries, code) = IndexSeries(code, x.n, x.width, x.bounds)
 rename(x::MatrixSlices, code) = MatrixSlices(code, x.n, x.width, x.julia_type)
 
 # A FlatPPL program changes no array, so a copy has the text of its original.
@@ -1868,6 +1877,7 @@ function series_arg(x::CellSeries, name)
     ScanRows(name, positions, x.width, nothing)
 end
 series_arg(x::MatrixSlices, name) = Term(name, Float64, x.width, nothing, false, x.julia_type)
+series_arg(x::IndexSeries, name) = Term(name, Int, x.width, x.bounds)
 
 # Project the scan once before broadcasting. The target batches a record
 # of vectors, so each returned column must be an explicit array.
@@ -1914,10 +1924,10 @@ function scan_argument!(ctx, inner, x::DiscreteMatrix, name, whole)
 end
 
 function scan_argument!(ctx, inner, x::CellInput{Vector{Int}}, name, whole)
-    (x.mapped || whole) && unsupported("a cell that needs whole arrays cannot take this operand")
+    x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
     blocks, width = uniform_blocks(x, length.(x.data))
-    push!(inner.cell.actual, blocks)
-    Term(name, Int, width, extrema(Iterators.flatten(x.data)))
+    column = IndexSeries(blocks, x.n, width, extrema(Iterators.flatten(x.data)))
+    scan_argument!(ctx, inner, column, name, whole)
 end
 
 function scan_argument!(ctx, inner, x::CellValues, name, whole)
