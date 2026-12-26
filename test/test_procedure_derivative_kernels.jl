@@ -905,6 +905,46 @@ end
     @test_throws TypeError prepare(gives_a_matrix; have = (:q, :on), want = :out)([1.0, 2.0], true)
 end
 
+# In a density, whose arrays are not stored: a view, a view of one, types that steps keep, and data
+# that are no `Array`.
+@kernel density_of_view(q::V) = begin; lp = view(q, 1:2) isa SubArray ? sum(abs2, q) : sum(q); end
+@kernel density_of_views(q::V) = begin; lp = parent(view(view(q, 1:2), 1:1)) isa Vector ? sum(abs2, q) : sum(q); end
+@kernel density_of_types(q::V) = begin
+    part = typeof(view(q, 1:2))
+    whole = typeof(q)
+    lp = part == whole ? sum(q) : sum(abs2, q)
+end
+@kernel density_of_data(q::V, data) = begin
+    lp = (data isa Vector ? 1.0 : 2.0) * sum(abs2, q) + (typeof(data) == typeof(q) ? 1.0 : 3.0) * sum(q)
+end
+@testset "questions in a density about arrays that are no `Array` in Julia" begin
+    gradient_of(k; kw...) = ad_value_and_gradient_kernel(k, AutoEnzyme(); active = :q, want = :lp, kw...)
+    for k in (density_of_view, density_of_views, density_of_types)
+        g = gradient_of(k)
+        @kernel with_slope(q::V) = begin
+            both = g(q)
+            out::Float64 = both[1] + 10 * sum(both[2])
+        end
+        p = method(with_slope, [:q => V], :out; types = (; out = Float64))
+        q = Q[:, 1]
+        @test interpret(p, q) == sum(abs2, q) + 20 * sum(q)
+        same_as_julia(p, (Q,), (zeros(3),); named = false, allocates = true)
+    end
+    g = gradient_of(density_of_data)
+    @kernel with_data(q::V, data) = begin
+        both = g(q, data)
+        out::Float64 = both[1] + 10 * sum(both[2])
+    end
+    for data in (DATA, view(DATA, 1:2), LinearAlgebra.Symmetric([1.0 2.0; 2.0 3.0]))
+        c = KernelCallee(with_data; have = (:q,), want = :out, bound = (; data))
+        p = Procedure(:evaluate; inputs = [:q => V], outputs = (:out,), types = (; out = Float64), body = [Call(:out, c, (:q,))])
+        a, b = data isa Vector ? (1.0, 1.0) : (2.0, 3.0)
+        q = Q[:, 1]
+        @test interpret(p, q) == a * sum(abs2, q) + b * sum(q) + 10 * (2a * sum(q) + 2b)
+        same_as_julia(p, (Q,), (zeros(3),); named = false, allocates = true)
+    end
+end
+
 @testset "questions for the type of an array give Julia's answer in storage" begin
     @kernel by_position(q::V, k::Int) = begin
         out::Float64 = ASKS_BEHIND[k][](q)

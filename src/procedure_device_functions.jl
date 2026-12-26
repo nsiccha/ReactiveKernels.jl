@@ -395,9 +395,13 @@ _asking_method(m, level) = (asks = _AsksFor{level == 1}(); _TracedMethod{m.signa
 # What a method asks where its code stays as it is: 0 nothing, 1 the type of the entries of an
 # array, 2 more. And with all marked functions that it reaches.
 _own_level(m, body = _native_body(m)) = _method_left(m, body, _type_variables!(Any[], m.signature)) || any(((g, _),) -> _takes_both(g), m.read.uses) ? 2 : Int(_method_asks(m, body))
-# Whether a function has a method for an `Array` and one for others, which a plain call with
-# an array of the arena reaches in place of the first.
-_takes_both(@nospecialize(f)) = f isa Function && !_ours_or_julias(_module_of(f)) && (only = map(m -> _only_julias(m.sig), collect(methods(f))); any(only) && !all(only))
+# Whether a function has a method for an `Array` and another one that takes it too, which a plain
+# call with an array of the arena reaches in place of the first.
+function _takes_both(@nospecialize(f))
+    f isa Function && !_ours_or_julias(_module_of(f)) || return false
+    signatures = Any[m.sig for m in methods(f)]
+    any(S -> _only_julias(S) && any(O -> !_only_julias(O) && typeintersect(S, O) !== Union{}, signatures), signatures)
+end
 _level(m, known) = maximum(g -> _level_of(g, known), _called_by(m); init = _own_level(m))
 _called_by(m) = Any[g for (g, _) in m.read.uses if g isa Function && !_ours_or_julias(_module_of(g))]
 function _level_of(@nospecialize(f), known)

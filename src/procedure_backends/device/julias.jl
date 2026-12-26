@@ -268,13 +268,25 @@ end
 @inline julias_keytype(x) = _of_julias(keytype, x)
 @inline julias_promote_typeof(xs...) = promote_type(map(julias_type, xs)...)
 @inline julias_applicable(f, xs...) = any(x -> _names_ours(typeof(x)), xs) ? hasmethod(f, Tuple{map(julias_Typeof, xs)...}) : applicable(f, xs...)
-@inline julias_ismutable(x) = x isa DeviceArray || x isa ArrayList || ismutable(x)
+@inline julias_invoke(f, T, xs...; keywords...) = _gives_array(xs) ? _needs_julias("the code calls a method for the types that arrays have in Julia") : invoke(f, T, xs...; keywords...)
+@inline @generated function julias_ismutable(x)
+    _names_ours(x) || return :(ismutable(x))
+    J = _in_julia(x, false)
+    J isa DataType ? ismutabletype(J) : :(_needs_julias("the code asks whether a value can change that can have another type in Julia"))
+end
+@inline julias_isimmutable(x) = !julias_ismutable(x)
 @inline julias_isbits(x) = !(x isa DeviceArray || x isa ArrayList) && isbitstype(julias_type(x))
 @inline @generated function julias_sizeof(x)
     (x <: Type || !_names_ours(x)) && return :(sizeof(x))
     J = _one_in_julia(x)
     J !== nothing && J <: Union{Array,SubArray} ? :(length(x) * Base.elsize($J)) : :(_needs_julias("the code asks for the size in memory of a value that can have another one in Julia"))
 end
+# The text of an array is that of its entries, and where a matrix has none, that of its type.
+# That of a list, or of a `Ref`, has the type too.
+Base.show(io::IO, x::Union{DeviceArray,Wrapped}) = ndims(x) > 1 && isempty(x) ? _text_with_type() : invoke(show, Tuple{IO,AbstractArray}, io, x)
+Base.show(::IO, ::ArrayList) = _text_with_type()
+Base.show(::IO, ::Base.RefValue{<:Union{DeviceArray,Wrapped,ArrayList}}) = _text_with_type()
+_text_with_type() = _needs_julias("the code writes a text with the type of an array")
 # A function that tells how an array is made, as in a text with its type: only Julia's own array can answer.
 struct OfJulias{F} <: Function
     f::F
@@ -282,7 +294,8 @@ end
 @inline (a::OfJulias)(xs::Vararg{Any,N}; keywords...) where {N} =
     _gives_array(xs) ? _needs_julias("the code asks how an array is made, or for a text that can tell it") : a.f(xs...; keywords...)
 const julias_summary, julias_repr, julias_show = OfJulias(summary), OfJulias(repr), OfJulias(show)
-const julias_nfields, julias_propertynames = OfJulias(nfields), OfJulias(propertynames)
+const julias_nfields, julias_propertynames, julias_hasproperty = OfJulias(nfields), OfJulias(propertynames), OfJulias(hasproperty)
+const julias_isdefined, julias_own_size, julias_whole_size = OfJulias(isdefined), OfJulias(Core.sizeof), OfJulias(Base.summarysize)
 
 """
     unread(f, arguments...)

@@ -28,8 +28,9 @@ end
 
 # In place of these functions of Julia, those that tell a type as Julia has it.
 const _ANSWERS = (typeof => :julias_type, isa => :julias_isa, Core.Typeof => :julias_Typeof, eltype => :julias_eltype, Base.valtype => :julias_valtype,
-    Base.keytype => :julias_keytype, Base.promote_typeof => :julias_promote_typeof, applicable => :julias_applicable, ismutable => :julias_ismutable, isbits => :julias_isbits,
-    sizeof => :julias_sizeof, summary => :julias_summary, repr => :julias_repr, show => :julias_show, nfields => :julias_nfields, propertynames => :julias_propertynames)
+    Base.keytype => :julias_keytype, Base.promote_typeof => :julias_promote_typeof, applicable => :julias_applicable, invoke => :julias_invoke, ismutable => :julias_ismutable, isbits => :julias_isbits,
+    isimmutable => :julias_isimmutable, sizeof => :julias_sizeof, Core.sizeof => :julias_own_size, Base.summarysize => :julias_whole_size, summary => :julias_summary,
+    repr => :julias_repr, show => :julias_show, nfields => :julias_nfields, propertynames => :julias_propertynames, hasproperty => :julias_hasproperty, isdefined => :julias_isdefined)
 _answer_to(@nospecialize(f)) = f isa Function ? (k = findfirst(p -> first(p) === f, _ANSWERS); k === nothing ? nothing : GlobalRef(ProceduresDevice, last(_ANSWERS[k]))) : nothing
 # A function of someone's own that no code here has read.
 _is_unread(@nospecialize(f)) = f isa Function && !(f isa Union{_Fill,RuntimeGeneratedFunctions.RuntimeGeneratedFunction}) && !_ours_or_julias(_module_of(f)) && isempty(_sources_of(f, IdDict{Any,Any}()).methods)
@@ -155,10 +156,8 @@ _found_at(asks, @nospecialize(x), n = nothing) = x isa Function && asks(x, ident
 _found_at(asks, x::Union{Tuple,NamedTuple}, n = nothing) = _first_found(y -> _found_at(asks, y), x)
 _found_at(asks, child::_KernelPreparedChild, n = nothing) = _found_at(asks, child.kernel)
 function _found_at(asks, child::_KernelSignatureCallable, n = nothing)
-    asks === _compares_types && for f in child.signature.defaults
-        _default_asks(f) && return f
-    end
-    _found_at(asks, child.target, _parameter_count(child.signature))
+    default = _first_found(f -> asks(QuoteNode(f), identity) ? f : nothing, child.signature.defaults)
+    default === nothing ? _found_at(asks, child.target, _parameter_count(child.signature)) : default
 end
 _found_at(asks, k::PreparedKernel, n = nothing) = _first_found(((f, r),) -> _found_in_step(asks, f, r), zip(k.callables, k.lowered_recipes))
 function _first_found(f, values)
@@ -273,8 +272,9 @@ _asks_left(ex, value) = _compares_types(ex, value) || _is_unanswered(ex, value)
 _is_unanswered(ex, value) = _names_a_type(ex) || _catches(ex) ||
     (ex isa Expr ? _isa_left(ex, value) || _size_left(ex, value) || Meta.isexpr(ex, :., 2) && _is_firm(value(ex)) : _is_firm(ex isa Function ? ex : value(ex)))
 _takes_by_type(ex, value) = Meta.isexpr(ex, (:function, :(=)), 2) && _names_a_type(_with_argument_types(ex))
-# All that have an answer here, but these two (`_asks_but_for`) and those for the type of the entries.
-_is_firm(@nospecialize(f)) = _answer_to(f) !== nothing && !any(g -> g === f, (isa, sizeof, eltype, Base.valtype, Base.keytype))
+# All that have an answer here, but the first two (`_asks_but_for`), those for the type of the
+# entries, and those that code asks of its records and modules.
+_is_firm(@nospecialize(f)) = _answer_to(f) !== nothing && !any(g -> g === f, (isa, sizeof, eltype, Base.valtype, Base.keytype, hasproperty, isdefined))
 # A call of `isa` with a type by its name and `sizeof` of a type have the same answer in a slot.
 _isa_left(ex, value) = ex.head === :comparison ? any(k -> value(ex.args[k]) === isa && !(value(ex.args[k+1]) isa Type), 2:2:length(ex.args)-1) :
     _asks_but_for(ex -> length(ex.args) != 3 || value(ex.args[3]) isa Type, isa, ex, value)

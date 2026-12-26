@@ -81,16 +81,21 @@ are recorded in the git history only.
   of an array and got that of the method's own storage. The code now gets the type that Julia has,
   as `Vector{Float64}`, wherever it takes it: `typeof(q) == typeof(w)`, a type in a variable, a
   tuple, a list or a dictionary, its name, `f(x::T) where {T}`, a function that gets a type, a child
-  kernel however the code reaches it, and a `@traceable` function. `sizeof(x)`, `summary(x)`,
-  `nfields(x)`, `propertynames(x)` and `repr(MIME"text/plain"(), x)` give Julia's answers too.
+  kernel however the code reaches it, the default of a keyword, as in `child(x; T = typeof(x))`, and a
+  `@traceable` function. A view, a `reshape` of one and bound data that are no `Array` count as what
+  they are, also in a density with a gradient. `sizeof(x)`, `ismutable(x)`, `summary(x)`, `nfields(x)`,
+  `propertynames(x)`, `repr(MIME"text/plain"(), x)` and the text of a matrix without entries give
+  Julia's answers too.
 - In such a method, a kernel that compares the type of an array, as `q isa Vector ? a : b`, no
   longer allocates for that, and a graphics card takes it. The method still runs with Julia's own
   arrays where a type can be another one in Julia (an array of `Bool` can be a `BitArray`), where
   the code asks for a text about an array, where
-  the code that asks also makes a list of views or has both a `try` and a function in it, and where
+  the code that asks also makes a list of views, is bound to data such as a `Symmetric` or a sparse
+  matrix, or has both a `try` and a function in it, and where
   a kernel or function that asks is reached through a value, called with keywords, or called beside a
-  `push!`. It then allocates, and a graphics card refuses it. A function without `@traceable` is
-  not read, so what it asks itself still gets the wrong answer.
+  `push!`. It then allocates, and a graphics card refuses it. Two wrong answers are left: a function
+  without `@traceable` is not read, so what it asks itself is about the storage; and an array that
+  the method itself is given counts as an `Array`, also where it is a view or a `Symmetric`.
 - **Fixed:** in such a method, a `try` with a `catch` in a kernel or in a `@traceable` function could take an error
   that only the storage gives, as that of `f(v::Vector)`, `svd(A)`, `pointer(x)` or `push!(copy(x), 1.0)`, and go on with the value of
   its `catch`. It gave another number than Julia, without an error. The method now runs again with Julia's own arrays.

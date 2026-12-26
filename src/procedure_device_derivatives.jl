@@ -123,9 +123,12 @@ function _slot_form(k::PreparedKernel, around)
     asks = _found_at(_calls_unread, k) === nothing ? _left(known) : something(_compares(k), Some(_left(known)))
     asks === nothing ? ProceduresDevice._with_own_results(form, true) : _leave!(around, asks)
 end
-# One with keywords or defaults binds them as in Julia.
-_slot_form(child::_KernelSignatureCallable, known) =
-    (form = _form_in(child.target, nothing, known); form === nothing ? nothing : _KernelSignatureCallable(form, child.signature))
+# One with keywords or defaults binds them as in Julia, which a default that asks for a type leaves to it.
+function _slot_form(child::_KernelSignatureCallable, known)
+    _leave!(known, _first_found(f -> _default_asks(f) ? f : nothing, child.signature.defaults))
+    form = _form_in(child.target, nothing, known)
+    form === nothing ? nothing : _KernelSignatureCallable(form, child.signature)
+end
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)

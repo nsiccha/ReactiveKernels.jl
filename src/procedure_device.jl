@@ -56,6 +56,9 @@ _holds_special(x::Union{Tuple,NamedTuple}) = any(_holds_special, x)
 _holds_special(x::AbstractArray) = !_is_ordinary(typeof(x))
 _is_ordinary(@nospecialize(T)) = T <: Union{Array,BitArray,AbstractRange} ||
     T <: Union{SubArray,Base.ReshapedArray,PermutedDimsArray} && _is_ordinary(fieldtype(T, :parent))
+# The same for what all slots share. On a graphics card its own arrays are what an `Array` is here.
+_is_special_argument(@nospecialize(T)) = T <: ProceduresDevice.Unstored ? _is_special_argument(T.parameters[3]) : T <: ProceduresDevice.SharedArray && (D = T.parameters[3];
+    ProceduresDevice._on_processor_only(T.parameters[4]) ? !_is_ordinary(D) : D <: AbstractArray && Base.moduleroot(parentmodule(D)) in (Base, LinearAlgebra))
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
 
@@ -579,7 +582,8 @@ end
     end
     callables = :(ProceduresDevice._entries(_with_arena, arena, k.callables))
     positional = _operand_fields(Tuple{args...})
-    _native_body_call_expr(F, :(k.native), Any[:arena, constants, callables, positional...]; boundary = false)
+    call = _native_body_call_expr(F, :(k.native), Any[:arena, constants, callables, positional...]; boundary = false)
+    any(_is_special_argument, args) ? Expr(:block, :(k.asks && ProceduresDevice._needs_julias(_OF_SPECIAL_DATA)), call) : call
 end
 @inline _called_in_gradient(arena, k::_DeviceKernel, arguments...) =
     @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),

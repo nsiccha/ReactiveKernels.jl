@@ -8,6 +8,7 @@ using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using ReactiveKernelsWGSL
 using KernelAbstractions: KernelAbstractions
+using LinearAlgebra: LinearAlgebra
 using Test
 
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -1344,6 +1345,12 @@ device_twice(v::Vector{Float64}) = 2 .* v
         r[1] = 0.0
         y[1]
     end
+    # Of a view Julia makes an array of its own there, as storage does.
+    declared_copy::Float64 = let r = 2 .* x
+        y::Vector{Float64} = view(r, 1:1)
+        r[1] = 0.0
+        y[1] + (y isa Vector ? 10.0 : 20.0)
+    end
     converted::Float64 = let r = 2 .* x, y = convert(Vector{Float64}, r)
         r[1] = 0.0
         y[1]
@@ -1546,7 +1553,7 @@ end
     for (k, want) in ((asks_in_a_try, :asked), (needs_arrays, :asked), (needs_arrays, :compared), (needs_arrays, :asked_any))
         @test launched(on_a_card(k, want)) == ([0, 0], [prepare(k; want)(y, rows) for y in (x, 2x)])
     end
-    @test_throws "only a processor has: `y::Vector{Float64} = r`" on_a_card(needs_arrays, :declared)
+    @test_throws "something for a `Vector{Float64}`" launched(on_a_card(needs_arrays, :declared))
     @test_throws "another one in Julia" launched(on_a_card(needs_arrays, :asked_bits))
     @test_throws "something for a `Vector{Float64}`" launched(on_a_card(needs_arrays, :stored))
 end
@@ -1648,6 +1655,105 @@ end
         fill!(numbers, -1); fill!(y, 0)
         launch!(prepare_device(p, 2; storage = storage_needed(p, x, true), to = DeviceCard), numbers, (y,), ([x 2x], [true, false]))
         @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
+    end
+end
+
+# What Julia has is often no `Array`: a view, a `reshape` of one, what a kernel is bound to, and
+# what it makes from that. Each result is one question.
+@kernel asks_of_parts(q::Vector{Float64}, A::Matrix{Float64}) = begin
+    reshaped = reshape(q, 1, length(q)) isa Matrix ? 1.0 : 2.0
+    in_one = vec(A) isa Vector ? 1.0 : 2.0
+    in_one_type = typeof(vec(A)) == typeof(q) ? 1.0 : 2.0
+    behind = parent(view(q, 1:2)') isa Vector ? 1.0 : 2.0
+    behind_shape = parent(reshape(view(q, 1:4), 2, 2)) isa Vector ? 1.0 : 2.0
+    shape = reshape(view(q, 1:4), 2, 2) isa Matrix ? 1.0 : 2.0
+    shape_of_gaps = typeof(reshape(view(A, 1:2, 1:2), 4)) <: Base.ReshapedArray{Float64,1,<:SubArray,<:Tuple{Any}} ? 1.0 : 2.0
+    shape_of_flipped = typeof(vec(A')) <: Base.ReshapedArray{Float64,1,<:Any,<:Tuple{Any}} ? 1.0 : 2.0
+    bits = reshape(q .> 0.2, 2, 2) isa BitMatrix ? 1.0 : 2.0
+    of_shape = parent(view(reshape(q, 2, 2), :, 1)) isa Matrix ? 1.0 : 2.0
+    in_order = view(A, 1:3) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
+    twice = view(view(q, 1:3), 1:2) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
+    own_bytes = Float64(sizeof(q') + sizeof(A') + sizeof(view(q, 1:2)))
+    text = Float64(length(string(2 .* A[1:0, :])) + length("$(A[1:0, :])") + length(string(A)))
+end
+@kernel asks_of_data(q::Vector{Float64}, data) = begin
+    is_vector = data isa Vector ? sum(q) : -sum(q)
+    is_matrix = data isa Matrix ? sum(q) : -sum(q)
+    is_view = data isa SubArray ? sum(q) : -sum(q)
+    same = typeof(data) == typeof(q) ? sum(q) : -sum(q)
+    twice = 2 .* data isa Array ? sum(q) : -sum(q)
+    turned = typeof(data') <: LinearAlgebra.Adjoint{Float64,<:Array} ? sum(q) : -sum(q)
+    entries = eltype(data) == Float64 ? sum(q) + sum(data) : -sum(q)
+end
+# The cells of a plate, the default of an argument, a marked function that has a value only with
+# Julia's arrays or that calls one for a `Vector`, and functions that never return in a slot.
+@kernel default_asks(x; T = typeof(x), bytes = sizeof(x)) = begin; out = (T == Vector{Float64} ? 1.0 : 2.0) + bytes; end
+@traceable only_with_julias(x) = Float64(length(summary(x)))
+kind_of(x) = 2.0
+kind_of(x::Vector) = 1.0
+@traceable kind_after(x, k) = k == 0 ? kind_of(x) : kind_after(x, k - 1)
+@traceable kind_through(x) = kind_of(x)
+@kernel asks_elsewhere(q::Vector{Float64}, A::Matrix{Float64}) = begin
+    views = sum(c -> c isa Vector ? 1.0 : 2.0, plate(q) do v; view(q, 1:2); end)
+    defaults = length(q) > 1 ? default_asks(q) : 0.0
+    only_julias = only_with_julias(q)
+    after = kind_after(q, 2)
+    through = kind_through(q)
+    summed = sum(x -> (q .> 1.5) isa BitVector ? x : -x, q)
+    multiplied = prod(x -> (q .> 1.5) isa BitVector ? x : -x, q)
+    mapped = sum(map(x -> (q .> 1.5) isa BitVector ? x : -x, q))
+    # Functions of the kernel itself, with the name of a question.
+    own_size = begin
+        sizeof(x) = 3.0
+        sizeof(q)
+    end
+    own_type = begin
+        function typeof(x)
+            x isa Vector ? 5.0 : 6.0
+        end
+        typeof(q)
+    end
+    given_size = begin
+        f(sizeof, x) = sizeof(x)
+        f(sum, q)
+    end
+    # The name of a field or of a keyword is none, and all have the same `sizeof` of a type.
+    names = (; summary = sum(q), sizeof = 2.0).summary + Float64(sizeof(Float64))
+end
+@testset "questions about arrays that are no `Array` in Julia" begin
+    q, A = [0.1, 0.2, 0.3, 0.4], [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    # In a slot of its own twice, and in two slots.
+    function values_of(k, inputs, want; bound = (;))
+        names = [Symbol(:x, i) for i in eachindex(inputs)]
+        p = Procedure(:evaluate; inputs = [n => typeof(x) for (n, x) in zip(names, inputs)], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(k; want, bound), Tuple(names))])
+        alone = prepare_nonallocating(p)
+        numbers, out = fill(-1, 2), zeros(2)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, inputs...)), numbers, (out,), map(Shared, inputs))
+        (alone(inputs...), alone(inputs...), (numbers == [0, 0] ? out : numbers)...), string(alone), (bytes_of(alone, inputs); bytes_of(alone, inputs))
+    end
+    for k in (asks_of_parts, asks_elsewhere), want in k.want_names
+        value = prepare(k; want)(q, A)
+        got, shown, bytes = values_of(k, (q, A), want)
+        @test (want => got) == (want => (value, value, value, value))
+        # What has one answer in every slot takes no heap.
+        want in (:reshaped, :in_one, :behind, :shape, :in_order, :own_size, :own_type, :given_size, :names) &&
+            @test (want, shown, bytes) == (want, "SingleMethod(evaluate)", 0)
+    end
+    datas = (; view = view([1.0, 2.0, 3.0], 1:2), bits = BitVector([1, 0, 1]), symmetric = LinearAlgebra.Symmetric([1.0 2.0; 2.0 3.0]),
+        flipped = [1.0 2.0; 3.0 4.0]', shaped = reshape(view([1.0, 2.0, 3.0, 4.0], 1:4), 2, 2), diagonal = LinearAlgebra.Diagonal([1.0, 2.0]),
+        range = 1.0:3.0, vector = [1.0, 2.0], matrix = [1.0 2.0; 3.0 4.0])
+    for (kind, data) in pairs(datas), want in asks_of_data.want_names
+        value = prepare(asks_of_data; want)(q, data)
+        got, shown, _ = values_of(asks_of_data, (q,), want; bound = (; data))
+        @test (kind, want, got) == (kind, want, (value, value, value, value))
+        kind in (:view, :shaped, :vector, :matrix) && @test (kind, want, shown) == (kind, want, "SingleMethod(evaluate)")
+        # What every slot reads is no copy either.
+        p = Procedure(:evaluate; inputs = [:q => Vector{Float64}, :data => typeof(data)], outputs = (:out,), types = (; out = Float64),
+            body = [Call(:out, KernelCallee(asks_of_data; want), (:q, :data))])
+        numbers, out = fill(-1, 2), zeros(2)
+        data isa AbstractRange || launch!(prepare_device(p, 2; storage = storage_needed(p, q, data)), numbers, (out,), (Shared(q), Shared(data)))
+        data isa AbstractRange || @test (kind, want, numbers, out) == (kind, want, [0, 0], [value, value])
     end
 end
 
