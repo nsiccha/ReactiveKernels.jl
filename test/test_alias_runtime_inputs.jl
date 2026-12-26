@@ -1,4 +1,5 @@
 using Test, ReactiveKernels
+using MutatingFunctions     # for `prepare_nonallocating`
 
 @testset "requested runtime aliases retain their arguments" begin
     g = Graph()

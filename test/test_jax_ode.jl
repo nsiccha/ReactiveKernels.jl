@@ -164,8 +164,8 @@ end
                 write(joinpath(dir, "model.py"), source)
                 # Separate processes exercise each module with its intended JAX dtype.
                 driver = joinpath(@__DIR__, "jax_ode_precision.py")
-                @test success(addenv(`$RK_JAX_PYTHON -B $driver $dir`,
-                                     "JAX_ENABLE_X64" => (T === Float64 ? "1" : "0")))
+                command = addenv(`$RK_JAX_PYTHON -B $driver $dir`, "JAX_ENABLE_X64" => (T === Float64 ? "1" : "0"))
+                @test success(pipeline(command; stdout, stderr))
             end
         end
     else
