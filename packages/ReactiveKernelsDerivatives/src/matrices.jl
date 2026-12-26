@@ -16,7 +16,7 @@ is_structured(T::Type) = T <: Union{LinearAlgebra.AbstractTriangular,Symmetric,H
 # Whether Julia's dots look at the numbers in a `T` to choose the type of the result.
 keeps_zeros(T::Type) = T <: Union{LinearAlgebra.AbstractTriangular,Diagonal}
 # A factorization is no array, and yet a gradient flows through it.
-is_followed(T::Type) = T <: Union{Factored,LinearAlgebra.UniformScaling{<:AbstractFloat}}
+is_followed(T::Type) = T <: Union{Factored,Cholesky{<:LinearAlgebra.BlasReal,<:Diagonal},LinearAlgebra.UniformScaling{<:AbstractFloat}}
 
 # --- what a generated kernel calls ---------------------------------------------------
 # `identity.(A)`, not `copy(A)`: before MutatingFunctions 0.1.14 a copied matrix is a new
@@ -48,6 +48,25 @@ function diagonal_sum(A)
 end
 # `A` with the check that `cholesky(A)` makes of a matrix not marked as symmetric.
 checked_symmetric(A) = LinearAlgebra.ishermitian(A) ? A : throw(LinearAlgebra.PosDefException(-1))
+# `cholesky(Diagonal(d))` in steps that have a reverse and need no matrix: `d` with the check that Julia
+# makes, and the factorization over the square roots `r` of its entries, not copied.
+function checked_positive(d)
+    for i in 1:length(d)
+        d[i] > 0 || throw(LinearAlgebra.PosDefException(i))
+    end
+    d
+end
+factored_diagonal(r) = Cholesky(Diagonal(r), 'U', 0)
+# `d` with the check that `Diagonal(d) \ y` makes.
+function checked_nonzero(d)
+    for i in 1:length(d)
+        iszero(d[i]) && throw(LinearAlgebra.SingularException(i))
+    end
+    d
+end
+# `y` with the check that a solve with a diagonal of the entries `r` makes: dots would repeat a single row.
+checked_rows(y, r) = size(y, 1) == length(r) ? y :
+    throw(DimensionMismatch("a solve with a diagonal matrix of size ($(length(r)), $(length(r))) and an array with $(size(y, 1)) rows"))
 
 # Each of these adds to `out`, an array the calling expression has just made, as
 # `add_at!` does.
@@ -319,13 +338,14 @@ from_lower(A) = Symmetric(A, :L)
 union!(ALWAYS_THE_SAME, Any[cholesky, \, logdet, Symmetric, Hermitian, LowerTriangular, UpperTriangular, Diagonal,
     ReactiveKernels.rk_cholesky_lower, solve_factored, upper_factor, lower_factor, stored_factor, stored_triangle,
     from_lower, checked_symmetric, diagonal, dense, lower_part, upper_part, unit_matrix, scaled_unit, all_true, transposed_times,
-    many_columns, squares_solved])
+    many_columns, squares_solved, checked_positive, checked_nonzero, factored_diagonal, checked_rows])
 # These give arrays of their own, so what they read may be written into afterwards.
 append!(OWN_MEMORY, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, shifted, diagonal, dense, lower_part, upper_part,
     transposed_times, squares_solved])
 append!(SIZED_BY_ARRAYS, Any[cholesky, ReactiveKernels.rk_cholesky_lower, \, solve_factored, Symmetric, Hermitian,
     LowerTriangular, UpperTriangular, Diagonal, from_lower, checked_symmetric, upper_factor, lower_factor, stored_factor,
-    stored_triangle, shifted, diagonal, dense, lower_part, upper_part, transposed_times])
+    stored_triangle, shifted, diagonal, dense, lower_part, upper_part, transposed_times, checked_positive, checked_nonzero,
+    factored_diagonal])
 
 # --- from the author's calls to steps ----------------------------------------------------
 
@@ -490,9 +510,12 @@ function matrix_call!(b::Builder, ::Type{Diagonal}, args)
 end
 function matrix_call!(b::Builder, ::typeof(\), args)
     C, y = args
-    atom_type(b, C) <: Factored || return nothing
+    atom_type(b, C) <: Diagonal && return solve_diagonal!(b, C, y)
+    r = factored_roots(b, C)
+    r !== nothing || atom_type(b, C) <: Factored || return nothing
     keeps_zeros(atom_type(b, y)) && (y = write!(b, dense, y))
     atom_type(b, y) <: StridedVecOrMat || return nothing
+    r === nothing || return dotted!(b, /, dotted!(b, /, write!(b, checked_rows, y, r), r), r)
     write!(b, solve_factored, C, with_entries!(b, promote_type(eltype(atom_type(b, C)), eltype(atom_type(b, y))), y))
 end
 function matrix_call!(b::Builder, ::Union{Type{Symmetric},Type{Hermitian}}, args)
@@ -500,10 +523,40 @@ function matrix_call!(b::Builder, ::Union{Type{Symmetric},Type{Hermitian}}, args
     write!(b, from_lower, args[1])
 end
 function matrix_call!(b::Builder, ::typeof(cholesky), args)
+    d = length(args) == 1 ? diagonal_below(b, only(args)) : nothing
+    d === nothing || return write!(b, factored_diagonal, dotted!(b, sqrt, write!(b, checked_positive, d)))
     length(args) == 1 && atom_type(b, only(args)) <: Diagonal{<:LinearAlgebra.BlasReal} && (args = plain!(b, args))
     # A plain matrix is factored in a buffer once it is marked as symmetric.
     length(args) == 1 && atom_type(b, only(args)) <: StridedMatrix{<:LinearAlgebra.BlasReal} || return nothing
     write!(b, cholesky, call!(b, Symmetric, GlobalRef(LinearAlgebra, :Symmetric), Any[write!(b, checked_symmetric, only(args))]))
+end
+# `D \ y` for a `Diagonal`, whose reverse is that of a division.
+function solve_diagonal!(b::Builder, D, y)
+    keeps_zeros(atom_type(b, y)) && (is_active(b, D) || is_active(b, y)) && (y = write!(b, dense, y))
+    atom_type(b, y) <: StridedVecOrMat{<:Real} || return nothing
+    d = diagonal_below(b, D)
+    d === nothing && return nothing
+    atom_type(b, y) <: AbstractMatrix && (y = write!(b, checked_rows, y, d))
+    dotted!(b, /, y, write!(b, checked_nonzero, d))
+end
+dotted!(b::Builder, f, args...) = call!(b, f, GlobalRef(Base, nameof(f)), Any[args...]; dotted = true)
+# The entries of the diagonal where `A` is a `Diagonal`, also inside `Symmetric` or `Hermitian` or transposed, or `nothing`.
+function diagonal_below(b::Builder, A)
+    s = get(b.definitions, A, nothing)
+    s isa Statement && !s.dotted && s.f in (Symmetric, Hermitian, from_lower, adjoint, transpose) && return diagonal_below(b, first(s.args))
+    atom_type(b, A) <: Diagonal{<:LinearAlgebra.BlasReal} || return nothing
+    s isa Statement && !s.dotted && s.f === Diagonal && atom_type(b, only(s.args)) <: AbstractVector && return only(s.args)
+    is_active(b, A) ? nothing : write!(b, getproperty, A, QuoteNode(:diag))
+end
+# The square roots that the factorization `C` of a diagonal is made of, or `nothing`.
+function factored_roots(b::Builder, C)
+    s = get(b.definitions, C, nothing)
+    s isa Statement && s.f === factored_diagonal ? only(s.args) : nothing
+end
+function matrix_call!(b::Builder, ::typeof(logdet), args)
+    r = factored_roots(b, only(args))
+    r === nothing && return nothing
+    call!(b, *, GlobalRef(Base, :*), Any[2, call!(b, sum, GlobalRef(Base, :sum), Any[dotted!(b, log, r)])])
 end
 function matrix_call!(b::Builder, ::typeof(diag), args)
     length(args) == 1 && atom_type(b, only(args)) <: AbstractMatrix || return nothing
@@ -527,6 +580,8 @@ function matrix_call!(b::Builder, ::typeof(diag), args)
 end
 function matrix_call!(b::Builder, ::typeof(getproperty), args)
     C, name = args
+    r = factored_roots(b, C)
+    r !== nothing && name.value in (:L, :U, :UL, :factors) && return call!(b, Diagonal, GlobalRef(LinearAlgebra, :Diagonal), Any[r])
     atom_type(b, C) <: Factored && is_active(b, C) || return nothing
     name = name.value
     name === :factors && return write!(b, stored_factor, C)
@@ -702,7 +757,9 @@ array_rule!(w::Sweep, ::Union{Type{Symmetric},Type{Hermitian},typeof(from_lower)
     give_update!(w, first(s.args), add_folded!, with_bits!(w.b, eltype(w.b.types[s.name]), c), QuoteNode(triangle_of(s)))
 # Only `diagonal` reads it, so nothing of `c` lies outside the triangle.
 array_rule!(w::Sweep, ::typeof(stored_triangle), s::Statement, c) = give!(w, only(s.args), c)
-array_rule!(w::Sweep, ::typeof(checked_symmetric), s::Statement, c) = give!(w, only(s.args), c)
+array_rule!(w::Sweep, ::Union{typeof(checked_symmetric),typeof(checked_positive),typeof(checked_nonzero),typeof(checked_rows)},
+        s::Statement, c) =
+    give!(w, first(s.args), c)
 array_rule!(w::Sweep, ::typeof(stored_factor), s::Statement, c) =
     refuse("`.factors` of a Cholesky factorization outside `diag(…)`")
 

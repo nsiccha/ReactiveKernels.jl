@@ -387,6 +387,9 @@
   and with `Matrix{Float32}(I, n, n)` a whole number above 2^24 is rounded as in Julia.
 - `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` along an axis of a
   `Symmetric`, a `Diagonal` or a triangle is refused where Julia has none.
+- `cholesky` takes a `Diagonal`, also inside `Symmetric` or `Hermitian`, with solves, `logdet`,
+  `.L` and `.U`. It takes the square roots of the diagonal and makes no full matrix.
+- `D \ y` for a `Diagonal` `D`, also one that the gradient flows through.
 
 - `sum(f, x)` where the gradient flows through an `x` that is no array: a tuple of numbers or
   arrays, as in `sum(maximum, (q, x))`, a named tuple, a pair, a `zip` or an `enumerate`, as in

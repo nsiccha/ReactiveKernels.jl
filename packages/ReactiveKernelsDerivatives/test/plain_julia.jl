@@ -55,7 +55,7 @@ const GRADIENTS = IdDict{Any,Any}()
 gradient_of(spec) = get!(() -> prepare(gradient_kernel(spec; active = :q, want = :lp)), GRADIENTS, spec)
 
 # What Julia throws for some of the operands. Any other error is a mistake in the row.
-const Thrown = Union{DimensionMismatch,PosDefException,ArgumentError}
+const Thrown = Union{DimensionMismatch,PosDefException,SingularException,ArgumentError}
 function agrees(ours, theirs, slopes)
     (ours isa Exception || theirs isa Exception) && return ours isa Thrown && theirs isa Thrown
     (isequal(ours[1], theirs) || isapprox(ours[1], theirs; rtol = 1e-12, atol = 1e-13)) &&
@@ -94,7 +94,15 @@ const ROWS = Any[
         :(LowerTriangular(q[2] .* X) \ I(3)), :(hcat(q[1] .* X, I(3))), :(vcat(q[1] .* X, I(3))), :((2.0 .* I(3)) * q), :((q[1] .* X) .+ 2.0 .* I(3)),
         :(q[1] .* (1 .- I(3))), :(q[1] .* (I(3) .== 1)), :(q[1] * tr(I(3))), :(q .* diag(2.0 * I(3))), :(I(3) / q[1]), :(X .- q[1] .* I(3)))]...
     :(cholesky(Symmetric(q[2] .* X)) \ I(3)) => with(A'A + I; q = Q[1:1])
-    [f => with(A; q = Q[1:2]) for f in (:(cholesky(q[1] * I(3)).L), :(cholesky(Diagonal(q)) \ X))]...
+    [f => with(A; q = Q[1:2]) for f in (:(cholesky(q[1] * I(3)).L), :(cholesky(Diagonal(q)) \ X), :(cholesky(Symmetric(q[1] * I(3))) \ X[:, 1]),
+        :(cholesky(Hermitian(Diagonal(q), :L)) \ X), :(cholesky(Symmetric(2.0 * I(3))) \ q))]...
+    # The factor of a diagonal of data and of one that is followed. The first entry that is not above 0 throws.
+    [f => each([[2.0, 0.5, 3.0], [2.0, 0.0, 3.0], [1.0, -1.0, 2.0], [NaN, 1.0, 1.0], [1.0, 2.0]]; q = Q[1:2]) for F in (:(cholesky(Diagonal(X))), :(cholesky(Symmetric(Diagonal(q .* X)))))
+        for f in (:($F.L * q), :($F.U' \ q), :($F \ q), :(logdet($F) .* q))]...
+    # A solve with a diagonal, in which a 0 throws.
+    [:(Diagonal(X) \ (q[1] .* Y)) => [(p, D, Y) for p in Q[1:3] for D in ([2.0, 0.5, 3.0], [1.0, 0.0, 2.0], [Inf, NaN, 1.0], [1.0, 2.0])] for Y in (A[:, 1], A)]...
+    :(Diagonal(X) \ (q[1] .* Y)) => with([2.0], A)
+    [f => with(A) for f in (:(Diagonal(q) \ X), :(Diagonal(q)' \ X[:, 1]), :(cholesky(Diagonal(abs.(q))).L \ X))]...
     # A number and a triangle: what is not stored stays 0.
     [f => with(A) for W in (:LowerTriangular, :UpperTriangular, :UnitLowerTriangular, :UnitUpperTriangular) for f in (:(q[1] * $W(X)), :($W(X) * q[1]), :($W(X) / q[1]), :($W(q[2] .* X) / 0.0))]...
     [f => with(A) for f in (:(q[1] * Diagonal(q)), :(Diagonal(q) / q[1]), :(Diagonal(X[:, 1]) / q[1]), :((LowerTriangular(X) / q[2]) \ q))]...
@@ -122,10 +130,13 @@ const ROWS = Any[
 # Julia leaves out the columns of `X` for which `Y` is 0, and we do not: `NaN` where one holds `Inf`. The slope
 # that Julia's form has in that entry of `Y`, 0, is not that of the product. The description of the package says so.
 const LEFT_OUT = :(dot(q, X, Y)) => with([1.0 Inf; 2 3; 4 5], [1.0, 0.0]; q = Q[1:1])
+# Julia solves with the factor of a diagonal as with a full triangle, and 0 times `Inf` makes the other entries `NaN`.
+# We divide each entry. The description of the package says so.
+const DIVIDED = :(cholesky(Diagonal(X)) \ q) => with([2.0, 0.5, 3.0]; q = Q[3:3])
 # What the package refuses. Julia takes all but the first two, for which it throws as well, and a row that comes off
 # this list is a gain. Those with complex numbers are here so that `x'` is compared once a gradient flows through them.
 const REFUSED = Set{Any}([[(:(q[2] .* cumsum(X; dims = 1)), (T,)) for T in (Symmetric{Float64,M}, Diagonal{Float64,V})];
-    (:((q[2] * I(3)) \ q), (M,)); (:(hcat(q', X)), (ComplexF64,));
+    (:(hcat(q', X)), (ComplexF64,));
     [(:($W(q[2] .* X) / 0.0), (M,)) for W in (:UnitLowerTriangular, :UnitUpperTriangular)];
     [(f, (Vector{ComplexF64},)) for f in (:(X' * q), :(transpose(X) * q), :(q' + X'), :(q' * X[1]))];
     [(:(q' * X), (typeof(X),)) for X in (Z, Z')]])
@@ -161,7 +172,8 @@ const NO_METHOD = [:(q + 2.0), :(2.0 - q), :(q + q + q[1]), :(q' + 2.0), :((q[1]
 # These have buffers of their own.
 const NO_BYTES = Any[:(tril(q[1] .* X)) => A, :(triu(q[1] .* X)) => A, :((q[2] .* X) .+ q[1] .* Matrix{Float64}(I, 3, 3)) => A,
     :((2.0 * I(3)) * q) => A, :((q[1] * I(3)) * q) => A, :(LowerTriangular(X) / q[1]) => A,
-    :(q[1] .* imag.(diag(X'))) => Z, :(q[1] .* real.(diag(Hermitian(X)))) => Z]
+    :(q[1] .* imag.(diag(X'))) => Z, :(q[1] .* real.(diag(Hermitian(X)))) => Z,
+    :(cholesky(Diagonal(X)).L * q) => [2.0, 0.5, 3.0], :(cholesky(Diagonal(X)) \ q) => [2.0, 0.5, 3.0], :(cholesky(Diagonal(q)) \ X) => A, :(Diagonal(q) \ X) => A]
 function bytes_of(call, X)
     spec = @eval @kernel $(gensym(:bytes))(q::V, X::$(typeof(X))) = begin lp::Float64 = sum(abs2, $call) end
     args = first(Q), X
@@ -170,6 +182,30 @@ function bytes_of(call, X)
     foreach(_ -> Base.invokelatest(allocated, reusing, args), 1:2)
     Base.invokelatest(allocated, reusing, args)
 end
+@kernel factor_of_data(q::V, w::V) = begin lp::Float64 = sum(abs2, cholesky(Diagonal(w)).L * q) end
+@kernel factor_followed(q::V, w::V) = begin lp::Float64 = sum(abs2, cholesky(Diagonal(q)).L * w) end
+@kernel factor_of_matrix(q::V, w::V) = begin lp::Float64 = sum(abs2, cholesky(q[1] .* Matrix(Diagonal(w))).L * w) end
+# What a loop has carried, read after it.
+@kernel running_after(q::V, y::V) = begin
+    lp::Float64 = begin
+        v = q .* 2.0
+        for t in 1:length(y)
+            v = v .* y[t]
+        end
+        sum(abs2, cumsum(v))
+    end
+end
+@kernel folded_after(q::V, y::V) = begin
+    lp::Float64 = begin
+        K = q * q'
+        for t in 1:length(y)
+            K = K .* y[t]
+        end
+        sum(abs2, 2.0 .* Symmetric(K))
+    end
+end
+# The two without a loop.
+const AFTER = [running_after => (q, y) -> sum(abs2, cumsum(2prod(y) .* q)), folded_after => (q, y) -> 4 * sum(abs2, prod(y) .* q * q')]
 end
 
 @testset "as in plain Julia" begin
@@ -198,7 +234,19 @@ end
     (; theirs, ours) = only(PlainJulia.both(PlainJulia.LEFT_OUT...))
     # 2 stands for `NaN`.
     @test ours[1] == 2 > theirs
+    (; theirs, ours) = only(PlainJulia.both(PlainJulia.DIVIDED...))
+    # Three entries with the weights 1, 2 and 3: `NaN` in each, and `Inf, 2.0, 2 / 3`.
+    @test theirs == 2 * (1 + 2 + 3) && ours[1] ≈ atan(Inf) + 2 * atan(2.0) + 3 * atan(2 / 3)
+    # A `Diagonal` is factored by its diagonal alone, without a full matrix.
+    full_matrix(kernel) = occursin(r"\b(dense|checked_symmetric)\b", string(code_expr(gradient_kernel(kernel; active = :q))))
+    @test full_matrix.((PlainJulia.factor_of_data, PlainJulia.factor_followed, PlainJulia.factor_of_matrix)) == (false, false, true)
     for (call, X) in PlainJulia.NO_BYTES
         @test PlainJulia.bytes_of(call, X) == 0
+    end
+    for (kernel, plain) in PlainJulia.AFTER, passes in 0:2
+        args = [0.7, -1.2, 0.4], [1.3, 0.8][1:passes]
+        value, slopes = Base.invokelatest(PlainJulia.gradient_of(kernel), args...)
+        @test value ≈ plain(args...) rtol = 1e-12
+        @test slopes ≈ PlainJulia.difference(plain, args, 1) rtol = 1e-7
     end
 end
