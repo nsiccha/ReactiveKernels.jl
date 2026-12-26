@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.353
+
+- `jax_source` takes a loop with the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it, such
+  as a gradient of ReactiveKernelsDerivatives. The module is that of the same loop without
+  the mark. It was refused as "the construct `loopinfo`".
+
 ## 0.2.350
 
 - **Fixed:** `jax_source` gave a wrong value without an error where a name keeps an array that
