@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.377
+
+- When a plate cell computes the indices for a selection such as
+  `effect[groups[c]]`, the selection now uses those indices even if
+  `effect` comes from an earlier broadcast. Preparing the broadcast could
+  read the indices before assignment or use an earlier value.
+
 ## 0.2.376
 
 - **Fixed:** `wgsl_source` can now emit a shader for a kernel built with
