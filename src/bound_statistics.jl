@@ -1197,7 +1197,7 @@ function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, 
     length(inner.have) == length(r.inputs) && length(inner.want) == 1 || return _LSLive(id, v)
     ig = inner.graph
     env = Dict{ValueId,Any}()
-    read = Set(canon_id(ig, h.id) for q in inner.recipes for h in q.inputs)
+    read = _push_each!(Set{ValueId}(), (canon_id(ig, h.id) for q in inner.recipes for h in q.inputs))
     push!(read, canon_id(ig, only(inner.want).id))
     for (k, h) in enumerate(inner.have)
         # An unused array still sets the axes of the authored broadcast.

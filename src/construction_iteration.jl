@@ -115,6 +115,34 @@ function _each(f, itr)
     return nothing
 end
 
+# An `Expr` is rebuilt from a head inference knows to be a Symbol, for a package
+# may give `Expr` a constructor of its own (REPL does). After
+# `x isa Expr && x.head !== :quote || return x` Julia has forgotten that `x` is
+# an `Expr`; two statements, `x isa Expr || return x` first, keep it known.
+
+# SparseArrays also extends `count`, `findall`, `map!` and `copy!`, and Julia
+# 1.13 checks every such call when it loads the image.
+
+"""`count(f, itr)` as a loop."""
+function _count_of(f, itr)
+    n = 0
+    for x in itr
+        f(x) && (n += 1)
+    end
+    return n
+end
+
+"""`findall(f, itr)` as a loop, for a vector or tuple `itr`: the positions of
+the elements `x` for which `f(x)` is true, counted from 1."""
+function _positions_of(f, itr)
+    found, at = Int[], 0
+    for x in itr
+        at += 1
+        f(x) && push!(found, at)
+    end
+    return found
+end
+
 # DataStructures also extends `iterate` of a dictionary's keys and `IteratorSize`
 # of a set. Base's `unique(itr)` over elements of unknown type iterates a set
 # whose element type only the run knows, and so does `==`, `copy` or `convert`
@@ -189,6 +217,15 @@ _runtime_call(f, args...) = Base.inferencebarrier(f)(args...)
 with a `resize!` that SparseArrays extends."""
 _code_typed_by_type(@nospecialize(signature); kwargs...) =
     Base.inferencebarrier(Base.code_typed_by_type)(signature; kwargs...)::Vector{Any}
+
+"""The LLVM code of `f` for arguments of the types in the tuple type `types`,
+without debug information. Dispatched at run time: `InteractiveUtils` reaches
+Julia's compiler, which other packages extend with interpreters of their own."""
+function _llvm_code(@nospecialize(f), @nospecialize(types))
+    io = IOBuffer()
+    Base.inferencebarrier(InteractiveUtils.code_llvm)(io, f, types; debuginfo = :none)
+    return String(take!(io))
+end
 
 """`x` as a struct field of type `T`, converted at run time and only when it
 has another type. A default constructor called with values inference cannot

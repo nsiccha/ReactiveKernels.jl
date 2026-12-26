@@ -2264,7 +2264,7 @@ end
 
 Base.@nospecializeinfer function _ad_active_index(@nospecialize(kernel::_ADKernel), active::Symbol)
     ports = _ad_have_ports(kernel)
-    matches = findall(input -> input.name === active, ports)
+    matches = _positions_of(input -> input.name === active, ports)
     if isempty(matches)
         index = _have_alias_index(_ad_plan(kernel).graph, ports, active)
         index === nothing || return index
@@ -2295,8 +2295,8 @@ function _ad_active_index(kernel::_ADKernel, active::Value)
             "active Value $(active) does not belong to the selected kernel graph"))
     end
     active_id = canon_id(graph, only(_alias_bound_ports(kernel.plan, Value[active])).id)
-    matches = findall(input -> canon_id(graph, input.id) == active_id,
-                      inputs(kernel))
+    matches = _positions_of(input -> canon_id(graph, input.id) == active_id,
+                            inputs(kernel))
     isempty(matches) && throw(ArgumentError(
         "active Value $(active) is not in the selected HAVE boundary"))
     length(matches) == 1 || throw(ArgumentError(

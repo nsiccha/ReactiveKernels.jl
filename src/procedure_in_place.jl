@@ -20,6 +20,8 @@
 # The position of a step: its index in the body, then alternately the index of
 # a nested block and of a step in it.
 const Site = Vector{Int}
+# `[site; k]` for a site inside `site`, without the `vcat` SparseArrays extends.
+_within(site::Site, k::Int) = push!(copy(site), k)
 
 struct _Loan
     array::Symbol
@@ -132,7 +134,7 @@ end
 
 function _sharing!(x::_Sharing, held, block::Block, path::Site)
     for (i, s) in enumerate(block)
-        _sharing!(x, held, s, [path; i])
+        _sharing!(x, held, s, _within(path, i))
     end
     held
 end
@@ -178,7 +180,7 @@ function _sharing!(x::_Sharing, held, s::Repeat, site::Site)
 end
 function _sharing!(x::_Sharing, held, s::Switch, site::Site)
     _read!(x, held, s.selector)
-    states = [_sharing!(x, copy(held), case, [site; k]) for (k, case) in enumerate(s.cases)]
+    states = [_sharing!(x, copy(held), case, _within(site, k)) for (k, case) in enumerate(s.cases)]
     empty!(held)
     foldl(_merge_held!, states; init = held)
 end
@@ -233,12 +235,12 @@ end
 function _in_place_block(x::_Sharing, block::Block, path::Site)
     out = Step[]
     for (i, s) in enumerate(block)
-        site = [path; i]
+        site = _within(path, i)
         if s isa ReplaceSlice
             push!(out, ReplaceSlice(s.destination, s.array, s.index, s.value, s.dimension, s.origin,
                 _updates_in_place(x, s), s.add))
         else
-            push!(out, with_blocks(s, (_in_place_block(x, b, [site; k]) for (k, b) in enumerate(blocks(s)))...))
+            push!(out, with_blocks(s, (_in_place_block(x, b, _within(site, k)) for (k, b) in enumerate(blocks(s)))...))
         end
         # Names are looked up as Symbols: an untyped lookup in a set of Symbols
         # is compiled again once a package compares its own type with `Symbol`.

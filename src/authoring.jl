@@ -3189,7 +3189,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         push!(rewritten, child)
         push!(child_types, child_type)
     end
-    rewritten_ex = Expr(ex.head, rewritten...)
+    rewritten_ex = Expr(ex.head::Symbol, rewritten...)
     _symbol_in(ex.head, (:if, :elseif)) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
         (rewritten_ex = _kernel_plain_results(rewritten_ex))
     # A local declared as a tuple holds a called kernel's results as one, as a
@@ -6409,7 +6409,7 @@ function _kernel_replace_at(ex, path::Tuple, replacement)
     isempty(path) && return replacement
     args = copy(ex.args)
     args[first(path)] = _kernel_replace_at(args[first(path)], Base.tail(path), replacement)
-    Expr(ex.head, args...)
+    Expr(ex.head::Symbol, args...)
 end
 
 function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symbol},
@@ -6639,7 +6639,7 @@ function _kernel_unfold_block!(result, statement, mod, locals)
         _kernel_unfold_block!(result, Expr(:(=), _kernel_rename_reads(step.args[1], given), value), mod, locals)
     end
     value = _kernel_rename_reads(steps[end], given)
-    _kernel_unfold_block!(result, Expr(statement.head, statement.args[1:whole-1]..., value), mod, locals)
+    _kernel_unfold_block!(result, Expr(statement.head::Symbol, statement.args[1:whole-1]..., value), mod, locals)
 end
 # Whether each step but the last is a plain assignment that can be a statement of the kernel: it sets names that
 # nothing else in the block binds, no step writes into an array of another one, and none has a function that reads
@@ -6716,7 +6716,8 @@ end
 # statement does not run once: an arm of a branch, a loop, a function. A `plate` there is no region of the graph,
 # and stays lazy.
 function _kernel_deferred_plates(ex, mod, locals)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
     if Meta.isexpr(ex, :do, 2)
         callee = _kernel_call_binding(mod, ex.args[1], locals)
         callee === scan && return ex

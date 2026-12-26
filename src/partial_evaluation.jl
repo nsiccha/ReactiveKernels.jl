@@ -521,7 +521,8 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
                 return fuse(holds[k] ? nodes[k].body : nodes[k].expr)
             end
         end
-        ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+        ex isa Expr || return ex
+        ex.head in (:quote, :inert) && return ex
         if _cell_dotted_call(ex)
             return Expr(:., ex.args[1], Expr(:tuple,
                 (fuse(arg, true) for arg in ex.args[2].args)...))
@@ -2484,7 +2485,7 @@ end
 
 # A choice saved at binding cannot follow later definitions of a user
 # predicate. Check the actual callable bindings as well as Julia's effects.
-function _partition_native_test(ex, mod, names)
+function _partition_native_test(ex, mod, names::Vector{Symbol})
     ex isa Symbol && return ex in names
     ex isa Number && return _plate_guard_primitive(typeof(ex))
     Meta.isexpr(ex, :call) || return false
@@ -2716,7 +2717,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         else
             pred isa AbstractVector{Bool} && length(pred) == n || return nothing
             # With `branch_arms = :taken`, only an arm some lane takes is a plate.
-            taken = [(:then, findall(pred)), (:else, findall(!, pred))]
+            taken = [(:then, _positions_of(identity, pred)), (:else, _positions_of(!, pred))]
             all_arms ? taken : filter(arm -> !isempty(last(arm)), taken)
         end
     end

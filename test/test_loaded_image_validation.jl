@@ -1,0 +1,75 @@
+using Test
+
+# ReactiveKernels caches compiled code in its package image. When Julia loads
+# the image, it discards every cached function that calls something a package
+# loaded before it has since given another matching method: `count` of a value
+# inference could not type once SparseArrays is loaded, `Expr(x.head, …)` with
+# an untyped head once REPL is. The process then compiles that function, and
+# every one that calls it, again. Beside Enzyme that was 2,300 of our
+# functions, and Julia's own type inference with them (10 s of the first model).
+#
+# From Julia 1.12 on the loader's log names every such call, so this needs no
+# list of the methods other packages define; `test_image_invalidation.jl` and
+# `test_symbol_invalidation.jl` read the log of Julia 1.10, which does not.
+if VERSION >= v"1.12"
+    @testset "loading beside other packages discards no cached code" begin
+        script = raw"""
+            const Reinfer = isdefined(Base, :ReinferUtils) ? Base.ReinferUtils : Base.StaticData
+            using Enzyme, SparseArrays
+            const LOG = Reinfer.debug_method_invalidation(true)::Vector{Any}
+            using ReactiveKernels
+            Reinfer.debug_method_invalidation(false)
+            definition(x) = x isa Core.CodeInstance ? definition(x.def) :
+                x isa Core.MethodInstance ? x.def : hasproperty(x, :def) ? definition(x.def) : x
+            # A call whose methods changed, and the caller that a discarded
+            # callee takes with it.
+            changed, callee = IdDict{Any,Vector{Any}}(), IdDict{Any,Any}()
+            let i = 1
+                while i < length(LOG)
+                    if LOG[i+1] == "insert_backedges_callee"
+                        push!(get!(changed, LOG[i+2], []), (LOG[i], LOG[i+3])); i += 4
+                    elseif LOG[i+1] == "method_globalref"
+                        i += 4
+                    elseif LOG[i+1] == "verify_methods"
+                        callee[LOG[i]] = LOG[i+2]; i += 3
+                    else
+                        i += 1
+                    end
+                end
+            end
+            # The log names calls at all: other packages' images have some.
+            @assert !isempty(changed)
+            root(m) = (p = parentmodule(m); p === m ? m : root(p))
+            const JULIA = (Base, Core, Core.Compiler)
+            # The call is ours if only functions of Julia stand between it and
+            # one of ours: Julia compiled them for the types we passed.
+            sites = Dict{String,Vector{String}}()
+            for code in keys(callee)
+                method = definition(code)
+                method isa Method && root(method.module) === ReactiveKernels || continue
+                at, seen = code, Base.IdSet{Any}()
+                while !haskey(changed, at) && haskey(callee, at) && !(at in seen)
+                    push!(seen, at)
+                    at = callee[at]
+                    m = definition(at)
+                    m isa Method && root(m.module) in JULIA || (at = nothing; break)
+                end
+                haskey(changed, at) || continue
+                # A workload of the image runs nowhere else.
+                startswith(string(method.name), "_precompile") && continue
+                calls = get!(sites, string(method.name, " at ", basename(string(method.file)), ":", method.line), String[])
+                for (call, matches) in changed[at]
+                    push!(calls, string(first(replace(string(call), r"\s+" => " "), 200), " now matches ",
+                        join((first(string(m isa Method ? m : definition(m)), 200) for m in matches), " and ")))
+                end
+            end
+            for site in sort!(collect(keys(sites)))
+                println(site)
+                foreach(call -> println("    ", call), unique(sites[site]))
+            end
+            """
+        out = read(`$(Base.julia_cmd()) --startup-file=no
+                   --project=$(Base.active_project()) -e $script`, String)
+        @test out == ""
+    end
+end

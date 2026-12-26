@@ -4300,7 +4300,8 @@ end
 # whose driver keeps them (`_ADExemplarRun.Driver`). `calls` collects each
 # call's operand expressions.
 function _pr_noting_plates!(calls::Vector{Vector{Any}}, node)
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     call = node.head === :(=) ? node.args[2] : node
     if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
         push!(calls, call.args[2:end])

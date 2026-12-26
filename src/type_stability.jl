@@ -378,7 +378,7 @@ function _diagnostic_join(f, items, label, summarized; limit = nothing, delim = 
     if limit === nothing
         lines, bytes = String[], 0
         for item in items
-            line = f(item)
+            line = f(item)::String
             bytes += ncodeunits(line) + ncodeunits(delim)
             bytes > _TYPE_STABILITY_WARNING_BYTES && break
             push!(lines, line)
@@ -694,7 +694,7 @@ function _code_call_values(call::_CodeCall; summarized = nothing, detail_limit =
     values = String[]
     for frame in call.location
         label = _marker_label(frame)
-        label === nothing || label == _SOURCE_MARKER_PROGRAM || push!(values, label)
+        label === nothing || label == _SOURCE_MARKER_PROGRAM || push!(values, label::String)
     end
     isempty(values) && return String[]
     text = "`$(detail(first(values)))`"
