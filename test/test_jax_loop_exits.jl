@@ -178,7 +178,7 @@ with patch.object(jax.experimental, "hijax", object(), create=True):
     assert powers._rk_loop_ad is None
     np.testing.assert_allclose(jax.grad(powers.power)(0.3), 3*0.3**2)
 """)
-            @test success(`$RK_JAX_PYTHON $script`)
+            @test rk_jax_passes(`$script`)
         end
     end
     cases = (Float64[], [0.0], [-1.0, NaN], [1.0, 0.0, 2.0, -1.0, NaN], ones(129))
@@ -293,7 +293,7 @@ if arms._rk_loop_ad is not None and pallas is not None:
             np.testing.assert_allclose(got, [0.3**3, 1.5, 0.25**3])
             assert call.called
 """)
-            @test success(`$RK_JAX_PYTHON $script`)
+            @test rk_jax_passes(`$script`)
         end
         for x in (0.5, 1.5, 0.3), (name, f) in ((:power, arm_power), (:called, called_power))
             got = rk_jax_evaluate(source, name, (x,); grad=true)

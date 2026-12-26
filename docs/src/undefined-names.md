@@ -24,7 +24,7 @@ defined before the first call, or be read only by a branch that no call takes.
 To refuse in a whole project, including the kernels its packages prepare, set
 the preference once and restart Julia:
 
-```
+```text
 using Preferences, ReactiveKernels
 set_preferences!(ReactiveKernels, "unbound_names" => "error")
 ```

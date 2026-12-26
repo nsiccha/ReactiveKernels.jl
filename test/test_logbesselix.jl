@@ -13,6 +13,7 @@ module LogBesselixTests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions, Enzyme
+include("cpp_test_helpers.jl")
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
 
@@ -260,12 +261,13 @@ end
         end
     end
 
+    # The gradient entry's `loggamma` rule brings in Boost.Math's digamma.
+    flags, boost = cpp_boost(DIGAMMA_HEADER; compiler = cpp_library_tools().clang)
     if any(isnothing, cpp_library_tools())
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    elseif !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
     else
-        # The gradient entry's `loggamma` rule brings in Boost.Math's digamma.
-        boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-        flags = isempty(boost) ? String[] : ["-isystem", boost]
         # Float64 harmonics and integer ones, as BRM's periodic basis passes them.
         for (kernel, h) in ((lb_weights, collect(0.0:127.0)), (lb_weights_int, collect(0:127)))
             source = cpp_source(kernel; want = :lp, name = :lbw, runtime = :portable, gradient = :rho)

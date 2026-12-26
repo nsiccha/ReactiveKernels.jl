@@ -195,7 +195,7 @@ else:
     raise AssertionError("missing reverse branch accepted")
 print("forward/reverse/linearize/batch checks passed")
 """)
-        @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+        @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
     end
 end
 end

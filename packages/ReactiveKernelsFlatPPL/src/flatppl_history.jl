@@ -179,7 +179,7 @@ end
 # the separate function of a call inside an arm, it keeps its text.
 bind!(::Nothing, x) = x
 function bind!(ctx, x)
-    locals = get(ctx, :locals, nothing)
+    locals = ctx.locals
     locals !== nothing && x isa Term && x.n === nothing && !atomic(x) && !literal(x) || return x
     y = know!(ctx, rename(x, "local$(length(locals)+1)"), known(ctx, x))
     push!(locals, y => x)

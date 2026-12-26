@@ -2,6 +2,7 @@
 AlgebraOfVega = "a2420894-485a-4f42-a4fc-c4323ec6fb2b"
 DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
+DocsFits = "66c51dce-5c3a-463d-ac68-e5e6d4c53273"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 DynamicObjects = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
@@ -27,7 +28,8 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
 [compat]
-AlgebraOfVega = "0.2.29"
+AlgebraOfVega = "0.2.192"
+DocsFits = "0.1.12"
 Documenter = "1"
 DocumenterVitepress = "0.3.14"
 FourierTools = "0.5.2"
@@ -35,6 +37,10 @@ NodeJS = "2.0.2"
 
 [sources.ReactiveKernels]
 path = ".."
+
+[sources.DocsFits]
+url = "https://github.com/nsiccha/DocsFits.jl.git"
+rev = "764cc2b6f0de4674fa518ec750e400be3248d474"
 
 [sources.FourierTools]
 url = "https://github.com/nsiccha/FourierTools.jl.git"

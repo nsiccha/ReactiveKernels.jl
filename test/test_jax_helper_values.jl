@@ -47,7 +47,7 @@ for n in (-1, 0, 1, 3, 129):
                                0.3 * sum(range(1, min(n, 3) + 1)))
 print("dynamic loop bounds passed")
 """)
-        @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+        @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
     end
 end
 

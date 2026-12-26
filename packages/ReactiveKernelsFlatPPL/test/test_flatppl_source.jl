@@ -2,6 +2,7 @@ module FlatPPLSourceTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, plate, scan
 
 @kernel indexed(x, i) = value = x[i]
@@ -2272,13 +2273,9 @@ end
 
 @testset "Locals of an arm stay inside it" begin
     F = ReactiveKernelsFlatPPL._FlatPPL
-    ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
-             active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
-             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}(),
-             literals=false, columns=false)
     x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
-    function read_arm(ex; context=ctx())
-        F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
+    function read_arm(ex)
+        F.expr!(F.Context(; name="k"), ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
     end
     zero_or(body) = Expr(:if, :(s > 0), body, 0.0)
     spelled = read_arm(zero_or(:(log(s) + x)))
@@ -3519,8 +3516,9 @@ end
     # Both forms of log beta, on either side of the change at 10.
     for (a, b) in ((2.0, 0.5), (0.5, 40.0), (40.0, 0.5), (12.0, 12.0), (1e3, 2e8))
         t = (; x=0.4, a, b)
-        @test evaluate(emit(beta_term, t), t) ≈ native(beta_term, t) rtol=1e-13
-        @test evaluate(emit(beta_term, t), (; t..., x=1.5)) == -Inf
+        density = target(emit(beta_term, t))
+        @test density(t) ≈ native(beta_term, t) rtol=1e-13
+        @test density((; t..., x=1.5)) == -Inf
     end
     # Julia throws for a negative shape. Like log, the target answers NaN.
     t = (; x=0.4, a=-0.5, b=2.0)
@@ -3852,8 +3850,9 @@ end
         @test evaluate(src, e) ≈ native(arm_sum, e)
     end
     @test src.text == emit(arm_sum, (; d..., x=ones(400))).text
+    selected = target(emit(either, d))
     for e in (d, (; d..., s=-1.0))
-        @test evaluate(emit(either, d), e) ≈ native(either, e)
+        @test selected(e) ≈ native(either, e)
     end
     # The target would repeat the scalar arm along the vector.
     @test_throws "arms with different shapes" emit(one_shape, d)
@@ -4332,8 +4331,8 @@ end
     text(k, d) = emit(k, d; want=:out)
     flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
     given(x) = x isa Vector{Vector{Float64}} ? RK.flatppl_segments(x) : x
-    function check(k, d)
-        src, julia = text(k, d), flat(native(k, d; want=:out))
+    function check(k, d, kernel=RK.prepare(k; want=:out))
+        src, julia = text(k, d), flat(kernel(d...))
         result = flat(evaluate(src, map(given, d)))
         @test src.dims == size(julia)
         @test size(result) == size(julia)
@@ -4343,16 +4342,20 @@ end
     distances(n, m) = reduce(vcat, [vec(float(i) .* abs.((1:m) .- (1:m)'))' for i in 1:n])
     y(n, m) = sin.((1:n) .+ 2 .* (1:m)')
     # One text serves every number of cells and every size of the matrices.
-    first_text, reported = check(built_blocks, (D=distances(2, 3), Y=y(2, 3), len=1.0))
+    blocks = RK.prepare(built_blocks; want=:out)
+    first_text, reported = check(built_blocks, (D=distances(2, 3), Y=y(2, 3), len=1.0), blocks)
     @test all(isfinite, reported)
-    for (n, m) in ((1, 3), (7, 3), (2, 5), (1, 1))
-        src, _ = check(built_blocks, (D=distances(n, m), Y=y(n, m), len=0.7))
+    for (n, m) in ((1, 3), (7, 3), (2, 5))
+        src, _ = check(built_blocks, (D=distances(n, m), Y=y(n, m), len=0.7), blocks)
         @test src.text == first_text.text
     end
+    # A kernel prepared after them for one cell of one entry.
+    src, _ = check(built_blocks, (D=distances(1, 1), Y=y(1, 1), len=0.7))
+    @test src.text == first_text.text
     # A matrix without a factor fails its own cell only.
     D = distances(3, 3)
     D[2, :] .= 0
-    _, values = check(built_blocks, (D, Y=y(3, 3), len=1.0))
+    _, values = check(built_blocks, (D, Y=y(3, 3), len=1.0), blocks)
     @test isfinite.(values) == [true, false, true]
 
     check(cell_sums, (; D=y(4, 6)))
@@ -5091,7 +5094,54 @@ end
     @test_throws "equal nonempty" emit(nested_reads, (; a=0.5, y=[sin.(1.0:5), cos.(1.0:4)]))
     @test_throws "shared inner plate operand" emit(integer_lengths, (; a=0.5, n=[[2, 1, 3], [1, 2]]))
 end
+end
 
+module OneContext
+using Test
+import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel cells(a, z) = begin
+    y = plate(a) do u
+        scan(z; init=u) do s, x
+            h = s + x
+            (h, h)
+        end
+    end
+end
+@kernel lags(z, w) = begin
+    n = length(w)
+    y = scan(z, eachindex(z); init=0.0, history=w) do s, x, t, earlier
+        h = earlier[n + t - 1] + x
+        (s + h, h)
+    end
+end
+
+# The emitter compiles once, not again for a plate's cell or a history scan:
+# every method that passes the context on takes the same type. When the whole
+# file runs, this covers what the other modules emit too.
+@testset "The emitter is compiled for one type of context" begin
+    F = ReactiveKernelsFlatPPL._FlatPPL
+    RK.flatppl_source(cells, (a=[1.0, 2.0], z=[0.5, 0.25]))
+    RK.flatppl_source(lags, (z=[0.5, 0.25], w=[1.0, 2.0]))
+    # The methods that are compiled for each type of context.
+    compiled = Dict{Any,Set{String}}()
+    for name in names(F; all=true)
+        isdefined(F, name) && getfield(F, name) isa Function || continue
+        for m in methods(getfield(F, name)), mi in Base.specializations(m)
+            i = findfirst(==(:ctx), Base.method_argnames(m))
+            (i === nothing || mi === nothing) && continue
+            T = Base.unwrap_unionall(mi.specTypes).parameters[i]
+            # A call compiles its method for the concrete types it passes. An
+            # abstract type here is a caller's inference, which Julia 1.10 keeps.
+            isconcretetype(T) && push!(get!(Set{String}, compiled, T), "$name:$(m.line)")
+        end
+    end
+    @test haskey(compiled, F.Context)
+    # `gather` also works without a context.
+    @test isempty(filter(((T, _),) -> !(T in (F.Context, Nothing)), compiled))
+end
 end
 
 # Series of different lengths: steps through each of them, and whole series in

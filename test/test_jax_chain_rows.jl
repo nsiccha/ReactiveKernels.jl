@@ -337,7 +337,7 @@ for n in (5, 23, 97):
     traces = list(scan_lengths(jax.make_jaxpr(grad)(np.ones(7))))
     assert sorted(traces) == sorted([n + 2, n + 2, 6, 6]), traces
 """)
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "verify.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "verify.py"))`; dir); stdout, stderr))
         end
     else
         @test_skip false
@@ -391,7 +391,7 @@ end
         mktempdir() do dir
             path = joinpath(dir, "module.py")
             write(path, src)
-            @test success(`$RK_JAX_PYTHON $(joinpath(@__DIR__, "jax_chain_gathers.py")) $path`)
+            @test rk_jax_passes(`$(joinpath(@__DIR__, "jax_chain_gathers.py")) $path`)
         end
     else
         @test_skip "RK_JAX_PYTHON not set"
