@@ -72,4 +72,58 @@ if VERSION >= v"1.12"
                    --project=$(Base.active_project()) -e $script`, String)
         @test out == ""
     end
+
+    # The other order: a package loaded after ReactiveKernels defines a method
+    # that matches a call in a cached function of ours, such as `IteratorSize`
+    # of a generator inference could not type. Julia logs the whole chain.
+    @testset "packages loaded afterwards discard no cached code" begin
+        script = raw"""
+            const LOG = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)::Vector{Any}
+            using ReactiveKernels
+            const START = length(LOG) + 1
+            using Enzyme, SparseArrays
+            ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+            definition(x) = x isa Core.CodeInstance ? definition(x.def) :
+                x isa Core.MethodInstance ? x.def : hasproperty(x, :def) ? definition(x.def) : x
+            root(m) = (p = parentmodule(m); p === m ? m : root(p))
+            const JULIA = (Base, Core, Core.Compiler)
+            sites, pending, chain, discarded = Dict{String,Set{String}}(), Any[], Any[], 0
+            let i = START
+                while i < length(LOG)
+                    entry, note = LOG[i], LOG[i+1]
+                    if (entry isa Core.MethodInstance || entry isa Core.CodeInstance) && note isa Integer
+                        # `note` is the depth of `entry` below the call whose methods changed.
+                        global discarded += 1
+                        resize!(chain, clamp(note - 1, 0, length(chain)))
+                        push!(chain, entry)
+                        method = definition(entry)
+                        # The call is ours if only functions of Julia stand between.
+                        method isa Method && root(method.module) === ReactiveKernels &&
+                            !startswith(string(method.name), "_precompile") &&
+                            all(x -> (m = definition(x); m isa Method && root(m.module) in JULIA), chain[1:end-1]) &&
+                            push!(pending, (method, first(chain)))
+                        i += 2
+                    elseif entry isa Method && note isa String
+                        for (method, call) in pending
+                            push!(get!(Set{String}, sites, string(method.name, " at ", basename(string(method.file)), ":", method.line)),
+                                string(first(replace(string(call), r"\s+" => " "), 200), " now matches ", first(string(entry), 200)))
+                        end
+                        empty!(pending); empty!(chain)
+                        i += 2
+                    else
+                        i += 1
+                    end
+                end
+            end
+            # The log has entries at all: the packages discard code of others.
+            @assert discarded > 0
+            for site in sort!(collect(keys(sites)))
+                println(site)
+                foreach(call -> println("    ", call), sites[site])
+            end
+            """
+        out = read(`$(Base.julia_cmd()) --startup-file=no
+                   --project=$(Base.active_project()) -e $script`, String)
+        @test out == ""
+    end
 end
