@@ -5287,6 +5287,28 @@ function _kernel_source_functions(ex, mod)
     Expr(ex.head, Any[_kernel_source_functions(arg, mod) for arg in ex.args]...)
 end
 
+# The names of a closure's captured values, as its source spells them. Where a variable
+# hides another of the same name around the closure, or a macro made it, Julia calls the
+# field `#614#a`, while the source still says `a`. Under the field's name `a` would be read
+# from the module: another value, or none.
+Base.@nospecializeinfer function _kernel_captured_names(@nospecialize(fields::Tuple), source::Expr)
+    any(name -> _kernel_authored_name(name) !== name, fields) || return fields
+    mentioned = _kernel_mentioned_names!(Set{Symbol}(), source)
+    names = Symbol[name in mentioned ? name : _kernel_authored_name(name) for name in fields]
+    allunique(names) || throw(ArgumentError(string("@kernel: a statement reads two variables that are both written `",
+        first(name for name in names if count(==(name), names) > 1), "`. Give one of them another name.")))
+    Tuple(names)
+end
+
+# `a` for a name `#614#a` that Julia made of `a`; any other name as it is, also `##a#226` of `gensym`.
+function _kernel_authored_name(name::Symbol)
+    text = String(name)
+    startswith(text, '#') || return name
+    stop = findnext('#', text, 2)
+    (stop === nothing || stop == 2 || stop == lastindex(text) || !all(isdigit, SubString(text, 2, stop - 1))) && return name
+    Symbol(SubString(text, stop + 1))
+end
+
 # The record of an authored source closure `f` (`_KernelSource`, `src/core.jl`):
 # its captured values from the closure's fields, and either the source
 # compiled as a runtime-generated function over `(captures, params...)`, with
@@ -5294,7 +5316,7 @@ end
 # own, the closure itself. Inferring this construction helper for every fresh
 # closure type only repeats compiler work before the callable is prepared.
 Base.@nospecializeinfer function _kernel_source_function(@nospecialize(f), source::Expr, mod::Module)
-    names = fieldnames(typeof(f))
+    names = _kernel_captured_names(fieldnames(typeof(f)), source)
     captures = NamedTuple{names}(Tuple(Any[getfield(f, i) for i in 1:length(names)]))
     # Local functions, generators and exception scopes are lowered by Julia
     # itself. Do not reinterpret those scopes through RGF's closure converter.
