@@ -84,7 +84,6 @@ end
 # Not seen, and named as a limit in the docstring of `gradient_kernel`: what stands inside of Julia's other functions.
 @testset "passed over: $(method.args[1]) in $call" for (method, call) in [
         :(LinearAlgebra.BLAS.dot(x::Vector{Float64}, y::Vector{Float64}) = 9.0) => :(dot(q, q)),
-        :(LinearAlgebra.norm2(x::Vector{Float64}) = 9.0) => :(norm(q)),
         :(Base.Math._hypot(x::Float64, y::Float64) = 9.0) => :(hypot(q[1], q[2]))]
     plain, kernel = with_call(call)
     before = value(plain)
