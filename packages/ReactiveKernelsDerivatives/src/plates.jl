@@ -255,7 +255,7 @@ end
 # array with an entry for each.
 @inline in_each(entry, value) = value
 is_cheap(::typeof(in_each)) = true
-in_all_cells!(b::Builder, a::Each, like::Symbol) = a.name
+in_all_cells!(b::Builder, a::Each, like::Symbol) = no_range!(b, a.name)
 in_all_cells!(b::Builder, a, like::Symbol) = write!(b, in_each, like, a; dotted = true)
 
 "A call in a cell with an operand that has an entry for each cell."
@@ -274,7 +274,7 @@ function call_in_cells!(b::Builder, f, ref, args::Vector{Any}; base = :v)
     # The author's own way to run the dots is not that of the plate.
     why = why_its_dots_write(b, f, Any[whole(a) for a in args])
     why === nothing || refuse(show_call(ref, true), why)
-    one_per_cell!(b, call!(b, f, ref, Any[whole(a) for a in args]; dotted = true, base), args)
+    one_per_cell!(b, call!(b, f, ref, Any[whole(a) for a in args]; dotted = true, by_entry = true, base), args)
 end
 # The check of an input gives nothing and carries no gradient. One that these types
 # always pass has nothing to do. Another stays where it is written, in a loop.
@@ -301,7 +301,10 @@ function read_in_cells!(b::Builder, ref, args::Vector{Any}; base = :v)
     is_array(T) && is_number(eltype(T)) || refuse("a read of a ", T, " in the cell of a plate")
     length(args) == 2 && ndims(T) == 1 && at_integers ||
         (at_integers ? refuse_without_loop : refuse)("a read of a ", T, " at ", join((atom_type(b, a) for a in args[2:end]), ", "), " in the cell of a plate")
-    one_per_cell!(b, call!(b, getindex, ref, Any[whole(a) for a in args]; base), args)
+    atoms = Any[whole(a) for a in args]
+    # A range read at a range is a new range too (`entries_of_ranges!`).
+    T <: AbstractRange && (atoms[end] = no_range!(b, last(atoms)))
+    one_per_cell!(b, call!(b, getindex, ref, atoms; base), args)
 end
 
 # Something of the cell that no gradient flows through and that is not taken
@@ -314,6 +317,8 @@ function whole_in_cells!(b::Builder, r::Recipe, inputs)
     shared(a) = !(a isa Each) && !is_number(atom_type(b, a))
     args = Any[shared(a) ? Expr(:call, GlobalRef(Base, :Ref), a) : whole(a) for a in inputs]
     types = Type[shared(a) ? Base.RefValue{atom_type(b, a)} : atom_type(b, whole(a)) for a in inputs]
+    args = entries_of_ranges!(b, r.op, args, types)
+    types = Type[a isa Symbol ? atom_type(b, a) : T for (a, T) in zip(args, types)]
     refuse_dots_of_the_authors(b, r.op, types)
     name = fresh!(b, only_name(r))
     b.types[name] = Base.promote_op(with_dots, Core.Typeof(r.op), types...)

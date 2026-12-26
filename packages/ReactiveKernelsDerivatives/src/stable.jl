@@ -94,7 +94,7 @@ function as_the_core!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; base)
     for s in steps
         T, x = cell.types[s.name], here(last(s.args))
         meaning[s.name] = !(s.f in (float, convert)) ? call!(b, same_function(s.f, s.ref)..., Any[here(a) for a in s.args];
-                dotted, base = s.name === result ? base : :v, as_written = true) :
+                dotted, base = s.name === result ? base : :v, as_written = true, by_entry = true) :
             entry(x) === T ? x : with_entries!(b, T, x)
     end
     x = here(result)
@@ -123,7 +123,7 @@ function at_log_abs!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     R <: AbstractFloat && Base.promote_op(g, T, map(_ -> R, more)...) === R || return nothing
     as(S, a) = entry(a) === S ? a : a isa Number ? S(a) : with_entries!(b, S, a)
     x = as(T, x)
-    isempty(over) || (x = call(-, x, call(log, call(abs, as(T, last(over))))))
+    isempty(over) || (x = call(-, no_range!(b, x), call(log, call(abs, as(T, last(over))))))
     # The core takes `log(nu)` of a `nu` of 32 bits in 32 bits, also where the result has 64.
     call(g, x, Any[as(R, a) for a in more]...)
 end

@@ -257,7 +257,8 @@ writes_by_name(f) = f in STORES || f isa Function && (name = String(nameof(f)); 
 holds_a_writer(T) = any(N -> N isa DataType && isdefined(N, :instance) && writes_by_name(N.instance), named_in(T))
 "Whether a value of type `T` may be a function that is not known here, or hold one, as a `Vector{Function}` does."
 may_be_unknown(T) = !only_numbers_in(T) && any(U -> U <: Core.OpaqueClosure || !isconcretetype(U) && !(U <: Type) && typeintersect(U, Function) !== Union{}, named_in(T))
-by_convention(m::Module) = by_convention(Base.moduleroot(m), nothing)
+# Asked for the module of each method, and the path of a package takes a while to find.
+by_convention(m::Module) = (root = Base.moduleroot(m); get!(() -> by_convention(root, nothing), get!(IdDict{Module,Bool}, task_local_storage(), :by_convention)::IdDict{Module,Bool}, root))
 # From Julia 1.12 on the compiler is a top module of its own.
 by_convention(root, _) = root in (Base, Core, Base.moduleroot(Core.Compiler)) || is_statistics(root) || (path = pathof(root)) !== nothing && startswith(path, Sys.STDLIB)
 # From Julia 1.11 on it can also come from the registry, and lies in another folder then.

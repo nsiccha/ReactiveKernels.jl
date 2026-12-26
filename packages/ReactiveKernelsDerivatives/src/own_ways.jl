@@ -25,23 +25,51 @@ struct OwnWay
     method::Method
     is_inner::Bool
 end
-"The author's methods for Julia's functions, also those that `is_in_use` drops. Looked for once for a state of the session."
-function own_ways(b::Builder)
+"What is known of the methods from one list of modules, those of the author, in the state `world` of the session."
+mutable struct Answers
+    # The ones for functions of `Base`, of the methods up to this one.
+    upto::Int
+    const ways::Vector{OwnWay}
+    world::UInt
+    # What `own_way` said of a call.
+    const of_a_call::Dict{Any,Union{Nothing,OwnWay}}
+end
+Answers() = Answers(0, OwnWay[], 0, Dict{Any,Union{Nothing,OwnWay}}())
+"""
+The `Answers` for the modules that count as the author's here. After a definition only the new methods are looked at, and each question is worked
+out once for a state of the session: the lines of one kernel can stand in several modules, and take turns.
+"""
+function answers(b::Builder)
     own, world = own_roots(b), Base.get_world_counter()
-    last_asked = get(task_local_storage(), :own_ways, nothing)
-    last_asked !== nothing && last_asked[1] == (own, world) && return last_asked[2]::Vector{OwnWay}
-    ways = OwnWay[]
-    each_method_of_julias() do m
-        Base.moduleroot(m.module) in own || return
-        Fs = filter(F -> F isa DataType && may_be_julias(F), called_types(Base.unwrap_unionall(m.sig).parameters[1]))
-        (isempty(Fs) || any(only_on_a_device, Base.unwrap_unionall(m.sig).parameters)) && return
-        for F in Fs
-            f = named_by(F)
-            any(g -> g === f, APART) || push!(ways, OwnWay(f, m, !is_exported(f)))
+    last = get(task_local_storage(), :own_ways, nothing)
+    if last === nothing || last.world !== world
+        tables = tables_of_julias()
+        goes_on = last !== nothing && last.tables == tables
+        methods = goes_on ? last.methods : Tuple{Module,Method}[]
+        each_method_in(tables, goes_on ? last.world : zero(world)) do m
+            by_convention(m.module) || push!(methods, (Base.moduleroot(m.module), m))
         end
+        last = (; world, tables, methods, found = goes_on ? last.found : Dict{Vector{Module},Answers}())
+        task_local_storage(:own_ways, last)
     end
-    task_local_storage(:own_ways, ((own, world), ways))
-    ways
+    known = get!(Answers, last.found::Dict{Vector{Module},Answers}, own)
+    known.world === world && return known
+    for (root, m) in @view last.methods[known.upto+1:end]
+        root in own && add_ways!(known.ways, m)
+    end
+    known.upto, known.world = length(last.methods), world
+    empty!(known.of_a_call)
+    known
+end
+"The author's methods for the functions of `Base`, also those that `is_in_use` drops."
+own_ways(b::Builder) = answers(b).ways
+function add_ways!(ways, m::Method)
+    Fs = filter(F -> F isa DataType && may_be_julias(F), called_types(Base.unwrap_unionall(m.sig).parameters[1]))
+    (isempty(Fs) || any(only_on_a_device, Base.unwrap_unionall(m.sig).parameters)) && return
+    for F in Fs
+        f = named_by(F)
+        any(g -> g === f, APART) || push!(ways, OwnWay(f, m, !is_exported(f)))
+    end
 end
 # A type of Julia's own that no code of Julia's makes for a call on the CPU: a pointer into the memory of a device.
 # `LLVM`, which comes with Enzyme, has `UInt64(::Core.LLVMPtr)`.
@@ -78,10 +106,15 @@ is_exported(f) = f in (Iterators.map, Iterators.filter, Iterators.reverse) || f 
     named = getglobal(from, nameof(f))
     named === f || f isa Type && named isa Type && Base.unwrap_unionall(named) === f
 end
-function each_method_of_julias(look)
-    visit(table) = Base.visit(m -> m isa Method && look(m), table)
+"Call `look` with each method in the `tables` that was defined after the state `world` of the session."
+each_method_in(look, tables, world) = foreach(table -> Base.visit(m -> m isa Method && m.primary_world > world && look(m), table), tables)
+"The tables that hold the methods of Julia's functions."
+function tables_of_julias()
     # From Julia 1.12 on there is one table for all methods.
-    hasfield(Core.TypeName, :mt) || return visit(isdefined(Core, :GlobalMethods) ? Core.GlobalMethods : Core.methodtable)
+    hasfield(Core.TypeName, :mt) || return Any[isdefined(Core, :GlobalMethods) ? Core.GlobalMethods : Core.methodtable]
+    get!(() -> tables_of(Base), task_local_storage(), :tables_of_julias)
+end
+function tables_of(library)
     tables, seen = Base.IdSet{Any}(), Set{Module}()
     function look_through(from)
         push!(seen, from)
@@ -93,9 +126,9 @@ function each_method_of_julias(look)
             x isa Union{Function,Type} && T isa DataType && isdefined(T.name, :mt) && push!(tables, T.name.mt)
         end
     end
-    look_through(Base)
+    look_through(library)
     push!(tables, Base.unwrap_unionall(Type).name.mt)
-    foreach(t -> t isa Core.MethodTable && visit(t), tables)
+    filter!(t -> t isa Core.MethodTable, collect(Any, tables))
 end
 
 # Whether a value of the author's type `P` can be called, though it is no `Function`.
@@ -138,7 +171,8 @@ function may_run(way::OwnWay, g, types)
     m = way.method
     given = Any[Base.unwrap_unionall(m.sig).parameters[2:end]...]
     # Of the last arguments, as in `f(x, ys::Mine...)`, there can be none.
-    if !isempty(given) && last(given) isa Core.TypeofVararg
+    needed = length(given) - (!isempty(given) && last(given) isa Core.TypeofVararg)
+    if needed < length(given)
         way.is_inner ? pop!(given) : (given[end] = isdefined(last(given), :T) ? last(given).T : Any)
     end
     bound(P) = P isa TypeVar ? bound(P.ub) : P
@@ -168,6 +202,8 @@ function may_run(way::OwnWay, g, types)
         arrays = findall(P -> P <: AbstractArray, given)
         return fills || isempty(arrays) || any(k -> any(T -> T <: AbstractArray && takes(k, T), named), arrays)
     end
+    # Of these functions Julia calls `mapreduce` alone with something behind an array: `count(x::Matrix, k::Bool)` never runs.
+    way.f !== mapreduce && any(h -> h === way.f, ADDING_UP) && any(P -> P <: AbstractArray, given[1:needed-1]) && return false
     is_met = false
     # Where the function is not known, it can be a type or an object of the author's too. What is run over is no function.
     may_be_it(P) = g === Function && !(way.f in RUNNING_OVER) && (P <: Type || (N = Base.unwrap_unionall(P); N isa DataType && is_read(N) && can_be_called(N)))
@@ -196,7 +232,12 @@ and `apart` these functions.
 """
 function own_way(b::Builder, f, g, types; inner = false, apart = ())
     Union{} in types && return nothing
-    for way in own_ways(b)
+    known = answers(b)
+    isempty(known.ways) && return nothing
+    get!(() -> way_among(known.ways, f, g, types, inner, apart), known.of_a_call, (f, g, Any[types...], inner, apart))
+end
+function way_among(ways, f, g, types, inner, apart)
+    for way in ways
         way.f in apart && continue
         # What runs the dots is of no concern elsewhere.
         of_dots = way.f !== nothing && parentmodule(way.f) === Base.Broadcast ||
@@ -211,6 +252,7 @@ function own_way(b::Builder, f, g, types; inner = false, apart = ())
         end
         may_run(way, g, types) && is_in_use(way.method) && return way
     end
+    nothing
 end
 name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_unionall(way.method.sig).parameters[1])) : string(nameof(way.f))
 "Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."

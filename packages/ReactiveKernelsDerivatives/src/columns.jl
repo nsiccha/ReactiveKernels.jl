@@ -13,7 +13,9 @@ end
 function joined_columns!(b::Builder, args)
     length(args) == 2 || return nothing
     d, joins = columns_in(b, args[2]), args[1] isa GlobalRef ? getglobal(args[1].mod, args[1].name) : args[1]
-    d !== nothing && d.f === eachcol && joins === hcat ? write!(b, side_by_side, only(d.args)) : nothing
+    d !== nothing && d.f === eachcol && joins === hcat || return nothing
+    refuse_an_own_way(b, reduce, typeof(hcat), Any[atom_type(b, args[2])])
+    write!(b, side_by_side, only(d.args))
 end
 "The columns of `A` as one matrix. Without a column there is nothing to join, as for `reduce`."
 @inline side_by_side(A) = size(A, 2) == 0 ? throw(ArgumentError("reducing over an empty collection is not allowed")) : A

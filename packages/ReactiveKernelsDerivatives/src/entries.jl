@@ -80,7 +80,7 @@ function over_all!(b::Builder, value, args)
         value isa Symbol && !is_active(b, value) && runs_over(b, value, a) && continue
         value = over_entries!(b, after, value, a)
     end
-    value
+    no_range!(b, value)
 end
 
 # Whether `value` comes from dotted calls over `a`, so that it has an entry for each of `a`.
@@ -162,7 +162,7 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
     there(s::Statement) = over_all(s, s.args)
     function over_all(s, operands)
         is_literal(s.f, operands) && refuse_dots_of_the_authors(b, by_julia(s.f, operands, Any[atom_type(b, a) for a in operands])...)
-        call!(b, s.f, s.ref, operands; dotted = true)
+        call!(b, s.f, s.ref, operands; dotted = true, by_entry = true)
     end
     for s in steps
         if s isa Statement

@@ -6,6 +6,7 @@ using Test
     include("calls.jl")
     include("constant_arrays.jl")
     include("checks.jl")
+    include("entries_of_ranges.jl")
     include("loops.jl")
     include("loop_heads.jl")
     include("vectors.jl")

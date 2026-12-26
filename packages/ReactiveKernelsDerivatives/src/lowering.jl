@@ -217,10 +217,10 @@ function module_of(s::Scope, x::Expr)
 end
 
 # To an array with the same entries, `convert` copies a view or a `reshape`. The core has a
-# buffer for a dotted step, and none for that `convert` or a `copy`.
+# buffer for a dotted step, and none for that `convert` or a `copy`. Julia calls no `identity` there.
 is_a_copy(b::Builder, a, T::Type) = a isa Symbol && T <: Array && (V = atom_type(b, a)) <: AbstractArray && eltype(V) === eltype(T) &&
     Base.promote_op(copy, V) === T && !any(is_read, named_in(V))
-copied!(b::Builder, a) = write!(b, identity, a; dotted = true)
+copied!(b::Builder, a) = (refuse_an_own_method(b, identity, Any[eltype(atom_type(b, a))]); write!(b, identity, a; dotted = true))
 # `x::T` inside an expression converts nothing: Julia throws where `x` is no `T`. A type that is
 # not known here, as `x::typeof(y)`, is passed over.
 function asserted!(b::Builder, s::Scope, x, type)
@@ -354,6 +354,8 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         own === nothing || return own
         x isa Parts && is_active(b, x) && return sum_over_parts!(b, g, gref, x)
         !is_active(b, x) && !is_array(T) && !is_number(T) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
+        # Julia calls `f` for each entry, also of a range whose `f.(x)` is a range.
+        x = only(entries_of_ranges!(b, g, Any[x], Type[T]))
         return write_instead!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])

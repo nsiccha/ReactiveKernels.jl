@@ -142,8 +142,28 @@ show_call(ref, dotted) = string("`", ref isa GlobalRef ? ref.name : ref, dotted 
 with_dots(f, xs...) = f.(xs...)
 plain!(b::Builder, args::Vector{Any}) = Any[keeps_zeros(atom_type(b, a)) ? write!(b, dense, a) : a for a in args]
 
-"Write one call and return the name of its result."
-function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false)
+"""
+The operands of a dotted step that stands for the calls `f(entry, …)`. Julia answers `r ./ c`
+and the like with a new range for a range `r`, whose entries are not those of `r[k] / c`: for
+`c == 0` each is `NaN`, and `r .+ 0x03` of a `UInt8` range can be empty. Such a step reads the
+entries of `r`, not `r`.
+"""
+function entries_of_ranges!(b::Builder, f, args::Vector{Any}, types)
+    any(is_range, types) && is_range(Base.promote_op(with_dots, Core.Typeof(f), types...)) || return args
+    Any[no_range!(b, a) for a in args]
+end
+
+# The entries that cells, or a function under a dot, give: an array of their own, no range.
+# One that is a constant of a module, or stands in the source itself, gets a name for that.
+no_range!(b::Builder, a) = a isa Union{Each,Column} || !is_range(atom_type(b, a)) ? a : copied!(b, named_array!(b, a))
+# `Union{}`, the type of what always throws, is below every type.
+is_range(T) = T <: AbstractRange && T !== Union{}
+
+"""
+Write one call and return the name of its result. `by_entry`: a dotted call stands for the
+calls of single entries, and not for a dot of the author's. On the way back each does.
+"""
+function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base = :v, as_written::Bool = false, by_entry::Bool = !b.forward)
     args = Any[whole!(b, a) for a in args]
     any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
@@ -159,6 +179,10 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
+    if dotted && by_entry
+        args = entries_of_ranges!(b, f, args, types)
+        types = Type[atom_type(b, a) for a in args]
+    end
     # Before a step that is there already answers the call: that one can be the kernel's own, which runs what the author wrote.
     b.forward || refuse_for_the_reverse(b, f, args, types, dotted)
     b.forward && refuse_an_own_inside(b, f, types, dotted, any(a -> is_active(b, a), args))
@@ -233,7 +257,7 @@ write!(b::Builder, f::Function, args...; kw...) =
     call!(b, f, GlobalRef(parentmodule(f), f === (:) ? :(:) : nameof(f)), Any[args...]; kw...)
 
 # Whether to run over entries follows from the operands.
-over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; dotted = true, kw...)
+over_entries!(b::Builder, f::Function, args...; kw...) = write!(b, f, args...; dotted = true, by_entry = true, kw...)
 
 # The arrays of an elementwise expression the gradient flows through must have
 # one size. Their number of axes is known here, their lengths when it runs.
