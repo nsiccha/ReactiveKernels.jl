@@ -77,6 +77,30 @@ end
     @test value === wide(0.4, 100_000) === 4e19
     @test slope === 1e20
 end
+# `x::T` in an expression converts nothing and throws where `x` is no `T`, and `y[i]::T = v` asks the
+# entry that stands there, not `v`.
+const ASSERTED = [
+    :(begin; y = zeros(2); y[1]::Float64 = 2; y[2] = x; y[1] * y[2]; end) => 2.0,
+    :(begin; y = zeros(2); for i in 1:2; y[i]::Float64 = i; end; y[2] * x; end) => 2.0,
+    :(x > 0 ? 2x : x::Int) => 2.0, :(k isa Int ? k::Int * 1e-5 * x : k::Float64 * x) => 1.0,
+    :(begin; log(x)::Float64; x::Real * (x::Float64); end) => 0.8,
+]
+@testset "a type asserted: $block" for (block, slope) in ASSERTED
+    f, kernel = in_julia(block), kernel_of(block)
+    value, ours = Base.invokelatest(prepare(gradient_kernel(kernel; active = :x, want = :lp)), 0.4, 100_000)
+    @test value === Base.invokelatest(f, 0.4, 100_000)
+    like_enzyme(([ours],), ([last(theirs(kernel, 0.4, 100_000))],), ([slope],))
+end
+@testset "a type asserted where Julia throws" begin
+    refused(block, words) = @test_throws words gradient_kernel(kernel_of(block); active = :x, want = :lp)
+    refused(:(2 * x::Int), "`x::Int`, where `x` is a Float64")
+    refused(:(begin; y = zeros(2); y[1]::Int = 2; y[1] * x; end), "where the array has entries of the type Float64")
+    # The arm throws if it runs, and so does a line that nobody reads.
+    for (block, error) in (:(x > 1 ? 2x : x::Int) => TypeError, :(x > 1 ? 2x : sin(x::Int) * x) => TypeError, :(begin; log(x - 1)::Float64; x; end) => DomainError)
+        @test_throws error Base.invokelatest(in_julia(block), 0.4, 1)
+        @test_throws error Base.invokelatest(prepare(gradient_kernel(kernel_of(block); active = :x, want = :lp)), 0.4, 1)
+    end
+end
 @testset "a declared type that is refused" begin
     # Julia gives the variable of the loop the type from its first line on.
     kernel = kernel_of(:(begin; s = 0.0; for i in 1:3; s += x * i / 3; i::Float32 = i; end; s; end))

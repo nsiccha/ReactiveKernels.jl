@@ -701,14 +701,17 @@ function shows_nowhere(b::Builder, name, array; but = nothing)
             refuse("a write into `", name, "`, which another value may share")
     end
 end
-function lower_store!(b::Builder, s::Scope, target, source)
-    Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], Expr(:(::), source, target.args[2]))
+# `x[i]::T = v` asserts the type of the entry that stands there, and writes `v` as it is.
+function lower_store!(b::Builder, s::Scope, target, source; type = Any)
+    Meta.isexpr(target, :(::), 2) && return lower_store!(b, s, target.args[1], source; type = target.args[2])
     # Julia takes the right side before the index.
     for (sets, side, reads, other) in ((source, "right", target, "left"), (target, "left", source, "right")), n in assigned_names!(Symbol[], sets)
         mentions(reads, n) > 0 && refuse("the write `", target, " = …`, whose ", side, " side sets `", n, "`, which its ", other, " side reads")
     end
     array = lower!(b, s, target.args[1])
     own_array(b, target.args[1], array)
+    T, E = type_in(b, s, type), eltype(b.types[array])
+    T isa Type && !(E <: T) && refuse("the write `", target, "::", type, " = …`, where the array has entries of the type ", E)
     n = length(target.args) - 1
     index = Any[lower!(b, s, with_end(i, target.args[1], k, n)) for (k, i) in enumerate(target.args[2:end])]
     n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
