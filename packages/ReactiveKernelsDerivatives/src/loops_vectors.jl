@@ -382,6 +382,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
     still_named(s, target, array)
+    refuse_read_while_written(b, s, target, array, source)
     f === identity ? refuse_an_own_fill(b, b.types[array], atom_type(b, value)) :
         (value = apply!(b, f, reference!(b, f), Any[array, value], true))
     foreach(n -> refuse_an_own_write(b, setindex!, b.types[array], eltype(atom_type(b, value)), fill(Int, n)...), unique((1, ndims(b.types[array]))))
@@ -420,6 +421,63 @@ function refuse_an_own_fill(b::Builder, X, V)
     is_number(V) || refuse_an_own_write(b, Base.broadcastable, V)
     why = why_not_by_julias_dots(identity, Any[V], [false], code_around(b))
     why === nothing || refuse("a write of a ", V, " into a ", X, " with a dot", why)
+end
+"""
+Refuse `x .= f.(y, Ref(x))`. Julia computes it entry by entry into `x`, so each entry reads the ones written before it.
+It copies an array that stands under the dots itself, but none that something there holds: a `Ref`, a tuple, a list, the
+rows of a matrix, a function written in place. Here all entries are computed from the old `x`.
+"""
+function refuse_read_while_written(b::Builder, s::Scope, target::Symbol, array, x)
+    for a in under_the_dots(x)
+        # A name for what holds the array has been refused as another value that shares it.
+        a isa Expr && target in named_within!(Set{Symbol}(), a) || continue
+        refuse_read_while_written(b, s, target, array, a)
+        isempty(under_the_dots(a)) && still_holds(b, s, target, array, a) || continue
+        refuse(Meta.isexpr(a, (:parameters, :kw)) ? "a keyword" : "`$a`", " under the dots of a write into all of `", target, "`: Julia writes one entry after the other, ",
+            "and each reads those before it. `", target, " = …` computes all of them from the old `", target, "`")
+    end
+end
+"What Julia runs over together in `x`, with the function of `f.(xs...)`: nothing where `x` is computed first."
+function under_the_dots(x)
+    x isa Expr || return Any[]
+    x.head in (Symbol(".&&"), Symbol(".||")) && return x.args
+    x.head === :comparison && return any(op -> op isa Symbol && startswith(String(op), '.'), x.args[2:2:end]) ? x.args[1:2:end] : Any[]
+    of = operands_of_dots(x)
+    of === nothing ? Any[] : x.head === :. ? Any[x.args[1]; of] : of
+end
+"Whether the value of `x` shows `array`, known as `target`, while Julia writes into it. `held` is what stands in a `Ref`, a tuple or a list."
+function still_holds(b::Builder, s::Scope, target::Symbol, array, x; held = false)
+    if x isa Expr
+        x.head === :-> && return target in named_within!(Set{Symbol}(), x.args[2]) && !(target in named_within!(Set{Symbol}(), x.args[1]))
+        x.head in (:tuple, :vect, :parameters) && return any(a -> still_holds(b, s, target, array, a; held = true), x.args)
+        # A keyword of a dotted call is handed on whole.
+        x.head in (:kw, :(=)) && return still_holds(b, s, target, array, x.args[2]; held = true)
+    end
+    x isa Union{Symbol,Expr} || return false
+    before, loop = mark(b), b.as_a_loop
+    try
+        Meta.isexpr(x, :call, 2) && first(callee(b, copy(s), x.args[1])) === Ref && return still_holds(b, s, target, array, x.args[2]; held = true)
+        a = lower!(b, copy(s), x)
+        T = a isa LawMethod ? Any : atom_type(b, a)
+        (is_number(T) || !held && T <: AbstractArray{<:Number} && (is_copied_first(T) || reads_above(b, a, array))) && return false
+        !isdisjoint(memory(b, a), delete!(memory(b, array), :elsewhere))
+    catch e
+        # The call as a whole is taken, though this part of it alone is not: nothing tells that it is read before.
+        e isa GradientError || rethrow()
+        true
+    finally
+        take_back!(b, before)
+        b.as_a_loop = loop
+    end
+end
+# Julia asks `dataids` whether an array shows another one. Before 1.12 a `Symmetric` did not tell. Nor does a triangle, which
+# reads in each place only what stands there.
+is_copied_first(T) = T <: Union{Array,LinearAlgebra.AbstractTriangular{<:Any,<:Array}} || which(Base.dataids, Tuple{T}) !== which(Base.dataids, Tuple{AbstractArray}) &&
+    all(X -> !(X isa Type && X <: AbstractArray) || is_copied_first(X), Base.unwrap_unionall(T).parameters)
+# `Symmetric(X)` reads what stands above the diagonal of `X`, and Julia writes that of a column after all that reads it.
+function reads_above(b::Builder, a, array)
+    d = get(b.definitions, a, nothing)
+    d isa Statement && d.f in (LinearAlgebra.Symmetric, LinearAlgebra.Hermitian) && first(d.args) === array && all(==(QuoteNode(:U)), d.args[2:end])
 end
 # Julia writes into the array that `name` had before it computed what is written.
 still_named(s::Scope, name::Symbol, array) = s.names[name] === array ||
