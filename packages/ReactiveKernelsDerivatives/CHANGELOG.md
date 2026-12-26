@@ -518,6 +518,10 @@
   for a block view, a `Diagonal`, a triangle or a `Symmetric`, was not seen, nor one for
   `Base.mapreduce` in `sum(x)` of an `x` that a loop fills, nor one for `^` in `x^n` with an
   `n` that has a name. Value and slope were wrong without an error. All are refused now.
+- Three more forms gave a wrong value or slope without an error and are refused now: a write
+  through a name that an operand before it sets, as in `muladd.(3 .* x, (z = x; 1.0), (z[1] = 2.0; 1.0))`;
+  `sum((a, b))` beside a method of yours for the `sum(identity, …)`, `mapreduce` or `mapfoldl`
+  of that tuple; `sum`, `maximum` and `minimum` with `dims` beside one for `mapreduce`.
 
 ## 0.1.1
 

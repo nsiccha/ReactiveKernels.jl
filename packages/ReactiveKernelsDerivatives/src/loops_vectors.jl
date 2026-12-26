@@ -533,9 +533,9 @@ function refuse_late_write(b::Builder, s::Scope, ex::Expr)
             refuse("`", ex, "`, where an operand by position or by keyword sets or writes into what the other kind reads; do that on a line of its own")
     end
     for k in 2:length(args)
-        written = written_by(written_names!, b, s, args[k])
+        written = written_by(written_names!, b, s, args[k], args[1:k-1])
         isempty(written) && continue
-        late, written = shown(b, s, written_by(filled_names!, b, s, args[k])), shown(b, s, written)
+        late, written = shown(b, s, written_by(filled_names!, b, s, args[k], args[1:k-1])), shown(b, s, written)
         any(args[1:k-1]) do a
             !isdisjoint(shown(b, s, handed(a)), late) ||
                 dots !== nothing && operands_of_dots(a) !== nothing && !isdisjoint(shown(b, s, read_with_dots(b, s, a)), written)
@@ -601,13 +601,14 @@ function written_names!(names, x::Expr)
 end
 """
 The names that the operand `x` writes into, by `names!`. In `(y = z; y[1] = 2.0; 1.0)` it writes into a name that it gives
-itself. What that one stands for is known only later, and it can be any array that `x` names.
+itself, or that one of the operands `before` it gives. What that one stands for is known only later, and it can be any array
+that these operands name.
 """
-function written_by(names!, b::Builder, s::Scope, x)
-    names = names!(Set{Symbol}(), x)
-    gives_one_of(names, x) || return names
+function written_by(names!, b::Builder, s::Scope, x, before = Any[])
+    names, all = names!(Set{Symbol}(), x), Any[before; x]
+    any(a -> gives_one_of(names, a), all) || return names
     shows_memory(n) = haskey(s.names, n) && any(part -> !isempty(memory(b, part)), pieces(s.names[n]))
-    union!(names, filter!(shows_memory, named_within!(Set{Symbol}(), x)))
+    union!(names, filter!(shows_memory, named_within!(Set{Symbol}(), all)))
 end
 gives_one_of(names, x) = false
 function gives_one_of(names, x::Expr)

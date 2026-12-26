@@ -73,9 +73,9 @@ function of_parts!(b::Builder, f, args)
     end
     f === getindex && length(args) == 2 && args[2] isa Int && return part(p, args[2])
     (f === getproperty || f === getindex && p.names !== PAIR) && length(args) == 2 && args[2] isa QuoteNode && return part(p, args[2].value)
-    f === sum && length(args) == 1 && n > 0 && all(a -> is_number(atom_type(b, a)), p.atoms) &&
-        return foldl((x, y) -> write!(b, +, x, y), p.atoms[2:end]; init = first_added!(b, p.atoms[1]))
-    nothing
+    f === sum && length(args) == 1 && n > 0 && all(a -> is_number(atom_type(b, a)), p.atoms) || return nothing
+    refuse_an_own_fold(b, sum, typeof(identity), p)
+    foldl((x, y) -> write!(b, +, x, y), p.atoms[2:end]; init = first_added!(b, p.atoms[1]))
 end
 
 "The first term `a` as Julia's `sum` adds the next to it: an `Int` for an `Int8` or a `Bool`."

@@ -675,12 +675,13 @@ end
 """
 The one of Julia's `mapreduce` and `mapfoldl` for which a method of the author's runs in a `sum`, a `maximum` or a `minimum` of `g.(x)`,
 for a `g` of the type `G`, or `nothing`. The `mapreduce` of Julia's goes on to `mapfoldl` for a tuple, and for an array without an
-index of its own: a block view, a `Diagonal`, a triangle.
+index of its own: a block view, a `Diagonal`, a triangle. The `sum(x)` of a tuple comes to `sum(identity, x)` first.
 """
 function own_fold(b::Builder, f, G, x)
     T = atom_type(b, x)
     T <: AbstractArray || x isa Parts || return nothing
     types = Any[G, typeof(reduces_with(f)), T]
+    x isa Parts && f === sum && runs_an_own_method(b, sum, Any[G, T]) && return sum
     runs_an_own_method(b, mapreduce, types) && return mapreduce
     (x isa Parts || IndexStyle(T) !== IndexLinear()) && runs_an_own_method(b, mapfoldl, types) ? mapfoldl : nothing
 end

@@ -305,7 +305,10 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))
         # Over data the author's method runs as it stands.
-        is_active(b, x) && refuse_an_own_sum(b, f, Any[atom_type(b, x)])
+        if is_active(b, x)
+            refuse_an_own_sum(b, f, Any[atom_type(b, x)])
+            f in (sum, maximum, minimum) && refuse_an_own_sum(b, mapreduce, Any[typeof(identity), typeof(reduces_with(f)), atom_type(b, x)])
+        end
     else
         return nothing
     end

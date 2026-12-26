@@ -23,12 +23,17 @@ const NAMED_LINES = [["$f(q[1]) * q[2]" for f in NUMBERS]; ["sum($f.(q) .* q)" f
     (x = copy(q); for t in 1:3; x = x .* sin.(x) .+ q; end; sum(x))
     (x = copy(q); x .+= q; x .*= 2.0; sum(x .* q))
     (x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))
+    (x = zeros(3); for i in 1:3; x[i] += q[i] * q[2]; end; sum(x .* q))
+    (x = zeros(3); for i in 1:3; x[i] -= q[i] * q[2]; end; sum(x .* q))
+    (x = ones(3); for i in 1:3; x[i] *= q[i]; end; sum(x .* q))
+    (x = ones(3); for i in 1:3; x[i] /= q[i]; end; sum(x .* q))
     (x = copy(q); x .-= 2.0 .* q; x ./= q; sum(x .* q))
     (x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))
     (s = q[1]; s *= q[2]; s /= q[3]; s -= q[1]; s * q[2])
     (x = zeros(3); for i in 1:3; x[i] = q[i]^2; end; sum(x))
     sum(q[1:2]) * q[3]
     q[end] * q[begin]
+    q[end] * q[1]
     3.0^2 * q[1]
     (y = 3.0; y^2 * q[1])
     (3.0 .^ 3) * q[1]
@@ -65,9 +70,14 @@ const NAMED_LINES = [["$f(q[1]) * q[2]" for f in NUMBERS]; ["sum($f.(q) .* q)" f
     (A = q * q'; sum(Symmetric(A)) * minimum(Symmetric(A)))
     (A = q * q'; sum(abs2, A) * maximum(A) * minimum(abs2, A) * sum(A))
     sum(view(q, [1, 3])) * sum(sin, view(q, [1, 3]))
-    sum((q[1], q[2])) * maximum((q[1], q[3]))
+    sum((q[1], q[2])) * q[3]
+    (t = (q[1], q[2]); sum(t) * q[3])
+    (A = q * q'; sum(A; dims = 1)[1, 2] * maximum(A; dims = 2)[2, 1])
+    (A = q * q'; sum(A; dims = 2)[2, 1] * minimum(A; dims = 1)[1, 2])
+    (A = q * q'; sum(abs2, A; dims = 1)[1, 2] * maximum(sin, A; dims = 1)[1, 3])
+    (y = [1.1, 0.4] * [0.6, 0.2]'; sum(y; dims = 1)[1, 2] * q[1] + maximum(y; dims = 2)[2, 1] * q[2])
     sum(abs2, (q[1], q[2])) * sum(abs2, q')
-    (y = [1.1 0.4; 0.6 0.2]; sum(Symmetric(y)) * q[1] + sum(abs2, Symmetric(y)) * q[2])
+    (y = [1.1, 0.4] * [0.6, 0.2]'; sum(Symmetric(y)) * q[1] + sum(abs2, Symmetric(y)) * q[2])
     prod(q)
     dot(q, q)
     norm(q)
@@ -130,7 +140,8 @@ function beside_methods(check, m, f, define)
     try
         define(); check()
     finally
-        foreach(x -> x.module === m && Base.delete_method(x), methods(f))
+        # One with keywords has a second method, for the calls that give some.
+        foreach(x -> x.module === m && Base.delete_method(x), [collect(methods(f)); collect(methods(Core.kwcall))])
     end
 end
 "Run the text of the gradient `g`, a statement when what it reads is there, so that all its calls are in `SEEN`."
@@ -178,7 +189,7 @@ function variants(line)
     # Where these go on to.
     folded = unique(last(types) for (f, types) in SEEN if f in (sum, maximum, minimum) && last(types) <: Union{AbstractArray,Tuple})
     for T in folded, h in (mapreduce, mapfoldl)
-        define_fold() = Core.eval(m, :(Base.$(nameof(h))(f, op, x::$T; kw...) = 7.0))
+        define_fold() = Core.eval(m, :(Base.$(nameof(h))(f, op, x::$T; dims = :, kw...) = dims === (:) ? 7.0 : fill(7.0, ntuple(k -> k == dims ? 1 : size(x, k), ndims(x)))))
         push!(rows, "a method for `$(nameof(h))` over a $T" => beside_methods(() -> verdict(kernel, plain), m, h, define_fold))
     end
     for (f, dots) in found
@@ -198,7 +209,7 @@ function variants(line)
 end
 
 # These lines are refused as they stand.
-const NOT_TAKEN = ("(y = [1.1 0.4; 0.6 0.2]; sum(Symmetric(y)) * q[1] + sum(abs2, Symmetric(y)) * q[2])", "sum((q[1], q[2])) * maximum((q[1], q[3]))", "(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
+const NOT_TAKEN = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
     "(x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))", "sum(reverse(q) .* q)", "q[end] * q[begin]", "sum(fill(q[1], 3) .* q)")
 @testset "each name of Julia's with another meaning: $line" for line in strip.(NAMED_LINES)
     rows = variants(line)

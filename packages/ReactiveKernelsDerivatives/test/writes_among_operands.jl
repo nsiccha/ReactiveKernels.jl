@@ -17,8 +17,12 @@ function verdict_of_a_write(read, write, called)
     called && Core.eval(m, Meta.parse("called(q) = $line"))
     verdict(a_kernel(m, called ? "called(q)" : line)...)
 end
-@testset "a write among the operands: $read" for read in READS
-    for write in WRITES, called in (false, true)
+# An operand before the write gives `x` a second name.
+const NAMED_BEFORE = ["sum((3.0 .* x .+ sum((u = x; u)) .+ W) .* q)", "sum((3.0 .* x .+ (u = x; 1.0) .+ W) .* q)", "sum(muladd.(3.0 .* x, (u = x; 1.0), W) .* q)", "sum(((u = x; 1.0) .* (3.0 .* x .+ W)) .* q)",
+    "sum(((u = x; 1.0) .+ (3.0 .* x) .* W) .* q)", "(u = x; 1.0) * x[1] * W * x[1]", "times(3.0 .* x, times((u = x; 1.0), W))[1] * q[1]", "dot((u = x; x), q .* W)", "sum([(u = x; 1.0), x[1], W]) * q[1]", "sum(abs2.(x) .+ (u = view(x, 1:2); 1.0) .+ W)"]
+const INTO_IT = ["(u[1] = 2.0; 1.0)", "(u .= 2.0; 1.0)", "(u[1] += 1.0; 1.0)", "(v = u; v[1] = 2.0; 1.0)", "(let v = u; v[1] = 2.0; 1.0; end)", "changed!(u)"]
+@testset "a write among the operands: $read" for (read, writes) in [[read => WRITES for read in READS]; [read => INTO_IT for read in NAMED_BEFORE]]
+    for write in writes, called in (false, true)
         v = verdict_of_a_write(read, write, called)
         # `v` says what is wrong, if something is.
         @test (write, called, v) in ((write, called, :right), (write, called, :refused), (write, called, :throws))
