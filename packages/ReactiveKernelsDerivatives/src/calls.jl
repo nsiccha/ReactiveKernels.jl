@@ -170,7 +170,7 @@ is_literal_power(head, args) = length(args) == 2 && args[2] isa Int && (head isa
 function power!(b::Builder, f, ref, name, x, p, dotted::Bool)
     # Julia writes a `literal_pow` for the gradient's own `x^2` too, so a power of data runs what the author wrote for it.
     (f !== (^) || is_active(b, x)) && refuse_an_own_power(b, f, name, x, p, dotted)
-    apply!(b, f, ref, Any[x, p], dotted)
+    apply!(b, f, ref, Any[x, p], dotted; in_the_text = true)
 end
 # Whether `x .^ 2` is `abs2.(x)`: the author can have a method for one of them, for the numbers of `x`.
 function is_a_square(b::Builder, x)

@@ -408,8 +408,11 @@ end
 # and a product of several factors two at a time. A product that ends in a matrix
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
-function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
+function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
+    # The exponent has a name in the code, as in `x^n`, and Julia calls `^` there. The gradient writes the number, for which Julia
+    # calls `literal_pow`, also of data.
+    in_the_text || length(args) == 2 && is_literal(f, args) && refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
     # A call with an operand that always throws does not run. The arm throws there.
     ends = b.in_an_arm ? findfirst(a -> never(b, a), args) : nothing
     ends === nothing || return args[ends]
