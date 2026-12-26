@@ -1,0 +1,99 @@
+# What a loop leaves of a number that starts as an `Int`: after no pass it is still an `Int` in Julia, and the same
+# number as a `Float64` in the gradient. Each form as a kernel of its own, against plain Julia, differences and Enzyme.
+using ReactiveKernels, ReactiveKernelsDerivatives, Test
+import Enzyme, MutatingFunctions, SpecialFunctions, LogExpFunctions, ReactiveKernelsDistributionKernels
+using DifferentiationInterface: AutoEnzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
+
+module BehindLoops
+using ReactiveKernels
+using SpecialFunctions: loggamma, erf
+using LogExpFunctions: log1pexp, logistic
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+by_type(s::Int) = 3.0
+by_type(s::Float64) = 5.0
+squared_and_twice(a) = (a^2, 2a)
+
+# The step that goes by the type in another statement than the loop, and in the cell of a plate.
+@kernel two_statements(q::Vector{Float64}, y::Vector{Float64}) = begin
+    s = begin
+        t = 1
+        for i in eachindex(y); t += y[i] * q[1]; end
+        t
+    end
+    lp::Float64 = by_type(s) * q[2]
+end
+@kernel in_a_plate(q::Vector{Float64}, y::Vector{Float64}, z::Vector{Float64}) = begin
+    s = begin
+        t = 1
+        for i in eachindex(y); t += y[i] * q[1]; end
+        t
+    end
+    @plate for n in 1:length(z)
+        l[n] = by_type(s) * z[n] * q[2]
+    end
+    lp::Float64 = sum(l)
+end
+end
+
+"The kernel whose value is `line`, and the same as a function of `q` and `y`."
+function behind(line)
+    ex = Meta.parse(line)
+    plain = Core.eval(BehindLoops, :((q, y) -> $(deepcopy(ex))))
+    Core.eval(BehindLoops, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), plain
+end
+bytes_behind(f::F, q, y) where {F} = (f(q, y); f(q, y); @allocated f(q, y))
+function check_behind((kernel, plain), inputs)
+    g = gradient_kernel(kernel; active = :q, want = :lp)
+    ours, enzyme = prepare(g), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    for (q, y) in inputs
+        value, slope = ours(q, y)
+        @test isapprox(value, plain(q, y); rtol = 1e-14, atol = 1e-14)
+        true_ones = difference(plain, (q, y), 1)
+        @test close_to(slope, true_ones; tolerance = 1e-8)
+        theirs = ask_enzyme(enzyme, q, y)
+        theirs === nothing || like_enzyme((slope,), (last(theirs),), (true_ones,); known = 1e-8)
+        reused = prepare_nonallocating(g, q, y)
+        @test isequal(reused(q, y), (value, slope))
+        @test bytes_behind(reused, q, y) == 0
+    end
+end
+
+# With entries and with none, so with a pass and without one.
+@testset "behind a loop that starts at a whole number: $line" for line in (
+        "begin; s = 0; for i in eachindex(y); s += y[i] * q[1]; end; s * q[2] + q[1]; end",
+        "begin; s = 1; for i in eachindex(y); s += 0.5; end; s / 2 * q[2]; end",
+        "begin; s = 0; for i in eachindex(y); s += y[i] * q[1]; end; loggamma(s + 5) * q[2] + log1pexp(s) + logistic(s) * erf(s) + hypot(s, 1.0); end",
+        "begin; s = 0; for i in eachindex(y); s += y[i]; end; loggamma(s + 5) * q[2] + log1pexp(s) + logistic(s) * erf(s) + mod(s, 2) * q[1]; end",
+        "begin; s = 0; for i in eachindex(y); s += y[i] * q[1]; end; squared_and_twice(s)[1] + sum(sin.(s .+ q)) + exp(s); end",
+        "begin; s = 1; for k in 1:2; for i in eachindex(y); s += y[i] * q[1]; end; end; s * q[2]; end",
+        "begin; s = 0.5; for i in eachindex(y); s = i; end; s * q[1]; end",
+        "begin; s = 1; for i in 1:2; s += q[i]; end; s isa Int ? q[1] : by_type(s) * q[2]; end")
+    check_behind(behind(line), [([0.5, -0.8, 1.5], [1.1, 0.4, -0.6]), ([0.5, -0.8, 1.5], Float64[]), ([-0.4, 1.2, -0.7], [1.1])])
+end
+# The law takes no `Int`, so Julia throws where no pass runs.
+@testset "behind a loop that starts at a whole number: a law" begin
+    kernel, plain = behind("begin; mu = 0; for i in eachindex(y); mu += y[i] * q[1]; end; normal(mu, 1.0).logpdf(q[2]); end")
+    check_behind((kernel, plain), [([0.5, -0.8, 1.5], [1.1, 0.4, -0.6])])
+    @test_throws MethodError plain([0.5, -0.8], Float64[])
+end
+const GOES_BY_TYPE = r"a step that goes by the type of (`[a-z]`|a number), where Julia can have an? `(Int|Float32)` and the gradient has a `Float64`"
+@testset "a step that goes by the type behind a loop: $line" for line in (
+        "s isa Int ? 3 * q[2] : s * q[2]", "by_type(s) * q[2]", "typeof(s) === Int ? q[2] : q[1]", "s === 1 ? q[1] : q[2]", "zero(s) isa Int ? q[1] : q[2]",
+        "begin; r = s + 1; r isa Int ? q[1] : q[2]; end", "begin; r = 0.0; for i in 1:2; r += by_type(s) * q[i]; end; r; end",
+        "begin; x = [s, 2]; eltype(x) === Int ? q[1] : q[2]; end", "begin; x = [s, s]; x[1] = q[1]; x[1] * q[2]; end",
+        "begin; r = s; for i in 1:2; r += 1; end; by_type(r) * q[1]; end", "let r = s; r isa Int ? q[1] : q[2]; end",
+        "sum(by_type.(s) .* q)")
+    kernel, _ = behind("begin; s = 1; for i in eachindex(y); s += y[i] * q[1]; end; $line; end")
+    @test_throws GOES_BY_TYPE gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "a step that goes by the type of what this loop leaves: $loop" for loop in (
+        "s = 1; for i in eachindex(y); s += 0.5; end", "s = 1; for k in 1:2; for i in eachindex(y); s += y[i] * q[1]; end; end",
+        "s = 0.5; for i in 1:2; s = i; end", "s = 0f0; for i in eachindex(y); s += y[i] * q[1]; end",
+        "s = 1; x = zeros(3); for i in eachindex(y); s += y[i] * q[1]; x = x .+ q; end", "s = sum(y; init = 1)")
+    kernel, _ = behind("begin; $loop; (s isa Float64 ? q[1] : q[2]) + by_type(s) * q[1]; end")
+    @test_throws GOES_BY_TYPE gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "a step that goes by the type in $name" for name in (:two_statements, :in_a_plate)
+    @test_throws GOES_BY_TYPE gradient_kernel(getfield(BehindLoops, name); active = :q, want = :lp)
+end

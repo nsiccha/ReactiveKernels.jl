@@ -356,7 +356,8 @@ function loop!(body, b::Builder, passes, bases, seeds)
             union!(b.active, arrays)
             continue
         end
-        j = changes_type(inner, inside, types, seeds, given)
+        narrow = Dict{Symbol,Type}()
+        j = changes_type(inner, narrow, inside, types, seeds, given)
         if j !== nothing
             S, T = atom_type(b, seeds[j]), atom_type(b, given[j])
             refuse("a loop in which `", bases[j], "` is a ", S, " and then a ", S === T ? types[j] : T,
@@ -368,6 +369,7 @@ function loop!(body, b::Builder, passes, bases, seeds)
         # What is `nothing` after every pass need not be carried.
         gone = isempty(next) || last(next) !== nothing || types[end] !== Nothing ? 0 : 1
         foreach(list -> resize!(list, length(next) - gone), gone == 0 ? () : (inside, next))
+        starts = Type[atom_type(b, a) for (a, _) in zip(seeds, inside)]
         seeds = Any[start!(b, T, a) for (T, a, _) in zip(types, seeds, inside)]
         finals = Any[]
         for (n, T, moves, _) in zip(bases, types, active, inside)
@@ -375,6 +377,13 @@ function loop!(body, b::Builder, passes, bases, seeds)
             b.types[name] = T
             moves && push!(b.active, name)
             push!(finals, name)
+        end
+        # In Julia they can have the type of the start, after no pass, or the one that a pass makes of it.
+        for (name, n, T, S, a) in zip(finals, bases, types, starts, given)
+            T <: AbstractFloat || continue
+            makes_a_pass(b, passes) || S === T || may_be!(b, name, S; shown = n)
+            G = get(narrow, a, atom_type(b, a))
+            G === T || may_be!(b, name, G; shown = n)
         end
         push!(b.steps, Loop(position, passes, inside, seeds, Symbol[finals...], Block(inner.steps, next), Tuple{Symbol,Symbol}[], nothing))
         made_by!(b, last(b.steps))
@@ -387,7 +396,8 @@ end
 Whether a pass of the loop computes the same as in Julia, although each of its carried values
 `inside` has one type in every pass: `types`. Before the first pass they are `seeds`, and the
 pass makes `given` of them. Those of another type than their `types` are followed through the
-steps of the pass, as if they had it. `nothing`, or the first of them that a pass may differ for.
+steps of the pass, as if they had it, and stand in `narrow` after that. `nothing`, or the first
+of them that a pass may differ for.
 
 A step may make an `Int` of an `Int` again, which holds the same number up to 2^53, or 2^24 in
 32 bits. Any other step has to make the same type of it: `s / 3` is a `Float64` for an `Int`,
@@ -396,8 +406,7 @@ the type, as `c === 3` does. Of the others only a 0 with fewer bits is taken, wh
 that reads it computes in the wide type in any case: `c * 1f30 * 1.0` is infinite for a
 `Float32`, and a number for a `Float64`.
 """
-function changes_type(b::Builder, inside, types, seeds, given)
-    narrow = Dict{Symbol,Type}()
+function changes_type(b::Builder, narrow, inside, types, seeds, given)
     differs(j, a) = (T = atom_type(b, a); T !== types[j] && T !== Nothing)
     for (j, a) in enumerate(inside)
         S, T = atom_type(b, seeds[j]), atom_type(b, given[j])
@@ -432,10 +441,12 @@ function step_stays_same!(b::Builder, narrow, s::Statement)
     f, args = s.f === (^) && s.args[2] isa Int && s.args[2] < 0 ? (inv, s.args[1:1]) : (s.f, s.args)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
     small, wide = Type[entry(get(narrow, a, atom_type(b, a))) for a in args], Type[entry(atom_type(b, a)) for a in args]
+    # Julia throws there for the `Int` that a loop without a pass leaves, as a law with a `Float64` parameter does.
+    haskey(narrow, NOTED) && Base.promote_op(f, small...) === Union{} && return true
     # A method of the author's may go by the type, also one for `*`.
     any(types -> runs_an_own_method(b, f, types), (small, wide)) && return false
     whole = !any(a -> haskey(narrow, a) && eltype(narrow[a]) !== Int, args)
-    (whole ? same_for_whole(f, narrow, args) : all(a -> !haskey(narrow, a) || mixes_with(b, s, a, narrow[a]), args)) || return false
+    (whole ? same_for_whole(f, narrow, args) || haskey(narrow, NOTED) && has_a_derivative(f, length(args)) : all(a -> !haskey(narrow, a) || mixes_with(b, s, a, narrow[a]), args)) || return false
     # A sum or product of several numbers is computed from left to right.
     result = nothing
     for n in (f in (+, *) && length(args) > 2 ? (2:length(args)) : (length(args):length(args)))
@@ -485,6 +496,49 @@ struct ByType
     f::Any
     dotted::Bool
 end
+"Whether a loop of `passes` passes surely makes one, as `for i in 1:2` does."
+function makes_a_pass(b::Builder, passes)
+    passes isa Symbol || return passes isa Int && passes > 0
+    n = get(b.definitions, passes, nothing)
+    n isa Statement && n.f === length && !n.dotted && only(n.args) isa Symbol || return false
+    r = get(b.definitions, only(n.args), nothing)
+    r isa Statement && r.f === (:) && all(a -> a isa Int, r.args) && !isempty((:)(r.args...))
+end
+"""
+    may_be!(b, name, T; shown = name)
+
+Note that `name` can be a `T` in Julia, with the same value: a loop without a pass, or a sum without a term, leaves
+the `Int` that it starts from, and `name` is a `Float64` here. A kernel with a later step that goes by its type is
+refused. `shown` is the author's name of it.
+"""
+function may_be!(b::Builder, name::Symbol, T::Type; shown = name)
+    mark = fresh!(b, :types)
+    b.types[mark] = Nothing
+    b.definitions[mark] = Statement(mark, MayBe(T, string(shown)), GlobalRef(@__MODULE__, :MayBe), Any[name], false)
+end
+struct MayBe
+    type::Type
+    shown::String
+end
+# Not a name of a value: it tells the walk over the steps that it follows what `may_be!` noted.
+const NOTED = Symbol("noted by may_be!")
+"Refuse a kernel with a step that goes by the type of a value that can have another one in Julia."
+function check_types_behind!(b::Builder)
+    marks = [d for d in values(b.definitions) if d isa Statement && d.f isa MayBe]
+    for T in unique(d.f.type for d in marks)
+        noted = filter(d -> d.f.type === T, marks)
+        narrow = Dict{Symbol,Type}(only(d.args) => T for d in noted)
+        narrow[NOTED] = Nothing
+        stays_same!(b, narrow, b.steps, (), ()) && !goes_by_type(b, narrow) && continue
+        # The name that a `sum` or a fold gives its own number says nothing to the author.
+        shown = sort!(unique!(String["`$(d.f.shown)`" for d in noted if Base.isidentifier(d.f.shown)]))
+        refuse("a step that goes by the type of ", isempty(shown) ? "a number" : join(shown, " or "), ", where Julia can have ", an(T), " and the gradient has ",
+            an(b.types[only(first(noted).args)]), ": a loop without a pass and a sum without a term leave what they start from; give it one type from the start, as `s = 0.0`")
+    end
+end
+an(T::Type) = T === Int ? "an `Int`" : "a `$T`"
+"Whether the gradient knows a derivative of `f` in `n` numbers. Such a function is one of the number and not of its type: `loggamma(2)` is `loggamma(2.0)`."
+has_a_derivative(f, n) = f isa OwnedRule || scalar_partials(f, :result, Any[Symbol(:operand_, k) for k in 1:n]) !== nothing
 "Whether a call that was written for the types of its operands is another one for those in `narrow`."
 goes_by_type(b::Builder, narrow) = any(values(b.definitions)) do d
     d isa Statement && d.f isa ByType && any(a -> any(x -> haskey(narrow, x), pieces(a)), d.args) || return false

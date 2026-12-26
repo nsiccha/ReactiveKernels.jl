@@ -26,6 +26,9 @@
   nobody reads and that can fail, such as `positive(yi)`.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
+- A number that starts as an `Int` and becomes a `Float64` in a loop, `s = 1; for …; s += y[i] * q[1]; end`, is
+  still an `Int` in Julia after no pass, and a `Float64` in the gradient. A later step that goes by the type,
+  `s isa Int` or a function with a method for each, gave the wrong one of the two there. It is refused now.
 - **Faster:** the slope of a single entry of a parameter vector, as `q[2]` in
   `q[1] .+ q[2] .* x`, is added up in the loop over the rows, and the array of their
   differences is not made if nothing else reads it. For a straight line with a fixed
