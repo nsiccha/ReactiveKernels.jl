@@ -14,7 +14,7 @@ end
 # Its type follows from the position, which `x[k]` has as a number.
 part_of_tuple!(b::Builder, x, k; base...) = (f = element_function(k); call!(b, f, reference!(b, f), Any[x]; base...))
 
-"Refuse an owned rule one of whose operations may write into what it is given. Each is asked on its own, as those of a kernel."
+"Refuse an owned rule one of whose operations may write into what it is given. Each is asked on its own, as those of a kernel. Those of the reverse are not asked."
 function reads_only(b::Builder, rule::OwnedArrayRule, ref, args)
     before = mark(b)
     try

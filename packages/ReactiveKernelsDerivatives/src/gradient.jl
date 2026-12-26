@@ -46,7 +46,10 @@ kernel calls, functions with a reverse of their own by `derivative_rule`, plates
   triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`, `UpperTriangular`,
   `Symmetric`, `Hermitian`, `Diagonal`, `A + s * I`, `rk_symmetric_eigvals` and
   `rk_symmetric_eigvecs`. JavaScript and WebGPU have no
-  form of the factorization and the triangles, and refuse a kernel with them.
+  form of the factorization and the triangles, and refuse a kernel with them. The gradient
+  of `rk_symmetric_eigvals` and `rk_symmetric_eigvecs` is the core's rule, as with Enzyme: it
+  is right where the matrix stays symmetric as the parameters move, and not right where only
+  one triangle depends on them.
 
 The sum of an array that a loop fills is added up in that loop, for a `for` loop in
 order. `sum` of an array adds in another order, so the last digits of the value can
