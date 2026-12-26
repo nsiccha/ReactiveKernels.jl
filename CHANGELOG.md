@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.358
+
+- **Fixed:** `jax_source` writes the row and block copies of a `compile_helper` function as
+  blocks again where the function takes a length from a function with a recorded source, as
+  in `n = row_count(X)` of a `@traceable row_count`. It wrote one element at a time, each
+  with its own bounds checks. One `@traceable` method of `Base.size` for a type of your own
+  was enough to do that to every such helper of the session. The values were right.
+
 ## 0.2.357
 
 - **Fixed, wrong results:** in `jax_source` with `data`, a helper that gives its argument
