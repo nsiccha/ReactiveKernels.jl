@@ -36,6 +36,12 @@
   standardized value. One that the types always pass is left out. Any other stays where
   it is written, and its cells run in a loop; so does a call on a line of its own that
   nobody reads and that can fail, such as `positive(yi)`.
+- **Fixed:** cells over a range, and a function called with a dot over one, compute with
+  the entries of the range. `i / q[1]` over `1:n` was computed as the new range `(1:n) ./ q[1]`,
+  so it was `NaN` for `q[1] == 0`, where the kernel gives `Inf`, and `i + 0x03` over a range
+  of `UInt8` that wraps could lose all its entries. So could `sum(-, r)` of a range, which
+  was computed as `sum(.-r)`. A dot that you write over a range still gives a range. The sum
+  of an array of `Float16` that a loop fills has the digits of `sum`.
 - `sum(x)` of an array that a loop fills is added up in that loop, and the array is
   not made if nothing else reads it. The last digits of such a sum can change.
 - A number that starts as an `Int` and becomes a `Float64` in a loop, `s = 1; for …; s += y[i] * q[1]; end`, is

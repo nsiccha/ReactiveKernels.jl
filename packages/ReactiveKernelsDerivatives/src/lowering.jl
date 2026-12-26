@@ -348,6 +348,8 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         own === nothing || return own
         x isa Parts && is_active(b, x) && return sum_over_parts!(b, g, gref, x)
         !is_active(b, x) && !is_array(T) && !is_number(T) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
+        # Julia calls `f` for each entry, also of a range whose `f.(x)` is a range.
+        x = only(entries_of_ranges!(b, g, Any[x], Type[T]))
         return write_instead!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
