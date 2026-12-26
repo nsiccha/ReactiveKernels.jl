@@ -78,6 +78,17 @@ repository-wide check and restricts the package tests to the selection.
 A package failure still lets the other packages and the piracy check run.
 The runner reports all failures at the end.
 
+The C++ comparison tests also differentiate a Julia kernel with Enzyme.
+At `NaN` the kernel takes a constant branch, so its gradient must be zero.
+With the stock native library the discarded square can give a `NaN` gradient.
+On Ubuntu 24.04 x86-64 the check passed on Julia 1.10.14 and 1.13.5 with
+Enzyme and EnzymeCore from
+[commit 671968b59](https://github.com/nsiccha/Enzyme.jl/blob/671968b59b9e4fbbe4e32fbfe7dc952e436e82c1/deps/dogfood-libenzyme/README.md#consumer-setup)
+and its matching native library. To reproduce it, follow that commit's
+installation steps in the test environment and check that
+`Enzyme.has_dogfood_repair(:select_nonfinite_products)` returns `true` in
+the Julia process running the test.
+
 The checked-in `[sources]` entries become useful automatically on newer Julia
 versions; `setup.jl` remains the Julia-1.10-compatible source of local path
 development. CI runs the same path development explicitly rather than assuming
