@@ -1593,6 +1593,10 @@ function expr!(ctx, ex, env, mod, captures)
         singleton = singleton_call(ex, env, mod, captures)
         singleton === nothing || return singleton
         f = lower(first(ex.args))
+        if ctx.columns && f === collect && length(ex.args) == 2
+            result = collect_entries!(ctx, ex.args[2], lower)
+            result === nothing || return result
+        end
         if f === stack && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
             Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && (kw.args[2] === 1 || kw.args[2] === 2) ||
