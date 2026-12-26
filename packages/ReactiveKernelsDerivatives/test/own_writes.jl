@@ -474,3 +474,40 @@ calls_by_a_bare_name(x::Expr) = union(x.head === :call && x.args[1] isa Symbol ?
         @test !isdefined(OwnOperators, base) || !isdefined(Base, base) || getglobal(OwnOperators, base) === getglobal(Base, base)
     end
 end
+
+# A line that is one bare call does not say its module, and then the methods of every loaded package count as the author's. One of these
+# takes any function: `Base.deepcopy_internal(f::RuntimeGeneratedFunction, ::IdDict)`. The type of `loggamma` names `Function` in its graph.
+module OfARule
+using ReactiveKernels
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, dirichlet
+bare(a, b) = a * b
+struct Runs <: Function; f::Function; end
+Base.deepcopy_internal(f::Runs, ::IdDict) = f
+const ALL = [name => Core.eval(@__MODULE__, :(@kernel $name(q::Vector{Float64}, x::Vector{Float64}) = begin; a::Float64 = bare(q[1], q[2]); b::Float64 = $body; lp::Float64 = a + b; end)) =>
+        Core.eval(@__MODULE__, :((q, x) -> bare(q[1], q[2]) + $plain)) for (name, body, plain) in (
+    (:the_sum, :(sum(loggamma, q)), :(sum(loggamma, q))), (:the_largest, :(maximum(loggamma, q)), :(maximum(loggamma, q))),
+    (:in_a_law, :(dirichlet(q).logpdf(x)), :(loggamma(sum(q)) - sum(loggamma, q) + sum((q .- 1) .* log.(x)))))]
+@kernel copied(q::Vector{Float64}) = begin; a::Float64 = bare(q[1], q[2]); b::Float64 = sum(deepcopy(q)); lp::Float64 = a + b; end
+end
+@testset "a function that is a rule is taken in a reduction beside a bare call: $name" for (name, (kernel, plain)) in OfARule.ALL
+    q, x = [1.3, 0.7, 2.1], [0.2, 0.3, 0.5]
+    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(q, x)
+    @test value ≈ plain(q, x)
+    @test slope ≈ difference(plain, (q, x), 1) rtol = 1e-6
+    # And refused beside a method of the author's for this very function.
+    m = Core.eval(OfARule, :(Base._mapreduce(::typeof(loggamma), op, ::IndexLinear, ::Vector{Float64}) = 7.0))
+    try
+        @test_throws GradientError Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)
+    finally
+        foreach(w -> w.module === OfARule && w.sig <: Tuple{Any,typeof(OfARule.loggamma),Vararg{Any}} && Base.delete_method(w), methods(Base._mapreduce))
+    end
+end
+@testset "a copy that is made in the author's way" begin
+    Core.eval(OfARule, :(Base.deepcopy_internal(x::Vector{Float64}, ::IdDict) = 3.0 .* x))
+    try
+        gradient = Base.invokelatest(gradient_kernel, OfARule.copied; active = :q, want = :lp)
+        @test Base.invokelatest(Base.invokelatest(prepare, gradient), [1.0, 2.0]) == (11.0, [5.0, 4.0])
+    finally
+        foreach(w -> w.module === OfARule && w.sig <: Tuple{Any,Vector{Float64},IdDict} && Base.delete_method(w), methods(Base.deepcopy_internal))
+    end
+end

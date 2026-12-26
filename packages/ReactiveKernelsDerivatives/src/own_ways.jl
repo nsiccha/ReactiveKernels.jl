@@ -10,11 +10,11 @@ const ADDING_UP = Set{Any}(Any[sum, prod, maximum, minimum, extrema, count, any,
 const COLLECTING = Set{Any}(Any[map, collect])
 const RUNNING_OVER = Set{Any}(Any[iterate, length, size, axes, ndims, eltype, isempty, eachindex, firstindex, lastindex, keys,
     IndexStyle, LinearIndices, CartesianIndices, Iterators.rest, getindex, view, first, last, similar, setindex!, copyto!, push!])
-# Its other functions count all, but for these, which only print an array or say where it is in memory. The checks
+# Its other functions count all, but for these, which only print an array, copy a whole object or say where it is in memory. The checks
 # for the dots ask about the three for `broadcast` themselves. No code of Julia's that is meant here has a power such as
 # `x^2`, so `literal_pow` is asked about where the author has one (`refuse_an_own_power`).
 const APART = union(known_names(Base, (:unsafe_convert, :cconvert, :elsize, :dataids, :mightalias, :showarg, :show_vector, :print_array, :print_matrix, :alignment,
-        :rtoldefault, :decompose, :isvalid, :parentmodule, :kwcall, :literal_pow)),
+        :rtoldefault, :decompose, :isvalid, :parentmodule, :kwcall, :literal_pow, :deepcopy_internal)),
     known_names(Base.Broadcast, (:broadcastable, :broadcasted, :BroadcastStyle)), known_names(Core, (:kwcall,)))
 "The exported functions by which Julia may come to a method, where it computes `f`."
 ways_of(f) = f in ADDING_UP ? ADDING_UP : f in COLLECTING ? COLLECTING : (f,)
@@ -113,6 +113,8 @@ function fits(P, functions, inside, is_last = false)
     # A constant of the author's, made by `Base.@irrational`, is a type of Julia's with a name that Julia's code never says.
     P <: Irrational && only(P.parameters) isa Symbol && !isdefined(MathConstants, only(P.parameters)) && return any(T -> T <: P, inside)
     P <: Type && functions === nothing && !is_last && return true
+    # A rule such as `loggamma` is that one function, whatever its graph names.
+    P <: OwnedRule && return functions === nothing || any(T -> T <: P || Base.has_free_typevars(P) && is_kin(Base.unwrap_unionall(T), P), functions)
     if !(P <: Type) && is_read(P)
         # A method for `Scale` or `Scale{T}` runs for a `Scale{Float64}`.
         is_among(types) = any(T -> (N = Base.unwrap_unionall(T); N isa DataType && (is_kin(N, P) || is_kin(P, N))), types)
@@ -144,7 +146,9 @@ function may_run(way::OwnWay, g, types)
     # `copyto!` and its like get an array that Julia has made, which is none of those in the call.
     fills = way.f isa Function && endswith(string(nameof(way.f)), "!")
     # `Any` stands for what the type leaves open, such as the function in a `Generator`.
-    names(T) = Any[N for N in named_in(T) if N !== Any && Base.unwrap_unionall(N) isa DataType]
+    # The type of a rule such as `loggamma` names all that its graph computes with. Julia's functions get the rule alone.
+    rules(T) = Any[N for N in named_in(T) if N isa DataType && N <: OwnedRule]
+    names(T) = Any[N for N in named_in(T, rules(T)) if N !== Any && Base.unwrap_unionall(N) isa DataType]
     named = names(Tuple{types...})
     met(k, T) = typeintersect(m.sig, Tuple{Any,ntuple(_ -> Any, k - 1)...,T,Vararg{Any}})
     takes(k, T) = met(k, T) !== Union{}
