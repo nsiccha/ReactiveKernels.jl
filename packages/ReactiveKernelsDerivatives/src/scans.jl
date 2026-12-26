@@ -14,7 +14,7 @@ function scan!(b::Builder, r::Recipe, inputs)
     scan.history && refuse("a scan that reads all of its earlier outputs")
     for q in scan.plan.recipes
         statement = recipe_statement(q)
-        recipe_kind(q) === :ordinary && (statement === nothing || !has_loop(statement.source)) ||
+        recipe_kind(q) === :ordinary && (statement === nothing || !has_loop(statement.source) && !has_sum_from(statement.source)) ||
             refuse("a scan with a loop in its step")
     end
     seed, each, shared = first(inputs), inputs[scan.each], inputs[scan.shared]

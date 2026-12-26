@@ -79,6 +79,11 @@ end
     B::M = vcat(permutedims(q), A) .* permutedims(q .+ 1.0)
     lp::Float64 = sum(abs2, A) + sum(B) + sum(permutedims(q) .* permutedims(q))
 end
+# A dot with a tuple has as many rows as the tuple has parts.
+@kernel rows_by_a_tuple(q::V, X::M) = begin
+    sums::M = sum(X; dims = 1)
+    lp::Float64 = sum(abs2, vcat(sums .* (1.0, 2.0), permutedims(vec(sums)) .* (2.0, 3.0), X .* q'))
+end
 # Here the values say how many rows there are.
 @kernel rows_by_their_sums(q::V, X::M) = begin
     lp::Float64 = begin
@@ -179,6 +184,13 @@ end
     value, slope = of(SK.entries, :X)([1.0, 2.0], [3.0 4.0; NaN 1.0], [0.0, 0.0])
     @test isnan(value) && slope[1, :] == [-11.0, -22.0] && all(isnan, slope[2, :])
     @test_throws DimensionMismatch of(SK.two_sequences)([1.0, 2.0], [3.0 4.0], [0.0, 1.0])
+end
+
+@testset "slices: a dot with a tuple gives a row more rows" begin
+    q, X = [0.5, -0.25], [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    value, slope = prepare(gradient_kernel(SK.rows_by_a_tuple; active = :q, want = :lp))(q, X)
+    @test value ≈ prepare(extract(SK.rows_by_a_tuple; want = :lp))(q, X) ≈ 18 * (81 + 144) + sum(abs2, X .* q')
+    @test slope == [35.0, -28.0]
 end
 
 @testset "slices: rows that the values choose are refused" begin

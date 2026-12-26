@@ -293,13 +293,17 @@ end
 # Julia adds `init` and the entries of a vector up from the first to the last, unlike `sum(x)`.
 # These names stand in no source.
 const SUMMED, ONE_ENTRY, SUM_SO_FAR = Symbol("all entries"), Symbol("one entry"), Symbol("sum so far")
+has_sum_from(x) = x isa Expr && (Meta.isexpr(x, :call) && x.args[1] === :sum && :init in by_keyword(:sum, x.args[2:end])[2] || any(has_sum_from, x.args))
 "`sum(x; init)` or `sum(f, x; init)` of the vector `x`, as a loop. `args` is `(x,)` or `(f, x)` as written."
 function sum_from!(b::Builder, s::Scope, args, x, init)
-    T = atom_type(b, x)
-    T <: Vector{<:Union{AbstractFloat,Int,UInt}} && is_number(atom_type(b, init)) ||
-        refuse("`sum` with `init` of a ", T, "; it is taken of a `Vector`")
-    types = length(args) == 1 ? Any[T] : Any[Core.Typeof(first(callee(b, s, args[1]))), T]
-    runs_an_own_method(b, sum, types) && refuse("`sum` with `init` runs a method of yours here, which the gradient does not take")
+    any(a -> a isa Union{Each,Column}, (x, init)) && refuse("a `sum` with `init` in the cell of a plate, which is a loop")
+    # Two numbers of few bits Julia adds in a wider type.
+    T, wide = atom_type(b, x), Union{AbstractFloat,Int,UInt}
+    T <: Vector{<:wide} || refuse("`sum` with `init` of a ", T, "; it is taken of a `Vector` of floating-point numbers, `Int` or `UInt`")
+    atom_type(b, init) <: wide || refuse("`sum` with an `init` that is a ", atom_type(b, init))
+    G = length(args) == 1 ? typeof(identity) : Core.Typeof(first(callee(b, s, args[1])))
+    any(((f, types),) -> runs_an_own_method(b, f, types), ((sum, length(args) == 1 ? Any[T] : Any[G, T]), (mapreduce, Any[G, typeof(Base.add_sum), T]))) &&
+        refuse("`sum` with `init` runs a method of yours here, which the gradient does not take")
     inside = copy(s)
     inside.names[SUMMED], inside.names[SUM_SO_FAR] = x, init
     entry = length(args) == 1 ? ONE_ENTRY : Expr(:call, args[1], ONE_ENTRY)

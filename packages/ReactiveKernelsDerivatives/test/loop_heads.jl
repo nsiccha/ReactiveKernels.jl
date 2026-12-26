@@ -173,6 +173,7 @@ row!(:sum_by_a_size, :(begin z = q .* 2.0; sum(z) - sum(sqrt.(0.5 .+ collect(0:(
 row!(:sum_from_a_slope, :(sum(q .* 2.0; init = q[1]^2)))
 row!(:sum_of_a_function, :(sum(abs2, q; init = 1) * 2.0))
 row!(:sum_in_a_loop, passes(:(x = 0.0), :(v = y), :(s += sum(q .* v; init = 0.5)^2)))
+row!(:sum_from_few_bits, :(sum(y; init = 0x01) * sum(q)), "an `init` that is a UInt8")
 row!(:sum_of_bits, :(sum(y .> 0; init = 0) * sum(q)), "`sum` with `init` of a BitVector")
 row!(:sum_of_a_matrix, :(sum(q * q'; init = 0.0)), "`sum` with `init` of a Matrix")
 
@@ -256,6 +257,20 @@ Base.sum(::typeof(twice), x::V; init = 0.0) = init
 @kernel sums_by_its_own(q::V) = begin
     lp::Float64 = sum(twice, q; init = 1.0)
 end
+thrice(v) = 3v
+Base.mapreduce(::typeof(thrice), ::typeof(Base.add_sum), x::V; init = 0.0) = -1.0
+@kernel reduces_by_its_own(q::V) = begin
+    lp::Float64 = sum(thrice, q; init = 0.0)
+end
+@kernel sums_in_a_cell(q::V, y::V) = begin
+    lp::Float64 = sum(plate(y) do yi; sum(q; init = yi); end)
+end
+@kernel sums_in_a_step(q::V, y::V) = begin
+    outs = scan(y; init = 0.5) do c, yt
+        (sum(q; init = c * yt), c)
+    end
+    lp::Float64 = sum(outs)
+end
 @kernel carries_its_own(q::V, x::Alike) = begin
     lp::Float64 = begin
         s = 0.0
@@ -325,7 +340,9 @@ end
     @test occursin("carries `x`, a", heads_message(() -> of(OwnMethods.carries_its_own)))
     @test prepare(extract(OwnMethods.fills_from_its_own; want = :lp))([2.0], OwnMethods.Collected(3)) == 18.0
     @test startswith(heads_message(() -> of(OwnMethods.fills_from_its_own)), "GradientError")
-    @test occursin("`sum` with `init` runs a method of yours", heads_message(() -> of(OwnMethods.sums_by_its_own)))
+    @test all(k -> occursin("`sum` with `init` runs a method of yours", heads_message(() -> of(k))), (OwnMethods.sums_by_its_own, OwnMethods.reduces_by_its_own))
+    @test occursin("`sum` with `init` in the cell of a plate", heads_message(() -> of(OwnMethods.sums_in_a_cell)))
+    @test occursin("a scan with a loop in its step", heads_message(() -> of(OwnMethods.sums_in_a_step)))
     # The documentation names this difference: the same value, of another type.
     ours, density = prepare(of(OwnMethods.total)), prepare(extract(OwnMethods.total; want = :lp))
     @test density([2.0], Float64[]) === 0 && ours([2.0], Float64[]) == (0.0, [0.0])

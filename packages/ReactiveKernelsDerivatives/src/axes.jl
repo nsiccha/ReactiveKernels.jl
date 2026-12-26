@@ -163,11 +163,14 @@ function axes_of(b::Builder, a)
     is_array(T) || return :none
     ndims(T) == 1 ? :column : T <: RowVector ? :row : a isa Symbol ? get(b.axes, a, :full) : :full
 end
+# A dot runs over the parts of a tuple as well, so `sum(X; dims = 1) .* (1.0, 2.0)` has two rows.
+one_in_a_dot(T) = is_number(T) || under_a_dot(T) <: Ref
 # Elementwise calls keep the axes that all of their arrays have.
 function note_axes!(b::Builder, s::Statement)
     b.types[s.name] <: AbstractMatrix || return
     kinds = haskey(TOTALS, s.f) ? Symbol[TOTALS[s.f]] :
-        s.f === permutedims && length(s.args) == 1 && atom_type(b, only(s.args)) <: AbstractVector ? Symbol[:row] : s.dotted ?
+        s.f === permutedims && length(s.args) == 1 && atom_type(b, only(s.args)) <: AbstractVector ? Symbol[:row] :
+        s.dotted && all(a -> (T = atom_type(b, a); is_array(T) || one_in_a_dot(T)), s.args) ?
         unique!(Symbol[axes_of(b, x) for x in s.args if is_array(atom_type(b, x))]) : Symbol[]
     length(kinds) == 1 && only(kinds) !== :full && (b.axes[s.name] = only(kinds))
     nothing

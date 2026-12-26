@@ -50,8 +50,9 @@ function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
     (at === nothing || column_of(b, x) !== nothing) && return false
     s = b.steps[at]
     # `x .= w` copies `w`, and so does writing it into the column. A copy that nothing reads is not made.
+    # The place of a matrix would also take one with its rows and columns changed over.
     before = at > 1 ? b.steps[at-1] : nothing
-    if s.f === with_one_size && is_copy(before) && s.args[1] === s.args[3] === before.name
+    if s.f === with_one_size && b.types[x] <: AbstractVector && is_copy(before) && s.args[1] === s.args[3] === before.name
         # The column takes only as many entries as it has, which is what the step checks. It must not
         # stay: it would hand on `w`, which could not be written into again.
         s = Statement(x, copy, before.ref, before.args, false)

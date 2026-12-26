@@ -324,6 +324,16 @@ end
         sum(x)
     end
 end
+@kernel matrix_of_another_size(q::V, w::V, A::M) = begin
+    lp::Float64 = begin
+        m, s = w .* q', 0.0
+        for t in 1:2
+            s += sum(m)
+            m .= A
+        end
+        s + sum(m)
+    end
+end
 # What a pass calls the vector is gone after the loop.
 @kernel filled_after_the_loop(q::V, y::V) = begin
     lp::Float64 = begin
@@ -902,6 +912,17 @@ end
     end
     lp::Float64 = sum(abs2, reduce(hcat, xs))
 end
+# What a step gives is what it hands on, or what was handed to it.
+@kernel scans_what_it_carries(q::V, y::V, w::V) = begin
+    xs = scan(y, Ref(w); init = q) do v, yt, w
+        new = v .* yt .+ w[1]
+        (new, new)
+    end
+    olds = scan(y; init = q) do v, yt
+        (v .* yt, v)
+    end
+    lp::Float64 = sum(abs2, reduce(hcat, xs)) + sum(abs2, reduce(hcat, olds) .+ y[1])
+end
 @kernel scans_a_matrix(q::V, y::V, w::V) = begin
     start = w .* q'
     xs = scan(y, Ref(w); init = (; m = start, total = q, scale = q)) do carry, yt, w
@@ -990,9 +1011,9 @@ const VECTORS = [
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
         for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)];
-    [(k, active, (n, m) -> (vectors_series(m), vectors_series(k in (VK.scans_vectors, VK.scans_a_matrix) ? max(n, 1) : n) .- 0.2,
+    [(k, active, (n, m) -> (vectors_series(m), vectors_series(k in (VK.scans_vectors, VK.scans_what_it_carries, VK.scans_a_matrix) ? max(n, 1) : n) .- 0.2,
             cos.(vectors_series(k === VK.turns_over ? m : m + 1))))
-        for k in (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_vectors, VK.scans_a_matrix, VK.scans_and_reads)
+        for k in (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_vectors, VK.scans_what_it_carries, VK.scans_a_matrix, VK.scans_and_reads)
         for active in (:q, :y, :w) if !(active === :w && k in (VK.scans_vectors, VK.scans_and_reads))];
     [(k, :q, (n, m) -> (K = clamp(n, k === VK.triangle ? 0 : 1, 4); (vectors_series(K * (K - 1) ÷ 2) ./ 2, K))) for k in (VK.triangle, VK.triangle_in_a_function)];
     [(VK.written_again_between, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2)) for active in (:q, :y)]
@@ -1093,8 +1114,8 @@ end
     # A row where a column was has as many numbers.
     @test_throws DimensionMismatch of(VK.turns_over)([0.4], [0.5], [0.2, 0.7, 0.1])
     for kernel in (VK.scans_vectors, VK.scans_a_matrix)
-        @test_throws ArgumentError prepare(extract(kernel; want = :lp))([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
-        @test_throws ArgumentError of(kernel)([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
+        @test_throws "reducing over an empty collection" prepare(extract(kernel; want = :lp))([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
+        @test_throws "reducing over an empty collection" of(kernel)([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
     end
 end
 
@@ -1103,6 +1124,11 @@ end
     @test_throws DimensionMismatch ours([0.3, 0.4], [1.0])
     @test_throws DimensionMismatch prepare(extract(VK.of_another_size; want = :lp))([0.3, 0.4], [1.0])
     @test ours([0.3, 0.4], Float64[]) == (0.7, [1.0, 1.0])
+    # A matrix of one row where one of one column was has as many numbers.
+    of_a_matrix = prepare(gradient_kernel(VK.matrix_of_another_size; active = :q, want = :lp))
+    @test_throws DimensionMismatch of_a_matrix([0.5], [1.0, 2.0], [3.0 4.0])
+    @test_throws DimensionMismatch prepare(extract(VK.matrix_of_another_size; want = :lp))([0.5], [1.0, 2.0], [3.0 4.0])
+    @test of_a_matrix([0.5], [1.0, 2.0], [3.0; 4.0;;]) == (15.5, [3.0])
 end
 
 @testset "vectors: what a pass hands on is copied once" begin
