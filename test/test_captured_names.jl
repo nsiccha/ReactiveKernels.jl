@@ -3,12 +3,24 @@
 module CapturedNames
 using ReactiveKernels, Test
 
-const a = 5.0                       # a kernel must not read this one in place of the captured `a`
+const a, T, N = 5.0, Float64, 9      # a kernel must not read these in place of the captured ones
 macro inside(value)
     :(let a = $(esc(value))
         @kernel made(q::Float64) = begin; y::Float64 = a * q; end
     end)
 end
+
+# Here a variable of the macro hides another one of the macro, and Julia puts two prefixes before its name.
+macro in_two_lets(value)
+    :(let a = 9.0; let a = $(esc(value)); @kernel(made(q::Float64) = begin; y::Float64 = a * q; end); end; end)
+end
+macro in_its_loop(value)
+    :(let a = 9.0, k = nothing; for a in ($(esc(value)),); k = @kernel(made(q::Float64) = begin; y::Float64 = a * q; end); end; k; end)
+end
+macro defines(name)
+    :(function $(esc(name))(a); let a = 1.0 * a; @kernel(made(q::Float64) = begin; y::Float64 = a * q; end); end; end)
+end
+@defines from_a_macro
 
 in_a_let(c) = (a = 9.0; k = let a = c; @kernel one(q::Float64) = begin; y::Float64 = a * q; end; end; (k, a)[1])
 of_an_argument(a) = (k = let a = 2a; @kernel one(q::Float64) = begin; y::Float64 = a * q; end; end; (k, a)[1])
@@ -16,6 +28,9 @@ in_a_loop(c) = (a = 9.0; ks = Any[]; for a in (c, 7.0); push!(ks, @kernel(one(q:
 three_deep(c) = (a = 9.0; k = let a = c + 1; let a = a - 1; @kernel one(q::Float64) = begin; y::Float64 = a * q; end; end; end; (k, a)[1])
 two_of_them(c) = (a = 9.0; b = 8.0; k = let a = c, b = 0.0; @kernel one(q::Float64) = begin; y::Float64 = a * q + b; end; end; (k, a, b)[1])
 by_a_macro(c) = @inside(c)
+lets_of_a_macro(c) = @in_two_lets(c)
+loop_of_a_macro(c) = @in_its_loop(c)
+named_like_julias(c) = (var"#5#x" = c; @kernel one(q::Float64) = begin; y::Float64 = var"#5#x" * q; end)
 without_a_global(c) = (other = 9.0; k = let other = c; @kernel one(q::Float64) = begin; y::Float64 = other * q; end; end; (k, other)[1])
 with_a_function(c) = (a = 9.0; k = let a = c; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> a * x, [q]); end; end; (k, a)[1])
 with_a_loop(c) = (a = 9.0; k = let a = c; @kernel one(q::Float64) = begin; y::Float64 = begin; s = 0.0; for t in 1:2; s += a * q / 2; end; s; end; end; end; (k, a)[1])
@@ -24,8 +39,22 @@ hides_nothing(c) = let a = c; @kernel one(q::Float64) = begin; y::Float64 = a * 
 the_global(c) = @kernel one(q::Float64) = begin; y::Float64 = a * q; end
 
 @testset "a kernel reads the captured variable, not another of its name: $(nameof(f))" for (f, given) in (in_a_let => 2.0, of_an_argument => 1.0, in_a_loop => 2.0,
-        three_deep => 2.0, two_of_them => 2.0, by_a_macro => 2.0, without_a_global => 2.0, with_a_function => 2.0, with_a_loop => 2.0, with_its_own => 2.0, hides_nothing => 2.0)
+        three_deep => 2.0, two_of_them => 2.0, by_a_macro => 2.0, lets_of_a_macro => 2.0, loop_of_a_macro => 2.0, from_a_macro => 2.0, named_like_julias => 2.0,
+        without_a_global => 2.0, with_a_function => 2.0, with_a_loop => 2.0, with_its_own => 2.0, hides_nothing => 2.0)
     @test prepare(f(given))(3.0) == 6.0
+end
+# A type parameter of the function around the kernel is in the closure's type, not in a field of it.
+of_a_type(x::T) where {T} = @kernel one(q::Float64) = begin; y::Float64 = sizeof(T) * q; end
+of_an_unknown_name(x::S) where {S} = @kernel one(q::Float64) = begin; y::Float64 = sizeof(S) * q; end
+of_a_length(x::NTuple{N,Float64}) where {N} = @kernel one(q::Float64) = begin; y::Float64 = N * q; end
+beside_a_value(x::T) where {T} = @kernel one(q::Float64) = begin; y::Float64 = sizeof(T) * q * x; end
+in_a_function(x::T) where {T} = @kernel one(q::Float64) = begin; y::Float64 = sum(z -> sizeof(T) * z, [q]); end
+converting(x::T) where {T} = @kernel one(q::Float64) = begin; y = T(2) * T(q); end
+@testset "a kernel reads the type parameter of the function around it: $(nameof(f))" for (f, given, right) in ((of_a_type, 1f0, 12.0), (of_an_unknown_name, 1f0, 12.0),
+        (of_a_length, (1.0, 2.0), 6.0), (beside_a_value, 1f0, 12.0), (in_a_function, 1f0, 12.0), (converting, 1f0, 6f0))
+    kernel = prepare(f(given))
+    @test kernel(3.0) === right
+    @test @inferred(kernel(3.0)) === right
 end
 @testset "a variable that is not captured is the module's" begin
     @test prepare(the_global(2.0))(3.0) == 15.0

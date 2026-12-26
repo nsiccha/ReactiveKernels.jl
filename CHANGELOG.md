@@ -30,6 +30,8 @@ are recorded in the git history only.
   module's global of that name, a wrong number without an error, or threw
   `UndefVarError`. A statement that reads two variables that are written alike
   is refused.
+- **Fixed:** the same for a type parameter of the function around the kernel:
+  `f(x::T) where {T} = @kernel …` read the module's `T`, or threw.
 - **Fixed:** `@kernel` threw `TypeError: in Type{...} expression, expected
   UnionAll` for a correct kernel with a function written in place, where the
   same text had been made before with a variable that is assigned more than once.
