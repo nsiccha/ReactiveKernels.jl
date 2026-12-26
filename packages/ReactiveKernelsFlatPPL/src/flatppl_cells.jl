@@ -576,6 +576,10 @@ function cell_broadcast!(ctx, f, args)
     layout = common_layout(ctx, args)
     parts = map(args) do a
         a isa Term && a.element === Float64 && a.n === nothing && return a
+        # A shared vector, e.g. the weights of a sum, starts again
+        # at the first entry of each cell.
+        is_vector(a) && a.element === Float64 &&
+            return mapped(repeated_entries!(ctx, layout, a), false)
         entry_column(ctx, layout, a, false)
     end
     real_entries(scalar!(ctx, f, parts; broadcast=true), layout)
@@ -686,7 +690,9 @@ function cell_vcat!(ctx, args)
 end
 
 function cell_call!(ctx, f, args, broadcast)
-    # An inner plate reads such a vector by position. Any other use needs it whole.
+    # An inner plate can read a vector by position and ask its length.
+    !broadcast && f === length && length(args) == 1 && only(args) isa CellReads &&
+        return selected_lengths!(ctx, only(args))
     any(x -> x isa CellReads, args) && !(f === getindex || f === RK._readonly_gather) &&
         throw(NeedsWholeCell())
     if !broadcast
@@ -750,7 +756,7 @@ function position_read(ctx, x::CellReads, i)
     # The inner plate steps through the vector itself. Equal lengths would not
     # show that, for they can differ at the next binding.
     !(x.vector isa BlockColumn) && cell_layout(ctx, x.vector).record == x.layout.record &&
-        i.code == entry_places!(ctx, x.layout) &&
+        x.cells == entry_cells!(ctx, x.layout) && i.code == entry_places!(ctx, x.layout) &&
         return Term(cell_entries(ctx, x.layout, x.vector), Float64, n, nothing, true)
     mapped(cell_reads(ctx, x.vector, x.cells, i.code, n), true)
 end
@@ -800,6 +806,69 @@ function inner_cells!(ctx, r, args, shared)
     y isa Term && y.mapped && y.n == n && y.element === Float64 ||
         unsupported("ragged inner result axis")
     CellValues(y.code, layout)
+end
+
+# The inner index of a comprehension selects a vector from a shared
+# column, possibly many times. Keep the indices until a scalar read,
+# without making another copy of each selected vector.
+struct CapturedColumn <: CellOperand
+    column::Union{Term,CellValues,BlockColumn}
+    layout::CellLayout
+end
+function read_index(ctx, x::CapturedColumn, i)
+    a = x.column
+    scalar_index(i) && i.mapped || unsupported("expected one vector index per entry")
+    ids = known(ctx, i)
+    ids isa Int && (ids = fill(ids, i.n))
+    ids isa AbstractVector{Int} && length(ids) == i.n && all(j -> 1 <= j <= a.n, ids) ||
+        unsupported("index outside a captured vector of vectors")
+    CellReads(a, cell_lengths(ctx, a), x.layout, i.code, ids)
+end
+function selected_lengths!(ctx, x::CellReads)
+    layout = cell_layout(ctx, x.vector)
+    widths = x.lengths[x.ids]
+    n = Term("$(cell_length(layout))[$(x.cells)]", Int, length(widths), extrema(widths), true)
+    know!(ctx, n, widths)
+end
+
+# A runtime kernel definition records the function of a comprehension
+# as a lambda with named captures. Read those in the enclosing cell,
+# then bind them under the names of the recorded body on the entry axis.
+# The capture record can hold a function. It never becomes a FlatPPL tuple.
+function collect_entries!(ctx, gen, lower)
+    Meta.isexpr(gen, :call, 3) && gen.args[1] === GlobalRef(Base, :Generator) || return nothing
+    f, domain = gen.args[2:3]
+    Meta.isexpr(f, :call) && first(f.args) === GlobalRef(RK, :_KernelSource) || return nothing
+    closure = RK.Emission.recorded_lambda((m...) -> unsupported(string(m...)), f.args[2:end])
+    closure === nothing && return nothing
+    lambda, refs, mod = closure
+    length(lambda.args[1].args) == 1 || unsupported("expected one comprehension variable")
+    captured = map(lower, refs)
+    over = lower(domain)
+    is_vector(over) && over.element === Int && over.n > 0 ||
+        unsupported("a comprehension needs one nonempty integer axis")
+    cell = findfirst(is_cell_scalar, captured)
+    cell === nothing && throw(NeedsWholeCell())
+    outer = captured[cell]
+    record = "$(equal_segments!(ctx))(lengthof($(cell_axis(outer))), lengthof($over))"
+    layout = CellLayout(record, fill(over.n, outer.n), false, true)
+    vars = Dict{Symbol,Any}()
+    for (name, a) in pairs(captured)
+        vars[name] = if is_cell_scalar(a)
+            entry_column(ctx, layout, a, true)
+        elseif a isa Union{Term,CellValues,BlockColumn} && is_cell_column(a)
+            CapturedColumn(a, layout)
+        elseif !in_cell(a)
+            a
+        else
+            unsupported("unsupported capture in a comprehension")
+        end
+    end
+    vars[only(lambda.args[1].args)] = repeated_entries!(ctx, layout, over)
+    y = expr!(ctx, typed_locals(lambda.args[2]), vars, mod, (;))
+    y isa Term && y.mapped && y.n == entry_count(layout) ||
+        unsupported("expected one value per entry of a comprehension")
+    real_entries(y, layout)
 end
 
 # A plate is first written as one expression over the columns of its cells. Some

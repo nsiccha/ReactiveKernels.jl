@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.20
+
+- **New:** in a plate built with `KernelSpec`, a comprehension over
+  one shared integer axis can read the cell index and a shared column
+  of real vectors. A weighted sum keeps the order of the comprehension.
+
 ## 0.1.19
 
 - **New:** an inner plate over `1:(length(v) * k)` can fill a matrix

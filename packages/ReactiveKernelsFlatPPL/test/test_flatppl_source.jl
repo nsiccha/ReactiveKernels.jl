@@ -5268,6 +5268,86 @@ end
 end
 end
 
+module FlatPPLComprehensionTests
+
+using Test
+import ReactiveKernels as RK, ReactiveKernelsFlatPPL as F
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: plate
+include("flatppl_target.jl")
+
+# A runtime definition records the function and captures of the generator.
+const scaled = RK.KernelSpec(:(function scale(values, y, weights, n)
+    out = plate(eachindex(y)) do i
+        selected = [values[j] * i for j in 1:n]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__)
+
+const ordered = RK.KernelSpec(:(function select(values, y, weights, order)
+    out = plate(eachindex(y)) do i
+        selected = [values[j][i] for j in order]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__)
+
+# An application can choose which element to read, including the first
+# element for a singleton. Select the index before reading the vector.
+at(x::Float64, i) = x
+at(x::Vector{Float64}, i) = x[length(x) == 1 ? 1 : i]
+function F.translate_call(ctx, ::typeof(at), args)
+    x, i = args
+    x isa F.Operand && x.element === Float64 && return x
+    n = F.call(ctx, length, (x,))
+    one = F.input_operand("1", 1)
+    j = F.call(ctx, ifelse, (F.call(ctx, ==, (n, one)), one, i))
+    F.call(ctx, getindex, (x, j))
+end
+const gathered = RK.KernelSpec(:(function gather(values, y, weights, n)
+    out = plate(eachindex(y)) do i
+        selected = [read_one(values[j], i) for j in 1:n]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__, bindings=(; read_one=at))
+
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+function check(k, d)
+    src = emit(k, d)
+    native = RK.prepare(k; want=:out)(values(d)...)
+    data = d.values isa Vector{Float64} ? d : (; d..., values=RK.flatppl_segments(d.values))
+    @test src.dims == size(native)
+    @test evaluate(src, data) ≈ native
+    src.text
+end
+
+@testset "A comprehension reads the outer cell and each shared vector in order" begin
+    d = (; values=[1.0, -0.5], y=zeros(3), weights=[0.3, 0.8], n=2)
+    s = check(scaled, d)
+    @test check(scaled, (; values=[0.8], y=zeros(1), weights=[1.0], n=1)) == s
+    check(gathered, d)
+    a, b = [0.2, 0.5, 0.7], [-0.5]
+    text = check(gathered, (; d..., values=[a, b]))
+    for xs in ([b, a], [a, reverse(a)], [a, [a; 2.0]], [b, [1.0]])
+        @test check(gathered, (; d..., values=xs)) == text
+    end
+    more = (; values=[b, a, reverse(a)], y=zeros(2), weights=[0.8, 0.3, -0.1], n=3)
+    @test check(gathered, more) == text
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, a[1:2]]))
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, Float64[]]))
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, b], n=3))
+    @test_throws ArgumentError emit(gathered, (; d..., values=[a, b], weights=ones(3)))
+end
+
+@testset "The member order can repeat a vector and omit another" begin
+    data = (; values=[[1.0, 3.0], [4.0], [7.0, 9.0, -2.0]], y=zeros(2),
+              weights=[0.1, 0.2, 0.4], order=[3, 1, 3])
+    text = check(ordered, data)
+    @test check(ordered, (; data..., order=[1, 1, 1])) == text
+    @test_throws "index outside" emit(ordered, (; data..., order=[1, 2, 3]))
+end
+
+end
+
 # Series of different lengths: steps through each of them, and whole series in
 # another order or joined with others.
 module FlatPPLSeriesTests
