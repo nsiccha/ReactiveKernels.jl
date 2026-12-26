@@ -121,6 +121,14 @@ points_of(n) = (matrix_of(n), Float64[cos(i) for i in 1:n], Float64[1 / 2 + sin(
 include("differences.jl")
 const M64, M32 = Matrix{Float64}, Matrix{Float32}
 
+# A program with buffers can add a sum up in a loop that the core joins, in the loop's own order and without rounding each
+# product first. The last digits of a slope that is such a sum can differ then, and whether they do depends on the numbers
+# and on the processor. The core compares its own programs in the same way and within the same limit
+# (`test/test_nonallocating_reduced_broadcasts.jl` there). Without such a loop every bit has to agree.
+has_joined_loop(k) = occursin("_joined_run", string(code_expr(k)))
+same_sum(a, b) = isequal(a, b) || isapprox(a, b; rtol = 8 * eps(typeof(b)) * 32)
+same_slopes(a, b, joined) = joined ? size(a) == size(b) && all(map(same_sum, a, b)) : isequal(a, b)
+
 @testset "a structured matrix" begin
 @testset "$name, $n rows" for (name, kernel) in pairs(Matrices.KERNELS), n in (4, 1, 150)
     n == 1 && name === :symmetric_entries && continue
@@ -160,7 +168,8 @@ end
     # The value may be added up in another order.
     # `copy` of a symmetric matrix has no buffer, in the density neither: one matrix.
     copies(points) = name in (:diagonal_of_wrapped, :triangle_unseen) ? allocated(copy, points[1:1]) : 0
-    alike(ours, theirs) = ours[1] ≈ theirs[1] && all(map(isequal, Tuple(ours)[2:end], Tuple(theirs)[2:end]))
+    joined = has_joined_loop(reusing)
+    alike(ours, theirs) = ours[1] ≈ theirs[1] && all(((a, b),) -> same_slopes(a, b, joined), zip(Tuple(ours)[2:end], Tuple(theirs)[2:end]))
     @test allocated(reusing, points_of(4)) <= copies(points_of(4))
     first_ones = deepcopy(reusing(points_of(4)...))
     @test alike(first_ones, fresh(points_of(4)...))
@@ -168,7 +177,8 @@ end
     @test alike(deepcopy(reusing(other...)), fresh(other...))
     @test alike(deepcopy(reusing(points_of(150)...)), fresh(points_of(150)...))
     @test allocated(reusing, points_of(150)) <= copies(points_of(150))
-    @test alike(deepcopy(reusing(points_of(4)...)), first_ones)
+    # The same program with the same numbers, in every bit: nothing is left from the call before.
+    @test all(map(isequal, Tuple(deepcopy(reusing(points_of(4)...))), Tuple(first_ones)))
 end
 
 # These read `y[1]`, `m[1]` or an entry of `A`.
@@ -183,7 +193,8 @@ reads_an_entry = (:symmetric_entries, :scaled_triangle, :factor_in_branch, :from
         @test value == 0
         @test map(size, slopes) == ((0, 0), (0,), (0,))
     end
-    @test Tuple(deepcopy(reusing(points_of(4)...)))[2:end] == Tuple(prepare(g)(points_of(4)...))[2:end]
+    joined = has_joined_loop(reusing)
+    @test all(((a, b),) -> same_slopes(a, b, joined), zip(Tuple(deepcopy(reusing(points_of(4)...)))[2:end], Tuple(prepare(g)(points_of(4)...))[2:end]))
 end
 
 @testset "`Matrix{T}(…)` keeps its `T`" begin
@@ -973,6 +984,7 @@ columns_of(d, n) = Float64[sin(0.7i * j) + cos(1.7i) / 2 for j in 1:d, i in 1:n]
     f(args...) = density(args...)
     theirs = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m), want = :lp)
     ours, reusing = prepare(g), prepare_nonallocating(g, A, m, columns_of(3, edge))
+    joined = has_joined_loop(reusing)
     for n in (0, 1, edge - 1, edge, edge + 1, 10, 100, 500, 1000)
         args = (A, m, columns_of(3, n))
         value, slopes... = ours(args...)
@@ -981,7 +993,7 @@ columns_of(d, n) = Float64[sin(0.7i * j) + cos(1.7i) / 2 for j in 1:d, i in 1:n]
         @test all(close_to(a, b; tolerance = 1e-11) for (a, b) in zip(slopes, Tuple(theirs(args...)[2])))
         reusing(args...); reusing(args...)
         @test allocated(reusing, args) == 0
-        @test all(map(isequal, Tuple(reusing(args...))[2:end], Tuple(slopes)))
+        @test all(((a, b),) -> same_slopes(a, b, joined), zip(Tuple(reusing(args...))[2:end], slopes))
     end
     written = join((string(r.source) for r in g.graph.recipes), "\n")
     @test occursin("squares_solved", written) == (name in (:upper, :lower_weighted, :weight_inside, :checked, :mean_beside))

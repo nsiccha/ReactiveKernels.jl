@@ -447,8 +447,8 @@
   `rk_symmetric_eigvecs`, and what you make with `derivative_rule` from a graph with a reverse
   in it. The gradient calls that reverse. It is refused in an input for which the graph has
   none, and with a dot. The gradient of the two eigenvalue functions is the core's rule, as with
-  Enzyme: it is right where the matrix stays symmetric as the parameters move, and not right where
-  only one triangle depends on them. With two equal eigenvalues it can be `NaN`.
+  Enzyme. They read the upper triangle alone, and the slope is that of the entries they read, also
+  where only one triangle depends on the parameters. With two equal eigenvalues it can be `NaN`.
 
 ### Changed
 
