@@ -1056,6 +1056,28 @@ end
     end
 end
 
+# In the cell of a plate the core can write the slope itself, if it is given the code of what the
+# cell calls: `with_plate_reverse(true)`. Without it, Enzyme goes through the plate.
+@kernel helpers_in_a_cell(q::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        ReactiveKernelsDerivatives.softplus_slope(q * xi) + ReactiveKernelsDerivatives.scaled_slope(q, xi) * q +
+            ReactiveKernelsDerivatives.unless_zero(q * xi, xi)
+    end
+    total::Float64 = sum(cells)
+end
+@testset "the core's reverse of a plate is given the functions of this package" begin
+    x, q, d = [0.5, -1.0, 2.0, 0.25, -0.7, 1.3, 0.0, -40.0], 0.7, 1e-5
+    f = prepare(helpers_in_a_cell; want = :total)
+    @test last.(ReactiveKernels.plate_reverse_report(f)) == ["rule"]
+    slope = (f(q + d, x) - f(q - d, x)) / 2d
+    for by_the_core in (true, false)
+        ReactiveKernels.with_plate_reverse(by_the_core) do
+            prepared = prepare_ad(prepare(helpers_in_a_cell; want = :total), AutoEnzyme(; mode = Enzyme.Reverse), q, x; active = :q)
+            @test last(ad_value_and_gradient(prepared, q, x)) ≈ slope rtol = 1e-7
+        end
+    end
+end
+
 # C++ and JAX have a product of their own and never see the loop. Their slopes are computed
 # where there is a C++ compiler, and a Python with JAX by the name `RK_JAX_PYTHON`.
 @testset "the way back through a small matrix, in C++ and JAX" begin
