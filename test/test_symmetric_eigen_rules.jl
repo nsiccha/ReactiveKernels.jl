@@ -210,6 +210,15 @@ end
     (Abl,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, large)
     @test Abl[1, 1] > 1.4e308 && all(isfinite, Abl)
     @test Abl ./ 1e307 ≈ only(reverse_cut(rk_symmetric_eigvecs, Val(1), A, large ./ 1e307))
+    # The mean of two numbers whose sum is too large, and of the two smallest ones.
+    A = [1.5 0.5; 0.5 1.5]
+    V = eigen(Symmetric(A)).vectors
+    (Abl,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, V * [0.0 1e308; -1e308 0.0])
+    @test Abl ./ 1e308 ≈ [-1.0 0.0; 0.0 1.0]
+    A = [1.0 0.0; 0.0 2.0]
+    V = eigen(Symmetric(A)).vectors
+    (Abs,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, V * [0.0 5e-324; -5e-324 0.0])
+    @test abs.(Abs) == [0.0 1e-323; 0.0 0.0]
 end
 
 # Only the upper triangle follows `q`: a right value and a wrong slope before

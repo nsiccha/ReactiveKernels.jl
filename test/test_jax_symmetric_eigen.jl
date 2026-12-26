@@ -84,7 +84,7 @@ emit(graph, T=Float64) = jax_source(graph; have=(:A,), functions=(evaluate=:resu
             program = """
                 import importlib, sys
                 sys.path.insert(0, $(_rk_py(dir)))
-                import jax, numpy as np
+                import jax, jax.numpy as jnp, numpy as np
                 def load(name):
                     return jax.jit(importlib.import_module(name).evaluate)
                 upper, lower, radius, owned, single = map(load, ('upper','lower','values','owned','single'))
@@ -168,6 +168,11 @@ emit(graph, T=Float64) = jax_source(graph; have=(:A,), functions=(evaluate=:resu
                     np.testing.assert_allclose(np.sum(g * np.triu(D)), $dv, rtol=1e-7)
                 g = jax.jit(jax.grad(lambda a: owned(a)[0] @ np.array([1e308])))(np.array([[4.]]))
                 np.testing.assert_array_equal(g, [[1e308]])
+                B = np.array([[1.5, .5], [.5, 1.5]])
+                V = np.asarray(jax.jit(owned)(B)[1])
+                covector = V @ np.array([[0., 1e308], [-1e308, 0.]])
+                g = jax.jit(jax.grad(lambda a: jnp.sum(owned(a)[1] * covector)))(B)
+                np.testing.assert_allclose(np.asarray(g) / 1e308, [[-1., 0.], [0., 1.]], atol=1e-12)
                 """
             nonsymmetric = [-0.5 0.3; 0.1 1.0]
             for positive in (false, true)

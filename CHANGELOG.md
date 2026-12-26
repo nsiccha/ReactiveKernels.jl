@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.380
+
+- **Fixed:** the slope of `rk_symmetric_eigvecs` is finite where the numbers that come into it are
+  close to the largest `Float64` and the slope itself is finite. The rule adds an entry and its
+  mirror image and halves the sum, and the sum of two numbers near 1e308 was `Inf`. Every other
+  slope is the same to the last digit.
+
 ## 0.2.379
 
 - **Fixed, wrong results:** the slope of `rk_symmetric_eigvals(A)` and `rk_symmetric_eigvecs(A)`
