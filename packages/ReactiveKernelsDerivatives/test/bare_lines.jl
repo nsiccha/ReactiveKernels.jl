@@ -19,6 +19,7 @@ const LINES = quote
     Base.getindex(::Ones, ::Int) = 1.0
     LinearAlgebra.dot(::Ones, x::Vector{Float64}) = 3sum(x)
     twice(q) = 2q
+    side(q, r, v) = hypot(q, r + v)
     @kernel plus(q::Float64, v::Five) = begin
         lp::Float64 = q + v
     end
@@ -142,6 +143,9 @@ end
 @kernel in_a_branch(q::Float64, v::Elsewhere.Five) = begin
     lp::Float64 = q > 0 ? more(q, v) : 0.5 * q
 end
+@kernel side_by_a_function(q::Float64, r::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = 2.0 * Elsewhere.side(q, r, v)
+end
 const law = Elsewhere.shifted
 @kernel of_a_law(q::Float64, v::Elsewhere.Five) = begin
     lp::Float64 = 2.0 * law(v).logpdf(q)
@@ -197,6 +201,11 @@ end
     once = gradient_kernel(Elsewhere.long_side; active = :q, want = :lp)
     twice = prepare(gradient_kernel(once; active = :r, want = :lp))
     @test all(twice(2.0, 0.5, Elsewhere.Five()) .≈ (sqrt(5.0), 2 / sqrt(5.0)))
+    # The lines of the first gradient carry the module of this kernel, and `side` comes from another package.
+    once = gradient_kernel(Between.side_by_a_function; active = :q, want = :lp)
+    value, slope = prepare(gradient_kernel(once; active = :r, want = :lp))(2.0, 0.5, Elsewhere.Five())
+    @test value ≈ 2sqrt(5.0)
+    @test_broken slope ≈ 4 / sqrt(5.0)
 end
 
 @testset "a bare line without a method of the author's is taken" begin

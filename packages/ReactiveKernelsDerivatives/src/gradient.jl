@@ -141,6 +141,10 @@ by a function under a dot over data. There you are responsible: the gradient can
 an error.
 The package's changelog lists what the check does not see.
 
+`gradient_kernel` of a gradient does not find a method that you have for a function of Julia's, such
+as a `+` for a type of yours, where the kernel gets it from another package than the one its lines are
+written in. That second gradient can be wrong without an error.
+
 The gradient follows from the inputs' types. `types` gives those that the kernel
 does not declare, such as `types = (; x = Vector{Float64})`. The kernel it returns
 takes exactly these types: a call with others throws. An input declared for several,
