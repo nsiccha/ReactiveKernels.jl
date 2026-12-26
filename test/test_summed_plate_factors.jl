@@ -793,6 +793,7 @@ const WHOLE_LARGE, WHOLE_BYTE = 4_000_000_000_000_000_000, 0x80
 # value over the entries `i` of `x` and `j` of `y`, with `s`, `a` and `b` shared.
 const WHOLE_FORMS = (
     (:add, :(i + s)), (:sub, :(i - s)), (:sub_from, :(s - i)), (:mul, :(i * s)), (:scaled_add, :(a * (i + s))),
+    (:scaled_line, :(a * (i * s + s))),
     (:scaled_sub, :(a * (i - s))), (:scaled_mul, :(0.5 * (i * s))), (:over_shared, :(i / s)), (:over_float, :(i / a)),
     (:float_add, :(a + i)), (:float_mul, :(a * i)), (:negated, :(a + -i)), (:negated_abs, :(a + abs(-i))),
     (:square, :(a - (0.5 * i)^2)), (:square_over, :(-0.5 * (i / a)^2 - a)),
@@ -809,8 +810,8 @@ const WHOLE_FORMS = (
     (:three_factors, :(0x02 * i * a)), (:three_factors_int, :(10 * i * a)), (:three_terms, :(i + 0x07 + a)),
     # A law's residual times the reciprocal of its shared log scale leaves on a path of its own.
     (:log_scaled, :(_scaled_residual(b * (i - s), a)^2 - a)))
-# Of these nothing leaves the cell: what the cells share stands in a sum with an entry.
-const WHOLE_IN_A_SUM = (:add, :negated_abs, :sub, :sub_from, :float_add, :negated, :around_shared, :two_terms, :literal_factor, :byte_factor, :three_terms)
+# Of these the cell is left as written: an entry stands in a sum with a shared number.
+const WHOLE_IN_A_SUM = (:add, :sub, :sub_from, :scaled_add, :scaled_sub, :float_add, :negated, :negated_abs, :named, :around_shared, :two_terms, :two_factors, :literal_factor, :byte_factor, :three_terms)
 for (name, cell) in WHOLE_FORMS
     @eval $(Symbol(:cell_, name))(i, j, s, a, b) = $cell
 end
@@ -876,13 +877,13 @@ end
         # One of the two is no whole number.
         [0.5, -1.0, 2.0] => 3, UInt8[250, 3, 255] => 1.5, [0.5, -1.0, 2.0] => 1.5]
     # Each form for bytes and for `Int` beyond its range, and five of them for every kind.
-    every = (:scaled_add, :scaled_mul, :square, :common_factor, :around_shared)
+    every = (:scaled_line, :scaled_mul, :square, :common_factor, :around_shared)
     @testset "$name" for (name, _) in WHOLE_FORMS
         cell = getglobal(@__MODULE__, Symbol(:cell_, name))
         for (x, s) in (name in every ? whole : whole[[1, 6]])
             y = typeof(x)(reverse(x))
             k = Base.invokelatest(prepare, whole_kernel(name, x, s))
-            # Literals that wrap around are told from the source alone, and so is a sum in which an entry stands.
+            # Literals that wrap around are told from the source alone, and so is an entry in a sum with a shared number.
             @test _factored(k) == !(name in (:literal, WHOLE_IN_A_SUM...))
             value, expected = k(x, y, s, 0.7, 1.3), sum(cell(i, j, s, 0.7, 1.3) for (i, j) in zip(x, y))
             @test value ≈ expected rtol = 1e-13
@@ -899,14 +900,14 @@ end
     # The factored loop is compiled where no whole number is moved, and only there.
     floats, bytes = [0.5, -1.0, 2.0], UInt8[250, 3, 255]
     hundredths, sloped = Hundredths.([90, 10, 100]), Sloped.([0.5, -1.0, 2.0], [1.0, 0.5, 2.0])
-    @testset "$name of $(eltype(x)) and $(typeof(s))" for (name, x, s, loops) in ((:scaled_add, floats, 1.5, 2),
-            (:scaled_add, bytes, 1.5, 2), (:scaled_add, bytes, 0x03, 2), (:common_factor, bytes, 0x03, 1), (:float_mul, bytes, 0x03, 2),
-            (:scaled_add, hundredths, Hundredths(40), 2), (:common_factor, hundredths, Hundredths(40), 1), (:float_mul, hundredths, Hundredths(40), 2),
-            (:scaled_add, sloped, Sloped(1.5, 1.0), 2), (:scaled_add, Rational{Int8}[1//2, 3, 27], Rational{Int8}(1//2), 2), (:common_factor, Rational{Int8}[1//2, 3, 27], Rational{Int8}(1//2), 1),
+    @testset "$name of $(eltype(x)) and $(typeof(s))" for (name, x, s, loops) in ((:scaled_line, floats, 1.5, 2),
+            (:scaled_line, bytes, 1.5, 2), (:scaled_line, bytes, 0x03, 1), (:float_mul, bytes, 0x03, 2),
+            (:scaled_line, hundredths, Hundredths(40), 1), (:float_mul, hundredths, Hundredths(40), 2),
+            (:scaled_line, sloped, Sloped(1.5, 1.0), 2), (:scaled_line, Rational{Int8}[1//2, 3, 27], Rational{Int8}(1//2), 1),
             (:square, floats, 1.5, 2), (:dotted_square, floats, 1.5, 2), (:dotted_square, bytes, 1.5, 1),
-            (:scaled_add, Union{Missing,Float64}[0.5, -1.0, 2.0], 1.5, 1),
-            (:literal_factor, floats, 1.5, 1), (:three_factors, floats, 1.5, 2),
-            (:literal_factor, bytes, 1.5, 1), (:three_factors, bytes, 1.5, 1), (:byte_constant, floats, 1.5, 1))
+            (:scaled_line, Union{Missing,Float64}[0.5, -1.0, 2.0], 1.5, 1),
+            (:scaled_add, floats, 1.5, 1), (:literal_factor, floats, 1.5, 1), (:three_factors, floats, 1.5, 2),
+            (:three_factors, bytes, 1.5, 1), (:byte_constant, floats, 1.5, 1))
         spec = whole_kernel(name, x, s)
         k, own = Base.invokelatest(prepare, spec), Base.invokelatest(prepare, spec; simplify = false)
         @test _compiled_loops(k, x, x, s, 0.7, 1.3) == loops * _compiled_loops(own, x, x, s, 0.7, 1.3)
@@ -919,7 +920,7 @@ end
     @test_throws OverflowError summed(:scaled_add)(x, reverse(x), s, 0.7, 1.3)
     # A total that can be `missing` starts without a number and runs the plate's own loop in any case.
     x = Union{Missing,Float64}[0.5, missing, 2.0]
-    @test ismissing(Base.invokelatest(prepare, whole_kernel(:scaled_add, x, 1.5))(x, x, 1.5, 0.7, 1.3))
+    @test ismissing(Base.invokelatest(prepare, whole_kernel(:scaled_line, x, 1.5))(x, x, 1.5, 0.7, 1.3))
     # A floating-point factor may leave such a sum, as the whole numbers beside it are added
     # up as floating-point numbers: 25,000 for the bytes, and five times the largest `Int`.
     @testset "$name of $(length(x)) $(eltype(x))" for name in (:float_mul, :over_float), x in (fill(0xfa, 100), fill(typemax(Int), 5))
@@ -930,20 +931,22 @@ end
     end
 end
 
-# A shared number in a sum with an entry `x`, or beside one. Where the two are close to each
-# other, `sum(x) - n * s` would have none of the digits that `sum(x - s)` has. The name, the
-# cell, and whether the factored loop runs for it.
+# An entry `xi` or `mi` and a shared number in one sum. Where the two are close to each other,
+# `sum(x) - n * s` would have none of the digits that `sum(x - s)` has: the cell is left as written.
 const CLOSE_FORMS = (
-    (:less, :(xi - s), false), (:less_from, :(s - xi), false), (:negative, :(-s + xi), false), (:converted, :(Float64(xi) - s), false),
-    (:three, :(b + xi - s), false), (:two_entries, :((xi - mi) - s), false), (:scaled, :(b * (xi - s)), true), (:by_literal, :(0.001 * (xi - s)), false),
-    (:named, :(begin d = xi - s; e = b * d; e + b end), true), (:line, :(xi - (s + b * sqrt(xi))), false), (:line_of_a_call, :(b > 0 ? xi - (s + exp(b) * sqrt(xi)) : -Inf), true), (:guarded, :(b > 0 ? b * (xi - s) : -Inf), true),
-    # What the cells share is a call. The plate's lowering computes it before the loop, but not one that stands in an arm.
-    (:less_a_call, :(xi - cosh(b)), false), (:guarded_less_a_call, :(b > 0 ? xi - cosh(b) : -Inf), true), (:less_a_call_named, :(begin d = xi - cosh(b); d * b + s end), true), (:scaled_less_a_call, :(b * (xi - cosh(b))), true),
-    # A LogNormal cell whose `log(y)` is given, with the scale's logarithm in two places.
-    (:lognormal, :(-0.5 * ((xi - mi) / b)^2 - log(b) - xi), true), (:lognormal_last, :(-0.5 * ((xi - mi) / b)^2 - xi - log(b)), true),
-    (:lognormal_given, :(-0.5 * ((xi - mi) / b)^2 - s - xi), true), (:lognormal_given_last, :(-0.5 * ((xi - mi) / b)^2 - xi - s), true),
-    (:residual, :(-0.5 * ((xi - s) / b)^2 - log(b)), true))
-for (name, cell, _) in CLOSE_FORMS
+    (:less, :(xi - s)), (:less_from, :(s - xi)), (:negative, :(-s + xi)), (:converted, :(Float64(xi) - s)), (:absolute, :(abs(xi) - s)),
+    (:three, :(b + xi - s)), (:two_entries, :((xi - mi) - s)), (:scaled, :(b * (xi - s))), (:by_literal, :(0.001 * (xi - s))), (:over, :((xi - s) / b)),
+    (:named, :(begin d = xi - s; e = b * d; e + b end)), (:guarded, :(b > 0 ? b * (xi - s) : -Inf)), (:both, :(b * (xi - s) - 0.5 * ((xi - mi) / b)^2 - log(b))),
+    (:less_a_call, :(xi - cosh(b))), (:guarded_less_a_call, :(b > 0 ? b * (xi - cosh(b)) : -Inf)),
+    # A computed part stands beside the entry, and all that would leave the cell are sums and products.
+    (:line, :(xi - (s + b * sqrt(xi)))), (:line_of_entries, :(xi - (s + b * mi))), (:guarded_line, :(b > 0 ? xi - (s + b * sqrt(xi)) : -Inf)))
+# Here the cells would divide or call a function for what they share, and round before the difference is taken.
+const COSTLY_FORMS = (
+    (:lognormal, :(-0.5 * ((xi - mi) / b)^2 - log(b) - xi)), (:lognormal_last, :(-0.5 * ((xi - mi) / b)^2 - xi - log(b))),
+    (:lognormal_given, :(-0.5 * ((xi - mi) / b)^2 - s - xi)), (:line_of_a_quotient, :(xi - (s + mi / b))),
+    # A square with a shared location, and a product with a shared number: no entry stands in a sum with a number that leaves.
+    (:residual, :(-0.5 * ((xi - s) / b)^2 - log(b))), (:poisson, :(b > 0 ? xi * log(b) - b : -Inf)))
+for (name, cell) in (CLOSE_FORMS..., COSTLY_FORMS...)
     @eval $(Symbol(:close_, name))(xi, mi, s, b) = $cell
     @eval @kernel $(Symbol(:close_to_, name))(x::Vector{Float64}, m::Vector{Float64}, s::Float64, b::Float64) = begin
         rows = plate(x, m) do xi, mi
@@ -953,86 +956,63 @@ for (name, cell, _) in CLOSE_FORMS
         return total
     end
 end
-@testset "a shared number stays in a sum with an entry" begin
+@testset "a sum of an entry and a shared number is left as written" begin
     slopes(k, x, m, s, b) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(x), Enzyme.Const(m), Enzyme.Active(s), Enzyme.Active(b))[1][3:4]
-    @testset "$name" for (name, _, factored) in CLOSE_FORMS
+    bytes(k::K, x, m, s, b) where {K} = (k(x, m, s, b); @allocated k(x, m, s, b))
+    @testset "$name" for (name, _) in CLOSE_FORMS
         cell, spec = getglobal(@__MODULE__, Symbol(:close_, name)), getglobal(@__MODULE__, Symbol(:close_to_, name))
         k, own = prepare(spec), prepare(spec; simplify = false)
-        @test _factored(k) == factored
-        name === :guarded_less_a_call && @test occursin("_kept_", _code(k))
-        for (s, step) in ((1.7667072e18, 37.0), (1.7667072e9, 0.01), (1.0e6, 1e-4), (0.8, 0.3)), rows in (3, 10, 1000)
+        @test !_factored(k)
+        for (s, step) in ((1.7667072e18, 37.0), (1.7667072e9, 0.01), (1.0e6, 1e-4), (0.8, 0.3)), rows in (0, 3, 10, 1000)
             x, b = [s + step * i for i in 1:rows], 0.7
             m = x .- 0.5step
-            exact = Float64(sum(big(cell(xi, mi, s, b)) for (xi, mi) in zip(x, m)))
+            @test k(x, m, s, b) === own(x, m, s, b)
+            @test slopes(k, x, m, s, b) === slopes(own, x, m, s, b)
+            bound, exact = prepare(spec; bound = (; x, m))(s, b), Float64(sum(big(cell(xi, mi, s, b)) for (xi, mi) in zip(x, m); init = big(0.0)))
             # Adding up 1,000 rows rounds by up to 6e-15 in the plate's own loop.
             @test k(x, m, s, b) ≈ exact rtol = 1e-14
-            @test prepare(spec; bound = (; x, m))(s, b) ≈ exact rtol = 1e-14
-            @test all(isapprox.(slopes(k, x, m, s, b), slopes(own, x, m, s, b); rtol = 1e-13))
+            @test bound ≈ exact rtol = 1e-14
         end
         x, m = [0.5, 2.0, 3.0], [0.1, 0.4, 0.2]
         for (s, b) in ((Inf, 0.7), (NaN, 0.7), (0.0, 0.7), (-0.0, 1e-170), (0.5, Inf))
-            @test _agrees(k(x, m, s, b), own(x, m, s, b); rtol = 1e-14)
+            @test k(x, m, s, b) === own(x, m, s, b)
         end
-        @test k(Float64[], Float64[], 0.5, 0.7) == 0.0
-        bytes(k::K, x, m, s, b) where {K} = (k(x, m, s, b); @allocated k(x, m, s, b))
         @test bytes(k, x, m, 0.5, 0.7) == 0
     end
-    # Whole numbers beside a floating-point line: `x - s` alone would wrap around.
-    @testset "$(eltype(x)) beside a line" for (x, s) in ((UInt8[2, 3], 0x05), ([typemin(Int), 3], 5), (Float32[2, 3], 5f0))
-        full = gensym(:beside)
-        @eval @kernel $full(x::$(typeof(x)), s::$(typeof(s)), b::Float64) = begin
-            rows = plate(x) do xi
-                xi - (s + b * sqrt(Float64(xi)^2 + 1.0))
-            end
-            total = sum(rows)
-            return total
-        end
-        k = Base.invokelatest(prepare, getglobal(@__MODULE__, full))
-        @test k(x, s, 0.7) ≈ sum(xi - (s + 0.7 * sqrt(Float64(xi)^2 + 1.0)) for xi in x) rtol = 1e-14
+    @testset "$name" for (name, _) in COSTLY_FORMS
+        spec = getglobal(@__MODULE__, Symbol(:close_to_, name))
+        k, own = prepare(spec), prepare(spec; simplify = false)
+        @test _factored(k)
+        x, m = [0.8 + 0.3i for i in 1:1000], [0.65 + 0.3i for i in 1:1000]
+        @test k(x, m, 0.8, 0.7) ≈ own(x, m, 0.8, 0.7) rtol = 1e-13
+        @test bytes(k, x, m, 0.8, 0.7) == 0
     end
 end
 
-# Cells that keep the plate's value where a shared number stays in them: the arguments, the cell and the number of cells.
+# Cells whose value or slope another rewriting would change: the arguments and the cell.
 minus = GlobalRef(Base, :-)
 doubled(first, lines) = Expr(:block, :(d0 = $first), (:($(Symbol(:d, k)) = $(Symbol(:d, k - 1)) + $(Symbol(:d, k - 1))) for k in 1:lines)..., Symbol(:d, lines))
-# A value behind this many conditions that all hold for `b = 20`.
-guarded(value, conditions) = foldl((arm, k) -> :(b > $k ? $arm : -Inf), 1:conditions; init = value)
-const KEPT_FORMS = (
-    # The square of a residual is not taken apart: no check of its range would follow.
+const LEFT_FORMS = (
     (:far_square, (; x = [1.5e154], s = 0.0, b = 2.0), :(-0.5 * ((xi - s) / b)^2 - s - xi)),
-    (:near_square, (; x = [1e-170], s = 0.0, b = 1e-150), :(-0.5 * ((xi - s) / b)^2 - s - xi)),
-    (:far_square_and_call, (; x = [1.5e154], s = 0.0, b = 2.0), :(b > 0 ? -0.5 * ((xi - s) / b)^2 - log(b) - xi : -Inf)),
     # `x + (-s)` is not `x - s` where `-s` wraps around.
     (:signed, (; x = [5.0], s = 0x03, b = 2.0), :(b > 0 ? b * (xi + $minus(s)) : -Inf)),
     (:signed_literal, (; x = [5.0], s = 0x03, b = 2.0), :(b * (xi + $minus(0x03)))),
-    (:signed_by_name, (; x = [5.0], s = 0x03, b = 2.0), :(b > 0 ? b * (xi + (-s)) : -Inf)),
-    # `s + 1f0` and `s + 1.0` are two numbers.
-    (:two_types, (; x = [1e8], s = 1f8, b = 1.0), :(b > 0 ? (xi - Float64(s + 1f0)) + (xi - Float64(s + 1.0)) : -Inf)),
-    (:two_types_turned, (; x = [1e8], s = 1f8, b = 1.0), :(b > 0 ? (xi - Float64(s + 1.0)) + (xi - Float64(s + 1f0)) : -Inf)),
-    (:two_whole_types, (; x = [5.0], s = 0xff, b = 1.0), :(b > 0 ? (xi - Float64(s * 0x02)) + (xi - Float64(s * 2.0)) : -Inf)),
-    (:two_factors, (; x = [1e8], s = 1f8, b = 1.0), :(b > 0 ? sin(xi) * Float64(s + 1f0) - sin(xi) * Float64(s + 1.0) - log(b) : -Inf)),
+    (:byte_in_a_line, (; x = [0.0], s = 0.0, b = 4.0), :(b * (xi - (xi / b - abs(0x03))))),
     # `-1.0 * x` is a `Float64`, `-x` is a `Float32`.
     (:narrow, (; x = Float32[2f0^-26], s = 1f0, b = 2.0), :(b * ((s - (-1.0 * xi)) - s))),
-    (:narrow_whole, (; x = [16777217], s = -16777216f0, b = 1.0), :(b * (s - (-1.0 * xi)))),
     # A literal stays where it is: next to `s`, all that is left is how `x / 3.0` is rounded.
     (:divided, (; x = [5 * 2.0^58], s = 5 * 2.0^58 / 3.0, b = 3.0), :(b * (xi / 3.0 - s))),
     (:divided_by_name, (; x = [5 * 2.0^58], s = 5 * 2.0^58 / 3.0, b = 3.0), :(begin d = xi / 3.0; b * (d - s) end)),
     (:divided_narrow, (; x = [3e18], s = 1e18, b = 3f0), :(b * (xi / 3f0 - s))),
-    (:divided_small, (; x = [3.0], s = 1.0, b = 3f0), :(b * (xi / 3f0 - s))),
-    (:divided_off_a_call, (; x = [5 * 2.0^58], s = 5 * 2.0^58 / 3.0, b = 3.0), :(b > 0 ? b * ((xi - expm1(s - s)) / 3.0 - s) : -Inf)),
     (:two_literals, (; x = [0x1p600], s = 0x1p-600, b = 0x1p600), :(b * (abs((xi * 0x1p-600) * 0x1p-600) - s))),
-    (:two_literals_off_a_call, (; x = [3e18], s = 9e16, b = 3f0), :(b > 0 ? b * (0.1f0 * (0.3f0 * (xi - expm1(b - b))) - s) : -Inf)),
-    # A division by a value stays where it is as well.
-    (:divided_and_back, (; x = [1.7667072e18 + 1024], s = 0.0, b = 3.0), :(xi - (s + (xi / b) * b) + 0 * tanh(b))),
-    (:divided_and_back_far, (; x = [0.9 * floatmax(Float64)], s = 0.0, b = 0.9), :(b > 0 ? xi - (s + tanh(s) + (xi / b) * b) : -Inf)),
-    (:divided_beside_an_entry, (; x = [1.7667072e18], s = 256.0, b = 3.0), :(b > 0 ? xi - (s + expm1(b - b) + (3 * xi) / b) : -Inf)),
-    # Reading an arm on trial does not count as code of the cell.
-    (:doubled_behind_conditions, (; x = [2.0, 3.5], s = 1.0, b = 20.0), doubled(:($(guarded(:(begin u = xi - s; u end), 10)) / b), 12)),
+    # Two differences near the largest number are not added before they are divided.
+    (:two_quotients, (; x = [0.0], s = 0x1p1023, b = 4.0), :(xi - (s + (xi - s) / b + (xi - s) / b))),
+    (:two_quotients_alone, (; x = [0.0], s = 0x1p1023, b = 4.0), :(xi - ((xi - s) / b + (xi - s) / b))),
+    (:two_products, (; x = [0.0], s = 0x1p1023, b = 0.25), :(xi - (b * (xi - s) + b * (xi - s)))),
+    (:two_sums, (; x = [0.0, 0.0], s = 0x1p1023, b = 1.0), :(b * (xi - s) + sin(b) * xi + s)),
     # Each line reads the one before it twice.
-    (:doubled_square, (; x = [1.0, 2.5], s = 1.0, b = 0.5), doubled(:((xi - (s + b * xi))^2), 20)),
-    (:doubled_factor, (; x = [1.0, 2.5], s = 1.0, b = 0.5), doubled(:((xi - s) / b), 20)),
-    (:doubled_call, (; x = [1.0, 2.5], s = 1.0, b = 0.5), :(b > 0 ? $(doubled(:(xi - cosh(b)), 20)) : 0.0)))
-@testset "a cell that keeps a shared number has its own value: $name" for (name, args, cell) in KEPT_FORMS
+    (:doubled, (; x = [1.0, 2.5], s = 1.0, b = 0.5), doubled(:((xi - s) / b), 6)))
+@testset "a cell that is left as written has Julia's value: $name" for (name, args, cell) in LEFT_FORMS
     full = gensym(name)
     @eval @kernel $full(x::$(typeof(args.x)), s::$(typeof(args.s)), b::$(typeof(args.b))) = begin
         rows = plate(x) do xi
@@ -1043,16 +1023,11 @@ const KEPT_FORMS = (
     end
     spec = getglobal(@__MODULE__, full)
     k, own = Base.invokelatest(prepare, spec), Base.invokelatest(prepare, spec; simplify = false)
-    bound = Base.invokelatest(prepare, spec; bound = (; args.x))
     f = @eval (xi, s, b) -> $cell
-    expected = sum(Base.invokelatest(f, xi, args.s, args.b) for xi in args.x)
-    for value in (own(args...), k(args...), bound(args.s, args.b))
-        @test value ≈ expected rtol = 1e-14
-    end
+    @test !_factored(k)
+    @test k(args...) === own(args...) === sum(Base.invokelatest(f, xi, args.s, args.b) for xi in args.x)
     slope(k) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(args.x), Enzyme.Const(args.s), Enzyme.Active(args.b))[1][3]
-    @test slope(k) ≈ slope(own) rtol = 1e-13
-    # 20 doubled lines are no million calls.
-    @test length(_code(k)) < 100_000
+    @test slope(k) === slope(own)
 end
 
 @testset "index runs group the factored cells" begin
