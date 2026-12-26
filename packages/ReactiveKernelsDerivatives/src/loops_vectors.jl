@@ -92,10 +92,12 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     numbers = setdiff(eachindex(seeds), of)
     kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
     # A range computes in another way than a vector of its entries: `r ./ 0.0` is `NaN` throughout.
-    no_range(j, T) = T <: AbstractRange &&
-        refuse("a loop that carries the range `", bases[j], "` from pass to pass; `collect` makes a vector of it")
+    # So does a sparse vector: `x * Inf` leaves out its zeros. A copy of either is one again.
+    only_plain(j, T) = T <: Union{AbstractVector{Bool},Array} || !(T <: AbstractVector) || Base.promote_op(copy, T) <: Array ||
+        refuse("a loop that carries ", T <: AbstractRange ? "the range `" : "`", bases[j], "`", T <: AbstractRange ? "" : string(", a ", T, ","),
+            " from pass to pass; `collect` makes a vector of it")
     for (j, T) in zip(of, kinds)
-        no_range(j, atom_type(b, seeds[j]))
+        only_plain(j, atom_type(b, seeds[j]))
         atom_type(b, seeds[j]) <: AbstractVector && T <: Number && isbitstype(T) ||
             refuse("a loop that carries `", bases[j], "`, a ", atom_type(b, seeds[j]), ", from pass to pass")
     end
@@ -119,7 +121,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
         for (m, j, T, more) in zip(rooms, of, kinds, gets_longer)
             x = next[j]
             V = atom_type(b, x)
-            no_range(j, V)
+            only_plain(j, V)
             V <: AbstractVector && eltype(V) === T ||
                 refuse("a loop in which `", bases[j], "` is a ", atom_type(b, seeds[j]), " and then a ", V)
             # All of them stand in one matrix.
