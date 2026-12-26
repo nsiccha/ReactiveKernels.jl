@@ -183,14 +183,18 @@
   `sum((q[1], v))`. A method of yours for a `Broadcasted{<:Any,<:Any,typeof(f)}` was not seen.
 - A method of yours for a function that only Julia's own code calls inside of a `sum`, a `maximum`,
   a `minimum`, a dot, a loop over a `zip` or an `enumerate`, or one of these over an axis, such as
-  `Base._mapreduce(::typeof(half), …)` for `sum(half, q)`, is refused where the call may come to it.
+  `Base._mapreduce(::typeof(half), …)` for `sum(half, q)`, is refused in most places where the call
+  may come to it.
   The value or the slope was that of Julia's method before, without an error. Every method that you
   have for a function of Julia's counts, unless its argument types say that this call does not come
   to it: a method for `half` or for a `Vector{Mine}` refuses nothing in `sum(q)`. Between `+` and
-  `max` it does not tell apart, so one for `maximum(q)` refuses `sum(q)` too. Inside other functions
-  of Julia's, such as `dot`, `exp` or a product of matrices, a method of yours for a function that
-  is not public, such as `BLAS.dot(::Vector{Float64}, ::Vector{Float64})`, is still passed over: the
-  gradient is then that of Julia's own method, without an error.
+  `max` it does not tell apart, so one for `maximum(q)` refuses `sum(q)` too. Still missed are
+  such methods in a sum over a view, as a `getindex` of yours for the view in
+  `sum(half.(view(q, 1:2)))`, in a sum along an axis that the gradient of a loop writes, and inside
+  other functions of Julia's: `BLAS.dot(::Vector{Float64}, ::Vector{Float64})` in a `dot`,
+  `evalpoly(::Float64, ::Tuple)` in an `exp`, or one that a product of matrices runs. The gradient
+  can use such a function where your kernel does not name it. The value or the slope can then be
+  wrong without an error.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written

@@ -144,10 +144,12 @@ by a function under a dot over data. There you are responsible: the gradient can
 an error.
 The package's changelog lists what the check does not see.
 
-A method of yours for a function that only Julia's own code calls, such as `Base._mapreduce`, is seen
-inside of a sum, a maximum, a dot and a loop, and refused there. Inside of another function of
-Julia's, such as `dot`, `exp` or a product of matrices, it is passed over, and the gradient can be
-wrong without an error.
+The slopes come from rules for Julia's functions. You may have a method for a function of Julia's or
+of its standard libraries that takes Julia's own numbers or arrays, such as
+`Base._mapreduce(…, ::Vector{Float64})`, `LinearAlgebra.BLAS.dot(::Vector{Float64}, ::Vector{Float64})`
+or `evalpoly(::Float64, ::Tuple)`. Julia can run it inside another function, and the gradient can use
+that function where your kernel does not name it. Many such kernels are refused, but not all: the
+value or the slope can then be wrong without an error.
 
 `gradient_kernel` of a gradient does not find a method that you have for a function of Julia's, such
 as a `+` for a type of yours, where the kernel gets it from another package than the one its lines are
