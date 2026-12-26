@@ -371,6 +371,15 @@ function _rk_at(x, i) {
   if (x[k] === undefined) throw new JuliaError("UndefRefError", "access to undefined reference");
   return x[k];
 }""", [:JuliaError]),
+    :_rk_sort => ("""
+function _rk_sort(x) {
+  return Array.from(x).sort((a, b) => {
+    if (a === 0 && b === 0) return Object.is(b, -0) - Object.is(a, -0);
+    if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1;
+    if (Number.isNaN(b)) return -1;
+    return a - b;
+  });
+}""", Symbol[]),
     :_rk_first_places => ("""
 function _rk_first_places(x) {
   const found = new Map();
@@ -4309,6 +4318,9 @@ matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
 converts every element into fresh storage, even for matching element types;
 conversion to `Bool` accepts only zero or one and otherwise throws `InexactError`;
 `first`/`last` of supported vectors, including nested vectors and records;
+`sort(x)` for a `Vector{Float64}` and, with Statistics loaded, the sample
+quantiles `quantile(x, p)` for a `Float64` probability or a vector of them
+(one sorted copy of `x` for all requested probabilities);
 ranges, comprehensions and `map` over vectors, including a vector of tuples or
 named tuples that a recipe builds (`[k(d) for d in dose]` with a prepared
 kernel `k` whose WANT is `(; a, b)`), read, indexed, iterated and projected

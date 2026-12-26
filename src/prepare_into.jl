@@ -198,7 +198,8 @@ function _into_joined(ctx, constants, ports, S, result)
             broadcasts[name] = _rw_substitute(rhs, broadcasts)
         else
             node = _joined_step(joined, _rw_substitute(stmt, broadcasts))
-            node === nothing && return nothing
+            # A matrix keeps its buffers: only the check of a vector's length is written below.
+            (node === nothing || !(node.array <: Vector)) && return nothing
             B = joined.type_of(node.value)
             _cell_broadcast_tree_eltype(B, _task_world(), Any[]) === node.T || return nothing
             push!(steps, node)

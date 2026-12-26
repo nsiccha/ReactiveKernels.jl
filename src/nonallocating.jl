@@ -1514,13 +1514,14 @@ function _decompose_branch(ctx::_FusedDecomposition, node::Expr)
         push!(parts, d[1])
         # An arm that throws (an argument check's `else throw(...)`) returns
         # no value, so the branch has the other arms' type.
-        i == 1 || _nonalloc_throws(ctx, part) || push!(types, d[2])
+        i == 1 || d[2] === Any && _nonalloc_throws(ctx, part) || push!(types, d[2])
     end
     length(node.args) == 2 && push!(types, Nothing)
     (Expr(node.head, parts...), isempty(types) ? Any : Union{types...})
 end
 
-# Whether an arm's value is a call of `throw`, which never returns.
+# Whether an arm's value is a call that never returns, whatever its arguments are:
+# `throw`, `error`, or a helper that ends with one of them.
 function _nonalloc_throws(ctx::_FusedDecomposition, ex)
     lines = _nonalloc_straight_line(ex)
     lines === nothing && return false
@@ -1528,8 +1529,14 @@ function _nonalloc_throws(ctx::_FusedDecomposition, ex)
     final isa Expr && final.head === :call && !isempty(final.args) || return false
     callee = final.args[1]
     callee isa Symbol && haskey(ctx.argmap, callee) && return false
+    # A name that the arm itself sets hides the function of the module. Only a
+    # `Symbol` is looked up: a lookup of a value of unknown type among Symbols is
+    # compiled anew when a package defines `==` or `isequal` with a Symbol.
+    callee isa Symbol && callee in _nonalloc_mentions!(Set{Symbol}(), Expr(:block, lines[1]...)) && return false
     resolved = _nonalloc_resolve_function(ctx.mod, callee)
-    resolved !== nothing && first(resolved) === Core.throw
+    resolved === nothing && return false
+    any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), final.args) && return false
+    _inferred_return_type(first(resolved), ntuple(_ -> Any, length(final.args) - 1)) === Union{}
 end
 
 # One arm (or condition) of a branch as a block of its own statements and its
@@ -1771,7 +1778,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return _decompose_vcat_numbers(ctx, rawargs)
     if (f === Base.sum || f === Base.prod ||
         f === Base.minimum || f === Base.maximum) && length(rawargs) == 1
-        reduced = _decompose_singleton_reduction(ctx, rawargs[1])
+        reduced = _decompose_singleton_reduction(ctx, f, rawargs[1])
         reduced !== nothing && return reduced
     end
     product = length(rawargs) == 2 && _scale_operator(f)
@@ -3140,8 +3147,11 @@ end
 @inline _reduced_view(a, axes) = a
 
 # A scalar reduction (`sum`/`prod`/`minimum`/`maximum`) over a provably
-# single-element view is exactly that element — no summation algorithm runs, so
-# there is no rounding to preserve. Match `view(x, a:a, ...)` with every index
+# single-element view reads that element — no summation algorithm runs, so
+# there is no rounding to preserve. Under `sum` and `prod` the element goes
+# through `Base.reduce_first`, as in Julia: a small integer comes back as an
+# `Int` or `UInt`, and a `Bool` under `sum` as an `Int`. A float comes back as
+# it is, and then the read stays the plain one. Match `view(x, a:a, ...)` with every index
 # a syntactic `lo:lo` range over side-effect-free bounds (a Symbol or Number
 # used twice evaluates identically, and evaluates once in the rewritten form),
 # and only when the view call itself statically resolves to an array (so the
@@ -3150,7 +3160,7 @@ end
 # reduction decomposes normally. This is the packed-read spelling
 # `sum(view(unconstrained, i:i))` the query layer generates per scalar layout
 # entry, which otherwise boxes one view object per entry per call.
-function _decompose_singleton_reduction(ctx::_FusedDecomposition, raw)
+function _decompose_singleton_reduction(ctx::_FusedDecomposition, f, raw)
     raw isa Expr && raw.head === :call && length(raw.args) >= 3 || return nothing
     vcallee = raw.args[1]
     vcallee isa Symbol || return nothing
@@ -3195,7 +3205,11 @@ function _decompose_singleton_reduction(ctx::_FusedDecomposition, raw)
     tview isa DataType && tview <: AbstractArray || return nothing
     getexpr = Expr(:call, GlobalRef(Base, :getindex), dx[1], loexprs...)
     T = _static_type(Base.getindex, dx[2], lotypes...)
-    (getexpr, T)
+    op = f === Base.sum ? Base.add_sum : f === Base.prod ? Base.mul_prod : nothing
+    op === nothing && return (getexpr, T)
+    R = _static_type(Base.reduce_first, typeof(op), T)
+    R === T && isconcretetype(T) && return (getexpr, T)
+    (Expr(:call, GlobalRef(Base, :reduce_first), GlobalRef(Base, nameof(op)), getexpr), R)
 end
 
 function _decompose_broadcast(ctx::_FusedDecomposition, base::Symbol, rawargs,
@@ -6196,13 +6210,15 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         header === call ? replacement : header
     end
     for (i, st) in pairs(body.args)
-        if Meta.isexpr(st, :if) && !_has_plate_block(st)
-            for arm in st.args[2:end]
+        # A branch stands alone, or gives a name its value: `x = if c … else … end`.
+        branch = Meta.isexpr(st, :(=), 2) ? st.args[2] : st
+        if Meta.isexpr(branch, :if) && !_has_plate_block(branch)
+            for arm in branch.args[2:end]
                 Meta.isexpr(arm, :block) &&
                     _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts,
                                        declared, unsettled)
             end
-            continue
+            branch === st && continue
         elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
                 _nonalloc_step_loop(prog, st.args[2])
             _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts,

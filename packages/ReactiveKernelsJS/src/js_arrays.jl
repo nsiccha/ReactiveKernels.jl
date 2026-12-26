@@ -18,6 +18,13 @@ _js_ismatrix(v) = _js_ismatrix_type(_js_type(v))
 _js_iscolon(v) = v isa _JsVal && v.static && v.value isa Colon
 _js_static_int(v) = v isa _JsVal && v.static && v.value isa Integer ? Int(v.value) : nothing
 
+# Julia's isless puts -0.0 before 0.0 and every NaN last. A new Array
+# preserves the input, including when the caller supplied a Float64Array.
+function _js_function_call(ir::_JsIR, ::typeof(sort), args, T)
+    length(args) == 1 && _js_type(only(args)) === Vector{Float64} || return nothing
+    _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_sort), args, T; pure = false)
+end
+
 # `fill!` converts once, including for an empty destination, and returns the
 # same buffer. JavaScript's array/typed-array fill retains aliases and takes
 # its extent from the destination at run time.

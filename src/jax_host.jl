@@ -2525,7 +2525,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         callee(head) = head isa Symbol && head in names ? nothing :
             captures isa NamedTuple && head isa Symbol && haskey(captures, head) ? getfield(captures, head) :
             _jax_static_callee(mod, head, ())
-        body = _jax_current_functions(_local_functions_filled(body), names, callee, _jax_written_arguments(ctx); host = true)
+        body = _jax_current_functions(_local_functions_filled(_jax_without_loop_marks(body)), names, callee, _jax_written_arguments(ctx); host = true)
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", nameof_or(f), "_np"))
         rebound, unclear = _host_rebound(names, inputs, body, callee, _jax_written_arguments(ctx))
         if !isempty(rebound)

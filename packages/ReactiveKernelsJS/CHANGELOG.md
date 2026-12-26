@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.7
+## 0.1.8
 
 - `x = throw(e)` prints as a `throw` statement. Before, the module did not parse.
 - A branch that gives a tuple in one arm and throws in the other prints. Before,
@@ -11,6 +11,14 @@
   broadcast reads it from a copy taken before its loop. Both were refused.
 - A part of a vector, `view(x, 2:n)`, can stand under a dot too, as in
   `view(x, 2:n) .+ 1`, and be asked `isempty`. Both were refused.
+
+## 0.1.7
+
+- With `using Statistics`, `js_source` translates `quantile(x, p)` for a
+  `Vector{Float64}` sample and a `Float64` probability or vector of probabilities.
+  The default type-7 interpolation reads one sorted copy for all probabilities,
+  in request order. `sort(x)` also translates on its own.
+
 ## 0.1.6
 
 - `js_source` translates `!==` of arrays. `js_run` now preserves shared input

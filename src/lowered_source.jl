@@ -6,8 +6,10 @@
 # (`_jax_lowered_call`); `cpp_source` reads it back as Julia source
 # (`_lowered_source`) and translates that as it translates recorded source.
 # Both take the same code (`_lowered_control`): every reachable jump goes
-# forward and no exception handler is entered. A loop jumps back, so a helper
-# with a loop still needs recorded source, whose structured loop is kept.
+# forward and no exception handler is entered. A loop jumps back, so for these
+# a helper with a loop needs recorded source, whose structured loop is kept.
+# `_lowered_source(f, types; loops = true)` reads a `for` back as a `for`
+# (`_lowered_loops`), and every other jump back is refused there too.
 
 # Which statements of `ci` its first statement reaches; whether a reachable
 # jump goes back or a reachable statement enters or leaves an exception
@@ -122,8 +124,212 @@ function _lowered_destructuring(code, sparams)
     any(reads, rewritten) ? code : rewritten
 end
 
+# Julia lowers `for x in xs … end` to
+#
+#          @s = Base.iterate(%xs);       %1 = @s === nothing;  %2 = Base.not_int(%1);  goto exit if not %2
+#     %p = @s;  x = Core.getfield(%p, 1);  %t = Core.getfield(%p, 2)
+#          …
+#          @s = Base.iterate(%xs, %t);   %3 = @s === nothing;  %4 = Base.not_int(%3);  goto exit if not %4
+#          goto %p
+#
+# and from Julia 1.11 on copies `@s` before each test. The names of a pass that
+# may be read before they are set are declared before `%p`, and the inner loop of
+# `for y in ys, x in xs` first copies `y` for its pass. `_lowered_loops` finds
+# these loops in `code`, each by the statement that enters its first pass:
+# `given` is `%p`, `item` reads `x`, `state` reads `%t`, `first:next - 1` is one
+# pass and `next:last` goes to the next one. `own` are the statements that the
+# loop's source does not have, and `slots` the variables that only they use.
+#
+# `@simd for x in xs … end` is such a loop with another one in it, a `while`
+# that counts and whose jump back has a mark:
+#
+#     r = %xs;  for j in Base.simd_outer_range(r)
+#         n = Base.simd_inner_length(r, j)
+#         if zero(n) < n;  i = zero(n)
+#             while i < n;  x = Base.simd_index(r, j, i);  …;  i += 1;  $(Expr(:loopinfo, …));  end
+#
+# `_lowered_simd` reads the two as `for x in r`, one of the orders that `@simd`
+# allows. Any other `while` stays refused.
+#
+# It gives the variable's number where a pass sets a name that has to be set in
+# front of the loop, and `nothing` where a reachable jump goes back in any other way, a
+# handler is entered, a pass leaves its loop (`break`, `return`), or the loop
+# written as source would have other variables: Julia gives a name that only a
+# pass sets to each pass anew. So a name that is read behind the loop, or from
+# one pass to the next, has to be set outside too, and the loop's variable must
+# not be a name of the outside (`for outer x in xs`). `continue` leaves no
+# trace: its code is that of an `if` with an `else`.
+function _lowered_loops(code, reachable, sparams, nargs)
+    called(st) = Meta.isexpr(st, :call) ?
+        something(_lowered_constant(st.args[1], sparams), Some(nothing)) : nothing
+    ssa(i) = Core.SSAValue(i)
+    # The step `@s = iterate(…)` whose test ends in the jump at `k`.
+    function step(k)
+        k > 4 && code[k] isa Core.GotoIfNot && code[k].cond === ssa(k - 1) || return nothing
+        negated, test = code[k - 1], code[k - 2]
+        called(negated) === Base.not_int && negated.args[2] === ssa(k - 2) || return nothing
+        called(test) === (===) && length(test.args) == 3 && test.args[3] === nothing || return nothing
+        copied = test.args[2] === ssa(k - 3)
+        slot, from = copied ? code[k - 3] : test.args[2], copied ? k - 4 : k - 3
+        slot isa Core.SlotNumber && Meta.isexpr(code[from], :(=)) && code[from].args[1] === slot &&
+            called(code[from].args[2]) === iterate || return nothing
+        (; slot, from, args = code[from].args[2].args[2:end], exit = Int(code[k].dest))
+    end
+    reads_part(st, p, part) = called(st) === getfield && length(st.args) == 3 &&
+        st.args[2] === ssa(p) && st.args[3] === part
+    jump(st) = st isa Core.GotoNode ? Int(st.label) : st isa Core.GotoIfNot ? Int(st.dest) : 0
+    loops, counted = Dict{Int,Any}(), Int[]
+    for k in reachable
+        _lowered_handler(code[k]) && return nothing
+        first = jump(code[k])
+        0 < first <= k || continue
+        if k > 1 && Meta.isexpr(code[k - 1], :loopinfo) && code[k - 1].args[1] === Symbol("julia.simdloop")
+            push!(counted, k)
+            continue
+        end
+        code[k] isa Core.GotoNode && first > 1 && !haskey(loops, first - 1) || return nothing
+        enter, again = step(first - 1), step(k - 1)
+        (enter === nothing || again === nothing) && return nothing
+        # In front of the step: declarations, and copies `%i = y; y2 = %i`, which may
+        # have some between.
+        given = findnext(st -> st === enter.slot, code, first)
+        given === nothing && return nothing
+        all(first:given - 1) do i
+            st = code[i]
+            st isa Union{Core.NewvarNode,Core.SlotNumber} ||
+                Meta.isexpr(st, :(=)) && st.args[2] isa Core.SSAValue && first <= st.args[2].id < i
+        end || return nothing
+        enter.slot === again.slot && enter.exit == again.exit > k &&
+            length(enter.args) == 1 && length(again.args) == 2 && enter.args[1] === again.args[1] &&
+            enter.args[1] isa Core.SSAValue && again.args[2] isa Core.SSAValue || return nothing
+        state, item = again.args[2].id, code[given + 1]
+        # `for x in xs, x in ys`: the step sets the copy anew.
+        Meta.isexpr(item, :(=)) && any(st -> Meta.isexpr(st, :(=)) && st.args[1] === item.args[1],
+                                       view(code, first:given - 1)) && return nothing
+        given + 1 < state < again.from && reads_part(code[state], given, 2) || return nothing
+        reads_part(Meta.isexpr(item, :(=)) ? item.args[2] : item, given, 1) || return nothing
+        own = BitSet(Iterators.flatten((enter.from:first - 1, given:given + 1, state, again.from:k)))
+        loops[first - 1] = (; over = enter.args[1], slots = [enter.slot], first, given, item = given + 1,
+                            next = again.from, last = k, enter.exit, own)
+    end
+    for k in counted
+        at = findfirst(l -> l.next == k + 1, loops)
+        both = at === nothing ? nothing : _lowered_simd(code, loops[at], Int(jump(code[k])), k, sparams)
+        both === nothing && return nothing
+        loops[at] = both
+    end
+
+    # The statements that only the loop has, and the loops that statement `i` is in a pass of.
+    own(l, i) = i in l.own && i != l.item
+    passes(i) = BitSet(k for (k, l) in loops if l.first <= i < l.next)
+    mentions(x, y) = x === y || x isa Expr && any(a -> mentions(a, y), x.args) ||
+        x isa Core.GotoIfNot && mentions(x.cond, y) ||
+        x isa Core.ReturnNode && isdefined(x, :val) && mentions(x.val, y)
+    for (_, l) in loops, i in reachable
+        st, inside, to = code[i], l.first <= i < l.next, jump(code[i])
+        own(l, i) && continue
+        # Each pass runs to its end, and nothing enters one from elsewhere.
+        inside && st isa Core.ReturnNode && return nothing
+        to == 0 || (inside ? l.first < to <= l.next : !(l.first <= to <= l.last)) || return nothing
+        i == l.item && continue
+        any(slot -> mentions(st, slot), l.slots) && return nothing
+        any(j -> j != l.item && mentions(st, ssa(j)), l.own) && return nothing
+    end
+    # Where each variable is set, and where it is set, read or declared: where a
+    # variable may be read before it is set, a `NewvarNode` stands in its scope.
+    set_in, seen_in = Dict{Int,Vector{BitSet}}(), Dict{Int,Vector{BitSet}}()
+    see(x, i) = x isa Core.SlotNumber ? push!(get!(Vector{BitSet}, seen_in, x.id), passes(i)) :
+        x isa Expr ? foreach(a -> see(a, i), x.args) :
+        x isa Core.GotoIfNot ? see(x.cond, i) :
+        x isa Core.ReturnNode && isdefined(x, :val) ? see(x.val, i) : nothing
+    for i in reachable
+        see(code[i] isa Core.NewvarNode ? code[i].slot : code[i], i)
+        Meta.isexpr(code[i], :(=)) && code[i].args[1] isa Core.SlotNumber &&
+            push!(get!(Vector{BitSet}, set_in, code[i].args[1].id), passes(i))
+    end
+    machinery = Set(slot.id for l in values(loops) for slot in l.slots)
+    for (id, places) in set_in
+        (id in machinery || all(isempty, places)) && continue
+        # Set in the innermost scope that it is seen in, or an argument. If not, `id`: the
+        # caller names the variable.
+        id <= nargs || reduce(intersect, seen_in[id]) in places || return id
+    end
+    for (k, l) in loops
+        item = code[l.item]
+        Meta.isexpr(item, :(=)) && !(item.args[1] isa Core.SlotNumber && item.args[1].id > nargs &&
+            all(in_these -> k in in_these, seen_in[item.args[1].id])) && return nothing
+    end
+    loops
+end
+
+# The loop `l` over `Base.simd_outer_range(r)` and the `while` in it, whose test starts at `test`
+# and whose jump back is at `back`, as one loop over `r`; `nothing` if a step is not that of `@simd`.
+# `@simd` reads the entries with `getindex` and a `for` with `iterate`: that differs for an array type
+# with an `iterate` of its own that gives something else, as it does in recorded source.
+function _lowered_simd(code, l, test, back, sparams)
+    # What is computed at `x`, with the steps before it, `parts`, written into it.
+    parts = BitSet()
+    function written(x)
+        x isa Core.SSAValue && return (push!(parts, x.id); written(code[x.id]))
+        known = x isa Core.SlotNumber ? nothing : _lowered_constant(x, sparams)
+        known === nothing || return something(known)
+        Meta.isexpr(x, :call) || return x
+        args = Any[written(a) for a in x.args]
+        args[1] === Base.getproperty && length(args) == 3 && args[2] isa Module && args[3] isa Symbol &&
+            isdefined(args[2], args[3]) && isconst(args[2], args[3]) && return getglobal(args[2], args[3])
+        Expr(:call, args...)
+    end
+    sets(i) = Meta.isexpr(code[i], :(=)) && code[i].args[1] isa Core.SlotNumber
+    call(f, args...) = Expr(:call, f, args...)
+    over = written(l.over)
+    Meta.isexpr(over, :call, 2) && over.args[1] === Base.simd_outer_range && over.args[2] isa Core.SlotNumber &&
+        sets(l.item) || return nothing
+    r, j = over.args[2], code[l.item].args[1]
+    # In front of the body: what is set, and the two tests, in this order.
+    steps = Int[]
+    i = l.item + 1
+    while length(steps) < 5
+        i < back - 2 || return nothing
+        st = code[i]
+        (sets(i) || st isa Core.GotoIfNot || Meta.isexpr(st, :call) && written(st) isa Expr &&
+            written(st).args[1] === Base.simd_index) && push!(steps, i)
+        st isa Core.GotoNode && return nothing
+        i += 1
+    end
+    count, some, start, more, item = steps
+    sets(count) && sets(start) || return nothing
+    n, k = code[count].args[1], code[start].args[1]
+    leaves(i, condition) = code[i] isa Core.GotoIfNot && Int(code[i].dest) == back + 1 && written(code[i].cond) == condition
+    next = back - 2
+    written(code[count].args[2]) == call(Base.simd_inner_length, r, j) && leaves(some, call(<, call(zero, n), n)) &&
+        written(code[start].args[2]) == call(zero, n) && start < test <= more && leaves(more, call(<, k, n)) &&
+        written(sets(item) ? code[item].args[2] : code[item]) == call(Base.simd_index, r, j, k) &&
+        sets(next) && code[next].args[1] == k && written(code[next].args[2]) == call(+, k, 1) || return nothing
+    allunique((r, j, n, k)) || return nothing
+    # Julia sets `r` in front of the loop alone. A `for` would not see it set in the body.
+    any(i -> sets(i) && code[i].args[1] == r, l.first:l.last) && return nothing
+    # All else there is a part of these.
+    all(i -> !(code[i] isa Expr) || i in l.own || i in steps || i in parts, l.first:item) || return nothing
+    own = union(l.own, l.over.id, l.first:item, next:back)
+    (; l..., over = r, slots = [l.slots; j; n; k], item, next, own)
+end
+
+# The method of a closure of type `T`, as a function of the values the closure
+# captured and then its arguments. A translation holds those values as its own
+# operands, so it has no closure `T` to call.
+struct _LoweredClosure{T} <: Function end
+_lowered_name(f) = f
+_lowered_name(::_LoweredClosure{T}) where {T} = T
+_lowered_captures(f) = ()
+_lowered_captures(::_LoweredClosure{T}) where {T} = fieldnames(T)
+_lowered_signature(f, types) = Tuple{typeof(f), types...}
+_lowered_signature(::_LoweredClosure{T}, types) where {T} = Tuple{T, types[fieldcount(T)+1:end]...}
+_lowered_code(f, types, m) = Base.code_lowered(f, Tuple{types...})
+_lowered_code(::_LoweredClosure, types, m) =
+    Base.hasgenerator(m) ? Core.CodeInfo[] : [Base.uncompressed_ast(m)]
+
 """
-    _lowered_source(f, types)
+    _lowered_source(f, types; loops = false, closures = false)
 
 The method of `f` that `types` select, read from its lowered code as
 recorded source is read: `(names, body, module, trailing)`, one argument name
@@ -135,7 +341,8 @@ name itself. `nothing`
 where there is no single method body to read (no or an ambiguous method, a
 generated method with no expansion, or argument types that do not fit). A
 `String` says why the code is not read: a loop or an exception handler, or a
-statement with no source form here.
+statement with no source form here. With `loops = true` a `for` loop is read as
+one (`_lowered_loops`), and any other loop is refused as before.
 
 The body's control flow is the lowered code's: a forward branch whose arms
 join is an `if` statement followed by the code from the join, and one whose
@@ -149,34 +356,62 @@ value is bound to a local. The calls Julia's lowering writes for syntax
 tuples, splats and keyword calls) are written as that syntax again, and a
 destructuring assignment as one element read per name
 (`_lowered_destructuring`).
+
+A body that builds a closure is refused, unless `closures` asks for it: then
+`Expr(:new, T, captured...)` stands for the closure, and the reader calls it as
+`_LoweredClosure{T}()` with the captured values before the arguments. `T` is a
+type, or the `Core.apply_type` call that makes it from the captured types. A
+struct built field by field has the same form.
 """
-function _lowered_source(f, types)
-    m = try
-        which(Tuple{typeof(f), types...})
+function _lowered_source(f, types; loops::Bool = false, closures = false)
+    name_of_f = _lowered_name(f)
+    signature, m = try
+        S = _lowered_signature(f, types)
+        S, which(S)
     catch
         return nothing
     end
     infos = try
-        Base.code_lowered(f, Tuple{types...})
+        _lowered_code(f, types, m)
     catch
         return nothing
     end
     length(infos) == 1 || return nothing
     ci = only(infos)
     control = _lowered_control(ci)
-    control.cyclic_or_exceptional &&
-        return string("the function `", f, "` has loops or exception handlers, so its lowered ",
+    control.cyclic_or_exceptional && !loops &&
+        return string("the function `", name_of_f, "` has loops or exception handlers, so its lowered ",
                       "code is not translated")
     reachable = control.visited
+    captured = _lowered_captures(f)
+    nargs = length(types) - length(captured)
     nfixed = m.isva ? Int(m.nargs) - 2 : Int(m.nargs) - 1
-    (m.isva ? length(types) >= nfixed : length(types) == nfixed) || return nothing
+    (m.isva ? nargs >= nfixed : nargs == nfixed) || return nothing
     sparams = try
-        ccall(:jl_type_intersection_with_env, Any, (Any, Any),
-              Tuple{typeof(f), types...}, m.sig)[2]
+        ccall(:jl_type_intersection_with_env, Any, (Any, Any), signature, m.sig)[2]
     catch
         Core.svec()
     end
     code = _lowered_destructuring(ci.code, sparams)
+    fors = control.cyclic_or_exceptional ? _lowered_loops(code, reachable, sparams, Int(m.nargs)) :
+        Dict{Int,Any}()
+    fors === nothing &&
+        return string("the function `", name_of_f, "` has loops or exception handlers, so its lowered ",
+                      "code is not translated")
+    fors isa Int &&
+        return string("in the function `", name_of_f, "`, only a loop sets `", ci.slotnames[fors], "`, which is read ",
+                      "behind the loop or in its next pass, so its lowered code is not translated; set `",
+                      ci.slotnames[fors], "` in front of the loop")
+    items = Dict(k => code[l.item] for (k, l) in fors)
+    if !isempty(fors)
+        code = copy(code)
+        for (k, l) in fors
+            foreach(i -> code[i] = nothing, l.own)
+        end
+        for (k, l) in fors
+            code[k] = Expr(:for, l.over)
+        end
+    end
     refusal = Ref{Union{Nothing,String}}(nothing)
     refuse(parts...) = (refusal[] === nothing && (refusal[] = string(parts...)); :nothing)
 
@@ -192,20 +427,20 @@ function _lowered_source(f, types)
         push!(used, name)
         name
     end
-    function slot_hint(id)
-        s = id <= length(ci.slotnames) ? String(ci.slotnames[id]) : ""
-        occursin(r"^_*[A-Za-z][A-Za-z0-9_]*$", s) && return Symbol(s)
-        id <= nfixed + 1 ? :arg : :v
-    end
+    identifier(s, other) = occursin(r"^_*[A-Za-z][A-Za-z0-9_]*$", s) ? Symbol(s) : other
+    slot_hint(id) = identifier(id <= length(ci.slotnames) ? String(ci.slotnames[id]) : "",
+                               id <= nfixed + 1 ? :arg : :v)
     slots = Dict{Int,Symbol}()
+    captures = Symbol[fresh(identifier(String(field), :captured)) for field in captured]
     names = Symbol[slots[i + 1] = fresh(slot_hint(i + 1)) for i in 1:nfixed]
+    prepend!(names, captures)
     # A Vararg method's last slot holds its trailing arguments as a tuple.
     va = m.isva ? nfixed + 2 : 0
     rest = Symbol[]
     va_read = Ref(false)
     if m.isva
         hint = slot_hint(va)
-        rest = Symbol[fresh(Symbol(hint, j)) for j in 1:(length(types) - nfixed)]
+        rest = Symbol[fresh(Symbol(hint, j)) for j in 1:(nargs - nfixed)]
         append!(names, rest)
         slots[va] = fresh(hint)
     end
@@ -280,6 +515,9 @@ function _lowered_source(f, types)
         end
     end
     bound = Dict{Int,Symbol}()
+    # What a pass of each loop is given: a variable, or a value the pass takes apart.
+    given = Dict(k => Meta.isexpr(items[k], :(=)) ? slot(items[k].args[1].id) :
+                      (bound[l.item] = fresh(:t)) for (k, l) in fors)
 
     function value(x)
         if x isa Core.SSAValue
@@ -290,9 +528,11 @@ function _lowered_source(f, types)
             c === nothing || return _lowered_embed(something(c))
             inline[x.id] && return expression(x.id, st)
             st isa Union{Core.SlotNumber,Core.Argument,GlobalRef} && return value(st)
-            return refuse("the lowered code of `", f, "` reads a value before it is computed")
+            return refuse("the lowered code of `", name_of_f, "` reads a value before it is computed")
         elseif x isa Union{Core.SlotNumber,Core.Argument}
             id = x isa Core.SlotNumber ? x.id : x.n
+            id == 1 && f isa _LoweredClosure &&
+                return refuse("the closure `", name_of_f, "` reads itself as a value")
             id == 1 && return f
             id == va && (va_read[] = true)
             return slot(id)
@@ -302,11 +542,12 @@ function _lowered_source(f, types)
             c = _lowered_constant(x, sparams)
             return c === nothing ? x : _lowered_embed(something(c))
         elseif Meta.isexpr(x, :new)
-            return refuse("the lowered code of `", f, "` constructs a `", x.args[1], "` (",
+            closures && return Expr(:new, Any[value(a) for a in x.args]...)
+            return refuse("the lowered code of `", name_of_f, "` constructs a `", x.args[1], "` (",
                           "a closure or a struct built field by field)")
         end
         c = _lowered_constant(x, sparams)
-        c === nothing && return refuse("the lowered statement `", x, "` of `", f,
+        c === nothing && return refuse("the lowered statement `", x, "` of `", name_of_f,
                                        "` has no source form")
         _lowered_embed(something(c))
     end
@@ -342,6 +583,11 @@ function _lowered_source(f, types)
             k = c === nothing ? nothing : something(c)
             id == va && k isa Int && 1 <= k <= length(rest) && return rest[k]
         end
+        # A closure's body reads what it captured as a field of itself.
+        if g === Core.getfield && length(raw) == 2 && f isa _LoweredClosure &&
+           raw[1] in (Core.SlotNumber(1), Core.Argument(1)) && raw[2] isa QuoteNode
+            return captures[findfirst(==(raw[2].value), captured)]
+        end
         args = Any[value(x) for x in raw]
         if g === Core.tuple
             return Expr(:tuple, args...)
@@ -375,7 +621,7 @@ function _lowered_source(f, types)
         if Meta.isexpr(st, :(=))
             target = st.args[1]
             target isa Union{Core.SlotNumber,Core.Argument} ||
-                return refuse("the lowered code of `", f, "` assigns `", target, "`")
+                return refuse("the lowered code of `", name_of_f, "` assigns `", target, "`")
             id = target isa Core.SlotNumber ? target.id : target.n
             name = slot(id)
             push!(out, Expr(:(=), name, expression(i, st.args[2], true)))
@@ -399,9 +645,13 @@ function _lowered_source(f, types)
     # from it to a return runs. All jumps go forward, so later statements come
     # first. A branch's nearest one is where its arms join.
     post = Dict{Int,BitSet}()
-    successors(i, st) = st isa Core.ReturnNode ? Int[] : st isa Core.GotoNode ? [Int(st.label)] :
+    # A loop goes on behind itself, and one pass of it ends where the next one starts.
+    ends = Set(l.next for l in values(fors))
+    successors(i, st) = st isa Core.ReturnNode || i in ends ? Int[] :
+        haskey(fors, i) ? [fors[i].exit] : st isa Core.GotoNode ? [Int(st.label)] :
         st isa Core.GotoIfNot ? [i + 1, Int(st.dest)] : [i + 1]
     for i in sort!(collect(reachable); rev = true)
+        any(l -> l.next < i <= l.last, values(fors)) && continue
         next = successors(i, code[i])
         set = isempty(next) ? BitSet() : copy(post[first(next)])
         for j in next[2:end]
@@ -419,9 +669,14 @@ function _lowered_source(f, types)
             if st isa Core.ReturnNode
                 # A join post-dominates its branch, so no arm returns before it.
                 stop === nothing ||
-                    return refuse("the lowered code of `", f, "` returns before its branches join")
+                    return refuse("the lowered code of `", name_of_f, "` returns before its branches join")
                 isdefined(st, :val) && push!(out, value(st.val))
                 return
+            elseif haskey(fors, i)
+                over, pass = value(only(st.args)), Any[]
+                region!(pass, fors[i].first, fors[i].next)
+                push!(out, Expr(:for, Expr(:(=), given[i], over), Expr(:block, pass...)))
+                i = fors[i].exit
             elseif st isa Core.GotoNode
                 i = Int(st.label)
             elseif st isa Core.GotoIfNot

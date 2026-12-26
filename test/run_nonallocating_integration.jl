@@ -11,6 +11,7 @@ include("run_files.jl")
 const FILES = [
     "test_nonallocating.jl",
     "test_nonallocating_dense_arithmetic.jl",
+    "test_nonallocating_throwing_arms.jl",
     "test_nonallocating_fresh_kernels.jl",
     "test_nonallocating_module_literals.jl",
     "test_nonallocating_symbol_invalidation.jl",
@@ -34,6 +35,7 @@ const FILES = [
     "test_nonallocating_readonly_cells.jl",
     "test_nonallocating_plate_lanes.jl",
     "test_nonallocating_gathered_row_sums.jl",
+    "test_nonallocating_single_element.jl",
     "test_nonallocating_vec.jl",
     "test_nonallocating_reshaped_columns.jl",
     "test_nonallocating_nested_ownership.jl",
@@ -54,6 +56,7 @@ const FILES = [
     "test_nonallocating_kept_values.jl",
     "test_nonallocating_loop_order.jl",
     "test_nonallocating_loop_sizes.jl",
+    "test_nonallocating_marked_loops.jl",
     "test_nonallocating_plate_steps.jl",
     "test_nonallocating_shared_cells.jl",
     "test_nonallocating_throwing_exemplar.jl",
