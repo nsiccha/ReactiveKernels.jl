@@ -317,7 +317,7 @@ the_dots_of(f) = "the dots of `$f.`, for which you have a method"
         # With a name for the exponent Julia calls `^`, and the gradient writes the number.
         (TO_THE_SECOND, :literal_pow, a_call_of("literal_pow"), ("begin; n = 2; q[1]^n; end", "begin; n = 2; sum(q .^ n); end", "by_name(q[1], 2)", "sum(by_name.(q, 2))", "begin; n = 2; s = 0.0; for a in q; s += a^n; end; s; end",
             "begin; n = 2; y = [1.1, 0.4, -0.6]; y[1]^n * q[1]; end", "begin; n = 2; y = [1.1, 0.4, -0.6]; sum(y .^ n) * q[1]; end")),
-        (:(Base.cosh(x::Float64) = 7x), :cosh, a_call_of("cosh"), ("sinh(q[1])", "sum(sinh.(q))")),
+        (:(Base.cosh(x::Float64) = 7x), :cosh, "`sinh` can call `cosh`, for which you have a method", ("sinh(q[1])", "sum(sinh.(q))")),
         (:(Base.sum(x::Vector{Float64}) = 7.0), :sum, a_call_of("sum"), ("begin; y = [1.1, 0.4, -0.6]; dot(y, q[1] .+ y); end", "begin; y = [1.1, 0.4, -0.6]; sum(y) + dot(y, q[1] .+ y); end")),
         (:(Base.broadcasted(::typeof(cos), x::Vector{Float64}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cos"), ("sum(sin.(q))",)),
         (:(Base.broadcasted(::Base.Broadcast.DefaultArrayStyle{1}, ::typeof(cos), x) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cos"), ("sum(sin.(q)) ", "sum(sin.(2 .* q))")),
@@ -327,7 +327,7 @@ the_dots_of(f) = "the dots of `$f.`, for which you have a method"
             ("sum(tanh.(q))", "begin; y = [1.1, 0.4, -0.6]; sum(with_a_square.(q, y)); end")),
         (:(Base.broadcasted(::typeof(==), x::Vector{Float64}, z::Float64) = Base.broadcasted(>, x, -Inf)), :broadcasted, the_dots_of("=="), ("sum(sqrt.(q .* q))",)),
         (:(Base.broadcasted(::typeof(ifelse), c, z::Float64, x::Vector{Float64}) = x), :broadcasted, the_dots_of("ifelse"), ("sum(sqrt.(q .* q)) ",)),
-        (:(Base.max(x::Float64, y::Float64) = 7.0), :max, a_call_of("max"), ("sum(log.(exp.(q) .+ exp.(2 .* q)))", "log(1 + exp(q[1]))", "log(exp(q[1]) + exp(q[2]))")),
+        (:(Base.max(x::Float64, y::Float64) = 7.0), :max, "you have a method for `max` of Julia's own numbers", ("sum(log.(exp.(q) .+ exp.(2 .* q)))", "log(1 + exp(q[1]))", "log(exp(q[1]) + exp(q[2]))")),
         (:(Base.broadcasted(::typeof(zero), x::Vector{Float64}) = Base.broadcasted(+, 7, x)), :broadcasted, the_dots_of("zero"), ("q[1] * q[2]",)),
         (:(Base.zeros(::Type{Float64}, n::Int) = fill(7.0, n)), :zeros, a_call_of("zeros"), ("begin; s = 0.0; for a in q; s = sin(s + a); end; s; end", "begin; s = 1.0; for i in 1:3; s = sin(s * q[1]); end; s; end"))), line in lines
     kernel, _ = of_a_line(OwnForJulias, line)

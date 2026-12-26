@@ -158,11 +158,11 @@ function see_all!(found, m, g)
 end
 "Whether a method for `f` with operands of these `types` would take the place of Julia's own, which does not come back afterwards before Julia 1.12."
 takes_julias_place(f, types) = VERSION < v"1.12" && hasmethod(f, Tuple{types...}) && which(f, Tuple{types...}).sig == Tuple{typeof(f),types...}
-"Every variant of `line` with its verdict."
+"Every variant of `line` with its verdict. The line as it stands is no variant."
 function variants(line)
     m = a_module()
     kernel, plain = a_kernel(m, line)
-    rows = Pair{String,Any}["as it is" => verdict(kernel, plain)]
+    rows = Pair{String,Any}[]
     found = Set{Any}()
     names_in!(found, m, Meta.parse(line))
     written = Set{Symbol}(nameof(f) for (f, _) in found if isdefined(Base, nameof(f)) || nameof(f) === :dot)
@@ -183,7 +183,7 @@ function variants(line)
     late(plain, copy(AT))
     world = Base.get_world_counter()
     for (f, types) in collect(SEEN)
-        f in JULIAS_OWN || takes_julias_place(f, types) && continue
+        (f in JULIAS_OWN || takes_julias_place(f, types)) && continue
         xs = [Symbol(:x, k) for k in eachindex(types)]
         define() = Core.eval(m, :((::$(typeof(f)))($([:($x::$T) for (x, T) in zip(xs, types)]...)) = $other($(Base.invoke_in_world)($world, $f, $(xs...)))))
         push!(rows, "a method for `$(nameof(f))($(join(types, ", ")))`" => try beside_methods(() -> verdict(kernel, plain), m, f, define) catch e; e isa ErrorException ? :throws : rethrow() end)
@@ -213,10 +213,12 @@ end
 # These lines are refused as they stand.
 const NOT_TAKEN = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
     "(x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))", "sum(reverse(q) .* q)", "q[end] * q[begin]", "sum(fill(q[1], 3) .* q)")
+# Before the first method is added: Julia 1.10 need not infer a function again as before when its method is gone.
+@testset "each line as it stands: $line" for line in strip.(NAMED_LINES)
+    @test verdict(a_kernel(a_module(), line)...) === (line in NOT_TAKEN ? :refused : :right)
+end
 @testset "each name of Julia's with another meaning: $line" for line in strip.(NAMED_LINES)
-    rows = variants(line)
-    @test line in NOT_TAKEN || first(rows) == ("as it is" => :right)
-    for (what, v) in rows
+    for (what, v) in variants(line)
         # `v` says what is wrong, if something is.
         @test (what, v) in ((what, :right), (what, :refused), (what, :throws))
     end
@@ -252,4 +254,15 @@ end
     kernel, plain = a_kernel(m, line)
     @test verdict(kernel, plain) === :right
     @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), body)) === v
+end
+# Beside a method for the first, each of the others gives something else in Julia. All of them have a rule for their slope.
+const RUNS_ANOTHER = [cosh => ("sech(q[1])",), sinh => ("csch(q[1])",), tanh => ("coth(q[1])",), acosh => ("asech(q[1])",), asinh => ("acsch(q[1])",), atanh => ("acoth(q[1] + 1)",),
+    asin => ("acsc(q[1] + 1)", "asind(q[1])", "acscd(q[1] + 1)"), acos => ("asec(q[1] + 1)", "acosd(q[1])", "asecd(q[1] + 1)"), atan => ("acot(q[1])", "atand(q[1])", "acotd(q[1])"),
+    asec => ("asecd(q[1] + 1)",), acsc => ("acscd(q[1] + 1)",), acot => ("acotd(q[1])",), sind => ("tand(q[1])", "cscd(q[1])", "cotd(q[1])"), cosd => ("tand(q[1])", "secd(q[1])", "cotd(q[1])"),
+    tand => ("cotd(q[1])",), sinpi => ("sinc(q[1])",), rad2deg => ("asind(q[1])", "acosd(q[1])", "atand(q[1])", "asecd(q[1] + 1)", "acscd(q[1] + 1)", "acotd(q[1])")]
+@testset "a step that runs another function with a method of the author's is refused: $line beside `$f`" for (f, lines) in RUNS_ANOTHER, line in lines
+    m = a_module()
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    takes_julias_place(f, (Float64,)) || @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), :x1)) === :refused
 end

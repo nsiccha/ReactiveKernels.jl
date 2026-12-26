@@ -222,6 +222,8 @@ function is_as_in_the_text(b::Builder, x, E, p, dotted::Bool)
     isconcretetype(E) && E <: Union{Base.IEEEFloat,Base.BitInteger,Bool} || return is_active(b, x)
     # `2^n` throws for an `n` that is -1, and `1^n` is an `Int`. With the number in the text both are a `Float64`.
     E <: Integer && return p >= 0
+    # The power of these is computed in more digits, and comes to the same.
+    E in (Float16, Float32) && isempty(replaced_in_julia()) && return true
     # `literal_pow` writes these out, as `x * x` and `inv(x)`, and calls `^` for the others. `^` computes with an error term: for `1.32e-153`
     # and an `n` that is 2 it gives another last digit, and for `-0.0` and an `n` that is 1 a `0.0` before Julia 1.12.
     !(p in -2:3)

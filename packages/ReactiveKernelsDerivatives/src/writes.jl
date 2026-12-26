@@ -699,27 +699,33 @@ function refuse_an_own_method(b::Builder, f, types)
 end
 # With these the package works out what it writes, and its functions what they give: `0.5` would stand as `0` with an `isinteger` that is always true.
 const OF_THE_WRITER = Any[abs, inv, one, oneunit, zero, float, isnan, isinf, isfinite, isinteger, iszero, isone, max, min, ==, !=, <, <=, >, >=, ifelse, +, -, *, /]
-# Julia's functions of numbers call these and some of the above: `cosh` runs `exp`, and `x^-1` in the text `inv`. Which one calls which differs
-# between the versions of Julia.
-const INSIDE_JULIAS = Any[sin, cos, tan, exp, expm1, log, log1p, log2, log10, sqrt, conj, signbit, copysign, flipsign, round, trunc, muladd, fma, ldexp]
+# Julia's functions of numbers call these, some of the above and each other (`functions_with_rules`): `cosh` runs `exp`, `sech` runs `cosh`, and
+# `x^-1` in the text `inv`. Which one calls which differs between the versions of Julia.
+const INSIDE_JULIAS = Any[conj, signbit, copysign, flipsign, round, trunc, muladd, fma, ldexp]
 # These come to none of them. A product of two arrays can.
 const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, identity, copy, similar, view, reshape, vec, transpose])
 const JULIAS_NUMBERS = Base.uniontypes(Union{Base.IEEEFloat,Base.BitInteger,Bool})
-"With which operands Julia calls the function `f` of these lists for a number of the type `T`."
+"With which operands Julia calls the function `f` of these two lists for a number of the type `T`."
 operands_inside(f, T) = f in (copysign, flipsign, max, min, ==, !=, <, <=, >, >=, +, *, /) ? ((T, T),) : f === (-) ? ((T,), (T, T)) : f in (muladd, fma) ? ((T, T, T),) :
     f === ifelse ? ((Bool, T, T),) : f === ldexp ? ((T, Int),) : f in (round, trunc) ? ((T,), (Type{Int}, T), (T, RoundingMode{:Nearest})) : ((T,),)
 """
-The functions of these lists that have a method for Julia's numbers which is not Julia's, each with the top module of that method.
+The functions of these lists, and those with a rule, that have a method for Julia's numbers that did not come with them, each with the top module of that method.
 Looked for once, and again when a method has been added.
 """
 function replaced_in_julia()
     world = Base.get_world_counter()
     known = get(task_local_storage(), :replaced_in_julia, nothing)
     known !== nothing && first(known) === world && return last(known)::Vector{Tuple{Any,Module}}
-    found = Tuple{Any,Module}[]
-    for f in Iterators.flatten((OF_THE_WRITER, INSIDE_JULIAS)), T in JULIAS_NUMBERS, types in operands_inside(f, T)
+    found, ruled = Tuple{Any,Module}[], functions_with_rules()
+    function look(f, types)
         m = Base._which(Tuple{Core.Typeof(f),types...}; raise = false)
-        m === nothing || by_convention(m.method.module) || push!(found, (f, Base.moduleroot(m.method.module)))
+        # A function of a package comes with methods of that package.
+        m === nothing || by_convention(m.method.module) || Base.moduleroot(m.method.module) === Base.moduleroot(home_of(Core.Typeof(f))) ||
+            push!(found, (f, Base.moduleroot(m.method.module)))
+    end
+    for T in JULIAS_NUMBERS
+        foreach(f -> foreach(types -> look(f, types), operands_inside(f, T)), Iterators.flatten((OF_THE_WRITER, INSIDE_JULIAS)))
+        foreach(((f, n),) -> look(f, ntuple(_ -> T, n)), ruled)
     end
     task_local_storage(:replaced_in_julia, (world, unique!(found)))
     found

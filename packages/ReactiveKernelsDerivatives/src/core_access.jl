@@ -213,6 +213,15 @@ function finite_partials(f, y, args, partials)
     Any[:($k * ifelse($k != 0, $f($x, $k - 1), 0)), :($by_exponent($x, $k, $y))]
 end
 
+"The functions with a rule in the table that the core asks, each with the number of its operands. Those of a package count once it is loaded."
+function functions_with_rules()
+    found = Tuple{Any,Int}[]
+    for (M, name, n) in RK.DiffRules.diffrules(; filter_modules = RK._PR_DIFFRULE_MODULES)
+        mod = M === :Base ? Base : RK._pr_loaded_module(M)
+        mod !== nothing && isdefined(mod, name) && push!(found, (getglobal(mod, name), n))
+    end
+    found
+end
 """
     scalar_partials(f, result, args) -> Vector or nothing
 
