@@ -378,6 +378,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     array = lower!(b, s, target)
     not_shared(b, s, target, array)
     f = updates_all(ex.head)
+    f === identity || refuse_late_write(Expr(:tuple, target, source))
     value = lower!(b, s, source)
     f === identity || (value = over_entries!(b, f, array, value))
     T, V = b.types[array], atom_type(b, value)
@@ -402,6 +403,48 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         value === root || (b.parent[value] = root)
     end
     s.names[target] = value
+end
+"""
+Refuse `x .* (x .= v)`: `x .= v` gives the name `x` another vector here, while in Julia the first
+`x` is the same array and shows what is written after it was named. Julia computes `x .* 2` in
+`(x .* 2) .+ y` with the sum, so there it reads what `y` has written into single entries as well.
+"""
+function refuse_late_write(ex::Expr)
+    ex.head in (:call, :., :tuple, :vect, :vcat, :hcat, :ref, :row, :comparison, :string) || return
+    dots = operands_of_dots(ex)
+    args = something(dots, ex.args)
+    for k in 2:length(args)
+        written = written_names!(Set{Symbol}(), args[k])
+        isempty(written) && continue
+        late = filled_names!(Set{Symbol}(), args[k])
+        any(args[1:k-1]) do a
+            !isdisjoint(handed(a), late) || dots !== nothing && operands_of_dots(a) !== nothing && !isdisjoint(read_with_dots(a), written)
+        end && refuse("`", ex, "`, which writes into an array that stands before the write as an operand; write into it on a line of its own")
+    end
+end
+"The operands of a call with a dot, `f.(a, b)` or `a .+ b`, or `nothing`."
+operands_of_dots(x) = nothing
+function operands_of_dots(x::Expr)
+    x.head === :. && length(x.args) == 2 && Meta.isexpr(x.args[2], :tuple) && return x.args[2].args
+    f = x.head === :call ? first(x.args) : nothing
+    f isa GlobalRef && (f = f.name)
+    f isa Symbol && startswith(String(f), '.') && length(String(f)) > 1 ? x.args[2:end] : nothing
+end
+"The names whose arrays a call with dots reads when it is computed, with the dots that stand in it."
+read_with_dots(x) = (of = operands_of_dots(x); of === nothing ? handed(x) : reduce(vcat, map(read_with_dots, of); init = Symbol[]))
+"The names that `x` writes into, as a whole or by the entry."
+written_names!(names, x) = names
+function written_names!(names, x::Expr)
+    x.head in (:->, :function, :quote) && return names
+    if !isempty(x.args) && (is_filled(x) || (x.head === :(=) || updates(x.head) !== nothing) && is_entry(x.args[1]))
+        to = x.args[1]
+        while Meta.isexpr(to, (:ref, :(::)))
+            to = to.args[1]
+        end
+        to isa Symbol && push!(names, to)
+    end
+    foreach(a -> written_names!(names, a), x.args)
+    names
 end
 "Refuse a write into all of `array`, known as `name`, unless the statement made it and no other value shows its memory."
 function not_shared(b::Builder, s::Scope, name::Symbol, array)

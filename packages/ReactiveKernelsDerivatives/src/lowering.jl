@@ -60,6 +60,7 @@ end
 
 function lower!(b::Builder, s::Scope, ex::Expr)
     head, args = ex.head, ex.args
+    refuse_late_write(ex)
     if head === :block
         steps = filter(a -> !(a isa LineNumberNode), args)
         isempty(steps) && return nothing

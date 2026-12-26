@@ -1261,6 +1261,25 @@ end
     end
 end
 
+# In Julia both operands of `x .* (x .= v)` are the array as it is after the write.
+@testset "vectors: an array that is an operand before it is written into" begin
+    for (k, line) in enumerate((:(x .* (x .= q[1])), :([x; (x .= q[1])]), :((x, (x .= q[1]))[1]), :(x .* begin; x .= q[1]; x; end), :(identity(x) .* (x .= 1.0)),
+            :(x .+= (x .= q[1])), :(let z = x; z; end .* (x .= 1.0)),
+            # Julia computes the first operand of these last, with the sum.
+            :((x .* 2) .+ (x .= q[1])), :(sin.(x .+ 1) .+ begin; x[1] = q[2]; x; end), :(((x .* 2) .+ 1) .+ begin; x[1] += 1.0; q; end)))
+        kernel = Core.eval(VK, :(@kernel $(Symbol(:late_write_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum($line); end; end))
+        @test_throws "on a line of its own" gradient_kernel(kernel; active = :q, want = :lp)
+    end
+    for (k, line) in enumerate((:((x .= q[1]) .* x), :(sum(x .* 1.0) .+ (x .= q[1])), :(x[2] .* (x .= q[1])), :(x .+ begin; x[1] = q[2]; x; end),
+            :(+(x .* 2, (x .= q[1])))))
+        kernel = Core.eval(VK, :(@kernel $(Symbol(:early_read_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum(sin.($line)); end; end))
+        q = [0.5, -0.8, 1.5]
+        value, slope = Base.invokelatest(prepare(Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), q)
+        density = prepare(extract(kernel; want = :lp))
+        @test value ≈ Base.invokelatest(density, q) && close_to(slope, Base.invokelatest(difference, density, (q,), 1); tolerance = 1e-8)
+    end
+end
+
 @testset "vectors: what is refused, and why" begin
     message(kernel) = try
         gradient_kernel(kernel; active = :q, want = :lp)
