@@ -47,9 +47,7 @@ value for it is refused with its name.
 
 ## Reductions with runtime bounds
 
-Since 0.2.352 a generator reduction can get its bound from an array it
-reads. Here both `n` and `lag` can change between calls to the compiled
-function.
+Since 0.2.352, both `n` and `lag` here can vary at runtime.
 
 ```@example lagged
 using ReactiveKernels
@@ -60,23 +58,15 @@ source = jax_source(pairsum; have = (:x, :n, :lag), want = :total)
 @assert occursin("jax.vmap(", string(source))
 ```
 
-Each step must read a distinct entry of `x`. JAX maps the element over
-the storage length plus one position and masks positions past `n - lag`.
-The extra position lets an overlong range raise a bounds error. A shifted
-read can also fail earlier. When `lag == n`, the result is `0.0` even for
-an empty vector.
+For `sum`, `prod`, `maximum` and `minimum` (including `init`), a required
+read of consecutive entries like `x[i]` or `x[(k-1)*n + i]` can bound
+the range. With a filter, the read must occur in the filter itself.
+Without a provable bound, emission raises `JAXEmissionError`.
 
-This works for `sum`, `prod`, `maximum` and `minimum`, including
-`maximum(x[i] for i in 1:n; init = -Inf)`. The emitter looks for an
-unconditional read along a dense array axis at `i` or at a fixed integer
-offset from `i` or `-i` during that reduction, such as `x[(k-1)*n + i]`.
-With a filter, the read must occur in the filter itself. A skipped read
-or a repeated index cannot establish a bound. If the range has no other
-bound, emission then raises `JAXEmissionError`.
-
-The map uses space and work proportional to the storage it spans, even
-for short ranges. Measure against an ordered loop when many entries are
-inactive. The two forms can round a floating-point sum differently.
+JAX maps the storage length plus one position and masks positions past
+`n - lag`. The extra position catches overlong ranges. Empty ranges
+return `init` when supplied. For short ranges, compare the cost with
+an ordered loop.
 
 ## Stacking vectors inside a plate
 
@@ -155,33 +145,27 @@ emitted.
 
 ## Comprehensions over several iterators
 
-A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is
-Julia's product of the iterators: an array with one axis per iterator, entry
-`[i, j]` the element at both, as Julia gives it (0.1.656 and later). An
-iterator is a range (`1:n`, `eachindex(x)`, `axes(A, d)`, `Base.OneTo(n)` from
-0.2.158) or a vector,
-`enumerate` or `zip`. The emitted code maps the element once per axis,
-`jax.vmap(jax.vmap(f, in_axes=(None, 0)), in_axes=(0, None))(r, s)`, so every
-entry is computed in one batched operation, not one loop step per row. Typed
-comprehensions (`T[f(i, j) for i in a, j in b]`) and reductions over the same
-generator (`sum`, `prod`, `maximum`, `minimum`, `any`, `all`, with a filter or
-`init`) take the same form. Julia evaluates every iterator before any element,
-so a later range cannot read an earlier target.
+Since 0.1.656, `[f(i, j) for i in a, j in b]` has one axis per iterator,
+as in Julia. Iterators include ranges (`1:n`, `eachindex(x)`, `axes(A, d)`,
+`Base.OneTo(n)` from 0.2.158), vectors, `enumerate` and `zip`. Julia
+evaluates all iterators before any element, so later ranges cannot read
+earlier targets.
 
-A filter is applied as in Julia: the element is computed only where the filter
-holds. The batched code still maps every element, so each one is the
-conditional `c(j) ? f(j) : 0`. A check in an element the filter skips then
-raises nothing. One example is the index before the first dose in
-`sum(a[j] * x[t - q[j]] for j in eachindex(q) if t > q[j]; init = 0.0)`. A
-skipped element also adds nothing to the gradient, even where its derivative
-would be infinite (0.2.86 and later). The filter's own checks, and those of
-the elements it keeps, still raise.
+One map per axis batches all entries together, as in
+`jax.vmap(jax.vmap(f, in_axes=(None, 0)), in_axes=(0, None))(r, s)`.
+Typed comprehensions (`T[f(i, j) for i in a, j in b]`) and generator
+reductions (`sum`, `prod`, `maximum`, `minimum`, `any`, `all`) use the same maps.
 
-A range that ends at data (a padded row's length, or entries of the prepared
-data) masks its own axis in a reduction. A comprehension over such a range
-raises `JAXEmissionError`: a padded array carries one length, not one per
-axis. Nested `for` clauses, `[f(i, j) for i in a for j in b]`, which give a
-flat vector, are not translated in device code.
+A filter guards each mapped element as `c(j) ? f(j) : 0`. In
+`sum(a[j] * x[t - q[j]] for j in eachindex(q) if t > q[j]; init = 0.0)`,
+a skipped dose cannot trigger a bounds error. Skipped terms contribute
+no gradient even at infinite derivatives (since 0.2.86). Checks in the
+filter and kept terms still raise.
+
+A runtime end such as a padded row's length masks its axis in a reduction.
+Comprehensions with such ends raise `JAXEmissionError` because padded
+arrays carry only one length. Device code cannot translate nested
+`for` clauses giving a flat vector (`[f(i, j) for i in a for j in b]`).
 
 `collect` of a generator, `collect(f(x) for x in xs)`, is the comprehension
 `[f(x) for x in xs]` and is translated as one (0.2.3 and later).
