@@ -1495,6 +1495,105 @@ end
     @test_throws "`r isa Vector{Float64}`" prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))
 end
 
+# A child kernel that asks for the type of an array, called in a branch, a loop or a
+# function, with keywords, and by a child of its own. One with a plate or with several
+# results is prepared for such a place, and one may ask by a name of the type it captures.
+@kernel child_asks(x::AbstractVector) = begin
+    out = x isa Vector ? sum(x) : -1.0
+end
+@kernel child_asks_scaled(x::AbstractVector; scale::Float64 = 1.0) = begin
+    out = x isa Vector ? scale * sum(x) : -1.0
+end
+@kernel child_of_asking(x::AbstractVector, on::Bool) = begin
+    out = on ? child_asks(x) + 1.0 : 0.0
+end
+@kernel child_asks_nothing(x::Vector{Float64}) = begin
+    out = sum(x)
+end
+@kernel asks_in_arm(x::Vector{Float64}, on::Bool) = begin
+    y = on ? child_asks(x) : 0.0
+end
+@kernel asks_in_loop(x::Vector{Float64}, on::Bool) = begin
+    y = begin
+        total = 0.0
+        for i in 1:3
+            total += child_asks(x) + child_asks_scaled(x; scale = 1.0 * i)
+        end
+        total
+    end
+end
+@kernel asks_in_function(x::Vector{Float64}, on::Bool) = begin
+    y = sum(i -> child_asks(x), 1:3)
+end
+@kernel asks_with_keyword(x::Vector{Float64}, on::Bool) = begin
+    y = on ? child_asks_scaled(x; scale = 2.0) : 0.0
+end
+@kernel asks_two_deep(x::Vector{Float64}, on::Bool) = begin
+    y = on ? child_of_asking(x, on) : 0.0
+end
+@kernel asks_of_view(x::Vector{Float64}, on::Bool) = begin
+    y = on ? child_asks(view(x, 1:2)) - 1.0 : 0.0
+end
+@kernel asks_nowhere(x::Vector{Float64}, on::Bool) = begin
+    y = on ? child_asks_nothing(x) : 0.0
+end
+@kernel plated_child_asks(x::AbstractVector) = begin
+    cells = plate(x) do v; 2v; end
+    out = x isa Vector ? sum(cells) : -1.0
+end
+@kernel asks_beside_total(x::AbstractVector) = begin
+    total = sum(x)
+    asked = x isa Vector ? 1.0 : -1.0
+end
+const (asks_by_alias, alias_child) = let Held = Vector{Float64}
+    @kernel direct(x::Vector{Float64}, on::Bool) = begin
+        y = x isa Held ? sum(x) : -1.0
+    end
+    @kernel child(x::Vector{Float64}) = begin
+        out = x isa Held ? sum(x) : -1.0
+    end
+    direct, child
+end
+@kernel plated_in_function(x::Vector{Float64}, on::Bool) = begin
+    y = sum(i -> plated_child_asks(x), 1:3)
+end
+@kernel plated_in_loop(x::Vector{Float64}, on::Bool) = begin
+    y = begin
+        total = 0.0
+        for i in 1:3
+            total += plated_child_asks(x)
+        end
+        total
+    end
+end
+@kernel several_in_function(x::Vector{Float64}, on::Bool) = begin
+    y = sum(i -> asks_beside_total(x).asked, 1:3)
+end
+@kernel alias_in_function(x::Vector{Float64}, on::Bool) = begin
+    y = sum(i -> alias_child(x), 1:3)
+end
+@testset "a child kernel in a branch, a loop or a function that asks for a type" begin
+    x = [1.0, 2.0]
+    method(k) = Procedure(:evaluate; inputs = [:x => Vector{Float64}, :on => Bool], outputs = (:y,), types = (; y = Float64),
+        body = [Call(:y, KernelCallee(k; want = :y), (:x, :on))])
+    for (k, value) in ((asks_in_arm, 3.0), (asks_in_loop, 27.0), (asks_in_function, 9.0), (asks_with_keyword, 6.0),
+                       (asks_two_deep, 4.0), (asks_of_view, -2.0), (asks_nowhere, 3.0), (plated_in_function, 18.0),
+                       (plated_in_loop, 18.0), (several_in_function, 3.0), (alias_in_function, 9.0), (asks_by_alias, 3.0))
+        p = method(k)
+        @test prepare(k; want = :y)(x, true) === value
+        alone = prepare_nonallocating(p)
+        @test alone(x, true) === value && alone(x, true) === value
+        question = k === asks_by_alias || k === alias_in_function ? "`x isa Held`" : "`x isa Vector`"
+        @test occursin(question, string(alone)) == (k !== asks_nowhere)
+        numbers, y = fill(-1, 2), zeros(2)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, x, true)), numbers, (y,), ([x 2x], [true, false]))
+        @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
+        # A graphics card has no such arrays.
+        k === asks_nowhere ||
+            @test_throws question prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))
+    end
+end
+
 # Arrays that a function with a source makes: with a loop after `zeros`, in a comprehension,
 # by broadcasting, in a function it calls, and as its result. Some have a declared type, a
 # type of the call, any number of arguments, or the name of another function in the kernel.

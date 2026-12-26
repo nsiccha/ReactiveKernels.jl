@@ -58,12 +58,13 @@ end
 function _dotted_operator(op, operands)
     op isa Symbol && Base.isbinaryoperator(op) && length(operands) >= 2 || return nothing
     # `..` with a dot is `...`. `a .= b`, `a .+= b`, `a .&& b` and `a .|| b` are syntax of
-    # their own and no calls, so they are no second spelling of a dotted call.
-    op in (:.., :., :&&, :||) && return nothing
+    # their own and no calls, so they are no second spelling of a dotted call. (`in` compares
+    # with `==`: a package that defines it for its own type and `Symbol` would discard this code.)
+    (op === :.. || op === :. || op === :&& || op === :||) && return nothing
     Base.operator_precedence(op) == Base.operator_precedence(:(=)) && op !== :~ && return nothing
     dotted = Symbol(:., op)
     Base.isoperator(dotted) || return nothing
-    _any_of(a -> a isa Expr && a.head in (:parameters, :kw, :...), operands) && return nothing
+    _any_of(a -> a isa Expr && (a.head === :parameters || a.head === :kw || a.head === :...), operands) && return nothing
     dotted
 end
 

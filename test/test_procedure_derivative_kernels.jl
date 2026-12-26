@@ -546,6 +546,16 @@ end
 @kernel asking_for_an_entry(q::V, list) = begin
     out = list[1] isa Vector ? sum(abs2, slope(q, list[1])[2]) : -1.0
 end
+@kernel asking_without_slope(q::V) = begin
+    out = q isa Vector ? sum(q) : -1.0
+end
+@kernel asking_deeper(q::V, data::V, on::Bool) = begin
+    out = on ? sum(abs2, slope(q, data)[2]) * asking_without_slope(q) : 0.0
+end
+@kernel asking_in_two_steps(q::V, data::V) = begin
+    total = sum(abs2, slope(q, data)[2])
+    out = q isa Vector ? total : -1.0
+end
 @kernel joined_in_one(q::V, data::V, list::Vector{V}) = begin
     out = begin
         value = slope(q, data)[1]
@@ -594,6 +604,26 @@ end
         p = method(inside_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
         @test in_storage(p) && (interpret(p, Q[:, 1], DATA, true) == -1.0) == (want !== :record)
         same_as_julia(p, (Q, data, [true, false, true]), (zeros(3),); named = false, allocates = true)
+    end
+    # One that asks through a child of its own runs on them alone, too. The kernel that calls it
+    # does where what asks takes no derivative: a child without one, or a step of a child, whose
+    # steps become steps of the kernel that calls it.
+    @kernel mixed_arm(q::V, data::V, on::Bool) = begin
+        deeper = on ? asking_deeper(q, data, on) : 0.0
+        steps = on ? asking_in_two_steps(q, data) : 0.0
+        both = on ? asking_in_one(q, data) + asking_without_slope(q) : 0.0
+        in_loop = begin
+            total = 0.0
+            for i in 1:2
+                total += i * asking_deeper(q, data, on)
+            end
+            total
+        end
+    end
+    for (want, alone) in ((:deeper, true), (:steps, false), (:both, false), (:in_loop, true))
+        p = method(mixed_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
+        @test in_storage(p) == alone
+        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
     end
     # The gradient of a kernel that calls such a one is ordinary Julia's.
     @kernel calls_asking(q::V, data::V, on::Bool) = begin

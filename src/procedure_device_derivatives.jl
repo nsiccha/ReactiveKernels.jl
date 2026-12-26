@@ -113,8 +113,7 @@ function _slot_form(op::_KernelSourceOp, n, known)
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
     _calls_derivative(f) || return nothing
-    record = _source_record(op.f)
-    asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(_source_params(record, n)) ∪ keys(_source_captures(record)))
+    asks = _question_in(op, n)
     asks === nothing ? f : ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`"))
 end
 # With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its

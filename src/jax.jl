@@ -3150,10 +3150,84 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
     end
 end
 
+# Where a broadcast reads its vectors when their numbers of entries `counts` are known at
+# run time only: a single entry at every position, and any other vector's last entry past
+# its end, as padding does.
+const _JAX_COMMON_POSITIONS = """
+def _rk_common_positions(widths, counts):
+    steps = jnp.arange(max(widths) if min(widths) else 0)
+    return tuple(jnp.minimum(steps, jnp.maximum(n - 1, 0)) for n in counts)
+"""
+# The vectors `collections` with one common number of entries, where masks have selected
+# some of them (`f.(rows[keep], w[other])`). Julia's broadcast (`repeating`) raises where
+# the numbers differ and none is one; `map` stops at the shortest vector. Where one of them
+# cannot be read so, `map` over vectors of which one mask selected some leaves the lengths
+# to JAX, and the result is `nothing` otherwise.
+function _jax_common_rows(ctx::_JaxContext, collections; repeating::Bool)
+    extents = _unique(_jax_entry_axis_extent(c) for c in collections)
+    length(extents) > 1 || return collections
+    all(_jax_reads_rows, collections) ||
+        return repeating || count(!isempty, extents) > 1 ? nothing : collections
+    collections = [_jax_bind!(ctx, :operand, c) for c in collections]
+    widths = [_py_atom(_jax_mapped_array(c)) * ".shape[0]" for c in collections]
+    counts = [isempty(n) ? w : n for (n, w) in _zip(map(_jax_entry_axis_extent, collections), widths)]
+    if !repeating
+        # Past the common end each vector repeats its last common entry: Julia does not
+        # reach the entries that a longer one has there, for which the function may have no
+        # value or no derivative.
+        extent = _jax_bind!(ctx, :count, _PyVal(foldl((n, m) -> "jnp.minimum($n, $m)", unique(counts)), Int)).code
+        at = _jax_bind!(ctx, :positions, _PyVal("jnp.minimum(jnp.arange(min(" * join(widths, ", ") *
+                                                ")), jnp.maximum($extent - 1, 0))", Vector{Int})).code
+        return [_jax_rows_at(ctx, c, at, extent) for c in collections]
+    end
+    extent = _jax_broadcast_extent(ctx, unique(counts))
+    message = repr(_JAX_BROADCAST_MISMATCH)
+    _jax_check_once!(ctx, extent, message) do
+        valid = join(("(($n == $extent) | ($n == 1))" for n in unique(counts)), " & ")
+        _jax_masked_check(ctx, _PyVal(valid, Bool), message)
+    end
+    extent = _jax_bind!(ctx, :count, _PyVal(extent, Int)).code
+    at = _jax_fresh(ctx, :positions)
+    _jax_emit!(ctx, at * " = " * _jax_helper!(ctx, "_rk_common_positions", _JAX_COMMON_POSITIONS) *
+        "((" * join(widths, ", ") * ",), (" * join(counts, ", ") * ",))")
+    [_jax_rows_at(ctx, c, at * "[" * string(k - 1) * "]", extent) for (k, c) in enumerate(collections)]
+end
+# Whether `_jax_rows_at` reads the vector `c`: numbers, rows of numbers, or records. The
+# extent of records that hold vectors has these vectors' lengths, not the number of rows.
+_jax_reads_rows(c::_PyVal) = _jax_rank(c.T) == 1 && !_jax_adjoint_vector(c.T) &&
+    (c.origin isa Union{_JaxRecordLayout,_JaxDenseRows} ||
+     eltype(c.T) <: Number && c.origin isa Union{Nothing,_JaxOrigin,_JaxScanRange} ||
+     c.origin === nothing && (_jax_record_rows(c.T) && !_jax_holds_vectors(eltype(c.T)) ||
+      _jax_ragged(c.T) && eltype(eltype(c.T)) <: Number && !isempty(_jax_row_lengths(c))))
+# The entries of `c` at the positions `at`, of which `extent` count.
+function _jax_rows_at(ctx::_JaxContext, c::_PyVal, at::AbstractString, extent::AbstractString)
+    c.origin isa _JaxRecordLayout && return _jax_layout_at(ctx, c, at, c.T, extent)
+    read(code) = _py_atom(code) * "[" * at * "]"
+    c.origin isa _JaxDenseRows && return _PyVal(read(c.code), c.T, false, extent, "", c.padded, c.origin)
+    _jax_ragged(c.T) && return _jax_group_value(read(c.code), c.T, extent, read(_jax_row_lengths(c)))
+    eltype(c.T) <: Number || return _PyVal("jax.tree.map(lambda a: a[" * at * "], " * c.code * ")", c.T, false, extent)
+    # A `:chains` cell's row can be a lazy `_RKChainRow`, which reads one position at a time.
+    lazy = ctx.mod.layout === :chains && ctx.host === nothing
+    lazy && _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+    _PyVal(read(lazy ? "_rk_vcat_tail(" * c.code * ")" : c.origin === nothing ? c.code : "jnp.asarray(" * c.code * ")"),
+           Vector{eltype(c.T)}, false, extent)
+end
+
 # The vector of `value(elements)`, where `elements` holds the element of each
 # of `collections` at one position, named from `names`. With `repeating`, a
 # collection of length one repeats for the others, as in a broadcast.
 function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; repeating::Bool = false)
+    aligned = _jax_common_rows(ctx, collections; repeating)
+    aligned === nothing &&
+        _jax_error(repeating ? "a broadcast" : "`map`", " over collections padded to different lengths", _jax_where(ctx))
+    # Past their common end such vectors repeat an entry that Julia reads, but with no
+    # entry selected there is none, and the function runs for no other.
+    selected = ""
+    if aligned !== collections
+        collections, repeating = aligned, false
+        selected = "(" * _jax_entry_axis_extent(first(collections)) * " > 0)"
+    end
+    mapped(call) = isempty(selected) ? call : _jax_if_nonempty(ctx, selected, "lambda: " * call)
     elements = _PyVal[]
     params_code = String[]
     args_code = String[]
@@ -3163,7 +3237,7 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
     outer = ctx.scope
     inner = _JaxScope(outer)
     inner.indent = outer.indent + 1
-    group_index = findfirst(_jax_group_rows, collections)
+    group_index = isempty(selected) ? findfirst(_jax_group_rows, collections) : nothing
     active = group_index === nothing ? nothing : _jax_identifier(inner.used, :active)
     if active !== nothing
         group = collections[group_index]
@@ -3182,7 +3256,8 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
     ctx.scope = inner
     result = try
         body() = value(elements)
-        active === nothing ? body() : _jax_with_guard(body, inner, active)
+        active !== nothing ? _jax_with_guard(body, inner, active) :
+        isempty(selected) ? body() : _jax_with_guard(body, outer, selected)
     finally
         ctx.scope = outer
         empty!(ctx.locals); merge!(ctx.locals, saved)
@@ -3194,10 +3269,7 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
     axis = ""
     for c in collections
         a = _jax_entry_axis_extent(c)
-        isempty(a) && continue
-        isempty(axis) || axis == a ||
-            _jax_error("`map` over collections padded to different lengths", _jax_where(ctx))
-        axis = a
+        isempty(a) || (axis = a)
     end
     # An element with lengths of its own (a padded row of a ragged entry, a
     # record with such a field) returns them beside its value: the mapped
@@ -3215,8 +3287,8 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
         active === nothing || (fn = _jax_slots_active_cell(ctx, _py_atom(fn), params_code))
         values = _jax_fresh(ctx, row ? :rows : matrix ? :matrices : :records)
         lengths = _jax_fresh(ctx, row ? :row_lengths : matrix ? :matrix_sizes : :record_lengths)
-        _jax_emit!(ctx, values * ", " * lengths * " = " * _jax_mapper(ctx) * "(" * fn * options * ")(" *
-                        join(args_code, ", ") * ")")
+        _jax_emit!(ctx, values * ", " * lengths * " = " *
+                        mapped(_jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")"))
         if row || matrix
             layout = matrix ? _jax_matrix_cells(result) : nothing
             return isempty(axis) ? _PyVal(values, T, false, lengths, "", 0, layout) :
@@ -3228,7 +3300,7 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
     end
     fn = _jax_element_callable!(ctx, inner, hint, params_code, result.code)
     active === nothing || (fn = _jax_slots_active_cell(ctx, _py_atom(fn), params_code))
-    v = _PyVal(_jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")", T, false, axis)
+    v = _PyVal(mapped(_jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")"), T, false, axis)
     # Numerical arrays of one stored shape (every mapped element has the
     # shape of the others under `vmap`) stack into rows without padding: a
     # row read is the dense array it is, as an earlier plate's full rows are.
@@ -11649,13 +11721,9 @@ function _jax_broadcast_rows(ctx::_JaxContext, f, args::Vector{_PyVal})
         end
     end
     vectors = args[mapped]
-    # A padded vector's length is known at run time only, so vectors beside it
-    # have to be padded by the same length.
+    # Vectors padded by one length have it in common.
     extents = _unique(_jax_entry_axis_extent(a) for a in vectors)
-    length(extents) == 1 ||
-        _jax_error("broadcasting `", nameof_or(f), "` over vectors padded to different lengths",
-                   _jax_where(ctx))
-    repeating = length(vectors) > 1 && isempty(only(extents))
+    repeating = length(vectors) > 1 && (length(extents) > 1 || isempty(only(extents)))
     names = [_jax_record_rows(a.T) ? :row : :element for a in vectors]
     _jax_map_elements(ctx, names, vectors, :row_value; repeating) do elements
         shared[mapped] = elements
@@ -15157,9 +15225,48 @@ function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer,
     function width(n)
         m = match(r"^([A-Za-z_]\w*)\.shape\[0\]$", n)
         k = m === nothing ? nothing : findfirst(==(m[1]), params)
-        k === nothing || axes[k] != "0" ? outer(n; shared = true) : _py_atom(args[k]) * ".shape[1]"
+        k === nothing || axes[k] != "0" ? _jax_cell_width(ctx, n, outer, cell_scope, params, args, axes) :
+            _py_atom(args[k]) * ".shape[1]"
     end
     _jax_joined_total(total, joined, map(width, joined.widths), _py_atom(lengths) * ".shape[0]")
+end
+# The length `n` of an unpadded vector that a plate's cell computes, written in the cell's
+# names, as the plate's code: every cell's vector has it. An expression of what the cells
+# share is read as it is. One of a cell's own arguments too (`(v * t).shape[0]`) is read
+# for one cell, from the shapes of its arguments alone.
+const _JAX_CELL_WIDTH = """
+def _rk_cell_width(width, axes, *args):
+    one = lambda a: jax.ShapeDtypeStruct(jnp.shape(a)[1:], jnp.result_type(a))
+    found = []
+    def read(*cell):
+        cell = iter(cell)
+        found.append(width(*(a if axis is None else next(cell) for a, axis in zip(args, axes))))
+    jax.eval_shape(read, *(jax.tree.map(one, a) for a, axis in zip(args, axes) if axis is not None))
+    return found[0]
+"""
+function _jax_cell_width(ctx, n, outer, cell_scope, params, args, axes)
+    # The names in `code`, without those of attributes and of keyword arguments.
+    names(code) = _unique(m.match for m in eachmatch(r"(?<![.\w])[A-Za-z_]\w*(?!\w|=[^=])", code))
+    # A name that the cell assigns once stands for its value. The module defines its helpers.
+    known(name) = name in params || name in ("jnp", "max", "min") || startswith(name, "_rk_")
+    for _ in 1:length(cell_scope.lines)
+        unknown = findfirst(!known, names(n))
+        unknown === nothing && break
+        name = names(n)[unknown]
+        assigned = [m[1] for line in cell_scope.lines
+                    for m in (match(Regex("^ *" * name * raw" = (.*)$"), line),) if m !== nothing]
+        length(assigned) == 1 && !occursin('\n', only(assigned)) || return nothing
+        n = replace(n, Regex("(?<![.\\w])" * name * raw"(?!\w)") => "(" * only(assigned) * ")")
+    end
+    read = [k for (k, name) in pairs(params) if name in names(n)]
+    all(k -> axes[k] in ("0", "None"), read) && all(known, names(n)) || return nothing
+    isempty(read) && return n
+    if all(k -> axes[k] == "None", read)
+        width = outer(n; shared = true)
+        width === nothing || return width
+    end
+    _jax_helper!(ctx, "_rk_cell_width", _JAX_CELL_WIDTH) * "(lambda " * join(params[read], ", ") * ": " * n *
+        ", (" * join(axes[read], ", ") * ",), " * join(args[read], ", ") * ")"
 end
 # The stored array whose leading axes are a mapped plate argument's: the
 # argument itself, or, for a vector of tuples (a Python tuple of stacked
