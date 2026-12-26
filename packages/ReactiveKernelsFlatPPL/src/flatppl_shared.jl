@@ -6,6 +6,9 @@
 # Definitions up to this length keep their plain form, as do shorter parts.
 const PLAIN_LENGTH = 4000
 const PART_LENGTH = 60
+# These helpers scan all entries, and the engine runs each call that is written.
+# If a definition repeats such a call, its parts are written once at any length.
+const SCANS_ENTRIES = r"_(?:ordered|later)\("
 
 identifiers(text) = Set(m.match for m in eachmatch(r"(?<![\w.])[A-Za-z_]\w*", text))
 
@@ -41,7 +44,8 @@ end
 
 function share_parts(definition)
     m = match(r"^(\w+)\(([^()]*)\) = (.*)$"s, definition)
-    (m === nothing || length(m[3]) <= PLAIN_LENGTH || !isascii(m[3])) && return [definition]
+    (m === nothing || !isascii(m[3])) && return [definition]
+    length(m[3]) > PLAIN_LENGTH || count(SCANS_ENTRIES, m[3]) > 1 || return [definition]
     name, formals = m[1], split(m[2], ", ")
     nodes, root = text_nodes(m[3])
     uses = zeros(Int, length(nodes))
@@ -52,7 +56,7 @@ function share_parts(definition)
     for (k, node) in enumerate(nodes)
         code = write_node(node)
         l = maximum(x -> x isa Int ? level[x] : 0, node; init=0)
-        if uses[k] > 1 && length(code) > PART_LENGTH
+        if uses[k] > 1 && (length(code) > PART_LENGTH || occursin(SCANS_ENTRIES, code))
             l += 1
             push!(parts, (l, "shared$(length(parts) + 1)", code))
             code = parts[end][2]

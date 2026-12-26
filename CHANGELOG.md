@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.365
+## 0.2.372
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
@@ -104,8 +104,21 @@ are recorded in the git history only.
 - **Fixed, wrong results** of `jax_source`: with `f = t -> g!(v) * t`, where the
   `@traceable` function `g!` writes into `v`, the store did not reach the `v` around `f`. It
   does now. Where `f` is given to another function, or called in a broadcast or `map` in the
-  JAX functions, this is a `JAXEmissionError`. So is `let v = v; push!(v, 1.0); end` in
-  `prepare_data`, where the outer `v` stayed shorter.
+  JAX functions, this is a `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: after
+  `let v = v; push!(v, 1.0); end` the outer `v` stayed shorter, and after `sort!(v)` in such a
+  `let` unsorted. That is right now where `v` was built with `push!`. Of another vector `v`,
+  growing it so is a `JAXEmissionError`. Where a name that grew once gets the array of another
+  name, `push!(u, 1.0); u = w; u[2] = 7.0`, the store did not reach `w`. This is a
+  `JAXEmissionError` too, where `w` is read afterwards.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with a dotted call over a vector
+  of arrays (0.2.368): `f.(rows)` left `rows` as it was where `f` writes into its argument, and
+  after `y = identity.(rows)` or `y = view.(rows, Ref(1:2))` a store into `y[1]` did not reach
+  `rows[1]`. Where the arrays are not new ones, the first is a `JAXEmissionError` now. So is the
+  second where the other name is read afterwards.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a loop such as
+  `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, and
+  `for q in vec(A)` over those from before a store into `A`.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.
@@ -127,6 +140,124 @@ are recorded in the git history only.
   that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.371
+
+- With `--compiled-modules=no`, a helper can now write into its copy of a view
+  or of an array in a named tuple. In 0.2.366 the code that made the copy could
+  call a method too new for it. Julia raised a `MethodError` and `js_source`
+  could fail to translate the helper.
+
+## 0.2.370
+
+- **Fixed, wrong results:** in modules from `jax_source`, a `prepare_data` loop
+  over a matrix or higher-dimensional array now sees writes to entries it
+  has yet to visit. NumPy could copy the entries before the loop began.
+  Generate the module again to get the fix.
+
+## 0.2.369
+
+- **Fixed:** `wgsl_source` can emit a shader for a kernel with 31 or more
+  inputs. On Julia 1.10 the device code for the call could still look up a
+  method at run time or allocate an array of types, even for a kernel that
+  only added its inputs.
+
+## 0.2.368
+
+- **Fixed, wrong results** of `prepare_data` of a `jax_source` module, without a message:
+  - An entry read from a vector of arrays written as `rows = [a, b]` changed when the entry
+    was replaced later: `e = rows[1]; rows[1] = c` left `e` equal to `c`. So did the row of
+    a loop over `rows`, and an entry kept from one pass of a loop to the next. `e` is now
+    the array that was read, as in Julia.
+  - `collect(rows)` of a vector of arrays or records that comes from a comprehension was the
+    same vector: replacing an entry of one replaced it in the other.
+  - `view(rows, 1:2)` of a vector of arrays that comes from a comprehension or `push!` was a
+    copy: replacing an entry of the view or of the vector did not reach the other. The same
+    held for a view taken by a helper that stores through it.
+  - `2 .* rows` and `rows .+ rows` of a vector of arrays that is an input or comes from a
+    comprehension repeated or joined the vector. They now take its arrays one by one.
+- **Fixed:** `prepare_data` computes these, which raised a Python error or were refused:
+  `[a, b]` of arrays that differ in length, `sum.(rows)`, `length.(rows)` and other
+  functions of each array of a vector, `-rows`, `2rows` and `rows / 2`, and `push!` onto a
+  literal of tuples or named tuples. Export a module again to get the fixes.
+
+## 0.2.367
+
+- **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line
+  of a block in the cell throws, as the kernel does without `simplify`. In the cell
+  `begin t = sqrt(yi * a); yi * b end` nothing reads `t`, and in
+  `begin t = sqrt(yi * a); b * (yi > 0 ? t : 0.0) end` only some cells read it. The kernel
+  computes the line for every cell and throws a `DomainError` for a negative `yi`. The sum
+  computed it only where it was read, or not at all, and returned a number. The same holds
+  for a line that all cells share, such as `t = sqrt(a)`, for a line that is read only behind
+  a condition on shared values (`(s == 0 && t > 1) ? 1.0 : b`), and for a line that only
+  gives a statement of the cell another name (`let t = x`), as an inlined recipe binds its
+  arguments. A line that cannot throw costs nothing: Julia removes it. A statement of the
+  cell itself that nothing reads is a recipe that nobody computes, with and without
+  `simplify`; that is unchanged.
+- **Fixed, wrong results:** a sum over a plate whose cells share a factor reads the new value
+  of a name that an arm of the cell sets again. In
+  the cell `begin t = yi; u = if yi > 0; t = 2.0 * yi; t * a else 0.0 end; b * (t + u) end`
+  the sum went on with the first `t` behind the `if`: 1.5 where 1.875 is right, for
+  `y = [0.5, 1.0]`, `a = 1.5`, `b = 0.25`. Such a cell keeps its own loop now.
+
+## 0.2.366
+
+- **Fixed, wrong results:** a native kernel leaves its inputs as they are where a
+  function that it calls writes into an argument. `@kernel` refuses a write that a
+  statement spells out (0.2.305). It does not see one in a `@traceable` helper, also
+  through the helpers and kernels this calls, one into a later argument of a function
+  whose name ends in `!`, one in the default of a kernel's argument, or one in a `Recipe`
+  built by hand. Such a call changed the
+  caller's array or bound data, and other statements read the old or the new values
+  depending on their order. It now gets a copy. This covers `prepare`,
+  `prepare_nonallocating`, `prepare_batched`, reactive state, derivative rules, an
+  endpoint called on an object's value, procedures that are interpreted, prepared or run
+  on a device, and the modules of `js_source`. `cpp_source` copies an array that another
+  statement computes, and any array in a plate. Elsewhere it still refuses a write into an
+  input. See [Inputs stay as they are](docs/src/inputs.md).
+- **Fixed, wrong results:** in a plate or scan, such a call on an array that all cells
+  share, or on a copy written by hand, `bump(copy(xs), v)`, went on from what the cell
+  before had left. Each cell now starts from the original values, including in
+  a `plate` inside a branch, loop or local function.
+- **Fixed, wrong results:** a gradient of a `prepare_nonallocating` kernel changed from
+  call to call where a `@traceable` helper writes into an array computed from bound data
+  alone: every call wrote into the same array. Each call now starts from the array as it was.
+- **Fixed, wrong results:** a derivative rule whose graph calls a function that writes
+  into its argument gave another value on each call, and a wrong gradient. In a procedure,
+  interpreted or prepared, a function that writes into its argument passed the changed value
+  on to later steps, or to the next slice of a mapped call.
+- **Fixed, wrong results:** a `prepare_nonallocating` kernel with `broadcast(f, i, Ref(x))`
+  over a number, `f.(i, Ref(x))` in a loop, or `map(f, i)` in a helper kept the array that
+  `f` returns as its own storage. Where that array was an input, the next call overwrote it.
+- **Breaking:** a helper no longer returns results through an input of the kernel that is
+  given as scratch space. Use `prepare_into` to fill an array of your own.
+- A kernel without such a call lowers to the same program as before. The copy costs one
+  allocation per call in `prepare`; `prepare_nonallocating` keeps its storage, except for
+  an array of arrays or one whose length the call changes.
+
+## 0.2.365
+
+- `jax_source` translates a dotted call and a `map` over vectors that computed masks select, also
+  beside rows of records: `f.(rows[keep], w[keep])`, `map(f, rows[keep], w[other])`. The module
+  compares the numbers of selected entries when it runs. As in Julia, a dotted call repeats a
+  single entry and raises an error where other numbers differ, and `map` stops at the shortest
+  vector. Both were refused before, and so was `map` over two ragged rows of one cell.
+- **Fixed:** a `jax_source` module flattens joined cells, `reduce(vcat, cells)`, where a cell
+  computes the vector beside its row, as in `vcat(v .* t, y)`. The module took the length of the
+  whole column `v` for the cell's, and stopped unless `t` was as long. `vcat(2 .* t, y)`, a named
+  vector (`u = v .* t; vcat(u, y)`), a part (`vcat(t[1:1], y)`), a shared record's field
+  (`vcat(o.p, y)`) and `vcat(zeros(2), y)` were refused and now work too.
+- **Fixed:** a method for many items (`prepare_device`) and one without allocations
+  (`prepare_nonallocating(procedure)`) gave a wrong number, without an error, where a child kernel
+  asks for the type of an array, as in `x isa Vector`, and is called in a branch, a loop or a
+  function. So did a kernel that asks by a name it captures, as in
+  `let T = Vector{Float64}; @kernel k(x) = ... x isa T ...; end`. The kernel got an array of the
+  method, which is no `Vector`. It now runs with Julia's own arrays, as others that ask already
+  did, and a graphics card refuses it.
+- **Fixed:** loading a package that compares a type of its own with `Symbol`, as NLopt does, no
+  longer makes Julia compile the comparison of statements in `merge` again (since 0.2.347).
+
 ## 0.2.364
 
 - **Fixed, wrong results:** in `jax_source`, `r = c ? rows[mask] : rows[other]` has its

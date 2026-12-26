@@ -5,6 +5,20 @@ as Julia computes them (0.1.625 and later). This page continues
 [C++ translations](cpp-translations.md) and [JAX translations](jax-translations.md).
 More for JAX: [Base operations in JAX helpers](jax-base-operations.md).
 
+## Identity in a kernel
+
+`a === b` asks whether two arrays are the same object. Assigning `b = a`
+gives true. After `b = copy(a)`, `a !== b` holds even for empty arrays.
+When the plan shares two identical child calls, both names refer to one result.
+
+JavaScript compares array references. From ReactiveKernelsJS 0.1.6,
+`js_run` preserves shared inputs and `Float64` identity distinguishes NaN
+signs and payloads where the engine preserves them. `isequal` groups NaNs.
+
+ReactiveKernelsCpp 0.1.6 translates provable cases such as aliases and
+copies. Separate inputs can share storage without sharing identity, so C++
+refuses that comparison. JAX refuses data-dependent identity.
+
 ## Checked singleton extraction
 
 From 0.1.643, `only(x)` of a numerical array translates in JAX and both C++
@@ -57,31 +71,23 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 
 `cpp_source` translates these in both runtimes:
 
-- `maximum(f, x)`, `minimum(f, x)`, `maximum(x)` and `minimum(x)` of a
-  numerical vector, matrix or unit range combine `f` of each entry in order
-  with `max` or `min`, which propagate a NaN and order `-0.0` below `0.0`. An
-  empty collection raises an error with status 10 (`MethodError` on Julia
-  1.10, `ArgumentError` on 1.13), except that `maximum` of `abs` or `abs2`
-  is zero there.
-  With a real `init` (0.1.654 and later), `maximum(x; init)`,
-  `maximum(f, x; init)` and the `minimum` forms fold `max` or `min` from
-  `init` over the entries, so an empty collection gives `init`. The result has
-  the promoted type of `init` and `f`'s entries: `maximum(v; init = 0)` of a
-  `Float64` vector is a `Float64`, also over no entries, where Julia returns
-  `init` itself, the `Int64` `0`, and a typed C++ result holds `0.0`. `all(f, x)` and
-  `any(f, x)` call `f` entry by entry until one decides the value, as Julia's
-  short circuit does. `sum(f, x)` and `prod(f, x)` reduce `f.(x)`; over no
-  entries they raise the same error unless `f` is `identity`, `abs` or `abs2`. `f` is a
-  named function or `!` of one; an anonymous function is not translated yet.
-  From 0.2.118 these four also reduce a vector of text with a function, as in
-  `any(isequal("a"), v)` or `all(!isempty, v)`. `isempty` of text tests for
-  no bytes, as Julia's does; its `length`, `lastindex` and `eachindex` count
-  or step through characters, which is refused (`CppEmissionError`).
-- `x in v` and `x ∉ v` of a vector of numbers or text (0.2.118 and later)
-  compare each entry with `==`, entry first, as Julia's `in` does: a NaN is in
-  no vector, `0.0` is in `[-0.0]`, and `3` is in `[3.0]`. A `Set` keeps its
-  own translation ([tables](cpp-tables.md)); a range or a tuple is not
-  searched this way.
+- `maximum` and `minimum` on numerical vectors, matrices and unit ranges
+  fold `max` or `min` in order, optionally mapping a function first. They
+  propagate NaNs and order `-0.0` below `0.0`. Empty inputs raise an error
+  (portable status 10, Julia 1.10 `MethodError`, 1.13 `ArgumentError`), except
+  that `maximum` of `abs` or `abs2` gives zero. A real `init` (0.1.654+)
+  starts the fold and determines the
+  result type together with the mapped element type. For example,
+  `maximum(Float64[]; init = 0)` gives `0.0` in C++ and integer `0` in Julia.
+- `all(f, x)` and `any(f, x)` short-circuit. `sum(f, x)` and `prod(f, x)` reduce
+  `f.(x)` and raise the same empty-input error unless `f` is `identity`, `abs`
+  or `abs2`. All four take a named function or its negation. From 0.2.118
+  they also accept text vectors, as in `any(isequal("a"), v)` or
+  `all(!isempty, v)`. For text, `isempty` tests for zero bytes. Character
+  operations (`length`, `lastindex`, `eachindex`) raise `CppEmissionError`.
+- `x in v` and `x ∉ v` on numerical or text vectors (0.2.118+) test
+  `entry == x`. NaN never matches, `0.0 in [-0.0]` and `3 in [3.0]` hold.
+  This excludes ranges and tuples. See [tables](cpp-tables.md) for sets.
 - `clamp(x, lo, hi)` of numbers, and `clamp.(x, lo, hi)`, have the promoted
   type of the three and keep a NaN `x` (0.2.81 and later). `first(x)` and
   `last(x)` give the end entries of a vector, matrix or unit range; an empty

@@ -888,6 +888,7 @@ _ad_na_empty_array(::Type{A}) where {A<:Array} = A(undef, ntuple(_ -> 0, ndims(A
 # new one is found. `buffers` holds the steps whose buffers each local may be
 # (`_ad_na_buffers`), and `stored` every step whose buffer some statement writes,
 # with active values or not: its seeded value holds what those statements wrote.
+# `effects` holds what the called functions were found to write (`_call_effect`).
 struct _ADNASlots
     elided::Set{Int}
     inactive::Dict{Int,BitSet}
@@ -895,13 +896,14 @@ struct _ADNASlots
     writes::Set{Int}
     buffers::Dict{Symbol,Set{Int}}
     stored::Set{Int}
+    effects::Any
 end
-_ADNASlots(written::Set{Int}, buffers::Dict{Symbol,Set{Int}}, stored::Set{Int}) =
-    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), written, Set{Int}(), buffers, stored)
+_ADNASlots(written::Set{Int}, buffers::Dict{Symbol,Set{Int}}, stored::Set{Int}, effects) =
+    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), written, Set{Int}(), buffers, stored, effects)
 # A trial walk's own cache decisions, recording the same writes.
 _ad_na_trial_slots(slots::_ADNASlots) =
     _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), slots.written, slots.writes, slots.buffers,
-               slots.stored)
+               slots.stored, slots.effects)
 
 # The steps whose buffers each local of a program may be, or share memory with,
 # over all its assignments whatever their order: a step's own result, and for
@@ -954,13 +956,13 @@ function _ad_na_reached!(reached::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node
 end
 # Every step whose buffer a statement of the program may write.
 Base.@nospecializeinfer function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}},
-        @nospecialize(node), @nospecialize(ops::Tuple))
+        @nospecialize(node), @nospecialize(ops::Tuple), effects)
     node isa Expr || return stored
-    for target in _ad_na_write_targets(node, ops)
+    for target in _ad_na_write_targets(node, ops, effects)
         _ad_na_reached!(stored, buffers, target, length(ops))
     end
     for arg in node.args
-        _ad_na_stored!(stored, buffers, arg, ops)
+        _ad_na_stored!(stored, buffers, arg, ops, effects)
     end
     stored
 end
@@ -968,22 +970,33 @@ end
 # The steps whose buffers `node` may write, when the active input reaches it.
 Base.@nospecializeinfer function _ad_na_writes!(slots::_ADNASlots, node::Expr,
         @nospecialize(ops::Tuple))
-    for target in _ad_na_write_targets(node, ops)
+    for target in _ad_na_write_targets(node, ops, slots.effects)
         _ad_na_reached!(slots.writes, slots.buffers, target, length(ops))
     end
     slots
 end
 # What `node` itself may write: the arrays passed to a call named with `!`, as
-# `_nonalloc_has_store` and `_sweep_effects` read such a call, and the array an
-# indexed or broadcast assignment writes. `x += y` of a name binds a new value.
-Base.@nospecializeinfer function _ad_na_write_targets(node::Expr, @nospecialize(ops::Tuple))
+# `_nonalloc_has_store` and `_sweep_effects` read such a call, those another
+# function's recorded source writes (`_call_effect`), and the array an indexed or
+# broadcast assignment writes. `x += y` of a name binds a new value.
+Base.@nospecializeinfer function _ad_na_write_targets(node::Expr, @nospecialize(ops::Tuple), effects)
     if node.head === :call
-        _nonalloc_step_index(node, length(ops)) === nothing || return Any[]
-        f = first(node.args)
-        name = f isa Symbol ? f : f isa GlobalRef ? f.name :
-            (slot = _callable_slot(f); slot !== nothing && 1 <= slot <= length(ops) &&
-             ops[slot] isa Function ? _nameof(ops[slot]) : nothing)
-        return name isa Symbol && endswith(String(name), "!") ? node.args[2:end] : Any[]
+        step = _nonalloc_step_index(node, length(ops))
+        head, given = step === nothing ? (first(node.args), node.args[2:end]) : (node.args[3], node.args[4:end])
+        slot = _callable_slot(head)
+        f = slot !== nothing ? (1 <= slot <= length(ops) ? ops[slot] : nothing) :
+            head isa Function ? head : _named_callee(@__MODULE__, head)
+        name = head isa Symbol ? head : head isa GlobalRef ? head.name : f isa Function ? _nameof(f) : nothing
+        step === nothing && name isa Symbol && endswith(String(name), "!") && return given
+        f isa Function && !(f isa _KernelSource) && _function_may_store(f, effects) || return Any[]
+        _any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), given) && return given
+        effect = _call_effect(f, Any[Any for _ in given], 0, (), effects)
+        # A function among the arguments that writes may be called on the others.
+        passed = _any_of(given) do a
+            k = _callable_slot(a)
+            k !== nothing && 1 <= k <= length(ops) && _callable_may_store(ops[k], effects)
+        end
+        return given[unique!(Int[first(place) for place in (passed ? _joined(effect.written, effect.maybe) : effect.written)])]
     elseif node.head in (:(=), :.=, :+=, :-=, :*=, :/=) && length(node.args) == 2
         lhs = node.args[1]
         Meta.isexpr(lhs, :ref) && return Any[lhs.args[1]]
@@ -1045,6 +1058,7 @@ Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{S
             step_tainted = step_tainted || arg_tainted
             step_free = step_free && arg_free
         end
+        step_tainted && _ad_na_writes!(slots, node, ops)
         if caches[step] isa Base.RefValue && caches[step][] === nothing &&
                 !(step_tainted && _ad_na_cache_array_type(caches[step]) !== nothing)
             # An unseeded step without a concrete active array destination
@@ -1332,7 +1346,7 @@ Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefV
         "cache slot to be seeded by the exemplar primal call, but step " *
         "$step ($(_opname(op))) still holds `nothing`; every step must " *
         "execute once during preparation"))
-    _ad_na_owned_seed(seeded)
+    op === _owned_copy ? _owned_part(seeded) : _ad_na_owned_seed(seeded)
 end
 
 # The fallbacks that return their argument are not specialized: called for a
@@ -1878,12 +1892,13 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     active_ports = Set{Symbol}(have_syms[i] for i in _ad_selector_indices(active_selector))
     written = Set{Int}()
     buffers = _ad_na_buffers(ast.args[2], length(ops))
-    stored = _ad_na_stored!(Set{Int}(), buffers, ast.args[2], ops)
+    effects = _StoreMemo()
+    stored = _ad_na_stored!(Set{Int}(), buffers, ast.args[2], ops, effects)
     local cache_plan, fold_values, new_stmts
     while true
         tainted = copy(active_ports)
         have_free = Set{Symbol}()
-        cache_plan = _ADNASlots(written, buffers, stored)
+        cache_plan = _ADNASlots(written, buffers, stored, effects)
         fold_values = Any[]
         new_stmts = Any[]
         for stmt in ast.args[2].args

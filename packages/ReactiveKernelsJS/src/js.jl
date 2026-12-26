@@ -219,6 +219,18 @@ function _js_number(x::Integer)
 end
 _js_string_literal(s) = "\"" * escape_string(String(s)) * "\""
 
+# A Number literal loses a NaN's payload, and an optimizer can merge NaN
+# and -NaN. Load the original bits from module storage at the point of use.
+function _js_nan(mod, x)
+    bits = reinterpret(UInt64, Float64(x))
+    name, _ = get!(mod.helpers, (:nan, bits)) do
+        name = _js_module_name!(mod, "_rk_", "nan")
+        push!(mod.defs, "const $name = new Float64Array(new BigUint64Array([$(bits)n]).buffer);")
+        (name, bits)
+    end
+    _js_rt(name * "[0]", typeof(x); ref = true)
+end
+
 # The runtime code of a value known while translating.
 function _js_runtime(mod::_JsModule, v::_JsVal)
     v.static || return v
@@ -226,6 +238,7 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
     if x isa Bool
         return _js_rt(x ? "true" : "false", Bool; ref = true)
     elseif x isa Union{Float64,Float32,Int64,Int32,UInt8,UInt32}
+        isnan(x) && return _js_nan(mod, x)
         code = _js_number(x)
         return _js_rt(code, typeof(x); prec = startswith(code, "-") ? _JS_UNARY : _JS_ATOM, ref = true)
     elseif x === nothing
@@ -308,6 +321,17 @@ end
 
 # Each helper: (definition, helpers it uses). Emitted only when used.
 const _JS_RUNTIME = Dict{Symbol,Tuple{String,Vector{Symbol}}}(
+    :_rk_egal => (raw"""
+const _rk_floats = new Float64Array(2);
+const _rk_words = new Uint32Array(_rk_floats.buffer);
+function _rk_egal(x, y) {
+  if (!Object.is(x, y)) return false;
+  if (x === x) return true;
+  // Only two NaNs reach here. Compare both words, in either byte order.
+  _rk_floats[0] = x;
+  _rk_floats[1] = y;
+  return _rk_words[0] === _rk_words[2] && _rk_words[1] === _rk_words[3];
+}""", Symbol[]),
     :JuliaError => ("""
 export class JuliaError extends Error {
   constructor(type, message, value) {
@@ -347,6 +371,14 @@ function _rk_at(x, i) {
   if (x[k] === undefined) throw new JuliaError("UndefRefError", "access to undefined reference");
   return x[k];
 }""", [:JuliaError]),
+    :_rk_first_places => ("""
+function _rk_first_places(x) {
+  const found = new Map();
+  return Array.from(x, (v, i) => {
+    if (!found.has(v)) found.set(v, i + 1);
+    return found.get(v);
+  });
+}""", Symbol[]),
     :_rk_set => ("""
 function _rk_set(x, v, i) {
   if (!(Number.isInteger(i) && i >= 1 && i <= x.length))
@@ -1537,6 +1569,9 @@ function _js_expr!(ir::_JsIR, i, ex, T)
             _js_error(mod, "constructing a value of a runtime type")
         fields = Any[_js_operand(ir, a) for a in ex.args[2:end]]
         _js_record_type(S.value) && return _js_new_record(ir, S.value, fields)
+        # `NamedTuple{names}(tuple)`, inlined.
+        S.value <: NamedTuple &&
+            return _js_call!(ir, S.value, Any[_JsTuple(fields, Tuple{fieldtypes(S.value)...})], S.value)
         S.value <: Function ||
             _js_error(mod, "constructing a `", S.value, "` has no JavaScript translation")
         all(a -> a isa _JsVal && a.static, fields) && return _js_static(ccall(:jl_new_structv, Any,
@@ -2156,7 +2191,7 @@ function _js_check_bigint_and_params!(ir::_JsIR, f, args::Vector{Any})
         length(args) >= 2 && _js_isbigint(args[2]) && refuse(f)
         foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args)
         return nothing
-    elseif f in (Base.vect, vcat, _native_vcat, copy, push!, ==, !=, ===, <, <=, >, >=,
+    elseif f in (Base.vect, vcat, _native_vcat, copy, push!, ==, !=, ===, !==, <, <=, >, >=,
                  iszero, ifelse, Core.ifelse, string, LazyString, Float64, float, something) ||
            (f isa Type && f <: Exception) ||
            (f === convert && length(args) == 2 && args[1] isa _JsVal && args[1].static && args[1].value === Float64) ||
@@ -2673,6 +2708,11 @@ function _js_function_call(ir::_JsIR, ::typeof(_kernel_destructure_element), arg
     _js_function_call(ir, Core.getfield, Any[args[1], args[2]], T)
 end
 
+function _js_function_call(ir::_JsIR, ::typeof(!==), args, T)
+    same = _js_function_call(ir, ===, args, T)
+    same === nothing ? nothing : _js_not(ir.fn.mod, same)
+end
+
 function _js_function_call(ir::_JsIR, f::Function, args, T)
     mod = ir.fn.mod
     nums = all(a -> _js_isnumber(a) && !(_js_type(a) === Bool), args)
@@ -2950,6 +2990,11 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === size && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
         d = args[2]
         d isa _JsVal && d.static && d.value == 1 && return _js_call!(ir, length, Any[args[1]], Int64)
+    elseif f === _first_places && length(args) == 1 && _js_isanyvector(args[1])
+        return _js_fcall(ir, _js_use!(mod, :_rk_first_places), args, T; pure = false)
+    elseif f === isassigned && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
+        x = _js_simple!(ir, args[1], "x")
+        return _js_rt("(" * x.code * "[" * _js_code(mod, args[2], _JS_ADD) * " - 1] !== undefined)", Bool; prec = _JS_ATOM)
     elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
         r = _js_entry!(ir, args[1], args[2], T)
         return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = r.pure, prec = r.prec, bigint = true) : r
@@ -3308,7 +3353,7 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
                 return _js_rt(_js_code(mod, a, _JS_ADD) * " > " * string(only(a.T.parameters)), Bool; prec = _JS_EQ)
             return _js_rt(_js_code(mod, a, _JS_EQ) * " === null", Bool; prec = _JS_EQ)
         end
-        all(_js_isfloat, args) && return _js_fcall(ir, "Object.is", args, Bool)
+        all(_js_isfloat, args) && return _js_fcall(ir, _js_use!(mod, :_rk_egal), args, Bool)
         all(a -> _js_isint(a) || _js_isbool(a), args) &&
             return _js_infix(ir, (_js_isbigint(a) || _js_isbigint(b)) ? "==" : "===", _JS_EQ, a, b, Bool)
         all(a -> _js_type(a) <: Array && (_js_isvector(a) || _js_ismatrix(a)), args) &&
@@ -4320,6 +4365,8 @@ Emission.emission(::JSTarget, ::typeof(js_source), p::Plan; types = nothing, nam
 
 function _js_source(p::Plan, types, name, shape)
     argtypes = _js_have_types(p, types)
+    # A called function that writes its argument gets a copy, as in Julia.
+    p = _owned_inputs(p; have_types = argtypes)
     p = _hoist_plan_plates(p, argtypes)
     mod = _JsModule()
     _js_identifier(name) == string(name) ||

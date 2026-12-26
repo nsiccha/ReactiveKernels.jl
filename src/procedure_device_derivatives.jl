@@ -88,20 +88,21 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 
 # What stands in a slot for a value that the code of a kernel names, or `nothing` for one
 # that calls no derivative kernel.
-_slot_form(x) = nothing
-_slot_form(g::ADDerivativeKernel) = _slot_derivative(g)
-_slot_form(x::Union{Tuple,NamedTuple}) = any(y -> _slot_form(y) !== nothing, x) ? map(_slot_constant, x) : nothing
-_slot_form(child::_KernelPreparedChild) = _slot_form(child.kernel)
+_slot_form(x, known) = nothing
+_slot_form(g::ADDerivativeKernel, known) = _slot_derivative(g)
+_slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _form_in(y, nothing, known) !== nothing, x) ? map(y -> _slot_constant(y, known), x) : nothing
+_slot_form(child::_KernelPreparedChild, known) = _form_in(child.kernel, nothing, known)
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
-function _slot_form(k::PreparedKernel)
-    form = _DeviceKernel(k)
-    _calls_derivative(form) ? _in_arena_or_julia(k, () -> ProceduresDevice._with_own_results(form, true)) : nothing
+function _slot_form(k::PreparedKernel, _)
+    known = IdDict{Any,Any}()
+    form = _DeviceKernel(k, known)
+    _calls_derivative(form) ? _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), known) : nothing
 end
 # One with keywords or defaults binds them as in Julia. An array of the slot is none of the
 # type that a keyword declares, so the child's kernel alone checks that type.
-function _slot_form(child::_KernelSignatureCallable)
-    form = _slot_form(child.target)
+function _slot_form(child::_KernelSignatureCallable, known)
+    form = _form_in(child.target, nothing, known)
     form === nothing ? nothing : _KernelSignatureCallable(form, _without_types(child.signature))
 end
 _without_types(signature) = signature
@@ -113,8 +114,7 @@ function _slot_form(op::_KernelSourceOp, n, known)
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
     _calls_derivative(f) || return nothing
-    record = _source_record(op.f)
-    asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(_source_params(record, n)) ∪ keys(_source_captures(record)))
+    asks = _question_in(op, n, known)
     asks === nothing ? f : ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`"))
 end
 # With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its
@@ -123,7 +123,12 @@ _own_last(ex) = Meta.isexpr(ex, :let, 2) || Meta.isexpr(ex, :block) && !isempty(
     Meta.isexpr(ex, (:if, :elseif)) ? Expr(ex.head, ex.args[1], map(_own_last, ex.args[2:end])...) :
     _is_join(ex) ? Expr(:block, Expr(:(=), Symbol("#joined"), ex), Symbol("#joined")) : ex
 # The values that the code of a kernel took from around it are among its constants.
-_slot_constant(x) = (form = _slot_form(x); form === nothing ? x : form)
+_slot_constant(x, known) = (form = _form_in(x, nothing, known); form === nothing ? x : form)
+# The form in a slot of what the code names, or calls with `n` arguments. A child has it from
+# its own children, so each is made once for the kernel that `known` belongs to.
+_form_in(@nospecialize(x), n, known) = _slot_form(x, known)
+_form_in(x::Union{ADDerivativeKernel,PreparedKernel}, n, known) = get!(() -> _slot_form(x, known), known, (x,))
+_form_in(op::_KernelSourceOp, n, known) = n === nothing ? nothing : get!(() -> _slot_form(op, n, known), known, (op, n))
 @inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_KernelSignatureCallable}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
@@ -168,11 +173,11 @@ function _with_derivatives(ex, mod, spelled, known)
     function go(x)
         if Meta.isexpr(x, :call) && x.args[1] isa QuoteNode && x.args[1].value isa _KernelSourceOp
             op, given = x.args[1].value, x.args[2:end]
-            form = _slot_form(op, length(given), known)
+            form = _form_in(op, length(given), known)
             form === nothing || return Expr(:call, place(op, form), map(go, given)...)
         end
         named = _named_or_held(x, mod)
-        form = named === nothing ? nothing : _slot_form(something(named))
+        form = named === nothing ? nothing : _form_in(something(named), nothing, known)
         form === nothing || return place(something(named), form)
         x isa Expr && !(x.head in (:quote, :inert)) ? Expr(x.head, map(go, x.args)...) : x
     end
@@ -188,7 +193,7 @@ function _source_derivatives(source, params, captures, mod, known)
     for name in sort!(collect(_source_symbols!(Set{Symbol}(), source)))
         name in params && continue
         value = haskey(captures, name) ? Some(captures[name]) : _global_value(mod, name)
-        form = value === nothing ? nothing : _slot_form(something(value))
+        form = value === nothing ? nothing : _form_in(something(value), nothing, known)
         form === nothing || (push!(names, name); push!(held, form))
     end
     source, names, Tuple(held)

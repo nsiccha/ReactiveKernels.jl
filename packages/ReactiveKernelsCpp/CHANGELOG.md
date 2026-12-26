@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.6
+
+- `cpp_source` translates `===` and `!==` of arrays when it can trace their
+  identity, including an alias or a copy of an input. It still refuses to
+  compare two separate input arrays whose Julia identity the ABI cannot tell.
+
+## 0.1.5
+
+- `cpp_source` now gives a function that writes into another statement's
+  array its own copy. A plate cell gets a fresh copy on every iteration.
+  Elsewhere a write to a borrowed input is still refused. This needs
+  ReactiveKernels 0.2.366.
+
 ## 0.1.4
 
 - **Added:** `cpp_source` and `cpp_entry` translate `vcat` and `hcat` (`[a; b]`, `[a b]`) with

@@ -588,6 +588,27 @@ function callees(p::Procedure)
 end
 
 """
+    argument_types(procedure, callee) -> Vector{Vector{Any}}
+
+The types of the values a procedure passes to one of its [`callees`](@ref): for
+each number of arguments it is called with, a type for each that covers all
+those calls.
+"""
+function argument_types(p::Procedure, callee::Callee)
+    found = Vector{Any}[]
+    walk(block) = for s in block
+        if s isa Call && s.callee === callee
+            types = Any[type_of(p, n) for n in s.inputs]
+            k = findfirst(known -> length(known) == length(types), found)
+            k === nothing ? push!(found, types) : (found[k] = Any[typejoin(found[k][i], types[i]) for i in eachindex(types)])
+        end
+        foreach(walk, blocks(s))
+    end
+    walk(p.body)
+    found
+end
+
+"""
     sites(step) -> Vector{ErrorSite}
 
 The failures a step can report itself, in a fixed order: a count that is

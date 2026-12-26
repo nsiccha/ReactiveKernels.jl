@@ -1,7 +1,7 @@
 name = "ReactiveKernelsCpp"
 uuid = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.4"
+version = "0.1.6"
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -29,7 +29,7 @@ Eigen_jll = "5.0.1"
 Enzyme = "0.13"
 FourierTools = "0.5.2"
 LogExpFunctions = "0.3.6, 1.0.2"
-ReactiveKernels = "0.2.352"
+ReactiveKernels = "0.2.366"
 SpecialFunctions = "2"
 julia = "1.10"
 

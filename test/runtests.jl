@@ -455,6 +455,7 @@ const _MATRIX_CORE_TESTS = (
     "test_emission.jl",
     "test_procedures.jl",
     "test_procedure_table.jl",
+    "test_procedure_targets.jl",
     "test_procedure_together.jl",
     "test_procedure_batched.jl",
     "test_procedure_kernels.jl",

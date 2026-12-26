@@ -1777,6 +1777,10 @@ function _jax_with_order(ex, w)
     args = Any[fused && _jax_dotted_call(a) ? a : _jax_with_order(a, w) for a in parts]
     fused && ex.head === :. && (args = Any[args[1], Expr(:tuple, args[2:end]...)])
     result = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
+    # The host translates the call `ex` itself (`_host_own_shared!`). Both are kept, as the
+    # `objectid` of one that is gone may be given again.
+    written_as(new) = (new === ex || (w.returned[(:written_as, objectid(new))] = (ex, new)); new)
+    written_as(result)
     # The fields of `(; p = a, q = bump!(a))` are arguments of the tuple.
     haskey(w.unordered, ex) && ex.head !== :parameters ||
         ex.head in (:call, :tuple) && _any_of(a -> Meta.isexpr(a, :parameters) && haskey(w.unordered, a), ex.args) ||
@@ -1846,7 +1850,7 @@ function _jax_with_order(ex, w)
     else
         Expr(ex.head, map(bound, result.args)...)
     end
-    isempty(bindings) ? result : Expr(:block, bindings..., call)
+    isempty(bindings) ? result : Expr(:block, bindings..., written_as(call))
 end
 # The generator `ex`, or a call of `zip`, with `f(xs)` for each `xs` that it goes over. In
 # `(f(a, b) for a in xs for b in ys)` that is `xs`: `ys` is read for each `a`.
@@ -4755,6 +4759,17 @@ function _jax_names_links(w, name::Symbol, ex)
         key = ex.args[2].value
         return link(:field, ex.args[1], Any[key isa Symbol ? ex.args[2] : key],
                     ex.args[2].value isa Int ? Expr(:ref, ex.args[1], ex.args[2].value) : ex)
+    elseif head === :. && Meta.isexpr(ex.args[2], :tuple) && !_any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), ex.args[2].args)
+        # `f.(rows, Ref(a), 2)` is `[f(q, a, 2) for q in rows]`.
+        iterations = Any[]
+        given = map(ex.args[2].args) do a
+            a isa Union{Symbol,Expr} || return a
+            Meta.isexpr(a, :call, 2) && w.callee(a.args[1]) === Ref && return a.args[2]
+            push!(iterations, Expr(:(=), Symbol("element ", length(iterations) + 1), a))
+            last(iterations).args[1]
+        end
+        return isempty(iterations) ? _JaxLink[] : _jax_names_links(w, name,
+            Expr(:comprehension, Expr(:generator, Expr(:call, ex.args[1], given...), iterations...)))
     elseif head === Symbol("'")
         return link(:flip, ex.args[1], Any[])
     elseif head === :tuple
@@ -4951,7 +4966,9 @@ function _jax_returned_links(w, name, f, ex, field = nothing)
                 _jax_keeps_argument(w, f, k, length(positional))
             # The same site is walked again for a loop and for each added store.
             flag = get!(() -> _jax_unused_name(w.symbols, "same_array"), w.returned, (:flag, objectid(ex)))
-            return _JaxLink[_JaxLink(name, positional[k], :returned, Any[flag, objectid(ex), k],
+            site = objectid(ex)
+            return _JaxLink[_JaxLink(name, positional[k], :returned,
+                                     Any[flag, site, k, objectid(first(get(w.returned, (:written_as, site), (ex,))))],
                                      positional[k], positional[k], true)]
         end
     end
