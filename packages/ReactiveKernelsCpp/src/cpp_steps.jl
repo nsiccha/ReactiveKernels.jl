@@ -191,8 +191,7 @@ function _cpp_cat_steps(ctx, op, args, lazy)
     value = _cpp_value(whole, _cpp_cat(whole, op, unfused))
     _cpp_line!(whole, "return $(value.code);")
     fused === nothing || (whole.lines = vcat(fused, whole.lines))
-    T = Vector{eltype(value.T)}
-    _cpp_new_array(ctx, whole.lines, T)
+    _cpp_new_array(ctx, whole.lines, value.T)
 end
 
 # The fused branch's lines, `if (<condition>) { return <vcat>; }`, or `nothing`.
