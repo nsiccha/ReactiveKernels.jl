@@ -47,7 +47,8 @@ end
 total_of!(b::Builder, steps, x, active) = nothing
 function total_of!(b::Builder, steps, x::Symbol, active::Bool)
     made, T = get(b.definitions, x, nothing), eltype(b.types[x])
-    made isa Statement && made.f === zeros && T <: AbstractFloat && b.types[x] <: AbstractVector || return nothing
+    # One running total of `Float16` stands still at 2,048 ones, and `sum` has several.
+    made isa Statement && made.f === zeros && T <: AbstractFloat && T !== Float16 && b.types[x] <: AbstractVector || return nothing
     writers = filter(s -> x in stored_arrays((s,)), steps)
     length(writers) == 1 && only(writers) isa Loop || return nothing
     count_of(b, last(made.args)) === count_of(b, only(writers).passes) || return nothing
