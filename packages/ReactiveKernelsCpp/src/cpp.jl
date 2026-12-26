@@ -528,6 +528,10 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         push!(ctx.ownership.fresh, code)
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.built &&
         push!(ctx.ownership.built, code)
+    if T <: Array && isempty(child.returns)
+        origin = _cpp_array_origin(child, value.code)
+        origin === nothing || (ctx.ownership.views.origins[code] = origin)
+    end
     _CppValue(code, T, owned, isempty(child.returns) ? _cpp_char_literal(value) : nothing)
 end
 
@@ -717,7 +721,7 @@ end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
 function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, built = false, returned = ())
-    (; writes, copies) = _cpp_function_views(ctx, params, returned)
+    (; writes, copies, forwarded) = _cpp_function_views(ctx, params, returned)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
     body = join("  " .* _cpp_with_rule_slots([_cpp_error_check(returned); lines]), "\n")
@@ -726,7 +730,7 @@ function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, buil
     name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
     helpers.functions[length(helpers.definitions)] = name
     _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
-    (; name, T, owned, fresh, built, writes, copies)
+    (; name, T, owned, fresh, built, writes, copies, forwarded)
 end
 # A call reads each argument once: a local holding storage alone stops
 # expiring there (`_cpp_pass_storage!`), and the function the signature chose
@@ -759,6 +763,12 @@ function _cpp_called(ctx, called, parameters)
     called.T === Nothing && return _cpp_effects!(ctx, _CppValue(code, Nothing))
     called.fresh && push!(ctx.ownership.fresh, code)
     called.built && push!(ctx.ownership.built, code)
+    if called.forwarded !== nothing
+        # Forward a known binding only. Repeating the same call text with
+        # an allocating argument evaluates that argument afresh each time.
+        origin = _cpp_array_origin(ctx, parameters[called.forwarded].code)
+        origin === nothing || (ctx.ownership.views.origins[code] = origin)
+    end
     _CppValue(code, called.T, called.owned)
 end
 # Only storage passes, so a scalar's call is one signature however it is read.
@@ -2058,6 +2068,11 @@ function _cpp_loop_signature(ex)
     (ex.head, ex.args[1], line === nothing ? nothing : body.args[line])
 end
 function _cpp_loop!(lower_once, ctx, ex)
+    # A comparison can precede the assignment whose result it reads on
+    # the next iteration. Discard such identities before lowering the body.
+    for code in _cpp_loop_roots(ctx, ex)
+        delete!(ctx.ownership.views.origins, code)
+    end
     loops = ctx.ownership.loops
     block(lowered) = (lowered isa Tuple ? last(lowered) : lowered).lines
     leaves = _cpp_leaves_loop(ex.args[2])
@@ -5303,6 +5318,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
                         "std::invalid_argument(\"RK input vector\")")
             _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(W)) * "> " * n * "{" * n * "_data, " * n * "_size};")
             push!(ctx.ownership.views.pointers, n)
+            ctx.ownership.views.origins[n] = _CppArrayOrigin(n, false)
         elseif W <: Union{AbstractFloat,Integer,Bool}
             push!(args, _cpp_type(W) * " " * n)
         else

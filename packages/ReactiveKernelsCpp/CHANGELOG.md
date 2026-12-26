@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6
+
+- `cpp_source` translates `===` and `!==` of arrays when it can trace their
+  identity, including an alias or a copy of an input. It still refuses to
+  compare two separate input arrays whose Julia identity the ABI cannot tell.
+
 ## 0.1.5
 
 - `cpp_source` now gives a function that writes into another statement's
