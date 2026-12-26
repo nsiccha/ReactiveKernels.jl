@@ -93,9 +93,9 @@ result only if neither can fail.
 """
 jax_has_checks(src::JAXSource) = _jax_text_checks(src.text)
 
-# The one place that names the JAX a module running through `checkify` needs.
-# The import check of such a module (`_JAX_CHECKIFY_NEEDED`) quotes it.
-const _JAX_FORK = "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
+# Recognize the import guard, since a saved module can quote an older pin.
+const _JAX_CHECKIFY_GUARD = "if not hasattr(checkify.Error, \"has_error\"):"
+const _JAX_FORK = "jax @ git+https://github.com/nsiccha/jax@d9060efacb6acdeebb650b6a57f6eb9b34c3f1e4"
 """
     jax_requirements(src::JAXSource) -> Vector{String}
 
@@ -119,7 +119,7 @@ loops with an early exit faster. The module runs without them.
 jax_requirements(src::JAXSource) = _jax_text_requirements(src.text)
 function _jax_text_requirements(text::AbstractString)
     imports(name) = occursin(Regex("^\\s*(?:import|from) \\Q$name\\E\\b", "m"), text)
-    [occursin(_JAX_FORK, text) ? _JAX_FORK : "jax";
+    [occursin(_JAX_CHECKIFY_GUARD, text) ? _JAX_FORK : "jax";
      filter(imports, ["numpy", "scipy", "diffrax", "equinox"])]
 end
 
