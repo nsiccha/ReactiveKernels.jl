@@ -13,6 +13,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 by_type(s::Int) = 3.0
 by_type(s::Float64) = 5.0
 squared_and_twice(a) = (a^2, 2a)
+# Methods for two numbers, of which one alone can be an `Int`.
+one_less(a::Int, b::Float64) = 3.0
+one_less(a::Float64, b::Float64) = 5.0
+mixed(a::Real, b::Real, x) = 5x
+mixed(a::Int, b::Float64, x) = 3x
+only_float(a::Float64, x) = a * x + 2x
 
 # The step that goes by the type in another statement than the loop, and in the cell of a plate.
 @kernel two_statements(q::Vector{Float64}, y::Vector{Float64}) = begin
@@ -68,16 +74,19 @@ end
         "begin; s = 0; for i in eachindex(y); s += y[i] * q[1]; end; squared_and_twice(s)[1] + sum(sin.(s .+ q)) + exp(s); end",
         "begin; s = 1; for k in 1:2; for i in eachindex(y); s += y[i] * q[1]; end; end; s * q[2]; end",
         "begin; s = 0.5; for i in eachindex(y); s = i; end; s * q[1]; end",
+        "begin; s = 0f0; for i in eachindex(y); s += y[i] * q[1]; end; s; end",
+        "begin; s = 0f0; for i in eachindex(y); s += y[i] * q[1]; end; t = s; for i in 2:length(y); t += y[i] * q[2]; end; t; end",
+        "begin; s = 1; for i in 2:length(y); s += y[i]; end; t = 1; for i in eachindex(y); t += y[i]; end; s * t * q[1] + s / t * q[2] + max(s, t); end",
         "begin; s = 1; for i in 1:2; s += q[i]; end; s isa Int ? q[1] : by_type(s) * q[2]; end")
     check_behind(behind(line), [([0.5, -0.8, 1.5], [1.1, 0.4, -0.6]), ([0.5, -0.8, 1.5], Float64[]), ([-0.4, 1.2, -0.7], [1.1])])
 end
-# The law takes no `Int`, so Julia throws where no pass runs.
-@testset "behind a loop that starts at a whole number: a law" begin
-    kernel, plain = behind("begin; mu = 0; for i in eachindex(y); mu += y[i] * q[1]; end; normal(mu, 1.0).logpdf(q[2]); end")
+# The law and the function take no `Int`, so Julia throws where no pass runs.
+@testset "behind a loop that starts at a whole number: $call" for call in ("normal(s, 1.0).logpdf(q[2])", "only_float(s, q[2])")
+    kernel, plain = behind("begin; s = 0; for i in eachindex(y); s += y[i] * q[1]; end; $call; end")
     check_behind((kernel, plain), [([0.5, -0.8, 1.5], [1.1, 0.4, -0.6])])
     @test_throws MethodError plain([0.5, -0.8], Float64[])
 end
-const GOES_BY_TYPE = r"a step that goes by the type of (`[a-z]`|a number), where Julia can have an? `(Int|Float32)` and the gradient has a `Float64`"
+const GOES_BY_TYPE = r"a step that goes by the type of (`[a-z]`|`s` or `t`|a number), where Julia can have an? `(Int|Float32)` and the gradient has a `Float64`"
 @testset "a step that goes by the type behind a loop: $line" for line in (
         "s isa Int ? 3 * q[2] : s * q[2]", "by_type(s) * q[2]", "typeof(s) === Int ? q[2] : q[1]", "s === 1 ? q[1] : q[2]", "zero(s) isa Int ? q[1] : q[2]",
         "begin; r = s + 1; r isa Int ? q[1] : q[2]; end", "begin; r = 0.0; for i in 1:2; r += by_type(s) * q[i]; end; r; end",
@@ -93,6 +102,19 @@ end
         "s = 1; x = zeros(3); for i in eachindex(y); s += y[i] * q[1]; x = x .+ q; end", "s = sum(y; init = 1)")
     kernel, _ = behind("begin; $loop; (s isa Float64 ? q[1] : q[2]) + by_type(s) * q[1]; end")
     @test_throws GOES_BY_TYPE gradient_kernel(kernel; active = :q, want = :lp)
+end
+# With one entry in `y` the first of the two loops makes no pass, and the second one does.
+@testset "two numbers of which one alone can have another type: $line" for line in ("one_less(s, t) * q[2]", "mixed(s, t, q[2])", "mixed(s, 2.0 * t, q[2])")
+    kernel, _ = behind("begin; s = 1; for i in 2:length(y); s += y[i]; end; t = 1; for i in eachindex(y); t += y[i]; end; $line; end")
+    @test_throws GOES_BY_TYPE gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "two numbers that can have two other types" begin
+    kernel, _ = behind("begin; s = 1; for i in eachindex(y); s += y[i]; end; t = 0f0; for i in eachindex(y); t += y[i]; end; (s + t) isa Float64 ? q[1] : q[2]; end")
+    @test_throws "a step that goes by the type of `s` or `t`, where Julia can have a `Float32` or an `Int`" gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "two numbers that change their types in a pass" begin
+    kernel, _ = behind("begin; c = 0.5; d = 1; s = 0.0; for i in eachindex(y); s += mixed(c, d, q[2]); c = i; d += y[i]; end; s; end")
+    @test_throws "a loop in which `c` is a Float64 and then a Int64, so that its passes compute with different types" gradient_kernel(kernel; active = :q, want = :lp)
 end
 @testset "a step that goes by the type in $name" for name in (:two_statements, :in_a_plate)
     @test_throws GOES_BY_TYPE gradient_kernel(getfield(BehindLoops, name); active = :q, want = :lp)

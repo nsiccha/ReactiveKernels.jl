@@ -433,27 +433,50 @@ function stays_same!(b::Builder, narrow, steps, carried, next)
         length(narrow) == before && return true
     end
 end
-# An `Int` is handed on. A number with fewer bits is one only at the start.
-hands_on!(narrow, a, x) = !haskey(narrow, x) || eltype(narrow[x]) === Int && (narrow[a] = narrow[x]; true)
+# An `Int` is handed on. A number with fewer bits is one only at the start of a loop, and behind it.
+hands_on!(narrow, a, x) = !haskey(narrow, x) || (eltype(narrow[x]) === Int || haskey(narrow, NOTED)) && (narrow[a] = narrow[x]; true)
+"""
+Every choice of those among `args` that have their type in `narrow`, each as such a dictionary: two loops can end
+differently, so that one number is still an `Int` and the other is not. `nothing` where they are too many.
+"""
+function each_choice(narrow, args)
+    names = unique!(Symbol[x for a in args for x in pieces(a) if x isa Symbol && haskey(narrow, x)])
+    length(names) <= 6 || return nothing
+    (Dict{Symbol,Type}(x => narrow[x] for (k, x) in enumerate(names) if isodd(n >> (k - 1))) for n in 1:2^length(names)-1)
+end
 function step_stays_same!(b::Builder, narrow, s::Statement)
     any(a -> haskey(narrow, a), s.args) || return true
+    choices = each_choice(narrow, s.args)
+    choices === nothing && return false
+    # The types of the result that are not the one it has here.
+    results = Type[]
+    all(some -> step_stays_same!(results, b, narrow, some, s), choices) || return false
+    isempty(results) && return true
+    result = last(results)
+    narrow[s.name] = result <: AbstractArray ? result : s.dotted && is_array(b.types[s.name]) ? Array{Int,ndims(b.types[s.name])} : Int
+    true
+end
+"The same where those in `some` have the other type and no others. What the step makes of them joins `results`."
+function step_stays_same!(results::Vector{Type}, b::Builder, narrow, some, s::Statement)
     # `s^-1` is `inv(s)`: the exponent stands in the source.
     f, args = s.f === (^) && s.args[2] isa Int && s.args[2] < 0 ? (inv, s.args[1:1]) : (s.f, s.args)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
-    small, wide = Type[entry(get(narrow, a, atom_type(b, a))) for a in args], Type[entry(atom_type(b, a)) for a in args]
+    small, wide = Type[entry(get(some, a, atom_type(b, a))) for a in args], Type[entry(atom_type(b, a)) for a in args]
     # Julia throws there for the `Int` that a loop without a pass leaves, as a law with a `Float64` parameter does.
-    haskey(narrow, NOTED) && Base.promote_op(f, small...) === Union{} && return true
+    noted = haskey(narrow, NOTED)
+    noted && Base.promote_op(f, small...) === Union{} && return true
     # A method of the author's may go by the type, also one for `*`.
     any(types -> runs_an_own_method(b, f, types), (small, wide)) && return false
-    whole = !any(a -> haskey(narrow, a) && eltype(narrow[a]) !== Int, args)
-    (whole ? same_for_whole(f, narrow, args) || haskey(narrow, NOTED) && has_a_derivative(f, length(args)) : all(a -> !haskey(narrow, a) || mixes_with(b, s, a, narrow[a]), args)) || return false
+    fewer_bits(a) = haskey(some, a) && eltype(some[a]) !== Int
+    whole = !any(fewer_bits, args)
+    (whole ? same_for_whole(f, narrow, args) || noted && has_a_derivative(f, length(args)) : all(a -> !fewer_bits(a) || mixes_with(b, s, a, some), args)) || return false
     # A sum or product of several numbers is computed from left to right.
     result = nothing
     for n in (f in (+, *) && length(args) > 2 ? (2:length(args)) : (length(args):length(args)))
         now, then = Base.promote_op(f, small[1:n]...), Base.promote_op(f, wide[1:n]...)
         result = now === then ? nothing : whole && may_be_whole(now, then) ? now : return false
     end
-    result === nothing || (narrow[s.name] = result <: AbstractArray ? result : s.dotted && is_array(b.types[s.name]) ? Array{Int,ndims(b.types[s.name])} : Int)
+    result === nothing || push!(results, result)
     true
 end
 # `ifelse(c, s, 0.5)` gives the one or the other.
@@ -525,21 +548,21 @@ const NOTED = Symbol("noted by may_be!")
 "Refuse a kernel with a step that goes by the type of a value that can have another one in Julia."
 function check_types_behind!(b::Builder)
     marks = [d for d in values(b.definitions) if d isa Statement && d.f isa MayBe]
-    for T in unique(d.f.type for d in marks)
-        noted = filter(d -> d.f.type === T, marks)
-        narrow = Dict{Symbol,Type}(only(d.args) => T for d in noted)
-        narrow[NOTED] = Nothing
-        stays_same!(b, narrow, b.steps, (), ()) && !goes_by_type(b, narrow) && continue
-        # The name that a `sum` or a fold gives its own number says nothing to the author.
-        shown = sort!(unique!(String["`$(d.f.shown)`" for d in noted if Base.isidentifier(d.f.shown)]))
-        refuse("a step that goes by the type of ", isempty(shown) ? "a number" : join(shown, " or "), ", where Julia can have ", an(T), " and the gradient has ",
-            an(b.types[only(first(noted).args)]), ": a loop without a pass and a sum without a term leave what they start from; give it one type from the start, as `s = 0.0`")
-    end
+    isempty(marks) && return
+    narrow = Dict{Symbol,Type}(NOTED => Nothing)
+    # A value that can have several types there is none of them for sure.
+    clear = all(d -> get!(narrow, only(d.args), d.f.type) === d.f.type, marks)
+    clear && stays_same!(b, narrow, b.steps, (), ()) && !goes_by_type(b, narrow) && return
+    # The name that a `sum` or a fold gives its own number says nothing to the author.
+    shown = sort!(unique!(String["`$(d.f.shown)`" for d in marks if Base.isidentifier(d.f.shown)]))
+    refuse("a step that goes by the type of ", isempty(shown) ? "a number" : join(shown, " or "), ", where Julia can have ",
+        join(sort!(unique!(String[an(d.f.type) for d in marks])), " or "), " and the gradient has ", an(b.types[only(first(marks).args)]),
+        ": a loop without a pass and a sum without a term leave what they start from; give it one type from the start, as `s = 0.0`")
 end
 an(T::Type) = T === Int ? "an `Int`" : "a `$T`"
 "Whether the gradient knows a derivative of `f` in `n` numbers. Such a function is one of the number and not of its type: `loggamma(2)` is `loggamma(2.0)`."
 has_a_derivative(f, n) = f isa OwnedRule || scalar_partials(f, :result, Any[Symbol(:operand_, k) for k in 1:n]) !== nothing
-"Whether a call that was written for the types of its operands is another one for those in `narrow`."
+"Whether a call that was written for the types of its operands is another one for some of those in `narrow`."
 goes_by_type(b::Builder, narrow) = any(values(b.definitions)) do d
     d isa Statement && d.f isa ByType && any(a -> any(x -> haskey(narrow, x), pieces(a)), d.args) || return false
     f = d.f.f
@@ -547,20 +570,26 @@ goes_by_type(b::Builder, narrow) = any(values(b.definitions)) do d
     (f in (typeof, eltype) || any(a -> !(a isa Symbol) && any(x -> haskey(narrow, x), pieces(a)), d.args)) && return true
     entry(T) = d.f.dotted && T <: AbstractArray ? eltype(T) : T
     of(type) = Base._which(Tuple{Core.Typeof(f),(entry(type(a)) for a in d.args)...}; raise = false)
-    now, then = of(a -> get(narrow, a, atom_type(b, a))), of(a -> atom_type(b, a))
-    # A method with a `where` can read the type.
-    now === nothing || then === nothing || now.method !== then.method || now.method.sig isa UnionAll
+    then, choices = of(a -> atom_type(b, a)), each_choice(narrow, d.args)
+    then === nothing || choices === nothing || any(choices) do some
+        now = of(a -> get(some, a, atom_type(b, a)))
+        # Behind a loop Julia throws where there is no method.
+        now === nothing && return !haskey(narrow, NOTED)
+        # A method with a `where` can read the type.
+        now.method !== then.method || now.method.sig isa UnionAll
+    end
 end
 is_zero(b::Builder, x) = x isa Number ? iszero(x) :
     x isa Symbol && (d = get(b.definitions, x, nothing); d isa Statement && d.f === zero)
-"Whether the first number that the step `s` takes together with `a` makes the type of `a` of it, although `a` is a `T`. Julia goes from left to right."
-function mixes_with(b::Builder, s::Statement, a::Symbol, T::Type)
+"Whether the first number that the step `s` takes together with `a` makes the type of `a` of it, although `a` has the type in `some`. Julia goes from left to right."
+function mixes_with(b::Builder, s::Statement, a::Symbol, some)
     k = findall(==(a), s.args)
     s.f in (+, -, *, /) && length(k) == 1 && length(s.args) > 1 || return false
-    types = Type[(V = atom_type(b, x); V <: AbstractArray ? eltype(V) : V) for x in s.args]
+    number(V) = V <: AbstractArray ? eltype(V) : V
+    types = Type[number(get(some, x, atom_type(b, x))) for x in s.args]
     all(V -> V <: Number, types) || return false
     with = only(k) == 1 ? types[2] : promote_type(types[1:only(k)-1]...)
-    promote_type(T, with) === promote_type(types[only(k)], with)
+    promote_type(types[only(k)], with) === promote_type(number(atom_type(b, a)), with)
 end
 
 # Calls of numbers that no value of them makes throw, and those that can.
