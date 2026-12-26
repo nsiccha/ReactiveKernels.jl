@@ -382,6 +382,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
     still_named(s, target, array)
+    refuse_an_own_fill(b, b.types[array], atom_type(b, value))
     f === identity || (value = over_entries!(b, f, array, value))
     T, V = b.types[array], atom_type(b, value)
     if is_number(V)
@@ -405,6 +406,17 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         value === root || (b.parent[value] = root)
     end
     s.names[target] = value
+end
+"""
+Refuse a write into an `X` that Julia does as `f(x, v, at...)`, for a `v` and `at` of the types `V` and `at`, if that runs
+a method of the author's. It may write something else, or into another entry.
+"""
+refuse_an_own_write(b::Builder, f, X, V, at...) = runs_an_own_method(b, f, Any[X, V, at...]) &&
+    refuse("a write of a ", V, " into a ", X, " runs a method of yours for `", nameof(f), "` here, which the gradient does not take")
+# `x .= v` is `fill!` for a number and `copyto!` for an array. With more behind the dot, Julia writes one entry after the other.
+function refuse_an_own_fill(b::Builder, X, V)
+    refuse_an_own_write(b, is_number(V) ? fill! : copyto!, X, V)
+    foreach(n -> refuse_an_own_write(b, setindex!, X, eltype(V), fill(Int, n)...), unique((1, ndims(X))))
 end
 # Julia writes into the array that `name` had before it computed what is written.
 still_named(s::Scope, name::Symbol, array) = s.names[name] === array ||

@@ -855,6 +855,7 @@ end
 function store!(b::Builder, array::Symbol, value, index)
     T, V = eltype(b.types[array]), atom_type(b, value)
     V <: Number || refuse("a write of a ", V, " into an array of ", T)
+    refuse_an_own_write(b, setindex!, b.types[array], V, (atom_type(b, i) for i in index)...)
     if is_active(b, value)
         carries(T) || refuse("a write of a value the gradient flows through into an array of ", T)
         V === T || (value = write!(b, convert, type_name(T), value))

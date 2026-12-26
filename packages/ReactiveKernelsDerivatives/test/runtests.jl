@@ -31,5 +31,6 @@ using Test
     include("array_rules.jl")
     include("plain_julia.jl")
     include("behind_loops.jl")
+    include("own_writes.jl")
     include("set_in_an_expression.jl")
 end
