@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.357
+
+- **Fixed, wrong results:** in `jax_source` with `data`, a helper that gives its argument
+  another array on some paths and then writes into it, `if c; v = copy(v); end; v[1] = 9.0`,
+  writes into the caller's array on the other paths, as in Julia. `prepare_data` lost the
+  store without an error. This holds for an `if` with any arms, a loop, a `let`, `v += y`, a
+  second name (`w = v`), and for stores by `v .= x`, `sort!(v)` and another helper.
+- **Changed:** `jax_source` refuses such a store with a `JAXEmissionError` where NumPy may hold
+  a copy of an array that Julia shares: after `v = c ? copy(v) : v`, after `v = l[1]` where `l`
+  holds the caller's `v`, and in `b[1][1] = 9.0` after `b = copy(b)` in a branch. A store
+  through a second name of an argument, `w = v; sort!(w)`, needs a caller that gives a local
+  variable, as `sort!(v)` does: `h!(x[1:2])` is refused.
+
 ## 0.2.356
 
 - **Changed, the type check of a kernel that calls a derivative:** a kernel with an
