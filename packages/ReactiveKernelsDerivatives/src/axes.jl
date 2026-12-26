@@ -369,7 +369,7 @@ array_rule!(w::Sweep, ::typeof(permutedims), s::Statement, c) = is_number(atom_t
 # Each makes an array of its own. `permutedims` does not: of a vector it shows the vector's memory.
 append!(OWN_MEMORY, Any[hcat, vcat, cumsum, running_down, running_across])
 # The size of what these give follows from those of their operands.
-append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, running_across])
+append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, running_across, keys(TOTALS)...])
 
 # These keep their call, which has a reverse above.
 function matrix_call!(b::Builder, f::Beside, args)

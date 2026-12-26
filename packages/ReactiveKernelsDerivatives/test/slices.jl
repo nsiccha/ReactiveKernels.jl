@@ -47,6 +47,43 @@ end
         s
     end
 end
+# As in a hidden Markov model with inputs: both halves of a row come from `q`, and how many rows there
+# are is known only through a `logsumexp` along an axis.
+@kernel scaled_rows(q::V, X::M, y::V) = begin
+    A::M = X .* q'
+    R::M = hcat(A .- vec(logsumexp(A; dims = 2)), y .- A)
+    seen::V = scan(eachrow(R); init = q .* 1.0) do alpha, row
+        K = length(row) ÷ 2
+        next = logsumexp(alpha .+ row[1:K]) .+ row[K+1:2K]
+        (next, logsumexp(next))
+    end
+    lp::Float64 = seen[end] + sum(seen)
+end
+# The rows of a product whose sizes are checked, divided by their sums.
+@kernel shares_of_rows(q::V, X::M, y::V) = begin
+    lp::Float64 = begin
+        A = abs2.(X .* q') .+ 1
+        s = 0.0
+        for row in eachrow(A ./ sum(A; dims = 2) .* y)
+            s += sum(abs2, row) * q[1]
+        end
+        for column in eachcol(A ./ maximum(A; dims = 1))
+            s += column[1] * column[end]
+        end
+        s
+    end
+end
+# Here the values say how many rows there are.
+@kernel rows_by_their_sums(q::V, X::M) = begin
+    lp::Float64 = begin
+        A = X .* q'
+        s = 0.0
+        for row in eachrow(A[vec(sum(A; dims = 2)) .> 0, :])
+            s += sum(row)
+        end
+        s
+    end
+end
 @kernel rows32(q::Vector{Float32}, X::Matrix{Float32}) = begin
     lp::Float32 = begin
         s = 0.0f0
@@ -100,7 +137,8 @@ end
 slices_near(a, b, tolerance) = size(a) == size(b) && all(abs.(a .- b) .<= tolerance .* (1 .+ abs.(b)))
 slices_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
 
-@testset "slices: $name, in $active" for name in (:entries, :states, :two_sequences, :part_of_a_row, :carries_a_row, :carries_a_column),
+@testset "slices: $name, in $active" for name in (:entries, :states, :two_sequences, :part_of_a_row, :scaled_rows, :shares_of_rows,
+            :carries_a_row, :carries_a_column),
         active in (:q, :X, :y)
     kernel = getfield(SK, name)
     active === :y && name in (:part_of_a_row, :carries_a_row, :carries_a_column) && continue
@@ -110,7 +148,7 @@ slices_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args.
     at = findfirst(==(active), (:q, :X, :y))
     for n in (0, 1, 2, 5), m in (1, 3)
         # Two sequences have one length, and a first row is there to start from.
-        name in (:two_sequences, :carries_a_row) && n == 0 && continue
+        name in (:two_sequences, :scaled_rows, :shares_of_rows, :carries_a_row) && n == 0 && continue
         args = slices_inputs(n, m)[1:length(kernel.have_names)]
         value, slope = ours(args...)
         reference, slopes = enzyme(args...)
@@ -135,6 +173,10 @@ end
     value, slope = of(SK.entries, :X)([1.0, 2.0], [3.0 4.0; NaN 1.0], [0.0, 0.0])
     @test isnan(value) && slope[1, :] == [-11.0, -22.0] && all(isnan, slope[2, :])
     @test_throws DimensionMismatch of(SK.two_sequences)([1.0, 2.0], [3.0 4.0], [0.0, 1.0])
+end
+
+@testset "slices: rows that the values choose are refused" begin
+    @test_throws "number of passes depends" gradient_kernel(SK.rows_by_their_sums; active = :q, want = :lp)
 end
 
 @testset "slices: a row that only one arm of a branch hands on is refused" begin

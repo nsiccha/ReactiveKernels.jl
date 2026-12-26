@@ -659,6 +659,8 @@ function size_reads_active(b::Builder, a, seen)
     s.f === reshape && return any(x -> reads_active(b, x, seen), s.args[2:end]) ||
         any(x -> has_colon(atom_type(b, x)), s.args[2:end]) && size_reads_active(b, first(s.args), seen)
     s.f === convert && return size_reads_active(b, last(s.args), seen)
+    # These check the sizes of the others and hand on the first.
+    s.f in (with_one_size, with_rows_of, with_columns_of) && return size_reads_active(b, first(s.args), seen)
     # `similar(x)` has the size of `x`, or the one it is given. It reads no entry of `x`.
     s.f === similar && return size_reads_active(b, first(s.args), seen) || any(x -> reads_active(b, x, seen), s.args[2:end])
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
