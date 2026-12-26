@@ -249,3 +249,27 @@ end
     kernel, _ = of_a_line(OwnPowers, line)
     @test_throws why gradient_kernel(kernel; active = :q, want = :lp)
 end
+
+# In the lowered code of a function Julia puts the dots together, then writes, and then works them out.
+module LateDots
+using ReactiveKernels
+times_three(q) = (x = copy(q); z = 3 .* x .+ (x[1] = 2.0); sum(z .* q))
+same_of(q) = (x = copy(q); z = identity.(x) .+ (x[1] = 2.0); sum(z) * q[2])
+squares(q) = (x = copy(q); z = abs2.(x) .+ (x[1] = 2.0); sum(z .* q))
+of_data(q) = (x = [0.5, 1.0, 2.0]; sum(abs2.(x) .* (x[1] = 3.0)) * q[2])
+by_setindex(q) = (x = copy(q); z = 3 .* x .+ setindex!(x, 2.0, 1)[1]; sum(z .* q))
+in_an_arm(q) = (x = copy(q); z = 3 .* x .+ (q[1] > 0 ? (x[1] = 2.0) : 1.0); sum(z .* q))
+second_name(q) = (x = copy(q); t = Base.broadcasted(*, 3, x); u = t; x[1] = 2.0; sum(Base.materialize(u)))
+# Nothing is written in between.
+beside_arms(q) = (x = copy(q); z = abs2.(x) .+ (q[1] > 0 ? 1.0 : 2.0); sum(z .* q))
+named_again(q) = (x = copy(q); z = abs2.(x) .+ (x = 2 .* q); sum(z .* x))
+the_array_itself(q) = (x = copy(q); z = x .+ (x[1] = 2.0); sum(z .* q))
+end
+@testset "a write between dots and the place where Julia works them out is refused: $line" for line in ("times_three(q)", "same_of(q)", "squares(q)", "of_data(q)", "by_setindex(q)", "in_an_arm(q)",
+    "second_name(q)", "begin; x = copy(q); t = Base.broadcasted(*, 3, x); x[1] = 2.0; sum(Base.materialize(t)); end")
+    kernel, _ = of_a_line(LateDots, line)
+    @test_throws "and the place where Julia works that out" gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "dots that Julia keeps under a name are taken: $line" for line in ("beside_arms(q)", "named_again(q)", "the_array_itself(q)")
+    is_right_at(of_a_line(LateDots, line)..., [0.5, -0.8, 1.5])
+end

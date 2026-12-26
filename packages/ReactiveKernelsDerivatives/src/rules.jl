@@ -121,6 +121,7 @@ function operation!(b::Builder, op, args::Vector{Any})
         names[name] = constant!(b, name, captured)
     end
     reads_on_in!(b, written_in!(Any[known_module(source.module_)], source.body))
+    refuse_late_dots(source.module_, source.body)
     lower!(b, Scope(names, source.module_, nothing, Symbol[], Any[], declared_types(source.body, keys(names))), source.body)
 end
 

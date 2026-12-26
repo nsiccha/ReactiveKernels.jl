@@ -290,6 +290,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             only_here = Symbol[n for (n, v) in zip(statement.names, r.inputs) if read_by_one(p, values, v)]
+            refuse_late_dots(statement.module_, statement.source)
             taken = taken_apart!(b, Scope(names, statement.module_, statement.source, only_here), statement.source, r)
             # Under a name that the core does not see through, such as what a function hands back.
             # A statement that writes is one step of its own, so the steps before it are all there.

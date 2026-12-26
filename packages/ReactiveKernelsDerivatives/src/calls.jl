@@ -94,6 +94,7 @@ function opened_body!(b::Builder, f, source, args, types)
         whole, rest = source.trailing
         names[whole] = Parts(Any[names[r] for r in rest])
     end
+    refuse_late_dots(source.module_, source.body)
     # The caller hears of no write into what it hands in: neither `w .= x`, which gives `w`
     # another vector here alone, nor `w[i] = x`, whose slope its later reads would miss.
     scope, before = Scope(names, source.module_, source.body, Symbol[], Any[args...]), length(b.steps)
@@ -178,6 +179,54 @@ function power!(b::Builder, f, ref, name, x, p, dotted::Bool)
     apply!(b, f, ref, Any[x, p], dotted)
 end
 const WRITTEN_BY_LOWERING = Set{Any}(Any[Base.materialize, Base.broadcasted, Base.literal_pow])
+
+"""
+Refuse code in which an array is written into after the dots that read it and before Julia works them out. For
+`3 .* x .+ (x[1] = 2.0)` the lowered code of a function has `t = broadcasted(*, 3, x)`, then the write, and then
+`materialize(broadcasted(+, t, 2.0))`. Here `t` is worked out where it stands.
+"""
+function refuse_late_dots(mod::Module, x)
+    x isa Expr || return
+    foreach(a -> refuse_late_dots(mod, a), x.args)
+    late(t) = refuse("a write between `", t, "`, which reads arrays with dots, and the place where Julia works that out; write into the array on a line before or after it")
+    is_call_of(mod, x, Base.broadcasted) && any(writes_somewhere, x.args) && late(x)
+    x.head === :block || return
+    kept = Set{Symbol}()
+    for (k, a) in enumerate(x.args)
+        names = kept_dots!(Set{Symbol}(), mod, a, kept)
+        union!(kept, names)
+        for t in names
+            last_one = findlast(a -> t in named_within!(Set{Symbol}(), a), x.args)
+            any(writes_somewhere, @view x.args[k+1:last_one]) && late(t)
+        end
+    end
+end
+"The function that `x` names in code of the module `mod`, or `nothing`."
+function function_named(mod::Module, x)
+    x isa GlobalRef && return isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+    x isa Symbol && return isdefined(mod, x) ? getglobal(mod, x) : nothing
+    Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode || return x
+    M, name = function_named(mod, x.args[1]), x.args[2].value
+    M isa Module && name isa Symbol && isdefined(M, name) ? getglobal(M, name) : nothing
+end
+is_call_of(mod::Module, x, f) = Meta.isexpr(x, :call) && function_named(mod, first(x.args)) === f
+"The names that `x` gives to dots that are not worked out yet, or to what holds one of `kept`."
+kept_dots!(names, mod::Module, x, kept) = names
+function kept_dots!(names, mod::Module, x::Expr, kept)
+    holds(a) = a isa Symbol ? a in kept || a in names : a isa Expr && !is_call_of(mod, a, Base.materialize) && (is_call_of(mod, a, Base.broadcasted) || any(holds, a.args))
+    foreach(a -> kept_dots!(names, mod, a, kept), x.args)
+    x.head === :(=) && first(x.args) isa Symbol && holds(x.args[2]) && push!(names, first(x.args))
+    names
+end
+"Whether `x` writes into an array, by a call such as `fill!(x, 1.0)` too."
+function writes_somewhere(x)
+    x isa Expr || return false
+    any(writes_somewhere, x.args) || !isempty(written_names!(Set{Symbol}(), x)) && return true
+    x.head === :call || return false
+    f = first(x.args)
+    name = f isa Function ? nameof(f) : f isa GlobalRef ? f.name : Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : f
+    name isa Symbol && endswith(String(name), '!') && !(name in (:!, Symbol(".!")))
+end
 
 """
 What a refusal says about the recipe `r`, called as a whole with operands of these types,
