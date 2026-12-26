@@ -14,7 +14,8 @@
 - A macro in a statement, such as `@.` or `@view`, is written out before the gradient is
   derived. `for v in x; @. x = 2x; … end` gave a wrong value and slope, and is refused now,
   as `x .= 2x` there is. So are operands that a later operand of the same call writes into,
-  `x .* (x .= v)`.
+  `x .* (x .= v)`, and a call where an operand by keyword writes into or sets what one by
+  position reads, or the other way round.
 - A check of an input in a cell, such as the one the Student-t law makes of its
   standardized value. One that the types always pass is left out. Any other stays where
   it is written, and its cells run in a loop; so does a call on a line of its own that

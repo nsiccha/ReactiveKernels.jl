@@ -1268,12 +1268,17 @@ end
             # Julia computes the first operand of these last, with the sum.
             :((x .* 2) .+ (x .= q[1])), :(sin.(x .+ 1) .+ begin; x[1] = q[2]; x; end), :(((x .* 2) .+ 1) .+ begin; x[1] += 1.0; q; end),
             # A macro is written out before anything looks for a write.
-            :(x .* @.(x = q[1])), :(@view(x[1:3]) .* (x .= q[1]))))
+            :(x .* @.(x = q[1])), :(@view(x[1:3]) .* (x .= q[1])),
+            :((x, q)[1] .* (x .= q[1])), :((; a = x, b = (x .= q[1])).b), :((a = x, b = (x .= q[1])).a),
+            # What Julia takes first depends on where the keyword stands, which the kernel's source does not say.
+            :(sum(x; init = (x .= q[1]; 0.0))), :(sum(init = x[1], (x .= q[1]; x))), :(sum(init = (x[1] = 7.0; 1.0), x)),
+            :((t = 1.0; sum(init = (t = 2.0; 1.0), x .* t)))))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:late_write_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum($line); end; end))
         @test_throws "on a line of its own" gradient_kernel(kernel; active = :q, want = :lp)
     end
     for (k, line) in enumerate((:((x .= q[1]) .* x), :(sum(x .* 1.0) .+ (x .= q[1])), :(x[2] .* (x .= q[1])), :(x .+ begin; x[1] = q[2]; x; end),
-            :(+(x .* 2, (x .= q[1]))), :(@. x = 2x + q[1]), :(@. x += q^2), :(@view(x[1:2]) .* q[2:3])))
+            :(+(x .* 2, (x .= q[1]))), :(@. x = 2x + q[1]), :(@. x += q^2), :(@view(x[1:2]) .* q[2:3]),
+            :((; a = x[1], b = (x .= q[1])).b), :(x .* sum(x; init = (y = q .* 2; y .= 1.0; y[1])))))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:early_read_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum(sin.($line)); end; end))
         q = [0.5, -0.8, 1.5]
         value, slope = Base.invokelatest(prepare(Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), q)

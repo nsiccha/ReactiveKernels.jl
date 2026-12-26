@@ -213,8 +213,9 @@ only_reads(f) = any(g -> g === f, (sum, prod, maximum, minimum, dot, logsumexp, 
 handed(x) = Symbol[]
 handed(x::Symbol) = Symbol[x]
 function handed(x::Expr)
-    # An entry, and what a dot makes, is new.
-    (x.head === :ref || x.head === :. && Meta.isexpr(last(x.args), :tuple)) && return Symbol[]
+    # What a dot makes is new, and so is an entry `x[i]`. `(x, y)[1]` is the array `x`.
+    x.head === :. && Meta.isexpr(last(x.args), :tuple) && return Symbol[]
+    x.head === :ref && return handed(first(x.args) isa Symbol ? nothing : first(x.args))
     x.head === :call || return reduce(vcat, map(handed, x.args); init = Symbol[])
     f = first(x.args)
     f isa Symbol && startswith(String(f), '.') && return Symbol[]
@@ -413,6 +414,12 @@ function refuse_late_write(ex::Expr)
     ex.head in (:call, :., :tuple, :vect, :vcat, :hcat, :ref, :row, :comparison, :string) || return
     dots = operands_of_dots(ex)
     args = something(dots, ex.args)
+    args, by_position = in_order(args)
+    if ex.head === :call
+        one, other = args[1:by_position], args[by_position+1:end]
+        any(sets_what_is_read, ((one, other), (other, one))) &&
+            refuse("`", ex, "`, where an operand by position or by keyword sets or writes into what the other kind reads; do that on a line of its own")
+    end
     for k in 2:length(args)
         written = written_names!(Set{Symbol}(), args[k])
         isempty(written) && continue
@@ -421,6 +428,21 @@ function refuse_late_write(ex::Expr)
             !isdisjoint(handed(a), late) || dots !== nothing && operands_of_dots(a) !== nothing && !isdisjoint(read_with_dots(a), written)
         end && refuse("`", ex, "`, which writes into an array that stands before the write as an operand; write into it on a line of its own")
     end
+end
+"The operands as they are lowered one after the other, those by keyword last, and how many stand by position."
+function in_order(args)
+    by_position, by_keyword = Any[], Any[]
+    for a in args, x in (Meta.isexpr(a, :parameters) ? a.args : (a,))
+        named = Meta.isexpr(x, :kw, 2)
+        push!(named || Meta.isexpr(a, :parameters) ? by_keyword : by_position, named ? x.args[2] : x)
+    end
+    [by_position; by_keyword], length(by_position)
+end
+# The core's record of `f(k = a, b)`, where Julia takes `a` before `b`, reads `f(b; k = a)`.
+function sets_what_is_read((some, others))
+    set = Set{Symbol}()
+    foreach(a -> (written_names!(set, a); union!(set, assigned_names!(Symbol[], a))), some)
+    any(n -> any(a -> mentions(a, n) > 0, others), set)
 end
 "The operands of a call with a dot, `f.(a, b)` or `a .+ b`, or `nothing`."
 operands_of_dots(x) = nothing
