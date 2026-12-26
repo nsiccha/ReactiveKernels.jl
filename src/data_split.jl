@@ -177,7 +177,12 @@ function _split_native_types(r::Recipe, operands::Vector{Any})
     end
     n = length(r.outputs)
     n == 1 && return Any[T]
-    T isa DataType && T <: Tuple && isconcretetype(T) && fieldcount(T) == n ? Any[fieldtypes(T)...] : fill!(Vector{Any}(undef, n), Any)
+    # Positional destructuring takes the leading fields, including when a
+    # called kernel returned its results together as a named tuple.
+    if T isa DataType && T <: Union{Tuple,NamedTuple} && isconcretetype(T) && fieldcount(T) >= n
+        return Any[fieldtype(T, i) for i in 1:n]
+    end
+    fill!(Vector{Any}(undef, n), Any)
 end
 
 # --- What the optimized code of a call shows
@@ -199,6 +204,8 @@ function _split_call!(calls, @nospecialize(signature::Type{<:Tuple}))
 end
 
 function _split_frame(calls, @nospecialize(signature))
+    # Julia may refuse to reflect on a generated method with abstract arguments.
+    Base.isdispatchtuple(signature) || return _SplitCall(true, false)
     typed = _code_typed_by_type(signature; optimize = true)
     length(typed) == 1 || return _SplitCall(true, false)
     code = first(only(typed))

@@ -145,7 +145,7 @@ mutable struct _ScopeCheck
 end
 
 function _scope_problem!(check::_ScopeCheck, parts...)
-    check.problem === nothing && (check.problem = string(parts...))
+    check.problem === nothing && (check.problem = string(parts...)::String)
     nothing
 end
 

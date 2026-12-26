@@ -75,7 +75,7 @@ end
         mktempdir() do dir
             write(joinpath(dir, "model.py"), src)
             script = joinpath(@__DIR__, "jax_shared_record_reads.py")
-            @test success(`$RK_JAX_PYTHON $script $dir`)
+            @test rk_jax_passes(`$script $dir`)
         end
     else
         @test_skip false

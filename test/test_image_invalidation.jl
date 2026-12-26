@@ -8,16 +8,12 @@ using ReactiveKernels, Test
 # Enzyme loaded. `test_preparation_invalidation.jl` loads Enzyme first, so it
 # cannot see what loading a package drops. A fresh process here loads the image
 # alone, defines each shape for a fresh type and counts what is dropped.
-const _IMAGE_PROBE = raw"""
-using ReactiveKernels
+const _IMAGE_PROBE = "using ReactiveKernels; include($(repr(joinpath(@__DIR__, "invalidation_owner.jl"))))\n" * raw"""
 for name in ARGS
     Core.eval(Main, :(using $(Symbol(name))))
 end
 const RK = ReactiveKernels
-# In the package or in a module inside it, as `Procedures`, or in a back end loaded below.
-const OWNERS = Module[RK]
-rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method &&
-    any(in((mi.def.module, parentmodule(mi.def.module))), OWNERS)
+@assert rk_owned(first(methods(RK.Procedures.Repeat))) && !rk_owned(first(methods(sin)))
 # A dropped caller is followed by its depth in the log; the callee whose method
 # table changed is not, and it is the package's to extend.
 dropped(log) = unique(log[i] for i in 1:length(log)-1 if log[i+1] isa Integer && rk_owned(log[i]))

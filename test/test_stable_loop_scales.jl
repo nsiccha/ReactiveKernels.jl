@@ -4,7 +4,10 @@
 module StableLoopScalesTests
 using Test, ReactiveKernels, DifferentiationInterface, Enzyme
 using LinearAlgebra
+using MutatingFunctions     # for `prepare_nonallocating`
 const RK = ReactiveKernels
+# The checks of non-allocating kernels below run only with this extension.
+@test Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
 
 @kernel shared_divisor(u::Float64, x::Vector{Float64}) = begin
     s = exp(u)

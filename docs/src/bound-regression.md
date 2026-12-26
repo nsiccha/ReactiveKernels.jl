@@ -70,6 +70,8 @@ prediction, residual, squared_error = inspect(coefficients)
 The predictions below are conditional on the supplied coefficients. The plot compares each observed response with its corresponding prediction; it does not represent posterior uncertainty, a confidence interval or evidence about generalization. The horizontal axis uses the predictor's arbitrary units, and the vertical axis uses response units. Both plotted series come from the values evaluated above.
 
 ```@example regression
+using DocsFits: fit_figure
+
 plot_data = (
     predictor=vcat(x, x),
     response=vcat(y, prediction),
@@ -79,8 +81,8 @@ plot = data(plot_data) *
     mapping(:predictor => "Predictor (arbitrary units)",
             :response => "Response (arbitrary units)"; color=:series) *
     visual(Scatter)
-Tutorials.figure(plot, "regression-response",
-    "Observed responses and predictions at the supplied coefficient vector; paired points expose the residuals.")
+fit_figure(plot * config(width=430, height=300);
+    caption="Observed responses and predictions at the supplied coefficient vector; paired points expose the residuals.")
 ```
 
 ## Diagnostics

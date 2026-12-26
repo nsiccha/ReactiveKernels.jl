@@ -250,6 +250,9 @@ The order must take every vector exactly once, for the same reason as above. A p
 can iterate the order too, as in `plate(i) do j; sum(y[j]); end`. One text serves
 every order. `vcat` joins vectors of vectors of one element type.
 
+`vcat(vcat.(a), d)` puts each real in `a` in its own vector before the
+vectors of `d`. For pairs use `vcat.(a, 1 .- a)` in place of `vcat.(a)`.
+
 ## Gather positions from shared or packed vectors
 
 Pass the original integer vectors to `flatppl_source` and pack them
@@ -269,6 +272,13 @@ In addition to `starts` and `ends`, this record contains integer
 one row. Bind a vector of one-element shape tuples as the integer
 column `first.(shapes)`. Keep offsets and block selectors as integer
 columns. Offsets start at zero and end at the packed vector length.
+
+A cell with a scan can read `weights[positions[i]]`, where `i` is the index
+of the cell and `positions` is a shared vector of integer vectors. Pass the
+original vectors to `flatppl_source` and use `flatppl_segments(positions)` in
+the target. Each vector of positions must have the same positive length.
+It can differ from the length of the series. RK checks every position
+against the length of `weights`, including entries the scan never reads.
 
 For applications that expose their block operations through RK's
 callable hooks, the expression for a local gather is

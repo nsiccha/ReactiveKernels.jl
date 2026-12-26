@@ -1,13 +1,10 @@
 # C++ arrays
 
-This guide continues [C++ translations](cpp-translations.md): the forms that
-make, read and describe vectors and matrices in `cpp_source`, each with
-Julia's semantics.
-Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
-rows and writes into slices are in
-[C++ broadcasts and slice writes](cpp-broadcasts.md).
-`push!` onto a local vector, filtered comprehensions and nested `for` clauses
-are in [C++ vectors that grow](cpp-growth.md).
+This [C++ translation guide](cpp-translations.md) covers vectors and
+matrices in `cpp_source`. See [broadcasts and slice writes](cpp-broadcasts.md)
+for `reshape`, `vec`, `permutedims` and row-wise products with gathered rows,
+and [vectors that grow](cpp-growth.md) for local `push!`, filtered
+comprehensions and nested `for` clauses.
 
 ## Slices and comprehensions
 
@@ -114,18 +111,21 @@ read-only: writing through one raises `CppEmissionError`. A view sees later
 writes to its parent ([C++ views](cpp-views.md)). An index
 outside the array is the bounds error (status 3, or `std::out_of_range`); an
 empty range reads nothing. `view(v, :)` (0.2.148+) is `view(v, 1:length(v))`.
-Other views, a Boolean matrix as an index and writes at positions or a mask
+Other `view` calls, a Boolean matrix as an index and writes at positions or a mask
 raise `CppEmissionError`.
 
 ## Plates over arrays and tuples
 
-With a matrix operand (0.2.31+), `plate` produces a matrix in column-major
-order. Both axes [broadcast](cpp-broadcasts.md) at runtime. A vector varies
-along rows, singleton axes repeat and empty axes run no cells. `Ref(A)`
-passes the whole matrix to each cell.
+With a matrix (0.2.31+), `plate` produces a column-major matrix. Both axes
+[broadcast](cpp-broadcasts.md) at runtime. Vectors vary along rows, singleton
+axes repeat and empty axes run no cells. `Ref(A)` passes the whole matrix.
 
-A tuple of numbers of one type acts like a vector (0.1.573+). Mixed numeric
-types in a tuple raise `CppEmissionError`.
+ReactiveKernelsCpp 0.1.7+ broadcasts row counts in `plate(eachrow(Y), eachrow(M))`
+or column counts with `eachcol`. Each cell reads vector views of input or
+computed matrices, including in `@traceable` helpers. Entries cannot return
+these views.
+
+Numeric tuples act like vectors (0.1.573+). Mixed types raise `CppEmissionError`.
 
 ## Nested results and stacking
 

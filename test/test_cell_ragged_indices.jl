@@ -1,6 +1,46 @@
 module CellRaggedIndexTests
 using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 
+@testset "a gather uses the index assigned by the selected cell" begin
+    # A one-cell plate can assign its result in a block between a broadcast
+    # and its gather. Storing only the rows of an earlier index is unsafe too.
+    RK = ReactiveKernels
+    ref(name) = GlobalRef(RK, name)
+    broadcasted = :($(ref(:_native_broadcasted))(exp, z))
+    source = :(effect = $(ref(:_cell_array_broadcast))($broadcasted))
+    gather = :(rows = $(ref(:_cell_array_gather))(effect, idx))
+    select = Expr(:block, :(idx = groups[c]))
+    program(args, stmts...) = Expr(:function, args, Expr(:block, stmts..., gather, :(return rows)))
+    z = [0.1, 0.2, 0.3]
+    groups = [[1, 3], [2], Int[], [3, 3, 1]]
+    # The nonallocating pass knows the index type even when the value is
+    # not available at the broadcast.
+    function stores_rows(ast)
+        steps = RK._StepProgram(Any[], Any[], nothing)
+        T = typeof(RK._cell_array_broadcast(RK._native_broadcasted(exp, z)))
+        types = Dict{Symbol,Any}(:effect => T, :idx => Vector{Int})
+        RK._nonalloc_store_shared_cells!(steps, types, deepcopy(ast.args[2]))
+        any(op -> op isa RK._GatheredSourceStep, steps.ops)
+    end
+    for ast in (program(:((z, groups, c)), source, :(local idx), select),
+                program(:((z, groups, c)), :(idx = groups[2]), source, select))
+        @test !stores_rows(ast)
+        f = RK.compile(RK._store_gathered_cells(ast))
+        for c in eachindex(groups)
+            @test f(z, groups, c) ≈ exp.(z)[groups[c]]
+        end
+        @test_throws BoundsError f(z, [[0], [1]], 1)
+    end
+
+    # Keep the store for a parameter and for an earlier single assignment.
+    stored = :(effect = $(ref(:_cell_array_gathered_source))($broadcasted, idx))
+    for ast in (program(:((z, idx)), source),
+                program(:((z, groups, c)), :(idx = groups[c]), source))
+        @test stored in RK._store_gathered_cells(ast).args[2].args
+        @test stores_rows(ast)
+    end
+end
+
 @kernel direct(z::Vector{Float64}, ids::Vector{Int}, coords::Vector{Vector{Int}},
                group_of::Vector{Int}, subject::Vector{Int}) = begin
     groups = plate(ids) do k

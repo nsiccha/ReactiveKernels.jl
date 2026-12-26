@@ -145,6 +145,47 @@ end
     @test agrees(kinds, dn_kinds, (0.3, x, [2, 2, 1]), (x, [2, 2, 1]))
 end
 
+# Destructuring is positional, including when a called kernel packed its
+# results into one named tuple. Losing the field types used to stop reflection
+# on the broadcast or silently leave the plate's matrix in the varying cut.
+@kernel dn_unpack(x, basis, z) = begin
+    (modes, centre, width) = basis
+    design = (x .- centre[1]) .* transpose(modes .* width)
+    value = design * z
+end
+@kernel dn_basis(indices, offset, scale) = begin
+    return (indices, offset, scale)
+end
+@kernel dn_nested(x, indices, offset, scale, z) = begin
+    basis = dn_basis(indices, offset, scale)
+    (modes, centre, width) = basis
+    rows = plate(x) do t
+        (t - centre[1]) .* (modes .* width)
+    end
+    design = isempty(rows) ? zeros(0, length(indices)) : stack(rows; dims = 1)
+    value = design * z
+end
+
+@testset "data matrices from destructured records" begin
+    basis = (indices = [2, 1], offset = [0.1], scale = [1.5, 0.5])
+    z = [0.2, -0.3]
+    for (spec, args) in ((dn_unpack, (; basis)), (dn_unpack, (; basis = Tuple(basis))),
+                         (dn_unpack, (; basis = (; basis..., extra = 1))), (dn_nested, basis))
+        data = (:x, keys(args)...)
+        split = data_split(spec; data, types = map(typeof, (; x = Float64[], args..., z)))
+        @test split.prepared == [:design]
+        @test split.types.design == Matrix{Float64}
+        for x in ([0.1, 0.2, 0.3], Float64[])
+            @test natively(split, (x, args..., z), (x, args...)) == prepare(spec)(x, args..., z)
+        end
+    end
+    # A container can itself be concrete while leaving the element types unknown.
+    # The generated broadcast still runs, even if the split cannot inspect it.
+    x, opaque = [0.1, 0.2], Any[basis...]
+    split = data_split(dn_unpack; data = (:x, :basis), types = map(typeof, (x, opaque, z)))
+    @test natively(split, (x, opaque, z), (x, opaque)) == prepare(dn_unpack)(x, opaque, z)
+end
+
 # An array that only passes a prepared one on is computed from it.
 @kernel dn_cos_basis(t::Vector{Float64}, m::Int64) = begin
     table = [cos(v * j) for v in t, j in 1:m]

@@ -63,7 +63,7 @@ end
                 println(io, "]")
             end
             driver = joinpath(@__DIR__, "jax_guarded_reads.py")
-            @test success(`$RK_JAX_PYTHON $driver $dir`)
+            @test rk_jax_passes(`$driver $dir`)
         end
     end
 end
@@ -242,7 +242,7 @@ end
         mktempdir() do dir
             write(joinpath(dir, "model.py"), padded)
             script = joinpath(@__DIR__, "jax_scan_row_inputs.py")
-            @test success(`$RK_JAX_PYTHON $script $dir`)
+            @test rk_jax_passes(`$script $dir`)
         end
     end
 end

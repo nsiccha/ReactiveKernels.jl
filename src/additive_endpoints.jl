@@ -40,7 +40,7 @@ function _additive_parts(x, names, fixed, mod, neutral)
         f = _rw_resolve(x.args[1], mod)
         (f === (+) || (f === (-) && length(x.args) == 3)) || return (original, nothing)
         parts = [_additive_parts(arg, names, fixed, mod, neutral) for arg in x.args[2:end]]
-        all(isnothing ∘ last, parts) && return (original, nothing)
+        _all_of(part -> last(part) === nothing, parts) && return (original, nothing)
         return (_additive_sum(f, first.(parts)), _additive_sum(f, last.(parts)))
     elseif Meta.isexpr(x, :if, 3) && issubset(_additive_reads(x.args[1], names), fixed)
         t, f = (_additive_parts(arg, names, fixed, mod, neutral) for arg in x.args[2:3])

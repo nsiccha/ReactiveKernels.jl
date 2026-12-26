@@ -215,7 +215,7 @@ counts = [len(jax.make_jaxpr(m.kernel)(jnp.ones(n), jnp.ones(n), jnp.ones(n)).ja
           for n in (1, 19, 73)]
 assert counts[0] > 0 and len(set(counts)) == 1, counts
 """)
-            @test success(`$RK_JAX_PYTHON $driver $module_path`)
+            @test rk_jax_passes(`$driver $module_path`)
         end
     end
 end

@@ -1806,7 +1806,7 @@ end
                     assert tuple(map(float, jax.jit(multiple.both)(**prepared))) == (expected, 2 * expected)
                     np.testing.assert_array_equal(x, original)
                 """
-            @test success(`$RK_JAX_PYTHON -c $program`)
+            @test rk_jax_passes(`-c $program`)
         end
     end
 end

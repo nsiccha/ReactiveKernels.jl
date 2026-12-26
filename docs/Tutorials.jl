@@ -2,7 +2,6 @@ module Tutorials
 
 using Base64, Markdown, SHA, TOML
 using ReactiveKernels
-using AlgebraOfVega
 using Documenter, DocumenterVitepress
 
 const ROOT = @__DIR__
@@ -16,7 +15,6 @@ function DocumenterVitepress.vitepress_assets(::BuildAssets)
     # The writer moves executed outputs into .documenter before this hook.
     generated = joinpath(ROOT, "build", ".documenter", "generated-assets")
     mkpath(generated)
-    cp(AlgebraOfVega.vega_vendor_dir(), joinpath(generated, "aov"); force=true)
     for folder in ("receipts", "page-files")
         cp(joinpath(ROOT, "build", ".documenter", folder), joinpath(generated, folder); force=true)
     end
@@ -33,23 +31,6 @@ Base.show(io::IO, ::MIME"text/html", result::HTMLResult) =
     print(io, "<div data-rk-html=\"", base64encode(result.html), "\"></div><script></script>")
 
 html(content) = HTMLResult(sprint(show, MIME"text/html"(), content; context=:limit => false))
-escape_html(s) = replace(string(s), '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;")
-render_nodes(nodes) = join(sprint(show, MIME"text/html"(), node) for node in nodes)
-
-function figure(spec, id, caption)
-    head = render_nodes(figure_assets())
-    themed = spec * config(width=520, height=300, theme=:host,
-        config=(; axis=(; labelFontSize=13, titleFontSize=14)))
-    plot = sprint(show, MIME"text/html"(), vdraw(themed,
-        scales(Color=(; palette=["#2a78d6", "#eb6834"])); id=String(id)))
-    return HTMLResult(head * "<figure class=\"rk-tutorial-figure\">" * plot *
-        "<figcaption>" * escape_html(caption) * "</figcaption></figure>")
-end
-
-# AoV owns its runtime and theme behavior. The build copies these vendor assets
-# through the public vega_head/vega_vendor_dir surface, never into tracked files.
-# GitHub Pages filters underscore-prefixed directories during Jekyll processing.
-figure_assets() = AlgebraOfVega.vega_head(; source=:vendor, base="./aov", runtime=:linked)
 
 function generated(kernel)
     print(Base.remove_linenums!(deepcopy(code_expr(kernel))))

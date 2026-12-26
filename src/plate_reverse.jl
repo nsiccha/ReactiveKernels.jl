@@ -907,7 +907,7 @@ Base.@nospecializeinfer function _pr_expression_cut(ex, mod, args, flags, @nospe
     body = _pr_tail_value(ex.args[2])
     _inline_contains_return(body) && return nothing
     body = _pr_source_body(body, Dict{Symbol,Symbol}(n => n for n in names), Dict{Symbol,Any}(), mod)
-    values = Dict{Symbol,Any}(n => v for (n,(v,_)) in _zip(names, known))
+    values = _dict_from(Dict{Symbol,Any}, (n => v for (n,(v,_)) in _zip(names, known)))
     inputs = names[length(known)+1:end][collect(flags)]
     seed = gensym(:seed)
     sweep = _pr_scalar_reverse(body, inputs, mod; seed, values, prefix = gensym(:source))
@@ -4300,7 +4300,8 @@ end
 # whose driver keeps them (`_ADExemplarRun.Driver`). `calls` collects each
 # call's operand expressions.
 function _pr_noting_plates!(calls::Vector{Vector{Any}}, node)
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     call = node.head === :(=) ? node.args[2] : node
     if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
         push!(calls, call.args[2:end])

@@ -403,7 +403,10 @@ using LogExpFunctions: log1pexp
 end
 
 @kernel standard_cauchy() = begin
-    logpdf(z::Float64)::Float64 = -log(π) - log1p(z^2)
+    # `log1p(z^2)` as written wherever `z^2` is finite. Where the square
+    # overflows (from about `|z|` = 1.3e154) the density is still finite, and
+    # `log1p(z^2)` is `2log|z|` to the last bit.
+    logpdf(z::Float64)::Float64 = -log(π) - (z^2 < Inf ? log1p(z^2) : 2 * log(abs(z)))
     cdf(z::Float64)::Float64 = 0.5 + atan(z) / π
     ccdf(z::Float64)::Float64 = 0.5 - atan(z) / π
     logcdf(z::Float64)::Float64 =

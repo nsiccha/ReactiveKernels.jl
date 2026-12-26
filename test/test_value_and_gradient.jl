@@ -13,6 +13,7 @@ using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Spe
 import ReactiveKernelsJS
 import Eigen_jll
 include("jax_python.jl")
+include("cpp_test_helpers.jl")
 # A portable source with a matrix-vector product includes <Eigen/Core>
 # (`packages/ReactiveKernelsCpp/src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.
 const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
@@ -449,11 +450,13 @@ end
     end
 
     (; clang, opt, plugin) = cpp_library_tools()
+    flags, boost = cpp_boost(DIGAMMA_HEADER; compiler = clang)
     if any(isnothing, (clang, opt, plugin))
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    elseif !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
     else
-        boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-        flags = isempty(boost) ? String[] : ["-isystem", boost]
+        export_flags = replace(flags, "-isystem" => "--isystem")
         mktempdir() do dir
             library = cpp_library(join(sources); dir, name = "vg", flags)
             file, ir = joinpath(dir, "vg.cpp"), read(joinpath(dir, "vg.enzyme.ll"), String)
@@ -467,7 +470,7 @@ end
                 # The maintained exporter's plain C needs no Enzyme to compile.
                 export_py = joinpath(@__DIR__, "..", "benchmark", "cpp_export", "export.py")
                 out = joinpath(dir, "export")
-                run(`python3 $export_py $file $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe $(isempty(boost) ? String[] : ["--isystem", boost])`)
+                run(`python3 $export_py $file $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe $export_flags`)
                 cc = something(Sys.which("clang-21"), Sys.which("cc"))
                 exported = joinpath(dir, "exported." * Libdl.dlext)
                 run(`$cc -O2 -fPIC -shared $(joinpath(out, "kernel.c")) -lm -o $exported`)
@@ -482,7 +485,7 @@ end
                     @test_skip "the pooled export needs Linux and libEnzyme e1fb0f5d or later"
                 else
                     pooled = joinpath(dir, "export-pool")
-                    run(`python3 $export_py $file $pooled --clang $clang --opt $opt --enzyme $plugin --cbe $cbe --enzyme-option=-enzyme-pool-allocations $(isempty(boost) ? String[] : ["--isystem", boost])`)
+                    run(`python3 $export_py $file $pooled --clang $clang --opt $opt --enzyme $plugin --cbe $cbe --enzyme-option=-enzyme-pool-allocations $export_flags`)
                     @test occursin("\"enzyme_options\": [\n    \"-enzyme-pool-allocations\"\n  ]",
                         read(joinpath(pooled, "manifest.json"), String))
                     @test occursin("__enzyme_pool1_alloc(", read(joinpath(pooled, "kernel.c"), String))

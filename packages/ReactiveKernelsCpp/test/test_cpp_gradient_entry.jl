@@ -8,6 +8,7 @@ module CppGradientEntryTests
 # `digamma` uses Boost.Math).
 using ReactiveKernels, ReactiveKernelsCpp, SpecialFunctions, Test, Libdl
 import Eigen_jll
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel ge_model(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin
     lp = begin
@@ -309,8 +310,11 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
         return
     end
-    boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-    flags = isempty(boost) ? String[] : ["-isystem", boost]
+    flags, boost = cpp_boost(DIGAMMA_HEADER; compiler = cpp_library_tools().clang)
+    if !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
+        return
+    end
     append!(flags, ["-isystem", joinpath(Eigen_jll.artifact_dir, "include", "eigen3")])
     # Compiles `source` as one translation unit, runs static Enzyme on it and
     # links the result into a library `name` in `dir`. The unit's IR before

@@ -36,7 +36,7 @@ end
             host = joinpath(@__DIR__, "fixtures", "cpp_nested_outputs.c")
             run(`$cc -std=c11 -Wall -Wextra -Werror -I$dir -c $host -o $dir/host.o`)
             run(`$cxx -std=c++17 -O2 -fno-exceptions $dir/kernel.cpp $dir/host.o -o $dir/check`)
-            @test success(`$dir/check`)
+            @test success(pipeline(`$dir/check`; stdout, stderr))
         end
     end
 end

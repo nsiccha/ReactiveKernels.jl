@@ -500,7 +500,10 @@ end
             e
         end
         @test err isa ReactiveKernels.JAXEmissionError
-        @test occursin(expected, sprint(showerror, err))
+        message = sprint(showerror, err)
+        @test occursin(expected, message)
+        # It quotes what the author wrote, not a name the compiler made.
+        @test !occursin("##", message)
     end
 end
 

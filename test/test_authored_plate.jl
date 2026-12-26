@@ -1764,7 +1764,9 @@ function _generated_code_text(kernel)
     join(parts, "\n")
 end
 _unguarded(kernel) = (code = _generated_code_text(kernel);
-    !occursin("_authored_plate_is_axis", code) && !occursin("plate_first", code) &&
+    !occursin("_authored_plate_is_axis", code) &&
+    # The guard's variable, not `_plate_first_cell`, which gives the first cell of a plate.
+    !occursin(r"(?<!_)plate_first", code) &&
     !occursin("plate_previous", code))
 # The generated body with gensym counters and the argument line removed: a
 # bound port is a constant line instead of an argument.

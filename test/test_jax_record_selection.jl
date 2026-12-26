@@ -179,7 +179,7 @@ end
             write(records,jax_source(padded_nested;have=(:x,:rows),data=(:rows,),functions=(value=:value,)))
             write(nested,jax_source(nesting_write;have=(:x,:indices,:y,:w0),data=(:indices,:y,:w0),functions=(value=:value,)))
             script=joinpath(@__DIR__,"jax_record_selection.py")
-            @test success(`$RK_JAX_PYTHON $script $records $nested`)
+            @test rk_jax_passes(`$script $records $nested`)
         end
     else
         @test_skip false

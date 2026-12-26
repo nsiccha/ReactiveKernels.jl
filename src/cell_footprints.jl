@@ -151,7 +151,7 @@ function _footprint_splat(code, i)
     Meta.isexpr(call, :call, 5) && call.args[4] === prefix &&
         _pr_ir_callee(code, call.args[1]) === Core._apply_iterate &&
         _pr_ir_callee(code, call.args[2]) === Base.iterate || return nothing
-    count(==(prefix), call.args) == 1 || return nothing
+    _count_of(a -> a === prefix, call.args) == 1 || return nothing
     for (j, st) in pairs(code.code)
         j == i + 1 && continue
         rhs = Meta.isexpr(st, :(=)) ? st.args[2] : st
@@ -210,7 +210,7 @@ end
 function _footprint_unused_view(r, j, input_types)
     call = _cell_helper_call(r, input_types; stable = true, is_bound = Returns(true))
     call === nothing && return false
-    positions = findall(a -> a.expr === call.params[j], call.args)
+    positions = _positions_of(a -> a.expr === call.params[j], call.args)
     length(positions) == 1 || return false
     _footprint_unused(call.f, Any[a.type for a in call.args], only(positions))
 end

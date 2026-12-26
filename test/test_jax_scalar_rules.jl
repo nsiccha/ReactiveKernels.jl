@@ -187,7 +187,7 @@ for f, q in ((guarded.kernel, -u), (mixed.kernel, u)):
     else:
         raise AssertionError("the active negative square root must fail")
 """)
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "branches.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "branches.py"))`; dir); stdout, stderr))
         end
         native = prepare(JAXScalarRuleTests.guarded_fraction; have=(:u,), want=:value)
         for u in ([1.5, 0.5, 0.3], [2.5, 1.5, 0.8], [0.7, 3.0, 0.55])

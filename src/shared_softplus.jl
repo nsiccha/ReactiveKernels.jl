@@ -227,9 +227,8 @@ const _VECTOR_DOUBLES = Ref(0)
 function _vector_doubles()
     doubles = _VECTOR_DOUBLES[]
     doubles == 0 || return doubles
-    io = IOBuffer()
-    InteractiveUtils.code_llvm(io, _vector_softplus_probe, Tuple{Vector{Float64}}; debuginfo = :none)
-    widths = (parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", String(take!(io))))
+    code = _llvm_code(_vector_softplus_probe, Tuple{Vector{Float64}})
+    widths = (parse(Int, m.captures[1]) for m in eachmatch(r"<(\d+) x double>", code))
     _VECTOR_DOUBLES[] = maximum(widths; init = 1)
 end
 
@@ -245,11 +244,8 @@ function _vector_folds()
     folds = _VECTOR_FOLDS[]
     folds == 0 || return folds == 1
     view_type = SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true}
-    io = IOBuffer()
-    InteractiveUtils.code_llvm(io, _direct_fill_folded!,
-        Tuple{Vector{Float64},_DirectCall{typeof(_vector_log1pexp),Tuple{view_type}},Base.OneTo{Int}};
-        debuginfo = :none)
-    vector = occursin(r"<\d+ x double>", String(take!(io)))
+    vector = occursin(r"<\d+ x double>", _llvm_code(_direct_fill_folded!,
+        Tuple{Vector{Float64},_DirectCall{typeof(_vector_log1pexp),Tuple{view_type}},Base.OneTo{Int}}))
     _VECTOR_FOLDS[] = vector ? 1 : 2
     vector
 end

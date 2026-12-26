@@ -1638,7 +1638,7 @@ function _cell_operand_rank(r::Recipe, f::_CellForm, static_type)
         n = part.kind === :transposed ?
             let T = static_type(r.inputs[part.input])
                 T isa Type && T <: Number ? 0 : T isa Type && T <: AbstractVector ? 2 : nothing
-            end : 1 + count(t -> t isa Colon, part.tail)
+            end : 1 + _count_of(t -> t isa Colon, part.tail)
         n === nothing && return nothing
         rank = max(rank, n)
     end
@@ -2029,7 +2029,7 @@ _cell_capture_body(op, n) = nothing
 function _cell_capture_body(op::_AuthoredScanOp, n)
     atomic = typeof(op).parameters[2]
     last = n - _scan_has_history(op)
-    iterated = count(i -> !(i in atomic), 2:last)
+    iterated = _count_of(i -> !(i in atomic), 2:last)
     shared = [i for i in 2:last if i in atomic]
     pairs = _runtime_collect(1 + iterated + j => i for (j, i) in enumerate(shared))
     (op.kernel.plan, pairs, true)

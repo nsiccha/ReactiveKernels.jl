@@ -209,7 +209,7 @@ counts = [regions(jax.make_jaxpr(m.kernel)(jnp.ones(n), jnp.ones(n))) for n in (
 assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
 print('batched trace equation counts:', counts)
 """)
-            @test success(`$RK_JAX_PYTHON $driver $module_path`)
+            @test rk_jax_passes(`$driver $module_path`)
         end
     end
 end

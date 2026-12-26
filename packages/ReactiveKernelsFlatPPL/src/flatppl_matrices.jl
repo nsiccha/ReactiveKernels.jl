@@ -64,6 +64,9 @@ end
 # its cells is not fixed, but the length of an array is. So a shared row count
 # reaches the cell as the vector 1:rows, built outside the plate.
 function row_numbers!(ctx, rows)
+    if standalone_step(ctx) && !step_size(ctx, rows)
+        return step_range!(ctx, Term("1", Int, nothing, (1, 1)), rows).code
+    end
     (!haskey(ctx, :cell) || is_size(ctx, rows)) && return "indicesof(zeros($rows))"
     count = outside_cell(ctx, rows)
     count === nothing && unsupported("an array formed in a cell needs its length from an array size, " *
@@ -73,21 +76,25 @@ function row_numbers!(ctx, rows)
     slot === nothing && (slot = length(push!(ctx.cell.actual, actual)))
     "arg$slot"
 end
-fixed_length!(ctx, n) = !haskey(ctx, :cell) || is_size(ctx, n) ? check_size(ctx, n) :
+function fixed_length!(ctx, n)
+    needs_axis = standalone_step(ctx) ? !step_size(ctx, n) : haskey(ctx, :cell) && !is_size(ctx, n)
+    needs_axis || return check_size(ctx, n)
     Term("lengthof($(row_numbers!(ctx, n)))", Int, nothing, n.bounds)
-# The same integer in the scope around the plate, or `nothing`.
-function outside_cell(ctx, n)
-    haskey(ctx.cell.shared, n) && return ctx.cell.shared[n]
+end
+# Rebuild an integer in the caller's scope using only shared operands.
+outside_cell(ctx, n) = outside(ctx, ctx.cell, n)
+function outside(ctx, scope, n)
+    haskey(scope.shared, n) && return scope.shared[n]
     occursin(r"^\d+\z", n.code) && return n
     source = get(ctx.values, n, nothing)
     source isa Deferred || return nothing
     if source.f === prod
-        x = get(ctx.cell.shared, only(source.args), nothing)
-        return x === nothing ? nothing : prod!(ctx.cell.parent, x)
+        x = get(scope.shared, only(source.args), nothing)
+        return x === nothing ? nothing : prod!(scope.parent, x)
     end
     any(f -> f === source.f, (+, -, *, div, min, max)) || return nothing
-    args = map(x -> outside_cell(ctx, x), source.args)
-    any(isnothing, args) ? nothing : scalar!(ctx.cell.parent, source.f, args)
+    args = map(x -> outside(ctx, scope, x), source.args)
+    any(isnothing, args) ? nothing : scalar!(scope.parent, source.f, args)
 end
 
 # Julia multiplies the transpose of a vector by a vector to a scalar, but a

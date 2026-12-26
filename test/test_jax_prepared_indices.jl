@@ -127,7 +127,7 @@ else:
     raise AssertionError("an evaluated invalid index cell must raise")
 """)
             end
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`; dir); stdout, stderr))
         end
     end
 end

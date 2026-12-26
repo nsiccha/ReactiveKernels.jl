@@ -197,7 +197,7 @@ for fn in (rows.kernel, jax.grad(rows.kernel)):
     print('dynamic guard trace equation counts:', counts)
 print('dynamic positional guards: values, errors, one trace, ordinary AD, empty/ragged inputs passed')
 """)
-            @test success(`$RK_JAX_PYTHON $driver`)
+            @test rk_jax_passes(`$driver`)
         end
     end
 end
@@ -330,7 +330,7 @@ for f in (model.value, jax.grad(model.value)):
     assert counts[-1] <= counts[-2], counts
     print('static guard trace equation counts:', counts)
 """)
-            @test success(`$RK_JAX_PYTHON $driver`)
+            @test rk_jax_passes(`$driver`)
         end
     end
 end

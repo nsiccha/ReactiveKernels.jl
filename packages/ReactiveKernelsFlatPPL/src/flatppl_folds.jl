@@ -1,17 +1,27 @@
 # Julia div truncates toward zero. FlatPPL div floors, so a negative
 # non-integral quotient needs one more unit. Neither operand passes
 # through floating point, even when the quotient is used as an index.
-function quotient!(ctx, a, b, n)
-    a.element === b.element === Int || unsupported("div requires two Int operands")
-    a.bounds !== nothing && b.bounds !== nothing || unsupported("unverified div operands")
+function integer_division!(ctx, f, a, b, n)
+    a.element === b.element === Int || unsupported("$f requires two Int operands")
+    a.bounds !== nothing && b.bounds !== nothing || unsupported("unverified $f operands")
     lo, hi = b.bounds
     divisors = b.bounds
     if lo <= 0 <= hi
         raw = get(ctx.indices, mapped(b, false), nothing)
-        raw === nothing && unsupported("div divisor may be zero")
-        any(iszero, raw) && unsupported("div by zero")
+        raw === nothing && unsupported("$f divisor may be zero")
+        any(iszero, raw) && unsupported("$f by zero")
         # In a signed column the largest magnitudes can occur next to zero.
         divisors = raw
+    end
+    dot = n === nothing ? "" : "."
+    adjust = "((a < 0) != (b < 0)) && (mod(a, b) != 0)"
+    if f === rem
+        # Julia's remainder has the dividend's sign. Take one divisor
+        # off the modulus exactly when the quotient needs the extra unit.
+        bound = maximum(v -> v < 0 ? -(v + 1) : v - 1, b.bounds)
+        bounds = (max(-bound, min(0, first(a.bounds))), min(bound, max(0, last(a.bounds))))
+        name = once!(id -> "$id(a, b) = mod(a, b) - ifelse($adjust, b, 0)", ctx, :rem)
+        return Term("$name$dot($a, $b)", Int, n, bounds)
     end
     first(a.bounds) == typemin(Int) && lo <= -1 <= hi && unsupported("div may overflow Int")
     bounds = extrema(div(i,j) for i in a.bounds for j in divisors)
@@ -20,9 +30,7 @@ function quotient!(ctx, a, b, n)
     is_size(ctx, a) && is_size(ctx, b) &&
         return Term("div($a, $b)", Int, nothing, bounds)
     name = "$(ctx.name)_div$(length(ctx.definitions)+1)"
-    push!(ctx.definitions, "$name(a, b) = div(a, b) + " *
-          "ifelse(((a < 0) != (b < 0)) && (mod(a, b) != 0), 1, 0)")
-    dot = n === nothing ? "" : "."
+    push!(ctx.definitions, "$name(a, b) = div(a, b) + ifelse($adjust, 1, 0)")
     Term("$name$dot($a, $b)", Int, n, bounds)
 end
 

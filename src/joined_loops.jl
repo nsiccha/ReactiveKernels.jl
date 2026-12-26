@@ -368,16 +368,7 @@ end
 
 # --- the statements in their new order ----------------------------------------
 
-"""
-    _nonalloc_joined_loops!(prog, types, recipes, constants, body) -> body
-
-`body` with the elementwise steps and the sums over the same vectors in one
-loop, or `body` itself when nothing joins.
-"""
-function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
-                                 constants, body::Expr)
-    any(op -> op isa _MaterializeStep, prog.ops) || return body
-    definitions = _nonalloc_table_definitions(body)
+function _joined_context(prog, types, recipes, constants, body, definitions)
     typed = copy(types)
     for (name, value) in definitions
         j = _nonalloc_step_index(value, length(prog.ops))
@@ -391,8 +382,21 @@ function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, re
     end
     same = Dict{Symbol,Symbol}(name => value for (name, value) in definitions
         if value isa Symbol && (haskey(definitions, value) || !(value in assigned)))
-    ctx = _JoinedContext(prog, recipes,
+    _JoinedContext(prog, recipes,
         ex -> _nonalloc_static_type(ex, typed, definitions, constants, prog.ops), typed, same, Dict{Int,Int}(), Set{Symbol}())
+end
+
+"""
+    _nonalloc_joined_loops!(prog, types, recipes, constants, body) -> body
+
+`body` with the elementwise steps and the sums over the same vectors in one
+loop, or `body` itself when nothing joins.
+"""
+function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
+                                 constants, body::Expr)
+    any(op -> op isa _MaterializeStep, prog.ops) || return body
+    definitions = _nonalloc_table_definitions(body)
+    ctx = _joined_context(prog, types, recipes, constants, body, definitions)
     _joined_private!(ctx, body.args, definitions)
     written = _joined_early_sums(ctx, body.args, definitions)
     statements, joined = Any[], false
@@ -570,7 +574,8 @@ function _joined_segment!(statements, ctx::_JoinedContext, all_, range, definiti
 end
 
 # One loop's statements: its buffers, the loop, and the names of its results.
-function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNode}, stored)
+function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNode}, stored;
+                        destination = nothing)
     if length(group) == 1
         node = only(group)
         push!(statements, node.array === nothing ? Expr(:(=), node.name, node.statement) : node.statement)
@@ -593,11 +598,18 @@ function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNo
     sized = map(x -> _symbol_in(x, vectors) ? x : nothing, operands)
     arrays = map(enumerate(steps)) do (k, node)
         node.name in stored || return nothing
+        length_ = Expr(:call, here(:_joined_rows_of), loop, Val(k), rows, sized...)
+        if destination !== nothing
+            # A writer supplies the only stored array. Check even when one
+            # of the sources expands from a singleton before any inbounds store.
+            push!(statements, Expr(:call, here(:_into_check_axes), destination,
+                                   Expr(:call, GlobalRef(Base, :OneTo), length_)))
+            return destination
+        end
         j = _step!(ctx.prog, _CollectStep{node.T,1}(), _nonalloc_slot(node.array))
         ctx.moved[_nonalloc_step_index(node.statement.args[2], length(ctx.prog.ops))] = j
         buffer = gensym(:joined_array)
-        push!(statements, Expr(:(=), buffer, _step_call(j,
-            Expr(:call, here(:_joined_rows_of), loop, Val(k), rows, sized...), vectors..., others...)))
+        push!(statements, Expr(:(=), buffer, _step_call(j, length_, vectors..., others...)))
         buffer
     end
     push!(statements, Expr(:(=), result, Expr(:call, here(:_joined_run!), loop, rows, arrays..., operands...)))

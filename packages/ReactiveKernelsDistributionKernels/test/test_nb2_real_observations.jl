@@ -5,6 +5,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: negative_bin
 using DifferentiationInterface: AutoEnzyme, gradient
 import Distributions as D
 import Enzyme, SpecialFunctions
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel scalar_density(observed::Float64, mu::Float64, phi::Float64) =
     negative_binomial2(mu, phi).logpdf(observed)
@@ -104,8 +105,9 @@ end
 
 @testset "NB2 real observations in compiled C++" begin
     compiler = Sys.which("c++")
-    if compiler === nothing
-        @test_skip "a C++17 compiler is required"
+    boost_flags, boost = cpp_boost(DIGAMMA_HEADER; compiler)
+    if !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
     else
         for runtime in (:exceptions, :portable)
             source = cpp_source(scalar_density; name = :nb2_real, runtime)
@@ -113,9 +115,7 @@ end
                 file = joinpath(dir, "nb2.cpp")
                 library = joinpath(dir, "nb2." * Libdl.dlext)
                 write(file, source)
-                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
-                boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-                isempty(boost) || append!(flags, ["-isystem", boost])
+                flags = [boost_flags; runtime === :portable ? ["-fno-exceptions"] : String[]]
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
                 handle = Libdl.dlopen(library)
                 try

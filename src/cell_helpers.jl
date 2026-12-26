@@ -374,7 +374,9 @@ function _cell_arithmetic_form(r::Recipe, input_types; outlined = false)
     # rows and a number (`_cell_elementwise_arithmetic`) whole.
     arrays = hasproperty(arithmetic, :arrays) ? positions[arithmetic.arrays] : positions
     roles = fill(:whole, length(r.inputs))
-    roles[arrays] .= :leaf
+    for k in arrays
+        roles[k] = :leaf
+    end
     _CellForm(:array_arithmetic, roles, zeros(Int, length(roles)), arrays, 0,
         [Int[] for _ in roles], Any[], [Int[] for _ in roles],
         (; f = arithmetic.f, positions, types = arithmetic.types))

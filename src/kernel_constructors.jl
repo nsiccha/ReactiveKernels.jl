@@ -629,6 +629,7 @@ _build_call_slot(x) = Meta.isexpr(x, :call, 2) &&
 
 struct _BuildRecipeOperand
     index::Int
+    ports::Vector{Symbol}
 end
 
 # Metadata can contain the entire authored plate, including calls inside its
@@ -661,7 +662,10 @@ function _bind_build_calls(x, seen)
         slot = _build_call_slot(x.args[5])
         if slot !== nothing
             push!(seen, slot.index)
-            args[5] = QuoteNode(_BuildRecipeOperand(slot.index))
+            # Expansion gave each argument a port, including literals. Keep
+            # the names the recipe reads, not the replay's placeholder names.
+            ports = Symbol[args[9].value.args[2:end]...]
+            args[5] = QuoteNode(_BuildRecipeOperand(slot.index, ports))
         end
         if args[9] isa QuoteNode && args[9].value isa Expr && _has_build_call(args[9])
             args[9] = QuoteNode(_BuildRecipeSource(args[9].value))
@@ -1405,9 +1409,9 @@ function _current_build_form(mod, definition)
     _construction_form(mod, _kernel_definition_construction(mod, definition), NamedTuple())
 end
 
-function _current_build_operation(mod, rhs, @nospecialize(f))
+function _current_build_operation(mod, callee, deps, @nospecialize(f))
     f isa KernelSpec && return f
-    deps = Symbol[rhs.args[2:end]...]
+    rhs = Expr(:call, callee, deps...)
     op = _kernel_operation(rhs, deps, Set(deps); mod)
     args = Any[]
     form = _constructor_form(op, args, Set{Symbol}(), mod, :stage)
@@ -1422,7 +1426,7 @@ function _replay_build(entry::_BuildConstructor, mod, calls)
             args[i] = _build_recipe_source(slot.source, calls)
         else
             rhs, f = calls[slot.index]
-            args[i] = _current_build_operation(mod, rhs, f)
+            args[i] = _current_build_operation(mod, first(rhs.args), slot.ports, f)
         end
     end
     # The program of the last replay with these dynamic operands and bindings

@@ -7,6 +7,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
 import Enzyme, SpecialFunctions
 import DifferentiationInterface as DI
 include("../../../test/jax_python.jl")
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel crp_density(alpha::Float64, observed::Vector{Int}, n::Int) = begin
     value = chinese_restaurant_process(alpha, n).logpdf(observed)
@@ -195,20 +196,19 @@ end
 
 @testset "Chinese restaurant process: C++" begin
     compiler = Sys.which("c++")
+    # `logrising` brings in Boost.Math's digamma.
+    boost_flags, boost = cpp_boost(DIGAMMA_HEADER; compiler)
     native = prepare(crp_density)
     for runtime in (:exceptions, :portable)
         source = cpp_source(crp_density; name = :crp, runtime)
         @test occursin("for (", source)
         # No branch token is left (`test_cpp_rule_adapters.jl`); no compiler needed.
         @test !occursin(r"[\x01\x02]", source)
-        compiler === nothing && (@test_skip false; continue)
+        boost || (@test_skip cpp_boost_skip(DIGAMMA_HEADER); continue)
         mktempdir() do dir
             file, library = joinpath(dir, "crp.cpp"), joinpath(dir, "crp." * Libdl.dlext)
             write(file, source)
-            # `logrising` brings in Boost.Math's digamma; see `test_cpp_digamma.jl`.
-            boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-            flags = isempty(boost) ? String[] : ["-isystem", boost]
-            runtime === :portable && push!(flags, "-fno-exceptions")
+            flags = [boost_flags; runtime === :portable ? ["-fno-exceptions"] : String[]]
             run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
             handle = Libdl.dlopen(library)
             try

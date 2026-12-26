@@ -67,9 +67,8 @@ end
     else
         native = prepare(integer_special; want = :result)
         native_digamma = prepare(integer_digamma; want = :result)
-        digamma_header = "boost/math/special_functions/digamma.hpp"
-        boost_flags, boost = cpp_boost(digamma_header)
-        boost || @test_skip cpp_boost_skip(digamma_header)
+        boost_flags, boost = cpp_boost(DIGAMMA_HEADER)
+        boost || @test_skip cpp_boost_skip(DIGAMMA_HEADER)
         for runtime in (:exceptions, :portable)
             portable = runtime === :portable
             source = cpp_source(integer_special; want = :result, name = :integer_special, runtime)

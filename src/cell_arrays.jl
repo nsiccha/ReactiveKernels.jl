@@ -492,7 +492,8 @@ end
 
 # The index vectors of the gathers in `statements` when they are the only
 # readers of the value statement `i` makes under `names`, and each is known
-# there; otherwise `nothing`. `assigned` counts each name's assignments.
+# there; otherwise `nothing`. An index must be an input or have its only
+# assignment before the source is stored.
 function _cell_array_gather_indices(statements, i, names, aliases, assigned)
     indices = Symbol[]
     for (k, other) in enumerate(statements)
@@ -503,9 +504,8 @@ function _cell_array_gather_indices(statements, i, names, aliases, assigned)
                 rhs.args[2] isa Symbol && _symbol_in(rhs.args[2], names)
             index = rhs.args[3]
             index isa Symbol && !_symbol_in(index, names) || return nothing
-            count = _symbol_get(assigned, index, 0)
-            count == 0 || count == 1 && _any_of(s -> _assignment_symbol(s) === index,
-                                                @view statements[1:i-1]) || return nothing
+            definition = _symbol_get(assigned, index, nothing)
+            definition === nothing || 0 < definition < i || return nothing
             _symbol_in(index, indices) || push!(indices, index)
         elseif _nonalloc_entry_reads(other, names) > 0
             return nothing
@@ -527,17 +527,30 @@ function _cell_array_statement_aliases!(names::Set{Symbol}, statements, i, assig
             alias === nothing && continue
             _symbol_in(other.args[2], names) || continue
             _nonalloc_plate_marker(alias) && continue
-            get(assigned, alias, 0) == 1 || continue
+            assigned[alias] == k || continue
             push!(aliases, k); push!(names, alias); grew = true
         end
     end
     aliases
 end
+
+# Statement number for each name assigned exactly once at top level. Zero
+# marks repeated or nested assignments. An absent name is treated as an
+# input, so include indices that a plate assigns inside a block.
 function _cell_array_assignments(statements)
     assigned = Dict{Symbol,Int}()
-    for stmt in statements
+    nested = Set{Symbol}()
+    for (i, stmt) in enumerate(statements)
         name = _assignment_symbol(stmt)
-        name === nothing || (assigned[name] = get(assigned, name, 0) + 1)
+        if name === nothing
+            _body_assigned_anywhere!(nested, stmt)
+        else
+            assigned[name] = haskey(assigned, name) ? 0 : i
+            _body_assigned_anywhere!(nested, stmt.args[2])
+        end
+    end
+    for name in nested
+        assigned[name] = 0
     end
     assigned
 end
@@ -572,7 +585,7 @@ function _store_gathered_cells(ast::Expr)
         name = _assignment_symbol(stmt)
         name === nothing && continue
         rhs = stmt.args[2]
-        assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
+        assigned[name] == i && Meta.isexpr(rhs, :call, 2) &&
             rhs.args[1] == _cell_array_ref(:_cell_array_broadcast) || continue
         names = Set([name::Symbol])
         aliases = _cell_array_statement_aliases!(names, statements, i, assigned)
@@ -593,8 +606,8 @@ end
 function _store_spread_cells(statements, assigned)
     result = nothing
     for (raw, (name, others)) in _plate_argument_sources(statements)
-        i = findfirst(s -> _assignment_symbol(s) === name, statements)
-        i !== nothing && assigned[name] == 1 && Meta.isexpr(statements[i].args[2], :call, 2) &&
+        i = get(assigned, name, 0)
+        i > 0 && Meta.isexpr(statements[i].args[2], :call, 2) &&
             statements[i].args[2].args[1] == _cell_array_ref(:_cell_array_broadcast) || continue
         result === nothing && (result = copy(statements))
         k = findfirst(s -> _assignment_symbol(s) === raw, result)

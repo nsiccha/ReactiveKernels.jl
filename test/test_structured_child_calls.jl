@@ -211,7 +211,7 @@ for name in ('swapped', 'snapshots', 'endpoint_swapped', 'assigned', 'guarded'):
         assert len(set(sizes)) == 1, sizes
 print('structured child-call JAX parity and runtime iteration passed')
 """)
-            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+            @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
         end
     end
 end
@@ -386,7 +386,7 @@ for name, reference in references.items():
                                        reference(x, y, n))
 print('no-argument child JAX values passed')
 """)
-            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+            @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
         end
     end
 end

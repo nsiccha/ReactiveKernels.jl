@@ -186,6 +186,29 @@ RK refuses a function that holds captured values, because they would be
 missing from the source. Make them inputs of the kernel, or build the function
 with `ReactiveKernels.compile_helper`, whose captures become constants.
 
+## Share a range across scan steps
+
+A step can read `x[1:m]` when all steps share the positive integer `m`.
+The same holds for `x[1:(m + 1)]` and `x[1:prod(n)]` with a whole integer
+input vector `n`. Supply the integers as data that FlatPPL knows when it
+compiles. RK checks the indices on each binding and builds the range once
+where the scan is called.
+
+```@example flatppl_branches
+@kernel prefixes(m::Int, x::Vector{Float64}, z::Vector{Float64}) = begin
+    out = scan(z; init=0.0) do carry, a
+        y = carry * a + sum(x[1:m])
+        (y, y)
+    end
+end
+d = (; m=2, x=[0.3, 0.4, 0.5, 0.9], z=[1.0, 2.0, 0.4])
+print(ReactiveKernels.flatppl_source(prefixes, d; want=:out))
+```
+
+An endpoint taken from the current step can change the number of entries
+from one step to the next. FlatPPL needs a fixed size, even if the endpoints
+happen to agree in one data set.
+
 ## Several series in one history
 
 A scan with `history=` can hold several series in one vector. Compute each
@@ -247,8 +270,8 @@ print(forward_src)
 The carry keeps its length in every step. One text serves every number of steps
 and states. `hmm_logdensity` and `hmm_log_weights_logdensity` of
 ReactiveKernelsDistributionKernels translate in the same way. Julia runs another
-recursion there, which stores its steps in a history. RK refuses these laws in
-a plate, and a transition matrix for each step.
+recursion there, which stores its steps in a history. Use one transition matrix
+for all steps.
 
 In `hmm_logdensity`, an initial or transition weight of zero can have a large
 derivative. For example, with initial weights `[1.0, 0.0]` and one row of log
@@ -256,6 +279,32 @@ emissions `[-701.0 0.0]`, the log density is `-701` and the derivative in the
 second weight is `exp(701)`. At `-710` that derivative overflows `Float64`.
 The log density stays finite, but other entries of the gradient can become
 `NaN`. Check the whole gradient for finite values before using it.
+
+## Start the law again for each series
+
+Use a plate for several nonempty series with the same initial weights and
+transition matrix. The series can have different lengths. In this example
+each row holds the log emission weights of one observation across the states.
+
+```@example flatppl_branches
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
+@kernel series_scores(y::Vector{Vector{Float64}}, mu::Vector{Float64},
+                      A::Matrix{Float64}, p::Vector{Float64}) = begin
+    scores = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
+series_data = (y=[[0.2, 0.4], [1.0]], mu=[0.0, 1.0],
+               A=[0.7 0.3; 0.0 1.0], p=[0.5, 0.5])
+scores_src = ReactiveKernels.flatppl_source(series_scores, series_data; want=:scores)
+@assert scores_src.dims == (2,)
+ReactiveKernels.flatppl_segments(series_data.y)
+```
+
+Pass this record as `y` in FlatPPL. One scan visits the rows in series order,
+starts from `p` at each boundary and returns the last score of each series.
+For log weights use `Laws.hmm_log_weights_logdensity(E, logA, logp)`.
 
 If a graph has several `@recipe` producers for a value, RK takes the cheapest
 one, as for a prepared kernel. A producer whose scan reads its own outputs

@@ -230,9 +230,14 @@ end
     law = prepare(hmm_logdensity)
     twin = prepare(hmm_log_weights_logdensity)
     backend = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    # One gradient for all cases of the same sizes.
+    prepared = Dict{Any,Any}()
     gradients(f, args) = map(((:log_emissions, 1), (:transition, 2), (:initial, 3))) do (active, position)
         f === law || (active = (:log_emissions, :log_transition, :log_initial)[position])
-        ad_gradient(prepare_ad(f, backend, args...; active), args...)
+        gradient = get!(prepared, (f === law, active, size.(args), typeof.(args))) do
+            prepare_ad(f, backend, args...; active)
+        end
+        copy(ad_gradient(gradient, args...))
     end
     function agrees(log_emissions, transition, initial)
         expected = twin(log_emissions, log.(transition), log.(initial))

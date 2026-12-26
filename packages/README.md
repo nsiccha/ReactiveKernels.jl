@@ -75,6 +75,11 @@ ReactiveKernels, its extensions and the local packages. Run just the
 piracy check with `julia --project=packages packages/test_piracies.jl`.
 Passing package names or `--exclude=<name>` to `packages/test.jl` skips the
 repository-wide check and restricts the package tests to the selection.
+After the name of `ReactiveKernelsFlatPPL`, `ReactiveKernelsJS`,
+`ReactiveKernelsDistributionKernels` or `ReactiveKernelsPPLExamples`, test files choose what runs, for example
+`packages/test.jl ReactiveKernelsPPLExamples test_lda_example.jl`.
+`test/run_files.jl` lists the forms, which `test/runtests.jl` and
+`test/run_nonallocating_integration.jl` accept as well.
 A package failure still lets the other packages and the piracy check run.
 The runner reports all failures at the end.
 

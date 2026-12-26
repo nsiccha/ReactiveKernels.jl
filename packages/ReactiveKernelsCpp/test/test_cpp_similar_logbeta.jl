@@ -348,12 +348,11 @@ end
     end
 
     @testset "static Enzyme gradients" begin
-        header = "boost/math/special_functions/digamma.hpp"
-        boost_flags, boost = cpp_boost(header; compiler = cpp_library_tools().clang)
+        boost_flags, boost = cpp_boost(DIGAMMA_HEADER; compiler = cpp_library_tools().clang)
         if any(isnothing, cpp_library_tools())
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         elseif !boost
-            @test_skip cpp_boost_skip(header)
+            @test_skip cpp_boost_skip(DIGAMMA_HEADER)
         else
             mktempdir() do dir
                 source = cpp_source(beta_loss; want = :lp, name = :beta_loss, runtime = :portable, gradient = :x)

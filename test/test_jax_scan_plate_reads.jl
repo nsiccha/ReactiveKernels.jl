@@ -173,7 +173,7 @@ data = model.prepare_data(dts=[np.linspace(0.1, 0.4, 4)] * 3, steps=[np.array([1
 shapes = list(scatters(jax.make_jaxpr(jax.grad(lambda a: model.kernel(a, **data)))(0.75)))
 assert shapes == [(3, 4, 3)], shapes
 """)
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir); stdout, stderr))
         end
     end
 end
@@ -245,7 +245,7 @@ for n in (13, 37):
     ordinary = tape(n)
     assert compact < ordinary, (n, compact, ordinary)
 """)
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir); stdout, stderr))
         end
     end
 end
@@ -257,7 +257,8 @@ end
     labels = [[1, 2, 1, 2], [2], Int[]]
     visits = [[2, 4, 2, 1], [1], Int[]]
     src = emit(labels, visits)
-    @test occursin(r"plate_entry\w* = .*entries_cell\(", string(src))
+    # The table is computed once, as in Julia, and the scan gets the entries it asks for.
+    @test occursin("_rk_scan_index(entries, ", string(src))
     chain = jax_source(jax_scan_plate_reads; have, want = :total, data = (:labels, :visits), plate_layout = :chains)
     @test occursin("= _rk_map_rows(", string(chain))
     @test occursin("= _rk_scan_events(", string(chain))
@@ -297,15 +298,17 @@ for n in (7, 31, 127):
     read = jax.vmap(lambda a: model.kernel(a, **data))
     eqns = list(equations(jax.make_jaxpr(read)(np.ones(5))))
     scans = [e for e in eqns if e.primitive.name == "scan"]
-    assert len(scans) == 1
-    # A table column carried into this scan would span operations, draws and rows.
-    for v in scans[0].invars:
-        a = v.aval
+    # Where the shorter rows have ended, another scan goes on with fewer rows, so together
+    # the scans take no more steps than the longest row.
+    steps = [e.params["length"] for e in scans]
+    assert 0 < sum(steps) <= n, steps
+    # A table column carried into a scan would span operations, draws and rows.
+    for a in (v.aval for e in scans for v in e.invars):
         assert not (np.issubdtype(a.dtype, np.floating) and set((3, 5, n)) <= set(a.shape)), a
     sizes.append(len(eqns))
 assert max(sizes) <= 2 * min(sizes), sizes
 """)
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir); stdout, stderr))
         end
     else
         @test_skip false

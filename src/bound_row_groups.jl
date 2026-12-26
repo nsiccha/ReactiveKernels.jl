@@ -37,7 +37,13 @@ function _bound_group_slots(columns::Tuple{AbstractVector{T}}, ::Tuple{typeof(id
     # dense table uses exact conversion of coordinates to machine residues.
     (isconcretetype(T) && T <: Union{Bool,Base.BitInteger,BigInt}) || return Dict{T,Int}()
     x = only(columns)
-    lo, hi = extrema(x)
+    # A loop, not `extrema`: device arrays have their own (`ProceduresDevice`),
+    # which dropped the compiled code of every caller.
+    lo = hi = x[1]
+    for i in 2:length(x)
+        v = x[i]
+        lo, hi = min(lo, v), max(hi, v)
+    end
     span = big(hi) - big(lo)
     span < length(x) && return (lo % Int, zeros(Int, Int(span) + 1))
     Dict{T,Int}()

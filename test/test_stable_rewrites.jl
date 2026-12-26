@@ -1142,19 +1142,90 @@ end
     @test RK._rk_at_exp_std(f, exp, 0.3, 0.0, 1.0, nothing, 2.0) === f(2.0, exp(0.3) / 1.0)
 end
 
+@testset "a definition is live only while its operands have their original values" begin
+    # A caller supplied these definitions. Inside the let, held still has its
+    # old value but x would give the wrong logarithm. Outside, x is usable again.
+    defs = Dict{Symbol,Any}(:held => :(exp(x)), :x => :a)
+    ast = :((x, held, y) -> begin
+        inside = let x = y
+            fresh = exp(x)
+            (log(held), log(fresh))
+        end
+        (inside, log(held))
+    end)
+    rewritten = RK._stable_rewrites(ast, (), defs)
+    @test Base.invokelatest(eval(rewritten), 800.0, Inf, -800.0) == ((Inf, -800.0), 800.0)
+    @test defs == Dict(:held => :(exp(x)), :x => :a)
+
+    # The branch may change u. A later definition reading u must register
+    # again, and the next assignment must invalidate that definition too.
+    ast = :((a, b, change) -> begin
+        u = a
+        e = exp(u)
+        if change
+            u = b
+        end
+        f = exp(u)
+        pair = (log(e), log(f))
+        u = a
+        (pair, log(f))
+    end)
+    k = eval(RK._stable_rewrites(ast, ()))
+    @test Base.invokelatest(k, 800.0, -800.0, true) == ((Inf, -800.0), -Inf)
+    @test Base.invokelatest(k, 800.0, -800.0, false) == ((Inf, 800.0), Inf)
+end
+
+_cells(body) = Expr(:for, Expr(:(=), :i, Expr(:call, GlobalRef(RK, :_plate_cells),
+    Expr(:call, GlobalRef(Base, :CartesianIndices), :ax))), body)
+
+@testset "stable rewrites scale with the number of inlined sources" begin
+    # Each source introduces its own binding while earlier results stay in
+    # scope. Copying or scanning all definitions at each binding is quadratic
+    # (the same scaling check as test_planning_scaling.jl, decision 0v0xrxl).
+    for in_plate in (false, true)
+        allocated = map((256, 1024)) do n
+            body = Expr(:block)
+            for i in 1:n
+                name, arg = Symbol(:result, i), Symbol(:arg, i)
+                push!(body.args, :($name = let $arg = x
+                    sin($arg)
+                end))
+            end
+            in_plate && (body = Expr(:block, _cells(body)))
+            ast = Expr(:->, Expr(:tuple, :x, :ax), body)
+            @test RK._stable_rewrites(ast, ()) === ast
+            @allocated RK._stable_rewrites(ast, ())
+        end
+        @test allocated[2] < 8 * allocated[1]
+    end
+end
+
 # Per-cell definitions: a name each of two loops assigns once in its cell is
 # that cell's definition; one a cell reads before assigning it is carried
 # from the previous cell and never is.
 @testset "a plate cell's own definitions" begin
-    cells(body) = Expr(:for, Expr(:(=), :i, Expr(:call, GlobalRef(RK, :_plate_cells),
-        Expr(:call, GlobalRef(Base, :CartesianIndices), :ax))), body)
+    # A conditional assignment may not run, and a let binding is local.
+    # Neither makes a later read independent of the previous cell.
+    counts = RK._rw_cell_counts(quote
+        x = input
+        if flag
+            y = x
+        else
+            use(x)
+        end
+        let z = x
+            use(z)
+        end
+        use(x, y, z)
+    end, Dict{Symbol,Int}())
+    @test counts == Dict(:x => 1, :y => 2, :z => 2)
     own = quote
         y = x[i]
         s = exp(y)
         t = t + log(s)
     end
     ast = Expr(:->, Expr(:tuple, :x, :ax),
-               Expr(:block, :(t = 0.0), cells(own), cells(copy(own)), :t))
+               Expr(:block, :(t = 0.0), _cells(own), _cells(copy(own)), :t))
     @test count("_rk_log_of", string(RK._stable_rewrites(ast, ()))) == 2
     carried = quote
         a = exp(b)
@@ -1162,7 +1233,7 @@ end
         t = t + log(a)
     end
     ast = Expr(:->, Expr(:tuple, :x, :ax),
-               Expr(:block, :(t = 0.0), :(b = 0.0), cells(carried), :t))
+               Expr(:block, :(t = 0.0), :(b = 0.0), _cells(carried), :t))
     @test !occursin("_rk_log_of", string(RK._stable_rewrites(ast, ())))
     # Out of a loop that is not a plate, only the two factors of a division by
     # an exponential are taken; every other call stays where it is.

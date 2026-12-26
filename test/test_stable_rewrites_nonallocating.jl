@@ -1,13 +1,14 @@
-# test_stable_rewrites.jl with the optional MutatingFunctions extension
-# loaded, so its plate-output and inline-predictor kernels are also prepared
-# with `prepare_nonallocating` (run_nonallocating_integration.jl; RK's runner
-# never loads the extension, see test_nonallocating_core.jl).
+# The test sets of test_stable_rewrites.jl that also prepare with
+# `prepare_nonallocating` when the optional MutatingFunctions extension is
+# loaded (run_nonallocating_integration.jl; the core suite runs the whole file
+# without it), and one rewrite of `prepare` beside the extension.
 using ReactiveKernels, MutatingFunctions, Test
+include("run_files.jl")
 
 @test Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt) !== nothing
-# One enclosing testset, as RK's runner gives the file, so a failing testset
-# does not end the file before the later ones (the plate-output and
-# inline-predictor kernels that need the extension come late).
 @testset "stable rewrites with MutatingFunctions loaded" begin
-    include("test_stable_rewrites.jl")
+    RunFiles.load(@__MODULE__, only(RunFiles.choose(
+        ["test_stable_rewrites.jl:log(exp(u)) across statements",
+         "test_stable_rewrites.jl:plate outputs and inline predictors"],
+        ["test_stable_rewrites.jl"]; dir = @__DIR__)))
 end

@@ -206,7 +206,7 @@ end
     end
     # The carry alternates between two buffers: 40 more steps allocate nothing
     # more, in the value and in the gradient.
-    @test allequal(value_bytes)
-    @test allequal(gradient_bytes)
+    @test value_bytes[1] == value_bytes[2]
+    @test gradient_bytes[1] == gradient_bytes[2]
 end
 end

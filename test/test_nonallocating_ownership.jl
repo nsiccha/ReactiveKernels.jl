@@ -555,6 +555,26 @@ end
 @kernel centered(a, b, c) = begin
     y = a .- (b .+ c) ./ 2
 end
+@kernel linked(a, b) = begin
+    z = a .* b
+    y = z .+ a
+end
+@kernel shared(a, b) = begin
+    z = a .* b
+    u = z .+ a
+    y = z .* u
+end
+@kernel add_zero(a) = begin
+    y = a .+ zero(a)
+end
+@kernel nested(a::Vector{Float64}, b::Vector{Float64}) = begin
+    z = a .* b
+    y = z .* (z .+ a)
+end
+@kernel may_throw(a) = begin
+    z = sqrt.(a)
+    y = z .+ a
+end
 @kernel staged(A, x, c) = begin
     ax = A * x
     y = ax .- c
@@ -583,6 +603,59 @@ function Base.copyto!(d::RetainsSource{T}, src::Vector{T}) where {T}
     d.source[] = src
     copyto!(d.data, src)
     d
+end
+
+@testset "linked vector steps write only the caller's destination" begin
+    for T in (Float32, Float64)
+        a, b = T[1, -0.0, -3.5], T[0.5, 2, -1]
+        for (spec, args) in ((linked, (a, b)), (shared, (a, b)), (add_zero, (a,)))
+            have = Tuple(spec.have_names)
+            w = prepare_into(spec, args...; have, want = :y)
+            reference = prepare(spec; have, want = :y)
+            @test w.scratch === nothing
+            ast = w.joined.ast
+            dstarg = ast.args[1].args[2]
+            calls = [s.args[2] for s in ast.args[2].args if Meta.isexpr(s, :(=)) &&
+                     ReactiveKernels._joined_buffers(s.args[2]) !== nothing]
+            buffers = ReactiveKernels._joined_buffers(only(calls))
+            @test last(buffers) === dstarg && all(isnothing, buffers[1:end-1])
+            for xs in (args, map(empty, args), map(x -> repeat(x, 500), args))
+                dst = similar(first(xs))
+                @test (@inferred w(dst, xs...)) === dst
+                @test isequal(dst, reference(xs...))
+                writer_bytes(w, dst, xs)
+                @test writer_bytes(w, dst, xs) == 0
+            end
+        end
+    end
+
+    a, b = [0.25, 2., 4.], [1., 2., -1.]
+    w = prepare_into(linked, a, b; have = (:a, :b), want = :y)
+    dst = fill(9., 3)
+    @test_throws DimensionMismatch w(dst, a, b[1:2])
+    @test_throws DimensionMismatch w(dst, a[1:2], b[1:2])
+    @test_throws DomainError prepare_into(may_throw, b; want = :y)(dst, b)
+    @test dst == fill(9., 3)
+    @test_throws ArgumentError w(view(a, :), a, b)
+    @test w(dst, a, [2.]) == 3a
+    @test w(view(dst, :), [1.], b) == b .+ 1
+    @test isempty(w(Float64[], Float64[], [2.]))
+    ints = fill(7, 3)
+    @test_throws InexactError w(ints, a, b)
+    @test ints == fill(7, 3)
+    declared = prepare_into(nested; want = :y)
+    @test declared.joined !== nothing
+    @test declared(dst, a, b) == (a .* b) .* (a .* b .+ a)
+    @test_throws ArgumentError w(dst, a, Float32.(b))
+    retained = RetainsSource(similar(a), Ref(similar(a)))
+    @test w(retained, a, b) === retained
+    @test retained.source[] == a .* b .+ a
+    held = prepare_into(linked, a; have = (:a, :b), want = :y, bound = (; b))
+    @test held.scratch === nothing && held.joined !== nothing
+    @test_throws ArgumentError held(b, a)
+    b[1] = -3.
+    @test held(dst, a) == a .* b .+ a
+    @test writer_bytes(held, dst, (a,)) == 0
 end
 
 @testset "caller-owned writers reuse private numerical results" begin

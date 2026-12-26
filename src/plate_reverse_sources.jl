@@ -78,7 +78,8 @@ end
 # type application and a singleton constructor. Preserve any constructor that
 # can throw or has observable effects, including those inside a lazy arm.
 function _pr_source_constants(x)
-    x isa Expr && !(x.head in (:quote, :inert, :meta)) || return x
+    x isa Expr || return x
+    x.head in (:quote, :inert, :meta) && return x
     args = map(_pr_source_constants, x.args)
     if x.head === :. && length(args) == 2 && args[2] isa QuoteNode
         owner = _pr_source_literal(args[1])
