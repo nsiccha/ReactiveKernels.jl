@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.379
+
+- ReactiveKernelsFlatPPL 0.1.16 translates helpers that define functions of their own, as in
+  `(v -> a * v).(x)`. It needs this version, whose reader of plain Julia helpers can hand such
+  a function on. No other export changes.
+
 ## 0.2.378
 
 - **Fixed:** `@kernel` now finds writes in the expression that supplies the
