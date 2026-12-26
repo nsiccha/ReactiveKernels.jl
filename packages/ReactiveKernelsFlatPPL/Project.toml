@@ -1,7 +1,7 @@
 name = "ReactiveKernelsFlatPPL"
 uuid = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.11"
+version = "0.1.17"
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -16,7 +16,7 @@ ReactiveKernelsFlatPPLSpecialFunctionsExt = "SpecialFunctions"
 
 [compat]
 LogExpFunctions = "0.3.6, 1.0.2"
-ReactiveKernels = "0.2.352"
+ReactiveKernels = "0.2.379"
 SpecialFunctions = "2"
 julia = "1.10"
 

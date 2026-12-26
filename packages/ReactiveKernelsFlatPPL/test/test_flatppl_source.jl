@@ -3494,6 +3494,14 @@ const lbeta = scalar_derivative_rule(lbeta_graph; primal=:y, partials=(a=:da, b=
 end
 @kernel beta_term(x::Float64, a::Float64, b::Float64) =
     y = 0 < x < 1 ? (a - 1) * log(x) + (b - 1) * log1p(-x) - lbeta(a, b) : -Inf
+@kernel log_normal(x::Vector{Float64}) = begin
+    y = plate(x) do a
+        a < floatmin(Float64) ? a : log(a)
+    end
+end
+@kernel lower_limit(x::Float64) = y = x + floatmin(typeof(x))
+@kernel default_limits(x::Float64) = y = x < floatmin() ? floatmax() : floatmin(x)
+@kernel single_limit(x::Float64) = y = x + floatmin(Float32)
 @kernel cauchy_term(z::Float64) = y = -log(π) - log1p(z^2) + log(2) - z / π
 @kernel softplus_terms(x::Vector{Float64}, seen::AbstractVector{Bool}) = begin
     y = plate(x, seen) do v, s
@@ -3529,6 +3537,37 @@ end
     y = emit(softplus_terms, s; want=:y)
     @test evaluate(y, s) ≈ native(softplus_terms, s; want=:y)
     @test y.text == emit(softplus_terms, (; s..., seen=BitVector(s.seen)); want=:y).text
+end
+
+@testset "Floating-point limits do not depend on the input value" begin
+    lo = floatmin(Float64)
+    d = (; x=[-1.0, 0.0, prevfloat(lo), lo, nextfloat(lo), 0.5])
+    src = emit(log_normal, d)
+    @test last.(src.constants) == [lo]
+    @test evaluate(src, d) == native(log_normal, d)
+    @test src.text == emit(log_normal, (; x=ones(500))).text
+    for k in (lower_limit, default_limits, single_limit)
+        f = target(emit(k, (; x=1.0)))
+        for x in (0.0, lo)
+            @test f((; x)) == native(k, (; x))
+        end
+    end
+end
+
+@testset "Linked beta shapes on both sides of the smallest normal number" begin
+    for (k, obs) in ((Laws.beta.logpdf, (; x=0.4)),
+                     (Laws.beta_binomial.logpdf, (; observed=2, n=5)))
+        d = (; obs..., logit_mu=0.0, precision=2.0)
+        have = keys(d)
+        src = emit(k, d; have, want=:logpdf)
+        f = target(src)
+        ref = RK.prepare(k; have, want=:logpdf)
+        for logit_mu in (-800.0, -720.0, -1.5, 0.0, 720.0, 800.0)
+            e = (; d..., logit_mu)
+            @test isfinite(f(e))
+            @test f(e) ≈ ref(e...) rtol=1e-12
+        end
+    end
 end
 
 @testset "A count can select each form of a rule" begin
@@ -5493,6 +5532,29 @@ end
         sum(s)
     end
 end
+@kernel joined_singletons(a::V, y::Vector{V}) = begin
+    c = vcat.(a)
+    d = plate(y) do v
+        v .+ 0.4
+    end
+    e = vcat(c, d)
+    out = plate(e) do v
+        sum(v)
+    end
+end
+@kernel joined_pairs(a::V, y::Vector{V}, i::VI) = begin
+    c = vcat.(a, 1 .- a)
+    e = vcat(y, c)
+    f = e[i]
+    out = plate(f) do v
+        sum(v .* v)
+    end
+end
+@kernel joined_rows(a::V, b::V) = begin
+    c = vcat.(a, 1 .- a)
+    d = vcat.(b)
+    out = vcat(c, d)
+end
 @kernel joined_with_numbers(b::V, y::Vector{V}) = begin
     e = vcat(y, [b])
     out = plate(e) do v
@@ -5516,6 +5578,52 @@ end
     @test_throws ArgumentError emit(joined_with_numbers, (; b=[0.5], y=series(2)))
 end
 
+@testset "Join computed rows to other columns" begin
+    data = (; a=[0.1, 0.2], y=[[1.0, 2.0, 3.0], [4.0]])
+    src = check(joined_singletons, data)
+    @test native(joined_singletons, data) ≈ [0.1, 0.2, 7.2, 4.4]
+    @test check(joined_singletons, (; a=[0.6], y=series(0, 2, 4))).text == src.text
+    src = check(joined_pairs, (; data..., i=[3, 1, 4, 2]))
+    @test check(joined_pairs, (; a=[0.6], y=series(2, 0), i=[2, 3, 1])).text == src.text
+    src = check(joined_rows, (; a=[0.1, 0.2], b=[0.5]))
+    @test check(joined_rows, (; a=[0.6], b=[0.4, 0.3, 0.7])).text == src.text
+end
+
+end
+
+module FlatPPLSlopes
+import LogExpFunctions
+using LogExpFunctions: logsumexp
+
+# A number with a slope. FlatPPL's reverse mode multiplies the derivative of an
+# arm that is not selected by zero, which leaves NaN if that derivative is not
+# finite. Here ifelse does the same.
+struct Slope <: Real
+    value::Float64
+    slope::Float64
+end
+Slope(x::Real) = Slope(x, 0.0)
+Slope(x::Slope) = x
+Base.promote_rule(::Type{Slope}, ::Type{<:Real}) = Slope
+Base.convert(::Type{Slope}, x::Real) = Slope(x)
+Base.:+(a::Slope, b::Slope) = Slope(a.value + b.value, a.slope + b.slope)
+Base.:-(a::Slope, b::Slope) = Slope(a.value - b.value, a.slope - b.slope)
+Base.:*(a::Slope, b::Slope) = Slope(a.value * b.value, a.slope * b.value + a.value * b.slope)
+Base.:-(a::Slope) = Slope(-a.value, -a.slope)
+Base.exp(a::Slope) = Slope(exp(a.value), exp(a.value) * a.slope)
+Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
+Base.:<(a::Slope, b::Slope) = a.value < b.value
+Base.:<=(a::Slope, b::Slope) = a.value <= b.value
+Base.isfinite(a::Slope) = isfinite(a.value)
+Base.ifelse(c::Bool, a::Slope, b::Slope) = Slope(ifelse(c, a.value, b.value), c * a.slope + !c * b.slope)
+Base.ifelse(c::Bool, a::Slope, b::Real) = ifelse(c, a, Slope(b))
+Base.ifelse(c::Bool, a::Real, b::Slope) = ifelse(c, Slope(a), b)
+function LogExpFunctions.logsumexp(x::AbstractVector{Slope})
+    values = [a.value for a in x]
+    total = logsumexp(values)
+    share = isfinite(total) ? exp.(values .- total) : zero(values)
+    Slope(total, sum(share .* [a.slope for a in x]))
+end
 end
 
 module FlatPPLVectorScanTests
@@ -5526,6 +5634,7 @@ import SpecialFunctions, LogExpFunctions, LinearAlgebra
 import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
 using ReactiveKernels: @kernel, plate, scan
 using LogExpFunctions: logsumexp
+using ..FlatPPLSlopes: Slope
 
 include("flatppl_target.jl")
 
@@ -5556,6 +5665,55 @@ end
 @kernel log_law(E::M, A::M, p::V) = begin
     out = Laws.hmm_log_weights_logdensity(E, log.(A), log.(p))
 end
+
+@kernel paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
+@kernel logpaths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_log_weights_logdensity(E, A, p)
+    end
+end
+@kernel two_paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        a = -0.5 .* abs2.(v .- mu[1])
+        b = -0.5 .* abs2.(v .- mu[2])
+        Laws.hmm_logdensity(hcat(a, b), A, p)
+    end
+end
+function groups(lengths, k, zero, in_logs)
+    y = [sin.(1.0:n) .+ i / 5 for (i, n) in enumerate(lengths)]
+    mu = collect(1:k) ./ k
+    A = [1.0 + i + j^2 for i in 1:k, j in 1:k]
+    zero && k > 1 && (A[1, 2] = 0.0)
+    A ./= sum(A; dims=2)
+    p = fill(1.0 / k, k)
+    in_logs ? (; y, mu, A=log.(A), p=log.(p)) : (; y, mu, A, p)
+end
+@testset "A hidden Markov law starts afresh for each series" begin
+    for k in (paths, logpaths, two_paths)
+        texts = String[]
+        for (lens, states) in (([1], 1), ([2, 2, 2], 2), ([3, 1, 2], 3), ([1, 4], 2)), zero in (false, true)
+            k === two_paths && states != 2 && continue
+            d = groups(lens, states, zero, k === logpaths)
+            src = emit(k, d)
+            result = evaluate(src, (; d..., y=RK.flatppl_segments(d.y)))
+            @test src.dims == (length(lens),)
+            @test result ≈ native(k, d)
+            push!(texts, src.text)
+        end
+        @test allequal(texts)
+    end
+    d = groups([2, 3], 2, false, false)
+    @test_throws ArgumentError emit(paths, (; d..., A=ones(3, 2)))
+    @test_throws ArgumentError emit(paths, (; d..., mu=[1., 2., 3.]))
+    @test_throws ArgumentError emit(paths, (; d..., y=[Float64[], [1.0]]))
+end
+
 # The recursion as a model writes it: the first entry starts it, and a step
 # returns the weights of the states and their sum.
 @kernel own_law(y::V, mu::V, logA::M, logp::V) = begin
@@ -5636,36 +5794,6 @@ end
     end
     weighted(n, K) = (; m=emissions(n, K), w=collect(0.5:K))
     same_text(weighted_rows, weighted(4, 2), weighted(2, 3), weighted(1, 1))
-end
-
-# A number with a slope. FlatPPL's reverse mode multiplies the derivative of an
-# arm that is not selected by zero, which leaves NaN if that derivative is not
-# finite. Here ifelse does the same.
-struct Slope <: Real
-    value::Float64
-    slope::Float64
-end
-Slope(x::Real) = Slope(x, 0.0)
-Slope(x::Slope) = x
-Base.promote_rule(::Type{Slope}, ::Type{<:Real}) = Slope
-Base.convert(::Type{Slope}, x::Real) = Slope(x)
-Base.:+(a::Slope, b::Slope) = Slope(a.value + b.value, a.slope + b.slope)
-Base.:-(a::Slope, b::Slope) = Slope(a.value - b.value, a.slope - b.slope)
-Base.:*(a::Slope, b::Slope) = Slope(a.value * b.value, a.slope * b.value + a.value * b.slope)
-Base.:-(a::Slope) = Slope(-a.value, -a.slope)
-Base.exp(a::Slope) = Slope(exp(a.value), exp(a.value) * a.slope)
-Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
-Base.:<(a::Slope, b::Slope) = a.value < b.value
-Base.:<=(a::Slope, b::Slope) = a.value <= b.value
-Base.isfinite(a::Slope) = isfinite(a.value)
-Base.ifelse(c::Bool, a::Slope, b::Slope) = Slope(ifelse(c, a.value, b.value), c * a.slope + !c * b.slope)
-Base.ifelse(c::Bool, a::Slope, b::Real) = ifelse(c, a, Slope(b))
-Base.ifelse(c::Bool, a::Real, b::Slope) = ifelse(c, Slope(a), b)
-function LogExpFunctions.logsumexp(x::AbstractVector{Slope})
-    values = [a.value for a in x]
-    total = logsumexp(values)
-    share = isfinite(total) ? exp.(values .- total) : zero(values)
-    Slope(total, sum(share .* [a.slope for a in x]))
 end
 
 @testset "The derivative of a hidden Markov law at weights that are zero" begin
@@ -5890,6 +6018,94 @@ end
     check(part, (; modes=[7, 1, 2], x=[0.4, 0.7]), (; modes=[7, 2, 2], x=[0.4, 0.7, 0.1, 0.2]))
 end
 
+@kernel axis_strides(modes::VI) = begin
+    out = plate(1:length(modes)) do j
+        prod(modes[1:j-1])
+    end
+end
+@kernel frequencies(modes::VI, width::V) = begin
+    rows = plate(1:prod(modes)) do b
+        row = plate(1:length(modes)) do j
+            mode = div(b - 1, prod(modes[1:j-1])) % modes[j] + 1
+            (mode * pi / (2 * width[j]))^2
+        end
+        row
+    end
+    out = stack(rows; dims=1)
+end
+@kernel given_strides(modes::VI, width::V, stride::VI) = begin
+    rows = plate(1:prod(modes)) do b
+        row = plate(1:length(modes)) do j
+            mode = div(b - 1, stride[j]) % modes[j] + 1
+            (mode * pi / (2 * width[j]))^2
+        end
+        row
+    end
+    out = isempty(rows) ? zeros(0, length(modes)) : stack(rows; dims=1)
+end
+@kernel remainders(a::VI, b::VI) = out = rem.(a, b)
+
+@testset "Products before each axis and the remainder of an integer quotient" begin
+    inputs = ((; modes=[4]), (; modes=[2, 3]), (; modes=[2, 1, 3]))
+    text = check(axis_strides, inputs..., (; modes=[-2, 0, 3]))
+    @test count("scan(", text) == 1
+    @test evaluate(emit(axis_strides, inputs[2]), inputs[2]) == [1, 2]
+    @test_throws OverflowError emit(axis_strides, (; modes=[typemax(Int), 2, 1]))
+    # The last entry never occurs in a prefix.
+    check(axis_strides, (; modes=[typemax(Int), 2]))
+    data = map(inputs) do d
+        (; d.modes, width=collect(1.0:length(d.modes)) .+ 0.5)
+    end
+    @test count("scan(", check(frequencies, data...)) == 1
+    check(given_strides, map(d -> (; d..., stride=[prod(d.modes[1:j-1]) for j in eachindex(d.modes)]), data)...)
+    check(remainders, (; a=[-7, 7, -7, 7, 0], b=[3, -3, -3, 3, 2]), (; a=[6], b=[-3]))
+    @test_throws "zero" emit(remainders, (; a=[1, 2], b=[1, 0]))
+    @test_throws "empty scan or plate range" emit(frequencies, (; modes=[2, 0], width=[0.7, 0.8]))
+end
+
+@kernel stacked_columns(z) = begin
+    pieces = plate(axes(z, 2)) do b
+        2.0 .* z[:, b]
+    end
+    out = stack(pieces; dims=2)
+end
+@kernel stacked_rows(z) = begin
+    pieces = plate(axes(z, 2)) do b
+        2.0 .* z[:, b]
+    end
+    out = stack(pieces; dims=1)
+end
+@kernel column_totals(z) = begin
+    out = plate(axes(z, 2)) do b
+        sum(2.0 .* z[:, b])
+    end
+end
+@kernel column_products(A, z, indices) = begin
+    pieces = plate(indices) do b
+        A * z[:, b]
+    end
+    out = stack(pieces; dims=2)
+end
+@kernel invalid_stack(a) = out = stack(vcat.(a); dims=3)
+
+@testset "Stack a plate of vectors as rows or columns" begin
+    z = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    inputs = ((; z), (; z=permutedims(z)), (; z=z[:, 1:1]), (; z=z[1:1, :]))
+    @test occursin("colstack(", check(stacked_columns, inputs...))
+    @test occursin("rowstack(", check(stacked_rows, inputs...))
+    check(column_totals, inputs...)
+    @test evaluate(emit(stacked_columns, (; z)), (; z)) == 2 .* z
+    @test evaluate(emit(stacked_rows, (; z)), (; z)) == 2 .* transpose(z)
+    @test evaluate(emit(column_totals, (; z)), (; z)) == [10, 14, 18]
+
+    A = [1.0 2.0; 0.0 -0.5]
+    d = (; A, z, indices=[3, 1, 3])
+    check(column_products, d, (; A=permutedims(z), z, indices=[2, 1]))
+    @test evaluate(emit(column_products, d), d) == A * z[:, d.indices]
+    @test_throws "column index outside" emit(column_products, (; A, z, indices=[2, 4]))
+    @test_throws "dims=1 or dims=2" emit(invalid_stack, (; a=[1.0, 2.0]))
+end
+
 @kernel prefix_steps(m::Int, x::V, z::V) = begin
     out = scan(z; init=0.0) do c, a
         y = c * a + sum(x[1:m])
@@ -6100,6 +6316,268 @@ end
     end
     # The message names this form.
     check(until_each, (; y, n=[1, 2]), (; y=same, n=[2, 2]), (; y=[[0.3], V(), [0.2, 0.1]], n=[1, 0, 1]))
+end
+
+end
+
+module FlatPPLElementwiseHelperTests
+# Ordinary helpers of any number of arguments. They compare the sizes of their
+# containers in a closure, then call a scalar function for every entry with a
+# tag and a scope that all calls share.
+
+using Test
+import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: @kernel, @traceable, plate
+using ..FlatPPLSlopes: Slope
+
+include("flatppl_target.jl")
+
+const V = Vector{Float64}
+const M = Matrix{Float64}
+emit(k, d) = RK.flatppl_source(k, d; want=:y)
+native(k, d) = RK.prepare(k; want=:y)(values(d)...)
+
+module Scalars
+grow(x, y) = exp(x) * y
+affine(a, x, b) = a * x - b
+log_or_zero(x) = x > 0 ? log(x) : 0.0
+end
+struct Scope{Owner} end
+const SCALARS = Scope{Scalars}()
+check_sizes(x, y) = size(x) == size(y) ||
+    throw(DimensionMismatch("the sizes $(size(x)) and $(size(y)) differ"))
+matching(tag, first, x) = first
+matching(tag, ::Nothing, x::AbstractArray) = x
+matching(::Val{name}, first::AbstractArray, x::AbstractArray) where {name} = (check_named(name, first, x); first)
+check_named(name, x, y) = check_sizes(x, y)
+callee(::Scope{Owner}, ::Val{name}) where {Owner,name} = getglobal(Owner, name)
+result_of(scope, f, args::Tuple, y) = y
+function scalar_call(tag::Val, scope, args::Vararg{Any,N}) where {N}
+    f = callee(scope, tag)
+    result_of(scope, f, args, f(args...))
+end
+function elementwise(tag::Val, scope, args::Vararg{Any,N}) where {N}
+    Base.afoldl((first, x) -> matching(tag, first, x), nothing, args...)
+    scalar_call.(Ref(tag), Ref(scope), args...)
+end
+gather_exp(x, idx) = elementwise(Val(:exp), Scope{Base}(), x[idx])
+grow(x, y) = elementwise(Val(:grow), SCALARS, x, y)
+affine(a, x, b) = elementwise(Val(:affine), SCALARS, a, x, b)
+gather_affine(a, x, b, i, j) = affine(a, x[i], b[j])
+
+# The value, and the slope along every entry of a real input, are those of the
+# Julia helper itself.
+along(x, entry) = Slope.(x, LinearIndices(x) .== entry)
+along(x::Float64, entry) = Slope(x, 1.0)
+pack(x) = x isa Vector{<:Vector} ? RK.flatppl_segments(x) : x
+function check(k, f, d)
+    src, julia = emit(k, d), f(values(d)...)
+    @test src.dims == size(julia)
+    @test evaluate(src, map(pack, d)) ≈ native(k, d) ≈ julia
+    for (name, x) in pairs(d), entry in eachindex(x)
+        eltype(x) === Float64 || continue
+        moved = merge(d, NamedTuple{(name,)}((along(x, entry),)))
+        ours, expected = evaluate(src, map(pack, moved)), f(values(moved)...)
+        @test getfield.(ours, :value) ≈ getfield.(expected, :value)
+        @test getfield.(ours, :slope) ≈ getfield.(expected, :slope)
+    end
+    src
+end
+
+@kernel gathered(x::V, idx::Vector{Int}) = y = gather_exp(x, idx)
+@kernel grown(x, z) = y = grow(x, z)
+@kernel combined(a, x, b) = y = affine(a, x, b)
+@kernel gathered_affine(a::Float64, x::V, b::V, i::Vector{Int}, j::Vector{Int}) = y = gather_affine(a, x, b, i, j)
+
+@testset "A helper compares sizes in a closure and shares a tag" begin
+    small = (x=[0.1, -0.5], idx=[2, 1, 2])
+    src = check(gathered, gather_exp, small)
+    # The check has no text of its own.
+    @test src.text == "kernel_helper1(arg1) = exp(arg1)\nkernel(port1, port2) = kernel_helper1.(port1[port2])"
+    @test src.inputs == [:x, :idx]
+    for d in ((x=small.x, idx=[1, 1, 1]), (x=[0.3], idx=[1]), (x=[-0.8, 0.4, 0.5, 0.7], idx=[3, 1, 2, 4, 1]),
+              (x=sin.(1.0:40), idx=mod1.(7 .* (1:90), 40)))
+        @test check(gathered, gather_exp, d).text == src.text
+    end
+    x, z, m = [0.2, -0.3, 0.9], [0.7, 0.4, -1.1], [0.1 0.2 0.3; 0.4 -0.5 0.6]
+    pairs_text = check(grown, grow, (; x, z)).text
+    @test check(grown, grow, (; x=sin.(1.0:50), z=cos.(1.0:50))).text == pairs_text
+    for d in ((; x, z=0.7), (; x=0.2, z), (; x=0.2, z=0.7), (; x=[0.2], z=[0.7]), (; x=m, z=0.7), (; x=0.2, z=m),
+              (; x=m, z=2.0 .* m))
+        check(grown, grow, d)
+    end
+    for a in (0.3, x), b in (0.5, z), c in (0.7, x .* z)
+        check(combined, affine, (; a, x=b, b=c))
+    end
+    d = (; a=0.3, x, b=z, i=[3, 3, 1, 2], j=[1, 2, 2, 1])
+    src = check(gathered_affine, gather_affine, d)
+    @test check(gathered_affine, gather_affine, (; d..., i=[1, 2], j=[3, 3])).text == src.text
+    @test check(gathered_affine, gather_affine, (; d..., i=repeat(d.i, 30), j=repeat(d.j, 30))).text == src.text
+end
+
+@testset "The size check of a helper is never dropped" begin
+    m = ones(2, 2)
+    for d in ((x=[1.0, 2.0], z=[3.0]), (x=[1.0], z=[2.0, 3.0]), (x=m, z=[1.0, 2.0]), (x=m, z=ones(2, 3)))
+        @test_throws DimensionMismatch native(grown, d)
+        @test_throws "a check fails for these inputs" emit(grown, d)
+    end
+    @test_throws "a check fails for these inputs" emit(combined, (a=0.3, x=[1.0, 2.0], b=[1.0]))
+    d = (a=0.3, x=[1.0, 2.0], b=[1.0, 2.0], i=[1, 2, 1], j=[1, 2])
+    @test_throws DimensionMismatch native(gathered_affine, d)
+    @test_throws "a check fails for these inputs" emit(gathered_affine, d)
+end
+
+# A check that a closure makes of the values, which FlatPPL cannot express.
+function positive(args...)
+    foreach_argument(x -> sum(x) > 0 || throw(DomainError(x)), args...)
+    args[1]
+end
+foreach_argument(f, x) = f(x)
+@kernel checked_values(x::V) = y = positive(x)
+
+# Functions that capture numbers and constants, called with and without a dot.
+scaled(a, x) = (v -> a * v).(x)
+total(a, x) = sum(v -> exp(a * v), x)
+applied(a, x) = (v -> a * sum(v))(x)
+within(a, x) = (v -> (u -> a * u - v)(v)).(x)
+times(::Val{K}, x) where {K} = (v -> K * v).(x)
+thrice(a, x) = a .* times(Val(3), x)
+shared_number(a, x) = Scalars.grow.(Ref(a), x)
+all_shared(a, x) = scalar_call.(Ref(Val(:grow)), Ref(SCALARS), Ref(a), 0.5) .* x
+apply_tag(::Val{f}, args...) where {f} = f(args...)
+@traceable function by_function(tag, args...)
+    Base.afoldl((first, x) -> matching(:tag, first, x), nothing, args...)
+    apply_tag.(Ref(tag), args...)
+end
+matching(tag::Symbol, first::AbstractArray, x::AbstractArray) = (check_sizes(first, x); first)
+exp_scaled(a, x) = a .* by_function(Val(exp), x)
+
+@testset "A helper calls the functions that it defines" begin
+    @kernel scaled_k(a::Float64, x::V) = y = scaled(a, x)
+    @kernel total_k(a::Float64, x::V) = y = total(a, x)
+    @kernel applied_k(a::Float64, x::V) = y = applied(a, x)
+    @kernel within_k(a::Float64, x::V) = y = within(a, x)
+    @kernel thrice_k(a::Float64, x::V) = y = thrice(a, x)
+    @kernel number_k(a::Float64, x::V) = y = shared_number(a, x)
+    @kernel shared_k(a::Float64, x::V) = y = all_shared(a, x)
+    @kernel function_k(a::Float64, x::V) = y = exp_scaled(a, x)
+    for (k, f) in ((scaled_k, scaled), (total_k, total), (applied_k, applied), (within_k, within),
+                   (thrice_k, thrice), (number_k, shared_number), (shared_k, all_shared), (function_k, exp_scaled))
+        text = check(k, f, (; a=0.3, x=[0.2, -0.7])).text
+        @test check(k, f, (; a=-1.2, x=sin.(1.0:30))).text == text
+    end
+end
+
+@kernel by_row(m::M, idx::Vector{Int}, s::V) = begin
+    y = plate(eachrow(m), s) do r, c
+        sum(grow(r[idx], c)) + sum(gather_exp(r, idx))
+    end
+end
+@kernel in_arm(x::V, z::V, flag::Bool) = y = flag ? sum(grow(x, z)) : z[1]
+@kernel guarded(x::V, flag::Bool) = y = flag ? sum(elementwise(Val(:log_or_zero), SCALARS, x)) : 0.0
+
+halves(a, x) = a > 0 ? sum(v -> log(a) * v, x) + sum((v -> v / a).(x)) : a
+@kernel closure_in_arm(a::Float64, x::V) = y = halves(a, x)
+
+@testset "Such a helper in a plate and in an arm" begin
+    d = (; m=[0.1 0.2 0.3; 0.4 -0.5 0.6], idx=[2, 3, 2, 1], s=[0.7, -0.2])
+    src = emit(by_row, d)
+    @test evaluate(src, d) ≈ native(by_row, d)
+    d = (; m=sin.(reshape(1.0:20, 5, 4)), idx=[4, 1], s=[0.7, -0.2, 0.1, 0.4, 0.5])
+    @test emit(by_row, d).text == src.text
+    @test evaluate(src, d) ≈ native(by_row, d)
+    for flag in (true, false)
+        d = (; x=[0.2, 0.3], z=[0.7, -0.4], flag)
+        @test evaluate(emit(in_arm, d), d) ≈ native(in_arm, d)
+        d = (; x=[2.0, -1.0, 0.0], flag)
+        src = emit(guarded, d)
+        @test evaluate(src, d) ≈ native(guarded, d)
+    end
+    @test_throws "a check fails for these inputs" emit(in_arm, (; x=[0.2, 0.3], z=[0.7], flag=true))
+    for a in (0.7, -0.7)
+        d = (; a, x=[2.0, 0.5])
+        @test evaluate(emit(closure_in_arm, d), d) ≈ native(closure_in_arm, d)
+    end
+end
+
+weighted(w, x) = (v -> sum(w) * v).(x)
+shared_array(w, x) = ((q, v) -> sum(q) * v).(Ref(w), x)
+over_map(w, x) = map(v -> v * w[1], x)
+over_iterator(w, x) = [v * w[1] for v in x]
+reassigned(w, x) = (a = w[1]; f = v -> a * v; a = 2.0; f.(x))
+escaping(w, x) = maker(w[1]).(x)
+maker(a) = v -> a * v
+passed_ref(w, x) = sum(Ref(w)) .* x
+unread(w, x) = elementwise(Val(:absent), SCALARS, x)
+struct Point
+    a::Float64
+end
+@eval built(w, x) = $(Expr(:new, Point, :(w[1]))).a .* x
+
+@testset "What a helper cannot do with a function or a Ref" begin
+    refused(k) = emit(k, (; w=[0.3, 0.4], x=[1.0, 2.0]))
+    shares = "Only a number or a constant can be shared"
+    @kernel weighted_k(w::V, x::V) = y = weighted(w, x)
+    @kernel array_k(w::V, x::V) = y = shared_array(w, x)
+    @kernel map_k(w::V, x::V) = y = over_map(w, x)
+    @kernel iterator_k(w::V, x::V) = y = over_iterator(w, x)
+    @kernel reassigned_k(w::V, x::V) = y = reassigned(w, x)
+    @kernel escaping_k(w::V, x::V) = y = escaping(w, x)
+    @kernel ref_k(w::V, x::V) = y = passed_ref(w, x)
+    @kernel unread_k(w::V, x::V) = y = unread(w, x)
+    @kernel built_k(w::V, x::V) = y = built(w, x)
+    @kernel result_k(w::V, x::V) = y = Ref(x)
+    for (k, message) in ((weighted_k, shares), (array_k, shares), (map_k, "as an argument of map"),
+                         (iterator_k, "as an argument of Base.Generator"), (reassigned_k, "Core.Box"),
+                         (escaping_k, "a helper that returns the closure"),
+                         (ref_k, "Only a dotted call takes a Ref"), (built_k, "field by field"),
+                         (unread_k, "absent"), (result_k, "expected one numeric result"))
+        @test_throws message refused(k)
+    end
+    @test_throws "FlatPPL has no exceptions" emit(checked_values, (; x=[0.3, 0.4]))
+end
+
+@kernel vector_negative(x::V) = y = -x
+half_down(x) = 0.5 .* -x
+gathered_down(x, i) = -x[i]
+squares_down(v) = sum(-v .* v) + sum(-v)
+@kernel halved_down(x::V) = y = half_down(x)
+@kernel gathered_negative(x::V, i::Vector{Int}) = y = gathered_down(x, i)
+@kernel rows_down(m::M) = begin
+    y = plate(eachrow(m)) do r
+        squares_down(r)
+    end
+end
+@kernel ragged_down(x::V, cells::Vector{Vector{Int}}) = begin
+    y = plate(cells) do i
+        v = x[i]
+        sum(-v .* v) + sum(-v)
+    end
+end
+@kernel log_down(x::V, flag::Bool) = y = flag ? sum(-log.(x)) + sum(-x) : x[1]
+
+@testset "Unary minus negates a whole real vector" begin
+    same(k, f, ds...) = @test allequal(check(k, f, d).text for d in ds)
+    lengths = ((; x=[0.4, -1.3, 0.0]), (; x=[2.5]), (; x=sin.(1.0:60)))
+    @test emit(vector_negative, first(lengths)).text == "kernel(port1) = (-port1)"
+    same(vector_negative, -, lengths...)
+    same(halved_down, half_down, lengths...)
+    same(gathered_negative, gathered_down, (; x=[0.4, -1.3], i=[2, 2, 1]), (; x=sin.(1.0:9), i=mod1.(1:40, 9)))
+    # Zero, infinity and NaN are the ones of Julia.
+    d = (; x=[0.0, -0.0, Inf, -Inf, NaN])
+    @test isequal(evaluate(emit(vector_negative, d), d), native(vector_negative, d))
+    same(rows_down, m -> map(squares_down, eachrow(m)), (; m=[0.1 0.2; 0.4 -0.5]), (; m=sin.(reshape(1.0:21, 7, 3))))
+    same(ragged_down, (x, cells) -> [squares_down(x[i]) for i in cells],
+         (; x=[0.1, 0.2, 0.7], cells=[[1, 3], [2]]), (; x=sin.(1.0:30), cells=[collect(1:5), [2, 2], collect(3:30)]))
+    for d in ((; x=[0.4, 1.3], flag=true), (; x=[-0.4, 1.3], flag=false))
+        check(log_down, (x, flag) -> flag ? sum(-log.(x)) + sum(-x) : x[1], d)
+    end
+    @kernel negative_counts(i::Vector{Int}) = y = -i
+    @kernel negative_matrix(m::M) = y = -m
+    @test_throws "no recorded source for -" emit(negative_counts, (; i=[1, 2]))
+    @test_throws "no recorded source for -" emit(negative_matrix, (; m=ones(2, 2)))
 end
 
 end

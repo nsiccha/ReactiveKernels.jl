@@ -147,8 +147,14 @@ end
     # Only the module that runs through checkify needs our JAX fork, and its
     # import check names the same requirement.
     fork = first(jax_requirements(source))
-    @test startswith(fork, "jax @ git+https://") && occursin("pip install '$fork'", text)
+    @test occursin(r"^jax @ git\+https://github\.com/nsiccha/jax@[0-9a-f]{40}$", fork)
+    @test occursin("pip install '$fork'", text)
     @test jax_requirements(source) == [fork, "numpy", "scipy"]
+    # A saved module may still quote the revision that refused batched loops.
+    old_fork = "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
+    saved = JAXSource(replace(text, fork => old_fork), source.functions)
+    @test fork != old_fork
+    @test jax_requirements(saved) == jax_requirements(source)
     @test jax_requirements(jax_source(plain_square; have = (:x,), want = :total)) == ["jax"]
     @test ReactiveKernels._jax_text_requirements(ReactiveKernels._JAX_ODE_SOLVE) == ["jax", "diffrax", "equinox"]
     pivots = [jax_source(k; have = (:x,), functions = (density = :total, value = :total),

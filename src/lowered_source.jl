@@ -314,8 +314,22 @@ function _lowered_simd(code, l, test, back, sparams)
     (; l..., over = r, slots = [l.slots; j; n; k], item, next, own)
 end
 
+# The method of a closure of type `T`, as a function of the values the closure
+# captured and then its arguments. A translation holds those values as its own
+# operands, so it has no closure `T` to call.
+struct _LoweredClosure{T} <: Function end
+_lowered_name(f) = f
+_lowered_name(::_LoweredClosure{T}) where {T} = T
+_lowered_captures(f) = ()
+_lowered_captures(::_LoweredClosure{T}) where {T} = fieldnames(T)
+_lowered_signature(f, types) = Tuple{typeof(f), types...}
+_lowered_signature(::_LoweredClosure{T}, types) where {T} = Tuple{T, types[fieldcount(T)+1:end]...}
+_lowered_code(f, types, m) = Base.code_lowered(f, Tuple{types...})
+_lowered_code(::_LoweredClosure, types, m) =
+    Base.hasgenerator(m) ? Core.CodeInfo[] : [Base.uncompressed_ast(m)]
+
 """
-    _lowered_source(f, types; loops = false)
+    _lowered_source(f, types; loops = false, closures = false)
 
 The method of `f` that `types` select, read from its lowered code as
 recorded source is read: `(names, body, module, trailing)`, one argument name
@@ -342,15 +356,23 @@ value is bound to a local. The calls Julia's lowering writes for syntax
 tuples, splats and keyword calls) are written as that syntax again, and a
 destructuring assignment as one element read per name
 (`_lowered_destructuring`).
+
+A body that builds a closure is refused, unless `closures` asks for it: then
+`Expr(:new, T, captured...)` stands for the closure, and the reader calls it as
+`_LoweredClosure{T}()` with the captured values before the arguments. `T` is a
+type, or the `Core.apply_type` call that makes it from the captured types. A
+struct built field by field has the same form.
 """
-function _lowered_source(f, types; loops::Bool = false)
-    m = try
-        which(Tuple{typeof(f), types...})
+function _lowered_source(f, types; loops::Bool = false, closures = false)
+    name_of_f = _lowered_name(f)
+    signature, m = try
+        S = _lowered_signature(f, types)
+        S, which(S)
     catch
         return nothing
     end
     infos = try
-        Base.code_lowered(f, Tuple{types...})
+        _lowered_code(f, types, m)
     catch
         return nothing
     end
@@ -358,14 +380,15 @@ function _lowered_source(f, types; loops::Bool = false)
     ci = only(infos)
     control = _lowered_control(ci)
     control.cyclic_or_exceptional && !loops &&
-        return string("the function `", f, "` has loops or exception handlers, so its lowered ",
+        return string("the function `", name_of_f, "` has loops or exception handlers, so its lowered ",
                       "code is not translated")
     reachable = control.visited
+    captured = _lowered_captures(f)
+    nargs = length(types) - length(captured)
     nfixed = m.isva ? Int(m.nargs) - 2 : Int(m.nargs) - 1
-    (m.isva ? length(types) >= nfixed : length(types) == nfixed) || return nothing
+    (m.isva ? nargs >= nfixed : nargs == nfixed) || return nothing
     sparams = try
-        ccall(:jl_type_intersection_with_env, Any, (Any, Any),
-              Tuple{typeof(f), types...}, m.sig)[2]
+        ccall(:jl_type_intersection_with_env, Any, (Any, Any), signature, m.sig)[2]
     catch
         Core.svec()
     end
@@ -373,10 +396,10 @@ function _lowered_source(f, types; loops::Bool = false)
     fors = control.cyclic_or_exceptional ? _lowered_loops(code, reachable, sparams, Int(m.nargs)) :
         Dict{Int,Any}()
     fors === nothing &&
-        return string("the function `", f, "` has loops or exception handlers, so its lowered ",
+        return string("the function `", name_of_f, "` has loops or exception handlers, so its lowered ",
                       "code is not translated")
     fors isa Int &&
-        return string("in the function `", f, "`, only a loop sets `", ci.slotnames[fors], "`, which is read ",
+        return string("in the function `", name_of_f, "`, only a loop sets `", ci.slotnames[fors], "`, which is read ",
                       "behind the loop or in its next pass, so its lowered code is not translated; set `",
                       ci.slotnames[fors], "` in front of the loop")
     items = Dict(k => code[l.item] for (k, l) in fors)
@@ -404,20 +427,20 @@ function _lowered_source(f, types; loops::Bool = false)
         push!(used, name)
         name
     end
-    function slot_hint(id)
-        s = id <= length(ci.slotnames) ? String(ci.slotnames[id]) : ""
-        occursin(r"^_*[A-Za-z][A-Za-z0-9_]*$", s) && return Symbol(s)
-        id <= nfixed + 1 ? :arg : :v
-    end
+    identifier(s, other) = occursin(r"^_*[A-Za-z][A-Za-z0-9_]*$", s) ? Symbol(s) : other
+    slot_hint(id) = identifier(id <= length(ci.slotnames) ? String(ci.slotnames[id]) : "",
+                               id <= nfixed + 1 ? :arg : :v)
     slots = Dict{Int,Symbol}()
+    captures = Symbol[fresh(identifier(String(field), :captured)) for field in captured]
     names = Symbol[slots[i + 1] = fresh(slot_hint(i + 1)) for i in 1:nfixed]
+    prepend!(names, captures)
     # A Vararg method's last slot holds its trailing arguments as a tuple.
     va = m.isva ? nfixed + 2 : 0
     rest = Symbol[]
     va_read = Ref(false)
     if m.isva
         hint = slot_hint(va)
-        rest = Symbol[fresh(Symbol(hint, j)) for j in 1:(length(types) - nfixed)]
+        rest = Symbol[fresh(Symbol(hint, j)) for j in 1:(nargs - nfixed)]
         append!(names, rest)
         slots[va] = fresh(hint)
     end
@@ -505,9 +528,11 @@ function _lowered_source(f, types; loops::Bool = false)
             c === nothing || return _lowered_embed(something(c))
             inline[x.id] && return expression(x.id, st)
             st isa Union{Core.SlotNumber,Core.Argument,GlobalRef} && return value(st)
-            return refuse("the lowered code of `", f, "` reads a value before it is computed")
+            return refuse("the lowered code of `", name_of_f, "` reads a value before it is computed")
         elseif x isa Union{Core.SlotNumber,Core.Argument}
             id = x isa Core.SlotNumber ? x.id : x.n
+            id == 1 && f isa _LoweredClosure &&
+                return refuse("the closure `", name_of_f, "` reads itself as a value")
             id == 1 && return f
             id == va && (va_read[] = true)
             return slot(id)
@@ -517,11 +542,12 @@ function _lowered_source(f, types; loops::Bool = false)
             c = _lowered_constant(x, sparams)
             return c === nothing ? x : _lowered_embed(something(c))
         elseif Meta.isexpr(x, :new)
-            return refuse("the lowered code of `", f, "` constructs a `", x.args[1], "` (",
+            closures && return Expr(:new, Any[value(a) for a in x.args]...)
+            return refuse("the lowered code of `", name_of_f, "` constructs a `", x.args[1], "` (",
                           "a closure or a struct built field by field)")
         end
         c = _lowered_constant(x, sparams)
-        c === nothing && return refuse("the lowered statement `", x, "` of `", f,
+        c === nothing && return refuse("the lowered statement `", x, "` of `", name_of_f,
                                        "` has no source form")
         _lowered_embed(something(c))
     end
@@ -557,6 +583,11 @@ function _lowered_source(f, types; loops::Bool = false)
             k = c === nothing ? nothing : something(c)
             id == va && k isa Int && 1 <= k <= length(rest) && return rest[k]
         end
+        # A closure's body reads what it captured as a field of itself.
+        if g === Core.getfield && length(raw) == 2 && f isa _LoweredClosure &&
+           raw[1] in (Core.SlotNumber(1), Core.Argument(1)) && raw[2] isa QuoteNode
+            return captures[findfirst(==(raw[2].value), captured)]
+        end
         args = Any[value(x) for x in raw]
         if g === Core.tuple
             return Expr(:tuple, args...)
@@ -590,7 +621,7 @@ function _lowered_source(f, types; loops::Bool = false)
         if Meta.isexpr(st, :(=))
             target = st.args[1]
             target isa Union{Core.SlotNumber,Core.Argument} ||
-                return refuse("the lowered code of `", f, "` assigns `", target, "`")
+                return refuse("the lowered code of `", name_of_f, "` assigns `", target, "`")
             id = target isa Core.SlotNumber ? target.id : target.n
             name = slot(id)
             push!(out, Expr(:(=), name, expression(i, st.args[2], true)))
@@ -638,7 +669,7 @@ function _lowered_source(f, types; loops::Bool = false)
             if st isa Core.ReturnNode
                 # A join post-dominates its branch, so no arm returns before it.
                 stop === nothing ||
-                    return refuse("the lowered code of `", f, "` returns before its branches join")
+                    return refuse("the lowered code of `", name_of_f, "` returns before its branches join")
                 isdefined(st, :val) && push!(out, value(st.val))
                 return
             elseif haskey(fors, i)

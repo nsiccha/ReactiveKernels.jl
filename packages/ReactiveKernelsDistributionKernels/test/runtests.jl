@@ -69,6 +69,7 @@ const FILES = [
     "test_bound_with_both_coordinates.jl",
     "test_beta_binomial_logrising.jl",
     "test_gamma_increments.jl",
+    "test_cauchy_tail.jl",
     "test_straight_rule_graphs.jl",
     "test_probit_inputs.jl",
     "test_cpp_nb2.jl",

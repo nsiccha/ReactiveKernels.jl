@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.55
+
+- **Fixed:** the log density of `cauchy`, and of the half-Cauchy prior on a
+  scale, was `-Inf` far out where the density is finite: from about
+  `|z|` = 1.3e154 for the standardized value `z`, which a prior at `exp(u)`
+  reaches from about `u` = 355. The law squared `z`, and the square overflowed.
+  It now takes `2log|z|` for `log1p(z^2)` where the square overflows. Where the
+  square is finite every value is bit for bit what it was.
+
 ## 0.1.54
 
 - `ReactiveKernels.flatppl_source` writes `hmm_logdensity` and
