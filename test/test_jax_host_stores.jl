@@ -504,7 +504,11 @@ on_the_host(names_of_a_generator)
     v = copy(x); a = let v = v; first_as_nine!(v); end; b = let v = 2 .* v; push!(v, 1.0); sum(v); end; a + b + 10v[1] + length(v)
 end
 @traceable list_beside_a_function(x) = begin rows = [2 .* x, 3 .* x]; push!(rows, 4 .* x); f = t -> sum(exp.(rows[1] .* t)) + length(rows); f(0.5) + sum(map(t -> rows[2][1] * t, x)) end
-foreach(on_the_host, (captured_and_written, captured_and_grown, written_after_it_grew, scopes_of_a_let, list_beside_a_function))
+# A vector of vectors of arrays, whose helper calls itself.
+@traceable nested_rows_grown(x) = begin rows = [[2 .* x, x[1:2]], [3 .* x]]; push!(rows, [4 .* x]); f = t -> rows[1][1][2] * t + length(rows[3][1]) + length(rows[1]); f(x[2]) end
+@traceable nested_rows_of_one_length(x) = begin rows = [[2 .* x, 3 .* x], [4 .* x, x]]; push!(rows, [x, 7 .* x]); f = t -> rows[3][2][2] * t + length(rows); f(x[2]) end
+foreach(on_the_host, (captured_and_written, captured_and_grown, written_after_it_grew, scopes_of_a_let, list_beside_a_function,
+                      nested_rows_grown, nested_rows_of_one_length))
 # An index that reads a length reads no entry that the value could write.
 @traceable lengths_in_an_index(x) = begin
     v, w, A = 2 .* x, 3 .* x, [x[i] * j for i in 1:4, j in 1:2]; v[1:length(v)] .= second_after_store(v); w[1:div(length(v), 2)] .= second_after_store(v)
