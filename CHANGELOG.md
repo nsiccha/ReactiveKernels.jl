@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.354
+
+- **Fixed:** A helper can return its array argument on one branch and replace
+  it on another. After the caller wrote into the result, `jax_source` could
+  silently read the old entries through the original name. Regenerate affected
+  modules, including those that run the helper in `prepare_data`.
+
 ## 0.2.353
 
 - `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:

@@ -68,6 +68,11 @@ For structs you define, see [immutable structs](exported-structs.md).
 
 A helper writing an argument in place (`rv[k] = x`, or via a callee; host also `push!`, `sort!`) writes the caller's array whether read or not. Host preparation (RK 0.1.278) passes the caller's own local (copying inputs or constants, using a list when grown); slices or non-local expressions raise `JAXEmissionError`. Device functions (RK 0.1.303) also return written arrays for caller rebinding, including through loops and branches (0.1.304); un-rebindable writes raise `JAXEmissionError`.
 
+When an `@traceable` helper returns a vector `v` after `if replace; v = copy(v); end`,
+the caller's `w = helper(v, replace)` gives the original vector a second name
+only when `replace` is false. Then `w[1] = 9.0` changes `v[1]` too. This holds
+in both JAX functions and `prepare_data`.
+
 A package-generated method (such as a macro-generated method in the caller's module) cannot carry `@traceable`. Instead, keep its `TraceableSource` (argument names, body, globals module) and register a provider once via `register_source_provider!` in the ReactiveKernels extension's `__init__`. When no built-in or `@traceable` translation applies, the emitter calls the provider with `(f, Tuple{argtypes...})`, expecting `nothing` or the matching `TraceableSource`.
 
 The example below stands in for such a package. Its macro defines the method and keeps its source.
