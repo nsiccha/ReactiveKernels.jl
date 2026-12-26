@@ -254,11 +254,11 @@ end
         @test first(there) ≈ f(args...) && last(there) ≈ prepare(g)(args...)[2]
     end
     # The laws take numbers of 64 bits alone. The printer of WebGPU has no `logsumexp` over an
-    # axis, for which it throws a `MethodError`, no `sum` of a column and no array of the program's own.
+    # axis, for which it throws a `MethodError`, and no array of `Bool` of the program's own.
     isdefined(ColumnPlates, Symbol(name, 32)) || continue
     args = input(5, 4)
     g32, args32 = gradient_kernel(getglobal(ColumnPlates, Symbol(name, 32)); active = :q, want = :lp), map(x -> eltype(x) === Int ? x : Float32.(x), args)
-    if name !== :decides_by_row
+    if !(name in (:shared_work, :decides, :decides_by_row, :by_entries, :used_outside))
         @test_throws Union{WGSLEmissionError,MethodError} wgsl_source(g32, args32...)
     else
         source = wgsl_source(g32, args32...)

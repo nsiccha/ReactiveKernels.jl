@@ -861,7 +861,7 @@ for T in (Float64, Float32)
 end
 end
 @testset "in JavaScript and WebGPU: $name" for (name, in_js, on_gpu) in ((:beside, false, false), (:end_to_end, true, true), (:turned, true, false),
-        (:extremes, true, true), (:along, true, true), (:magnitude, true, true), (:magnitude_along, false, true), (:running, true, false), (:running_along, false, true))
+        (:extremes, true, true), (:along, true, true), (:magnitude, true, true), (:magnitude_along, false, true), (:running, true, true), (:running_along, false, true))
     args = ([0.3, -0.4], [0.5, -1.0, 2.0], [sin(i + 2j) for i in 1.0:3, j in 1.0:2])
     g = gradient_kernel(getglobal(Printed, name); active = :q, want = :lp)
     value, slope = prepare(g)(args...)

@@ -275,10 +275,10 @@ end
         there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
         @test first(there) ≈ f(args...) && last(there) ≈ prepare(g)(args...)[2]
     end
-    # That of WebGPU has no `sum` of a row.
+    # That of WebGPU has no array that a loop of the kernel fills.
     args = input(4, 3)
     g32, args32 = gradient_kernel(getglobal(ColumnLoops, Symbol(name, 32)); active = :q, want = :lp), map(x -> Float32.(x), args)
-    if !(name in (:first_and_second, :in_an_arm, :by_the_cell, :by_the_cell_with_operators, :over_entries, :one_row))
+    if name === :filled
         @test_throws WGSLEmissionError wgsl_source(g32, args32...)
     else
         source = wgsl_source(g32, args32...)
