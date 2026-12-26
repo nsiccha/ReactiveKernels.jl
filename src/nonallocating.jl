@@ -1178,7 +1178,7 @@ Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospec
         for index in 1:nfields(argtypes)
             bottom |= getfield(argtypes, index) === Union{}
         end
-        bottom ? Union{} : Base._return_type(f, Core.apply_type(Tuple, argtypes...))
+        bottom ? Union{} : _preparation_return_type(f, Core.apply_type(Tuple, argtypes...))
     catch
         Any
     end
@@ -2050,8 +2050,7 @@ function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
         tmp
     end)
     bound_arguments = length(ctx.stmts) - marks[1]
-    inner = _FusedDecomposition(mod, Dict{Symbol,Any}(_zip(names, bound)),
-                                Dict{Symbol,Any}(_zip(names, formal_types)),
+    inner = _FusedDecomposition(mod, _named_values(names, bound), _named_values(names, formal_types),
                                 ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
                                 ctx.cache_apply, ctx.guards, ctx.active)
     updated = _decompose_copy_update!(inner, statements, body, f, types, first(source),
@@ -2393,7 +2392,7 @@ function _update_call_type(f, types)
     count = prod(length, members; init = 1)
     1 < count <= 4 || return _static_type(f, types...)
     returned = Any[]
-    for signature in Iterators.product(members...)
+    for signature in _combinations(members)
         R = _inferred_return_type(f, Tuple(signature))
         R === Union{} || push!(returned, R)
     end
@@ -6370,7 +6369,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     body = Expr(:block)
     # The statement walker is shared across graph sizes; the executable tables
     # below still retain their exact tuple types.
-    recipe_list = collect(Recipe, recipes)
+    recipe_list = _append_items!(Recipe[], recipes)
     # The plan's values keep their planned types; the walker types every other
     # local by the statement that assigns it (`_nonalloc_statement!`).
     value_names = Set{Symbol}(keys(types))

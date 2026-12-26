@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.20
+
+- **New:** in a plate built with `KernelSpec`, a comprehension over
+  one shared integer axis can read the cell index and a shared column
+  of real vectors. A weighted sum keeps the order of the comprehension.
+
+## 0.1.19
+
+- **New:** an inner plate over `1:(length(v) * k)` can fill a matrix
+  for a row scan. Each series `v` can have a different positive length.
+  The number of columns `k` comes from a shared array size or a literal.
+
+## 0.1.18
+
+- **Fixed:** in a plate with a scan, `vec(positions)[i]` reads the same
+  integer vector as `positions[i]`. Each cell keeps its own positions.
+
 ## 0.1.17
 
 - **New:** `flatppl_source` translates a helper of any number of arguments that first checks
