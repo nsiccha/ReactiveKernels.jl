@@ -100,6 +100,7 @@ include("ad_value_and_gradient_kernel.jl")
 include("kept_values.jl")
 include("kept_gradients.jl")
 include("plate_reverse.jl")
+include("owned_inputs.jl")
 include("derivative_rules.jl")
 include("kernel_stateful.jl")
 include("additive_endpoints.jl")
@@ -191,12 +192,9 @@ include("procedure_device.jl")
 include("procedure_device_cells.jl")
 include("procedure_device_julias.jl")
 include("procedure_device_functions.jl")
+include("procedure_device_derivatives.jl")
 include("procedure_partition.jl")
 include("procedure_jax_source.jl")
-include(joinpath("procedure_backends", "wgsl", "ProceduresWGSL.jl"))
-using .ProceduresWGSL: wgsl_source, wgsl_precision, WGSLSource, WGSLPrecision, WGSLEmissionError, wgsl_refusals, WGSLRefusal, WGSLRefusals
-include("procedure_wgsl.jl")
-include("procedure_wgsl_refusals.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, UnboundNameError, DerivativeAllocationError

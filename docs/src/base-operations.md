@@ -60,8 +60,9 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 - `maximum(f, x)`, `minimum(f, x)`, `maximum(x)` and `minimum(x)` of a
   numerical vector, matrix or unit range combine `f` of each entry in order
   with `max` or `min`, which propagate a NaN and order `-0.0` below `0.0`. An
-  empty collection raises Julia's message as an error (status 10; Julia throws
-  a `MethodError`), except that `maximum` of `abs` or `abs2` is zero there.
+  empty collection raises an error with status 10 (`MethodError` on Julia
+  1.10, `ArgumentError` on 1.13), except that `maximum` of `abs` or `abs2`
+  is zero there.
   With a real `init` (0.1.654 and later), `maximum(x; init)`,
   `maximum(f, x; init)` and the `minimum` forms fold `max` or `min` from
   `init` over the entries, so an empty collection gives `init`. The result has

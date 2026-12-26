@@ -113,7 +113,7 @@ end
 @inline _place(::Type{T}, buffers::Tuple{Any,Vararg{Any}}, j::Int = 1) where {T} = _place(T, Base.tail(buffers), j + 1)
 @inline _buffer(::Type{T}, buffers::Tuple{AbstractVector{T},Vararg{Any}}) where {T} = first(buffers)
 @inline _buffer(::Type{T}, buffers::Tuple{Any,Vararg{Any}}) where {T} = _buffer(T, Base.tail(buffers))
-# How many entries an array of a size has. `wgsl/storage.jl` has its own two for 32 bits.
+# How many entries an array of a size has. ReactiveKernelsWGSL's `storage.jl` has its own two for 32 bits.
 @inline _entries(dims::Tuple{Vararg{Int}}) = prod(dims; init = 1)
 # Whether a slot has room for `n` entries. Multiplied out: a division can throw.
 @inline _holds(a::Arena, ::Type{T}, n::Int) where {T} = _times(n, a.slots) <= length(_buffer(T, a.buffers))

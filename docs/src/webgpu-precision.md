@@ -7,7 +7,7 @@
 This curve divides by `ka - ke`. Where the two rates nearly meet, few correct digits remain:
 
 ```@example precision
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsWGSL
 
 @kernel concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.352
+## 0.2.368
 
 - **Fixed, wrong results:** a sum over a plate keeps whole numbers in their cells. What all
   cells share is taken out of such a sum, `i + s` as the sum of `i` and `s` times the number
@@ -42,7 +42,7 @@ are recorded in the git history only.
   multiplied with each other. `(x * 0x80) * 0x02` was computed as `x * (0x80 * 0x02)`, which is
   0, also for floating-point `x`.
 
-## 0.2.351
+## 0.2.367
 
 - **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line
   of a block in the cell throws, as the kernel does without `simplify`. In the cell
@@ -61,6 +61,258 @@ are recorded in the git history only.
   the cell `begin t = yi; u = if yi > 0; t = 2.0 * yi; t * a else 0.0 end; b * (t + u) end`
   the sum went on with the first `t` behind the `if`: 1.5 where 1.875 is right, for
   `y = [0.5, 1.0]`, `a = 1.5`, `b = 0.25`. Such a cell keeps its own loop now.
+
+## 0.2.366
+
+- **Fixed, wrong results:** a native kernel leaves its inputs as they are where a
+  function that it calls writes into an argument. `@kernel` refuses a write that a
+  statement spells out (0.2.305). It does not see one in a `@traceable` helper, also
+  through the helpers and kernels this calls, one into a later argument of a function
+  whose name ends in `!`, one in the default of a kernel's argument, or one in a `Recipe`
+  built by hand. Such a call changed the
+  caller's array or bound data, and other statements read the old or the new values
+  depending on their order. It now gets a copy. This covers `prepare`,
+  `prepare_nonallocating`, `prepare_batched`, reactive state, derivative rules, an
+  endpoint called on an object's value, procedures that are interpreted, prepared or run
+  on a device, and the modules of `js_source`. `cpp_source` copies an array that another
+  statement computes, and any array in a plate. Elsewhere it still refuses a write into an
+  input. See [Inputs stay as they are](docs/src/inputs.md).
+- **Fixed, wrong results:** in a plate or scan, such a call on an array that all cells
+  share, or on a copy written by hand, `bump(copy(xs), v)`, went on from what the cell
+  before had left. Each cell now starts from the original values, including in
+  a `plate` inside a branch, loop or local function.
+- **Fixed, wrong results:** a gradient of a `prepare_nonallocating` kernel changed from
+  call to call where a `@traceable` helper writes into an array computed from bound data
+  alone: every call wrote into the same array. Each call now starts from the array as it was.
+- **Fixed, wrong results:** a derivative rule whose graph calls a function that writes
+  into its argument gave another value on each call, and a wrong gradient. In a procedure,
+  interpreted or prepared, a function that writes into its argument passed the changed value
+  on to later steps, or to the next slice of a mapped call.
+- **Fixed, wrong results:** a `prepare_nonallocating` kernel with `broadcast(f, i, Ref(x))`
+  over a number, `f.(i, Ref(x))` in a loop, or `map(f, i)` in a helper kept the array that
+  `f` returns as its own storage. Where that array was an input, the next call overwrote it.
+- **Breaking:** a helper no longer returns results through an input of the kernel that is
+  given as scratch space. Use `prepare_into` to fill an array of your own.
+- A kernel without such a call lowers to the same program as before. The copy costs one
+  allocation per call in `prepare`; `prepare_nonallocating` keeps its storage, except for
+  an array of arrays or one whose length the call changes.
+
+## 0.2.365
+
+- `jax_source` translates a dotted call and a `map` over vectors that computed masks select, also
+  beside rows of records: `f.(rows[keep], w[keep])`, `map(f, rows[keep], w[other])`. The module
+  compares the numbers of selected entries when it runs. As in Julia, a dotted call repeats a
+  single entry and raises an error where other numbers differ, and `map` stops at the shortest
+  vector. Both were refused before, and so was `map` over two ragged rows of one cell.
+- **Fixed:** a `jax_source` module flattens joined cells, `reduce(vcat, cells)`, where a cell
+  computes the vector beside its row, as in `vcat(v .* t, y)`. The module took the length of the
+  whole column `v` for the cell's, and stopped unless `t` was as long. `vcat(2 .* t, y)`, a named
+  vector (`u = v .* t; vcat(u, y)`), a part (`vcat(t[1:1], y)`), a shared record's field
+  (`vcat(o.p, y)`) and `vcat(zeros(2), y)` were refused and now work too.
+- **Fixed:** a method for many items (`prepare_device`) and one without allocations
+  (`prepare_nonallocating(procedure)`) gave a wrong number, without an error, where a child kernel
+  asks for the type of an array, as in `x isa Vector`, and is called in a branch, a loop or a
+  function. So did a kernel that asks by a name it captures, as in
+  `let T = Vector{Float64}; @kernel k(x) = ... x isa T ...; end`. The kernel got an array of the
+  method, which is no `Vector`. It now runs with Julia's own arrays, as others that ask already
+  did, and a graphics card refuses it.
+- **Fixed:** loading a package that compares a type of its own with `Symbol`, as NLopt does, no
+  longer makes Julia compile the comparison of statements in `merge` again (since 0.2.347).
+
+## 0.2.364
+
+- **Fixed, wrong results:** in `jax_source`, `r = c ? rows[mask] : rows[other]` has its
+  number of rows where `rows` holds records of numbers. The padding counted as rows, so
+  `length(r)` and `for q in r` gave other values, without an error.
+- **Fixed, wrong results:** in `jax_source`, `r = c ? rows[[2, 1]] : rows` keeps the lengths
+  of each field where a row has several vectors. With as many rows as such fields, one
+  field's lengths were read as another's.
+- **Fixed:** in `jax_source`, these forms give Julia's value, where the module raised an
+  unclear Python error: `c ? rows[mask] : rows` for records of numbers, and
+  `c ? rows[[2, 1]] : rows` for records with vectors as fields.
+
+## 0.2.363
+
+- **Fixed:** `@kernel` used to accept `sort!(ifelse(flag, x, w))` and
+  `append!(rows[k], z)` for an input `k::Int`. A call could change the caller's
+  arrays and give a different answer the next time. The check for writes now
+  follows integer indices, tuple entries, `getindex`, `first`, `last`, `only`,
+  `ifelse`, `something`, `coalesce`, `oftype` and `convert`. Copy the selected
+  array in the statement that changes it, as in `append!(copy(rows[k]), z)`.
+
+## 0.2.362
+
+- **Breaking:** the WebGPU back end is now a package of its own,
+  `ReactiveKernelsWGSL` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsWGSL` before `wgsl_source`, `wgsl_precision` or
+  `wgsl_refusals`. Without it, they stop with an error that says so.
+  `ReactiveKernels.ProceduresWGSL` is `ReactiveKernelsWGSL`.
+- A change to the WebGPU back end no longer makes ReactiveKernels compile again
+  in a checkout. The generated shaders and JavaScript are unchanged.
+
+## 0.2.361
+
+- `jax_source` can batch a generator reduction such as
+  `sum(x[i] * x[i + lag] for i in 1:n-lag; init = 0.0)` when the end is a
+  runtime input. A required read of consecutive array entries bounds the
+  work. The module checks active reads even if the range exceeds the array.
+  Generator `maximum` and `minimum` also accept `init`.
+
+## 0.2.360
+
+- **Fixed:** `jax_source` keeps a size that only an `input_check!` reads,
+  whether supplied as data or computed from it. When `prepare_data` split
+  plate rows by branch or prepared values for a cell or a derivative call,
+  the kernel could silently accept an input of the wrong length.
+
+## 0.2.359
+
+- **Fixed:** A helper can return its array argument on one branch and replace
+  it on another. After the caller wrote into the result, `jax_source` could
+  silently read the old entries through the original name. Regenerate affected
+  modules, including those that run the helper in `prepare_data`.
+
+## 0.2.358
+
+- **Fixed:** `jax_source` writes the row and block copies of a `compile_helper` function as
+  blocks again where the function takes a length from a function with a recorded source, as
+  in `n = row_count(X)` of a `@traceable row_count`. It wrote one element at a time, each
+  with its own bounds checks. One `@traceable` method of `Base.size` for a type of your own
+  was enough to do that to every such helper of the session. The values were right.
+
+## 0.2.357
+
+- **Fixed, wrong results:** in `jax_source` with `data`, a helper that gives its argument
+  another array on some paths and then writes into it, `if c; v = copy(v); end; v[1] = 9.0`,
+  writes into the caller's array on the other paths, as in Julia. `prepare_data` lost the
+  store without an error. This holds for an `if` with any arms, a loop, a `let`, `v += y`, a
+  second name (`w = v`), and for stores by `v .= x`, `sort!(v)` and another helper.
+- **Changed:** `jax_source` refuses such a store with a `JAXEmissionError` where NumPy may hold
+  a copy of an array that Julia shares: after `v = c ? copy(v) : v`, after `v = l[1]` where `l`
+  holds the caller's `v`, and in `b[1][1] = 9.0` after `b = copy(b)` in a branch. A store
+  through a second name of an argument, `w = v; sort!(w)`, needs a caller that gives a local
+  variable, as `sort!(v)` does: `h!(x[1:2])` is refused.
+
+## 0.2.356
+
+- **Changed, the type check of a kernel that calls a derivative:** a kernel with an
+  `ad_value_and_gradient_kernel` in it, or another member of that family, is no longer refused
+  with `type_stability = :error`, and no longer warns by default. The check went on into the
+  code of the AD backend, and Enzyme compiles a derivative through a call that it dispatches at
+  run time on purpose. It ends at the call of the backend now. The differentiated program is
+  checked when the derivative kernel is made. The compiled derivative itself is checked by
+  `prepare_ad` only, as before.
+- **Fixed:** `prepare_nonallocating` of a batched kernel says that it takes none, and names
+  `vectorize(kernel; batched, reuse = true)`. It asked for MutatingFunctions, also where that
+  was loaded.
+
+## 0.2.355
+
+- `jax_source` accepts a helper that reads an array entry in a loop and
+  passes it to a function along with the result of another function. It
+  could report a write to the input array even when the entry was a number
+  and neither function wrote anything.
+
+## 0.2.354
+
+- **Fixed:** a method for many items (`prepare_device`), or for one without
+  allocations (`prepare_nonallocating(procedure)`), could return a gradient that lacks
+  terms, without a failure, when one of its kernels calls an
+  `ad_value_and_gradient_kernel`. With a newer Enzyme it stops with an
+  `EnzymeRuntimeActivityError` instead. It happened when the density combines an active
+  number, or a new array such as `[a, b]`, with an array of the method: Enzyme did not
+  see the values that the density put in the method's storage.
+  The other derivative kernels had the same defect, and so had a call in a branch in
+  a cell of a plate.
+- In such a method an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`
+  is now taken as `DeviceGradient` takes a gradient: inside the kernel, without
+  allocations, and on a GPU. It can have several active inputs, numbers and tuples
+  among them, and stand in a loop, a plate, a cell of a `plate_partition` or a child
+  kernel. An open call takes one from `externals`. Before, it allocated and could not be
+  compiled for a device. The density must not write into its inputs.
+- The other derivative kernels still run as ordinary Julia in such a method. So does a
+  gradient with another backend or a mode of its own, and one of a kernel that takes a
+  derivative itself or has a `plate_partition`. `launch!` on a device refuses them and
+  says what to use.
+- **Fixed:** the terms of an array of the method inside another value, such as
+  `Problem(data)`, a dictionary or a list with arrays of two types, could be missing from
+  a derivative that got it as an argument, or it stopped with the same error. Julia now
+  runs such a method with its own arrays, which it allocates, as the method says when it
+  is shown. A device refuses it.
+- `prepare_device` sets storage for derivatives aside when the method takes one
+  inside. `derivatives = true` is no longer needed, and `derivatives = false` leaves
+  the storage out.
+- **Fixed:** a kernel prepared with bound data could give a wrong value and gradient when
+  an arm of a branch over that data is a branch itself. With `x = exp(u)` in the cell and
+  `c` bound, `c > 1 ? log(x) : (x > 2 ? x : 2x)` gave `u` where it should give `x`.
+- **Fixed:** in such a method a sum over a generator that makes an array in a cell of a
+  plate, `sum(a * w for w in [0.2, 0.8]; init = 0.0)`, stopped with a `MethodError`.
+- **Fixed:** a kernel made by `plate_partition` can run on a GPU in such a method. Its
+  loop kept the plan of the kernel, which a device cannot take.
+- **Fixed:** a branch over bound data in a cell of a plate, `b > 1 ? 2a : a` with `b` bound,
+  can run on a device in such a method. It did not compile there.
+- **Fixed:** `prepare_nonallocating(procedure)` throws a `DimensionMismatch` when arrays of
+  different sizes meet in a kernel, and an `ArgumentError` for an index out of range, as
+  its documentation says. It threw an `ErrorException` that said only which call failed.
+
+## 0.2.353
+
+- `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:
+  the module applies `f` to each row, in every plate layout. Numbers, `Ref`s and
+  vectors may stand beside the rows. The module used to be written and then failed
+  in JAX. A matrix or a tuple beside the rows is refused with an error, and so is a
+  vector beside rows selected by a computed mask.
+- `jax_source`: `f.(rows, x)` and `map(f, rows)` over records selected by a computed
+  mask, `rows[mask]`, run. Where the records hold no vectors, the module read the number
+  of selected rows as lengths inside each row and failed in JAX.
+- `jax_source` translates `getfield(row, :b)` and `row[:b]` on a record, so
+  `getfield.(rows, :b)` too. They were refused before.
+
+## 0.2.352
+
+- **Fixed:** `cpp_source`, `jax_source` and `flatppl_source` refuse a helper that
+  calls itself until a value ends it, such as
+  `f(x, n) = n == 0 ? x : f(2x, n - 1)`, with an error that names the helper. They
+  overflowed the stack, or did not return where an argument's type grows at every
+  call, as a tuple that collects values does. A recursion that its argument types
+  end is still translated. The refusal comes after 50 calls inside one another
+  whose argument types are equal or only grow.
+- **Fixed:** the text of `jax_source` stays short for a `@traceable` helper that
+  passes its trailing arguments on to itself, as `f(x, a, rest...) = f(x, rest...) + a`
+  does. Each call repeated the whole list for every element, so ten arguments gave
+  5.7 million characters.
+- **Fixed, an error for a valid program:** `jax_source` translates a kernel again that
+  gives a kernel object such as `d = lognormal(mu, sigma)` to a `@traceable` function
+  and reads `d` afterwards, as in `log_median(d) * d.scale`. Since 0.2.316 it stopped
+  with "passes `d` to a local function that writes into it", although nothing writes.
+- **Fixed, an error for a valid program:** `jax_source` translates a dotted call of a
+  function that a local value holds, such as `d.cdf.(x)` for `d = lognormal(mu, sigma)`
+  or `o.f.(x)` for a named tuple `o`. It stopped with "`d` is not defined in module".
+- **Fixed, an error for a valid program:** `jax_source` translates `reduce(vcat, z)`
+  again where every cell of `z` joins one shared vector with a row of the data, as in
+  `z = plate(b, Ref(s)) do y, t; vcat(t, y); end`. Since 0.2.329 it stopped with
+  "flattening a ragged value whose lengths are not those of a prepared ragged input".
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module can stack the
+  rows that the cells of a nested plate compute. An example is
+  `sites = plate(ks) do k; k .* t; end` inside `plate(ts) do t`. The call
+  stopped with `TypeError: ... returned a value of type <class
+  'model._RKChainRow'>`, because the module computes such a row on demand and
+  JAX stacks only arrays. The other layouts were not affected.
+
+## 0.2.351
+
+- **Fixed:** a `jax_source` module runs an `input_check!` check where the native
+  cut does: as soon as its arguments are known, so before the input is read. It ran
+  these checks after every other statement, and an input of a wrong length was
+  refused with `BoundsError: range exceeds array bounds` instead of the check's own
+  message.
+- **Fixed:** a `jax_source` module of several functions could skip runtime checks
+  and return a wrong value for an input that a check refuses. Regenerate such a
+  module. There were two causes:
+  - Since 0.2.299, the one report of the checks in a straight run of code could
+    stand after the `return` of every function, and never ran.
+  - A check that two functions make in statements of their own, such as the bounds
+    of `x[k]`, was made for the first of them only.
 
 ## 0.2.350
 

@@ -3643,7 +3643,9 @@ function _cpp_call(ctx, f, args)
         isempty(args) && _cpp_error(ctx, "the kernel `", f, "` called with no arguments is a ",
                                     "graph view, not a value")
         # One plan per kernel and emission, so every call of it calls one function.
-        return _cpp_plan_call(ctx, get!(() -> plan(f), ctx.helpers.cache, (:kernel_plan, _CppSame(f))), args)
+        return _cpp_plan_call(ctx, _cpp_called_plan(ctx, f), args)
+    elseif f === _owned_here
+        return only(args)
     elseif f === rk_ode_rk45_tol
         return _cpp_ode_rk45(ctx, args)
     elseif f === rk_ode_bdf_tol
@@ -3808,11 +3810,12 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
         # these argument types call natively. Julia selects the method of a
         # keyword call by its positional argument types alone.
         source === nothing && (source = _provided_source(f, argtypes))
+        source === nothing && f === _owned_copy && (source = _owned_copy_source(only(argtypes)))
     end
     lowered = source === nothing && isempty(kw) && all(T -> T isa Type, argtypes) &&
         (source = _cpp_lowered_source(ctx, f, argtypes)) !== nothing
     source === nothing && return nothing
-    lowered && return _cpp_lowered_call(ctx, f, args, argtypes, source)
+    lowered && return _cpp_inside_call(() -> _cpp_lowered_call(ctx, f, args, argtypes, source), ctx, f, argtypes)
     names, body, mod = source[1:3]
     # A Vararg source's last formal reads the trailing arguments as one tuple,
     # whose length the call fixes, as `jax_source` binds it: the tuple literal
@@ -3833,10 +3836,36 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
                    join(first.(kw), ", "))
     end
     isempty(kw) && _cpp_take_pending!(ctx, f, args)
-    push!(ctx.stack, string(f))
-    result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
-    pop!(ctx.stack)
-    result
+    _cpp_inside_call(ctx, f, argtypes) do
+        push!(ctx.stack, string(f))
+        result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
+        pop!(ctx.stack)
+        result
+    end
+end
+
+# `translate()`, the code of a call of `f` written where it stands, unless the
+# call belongs to a recursion without an end (`_translation_endless`).
+function _cpp_inside_call(translate, ctx, f, argtypes)
+    all(T -> T isa Type, argtypes) || return translate()
+    signature = Tuple{Core.Typeof(f),argtypes...}
+    signatures = get!(() -> Any[], ctx.helpers.cache, :source_calls)::Vector{Any}
+    depths = get!(() -> Int[], ctx.helpers.cache, :source_call_depths)::Vector{Int}
+    endless = _translation_endless(signatures, signature)
+    if endless !== nothing
+        reason, outermost = endless
+        resize!(ctx.stack, depths[outermost])  # the place named is the outermost call's
+        _cpp_error(ctx, "`", f, "` ", reason, ". Its C++ is written in place of each call, so the ",
+                   "translation has no end. Use a loop")
+    end
+    push!(signatures, signature)
+    push!(depths, length(ctx.stack))
+    try
+        return translate()
+    finally
+        pop!(signatures)
+        pop!(depths)
+    end
 end
 
 # A function of a package, neither Julia's nor ReactiveKernels': its
@@ -4697,7 +4726,7 @@ end
 function _cpp_callee_object_fields(ctx, f, j)
     f isa _KernelSourceOp && return _cpp_source_op_field_keys(ctx, f, f.source, j)
     f isa _KernelPreparedChild && (f = f.kernel)
-    p = f isa KernelSpec ? get!(() -> plan(f), ctx.helpers.cache, (:kernel_plan, _CppSame(f))) :
+    p = f isa KernelSpec ? _cpp_called_plan(ctx, f) :
         f isa PreparedKernel && f.plan !== _EXECUTION_PLAN ? f.plan : nothing
     p isa Plan && 1 <= j <= length(p.have) || return nothing
     get(_cpp_plan_field_keys(ctx, p), canon_id(p.graph, p.have[j].id), nothing)
@@ -4720,6 +4749,10 @@ function _cpp_callee_fields(ctx, mod, captures)
         _cpp_callee_object_fields(ctx, callee, j)
     end
 end
+# The plan of a kernel that a source calls. The arrays it is given are the
+# caller's, so a call in it that writes into one gets a copy, as in Julia.
+_cpp_called_plan(ctx, f::KernelSpec) =
+    get!(() -> _owned_inputs(plan(f)), ctx.helpers.cache, (:kernel_plan, _CppSame(f)))
 function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
     # A cell that writes the locals its loop holds is emitted in that loop.
     if _cpp_is_portable(ctx) && first_cell === nothing
@@ -5244,6 +5277,9 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     input_types = types === nothing ? Any[valtype(v) for v in p.have] :
         types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
+    # A call that writes into an array of another statement gets a copy, as in
+    # Julia. A write into an input is refused where it is translated.
+    p = _owned_inputs(p; have_types = input_types, inputs = false)
     p = _hoist_plan_plates(p, input_types;
         output_allowed = T -> T in _CPP_SCALAR_TYPES,
         shared_input = (j, atomic, T) -> _cpp_plate_shares(T, j in atomic))

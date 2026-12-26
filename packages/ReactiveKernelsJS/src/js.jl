@@ -85,6 +85,10 @@ mutable struct _JsModule
     taken::Set{String}
     runtime::Set{Symbol}
     stack::Vector{String}
+    # The signatures of the Julia functions being translated, outermost first,
+    # each with the length of `stack` where its translation began.
+    signatures::Vector{Any}
+    depths::Vector{Int}
     callables::Set{String}
     scopes::Vector{Set{String}}
     # Whether the module writes into an array: `vec(m)` and `reshape(x, m, n)`
@@ -93,7 +97,7 @@ mutable struct _JsModule
     total::Set{String}  # translated Julia functions that raise no error
 end
 _JsModule() = _JsModule(String[], Dict{Any,Tuple{String,Any}}(), Dict{String,Tuple{Bool,BitVector}}(),
-                        Set{String}(), Set{Symbol}(), String[], Set{String}(), Set{String}[], false,
+                        Set{String}(), Set{Symbol}(), String[], Any[], Int[], Set{String}(), Set{String}[], false,
                         Set{String}())
 
 # Work on values a loop does not change, inside a branch of its body: the names
@@ -271,7 +275,9 @@ _js_runtime(mod::_JsModule, v::_JsBroadcast) =
 
 function _js_exception(mod::_JsModule, e::Exception)
     push!(mod.runtime, :JuliaError)
-    msg = sprint(showerror, e)
+    # Inference can fold an ArgumentError constructor. The dynamic constructor
+    # gives JuliaError the type and the message separately, and so must this one.
+    msg = e isa ArgumentError ? e.msg : sprint(showerror, e)
     "new JuliaError(" * _js_string_literal(nameof(typeof(e))) * ", " * _js_string_literal(msg) * ")"
 end
 
@@ -341,6 +347,14 @@ function _rk_at(x, i) {
   if (x[k] === undefined) throw new JuliaError("UndefRefError", "access to undefined reference");
   return x[k];
 }""", [:JuliaError]),
+    :_rk_first_places => ("""
+function _rk_first_places(x) {
+  const found = new Map();
+  return Array.from(x, (v, i) => {
+    if (!found.has(v)) found.set(v, i + 1);
+    return found.get(v);
+  });
+}""", Symbol[]),
     :_rk_set => ("""
 function _rk_set(x, v, i) {
   if (!(Number.isInteger(i) && i >= 1 && i <= x.length))
@@ -864,7 +878,8 @@ _js_range_length(r::_JsVal) =
 
 # --- typed code ------------------------------------------------------------------------
 
-function _js_typed(mod::_JsModule, f, argtypes)
+# The translation of `f`'s code begins here and ends at `_js_leave!`.
+function _js_enter!(mod::_JsModule, f, argtypes)
     tt = Tuple{f isa _JsStruct ? f.T : Core.Typeof(f),argtypes...}
     results = try
         Base.code_typed_by_type(tt; optimize = false)
@@ -893,12 +908,25 @@ function _js_typed(mod::_JsModule, f, argtypes)
     for st in ci.code
         st isa Expr && st.head === :foreigncall || continue
         name = st.args[1]
+        # Julia 1.13 wraps a bare symbol in a one-element tuple.
+        Meta.isexpr(name, :tuple, 1) && (name = only(name.args))
         name isa QuoteNode && (name = name.value)
         _js_error(mod, "`", f isa _JsStruct ? f.T : f, "` calls the C function `", name,
                   "`, which has no JavaScript translation")
     end
+    # More levels than the other exports: a count known here can end the recursion.
+    endless = _translation_endless(mod.signatures, tt, 100)
+    if endless !== nothing
+        reason, outermost = endless
+        resize!(mod.stack, mod.depths[outermost])  # the place named is the outermost call's
+        _js_error(mod, "`", f isa _JsStruct ? f.T : f, "` ", reason, ". Its translation writes the code for each ",
+                  "of these types and has no end. Use a loop, or arguments that keep their types")
+    end
+    push!(mod.signatures, tt)
+    push!(mod.depths, length(mod.stack))
     (ci, rt, m, match.sparams)
 end
+_js_leave!(mod::_JsModule) = (pop!(mod.signatures); pop!(mod.depths); nothing)
 
 function _js_return_type(f, argtypes)
     if !(f isa _JsStruct)
@@ -1165,8 +1193,13 @@ _js_ir_type(ir::_JsIR, x) = Core.Compiler.widenconst(
     x isa Core.SSAValue ? _js_ssatype(ir, x.id) : _js_typedslot(x) ? x.typ :
     x isa Core.SlotNumber ? ir.ci.slottypes[x.id] : Any)
 
-_js_calls(x, f) = x isa Expr && x.head === :call && x.args[1] isa GlobalRef &&
-    isdefined(x.args[1].mod, x.args[1].name) && getglobal(x.args[1].mod, x.args[1].name) === f
+# A global function can be read in its own statement before the call.
+function _js_calls(ir::_JsIR, x, f)
+    Meta.isexpr(x, :call) && !isempty(x.args) || return false
+    callee = x.args[1]
+    callee isa Core.SSAValue && (callee = ir.ci.code[callee.id])
+    callee isa GlobalRef && isdefined(callee.mod, callee.name) && getglobal(callee.mod, callee.name) === f
+end
 
 # Whether local `n` holds only the state of a loop over one range: it is
 # assigned from `iterate` of that range alone, and read to test it against
@@ -1178,20 +1211,28 @@ function _js_counts(ir::_JsIR, n::Int)
     reads(x, test) = test(x) || (x isa Expr && any(a -> reads(a, test), x.args)) ||
         (x isa Core.GotoIfNot && reads(x.cond, test)) ||
         (x isa Core.ReturnNode && isdefined(x, :val) && reads(x.val, test))
-    entry(st, k) = st isa Expr && (st.head === :(=) ? entry(st.args[2], k) :
-        (_js_calls(st, Core.getfield) && st.args[2] == Core.SSAValue(k) && st.args[3] in (1, 2)))
+    finished(st, state) = _js_calls(ir, st, ===) && length(st.args) == 3 &&
+        state(st.args[2]) && st.args[3] === nothing
+    # Julia may read the slot into an SSA value even for the end test.
+    function use(st, k)
+        Meta.isexpr(st, :(=)) && return use(st.args[2], k)
+        value = Core.SSAValue(k)
+        finished(st, ==(value)) ||
+            (_js_calls(ir, st, Core.getfield) && length(st.args) == 3 &&
+             st.args[2] == value && st.args[3] in (1, 2))
+    end
     range = nothing
     for (k, st) in enumerate(code)
         if st isa Expr && st.head === :(=) && isslot(st.args[1])
             c = st.args[2]
-            _js_calls(c, iterate) && length(c.args) in (2, 3) || return false
+            _js_calls(ir, c, iterate) && length(c.args) in (2, 3) || return false
             range === nothing && (range = c.args[2])
             c.args[2] == range && _js_ir_type(ir, range) <: Union{UnitRange{Int64},Base.OneTo{Int64}} || return false
             range isa Core.SSAValue || ir.slot_assigns[range.id] == 1 || return false
         elseif isslot(st)
-            all(q -> !reads(q, ==(Core.SSAValue(k))) || entry(q, k), code) || return false
+            all(q -> !reads(q, ==(Core.SSAValue(k))) || use(q, k), code) || return false
         elseif reads(st, isslot)
-            _js_calls(st, ===) && isslot(st.args[2]) && st.args[3] === nothing || return false
+            finished(st, isslot) || return false
         end
     end
     true
@@ -1212,21 +1253,21 @@ function _js_totals(ir::_JsIR, n::Int)
     istotal(x) = isslot(x) || x in copies
     reads(x) = istotal(x) || (x isa Expr && any(reads, x.args)) || (x isa Core.GotoIfNot && reads(x.cond)) ||
         (x isa Core.ReturnNode && isdefined(x, :val) && reads(x.val))
-    step(st) = st isa Expr && st.head === :(=) && st.args[1] isa Core.SlotNumber && _js_calls(st.args[2], iterate) &&
+    step(st) = st isa Expr && st.head === :(=) && st.args[1] isa Core.SlotNumber && _js_calls(ir, st.args[2], iterate) &&
         length(st.args[2].args) == 3 && _js_counts(ir, st.args[1].id)
     adds = 0
     for (k, st) in enumerate(code)
         isslot(st) && continue
         assigned = st isa Expr && st.head === :(=)
         value = assigned ? st.args[2] : st
-        if _js_calls(value, _native_sum_add)
+        if _js_calls(ir, value, _native_sum_add)
             istotal(value.args[2]) && !reads(value.args[3]) && assigned && isslot(st.args[1]) || (reads(st) && return false; continue)
             any(j -> ir.block_of[j] == ir.block_of[k] && step(code[j]), k+1:length(code)) || return false
             adds += 1
-        elseif _js_calls(value, _native_sum_value)
+        elseif _js_calls(ir, value, _native_sum_value)
             (reads(value.args[3]) || reads(value.args[4])) && return false
         elseif assigned && isslot(st.args[1])
-            _js_calls(value isa Core.SSAValue ? code[value.id] : value, _NoFoldInit) || return false
+            _js_calls(ir, value isa Core.SSAValue ? code[value.id] : value, _NoFoldInit) || return false
         elseif reads(value)
             return false
         end
@@ -1346,7 +1387,7 @@ function _js_statement!(ir::_JsIR, i, st)
     empty!(ir.read)
     if st isa Expr && st.head === :(=)
         lhs, rhs = st.args
-        v = lhs isa Core.SlotNumber && _js_calls(rhs, iterate) && _js_counts(ir, lhs.id) ?
+        v = lhs isa Core.SlotNumber && _js_calls(ir, rhs, iterate) && _js_counts(ir, lhs.id) ?
             _js_count!(ir, rhs) : _js_expr!(ir, i, rhs, T)
         v isa _JsVal && v.static && v.value isa _NoFoldInit && lhs isa Core.SlotNumber && _js_totals(ir, lhs.id) &&
             (v = _js_rt("-0", _JsTotal; prec = _JS_UNARY))
@@ -1504,6 +1545,9 @@ function _js_expr!(ir::_JsIR, i, ex, T)
             _js_error(mod, "constructing a value of a runtime type")
         fields = Any[_js_operand(ir, a) for a in ex.args[2:end]]
         _js_record_type(S.value) && return _js_new_record(ir, S.value, fields)
+        # `NamedTuple{names}(tuple)`, inlined.
+        S.value <: NamedTuple &&
+            return _js_call!(ir, S.value, Any[_JsTuple(fields, Tuple{fieldtypes(S.value)...})], S.value)
         S.value <: Function ||
             _js_error(mod, "constructing a `", S.value, "` has no JavaScript translation")
         all(a -> a isa _JsVal && a.static, fields) && return _js_static(ccall(:jl_new_structv, Any,
@@ -2316,7 +2360,7 @@ function _js_helper_call!(ir::_JsIR, f, args::Vector{Any}, T)
 end
 
 function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = falses(length(args)))
-    ci, RT, m, sparams = _js_typed(mod, f, argtypes)
+    ci, RT, m, sparams = _js_enter!(mod, f, argtypes)
     name = _js_helper_name!(mod, f)
     mod.helpers[key] = (name, RT)
     push!(mod.stack, "`" * string(nameof(f)) * "(" * join(("::" * string(T) for T in argtypes), ", ") * ")`")
@@ -2358,6 +2402,7 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = false
     _js_body!(ir)
     pop!(mod.scopes)
     pop!(mod.stack)
+    _js_leave!(mod)
     ret_bigint = any(_js_isbigint, ir.returned)
     h_key_params = BitVector(fn.key_params[k] && !fn.nonkey_params[k] for k in 1:length(args))
     mod.helper_meta[name] = (ret_bigint, h_key_params)
@@ -2393,7 +2438,7 @@ end
 function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     mod = fn.mod
     argtypes = Any[_js_argtype(a) for a in args]
-    ci, RT, m, sparams = _js_typed(mod, f, argtypes)
+    ci, RT, m, sparams = _js_enter!(mod, f, argtypes)
     nargs = Int(m.nargs)
     ir = _js_ir(fn, ci, nargs, sparams)
     # Its body may read an argument in a loop or a branch, more than once or not at all.
@@ -2413,6 +2458,7 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
         ir.multiblock = false
         _js_declare_slots!(ir)
         _js_straight!(ir)
+        _js_leave!(mod)
         v = only(ir.returned)
         return v, RT
     end
@@ -2425,6 +2471,7 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     ir.exit_label = label
     _js_declare_slots!(ir)
     _js_body!(ir)
+    _js_leave!(mod)
     fn.indent -= 1
     # The last jump out of the region is its end; a region left by no other
     # jump needs no label.
@@ -2914,6 +2961,11 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === size && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
         d = args[2]
         d isa _JsVal && d.static && d.value == 1 && return _js_call!(ir, length, Any[args[1]], Int64)
+    elseif f === _first_places && length(args) == 1 && _js_isanyvector(args[1])
+        return _js_fcall(ir, _js_use!(mod, :_rk_first_places), args, T; pure = false)
+    elseif f === isassigned && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
+        x = _js_simple!(ir, args[1], "x")
+        return _js_rt("(" * x.code * "[" * _js_code(mod, args[2], _JS_ADD) * " - 1] !== undefined)", Bool; prec = _JS_ATOM)
     elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
         r = _js_entry!(ir, args[1], args[2], T)
         return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = r.pure, prec = r.prec, bigint = true) : r
@@ -4284,6 +4336,8 @@ Emission.emission(::JSTarget, ::typeof(js_source), p::Plan; types = nothing, nam
 
 function _js_source(p::Plan, types, name, shape)
     argtypes = _js_have_types(p, types)
+    # A called function that writes its argument gets a copy, as in Julia.
+    p = _owned_inputs(p; have_types = argtypes)
     p = _hoist_plan_plates(p, argtypes)
     mod = _JsModule()
     _js_identifier(name) == string(name) ||

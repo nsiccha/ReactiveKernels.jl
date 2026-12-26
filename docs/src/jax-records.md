@@ -39,6 +39,23 @@ With `prepared = module.prepare_data(rows=rows)`, the total is
 such a tuple where the field is a record. The generated functions take only that form, and
 raise a `TypeError` for rows.
 
+A dotted call applies its function to each row (RK 0.2.353), as `map` does. This total is the
+one above:
+
+```@example jaxrecords
+@traceable amount_left(r, k) = r.dose.amount * exp(-k * r.dose.time)
+@kernel dotted_visits(rate::Float64, rows::Vector{Visit}) = begin
+    total = sum(amount_left.(rows, rate))
+end
+jax = jax_source(dotted_visits; want = :total, data = (:rows,))
+dotted_visits(0.5, [Visit(1, Dose(10.0, 0.0)), Visit(2, Dose(20.0, 2.0))])
+```
+
+Beside the rows, numbers, `Ref`s and vectors may stand, of which one with a single entry
+repeats. `jax_source` refuses a matrix or a tuple there. Computed masks may select the rows and
+the vectors, `f.(rows[keep], w[keep])`. As in Julia, the module raises an error where they
+select different numbers of entries and neither number is one.
+
 A field may also be a vector of numbers with a length of its own in each row, unless it is
 inside another record. Rows with a vector inside another record stay a list. A statement that
 only `prepare_data` computes can read them in any way. The generated functions can read a row

@@ -12,6 +12,7 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_module_literals.jl"),
              joinpath(@__DIR__, "test_nonallocating_symbol_invalidation.jl"),
              joinpath(@__DIR__, "test_unbound_names_nonallocating.jl"),
+             joinpath(@__DIR__, "test_nonallocating_image_invalidation.jl"),
              joinpath(@__DIR__, "test_nonallocating_reduced_broadcasts.jl"),
              joinpath(@__DIR__, "test_nonallocating_gradient_lengths.jl"),
              joinpath(@__DIR__, "test_literal_broadcast_nonallocating.jl"),
@@ -36,6 +37,7 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_immutable_cells.jl"),
              joinpath(@__DIR__, "test_nonallocating_mnist.jl"),
              joinpath(@__DIR__, "test_nonallocating_ad.jl"),
+             joinpath(@__DIR__, "test_kernel_transform_table.jl"),
              joinpath(@__DIR__, "test_ad_workers.jl"),
              joinpath(@__DIR__, "test_nonallocating_retained_outputs.jl"),
              joinpath(@__DIR__, "test_nonallocating_inactive_plate_ad.jl"),
@@ -44,6 +46,7 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_nonfinite_ad.jl"),
              joinpath(@__DIR__, "test_nonallocating_repeated.jl"),
              joinpath(@__DIR__, "test_nonallocating_ownership.jl"),
+             joinpath(@__DIR__, "test_owned_inputs.jl"),
              joinpath(@__DIR__, "test_nonallocating_helper_arrays.jl"),
              joinpath(@__DIR__, "test_nonallocating_kept_values.jl"),
              joinpath(@__DIR__, "test_nonallocating_loop_order.jl"),
@@ -85,6 +88,8 @@ mktempdir() do env
     # packages/Project.toml pins.
     Pkg.develop(path = joinpath(root, "packages",
                                 "ReactiveKernelsDistributionKernels"))
+    # test_kernel_transform_table.jl prints C++.
+    Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsCpp"))
     Pkg.develop([rk_ppl_dependency()])
     Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsPPLExamples"))
     Pkg.instantiate()

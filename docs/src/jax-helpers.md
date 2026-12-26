@@ -66,7 +66,14 @@ Field names from `keys(record)` or `record::NamedTuple{names}` stay structural t
 
 For structs you define, see [immutable structs](exported-structs.md).
 
-A helper writing an argument in place (`rv[k] = x`, or via a callee; host also `push!`, `sort!`) writes the caller's array whether read or not. Host preparation (RK 0.1.278) passes the caller's own local (copying inputs or constants, using a list when grown); slices or non-local expressions raise `JAXEmissionError`. Device functions (RK 0.1.303) also return written arrays for caller rebinding, including through loops and branches (0.1.304); un-rebindable writes raise `JAXEmissionError`.
+In generated Python, helper writes reach callers. `prepare_data` (0.1.278)
+copies inputs and constants into locals supporting `sort!` and `push!` (list growth).
+Device helpers return modified arrays (0.1.303), even across loops and branches
+(0.1.304). Slices, non-local expressions and impossible rebindings raise
+`JAXEmissionError`. See [native inputs](inputs.md).
+
+When an `@traceable` helper returns `v` after `if replace; v = copy(v); end`,
+writes through its result change the original vector only when `replace` is false.
 
 A package-generated method (such as a macro-generated method in the caller's module) cannot carry `@traceable`. Instead, keep its `TraceableSource` (argument names, body, globals module) and register a provider once via `register_source_provider!` in the ReactiveKernels extension's `__init__`. When no built-in or `@traceable` translation applies, the emitter calls the provider with `(f, Tuple{argtypes...})`, expecting `nothing` or the matching `TraceableSource`.
 
@@ -120,7 +127,7 @@ several axes may share that logical extent. Independently padded dimensions
 remain unsupported. Array lengths and loop bodies are never copied from a
 sample dataset into emitted source.
 
-A source `ntuple(j -> expression, Val(N))` records its authored field count, with runtime captures; a splatted tuple (`(a, rest(...)...)`, `f(t...)`) passes its fields, so recursion over a record's names unrolls over them. A homogeneous numerical tuple supports computed integer reads, such as in a loop, through a bounds-checked array view; the loop stays a runtime loop.
+A source `ntuple(j -> expression, Val(N))` records its authored field count, with runtime captures; a splatted tuple (`(a, rest(...)...)`, `f(t...)`) passes its fields, so recursion over a record's names unrolls. Recursion that a value ends needs a loop. A homogeneous numerical tuple supports computed integer reads through a bounds-checked array view; loops over them stay at runtime.
 
 A device helper can allocate `Vector{Vector{Float64}}(undef, k)`, fill slots with fixed-width numerical rows, and use `isassigned(rows, i)` to skip earlier assignments. Sizes such as `isempty(ids) ? 0 : maximum(ids)` use bounds from prepared integer data (including ragged cells); allocation and iteration stay runtime array operations. Assignment state travels with storage through loops and branches; missing references and invalid indices raise on read (`isassigned` returns false).
 

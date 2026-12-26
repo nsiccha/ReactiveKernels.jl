@@ -56,6 +56,7 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _median_of_floats, _median_of_integers, _native_broadcast_materialize, _native_broadcasted,
     _native_exp, _native_hcat, _native_mul, _native_vcat, _nested_loop_iterations,
     _NO_IDENTITY_MATRIX, _NO_KERNEL_SOURCE, _one_part_cell_form, _only_indexed, _partial_split,
+    _owned_copy, _owned_copy_source, _owned_here, _owned_inputs,
     _partial_subplan, _partition_order, _PartitionCells, _PartitionLabel, _PartitionLane,
     _PartitionLanes, _PartitionOrder, _PartitionTable, _plate_contract_argument_type,
     _pointwise_cell_form, _provided_source, _quantile_of, _quantile_types, _quantiles_of,
@@ -67,8 +68,9 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _split_native_types, _split_property_destructuring, _stable_droppable, _stable_generated_name,
     _stable_producer, _stable_rewrite, _stable_spliced_body, _stable_view, _stage_return,
     _stored_array, _tie_exact_logaddexp, _traceable_arguments, _traceable_keyword_source,
-    _traceable_source, _triangle_outer_builtin, _triangle_transpose_vector_builtin,
-    _triangle_vector_builtin, _type_operation_type, _TypeOperation, _zip
+    _traceable_source, _translation_endless, _triangle_outer_builtin,
+    _triangle_transpose_vector_builtin, _triangle_vector_builtin, _type_operation_type,
+    _TypeOperation, _zip
 
 export cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppEntry, CppDataSplit, CppEmissionError, CppBuildError
 

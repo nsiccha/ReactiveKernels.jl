@@ -32,7 +32,9 @@ const _JAX_STORED_ENTRY = Symbol("stored entry")
 # - `:view`, the entries `args`; `:entry`, the element at `args`;
 # - `:field`, the field (a `QuoteNode`) or tuple position `args[1]`;
 # - `:rest`, a record with the same fields except for `args`;
-# - `:rows`, a new vector that holds the same rows; `:other`, not known.
+# - `:rows`, a new vector that holds the same rows; `:other`, not known;
+# - `:returned`, the whole array if a helper kept its argument. `args` holds
+#   the flag, the call's identity and the position of that argument.
 # `read` spells `part` in terms of `whole`; `container` is what `args` index.
 # `put`: a store or a literal put `part` there, which may convert it.
 # `given`: a call gives the function both, as `f(a, a)` does.
@@ -756,7 +758,10 @@ function _jax_holds_function(ex, hidden, shown, callee, returned)
     ex.head === :call || return false
     # What a local function returns, or one that is not shown.
     _symbol_in(ex.args[1], shown) && return true
-    holds(ex.args[1]) && !(ex.args[1] isa Symbol) && return true
+    # One that is written in place, `(w -> ...)(a)`, or an entry of a record, `o.f(a)`. A
+    # named function is asked below what it returns: `Base.size`, as the body of a
+    # `compile_helper` function spells it, as well as `size`.
+    holds(ex.args[1]) && !(ex.args[1] isa Union{Symbol,GlobalRef,QuoteNode}) && return true
     _symbol_in(ex.args[1], hidden) && return true
     f = callee(ex.args[1])
     _any_of(g -> g === f, _JAX_HOLDING_CALLS) && return _any_of(holds, ex.args[2:end])
@@ -3508,8 +3513,18 @@ function _jax_path_type(type, path)
     # An entry of a list of arrays is no function.
     isempty(held) && path.head === :ref && _jax_is_array(T) && (_jax_is_array(eltype(T)) || _jax_is_scalar(eltype(T))) && return eltype(T)
     owner = T isa _JaxAggregate ? T.T : T
+    T isa _JaxAggregate && owner <: KernelObjectValue && return _jax_law_field_type(T, key)
     k = key isa Int ? key : isempty(held) || !(owner <: NamedTuple) ? nothing : findfirst(==(key), fieldnames(owner))
     k === nothing || !(k in eachindex(held)) ? nothing : held[k]
+end
+# The type of `d.key` for a kernel object `d` called with values: a parameter's,
+# which follow the object itself, or that of an endpoint, a kernel, which writes
+# into nothing.
+function _jax_law_field_type(T::_JaxAggregate, key)
+    P = T.T.parameters[2]
+    key === :parameters && return _JaxAggregate(P, T.fields[2:end])
+    k = findfirst(==(key), fieldnames(P))
+    k === nothing ? KernelSpec : T.fields[k+1].T
 end
 const _JAX_NAMED_WRITER = QuoteNode(:named)
 const _JAX_SHOWN_WRITER = QuoteNode(:shown)
@@ -4604,7 +4619,66 @@ function _jax_returned_links(w, name, f, ex, field = nothing)
     # `same(a)` of `same(u) = u` is `a`.
     k = field === nothing ? _jax_gives_back(w.returned, f, w.memo, length(positional)) : 0
     k == 0 || return _jax_names_links(w, name, positional[k])
-    _jax_result_links(w, name, _jax_returned_arguments!(w.returned, f, w.memo), positional, field, _jax_given_keywords(ex.args[2:end]))
+    found = _jax_returned_arguments!(w.returned, f, w.memo)
+    if field === nothing && length(found) == 1 && !haskey(w.shared, ex)
+        k, key, held = only(found)
+        if k isa Int && k <= length(positional) && key === held === nothing &&
+                positional[k] isa Symbol && _jax_names_has(w, positional[k]) &&
+                _jax_keeps_argument(w, f, k, length(positional))
+            # The same site is walked again for a loop and for each added store.
+            flag = get!(() -> _jax_unused_name(w.symbols, "same_array"), w.returned, (:flag, objectid(ex)))
+            return _JaxLink[_JaxLink(name, positional[k], :returned, Any[flag, objectid(ex), k],
+                                     positional[k], positional[k], true)]
+        end
+    end
+    _jax_result_links(w, name, found, positional, field, _jax_given_keywords(ex.args[2:end]))
+end
+
+# A helper ends with its parameter, which it sometimes replaces by a fresh
+# array. Track that choice in the helper itself. Repeating the test in the
+# caller would read its operands a second time, possibly after a store.
+function _jax_keeps_argument(w, f, k, count)
+    get!(w.returned, (f, :keeps, k, count)) do
+        sources = _jax_sources_of(w.returned, f, w.memo)
+        length(sources) == 1 || return false
+        names, s = only(sources)
+        s !== nothing && length(names) == count && !(f isa _CompiledHelper) || return false
+        n = names[k]
+        haskey(s.values, n) && last(_jax_writes_given(s.source, n)) || return false
+        _jax_can_track(s, s.source, n, true) && _jax_default_translation(f)
+    end
+end
+
+# Only plain assignments to this variable can detach it. A binding of
+# the same spelling in a nested scope is not such an assignment.
+function _jax_can_track(s, ex, n, tail = false)
+    if Meta.isexpr(ex, :block)
+        last = findlast(a -> !(a isa LineNumberNode), ex.args)
+        return all(i -> _jax_can_track(s, ex.args[i], n, tail && i == last), eachindex(ex.args))
+    end
+    tail && return ex === n || Meta.isexpr(ex, :return, 1) && ex.args[1] === n
+    ex isa Expr || return true
+    if Meta.isexpr(ex, :(=), 2) && ex.args[1] === n
+        return !_jax_mentions_head(ex.args[2], :(=)) && _jax_fresh_value(s, ex.args[2])
+    elseif ex.head in (:if, :elseif, :while, :&&, :||)
+        return all(a -> _jax_can_track(s, a, n), ex.args)
+    elseif ex.head === :for
+        return !(n in _jax_assigned_names!(Set{Symbol}(), ex.args[1])) &&
+            _jax_can_track(s, ex.args[2], n)
+    end
+    !_jax_mentions_head(ex, :return) && !(n in _jax_assigned_names!(Set{Symbol}(), ex))
+end
+
+function _jax_tracking_body(body, n, flag)
+    function track(ex)
+        ex isa Expr || return ex
+        Meta.isexpr(ex, :(=), 2) && ex.args[1] === n &&
+            return Expr(:block, ex, Expr(:(=), flag, false), n)
+        ex.head === :return && return n
+        ex.head in (:block, :if, :elseif, :while, :for, :&&, :||) || return ex
+        Expr(ex.head, map(track, ex.args)...)
+    end
+    Expr(:block, track(body), Expr(:tuple, n, flag))
 end
 # The position of the argument, of `count`, that `f` does nothing with but return it; 0 for none.
 _jax_gives_back(returned, f, memo, count) = get!(returned, (f, :gives_back, count)) do
@@ -4845,9 +4919,10 @@ function _jax_returned_through!(found, w, names, body, views = Bool[])
         push!(views, _jax_names_view(w, value))
         links = _jax_names_links(w, _JAX_NEW_NAME, value)
         for (name, key, field) in _jax_names_reached(w, links)
-            # An argument that takes another array is what the caller gave
-            # it under that name.
-            k = findfirst(n -> name === (haskey(w.unnamed, _jax_caller_name(n)) ? _jax_caller_name(n) : n), names)
+            # `unnamed` spans both arms. One may have put the original array
+            # under its caller name while the other still calls it `n`.
+            k = findfirst(n -> name === _jax_caller_name(n) || name === n &&
+                (!haskey(w.unnamed, _jax_caller_name(n)) || last(_jax_writes_given(body, n))), names)
             k === nothing || (k, key, field) in found || push!(found, (k, key, field))
         end
     end
@@ -5268,6 +5343,11 @@ function _jax_step_store(w, l::_JaxLink, up, from, to)
     l.sure && l.kind !== :captured && !haskey(w.unnamed, to) && !haskey(w.unnamed, from) || return nothing
     # A caller reads the array of an argument, so that array is written.
     whole(value) = to in w.live && to in w.back ? Expr(Symbol(".="), to, value) : Expr(:(=), to, value)
+    if l.kind === :returned
+        flag, site, k = l.args
+        w.returned[(:track, site)] = (flag, k)
+        return whole(Expr(:if, flag, from, to)), true
+    end
     up || return whole(l.read), false
     l.kind === :same && return whole(from), false
     l.kind === :shape && return whole(Expr(:call, QuoteNode(reshape), from,
@@ -5314,6 +5394,12 @@ function _jax_with_added(ex, w::_JaxNamesPass)
             Expr(:let, length(elements) == 1 ? only(elements) : Expr(:block, elements...), args[2])])
     end
     result = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
+    if ex.head === :call && haskey(w.returned, (:track, objectid(ex)))
+        flag, k = w.returned[(:track, objectid(ex))]
+        value = _jax_unused_name(symbols, "returned_array")
+        call = Expr(:macrocall, _JAX_TRACK_RETURN, QuoteNode(k), result)
+        result = Expr(:block, Expr(:(=), Expr(:tuple, value, flag), call), value)
+    end
     haskey(w.shared, ex) && (result = Expr(:macrocall, _JAX_SHARED_CALL, QuoteNode(w.shared[ex]),
                                            Expr(:tuple, w.shared[ex].hidden...), result))
     checks = Any[_jax_positions_statement(whole, given) for (whole, given) in get(w.indexed, ex, ())]
@@ -5415,6 +5501,7 @@ function _jax_closure_names!(names, ex)
 end
 
 const _JAX_ADDED_STORE = Symbol("@second_name")
+const _JAX_TRACK_RETURN = Symbol("@track_return")
 const _JAX_SHARED_CALL = Symbol("@shared_arguments")
 const _JAX_POSITIONS_APART = Symbol("@positions_apart")
 _jax_positions_statement(whole, indices) = Expr(:macrocall, _JAX_POSITIONS_APART, nothing, whole, indices...)

@@ -1,9 +1,9 @@
-# The steps of a kernel, one by one, for `ProceduresWGSL.refusal`.
+# The steps of a kernel, one by one, for `refusal`.
 
 """
     wgsl_refusals(kernel::KernelSpec, inputs...; have, want) -> WGSLRefusals
 
-Everything in a kernel that [`wgsl_source`](@ref) refuses, which itself stops at the
+Everything in a kernel that [`wgsl_source`](@ref ReactiveKernels.wgsl_source) refuses, which itself stops at the
 first. The result is empty when the whole kernel prints as a shader. Otherwise the
 kernel runs natively for `inputs`, step by step, and each step is tried alone with the
 values that it really gets, also when a step before it was refused. The result lists
@@ -14,19 +14,21 @@ with the steps that make it. A `plate` or a `scan` is one step, and its message 
 the first thing in it. When every step prints alone and the kernel does not, its refusal
 stands last, as the step `the whole kernel`.
 """
-function ProceduresWGSL.wgsl_refusals(spec::KernelSpec, arguments...; have = spec.have_names, want = spec.want_names)
+wgsl_refusals
+
+function Emission.emission(target::WGSLTarget, ::typeof(wgsl_refusals), spec::KernelSpec, arguments...; have = spec.have_names, want = spec.want_names)
     have, want = map(names -> names isa Symbol ? (names,) : Tuple(names), (have, want))
     p = plan(extract(spec; have, want))
-    length(p.have) == length(arguments) || throw(Procedures.ProcedureError("the kernel takes ", length(p.have),
+    length(p.have) == length(arguments) || throw(ProcedureError("the kernel takes ", length(p.have),
         " inputs (", join((v.name for v in p.have), ", "), "), not ", length(arguments)))
     whole = try
-        ProceduresWGSL.wgsl_source(spec, arguments...; have, want)
+        Emission.emission(target, wgsl_source, spec, arguments...; have, want)
         nothing
     catch e
-        ProceduresWGSL.refusal_message(e)
+        refusal_message(e)
     end
-    refusals = ProceduresWGSL.WGSLRefusal[]
-    whole === nothing && return ProceduresWGSL.WGSLRefusals(refusals, length(p.recipes))
+    refusals = WGSLRefusal[]
+    whole === nothing && return WGSLRefusals(refusals, length(p.recipes))
     id(v) = canon_id(p.graph, v.id)
     values = Dict{ValueId,Any}(id(v) => x for (v, x) in zip(p.have, arguments))
     wanted = Set{ValueId}(id(v) for v in p.want)
@@ -40,21 +42,21 @@ function ProceduresWGSL.wgsl_refusals(spec::KernelSpec, arguments...; have = spe
         message === nothing && foreach(v -> makers[id(v)] = steps, r.outputs)
         # What the kernel returns has to leave the shader.
         for v in r.outputs
-            message === nothing && id(v) in wanted && (message = ProceduresWGSL.result_refusal(string(v.name), typeof(values[id(v)])))
+            message === nothing && id(v) in wanted && (message = result_refusal(string(v.name), typeof(values[id(v)])))
         end
         if message !== nothing
-            push!(refusals, ProceduresWGSL.WGSLRefusal(_step_name(r), _step_source(r), _step_line(r.source), message))
+            push!(refusals, WGSLRefusal(_step_name(r), _step_source(r), _step_line(r.source), message))
         end
     end
-    isempty(refusals) && push!(refusals, ProceduresWGSL.WGSLRefusal("the whole kernel", "", nothing, whole))
-    ProceduresWGSL.WGSLRefusals(refusals, length(p.recipes))
+    isempty(refusals) && push!(refusals, WGSLRefusal("the whole kernel", "", nothing, whole))
+    WGSLRefusals(refusals, length(p.recipes))
 end
 # Step `r` as the last of the steps to try, and what they read. A value that no shader
 # gets from outside, such as a view, comes from its own steps where these print.
 function _step_with_makers(id, r::Recipe, values, makers)
     joined = Recipe[]
     for v in r.inputs
-        ProceduresWGSL.takes_input(typeof(values[id(v)])) || append!(joined, get(makers, id(v), Recipe[]))
+        takes_input(typeof(values[id(v)])) || append!(joined, get(makers, id(v), Recipe[]))
     end
     steps = push!(unique(s -> s.id, joined), r)
     made = Set{ValueId}(id(v) for s in steps for v in s.outputs)
@@ -90,12 +92,12 @@ function _step_refusal(p::Plan, steps, reads, values)
         append!(body, Procedures.Call(outputs[k], Procedures.FunctionCallee(:entries, _entries), made[k]) for k in own)
         types = merge(NamedTuple{Tuple(made)}(Tuple(kinds)), NamedTuple{outputs}(Tuple(map(_owned_type, kinds))))
         method = Procedures.Procedure(:step; inputs = [n => typeof(x) for (n, x) in zip(inputs, given)], outputs, types, body)
-        ProceduresWGSL.refusal(method, given)
+        refusal(method, given)
     catch e
-        ProceduresWGSL.refusal_message(e)
+        refusal_message(e)
     end
 end
-_as_input(x) = ProceduresWGSL.takes_input(typeof(x)) || !(_owned_type(typeof(x)) <: Array) ? x : convert(_owned_type(typeof(x)), x)
+_as_input(x) = takes_input(typeof(x)) || !(_owned_type(typeof(x)) <: Array) ? x : convert(_owned_type(typeof(x)), x)
 _entries(x::AbstractArray) = copy(x)
 _entries(x::AbstractVector{<:AbstractArray}) = [copy(v) for v in x]
 # The type of the array that holds the entries of a view, a reshaped one, or a list of them.

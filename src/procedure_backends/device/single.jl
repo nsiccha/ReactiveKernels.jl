@@ -57,21 +57,25 @@ together a `DimensionMismatch`.
 function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     types = storage_types(p)
     buffers = map(T -> zeros(T, 256), types)
-    derivatives = any(x -> x isa DeviceGradient, values(externals))
+    in_slot = device_callees(p; externals)
+    derivatives = any(takes_derivative, in_slot)
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
-    called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), device_callees(p; externals))
+    called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
     SingleMethod(compiled(device_function(p)), called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
 end
 # An open call whose function takes the declared arrays of numbers only as `Array`s: as if
 # it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
 _with_copies(c, f, A) = f
+# The function in a callee that copies some of its arguments first.
+_function_in(f) = f
 _with_copies(c::Mapped, f::MappedFunction, A) = MappedFunction(_with_copies(c.callee, f.f, A), f.mapped)
 function _with_copies(c::External, f, ::Type{A}) where {A}
     of_numbers(T) = T <: Array{<:Number} && isconcretetype(T)
     in_arena = map(T -> of_numbers(T) ? ArenaArray{eltype(T),ndims(T),A} : T, c.inputs)
-    hasmethod(f, Tuple{c.inputs...}) && !hasmethod(f, Tuple{in_arena...}) || return f
+    own = _function_in(f)
+    hasmethod(own, Tuple{c.inputs...}) && !hasmethod(own, Tuple{in_arena...}) || return f
     OnArrays(f, (of_numbers(T) ? T(undef, ntuple(_ -> 0, ndims(T))) : nothing for T in c.inputs)...)
 end
 
@@ -122,7 +126,7 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
         elseif number == 0
             return _result(m.results)
         else
-            _throw_failure(m.sites, m.name, number)
+            _throw_failure(m.sites, m.name, number, state)
         end
     end
 end
@@ -134,12 +138,14 @@ end
     foreach(b -> resize!(b, n), m.buffers)
     foreach(b -> isempty(b) || fill!(resize!(b, n), zero(eltype(b))), m.shadows)
 end
-@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int)
-    number > 0 && throw(exception(sites[number]))
-    number in (WRONG_SHAPE, RESULT_SIZES) && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$name`"))
-    throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$name`" :
-        number == UNORDERED ? "a quantile of entries of which one is NaN is undefined, in a call of procedure `$name`" :
-        "a reduction of no entries has no value in a call of procedure `$name`"))
+# `state` is the arena's own status. A call that has a number says only that it failed,
+# and the arena knows what went wrong in it.
+@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int, state::Int)
+    number > 0 && (state == 0 || sites[number].kind !== :failure) && throw(exception(sites[number]))
+    why, place = number > 0 ? (state, string(" in procedure `", name, "`: ", sites[number].message)) : (number, string(" in a call of procedure `", name, "`"))
+    why in (WRONG_SHAPE, RESULT_SIZES) && throw(DimensionMismatch(string("arrays of different sizes meet", place)))
+    throw(ArgumentError(string(why == OUT_OF_RANGE ? "an index is out of range" :
+        why == UNORDERED ? "a quantile of entries of which one is NaN is undefined" : "a reduction of no entries has no value", place)))
 end
 
 """
@@ -165,8 +171,13 @@ _with_own_arrays(c) = c
 on_julias(c::OnArrays) = _with_own_arrays(c)
 _with_own_arrays(c::OnArrays) = OnArrays(c.f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
 _with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.mapped)
+# A shared array is given as it is, so a function that writes into it gets a copy.
+function Procedures.by_value(c::OnArrays, calls)
+    f = Procedures.by_value(c.f, calls)
+    f === c.f ? c : OnArrays(f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
+end
 _copied_for(c) = String[]
-_copied_for(c::OnArrays) = String[string(_name_of(c.f))]
+_copied_for(c::OnArrays) = String[string(_name_of(_function_in(c.f)))]
 _copied_for(c::MappedFunction) = _copied_for(c.f)
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
     _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))
