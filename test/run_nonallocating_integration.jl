@@ -11,6 +11,7 @@ include("run_files.jl")
 const FILES = [
     "test_nonallocating.jl",
     "test_nonallocating_dense_arithmetic.jl",
+    "test_nonallocating_throwing_arms.jl",
     "test_nonallocating_fresh_kernels.jl",
     "test_nonallocating_module_literals.jl",
     "test_nonallocating_symbol_invalidation.jl",

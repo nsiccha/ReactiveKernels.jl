@@ -353,7 +353,10 @@ function _body_value_type(ex::Expr, env)
     # Not typed yet: a name it reads has no type so far.
     any(==(Union{}), values(ctx.argtypes)) && return Union{}
     d = _decompose(ctx, value.node, false)
-    d === nothing ? Any : d[2]
+    d === nothing && return Any
+    # A call that never returns gives the name no value, so the name has the type
+    # that the other arm of the branch gives it.
+    d[2] === Any && _nonalloc_throws(ctx, value.node) ? Union{} : d[2]
 end
 
 # The decomposition of one expression, over the names it reads. With
