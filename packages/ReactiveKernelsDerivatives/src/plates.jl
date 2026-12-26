@@ -171,8 +171,7 @@ needs_a_cell(b::Builder, s, like) = size_name(b, s.name) !== size_name(b, like) 
 
 "Whether a call, or one entry of a dotted one, is proven to do nothing but give its value."
 cannot_fail(b::Builder, s) = false
-cannot_fail(b::Builder, s::Statement) = s.f in SIZES && (!can_throw(b, s) || has_axis(b, s.args)) || pure_nothrow(s.f,
-    Type[s.dotted && is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in s.args)])
+cannot_fail(b::Builder, s::Statement) = s.f in SIZES && (!can_throw(b, s) || has_axis(b, s.args)) || pure_nothrow(run_in(b, s)...)
 # The compiler does not count these as pure: a vector can grow.
 const SIZES = (length, size, axes, eachindex, firstindex, lastindex)
 # `size(A, 1)`: it throws for an axis of 0 or less.

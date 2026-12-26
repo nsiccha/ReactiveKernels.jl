@@ -349,6 +349,39 @@ using ReactiveKernels
 @kernel by_its_type(q::Vector{Float64}, d::Float64) = begin; lp::Float64 = begin; y = d^2; (y isa Float64 ? 1.0 : 2.0) * q[1]; end; end
 @kernel of_all(q::Vector{Float64}, d::Float64) = begin; lp::Float64 = sum([3.0, 0.0] .^ 2) * q[1]; end
 end
+# What is asked about such a power, whether it always gives the same and whether it can throw, is asked about `literal_pow`.
+module OfPowers
+using ReactiveKernels
+const SEVEN = Ref(7.0)
+@kernel of_a_half(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = 2^(-1) * q[1]; end
+@kernel in_an_arm(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = q[1] < 0 ? 3.0^2 : q[1]; end
+@kernel gives_a_type(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = ((y[1]^2) === Float32 ? 7.0 : 1.0) * q[1]; end
+@kernel unread(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = begin; y .^ 3; q[1]; end; end
+@kernel by_a_name(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = begin; n = -1; 2.0^n * q[1]; end; end
+@kernel dots_by_a_name(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = begin; n = 3; sum(y .^ n) * q[1]; end; end
+end
+@testset "a power beside a method of the author's, right or refused: $name" for (name, base, method, y, slope) in (
+        (:of_a_half, :inv, :(Base.inv(x::Int) = $(OfPowers.SEVEN)[]), [1.0], 7.0),
+        # Julia cannot tell which method `3.0^2` runs beside this one, and throws where it comes there.
+        (:in_an_arm, :literal_pow, :(Base.literal_pow(::typeof(^), x::Float64, ::Val{p}) where {p} = x + p), [1.0], 1.0),
+        (:gives_a_type, :literal_pow, :(Base.literal_pow(::typeof(^), x::Float64, ::Val{2}) = x < 0 ? error("it throws") : Float32), [3.0], 7.0),
+        (:gives_a_type, :literal_pow, :(Base.literal_pow(::typeof(^), x::Float64, ::Val{2}) = x < 0 ? error("it throws") : Float32), [-3.0], nothing),
+        (:unread, :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), y::Vector{Float64}, ::Val{3}) = isempty(y) ? error("it throws") : Base.broadcasted(*, 7.0, y)), [1.0], 1.0),
+        (:unread, :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), y::Vector{Float64}, ::Val{3}) = isempty(y) ? error("it throws") : Base.broadcasted(*, 7.0, y)), Float64[], nothing),
+        (:by_a_name, :^, :(Base.:^(x::Float64, p::Int) = 2x), [1.0], 4.0), (:dots_by_a_name, :^, :(Base.:^(x::Float64, p::Int) = 2x), [2.0], 4.0),
+        (:dots_by_a_name, :broadcasted, :(Base.broadcasted(::typeof(^), y::Vector{Float64}, p::Int) = Base.broadcasted(*, 7.0, y)), [2.0], 14.0))
+    kernel = getfield(OfPowers, name)
+    @test gradient_kernel(kernel; active = :q, want = :lp) isa KernelSpec
+    beside(base, method) do
+        g = try Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp) catch e; e isa GradientError ? (return @test true) : rethrow() end
+        run(factor) = Base.invokelatest(Base.invokelatest(prepare, g), [3.0], y) == (3 * factor, [factor])
+        slope === nothing ? (@test_throws "it throws" run(1.0)) : @test run(slope)
+        name === :of_a_half || return
+        # The method gives another number later.
+        OfPowers.SEVEN[] = 11.0
+        try @test run(11.0) finally OfPowers.SEVEN[] = 7.0 end
+    end
+end
 @testset "a method of the author's for a power of constants, which gives a $R: $name" for (R, name, plain, own) in (
         (Float64, :of_a_constant, 9.0, 21.0), (Float64, :of_a_name, 9.0, 21.0), (Float64, :of_data, 9.0, 21.0), (Float64, :by_its_type, 1.0, 1.0), (Float64, :of_all, 9.0, 21.0),
         (Float32, :of_a_constant, 9.0, 21.0), (Float32, :of_a_name, 9.0, 21.0), (Float32, :of_data, 9.0, 21.0), (Float32, :by_its_type, 1.0, 2.0), (Float32, :of_all, 9.0, 21.0))

@@ -522,6 +522,9 @@
   through a name that an operand before it sets, as in `muladd.(3 .* x, (z = x; 1.0), (z[1] = 2.0; 1.0))`;
   `sum((a, b))` beside a method of yours for the `sum(identity, …)`, `mapreduce` or `mapfoldl`
   of that tuple; `sum`, `maximum` and `minimum` with `dims` beside one for `mapreduce`.
+- Whether a power that stands in the text can throw, and whether it always gives the same, is
+  asked about Julia's `literal_pow` and the author's dots of it. A power of data that nobody
+  reads was left out also where such a method throws.
 
 ## 0.1.1
 

@@ -416,6 +416,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
         refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
         T = atom_type(b, args[1])
         refuse_an_own_method(b, ^, Any[dotted ? entries_under_a_dot(T) : T, Int])
+        dotted && is_array(T) && refuse_dots_of_the_authors(b, ^, Any[T, Int])
         # Julia throws for `2^n` with an `n` that is -1, and has an `Int` for `1^n`. With the number in the text both are a `Float64`.
         args[2] < 0 && entries_under_a_dot(atom_type(b, args[1])) <: Integer &&
             refuse(show_call(ref, dotted), " raises a whole number to a negative power that has a name")

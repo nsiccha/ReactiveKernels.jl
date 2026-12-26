@@ -72,8 +72,18 @@ end
 
 # What the compiler knows about a step. A dotted one makes a new array and else does
 # what its function does with the entries.
-effects(b::Builder, s::Statement) = Base.infer_effects(s.f,
-    Tuple{(s.dotted && is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in s.args))...})
+effects(b::Builder, s::Statement) = ((f, types) = run_in(b, s); Base.infer_effects(f, Tuple{types...}))
+"The function that Julia runs in the step `s`, and the types it gets: those of one entry for a dotted step."
+function run_in(b::Builder, s::Statement)
+    types = Any[atom_type(b, a) for a in s.args]
+    s.dotted || return by_julia(s.f, s.args, types)
+    # A power of data keeps the author's dots, which need not go entry by entry.
+    if is_literal(s.f, s.args) && !is_active(b, s.args[1]) && why_its_dots_write(b, Base.literal_pow, Any[s.f, s.args[1], Val(s.args[2])]) !== nothing
+        g, over = by_julia(s.f, s.args, types)
+        return with_dots, Any[Core.Typeof(g), over...]
+    end
+    by_julia(s.f, s.args, Any[is_array(T) ? eltype(T) : T for T in types])
+end
 can_throw(b::Builder, s::Statement) = b.types[s.name] === Union{} || s.dotted && count(a -> is_array(atom_type(b, a)), s.args) > 1 ||
     !Core.Compiler.is_nothrow(effects(b, s))
 can_throw(b::Builder, s::Choice) = any(block -> any(step -> can_throw(b, step), block.steps), (s.yes, s.no))

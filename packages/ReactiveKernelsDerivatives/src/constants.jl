@@ -38,12 +38,10 @@ value a name.
 function worked_out(f, args::Vector{Any})
     (f === exp || f === identity || isempty(args)) && return nothing
     xs = map(constant_number, args)
-    !any(isnothing, xs) && always_gives_the_same(f, xs) || return nothing
+    any(isnothing, xs) && return nothing
     # For `3.0^2` Julia calls `literal_pow`, and the author can have a method for that. `1^-1` is a `Float64` by it.
-    if is_literal(f, args)
-        by_convention(which(Base.literal_pow, Tuple{typeof(f),typeof(xs[1]),Val{xs[2]}}).module) || return nothing
-        f, xs = Base.literal_pow, Any[f, xs[1], Val(xs[2])]
-    end
+    is_literal(f, args) && ((f, xs) = (Base.literal_pow, Any[f, xs[1], Val(xs[2])]))
+    always_gives_the_same(f, xs) || return nothing
     value = try
         # By the methods there are now, which the question above asks too.
         Base.invokelatest(f, xs...)
