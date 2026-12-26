@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Unreleased
+
+- **Fixed:** a kernel reads a captured variable that hides another of the same
+  name around it, as in `let a = c`, `for a in …` or `let a = 2a` inside a
+  function that has another `a`, or a variable that a macro made. It read the
+  module's global of that name, a wrong number without an error, or threw
+  `UndefVarError`. A statement that reads two variables that are written alike
+  is refused.
+- **Fixed:** `@kernel` threw `TypeError: in Type{...} expression, expected
+  UnionAll` for a correct kernel with a function written in place, where the
+  same text had been made before with a variable that is assigned more than once.
+
 ## 0.2.378
 
 - **Fixed:** `@kernel` now finds writes in the expression that supplies the
