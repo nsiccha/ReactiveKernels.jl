@@ -1447,6 +1447,15 @@ _jax_expr(ctx::_JaxContext, ::Val{:continue}, ex) = ctx.host === nothing ?
 const _JAX_TRANSPARENT_MACROS = (Symbol("@inbounds"), Symbol("@fastmath"), Symbol("@inline"),
                                  Symbol("@noinline"), Symbol("@view"), Symbol("@views"),
                                  Symbol("@simd"), Symbol("@boundscheck"))
+# `ex` without the mark that `@simd` leaves in its loop, as generated source writes it
+# without the macro: a hint, like the macro. It is taken out before a loop is read, as a
+# loop of one statement has translations of its own (`_jax_prefix_store`).
+_jax_without_loop_marks(ex) = ex
+function _jax_without_loop_marks(ex::Expr)
+    args = Any[_jax_without_loop_marks(a) for a in ex.args if !Meta.isexpr(a, :loopinfo)]
+    length(args) == length(ex.args) && _all_of(k -> args[k] === ex.args[k], eachindex(args)) ? ex :
+        Expr(ex.head, args...)
+end
 function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name = ex.args[1]
     name isa GlobalRef && (name = name.name)
@@ -14480,7 +14489,7 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
     _jax_slots_inputs!(ctx, inputs)
     ctx.source_module = mod
     ctx.captures = captures
-    source = _local_functions_filled(source)
+    source = _local_functions_filled(_jax_without_loop_marks(source))
     ctx.host === nothing && (source = _local_functions_anonymous(source))
     source = _jax_current_functions(source, names, head -> _jax_call_callee(ctx, head),
                                     _jax_written_arguments(ctx); host = ctx.host !== nothing)
