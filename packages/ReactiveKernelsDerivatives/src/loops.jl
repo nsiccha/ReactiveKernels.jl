@@ -433,8 +433,8 @@ function stays_same!(b::Builder, narrow, steps, carried, next)
         length(narrow) == before && return true
     end
 end
-# An `Int` is handed on. A number with fewer bits is one only at the start of a loop, and behind it.
-hands_on!(narrow, a, x) = !haskey(narrow, x) || (eltype(narrow[x]) === Int || haskey(narrow, NOTED)) && (narrow[a] = narrow[x]; true)
+# An `Int` is handed on. A number with fewer bits is one only at the start of a loop, and behind it. `a` has one other type at most.
+hands_on!(narrow, a, x) = !haskey(narrow, x) || (eltype(narrow[x]) === Int || haskey(narrow, NOTED)) && get!(narrow, a, narrow[x]) === narrow[x]
 """
 Every choice of those among `args` that have their type in `narrow`, each as such a dictionary: two loops can end
 differently, so that one number is still an `Int` and the other is not. `nothing` where they are too many.

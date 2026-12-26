@@ -19,6 +19,8 @@ one_less(a::Float64, b::Float64) = 5.0
 mixed(a::Real, b::Real, x) = 5x
 mixed(a::Int, b::Float64, x) = 3x
 only_float(a::Float64, x) = a * x + 2x
+third(a::Float32, x) = 3x
+third(a::Real, x) = 5x
 
 # The step that goes by the type in another statement than the loop, and in the cell of a plate.
 @kernel two_statements(q::Vector{Float64}, y::Vector{Float64}) = begin
@@ -111,6 +113,15 @@ end
 @testset "two numbers that can have two other types" begin
     kernel, _ = behind("begin; s = 1; for i in eachindex(y); s += y[i]; end; t = 0f0; for i in eachindex(y); t += y[i]; end; (s + t) isa Float64 ? q[1] : q[2]; end")
     @test_throws "a step that goes by the type of `s` or `t`, where Julia can have a `Float32` or an `Int`" gradient_kernel(kernel; active = :q, want = :lp)
+end
+# One value from two sources with two other types: two arms, and a pass and what stands in front of the loop.
+@testset "a number that can have two other types: $line" for line in ("r = q[1] > 0 ? s : t", "r = t; for i in eachindex(y); r = i; end")
+    kernel, _ = behind("begin; s = 1; for i in 3:length(y); s += y[i]; end; t = 0f0; for i in 3:length(y); t += y[i]; end; $line; by_type(r) * q[2]; end")
+    @test_throws r"where Julia can have a `Float32` or an `Int`" gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "a number that has three types in a loop" begin
+    kernel, _ = behind("begin; c = 0f0; d = 1; s = 0.0; for i in eachindex(y); s += third(c, q[2]); c = d; d += y[i]; end; s; end")
+    @test_throws "a loop in which `c` is a Float32 and then a Float64, so that its passes compute with different types" gradient_kernel(kernel; active = :q, want = :lp)
 end
 @testset "two numbers that change their types in a pass" begin
     kernel, _ = behind("begin; c = 0.5; d = 1; s = 0.0; for i in eachindex(y); s += mixed(c, d, q[2]); c = i; d += y[i]; end; s; end")
