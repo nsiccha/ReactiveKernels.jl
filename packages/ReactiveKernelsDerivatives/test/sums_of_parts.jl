@@ -39,13 +39,16 @@ const STEPS = [
 ]
 plain(block) = eval(:((q, x) -> $block))
 kernel_of(block) = eval(:(@kernel $(gensym(:summed))(q::V, x::V) = begin; lp::Float64 = $block; end))
-theirs(kernel, args...) = Base.invokelatest(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), args...)
+theirs(kernel, args...) = Base.invokelatest(ask_enzyme, ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), args...)
 function compare(block, q, x)
     f, kernel = plain(block), kernel_of(block)
     value, slopes = Base.invokelatest(prepare(gradient_kernel(kernel; active = :q, want = :lp)), q, x)
     @test value === Base.invokelatest(f, q, x)
     true_ones = Base.invokelatest(difference, f, (q, x), 1)
-    like_enzyme((slopes,), (last(theirs(kernel, q, x)),), (true_ones,); known = 1e-7)
+    @test close_to(slopes, true_ones; tolerance = 1e-7)
+    # Registered Enzyme refuses most of these kernels.
+    enzyme = theirs(kernel, q, x)
+    enzyme === nothing || like_enzyme((slopes,), (last(enzyme),), (true_ones,); known = 1e-7)
 end
 
 @testset "over parts: $block" for block in PARTS
