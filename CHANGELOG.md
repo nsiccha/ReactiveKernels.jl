@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.364
+
+- **Fixed, wrong results:** in `jax_source`, `r = c ? rows[mask] : rows[other]` has its
+  number of rows where `rows` holds records of numbers. The padding counted as rows, so
+  `length(r)` and `for q in r` gave other values, without an error.
+- **Fixed, wrong results:** in `jax_source`, `r = c ? rows[[2, 1]] : rows` keeps the lengths
+  of each field where a row has several vectors. With as many rows as such fields, one
+  field's lengths were read as another's.
+- **Fixed:** in `jax_source`, these forms give Julia's value, where the module raised an
+  unclear Python error: `c ? rows[mask] : rows` for records of numbers, and
+  `c ? rows[[2, 1]] : rows` for records with vectors as fields.
+
 ## 0.2.363
 
 - **Fixed:** `@kernel` used to accept `sort!(ifelse(flag, x, w))` and

@@ -1,3 +1,11 @@
+# The layout of a port that carries a vector of records whose vector fields have
+# lengths of their own: which fields those are (`_jax_padded_fields`). The port's
+# lengths are a tree with one entry per field, `None` for the others.
+struct _JaxFieldLengths
+    fields::Int
+    _JaxFieldLengths(fields) = new(_field(Int, fields))
+end
+
 # An array port carries its physical array and logical extent together. Tuple
 # layouts describe authored structure, never a data length or observed shape.
 function _jax_port_pack(ctx, v::_PyVal)
@@ -10,10 +18,11 @@ function _jax_port_pack(ctx, v::_PyVal)
     _jax_row_count(v) in ("", v.extent) || _jax_error("a branch gives a `", v.T, "` whose number of rows depends on ",
                                              "values, which has no JAX translation yet", _jax_where(ctx))
     isempty(v.extent) && return v.code, nothing
-    axes = _jax_padded_axes(v)
+    records = _jax_tuple_valued(v.T) && v.T <: AbstractVector && _jax_entry_lengths(v)
+    axes = records ? _jax_padded_fields(v) : _jax_padded_axes(v)
     axes == 0 && _jax_error("a value port with an unrepresented padded array layout",
                             _jax_where(ctx))
-    "(" * v.code * ", " * v.extent * ")", axes
+    "(" * v.code * ", " * v.extent * ")", records ? _JaxFieldLengths(axes) : axes
 end
 
 function _jax_port_unpack(ctx, code, T, layout)
@@ -25,11 +34,13 @@ function _jax_port_unpack(ctx, code, T, layout)
             value.limit, value.padded, value.origin, value.field_extents) : value
     end
     layout === nothing && return _PyVal(code, T)
-    _PyVal(_py_atom(code) * "[0]", T, false, _py_atom(code) * "[1]", "", layout)
+    # `padded` names the axes of an array of numbers, but the fields of records.
+    padded = layout isa _JaxFieldLengths ? layout.fields : _jax_tuple_valued(T) ? 0 : layout
+    _PyVal(_py_atom(code) * "[0]", T, false, _py_atom(code) * "[1]", "", padded)
 end
 
 _jax_port_has_layout(::Nothing) = false
-_jax_port_has_layout(::Integer) = true
+_jax_port_has_layout(::Union{Integer,_JaxFieldLengths}) = true
 _jax_port_has_layout(layout::Tuple) = any(_jax_port_has_layout, layout)
 
 function _jax_common_port_layout(ctx, a, b)
@@ -51,11 +62,16 @@ function _jax_port_pack_as(ctx, v, layout)
     end
     layout === nothing && return v.code
     extent = v.extent
+    if layout isa _JaxFieldLengths
+        isempty(extent) && _jax_error("a branch gives a `", v.T, "` whose vectors have lengths of their own in ",
+                                      "one arm only, which has no JAX translation yet", _jax_where(ctx))
+        return "(" * v.code * ", jax.tree_util.tree_map(lambda n: jnp.asarray(n, dtype=jnp.int64), " * extent * "))"
+    end
     if isempty(extent)
         count_ones(layout) == 1 ||
             _jax_error("a dense conditional arm matching multiple padded axes", _jax_where(ctx))
         v = _jax_bind!(ctx, :arm_array, v)
-        extent = _py_atom(v.code) * ".shape[" * string(trailing_zeros(layout)) * "]"
+        extent = _py_atom(_jax_mapped_array(v)) * ".shape[" * string(trailing_zeros(layout)) * "]"
     end
     "(" * v.code * ", jnp.asarray(" * extent * ", dtype=jnp.int64))"
 end
@@ -280,7 +296,9 @@ function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
         yes, no = map(arm -> _jax_emit_arm!(ctx, arm), arms)
         op = mixed ? _jax_helper!(ctx, "_rk_matrix_cond", _JAX_MATRIX_COND) :
              layout == 1 && T isa Type && T <: Union{AbstractVector{<:Number},Matrix{<:Number}} ?
-             _jax_helper!(ctx, "_rk_row_cond", _JAX_ROW_COND) : "jax.lax.cond"
+             _jax_helper!(ctx, "_rk_row_cond", _JAX_ROW_COND) :
+             layout == 1 && T isa Type && _jax_columns(T) ?
+             _jax_helper!(ctx, "_rk_records_cond", _JAX_RECORDS_COND) : "jax.lax.cond"
         _PyVal(_jax_branch_call(ctx, op, condition, yes.callable, no.callable, seldom), Any)
     end
     result = _jax_bind!(ctx, :branch, value)
@@ -305,6 +323,25 @@ def _rk_row_cond(predicate, yes, no):
         mode = "edge" if values.shape[0] else "constant"
         padding = ((0, width - values.shape[0]),) + ((0, 0),) * (values.ndim - 1)
         return jnp.pad(values, padding, mode=mode), length
+
+    return jax.lax.cond(predicate, lambda: at_width(yes), lambda: at_width(no))
+"""
+
+# The same of records, each column of which is one array.
+const _JAX_RECORDS_COND = """
+def _rk_records_cond(predicate, yes, no):
+    widths = [jax.tree_util.tree_leaves(jax.eval_shape(arm)[0])[0].shape[0] for arm in (yes, no)]
+    if widths[0] == widths[1]:
+        return jax.lax.cond(predicate, yes, no)
+
+    def at_width(arm):
+        records, length = arm()
+
+        def pad(column):
+            padding = ((0, max(widths) - column.shape[0]),) + ((0, 0),) * (column.ndim - 1)
+            return jnp.pad(column, padding, mode="edge" if column.size else "constant")
+
+        return jax.tree_util.tree_map(pad, records), length
 
     return jax.lax.cond(predicate, lambda: at_width(yes), lambda: at_width(no))
 """

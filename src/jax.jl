@@ -5186,7 +5186,8 @@ function _jax_range_ends(ctx::_JaxContext, iter)
                                               _jax_where(ctx))
             # Lengths inside the entries (a ragged vector's rows, a record
             # vector's fields) do not pad the vector itself.
-            hi = _jax_outer_rows(x) || _jax_entry_lengths(x) || x.origin isa _JaxRecordLayout ?
+            hi = _jax_outer_rows(x) || _jax_entry_lengths(x) || x.origin isa _JaxRecordLayout ||
+                 !isempty(x.extent) && _jax_is_tuple(eltype(x.T)) ?
                 _jax_function_call(ctx, length, [x]) :
                 isempty(x.extent) ? _PyVal(_py_atom(x.code) * ".shape[0]", Int, true) :
                 _PyVal(x.extent, Int, false, "", _py_atom(x.code) * ".shape[0]")
