@@ -6371,14 +6371,15 @@ gather_affine(a, x, b, i, j) = affine(a, x[i], b[j])
 # Julia helper itself.
 along(x, entry) = Slope.(x, LinearIndices(x) .== entry)
 along(x::Float64, entry) = Slope(x, 1.0)
+pack(x) = x isa Vector{<:Vector} ? RK.flatppl_segments(x) : x
 function check(k, f, d)
     src, julia = emit(k, d), f(values(d)...)
     @test src.dims == size(julia)
-    @test evaluate(src, d) ≈ native(k, d) ≈ julia
+    @test evaluate(src, map(pack, d)) ≈ native(k, d) ≈ julia
     for (name, x) in pairs(d), entry in eachindex(x)
         eltype(x) === Float64 || continue
         moved = merge(d, NamedTuple{(name,)}((along(x, entry),)))
-        ours, expected = evaluate(src, moved), f(values(moved)...)
+        ours, expected = evaluate(src, map(pack, moved)), f(values(moved)...)
         @test getfield.(ours, :value) ≈ getfield.(expected, :value)
         @test getfield.(ours, :slope) ≈ getfield.(expected, :slope)
     end
@@ -6536,6 +6537,47 @@ end
         @test_throws message refused(k)
     end
     @test_throws "FlatPPL has no exceptions" emit(checked_values, (; x=[0.3, 0.4]))
+end
+
+@kernel vector_negative(x::V) = y = -x
+half_down(x) = 0.5 .* -x
+gathered_down(x, i) = -x[i]
+squares_down(v) = sum(-v .* v) + sum(-v)
+@kernel halved_down(x::V) = y = half_down(x)
+@kernel gathered_negative(x::V, i::Vector{Int}) = y = gathered_down(x, i)
+@kernel rows_down(m::M) = begin
+    y = plate(eachrow(m)) do r
+        squares_down(r)
+    end
+end
+@kernel ragged_down(x::V, cells::Vector{Vector{Int}}) = begin
+    y = plate(cells) do i
+        v = x[i]
+        sum(-v .* v) + sum(-v)
+    end
+end
+@kernel log_down(x::V, flag::Bool) = y = flag ? sum(-log.(x)) + sum(-x) : x[1]
+
+@testset "Unary minus negates a whole real vector" begin
+    same(k, f, ds...) = @test allequal(check(k, f, d).text for d in ds)
+    lengths = ((; x=[0.4, -1.3, 0.0]), (; x=[2.5]), (; x=sin.(1.0:60)))
+    @test emit(vector_negative, first(lengths)).text == "kernel(port1) = (-port1)"
+    same(vector_negative, -, lengths...)
+    same(halved_down, half_down, lengths...)
+    same(gathered_negative, gathered_down, (; x=[0.4, -1.3], i=[2, 2, 1]), (; x=sin.(1.0:9), i=mod1.(1:40, 9)))
+    # Zero, infinity and NaN are the ones of Julia.
+    d = (; x=[0.0, -0.0, Inf, -Inf, NaN])
+    @test isequal(evaluate(emit(vector_negative, d), d), native(vector_negative, d))
+    same(rows_down, m -> map(squares_down, eachrow(m)), (; m=[0.1 0.2; 0.4 -0.5]), (; m=sin.(reshape(1.0:21, 7, 3))))
+    same(ragged_down, (x, cells) -> [squares_down(x[i]) for i in cells],
+         (; x=[0.1, 0.2, 0.7], cells=[[1, 3], [2]]), (; x=sin.(1.0:30), cells=[collect(1:5), [2, 2], collect(3:30)]))
+    for d in ((; x=[0.4, 1.3], flag=true), (; x=[-0.4, 1.3], flag=false))
+        check(log_down, (x, flag) -> flag ? sum(-log.(x)) + sum(-x) : x[1], d)
+    end
+    @kernel negative_counts(i::Vector{Int}) = y = -i
+    @kernel negative_matrix(m::M) = y = -m
+    @test_throws "no recorded source for -" emit(negative_counts, (; i=[1, 2]))
+    @test_throws "no recorded source for -" emit(negative_matrix, (; m=ones(2, 2)))
 end
 
 end

@@ -11,6 +11,8 @@
   constants but, with a dot, no array. `Ref(x)` shares a number or a constant between the calls
   of a dotted call. A helper can read its trailing arguments `args...` as a tuple, `Val(f)` of a
   function selects a method, `size(x)` gives all lengths, and `==` compares tuples of numbers.
+- **New:** `-x` of a whole real vector translates, as `.-x` did. It stopped with
+  `no recorded source for -`.
 
 ## 0.1.16
 
