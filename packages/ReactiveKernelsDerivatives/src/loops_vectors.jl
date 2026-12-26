@@ -382,7 +382,9 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
     still_named(s, target, array)
-    refuse_read_while_written(b, s, target, array, source)
+    # What is written may have given the array a second name.
+    has_one_name(b, s, target, array)
+    refuse_read_while_written(b, s, target, array, f === identity ? source : Expr(:., f, Expr(:tuple, target, source)))
     f === identity || (value = over_entries!(b, f, array, value))
     T, V = b.types[array], atom_type(b, value)
     if is_number(V)
@@ -441,7 +443,7 @@ function still_holds(b::Builder, s::Scope, target::Symbol, array, x; held = fals
     x isa Union{Symbol,Expr} || return false
     before, loop = mark(b), b.as_a_loop
     try
-        Meta.isexpr(x, :call, 2) && first(callee(b, copy(s), x.args[1])) === Ref && return still_holds(b, s, target, array, x.args[2]; held = true)
+        Meta.isexpr(x, :call, 2) && operands_of_dots(x) === nothing && first(callee(b, copy(s), x.args[1])) === Ref && return still_holds(b, s, target, array, x.args[2]; held = true)
         a = lower!(b, copy(s), x)
         T = a isa LawMethod ? Any : atom_type(b, a)
         (is_number(T) || !held && T <: AbstractArray{<:Number} && (is_copied_first(T) || reads_above(b, a, array))) && return false
@@ -457,7 +459,7 @@ function still_holds(b::Builder, s::Scope, target::Symbol, array, x; held = fals
 end
 # Julia asks `dataids` whether an array shows another one. Before 1.12 a `Symmetric` did not tell. Nor does a triangle, which
 # reads in each place only what stands there.
-is_copied_first(T) = T <: Union{Array,LinearAlgebra.AbstractTriangular{<:Any,<:Array}} || which(Base.dataids, Tuple{T}) !== which(Base.dataids, Tuple{AbstractArray}) &&
+is_copied_first(T) = T <: Array || T <: LinearAlgebra.AbstractTriangular && isconcretetype(T) && fieldtype(T, 1) <: Array || which(Base.dataids, Tuple{T}) !== which(Base.dataids, Tuple{AbstractArray}) &&
     all(X -> !(X isa Type && X <: AbstractArray) || is_copied_first(X), Base.unwrap_unionall(T).parameters)
 # `Symmetric(X)` reads what stands above the diagonal of `X`, and Julia writes that of a column after all that reads it.
 function reads_above(b::Builder, a, array)
@@ -574,6 +576,9 @@ function not_shared(b::Builder, s::Scope, name::Symbol, array)
     made = d isa Statement && d.f === with_one_size && first(d.args) isa Symbol ? first(d.args) : array
     column_of(b, array) === nothing && own_array(b, name, made; but = array)
     shows_nowhere(b, name, array)
+    has_one_name(b, s, name, array)
+end
+function has_one_name(b::Builder, s::Scope, name::Symbol, array)
     mine = memory(b, array)
     count(part -> !isdisjoint(memory(b, part), mine), Iterators.flatten(map(pieces, held(s)))) == 1 ||
         refuse("a write into `", name, "`, which another value may share")

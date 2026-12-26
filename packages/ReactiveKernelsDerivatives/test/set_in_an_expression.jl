@@ -135,17 +135,20 @@ end
     @test_throws GradientError Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)
 end
 # What Julia computes before it writes, what it copies, and what reads only entries that are written later.
-@testset "read before it is written: $line" for line in ("v = copy(q); v .= v .* sum(v); sum(v)", "v = copy(q); w = 2 .* q; v .= v .* w; sum(v .* w)", "M = copy(q * q'); M .= M' .* 2; sum(M .* q)")
+@testset "read before it is written: $line" for line in ("v = copy(q); v .= v .* sum(v); sum(v)", "v = copy(q); w = 2 .* q; v .= v .* w; sum(v .* w)", "M = copy(q * (q .+ 1.0)'); M .= M' .* 2; sum(M .* q)", "v = copy(q); v .= v .* cumsum(v); sum(v)")
     Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])])
 end
 # These take memory in a call that is used again, with or without the write: a `Ref` beside data, and a `Symmetric` under a dot.
-@testset "read before it is written, value and slope: $line" for line in ("v = copy(y); v = part.(v, Ref(v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(2 .* v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(v[1])); sum(v .* q[1])",
-        "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M) .* 2; sum(M .* q)", "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M, :U) .* 2 .+ M'; sum(M .* q)")
+@testset "read before it is written, value and slope: $line" for line in ("v = copy(y); v = part.(v, Ref(v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(.-v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(2 .* v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(v[1])); sum(v .* q[1])",
+        "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M) .* 2; sum(M .* q)", "M = copy(q * (q .+ 1.0)'); M .+= Symmetric(M); sum(M .* q)", "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M, :L); sum(M .* q)", "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M, :U) .* 2 .+ M'; sum(M .* q)")
     Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])]; bytes = nothing)
 end
-# Before Julia 1.12 this reads below the diagonal what the columns before have written; since then Julia copies it.
-@testset "`Symmetric(M, :L)` in a write into `M`" begin
-    line = "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M, :L) .* 2; sum(M .* q)"
+# Before Julia 1.12 these read what the columns before have written; since then Julia copies the matrix.
+@testset "a `Symmetric` in a write into its matrix: $line" for line in ("M = copy(q * (q .+ 1.0)'); M .= Symmetric(M, :L) .* 2; sum(M .* q)", "M = copy(q * (q .+ 1.0)'); M .+= Symmetric(M, :L); sum(M .* q)",
+        "M = copy(q * (q .+ 1.0)'); M .*= Hermitian(M, :L); sum(M .* q)", "M = copy(q * (q .+ 1.0)'); M .+= Symmetric(M'); sum(M .* q)")
     VERSION < v"1.12-" ? (@test_throws "each reads those before it" Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)) :
         Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])]; bytes = nothing)
+end
+@testset "a second name set by what is written: $line" for line in ("v = copy(y); v .= part.((w = v; y), Ref(w)); sum(v .* q[1])", "v = copy(y); v .= (w = v; 2 .* v); sum(w .* q[1])", "v = copy(q); v .+= (w = v; 2 .* v); sum(w .* q)")
+    @test_throws "which another value may share" Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)
 end
