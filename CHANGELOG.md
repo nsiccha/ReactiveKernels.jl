@@ -34,7 +34,11 @@ are recorded in the git history only.
   and a `Float32` without bound data or with `bound_statistics = false`. The statistics of
   bound data compute a location's rows in `Float64` or wider. Such a kernel now keeps its
   own rows, so its bound data no longer make it faster. 64-bit parameters beside 32-bit
-  data give `Float64` rows as written and use the statistics as before.
+  data give `Float64` rows as written and use the statistics as before. So does a 64-bit
+  literal in the location, as in `a .+ b .* x .+ 0.5`, where the types of `a` and `b` are
+  declared. Where a declared type is left open (`a::Real`), the types are read when the
+  kernel is called, and the literal is not seen then: called with 32-bit numbers, such a
+  kernel computes its `Float64` rows itself.
 
 ## 0.2.351
 

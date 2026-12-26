@@ -745,24 +745,45 @@ _ls_entry_type(@nospecialize(T)) = T <: Number ? T : T <: AbstractArray ? eltype
 # The lazy location computes its rows in Float64 or wider
 # (`_ls_location_eltype`). Where the entries of the authored location are
 # narrower, as with 32-bit data beside 32-bit parameters, the statistics would
-# round its rows elsewhere and change their type, and with it the type of
-# everything that reads them. Such a location keeps its rows.
-_ls_keeps_row_type() = true
-_ls_keeps_row_type(entries::Type...) =
-    promote_type(Float64, entries...) === promote_type(entries...)
+# change their type, and with it the type of everything that reads them. Such
+# a location keeps its rows.
+#
+# The rule keeps the type and nothing else. Where one part alone makes the
+# authored entries Float64, as a 64-bit `a` beside 32-bit `b .* x`, the
+# authored rows round `b .* x` in 32 bits and the statistics do not. The
+# statistics are then the more exact of the two, as they were before this
+# rule, and the two values differ by that rounding.
+#
+# `T` is the type that the entries of the location's parts promote to. One
+# that is not concrete (a part held in a `Vector{Real}`) says nothing about
+# the rows, and the location keeps them.
+@inline _ls_keeps_rows(::Type{T}) where {T} = isconcretetype(T) && promote_type(Float64, T) === T
 # From the declared types of the location's data and live values: `nothing`
 # where they do not decide it, and the region then reads the types at entry
 # (`_ls_region_program`).
 function _ls_rows_narrower(values)
     entries = Any[_ls_entry_type(valtype(v)) for v in values]
     all(isconcretetype, entries) || return nothing
-    !_ls_keeps_row_type(entries...)
+    !isempty(entries) && !_ls_keeps_rows(foldl(promote_type, entries))
 end
-@inline _ls_keeps_rows(parts...) = _ls_keeps_row_type(map(_ls_part_type, parts)...)
-_ls_part_type(x::Number) = typeof(x)
-_ls_part_type(x::AbstractArray) = eltype(x)
-_ls_part_type(::Type{T}) where {T} = T
-_ls_part_type(x) = Any
+# The same before a rewrite, where the plan is at hand: the type that the plan
+# proves for the authored location decides, where it is concrete. It counts
+# what the parts do not show, a literal above all: `a .+ 0.5 .* x` with 32-bit
+# `a` and `x` has Float64 rows as written. `proof` holds the proven types of
+# the plan, read once for all candidates of a pass.
+function _ls_rows_narrower(p::Plan, proof::Base.RefValue{Any}, location::Value, parts)
+    proof[] === nothing && (proof[] = _plate_contract_value_types(p))
+    T = get(proof[], canon_id(p.graph, location.id), Any)
+    E = T isa Type ? _ls_entry_type(T) : Any
+    isconcretetype(E) ? !_ls_keeps_rows(E) : _ls_rows_narrower(parts)
+end
+# The check at a region's entry is one call of `_ls_row_type` per part whose
+# type the declarations leave open, each with two arguments, so that the
+# compiler decides it for any number of parts (measured with 64 parts on Julia
+# 1.10 and 1.12: no bytes, and the compiled check is a constant).
+@inline _ls_row_type(::Type{T}, x::Number) where {T} = promote_type(T, typeof(x))
+@inline _ls_row_type(::Type{T}, x::AbstractArray) where {T} = promote_type(T, eltype(x))
+@inline _ls_row_type(::Type, x) = Any
 
 # --- binding -----------------------------------------------------------------
 
@@ -1584,9 +1605,11 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     deferred = Dict{Int,Any}()
     rewrites = Dict{Int,Any}()
     next_start = 1
+    # The types the plan proves, read at most once (`_ls_rows_narrower`).
+    proof = Ref{Any}(nothing)
     for r in candidates
         total = _authored_plate_sum_recipe(p, r)
-        rewrite = _ls_plate_rewrite(p, r, total, dataonly, wanted)
+        rewrite = _ls_plate_rewrite(p, r, total, dataonly, wanted, proof)
         # No binding of such a design has usable statistics: no region, no
         # fit at binding, and the rows keep what a plate without statistics
         # has (their grouping by repeated rows among it).
@@ -1599,7 +1622,7 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         if rewrite !== nothing && !rewrite.columns
             rewrites[r.id] = rewrite
         else
-            candidate = _ls_weighted_rewrite(p, r, total, dataonly, wanted, next_start)
+            candidate = _ls_weighted_rewrite(p, r, total, dataonly, wanted, next_start, proof)
             if candidate !== nothing
                 weighted[r.id] = candidate
             elseif rewrite !== nothing
@@ -1671,7 +1694,7 @@ end
 
 # The rewrite of one total-only plate, or `nothing`.
 function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{ValueId},
-                           wanted::Set{ValueId})
+                           wanted::Set{ValueId}, proof::Base.RefValue{Any})
     g = p.graph
     any(v -> canon_id(g, v.id) in dataonly && typeintersect(valtype(v), AbstractVector) !== Union{}, r.inputs) || return nothing
     pair = _ls_squared_ports(p, r, total)
@@ -1685,7 +1708,8 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
     x = _ls_location(p, location, dataonly, false)
     x === nothing && return nothing
     data, live = _ls_inputs(x)
-    _ls_rows_narrower(g.values[i] for i in Iterators.flatten((data, live))) === true && return nothing
+    _ls_rows_narrower(p, proof, location,
+        (g.values[i] for i in Iterators.flatten((data, live)))) === true && return nothing
     S = _ls_structure(x, data, live)
     slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
     products = Tuple(unique!(Int[slot(t[2]) for t in x.terms if _ls_has_live_product(t[1].tree)]))
@@ -2001,27 +2025,37 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
                 push!(checks, T !== Union{} && T <: AbstractVector)
             end
         end
+        r.op isa _LSLocationCall || continue
         # The rows keep their type (`_ls_rows_narrower`). Where the declared
-        # types leave that open, the parts are read as they arrive; a part
-        # computed inside the region counts by its proven type.
-        nlive = r.op isa _LSLocationCall ? typeof(r.op).parameters[3] : length(r.inputs) - offset
+        # types of the location's data and live values leave that open, the
+        # region reads the open ones as they arrive. What the declarations
+        # give is promoted here, and a part computed inside the region counts
+        # by its proven type. Parts that are all declared need no check: a
+        # location that is rewritten although they are narrow has Float64
+        # rows as written, by the type the plan proves for it. A weighted
+        # total needs none either: its guard takes Float64 live values only
+        # (`_LSScaleGuard`), or its cells are proven to be Float64.
+        nlive = typeof(r.op).parameters[3]
         parts = r.inputs[offset - nd + 1:offset + nlive]
-        narrower = _ls_rows_narrower(parts)
-        narrower === true && push!(checks, false)
-        if narrower === nothing
-            terms = Any[]
+        if _ls_rows_narrower(parts) === nothing
+            known, arriving, decided = Union{}, Any[], true
             for v in parts
-                id = canon_id(g, v.id)
-                if any(a -> canon_id(g, a.id) == id, fast.have)
-                    push!(terms, names[id])
-                else
+                T, id = _ls_entry_type(valtype(v)), canon_id(g, v.id)
+                if !isconcretetype(T)
+                    if any(a -> canon_id(g, a.id) == id, fast.have)
+                        push!(arriving, names[id])
+                        continue
+                    end
                     proof === nothing && (proof = _plate_contract_value_types(fast))
-                    T = _ls_entry_type(get(proof, id, valtype(v)))
-                    push!(terms, isconcretetype(T) ? QuoteNode(T) : nothing)
+                    P = get(proof, id, Any)
+                    T = P isa Type ? _ls_entry_type(P) : Any
                 end
+                isconcretetype(T) ? (known = promote_type(known, T)) : (decided = false)
             end
-            push!(checks, any(isnothing, terms) ? false :
-                Expr(:call, GlobalRef(@__MODULE__, :_ls_keeps_rows), terms...))
+            push!(checks, !decided ? false : isempty(arriving) ? _ls_keeps_rows(known) :
+                Expr(:call, GlobalRef(@__MODULE__, :_ls_keeps_rows),
+                    foldl((T, x) -> Expr(:call, GlobalRef(@__MODULE__, :_ls_row_type), T, x),
+                          arriving; init = QuoteNode(known))))
         end
         r.op isa _LSLocationCall{_LS_DIRECT_PRODUCT} || continue
         push!(checks, _ls_product_guard(fast, r, names))
