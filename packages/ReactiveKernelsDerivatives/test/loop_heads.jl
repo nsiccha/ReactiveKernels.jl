@@ -7,7 +7,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 
 module LoopHeads
 using ReactiveKernels
-using LinearAlgebra: Diagonal, LowerTriangular
+using LinearAlgebra: Diagonal, LowerTriangular, Tridiagonal
 const V = Vector{Float64}
 const ROWS = NamedTuple[]
 # Functions that go by the type of a number, and one that does not.
@@ -155,6 +155,9 @@ row!(:a_range_is_added, :(begin x = zeros(n); x .+= 1.0:n; sum(exp.(-(x ./ 0.0))
 row!(:filled_by_a_diagonal, :(begin x = zeros(n, n); x .= Diagonal(y); (isnan(sum(x * Inf)) ? 1.0 : 2.0) * sum(q) end))
 row!(:filled_by_a_diagonal_that_moves, :(begin x = zeros(length(q), length(q)); x .= Diagonal(q); sum(exp.(x)) end))
 row!(:filled_by_a_triangle, :(begin x = zeros(n, n); x .= LowerTriangular(y .* y'); (isnan(sum(exp.(-(x / 0.0)))) ? 1.0 : 2.0) * sum(x) * sum(q) end))
+row!(:filled_by_three_diagonals, :(begin x = zeros(n, n); x .= Tridiagonal(y[2:n], y, y[2:n]); (isnan(sum(x * Inf)) ? 1.0 : 2.0) * sum(x) * sum(q) end))
+row!(:filled_by_three_that_move, :(begin x = zeros(n, n); x .= Tridiagonal(q[2:n], q, q[2:n]); sum(exp.(x)) end), "into all of `x`")
+row!(:filled_by_a_collected_one, :(begin r = collect(1.0:n); x = zeros(n); x .= r; z = zeros(n); z .= r; x .= x .+ y; (sum(x) + 2sum(r) + 3sum(z)) * sum(q) end))
 row!(:times_a_diagonal, :(begin x = ones(length(q), length(q)); x .*= Diagonal(q); sum(exp.(x)) end))
 row!(:filled_by_a_row, :(begin x = zeros(1, n); x .= y'; sum(x * x') * sum(q) end))
 row!(:filled_by_a_row_that_moves, :(begin x = zeros(1, length(q)); x .= q'; sum(abs2, x) + sum(exp.(x)) end))
