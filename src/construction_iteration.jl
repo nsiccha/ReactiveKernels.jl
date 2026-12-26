@@ -81,12 +81,6 @@ function _combinations(lists)
     return found
 end
 
-"""A callable whose own type does not enter the type of what holds it."""
-struct _AnyCallable
-    f::Any
-end
-(c::_AnyCallable)(args...) = c.f(args...)
-
 # Construction code also asks `in`, `haskey` and `get` of a collection of
 # Symbols (a `Set{Symbol}`, a `Dict{Symbol,V}`, a tuple or vector of Symbols)
 # only once the key is known to be a Symbol, and compares an untyped value

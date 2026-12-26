@@ -2043,8 +2043,7 @@ function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
         tmp
     end)
     bound_arguments = length(ctx.stmts) - marks[1]
-    inner = _FusedDecomposition(mod, Dict{Symbol,Any}(_zip(names, bound)),
-                                Dict{Symbol,Any}(_zip(names, formal_types)),
+    inner = _FusedDecomposition(mod, _named_values(names, bound), _named_values(names, formal_types),
                                 ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
                                 ctx.cache_apply, ctx.guards, ctx.active)
     updated = _decompose_copy_update!(inner, statements, body, f, types, first(source),

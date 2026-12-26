@@ -4378,8 +4378,9 @@ end
 # `nothing` if they do not tell. A wrong signature cannot give a wrong
 # derivative: the prepared program checks each call against it and runs the
 # plate inline where it does not match.
-function _pr_recorded_signature(record::_PRPlateRecord, calls, slots, views, kernel,
-                                schedules, call::Expr, rule)
+Base.@nospecializeinfer function _pr_recorded_signature(
+        record::_PRPlateRecord, calls, slots, views, @nospecialize(kernel),
+        schedules, call::Expr, @nospecialize(rule))
     # Both bodies hold the same calls in the same order unless the rewrite kept
     # a plate's statements inline.
     length(calls) == length(record.calls) || return nothing
@@ -4889,7 +4890,7 @@ function _pr_constant_names(body)
 end
 
 # The value of a program argument that reads a table: `__callables__[k]`.
-function _pr_table_value(arg, kernel)
+Base.@nospecializeinfer function _pr_table_value(arg, @nospecialize(kernel))
     Meta.isexpr(arg, :ref, 2) && arg.args[2] isa Integer || return nothing
     arg.args[1] === _CALLABLES_ARG && return (true, kernel.callables[arg.args[2]])
     arg.args[1] === _CONSTANTS_ARG && return (true, kernel.constants[arg.args[2]])
@@ -5016,9 +5017,10 @@ function _pr_compile_sum_rule(ast, active_params, values, bound::Vector{Symbol} 
     rule, rexpr, projections, inert
 end
 
-function _pr_rule_for(call::Expr, outer_active::Set{Symbol}, kernel,
-                      lazy::Set{Symbol} = Set{Symbol}(),
-                      constants::Union{Nothing,Set{Symbol}} = nothing)
+Base.@nospecializeinfer function _pr_rule_for(
+        call::Expr, outer_active::Set{Symbol}, @nospecialize(kernel),
+        lazy::Set{Symbol} = Set{Symbol}(),
+        constants::Union{Nothing,Set{Symbol}} = nothing)
     program = first(call.args)::_PlateProgram
     params = Symbol[p for p in program.ast.args[1].args]
     args = call.args[2:end]
@@ -5116,10 +5118,9 @@ function _pr_finished_names(body)
     finished
 end
 
-function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing,
-                                   record::Union{Nothing,_PRPlateRecord} = nothing)
-    # The caller's closure type names its captures; `replace` below holds it.
-    tape_slot === nothing || (tape_slot = _AnyCallable(tape_slot))
+Base.@nospecializeinfer function _pr_inline_plate_programs(ast::Expr, @nospecialize(kernel),
+        active_ports; tape_slot = nothing, record::Union{Nothing,_PRPlateRecord} = nothing)
+    held = Ref{Any}(kernel)     # `replace` must not name the kernel's tables in its type
     outer_active = _pr_body_activity(ast.args[2], Set{Symbol}(active_ports))
     lazy = _pr_lazy_cell_arrays(ast.args[2])
     report = Any[]
@@ -5148,7 +5149,7 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             # The checked arm runs only for argument types its checks do not
             # prove, where a rule's `Float64` schedule never applies.
             checked && (push!(report, (reported(node.args[1]), _PR_CHECKED_ARM)); return node)
-            rule, info, inert = _pr_rule_for(node.args[2], outer_active, kernel, lazy, constants)
+            rule, info, inert = _pr_rule_for(node.args[2], outer_active, held[], lazy, constants)
             push!(report, (reported(node.args[1]), rule === nothing ? info : "rule"))
             rule === nothing && return node
             operands = Any[i in inert ? Expr(:call, GlobalRef(EnzymeCore, :ignore_derivatives), a) : a
@@ -5159,7 +5160,7 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             if recording !== nothing
                 recording.eligible += 1
                 signature = recording.complete && record !== nothing ?
-                    _pr_recorded_signature(record, calls, slots, views, kernel, sites.schedules,
+                    _pr_recorded_signature(record, calls, slots, views, held[], sites.schedules,
                                            node.args[2], rule) : nothing
                 if signature === nothing
                     recording.complete = false
@@ -5183,7 +5184,7 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
                 # call reaches this site. Never probe a fictitious cell.
                 signatures = allowed === Union{} ? DataType[] : DataType[Base.uniontypes(allowed)...]
                 push!(sites.schedules, signatures)
-                table = Expr(:ref, _CALLABLES_ARG, length(kernel.callables) + 1)
+                table = Expr(:ref, _CALLABLES_ARG, length(held[].callables)::Int + 1)
                 Expr(:ref, table, length(sites.schedules))
             else
                 allowed

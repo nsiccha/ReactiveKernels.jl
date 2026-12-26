@@ -1970,9 +1970,10 @@ _copies(@nospecialize(T)) = !_holds_no_array(T) &&
 # A plate or scan whose cells write into their inputs, over a cell kernel that
 # does not.
 _owned_cells(@nospecialize(op), memo) = op
-function _owned_cells(op::_AuthoredPlateOp{K,A}, memo) where {K,A}
-    kernel = _owned_cell_kernel(op.kernel, memo)
-    kernel === op.kernel ? op : _authored_plate_op(kernel, A, op.axis_checks)
+Base.@nospecializeinfer function _owned_cells(@nospecialize(op::_AuthoredPlateOp), memo)
+    kernel = _owned_cell_kernel(getfield(op, :kernel), memo)
+    kernel === getfield(op, :kernel) ? op :
+        _authored_plate_op(kernel, (typeof(op)::DataType).parameters[2], op.axis_checks)
 end
 function _owned_cells(op::_AuthoredPlateCellOp, memo)
     plate = _owned_cells(op.plate, memo)

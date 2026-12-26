@@ -3212,13 +3212,14 @@ Base.@nospecializeinfer function _nested_contract_types(@nospecialize(atomic), @
     Tuple(types)
 end
 
-function _nested_plate_invariants(inner::Plan, atomic, callvalues;
-                                  proven = nothing, arguments = nothing)
+Base.@nospecializeinfer function _nested_plate_invariants(
+        inner::Plan, @nospecialize(atomic), @nospecialize(callvalues);
+        @nospecialize(proven = nothing), @nospecialize(arguments = nothing))
     ig = inner.graph
     # The cells `_lower_authored_plate_loop_native!` lowers whole (`nested`);
     # every other cell keeps its codegen-time invariant grouping.
     any(q -> q.op isa _AuthoredPlateOp, inner.recipes) || return nothing
-    all_types = arguments !== nothing && length(arguments) == length(inner.have) ?
+    all_types = arguments !== nothing && length(arguments)::Int == length(inner.have) ?
         _tuple(arguments) :
         _nested_contract_types(atomic, callvalues)
     shared = Any[]
@@ -3244,7 +3245,10 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
     end
     checks = InputCheck[]
     if !isempty(late) && proven !== nothing
-        accepted = Dict(canon_id(ig, v.id) => ok for (v, ok) in zip(inner.have, proven))
+        accepted, oks = Dict{ValueId,Bool}(), _items(proven)
+        for k in 1:min(length(inner.have), length(oks))
+            accepted[canon_id(ig, inner.have[k].id)] = oks[k]::Bool
+        end
         for check in inner.checks
             read = ValueId[canon_id(ig, a.id) for a in check.args if a isa Value]
             all(in(keys(accepted)), read) && !all(cid -> accepted[cid], read) &&
