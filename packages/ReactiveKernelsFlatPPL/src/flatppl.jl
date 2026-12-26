@@ -1274,10 +1274,6 @@ literal_square(f, ex) = (f === (^) && length(ex.args) == 3 && ex.args[3] === 2) 
 literal_two_pi(f, ex) = (f === RK._native_mul || f === (*)) && length(ex.args) == 3 &&
     ex.args[2] === 2 && (ex.args[3] === GlobalRef(Base.MathConstants, :π) ||
                          ex.args[3] === GlobalRef(Base.MathConstants, :pi))
-# The largest finite real, as in a guard against overflow in exp.
-literal_floatmax(f, ex, mod, captures) = f === floatmax && length(ex.args) == 2 &&
-    (ex.args[2] === Float64 || (ex.args[2] isa Union{Symbol,GlobalRef} &&
-                                RK._helper_binding(ex.args[2], mod, captures) === Float64))
 
 function branch!(ctx, ex, env, mod, captures, active=nothing)
     lower(x) = expr!(ctx, x, env, mod, captures)
@@ -1358,8 +1354,6 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
             return branch_call!(ctx, *, (x, x), active)
         elseif literal_two_pi(f, ex)
             return constant!(ctx, 2π)
-        elseif literal_floatmax(f, ex, mod, captures)
-            return constant!(ctx, floatmax(Float64))
         elseif (f === getindex || f === RK._readonly_gather) && length(ex.args) in (3, 4) && is_named(ex.args[2], env)
             return guarded_read(ctx, lower(ex.args[2]), child.(ex.args[3:end])..., active)
         elseif f in (length, size) && length(ex.args) == (f === length ? 2 : 3) && is_named(ex.args[2], env)
@@ -1569,8 +1563,6 @@ function expr!(ctx, ex, env, mod, captures)
             return call!(ctx, *, (x,x); broadcast=dotted)
         elseif literal_two_pi(f, ex)
             return constant!(ctx, 2π)
-        elseif literal_floatmax(f, ex, mod, captures)
-            return constant!(ctx, floatmax(Float64))
         end
         return call!(ctx, f, lower.(ex.args[2:end]))
     elseif Meta.isexpr(ex, Symbol("'"), 1)

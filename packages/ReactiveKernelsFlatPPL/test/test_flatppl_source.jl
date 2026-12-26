@@ -3494,6 +3494,14 @@ const lbeta = scalar_derivative_rule(lbeta_graph; primal=:y, partials=(a=:da, b=
 end
 @kernel beta_term(x::Float64, a::Float64, b::Float64) =
     y = 0 < x < 1 ? (a - 1) * log(x) + (b - 1) * log1p(-x) - lbeta(a, b) : -Inf
+@kernel log_normal(x::Vector{Float64}) = begin
+    y = plate(x) do a
+        a < floatmin(Float64) ? a : log(a)
+    end
+end
+@kernel lower_limit(x::Float64) = y = x + floatmin(typeof(x))
+@kernel default_limits(x::Float64) = y = x < floatmin() ? floatmax() : floatmin(x)
+@kernel single_limit(x::Float64) = y = x + floatmin(Float32)
 @kernel cauchy_term(z::Float64) = y = -log(π) - log1p(z^2) + log(2) - z / π
 @kernel softplus_terms(x::Vector{Float64}, seen::AbstractVector{Bool}) = begin
     y = plate(x, seen) do v, s
@@ -3529,6 +3537,37 @@ end
     y = emit(softplus_terms, s; want=:y)
     @test evaluate(y, s) ≈ native(softplus_terms, s; want=:y)
     @test y.text == emit(softplus_terms, (; s..., seen=BitVector(s.seen)); want=:y).text
+end
+
+@testset "Floating-point limits do not depend on the input value" begin
+    lo = floatmin(Float64)
+    d = (; x=[-1.0, 0.0, prevfloat(lo), lo, nextfloat(lo), 0.5])
+    src = emit(log_normal, d)
+    @test last.(src.constants) == [lo]
+    @test evaluate(src, d) == native(log_normal, d)
+    @test src.text == emit(log_normal, (; x=ones(500))).text
+    for k in (lower_limit, default_limits, single_limit)
+        f = target(emit(k, (; x=1.0)))
+        for x in (0.0, lo)
+            @test f((; x)) == native(k, (; x))
+        end
+    end
+end
+
+@testset "Linked beta shapes on both sides of the smallest normal number" begin
+    for (k, obs) in ((Laws.beta.logpdf, (; x=0.4)),
+                     (Laws.beta_binomial.logpdf, (; observed=2, n=5)))
+        d = (; obs..., logit_mu=0.0, precision=2.0)
+        have = keys(d)
+        src = emit(k, d; have, want=:logpdf)
+        f = target(src)
+        ref = RK.prepare(k; have, want=:logpdf)
+        for logit_mu in (-800.0, -720.0, -1.5, 0.0, 720.0, 800.0)
+            e = (; d..., logit_mu)
+            @test isfinite(f(e))
+            @test f(e) ≈ ref(e...) rtol=1e-12
+        end
+    end
 end
 
 @testset "A count can select each form of a rule" begin

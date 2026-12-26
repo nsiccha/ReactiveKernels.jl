@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.10
+
+- **Fixed:** `flatppl_source` translates `floatmin(Float64)` inside a conditional.
+  The beta and beta-binomial log densities with a predicted mean and precision
+  can again select their formula for very small shapes.
+
 ## 0.1.9
 
 - `flatppl_source` now resolves a module used as a type parameter in a
