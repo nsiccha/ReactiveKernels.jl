@@ -1,0 +1,92 @@
+# The test files this commit can affect, on GitHub's runners (`kb-ci-test`). Not landed.
+name: Test a commit
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+  actions: write       # let julia-actions/cache evict its own caches
+jobs:
+  test:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
+      OPENBLAS_NUM_THREADS: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [round 1, round 2, round 3, round 4, round 5, round 6, round 7, round 8]
+    steps:
+      # Tests of recorded benchmarks compare the source with earlier commits.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.10'
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Boost and JAX for the tests that run generated code
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --quiet libboost-dev
+          python -m pip install -q "jaxlib==0.12.1" "scipy==1.18.1" "diffrax==0.7.2" \
+            "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
+          python -c "from jax.experimental import checkify; checkify.Error.has_error"
+          echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+          echo "JULIA_PROJECT=$RUNNER_TEMP/environment" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/environment"
+      - name: The packages the tests load
+        run: julia --startup-file=no .github/ci-test/environment.jl
+      - name: Every eighth test file of the list
+        env:
+          PART: ${{ matrix.part }}
+          PREAMBLE: ${{ github.workspace }}/.github/ci-test/js_preamble.jl
+          STARTED: ${{ runner.temp }}/started.txt
+        run: |
+          crashed=0
+          for try in 1 2 3 4 5 6; do
+            code=0
+            julia --startup-file=no .github/ci-test/whole.jl "${PART#round }" 8 .github/ci-test/files.txt || code=$?
+            [ "$code" -lt 2 ] && break
+            crashed=1
+            echo "##### $(tail -1 "$STARTED") FAILED: crashed with exit code $code"
+          done
+          [ "$code" = 0 ] && [ "$crashed" = 0 ]
+  julia12:
+    name: ${{ matrix.files }} on 1.12
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
+      OPENBLAS_NUM_THREADS: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        files: [matrix_types, inside_julia, own_writes]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.12'
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - name: The packages the tests load
+        run: |
+          mkdir "$RUNNER_TEMP/environment"
+          echo "JULIA_PROJECT=$RUNNER_TEMP/environment" >> "$GITHUB_ENV"
+          JULIA_PROJECT="$RUNNER_TEMP/environment" julia --startup-file=no .github/ci-test/environment12.jl "$PWD"
+      - name: The test files
+        env:
+          FILES: ${{ matrix.files }}
+        run: |
+          set -o pipefail
+          julia --startup-file=no .github/ci-test/files12.jl $FILES 2>&1 | tee "$RUNNER_TEMP/whole.log"
+          ! grep -a '^WRONG\|^ERROR' "$RUNNER_TEMP/whole.log"
