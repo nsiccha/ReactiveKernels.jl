@@ -92,6 +92,8 @@ function longer(b::Builder, x, like, asked = Set{Symbol}())
         any(a -> a isa Symbol && is_array(atom_type(b, a)) && (size_name(b, a) === like || longer(b, a, like, asked)), s.args)
 end
 
+"Whether a copy of a `T` is a plain array. That of a range or a sparse vector is one again."
+copies_plainly(T::Type) = Base.promote_op(copy, T) <: Union{Array,BitArray}
 "`loop!` where some of the `seeds` are vectors or matrices."
 function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
@@ -99,7 +101,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
     # A range computes in another way than a vector of its entries: `r ./ 0.0` is `NaN` throughout.
     # So does a sparse vector: `x * Inf` leaves out its zeros. A copy of either is one again.
-    only_plain(j, T) = T <: Union{AbstractVector{Bool},Array} || !(T <: AbstractVector) || Base.promote_op(copy, T) <: Array ||
+    only_plain(j, T) = T <: Array || !(T <: AbstractVector) || copies_plainly(T) ||
         refuse("a loop that carries ", T <: AbstractRange ? "the range `" : "`", bases[j], "`", T <: AbstractRange ? "" : string(", a ", T, ","),
             " from pass to pass; `collect` makes a vector of it")
     for (j, T) in zip(of, kinds)
@@ -389,7 +391,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         # Any other type whose copy is no plain array, such as a `Tridiagonal`. A `Symmetric` stores each of its numbers.
         if !(Base.promote_op(copy, atom_type(b, value)) <: Array)
             is_active(b, value) ? V <: Union{LinearAlgebra.Symmetric,LinearAlgebra.Hermitian} ||
-                refuse("a write of a ", V, " into all of `", target, "`, a ", T) : (value = write!(b, collect, value; base = target))
+                refuse("a write of a ", V, " into all of `", target, "`, a ", T) : (value = write_instead!(b, collect, value))
         end
         # What a dot or `collect` has just made is new. What a name has, two names would have after this.
         d, one_size = get(b.definitions, value, nothing), size_name(b, value) === size_name(b, array)

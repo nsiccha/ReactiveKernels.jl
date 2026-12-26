@@ -42,7 +42,7 @@ function scan!(b::Builder, r::Recipe, inputs)
                 # Side by side in one matrix, as the vectors that it carries.
                 scan.includes_init && refuse("a scan with `include_init` whose output is a vector")
                 # The columns hold the entries of a range or a sparse vector, which computes in another way.
-                T <: AbstractVector{Bool} || Base.promote_op(copy, T) <: Array || refuse("a scan whose output is a ", T, "; `collect` makes a vector of it")
+                copies_plainly(T) || refuse("a scan whose output is a ", T, "; `collect` makes a vector of it")
                 gives_vectors[] = true
                 n = length_of!(inner, body, output, Any[leaves(seed); shared])
                 array = out[] = write!(inner, columns, type_name(eltype(T)), n, passes; base = only_name(r))

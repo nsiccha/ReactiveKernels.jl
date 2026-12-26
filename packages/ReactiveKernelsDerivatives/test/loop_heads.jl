@@ -226,6 +226,21 @@ end
 Base.size(x::Alike) = (x.n,)
 Base.getindex(x::Alike, i::Int) = (checkbounds(x, i); x.entry)
 Base.copy(x::Alike) = x
+# Julia's `y .= x` reads the entries and does not call this method.
+struct Collected <: AbstractVector{Float64}
+    n::Int
+end
+Base.size(x::Collected) = (x.n,)
+Base.getindex(x::Collected, i::Int) = (checkbounds(x, i); 1.5i)
+Base.copy(x::Collected) = x
+Base.collect(x::Collected) = zeros(x.n)
+@kernel fills_from_its_own(q::V, x::Collected) = begin
+    lp::Float64 = begin
+        y = zeros(3)
+        y .= x
+        sum(y) * sum(q)
+    end
+end
 @kernel carries_its_own(q::V, x::Alike) = begin
     lp::Float64 = begin
         s = 0.0
@@ -293,6 +308,8 @@ end
     of(kernel) = gradient_kernel(kernel; active = :q, want = :lp)
     @test occursin(LoopHeads.ANOTHER_TYPE(Int, Float64), heads_message(() -> of(OwnMethods.own_product)))
     @test occursin("carries `x`, a", heads_message(() -> of(OwnMethods.carries_its_own)))
+    @test prepare(extract(OwnMethods.fills_from_its_own; want = :lp))([2.0], OwnMethods.Collected(3)) == 18.0
+    @test startswith(heads_message(() -> of(OwnMethods.fills_from_its_own)), "GradientError")
     # The documentation names this difference: the same value, of another type.
     ours, density = prepare(of(OwnMethods.total)), prepare(extract(OwnMethods.total; want = :lp))
     @test density([2.0], Float64[]) === 0 && ours([2.0], Float64[]) == (0.0, [0.0])
