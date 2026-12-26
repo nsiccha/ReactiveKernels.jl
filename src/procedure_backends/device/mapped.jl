@@ -69,6 +69,7 @@ end
 @inline collected_as_told(arena::Arena, ::Type{T}, g::Base.Generator) where {T} = collected(arena, T, g)
 function made_as_told end
 @generated _has_views(::Type{T}) where {T} = T !== Union{} && any(V -> V <: _Viewed, Base.uniontypes(T))
+@inline collected(arena::Arena, ::Type{Union{}}, g::Base.Generator) = _of_no_value()
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
     entry = _vectors_of(arena, T)
     entry !== nothing && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} &&

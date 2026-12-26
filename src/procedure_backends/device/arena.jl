@@ -253,7 +253,8 @@ Base.@propagate_inbounds Base.setindex!(a::StoredArray, value, i::OtherInteger) 
 
 # What `similar` gives: one of Julia's own for entries that the arena has no buffer for.
 @inline _like(arena::Arena, ::Type{T}, dims) where {T} = _holds(arena, T) ? allocate(arena, T, dims) : Array{T}(undef, dims)
-@inline _like(::Arena, ::Type{Union{}}, dims) = _needs_julias("a function that fills an array has no value for an array of an item's storage")
+@inline _like(::Arena, ::Type{Union{}}, dims) = _of_no_value()
+@inline _of_no_value() = _needs_julias("a function that fills an array has no value for an array of an item's storage")
 # Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
 # of them belongs in the same arena.
 const _Viewed{T,N} = Union{SubArray{T,N,<:DeviceArray}, Base.ReshapedArray{T,N,<:DeviceArray}, PermutedDimsArray{T,N,<:Any,<:Any,<:DeviceArray}}
@@ -438,6 +439,7 @@ end
     _holds(arena, T) || return _on_heap(T, status(arena) == 0 ? dims : map(_ -> 0, dims), bc)
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
 end
+@inline _on_heap(::Type{Union{}}, dims, bc) = _of_no_value()
 # Entries that the arena has no room for go into an array of Julia's.
 @noinline function _on_heap(::Type{T}, dims, bc) where {T}
     out = Array{T}(undef, dims)

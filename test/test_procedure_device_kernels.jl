@@ -1674,7 +1674,17 @@ end
     in_order = view(A, 1:3) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
     twice = view(view(q, 1:3), 1:2) isa SubArray{Float64,1,Vector{Float64},Tuple{UnitRange{Int}},true} ? 1.0 : 2.0
     own_bytes = Float64(sizeof(q') + sizeof(A') + sizeof(view(q, 1:2)))
+    can_change = (ismutable(vec(A)) ? 1.0 : 2.0) + (ismutable(view(q, 1:2)) ? 10.0 : 20.0) + (isimmutable(q) ? 100.0 : 200.0)
+    how_made = Float64(Core.sizeof(q) + Base.summarysize(q) + 10 * hasproperty(q, :arena) + 100 * isdefined(q, 1))
     text = Float64(length(string(2 .* A[1:0, :])) + length("$(A[1:0, :])") + length(string(A)))
+    text_of_ref = Float64(length(string(Ref(2 .* q))))
+    text_of_list = Float64(length(string([view(q, 1:k) for k in 1:2])))
+    by_types = invoke(sum, Tuple{Vector{Float64}}, 2 .* q)
+    by_types_caught = try
+        invoke(sum, Tuple{Vector{Float64}}, 2 .* q)
+    catch
+        -5.0
+    end
 end
 @kernel asks_of_data(q::Vector{Float64}, data) = begin
     is_vector = data isa Vector ? sum(q) : -sum(q)
@@ -1702,6 +1712,8 @@ kind_of(x::Vector) = 1.0
     summed = sum(x -> (q .> 1.5) isa BitVector ? x : -x, q)
     multiplied = prod(x -> (q .> 1.5) isa BitVector ? x : -x, q)
     mapped = sum(map(x -> (q .> 1.5) isa BitVector ? x : -x, q))
+    listed = sum([(q .> 1.5) isa BitVector ? x : -x for x in q])
+    dotted = sum((x -> x * length(summary(q))).(q))
     # Functions of the kernel itself, with the name of a question.
     own_size = begin
         sizeof(x) = 3.0
@@ -1736,6 +1748,8 @@ end
         value = prepare(k; want)(q, A)
         got, shown, bytes = values_of(k, (q, A), want)
         @test (want => got) == (want => (value, value, value, value))
+        # Of no entries as well.
+        k === asks_elsewhere && @test values_of(k, (Float64[], A), want)[1] == ntuple(_ -> prepare(k; want)(Float64[], A), 4)
         # What has one answer in every slot takes no heap.
         want in (:reshaped, :in_one, :behind, :shape, :in_order, :own_size, :own_type, :given_size, :names) &&
             @test (want, shown, bytes) == (want, "SingleMethod(evaluate)", 0)
