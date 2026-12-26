@@ -121,6 +121,7 @@ emit(graph, T=Float64) = jax_source(graph; have=(:A,), functions=(evaluate=:resu
             diff(f, d) = (f(A + h*d) - f(A - h*d)) / (2h)
             dr = diff(prepare(radius), triu(D))
             dq = diff(M -> prepare(owned_spectrum)(M)[2][1, 1]^2, D)
+            dv = diff(M -> prepare(owned_spectrum)(M)[1]' * [1.0, 3.0], triu(D))
             program *= """
                 S = np.eye(4) + 1
                 for f in (upper, lower, owned):
@@ -158,6 +159,13 @@ emit(graph, T=Float64) = jax_source(graph; have=(:A,), functions=(evaluate=:resu
                 for f in (upper, owned):
                     g = jax.jit(jax.grad(lambda a: f(a)[1][0, 0]**2))(A)
                     np.testing.assert_allclose(np.sum(g * D), $dq, rtol=1e-7, atol=1e-10)
+                    # The slope belongs to the triangle that is read.
+                    assert g[1, 0] == 0
+                    np.testing.assert_allclose(np.sum(g * np.triu(D)), $dq, rtol=1e-7, atol=1e-10)
+                for f in (upper, owned):
+                    g = jax.jit(jax.grad(lambda a: f(a)[0] @ np.array([1., 3.])))(A)
+                    assert g[1, 0] == 0
+                    np.testing.assert_allclose(np.sum(g * np.triu(D)), $dv, rtol=1e-7)
                 """
             nonsymmetric = [-0.5 0.3; 0.1 1.0]
             for positive in (false, true)

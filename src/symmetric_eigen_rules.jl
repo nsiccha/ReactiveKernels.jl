@@ -26,12 +26,22 @@
 #   vectors VJP: A_bar = Q * Symmetric(F .* (Q' * Q_bar)) * Q'
 #   with F[i, j] = 1 / (R[j] - R[i]) for i != j and F[i, i] = 0.
 #
-# Domain. Both rules read only the upper triangle (`Symmetric(A)`), so A
-# must be symmetric. Eigenvalues must be distinct: a repeated eigenvalue
+# These are the slopes for the symmetric matrix. The functions take a matrix `A`
+# of which they read only the upper triangle, S = Symmetric(A), and an entry above
+# the diagonal stands in S twice. So a direction enters as Symmetric(A_dot), and
+# the slope S_bar goes to the entries that were read:
+#
+#   A_bar[i, j] = 2 * S_bar[i, j] for i < j, S_bar[i, i] on the diagonal, else 0.
+#
+# That is the slope of what the functions compute, whatever stands below the
+# diagonal and whether or not it follows the upper triangle. Where both triangles
+# move together it gives the same total as S_bar.
+#
+# Domain. Eigenvalues must be distinct: a repeated eigenvalue
 # makes F singular (the same documented restriction JAX's `eigh` rule
 # carries). Eigenvector columns are defined up to sign; a vectors covector
 # is only meaningful sign-aligned with the primal's columns.
-using LinearAlgebra: Symmetric, eigen, diag, I
+using LinearAlgebra: Diagonal, Symmetric, UpperTriangular, eigen, diag, I
 
 @kernel rk_symmetric_eigvals_rule(A::Matrix{Float64}, A_dot::Matrix{Float64},
         R_bar::Vector{Float64}) = begin
@@ -39,12 +49,14 @@ using LinearAlgebra: Symmetric, eigen, diag, I
     F = eigen(S)
     R::Vector{Float64} = F.values
     Q::Matrix{Float64} = F.vectors
-    T::Matrix{Float64} = A_dot * Q
+    T::Matrix{Float64} = Symmetric(A_dot) * Q
     M::Matrix{Float64} = transpose(Q) * T
     R_dot::Vector{Float64} = diag(M)
     # Q * Diagonal(R_bar) without a diagonal constructor: scale the columns.
     QD::Matrix{Float64} = Q .* transpose(R_bar)
-    A_bar::Matrix{Float64} = QD * transpose(Q)
+    S_bar::Matrix{Float64} = QD * transpose(Q)
+    U::Matrix{Float64} = Matrix(UpperTriangular(S_bar))
+    A_bar::Matrix{Float64} = 2 .* U - Diagonal(diag(S_bar))
     return R, R_dot, A_bar
 end
 
@@ -61,13 +73,15 @@ end
     Gn::Matrix{Float64} = G + Matrix{Float64}(I, n, n)
     Finv::Matrix{Float64} = 1 ./ Gn
     Fm::Matrix{Float64} = Finv .* (1 .- Matrix{Float64}(I, n, n))
-    T::Matrix{Float64} = A_dot * Q
+    T::Matrix{Float64} = Symmetric(A_dot) * Q
     M::Matrix{Float64} = transpose(Q) * T
     Q_dot::Matrix{Float64} = Q * (Fm .* M)
     C::Matrix{Float64} = transpose(Q) * Q_bar
     FC::Matrix{Float64} = Fm .* C
     H::Matrix{Float64} = (FC + transpose(FC)) / 2
-    A_bar::Matrix{Float64} = Q * H * transpose(Q)
+    S_bar::Matrix{Float64} = Q * H * transpose(Q)
+    U::Matrix{Float64} = Matrix(UpperTriangular(S_bar))
+    A_bar::Matrix{Float64} = 2 .* U - Diagonal(diag(S_bar))
     return Q, Q_dot, A_bar
 end
 
@@ -82,8 +96,11 @@ directly or via `DifferentiationInterface` with `AutoEnzyme` — uses those
 generated cuts, so the LAPACK `syevr!` `ccall` inside is never
 differentiated (see `docs/src/manual-derivative-rules.md`).
 
-`A` must be symmetric (only the upper triangle is read) with distinct
-eigenvalues.
+Only the upper triangle of `A` is read, as `Symmetric(A)` does, and the
+eigenvalues must be distinct. The slope belongs to the entries that are read:
+an entry above the diagonal gets the slope of both places it stands for, and
+the entries below get zero. For a matrix that is symmetric by construction, as
+a covariance, that gives the parameters the same slope as a symmetric one would.
 """
 const rk_symmetric_eigvals = derivative_rule(rk_symmetric_eigvals_rule;
     primal = :R, directions = (A = :A_dot,), tangent = :R_dot,
@@ -100,9 +117,10 @@ directly or via `DifferentiationInterface` with `AutoEnzyme` — uses those
 generated cuts, so the LAPACK `syevr!` `ccall` inside is never
 differentiated (see `docs/src/manual-derivative-rules.md`).
 
-`A` must be symmetric (only the upper triangle is read) with distinct
-eigenvalues. Columns are defined up to sign; align a covector's signs with
-the primal's columns.
+Only the upper triangle of `A` is read, as `Symmetric(A)` does, and the
+eigenvalues must be distinct. The slope belongs to the entries that are read,
+as for [`rk_symmetric_eigvals`](@ref). Columns are defined up to sign; align a
+covector's signs with the primal's columns.
 """
 const rk_symmetric_eigvecs = derivative_rule(rk_symmetric_eigvecs_rule;
     primal = :Q, directions = (A = :A_dot,), tangent = :Q_dot,

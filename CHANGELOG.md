@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.377
+
+- **Fixed, wrong results:** the slope of `rk_symmetric_eigvals(A)` and `rk_symmetric_eigvecs(A)`
+  is right where only the upper triangle of `A` depends on what is differentiated. Both
+  functions read only that triangle, but their rules gave the slope of a matrix whose two
+  triangles move together. With `S = triu(X .* q) + X` for a symmetric 3 × 3 matrix `X`, the
+  slope of a weighted sum of the eigenvalues was 10.5527 where differences give 11.0189, without an
+  error. A direction in forward mode counts by its upper triangle as well.
+  **Breaking** for code that reads the slope of `A` itself, as `gradient(A -> sum(rk_symmetric_eigvals(A)), A)`:
+  it is no longer symmetric. An entry above the diagonal has the slope of both places it stands
+  for, twice the old number, and an entry below has zero, as JAX gives for
+  `eigvals(Symmetric(A))`. `(G + G') / 2` is the old result. A slope with
+  respect to the parameters of a symmetric matrix, as a covariance, stays as it was.
+
 ## 0.2.376
 
 - **Fixed:** `wgsl_source` can now emit a shader for a kernel built with

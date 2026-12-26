@@ -45,7 +45,10 @@ projectors because signs and bases within repeated eigenspaces can differ.
 [`rk_try_symmetric_eigen(A)`](dense-linear-algebra.md#Factors-with-stated-signs)
 fixes the signs. `F = svd(A)` is translated too, read as `F.U`, `F.S` and `F.Vt`.
 The RK-owned `rk_symmetric_eigvals` and `rk_symmetric_eigvecs` use the upper
-triangle and retain their authored derivative rules. A dynamically padded
+triangle and retain their authored derivative rules. Their slope belongs to the
+upper triangle too, as that of `eigen(Symmetric(A))` does: an entry above the
+diagonal counts for both places it stands for, and the entries below it get zero
+(ReactiveKernels 0.2.377 and later). A dynamically padded
 matrix cannot be passed to the eigensolver because the padding would
 contribute additional eigenvalues.
 
