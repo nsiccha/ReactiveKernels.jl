@@ -291,7 +291,7 @@ end
 @testset "jax_source: carrying an array through a loop need not write it" begin
     src = jax_source(jax_read_entries; want = :value)
     @test occursin("jax.lax.fori_loop(", string(src))
-    @test_throws "writes `x` in place" jax_source(jax_write_alias; want = :value)
+    @test_throws "writes its argument `x` in place" jax_source(jax_write_alias; want = :value)
     if rk_jax_available()
         native = prepare(jax_read_entries; want = :value)
         for x in ([2.5], [2.0, -1.0, 0.5])
