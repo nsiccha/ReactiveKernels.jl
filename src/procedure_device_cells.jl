@@ -240,7 +240,7 @@ end
 # that it took from around it is one, any name may stand for that.
 _takes_storage(ex, callables, may_be_one) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _calls_storage(ex.args[1], callables, may_be_one) || any(a -> _takes_storage(a, callables, may_be_one), ex.args))
-_calls_storage(f::GlobalRef, callables, may_be_one) = f.mod === ProceduresDevice && f.name in (:made, :collected, :collected_as_told, :stacked, :called, :called_at) ||
+_calls_storage(f::GlobalRef, callables, may_be_one) = f.mod === ProceduresDevice && f.name in (:made, :made_as_told, :collected, :collected_as_told, :stacked, :called, :called_at) ||
     f == GlobalRef(@__MODULE__, :_call_traced)
 # Also a part of a branch, `getfield(callables[k], :then_arm)`.
 _calls_storage(f, callables, may_be_one) = may_be_one(f) || (Meta.isexpr(f, :call, 3) && f.args[1] === :getfield ? _calls_storage(f.args[2], callables, may_be_one) :

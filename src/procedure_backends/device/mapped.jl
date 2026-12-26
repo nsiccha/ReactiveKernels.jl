@@ -67,6 +67,7 @@ end
     _has_views(T) ? _needs_julias("the code asks for a type and makes a list of views") : collected(arena, T, g)
 end
 @inline collected_as_told(arena::Arena, ::Type{T}, g::Base.Generator) where {T} = collected(arena, T, g)
+function made_as_told end
 @generated _has_views(::Type{T}) where {T} = T !== Union{} && any(V -> V <: _Viewed, Base.uniontypes(T))
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
     entry = _vectors_of(arena, T)

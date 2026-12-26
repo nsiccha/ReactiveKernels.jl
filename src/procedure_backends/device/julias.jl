@@ -16,7 +16,7 @@ end
 @inline called(arena::Arena, c::OnJulias, arguments::Vararg{Any,N}) where {N} = _stored_in(arena, c.f(map(_given_to_julia, arguments)...))
 # Data that all slots share stays where it is.
 @inline _given_to_julia(x) = _as_julias(x)
-@inline _given_to_julia(x::SharedArray{T,N,<:Array}) where {T,N} = x.array
+@inline _given_to_julia(x::SharedArray) = x.array isa Constant ? _as_julias(x) : x.array
 @inline _as_julias(x) = x
 @inline _as_julias(x::Union{DeviceArray,Wrapped}) = Array(x)
 @inline _as_julias(x::Array{T}) where {T} = T <: Union{Wrapped,Array} || _has_arena(T) ? map(_as_julias, x) : x
@@ -152,6 +152,16 @@ only_in_julia(c::OnJulias) = string("a kernel of this method needs Julia's own a
 @noinline _no_heap(c::OnJulias) = throw(ProcedureError(only_in_julia(c)))
 _on_processor(to) = to === identity || to(zeros(Int32, 1)) isa Array
 moved(to, c::OnJulias) = _on_processor(to) ? c : _no_heap(c)
+# How the data of a kernel that asks for the type of an array move: elsewhere each one is told
+# as an `Array`, so it has to be one.
+struct OnlyArrays{F}
+    to::F
+end
+only_arrays(to) = OnlyArrays(to)
+only_arrays(to::Union{OnlyArrays,typeof(identity)}) = to
+(m::OnlyArrays)(x::Array) = m.to(x)
+(m::OnlyArrays)(x) = _on_processor(m.to) ? x : throw(ProcedureError(string("a kernel of this method asks for the type of an array and is bound to a `",
+    nameof(typeof(x)), "`, which is another array on a graphics card; bind `Array(x)`")))
 
 # What stands for an `Array`. Julia itself copies a view, and an array of other entries. The
 # tests of a broadcast, `x .> 0`, are a `BitArray` there, and `reshape` of an `Array` is one.
@@ -176,20 +186,56 @@ function _in_julia(@nospecialize(T), bits::Bool)
     _names_ours(T) || return _is_mixed(T) ? nothing : T
     T isa Union && return (parts = map(P -> _in_julia(P, bits), Base.uniontypes(T)); any(isnothing, parts) ? nothing : Union{parts...})
     T isa DataType || return nothing
-    T <: SharedArray && T.parameters[3] <: Array && return T.parameters[3]
-    if T <: Union{DeviceArray,Constant}
-        E = _in_julia(eltype(T), bits)
-        return E === nothing ? nothing : E === Bool && bits ? BitArray{ndims(T)} : Array{E,ndims(T)}
+    T <: Within && return _in_julia(T.parameters[3], bits)
+    if T <: SharedArray
+        # On a processor the data are what Julia has. Elsewhere they are an `Array` that has moved (`OnlyArrays`).
+        D = T.parameters[3]
+        D <: Array || !_names_ours(D) && _on_processor_only(T.parameters[4]) && return D
     end
+    T <: Unstored && T.parameters[3] <: Union{DeviceArray,Part} && return _source_in_julia(T, T.parameters[3], bits)
+    T <: Union{DeviceArray,Constant} && return _array_in_julia(eltype(T), ndims(T), bits)
     T <: ArrayList && return bits && eltype(eltype(T)) === Bool ? Vector{BitVector} : Vector{Vector{eltype(eltype(T))}}
     parentmodule(T) === ProceduresDevice && return nothing
     parameters = map(P -> P isa Type ? _in_julia(P, bits) : P, collect(Any, T.parameters))
     any(isnothing, parameters) && return nothing
+    T <: Base.ReshapedArray && return _reshaped_in_julia(eltype(T), ndims(T), parameters[3])
+    T <: SubArray && !_is_same_view(T, parameters[3]) && return nothing
+    # Of data that are no `Array`, as a view, Julia can make something else than of one.
+    T <: AbstractArray && any(((P, J),) -> P isa Type && P <: SharedArray && !(J <: Array), zip(T.parameters, parameters)) && return nothing
     try
         T <: Tuple ? Tuple{parameters...} : T.name.wrapper{parameters...}
     catch
         nothing
     end
+end
+function _array_in_julia(@nospecialize(E), N::Int, bits::Bool)
+    E = _in_julia(E, bits)
+    E === nothing ? nothing : E === Bool && bits ? BitArray{N} : Array{E,N}
+end
+_on_processor_only(@nospecialize(A)) = all(B -> B <: Array, fieldtypes(fieldtype(A, :buffers)))
+# In a density: what it was given, a view of that, or an array that Julia makes.
+function _source_in_julia(@nospecialize(T), @nospecialize(S), bits::Bool)
+    S <: DeviceArray && return _in_julia(S, bits)
+    X, I = S.parameters
+    I === Nothing && return _array_in_julia(eltype(T), ndims(T), bits)
+    J = _in_julia(X, bits)
+    J !== nothing && J <: Union{Array,BitArray} ? SubArray{eltype(T),1,J,Tuple{I},true} : nothing
+end
+# `reshape` of an array is an array, and one around any other keeps how to divide by its
+# sides where that has no fast position for each entry.
+function _reshaped_in_julia(@nospecialize(E), N::Int, @nospecialize(J))
+    J <: Array && return Array{E,N}
+    J <: BitArray && return BitArray{N}
+    J isa DataType && !(J <: Base.ReshapedArray) || return nothing
+    sides = IndexStyle(J) === IndexLinear() ? Tuple{} : NTuple{ndims(J) - 1,Base.MultiplicativeInverses.SignedMultiplicativeInverse{Int}}
+    Base.ReshapedArray{E,N,J,sides}
+end
+# A view of a view is one of the array behind both, and only one of an array that Julia finds
+# each entry of by its position is found so itself.
+function _is_same_view(@nospecialize(T), @nospecialize(J))
+    J isa DataType && !(J <: SubArray) || return false
+    P, fast = T.parameters[3], T.parameters[5]
+    IndexStyle(P) === IndexStyle(J) || !fast && IndexStyle(P) === IndexLinear()
 end
 _one_in_julia(@nospecialize(T)) = (J = _in_julia(T, false); J === T || J === _in_julia(T, true) ? J : nothing)
 @noinline _ask_type(x) = x isa Array && !any(k -> isassigned(x, k) && _names_ours(typeof(x[k])), eachindex(x)) ? typeof(x) :
@@ -227,7 +273,7 @@ end
 @inline @generated function julias_sizeof(x)
     (x <: Type || !_names_ours(x)) && return :(sizeof(x))
     J = _one_in_julia(x)
-    J !== nothing && J <: AbstractArray ? :(length(x) * Base.elsize($J)) : :(_needs_julias("the code asks for the size in memory of a value that can have another one in Julia"))
+    J !== nothing && J <: Union{Array,SubArray} ? :(length(x) * Base.elsize($J)) : :(_needs_julias("the code asks for the size in memory of a value that can have another one in Julia"))
 end
 # A function that tells how an array is made, as in a text with its type: only Julia's own array can answer.
 struct OfJulias{F} <: Function

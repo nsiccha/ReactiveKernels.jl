@@ -25,10 +25,15 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     callables::O
     # Whether a result can be the entries of a list (`_joined_last`).
     lends::Bool
+    # Whether it asks for the type of an array.
+    asks::Bool
 end
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     known[:asks] = _asks_for_types(k)
+    # Whether an answer that depends on the kind of an array can come from what the kernel is bound to.
+    known[:asked] = get(known, :asked, false) || _found_at((ex, value) -> _asks_left(ex, value) || _names_asking(known)(ex, value), k) !== nothing
+    known[:asked] && _holds_special(k.constants) && _leave!(known, _OF_SPECIAL_DATA)
     # Whether an answer to a type can come from what the kernel makes: also a function that it calls,
     # or the kernel around, can ask.
     known[:told] = get(known, :told, false) || known[:asks] || _found_at(_names_asking(known, 1), k) !== nothing
@@ -41,8 +46,16 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     end
     constants = _slot_constant(k.constants, known)
     code, callables = _arena_code(k, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
-    _DeviceKernel(code, constants, callables, lends)
+    _DeviceKernel(code, constants, callables, lends, known[:asked])
 end
+# What Julia makes of a `Symmetric`, of a sparse matrix or of `x'` can be one again and no `Array`,
+# which the arrays of a slot do not show.
+const _OF_SPECIAL_DATA = "a kernel asks for the type of an array and is bound to data such as a `Symmetric` or a sparse matrix"
+_holds_special(x) = false
+_holds_special(x::Union{Tuple,NamedTuple}) = any(_holds_special, x)
+_holds_special(x::AbstractArray) = !_is_ordinary(typeof(x))
+_is_ordinary(@nospecialize(T)) = T <: Union{Array,BitArray,AbstractRange} ||
+    T <: Union{SubArray,Base.ReshapedArray,PermutedDimsArray} && _is_ordinary(fieldtype(T, :parent))
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
 
@@ -318,6 +331,9 @@ end
     entry !== nothing && length(axes) == 1 && return ProceduresDevice.cell_list(arena, entry, length(only(axes)))
     ProceduresDevice._holds(arena, T) ? ProceduresDevice.allocate(arena, T, map(length, axes)) : f(marker, T, axes)
 end
+# The same where the code asks for types, as in `collected_as_told`.
+@inline ProceduresDevice.made_as_told(arena::ProceduresDevice.Arena, f, marker, ::Type{T}, others...) where {T} = ProceduresDevice._has_views(T) ?
+    ProceduresDevice._needs_julias("the code asks for a type and makes a list of views") : ProceduresDevice.made(arena, f, marker, T, others...)
 # The vectors of a plate's cells are a list once the last one is made.
 @inline _narrow_plate_output(x::ProceduresDevice.ArrayList) = ProceduresDevice.packed(x)
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, f::typeof(_scan_similar_output), marker, ::Type{T}) where {T} =
@@ -446,7 +462,10 @@ function _with_arena_locals(ex, types, around)
             _reads_traced(around, traced), ex.args[1], map(go, ex.args[2:end])...)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)
     made = _made_call(ex)
-    made === nothing || return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, map(a -> _lifted(go(a), around), made)...)
+    if made !== nothing
+        fills = get(around.known, :told, false) && _last_name(first(made)) in (:_plate_similar_output, :_scan_similar_output)
+        return Expr(:call, GlobalRef(ProceduresDevice, fills ? :made_as_told : :made), _ARENA, map(a -> _lifted(go(a), around), made)...)
+    end
     _runs_at_once(ex, around) && return Expr(:call, ex.args[1], map(a -> _runs(a, go, around), (Meta.isexpr(ex.args[end], :generator) ? _plain_clauses(ex) : ex).args[2:end])...)
     Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) && return Expr(:., _runs(ex.args[1], go, around), go(ex.args[2]))
     _unchecked_store(ex) &&
@@ -569,8 +588,10 @@ end
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
 @inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = ProceduresDevice._entries(_of_all_slots, arena, x)
-ProceduresDevice.moved(to, k::_DeviceKernel) =
-    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(to, x), f), k.callables), k.lends)
+function ProceduresDevice.moved(to, k::_DeviceKernel)
+    move = k.asks ? ProceduresDevice.only_arrays(to) : to
+    _DeviceKernel(k.native, ProceduresDevice.moved(move, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(move, x), f), k.callables), k.lends, k.asks)
+end
 
 # A copy that is made for a call to write into is an array of the slot.
 @inline _owned_part(x::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList}) = ProceduresDevice.own_copy(x)

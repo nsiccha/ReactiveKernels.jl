@@ -6,9 +6,12 @@
 # One method of such a function: its signature `S`; how many names it has for its
 # arguments, `N`, negative where the last one is for all that are left; and its code, a
 # function of the arena and the arguments.
-struct _TracedMethod{S,N,F}
+# With `Asks`, code that stays as it is would ask for a type.
+struct _TracedMethod{S,N,F,Asks}
     code::F
 end
+_TracedMethod{S,N}(code::F, asks::Bool = false) where {S,N,F} = _TracedMethod{S,N,F,asks}(code)
+_asks_for_one(::_TracedMethod{S,N,F,Asks}) where {S,N,F,Asks} = Asks
 # `A` are the signatures of all methods of the function.
 struct _TracedFunction{F,A,M<:Tuple}
     f::F
@@ -388,10 +391,13 @@ _native_body(m) = _kernel_native_body(m.body, m.mod, Set{Symbol}([collect(Symbol
 # array of one it needs Julia's own.
 struct _AsksFor{Entries} end
 _name_count(m) = m.more ? -length(m.names) : length(m.names)
-_asking_method(m, level) = (asks = _AsksFor{level == 1}(); _TracedMethod{m.signature,_name_count(m),typeof(asks)}(asks))
+_asking_method(m, level) = (asks = _AsksFor{level == 1}(); _TracedMethod{m.signature,_name_count(m)}(asks))
 # What a method asks where its code stays as it is: 0 nothing, 1 the type of the entries of an
 # array, 2 more. And with all marked functions that it reaches.
-_own_level(m, body = _native_body(m)) = _method_left(m, body, _type_variables!(Any[], m.signature)) ? 2 : Int(_method_asks(m, body))
+_own_level(m, body = _native_body(m)) = _method_left(m, body, _type_variables!(Any[], m.signature)) || any(((g, _),) -> _takes_both(g), m.read.uses) ? 2 : Int(_method_asks(m, body))
+# Whether a function has a method for an `Array` and one for others, which a plain call with
+# an array of the arena reaches in place of the first.
+_takes_both(@nospecialize(f)) = f isa Function && !_ours_or_julias(_module_of(f)) && (only = map(m -> _only_julias(m.sig), collect(methods(f))); any(only) && !all(only))
 _level(m, known) = maximum(g -> _level_of(g, known), _called_by(m); init = _own_level(m))
 _called_by(m) = Any[g for (g, _) in m.read.uses if g isa Function && !_ours_or_julias(_module_of(g))]
 function _level_of(@nospecialize(f), known)
@@ -452,7 +458,7 @@ function _traced_method(m, known)
     bindings = _traced_bindings(around)
     _lifts(arguments, code, keys(bindings)) || return without_code()
     code = _slot_record(arguments, code, mod, bindings)
-    _TracedMethod{m.signature,_name_count(m),typeof(code)}(code)
+    _TracedMethod{m.signature,_name_count(m)}(code, _level(m, known) == 2)
 end
 # Whether a kernel that stands in the code of a function asks something that has another answer
 # in a slot. It has no form of its own there, as it has in the code of a kernel.
@@ -477,8 +483,10 @@ end
     method.code isa _AsksFor && return _asks_of(method.code, arguments) ? _asks_in_storage() : ProceduresDevice.called(arena, t.f, arguments...)
     given = (_type_arguments(t.f, method, arguments...)..., _formals(method, arguments)...)
     # What Base has for a `Vector` only fails for sure with another array. Where a plain call
-    # reaches another method than the one that is meant, that one fails here.
-    _only_fails(method.code, arena, given...) && _reaches_meant(t, arguments...) && return ProceduresDevice.called(arena, t.f, arguments...)
+    # reaches another method than the one that is meant, that one fails here. So does a
+    # question that only Julia's own arrays answer.
+    _only_fails(method.code, arena, given...) && _reaches_meant(t, arguments...) &&
+        return _asks_for_one(method) ? _asks_in_storage() : ProceduresDevice.called(arena, t.f, arguments...)
     marks = ProceduresDevice.mark(arena)
     value = method.code(arena, given...)
     ProceduresDevice.returned(arena, marks, arguments, value)

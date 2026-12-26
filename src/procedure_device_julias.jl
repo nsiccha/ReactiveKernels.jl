@@ -47,11 +47,11 @@ function _with_answers(ex, mod, own = Set{Symbol}())
         return ex isa Expr && f === nothing ? _answers_within(ex, a -> _with_answers(a, mod, own), 1:1) : ex
     end
     ex.head in (:quote, :inert, :meta, :global, :import, :using) && return ex
+    own = union(own, _bound_by(ex), _locals(ex, true), _own_functions(ex))
     # An operator in `a == b isa T` has no module there.
     if ex.head === :comparison && mod === nothing && :isa in ex.args[2:2:end]
         ex = Expr(:comparison, (iseven(k) && a === :isa ? GlobalRef(ProceduresDevice, :julias_isa) : a for (k, a) in enumerate(ex.args))...)
     end
-    own = union(own, _bound_by(ex), _locals(ex, true))
     go(a) = _with_answers(a, mod, own)
     # A declaration names what it declares.
     declared(a) = Meta.isexpr(a, :(=), 2) ? _answers_within(a, go, 2:2) : a
@@ -154,7 +154,12 @@ _names_within(ex) = ex isa Symbol ? [ex] : ex isa Expr ? mapreduce(_names_within
 _found_at(asks, @nospecialize(x), n = nothing) = x isa Function && asks(x, identity) ? x : nothing
 _found_at(asks, x::Union{Tuple,NamedTuple}, n = nothing) = _first_found(y -> _found_at(asks, y), x)
 _found_at(asks, child::_KernelPreparedChild, n = nothing) = _found_at(asks, child.kernel)
-_found_at(asks, child::_KernelSignatureCallable, n = nothing) = _found_at(asks, child.target, _parameter_count(child.signature))
+function _found_at(asks, child::_KernelSignatureCallable, n = nothing)
+    asks === _compares_types && for f in child.signature.defaults
+        _default_asks(f) && return f
+    end
+    _found_at(asks, child.target, _parameter_count(child.signature))
+end
 _found_at(asks, k::PreparedKernel, n = nothing) = _first_found(((f, r),) -> _found_in_step(asks, f, r), zip(k.callables, k.lowered_recipes))
 function _first_found(f, values)
     for x in values
@@ -196,10 +201,13 @@ function _found_in_code(asks, ex, mod, own, captures = (;))
         return held isa Union{Symbol,Function,Nothing} ? nothing : _found_at(asks, held)
     end
     ex.head in (:quote, :inert) && return nothing
-    own = union(own, _bound_by(ex), _locals(ex, true))
+    own = union(own, _bound_by(ex), _locals(ex, true), _own_functions(ex))
     asks(ex, value) && return ex
     called = ex.head === :call && first(ex.args) isa QuoteNode && !(first(ex.args).value isa Function)
     for (k, a) in pairs(ex.args)
+        # The name of a field or of a keyword is no value.
+        ex.head === :kw && k == 1 && continue
+        ex.head in (:tuple, :parameters) && Meta.isexpr(a, :(=), 2) && (a = a.args[2])
         found = called && k == 1 ? _found_at(asks, a.value, length(ex.args) - 1) : _found_in_code(asks, a, mod, own, captures)
         found === nothing || return found
     end
@@ -211,7 +219,7 @@ const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 # another as in `Tuple{Vector{Float64},Int}`, or compares the types of two values, as
 # `typeof(x) == typeof(y)`.
 function _compares_types(ex, value)
-    ex isa Expr || return false
+    ex isa Expr || return ex isa Union{Function,QuoteNode} && _default_asks(ex isa QuoteNode ? ex.value : ex)
     names_julias(a) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(names_julias, a.args))
     type_of_a_name(a) = Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol && value(a.args[1]) === typeof
     dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
@@ -221,9 +229,23 @@ function _compares_types(ex, value)
     any(names_julias, parts) || count(type_of_a_name, parts) + (test === isa && first(parts) isa Symbol) > 1
 end
 # A function within the code that is for an `Array`: Julia calls it by the type of its argument.
-_is_for_julias(ex, value) = Meta.isexpr(ex, (:function, :(=), :->), 2) && _declares_julias(ex.args[1], value)
+_is_for_julias(ex, value) = (Meta.isexpr(ex, :->, 2) || _defines(ex)) && _declares_julias(ex.args[1], value)
 _declares_julias(a, value) = a isa Expr && (a.head === :where ? _declares_julias(a.args[1], value) || any(T -> Meta.isexpr(T, :<:, 2) && _names_julias(T.args[2], value), a.args[2:end]) :
-    a.head === :(::) ? _names_julias(a.args[end], value) : a.head in (:call, :tuple) && any(b -> _declares_julias(b, value), a.args))
+    a.head === :(::) ? _names_julias(a.args[end], value) || _declares_julias(a.args[1], value) : a.head in (:kw, :...) ? _declares_julias(a.args[1], value) :
+    a.head in (:call, :tuple, :parameters) && any(b -> _declares_julias(b, value), a.args))
+# Whether `ex` defines a function by its name, as `f(x) = …` and `f(x)::T = …`, and `y::T = …` does not.
+_defines(ex) = Meta.isexpr(ex, (:function, :(=)), 2) && _is_signature(ex.args[1])
+_is_signature(a) = Meta.isexpr(a, (:(::), :where)) ? _is_signature(a.args[1]) : Meta.isexpr(a, :call)
+# The names of the functions that the code defines, beside those of `_locals`; or those that a
+# function has for itself and its arguments.
+_own_functions(ex, names = Symbol[]) = _defines(ex) ? append!(names, _parameters(ex.args[1])) : _defined_in!(names, ex)
+function _defined_in!(names, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert, :let, :->, :generator, :for, :while)) || return names
+    for a in ex.args
+        _defines(a) ? push!(names, first(_parameters(a.args[1]))) : _defined_in!(names, a)
+    end
+    names
+end
 _names_julias(a, value) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(b -> _names_julias(b, value), a.args))
 # Whether this is a function that tells a type, by its name or as a value, or takes an error.
 _tells_a_type(ex, value) = _catches(ex) || !Meta.isexpr(ex, (:call, :block)) && _answer_to(ex isa Function ? ex : value(ex)) !== nothing || _names_a_type(ex) || _gives_a_type(ex, value)
@@ -249,14 +271,33 @@ end
 _asks_left(ex, value) = _compares_types(ex, value) || _is_unanswered(ex, value)
 # The same for code with the answers in it.
 _is_unanswered(ex, value) = _names_a_type(ex) || _catches(ex) ||
-    (ex isa Expr ? _isa_left(ex, value) || Meta.isexpr(ex, :., 2) && _is_firm(value(ex)) : _is_firm(ex isa Function ? ex : value(ex)))
+    (ex isa Expr ? _isa_left(ex, value) || _size_left(ex, value) || Meta.isexpr(ex, :., 2) && _is_firm(value(ex)) : _is_firm(ex isa Function ? ex : value(ex)))
 _takes_by_type(ex, value) = Meta.isexpr(ex, (:function, :(=)), 2) && _names_a_type(_with_argument_types(ex))
-# All that have an answer here, but `isa` (`_isa_left`) and those for the type of the entries.
-_is_firm(@nospecialize(f)) = _answer_to(f) !== nothing && !any(g -> g === f, (isa, eltype, Base.valtype, Base.keytype))
-function _isa_left(ex, value)
-    ex.head === :comparison && return any(k -> value(ex.args[k]) === isa && !(value(ex.args[k+1]) isa Type), 2:2:length(ex.args)-1)
-    asked = ex.head === :call && value(ex.args[1]) === isa
-    asked && length(ex.args) == 3 && !(value(ex.args[3]) isa Type) || any(a -> a isa Union{Symbol,GlobalRef,Function,QuoteNode} && value(a) === isa, asked ? ex.args[2:end] : ex.head in (:call, :tuple, :vect, :(=), :kw) ? ex.args[1+(ex.head !== :tuple && ex.head !== :vect):end] : ())
+# All that have an answer here, but these two (`_asks_but_for`) and those for the type of the entries.
+_is_firm(@nospecialize(f)) = _answer_to(f) !== nothing && !any(g -> g === f, (isa, sizeof, eltype, Base.valtype, Base.keytype))
+# A call of `isa` with a type by its name and `sizeof` of a type have the same answer in a slot.
+_isa_left(ex, value) = ex.head === :comparison ? any(k -> value(ex.args[k]) === isa && !(value(ex.args[k+1]) isa Type), 2:2:length(ex.args)-1) :
+    _asks_but_for(ex -> length(ex.args) != 3 || value(ex.args[3]) isa Type, isa, ex, value)
+_size_left(ex, value) = _asks_but_for(ex -> length(ex.args) == 2 && value(ex.args[2]) isa Type, sizeof, ex, value)
+function _asks_but_for(same, f, ex, value)
+    names(a) = (a isa Union{Symbol,GlobalRef,Function,QuoteNode} || Meta.isexpr(a, :., 2)) && value(a) === f
+    ex.head === :call && value(ex.args[1]) === f && return !same(ex) || any(names, ex.args[2:end])
+    ex.head === :. && return length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple) && names(ex.args[1])
+    any(names, ex.head in (:call, :(=), :kw) ? ex.args[2:end] : ex.head in (:tuple, :vect) ? ex.args : ())
+end
+# The default of an argument, as in `k(x; T = typeof(x))`, is a function without a source, which
+# runs on what the call was given. What Julia made of it says what it calls.
+_is_a_default(@nospecialize(f)) = f isa Function && startswith(String(nameof(f)), "#") && !_ours_or_julias(_module_of(f))
+function _default_asks(@nospecialize(f))
+    _is_a_default(f) || return false
+    named = Any[]
+    look(x) = x isa GlobalRef ? (isdefined(x.mod, x.name) && push!(named, getglobal(x.mod, x.name))) : x isa QuoteNode ? push!(named, x.value) :
+        x isa Union{Function,Type} ? push!(named, x) : x isa Expr ? foreach(look, x.args) : x isa Core.GotoIfNot ? look(x.cond) :
+        x isa Core.ReturnNode ? isdefined(x, :val) && look(x.val) : nothing
+    for m in methods(f)
+        foreach(look, Base.uncompressed_ir(m).code)
+    end
+    any(x -> _is_firm(x) || x === sizeof, named) || any(x -> x === isa, named) && any(x -> x isa Type && _has_julias(x), named)
 end
 _calls_unread(ex, value) = !Meta.isexpr(ex, (:call, :block)) && _is_unread(ex isa Function ? ex : value(ex))
 _compares(x) = _found_at(_compares_types, x)
@@ -284,8 +325,10 @@ function _in_arena_or_julia(k::PreparedKernel, in_arena, itself = k, known = IdD
     asks === nothing ? form : ProceduresDevice.OnJulias(itself, _said(asks))
 end
 _said(asks) = string("`", _without_lines(asks), "`")
+_said(asks::String) = asks
+_said(asks::QuoteNode) = _said(asks.value)
 _said(asks::GlobalRef) = _said(asks.name)
-_said(asks::Union{Symbol,Function}) = string("`", asks, "` asks for a type")
+_said(asks::Union{Symbol,Function}) = asks isa Function && _is_a_default(asks) ? "a default value in the arguments of a kernel asks for a type" : string("`", asks, "` asks for a type")
 _without_lines(ex) = ex isa Expr ? Expr(ex.head, Any[_without_lines(a) for a in ex.args if ex.head === :macrocall || !(a isa LineNumberNode)]...) : ex isa LineNumberNode ? nothing : ex
 ProceduresDevice.on_julias(k::KernelCallee) = ProceduresDevice.on_julias(k.prepared)
 ProceduresDevice.on_julias(k::KernelSpec) = ProceduresDevice.on_julias(KernelCallee(k))
