@@ -30,10 +30,10 @@ kernel calls, plates and `for` loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
   or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
-  carry numbers from one pass to the next, and vectors that keep their length, and write
-  into arrays that their statement makes with `zeros`, `ones`, `fill` or `copy`. The
-  number of passes is data. So is that of a `scan`, which may carry the same and whose
-  output is numbers.
+  carry numbers from one pass to the next, and vectors and matrices that keep their size,
+  and write into arrays that their statement makes with `zeros`, `ones`, `fill` or `copy`.
+  The number of passes is data. So is that of a `scan`, which may carry the same and whose
+  output is numbers or vectors of one length.
 - **Plates** have cells that give one number each. A cell can decide a branch for
   itself, read entries of vectors and matrices, run over a row of data, also where the
   rows have different lengths, and contain another plate. What the cells share runs

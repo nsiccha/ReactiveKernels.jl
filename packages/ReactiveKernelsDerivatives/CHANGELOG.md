@@ -302,6 +302,11 @@
   moves on, `x = [x[2:end]; y[t]]`, is taken, and so is a part of a vector that a pass
   makes, unless the pass writes into some entries of that vector or an `if` in the pass
   gives it.
+- A loop or a `scan` may carry a matrix that keeps its size, and a `scan` may give a vector
+  in each step. A loop that carries a range or a sparse vector is refused, as such a vector
+  computes in another way than its entries; `collect` makes a plain vector of it.
+- An entry that a loop writes and reads back in the same pass, as in a Cholesky factor that is
+  filled row by row, is the number that was written.
 - What a loop runs over and what it carries is as in Julia. Each pass of
   `for i in a, j in b` finds the `i` that `a` gives, also where the pass before has set it.
   A loop over the entries of `x` that writes into all of `x`, as in `x .= 2 .* x`, is
