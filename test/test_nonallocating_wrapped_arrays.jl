@@ -4,7 +4,9 @@ module NonallocatingWrappedArrayTests
 # can be an array of the caller. Neither is a buffer that a later step may fill.
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, LinearAlgebra, Test
 import Enzyme
-const REV = AutoEnzyme(; mode = Enzyme.Reverse)
+# Which arrays are written does not depend on the mode. The registered Enzyme needs runtime
+# activity for a pullback here on Julia 1.10 (`_ADSeededCall` in `src/ad.jl`).
+const REV = AutoEnzyme(; mode = Enzyme.set_runtime_activity(Enzyme.Reverse))
 
 struct Reversed{T,V<:AbstractVector{T}} <: AbstractVector{T}
     data::V

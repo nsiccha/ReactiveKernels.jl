@@ -417,6 +417,48 @@ foreach(on_the_host, (operands_in_containers, operands_in_nested_calls, operands
 foreach(on_the_host, (entries_of_entries, written_by_a_function_in_between, changed_by_a_function, grown_beside_its_name,
                       name_of_another_function, qualified_calls, nested_blocks, fields_and_generators, ranges_from_a_call, renamed_beside,
                       started_after_a_store))
+# What a generator goes over is taken before `init`, and only an element of an array itself after it.
+@traceable started_beside_a_slice(x) = begin
+    u, v, w, z = 2 .* x, 2 .* x, 2 .* x, 2 .* x; n = 3
+    sum(q for q in u[1:2]; init = second_after_store(u)) + 10sum(p * q for (p, q) in zip(v, 2 .* v); init = second_after_store(v)) +
+        100sum(q for q in w[1:3] if q > 0; init = second_after_store(w)) + 1000sum(p * q for p in z[1:2], q in z; init = second_after_store(z)) +
+        1e5 * sum(x[i] for i in 1:n; init = (begin n = 2; 1.0 end))
+end
+# `rows[k[1]][end] = a` takes `rows[k[1]]` before `a`, and `rows[k[1]][2] = a` after it.
+@traceable second_row!(k) = begin k[1] = 2; 7.0 end
+@traceable ends_of_entries(x) = begin
+    rows, k = [2 .* x, 3 .* x], [1, 2]; rows[k[1]][end] = second_row!(k); more, l = [2 .* x, 3 .* x], [1, 2]; more[l[1]][2] = second_row!(l)
+    rows[1][4] + 10rows[2][4] + 100more[1][2] + 1000more[2][2]
+end
+# A dotted store has its index from before a value that writes the index array.
+@traceable dotted_beside_its_index(x) = begin
+    A, k, v, l = zeros(2, 2), [1, 2], 2 .* x, [1, 2]
+    A[k[1], :] .= second_row!(k); v[l[1]:3] .+= second_row!(l); A[1, 1] + 10A[2, 1] + 100v[1] + 1000v[2]
+end
+# `rows[1][2] += f(rows)` stores into the row from before the call, also where `f` writes into the rows.
+@traceable written_rows!(r) = begin r[2][1] = 9.0; r[1][1] end
+@traceable beside_written_rows(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += written_rows!(rows); rows[1][2] + 10rows[2][1] end
+# Vectors that a function makes grow beside a call of a function that it is given.
+@traceable grown_by_a_value(g, x) = begin v = copy(x); push!(v, g(x[1])); m = maximum(v .* g(1.0)); push!(v, m); sum(v) + length(v) end
+@traceable last_and_first(g, v) = v[end - g(1)] + 10v[g(1)]
+@traceable beside_a_given_function(x) = grown_by_a_value(q -> 2q, x) + 100last_and_first(k -> k, x)
+@traceable pairs_with_a_sum(x) = begin
+    ids, rows = [1, 2, 3], [x, 2 .* x, 3 .* x]; d = Dict(ids[k] => sum(q for q in rows[k]) for k in eachindex(ids)); d[1] + 10d[3]
+end
+@traceable sum_of_sums(a, up) = begin b = a + a; c = b + b; d = c + c; e = d + d; f = e + e; g = f + f; h = g + g; i = h + h; !up ? i : b end
+@traceable without_a_flag(x) = sum_of_sums(x[1], x[1] > 1) + x[2]
+foreach(on_the_host, (started_beside_a_slice, ends_of_entries, dotted_beside_its_index, beside_written_rows, beside_a_given_function, pairs_with_a_sum, without_a_flag))
+# Julia rounds `pi` and an integer to the type of the number beside it.
+@traceable constant_beside_a_call(g, x) = pi * g(x[1])
+@traceable rounded_constants(x) = begin c = pi; (constant_beside_a_call(q -> 2q, x), c * x[1], log(2, x[4]), log(x[4], 3)) end
+@testset "Float32 in prepare_data" begin
+    single = Float32[0.1, 1.3, -0.25, 2.7]
+    @testset "entry $k" for k in 1:4
+        spec = @eval @kernel $(Symbol(:rounded_constant_, k))(s::Float64, x::Vector{Float32}) = begin r = rounded_constants(x); total = s * r[$k] end
+        src = jax_source(spec; have = (:s, :x), want = :total, data = (:x,))
+        rk_jax_available() && @test rk_jax_evaluate(src, "kernel", (1.0, single); prepare = true).value ≈ prepare(spec; want = :total)(1.0, single) rtol = 1e-11
+    end
+end
 foreach(on_the_host, (computed_beside, list_given_twice, list_given_and_read, list_read_by_a_named_function, view_beside, transpose_beside,
                       row_beside, row_pushed_twice, operands_read_before, operands_read_after, length_before_push, new_array_given,
                       buffer_in_a_comprehension, names_in_nested_loops, copied_on_one_path, helpers_new_array_sorted,
@@ -474,7 +516,7 @@ end
     v, w = 2 .* x, 2 .* x; i = 1; v[i:3] .= (begin i = 2; 9.0 end); i = 1; w[i] += (begin i = 2; 9.0 end); v[1] + 10v[2] + 100w[1] + 1000w[2]
 end
 @testset "$f in the JAX functions" for f in (compared_in_order, functions_of_several_numbers, index_before_the_value, started_after_a_store,
-                                             name_of_another_function, qualified_calls)
+                                             name_of_another_function, qualified_calls, started_beside_a_slice)
     k = @eval @kernel $(Symbol(:on_the_device_, f))(s::Float64, x::V) = begin total = s * $f(x) end
     rk_jax_test_cases([(; name = string(f), kernel = k, args = (2.0, X), have = (:s, :x), data = (), want = :total, grad = false)])
 end
@@ -614,7 +656,11 @@ end
 @traceable called_with_one(h, v) = v[1] + h(1)
 @traceable written_by_a_given_function(x) = begin v = 2 .* x; w = k -> begin v[k] = 9.0; k end; called_with_one(w, v) end
 @traceable grown_beside_a_product(x) = begin v = copy(x); add!(t) = begin push!(v, t); 2 end; maximum(v .* add!(1.0)) end
-@testset "$f is refused" for f in (written_by_a_given_function, grown_beside_a_product,
+# Julia stores into the row that `rows[1]` had before the value put another one there. NumPy's `rows` is one matrix.
+@traceable row_replaced_by_its_value(x) = begin rows = [2 .* x, 3 .* x]; old = rows[1]; rows[1][2] += (begin rows[1] = 5 .* x; 7.0 end); old[2] + 10rows[1][2] end
+@traceable exchanged!(r) = begin r[1], r[2] = r[2], r[1]; 7.0 end
+@traceable rows_exchanged_by_the_value(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += exchanged!(rows); rows[1][2] + 10rows[2][2] end
+@testset "$f is refused" for f in (row_replaced_by_its_value, rows_exchanged_by_the_value, written_by_a_given_function, grown_beside_a_product,
         flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_twice_beside, row_filled_twice, row_captured,
         list_beside, tuple_written_beside, tuple_written, grown_in_a_dotted_call, sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,

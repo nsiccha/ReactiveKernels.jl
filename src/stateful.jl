@@ -1140,11 +1140,12 @@ _takes_entries(x::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,Linear
               :(valid[$i] && (given[$i] || frozen[$i]) && _any_own_array(destination, own, inplace, source[$i][]) || $rest),
           1:length(S.parameters); init = false)
 end
-# In an object, at any depth. The states share a function and an object that holds a kernel, so
-# this looks at their fields without a new array: a copy of one asks each time.
+# In an object, at any depth. The states share a function and an object that holds a kernel, and a
+# copy asks each time, so this looks at the fields without a new array. What can hold itself is
+# searched as a whole.
 @inline _any_own_array(slots, own, inplace, x::T) where {T} =
     isbitstype(T) || x isa _NoStorage && !(x isa Function) ? false :
-    (x isa Function || _holds_program(T)) && !ismutabletype(T) ? _any_own_field(slots, own, inplace, x) :
+    !ismutabletype(T) ? _any_own_field(slots, own, inplace, x) :
     _any_own_shared(slots, own, inplace, x)
 @generated function _any_own_field(slots, own, inplace, x::T) where {T}
     foldr((i, rest) -> isbitstype(fieldtype(T, i)) ? rest :

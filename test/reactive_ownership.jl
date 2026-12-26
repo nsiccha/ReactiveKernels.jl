@@ -9,9 +9,9 @@ end
 Base.size(v::NeverWritten) = size(v.entries)
 Base.getindex(v::NeverWritten, i::Int) = v.entries[i]
 # A model: a program with its data.
-struct ProgramWithData{K}
+struct ProgramWithData{K,D}
     program::K
-    data::Vector{Float64}
+    data::D
 end
 struct HoldsArray
     entries::Vector{Float64}
@@ -272,13 +272,17 @@ function test_reactive_ownership(make)
     end
     @testset "copyto! from a state whose $(name) holds an array of the destination" for (name, wrap, array) in (
             ("model with data", q -> ProgramWithData(prepare(doubled_number), q), o -> o.data),
+            ("model with an object", q -> ProgramWithData(prepare(doubled_number), (HoldsArray(q), 1.0)), o -> o.data[1].entries),
             ("function", scaled_by, o -> o([1.0])), ("function in a tuple", q -> (scaled_by(q), 1.0), o -> o[1]([1.0])))
         g = Graph()
         o, h = value!(g, :o, typeof(wrap([1.0]))), value!(g, :h, Vector{Float64})
         y, z = value!(g, :y, Vector{Float64}), value!(g, :z, Float64)
+        # A value and its gradient in one slot.
+        both = value!(g, :both, Tuple{Float64,Vector{Float64}})
         add!(g, h => y, h -> 2 .* h)
         add!(g, o => z, o -> array(o)[1])
-        program = make(g; have = (o, h), want = (y, z))
+        add!(g, h => both, h -> (sum(h), 2 .* h))
+        program = make(g; have = (o, h), want = (y, z, both))
         source = program(wrap([1.0]), [2.0])
         destination = copy(source)
         set!(source, o, wrap(get!(destination, h)))
@@ -288,7 +292,7 @@ function test_reactive_ownership(make)
         # The states share it, and asking whether it holds such an array allocates nothing.
         source = program(wrap(ones(100)), ones(100))
         destination = copy(source)
-        get!(source, y); get!(source, z)
+        get!(source, y); get!(source, z); get!(source, both)
         bytes(destination, source) = @allocated copyto!(destination, source)
         bytes(destination, source); bytes(destination, source)
         @test bytes(destination, source) == 0

@@ -8529,7 +8529,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         E = _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
         logs = map(reverse(args)) do a
             S = _jax_eltype(a.T)
-            E isa Type && E <: AbstractFloat && S isa Type && S <: AbstractFloat && S !== E && (a = _jax_as_float(ctx, a, E))
+            E isa Type && E <: AbstractFloat && S isa Type && S <: Union{AbstractFloat,Integer} && S !== E && (a = _jax_as_float(ctx, a, E))
             _jax_scalar_or_elementwise(ctx, log, _PyVal[a])
         end
         return _jax_scalar_or_elementwise(ctx, /, logs)

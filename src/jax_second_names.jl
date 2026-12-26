@@ -1785,8 +1785,11 @@ function _jax_with_order(ex, w)
         Meta.isexpr(a, :(=), 2) && ex.head === :tuple && return Expr(:(=), a.args[1], bound(a.args[2]))
         Meta.isexpr(a, :parameters) && return Expr(:parameters, Any[p isa Symbol ? Expr(:kw, p, bound(p)) : bound(p) for p in a.args]...)
         Meta.isexpr(a, :...) && return Expr(:..., bound(a.args[1]))
-        # A generator computes its elements in the call that takes it.
-        (a isa Symbol && !(a in rebound) || !(a isa Union{Symbol,Expr}) || Meta.isexpr(a, (:->, :function, :generator))) && return a
+        (a isa Symbol && !(a in rebound) || !(a isa Union{Symbol,Expr}) || Meta.isexpr(a, (:->, :function))) && return a
+        # A generator computes its elements in the call that takes it, from arrays that it is given before.
+        (Meta.isexpr(a, (:generator, :flatten)) || Meta.isexpr(a, :call) && any(g -> g === w.callee(a.args[1]), (zip, enumerate, pairs))) &&
+            return _jax_generator_sources(bound, a)
+        Meta.isexpr(a, :call) && _jax_colon_name(a.args[1]) && return Expr(:call, a.args[1], map(bound, a.args[2:end])...)
         if fused && _jax_dotted_call(a)
             parts = called(a.args[1], Any[_jax_dotted_call(b) ? b : _jax_with_order(b, w) for b in _jax_dotted_arguments(a)])
             return a.head === :call ? Expr(:call, parts...) : Expr(:., parts[1], Expr(:tuple, parts[2:end]...))
@@ -1839,6 +1842,14 @@ function _jax_with_order(ex, w)
         Expr(ex.head, map(bound, result.args)...)
     end
     isempty(bindings) ? result : Expr(:block, bindings..., call)
+end
+# The generator `ex`, or a call of `zip`, with `f(xs)` for each `xs` that it goes over. In
+# `(f(a, b) for a in xs for b in ys)` that is `xs`: `ys` is read for each `a`.
+function _jax_generator_sources(f, ex)
+    over(a) = Meta.isexpr(a, :(=), 2) ? Expr(:(=), a.args[1], f(a.args[2])) : Meta.isexpr(a, :filter) ? sources(a) : a
+    sources(a) = Expr(a.head, a.args[1], map(over, a.args[2:end])...)
+    ex.head === :flatten ? Expr(:flatten, sources(ex.args[1])) : ex.head === :generator ? sources(ex) :
+        Expr(:call, ex.args[1], map(f, ex.args[2:end])...)
 end
 # The index `i`, at place `k` of `n`, of the array `whole`, as it is outside `whole[i]`.
 _jax_without_end(i, whole, k, n) =
@@ -2083,7 +2094,7 @@ function _jax_names_call!(w, ex, call = ex)
     end
     _jax_check_order!(w, call, before)
     # `sum(q for q in v; init = f!(v))` takes the elements after the call of `f!`.
-    generator = findfirst(a -> Meta.isexpr(a, :generator), arguments)
+    generator = findfirst(a -> Meta.isexpr(a, (:generator, :flatten)), arguments)
     generator === nothing || !_any_of(a -> _jax_may_store(w, a), arguments[generator+1:end]) || (w.unordered[call] = true)
     if closure !== nothing
         # `map(q -> ..., rows)`: the function takes elements of the arrays, in
@@ -4173,10 +4184,13 @@ function _jax_names_assignment!(w, ex)
     dotted = _jax_dotted_store(ex)
     lacks = lhs isa Symbol && ex.head === :(=) ? _jax_put_off!(w, rhs) : Pair{Symbol,Vector{_JaxMissed}}[]
     # `a .+= bump!(a)` is `a .= a .+ bump!(a)`: the call writes what is added to.
-    before = ex.head === :(=) || ex.head === Symbol(".=") ? nothing : _jax_before_stores(w, Any[rhs], 1)
-    _jax_note_argument!(w, before, 1, lhs)
+    # `v[k[1]:3] .= bump!(k)` has the index as it was before the call. An index that has a name
+    # from an earlier pass, `v[value:3]`, has it already.
+    before = ex.head === :(=) ? nothing : _jax_before_stores(w, Any[rhs], 1)
+    plain = ex.head === Symbol(".=")
+    plain || _jax_note_argument!(w, before, 1, lhs)
     before === nothing || !Meta.isexpr(lhs, :ref) || _each(lhs.args[2:end]) do i
-        i isa Expr && _each(n -> n === lhs.args[1] || _jax_note_argument!(w, before, 1, n), sort!(collect(_jax_read_symbols!(Set{Symbol}(), i))))
+        i isa Expr && _each(n -> n === lhs.args[1] && !plain || startswith(String(n), _JAX_ARGUMENT_VALUE) || _jax_note_argument!(w, before, 1, n), sort!(collect(_jax_read_symbols!(Set{Symbol}(), i))))
     end
     _jax_names_read!(w, rhs)
     _jax_check_order!(w, ex, before)

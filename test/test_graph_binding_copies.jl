@@ -78,10 +78,16 @@ end
 # dictionary keeps every copied object alive until the list is made, so none
 # has been collected yet; it is built here so no caller's frame retains it.
 @noinline function copy_and_unheld(root, shared, roots...)
-    copied = Base.deepcopy_internal(root, IdDict{Any,Any}(shared => shared))
-    unheld = [r for r in weak_refs(copied)
-              if r.value !== nothing && !any(x -> strongly_holds(x, r.value), (copied, roots...))]
-    copied, unheld
+    # A collection before the list is made would clear the references it looks for.
+    collects = GC.enable(false)
+    try
+        copied = Base.deepcopy_internal(root, IdDict{Any,Any}(shared => shared))
+        unheld = [r for r in weak_refs(copied)
+                  if r.value !== nothing && !any(x -> strongly_holds(x, r.value), (copied, roots...))]
+        copied, unheld
+    finally
+        GC.enable(collects)
+    end
 end
 
 collect_all() = for _ in 1:4; GC.gc(true); end
