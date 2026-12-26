@@ -174,16 +174,22 @@ function _lowered_loops(code, reachable, sparams, nargs)
         code[k] isa Core.GotoNode && first > 1 && !haskey(loops, first - 1) || return nothing
         enter, again = step(first - 1), step(k - 1)
         (enter === nothing || again === nothing) && return nothing
-        given = first
-        copies(i) = code[i] isa Core.SlotNumber && code[i] !== enter.slot &&
-            Meta.isexpr(code[i + 1], :(=)) && code[i + 1].args[2] === ssa(i)
-        while code[given] isa Core.NewvarNode || copies(given)
-            given += code[given] isa Core.NewvarNode ? 1 : 2
-        end
-        enter.slot === again.slot && enter.exit == again.exit > k && code[given] === enter.slot &&
+        # In front of the step: declarations, and copies `%i = y; y2 = %i`, which may
+        # have some between.
+        given = findnext(st -> st === enter.slot, code, first)
+        given === nothing && return nothing
+        all(first:given - 1) do i
+            st = code[i]
+            st isa Union{Core.NewvarNode,Core.SlotNumber} ||
+                Meta.isexpr(st, :(=)) && st.args[2] isa Core.SSAValue && first <= st.args[2].id < i
+        end || return nothing
+        enter.slot === again.slot && enter.exit == again.exit > k &&
             length(enter.args) == 1 && length(again.args) == 2 && enter.args[1] === again.args[1] &&
             enter.args[1] isa Core.SSAValue && again.args[2] isa Core.SSAValue || return nothing
         state, item = again.args[2].id, code[given + 1]
+        # `for x in xs, x in ys`: the step sets the copy anew.
+        Meta.isexpr(item, :(=)) && any(st -> Meta.isexpr(st, :(=)) && st.args[1] === item.args[1],
+                                       view(code, first:given - 1)) && return nothing
         given + 1 < state < again.from && reads_part(code[state], given, 2) || return nothing
         reads_part(Meta.isexpr(item, :(=)) ? item.args[2] : item, given, 1) || return nothing
         loops[first - 1] = (; over = enter.args[1], enter.slot, enter.from, first, given, item = given + 1,
