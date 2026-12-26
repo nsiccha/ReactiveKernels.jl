@@ -804,10 +804,28 @@ made_by!(b::Builder, s) = foreach(n -> b.definitions[n] = s, results_of(s))
 # `x[i] = value` for an array that the statement itself has made.
 const OWN_MEMORY = Any[getindex, copy, collect, length, size, axes, eachindex, +, -, *, /, similar]
 const MAKES_ARRAY = Any[zeros, ones, fill, copy, collect, similar, Base.vect]
+"""
+Whether the step `d` runs a method that came with its function, and so does what that is known for. Any other one, of the
+author's or of a package's, may hand back an array it is given: `x[Mine()]` can be `x`.
+"""
+does_as_named(b::Builder, d::Statement) =
+    # The method of a law, as in `d.logpdf`, is no value with a type here.
+    any(a -> any(x -> x isa LawMethod, leaves(a)), d.args) ||
+    does_as_named(b, d.f, (atom_type(b, a) for a in d.args)...)
+function does_as_named(b::Builder, f, types...)
+    # The call never runs.
+    Union{} in types && return true
+    callee = Tuple{Core.Typeof(f),types...}
+    found = Base._which(callee; raise = false)
+    found === nothing && return false
+    root = Base.moduleroot(found.method.module)
+    (by_convention(root) || is_known_package(root) || root === Base.moduleroot(home_of(Core.Typeof(f)))) &&
+        (Base.isdispatchtuple(callee) || !runs_an_own_method(b, f, types))
+end
 "Refuse a write into `array`, known as `name`, unless the statement made it and nothing else, `but` aside, shows its memory."
 function own_array(b::Builder, name, array; but = nothing)
     made = array isa Symbol ? get(b.definitions, array, nothing) : nothing
-    made isa Statement && (made.dotted || any(f -> f === made.f, MAKES_ARRAY)) && b.types[array] <: Array ||
+    made isa Statement && (made.dotted || any(f -> f === made.f, MAKES_ARRAY) && does_as_named(b, made)) && b.types[array] <: Array ||
         refuse("a write into `", name, "`, which is not an array made with `zeros`, `ones`, `fill` or `copy`")
     shows_nowhere(b, name, array; but)
 end
@@ -820,7 +838,7 @@ function shows_nowhere(b::Builder, name, array; but = nothing)
         reads = d isa Statement ? array in d.args : d isa Written ? array in names_read((d,)) :
             d isa Choice && any(arm -> array in arm.results, (d.yes, d.no))
         # What checks a size hands on its first argument.
-        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY) ||
+        reads && !(is_number(b.types[other]) || d isa Statement && (d.dotted || any(f -> f === d.f, OWN_MEMORY) && does_as_named(b, d) ||
                 d.f in (with_one_size, with_rows_of, with_columns_of) && first(d.args) !== array)) &&
             refuse("a write into `", name, "`, which another value may share")
     end

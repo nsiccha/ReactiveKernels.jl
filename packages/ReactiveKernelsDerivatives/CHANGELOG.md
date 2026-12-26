@@ -486,6 +486,10 @@
   Where the module of a line is not known, a package's method for one of Julia's functions counts as yours, so its code is read or the call is refused.
   Not found is such a method in the gradient of a gradient, where it stands in another package than the lines of the kernel: in a function, a kernel or a law
   that they call, or in a line that is one bare call. The first gradient is right there, and the slope of the second one can be wrong without an error.
+- A method that is not Julia's can hand back the array it is given, such as a `getindex(x, ::All) = x` of yours or of a package. The gradient went by the
+  name of the function and took the result for a new array: after `w = c[All()]` a write into `c` or into `w` did not show in the other one, and value and
+  slope were wrong without an error. The same held for `copy`, `similar`, `collect`, `+` and others. Such a write is refused now. So is `x .= v` for a `v`
+  with a `copy` that is not Julia's, whose entries the gradient took: Julia does not call it there.
 
 ## 0.1.1
 

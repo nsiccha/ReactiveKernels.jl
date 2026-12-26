@@ -112,3 +112,76 @@ end
     kernel, plain = OwnWrites.of(line, typeof(v))
     is_julias(gradient_kernel(kernel; active = :q, want = :lp), plain, v)
 end
+
+# With a method that is not Julia's, `x[i]`, `similar(x, i)` and others can be `x` itself or an array that stays from call to call.
+# The author's own `Same` comes in the same way as one of a package that no line of the kernel names.
+module HandedBack
+using ReactiveKernels
+const OF_JULIAS = quote
+    struct Same end
+    struct Held <: AbstractVector{Float64}; v::Vector{Float64}; end
+    Base.size(h::Held) = size(h.v)
+    Base.getindex(h::Held, k::Int) = h.v[k]
+    # A copy that has other entries.
+    Base.copy(h::Held) = 10 .* h.v
+    Base.getindex(x::Vector{Float64}, ::Same) = x
+    Base.similar(x::Vector{Float64}, ::Same) = x
+    Base.:+(x::Vector{Float64}, ::Same) = x
+    Base.vec(x::Vector{Float64}, ::Same) = x
+end
+const Elsewhere = Core.eval(Base.__toplevel__, Expr(:module, true, :HandedBackByAPackage, OF_JULIAS))
+@eval module Own
+    using ReactiveKernels
+    $(OF_JULIAS.args...)
+end
+const WRITTEN = ["begin; c = copy(y); w = c[i]; c .*= 2.0; sum(q .* w); end", "begin; c = copy(y); w = c[i]; c[1] = 5.0; sum(q .* w); end",
+    "begin; c = copy(y); w = c[i]; w .*= 2.0; sum(q .* c); end", "begin; c = copy(y); w = c[i]; w[1] = 5.0; sum(q .* c); end",
+    "begin; c = copy(y); w = c[i]; for k in 1:3; w[k] = 2 * w[k]; end; sum(q .* c); end",
+    "begin; c = copy(y); w = c[i]; s = sum(q .* c); w .*= 2.0; s + sum(q .* c); end",
+    "begin; c = copy(y); w = similar(c, i); w .= 2.0; sum(q .* c); end", "begin; c = copy(y); w = similar(c, i); c .= 2.0; sum(q .* w); end",
+    "begin; c = copy(y); w = c + i; c .*= 2.0; sum(q .* w); end", "begin; c = copy(y); w = vec(c, i); c .*= 2.0; sum(q .* w); end",
+    "begin; c = copy(y); w = q[1] > 0 ? c[i] : y; c .*= 2.0; sum(q .* w); end", "begin; c = copy(y); w, z = c[i], 1.0; c .*= 2.0; sum(q .* w) * z; end",
+    "begin; c = copy(y); s = 0.0; for k in 1:2; w = c[i]; c .*= 2.0; s += sum(q .* w); end; s; end",
+    "begin; c = copy(y); sum(q .* c[i] .* (c .*= 2.0; 3.0)); end", "begin; c = copy(y); sum(c[i] .* (c .*= 2.0; q)); end",
+    "begin; A = y * y'; s = 0.0; for k in 1:3; c = A[:, k]; w = c[i]; A[1, k] = 7.0; s += sum(q .* w); end; s; end"]
+# Nothing is written into what the method hands back.
+const READ = ["begin; c = copy(y); w = c[i]; sum(q .* w) + sum(c .* q); end", "sum(q .* y[i])",
+    "begin; A = y * y'; s = 0.0; for k in 1:3; c = A[:, k]; w = c[i]; s += sum(q .* w); end; s; end"]
+function of(line, i)
+    name, body = gensym(:handed_back), Meta.parse(line)
+    @eval @kernel $name(q::Vector{Float64}, y::Vector{Float64}, i::$(typeof(i))) = begin
+        lp::Float64 = $body
+    end
+    @eval ($name, (q, y, i) -> $body)
+end
+end
+@testset "a method that hands back what it is given: $line, $(parentmodule(typeof(i)))" for (taken, lines) in (false => HandedBack.WRITTEN, true => HandedBack.READ),
+        line in lines, i in (HandedBack.Own.Same(), HandedBack.Elsewhere.Same())
+    kernel, plain = HandedBack.of(line, i)
+    args = ([2.0, 0.5, -1.0], [3.0, 1.0, 0.5], i)
+    g = try gradient_kernel(kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
+    # Followed or refused, and taken where nothing is written.
+    @test g !== nothing || !taken
+    if g !== nothing
+        value, slope = prepare(g)(args...)
+        @test value ≈ plain(args...)
+        @test close_to(slope, difference(plain, args, 1); tolerance = 1e-6)
+    end
+end
+# `x .= i` takes the entries of `i` in Julia, and `copy(i)` what the method for it gives.
+@testset "a copy that is not Julia's: $line, $(parentmodule(typeof(i)))" for (taken, line) in (true => "begin; x = copy(i); sum(x .* q); end",
+            true => "begin; x = y .* 1.0; s = 0.0; for k in 1:2; s += sum(x .* q); x = copy(i); end; s; end",
+            false => "begin; x = q .* 1.0; for k in 1:2; x .+= sum(x); x = copy(i); end; sum(x .* q); end",
+            false => "begin; x = zeros(2); x .= i; sum(x .* q); end", false => "begin; x = zeros(2); if q[1] > 0; x .= i; end; sum(x .* q); end",
+            false => "begin; x = q .* 1.0; s = 0.0; for k in 1:2; s += sum(x .* q); x .= i; end; s; end"),
+        i in (HandedBack.Own.Held([1.0, 2.0]), HandedBack.Elsewhere.Held([1.0, 2.0]))
+    kernel, plain = HandedBack.of(line, i)
+    args = ([2.0, 0.5], [3.0, 1.0], i)
+    g = try gradient_kernel(kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
+    @test g !== nothing || !taken
+    if g !== nothing
+        value, slope = prepare(g)(args...)
+        @test value ≈ plain(args...)
+        @test close_to(slope, difference(plain, args, 1); tolerance = 1e-6)
+    end
+end

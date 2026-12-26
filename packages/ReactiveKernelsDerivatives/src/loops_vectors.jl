@@ -52,12 +52,12 @@ function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
     # `x .= w` copies `w`, and so does writing it into the column. A copy that nothing reads is not made.
     # The place of a matrix would also take one with its rows and columns changed over.
     before = at > 1 ? b.steps[at-1] : nothing
-    if s.f === with_one_size && b.types[x] <: AbstractVector && is_copy(before) && s.args[1] === s.args[3] === before.name
+    if s.f === with_one_size && b.types[x] <: AbstractVector && is_copy(b, before) && s.args[1] === s.args[3] === before.name
         # The column takes only as many entries as it has, which is what the step checks. It must not
         # stay: it would hand on `w`, which could not be written into again.
         s = Statement(x, copy, before.ref, before.args, false)
     end
-    if is_copy(s)
+    if is_copy(b, s)
         value = only(s.args)
         deleteat!(b.steps, at)
     else
@@ -76,7 +76,7 @@ function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
     insert!(b.steps, at + 1, column)
     true
 end
-is_copy(s) = s isa Statement && s.f === copy && !s.dotted && length(s.args) == 1 && only(s.args) isa Symbol
+is_copy(b::Builder, s) = s isa Statement && s.f === copy && !s.dotted && length(s.args) == 1 && only(s.args) isa Symbol && does_as_named(b, s)
 
 """
 Whether the array `x` of a pass is `like` with more entries behind or before it, `[x; y[t]]`,
@@ -93,8 +93,8 @@ function longer(b::Builder, x, like, asked = Set{Symbol}())
         any(a -> a isa Symbol && is_array(atom_type(b, a)) && (size_name(b, a) === like || longer(b, a, like, asked)), s.args)
 end
 
-"Whether a copy of a `T` is a plain array. That of a range or a sparse vector is one again."
-copies_plainly(T::Type) = Base.promote_op(copy, T) <: Union{Array,BitArray}
+"Whether a copy of a `T` is a plain array of its entries. That of a range or a sparse vector is one again, and the author's can hold others."
+copies_plainly(b::Builder, T::Type) = Base.promote_op(copy, T) <: Union{Array,BitArray} && does_as_named(b, copy, T)
 "`loop!` where some of the `seeds` are vectors or matrices."
 function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
@@ -102,7 +102,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
     # A range computes in another way than a vector of its entries: `r ./ 0.0` is `NaN` throughout.
     # So does a sparse vector: `x * Inf` leaves out its zeros. A copy of either is one again.
-    only_plain(j, T) = T <: Array || !(T <: AbstractVector) || copies_plainly(T) ||
+    only_plain(j, T) = T <: Array || !(T <: AbstractVector) || copies_plainly(b, T) ||
         refuse("a loop that carries ", T <: AbstractRange ? "the range `" : "`", bases[j], "`", T <: AbstractRange ? "" : string(", a ", T, ","),
             " from pass to pass; `collect` makes a vector of it")
     for (j, T) in zip(of, kinds)
@@ -235,7 +235,7 @@ function read_in_place!(b::Builder, steps, results)
     also!(list) = union!(handed_on, Symbol[a for a in list if a isa Symbol])
     each_step(steps) do s
         if s isa Statement
-            s.dotted || only_reads(s.f) || also!(s.f in (with_one_size, with_rows_of, with_columns_of) ? s.args[1:1] : s.args)
+            s.dotted || only_reads(s.f) && does_as_named(b, s) || also!(s.f in (with_one_size, with_rows_of, with_columns_of) ? s.args[1:1] : s.args)
         elseif s isa Written
             union!(handed_on, handed(s.expression))
         elseif s isa Loop
@@ -401,13 +401,15 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         value = only(plain!(b, Any[value]))
         V <: Union{AbstractRange,RowVector} && (value = copied!(b, value))
         # Any other type whose copy is no plain array, such as a `Tridiagonal`. A `Symmetric` stores each of its numbers.
-        if !(Base.promote_op(copy, atom_type(b, value)) <: Array)
-            is_active(b, value) ? V <: Union{LinearAlgebra.Symmetric,LinearAlgebra.Hermitian} ||
-                refuse("a write of a ", V, " into all of `", target, "`, a ", T) : (value = write_instead!(b, collect, value))
+        # Julia calls neither `copy` nor `collect` here, so a method that is not its own for one of them does not run.
+        if !(Base.promote_op(copy, atom_type(b, value)) <: Array && does_as_named(b, copy, atom_type(b, value)))
+            is_active(b, value) ? V <: Union{LinearAlgebra.Symmetric,LinearAlgebra.Hermitian} || refuse("a write of a ", V, " into all of `", target, "`, a ", T) :
+                does_as_named(b, collect, atom_type(b, value)) ? (value = write_instead!(b, collect, value)) :
+                refuse("a write of a ", V, " into all of `", target, "`: `copy` and `collect` run methods for it that are not Julia's")
         end
         # What a dot or `collect` has just made is new. What a name has, two names would have after this.
         d, one_size = get(b.definitions, value, nothing), size_name(b, value) === size_name(b, array)
-        d isa Statement && (d.dotted || d.f === collect) && !any(a -> value in memory(b, a), held(s)) || (value = write!(b, copy, value; base = target))
+        d isa Statement && (d.dotted || d.f === collect && does_as_named(b, d)) && !any(a -> value in memory(b, a), held(s)) || (value = write!(b, copy, value; base = target))
         one_size || (value = write!(b, with_one_size, value, array, value; base = target))
         root = size_name(b, array)
         value === root || (b.parent[value] = root)
@@ -630,7 +632,8 @@ function memory(b::Builder, a, found = Set{Symbol}())
         # What checks a size hands on its first argument.
         memory(b, first(d.args), found)
     else
-        d isa Statement && any(f -> f === d.f, (vec, view, reshape, adjoint, transpose, identity, getindex, getproperty)) || push!(found, :elsewhere)
+        d isa Statement && any(f -> f === d.f, (vec, view, reshape, adjoint, transpose, identity, getindex, getproperty)) && does_as_named(b, d) ||
+            push!(found, :elsewhere)
         foreach(x -> memory(b, x, found), names_read((d,)))
     end
     found
@@ -644,7 +647,7 @@ function makes_new(b::Builder, d::Statement)
     # `+x` is `x`. So is `sum([x])`, and an entry of a list or a tuple of arrays is one of them.
     d.f in (+, *) && length(d.args) == 1 && return false
     all(a -> holds_no_array(atom_type(b, a)), d.args) || return false
-    only_reads(d.f) || d.f in MAKES_NEW || any(f -> f === d.f, OWN_MEMORY) || any(f -> f === d.f, MAKES_ARRAY)
+    (only_reads(d.f) || d.f in MAKES_NEW || any(f -> f === d.f, OWN_MEMORY) || any(f -> f === d.f, MAKES_ARRAY)) && does_as_named(b, d)
 end
 holds_no_array(T) = isbitstype(T) || only_numbers_in(T) || T <: Union{Type,LinearAlgebra.Factorization}
 """
