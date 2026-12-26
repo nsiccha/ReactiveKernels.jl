@@ -8,9 +8,9 @@
 # `maximum(f, x)` and `minimum(f, x)` (`maximum(x)`: `f` is `identity`) of a
 # vector, a matrix or a range: `f` of every entry in order, combined by `max`
 # or `min`, which propagate a NaN and order -0.0 below 0.0 as Julia's do. An
-# empty collection has no extremum: Julia's error, before any `f` (a
-# MethodError whose message is this one, here an error of status 10);
-# except that Julia's `maximum(abs, x)` and `maximum(abs2, x)` of no entries
+# empty collection has no extremum. Julia throws before calling `f`
+# (MethodError on Julia 1.10, ArgumentError on 1.13), here status 10.
+# The exception is that Julia's `maximum(abs, x)` and `maximum(abs2, x)` of no entries
 # is `f` of zero (`Base.mapreduce_empty`), which `_cpp_maximum_or_zero` keeps.
 const _CPP_EMPTY_REDUCTION =
     "reducing over an empty collection is not allowed; consider supplying `init` to the reducer"
