@@ -148,28 +148,51 @@ _jax_entry_condition(selector, needed, ::Val{true}) =
 # Each scheduled unit runs only for the outputs (`labels`) that demand it.
 # Consecutive units demanded by the same outputs share one selection block,
 # so the guard reads once per run of statements rather than once per
-# statement; the units keep their schedule order.
+# statement; the units keep their schedule order. The plan's input checks run
+# for the outputs `check_demand` names, all of them without it, each as soon as
+# its arguments are known, as in `_jax_plan!`.
 function _jax_demanded_recipes!(ctx, p, demand, labels, selector, available;
-                                 outputs = Val(false), regions = ctx.mod.regions)
+                                 outputs = Val(false), regions = ctx.mod.regions,
+                                 check_demand = Dict(c => labels for c in p.checks))
     recipes = Dict(r.id => r for r in p.recipes)
     open = nothing      # the outputs of the selection block being emitted
     opened = 0          # the line count just after its `if`
+    checked = ctx.scope.checked     # the checks made before it
     function close!()
         open === nothing && return
         ctx.scope.indent -= 1
         # A block whose statements emitted nothing is no block.
         length(ctx.scope.lines) == opened && pop!(ctx.scope.lines)
+        # A check in the block ran for its outputs alone.
+        ctx.scope.checked = checked
         open = nothing
     end
-    for unit in _jax_region_schedule(p, regions)
-        needed = [label for label in labels if any(label in demand[id] for id in unit.members)]
+    # Emit what follows for the outputs `needed`.
+    function select!(needed)
         guarded = needed != labels || outputs === Val(true)
         open !== nothing && (!guarded || open != needed) && close!()
-        if guarded && open === nothing
-            _jax_emit!(ctx, "if " * _jax_entry_condition(selector, needed, outputs) * ":")
-            ctx.scope.indent += 1
-            open, opened = needed, length(ctx.scope.lines)
-        end
+        guarded && open === nothing || return
+        _jax_emit!(ctx, "if " * _jax_entry_condition(selector, needed, outputs) * ":")
+        ctx.scope.indent += 1
+        open, opened = needed, length(ctx.scope.lines)
+        checked = ctx.scope.checked
+        ctx.scope.checked = copy(checked)
+    end
+    pending = copy(p.checks)
+    # A value of an enclosing scope has no entry in `available`.
+    known(c) = _jax_check_ready(ctx, p.graph, c) && all(c.args) do a
+        a isa Value || return true
+        having = get(available, canon_id(p.graph, a.id), nothing)
+        having === nothing || issubset(check_demand[c], having)
+    end
+    function run_check!(c)
+        select!(check_demand[c])
+        _jax_input_check!(ctx, p.graph, c)
+    end
+    _emit_ready_checks!(run_check!, pending, known)
+    for unit in _jax_region_schedule(p, regions)
+        needed = [label for label in labels if any(label in demand[id] for id in unit.members)]
+        select!(needed)
         if unit.region === nothing
             r = recipes[only(unit.members)]
             saved = ctx.scope.values
@@ -189,7 +212,10 @@ function _jax_demanded_recipes!(ctx, p, demand, labels, selector, available;
         else
             _jax_region_call!(ctx, p, unit, demand, labels, selector, available, outputs)
         end
+        _emit_ready_checks!(run_check!, pending, known)
     end
+    # A check whose argument no recipe computes is an emission error.
+    _each(run_check!, pending)
     close!()
 end
 
