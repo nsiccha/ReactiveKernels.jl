@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.376
+
+- **Fixed:** `wgsl_source` can now emit a shader for a kernel built with
+  ReactiveKernelsPPL's `KernelBuildCache` when a call takes a literal argument,
+  as in `vcat(0.0, b)`. The device code could refer to an undefined name for
+  the literal even on the first build with the cache.
+
 ## 0.2.375
 
 - With MutatingFunctions loaded, `prepare_into` can write linked broadcasts
