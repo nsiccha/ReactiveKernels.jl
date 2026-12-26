@@ -475,14 +475,13 @@ calls_by_a_bare_name(x::Expr) = union(x.head === :call && x.args[1] isa Symbol ?
     end
 end
 
-# A line that is one bare call does not say its module, and then the methods of every loaded package count as the author's. One of these
-# takes any function: `Base.deepcopy_internal(f::RuntimeGeneratedFunction, ::IdDict)`. The type of `loggamma` names `Function` in its graph.
+# A line that is one bare call does not say its module, and then the methods of every loaded package count as the author's. The type of
+# `loggamma` names the compiled function of its graph, and so a method for that type was taken for one that a `sum` of `loggamma` may run.
 module OfARule
 using ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, dirichlet
 bare(a, b) = a * b
-struct Runs <: Function; f::Function; end
-Base.deepcopy_internal(f::Runs, ::IdDict) = f
+const Compiled = ReactiveKernels.RuntimeGeneratedFunctions.RuntimeGeneratedFunction
 const ALL = [name => Core.eval(@__MODULE__, :(@kernel $name(q::Vector{Float64}, x::Vector{Float64}) = begin; a::Float64 = bare(q[1], q[2]); b::Float64 = $body; lp::Float64 = a + b; end)) =>
         Core.eval(@__MODULE__, :((q, x) -> bare(q[1], q[2]) + $plain)) for (name, body, plain) in (
     (:the_sum, :(sum(loggamma, q)), :(sum(loggamma, q))), (:the_largest, :(maximum(loggamma, q)), :(maximum(loggamma, q))),
@@ -491,15 +490,19 @@ const ALL = [name => Core.eval(@__MODULE__, :(@kernel $name(q::Vector{Float64}, 
 end
 @testset "a function that is a rule is taken in a reduction beside a bare call: $name" for (name, (kernel, plain)) in OfARule.ALL
     q, x = [1.3, 0.7, 2.1], [0.2, 0.3, 0.5]
-    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(q, x)
-    @test value ≈ plain(q, x)
-    @test slope ≈ difference(plain, (q, x), 1) rtol = 1e-6
-    # And refused beside a method of the author's for this very function.
-    m = Core.eval(OfARule, :(Base._mapreduce(::typeof(loggamma), op, ::IndexLinear, ::Vector{Float64}) = 7.0))
     try
+        # No `sum` of `loggamma` comes to this one.
+        Core.eval(OfARule, :(Base._mapreduce(f::Compiled, op, ::IndexLinear, ::Vector{Float64}) = 7.0))
+        value, slope = Base.invokelatest(Base.invokelatest(prepare, Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), q, x)
+        @test value ≈ plain(q, x)
+        @test slope ≈ difference(plain, (q, x), 1) rtol = 1e-6
+        # One for this very function is refused.
+        Core.eval(OfARule, :(Base._mapreduce(::typeof(loggamma), op, ::IndexLinear, ::Vector{Float64}) = 7.0))
         @test_throws GradientError Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)
     finally
-        foreach(w -> w.module === OfARule && w.sig <: Tuple{Any,typeof(OfARule.loggamma),Vararg{Any}} && Base.delete_method(w), methods(Base._mapreduce))
+        for f in (Base._mapreduce, Base.deepcopy_internal), w in methods(f)
+            w.module === OfARule && Base.delete_method(w)
+        end
     end
 end
 @testset "a copy that is made in the author's way" begin
