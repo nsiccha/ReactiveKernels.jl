@@ -22,18 +22,26 @@ function _value_named(x::Expr, mod)
     within === nothing ? nothing : _value_named(GlobalRef(within, x.args[2].value), mod)
 end
 
-# The first question of a kernel's code for the type of an array, or `nothing`.
-function _asks_for_a_type(k::PreparedKernel)
+# The first question of a kernel's code for the type of an array, or `nothing`. With `known`,
+# only one that the kernel's form in a slot leaves to the arrays it gets there: a child that
+# has a form of its own in that slot (`_form_in`) answers for itself.
+function _asks_for_a_type(k::PreparedKernel, known = nothing)
     for (f, r) in zip(k.callables, k.lowered_recipes)
-        asks = _question_in(f)
-        if asks === nothing && hasproperty(r.op, :mod) && r.op.mod isa Module
-            # A branch has no callable of its own: its operation holds what it reads.
-            captures = merge(_captured(f), hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
-            asks = _asks_for_a_type(r.source, r.op.mod, Set{Symbol}(v.name for v in r.inputs), captures)
-        end
+        asks = _asks_in_step(f, r, known)
         asks === nothing || return asks
+        known === nothing && continue
+        # Where the code of a step stays as Julia has it, so do the children it calls.
+        asks = _asks_in_step(f, r, nothing)
+        asks === nothing || f === nothing || _calls_derivative(_arena_callable(f, r, known)) || return asks
     end
     nothing
+end
+function _asks_in_step(f, r, known)
+    asks = _question_in(f)
+    asks === nothing && hasproperty(r.op, :mod) && r.op.mod isa Module || return asks
+    # A branch has no callable of its own: its operation holds what it reads.
+    captures = merge(_captured(f), hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
+    _asks_for_a_type(r.source, r.op.mod, Set{Symbol}(v.name for v in r.inputs), captures, known)
 end
 # The same of a child kernel, or anything else that a kernel's code holds as a value and
 # calls with `n` arguments. In a branch, a loop or a function a child is an operation, whose
@@ -45,27 +53,24 @@ _question_in(child::_KernelPreparedChild, n = nothing) = _asks_for_a_type(child.
 _question_in(child::_KernelSignatureCallable, n = nothing) = _question_in(child.target, _parameter_count(child.signature))
 _parameter_count(signature) = nothing
 _parameter_count(::_KernelCallSignature{P,K}) where {P,K} = length(P) + length(K)
-function _question_in(op::_KernelSourceOp, n = nothing)
+function _question_in(op::_KernelSourceOp, n = nothing, known = nothing)
     record, captures = _source_record(op.f), _captured(op.f)
     if op.source isa Expr && op.mod isa Module
         params = record === nothing || n === nothing ? nothing : _source_params(record, n)
-        asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(something(params, ())), captures)
+        asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(something(params, ())), captures, known)
         asks === nothing || return asks
     end
     for value in captures
-        asks = _child_asks(value)
+        asks = _child_asks(value, nothing, known)
         asks === nothing || return asks
     end
     nothing
 end
-# The same where the code around has to run on Julia's arrays for it. A child that calls a
-# derivative has a form of its own in a slot, which alone does (`_slot_form`).
-function _child_asks(@nospecialize(x), n = nothing)
+# The same of what the code around calls, unless that has a form of its own there.
+function _child_asks(@nospecialize(x), n, known)
     asks = _question_in(x, n)
-    asks === nothing || _has_slot_form(x, n) ? nothing : asks
+    asks === nothing || known === nothing || _form_in(x, n, known) === nothing ? asks : nothing
 end
-_has_slot_form(@nospecialize(x), n) = _slot_form(x) !== nothing
-_has_slot_form(op::_KernelSourceOp, n) = n !== nothing && _slot_form(op, n, IdDict{Any,Any}()) !== nothing
 # The values that a kernel's code reads from where the kernel was defined, by their names.
 _captured(@nospecialize(f)) = (record = _source_record(f); record === nothing ? (;) : _source_captures(record))
 const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
@@ -73,8 +78,8 @@ const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 # arrays, also within another as in `Tuple{Vector{Float64},Int}`, or compares the types of
 # two values, as `typeof(x) == typeof(y)`. `own` are the names of variables, which name
 # nothing in the module, and `captures` the values that others have in its place.
-function _asks_for_a_type(ex, mod, own, captures = (;))
-    ex isa Expr || return _child_asks(ex isa QuoteNode ? ex.value : ex)
+function _asks_for_a_type(ex, mod, own, captures = (;), known = nothing)
+    ex isa Expr || return _child_asks(ex isa QuoteNode ? ex.value : ex, nothing, known)
     ex.head in (:quote, :inert) && return nothing
     own = union(own, _bound_by(ex), _locals(ex, true))
     value(a) = !(a isa Symbol) ? _value_named(a, mod) : a in own ? nothing :
@@ -90,16 +95,16 @@ function _asks_for_a_type(ex, mod, own, captures = (;))
     end
     called = ex.head === :call && first(ex.args) isa QuoteNode
     for (k, a) in pairs(ex.args)
-        asks = called && k == 1 ? _child_asks(a.value, length(ex.args) - 1) : _asks_for_a_type(a, mod, own, captures)
+        asks = called && k == 1 ? _child_asks(a.value, length(ex.args) - 1, known) : _asks_for_a_type(a, mod, own, captures, known)
         asks === nothing || return asks
     end
     nothing
 end
 
 # A kernel as a callee: its code in the arena, or itself where that asks.
-function _in_arena_or_julia(k::PreparedKernel, in_arena)
-    asks = _asks_for_a_type(k)
-    asks === nothing ? in_arena() : ProceduresDevice.OnJulias(k, string("`", _without_lines(asks), "`"))
+function _in_arena_or_julia(k::PreparedKernel, in_arena, known = IdDict{Any,Any}())
+    asks = _asks_for_a_type(k, known)
+    asks === nothing ? in_arena(known) : ProceduresDevice.OnJulias(k, string("`", _without_lines(asks), "`"))
 end
 _without_lines(ex) = ex isa Expr ? Expr(ex.head, Any[_without_lines(a) for a in ex.args if ex.head === :macrocall || !(a isa LineNumberNode)]...) : ex isa LineNumberNode ? nothing : ex
 ProceduresDevice.on_julias(k::KernelCallee) = ProceduresDevice.on_julias(k.prepared)
