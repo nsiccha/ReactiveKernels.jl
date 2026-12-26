@@ -95,11 +95,20 @@ end
         "x = copy(q); z = copy(y); x[(z[1] += 1.0; 1)] += q[2]; sum(x) * z[1]" => "writes into what its", "x = copy(q); z = copy(q); x[(z[1] = 2.0; 1)] = z[1]; sum(x) * z[1]" => "whose index writes into what its right side reads",
         "x = copy(q); z = copy(y); x[z[1] > 0 ? 1 : 2] = (z[1] = -1.0; q[3]); x[1] * z[1]" => "whose right side writes into what its index reads",
         "x = copy(q); z = 2 .* q; x .+= (x = z; 1.0); sum(x)" => "whose value sets `x`", "x = copy(q); z = 2 .* q; x .= (x = z; 1.0); sum(x)" => "whose value sets `x`",
+        # What is computed already has hold of its array while the next part runs, and `x .*= 2` is another array here.
+        "x = copy(q); x[(x .*= 2.0; 1)] = q[3]; sum(x)" => "which another value may share", "x = copy(q); x[(y[1] > 0 && (x .*= 2.0); 1)] = q[3]; sum(x)" => "which another value may share",
+        "X = copy(q * y'); X[1, (X .*= 2.0; 2)] = q[3]; sum(X)" => "which another value may share", "x = copy(q[1:3]); s = 0.0; for (v, w) in zip(x, (x .*= 2.0; y)); s += v * w; end; s" => "which another value may share",
+        # A loop would compute the function in each of its passes.
+        "z = copy(y); s = sum((z[1] += 1.0; abs2), q; init = 0.0); s * z[1]" => "sets or writes before it is known", "k = 0; s = sum((k += 1; abs2), q); s * k" => "sets or writes before it is known",
+        "k = 0; s = maximum((k += 1; abs2), q); s * k" => "sets or writes before it is known",
         # Julia has no value for this either.
         "k = 2.0; let k; k * q[1]; end" => "is read before it is set"]
     @test_throws why Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)
 end
 @testset "a name set on a line of its own" for line in ["k = 1; k += 1; s = 1 < k < 5 ? q[1] : q[2]; s * k", "k = 0; k += 1; s = sum(product, zip(q, q)); s * k", "k = 0; k += 1; let k = 5; end; q[k + 1]",
-        "x = copy(q); z = copy(y); z[1] += 1.0; x[1] += q[2]; sum(x) * z[1]"]
+        "x = copy(q); z = copy(y); z[1] += 1.0; x[1] += q[2]; sum(x) * z[1]", "x = copy(q); x .*= 2.0; x[1] = q[3]; sum(x)", "x = copy(q[1:3]); x .*= 2.0; s = 0.0; for (v, w) in zip(x, y); s += v * w; end; s",
+        "z = copy(y); z[1] += 1.0; s = sum(abs2, q; init = 0.0); s * z[1]",
+        # The write goes into the array that had the name, and nothing shows it then.
+        "x = copy(q); x[(x = 2 .* q; 1)] = q[3]; sum(x)", "x = copy(q); z = x; x[(x = 2 .* q; 1)] = q[3]; sum(x) + sum(z)"]
     Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])])
 end

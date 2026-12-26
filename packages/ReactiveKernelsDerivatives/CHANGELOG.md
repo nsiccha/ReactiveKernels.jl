@@ -21,7 +21,8 @@
   chain such as `1 < (k += 1) < 5`, in a `zip` that a `sum` runs over, or in the head of a `let` that binds it is refused now.
 - `let (a, b) = v` and `local a, b = v` bind names of their own; the ones outside were overwritten. The `end` of `w[y[end] > 0 ? 1 : 2]`
   belongs to `y`, also where `w` is a tuple. A write `x[i] = v` is refused where `i` writes into an array that `v` reads, or the
-  other way round, and `x .= v` where `v` sets the name `x`.
+  other way round, and `x .= v` where `v` sets the name `x`. So is one whose index changes the whole of `x`, as `x[(x .*= 2; 1)] = v`,
+  a `zip` in which one part changes an array that a part before it runs over, and a call whose function is computed by an expression that sets or writes.
 - A function of the author's under a dot takes an array that is a constant of the module, or
   that a macro has put into the source, as it takes one that is handed in. The function was given the whole array instead of an
   entry, and the result had too few entries if it did not read the array: `sum(f.(y[1:1], y))`

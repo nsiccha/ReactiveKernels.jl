@@ -270,6 +270,8 @@ end
 
 # The function a call names, and how to name it.
 function callee(b::Builder, s::Scope, x)
+    # A loop may ask for its function once more in each pass.
+    sets_or_writes(x) && refuse("the function `", x, "`, which sets or writes before it is known; do that on a line of its own")
     atom = x isa Expr ? lower!(b, s, x) : x isa Symbol ? lower!(b, s, x) : x isa QuoteNode ? x.value : x
     atom isa GlobalRef && return getglobal(atom.mod, atom.name), atom
     (atom isa LawMethod || is_law(atom)) && return atom, :law
@@ -583,9 +585,8 @@ lower_index!(b::Builder, s::Scope, i) = i === :(:) ? GlobalRef(Base, :(:)) : low
 function lower_indices!(b::Builder, s::Scope, x, array, places)
     name = x isa Symbol ? x : gensym(:array)
     x isa Symbol || (s.names[name] = array)
-    index = Any[]
-    for (k, i) in enumerate(places)
-        push!(index, lower_index!(b, s, with_end(i, name, k, length(places))))
+    index = lower_each!(s, enumerate(places), Any[array]) do (k, i)
+        lower_index!(b, s, with_end(i, name, k, length(places)))
     end
     x isa Symbol || delete!(s.names, name)
     index

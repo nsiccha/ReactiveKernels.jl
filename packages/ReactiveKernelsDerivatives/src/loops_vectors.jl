@@ -410,6 +410,24 @@ end
 still_named(s::Scope, name::Symbol, array) = s.names[name] === array ||
     refuse("a write into `", name, "` whose value sets `", name, "`; do that on a line of its own")
 """
+`lower!` of each of `args`, in their order. What runs them has hold of the values of those before while the next
+one runs, and of `held`, as of what a `let` hides: `x[(x .*= 2; 1)] = v` writes into the array that `x` named first.
+"""
+lower_each!(b::Builder, s::Scope, args, held = Any[]) = lower_each!(a -> lower!(b, s, a), s, args, held)
+function lower_each!(lower_one!, s::Scope, args, held = Any[])
+    before, lowered = length(s.hidden), Any[]
+    append!(s.hidden, held)
+    try
+        for a in args
+            push!(lowered, lower_one!(a))
+            push!(s.hidden, last(lowered))
+        end
+    finally
+        resize!(s.hidden, before)
+    end
+    lowered
+end
+"""
 Refuse `x .* (x .= v)`: `x .= v` gives the name `x` another vector here, while in Julia the first
 `x` is the same array and shows what is written after it was named. Julia computes `x .* 2` in
 `(x .* 2) .+ y` with the sum, so there it reads what `y` has written into single entries as well.

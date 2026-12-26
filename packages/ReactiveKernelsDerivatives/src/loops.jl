@@ -684,7 +684,17 @@ function each_pass!(b::Builder, s::Scope, variable, iterator, read = Any[])
         refuse_an_own_step(b, enumerate, Any[T])
         return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k)), steps_through(b, Iterators.Enumerate{T})
     elseif f === zip && Meta.isexpr(variable, :tuple) && length(variable.args) == length(iterator.args) - 1
-        parts = [each_pass!(b, s, v, x, read) for (v, x) in zip(variable.args, iterator.args[2:end])]
+        # What a part runs over is in use while the next one is computed.
+        parts, before = Any[], length(s.hidden)
+        try
+            for (v, x) in zip(variable.args, iterator.args[2:end])
+                first_read = length(read) + 1
+                push!(parts, each_pass!(b, s, v, x, read))
+                append!(s.hidden, read[first_read:end])
+            end
+        finally
+            resize!(s.hidden, before)
+        end
         passes = foldl((m, n) -> write!(b, min, m, n), first.(parts))
         types = Any[T for (_, _, T) in parts]
         refuse_an_own_step(b, zip, types)
