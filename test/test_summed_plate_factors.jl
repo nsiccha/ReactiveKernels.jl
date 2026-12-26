@@ -185,7 +185,7 @@ end
 @kernel eager_unused(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
     lp = plate(y) do yi
         scale = ifelse(sigma == 0, sqrt(yi), sigma)
-        (yi - mu) / scale
+        mu * yi / scale
     end
     total::Float64 = sum(lp)
     return total
@@ -194,7 +194,7 @@ end
 @kernel lazy_unreached(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
     lp = plate(y) do yi
         scale = sigma == 0 && sqrt(yi) > mu ? mu : sigma
-        (yi - mu) / scale
+        mu * yi / scale
     end
     total::Float64 = sum(lp)
     return total
