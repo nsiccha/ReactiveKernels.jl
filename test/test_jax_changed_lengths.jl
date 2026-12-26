@@ -38,6 +38,23 @@ const BRANCHES = [
     :first_count => :(let; if x[1] > 0; n = 7; else; n = 3; end; sum(ones(n)) * x[2] end),
     :count_in_an_arm => :(let n = length(x[x .> 0]); if x[1] > 0; k = length(x) + 2; n = k; end; sum(ones(n)) * x[2] end),
 ]
+# The vector is the value of the branch, whose arms assign another local too.
+const VALUES = [
+    :number_beside => :(let n = 0.0; v = if x[1] > 0; n = 1.0; x[x .> 1]; else; n = 2.0; x[x .> 0]; end; sum(v) + length(v) + n end),
+    :first_assigned_beside => :(let; v = if x[1] > 0; n = 1.0; x[x .> 1]; else; n = 2.0; x[x .> 0]; end; sum(v) + length(v) + n end),
+    :vector_beside => :(let w = x[x .> 0]; v = if x[1] > 0; w = x[x .> 2]; x[x .> 1]; else; x; end; sum(v) + length(v) + 10 * sum(w) + 100 * length(w) end),
+    :one_length => :(let n = 0.0, w = x[x .> 1]; v = if x[1] > 0; n = 1.0; w; else; n = 2.0; 2 .* w; end; sum(v) + length(v) + n end),
+    :all_or_some => :(let n = 0.0; v = if x[1] > 0; n = 1.0; x; else; n = 2.0; x[x .> 0]; end; sum(v) + length(v) + n end),
+    :tuple => :(let n = 0.0; t = if x[1] > 0; n = 1.0; (x[x .> 1], 3.0); else; n = 2.0; (x[x .> 0], 4.0); end; sum(t[1]) * t[2] + length(t[1]) + n end),
+    :matrix => :(let n = 0.0; m = if x[1] > 0; n = 1.0; x[x .> 1] .* x'; else; n = 2.0; x[x .> 0] .* x'; end; sum(m) + size(m, 1) + 10 * size(m, 2) + n end),
+    :list => :(let n = 0.0; r = if x[1] > 0; n = 1.0; [x[x .> 1], x[x .> 0]]; else; n = 2.0; [x[x .> 0], x[x .> 1]]; end; sum(r[1]) + 10 * sum(r[2]) + length(r[1]) + n end),
+    :elseif_arm => :(let n = 0.0; v = if x[1] > 0.75; n = 1.0; x[x .> 2]; elseif x[1] > 0; n = 2.0; x[x .> 1]; else; x[x .> 0]; end; sum(v) + length(v) + n end),
+    :known_condition => :(let n = 0.0; v = if length(x) == 3; n = 1.0; x[x .> 1]; else; x[x .> 0]; end; sum(v) + length(v) + n end),
+    :throwing_arm => :(let n = 0.0; v = if x[1] > 100; error("too large"); else; n = 2.0; x[x .> 1]; end; sum(v) + length(v) + n end),
+    :count_beside => :(let n = length(x[x .> 0]); v = if x[1] > 0; n = 9; x[x .> 1]; else; x; end; sum(ones(n)) * x[2] + sum(v) + length(v) end),
+    :in_a_loop => :(let n = 0.0, s = 0.0; for k in 1:3; v = if x[k] > 1; n += 1.0; x[x .> k]; else; x[x .> 0]; end; s += sum(v) + length(v); end; s + n end),
+    :in_a_map => :(sum(map(q -> begin n = 0.0; v = if q > 1; n = 1.0; x[x .> q]; else; x[x .> 0]; end; sum(v) + length(v) + n end, x))),
+]
 const LOOPS = [
     :narrowed => :(let v = x[x .> 0]; for k in 1:2; v = x[x .> k]; end; sum(v) + length(v) end),
     :from_itself => :(let v = x[x .> 0]; for k in 1:2; v = v[v .> k / 2]; end; sum(sqrt.(v)) + length(v) end),
@@ -67,7 +84,7 @@ cases(kind, forms; grad = true) = [(; name = "$kind: $name, input $k", kernel, a
                                    for (k, x) in enumerate(INPUTS)]
 
 @testset "a vector with another length after an `if` or a loop" begin
-    rk_jax_test_cases([cases("if", BRANCHES); cases("for", LOOPS); cases("while", WHILES; grad = false)])
+    rk_jax_test_cases([cases("if", BRANCHES); cases("value", VALUES); cases("for", LOOPS); cases("while", WHILES; grad = false)])
 end
 
 # A local whose length stays crosses alone: the module has no second value for it.

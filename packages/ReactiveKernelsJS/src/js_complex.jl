@@ -5,7 +5,7 @@
 # objects, as a vector of records is) and an input or output alike. Emitted
 # code never changes an object's fields, so arrays and values may share one.
 #
-# The operations are those `cpp_source` translates (`src/cpp_complex.jl`):
+# The operations are those `cpp_source` translates (`packages/ReactiveKernelsCpp/src/cpp_complex.jl`):
 # `+`, `-`, `*`, division by a real number, `==` and `!=`, `real`, `imag`,
 # `conj`, `abs2`, `abs`, `float`, `Complex`/`complex`/`ComplexF64(...)`,
 # `cis`, integer and real powers, `inv`, `zero` and `one`. Arithmetic is
@@ -487,7 +487,7 @@ function _rk_complex(name, x) {
 # AbstractFFTs' `fft`, `ifft` and `bfft` of a complex or real vector, `rfft`
 # of a real one and `irfft`/`brfft(X, d)`, which the AbstractFFTs extension
 # sends here, as `cpp_source` and `jax_source` translate them
-# (`src/cpp_fft.jl`, `src/jax_fft.jl`): the inverses scale by `1 / n`, the
+# (`packages/ReactiveKernelsCpp/src/cpp_fft.jl`, `src/jax_fft.jl`): the inverses scale by `1 / n`, the
 # `b` forms do not, `rfft` gives the `n ÷ 2 + 1` nonnegative frequencies, and
 # `irfft`/`brfft` read only the real part of the zero frequency and, for an
 # even `d`, of the last one. The checks are theirs, in their order: an empty

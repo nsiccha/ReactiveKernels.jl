@@ -3,7 +3,7 @@ module TestExportedStructs
 # its fields: constructed from data once, then applied by the methods its
 # author wrote (src/records.jl). Values are checked against native Julia and
 # derivatives against closed forms.
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 import Eigen_jll
 include(joinpath(@__DIR__, "jax_python.jl"))
 include(joinpath(@__DIR__, "cpp_test_helpers.jl"))

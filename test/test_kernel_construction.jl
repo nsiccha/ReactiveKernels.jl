@@ -1,5 +1,5 @@
 module KernelConstructionTests
-using ReactiveKernels, Test
+using ReactiveKernels, ReactiveKernelsCpp, Test
 const RK = ReactiveKernels
 
 @kernel child(a::Float64, b::Float64) = begin

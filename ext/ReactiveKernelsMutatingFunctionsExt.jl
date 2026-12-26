@@ -1744,10 +1744,12 @@ function ReactiveKernels.prepare_nonallocating(p::ReactiveKernels.Plan,
                                                simplify = nothing,
                                                bound_statistics = nothing,
                                                type_stability = nothing,
-                                               type_stability_level = nothing)
+                                               type_stability_level = nothing,
+                                               unbound_names = nothing)
     # One closure type for every list of exemplars, whose own types it would
     # otherwise carry.
     values = Ref{Any}(exemplars)
+    ReactiveKernels._with_unbound_names(unbound_names) do
     ReactiveKernels._with_settings(simplify, bound_statistics) do
     ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         # As ordinary `prepare`: cell-only producers compose before the bound split.
@@ -1761,6 +1763,7 @@ function ReactiveKernels.prepare_nonallocating(p::ReactiveKernels.Plan,
         kernel
     end
     end
+    end
 end
 
 function ReactiveKernels.prepare_nonallocating(g::ReactiveKernels.Graph,
@@ -1769,12 +1772,14 @@ function ReactiveKernels.prepare_nonallocating(g::ReactiveKernels.Graph,
                                                 bound = (), simplify = nothing,
                                                 bound_statistics = nothing,
                                                 type_stability = nothing,
-                                                type_stability_level = nothing)
+                                                type_stability_level = nothing,
+                                                unbound_names = nothing)
     p = ReactiveKernels.plan(g; have = have, want = want)
     ReactiveKernels.prepare_nonallocating(p, exemplars...; passes = passes,
                                           bound = bound, simplify = simplify,
                                           bound_statistics = bound_statistics,
-                                          type_stability, type_stability_level)
+                                          type_stability, type_stability_level,
+                                          unbound_names)
 end
 
 # The natural consumer call after benchmarking an ordinary prepared kernel:
@@ -1785,9 +1790,11 @@ function ReactiveKernels.prepare_nonallocating(@nospecialize(k::ReactiveKernels.
                                                 exemplars...; passes = (),
                                                 simplify = nothing,
                                                 type_stability = nothing,
-                                                type_stability_level = nothing)
+                                                type_stability_level = nothing,
+                                                unbound_names = nothing)
     # One closure type for every kernel and list of exemplars.
     prepared, values = Ref{Any}(k), Ref{Any}(exemplars)
+    ReactiveKernels._with_unbound_names(unbound_names) do
     ReactiveKernels._with_settings(simplify, nothing) do
     ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         p = getfield(prepared[], :plan)::ReactiveKernels.Plan
@@ -1798,6 +1805,7 @@ function ReactiveKernels.prepare_nonallocating(@nospecialize(k::ReactiveKernels.
             have_types, exact_signature = have_types !== nothing, passes)
         ReactiveKernels._check_nonallocating(kernel, have_types)
         kernel
+    end
     end
     end
 end

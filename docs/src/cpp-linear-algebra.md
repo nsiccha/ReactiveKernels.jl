@@ -34,7 +34,7 @@ reductions `sum`, `prod`, `maximum`, `minimum`, `all` and `any` read it with
 Julia's results and bounds errors:
 
 ```@example cpp-linear-algebra
-using ReactiveKernels, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsCpp, LinearAlgebra
 @kernel basis(X, modes) = begin
     rows = plate(1:size(X, 1)) do i
         plate(1:length(modes)) do j

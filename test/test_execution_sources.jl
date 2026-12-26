@@ -1,5 +1,5 @@
 module ExecutionSourceTests
-using ReactiveKernels, Enzyme, Test
+using ReactiveKernels, ReactiveKernelsCpp, Enzyme, Test
 const RK = ReactiveKernels
 
 @testset "equivalent graphs disambiguate locals independently of value IDs" begin
@@ -116,7 +116,7 @@ end
     mod = Module(gensym(:CopySource))
     payload = Expr(:call, :identity, mod)
     body = Expr(:call, :f, :x, QuoteNode(payload))
-    original = RK._CppClosure(Expr(:->, :x, body), [:x], Any[nothing], body,
+    original = ReactiveKernelsCpp._CppClosure(Expr(:->, :x, body), [:x], Any[nothing], body,
                               mod, NamedTuple(), [:f], Any[tuple])
     copied = deepcopy(original)
     @test copied.source_module === mod

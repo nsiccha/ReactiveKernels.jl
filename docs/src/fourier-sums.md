@@ -33,7 +33,7 @@ The signs and centers below implement the sum above. `template` supplies the
 coefficient type and count; its values are not transform coefficients.
 
 ```@example fouriersums
-using ReactiveKernels, FourierTools, ReactiveKernelsJS
+using ReactiveKernels, ReactiveKernelsCpp, FourierTools, ReactiveKernelsJS
 
 @kernel uniform_fourier(template::Vector{ComplexF64}, phase::Float64,
                         step::Float64, n::Int, c::Vector{ComplexF64}) = begin

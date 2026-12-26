@@ -29,7 +29,10 @@ of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. Fro
 `b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
 share an array but need not (`b = flag ? A : C`), or no store spells the entry (a
 list that holds one array twice, `rows = [A, A]`), a later read of the other name is
-refused. So is one of an array that a local function (`f = w -> …`) wrote into. From
+refused. So is one of an array that a local function (`f = w -> …`) wrote into.
+`rows[1] = y` puts another array into a list: a name that was read before, by
+`a = rows[1]` or `(a, b) = rows`, keeps the old one, also where a helper makes the
+store (from 0.2.350; before, `a` got the new values without an error). From
 0.2.316 the same holds for one array given to a `@traceable` function for two of its
 arguments (`f!(A, A)`, `v = view(A, :, 1); f!(v, A)`, or `f!(A)` of `f!(A; B = A)`), for the
 array that a local function returns (`b = f(A); b .+= 1`), and for loops over
@@ -106,7 +109,7 @@ the gradient at a masked zero is NaN in both.
 ## Shared arrays in `prepare_data`
 
 Arrays are shared and copied as in Julia (RK 0.2.291). `tmp = B[:, 1]` is a copy,
-also where a helper, a closure or a child kernel takes the column (RK 0.2.345),
+also where a helper, a closure or a child kernel takes the column (RK 0.2.352),
 so two columns can be swapped through it. A store through `b = B` or
 `v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
 matrix, for a view by an index vector and for `r` in `rows = [r, s]`. A statement

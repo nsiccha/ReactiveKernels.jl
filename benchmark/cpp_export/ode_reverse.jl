@@ -1,4 +1,4 @@
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 # A transit chain as long as its state: fresh storage in every evaluation of
 # the right-hand side, a loop over a runtime length and a vector parameter.

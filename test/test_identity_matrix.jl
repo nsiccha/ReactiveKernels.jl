@@ -4,7 +4,7 @@ module IdentityMatrixTests
 # with `I` give Julia's matrix in emitted JAX and C++. Each kernel weights the
 # entries by a matrix `W` of distinct numbers, so its value depends on every one.
 
-using ReactiveKernels, Test, LinearAlgebra, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, LinearAlgebra, Libdl
 import Eigen_jll
 include("jax_python.jl")
 

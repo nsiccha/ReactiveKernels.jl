@@ -42,7 +42,7 @@ key, use each counter for one draw. A Bool and a uniform at the same counter
 read the same bits, so they are not independent of each other.
 
 ```@example random
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel transition_draws(seed::Int64, transition::Int64, dimension::Int64) = begin
     key = random_fold(seed, transition)
@@ -62,7 +62,7 @@ the next counter, so the two never share bits.
 
 ## Julia's own generators
 
-`@kernel` refuses `randn()` and other draws of Julia's `Random` (RK 0.2.345):
+`@kernel` refuses `randn()` and other draws of Julia's `Random` (RK 0.2.352):
 all cells of a plate could get one number. A generator made from a seed is
 accepted:
 

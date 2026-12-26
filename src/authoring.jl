@@ -155,8 +155,9 @@ end
 
 Check the HAVE input `input` at the entry of every prepared cut of `spec` that
 takes it and reads it: native, each `vectorize` lane, the primal of every
-derivative operator, non-allocating and JAX. The cut calls `f(args...)` once
-before it returns, where a `Symbol` in `args` names a value of the kernel (the
+derivative operator, non-allocating and JAX. The cut calls `f(args...)` once,
+as soon as it knows every argument, so a check of inputs alone runs before the
+input is read. A `Symbol` in `args` names a value of the kernel (the
 input itself, or a value computed from data such as a size) and anything else
 is passed as written. `f` throws when the input does not fit and returns
 `nothing`. It must read the input's shape alone, never its entries: no read
@@ -2770,7 +2771,8 @@ _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
 # A child with keyword inputs or defaults prepares to a callable that fills
 # them; that callable is applied as it is, as a runtime helper applies it
 # (`_helper_capture`).
-_kernel_prepare_child(name, spec) = _kernel_prepared_child(name, prepare(spec))
+_kernel_prepare_child(name, spec) =
+    _kernel_prepared_child(name, _deferring_unbound_names(() -> prepare(spec)))
 _kernel_prepared_child(name, @nospecialize(kernel::PreparedKernel)) = _KernelPreparedChild(name, kernel)
 _kernel_prepared_child(name, @nospecialize(callable::_KernelSignatureCallable)) = callable
 
@@ -4090,7 +4092,7 @@ end
 function _kernel_authored_scan(spec::KernelSpec, ::Val{A},
                                ::Val{I} = Val(false),
                                ::Val{H} = Val(false)) where {A,I,H}
-    kernel = _scan_split_shared(prepare(spec), A, H)
+    kernel = _scan_split_shared(_deferring_unbound_names(() -> prepare(spec)), A, H)
     _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 
@@ -8164,7 +8166,7 @@ Base.@nospecializeinfer function _kernel_bound_pairs(@nospecialize(spec::KernelS
 end
 
 """
-    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> callable
+    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> callable
 
 Prepare an authored kernel. With a non-empty `bound` NamedTuple
 (`bound = (; X, y)`), the [`partial_evaluation`](@ref) pre-pass runs first:
@@ -8198,7 +8200,8 @@ policy continues execution; it does not catch exceptions or return a fallback.
 
 `type_stability` selects whether preparation warns about a type instability or
 refuses it, and `type_stability_level` how far it checks, as for
-[`prepare`](@ref) on a `Plan`.
+[`prepare`](@ref) on a `Plan`. `unbound_names` selects the same for a name the
+kernel reads and its module does not define: `:warn` or `:error`.
 
 `want` is a port name, whose value the kernel returns, or a tuple of them,
 returned as a tuple (one name returns its value). It may also be a shaped
@@ -8215,14 +8218,15 @@ function _prepare_spec(spec::KernelSpec{Nothing}, @nospecialize(signature); have
                  want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                  bound = NamedTuple(), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
-                 type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
-                 _nonallocating = nothing)
+                 type_stability_level = nothing, unbound_names = nothing,
+                 branch_arms = nothing, simplify = nothing, bound_statistics = nothing,
+                 _data_cache = nothing, _nonallocating = nothing)
     flat_want, shape = _kernel_want_shape(want)
     # A shaped WANT and the default boundary wrap the kernel they prepare; a
     # non-allocating one is prepared only where it is returned as it is.
     selection = shape === nothing && have !== _KERNEL_DEFAULT_BOUNDARY ? _nonallocating : nothing
-    _kernel_shaped(shape, _with_branch_arms(branch_arms) do
+    _kernel_shaped(shape, _with_unbound_names(unbound_names) do
+    _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
             isempty(bound) || return prepare(spec.graph;
@@ -8236,11 +8240,12 @@ function _prepare_spec(spec::KernelSpec{Nothing}, @nospecialize(signature); have
             _kernel_signature_callable(prepared, signature)
         end
     end
+    end
     end)
 end
 
 """
-    prepare!(cache, spec::KernelSpec; have, want, passes=(), bound=(;), type_stability=nothing, type_stability_level=nothing) -> callable
+    prepare!(cache, spec::KernelSpec; have, want, passes=(), bound=(;), type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> callable
 
 Like [`prepare`](@ref) on an authored kernel, reusing `cache`. With a
 non-empty `bound` NamedTuple the [`partial_evaluation`](@ref) pre-pass runs as
@@ -8256,22 +8261,22 @@ function prepare!(cache::PreparationCache, spec::KernelSpec;
                   have = _KERNEL_DEFAULT_BOUNDARY,
                   want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                   bound = NamedTuple(), on_error = nothing, type_stability = nothing,
-                  type_stability_level = nothing, simplify = nothing,
-                  bound_statistics = nothing)
+                  type_stability_level = nothing, unbound_names = nothing,
+                  simplify = nothing, bound_statistics = nothing)
     flat_want, shape = _kernel_want_shape(want)
     shape === nothing || return _kernel_shaped(shape, prepare!(cache, spec; have,
         want = flat_want, passes, bound, on_error, type_stability, type_stability_level,
-        simplify, bound_statistics))
+        unbound_names, simplify, bound_statistics))
     isempty(bound) || return prepare!(cache, spec.graph;
         have = _kernel_selected_values(spec, have, spec.have_names, :have),
         want = _kernel_selected_values(spec, want, spec.want_names, :want),
         passes = passes, bound = _kernel_bound_pairs(spec, bound), on_error = on_error,
-        type_stability, type_stability_level, simplify, bound_statistics)
+        type_stability, type_stability_level, unbound_names, simplify, bound_statistics)
     prepared = prepare!(cache, spec.graph;
                         have = _kernel_selection(spec, have, spec.have_names, :have),
                         want = _kernel_selection(spec, want, spec.want_names, :want),
                         passes = passes, on_error = on_error, type_stability,
-                        type_stability_level, simplify)
+                        type_stability_level, unbound_names, simplify)
     have === _KERNEL_DEFAULT_BOUNDARY || return prepared
     _kernel_signature_callable(prepared, spec.call_signature)
 end
@@ -8281,16 +8286,16 @@ function prepare_nonallocating(spec::KernelSpec, exemplars...;
                                want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                                bound = NamedTuple(), simplify = nothing,
                                bound_statistics = nothing, type_stability = nothing,
-                               type_stability_level = nothing)
+                               type_stability_level = nothing, unbound_names = nothing)
     isempty(bound) || return prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
         passes = passes, bound = _kernel_bound_pairs(spec, bound), simplify,
-        bound_statistics, type_stability, type_stability_level)
+        bound_statistics, type_stability, type_stability_level, unbound_names)
     prepared = prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
-        passes = passes, simplify, type_stability, type_stability_level)
+        passes = passes, simplify, type_stability, type_stability_level, unbound_names)
     have === _KERNEL_DEFAULT_BOUNDARY || return prepared
     _kernel_signature_callable(prepared, spec.call_signature)
 end

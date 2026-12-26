@@ -1,6 +1,6 @@
 module DistributionParameterFailureTests
 
-using Test, Libdl, ReactiveKernels
+using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 import ReactiveKernelsJS
 using ReactiveKernels: DistributionParameterFailure, NumericalFailure, js_source, js_run
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
@@ -96,7 +96,7 @@ end
 end
 
 @testset "C++ numerical failure status and exception base" begin
-    @test ReactiveKernels._CPP_STATUS_MEANINGS[13] == "distribution parameter failure"
+    @test ReactiveKernelsCpp._CPP_STATUS_MEANINGS[13] == "distribution parameter failure"
     compiler = Sys.which("c++")
     for runtime in (:portable, :exceptions)
         source = cpp_source(checked_pair; name = :checked, want = :score, runtime)

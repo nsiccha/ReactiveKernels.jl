@@ -1,5 +1,5 @@
 module CZTCBoundaryChecks
-using ReactiveKernels, FourierTools, Test
+using ReactiveKernels, ReactiveKernelsCpp, FourierTools, Test
 include("check_integration.jl")
 
 function check(dir)
