@@ -15,10 +15,10 @@ function verdict_of_a_write(read, write, called)
     m, line = a_module(), string("(x = 1.0 .* q; ", replace(read, "W" => write), ")")
     foreach(h -> Core.eval(m, h), HELPERS)
     called && Core.eval(m, Meta.parse("called(q) = $line"))
-    # The core itself refuses `(y = (x, q); y[1][1] = 2.0; 1.0)`, since `y[1]` can be the input `q`.
+    # In a line of a kernel the core itself refuses `(y = (x, q); y[1][1] = 2.0; 1.0)`, since `y[1]` can be the input `q`, and no other of these.
     made = try a_kernel(m, called ? "called(q)" : line) catch e
-        e isa LoadError && e.error isa ArgumentError || rethrow()
-        return :refused
+        !called && occursin("y[1][1]", write) && e isa LoadError && e.error isa ArgumentError && occursin("an input of the kernel", e.error.msg) || rethrow()
+        return :refused_by_the_core
     end
     verdict(made...)
 end
@@ -30,6 +30,6 @@ const INTO_IT = ["(u[1] = 2.0; 1.0)", "(u .= 2.0; 1.0)", "(u[1] += 1.0; 1.0)", "
     for write in writes, called in (false, true)
         v = verdict_of_a_write(read, write, called)
         # `v` says what is wrong, if something is.
-        @test (write, called, v) in ((write, called, :right), (write, called, :refused), (write, called, :throws))
+        @test (write, called, v) in ((write, called, :right), (write, called, :refused), (write, called, :throws), (write, called, :refused_by_the_core))
     end
 end
