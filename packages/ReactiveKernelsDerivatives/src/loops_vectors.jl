@@ -308,6 +308,7 @@ function copy_entries!(out, x)
     end
     out
 end
+writes_first!(copy_entries!)
 "Whether `a`, an array that the steps `made` of a pass give, takes a function that costs more than to read it."
 function is_costly(b::Builder, made, a)
     s = a isa Symbol ? get(made, a, nothing) : nothing

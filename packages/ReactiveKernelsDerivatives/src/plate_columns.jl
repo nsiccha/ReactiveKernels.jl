@@ -114,4 +114,5 @@ function add_at_column_entries!(out, i, c)
     end
     out
 end
+writes_first!(read_column_entries!, add_at_column_entries!)
 array_rule!(w::Sweep, ::typeof(column_entries), s::Statement, c) = give_update!(w, s.args[1], add_at_column_entries!, s.args[2], c)

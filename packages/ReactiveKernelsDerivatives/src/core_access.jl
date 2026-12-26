@@ -371,3 +371,16 @@ function keep_nothing!(functions...)
         @eval RK._body_known_module(::$(typeof(f))) = true
     end
 end
+
+"""
+Tell the core that these functions of the package, named with `!`, write into their first argument
+alone. It takes every argument of such a function as written if nothing is recorded, and gives the
+call a copy of each, on every call of the gradient. The record says which argument is written and
+returned. It is no source to translate: only the core's reading of what a call writes uses it.
+"""
+function writes_first!(functions...)
+    for f in functions
+        @eval RK._traceable_form(::Type{$(typeof(f))}, ::Val{:writes}) = ((:out, Expr(:..., :read)), :(out[1] = 0; out), $(@__MODULE__))
+    end
+end
+writes_first!(add_at!, add_if!, add_all!, column_dots!)

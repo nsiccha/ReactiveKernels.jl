@@ -957,3 +957,8 @@ function give_factored!(w::Sweep, A, s::Statement, c)
 end
 
 keep_nothing!(add_outer!, add_lower_outer!, add_upper_outer!, add_symmetric_outer!, add_symmetric_square!, add_squares!, add_entries!)
+writes_first!(copy_diagonal!, add_entries!, add_lower!, add_upper!, add_folded!, add_to_diagonal!, add_unit!, add_inverse_diagonal!,
+    add_outer!, add_lower_outer!, add_upper_outer!, add_diagonal_outer!, add_symmetric_outer!, add_symmetric_square!, add_squares!,
+    add_solved!, add_inverse!, factor_back!)
+# This one works in its second argument.
+ReactiveKernels._traceable_form(::Type{typeof(solve_both_sides!)}, ::Val{:writes}) = ((:U, :S), :(S[1] = 0; S), @__MODULE__)

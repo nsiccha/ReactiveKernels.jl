@@ -23,6 +23,7 @@ using Test
     include("stable.jl")
     include("axes.jl")
     include("matrices.jl")
+    include("what_is_written.jl")
     include("static.jl")
     include("run_over.jl")
     include("as_julia.jl")

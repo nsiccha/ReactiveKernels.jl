@@ -74,6 +74,8 @@ function add_at_extremum_along!(out, A, m, c, last, axis)
 end
 # Without this, `maximum(q[2:end])` in a loop makes both arrays anew in each pass.
 keep_nothing!(add_at_maximum!, add_at_minimum!)
+writes_first!(add_at_maximum!, add_at_minimum!, add_at_maximum_of_rows!, add_at_minimum_of_rows!,
+    add_at_maximum_of_columns!, add_at_minimum_of_columns!)
 ReactiveKernels.@traceable running_down(A) = cumsum(A; dims = 1)
 ReactiveKernels.@traceable running_across(A) = cumsum(A; dims = 2)
 # What `cumsum` hands back: an entry is in every total from its own place on.
@@ -145,6 +147,7 @@ function add_in_order!(out::AbstractMatrix, c)
     end
     out
 end
+writes_first!(add_running!, add_running_down!, add_running_across!, add_row_sums!, add_column_sums!, add_in_order!)
 # `value`, once `x` is known to have one number per row, or per column, of `A`.
 @inline with_rows_of(value, A, x) = (size(A, 1) == size(x, 1) || sizes_differ(A, x); value)
 @inline with_columns_of(value, A, x) = (size(A, 2) == size(x, 2) || sizes_differ(A, x); value)
