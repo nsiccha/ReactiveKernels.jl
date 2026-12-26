@@ -1178,7 +1178,7 @@ Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospec
         for index in 1:nfields(argtypes)
             bottom |= getfield(argtypes, index) === Union{}
         end
-        bottom ? Union{} : Base._return_type(f, Core.apply_type(Tuple, argtypes...))
+        bottom ? Union{} : _preparation_return_type(f, Core.apply_type(Tuple, argtypes...))
     catch
         Any
     end
