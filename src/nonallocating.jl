@@ -1778,7 +1778,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return _decompose_vcat_numbers(ctx, rawargs)
     if (f === Base.sum || f === Base.prod ||
         f === Base.minimum || f === Base.maximum) && length(rawargs) == 1
-        reduced = _decompose_singleton_reduction(ctx, rawargs[1])
+        reduced = _decompose_singleton_reduction(ctx, f, rawargs[1])
         reduced !== nothing && return reduced
     end
     product = length(rawargs) == 2 && _scale_operator(f)
@@ -3147,8 +3147,11 @@ end
 @inline _reduced_view(a, axes) = a
 
 # A scalar reduction (`sum`/`prod`/`minimum`/`maximum`) over a provably
-# single-element view is exactly that element — no summation algorithm runs, so
-# there is no rounding to preserve. Match `view(x, a:a, ...)` with every index
+# single-element view reads that element — no summation algorithm runs, so
+# there is no rounding to preserve. Under `sum` and `prod` the element goes
+# through `Base.reduce_first`, as in Julia: a small integer comes back as an
+# `Int` or `UInt`, and a `Bool` under `sum` as an `Int`. A float comes back as
+# it is, and then the read stays the plain one. Match `view(x, a:a, ...)` with every index
 # a syntactic `lo:lo` range over side-effect-free bounds (a Symbol or Number
 # used twice evaluates identically, and evaluates once in the rewritten form),
 # and only when the view call itself statically resolves to an array (so the
@@ -3157,7 +3160,7 @@ end
 # reduction decomposes normally. This is the packed-read spelling
 # `sum(view(unconstrained, i:i))` the query layer generates per scalar layout
 # entry, which otherwise boxes one view object per entry per call.
-function _decompose_singleton_reduction(ctx::_FusedDecomposition, raw)
+function _decompose_singleton_reduction(ctx::_FusedDecomposition, f, raw)
     raw isa Expr && raw.head === :call && length(raw.args) >= 3 || return nothing
     vcallee = raw.args[1]
     vcallee isa Symbol || return nothing
@@ -3202,7 +3205,11 @@ function _decompose_singleton_reduction(ctx::_FusedDecomposition, raw)
     tview isa DataType && tview <: AbstractArray || return nothing
     getexpr = Expr(:call, GlobalRef(Base, :getindex), dx[1], loexprs...)
     T = _static_type(Base.getindex, dx[2], lotypes...)
-    (getexpr, T)
+    op = f === Base.sum ? Base.add_sum : f === Base.prod ? Base.mul_prod : nothing
+    op === nothing && return (getexpr, T)
+    R = _static_type(Base.reduce_first, typeof(op), T)
+    R === T && isconcretetype(T) && return (getexpr, T)
+    (Expr(:call, GlobalRef(Base, :reduce_first), GlobalRef(Base, nameof(op)), getexpr), R)
 end
 
 function _decompose_broadcast(ctx::_FusedDecomposition, base::Symbol, rawargs,
