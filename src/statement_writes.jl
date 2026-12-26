@@ -275,8 +275,7 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
         merge!(scope.functions, inner.functions)
         return arrays
     elseif head === :do
-        ranges = _entry_ranges(_called_function(args[1].args[1], mod, values, scope), args[1], args[2])
-        return _follow_call!(found, args[1], _follow_function!(found, args[2], mod, values, scope, ranges), mod, values, scope)
+        return _follow_call!(found, args[1], args[2], mod, values, scope)
     elseif head === :call
         return _follow_call!(found, ex, nothing, mod, values, scope)
     elseif head === :. && Meta.isexpr(last(args), :tuple)
@@ -540,10 +539,16 @@ function _place_arrays!(found, target, mod, values, scope)
     _follow_writes!(found, target, mod, values, scope)::Vector{Symbol}
 end
 
-# A call; `passed` are the positions that the function of a `do` block writes into.
-function _follow_call!(found, call, passed, mod, values, scope)
+# A call, with its `do` block if present.
+function _follow_call!(found, call, block, mod, values, scope)
     callee = call.args[1]
+    # Computing the function can write or bind a name its arguments use.
+    # A literal function's body runs only after the arguments are evaluated.
+    literal = _is_function_expression(callee)
+    callee isa Expr && !literal && _follow_writes!(found, callee, mod, values, scope)
     f = _called_function(callee, mod, values, scope)
+    passed = block === nothing ? nothing :
+        _follow_function!(found, block, mod, values, scope, _entry_ranges(f, call, block))
     if passed === nothing
         if f === getindex && length(call.args) >= 2
             return _follow_index!(found, call.args[2], call.args[3:end], mod, values, scope)
@@ -562,10 +567,11 @@ function _follow_call!(found, call, passed, mod, values, scope)
         own = _follow_writes!(found, Meta.isexpr(a, :kw) ? a.args[2] : a, mod, values, scope)::Vector{Symbol}
         Meta.isexpr(a, (:kw, :parameters)) || push!(arrays, Meta.isexpr(a, :(...)) ? Symbol[] : own)
     end
-    isempty(arrays) && return Symbol[]
     write!(position) = checkbounds(Bool, arrays, position) ? (append!(found, arrays[position]); arrays[position]) : Symbol[]
-    if _is_function_expression(callee)
+    if literal
         _each(write!, _follow_function!(found, callee, mod, values, scope))
+        return Symbol[]
+    elseif isempty(arrays)
         return Symbol[]
     elseif _symbol_haskey(scope.arrays, callee)
         _each(write!, _symbol_get(scope.functions, callee, ()))

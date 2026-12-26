@@ -5147,7 +5147,7 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
         name = _assignment_symbol(stmt)
         name === nothing && continue
         rhs = stmt.args[2]
-        assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
+        assigned[name] == i && Meta.isexpr(rhs, :call, 2) &&
             rhs.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) || continue
         T = get(types, name, Any)
         # A preceding store can make this recipe shallow again. Propagate

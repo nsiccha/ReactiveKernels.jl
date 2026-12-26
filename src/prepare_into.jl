@@ -62,7 +62,7 @@ end
 # including its let bindings, then let the usual buffered lowering choose the
 # destination steps. This never rebuilds the selected plan or reruns a pass.
 const _IntoNumeric = Union{_NativeBroadcastNumber,Array{<:_NativeBroadcastNumber},BitArray}
-const _INTO_NUMERIC_CALLS = (+, -, *, /, min, max, abs, abs2, sqrt, exp, log,
+const _INTO_NUMERIC_CALLS = (+, -, *, /, min, max, abs, abs2, sqrt, exp, log, zero,
     copy, reverse, sort, sum, prod, minimum, maximum, cumsum, cumprod, length,
     size, zeros, ones, fill, vcat, hcat, _NONALLOC_LAZY_CALLEES..., _native_vcat, _native_mul,
     _native_broadcasted, _native_broadcast_materialize)
@@ -83,7 +83,7 @@ function _into_operand(ctx, ex, k)
         value = k.constants[j]
         value isa _IntoNumeric || return nothing
         name = gensym(:bound)
-        ctx.argmap[name], ctx.argtypes[name] = ex, typeof(value)
+        ctx.argmap[name], ctx.argtypes[name] = _traced_value!(ctx, (ex, typeof(value)))
         return name
     end
     Meta.isexpr(ex, :call) && !isempty(ex.args) || return nothing
@@ -169,7 +169,53 @@ _into_input_check(stmt, ctx) = Meta.isexpr(stmt, :call) &&
     first(stmt.args) == GlobalRef(@__MODULE__, :_input_check) &&
     all(a -> !(a isa Union{Symbol,Expr}) || haskey(ctx.argmap, a), @view stmt.args[2:end])
 
-function _into_scratch(k, direct, types, cache_apply)
+struct _IntoJoined{S,T,F}
+    f::F
+    ast::Expr
+end
+
+# Only a chain of total elementwise steps can give up all its buffers.
+# Keep input checks and bound reads. Recover the lazy broadcast trees that
+# _into_operand named to preserve evaluation order in the general case.
+function _into_joined(ctx, constants, ports, S, result)
+    length(ctx.ops) >= 2 && all(op -> op isa _MaterializeStep, ctx.ops) || return nothing
+    body = Expr(:block, ctx.stmts...)
+    prog = _StepProgram(ctx.ops, ctx.caches, ctx.cache_apply)
+    joined = _joined_context(prog, ctx.argtypes, Recipe[], constants, body,
+                             _nonalloc_table_definitions(body))
+    statements, steps = Any[], _JoinedNode[]
+    broadcasts = Dict{Symbol,Any}()
+    for stmt in ctx.stmts
+        if isempty(steps) && _into_input_check(stmt, ctx)
+            push!(statements, stmt)
+            continue
+        end
+        Meta.isexpr(stmt, :(=), 2) || return nothing
+        name, rhs = stmt.args
+        if _constant_slot(rhs) !== nothing
+            push!(statements, stmt)
+        elseif _joined_call(joined, rhs) !== nothing
+            broadcasts[name] = _rw_substitute(rhs, broadcasts)
+        else
+            node = _joined_step(joined, _rw_substitute(stmt, broadcasts))
+            node === nothing && return nothing
+            B = joined.type_of(node.value)
+            _cell_broadcast_tree_eltype(B, _task_world(), Any[]) === node.T || return nothing
+            push!(steps, node)
+        end
+    end
+    length(steps) == length(ctx.ops) && last(steps).name === result || return nothing
+    used = Set(v for node in steps for v in node.vectors)
+    all(node -> node.name in used, @view steps[1:end-1]) || return nothing
+    dst = gensym(:destination)
+    _joined_group!(statements, joined, steps, Set([result]); destination = dst)
+    push!(statements, Expr(:return, result))
+    ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, dst, ports...), Expr(:block, statements...))
+    f = compile(ast)
+    _IntoJoined{S,last(steps).T,typeof(f)}(f, ast)
+end
+
+function _into_lowering(k, direct, types, cache_apply)
     all(T -> isconcretetype(T) && T <: _IntoNumeric, types) || return nothing
     ast = k.ast
     Meta.isexpr(ast, :function, 2) || return nothing
@@ -201,19 +247,22 @@ function _into_scratch(k, direct, types, cache_apply)
        _into_direct_result(Base.promote_op(direct, types...))
         return nothing
     end
+    S = Tuple{types...}
+    joined = _into_joined(ctx, k.constants, ports, S, result)
+    joined === nothing || return joined
     push!(ctx.stmts, Expr(:return, result))
     buffered = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         _CACHES_ARG, _CACHE_APPLY_ARG, ports...), Expr(:block, ctx.stmts...))
-    S = Tuple{types...}
     kernel = NonAllocatingKernel{S}(compile(_nonallocating_body(buffered)), k.constants,
         Tuple(ctx.ops), Tuple(ctx.caches), cache_apply, k.inputs, k.outputs, k.plan, buffered)
     _IntoScratch{S,typeof(kernel)}(kernel, false)
 end
 
-struct _IntoWriter{K,B,S}
+struct _IntoWriter{K,B,S,J}
     program::K
     bound::B
     scratch::S
+    joined::J
 end
 
 """
@@ -228,8 +277,10 @@ Values use Julia's ordinary array element conversion when needed.
 
 A terminal native array broadcast can fill the destination directly. With
 MutatingFunctions loaded and concrete input types from exemplars or declared
-ports, a writer can reuse private buffers in straight-line dense numerical
-recipes before copying the result. Other recipes evaluate once and copy.
+ports, linked broadcasts of plain arithmetic on floating-point vectors
+can run in one loop directly into a dense vector of the result type.
+Other straight-line dense numerical recipes can reuse private buffers
+before copying the result. Other recipes evaluate once and copy.
 Array elements are copied shallowly, as with `copyto!`. A call that throws
 during a direct broadcast can leave a partially written destination.
 
@@ -280,8 +331,12 @@ function _prepare_into(k::PreparedKernel, bound, exemplars)
     else
         map(valtype, k.inputs)
     end
-    scratch = ext === nothing ? nothing : _into_scratch(k, direct, types, ext.cache_apply!)
-    _IntoWriter(direct, bound, scratch)
+    lowering = ext === nothing ? nothing : _into_lowering(k, direct, types, ext.cache_apply!)
+    # A joined writer already handles the direct write. Its fallback needs
+    # the complete ordinary result, including for a destination whose copyto!
+    # accepts an array but cannot store individual broadcast entries.
+    lowering isa _IntoJoined && return _IntoWriter(k, bound, nothing, lowering)
+    _IntoWriter(direct, bound, lowering, nothing)
 end
 
 @inline function (callable::_KernelSignatureCallable{<:_IntoWriter})(
@@ -293,7 +348,7 @@ end
 @inline function (w::_IntoWriter)(dst::AbstractArray, args::Vararg{Any,N}) where {N}
     _into_aliases(dst, (args, w.bound, w.program.constants, w.program.callables)) &&
         throw(ArgumentError("destination overlaps an input to the prepared kernel"))
-    _into_run!(w.scratch, w.program, dst, args)
+    _into_run!(w.joined === nothing ? w.scratch : w.joined, w.program, dst, args)
 end
 
 @inline _into_run!(scratch, ordinary, dst, args) = _write_result!(dst, ordinary(args...))
@@ -303,6 +358,13 @@ end
 _into_storage_overlap(dst, src) = _shares_storage(dst, src)
 _into_storage_overlap(dst::_ComparedArray, src) = _shares_storage(dst.array, src)
 const _IntoDense = Union{Array,SubArray{<:Any,<:Any,<:Array}}
+@inline function _into_run!(joined::_IntoJoined{S,T}, ordinary, dst::_IntoDense, args) where {S,T}
+    if args isa S && dst isa StridedVector{T} && !EnzymeCore.within_autodiff()
+        return joined.f(ordinary.constants, dst, args...)
+    end
+    _write_result!(dst, ordinary(args...))
+end
+
 @inline function _into_storage_overlap(dst::_IntoDense, src::_IntoDense)
     if isbitstype(eltype(dst)) && isbitstype(eltype(src)) &&
        (dst isa Array || Base.iscontiguous(dst)) && (src isa Array || Base.iscontiguous(src))

@@ -13,9 +13,9 @@ using ReactiveKernels, Test
 # lowering, `build_kernel` and gradient preparation from RK's image, so a
 # first small BRM model took minutes to its first gradient (snag
 # rkbrmi-small-mod-28bf1629). A fresh process prepares a gradient, then
-# defines each shape for a fresh type and counts the invalidated method
-# instances of ReactiveKernels' own methods.
-const _INVALIDATION_PROBE = raw"""
+# defines each shape for a fresh type and names ReactiveKernels' own methods
+# with an invalidated instance.
+const _INVALIDATION_PROBE = "using ReactiveKernels; include($(repr(joinpath(@__DIR__, "invalidation_owner.jl"))))\n" * raw"""
 using ReactiveKernels, DifferentiationInterface, Enzyme
 const RK = ReactiveKernels
 
@@ -52,7 +52,6 @@ copied(q, data) == prepare(guard_objective)(q, data) ||
 guard_predicate(x::Int) = x > 0
 RK._any_of(guard_predicate, Any[1, 2])
 
-rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && mi.def.module === RK
 # `extended`: the function of RK's own that `definition` adds a method to. Its
 # fallback's own instance always goes, because the new method now answers some
 # of that instance's calls; what counts is that no caller goes with it.
@@ -63,7 +62,8 @@ function invalidated(definition, extended = nothing)
     finally
         ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
     end
-    length(unique(filter(mi -> rk_owned(mi) && mi.def.name !== extended, log)))
+    owned = unique(filter(mi -> rk_owned(mi) && mi.def.name !== extended, log))
+    join(sort!(unique!(["$(mi.def.module).$(mi.def.name)" for mi in owned])), ", ")
 end
 
 shapes = Any[
@@ -146,18 +146,18 @@ end
     julia = Base.julia_cmd()
     command = `$julia --startup-file=no --project=$(Base.active_project()) -e $_INVALIDATION_PROBE`
     output = read(pipeline(command; stderr = stderr), String)
-    counts = Dict{String,Int}()
+    dropped = Dict{String,String}()
     for line in split(output, '\n')
         startswith(line, "SHAPE\t") || continue
-        _, name, n = split(line, '\t')
-        counts[name] = parse(Int, n)
+        _, name, methods = split(line, '\t')
+        dropped[name] = methods
     end
-    @test length(counts) == 24
-    # The count sees RK's own invalidated method instances at all.
-    @test get(counts, "control", 0) > 0
-    for (name, n) in counts
+    @test length(dropped) == 24
+    # The probe sees RK's own invalidated method instances at all.
+    @test occursin("ReactiveKernels._any_of", get(dropped, "control", ""))
+    for (name, methods) in dropped
         name == "control" && continue
-        @test (name, n) == (name, 0)
+        @test (name, methods) == (name, "")
     end
 end
 

@@ -350,6 +350,34 @@ check_argument(x) = nothing
     @test Base.invokelatest(prepare(first), 3.0) == 5.0
 end
 
+@testset "a staged native call reads lifted arguments by their recipe names" begin
+    RK = ReactiveKernels
+    slot = RK._build_call_expr(RK._KernelBuildCall(1, :vcat, (Any, Any, Any), (Any,)))
+    definition = :(pad(xs::Vector{Float64}) = begin
+        padded = $slot(-2.0, xs, 3.0)
+        return padded
+    end)
+    constructor = RK._stage_build(@__MODULE__, definition, 1)
+    # The caller knows the argument positions but not the generated port names.
+    call = Expr(:call, GlobalRef(Base, :vcat), gensym(:operand), :xs, gensym(:operand))
+    for xs in ([1.0, 4.0], Float64[])
+        spec = RK._replay_build(constructor, @__MODULE__, [(call, vcat)])
+        recipe = only(r for r in plan(spec).recipes if length(r.inputs) == 3)
+        @test RK._recipe_source_names(recipe) == recipe.source.args[2:end]
+        expected = vcat(-2.0, xs, 3.0)
+        @test prepare(spec)(xs) == expected
+
+        # The device rebuilds the operation from the recipe's source.
+        P, D = RK.Procedures, RK.ProceduresDevice
+        p = P.Procedure(:pad; inputs = [:xs => Vector{Float64}], outputs = (:padded,),
+                        body = [P.Call(:padded, KernelCallee(spec), :xs)])
+        m = D.prepare_device(p, 1; storage = D.storage_needed(p, xs))
+        out = zeros(length(expected), 1)
+        @test D.launch!(m, [-1], (out,), (reshape(xs, :, 1),)) == [0]
+        @test vec(out) == expected
+    end
+end
+
 @testset "a local plate source edit leaves the replay key intact" begin
     RK = ReactiveKernels
     slot = RK._build_call_expr(RK._KernelBuildCall(1, :child, (Float64,), (Float64,)))

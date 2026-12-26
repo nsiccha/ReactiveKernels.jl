@@ -254,7 +254,7 @@ data = model.prepare_data(dts=np.linspace(-0.2, 1.0, 7))
 grad = jax.grad(lambda a: model.kernel(a, **data))
 assert (7, 4) not in set(shapes(jax.make_jaxpr(grad)(0.75)))
 """)
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "trace.py"))`; dir); stdout, stderr))
         end
     end
 end

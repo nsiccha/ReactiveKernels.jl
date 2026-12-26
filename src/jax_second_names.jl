@@ -6356,7 +6356,7 @@ function _jax_check_statement_stores(ctx::_JaxContext, p::Plan, recipe::Recipe, 
     end
     for n in sort!(collect(live))
         n in lost || first(_jax_writes_given(_jax_kept_stores(a -> a.unseen === nothing, completed), n)) || continue
-        _jax_error("the statement `", _recipe_line(recipe), "` writes into `", n, "`, which the ",
+        _jax_error("the statement `", _authored_recipe_line(recipe), "` writes into `", n, "`, which the ",
                    "kernel reads afterwards. JAX emission translates each statement on its own, so ",
                    "the later one would read the old values: write into a copy, `copy(", n, ")`",
                    _jax_where(ctx))

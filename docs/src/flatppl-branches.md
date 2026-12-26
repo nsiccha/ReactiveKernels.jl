@@ -270,8 +270,8 @@ print(forward_src)
 The carry keeps its length in every step. One text serves every number of steps
 and states. `hmm_logdensity` and `hmm_log_weights_logdensity` of
 ReactiveKernelsDistributionKernels translate in the same way. Julia runs another
-recursion there, which stores its steps in a history. RK refuses these laws in
-a plate, and a transition matrix for each step.
+recursion there, which stores its steps in a history. Use one transition matrix
+for all steps.
 
 In `hmm_logdensity`, an initial or transition weight of zero can have a large
 derivative. For example, with initial weights `[1.0, 0.0]` and one row of log
@@ -279,6 +279,32 @@ emissions `[-701.0 0.0]`, the log density is `-701` and the derivative in the
 second weight is `exp(701)`. At `-710` that derivative overflows `Float64`.
 The log density stays finite, but other entries of the gradient can become
 `NaN`. Check the whole gradient for finite values before using it.
+
+## Start the law again for each series
+
+Use a plate for several nonempty series with the same initial weights and
+transition matrix. The series can have different lengths. In this example
+each row holds the log emission weights of one observation across the states.
+
+```@example flatppl_branches
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
+@kernel series_scores(y::Vector{Vector{Float64}}, mu::Vector{Float64},
+                      A::Matrix{Float64}, p::Vector{Float64}) = begin
+    scores = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
+series_data = (y=[[0.2, 0.4], [1.0]], mu=[0.0, 1.0],
+               A=[0.7 0.3; 0.0 1.0], p=[0.5, 0.5])
+scores_src = ReactiveKernels.flatppl_source(series_scores, series_data; want=:scores)
+@assert scores_src.dims == (2,)
+ReactiveKernels.flatppl_segments(series_data.y)
+```
+
+Pass this record as `y` in FlatPPL. One scan visits the rows in series order,
+starts from `p` at each boundary and returns the last score of each series.
+For log weights use `Laws.hmm_log_weights_logdensity(E, logA, logp)`.
 
 If a graph has several `@recipe` producers for a value, RK takes the cheapest
 one, as for a prepared kernel. A producer whose scan reads its own outputs

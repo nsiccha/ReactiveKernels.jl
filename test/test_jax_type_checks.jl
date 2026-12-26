@@ -158,7 +158,7 @@ for f in (m.kernel, jax.grad(m.kernel)):
     assert min(counts) > 0 and max(counts) <= 2 * min(counts), counts
     print('type-check trace equation counts:', counts)
 """)
-            @test success(`$RK_JAX_PYTHON $driver $path`)
+            @test rk_jax_passes(`$driver $path`)
         end
     end
 end
