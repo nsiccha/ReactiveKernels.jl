@@ -3625,7 +3625,7 @@ module FirstScope end
 module SecondScope end
 struct Scope{Owner,Flag} end
 @traceable apply_in(::Scope{FirstScope,false}, x) = exp.(x)
-@traceable apply_in(::Scope{SecondScope,false}, x) = -x
+@traceable apply_in(::Scope{SecondScope,false}, x) = 2.0 .* x
 @traceable scoped_read(x, i) = apply_in(Scope{FirstScope,false}(), x[i])
 @kernel selected(x::Vector{Float64}, i::Vector{Int}) = y = scoped_read(x, i)
 @kernel other_scope(x::Vector{Float64}, i::Vector{Int}) = y = apply_in(Scope{SecondScope,false}(), x[i])
