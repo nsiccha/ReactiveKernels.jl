@@ -29,9 +29,11 @@ are recorded in the git history only.
   the difference of two large numbers. With 1,000 times in seconds since 1970 the sum of
   `0.001 * (x - s)` had seven right digits, and with 10 times in nanoseconds it was 0.0 where
   Julia gives 1.792. The sum now has the digits that the plate's own loop has. A plate over
-  data that is passed at each call does one subtraction more per row for it, about 0.01 ns
-  each. A Normal or LogNormal density with one location for all rows gets faster, as its scale
-  now leaves the square there too: 64 ns instead of 116 ns for 1,000 rows.
+  data that is passed at each call does one subtraction more per row for it, about 0.01 ns.
+- **Fixed, wrong results:** two factors in a cell of a summed plate that differ only in the type
+  of a literal, `s + 1f0` and `s + 1.0`, are two numbers.
+- **Fixed:** a cell with many lines that each read the one before it twice compiles in a time
+  that grows with the number of lines. It doubled with each line.
 
 ## 0.2.368
 
