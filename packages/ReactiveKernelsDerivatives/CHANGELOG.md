@@ -490,6 +490,7 @@
   name of the function and took the result for a new array: after `w = c[All()]` a write into `c` or into `w` did not show in the other one, and value and
   slope were wrong without an error. The same held for `copy`, `similar`, `collect`, `+` and others. Such a write is refused now. So is `x .= v` for a `v`
   with a `copy` that is not Julia's, whose entries the gradient took: Julia does not call it there.
+- `sum(x .* r)` with a range `r` threw where the statement had written into entries of `x` before, and its slope was wrong for an `r` with such a `copy`.
 
 ## 0.1.1
 

@@ -124,6 +124,11 @@ const OF_JULIAS = quote
     Base.getindex(h::Held, k::Int) = h.v[k]
     # A copy that has other entries.
     Base.copy(h::Held) = 10 .* h.v
+    # Without memory, so that dots may read it.
+    struct Ramp <: AbstractVector{Float64}; n::Int; end
+    Base.size(r::Ramp) = (r.n,)
+    Base.getindex(r::Ramp, k::Int) = 1.0k
+    Base.copy(r::Ramp) = [10.0k for k in 1:r.n]
     Base.getindex(x::Vector{Float64}, ::Same) = x
     Base.similar(x::Vector{Float64}, ::Same) = x
     Base.:+(x::Vector{Float64}, ::Same) = x
@@ -184,4 +189,15 @@ end
         @test value ≈ plain(args...)
         @test close_to(slope, difference(plain, args, 1); tolerance = 1e-6)
     end
+end
+# The slope of all of `x` is the array of data itself, and the way back writes into its own copy of it.
+@testset "a slope that starts as $i: $line" for line in ("begin; x = q .* 1.0; x[1] = 2.0 * q[1]; sum(x .* i); end",
+            "begin; x = q .* 1.0; for k in 1:2; x[k] = 2.0 * q[k]; end; sum(x .* i); end"),
+        i in (HandedBack.Own.Ramp(3), HandedBack.Elsewhere.Ramp(3), 1.0:1.0:3.0, 1:3, [1, 2, 3], BitVector([true, false, true]))
+    kernel, plain = HandedBack.of(line, i)
+    args = ([2.0, 0.5, -1.0], Float64[], i)
+    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(args...)
+    @test value ≈ plain(args...)
+    @test close_to(slope, difference(plain, args, 1); tolerance = 1e-6)
+    @test args[3] == i
 end

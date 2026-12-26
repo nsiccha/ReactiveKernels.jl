@@ -92,8 +92,10 @@ function give_written!(w::Sweep, x::Symbol, c)
     if haskey(shadows.names, x) || w.inside.depth > 0
         push!(b.steps, StoreAll(shadow!(w, x), c))
     else
-        first_ones = is_array(atom_type(b, c)) ? Expr(:call, GlobalRef(Base, :copy), c) :
-            Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, c))
+        C = atom_type(b, c)
+        # `c` can be data. The copy of a range is one again, which nothing can be written into, and one that is not Julia's can have other entries.
+        first_ones = !is_array(C) ? Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, c)) :
+            copies_plainly(b, C) ? Expr(:call, GlobalRef(Base, :copy), c) : Expr(:., GlobalRef(Base, :identity), Expr(:tuple, c))
         push!(b.steps, Written(shadow_name!(b, shadows, x), first_ones, true))
     end
     nothing
