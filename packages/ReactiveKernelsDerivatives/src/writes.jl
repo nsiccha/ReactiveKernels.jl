@@ -667,11 +667,26 @@ function of_an_own_reduction!(given, b::Builder, f, ref, g, x)
         own = any(h -> runs_an_own_method(b, h, Any[G, typeof(op), T]), (mapreduce, mapfoldl))
         return own ? apply!(b, f, ref, Any[given(), x], false) : nothing
     end
-    # Of a tuple, `mapreduce` always goes on to `mapfoldl`.
-    x isa Parts && runs_an_own_method(b, mapfoldl, Any[G, typeof(op), T]) &&
-        refuse("`", nameof(f), "` of a tuple runs a method of yours for `mapfoldl`, which the gradient does not take")
+    # The gradient runs a `mapreduce` of the author's, and takes no `mapfoldl` of theirs.
+    own_fold(b, f, G, x) === mapfoldl && refuse_an_own_fold(b, f, G, x)
     runs_an_own_method(b, mapreduce, Any[G, typeof(op), T]) || return nothing
     apply!(b, mapreduce, reference!(b, mapreduce), Any[given(), reference!(b, op), x], false)
+end
+"""
+The one of Julia's `mapreduce` and `mapfoldl` for which a method of the author's runs in a `sum`, a `maximum` or a `minimum` of `g.(x)`,
+for a `g` of the type `G`, or `nothing`. The `mapreduce` of Julia's goes on to `mapfoldl` for a tuple, and for an array without an
+index of its own: a block view, a `Diagonal`, a triangle.
+"""
+function own_fold(b::Builder, f, G, x)
+    T = atom_type(b, x)
+    T <: AbstractArray || x isa Parts || return nothing
+    types = Any[G, typeof(reduces_with(f)), T]
+    runs_an_own_method(b, mapreduce, types) && return mapreduce
+    (x isa Parts || IndexStyle(T) !== IndexLinear()) && runs_an_own_method(b, mapfoldl, types) ? mapfoldl : nothing
+end
+function refuse_an_own_fold(b::Builder, f, G, x)
+    h = own_fold(b, f, G, x)
+    h === nothing || refuse("`", nameof(f), "` of a ", x isa Parts ? "tuple" : name_of_type(atom_type(b, x)), " runs a method of yours for `", nameof(h), "`, which the gradient does not take")
 end
 """
 Refuse a call that the gradient writes as `f(xs...)`, with operands of the types `types`, where

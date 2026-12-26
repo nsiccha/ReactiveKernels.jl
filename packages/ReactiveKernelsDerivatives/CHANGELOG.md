@@ -514,6 +514,10 @@
   method of yours for the dots of a power is asked for also where the dot is over a number,
   as in `3.0 .^ 3`. Value and slope were wrong without an error. A whole number to a
   negative power that has a name, `1^n`, is refused.
+- A method of yours for `Base.mapfoldl`, which Julia's `sum`, `maximum` and `minimum` come to
+  for a block view, a `Diagonal`, a triangle or a `Symmetric`, was not seen, nor one for
+  `Base.mapreduce` in `sum(x)` of an `x` that a loop fills, nor one for `^` in `x^n` with an
+  `n` that has a name. Value and slope were wrong without an error. All are refused now.
 
 ## 0.1.1
 

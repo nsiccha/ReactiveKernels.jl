@@ -145,7 +145,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     args = Any[whole!(b, a) for a in args]
     any(a -> a isa Column, args) && return call_with_columns!(b, f, ref, args, dotted; base)
     any(a -> a isa Each, args) && return call_in_cells!(b, f, ref, args; base)
-    if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol
+    if f === sum && b.forward && !dotted && length(args) == 1 && only(args) isa Symbol && own_fold(b, sum, typeof(identity), only(args)) === nothing
         total = sum_in_the_loop!(b, only(args))
         total === nothing || return total
     end
@@ -160,6 +160,9 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     b.forward || refuse_for_the_reverse(b, f, args, types, dotted)
     # A power of data runs what the author wrote for it, in a line of the kernel.
     dotted && !(b.forward && is_literal(f, args) && !is_active(b, args[1])) && refuse_dots_of_the_authors(b, by_julia(f, args, types)...)
+    # A `sum` of data runs what the author wrote for it, in a line of the kernel.
+    dotted || !(f in (sum, maximum, minimum)) || length(args) != 1 || b.forward && !is_active(b, only(args)) ||
+        refuse_an_own_fold(b, f, typeof(identity), only(args))
     value = dotted ? nothing : worked_out(f, args)
     value === nothing || return value
     if b.forward

@@ -38,6 +38,9 @@ const NAMED_LINES = [["$f(q[1]) * q[2]" for f in NUMBERS]; ["sum($f.(q) .* q)" f
     1^(-1) * q[1]
     (n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])
     (n = -1; 2.0^n * q[1])
+    (n = 2; sum(q .^ n) * q[1])
+    (n = 2; y = [1.1, 0.4, 0.6]; sum(y .^ n) * q[1])
+    (n = -1; y = [1.1, 0.4, 0.6]; sum(y .^ n) * q[1])
     q[1] < q[2] < q[3] ? q[1] * q[2] : q[3]
     q[1] > 0.0 && q[2] >= 0.0 ? q[1] * q[2] : q[3]
     !(q[1] > q[2]) || q[1] == 0.0 ? q[1] * q[2] : q[3]
@@ -52,6 +55,19 @@ const NAMED_LINES = [["$f(q[1]) * q[2]" for f in NUMBERS]; ["sum($f.(q) .* q)" f
     sum(q) / length(q)
     maximum(q)
     minimum(q)
+    (A = q * q'; sum(sin, view(A, 1:2, 1:2)) + maximum(abs2, view(A, 1:2, 1:2)))
+    (A = q * q'; sum(view(A, 1:2, 1:2)) * maximum(view(A, 1:2, 1:2)))
+    (A = q * q'; sum(abs2, Diagonal(q)) * maximum(abs2, Diagonal(q)))
+    sum(Diagonal(q)) * maximum(Diagonal(q))
+    (A = q * q'; sum(abs2, LowerTriangular(A)) * maximum(sin, LowerTriangular(A)))
+    (A = q * q'; sum(UpperTriangular(A)) * maximum(UpperTriangular(A)))
+    (A = q * q'; sum(sin, Symmetric(A)) * minimum(abs2, Symmetric(A)))
+    (A = q * q'; sum(Symmetric(A)) * minimum(Symmetric(A)))
+    (A = q * q'; sum(abs2, A) * maximum(A) * minimum(abs2, A) * sum(A))
+    sum(view(q, [1, 3])) * sum(sin, view(q, [1, 3]))
+    sum((q[1], q[2])) * maximum((q[1], q[3]))
+    sum(abs2, (q[1], q[2])) * sum(abs2, q')
+    (y = [1.1 0.4; 0.6 0.2]; sum(Symmetric(y)) * q[1] + sum(abs2, Symmetric(y)) * q[2])
     prod(q)
     dot(q, q)
     norm(q)
@@ -117,6 +133,18 @@ function beside_methods(check, m, f, define)
         foreach(x -> x.module === m && Base.delete_method(x), methods(f))
     end
 end
+"Run the text of the gradient `g`, a statement when what it reads is there, so that all its calls are in `SEEN`."
+function see_all!(found, m, g)
+    there, left = Dict{Symbol,Any}(:q => copy(AT)), collect(g.graph.recipes)
+    while !isempty(left)
+        k = findfirst(r -> all(x -> haskey(there, x.name), r.inputs), left)
+        k === nothing && error("a statement of the gradient reads what no other gives")
+        r = popat!(left, k)
+        text, names = names_in!(found, m, deepcopy(r.source)), collect(keys(there))
+        values = late(Core.eval(m, :(($(names...),) -> $text)), Any[there[n] for n in names]...)
+        length(r.outputs) == 1 ? (there[only(r.outputs).name] = values) : foreach((x, v) -> there[x.name] = v, r.outputs, values)
+    end
+end
 "Every variant of `line` with its verdict."
 function variants(line)
     m = a_module()
@@ -137,10 +165,8 @@ function variants(line)
     end
     g = try gradient_of(kernel) catch e; e isa GradientError ? (return rows) : rethrow() end
     empty!(SEEN)
-    for r in g.graph.recipes
-        text = names_in!(found, m, deepcopy(r.source))
-        try late(Core.eval(m, :(q -> $text)), copy(AT)) catch end
-    end
+    try late(Core.eval(m, :(q -> $(names_in!(found, m, Meta.parse(line))))), copy(AT)) catch end
+    see_all!(found, m, g)
     late(plain, copy(AT))
     world = Base.get_world_counter()
     for (f, types) in collect(SEEN)
@@ -148,6 +174,12 @@ function variants(line)
         xs = [Symbol(:x, k) for k in eachindex(types)]
         define() = Core.eval(m, :((::$(typeof(f)))($([:($x::$T) for (x, T) in zip(xs, types)]...)) = $other($(Base.invoke_in_world)($world, $f, $(xs...)))))
         push!(rows, "a method for `$(nameof(f))($(join(types, ", ")))`" => try beside_methods(() -> verdict(kernel, plain), m, f, define) catch e; e isa ErrorException ? :throws : rethrow() end)
+    end
+    # Where these go on to.
+    folded = unique(last(types) for (f, types) in SEEN if f in (sum, maximum, minimum) && last(types) <: Union{AbstractArray,Tuple})
+    for T in folded, h in (mapreduce, mapfoldl)
+        define_fold() = Core.eval(m, :(Base.$(nameof(h))(f, op, x::$T; kw...) = 7.0))
+        push!(rows, "a method for `$(nameof(h))` over a $T" => beside_methods(() -> verdict(kernel, plain), m, h, define_fold))
     end
     for (f, dots) in found
         if f === Base.literal_pow
@@ -166,7 +198,7 @@ function variants(line)
 end
 
 # These lines are refused as they stand.
-const NOT_TAKEN = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
+const NOT_TAKEN = ("(y = [1.1 0.4; 0.6 0.2]; sum(Symmetric(y)) * q[1] + sum(abs2, Symmetric(y)) * q[2])", "sum((q[1], q[2])) * maximum((q[1], q[3]))", "(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
     "(x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))", "sum(reverse(q) .* q)", "q[end] * q[begin]", "sum(fill(q[1], 3) .* q)")
 @testset "each name of Julia's with another meaning: $line" for line in strip.(NAMED_LINES)
     rows = variants(line)
