@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7
+
+- `flatppl_source` now resolves a module used as a type parameter in a
+  recorded helper. A tag such as `Scope{MyModule, false}()` selects the
+  Julia method without adding an input to the FlatPPL program.
+
 ## 0.1.6
 
 - `flatppl_source` accepts a nonempty `Matrix{Int}` as an input. A plate can

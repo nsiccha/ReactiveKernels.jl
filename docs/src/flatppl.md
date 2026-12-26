@@ -45,6 +45,8 @@ For eager `ifelse(flag, x, y)`, use a Boolean literal or bind a scalar
 `Bool` as `booleans`. A `Vector{Bool}` or `BitVector` supplies one flag per cell.
 An input such as `Val(:exp)`, whose type has one value, selects a method
 during translation and does not appear in `src.inputs`.
+The same applies to a tag constructed in a recorded helper. For example,
+in `Scope{MyModule, false}()` both the module and the flag select the method.
 Pass the actual index data so the emitter can check one-based bounds.
 For real draws, types and shapes suffice. Emit again for each binding.
 The same function handles different row counts.
