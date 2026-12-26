@@ -1723,6 +1723,7 @@ function _jax_assign!(ctx::_JaxContext, lhs, rhs)
     end
     v = _jax_with_target(() -> _jax_expr(ctx, rhs), ctx, rhs, name)
     shared === nothing || _host_returned_array!(ctx, v, shared)
+    ctx.host !== nothing && name isa Symbol && (v = _host_next_pass(ctx, name, rhs, v))
     _jax_destructure!(ctx, lhs, v)
     v
 end
@@ -8715,7 +8716,11 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         op = _JAX_INFIX[f]
         length(args) == 1 && f === (-) &&
             return _jax_elementwise_result(f, args, _py_negate(args[1].code))
-        length(args) == 1 && f === (+) && return args[1]
+        # `+v` of an `Array` is a new one, which a store may go into. Of a view it is the view,
+        # whose type here is that of an array.
+        length(args) == 1 && f === (+) && return ctx.host !== nothing && args[1].T isa Type && args[1].T <: Array &&
+            !(args[1].code in ctx.host.viewed) ?
+            _PyVal(_py_atom(args[1].code) * ".copy()", args[1].T, true) : args[1]
         length(args) >= 2 || return nothing
         f in ((+), (-)) && all(a -> _jax_is_array(a.T), args) &&
             return _jax_array_arithmetic(ctx, f, args)
@@ -12049,12 +12054,19 @@ end
 function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, referenced)
     excluded = referenced .| _jax_translation_only.(scalars)
     # `f.(Ref(v), 1:3)`: each call has the whole array, as the one before it left it.
-    if ctx.host === nothing && f isa _JaxLambda && any(referenced)
+    # And with `f.(rows)` each call has a row, whose entries NumPy's `vectorize` would give one by one.
+    rows = Bool[!skipped && _jax_is_array(a.T) for (skipped, a) in _zip(excluded, scalars)]
+    if ctx.host === nothing && f isa _JaxLambda && (any(referenced) || any(rows))
         written = _jax_written_names(f.body, Set{Symbol}(f.params), _jax_lambda_callee(f), _jax_written_arguments(ctx),
                                      Dict{Symbol,Vector{Int}}())
         for (p, ref) in _zip(f.params, referenced)
             ref && p in written && _jax_error("a broadcast gives `", p, "` whole to each call of a local function (`Ref`), ",
                 "and the function writes into it. JAX emission has no translation of that: write into the array in a loop",
+                _jax_where(ctx))
+        end
+        for (p, row) in _zip(f.params, rows)
+            row && p in written && _jax_error("a broadcast calls a local function for each array in `", p, "`, and the function ",
+                "writes into it. JAX emission has no translation of that: define the function with `@traceable`, or use a loop",
                 _jax_where(ctx))
         end
     end

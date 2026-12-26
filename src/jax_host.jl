@@ -73,13 +73,16 @@ mutable struct _HostState
     loops::Vector{_HostLoop} # the loops around the statement, from the outside in
     replaced::Set{String} # parameters that get another array in a statement of the body itself,
                          # and through which no store reaches the caller's
+    passed::Set{String}  # names that a loop around the statement stores into in its next pass:
+                         # a new array bound to one is copied (`_host_next_pass`)
+    viewed::Set{String}  # the code of each `view`, and the names bound to one: `+v` gives it back
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
                _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
-               _HostLoop[], Set{String}())
+               _HostLoop[], Set{String}(), Set{String}(), Set{String}())
 # What `h` knows, to go back to after a translation that is thrown away.
 _host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
                                     for k in 1:fieldcount(_HostState)]
@@ -411,7 +414,10 @@ end
 # The same of the slice `v = x[...]`. An index array gathers a new array already.
 function _host_slice(ctx::_JaxContext, x::_PyVal, v::_PyVal)
     ctx.host !== nothing && _host_is_numeric_array(x.T) || return v
-    ctx.host.views && return _host_view!(ctx, x, v)
+    if ctx.host.views
+        _host_is_numeric_array(v.T) && push!(ctx.host.viewed, v.code)
+        return _host_view!(ctx, x, v)
+    end
     occursin(':', v.code) || occursin("ravel(", v.code) ? _host_detached(ctx, x, v) : v
 end
 # And of `v = f.(x)`, where NumPy hands back `x` itself: `Float64.(x)` and
@@ -1421,6 +1427,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
         listed = true
     end
     name = _host_name!(ctx, lhs)
+    v.code in h.viewed && push!(h.viewed, name)
     flipped = match(r"^j?np\.transpose\(([A-Za-z_][A-Za-z_0-9]*)\)$", v.code)
     deep = _host_fresh_elements(v.code) || v.code in h.deep
     owned = deep || _host_fresh(v.code) || v.code in h.safe || !isempty(view) && v.code == view ||
@@ -1507,6 +1514,8 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     stores && _host_check_unclear!(ctx, s)
     stores && _host_check_names!(ctx, s, owned)
     owned && return v
+    _host_is_record(v) && _jax_error("a store into an array that the record `", _host_shown(ctx, s), "` holds, by a function ",
+        "that is given the record, has no host translation: give the function the array", _jax_where(ctx))
     _host_copying!(ctx.host, v.code, :own)
     name = _host_name!(ctx, s)
     _jax_emit!(ctx, name * " = " * _host_own_code!(ctx, name, v.code, :own, v.code * ".copy()"))
@@ -2292,6 +2301,32 @@ function _host_body!(ctx::_JaxContext, body)
         ctx.host.depth -= 1
     end
 end
+# The names that a loop's `body` stores into: the next pass stores into what they get in this one.
+function _host_passed!(ctx::_JaxContext, body)
+    names = filter!(s -> _host_holds_numbers(ctx, s) && ctx.locals[s].code in ctx.host.safe, first(_host_targets((body,))))
+    _each(s -> push!(ctx.host.passed, ctx.locals[s].code), _host_written_names(ctx, body, names))
+end
+_host_holds_numbers(ctx::_JaxContext, s) =
+    haskey(ctx.locals, s) && !_jax_translation_only(ctx.locals[s]) && _host_is_numeric_array(ctx.locals[s].T)
+# `v`, the value of `rhs`, for such a name `s`. In `v[1] = 0.0; v = x[1:4]` it is a new array, and a
+# part of `x` in NumPy, so it is copied. `v = w` gives the array of `w`, which the store has to reach.
+function _host_next_pass(ctx::_JaxContext, s::Symbol, rhs, v::_PyVal)
+    h = ctx.host
+    !h.views && _host_holds_numbers(ctx, s) && ctx.locals[s].code in h.passed && !_jax_translation_only(v) &&
+        _host_is_numeric_array(v.T) && !_host_fresh(v.code) && !(v.code in h.safe) || return v
+    callee = head -> _jax_call_callee(ctx, head)
+    known(a) = a isa Symbol ? _host_holds_numbers(ctx, a) : _host_gives_new(ctx, callee(a.args[1]))
+    _jax_new_array(rhs, callee, false, known) ? _PyVal(_py_atom(v.code) * ".copy()", v.T, true) : v
+end
+# Whether the array that the function `f` returns is always a new one, `part(x) = x[1:4]`.
+function _host_gives_new(ctx::_JaxContext, f)
+    f isa Function || return false
+    get!(ctx.mod.helper_names, (:gives_new, objectid(f), f)) do
+        sources = _jax_recorded_sources(f)
+        isempty(sources) || _any_of(s -> s[4]::Bool, sources) ? false :
+            _all_of(found -> found[4]::Bool, _jax_returned_arguments!(_AnyTable(), f, _jax_written_arguments(ctx)))
+    end::Bool
+end
 function _host_loop_body!(ctx::_JaxContext, body)
     _jax_hide_body_locals!(ctx, body)
     _host_body!(ctx, body)
@@ -2333,7 +2368,8 @@ function _host_for(ctx::_JaxContext, ex, wanted, inner)
     loop = _host_loop!(ctx, specs, body, wanted, inner)
     before, first_line = copy(ctx.locals), length(ctx.scope.lines) + 1
     facts = _host_facts(ctx.host)
-    indent = ctx.scope.indent
+    indent, copied = ctx.scope.indent, copy(ctx.host.passed)
+    _host_passed!(ctx, body)
     try
         for spec in specs
             _jax_emit!(ctx, _host_iteration!(ctx, spec) * ":")
@@ -2343,7 +2379,7 @@ function _host_for(ctx::_JaxContext, ex, wanted, inner)
         _host_loop_body!(ctx, body)
     finally
         filter!(l -> l !== loop, ctx.host.loops)
-        ctx.scope.indent = indent
+        ctx.scope.indent, ctx.host.passed = indent, copied
     end
     tried, wanted = wanted, union(wanted, loop.wanted)
     isempty(ctx.host.loops) || (last(ctx.host.loops).inner[ex] = (wanted, inner))
@@ -2383,12 +2419,14 @@ function _host_while(ctx::_JaxContext, ex)
         _jax_emit!(ctx, "    if not (" * condition.code * "):")
         _jax_emit!(ctx, "        break")
     end
-    facts = _host_facts(ctx.host)
+    facts, copied = _host_facts(ctx.host), copy(ctx.host.passed)
+    _host_passed!(ctx, body)
     ctx.scope.indent += 1
     try
         _host_loop_body!(ctx, body)
     finally
         ctx.scope.indent -= 1
+        ctx.host.passed = copied
     end
     after = _host_loop_locals(ctx, before, body)
     empty!(ctx.locals); merge!(ctx.locals, after)
@@ -2406,6 +2444,7 @@ function _host_nested_state(ctx::_JaxContext, names)
     _host_inside!(host, h)
     host.views = h.views
     host.missed, host.grown = h.missed, h.grown
+    union!(host.viewed, h.viewed)
     # It stores into an array of that frame as the frame itself does.
     union!(host.safe, h.safe); union!(host.deep, h.deep)
     union!(host.outside, h.outside, (l.code for l in values(ctx.locals) if !_jax_translation_only(l)))
@@ -3920,6 +3959,20 @@ function _host_given_functions(ctx::_JaxContext, names, args, body)
     names, args
 end
 
+# `f(o.v)`, where `f` writes into its argument and `o` is a record that this function was given.
+# The caller may read `o.v` afterwards, and nothing here tells it of the store. `s` is the name
+# of the array in this frame, `value for argument` of the call.
+_host_is_record(v::_PyVal) = !_jax_translation_only(v) && v.T isa Type && isstructtype(v.T) &&
+    !(v.T <: Union{AbstractArray,AbstractDict,AbstractSet,Number,AbstractString,Nothing,Function,Type})
+function _host_check_lent!(ctx::_JaxContext, f, s::Symbol)
+    ex = _host_shown(ctx, s)
+    Meta.isexpr(ex, (:ref, :.)) && !(ex.head === :ref && _any_of(_jax_written_slice, ex.args[2:end])) || return
+    root = _jax_path_root(ex)
+    root isa Symbol && haskey(ctx.locals, root) && _host_is_record(ctx.locals[root]) && ctx.locals[root].code in ctx.host.params || return
+    _jax_error("the helper `", f, "` writes its argument `", ex, "` in place, an array of the record `", root, "` that this function ",
+               "was given. This has no host translation: the caller may read the array afterwards (give the function the array itself)",
+               _jax_where(ctx))
+end
 # The caller's side of a helper that writes argument `v` in place (`kind`:
 # `:own` by index, `:deep` its elements by index, `:list` grown, `:deep_list` both): a local is
 # made the caller's own (a list, to grow) and passed itself, so the write
@@ -3930,6 +3983,7 @@ function _host_mutable_argument!(ctx::_JaxContext, f, v::_PyVal, kind::Symbol)
         _jax_translation_only(l) && continue
         l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code ||
             continue
+        _host_check_lent!(ctx, f, s)
         _host_check_call!(ctx, s, l.code in ctx.host.safe && (!(kind in (:list, :deep_list)) || l.code in ctx.host.lists) &&
                                   (!(kind in (:deep, :deep_list)) || l.code in ctx.host.deep))
         if kind in (:list, :deep_list)

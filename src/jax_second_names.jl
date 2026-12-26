@@ -963,17 +963,20 @@ end
 const _JAX_NEW_ARRAYS = (copy, deepcopy, collect, similar, sort, reverse, map, filter, unique, cumsum, cumprod, accumulate,
                          diff, permutedims, repeat, vcat, hcat, cat, zeros, ones, fill, -, /)
 # With `entries` its entries are new too, as those of `2 .* a` are for a vector of arrays.
-function _jax_new_array(ex, callee, entries)
+# `known(a)`: whether the name `a` is known to have an array of numbers, so that `a[r]` is none of
+# its entries, or the call `a` to give a new one.
+function _jax_new_array(ex, callee, entries, known = Returns(false))
     ex isa Expr || return false
-    ex.head === :if && length(ex.args) == 3 && return _all_of(v -> _jax_new_array(v, callee, entries), ex.args[2:3])
-    ex.head === :block && return !isempty(ex.args) && _jax_new_array(last(ex.args), callee, entries)
+    ex.head === :if && length(ex.args) == 3 && return _all_of(v -> _jax_new_array(v, callee, entries, known), ex.args[2:3])
+    ex.head === :block && return !isempty(ex.args) && _jax_new_array(last(ex.args), callee, entries, known)
     ex.head === :call && ex.args[1] in (:.+, :.-, :.*, :./, :.^) && length(ex.args) > 2 && return true
     f = ex.head === :call ? callee(ex.args[1]) : nothing
     f === (-) || _any_of(g -> g === f, (+, *, /)) && length(ex.args) > 2 ? (return true) : entries && return false
     ex.head in (:comprehension, :typed_comprehension, :vect, :vcat, :hcat, :typed_vcat, :typed_hcat) && return true
     ex.head === :. && return Meta.isexpr(ex.args[2], :tuple)
-    ex.head === :ref && return _any_of(i -> i === :(:) || Meta.isexpr(i, :call) && _jax_colon_name(i.args[1]), ex.args[2:end])
-    ex.head === :call && (ex.args[1] isa Symbol && _jax_dotted_operator(ex.args[1]) || _any_of(g -> g === f, _JAX_NEW_ARRAYS))
+    ex.head === :ref && return ex.args[1] isa Symbol && known(ex.args[1]) || _any_of(i -> i === :(:) || Meta.isexpr(i, :call) && _jax_colon_name(i.args[1]), ex.args[2:end])
+    ex.head === :call && (ex.args[1] isa Symbol && _jax_dotted_operator(ex.args[1]) || _any_of(g -> g === f, _JAX_NEW_ARRAYS) ||
+        length(ex.args) == 2 && _any_of(g -> g === f, (+, identity, float, vec)) && _jax_new_array(ex.args[2], callee, entries, known) || known(ex))
 end
 # Whether every value that `ex` gives the variable `a` is a new array.
 function _jax_only_new(ex, a, callee, entries)
@@ -3017,7 +3020,7 @@ function _jax_calls_unnamed(ex, callee)
 end
 
 # Functions whose result is a number, or an array that shares memory with nothing.
-# `+(a)` and `*(a)` are `a` itself, and `argmax(f, r)` is an entry of `r`.
+# `+(a)` of a view and `*(a)` are `a` itself, and `argmax(f, r)` is an entry of `r`.
 const _JAX_NEW_VALUES = (_JAX_SHAPE_READERS..., +, -, *, /, \, ^, %, ÷, div, rem, mod, zeros, ones, trues, falses, :,
     range, LinRange, ==, !=, <, <=, >, >=, !, ===, !==, isless, isequal, exp, exp2, exp10, expm1, log, log2, log10, log1p, sqrt,
     cbrt, abs, abs2, sign, floor, ceil, round, trunc, inv, hypot, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh,

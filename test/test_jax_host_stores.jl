@@ -808,6 +808,42 @@ foreach(on_the_host, (rows_added, rows_scaled, rows_dotted, numbers_of_rows, one
 foreach(on_the_host, (whole_numbers, converted, fraction_in_a_store, fraction_in_an_entry, fraction_added,
                       fraction_in_a_row, fraction_converted, too_large, past_int64, not_a_number, two_as_bool, too_long))
 
+# `v` gets a new array, which the next pass of the loop stores into. In NumPy `x[1:4]` is a part of
+# `x`. Where `v` gets the array of another name, the store has to reach that name.
+@traceable slice_for_the_next_pass(x) = begin v = zeros(4); for i in 1:2; v[4] = 0.0; v = x[1:4]; end; x[4] + 10v[1] end
+@traceable slice_for_a_helper(x) = begin v = 2 .* x; for q in v; last_zero!(v); v = x[1:4]; end; x[4] end
+@traceable first_four(a) = a[1:4]
+@traceable the_same(a) = a
+@traceable slice_of_a_function(x) = begin v = zeros(4); for i in 1:2; v[4] = 0.0; v = first_four(x); end; x[4] end
+@traceable array_of_a_function(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = the_same(w); end; w[4] end
+@traceable slice_in_a_while(x) = begin v = 2 .* x; k = 0; while k < 2; k += 1; last_zero!(v); v = x[1:4]; end; x[4] end
+@traceable slice_in_one_branch(x) = begin v = zeros(4); for i in 1:3; v[4] = 0.0; if i == 1; v = x[1:4]; else; v = 2 .* x; end; end; x[4] + v[4] end
+@traceable slice_or_another_name(x) = begin
+    w = 3 .* x; v = zeros(4); for i in 1:3; v[4] = 7.0; if i == 1; v = x[1:4]; else; v = w; end; end; w[4] + 10x[4]
+end
+@traceable moving_window(x) = begin w = zeros(2); s = 0.0; for i in 1:3; w[1] += 1.0; s = 2s + w[1]; w = x[i:i+1]; end; s + sum(x) end
+@traceable column_for_the_next_pass(x) = begin
+    A = [x[i] * j for i in 1:4, j in 1:2]; c = zeros(4); for j in 1:2; c .+= 1.0; c = A[:, j]; end; sum(A) + c[1]
+end
+@traceable name_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = w; end; w[4] end
+@traceable row_for_the_next_pass(x) = begin
+    rows = [2 .* x, 3 .* x]; v = zeros(4); for i in 1:2; v[4] = 7.0; v = rows[i]; end; rows[1][4] + 10rows[2][4]
+end
+@traceable view_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = view(w, 1:4); end; w[4] end
+@traceable views_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); @views for i in 1:2; v[4] = 7.0; v = w[1:4]; end; w[4] end
+foreach(on_the_host, (slice_for_the_next_pass, slice_for_a_helper, slice_of_a_function, array_of_a_function, slice_in_a_while, slice_in_one_branch,
+                      slice_or_another_name, moving_window,
+                      column_for_the_next_pass, name_for_the_next_pass, row_for_the_next_pass, view_for_the_next_pass,
+                      views_for_the_next_pass))
+
+# `+v` of an array is a new array, and of a view the view itself.
+@traceable plus_of_an_argument(a) = begin a = +a; a[1] = 9.0; a[2] end
+@traceable plus_in_a_helper(x) = begin v = 2 .* x; y = plus_of_an_argument(v); y + v[1] end
+@traceable plus_of_a_vector(x) = begin v = 2 .* x; w = +v; w[1] = 9.0; v[1] + 10w[1] end
+@traceable plus_of_a_matrix(x) = begin A = [x[i] * j for i in 1:4, j in 1:2]; B = +A; B[1, 1] = 9.0; A[1, 1] + 10B[1, 1] end
+@traceable plus_of_a_view(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = +(view(w, 1:4)); end; w[4] end
+foreach(on_the_host, (plus_in_a_helper, plus_of_a_vector, plus_of_a_matrix, plus_of_a_view))
+
 @testset "stores in prepare_data give Julia's results" begin
     rk_jax_test_cases(CASES)
 end
@@ -1097,7 +1133,16 @@ end
     rows = [2 .* x, 3 .* x]; s = 0.0; for r in rows; for q in r; s = 2s + q; last_zero!(r); end; end; s + rows[1][4] + 10rows[2][4]
 end
 @traceable read_beside_a_dotted_call(x) = begin rows = [copy(x) for k in 1:2]; r = rows[2]; y = first_as_eight!.(rows); y[1] + 10rows[1][1] + 100r[1] end
-@testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row, looped_over_an_entry, read_beside_a_dotted_call)
+# A function that is given a record writes into an array that the record holds.
+@traceable into_a_record(o) = first_as_nine!(o.v)
+@traceable into_an_entry(o) = first_as_nine!(o[1])
+@traceable record_written_by_a_helper(x) = begin o = (; v = 2 .* x); into_a_record(o) + 10o.v[1] end
+@traceable tuple_written_by_a_helper(x) = begin o = (2 .* x, 1.0); into_an_entry(o) + 10o[1][1] end
+@traceable records_written_in_a_broadcast(x) = begin rs = [(m = 2 .* x, s = 1.0), (m = 3 .* x, s = 2.0)]; (r -> first_as_nine!(r.m)).(rs); rs[1].m[1] end
+# NumPy's `vectorize` gave the local function the numbers of a row, one by one.
+@traceable rows_written_by_a_local_function(x) = begin rows = [2 .* x, 3 .* x]; f = q -> (q[1] = 9.0; q[2]); y = f.(rows); y[1] + 10y[2] end
+@testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row, looped_over_an_entry, read_beside_a_dotted_call,
+        record_written_by_a_helper, tuple_written_by_a_helper, records_written_in_a_broadcast, rows_written_by_a_local_function)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

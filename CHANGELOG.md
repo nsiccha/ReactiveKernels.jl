@@ -121,6 +121,10 @@ are recorded in the git history only.
   `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, also after
   `v = float(v)`, which is the same array, and `for q in vec(A)` over those from before a store
   into `A`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: in a loop such as
+  `for i in 1:2; v[4] = 0.0; v = x[1:4]; end` the second pass stored into `x`, because a slice
+  in NumPy shares the memory of its array. `v` gets a copy there now, as in Julia, also where a
+  function returns the slice.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.
