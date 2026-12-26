@@ -724,6 +724,8 @@ function brought_back!(w::Sweep, read::Set{Symbol})
     known = Set{Symbol}((l.position,))
     steps, kept, rooms = Any[], Tuple{Symbol,Symbol}[], Any[]
     function runs_again(s::Statement)
+        # What the pass has written into since is no longer what this step gave.
+        s.name in written && return false
         (s.f === getindex || s.f === view) && return stays_readable(w, s)
         any(f -> f === s.f, (length, size, axes, eachindex, firstindex, lastindex)) && return true
         cheap = s.f isa Type || any(f -> f === s.f, AGAIN) || s.f === (^) && s.args[2] isa Int && 0 <= s.args[2] <= 3 ||
@@ -764,7 +766,7 @@ function brought_back!(w::Sweep, read::Set{Symbol})
             # A condition or an index: rather than it, the numbers it comes from are kept.
             bring_args!(s, s.args)
             push!(steps, s)
-        elseif is_array(b.types[a]) && s isa Statement && makes_again(s.f) &&
+        elseif is_array(b.types[a]) && s isa Statement && makes_again(s.f) && !(a in written) &&
                 (s.f === getindex ? stays_readable(w, s) || is_whole_again(s) : !any(in(written), s.args))
             column = is_costly(b, made, a) ? keep_column!(w, rooms, l, a, length_before(w, rooms, a)) : nothing
             column === nothing || return (append!(steps, column); push!(known, a))
@@ -816,10 +818,13 @@ function keep!(b::Builder, steps, kept, l::Loop, a::Symbol)
     push!(steps, Written(a, Expr(:ref, array, l.position), false))
 end
 
-"Whether the entry that the step `s` of a pass read is still in its array when the loop runs backwards."
+"Whether what the step `s` of a pass read is still in its array when the loop runs backwards."
 function stays_readable(w::Sweep, s::Statement)
     x, shadows = s.args[1], w.inside.shadows
     x in shadows.passing && return false
+    # A list of indices that is written into after `x[k]` says other entries by then.
+    lists = Any[i for i in s.args[2:end] if i isa Symbol && i in shadows.written]
+    isempty(lists) || isdisjoint(lists, written_after(w.inside, s)) || return false
     # A column of `columns` is written once, before anything reads it.
     is_columns(w.b, x) || !(x in shadows.written) || !(x in written_after(w.inside, s)) || keeps_entry(w, s, s)
 end
