@@ -25,6 +25,9 @@ three_at_once(z) = (s = 0.0; for (i, (a, b)) in enumerate(zip(z, 2z)); s += i * 
 with_a_branch(z) = (s = 0.0; n = 0; for x in z; if x > 0; s += x; elseif x < -1; n += 1; else; s -= x; end; end; s * n)
 # `continue` is an `if` with an `else` in lowered code.
 goes_on(z) = (s = 0.0; for x in z; x < 0 && continue; s += x; end; s)
+# The inner loops copy the variables of the outer ones for each pass.
+several_heads(z) = (s = 0.0; for i in 1:2, x in z; s += i * x; i += 1; end; s)
+three_heads(z) = (s = 0.0; for i in 1:2, j in 1:i, (k, x) in enumerate(z); i += 1; s += x * i * j - k; j = 0; end; s)
 fills(z) = (y = zeros(length(z), 2); for i in 1:length(z); y[i, 1] = z[i]; y[i, 2] = y[i, 1] * i; end; y)
 one_after_another(z) = (s = 0.0; for x in z; s += x; end; for x in 1:3; s *= x; end; s)
 sets_its_variable(n) = (s = 0; for i in 1:n; s += i; i = 10i; s += i; end; s)
@@ -64,16 +67,17 @@ const TAKEN = [
     (set_in_some, (Z,), 1), (set_in_the_outer, (Z,), 2), (in_bounds, (Z,), 1), (value_before, (Z, 3.0), 1),
     (gives_nothing, (zeros(3),), 1), (in_an_arm, (Z, 2.0), 1), (in_an_arm, (Z, -2.0), 1), (shadows, (Z,), 2),
     (chooses_behind, (Z,), 1), (chooses_behind, ([3.0],), 1), (returns_before, (Z,), 1), (returns_before, (Float64[],), 1),
-    (splatted, (1.0, 2.5), 1),
+    (splatted, (1.0, 2.5), 1), (several_heads, (Z,), 2), (several_heads, (Float64[],), 2), (three_heads, (Z,), 3),
 ]
 
 counted(n) = (s = 0; while s < n; s += 2; end; s)
 stops(z) = (s = 0.0; for x in z; x < 0 && break; s += x; end; s)
+two_of_one_name(z) = (s = 0.0; for x in z, x in 1:3; s += x; end; s)
+stops_both(z) = (s = 0.0; for x in z, y in z; y < x && break; s += y; end; s)
 stops_inside(z) = (s = 0.0; for x in z; for y in z; y < x && break; s += y; end; end; s)
 returns(z) = (for x in z; x < 0 && return x; end; 0.0)
 tries(z) = (s = 0.0; for x in z; try; s += sqrt(x); catch; s = -1.0; end; end; s)
 tries_alone(x) = try; sqrt(x); catch; -1.0; end
-several_heads(z) = (s = 0.0; for i in 1:2, x in z; s += i * x; i += 1; end; s)
 at_once(z) = (s = 0.0; @simd for i in eachindex(z); s += z[i]; end; s)
 # As source, the loop's variable would be new in each pass.
 the_outer_one(z) = (x = 0.0; for outer x in z; end; x)
@@ -86,7 +90,7 @@ kept_in_the_outer(z) = (s = 0.0; for x in z; local y; for (k, w) in enumerate(z)
 while_in_a_for(z) = (s = 0.0; for x in z; while s < x; s += 1; end; end; s)
 const REFUSED = [
     (counted, (5,)), (stops, (Z,)), (stops_inside, (Z,)), (returns, (Z,)), (tries, (Z,)), (tries_alone, (2.0,)),
-    (several_heads, (Z,)), (at_once, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
+    (stops_both, (Z,)), (two_of_one_name, (Z,)), (at_once, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
 ]
 # Read by name: `y` would have to be set in front of the loop.
 const KEPT = [(kept_behind, (Z,)), (kept_for_the_next, (Z,)), (kept_for_an_arm, (Z,)), (kept_in_the_outer, (Z,))]

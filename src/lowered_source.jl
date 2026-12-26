@@ -133,10 +133,11 @@ end
 #          goto %p
 #
 # and from Julia 1.11 on copies `@s` before each test. The names of a pass that
-# may be read before they are set are declared before `%p`. `_lowered_loops`
-# finds these loops in `code`, each by the statement that enters its first
-# pass: `given` is `%p`, `item` reads `x`, `state` reads `%t`,
-# `first:next - 1` is one pass and `next:last` goes to the next one.
+# may be read before they are set are declared before `%p`, and the inner loop of
+# `for y in ys, x in xs` first copies `y` for its pass. `_lowered_loops` finds
+# these loops in `code`, each by the statement that enters its first pass:
+# `given` is `%p`, `item` reads `x`, `state` reads `%t`, `first:next - 1` is one
+# pass and `next:last` goes to the next one.
 #
 # It gives the variable's number where a pass sets a name that has to be set in
 # front of the loop, and `nothing` where a reachable jump goes back in any other way, a
@@ -174,8 +175,10 @@ function _lowered_loops(code, reachable, sparams, nargs)
         enter, again = step(first - 1), step(k - 1)
         (enter === nothing || again === nothing) && return nothing
         given = first
-        while code[given] isa Core.NewvarNode
-            given += 1
+        copies(i) = code[i] isa Core.SlotNumber && code[i] !== enter.slot &&
+            Meta.isexpr(code[i + 1], :(=)) && code[i + 1].args[2] === ssa(i)
+        while code[given] isa Core.NewvarNode || copies(given)
+            given += code[given] isa Core.NewvarNode ? 1 : 2
         end
         enter.slot === again.slot && enter.exit == again.exit > k && code[given] === enter.slot &&
             length(enter.args) == 1 && length(again.args) == 2 && enter.args[1] === again.args[1] &&
@@ -300,7 +303,7 @@ function _lowered_source(f, types; loops::Bool = false)
     if !isempty(fors)
         code = copy(code)
         for (k, l) in fors
-            foreach(i -> code[i] = nothing, Iterators.flatten((l.from:l.item, l.state, l.next:l.last)))
+            foreach(i -> code[i] = nothing, Iterators.flatten((l.from:l.first - 1, l.given:l.item, l.state, l.next:l.last)))
         end
         for (k, l) in fors
             code[k] = Expr(:for, l.over)
