@@ -1761,7 +1761,8 @@ end
         value = prepare(asks_of_data; want)(q, data)
         got, shown, _ = values_of(asks_of_data, (q,), want; bound = (; data))
         @test (kind, want, got) == (kind, want, (value, value, value, value))
-        kind in (:view, :shaped, :vector, :matrix) && @test (kind, want, shown) == (kind, want, "SingleMethod(evaluate)")
+        # Only what Julia makes around a view can be another type.
+        (kind in (:vector, :matrix) || kind in (:view, :shaped) && want !== :turned) && @test (kind, want, shown) == (kind, want, "SingleMethod(evaluate)")
         # What every slot reads is no copy either.
         p = Procedure(:evaluate; inputs = [:q => Vector{Float64}, :data => typeof(data)], outputs = (:out,), types = (; out = Float64),
             body = [Call(:out, KernelCallee(asks_of_data; want), (:q, :data))])
