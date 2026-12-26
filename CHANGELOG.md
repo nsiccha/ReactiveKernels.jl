@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.369
+## Unreleased
 
 - **Fixed, lost digits:** a cell of a summed plate in which an entry of the data and a number that
   all cells share stand in one sum, such as `x - s`, is left as written. The sum was taken as
