@@ -1062,6 +1062,7 @@ stored_call!(y, rule, x::Tuple, s, site) = (y[1] = rule(x, s, site); nothing)
 keep!(x, index) = nothing
 refill_storage!(x, index) = (fill!(x, 99.0); nothing)
 refill_indices!(x, index) = (fill!(index, 1); nothing)
+unused_call!(y, rule, x, s, site) = (rule(x, s, site); y[1] = 2 * y[1]; nothing)
 @testset "a reverse of two lanes gives each lane's gradient" begin
     # The slopes depend on the entries the call read, so a reverse that reads
     # overwritten ones gives other gradients.
@@ -1112,6 +1113,18 @@ refill_indices!(x, index) = (fill!(index, 1); nothing)
         stored_call!, Const, BatchDuplicated([0.0], map(seed -> [seed], seeds)), Const(partial),
         BatchDuplicated(copy(z), (zero(z), zero(z))), Const(copy(rows)), Active(s),
         Const(RK._PlateRuleMark()), Const(keep!))
+    # Enzyme also calls the rule's reverse, without a tape, where nothing uses
+    # the total: every lane's cotangent of every operand is then zero.
+    t = ntuple(i -> 0.2cos(i), 5)
+    unused(y, x) = only(Enzyme.autodiff(Reverse, unused_call!, Const, y, Const(rule),
+        x, Active(s), Const(RK._PlateTapeSlot())))[3:4]
+    one_lane, two_lanes = Duplicated([1.0], [1.0]), BatchDuplicated([1.0], ([1.0], [2.0]))
+    none, dxs = zero.(t), (zero(dense), zero(dense), zero(dense))
+    @test unused(one_lane, Active(t)) == (none, 0.0)
+    @test unused(two_lanes, Active(t)) == ((none, none), (0.0, 0.0))
+    @test unused(one_lane, Duplicated(copy(dense), dxs[1])) == (nothing, 0.0)
+    @test unused(two_lanes, BatchDuplicated(copy(dense), dxs[2:3])) == (nothing, (0.0, 0.0))
+    @test all(iszero, Iterators.flatten(dxs))
 end
 
 @kernel function _pr_int_bool_quotient_kernel(a, b, c, sigma, z, x, w, y, group)
