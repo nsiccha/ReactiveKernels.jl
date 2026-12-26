@@ -115,11 +115,12 @@ end
     nested = [[1.0], [2.0]]
     for (name, args) in (:copy_entries! => (similar(nested), nested), :copy_diagonal! => (similar(nested, 1), [nested nested]),
             :read_column_entries! => (similar(nested, 1), [nested;;], 1))
-        @test_throws MethodError getglobal(ReactiveKernelsDerivatives, name)(args...)
+        @test !applicable(getglobal(ReactiveKernelsDerivatives, name), args...)
     end
-    # Since Julia 1.11 such a solve writes into the matrix.
+    # Since Julia 1.11 such a solve writes into the matrix. It could throw a `MethodError` after that, so none is asked for.
     U = Tridiagonal([0.1, 0.2], [4.0, 5.0, 6.0], [0.3, 0.4])
-    @test_throws MethodError ReactiveKernelsDerivatives.solve_both_sides!(U, Written.m(3, 3))
+    @test !applicable(ReactiveKernelsDerivatives.solve_both_sides!, U, Written.m(3, 3))
+    @test applicable(ReactiveKernelsDerivatives.solve_both_sides!, UpperTriangular(Written.m(3, 3)), Written.m(3, 3))
 end
 @testset "a gradient leaves its inputs as they were, without a copy of them: $(kernel_name)" for (kernel_name, (kernel, active)) in
         zip((:product, :solved, :factored, :largest, :columns, :by_index, :in_a_loop), Written.GRADIENTS)

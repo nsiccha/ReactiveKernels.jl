@@ -505,7 +505,8 @@ end
 # of `test/test_image_invalidation.jl`, with its control. One function is known:
 # `_found_sources` reads the table that `writes_first!` adds to, and calls it in a
 # way that any new entry drops, also that of an author's `@traceable f(x; k)`. It
-# is compiled again once in a process, in about 50 ms.
+# is compiled again once in a process, in about 50 ms. This goes away with a repair of
+# the core: todo `ReactiveKernels:derivative-transform:ad-speed/todos/2026-12-26T19-23-37-280-1t3yclb`.
 const KNOWN_TO_DROP = ["_found_sources"]
 const LOADING = raw"""
 using ReactiveKernels
