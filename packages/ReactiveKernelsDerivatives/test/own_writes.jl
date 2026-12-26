@@ -340,6 +340,28 @@ end
     kernel, plain = of_a_line(OwnForJulias, line)
     beside(() -> is_right_at(kernel, plain, [0.5, -0.8, 1.5]), :literal_pow, TO_THE_SECOND)
 end
+# Julia calls `literal_pow` for a power of constants too, so it is not worked out ahead with `^` beside such a method.
+module OfConstants
+using ReactiveKernels
+@kernel of_a_constant(q::Vector{Float64}, d::Float64) = begin; lp::Float64 = 3.0^2 * q[1]; end
+@kernel of_a_name(q::Vector{Float64}, d::Float64) = begin; lp::Float64 = begin; y = 3.0; y^2 * q[1]; end; end
+@kernel of_data(q::Vector{Float64}, d::Float64) = begin; lp::Float64 = d^2 * q[1]; end
+@kernel by_its_type(q::Vector{Float64}, d::Float64) = begin; lp::Float64 = begin; y = d^2; (y isa Float64 ? 1.0 : 2.0) * q[1]; end; end
+@kernel of_all(q::Vector{Float64}, d::Float64) = begin; lp::Float64 = sum([3.0, 0.0] .^ 2) * q[1]; end
+end
+@testset "a method of the author's for a power of constants, which gives a $R: $name" for (R, name, plain, own) in (
+        (Float64, :of_a_constant, 9.0, 21.0), (Float64, :of_a_name, 9.0, 21.0), (Float64, :of_data, 9.0, 21.0), (Float64, :by_its_type, 1.0, 1.0), (Float64, :of_all, 9.0, 21.0),
+        (Float32, :of_a_constant, 9.0, 21.0), (Float32, :of_a_name, 9.0, 21.0), (Float32, :of_data, 9.0, 21.0), (Float32, :by_its_type, 1.0, 2.0), (Float32, :of_all, 9.0, 21.0))
+    kernel = getfield(OfConstants, name)
+    # The value is `factor * q[1]`. A refusal is right too, but only beside the method.
+    function gives(factor; or_refused)
+        g = try Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp) catch e; e isa GradientError && or_refused ? (return @test true) : rethrow() end
+        value, slope = Base.invokelatest(Base.invokelatest(prepare, g), [0.5], 3.0)
+        @test value === factor / 2 && slope == [factor]
+    end
+    gives(plain; or_refused = false)
+    beside(() -> gives(own; or_refused = true), :literal_pow, :(Base.literal_pow(::typeof(^), x::Float64, ::Val{2}) = $R(7x)))
+end
 @testset "taken beside a method of the author's that the gradient does not run: $method" for (line, name, method) in (
         ("begin; y = [1.1, 0.4, -0.6]; sum(y .^ 2) * q[1]; end", :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Vector{Float64}, ::Val{2}) = Base.broadcasted(*, 7, x))),
         ("begin; y = [1.1, 0.4, -0.6]; x = copy(q); for t in 1:2; x = x .* sin.(x) .+ y .^ 2; end; sum(x); end ", :broadcasted, :(Base.broadcasted(::typeof(abs2), x::Vector{Float64}) = Base.broadcasted(*, 7, x))),

@@ -503,6 +503,8 @@
   wrong without an error. It is refused now, as it was in a line of the kernel already.
 - A method of yours for `Base.broadcasted` that gets dots inside of dots, as for `f.(x, g.(x))`, was not seen, and value and slope were wrong without an
   error. Such a call is refused now, and so is `f.(x, y)` without dots inside where you have such a method for `f`.
+- A power of constants, `3.0^2`, runs the author's method for `literal_pow` in the
+  gradient too, and `x^2` has the type that this method gives.
 
 ## 0.1.1
 

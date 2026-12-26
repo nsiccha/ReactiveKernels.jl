@@ -171,6 +171,8 @@ end
         "begin; x = copy(q); a, c = sum_and_product(x); x .= 2 .* x; a * c + sum(x); end" => false,
         "begin; x, s = copy(q), 0.0; for k in 1:2; a, c = sum_and_product(x); x[k] = 5.0; s += a * c + sum(x); end; s; end" => false,
         "begin; s = 0.0; for k in 1:2; x = q .* k; v = squares(x); x[1] = 5.0; s += sum(v) + sum(x); end; s; end" => false,
+        "begin; x = copy(q); v = squares(x); x[1] = 5.0; sum(v .* v) + sum(x); end" => false,
+        "begin; x = copy(q); v = squares(x); x .= 2 .* x; sum(v .* v) + sum(x); end" => false,
         "begin; x = copy(q); v = squares(x); x[1] = 5.0; sum(v) + sum(x); end" => true,
         "begin; x = copy(q); v = squares(x); x .= 2 .* x; sum(v) + sum(x); end" => true,
         "begin; x = copy(q); a = sum_of_squares(x); x[1] = 5.0; a * 2 + sum(x); end" => true,

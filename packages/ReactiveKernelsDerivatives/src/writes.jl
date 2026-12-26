@@ -689,7 +689,7 @@ function refuse_for_the_reverse(b::Builder, f, args, types, dotted::Bool)
     refuse_an_own_method(b, f, dotted ? map(entries_under_a_dot, types) : types)
 end
 # Julia calls `literal_pow(^, x, Val(p))` for `x^p` with a `p` that stands in the text.
-is_literal(f, args) = f === (^) && args[2] isa Int
+is_literal(f, args) = f === (^) && length(args) == 2 && args[2] isa Int
 by_julia(f, args, types) = is_literal(f, args) ? (Base.literal_pow, Any[typeof(^), types[1], Val{args[2]}]) : (f, types)
 """
 Refuse `f.(xs...)` that the gradient writes, with operands of the types `types`, where the author has a method for these dots.
