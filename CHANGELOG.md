@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.350
+## 0.2.351
 
 - `@plate for` over arrays of different types at the loop index, as in
   `r[i] = y[i] - effect[group[i]]`, is type stable. The check that each array has the
@@ -50,6 +50,16 @@ are recorded in the git history only.
   a statement was called whole and made the array anew in every call, 8,128 bytes at 1,000
   entries. The mark stays in the code. The promise of `@simd ivdep` is not handed on: all
   passes share one reused buffer, so the compiler has to check memory itself.
+
+## 0.2.350
+
+- **Fixed:** `jax_source` gave a wrong value without an error where a name keeps an array that
+  a store has replaced in its list: `(p, q) = b; b[1] = y; p[1]`, and `e = b[1]` before a call
+  of a helper that does `b[1] = y`. In Julia `p` and `e` keep the old array, and the module
+  read them from `b` again. Now they keep it. Where the helper may also write into the old
+  array, or a later store goes into it and the source does not show which names still have
+  it, the program is refused. `prepare_data` translates some programs of this kind that it
+  refused.
 
 ## 0.2.349
 
