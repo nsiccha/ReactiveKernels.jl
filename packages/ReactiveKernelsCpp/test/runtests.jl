@@ -20,6 +20,7 @@ end
 const FILES = (
     "test_cpp_source.jl",
     "test_cpp_plate_invariants.jl",
+    "test_cpp_eachrow.jl",
     "test_cpp_semantics.jl",
     "test_cpp_portable.jl",
     "test_cpp_view.jl",

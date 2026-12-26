@@ -1577,6 +1577,7 @@ function _cpp_assign!(ctx, lhs, value)
     end
     lhs isa Symbol && value isa Function && return _cpp_bind_closure!(ctx, lhs, value)
     lhs isa Symbol && value isa _CppTransposed && return _cpp_bind_transposed!(ctx, lhs, value)
+    lhs isa Symbol && value isa _CppSlices && return _cpp_bind_slices!(ctx, lhs, value)
     value = _cpp_value(ctx, value)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     if lhs isa Expr && lhs.head === :(::)
@@ -1882,6 +1883,11 @@ function _cpp_branch_close!(ctx, slots, completing)
         if any(v -> v isa _CppTransposed, values)
             ctx.unbound[name] = "is assigned a transposed array in the arms of a conditional and read after " *
                 "it; copy it there, with `permutedims(x)` or `Matrix(transpose(M))`, to keep it"
+            continue
+        end
+        if any(v -> v isa _CppSlices, values)
+            ctx.unbound[name] = "is assigned a matrix slice or collection of slices in the arms of a " *
+                "conditional and read after it; a C++ local cannot store this view"
             continue
         end
         # `_cpp_assign!` binds only numerical values otherwise.
@@ -2692,7 +2698,7 @@ function _cpp_expr(ctx, ex)
         head = _cpp_expr(ctx, ex.args[1])
         # `T[x, y, …]` is Julia's typed vector literal, `getindex(T, x, y, …)`.
         head isa Type && return _cpp_vector_literal(ctx, ex.args[2:end], head)
-        head isa _CppTransposed && return _cpp_matrix_ref(ctx, head, ex.args[2:end])
+        head isa Union{_CppTransposed,_CppSlices} && return _cpp_matrix_ref(ctx, head, ex.args[2:end])
         head isa _CppCellRows && return _cpp_cell_ref(ctx, head, ex.args[2:end])
         array = _cpp_current(ctx, _cpp_value(ctx, head))
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
@@ -3218,7 +3224,7 @@ function _cpp_decided_isa(ctx, value, T, f)
     if f === isa && _cpp_singleton(typeof(value)) && !(value isa _CppSliceWrite)
         return _cpp_static_bool(value isa T)
     end
-    S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
+    S = value isa Union{Type,Function,_CppTransposed,_CppSlices} ? _cpp_operand_type(value) :
         _cpp_julia_type(_cpp_value(ctx, value).T)
     S <: T && return _cpp_static_bool(true)
     # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
@@ -3269,6 +3275,13 @@ function _cpp_call(ctx, f, args)
     if any(_cpp_record_operand, args)
         record = _cpp_record_call(ctx, f, args)
         record === nothing || return record
+    end
+    if (f === eachrow || f === eachcol) && length(args) == 1
+        return _cpp_slices(ctx, f, only(args))
+    end
+    if !isempty(args) && first(args) isa _CppSlices
+        read = _cpp_slices_call(ctx, f, args)
+        read === nothing || return read
     end
     if any(a -> a isa _CppTransposed, args)
         read = _cpp_transposed_call(ctx, f, args)
@@ -5249,6 +5262,7 @@ include("cpp_positions.jl")
 include("cpp_optional_index.jl")
 include("cpp_linalg.jl")
 include("cpp_transposed.jl")
+include("cpp_slices.jl")
 include("cpp_plate_cell.jl")
 include("cpp_matvec.jl")
 include("cpp_random.jl")

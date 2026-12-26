@@ -124,6 +124,21 @@ order. Both axes [broadcast](cpp-broadcasts.md) at runtime. A vector varies
 along rows, singleton axes repeat and empty axes run no cells. `Ref(A)`
 passes the whole matrix to each cell.
 
+With ReactiveKernelsCpp 0.1.7 or later, use `eachrow` or `eachcol` to
+pass one vector per cell. For example, `Y` can be a matrix input to a
+portable entry and `M` a matrix computed in the kernel.
+
+```julia
+squares = plate(eachrow(Y), eachrow(M)) do y, m
+    sum(abs2, y .- m)
+end
+```
+
+The row counts broadcast at runtime. With `eachcol`, the column counts
+broadcast instead. A cell can also pass its vector to a `@traceable`
+helper that reads `length(y)`, `firstindex(y)` and `y[j]`. Reads go directly
+to the matrix. The views themselves cannot be returned as entry results.
+
 A tuple of numbers of one type acts like a vector (0.1.573+). Mixed numeric
 types in a tuple raise `CppEmissionError`.
 
