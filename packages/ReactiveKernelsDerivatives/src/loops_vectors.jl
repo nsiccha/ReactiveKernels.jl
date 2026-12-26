@@ -405,9 +405,11 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     refuse_read_while_written(b, s, target, array, f === identity ? source : Expr(:., f, Expr(:tuple, target, source)))
     f === identity && isempty(under_the_dots(source)) && shows_while_written(b, array, value) &&
         refuse("`$source` in a write into all of `", target, "`: Julia writes one entry after the other, and each reads those before it. Let it show `copy(", target, ")`, which nothing writes into")
-    f === identity ? refuse_an_own_fill(b, b.types[array], atom_type(b, value)) :
+    f === identity ? foreach(((X, V),) -> refuse_an_own_fill(b, X, V), Iterators.product(kinds_of(b, array), kinds_of(b, value))) :
         (value = apply!(b, f, reference!(b, f), Any[array, value], true))
-    foreach(n -> refuse_an_own_write(b, setindex!, b.types[array], eltype(atom_type(b, value)), fill(Int, n)...), unique((1, ndims(b.types[array]))))
+    refuse_a_write_into_a_kind(b, target, array, value)
+    J = julias_type(b, array)
+    foreach(X -> foreach(n -> refuse_an_own_write(b, setindex!, X, eltype(atom_type(b, value)), fill(Int, n)...), unique((1, ndims(b.types[array])))), kinds_of(b, array))
     T, V = b.types[array], atom_type(b, value)
     if is_number(V)
         value = over_entries!(b, of_kind, array, value)
@@ -431,8 +433,11 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         root = size_name(b, array)
         value === root || (b.parent[value] = root)
     end
-    s.names[target] = value
+    # A write leaves the array what it is.
+    s.names[target] = in_julia!(b, value, J)
 end
+"The type of `a` here and those that it can have in Julia."
+kinds_of(b::Builder, a) = unique(Any[atom_type(b, a); Base.uniontypes(julias_type(b, a))])
 """
 Refuse a write into an `X` that Julia does as `f(x, v, at...)`, for a `v` and `at` of the types `V` and `at`, if that runs
 a method of the author's. It may write something else, or into another entry.

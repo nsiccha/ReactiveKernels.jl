@@ -16,17 +16,27 @@ const NAMES_ITS_PARTS = Union{Symmetric,Hermitian,LinearAlgebra.AbstractTriangul
 "Note which type `value`, the result of the author's call `f(args...)`, has in Julia. `before` is the number of steps there were before that call."
 function note_julias_type!(b::Builder, f, args, dotted::Bool, value, before::Int)
     # Such as an object of the author's that holds an array of another type.
-    value isa Symbol && (b.types[value] <: OF_ARRAYS || !is_number(b.types[value]) && any(a -> has_another_type(b, a), args)) || return value
-    T, names = b.types[value], filter(a -> a isa Symbol, args)
-    J = T <: NAMES_ITS_PARTS || any(a -> has_another_type(b, a) || julias_type(b, a) <: NAMES_ITS_PARTS, names) ?
+    value isa Symbol || return value
+    T, others = b.types[value], any(a -> has_another_type(b, a), args)
+    T <: OF_ARRAYS || others || return value
+    # The body of a function of the author's, which was read, has noted a type too.
+    J = others || haskey(b.julias, value) || T <: NAMES_ITS_PARTS || any(a -> a isa Symbol && julias_type(b, a) <: NAMES_ITS_PARTS, args) ?
         type_in_julia(f, args, Any[julias_type(b, a) for a in args], dotted) : T
     J === Union{} && (J = T)
     known = get(b.julias, value, T)
-    J === known && return value
+    # Its steps can say more than Julia knows of the whole call.
+    J === known || known <: J && !dotted && !runs_julias_code(f, Any[julias_type(b, a) for a in args]) && return value
+    is_number(T) && J !== T && refuse("`", nameof_called(Any[Core.Typeof(f)]), "` gives a ", J, " in Julia, and a ", T, " for what the gradient keeps")
     # A step that was there before can stand for two calls whose results have different types in Julia.
     any(s -> value in results_of(s), @view b.steps[min(before, end)+1:end]) || (J = one_of(known, J))
-    J === T ? delete!(b.julias, value) : (b.julias[value] = J)
-    value
+    in_julia!(b, value, J)
+end
+"Note that `value` is a `J` in Julia."
+in_julia!(b::Builder, value::Symbol, J) = (J === b.types[value] ? delete!(b.julias, value) : (b.julias[value] = J); value)
+"Whether each method that a call of `f` with operands of the `types` can run is one of Julia's or of this package."
+runs_julias_code(f, types) = all(Iterators.product(map(Base.uniontypes, types)...)) do each
+    found = Base._methods_by_ftype(Tuple{Core.Typeof(f),each...}, -1, Base.get_world_counter())
+    found isa Vector && all(m -> is_read_on(m.method.module), found)
 end
 "The type of what has the type `S` or `T`: one above both where there are many."
 one_of(S, T) = (both = Union{S,T}; length(Base.uniontypes(both)) > 4 ? typejoin(S, T) : both)
@@ -61,6 +71,11 @@ function known_from_julias_types(b::Builder, f, args, dotted::Bool)
         types[1] <: T && return true
         typeintersect(types[1], T) === Union{} && return false
         refuse("`isa` of a value whose type does not follow from the types of the operands")
+    elseif f === eltype && length(args) == 1 && eltype(types[1]) !== eltype(here[1])
+        # What `eachcol(X)` runs over.
+        isconcretetype(types[1]) || refuse("`eltype` of a value whose type does not follow from the types of the operands")
+        refuse_another_method(b, f, here, types)
+        return reference!(b, eltype(types[1]))
     elseif f in (parent, getproperty, getfield) && !(isconcretetype(types[1]) && Base.typename(here[1]) === Base.typename(types[1]))
         refuse("a part of what is a ", types[1], " in Julia, which the gradient keeps as a ", here[1])
     end
@@ -78,12 +93,16 @@ function refuse_another_method(b::Builder, f, here, types)
     for each in Iterators.product(map(Base.uniontypes, types)...)
         runs = chosen(each)
         ran isa Vector && runs isa Vector || refuse("a call of `", nameof_called(Any[Core.Typeof(f), here...]), "` whose method does not follow from the types of its operands")
-        same(m) = length(ran) == 1 && m.method === only(ran).method && m.sparams == only(ran).sparams
+        same(m) = length(ran) == 1 && m.method === only(ran).method && (m.sparams == only(ran).sparams || !reads_its_parameters(m.method))
         any(m -> m.fully_covers, runs) && (all(same, runs) || all(m -> is_read_on(m.method.module), [ran; runs])) ||
             refuse("`", nameof_called(Any[Core.Typeof(f), here...]), "` is given a ", join(each, ", a "), " in Julia, which the gradient keeps as a ", join(here, ", a "),
                 isempty(runs) ? ", for which Julia has no method" : ", for which another method runs")
     end
 end
+"Whether the code of `m` asks for one of its type parameters, as `f(x::T) where {T} = zero(T)` does."
+reads_its_parameters(m::Method) = !isdefined(m, :source) || any(is_parameter_in, Base.uncompressed_ast(m).code)
+is_parameter_in(x) = x isa Core.ReturnNode ? isdefined(x, :val) && is_parameter_in(x.val) : x isa Core.GotoIfNot ? is_parameter_in(x.cond) :
+    x isa Expr && (x.head === :static_parameter || any(is_parameter_in, x.args))
 """
 Ask about the call `f(first..., xs...; keywords...)` of the author's that the gradient writes as another one: refuse it where
 Julia runs a method of the author's on its way, or another one than the types here show. `first` are types, `xs` values, and
@@ -98,7 +117,53 @@ function ask_as_julia_runs(b::Builder, f, first, xs; keywords = ())
     here, types = whole_call(atom_type), whole_call(julias_type)
     g = isempty(keywords) ? f : Core.kwcall
     here == types || refuse_another_method(b, g, here, types)
-    nothing
+    # A read asks for each method on its way itself, and none runs over the array.
+    f === getindex && return
+    # Such as a `mapreduce` of the author's, which Julia's `sum` runs.
+    G, xs = f in ADDING_UP && !isempty(first) ? (only(first), types[end-length(xs)+1:end]) : (typeof(identity), types)
+    foreach(each -> refuse_an_own_way(b, f, G, collect(Any, each)), Iterators.product(map(Base.uniontypes, xs)...))
+end
+
+# These ask an array for its size and the type of its entries alone, which the matrix that is kept has too.
+const ASKS_FOR_THE_SIZE = Any[size, length, axes, ndims, isempty, firstindex, lastindex, eltype]
+"""
+`f(args...)` as one step. Its answer can follow from the type of an operand, as those of `issymmetric(X)` and `eachindex(X)` do.
+So where no rule stands for the call, it gets the operands in the types that they have in Julia, and a function of the author's is
+read, so that each of its steps is asked.
+"""
+function call_whole!(b::Builder, f, ref, args, dotted::Bool)
+    entry(T) = dotted && T <: AbstractArray ? eltype(T) : T
+    here, types = Any[entry(atom_type(b, a)) for a in args], Any[entry(julias_type(b, a)) for a in args]
+    here == types || any(g -> g === f, ASKS_FOR_THE_SIZE) || any(a -> is_active(b, a), args) && !is_discrete(Base.promote_op(f, here...)) ||
+        return with_julias_types!(b, f, ref, args, dotted, here, types)
+    call!(b, f, ref, args; dotted)
+end
+function with_julias_types!(b::Builder, f, ref, args, dotted::Bool, here, types)
+    dotted && refuse(show_call(ref, true), " is given a ", join(types, ", a "), " in Julia, which the gradient keeps as a ", join(here, ", a "))
+    runs_julias_code(f, types) && return call!(b, f, ref, Any[in_its_julias_type!(b, f, a) for a in args])
+    value = opened!(b, f, ref, args, false; whole_too = true)
+    value === nothing && refuse(show_call(ref, false), " may ask for the type of what it is given, a ", join(types, ", a "),
+        " in Julia, which the gradient keeps as a ", join(here, ", a "), ", and its code cannot be read here")
+    value
+end
+in_its_julias_type!(b::Builder, f, a) = a
+in_its_julias_type!(b::Builder, f, p::Parts) = like(p, Any[in_its_julias_type!(b, f, a) for a in p.atoms])
+function in_its_julias_type!(b::Builder, f, a::Symbol)
+    J = julias_type(b, a)
+    # A column that Julia keeps as a view holds the same numbers.
+    (J === b.types[a] || !any(T -> T isa Type && typeintersect(T, NAMES_ITS_PARTS) !== Union{}, named_in(J))) && return a
+    isconcretetype(J) && any(W -> J <: W, WRAPPERS) || refuse("`", nameof_called(Any[Core.Typeof(f)]), "` of what is a ", J, " in Julia, which the gradient keeps as a ", b.types[a])
+    in_julias_type!(b, a, Any)
+end
+
+"""
+Refuse a write into `array`, of `value` into all of it or of a number into one entry, where it is a `Symmetric`, a triangle or a `Diagonal` in
+Julia, which throws for some entries and keeps others twice. Of the same kind, all can be written.
+"""
+function refuse_a_write_into_a_kind(b::Builder, name, array, value = nothing)
+    J = julias_type(b, array)
+    J === b.types[array] || typeintersect(J, NAMES_ITS_PARTS) === Union{} || value !== nothing && isconcretetype(J) && julias_type(b, value) === J ||
+        refuse("a write into `", name, "`, which is a ", J, " in Julia. Write into `Matrix(", name, ")`")
 end
 
 """

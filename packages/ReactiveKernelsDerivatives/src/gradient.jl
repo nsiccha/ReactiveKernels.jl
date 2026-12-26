@@ -349,7 +349,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
     adds_up_cells(p, r) && (results = Any[from_zero!(b, only(results))])
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
-        isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
+        isconcretetype(T) && (atom_type(b, a) !== T || has_another_type(b, a)) && (a = with_type!(b, a, T))
         values[canon_id(p.graph, v.id)] = a
     end
 end

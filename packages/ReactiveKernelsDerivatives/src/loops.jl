@@ -865,6 +865,7 @@ function lower_store!(b::Builder, s::Scope, target, source; type = Any)
     end
     array = lower!(b, s, target.args[1])
     own_array(b, target.args[1], array)
+    refuse_a_write_into_a_kind(b, target.args[1], array)
     T, E = type_in(b, s, type), eltype(b.types[array])
     T isa Type && !(E <: T) && refuse("the write `", target, "::", type, " = …`, where the array has entries of the type ", E)
     n = length(target.args) - 1
@@ -879,7 +880,7 @@ end
 function store!(b::Builder, array::Symbol, value, index)
     T, V = eltype(b.types[array]), atom_type(b, value)
     V <: Number || refuse("a write of a ", V, " into an array of ", T)
-    refuse_an_own_write(b, setindex!, b.types[array], V, (atom_type(b, i) for i in index)...)
+    foreach(J -> refuse_an_own_write(b, setindex!, J, V, (atom_type(b, i) for i in index)...), kinds_of(b, array))
     if is_active(b, value)
         carries(T) || refuse("a write of a value the gradient flows through into an array of ", T)
         V === T || (value = write!(b, convert, type_name(T), value))

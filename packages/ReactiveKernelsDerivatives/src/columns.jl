@@ -47,6 +47,7 @@ plate's cells read them through this. `entry(builder, k, base)` writes `view(A, 
 function each_column!(b::Builder, each)
     d = columns_in(b, each)
     A, every = only(d.args), GlobalRef(Base, :(:))
+    refuse_own_columns(b, each)
     how_many!(b, each), function (inner, k, base)
         at = Any[A; d.f === eachcol ? Any[every, k] : Any[k, every]]
         x = write!(inner, view, at...; base)
@@ -55,9 +56,22 @@ function each_column!(b::Builder, each)
     end
 end
 
+"""
+Refuse `each = eachcol(A)` or `eachrow(A)` where the author has a method for what Julia runs to count them, by their `axes`, or to
+take one, by `getindex`, which comes to a `view` of `A`. No column is taken by an `iterate`: a loop asks for that itself.
+"""
+function refuse_own_columns(b::Builder, each)
+    A = only(columns_in(b, each).args)
+    for E in Base.uniontypes(julias_type(b, each)), X in Base.uniontypes(julias_type(b, A))
+        way = own_way(b, getindex, typeof(identity), Any[E, X, Int]; apart = (iterate,))
+        way === nothing || refuse("a column or row is taken by a method of yours for `", name_of(way), "`, which the gradient does not take")
+    end
+end
+
 # `array[index...]`, in the source or as what a loop runs over.
 function read_at!(b::Builder, array, index...; base = :v)
-    step = matrix_call!(b, getindex, Any[array, index...])
+    # A method of the author's runs for the array itself, and not for the matrix that a column is one of.
+    step = runs_an_own_call(b, getindex, (array, index...)) ? nothing : matrix_call!(b, getindex, Any[array, index...])
     step === nothing ? write!(b, getindex, array, index...; base) : step
 end
 # `eachcol(A)[k]`, and an entry of such a column, which is one of `A`: the way back then

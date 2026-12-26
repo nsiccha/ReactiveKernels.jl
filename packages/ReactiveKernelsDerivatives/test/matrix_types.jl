@@ -176,10 +176,37 @@ Core.eval(Kinds, quote
     const ROWS = typeof(eachrow(Symmetric(zeros(2, 2))))
     const PLAIN_COLUMN, PLAIN_COLUMNS = typeof(first(eachcol(zeros(2, 2)))), typeof(eachcol(zeros(2, 2)))
 end)
+# What takes a column or an entry, where the gradient reads the matrix below.
+const TAKES_AN_ENTRY = (
+    :(Base.getindex(c::COLUMN, k::Int) = 7.0 * parent(c)[1, 1]) => "2.0 * S",
+    :(Base.view(X::S2, ::Colon, k::Int) = 7.0 .* X[:, k]) => "2.0 * S",
+    :(Base.getindex(X::COLUMNS, k::Int) = 7.0 .* parent(X)[:, k]) => "2.0 * S",
+    :(Base.getindex(c::PLAIN_COLUMN, k::Int) = 7.0 * parent(c)[1, 1]) => "A .* q",
+    :(Base.view(X::M, ::Colon, k::Int) = 7.0 .* X[:, k]) => "A .* q",
+    :(Base.getindex(X::PLAIN_COLUMNS, k::Int) = 7.0 .* parent(X)[:, k]) => "A .* q")
+@testset "matrix types: an own method takes an entry: $method" for (method, X) in (TAKES_AN_ENTRY..., :(Base.getindex(X::S2, i::Int, j::Int) = 7.0 * parent(X)[i, j]) => "")
+    lines = isempty(X) ? ("X = 2.0 * S; X[1, 1]", "(S + S)[2, 1]") :
+        ("s = 0.0; for c in eachcol($X); s += c[1]; end; s", "X = $X; s = 0.0; for c in eachcol(X); s += c[1] * y[2]; end; s", "eachcol($X)[1][1]")
+    plate = isempty(X) ? nothing : Core.eval(Kinds, Meta.parse("@kernel an_entry_$(hash(method))(q::V, y::V, A::M) = begin; $(Kinds.MADE); X = $X; lp::Float64 = sum(plate(eachcol(X)) do c; c[1]; end); end"))
+    of_the_plate() = Base.invokelatest(gradient_kernel, plate; active = :q, want = :lp)
+    @test all(agrees_in_kinds, lines)
+    plate === nothing || @test Base.invokelatest(Base.invokelatest(prepare, of_the_plate()), KIND_ARGUMENTS...)[1] ≈ of_kinds("sum(($X)[1, :])")
+    Core.eval(Kinds, method)
+    own = [m for f in (getindex, view) for m in Base.invokelatest(methods, f) if m.module === Kinds]
+    try
+        @test length(own) == 1
+        foreach(line -> (@test_throws r"(getindex|view)" gradient_in_kinds(line)), lines)
+        plate === nothing || @test_throws r"(getindex|view)" of_the_plate()
+    finally
+        foreach(Base.delete_method, own)
+    end
+end
+
 # What runs over columns, where the gradient counts them. An index needs no `iterate`.
 const RUNS_OVER = (
     :(Base.iterate(X::COLUMNS) = (7.0 .* X[1], 2)) => ("eachcol(2.0 * S)", "enumerate(eachcol(2.0 * S))", "zip(eachcol(2.0 * S), y)"),
     :(Base.iterate(X::COLUMNS, state) = nothing) => ("eachcol(2.0 * S)", "enumerate(eachcol(2.0 * S))", "zip(eachcol(2.0 * S), y)"),
+    :(Base.iterate(X::PLAIN_COLUMNS, state) = nothing) => ("eachcol(A .* q)", "enumerate(eachcol(A .* q))"),
     :(Base.iterate(X::Iterators.Enumerate{COLUMNS}, state) = nothing) => ("enumerate(eachcol(2.0 * S))",),
     :(Base.iterate(X::Iterators.Zip{Tuple{COLUMNS,V}}) = nothing) => ("zip(eachcol(2.0 * S), y)",),
     :(Base.enumerate(X::COLUMNS) = [(7, c) for c in X]) => ("enumerate(eachcol(2.0 * S))",),
@@ -202,11 +229,60 @@ const RUNS_OVER = (
     end
 end
 
+# A scan and a plate count their positions too.
+const COUNTED = (
+    :(Base.eachindex(X::ROWS) = size(X, 1):-1:1) => ("scan(eachrow(2.0 * S); init = 0.0) do carry, row; next = carry + row[1]; (next, next); end",),
+    :(Base.eachindex(X::ROWS, y::V) = size(X, 1):-1:1) => ("scan(eachrow(2.0 * S), y; init = 0.0) do carry, row, v; next = carry + row[1] * v; (next, next); end",),
+    :(Base.eachindex(y::V, X::PLAIN_COLUMNS) = 1:1) => ("scan(y, eachcol(A .* q); init = 0.0) do carry, v, c; next = carry + c[1] * v; (next, next); end",),
+    :(Base.axes(X::ROWS) = (Base.OneTo(1),)) => ("scan(eachrow(2.0 * S); init = 0.0) do carry, row; next = carry + row[1]; (next, next); end", "plate(eachrow(2.0 * S)) do row; row[1] * row[2]; end"))
+@testset "matrix types: an own method counts the positions: $method" for (method, all_of_them) in COUNTED
+    kernels = [Core.eval(Kinds, Meta.parse("@kernel counted_$(hash((method, made)))(q::V, y::V, A::M) = begin; $(Kinds.MADE); s = $made; lp::Float64 = sum(s); end")) for made in all_of_them]
+    at = KIND_ARGUMENTS
+    gradients() = [Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp) for kernel in kernels]
+    for (kernel, g) in zip(kernels, gradients())
+        value, slope = Base.invokelatest(Base.invokelatest(prepare, g), at...)
+        density = Base.invokelatest(prepare, extract(kernel; want = :lp))
+        @test value ≈ Base.invokelatest(density, at...) && close_to(slope, difference((a...) -> Base.invokelatest(density, a...), at, 1); tolerance = 1e-7)
+    end
+    Core.eval(Kinds, method)
+    own = [m for f in (eachindex, axes) for m in Base.invokelatest(methods, f) if m.module === Kinds]
+    try
+        @test length(own) == 1
+        @test_throws r"(eachindex|axes)" gradients()
+    finally
+        foreach(Base.delete_method, own)
+    end
+end
+
+# From the last row to the first the outputs are `X[2, 1]` and `X[2, 1] + X[1, 1]`: 16 at `q = [1, 2]`, where counted forward they add up to 20.
+@testset "matrix types: a scan from the last row to the first is not taken as one from the first" begin
+    Core.eval(Kinds, quote
+        @kernel from_the_last(q::V) = begin; X = 2.0 * Symmetric(q * q' + 3.0I); s = scan(eachrow(X); init = 0.0) do carry, row; next = carry + row[1]; (next, next); end; lp::Float64 = sum(s); end
+        @kernel two_from_the_last(q::V, y::V) = begin; X = 2.0 * Symmetric(q * q' + 3.0I); s = scan(eachrow(X), y; init = 0.0) do carry, row, v; next = carry + row[1] * v; (next, next); end; lp::Float64 = sum(s); end
+    end)
+    for (kernel, at, types) in ((Kinds.from_the_last, ([1.0, 2.0],), (Kinds.ROWS,)), (Kinds.two_from_the_last, ([1.0, 2.0], [1.0, 1.0]), (Kinds.ROWS, Kinds.V)))
+        gradient() = Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)
+        @test all(Base.invokelatest(Base.invokelatest(prepare, gradient()), at...) .≈ (20.0, [12.0, 2.0]))
+        given = length(types) == 1 ? :((X::ROWS,)) : :((X::ROWS, y::V))
+        Core.eval(Kinds, Expr(:(=), Expr(:call, :(Base.eachindex), given.args...), :(size(X, 1):-1:1)))
+        own = [m for m in Base.invokelatest(methods, eachindex) if m.module === Kinds]
+        try
+            @test length(own) == 1
+            @test Base.invokelatest(Base.invokelatest(prepare, extract(kernel; want = :lp)), at...) ≈ 16.0
+            @test_throws r"eachindex" gradient()
+        finally
+            foreach(Base.delete_method, own)
+        end
+    end
+end
+
 # The same for the column of a plate, whose steps run over all columns at once.
 const IN_A_PLATE = (
     :(Base.length(X::SubArray{Float64,1,M}) = 7) => "sum(c) / length(c)",
     :(Base.length(X::SubArray{Float64,1,M}) = 7) => "length(c) * c[1]",
-    :(Base.size(X::SubArray{Float64,1,M}) = (7,)) => "c[1] * length(c)",)
+    :(Base.size(X::SubArray{Float64,1,M}) = (7,)) => "c[1] * length(c)",
+    :(Base.getindex(X::SubArray{Float64,1,M}, k::Int) = 7.0) => "c[1] * y[1]",
+    :(Base.view(X::M, ::Colon, k::Int) = 7.0 .* X[:, k]) => "c[1] * y[1]")
 plate_in_kinds(cell) = Base.invokelatest(gradient_kernel, Core.eval(Kinds, Meta.parse(
     "@kernel plate_$(hash(cell))(q::V, y::V, A::M) = begin; B = A .* q[1]; lp::Float64 = sum(plate(eachcol(B)) do c; $cell; end); end")); active = :q)
 @testset "matrix types: an own method for $cell in a plate over columns" for (method, cell) in IN_A_PLATE
@@ -222,6 +298,94 @@ plate_in_kinds(cell) = Base.invokelatest(gradient_kernel, Core.eval(Kinds, Meta.
         # Refused, or what the method gives.
         g = try plate_in_kinds(cell) catch e; e isa GradientError ? nothing : rethrow() end
         @test g === nothing || agrees(g)
+    finally
+        foreach(Base.delete_method, own)
+    end
+end
+
+# What a function of the author's or a whole call of Julia's is given, and what a name keeps. Each line is right or refused, never the answer for
+# another type. `right` are those that have to be taken.
+Core.eval(Kinds, quote
+    iswrapped(X) = X isa Symmetric
+    turn(q) = q[1] > 0 ? 2.0 * Symmetric(q * q') : Matrix(Symmetric(q * q'))
+    count_kind(X) = size(X, 1) * (X isa Symmetric ? 2 : 1)
+    by_keyword(X; k = 1) = X isa Symmetric ? k : 0
+    named(X) = nameof(typeof(X)) === :Symmetric
+    through(X) = iswrapped(X) ? 5.0 : 2.0
+    twice(A) = 2.0 * Symmetric(A)
+    half(x::T) where {T<:AbstractVector} = x ./ 2
+    by_parameter(x::T) where {T<:AbstractMatrix} = T === M ? 1.0 : 2.0
+    function counted(X)     # A `while` cannot be read.
+        n = 0
+        while n < 3; n += 1; end
+        X isa Symmetric ? n : 0
+    end
+end)
+const ASKS = "(%s ? 5.0 : 2.0) * q[1]"
+asking(x) = replace(ASKS, "%s" => x)
+const GIVEN_A_KIND = (
+    right = (map(asking, ("iswrapped(2.0 * S)", "iswrapped(S)", "iswrapped(2.0 .* S)", "named(2.0 * S)", "(2.0 * S |> iswrapped)", "twice(A .* q') isa Symmetric",
+            "eltype(eachcol(2.0 * S)) === typeof(eachcol(2.0 * S)[1])", "issymmetric(2.0 * Symmetric(q * q' + A .* NaN))", "isdiag(D + D)", "istril(L + L)",
+            "cumsum(L + L; dims = 1) isa LowerTriangular", "cumsum(L; dims = 1) isa LowerTriangular", "sum(2.0 * S; dims = 1) isa Matrix"))...,
+        "count_kind(2.0 * S) * q[1]", "by_keyword(2.0 * S; k = 2) * q[1]", "through(2.0 * S) * q[1]", "x = view(q, 1:2); for k in 1:2; x = half(x); end; sum(x)",
+        asking("size(2.0 * S) == (3, 3)"), asking("isempty(2.0 * S)")),
+    refused = (asking("turn(q) isa Symmetric"), asking("map(iswrapped, (2.0 * S, S))[1]"), "kind(turn(q)) * q[1]", "counted(2.0 * S) * q[1]", "by_parameter(2.0 * S) * q[1]",
+        "s = 0.0; for i in eachindex(2.0 * S); s += (i isa Int ? 1.0 : 2.0) * q[1]; end; s"))
+# What a name holds after a write into all of it, and after a declared type.
+const KEPT = (
+    right = ("X = copy(A); X .= 2.0 * S; " * asking("X isa Matrix"), "X = copy(A); X .= D + D; " * asking("isnan((X * [Inf, 1.0, 2.0])[2])"), "X = copy(A); X .= 2.0 * S; sum(cumsum(X; dims = 1))",
+        "P = zeros(3, 3); for k in 1:2; P .= P .+ 2.0 * S; end; " * asking("P isa Matrix"), "P = zeros(3, 3); for k in 1:2; P .= 2.0 * S; end; " * asking("P isa Matrix"),
+        "local x::M = 2.0 * S; " * asking("x isa Matrix"), "local x::AbstractMatrix = 2.0 * S; " * asking("x isa Symmetric"),
+        "local x::M = 2.0 * S; x[1, 2] = q[1]; sum(x)"),
+    refused = ("X = 2.0 * S; X[1, 2] = q[1]; sum(X)", "X = copy(2.0 * S); X[1, 2] = q[1]; sum(X)", "X = L + L; X[1, 2] = q[1]; sum(X)", "X = 2.0 * D; X .= A .* q[1]; sum(X)",
+        "X = 2.0 * S; X .*= 2.0; sum(X)", "X = 2.0 * S; z = X \\ y; sum(z)", "X = Matrix(S); X .= 2.0 * S; " * asking("X isa Matrix"), "local x::Symmetric{Float64,M} = 2.0 * S; " * asking("x isa Symmetric")))
+both_agree(x, y) = x ≈ y || isnan(x) && isnan(y)
+"Whether the gradient of the kernel of these statements has the value and the slope that Julia has for them."
+function statements_agree(lines)
+    kernel = Core.eval(Kinds, Meta.parse("@kernel statements_$(hash(lines))(q::V, y::V, A::M) = begin; $(join(lines, "; ")); end"))
+    plain = Core.eval(Kinds, Meta.parse("(q, y, A) -> begin; $(replace(join(lines, "; "), r"(^|; )(\w+)::" => s"\1local \2::")); lp; end"))
+    at = KIND_ARGUMENTS
+    value, slope = Base.invokelatest(Base.invokelatest(prepare, Base.invokelatest(gradient_kernel, kernel; active = :q)), at...)
+    expected = Base.invokelatest(plain, at...)
+    both_agree(value, expected) && (!isfinite(expected) || close_to(slope, difference((a...) -> Base.invokelatest(plain, a...), at, 1); tolerance = 1e-6))
+end
+const OF_STATEMENTS = (
+    ("X = 2.0 * Symmetric(q * q')", "lp::Float64 = (X isa Symmetric ? 5.0 : 2.0) * q[1]"),
+    ("X::M = 2.0 * Symmetric(q * q')", "lp::Float64 = (X isa Matrix ? 5.0 : 2.0) * q[1]"),
+    ("X::Symmetric{Float64,M} = 2.0 * Symmetric(q * q')", "lp::Float64 = (X isa Symmetric ? 5.0 : 2.0) * q[1]"),
+    ("X::AbstractMatrix{Float64} = 2.0 * Symmetric(q * q')", "lp::Float64 = (X isa Symmetric ? 5.0 : 2.0) * q[1]"),
+    ("S = Symmetric(q * q' + A * A')", "X = S + S", "C = cholesky(X)", "lp::Float64 = logdet(C) + sum(abs2, C.L \\ y)"),
+    ("S = Symmetric(q * q' + A * A')", "X::M = S + S", "lp::Float64 = sum(X * y)"),
+    ("S = Symmetric(q * q' + A * A')", "X::M = 2.0 * S", "Y = X .+ 1.0", "lp::Float64 = sum(abs2, Y)"),
+    ("D = Diagonal(q)", "X = 2.0 * D", "lp::Float64 = (isnan((X * [1.0, 2.0, Inf])[1]) ? 5.0 : 2.0) * q[1]"),
+    ("D = Diagonal(q)", "X::M = 2.0 * D", "lp::Float64 = (isnan((X * [1.0, 2.0, Inf])[1]) ? 5.0 : 2.0) * q[1]"),
+    ("L = LowerTriangular(q * q')", "T = L + L", "z = T \\ y", "lp::Float64 = sum(z)"), ("L = LowerTriangular(q * q')", "T::M = L + L", "lp::Float64 = sum(T) + (T isa Matrix ? q[1] : 0.0)"),
+    ("S = Symmetric(q * q')", "X::M = begin; Y = copy(A); Y .= 2.0 * S; Y; end", "lp::Float64 = (X isa Matrix ? 5.0 : 2.0) * sum(X)"),
+    ("S = Symmetric(q * q')", "X = 2.0 * S", "s = sum(X; dims = 1)", "lp::Float64 = sum(s) + tr(X)"),
+    ("S = Symmetric(q * q')", "X = 2.0 * S", "lp::Float64 = dot(y, X, y) + X[1, 2] + sum(diag(X))"),
+    ("S = Symmetric(q * q')", "X = 2.0 * S", "p = (X, q[1])", "lp::Float64 = (p[1] isa Symmetric ? 5.0 : 2.0) * p[2]"),
+    ("S = Symmetric(q * q')", "p::Tuple{M,Float64} = (2.0 * S, q[1])", "lp::Float64 = (p[1] isa Matrix ? 5.0 : 2.0) * p[2]"),
+    ("C = cholesky(Symmetric(q * q' + A * A'))", "T = 2.0 * C.L", "lp::Float64 = (isnan((T * [1.0, 3.0, Inf])[1]) ? 5.0 : 2.0) * q[1]"))
+@testset "matrix types: what a call is given and a name keeps" begin
+    for line in (GIVEN_A_KIND.right..., KEPT.right...)
+        @test agrees_in_kinds(line)
+    end
+    for line in (GIVEN_A_KIND.refused..., KEPT.refused...)
+        @test_throws GradientError gradient_in_kinds(line)
+    end
+    for lines in OF_STATEMENTS
+        @test statements_agree(lines)
+    end
+end
+# Julia's own `sum` for the matrix calls the `mapreduce` of the author's, by the type that it has there.
+@testset "matrix types: an own method inside of Julia's sum" begin
+    lines = ("sum(abs2, 2.0 * S)", "sum(sum(abs2, 2.0 * S; dims = 1))")
+    @test all(agrees_in_kinds, lines)
+    Core.eval(Kinds, :(Base.mapreduce(::typeof(abs2), ::typeof(Base.add_sum), X::Symmetric{Float64,M}; dims = :) = dims === (:) ? 7.0 * X[1, 1] : reshape([7.0 * X[1, 1]], 1, 1)))
+    own = [m for f in (mapreduce, Core.kwcall) for m in Base.invokelatest(methods, f) if m.module === Kinds]
+    try
+        @test !isempty(own)
+        foreach(line -> (@test_throws r"method of yours" gradient_in_kinds(line)), lines)
     finally
         foreach(Base.delete_method, own)
     end

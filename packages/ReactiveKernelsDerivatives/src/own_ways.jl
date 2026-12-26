@@ -191,11 +191,13 @@ end
 """
 The function for which the author has a method that Julia may run where it computes `f(g, xs...)`, or `nothing`.
 `types` are those of `xs`, and `g` is the type of the function: `Function` for one that is not known, and `identity`
-for one written in place or for none. With `nothing` for `f`, whatever it computes. `inner` leaves out what Julia exports.
+for one written in place or for none. With `nothing` for `f`, whatever it computes. `inner` leaves out what Julia exports,
+and `apart` these functions.
 """
-function own_way(b::Builder, f, g, types; inner = false)
+function own_way(b::Builder, f, g, types; inner = false, apart = ())
     Union{} in types && return nothing
     for way in own_ways(b)
+        way.f in apart && continue
         # What runs the dots is of no concern elsewhere.
         of_dots = way.f !== nothing && parentmodule(way.f) === Base.Broadcast ||
             any(P -> P isa Type && P !== Any && P <: Base.Broadcast.Broadcasted, Base.unwrap_unionall(way.method.sig).parameters)

@@ -433,7 +433,9 @@
   the gradient. `typeof(x)`, `x isa Symmetric`, a function or a method of yours that Julia picks by that type, and a loop over the
   columns went another way there, and `(D + D) * y` with an infinite entry gave `NaN`. Value and slope were wrong without an error.
   They are Julia's now, or the call is refused: `sum(f, 2.0 * S)` where another method than for a plain matrix runs, `parent(2.0 * S)`,
-  and a question about the type of a matrix that a loop starts as `Symmetric` and hands on as a plain one.
+  and a question about the type of a matrix that a loop starts as `Symmetric` and hands on as a plain one. A write into an entry of such
+  a matrix is refused too: Julia throws for some entries of it and keeps others twice. Write into `Matrix(X)`. With `X::Matrix{Float64} = 2.0 * S`
+  or `X .= 2.0 * S` for a matrix `X`, it is a plain matrix in both.
 - `cholesky` takes a `Diagonal`, also inside `Symmetric` or `Hermitian`, with solves, `logdet`,
   `.L` and `.U`. It takes the square roots of the diagonal and makes no full matrix.
 - `D \ y` for a `Diagonal` `D`, also one that the gradient flows through.

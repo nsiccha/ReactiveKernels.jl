@@ -298,7 +298,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     taken === nothing && return nothing
     axis, rest = taken
     f, _ = callee(b, s, head)
-    g = nothing
+    g, first = nothing, Any[]
     if f in (sum, maximum, minimum) && length(rest) == 2
         g, gref = callee(b, s, rest[1])
         x = lower!(b, s, rest[2])
@@ -306,6 +306,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
         refuse_an_own_sum(b, mapreduce, Any[Core.Typeof(g), typeof(reduces_with(f)), atom_type(b, x)])
         refuse_an_own_way(b, f, Core.Typeof(g), Any[atom_type(b, x)])
         ask_as_julia_runs(b, f, Any[Core.Typeof(g)], Any[x]; keywords = (:dims => axis,))
+        first, J = Any[Core.Typeof(g)], julias_type(b, x)
         x = apply!(b, g, gref, Any[x], true)
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))
@@ -316,15 +317,17 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
             refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, x)])
         end
         ask_as_julia_runs(b, f, Any[], Any[x]; keywords = (:dims => axis,))
+        J = julias_type(b, x)
     else
         return nothing
     end
     f === cumsum && axis == 1 && atom_type(b, x) <: AbstractVector && return write!(b, cumsum, x)
     atom_type(b, x) <: AbstractMatrix || refuse("`", nameof(f), "` over an axis of a ", atom_type(b, x))
-    f === cumsum && !has_running_sums(julias_type(b, x), axis) &&
-        refuse("`cumsum` with `dims = ", axis, "` of a ", julias_type(b, x), ", for which Julia has none")
+    f === cumsum && !has_running_sums(J, axis) && refuse("`cumsum` with `dims = ", axis, "` of a ", J, ", for which Julia has none")
     is_structured(atom_type(b, x)) && (x = write!(b, dense, x))
-    write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
+    value = write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
+    # The running sums of a triangle are one too.
+    typeintersect(J, NAMES_ITS_PARTS) === Union{} ? value : in_julia!(b, value, Base.promote_op(Core.kwcall, NamedTuple{(:dims,),Tuple{Int}}, Core.Typeof(f), first..., J))
 end
 # Julia writes the running sums into a matrix of the same kind, and throws where that does not hold them.
 has_running_sums(T::Type, axis) = !(T <: Union{Symmetric,Hermitian,Diagonal,

@@ -26,12 +26,13 @@ tells_of_moving(b::Builder, a) = a isa Parts ? any(x -> tells_of_moving(b, x), a
     whole(a) isa Symbol && haskey(b.types, whole(a)) && is_message(atom_type(b, a)) && reads_active(b, whole(a))
 
 """
-    opened!(builder, f, ref, args, dotted) -> the result's atom, or nothing
+    opened!(builder, f, ref, args, dotted; whole_too = false) -> the result's atom, or nothing
 
 Take the call `f(args...)` apart where a gradient flows into it and the reverse has
-no rule for it. `nothing` where the call stays one step.
+no rule for it. `nothing` where the call stays one step. With `whole_too` it is taken apart
+as well where no gradient flows, or where its answer does not move with the operands.
 """
-function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
+function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; whole_too::Bool = false)
     b.forward || return nothing
     types = Type[atom_type(b, a) for a in args]
     if any(a -> a isa Column, args)
@@ -47,7 +48,7 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     entries = dotted ? Type[is_array(T) ? eltype(T) : T for T in types] : types
     any(a -> tells_of_moving(b, a), args) && !(Base.promote_op(f, entries...) <: ONLY_TELLS) &&
         refuse(show_call(ref, dotted), " reads a text or an error made from a value that the gradient flows through")
-    any(a -> is_active(b, a), args) || return nothing
+    any(a -> is_active(b, a), args) || whole_too || return nothing
     if !runs_an_own_method(b, f, entries)
         has_reverse(b, f, args, types, dotted) && return nothing
         value = at_log_abs!(b, f, ref, args, dotted)
@@ -59,7 +60,7 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     if is_discrete(result)
         result <: ONLY_TELLS || !takes_bits(Tuple{Core.Typeof(f),entries...}) ||
             refuse(show_call(ref, dotted), " may hand out the bits of a number")
-        return nothing
+        whole_too || return nothing
     end
     # Which method runs has to follow from the types alone.
     f isa Function && Base.isdispatchtuple(Tuple{Core.Typeof(f),entries...}) || return nothing
@@ -105,6 +106,8 @@ function opened_body!(b::Builder, f, source, args, types)
     given = atom_type(b, result)
     # Julia may know less about the result than the steps do, as for a law made inside.
     given <: declared && return result
+    # Such as `2.0 * Symmetric(A)`, which the gradient keeps as a plain matrix.
+    has_another_type(b, result) && julias_type(b, result) <: Base.promote_op(f, (julias_type(b, a) for a in args)...) && return result
     source.recorded && is_number(declared) && is_number(given) && isconcretetype(declared) ||
         refuse("the result is a ", declared, ", not a ", given)
     as_number!(b, declared, result)
@@ -123,8 +126,8 @@ function called_kernel!(b::Builder, p::Plan, head, args::Vector{Any})
     length(p.want) == 1 || refuse("the kernel `", head, "`, which has several results, inside an expression")
     values = Dict{Any,Any}()
     for (v, a) in zip(p.have, args)
-        atom_type(b, a) <: valtype(v) || refuse("the input `", v.name, "` of the kernel `", head, "` is a ", valtype(v),
-            ", not a ", atom_type(b, a))
+        julias_type(b, a) <: valtype(v) || refuse("the input `", v.name, "` of the kernel `", head, "` is a ", valtype(v),
+            ", not a ", julias_type(b, a))
         values[canon_id(p.graph, v.id)] = a
     end
     reads_on_in!(b, line_modules!(Any[], p.recipes))

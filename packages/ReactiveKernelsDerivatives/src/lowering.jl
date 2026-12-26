@@ -265,7 +265,7 @@ function type_in(b::Builder, s::Scope, x::Expr)
 end
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
-    T isa Type && atom_type(b, value) <: T && return value
+    T isa Type && (has_another_type(b, value) ? is_as_declared(b, value, T) : atom_type(b, value) <: T) && return value
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
     T isa Type && is_a_copy(b, value, T) && return copied!(b, value)
@@ -486,7 +486,7 @@ function apply_as_here!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_
             refuse_inside(e, own, ": ")
         end
         value === nothing || return value
-        is_discrete(Base.promote_op(f, types...)) && return call!(b, f, ref, args; dotted)
+        is_discrete(Base.promote_op(f, types...)) && return call_whole!(b, f, ref, args, dotted)
         refuse(own, ": its types are not known")
     end
     if f === (*) && length(args) > 2 && any(a -> is_active(b, a), args)
@@ -528,7 +528,7 @@ function apply_as_here!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_
     step = !dotted ? nothing : f === (+) ? plus_unit_matrix!(b, args) : f === (*) ? dotted_unit!(b, args) : nothing
     step === nothing || return step
     result = opened!(b, f, ref, args, dotted)
-    result === nothing ? call!(b, f, ref, args; dotted) : result
+    result === nothing ? call_whole!(b, f, ref, args, dotted) : result
 end
 
 """

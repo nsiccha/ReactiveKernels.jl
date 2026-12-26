@@ -194,5 +194,14 @@ function with_type!(b::Builder, p::Parts, T::Type)
         p.names !== nothing && p.names !== PAIR && fieldnames(T) == Tuple(p.names)) || refuse("a ", atom_type(b, p), " as a ", T)
     like(p, Any[with_type!(b, a, fieldtype(T, k)) for (k, a) in enumerate(p.atoms)])
 end
-with_type!(b::Builder, a, T::Type) = atom_type(b, a) === T ? a : is_a_copy(b, a, T) ? copied!(b, a) :
+with_type!(b::Builder, a, T::Type) = (has_another_type(b, a) ? is_as_declared(b, a, T) : atom_type(b, a) === T) ? a : is_a_copy(b, a, T) ? copied!(b, a) :
     write!(b, convert, is_number(T) ? GlobalRef(parentmodule(T), nameof(T)) : bound!(b, :declared_type, T), a)
+"""
+Whether Julia leaves `a`, which has another type there, as it is where it is declared to be a `T`. What is no `T` it converts, and that is a
+value of its own, with the type `T`.
+"""
+function is_as_declared(b::Builder, a, T::Type)
+    julias_type(b, a) <: T && return true
+    a isa Parts || ask_as_julia_runs(b, convert, Any[Type{T}], Any[a])
+    false
+end

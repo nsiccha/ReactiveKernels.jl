@@ -21,6 +21,7 @@ function scan!(b::Builder, r::Recipe, inputs)
     all(a -> atom_type(b, a) <: Union{Number,AbstractVector{<:Number},Matrix{<:Number}}, leaves(seed)) || refuse("a scan that carries a ", atom_type(b, seed))
     scan.includes_init && is_array(atom_type(b, seed)) && refuse("a scan with `include_init` that carries a vector")
     scan.includes_init && seed isa Parts && refuse("a scan with `include_init` that carries a tuple")
+    refuse_own_positions(b, each)
     gives_vectors = Ref(false)
     outputs = region_of!(b, Any[only_name(r)]) do inner
         parts = [each_entry!(inner, x) for x in each]
@@ -81,4 +82,13 @@ function length_of!(b::Builder, body::Builder, x::Symbol, outside)
         axis === nothing || return write!(b, size, d.args[1], axis; base = :n)
     end
     refuse("a scan whose output is a vector with a length that is only known in its step")
+end
+
+"A scan runs over the positions `eachindex(each...)`, which are counted here. A method of the author's can give them in another order."
+function refuse_own_positions(b::Builder, each)
+    isempty(own_ways(b)) && return
+    for types in Iterators.product((Base.uniontypes(julias_type(b, x)) for x in each)...)
+        refuse_an_own_way(b, eachindex, typeof(identity), collect(Any, types))
+        foreach(T -> steps_through(b, T), Base.uniontypes(Base.promote_op(eachindex, types...)))
+    end
 end

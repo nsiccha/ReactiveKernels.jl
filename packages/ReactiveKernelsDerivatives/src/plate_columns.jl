@@ -25,6 +25,7 @@ moving_columns(b::Builder, a) = columns_in(b, a) !== nothing && is_active(b, a)
 function column_of_cell(b::Builder, a)
     d = columns_in(b, a)
     d === nothing && return nothing
+    refuse_own_columns(b, a)
     A = only(d.args)
     cells = write!(b, (:), 1, how_many!(b, a); base = :cells)
     Column(d.f === eachcol ? A : write!(b, permutedims, A), eltype(b.types[a]), cells, a)
@@ -86,6 +87,8 @@ function call_with_columns!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool;
         own === nothing || refuse("`length` of a column in the cell of a plate runs a method of yours for `", (length, size)[own], "`, which the gradient does not take")
         return write!(b, size, a.name, 1; base)
     elseif length(args) == 2 && f === getindex && a isa Column && (I = atom_type(b, args[2])) <: Integer && I !== Bool
+        # An entry of the matrix is read here, and not one of the column.
+        runs_an_own_call(b, f, args) && refuse("an entry of a column in the cell of a plate is read by a method of yours for `getindex`, which the gradient does not take")
         return number(write!(b, column_entries, a.name, whole(args[2]); base))
     elseif length(args) == 2 && f === LinearAlgebra.dot && all(x -> atom_type(b, x) <: AbstractVector, args) && adds_products(b, args...)
         total = call_with_columns!(b, sum, GlobalRef(Base, :sum), Any[call_with_columns!(b, *, GlobalRef(Base, :*), args, true)], false)
