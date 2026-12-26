@@ -48,12 +48,20 @@ end
 prepare(raised)([0.0, 0.0])
 ```
 
+For example, `sort!(ifelse(flag, x, w))` changes the selected input. Use
+`sort(ifelse(flag, x, w))`. When each entry of `rows` is an array, copy the
+entry before changing it, as in `append!(copy(rows[k]), z)`. The check
+recognizes `k::Int` as a single index. With an untyped `k` it can miss the
+write, since `rows[k]` could also be a fresh slice.
+
 A write is `a[i] = v`, `a.x = v`, `a .= v`, an update such as `+=` of an entry,
 or a call `f!(a, …)`, on any path through the statement. The check reads the
 statement and does not run it. It misses some writes: above all those of a
 function whose name does not end in `!`, those into a later argument, as in
-`rand!(rng, a)`, and those through a wrapper or container it does not know. Such
-a kernel can still give a wrong number. It also refuses some correct statements,
+`rand!(rng, a)`, and those through a wrapper or container it does not know. A
+prepared native kernel [gives such a call a copy](inputs.md) where the function is
+`@traceable` or named with a `!`. Any other function that writes into its argument
+can still give a wrong number. The check also refuses some correct statements,
 above all a call `f!(x, a)` that only reads `x`. Put that call into a function
 whose name has no `!`.
 

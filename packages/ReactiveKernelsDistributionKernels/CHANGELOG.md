@@ -1,6 +1,34 @@
 # Changelog
 
-## 0.1.49
+## 0.1.55
+
+- **Fixed:** the log density of `cauchy`, and of the half-Cauchy prior on a
+  scale, was `-Inf` far out where the density is finite: from about
+  `|z|` = 1.3e154 for the standardized value `z`, which a prior at `exp(u)`
+  reaches from about `u` = 355. The law squared `z`, and the square overflowed.
+  It now takes `2log|z|` for `log1p(z^2)` where the square overflows. Where the
+  square is finite every value is bit for bit what it was.
+
+## 0.1.54
+
+- `ReactiveKernels.flatppl_source` writes `hmm_logdensity` and
+  `hmm_log_weights_logdensity`, for one transition matrix, with
+  ReactiveKernelsFlatPPL 0.1.7. For this each law has a second recipe, with one scan
+  step per step of the series and the weights of the states in the carry. That of
+  `hmm_logdensity` keeps the derivative with respect to a transition or initial
+  weight that is zero. A derivative can exceed the range of `Float64` even for
+  a finite log density. Prepared Julia kernels use the same passes as before.
+
+## 0.1.53
+
+- **Fixed:** the slope of three laws was wrong at single numbers, where a law holds
+  a parameter at a limit of `Float64`: the negative binomial's in `log_r` was 0 at
+  `log_r = 703.2177540083662` and where its penalty reaches the largest `Float64`,
+  Weibull's in `log_k` was 1 at `log_k = 709.782712893384`, and a location-scale
+  law's in `log_scale` missed a term at `log_scale = -1419.565425786768`. The values
+  there and the slopes beside these numbers were right.
+
+## 0.1.52
 
 - `categorical_logit` and `categorical_logit_ref` compute their normalizer once
   for all observations that share the logits.
@@ -12,6 +40,30 @@
   below 1e-16: `binomial(10, 1e-17).ccdf(0)` is 1e-16 (it was 0).
 - `standard_student_t(Inf).quantile(p)` is the normal quantile (it never
   returned).
+
+## 0.1.51
+
+- The FlatPPL form of a checked distribution parameter loads together with
+  `ReactiveKernelsFlatPPL`. `flatppl_law` needs no back end, as before. This
+  needs ReactiveKernels 0.2.335.
+
+## 0.1.50
+
+- `bernoulli` and `binomial` take `probit`, the standard normal quantile of
+  `p`, in place of `p`. The log density and its gradient stay finite where the
+  probability rounds to 0 or 1: an observed failure at `probit = 9` has log
+  density -43.63, and from `p` it has `-Inf`.
+- `ReactiveKernels.kernel_input_port(law, :p, DistributionKernelSources._normal_cdf)`
+  finds that input, so a model compiler can bind a probit link's predictor
+  to it.
+
+## 0.1.49
+
+- The gradient of `hmm_logdensity` with two hidden states takes about half
+  the time. `normal_hmm_logdensity` and `exponential_hmm_logdensity` call it
+  and gain the same amount. Reverse mode no longer stores the outcome of the
+  check for lost weights at every step, and has nothing to undo for the scale
+  of a step that keeps it. Values and gradients are unchanged.
 
 ## 0.1.48
 

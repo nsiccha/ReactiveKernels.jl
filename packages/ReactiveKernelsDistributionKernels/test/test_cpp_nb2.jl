@@ -1,7 +1,8 @@
 module CppNegativeBinomialTests
 
-using Test, Libdl, ReactiveKernels
+using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 import SpecialFunctions
+include("../../../test/cpp_test_helpers.jl")
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     negative_binomial2, dirichlet_multinomial_logdensity
@@ -33,8 +34,9 @@ end
         @test dm(counts,n,alpha) ≈ reference rtol=2e-12 atol=2e-12
     end
     compiler=Sys.which("c++")
-    if compiler === nothing
-        @test_skip "a C++17 compiler is needed for numerical ABI checks"
+    boost_flags,boost=cpp_boost(DIGAMMA_HEADER; compiler)
+    if !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
     else
         scalar=prepare(scalar_density; want=:result)
         total=prepare(total_density; want=:result)
@@ -45,11 +47,7 @@ end
             mktempdir() do dir
                 file=joinpath(dir,"nb2.cpp");library=joinpath(dir,"nb2." * Libdl.dlext)
                 write(file,source)
-                flags=runtime===:portable ? ["-fno-exceptions"] : String[]
-                # The source includes Boost's digamma; a host without Boost on
-                # its include path names a copy, as RK's C++ tests read it.
-                boost=get(ENV,"RK_CPP_BOOST_INCLUDE","")
-                isempty(boost) || append!(flags,["-isystem",boost])
+                flags=[boost_flags; runtime===:portable ? ["-fno-exceptions"] : String[]]
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
                 handle=Libdl.dlopen(library)
                 try

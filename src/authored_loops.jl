@@ -151,12 +151,14 @@ function _kernel_check_cell_lambda(lambda, call, mod, outer)
     params = Set{Symbol}()
     _kernel_collect_binders!(params, lambda.args[1])
     what = callee === scan ? "a scan step" : "a plate cell"
-    _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer)
+    counters = _counting_parameters(lambda.args[1], _entry_ranges(callee, call, lambda))
+    _kernel_check_cell_statements(lambda.args[2], params, what, mod, outer; counters)
 end
 
-# `outputs` are the arrays that the body's own loop makes, one entry in each turn.
+# `outputs` are the arrays that the body's own loop makes, one entry in each turn,
+# and `counters` those of `params` that count.
 function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, mod, outer = ();
-                                       outputs = ())
+                                       outputs = (), counters = isempty(outputs) ? () : params)
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
     assignments = Union{Nothing,Expr}[]
@@ -179,8 +181,7 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
         _check_statement_writes(makes ? statement.args[2] : statement, mod, values, name ->
             name in outputs ? "whose entries the loop makes once each" :
             name in made ? "which another statement makes" :
-            string(name in params ? "an argument of " : "which comes from outside ", what);
-            counters = isempty(outputs) ? () : params)
+            string(name in params ? "an argument of " : "which comes from outside ", what); counters)
     end
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)

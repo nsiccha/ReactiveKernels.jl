@@ -9,12 +9,13 @@ module ValueAndGradientTests
 # `digamma`), the exported-C check only when `RK_CPP_CBE` names llvm-cbe, and
 # the JAX checks only when `RK_JAX_PYTHON` names a Python with jax
 # (`jax_python.jl`).
-using ReactiveKernels, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
 import ReactiveKernelsJS
 import Eigen_jll
 include("jax_python.jl")
+include("cpp_test_helpers.jl")
 # A portable source with a matrix-vector product includes <Eigen/Core>
-# (`src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.
+# (`packages/ReactiveKernelsCpp/src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.
 const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
 # The sub-kernel: a record of constants beside the active vector.
@@ -372,11 +373,10 @@ end
         # A call prepares nothing, so tasks on several threads share one.
         @test all(==(reference), fetch.([Threads.@spawn(VG(q, control, n)) for _ in 1:8]))
         # In a body the call's type is inferred and its call into the backend
-        # is dispatched statically, with a concrete result: no warning at
-        # `:rk`. `:all` also audits the backend's own code, which Enzyme.jl's
-        # dogfood line dispatches at run time on a derivative's first call.
-        outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_outer; want = (:value, :gradient),
-                                                                     type_stability_level = :rk)
+        # is dispatched statically, with a concrete result: no warning. The
+        # check ends at that call. Enzyme dispatches a derivative's first call
+        # at run time, which no kernel can change.
+        outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_outer; want = (:value, :gradient))
         @test (@test_logs min_level = Base.CoreLogging.Warn outer(q, scale, weights, n)) == reference
         steps = prepare(vg_steps; want = :final)
         @test steps(q, scale, weights, n, 4, 0.01) == steps_reference(prepared, q, scale, weights, n, 4, 0.01)
@@ -399,8 +399,7 @@ end
         many_prepared = prepare_ad(vg_many, AutoEnzyme(), q, many...; active = :q, want = :lp)
         @test @inferred(VG_MANY(q, many...)) == ad_value_and_gradient(many_prepared, q, many...)
         @test VG_MANY(q, many...)[2] ≈ -2 * sum(many) .* q rtol = 1e-14
-        many_outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_many_outer; want = :gradient,
-                                                                          type_stability_level = :rk)
+        many_outer = @test_logs min_level = Base.CoreLogging.Warn prepare(vg_many_outer; want = :gradient)
         @test (@test_logs min_level = Base.CoreLogging.Warn many_outer(q, many...)) ==
               VG_MANY(q, many...)[2]
         # A constant record holding a matrix: both calls give the value, and the
@@ -451,11 +450,13 @@ end
     end
 
     (; clang, opt, plugin) = cpp_library_tools()
+    flags, boost = cpp_boost(DIGAMMA_HEADER; compiler = clang)
     if any(isnothing, (clang, opt, plugin))
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    elseif !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
     else
-        boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-        flags = isempty(boost) ? String[] : ["-isystem", boost]
+        export_flags = replace(flags, "-isystem" => "--isystem")
         mktempdir() do dir
             library = cpp_library(join(sources); dir, name = "vg", flags)
             file, ir = joinpath(dir, "vg.cpp"), read(joinpath(dir, "vg.enzyme.ll"), String)
@@ -469,7 +470,7 @@ end
                 # The maintained exporter's plain C needs no Enzyme to compile.
                 export_py = joinpath(@__DIR__, "..", "benchmark", "cpp_export", "export.py")
                 out = joinpath(dir, "export")
-                run(`python3 $export_py $file $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe $(isempty(boost) ? String[] : ["--isystem", boost])`)
+                run(`python3 $export_py $file $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe $export_flags`)
                 cc = something(Sys.which("clang-21"), Sys.which("cc"))
                 exported = joinpath(dir, "exported." * Libdl.dlext)
                 run(`$cc -O2 -fPIC -shared $(joinpath(out, "kernel.c")) -lm -o $exported`)
@@ -484,7 +485,7 @@ end
                     @test_skip "the pooled export needs Linux and libEnzyme e1fb0f5d or later"
                 else
                     pooled = joinpath(dir, "export-pool")
-                    run(`python3 $export_py $file $pooled --clang $clang --opt $opt --enzyme $plugin --cbe $cbe --enzyme-option=-enzyme-pool-allocations $(isempty(boost) ? String[] : ["--isystem", boost])`)
+                    run(`python3 $export_py $file $pooled --clang $clang --opt $opt --enzyme $plugin --cbe $cbe --enzyme-option=-enzyme-pool-allocations $export_flags`)
                     @test occursin("\"enzyme_options\": [\n    \"-enzyme-pool-allocations\"\n  ]",
                         read(joinpath(pooled, "manifest.json"), String))
                     @test occursin("__enzyme_pool1_alloc(", read(joinpath(pooled, "kernel.c"), String))

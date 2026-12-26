@@ -790,11 +790,13 @@ _kernel_endpoint_reads(x, names::Set{Symbol}) =
 
 # An endpoint call left at its position. The object's builder binds the
 # callee's graph, prepared once, to a local the call reads
-# (`_kernel_endpoint_arm_child`). The local is named `prepared <callee>`: no
-# port name contains a space, so no port of the method can shadow it, and the
+# (`_kernel_endpoint_arm_child`). The local is named `prepared:<callee>`: no
+# port name contains a colon, so no port of the method can shadow it, and the
 # name has no leading `#`, so lowering keeps it as spelled
-# (`_lowering_gensym`) and `code_expr` contains it. It is assigned once,
-# before the first endpoint that reads it. `actuals` are the callee's inputs in order: the residual owner
+# (`_lowering_gensym`) and `code_expr` contains it. Julia 1.10 prints the field
+# names of a `NamedTuple` type bare, so the name of a capture has to parse that
+# way, which one with a space does not. It is assigned once, before the first
+# endpoint that reads it. `actuals` are the callee's inputs in order: the residual owner
 # ports, then the call's arguments. An owner port a surrounding `let` rebinds
 # would pass the `let`'s value instead, so that is refused.
 function _kernel_endpoint_in_place_call!(st::_KernelEndpointBuildState, key, name::Symbol,
@@ -807,7 +809,7 @@ function _kernel_endpoint_in_place_call!(st::_KernelEndpointBuildState, key, nam
             "`let` binding"))
     end
     child = get!(st.arm_children, _untyped(key)) do
-        (Symbol("prepared ", name), spec_expr(), length(actuals), name)
+        (Symbol("prepared:", name), spec_expr(), length(actuals), name)
     end
     _untyped(key) in st.method_arm_keys || push!(st.method_arm_keys, key)
     Expr(:call, child[1], actuals...)
@@ -1075,7 +1077,7 @@ function _kernel_endpoint_arm_child(name::Symbol, spec::KernelSpec, nactuals::In
     n == nactuals || throw(ArgumentError(
         "endpoint :$name is applied in place to $nactuals input(s) but its graph has $n " *
         "($(join((v.name for v in inputs(spec)), ", ")))"))
-    _KernelPreparedChild(name, prepare(spec))
+    _KernelPreparedChild(name, _deferring_unbound_names(() -> prepare(spec)))
 end
 
 """

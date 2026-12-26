@@ -4,7 +4,7 @@ module TailBoundaryTests
 # zero. Each endpoint returns that constant from a lazy arm before any
 # arithmetic with an infinite slope (snag lognormal-cdf-sc-5f98e4a8: an
 # infinite standardized value times a zero density gave a NaN scale gradient).
-using Test, ReactiveKernels, Libdl
+using Test, ReactiveKernels, ReactiveKernelsCpp, Libdl
 import Enzyme
 import ReactiveKernelsDistributionKernels.DistributionKernelSources as S
 

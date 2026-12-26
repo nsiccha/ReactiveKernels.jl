@@ -22,6 +22,7 @@ ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
 ReactiveKernelsKernelExamples = "c1a917b0-63b1-4b16-afa9-60dbf16f95f3"
 ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 ReactiveKernelsPPLExamples = "a4d4be3d-45c5-49cc-80d7-34e606a16bce"
+ReactiveKernelsWGSL = "ebcbc221-fc8e-4a23-af16-b327e8475fd7"
 SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
 SciMLSensitivity = "1ed8b502-d754-442c-8d5d-10ac956f44a1"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
@@ -36,7 +37,7 @@ ReactiveKernelsCompatibilityExamples = "0.1"
 ReactiveKernelsDerivatives = "0.1"
 ReactiveKernelsDistributionKernels = "0.1"
 ReactiveKernelsKernelExamples = "0.1"
-ReactiveKernelsPPL = "0.2.8"
+ReactiveKernelsPPL = "0.2.152"
 ReactiveKernelsPPLExamples = "0.1"
 julia = "1.10"
 
@@ -59,6 +60,9 @@ path = "ReactiveKernelsJAX"
 [sources.ReactiveKernelsJS]
 path = "ReactiveKernelsJS"
 
+[sources.ReactiveKernelsWGSL]
+path = "ReactiveKernelsWGSL"
+
 [sources.ReactiveKernelsBatchingExamples]
 path = "ReactiveKernelsBatchingExamples"
 
@@ -76,7 +80,7 @@ path = "ReactiveKernelsKernelExamples"
 
 [sources.ReactiveKernelsPPL]
 url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
-rev = "0e3fa281bf7c74a3e9b11a482a9aaa594ff7b522"
+rev = "d6d4a2c490252ea7f2b844e3d337ef3c307531c0"
 
 [sources.ReactiveKernelsPPLExamples]
 path = "ReactiveKernelsPPLExamples"

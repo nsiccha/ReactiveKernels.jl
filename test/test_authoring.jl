@@ -152,6 +152,17 @@ end
 end
 end
 
+module AuthoringKeywordFixture
+using ReactiveKernels
+@traceable weighed(a; k, l = 0.0) = a + 10k + 100l
+const REST = (; l = 3.0)
+# One statement as a kernel's and as Julia's own.
+as_kernel(statement) = prepare(@eval @kernel $(gensym(:joined))(a, b, c) = begin
+    r = $(deepcopy(statement))
+end)
+as_julia(statement) = @eval (a, b, c) -> $statement
+end
+
 function _authoring_chunk_capture_expr(recipe_count)
     capture = :original_read_indices
     statements = Any[:(x::Int)]
@@ -724,12 +735,12 @@ end
             return y
         end
         @test @inferred(prepare(nested_explicit_default)(2.0)) == 3.0
-        @test_throws ArgumentError begin
-            @kernel nested_missing_default() = begin
-                y::Float64 = nested_default()
-                return y
-            end
+        # An omitted default is the child's own, as in Julia.
+        @kernel nested_omitted_default() = begin
+            y::Float64 = nested_default()
+            return y
         end
+        @test @inferred(prepare(nested_omitted_default)()) == 2.0
     end
 
     @testset "a one-name tuple left side binds the first element" begin
@@ -1862,6 +1873,50 @@ end
         end
         @test Tuple(v.name for v in kernel_graph(doblock).recipes[1].inputs) == (:v,)
         @test prepare(doblock)([1.0, 2.0]) == [2.0, 3.0]
+    end
+
+    @testset "keywords and defaults on both sides of a semicolon" begin
+        as_kernel, as_julia = AuthoringKeywordFixture.as_kernel, AuthoringKeywordFixture.as_julia
+        same(statement) = isequal(Base.invokelatest(as_kernel(statement), 1.0, 2.0, 3.0),
+                                  Base.invokelatest(as_julia(statement), 1.0, 2.0, 3.0))
+        # A call takes the keywords before the `;` and those after it.
+        for call in (:(weighed(b; k = a, l = c)), :(weighed(k = a, l = c, b)), :(weighed(k = a, b; l = c)),
+                     :(weighed(k = a, b;)), :(weighed(l = a, b; k = a, REST...)),
+                     :(weighed(k = a, weighed(k = a, b; l = c); l = weighed(k = c, a; l = b))),
+                     :(sum(abs2, [a, b], init = c; dims = 1)))
+            @test same(call)
+        end
+        # The later `REST...` replaces the `l` before the `;`, as in Julia.
+        @test Base.invokelatest(as_kernel(:(weighed(l = a, b; k = a, REST...))), 1.0, 2.0, 3.0) == 312.0
+        # A local function's `p = 2a` before the `;` is an optional positional argument.
+        # A parameter `a` hides the input `a` in the body, not in the default `2a` before it.
+        for (header, body, calls) in (
+                (:(g(p = 2a)), :(p + 1), (:(g()), :(g(b)))),
+                (:(g(p = 2a; q = 5.0)), :(p + 10q),
+                 (:(g()), :(g(b)), :(g(b; q = c)), :(g(q = c, b)), :(g(; q = c)))),
+                (:(g(o, p = 2o; q = 3p)), :(o + 10p + 100q), (:(g(b)), :(g(b, c)), :(g(b; q = c)))),
+                (:(g(p = weighed(k = a, b; l = c); q = 5.0)), :(p + 10q), (:(g()), :(g(b)))),
+                (:(g(p::T = 2a; q::Float64 = 5.0) where {T<:Real}), :(T(p + 10q)), (:(g()), :(g(b)))),
+                (:(g(p = 2a; q = 5.0)::Float64), :(p + 10q), (:(g()), :(g(b)))),
+                (:(g(p = 2a; a = 5.0)), :(p + 10a), (:(g()), :(g(b; a = c)))),
+                (:(g(a = 5.0; q = a)), :(a + 10q), (:(g()), :(g(a)), :(g(a; q = c)))),
+                (:(g(a = 2a)::Float64), :(a + 1), (:(g()), :(g(a)))),
+                (:(g(; a = 5.0)), :(10a), (:(g()), :(g(a = c))))), call in calls
+            @test same(Expr(:block, Expr(:(=), header, body), call))
+            @test same(Expr(:block, Expr(:function, header, Expr(:block, body)), call))
+        end
+        @test same(quote g = function () b end; g() end)
+        @test same(quote g = function (p; q = 5.0) p + q end; g(b) + g(b; q = c) end)
+        # The function itself takes `p` by position only.
+        @kernel gives_a_function(n, x) = begin
+            r = begin
+                weigh(p = 2n; n = 5.0) = p + 10n + x
+                weigh
+            end
+        end
+        weigh = prepare(gives_a_function)(1.0, 7.0)
+        @test (weigh(), weigh(1.0), weigh(1.0; n = 1.0)) == (59.0, 58.0, 18.0)
+        @test_throws MethodError weigh(p = 1.0)
     end
 
     @testset "pure named-port composition and explicit boundaries" begin

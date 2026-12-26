@@ -63,6 +63,7 @@ include("nonallocating.jl")
 include("nonallocating_bodies.jl")
 include("type_stability_audit.jl")
 include("type_stability.jl")
+include("unbound_names.jl")
 include("graphops.jl")
 include("scan_history.jl")
 include("authored_loops.jl")
@@ -99,6 +100,7 @@ include("ad_value_and_gradient_kernel.jl")
 include("kept_values.jl")
 include("kept_gradients.jl")
 include("plate_reverse.jl")
+include("owned_inputs.jl")
 include("derivative_rules.jl")
 include("kernel_stateful.jl")
 include("additive_endpoints.jl")
@@ -135,6 +137,7 @@ include("random.jl")
 include("streaming.jl")
 include("streaming_helpers.jl")
 include("emission.jl")
+include("local_functions.jl")
 include("stable_recipes.jl")
 include("collection_sources.jl")
 include("records.jl")
@@ -181,22 +184,20 @@ include("jax_independent_maps.jl")
 include("jax_fft.jl")
 include("jax_ode.jl")
 include("jax_random.jl")
-include("cpp.jl")
-include("flatppl.jl")
-include(joinpath("procedure_backends", "cpp", "ProceduresCpp.jl"))
 include(joinpath("procedure_backends", "jax", "ProceduresJAX.jl"))
 include(joinpath("procedure_backends", "device", "ProceduresDevice.jl"))
 include("procedure_kernels.jl")
 include("procedure_together.jl")
 include("procedure_device.jl")
+include("procedure_device_cells.jl")
+include("procedure_device_julias.jl")
+include("procedure_device_functions.jl")
+include("procedure_device_derivatives.jl")
 include("procedure_partition.jl")
 include("procedure_jax_source.jl")
-include(joinpath("procedure_backends", "wgsl", "ProceduresWGSL.jl"))
-using .ProceduresWGSL: wgsl_source, WGSLSource, WGSLEmissionError
-include("procedure_wgsl.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
-export TypeInstabilityError, DerivativeAllocationError
+export TypeInstabilityError, UnboundNameError, DerivativeAllocationError
 export PartitionLocalityError, PartitionSeparabilityError, partition_locality, plate_partition,
     partition_footprint, partition_footprint_kernel,
     partition_footprints, partition_footprints_kernel, partition_separability,
@@ -241,7 +242,7 @@ export explain, code_expr, inputs, required_input_names, outputs, valtype
 export compose, extract, PreparationCache, BindingCache, prepare!, canon_id, ValueId
 export KernelSpec, KernelObjectSpec, KernelObjectValue, kernel_from_expr, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, jax_data_inputs, jax_has_checks, jax_requirements, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
-export wgsl_source, WGSLSource, WGSLEmissionError
+export wgsl_source, wgsl_precision, WGSLSource, WGSLPrecision, WGSLEmissionError, wgsl_refusals, WGSLRefusal, WGSLRefusals
 export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_split, CppDataSplit, cpp_r_bindings,
     cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppBuildError
 export DAGVisualization, visualize, dot_source, save_visualization

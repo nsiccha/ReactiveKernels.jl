@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
+import ReactiveKernelsWGSL
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module In64
@@ -125,7 +126,7 @@ end
 end
 
 # A check of the author's fails in the gradient as it does in the kernel.
-isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 @testset "branches: a check in other targets, $name" for (name, failure) in (:checked_first => "DomainError",
         :after_a_check => "DomainError", :throws_in_an_arm => "ArgumentError")
     g, q = gradient_kernel(getglobal(In64, name); active = :q), [0.5, 1.25]

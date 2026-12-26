@@ -171,3 +171,61 @@ end
         @test r.grad ≈ rk_fd_gradient(u -> f(u, ys, ms), [0.5]) rtol = 1e-6 atol = 1e-6
     end
 end
+
+# With `plate_layout = :chains`, a mask's zero-based positions were read as one-based
+# indices: each entry selected was the one before it, and the first raised a BoundsError.
+# In a plate the mask is a row of its own, which failed inside JAX.
+@kernel jax_mask_runtime(x::Float64, v::Vector{Float64}) = begin
+    picked = v[x .* v .> 1.0]
+    total = x * sum(picked) + length(picked) + sum(x * e^2 for e in picked; init = 0.0)
+    return total
+end
+@traceable jax_mask_later(x, rows) =
+    sum(x * r.a + r.b for r in rows[[x * i > 1.0 for i in 1:length(rows)]]; init = 0.0)
+@kernel jax_mask_records(x::Float64, rows::Vector{@NamedTuple{a::Int, b::Float64}}) = begin
+    total = jax_mask_later(x, rows)
+    return total
+end
+@kernel jax_mask_plate_runtime(x::Float64, ys::Vector{Vector{Float64}}) = begin
+    cells = plate(ys, Ref(x)) do y, t
+        picked = y[t .* y .> 1.0]
+        t * sum(picked) + length(picked)
+    end
+    total = sum(cells)
+    return total
+end
+@kernel jax_mask_plate_data(x::Float64, ys::Vector{Vector{Float64}}, ms::Vector{Vector{Bool}}) = begin
+    cells = plate(ys, ms, Ref(x)) do y, m, t
+        # The second row is computed entry by entry.
+        t * sum(y[m]) + length(y[m]) + sum((t .* y .+ 1.0)[m])
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "jax_source: a mask selects the same entries in every plate layout" begin
+    rows = [(a = 2k - 1, b = 2.0^k) for k in 1:3]
+    ys, ms = [[1.0, 2.0, 3.0], [4.0], [0.5, 6.0], Float64[]], [[true, false, true], [false], [false, true], Bool[]]
+    # Each `x` selects all entries, some with and without the first, one, or none.
+    kernels = ((:runtime, jax_mask_runtime, (:v,), ([3.0, 0.5, 2.0, 4.0],), (2.5, 0.7, 0.4, 0.3, 0.1)),
+               (:records, jax_mask_records, (:rows,), (rows,), (1.5, 0.7, 0.4, 0.2)),
+               (:plate_runtime, jax_mask_plate_runtime, (:ys,), (ys,), (2.5, 0.7, 0.3, 0.2, 0.1)),
+               (:plate_data, jax_mask_plate_data, (:ys, :ms), (ys, ms), (0.7,)))
+    cases = [(; name, f = prepare(k; have = (:x, data...), want = :total), layout, args = (x, values...),
+                src = jax_source(k; have = (:x, data...), want = :total, data, plate_layout = layout))
+             for (name, k, data, values, xs) in kernels for layout in (:padded, :groups, :chains) for x in xs]
+    if !rk_jax_available()
+        @test_skip false
+    else
+        results = rk_jax_evaluate_cases([(; c.src, c.args, grad = true, prepare = true) for c in cases])
+        @testset "$(c.name), $(c.layout), x = $(first(c.args))" for (c, r) in zip(cases, results)
+            f(x) = c.f(x, Base.tail(c.args)...)
+            x = first(c.args)
+            @test !haskey(r, :error)
+            haskey(r, :error) && (@info "failed" c.name c.layout x r.error; continue)
+            @test r.value ≈ f(x) rtol = 1e-12
+            # The selection is fixed near `x`, so the value is linear in it.
+            @test r.grad ≈ (f(x + 1e-3) - f(x - 1e-3)) / 2e-3 rtol = 1e-9 atol = 1e-9
+        end
+    end
+end

@@ -16,8 +16,14 @@ struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
     results::R
     sites::Vector{ErrorSite}
     name::Symbol
+    later::OnJuliasLater
 end
-Base.show(io::IO, m::SingleMethod) = print(io, "SingleMethod(", m.name, ")")
+function Base.show(io::IO, m::SingleMethod)
+    print(io, "SingleMethod(", m.name, ")")
+    copied = unique(reduce(vcat, map(_copied_for, m.callees); init = String[]))
+    isempty(copied) || print(io, ", which copies the arrays for `", join(copied, "`, `"), "`")
+    _show_whys(io, _whys(m.callees, m.later))
+end
 
 """
     prepare_single(procedure; externals = (;)) -> SingleMethod
@@ -26,7 +32,8 @@ A procedure ready to run for one item. After the first call it allocates
 nothing until a size changes: every array it makes is in storage it keeps. A
 call that needs more storage gets it and runs again from its inputs, so one
 preparation serves every size, and a result of another size gets a new array.
-What an open call takes from `externals` must depend on its arguments alone.
+What an open call takes from `externals` must depend on its arguments alone. A
+function there that is only for an `Array` gets copies, as with [`OnArrays`](@ref).
 That is a function of arrays, a `KernelSpec`, a [`DeviceGradient`](@ref), or
 [`OnArrays`](@ref) for code that wants an `Array`.
 
@@ -36,6 +43,13 @@ own to every function in `externals` that keeps storage. An array
 input is copied in; [`Shared`](@ref) leaves a large one where it is, which must
 then not be an array the method returned.
 
+A kernel that puts its arrays into something for an `Array`, such as a
+`Vector{Vector{Float64}}`, or asks whether they are one, as `x isa Vector`, gets Julia's
+own arrays, and allocates them. The first such call finds a container, also in a function
+that the kernel calls, and from then on all callees get them. So do those of a method for
+many items on a processor. A method for one item that does this says so, and why, when it
+is shown.
+
 A failure is thrown as the procedure's ordinary Julia throws it. An index
 out of range inside a callee is an `ArgumentError`, and arrays that do not fit
 together a `DimensionMismatch`.
@@ -43,10 +57,26 @@ together a `DimensionMismatch`.
 function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     types = storage_types(p)
     buffers = map(T -> zeros(T, 256), types)
-    derivatives = any(x -> x isa DeviceGradient, values(externals))
+    in_slot = device_callees(p; externals)
+    derivatives = any(takes_derivative, in_slot)
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
-    SingleMethod(compiled(device_function(p)), map(_with_own_arrays, device_callees(p; externals)), buffers,
-        map(b -> derivatives ? zero(b) : similar(b, 0), buffers), results, error_sites(p), p.name)
+    shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
+    arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
+    called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
+    SingleMethod(compiled(device_function(p)), called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
+end
+# An open call whose function takes the declared arrays of numbers only as `Array`s: as if
+# it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
+_with_copies(c, f, A) = f
+# The function in a callee that copies some of its arguments first.
+_function_in(f) = f
+_with_copies(c::Mapped, f::MappedFunction, A) = MappedFunction(_with_copies(c.callee, f.f, A), f.mapped)
+function _with_copies(c::External, f, ::Type{A}) where {A}
+    of_numbers(T) = T <: Array{<:Number} && isconcretetype(T)
+    in_arena = map(T -> of_numbers(T) ? ArenaArray{eltype(T),ndims(T),A} : T, c.inputs)
+    own = _function_in(f)
+    hasmethod(own, Tuple{c.inputs...}) && !hasmethod(own, Tuple{in_arena...}) || return f
+    OnArrays(f, (of_numbers(T) ? T(undef, ntuple(_ -> 0, ndims(T))) : nothing for T in c.inputs)...)
 end
 
 # A result the method keeps: the array it filled last, or a plain value.
@@ -62,12 +92,25 @@ _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(
     T <: Tuple ? map(_nothing_yet, fieldtypes(T)) : throw(ProcedureError("cannot keep a result of type ", T))
 @inline _on_slot(x::OwnResult, slot) = x
 @inline deliver!(::Arena, r::OwnResult, value) = _keep!(r, value)
-@inline _keep!(r::OwnResult, value) = (r.value = value; nothing)
+@inline _keep!(r::OwnResult, value) = (r.value = _as_julias(value); nothing)
 @inline function _keep!(r::OwnResult{Array{T,N}}, value::AbstractArray{T,N}) where {T,N}
     size(value) == size(r.value) || (r.value = Array{T,N}(undef, size(value)))
     into = r.value
     @simd ivdep for i in 1:length(value)
         @inbounds into[i] = _read(value, i)
+    end
+end
+# The vectors of a list are kept as well, each until its length changes.
+@inline function _keep!(r::OwnResult{Vector{Vector{T}}}, value::ArrayList) where {T<:Number}
+    into, n = r.value, length(value)
+    length(into) == n || resize!(into, n)
+    for k in 1:n
+        row = _read(value, k)
+        isassigned(into, k) && length(into[k]) == length(row) || (into[k] = Vector{T}(undef, length(row)))
+        kept = into[k]
+        for i in 1:length(row)
+            @inbounds kept[i] = _read(row, i)
+        end
     end
 end
 @inline _result(results::NamedTuple{<:Any,<:Tuple{Any}}) = _value(first(results))
@@ -83,23 +126,26 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
         elseif number == 0
             return _result(m.results)
         else
-            _throw_failure(m.sites, m.name, number)
+            _throw_failure(m.sites, m.name, number, state)
         end
     end
 end
 @inline _run_single!(m::SingleMethod, inputs) =
-    _run_slot_caught!(m.f, m.callees, m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
+    _run_slot_caught!(m.f, _or_on_julias(m), m.buffers, m.shadows, 1, OneSlot(), values(m.results), _whole(inputs))
 @noinline function _grow!(m::SingleMethod)
     n = 4 * length(first(m.buffers))
     n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
     foreach(b -> resize!(b, n), m.buffers)
     foreach(b -> isempty(b) || fill!(resize!(b, n), zero(eltype(b))), m.shadows)
 end
-@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int)
-    number > 0 && throw(exception(sites[number]))
-    number == WRONG_SHAPE && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$name`"))
-    throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$name`" :
-        "a reduction of no entries has no value in a call of procedure `$name`"))
+# `state` is the arena's own status. A call that has a number says only that it failed,
+# and the arena knows what went wrong in it.
+@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int, state::Int)
+    number > 0 && (state == 0 || sites[number].kind !== :failure) && throw(exception(sites[number]))
+    why, place = number > 0 ? (state, string(" in procedure `", name, "`: ", sites[number].message)) : (number, string(" in a call of procedure `", name, "`"))
+    why in (WRONG_SHAPE, RESULT_SIZES) && throw(DimensionMismatch(string("arrays of different sizes meet", place)))
+    throw(ArgumentError(string(why == OUT_OF_RANGE ? "an index is out of range" :
+        why == UNORDERED ? "a quantile of entries of which one is NaN is undefined" : "a reduction of no entries has no value", place)))
 end
 
 """
@@ -110,20 +156,36 @@ arrays as `Array`s, such as a gradient another package prepared. Each array
 argument is copied into an `Array` kept for it, and each array of the result
 into the method's storage. `examples` has one value per argument, for the types
 of the arrays to keep. Every method prepared with it keeps arrays of its own.
+They are the same at every call: `f` has to copy what it remembers of them, and
+what it writes into them reaches no other step.
 """
 struct OnArrays{F,K<:Tuple}
     f::F
     kept::K
-    OnArrays(f, examples...) = (kept = map(x -> x isa AbstractArray ? OwnResult(Array(x)) : nothing, examples);
+    OnArrays(f, examples...) = (kept = map(x -> x isa AbstractArray ? OwnResult(_own_arrays(x)) : nothing, examples);
         new{typeof(f),typeof(kept)}(f, kept))
 end
+_own_arrays(x::AbstractArray) = Array(x)
+_own_arrays(x::AbstractArray{<:AbstractArray}) = map(_own_arrays, Array(x))
 _with_own_arrays(c) = c
+on_julias(c::OnArrays) = _with_own_arrays(c)
 _with_own_arrays(c::OnArrays) = OnArrays(c.f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
 _with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.mapped)
+# A shared array is given as it is, so a function that writes into it gets a copy.
+function Procedures.by_value(c::OnArrays, calls)
+    f = Procedures.by_value(c.f, calls)
+    f === c.f ? c : OnArrays(f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
+end
+_copied_for(c) = String[]
+_copied_for(c::OnArrays) = String[string(_name_of(_function_in(c.f)))]
+_copied_for(c::MappedFunction) = _copied_for(c.f)
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
     _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))
 @inline _as_array(::Nothing, x) = x
 @inline _as_array(kept::OwnResult, x) = (_keep!(kept, x); kept.value)
+@inline _as_array(::OwnResult, x::SharedArray{T,N,<:Array}) where {T,N} = x.array
 @inline _stored_in(arena, x) = x
-@inline _stored_in(arena, x::AbstractArray{T}) where {T} = store_all!(allocate(arena, T, size(x)), x)
+# An array of something else, such as matrices, stays on the heap.
+@inline _stored_in(arena, x::AbstractArray{T}) where {T} = _holds(arena, T) ? store_all!(allocate(arena, T, size(x)), x) : x
+@inline _stored_in(arena, x::AbstractVector{<:AbstractVector{T}}) where {T<:Number} = _holds(arena, T) ? _stored_list(arena, T, x) : x
 @inline _stored_in(arena, x::Several) = _entries(_stored_in, arena, x)

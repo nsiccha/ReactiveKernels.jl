@@ -29,7 +29,10 @@ of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. Fro
 `b = A; b .+= 1`, reaches `A`, and one into `A` reaches `v`. Where the names may
 share an array but need not (`b = flag ? A : C`), or no store spells the entry (a
 list that holds one array twice, `rows = [A, A]`), a later read of the other name is
-refused. So is one of an array that a local function (`f = w -> …`) wrote into. From
+refused. So is one of an array that a local function (`f = w -> …`) wrote into.
+`rows[1] = y` puts another array into a list: a name that was read before, by
+`a = rows[1]` or `(a, b) = rows`, keeps the old one, also where a helper makes the
+store (from 0.2.350; before, `a` got the new values without an error). From
 0.2.316 the same holds for one array given to a `@traceable` function for two of its
 arguments (`f!(A, A)`, `v = view(A, :, 1); f!(v, A)`, or `f!(A)` of `f!(A; B = A)`), for the
 array that a local function returns (`b = f(A); b .+= 1`), and for loops over
@@ -40,24 +43,26 @@ given one array under two names and writes into it is refused: define it with
 another function is given. What it does decides, so one that only reads its
 arguments translates. So does one that writes into an array which nothing reads
 afterwards: a buffer that the function calling it made, or the column `k` of `A`
-in each pass of `for k in 1:n`. A helper that gives such a function the entries of a
+in each pass of `for k in 1:n`, or of a `while` loop that only ever steps `k` up, or only
+down (`k += 1`). A helper that gives such a function the entries of a
 list in turn needs a list whose entries are arrays of their own, such as
 `[copy(a), 2 .* a]` and not `[a, vec(a)]`. A `@traceable` function that a call names in
 such a way hands back what it wrote. As in Julia, a function is given the array itself,
-which a later argument may write into: `f(A, g!(A))`. An index vector that is an input,
-or that the kernel computes, is taken to have no position twice: where `ix` has one,
-`v = view(A, ix); v .+= 1` gives other values than Julia, without an error.
+which a later argument may write into: `f(A, g!(A))`. A store through a view at an index
+vector, `v = view(A, ix); v .+= 1`, needs an index without repeats: in Julia the two
+places of a position that `ix` names twice are one entry, and the translated view has two.
+From 0.2.326 the module checks an index that is an input, or that the kernel computes,
+when it runs, and raises where a position comes twice. Before, it gave other values than
+Julia, without an error. A view that is only read is not checked. From 0.2.326 a
+wrapper such as `Diagonal(A)` is a second name of `A` too, which no statement can give a
+store: read it before the store into `A`, or wrap `copy(A)`. A function that calls itself is
+refused, as its translation has no end; write a loop.
 `===` decides while tracing, on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
 
 ## Local functions and variables that change
 
-A local function reads the variables around it when it is called (RK 0.2.292): in
-`f = y -> y * c; c = 2.0; f(3.0)` it reads the new `c`. Where `c` may have changed since `f`
-was made, the module has the body of `f` at the place of the call. `JAXEmissionError` names
-the variable where that is not possible: another `c` hides the one `f` reads, the call that
-receives `f` writes the array it reads, or `f` is part of another value, as in
-`Base.Fix2(f, 2.0)`. Make the function where it is used instead.
+See [local functions in JAX](jax-local-functions.md).
 
 ## Reads outside an array in JAX
 
@@ -108,6 +113,12 @@ so two columns can be swapped through it, and a store through `b = B` or
 `v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
 matrix and for a view by an index vector. A statement that stores through one of
 those names and then reads the other runs in the JAX functions instead.
+
+A helper may give its argument another array on some paths and then write into it,
+`if c; v = copy(v); end; v[1] = 9.0` (RK 0.2.357): the caller's array gets the store
+where the argument still is that array. If the new array may be the caller's own in Julia
+and a copy in NumPy, as after `v = c ? copy(v) : v`, a store through `v` raises
+`JAXEmissionError`. Write `if c; v = copy(v); end` instead.
 
 ## Order statistics
 

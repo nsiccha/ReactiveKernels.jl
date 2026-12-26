@@ -18,9 +18,10 @@ print(source)
 
 Annotations or `types` supply port ranks. Input order follows the selected boundary.
 
-After the generated first line, `doc` adds a description verbatim, including backslashes and quotes. Pass a string or `@doc(NAME)` for the docstring attached to a `const NAME = …` binding. For probabilistic models, `jax_source(built, bound; doc)` places it before the generated `Data:` and `Model documentation:` lists.
+After the generated first line, `doc` adds a description verbatim, including backslashes and quotes. Pass a string, or `@doc(NAME)` for the docstring of a `const NAME = …`. For probabilistic models, `jax_source(built, bound; doc)` places it before the generated `Data:` and `Model documentation:` lists.
 
-Typed `Float32` values keep `float32`, also in `prepare_data`; other floats
+Typed `Float32` values keep `float32`, also in `prepare_data`;
+beside `Float64` numbers they give `Float64`. Other floats
 take `jax_source`'s `float_type` (`Float64`, or `Float32` without JAX's 64-bit
 mode), as metadata reports.
 
@@ -100,11 +101,8 @@ like `r.g` become `r_g`. The returned mapping, `**prepared` and metadata
 
 Pass read-only `PreparedData` as one argument (`jax.jit(lambda u, d: f(u, **d))(u, prepared)`) for one runtime array per dtype. Edit a `dict(prepared)` copy. JAX converts arrays on entry for traced indexing.
 
-For a vector of tuples containing numbers or numerical vectors, pass a
-list of row tuples to `prepare_data`. The prepared value is a tuple of
-columns, one per field, as for named records. Vector fields keep independent
-lengths per row. Passing the row list directly to the generated functions
-raises `TypeError`.
+Pass `prepare_data` a vector of tuples, named tuples or structs as the
+[list of its rows](jax-records.md).
 
 Static prepared values (`StaticInt`, `StaticStr`, `StaticArray`) have one class per Python process, so results of separately emitted modules holding equal ones meet in `jax.lax.cond`, `scan` or `while_loop`.
 

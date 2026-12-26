@@ -1,36 +1,13 @@
+# Runs the core test files, or those its arguments choose (`run_files.jl`):
+#
+#     julia --project=<env> test/runtests.jl test_cholesky 'test_cpp_*'
 using Pkg
-
-const _REPOSITORY_ROOT = normpath(joinpath(@__DIR__, ".."))
-const _ROOT_PROJECT = joinpath(_REPOSITORY_ROOT, "Project.toml")
-const _ROOT_TEST_PACKAGE_PATHS = (
-    joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsJS"),
-    joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsDerivatives"),
-    joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsCompatibilityExamples"),
-    joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsDistributionKernels"),
-    joinpath(_REPOSITORY_ROOT, "packages", "ReactiveKernelsPPLExamples"),
-)
-
-# `Pkg.test` evaluates this file in a temporary test environment. Julia 1.10
-# ignores the nested projects' `[sources]` entries, so materialize the local
-# packages the suite loads before running it.
-# A direct `julia --project=. test/runtests.jl` keeps using the explicitly
-# prepared `packages/` environment and must not mutate the root Project.toml.
-if !samefile(Base.active_project(), _ROOT_PROJECT)
-    Pkg.develop([PackageSpec(path = path) for path in _ROOT_TEST_PACKAGE_PATHS])
-end
-
-using ReactiveKernels
-using Test
-
-# `RK_JAX_PLATE_GROUPS=<n>` emits every `jax_source` module that has data with
-# plate layouts and runs it in `n` groups (`jax_python.jl`; negative: units one
-# after another), a differential run of the suite's parity checks. Tests of
-# the emitted text itself expect the default emission and fail in that run.
-haskey(ENV, "RK_JAX_PLATE_GROUPS") &&
-    task_local_storage(:reactivekernels_jax_plate_layout_default, :groups)
+include("run_files.jl")
+include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
 
 const _MATRIX_CORE_TESTS = (
     "test_runtests_selector.jl",
+    "test_run_files.jl",
     "test_changelog.jl",
     "test_stateless.jl",
     "test_statement_writes.jl",
@@ -102,12 +79,10 @@ const _MATRIX_CORE_TESTS = (
     "test_slurped_names.jl",
     "test_runtime_helpers.jl",
     "test_runtime_helper_exports.jl",
-    "test_flatppl_source.jl",
-    "test_flatppl_records.jl",
-    "test_flatppl_work.jl",
     "test_nested_helper_inference.jl",
     "test_julia_syntax_bindings.jl",
     "test_symbol_invalidation.jl",
+    "test_loaded_image_validation.jl",
     "test_additive_endpoints.jl",
     "test_literal_broadcast.jl",
     "test_literal_broadcast_ad.jl",
@@ -119,6 +94,7 @@ const _MATRIX_CORE_TESTS = (
     "test_kernel_construction.jl",
     "test_source_world_age.jl",
     "test_execution_sources.jl",
+    "test_recursive_helpers.jl",
     "test_graph_binding_copies.jl",
     "test_fresh_table_compilation.jl",
     "test_error_policy.jl",
@@ -147,6 +123,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_entry_split.jl",
     "test_plate_fusion_reconvergence.jl",
     "test_nested_plate.jl",
+    "test_plate_in_blocks.jl",
     "test_plate_logsumexp_ties.jl",
     "test_cell_arrays.jl",
     "test_cell_fills.jl",
@@ -162,6 +139,7 @@ const _MATRIX_CORE_TESTS = (
     "test_native_exemplar_rank.jl",
     "test_type_stability_audit.jl",
     "test_type_stability_warnings.jl",
+    "test_unbound_names.jl",
     "test_shared_call_audit.jl",
     "test_type_stability.jl",
     "test_value_metadata.jl",
@@ -252,6 +230,9 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_static_fields.jl",
     "test_jax_static_broadcast.jl",
     "test_jax_record_inputs.jl",
+    "test_jax_record_rows.jl",
+    "test_jax_nested_rows.jl",
+    "test_jax_row_broadcasts.jl",
     "test_jax_prepared_scalar_types.jl",
     "test_jax_mapped_entries.jl",
     "test_jax_named_ranges.jl",
@@ -269,6 +250,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_shared.jl",
     "test_jax_ode_unloaded.jl",
     "test_jax_named_helpers.jl",
+    "test_jax_changed_lengths.jl",
     "test_jax_static_callee.jl",
     "test_jax_specialfunctions.jl",
     "test_jax_statistics.jl",
@@ -293,6 +275,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_lane_partition.jl",
     "test_jax_ragged_lanes.jl",
     "test_jax_ragged_storage.jl",
+    "test_jax_shared_lengths.jl",
     "test_jax_row_scalar_lanes.jl",
     "test_jax_checked_row_sums.jl",
     "test_jax_ragged_vcat.jl",
@@ -336,6 +319,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_vec_records.jl",
     "test_jax_fma.jl",
     "test_jax_shifts.jl",
+    "test_jax_float_mixtures.jl",
     "test_jax_float_type.jl",
     "test_jax_random_float32.jl",
     "test_jax_static_conversions.jl",
@@ -360,6 +344,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_requested_records.jl",
     "test_jax_grouped_rowdot.jl",
     "test_jax_checks.jl",
+    "test_jax_input_checks.jl",
     "test_jax_in_band_checks.jl",
     "test_jax_checkify_checks.jl",
     "test_jax_checked_rules.jl",
@@ -379,6 +364,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_loop_checks.jl",
     "test_jax_gathered_checks.jl",
     "test_jax_loop_exits.jl",
+    "test_jax_triton.jl",
     "test_loop_variables.jl",
     "test_jax_collection_loops.jl",
     "test_jax_independent_maps.jl",
@@ -396,6 +382,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_collect_generator.jl",
     "test_jax_product_comprehensions.jl",
     "test_jax_filtered_generators.jl",
+    "test_jax_generator_ranges.jl",
     "test_jax_eachindex.jl",
     "test_jax_get.jl",
     "test_jax_first_last.jl",
@@ -411,6 +398,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_bool_arithmetic.jl",
     "test_jax_julia_results.jl",
     "test_jax_local_functions.jl",
+    "test_local_function_defaults.jl",
     "test_jax_typed_locals.jl",
     "test_jax_empty_generators.jl",
     "test_jax_joined_rows.jl",
@@ -422,108 +410,29 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_checked_conversions.jl",
     "test_jax_integer_data.jl",
     "test_jax_tuple_fold.jl",
-    "test_cpp_source.jl",
-    "test_cpp_plate_invariants.jl",
     "test_plate_invariant_hoisting.jl",
     "test_plate_hoist_redefinition.jl",
-    "test_cpp_semantics.jl",
-    "test_cpp_portable.jl",
     "test_loop_iterations.jl",
-    "test_cpp_view.jl",
-    "test_cpp_matrix_view.jl",
-    "test_cpp_view_writes.jl",
-    "test_cpp_loop_storage.jl",
-    "test_cpp_result_storage.jl",
-    "test_cpp_field_ownership.jl",
-    "test_cpp_broadcast.jl",
-    "test_cpp_matrix_broadcast.jl",
-    "test_cpp_cubes.jl",
-    "test_cpp_slice_writes.jl",
-    "test_cpp_bool_operators.jl",
-    "test_cpp_bool_arithmetic.jl",
-    "test_cpp_loop_sequences.jl",
-    "test_cpp_array_loops.jl",
-    "test_cpp_authored_errors.jl",
-    "test_cpp_char.jl",
-    "test_cpp_aggregate.jl",
-    "test_cpp_nested_inputs.jl",
-    "test_cpp_categorical_labels.jl",
-    "test_cpp_nested_outputs.jl",
-    "test_cpp_complex_abi.jl",
-    "test_cpp_ifelse.jl",
-    "test_cpp_comparisons.jl",
-    "test_cpp_unary_operators.jl",
-    "test_cpp_log1mexp.jl",
-    "test_cpp_logexp_functions.jl",
-    "test_cpp_stable_rewrites.jl",
-    "test_cpp_grouped_sum.jl",
-    "test_cpp_gathered_row_sums.jl",
-    "test_cpp_plate_partition.jl",
-    "test_cpp_library_calls.jl",
-    "test_cpp_transposed_values.jl",
-    "test_cpp_linear_algebra.jl",
     "test_try_factorizations.jl",
     "test_identity_matrix.jl",
     "test_factorization_failure.jl",
     "test_cpp_fft.jl",
     "test_czt_compiler_records.jl",
     "test_exported_structs.jl",
-    "test_cpp_warnings.jl",
-    "test_cpp_slices_unsigned.jl",
-    "test_cpp_first_last.jl",
-    "test_cpp_evalpoly.jl",
-    "test_cpp_reshape.jl",
-    "test_cpp_nested_arrays.jl",
-    "test_cpp_nested_writes.jl",
-    "test_cpp_nested_gathers.jl",
-    "test_cpp_cumulative.jl",
-    "test_cpp_chained_vectors.jl",
-    "test_cpp_ordering.jl",
-    "test_cpp_type_constants.jl",
-    "test_cpp_axes.jl",
-    "test_cpp_oneto.jl",
-    "test_cpp_number_collections.jl",
     "test_cpp_base_operations.jl",
-    "test_cpp_collection_operations.jl",
-    "test_cpp_positions.jl",
-    "test_cpp_push.jl",
-    "test_cpp_destructuring.jl",
-    "test_cpp_lowered_helpers.jl",
-    "test_cpp_tables.jl",
-    "test_cpp_loop_idioms.jl",
-    "test_cpp_summary_operations.jl",
-    "test_cpp_vararg_sources.jl",
     "test_only_source.jl",
     "test_get_source.jl",
-    "test_cpp_declarations.jl",
-    "test_cpp_branch_locals.jl",
-    "test_cpp_stable_names.jl",
-    "test_cpp_called_functions.jl",
-    "test_cpp_lowered_source.jl",
-    "test_cpp_function_arguments.jl",
-    "test_cpp_shared_helpers.jl",
-    "test_cpp_temporary_records.jl",
-    "test_cpp_error_functions.jl",
-    "test_cpp_erfcx.jl",
-    "test_cpp_integer_operands.jl",
-    "test_cpp_int128.jl",
     "test_gamma_incomplete_rules.jl",
-    "test_cpp_gamma_inc.jl",
-    "test_cpp_besselix.jl",
     "test_logbesselix.jl",
-    "test_cpp_branch_arm_calls.jl",
-    "test_cpp_type_tests_vcat.jl",
-    "test_cpp_nothing_arguments.jl",
-    "test_cpp_findfirst_loops.jl",
     "test_kernel_object_values.jl",
     "test_emission.jl",
     "test_procedures.jl",
     "test_procedure_table.jl",
+    "test_procedure_targets.jl",
     "test_procedure_together.jl",
     "test_procedure_batched.jl",
     "test_procedure_kernels.jl",
     "test_procedure_kernels_printed.jl",
-    "test_procedure_cpp.jl",
     "test_procedure_jax.jl",
     "test_procedure_jax_source.jl",
     "test_procedure_drivers.jl",
@@ -531,30 +440,16 @@ const _MATRIX_CORE_TESTS = (
     "test_procedure_device_kernels.jl",
     "test_procedure_device_along.jl",
     "test_procedure_device_made.jl",
+    "test_procedure_device_order.jl",
     "test_procedure_single.jl",
-    "test_wgsl.jl",
     "test_procedure_gradients.jl",
-    "test_cpp_ode.jl",
-    "test_cpp_rule_adapters.jl",
-    "test_cpp_matvec.jl",
-    "test_cpp_products.jl",
+    "test_procedure_derivative_kernels.jl",
     "test_jax_matvec.jl",
-    "test_cpp_scalar_rule_adapters.jl",
-    "test_cpp_digamma.jl",
-    "test_cpp_similar_logbeta.jl",
     "test_random.jl",
-    "test_cpp_gradient_entry.jl",
     "test_data_split.jl",
-    "test_cpp_gradient_status.jl",
-    "test_cpp_data_split.jl",
-    "test_cpp_bounds.jl",
-    "test_cpp_bindings.jl",
-    "test_cpp_library.jl",
-    "test_cpp_workspace.jl",
     "test_value_and_gradient.jl",
     "test_derivative_kernels.jl",
     "test_logrising.jl",
-    "test_back_end_packages.jl",
     "test_shaped_want.jl",
     "test_rk_repository_module.jl",
     "test_scan_columns.jl",
@@ -616,14 +511,50 @@ const _MATRIX_ACCEPTANCE_SHARDS = (
 )
 const _MATRIX_ACCEPTANCE_TESTS = _MATRIX_ACCEPTANCE_RUNTIME_TESTS
 
-const _FULL_TESTS = (_MATRIX_CORE_TESTS..., _MATRIX_ACCEPTANCE_TESTS...)
+# The tests that `packages/test.jl` runs too: those of the back ends that are
+# packages of their own. ReactiveKernelsPPLExamples runs `test_cpp_ode.jl` with
+# the native solver to compare with. That run is on Linux with Julia
+# 1.10, so there this suite runs only those that an argument names.
+const _PACKAGE_TESTS = let packages = joinpath("..", "packages"), files = String[]
+    for package in ("ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS", "ReactiveKernelsWGSL")
+        directory = joinpath(packages, package, "test")
+        append!(files, joinpath.(directory, filter(startswith("test_"), readdir(joinpath(@__DIR__, directory)))))
+    end
+    # The JS package's runner says where `test_js_ode.jl` runs, and
+    # `test_cpp_authored_errors.jl` includes its AD part.
+    Tuple(filter(file -> basename(file) ∉ ("test_js_ode.jl", "test_cpp_authored_errors_ad.jl"), files))
+end
+const _PACKAGE_TESTS_HERE = !(Sys.islinux() && VERSION < v"1.11-")
 
-const _TEST_FILE_ORDER = (
-    "test_package_boundary.jl",
-    "test_ci_compiled_modules.jl",
-    _FULL_TESTS...,
-    "test_handwritten_benchmarks.jl",
-)
+const _FULL_TESTS = (_MATRIX_CORE_TESTS..., (_PACKAGE_TESTS_HERE ? _PACKAGE_TESTS : ())..., _MATRIX_ACCEPTANCE_TESTS...)
+
+# The text of a test file with that of the files it includes.
+function _test_text(file, seen = Set{String}())
+    path = normpath(joinpath(@__DIR__, file))
+    (path in seen || !isfile(path)) && return ""
+    push!(seen, path)
+    text = read(path, String)
+    text * join(_test_text(joinpath(dirname(path), m[1]), seen) for m in eachmatch(r"\binclude\((?:joinpath\(@__DIR__, )?\"([^\"]+\.jl)\"", text))
+end
+# The packages of this repository and the pinned sources that a file loads.
+const _LOADS = Dict{String,Set{String}}()
+_loads(file) = get!(_LOADS, file) do
+    Set{String}(m.match for line in eachmatch(r"^[ \t]*(?:using|import)\s[^\n#:]*(?:,[ \t]*\n[^\n#:]*)*"m, _test_text(file))
+                        for m in eachmatch(r"\b(?:ReactiveKernels\w+|MutatingFunctions)\b", line.match))
+end
+# Both load ReactiveKernels' MutatingFunctions extension. Files such as
+# test_nonallocating_core.jl need a process without it, so these run last.
+_loads_extension(file) = !isdisjoint(_loads(file), ("MutatingFunctions", "ReactiveKernelsPPL"))
+
+# The package boundary test runs before any other test file loads code.
+const _TEST_FILE_ORDER = let files = (
+        "test_package_boundary.jl",
+        "test_ci_compiled_modules.jl",
+        _FULL_TESTS...,
+        "test_handwritten_benchmarks.jl",
+    )
+    (filter(!_loads_extension, files)..., filter(_loads_extension, files)...)
+end
 
 const _TEST_GROUPS = (
     "core", "acceptance", _MATRIX_ACCEPTANCE_SHARD_GROUPS..., "ad", "benchmark",
@@ -632,7 +563,7 @@ const _TEST_GROUPS = (
 function _test_group_files(selector::String)
     selector == "core" && return (
         "test_package_boundary.jl", "test_ci_compiled_modules.jl",
-        _MATRIX_CORE_TESTS...,
+        _MATRIX_CORE_TESTS..., (_PACKAGE_TESTS_HERE ? _PACKAGE_TESTS : ())...,
     )
     selector == "acceptance" && return (
         _MATRIX_ACCEPTANCE_TESTS..., "test_handwritten_benchmarks.jl",
@@ -649,42 +580,12 @@ function _test_group_files(selector::String)
     nothing
 end
 
-function _test_file_selector(selector::String)
-    basename(selector) == selector || return nothing
-    file = endswith(selector, ".jl") ? selector : selector * ".jl"
-    file in _TEST_FILE_ORDER ? file : nothing
-end
-
-function _select_test_files(selectors::AbstractVector{<:AbstractString})
-    isempty(selectors) && return _TEST_FILE_ORDER
-
-    requested = Set{String}()
-    unknown = String[]
-    for raw_selector in selectors
-        selector = String(raw_selector)
-        group = _test_group_files(selector)
-        if group !== nothing
-            union!(requested, group)
-            continue
-        end
-        file = _test_file_selector(selector)
-        if file === nothing
-            push!(unknown, selector)
-        else
-            push!(requested, file)
-        end
-    end
-
-    if !isempty(unknown)
-        unknown = sort!(unique!(unknown))
-        throw(ArgumentError(
-            "unknown test selector(s): $(join(repr.(unknown), ", ")). " *
-            "Known groups: $(join(_TEST_GROUPS, ", ")). " *
-            "Known files: $(join(_TEST_FILE_ORDER, ", "))"))
-    end
-
-    Tuple(file for file in _TEST_FILE_ORDER if file in requested)
-end
+# The chosen files. Any other `test_*.jl` of this directory can be named too, such
+# as one that a listed file includes, and so can a back end's.
+_choose_test_files(selectors) = RunFiles.choose(selectors, _TEST_FILE_ORDER; dir = @__DIR__,
+    groups = [group => _test_group_files(group) for group in _TEST_GROUPS],
+    others = [filter(startswith("test_"), readdir(@__DIR__)); _PACKAGE_TESTS...])
+_select_test_files(selectors) = Tuple(basename(c.path) for c in _choose_test_files(selectors))
 
 @assert isempty(intersect(Set(_MATRIX_CORE_TESTS), Set(_MATRIX_ACCEPTANCE_TESTS)))
 @assert Tuple(Iterators.flatten(_MATRIX_ACCEPTANCE_SHARDS)) ==
@@ -696,29 +597,47 @@ end
     for j in (i + 1):length(_MATRIX_ACCEPTANCE_SHARDS)
 )
 @assert all(isfile(joinpath(@__DIR__, file)) for file in _FULL_TESTS)
-@assert _select_test_files(["core", "acceptance"]) == _TEST_FILE_ORDER
-@assert _select_test_files(collect(_MATRIX_ACCEPTANCE_SHARD_GROUPS)) ==
-    _test_group_files("acceptance")
+# A file is chosen by its name alone.
+@assert allunique(basename.(union(_TEST_FILE_ORDER, _PACKAGE_TESTS)))
+@assert _select_test_files(["core", "acceptance"]) == basename.(_TEST_FILE_ORDER)
+# Without the order: a file that loads the MutatingFunctions extension runs last.
+@assert issetequal(_select_test_files(collect(_MATRIX_ACCEPTANCE_SHARD_GROUPS)),
+                   _test_group_files("acceptance"))
 
-const _SELECTED_TEST_FILES = _select_test_files(ARGS)
+const _OPTIONS = RunFiles.options(ARGS)
+const _CHOSEN = RunFiles.shard(_choose_test_files(ARGS), _OPTIONS.shard)
+RunFiles.report("queued", _CHOSEN)
 
-# The matrix core shard and the historical ad/benchmark groups own the package
-# boundary assertion; it runs before any other test file loads code.
-"test_package_boundary.jl" in _SELECTED_TEST_FILES &&
-    include("test_package_boundary.jl")
+# `Pkg.test` evaluates this file in a temporary test environment that holds the
+# root project's test packages. Add those of this repository and the pinned
+# sources that the chosen files load. Julia 1.10 ignores `[sources]` entries.
+# A direct `julia --project=. test/runtests.jl` keeps using the explicitly
+# prepared `packages/` environment and must not mutate the root Project.toml.
+if !samefile(Base.active_project(), joinpath(@__DIR__, "..", "Project.toml"))
+    let packages = joinpath(@__DIR__, "..", "packages"),
+        needed = union(Set{String}(), (_loads(relpath(c.path, @__DIR__)) for c in _CHOSEN)...)
 
-@testset "ReactiveKernels" begin
-    for file in filter(!=("test_package_boundary.jl"), _SELECTED_TEST_FILES)
-        started = time_ns()
-        println(stderr, "[ReactiveKernels tests] begin ", file)
-        flush(stderr)
-        try
-            include(file)
-        finally
-            elapsed = round((time_ns() - started) / 1.0e9; digits=1)
-            println(stderr, "[ReactiveKernels tests] finish ", file,
-                    " (", elapsed, " s)")
-            flush(stderr)
-        end
+        # What the packages found so far need themselves.
+        "ReactiveKernelsPPL" in needed && push!(needed, "MutatingFunctions")
+        any(startswith("ReactiveKernels"), needed) && push!(needed, "ReactiveKernelsDistributionKernels")
+        setdiff!(needed, keys(Pkg.project().dependencies))
+        local_packages = filter(name -> isdir(joinpath(packages, name)), needed)
+        pinned = setdiff(needed, local_packages)
+        specs = [PackageSpec(path = joinpath(packages, name)) for name in sort!(collect(local_packages))]
+        isempty(pinned) || append!(specs, rk_source_dependencies(;
+            projects = (RK_SOURCE_PROJECTS..., RK_PACKAGES_PROJECT), names = pinned))
+        isempty(specs) || Pkg.develop(specs)
     end
 end
+
+using ReactiveKernels
+using Test
+
+# `RK_JAX_PLATE_GROUPS=<n>` emits every `jax_source` module that has data with
+# plate layouts and runs it in `n` groups (`jax_python.jl`; negative: units one
+# after another), a differential run of the suite's parity checks. Tests of
+# the emitted text itself expect the default emission and fail in that run.
+haskey(ENV, "RK_JAX_PLATE_GROUPS") &&
+    task_local_storage(:reactivekernels_jax_plate_layout_default, :groups)
+
+RunFiles.run("ReactiveKernels", _CHOSEN; _OPTIONS.stop)

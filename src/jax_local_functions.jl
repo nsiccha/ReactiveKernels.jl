@@ -121,6 +121,13 @@ function _jax_current_functions(source, names, callee, memo; host::Bool)
         walk(_JaxFunctionsPass(callee, host, memo, functions, replaced, typed))
 end
 
+# A definition that `_local_functions_anonymous` left as written.
+_jax_refused_local_function(ctx, signature) =
+    _jax_error("the local function `", Emission.without_line_numbers(signature), "` has no JAX translation. One has if ",
+               "its name has one definition and no other value, its parameters are names with or without a type, and it ",
+               "does not call itself. If it has default arguments or keywords, it must also be used only in calls ",
+               "that come after its definition", _jax_where(ctx))
+
 # Whether `ex` declares the type of a local somewhere, `k::Int = v` or `local k::Int`.
 _jax_typed_name(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol
 function _jax_declares_type(ex)
@@ -443,11 +450,16 @@ function _jax_function_call!(s, ex, variables)
         append!(sure ? own : others, (variables[n] for n in _jax_sharing_names!(Set{Symbol}(), a)
                                       if haskey(variables, n)))
     end
-    args = Any[head isa Symbol ? _jax_function_use!(s, head, variables) : _jax_functions!(s, head, variables)]
+    use_head() = head isa Symbol ? _jax_function_use!(s, head, variables) : _jax_functions!(s, head, variables)
+    # The function runs after its arguments and reads what they wrote, but Julia takes the
+    # one that its name has before them.
+    renamed = head isa Symbol && _any_of(a -> _jax_rebinds(a, head), ex.args[2:end])
+    args = Any[renamed ? use_head() : nothing]
     for a in ex.args[2:end]
         push!(args, a isa Symbol ? _jax_function_use!(s, a, variables; written = own) :
                     _jax_functions!(s, a, variables))
     end
+    renamed || (args[1] = use_head())
     _each(v -> _jax_note_write!(s, v, :entries), own)
     _each(v -> _jax_note_write!(s, v, :entries), others)
     _jax_with_args(ex, args)

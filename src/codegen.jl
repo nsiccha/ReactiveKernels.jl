@@ -3289,7 +3289,7 @@ end
 # The call that runs input check `check` on `args` in a lowered body.
 _input_check_call(check::InputCheck, args...) =
     Expr(:call, GlobalRef(@__MODULE__, :_input_check),
-         _authored_check(check.f) ? QuoteNode(check.f) :
+         _authored_check(check.f) ? QuoteNode(_program_check(check.f)) :
              GlobalRef(parentmodule(check.f), nameof(check.f)), args...)
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
@@ -4462,7 +4462,7 @@ _kernel_ops(variant::_PlateArmVariant) =
 
 # Preparation may cut an arm's already selected plan at cached values. Keep
 # that exact recipe selection instead of asking the planner to choose again.
-_plate_arm_plan(spec) = plan(spec)
+_plate_arm_plan(spec) = _owned_inputs(plan(spec); once = false)
 _plate_arm_plan(p::Plan) = p
 
 # The cell kernel with every branch its cells' concrete operand types decide
@@ -4553,7 +4553,8 @@ function _plate_lane_cell_types(inner::Plan, @nospecialize(atomic), contract_typ
                           for (i, T) in enumerate(contract_types)]
     length(guard_arguments) == length(inner.have) || return nothing
     g = inner.graph
-    actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, guard_arguments))
+    actual = _dict_from(Dict{ValueId,Any},
+        (canon_id(g, v.id) => T for (v, T) in zip(inner.have, guard_arguments)))
     _plate_contract_value_types(inner; have_types = actual)
 end
 
@@ -5048,7 +5049,8 @@ Base.@nospecializeinfer function _plate_contract_output_type(
                     for (i, T) in enumerate(inputs)]
     _all_of(_concrete_value_type, celltypes) || return Any
     inner = getfield(getfield(op, :kernel), :plan)::Plan
-    evidence = Dict(canon_id(inner.graph, v.id) => T for (v, T) in _zip(inner.have, celltypes))
+    evidence = _dict_from(Dict{ValueId,Any},
+        (canon_id(inner.graph, v.id) => T for (v, T) in _zip(inner.have, celltypes)))
     types = _plate_contract_value_types(inner; have_types = evidence)
     element = get(types, canon_id(inner.graph, only(inner.want).id), Any)
     _concrete_value_type(element) || return Any
@@ -5384,7 +5386,8 @@ function _plate_guards_proven(inner::Plan, argument_types; once = nothing)
     # for the types that proof covers; by place in the plan, for any types.
     moves = !_plate_guards_ordered(inner; once, movable = Dict{ValueId,Vector{ValueId}}())
     g = inner.graph
-    actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types))
+    actual = _dict_from(Dict{ValueId,Any},
+        (canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types)))
     types = _plate_contract_value_types(inner; have_types = actual)
     # A moved argument's inputs must have the types its proof covers.
     !moves || all(_plate_movable_guard(inner, cid -> get(types, cid, Any))) do term
@@ -5466,8 +5469,11 @@ Base.@nospecializeinfer function _plate_branch_arm_kernel(
         arm_op = _KernelSourceOp(Val(Symbol(token, :_, side)), Val(form),
             getfield(native, then ? :then_arm : :else_arm), nothing, nothing,
             _kernel_endpoint_source_module(r.op))
+        # The arm has only its own inputs, so its source is its part of the branch.
+        parts = _kernel_branch_parts(r.source)
         Recipe[Recipe(r.id, Tuple(r.inputs[i] for i in positions), r.outputs,
-                      arm_op, r.cost, nothing, false, r.source)]
+                      arm_op, r.cost, nothing, false,
+                      parts === nothing ? r.source : parts[then ? 2 : 3])]
     else
         _plate_branch_arm_recipes!(copied, _plate_arm_shared_plan(spec, shared),
                                   r, names, fresh)
@@ -5634,9 +5640,9 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         block = _lower_authored_plate_cells_native!(
             Expr(:block), runtime_ops, runtime_recipes, kernel, atomic, callargs,
             callvalues, raw_arguments, prepared, marker, output_axes,
-            pointwise_lhs, total_lhs; recycled, input_type_hints, contract_types,
+            pointwise_lhs, total_lhs, one_loop; recycled, input_type_hints, contract_types,
             element_type, into, nonempty = true, total_fold, bound = held, total_seed,
-            program, deferred = own, one_loop, kwargs...)
+            program, deferred = own, kwargs...)
         # No program of this copy took its preparation: keep only what the copy reads.
         if own !== nothing && !isempty(own)
             needed = _needed_deferred(own, block)
@@ -5695,7 +5701,7 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
     empty_block = _lower_authored_plate_cells_native!(Expr(:block), runtime_ops,
         runtime_recipes, inner_kernel, atomic, callargs, callvalues,
         raw_arguments, prepared_arguments, marker, output_axes, pointwise_lhs,
-        total_lhs; recycled, input_type_hints, element_type, into,
+        total_lhs, false; recycled, input_type_hints, element_type, into,
         unswitch = false, cells = false, types, total_fold, total_seed)
     has_cells = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isempty),
         Expr(:call, GlobalRef(Base, :CartesianIndices), output_axes)))
@@ -6405,9 +6411,9 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
         Expr(:call, GlobalRef(@__MODULE__, :_plate_require_axes), combined_axes)))
     result = _lower_authored_plate_cells_native!(body, runtime_ops, runtime_recipes,
         inner_kernel, atomic, callargs, callvalues, raw_arguments,
-        prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
+        prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs, one_loop;
         recycled, input_type_hints, contract_types, element_type, into, total_fold, program,
-        deferred, readonly_slices, batch, cell, one, one_loop)
+        deferred, readonly_slices, batch, cell, one)
     # No program took the prepared arguments: prepare only what the remaining body reads.
     if deferred !== nothing && !isempty(deferred)
         needed = _needed_deferred(deferred, Expr(:block, body.args[deferred_at:end]...))
@@ -6451,7 +6457,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(inner_kernel),
         @nospecialize(atomic), @nospecialize(callargs), @nospecialize(callvalues),
         @nospecialize(raw_arguments), @nospecialize(prepared_arguments), @nospecialize(marker),
-        @nospecialize(output_axes), @nospecialize(pointwise_lhs), @nospecialize(total_lhs);
+        @nospecialize(output_axes), @nospecialize(pointwise_lhs), @nospecialize(total_lhs),
+        one_loop::Bool;
         @nospecialize(recycled = nothing),
         @nospecialize(input_type_hints = nothing), @nospecialize(contract_types = nothing),
         @nospecialize(element_type = nothing), into::Bool = false,
@@ -6460,7 +6467,11 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
         @nospecialize(readonly_slices = Set{Int}()), @nospecialize(batch = nothing),
         @nospecialize(cell = nothing), one::Bool = false, @nospecialize(bound = nothing),
-        @nospecialize(total_seed = nothing), one_loop::Bool = false)
+        @nospecialize(total_seed = nothing))
+    # `one_loop` is the last positional argument and no keyword. The function that
+    # holds this body takes the keywords first, and Julia records `@nospecialize`
+    # for its first 32 arguments only: one more keyword would move `total_lhs`
+    # past them, and Julia would compile the body again for each type of it.
     # One cell (`cell`, or a domain of one cell by construction, `one`): a
     # shared branch is decided at that cell, where its body runs.
     one |= cell !== nothing
@@ -6564,18 +6575,18 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             plate_eltype, gensym(:plate_index), gensym(:plate_previous),
             gensym(:plate_first), root_positions,
             dependencies, fastlocals, op_offset, scan_offsets, plate_type_exprs,
-            lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes,
+            lane_arms, one_loop; nonempty, total_fold, runtime_ops, runtime_recipes,
             program, deferred = fast_deferred,
             readonly_slices, batch = nothing, cell, one, bound, total_seed, contract_types,
-            type_guarded = true, one_loop)
+            type_guarded = true)
         _lower_authored_plate_loop_native!(fallback, inner, inner_kernel, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs, recycled, nested, into, cells,
             plate_eltype, index, previous, first_coordinate, root_positions,
             dependencies, locals, op_offset, scan_offsets, plate_type_exprs,
-            lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
+            lane_arms, one_loop; nonempty, total_fold, runtime_ops, runtime_recipes, program,
             deferred, readonly_slices, batch = nothing, cell, one, bound, total_seed,
-            contract_types, one_loop)
+            contract_types)
         push!(body.args, Expr(:if, guard, fast, fallback))
         return body
     end
@@ -6584,10 +6595,10 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         output_axes, pointwise_lhs, total_lhs, recycled, nested, into, cells,
         plate_eltype, index, previous, first_coordinate, root_positions,
         dependencies, locals, op_offset, scan_offsets, plate_type_exprs,
-        lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
+        lane_arms, one_loop; nonempty, total_fold, runtime_ops, runtime_recipes, program,
         deferred, readonly_slices,
         batch = one ? nothing : batch, cell, one,
-        bound, total_seed, contract_types, one_loop)
+        bound, total_seed, contract_types)
 end
 
 # Append a cell kernel's operations to the table and build the type expression
@@ -6718,7 +6729,7 @@ function _plate_has_sum(ex)
 end
 _plate_sum_candidate(r) = !r.effectful && length(r.outputs) == 1 &&
     (r.op === sum && length(r.inputs) == 1 ||
-     r.op isa _KernelSourceOp && _plate_has_sum(r.source))
+     r.op isa _KernelSourceOp && (_plate_has_sum(r.source) || _has_owned_copy(r.source)))
 
 Base.@nospecializeinfer function _plate_sum_lanes!(
         inner::Plan, groups, @nospecialize(atomic), @nospecialize(callvalues))
@@ -6751,6 +6762,7 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
     # the Symbol keys visible to inference in the operand lookup below.
     inputs = _symbol_dict(Value, _zip(params, r.inputs))
     lowered = _index_run_replace(source) do call
+        _is_owned_copy(call) && return _plate_owned_copy!(lanes, p, r, inputs, call)
         Meta.isexpr(call, :call) && length(call.args) in (2, 3) &&
             _cell_array_function(first(call.args)) === sum || return call
         operand = last(call.args)
@@ -6782,6 +6794,32 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
         Expr(:call, GlobalRef(@__MODULE__, helper), slot, args...)
     end
     lowered === source ? nothing : lowered
+end
+
+# The copy a call in the cell writes into (`_owned_copy`), in a slot the cells
+# share: each cell fills it again. Only where the value of the recipe holds no
+# array, which could be the slot's own and outlive the cell.
+function _plate_owned_copy!(lanes, p::Plan, r::Recipe, inputs, call::Expr)
+    input = _symbol_get(inputs, call.args[2], nothing)
+    input === nothing && return call
+    _holds_no_array(get(lanes.types, canon_id(p.graph, only(r.outputs).id), Any)) || return call
+    V = get(lanes.types, canon_id(p.graph, input.id), Any)
+    V isa Type && isconcretetype(V) && V <: AbstractArray{<:Number} && !isbitstype(V) || return call
+    A = V <: Array ? V : _compact_view(V) ? V.parameters[3] : return call
+    slot = gensym(:owned_copy)
+    push!(lanes.lanes, slot => A)
+    Expr(:call, GlobalRef(@__MODULE__, :_lane_owned_copy), slot, call.args[2])
+end
+@inline _lane_owned_copy(slot, x) = _owned_copy(x)
+@inline function _lane_owned_copy(slot::Base.RefValue{Union{Nothing,A}}, x::A) where {A<:Array}
+    buffer = slot[]
+    buffer === nothing || size(buffer) != size(x) ? _lane_keep!(slot, copy(x)) : copyto!(buffer, x)
+end
+@inline function _lane_owned_copy(slot::Base.RefValue{Union{Nothing,A}},
+                                  x::SubArray{T,N,A}) where {T,N,A<:Array}
+    buffer, dims = slot[], map(length, parentindices(x))
+    entries = buffer === nothing || size(buffer) != dims ? _lane_keep!(slot, A(undef, dims)) : buffer
+    copyto!(_view_like(x, entries), x)
 end
 
 # The recipes of a plate cell over shared values alone that the cells as
@@ -6865,7 +6903,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         @nospecialize(pointwise_lhs), @nospecialize(total_lhs), @nospecialize(recycled),
         @nospecialize(nested), into::Bool, cells::Bool, @nospecialize(plate_eltype),
         index, previous, first_coordinate, root_positions, dependencies, locals,
-        op_offset, scan_offsets, plate_type_exprs, lane_arms;
+        op_offset, scan_offsets, plate_type_exprs, lane_arms, one_loop::Bool;
         nonempty::Bool = false, @nospecialize(total_fold = sum),
         @nospecialize(runtime_ops), @nospecialize(runtime_recipes), program::Bool = false,
         @nospecialize(deferred::Union{Nothing,Vector{Any}} = nothing),
@@ -6873,7 +6911,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         @nospecialize(cell = nothing), one::Bool = false,
         @nospecialize(bound = nothing), @nospecialize(total_seed = nothing),
         @nospecialize(contract_types = nothing),
-        type_guarded::Bool = false, one_loop::Bool = false)
+        type_guarded::Bool = false)
+    # `one_loop` is positional for the reason given at
+    # `_lower_authored_plate_cells_native!`: as a keyword it moved `plate_eltype`
+    # past the 32 arguments Julia records `@nospecialize` for.
     late_split = nested === nothing ?
         _plate_late_split(inner, atomic, callvalues, contract_types; type_guarded) : nothing
     late_shared = late_split === nothing ? Set{Int}() : late_split.late_shared
@@ -7362,7 +7403,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         result = gensym(:plate_cell_result)
         push!(loopbody.args, :($result = $kept))
         scalar_result = result
-        released = setdiff(released, Symbol[first(entry) for entry in table_entries])
+        released = setdiff(released::Vector{Symbol},
+                           Symbol[first(entry) for entry in table_entries])
     end
     if !isempty(released)
         result = gensym(:plate_cell_result)
@@ -7630,7 +7672,7 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
               if _symbol_haskey(mapping, prepared)]
     # One batched argument: the plate's axes are its own, so broadcasting never
     # extrudes it, and the one loop reads it directly with no check.
-    if count(!isnothing, raw_arguments) == 1
+    if _count_of(a -> a !== nothing, raw_arguments) == 1
         reads = Dict{Symbol,Symbol}(prepared => raw for (prepared, raw) in mapping
                                     if _any_of(a -> a === prepared, prepared_arguments))
         loop = _plate_direct_reads(_substitute_symbols(cell_loop, reads), direct)
@@ -7705,7 +7747,8 @@ function _plate_row_reads(loop, direct::Set{Symbol}, shared)
             read.args[2] isa Symbol && _symbol_in(read.args[2], direct) ? read.args[2] : nothing
     end
     function inside(node)
-        node isa Expr && !(node.head in (:quote, :inert)) || return node
+        node isa Expr || return node
+        node.head in (:quote, :inert) && return node
         if node.head === :ref && length(node.args) == 2
             x = meaning(node.args[1])
             rows = x isa Symbol ? row(node.args[2]) : nothing
@@ -7731,7 +7774,8 @@ _plate_linear_arrays(types) = !isempty(types) &&
 # (`_plate_linear_axes`). A loop whose cells read their index elsewhere, and
 # any other loop, stays as it is.
 function _plate_linear_loop(loop, direct::Set{Symbol})
-    loop isa Expr && loop.head !== :quote || return loop
+    loop isa Expr || return loop
+    loop.head === :quote && return loop
     plate = _index_run_simd_plate(loop)
     plate === nothing &&
         return Expr(loop.head, Any[_plate_linear_loop(a, direct) for a in loop.args]...)
@@ -7752,7 +7796,8 @@ end
 # `node` with each cell read `_broadcast_getindex(arg, index)` of an argument
 # in `direct` read with `_plate_read` instead.
 function _plate_direct_reads(node, direct::Set{Symbol})
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     if node.head === :call && length(node.args) == 3 &&
             node.args[1] == GlobalRef(Base.Broadcast, :_broadcast_getindex) &&
             node.args[2] isa Symbol && _symbol_in(node.args[2], direct)
@@ -8506,7 +8551,8 @@ function _program_slot_arguments(node, slots::Vector{Pair{Expr,Symbol}}; caches:
         end
         return last(slots[index])
     end
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     Expr(node.head, Any[_program_slot_arguments(arg, slots; caches) for arg in node.args]...)
 end
 
@@ -8645,7 +8691,8 @@ end
 # later one names its typed locals afresh. A program's results keep the names
 # the body reads.
 function _inline_plate_programs(node, declared::Set{Symbol}, expand, inlined::Set{Symbol})
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     call = node.head === :(=) ? node.args[2] : node
     if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
         expanded = expand(node, call, declared)
@@ -8743,7 +8790,8 @@ function _compile_plate_programs(ast, context::Module, native_context::GlobalRef
                                  vector_tails::Bool = true)
     ast isa _PlateProgram &&
         return _PlateCall(_compile(ast.ast, context, native_context; vector_tails))
-    ast isa Expr && ast.head !== :quote || return ast
+    ast isa Expr || return ast
+    ast.head === :quote && return ast
     Expr(ast.head, Any[_compile_plate_programs(arg, context, native_context; vector_tails)
                        for arg in ast.args]...)
 end
@@ -9610,7 +9658,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 scan_recipe, scan_args, scan_offset, scan_type_offset =
                     pending_scans[r.id]
                 output_id = canon_id(g, only(scan_recipe.outputs).id)
-                positions = findall(
+                positions = _positions_of(
                     v -> canon_id(g, v.id) == output_id, r.inputs)
                 cell_offset = length(runtime_ops)
                 append!(runtime_ops, _kernel_ops(r.op.kernel))
@@ -10636,6 +10684,8 @@ end
 function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     _replicated_graph_plan(p) || throw(ArgumentError(
         "position batching requires pure recipes"))
+    # A value the positions share is computed once for all of them.
+    p = _owned_inputs(p; once = false)
     analysis = _replicated_dependency_analysis(p, batched)
     parts = _replicated_parts(p, analysis)
     p = parts.plan
@@ -11559,7 +11609,7 @@ function _program_modules!(found::Vector{Module}, @nospecialize(x), seen::IdDict
     else
         T = typeof(x)
         _program_modules!(found, T, seen)
-        if x isa Array || (@static isdefined(Core, :GenericMemory) ? x isa Core.GenericMemory : false)
+        if x isa _ElementStorage
             isprimitivetype(eltype(x)) && return nothing
             for i in eachindex(x)
                 isassigned(x, i) && _program_modules!(found, x[i], seen)
@@ -11821,7 +11871,7 @@ end
 # `_kernel_inline_endpoint_call`), a lazy arm calls a child prepared when its
 # caller was defined (`_KernelPreparedChild`), and a spliced operation's record
 # holds the values its source captured, a prepared child among them (an
-# object's in-place endpoint, `prepared standardized`). `RuntimeGeneratedFunctions`
+# object's in-place endpoint, `prepared:standardized`). `RuntimeGeneratedFunctions`
 # hashes every field of what a body embeds into the body's content id, which
 # the callable's type carries. Some of those fields name the build rather than
 # the computation: a source operation's definition token (the process-global
@@ -11917,7 +11967,7 @@ Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
 
 Base.@nospecializeinfer _execution_copy_object(c::_ExecutionCopier,
                                                @nospecialize(check::_AuthoredCallCheck)) =
-    typeof(check)(()) # scheduling identities do not belong in executable code
+    _program_check(check)
 
 Base.@nospecializeinfer function _execution_copy_object(c::_ExecutionCopier,
                                                         @nospecialize(op::_KernelSourceOp))
@@ -13838,6 +13888,7 @@ function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
                                 lowered_recipes::Union{Nothing,Base.RefValue{Any}}=nothing,
                                 bound=Set{ValueId}(),
                                 row_ports::Union{Nothing,Base.RefValue{Any}}=nothing)
+    p = _owned_inputs(p; have_types)
     r = _nonallocating_unsupported_recipe(p)
     if r !== nothing
         throw(ArgumentError(
@@ -13869,9 +13920,9 @@ end
 # kernel they return; a nested plate's cell kernel is checked as a callee of
 # the program that calls it.
 _check_nonallocating(@nospecialize(kernel::NonAllocatingKernel), ::Nothing) =
-    _check_uninferred_values(kernel)
+    (_check_unbound_names(getfield(kernel, :plan)); _check_uninferred_values(kernel))
 _check_nonallocating(@nospecialize(kernel::NonAllocatingKernel), @nospecialize(have_types::Tuple)) =
-    _check_uninferred_values(kernel, have_types)
+    (_check_unbound_names(getfield(kernel, :plan)); _check_uninferred_values(kernel, have_types))
 
 # The body a kernel compiles from its step program (`k.ast`): the same statements,
 # reading the two tables, cache tuple and driver from the one reference each call
@@ -13896,8 +13947,8 @@ function _nonallocating_body(ast::Expr)
 end
 
 """
-    prepare(p::Plan; passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
-    prepare(g::Graph; have, want, passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
+    prepare(p::Plan; passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> PreparedKernel
+    prepare(g::Graph; have, want, passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> PreparedKernel
 
 Ergonomic composition of `plan -> lower -> transform -> compile`. `passes` is a
 tuple of AST passes applied before compilation.
@@ -14028,12 +14079,25 @@ for it, with for example
 which writes `[ReactiveKernels] type_stability = "error"` to its
 `LocalPreferences.toml`. A keyword applies to the preparations its call makes,
 nested ones included, and cached preparations are kept per setting.
+
+Preparation also checks that the names the kernel's own code reads are defined:
+a misspelled function in a recipe, in a plate cell or in a nested function would
+otherwise surface as an `UndefVarError` at the first call that reaches it.
+`unbound_names` is what preparation does with such a name: `:warn` (the default)
+logs a warning once per process, naming the name, its module and its recipe, and
+preparation succeeds, since the name may be defined before the kernel runs or be
+read only by a branch no call takes; `:error` throws an
+[`UnboundNameError`](@ref) naming every one. `nothing` takes the setting of an
+enclosing preparation or the project's preference `unbound_names`, as above. The
+check needs no input types and evaluates nothing. It does not read the ordinary
+functions the kernel calls.
 """
 function prepare(p::Plan; passes = (), bound = (), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
-                 type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
-                 _nonallocating = nothing)
+                 type_stability_level = nothing, unbound_names = nothing,
+                 branch_arms = nothing, simplify = nothing, bound_statistics = nothing,
+                 _data_cache = nothing, _nonallocating = nothing)
+    _with_unbound_names(unbound_names) do
     _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
@@ -14043,9 +14107,11 @@ function prepare(p::Plan; passes = (), bound = (), binding_cache = nothing, on_e
             kernel isa _NonallocatingSelected &&
                 return _prepare_selected_nonallocating(_nonallocating, kernel.plan,
                                                        exemplars, passes)
+            _check_unbound_names(kernel.plan)
             _check_uninferred_values(kernel)
             kernel
         end
+    end
     end
     end
 end
@@ -14107,7 +14173,7 @@ end
 function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing,
                             exemplars = nothing, _data_cache = nothing,
                             _nonallocating = nothing)
-    p = _kernel_error_policy(p, on_error)
+    p = _kernel_error_policy(_owned_inputs(p; bound = _bound_values(bound)), on_error)
     # The bound pre-pass uses the same exemplars to type the remaining HAVE ports.
     unbound = p
     p = _with_partial_exemplars(() -> _partial_apply(unbound, bound; _data_cache),
@@ -14171,11 +14237,12 @@ end
 
 function prepare(g::Graph; have = (), want = (), passes = (), bound = (), binding_cache = nothing,
                  on_error = nothing, exemplars = nothing, type_stability = nothing,
-                 type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
-                 _nonallocating = nothing)
+                 type_stability_level = nothing, unbound_names = nothing,
+                 branch_arms = nothing, simplify = nothing, bound_statistics = nothing,
+                 _data_cache = nothing, _nonallocating = nothing)
     # One type for every selection's width before the closure captures them.
     haves, wants, binding = _value_list(have), _value_list(want), _bound_list(bound)
+    _with_unbound_names(unbound_names) do
     _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
@@ -14189,11 +14256,12 @@ function prepare(g::Graph; have = (), want = (), passes = (), bound = (), bindin
         end
     end
     end
+    end
 end
 
 """
-    prepare_nonallocating(p::Plan, exemplars...; passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing) -> NonAllocatingKernel
-    prepare_nonallocating(g::Graph, exemplars...; have, want, passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing) -> NonAllocatingKernel
+    prepare_nonallocating(p::Plan, exemplars...; passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> NonAllocatingKernel
+    prepare_nonallocating(g::Graph, exemplars...; have, want, passes=(), simplify=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> NonAllocatingKernel
 
 Optional MutatingFunctions-backed preparation interface. Install and load
 `MutatingFunctions` alongside `ReactiveKernels` to activate the package
@@ -14279,6 +14347,10 @@ over the declared HAVE types. A `PreparedKernel` argument contributes its plan,
 not its settings: the keywords here, or the enclosing setting, apply.
 """
 function prepare_nonallocating(args...; kwargs...)
+    Base.get_extension(@__MODULE__, :ReactiveKernelsMutatingFunctionsExt) === nothing || throw(ArgumentError(
+        "prepare_nonallocating takes a kernel, a prepared kernel, a method, a Plan or a Graph (with have/want)" *
+        (isempty(args) ? "" : string(", not a ", typeof(args[1]).name.name)) *
+        ". A batched kernel reuses its output buffers as `vectorize(kernel; batched, reuse = true)`"))
     throw(ArgumentError(
         "prepare_nonallocating requires the optional MutatingFunctions extension; " *
         "install MutatingFunctions and load it with `using MutatingFunctions`. " *
@@ -14307,6 +14379,11 @@ expression its native code is compiled from. Useful for asserting that unused
 operations are literally absent.
 A scheduled reader returns the expressions for its shared prefix and chunk
 worker as `(; prefix, worker)`, with `nothing` for an absent prefix.
+
+`string(code_expr(x))` is Julia syntax, to read or highlight rather than to run:
+an object the expression holds, such as an input check, is `\$(QuoteNode(…))`
+around what `show` prints for it. An object of another package whose `show`
+prints something else keeps the text from parsing.
 
 A [`prepare_nonallocating`](@ref) kernel runs the cell of a plate whose cells
 return arrays as a kernel of its own, with its own buffers, and its expression
@@ -14572,9 +14649,12 @@ function _spelled_parameter_name(name::Symbol, spelled)
     length(matches) == 1 ? only(matches) : name
 end
 # `_canonical_locals` adds a counter to an unnumbered `##name` too. A
-# plain `name` in the same source is a distinct binding.
+# plain `name` in the same source is a distinct binding. It drops every
+# counter of a name derived from a generated one, not only a last one: a
+# prepared part `##terms#371_data1` becomes `##terms_data1#2`.
 _parameter_base_matches(s::Symbol, base) =
-    s === Symbol("##", base) || _gensym_base(s) == base
+    s === Symbol("##", base) || _gensym_base(s) == base ||
+    _lowering_gensym(s) && lstrip(replace(String(s), r"#\d+" => ""), '#') == base
 
 # The same for the parameters of a source over `inputs` (the recipe's values,
 # one per parameter in order). A companion spells several parameters of one
@@ -14663,6 +14743,18 @@ function _recipe_line(r::Recipe)
     "$outs = $(_opname(r.op))($ins)"
 end
 
+# A recipe for a message about the author's statement. The compiler names a
+# computed argument itself (`##kernel_argument#45`), which the source does not show.
+function _authored_recipe_line(r::Recipe)
+    line = _recipe_line(r)
+    name = string(first(r.outputs).name)
+    startswith(name, "##") && (line = chopprefix(line, name * " = "))
+    _authored_names(line)
+end
+# Code as text, with the author's part of each name that the compiler numbered:
+# `var"##total#45"` and `var"#i#4"` read `total` and `i`.
+_authored_names(text) = replace(text, r"var\"#+([^#\"]+)#\d+\"" => s"\1", r"##+([^#\s]+)#\d+" => s"\1")
+
 """
     explain(p::Plan) -> String
 
@@ -14700,11 +14792,13 @@ end
 
 Base.show(io::IO, p::Plan) = print(io, explain(p))
 function Base.show(io::IO, k::PreparedKernel)
-    print(io, "PreparedKernel(", join([string(v.name) for v in k.inputs], ", "),
-          " -> ", join([string(v.name) for v in k.outputs], ", "), ")")
+    print(io, "PreparedKernel(")
+    _show_boundary(io, (v.name for v in k.inputs), (v.name for v in k.outputs))
+    print(io, ")")
 end
 
 function Base.show(io::IO, k::NonAllocatingKernel)
-    print(io, "NonAllocatingKernel(", join([string(v.name) for v in k.inputs], ", "),
-          " -> ", join([string(v.name) for v in k.outputs], ", "), ")")
+    print(io, "NonAllocatingKernel(")
+    _show_boundary(io, (v.name for v in k.inputs), (v.name for v in k.outputs))
+    print(io, ")")
 end

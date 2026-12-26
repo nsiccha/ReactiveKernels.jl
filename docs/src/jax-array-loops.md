@@ -45,6 +45,29 @@ source = jax_source(padded; static = :n)
 Pass `n` to `jax.jit` as one of its `static_argnames`, or close over it. A traced
 value for it is refused with its name.
 
+## Reductions with runtime bounds
+
+Since 0.2.361, both `n` and `lag` here can vary at runtime.
+
+```@example lagged
+using ReactiveKernels
+@kernel pairsum(x::Vector{Float64}, n::Int, lag::Int) = begin
+    total = sum(x[i] * x[i + lag] for i in 1:n-lag; init = 0.0)
+end
+source = jax_source(pairsum; have = (:x, :n, :lag), want = :total)
+@assert occursin("jax.vmap(", string(source))
+```
+
+For `sum`, `prod`, `maximum` and `minimum` (including `init`), a required
+read of consecutive entries like `x[i]` or `x[(k-1)*n + i]` can bound
+the range. With a filter, the read must occur in the filter itself.
+Without a provable bound, emission raises `JAXEmissionError`.
+
+JAX maps the storage length plus one position and masks positions past
+`n - lag`. The extra position catches overlong ranges. Empty ranges
+return `init` when supplied. For short ranges, compare the cost with
+an ordered loop.
+
 ## Stacking vectors inside a plate
 
 For a group of vectors, `stack(rows; dims = 1)` puts each vector in a
@@ -78,6 +101,15 @@ carry different padded axes, the emitted conditional packs the selected
 matrix in column-major order and keeps both dimensions. The product checks
 the column count against the length of `w` and returns one value per row.
 
+## Vectors that change their length
+
+An `if` or loop can give a vector another length, as in
+`if c; v = v[v .> 1]; end` or `v = if c; x[x .> 1]; else; x; end`. It returns that
+length beside the entries. The vector can be in a tuple or list. JAX has the gradient,
+except of a `while`. A list of lists, a matrix then padded along another axis, or a vector
+of tuples or records raises `JAXEmissionError`, except `c ? rows[mask] : rows` for records
+of numbers.
+
 ## Loops with independent steps
 
 A `for` loop that only fills its own entries of new arrays becomes one
@@ -96,10 +128,10 @@ drawing one after another.
 ## Joining arrays inside a plate
 
 Since 0.2.6, `vcat(x, y)` or `[x; t; y]` joins a cell's ragged rows, numbers
-and fixed vectors in any order. The result holds the valid entries in
-Julia's order, also in a later plate and in `reduce(vcat, cells)`. Matrices
-padded along their rows join likewise. Ragged rows of records before other
-values are refused.
+and fixed or computed (`v .* t`) vectors in any order. The result holds the
+valid entries in Julia's order, also in a later plate and in
+`reduce(vcat, cells)`. Matrices padded along their rows join likewise. Ragged
+rows of records before other values are refused.
 
 Since 0.2.1, `hcat` of a cell's columns keeps the cell's row count when
 those columns are padded along their rows: ragged vectors, products such as
@@ -114,33 +146,27 @@ emitted.
 
 ## Comprehensions over several iterators
 
-A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is
-Julia's product of the iterators: an array with one axis per iterator, entry
-`[i, j]` the element at both, as Julia gives it (0.1.656 and later). An
-iterator is a range (`1:n`, `eachindex(x)`, `axes(A, d)`, `Base.OneTo(n)` from
-0.2.158) or a vector,
-`enumerate` or `zip`. The emitted code maps the element once per axis,
-`jax.vmap(jax.vmap(f, in_axes=(None, 0)), in_axes=(0, None))(r, s)`, so every
-entry is computed in one batched operation, not one loop step per row. Typed
-comprehensions (`T[f(i, j) for i in a, j in b]`) and reductions over the same
-generator (`sum`, `prod`, `maximum`, `minimum`, `any`, `all`, with a filter or
-`init`) take the same form. Julia evaluates every iterator before any element,
-so a later range cannot read an earlier target.
+Since 0.1.656, `[f(i, j) for i in a, j in b]` has one axis per iterator,
+as in Julia. Iterators include ranges (`1:n`, `eachindex(x)`, `axes(A, d)`,
+`Base.OneTo(n)` from 0.2.158), vectors, `enumerate` and `zip`. Julia
+evaluates all iterators before any element, so later ranges cannot read
+earlier targets.
 
-A filter is applied as in Julia: the element is computed only where the filter
-holds. The batched code still maps every element, so each one is the
-conditional `c(j) ? f(j) : 0`. A check in an element the filter skips then
-raises nothing. One example is the index before the first dose in
-`sum(a[j] * x[t - q[j]] for j in eachindex(q) if t > q[j]; init = 0.0)`. A
-skipped element also adds nothing to the gradient, even where its derivative
-would be infinite (0.2.86 and later). The filter's own checks, and those of
-the elements it keeps, still raise.
+One map per axis batches all entries together, as in
+`jax.vmap(jax.vmap(f, in_axes=(None, 0)), in_axes=(0, None))(r, s)`.
+Typed comprehensions (`T[f(i, j) for i in a, j in b]`) and generator
+reductions (`sum`, `prod`, `maximum`, `minimum`, `any`, `all`) use the same maps.
 
-A range that ends at data (a padded row's length, or entries of the prepared
-data) masks its own axis in a reduction. A comprehension over such a range
-raises `JAXEmissionError`: a padded array carries one length, not one per
-axis. Nested `for` clauses, `[f(i, j) for i in a for j in b]`, which give a
-flat vector, are not translated in device code.
+A filter guards each mapped element as `c(j) ? f(j) : 0`. In
+`sum(a[j] * x[t - q[j]] for j in eachindex(q) if t > q[j]; init = 0.0)`,
+a skipped dose cannot trigger a bounds error. Skipped terms contribute
+no gradient even at infinite derivatives (since 0.2.86). Checks in the
+filter and kept terms still raise.
+
+A runtime end such as a padded row's length masks its axis in a reduction.
+Comprehensions with such ends raise `JAXEmissionError` because padded
+arrays carry only one length. Device code cannot translate nested
+`for` clauses giving a flat vector (`[f(i, j) for i in a for j in b]`).
 
 `collect` of a generator, `collect(f(x) for x in xs)`, is the comprehension
 `[f(x) for x in xs]` and is translated as one (0.2.3 and later).

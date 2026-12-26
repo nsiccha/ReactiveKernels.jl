@@ -1,6 +1,6 @@
 module StructuredChildCallTests
 
-using ReactiveKernels, Test, Enzyme, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Enzyme, Libdl
 import Statistics
 import ReactiveKernelsJS
 include("jax_python.jl")
@@ -211,7 +211,7 @@ for name in ('swapped', 'snapshots', 'endpoint_swapped', 'assigned', 'guarded'):
         assert len(set(sizes)) == 1, sizes
 print('structured child-call JAX parity and runtime iteration passed')
 """)
-            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+            @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
         end
     end
 end
@@ -296,7 +296,7 @@ end
     # A kernel that reaches C++ emission called with no arguments is the graph
     # view native Julia returns for `spec()`, so it has no value to emit.
     err = try
-        ReactiveKernels._cpp_call(ReactiveKernels._CppContext(), nullary, Any[])
+        ReactiveKernelsCpp._cpp_call(ReactiveKernelsCpp._CppContext(), nullary, Any[])
         nothing
     catch e
         e
@@ -386,7 +386,7 @@ for name, reference in references.items():
                                        reference(x, y, n))
 print('no-argument child JAX values passed')
 """)
-            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+            @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
         end
     end
 end
@@ -640,6 +640,348 @@ end
         else
             @test_skip "RK_JAX_PYTHON is needed"
         end
+    end
+end
+
+# A child's call takes the arguments that Julia's own call would: keywords,
+# omitted defaults and splats (snag nested-kernel-ca-cc598abd). On a straight
+# line the child's graph still takes the place of the call.
+@kernel arg_scaled(x; s = 2.0) = begin
+    out = s * x
+end
+@kernel arg_optional(x, s = 3.0) = begin
+    out = s * x
+end
+@kernel arg_required(x; s) = begin
+    out = s * x
+end
+# A default can read the arguments before it, given or not.
+@kernel arg_chained(x; first = x + 1, second = 2first) = begin
+    out = first * second
+end
+@kernel arg_defaults(; a = 1.5, b = a + 1) = begin
+    out = a * b
+end
+@kernel arg_region(v; s = 2.0) = begin
+    ys = plate(v) do t
+        s * t
+    end
+    out = sum(ys)
+end
+@kernel arg_two(x; s = 2.0) = begin
+    a = x + s
+    b = x * s
+    return a, b
+end
+@kernel arg_object(x) = begin
+    minus(z) = z - x
+end
+
+@kernel args_keywords(x::Float64, y::Float64) = begin
+    result = arg_scaled(x; s = y) + arg_scaled(x, s = 2y) + arg_scaled(x) + arg_required(x; s = y)
+end
+@kernel args_shorthand(x::Float64, y::Float64) = begin
+    s = 2y
+    result = arg_scaled(x; s)
+end
+@kernel args_chained(x::Float64, y::Float64) = begin
+    result = arg_chained(x) + arg_chained(x; first = y) + arg_chained(x; second = y)
+end
+@kernel args_optional(x::Float64, y::Float64) = begin
+    result = arg_optional(x) + arg_optional(x, y)
+end
+@kernel args_defaults(x::Float64, y::Float64) = begin
+    result = arg_defaults() * x + arg_defaults(; a = y)
+end
+@kernel args_tuple(x::Float64, y::Float64) = begin
+    result = pair((2x, y)...) + pair(x, (y,)...)
+end
+@kernel args_region(x::Float64, y::Float64) = begin
+    result = arg_region([x, y]; s = y) + arg_region([x, y])
+end
+@kernel args_two(x::Float64, y::Float64) = begin
+    (p, q) = arg_two(x; s = y)
+    result = p * q + arg_two(x).b
+end
+@kernel args_nested(x::Float64, y::Float64) = begin
+    result = arg_scaled(arg_scaled(x); s = arg_scaled(y; s = 3.0))
+end
+@kernel args_plate(x::Float64, y::Float64) = begin
+    result = sum(plate([x, y]) do t
+        arg_scaled(t; s = t) + arg_scaled(t)
+    end)
+end
+@kernel args_endpoint(x::Float64, y::Float64) = begin
+    result = arg_object(x).minus((2y,)...)
+end
+# Off the straight line the child is prepared, and its signature binds the call.
+@kernel args_arm(x::Float64, y::Float64) = begin
+    result = x > 0 ? arg_scaled(x; s = y) : arg_chained(y)
+end
+@kernel args_loop(x::Float64, y::Float64) = begin
+    v = [x, y]
+    result = sum([arg_scaled(t; s = y) + arg_optional(t) for t in v])
+end
+# The cells of a `plate` in an arm call the child only when the arm runs.
+@kernel args_lazy_plate(x::Float64, y::Float64) = begin
+    v = [x, y]
+    result = x > 0 ? sum(plate(v) do t
+        arg_scaled(t; s = y) + arg_optional(t)
+    end) : arg_scaled(y; s = 3.0)
+end
+# The function of a `do` block is the first argument.
+@kernel arg_applied(f, x; s = 2.0) = begin
+    out = s * f(x)
+end
+@kernel args_do(x::Float64, y::Float64) = begin
+    given = arg_applied(x; s = y) do v
+        w = v * y
+        w + 1
+    end
+    omitted = arg_applied(y) do v
+        v + x
+    end
+    result = given + omitted
+end
+@kernel args_scan(x::Float64, y::Float64) = begin
+    v = [x, y]
+    totals = scan(v; init = 0.0) do carry, t
+        next = carry + arg_scaled(t; s = 3.0) + arg_scaled(t)
+        (next, next)
+    end
+    result = sum(totals)
+end
+# A child that is a function's argument is spliced when the function runs.
+args_builder(child) = @kernel args_built(x::Float64, y::Float64) = begin
+    filled = child(x)
+    result = filled * y
+end
+const args_built = args_builder(arg_chained)
+
+const ARGUMENT_CASES = (
+    (:args_keywords, args_keywords, (x, y) -> 4x * y + 2x, (x, y) -> (4y + 2, 4x)),
+    (:args_shorthand, args_shorthand, (x, y) -> 2x * y, (x, y) -> (2y, 2x)),
+    (:args_chained, args_chained, (x, y) -> 2(x + 1)^2 + 2y^2 + (x + 1) * y,
+     (x, y) -> (4(x + 1) + y, 4y + x + 1)),
+    (:args_optional, args_optional, (x, y) -> 3x + x * y, (x, y) -> (3 + y, x)),
+    (:args_defaults, args_defaults, (x, y) -> 3.75x + y * (y + 1), (x, y) -> (3.75, 2y + 1)),
+    (:args_tuple, args_tuple, (x, y) -> 30x + 2y, (x, y) -> (30.0, 2.0)),
+    (:args_region, args_region, (x, y) -> (y + 2) * (x + y), (x, y) -> (y + 2, x + 2y + 2)),
+    (:args_two, args_two, (x, y) -> (x + y) * x * y + 2x,
+     (x, y) -> (2x * y + y^2 + 2, x^2 + 2x * y)),
+    (:args_nested, args_nested, (x, y) -> 6x * y, (x, y) -> (6y, 6x)),
+    (:args_plate, args_plate, (x, y) -> x^2 + y^2 + 2(x + y), (x, y) -> (2x + 2, 2y + 2)),
+    (:args_endpoint, args_endpoint, (x, y) -> 2y - x, (x, y) -> (-1.0, 2.0)),
+    (:args_arm, args_arm, (x, y) -> x > 0 ? x * y : 2(y + 1)^2,
+     (x, y) -> x > 0 ? (y, x) : (0.0, 4(y + 1))),
+    (:args_loop, args_loop, (x, y) -> (x + y) * (y + 3), (x, y) -> (y + 3, x + 2y + 3)),
+    (:args_lazy_plate, args_lazy_plate, (x, y) -> x > 0 ? (x + y) * (y + 3) : 3y,
+     (x, y) -> x > 0 ? (y + 3, x + 2y + 3) : (0.0, 3.0)),
+    (:args_do, args_do, (x, y) -> y * (x * y + 1) + 2(x + y),
+     (x, y) -> (y^2 + 2, 2x * y + 3)),
+    (:args_scan, args_scan, (x, y) -> 10x + 5y, (x, y) -> (10.0, 5.0)),
+    (:args_built, args_built, (x, y) -> 2(x + 1)^2 * y, (x, y) -> (4(x + 1) * y, 2(x + 1)^2)),
+)
+const ARGUMENT_POINTS = [(1.0, 2.0), (-3.0, 4.0)]
+
+@testset "a child's call takes keywords, defaults and splats" begin
+    for (name, spec, reference, gradient) in ARGUMENT_CASES
+        k = prepare(spec; want=:result)
+        for (x, y) in ARGUMENT_POINTS
+            @test @inferred(k(x, y)) ≈ reference(x, y)
+            dx, dy = only(Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                Enzyme.Active(x), Enzyme.Active(y)))
+            @test collect((dx, dy)) ≈ collect(gradient(x, y))
+        end
+    end
+    # The child's recipes, not the child, are in the caller's graph: here
+    # `s * x` and nothing that applies a kernel.
+    for call in (:(arg_scaled(x; s = y)), :(arg_scaled(x)), :(arg_optional(x)), :(arg_required(x; s = y)))
+        caller = @eval @kernel $(gensym(:args_spliced))(x::Float64, y::Float64) = begin
+            result = $call
+        end
+        text = string(code_expr(prepare(caller; want=:result)))
+        @test !occursin("KernelPreparedChild", text) && !occursin("KernelSignatureCallable", text)
+    end
+    # Only the running program knows the length of `both`, so its splat applies
+    # the prepared child, in either place.
+    for call in (:(pair(both...)), :(first(both) > 0 ? pair(both...) : 0.0))
+        splat = prepare(@eval @kernel $(gensym(:args_splat))(both) = begin
+            result = $call
+        end)
+        @test splat((1.0, 2.0)) == 12.0
+        @test_throws MethodError splat((1.0, 2.0, 3.0))
+    end
+    # So does a splat of keywords.
+    named = prepare(@kernel args_named(x, given) = begin
+        result = arg_scaled(x; given...)
+    end)
+    @test named(3.0, (; s = 4.0)) == 12.0
+    # A child that only the run knows, here a function's argument, is the
+    # `KernelSpec` itself, called as `prepare(child)` is.
+    @test arg_scaled(3.0; s = 4.0) == prepare(arg_scaled)(3.0; s = 4.0) == 12.0
+    @test_throws MethodError pair(1.0, 2.0; y = 3.0)
+    build(child) = @kernel args_local(x) = begin
+        result = child(x; s = 3.0) + (x > 0 ? child(x; s = x) : child(x))
+    end
+    built = prepare(build(arg_scaled); want=:result)
+    @test (built(2.0), built(-2.0)) == (10.0, -10.0)
+    # `child(x)` alone is spliced when the graph is built, defaults included.
+    omit(child) = @kernel args_omitted(x) = begin
+        result = child(x)
+    end
+    named(child) = @kernel args_given(x, y) = begin
+        result = child(x; s = y)
+    end
+    both(child) = @kernel args_both(x, y) = begin
+        result = child(x, y)
+    end
+    @test prepare(omit(arg_scaled))(3.0) == 6.0
+    @test prepare(omit(arg_optional))(3.0) == 9.0
+    @test prepare(omit(arg_chained))(3.0) == 32.0
+    @test prepare(omit(arg_two))(3.0) == (a = 5.0, b = 6.0)
+    @test prepare(named(arg_scaled))(3.0, 4.0) == 12.0
+    @test prepare(both(arg_optional))(3.0, 4.0) == 12.0
+    @test_throws "`child(x, y)` gives 2 argument(s) by position, but the kernel `child` takes 1" both(arg_scaled)
+    @test_throws "`child(x)` leaves out the keyword `s`" omit(arg_required)
+    # A dotted call shares its keywords among the elements.
+    dotted = prepare(@kernel args_dotted(xs) = begin
+        result = arg_scaled.(xs; s = 3.0)
+    end)
+    @test dotted([1.0, -2.0]) == [3.0, -6.0]
+end
+
+@testset "a child's call with a `do` block in a branch" begin
+    @kernel args_do_arm(x::Float64, y::Float64) = begin
+        result = x > 0 ? arg_applied(y; s = x) do v
+            v + 1
+        end : arg_applied(v -> v - 1, y)
+    end
+    @test prepare(args_do_arm)(3.0, 4.0) == 15.0
+    @test prepare(args_do_arm)(-3.0, 4.0) == 6.0
+end
+
+@testset "a child's call that Julia would refuse is refused where it is written" begin
+    # `x` and `y` are ports of the caller. The words are the same on a straight
+    # line, in a lazy arm and in a plate cell.
+    for (call, words) in (
+            (:(pair(x, y = y)), "`pair(x; y = y)` gives the keyword `y`, but the kernel `pair` " *
+                "takes `y` by position: write `pair(x, y)`"),
+            (:(pair(y = 2 .* y, x = x)), "`pair(y = 2 .* y, x = x)` gives the keyword `y`, but the " *
+                "kernel `pair` takes `y` by position: write `pair(x, 2 .* y)`"),
+            (:(StructuredChildCallTests.pair(x; y)), "takes `y` by position: write " *
+                "`StructuredChildCallTests.pair(x, y)`"),
+            (:(pair(y = y)), "takes `y` by position; its call is `pair(x, y)`"),
+            (:(arg_scaled(x = x, s = y)), "takes `x` by position: write `arg_scaled(x; s = y)`"),
+            (:(arg_scaled(x; w = y)), "gives the keyword `w`, which the kernel `arg_scaled` does " *
+                "not take; its call is `arg_scaled(x; s)`"),
+            (:(arg_scaled(x, y)), "`arg_scaled(x, y)` gives 2 argument(s) by position, but the " *
+                "kernel `arg_scaled` takes 1; its call is `arg_scaled(x; s)`"),
+            (:(arg_optional(x, y, y)), "gives 3 argument(s) by position, but the kernel " *
+                "`arg_optional` takes 1 to 2; its call is `arg_optional(x, s)`"),
+            (:(arg_required(x)), "`arg_required(x)` leaves out the keyword `s`, which the kernel " *
+                "`arg_required` needs; its call is `arg_required(x; s)`"),
+            (:(arg_object(x).minus(z = y)), "gives the keyword `z`, but the kernel " *
+                "`(arg_object(x)).minus` takes `z` by position"),
+            (:(arg_object(x).minus(y...)), "splats an argument whose length is not known here, " *
+                "but the endpoint `(arg_object(x)).minus` takes its arguments by position"),
+            (:(arg_scaled(x; s = y, s = x)), "gives the keyword `s` twice"))
+        for recipe in (:(r = $call), :(r = x > 0 ? $call : 0.0),
+                       :(r = plate([1.0, 2.0]) do t
+                           $call + t
+                       end))
+            err = _nullary_construction_error(:(@kernel args_refused(x::Float64, y::Float64) = begin
+                $recipe
+            end))
+            @test err isa ArgumentError
+            @test occursin(words, sprint(showerror, err))
+        end
+    end
+end
+
+# The methods of an object call each other, and `inv` one of them, through a
+# graph that only the object's builder has.
+@kernel arg_methods(a::Float64) = begin
+    scaled(x::Float64)::Float64 = a * x
+    inv(scaled, y::Float64)::Float64 = y / a
+    shifted(x::Float64)::Float64 = begin
+        z = scaled(x)
+        z + 1
+    end
+    unshifted(y::Float64)::Float64 = begin
+        z = y - 1
+        inv(scaled, z)
+    end
+end
+
+@testset "a method's call of another method" begin
+    @kernel args_methods(x::Float64, a::Float64) = begin
+        up = arg_methods(a).shifted(x)
+        down = arg_methods(a).unshifted(up)
+    end
+    @test prepare(args_methods; want = :up)(3.0, 2.0) == 7.0
+    @test prepare(args_methods; want = :down)(3.0, 2.0) == 3.0
+    err = _nullary_construction_error(:(@kernel args_method_refused(a::Float64) = begin
+        scaled(x::Float64)::Float64 = a * x
+        shifted(x::Float64)::Float64 = scaled(unknown) + x
+    end))
+    @test err isa ArgumentError
+    @test occursin("a call of one of this object's methods gives the argument `unknown`, which " *
+                   "is no name of this kernel's text", sprint(showerror, err))
+end
+
+@testset "C++ values of a child's keywords, defaults and splats" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed"
+    else
+        source = join(cpp_source(spec; want=:result, name, runtime = :portable)
+                      for (name, spec, _, _) in ARGUMENT_CASES)
+        mktempdir() do dir
+            file = joinpath(dir, "arguments.cpp")
+            library = joinpath(dir, "arguments." * Libdl.dlext)
+            write(file, source)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                for (name, _, reference, _) in ARGUMENT_CASES, (x, y) in ARGUMENT_POINTS
+                    out = Ref(NaN)
+                    @test ccall(Libdl.dlsym(handle, name), Cint,
+                        (Cdouble, Cdouble, Ref{Cdouble}), x, y, out) == 0
+                    @test out[] ≈ reference(x, y)
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+@testset "JavaScript and JAX values of a child's keywords, defaults and splats" begin
+    for (name, spec, reference, _) in ARGUMENT_CASES
+        # `js_source` takes no function as an argument of a child.
+        name === :args_do && continue
+        source = ReactiveKernels.js_source(spec; want=:result)
+        if ReactiveKernelsJS.default_node() === nothing
+            @test_skip "Node is needed"
+        else
+            for (p, result) in zip(ARGUMENT_POINTS, ReactiveKernels.js_run(source, :kernel, ARGUMENT_POINTS))
+                @test result.error === nothing
+                @test result.value ≈ reference(p...)
+            end
+        end
+    end
+    sources = [jax_source(spec; want=:result) for (_, spec, _, _) in ARGUMENT_CASES]
+    if rk_jax_available()
+        cases = [(; src, args, prepare = false, grad = true) for src in sources for args in ARGUMENT_POINTS]
+        results = Iterators.Stateful(rk_jax_evaluate_cases(cases))
+        for (_, _, reference, gradient) in ARGUMENT_CASES, p in ARGUMENT_POINTS
+            got = popfirst!(results)
+            @test got.value ≈ reference(p...)
+            @test got.grad ≈ first(gradient(p...))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON is needed"
     end
 end
 

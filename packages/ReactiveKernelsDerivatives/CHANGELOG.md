@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
 - `gradient_kernel` takes plates, `plate(xs...) do … end` and `@plate for`: cells
   that compute with numbers, read outer numbers and arrays by an index of their own
@@ -550,6 +550,15 @@
 - `x^n` with a name for `n` has the last digit that Julia gives it, and before Julia 1.12 the sign
   of a zero for an `n` that is 1 or -1. The gradient computed `x^2` as `x * x` there, which Julia
   does only for a number in the text.
+
+## 0.1.2
+
+- `sum(f, z)` over a tuple, a named tuple, a pair, a string, a `zip` or an
+  `enumerate` of data is right. It was computed as `f(z)`: a wrong value and a wrong gradient, without
+  an error. A dot over such a value alone (`f.((w, x))`, `f.(Ref(w))`) is refused
+  by name, as Julia runs over what is in it. So is a sum whose type Julia cannot
+  tell from the types of its arguments, such as `sum(maximum, zip(w, x))`;
+  `sum(last, zip(w, x))` is taken.
 
 ## 0.1.1
 

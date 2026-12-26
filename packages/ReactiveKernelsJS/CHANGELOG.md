@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.7
 
 - `x = throw(e)` prints as a `throw` statement. Before, the module did not parse.
 - A branch that gives a tuple in one arm and throws in the other prints. Before,
@@ -11,6 +11,42 @@
   broadcast reads it from a copy taken before its loop. Both were refused.
 - A part of a vector, `view(x, 2:n)`, can stand under a dot too, as in
   `view(x, 2:n) .+ 1`, and be asked `isempty`. Both were refused.
+## 0.1.6
+
+- `js_source` translates `!==` of arrays. `js_run` now preserves shared input
+  arrays within a call, including repeated rows of a nested vector.
+- `===` and `!==` of `Float64` values compare the sign and payload of NaNs
+  when the JavaScript engine preserves those bits. `isequal` still treats all
+  NaNs as equal.
+
+## 0.1.5
+
+- **Fixed, wrong results:** a function that writes into its argument, such as a
+  `@traceable` helper, gets its own copy in a module, as it does in Julia. In a
+  plate or scan all cells or steps shared one copy, and each went on from what
+  the last one had left. This needs ReactiveKernels 0.2.366.
+- A module may ask `isassigned(x, i)` and build a `NamedTuple` from a tuple.
+
+## 0.1.4
+
+- On Julia 1.13, loops over integer ranges again use a single counter and
+  unfiltered sums of floating-point terms can keep a numeric accumulator.
+- A folded `ArgumentError` gives `js_run` the same message as one constructed
+  at run time. A refusal of a bare C call names the function on Julia 1.13.
+
+## 0.1.3
+
+- **Fixed:** `js_source` did not return for a helper that calls itself with
+  argument types that grow at every call, as a tuple that collects values does. It
+  now refuses with an error that names the helper, after 100 such calls. A helper
+  that calls itself with the same types is still translated. This needs
+  ReactiveKernels 0.2.352.
+
+## 0.1.2
+
+- A dotted call of a function that uses values around it translates, as in
+  `sum((v -> v * a).(x))`. With ReactiveKernels 0.2.333 that is also a `plate` in an
+  arm of a branch or in a loop.
 
 ## 0.1.1
 

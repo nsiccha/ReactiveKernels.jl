@@ -5,6 +5,7 @@ const EXAMPLE_PACKAGES = (
     "ReactiveKernelsCpp",
     "ReactiveKernelsJS",
     "ReactiveKernelsFlatPPL",
+    "ReactiveKernelsWGSL",
     "ReactiveKernelsDerivatives",
     "ReactiveKernelsDistributionKernels",
     "ReactiveKernelsKernelExamples",
@@ -13,21 +14,33 @@ const EXAMPLE_PACKAGES = (
     "ReactiveKernelsCompatibilityExamples",
 )
 
+# These choose files with `test/run_files.jl`.
+const FILE_CHOOSING_PACKAGES = ("ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS",
+    "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
+
 # No arguments test every package. Package names restrict the run to those
-# packages and `--exclude=<name>` removes one. ReactiveKernelsPPL is tested in
-# its own repository, nsiccha/ReactiveKernelsPPL.jl.
-function selected_packages(args)
-    excluded = [chopprefix(arg, "--exclude=") for arg in args if startswith(arg, "--exclude=")]
-    named = [arg for arg in args if !startswith(arg, "--exclude=")]
+# packages and `--exclude=<name>` removes one. After the name of one package that
+# can choose files, `test_*` arguments, `--shard=i/n` and `--stop` go to it.
+# ReactiveKernelsPPL is tested in its own repository, nsiccha/ReactiveKernelsPPL.jl.
+function selection(args)
+    for_files(arg) = occursin(r"^(test_|\*|--shard=|--stop$)", arg)
+    test_args = filter(for_files, args)
+    others = filter(!for_files, args)
+    excluded = [chopprefix(arg, "--exclude=") for arg in others if startswith(arg, "--exclude=")]
+    named = [arg for arg in others if !startswith(arg, "--exclude=")]
     unknown = setdiff(vcat(excluded, named), EXAMPLE_PACKAGES)
     isempty(unknown) || error("unknown example packages: $(join(unknown, ", "))")
-    return [package for package in (isempty(named) ? EXAMPLE_PACKAGES : named)
-            if package ∉ excluded]
+    isempty(test_args) || length(named) == 1 && only(named) in FILE_CHOOSING_PACKAGES ||
+        error("$(join(test_args, " ")) needs the name of one package: $(join(FILE_CHOOSING_PACKAGES, ", ", " or "))")
+    packages = [package for package in (isempty(named) ? EXAMPLE_PACKAGES : named)
+                if package ∉ excluded]
+    (; packages, test_args)
 end
 
 @testset "Example packages" begin
-    @testset "$package" for package in selected_packages(ARGS)
-        Pkg.test(package; coverage = false)
+    (; packages, test_args) = selection(ARGS)
+    @testset "$package" for package in packages
+        Pkg.test(package; coverage = false, test_args)
     end
     # Load all extension triggers only after the package subprocesses finish.
     isempty(ARGS) && include("test_backend_loading.jl")

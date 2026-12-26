@@ -5,13 +5,17 @@ functions for a core FlatPPL program. It accepts a kernel specification
 with optional `have` and `want` selections, or an existing `Plan`. The host
 program supplies the distributions, observations and queries.
 
+The generator is the package `ReactiveKernelsFlatPPL` in the repository's
+`packages/` (0.2.335 and later). Add it to your project and load it beside
+ReactiveKernels, as the examples do.
+
 ## Emit an indexed predictor
 
 Rows one and three share a group effect. Supply a named tuple or
 dictionary keyed by Julia input names.
 
 ```@example flatppl
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsFlatPPL
 @kernel lookup(x, group) = y = x[group]
 inputs = (x=[0.1, 0.2], group=[2, 1, 2])
 src = ReactiveKernels.flatppl_source(lookup, inputs; name=:predict)
@@ -41,6 +45,8 @@ For eager `ifelse(flag, x, y)`, use a Boolean literal or bind a scalar
 `Bool` as `booleans`. A `Vector{Bool}` or `BitVector` supplies one flag per cell.
 An input such as `Val(:exp)`, whose type has one value, selects a method
 during translation and does not appear in `src.inputs`.
+The same applies to a tag constructed in a recorded helper. For example,
+in `Scope{MyModule, false}()` both the module and the flag select the method.
 Pass the actual index data so the emitter can check one-based bounds.
 For real draws, types and shapes suffice. Emit again for each binding.
 The same function handles different row counts.
@@ -57,6 +63,7 @@ Supply a nonempty `Matrix{Float64}`, nested by row in JSON. RK retains
 products `X * b` with a `Vector{Float64}` and `X * B` with a matrix.
 Use `sum(A; dims=2)` with a literal axis for a
 one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
+`dims=1` sums the columns, and `logsumexp` takes the same axes.
 
 Read vector lengths with `length(v)` or `size(v, 1)` and matrix dimensions
 with `size(A, d)` for `d` equal to 1 or 2. Generated helpers can embed
@@ -116,7 +123,7 @@ translate, but `rk_cholesky_lower` does not, because it throws.
 A plate can [form a matrix in each cell](flatppl-cells.md#Form-a-matrix-in-each-cell).
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
-scalar method, including package translations through `_flatppl_function_call`.
+scalar method, including package translations through `ReactiveKernelsFlatPPL.translate_call`.
 For `Float64`, `float(x)` preserves the value. Square scalars with `x^2`
 and vectors with `x .^ 2`.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
@@ -124,7 +131,10 @@ one vector and a scalar. The derivative is undefined at simultaneous zeros.
 
 Build a `Float64` vector with `[a, sqrt(b)]`, `Float64[a, sqrt(b)]` or
 `Base.vect(a, sqrt(b))`. Use `vcat(intercept, slopes)` to combine scalars
-and vectors and `cumsum(x)` for cumulative sums. `copy(x)` has the values of `x`,
+and vectors and `cumsum(x)` for cumulative sums. `prod(x)` multiplies the entries of
+a vector or matrix. For a vector `n` of integers it can be a size, as in `1:prod(n)`.
+FlatPPL needs a whole input for that, so write the product of some entries as
+`n[1] * n[2]`. `copy(x)` has the values of `x`,
 and a helper that receives it is selected as in Julia: the copy of a view is a
 `Vector`. Include all `src.constants`
 in `bound`, including real captures from `compile_helper`.
@@ -147,7 +157,7 @@ It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible
 zero divisors and integer overflow.
 
 `fill(s, length(y))` repeats one scalar and takes its length from the inputs.
-`sum(f, x)` sums `f.(x)`. A helper can keep whole vectors in a tuple.
+`sum(f, x)` sums `f.(x)`, and `prod(f, x)` multiplies them. A helper can keep whole vectors in a tuple.
 
 A plate over `eachrow(m)` or `eachcol(m)` has one vector per cell. Matrices and
 vectors take `transpose`, `adjoint` and `permutedims`. A matrix combines with
@@ -186,7 +196,8 @@ Scans zip equal-length sequences. Start at two for `x[t - 1]`.
 Return the updated scalar. With multiple `Float64` fields, keep seed
 names and output one updated field or a named tuple of them.
 After `((u=h, v=g), (height=h, total=g))`,
-select `row.total` in a plate.
+select `row.total` in a plate. A scan outside a plate can also output another
+number and [carry a vector](flatppl-branches.md#Carry-a-vector-through-a-scan).
 
 Standalone scans accept a nonempty `Float64` prefix, scalar carry and one
 real output. Read `earlier[h+t-k]` for `1 ≤ k ≤ h`, or weight available

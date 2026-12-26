@@ -2,6 +2,7 @@
 # number types, and its loop.
 
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
+import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
@@ -255,7 +256,7 @@ end
 end
 
 # A shader computes with 32 bits.
-isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 @testset "logaddexp of two numbers in WebGPU: $name" for name in (:one_pair32, :one_by_one32)
     g = gradient_kernel(getglobal(Softplus, name); active = :q)
     y = Float32[0.5, 1, -2]

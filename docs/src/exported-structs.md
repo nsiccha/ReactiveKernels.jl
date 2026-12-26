@@ -7,7 +7,7 @@ package defines, read its fields, pass it to helpers and apply it.
 instead of entries, so `PHI * b` costs what your own product costs.
 
 ```@example exportedstructs
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 struct RowScaled <: AbstractMatrix{Float64}
     scale::Float64
@@ -48,7 +48,8 @@ print(cpp_header(apply))
 
 Both C records name the struct's fields, with the `rk_` prefix of
 [aggregate records](cpp-aggregate.md). In a JAX module, a struct that enters or
-leaves a function is the tuple of its fields in declaration order.
+leaves a function is the tuple of its fields in declaration order. A vector of
+structs in its data is given as [a list of rows](jax-records.md).
 
 ## Which method runs
 

@@ -1788,6 +1788,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     decomposed === nothing && return nothing
     args, types = decomposed
     BT = dotted === nothing ? nothing : types[dotted]
+    _gives_one_result(BT) && return nothing
     dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
     T = _static_type(f, types...)
     if (product || f === Base.zero) && T isa DataType && isconcretetype(T) && T <: Array
@@ -1879,7 +1880,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return (_emit_step!(ctx, _MatMulStep(), T, args...), T)
     end
     if f === _native_broadcast_materialize && length(args) == 1 &&
-       T isa DataType && isconcretetype(T) && T <: Array
+       T isa DataType && isconcretetype(T) && T <: Array && !_gives_one_result(only(types))
         return (_emit_step!(ctx, _MaterializeStep(), T, args...), T)
     end
     # A triangular solve fills its buffer with the values of the authored call.
@@ -3302,9 +3303,16 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
               fref, args...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
-    T isa Type || return nothing
+    T isa Type && !_gives_one_result(BT) || return nothing
     (_materialize_broadcast!(ctx, bc, T), T)
 end
+
+# Over numbers and `Ref`s alone a broadcast makes no array: it gives what its
+# function returns, which may be one of the arguments. Such a call is left as it
+# is written, unless it gives a number.
+_gives_one_result(@nospecialize(BT)) =
+    BT isa Type && BT <: Base.Broadcast.Broadcasted{<:Base.Broadcast.AbstractArrayStyle{0}} &&
+    !isbitstype(_static_type(Base.Broadcast.materialize, BT))
 
 function _materialize_broadcast!(ctx::_FusedDecomposition, bc, T)
     isconcretetype(T) && isbitstype(T) &&
@@ -4307,8 +4315,13 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         # A store anywhere inside the value, as in a block, keeps what it
         # stores, and so may a mutating call (`push!(v, x)`) or a plate's
         # program that may store a reference.
-        (_nonalloc_has_store(rhs) || _nonalloc_program_retains(types, ops, rhs)) &&
-            union!(escaped, _nonalloc_reached(origins, ops_length, holders, rhs))
+        if _nonalloc_has_store(rhs) || _nonalloc_program_retains(types, ops, rhs)
+            reached = _nonalloc_reached(origins, ops_length, holders, rhs)
+            # A copy made for a call to write into: what else the call writes
+            # into is such a copy too, so nothing that lasts can hold it.
+            _nonalloc_assigns(rhs) || filter!(j -> !(j isa Int && ops[j] === _owned_copy), reached)
+            union!(escaped, reached)
+        end
         if lhs isa Symbol
             origins[lhs] = _nonalloc_bits_local(types, lhs) ? Set{Any}() :
                 _nonalloc_reached(origins, ops_length, holders, rhs)
@@ -4446,15 +4459,17 @@ function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int,
     reached
 end
 
-# Whether `ex` may store a value it reads: an indexed or dotted store, or a call
-# of a function whose name ends in `!`. `s += v` gives the local `s` a new value,
-# and `!x` negates.
+# An indexed or dotted store. `s += v` gives the local `s` a new value.
+_nonalloc_is_assignment(ex::Expr) = ex.head === :.= ||
+    ex.head === :(=) && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :ref) ||
+    ex.head in (:+=, :-=, :*=, :/=) && !(ex.args[1] isa Symbol)
+# Whether `ex` stores by an assignment, and not only through what it calls.
+_nonalloc_assigns(ex) = ex isa Expr && (_nonalloc_is_assignment(ex) || any(_nonalloc_assigns, ex.args))
+# Whether `ex` may store a value it reads: by such a store, or by a call of a
+# function whose name ends in `!`. `!x` negates.
 function _nonalloc_has_store(ex)
     ex isa Expr || return false
-    ex.head === :(=) && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :ref) &&
-        return true
-    ex.head === :.= && return true
-    ex.head in (:+=, :-=, :*=, :/=) && !(ex.args[1] isa Symbol) && return true
+    _nonalloc_is_assignment(ex) && return true
     if ex.head === :call && _nonalloc_step_index(ex, typemax(Int)) === nothing
         f = first(ex.args)
         name = f isa Symbol ? f : f isa GlobalRef ? f.name : nothing
@@ -5119,7 +5134,7 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
         name = _assignment_symbol(stmt)
         name === nothing && continue
         rhs = stmt.args[2]
-        assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
+        assigned[name] == i && Meta.isexpr(rhs, :call, 2) &&
             rhs.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) || continue
         T = get(types, name, Any)
         # A preceding store can make this recipe shallow again. Propagate
@@ -5916,6 +5931,28 @@ end
     Base.ReshapedArray(x, dims, ())
 end
 
+# The reader of the reshaped vector `name` and the call that reads the whole tree, as
+# `_nonalloc_header_call!` takes them, when statements `i + 1` to the end read the name
+# `reads` times and each of them in place. The last reader stands for the others,
+# which are checked here. `E` is the vector's element type.
+function _nonalloc_shared_reader(prog, stmts, i, name, reads, E, types, definitions, constants)
+    reader = outer = nothing
+    for st in @view stmts[i+1:end]
+        Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[2], :call) || continue
+        call = st.args[2]
+        dotted = length(call.args) == 4 && _sweep_broadcasted(call.args[4])
+        n = dotted ? _nonalloc_broadcast_reads(call.args[4], name) :
+            _count_of(a -> a === name, call.args)
+        n == 0 && continue
+        reader, outer = dotted ? call.args[4] : call, call
+        (dotted ? _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants) :
+            _nonalloc_product_reader(prog, name, reader, E, types, definitions, constants)) ||
+            return nothing, nothing
+        reads -= n
+    end
+    reads == 0 ? (reader, outer) : (nothing, nothing)
+end
+
 # The type of a named array: its step's buffer, or else its planned type.
 function _nonalloc_array_type(prog, name, owners, types)
     name isa Symbol || return Any
@@ -6121,7 +6158,7 @@ function _nonalloc_spread_operands!(prog, types, constants, body)
         empty!(stored)
         push!(statements, statement)
     end
-    copy!(body.args, statements)
+    copy!((body::Expr).args, statements)
     body
 end
 
@@ -6193,13 +6230,27 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 # The same element can occur twice, e.g. x .* x. A read
                 # outside this one broadcast still needs the stored array.
                 reads = header ? _nonalloc_broadcast_reads(bc, name) :
-                    count(a -> a === name, @view bc.args[3:end])
+                    _count_of(a -> a === name, @view bc.args[3:end])
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
             elseif header && counts[name] == 2 && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum ||
                     _any_of(a -> a === name, outer.args) && (_nonalloc_product_step(prog, outer) ||
                                            _nonalloc_concatenate_step(prog, outer)))
                 reader = outer
+            end
+        end
+        # The row or column of a vector without a slot, such as an input, has no
+        # header to keep. Several statements can still read the vector in place.
+        if header && reader === nothing && counts[name] > 2 && length(rhs.args) == 4 &&
+                _nonalloc_callee(first(rhs.args), prog.ops) === reshape
+            parent = rhs.args[2]::Symbol
+            owner = get(owners, parent, nothing)
+            A = _nonalloc_array_type(prog, parent, owners, types)
+            if !(owner !== nothing && prog.caches[owner] isa Base.RefValue) &&
+                    A isa DataType && A <: Vector{<:Base.IEEEFloat}
+                reader, shared = _nonalloc_shared_reader(prog, body.args, i, name, counts[name] - 1,
+                                                         eltype(A), types, definitions, constants)
+                reader === nothing || (outer = shared)
             end
         end
         # A single arithmetic broadcast can read the checked indices

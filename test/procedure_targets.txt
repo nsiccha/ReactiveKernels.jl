@@ -1,0 +1,12 @@
+transform         Julia        no allocation  KA CPU       JAX          C++          wasm
+gradient in loop  same         same           same         same         same         same
+bound data        same         same           same         refused [1]  refused [2]  refused [2]
+batch             same         same           same         same         same         same
+batch, in place   same         same           same         same         same         same
+cut               same         same           same         same         same         same
+cut, batch        same         same           same         same         same         same
+batch, cut        refused [3]  refused [3]    refused [3]  refused [3]  refused [3]  refused [3]
+
+[1] ProcedureError: the kernel `next` has bound data, which has no JAX translation; make its data inputs of the method
+[2] CppEmissionError: bound numerical data must remain runtime HAVE inputs (in factor, called from result)
+[3] ProcedureError: procedure `increase_batched` cannot be cut at `add`: `repeat items as item, passes independent` is around a call; cut before batching

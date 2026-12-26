@@ -87,7 +87,7 @@ function _places(p::Procedure, types::Tuple, keep::NamedTuple)
     counts = zeros(Int, length(types))
     of(T) = findfirst(==(T), types)::Int
     function take(name, @nospecialize(T), x)
-        if T <: Number && x isa Number || T <: Array && x isa AbstractArray && ndims(x) == ndims(T)
+        if T <: Number && x isa Number || T <: Array{<:Number} && x isa AbstractArray && ndims(x) == ndims(T)
             k = of(eltype(T))
             counts[k] += length(x)
             return _Room(eltype(T), size(x), counts[k] - length(x))

@@ -1,7 +1,7 @@
 """
     ReactiveKernels.Emission
 
-What the source targets (JAX, C++, JavaScript, FlatPPL) share, and what the
+What the source targets (JAX, C++, JavaScript, WebGPU, FlatPPL) share, and what the
 core asks of them. A target uses the functions below instead of another
 target's, and the core calls a target only through the functions declared
 here. What this module exports is declared: it changes only with an entry in the
@@ -125,7 +125,8 @@ function emission end
 # The public targets, by the name `emit` takes: how a message names the target
 # and the package that has it.
 const PACKAGES = (jax = ("JAX", "ReactiveKernelsJAX"), cpp = ("C++", "ReactiveKernelsCpp"),
-                  js = ("JavaScript", "ReactiveKernelsJS"), flatppl = ("FlatPPL", "ReactiveKernelsFlatPPL"))
+                  js = ("JavaScript", "ReactiveKernelsJS"),
+                  wgsl = ("WebGPU", "ReactiveKernelsWGSL"), flatppl = ("FlatPPL", "ReactiveKernelsFlatPPL"))
 
 """
     MissingTargetError(name, request)
@@ -158,7 +159,7 @@ register_target!(name::Symbol, target::Target) = (TARGETS[name] = target; nothin
 """
     has_target(name::Symbol) -> Bool
 
-Whether the back end for `name` (`:jax`, `:cpp`, `:js` or `:flatppl`) is loaded,
+Whether the back end for `name` (`:jax`, `:cpp`, `:js`, `:wgsl` or `:flatppl`) is loaded,
 so that a caller can say what is missing before it starts work.
 """
 has_target(name::Symbol) = haskey(TARGETS, name)

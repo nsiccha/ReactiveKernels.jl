@@ -55,12 +55,38 @@ end
     draws = mu .+ sigma .* random_normals(random_fold(seed, 1), 0, length(x))
     total = sum(draws .* x)
 end
+# Keys through a kernel that draws nothing (snag a-float32-jax-mo-0b93b846), as
+# a step between those that draw: a stream's record, a branch, a loop, a scan's
+# carry, a plate and a vector.
+const Float32Stream = @NamedTuple{key::Int64, counter::Int64}
+@traceable function float32_kept(key, spare, n)
+    kept, i = spare, 0
+    while i < n
+        kept = i > 1 ? key : kept
+        i += 1
+    end
+    return kept
+end
+@kernel float32_handed_on(rng::Float32Stream, spare::Int64, keys::Vector{Int64}, x::Vector{Float64}) = begin
+    key = rng.key
+    rejoined = (; key = spare, counter = rng.counter + 1)
+    chosen = x[1] > 0 ? key : spare
+    kept = float32_kept(key, spare, length(x))
+    walked = scan(1:length(x); init = key) do carried, i
+        (carried, carried)
+    end
+    plated = plate(1:length(x)) do i
+        x[i] > 0.9 ? key : spare
+    end
+    listed = keys
+end
 @kernel float32_untyped(key, counter) = begin
     u = random_uniform(key, counter)
 end
 
 const FLOAT32_DRAW_WANT = (:u, :z, :b, :folded)
 const FLOAT32_KEYS_WANT = (:walked, :streamed, :branched, :plated, :mapped)
+const FLOAT32_HANDED_WANT = (:key, :rejoined, :chosen, :kept, :walked, :plated, :listed)
 float32_module(spec; kwargs...) = jax_source(spec; float_type = Float32, kwargs...)
 
 @testset "a Float32 module draws without 64-bit mode" begin
@@ -78,8 +104,11 @@ float32_module(spec; kwargs...) = jax_source(spec; float_type = Float32, kwargs.
     # A key that is a float is still refused, by its own type.
     @test_throws "got Any[Float64, Int64]" float32_module(float32_untyped; want = :u,
         types = (key = Float64, counter = Int64))
-    # Typed keys are part of a drawing Float32 module only.
+    # Typed keys are part of a Float32 module only.
     @test !occursin("prng_key", string(jax_source(float32_draw; want = FLOAT32_DRAW_WANT)))
+    # One that draws nothing takes them too.
+    text = string(float32_module(float32_handed_on; want = FLOAT32_HANDED_WANT))
+    @test !occursin("threefry", text) && occursin("prng_key", text)
 end
 
 # A 64-bit integer as its high and low words, for the driver.
@@ -109,6 +138,8 @@ function float32_expected()
     words = Int64[0, 1, 15, 16, 17, 2^20, 2^31, 2^32 - 1, 2^32, -1, typemin(Int64), tail_key]
     x = collect(range(0.5, 1.5; length = 200))
     structure = prepare(float32_keys; want = FLOAT32_KEYS_WANT)
+    handed_on = prepare(float32_handed_on; want = FLOAT32_HANDED_WANT)
+    handed(key, spare, x) = collect(Any, handed_on((; key, counter = 3), spare, [key, spare], x))
     fold = random_fold
     entries = [
         "KEYS" => float32_words(keys), "COUNTERS" => float32_words(counts),
@@ -133,7 +164,15 @@ function float32_expected()
         text *= "\nSTRUCTURE_$(name)_$(seed < 0 ? "M" : "P") = " *
             _rk_py_input(Tuple(v isa AbstractVector ? collect(Float64, v) : v for v in values))
     end
-    text * "\n"
+    # The keys of each port: as `[high, low]` rows, and as the integers they are.
+    keys_of(v) = v isa NamedTuple ? v.key : v
+    rows(v) = v isa AbstractVector ? rows.(v) : collect(float32_words(v))
+    spare, input = typemin(Int64) + 5, x[1:7:end]
+    for (name, sign) in (("POSITIVE", 1), ("NEGATIVE", -1))
+        text *= "\nHANDED_WORDS_$name = " * _rk_py(rows.(keys_of.(handed(tail_key, spare, sign * input)))) *
+            "\nHANDED_INTEGERS_$name = " * _rk_py(keys_of.(handed(5, -42, sign * input)))
+    end
+    text * "\nHANDED_X = " * _rk_py(input) * "\nHANDED_SPARE = " * _rk_py(rows(spare)) * "\n"
 end
 
 rk_jax_available() && @testset "a Float32 module draws the native numbers" begin
@@ -144,6 +183,7 @@ rk_jax_available() && @testset "a Float32 module draws the native numbers" begin
                 "broadcast" => float32_module(float32_broadcast; want = :z),
                 "fills" => float32_module(float32_fills; want = (:normals, :uniforms, :gammas)),
                 "keys" => float32_module(float32_keys; want = FLOAT32_KEYS_WANT),
+                "handed_on" => float32_module(float32_handed_on; want = FLOAT32_HANDED_WANT),
                 "reparameterized" => float32_module(float32_reparameterized; want = :total))
             write(joinpath(dir, "draws_$name.py"), string(source))
         end

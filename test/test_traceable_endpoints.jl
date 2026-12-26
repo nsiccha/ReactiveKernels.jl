@@ -1,5 +1,5 @@
 module TraceableEndpointTests
-using ReactiveKernels, DifferentiationInterface, Enzyme, Libdl, Test
+using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Libdl, Test
 import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     lognormal, normal, standard_normal
@@ -229,9 +229,10 @@ end
             src = jax_source(helper; have, want = :value, types)
             @test occursin("def kernel(", src.text)
             if rk_jax_available()
-                for p in points
-                    @test isequal(rk_jax_evaluate(src, :kernel, p).value, native(p...)) ||
-                        isapprox(rk_jax_evaluate(src, :kernel, p).value, native(p...); rtol = 1e-12)
+                results = rk_jax_evaluate_cases([(; src, args = p, grad = false, prepare = false) for p in points])
+                for (p, result) in zip(points, results)
+                    @test haskey(result, :value) && (isequal(result.value, native(p...)) ||
+                        isapprox(result.value, native(p...); rtol = 1e-12))
                 end
             end
             source = ReactiveKernels.js_source(helper; have, want = :value, types)

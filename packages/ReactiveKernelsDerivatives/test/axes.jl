@@ -3,6 +3,7 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
 import ReactiveKernelsJS, MutatingFunctions, Enzyme
+import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 
@@ -540,7 +541,7 @@ end
     reusing(args...)
     @test allocated(reusing, args) == 0
 end
-isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 @testset "nothing leads anywhere: $name" for name in (:nowhere, :nowhere_in_a_column)
     # The density is `-Inf` and has no slope. The entries of `-Inf` hand on 0, as with Enzyme.
     args = ([0.3, 0.7, -0.2], log.([0.6 0.4 0.0; 0.3 0.7 0.0; 0.5 0.5 0.0]))

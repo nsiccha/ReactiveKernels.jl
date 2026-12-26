@@ -3,7 +3,7 @@ module OrderStatisticsTests
 # Order statistics of values a kernel computed, in JAX and C++ as natively:
 # `sort`, `sortperm`, average ranks, `median` and `quantile`.
 
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 using Libdl
 using Statistics
 using Test

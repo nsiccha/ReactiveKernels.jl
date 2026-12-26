@@ -8,7 +8,7 @@ module CppBaseOperationsTests
 # `nothing`, `x in v` and `x ∉ v` of a vector, and `any`, `all`, `sum` and
 # `prod` of a function over a vector of text. Each compiled entry is compared with the native kernel on the
 # same inputs, its errors by status (portable) and message (exceptions).
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 include("jax_python.jl")
 

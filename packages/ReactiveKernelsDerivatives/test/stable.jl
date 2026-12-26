@@ -1,6 +1,7 @@
 # Compositions that the core computes as one function: the slope keeps its digits where the value does.
 
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
+import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 
@@ -667,7 +668,7 @@ end
 end
 
 # A shader computes with 32 bits.
-isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 @testset "in WebGPU: $name" for (name, data) in ((:observed32, (; y = Float32[1, 0, 0], far = Float32[14, 40, -40])), (:log1p_not_dotted32, (;)), (:difference32, (;)), (:there_and_back32, (;)), (:twice_logistic_dotted32, (;)))
     q = Float32[0.5, -0.25, 1]
     g = gradient_kernel(getglobal(Stable, name); active = :q)

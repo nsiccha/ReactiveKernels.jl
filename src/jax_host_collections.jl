@@ -334,7 +334,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:function}, ex)
     if length(ex.args) == 2 && !(Meta.isexpr(ex.args[1], :call) || Meta.isexpr(ex.args[1], :where))
         return _jax_lambda_expr(ctx, ex)
     end
-    ctx.host === nothing && _jax_error("a local function has no device translation", _jax_where(ctx))
+    ctx.host === nothing && _jax_refused_local_function(ctx, ex.args[1])
     _host_local_function!(ctx, ex.args[1], ex.args[2])
 end
 

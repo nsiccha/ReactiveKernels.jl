@@ -3,9 +3,10 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
 import ReactiveKernelsJS, MutatingFunctions, Enzyme
+import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
-isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 
 module ColumnPlates
 import ..@both

@@ -192,6 +192,12 @@ function _cut_step!(x::_Cutter, out, run, s::Repeat, flush)
     count = _saved!(x, run, s, s.count, :count)
     pass = _fresh!(x, :pass, type_of(x.procedure, s.count))
     push!(run, s.first isa Symbol ? Assign([pass], [s.first]) : Literal(pass, s.first))
+    # The cut loop may be entered behind its last pass, so the count is checked ahead.
+    # A negative one is then reported as negative.
+    if s.at_least_once
+        some = _fresh!(x, :some, Bool)
+        append!(run, (Positive(some, count), Check(some, REPEAT_NONE)))
+    end
     _enter!(x, out, run, flush) do
         index, steps = s.index, s.body
         if index !== nothing && any(t -> index in assigned_in(t), steps)
@@ -242,7 +248,7 @@ _without_hints(s::If) = If(s.condition, map(_without_hints, s.yes), map(_without
 # the state a cut procedure returns, and a call in it would keep a lane waiting.
 _cut_mark(s::If) = s.mark === :only_saves_work ? nothing : s.mark
 _without_hints(s::Repeat) =
-    Repeat(s.count, s.index, s.first, map(_without_hints, s.body), nothing, s.until, s.next, s.independent)
+    Repeat(s.count, s.index, s.first, map(_without_hints, s.body), nothing, s.until, s.next, s.independent, s.at_least_once)
 _without_hints(s::While) = While(map(_without_hints, s.test), s.condition, map(_without_hints, s.body))
 
 function _has_storage(block::Block)

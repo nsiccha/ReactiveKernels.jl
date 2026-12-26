@@ -4,6 +4,7 @@
 using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, ReactiveKernelsJS
+import ReactiveKernelsWGSL
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module VectorKernels
@@ -1212,7 +1213,7 @@ end
     end
 end
 
-isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 @testset "vectors: WebGPU, $name" for name in (:smooth32, :by_entry32, :updated32, :scanned32)
     kernel, q, y = getfield(VK, name), Float32[0.3, -0.4, 0.2], Float32[0.5, 1, -2, 0.7]
     wgsl_source(kernel, q, y)

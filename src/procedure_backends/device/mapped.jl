@@ -50,11 +50,20 @@ end
     s == NO_SLICE ? first : s == SLICE_COUNTS ? first + 1 : s == RESULT_SIZES ? first + 2 : plain ? s : first + 3
 end
 
+# The type of the entries of `iter`. Base makes that of a `zip` in a call with as many
+# arguments as the `zip` has parts, which stays a call.
+@inline _entries_type(iter) = eltype(iter)
+@inline _entries_type(e::Iterators.Enumerate) = Tuple{Int,_entries_type(e.itr)}
+@inline @generated _entries_type(z::Iterators.Zip{Is}) where {Is<:Tuple} =
+    Expr(:curly, GlobalRef(Core, :Tuple), (:(_entries_type(getfield(z.is, $k))) for k in 1:fieldcount(Is))...)
 # A comprehension over values of known number, `[f(x) for x in xs]`, in the arena.
 # What one entry takes is given back before the next. Others are Julia's own: those
 # whose number only a run tells, and those of entries that the arena has no room for.
-@inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, eltype(g.iter)), g)
+@inline collected(arena::Arena, g::Base.Generator) = collected(arena, Base.promote_op(g.f, _entries_type(g.iter)), g)
 @inline function collected(arena::Arena, ::Type{T}, g::Base.Generator) where {T}
+    entry = _vectors_of(arena, T)
+    entry !== nothing && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} &&
+        !_keeps_arrays(g.iter) && return _collected_list(arena, entry, g)
     _holds(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape} || return collect(T, g)
     out = allocate(arena, T, _dims_of(Base.IteratorSize(g.iter), g.iter))
     status(arena) == 0 || return out
@@ -67,7 +76,40 @@ end
     end
     out
 end
-@generated _holds(::Arena{B}, ::Type{T}) where {B,T} = any(V -> eltype(V) === T, B.parameters)
+# `stack(f(x) for x in xs)`: vectors, tuples or numbers of one size side by side. What
+# an entry takes is given back in the same way, except for the first, which says the size.
+@inline stacked(::Arena, f::F, g) where {F} = f(g)
+@inline function stacked(arena::Arena, f::typeof(stack), g::Base.Generator)
+    T = Base.promote_op(g.f, _entries_type(g.iter))
+    _stacks(arena, T) && Base.IteratorSize(g.iter) isa Union{Base.HasLength,Base.HasShape{1}} || return f(g)
+    n = length(g.iter)
+    n >= 1 || fail!(arena, EMPTY)
+    status(arena) == 0 || return _no_stack(arena, _column_type(T))
+    one = _column(arena, g.f(first(g.iter)))
+    out = _stack(arena, one, status(arena) == 0 ? n : 0)
+    status(arena) == 0 || return out
+    _stack!(out, one, 1)
+    j = 0
+    for x in g.iter
+        (j += 1) == 1 && continue
+        top = mark(arena)
+        column = _column(arena, g.f(x))
+        size(column) == size(one) ? _stack!(out, column, j) : fail!(arena, WRONG_SHAPE)
+        compact(arena, top, ())
+    end
+    out
+end
+@inline _column(arena, r) = r
+@inline _column(arena, r::NTuple{N,T}) where {N,T<:Number} = _made_of(arena, T, (N,), r)
+_column_type(::Type{T}) where {T} = T
+_column_type(::Type{<:NTuple{N,T}}) where {N,T<:Number} = Vector{T}
+# A tuple of different types makes a matrix of abstract numbers in Julia, which has no place here.
+@generated function _stacks(::Arena{B}, ::Type{T}) where {B,T}
+    isconcretetype(T) || return false
+    entry = T <: Union{Number,DeviceArray{<:Number}} ? eltype(T) :
+        T <: Tuple{Number,Vararg{Number}} && allequal(fieldtypes(T)) ? fieldtype(T, 1) : return false
+    any(V -> eltype(V) === entry, B.parameters)
+end
 @inline _dims_of(::Base.HasShape, iter) = size(iter)
 @inline _dims_of(::Base.IteratorSize, iter) = (length(iter),)
 
@@ -87,10 +129,15 @@ end
     status(arena) == 0 && ntuple(k -> (_put!(out, values[order(k)], k); nothing), Val(N))
     out
 end
-@inline _put!(out::ArenaArray, value, k) = _write!(out, value, k)
+@inline _put!(out::StoredArray, value, k) = _write!(out, value, k)
 @inline _put!(out::Array, value, k) = (out[k] = value; nothing)
 @inline made(arena::Arena, ::typeof(fill), value::Number, dims::Integer...) = _filled(arena, value, dims)
 @inline made(arena::Arena, ::typeof(fill), value::Number, dims::Dims) = _filled(arena, value, dims)
+# Zeros in place of what stands in the storage.
+@inline made(arena::Arena, ::Type{A}, ::UndefInitializer, dims::Integer...) where {T<:Number,A<:Array{T}} =
+    _holds(arena, T) ? _filled(arena, zero(T), dims) : A(undef, dims...)
+@inline made(arena::Arena, ::Type{A}, ::UndefInitializer, dims::Dims) where {T<:Number,A<:Array{T}} =
+    _holds(arena, T) ? _filled(arena, zero(T), dims) : A(undef, dims)
 for (f, entry) in ((:zeros, :zero), (:ones, :one))
     @eval @inline made(arena::Arena, ::typeof($f), dims::Integer...) = _filled(arena, $entry(Float64), dims)
     @eval @inline made(arena::Arena, ::typeof($f), dims::Dims) = _filled(arena, $entry(Float64), dims)
@@ -112,9 +159,20 @@ end
 end
 @inline _join!(out, before::Int) = nothing
 @inline _join!(out, before::Int, x::Number, others...) = (_write!(out, convert(eltype(out), x), before + 1); _join!(out, before + 1, others...))
-@inline function _join!(out, before::Int, x::AbstractVector, others...)
+@inline function _join!(out, before::Int, x::AbstractArray, others...)
     for i in 1:length(x)
         _write!(out, convert(eltype(out), _read(x, i)), before + i)
     end
     _join!(out, before + length(x), others...)
+end
+
+# A function of several by its position, `fs[k](x)`: a branch for each, as the type
+# of `fs[k]` does not say which it is. The code of a kernel calls this in its place.
+@inline called_at(::Arena, fs, k, arguments...) = fs[k](arguments...)
+@generated function called_at(arena::Arena, fs::F, k::Integer, arguments...) where
+        {F<:Union{Tuple{Function,Function,Vararg{Function}},NamedTuple{<:Any,<:Tuple{Function,Function,Vararg{Function}}}}}
+    calls = [:(@inline getfield(fs, $n)(arguments...)) for n in 1:fieldcount(F)]
+    # Out of range the last one gives the value that nobody reads.
+    Expr(:block, Expr(:meta, :inline), :(1 <= k <= $(length(calls)) || fail!(arena, OUT_OF_RANGE)),
+        foldr((n, rest) -> :(k == $n ? $(calls[n]) : $rest), 1:length(calls)-1; init = calls[end]))
 end

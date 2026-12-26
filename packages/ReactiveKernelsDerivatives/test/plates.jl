@@ -3,6 +3,7 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
 import ReactiveKernelsJS, MutatingFunctions
+import ReactiveKernelsWGSL
 # It loads SpecialFunctions, without which the core cannot print `logrising` to JavaScript.
 import ReactiveKernelsDistributionKernels
 using DifferentiationInterface: AutoEnzyme
@@ -502,7 +503,7 @@ end
 end
 
 # A shader computes with 32 bits.
-isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 # Julia takes scratch space for a comparison of 256 entries or more under a dot, which
 # the seven cells above do not show.
 bytes_of_many(kernel, q, data...) = let f = prepare_nonallocating(gradient(kernel), q, data...)

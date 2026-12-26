@@ -150,6 +150,9 @@ _spf_isshared(x::_SPFTerm) = x.t === nothing
 struct _SPFAbort <: Exception end
 
 mutable struct _SPFCtx
+    # What a call read as algebra rests on, by its expression (`_spf_note_moved!`).
+    moved::IdDict{Any,Any}
+    _SPFCtx(args...) = new(IdDict{Any,Any}(), args...)
     index::Symbol
     percell::Set{Symbol}           # names the cell binds
     atoms::Vector{Pair{Any,Bool}}  # shared condition => the value assumed
@@ -162,6 +165,9 @@ mutable struct _SPFCtx
     parts::Vector{Pair{Any,Symbol}}  # a shared part's call => its local
     factors::Vector{Pair{Any,Symbol}}  # a factor an addition folds into the cell => its local
     held::Vector{Any}              # a cell's own condition under which it selects a shared value
+    # Each read of a name through its term: the name, the term, and `guarded` there.
+    seen::Vector{Tuple{Symbol,_SPFTerm,Int}}
+    lines::Int                     # lines kept in front of a value under a condition, to name them
 end
 
 _spf_ref(name::Symbol) = GlobalRef(Base, name)
@@ -228,7 +234,11 @@ _spf_times(s, x::_SPFTerm, orig) = _spf_isshared(x) ? _spf_shared(orig) :
 # The term of expression `e`, its names read through `env`.
 function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
     if e isa Symbol
-        haskey(env, e) && return env[e]
+        if haskey(env, e)
+            term = env[e]
+            push!(ctx.seen, (e, term, ctx.guarded))
+            return term
+        end
         e === ctx.index && return _spf_cell(e)
         e in ctx.percell && throw(_SPFAbort())
         return _spf_shared(e)
@@ -244,13 +254,20 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         # writes in place of its call (`_native_plate_lane_branch_expr`).
         # Read as `let` is: each name stands for its value where the block's
         # value reads it. A name it assigns stays out of `env`, so a read of
-        # it after the block aborts the pass.
+        # it after the block aborts the pass. A block has no scope of its own:
+        # where it assigns a name that stands for a value already, code behind
+        # it reads the new value in the cells that ran the block, and `env`
+        # would still hold the old one. Such a cell keeps its own loop.
         inner = length(statements) == 1 ? env : copy(env)
+        lines = Tuple{Symbol,_SPFTerm,Int}[]
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || throw(_SPFAbort())
-            inner[s.args[1]] = _spf_term(s.args[2], inner, ctx)
+            haskey(env, s.args[1]) && throw(_SPFAbort())
+            term = _spf_term(s.args[2], inner, ctx)
+            inner[s.args[1]] = term
+            push!(lines, (s.args[1], term, length(ctx.seen)))
         end
-        return _spf_term(statements[end], inner, ctx)
+        return _spf_with_lines(_spf_term(statements[end], inner, ctx), lines, ctx)
     elseif head === :let
         return _spf_let(e, env, ctx)
     elseif head === :&& || head === :||
@@ -379,9 +396,9 @@ end
 # What reading a term adds to the context, to be undone when the reading is
 # not taken.
 _spf_state(ctx::_SPFCtx) = (length(ctx.atoms), length(ctx.reads), length(ctx.effects),
-    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held))
+    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held), length(ctx.seen))
 function _spf_restore!(ctx::_SPFCtx, state)
-    atoms, reads, effects, guarded, parts, factors, held = state
+    atoms, reads, effects, guarded, parts, factors, held, seen = state
     resize!(ctx.atoms, atoms)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
@@ -389,6 +406,7 @@ function _spf_restore!(ctx::_SPFCtx, state)
     resize!(ctx.parts, parts)
     resize!(ctx.factors, factors)
     resize!(ctx.held, held)
+    resize!(ctx.seen, seen)
     ctx
 end
 
@@ -503,13 +521,56 @@ function _spf_let(e::Expr, env, ctx)
     list = Meta.isexpr(bindings, :block) ? Any[b for b in bindings.args if !(b isa LineNumberNode)] :
         Any[bindings]
     inner = copy(env)
+    lines = Tuple{Symbol,_SPFTerm,Int}[]
     for b in list
         Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || throw(_SPFAbort())
         term = _spf_term(b.args[2], inner, ctx)
         # A name in a context that is not algebra reads its value as written.
         inner[b.args[1]] = term
+        push!(lines, (b.args[1], term, length(ctx.seen)))
     end
-    _spf_term(e.args[2], inner, ctx)
+    _spf_with_lines(_spf_term(e.args[2], inner, ctx), lines, ctx)
+end
+
+# Whether code read `name` while it stood for `term`: code under `depth`
+# conditions and behind the first `from` reads, or any code.
+_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm, depth::Int, from::Int = 0) =
+    _any_of(s -> s[1] === name && s[2] === term && s[3] == depth, @view ctx.seen[from+1:end])
+_spf_seen(ctx::_SPFCtx, name::Symbol, term::_SPFTerm) =
+    _any_of(s -> s[1] === name && s[2] === term, ctx.seen)
+
+# The value of a block or `let` with the lines `lines`, each a name, its term
+# and the number of reads in front of it. Julia computes every line, and a line may throw: `t = sqrt(y)` in a
+# cell with a negative `y`. A name stands for its term where code reads it. So
+# a line that nothing reads was lost from the factored loop, and a line read
+# only under a condition (`y > 0 ? t : 0.0`) was computed only there: the
+# kernel returned a number where its own loop throws. A line stays where the
+# block's own code reads it, which runs whenever the block does. Every other
+# line is computed as well. Where every cell runs the block, every cell
+# computes the line, as it computes an operand that a decided `ifelse` does
+# not use (`ctx.effects`), and Julia removes it where it cannot throw. Where a
+# cell runs the block only under a condition, the line stays in front of the
+# value, and the block is read as written.
+# Only reads behind a line count for it: in `t = sqrt(y); let t = t; … end`
+# both lines have one name and one term, and the second line's own right side
+# is no read of it. A line that only gives a statement of the cell another name
+# (`t = x`) is kept like any other, since it is what reads the statement; a
+# shared name or number computes nothing.
+function _spf_with_lines(value::_SPFTerm, lines::Vector{Tuple{Symbol,_SPFTerm,Int}}, ctx::_SPFCtx)
+    lost = _SPFTerm[term for (name, term, from) in lines
+                    if (term.orig isa Expr || !_spf_isshared(term)) && !_spf_seen(ctx, name, term, ctx.guarded, from)]
+    isempty(lost) && return value
+    if ctx.guarded == 0
+        foreach(term -> push!(ctx.effects, term.orig), lost)
+        return value
+    end
+    statements = Any[]
+    for term in lost
+        ctx.lines += 1
+        push!(statements, Expr(:(=), Symbol(ctx.prefix, "_line_", ctx.lines), term.orig))
+    end
+    orig = Expr(:block, statements..., value.orig)
+    _spf_isshared(value) && all(_spf_isshared, lost) ? _spf_shared(orig) : _spf_cell(orig)
 end
 
 # A plate cell's read of an argument at its index: one local per distinct read,
@@ -556,7 +617,9 @@ function _spf_product_term(f, terms::Vector{_SPFTerm}, ctx::_SPFCtx)
     k = findfirst(p -> first(p) == call, ctx.parts)
     name = k === nothing ? Symbol(ctx.prefix, "_part_", length(ctx.parts) + 1) : last(ctx.parts[k])
     k === nothing && push!(ctx.parts, call => name)
-    _spf_times(name, x, _spf_call(:*, x.orig, name))
+    term = _spf_times(name, x, _spf_call(:*, x.orig, name))
+    _spf_note_moved!(ctx, term, _SPFTerm[x, _spf_shared(name)])
+    term
 end
 
 function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
@@ -591,6 +654,14 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         push!(ctx.effects, terms[value ? 3 : 2].orig)
         return terms[value ? 2 : 3]
     end
+    term = _spf_algebra(f, callee, args, terms, orig, ctx)
+    _spf_note_moved!(ctx, term, terms)
+    term
+end
+
+# The term of a call of `f` with an operand of the cell: arithmetic where `f`
+# is, and the call as written otherwise.
+function _spf_algebra(f, callee, args, terms::Vector{_SPFTerm}, orig::Expr, ctx::_SPFCtx)
     if f === Base.identity && length(terms) == 1
         x = only(terms)
         return _SPFTerm(x.a, x.c, x.t, orig)
@@ -644,6 +715,109 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
     end
     _spf_cell(orig)
 end
+
+# Whole numbers. Taking a part out of a sum or product is the same number for
+# real arithmetic, and up to rounding for floating-point numbers. For whole
+# numbers it is not: `0xff + 0x03` is `0x02`, and so a cell's `i + s` over
+# `UInt8` data is not `i` with `s` added after the sum. The types of a cell are
+# not known here. So each call that something is moved through is noted with
+# - the call as written, step by step (`0x02 * i * a` is `0x02 * i` first), and what the
+#   pass forms in its place (`1.5i + 1.5j` as `1.5(i + j)`, `(i / s)^2` as
+#   `inv(s)^2 * i^2`): none of them may be a whole number;
+# - its shared operands, which leave the cell: a whole number would be
+#   multiplied by the number of cells, or by another one. A whole literal is
+#   left out, as `_spf_plate` judges it by its value.
+# `_plate_moves_no_whole` asks for the types where the plate is compiled, and the plate's
+# own loop runs if one can be a whole number.
+_spf_moved(x::_SPFTerm, ctx::_SPFCtx) = !_spf_isshared(x) &&
+    (x.a !== nothing || x.c !== nothing || haskey(ctx.moved, x.orig))
+function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
+    # A call that stays as written moves nothing.
+    (_spf_isshared(term) || term.t === term.orig) && return
+    _spf_moved(term, ctx) || _any_of(x -> _spf_moved(x, ctx), terms) || return
+    operations = Any[term.orig]
+    f = _rw_resolve(term.orig.args[1], @__MODULE__)
+    (f === Base.:+ || f === Base.:* || f === _native_mul) &&
+        append!(operations, Any[Expr(:call, term.orig.args[1:k]...) for k in 3:length(terms)])
+    _spf_formed!(operations, term.t, terms)
+    ctx.moved[term.orig] = (; operations,
+        leaving = Any[x.orig for x in terms if _spf_isshared(x) && _spf_whole_literal(x.orig, big) === nothing],
+        through = Any[x.orig for x in terms if _spf_moved(x, ctx)])
+    nothing
+end
+# The calls in a per-cell part that no operand's part holds already.
+function _spf_formed!(out::Vector{Any}, t, terms::Vector{_SPFTerm})
+    Meta.isexpr(t, :call) && !_any_of(x -> x.t == t, terms) || return out
+    push!(out, t)
+    foreach(a -> _spf_formed!(out, a, terms), @view t.args[2:end])
+    out
+end
+
+# The operations and the shared values of the cell's value `value` as two
+# lists of statements that each end in a tuple of them; `nothing` where
+# nothing was moved, and `missing` where something was moved through code that
+# has no note, so that nobody can ask. `kept` holds the cell's statements.
+function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
+    statements = Dict{Symbol,Any}(kept)
+    operations, leaving, open = Any[], Any[], Any[value]
+    result.a === nothing && result.c === nothing && empty!(open)
+    # `_spf_plate` multiplies by a literal factor in the cell.
+    result.c === nothing || result.c == -1 || _spf_reads_value(result.c) ||
+        push!(operations, _spf_scale(result.c, result.t))
+    while !isempty(open)
+        x = pop!(open)
+        ahead = length(open)
+        if x isa Symbol && _symbol_haskey(statements, x)
+            push!(open, statements[x])
+        elseif haskey(ctx.moved, x)
+            noted = ctx.moved[x]
+            append!(operations, noted.operations)
+            append!(leaving, noted.leaving)
+            append!(open, noted.through)
+            continue
+        elseif Meta.isexpr(x, :if, 3)
+            # A cell's own condition that selects one arm (`_spf_cell_selection`).
+            for held in ctx.held
+                held === x.args[1] && push!(open, x.args[3])
+                Meta.isexpr(held, :call, 2) && held.args[2] === x.args[1] && push!(open, x.args[2])
+            end
+        end
+        length(open) == ahead && return missing
+    end
+    isempty(operations) && return nothing
+    before = Pair{Symbol,Any}[[name => call for (call, name) in ctx.parts];
+                              [name => c for (c, name) in ctx.factors];
+                              [name => call for (call, name) in ctx.reads]; kept]
+    map((unique(operations), unique(leaving))) do asked
+        needed = Set{Symbol}()
+        foreach(x -> _spf_names!(needed, x), asked)
+        body = Any[Expr(:tuple, asked...)]
+        for (name, rhs) in reverse(before)
+            name in needed || continue
+            pushfirst!(body, Expr(:(=), name, rhs))
+            _spf_names!(needed, rhs)
+        end
+        body
+    end
+end
+
+# The whole number that literals alone give, `nothing` for anything else.
+function _spf_whole_literal(ex, of = identity)
+    ex isa Integer && return of(ex)
+    Meta.isexpr(ex, :call) || return nothing
+    f, args = _rw_resolve(ex.args[1], @__MODULE__), ex.args[2:end]
+    if f === Base.literal_pow && length(args) == 3
+        f, args = Base.:^, Any[args[2], _spf_val_int(args[3])]
+    end
+    _any_of(g -> g === f, (Base.:+, Base.:-, Base.:*, _native_mul, Base.:^, Base.abs, Base.abs2)) || return nothing
+    values = Any[_spf_whole_literal(a, of) for a in args]
+    _any_of(isnothing, values) || f === Base.:^ && last(values) < 0 ? nothing : f(values...)
+end
+# Whether an operation on literals wraps around in `ex`, as `0x80 * 0x02` does.
+_spf_literal_wraps(ex) = ex isa Expr && (_any_of(_spf_literal_wraps, ex.args) ||
+    _spf_whole_literal(ex) != _spf_whole_literal(ex, big))
+# Whether a literal is too large to be multiplied by a number of cells.
+_spf_large_literal(ex) = (n = _spf_whole_literal(ex, big); n !== nothing && abs(n) > typemax(Int32))
 
 _spf_val_int(::Val{N}) where {N} = N isa Int ? N : nothing
 _spf_val_int(ex) = Meta.isexpr(ex, :call, 2) &&
@@ -759,11 +933,14 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     push!(percell, index)
     ctx = _SPFCtx(index, percell, Pair{Any,Bool}[], Pair{Any,Symbol}[],
                   Symbol(accumulator, _spf_mark()), ops, recipes, Any[], 0, Pair{Any,Symbol}[],
-                  Pair{Any,Symbol}[], Any[])
+                  Pair{Any,Symbol}[], Any[], Tuple{Symbol,_SPFTerm,Int}[], 0)
     env = Dict{Symbol,_SPFTerm}()
     kept = Pair{Symbol,Any}[]
     # Operands a decided `ifelse` does not use: every cell still computes them.
     unused = Set{Symbol}()
+    # The statements whose value the cells share: a local for the value as
+    # written, the statement's name and its term.
+    shared = Tuple{Symbol,Symbol,_SPFTerm}[]
     try
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || return nothing
@@ -778,6 +955,11 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
             empty!(ctx.effects)
             if _spf_isshared(term)
                 env[name] = term
+                if term.orig isa Expr
+                    local_name = Symbol(ctx.prefix, "_shared_", length(shared) + 1)
+                    push!(shared, (local_name, name, term))
+                    push!(kept, local_name => term.orig)
+                end
             else
                 push!(kept, name => term.orig)
                 # Structure worth taking out is read as algebra; otherwise
@@ -800,18 +982,33 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     held = unique(ctx.held)
     needed = union!(_spf_names!(Set{Symbol}(), t), unused)
     foreach(condition -> _spf_names!(needed, condition), held)
+    # Julia runs every statement of a cell, and a statement may throw. One that
+    # nothing reads stays in the cell. So does a shared one that is read only
+    # under a condition: its value is written out where it is read, so it
+    # would be computed only there. A shared one that code of every cell reads
+    # is computed there, or once for all cells as part of `a` or `c`.
+    for (name, _) in kept
+        name !== value && _symbol_haskey(env, name) && !_spf_seen(ctx, name, env[name]) &&
+            push!(needed, name)
+    end
+    for (local_name, name, term) in shared
+        _spf_seen(ctx, name, term, 0) || push!(needed, local_name)
+    end
     keep = Pair{Symbol,Any}[]
     for (name, rhs) in reverse(kept)
         name in needed || continue
         pushfirst!(keep, name => rhs)
         _spf_names!(needed, rhs)
     end
+    question = _spf_question(ctx, value, result, kept)
+    question === missing && return nothing
     # Each read as the cell spells it (`_rw_read_parts`), computed first.
     reads = Any[Expr(:(=), name, Expr(:block, Expr(:inbounds, true),
                      Expr(:local, Expr(:(=), Symbol(name, :_value), call)),
                      Expr(:inbounds, :pop), Symbol(name, :_value)))
                 for (call, name) in ctx.reads if name in needed]
     (; accumulator, a, c, t, atoms = unique(ctx.atoms), held, prefix = ctx.prefix,
+       question,
        parts = Any[Expr(:(=), name, call) for (call, name) in ctx.parts],
        # The folded factors the per-cell part still reads.
        factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed],
@@ -920,15 +1117,36 @@ function _spf_decided(fast::Symbol, atoms, axes, index::Symbol, cellbody::Expr, 
     cell = Expr(:block, Expr(:(=), index, Expr(:call, GlobalRef(@__MODULE__, :_plate_first_cell), axes)),
                 statements[1:end-1]...)
     both = Expr(:block, condition, cell)
+    decided = _spf_program_call(:_plate_decided_once, Any[condition], Any[cell.args..., nothing], visible)
+    decided === nothing && return nothing
+    Any[Expr(:if, fast, Expr(:block, Expr(:(=), fast, decided))),
+        Expr(:if, fast, Expr(:block, Expr(:(=), fast, condition)))]
+end
+
+# The call `name(first, second, values...)` of two programs, each a list of
+# statements, over the names around the plate that they read. `nothing` where
+# these are too many values.
+function _spf_program_call(name::Symbol, first::Vector{Any}, second::Vector{Any}, visible::Set{Symbol})
+    both = Expr(:block, Expr(:block, first...), Expr(:block, second...))
     own = _program_bound!(Set{Symbol}(), both)
     captures = Symbol[name for name in _program_symbols!(Symbol[], Set{Symbol}(), both)
                       if _symbol_in(name, visible) && !_symbol_in(name, own)]
     length(captures) <= _PLATE_CALL_MAX_ARGUMENTS || return nothing
-    program(body...) = _PlateProgram(Expr(:function, Expr(:tuple, captures...), Expr(:block, body...)))
-    decided = Expr(:call, GlobalRef(@__MODULE__, :_plate_decided_once),
-                   program(condition), program(cell.args..., nothing), captures...)
-    Any[Expr(:if, fast, Expr(:block, Expr(:(=), fast, decided))),
-        Expr(:if, fast, Expr(:block, Expr(:(=), fast, condition)))]
+    program(body) = _PlateProgram(Expr(:function, Expr(:tuple, captures...), Expr(:block, body...)))
+    Expr(:call, GlobalRef(@__MODULE__, name), program(first), program(second), captures...)
+end
+
+# Statements that set `fast` to `condition` where no whole number is moved
+# (`_spf_question`), or `nothing` where the programs would take too many values.
+# The question comes first: Julia knows its answer from the types, and then
+# compiles no factored loop where the plate's own loop runs in any case.
+function _spf_moves_no_whole(fast::Symbol, condition, question, axes, index::Symbol, visible::Set{Symbol})
+    question === nothing && return Any[Expr(:(=), fast, condition)]
+    cell = Expr(:(=), index, Expr(:call, GlobalRef(@__MODULE__, :_plate_first_cell), axes))
+    operations, leaving = map(body -> Any[cell, body...], question)
+    asked = _spf_program_call(:_plate_moves_no_whole, operations, leaving, visible)
+    asked === nothing ? nothing :
+        Any[Expr(:(=), fast, asked), Expr(:if, fast, Expr(:block, Expr(:(=), fast, condition)))]
 end
 
 # The questions under which the condition `e` of comparisons and arithmetic is
@@ -973,7 +1191,8 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     axes, index, cellbody = plate
     factored = _spf_factor(cellbody, index, ops, recipes)
     factored === nothing && return nothing
-    (; accumulator, a, c, t, atoms, held, prefix, parts, factors) = factored
+    (; accumulator, a, c, t, atoms, held, prefix, parts, factors, question) = factored
+    (_spf_literal_wraps(a) || _spf_literal_wraps(c) || _spf_large_literal(a)) && return nothing
     fast, partial, count, term, total, factor, precise, selected = (Symbol(prefix, s) for s in
         ("", "_partial", "_count", "_term", "_total", "_factor", "_precise", "_held"))
     runtime = _spf_reads_value(c)
@@ -1001,9 +1220,10 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
         (:($precise = $(_spf_ref(:min))($precise, $check)) for check in checks)...,
         Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term))])
     decided = _spf_decided(fast, atoms, axes, index, cellbody, ops, visible)
-    decided === nothing && return nothing
     condition = Expr(:&&, Expr(:call, _spf_ref(:>), count, 0),
                      Expr(:call, GlobalRef(Core, :isa), accumulator, _spf_ref(:Number)))
+    asked = _spf_moves_no_whole(fast, condition, question, axes, index, visible)
+    (decided === nothing || asked === nothing) && return nothing
     # A factor that reads a value is computed once, and the factored loop runs
     # only while it is a normal number: a zero, subnormal or infinite factor
     # would lose what each cell's own division keeps. Such a factor multiplies
@@ -1073,7 +1293,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     Expr(:block,
          (runtime && square ? (Expr(:local, term),) : ())...,
          :($count = $(_spf_ref(:length))($(_spf_ref(:CartesianIndices))($axes))),
-         :($fast = $condition),
+         asked...,
          decided...,
          shared...,
          folded...,

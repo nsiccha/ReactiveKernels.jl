@@ -1,6 +1,7 @@
 # Evaluate a `jax_source` module in Python from a test. `RK_JAX_PYTHON` names
-# a Python interpreter with `jax` installed; without it the parity checks are
-# reported as skipped (`@test_skip`), and the emission checks still run.
+# a Python interpreter with `jax` installed; without it the parity checks do not
+# run, which each file that includes this one reports as skipped (`@test_skip`),
+# and the emission checks still run.
 #
 #     python -m venv jaxenv && jaxenv/bin/pip install "jax[cpu]"
 #     RK_JAX_PYTHON=$PWD/jaxenv/bin/python julia --project=. test/test_jax_source.jl
@@ -12,6 +13,12 @@ const RK_JAX_PYTHON = let python = get(ENV, "RK_JAX_PYTHON", "")
     isempty(python) ? python : something(Sys.which(python), python)
 end
 rk_jax_available() = !isempty(RK_JAX_PYTHON) && isfile(RK_JAX_PYTHON)
+rk_jax_available() || @test_skip "the JAX checks of this file need RK_JAX_PYTHON"
+
+# Whether Python ends without an error, for `@test`. The log shows what it prints.
+# (`success` of a command alone discards the error message.)
+rk_jax_passes(arguments::Cmd) =
+    success(pipeline(`$RK_JAX_PYTHON $arguments`; stdout = stdout, stderr = stderr))
 
 # Grouped data exports add two layout entry points after the requested functions.
 function rk_jax_prepared_names(entries...)
@@ -62,7 +69,7 @@ _rk_py_input(x::AbstractVector{<:AbstractArray{<:Number}}) =
 _rk_py_input(x::NamedTuple) =
     "{" * join((repr(String(k)) * ": " * _rk_py_input(v) for (k, v) in pairs(x)), ", ") * "}"
 _rk_py_input(x::Tuple) = "(" * join(map(_rk_py_input, x), ", ") * (length(x) == 1 ? ",)" : ")")
-_rk_py_input(rows::AbstractVector{<:Tuple}) = "[" * join(map(_rk_py_input, rows), ", ") * "]"
+_rk_py_input(rows::AbstractVector{<:Union{Tuple,NamedTuple}}) = "[" * join(map(_rk_py_input, rows), ", ") * "]"
 _rk_py_input(x) = _rk_py(x)
 
 # The args file of a call through `prepare_data`: `ARGS`, and `NAMES`, the

@@ -1,15 +1,23 @@
 using Documenter, DocumenterVitepress, ReactiveKernels
-using ReactiveKernelsDistributionKernels, ReactiveKernelsJS, AlgebraOfVega
+using ReactiveKernelsDistributionKernels, ReactiveKernelsCpp, ReactiveKernelsFlatPPL, ReactiveKernelsJS, ReactiveKernelsWGSL
+using AlgebraOfVega: write_vitepress_head
+using DocsFits: vitepress_theme_install
 
-include("pages.jl")
-include("lint.jl")
-lint_docs(SITE_PAGES)
+include("lint.jl")  # also defines `SITE_PAGES`
 include("Tutorials.jl")
+include("WebAssembly.jl")
+
+# Figures: DocsFits' script draws them, and AlgebraOfVega supplies what it loads.
+# Both write into `src`, where Git ignores it. The site serves every script itself.
+let site = joinpath(@__DIR__, "src", ".vitepress")
+    vitepress_theme_install(joinpath(site, "theme"))
+    write_vitepress_head(joinpath(site, "vega-head.mts"), joinpath(@__DIR__, "src", "public"); source=:vendor)
+end
 
 makedocs(
     sitename = "ReactiveKernels.jl",
     repo = Documenter.Remotes.GitHub("nsiccha", "ReactiveKernels.jl"),
-    modules = [ReactiveKernels, ReactiveKernelsDistributionKernels, ReactiveKernelsJS],
+    modules = [ReactiveKernels, ReactiveKernelsDistributionKernels, ReactiveKernelsCpp, ReactiveKernelsFlatPPL, ReactiveKernelsJS, ReactiveKernelsWGSL],
     plugins = [Tutorials.BuildAssets()],
     format = DocumenterVitepress.MarkdownVitepress(
         repo = "github.com/nsiccha/ReactiveKernels.jl",

@@ -1231,7 +1231,7 @@ function EnzymeRules.augmented_primal(
         return AugmentedReturn(needs_primal(config) ? primal : nothing, nothing, nothing)
     end
     _pr_mark_declined!(_pr_slot(annotations))
-    tape = _pr_tape(Val(overwritten(config)), values)
+    tape = _pr_tape(Val(overwritten(config)), args)
     AugmentedReturn(needs_primal(config) ? primal : nothing, nothing, tape)
 end
 
@@ -1460,29 +1460,38 @@ end
 # reverse pass (`F` counts the function object at position 1) and nothing
 # else: the reverse pass reads every other operand from its annotation, so a
 # call whose operands stay intact keeps an empty tape and allocates none.
-@generated function _pr_tape(::Val{F}, values::Tuple) where {F}
-    Expr(:tuple, (F[i+1] && T <: AbstractArray ? :(_pr_snapshot(getfield(values, $i))) : :nothing
-                  for (i, T) in enumerate(values.parameters))...)
+@generated function _pr_tape(::Val{F}, args::Tuple) where {F}
+    Expr(:tuple, (F[i+1] && T.parameters[1] <: AbstractArray ? :(_pr_snapshot(getfield(args, $i))) : :nothing
+                  for (i, T) in enumerate(args.parameters))...)
 end
-_pr_snapshot(x) = copy(x)
+# The ordinary reverse pairs the copy of a differentiated operand with the
+# operand's shadow (`_pr_rewrap`), which needs both of one type: `copy` would
+# make a `Vector` of a view. A constant operand needs its entries only.
+_pr_snapshot(a::Annotation) = a.val isa Array{<:Number} ? copy(a.val) : deepcopy(a.val)
+_pr_snapshot(a::Const) = _pr_entries(a.val)
+_pr_entries(x) = copy(x)
 # A producer can refill ragged values or index rows after the primal. Preserve
 # the entries and their sharing when the backend marks the operand overwritten.
-_pr_snapshot(x::Vector{<:Vector}) = deepcopy(x)
+_pr_entries(x::Vector{<:Vector}) = deepcopy(x)
 # The operand values for the reverse pass: the tape's copy where it holds one.
 @generated function _pr_operands(tape::Tuple, args::Tuple)
     Expr(:tuple, (tape.parameters[i] === Nothing ? :(getfield(args, $i).val) :
                   :(getfield(tape, $i)) for i in 1:length(args.parameters))...)
 end
 
-# The shadow of each batched operand, for lane `w` (`nothing` for a constant one).
-@generated function _pr_shadows(::Val{B}, args::Tuple, ::Val{W}, w) where {B,W}
-    Expr(:tuple, (:(_pr_shadow(getfield(args, $b), Val($W), w)) for b in B)...)
+# The shadow of each batched operand, for lane `w` (`nothing` for a constant
+# one). `operands` holds the values the call read: they reach a view's shadow
+# where the caller refilled the indices (`_pr_shadow_through`).
+@generated function _pr_shadows(::Val{B}, args::Tuple, operands::Tuple, ::Val{W}, w) where {B,W}
+    Expr(:tuple, (:(_pr_shadow(getfield(args, $b), getfield(operands, $b), Val($W), w)) for b in B)...)
 end
 
-@inline _pr_shadow(arg::Union{Duplicated,DuplicatedNoNeed}, ::Val{1}, w) = arg.dval
-@inline _pr_shadow(arg::Union{BatchDuplicated,BatchDuplicatedNoNeed}, ::Val, w) = arg.dval[w]
-@inline _pr_shadow(arg::Active{<:Tuple}, ::Val{1}, w) = zeros(eltype(arg.val), length(arg.val))
-@inline _pr_shadow(arg, ::Val, w) = nothing
+@inline _pr_shadow(arg::Union{Duplicated,DuplicatedNoNeed}, v, ::Val{1}, w) =
+    _pr_shadow_through(arg.dval, v)
+@inline _pr_shadow(arg::Union{BatchDuplicated,BatchDuplicatedNoNeed}, v, ::Val, w) =
+    _pr_shadow_through(arg.dval[w], v)
+@inline _pr_shadow(arg::Active{<:Tuple}, v, ::Val, w) = zeros(eltype(arg.val), length(arg.val))
+@inline _pr_shadow(arg, v, ::Val, w) = nothing
 
 # A batched Active tuple of floats accumulates its cotangent in a vector and
 # returns it as a tuple. Define this predicate before the generators that call
@@ -1513,6 +1522,14 @@ _pr_tuple_operand(::Type) = false
         end
     end
     Expr(:tuple, exprs...)
+end
+
+# A batched reverse returns, for each Active operand, the tuple of its lanes'
+# cotangents. Each entry of `lanes` is one lane's `_pr_reverse_return`.
+@generated function _pr_lane_returns(args::Tuple, lanes::Tuple)
+    W = length(lanes.parameters)
+    Expr(:tuple, (T <: Active ? Expr(:tuple, (:(getfield(getfield(lanes, $w), $i)) for w in 1:W)...) :
+                  :nothing for (i, T) in enumerate(args.parameters))...)
 end
 
 # Whether the generated reverse returns or accumulates the cotangent of every
@@ -1547,10 +1564,18 @@ end
 @inline (s::_PRSeeded)(args::Vararg{Any,N}) where {N} = s.seed * s.program(args...)
 
 @inline _pr_rewrap(a::Active, v) = Active(v)
-@inline _pr_rewrap(a::Union{Duplicated,DuplicatedNoNeed}, v) = Duplicated(v, a.dval)
+@inline _pr_rewrap(a::Union{Duplicated,DuplicatedNoNeed}, v) =
+    Duplicated(v, _pr_shadow_through(a.dval, v))
 @inline _pr_rewrap(a::Const, v) = Const(v)
 # Its shadow is a reference the ordinary reverse accumulates into in place.
 @inline _pr_rewrap(a::MixedDuplicated, v) = MixedDuplicated(v, a.dval)
+
+# A view's shadow can share the view's index array. Where the caller overwrites
+# that array after the primal, the shadow's storage is still reached through the
+# indices the call read, those of its copy `v`.
+@inline _pr_shadow_through(shadow, v) = shadow
+@inline _pr_shadow_through(shadow::T, v::T) where {T<:SubArray} =
+    Base.SubArray(_pr_shadow_through(parent(shadow), parent(v)), parentindices(v))::T
 
 # The reverse's return type for these annotations: the value type of each
 # Active operand, `nothing` for every other.
@@ -1590,48 +1615,43 @@ function _pr_rule_reverse(config::RevConfig, r::R, dret, tape,
     S = _pr_scalar_positions(r)
     B = _pr_batched_positions(r)
     W = width(config)
-    tape === nothing && return _pr_reverse_return(Val(()), args, ())
+    if tape === nothing
+        none = _pr_reverse_return(Val(()), args, ())
+        return W == 1 ? none : _pr_lane_returns(args, ntuple(_ -> none, Val(W)))
+    end
     operands = _pr_operands(tape, args)
-    covered = _pr_covers(Val(S), Val(B), args)
-    if W == 1 && !covered
-        ȳ = dret isa Active ? dret.val : dret
-        return _pr_ordinary_reverse(r.program, ȳ, operands, args)
+    if !_pr_covers(Val(S), Val(B), args)
+        W == 1 && return _pr_ordinary_reverse(r.program, _pr_seed(dret, Val(1), 1), operands, args)
+        throw(ArgumentError(
+            "plate reverse: a batched (width $W) reverse of a plate program with an active " *
+            "operand the generated reverse does not differentiate; prepare without `with_plate_reverse`"))
     end
-    covered || throw(ArgumentError(
-        "plate reverse: a batched (width $W) reverse of a plate program with an active " *
-        "operand the generated reverse does not differentiate; prepare without `with_plate_reverse`"))
-    if W == 1
-        ȳ = dret isa Active ? dret.val : dret
-        shadows = _pr_shadows(Val(B), args, Val(1), 1)
-        cot = Base.tail(_pr_sited_reverse(typeof(r.reverse)) ?
-            r.reverse(operands..., ȳ, Val(false), shadows..., nothing) :
-            r.reverse(operands..., ȳ, Val(false), shadows...))
-        return _pr_reverse_return(Val(S), args, cot, Val(B), shadows)
-    end
-    # The lanes' own names: a closure assigning the `ȳ` and `shadows` of the
-    # width-1 branches above would share them, boxed, and the width-1 call
-    # would dispatch dynamically and allocate every argument.
-    lanes = ntuple(Val(W)) do w
-        lane_ȳ = dret.val[w]
-        lane_shadows = _pr_shadows(Val(B), args, Val(W), w)
-        Base.tail(_pr_sited_reverse(typeof(r.reverse)) ?
-            r.reverse(operands..., lane_ȳ, Val(false), lane_shadows..., nothing) :
-            r.reverse(operands..., lane_ȳ, Val(false), lane_shadows...))
-    end
-    # Active scalars of a batched call take one cotangent per lane.
-    ntuple(Val(N)) do i
-        a = args[i]
-        a isa Active || return nothing
-        k = findfirst(==(i), S)
-        ntuple(w -> k === nothing ? zero(a.val[w]) : lanes[w][k], Val(W))
-    end
+    W == 1 && return _pr_lane_reverse(r, _pr_seed(dret, Val(1), 1), operands, args, Val(1), 1)
+    _pr_lane_returns(args, ntuple(Val(W)) do w
+        _pr_lane_reverse(r, _pr_seed(dret, Val(W), w), operands, args, Val(W), w)
+    end)
+end
+
+# The seed of lane `w`.
+@inline _pr_seed(dret, ::Val{1}, w) = dret isa Active ? dret.val : dret
+@inline _pr_seed(dret, ::Val, w) = _lane_covector(dret, dret, w)
+
+# The generated reverse for one lane: it adds into the lane's own shadows and
+# returns the lane's cotangent of each Active operand.
+@inline function _pr_lane_reverse(r::R, ȳ, operands::Tuple, args::Tuple, lanes::Val, w) where {R}
+    B = Val(_pr_batched_positions(r))
+    shadows = _pr_shadows(B, args, operands, lanes, w)
+    cot = Base.tail(_pr_sited_reverse(typeof(r.reverse)) ?
+        r.reverse(operands..., ȳ, Val(false), shadows..., nothing) :
+        r.reverse(operands..., ȳ, Val(false), shadows...))
+    _pr_reverse_return(Val(_pr_scalar_positions(r)), args, cot, B, shadows)
 end
 
 # A vector tape holds unit-seed cotangents from the augmented primal. Only
 # the seed scaling and accumulation into the real shadows remain.
 function _pr_vector_tape_reverse(layout::Val, ::Val{S}, ::Val{B}, dret, tape::Vector{Float64},
                                  args::Tuple) where {S,B}
-    ȳ = dret isa Active ? dret.val : dret
+    ȳ = _pr_seed(dret, Val(1), 1)
     shadows = _pr_scaled_shadows(layout, Val(B), args, _pr_tape_buffers(layout, Val(B), args, tape), ȳ)
     _pr_reverse_return(Val(S), args, _pr_tape_cotangents(Val(length(S)), tape, ȳ), Val(B), shadows)
 end

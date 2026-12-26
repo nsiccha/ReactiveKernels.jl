@@ -44,7 +44,7 @@ end
             script = joinpath(@__DIR__, "jax_table_expm.py")
             away = native(0.6, keys, orders, A, B)
             tie = native(0.0, keys, orders, A, B)
-            @test success(`$RK_JAX_PYTHON $script $dir $away $tie`)
+            @test rk_jax_passes(`$script $dir $away $tie`)
         end
     else
         @test_skip false

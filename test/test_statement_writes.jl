@@ -8,6 +8,7 @@ const V = Vector{Float64}
 
 raise!(a, by) = (a[1] += by; sum(a))
 raise_by!(by, a) = (a[1] += by; sum(a))    # writes into its second argument
+scale_by(a) = b -> a .* b
 
 refusal(definition) = try
     Core.eval(@__MODULE__, definition)
@@ -66,6 +67,19 @@ end
     end)),
     ("an input's entry", :rows, "an input of the kernel", :(@kernel k(rows::Vector{V}) = begin
         z = begin rows[1][1] = 0.0; sum(rows[1]) end
+    end)),
+    ("a selected input", :x, "an input of the kernel", :(@kernel chosen(flag::Bool, x::V, w::V) = begin
+        y = sort!(ifelse(flag, x, w))
+    end)),
+    ("while computing the function to call", :x, "an input of the kernel", :(@kernel scaled(x::V, v::Float64) = begin
+        y = scale_by(sum(sort!(x)))(v) + sum(x)
+    end)),
+    ("through a name set while computing the function", :x, "an input of the kernel", :(@kernel alias_sum(x::V) = begin
+        y = (a = x; sum)(sort!(a))
+    end)),
+    ("an input at an integer index", :x, "an input of the kernel", :(@kernel appended(x::Vector{V}, k::Int, z::V) = begin
+        before = sum(x[k])
+        y = append!(x[k], z)
     end)),
     ("an input in a later pass of a loop", :x, "an input of the kernel", :(@kernel k(x::V) = begin
         z = begin
@@ -156,6 +170,55 @@ end
     @test occursin("Make the array and write into it in one statement", message)
 end
 
+# CONTRIBUTING.md, “Pure kernels and generated writes” applies to the whole call.
+@testset "writes while computing the function to call" begin
+    written(ex) = RK._written_values(ex, @__MODULE__, Set((:x, :w)))
+    for ex in (
+        :(scale_by(first(fill!(x, 2.0)))(v)), :(scale_by(sum(sort!(x))).(w)),
+        :(table[first(sort!(x))](v)), :(only(sort!(x)).f(v)), :((sort!(x); sin)(v)),
+        :((flag ? scale_by(sum(sort!(x))) : sin)(v)), :((sort!(x); eps)()),
+        :((() -> sum(sort!(x)))()), :((a -> sort!(a))(x)),
+    )
+        @test written(ex) == [:x]
+    end
+    # Julia computes the function before its arguments, including a do block.
+    @test written(:((sort!(x); sum)(sort!(w)))) == [:x, :w]
+    @test written(:((a = x; map)(w) do t; t + sum(sort!(a)) end)) == [:x]
+    @test isempty(written(:((a = copy(x); sum)(sort!(a)))))
+    # Calling a literal function runs its body after its arguments.
+    @test written(:((t -> t + sum(sort!(w)))(first(sort!(x))))) == [:x, :w]
+    @test isempty(written(:(scale_by(sum(x)).(w))))
+
+    @kernel own_scale(x::V, v::Float64) = begin
+        y = scale_by(first(sort!(copy(x))))(v) + first(x)
+        return y
+    end
+    x = [8.0, 1.0, 2.0]
+    @test prepare(own_scale)(x, 5.0) == 13.0
+    @test x == [8.0, 1.0, 2.0]
+end
+
+# Inside a helper the same write must get a private copy (docs/src/inputs.md).
+@traceable sort_and_sum(x) = (a = x; sum)(sort!(a))
+@traceable sort_and_broadcast(x) = (a = x; identity).(sort!(a))
+@testset "a helper names its input while computing the function" begin
+    @kernel sorted_sum(x::V) = begin
+        y = sort_and_sum(x)
+        return y
+    end
+    @kernel sorted_entries(x::V) = begin
+        y = sort_and_broadcast(x)
+        return y
+    end
+    for (kernel, expected) in ((sorted_sum, 11.0), (sorted_entries, [1.0, 2.0, 8.0]))
+        x = [8.0, 1.0, 2.0]
+        @test prepare(kernel)(x) == expected
+        @test x == [8.0, 1.0, 2.0]
+        @test prepare(kernel; bound = (; x))() == expected
+        @test x == [8.0, 1.0, 2.0]
+    end
+end
+
 # `write` is one statement's body, below `buf = 2 .* w` and `m = [w w]`.
 @testset "refused: $write" for write in (
     :(buf[1] = 0.0), :(buf[1] += 1.0), :(buf .= 0.0), :(buf .+= w), :(@. buf = 2.0 * w), :(@inbounds buf[1] = 0.0),
@@ -166,6 +229,15 @@ end
     :(@views begin v = buf[1:2]; v .= 0.0 end), :(begin c = reshape(buf, 1, :); c[1, 1] = 0.0 end),
     :(for i in eachindex(buf); buf[i] = 0.0 end), :(for c in eachcol(m); c[1] = 0.0 end),
     :(let b = buf; b[1] = 0.0 end), :(begin b = w[1] > 0 ? buf : copy(buf); b[1] = 0.0 end),
+    # A call can return the shared array itself, even under a second name.
+    :(begin b = Base.ifelse(w[1] > 0, copy(w), buf); b[1] = 0.0 end),
+    :(sort!(oftype(w, buf))), :(sort!(convert(Vector{Float64}, buf))),
+    :(sort!(something(nothing, buf))), :(sort!(coalesce(missing, missing, buf))),
+    :(sort!((buf, w)[1])), :(sort!(getindex((w, buf), 2))), :(sort!(last((w, buf)))),
+    :(sort!(last((; a = w, b = buf)))), :((w, buf)[2][1] = 0.0),
+    :(begin t = (buf, copy(w)); sort!(t[1]) end),
+    # An unselected entry is evaluated too.
+    :(sort!((copy(w), sort!(buf))[1])),
     :(begin b = buf; w[1] > 0 && (b[1] = 0.0) end), :(foreach(i -> buf[i] = 0.0, 1:2)),
     :(begin set(i) = (buf[i] = 0.0); set(1) end), :(sum(sort!(buf))), :(begin L = m'; L[1, 1] = 0.0 end),
     :(begin r = reinterpret(Int64, buf); r[1] = 0 end), :(m[:, 1] .= 0.0),
@@ -201,7 +273,84 @@ end
     end)))
 end
 
+# The entries of `rows = [copy(w), 2 .* w]` are arrays, which `double!` writes into.
+double!(a) = (a .*= 2.0; sum(a))
+# A function as generated code names it.
+named(name) = GlobalRef(name === :double! ? StatementWriteTests : Base, name)
+@testset "refused, an entry: $write" for write in (
+    :(double!(first(rows))), :(double!(Base.last(rows))),
+    :(double!($(named(:getindex))(rows, 1))),
+    # A function's parameter counts where it takes the entries of a range.
+    :(plate(eachindex(rows)) do i; double!(rows[i]) end), :(plate(i -> double!(rows[i]), eachindex(rows))),
+    :(plate(1:length(rows)) do i::Int; double!(rows[i]) end), :(plate(w, axes(rows, 1)) do v, i; v + double!(rows[i]) end),
+    :(plate(eachindex(rows)) do i; t = double!(rows[i]); t + 1.0 end),
+    :(plate(eachindex(rows)) do i; i > 1 ? double!(rows[i]) : 0.0 end),
+    :(scan(eachindex(rows); init = 0.0) do c, i; t = c + double!(rows[i]); (t, t) end),
+    :(map(eachindex(rows)) do i; double!(rows[i]) end), :(sum(i -> double!(rows[i]), eachindex(rows))),
+    :(map((v, i) -> v + double!(rows[i]), w, 1:2)), :(map(((i, v),) -> v + double!(rows[i]), enumerate(w))),
+    # A function named by a GlobalRef or a module, or given itself, is the one a Symbol names.
+    :(map($(named(:double!)), rows)), :(map($double!, rows)), :(map(StatementWriteTests.double!, rows)),
+    :(foreach($(named(:double!)), rows)), :($(named(:map))(double!, rows)),
+    :(double!(rows[$(named(:lastindex))(rows)])), :(double!(rows[Base.lastindex(rows)])),
+    :(begin i = 1; double!(rows[$(named(:+))(i, 1)]) end), :(for i in $(named(:(:)))(1, 2); double!(rows[i]) end),
+)
+    @test occursin(r"writes into `rows`, which (another statement makes|comes from outside a)", refusal(:(@kernel k(w::V) = begin
+        rows = [copy(w), 2 .* w]
+        s = $write
+        y = sum(sum(rows))
+    end)))
+end
+@testset "an input's array: $write" for (write, name) in (
+    :(sort!(x[k + 1])) => :x, :(sort!(Base.getindex(x, k))) => :x,
+    :(begin i = k; b = x[i]; b[1] += 1.0 end) => :x, :(sort!(only(x))) => :x,
+    :(sort!((copy(z), z)[k])) => :z,
+)
+    message = refusal(:(@kernel indexed(x::Vector{V}, k::Int32, z::V) = begin
+        y = $write
+    end))
+    @test occursin("writes into `$name`, an input of the kernel", message)
+end
+@testset "a vector index and a copy of one entry leave the inputs alone" begin
+    @kernel selected(x::V, at::Vector{Int}, rows::Vector{V}, k::Int) = begin
+        a = sort!(x[at])
+        b = sort!(getindex(x, at))
+        c = sort!(copy(rows[k]))
+    end
+    x, rows = [2.0, 1.0], [[4.0, 3.0]]
+    @test prepare(selected; want = (:a, :b, :c))(x, [1, 2], rows, 1) ==
+          ([1.0, 2.0], [1.0, 2.0], [3.0, 4.0])
+    @test x == [2.0, 1.0]
+    @test rows == [[4.0, 3.0]]
+end
+@testset "refused, an entry of what another statement of a cell makes" begin
+    @test occursin("writes into `own`, which another statement makes", refusal(:(@kernel k(rows::Vector{V}) = begin
+        ys = plate(eachindex(rows)) do i
+            own = map(copy, rows)
+            s = double!(own[i])
+            s + sum(own[i])
+        end
+    end)))
+end
+
 @testset "accepted: $write" for (write, value) in (
+    # The condition, type example and unselected tuple entries are not the result.
+    :(double!(ifelse(mask[2], copy(w), copy(buf)))) => 6.0,
+    :(double!(oftype(buf, copy(w)))) => 6.0,
+    :(double!((copy(w), buf)[1])) => 6.0,
+    :((copy(w), buf)[1][1] = 3.0; sum(w)) => 3.0,
+    :(double!(last((buf, copy(w))))) => 6.0,
+    :(double!(first(buf, 1)) + double!(last(buf, 1))) => 12.0,
+    # Copies of entries, by index and through a GlobalRef, and entries of the statement's own array.
+    :(sum(map(i -> double!(copy(rows[i])), eachindex(rows)))) => 18.0,
+    :(sum(map($(named(:double!)), map(copy, rows)))) => 18.0,
+    :(sum(map($(named(:sum)), rows))) => 9.0,
+    :(own = map(copy, rows); sum(map(i -> double!(own[i]), eachindex(own)))) => 18.0,
+    # The index is an array, so the entries are a new one.
+    :(sum(map(at -> double!(buf[at]), ([1, 2], [2])))) => 20.0,
+    # A parameter hides a name that counts.
+    :(total = 0.0; for i in 1:2; total += sum(map(i -> double!(buf[i]), ([1], [2]))); end; total) => 24.0,
+    # A branch that leaves through a GlobalRef.
+    :(b = buf; if length(b) > 1; b = copy(b) else $(named(:error))("too short") end; b[1] = 0.0; sum(b)) => 4.0,
     # A new array under any name, the other statement's included.
     :(b = copy(buf); b[1] = 0.0; sum(b)) => 4.0,
     :(buf = copy(buf); buf[1] = 0.0; sum(buf)) => 4.0,
@@ -257,8 +406,9 @@ end
         buf = 2 .* w
         m = [w w]
         mask = w .> 1.5
+        rows = [copy(w), 2 .* w]
         s = begin $(statements...) end
-        y = s + 0.0 * (sum(buf) + sum(m) + sum(mask))
+        y = s + 0.0 * (sum(buf) + sum(m) + sum(mask) + sum(sum(rows)))
     end))
     w = [1.0, 2.0]
     @test Base.invokelatest(prepare(k; want = :s), w, 0.5) == value

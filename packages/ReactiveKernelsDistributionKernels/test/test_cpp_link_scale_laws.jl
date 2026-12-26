@@ -1,10 +1,11 @@
 module CppLinkScaleLawTests
 
-using Test, Libdl, ReactiveKernels
+using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    bernoulli, beta, beta_binomial, binomial, gamma, gumbel, negative_binomial
+    bernoulli, beta, beta_binomial, binomial, gamma, gumbel, negative_binomial, weibull
 import SpecialFunctions
+include("../../../test/cpp_test_helpers.jl")
 
 # Densities that select a formula by a limit of `Float64` (the smallest
 # normal number, half the unit roundoff). `cpp_source` refuses a number it
@@ -30,6 +31,9 @@ end
 end
 @kernel negative_binomial_log_shape(y::Int64, p::Float64, t::Float64) = begin
     result = negative_binomial(; log_r = t, p).logpdf(y)
+end
+@kernel weibull_log_shape(x::Float64, t::Float64) = begin
+    result = weibull(; log_k = t, theta = 1.0).logpdf(x)
 end
 # One predictor per row, as a regression has.
 @kernel cloglog_rows(y::Vector{Int64}, eta::Vector{Float64}, t::Float64) = begin
@@ -67,6 +71,8 @@ const LAWS = (
     (:negative_binomial_log_shape, negative_binomial_log_shape,
         [(y, p, t) for y in (0, 3, 70) for (p, t) in ((0.3, 0.5), (0.9, 3.0), (0.4, -720.0),
             ((prevfloat(1.0), t) for t in (30.0, around(LARGE_SHAPE)...))...)]),
+    (:weibull_log_shape, weibull_log_shape,
+        [(0.7, 0.3); (2.5, -1.0); [(prevfloat(1.0), t) for t in (3.0, around(LOG_MAX)...)]]),
 )
 
 # The BetaBinomial mass of a count that is certain in the limit is a sum of log
@@ -95,11 +101,9 @@ end
 end
 
 @testset "link-scale densities through C++" begin
-    compiler = Sys.which("c++")
-    boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-    includes = isempty(boost) ? String[] : ["-isystem", boost]
-    if compiler === nothing
-        @test_skip "a C++17 compiler is needed for numerical ABI checks"
+    flags, boost = cpp_boost(DIGAMMA_HEADER)
+    if !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
     else
         rows = prepare(cloglog_rows; want = :result)
         for runtime in (:exceptions, :portable)
@@ -107,35 +111,29 @@ end
             sources = [cpp_source(law; want = :result, name, runtime) for (name, law, _) in LAWS]
             push!(sources, cpp_source(cloglog_rows; want = :result, name = :cloglog_rows, runtime))
             @test occursin("for (", last(sources))
-            mktempdir() do dir
-                file = joinpath(dir, "laws.cpp"); library = joinpath(dir, "laws." * Libdl.dlext)
-                write(file, join(sources, "\n"))
-                flags = portable ? ["-fno-exceptions"] : String[]
-                run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $includes $file -o $library`)
-                handle = Libdl.dlopen(library)
-                try
-                    @testset "$name $runtime" for (name, law, points) in LAWS
-                        entry, native = Libdl.dlsym(handle, name), prepare(law; want = :result)
-                        for point in points
-                            actual, expected = call_scalar(entry, portable, point), native(point...)
-                            @test isequal(actual, expected) || isapprox(actual, expected; rtol = 1e-12, atol = rounding(name))
-                        end
+            handle = Libdl.dlopen(cpp_library(join(sources, "\n"); exceptions = !portable, flags))
+            try
+                @testset "$name $runtime" for (name, law, points) in LAWS
+                    entry, native = Libdl.dlsym(handle, name), prepare(law; want = :result)
+                    for point in points
+                        actual, expected = call_scalar(entry, portable, point), native(point...)
+                        @test isequal(actual, expected) || isapprox(actual, expected; rtol = 1e-12, atol = rounding(name))
                     end
-                    entry, out = Libdl.dlsym(handle, :cloglog_rows), Ref(NaN)
-                    for n in (0, 1, 7)
-                        y, eta = Int64[isodd(i) for i in 1:n], Float64[2i - 6 for i in 1:n]
-                        actual = if portable
-                            @test ccall(entry, Cint, (Ptr{Int64}, Int64, Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}),
-                                        y, n, eta, n, 0.3, out) == 0
-                            out[]
-                        else
-                            ccall(entry, Cdouble, (Ptr{Int64}, Int64, Ptr{Cdouble}, Int64, Cdouble), y, n, eta, n, 0.3)
-                        end
-                        @test actual ≈ rows(y, eta, 0.3) rtol = 1e-13
-                    end
-                finally
-                    Libdl.dlclose(handle)
                 end
+                entry, out = Libdl.dlsym(handle, :cloglog_rows), Ref(NaN)
+                for n in (0, 1, 7)
+                    y, eta = Int64[isodd(i) for i in 1:n], Float64[2i - 6 for i in 1:n]
+                    actual = if portable
+                        @test ccall(entry, Cint, (Ptr{Int64}, Int64, Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}),
+                                    y, n, eta, n, 0.3, out) == 0
+                        out[]
+                    else
+                        ccall(entry, Cdouble, (Ptr{Int64}, Int64, Ptr{Cdouble}, Int64, Cdouble), y, n, eta, n, 0.3)
+                    end
+                    @test actual ≈ rows(y, eta, 0.3) rtol = 1e-13
+                end
+            finally
+                Libdl.dlclose(handle)
             end
         end
     end
@@ -163,50 +161,39 @@ function reference(::Val{:negative_binomial_log_shape}, y, p, t)
     r = exp(big(t))
     r * (increment(r, y) + log(big(p)))
 end
+function reference(::Val{:weibull_log_shape}, x, t)
+    u = exp(big(t)) * log(big(x))
+    1 + u * (1 - exp(u))
+end
 # Gamma's slope is the difference `shape - rate * x`, which can cancel.
 slope_rounding(name) = name === :gamma_log_rate ? 1e-15 : 1e-300
-# At exactly its limit the negative binomial takes the constant arm of
-# `ifelse(log_r < limit, log_r, limit)`, whose slope is 0, natively too.
-known_wrong_slope(name, point) = name === :negative_binomial_log_shape && last(point) == LARGE_SHAPE
 
 @testset "link-scale slopes through static Enzyme" begin
-    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
-    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
-    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
-    boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-    includes = isempty(boost) ? String[] : ["-isystem", boost]
-    if isempty(plugin) || clang === nothing || opt === nothing
+    tools = cpp_library_tools()
+    flags, boost = cpp_boost(DIGAMMA_HEADER; compiler = tools.clang)
+    if any(isnothing, tools)
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+    elseif !boost
+        @test_skip cpp_boost_skip(DIGAMMA_HEADER)
     else
-        mktempdir() do dir
-            source = joinpath(dir, "slopes.cpp")
-            primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
-            write(source, join((cpp_source(law; want = :result, name, gradient = :t, runtime = :portable)
-                                for (name, law, _) in LAWS), "\n"))
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC $includes -S -emit-llvm $source -o $primal`)
-            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
-            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
-            handle = Libdl.dlopen(library)
-            try
-                @testset "$name" for (name, law, points) in LAWS
-                    entry, native = Libdl.dlsym(handle, Symbol(name, :_gradient)), prepare(law; want = :result)
-                    for point in points
-                        value, slope = call_gradient(entry, point)
-                        expected = setprecision(() -> Float64(reference(Val(name), point...)), BigFloat, 256)
-                        @test isequal(value, native(point...)) ||
-                            isapprox(value, native(point...); rtol = 1e-12, atol = rounding(name))
-                        right = isequal(slope, expected) ||
-                            isapprox(slope, expected; rtol = 1e-10, atol = slope_rounding(name))
-                        if known_wrong_slope(name, point)
-                            @test_broken right
-                        else
-                            @test right
-                        end
-                    end
+        source = join((cpp_source(law; want = :result, name, gradient = :t, runtime = :portable)
+                       for (name, law, _) in LAWS), "\n")
+        handle = Libdl.dlopen(cpp_library(source; flags))
+        try
+            @testset "$name" for (name, law, points) in LAWS
+                entry, native = Libdl.dlsym(handle, Symbol(name, :_gradient)), prepare(law; want = :result)
+                for point in points
+                    value, slope = call_gradient(entry, point)
+                    expected = setprecision(() -> Float64(reference(Val(name), point...)), BigFloat, 256)
+                    @test isequal(value, native(point...)) ||
+                        isapprox(value, native(point...); rtol = 1e-12, atol = rounding(name))
+                    right = isequal(slope, expected) ||
+                        isapprox(slope, expected; rtol = 1e-10, atol = slope_rounding(name))
+                    @test right
                 end
-            finally
-                Libdl.dlclose(handle)
             end
+        finally
+            Libdl.dlclose(handle)
         end
     end
 end

@@ -1,4 +1,4 @@
-using BayesianRegressionModels, ReactiveKernels, ReactiveKernelsPPL
+using BayesianRegressionModels, ReactiveKernels, ReactiveKernelsCpp, ReactiveKernelsPPL
 using Test
 HSGP_BUILDS = Dict{String,Any}()
 function run_case(name, brmi)

@@ -207,6 +207,34 @@ end
     total = sum(z .+ a) + sum(row)
 end
 
+# A row or a column of an input that several statements read: dotted calls, also twice in
+# one, and products. The statements read the caller's vector itself.
+@kernel shared_rows(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(q)
+    a = z .- row
+    b = a .* row .+ exp.(row .* 0.5)
+    column = reshape(q, :, 1)
+    c = z * column
+    d = sin.(column) .* 2.0
+    total = sum(abs2, a) + sum(b) + sum(abs2, c) + sum(d)
+end
+# The row is also a result.
+@kernel shared_result(q::Vector{Float64}, z::Matrix{Float64}) = begin
+    row = permutedims(q)
+    a = z .+ row
+    b = z .* row
+    out = (row, a, b)
+end
+
+# W and V are constant and stand beside a read of an active vector.
+@kernel weighted_reads(q::Vector{Float64}, z::Matrix{Float64}, W::Matrix{Float64},
+                       V::Matrix{Float64}, J::Matrix{Int}) = begin
+    g::Vector{Float64} = exp.(q)
+    a::Vector{Float64} = z * q .+ vec(sum(W .* g[J]; dims = 2))
+    b::Vector{Float64} = q[1] .+ vec(sum(V .* g[J]; dims = 2))
+    return a, b
+end
+
 # This declaration converts, so the assignment has to run.
 @kernel converted_column(q::Vector{Float64}, z::Matrix{Float64}) = begin
     w = q[1] .* z
@@ -217,11 +245,15 @@ end
 
 const backend = AutoEnzyme(mode = Enzyme.Reverse)
 const audit = (; type_stability = :error, type_stability_level = :all)
+# Without this repair Enzyme copies the constant matrix of a product on every
+# reverse call.
+const PRODUCTS_REUSED = isdefined(Enzyme, :has_dogfood_repair) &&
+    Enzyme.has_dogfood_repair(:constant_shared_callees)
 
 # A derivative call has its own buffers. Exercise changed data and returning
 # to the original sizes with the same preparation, including primal calls
 # between gradients. Check the first result at each size as well as steady use.
-function check_calls(native, cached, ordinary, buffered, args)
+function check_calls(native, cached, ordinary, buffered, args, reused)
     saved = deepcopy(args)
     q = first(args)
     g, ref = similar(q), similar(q)
@@ -237,32 +269,35 @@ function check_calls(native, cached, ordinary, buffered, args)
         @test g ≈ ref
     end
     @test (@allocated cached(args...)) == 0
-    @test (@allocated ad_value_and_gradient!(buffered, g, args...)) == 0
+    @test (@allocated ad_value_and_gradient!(buffered, g, args...)) == 0 skip = !reused
     @test g ≈ ref
     @test args == saved
 end
 
 nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 0
-function check_bound(ad, ordinary, args)
+function check_bound(ad, ordinary, args, reused)
     q = first(args)
     g, ref = similar(q), similar(q)
     expected = first(ad_value_and_gradient!(ordinary, ref, args...))
     @test first(ad_value_and_gradient!(ad, g, q)) ≈ expected
     @test g ≈ ref
-    @test (@allocated ad_value_and_gradient!(ad, g, q)) == 0
+    @test (@allocated ad_value_and_gradient!(ad, g, q)) == 0 skip = !reused
     @test g ≈ ref
 end
 
-function check(spec, have, examples)
+# `products`: the kernel multiplies by a constant matrix, so its gradient reuses
+# all its buffers only with `PRODUCTS_REUSED`.
+function check(spec, have, examples; products = false)
+    reused = !products || PRODUCTS_REUSED
     args = first(examples)
     native = prepare(spec; have, want = :total, audit...)
     cached = prepare_nonallocating(spec, args...; have, want = :total, audit...)
     ordinary = prepare_ad(native, backend, args...; active = :q, audit...)
     buffered = prepare_ad(cached, backend, args...; active = :q, audit...)
     for values in examples
-        check_calls(native, cached, ordinary, buffered, values)
+        check_calls(native, cached, ordinary, buffered, values, reused)
     end
-    check_calls(native, cached, ordinary, buffered, args)
+    check_calls(native, cached, ordinary, buffered, args, reused)
 
     # Bound sizes can change independently of the emitted body.
     function at(values)
@@ -274,7 +309,7 @@ function check(spec, have, examples)
     @test small(first(args)) ≈ native(args...)
     @test large(first(last(examples))) ≈ native(last(examples)...)
     ad = prepare_ad(small, backend, first(args); active = :q, audit...)
-    check_bound(ad, ordinary, args)
+    check_bound(ad, ordinary, args, reused)
 end
 
 @testset "selections, nested broadcasts, reshape readers and ragged concatenation" begin
@@ -324,22 +359,16 @@ calls(x, f) = x isa Expr ?
     saved = copy(first_result)
     @test m(q, first_result) == saved .- transpose(exp.(q))
 
-    # Enzyme without this repair copies the constant matrix of a product on
-    # every reverse call.
     column = z[:, 1:1]
     have = (:q, :z, :A)
     p = prepare_nonallocating(row_products, q, column, z; have, want = :total)
     @test calls(code_expr(p), :_matrix_reader) == 3
     @test calls(code_expr(p), :_array_header!) == 0
     @test_throws DimensionMismatch p(q, z, z)
-    if isdefined(Enzyme, :has_dogfood_repair) &&
-            Enzyme.has_dogfood_repair(:constant_shared_callees)
-        check(row_products, have,
-              [(q, column, z), (-q, z[1:1, 1:1], z[1:2, :]), (q[1:1], column, column),
-               (q, zeros(0, 1), zeros(0, 4)), (repeat(x, 20), repeat(column, 10), repeat(z, 10, 30))])
-    else
-        @test_skip "warm product gradients without a copy of the constant matrix"
-    end
+    check(row_products, have,
+          [(q, column, z), (-q, z[1:1, 1:1], z[1:2, :]), (q[1:1], column, column),
+           (q, zeros(0, 1), zeros(0, 4)), (repeat(x, 20), repeat(column, 10), repeat(z, 10, 30))];
+          products = true)
 end
 
 @testset "permutedims of a vector" begin
@@ -383,6 +412,14 @@ end
     for flag in (true, false)
         @test kept(collect(1.0:6.0), A2, -A2, flag) == plain(collect(1.0:6.0), A2, -A2, flag)
     end
+    # A row of an input that several statements read has no header at all, in the
+    # gradient neither.
+    check(shared_rows, (:q, :z),
+          [(q, z), (-q, z[1:1, :]), (q[1:1], z[:, 1:1]), (repeat(x, 20), repeat(z, 10, 30))])
+    # One that is a result stays a `Matrix` over the caller's array, as Julia's is.
+    kept = prepare_nonallocating(shared_result; want = :out)
+    @test kept(q, z) == prepare(shared_result; want = :out)(q, z)
+    @test first(kept(q, z)) isa Matrix{Float64} && Base.mightalias(first(kept(q, z)), q)
     # The row of an input is the caller's array: read, and never written.
     given = copy(q)
     plain, kept = prepare(turned_input; want = :total), prepare_nonallocating(turned_input; want = :total)
@@ -390,6 +427,46 @@ end
         @test kept(q, scale .* z) ≈ plain(q, scale .* z)
     end
     @test q == given
+end
+
+# Measured in a function of its own: the call is inferred there, so the returned
+# tuples are not boxed.
+pullback_bytes(p, g, seed, x) = @allocated ad_value_and_pullback!(p, g, seed, x)
+
+# The gradient of one result does not show the copies; a pullback of both does.
+function check_weighted_reads(q, z, W, V, J)
+    have = (:q, :z, :W, :V, :J)
+    kernel = prepare_nonallocating(weighted_reads, q; have, want = (:a, :b),
+                                   bound = (; z, W, V, J), audit...)
+    seed = (cos.(axes(z, 1)), sin.(axes(z, 1)))
+    pullback = prepare_ad_pullback(kernel, backend, seed, q; active = :q, audit...)
+    g = similar(q)
+    for x in (q, reverse(q), q)
+        reads = [sum((W .* seed[1] .+ V .* seed[2]) .* (J .== k)) for k in eachindex(x)]
+        expected = z' * seed[1] .+ exp.(x) .* reads
+        expected[1] += sum(seed[2])
+        (a, b), dest = ad_value_and_pullback!(pullback, g, seed, x)
+        @test a ≈ z * x .+ vec(W) .* exp.(x)[vec(J)]
+        @test b ≈ x[1] .+ vec(V) .* exp.(x)[vec(J)]
+        @test dest === g
+        @test g ≈ expected
+        @test pullback_bytes(pullback, g, seed, x) == 0
+        @test g ≈ expected
+    end
+end
+
+@testset "a constant matrix beside a read of an active vector" begin
+    # Enzyme without this repair copies W and V on every reverse call.
+    if isdefined(Enzyme, :has_dogfood_repair) &&
+            Enzyme.has_dogfood_repair(:constant_inactive_reads)
+        q = [0.61, -0.23, 1.2, 2.4]
+        z = [0.3 -0.2 1.1 0.4; 0.7 0.5 -0.6 0.9; -1.0 0.2 0.1 0.8]
+        W, V, J = z[:, 1:1], z[:, 2:2], reshape([4, 1, 4], 3, 1)
+        check_weighted_reads(q, z, W, V, J)
+        check_weighted_reads(q, repeat(z, 10), repeat(W, 10), repeat(V, 10), repeat(J, 10))
+    else
+        @test_skip "warm pullbacks without a copy of the constant matrices"
+    end
 end
 
 @testset "declared types keep the in-place readers" begin
@@ -404,7 +481,7 @@ end
     p = prepare_nonallocating(declared_product, q, z; have = (:q, :z), want = :total)
     @test calls(code_expr(p), :_array_header!) == 0
     @test calls(code_expr(p), :_vector_reader) == 2
-    check(declared_product, (:q, :z), examples)
+    check(declared_product, (:q, :z), examples; products = true)
 
     # A step's result without a name has the type of its buffer.
     b = prepare_nonallocating(beside_steps, q, z, z[:, 1:1]; have = (:q, :z, :A), want = :total)
@@ -412,7 +489,8 @@ end
     @test calls(code_expr(b), :_LinearColumn) == 2
     @test calls(code_expr(b), :_matrix_reader) == 2
     check(beside_steps, (:q, :z, :A), [(q, z, z[:, 1:1]), (-q, z[1:1, :], z[1:1, 1:1]),
-          (q, zeros(0, 4), zeros(0, 1)), (repeat(x, 20), repeat(z, 10, 30), repeat(z[:, 1:1], 10))])
+          (q, zeros(0, 4), zeros(0, 1)), (repeat(x, 20), repeat(z, 10, 30), repeat(z[:, 1:1], 10))];
+          products = true)
 
     # A value the caller asks for is still the declared array.
     a, s = prepare_nonallocating(declared_columns, q, z; have = (:q, :z), want = (:a, :s))(q, z)

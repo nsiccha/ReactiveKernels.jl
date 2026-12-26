@@ -75,6 +75,22 @@ interpret(descent, [1.0, -2.0], 0.5, 3; externals = (; slope = downhill))
 
 A value that only open calls read may have another type on another target. State the type it has in native Julia, such as `UInt64` for the key of a random number generator. A printed JAX function hands on what it is given, so its caller passes a JAX key.
 
+## A loop that makes its result
+
+What only the passes of a loop assign cannot be read after it, as the count may be zero. `peeled_repeat` has steps for that case:
+
+```@example methods
+rounds = Procedure(:rounds; inputs = [:x => V, :g => V, :rate => Float64, :steps => Int], outputs = (:x, :value),
+    body = peeled_repeat(:steps; captured = :count, positive = :any,
+        body = [                               # every pass
+            Call(:x, move, (:x, :g, :rate)),
+            Call((:value, :g), slope, :x)],
+        empty = [Literal(:value, NaN)]))       # a count of zero
+interpret(rounds, [1.0, -2.0], [-1.0, 2.0], 0.5, 3; externals = (; slope = downhill))
+```
+
+Its `finish` holds steps for after the last pass. `Repeat(…; at_least_once = true)` is the loop alone and fails for a count of zero.
+
 ## Loops that can run together
 
 A loop runs in order. `independent = true` states that no pass reads or replaces a slice that another pass replaces, so a target may run all passes at once. Here each slot of a batch moves the column that `which` names, and a slot that is not `active` is padding.
@@ -146,7 +162,7 @@ result = run_cut(enter, cut, supplied, [1.0, -2.0], 0.5, 3)
 Three printers read a form without going through a kernel. The callees are parameters of what they print.
 
 - `julia_function(procedure)` is an ordinary Julia function.
-- `ReactiveKernels.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
+- `ReactiveKernelsCpp.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
 - `ReactiveKernels.ProceduresJAX.jax_function(procedure)` is a Python function for `jax.jit` and `jax.vmap`.
 
 ```@example methods
@@ -159,7 +175,7 @@ print(Base.remove_linenums!(julia_function(descent)))
 
 ## One run in reused storage
 
-`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
+`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. A kernel that needs Julia's own arrays gets them and allocates: one that puts an array into a `Vector{Vector{Float64}}`, a `Dict` or a field declared as a `Vector`, also in a function that it calls, one that calls a function only for a `Vector`, as `f(v::Vector{Float64})`, or one that asks for the type of an array, as `x isa Vector`. A list of arrays written as `[a, b]` or as a comprehension needs none. To find out, call the method once and show it, as the REPL does: `SingleMethod(step), which allocates Julia's own arrays: …` says why. A function that a kernel calls is not read for such questions, and gets an `AbstractVector` that is no `Vector`: with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, `kind(2 .* x)` is 2 in such a method and 1 in Julia. Where the two methods give different values, call `kind(collect(2 .* x))`. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)
@@ -168,7 +184,7 @@ short = repeatedly([1.0, 0.0], [0.0, 0.0], stiffness, 0.1, 5)
 short.energy
 ```
 
-The next call writes over the arrays it returned, so copy what must survive, and give each thread a method of its own, with its own copy of a function in `externals` that keeps storage. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`.
+The next call writes over the arrays it returned, so copy what must survive, and give each thread a method of its own, with its own copy of a function in `externals` that keeps storage. A failure throws what the ordinary function throws. An open call that wants an `Array`, such as a gradient prepared elsewhere, goes in as `OnArrays(f, examples...)`: it gets copies in arrays that the method keeps. A function that takes nothing else, as `f(q::Vector{Float64})`, is treated like that by itself, and the method says so when it is shown. The copies stand in the same arrays at every call: the function has to copy what it remembers of them, and what it writes into them reaches no other step. A function that takes any array and only calls one for a `Vector` needs `OnArrays`, or the whole method gets Julia's own arrays.
 
 ## Many runs at once, without allocation
 

@@ -30,6 +30,53 @@ js_merged_b(a, b, c) = js_merge3(a, b, c).b
     return total
 end
 
+# Helpers that call themselves: with larger types at every call, over an array
+# and over a view; with the same types; with a tuple that loses an entry; and
+# with a position that counts up to the tuple's length.
+js_nest(x, acc, n) = n == 0 ? sum(x) : js_nest(x, (n, acc), n - 1)
+@kernel js_fn_nest(x::Vector{Float64}) = begin
+    total::Float64 = js_nest(x, (), 2)
+end
+@kernel js_fn_nest_view(x::Vector{Float64}, n::Int) = begin
+    total::Float64 = js_nest(view(x, 1:2), (), n)
+end
+js_countdown(x, n) = n == 0 ? x : js_countdown(2.0 * x, n - 1)
+@kernel js_fn_countdown(x::Float64) = begin
+    total::Float64 = js_countdown(x, 5)
+end
+js_apart(x, t::Tuple{}) = x
+js_apart(x, t::Tuple) = first(t) * js_apart(x, Base.tail(t)) + 1.0
+@kernel js_fn_apart(x::Float64) = begin
+    total::Float64 = js_apart(x, (1.0, 2.0, 3.0, 4.0, 5.0))
+end
+js_from(t::NTuple{N,Float64}, ::Val{N}) where {N} = t[N]
+# Julia infers no type for a walk that counts up in `Val`, so the call states it.
+js_from(t::NTuple{N,Float64}, ::Val{K}) where {N,K} = t[K] - js_from(t, Val(K + 1))::Float64
+@kernel js_fn_positions(x::Float64) = begin
+    entries = ntuple(i -> x * i, Val(40))
+    total::Float64 = js_from(entries, Val(1))
+end
+# A `plate` in an arm of a branch, in a loop, and in the cell of another one there.
+@kernel js_fn_lazy_plates(x::Vector{Float64}, a::Float64, n::Int) = begin
+    asked = a > 0 ? sum(plate(x) do v
+        w = v * a
+        w + 1.0
+    end) : 0.0
+    counted = let s = 0.0
+        for k in 1:n
+            s += sum(plate(x, a) do v, b
+                v * b + k
+            end)
+        end
+        s
+    end
+    within::Float64 = a > 0 ? sum(plate(x) do v
+        sum(plate(x) do u
+            u * v * a
+        end)
+    end) : -1.0
+end
+
 # Two arrays built and reduced in one expression: the first sum is still
 # pending where the second array's loop starts.
 js_two_sums(x) = sum((v -> 2.0 * v).(x)) + sum(map(v -> v * v, x))
@@ -227,6 +274,8 @@ const CASES = [
       (SERIES, 7),      # outside the series' index range
       (SERIES, 5),      # 10:-3:1 has four elements
       (Float64[], 1)]),
+    (:js_fn_lazy_plates, js_fn_lazy_plates, (:x, :a, :n), (:asked, :counted, :within), (; x = V, a = Float64, n = Int),
+     [([1.0, 2.0], 2.0, 3), ([1.0, 2.0], -2.0, 0), (Float64[], 1.0, 2)]),
 ]
 
 agree(a::Real, b::Real) = (isnan(a) && isnan(b)) ||
@@ -469,6 +518,32 @@ end
             good, bad = ReactiveKernels.js_run(source, :f, [([2.0, 5.0], 0), ([2.0, 5.0], 1)])
             @test good.value == native([2.0, 5.0], 0) == -3.0
             @test bad.julia_error && bad.error == "ArgumentError"
+        end
+    end
+
+    # A JavaScript function is written for each of a helper's argument types.
+    # The values of the running program end this recursion, not its types.
+    @testset "a helper that calls itself with ever larger types is refused" begin
+        for kernel in (js_fn_nest, js_fn_nest_view)
+            e = try
+                ReactiveKernels.js_source(kernel)
+            catch err
+                err
+            end
+            @test e isa ReactiveKernels.JSEmissionError
+            @test occursin("`js_nest` calls itself with argument types that grow at every call", e.message)
+            # The place is the kernel's call, not a hundred calls inside it.
+            @test count("called from", e.message) <= 1 && length(e.message) < 2000
+        end
+    end
+
+    @testset "other helpers that call themselves are translated" begin
+        x = 1.5
+        for kernel in (js_fn_countdown, js_fn_apart, js_fn_positions)
+            source = ReactiveKernels.js_source(kernel; name = :total)
+            NODE || continue
+            r = only(ReactiveKernels.js_run(source, :total, [(x,)]))
+            @test r.error === nothing && r.value == prepare(kernel)(x)
         end
     end
 

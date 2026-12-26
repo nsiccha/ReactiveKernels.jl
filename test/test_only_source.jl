@@ -1,6 +1,6 @@
 module OnlySourceTests
 
-using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
 include("jax_python.jl")
 
 # Base.only checks cardinality; replacing it with x[1] changes the authored

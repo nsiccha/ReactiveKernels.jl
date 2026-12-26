@@ -4,10 +4,11 @@
 # `0^0`: the numbers here are held against the table and Enzyme against them.
 
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
+import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
-isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 
 module Roots
 using ReactiveKernels

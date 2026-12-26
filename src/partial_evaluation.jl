@@ -273,9 +273,11 @@ end
 
 # The hoisted-constant boundary: every value the residual body (or the WANT
 # list) consumes whose authoritative binding is bind-time — a bound HAVE port
-# or a prefix-owned output. Ordered deterministically by first residual use,
-# then first WANT use.
-function _partial_constants(p::Plan, prefix_owned::Set{ValueId},
+# or a prefix-owned output. Order by first use in recipes, WANTs, then checks.
+# A split that adds values outside the graph supplies its own lookup by id.
+_partial_constants(p::Plan, prefix_owned::Set{ValueId}, residual::Vector{Recipe}) =
+    _partial_constants(getindex, p, prefix_owned, residual)
+function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
                             residual::Vector{Recipe})
     g = p.graph
     constants = Value[]
@@ -285,7 +287,7 @@ function _partial_constants(p::Plan, prefix_owned::Set{ValueId},
         cid in prefix_owned || return
         cid in seen && return
         push!(seen, cid)
-        push!(constants, g.values[cid])
+        push!(constants, resolve(g.values, cid))
     end
     for r in residual, inp in r.inputs
         consider(inp)
@@ -521,7 +523,8 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
                 return fuse(holds[k] ? nodes[k].body : nodes[k].expr)
             end
         end
-        ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+        ex isa Expr || return ex
+        ex.head in (:quote, :inert) && return ex
         if _cell_dotted_call(ex)
             return Expr(:., ex.args[1], Expr(:tuple,
                 (fuse(arg, true) for arg in ex.args[2].args)...))
@@ -1990,7 +1993,7 @@ end
 # plate's. The cell reads its own position's.
 function _partial_cell_recipe(g, recipe, known, rewrites, one_object::Set{ValueId}, context)
     cell = recipe.op::_AuthoredPlateCellOp
-    inputs = Tuple(recipe.inputs[k] for k in 2:length(recipe.inputs))
+    inputs = _tuple(recipe.inputs[k] for k in 2:length(recipe.inputs))
     plate = Recipe(recipe.id, inputs, recipe.outputs, cell.plate, recipe.cost, nothing,
                    recipe.effectful, recipe.source)
     specialized = _partial_plate_recipe(g, plate, known, cell.plate, rewrites, one_object,
@@ -2196,7 +2199,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         [index for (index, input) in enumerate(recipe.inputs)
          if haskey(known, canon_id(g, input.id))] :
         collect(eachindex(recipe.inputs))
-    position = Dict(index => p for (p, index) in enumerate(keep))
+    position = _dict_from(Dict{Int,Int}, (index => p for (p, index) in enumerate(keep)))
     atomic = Int[position[index] for index in atomic_inputs
                  if haskey(position, index)]
     # A record that varies across cells is cached by its leaves; one shared by
@@ -2484,13 +2487,13 @@ end
 
 # A choice saved at binding cannot follow later definitions of a user
 # predicate. Check the actual callable bindings as well as Julia's effects.
-function _partition_native_test(ex, mod, names)
+function _partition_native_test(ex, mod, names::Vector{Symbol})
     ex isa Symbol && return ex in names
     ex isa Number && return _plate_guard_primitive(typeof(ex))
     Meta.isexpr(ex, :call) || return false
     callee = first(ex.args)
     _kernel_constant_callable(mod, callee) || return false
-    f = _metadata_callable(callee, mod, names)
+    f = _runtime_call(_metadata_callable, callee, mod, names)
     f isa Function && parentmodule(typeof(f)) in (Base, Core) || return false
     all(arg -> _partition_native_test(arg, mod, names), ex.args[2:end])
 end
@@ -2716,7 +2719,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         else
             pred isa AbstractVector{Bool} && length(pred) == n || return nothing
             # With `branch_arms = :taken`, only an arm some lane takes is a plate.
-            taken = [(:then, findall(pred)), (:else, findall(!, pred))]
+            taken = [(:then, _positions_of(identity, pred)), (:else, _positions_of(!, pred))]
             all_arms ? taken : filter(arm -> !isempty(last(arm)), taken)
         end
     end
@@ -2990,7 +2993,7 @@ Base.@nospecializeinfer function _partition_arm_plates(
                 _lower_with_ops(arm_plan; inline_embedded = false)...)
             _prepared_kernel(prepared.f, prepared.constants, prepared.callables,
                 prepared.inputs, prepared.outputs, prepared.plan, prepared.ast,
-                _tuple(readable[r.id] for r in arm_recipes))
+                _tuple(r === replaced ? replaced : readable[r.id] for r in arm_recipes))
         else
             prepared = _prepare(spliced.plan,
                 _lower_with_ops(spliced.plan; inline_embedded = false)...)
@@ -3317,6 +3320,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     _check_authored_bound(p.graph, bound_values, value_tuple)
     bound_values, value_tuple, _ = _partial_unique_bound(p.graph, bound_values, value_tuple)
     _check_alias_bound(p.graph, bound_values, value_tuple)
+    p = _owned_inputs(p; bound = bound_values)
     p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     split = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     # Speculative arm nodes whose evaluation threw on these values;
@@ -3335,7 +3339,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
                 err isa InterruptException && rethrow()
                 failed = _partial_speculative_failures(q, boundary, value_tuple, speculative)
                 failed === nothing && rethrow()
-                union!(refused, failed)
+                union!(refused::Set{Any}, failed::Set{Any})
                 continue
             end
             return last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))

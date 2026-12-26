@@ -178,6 +178,13 @@ end
     Float64(value)
 end
 
+# The standard normal distribution function, the probit's inverse link. It has a
+# name because `kernel_input_port` finds a law's link coordinate by the
+# identity of the function in its recipe: `kernel_input_port(bernoulli, :p,
+# _normal_cdf)` is `:probit`.
+ReactiveKernels.@_record_source @inline _normal_cdf(z) =
+    0.5 * SpecialFunctions.erfc(-z / sqrt(2.0))
+
 ReactiveKernels.@_record_source function _normal_logcdf(z)
     result = zero(z)
     if z < 0
@@ -242,11 +249,15 @@ const _normal_central_logmass = scalar_derivative_rule(_normal_interval_graph;
 ReactiveKernels.@_record_source @inline _log_max_float() = log(floatmax(Float64))
 const _LOG_MAX_FLOAT = _log_max_float()
 
+# `x`, held at `bound` from above. At the bound itself the slope stays that of
+# `x`, where `min` takes the constant, whose slope is 0. A NaN stays.
+ReactiveKernels.@_record_source @inline _at_most(x, bound) = ifelse(x > bound, bound, x)
+
 # When the square root of the rate is representable, two multiplications
 # avoid overflow from constructing the entire rate. At x == 0 this also
 # preserves a zero value and its rate derivative for even larger rates.
 ReactiveKernels.@_record_source @inline function _split_scale_product(x, log_rate)
-    root_rate = exp(min(log_rate / 2, _log_max_float()))
+    root_rate = exp(_at_most(log_rate / 2, _log_max_float()))
     return root_rate * (x * root_rate)
 end
 
@@ -392,7 +403,10 @@ using LogExpFunctions: log1pexp
 end
 
 @kernel standard_cauchy() = begin
-    logpdf(z::Float64)::Float64 = -log(π) - log1p(z^2)
+    # `log1p(z^2)` as written wherever `z^2` is finite. Where the square
+    # overflows (from about `|z|` = 1.3e154) the density is still finite, and
+    # `log1p(z^2)` is `2log|z|` to the last bit.
+    logpdf(z::Float64)::Float64 = -log(π) - (z^2 < Inf ? log1p(z^2) : 2 * log(abs(z)))
     cdf(z::Float64)::Float64 = 0.5 + atan(z) / π
     ccdf(z::Float64)::Float64 = 0.5 - atan(z) / π
     logcdf(z::Float64)::Float64 =
@@ -829,9 +843,14 @@ end
 const _log1mexp_negexp = scalar_derivative_rule(_log1mexp_negexp_graph;
     primal = :value, partials = (t = :partial,), name = :_log1mexp_negexp)
 
+# `probit` HAVE: P(observed) is the normal CDF at the predictor for a success
+# and at its negative for a failure, so one log CDF at the signed predictor
+# scores either outcome. Its rule's slope stays finite where `p` rounds to 0
+# or 1.
 const BERNOULLI_KERNEL_SOURCE = raw"""
 using ReactiveKernels: rk_log1pexp
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log1mexp_negexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log1mexp_negexp, _normal_cdf, _standard_normal_logcdf
+using SpecialFunctions: erfcinv
 
 import LogExpFunctions
 
@@ -840,6 +859,8 @@ import LogExpFunctions
     @recipe p::Float64 = LogExpFunctions.logistic(logit)
     cloglog::Float64 = log(-log1p(-p))
     @recipe p::Float64 = LogExpFunctions.cexpexp(cloglog)
+    probit::Float64 = -sqrt(2) * erfcinv(2p)
+    @recipe p::Float64 = _normal_cdf(probit)
     logp::Float64 = -rk_log1pexp(-logit)
     log1mp::Float64 = -rk_log1pexp(logit)
 
@@ -847,6 +868,7 @@ import LogExpFunctions
         lp::Float64 = -rk_log1pexp(ifelse(observed, -logit, logit))
         @recipe lp::Float64 = observed ? log(p) : log1p(-p)
         @recipe lp::Float64 = observed ? _log1mexp_negexp(cloglog) : -exp(cloglog)
+        @recipe lp::Float64 = _standard_normal_logcdf(ifelse(observed, probit, -probit))
         lp
     end
     cdf(observed::Bool)::Float64 = ifelse(observed, 1.0, 1 - p)
@@ -1411,10 +1433,10 @@ end
 # The lazy zero-count arms omit zero log-probability terms, including
 # the degenerate n=0 distribution and p=0/1 endpoint masses.
 const BINOMIAL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _log1mexp_negexp
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _log1mexp_negexp, _normal_cdf, _standard_normal_logcdf
 using LogExpFunctions: log1pexp
 using ReactiveKernels: @additive_endpoints, rk_log1pexp, rk_log1pexp_nonpositive
-using SpecialFunctions: beta_inc
+using SpecialFunctions: beta_inc, erfcinv
 
 import LogExpFunctions
 
@@ -1423,6 +1445,8 @@ import LogExpFunctions
     @recipe p::Float64 = LogExpFunctions.logistic(logit)
     cloglog::Float64 = log(-log1p(-p))
     @recipe p::Float64 = LogExpFunctions.cexpexp(cloglog)
+    probit::Float64 = -sqrt(2) * erfcinv(2p)
+    @recipe p::Float64 = _normal_cdf(probit)
     logp::Float64 = -log1pexp(-logit)
     log1mp::Float64 = -log1pexp(logit)
 
@@ -1455,6 +1479,9 @@ import LogExpFunctions
         @recipe lp::Float64 = (observed >= 0) & (observed <= n) ?
             coefficient + (observed == 0 ? 0.0 : observed * _log1mexp_negexp(cloglog)) -
             (observed == n ? 0.0 : (n - observed) * exp(cloglog)) : -Inf
+        @recipe lp::Float64 = (observed >= 0) & (observed <= n) ?
+            coefficient + (observed == 0 ? 0.0 : observed * _standard_normal_logcdf(probit)) +
+            (observed == n ? 0.0 : (n - observed) * _standard_normal_logcdf(-probit)) : -Inf
         lp
     end
     cdf(observed::Int)::Float64 =
@@ -1559,7 +1586,7 @@ ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_
     if log_r <= _nb_large_log_shape()
         # The bound is for a backend that evaluates both arms; a select is
         # cheaper per cell than `min`, which orders NaN and signed zeros.
-        shape = exp(ifelse(log_r < _nb_large_log_shape(), log_r, _nb_large_log_shape()))
+        shape = exp(_at_most(log_r, _nb_large_log_shape()))
         # A shape that is a normal number carries its leading factor itself.
         # Below that the factor is taken out as `log_r`, which keeps the mass
         # and its derivative finite when the shape rounds to zero.
@@ -1570,7 +1597,7 @@ ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_
     end
     log_penalty = log_r + log(-log_p)
     return log_penalty > _log_max_float() ? -Inf :
-        observed * log_r - exp(min(log_penalty, _log_max_float()))
+        observed * log_r - exp(_at_most(log_penalty, _log_max_float()))
 end
 
 const NEGATIVE_BINOMIAL_KERNEL_SOURCE = raw"""
@@ -1625,7 +1652,7 @@ ReactiveKernels.@_record_source @inline function _weibull_positive_density(log_k
 end
 
 const WEIBULL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log_max_float, _weibull_positive_density
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _at_most, _log_max_float, _weibull_positive_density
 using LogExpFunctions: log1mexp
 
 @kernel weibull(k::Float64, theta::Float64) = begin
@@ -1637,7 +1664,7 @@ using LogExpFunctions: log1mexp
 
     logpdf(x::Float64)::Float64 = begin
         density_k::Float64 = k > 0 ? k : 0.0
-        @recipe density_k::Float64 = exp(min(log_k, _log_max_float()))
+        @recipe density_k::Float64 = exp(_at_most(log_k, _log_max_float()))
         valid::Bool = (log_k > -Inf) & (log_theta > -Inf)
         log_x::Float64 = x > 0 && isfinite(x) ? log(x) : 0.0
         valid && x >= 0 ?
@@ -2099,8 +2126,9 @@ as `Distributions.Bernoulli(p)`.
 
 Named bindings: `logit`, the log-odds `log(p / (1 - p))`, in place of `p`, as
 in `bernoulli(; logit = η).logpdf(y)`; it stays exact where `p` would round to
-0 or 1. `cloglog`, the complementary log-log value `log(-log1p(-p))`, also
-replaces `p` and evaluates either observed outcome directly.
+0 or 1. `cloglog`, the complementary log-log value `log(-log1p(-p))`, and
+`probit`, the standard normal quantile of `p`, also replace `p` and evaluate
+either observed outcome directly.
 
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `quantile(q)`.
 """
@@ -2271,7 +2299,7 @@ const beta = _OTHER_DISTRIBUTION_BINDINGS[12]
 Binomial law of the number of successes in `n` trials with success
 probability `p`: the same law as `Distributions.Binomial(n, p)`.
 
-Named bindings: `logit`, the log-odds `log(p / (1 - p))`, or `cloglog`, its complementary log-log coordinate, in place of `p`.
+Named bindings: `logit`, the log-odds `log(p / (1 - p))`, `cloglog`, its complementary log-log coordinate, or `probit`, its standard normal quantile, in place of `p`.
 
 Endpoints: `logpdf(observed)`, `cdf(observed)`, `ccdf(observed)`, and the two
 terms whose sum is `logpdf`: `logkernel(observed)`, which reads `p`, and
@@ -2679,12 +2707,36 @@ ReactiveKernels.@_record_source _hmm_checked_transition(log_transition, K, T) =
     return forward
 end
 
+# The same recursion with one scan step for each step of the series. The carry
+# holds the log weight with which the paths so far enter each state. A step
+# allocates that vector, so the scan's cost keeps it out of every plan that can
+# use a history. FlatPPL has no history of a scan's own outputs, and its scan
+# carries a vector as it is: `flatppl_source` plans this recipe.
+ReactiveKernels.@_record_source _hmm_moves(log_transition, t) =
+    ndims(log_transition) == 3 ?
+    log_transition[:, :, min(t, size(log_transition, 3))] : log_transition
+@kernel _hmm_log_weights_by_step(log_emissions, log_transition,
+        log_initial) = begin
+    K = length(log_initial)
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, K)
+    checked_transition = _hmm_checked_transition(log_transition, K, T)
+    @recipe (cost = 100) totals = scan(1:T; init = log_initial) do entering, t
+        weights = entering .+ checked_emissions[t, :]
+        moved = logsumexp(weights .+ _hmm_moves(checked_transition, t); dims = 1)
+        (vec(moved), logsumexp(weights))
+    end
+    return T == 0 ? 0.0 : totals[T]
+end
+
 @kernel hmm_log_weights_logdensity(log_emissions, log_transition,
         log_initial) = begin
     K = length(log_initial)
     T = size(log_emissions, 1)
     forward = _hmm_log_weights_forward(log_emissions, log_transition, log_initial)
-    return T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
+    @recipe logpdf = T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
+    @recipe logpdf = _hmm_log_weights_by_step(log_emissions, log_transition, log_initial)
+    return logpdf
 end
 
 # The probability laws' forward pass weighs each step in probability space.
@@ -2840,9 +2892,11 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
         # Chosen before dividing: an unusable sum reaches no reciprocal, whose
         # derivative divides by its square even where the quotient is unused.
         divisor = usable && rescale ? total : 1.0
-        factor = inv(divisor)
-        now_a = usable ? a * factor : 1.0
-        now_b = usable ? b * factor : 1.0
+        # Most steps keep their scale and hand their weights on as they are, so
+        # reverse mode has no product or reciprocal to undo there. A sum that
+        # keeps its scale is usable.
+        now_a = !rescale ? a : usable ? a * inv(divisor) : 1.0
+        now_b = !rescale ? b : usable ? b * inv(divisor) : 1.0
         # No step follows the last: its weights stay where they are.
         a_to_a = t == T ? 1.0 : _hmm_at(checked_transition, 1, 1, t)
         b_to_a = t == T ? 0.0 : _hmm_at(checked_transition, 2, 1, t)
@@ -2856,10 +2910,75 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
             _hmm_pair_lost(next_a, now_a, a_to_a, now_b, b_to_a) ||
             _hmm_pair_lost(next_b, now_a, a_to_b, now_b, b_to_b))
         larger = second ? checked_emissions[t, 2] : checked_emissions[t, 1]
+        # The NaN is a term of its own: a constant, so the derivative never
+        # depends on `lost` and reverse mode need not store it for every step.
         ((a = next_a, b = next_b),
-         larger + (lost ? NaN : rescale ? log(divisor) : 0.0))
+         larger + (rescale ? log(divisor) : 0.0) + (lost ? NaN : 0.0))
     end
     return sum(steps)
+end
+
+# The probability law with one scan step per step of the series, the twin of
+# `_hmm_log_weights_by_step`. For each state the carry holds the log weight with
+# which the paths so far enter it.
+#
+# The logarithm of a weight that is zero has no derivative. The paths that use
+# such a weight are therefore carried apart, as a weight that is zero but has
+# their derivative. It is relative to exp(scale), with a scale for each state,
+# the log weight of these paths with one in place of the zero.
+ReactiveKernels.@_record_source @inline _hmm_log_weight(weight) =
+    weight == 0 ? oftype(float(weight), -Inf) : log(weight)
+ReactiveKernels.@_record_source @inline _hmm_shift(total) =
+    isfinite(total) ? total : zero(total)
+ReactiveKernels.@_record_source @inline _hmm_if_zero(weight, zero_weight, other) =
+    weight == 0 ? zero_weight : other
+ReactiveKernels.@_record_source @inline _hmm_apart_start(weight, count, other) =
+    weight == 0 ? weight * count : other
+# A share can underflow even when its product with the incoming derivative
+# is near one. Apply its square root twice, in both directions.
+ReactiveKernels.@_record_source @inline function _hmm_apart_route(apart, route, scale)
+    # An absent route can have a finite destination scale. Its log weight
+    # is -Inf, whose product with the zero tangent of 0.5 would give NaN.
+    root = isfinite(route) && isfinite(scale) ? exp((route - scale) * 0.5) : 0.0
+    return (apart * root) * root
+end
+# Even when the derivative overflows, the contribution to the value is zero.
+# Two finite factors then give zero in the forward pass and Inf in reverse.
+ReactiveKernels.@_record_source @inline function _hmm_apart_weight(apart, gap)
+    overflow = gap > _log_max_float()
+    factor = overflow ? floatmax(Float64) : exp(gap)
+    return (apart * factor) * (overflow ? 2.0 : 1.0)
+end
+@kernel _hmm_by_step(log_emissions, transition, initial) = begin
+    K = length(initial)
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, K)
+    checked_transition = _hmm_checked_transition(transition, K, T)
+    log_transition = _hmm_log_weight.(checked_transition)
+    weight = float.(initial)
+    # Several zero weights can lead to the same state. Their derivatives can
+    # sum to more than floatmax even if each fits. Carry their mean, counting
+    # all input weights, and undo the division at each zero weight in reverse.
+    count = float(K + K * K)
+    log_count = log(count)
+    @recipe (cost = 100) totals = scan(1:T; init = (; log_entering = _hmm_log_weight.(weight),
+            apart = _hmm_apart_start.(weight, count, 0.0),
+            scale = _hmm_if_zero.(weight, 0.0, -Inf))) do carry, t
+        emissions = checked_emissions[t, :]
+        weights = carry.log_entering .+ emissions
+        scales = carry.scale .+ emissions
+        total = logsumexp(weights)
+        moves = _hmm_moves(checked_transition, t)
+        log_moves = _hmm_moves(log_transition, t)
+        routes = _hmm_if_zero.(moves, weights, scales .+ log_moves)
+        scale = logsumexp(routes; dims = 1)
+        apart = sum(_hmm_apart_route.(_hmm_apart_start.(moves, count, carry.apart),
+                                      routes, scale); dims = 1)
+        ((; log_entering = vec(logsumexp(weights .+ log_moves; dims = 1)),
+            apart = vec(apart), scale = vec(scale)),
+            total + sum(_hmm_apart_weight.(carry.apart, scales .- _hmm_shift(total) .- log_count)))
+    end
+    return T == 0 ? 0.0 : totals[T]
 end
 
 @kernel hmm_logdensity(log_emissions, transition, initial) = begin
@@ -2870,7 +2989,7 @@ end
     # data, and only the selected scans run. The two-state pass is NaN where
     # the log-space law has to answer; one state always takes that law.
     weighed = K == 2 ? _hmm_pair_logdensity(log_emissions, transition, initial) : NaN
-    return if K > 2
+    @recipe logpdf = if K > 2
         forward = _hmm_forward(log_emissions, transition, log_initial)
         T == 0 ? 0.0 : _hmm_total(forward.alpha, (T - 1) * K, K)
     elseif isfinite(weighed)
@@ -2878,6 +2997,9 @@ end
     else
         hmm_log_weights_logdensity(log_emissions, log.(transition), log_initial)
     end
+    # One program for every number of states, at a higher cost.
+    @recipe logpdf = _hmm_by_step(log_emissions, transition, initial)
+    return logpdf
 end
 
 # The state path's posterior. Each law sums the weights of every state path;

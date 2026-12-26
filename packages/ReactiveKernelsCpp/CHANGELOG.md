@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.1.7
+
+- `cpp_source` translates plates over `eachrow` and `eachcol` of matrices.
+  Cells can read the vectors directly or pass them to a `@traceable`
+  helper. For example, `plate(eachrow(Y), eachrow(M))` pairs observations
+  with rows of a computed matrix. Both dimensions can change between calls.
+
+## 0.1.6
+
+- `cpp_source` translates `===` and `!==` of arrays when it can trace their
+  identity, including an alias or a copy of an input. It still refuses to
+  compare two separate input arrays whose Julia identity the ABI cannot tell.
+
+## 0.1.5
+
+- `cpp_source` now gives a function that writes into another statement's
+  array its own copy. A plate cell gets a fresh copy on every iteration.
+  Elsewhere a write to a borrowed input is still refused. This needs
+  ReactiveKernels 0.2.366.
+
+## 0.1.4
+
+- **Added:** `cpp_source` and `cpp_entry` translate `vcat` and `hcat` (`[a; b]`, `[a b]`) with
+  transposed operands, `vcat(M, transpose(v))`, `vcat(transpose(u), transpose(v))` or
+  `hcat(transpose(A), B)`. They raised `CppEmissionError` ("a transposed vector has no C++
+  storage of its own"). The operand is read in place. `hcat` of transposed vectors is a
+  transposed vector, as in Julia.
+- **Fixed:** in `cpp_source`, `z = vcat(M, w .+ 1)` with a matrix `M` of one column, right after
+  `w = x .* 2` that only this statement reads, is a matrix, as in Julia. The source did not
+  compile, because it declared a vector.
+
+## 0.1.3
+
+- `cpp_source` refuses a helper that calls itself until a value ends it, with an error
+  that names the helper. It overflowed the stack, or did not return where an argument's
+  type grows at every call. This needs ReactiveKernels 0.2.352.
+
+## 0.1.2
+
+- The C++ generator's files are in this package now: `cpp_source` and its
+  siblings work once it is loaded. The declared names are the same. So are
+  `ProceduresCpp` and the translations of AbstractFFTs, FourierTools,
+  SpecialFunctions and Statistics. This needs ReactiveKernels 0.2.346.
+
 ## 0.1.1
 
 - Exports `cpp_wasm_runtime`, `cpp_library`, `cpp_library_tools` and `CppBuildError`.

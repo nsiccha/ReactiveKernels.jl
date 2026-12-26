@@ -1,5 +1,5 @@
 module RuntimeHelperExportTests
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import ReactiveKernelsJS
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, Statistics
@@ -165,16 +165,25 @@ end
 
 # A definition as `@traceable` records it, beside the one `compile_helper` builds.
 module RecordedHelpers
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
+@traceable column_count(X) = size(X, 2)
 end
+import .RecordedHelpers: column_count
 function recorded_and_compiled(def; bindings = (;))
     Core.eval(RecordedHelpers, :(@traceable $def))
     recorded = Base.invokelatest(getglobal, RecordedHelpers, def.args[1].args[1])
     recorded, compile_helper(def; mod = @__MODULE__, bindings)
 end
 
-const COPY_ROWS = :(function copy_rows(X)
-    N = size(X, 1); d = size(X, 2)
+# A type with a recorded `size` of its own, as any package may have one. It says nothing
+# about the `size` of a `Matrix`, so the exports below are as they are without it.
+struct LeftHalf <: AbstractMatrix{Float64}
+    values::Matrix{Float64}
+end
+@traceable Base.size(A::LeftHalf) = (size(A.values, 1), size(A.values, 2) ÷ 2)
+
+copy_rows_definition(name, width) = :(function $name(X)
+    N = size(X, 1); d = $width
     OUT = zeros(N, d)
     for b in 1:N
         q = zeros(d)
@@ -187,11 +196,14 @@ const COPY_ROWS = :(function copy_rows(X)
     end
     OUT
 end)
+# The width from Julia's `size`, and from a function with a recorded source.
+const COPY_ROWS = (copy_rows_definition(:copy_rows, :(size(X, 2))),
+                   copy_rows_definition(:copy_counted_rows, :(column_count(X))))
 
 # Which arrays a function allocated itself is a fact about its body, which a
 # compiled helper holds one call further in than a recorded one.
-@testset "a compiled helper's array copies are blocks, as a recorded one's are" begin
-    recorded, compiled = map(recorded_and_compiled(COPY_ROWS)) do copy_rows
+@testset "a compiled helper's array copies are blocks, as a recorded one's are" for definition in COPY_ROWS
+    recorded, compiled = map(recorded_and_compiled(definition)) do copy_rows
         spec = KernelSpec(:(copied(X::Matrix{Float64}) = begin
             out = copy_rows(X)
             total = sum(abs2, out)

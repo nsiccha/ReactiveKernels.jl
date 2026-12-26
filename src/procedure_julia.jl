@@ -98,6 +98,14 @@ branch!(::JuliaStatements, out, condition, yes, no) = push!(out, no === nothing 
 marked(::JuliaStatements, condition, mark::Symbol) = Expr(:call, GlobalRef(parentmodule(@__MODULE__), mark), condition)
 counted!(::JuliaStatements, out, pass, first, last, @nospecialize(T), body) =
     push!(out, Expr(:for, Expr(:(=), pass, _call(:(:), first, last)), Expr(:block, body...)))
+# The test stands at the end of a pass. After a `for` Julia would have to ask
+# whether a name that only the body assigns has a value, and no device can fail so.
+function counted_once!(t::JuliaStatements, out, pass, first, last, @nospecialize(T), body)
+    assign!(t, out, pass, first, T)
+    leave_unless!(t, body, more_than(t, last, pass))
+    assign!(t, body, pass, successor(t, pass, T), T)
+    forever!(t, out, body)
+end
 forever!(::JuliaStatements, out, body) = push!(out, Expr(:while, true, Expr(:block, body...)))
 leave_unless!(::JuliaStatements, body, condition) = push!(body, Expr(:||, condition, Expr(:break)))
 function choose!(t::JuliaStatements, out, selector, cases, site::ErrorSite, number)

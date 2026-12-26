@@ -49,6 +49,48 @@ end
     end
 end
 
+# Each cell of the inner plate returns a row as long as the outer cell's.
+@kernel function jax_rows_of_sites(ks::Vector{Float64}, ts::Vector{Vector{Float64}})
+    cells = plate(ts, Ref(ks)) do t, factors
+        sites = plate(factors) do k
+            k .* t
+        end
+        sum(sites[1]) + sum(abs2, sites[2])
+    end
+    total = sum(cells)
+    return total
+end
+@kernel function jax_records_of_sites(ks::Vector{Float64}, ts::Vector{Vector{Float64}})
+    cells = plate(ts, Ref(ks)) do t, factors
+        sites = plate(factors) do k
+            (k .* t, k)
+        end
+        (row, factor) = sites[2]
+        factor * sum(row)
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "A nested plate stacks the rows that its cells compute" begin
+    have, ks = (:ks, :ts), [0.5, -2.0]
+    total(f, ts) = sum(f, ts; init = 0.0)
+    for (kernel, gradient) in (
+            (jax_rows_of_sites, ts -> [total(sum, ts), 2ks[2] * total(t -> sum(abs2, t), ts)]),
+            (jax_records_of_sites, ts -> [0.0, 2ks[2] * total(sum, ts)]))
+        native = prepare(kernel; have, want = :total)
+        src = jax_source(kernel; have, want = :total, data = (:ts,), plate_layout = :chains)
+        if rk_jax_available()
+            for ts in ([[1.0, 2.0, 3.0], [4.0, 5.0]], [Float64[], [1.5, 4.0], [-2.0]],
+                       [[0.4, 1.0], [-0.2, 0.7]], [Float64[], Float64[]])
+                r = rk_jax_evaluate(src, "kernel", (ks, ts); prepare = :arguments, grad = true)
+                @test r.value ≈ native(ks, ts)
+                @test r.grad ≈ gradient(ts)
+            end
+        end
+    end
+end
+
 @kernel function jax_broadcast_rows(a::Float64, left::Vector{Vector{Float64}}, right::Vector{Vector{Float64}})
     terms = plate(left, right, Ref(a)) do l, r, scale
         values = plate(l, r, Ref(scale)) do i, j, x
@@ -295,7 +337,7 @@ for n in (5, 23, 97):
     traces = list(scan_lengths(jax.make_jaxpr(grad)(np.ones(7))))
     assert sorted(traces) == sorted([n + 2, n + 2, 6, 6]), traces
 """)
-            @test success(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "verify.py"))`; dir))
+            @test success(pipeline(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "verify.py"))`; dir); stdout, stderr))
         end
     else
         @test_skip false
@@ -349,7 +391,7 @@ end
         mktempdir() do dir
             path = joinpath(dir, "module.py")
             write(path, src)
-            @test success(`$RK_JAX_PYTHON $(joinpath(@__DIR__, "jax_chain_gathers.py")) $path`)
+            @test rk_jax_passes(`$(joinpath(@__DIR__, "jax_chain_gathers.py")) $path`)
         end
     else
         @test_skip "RK_JAX_PYTHON not set"

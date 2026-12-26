@@ -12,7 +12,7 @@ the end.
 ## Two entries from one kernel
 
 ```@example cppdatasplit
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel trend(x::Vector{Float64}, degree::Int64) = begin
     centre = sum(x) / length(x)

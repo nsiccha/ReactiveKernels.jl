@@ -1,5 +1,5 @@
 module JAXCholeskyTests
-using ReactiveKernels, ReactiveKernelsPPL, LinearAlgebra, Random, Test
+using ReactiveKernels, ReactiveKernelsJAX, ReactiveKernelsPPL, LinearAlgebra, Random, Test
 using DifferentiationInterface: AutoEnzyme, gradient
 import Enzyme
 include("jax_python.jl")

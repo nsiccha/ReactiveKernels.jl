@@ -10,7 +10,7 @@ module SummedPlateFactorsTest
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
 using InteractiveUtils: InteractiveUtils
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    normal, laplace, cauchy, logistic, student_t, lognormal, uniform
+    normal, laplace, cauchy, logistic, student_t, lognormal, uniform, _scaled_residual
 include("type_stability_audit.jl")
 using .TypeStabilityAudit: findings, ad_call_findings
 
@@ -761,6 +761,173 @@ end
     @test prepare(cell_scale)(y, mu, s) ≈ prepare(cell_scale; simplify = false)(y, mu, s) rtol = 1e-14
 end
 
+# A fixed-point number is a whole number inside and its largest value is finite. That of a
+# number with its slope is not.
+struct Hundredths <: Real
+    i::Int8
+end
+struct Sloped <: Real
+    value::Float64
+    slope::Float64
+end
+Sloped(x::Real) = Sloped(x, 0.0)
+Base.Float64(x::Hundredths) = x.i / 100
+Base.promote_rule(::Type{Hundredths}, ::Type{Float64}) = Float64
+Base.promote_rule(::Type{Sloped}, ::Type{<:Union{Int,Float64}}) = Sloped
+Base.:+(x::Hundredths, y::Hundredths) = Hundredths(x.i + y.i)
+Base.:-(x::Hundredths, y::Hundredths) = Hundredths(x.i - y.i)
+Base.:*(x::Hundredths, y::Hundredths) = Hundredths((Int(x.i) * y.i ÷ 100) % Int8)
+Base.:+(x::Sloped, y::Sloped) = Sloped(x.value + y.value, x.slope + y.slope)
+Base.:*(x::Sloped, y::Sloped) = Sloped(x.value * y.value, x.value * y.slope + x.slope * y.value)
+Base.:<(x::Hundredths, y::Hundredths) = x.i < y.i
+Base.:<(x::Sloped, y::Sloped) = x.value < y.value
+Base.isfinite(::Hundredths) = true
+Base.isfinite(x::Sloped) = isfinite(x.value)
+for (T, largest) in ((Hundredths, :(typemax(Int8))), (Sloped, Inf))
+    @eval Base.zero(::Type{$T}) = $T(0)
+    @eval Base.typemax(::Type{$T}) = $T($largest)
+end
+const WHOLE_LARGE, WHOLE_BYTE = 4_000_000_000_000_000_000, 0x80
+# Whole numbers wrap around: `0xff + 0x03` is `0x02`. What the cells share cannot leave a
+# sum or product of them, and no such sum or product may be formed. A name, the cell's
+# value over the entries `i` of `x` and `j` of `y`, with `s`, `a` and `b` shared.
+const WHOLE_FORMS = (
+    (:add, :(i + s)), (:sub, :(i - s)), (:sub_from, :(s - i)), (:mul, :(i * s)), (:scaled_add, :(a * (i + s))),
+    (:scaled_sub, :(a * (i - s))), (:scaled_mul, :(0.5 * (i * s))), (:over_shared, :(i / s)), (:over_float, :(i / a)),
+    (:float_add, :(a + i)), (:float_mul, :(a * i)), (:negated, :(a + -i)), (:negated_abs, :(a + abs(-i))),
+    (:square, :(a - (0.5 * i)^2)), (:square_over, :(-0.5 * (i / a)^2 - a)),
+    (:dotted_square, :(a - Base.literal_pow(^, 0.5 * i, Val(2)))), (:abs2_over, :(abs2(i / a))),
+    (:product, :((a * i) * (a * i))), (:named, :(begin u = i + s; v = a * u; v - b end)),
+    (:chosen, :(a * (i > 2 ? i + s : i))), (:literal, :(a + (0x80 * i) * 0x02)),
+    # Operations that the pass would form: `a * (i + j)`, `i - j`, `i + j` and `-j`.
+    (:common_factor, :(a * i + a * j)), (:around_shared, :((i + a) - j)), (:two_terms, :((a + i) + (b + j))),
+    (:two_factors, :(b + (a * i - j))), (:pair, :(a * (i + j))),
+    # Constants, which stand in the cell as they are, and a literal that `_spf_plate` multiplies by.
+    (:large_constant, :(a * i + WHOLE_LARGE)), (:byte_constant, :(a * i - WHOLE_BYTE)),
+    (:literal_factor, :(10 * (i - a))), (:byte_factor, :((i + a) * 0x02)),
+    # The first step of three is one of whole numbers, the call is not.
+    (:three_factors, :(0x02 * i * a)), (:three_factors_int, :(10 * i * a)), (:three_terms, :(i + 0x07 + a)),
+    # A law's residual times the reciprocal of its shared log scale leaves on a path of its own.
+    (:log_scaled, :(_scaled_residual(b * (i - s), a)^2 - a)))
+for (name, cell) in WHOLE_FORMS
+    @eval $(Symbol(:cell_, name))(i, j, s, a, b) = $cell
+end
+# The form with the types of `x` and `s` stated: a plate whose types the kernel does not
+# state keeps its loop in any case.
+function whole_kernel(name, x, s)
+    cell = last(WHOLE_FORMS[findfirst(form -> first(form) === name, WHOLE_FORMS)])
+    full = gensym(name)
+    @eval @kernel $full(x::$(typeof(x)), y::$(typeof(x)), s::$(typeof(s)), a::Float64, b::Float64) = begin
+        rows = plate(x, y) do i, j
+            $cell
+        end
+        total = sum(rows)
+        return total
+    end
+    getglobal(@__MODULE__, full)
+end
+@kernel literals_that_wrap(x::Vector{Float64}, a::Float64) = begin
+    rows = plate(x) do xi
+        (a * xi * 0x80) * 0x02 + 0xff + 0x01
+    end
+    total = sum(rows)
+    return total
+end
+# A date: a whole number inside, and no `Number`.
+struct Instant
+    milliseconds::Int
+end
+struct Span
+    milliseconds::Int
+end
+Base.:-(a::Instant, b::Instant) = Span(a.milliseconds - b.milliseconds)
+Base.:/(a::Span, b::Span) = a.milliseconds / b.milliseconds
+@kernel since_an_instant(t::Vector{Instant}, t0::Instant, a::Float64) = begin
+    rows = plate(t) do ti
+        a * ((ti - t0) / Span(1000))
+    end
+    total = sum(rows)
+    return total
+end
+# Times in nanoseconds since 1970: no sum of them overflows as a `Float64`, and none has a digit
+# left of `t - t0` once `n * t0` is taken from it.
+@kernel since_1970(t::Vector{Int}, t0::Int, a::Float64) = begin
+    rows = plate(t) do ti
+        a * (ti - t0)
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+# The loops that are left once Julia has compiled the program for these types.
+function _compiled_loops(k, args...)
+    k(args...)
+    code = only(InteractiveUtils.code_typed(ReactiveKernels.RuntimeGeneratedFunctions.generated_callfunc,
+        Tuple{typeof(k.f.native),typeof(k.constants),typeof(k.callables),map(typeof, args)...})).first.code
+    count(i -> code[i] isa Core.GotoNode && code[i].label <= i || code[i] isa Core.GotoIfNot && code[i].dest <= i, eachindex(code))
+end
+
+@testset "whole numbers stay in their cells" begin
+    whole = Any[UInt8[250, 3, 255] => 0x03, Int8[100, 3, -100] => Int8(60), Int16[32000, 3, -32000] => Int16(900),
+        UInt16[65000, 3, 1] => 0x0900, Int32[typemax(Int32), 3, 5] => Int32(2), [typemax(Int), 3, 5] => 2,
+        Hundredths.([90, 10, 100]) => Hundredths(40), BitVector([1, 0, 1]) => true, Bool[1, 0, 1] => true,
+        Complex{Int8}[100, 3im, 1] => Complex{Int8}(50),
+        # One of the two is no whole number.
+        [0.5, -1.0, 2.0] => 3, UInt8[250, 3, 255] => 1.5, [0.5, -1.0, 2.0] => 1.5]
+    # Each form for bytes and for `Int` beyond its range, and five of them for every kind.
+    every = (:scaled_add, :scaled_mul, :square, :common_factor, :around_shared)
+    @testset "$name" for (name, _) in WHOLE_FORMS
+        cell = getglobal(@__MODULE__, Symbol(:cell_, name))
+        for (x, s) in (name in every ? whole : whole[[1, 6]])
+            y = typeof(x)(reverse(x))
+            k = Base.invokelatest(prepare, whole_kernel(name, x, s))
+            # Literals that wrap around are told from the source alone.
+            @test _factored(k) == (name !== :literal)
+            value, expected = k(x, y, s, 0.7, 1.3), sum(cell(i, j, s, 0.7, 1.3) for (i, j) in zip(x, y))
+            @test value ≈ expected rtol = 1e-13
+            @test typeof(value) === typeof(expected)
+            @test iszero(k(x[1:0], y[1:0], s, 0.7, 1.3))
+        end
+    end
+    @test prepare(literals_that_wrap)([0.5, 2.0], 0.3) ≈ sum((0.3 * xi * 0x80) * 0x02 + 0xff + 0x01 for xi in (0.5, 2.0)) rtol = 1e-13
+    @testset "$rows times since 1970" for rows in (3, 10, 1000)
+        t0 = 1_766_707_200_000_000_000
+        @test prepare(since_1970)(collect(t0 .+ 37 .* (1:rows)), t0, 1e-3) ≈ 0.037 * rows * (rows + 1) / 2 rtol = 1e-13
+    end
+    @test prepare(since_an_instant)(Instant.([5000, 7000, 11000]), Instant(2000), 0.5) == 8.5
+    # The factored loop is compiled where no whole number is moved, and only there.
+    floats, bytes = [0.5, -1.0, 2.0], UInt8[250, 3, 255]
+    hundredths, sloped = Hundredths.([90, 10, 100]), Sloped.([0.5, -1.0, 2.0], [1.0, 0.5, 2.0])
+    @testset "$name of $(eltype(x)) and $(typeof(s))" for (name, x, s, loops) in ((:scaled_add, floats, 1.5, 2),
+            (:scaled_add, bytes, 1.5, 2), (:scaled_add, bytes, 0x03, 1), (:float_mul, bytes, 0x03, 2),
+            (:scaled_add, hundredths, Hundredths(40), 1), (:float_mul, hundredths, Hundredths(40), 2),
+            (:scaled_add, sloped, Sloped(1.5, 1.0), 2), (:scaled_add, Rational{Int8}[1//2, 3, 27], Rational{Int8}(1//2), 1),
+            (:square, floats, 1.5, 2), (:dotted_square, floats, 1.5, 2), (:dotted_square, bytes, 1.5, 1),
+            (:scaled_add, Union{Missing,Float64}[0.5, -1.0, 2.0], 1.5, 1),
+            (:literal_factor, floats, 1.5, 2), (:three_factors, floats, 1.5, 2),
+            (:literal_factor, bytes, 1.5, 1), (:three_factors, bytes, 1.5, 1), (:byte_constant, floats, 1.5, 1))
+        spec = whole_kernel(name, x, s)
+        k, own = Base.invokelatest(prepare, spec), Base.invokelatest(prepare, spec; simplify = false)
+        @test _compiled_loops(k, x, x, s, 0.7, 1.3) == loops * _compiled_loops(own, x, x, s, 0.7, 1.3)
+    end
+    # `100 * 2` throws for a numerator of 8 bits. The pass would form `100 + 100`, where the cell
+    # throws nothing, and take `s` out of `100 + 1//2`, where the cell throws.
+    x, s = Rational{Int8}[1//2, 100, 27], Rational{Int8}(1//2)
+    summed(name) = Base.invokelatest(prepare, whole_kernel(name, x, s))
+    @test summed(:common_factor)(x, reverse(x), s, 0.7, 1.3) ≈ 2 * 0.7 * 127.5 rtol = 1e-13
+    @test_throws OverflowError summed(:scaled_add)(x, reverse(x), s, 0.7, 1.3)
+    # A total that can be `missing` starts without a number and runs the plate's own loop in any case.
+    x = Union{Missing,Float64}[0.5, missing, 2.0]
+    @test ismissing(Base.invokelatest(prepare, whole_kernel(:scaled_add, x, 1.5))(x, x, 1.5, 0.7, 1.3))
+    # A floating-point factor may leave such a sum, as the whole numbers beside it are added
+    # up as floating-point numbers: 25,000 for the bytes, and five times the largest `Int`.
+    @testset "$name of $(length(x)) $(eltype(x))" for name in (:float_mul, :over_float), x in (fill(0xfa, 100), fill(typemax(Int), 5))
+        s, spec = first(x), whole_kernel(name, x, first(x))
+        k, own = Base.invokelatest(prepare, spec), Base.invokelatest(prepare, spec; simplify = false)
+        @test _compiled_loops(k, x, x, s, 0.7, 1.3) == 2 * _compiled_loops(own, x, x, s, 0.7, 1.3)
+        @test k(x, x, s, 0.7, 1.3) ≈ length(x) * (name === :float_mul ? 0.7 * Float64(s) : Float64(s) / 0.7) rtol = 1e-13
+    end
+end
+
 @testset "index runs group the factored cells" begin
     q = [0.1, -0.4, 0.3]
     idx = repeat([1, 2, 3], inner = 16)
@@ -1083,6 +1250,315 @@ end
         prepare(shared_normal; bound = (; y = Y))
     end
     @test _factored(k)
+end
+
+# A cell that is one block, with a line that nothing reads. Julia runs the
+# line, and so does the kernel's own loop: with a negative `y` both throw. The
+# factored loop bound the name and left the line out, so with the rewrites on
+# the kernel returned 0.375 for the data below (measured on 0.2.342).
+@kernel block_unread_root(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(yi * q[1])
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+_unread_root(a) = sqrt(a)
+@kernel block_unread_call(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = _unread_root(yi * q[1])
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# The same block with a line that cannot throw.
+@kernel block_unread_product(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = yi * q[1]
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+
+@testset "the factored sum keeps a block's unread line that throws" begin
+    y, q = [0.5, -1.0, 2.0], [1.5, 0.25]
+    positive = abs.(y)
+    @testset "$name" for (name, spec) in (("sqrt", block_unread_root),
+                                          ("a function of the author's", block_unread_call))
+        k = prepare(spec)
+        literal = prepare(spec; simplify = false)
+        @test_throws DomainError k(y, q)
+        @test_throws DomainError literal(y, q)
+        # The shared factor still leaves the sum.
+        @test _factored(k)
+        @test k(positive, q) ≈ literal(positive, q) ≈ 0.25 * sum(positive)
+        @test k(Float64[], q) == literal(Float64[], q) == 0.0
+    end
+    k = prepare(block_unread_product)
+    @test _factored(k)
+    @test k(y, q) ≈ prepare(block_unread_product; simplify = false)(y, q) ≈ 0.375
+end
+
+# Lines that are read, but not by code that every cell runs. Julia computes
+# each line for every cell, so each kernel throws for a negative `y` (the
+# third for a negative `q[1]`). The factored loop computed the line only where
+# it was read, and returned a number.
+# Read in an arm of a cell's own condition.
+@kernel line_read_in_an_arm(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(yi * q[1])
+            q[2] * (yi > 0 ? t : 0.0)
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# Read behind a shared condition, which the factored loop assumes to be false.
+@kernel line_read_behind_and(y::Vector{Float64}, q::Vector{Float64}, s::Float64) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(yi * q[1])
+            w = (s == 0 && t > 1) ? 1.0 : q[2]
+            yi * w
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# A line that the cells share, read in the arm that the factored loop does not assume.
+@kernel shared_line_in_the_other_arm(y::Vector{Float64}, q::Vector{Float64}, s::Float64) = begin
+    rows = plate(y) do yi
+        begin
+            t = sqrt(q[1])
+            s > 0 ? yi * q[2] : t
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# The same lines as statements of the cell, without a block around them. A
+# statement of a cell is a recipe: where nothing reads it, nobody computes it,
+# with and without `simplify`, so `statement_unread` and
+# `shared_statement_unread` throw for no input. One that an arm reads is
+# computed for every cell.
+@kernel statement_unread(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(yi * q[1])
+        yi * q[2]
+    end
+    total::Float64 = sum(rows)
+end
+@kernel statement_read_in_an_arm(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(yi * q[1])
+        q[2] * (yi > 0 ? t : 0.0)
+    end
+    total::Float64 = sum(rows)
+end
+@kernel shared_statement_unread(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(q[1])
+        yi * q[2]
+    end
+    total::Float64 = sum(rows)
+end
+# An unread line inside an arm: a cell computes it only where it takes the arm.
+@kernel arm_unread_product(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        q[2] * (yi > 0 ? (begin t = yi * q[1]; yi end) : 0.0)
+    end
+    total::Float64 = sum(rows)
+end
+@kernel arm_unread_root(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        q[2] * (yi > 0 ? yi : (begin t = sqrt(yi); 0.0 end))
+    end
+    total::Float64 = sum(rows)
+end
+
+@testset "the factored sum computes a line that only some cells read" begin
+    y, q = [0.5, -1.0, 2.0], [1.5, 0.25]
+    positive = abs.(y)
+    # The kernel as written (`simplify = false`) decides what is right.
+    both(spec, args...) = (prepare(spec)(args...), prepare(spec; simplify = false)(args...))
+    function thrown(k, args...)
+        try
+            k(args...)
+        catch err
+            return typeof(err)
+        end
+        nothing
+    end
+    throws(spec, args...) = thrown(prepare(spec), args...) === DomainError &&
+        thrown(prepare(spec; simplify = false), args...) === DomainError
+
+    @testset "$name" for (name, spec, expected) in (
+            ("a block's line read in an arm", line_read_in_an_arm, 0.25 * sum(sqrt.(1.5 .* positive))),
+            ("a statement read in an arm", statement_read_in_an_arm, 0.25 * sum(sqrt.(1.5 .* positive))))
+        @test throws(spec, y, q)
+        ours, written = both(spec, positive, q)
+        @test ours ≈ written ≈ expected
+        @test both(spec, Float64[], q) == (0.0, 0.0)
+        @test _factored(prepare(spec))
+    end
+
+    @testset "read behind a shared condition" begin
+        # `s == 0` is false, as the factored loop assumes: the line is not read.
+        @test throws(line_read_behind_and, y, q, 1.0)
+        ours, written = both(line_read_behind_and, positive, q, 1.0)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+        # `s == 0` holds: the plate's own loop runs and reads the line.
+        @test throws(line_read_behind_and, y, q, 0.0)
+        ours, written = both(line_read_behind_and, positive, q, 0.0)
+        @test ours ≈ written ≈ sum(yi * (sqrt(1.5yi) > 1 ? 1.0 : 0.25) for yi in positive)
+        @test both(line_read_behind_and, Float64[], q, 1.0) == (0.0, 0.0)
+        @test _factored(prepare(line_read_behind_and))
+    end
+
+    @testset "a shared line" begin
+        negative = [-1.5, 0.25]
+        for s in (1.0, -1.0)
+            @test throws(shared_line_in_the_other_arm, positive, negative, s)
+            # Without a cell nothing computes the line.
+            @test both(shared_line_in_the_other_arm, Float64[], negative, s) == (0.0, 0.0)
+        end
+        ours, written = both(shared_line_in_the_other_arm, y, q, 1.0)
+        @test ours ≈ written ≈ 0.25 * sum(y)
+        ours, written = both(shared_line_in_the_other_arm, y, q, -1.0)
+        @test ours ≈ written ≈ 3 * sqrt(1.5)
+        @test _factored(prepare(shared_line_in_the_other_arm))
+    end
+
+    @testset "a statement that nothing reads is not computed" begin
+        negative = [-1.5, 0.25]
+        for (spec, args) in ((statement_unread, (y, q)), (shared_statement_unread, (y, q)),
+                             (shared_statement_unread, (positive, negative)))
+            ours, written = both(spec, args...)
+            @test ours ≈ written ≈ args[2][2] * sum(args[1])
+            @test _factored(prepare(spec))
+        end
+        @test both(statement_unread, Float64[], q) == (0.0, 0.0)
+    end
+
+    @testset "an unread line inside an arm" begin
+        # The shared factor still leaves the sum.
+        @test _factored(prepare(arm_unread_product))
+        ours, written = both(arm_unread_product, y, q)
+        @test ours ≈ written ≈ 0.25 * 2.5
+        # The line throws only for a cell that takes its arm.
+        @test _factored(prepare(arm_unread_root))
+        @test throws(arm_unread_root, y, q)
+        ours, written = both(arm_unread_root, positive, q)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+    end
+end
+
+# A line that only gives a statement of the cell another name: `t = x` reads
+# `x`, and nothing reads `t`. The statement was lost with it.
+@kernel renamed_statement_unread(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        x = sqrt(yi * q[1])
+        begin
+            t = x
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# The same with `let`, as an inlined recipe binds its arguments, and with the
+# new name read only behind a shared condition.
+@kernel renamed_statement_behind_and(y::Vector{Float64}, q::Vector{Float64}, s::Float64) = begin
+    rows = plate(y) do yi
+        x = sqrt(yi * q[1])
+        let t = x
+            w = (s == 0 && t > 1) ? 1.0 : q[2]
+            yi * w
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# Two lines with one name and one value: a read of the second is no read of the first.
+@kernel line_named_again(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        t = sqrt(yi * q[1])
+        let t = t
+            yi * q[2]
+        end
+    end
+    total::Float64 = sum(rows)
+end
+# An arm sets a name of the cell again, and code behind the arm reads it. The
+# cell is one block: as statements of the cell, `@kernel` refuses the second
+# assignment, because a cell's statements are recipes.
+@kernel name_set_again_in_a_block(y::Vector{Float64}, q::Vector{Float64}) = begin
+    rows = plate(y) do yi
+        begin
+            t = yi
+            u = if yi > 0
+                t = 2.0 * yi
+                t * q[1]
+            else
+                0.0
+            end
+            q[2] * (t + u)
+        end
+    end
+    total::Float64 = sum(rows)
+end
+
+@testset "a line that gives a statement another name; a name that an arm sets again" begin
+    y, q = [0.5, -1.0, 2.0], [1.5, 0.25]
+    positive = abs.(y)
+    both(spec, args...) = (prepare(spec)(args...), prepare(spec; simplify = false)(args...))
+    function thrown(k, args...)
+        try
+            k(args...)
+        catch err
+            return typeof(err)
+        end
+        nothing
+    end
+    throws(spec, args...) = thrown(prepare(spec), args...) === DomainError &&
+        thrown(prepare(spec; simplify = false), args...) === DomainError
+
+    @testset "$name" for (name, spec) in (("in a block", renamed_statement_unread),
+                                          ("the same name again", line_named_again))
+        @test throws(spec, y, q)
+        ours, written = both(spec, positive, q)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+        @test both(spec, Float64[], q) == (0.0, 0.0)
+        @test _factored(prepare(spec))
+    end
+
+    @testset "in a `let`, read behind a shared condition" begin
+        @test throws(renamed_statement_behind_and, y, q, 1.0)
+        ours, written = both(renamed_statement_behind_and, positive, q, 1.0)
+        @test ours ≈ written ≈ 0.25 * sum(positive)
+        @test throws(renamed_statement_behind_and, y, q, 0.0)
+        ours, written = both(renamed_statement_behind_and, positive, q, 0.0)
+        @test ours ≈ written ≈ sum(yi * (sqrt(1.5yi) > 1 ? 1.0 : 0.25) for yi in positive)
+        @test both(renamed_statement_behind_and, Float64[], q, 1.0) == (0.0, 0.0)
+        @test _factored(prepare(renamed_statement_behind_and))
+    end
+
+    # The factored sum went on with the value the name had in front of the arm:
+    # 1.5 where 1.875 is right. Such a cell keeps its own loop.
+    @testset "an arm sets a name again" begin
+        spec = name_set_again_in_a_block
+        ours, written = both(spec, [0.5, 1.0], q)
+        @test ours ≈ written ≈ 1.875
+        # No cell takes the arm.
+        ours, written = both(spec, [-0.5, -1.0], q)
+        @test ours ≈ written ≈ -0.375
+        ours, written = both(spec, y, q)
+        @test ours ≈ written ≈ 0.25 * (2.5 - 1.0 + 10.0)
+        @test both(spec, Float64[], q) == (0.0, 0.0)
+        @test !_factored(prepare(spec))
+    end
 end
 
 end

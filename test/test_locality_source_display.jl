@@ -59,11 +59,20 @@ end
     # More than two operands are nested from the left, as Julia reads them.
     @test shown(:((+).(a, (*).(b, x), c))) == "(a .+ b .* x) .+ c"
     # These keep the call form: one operand, a splat, a keyword, an operator
-    # without a dotted spelling, and a call that is no operator.
-    for kept in (:((-).(x)), :((+).(a...)), :((≈).(a, b; atol = 1)), :((:).(a, b)),
+    # without a dotted spelling, and a call that is no operator. A dot in front
+    # of `..` would spell `...`.
+    for kept in (:((-).(x)), :((+).(a...)), :((+).(a, b...)), :((+).(a, b; k = 1)),
+                 :((≈).(a, b; atol = 1)), :((:).(a, b)), :((..).(a, b)),
                  :(f.(a, b)), :(a.b))
         @test shown(kept) == string(kept)
     end
+    # Below another macro's call and in quoted code the two spellings can mean
+    # different things, so the record is shown as it is: `@fastmath (+).(a, b)`
+    # runs `add_fast.(a, b)`, and `@fastmath a .+ b` runs the plain sum.
+    @test shown(:(@fastmath (+).(a, b))) == "@fastmath (+).(a, b)"
+    @test shown(:(y = @fastmath((+).(a, (-).(b, c))))) == "y = @fastmath((+).(a, (-).(b, c)))"
+    @test shown(Expr(:call, :f, Expr(:quote, :((+).(a, b))), :((-).(a, b)))) ==
+          "f(:((+).(a, b)), a .- b)"
     # The shown form computes what the recorded form computes.
     for source in (:((+).(exp.([1.0, 2.0]), 0.5)),
                    :((+).([1.0, 2.0], (*).([3.0, 5.0], 0.5), 2.0)),

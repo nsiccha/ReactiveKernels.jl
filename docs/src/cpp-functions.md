@@ -5,7 +5,7 @@ place (0.2.8 and later): `v -> a * v`, a call's `do` block or
 `function (v) … end`.
 
 ```@example cpp-functions
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel apply_each(f, x) = begin
     y = plate(eachindex(x)) do i
@@ -41,6 +41,13 @@ holds another value. It also names a body that assigns a local of the scope
 around it, a destructured, optional, keyword or splatted parameter, and a call
 with other argument counts or types than the function declares.
 
+From 0.2.336 a local function with a name may have default arguments and keywords, as in
+`g(a, p = 2a; q = 1.0) = a * p + q`. In a kernel, define it within the value that calls it,
+`y = let … end`: written directly in the kernel's body, it is a method of the kernel. A
+default is computed at the call, from the arguments before it. The name needs one
+definition, and every use of it must be a call after that: for `map(g, x)`, write
+`map(a -> g(a), x)`.
+
 ## Dispatch tags and plain helpers
 
 A struct without fields, such as `Val{:+}()` or a package's `struct Columns
@@ -66,13 +73,18 @@ function: its callee is a global of a module the scope's type names
 (`getglobal(M, name)`), and it passes its trailing arguments on with
 `f(args...)`. `@traceable` and provided sources come first, and a function of
 Julia, a standard library or ReactiveKernels keeps its own translation. A loop
-or an exception handler, a closure or struct built field by field in the
-lowered code, and a helper that calls itself with the same argument types
-raise `CppEmissionError`: author such a helper with `@traceable`, or supply its
-source with a provider. In the exception runtime, so does a Vararg helper that
+or an exception handler, and a closure or struct built field by field in the
+lowered code raise `CppEmissionError`: author such a helper with `@traceable`, or
+supply its source with a provider. In the exception runtime, so does a Vararg helper that
 reads its trailing arguments as one tuple holding an array, as the literal
 `(x, a)` does; one that reads them at literal positions (`args[2]`) or only
 passes them on to a function that never reads them translates.
+
+A helper that calls itself is written once per call, so its argument types have
+to end the recursion, as they do for `f(x, a, rest...)` that calls
+`f(x, rest...)`. A helper that only a value ends, such as a count that reaches
+zero, raises `CppEmissionError`, with or without `@traceable`. Write a loop
+instead.
 
 ## Symbols
 

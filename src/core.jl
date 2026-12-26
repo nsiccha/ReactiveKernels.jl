@@ -4,6 +4,12 @@
 # consulted inside a prepared kernel (see codegen.jl); the hot path sees only
 # ordinary Julia values.
 
+# What stores elements that its fields do not name. A walk over the objects that
+# a value holds reads these by index. Since Julia 1.11 a dictionary or a set
+# keeps its entries in a `Memory`, not in an `Array`.
+const _ElementStorage = @static isdefined(Core, :GenericMemory) ?
+    Union{Array,Core.GenericMemory} : Array
+
 # Every `Value` has an identity independent of its name or of any particular
 # graph. Identity must not depend solely on the name (gist §5), so two values
 # may share a name yet remain distinct.
@@ -154,7 +160,17 @@ valtype(::Value{T}) where {T} = T
 
 Base.:(==)(a::Value, b::Value) = a.id == b.id
 Base.hash(v::Value, h::UInt) = hash(v.id, hash(:ReactiveKernelsValue, h))
-Base.show(io::IO, v::Value{T}) where {T} = print(io, v.name, "::", T)
+# The name as Julia source writes it: a generated or scoped one is `var"…"`.
+Base.show(io::IO, v::Value{T}) where {T} =
+    (Base.show_unquoted(io, v.name); print(io, "::", T))
+
+# The boundary of a kernel, as each kernel type's `show` writes it:
+# `x, var"lp.scale" -> lp`, or `() -> lp` without inputs. A program can hold a
+# kernel, so what `show` prints for one parses.
+function _show_boundary(io::IO, have, want)
+    source(names) = join((sprint(Base.show_unquoted, name) for name in names), ", ")
+    print(io, isempty(have) ? "()" : source(have), " -> ", source(want))
+end
 
 struct _NoKernelSource end
 const _NO_KERNEL_SOURCE = _NoKernelSource()
@@ -177,7 +193,9 @@ end
 
 A pure computation mapping input graph values to one or more output graph
 values via `op`. RK does not inspect `op` to prove purity: registering an
-ordinary recipe asserts this contract. Set `effectful=true` when the operation
+ordinary recipe asserts this contract. One departure is seen and repaired: a
+native program gives an `op` that writes into an input a copy of it, where the
+write is in a recorded source or behind a name that ends in `!`. Set `effectful=true` when the operation
 is known not to satisfy it; effectful operations are rejected by the stateless
 planner and therefore cannot enter a prepared kernel or plate. `cost` is a
 deterministic planning hint (not measured runtime). `cse_key`, when
@@ -2248,6 +2266,16 @@ end
     :(Base.@inline getfield(branch, :call)($(forwarded...)))
 end
 
+# A `_KernelBranch` as plain data, which a graphics card can hold (`_without_plans`):
+# what generated code reads and calls, without the two graphs that only lowering reads.
+struct _PlainBranch{F,C,T,E}
+    call::F
+    condition::C
+    then_arm::T
+    else_arm::E
+end
+@inline (branch::_PlainBranch)(args::Vararg{Any,N}) where {N} = Base.@inline getfield(branch, :call)(args...)
+
 """
     _KernelSplit{S}(call, wholes, splits, root)
 
@@ -2389,7 +2417,7 @@ function _branch_call_body(b, @nospecialize(B), P, path)
     end
 end
 function _branch_arm_body(arm, @nospecialize(A), P, path)
-    if A <: _KernelBranch && fieldtype(A, :call) <: _KernelBranchCall
+    if A <: Union{_KernelBranch,_PlainBranch} && fieldtype(A, :call) <: _KernelBranchCall
         return _branch_call_body(:(getfield($arm, :call)), fieldtype(A, :call), P, path)
     end
     :(Base.@inline $arm($((:(getfield(args, $i)) for i in P)...)))
@@ -2816,7 +2844,7 @@ struct _AuthoredInputCheck{T,Name} end
 Base.@nospecializeinfer Base.:(==)(@nospecialize(a::_AuthoredInputCheck),
                                    @nospecialize(b::_AuthoredInputCheck)) = a === b
 Base.show(io::IO, ::_AuthoredInputCheck{T,Name}) where {T,Name} =
-    print(io, "@kernel argument :", Name, "::", T)
+    (print(io, "@kernel argument "); Base.show_unquoted(io, QuoteNode(Name)); print(io, "::", T))
 @inline function (check::_AuthoredInputCheck{T})(value) where {T}
     value isa T || throw(MethodError(check, (value,)))
     nothing
@@ -2827,6 +2855,10 @@ end
 struct _AuthoredCallCheck{Types,Names}
     body::Tuple
 end
+# The function of an input check as a program holds it: without the `body` of a
+# call's check, which only planning reads. `code_expr` then shows the check that
+# runs, and its text holds no value of the graph.
+_program_check(@nospecialize(f)) = f isa _AuthoredCallCheck ? typeof(f)(()) : f
 # The checks an authored check makes, one for each argument, in argument order.
 _authored_argument_checks(check::_AuthoredInputCheck) = Any[check]
 _authored_argument_checks(::_AuthoredCallCheck{Types,Names}) where {Types,Names} =
@@ -3071,8 +3103,15 @@ end
 # `any(f, want)` reached LinearAlgebra's `any` of a transposed matrix, so
 # SparseArrays' `_any` for its matrices, loaded with RKPPL, invalidated the
 # image's `_kernel_constructed_endpoint` (todo 0rb1oyw).
-Base.@nospecializeinfer _value_vector(@nospecialize(vs)) =
-    collect(Value, _value_iter(vs))::Vector{Value}
+# A loop: `collect` also asks the untyped list for its `IteratorSize`, which
+# SparseArrays extends.
+Base.@nospecializeinfer function _value_vector(@nospecialize(vs))
+    list = Value[]
+    for v in _value_iter(vs)
+        push!(list, v::Value)
+    end
+    list
+end
 
 Base.@nospecializeinfer function _bound_list(@nospecialize(bound))
     bound isa Tuple && nfields(bound) > 0 || return bound

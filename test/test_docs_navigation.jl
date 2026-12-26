@@ -1,8 +1,6 @@
 using Test
 
+# `docs/lint.jl` checks the pages as it is loaded, and throws an error that lists every problem.
 @testset "documentation source contracts" begin
-    docs = joinpath(@__DIR__, "..", "docs")
-    include(joinpath(docs, "pages.jl"))
-    include(joinpath(docs, "lint.jl"))
-    @test !isempty(lint_docs(SITE_PAGES; root=docs))
+    @test include(joinpath(@__DIR__, "..", "docs", "lint.jl")) === nothing
 end

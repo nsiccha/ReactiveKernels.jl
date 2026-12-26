@@ -15,7 +15,7 @@ module FactorizationFailureTests
 # whose failure is `ArgumentError`, factored by the `_cholesky_lower` that
 # ReactiveKernelsPPL's laws call.
 
-using ReactiveKernels, Test, Libdl, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, LinearAlgebra
 import ReactiveKernelsJS
 using ReactiveKernels: FactorizationFailure, NumericalFailure, ODESolveFailure,
     cpp_source, js_source, js_run
@@ -193,10 +193,10 @@ port(x::Matrix{Float64}) = MatrixIn(pointer(x), size(x)...)
 port(x::Vector{Float64}) = VectorIn(pointer(x), length(x))
 
 @testset "C++: status 11 and rk_cpp::factorization_failure" begin
-    @test ReactiveKernels._cpp_exception_info(FactorizationFailure) ==
+    @test ReactiveKernelsCpp._cpp_exception_info(FactorizationFailure) ==
           (11, "rk_cpp::factorization_failure")
     # The R and WebAssembly bindings name each status (index status + 1).
-    @test ReactiveKernels._CPP_STATUS_MEANINGS[10:12] ==
+    @test ReactiveKernelsCpp._CPP_STATUS_MEANINGS[10:12] ==
           ("ODE solve failure", "authored error", "factorization failure")
     portable = cpp_source(factored_density; want = :total, name = :factored, runtime = :portable)
     before = cpp_source(argument_density; want = :total, name = :before, runtime = :portable)

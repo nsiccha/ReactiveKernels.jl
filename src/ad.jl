@@ -888,6 +888,7 @@ _ad_na_empty_array(::Type{A}) where {A<:Array} = A(undef, ntuple(_ -> 0, ndims(A
 # new one is found. `buffers` holds the steps whose buffers each local may be
 # (`_ad_na_buffers`), and `stored` every step whose buffer some statement writes,
 # with active values or not: its seeded value holds what those statements wrote.
+# `effects` holds what the called functions were found to write (`_call_effect`).
 struct _ADNASlots
     elided::Set{Int}
     inactive::Dict{Int,BitSet}
@@ -895,13 +896,14 @@ struct _ADNASlots
     writes::Set{Int}
     buffers::Dict{Symbol,Set{Int}}
     stored::Set{Int}
+    effects::Any
 end
-_ADNASlots(written::Set{Int}, buffers::Dict{Symbol,Set{Int}}, stored::Set{Int}) =
-    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), written, Set{Int}(), buffers, stored)
+_ADNASlots(written::Set{Int}, buffers::Dict{Symbol,Set{Int}}, stored::Set{Int}, effects) =
+    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), written, Set{Int}(), buffers, stored, effects)
 # A trial walk's own cache decisions, recording the same writes.
 _ad_na_trial_slots(slots::_ADNASlots) =
     _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), slots.written, slots.writes, slots.buffers,
-               slots.stored)
+               slots.stored, slots.effects)
 
 # The steps whose buffers each local of a program may be, or share memory with,
 # over all its assignments whatever their order: a step's own result, and for
@@ -954,13 +956,13 @@ function _ad_na_reached!(reached::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node
 end
 # Every step whose buffer a statement of the program may write.
 Base.@nospecializeinfer function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}},
-        @nospecialize(node), @nospecialize(ops::Tuple))
+        @nospecialize(node), @nospecialize(ops::Tuple), effects)
     node isa Expr || return stored
-    for target in _ad_na_write_targets(node, ops)
+    for target in _ad_na_write_targets(node, ops, effects)
         _ad_na_reached!(stored, buffers, target, length(ops))
     end
     for arg in node.args
-        _ad_na_stored!(stored, buffers, arg, ops)
+        _ad_na_stored!(stored, buffers, arg, ops, effects)
     end
     stored
 end
@@ -968,22 +970,33 @@ end
 # The steps whose buffers `node` may write, when the active input reaches it.
 Base.@nospecializeinfer function _ad_na_writes!(slots::_ADNASlots, node::Expr,
         @nospecialize(ops::Tuple))
-    for target in _ad_na_write_targets(node, ops)
+    for target in _ad_na_write_targets(node, ops, slots.effects)
         _ad_na_reached!(slots.writes, slots.buffers, target, length(ops))
     end
     slots
 end
 # What `node` itself may write: the arrays passed to a call named with `!`, as
-# `_nonalloc_has_store` and `_sweep_effects` read such a call, and the array an
-# indexed or broadcast assignment writes. `x += y` of a name binds a new value.
-Base.@nospecializeinfer function _ad_na_write_targets(node::Expr, @nospecialize(ops::Tuple))
+# `_nonalloc_has_store` and `_sweep_effects` read such a call, those another
+# function's recorded source writes (`_call_effect`), and the array an indexed or
+# broadcast assignment writes. `x += y` of a name binds a new value.
+Base.@nospecializeinfer function _ad_na_write_targets(node::Expr, @nospecialize(ops::Tuple), effects)
     if node.head === :call
-        _nonalloc_step_index(node, length(ops)) === nothing || return Any[]
-        f = first(node.args)
-        name = f isa Symbol ? f : f isa GlobalRef ? f.name :
-            (slot = _callable_slot(f); slot !== nothing && 1 <= slot <= length(ops) &&
-             ops[slot] isa Function ? _nameof(ops[slot]) : nothing)
-        return name isa Symbol && endswith(String(name), "!") ? node.args[2:end] : Any[]
+        step = _nonalloc_step_index(node, length(ops))
+        head, given = step === nothing ? (first(node.args), node.args[2:end]) : (node.args[3], node.args[4:end])
+        slot = _callable_slot(head)
+        f = slot !== nothing ? (1 <= slot <= length(ops) ? ops[slot] : nothing) :
+            head isa Function ? head : _named_callee(@__MODULE__, head)
+        name = head isa Symbol ? head : head isa GlobalRef ? head.name : f isa Function ? _nameof(f) : nothing
+        step === nothing && name isa Symbol && endswith(String(name), "!") && return given
+        f isa Function && !(f isa _KernelSource) && _function_may_store(f, effects) || return Any[]
+        _any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), given) && return given
+        effect = _call_effect(f, Any[Any for _ in given], 0, (), effects)
+        # A function among the arguments that writes may be called on the others.
+        passed = _any_of(given) do a
+            k = _callable_slot(a)
+            k !== nothing && 1 <= k <= length(ops) && _callable_may_store(ops[k], effects)
+        end
+        return given[unique!(Int[first(place) for place in (passed ? _joined(effect.written, effect.maybe) : effect.written)])]
     elseif node.head in (:(=), :.=, :+=, :-=, :*=, :/=) && length(node.args) == 2
         lhs = node.args[1]
         Meta.isexpr(lhs, :ref) && return Any[lhs.args[1]]
@@ -1045,6 +1058,7 @@ Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{S
             step_tainted = step_tainted || arg_tainted
             step_free = step_free && arg_free
         end
+        step_tainted && _ad_na_writes!(slots, node, ops)
         if caches[step] isa Base.RefValue && caches[step][] === nothing &&
                 !(step_tainted && _ad_na_cache_array_type(caches[step]) !== nothing)
             # An unseeded step without a concrete active array destination
@@ -1332,7 +1346,7 @@ Base.@nospecializeinfer function _ad_na_seed_value(@nospecialize(slot::Base.RefV
         "cache slot to be seeded by the exemplar primal call, but step " *
         "$step ($(_opname(op))) still holds `nothing`; every step must " *
         "execute once during preparation"))
-    _ad_na_owned_seed(seeded)
+    op === _owned_copy ? _owned_part(seeded) : _ad_na_owned_seed(seeded)
 end
 
 # The fallbacks that return their argument are not specialized: called for a
@@ -1878,12 +1892,13 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     active_ports = Set{Symbol}(have_syms[i] for i in _ad_selector_indices(active_selector))
     written = Set{Int}()
     buffers = _ad_na_buffers(ast.args[2], length(ops))
-    stored = _ad_na_stored!(Set{Int}(), buffers, ast.args[2], ops)
+    effects = _StoreMemo()
+    stored = _ad_na_stored!(Set{Int}(), buffers, ast.args[2], ops, effects)
     local cache_plan, fold_values, new_stmts
     while true
         tainted = copy(active_ports)
         have_free = Set{Symbol}()
-        cache_plan = _ADNASlots(written, buffers, stored)
+        cache_plan = _ADNASlots(written, buffers, stored, effects)
         fold_values = Any[]
         new_stmts = Any[]
         for stmt in ast.args[2].args
@@ -1926,9 +1941,8 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         # A build that found that itself prepares it once (`_pr_prepared_call`).
         isempty(slots) && _plate_reverse_setting() === :vector &&
             (sites.recording === nothing || sites.recording.eligible == 0) &&
-            return with_plate_reverse(false) do
-                _ad_na_program(original, active_selector, exemplars)
-            end
+            return _with_task_value(_ad_na_program, _PLATE_REVERSE_SCOPE, false,
+                                    original, active_selector, exemplars)::NTuple{6,Any}
         ad_caches = (ad_caches..., slots...)
         ops = _pr_site_callables(ops, sites)
     end
@@ -2245,25 +2259,45 @@ end
 _ad_hidden_operands(::_ADNonAllocatingKernelCall{I,true}, values) where {I} =
     Tuple(first(values))
 
-function _ad_active_index(kernel::_ADKernel, active::Symbol)
-    matches = findall(input -> input.name === active, inputs(kernel))
+# The checks of a kernel's ports below read its plan and its ports, which have
+# one type for every kernel. They are compiled once, not once per kernel type:
+# the ports as a vector, the active ones as positions.
+Base.@nospecializeinfer _ad_plan(@nospecialize(kernel::_ADKernel)) =
+    getfield(kernel, :plan)::Plan
+Base.@nospecializeinfer _ad_have_ports(@nospecialize(kernel::_ADKernel)) =
+    _value_vector(getfield(kernel, :inputs))
+Base.@nospecializeinfer _ad_want_ports(@nospecialize(kernel::_ADKernel)) =
+    _value_vector(getfield(kernel, :outputs))
+_ad_selector_positions(index::Int) = Int[index]
+Base.@nospecializeinfer function _ad_selector_positions(@nospecialize(indices::Tuple))
+    positions = Int[]
+    for k in 1:nfields(indices)
+        push!(positions, getfield(indices, k)::Int)
+    end
+    positions
+end
+
+Base.@nospecializeinfer function _ad_active_index(@nospecialize(kernel::_ADKernel), active::Symbol)
+    ports = _ad_have_ports(kernel)
+    matches = _positions_of(input -> input.name === active, ports)
     if isempty(matches)
-        index = _have_alias_index(kernel.plan.graph, inputs(kernel), active)
+        index = _have_alias_index(_ad_plan(kernel).graph, ports, active)
         index === nothing || return index
     end
     isempty(matches) && throw(ArgumentError(
         "active port :$active is not in the selected HAVE boundary " *
-        "$(Tuple(input.name for input in inputs(kernel)))"))
+        "$(_tuple(input.name for input in ports))"))
     length(matches) == 1 || throw(ArgumentError(
         "active port name :$active is ambiguous in the selected HAVE boundary"))
     _ad_alias_index(kernel, only(matches))
 end
 
-function _ad_alias_index(kernel::_ADKernel, index::Int)
-    g = kernel.plan.graph
-    id = canon_id(g, inputs(kernel)[index].id)
+Base.@nospecializeinfer function _ad_alias_index(@nospecialize(kernel::_ADKernel), index::Int)
+    g = _ad_plan(kernel).graph
+    ports = _ad_have_ports(kernel)
+    id = canon_id(g, ports[index].id)
     representative = get(_alias_representatives(g), id, id)
-    mapped = findfirst(v -> canon_id(g, v.id) == representative, inputs(kernel))
+    mapped = findfirst(v -> canon_id(g, v.id) == representative, ports)
     mapped === nothing ? index : mapped
 end
 
@@ -2276,8 +2310,8 @@ function _ad_active_index(kernel::_ADKernel, active::Value)
             "active Value $(active) does not belong to the selected kernel graph"))
     end
     active_id = canon_id(graph, only(_alias_bound_ports(kernel.plan, Value[active])).id)
-    matches = findall(input -> canon_id(graph, input.id) == active_id,
-                      inputs(kernel))
+    matches = _positions_of(input -> canon_id(graph, input.id) == active_id,
+                            inputs(kernel))
     isempty(matches) && throw(ArgumentError(
         "active Value $(active) is not in the selected HAVE boundary"))
     length(matches) == 1 || throw(ArgumentError(
@@ -2291,17 +2325,22 @@ function _ad_active_index(::_ADKernel, active)
         string(typeof(active))))
 end
 
-function _ad_active_selector(kernel::_ADKernel, active::Tuple)
-    isempty(active) && throw(ArgumentError(
+Base.@nospecializeinfer function _ad_active_selector(
+        @nospecialize(kernel::_ADKernel), @nospecialize(active::Tuple))
+    nfields(active) == 0 && throw(ArgumentError(
         "active tuple must identify at least one selected HAVE port"))
-    indices = map(identifier -> _ad_active_index(kernel, identifier), active)
-    length(unique(indices)) == length(indices) || throw(ArgumentError(
+    indices = Int[]
+    for k in 1:nfields(active)
+        push!(indices, _ad_active_index(kernel, getfield(active, k))::Int)
+    end
+    allunique(indices) || throw(ArgumentError(
         "active tuple names the same selected HAVE port more than once: " *
         string(active)))
-    indices
+    _tuple(indices)
 end
 
-_ad_active_selector(kernel::_ADKernel, active) =
+Base.@nospecializeinfer _ad_active_selector(
+        @nospecialize(kernel::_ADKernel), @nospecialize(active)) =
     _ad_active_index(kernel, active)
 
 function _ad_validate_unique_haves(spec::KernelSpec)
@@ -2328,15 +2367,19 @@ end
 # recipes: lowering can introduce intermediate values and producers absent
 # from the source graph. Retain all graph recipes as well, so the closure
 # conservatively covers alternate producers and active-derived HAVE cuts.
-function _ad_active_downstream(kernel::_ADKernel, active_selector)
-    graph = kernel.plan.graph
-    active_indices = _ad_selector_indices(active_selector)
-    downstream = Set(canon_id(graph, inputs(kernel)[index].id)
-                     for index in active_indices)
+Base.@nospecializeinfer function _ad_active_downstream(
+        @nospecialize(kernel::_ADKernel), @nospecialize(active_selector))
+    plan = _ad_plan(kernel)
+    graph = plan.graph
+    ports = _ad_have_ports(kernel)
+    downstream = Set{ValueId}()
+    for index in _ad_selector_positions(active_selector)::Vector{Int}
+        push!(downstream, canon_id(graph, ports[index].id))
+    end
     changed = true
     while changed
         changed = false
-        for recipe in Iterators.flatten((graph.recipes, kernel.plan.recipes))
+        for recipe in Iterators.flatten((graph.recipes, plan.recipes))
             _any_of(in(downstream), _operand_ids(graph, recipe.inputs)) || continue
             for output in recipe.outputs
                 id = canon_id(graph, output.id)
@@ -2364,15 +2407,15 @@ end
 # The values computable from `available` (canonical ids): a recipe of the
 # kernel's graph or of its selected plan computes its outputs once every one of
 # its inputs is available. One pass over the recipes and their readers.
-function _ad_computable(kernel::_ADKernel, available::Set{ValueId})
-    graph = kernel.plan.graph
+function _ad_computable(plan::Plan, available::Set{ValueId})
+    graph = plan.graph
     available = copy(available)
-    recipes = collect(Recipe, Iterators.flatten((graph.recipes, kernel.plan.recipes)))
+    recipes = collect(Recipe, Iterators.flatten((graph.recipes, plan.recipes)))
     missing_inputs = zeros(Int, length(recipes))
     readers = Dict{ValueId,Vector{Int}}()
     ready = Int[]
     for (position, recipe) in pairs(recipes)
-        needed = Set{ValueId}(canon_id(graph, input.id) for input in recipe.inputs)
+        needed = Set{ValueId}(_operand_ids(graph, recipe.inputs))
         for id in needed
             id in available && continue
             missing_inputs[position] += 1
@@ -2407,25 +2450,28 @@ end
 # observation is `location + scale * z`, and `z` reads the observation. Such a
 # port is reachable from the active one and is still an input of its own, so
 # holding it constant severs nothing.
-function _ad_validate_constant_boundary(kernel::_ADKernel, active_selector)
-    graph = kernel.plan.graph
-    active_indices = _ad_selector_indices(active_selector)
-    active_inputs = map(index -> inputs(kernel)[index], active_indices)
+Base.@nospecializeinfer function _ad_validate_constant_boundary(
+        @nospecialize(kernel::_ADKernel), @nospecialize(active_selector))
+    plan = _ad_plan(kernel)
+    graph = plan.graph
+    have = _ad_have_ports(kernel)
+    active_indices = _ad_selector_positions(active_selector)::Vector{Int}
+    active_inputs = have[active_indices]
     # Reachability is the cheaper, wider test: only a port it names can be
     # computable from an active one.
     downstream = _ad_active_downstream(kernel, active_selector)
     ports = Dict{Int,ValueId}(index => canon_id(graph, input.id)
-                              for (index, input) in pairs(inputs(kernel)))
+                              for (index, input) in pairs(have))
 
     derived = Symbol[]
-    for (index, input) in pairs(inputs(kernel))
+    for (index, input) in pairs(have)
         index in active_indices && continue
         ports[index] in downstream || continue
         others = Set{ValueId}(id for (other, id) in ports if other != index)
         inactive = Set{ValueId}(id for (other, id) in ports
                                 if other != index && !(other in active_indices))
-        ports[index] in _ad_computable(kernel, others) &&
-            !(ports[index] in _ad_computable(kernel, inactive)) &&
+        ports[index] in _ad_computable(plan, others) &&
+            !(ports[index] in _ad_computable(plan, inactive)) &&
             push!(derived, input.name)
     end
     active_names = join((":" * string(input.name) for input in active_inputs), ", ")
@@ -2454,8 +2500,9 @@ _ad_differentiable_value(::Any) = false
 # derivative and of the retained outputs named by `retain` (in that order).
 # Without `retain` the kernel must have exactly one WANT, the objective.
 # Pullbacks and pushforwards differentiate every selected WANT instead.
-function _ad_output_positions(kernel::_ADKernel, retain::Tuple)
-    names = Tuple(output.name for output in outputs(kernel))
+Base.@nospecializeinfer function _ad_output_positions(
+        @nospecialize(kernel::_ADKernel), @nospecialize(retain::Tuple))
+    names = _tuple(output.name for output in _ad_want_ports(kernel))
     if isempty(retain)
         length(names) == 1 || throw(ArgumentError(
             "a gradient, Hessian-vector product or third-order derivative " *
@@ -2532,16 +2579,18 @@ function _ad_exemplar_objective_type(kernel::_ADKernel, args::Tuple,
     isempty(retain) ? typeof(value) : typeof(value[objective])
 end
 
-function _ad_validate_kernel(kernel::_ADKernel, active_selector,
-                             args::Tuple; scalar_output::Bool = true,
-                             retain::Tuple = ())
-    length(args) == length(inputs(kernel)) || throw(ArgumentError(
-        "selected HAVE boundary expects $(length(inputs(kernel))) values " *
-        "$(Tuple(input.name for input in inputs(kernel))); got $(length(args))"))
+Base.@nospecializeinfer function _ad_validate_kernel(
+        @nospecialize(kernel::_ADKernel), @nospecialize(active_selector),
+        @nospecialize(args::Tuple); scalar_output::Bool = true,
+        @nospecialize(retain::Tuple = ()))
+    have = _ad_have_ports(kernel)
+    nfields(args) == length(have) || throw(ArgumentError(
+        "selected HAVE boundary expects $(length(have)) values " *
+        "$(_tuple(input.name for input in have)); got $(nfields(args))"))
 
     if scalar_output
-        objective, _ = _ad_output_positions(kernel, retain)
-        output = outputs(kernel)[objective]
+        objective = first(_ad_output_positions(kernel, retain))::Int
+        output = _ad_want_ports(kernel)[objective]
         output_type = valtype(output)
         if !(output_type <: Number)
             inferred = isconcretetype(output_type) ? Any :
@@ -2560,11 +2609,12 @@ function _ad_validate_kernel(kernel::_ADKernel, active_selector,
         end
     end
 
-    for active_index in _ad_selector_indices(active_selector)
-        active = inputs(kernel)[active_index]
-        _ad_differentiable_value(args[active_index]) || throw(ArgumentError(
+    for active_index in _ad_selector_positions(active_selector)::Vector{Int}
+        active = have[active_index]
+        value = getfield(args, active_index)
+        _ad_differentiable_value(value)::Bool || throw(ArgumentError(
             "active HAVE port :$(active.name) received non-differentiable " *
-            "exemplar type $(typeof(args[active_index])); expected " *
+            "exemplar type $(typeof(value)); expected " *
             "floating-point scalar, array, tuple, or NamedTuple storage"))
     end
 
@@ -2694,14 +2744,22 @@ _ad_plan_argument(op, plan) = plan
 # outputs or several selected WANT ports it differentiates the seeded inner product
 # (`_ADSeededCall`), whose port values are kept for `ad_value_and_pullback` when
 # `keep_values`.
-function _ad_call(kernel::_ADKernel, resolved::Tuple, active;
-                  scalar_output::Bool = true, retain::Tuple = (),
-                  seed = nothing, keep_values::Bool = false, splitting = nothing)
+#
+# Compiled once, as the frame of a preparation is (`_prepare_ad_operator`): what
+# it calls does the work on the actual types.
+Base.@nospecializeinfer function _ad_call(
+        @nospecialize(kernel::_ADKernel), @nospecialize(resolved::Tuple), @nospecialize(active);
+        scalar_output::Bool = true, @nospecialize(retain::Tuple = ()),
+        @nospecialize(seed = nothing), keep_values::Bool = false,
+        @nospecialize(splitting = nothing))
     active_selector = _ad_active_selector(kernel, active)
     _ad_validate_kernel(kernel, active_selector, resolved;
                         scalar_output, retain)
-    call, external_values =
-        _ad_kernel_call(kernel, resolved, Val(active_selector), splitting)
+    # Looked up when it runs. Inferred here, for no kernel in particular, it
+    # brought a version of the lowering it can reach into the image, and this
+    # function with it depended on calls other packages add methods to.
+    call, external_values = Base.inferencebarrier(_ad_kernel_call)(
+        kernel, resolved, Val(active_selector), splitting)
     call = _ad_packed_operands_call(call, active_selector,
         (_ad_box_plan(resolved, Val(_ad_plan_position(kernel)))..., external_values...))
     constant = _ad_constant_outputs(
@@ -3583,13 +3641,11 @@ Base.@nospecializeinfer function _ad_checked_preparation(
         @nospecialize(seeds), @nospecialize(contexts), @nospecialize(active_selector),
         @nospecialize(external_values), warm::Bool, @nospecialize(sites),
         chosen::Bool, @nospecialize(resolved::Tuple)) where {O}
-    task_local_storage(_AD_CHOSEN_BACKEND_SCOPE, chosen) do
-        _pr_checking_sites(sites) do
-            _ad_prepare_and_check(op, kernel, prepared_resolver, call, backend, point,
-                                  seeds, contexts, active_selector, external_values,
-                                  warm, sites, resolved)
-        end
-    end
+    _with_task_value(_pr_checking_sites, _AD_CHOSEN_BACKEND_SCOPE, chosen,
+                     _ad_prepare_and_check, sites,
+                     op, kernel, prepared_resolver, call, backend, point,
+                     seeds, contexts, active_selector, external_values,
+                     warm, sites, resolved)
 end
 
 Base.@nospecializeinfer function _ad_prepare_and_check(

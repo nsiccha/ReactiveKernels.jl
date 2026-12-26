@@ -2483,10 +2483,12 @@ end
     # Its loop folds its last cells into a masked vector step only where this
     # process's compiler makes that vector code (`_vector_folds`); either loop
     # gives the same values.
+    # `--check-bounds=yes` keeps the loop scalar, so
+    # `run_nonallocating_integration.jl` runs this test set again without it.
     cell = RK._direct_hoist(BC.instantiate(sp(b)))
     @test isequal(RK._direct_fill_folded!(zeros(12), cell, Base.OneTo(12)),
                   RK._direct_fill!(zeros(12), cell, Base.OneTo(12)))
-    if RK._vector_softplus_twin(LogExpFunctions.log1pexp) !== nothing
+    if RK._vector_softplus_twin(LogExpFunctions.log1pexp) !== nothing && Base.JLOptions().check_bounds != 1
         llvm(f) = sprint(io -> RK.InteractiveUtils.code_llvm(io, f,
             (typeof(cache), typeof(cell), Base.OneTo{Int}); debuginfo = :none))
         @test occursin(r"<\d+ x double>", llvm(RK._direct_fill!))

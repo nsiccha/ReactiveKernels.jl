@@ -10,7 +10,7 @@ For per-cell sums and lengths, pass the original vectors to
 `flatppl_source`. Pack them with `flatppl_segments` for the model.
 
 ```@example flatppl_cells
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsFlatPPL
 @kernel totals(x) = begin
     y = plate(x) do xs
         sum(xs)
@@ -141,6 +141,118 @@ number that the plate iterates, as in `plate(axes(Y, 1), len)`, is shared too. A
 returns a number or a vector, and the vectors are joined in cell order. Matrices supplied as a vector of matrices
 are not translated, so supply their entries as the rows of one matrix.
 
+A cell can also read a matrix of flags or integers that the kernel computes once,
+such as `same = rows .== transpose(rows)` in `sum(ifelse.(same, 1.0, exp.(-s .* D)))`.
+
+## Read a cell's vector in an inner plate
+
+An inner plate can read its cell's vector by position. The vector can be data or
+computed in the cell, and the cells can have vectors of different lengths:
+
+```@example flatppl_cells
+@kernel first_errors(a::Float64, y::Vector{Vector{Float64}}) = begin
+    out = plate(y) do v
+        c = v .- a
+        s = plate(1:2) do e
+            c[e]^2 + v[e]
+        end
+        sum(s)
+    end
+end
+groups = (a=0.5, y=[[0.3, -0.5, 0.2], [0.1, 0.4]])
+positions = ReactiveKernels.flatppl_source(first_errors, groups)
+@assert positions.dims == (2,)
+print(positions)
+```
+
+The inner plate iterates a range that all cells share, or vectors of its cell,
+such as a vector of positions. RK checks each position against the length of its
+cell's vector. In `e > 1 ? c[e-1] : 0.0` it checks only the positions that the
+condition selects. Cells need one length if the inner plate uses a whole vector,
+as in `sum(c)`.
+
+## Step through each cell's vector
+
+An inner plate can also iterate the positions of its own cell's vector, with
+`1:length(v)`, `eachindex(v)` or a later start such as `2:length(v)`. The cells
+can have vectors of different lengths:
+
+```@example flatppl_cells
+@kernel autoregression(a::Float64, y::Vector{Vector{Float64}}) = begin
+    out = plate(y) do v
+        s = plate(2:length(v)) do t
+            -0.5 * (v[t] - a * v[t-1])^2
+        end
+        sum(s)
+    end
+end
+series = (a=0.5, y=[[0.3, -0.5], [0.2, 0.1, 0.4]])
+steps = ReactiveKernels.flatppl_source(autoregression, series)
+@assert steps.dims == (2,)
+print(steps)
+```
+
+The text is the same for every number of series and steps. With `1:length(v)` a
+series can be empty. With `2:length(v)` every series needs at least two entries:
+FlatPPL fixes array sizes when it compiles, and otherwise the number of all steps
+would depend on the lengths of the series.
+
+Such a range is also an index of the cell's own vector, or of a vector that all cells
+share. The end can be a fixed number less than the length:
+
+```@example flatppl_cells
+@kernel roughness(a::Float64, y::Vector{Vector{Float64}}) = begin
+    out = plate(y) do v
+        n = length(v)
+        d = v[2:n] .- v[1:(n - 1)]
+        sum(a .* d .^ 2)
+    end
+end
+changes = ReactiveKernels.flatppl_source(roughness, series)
+@assert changes.dims == (2,)
+print(changes)
+```
+
+A range cannot end at a number `m` that each cell has of its own, as in `v[1:m]`. The
+number of all entries would then depend on data. Iterate the whole vector instead and
+write the end as a condition, as in `t <= m ? v[t] : 0.0`.
+
+If a cell uses the positions as one array, as in `v .* (1:length(v))`, all cells need
+one length.
+
+## Reorder and join vectors of vectors
+
+`c[i]` takes whole vectors in the order of the integers `i`, and `vcat(c, d)`
+puts the vectors of `d` after those of `c`. Both work for data and for the results
+of a plate:
+
+```@example flatppl_cells
+@kernel arranged(a::Vector{Float64}, y::Vector{Vector{Float64}}, i::Vector{Int}) = begin
+    c = plate(y) do v
+        a[1] .* v
+    end
+    d = plate(y) do v
+        a[2] .* v
+    end
+    e = vcat(c, d)
+    f = e[i]
+    out = plate(f) do v
+        sum(abs2.(v))
+    end
+end
+parts = (a=[0.5, 2.0], y=[[0.3, -0.5], [0.2, 0.1, 0.4]], i=[3, 1, 4, 2])
+arranged_src = ReactiveKernels.flatppl_source(arranged, parts)
+@assert arranged_src.dims == (4,)
+print(arranged_src)
+```
+
+The order must take every vector exactly once, for the same reason as above. A plate
+can iterate the order too, as in `plate(i) do j; sum(y[j]); end`. One text serves
+every order. `vcat` joins vectors of vectors of one element type.
+
+`vcat(vcat.(a), d)` puts each real in `a` in its own vector before the
+vectors of `d`. For pairs use `vcat.(a, 1 .- a)` in place of `vcat.(a)`.
+
 ## Gather positions from shared or packed vectors
 
 Pass the original integer vectors to `flatppl_source` and pack them
@@ -161,6 +273,13 @@ one row. Bind a vector of one-element shape tuples as the integer
 column `first.(shapes)`. Keep offsets and block selectors as integer
 columns. Offsets start at zero and end at the packed vector length.
 
+A cell with a scan can read `weights[positions[i]]`, where `i` is the index
+of the cell and `positions` is a shared vector of integer vectors. Pass the
+original vectors to `flatppl_source` and use `flatppl_segments(positions)` in
+the target. Each vector of positions must have the same positive length.
+It can differ from the length of the series. RK checks every position
+against the length of `weights`, including entries the scan never reads.
+
 For applications that expose their block operations through RK's
 callable hooks, the expression for a local gather is
 `z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block
@@ -178,10 +297,21 @@ For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
 These zeros describe the ranks. Each selected block must hold one
 value. An application whose callable returns the first element for
 `Tuple{}` and the vector for `Tuple{Int}` can use
-`ReactiveKernels._FlatPPL.cell_block` in its callable hook.
+`ReactiveKernelsFlatPPL.cell_block` in its callable hook.
 
 Within a cell, `a .* exp.(b)` can precede a local gather. The selected
 vectors must have the same length within that cell. Their block numbers
 and offsets can differ. The result uses the same local positions in
 each vector and preserves repeated positions. When indexing whole cells
-of this result, keep every cell in order.
+of this result, take every cell once, in any order. Whole blocks that no gather
+has read can also be repeated or left out, as in the selection itself.
+
+A cell can also sum its block, combine it with scalars and with vectors of
+the same length, return it, or scan over it. A scan needs blocks of one
+length. FlatPPL fixes array sizes when it compiles, before it sees which
+blocks a cell selects, so the number of entries of all cells must follow
+from an array size. One of these is enough:
+
+- All blocks have the same length. Cells can then select them in any order and repeat them.
+- Every block is selected exactly once.
+- The cell combines the block with a data vector of the same length.

@@ -49,6 +49,12 @@ end
     total = v[i] > 1 ? (w[i] > 1 ? w[i + 1] * v[i + 1] : 0.0) : 0.0
     return total
 end
+# The functions of a module return from `if` blocks at the end of the shared code.
+@kernel entries(x::Float64, y::Float64) = begin
+    double = x > 0 ? 2x : throw(ArgumentError("x is not positive"))
+    scaled = y > 1 ? double * y : throw(ArgumentError("y is not above one"))
+    more = scaled + 1
+end
 
 message(f, args...) = try f(args...) catch e; e isa ArgumentError ? e.msg : string(nameof(typeof(e))) end
 # The function `name` of a module, and how many reports of checks it has.
@@ -74,6 +80,14 @@ reports(text) = count("_rk_check(", text)
     # One in the kernel and one in each branch.
     guarded_source = jax_source(guarded; have = (:v, :w, :i), want = :total)
     @test reports(body(guarded_source, "kernel")) == 3
+    # Both checks are reported before the first function returns.
+    entries_source = jax_source(entries; have = (:x, :y), functions = (scaled = :scaled, more = :more))
+    text = string(entries_source)
+    @test count("_rk_check((holds", text) == 1
+    @test first(findfirst("_rk_check((holds", text)) < first(findfirst("if _entry == ", text))
+    @test ReactiveKernels._jax_returns(["if a:", "    if b:", "        return c"])
+    @test !ReactiveKernels._jax_returns(["if a:", "    def f(b):", "        return b", "    c = f(a)"])
+    @test ReactiveKernels._jax_returns(["if a:", "    def f(b):", "        return b", "    return f(a)"])
     # The other modes read nothing on the host, and keep each check.
     for mode in (:checkify, :debug_check)
         other = string(jax_source(gathered; have = (:x, :y, :w), want = :total, runtime_checks = mode))
@@ -97,6 +111,7 @@ reports(text) = count("_rk_check(", text)
             write(joinpath(dir, "gathered.py"), source)
             write(joinpath(dir, "counted.py"), counted_source)
             write(joinpath(dir, "guarded.py"), guarded_source)
+            write(joinpath(dir, "entries.py"), entries_source)
             rows(ps, es) = "[" * join(("(" * join(_rk_py.((p..., e)), ", ") * ")" for (p, e) in zip(ps, es)), ", ") * "]"
             write(joinpath(dir, "cases.py"), "POINTS = " * rows(points, expected) * "\nRUNS = " * rows(runs, counts) * "\n")
             write(joinpath(dir, "driver.py"), raw"""
@@ -104,7 +119,7 @@ import faulthandler, re
 import jax
 import jax.numpy as jnp
 import numpy as np
-import gathered, counted, guarded
+import gathered, counted, guarded, entries
 from cases import POINTS, RUNS
 
 w = jnp.array([0.5, 0.25])
@@ -150,6 +165,11 @@ for x, y, expected in POINTS:
             assert not isinstance(got, str), (name, x, y, got)
             if name in ("eager", "jit"):
                 np.testing.assert_allclose(got, expected, rtol=1e-13)
+for name, plus in (("scaled", 0.0), ("more", 1.0)):
+    for run in (getattr(entries, name), jax.jit(getattr(entries, name))):
+        assert outcome(run, 2.0, 1.5) == 6.0 + plus, name
+        assert outcome(run, 2.0, 0.5) == "y is not above one", name
+        assert outcome(run, -1.0, 0.5) == "x is not positive", name
 # One read on the host for all checks, also of a batched gradient.
 assert callbacks(jax.make_jaxpr(f)(1.0, 1.5)) == 1
 assert callbacks(jax.make_jaxpr(jax.vmap(jax.grad(f)))(jnp.ones(3), jnp.full(3, 1.5))) == 1

@@ -1,5 +1,122 @@
 # Changelog
 
+## 0.1.14
+
+- **Fixed:** `vcat(vcat.(a), d)` joins the singleton vectors made from
+  real numbers in `a` to the vectors of `d`, even when their lengths differ.
+  The same join used to require passing the singletons as data.
+
+## 0.1.13
+
+- **New:** `hmm_logdensity` and `hmm_log_weights_logdensity` in a plate
+  can share one transition matrix across nonempty series of different
+  lengths. Each series starts with the supplied initial weights.
+
+## 0.1.12
+
+- **Fixed:** `flatppl_source` translates `floatmin(Float64)` inside a conditional.
+  The beta and beta-binomial log densities with a predicted mean and precision
+  can again select their formula for very small shapes.
+
+## 0.1.11
+
+- **Fixed:** scans outside a plate, and ranges like `1:n`, translate again. Two changes that landed
+  together had left `flatppl_source` with `type Context has no field step`.
+
+## 0.1.10
+
+- **New:** a plate cell with a scan can read its own vector of positions
+  from a shared column of equal-length, nonempty integer vectors.
+
+## 0.1.9
+
+- `flatppl_source` now resolves a module used as a type parameter in a
+  recorded helper. A tag such as `Scope{MyModule, false}()` selects the
+  Julia method without adding an input to the FlatPPL program.
+
+## 0.1.8
+
+- **Fixed:** a standalone scan step can use `x[1:m]`, `x[1:(m + 1)]` and
+  `x[1:prod(n)]` for a shared integer or whole integer vector known at
+  compile time. FlatPPL previously rejected the size inside the step.
+
+## 0.1.7
+
+- **Fixed:** a scalar helper without arguments translates as its expression.
+  FlatPPL rejected the generated function with an empty argument list.
+- **New:** `flatppl_source` translates scans outside a plate that carry a vector, or a
+  named tuple with vectors. They can iterate `eachrow(m)` or `eachcol(m)` and share
+  matrices. This is how a hidden Markov model's forward algorithm is written.
+- **New:** `logsumexp(m; dims = 1)` and `dims = 2` translate, and `sum(m; dims = 1)`
+  beside `dims = 2`.
+- **New:** `hmm_logdensity` and `hmm_log_weights_logdensity` translate with
+  ReactiveKernelsDistributionKernels 0.1.54. They stopped with
+  `lazy branch: non-scalar operand`.
+- **New:** the output of a scan outside a plate can be a real number that its carry does
+  not hold. It was refused with `scan output that is not a carried value`.
+- **New:** `flatppl_source` translates three more forms for vectors of different lengths.
+  - An inner plate can step through its cell's vector with `1:length(v)`, `eachindex(v)`
+    or `2:length(v)`. Before, the cells needed vectors of one length.
+  - `c[i]` can take the vectors of a vector of vectors in another order. The program
+    computes the positions from the order, also if the order is sorted.
+  - `vcat(c, d)` can join vectors of vectors.
+- **New:** `flatppl_source` translates `prod` of a real vector or matrix, `prod(f, x)`
+  and a product in each cell of a plate. It was refused with `no recorded source for prod`.
+- **New:** `prod(n)` of an integer input can be a size, as in `1:prod(n)`. The text
+  does not depend on its value. FlatPPL cannot take the product of a part of `n`, or of
+  computed integers, as a size. That is refused, and `n[1] * n[2]` works.
+- **New:** in cells of different lengths, a range such as `2:length(v)` can be an index
+  of the cell's own vector or of a shared one, and `1:(length(v) - 1)` is such a range
+  too. So `v[2:n] .- v[1:(n - 1)]` translates.
+- **New:** a cell can use a size computed from integers that all cells share, as in
+  `x[1:(m + 1)]`. FlatPPL refused the program written before.
+- **Changed:** the first `flatppl_source` call of a Julia session takes about 4 s. It took
+  45 s, nearly all of it to compile the translator.
+- **Changed:** if a value has several `@recipe` producers, `flatppl_source` takes one whose
+  scan reads its own outputs only if no other can be used. FlatPPL cannot write such a scan
+  without a vector of values before the first step.
+- **Fixed:** a check such as `all(!iszero, x)` is refused by name. It stopped with
+  `type #iszero has no field n`.
+- **Fixed:** in a scan, an index such as `x[n .* t]` with the step `t` could be accepted
+  although it is outside `x`, if `n` has as many entries as the scan has steps. Julia
+  stops with a `BoundsError` there.
+- **Still refused:**
+  - a range such as `2:length(v)` that is empty in a cell, an order that leaves a vector
+    out or repeats one, and the positions of vectors of different lengths used as one
+    array, as in `v .* (1:length(v))`. FlatPPL fixes array sizes when it compiles.
+  - the hidden Markov laws in a plate or with a transition matrix for each step, and the
+    laws that compute the emissions themselves, such as `normal_hmm_logdensity`.
+  - `v[1:m]` with a number `m` of each cell. The message now gives the reason and the
+    form to use instead.
+
+## 0.1.6
+
+- `flatppl_source` accepts a nonempty `Matrix{Int}` as an input. A plate can
+  pair a vector of row numbers with a matrix of column numbers. In
+  `x[vec(idx)]`, the positions follow Julia's column order and are checked
+  against `x` at each binding.
+
+## 0.1.5
+
+- **Fixed:** `flatppl_source` refuses a helper that calls itself with argument types
+  that grow at every call, with an error that names the helper. It did not return, or
+  overflowed the stack. This needs ReactiveKernels 0.2.352.
+
+## 0.1.4
+
+- The FlatPPL generator's files are in this package now: `flatppl_source` and
+  `flatppl_segments` work once it is loaded. The declared names are the same.
+  Its extension translates the functions of SpecialFunctions. This needs
+  ReactiveKernels 0.2.335.
+
+## 0.1.3
+
+- **Added:** `call(ctx, g, args)` translates a call of a function or of a
+  prepared kernel `g` with the operands that a `translate_call` method received.
+  A package can so give its function a graph that FlatPPL alone reads:
+  `translate_call(ctx, ::typeof(f), args) = call(ctx, prepared, args)`. A source
+  from `register_source_provider!` is read by `jax_source` and `cpp_source` too.
+
 ## 0.1.2
 
 - New: `valid_in_arm(ctx, ::typeof(f)) = true` declares that an arm of a

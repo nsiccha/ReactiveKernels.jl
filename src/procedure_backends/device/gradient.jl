@@ -14,7 +14,8 @@ run it.
 A density with more arguments is called with them, `slope(q, step, control)`. `q`
 is the first. The others are numbers, arrays, and tuples or named tuples of them,
 one per slot or [`Shared`](@ref), and the derivative takes them as constants. They
-stand before `data`, and the density cannot write them.
+stand before `data`, and the density cannot write them. A value that holds no array
+of the slot, such as a kernel, can be one of them too.
 
 `data` are arrays that all slots share, constants as well. Give every array the
 density reads in one of these two ways. An array of an arena that the density
@@ -22,7 +23,8 @@ closed over would be wrong: its memory is that of the values that carry
 derivatives, and Enzyme would be told that it carries none.
 
 The method needs storage for derivatives, the `shadows` of a
-[`DeviceMethod`](@ref). Without it the call is a failure of its slot.
+[`DeviceMethod`](@ref), which [`prepare_device`](@ref) sets aside. Without it the
+call is a failure of its slot.
 
 The arguments of the density and what elementwise expressions make of them are
 computed where they are read, not stored, and the gradient allocates nothing.
@@ -35,6 +37,8 @@ struct DeviceGradient{F,A<:Tuple}
     data::A
 end
 DeviceGradient(density, data...) = DeviceGradient(density, data)
+within(x::DeviceGradient) = (x.density,)
+takes_derivative(x) = _first_within(y -> y isa DeviceGradient ? true : nothing, x) !== nothing
 
 # The arena of the derivatives: the same places in the other buffers, with its
 # own counters beside those of the values.
@@ -62,32 +66,115 @@ Base.IndexStyle(::Type{<:Constant}) = IndexLinear()
 Base.@propagate_inbounds Base.getindex(a::Constant, i::Int) = _get(a, i)
 @inline _get(a::Constant, i::Int) = _get(a.buffer, _flat(a.before + i, a.slot, a.slots))
 
-@inline _constant(x::Number) = x
-@inline _constant(a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
-@inline _constant(a::SharedArray) = a.array
-@inline _constant(a::Wrapped) = _constant(_stored_in(_arena(a), a))
-@inline _constant(x::Several) = _entries((_, y) -> _constant(y), nothing, x)
+# The same of a list, in its two arrays.
+struct _HeldList{E,P}
+    entries::E
+    ends::P
+    before::Int
+    count::Int
+end
+
+# Whether a value of the type `T` holds an arena or an array in one: `true`, `false`, or
+# code that looks for it, where the type does not say so. Through a value that is neither
+# an array nor a tuple a derivative would not see what the density stores in that arena.
+const _OfASlot = Union{Arena,DeviceArray}
+# What holds no value of a call. The graph of a kernel is large and has no types.
+const _HoldsNone = Union{Type,Module,Method,Expr,Symbol,AbstractString,AbstractChar,Number,Nothing,Missing,Procedures.Procedure,KernelSpec,Graph,Plan}
+# The fields of a value that can hold one: of a function or a kernel, what it has read from
+# around it and what it was given.
+_fields_of_a_call(@nospecialize(T)) = T <: _KernelSource ? (:captures,) : T <: PreparedKernel ? (:constants, :callables) :
+    T <: ADDerivativeKernel ? (:call, :external_values) : T <: Procedures.Callee ? filter(in((:f, :callee, :prepared, :bound)), fieldnames(T)) : fieldnames(T)
+function _of_a_slot(@nospecialize(T), code, inside = ())
+    # Also `Union{}`, the entries of an empty array, which is a type of everything.
+    T <: _HoldsNone && return false
+    T <: _OfASlot && return true
+    later = :(_look_later!(open, $code))
+    isconcretetype(T) && !(T in inside) && length(inside) < 8 || return later
+    held = _parts_of_a_slot(T, code, (inside..., T))
+    # A mutable value can hold itself, on whatever way. In `open` each is looked at once.
+    held isa Bool || isempty(inside) || !ismutabletype(T) ? held : later
+end
+function _parts_of_a_slot(@nospecialize(T), code, inside)
+    if _on_heap(T)
+        held = _of_a_slot(eltype(T), code, inside)
+        return held isa Bool ? held : :(_look_at_entries!(open, $code))
+    end
+    isstructtype(T) || return false
+    looks = Any[]
+    for name in _fields_of_a_call(T)
+        field = name isa Symbol ? QuoteNode(name) : name
+        held = _of_a_slot(fieldtype(T, name), :(getfield($code, $field)), inside)
+        held === true && return true
+        held === false || push!(looks, :(isdefined($code, $field) && $held))
+    end
+    isempty(looks) ? false : foldr((a, b) -> :($a || $b), looks)
+end
+# `open` keeps all values that were looked at or still are to be, so that no address in
+# `seen` can be another value's later. A list, for a long chain would end the stack.
+function _holds_one_of_a_slot(x)
+    seen, open, k = Set{Ptr{Cvoid}}(), Any[x], 0
+    while k < length(open)
+        value = open[k += 1]
+        address = _address(value)
+        address in seen && continue
+        push!(seen, address)
+        _holds_one_here(value, open) && return true
+    end
+    false
+end
+_address(@nospecialize(x)) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
+@generated _holds_one_here(x, open) = _of_a_slot(x, :x)
+# Numbers first: that test alone is quick, and a list without a type often has many.
+@noinline _look_later!(open, @nospecialize(x)) = (x isa Number || x isa _HoldsNone || push!(open, x); false)
+_look_at_entries!(open, x) = (foreach(k -> isassigned(x, k) && _look_later!(open, x[k]), eachindex(x)); false)
+@generated function _without_one_of_a_slot(x)
+    held = _of_a_slot(x, :x)
+    Expr(:block, Expr(:meta, :inline), held === false ? :x : held === true ? :(_held_in_another(x)) : :(_holds_one_of_a_slot(x) ? _held_in_another(x) : x))
+end
+# With arrays of Julia's own, which a processor then runs the method with, it does.
+@noinline _held_in_another(x) = _needs_julias(string("an argument of a derivative, or of a kernel that asks for the type of an array, is a `", nameof(typeof(x)),
+    "` that holds an array of the method, and not that array itself, or a tuple or named tuple of it"))
+@inline _constant(arena, x::Number) = x
+@inline _constant(arena, a::ArenaArray{T}) where {T} = Constant(_buffer(T, a.arena.buffers), a.arena.slot, a.arena.slots, a.before, a.dims)
+@inline _constant(arena, a::SharedArray) = a.array
+@inline _constant(arena, r::Row) = _constant(arena, copy(r))
+@inline _constant(arena, l::ArrayList) = _HeldList(_constant(arena, l.entries), _constant(arena, l.ends), l.before, length(l))
+@inline _constant(arena, x::Several) = _entries(_constant, arena, x)
+# A wrapper of an array of the slot, a view of a transposed one among them, is stored.
+@generated function _constant(arena, x)
+    held = _of_a_slot(x, :x)
+    code = held === false ? :x : held === true && x <: AbstractArray ? :(_stored_constant(arena, _stored_in(arena, x))) :
+        :(_without_one_of_a_slot(x))
+    Expr(:block, Expr(:meta, :inline), code)
+end
+@inline _stored_constant(arena, x::Union{ArenaArray,ArrayList}) = _constant(arena, x)
+# An array of records.
+@inline _stored_constant(arena, x) = _held_in_another(x)
 # Inside the derivative the constants get the arena of `q`: what the density makes
 # from them and the parameters carries derivatives.
 @inline _given(arena, x) = x
 @inline _given(arena, x::AbstractArray) = unstored(SharedArray(arena, x))
+@inline _given(arena, x::AbstractRange) = x
+@inline _given(arena, l::_HeldList) = ArrayList(_given(arena, l.entries), _given(arena, l.ends), l.before, l.count)
 @inline _given(arena, x::Several) = _entries((a, y) -> _given(a, y), arena, x)
-@inline _with_data(density::F, q, constants, data...) where {F} =
-    @inline called(q.arena, density, unstored(q), _given(q.arena, constants)..., _given(q.arena, data)...)
+@inline function _with_data(density::F, q::ArenaArray{T}, constants, data...) where {F,T}
+    arena = _keeping(q.arena)
+    @inline called(arena, density, Unstored{T}(arena, q.dims, q), _given(arena, constants)..., _given(arena, data)...)
+end
 moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
 # The derivative is written beside the values of `q`, so `q` is the slot's own.
-@inline (c::DeviceGradient)(q::SharedArray, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {N} = c(copy(q), constants...)
+@inline (c::DeviceGradient)(q::Union{SharedArray,Row}, constants::Vararg{Any,N}) where {N} = c(copy(q), constants...)
 # In a kernel for another device the derivative is compiled with the kernel. On
 # the CPU that form looks its code up at every call, which allocates.
 @inline _autodiff(::Array) = autodiff
 @inline _autodiff(::AbstractArray) = autodiff_deferred
-@inline function (c::DeviceGradient)(q::ArenaArray{T}, constants::Vararg{Union{Number,AbstractArray,Several},N}) where {T,N}
+@inline function (c::DeviceGradient)(q::ArenaArray{T}, constants::Vararg{Any,N}) where {T,N}
     arena = q.arena
     g = allocate(arena, T, q.dims)
     # Without storage for the derivatives this is a failure, not a wrong gradient.
     map(length, arena.shadows) == map(length, arena.buffers) || fail!(arena, OUT_OF_STORAGE)
     top = mark(arena)
-    held = _constant(constants)
+    held = _constant(arena, constants)
     status(arena) == 0 || return (zero(T), g)
     dq = ArenaArray{T}(_shadow(arena), q.before, q.dims)
     _, value = _autodiff(first(arena.buffers))(ReverseWithPrimal, Const(_with_data), Active, Const(c.density), Duplicated(q, dq), Const(held), map(Const, c.data)...)

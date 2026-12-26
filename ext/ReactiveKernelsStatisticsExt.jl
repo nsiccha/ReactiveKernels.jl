@@ -16,20 +16,15 @@
 #
 # `median(x)` and `quantile(x, p; alpha, beta)` of a vector or a matrix of
 # numbers are recorded sources over `sort` (src/order_statistics.jl), in JAX as
-# for `cpp_source` (`_cpp_median`, `_cpp_quantile`, src/cpp_base_operations.jl).
+# for `cpp_source` (`_cpp_median`, `_cpp_quantile`, packages/ReactiveKernelsCpp/src/cpp_base_operations.jl).
 module ReactiveKernelsStatisticsExt
 
 using Statistics: Statistics
-using ReactiveKernels: ReactiveKernels, _JaxContext, _PyVal, _jax_error, _jax_where, _jax_is_array, _jax_known,
+using ReactiveKernels: ReactiveKernels, ProceduresDevice, _JaxContext, _PyVal, _jax_error, _jax_where, _jax_is_array, _jax_known,
     _jax_is_colon, _jax_literal, _jax_broadcast, _jax_function_of, _jax_call_positional
 import ReactiveKernels: _jax_function_call, _jax_call, _plate_counted_fold
 
 _plate_counted_fold(::typeof(Statistics.mean)) = true
-
-ReactiveKernels._cpp_external_call(ctx, ::typeof(Statistics.median), args) =
-    length(args) == 1 ? ReactiveKernels._cpp_median(ctx, only(args)) : nothing
-ReactiveKernels._cpp_external_call(ctx, ::typeof(Statistics.quantile), args) =
-    length(args) == 2 ? ReactiveKernels._cpp_quantile(ctx, args...) : nothing
 
 # `median` and `quantile` of values computed in a JAX function: the recorded
 # sources of the core (src/order_statistics.jl), as for `cpp_source`.
@@ -66,6 +61,13 @@ function _jax_quantile(ctx::_JaxContext, args, kw)
     _jax_call_positional(ctx, several ? ReactiveKernels._quantiles_of : ReactiveKernels._quantile_of,
         [x, p, alpha, keyword(:beta, alpha), ReactiveKernels._jax_type_value(P), _jax_literal(near)])
 end
+
+# In the device form of a method, with storage from the item's own.
+@inline Statistics.median(a::Union{ProceduresDevice.DeviceVector{T},ProceduresDevice.DeviceArray{T,2}}; dims = :) where {T<:Real} =
+    dims === (:) ? ProceduresDevice._median(a) : invoke(Statistics.median, Tuple{AbstractArray}, a; dims)
+@inline Statistics.quantile(a::ProceduresDevice.DeviceVector{<:Real}, p::Union{Real,Tuple{Vararg{Real}},AbstractVector{<:Real}};
+                            sorted::Bool = false, alpha::Real = 1.0, beta::Real = alpha) =
+    ProceduresDevice._quantile(a, p, alpha, beta, sorted)
 
 const _Reduction = Union{typeof(Statistics.mean),typeof(Statistics.var),typeof(Statistics.std)}
 

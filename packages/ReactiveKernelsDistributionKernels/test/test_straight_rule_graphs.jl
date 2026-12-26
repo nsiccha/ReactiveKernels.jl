@@ -1,7 +1,7 @@
 module StraightRuleGraphTests
 using Test, ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    _gamma_beyond_logpdf, _log1mexp_negexp
+    _gamma_beyond_logpdf, _log1mexp_negexp, _standard_normal_logcdf
 
 # A derivative rule's helpers are shared by every call site, so a source
 # backend runs the rule's argument checks where it is called. It can do that
@@ -10,9 +10,10 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
 # own is compiled as one region with the checks inside, and `jax_source` then
 # refuses the rule under a condition that depends on data ("a throw that
 # depends on data has no JAX translation"). The Gamma law's tail rule, the
-# complementary log-log rule and `rk_expm1` are called under such conditions
-# (a positive observation, an observed event), so their graphs are straight
-# lines and their choices between forms are recorded functions.
+# complementary log-log rule, the Normal log CDF's rule and `rk_expm1` are
+# called under such conditions (a positive observation, an observed event), so
+# their graphs are straight lines and their choices between forms are recorded
+# functions.
 @kernel straight_gamma_cells(xs::Vector{Float64}, t::Float64) = begin
     terms = plate(xs, Ref(t)) do x, s
         x > 0 ? (x == 1 ? s : _gamma_beyond_logpdf(x, 2.0, s, 0.0)) : -Inf
@@ -22,6 +23,12 @@ end
 @kernel straight_cloglog_cells(xs::Vector{Float64}, t::Float64) = begin
     terms = plate(xs, Ref(t)) do x, s
         x > 0 ? (x == 1 ? s : _log1mexp_negexp(s + x)) : -Inf
+    end
+    total = sum(terms)
+end
+@kernel straight_probit_cells(xs::Vector{Float64}, t::Float64) = begin
+    terms = plate(xs, Ref(t)) do x, s
+        x > 0 ? (x == 1 ? s : _standard_normal_logcdf(s + x)) : -Inf
     end
     total = sum(terms)
 end
@@ -36,6 +43,7 @@ end
     @testset "$name" for (name, rule, cells) in (
             ("the Gamma tail rule", _gamma_beyond_logpdf, straight_gamma_cells),
             ("the complementary log-log rule", _log1mexp_negexp, straight_cloglog_cells),
+            ("the Normal log CDF's rule", _standard_normal_logcdf, straight_probit_cells),
             ("rk_expm1", rk_expm1, straight_expm1_cells))
         _, _, inputs, primal, cuts = typeof(rule).parameters
         @testset "every cut checks its arguments first" for spec in (primal, cuts...)

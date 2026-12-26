@@ -27,14 +27,14 @@ matrices raises `CppEmissionError`.
 `transpose(x)` or `x'` of a real vector or matrix `x` shares `x`'s storage, as
 Julia's wrapper does, and is read in place. From 0.2.80 on it can be named by a
 statement or a local, passed to a kernel, an `@traceable` helper or a
-function, and returned by one that is called; before, only an operand of a
-product, a solve or a dotted call was translated. `size`, `axes`, `length`,
+function, and returned by one that is called. `size`, `axes`, `length`,
 indexing (`row[1, j]`, `X[i, j]`, `X[end]`), slices, `copy`, `collect` and the
 reductions `sum`, `prod`, `maximum`, `minimum`, `all` and `any` read it with
-Julia's results and bounds errors:
+Julia's results and bounds errors, and [`vcat` and `hcat`](cpp-arrays.md) join
+it to other arrays:
 
 ```@example cpp-linear-algebra
-using ReactiveKernels, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsCpp, LinearAlgebra
 @kernel basis(X, modes) = begin
     rows = plate(1:size(X, 1)) do i
         plate(1:length(modes)) do j

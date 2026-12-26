@@ -1,4 +1,5 @@
 using ReactiveKernels, ReactiveKernelsPPL, Random
+using Test     # `jax_python.jl` records what it skips
 length(ARGS) == 1 || error("usage: emit.jl OUTPUT_DIRECTORY")
 const OUTPUT = abspath(only(ARGS))
 mkpath(OUTPUT)

@@ -89,10 +89,7 @@ end
 function _vector_probe_compiles(part, operands::Int)
     doubles = _vector_doubles()
     doubles >= 2 || return false
-    io = IOBuffer()
-    InteractiveUtils.code_llvm(io, _vector_call_probe, Tuple{Type{part},NTuple{max(operands, 1),Vector{Float64}}};
-                               debuginfo = :none)
-    code = String(take!(io))
+    code = _llvm_code(_vector_call_probe, Tuple{Type{part},NTuple{max(operands, 1),Vector{Float64}}})
     # A call left in the loop keeps it scalar; LLVM's own intrinsics are not calls.
     any(line -> occursin(r"\b(?:call|invoke)\b", line) && !occursin("@llvm.", line), eachline(IOBuffer(code))) &&
         return false

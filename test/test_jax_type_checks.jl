@@ -158,7 +158,60 @@ for f in (m.kernel, jax.grad(m.kernel)):
     assert min(counts) > 0 and max(counts) <= 2 * min(counts), counts
     print('type-check trace equation counts:', counts)
 """)
-            @test success(`$RK_JAX_PYTHON $driver $path`)
+            @test rk_jax_passes(`$driver $path`)
         end
     end
+end
+
+# Julia decides these conditions from types, so the other arm does not have to fit the
+# value: here it indexes a matrix as an array of three dimensions. What `f(M)` gives has
+# to stay known where `f` is an argument or a local function.
+module JAXTypeConditions
+using ReactiveKernels
+@traceable halved(M) = 0.5 * M
+@traceable multiples(x) = [1.0 * x, 2.0 * x]
+@traceable doubles!(M) = begin M[1, 1] *= 2.0; 3.0 * M end
+@traceable of_result(f, M, x) = begin B = f(M); r = if B isa AbstractMatrix; B[1, :]; else B[1, :, :]; end; sum(r) * x[1] end
+@traceable negated(f, M, x) = begin B = f(M); r = if !(B isa AbstractMatrix); B[1, :, :]; else B[1, :]; end; sum(r) * x[1] end
+@traceable identical(f, M, x) = begin B = f(M); r = if B === nothing; B[1, :, :]; else B[1, :]; end; sum(r) * x[1] end
+@traceable several(f, M, x) = begin B = f(M); r = if B isa AbstractArray && B isa AbstractMatrix; B[1, :]; else B[1, :, :]; end; sum(r) * x[1] end
+@traceable chained(f, M, x) = begin B = f(M); r = if B isa AbstractVector; B[1, 1, 1, :]; elseif B isa AbstractMatrix; B[1, :]; else B[1, :, :]; end; sum(r) * x[1] end
+@traceable called_in_condition(f, M, x) = begin r = if f(M) isa AbstractMatrix; M[1, :]; else M[1, :, :]; end; sum(r) * x[1] end
+@traceable named_condition(f, M, x) = begin B = f(M); matrix = B isa AbstractMatrix; r = if matrix; B[1, :]; else B[1, :, :]; end; sum(r) * x[1] end
+@traceable of_local_function(f, M, x) = begin g = y -> f(y); B = g(M); r = if B isa AbstractMatrix; B[1, :]; else B[1, :, :]; end; sum(r) * x[1] end
+@traceable of_vectors(f, M, x) = begin g = y -> multiples(y); v = g(x); r = if v isa AbstractVector; v[2]; else v[2, :, :]; end; sum(r) * x[1] end
+@traceable of_vectors_called(f, M, x) = begin h = () -> multiples(x); r = if h() isa AbstractVector; h()[2]; else h()[2, :, :]; end; sum(r) * x[1] end
+# The condition's call writes into `A`, which the arm reads.
+@traceable written_in_condition(f, M, x) = begin A = 1.0 * M; r = if doubles!(A) isa AbstractMatrix; A[1, :]; else A[1, :, :]; end; sum(r) * x[1] end
+# A truth value that a loop or a branch changes is not known any more.
+@traceable changed_in_loop(f, M, x) = begin found = false; for i in eachindex(x); if x[i] > 1.5; found = true; end; end; found ? 2.0 * x[1] : 3.0 * x[1] end
+@traceable changed_in_branch(f, M, x) = begin large = true; if x[1] < 1.5; large = false; end; large ? 2.0 * x[1] : 3.0 * x[1] end
+const PROGRAMS = (:of_result, :negated, :identical, :several, :chained, :called_in_condition, :named_condition,
+                  :of_local_function, :of_vectors, :of_vectors_called, :written_in_condition, :changed_in_loop,
+                  :changed_in_branch)
+for f in PROGRAMS
+    given = Symbol(f, :_given)
+    @eval @traceable $given(M, x) = $f(halved, M, x)
+    @eval @kernel $(Symbol(:device_, f))(x::Vector{Float64}, M::Matrix{Float64}) = begin
+        total = $given(M, x)
+        return total
+    end
+    @eval @kernel $(Symbol(:host_, f))(s::Float64, x::Vector{Float64}, M::Matrix{Float64}) = begin
+        q = $given(M, x)
+        total = s * q
+        return total
+    end
+end
+end
+@testset "jax_source: conditions on the type of what a given function returns" begin
+    x, M = [1.0, 2.0], [1.0 2.0; 3.0 4.0]
+    kernel(f) = getglobal(JAXTypeConditions, f)
+    rk_jax_test_cases([[(; name = "$f", kernel = kernel(Symbol(:device_, f)), args = (x, M), have = (:x, :M),
+                           data = (), want = :total, grad = true) for f in JAXTypeConditions.PROGRAMS];
+                       [(; name = "$f in prepare_data", kernel = kernel(Symbol(:host_, f)), args = (2.0, x, M),
+                           have = (:s, :x, :M), data = (:x, :M), want = :total, grad = true)
+                        for f in JAXTypeConditions.PROGRAMS]])
+    # Only the arm that Julia runs is translated.
+    source = string(jax_source(kernel(:device_of_result); have = (:x, :M), want = :total))
+    @test occursin("r = B[0, :]", source) && !occursin("[0, :, :]", source)
 end

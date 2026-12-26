@@ -1,13 +1,10 @@
 # C++ arrays
 
-This guide continues [C++ translations](cpp-translations.md): the forms that
-make, read and describe vectors and matrices in `cpp_source`, each with
-Julia's semantics.
-Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
-rows and writes into slices are in
-[C++ broadcasts and slice writes](cpp-broadcasts.md).
-`push!` onto a local vector, filtered comprehensions and nested `for` clauses
-are in [C++ vectors that grow](cpp-growth.md).
+This [C++ translation guide](cpp-translations.md) covers vectors and
+matrices in `cpp_source`. See [broadcasts and slice writes](cpp-broadcasts.md)
+for `reshape`, `vec`, `permutedims` and row-wise products with gathered rows,
+and [vectors that grow](cpp-growth.md) for local `push!`, filtered
+comprehensions and nested `for` clauses.
 
 ## Slices and comprehensions
 
@@ -31,7 +28,7 @@ A comprehension `[f(x) for x in xs]`, or the typed `T[f(x) for x in xs]`,
 gives a fresh array of the sequence's shape; two iterators,
 `[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
 first iterator. The element type is the element expression's, or `T`, also
-for an empty comprehension. Each axis is a runtime loop over a vector, a
+when empty. Each axis is a runtime loop over a vector, a
 matrix or a unit range.
 
 A vector literal `[x, y]` gives a fresh vector of its elements, converted to
@@ -43,9 +40,9 @@ empty `Vector{T}`, while the untyped `[]` has no element type and raises
 `CppEmissionError`, as do the typed concatenations `T[a; b]` and `T[a b]`.
 A literal that is a value of its own in a built graph, the call
 `Base.vect(x, y)` or `getindex(T, x, y)` Julia lowers it to, translates the
-same way (0.1.585 and later). An `@rkppl` program holds one where it binds a
+same way (0.1.585+). An `@rkppl` program holds one where it binds a
 literal to a name, `v = [a, b]`, or passes one to a kernel,
-`f([a, b], [K])`; `cpp_source` refused such a call before.
+`f([a, b], [K])`.
 
 `vcat(a, b, …)` and `[a; b]` (0.1.603+) append numerical scalars and vectors,
 including unit ranges, into a fresh vector. With a matrix among the operands
@@ -58,10 +55,14 @@ holds [nested arrays](#Nested-results-and-stacking). No rows is an error
 (status 10), as in Julia, which has no value for that reduction.
 
 `hcat(a, b, …)` and `[a b]` (0.1.697+) join their columns into a fresh matrix.
-Each matrix contributes its runtime width, each vector or scalar one column.
+A matrix contributes its width, a vector or scalar one column.
 Row counts must match (status 1), even for zero columns.
 
-Both use Julia's promoted element type. For example, `vcat(1:n, x)` with a
+Either reads transposed operands in place (ReactiveKernelsCpp 0.1.4+):
+`vcat(M, transpose(v))` adds `v` as a row. `hcat` of transposed vectors is, as in
+Julia, a [transposed vector](cpp-linear-algebra.md#Transposed-arrays-as-values).
+
+Both use Julia's promoted element type: `vcat(1:n, x)` with a
 `Float64` vector produces `Float64`s. Converting a negative `Int64` to `UInt64`
 raises `InexactError` (status 7).
 
@@ -103,26 +104,28 @@ A matrix takes such a vector on either axis or both, beside integers, ranges
 and colons: `B[rows, j]`, `B[i, cols]`, `B[rows, :]` (0.2.81+). So
 does a Boolean vector, which selects the entries where it is `true`:
 `v[mask]`, `v[v .> 0]`, `B[keep, :]`. A mask must be as long as its axis
-(status 3). A transposed matrix is read the same way (0.2.84+; earlier
-versions exchanged the axes of a result that keeps both, as `B'[rows, :]`).
+(status 3). A transposed matrix is read the same way (0.2.84+).
 `view(v, a:b)` (0.1.552+), a matrix column or its run, `view(A, :, j)` or
 `view(A, a:b, j)` (0.2.132+), and `view(v, idx)` at integer positions are
 read-only: writing through one raises `CppEmissionError`. A view sees later
 writes to its parent ([C++ views](cpp-views.md)). An index
 outside the array is the bounds error (status 3, or `std::out_of_range`); an
 empty range reads nothing. `view(v, :)` (0.2.148+) is `view(v, 1:length(v))`.
-Other views, a Boolean matrix as an index and writes at positions or a mask
+Other `view` calls, a Boolean matrix as an index and writes at positions or a mask
 raise `CppEmissionError`.
 
 ## Plates over arrays and tuples
 
-With a matrix operand (0.2.31+), `plate` produces a matrix in column-major
-order. Both axes [broadcast](cpp-broadcasts.md) at runtime. A vector varies
-along rows, singleton axes repeat and empty axes run no cells. `Ref(A)`
-passes the whole matrix to each cell.
+With a matrix (0.2.31+), `plate` produces a column-major matrix. Both axes
+[broadcast](cpp-broadcasts.md) at runtime. Vectors vary along rows, singleton
+axes repeat and empty axes run no cells. `Ref(A)` passes the whole matrix.
 
-A tuple of numbers of one type acts like a vector (0.1.573+). Mixed numeric
-types in a tuple raise `CppEmissionError`.
+ReactiveKernelsCpp 0.1.7+ broadcasts row counts in `plate(eachrow(Y), eachrow(M))`
+or column counts with `eachcol`. Each cell reads vector views of input or
+computed matrices, including in `@traceable` helpers. Entries cannot return
+these views.
+
+Numeric tuples act like vectors (0.1.573+). Mixed types raise `CppEmissionError`.
 
 ## Nested results and stacking
 

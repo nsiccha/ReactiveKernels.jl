@@ -1,5 +1,5 @@
 module CZTCompilerRecordTests
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 include(joinpath(@__DIR__, "jax_python.jl"))
 
 @traceable function complex_copy(x)
@@ -114,7 +114,7 @@ for live, prepared, dtype in ((copy32, copy32_prepared, np.complex64),
     else:
         raise AssertionError('declared complex precision must be checked')
 """)
-            @test success(`$RK_JAX_PYTHON $driver`)
+            @test rk_jax_passes(`$driver`)
         end
     end
 end

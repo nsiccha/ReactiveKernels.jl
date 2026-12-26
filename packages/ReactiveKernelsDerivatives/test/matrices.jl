@@ -4,6 +4,7 @@
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test, LinearAlgebra
 import ReactiveKernelsJS, MutatingFunctions, Enzyme
+import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
 

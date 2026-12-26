@@ -9,11 +9,11 @@ for their distributions, domains, conditioning data and coordinate map.
 ## Where to connect a model
 
 The C++ emitter resolves source recipes in `_cpp_source_recipe` in
-[`cpp.jl`](../../src/cpp.jl) and enters the plate and scan bodies in
-[`cpp_loops.jl`](../../src/cpp_loops.jl). JavaScript walks canonical
+[`cpp.jl`](../../packages/ReactiveKernelsCpp/src/cpp.jl) and enters the plate and scan bodies in
+[`cpp_loops.jl`](../../packages/ReactiveKernelsCpp/src/cpp_loops.jl). JavaScript walks canonical
 value IDs in `_js_plan_body!` and enters the bodies with `_js_plate!` and
 `_js_scan!` in [`js.jl`](../../packages/ReactiveKernelsJS/src/js.jl).
-[`flatppl.jl`](../../src/flatppl.jl) reads the same plan, including the
+[`flatppl.jl`](../../packages/ReactiveKernelsFlatPPL/src/flatppl.jl) reads the same plan, including the
 generated operation body and the recorded source of a compiled helper.
 The package provides `ReactiveKernels.flatppl_source`. Only the model
 bridge and numerical experiment depend on the external exporter.
@@ -114,7 +114,7 @@ carry that is also the output, including a one-field named carry. A
 zero-step scan needs an empty sequence, which the pinned FlatPPL build
 cannot construct here. The bridge tests that refusal. Empty vectors,
 out-of-range gathers and lazy branches outside the subset are rejected
-in the [package tests](../../test/test_flatppl_source.jl). The package also
+in the [package tests](../../packages/ReactiveKernelsFlatPPL/test/test_flatppl_source.jl). The package also
 supports [per-cell sums](../../docs/src/flatppl-cells.md) of unequal-length vectors.
 General ragged plates, arbitrary history, multiple carry fields and stochastic
 scan statements are outside this experiment.

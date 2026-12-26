@@ -1,6 +1,6 @@
 module KernelObjectValuesTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: lognormal, gamma, weibull, normal
 import Distributions, Enzyme
@@ -110,6 +110,28 @@ end
         h = 1e-6
         slope = (expected(params[1] + h, params[2], 6) - expected(params[1] - h, params[2], 6)) / 2h
         @test result.grad ≈ slope rtol = 1e-5
+    end
+end
+
+# An endpoint, or a function that a record holds, called with dots.
+@kernel law_value_of_points(x::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    d = lognormal(mu, sigma)
+    o = (; twice = v -> 2v, by = 3.0)
+    total = sum(d.cdf.(x)) + o.by * sum(o.twice.(x))
+    return total
+end
+@testset "jax_source: an endpoint of a law called with dots" begin
+    x, mu, sigma = [0.5, 1.0, 4.0], 0.8, 0.6
+    f = prepare(law_value_of_points; want = :total)
+    law = Distributions.LogNormal(mu, sigma)
+    @test f(x, mu, sigma) ≈ sum(Distributions.cdf.(law, x)) + 6sum(x)
+    source = jax_source(law_value_of_points; functions = (value = :total,))
+    if rk_jax_available()
+        result = rk_jax_evaluate(source, :value, (x, mu, sigma); grad = true)
+        @test result.value ≈ f(x, mu, sigma)
+        @test result.grad ≈ Distributions.pdf.(law, x) .+ 6 rtol = 1e-8
+    else
+        @test_skip false
     end
 end
 

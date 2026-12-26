@@ -1,7 +1,7 @@
 name = "ReactiveKernelsDerivatives"
 uuid = "fa88d159-6ba8-4c00-a26d-76e1401565a9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.1"
+version = "0.1.3"
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -16,9 +16,9 @@ DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
 DiffRules = "1.18.1"
 DifferentiationInterface = "0.7"
 Enzyme = "0.13"
-LogExpFunctions = "1.0.2"
+LogExpFunctions = "0.3.6, 1.0.2"
 MutatingFunctions = "0.1.10"
-ReactiveKernels = "0.2.320"
+ReactiveKernels = "0.2.378"
 SpecialFunctions = "2"
 julia = "1.10"
 
@@ -27,10 +27,13 @@ DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
+ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
+ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
+ReactiveKernelsWGSL = "ebcbc221-fc8e-4a23-af16-b327e8475fd7"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["DifferentiationInterface", "Enzyme", "LogExpFunctions", "MutatingFunctions", "ReactiveKernelsDistributionKernels", "ReactiveKernelsJS", "SpecialFunctions", "Test"]
+test = ["DifferentiationInterface", "Enzyme", "LogExpFunctions", "MutatingFunctions", "ReactiveKernelsCpp", "ReactiveKernelsDistributionKernels", "ReactiveKernelsJAX", "ReactiveKernelsJS", "ReactiveKernelsWGSL", "SpecialFunctions", "Test"]

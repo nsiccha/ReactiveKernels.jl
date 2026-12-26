@@ -2,6 +2,8 @@
 # the side of an `ifelse` that is not chosen, a second run of a branch.
 
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, Test
+import ReactiveKernelsWGSL
+import ReactiveKernelsCpp, ReactiveKernelsJAX   # `cpp_source` and `jax_source` are their methods since the back ends are packages
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
 using LinearAlgebra: Diagonal, LowerTriangular, dot
@@ -1136,7 +1138,7 @@ end
 end
 
 # A shader computes with 32 bits.
-isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 @testset "the way back through a small matrix, in WebGPU" begin
     g = gradient_kernel(Shorter.line32; active = :q)
     q, X, y = Float32[0.2, -0.3, 0.1, 0.4, -0.1], Float32[0.25 * mod(i + 3j, 4) - 0.1 * mod(i * j, 7) for i in 1:3, j in 1:5], Float32[0.7, -0.2, 0.5]

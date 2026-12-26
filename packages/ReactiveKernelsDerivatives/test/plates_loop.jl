@@ -3,6 +3,7 @@
 
 module LoopedPlates
 using ReactiveKernels
+import ReactiveKernelsCpp   # `cpp_source` is its method since ReactiveKernels 0.2.346
 using ReactiveKernels: _input_check, _rk_logrising as logrising
 using LogExpFunctions: logaddexp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, student_t

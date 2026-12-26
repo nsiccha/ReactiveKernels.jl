@@ -155,8 +155,9 @@ end
 
 Check the HAVE input `input` at the entry of every prepared cut of `spec` that
 takes it and reads it: native, each `vectorize` lane, the primal of every
-derivative operator, non-allocating and JAX. The cut calls `f(args...)` once
-before it returns, where a `Symbol` in `args` names a value of the kernel (the
+derivative operator, non-allocating and JAX. The cut calls `f(args...)` once,
+as soon as it knows every argument, so a check of inputs alone runs before the
+input is read. A `Symbol` in `args` names a value of the kernel (the
 input itself, or a value computed from data such as a size) and anything else
 is passed as written. `f` throws when the input does not fit and returns
 `nothing`. It must read the input's shape alone, never its entries: no read
@@ -397,10 +398,10 @@ function _kernel_batched_signature_callable(
 end
 
 function Base.show(io::IO, spec::KernelSpec)
-    have = join(string.(spec.have_names), ", ")
-    want = join(string.(spec.want_names), ", ")
-    print(io, "KernelSpec(", have, " -> ", want, "; ",
-          length(spec.ports), " ports, ", length(spec.graph.recipes), " recipes)")
+    print(io, "KernelSpec(")
+    _show_boundary(io, spec.have_names, spec.want_names)
+    print(io, "; ports = ", length(spec.ports), ", recipes = ",
+          length(spec.graph.recipes), ")")
 end
 
 Base.keys(spec::KernelSpec) = Tuple(spec.port_order)
@@ -685,7 +686,7 @@ Base.@nospecializeinfer function _kernel_inline_call_inputs(ins, source,
     signature isa _KernelEndpointCallSignature && return _tuple(ins)
     source isa Expr && source.head === :call || return _tuple(ins)
     available = Dict{Symbol,Any}(value.name => value for value in ins)
-    args = source.args[2:end]
+    args = _kernel_bound_arguments(source, signature)
     _all_of(arg -> arg isa Symbol && haskey(available, arg), args) || return _tuple(ins)
     _tuple(available[arg] for arg in args)
 end
@@ -722,19 +723,49 @@ function _kernel_assignment_identity(graph::Graph, target::Value, source::Value)
         _kernel_source_proves(graph, source, T)
 end
 
-# The boundary a positional nested call must match wherever a kernel body
-# lowers it: spliced into a straight-line recipe (`_kernel_add!`) or applied
-# in a lazy arm, loop or closure (`_kernel_unspliced_call_lowering`).
+# The boundary a nested call must match wherever a kernel body lowers it:
+# spliced into a straight-line recipe (`_kernel_add!`), after
+# `_kernel_bind_call` gave each port its argument, or applied in a lazy arm,
+# loop or closure (`_kernel_unspliced_call_lowering`).
 Base.@nospecializeinfer function _kernel_check_nested_call(
         @nospecialize(spec::KernelSpec), argument_count::Int)
-    _kernel_inline_signature_supported(getfield(spec, :call_signature)) || throw(ArgumentError(
-        "nested KernelSpec calls currently require a positional-only boundary; " *
-        "prepare kernels with keyword inputs separately"))
     port_count = length(inputs(spec))
     argument_count == port_count || throw(ArgumentError(
         "nested KernelSpec call has $argument_count argument(s), but its default HAVE " *
         "boundary has $port_count port(s)"))
     nothing
+end
+
+# The values that a spliced call gives the HAVE ports, and the call that names
+# them. `_kernel_bind_call` bound the calls whose child is known where the
+# caller is written. A child that only the run of a builder knows, such as the
+# argument of a function, is called here as written: `child(x)`. Its omitted
+# defaults become recipes, and a call it cannot take is refused in the same
+# words.
+Base.@nospecializeinfer function _kernel_bind_inputs!(
+        graph::Graph, call_inputs::Tuple, @nospecialize(spec::KernelSpec), source)
+    getfield(spec, :call_signature) isa _KernelCallSignature && Meta.isexpr(source, :call) ||
+        return call_inputs, source
+    formals = _kernel_call_formals(spec)
+    P, K = formals.positional, formals.keywords
+    _any_of(identity, formals.optional) || !isempty(K) || return call_inputs, source
+    positional, names, _, _ = _kernel_call_arguments(source.args[2:end])
+    isempty(names) || return call_inputs, source
+    n = length(positional)
+    isempty(K) && n == length(P) && return call_inputs, source
+    _kernel_required_count(formals) <= n <= length(P) &&
+        _all_of(i -> formals.optional[length(P)+i], eachindex(K)) || _kernel_refuse_call(source, formals)
+    bound = Any[call_inputs...]
+    for (i, formal) in enumerate(inputs(spec))
+        i <= n && continue
+        argument = value!(graph, _kernel_gensym(:kernel_argument), valtype(formal))
+        given = _tuple(bound)
+        provider = formals.providers[i]
+        _add_recipe!(graph, given, (argument,), provider, 1.0, nothing, false,
+                     Expr(:call, QuoteNode(provider), (value.name for value in given)...))
+        push!(bound, argument)
+    end
+    _tuple(bound), _kernel_bound_call(source.args[1], spec, Any[value.name for value in bound])
 end
 
 # Generated endpoint views give this structural splicer a new concrete
@@ -760,7 +791,8 @@ Base.@nospecializeinfer function _kernel_add!(
 
     child_inputs = inputs(spec)
     child_outputs = outputs(spec)
-    call_inputs = _kernel_inline_call_inputs(ins, source, getfield(spec, :call_signature))
+    call_inputs, source = _kernel_bind_inputs!(graph,
+        _kernel_inline_call_inputs(ins, source, getfield(spec, :call_signature)), spec, source)
     _kernel_check_nested_call(spec, length(call_inputs))
 
     # A multi-output child bound to ONE name (`t = child(x)`, or a strict
@@ -1698,21 +1730,29 @@ end
 # Julia parses `f(name = value)` as a keyword call, but a downstream macro-generated
 # closure cannot retain that spelling verbatim. Normalize it to the equivalent
 # `f(; name = value)` AST before endpoint and operation lowering so both authoring
-# spellings share one grammar.
+# spellings share one grammar. Keywords before a `;` come before those after it, as
+# Julia joins them, so a later `kws...` still replaces an earlier `name = value`.
 function _kernel_normalize_call_kwargs(ex)
     ex isa Expr || return ex
+    if ex.head === :function || (ex.head === :(=) && _kernel_is_method_signature(ex.args[1]))
+        return Expr(ex.head, _kernel_normalize_signature_kwargs(ex.args[1]),
+            (_kernel_normalize_call_kwargs(arg) for arg in ex.args[2:end])...)
+    end
     if ex.head === :call
         positional = Any[]
         keywords = Any[]
+        after_semicolon = Any[]
         for arg in ex.args
             if arg isa Expr && arg.head === :kw
                 push!(keywords, arg)
+            elseif arg isa Expr && arg.head === :parameters
+                append!(after_semicolon, arg.args)
             else
                 push!(positional, arg)
             end
         end
         if !isempty(keywords)
-            call_args = Any[positional[1], Expr(:parameters, keywords...),
+            call_args = Any[positional[1], Expr(:parameters, keywords..., after_semicolon...),
                             positional[2:end]...]
             return Expr(:call,
                 (_kernel_normalize_call_kwargs(arg) for arg in call_args)...)
@@ -1731,6 +1771,16 @@ function _kernel_normalize_call_kwargs(ex)
     end
     return Expr(ex.head,
         (_kernel_normalize_call_kwargs(arg) for arg in ex.args)...)
+end
+
+# The signature of a local function is no call: `name = value` before its `;` is an
+# optional positional argument and stays there. Calls inside the defaults are calls.
+function _kernel_normalize_signature_kwargs(signature)
+    signature isa Expr || return signature
+    args = Any[_kernel_normalize_call_kwargs(arg) for arg in signature.args]
+    _symbol_in(signature.head, (:where, :(::))) &&
+        (args[1] = _kernel_normalize_signature_kwargs(signature.args[1]))
+    Expr(signature.head, args...)
 end
 
 function _kernel_return_names(ex)
@@ -2141,11 +2191,12 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
         push!(bindings, Expr(:(=), temp, source))
     end
     statements = bindings
+    memo = _StoreMemo()
     pending_checks = copy(p.checks)
     ready(c) = _check_arguments_known(a -> haskey(expr_of, canon_id(g, a.id)), c)
     emit_checks!() = _emit_ready_checks!(pending_checks, ready) do c
-        f = c.f isa _AuthoredCallCheck ? typeof(c.f)(()) : c.f
-        push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check), QuoteNode(f),
+        push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check),
+            QuoteNode(_program_check(c.f)),
             (a isa Value ? expr_of[canon_id(g, a.id)] : a for a in c.args)...))
     end
     typed_locals = false
@@ -2181,7 +2232,8 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
                 op = _KernelSourceOp(Val(op.token), Val(op.form), op.f,
                     op.ignored_throws, op.call_identity, op.mod, r.source)
             end
-            inlined = Expr(:call, QuoteNode(op), actual_inputs...)
+            # Over copies of what it writes into, as in the child's own plan.
+            inlined = _owned_operations(Expr(:call, QuoteNode(op), actual_inputs...), memo)
             outs = Symbol[bind_name(v) for v in r.outputs]
             for (v, temp) in zip(r.outputs, outs)
                 expr_of[canon_id(g, v.id)] = temp
@@ -2308,14 +2360,276 @@ function _kernel_called_spec(ex, mod, locals, nested_specs, scoped = ())
     spec isa KernelSpec ? spec : nothing
 end
 
+# An argument whose place in the call is not its place in the source.
+_kernel_spread_argument(arg) = Meta.isexpr(arg, (:parameters, :kw, :(...)))
+
+# An argument the call leaves out. `provider` computes its default from the
+# arguments before it, as in Julia.
+struct _KernelOmittedArgument
+    provider::Any
+end
+
+# What a call of `spec` can give: the arguments by position, then the keywords.
+# `optional` says for each of them whether it has a default, and `providers`
+# holds the defaults.
+struct _KernelCallFormals
+    positional::Vector{Symbol}
+    keywords::Vector{Symbol}
+    optional::Vector{Bool}
+    providers::Vector{Any}
+end
+
+function _kernel_name_list(names)
+    list = Symbol[]
+    for name in names
+        push!(list, name::Symbol)
+    end
+    list
+end
+
+# The place of `name` in `names`, or 0.
+function _kernel_name_place(names::Vector{Symbol}, name::Symbol)
+    for i in eachindex(names)
+        names[i] === name && return i
+    end
+    0
+end
+
+Base.@nospecializeinfer function _kernel_call_formals(@nospecialize(spec::KernelSpec))
+    signature = getfield(spec, :call_signature)
+    if signature isa _KernelCallSignature
+        P, K, M = typeof(signature).parameters
+        optional, providers = Bool[], Any[]
+        for (has_default, provider) in zip(Bool[has::Bool for has in M], Any[getfield(signature, :defaults)...])
+            push!(optional, has_default)
+            push!(providers, provider)
+        end
+        return _KernelCallFormals(_kernel_name_list(P), _kernel_name_list(K), optional, providers)
+    end
+    names = _kernel_name_list(signature isa _KernelEndpointCallSignature ?
+        typeof(signature).parameters[2] : getfield(spec, :have_names))
+    _KernelCallFormals(names, Symbol[], fill(false, length(names)), Any[nothing for _ in names])
+end
+
+# How many arguments a call has to give by position.
+_kernel_required_count(formals::_KernelCallFormals) =
+    _sum_of(i -> formals.optional[i] ? 0 : 1, eachindex(formals.positional))
+
+# Append a positional argument, a splatted tuple of the source written out.
+function _kernel_place_argument!(positional::Vector{Any}, arg)
+    if Meta.isexpr(arg, :(...), 1) && _kernel_plain_tuple(arg.args[1])
+        for element in arg.args[1].args
+            _kernel_place_argument!(positional, element)
+        end
+    else
+        push!(positional, arg)
+    end
+    positional
+end
+
+# `f(x; s = 2) do v … end` is `f(v -> …, x; s = 2)`, as in Julia.
+function _kernel_do_call(call::Expr, block)
+    at = length(call.args) > 1 && Meta.isexpr(call.args[2], :parameters) ? 2 : 1
+    Expr(:call, call.args[1:at]..., block, call.args[at+1:end]...)
+end
+
+# The positional arguments of a call, its keywords' names and values, and
+# whether a splat is left, whose length or names only the running program knows.
+function _kernel_call_arguments(arguments)
+    positional, names, given = Any[], Symbol[], Any[]
+    splatted = false
+    for arg in arguments
+        if !Meta.isexpr(arg, (:parameters, :kw))
+            _kernel_place_argument!(positional, arg)
+            continue
+        end
+        for keyword in (arg.head === :parameters ? arg.args : Any[arg])
+            # `f(; both...)` and `f(; name => value)` name them when they run.
+            if !(keyword isa Symbol || Meta.isexpr(keyword, (:kw, :.)))
+                splatted = true
+                continue
+            end
+            # `f(; a)` and `f(; r.a)` are `f(; a = a)` and `f(; a = r.a)`.
+            push!(names, (keyword isa Symbol ? keyword : keyword.head === :. ?
+                keyword.args[2].value : keyword.args[1])::Symbol)
+            push!(given, Meta.isexpr(keyword, :kw) ? keyword.args[2] : keyword)
+        end
+    end
+    splatted |= _any_of(arg -> Meta.isexpr(arg, :(...)), positional)
+    positional, names, given, splatted
+end
+
+# A call as its author reads it, for a message: `f(a = b)`, `f(x; a = b)`.
+function _kernel_call_text(call::Expr)
+    call.head === :call || return string(Base.remove_linenums!(copy(call)))
+    callee = call.args[1]
+    callee isa Union{GlobalRef,KernelSpec} && (callee = _kernel_inline_callee_name(callee))
+    positional, keywords = Any[], Any[]
+    for arg in call.args[2:end]
+        Meta.isexpr(arg, :parameters) ? append!(keywords, arg.args) :
+            push!(Meta.isexpr(arg, :kw) ? keywords : positional, arg)
+    end
+    call = isempty(positional) && _all_of(k -> Meta.isexpr(k, :kw), keywords) || isempty(keywords) ?
+        Expr(:call, callee, positional..., keywords...) :
+        Expr(:call, callee, Expr(:parameters, keywords...), positional...)
+    string(Base.remove_linenums!(copy(call)))
+end
+
+# The call that gives by position what `authored` gives by the names of
+# positional arguments, or `nothing` where it leaves one of them out.
+function _kernel_positional_call(authored::Expr, formals::_KernelCallFormals, positional, names, given)
+    placed, keywords = copy(positional), Any[]
+    for i in length(positional)+1:length(formals.positional)
+        at = _kernel_name_place(names, formals.positional[i])
+        at == 0 ? (formals.optional[i] || return nothing) :
+            length(placed) == i - 1 ? push!(placed, given[at]) : return nothing
+    end
+    for (name, value) in zip(names, given)
+        at = _kernel_name_place(formals.positional, name)
+        at == 0 ? push!(keywords, Expr(:kw, name, value)) :
+            at > length(positional) || return nothing
+    end
+    Expr(:call, authored.args[1], placed..., keywords...)
+end
+
+# The refusal of a call that Julia would refuse when it runs, in the words of
+# the call. A keyword that names an argument the kernel takes by position gets
+# the call that gives it there.
+function _kernel_refuse_call(authored::Expr, formals::_KernelCallFormals)
+    P, K = formals.positional, formals.keywords
+    positional, names, given, splatted = _kernel_call_arguments(
+        authored.head === :. ? authored.args[2].args : authored.args[2:end])
+    name = _kernel_inline_callee_name(authored.args[1])
+    form = string("its call is `", name, "(", join(P, ", "),
+                  isempty(K) ? "" : string("; ", join(K, ", ")), ")`")
+    refuse(words...) = throw(ArgumentError(string("`", _kernel_call_text(authored), "` ", words...)))
+    for (i, keyword) in enumerate(names)
+        if _kernel_name_place(P, keyword) != 0
+            call = splatted || authored.head !== :call ? nothing :
+                _kernel_positional_call(authored, formals, positional, names, given)
+            refuse("gives the keyword `", keyword, "`, but the kernel `", name, "` takes `", keyword,
+                   "` by position", call === nothing ? string("; ", form) :
+                   string(": write `", _kernel_call_text(call), "`"))
+        end
+        _kernel_name_place(K, keyword) == 0 && refuse("gives the keyword `", keyword,
+            "`, which the kernel `", name, "` does not take; ", form)
+        _kernel_name_place(names, keyword) < i && refuse("gives the keyword `", keyword, "` twice")
+    end
+    splatted && refuse("splats an argument whose length is not known here, but the endpoint `", name,
+        "` takes its arguments by position, each written out; ", form)
+    required = _kernel_required_count(formals)
+    if required <= length(positional) <= length(P)
+        for (i, keyword) in enumerate(K)
+            formals.optional[length(P)+i] || _kernel_name_place(names, keyword) != 0 ||
+                refuse("leaves out the keyword `", keyword, "`, which the kernel `", name, "` needs; ", form)
+        end
+    end
+    refuse("gives ", length(positional), " argument(s) by position, but the kernel `", name, "` takes ",
+           required < length(P) ? string(required, " to ") : "", length(P), "; ", form)
+end
+
+# The call of `callee` that gives the arguments `bound`, one for each HAVE port
+# of the kernel `spec` in their order. Keywords stay keywords: the statement of
+# a plate cell is lowered twice, and this form binds to itself.
+function _kernel_bound_call(callee, spec::KernelSpec, bound)
+    formals = _kernel_call_formals(spec)
+    isempty(formals.keywords) && return Expr(:call, callee, bound...)
+    n = length(formals.positional)
+    keywords = Expr(:parameters)
+    for (i, name) in enumerate(formals.keywords)
+        push!(keywords.args, Expr(:kw, name, bound[n+i]))
+    end
+    Expr(:call, callee, keywords, bound[1:n]...)
+end
+
+# The arguments of a bound call in the order of the HAVE ports.
+Base.@nospecializeinfer function _kernel_bound_arguments(source::Expr, @nospecialize(signature))
+    args = source.args[2:end]
+    signature isa _KernelCallSignature && !isempty(args) && Meta.isexpr(args[1], :parameters) ||
+        return args
+    positional, names, given, _ = _kernel_call_arguments(args)
+    keywords = _kernel_name_list(typeof(signature).parameters[2])
+    length(names) == length(keywords) || return args
+    for name in keywords
+        at = _kernel_name_place(names, name)
+        at == 0 && return args
+        push!(positional, given[at])
+    end
+    positional
+end
+
+# `call` of the kernel `spec` with its arguments bound as Julia binds them, and
+# whether it now gives each HAVE port one argument, listed in the ports' order,
+# so that the child's graph can stand in the place of the call.
+#
+# Keywords go to their ports and a splatted tuple of the source is written out.
+# On a straight line an argument left out is a recipe over the arguments before
+# it (`_KernelOmittedArgument`). Elsewhere, and where a splat is left, the call
+# keeps its form for the child prepared with its signature
+# (`_kernel_unspliced_call_lowering`), which binds it when it runs. A call that
+# cannot be right is refused where the caller is defined, in every position:
+# `authored` is the call as written, for the message.
+function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straight::Bool)
+    arguments = call.args[2:end]
+    signature = getfield(spec, :call_signature)
+    endpoint = signature isa _KernelEndpointCallSignature
+    if !_any_of(_kernel_spread_argument, arguments)
+        endpoint && return call, true
+        if _kernel_inline_signature_supported(signature)
+            length(arguments) == length(inputs(spec)) && return call, true
+            # Without a default there is one count that is right.
+            _any_of(identity, _kernel_call_formals(spec).optional) ||
+                _kernel_check_nested_call(spec, length(arguments))
+        end
+    end
+    # A staged call describes only its boundary, not the child's signature.
+    _build_call_slot(call.args[1]) === nothing || throw(_UnsupportedConstructor())
+    formals = _kernel_call_formals(spec)
+    P, K = formals.positional, formals.keywords
+    positional, names, given, splatted = _kernel_call_arguments(arguments)
+    n = length(positional)
+    known = _all_of(i -> _kernel_name_place(K, names[i]) != 0 &&
+                         _kernel_name_place(names, names[i]) == i, eachindex(names))
+    placed = splatted ? !endpoint :
+        endpoint || _kernel_required_count(formals) <= n <= length(P) &&
+            _all_of(i -> formals.optional[length(P)+i] || _kernel_name_place(names, K[i]) != 0, eachindex(K))
+    known && placed || _kernel_refuse_call(authored, formals)
+    endpoint && return Expr(:call, call.args[1], positional...), true
+    if splatted || !straight && (n < length(P) || length(names) < length(K))
+        bound = Expr(:call, call.args[1])
+        for arg in arguments
+            Meta.isexpr(arg, :parameters) && push!(bound.args, arg)
+        end
+        append!(bound.args, positional)
+        for arg in arguments
+            Meta.isexpr(arg, :kw) && push!(bound.args, arg)
+        end
+        return bound, false
+    end
+    for i in n+1:length(P)
+        push!(positional, _KernelOmittedArgument(formals.providers[i]))
+    end
+    for (i, name) in enumerate(K)
+        at = _kernel_name_place(names, name)
+        push!(positional, at == 0 ? _KernelOmittedArgument(formals.providers[length(P)+i]) : given[at])
+    end
+    Expr(:call, call.args[1], positional...), true
+end
+
+# `call` with the prepared child in the place of its callee.
+_kernel_applied_child(child, spec::KernelSpec, call::Expr, whole::Bool) =
+    whole ? _kernel_bound_call(child, spec, call.args[2:end]) :
+    Expr(:call, child, call.args[2:end]...)
+
 # How a resolved graph call that the splicer will not reach is lowered.
 # `:inline` renders the child's planned recipes as source through
 # `_kernel_inline_endpoint_call`: a positional-only child applied to its whole
 # default HAVE boundary with one output, whose recipes are all authored source
-# without a plate or scan region. `:prepared` applies the child as before but
-# prepares it once, when the caller is defined (`_KernelPreparedChild`).
-# `nothing` keeps the runtime `KernelSpec` application: a generated endpoint,
-# or keyword or splatted arguments.
+# without a plate or scan region. `whole` says that the call covers that
+# boundary (`_kernel_bind_call`). `:prepared` applies the child as before but
+# prepares it once, when the caller is defined (`_KernelPreparedChild`), with
+# the signature that binds keywords, defaults and splats.
+# `nothing` keeps the runtime `KernelSpec` application of a generated endpoint.
 #
 # `child()` is applied to no arguments, as a straight-line recipe splices it:
 # a child without HAVE ports is its value, and one with HAVE ports is refused
@@ -2325,7 +2639,7 @@ end
 # evaluated the child and `jax_source` refused it (snag
 # a-kernel-body-th-07868907).
 function _kernel_unspliced_call_lowering(call::Expr, spec::KernelSpec,
-                                         nested_specs)
+                                         nested_specs, whole::Bool)
     callee = call.args[1]
     # Inlining reads recipes from the child, whereas a staged call describes
     # only its boundary. Expand the real child on this construction path.
@@ -2333,14 +2647,8 @@ function _kernel_unspliced_call_lowering(call::Expr, spec::KernelSpec,
     callee isa Symbol && haskey(nested_specs, callee) && return nothing
     signature = spec.call_signature
     signature isa _KernelEndpointCallSignature && return nothing
-    args = call.args[2:end]
-    any(arg -> arg isa Expr && arg.head in (:parameters, :kw, :(...)), args) &&
-        return nothing
-    isempty(args) && _kernel_check_nested_call(spec, 0)
-    inlinable = _kernel_inline_signature_supported(signature) &&
-        length(args) == length(inputs(spec)) && length(outputs(spec)) == 1 &&
-        !_kernel_child_holds_regions(spec)
-    inlinable ? :inline : :prepared
+    whole && length(outputs(spec)) == 1 && !_kernel_child_holds_regions(spec) ?
+        :inline : :prepared
 end
 
 # The function a recipe applies to elements when it names a child kernel there:
@@ -2360,7 +2668,11 @@ function _kernel_element_function(callee, operands, mod, locals, nested_specs,
     call = Expr(:call, callee, operands...)
     spec = _kernel_called_spec(call, mod, locals, nested_specs, scoped)
     spec === nothing && return nothing
-    lowering = _kernel_unspliced_call_lowering(call, spec, nested_specs)
+    # The keywords and splats of a dotted call stay with it.
+    spread = _any_of(_kernel_spread_argument, operands)
+    _, whole = _kernel_bind_call(call, spec,
+        spread ? Expr(:., callee, Expr(:tuple, operands...)) : call, false)
+    lowering = _kernel_unspliced_call_lowering(call, spec, nested_specs, whole && !spread)
     lowering === nothing && return nothing
     name = _kernel_inline_callee_name(callee)
     # Two names of one input have no closure parameters of their own.
@@ -2374,6 +2686,7 @@ function _kernel_element_function(callee, operands, mod, locals, nested_specs,
     # Several results are the record that a call at the same place gives.
     record = _kernel_record_names(spec)
     record === nothing && return child
+    spread && return nothing
     elements = Any[_kernel_gensym(:element) for _ in operands]
     Expr(:->, Expr(:tuple, elements...), _kernel_record_value(record, Expr(:call, child, elements...)))
 end
@@ -2460,7 +2773,8 @@ _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
 # A child with keyword inputs or defaults prepares to a callable that fills
 # them; that callable is applied as it is, as a runtime helper applies it
 # (`_helper_capture`).
-_kernel_prepare_child(name, spec) = _kernel_prepared_child(name, prepare(spec))
+_kernel_prepare_child(name, spec) =
+    _kernel_prepared_child(name, _deferring_unbound_names(() -> prepare(spec)))
 _kernel_prepared_child(name, @nospecialize(kernel::PreparedKernel)) = _KernelPreparedChild(name, kernel)
 _kernel_prepared_child(name, @nospecialize(callable::_KernelSignatureCallable)) = callable
 
@@ -2589,7 +2903,8 @@ end
 
 function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local_types,
                                       context, materialized, cell_locals, straight,
-                                      scoped, endpoint_cache, lift_scope, boundary_types)
+                                      scoped, endpoint_cache, lift_scope, boundary_types,
+                                      applied::Bool = false)
     _symbol_in(ex.head, (:quote, :inert)) && return ex, nothing
     # A nested plate/scan owns a different scalar caller scope. Its authoring
     # pass rewrites the do-block after registering that region's formals and
@@ -2600,6 +2915,13 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         if _kernel_call_binding(mod, call, locals) in (plate, scan)
             return ex, nothing
         end
+        # A child with a `do` block is applied, prepared once, on a straight line
+        # too (`applied`).
+        _kernel_called_spec(call, mod, locals, nested_specs, scoped) === nothing ||
+            return _kernel_constructed_endpoint(
+                _kernel_do_call(call, ex.args[2]), mod, locals, nested_specs, local_types,
+                context, materialized, cell_locals, false, scoped, endpoint_cache,
+                lift_scope, boundary_types, true)
     end
 
     # `object(owner_args...).endpoint(endpoint_args...)` is source-level graph
@@ -2635,12 +2957,13 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
             endpoint_name = callee.args[2].value
             if object isa Union{_KernelObjectSkeleton,KernelObjectSpec} &&
                endpoint_name in kernel_endpoint_names(object)
-                endpoint_actuals = ex.args[2:end]
                 default_endpoint = _kernel_cached_object_extract!(
                     endpoint_cache, object; want = endpoint_name)
                 signature = default_endpoint.call_signature
                 signature isa _KernelEndpointCallSignature || throw(ArgumentError(
                     "constructed object endpoint :$endpoint_name has no transparent call signature"))
+                endpoint_actuals = first(_kernel_bind_call(
+                    ex, default_endpoint, ex, straight)).args[2:end]
                 default_implicit, explicit = typeof(signature).parameters
 
                 constructor_args = constructor.args[2:end]
@@ -2868,7 +3191,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         push!(rewritten, child)
         push!(child_types, child_type)
     end
-    rewritten_ex = Expr(ex.head, rewritten...)
+    rewritten_ex = Expr(ex.head::Symbol, rewritten...)
     _symbol_in(ex.head, (:if, :elseif)) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
         (rewritten_ex = _kernel_plain_results(rewritten_ex))
     # A local declared as a tuple holds a called kernel's results as one, as a
@@ -2880,9 +3203,12 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     elementwise === nothing || return elementwise, nothing
     spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs, scoped)
     record = nothing
-    if straight && spec !== nothing &&
-       all(arg -> !(arg isa Expr && arg.head in (:parameters, :kw, :(...))),
-           rewritten[2:end])
+    whole = false
+    if spec !== nothing
+        rewritten_ex, whole = _kernel_bind_call(rewritten_ex, spec, ex, straight)
+        rewritten = rewritten_ex.args
+    end
+    if straight && whole
         # A composed numerical graph takes values, including literals and
         # computed/submodel-return expressions. Give each non-port argument
         # its own ordinary recipe before splicing the child. No model-sized
@@ -2896,6 +3222,8 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         typed = length(formals) == length(rewritten) - 1
         for i in 2:length(rewritten)
             arg = rewritten[i]
+            arg isa _KernelOmittedArgument &&
+                (arg = Expr(:call, QuoteNode(arg.provider), rewritten[2:i-1]...))
             T = typed ? valtype(formals[i - 1]) : Any
             if arg isa Symbol && arg in locals
                 T === Any || push!(get!(Vector{Any}, boundary_types, arg), T)
@@ -2906,10 +3234,10 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
             push!(locals, argument_port)
             rewritten[i] = argument_port
         end
-        rewritten_ex = Expr(ex.head, rewritten...)
+        rewritten_ex = _kernel_bound_call(rewritten[1], spec, rewritten[2:end])
     elseif spec !== nothing &&
            (lowering = _kernel_unspliced_call_lowering(
-                rewritten_ex, spec, nested_specs)) !== nothing
+                rewritten_ex, spec, nested_specs, whole && !applied)) !== nothing
         # The splicer cannot reach a lazy arm or a deferred lexical scope, so
         # the call would stay a runtime `(spec::KernelSpec)(args...)`, which
         # looks the child's kernel up in its graph's cache (and prepares it at
@@ -2924,8 +3252,8 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         rewritten_ex = lowering === :inline ?
             _kernel_inline_endpoint_call(
                 spec, name, Any[rewritten_ex.args[2:end]...], context) :
-            Expr(:call, QuoteNode(Base.inferencebarrier(_kernel_prepare_child)(name, spec)),
-                 rewritten_ex.args[2:end]...)
+            _kernel_applied_child(QuoteNode(Base.inferencebarrier(_kernel_prepare_child)(name, spec)),
+                                  spec, rewritten_ex, whole)
         # The prepared child returns several results as a tuple; at a call
         # position they are the same record a spliced child gives.
         lowering === :prepared && (record = _kernel_record_names(spec))
@@ -3097,6 +3425,8 @@ function _kernel_mutating_callee(callee)
                callee.args[2] isa QuoteNode && callee.args[2].value isa Symbol ?
                callee.args[2].value : nothing
     name === nothing && return true
+    # An array made for one evaluation of a call that writes into it.
+    (name === :_owned_copy || name === :_owned_here) && return true
     name !== :! && endswith(String(name::Symbol), "!")
 end
 
@@ -3567,7 +3897,9 @@ function _plate_cell_plan(p::Plan)
             push!(recipes, r)
             continue
         end
-        get(graph.recipes, r.id, nothing) === r || throw(ArgumentError(
+        # The graph's recipe itself, or the one `_owned_inputs` put in its place.
+        known = get(graph.recipes, r.id, nothing)
+        known isa Recipe && known.inputs == r.inputs && known.outputs == r.outputs || throw(ArgumentError(
             "plate cell recipe $(r.id) is not its graph's recipe $(r.id)"))
         whole = value!(graph, gensym(:destructured_value), Any)
         root = Recipe(r.id, r.inputs, (whole,), r.op, r.cost, r.cse_key,
@@ -3766,7 +4098,7 @@ end
 function _kernel_authored_scan(spec::KernelSpec, ::Val{A},
                                ::Val{I} = Val(false),
                                ::Val{H} = Val(false)) where {A,I,H}
-    kernel = _scan_split_shared(prepare(spec), A, H)
+    kernel = _scan_split_shared(_deferring_unbound_names(() -> prepare(spec)), A, H)
     _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 
@@ -3795,8 +4127,8 @@ function _scan_split_shared(kernel, atomic, history::Bool)
     shared = Set{ValueId}(canon_id(p.graph, p.have[i].id)
                           for i in 2:(length(p.have) - history) if i in atomic)
     isempty(shared) && return kernel
-    readable = Dict{Int,Any}(q.id => source for (q, source) in
-                             _zip(p.recipes, kernel.lowered_recipes))
+    readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
+                                          _zip(p.recipes, kernel.lowered_recipes)))
     split = _partial_split_recipes(p, shared, Set{Int}(), readable)
     split === p && return kernel
     _position_cell_kernel(split, readable)
@@ -4389,8 +4721,9 @@ function _traceable_definition(def, mod::Module)
         push!(wheres, signature.args[2:end])
         signature = signature.args[1]
     end
+    result = nothing
     signature isa Expr && signature.head === :(::) && length(signature.args) == 2 &&
-        (signature = signature.args[1])
+        ((signature, result) = signature.args)
     signature isa Expr && signature.head === :call && !isempty(signature.args) ||
         throw(ArgumentError("@traceable expects a method definition, $usage; got `$(def)`."))
     callee = signature.args[1]
@@ -4425,7 +4758,10 @@ function _traceable_definition(def, mod::Module)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
-    esc(Expr(:block, _documentable(native), ignored..., source..., callee))
+    form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
+    result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
+        append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
+    esc(Expr(:block, _documentable(native), ignored..., source..., form..., callee))
 end
 
 # The graph calls of a `@traceable` body, lowered where they are written: a
@@ -4485,7 +4821,8 @@ macro _record_source(def)
     body = _traceable_tail_body(method.args[2], signature)
     source = _traceable_source_method(signature.args[1], signature.args[2:end], wheres, body,
                                       __module__)
-    esc(Expr(:block, _documentable(def), source..., signature.args[1]))
+    form = _traceable_form_method(signature.args[1], signature.args[2:end], wheres, body, __module__, source)
+    esc(Expr(:block, _documentable(def), source..., form..., signature.args[1]))
 end
 
 # The method definition under a leading `@inline` (`Base.@inline` included),
@@ -4518,6 +4855,44 @@ _traceable_source(@nospecialize(args...)) = nothing
 # Separate from positional source: source readers that do not bind keywords
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
+
+# `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module)`:
+# a definition of `f` as written, one method for each whose signature
+# `_traceable_source` does not describe: with a default, a keyword or an argument
+# that is taken apart. No translator reads it. `_owned_inputs` does, to see which
+# arguments the definition writes into.
+function _traceable_form end
+function _traceable_form_method(callee, formals, wheres, body, mod, source)
+    isempty(source) || any(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
+    signature = Expr(:call, GlobalRef(@__MODULE__, :_traceable_form),
+        Expr(:(::), Expr(:curly, :Type, Expr(:call, GlobalRef(Core, :typeof), callee))),
+        Expr(:(::), Expr(:curly, GlobalRef(Base, :Val), hash(string(mod, formals, wheres)))))
+    Any[Expr(:(=), signature, Expr(:tuple, QuoteNode(Tuple(formals)), QuoteNode(body), mod))]
+end
+
+# The declared type of a method's result, `f(x)::Float64 = …`, as a record of the same
+# kind with the type in place of the body. A method without one has no record.
+_traceable_result(@nospecialize(args...)) = nothing
+
+# Every record of `f` in one of these registries, with the world that it is from. Only what
+# does not depend on the types of the arguments is meant to be read (the names, the body,
+# the module, the signature), so each method is called with `Union{}` for every type that
+# it matches.
+function _recorded_sources(@nospecialize(f), registry)
+    records = @NamedTuple{source::Tuple, world::UInt}[]
+    for m in methods(registry, Tuple{Type{typeof(f)},Vararg{Any}})
+        signature = Base.unwrap_unionall(m.sig)
+        length(signature.parameters) >= 2 && signature.parameters[2] == Type{typeof(f)} ||
+            continue
+        last = signature.parameters[end]
+        fixed = length(signature.parameters) - 2 - Base.isvarargtype(last)
+        count = Base.isvarargtype(last) && isdefined(last, :N) && last.N isa Int ? last.N : 0
+        record = Base.invoke(registry, Base.tuple_type_tail(m.sig), typeof(f),
+                             ntuple(_ -> Union{}, fixed + count)...)
+        record isa Tuple && length(record) >= 6 && push!(records, (; source = record, world = m.primary_world))
+    end
+    records
+end
 
 """
     _traceable_arguments(source, args, group) -> Vector or nothing
@@ -4885,6 +5260,18 @@ function _kernel_operation(rhs, deps::Vector{Symbol}, known::Set{Symbol};
         split = false)
     Expr(:call, GlobalRef(@__MODULE__, :_kernel_with_ignored_throws),
          _kernel_source_functions(normal, mod), _kernel_source_functions(ignored, mod))
+end
+
+# Each default that may call something over an earlier argument, with its text:
+# `_kernel_default` gives it copies of what it writes into.
+function _kernel_owned_defaults(ex, mod)
+    ex isa Expr || return ex
+    if ex.head === :->
+        parameters, value = ex.args
+        return isempty(parameters.args) || !(value isa Expr) ? ex :
+            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), ex, QuoteNode(ex), QuoteNode(mod))
+    end
+    Expr(ex.head, Any[_kernel_owned_defaults(arg, mod) for arg in ex.args]...)
 end
 
 # Convert the leaves of compiler-owned branch/reduction metadata as well as
@@ -5348,9 +5735,18 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
         resolved = generated_spec === nothing && mod isa Module && !callee_is_port ?
                    _kernel_resolve_binding(mod, callee) : generated_spec
         if (generated_spec !== nothing || resolved isa KernelSpec) && !callee_is_port
-            all(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
-                "nested KernelSpec call arguments must be declared graph ports; " *
-                "assign an expression to a port before passing it to the nested kernel"))
+            # A call between an object's methods names the source of a graph that
+            # only the object's builder has, and gives each port by position.
+            spliced = resolved isa KernelSpec
+            given = spliced ? _kernel_bound_arguments(rhs, getfield(resolved, :call_signature)) : args
+            for arg in given
+                arg isa Symbol && arg in known || throw(ArgumentError(string(
+                    spliced ? string("`", _kernel_call_text(rhs), "` gives the kernel `",
+                                     _kernel_inline_callee_name(callee), "`") :
+                              "a call of one of this object's methods gives",
+                    " the argument `", arg,
+                    "`, which is no name of this kernel's text; give it one first")))
+            end
             # Use the graph that expansion actually inspected. A second
             # lookup could bind an import or run a graph constructor again.
             _runtime_expansion() !== nothing && return resolved
@@ -6047,7 +6443,7 @@ function _kernel_replace_at(ex, path::Tuple, replacement)
     isempty(path) && return replacement
     args = copy(ex.args)
     args[first(path)] = _kernel_replace_at(args[first(path)], Base.tail(path), replacement)
-    Expr(ex.head, args...)
+    Expr(ex.head::Symbol, args...)
 end
 
 function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symbol},
@@ -6157,14 +6553,154 @@ function _kernel_resolve_binding(mod::Module, callee)
     end
 end
 
-# Heads under which lifting an `@node` OUT would change semantics: either CONTROL-
+# Code from which lifting an `@node` OUT would change semantics: either CONTROL-
 # DEPENDENT (branch/loop — the node would become unconditional in the static graph) or
 # a DEFERRED/LEXICAL scope (lambda/function/do/let/quote — the node would escape a local
 # binding it references, an accidental capture). A genuine `@node` beneath any of these
 # is rejected, never silently hoisted. (Syntactic only — no Julia IR inference.)
-_kernel_is_nonstraight_head(h) =
-    h in (:if, :(&&), :(||), :for, :while, :comprehension, :generator, :try,
-          :(->), :function, :do, :let, :quote)
+_kernel_is_nonstraight(ex::Expr) = _kernel_is_scope_expr(ex) || ex.head in (:if, :(&&), :(||), :quote)
+
+# The names that the straight-line code of `ex` assigns or, with `deep`, that any part of it binds: parameters
+# and loop variables too. A name counts as often as it is bound. `label`: `ex` stands in a tuple, `(k = 1,)`.
+function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = false)
+    ex isa Expr || return out
+    ex.head in (:quote, :inert) && return out
+    bound = Set{Symbol}()
+    if !deep && _kernel_is_nonstraight(ex)
+        # The name of a function is set where the function stands.
+        ex.head in (:function, :(=)) && _kernel_function_name!(bound, ex.args[1])
+        return append!(out, bound)
+    end
+    if ex.head === :(=) ? !label : _plan_update_head(ex.head)
+        _kernel_assignment_names!(bound, ex.args[1])
+        deep && _kernel_is_method_signature(ex.args[1]) && _kernel_function_parameters!(bound, ex.args[1])
+    elseif ex.head in (:(->), :function)
+        _kernel_function_parameters!(bound, ex.args[1])
+    elseif ex.head === :try && ex.args[2] isa Symbol
+        push!(bound, ex.args[2])
+    end
+    append!(out, bound)
+    _each(a -> _kernel_binders!(out, a, deep, ex.head in (:tuple, :parameters)), ex.args)
+    out
+end
+
+# `ex` with other names for some that it reads. Fields and keywords keep theirs: `(; k)` becomes `(; k = new)`.
+function _kernel_rename_reads(ex, names::Dict{Symbol,Symbol}, label::Bool = false)
+    ex isa Symbol && return get(names, ex, ex)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    renamed(a, inside = false) = _kernel_rename_reads(a, names, inside)
+    if ex.head === :kw || ex.head === :(=) && label
+        return Expr(ex.head, ex.args[1], renamed(ex.args[2]))
+    elseif Meta.isexpr(ex, :., 2) && !(ex.args[2] isa Expr)
+        return Expr(:., renamed(ex.args[1]), ex.args[2])
+    elseif ex.head === :parameters
+        return Expr(:parameters, Any[a isa Symbol && haskey(names, a) ? Expr(:kw, a, names[a]) : renamed(a, true) for a in ex.args]...)
+    end
+    Expr(ex.head, Any[renamed(a, ex.head === :tuple) for a in ex.args]...)
+end
+
+# The parts of `ex` that become statements of their own before the one they stand in: each `plate` and `@node`.
+function _kernel_lifted_parts!(parts::Vector{Any}, ex, mod, locals)
+    ex isa Expr || return parts
+    if Meta.isexpr(ex, :do, 2)
+        _kernel_call_binding(mod, ex.args[1], locals) === plate && push!(parts, ex)
+        return parts
+    elseif ex.head === :macrocall && mod isa Module && _kernel_is_node_macro(ex.args[1]) &&
+           _kernel_resolve_binding(mod, ex.args[1]) === var"@node"
+        push!(parts, ex.args[end])
+        return parts
+    end
+    _kernel_is_nonstraight(ex) || _each(a -> _kernel_lifted_parts!(parts, a, mod, locals), ex.args)
+    parts
+end
+
+# The statements of a block, with those of the blocks that stand in it as statements.
+function _kernel_block_steps!(steps::Vector{Any}, ex)
+    Meta.isexpr(ex, :block) ? _each(a -> _kernel_block_steps!(steps, a), ex.args) : _kernel_is_line(ex) || push!(steps, ex)
+    steps
+end
+
+# A `plate` or `@node` becomes a statement of its own before the one it stands in. In
+#
+#     total = begin
+#         k = length(y)
+#         sum(plate(x) do v v * k end)
+#     end
+#
+# it would leave the block that sets `k`, and read an input `k` of the kernel in its place, or nothing. So the
+# statements of such a block go before it, each name under a new one that nothing else has. That needs plain
+# assignments that set each name once and write into no array. Any other block is refused. A `let` is such a block too.
+function _kernel_unfold_blocks(block, mod, locals)
+    Meta.isexpr(block, :block) || return block
+    result = Any[]
+    for statement in block.args
+        _kernel_unfold_block!(result, statement, mod, locals)
+    end
+    length(result) == length(block.args) ? block : Expr(:block, result...)
+end
+function _kernel_unfold_block!(result, statement, mod, locals)
+    whole = Meta.isexpr(statement, :return, 1) ? 1 : Meta.isexpr(statement, :(=), 2) ? 2 : 0
+    whole == 0 && return push!(result, statement)
+    body = statement.args[whole]
+    scoped = Meta.isexpr(body, :let, 2)
+    parts = _kernel_lifted_parts!(Any[], scoped ? body.args[2] : body, mod, locals)
+    scoped && filter!(part -> Meta.isexpr(part, :do), parts)
+    isempty(parts) && return push!(result, statement)
+    steps = _kernel_block_steps!(Any[], scoped ? Expr(:block, body.args...) : body)
+    names = Set{Symbol}()
+    _each(step -> union!(names, _kernel_binders!(Symbol[], step, false)), steps)
+    read = Symbol[]
+    _each(part -> union!(read, _kernel_free_ports(part, names)), parts)
+    scoped || !isempty(read) || return push!(result, statement)
+    # The last statement gives the value, also as `s = value`.
+    Meta.isexpr(steps[end], :(=), 2) && steps[end].args[1] isa Symbol && (steps[end] = steps[end].args[2])
+    if !((scoped || Meta.isexpr(body, :block)) && _kernel_plain_steps(steps, mod, names, locals) &&
+         !_any_of(name -> name in read, _kernel_binders!(Symbol[], steps[end], false)))
+        set = isempty(read) ? sort!(collect(names)) : read
+        shown = join(("`$name`" for name in set), ", ", " and ")
+        throw(ArgumentError(string("@kernel: `", _kernel_shown_statement(statement), "` sets ", shown,
+            isempty(read) ? " in a `let` with a `plate`" : " and has a `plate` or `@node` that reads $(length(set) == 1 ? "it" : "them")",
+            ". A `plate` and a `@node` are computed before the statement they stand in. Give ", shown,
+            " a line of $(length(set) == 1 ? "its" : "their") own in the kernel, before this one.")))
+    end
+    given = Dict{Symbol,Symbol}()
+    for step in steps[1:end-1]
+        value = _kernel_rename_reads(step.args[2], given)
+        for name in _kernel_assignment_names!(Set{Symbol}(), step.args[1])
+            given[name] = _kernel_gensym(name)
+        end
+        _kernel_unfold_block!(result, Expr(:(=), _kernel_rename_reads(step.args[1], given), value), mod, locals)
+    end
+    value = _kernel_rename_reads(steps[end], given)
+    _kernel_unfold_block!(result, Expr(statement.head::Symbol, statement.args[1:whole-1]..., value), mod, locals)
+end
+# Whether each step but the last is a plain assignment that can be a statement of the kernel: it sets names that
+# nothing else in the block binds, no step writes into an array of another one, and none has a function that reads
+# what a later one sets: it can be called after that.
+function _kernel_plain_steps(steps, mod, names, locals)
+    counts, later = _kernel_binders!(Symbol[], Expr(:block, steps...), true), Set{Symbol}()
+    once(name) = name isa Symbol && count(==(name), counts) == 1
+    for k in length(steps):-1:1
+        step = steps[k]
+        isempty(_written_values(step, mod, names)) && !_kernel_function_reads(step, later, mod, locals) || return false
+        k == length(steps) && continue
+        Meta.isexpr(step, :(=), 2) || return false
+        target = Meta.isexpr(step.args[1], :(::), 2) ? step.args[1].args[1] : step.args[1]
+        Meta.isexpr(target, :tuple) ? _all_of(once, target.args) : once(target) || return false
+        set = _kernel_assignment_names!(Set{Symbol}(), target)
+        Meta.isexpr(step.args[2], :(->)) && !isempty(_kernel_free_ports(step.args[2], set)) && return false
+        union!(later, set)
+    end
+    true
+end
+# Whether a function in `ex` reads one of `names`. The cells of a `plate` are computed where it stands.
+_kernel_function_reads(ex, names, mod, locals) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (ex.head in (:(->), :function) || ex.head === :(=) && _kernel_is_method_signature(ex.args[1]) ?
+        !isempty(_kernel_free_ports(ex, names)) :
+     Meta.isexpr(ex, :do, 2) && _kernel_call_binding(mod, ex.args[1], locals) === plate ?
+        _kernel_function_reads(ex.args[1], names, mod, locals) :
+     _any_of(a -> _kernel_function_reads(a, names, mod, locals), ex.args))
 
 # Promote every GENUINE RK `@node(expr)` in a recipe block into a distinct hygienic
 # recipe node immediately before its enclosing statement, replacing each occurrence
@@ -6199,7 +6735,7 @@ function _kernel_lift_nodes(block, mod)
                 return Expr(x.head, Any[rewrite(a, straight) for a in x.args]...)
             end
         end
-        sub = _kernel_is_nonstraight_head(x.head) ? false : straight
+        sub = _kernel_is_nonstraight(x) ? false : straight
         Expr(x.head, Any[rewrite(a, sub) for a in x.args]...)
     end
     for statement in block.args
@@ -6210,25 +6746,49 @@ function _kernel_lift_nodes(block, mod)
     length(result.args) == length(block.args) ? block : result
 end
 
+# `ex` with each `plate` as a dotted call, `(v -> cell).(xs)`, which has the same cells. For code that its
+# statement does not run once: an arm of a branch, a loop, a function. A `plate` there is no region of the graph,
+# and stays lazy.
+function _kernel_deferred_plates(ex, mod, locals)
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    if Meta.isexpr(ex, :do, 2)
+        callee = _kernel_call_binding(mod, ex.args[1], locals)
+        callee === scan && return ex
+        if callee === plate
+            cell = _kernel_deferred_plates(ex.args[2], mod, locals)
+            inputs = Any[_kernel_deferred_plates(a, mod, locals) for a in ex.args[1].args[2:end]]
+            return Expr(:., _owned_deferred_cell(cell, mod, locals), Expr(:tuple, inputs...))
+        end
+    end
+    Expr(ex.head, Any[_kernel_deferred_plates(a, mod, locals) for a in ex.args]...)
+end
+
 # Lift a plate used as a sub-expression into a named region in the same
-# straight-line scope. Deferred and lazy scopes stay intact; a plate's own
-# body is processed recursively when its scalar graph is constructed.
+# straight-line scope. Deferred and lazy scopes keep theirs as a dotted call; a
+# plate's own body is processed recursively when its scalar graph is constructed.
 function _kernel_lift_plate_expressions(statements, mod, locals)
     result = Any[]
     for statement in statements
         lifted = Any[]
+        # A name that the code itself gives to something else is not this `plate`.
+        deferred(ex) = _kernel_deferred_plates(ex, mod, _push_each!(Set{Symbol}(locals), _kernel_binders!(Symbol[], ex, true)))
         rewrite(@nospecialize(ex), root = false) = ex
         function rewrite(ex::Expr, root = false)
             if ex.head === :do && length(ex.args) == 2
-                call = ex.args[1]
-                if !root && _kernel_call_binding(mod, call, locals) === plate
+                callee = _kernel_call_binding(mod, ex.args[1], locals)
+                if callee === plate
+                    root && return ex
                     name = _kernel_gensym(:nested_plate)
                     push!(lifted, Expr(:(=), name, ex))
                     return name
                 end
-                return ex
+                return callee === scan ? ex : deferred(ex)
+            elseif ex.head in (:if, :(&&), :(||))
+                # The condition runs whenever the statement does.
+                return Expr(ex.head, rewrite(ex.args[1]), Any[deferred(a) for a in ex.args[2:end]]...)
             end
-            _kernel_is_nonstraight_head(ex.head) && return ex
+            _kernel_is_nonstraight(ex) && return deferred(ex)
             Expr(ex.head, (rewrite(arg) for arg in ex.args)...)
         end
         rewritten = if statement isa Expr && statement.head === :(=)
@@ -6290,7 +6850,7 @@ function _kernel_lift_plate_folds(statements, mod, locals)
         ex isa Expr || return
         f = fold_function(ex)
         f === nothing || push!(get!(Set{Any}, folds, last(ex.args)::Symbol), f)
-        _kernel_is_nonstraight_head(ex.head) && return
+        _kernel_is_nonstraight(ex) && return
         foreach(collect!, ex.args)
     end
     for st in statements
@@ -6323,7 +6883,7 @@ function _kernel_lift_plate_folds(statements, mod, locals)
                 end
                 return name
             end
-            _kernel_is_nonstraight_head(ex.head) && return ex
+            _kernel_is_nonstraight(ex) && return ex
             Expr(ex.head, (rewrite(arg) for arg in ex.args)...)
         end
         rewritten = assignment(st) ?
@@ -6401,7 +6961,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
     # for bodies with no `@node` (or only foreign `@node`).
-    block = _kernel_normalize_call_kwargs(_kernel_lift_nodes(block, mod))
+    block = _kernel_normalize_call_kwargs(_kernel_lift_nodes(_kernel_unfold_blocks(block, mod, authored_names), mod))
     raw_statements = block isa Expr && block.head === :block ? block.args : Any[block]
     unread = Set{Symbol}()
     raw_statements = _kernel_property_statements(_kernel_desugar_loops(raw_statements, mod), mod,
@@ -7084,22 +7644,33 @@ repeated elements. Every port remains selectable through `spec[:name]` or
 `want = :name`.
 
 A direct call to another stateless `KernelSpec` on a recipe RHS splices that
-kernel's recipes into this graph during construction. Pass existing typed ports
-positionally and destructure the nested default output boundary exactly. Every
-call site receives fresh internal value identities, so repeated calls remain
-independent while the outer planner can prune or CSE their recipes. No nested
-runtime call remains in a prepared kernel.
+kernel's recipes into this graph during construction. The call takes what the
+kernel's signature takes, as in Julia: arguments by position, declared keywords
+(`child(x; s = 2)`), and omitted defaults, which become recipes of this graph.
+A splat of a value (`child(both...)`), whose length only the running program
+knows, applies the prepared child instead, and so does a call with a `do`
+block. A call that the signature cannot take is refused here. Destructure the
+nested default output boundary exactly. Every call site receives fresh internal
+value identities, so repeated calls remain independent while the outer planner
+can prune or CSE their recipes. No runtime call of a spliced child remains in a
+prepared kernel.
 
 A child applied to elements, as in `child.(xs)`, `map(child, xs)` or
 `sum(child, xs)`, is lowered as the call `child(x)` in a comprehension is: its
 recipes are inlined, or a child that holds a plate or a scan is prepared once,
 when this kernel is defined.
 
-Calling a spec itself with positional values, `spec(args...)`, runs its default
-boundary, as `prepare(spec)(args...)` does. The graph keeps that prepared
-kernel, so only the first call per graph version prepares it (and the first
-under another preparation setting, such as `simplify`); later calls cost a
-cache lookup on top of the kernel's own call. A hot loop that holds
+A `plate` in an arm of a branch, a loop or a function runs only when that code does,
+as the dotted call `(v -> cell).(xs)` with the same cells. It then has no storage of its own, and Julia may
+not infer the type of one `plate` inside another there. If that costs time, give the
+arm a kernel of its own and call it: `n > 0 ? total(x) : 0.0`. A `plate` in the
+condition always runs, so it is computed like any other.
+
+Calling a spec itself with values, `spec(args...)` or `spec(args...; s = 2)`,
+runs its default boundary, as `prepare(spec)(args...; s = 2)` does. The graph
+keeps that prepared kernel, so only the first call per graph version prepares it
+(and the first under another preparation setting, such as `simplify`); later
+calls cost a cache lookup on top of the kernel's own call. A hot loop that holds
 `prepare(spec)` skips the lookup as well.
 
 A short expression body is a compact single-result kernel. Its value is exposed
@@ -7176,6 +7747,7 @@ function _kernel_stateless_definition(ex, definition, mod)
     original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
     authored_declarations = _kernel_enclosing_declarations(original_statements, inputs)
     # Default argument providers are lambdas over the earlier arguments.
+    call_signature = _kernel_owned_defaults(call_signature, mod)
     # A runtime definition represents them just like recipe sources.
     if _kernel_expansion_bindings(mod) !== nothing
         call_signature = _kernel_source_functions(call_signature, mod)
@@ -7541,13 +8113,14 @@ end
                    want = _KERNEL_DEFAULT_BOUNDARY) =
     extract(spec; have = have, want = want)
 
-# Positional application runs the default boundary, as `prepare(spec)(args...)`
+# Application runs the default boundary, as `prepare(spec)(args...; kwargs...)`
 # does. The graph keeps that kernel (`_graph_preparations`, graphops.jl), so
 # the first call per graph version and preparation setting prepares it and
 # every later call looks it up: about 1 ms of planning and lowering per call
 # for a five-input kernel before (snag `direct-call-of-a-30927f43`). A caller
 # holding `prepare(spec)` skips the lookup too.
-(spec::KernelSpec)(arg, args...) = _kernel_direct_callable(spec)(arg, args...)
+(spec::KernelSpec)(arg, args...; kwargs...) =
+    _kernel_direct_callable(spec)(arg, args...; kwargs...)
 
 Base.@nospecializeinfer _kernel_direct_callable(@nospecialize(spec::KernelSpec)) =
     _kernel_signature_callable(_kernel_direct_kernel(spec), getfield(spec, :call_signature))
@@ -7630,7 +8203,7 @@ Base.@nospecializeinfer function _kernel_bound_pairs(@nospecialize(spec::KernelS
 end
 
 """
-    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> callable
+    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> callable
 
 Prepare an authored kernel. With a non-empty `bound` NamedTuple
 (`bound = (; X, y)`), the [`partial_evaluation`](@ref) pre-pass runs first:
@@ -7664,7 +8237,8 @@ policy continues execution; it does not catch exceptions or return a fallback.
 
 `type_stability` selects whether preparation warns about a type instability or
 refuses it, and `type_stability_level` how far it checks, as for
-[`prepare`](@ref) on a `Plan`.
+[`prepare`](@ref) on a `Plan`. `unbound_names` selects the same for a name the
+kernel reads and its module does not define: `:warn` or `:error`.
 
 `want` is a port name, whose value the kernel returns, or a tuple of them,
 returned as a tuple (one name returns its value). It may also be a shaped
@@ -7681,14 +8255,15 @@ function _prepare_spec(spec::KernelSpec{Nothing}, @nospecialize(signature); have
                  want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                  bound = NamedTuple(), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
-                 type_stability_level = nothing, branch_arms = nothing,
-                 simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
-                 _nonallocating = nothing)
+                 type_stability_level = nothing, unbound_names = nothing,
+                 branch_arms = nothing, simplify = nothing, bound_statistics = nothing,
+                 _data_cache = nothing, _nonallocating = nothing)
     flat_want, shape = _kernel_want_shape(want)
     # A shaped WANT and the default boundary wrap the kernel they prepare; a
     # non-allocating one is prepared only where it is returned as it is.
     selection = shape === nothing && have !== _KERNEL_DEFAULT_BOUNDARY ? _nonallocating : nothing
-    _kernel_shaped(shape, _with_branch_arms(branch_arms) do
+    _kernel_shaped(shape, _with_unbound_names(unbound_names) do
+    _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
             isempty(bound) || return prepare(spec.graph;
@@ -7702,11 +8277,12 @@ function _prepare_spec(spec::KernelSpec{Nothing}, @nospecialize(signature); have
             _kernel_signature_callable(prepared, signature)
         end
     end
+    end
     end)
 end
 
 """
-    prepare!(cache, spec::KernelSpec; have, want, passes=(), bound=(;), type_stability=nothing, type_stability_level=nothing) -> callable
+    prepare!(cache, spec::KernelSpec; have, want, passes=(), bound=(;), type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> callable
 
 Like [`prepare`](@ref) on an authored kernel, reusing `cache`. With a
 non-empty `bound` NamedTuple the [`partial_evaluation`](@ref) pre-pass runs as
@@ -7722,22 +8298,22 @@ function prepare!(cache::PreparationCache, spec::KernelSpec;
                   have = _KERNEL_DEFAULT_BOUNDARY,
                   want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                   bound = NamedTuple(), on_error = nothing, type_stability = nothing,
-                  type_stability_level = nothing, simplify = nothing,
-                  bound_statistics = nothing)
+                  type_stability_level = nothing, unbound_names = nothing,
+                  simplify = nothing, bound_statistics = nothing)
     flat_want, shape = _kernel_want_shape(want)
     shape === nothing || return _kernel_shaped(shape, prepare!(cache, spec; have,
         want = flat_want, passes, bound, on_error, type_stability, type_stability_level,
-        simplify, bound_statistics))
+        unbound_names, simplify, bound_statistics))
     isempty(bound) || return prepare!(cache, spec.graph;
         have = _kernel_selected_values(spec, have, spec.have_names, :have),
         want = _kernel_selected_values(spec, want, spec.want_names, :want),
         passes = passes, bound = _kernel_bound_pairs(spec, bound), on_error = on_error,
-        type_stability, type_stability_level, simplify, bound_statistics)
+        type_stability, type_stability_level, unbound_names, simplify, bound_statistics)
     prepared = prepare!(cache, spec.graph;
                         have = _kernel_selection(spec, have, spec.have_names, :have),
                         want = _kernel_selection(spec, want, spec.want_names, :want),
                         passes = passes, on_error = on_error, type_stability,
-                        type_stability_level, simplify)
+                        type_stability_level, unbound_names, simplify)
     have === _KERNEL_DEFAULT_BOUNDARY || return prepared
     _kernel_signature_callable(prepared, spec.call_signature)
 end
@@ -7747,16 +8323,16 @@ function prepare_nonallocating(spec::KernelSpec, exemplars...;
                                want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
                                bound = NamedTuple(), simplify = nothing,
                                bound_statistics = nothing, type_stability = nothing,
-                               type_stability_level = nothing)
+                               type_stability_level = nothing, unbound_names = nothing)
     isempty(bound) || return prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
         passes = passes, bound = _kernel_bound_pairs(spec, bound), simplify,
-        bound_statistics, type_stability, type_stability_level)
+        bound_statistics, type_stability, type_stability_level, unbound_names)
     prepared = prepare_nonallocating(spec.graph, exemplars...;
         have = _kernel_selection(spec, have, spec.have_names, :have),
         want = _kernel_selection(spec, want, spec.want_names, :want),
-        passes = passes, simplify, type_stability, type_stability_level)
+        passes = passes, simplify, type_stability, type_stability_level, unbound_names)
     have === _KERNEL_DEFAULT_BOUNDARY || return prepared
     _kernel_signature_callable(prepared, spec.call_signature)
 end

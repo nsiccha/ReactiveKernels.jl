@@ -32,7 +32,7 @@ end
         mktempdir() do dir
             write(joinpath(dir, "model.py"), mapped)
             script = joinpath(@__DIR__, "jax_guarded_expm.py")
-            @test success(`$RK_JAX_PYTHON $script $dir $expected`)
+            @test rk_jax_passes(`$script $dir $expected`)
         end
     else
         @test_skip false

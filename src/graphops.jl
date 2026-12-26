@@ -165,11 +165,11 @@ function _plan_typed_exemplars(types, record::_PlanExemplars)
 end
 
 """
-    prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
+    prepare!(cache, g; have, want, passes=(), bound=(), type_stability=nothing, type_stability_level=nothing, unbound_names=nothing) -> PreparedKernel
 
 Like `prepare`, but reuses a cached kernel when the same graph version and
 effective have/want/pass signature has been prepared before under the same
-`type_stability` and `type_stability_level` (see [`prepare`](@ref)).
+`type_stability`, `type_stability_level` and `unbound_names` (see [`prepare`](@ref)).
 
 With a non-empty `bound` (one `Value => data` pair or an iterable of them, as
 for `prepare`), the returned kernel is the same residual kernel `prepare(g;
@@ -185,10 +185,11 @@ bind-time value still specializes the residual per binding.
 """
 function prepare!(cache::PreparationCache, g::Graph; have = (), want = (),
                   passes = (), bound = (), on_error = nothing, type_stability = nothing,
-                  type_stability_level = nothing, branch_arms = nothing, simplify = nothing,
-                  bound_statistics = nothing)
+                  type_stability_level = nothing, unbound_names = nothing,
+                  branch_arms = nothing, simplify = nothing, bound_statistics = nothing)
     # One type for every selection's width before the closures capture them.
     haves, wants, binding = _value_list(have), _value_list(want), _bound_list(bound)
+    _with_unbound_names(unbound_names) do
     _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
@@ -196,6 +197,7 @@ function prepare!(cache::PreparationCache, g::Graph; have = (), want = (),
                                                      objectid(g); on_error)
             _prepare_unbound!(cache, g, haves, wants, passes, objectid(g); on_error)
         end
+    end
     end
     end
 end
@@ -225,13 +227,13 @@ end
 # `G` is the graph key, `P` the pass keys, `O` the error policy and `M` the
 # plate mode.
 const _UnboundKey{G,P,O,M} = Tuple{G,Int,Vector{ValueId},Vector{ValueId},P,O,
-                                   Symbol,Symbol,Bool,Bool,Symbol,M}
+                                   Symbol,Symbol,Symbol,Bool,Bool,Symbol,M}
 Base.@nospecializeinfer _unbound_key(g::Graph, graph_key, have_sig::Vector{ValueId},
                                      want_sig::Vector{ValueId}, @nospecialize(passes),
                                      on_error) =
     (graph_key, g.version, have_sig, want_sig, Tuple(_pass_key(p) for p in passes),
-     on_error, _type_stability(), _type_stability_level(), _plan_mode(), _simplify(),
-     _branch_arms(), _unbound_plate_mode(graph_key))::_UnboundKey
+     on_error, _type_stability(), _type_stability_level(), _unbound_names(), _plan_mode(),
+     _simplify(), _branch_arms(), _unbound_plate_mode(graph_key))::_UnboundKey
 
 # The unbound kernel of `g` for one boundary, prepared at the first lookup of
 # its key.
@@ -453,7 +455,7 @@ end
 # unbound key's: `G` is the graph key, `P` the pass keys, `O` the error policy
 # and `E` the exemplars' signature (`_bound_exemplar_key`).
 const _BoundKey{G,P,O,E} = Tuple{Symbol,G,Int,Vector{ValueId},Vector{ValueId},
-                                 Vector{ValueId},P,O,Symbol,Symbol,Bool,Bool,Symbol,
+                                 Vector{ValueId},P,O,Symbol,Symbol,Symbol,Bool,Bool,Symbol,
                                  Bool,Bool,E,Bool,Bool}
 
 # `graph_key` names the graph in a caller-owned cache (its `objectid`), and is
@@ -478,8 +480,9 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     # serve a caller that requested the other.
     key = (:bound, graph_key, g.version, _have_sig(g, have), _sig(g, want),
            bound_sig, Tuple(_pass_key(p) for p in passes), on_error,
-           _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
-           _bound_statistics(), _plate_reverse_lowering(), _bound_exemplar_key(exemplars),
+           _type_stability(), _type_stability_level(), _unbound_names(), _plan_mode(),
+           _simplify(), _branch_arms(), _bound_statistics(), _plate_reverse_lowering(),
+           _bound_exemplar_key(exemplars),
            exemplars !== nothing && _plate_batching_enabled(),
            exemplars !== nothing && _readonly_slices_enabled())::_BoundKey
     # Isolate both exemplar inference and bound row partitions per preparation.
@@ -513,7 +516,8 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
             existing = get(cache.bound, _untyped(entry_key), nothing)
             if existing === nothing
                 existing = _bound_entry(
-                    _kernel_error_policy(plan(g; have = have, want = want), on_error), ports,
+                    _kernel_error_policy(_owned_inputs(plan(g; have = have, want = want);
+                                                       bound = ports), on_error), ports,
                     copy(refused))
                 cache.bound[_untyped(entry_key)] = existing
             end
@@ -529,7 +533,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
             failed = _partial_speculative_failures(entry.plan, entry.boundary, data,
                                                    entry.speculative)
             failed === nothing && rethrow()
-            union!(refused, failed)
+            union!(refused::Set{Any}, failed::Set{Any})
             continue
         end
         break

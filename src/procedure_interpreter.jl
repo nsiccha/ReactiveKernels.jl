@@ -106,7 +106,21 @@ end
 The Julia functions of [`callees`](@ref)`(procedure)`, in that order: the
 first argument of the function [`julia_function`](@ref) prints.
 """
-callables(p::Procedure; externals = (;)) = Tuple(callable(c, externals) for c in callees(p))
+callables(p::Procedure; externals = (;)) =
+    Tuple(by_value(callable(c, externals), argument_types(p, c)) for c in callees(p))
+
+"""
+    by_value(f, calls) -> function
+
+`f` for code that passes it a procedure's values themselves, not copies: the
+same results, and no argument written into. `calls` are the types it is called
+with ([`argument_types`](@ref)). A package that can tell that `f` writes into an
+argument adds the method; any other `f` is returned as it is.
+"""
+by_value(f, calls) = f
+by_value(f::MappedFunction, calls) = MappedFunction(by_value(f.f, Vector{Any}[
+    Any[f.mapped[i] === Val(true) ? (isconcretetype(types[i]) ? _slice_type(types[i]) : Any) : types[i] for i in eachindex(types)]
+    for types in calls]), f.mapped)
 
 """
     Reserved()
@@ -198,7 +212,8 @@ _run!(m::_Machine, s::Positive) = m.values[s.destination] = loop_count(_value(m,
 _run!(m::_Machine, s::Check) = _value(m, s.condition, s) || throw(exception(s.site))
 _run!(m::_Machine, s::If) = _run!(m, _value(m, s.condition, s) ? s.yes : s.no)
 function _run!(m::_Machine, s::Repeat)
-    count = loop_count(_value(m, s.count, s))
+    count = _value(m, s.count, s)
+    count < _least_count(s) && throw(exception(_count_site(s)))
     pass = s.first isa Symbol ? _value(m, s.first, s) : oftype(count, s.first)
     left() = s.until !== nothing && _value(m, s.until, s)
     passes = s.independent ?
@@ -249,7 +264,7 @@ function interpret(p::Procedure, arguments...; externals = (;))
             "the input `$n` of procedure `$(p.name)` is $(type_of(p, n)), not $(typeof(a))"))
         values[n] = a
     end
-    m = _Machine(p, values, IdDict{Callee,Any}(c => callable(c, externals) for c in callees(p)), _Passes[])
+    m = _Machine(p, values, IdDict{Callee,Any}(c => by_value(callable(c, externals), argument_types(p, c)) for c in callees(p)), _Passes[])
     _run!(m, p.body)
     results = Any[m.values[n] for n in p.outputs]
     length(results) == 1 ? only(results) : NamedTuple{Tuple(p.output_names)}(Tuple(results))

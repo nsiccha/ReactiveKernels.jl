@@ -1,7 +1,6 @@
 name: Run tests
 on:
-  push:
-    branches: [main, dev]
+  workflow_dispatch:
   pull_request:
     # `synchronize` fires on new commits pushed to a PR (unlike `edited`, which
     # only fires on title/body edits), so a pushed fix re-runs the suite.
@@ -61,6 +60,9 @@ jobs:
       - uses: julia-actions/cache@v3
       - name: Resolve pinned source dependencies
         run: julia --startup-file=no --project=. deps/source_dependencies.jl
+      - name: Boost's headers, which emitted C++ includes for special functions
+        if: runner.os == 'Linux'
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet libboost-dev
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
         with:
@@ -123,6 +125,8 @@ jobs:
         with:
           version: '1.10'
       - uses: julia-actions/cache@v3
+      - name: Boost's headers, which emitted C++ includes for special functions
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet libboost-dev
       - name: Resolve nested example packages
         run: julia --startup-file=no --project=packages packages/setup.jl
       - name: Test nested example packages
