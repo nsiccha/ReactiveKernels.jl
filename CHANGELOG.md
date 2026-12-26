@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.383
+
+- Device procedures can read nested vectors of numbers as packed lists.
+  An array of ranges keeps each range's endpoints, including those of an
+  empty range.
+
 ## 0.2.382
 
 - `writes_directly(write!)` tells whether a writer from `prepare_into` can
