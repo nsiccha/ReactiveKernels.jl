@@ -74,7 +74,9 @@ end
             e isa GradientError || rethrow()
             continue
         end
-        Base.invokelatest(check_read, both, [(Q, [0.8, -1.1, 0.6]), (-Q, [-0.3, 0.4, 0.9])])
+        @testset "in a loop: $line" begin
+            Base.invokelatest(check_read, both, [(Q, [0.8, -1.1, 0.6]), (-Q, [-0.3, 0.4, 0.9])])
+        end
         taken += 1
     end
     println("  a name set in an expression, in a loop: $taken of $(length(EACH_FORM)) taken")
@@ -111,4 +113,9 @@ end
         # The write goes into the array that had the name, and nothing shows it then.
         "x = copy(q); x[(x = 2 .* q; 1)] = q[3]; sum(x)", "x = copy(q); z = x; x[(x = 2 .* q; 1)] = q[3]; sum(x) + sum(z)"]
     Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])])
+end
+# The largest or smallest entry of an array that a pass makes: that array and its slope were made anew in each pass.
+@testset "an extremum of what a pass makes: $line" for line in ("s = 0.0; for n in 1:2; s += n * maximum(q[2:end]); end; s", "s = 0.0; for n in 1:3; s += n * minimum(q .* n); end; s",
+        "s = 0.0; for a in y; s += maximum(abs, q[2:end]) * a; end; s", "s = 0.0; for a in y; s += maximum(q .* a) - minimum(q[1:3]); end; s")
+    Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6]), (-Q, [-0.3])])
 end

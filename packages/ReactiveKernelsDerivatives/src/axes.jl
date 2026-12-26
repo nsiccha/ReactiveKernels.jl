@@ -72,6 +72,8 @@ function add_at_extremum_along!(out, A, m, c, last, axis)
     end
     out
 end
+# Without this, `maximum(q[2:end])` in a loop makes both arrays anew in each pass.
+keep_nothing!(add_at_maximum!, add_at_minimum!)
 ReactiveKernels.@traceable running_down(A) = cumsum(A; dims = 1)
 ReactiveKernels.@traceable running_across(A) = cumsum(A; dims = 2)
 # What `cumsum` hands back: an entry is in every total from its own place on.
