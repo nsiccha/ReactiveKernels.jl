@@ -3,8 +3,13 @@
 
 # A declared input takes the device's array where it takes the `Array` that this stands
 # for, also inside a tuple or a named tuple.
-@inline (check::_AuthoredInputCheck{T})(value::Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) where {T} =
+const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}
+@inline (check::_AuthoredInputCheck{T})(value::_HasDevice) where {T} =
     value isa T || _takes_device(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
+# A list of an item's arrays and of others has no type that stands for Julia's.
+@inline (check::_AuthoredInputCheck{T})(value::Array) where {T} = value isa T ? nothing : _refuses_list(check, value)
+@noinline _refuses_list(check::_AuthoredInputCheck{T}, value) where {T} =
+    _holds_storage(value) ? ProceduresDevice._needs_julias(string("a kernel takes a `", T, "`")) : throw(MethodError(check, (value,)))
 _stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{Vector{eltype(eltype(D))}} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
@@ -14,12 +19,14 @@ _stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype
 
 # A prepared kernel as plain data: its generated code, and its bound data, which
 # all slots read.
-struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
+struct _DeviceKernel{F,C<:Tuple,O<:Tuple,L}
     native::F
     constants::C
     callables::O
     # Whether a result can be the entries of a list (`_joined_last`).
     lends::Bool
+    # `Val(true)` where a list among the inputs makes one of its questions count.
+    lists::Val{L}
 end
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
@@ -32,7 +39,7 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     end
     constants = _slot_constant(k.constants, known)
     code, callables = _arena_code(k, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
-    _DeviceKernel(code, constants, callables, lends)
+    _DeviceKernel(code, constants, callables, lends, Val(_asks_for_a_type(k, known, 1) !== nothing))
 end
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
@@ -485,7 +492,7 @@ end
 # and give up on its type (`_mark_prepared_call_recursion!`).
 # As in `_prepared_call`, forward each input by position so that even a kernel
 # with more than 32 inputs has no run-time splat.
-@inline @generated function ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel{F}, args...) where {F}
+@inline @generated function ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel{F,C,O,L}, args...) where {F,C,O,L}
     constants = :(_of_all_slots(arena, k.constants))
     # Inside a gradient, where the argument is an array that is only read, so are the data.
     if !isempty(args) && first(args) <: ProceduresDevice.Unstored
@@ -493,17 +500,26 @@ end
     end
     callables = :(ProceduresDevice._entries(_with_arena, arena, k.callables))
     positional = _operand_fields(Tuple{args...})
-    _native_body_call_expr(F, :(k.native), Any[:arena, constants, callables, positional...]; boundary = false)
+    call = _native_body_call_expr(F, :(k.native), Any[:arena, constants, callables, positional...]; boundary = false)
+    L ? Expr(:block, Expr(:meta, :inline), :(_asks_with_lists(arena, k, args)), call) : call
 end
-@inline _called_in_gradient(arena, k::_DeviceKernel, arguments...) =
+# The kernel asks for a type that only a list among its inputs or its data makes one of an array.
+@inline _asks_with_lists(arena, k::_DeviceKernel{F,C,O,false}, arguments) where {F,C,O} = nothing
+@inline _asks_with_lists(arena, k::_DeviceKernel, arguments) =
+    (_given_lists((arguments..., map(x -> _only_data(arena, x), k.constants)...)) && _asks_in_storage(); nothing)
+@inline _only_data(arena, x) = nothing
+@inline _only_data(arena, x::Union{AbstractArray,Tuple,NamedTuple}) = _of_all_slots(arena, x)
+@inline function _called_in_gradient(arena, k::_DeviceKernel, arguments...)
+    _asks_with_lists(arena, k, arguments)
     @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
         ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
+end
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
 @inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = ProceduresDevice._entries(_of_all_slots, arena, x)
 ProceduresDevice.moved(to, k::_DeviceKernel) =
-    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(to, x), f), k.callables), k.lends)
+    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(to, x), f), k.callables), k.lends, k.lists)
 
 # A copy that is made for a call to write into is an array of the slot.
 @inline _owned_part(x::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList}) = ProceduresDevice.own_copy(x)

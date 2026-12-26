@@ -239,7 +239,7 @@ _arena_rows(b::_BlockOf) = _BlockOf(_arena_rows(b.array), b.first, b.last)
 _arena_row_callable(f) = f
 _arena_row_callable(f::PreparedKernel) = _DeviceKernel(f)
 # What the code of its cells asks for the type of an array.
-_question_in(f::_PartitionLoop, n = nothing) = _question_at_rows(f.rows)
+_question_in(f::_PartitionLoop, n = nothing, search = nothing, given = nothing) = _question_at_rows(f.rows)
 _question_at_rows(n) = nothing
 _question_at_rows(b::_BlockOf) = _question_at_rows(b.array)
 function _question_at_rows(m::_MadeAtRow)

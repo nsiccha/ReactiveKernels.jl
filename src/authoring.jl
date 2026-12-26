@@ -355,8 +355,9 @@ end
         T = declared_types[index]
         # Julia checks supplied keyword values while unpacking them. Omitted
         # keyword defaults are evaluated first, then enter the typed body.
+        # An array of a method's storage is one of its type (`_takes_keyword`).
         (T === Any || supplied_index === nothing) || push!(body.args,
-            :($value isa $T || throw(TypeError(:keyword, $(string(name)), $T, $value))))
+            :($value isa $T || _takes_keyword(args, $T, $value) || _refuses_keyword($T, $(string(name)), $value)))
         push!(resolved, value)
     end
     if helper

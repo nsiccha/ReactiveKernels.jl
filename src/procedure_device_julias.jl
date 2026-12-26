@@ -23,221 +23,144 @@ function _value_named(x::Expr, mod)
     within === nothing ? nothing : _value_named(GlobalRef(within, x.args[2].value), mod)
 end
 
-# The first question of a kernel's code for the type of an array, or `nothing`. With `known`,
-# only one that the kernel's form in a slot leaves to the arrays it gets there: a child that
-# has a form of its own in that slot (`_form_in`) answers for itself.
-function _asks_for_a_type(k::PreparedKernel, known = nothing)
-    # What it asks as Julia runs it is known since it was prepared.
-    known === nothing && !k.asks && return nothing
-    _asks_for_a_type(k.callables, k.lowered_recipes, known)
+# How to look for a question: with `known`, only for one that the kernel's form in a slot
+# leaves to the arrays it gets there, since a child that has a form of its own in that slot
+# (`_form_in`) answers for itself. With `least = 1` also for one that only matters where an
+# input holds arrays, as a list does (`_given_lists`).
+struct _QuestionSearch
+    known::Any
+    least::Int
 end
-function _asks_for_a_type(@nospecialize(callables::Tuple), @nospecialize(recipes::Tuple), known = nothing)
-    types = Dict{Symbol,Any}(v.name => valtype(v) for r in recipes for v in r.inputs)
-    held = Dict{Symbol,Symbol}()
+# The first question of a kernel's code for the type of an array, or `nothing`.
+function _asks_for_a_type(k::PreparedKernel, known = nothing, least = 2)
+    # What it asks as Julia runs it is known since it was prepared.
+    k.asks < least && return nothing
+    _asks_in_steps(_Steps(k.callables, k.lowered_recipes, k.inputs, k.plan), k.callables, k.lowered_recipes, _QuestionSearch(known, least))
+end
+# For `PreparedKernel.asks`: 2 for a question that always counts, 1 for one with `least = 1`.
+function _asks_level(@nospecialize(callables::Tuple), @nospecialize(recipes::Tuple), @nospecialize(inputs::Tuple), plan)
+    steps = _Steps(callables, recipes, inputs, plan)
+    _asks_in_steps(steps, callables, recipes, _QuestionSearch(nothing, 1)) === nothing && return 0
+    _asks_in_steps(steps, callables, recipes, _QuestionSearch(nothing, 2)) === nothing ? 1 : 2
+end
+function _asks_in_steps(steps, @nospecialize(callables::Tuple), @nospecialize(recipes::Tuple), search)
     for (f, r) in zip(callables, recipes)
+        asks = _asks_in_step(f, r, steps, search)
+        asks === nothing || return asks
+        search.known === nothing && continue
+        # Where the code of a step stays as Julia has it, so do the children it calls.
+        asks = _asks_in_step(f, r, steps, _QuestionSearch(nothing, search.least))
         op = _called_on_copies(r)
         op === nothing || ((f, r) = (op.f, _before_copies(r, op)))
-        asks = _asks_in_step(f, r, known, types, held)
-        asks === nothing || return asks
-        known === nothing && continue
-        # Where the code of a step stays as Julia has it, so do the children it calls.
-        asks = _asks_in_step(f, r, nothing, types, held)
-        asks === nothing || f === nothing || _calls_derivative(_arena_callable(f, r, known)) || return asks
+        asks === nothing || f === nothing || _calls_derivative(_arena_callable(f, r, search.known)) || return asks
     end
     nothing
 end
-function _asks_in_step(f, r, known, types, held)
-    asks = _question_in(f)
+function _asks_in_step(f, r, steps, search)
+    op = _called_on_copies(r)
+    asks = _question_in(op === nothing ? f : op.f, nothing, _QuestionSearch(nothing, search.least))
     asks === nothing || return asks
-    # The operation of a step that is one call is the function itself.
-    one = r.op isa Function && Meta.isexpr(r.source, :call)
-    source = one ? Expr(:call, QuoteNode(r.op), r.source.args[2:end]...) : r.source
-    mod = one ? (@__MODULE__) : hasproperty(r.op, :mod) ? r.op.mod : nothing
-    mod isa Module || return nothing
-    # A branch has no callable of its own: its operation holds what it reads.
-    captures = merge(_captured(f), hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
-    around = _Names(source, mod, captures, types, held)
-    own = Set{Symbol}(v.name for v in r.inputs)
-    if length(r.outputs) == 1
-        v = only(r.outputs)
-        held[v.name], T = _type_in(source, own, around), valtype(v) === Any ? _number_type(source, own, around) : nothing
-        T === nothing || (types[v.name] = T)
-    end
-    _asks_in(source, own, around, known)
+    code = _code_of_step(f, r, steps)
+    code === nothing ? nothing : ((source, around) = code; _asks_in(source, around.top, around, search))
 end
 # The same of a child kernel, or anything else that a kernel's code holds as a value and
 # calls with `n` arguments. In a branch, a loop or a function a child is an operation, whose
 # code has names of its own, or a kernel prepared for that place, where it holds a plate or
 # has several results; one with keywords is inside what takes those.
-_question_in(@nospecialize(x), n = nothing) = nothing
-_question_in(k::PreparedKernel, n = nothing) = _asks_for_a_type(k)
-_question_in(child::_KernelPreparedChild, n = nothing) = _asks_for_a_type(child.kernel)
-_question_in(child::_KernelSignatureCallable, n = nothing) = _question_in(child.target, _parameter_count(child.signature))
+_question_in(@nospecialize(x), n = nothing, search = _QuestionSearch(nothing, 2), given = nothing) = nothing
+# One that only matters with a list among its inputs is asked by the kernel's own call.
+_question_in(k::PreparedKernel, n = nothing, search = nothing, given = nothing) = _asks_for_a_type(k)
+_question_in(child::_KernelPreparedChild, n = nothing, search = nothing, given = nothing) = _asks_for_a_type(child.kernel)
+_question_in(child::_KernelSignatureCallable, n = nothing, search = _QuestionSearch(nothing, 2), given = nothing) =
+    _question_in(child.target, _parameter_count(child.signature), search)
 _parameter_count(signature) = nothing
 _parameter_count(::_KernelCallSignature{P,K}) where {P,K} = length(P) + length(K)
-function _question_in(op::_KernelSourceOp, n = nothing, known = nothing)
-    record, captures = _source_record(op.f), _captured(op.f)
+# With what the code around says of the arguments, where it is called there.
+function _question_in(op::_KernelSourceOp, n = nothing, search = _QuestionSearch(nothing, 2), given = nothing)
+    captures = _captured(op.f)
     if op.source isa Expr && op.mod isa Module
-        params = record === nothing || n === nothing ? nothing : _source_params(record, n)
-        asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(something(params, ())), captures, known)
+        params = n === nothing ? nothing : _source_parameter_names(op, op.source, n)
+        params = params === nothing ? () : (spelled = _source_symbols!(Set{Symbol}(), op.source); map(name -> _spelled_parameter_name(name, spelled), params))
+        said = given === nothing || length(given) != length(params) ? map(_ -> _UNKNOWN, params) : given
+        asks = _asks_for_a_type(op.source, op.mod, Dict{Symbol,_Said}(zip(params, said)), captures, search)
         asks === nothing || return asks
     end
     for value in captures
-        asks = _child_asks(value, nothing, known)
+        asks = _child_asks(value, nothing, search)
         asks === nothing || return asks
     end
     nothing
 end
 # The same of what the code around calls, unless that has a form of its own there.
-function _child_asks(@nospecialize(x), n, known)
-    asks = _question_in(x, n)
-    asks === nothing || known === nothing || _form_in(x, n, known) === nothing ? asks : nothing
+function _child_asks(@nospecialize(x), n, search, given = nothing)
+    asks = _question_in(x, n, _QuestionSearch(nothing, search.least), given)
+    asks === nothing || search.known === nothing || _form_in(x, n, search.known) === nothing ? asks : nothing
 end
-# With a form for its keywords alone it still asks as its kernel does.
-_child_asks(x::_KernelSignatureCallable, n, known) = _child_asks(x.target, _parameter_count(x.signature), known)
 # The values that a kernel's code reads from where the kernel was defined, by their names.
 _captured(@nospecialize(f)) = (record = _source_record(f); record === nothing ? (;) : _source_captures(record))
-const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:, isequal, in, ∉)
-
-# What a kernel's code says of its variables: `values` are all that a name gets in the code
-# itself, `types` the types of those from outside, and `held` what such a one holds where it
-# holds a type (`_type_in`). `captures` are the values that names have from where the kernel
-# was defined, and `mod` gives the others. `methods` counts those of the functions in it.
-struct _Names
-    mod::Union{Module,Nothing}
-    captures::NamedTuple
-    types::Dict{Symbol,Any}
-    held::Dict{Symbol,Symbol}
-    values::Dict{Symbol,Vector{Any}}
-    methods::Dict{Symbol,Int}
-end
-function _Names(ex, mod, captures, types = Dict{Symbol,Any}(), held = Dict{Symbol,Symbol}())
-    around = _Names(mod, captures, types, held, Dict{Symbol,Vector{Any}}(), Dict{Symbol,Int}())
-    _values!(around, ex)
-    around
-end
-# An entry of `of`, and a value of which the code says nothing.
-struct _EntryOf
-    of::Any
-end
-struct _Unsaid end
-_values!(around, ex) = nothing
-function _values!(around, ex::Expr)
-    ex.head in (:quote, :inert) && return nothing
-    gets(name, value) = push!(get!(Vector{Any}, around.values, name), value)
-    if _defines_function(ex)
-        name = _defined_name(ex.args[1])
-        name === nothing || (around.methods[name] = get(around.methods, name, 0) + 1)
-        foreach(p -> gets(p, _Unsaid()), _parameters(ex.args[1]))
-        length(ex.args) > 1 && _values!(around, ex.args[2])
-        return nothing
-    elseif ex.head in (:for, :generator)
-        # A `for` has its loops first and a comprehension has them last.
-        loops, body = ex.head === :for ? (_bindings(ex.args[1]), ex.args[2]) : (ex.args[2:end], ex.args[1])
-        for loop in loops, a in (Meta.isexpr(loop, :filter) ? loop.args : (loop,))
-            Meta.isexpr(a, :(=), 2) || (_values!(around, a); continue)
-            foreach(name -> gets(name, a.args[1] isa Symbol ? _EntryOf(a.args[2]) : _Unsaid()), _targets(a.args[1]))
-            _values!(around, a.args[2])
-        end
-        return _values!(around, body)
-    end
-    names = _assigned_by(ex)
-    foreach(name -> gets(name, ex.head === :(=) && ex.args[1] isa Symbol ? ex.args[2] : _Unsaid()), names)
-    foreach(a -> _values!(around, a), ex.args)
-end
-_defines_function(ex) = ex.head in (:->, :function) || ex.head === :(=) && _runs_later(ex)
-_defined_name(signature) = Meta.isexpr(signature, :call) ? (first(signature.args) isa Symbol ? first(signature.args) : nothing) :
-    Meta.isexpr(signature, :where) || Meta.isexpr(signature, :(::)) ? _defined_name(signature.args[1]) : nothing
-
-# What `a` stands for in the code: a function or a type, or `nothing`.
-_named(a, own, around) = !(a isa Symbol) ? _value_named(a, around.mod) : a in own ? nothing :
-    haskey(around.captures, a) ? (c = around.captures[a]; c isa Union{Function,Type} ? c : nothing) : _value_named(a, around.mod)
-# The type that the code has `a` with, where that holds no array, or `nothing`.
-_number_type(a, own, around, seen = ()) = a isa Union{Number,AbstractString,AbstractChar,Nothing} ? typeof(a) : nothing
-# A value that is a type itself says nothing of that type.
-_number_type(a::Symbol, own, around, seen = ()) =
-    (T = _type_of(a, own, around, seen); T isa Type && typeintersect(T, Type) === Union{} && _holds_no_array(T) ? T : nothing)
-function _number_type(a::Expr, own, around, seen = ())
-    if a.head === :call
-        f = _named(first(a.args), own, around)
-        return f in (length, ndims, firstindex, lastindex) && length(a.args) == 2 || f === size && length(a.args) == 3 ? Int : nothing
-    end
-    a.head === :ref && a.args[1] isa Symbol && length(a.args) > 1 || return nothing
-    T = _type_of(a.args[1], own, around, seen)
-    T isa Type && T <: AbstractArray && _holds_no_array(eltype(T)) || return nothing
-    all(i -> (I = _number_type(i, own, around, seen); I !== nothing && I <: Integer), a.args[2:end]) ? eltype(T) : nothing
-end
-function _type_of(a::Symbol, own, around, seen = ())
-    a in own && !(a in seen) || return nothing
-    haskey(around.values, a) || return get(around.types, a, nothing)
-    haskey(around.types, a) && return nothing
-    types = map(around.values[a]) do v
-        v isa _EntryOf || return _number_type(v, own, around, (seen..., a))
-        T = v.of isa Symbol ? _type_of(v.of, own, around, (seen..., a)) : nothing
-        T isa Type && T <: AbstractArray ? eltype(T) : nothing
-    end
-    any(isnothing, types) ? nothing : Union{types...}
-end
-# What a type that `a` stands for can be: one of Julia's arrays or one that holds such
-# (`:julias`), the type of some value (`:of_a_value`), none of an array (`:other`), or `:unsaid`.
-function _type_in(a, own, around, seen = ())
-    T = _named(a, own, around)
-    T isa Type && return _has_julias(T) ? :julias : :other
-    T === nothing || return :other
-    a isa Symbol && return _type_held(a, own, around, seen)
-    a isa Expr || return a isa _EntryOf || a isa _Unsaid ? :unsaid : :other
-    all_of(parts) = _joined_kinds(Symbol[_type_in(p, own, around, seen) for p in parts])
-    a.head in (:curly, :where, :<:, :tuple, :vect, :braces) && return all_of(a.args)
-    a.head in (:if, :elseif) && return all_of(a.args[2:end])
-    a.head === :block && return isempty(a.args) ? :other : _type_in(last(a.args), own, around, seen)
-    a.head === :call || return :unsaid
-    f = _named(first(a.args), own, around)
-    f === typeof && length(a.args) == 2 && return _number_type(a.args[2], own, around) === nothing ? :of_a_value : :other
-    if f === eltype && length(a.args) == 2
-        T = a.args[2] isa Symbol ? _type_of(a.args[2], own, around) : nothing
-        return T isa Type && T !== Any ? (_holds_no_array(eltype(T)) ? :other : :of_a_value) : :unsaid
-    end
-    f in (promote_type, float, typejoin) ? all_of(a.args[2:end]) : :unsaid
-end
-_joined_kinds(kinds) = :julias in kinds ? :julias : :of_a_value in kinds ? :of_a_value : :unsaid in kinds ? :unsaid : :other
-function _type_held(a, own, around, seen)
-    # A name that `where` binds is mostly the type of a number.
-    a in own || return haskey(around.captures, a) ? :other : :unsaid
-    a in seen && return :other
-    kinds = Symbol[_type_in(v, own, around, (seen..., a)) for v in get(around.values, a, ())]
-    haskey(around.held, a) && push!(kinds, around.held[a])
-    isempty(kinds) ? :unsaid : _joined_kinds(kinds)
-end
+const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:, isequal, in, ∉, get, haskey)
 
 # Only a question whose answer differs for an array of the arena: it names a type of Julia's
 # arrays, also within another as in `Tuple{Vector{Float64},Int}`, compares the types of two
 # values, as `typeof(x) == typeof(y)`, or tests against a type of which the code does not say
-# that it is none of an array. `own` are the names of variables, which name nothing in the
-# module. A `catch` counts too: it would also take the errors that only an array of the arena
-# gives, as from a function for a `Vector`.
-_asks_for_a_type(ex, mod, own, captures = (;), known = nothing) = _asks_in(ex, own, _Names(ex, mod, captures), known)
-function _asks_in(ex, own, around, known)
-    ex isa Expr || return _child_asks(ex isa QuoteNode ? ex.value : ex, nothing, known)
+# that it is none of an array. `inputs` says what comes from outside (`_Said`). A `catch`
+# counts too: it would also take the errors that only an array of the arena gives, as from a
+# function for a `Vector`.
+_asks_for_a_type(ex, mod, inputs::Dict{Symbol,_Said}, captures = (;), search = _QuestionSearch(nothing, 2)) =
+    (around = _Names(ex, mod, captures, inputs); _asks_in(ex, around.top, around, search))
+function _asks_in(ex, own, around, search)
+    ex isa Expr || return _child_asks(ex isa QuoteNode ? ex.value : ex, nothing, search)
     ex.head in (:quote, :inert) && return nothing
     ex.head === :try && length(ex.args) > 2 && ex.args[3] !== false && return ex
     own = union(own, _defines_function(ex) ? _parameters(ex.args[1]) : (), _bound_by(ex), _locals(ex, true))
     # One of several methods is chosen by the type. A single one has no method for the array.
-    _defines_function(ex) && get(around.methods, _defined_name(ex.args[1]), 0) > 1 && _takes_julias(ex.args[1], around.mod) && return ex
-    dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
-    test = ex.head === :call || dotted ? _named(ex.args[1], own, around) : nothing
-    if ex.head in (:comparison, :<:, :>:) || any(f -> f === test, _TYPE_TESTS)
-        parts = dotted ? ex.args[2].args : test === nothing ? ex.args : ex.args[2:end]
-        kinds = Symbol[_type_in(p, own, around) for p in parts]
-        asks = test !== isa ? :julias in kinds || count(==(:of_a_value), kinds) + (:of_a_value in kinds) * count(==(:unsaid), kinds) > 1 :
-            last(kinds) !== :other && !(length(parts) == 2 && !dotted && _number_type(first(parts), own, around) !== nothing)
-        asks && return ex
-    end
+    _defines_function(ex) && get(around.methods, _defined_name(ex.args[1]), 0) > 1 && (_takes_julias(ex.args[1], around.mod) || _pairs_types(ex.args[1])) && return ex
+    _question_level(ex, own, around) < search.least || return ex
     called = ex.head === :call && first(ex.args) isa QuoteNode
     for (k, a) in pairs(ex.args)
-        asks = called && k == 1 ? _child_asks(a.value, length(ex.args) - 1, known) : _asks_in(a, own, around, known)
+        asks = if called && k == 1
+            op = a.value isa _KernelSourceOp
+            _child_asks(a.value, length(ex.args) - 1, search, op ? map(b -> _say(b, own, _ready!(around)), ex.args[2:end]) : nothing)
+        else
+            _asks_in(a, own, around, search)
+        end
         asks === nothing || return asks
     end
     nothing
+end
+# As in `f(x::T, y::T) where {T}`.
+_pairs_types(signature) = Meta.isexpr(signature, :where) && any(T -> _times_in(signature.args[1], T) > 1, _parameters(Expr(:tuple, signature.args[2:end]...)))
+_times_in(ex, name) = ex === name ? 1 : ex isa Expr ? sum(a -> _times_in(a, name), ex.args; init = 0) : 0
+# The test that a call makes, also by a name that the code gives it, or `nothing`.
+function _test_called(a, own, around)
+    f = _named(a, own, around)
+    f === nothing && a isa Symbol && haskey(around.values, a) && for v in around.values[a]
+        g = _named(v, own, around)
+        _one_of(g, _TYPE_TESTS) && return g
+    end
+    _one_of(f, _TYPE_TESTS) ? f : nothing
+end
+# 2 for an expression that asks, 1 where only a list among the inputs makes it one, or 0.
+function _question_level(ex, own, around)
+    dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+    test = ex.head === :call || dotted ? _test_called(ex.args[1], own, around) : nothing
+    # Something is found by a type, or `isa` goes into another function.
+    lookup = ex.head === :ref && length(ex.args) == 2
+    ex.head === :call && any(a -> a isa Union{Symbol,QuoteNode,GlobalRef} && _named(a, own, around) === isa, ex.args[2:end]) && return 2
+    test === nothing && !lookup && !(ex.head in (:comparison, :<:, :>:)) && return 0
+    _ready!(around)
+    said = _Said[_say(a, own, around) for a in (dotted ? ex.args[2].args : test === nothing ? ex.args : ex.args[2:end])]
+    lookup && return last(said).held > 2 ? 2 : 0
+    if test === isa && length(said) == 2
+        value, held = dotted ? max(said[1].value, said[1].entries) : said[1].value, said[2].held
+        return value == 0 || held == 0 ? 0 : value == 1 || held == 1 ? 1 : 2
+    end
+    # `==(T)` waits for the other value.
+    length(said) == 1 && return only(said).held > 2 ? 2 : 0
+    held = sort!([s.held for s in said]; rev = true)
+    isempty(held) || held[1] < 5 || return 2
+    # What the code does not say of either side is no question.
+    isempty(held) || held[2] == 0 || held[1] == 2 && held[2] == 2 ? 0 : held[2] == 1 ? 1 : held[1] == 1 ? 1 : 2
 end
 
 # The search reads what the code names, and what the kernel has as bound data. A kernel that
@@ -247,27 +170,57 @@ end
 # can come back to it, as in a linked list.
 _in_storage(@nospecialize(T)) = T isa Union ? any(_in_storage, Base.uniontypes(T)) :
     T isa DataType && (T <: ProceduresDevice.Arena || any(P -> P isa Type && _in_storage(P), T.parameters))
-# A list of arrays of different types, as one of the arena and one that all slots share.
-_can_hold_storage(@nospecialize(T)) = T isa DataType && T <: Union{Array,Base.RefValue,Dict} &&
-    (V = T <: Dict ? Base.valtype(T) : eltype(T); !isconcretetype(V) && typeintersect(V, ProceduresDevice.ArenaArray) !== Union{})
+# A list of arrays of different types, as one of the arena and one that all slots share, also
+# within a tuple or another list.
+_can_hold_storage(@nospecialize(T)) = T isa DataType && T <: Union{Array,Base.RefValue,Dict,Tuple,NamedTuple} &&
+    (T <: Union{Tuple,NamedTuple} ? isconcretetype(T) && any(_can_hold_storage, fieldtypes(T)) :
+        (V = T <: Dict ? Base.valtype(T) : eltype(T); isconcretetype(V) ? _can_hold_storage(V) : typeintersect(V, ProceduresDevice.ArenaArray) !== Union{}))
+# A keyword takes what stands for its declared type (`_takes_device`) where another argument is
+# of the arena too. Every other call is checked as in Julia, so that the type of a value that
+# only a run shows is known after it.
+@inline _takes_keyword(args::Tuple, ::Type{T}, value) where {T} = _keyword_in_storage(typeof(args), T) && _stands_for_one(T, value)
+@generated _keyword_in_storage(::Type{A}, ::Type{T}) where {A<:Tuple,T} = any(_in_storage, fieldtypes(A)) && _has_julias(T)
+@inline _stands_for_one(::Type, value) = false
+@inline _stands_for_one(::Type{T}, value::Union{_HasDevice,Array}) where {T} = _takes_device(T, typeof(value))
+@noinline _refuses_keyword(::Type{T}, name, value) where {T} = _stands_for_one(T, value) || _holds_storage(value) && _has_julias(T) ?
+    ProceduresDevice._needs_julias(string("a kernel takes a `", T, "` for `", name, "`")) : throw(TypeError(:keyword, name, T, value))
 # Whether arguments of the types `A` hold an array of the arena; `nothing` where only the
 # values say it.
 @generated _from_storage(::Type{A}) where {A<:Tuple} = (types = fieldtypes(A); any(_in_storage, types) ? true : any(_can_hold_storage, types) ? nothing : false)
 @inline _given_storage(arguments::Tuple) = (known = _from_storage(typeof(arguments)); known === nothing ? any(_holds_storage, arguments) : known)
-@noinline _holds_storage(x) = _in_storage(typeof(x)) || _can_hold_storage(typeof(x)) && any(y -> _in_storage(typeof(y)), _held_values(x))
+@noinline _holds_storage(x, depth = 4) = _in_storage(typeof(x)) || depth > 0 && _can_hold_storage(typeof(x)) && _any_holds_storage(_held_values(x), depth)
+function _any_holds_storage(values, depth)
+    last = Union{}
+    for y in values
+        T = typeof(y)
+        # Values of one type have one answer, unless they are lists themselves.
+        T === last && continue
+        _holds_storage(y, depth - 1) && return true
+        _can_hold_storage(T) || (last = T)
+    end
+    false
+end
 # A question about types, no part of a derivative.
 EnzymeCore.EnzymeRules.inactive(::typeof(_holds_storage), args...) = nothing
 _held_values(x::Array) = (x[i] for i in eachindex(x) if isassigned(x, i))
 _held_values(x::Base.RefValue) = isassigned(x) ? (x[],) : ()
 _held_values(x::Dict) = values(x)
-@inline _asks_given(k, arguments) = _from_storage(typeof(arguments)) !== false && k.asks && _given_storage(arguments) && _asks_in_storage()
+_held_values(x::Union{Tuple,NamedTuple,AbstractSet}) = x
+# Whether one of the arguments holds arrays of the arena and is not only one itself.
+_only_an_array(@nospecialize(T)) = T <: AbstractArray && _holds_no_array(eltype(T))
+@generated _lists_from_storage(::Type{A}) where {A<:Tuple} =
+    (types = filter(!_only_an_array, collect(Any, fieldtypes(A))); any(_in_storage, types) ? true : any(_can_hold_storage, types) ? nothing : false)
+@inline _given_lists(arguments::Tuple) = (known = _lists_from_storage(typeof(arguments)); known === nothing ? any(_holds_storage, arguments) : known)
+# For a question of this level (`_question_level`).
+@inline _given_for(level, arguments) = level > 1 ? _given_storage(arguments) : level == 1 && _given_lists(arguments)
+@inline _asks_given(k, arguments) = _from_storage(typeof(arguments)) !== false && k.asks > 0 && _given_for(k.asks, arguments) && _asks_in_storage()
 _asks_in_storage() = ProceduresDevice._needs_julias("a kernel that the code reaches through a value or a function asks for the type of an array, or catches errors")
 # What a kernel asks that is in the bound data, also within something else there.
 function _asks_in_data(@nospecialize(x), known, seen = IdDict{Any,Nothing}())
     T = typeof(x)
     x isa Union{Type,Module,Symbol,AbstractString,Number} && return nothing
     x isa Array && isconcretetype(eltype(T)) && (eltype(T) <: Union{Number,AbstractString} || eltype(T) <: Array{<:Number}) && return nothing
-    x isa Union{PreparedKernel,_KernelPreparedChild,_KernelSignatureCallable} && return _child_asks(x, nothing, known)
+    x isa Union{PreparedKernel,_KernelPreparedChild,_KernelSignatureCallable} && return _child_asks(x, nothing, _QuestionSearch(known, 2))
     x isa Union{Tuple,NamedTuple,Array,Dict,Base.RefValue} || !(parentmodule(T) in (@__MODULE__, ProceduresDevice)) && _form_in(x, nothing, known) === nothing || return nothing
     if ismutable(x)
         haskey(seen, x) && return nothing

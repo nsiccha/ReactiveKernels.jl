@@ -986,25 +986,109 @@ const ASKS_OF = map(k -> Ref{Any}(KernelCallee(k).prepared), (; list = asks_for_
 @kernel given_a_reference(q::V, data::V) = begin; out::Float64 = ASKS_OF.held[](Ref{Any}(q)); end
 @kernel given_a_dictionary(q::V, data::V) = begin; out::Float64 = ASKS_OF.named[](Dict{Symbol,Any}(:q => q)); end
 @kernel given_data(q::V, data::V) = begin; out::Float64 = ASKS_OF.it[](data); end
+@traceable first_two_numbers(x) = x[1] isa eltype(x) ? sum(2 .* x) : 0.0
 @kernel asks_of_a_number(q::V, T) = begin; out = begin; s = 0.0; for x in q; s += x isa T ? x : 0.0; end; s; end; end
 @kernel tries_a_number(q::V, T) = begin; out = try; log(q[1]); catch; 0.0; end; end
 @kernel asks_of_an_array(q::V, T) = begin; out = q isa Vector ? sum(q) : -1.0; end
+@kernel asks_of_two_numbers(q::V, T) = begin; out = first_two_numbers(q); end
+@kernel hands_a_keyword(q::V, T) = begin; out = q[1] > 0 ? scaled_sum(q; data = 2 .* q) : 0.0; end
 @kernel calls_the_bound(q::V, f) = begin; out::Float64 = f.a(q, Float64); end
+# A keyword that is an array, handed on by another kernel, a function and one in the bound data.
+@kernel scaled_by_another(q::V, data::V) = begin; out = data[1] > 0 ? scaled_sum(q; data) : 0.0; end
+@kernel keyword_two_deep(q::V, data::V) = begin; out = data[1] > 0 ? scaled_by_another(q, data) + 1 : 0.0; end
+@traceable keyword_in_a_function(q, data) = sum(2 .* q) + scaled_sum(q; data)
+@kernel keyword_by_a_function(q::V, data::V) = begin; out = keyword_in_a_function(q, data); end
+const SCALED_BY = Ref{Any}(KernelCallee(scaled_by_another).prepared)
+@kernel keyword_by_a_reference(q::V, data::V) = begin; out::Float64 = SCALED_BY[](q, data); end
 @testset "a type that something holds, in a question" begin
     in_question(name) = method(getfield(@__MODULE__, name), [:q => V, :data => V], :out; types = (; out = Float64))
     @testset "$name" for name in (:holds_two, :holds_ports, :holds_a_test, :holds_a_port, :holds_a_bound, :holds_in_a_tuple, :holds_in_a_constant, :holds_in_a_module, :holds_one_of_two,
             :holds_a_value, :holds_a_function, :holds_methods, :is_among, :is_equal, :given_a_list, :given_any, :given_abstract, :given_a_reference, :given_a_dictionary, :given_data)
         same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
     end
-    @testset "no question: $name" for name in (:compares_entries, :compares_one, :compares_numbers, :compares_values, :has_methods, :takes_a_keyword)
+    @testset "no question: $name" for name in (:compares_entries, :compares_one, :compares_numbers, :compares_values, :has_methods, :takes_a_keyword, :keyword_two_deep, :keyword_by_a_function)
         same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false)
     end
+    # Such a call does not start again: only Julia's reference allocates.
+    m = prepare_nonallocating(in_question(:keyword_by_a_reference))
+    @test m(Q[:, 1], DATA) == KernelCallee(keyword_by_a_reference).prepared(Q[:, 1], DATA)
+    @test (@atomic m.later.callees) === nothing
+end
+
+# The code gives such a name another value, reads it from somewhere, or computes with types.
+const KINDS_OF_ARRAYS = (Vector{Float64}, Matrix{Float64})
+const ONE_KIND = Float64
+@kernel given_again(q::V, data::V, S = nothing) = begin; out = begin; S = S === nothing ? Float64 : S; q isa S ? 1.0 : -1.0; end; end
+@kernel given_or_not(q::V, data::V) = begin; out = given_again(q, data, Vector) + given_again(q, data); end
+@kernel given_in_a_loop(q::V, data::V) = begin; out = begin; local S; for ONE_KIND in (Vector{Float64},); S = ONE_KIND; end; q isa S ? 1.0 : -1.0; end; end
+@kernel kind_of_a_constant(q::V, data::V) = begin; out = typeof(q) in KINDS_OF_ARRAYS ? 1.0 : -1.0; end
+@kernel kinds_taken_apart(q::V, data::V) = begin; S, T = typeof(q), typeof(data); out = S == T ? 1.0 : -1.0; end
+@kernel kinds_inside(q::V, data::V) = begin; out = begin; S, T = typeof(q), typeof(data); S == T ? 1.0 : -1.0; end; end
+@kernel kinds_mapped(q::V, data::V) = begin; out = begin; ts = map(typeof, (q, data)); ts[1] == ts[2] ? 1.0 : -1.0; end; end
+@kernel kinds_of_all(q::V, data::V) = begin; out = begin; ts = [typeof(x) for x in (q, data)]; ts[1] == ts[2] ? 1.0 : -1.0; end; end
+@kernel kinds_by_steps(q::V, data::V) = begin; S = typeof(q); T = typeof(data); S2 = S; T2 = T; out = S2 == T2 ? 1.0 : -1.0; end
+@kernel kind_by_a_function(q::V, data::V) = begin; out = begin; kind(x) = (x isa Number && return Int; typeof(x)); kind(q) == kind(data) ? 1.0 : -1.0; end; end
+@kernel kind_by_a_test(q::V, data::V) = begin; out = any(==(typeof(q)), (Vector{Float64}, Int)) ? 1.0 : -1.0; end
+@kernel kind_by_a_name(q::V, data::V) = begin; out = begin; is = isa; is(q, Vector) ? 1.0 : -1.0; end; end
+@kernel kind_looked_up(q::V, data::V) = begin; out = get(Dict(Vector{Float64} => 1.0), typeof(q), -1.0); end
+@kernel kind_stored(q::V, data::V) = begin; out = begin; xs = []; push!(xs, typeof(q)); xs[1] == typeof(data) ? 1.0 : -1.0; end; end
+@kernel kind_of_a_cell(q::V, data::V) = begin; w = 2 .* data; cells = plate(q) do a; a .* w; end; out = typeof(cells[1]) == typeof(q) ? 1.0 : -1.0; end
+@kernel kind_in_a_scan(q::V, data::V) = begin; path = scan(q; init = 0.0) do carry, a; next = carry + (typeof(data) == typeof(q) ? a : 0.0); (next, next); end; out = sum(path); end
+@kernel kind_by_methods(q::V, data::V) = begin; out = begin; alike(x::T, y::T) where {T} = 1.0; alike(x, y) = -1.0; alike(q, data); end; end
+# A list of an item's array and one that all share.
+@kernel sum_of_first(q::V; all::Vector{V} = [q, q]) = begin; out = sum(all[1]) + sum(q); end
+@kernel list_as_a_keyword(q::V, data::V) = begin; out = data[1] > 0 ? sum_of_first(q) + sum_of_first(q; all = [data, q]) : 0.0; end
+# Only a list among the inputs makes these questions about an array.
+@kernel is_an_entry(x, xs) = begin; out = x isa eltype(xs) ? 1.0 : -1.0; end
+@kernel first_two_alike(xs) = begin; out = typeof(xs[1]) == typeof(xs[2]) ? 1.0 : -1.0; end
+@traceable first_two_doubled(xs) = typeof(xs[1]) == typeof(xs[2]) ? sum(2 .* xs[1]) : -1.0
+@kernel entry_of_a_list(q::V, data::V) = begin; out = is_an_entry(q, [q, data]); end
+@kernel two_of_a_pair(q::V, data::V) = begin; out = data[1] > 0 ? first_two_alike((q, data)) : 0.0; end
+@kernel two_in_a_function(q::V, data::V) = begin; out = first_two_doubled((q, data)); end
+@kernel entry_of_numbers(q::V, data::V) = begin; out = is_an_entry(q[1], data); end
+@kernel two_of_numbers(q::V, data::V) = begin; out = data[1] > 0 ? first_two_alike(q) : 0.0; end
+@kernel two_numbers_in_a_function(q::V, data::V) = begin; out = first_two_doubled(q); end
+@kernel number_in_a_scan(q::V, data::V) = begin; path = scan(q; init = 0.5) do carry, a; next = a isa eltype(data) ? carry + a : 0.0; (next, next); end; out = sum(path); end
+@kernel numbers_without_types(q, data) = begin; out = begin; s = zero(eltype(q)); for i in eachindex(q); s += typeof(q[i]) == typeof(data[end]) && typeof(sum(q)) == typeof(s) ? q[i] : 0.0; end; s; end; end
+@traceable absolute_sum(r) = (s = zero(eltype(r)); for x in r; s += abs(x) isa typeof(s) ? abs(x) : s; end; s + sum(2 .* r))
+@kernel numbers_in_a_function(q::V, data::V) = begin; out = absolute_sum(q); end
+@kernel in_the_list(q::V, xs) = begin; out = q isa eltype(xs) ? 1.0 : -1.0; end
+@testset "what the code says of a type" begin
+    in_question(name) = method(getfield(@__MODULE__, name), [:q => V, :data => V], :out; types = (; out = Float64))
+    @testset "$name" for name in (:given_or_not, :given_in_a_loop, :kind_of_a_constant, :kinds_taken_apart, :kinds_inside, :kinds_mapped, :kinds_of_all, :kinds_by_steps,
+            :kind_by_a_function, :kind_by_a_test, :kind_by_a_name, :kind_looked_up, :kind_stored, :kind_of_a_cell, :kind_in_a_scan, :kind_by_methods, :list_as_a_keyword, :entry_of_a_list, :two_of_a_pair, :two_in_a_function)
+        same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
+    end
+    @testset "no question: $name" for name in (:entry_of_numbers, :two_of_numbers, :two_numbers_in_a_function, :number_in_a_scan, :numbers_without_types, :numbers_in_a_function)
+        same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false)
+    end
+    @testset "bound to $S" for S in (Vector, Float64)
+        c = KernelCallee(given_again; have = (:q, :data), want = :out, bound = (; S))
+        p = Procedure(:bound; inputs = [:q => V, :data => V], outputs = :out, types = (; out = Float64), body = [Call(:out, c, (:q, :data))])
+        # A test against a bound type allocates in a method: Julia finds its result when it runs.
+        m = same_as_julia(p, (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
+        @test c.prepared.asks == (S === Vector ? 2 : 0)
+        @test (@atomic m.later.callees) === nothing
+    end
+    @testset "a bound list: $(typeof(xs))" for xs in ([1.0, 2.0], [[1.0], [2.0]], Any[[1.0], 2.0], ([1.0], [2.0]))
+        c = KernelCallee(in_the_list; have = (:q,), want = :out, bound = (; xs))
+        p = Procedure(:bound; inputs = [:q => V], outputs = :out, types = (; out = Float64), body = [Call(:out, c, (:q,))])
+        same_as_julia(p, (Q,), (zeros(3),); named = false, allocates = !(xs isa V))
+    end
+    # A network of comparisons, where every name gets its value from others.
+    names = [Symbol(:x, k) for k in 1:12]
+    swaps = [:(if $a > $b; t = $a; $a = $b; $b = t; end) for (k, a) in enumerate(names) for b in names[k+1:end]]
+    network = Expr(:block, (:($x = q[$k]) for (k, x) in enumerate(names))..., swaps..., :(x1 == x12 ? 0.0 : x1))
+    asks() = ReactiveKernels._asks_for_a_type(network, @__MODULE__, Dict(:q => ReactiveKernels._UNKNOWN))
+    @test asks() === nothing
+    @test (@elapsed asks()) < 1
 end
 
 # Bound data that hold such a kernel are searched before the first run. A run that stops
 # after it has written to a kept array cannot start again.
 @testset "a kernel in bound data, and an array updated in place" begin
-    @testset "$name" for (name, kernel, wanted) in (("a number", asks_of_a_number, 6.0), ("an error", tries_a_number, log(3.0)), ("an array", asks_of_an_array, 6.0))
+    @testset "$name" for (name, kernel, wanted) in (("a number", asks_of_a_number, 6.0), ("an error", tries_a_number, log(3.0)), ("an array", asks_of_an_array, 6.0),
+            ("two numbers", asks_of_two_numbers, 12.0), ("a keyword", hands_a_keyword, KernelCallee(hands_a_keyword).prepared([3.0, 3.0], Float64)))
         c = KernelCallee(calls_the_bound; have = (:q,), want = :out, bound = (; f = (; a = KernelCallee(kernel).prepared)))
         p = update_in_place(Procedure(:kept; inputs = [:t => M, :k => Int], outputs = (:t, :a), types = (; a = Float64, c = V, v = V),
             body = [Call(:c, FunctionCallee(:next, (t, k) -> t[:, k] .+ 1), (:t, :k)), ReplaceSlice(:t, :t, :k, :c; dimension = 2),
@@ -1036,9 +1120,15 @@ end
 # A keyword from a dictionary: Julia knows the result as if it had checked the type itself.
 @kernel keyword_of(q::V; s::Float64 = 2.0, data::V = q) = begin; out = -s * sum(abs2, q .- data); end
 @kernel keyword_from(q::V, d::Dict{Symbol,Any}) = begin; out = haskey(d, :s) ? keyword_of(q; s = d[:s]) : 0.0; end
+@kernel array_from(q::V, d::Dict{Symbol,Any}) = begin; out = haskey(d, :data) ? keyword_of(q; data = d[:data]) : 0.0; end
+@kernel only_a_keyword(; data::V) = begin; out = sum(data); end
+@kernel keyword_alone(q::V, data::V) = begin; out = data[1] > -9 ? only_a_keyword(; data = q) : 0.0; end
 @testset "a keyword whose type only a run shows" begin
+    # Nothing else in the call is in the method's storage.
+    same_as_julia(method(keyword_alone, [:q => V, :data => V], :out; types = (; out = Float64)), (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
     f = KernelCallee(keyword_from).prepared
     @test only(Base.return_types(f, (V, Dict{Symbol,Any}))) === Float64
+    @test only(Base.return_types(KernelCallee(array_from).prepared, (V, Dict{Symbol,Any}))) === Float64
     @test f([1.0, 2.0], Dict{Symbol,Any}(:s => 3.0)) == 0.0
     @test_throws TypeError f([1.0, 2.0], Dict{Symbol,Any}(:s => "x"))
 end

@@ -12514,9 +12514,9 @@ struct PreparedKernel{F,C,O,IN,OUT,RR,S}
     # Exporters that read the plan must use the scalar rewrite setting of
     # this preparation, including an explicit opt-out.
     simplify::Bool
-    # Whether the kernel's code asks for the type of an array (`procedure_device_julias.jl`).
-    # Read where a call gives it an array of a method's storage.
-    asks::Bool
+    # Whether the kernel's code asks for the type of an array (`_question_level`). Read where
+    # a call gives it an array of a method's storage.
+    asks::Int
 end
 
 # Assemble new prepared types without compiling a constructor for each one;
@@ -12537,7 +12537,7 @@ Base.@nospecializeinfer function _executed_prepared_kernel(
         @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr,
         @nospecialize(lowered_recipes::Tuple), exact_signature::Type,
         @nospecialize(rebinding), simplify::Bool,
-        asks::Bool = _asks_for_a_type(callables, lowered_recipes) !== nothing)
+        asks::Int = _asks_level(callables, lowered_recipes, inputs, plan))
     T = PreparedKernel{typeof(f),typeof(constants),typeof(callables),typeof(inputs),
                        typeof(outputs),typeof(lowered_recipes),exact_signature}
     _kernel_new_instance(T, (f, constants, callables, inputs, outputs, plan, ast,

@@ -118,23 +118,16 @@ function _slot_form(k::PreparedKernel, _)
     form = _DeviceKernel(k, known)
     _calls_derivative(form) ? _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known) : nothing
 end
-# One with keywords or defaults binds them as in Julia. An array of the slot is none of the
-# type that a keyword declares, so the child's kernel alone checks that type.
-function _slot_form(child::_KernelSignatureCallable, known)
-    form, signature = _form_in(child.target, nothing, known), _without_array_types(child.signature)
-    form === nothing && typeof(signature) === typeof(child.signature) ? nothing :
-        _KernelSignatureCallable(something(form, child.target), signature)
-end
-_without_array_types(signature) = signature
-_without_array_types(signature::_KernelCallSignature{P,K,M,T}) where {P,K,M,T} =
-    _kernel_call_signature(Val(P), Val(K), Val(M), signature.defaults, Tuple{(_has_julias(D) ? Any : D for D in T.parameters)...})
+# One with keywords or defaults binds them as in Julia.
+_slot_form(child::_KernelSignatureCallable, known) =
+    (form = _form_in(child.target, nothing, known); form === nothing ? nothing : _KernelSignatureCallable(form, child.signature))
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
     _calls_derivative(f) || return nothing
-    asks = _question_in(op, n, known)
+    asks = _question_in(op, n, _QuestionSearch(known, 2))
     asks === nothing ? f : ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`"))
 end
 # With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its
