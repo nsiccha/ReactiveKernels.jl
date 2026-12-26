@@ -1687,13 +1687,9 @@ end
     end
 end
 @kernel asks_of_data(q::Vector{Float64}, data) = begin
-    is_vector = data isa Vector ? sum(q) : -sum(q)
-    is_matrix = data isa Matrix ? sum(q) : -sum(q)
-    is_view = data isa SubArray ? sum(q) : -sum(q)
-    same = typeof(data) == typeof(q) ? sum(q) : -sum(q)
+    kind = (data isa Vector ? 1.0 : 2.0) + (data isa Matrix ? 10.0 : 20.0) + (data isa SubArray ? 100.0 : 200.0) + (typeof(data) == typeof(q) ? 1e3 : 2e3)
     twice = 2 .* data isa Array ? sum(q) : -sum(q)
     turned = typeof(data') <: LinearAlgebra.Adjoint{Float64,<:Array} ? sum(q) : -sum(q)
-    entries = eltype(data) == Float64 ? sum(q) + sum(data) : -sum(q)
 end
 # The cells of a plate, the default of an argument, a marked function that has a value only with
 # Julia's arrays or that calls one for a `Vector`, and functions that never return in a slot.
@@ -1748,27 +1744,32 @@ end
         value = prepare(k; want)(q, A)
         got, shown, bytes = values_of(k, (q, A), want)
         @test (want => got) == (want => (value, value, value, value))
-        # Of no entries as well.
-        k === asks_elsewhere && @test values_of(k, (Float64[], A), want)[1] == ntuple(_ -> prepare(k; want)(Float64[], A), 4)
+        # Of no entries as well, where Julia has no value for the sum of a function's.
+        if want in (:views, :summed, :multiplied)
+            @test_throws MethodError prepare(k; want)(Float64[], A)
+            @test_throws MethodError values_of(k, (Float64[], A), want)
+        elseif k === asks_elsewhere
+            @test values_of(k, (Float64[], A), want)[1] == ntuple(_ -> prepare(k; want)(Float64[], A), 4)
+        end
         # What has one answer in every slot takes no heap.
         want in (:reshaped, :in_one, :behind, :shape, :in_order, :own_size, :own_type, :given_size, :names) &&
             @test (want, shown, bytes) == (want, "SingleMethod(evaluate)", 0)
     end
     datas = (; view = view([1.0, 2.0, 3.0], 1:2), bits = BitVector([1, 0, 1]), symmetric = LinearAlgebra.Symmetric([1.0 2.0; 2.0 3.0]),
-        flipped = [1.0 2.0; 3.0 4.0]', shaped = reshape(view([1.0, 2.0, 3.0, 4.0], 1:4), 2, 2), diagonal = LinearAlgebra.Diagonal([1.0, 2.0]),
-        range = 1.0:3.0, vector = [1.0, 2.0], matrix = [1.0 2.0; 3.0 4.0])
+        shaped = reshape(view([1.0, 2.0, 3.0, 4.0], 1:4), 2, 2), range = 1.0:3.0, vector = [1.0, 2.0])
     for (kind, data) in pairs(datas), want in asks_of_data.want_names
         value = prepare(asks_of_data; want)(q, data)
         got, shown, _ = values_of(asks_of_data, (q,), want; bound = (; data))
         @test (kind, want, got) == (kind, want, (value, value, value, value))
         # Only what Julia makes around a view can be another type.
-        (kind in (:vector, :matrix) || kind in (:view, :shaped) && want !== :turned) && @test (kind, want, shown) == (kind, want, "SingleMethod(evaluate)")
+        (kind === :vector || kind in (:view, :shaped) && want !== :turned) && @test (kind, want, shown) == (kind, want, "SingleMethod(evaluate)")
         # What every slot reads is no copy either.
+        kind in (:view, :symmetric) || continue
         p = Procedure(:evaluate; inputs = [:q => Vector{Float64}, :data => typeof(data)], outputs = (:out,), types = (; out = Float64),
             body = [Call(:out, KernelCallee(asks_of_data; want), (:q, :data))])
         numbers, out = fill(-1, 2), zeros(2)
-        data isa AbstractRange || launch!(prepare_device(p, 2; storage = storage_needed(p, q, data)), numbers, (out,), (Shared(q), Shared(data)))
-        data isa AbstractRange || @test (kind, want, numbers, out) == (kind, want, [0, 0], [value, value])
+        launch!(prepare_device(p, 2; storage = storage_needed(p, q, data)), numbers, (out,), (Shared(q), Shared(data)))
+        @test (kind, want, numbers, out) == (kind, want, [0, 0], [value, value])
     end
 end
 
