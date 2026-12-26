@@ -1140,7 +1140,9 @@ _takes_entries(x::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,Linear
               :(valid[$i] && (given[$i] || frozen[$i]) && _any_own_array(destination, own, inplace, source[$i][]) || $rest),
           1:length(S.parameters); init = false)
 end
-@inline _any_own_array(slots, own, inplace, x) = false
+# In an object, at any depth. One that holds a kernel is shared by the states.
+@inline _any_own_array(slots, own, inplace, x::T) where {T} =
+    !isbitstype(T) && !(x isa _NoStorage) && !_holds_program(T) && _any_own_shared(slots, own, inplace, x)
 @inline _any_own_array(slots, own, inplace, ::Tuple{}) = false
 @inline _any_own_array(slots, own, inplace, x::NamedTuple) = _any_own_array(slots, own, inplace, Tuple(x))
 @inline _any_own_array(slots, own, inplace, x::Tuple) =
@@ -1156,10 +1158,18 @@ function _any_own_array(slots, own, inplace, x::AbstractArray)
 end
 @generated function _is_own_array(slots::S, own::Vector{Any}, inplace::BitVector, x::AbstractArray) where {S<:Tuple}
     foldr((i, rest) -> isbitstype(S.parameters[i].parameters[1]) ? rest :
-              :((inplace[$i] || own[$i] !== nothing) && isassigned(slots[$i]) &&
-                _shares_any(x, _slot_arrays(slots[$i][])) || $rest),
+              :(_holds_own(slots[$i], own[$i], inplace[$i]) && _shares_any(x, _slot_arrays(slots[$i][])) || $rest),
           1:length(S.parameters); init = false)
 end
+@generated function _any_own_shared(slots::S, own::Vector{Any}, inplace::BitVector, x) where {S<:Tuple}
+    foldr((i, rest) -> isbitstype(S.parameters[i].parameters[1]) ? rest :
+              :(_holds_own(slots[$i], own[$i], inplace[$i]) && _any_storage_shared(slots[$i][], x) || $rest),
+          1:length(S.parameters); init = false)
+end
+# Whether a slot has a value that the state made: a buffer, or what `own` keeps. `set!` puts
+# another value there and leaves `own` as it is.
+@inline _holds_own(slot, mark, buffer) =
+    isassigned(slot) && (buffer || mark !== nothing && _is_mark(mark, _own_mark(slot[])))
 @inline _shares_any(x, ::Tuple{}) = false
 @inline _shares_any(x, arrays::Tuple) = _shares_storage(x, first(arrays)) || _shares_any(x, Base.tail(arrays))
 # What `own` keeps of a value that the state made: its arrays, not the numbers beside them,
@@ -1214,6 +1224,11 @@ end
         push!(body.args, quote
             if source_valid[$index]
                 value = $copied
+                _note_own!(own, $index, value)
+                destination[$index][] = value
+            elseif $(!isbitstype(value_type)) && !fill && isassigned(destination[$index])
+                # The recipe fills the array here again, which may be the one that `source` was given.
+                value = _own_slot_value($value_type, destination[$index][])
                 _note_own!(own, $index, value)
                 destination[$index][] = value
             end

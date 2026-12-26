@@ -279,6 +279,95 @@ end
     f = w -> begin w[1] = 2.0; add!(sum(w)); nothing end; v = copy(x); f(v); twice(add!, x[1]); sum(out) + length(out)
 end
 @traceable whole_in_a_broadcast(x) = begin v = copy(x); f = (w, k) -> begin w[k] = 9.0; k end; s = sum(f.(Ref(v), 1:3)); s + v[1] end
+# Julia evaluates operands from left to right, and keywords after the arguments.
+@traceable second_after_store(a) = begin a[1] = 9.0; a[2] end
+@traceable keyword_written!(k; w) = begin w[1] = 9.0; k end
+@traceable keyword_handed_on!(k; w) = keyword_written!(k; w = w)
+@traceable with_keywords(t; a, b) = t + 10a + 100b
+@traceable field_read!(a, s) = begin a[1] = 9.0; s[1][1] end
+@traceable read_and_called(h, v) = v[1] + h(v)
+@traceable called(h, v) = h(v)
+@traceable read_and_called_within(h, v) = v[1] + called(h, v)
+@traceable called_with_a_block!(g, w, c) = begin push!(w, 1.0); g(maximum(c)) end
+@traceable operands_in_containers(x) = begin
+    f = a -> begin a[1] = 9.0; a[2] end; v, w, u, t, z, y = 2 .* x, 2 .* x, 2 .* x, 2 .* x, 2 .* x, 2 .* x
+    r = (; a = v[1], b = f(v)); c = [w[1]; f(w)]; d = [u[1:2]; f(u)]; e = Float64[t[1], f(t)]; p, q = z[1], f(z)
+    r.a + 10c[1] + 100d[1] + 1000e[1] + 1e4 * p + 1e5 * max(y[1], (f(y), 1.0)...)
+end
+@traceable operands_in_nested_calls(x) = begin
+    f = a -> begin a[1] = 9.0; a[2] end; g = a -> begin a[1] = 9.0; (; q = a[2]) end; v, w, u, t, z = 2 .* x, 2 .* x, 2 .* x, 2 .* x, 2 .* x
+    a = v[1] + (x[1] > 0 ? f(v) : 0.0); b = w[1] + (begin s = f(w); s end); c = u[1] + abs(f(u)); d = t[1] + (t |> f); e = z[1] + g(z).q
+    a + 10b + 100c + 1000d + 1e4 * e
+end
+@traceable operands_in_dotted_calls(x) = begin
+    f = a -> begin a[1] = 9.0; a[2] end; v, w, u, t = 2 .* x, 2 .* x, 2 .* x, 2 .* x
+    v[1:2] .+= f(v); w[1:2] .*= f(w); a = sum((u[1:2] .* 2.0 .+ f(u)) .* u[1]); b = sum(max.(t[1], f(t), t))
+    v[1] + 10w[1] + 100a + 1000b
+end
+@traceable indices_of_a_store(x) = begin
+    f = w -> begin w[2] = 9.0; 1 end; g = a -> begin a[1] = 2; 9.0 end; v, w, u, t = 2 .* x, 2 .* x, 2 .* x, 2 .* x
+    v[f(v)] = v[2]; w[f(w)] += w[2]; k = [1, 2]; u[k[1]] += g(k); l = [1, 2]; t[l[1]:2] .= g(l)
+    v[1] + 10w[1] + 100u[1] + 1000u[2] + 1e4 * t[1] + 1e5 * t[2]
+end
+@traceable range_before_the_store(x) = begin v = 4 .* x; f = a -> begin a[1] = 9.0; 3 end; sum(Int(v[1]):f(v)) + v[1] end
+@traceable chain_of_comparisons(x) = begin
+    f = a -> begin a[1] = 9.0; a[2] end; v, w, u = 2 .* x, 2 .* x, 2 .* x
+    a = v[1] < f(v) < 10.0 ? 1.0 : 0.0; b = f(w) < w[1] < 10.0 ? 1.0 : 0.0; c = 5.0 < x[1] < f(u) ? 1.0 : 0.0
+    a + 10b + 100c + u[1]
+end
+@traceable keywords_evaluated(x) = begin
+    f = a -> begin a[1] = 9.0; a[2] end; v, w = 2 .* x, 2 .* x
+    with_keywords(1.0; a = v[1], b = f(v)) + with_keywords(w[1]; a = 0.0, b = f(w))
+end
+@traceable keywords_written(x) = begin
+    v, w, u = 2 .* x, 2 .* x, 2 .* x; b = v; c = w[1:2]
+    keyword_handed_on!(1.0; w = v) + b[1] + 10(keyword_written!(1.0; w) + c[1]) + 100(u[1] + keyword_written!(1.0; w = u))
+end
+# A function that is given another function, which writes.
+@traceable functions_given(x) = begin
+    f = a -> begin a[1] = 9.0; a[2] end; g = (h, w) -> h(w); v, w, u, t = 2 .* x, 2 .* x, 2 .* x, 2 .* x; o = (; f)
+    read_and_called(f, v) + 10read_and_called_within(f, w) + 100(u[1] + g(f, u)) + 1000(t[1] + o.f(t))
+end
+@traceable function_in_a_do_block(x) = begin v = copy(x); called_with_a_block!(v, 2 .* v) do t; 2t; end end
+# A tuple holds the array itself, and so does a vector that `reshape` gives another shape.
+@traceable tuple_beside(x) = begin
+    v, w, u = 2 .* x, copy(x), 2 .* x; f = (a, s) -> begin a[1] = 9.0; s.u[1] end; st = (w, 1.0)
+    field_read!(v, (v, 1.0)) + 10field_read!(w, st) + 100f(u, (; u))
+end
+@traceable shape_beside(x) = begin
+    v, w = copy(x), 2 .* x; f = (a, B) -> begin a[1] = 9.0; B[1, 1] end
+    f(v, reshape(v, 2, 2)) + 10first_written!(w, vec(w))
+end
+@traceable list_under_two_names(x) = begin
+    v = Float64[]; push!(v, x[1]); u = v; f = (a, b) -> begin a[1] = 9.0; b[1] end; g = (a, b) -> begin push!(a, 1.0); length(b) end
+    f(u, v) + 10first_written!(u, v) + 100g(u, v)
+end
+# A condition reads the vector that a branch or the loop makes longer.
+@traceable grown_on_a_condition(x) = begin
+    v, w = copy(x), copy(x)
+    maximum(2 .* v) > 2.5 && push!(v, 1.0); sum(w .* w) > 99 || push!(w, 1.0)
+    while maximum(2 .* v) + length(v) < 9.5; push!(v, 1.0); end
+    if maximum(2 .* w) > 9.5; w[1] = 0.0; elseif sum(2 .* w) > 0; push!(w, 1.0); end
+    length(v) + 10length(w) + sum(v)
+end
+@traceable loops_left(x) = begin
+    v = Float64[]; push!(v, x[1]); push!(v, x[2]); w = copy(x); u = Float64[]; s = 0.0
+    for q in x; q > 1.0 && (w = v; break); end
+    for q in x; q > 1.0 && (u = 2 .* x; continue); push!(u, 3.0); end
+    for q in x; if q < 0.0; break; end; s += q; end
+    for q in x; q < 0.0 && continue; s += q; end
+    maximum(2 .* w) + 10sum(u) + 100s
+end
+# NumPy writes into a third argument of `numpy.maximum`, and into a second one of `numpy.log`.
+@traceable functions_of_several_numbers(x) = begin
+    w, u = copy(x), x .^ 2 .+ 1.0
+    a = sum(max.(x, 1.0, w)) + 10w[1]; b = sum(min.(x, 1.0, 3 .* x, x .+ 0.5)) + min(x[1], x[2], x[3])
+    a + 10b + 100(sum(log.(2.0, u)) + u[1] + log(2.0, x[4]) + log(2, 8.0))
+end
+foreach(on_the_host, (operands_in_containers, operands_in_nested_calls, operands_in_dotted_calls, indices_of_a_store,
+                      range_before_the_store, chain_of_comparisons, keywords_evaluated, keywords_written, functions_given,
+                      function_in_a_do_block, tuple_beside, shape_beside, list_under_two_names, grown_on_a_condition,
+                      loops_left, functions_of_several_numbers))
 foreach(on_the_host, (computed_beside, list_given_twice, list_given_and_read, list_read_by_a_named_function, view_beside, transpose_beside,
                       row_beside, row_pushed_twice, operands_read_before, operands_read_after, length_before_push, new_array_given,
                       buffer_in_a_comprehension, names_in_nested_loops, copied_on_one_path, helpers_new_array_sorted,
@@ -328,6 +417,13 @@ end
 @traceable first_view(B) = view(B, :, 1)
 @traceable first_of_slice(rows) = rows[1:2][1]
 @traceable helpers_view(x) = begin B = ones(2, 2); B .*= x[2]; t = first_view(B); B[1, 1] = 50.0; t[1] + 10B[1, 1] end
+
+# The JAX functions evaluate the operands of a comparison in Julia's order, too.
+@traceable compared_in_order(x) = begin v = 2 .* x; (v[1] < second_after_store(v) < 10.0 ? 1.0 : 0.0) + v[1] end
+@testset "$f in the JAX functions" for f in (compared_in_order, functions_of_several_numbers)
+    k = @eval @kernel $(Symbol(:on_the_device_, f))(s::Float64, x::V) = begin total = s * $f(x) end
+    rk_jax_test_cases([(; name = string(f), kernel = k, args = (2.0, X), have = (:s, :x), data = (), want = :total, grad = false)])
+end
 
 # `rows` holds `r` itself in Julia. The translation holds copies, so a store into one of
 # them would not reach the other names of `r`.
@@ -455,9 +551,13 @@ end
 @traceable row_twice_beside(x) = begin r = copy(x); rows = [r, r]; second_row_read!(rows) end
 @traceable row_filled_twice(x) = begin rows = fill(copy(x), 2); f = w -> begin w[1][1] = 9.0; w[2][1] end; f(rows) end
 @traceable row_captured(x) = begin r = copy(x); rows = [r, 2 .* x]; f = w -> begin w[1][1] = 9.0; r[1] end; f(rows) end
+@traceable list_beside(x) = begin v = 2 .* x; f = (a, s) -> begin a[1] = 9.0; s[1][1] end; f(v, [v, v]) end
+@traceable tuple_written_beside(x) = begin v = 2 .* x; f = (a, s) -> begin s[1][1] = 9.0; a[1] end; f(v, (v, 1.0)) end
+@traceable tuple_written(x) = begin v = 2 .* x; f = s -> begin s[1][1] = 9.0; s[2] end; f((v, 1.0)) + v[1] end
+@traceable grown_in_a_dotted_call(x) = begin v = copy(x); maximum(2 .* v .* length(push!(v, 1.0))) end
 @traceable sorted_in_views(x) = begin v = copy(x); @views sort!(v[2:3]); v[2] end
 @testset "$f is refused" for f in (flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_twice_beside, row_filled_twice, row_captured,
-        sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
+        list_beside, tuple_written_beside, tuple_written, grown_in_a_dotted_call, sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
         row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,
         row_appended, rows_joined, rows_collected, joined_rows_written, record_put,

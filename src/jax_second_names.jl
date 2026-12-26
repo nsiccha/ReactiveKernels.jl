@@ -954,6 +954,7 @@ function _jax_names_statement!(w::_JaxNamesPass, ex, used::Bool)
     nothing
 end
 function _jax_macro_name(ex)
+    isempty(ex.args) && return nothing    # `break`
     name = ex.args[1]
     name isa GlobalRef ? name.name : name
 end
@@ -1907,6 +1908,9 @@ function _jax_names_read!(w::_JaxNamesPass, ex)
     elseif head === :do && Meta.isexpr(ex.args[1], :call)
         call = ex.args[1].args
         _jax_names_call!(w, Expr(:call, call[1], ex.args[2], call[2:end]...), ex)
+    elseif head === :comparison && length(ex.args) > 3
+        # Julia takes `b` first in `a < b < c`.
+        _each(k -> _jax_names_read!(w, ex.args[k]), (3, 1, 5:2:length(ex.args)...))
     else
         _each(a -> _jax_names_read!(w, a), ex.args)
     end
@@ -2142,6 +2146,11 @@ function _jax_names_call!(w, ex, call = ex)
         # Where no two names share an array, it does not matter what the call writes.
         _each(at -> _jax_names_store!(w, a, at; certain = false),
               isempty(w.state.links) && w.reached === nothing ? Any[nothing] : _jax_stored_at(w.returned, f, k, w.memo))
+    end
+    for (k, a) in _jax_given_keywords(arguments)
+        a isa Symbol && a in w.known && _jax_may_write_keyword(f, k, w.memo) || continue
+        push!(w.called, (w.site, a))
+        _jax_names_store!(w, a, nothing; certain = false)
     end
     _each(((a, b),) -> _jax_one_store!(w, a, b), together)
     # `push!(rows, r)` leaves the entries of `rows` as they are, and it holds `r` now.
@@ -2728,6 +2737,33 @@ _jax_calls_given(returned, f) = get!(returned, (f, :calls_given)) do
         _jax_calls_unnamed(body, _jax_source_callee(mod, captures))
     end
 end
+# The positions of the arguments that `f` calls, or gives to a function that calls them.
+function _jax_called_positions(returned, f)
+    _any_of(g -> g === f, _JAX_CALLING_FIRST) && return [1]
+    _jax_has_source(returned, f) || return Int[]
+    haskey(returned, (f, :called)) && return returned[(f, :called)]
+    returned[(f, :called)] = Int[]
+    found = Int[]
+    for (names, body, mod, _, captures) in _jax_recorded_sources(f)
+        callee = _jax_source_callee(mod, captures)
+        append!(found, findall(n -> _jax_calls_name(returned, body, n, callee), names))
+    end
+    returned[(f, :called)] = _unique(found)
+end
+function _jax_calls_name(returned, ex, n, callee)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    if ex.head === :call
+        _jax_path_root(ex.args[1]) === n && return true
+        positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
+        _any_of(a -> a === n, positional) && _any_of(k -> k <= length(positional) && positional[k] === n,
+                                                     _jax_called_positions(returned, callee(ex.args[1]))) && return true
+    end
+    _any_of(a -> _jax_calls_name(returned, a, n, callee), _jax_tuple_items(ex))
+end
+# Functions of Julia that call their first argument, where it is a function.
+const _JAX_CALLING_FIRST = (map, foreach, sum, prod, maximum, minimum, extrema, any, all, count, filter, filter!, mapreduce,
+                            mapfoldl, mapfoldr, reduce, foldl, foldr, findall, findfirst, findlast, findmax, findmin,
+                            argmax, argmin, accumulate, broadcast, ntuple)
 function _jax_calls_unnamed(ex, callee)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return false
     ex.head === :call && !(ex.args[1] isa Symbol && _jax_dotted_operator(ex.args[1])) && callee(ex.args[1]) === nothing && return true

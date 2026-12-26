@@ -44,11 +44,11 @@ are recorded in the git history only.
   was created with. The first `copyto!` into a state now makes arrays of its own, which later
   ones fill, also in tuples and records. Vectors of arrays and other objects are copied anew
   at every call. `copyto!` also gives the right values where a state was given arrays of the
-  destination, `set!(a, x, get!(b, y))`. A value frozen while it is a view, or a part of a
-  vector of arrays, a `Dict` or another container, keeps its numbers, and so does what is
-  computed from it. `freeze!(state, a, value)` can keep `value` itself, so do not write into
-  it afterwards; an array of the state is copied. An object that holds a kernel, such as a
-  model with its data, is shared, as the kernel is.
+  destination, `set!(a, x, get!(b, y))`, also inside an object. A value frozen while it is a
+  view, or a part of a vector of arrays, a `Dict` or another container, keeps its numbers, and
+  so does what is computed from it. `freeze!(state, a, value)` can keep `value` itself, so do
+  not write into it afterwards; an array of the state is copied. An object that holds a
+  kernel, such as a model with its data, is shared, as the kernel is.
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this. In
   `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B` was
   reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
@@ -78,8 +78,15 @@ are recorded in the git history only.
   `f = w -> begin w[1] = 0.0; sum(w) end`. What a call `f(v)` stores into `v`, or appends to
   it, now reaches every name of `v`. After `w = copy(w)` in the function, `f(v)` leaves `v` as
   it was. What a statement reads before the store has the numbers from before it, as in
-  `f(v, 2 .* v)` and `v[1] + f(v)`. A call that gives the function one array twice where NumPy
-  has two, as `f(M, vec(M))` or `f([r, r])`, is a `JAXEmissionError`.
+  `f(v, 2 .* v)`, `v[1] + f(v)`, `(v[1], f(v))`, `v[1:2] .+= f(v)` and `v[1] + g(f, v)`, where
+  `g` calls `f`. The same holds for functions that write into a keyword argument. A call that
+  gives the function one array twice where NumPy has two, as `f(M, vec(M))` or `f([r, r])`, is
+  a `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: `max(a, b, c)`, `min` of three or
+  more values and `log(b, x)`, also with dots. NumPy wrote the result into the third argument,
+  or into `x`. In the JAX functions these calls raised an error.
+- **Fixed, wrong results** of `jax_source`: in `a < f(v) < b`, Julia calls `f` before it reads
+  `a`, and the module read `a` first.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.

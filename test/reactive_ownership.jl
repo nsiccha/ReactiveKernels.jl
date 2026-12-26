@@ -13,6 +13,9 @@ struct ProgramWithData{K}
     program::K
     data::Vector{Float64}
 end
+struct HoldsArray
+    entries::Vector{Float64}
+end
 @kernel doubled_number(q::Float64) = begin twice = 2q end
 function test_reactive_ownership(make)
     head(v) = view(v, 1:2)
@@ -223,6 +226,48 @@ function test_reactive_ownership(make)
         bytes(destination, first_one); bytes(destination, second)
         @test bytes(destination, first_one) == 0 && bytes(destination, second) == 0
         @test get!(destination, s) == two && get!(destination, t) == value(two)
+    end
+    @testset "copyto! from a state that was given an array of the destination" begin
+        g = Graph()
+        h, y = value!(g, :h, Vector{Float64}), value!(g, :y, Vector{Float64})
+        add!(g, h => y, h -> 2 .* h)
+        twice = make(g; have = (h,), want = (y,))
+        for computed in (false, true)
+            source, destination = twice([1.0]), twice([5.0])
+            get!(destination, y)
+            set!(source, h, get!(destination, y))
+            computed && get!(source, y)
+            copyto!(destination, source)
+            @test get!(destination, y) == [20.0] && get!(destination, h) == [10.0]
+            set!(destination, h, [7.0])
+            @test get!(destination, y) == [14.0]
+            @test get!(source, h) == [10.0] && get!(source, y) == [20.0]
+        end
+        # An array that the caller gave to both is not one that the destination made.
+        source, theirs = twice(ones(100)), fill(3.0, 100)
+        destination = copy(source)
+        set!(destination, h, theirs); set!(source, h, theirs)
+        get!(destination, y); get!(source, y)
+        bytes(destination, source) = @allocated copyto!(destination, source)
+        bytes(destination, source); bytes(destination, source)
+        @test bytes(destination, source) == 0
+        @test get!(destination, h) == theirs == fill(3.0, 100) && get!(destination, y) == fill(6.0, 100)
+    end
+    @testset "copyto! from a state whose object holds an array of the destination: $(T)" for (T, wrap, array) in (
+            (HoldsArray, HoldsArray, o -> o.entries), (Base.RefValue{Vector{Float64}}, Ref, o -> o[]),
+            (Dict{Symbol,Vector{Float64}}, v -> Dict(:q => v), o -> o[:q]))
+        g = Graph()
+        o, h, y, z = value!(g, :o, T), value!(g, :h, Vector{Float64}), value!(g, :y, Vector{Float64}), value!(g, :z, Float64)
+        add!(g, h => y, h -> 2 .* h)
+        add!(g, o => z, o -> array(o)[1])
+        program = make(g; have = (o, h), want = (y, z))
+        source, destination = program(wrap([1.0]), [2.0]), program(wrap([3.0]), [4.0])
+        get!(destination, y)
+        set!(source, o, wrap(get!(destination, y)))
+        get!(source, y); get!(source, z)
+        copyto!(destination, source)
+        @test array(get!(source, o)) == [8.0] && get!(source, z) == 8.0
+        @test array(get!(destination, o)) == [8.0] && get!(destination, z) == 8.0 && get!(destination, y) == [4.0]
     end
     @testset "copyto! of a value that is its input's array" begin
         g = Graph()

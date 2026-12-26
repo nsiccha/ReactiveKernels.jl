@@ -3025,14 +3025,18 @@ _jax_expr(ctx::_JaxContext, ::Val{:||}, ex) = _jax_short_circuit(ctx, ex, true)
 # Shared operands in a comparison chain are evaluated once. Later operands
 # belong to the taken continuation, including their checks and accesses.
 function _jax_expr(ctx::_JaxContext, ::Val{:comparison}, ex)
-    function compare(left, i)
-        right = _jax_expr(ctx, ex.args[i + 1])
+    function compare(left, i, right = _jax_expr(ctx, ex.args[i + 1]))
         last = i + 1 == length(ex.args)
         last || (right = _jax_bind!(ctx, :compared, right))
         condition = _jax_call(ctx, _jax_resolve(ctx, ex.args[i]), [left, right])
         last && return condition
         _jax_conditional(ctx, condition, () -> compare(right, i + 2),
                          () -> _jax_literal(false))
+    end
+    # Julia takes `b` first in `a < b < c`.
+    if length(ex.args) > 3 && ex.args[1] isa Expr && ex.args[3] isa Expr
+        second = _jax_bind!(ctx, :compared, _jax_expr(ctx, ex.args[3]))
+        return compare(_jax_expr(ctx, ex.args[1]), 2, second)
     end
     compare(_jax_expr(ctx, ex.args[1]), 2)
 end
@@ -4966,6 +4970,12 @@ function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo)
             end
         end
     end
+    if ex.head === :call
+        for (k, a) in _jax_given_keywords(ex.args[2:end])
+            a isa Symbol && !(a in names) && candidate(a) &&
+                _jax_may_write_keyword(callee(ex.args[1]), k, memo) && push!(names, a)
+        end
+    end
     _each(a -> _jax_argument_writes!(names, a, candidate, callee, memo), ex.args)
     names
 end
@@ -5028,6 +5038,17 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = fa
         formal in _jax_argument_writes!(Set{Symbol}(), body, ==(formal), callee, memo)
     end
     memo[key] = written
+end
+# Whether `f` may write into the array that it is given for the keyword `name`.
+_jax_may_write_keyword(f, name::Symbol, memo) = false
+function _jax_may_write_keyword(f::Function, name::Symbol, memo)
+    key = ((typeof(f), name), 0)
+    haskey(memo, key) && return memo[key]
+    memo[key] = false
+    memo[key] = any(_jax_recorded_sources(f)) do (_, body, mod, _, captures, others)
+        name in others && !isempty(_jax_written_names(body, Set{Symbol}((name,)), _jax_source_callee(mod, captures),
+                                                      memo, Dict{Symbol,Vector{Int}}()))
+    end
 end
 # The arguments decided for the functions this module calls.
 _jax_written_arguments(ctx::_JaxContext) =
@@ -7668,6 +7689,11 @@ end
 # promotes mixed arguments through a tuple, which has no translation).
 const _JAX_BINARY_NAMES = Dict{Any,String}(atan => "jnp.arctan2", hypot => "jnp.hypot")
 
+# How many arguments the translation of `f` takes.
+_jax_elementwise_arguments(f) = !haskey(_JAX_ELEMENTWISE, f) ? typemax(Int) : f === ifelse ? 3 :
+    haskey(_JAX_BINARY_NAMES, f) || f in (min, max, rem, mod, LogExpFunctions.logaddexp, _tie_exact_logaddexp,
+                                          LogExpFunctions.xlogy, LogExpFunctions.xlog1py) ? 2 : 1
+
 # Small helpers the emitted module defines when it uses them: stable forms of
 # LogExpFunctions functions whose `jax.numpy` spelling is not one call.
 const _JAX_PRELUDE = Dict{String,String}(
@@ -8455,8 +8481,15 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         return _jax_result(f, args, _jax_power_code(ctx, args...))
     end
     f in (rem, mod) && length(args) == 2 && _jax_integer_divisor!(ctx, f, args...)
+    # `max(a, b, c)` is `max(max(a, b), c)`, and `log(b, x)` is `log(x) / log(b)`. NumPy
+    # would write into another argument (`numpy.maximum(a, b, out)`).
+    f in (min, max) && length(args) > 2 &&
+        return foldl((a, b) -> _jax_scalar_or_elementwise(ctx, f, _PyVal[a, b]), args)
+    f === log && length(args) == 2 && return _jax_scalar_or_elementwise(ctx, /,
+        _PyVal[_jax_scalar_or_elementwise(ctx, log, _PyVal[a]) for a in reverse(args)])
     v = _jax_elementwise_call(ctx, f, args)
     v === nothing || return v
+    length(args) > _jax_elementwise_arguments(f) && return nothing
     name = _jax_elementwise_name(ctx, f, args)
     name === nothing && return nothing
     _jax_result(f, args, name * "(" * _jax_args(args) * ")")
