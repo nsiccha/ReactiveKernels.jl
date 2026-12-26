@@ -1211,8 +1211,9 @@ function _read_call!(w::_StoreReader, head, arguments)
     operator = head isa Symbol ? String(head) : ""
     length(operator) > 1 && first(operator) == '.' && head !== :(..) && head !== :(...) &&
         return _read_dotted_call!(w, Symbol(chop(operator; head = 1, tail = 0)), arguments)
-    a = _read_arguments!(w, arguments)
+    # In `(a = x; sum)(sort!(a))`, reading the function tells us what `a` names.
     callees, captured = _read_callees!(w, head)
+    a = _read_arguments!(w, arguments)
     value = nothing
     for f in callees
         s = f isa Tuple ? _read_function!(w, f..., a) : _read_known_call!(w, f, a, _symbol_name(head), captured)
@@ -1300,6 +1301,7 @@ end
 
 # `f.(x)`: `f` over the entries, and a new array of the results.
 function _read_dotted_call!(w::_StoreReader, head, arguments)
+    callees, _ = _read_callees!(w, head)
     a = _read_arguments!(w, arguments)
     # A dotted call over numbers and `Ref`s alone gives the result itself.
     # Its keywords are passed as they are.
@@ -1309,7 +1311,7 @@ function _read_dotted_call!(w::_StoreReader, head, arguments)
     entries = _Arguments(_Storage[k <= n ? _entry(p) : p for (k, p) in enumerate(a.values)],
                          a.names, a.splat, a.written_as, a.functions)
     r = _unnamed(Union{})
-    for f in first(_read_callees!(w, head))
+    for f in callees
         s = if f isa Tuple
             _used_anywhere!(w, _read_function!(w, f..., entries))
         else
