@@ -76,8 +76,8 @@ end
 # one stored array spans it; the same array read twice spans it alone too.
 function _cpp_axis_indices(arrays, indices, spans = "")
     function axis(d, i)
-        spanning = unique(a -> a isa _CppValue ? a.code : objectid(a),
-                          filter(a -> _cpp_broadcast_rank(a) >= d, arrays))
+        spanning = _unique!(a -> a isa _CppValue ? a.code : objectid(a),
+                            filter(a -> _cpp_broadcast_rank(a) >= d, arrays))
         _CppAxisIndex(i, length(spanning) == 1 && only(spanning) isa _CppValue, spans)
     end
     Any[axis(d, i) for (d, i) in enumerate(indices)]
@@ -90,11 +90,13 @@ end
 function _cpp_spans_flag!(ctx, spans, arrays, n, cell, value)
     isempty(spans) && return nothing
     any(line -> occursin(spans, line), cell.lines) || occursin(spans, value.code) || return nothing
-    extents = unique("rk_cpp::length($(a.code)) == $n" for a in arrays if _cpp_in_range_vector(a))
+    extents = ("rk_cpp::length($code) == $n" for code in _cpp_span_codes(arrays))
     _cpp_line!(ctx, "const bool $spans = $(join(extents, " && "));")
 end
 _cpp_spans_name!(ctx, arrays, prefix) =
-    length(unique(a.code for a in arrays if _cpp_in_range_vector(a))) > 1 ? _cpp_name!(ctx, Symbol(prefix, :_spans)) : ""
+    length(_cpp_span_codes(arrays)) > 1 ? _cpp_name!(ctx, Symbol(prefix, :_spans)) : ""
+_cpp_span_codes(arrays) =
+    unique!(_push_each!(String[], ((a::_CppValue).code for a in arrays if _cpp_in_range_vector(a))))
 # The entry of the stored array `x` at the given positions.
 function _cpp_broadcast_read(x::_CppValue, positions)
     value = "rk_cpp::at($(x.code), " * join(positions, ", ") * ")"

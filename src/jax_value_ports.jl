@@ -11,9 +11,10 @@ end
 function _jax_port_pack(ctx, v::_PyVal)
     T = _jax_argument_type(v)
     if _jax_is_tuple(T)
-        parts = [_jax_port_pack(ctx, _jax_tuple_element(ctx, v, _jax_literal(k)))
-                 for k in 1:fieldcount(T)]
-        return _jax_tuple_code([_PyVal(first(p), Any) for p in parts]), Tuple(last.(parts))
+        parts = Any[_jax_port_pack(ctx, _jax_tuple_element(ctx, v, _jax_literal(k)))
+                    for k in 1:fieldcount(T)]
+        return _jax_tuple_code(_PyVal[_PyVal(first(p)::String, Any) for p in parts]),
+               _tuple(last(p) for p in parts)
     end
     _jax_row_count(v) in ("", v.extent) || _jax_error("a branch gives a `", v.T, "` whose number of rows depends on ",
                                              "values, which has no JAX translation yet", _jax_where(ctx))
@@ -27,8 +28,8 @@ end
 
 function _jax_port_unpack(ctx, code, T, layout)
     if layout isa Tuple
-        values = [_jax_port_unpack(ctx, _py_atom(code) * "[" * string(k - 1) * "]",
-                                  fieldtype(T, k), layout[k]) for k in eachindex(layout)]
+        values = _vector(k -> _jax_port_unpack(ctx, _py_atom(code) * "[" * string(k - 1) * "]",
+                                               fieldtype(T, k), layout[k]), _PyVal, eachindex(layout))
         value = _jax_call_positional(ctx, tuple, values)
         return !(T <: Tuple) ? _PyVal(value.code, T, value.static, value.extent,
             value.limit, value.padded, value.origin, value.field_extents) : value
@@ -56,9 +57,9 @@ end
 # one. Both return the same pytree; the selected length remains runtime data.
 function _jax_port_pack_as(ctx, v, layout)
     if layout isa Tuple
-        parts = [_jax_port_pack_as(ctx, _jax_tuple_element(ctx, v, _jax_literal(k)), layout[k])
-                 for k in eachindex(layout)]
-        return _jax_tuple_code([_PyVal(p, Any) for p in parts])
+        parts = Any[_jax_port_pack_as(ctx, _jax_tuple_element(ctx, v, _jax_literal(k)), layout[k])
+                    for k in eachindex(layout)]
+        return _jax_tuple_code(_PyVal[_PyVal(p::String, Any) for p in parts])
     end
     layout === nothing && return v.code
     extent = v.extent
@@ -88,7 +89,7 @@ _jax_counts_rows(v::_PyVal) = v.origin isa _JaxRecordLayout &&
 # `v` as it crosses a branch, where the local that holds it keeps the count.
 _jax_without_row_count(v::_PyVal) = !_jax_counts_rows(v) ? v : _jax_with_origin(v,
     _jax_is_array(v.T) ? _JaxRecordLayout(v.origin.fields, "", 0) :
-    _JaxRecordLayout(map(_jax_without_row_count, v.origin.fields), v.origin.axis_extent, v.origin.padded_axes))
+    _JaxRecordLayout(_vector(_jax_without_row_count, _PyVal, v.origin.fields), v.origin.axis_extent, v.origin.padded_axes))
 # Whether `v` is or holds a vector of records that is read by its layout.
 _jax_layout_rows_in(v::_PyVal) = v.origin isa _JaxRecordLayout &&
     (_jax_is_array(v.T) ? !isempty(v.origin.axis_extent) || _jax_nested_records(v.T) :
@@ -100,7 +101,9 @@ _jax_read_by_layout(v::_PyVal) = v.origin === nothing && _jax_nested_records(v.T
 # same lengths: how its rows are stored and how many there are, and nothing of the values.
 function _jax_handed_origin(v::_PyVal)
     _jax_layout_rows_in(v) || return _jax_carried_origin(v)
-    fields = [_PyVal("", f.T, false, "", "", f.padded, _jax_handed_origin(f), f.field_extents) for f in v.origin.fields]
+    fields = _vector(_PyVal, v.origin.fields) do f
+        _PyVal("", f.T, false, "", "", f.padded, _jax_handed_origin(f), f.field_extents)
+    end
     _JaxRecordLayout(fields, v.origin.axis_extent, v.origin.padded_axes)
 end
 
@@ -144,8 +147,7 @@ _jax_common_lengths(ctx, a, b) =
 function _jax_length_port(ctx, v::_PyVal, layout)
     if layout isa Tuple
         t = _jax_bind!(ctx, :carried, v)
-        parts = [_jax_length_port(ctx, _jax_tuple_element(ctx, t, _jax_literal(k)), layout[k])
-                 for k in eachindex(layout)]
+        parts = _vector(k -> _jax_length_port(ctx, _jax_tuple_element(ctx, t, _jax_literal(k)), layout[k]), _PyVal, eachindex(layout))
         return _PyVal(_jax_tuple_code(parts), Tuple{Any[p.T for p in parts]...})
     end
     layout === nothing && return (w = _jax_carry_value(ctx, v); _PyVal(w.code, w.T))
@@ -161,8 +163,8 @@ end
 # A local of type `T` from its port.
 function _jax_length_unport(ctx, code, T, layout)
     if layout isa Tuple
-        fields = [_jax_length_unport(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k), layout[k])
-                  for k in eachindex(layout)]
+        fields = _vector(k -> _jax_length_unport(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k), layout[k]),
+                         _PyVal, eachindex(layout))
         v = _jax_record_value(fields, T)
         return _PyVal(v.code, T, false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
     end
@@ -205,7 +207,7 @@ function _jax_carry_lengths(ctx::_JaxContext, carried, initial)
         _jax_has_lengths(left.T) || continue
         if _jax_moving(v)
             layout = _jax_common_lengths(ctx, v.origin.layout, _jax_length_layout(ctx, n, left))
-            layout == v.origin.layout || (layouts[n] = layout)
+            layout === v.origin.layout || (layouts[n] = layout)
         elseif !_jax_same_lengths(v, left)
             layouts[n] = _jax_common_lengths(ctx, _jax_length_layout(ctx, n, v), _jax_length_layout(ctx, n, left))
         end
@@ -221,7 +223,7 @@ _jax_carried_left(ctx, left::_PyVal, v::_PyVal) =
     _jax_moving(v) ? _PyVal(_jax_length_port(ctx, left, v.origin.layout).code, v.T) : left
 
 function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
-    any(arm -> !isempty(arm.value.extent) || any(!isempty, arm.value.field_extents) ||
+    _any_of(arm -> !isempty(arm.value.extent) || _any_of(!isempty, arm.value.field_extents) ||
                _jax_counts_rows(arm.value), (a, b)) ||
         return nothing
     converted = map((a, b)) do arm
@@ -240,8 +242,8 @@ function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
     # (`_jax_stacked_storage`), as before 0.2.2, unless the other arm keeps
     # its size on the opposite axis, as `zeros(0, n)` does.
     stacked(arm) = _jax_stacked_packed(arm.value)
-    if any(c -> stacked(first(c)), converted) &&
-       !any(c -> _jax_packed_matrix(first(c).value) && !stacked(first(c)), converted) &&
+    if _any_of(c -> stacked(first(c)), converted) &&
+       !_any_of(c -> _jax_packed_matrix(first(c).value) && !stacked(first(c)), converted) &&
        !(Tuple(stacked(arm) ? arm.value.origin.stacked : layout for (arm, layout) in converted) in
          ((1, 2), (2, 1)))
         converted = map(converted) do (arm, layout)
@@ -264,7 +266,7 @@ function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
     # a zero-row matrix.
     mixed = !condition.static && a.value.T === b.value.T && T isa Type &&
             T <: Matrix{<:Number} && (layouts in ((1, 2), (2, 1)) ||
-                                      any(c -> _jax_packed_matrix(first(c).value), converted))
+                                      _any_of(c -> _jax_packed_matrix(first(c).value), converted))
     layout = mixed ? nothing : _jax_common_port_layout(ctx, layouts...)
     mixed || _jax_port_has_layout(layout) || return nothing
     arms = map(converted) do (arm, _)

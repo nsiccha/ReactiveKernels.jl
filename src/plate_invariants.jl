@@ -263,8 +263,8 @@ end
 function _nested_late_invariants(inner::Plan, split::_PlateInvariantSplit;
                                  movable = Returns(true), regions::Bool = false)
     g = inner.graph
-    available = Set(canon_id(g, v.id) for v in Iterators.flatten((split.shared.have, split.outputs)))
-    wanted = Set(canon_id(g, v.id) for v in inner.want)
+    available = Set{ValueId}(canon_id(g, v.id) for v in Iterators.flatten((split.shared.have, split.outputs)))
+    wanted = Set{ValueId}(canon_id(g, v.id) for v in inner.want)
     late = Int[]
     for (i, r) in enumerate(inner.recipes)
         region = regions && _plate_shared_region(r) &&
@@ -310,7 +310,13 @@ function _source_plate_split(p::Plan, shared_types; kwargs...)
         empty!(own)
     end
     g = p.graph
-    ids(values) = Set(canon_id(g, v.id) for v in values if v isa Value)
+    function ids(values)
+        found = Set{ValueId}()
+        for v in values
+            v isa Value && push!(found, canon_id(g, v.id))
+        end
+        found
+    end
     recipes = Recipe[p.recipes[i] for i in sort!([left; own])]
     known = union(ids(p.have), ids(Iterators.flatten(r.outputs for r in recipes)))
     checks = InputCheck[c for c in p.checks if issubset(ids(c.args), known)]

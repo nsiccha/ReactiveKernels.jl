@@ -387,7 +387,7 @@ function _cpp_conditional(ctx, condition, left, right)
     _CppValue(code, left.T, _cpp_common_owned(left.T, (left.owned, right.owned)))
 end
 
-function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
+function _cpp_subcontext(ctx::_CppContext; mod = ctx.source_module, captures = ctx.captures,
                          locals = nothing)
     declarations = locals === nothing ? copy(ctx.declarations) : Dict{Symbol,Any}()
     unbound = locals === nothing ? copy(ctx.unbound) : Dict{Symbol,String}()
@@ -1905,7 +1905,7 @@ function _cpp_branch_close!(ctx, slots, completing)
         T = first(values).T
         if !all(v -> v.T == T, values)
             ctx.unbound[name] = "is assigned different types in the arms of a conditional (" *
-                join(unique(string(v.T) for v in values), ", ") * "); a C++ local keeps one type"
+                join(unique(String[string(v.T) for v in values]), ", ") * "); a C++ local keeps one type"
             continue
         end
         if T === Nothing
@@ -3382,7 +3382,7 @@ function _cpp_call(ctx, f, args)
     # `isequal(x)` is `Base.Fix2(isequal, x)`, as `==(x)` is (`_cpp_one_operand`).
     f === isequal && length(args) == 1 && return _cpp_fixed_second(ctx, isequal, _cpp_value(ctx, only(args)))
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
-        values = _cpp_value.(Ref(ctx), args)
+        values = _push_each!(Any[], (_cpp_value(ctx, a) for a in args))
         length(values) == 1 && f !== (-) && return _cpp_one_operand(ctx, f, only(values))
         _cpp_has_int128(values) && return _cpp_int128_operation(ctx, f, values)
         comparison = _cpp_mixed_comparison(ctx, f, values)
@@ -3874,7 +3874,7 @@ end
 
 # `translate()`, the code of a call of `f` written where it stands, unless the
 # call belongs to a recursion without an end (`_translation_endless`).
-function _cpp_inside_call(translate, ctx, f, argtypes)
+function _cpp_inside_call(translate, ctx::_CppContext, f, argtypes)
     all(T -> T isa Type, argtypes) || return translate()
     signature = Tuple{Core.Typeof(f),argtypes...}
     signatures = get!(() -> Any[], ctx.helpers.cache, :source_calls)::Vector{Any}

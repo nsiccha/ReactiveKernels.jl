@@ -19,8 +19,8 @@ function _jax_chain_entry(ctx, table, index)
     valid = "((" * at * " >= 1) & (" * at * " <= " * _py_atom(table.extent) * "))"
     _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside subject row"))
     rows = ctx.scope.scan_rows
-    if rows !== nothing && rows.direct_bounds !== nothing && table.code in rows.tables &&
-       haskey(rows.sequences, index.code) && (ctx.scope.parent === nothing || ctx.scope.parent.scan_rows !== rows) &&
+    if rows !== nothing && rows.direct_bounds !== nothing && (table.code::String) in rows.tables &&
+       haskey(rows.sequences, index.code::String) && (ctx.scope.parent === nothing || ctx.scope.parent.scan_rows !== rows) &&
        !any(g -> _jax_scope_within(first(g), ctx.scope), _JAX_GUARDS)
         push!(rows.direct_bounds, (last(ctx.scope.lines), table.code, index.code))
     end
@@ -34,15 +34,23 @@ end
 
 # Each returned vector's length comes from prepared row lengths, possibly
 # indexed by a prepared subject selector or combined by broadcasting.
-function _jax_chain_output(ctx, v, cell_scope, params, args, axes, field_lengths, bindings)
+function _jax_chain_output(ctx, v::_PyVal, cell_scope, params, args, axes, field_lengths, bindings)
     T = v.T
     T <: Number && return ("False", _jax_dtype(T), String[])
     if _jax_is_tuple(T)
-        fields = [_jax_chain_output(ctx, _jax_record_field(v, k), cell_scope, params, args, axes,
-                                    field_lengths, bindings) for k in 1:fieldcount(T)]
-        any(isnothing, fields) && return nothing
-        return (_jax_chain_tuple(first.(fields)), _jax_chain_tuple(getindex.(fields, 2)),
-                String[key for f in fields for key in f[3]])
+        # Every field is asked, also after one without a layout: each may
+        # request a prepared bound.
+        fields, complete = Tuple{String,String,Vector{String}}[], true
+        for k in 1:(fieldcount(T)::Int)
+            field = _jax_chain_output(ctx, _jax_record_field(v, k), cell_scope, params, args, axes,
+                                      field_lengths, bindings)
+            field === nothing ? (complete = false) :
+                push!(fields, _field(Tuple{String,String,Vector{String}}, field))
+        end
+        complete || return nothing
+        keys = String[]
+        foreach(f -> append!(keys, f[3]), fields)
+        return (_jax_chain_tuple(String[f[1] for f in fields]), _jax_chain_tuple(String[f[2] for f in fields]), keys)
     end
     T <: AbstractVector{<:Number} && !isempty(v.extent) || return nothing
     outer = _jax_outer_extent(v.extent, params, args, axes; field_lengths)
@@ -122,11 +130,11 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
 end
 
 # Derived packed arrays can get their counts from a prepared map layout.
-_jax_chain_key(ctx, v) = get(ctx.scope.prepared_keys, v.extent, nothing)
+_jax_chain_key(ctx, v) = get(ctx.scope.prepared_keys, v.extent::String, nothing)
 function _jax_chain_schedule(ctx, columns; kind = :scan_rows)
     keys = [_jax_chain_key(ctx, x) for x in columns]
     tags = _jax_prepared_bound!(ctx, kind, keys...)
-    if !all(==(first(keys)), keys)
+    if !_all_of(==(first(keys)), keys)
         msg = kind === :scan_rows ? "iterated inputs must share axes in each row" : "incompatible row axes"
         _jax_call(ctx, _runtime_check, [_PyVal(tags * " is not None", Bool, true),
             _PyVal(repr("DimensionMismatch: " * msg), DimensionMismatch)])
@@ -139,7 +147,7 @@ end
 _jax_chain_algebra(x) = x isa Union{Number,Symbol} || x isa Expr &&
     (x.head in (:vect, :tuple, :parameters) && all(_jax_chain_algebra, x.args) ||
      x.head in (:(=), :kw) && length(x.args) == 2 && x.args[1] isa Symbol && _jax_chain_algebra(x.args[2]) ||
-     x.head === :call && first(x.args) in (:+, :-, :*) && all(_jax_chain_algebra, x.args[2:end]))
+     x.head === :call && _symbol_in(first(x.args), (:+, :-, :*)) && all(_jax_chain_algebra, x.args[2:end]))
 
 # A lookup cell can batch its existing scalar code when every arm selects a
 # field of the same indexed record. Both its subject boundary and its chosen
@@ -327,29 +335,30 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     each = [i for i in eachindex(args)
             if !(i in atomic) && !(padded && args[i].T <: Number) && !row_scalar(i)]
     isempty(each) && return nothing
-    all(i -> mapped[i] && args[i].T <: AbstractVector{<:AbstractVector{<:Number}}, each) || return nothing
+    _all_of(i -> mapped[i] && args[i].T <: AbstractVector{<:AbstractVector{<:Number}}, each) || return nothing
     if padded
         sum_rows && isempty(domains) &&
-            all(i -> i in each || row_scalar(i) || (!mapped[i] && args[i].T <: Number),
+            _all_of(i -> i in each || row_scalar(i) || (!mapped[i] && args[i].T <: Number),
                 eachindex(args)) || return nothing
     end
-    keys = [padded ? _jax_padded_row_key(ctx, args[i]) : _jax_chain_key(ctx, args[i]) for i in each]
-    any(isnothing, keys) && return nothing
+    keys = _vector(i -> padded ? _jax_padded_row_key(ctx, args[i]) : _jax_chain_key(ctx, args[i]),
+                   Union{Nothing,String}, each)
+    _any_of(isnothing, keys) && return nothing
     isempty(recipe.op.axis_checks) || return nothing
     types = Any[i in each ? eltype(eltype(x.T)) : mapped[i] ? eltype(x.T) : _jax_unref(x.T)
                 for (i, x) in enumerate(args)]
     extents = Bool[!(i in each) && !isempty(x.extent) for (i, x) in enumerate(args)]
     # Selecting a subject from nested rows leaves both its row count and the
     # vector of row lengths. The table cell indexes the latter to read a row.
-    group_rows = [extents[i] && (mapped[i] ? _jax_nested_rows(x.T) : _jax_group_rows(x))
-                  for (i, x) in enumerate(args)]
+    group_rows = Bool[extents[i] && (mapped[i] ? _jax_nested_rows(x.T) : _jax_group_rows(x))
+                      for (i, x) in enumerate(args)]
     cell, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, recipe, :cell),
                                                recipe.op.kernel.plan, types; extents, group_rows)
     # One vmap can reorder authored effects from different rows. A runtime
     # check keeps the compact form: a padded plate's ordinary traversal is a
     # `jax.vmap` too, where `_rk_check` tests every cell at once, so both
     # forms run the cell's checks in program order, each over all entries.
-    padded && (recipe.effectful || any(r -> r.effectful, recipe.op.kernel.plan.recipes)) &&
+    padded && (recipe.effectful || _any_of(r -> r.effectful, recipe.op.kernel.plan.recipes)) &&
         return nothing
     E = _jax_typeof(only(wants))
     E <: Number || _jax_number_fields(E) || return nothing
@@ -388,7 +397,7 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     end
     dtypes = _jax_chain_dtypes(E)
     vector_read = _jax_requested_layout() === :rounds && !recipe.effectful &&
-                  !any(r -> r.effectful, recipe.op.kernel.plan.recipes) &&
+                  !_any_of(r -> r.effectful, recipe.op.kernel.plan.recipes) &&
                   _jax_chain_lookup_cell(recipe.op.kernel.plan, types, each)
     options = vector_read ? ", vector_read=True" : ""
     call = "_rk_map_rows(" * join((cell, _jax_chain_tuple(columns), _jax_chain_tuple(axes), layout, dtypes,
@@ -404,12 +413,12 @@ end
 
 # Evaluate the rest of a subject cell with the already computed columns as
 # additional arguments. Keep the original mapped domains for broadcast checks.
-function _jax_chain_epilogue(ctx, p, recipe, body, tail, ports, inputs, mapped)
+function _jax_chain_epilogue(ctx, p, recipe, body, tail, ports::Vector{Value}, inputs, mapped)
     rest = _partial_subplan(body, ports, body.want, tail)
     kernel = (; plan = rest)
     shared = Tuple(findall(!, mapped))
     plate = _authored_plate_op(kernel, shared, ())
-    additional = [Value(port.name, Any) for port in ports[length(body.have)+1:end]]
+    additional = Value[Value(port.name, Any) for port in ports[length(body.have)+1:end]]
     residual = Recipe(recipe.id, (recipe.inputs..., additional...), recipe.outputs, plate,
                       recipe.cost, recipe.cse_key, recipe.effectful, recipe.source)
     ctx.recipe = residual
@@ -423,7 +432,7 @@ function _jax_chain_map_plate(ctx, p, recipe, body, inputs, mapped)
     r.op isa _AuthoredPlateOp || return nothing
     id(v) = canon_id(body.graph, v.id)
     ports = Dict(id(v) => i for (i,v) in enumerate(body.have))
-    all(v -> haskey(ports, id(v)), r.inputs) || return nothing
+    _all_of(v -> haskey(ports, id(v)), r.inputs) || return nothing
     ix = [ports[id(v)] for v in r.inputs]
     tail = body.recipes[2:end]
     readout = only(r.outputs)
@@ -432,8 +441,8 @@ function _jax_chain_map_plate(ctx, p, recipe, body, inputs, mapped)
     # A sampler can expose a sum through several entries of a returned record.
     # Fuse the sum if its full input is dead after that point.
     reduced = reduce_first && (length(tail) == 1 ||
-        (_jax_requested_layout() === :rounds && !any(v -> id(v) == id(readout), body.want) &&
-         all(next -> all(v -> id(v) != id(readout), next.inputs), tail[2:end])))
+        (_jax_requested_layout() === :rounds && !_any_of(v -> id(v) == id(readout), body.want) &&
+         _all_of(next -> _all_of(v -> id(v) != id(readout), next.inputs), tail[2:end])))
     remaining = reduced ? tail[2:end] : tail
     output = reduced ? only(first(tail).outputs) : readout
     before = _JAX_EFFECTS[]
@@ -446,13 +455,13 @@ function _jax_chain_map_plate(ctx, p, recipe, body, inputs, mapped)
     end
     r.effectful && return nothing
     checked = _JAX_EFFECTS[] != before
-    if checked && (_jax_requested_layout() !== :rounds || any(next -> next.effectful, remaining))
+    if checked && (_jax_requested_layout() !== :rounds || _any_of(next -> next.effectful, remaining))
         return nothing
     end
     column = _jax_bind!(ctx, output.name, values)
     suffix_start = _JAX_EFFECTS[]
-    result = _jax_chain_epilogue(ctx, p, recipe, body, remaining, [body.have; output],
-                                 [inputs; column], [mapped; true])
+    result = _jax_chain_epilogue(ctx, p, recipe, body, remaining, push!(Value[v for v in body.have], output),
+                                 push!(copy(inputs), column), push!(_vector(Bool, mapped), true))
     # A checked lookup may move past cells of another subject only when the
     # suffix cannot raise a competing error. The speculative scope is discarded
     # by the caller when this check fails.
@@ -476,8 +485,8 @@ end
 function _jax_prefix_index_guard!(ctx, table, indices)
     checks = ctx.scope.prefix_checks
     checks === nothing && return false
-    table_port = get(checks.ports, table.code, nothing)
-    index_port = get(checks.ports, indices.code, nothing)
+    table_port = get(checks.ports, table.code::String, nothing)
+    index_port = get(checks.ports, indices.code::String, nothing)
     table_port !== nothing && !last(table_port) && isempty(table.extent) || return false
     index_port !== nothing && last(index_port) || return false
     origin = first(index_port).origin
@@ -492,7 +501,7 @@ end
 function _jax_prefix_axes_guard!(ctx, extent)
     checks = ctx.scope.prefix_checks
     checks === nothing && return false
-    counts = ctx.mod.helper_names[(:broadcast_length, extent)]
+    counts = ctx.mod.helper_names[(:broadcast_length, extent)]::Vector{String}
     all(n -> haskey(checks.lengths, n), counts) || return false
     keys = String[]
     for n in counts
@@ -580,7 +589,7 @@ end
 # a packed layout a subject scan can also visit their concatenation, keeping
 # the authored step and its lazy branches.
 function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
-    any(_jax_translation_only, inputs) && return nothing
+    _any_of(_jax_translation_only, inputs) && return nothing
     if ctx.mod.layout !== :chains
         ctx.mod.layout === :padded || return nothing
         _jax_is_nested_sum(body) || return _jax_row_statements(ctx, p, recipe, body, inputs, mapped)
@@ -733,11 +742,11 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     shapes = [_py_atom(_jax_mapped_array(x)) * ".shape[:1]" for (x,m) in _zip(inputs,mapped) if m]
     domain = _PyVal("jnp.arange(np.broadcast_shapes(" * join(shapes, ", ") * ")[0])", Vector{Int})
     for r in body.recipes[1:pos-1]
-        length(r.outputs) == 1 && all(v -> haskey(ports, id(v)), r.inputs) || return nothing
+        length(r.outputs) == 1 && _all_of(v -> haskey(ports, id(v)), r.inputs) || return nothing
         ix = [ports[id(v)] for v in r.inputs]
         table = r.op isa _AuthoredPlateOp
-        invariant = !any(mapped[ix]) && r.op isa _KernelSourceOp && _jax_chain_algebra(r.source) &&
-                    all(i -> inputs[i].T <: Number, ix)
+        invariant = !_any_of(identity, mapped[ix]) && r.op isa _KernelSourceOp && _jax_chain_algebra(r.source) &&
+                    _all_of(i -> inputs[i].T <: Number, ix)
         args = _PyVal[inputs[i] for i in ix]
         value = if table
             _jax_chain_table(ctx, r, args, mapped[ix])
@@ -756,17 +765,17 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     atomic = typeof(op).parameters[2]
     seq = [i for i in 2:length(indices) if !(i in atomic)]
     shared = [i for i in 2:length(indices) if i in atomic]
-    all(!iszero, indices) || return nothing
+    _all_of(!iszero, indices) || return nothing
     # Every original mapped operand must still have its axis checked.
     used = Set(indices)
     for r in body.recipes[1:pos-1], v in r.inputs
         push!(used, ports[id(v)])
     end
-    epilogue || all(i -> !mapped[i] || i in used, eachindex(body.have)) || return nothing
+    epilogue || _all_of(i -> !mapped[i] || i in used, eachindex(body.have)) || return nothing
     columns = inputs[indices[seq]]
-    all(i -> mapped[i], indices[seq]) || return nothing
-    all(x -> x.T <: AbstractVector{<:AbstractVector{<:Number}} &&
-             haskey(ctx.scope.prepared_keys, x.extent), columns) || return nothing
+    _all_of(i -> mapped[i], indices[seq]) || return nothing
+    _all_of(x -> x.T <: AbstractVector{<:AbstractVector{<:Number}} &&
+             haskey(ctx.scope.prepared_keys, x.extent::String), columns) || return nothing
     seed_port = first(indices)
     seed = inputs[seed_port]
     isempty(seed.extent) || return nothing
@@ -786,7 +795,7 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     event_inputs = (; columns = [_PyVal("_rk_flat_values(" * normalized * "[" * string(i - 1) * "])",
                                         eltype(v.T)) for (i, v) in enumerate(columns)],
                     tables = [(inputs[i], mapped[i]) for i in shared_ports], tags = tags_out,
-                    pure = !scan.effectful && !any(r -> r.effectful, op.kernel.plan.recipes),
+                    pure = !scan.effectful && !_any_of(r -> r.effectful, op.kernel.plan.recipes),
                     checked = Ref(false), values = String[])
     step, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, scan, :step), op.kernel.plan,
                                                types; extents, event_inputs)
@@ -798,10 +807,12 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     # consumes the history in later recipes.
     checked = event_inputs.checked[]
     epilogue && checked && return nothing
-    decorate = !checked && any(i -> _jax_columns(celltype(i)), shared_ports) ?
+    decorate = !checked && _any_of(i -> _jax_columns(celltype(i)), shared_ports) ?
         _jax_helper!(ctx, "_rk_table_scan_step", _JAX_TABLE_SCAN_STEP) : "None"
-    extras = [(part, _jax_chain_bool(mapped[i])) for i in shared_ports
-              for part in (inputs[i].code, inputs[i].extent) if !isempty(part)]
+    extras = Tuple{String,String}[]
+    for i in shared_ports, part in (inputs[i].code, inputs[i].extent)
+        isempty(part) || push!(extras, (part, _jax_chain_bool(mapped[i])))
+    end
     args = (step, seed_mapped ? seed.code : _jax_scan_init(ctx, seed).code,
             normalized, tags_out, _jax_chain_tuple(first.(extras)),
             _jax_chain_tuple(last.(extras)), _jax_chain_bool(seed_mapped), dtypes,

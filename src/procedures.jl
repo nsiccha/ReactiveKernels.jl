@@ -11,7 +11,8 @@ directly, with no Julia text in between, and its meaning is by value.
 A transform takes a procedure and returns a procedure. A printer takes a
 procedure and returns code for one target, and reads only what this module
 exports. The targets that run one statement after another share one walk
-([`StatementTarget`](@ref)) and add their syntax. This file needs only `Base`.
+([`StatementTarget`](@ref)) and add their syntax. This file needs only
+`Base` and one helper of the package.
 """
 module Procedures
 
@@ -30,6 +31,7 @@ export Procedure, Variable, ProcedureError, ErrorSite,
 # Lists state their element type and names are looked up as Symbols, for the
 # reasons in `construction_iteration.jl`: otherwise a package that loads later
 # drops this module's code from the image (`test/test_image_invalidation.jl`).
+using ..ReactiveKernels: _field, _symbol_in
 include("procedure_form.jl")
 include("procedure_show.jl")
 include("procedure_liveness.jl")

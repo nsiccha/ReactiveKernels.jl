@@ -22,7 +22,7 @@ end
 
 # The generator's tests. Names as arguments run those files only:
 # `Pkg.test("ReactiveKernelsWGSL"; test_args = ["test_wgsl_pairs"])`.
-const FILES = ("test_wgsl.jl", "test_wgsl_precision.jl", "test_wgsl_pairs.jl")
+const FILES = ("test_wgsl.jl", "test_wgsl_precision.jl", "test_wgsl_pairs.jl", "test_wgsl_specialfunctions.jl")
 const SELECTED = isempty(ARGS) ? collect(FILES) : [endswith(name, ".jl") ? name : name * ".jl" for name in ARGS]
 let unknown = setdiff(SELECTED, FILES)
     isempty(unknown) || error("unknown test files: $(join(unknown, ", ")). Known: $(join(FILES, ", "))")

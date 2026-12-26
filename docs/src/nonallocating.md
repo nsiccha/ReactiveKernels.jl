@@ -87,33 +87,34 @@ result directly. Equal-sized rows keep separate buffers.
 
 ## Caller-owned outputs
 
-Use [`prepare_into`](@ref) when the caller already owns the output storage.
-Pass the destination first on every call. One writer can advance two
-alternating arrays while the caller controls when each is overwritten.
-For a native position reader, the destination can be a tree of arrays.
-See [Writing into a result matrix](position-batching.md#Writing-into-a-result-matrix).
+Pass the destination first on each call to a [`prepare_into`](@ref) writer.
+Here MutatingFunctions joins two broadcasts into one loop. We can check
+that before running the kernel, even with uninitialized examples.
 
 ```@example buffers
-@kernel center_vector(x) = begin
-    y = x .- sum(x)
+@kernel weighted_shift(x, weights) = begin
+    weighted = x .* weights
+    y = weighted .+ x
 end
-
-write_center! = prepare_into(center_vector)
-a = [1.0, 2.0, 4.0]
-b = similar(a)
-@assert write_center!(b, a) === b
-@assert b == [-6.0, -5.0, -3.0]
-write_center!(a, b)
+v = Vector{Float64}(undef, 2)
+shift! = prepare_into(weighted_shift, v, v; want = :y)
+@assert writes_directly(shift!)
+a, b = [1., 2.], similar(v)
+@assert shift!(b, a, [3., 4.]) === b
+@assert b == [4., 10.]
+shift!(a, b, [1., 2.])
 (; a, b)
 ```
 
-The writer evaluates `sum(x)` once on the whole vector. A final numeric
-broadcast such as `x .+ (h / 2) .* g` on dense vectors can fill the destination
-directly. With MutatingFunctions, pass representative inputs to reuse
-private scratch for straight-line dense numerical computations such as matrix
-products and nested arithmetic broadcasts. Concrete declared input types also
-supply this information. The writer copies the result into the destination
-before releasing its scratch. An overlapping call uses independent storage.
+A `true` answer from [`writes_directly`](@ref) guarantees one pass into a
+disjoint dense `Array` with the result's axes and element type. Supply all
+inputs explicitly at their prepared types, outside automatic differentiation.
+A single broadcast can qualify too. In `x .- sum(x)`, the sum already
+requires a pass over the input.
+
+With `false`, a writer can still reuse private buffers and copy the result,
+allocating zero bytes. MutatingFunctions uses exemplars or concrete input
+declarations for this. Overlapping calls use independent storage.
 
 ```@example buffers
 @kernel matrix_update(A, x, c) = begin
@@ -123,6 +124,7 @@ end
 A = [1.0 2.0; 3.0 4.0]
 x, c = [2.0, 1.0], [0.5, 2.0]
 update! = prepare_into(matrix_update, A, x, c)
+@assert !writes_directly(update!)
 dst = similar(x)
 @assert update!(dst, A, x, c) === dst
 @assert dst == A * x .- c
@@ -132,7 +134,8 @@ dst
 Opaque calls, lazy branches and other unsupported programs use the ordinary
 prepared computation. Supply the result's axes and keep the destination
 disjoint from runtime and bound inputs. Array element conversions follow
-Julia's assignment rules.
+Julia's assignment rules. Position readers also accept
+[trees of destinations](position-batching.md#Writing-into-a-result-matrix).
 
 ForwardDiff can differentiate the pointwise writer. On Julia 1.10.12,
 Enzyme 0.13.221 raises `EnzymeNoDerivativeError` in the storage-overlap

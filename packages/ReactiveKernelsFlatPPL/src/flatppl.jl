@@ -643,6 +643,10 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         !broadcast && f in (getindex, RK._readonly_gather) && length(args) == 3 || throw(NeedsWholeCell())
         return matrix_index(args...)
     end
+    if ctx.columns && ctx.row_scans && !broadcast && f === reshape &&
+       length(args) == 3 && is_real_cell_vector(first(args))
+        return reshape_rows!(ctx, args...)
+    end
     if ctx.columns && ctx.row_scans && (any(x -> x isa CellRows, args) ||
        any(is_real_cell_vector, args) && (broadcast ? any(x -> x isa MatrixTerm, args) :
                                         f === hcat || f === RK._native_hcat))
@@ -1589,6 +1593,10 @@ function expr!(ctx, ex, env, mod, captures)
         singleton = singleton_call(ex, env, mod, captures)
         singleton === nothing || return singleton
         f = lower(first(ex.args))
+        if ctx.columns && f === collect && length(ex.args) == 2
+            result = collect_entries!(ctx, ex.args[2], lower)
+            result === nothing || return result
+        end
         if f === stack && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
             Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && (kw.args[2] === 1 || kw.args[2] === 2) ||

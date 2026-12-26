@@ -11,6 +11,7 @@ point before one step, with the same for the steps of its nested blocks.
 struct Known
     before::Set{Symbol}
     inner::Vector{Vector{Known}}
+    Known(before, inner) = new(_field(Set{Symbol}, before), _field(Vector{Vector{Known}}, inner))
 end
 
 """
@@ -78,7 +79,7 @@ function unknown_sizes(p::Procedure, static)
     walk(block, known) = for (s, k) in zip(block, known)
         needed = s isa Reserve && s.size !== nothing ? Symbol[e for e in s.size if e isa Symbol] :
             s isa Call ? size_arguments(s.callee, s.inputs) : Symbol[]
-        append!(found, (_step_label(s) => n for n in needed if !(n in k.before)))
+        append!(found, (_step_label(s) => n for n in needed if !_symbol_in(n, k.before)))
         foreach(walk, blocks(s), k.inner)
     end
     walk(p.body, static_names(p, static))

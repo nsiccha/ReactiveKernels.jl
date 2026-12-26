@@ -2131,7 +2131,7 @@ end
 # meaning `trajectory_length`; `nothing` for a bound outside the source grammar
 # (`_lane_source_node`).
 function _scan_slice_bound_exprs(demand, reader_args, trajectory_length)
-    ctx = _LaneSourceContext(demand.mod, Dict{Symbol,Any}(zip(demand.params, reader_args)))
+    ctx = _LaneSourceContext(demand.mod, _named_values(demand.params, reader_args))
     ends = (trajectory_length, 1)
     (_lane_source_node(ctx, demand.lo, ends), _lane_source_node(ctx, demand.hi, ends))
 end
@@ -2543,9 +2543,15 @@ function _clone_selected_checks!(graph::Graph, source::Plan, mapped, have)
             _plate_check_signature(check.f) == (declaration.type,)
         check.f isa _AuthoredCallCheck || declared_check ||
             canon_id(graph, input.id) in have_ids || return false
-        f = check.f isa _AuthoredCallCheck ? typeof(check.f)(Tuple(
-            mapped[cid(v)] for v in check.f.body
-            if cid(v) in computed && haskey(mapped, cid(v)))) : check.f
+        f = check.f
+        if f isa _AuthoredCallCheck
+            body = Value[]
+            for v in _items(f.body)
+                id = cid(v::Value)
+                id in computed && haskey(mapped, id) && push!(body, mapped[id]::Value)
+            end
+            f = typeof(f)(Tuple(body))
+        end
         args = map(a -> a isa Value ? mapped[cid(a)] : a, check.args)
         push!(copied, InputCheck(input.id, f, args))
     end
@@ -3206,13 +3212,14 @@ Base.@nospecializeinfer function _nested_contract_types(@nospecialize(atomic), @
     Tuple(types)
 end
 
-function _nested_plate_invariants(inner::Plan, atomic, callvalues;
-                                  proven = nothing, arguments = nothing)
+Base.@nospecializeinfer function _nested_plate_invariants(
+        inner::Plan, @nospecialize(atomic), @nospecialize(callvalues);
+        @nospecialize(proven = nothing), @nospecialize(arguments = nothing))
     ig = inner.graph
     # The cells `_lower_authored_plate_loop_native!` lowers whole (`nested`);
     # every other cell keeps its codegen-time invariant grouping.
     any(q -> q.op isa _AuthoredPlateOp, inner.recipes) || return nothing
-    all_types = arguments !== nothing && length(arguments) == length(inner.have) ?
+    all_types = arguments !== nothing && length(arguments)::Int == length(inner.have) ?
         _tuple(arguments) :
         _nested_contract_types(atomic, callvalues)
     shared = Any[]
@@ -3238,7 +3245,10 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
     end
     checks = InputCheck[]
     if !isempty(late) && proven !== nothing
-        accepted = Dict(canon_id(ig, v.id) => ok for (v, ok) in zip(inner.have, proven))
+        accepted, oks = Dict{ValueId,Bool}(), _items(proven)
+        for k in 1:min(length(inner.have), length(oks))
+            accepted[canon_id(ig, inner.have[k].id)] = oks[k]::Bool
+        end
         for check in inner.checks
             read = ValueId[canon_id(ig, a.id) for a in check.args if a isa Value]
             all(in(keys(accepted)), read) && !all(cid -> accepted[cid], read) &&
@@ -4006,7 +4016,7 @@ function _plate_scan_offsets!(runtime_ops, runtime_recipes, inner)
         step = recipe.op.kernel
         offset = length(runtime_ops)
         append!(runtime_ops, _kernel_ops(step))
-        append!(runtime_recipes, step.lowered_recipes)
+        _append_items!(runtime_recipes, step.lowered_recipes)
         offsets[index] = (; offset,
             type_offset = _scan_type_slots!(runtime_ops, runtime_recipes, recipe.op))
     end
@@ -4725,7 +4735,7 @@ function _plate_lane_branch_slots!(runtime_ops, runtime_recipes, forms)
             ast, _, _, recipes = _lower_with_ops(armplan; inline_embedded = false,
                                                 declare = true)
             append!(runtime_ops, Any[q.op for q in recipes])
-            append!(runtime_recipes, recipes)
+            _append_items!(runtime_recipes, recipes)
             return (; offset, plan = armplan, ast)
         end
         for q in armplan.recipes
@@ -5117,7 +5127,8 @@ const _PLATE_MOVABLE_COMBINATIONS = 16
 function _plate_movable_call_types(@nospecialize(f), operands::Vector{Vector{DataType}})
     _combinations_within(operands, _PLATE_MOVABLE_COMBINATIONS) || return nothing
     found = DataType[]
-    for Ts in Iterators.product(operands...)
+    for types in _combinations(operands)
+        Ts = Tuple(types)
         _plate_nothrow(f, Ts) || return nothing
         T = _plate_movable_return_type(f, Ts)
         T isa DataType && isconcretetype(T) || return nothing
@@ -5855,7 +5866,7 @@ Base.@nospecializeinfer function _body_types!(runtime_ops, runtime_recipes, p::P
                                               @nospecialize(input_types), base; declared = false)
     offset = base + length(runtime_ops)
     append!(runtime_ops, ops)
-    append!(runtime_recipes, recipes)
+    _append_items!(runtime_recipes, recipes)
     types = _have_types(p, input_types)
     for (i, recipe) in enumerate(p.recipes)
         args = Any[types[canon_id(p.graph, v.id)] for v in recipe.inputs]
@@ -6145,7 +6156,7 @@ Base.@nospecializeinfer function _plate_nested_native!(
     end
     offset = length(runtime_ops)
     append!(runtime_ops, _table_ops(constants, callables, recipes))
-    append!(runtime_recipes, recipes)
+    _append_items!(runtime_recipes, recipes)
     # The cell's shared plates and scans, each run of them one program above the
     # cells. Its values keep slots as the cell's do, the results included: they
     # leave the program, not the plate, and a cell's result that holds one
@@ -6188,7 +6199,7 @@ Base.@nospecializeinfer function _plate_nested_native!(
                         inputs = q.have, outputs = q.want, slot_arguments = arguments,
                         slots = Symbol[slot for slot in arguments if slot isa Symbol]))
         append!(runtime_ops, _table_ops(region_constants, region_callables, region_recipes))
-        append!(runtime_recipes, region_recipes)
+        _append_items!(runtime_recipes, region_recipes)
     end
     T = types[canon_id(inner.graph, only(inner.want).id)]
     (; ast, offset, type = T, inputs = scalar.have, slots, slot_arguments, regions,
@@ -6611,7 +6622,7 @@ Base.@nospecializeinfer function _plate_cell_types!(
     inner = getfield(inner_kernel, :plan)::Plan
     op_offset = length(runtime_ops)
     append!(runtime_ops, _kernel_ops(inner_kernel))
-    append!(runtime_recipes, getfield(inner_kernel, :lowered_recipes))
+    _append_items!(runtime_recipes, getfield(inner_kernel, :lowered_recipes))
     scan_offsets = _plate_scan_offsets!(runtime_ops, runtime_recipes, inner)
     lane_arms = _plate_lane_arm_slots!(runtime_ops, runtime_recipes, inner,
                                        atomic, callvalues; contract_types)
@@ -6862,7 +6873,10 @@ Base.@nospecializeinfer function _plate_late_split(
     end
     # One split per combination: two types for each of up to four arguments.
     _combinations_within(choices, 16) || return split(all_types)
-    splits = [split(Tuple(types)) for types in Iterators.product(choices...)]
+    splits = Any[]
+    for types in _combinations(choices)
+        push!(splits, split(Tuple(types)))
+    end
     answer(s) = s === nothing ? nothing : (s.late_shared, s.late_prologue)
     allequal(Iterators.map(answer, splits)) ? first(splits) : split(all_types)
 end
@@ -9662,7 +9676,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                     v -> canon_id(g, v.id) == output_id, r.inputs)
                 cell_offset = length(runtime_ops)
                 append!(runtime_ops, _kernel_ops(r.op.kernel))
-                append!(runtime_recipes, r.op.kernel.lowered_recipes)
+                _append_items!(runtime_recipes, r.op.kernel.lowered_recipes)
                 consumer = (r.op.kernel, callargs, positions, cell_offset,
                             pointwise_lhs, total_lhs, pointwise_type)
                 _lower_authored_scan_native!(
@@ -9815,7 +9829,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             push!(runtime_recipes, r)
             scan_index = length(runtime_ops)
             append!(runtime_ops, _kernel_ops(r.op.kernel))
-            append!(runtime_recipes, r.op.kernel.lowered_recipes)
+            _append_items!(runtime_recipes, r.op.kernel.lowered_recipes)
             type_offset = _scan_type_slots!(runtime_ops, runtime_recipes, r.op)
             terminal = _authored_scan_terminal_minima(p, r)
             terminal_records = Any[]
@@ -9948,7 +9962,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 inline_sources, plate_programs, value_ids = region_ids)
             offset = length(runtime_ops)
             append!(runtime_ops, _table_ops(constants, callables, recipes))
-            append!(runtime_recipes, recipes)
+            _append_items!(runtime_recipes, recipes)
             append!(body.args, _embedded_statements(ast,
                 Any[callargs; last.(recycle)], lhs, offset;
                 source_ids = region_ids, value_ids))
@@ -9972,7 +9986,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 inline_sources, plate_programs, value_ids = region_ids)
             offset = length(runtime_ops)
             append!(runtime_ops, _table_ops(constants, callables, recipes))
-            append!(runtime_recipes, recipes)
+            _append_items!(runtime_recipes, recipes)
             append!(body.args, _embedded_statements(ast,
                 Any[callargs; last.(recycle)], lhs, offset;
                 source_ids = region_ids, value_ids))
@@ -10052,13 +10066,13 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 inner_ast = embedded.ast
                 op_offset = length(runtime_ops)
                 append!(runtime_ops, _kernel_ops(embedded))
-                append!(runtime_recipes, embedded.lowered_recipes)
+                _append_items!(runtime_recipes, embedded.lowered_recipes)
                 append!(body.args,
                         _embedded_statements(inner_ast, callargs, lhs, op_offset))
             else
                 statements, ops, recipes = laned
                 append!(runtime_ops, ops)
-                append!(runtime_recipes, recipes)
+                _append_items!(runtime_recipes, recipes)
                 append!(body.args, statements)
             end
         end
@@ -14157,7 +14171,8 @@ function _prepare_selected_nonallocating(selection::_NonallocatingSelection, pla
 end
 
 # The MutatingFunctions extension supplies the method.
-_bound_prepare_nonallocating(args...; kwargs...) = prepare_nonallocating(args...; kwargs...)
+_bound_prepare_nonallocating(args...; kwargs...) =
+    Base.inferencebarrier(prepare_nonallocating)(args...; kwargs...)
 
 # `prepare` without the type-stability check, for a program RK runs once while
 # it prepares another (the data-only prefix of a bound preparation): its values

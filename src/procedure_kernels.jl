@@ -227,21 +227,21 @@ function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple(
     written = _replaced_inputs(p)
     start = something(findfirst(s -> !(s isa Procedures.Copy && s.source === s.destination && s.source in written), p.body),
         length(p.body) + 1)
-    p = Procedures.with_body(p, p.body[start:end])
+    procedure = Procedures.with_body(p, p.body[start:end])
     target = Procedures.JuliaTarget(k -> names[k], [names; :result; written])
-    arguments, body, result = Procedures.julia_parts(target, p)
-    for (k, n) in enumerate(p.inputs)
+    arguments, body, result = Procedures.julia_parts(target, procedure)
+    for (k, n) in enumerate(procedure.inputs)
         own, T = arguments[k].args
         plain = n in written ? Procedures.spelling(target, n) === n && !(n in names) && n !== :result : own === n
-        plain || throw(Procedures.ProcedureError("the input `", n, "` of procedure `", p.name,
+        plain || throw(Procedures.ProcedureError("the input `", n, "` of procedure `", procedure.name,
             "` cannot name a kernel port; give it a plain identifier that is not `result` or `callee_<k>`"))
         n in written || continue
         arguments[k] = Expr(:(::), n, T)
         pushfirst!(body, Expr(:local, own), Expr(:(=), own, Procedures._call(:copy, n)))
     end
     statement = Expr(:(=), :result, Expr(:block, body..., result))
-    KernelSpec(Expr(:(=), Expr(:call, Procedures.spelling(target, p.name), arguments...), Expr(:block, statement));
+    KernelSpec(Expr(:(=), Expr(:call, Procedures.spelling(target, procedure.name), arguments...), Expr(:block, statement));
         mod = @__MODULE__,
         bindings = NamedTuple{Tuple(names)}(_tuple(c isa Procedures.Mapped ? Procedures.by_value(
-            _procedure_binding(c, externals), Procedures.argument_types(p, c)) : _procedure_binding(c, externals) for c in called)))
+            _procedure_binding(c, externals), Procedures.argument_types(procedure, c)) : _procedure_binding(c, externals) for c in called)))
 end

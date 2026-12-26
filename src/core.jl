@@ -2861,8 +2861,15 @@ end
 _program_check(@nospecialize(f)) = f isa _AuthoredCallCheck ? typeof(f)(()) : f
 # The checks an authored check makes, one for each argument, in argument order.
 _authored_argument_checks(check::_AuthoredInputCheck) = Any[check]
-_authored_argument_checks(::_AuthoredCallCheck{Types,Names}) where {Types,Names} =
-    Any[_AuthoredInputCheck{T,name}() for (T, name) in _zip(Types.parameters, Names)]
+# Compiled once: a call's check names its argument types and names in its type.
+Base.@nospecializeinfer function _authored_argument_checks(@nospecialize(check::_AuthoredCallCheck))
+    types, names = typeof(check).parameters
+    checks = Any[]
+    for k in 1:min(length(types.parameters), nfields(names))
+        push!(checks, _AuthoredInputCheck{types.parameters[k],getfield(names, k)}())
+    end
+    checks
+end
 @generated function (::_AuthoredCallCheck{Types,Names})(args::Vararg{Any,N}) where {Types,Names,N}
     checks = _authored_argument_checks(_AuthoredCallCheck{Types,Names}(()))
     Expr(:block, [:($(checks[i])(args[$i])) for i in 1:N]..., :(nothing))
