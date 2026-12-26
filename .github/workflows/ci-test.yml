@@ -1,0 +1,73 @@
+# The test files of ReactiveKernelsDerivatives, on GitHub's runners (`kb-ci-test`). Not landed.
+name: Test a commit
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+  actions: write       # let julia-actions/cache evict its own caches
+jobs:
+  test:
+    name: ${{ matrix.files }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
+      OPENBLAS_NUM_THREADS: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        files:
+          - calls
+          - loops
+          - loop_heads run_over rules
+          - vectors views slices
+          - parts repeated columns roots
+          - plates plate_columns
+          - shorter softplus
+          - stable declared_types
+          - axes
+          - matrices array_rules
+          - static
+          - as_julia plain_julia
+          - sums_of_parts
+          - branches behind_loops constant_arrays
+          - checks
+          - own_writes bare_lines
+          - inside_julia
+          - julias_names
+          - writes_among_operands
+          - set_in_an_expression what_is_written
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        if: contains(matrix.files, 'shorter')
+        with:
+          python-version: '3.13'
+      - name: Boost and JAX for the generated C++ and JAX code
+        if: contains(matrix.files, 'shorter')
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --quiet libboost-dev
+          python -m pip install -q "jaxlib==0.12.1" "scipy==1.18.1" "diffrax==0.7.2" \
+            "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
+          python -c "from jax.experimental import checkify; checkify.Error.has_error"
+          echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.10'
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - name: The packages the tests load
+        run: |
+          mkdir "$RUNNER_TEMP/environment"
+          echo "JULIA_PROJECT=$RUNNER_TEMP/environment" >> "$GITHUB_ENV"
+          JULIA_PROJECT="$RUNNER_TEMP/environment" julia --startup-file=no .github/ci-test/environment.jl
+      - name: The test files
+        env:
+          FILES: ${{ matrix.files }}
+        run: |
+          set -o pipefail
+          julia --startup-file=no .github/ci-test/files.jl $FILES 2>&1 | tee "$RUNNER_TEMP/whole.log"
+          ! grep -a '^WRONG\|^ERROR' "$RUNNER_TEMP/whole.log"
