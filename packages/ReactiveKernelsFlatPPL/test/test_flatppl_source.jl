@@ -4010,10 +4010,49 @@ end
     end
 end
 @kernel gathered(w::Matrix{Float64}, i::Vector{Int}) = out = w[1, vec(reshape(i, 1, :))]
+@kernel picked(x, idx) = sum(x[vec(idx)])
+@kernel ordered(x, idx::Matrix{Int}) = y = x[vec(idx)]
+@kernel guarded_positions(x, idx) = y = plate(vec(idx)) do i
+    i > 0 ? x[i] : 0.0
+end
+@kernel pairs_at(left, right, row, col) = y = plate(left, right, row, col) do a, b, i, j
+    exp(-(a - b)^2) + ifelse(i == j, 0.1, 0.0)
+end
 @kernel row_products(v::Vector{Float64}, m::Matrix{Float64}) = begin
     i = collect(eachindex(v))
     k = ifelse.(i .== transpose(i), 2.0, 0.3) .* m
     out = transpose(v) * v + sum(transpose(v) * k) + (transpose(v) * k) * v + sum(permutedims(v) * v)
+end
+
+@testset "Integer matrix inputs keep their axes and column order" begin
+    x = [1.0, 2.0, 3.0]
+    d = (; x, idx=[1 2; 3 1])
+    @test evaluate(emit(picked, d), d) == native(picked, d) == 7.0
+    src = emit(ordered, d)
+    @test src.dims == (4,)
+    @test emit(ordered, d; fixed=(:idx,)).text == src.text
+    @test evaluate(src, d) == native(ordered, d) == [1.0, 3.0, 2.0, 1.0]
+    other = (; x, idx=repeat([2 1 3], 12, 1))
+    @test emit(ordered, other).text == src.text
+    @test evaluate(src, other) == native(ordered, other)
+    @test_throws "empty input" emit(ordered, (; x, idx=zeros(Int, 2, 0)))
+    @test_throws "index outside" emit(ordered, (; x, idx=[1 2; 4 1]))
+
+    # Extrema alone cannot prove that the zero positions are never read.
+    masked = (; x, idx=[0 2; 3 0])
+    @test evaluate(emit(guarded_positions, masked), masked) == native(guarded_positions, masked)
+    @test_throws "not proven inside" emit(guarded_positions, (; x, idx=[0 2; 4 0]))
+
+    # A data split can make both the locations and their indices inputs.
+    inputs(v) = (; left=v, right=reshape(v, 1, :), row=collect(eachindex(v)),
+                   col=reshape(collect(eachindex(v)), 1, :))
+    grid = inputs(x)
+    paired = emit(pairs_at, grid)
+    @test paired.dims == (3, 3)
+    @test evaluate(paired, grid) ≈ native(pairs_at, grid) ≈ native(kernel_matrix, (; x))
+    changed = (; grid..., col=[3 1 1])
+    @test evaluate(paired, changed) ≈ native(pairs_at, changed)
+    @test paired.text == emit(pairs_at, inputs(ones(12))).text
 end
 
 @testset "Matrices transpose, mix with integers and iterate by row" begin

@@ -32,9 +32,6 @@ Base.IndexStyle(::Type{<:GPURecords}) = IndexLinear()
 @generated ProceduresDevice._set!(a::GPURecords{T}, value, i::Int) where {T} = Expr(:block, Expr(:meta, :inline), :(record = convert(T, value)),
     (:(ProceduresDevice._set!(getfield(a.fields, $k), getfield(record, $k), i)) for k in 1:fieldcount(T))..., nothing)
 
-@inline ProceduresDevice._get(::ProceduresDevice.SameEntries{T}, i::Int) where {T} = T.instance
-@inline ProceduresDevice._set!(::ProceduresDevice.SameEntries, value, i::Int) = nothing
-
 # The item's status and its storage in use, in memory of the invocation's own.
 struct GPUCounters end
 @noinline counter(k::Int) = Base.compilerbarrier(:const, 0)::Int

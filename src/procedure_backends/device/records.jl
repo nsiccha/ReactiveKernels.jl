@@ -44,6 +44,9 @@ _for_fields(f, @nospecialize(T)) = Expr(:tuple, (Base.issingletontype(F) ? SameE
 
 @inline _read(::SameEntries{T}, i::Int) where {T} = T.instance
 @inline _write!(::SameEntries, value, i::Int) = nothing
+# A buffer of records in a shader reads a field without content like its other fields.
+@inline _get(::SameEntries{T}, i::Int) where {T} = T.instance
+@inline _set!(::SameEntries, value, i::Int) = nothing
 @generated _read(a::RecordArray{T}, i::Int) where {T} = Expr(:block, Expr(:meta, :inline),
     Expr(:new, T, (:(_read(getfield(a.fields, $k), i)) for k in 1:fieldcount(T))...))
 @generated _write!(a::RecordArray{T}, value, i::Int) where {T} = Expr(:block, Expr(:meta, :inline), :(record = convert(T, value)),

@@ -114,6 +114,12 @@ so two columns can be swapped through it, and a store through `b = B` or
 matrix and for a view by an index vector. A statement that stores through one of
 those names and then reads the other runs in the JAX functions instead.
 
+A helper may give its argument another array on some paths and then write into it,
+`if c; v = copy(v); end; v[1] = 9.0` (RK 0.2.357): the caller's array gets the store
+where the argument still is that array. If the new array may be the caller's own in Julia
+and a copy in NumPy, as after `v = c ? copy(v) : v`, a store through `v` raises
+`JAXEmissionError`. Write `if c; v = copy(v); end` instead.
+
 ## Order statistics
 
 `sort(x)` and `sortperm(x)` of a vector of numbers translate in the JAX

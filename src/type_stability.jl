@@ -583,6 +583,7 @@ const _RK_PACKAGES = (
     "ReactiveKernelsCpp" => "7aed6336-22ab-4d7f-8166-6ae0ccaa516a",
     "ReactiveKernelsJS" => "3b2df419-72fe-4a56-9440-54492fa0891f",
     "ReactiveKernelsFlatPPL" => "1f8f89e9-96c1-4952-82ad-0a68024c30c4",
+    "ReactiveKernelsWGSL" => "ebcbc221-fc8e-4a23-af16-b327e8475fd7",
     "ReactiveKernelsDerivatives" => "fa88d159-6ba8-4c00-a26d-76e1401565a9",
     "ReactiveKernelsDistributionKernels" => "4b169cd9-fc12-43fd-ba39-43e54ed8db7a",
     "ReactiveKernelsKernelExamples" => "c1a917b0-63b1-4b16-afa9-60dbf16f95f3",

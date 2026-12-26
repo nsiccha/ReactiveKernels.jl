@@ -275,7 +275,9 @@ _js_runtime(mod::_JsModule, v::_JsBroadcast) =
 
 function _js_exception(mod::_JsModule, e::Exception)
     push!(mod.runtime, :JuliaError)
-    msg = sprint(showerror, e)
+    # Inference can fold an ArgumentError constructor. The dynamic constructor
+    # gives JuliaError the type and the message separately, and so must this one.
+    msg = e isa ArgumentError ? e.msg : sprint(showerror, e)
     "new JuliaError(" * _js_string_literal(nameof(typeof(e))) * ", " * _js_string_literal(msg) * ")"
 end
 
@@ -898,6 +900,8 @@ function _js_enter!(mod::_JsModule, f, argtypes)
     for st in ci.code
         st isa Expr && st.head === :foreigncall || continue
         name = st.args[1]
+        # Julia 1.13 wraps a bare symbol in a one-element tuple.
+        Meta.isexpr(name, :tuple, 1) && (name = only(name.args))
         name isa QuoteNode && (name = name.value)
         _js_error(mod, "`", f isa _JsStruct ? f.T : f, "` calls the C function `", name,
                   "`, which has no JavaScript translation")
@@ -1181,8 +1185,13 @@ _js_ir_type(ir::_JsIR, x) = Core.Compiler.widenconst(
     x isa Core.SSAValue ? _js_ssatype(ir, x.id) : _js_typedslot(x) ? x.typ :
     x isa Core.SlotNumber ? ir.ci.slottypes[x.id] : Any)
 
-_js_calls(x, f) = x isa Expr && x.head === :call && x.args[1] isa GlobalRef &&
-    isdefined(x.args[1].mod, x.args[1].name) && getglobal(x.args[1].mod, x.args[1].name) === f
+# A global function can be read in its own statement before the call.
+function _js_calls(ir::_JsIR, x, f)
+    Meta.isexpr(x, :call) && !isempty(x.args) || return false
+    callee = x.args[1]
+    callee isa Core.SSAValue && (callee = ir.ci.code[callee.id])
+    callee isa GlobalRef && isdefined(callee.mod, callee.name) && getglobal(callee.mod, callee.name) === f
+end
 
 # Whether local `n` holds only the state of a loop over one range: it is
 # assigned from `iterate` of that range alone, and read to test it against
@@ -1194,20 +1203,28 @@ function _js_counts(ir::_JsIR, n::Int)
     reads(x, test) = test(x) || (x isa Expr && any(a -> reads(a, test), x.args)) ||
         (x isa Core.GotoIfNot && reads(x.cond, test)) ||
         (x isa Core.ReturnNode && isdefined(x, :val) && reads(x.val, test))
-    entry(st, k) = st isa Expr && (st.head === :(=) ? entry(st.args[2], k) :
-        (_js_calls(st, Core.getfield) && st.args[2] == Core.SSAValue(k) && st.args[3] in (1, 2)))
+    finished(st, state) = _js_calls(ir, st, ===) && length(st.args) == 3 &&
+        state(st.args[2]) && st.args[3] === nothing
+    # Julia may read the slot into an SSA value even for the end test.
+    function use(st, k)
+        Meta.isexpr(st, :(=)) && return use(st.args[2], k)
+        value = Core.SSAValue(k)
+        finished(st, ==(value)) ||
+            (_js_calls(ir, st, Core.getfield) && length(st.args) == 3 &&
+             st.args[2] == value && st.args[3] in (1, 2))
+    end
     range = nothing
     for (k, st) in enumerate(code)
         if st isa Expr && st.head === :(=) && isslot(st.args[1])
             c = st.args[2]
-            _js_calls(c, iterate) && length(c.args) in (2, 3) || return false
+            _js_calls(ir, c, iterate) && length(c.args) in (2, 3) || return false
             range === nothing && (range = c.args[2])
             c.args[2] == range && _js_ir_type(ir, range) <: Union{UnitRange{Int64},Base.OneTo{Int64}} || return false
             range isa Core.SSAValue || ir.slot_assigns[range.id] == 1 || return false
         elseif isslot(st)
-            all(q -> !reads(q, ==(Core.SSAValue(k))) || entry(q, k), code) || return false
+            all(q -> !reads(q, ==(Core.SSAValue(k))) || use(q, k), code) || return false
         elseif reads(st, isslot)
-            _js_calls(st, ===) && isslot(st.args[2]) && st.args[3] === nothing || return false
+            finished(st, isslot) || return false
         end
     end
     true
@@ -1228,21 +1245,21 @@ function _js_totals(ir::_JsIR, n::Int)
     istotal(x) = isslot(x) || x in copies
     reads(x) = istotal(x) || (x isa Expr && any(reads, x.args)) || (x isa Core.GotoIfNot && reads(x.cond)) ||
         (x isa Core.ReturnNode && isdefined(x, :val) && reads(x.val))
-    step(st) = st isa Expr && st.head === :(=) && st.args[1] isa Core.SlotNumber && _js_calls(st.args[2], iterate) &&
+    step(st) = st isa Expr && st.head === :(=) && st.args[1] isa Core.SlotNumber && _js_calls(ir, st.args[2], iterate) &&
         length(st.args[2].args) == 3 && _js_counts(ir, st.args[1].id)
     adds = 0
     for (k, st) in enumerate(code)
         isslot(st) && continue
         assigned = st isa Expr && st.head === :(=)
         value = assigned ? st.args[2] : st
-        if _js_calls(value, _native_sum_add)
+        if _js_calls(ir, value, _native_sum_add)
             istotal(value.args[2]) && !reads(value.args[3]) && assigned && isslot(st.args[1]) || (reads(st) && return false; continue)
             any(j -> ir.block_of[j] == ir.block_of[k] && step(code[j]), k+1:length(code)) || return false
             adds += 1
-        elseif _js_calls(value, _native_sum_value)
+        elseif _js_calls(ir, value, _native_sum_value)
             (reads(value.args[3]) || reads(value.args[4])) && return false
         elseif assigned && isslot(st.args[1])
-            _js_calls(value isa Core.SSAValue ? code[value.id] : value, _NoFoldInit) || return false
+            _js_calls(ir, value isa Core.SSAValue ? code[value.id] : value, _NoFoldInit) || return false
         elseif reads(value)
             return false
         end
@@ -1362,7 +1379,7 @@ function _js_statement!(ir::_JsIR, i, st)
     empty!(ir.read)
     if st isa Expr && st.head === :(=)
         lhs, rhs = st.args
-        v = lhs isa Core.SlotNumber && _js_calls(rhs, iterate) && _js_counts(ir, lhs.id) ?
+        v = lhs isa Core.SlotNumber && _js_calls(ir, rhs, iterate) && _js_counts(ir, lhs.id) ?
             _js_count!(ir, rhs) : _js_expr!(ir, i, rhs, T)
         v isa _JsVal && v.static && v.value isa _NoFoldInit && lhs isa Core.SlotNumber && _js_totals(ir, lhs.id) &&
             (v = _js_rt("-0", _JsTotal; prec = _JS_UNARY))

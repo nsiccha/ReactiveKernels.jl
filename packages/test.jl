@@ -5,6 +5,7 @@ const EXAMPLE_PACKAGES = (
     "ReactiveKernelsCpp",
     "ReactiveKernelsJS",
     "ReactiveKernelsFlatPPL",
+    "ReactiveKernelsWGSL",
     "ReactiveKernelsDerivatives",
     "ReactiveKernelsDistributionKernels",
     "ReactiveKernelsKernelExamples",

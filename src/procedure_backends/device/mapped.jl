@@ -159,7 +159,7 @@ end
 end
 @inline _join!(out, before::Int) = nothing
 @inline _join!(out, before::Int, x::Number, others...) = (_write!(out, convert(eltype(out), x), before + 1); _join!(out, before + 1, others...))
-@inline function _join!(out, before::Int, x::AbstractVector, others...)
+@inline function _join!(out, before::Int, x::AbstractArray, others...)
     for i in 1:length(x)
         _write!(out, convert(eltype(out), _read(x, i)), before + i)
     end

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4
+
+- On Julia 1.13, loops over integer ranges again use a single counter and
+  unfiltered sums of floating-point terms can keep a numeric accumulator.
+- A folded `ArgumentError` gives `js_run` the same message as one constructed
+  at run time. A refusal of a bare C call names the function on Julia 1.13.
+
 ## 0.1.3
 
 - **Fixed:** `js_source` did not return for a helper that calls itself with

@@ -60,11 +60,20 @@ Base.getindex(x::ScaledGather, i::Vector{Int}) = 2 .* x.data[i]
     ext = Base.get_extension(RK, :ReactiveKernelsEnzymeExt)
     shared = [1, 2]
     values = ([[0.4]], [shared, shared])
-    tape = ext._pr_tape(Val((false, true, true)), values)
+    tape = ext._pr_tape(Val((false, true, true)), map(Enzyme.Const, values))
     values[1][1][1] = 1.7
     shared[1] = 2
     @test tape == ([[0.4]], [[1, 2], [1, 2]])
     @test tape[2][1] === tape[2][2]
+    # The copy of a differentiated view is a view with indices of its own; a
+    # constant column is copied without the matrix it is a view of.
+    x, rows, X = [0.1, 0.7, -0.3], [3, 1, 3], [0.5 1.5; 2.5 3.5]
+    gathered, column = view(x, rows), view(X, :, 2)
+    copied, entries = ext._pr_tape(Val((false, true, true)),
+        (Enzyme.Duplicated(gathered, view(zero(x), rows)), Enzyme.Const(column)))
+    fill!(x, 9.0); fill!(rows, 2)
+    @test typeof(copied) === typeof(gathered) && copied == [-0.3, 0.1, -0.3]
+    @test entries isa Vector{Float64} && entries == [1.5, 3.5]
 end
 
 @testset "logical ragged tape scatters repeated and aliased rows" begin

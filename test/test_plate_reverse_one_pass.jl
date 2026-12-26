@@ -941,6 +941,18 @@ end
 # annotates the call in a way the rule does not cover, the adapter records
 # that for the preparation that is evaluating, each time.
 gathered_call(rule, z, index, s, site) = rule(view(z, index), s, site)
+# The same call, whose caller then refills the storage or the indices behind the
+# view.
+function refilled_call(rule, z, index, s, site)
+    total = rule(view(z, index), s, site)
+    fill!(z, 99.0)
+    total
+end
+function reindexed_call(rule, z, index, s, site)
+    total = rule(view(z, index), s, site)
+    fill!(index, 1)
+    total
+end
 @testset "a rule call without a tape slot records the backend's refusal" begin
     ast = program([:(s * v1)])
     primal = RK.compile(ast)
@@ -1025,6 +1037,94 @@ gathered_call(rule, z, index, s, site) = rule(view(z, index), s, site)
     dz = zero(z)
     derivatives, value = differentiate(partial, dz)
     @test value ≈ 0.6sum(z[index]) && dz ≈ expected_z && derivatives[4] ≈ sum(z[index])
+    # So it does where the caller overwrites what the call read: the reverse
+    # reads the tape's copy, and reaches the shadow through that copy's indices.
+    for rule in (covered, partial), call in (refilled_call, reindexed_call)
+        refilled, reindexed, dz = copy(z), copy(index), zero(z)
+        derivatives, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, call, Enzyme.Active,
+            Enzyme.Const(rule), Enzyme.Duplicated(refilled, dz), Enzyme.Const(reindexed),
+            Enzyme.Active(0.6), Enzyme.Const(mark))
+        @test call === refilled_call ? all(==(99.0), refilled) : all(==(1), reindexed)
+        @test value ≈ 0.6sum(z[index]) && dz ≈ expected_z && derivatives[4] ≈ sum(z[index])
+    end
+end
+
+# Stores the plate's total, so that each lane's seed comes from its own shadow
+# of `y`, and then overwrites what the call read.
+operand(x, ::Nothing) = x
+operand(x, index) = view(x, index)
+function stored_call!(y, rule, x, index, s, site, overwrite!)
+    y[1] = rule(operand(x, index), s, site)
+    overwrite!(x, index)
+    nothing
+end
+stored_call!(y, rule, x::Tuple, s, site) = (y[1] = rule(x, s, site); nothing)
+keep!(x, index) = nothing
+refill_storage!(x, index) = (fill!(x, 99.0); nothing)
+refill_indices!(x, index) = (fill!(index, 1); nothing)
+unused_call!(y, rule, x, s, site) = (rule(x, s, site); y[1] = 2 * y[1]; nothing)
+@testset "a reverse of two lanes gives each lane's gradient" begin
+    # The slopes depend on the entries the call read, so a reverse that reads
+    # overwritten ones gives other gradients.
+    ast = program([:(s * sin(v1))])
+    primal = RK.compile(ast)
+    sweep(active) = RK.compile(first(RK._pr_program_reverse(ast, active, RK, Dict{Symbol,Any}())))
+    both, only_x = sweep([:x, :s]), sweep([:x])
+    rule = RK._PlateSumRule{(2,),(1,),typeof(primal),typeof(both),true}(primal, both)
+    partial = RK._PlateSumRule{(),(1,),typeof(primal),typeof(only_x)}(primal, only_x)
+    Reverse, Active, Const = Enzyme.Reverse, Enzyme.Active, Enzyme.Const
+    Duplicated, BatchDuplicated = Enzyme.Duplicated, Enzyme.BatchDuplicated
+    s, seeds = 0.6, (1.7, -0.4)
+    z, dense = [0.3cos(i) for i in 1:7], [0.2cos(i) for i in 1:40]
+    rows = [mod1(3i, 7) for i in 1:600]
+    for (x, index, site, overwrites) in (
+            (z, rows, RK._PlateRuleMark, (keep!, refill_storage!, refill_indices!)),
+            (dense, nothing, RK._PlateTapeSlot, (keep!, refill_storage!)))
+        @test RK._pr_rule_target(rule, (operand(x, index), s, site())) isa RK._PlateSumRuleOnePass
+        reads = something(index, eachindex(x))
+        slope = [s * cos(x[j]) * count(==(j), reads) for j in eachindex(x)]
+        for overwrite! in overwrites
+            call(y, shadow) = only(Enzyme.autodiff(Reverse, stored_call!, Const, y, Const(rule),
+                shadow, Const(deepcopy(index)), Active(s), Const(site()), Const(overwrite!)))[5]
+            # One lane at a time, then both in one reverse.
+            for seed in seeds
+                dx = zero(x)
+                ds = call(Duplicated([0.0], [seed]), Duplicated(copy(x), dx))
+                @test dx ≈ seed .* slope && ds ≈ seed * sum(j -> sin(x[j]), reads)
+            end
+            dxs = (zero(x), zero(x))
+            dss = call(BatchDuplicated([0.0], map(seed -> [seed], seeds)),
+                       BatchDuplicated(copy(x), dxs))
+            for (seed, dx, ds) in zip(seeds, dxs, dss)
+                @test dx ≈ seed .* slope && ds ≈ seed * sum(j -> sin(x[j]), reads)
+            end
+        end
+    end
+    x = ntuple(i -> 0.2cos(i), 5)
+    @test RK._pr_rule_target(rule, (x, s, RK._PlateTapeSlot())) isa RK._PlateSumRuleOnePass
+    _, _, dxs, dss, _ = only(Enzyme.autodiff(Reverse, stored_call!, Const,
+        BatchDuplicated([0.0], map(seed -> [seed], seeds)), Const(rule), Active(x), Active(s),
+        Const(RK._PlateTapeSlot())))
+    for (seed, dx, ds) in zip(seeds, dxs, dss)
+        @test all(dx .≈ seed .* s .* cos.(x)) && ds ≈ seed * sum(sin, x)
+    end
+    # The rule does not differentiate `s`, and one ordinary reverse takes one lane.
+    @test_throws "a batched (width 2) reverse of a plate program" Enzyme.autodiff(Reverse,
+        stored_call!, Const, BatchDuplicated([0.0], map(seed -> [seed], seeds)), Const(partial),
+        BatchDuplicated(copy(z), (zero(z), zero(z))), Const(copy(rows)), Active(s),
+        Const(RK._PlateRuleMark()), Const(keep!))
+    # Enzyme also calls the rule's reverse, without a tape, where nothing uses
+    # the total: every lane's cotangent of every operand is then zero.
+    t = ntuple(i -> 0.2cos(i), 5)
+    unused(y, x) = only(Enzyme.autodiff(Reverse, unused_call!, Const, y, Const(rule),
+        x, Active(s), Const(RK._PlateTapeSlot())))[3:4]
+    one_lane, two_lanes = Duplicated([1.0], [1.0]), BatchDuplicated([1.0], ([1.0], [2.0]))
+    none, dxs = zero.(t), (zero(dense), zero(dense), zero(dense))
+    @test unused(one_lane, Active(t)) == (none, 0.0)
+    @test unused(two_lanes, Active(t)) == ((none, none), (0.0, 0.0))
+    @test unused(one_lane, Duplicated(copy(dense), dxs[1])) == (nothing, 0.0)
+    @test unused(two_lanes, BatchDuplicated(copy(dense), dxs[2:3])) == (nothing, (0.0, 0.0))
+    @test all(iszero, Iterators.flatten(dxs))
 end
 
 @kernel function _pr_int_bool_quotient_kernel(a, b, c, sigma, z, x, w, y, group)

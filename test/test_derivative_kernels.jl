@@ -313,7 +313,7 @@ const TILE_JACOBIAN = [1.0 0.0; 0.0 1.0; 2.0 3.0; 6.0 0.0; 0.0 1.0; 3.0 0.0]
 
 # The kernel's values, prepared and computed without a type-stability warning.
 function values_of(kernel, want, args...)
-    f = @test_logs min_level = Base.CoreLogging.Warn prepare(kernel; want, type_stability_level = :rk)
+    f = @test_logs min_level = Base.CoreLogging.Warn prepare(kernel; want, type_stability = :error)
     @test_logs min_level = Base.CoreLogging.Warn f(args...)
 end
 
@@ -434,6 +434,26 @@ end
     @test @inferred(MOMENTS_PULLBACK(x, weight, bar)) == ([2.5, 3.0, 9.0], (x = [12.5, 0.5], weight = 5.0))
     @test @inferred(MOMENTS_PULLED_TO_X(x, weight, bar)) == ([2.5, 3.0, 9.0], JACOBIAN' * bar)
     @test values_of(moments_reverse, (:value, :x_bar, :weight_bar, :bare), x, weight, bar) == ([2.5, 3.0, 9.0], [12.5, 0.5], 5.0, [12.5, 0.5])
+end
+
+# The type check of a kernel ends where a member calls its backend. The
+# differentiated program is checked when the member is made, and a backend's
+# result of unknown type is reported where the member reads it.
+const TABLE = Ref{Any}(2.0)
+looked_up(x) = (sum(x) * TABLE[])::Float64
+@kernel unstable(x::Vector{Float64}) = begin
+    total = looked_up(x)
+end
+unknown(call, x) = TABLE[]
+reads_unknown(x) = ReactiveKernels._ad_backend_call(unknown, sum, x) + 1.0
+
+@testset "the type check of a kernel ends at the backend" begin
+    ReactiveKernels._with_type_stability(:error, :all) do
+        @test_throws "looked_up" ad_value_and_gradient_kernel(unstable, AutoEnzyme(); active = :x, want = :total)
+    end
+    found(f) = ReactiveKernels._code_findings(f, (Vector{Float64},); recurse = _ -> true)
+    @test !isempty(found(reads_unknown))
+    @test isempty(found(x -> ReactiveKernels._ad_backend_call((call, y) -> call(y), sum, x) + 1.0))
 end
 
 @testset "what a derivative kernel refuses" begin

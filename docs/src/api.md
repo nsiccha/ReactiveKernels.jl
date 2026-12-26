@@ -5,7 +5,7 @@ Exported interfaces are grouped by kind. The entries below come from the revisio
 ## Types
 
 ```@autodocs
-Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp]
+Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp, ReactiveKernelsWGSL]
 Order = [:type]
 Public = true
 Private = false
@@ -24,7 +24,7 @@ ReactiveKernels.JSOutcome
 For a Julia kernel that fills a caller's array, see the [alternating-buffer example](nonallocating.md#Caller-owned-outputs).
 
 ```@autodocs
-Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp]
+Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp, ReactiveKernelsWGSL]
 Order = [:function]
 Public = true
 Private = false
@@ -33,7 +33,7 @@ Private = false
 ## Macros
 
 ```@autodocs
-Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp]
+Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp, ReactiveKernelsWGSL]
 Order = [:macro]
 Public = true
 Private = false
@@ -42,7 +42,7 @@ Private = false
 ## Constants and modules
 
 ```@autodocs
-Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp]
+Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp, ReactiveKernelsWGSL]
 Order = [:constant, :module]
 Public = true
 Private = false

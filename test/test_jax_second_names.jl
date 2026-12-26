@@ -2245,6 +2245,56 @@ end
     end
 end
 
+@traceable second_maybe_doubled(v, replace) = begin
+    if replace
+        v = 2.0 .* v
+    end
+    v
+end
+@traceable second_write_returned(x) = begin
+    v = 1.0 * x
+    w = second_maybe_doubled(v, x[1] > 100)
+    w[1] = 9.0
+    v[1]
+end
+@traceable second_maybe_copied(v, replace) = begin
+    if replace
+        v = copy(v)
+    end
+    return v
+end
+@traceable second_write_original(x) = begin
+    v = copy(x)
+    # Equal contents do not tell which call returned v.
+    a = second_maybe_copied(v, x[1] > 100)
+    b = second_maybe_copied(v, x[1] <= 100)
+    v[1] = 9.0
+    a[1] + 10 * b[1]
+end
+@kernel jax_second_returned(s::Float64, x::Vector{Float64}) = begin
+    q = second_write_returned(x)
+    r = second_write_original(x)
+    total = s * q
+    reverse = s * r
+end
+@kernel jax_second_returned_gradient(x::Vector{Float64}) = begin
+    y = second_write_returned(x)
+end
+@testset "jax_source: a helper returns its argument unless it replaces it" begin
+    @test second_write_returned([0.5]) == 9.0
+    @test second_write_returned([101.0]) == 101.0
+    cases = Any[]
+    for x in ([0.5, 1.5, -0.25, 2.0], [101.0])
+        for data in ((), (:x,)), want in (:total, :reverse)
+            push!(cases, (; name = "$want, data=$data, first=$(x[1])", kernel = jax_second_returned,
+                            have = (:s, :x), want, data, args = (1.0, x), grad = true))
+        end
+        push!(cases, (; name = "gradient, first=$(x[1])", kernel = jax_second_returned_gradient,
+                        have = (:x,), want = :y, data = (), args = (x,), grad = true))
+    end
+    rk_jax_test_cases(cases)
+end
+
 # An array that a call gives back, wraps, or puts into a list or a record, and lists that a
 # loop fills.
 @traceable second_handed_back(u) = u

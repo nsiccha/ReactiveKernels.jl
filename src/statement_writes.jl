@@ -41,14 +41,20 @@ _calls_own_writer(ex, mod) = ex isa Expr && (_any_of(a -> _calls_own_writer(a, m
     ex.head in (:call, :.) && _is_writing_name(ex.args[1]) && !_is_julias(_written_callee(mod, ex.args[1])))
 _is_julias(f) = f isa Function && Base.moduleroot(_parentmodule(f)) in (Base, Core, LinearAlgebra, Random)
 
-# The statements of a kernel's own body. `declarations` are its names with their types:
-# nothing can write into a number.
+# A declared integer takes one entry, just like a loop counter. It can select
+# an array to write into even when the integer itself cannot be written into.
 function _check_kernel_writes(statements, mod, declarations)
-    names = Set{Symbol}(name for (name, T) in declarations if !_is_bits_type(_written_callee(mod, T)))
+    names, counters = Set{Symbol}(), Set{Symbol}()
+    for (name, annotation) in declarations
+        T = _written_callee(mod, annotation)
+        _is_bits_type(T) || push!(names, name)
+        T isa Type && T <: Integer && push!(counters, name)
+    end
     made = _made_names(statements, mod)
+    union!(names, made)
     for statement in statements
-        _kernel_is_line(statement) || _check_statement_writes(statement, mod, union(names, made), name ->
-            name in made ? "which another statement makes" : "an input of the kernel")
+        _kernel_is_line(statement) || _check_statement_writes(statement, mod, names, name ->
+            name in made ? "which another statement makes" : "an input of the kernel"; counters)
     end
 end
 
@@ -85,7 +91,7 @@ end
 
 # The names of `values` that `statement` writes into, on one of its paths, in the
 # order of the writes: through the name itself, a second name (`b = buf`) or a view.
-# `counters` are names that count a loop around the statement.
+# `counters` are names known to take one entry when used as indices.
 function _written_values(statement, mod, values, counters = ())
     found, scope = Symbol[], _StatementScope()
     union!(scope.counters, counters)
@@ -97,7 +103,7 @@ end
 struct _StatementScope
     arrays::Dict{Symbol,Vector{Symbol}}    # the values whose array it is or views, none for a new one
     functions::Dict{Symbol,Vector{Int}}    # which of its arguments a function of the statement writes into
-    counters::Set{Symbol}                  # names that count a loop
+    counters::Set{Symbol}                  # single-entry indices
     dotted::Bool                           # below `@.`
     views::Bool                            # below `@views`
     repeated::Bool                         # in a later pass over a loop
@@ -210,9 +216,7 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
         end
         return Symbol[]
     elseif head === :tuple
-        # The fields of a named tuple are no names of the statement.
-        foreach(a -> follow(Meta.isexpr(a, :(=), 2) ? a.args[2] : a), args)
-        return Symbol[]
+        return _follow_tuple!(found, ex, mod, values, scope)
     elseif head in (:if, :elseif)
         follow(args[1])
         parts = [_inner_scope(scope) for _ in args[2:end]]
@@ -261,10 +265,7 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif head === :.
         return length(args) == 2 ? follow(args[1]) : Symbol[]    # a field, or an operator (`.+`)
     elseif head === :ref
-        arrays = follow(args[1])
-        foreach(follow, args[2:end])
-        # A view, or one entry, which may be an array itself; otherwise a new array.
-        return scope.views || _all_of(i -> _is_one_index(i, scope.counters), args[2:end]) ? arrays : Symbol[]
+        return _follow_index!(found, args[1], args[2:end], mod, values, scope; view = scope.views)
     elseif head === :(::) || head === Symbol("'")
         return follow(args[1])
     elseif head === :macrocall
@@ -308,6 +309,35 @@ function _is_one_index(i, counters)
     _symbol_in(called, (:length, :firstindex, :lastindex)) || called === :size && length(i.args) == 3 ||
         _symbol_in(called, (:+, :-, :*, :÷, :%, :div, :rem, :mod, :mod1, :min, :max)) &&
         _all_of(a -> _is_one_index(a, counters), i.args[2:end])
+end
+
+# A tuple keeps its entries. For a known position in a literal, only the
+# selected entry can be the result, but every entry is evaluated in order.
+function _follow_tuple!(found, ex, mod, values, scope, index = nothing)
+    args = ex.args::Vector{Any}
+    if length(args) == 1 && Meta.isexpr(args[1], :parameters)
+        args = args[1].args::Vector{Any}
+    end
+    position = index === :begin ? 1 : index === :end ? length(args) : index
+    known = position isa Integer && !_any_of(a -> Meta.isexpr(a, (:(...), :parameters)), args)
+    arrays = Symbol[]
+    for (k, a) in enumerate(args)
+        # A named tuple's labels do not bind names in the statement.
+        item = Meta.isexpr(a, (:(=), :kw), 2) ? a.args[2] : a
+        own = _follow_writes!(found, item, mod, values, scope)::Vector{Symbol}
+        (!known || k == position) && append!(arrays, own)
+    end
+    unique!(arrays)
+end
+
+# Brackets and getindex take the same entries. An array of indices takes a
+# fresh slice, except where @view or @views changes the brackets into a view.
+function _follow_index!(found, source, indices, mod, values, scope; view = false)
+    arrays = Meta.isexpr(source, :tuple) && length(indices) == 1 ?
+        _follow_tuple!(found, source, mod, values, scope, only(indices)) :
+        _follow_writes!(found, source, mod, values, scope)
+    _each(i -> _follow_writes!(found, i, mod, values, scope), indices)
+    view || _all_of(i -> _is_one_index(i, scope.counters), indices) ? arrays : Symbol[]
 end
 
 function _follow_loop!(found, ex, mod, values, scope)
@@ -482,6 +512,8 @@ end
 # The arrays that an assignment to the place `target` writes into.
 function _place_arrays!(found, target, mod, values, scope)
     while Meta.isexpr(target, (:ref, :., :(::)))
+        # In (a, b)[2][i] = v the inner index selects the array being changed.
+        Meta.isexpr(target, :ref, 2) && Meta.isexpr(target.args[1], :tuple) && break
         target.head === :ref && _each(i -> _follow_writes!(found, i, mod, values, scope), target.args[2:end])
         target = target.args[1]
     end
@@ -490,6 +522,17 @@ end
 
 # A call; `passed` are the positions that the function of a `do` block writes into.
 function _follow_call!(found, call, passed, mod, values, scope)
+    callee = call.args[1]
+    f = _called_function(callee, mod, values, scope)
+    if passed === nothing
+        if f === getindex && length(call.args) >= 2
+            return _follow_index!(found, call.args[2], call.args[3:end], mod, values, scope)
+        elseif (f === first || f === last || f === only) && length(call.args) == 2
+            # first(a, n) and last(a, n) make a new collection.
+            index = f === last ? :end : :begin
+            return _follow_index!(found, call.args[2], (index,), mod, values, scope)
+        end
+    end
     arrays = passed === nothing ? Vector{Symbol}[] : [Symbol[]]
     for a in call.args[2:end]
         if isempty(arrays) && !Meta.isexpr(a, (:kw, :parameters))
@@ -500,7 +543,6 @@ function _follow_call!(found, call, passed, mod, values, scope)
         Meta.isexpr(a, (:kw, :parameters)) || push!(arrays, Meta.isexpr(a, :(...)) ? Symbol[] : own)
     end
     isempty(arrays) && return Symbol[]
-    callee = call.args[1]
     write!(position) = checkbounds(Bool, arrays, position) ? (append!(found, arrays[position]); arrays[position]) : Symbol[]
     if _is_function_expression(callee)
         _each(write!, _follow_function!(found, callee, mod, values, scope))
@@ -509,13 +551,21 @@ function _follow_call!(found, call, passed, mod, values, scope)
         _each(write!, _symbol_get(scope.functions, callee, ()))
         return Symbol[]
     end
-    f = _called_function(callee, mod, values, scope)
     f isa KernelSpec && return Symbol[]
     if f !== nothing && _any_of(g -> g === f, _ENTRYWISE_FUNCTIONS)
         passed === nothing || _each(position -> write!(position + 1), passed)
         return Symbol[]
     end
     _is_writing_name(callee) && return write!(_written_argument(f, call, length(arrays), passed !== nothing))
+    # A selection can hand any of its alternatives on. A conversion can
+    # return its operand unchanged when it already has the requested type.
+    if f === ifelse && length(arrays) == 3
+        return union(arrays[2], arrays[3])
+    elseif (f === oftype || f === convert) && length(arrays) == 2
+        return arrays[2]
+    elseif f === something || f === coalesce
+        return union(Symbol[], arrays...)
+    end
     # The array follows a type in `reinterpret(T, a)`.
     f !== nothing && _any_of(g -> g === f, _VIEWING_FUNCTIONS) ? arrays[passed === nothing ? 1 : end] : Symbol[]
 end

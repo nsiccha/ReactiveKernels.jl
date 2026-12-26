@@ -7,7 +7,7 @@
 An item can simulate a whole population: draw the random effects, compute each subject's curve and give percentiles across the subjects. With one item per posterior draw, a page gets the uncertainty of those percentiles:
 
 ```@example webgpu
-using ReactiveKernels, Statistics
+using ReactiveKernels, ReactiveKernelsWGSL, Statistics
 
 absorbed(dose, ka, ke, v, t) = dose * ka / v * t * exp(-min(ka, ke) * t) * phi(abs(ka - ke) * t)
 phi(x) = x == 0 ? one(x) : -expm1(-x) / x

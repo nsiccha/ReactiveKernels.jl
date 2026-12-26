@@ -7,7 +7,7 @@ A [WebGPU shader](webgpu.md) can read what another one computed, without a way t
 The first shader has one item per subject and gives each one's curve:
 
 ```@example webgpu
-using ReactiveKernels, Statistics
+using ReactiveKernels, ReactiveKernelsWGSL, Statistics
 
 @kernel concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))

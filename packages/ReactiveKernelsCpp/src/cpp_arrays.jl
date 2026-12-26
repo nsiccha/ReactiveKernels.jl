@@ -547,6 +547,9 @@ end
 # contiguous block. Only the shape check and allocation differ. A vcat with a
 # matrix operand is a matrix: each of its columns appends that column of every
 # operand, where a vector is one column and a number one entry.
+# A transposed operand is read in place from its parent, so it needs no array
+# of its own: a transposed vector as one row, a transposed matrix column by
+# column.
 # A vector vcat computes a dotted operand that is still lazy here
 # (`_cpp_lazy_operand`) into its block, with no array of its own. Its cells
 # run first, so their errors come before any of the other operands'
@@ -558,15 +561,17 @@ end
 function _cpp_cat(ctx, op, args; fused = nothing)
     isempty(args) && _cpp_error(ctx, "`", op, "` of no operands has no element type; it is not translated")
     horizontal = op === :hcat
+    horizontal && _cpp_is_row_hcat(args) && return _cpp_row_hcat(ctx, args)
     child = _cpp_subcontext(ctx)
-    operands = _CppValue[]
+    operands = Union{_CppValue,_CppTransposed}[]
     lazy = findfirst(a -> a isa _CppBroadcast, args)
     fused === nothing && lazy !== nothing && _cpp_has_step(args[lazy]) &&
         return _cpp_cat_steps(ctx, op, args, lazy)
     cells = nothing
     if lazy !== nothing
         cells = fused === nothing ? _cpp_broadcast_cells(ctx, args[lazy]) : fused.cells
-        others = Any[_cpp_value(ctx, a).T for (i, a) in enumerate(args) if i != lazy]
+        others = Any[a isa _CppTransposed ? _cpp_transposed_type(a) : _cpp_value(ctx, a).T
+                     for (i, a) in enumerate(args) if i != lazy]
         T = cells.value.T
         if horizontal || cells.rank != 1 || !(T in _CPP_SCALAR_TYPES) || any(S -> S <: AbstractMatrix, others) ||
            promote_type(T, (S <: AbstractArray ? eltype(S) : S for S in others)...) !== T
@@ -586,21 +591,23 @@ function _cpp_cat(ctx, op, args; fused = nothing)
             push!(operands, _CppValue("", Vector{cells.value.T}))
             continue
         end
-        v = _cpp_value(ctx, a)
+        v = a isa _CppTransposed ? _cpp_transposed_parent(a) : _cpp_value(ctx, a)
         array = v.T <: Union{AbstractVector,AbstractMatrix}
         (array ? eltype(v.T) : v.T) in _CPP_SCALAR_TYPES ||
-            _cpp_error(ctx, "`", op, "` of a ", v.T, " is not translated yet")
+            _cpp_error(ctx, "`", op, "` of a ", _cpp_operand_type(a), " is not translated yet")
         name = _cpp_name!(ctx, Symbol(op, :_operand))
         _cpp_line!(child, (array ? "const auto& " : "const auto ") * "$name = $(v.code);")
-        push!(operands, _CppValue(name, v.T))
+        operand = _CppValue(name, v.T)
+        push!(operands, a isa _CppTransposed ? _cpp_transposed_of(a, operand) : operand)
     end
-    E = promote_type((eltype(v.T) for v in operands)...)
+    types = map(_cpp_operand_type, operands)
+    E = promote_type(map(eltype, types)...)
     E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", op, "` with the promoted element type ", E,
                                          " is not translated yet")
     type = _cpp_array_element(ctx, E)
     out, position = _cpp_name!(ctx, op), _cpp_name!(ctx, Symbol(op, :_position))
     axis = horizontal ? 2 : 1
-    stacked = !horizontal && any(v -> v.T <: AbstractMatrix, operands)
+    stacked = !horizontal && any(T -> T <: AbstractMatrix, types)
     column = stacked ? _cpp_name!(ctx, :vcat_column) : ""
     # A vector result has an entry for each position the operands fill, so
     # each store stays in it (`_cpp_store!`'s `in_range`).
@@ -644,26 +651,53 @@ function _cpp_cat(ctx, op, args; fused = nothing)
             i == lastindex(operands) || _cpp_line!(child, "$position += $(only(cells.lengths));")
             continue
         end
-        array = v.T <: AbstractArray
-        element = if array
-            k = _cpp_name!(ctx, Symbol(op, :_index))
-            _cpp_line!(child, "for (int64_t $k = 1; $k <= " *
-                (stacked ? _cpp_array_extent(v, 1) : "rk_cpp::length($(v.code))") * "; ++$k) {")
-            stacked && v.T <: AbstractMatrix ? _cpp_broadcast_read(v, (k, column)) :
-                _cpp_is_portable(child) && _cpp_in_range_vector(v) ? _cpp_in_range_read(v, k) :
-                _cpp_broadcast_read(v, (k,))
+        # The loops around the operand's entries, and the entry they read.
+        loops = 0
+        function each(name, n)
+            k = _cpp_name!(ctx, Symbol(op, name))
+            _cpp_line!(child, "for (int64_t $k = 1; $k <= $n; ++$k) {")
+            loops += 1
+            k
+        end
+        element = if v isa _CppRowVector
+            # One entry of each column, and `hcat` has no other loop over them.
+            _cpp_cat_entry(child, v.vector, stacked ? column : each(:_index, _cpp_array_extent(v, 2)))
+        elseif v isa _CppTransposedMatrix
+            j = stacked ? column : each(:_column, _cpp_array_extent(v, 2))
+            _cpp_broadcast_read(v.matrix, (j, each(:_index, _cpp_array_extent(v, 1))))
+        elseif v.T <: AbstractMatrix && stacked
+            _cpp_broadcast_read(v, (each(:_index, _cpp_array_extent(v, 1)), column))
+        elseif v.T <: AbstractArray
+            _cpp_cat_entry(child, v, each(:_index, stacked ? _cpp_array_extent(v, 1) : _cpp_array_length(v)))
         else
             v
         end
         element.T === E || (element = _cpp_value(child, _cpp_call(child, E, Any[element])))
         _cpp_line!(child, "++$position;")
         _cpp_store!(child, out, stacked ? "$position, $column" : position, element.code; in_range)
-        array && _cpp_line!(child, "}")
+        _each(_ -> _cpp_line!(child, "}"), 1:loops)
     end
     stacked && _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     T = horizontal || stacked ? Matrix{E} : Vector{E}
     _cpp_new_array(ctx, child.lines, T)
+end
+# The entry at `k` of an operand whose extent bounds the loop over `k`.
+_cpp_cat_entry(ctx, v, k) = _cpp_is_portable(ctx) && _cpp_in_range_vector(v) ?
+    _cpp_in_range_read(v, k) : _cpp_broadcast_read(v, (k,))
+# `hcat` of transposed vectors, or of them and numbers, is a transposed vector
+# in Julia (`hcat(::Union{Number,TransposeAbsVec}...)`, and the same of
+# `adjoint`): the transposed `vcat` of their parents. One that mixes the two
+# wrappers, or holds any other array, is a dense matrix.
+function _cpp_is_row_hcat(args)
+    rows = filter(a -> a isa _CppRowVector, args)
+    !isempty(rows) && all(a -> a.wrapper === first(rows).wrapper, rows) &&
+        all(a -> a isa _CppRowVector || _cpp_is_number(a), args)
+end
+function _cpp_row_hcat(ctx, args)
+    row = args[findfirst(a -> a isa _CppRowVector, args)]
+    parents = Any[a isa _CppRowVector ? a.vector : a for a in args]
+    _cpp_held_transposed(ctx, _cpp_transposed_of(row, _cpp_cat(ctx, :vcat, parents)))
 end
 # The position in `xs`, the operands of a call of `f`, of the one `_cpp_cat`
 # computes into its block, or 0: the last dotted call, where only names and

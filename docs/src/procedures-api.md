@@ -44,9 +44,4 @@ Private = false
 
 ## WebGPU printer
 
-```@autodocs
-Modules = [ReactiveKernels.ProceduresWGSL]
-Order = [:module, :type, :function]
-Public = true
-Private = false
-```
+[`wgsl_source`](@ref ReactiveKernels.wgsl_source), [`wgsl_precision`](@ref ReactiveKernels.wgsl_precision) and [`wgsl_refusals`](@ref ReactiveKernels.wgsl_refusals) of `ReactiveKernelsWGSL` are on the [core API](api.md#Functions) page.

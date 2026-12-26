@@ -717,4 +717,25 @@ end
     @test gradient == 0.0
 end
 
+# A branch inside an arm is taken over the arm's own source, not the whole branch's.
+@kernel nested_below_shared(q::Vector{Float64}, b::Float64, on::Bool) = begin
+    # A bare name in the inner arm, an inner `elseif`, an inner `&&`, and the inner
+    # branch in the other arm.
+    x = plate(q) do a
+        on ? (a > 2 ? a : b) : 2a
+    end
+    y = plate(q) do a
+        on ? 2a : (a > 4 ? a : a > 2 ? b : -a)
+    end
+    z = plate(q) do a
+        on ? (a > 2 && b > 0) : a > 4
+    end
+end
+@testset "a branch below a shared branch" begin
+    k = prepare(nested_below_shared; want = (:x, :y, :z))
+    q, b = [1.0, 3.0, 5.0], 10.0
+    @test k(q, b, true) == ([10.0, 3.0, 5.0], [2.0, 6.0, 10.0], [false, true, true])
+    @test k(q, b, false) == ([2.0, 6.0, 10.0], [-1.0, 10.0, 5.0], [false, false, true])
+end
+
 end

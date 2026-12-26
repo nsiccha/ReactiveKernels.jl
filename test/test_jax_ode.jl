@@ -8,14 +8,15 @@ isdefined(@__MODULE__, :rk_jax_evaluate) ||
 # the `RK_JAX_PYTHON` environment (`pip install diffrax`).
 const _JAX_ODE_PYTHON = rk_jax_available() && success(`$RK_JAX_PYTHON -c "import diffrax"`)
 
-# The value a function answers alone and under `jax.value_and_grad`. On a CUDA
-# device these are two programs, the per-lane kernel without and with the
-# tangents, and they agree to rounding: in the NaN case below by one unit in the
-# last place (-2.6271005178169045 against -2.627100517816905). Elsewhere they
-# agree exactly.
-const _JAX_ODE_CUDA = _JAX_ODE_PYTHON &&
-    readchomp(`$RK_JAX_PYTHON -c "import jax; print(jax.default_backend())"`) == "gpu"
-jax_ode_same_value(a, b) = _JAX_ODE_CUDA ? isapprox(a, b; rtol = 1e-12) : a == b
+# The value a function answers alone and under `jax.value_and_grad`. These are two
+# programs, the solve without and with the tangents, and they agree to rounding:
+# the compiler decides in each which products and sums become one fused
+# multiply-add. On a CUDA device the NaN case below differs by one unit in the last
+# place. On a CPU without AVX-512 the first branch case differs by two, and by none
+# without fused multiply-adds (`XLA_FLAGS=--xla_cpu_max_isa=AVX`). If only the
+# program with the tangents controlled the error of the sensitivities, that case
+# would differ by 1.5e-10 of its value (snag ran-test-test-ja-3f779601).
+jax_ode_same_value(a, b) = isapprox(a, b; rtol = 1e-12)
 
 _jax_ode_elimination(t, y, k) = -k .* y
 _jax_ode_absorption(t, y, ka, cl, v) = [-ka * y[1], ka * y[1] - cl / v * y[2]]

@@ -1,4 +1,4 @@
-using ReactiveKernels, ReactiveKernels.Procedures, Test
+using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernelsWGSL, Test
 
 isdefined(@__MODULE__, :rk_wgsl_available) || include("wgsl_chrome.jl")
 
@@ -116,7 +116,7 @@ end
 
 # The functions of pairs are Julia functions too, so this needs no browser.
 @testset "wgsl_precision in pairs: the digits of each function" begin
-    pairs = ReactiveKernels.ProceduresWGSL
+    pairs = ReactiveKernelsWGSL
     number = pairs.Pair32
     exact(x) = big(x.high) + big(x.low)
     off(x, y) = Float64(abs(exact(x) - y) / abs(y))
