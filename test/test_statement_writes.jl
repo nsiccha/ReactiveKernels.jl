@@ -8,6 +8,7 @@ const V = Vector{Float64}
 
 raise!(a, by) = (a[1] += by; sum(a))
 raise_by!(by, a) = (a[1] += by; sum(a))    # writes into its second argument
+scale_by(a) = b -> a .* b
 
 refusal(definition) = try
     Core.eval(@__MODULE__, definition)
@@ -69,6 +70,12 @@ end
     end)),
     ("a selected input", :x, "an input of the kernel", :(@kernel chosen(flag::Bool, x::V, w::V) = begin
         y = sort!(ifelse(flag, x, w))
+    end)),
+    ("while computing the function to call", :x, "an input of the kernel", :(@kernel scaled(x::V, v::Float64) = begin
+        y = scale_by(sum(sort!(x)))(v) + sum(x)
+    end)),
+    ("through a name set while computing the function", :x, "an input of the kernel", :(@kernel alias_sum(x::V) = begin
+        y = (a = x; sum)(sort!(a))
     end)),
     ("an input at an integer index", :x, "an input of the kernel", :(@kernel appended(x::Vector{V}, k::Int, z::V) = begin
         before = sum(x[k])
@@ -161,6 +168,55 @@ end
     @test occursin("writes into `$written`", message)
     @test occursin(whose, message)
     @test occursin("Make the array and write into it in one statement", message)
+end
+
+# CONTRIBUTING.md, “Pure kernels and generated writes” applies to the whole call.
+@testset "writes while computing the function to call" begin
+    written(ex) = RK._written_values(ex, @__MODULE__, Set((:x, :w)))
+    for ex in (
+        :(scale_by(first(fill!(x, 2.0)))(v)), :(scale_by(sum(sort!(x))).(w)),
+        :(table[first(sort!(x))](v)), :(only(sort!(x)).f(v)), :((sort!(x); sin)(v)),
+        :((flag ? scale_by(sum(sort!(x))) : sin)(v)), :((sort!(x); eps)()),
+        :((() -> sum(sort!(x)))()), :((a -> sort!(a))(x)),
+    )
+        @test written(ex) == [:x]
+    end
+    # Julia computes the function before its arguments, including a do block.
+    @test written(:((sort!(x); sum)(sort!(w)))) == [:x, :w]
+    @test written(:((a = x; map)(w) do t; t + sum(sort!(a)) end)) == [:x]
+    @test isempty(written(:((a = copy(x); sum)(sort!(a)))))
+    # Calling a literal function runs its body after its arguments.
+    @test written(:((t -> t + sum(sort!(w)))(first(sort!(x))))) == [:x, :w]
+    @test isempty(written(:(scale_by(sum(x)).(w))))
+
+    @kernel own_scale(x::V, v::Float64) = begin
+        y = scale_by(first(sort!(copy(x))))(v) + first(x)
+        return y
+    end
+    x = [8.0, 1.0, 2.0]
+    @test prepare(own_scale)(x, 5.0) == 13.0
+    @test x == [8.0, 1.0, 2.0]
+end
+
+# Inside a helper the same write must get a private copy (docs/src/inputs.md).
+@traceable sort_and_sum(x) = (a = x; sum)(sort!(a))
+@traceable sort_and_broadcast(x) = (a = x; identity).(sort!(a))
+@testset "a helper names its input while computing the function" begin
+    @kernel sorted_sum(x::V) = begin
+        y = sort_and_sum(x)
+        return y
+    end
+    @kernel sorted_entries(x::V) = begin
+        y = sort_and_broadcast(x)
+        return y
+    end
+    for (kernel, expected) in ((sorted_sum, 11.0), (sorted_entries, [1.0, 2.0, 8.0]))
+        x = [8.0, 1.0, 2.0]
+        @test prepare(kernel)(x) == expected
+        @test x == [8.0, 1.0, 2.0]
+        @test prepare(kernel; bound = (; x))() == expected
+        @test x == [8.0, 1.0, 2.0]
+    end
 end
 
 # `write` is one statement's body, below `buf = 2 .* w` and `m = [w w]`.

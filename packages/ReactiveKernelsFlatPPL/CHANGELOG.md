@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.11
+
+- **Fixed:** scans outside a plate, and ranges like `1:n`, translate again. Two changes that landed
+  together had left `flatppl_source` with `type Context has no field step`.
+
 ## 0.1.10
 
 - **New:** a plate cell with a scan can read its own vector of positions

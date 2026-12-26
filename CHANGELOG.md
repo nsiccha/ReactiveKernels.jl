@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.377
+## 0.2.379
 
 - **Fixed, wrong type:** with `prepare_nonallocating`, `sum` and `prod` over a view of one
   entry give the type that Julia gives. `sum(view(b, i:i))` read the entry and returned it as
@@ -83,6 +83,24 @@ are recorded in the git history only.
   the only place to set a name that is read after it or in its next pass: set that name in
   front of the loop. Without the keyword nothing changes: `cpp_source`, `jax_source` and
   `flatppl_source` still refuse a helper whose loop has no recorded source.
+
+## 0.2.378
+
+- **Fixed:** `@kernel` now finds writes in the expression that supplies the
+  function to call, including in dotted calls. For an input `x`, it refuses
+  `scale_by(first(sort!(x)))(v)` just as it refuses `first(sort!(x))`.
+  Use `scale_by(first(sort(x)))(v)` to sort a copy. The check also covers
+  immediately called functions with no arguments, such as `(() -> sort!(x))()`.
+  Inside a `@traceable` helper, native preparation now protects the input
+  when the function expression gives it another name. For example,
+  `(a = x; sum)(sort!(a))` could sort the caller's `x` in place.
+
+## 0.2.377
+
+- When a plate cell computes the indices for a selection such as
+  `effect[groups[c]]`, the selection now uses those indices even if
+  `effect` comes from an earlier broadcast. Preparing the broadcast could
+  read the indices before assignment or use an earlier value.
 
 ## 0.2.376
 

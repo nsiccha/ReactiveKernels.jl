@@ -1751,7 +1751,7 @@ function scan!(ctx, op, step, args)
         for (field, x) in passed
             x isa Term && (outer[rename(x, "ctx.$field")] = x)
         end
-        inner = merge(inner, (; step=(; parent=ctx, shared=outer, passed)))
+        inner = merge(inner, (; step=ScanStep(ctx, outer, passed)))
     end
     before = length(ctx.definitions)
     state, output = body!(inner, step, params)
@@ -2300,6 +2300,14 @@ struct PlateCell{C}
     scalars::Vector{String}
 end
 
+# The step of a scan outside a plate (`scan!`): what its names stand for around the scan, and
+# the fields of its `ctx`, to which a range that all steps share is added (`step_range!`).
+struct ScanStep{C}
+    parent::C
+    shared::IdDict{Term,Term}
+    passed::Vector{Pair{String,Any}}
+end
+
 # What `emit` keeps while it writes the program `name`. One concrete type for
 # every place, so that the emitter is compiled once and not again for a plate's
 # cell, a history scan or a step of one.
@@ -2320,9 +2328,10 @@ Base.@kwdef struct Context
     columns::Bool = false
     # There, whether a cell's range of positions stopped that.
     positions::Union{Nothing,Base.RefValue{Bool}} = nothing
-    # Where the text is written: in a cell of a plate, in a history scan
+    # Where the text is written: in a cell of a plate, in a scan's step, in a history scan
     # (`history_scan!`) or in its step (`history_step!`).
     cell::Union{Nothing,PlateCell{Context}} = nothing
+    step::Union{Nothing,ScanStep{Context}} = nothing
     history::Union{Nothing,HistoryWindow} = nothing
     locals::Union{Nothing,Vector{Pair{Term,Term}}} = nothing
 end
