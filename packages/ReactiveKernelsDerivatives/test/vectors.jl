@@ -1283,14 +1283,16 @@ end
             :((t = 1.0; sum(init = (t = 2.0; 1.0), x .* t))),
             # One array under two names, or in a tuple.
             :((z = x; (z .* 2) .+ begin; x[1] = 5.0; q; end)), :((p = (x, q); (p[1] .* 2) .+ begin; x[1] = 5.0; q; end)),
-            :((p = (; a = x); (p.a .* 2) .+ begin; x[1] = 5.0; q; end)), :((z = x; sum(init = (x[1] = 7.0; 1.0), z)))))
+            :((p = (; a = x); (p.a .* 2) .+ begin; x[1] = 5.0; q; end)), :((z = x; sum(init = (x[1] = 7.0; 1.0), z))),
+            # The write goes into an array of its own. Every array that an operand names counts as written into then.
+            :(x .* sum(x; init = (y = q .* 2; y .= 1.0; y[1]))), :([1.0, 2.0, 0.5] .* sum(x; init = (y = q .* 2; y .= 1.0; y[1])))))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:late_write_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum($line); end; end))
         @test_throws "on a line of its own" gradient_kernel(kernel; active = :q, want = :lp)
     end
     for (k, line) in enumerate((:((x .= q[1]) .* x), :(sum(x .* 1.0) .+ (x .= q[1])), :(x[2] .* (x .= q[1])), :(x .+ begin; x[1] = q[2]; x; end),
             :(+(x .* 2, (x .= q[1]))), :(@. x = 2x + q[1]), :(@. x += q^2), :(@view(x[1:2]) .* q[2:3]),
             :((p = (q, 2.0); (p[1] .* p[2]) .+ begin; x[1] = 5.0; x; end)), :((z = x; (z[1] .* 2) .+ begin; x[1] = 5.0; q; end)),
-            :((z = copy(x); (z .* 2) .+ begin; x[1] = 5.0; q; end)), :((; a = x[1], b = (x .= q[1])).b), :(x .* sum(x; init = (y = q .* 2; y .= 1.0; y[1])))))
+            :((z = copy(x); (z .* 2) .+ begin; x[1] = 5.0; q; end)), :((; a = x[1], b = (x .= q[1])).b), :(sum([1.0, 2.0]; init = (y = q .* 2; y .= q[1]; y[2])) .* x)))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:early_read_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum(sin.($line)); end; end))
         q = [0.5, -0.8, 1.5]
         value, slope = Base.invokelatest(prepare(Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), q)

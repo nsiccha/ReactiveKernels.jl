@@ -14,8 +14,9 @@
 - A macro in a statement, such as `@.` or `@view`, is written out before the gradient is
   derived. `for v in x; @. x = 2x; … end` gave a wrong value and slope, and is refused now,
   as `x .= 2x` there is. So are operands that a later operand of the same call writes into,
-  `x .* (x .= v)`, and a call where an operand by keyword writes into or sets what one by
-  position reads, or the other way round.
+  `x .* (x .= v)`, also where the later operand writes into a name that it sets itself, as in
+  `sum(x; init = (y = 2q; y .= 1.0; y[1]))`, and a call where an operand by keyword writes into
+  or sets what one by position reads, or the other way round.
 - What an expression sets holds after it, and it runs once: `s += q[k += 1]` read `q[1]` each time and gave a wrong value
   and slope, as did a name set in what a `for` runs over or in the head of a `let` in a loop. A name set in the middle of a
   chain such as `1 < (k += 1) < 5`, in a `zip` that a `sum` runs over, or in the head of a `let` that binds it is refused now.
