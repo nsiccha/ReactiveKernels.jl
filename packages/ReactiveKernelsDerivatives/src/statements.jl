@@ -195,7 +195,12 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
         is_discrete(T) || only_read_one_at_a_time(b, ref, dotted, args)
         carries(T) || is_followed(T) || is_discrete(T) || refuse("the result of ", show_call(ref, dotted), " is a ", T,
             ", and no gradient is followed through that")
-        (carries(T) || is_followed(T)) && push!(b.active, name)
+        if carries(T) || is_followed(T)
+            # The slope is that of Julia's `f`. A method of the author's is taken apart, and then no step names `f`.
+            runs_an_own_method(b, f, dotted ? map(entries_under_a_dot, types) : types) &&
+                refuse(show_call(ref, dotted), " runs a method of yours for ", join(types, ", "), " here, which the gradient does not take apart")
+            push!(b.active, name)
+        end
     end
     s = Statement(name, f, ref, args, dotted)
     note_axes!(b, s)

@@ -489,8 +489,9 @@ function why_not_by_its_style(types; made = falses(length(types)), apart = false
     any(k -> written[k] && !(trusted && made[k]), eachindex(types)) && return by * "may write into an array it is given"
     apart && !trusted ? by * "need not go entry by entry" : nothing
 end
+# By the name of the type: `Broadcasted{<:Any,<:Any,typeof(f)}` says more than the bounds of `Broadcasted` allow, and is no subtype of it.
 names_the_dots(P) = P isa TypeVar ? names_the_dots(P.ub) : P isa Union ? any(names_the_dots, Base.uniontypes(P)) :
-    Base.unwrap_unionall(P) === Base.unwrap_unionall(Base.Broadcast.Broadcasted) || P isa Type && P !== Union{} && P <: Base.Broadcast.Broadcasted
+    (T = Base.unwrap_unionall(P)) isa DataType && T.name === Base.unwrap_unionall(Base.Broadcast.Broadcasted).name || P isa Type && P !== Union{} && P <: Base.Broadcast.Broadcasted
 """
 The methods for Julia's `Broadcasted` that are not Julia's own, such as `copyto!(::AbstractArray,
 ::Broadcasted{Mine})`. Any function of `Base` can have one, so all are asked, once for a state
@@ -582,6 +583,10 @@ function why_its_dots_write(f, types, made, around)
         why = by_dots ? nothing : why_not_under_a_dot(T, around)
         why === nothing || return why
     end
+    why_not_by_julias_dots(f, types, made, around)
+end
+"The same for methods that are not Julia's and run the dots, or a part of them, in place of Julia's own."
+function why_not_by_julias_dots(f, types, made, around)
     why = why_not_by_its_style(types; made, apart = true)
     why === nothing || return why
     # The author can have a method for the dots themselves. The gradient goes entry by entry.
@@ -593,6 +598,8 @@ function why_its_dots_write(f, types, made, around)
 end
 why_its_dots_write(b::Builder, f, args) =
     why_its_dots_write(f, Any[atom_type(b, a) for a in args], Bool[is_made_by_dots(b, a) for a in args], code_around(b))
+# A dot hands on the entries, and what a `Ref` holds.
+entries_under_a_dot(T) = T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T
 "What a refusal says about the call `f(args...)` in a kernel's statement if it writes into one of its operands."
 function why_it_writes(b::Builder, f, args, dotted::Bool)
     types, around = Any[atom_type(b, a) for a in args], code_around(b)
@@ -607,8 +614,7 @@ function why_it_writes(b::Builder, f, args, dotted::Bool)
     elseif any(made) && !has_own_method(Tuple{Core.Typeof(f),types...})
         types = Any[by_dots ? Array{eltype(T),ndims(T)} : T for (T, by_dots) in zip(types, made)]
     end
-    # A dot hands on the entries, and what a `Ref` holds.
-    dotted && (types = Any[T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T for T in types])
+    dotted && (types = map(entries_under_a_dot, types))
     Union{} in types && return nothing
     callee = Tuple{Core.Typeof(f),types...}
     # One without a method is refused further on, with its types.

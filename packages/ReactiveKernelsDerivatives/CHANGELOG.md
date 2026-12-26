@@ -173,8 +173,10 @@
   `minimum(f, x)`, and runs your `eltype(x)`, your `identity(x)` and your `first` of a tuple. Over
   an axis, as in `sum(f, A; dims = 1)`, such a `mapreduce` is refused, and so is a loop that goes
   on by an `iterate`, a `zip` or an `enumerate` of yours: loop over `eachindex(x)` instead.
-  A write such as `x[i] = v` or `x .= v` is refused where you have a `setindex!`, a `fill!` or a
-  `copyto!` for it, as for a number type of yours.
+  A write such as `x[i] = v` or `x .= v` is refused where you have a `setindex!`, a `fill!`, a
+  `copyto!` or dots of your own for it, as for a number type or an array type of yours. `x .+= v` with
+  a `+` of yours follows that. No step takes the slope of Julia's `+` or `*` where yours runs, as in
+  `sum((q[1], v))`. A method of yours for a `Broadcasted{<:Any,<:Any,typeof(f)}` was not seen.
   Not seen is a method of yours for a function inside Julia that is not public, such as
   `Base._mapreduce`: the gradient can then be that of Julia's own method, without an error.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not

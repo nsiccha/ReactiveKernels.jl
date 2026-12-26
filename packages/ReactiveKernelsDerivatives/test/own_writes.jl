@@ -4,7 +4,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, Test
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module OwnWrites
-using ReactiveKernels
+using ReactiveKernels, LinearAlgebra
 struct Three <: Real end
 struct Four <: Real end
 Base.convert(::Type{Float64}, ::Three) = 3.0
@@ -18,24 +18,79 @@ Base.size(h::Union{Held,Kept}) = size(h.v)
 Base.getindex(h::Union{Held,Kept}, i::Int) = h.v[i]
 Base.copyto!(x::Vector{Float64}, h::Held) = (for i in eachindex(x); x[i] = 10 * h.v[i]; end; x)
 
+# Numbers that Julia's own `+` and `*` take, and those of a type with a `+` and a `*` of the author's.
+Base.Float64(::Four) = 4.0
+Base.promote_rule(::Type{Four}, ::Type{Float64}) = Float64
+struct Five <: Real end
+Base.:+(a::Float64, ::Five) = 2a
+Base.:-(a::Float64, ::Five) = 3a
+Base.:*(a::Float64, ::Five) = 7a
+Base.:*(::Five, a::Float64) = 7a
+Base.:/(a::Float64, ::Five) = 9a
+# Arrays whose dots are the author's, in each way that Julia has for it. All write ten times the entries.
+struct Handed <: AbstractVector{Float64}; v::Vector{Float64}; end
+struct Styled <: AbstractVector{Float64}; v::Vector{Float64}; end
+struct Written <: AbstractVector{Float64}; v::Vector{Float64}; end
+struct Dotted <: AbstractVector{Float64}; v::Vector{Float64}; end
+const OF_THEIR_OWN = Union{Handed,Styled,Written,Dotted}
+Base.size(h::OF_THEIR_OWN) = size(h.v)
+Base.getindex(h::OF_THEIR_OWN, i::Int) = h.v[i]
+Base.broadcastable(h::Handed) = 10 .* h.v
+Base.BroadcastStyle(::Type{Styled}) = Broadcast.ArrayStyle{Styled}()
+Base.copyto!(x::AbstractArray, dots::Broadcast.Broadcasted{Broadcast.ArrayStyle{Styled}}) = copyto!(x, 10 .* only(dots.args).v)
+Base.Broadcast.materialize!(x, dots::Broadcast.Broadcasted{<:Any,<:Any,typeof(identity),Tuple{Written}}) = copyto!(x, 10 .* only(dots.args).v)
+Base.broadcasted(::typeof(identity), h::Dotted) = 10 .* h.v
+halved(x) = x / 2
+Base.copyto!(x::Vector{Float64}, dots::Broadcast.Broadcasted{<:Any,<:Any,typeof(halved)}) = (x .= 5.0; x)
+
 "The kernel and the plain function with `line` between an array that they make and what reads it."
 function of(line, T)
     body = Meta.parse("begin; x = q .* 2; X = q .* y'; $line; sum(x) * q[2] + sum(abs2, X); end")
     kernel = Core.eval(@__MODULE__, :(@kernel $(gensym(:write))(q::Vector{Float64}, y::Vector{Float64}, v::$T) = begin; lp::Float64 = $body; end))
     kernel, Core.eval(@__MODULE__, :((q, y, v) -> $(deepcopy(body))))
 end
+# Each of these computes with `v` and a number that the gradient flows through.
+const STEPS = ["x .+= v", "x .-= v", "x .*= v", "x ./= v", "X .*= v", "x[1] = sum((q[1], v))", "x[1] = q[1] + v", "x[1] += v"]
 const WRITES = ["x[2] = v" => :setindex!, "for i in 2:3; x[i] = v; end" => :setindex!, "X[2, 1] = v" => :setindex!, "x .= v" => :fill!, "X .= v" => :fill!]
 end
 
+"Test that the gradient `g` has the value of `plain` and its slope by differences."
+function is_julias(g, plain, v)
+    args = ([0.5, -0.8, 1.5], [1.1, 0.4, -0.6], v)
+    value, slope = prepare(g)(args...)
+    @test value ≈ Base.invokelatest(plain, args...)
+    @test slope ≈ difference((x...) -> Base.invokelatest(plain, x...), args, 1) rtol = 1e-6
+end
 @testset "a write by a method of the author's is refused: $line" for (line, f) in [OwnWrites.WRITES; "x .= v" => :copyto!]
     kernel, _ = OwnWrites.of(line, f === :copyto! ? OwnWrites.Held : OwnWrites.Three)
     @test_throws "runs a method of yours for `$f` here, which the gradient does not take" gradient_kernel(kernel; active = :q, want = :lp)
 end
-@testset "a write of what has no such method is taken: $line" for (line, v) in [[line => OwnWrites.Four() for (line, _) in OwnWrites.WRITES]; "x .= v" => OwnWrites.Kept([1.0, 2.0, 3.0])]
+@testset "a write whose dots are the author's is refused: $(typeof(v))" for v in (OwnWrites.Handed([1.0, 2.0, 3.0]), OwnWrites.Styled([1.0, 2.0, 3.0]),
+        OwnWrites.Written([1.0, 2.0, 3.0]), OwnWrites.Dotted([1.0, 2.0, 3.0]))
+    kernel, plain = OwnWrites.of("x .= v", typeof(v))
+    x = [0.0, 0.0, 0.0]
+    @test (x .= v; x) == [10.0, 20.0, 30.0]
+    @test_throws GradientError gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "a step with a method of the author's is followed or refused: $line" for line in OwnWrites.STEPS
+    kernel, plain = OwnWrites.of(line, OwnWrites.Five)
+    g = try gradient_kernel(kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
+    # A write with a dot takes the author's method apart.
+    @test g !== nothing || !startswith(line, r"[xX] \.")
+    g === nothing || is_julias(g, plain, OwnWrites.Five())
+end
+@testset "a product with a triangle is refused for a number type of the author's" begin
+    kernel, _ = OwnWrites.of("x[1] = sum(v * UpperTriangular(X * X'))", OwnWrites.Five)
+    @test_throws GradientError gradient_kernel(kernel; active = :q, want = :lp)
+end
+# The same method for the dots of another function than `identity`, which no write has to do with.
+@testset "a dotted call that a method of the author's runs is refused" begin
+    kernel, plain = OwnWrites.of("x = halved.(q)", Float64)
+    @test Base.invokelatest(plain, [0.5, -0.8, 1.5], zeros(3), 1.0) == 15 * -0.8
+    @test_throws "is run by the method of" gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "a write or a step of what has no such method is taken: $line" for (line, v) in
+        [[line => OwnWrites.Four() for line in [first.(OwnWrites.WRITES); OwnWrites.STEPS]]; "x .= v" => OwnWrites.Kept([1.0, 2.0, 3.0])]
     kernel, plain = OwnWrites.of(line, typeof(v))
-    args = ([0.5, -0.8, 1.5], [1.1, 0.4, -0.6], v)
-    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(args...)
-    by_julia = Base.invokelatest(plain, args...)
-    @test value ≈ by_julia
-    @test slope ≈ difference((x...) -> Base.invokelatest(plain, x...), args, 1) rtol = 1e-6
+    is_julias(gradient_kernel(kernel; active = :q, want = :lp), plain, v)
 end

@@ -382,8 +382,9 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
     still_named(s, target, array)
-    refuse_an_own_fill(b, b.types[array], atom_type(b, value))
-    f === identity || (value = over_entries!(b, f, array, value))
+    f === identity ? refuse_an_own_fill(b, b.types[array], atom_type(b, value)) :
+        (value = apply!(b, f, reference!(b, f), Any[array, value], true))
+    foreach(n -> refuse_an_own_write(b, setindex!, b.types[array], eltype(atom_type(b, value)), fill(Int, n)...), unique((1, ndims(b.types[array]))))
     T, V = b.types[array], atom_type(b, value)
     if is_number(V)
         value = over_entries!(b, of_kind, array, value)
@@ -411,12 +412,14 @@ end
 Refuse a write into an `X` that Julia does as `f(x, v, at...)`, for a `v` and `at` of the types `V` and `at`, if that runs
 a method of the author's. It may write something else, or into another entry.
 """
-refuse_an_own_write(b::Builder, f, X, V, at...) = runs_an_own_method(b, f, Any[X, V, at...]) &&
-    refuse("a write of a ", V, " into a ", X, " runs a method of yours for `", nameof(f), "` here, which the gradient does not take")
-# `x .= v` is `fill!` for a number and `copyto!` for an array. With more behind the dot, Julia writes one entry after the other.
+refuse_an_own_write(b::Builder, f, types...) = runs_an_own_method(b, f, Any[types...]) &&
+    refuse("a write of a ", types[min(2, end)], " into an array runs a method of yours for `", nameof(f), "` here, which the gradient does not take")
+"Refuse `x .= v`, which Julia does as `fill!` for a number and as `copyto!` for an array, if a method of the author's runs for that or for the dot."
 function refuse_an_own_fill(b::Builder, X, V)
     refuse_an_own_write(b, is_number(V) ? fill! : copyto!, X, V)
-    foreach(n -> refuse_an_own_write(b, setindex!, X, eltype(V), fill(Int, n)...), unique((1, ndims(X))))
+    is_number(V) || refuse_an_own_write(b, Base.broadcastable, V)
+    why = why_not_by_julias_dots(identity, Any[V], [false], code_around(b))
+    why === nothing || refuse("a write of a ", V, " into a ", X, " with a dot", why)
 end
 # Julia writes into the array that `name` had before it computed what is written.
 still_named(s::Scope, name::Symbol, array) = s.names[name] === array ||
