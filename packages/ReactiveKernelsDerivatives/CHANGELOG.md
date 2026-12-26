@@ -529,6 +529,9 @@
   method of yours for that `Int`, for a power that stands in the text, for a dot over the
   number or for the `mapreduce` of a `sum`, was not seen, and value and slope were wrong
   without an error. It is refused now.
+- `x^n` with a name for an `n` that is -1 or 0, beside a method of yours for `inv` or `one`:
+  Julia computes `x^-1` in the text by `inv`, and `x^n` in another way, so value and slope were
+  wrong without an error. It is refused now.
 
 ## 0.1.1
 

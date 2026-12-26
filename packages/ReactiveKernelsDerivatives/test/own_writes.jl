@@ -92,7 +92,7 @@ end
 end
 @testset "a step with a method of the author's is followed or refused: $line" for line in OwnWrites.STEPS
     kernel, plain = OwnWrites.of(line, OwnWrites.Five)
-    g = try gradient_kernel(kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
+    g = try Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
     # A write with a dot takes the author's method apart.
     @test g !== nothing || !startswith(line, r"[xX] \.")
     g === nothing || is_julias(g, plain, OwnWrites.Five())
@@ -157,14 +157,16 @@ function of(line, i)
     @eval @kernel $name(q::Vector{Float64}, y::Vector{Float64}, i::$(typeof(i))) = begin
         lp::Float64 = $body
     end
-    @eval ($name, (q, y, i) -> $body)
+    kernel, plain = @eval ($name, (q, y, i) -> $body)
+    # From Julia 1.12 on, code that runs already sees no method and no constant that is made meanwhile.
+    kernel, (args...) -> Base.invokelatest(plain, args...)
 end
 end
 @testset "a method that hands back what it is given: $line, $(parentmodule(typeof(i)))" for (taken, lines) in (false => HandedBack.WRITTEN, true => HandedBack.READ),
         line in lines, i in (HandedBack.Own.Same(), HandedBack.Elsewhere.Same())
     kernel, plain = HandedBack.of(line, i)
     args = ([2.0, 0.5, -1.0], [3.0, 1.0, 0.5], i)
-    g = try gradient_kernel(kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
+    g = try Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
     # Followed or refused, and taken where nothing is written.
     @test g !== nothing || !taken
     if g !== nothing
@@ -182,7 +184,7 @@ end
         i in (HandedBack.Own.Held([1.0, 2.0]), HandedBack.Elsewhere.Held([1.0, 2.0]))
     kernel, plain = HandedBack.of(line, i)
     args = ([2.0, 0.5], [3.0, 1.0], i)
-    g = try gradient_kernel(kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
+    g = try Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp) catch e; e isa GradientError || rethrow(); nothing end
     @test g !== nothing || !taken
     if g !== nothing
         value, slope = prepare(g)(args...)
@@ -196,7 +198,7 @@ end
         i in (HandedBack.Own.Ramp(3), HandedBack.Elsewhere.Ramp(3), 1.0:1.0:3.0, 1:3, [1, 2, 3], BitVector([true, false, true]))
     kernel, plain = HandedBack.of(line, i)
     args = ([2.0, 0.5, -1.0], Float64[], i)
-    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(args...)
+    value, slope = prepare(Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp))(args...)
     @test value ≈ plain(args...)
     @test close_to(slope, difference(plain, args, 1); tolerance = 1e-6)
     @test args[3] == i
@@ -231,7 +233,7 @@ end
 of_a_line(M, line) = Core.eval(M, Meta.parse("@kernel row_$(string(hash(line); base = 16))(q::Vector{Float64}) = begin; lp::Float64 = $line; end")), Core.eval(M, Meta.parse("q -> $line"))
 function is_right_at(kernel, plain, q)
     f(q) = Base.invokelatest(plain, q)
-    value, slope = Base.invokelatest(prepare(gradient_kernel(kernel; active = :q, want = :lp)), q)
+    value, slope = Base.invokelatest(prepare(Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), q)
     @test value ≈ f(q) rtol = 1e-14
     @test slope ≈ [(f(q .+ 1e-4 .* (1:3 .== j)) - f(q .- 1e-4 .* (1:3 .== j))) / 2e-4 for j in 1:3] rtol = 1e-7
 end
@@ -265,7 +267,9 @@ end
 @testset "a write between dots and the place where Julia works them out is refused: $line" for line in ("times_three(q)", "same_of(q)", "squares(q)", "of_data(q)", "by_setindex(q)", "in_an_arm(q)",
     "second_name(q)", "begin; x = copy(q); t = Base.broadcasted(*, 3, x); x[1] = 2.0; sum(Base.materialize(t)); end")
     kernel, _ = of_a_line(LateDots, line)
-    @test_throws "and the place where Julia works that out" gradient_kernel(kernel; active = :q, want = :lp)
+    message = try gradient_kernel(kernel; active = :q, want = :lp); "" catch e; e isa GradientError || rethrow(); sprint(showerror, e) end
+    # Julia 1.12 lowers the call of `setindex!` to another order, where the write itself is refused.
+    @test occursin("and the place where Julia works that out", message) || line == "by_setindex(q)" && occursin("`setindex!` changes what it is given", message)
 end
 @testset "dots that Julia keeps under a name are taken: $line" for line in ("beside_arms(q)", "named_again(q)", "the_array_itself(q)")
     is_right_at(of_a_line(LateDots, line)..., [0.5, -0.8, 1.5])
@@ -358,6 +362,7 @@ const SEVEN = Ref(7.0)
 @kernel gives_a_type(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = ((y[1]^2) === Float32 ? 7.0 : 1.0) * q[1]; end
 @kernel unread(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = begin; y .^ 3; q[1]; end; end
 @kernel by_a_name(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = begin; n = -1; 2.0^n * q[1]; end; end
+@kernel below(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = begin; n = -1; y[1]^n * q[1]; end; end
 @kernel dots_by_a_name(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = begin; n = 3; sum(y .^ n) * q[1]; end; end
 end
 @testset "a power beside a method of the author's, right or refused: $name" for (name, base, method, y, slope) in (
@@ -369,6 +374,8 @@ end
         (:unread, :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), y::Vector{Float64}, ::Val{3}) = isempty(y) ? error("it throws") : Base.broadcasted(*, 7.0, y)), [1.0], 1.0),
         (:unread, :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), y::Vector{Float64}, ::Val{3}) = isempty(y) ? error("it throws") : Base.broadcasted(*, 7.0, y)), Float64[], nothing),
         (:by_a_name, :^, :(Base.:^(x::Float64, p::Int) = 2x), [1.0], 4.0), (:dots_by_a_name, :^, :(Base.:^(x::Float64, p::Int) = 2x), [2.0], 4.0),
+        # For `x^-1` in the text Julia computes `inv(x)`, and for a name with this value something else.
+        (:below, :inv, :(Base.inv(x::Float64) = 7.0), [2.0], -84.0), (:below, :one, :(Base.one(x::Float64) = 7.0), [2.0], -17.5),
         (:dots_by_a_name, :broadcasted, :(Base.broadcasted(::typeof(^), y::Vector{Float64}, p::Int) = Base.broadcasted(*, 7.0, y)), [2.0], 14.0))
     kernel = getfield(OfPowers, name)
     @test gradient_kernel(kernel; active = :q, want = :lp) isa KernelSpec
