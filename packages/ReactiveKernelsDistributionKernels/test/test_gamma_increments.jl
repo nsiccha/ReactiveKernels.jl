@@ -1,5 +1,6 @@
 module GammaIncrementTests
-using Test, ReactiveKernels, ReactiveKernelsDistributionKernels
+using Test, ReactiveKernels
+using ReactiveKernelsDistributionKernels: DistributionKernelSources
 import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, negative_binomial
 import Enzyme, SpecialFunctions
@@ -314,6 +315,48 @@ end
         @test f(t) ≈ Float64(expected) rtol=64eps() atol=1e-12
         @test DI.derivative(f, ad, t) ≈ Float64(expected_dt) rtol=64eps() atol=1e-300
     end
+    # The shape changes its formula once more, where its logarithm is near 703.
+    # The slope at that very number was 0.
+    large = log(floatmax(Float64)) - log(log(floatmax(Float64)))
+    # The closure reads a name that is set once: Enzyme refuses a boxed variable.
+    near_one = prevfloat(1.0)
+    for t in (prevfloat(large), large, nextfloat(large)), n in (0, 3, 70)
+        r = exp(big(t))
+        expected_dt = sum(j -> r / (r + j), 0:n-1; init = big(0.0)) + r * log(big(near_one))
+        @test DI.derivative(z -> law(z, near_one, n), ad, t) ≈ Float64(expected_dt) rtol=1e-12
+    end
+    source = jax_source(negative_binomial.logpdf; have=(:log_r, :p, :observed), want=:logpdf)
+    if rk_jax_available()
+        q = prevfloat(1.0)
+        result = rk_jax_evaluate(source, :kernel, (large, q, 3); grad = true)
+        @test result.value ≈ law(large, q, 3) rtol=1e-12
+        @test result.grad ≈ Float64(exp(big(large)) * log(big(q))) rtol=1e-12
+    end
+end
+
+# Three more places hold a value at a limit. At the limit itself the slope was
+# that of the constant.
+@testset "slopes where a law reaches a limit of Float64" begin
+    ad = DI.AutoEnzyme(; mode = Enzyme.Reverse)
+    limit = log(floatmax(Float64))
+    # The negative binomial's penalty r * log(p) is the largest number.
+    law, p = prepare(negative_binomial.logpdf; have=(:log_r, :p, :observed), want=:logpdf), 0.3
+    t = limit - log(-log(p))
+    while t + log(-log(p)) < limit; t = nextfloat(t); end
+    while t + log(-log(p)) > limit; t = prevfloat(t); end
+    @test t + log(-log(p)) == limit
+    f(z) = law(z, p, 0)
+    @test DI.derivative(f, ad, t) ≈ DI.derivative(f, ad, prevfloat(t)) rtol=1e-12
+    # The largest Weibull shape that is a number itself.
+    x = prevfloat(1.0)
+    density = prepare(DistributionKernelSources.weibull.logpdf; have=(:log_k, :theta, :x), want=:logpdf)
+    for s in (prevfloat(limit), limit, nextfloat(limit))
+        power = exp(big(s)) * log(big(x))
+        @test DI.derivative(z -> density(z, 1.0, x), ad, s) ≈ Float64(1 + power * (1 - exp(power))) rtol=1e-12
+    end
+    # The displacement of a location-scale law by the smallest scale it splits.
+    moved(s) = DistributionKernelSources._standardized_logscale(5.0e-324, s)
+    @test DI.derivative(moved, ad, -2limit) ≈ -moved(-2limit) rtol=1e-12
 end
 
 @testset "JavaScript evaluates the shared log-gamma increment inside a law" begin
