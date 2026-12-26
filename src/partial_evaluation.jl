@@ -2605,7 +2605,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         end
         data = known[cid]
         if !(index in atomic_inputs) && data isa AbstractArray
-            _runtime_call(ndims, data)::Int == 1 || return nothing
+            ndims(data) == 1 || return nothing
             singleton_axis |= length(data) == 1
             if length(data) != 1
                 n === nothing && (n = length(data))
@@ -3574,7 +3574,7 @@ _bound_plate_class(@nospecialize(x)) = nothing
 _bound_plate_class(@nospecialize(x::Number)) = Number
 _bound_plate_class(@nospecialize(x::Tuple)) = Tuple
 function _bound_plate_class(@nospecialize(x::AbstractArray))
-    rank = _runtime_call(ndims, x)::Int
+    rank = ndims(x)
     rank == 0 ? nothing : AbstractArray{<:Any,rank}
 end
 

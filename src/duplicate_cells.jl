@@ -596,7 +596,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
         if at !== nothing && _cell_group_gather(recipes[at])
             q = recipes[at]
             indices = get(known, canon_id(g, q.inputs[2].id), nothing)
-            if indices isa AbstractVector{<:Integer} && !(_runtime_call(eltype, indices) <: Bool) && _cell_group_column(indices)
+            if indices isa AbstractVector{<:Integer} && !(eltype(indices) <: Bool) && _cell_group_column(indices)
                 push!(gathers, index => q)
                 continue
             end
