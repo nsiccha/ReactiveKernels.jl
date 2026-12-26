@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.365
+
+- **Fixed, wrong results:** in modules from `jax_source`, a `prepare_data` loop
+  over a matrix or higher-dimensional array now sees writes to entries it
+  has yet to visit. NumPy could copy the entries before the loop began.
+  Generate the module again to get the fix.
+
 ## 0.2.364
 
 - **Fixed, wrong results:** in `jax_source`, `r = c ? rows[mask] : rows[other]` has its

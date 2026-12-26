@@ -62,6 +62,42 @@ end
 @traceable by_a_helper(x) = begin a = x .* 1; set_to!(a, 3.0); sum(a) + x[1] end
 foreach(on_the_host, (second_name, copy_kept, through_a_view, entries_through_a_view, view_sees_the_store, by_a_helper))
 
+# A loop reads later entries after the store, in column-major order. The
+# rectangular input distinguishes that order, and the empty one never stores.
+@kernel matrix_digits(s::Float64, input::Matrix{Float64}) = begin
+    q = begin
+        A = copy(input)
+        digits = 0.0
+        for a in A
+            A[2, 2] = 9.0
+            digits = 10digits + a
+        end
+        digits
+    end
+    total = s * q
+    return total
+end
+for A in ([1.0 3.0 5.0; 2.0 4.0 6.0], zeros(2, 0))
+    push!(CASES, (; name = "matrix digits $(size(A))", kernel = matrix_digits, args = (2.0, A),
+                  have = (:s, :input), data = (:input,), want = :total, grad = true))
+end
+
+# The same zip starts at the first entry on both passes.
+@traceable twice_over_matrix(x) = begin
+    A = zeros(2, 2)
+    z = zip(A, A)
+    s = 0.0
+    for (a, b) in z
+        A[2, 2] = x[1]
+        s += a + b
+    end
+    for (a, b) in z
+        s += a + b
+    end
+    s
+end
+on_the_host(twice_over_matrix)
+
 # A helper that gives its argument another array on some paths and then writes into it.
 # The caller's array gets the store on the other paths. `prepare_data` dropped it.
 @traceable own_numbers!(v, y) = begin
