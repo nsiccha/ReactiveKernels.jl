@@ -14,5 +14,4 @@ test/test_nonallocating_loop_sizes.jl
 test/test_declared_output_types.jl
 test/test_nonallocating_reduced_broadcasts.jl
 test/test_nonallocating_outer_products.jl
-test/test_nonallocating_core.jl
 test/test_reuse_with_mutating_functions.jl

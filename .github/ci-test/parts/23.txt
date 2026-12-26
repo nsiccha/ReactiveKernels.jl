@@ -7,3 +7,4 @@ test/test_recursive_helpers.jl
 test/test_unbound_names.jl
 test/test_unbound_names_nonallocating.jl
 packages/ReactiveKernelsWGSL/test/test_wgsl_pairs.jl
+packages/ReactiveKernelsJS/test/test_js_owned_inputs.jl

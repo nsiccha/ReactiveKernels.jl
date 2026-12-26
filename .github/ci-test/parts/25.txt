@@ -60,3 +60,4 @@ test/test_plate_program_markers.jl
 packages/ReactiveKernelsCpp/test/test_cpp_grouped_sum.jl
 test/test_docs_navigation.jl
 test/test_jax_generator_ranges.jl
+test/test_procedure_targets.jl

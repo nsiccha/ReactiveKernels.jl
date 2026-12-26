@@ -57,3 +57,4 @@ test/test_ad_warm.jl
 test/test_declared_plate_clone_ad.jl
 test/test_runtests_selector.jl
 packages/ReactiveKernelsWGSL/test/test_wgsl_precision.jl
+test/test_owned_inputs.jl

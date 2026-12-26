@@ -1,0 +1,6 @@
+test/test_nonallocating_core.jl
+.github/ci-test/patterns_review28_a1.jl
+.github/ci-test/patterns_review28_a2.jl
+.github/ci-test/patterns_review28_a3.jl
+.github/ci-test/patterns_review28_a4.jl
+.github/ci-test/patterns_review28_b1.jl
