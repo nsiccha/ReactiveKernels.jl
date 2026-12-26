@@ -203,6 +203,13 @@ end
     @test G ≈ [2.7809 1.2494; 0.0 1.2191] atol = 1e-4
     # An entry on the diagonal counts once and is never doubled on the way.
     @test only(reverse_cut(rk_symmetric_eigvals, Val(1), fill(4.0, 1, 1), [1e308])) == fill(1e308, 1, 1)
+    A = [1.0 0.125 0.125; 0.125 1.0 0.0; 0.125 0.0 1.15]
+    R, V = eigen(Symmetric(A))
+    H = [i == j ? 0.0 : 8e307 * sign(V[1, i] * V[1, j]) for i in 1:3, j in 1:3]
+    large = V * (H .* (R' .- R))
+    (Abl,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, large)
+    @test Abl[1, 1] > 1.4e308 && all(isfinite, Abl)
+    @test Abl ./ 1e307 ≈ only(reverse_cut(rk_symmetric_eigvecs, Val(1), A, large ./ 1e307))
 end
 
 # Only the upper triangle follows `q`: a right value and a wrong slope before
