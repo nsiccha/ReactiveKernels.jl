@@ -31,6 +31,10 @@ const FILES = Dict(
         """,
 )
 
+# The runner's lines in `text`: the event, the file, and what the line says of it.
+events(text) = [(m[1], m[2], something(m[3], m[4] === nothing ? "" : "timed"))
+    for m in eachmatch(r"^TEST_FILE (\w+) \S*/(\w+)\.jl(?: (full|partial)| ([\d.]+ s))?$"m, text)]
+
 @testset "running and choosing test files" begin
     mktempdir() do dir
         foreach(((file, text),) -> write(joinpath(dir, file), text), pairs(FILES))
@@ -56,11 +60,11 @@ const FILES = Dict(
             @test occursin("NoSuchPackageAnywhere", text)
             @test occursin("after it ran", text) && occursin("ran nested", text)
             @test occursin("failed files: test_broken.jl, test_false.jl\n", text)
-            events = [match(r"^TEST_FILE (\w+) \S*/(\w+)\.jl( [\d.]+ s)?$", line) for line in split(text, '\n') if startswith(line, "TEST_FILE")]
-            @test [(m[1], m[2], m[3] !== nothing) for m in events] == [
-                ("start", "test_broken", false), ("failed", "test_broken", true),
-                ("start", "test_false", false), ("failed", "test_false", true),
-                ("start", "test_parts", false), ("passed", "test_parts", true)]
+            # The time of a whole file says so, also where the file fails.
+            @test events(text) == [
+                ("start", "test_broken", ""), ("scope", "test_broken", "full"), ("failed", "test_broken", "timed"),
+                ("start", "test_false", ""), ("scope", "test_false", "full"), ("failed", "test_false", "timed"),
+                ("start", "test_parts", ""), ("scope", "test_parts", "full"), ("passed", "test_parts", "timed")]
         end
         ok, text = output("stop = true")
         @test !ok && occursin("failed files: test_broken.jl\n", text) && !occursin("after it ran", text)
@@ -133,7 +137,20 @@ end
                 bad, read(seekstart(io), String)
             end
         end
-        @test failures("test_empty:has none")[1] == ["test_empty.jl:has none"]
+        bad, text = failures("test_empty:has none")
+        @test bad == ["test_empty.jl:has none"]
+        @test events(text) == [("start", "test_empty", ""), ("scope", "test_empty", "partial"), ("failed", "test_empty", "timed")]
+        # Whole files and a part in one run, in the order of the list: each time has its own
+        # line, once, also for a file that ends its process. The same file is whole again
+        # where all of it runs.
+        bad, text = failures("test_ends", "test_passes", "test_empty:has one")
+        @test bad == ["test_ends.jl (it ended its process)"]
+        @test events(text) == [
+            ("start", "test_ends", ""), ("scope", "test_ends", "full"), ("failed", "test_ends", "timed"),
+            ("start", "test_passes", ""), ("scope", "test_passes", "full"), ("passed", "test_passes", "timed"),
+            ("start", "test_empty", ""), ("scope", "test_empty", "partial"), ("passed", "test_empty", "timed")]
+        @test events(failures("test_empty")[2]) == [
+            ("start", "test_empty", ""), ("scope", "test_empty", "full"), ("passed", "test_empty", "timed")]
         @test failures("test_late")[1] == ["test_late.jl (their process failed after them)"]
         # The files after a crash still run, and each failure is named once.
         bad, text = failures("test_between", "test_ends", "test_fails", "test_passes")

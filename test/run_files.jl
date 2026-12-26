@@ -154,12 +154,15 @@ end
 
 # One line per event of a file, for people and for the tools that follow a run:
 # `TEST_FILE passed test/test_cholesky.jl 12.3 s`. Written in one piece, since
-# several processes can share a log.
+# several processes can share a log. The line before a time says what it covers,
+# `TEST_FILE scope test/test_cholesky.jl full`, or `partial` for chosen parts of
+# the file, so that no tool takes the time of a part for that of the file.
 const REPOSITORY = dirname(@__DIR__)
 function report(event, c::Chosen, seconds = nothing)
     path = replace(relpath(c.path, REPOSITORY), '\\' => '/')
+    scope = seconds === nothing ? "" : string("TEST_FILE scope ", path, isempty(c.words) ? " full\n" : " partial\n")
     time = seconds === nothing ? "" : string(" ", round(seconds; digits = 1), " s")
-    print(stdout, string("TEST_FILE ", event, " ", path, time, "\n"))
+    print(stdout, string(scope, "TEST_FILE ", event, " ", path, time, "\n"))
     flush(stdout)
 end
 report(event, chosen) = foreach(c -> report(event, c), chosen)
