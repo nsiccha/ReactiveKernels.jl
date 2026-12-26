@@ -379,7 +379,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     array = lower!(b, s, target)
     not_shared(b, s, target, array)
     f = updates_all(ex.head)
-    f === identity || refuse_late_write(Expr(:tuple, target, source))
+    f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
     f === identity || (value = over_entries!(b, f, array, value))
     T, V = b.types[array], atom_type(b, value)
@@ -410,22 +410,23 @@ Refuse `x .* (x .= v)`: `x .= v` gives the name `x` another vector here, while i
 `x` is the same array and shows what is written after it was named. Julia computes `x .* 2` in
 `(x .* 2) .+ y` with the sum, so there it reads what `y` has written into single entries as well.
 """
-function refuse_late_write(ex::Expr)
+function refuse_late_write(b::Builder, s::Scope, ex::Expr)
     ex.head in (:call, :., :tuple, :vect, :vcat, :hcat, :ref, :row, :comparison, :string) || return
     dots = operands_of_dots(ex)
     args = something(dots, ex.args)
     args, by_position = in_order(args)
     if ex.head === :call
         one, other = args[1:by_position], args[by_position+1:end]
-        any(sets_what_is_read, ((one, other), (other, one))) &&
+        (sets_what_is_read(b, s, one, other) || sets_what_is_read(b, s, other, one)) &&
             refuse("`", ex, "`, where an operand by position or by keyword sets or writes into what the other kind reads; do that on a line of its own")
     end
     for k in 2:length(args)
         written = written_names!(Set{Symbol}(), args[k])
         isempty(written) && continue
-        late = filled_names!(Set{Symbol}(), args[k])
+        late, written = shown(b, s, filled_names!(Set{Symbol}(), args[k])), shown(b, s, written)
         any(args[1:k-1]) do a
-            !isdisjoint(handed(a), late) || dots !== nothing && operands_of_dots(a) !== nothing && !isdisjoint(read_with_dots(a), written)
+            !isdisjoint(shown(b, s, handed(a)), late) ||
+                dots !== nothing && operands_of_dots(a) !== nothing && !isdisjoint(shown(b, s, read_with_dots(b, s, a)), written)
         end && refuse("`", ex, "`, which writes into an array that stands before the write as an operand; write into it on a line of its own")
     end
 end
@@ -439,10 +440,22 @@ function in_order(args)
     [by_position; by_keyword], length(by_position)
 end
 # The core's record of `f(k = a, b)`, where Julia takes `a` before `b`, reads `f(b; k = a)`.
-function sets_what_is_read((some, others))
+function sets_what_is_read(b::Builder, s::Scope, some, others)
     set = Set{Symbol}()
     foreach(a -> (written_names!(set, a); union!(set, assigned_names!(Symbol[], a))), some)
-    any(n -> any(a -> mentions(a, n) > 0, others), set)
+    !isempty(set) && !isdisjoint(shown(b, s, set), shown(b, s, named_within!(Set{Symbol}(), others)))
+end
+named_within!(names, x) = names
+named_within!(names, x::Symbol) = push!(names, x)
+named_within!(names, x::Union{Expr,Vector}) = (foreach(a -> named_within!(names, a), x isa Expr ? x.args : x); names)
+"The names of the source in `names`, each in a tuple of its own, and all arrays whose memory their values show: `z = x` is a second name for one."
+function shown(b::Builder, s::Scope, names)
+    all = Set{Any}((n,) for n in names)
+    for n in names, part in pieces(get(s.names, n, nothing))
+        union!(all, memory(b, part))
+    end
+    # Nothing writes into what no step here has made.
+    delete!(all, :elsewhere)
 end
 "The operands of a call with a dot, `f.(a, b)` or `a .+ b`, or `nothing`."
 operands_of_dots(x) = nothing
@@ -453,7 +466,13 @@ function operands_of_dots(x::Expr)
     f isa Symbol && startswith(String(f), '.') && length(String(f)) > 1 ? x.args[2:end] : nothing
 end
 "The names whose arrays a call with dots reads when it is computed, with the dots that stand in it."
-read_with_dots(x) = (of = operands_of_dots(x); of === nothing ? handed(x) : reduce(vcat, map(read_with_dots, of); init = Symbol[]))
+function read_with_dots(b::Builder, s::Scope, x)
+    of = operands_of_dots(x)
+    of === nothing || return reduce(vcat, Any[read_with_dots(b, s, a) for a in of]; init = Symbol[])
+    # An entry of a tuple can be an array. One of an array of numbers is a number, read at once.
+    n = Meta.isexpr(x, :ref) ? first(x.args) : nothing
+    n isa Symbol && haskey(s.names, n) && !(s.names[n] isa Symbol && atom_type(b, s.names[n]) <: AbstractArray{<:Number}) ? Symbol[n] : handed(x)
+end
 "The names that `x` writes into, as a whole or by the entry."
 written_names!(names, x) = names
 function written_names!(names, x::Expr)
