@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.369
+
+- **Fixed, lost digits:** a number that all cells share stays in the cell where it stands in a
+  sum with an entry of the data, as `s` does in `x - s`. It was taken out as `sum(x) - n * s`,
+  the difference of two large numbers. With 1,000 times in seconds since 1970 the sum of
+  `0.001 * (x - s)` had seven right digits, and with 10 times in nanoseconds it was 0.0 where
+  Julia gives 1.792. The sum now has the digits that the plate's own loop has. A plate over
+  data that is passed at each call does one subtraction more per row for it, about 0.01 ns
+  each. A Normal or LogNormal density with one location for all rows gets faster, as its scale
+  now leaves the square there too: 64 ns instead of 116 ns for 1,000 rows.
+
 ## 0.2.368
 
 - **Fixed, wrong results:** a sum over a plate keeps whole numbers in their cells. What all
