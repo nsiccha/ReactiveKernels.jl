@@ -20,6 +20,37 @@ function _build_and_constrain_eight_schools(q)
     prepare(model; have = :unconstrained, want = :parameters)(q)
 end
 
+# How many loops run in `code`, for each way through the conditions that decide
+# on a loop. Arrays are taken to have entries.
+function _eight_schools_loops(code)
+    has_loop(ex) = ex isa Expr && (ex.head === :for || any(has_loop, ex.args))
+    negated(c) = Meta.isexpr(c, :call, 2) && c.args[1] in (:!, !, GlobalRef(Base, :!))
+    conditions = Any[]
+    function decide!(ex)
+        ex isa Expr || return
+        if ex.head in (:if, :elseif) && any(has_loop, ex.args[2:end])
+            c = ex.args[1]
+            while negated(c)
+                c = c.args[2]
+            end
+            c in conditions || push!(conditions, c)
+        end
+        foreach(decide!, ex.args)
+    end
+    # A plate's loops stand in a program of its own within the kernel's code.
+    opened(ex) = ex isa ReactiveKernels._PlateProgram ? opened(ex.ast) : ex isa Expr ? Expr(ex.head, map(opened, ex.args)...) : ex
+    code = opened(code)
+    decide!(code)
+    map(0:2^length(conditions)-1) do way
+        holds(c) = negated(c) ? !holds(c.args[2]) :
+            occursin("isempty", string(c)) ? false : isodd(way >> (findfirst(==(c), conditions) - 1))
+        loops(ex) = !has_loop(ex) ? 0 : ex.head === :for ? 1 :
+            ex.head in (:if, :elseif) ? (holds(ex.args[1]) ? loops(ex.args[2]) : length(ex.args) == 3 ? loops(ex.args[3]) : 0) :
+            sum(loops, ex.args)
+        loops(code)
+    end
+end
+
 @testset "manual PPL graph — eight schools" begin
     artifact = evaluate_eight_schools_source()
     @test artifact.source == strip(EIGHT_SCHOOLS_SOURCE, '\n')
@@ -158,8 +189,11 @@ end
             want = (model.posterior,))
         @test length(posterior_only.recipes) > 1
         posterior_kernel = prepare(posterior_only)
-        @test count(line -> occursin("for ", line),
-                    split(string(code_expr(posterior_kernel)), '\n')) == 2
+        # The code holds each of the two sums in several versions, for scales that
+        # it can divide by once and for others. Whichever way a call takes, it
+        # computes each sum once.
+        ways = _eight_schools_loops(code_expr(posterior_kernel))
+        @test length(ways) > 1 && all(==(2), ways)
         @test !occursin("similar", string(code_expr(posterior_kernel)))
         @test !any(op -> op isa ReactiveKernels.PreparedKernel,
                    posterior_kernel.callables)
