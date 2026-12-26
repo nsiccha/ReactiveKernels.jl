@@ -106,6 +106,17 @@ with_keywords(x, s) = scaled(x; by = s) * x + shifted(s; by = x^2)
 @kernel keywords(q::V, y::V) = begin
     lp = scaled(q[1]; by = q[2]) + scaled(q[2]) * scaled(q[1]; plus = q[1] * q[2]) + shifted(q[1]; by = q[2])
 end
+# All of them given, in another order, and one that has no default.
+needs(x; by, plus = 1) = x * by + plus
+@kernel all_keywords_given(q::V, y::V) = begin
+    lp = scaled(q[1]; plus = q[2], by = y[1]) + needs(q[1]; by = q[2]) * needs(q[2]; by = 2, plus = q[1])
+end
+@kernel a_keyword_it_has_not(q::V) = begin
+    lp = needs(q[1]; by = q[2], off = 1.0)
+end
+@kernel a_keyword_is_missing(q::V) = begin
+    lp = needs(q[1]; plus = q[2])
+end
 @kernel keywords_in_a_helper(q::V, y::V) = begin
     lp = with_keywords(q[1], q[2]) + sum(with_keywords.(q, y))
 end

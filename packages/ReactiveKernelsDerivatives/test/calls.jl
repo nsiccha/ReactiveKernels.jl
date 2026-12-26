@@ -48,7 +48,7 @@ end
 allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
 
 @testset "calls: $name, $(M.T)" for M in (In64, In32), name in (:recorded, :lowered, :default_argument, :early_return,
-        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :text_of_an_error, :read_from_the_data, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
+        :tuple_result, :last_arguments, :whole_arrays, :dotted_helper, :dotted_branch, :sign_of_a_number, :whole_numbers, :text_of_an_error, :read_from_the_data, :converted_result, :rounded_result, :shape_of_the_call, :keywords, :all_keywords_given, :keywords_in_a_helper, :loop_in_a_helper, :of_captured_data,
         :calls_a_kernel, :of_a_value, :of_a_closure, :of_a_reference)
     # A step that a value rounded to 32 bits still shows.
     step = name === :converted_result ? 2.0^-7 : cbrt(eps(M.T))
@@ -684,6 +684,9 @@ end
 @testset "calls: refused by name" begin
     @test_throws "`rand` reads none of them" gradient_kernel(In64.draws; active = :q)
     @test_throws "`maximum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
+    # Julia throws for these two calls.
+    @test_throws "handed on whole" gradient_kernel(In64.a_keyword_it_has_not; active = :q)
+    @test_throws "handed on whole" gradient_kernel(In64.a_keyword_is_missing; active = :q)
     @test_throws "`calls_itself` calls itself" gradient_kernel(In64.recursive; active = :q)
     @test_throws "`fills!` changes what it is given" gradient_kernel(In64.writes_an_array; active = :q)
     @test_throws "reads the bits" gradient_kernel(In64.reads_bits; active = :q)

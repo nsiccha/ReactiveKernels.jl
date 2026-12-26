@@ -83,7 +83,14 @@ function of_keywords(b::Builder, f, args)
     p = isempty(args) ? nothing : first(args)
     f === (!) && p isa Bool && return !p
     f === isempty && length(args) == 1 && p isa Symbol && atom_type(b, p) <: NO_PAIRS && return true
+    # From Julia 1.11 on it asks `isempty(diff_names(keys(given), (:a, :b)))`, before that `structdiff` as below.
+    if f === Base.diff_names && length(args) == 2 && all(a -> a isa Parts && all(n -> n isa QuoteNode, a.atoms), args)
+        left = filter(n -> !(n in args[2].atoms), p.atoms)
+        # With names, as what `structdiff` leaves, so that `isempty` is answered for both by one line.
+        return Parts(left, Symbol[n.value for n in left])
+    end
     p isa Parts && p.names !== nothing || return nothing
+    f === keys && VERSION >= v"1.11-" && length(args) == 1 && p.names !== PAIR && return Parts(Any[QuoteNode(n) for n in p.names])
     f === isdefined && length(args) == 2 && args[2] isa QuoteNode && return args[2].value in p.names
     f === getfield && length(args) == 2 && args[2] isa QuoteNode && return part(p, args[2].value)
     # Of names that are left over. What `pairs` gives holds `:a => p.a`, and is no named tuple.
