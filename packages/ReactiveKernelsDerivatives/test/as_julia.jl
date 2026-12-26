@@ -76,7 +76,7 @@ const FORMS = [
         p -> :(length(pairs($p))), p -> :(pairs($p)[:a]), p -> :(begin; x, y = pairs($p); told(x) + 2 * told(y); end), p -> :(sum(pairs($p))), p -> :(eltype(pairs($p)))]),
     "numbers" => (NUMBERS, [p -> :($p^2), p -> :($p^-1), p -> :($p^0), p -> :($p * $p * $p), p -> :($p + $p + $p), p -> :(0 < $p < 0.45), p -> :(!($p > 0.45)), p -> :(-$p - $p), p -> :($p / $p)]),
     "arrays" => (ARRAYS, [p -> :(length(zeros(length($p)))), p -> :(eachindex(zeros(length($p)))), p -> :(size($p)), p -> :(size(similar($p))), p -> :(eltype(similar($p, 3))), p -> :($p .^ 2), p -> :($p .^ 0),
-        p -> :($p + $p), p -> :($p - $p), p -> :($p * 2), p -> :(2 * $p), p -> :($p * 0x02), p -> :($p / 2), p -> :($p + 1.0), p -> :($p .+ $p .+ $p), p -> :(sum($p .* 0x02)), p -> :(sum(abs2.($p))),
+        p -> :($p + $p), p -> :($p - $p), p -> :($p * 2), p -> :(2 * $p), p -> :($p * 0x02), p -> :($p / 2), p -> :($p .+ 1.0), p -> :($p .+ $p .+ $p), p -> :(sum($p .* 0x02)), p -> :(sum(abs2.($p))),
         p -> :(logsumexp($p)), p -> :(sum($p')), p -> :($p' * $p), p -> :(dot($p, $p)), p -> :(cumsum($p)), p -> :(hcat($p, $p)), p -> :(vcat($p, $p))]),
     "over an axis" => (MATRICES, [[p -> :($f($p; dims = $d)) for f in (:sum, :maximum, :minimum, :cumsum, :logsumexp) for d in (1, 2)];
         [p -> :($f($g, $p; dims = $d)) for f in (:sum, :maximum, :minimum) for g in (:abs2, :abs, :cos) for d in (1, 2)]]),
@@ -98,9 +98,8 @@ const FORMS = [
         :(0x64 + 0x64), :(7 / 2), :(0x02 * 0xc8), :(-0x01), :(2^3), :(2^-1), :(div(7, 2)), :(Float32(0.1)), :(1 + 0.5), :(0xc8 * 2), :(typemax(Int32) + Int32(1)), :(sum((0xc8, 0xc8))), :(*(0xc8)), :(+(0xc8, 0x64, 0x01))], [identity, p -> :(begin; x = $p; x; end)]),
 ]
 # Where Julia throws, a gradient may give a value for these: `sum(f, x)` and `sum(x')` over no
-# entries, and an array plus a number without a dot. The kernel itself throws there.
-known_to_throw(form) = Meta.isexpr(form, :call) && (form.args[1] === :sum && (length(form.args) > 2 || Meta.isexpr(form.args[2], Symbol("'"))) ||
-    form.args[1] === :+ && last(form.args) === 1.0)
+# entries. The kernel itself throws there.
+known_to_throw(form) = Meta.isexpr(form, :call) && form.args[1] === :sum && (length(form.args) > 2 || Meta.isexpr(form.args[2], Symbol("'")))
 # `pairs(p)` is not taken apart, so a row in which it is refuses every tuple.
 takes_pairs_apart(form) = occursin("= pairs(p)", string(form))
 

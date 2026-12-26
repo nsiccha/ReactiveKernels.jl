@@ -6,6 +6,7 @@ using DifferentiationInterface: AutoEnzyme
 import Enzyme, MutatingFunctions
 using LinearAlgebra: Diagonal, LowerTriangular, dot
 using ReactiveKernels.Procedures, ReactiveKernels.ProceduresDevice
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module Shorter
 using ReactiveKernels
@@ -16,6 +17,22 @@ const V = Vector{Float64}
 @kernel scaled(q::V, y::V) = begin
     z = (y .- q[1]) ./ exp(q[2])
     lp = -sum(abs2, z) / 2 - length(y) * q[2]
+end
+@kernel two_entries(q::V, y::V) = begin
+    lp = -sum(abs2, y .- q[1]) / 2 - q[2]^2
+end
+@kernel one_size(q::V, y::V) = begin
+    lp = -sum(abs2, y .- q) / 2
+end
+@kernel in_an_arm(q::V, y::V) = begin
+    lp = if q[1] > 0
+        -sum(abs2, y .- q[2]) / 2
+    else
+        -q[1]^2
+    end
+end
+@kernel dotted_exp(q::V, y::V) = begin
+    lp = sum(y .* q[1] .- exp.(q[2] .* y))
 end
 @kernel log_of_quotient(q::V) = begin
     lp::Float64 = sum(log.(1 ./ (1 .+ exp.(-q))))
@@ -706,16 +723,20 @@ end
             x, y = X[mod(7i, 5) for i in 1:n], Y[sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
             f = prepare_nonallocating(g, q, x, y)
             value, slopes = f(q, x, y)
-            # The value keeps the division. Both loops add up in one order here, but nothing
-            # makes them do so for more rows than one.
+            # How many rows are added up at a time, and so the order, is the processor's. In any order an
+            # addition is off by at most half a unit of the sum of the magnitudes, which `off` counts in.
+            # What is off in a term itself comes to less than 4 units here.
+            limit = n / 2 + 4
+            # The value keeps the division.
             own = prepare_nonallocating(kernel, q, x, y; want = :lp)(q, x, y)
-            @test n <= 1 ? value === own : abs(value - own) <= 3 * eps() * abs(own)
+            @test n <= 1 ? value === own : abs(value - own) <= 2 * limit * eps() * abs(own)
             z = (y .- q[1] .- q[2] .* x) ./ c
             terms = (big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)) ./ big(c)^2
             exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
             off(slopes) = n == 0 ? Float64(maximum(abs, slopes)) : Float64(maximum(abs.(slopes .- exact) ./ max.(scale, floatmin()))) / eps()
-            @test off(slopes) <= off([sum(z) / c, sum(z .* x) / c]) + 1
-            X === Y === Float64 && @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
+            # One row has no order, and shows the reciprocal alone.
+            @test off(slopes) <= (n <= 1 ? off([sum(z) / c, sum(z .* x) / c]) + 1 : limit)
+            X === Y === Float64 && @test off(last(enzyme(q, x, y))) <= limit
             @test bytes(f, (q, x, y)) == 0
         end
     end
@@ -914,7 +935,8 @@ end
     for (kernel, at) in ((Shorter.by_quotient, 0.0), (Shorter.by_two, 0.0), (Shorter.by_logarithm, 0.0), (Shorter.by_chain, 0.0),
         (Shorter.by_inverse, 0.0), (Shorter.by_root, 0.0), (Shorter.by_power, 0.0), (Shorter.by_exponential, 800.0))
         enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
-        @test slopes(kernel, [0.3, at], Float64[]) == last(enzyme([0.3, at], Float64[])) == [0.0, 0.0]
+        # The kernel's value is 0 whatever `q` is.
+        like_enzyme((slopes(kernel, [0.3, at], Float64[]),), (last(enzyme([0.3, at], Float64[])),), ([0.0, 0.0],); tolerance = 0.0)
         @test agrees(kernel, [0.3, 0.7], y)
         @test slopes(kernel, [0.3, 0.7], y) ≈ last(enzyme([0.3, 0.7], y))
     end
@@ -922,12 +944,12 @@ end
     enzyme = ad_value_and_gradient_kernel(Shorter.by_factor, AutoEnzyme(); active = :q, want = :lp)
     @test isequal(slopes(Shorter.by_factor, [0.3, 0.0], [0.0]), last(enzyme([0.3, 0.0], [0.0])))
     # Outside the sum Enzyme gives `NaN`. Ours is 0 where the sum itself is the factor;
-    # for the power that is the true slope, and elsewhere the value is `NaN` as well.
+    # for the power that is the true slope, and elsewhere the value is `NaN` as well and has none.
     for (kernel, value, slope) in ((Shorter.outside_product, NaN, 0.0), (Shorter.outside_quotient, NaN, NaN), (Shorter.outside_power, 0.0, 0.0))
         ours = prepare(gradient_kernel(kernel; active = :q))
         enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
         @test isequal(ours([0.3, 0.0], Float64[]), (value, [0.0, slope]))
-        @test isequal(enzyme([0.3, 0.0], Float64[]), (value, [0.0, NaN]))
+        isnan(value) || like_enzyme((last(ours([0.3, 0.0], Float64[])),), (last(enzyme([0.3, 0.0], Float64[])),), ([0.0, slope],); tolerance = 0.0)
         @test agrees(kernel, [0.3, 0.7], y)
         @test last(ours([0.3, 0.7], y)) ≈ last(enzyme([0.3, 0.7], y))
     end
@@ -1006,6 +1028,60 @@ end
     @test !small(view(X, Base.IdentityUnitRange(2:4), :), y[2:4])
 end
 
+"Call `f` with the library that `compiler` makes of the C++ `source` of a kernel."
+function with_cpp(f, compiler, source)
+    mktempdir() do folder
+        file(ending) = joinpath(folder, "kernel." * ending)
+        write(file("cpp"), source)
+        run(`$compiler -std=c++17 -O1 -fPIC -shared -DRK_CPP_MATVEC_LOOP $(file("cpp")) -o $(file("so"))`)
+        library = Libc.Libdl.dlopen(file("so"))
+        try f(library) finally Libc.Libdl.dlclose(library) end
+    end
+end
+
+# The core reads the code of another package's functions by itself, but not that of its own
+# packages, which it knows by their UUIDs. So this says something only where this package is
+# loaded as itself, and not included into a module, where every function of it would print.
+@testset "C++ is given the functions of this package" begin
+    @test ReactiveKernels.Emission.is_internal_module(ReactiveKernelsDerivatives)
+    compiler = Sys.which("c++")
+    q, y = [0.2, -0.3], [0.7, -0.2, 0.5]
+    for (kernel, inputs, called) in ((Shorter.two_entries, (q, y), "add_at!"), (Shorter.one_size, ([0.1, 0.2, 0.4], y), "with_one_size"),
+        (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"))
+        g = gradient_kernel(kernel; active = :q)
+        @test occursin(called, source_of(g))
+        cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :slope)
+        compiler === nothing || with_cpp(compiler, cpp) do library
+            slopes, taken = zero(first(inputs)), Ref(Int64(0))
+            @test ccall(Libc.Libdl.dlsym(library, :slope), Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Int64}),
+                inputs[1], length(inputs[1]), inputs[2], length(inputs[2]), slopes, length(slopes), taken) == 0
+            @test slopes ≈ last(prepare(g)(inputs...)) && taken[] == length(slopes)
+        end
+    end
+end
+
+# In the cell of a plate the core can write the slope itself, if it is given the code of what the
+# cell calls: `with_plate_reverse(true)`. Without it, Enzyme goes through the plate.
+@kernel helpers_in_a_cell(q::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        ReactiveKernelsDerivatives.softplus_slope(q * xi) + ReactiveKernelsDerivatives.scaled_slope(q, xi) * q +
+            ReactiveKernelsDerivatives.unless_zero(q * xi, xi)
+    end
+    total::Float64 = sum(cells)
+end
+@testset "the core's reverse of a plate is given the functions of this package" begin
+    x, q, d = [0.5, -1.0, 2.0, 0.25, -0.7, 1.3, 0.0, -40.0], 0.7, 1e-5
+    f = prepare(helpers_in_a_cell; want = :total)
+    @test last.(ReactiveKernels.plate_reverse_report(f)) == ["rule"]
+    slope = (f(q + d, x) - f(q - d, x)) / 2d
+    for by_the_core in (true, false)
+        ReactiveKernels.with_plate_reverse(by_the_core) do
+            prepared = prepare_ad(prepare(helpers_in_a_cell; want = :total), AutoEnzyme(; mode = Enzyme.Reverse), q, x; active = :q)
+            @test last(ad_value_and_gradient(prepared, q, x)) ≈ slope rtol = 1e-7
+        end
+    end
+end
+
 # C++ and JAX have a product of their own and never see the loop. Their slopes are computed
 # where there is a C++ compiler, and a Python with JAX by the name `RK_JAX_PYTHON`.
 @testset "the way back through a small matrix, in C++ and JAX" begin
@@ -1016,26 +1092,20 @@ end
     jax = string(ReactiveKernels.jax_source(g; name = :line_slope))
     @test count("jnp.transpose(A) @ c", jax) == 2 && !occursin("for ", jax) && !occursin("while", jax)
     compiler, python = Sys.which("c++"), Sys.which(get(ENV, "RK_JAX_PYTHON", ""))
-    mktempdir() do folder
-        file(name) = joinpath(folder, name)
-        if compiler !== nothing
-            write(file("line.cpp"), cpp)
-            run(`$compiler -std=c++17 -O1 -fPIC -shared -DRK_CPP_MATVEC_LOOP $(file("line.cpp")) -o $(file("line.so"))`)
-            slopes = zeros(5)
-            GC.@preserve q X y slopes begin
-                inputs = Ref((pointer(q), Int64(5), pointer(X), Int64(3), Int64(5), pointer(y), Int64(3)))
-                outputs = Ref((pointer(slopes), Int64(5), Int64(0)))
-                library = Libc.Libdl.dlopen(file("line.so"))
-                @test ccall(Libc.Libdl.dlsym(library, :line_slope), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, outputs) == 0
-                Libc.Libdl.dlclose(library)
-            end
-            @test slopes ≈ right
+    compiler === nothing || with_cpp(compiler, cpp) do library
+        slopes = zeros(5)
+        GC.@preserve q X y slopes begin
+            inputs = Ref((pointer(q), Int64(5), pointer(X), Int64(3), Int64(5), pointer(y), Int64(3)))
+            outputs = Ref((pointer(slopes), Int64(5), Int64(0)))
+            @test ccall(Libc.Libdl.dlsym(library, :line_slope), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), inputs, outputs) == 0
         end
-        if python !== nothing
-            write(file("line.py"), jax, "\nimport jax\njax.config.update('jax_enable_x64', True)\n",
-                "slope = line_slope(jnp.array($q), jnp.array($(collect.(eachrow(X)))), jnp.array($y))[1]\nprint(*slope.tolist())\n")
-            @test parse.(Float64, split(read(`$python $(file("line.py"))`, String))) ≈ right
-        end
+        @test slopes ≈ right
+    end
+    python === nothing || mktempdir() do folder
+        file = joinpath(folder, "line.py")
+        write(file, jax, "\nimport jax\njax.config.update('jax_enable_x64', True)\n",
+            "slope = line_slope(jnp.array($q), jnp.array($(collect.(eachrow(X)))), jnp.array($y))[1]\nprint(*slope.tolist())\n")
+        @test parse.(Float64, split(read(`$python $file`, String))) ≈ right
     end
 end
 

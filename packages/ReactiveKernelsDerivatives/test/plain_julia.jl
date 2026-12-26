@@ -130,6 +130,34 @@ const REFUSED = Set{Any}([[(:(q[2] .* cumsum(X; dims = 1)), (T,)) for T in (Symm
     [(f, (Vector{ComplexF64},)) for f in (:(X' * q), :(transpose(X) * q), :(q' + X'), :(q' * X[1]))];
     [(:(q' * X), (typeof(X),)) for X in (Z, Z')]])
 
+# `+` and `-` without a dot, for every pair of these shapes. No weight stands beside the result, as in
+# the rows above: where Julia throws, a weight of another size would throw as well.
+const COLUMNS, MATRICES = [[1.0, 2, 4], [3.0], Float64[]], [A, collect(R'), reshape([1.0, 2, 4], 3, 1), [1.0 2 4], fill(3.0, 1, 1), zeros(0, 1)]
+as_row(x) = :($x')
+const SUMMED = [(identity, COLUMNS), (as_row, COLUMNS), (identity, MATRICES)]
+# The gradient in both sides, or in one beside data. The slope of `sum` does not read the result.
+const SIDES = Any[((x, y) -> :($f($(x(:(q[1] .* X))), $(y(:(q[2] .* Y))))), :(sum(abs2, G) * W)) for f in (:+, :-)]
+push!(SIDES, ((x, y) -> :($(x(:(q[1] .* X))) + $(y(:Y))), :(sum(G) * W)), ((x, y) -> :($(x(:X)) - $(y(:(q[1] .* Y)))), :(sum(G) * W)))
+const THREE = [f => [(X, Y) for (X, Y) in ((A, [1.0, 2, 4]), (fill(3.0, 1, 1), [2.0]), ([1.0 2 4], [2.0]))] for f in (:((q[1] .* X) + Y + Y'), :(Y - Y' + q[1] .* X), :(Y' + (q[1] .* X) + Y))]
+# The check of a loop's pass and of an arm, which reads no entry of the result on the way back.
+const INSIDE = [:(begin; s = 0.0; for t in 1:2; s += sum((q[t] .* X) + Y); end; s; end), :(if q[1] > 0; sum((q[1] .* X) + Y); else; q[2]; end)]
+# Left out: two rows without an entry, whose `sum` throws in Julia. The gradient gives 0 for that.
+sums_without_a_dot() = Any[
+    [(form(x, y), lp, X, Y) for (form, lp) in SIDES for (x, xs) in SUMMED for (y, ys) in SUMMED for X in xs for Y in ys if !(x === y === as_row && isempty(X) && isempty(Y))]
+    [(form, lp, X, Y) for (form, cases) in THREE for lp in (:(sum(abs2, G) * W), :(sum(G) * W)) for (X, Y) in cases]
+    [(form, :(G * W), X, Y) for form in INSIDE for (X, Y) in ((fill(3.0, 1, 1), [2.0]), (A, [1.0, 2, 4]))]]
+const SLOPES = IdDict{Any,Any}()
+slope_alone(spec) = get!(() -> prepare(extract(gradient_kernel(spec; active = :q, want = :lp); want = :q_bar)), SLOPES, spec)
+function without_a_weight(call, lp, X, Y)
+    plain, args = get!(() -> @eval((q, X, Y, W) -> (G = $call; $lp)), PLAIN, (call, lp)), (Q[1], X, Y, 1.0)
+    spec = kernel_of(call, [:(X::$(typeof(X))), :(Y::$(typeof(Y)))], Float64, lp)
+    theirs, ours = value(plain, args), value((args...) -> Base.invokelatest(gradient_of, spec)(args...), args)
+    alone = value((args...) -> Base.invokelatest(slope_alone, spec)(args...), args)
+    (; args, theirs, ours, alone, slopes = ours isa Tuple ? Base.invokelatest(difference, plain, args, 1) : nothing)
+end
+# An array and a number, for which Julia has no method.
+const NO_METHOD = [:(q + 2.0), :(2.0 - q), :(q + q + q[1]), :(q' + 2.0), :((q[1] .* X) + 2.0), :(X - q[1])]
+
 # These have buffers of their own.
 const NO_BYTES = Any[:(tril(q[1] .* X)) => A, :(triu(q[1] .* X)) => A, :((q[2] .* X) .+ q[1] .* Matrix{Float64}(I, 3, 3)) => A,
     :((2.0 * I(3)) * q) => A, :((q[1] * I(3)) * q) => A, :(LowerTriangular(X) / q[1]) => A,
@@ -157,6 +185,16 @@ end
     end
     foreach(((call, types),) -> println("  refused: ", PlainJulia.on_one_line(call), " of ", types), setdiff(refused, PlainJulia.REFUSED))
     @test refused == PlainJulia.REFUSED
+    for (call, lp, X, Y) in PlainJulia.sums_without_a_dot()
+        (; args, theirs, ours, alone, slopes) = PlainJulia.without_a_weight(call, lp, X, Y)
+        same = PlainJulia.agrees(ours, theirs, slopes) && (theirs isa Exception ? alone isa DimensionMismatch : alone ≈ ours[2])
+        same || println("  differs: ", PlainJulia.on_one_line(call), " for ", args[2:3], ": Julia ", theirs, ", ours ", ours, ", the slope alone ", alone)
+        @test same
+    end
+    for call in PlainJulia.NO_METHOD
+        (; theirs, ours) = only(PlainJulia.both(call, PlainJulia.with(PlainJulia.A; q = PlainJulia.Q[1:1])))
+        @test theirs isa MethodError && ours isa GradientError
+    end
     (; theirs, ours) = only(PlainJulia.both(PlainJulia.LEFT_OUT...))
     # 2 stands for `NaN`.
     @test ours[1] == 2 > theirs

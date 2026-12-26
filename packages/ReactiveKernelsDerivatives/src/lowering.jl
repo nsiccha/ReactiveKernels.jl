@@ -451,6 +451,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         elseif f === (+) || f === (-) || f === (*) || f === (/) && is_number(types[2])
             row = row_call!(b, f, ref, args)
             row === nothing || return row
+            f === (+) || f === (-) ? without_dots!(b, f, ref, args) : nothing
             dotted = true
             # The method for these arrays was read above. The dots are another call. A method of
             # another package is taken to go entry by entry, as Julia's does.
@@ -465,6 +466,26 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     step === nothing || return step
     result = opened!(b, f, ref, args, dotted)
     result === nothing ? call!(b, f, ref, args; dotted) : result
+end
+
+"""
+Check the operands of `f`, `+` or `-` without a dot, before the same call with one. Only dots repeat
+a number or an array along an axis that it does not have. So a number beside an array is refused,
+and arrays with other axes must have one size: Julia takes them where those axes have length 1.
+"""
+function without_dots!(b::Builder, f, ref, args)
+    types = Type[atom_type(b, a) for a in args]
+    for T in types, S in types
+        is_array(T) && is_number(S) && !hasmethod(f, Tuple{T,S}) &&
+            refuse(show_call(ref, false), " of an array and a number is no method of Julia's. Write it with a dot, as in `x .+ 2.0`")
+    end
+    arrays = filter(a -> a isa Symbol && is_array(b.types[a]), args)
+    for x in arrays
+        y = first(arrays)
+        axes_of(b, x) === axes_of(b, y) && continue
+        # With the matrix in front, `size_check` would compare its rows or its columns alone.
+        push!(b.sizes, axes_of(b, x) === :full ? (size_name(b, y), size_name(b, x)) : (size_name(b, x), size_name(b, y)))
+    end
 end
 
 """

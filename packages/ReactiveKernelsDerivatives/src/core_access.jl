@@ -8,17 +8,15 @@ const logsumexp = RK.LogExpFunctions.logsumexp
 using ReactiveKernels.ProceduresDevice: DeviceArray, WRONG_SHAPE, allocate, fail!
 using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic, logistic
 
-# `exp` of a number, written out where it is called, so that a loop with it can run
-# several entries at a time.
-const native_exp = RK._native_scalar_exp
+# `exp` by the name that the core puts into a kernel itself and that all its printers know. That
+# of a number is written out where it is called, so that a loop with it can run several entries at a
+# time. A call without a dot could stay `exp` if `prepare_nonallocating` put the name there as well:
+# in a loop that fills an array it leaves Julia's `exp`, a call, since `_traced_update_expr`
+# (`src/nonallocating.jl` of the core) does not apply `_kernel_native_calls`.
+const native_exp = RK._native_exp
+const NATIVE_EXP = GlobalRef(RK, :_native_exp)
 # What the core writes for `*` in the operations of a graph that it has built.
 const native_mul = RK._native_mul
-const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
-# The same for a call without a dot, by the name that the core puts there itself and that
-# all its printers know. It can go when `prepare_nonallocating` puts it there as well: in
-# a loop that fills an array it leaves Julia's `exp`, a call, since `_traced_update_expr`
-# (`src/nonallocating.jl` of the core) does not apply `_kernel_native_calls`.
-const NATIVE_EXP_OF_A_NUMBER = GlobalRef(RK, :_native_exp)
 
 "A call as the core's rewriting reads it."
 core_spelling(ref, args, dotted::Bool) =
@@ -253,6 +251,12 @@ function source_of(f, types)
     source = RK._lowered_source(f, types)
     source isa Union{String,Nothing} && return source
     (; names = source[1], body = source[2], module_ = source[3], trailing = source[4], recorded = false)
+end
+
+"The lowered code of `f` as a printer takes it, or `nothing` where that has no form of its own, as for a loop."
+function lowered_as_written(f, types)
+    source = RK._lowered_source(f, types.parameters)
+    source isa Tuple && source[4] === nothing ? RK.TraceableSource(source[1:3]...) : nothing
 end
 
 "The global name of the function `f`, or `nothing` when it has none."

@@ -7,7 +7,7 @@ ones for JavaScript and WebGPU, which have no automatic differentiation.
 
 [`gradient_kernel`](@ref) is the one entry. The package adds no method to a
 function of another package, so loading it changes nothing that is compiled. It
-hands the printers for C++ and JAX the source of two functions of its own.
+hands the printers for C++ and JAX the source of its own functions.
 
 Where a target has automatic differentiation of its own (Enzyme, JAX), that
 stays the way to take a gradient: `ReactiveKernels.ad_value_and_gradient_kernel`.
