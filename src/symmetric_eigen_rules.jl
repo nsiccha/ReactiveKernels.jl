@@ -57,8 +57,9 @@ using LinearAlgebra: Symmetric, UpperTriangular, eigen, diag, I
     S_bar::Matrix{Float64} = QD * transpose(Q)
     U::Matrix{Float64} = Matrix(UpperTriangular(S_bar))
     # Twice what stands above the diagonal and once what stands on it. The size is
-    # read off `Q`: a staged reverse has `Q`, not `A`.
-    m::Int = size(Q, 1)
+    # read off `U`, which needs the covector: a staged reverse would keep a size
+    # that is known without it.
+    m::Int = size(U, 1)
     A_bar::Matrix{Float64} = U .* (2 .- Matrix{Float64}(I, m, m))
     return R, R_dot, A_bar
 end
@@ -85,8 +86,9 @@ end
     S_bar::Matrix{Float64} = Q * H * transpose(Q)
     U::Matrix{Float64} = Matrix(UpperTriangular(S_bar))
     # Twice what stands above the diagonal and once what stands on it. The size is
-    # read off `Q`: a staged reverse has `Q`, not `A`.
-    m::Int = size(Q, 1)
+    # read off `U`, which needs the covector: a staged reverse would keep a size
+    # that is known without it.
+    m::Int = size(U, 1)
     A_bar::Matrix{Float64} = U .* (2 .- Matrix{Float64}(I, m, m))
     return Q, Q_dot, A_bar
 end
