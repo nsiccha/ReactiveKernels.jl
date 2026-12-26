@@ -33,3 +33,38 @@ cpp_boost_skip(header) = "a C++17 compiler and Boost's <$header> are needed; RK_
 # program. Both leave the IR after Enzyme's pass in `dir`, which `cpp_enzyme_ir` reads.
 cpp_program(source; options...) = ReactiveKernelsCpp._cpp_build(source, "program"; options...)
 cpp_enzyme_ir(dir; name = "kernel") = read(joinpath(dir, name * ".enzyme.ll"), String)
+
+"""
+    cpp_call_scalar(fn, entry, inputs; initial = nothing) -> (status, value)
+
+Call the portable primal at `fn = Libdl.dlsym(handle, entry.name)`. Keep the
+library open during the call. Supply scalar and vector inputs by port name,
+e.g. `(; data..., unconstrained = u)`. The scalar result starts at `initial`
+(zero by default). Read it back even on failure to test that it was untouched.
+"""
+function cpp_call_scalar(fn::Ptr{Cvoid}, entry::ReactiveKernelsCpp.CppEntry, inputs; initial = nothing)
+    fn == C_NULL && throw(ArgumentError("null C++ entry pointer"))
+    T = entry.result
+    entry.record === nothing && ReactiveKernelsCpp._cpp_abi_scalar(T) ||
+        throw(ArgumentError("$(entry.name) needs a scalar result and scalar or vector inputs"))
+    args = (convert(i.T, inputs[i.port])::i.T for i in entry.inputs)
+    out = Ref{T}(isnothing(initial) ? zero(T) : initial)
+    status = _cpp_call_scalar(fn, out, args...)
+    status, out[]
+end
+
+# Only the argument types are static. Pass vectors directly to ccall so Julia
+# keeps the converted storage alive, and read their lengths on every call.
+@generated function _cpp_call_scalar(fn, out::Ref{T}, args...) where {T}
+    types, values = Any[], Any[]
+    for (i, A) in enumerate(args)
+        if A <: Vector
+            push!(types, Ptr{eltype(A)}, Int64)
+            push!(values, :(args[$i]), :(Int64(length(args[$i]))))
+        else
+            push!(types, A)
+            push!(values, :(args[$i]))
+        end
+    end
+    :(ccall(fn, Cint, ($(types...), Ref{$T}), $(values...), out))
+end
