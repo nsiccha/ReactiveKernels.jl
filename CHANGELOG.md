@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.352
+
+- **Fixed:** with `prepare_nonallocating`, `sum` and `prod` over a view of one entry give
+  the type that Julia gives. `sum(view(b, i:i))` read the entry and returned it as it was:
+  an `Int32` for a `Vector{Int32}`, where Julia and `prepare` give an `Int64`, and a `Bool`
+  under `sum`, where they give an `Int`. Floats, and `maximum` and `minimum` of any type,
+  are unchanged.
+- **Fixed:** a regression in 32 bits keeps its type when its data are bound. With 32-bit
+  data beside 32-bit parameters the kernel returned a `Float64` once the data were bound,
+  and a `Float32` without bound data or with `bound_statistics = false`. The statistics of
+  bound data compute a location's rows in `Float64` or wider. Such a kernel now keeps its
+  own rows, so its bound data no longer make it faster. 64-bit parameters beside 32-bit
+  data give `Float64` rows as written and use the statistics as before.
+
 ## 0.2.351
 
 - **Fixed:** a `jax_source` module runs an `input_check!` check where the native
