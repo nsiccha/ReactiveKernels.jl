@@ -293,7 +293,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
         if statement !== nothing
             names = Dict{Symbol,Any}(zip(statement.names, inputs))
             for (name, value) in pairs(statement.captures)
-                names[name] = bound!(b, name, value)
+                names[name] = value isa Core.Box ? ASSIGNED_AGAIN : bound!(b, name, value)
             end
             has_loop(statement.source) && !flows && refuse("a loop that no gradient flows through")
             only_here = Symbol[n for (n, v) in zip(statement.names, r.inputs) if read_by_one(p, values, v)]

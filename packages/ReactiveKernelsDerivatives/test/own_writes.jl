@@ -514,3 +514,47 @@ end
         foreach(w -> w.module === OfARule && w.sig <: Tuple{Any,Vector{Float64},IdDict} && Base.delete_method(w), methods(Base.deepcopy_internal))
     end
 end
+
+# A variable of the code around the kernel that this code assigns more than once stands in a box of Julia's. The kernel reads what is
+# in the box; the gradient was given the box itself, and `a isa Number` was false in it: 30.0 for 0.3, without an error.
+module AssignedAgain
+using ReactiveKernels
+held(a) = a isa Number ? 1.0 : 100.0
+const ALL = Dict{Symbol,Any}()
+for (name, body) in (:multiplied => :(a * sum(q)), :dotted => :(sum(a .* q)), :in_an_arm => :(q[1] > 0 ? a * q[1] : q[2]), :handed_on => :(held(a) * q[1]),
+        :asked_for_its_type => :((a isa Number ? 1.0 : 100.0) * q[1]), :in_a_loop => :(begin s = q[1]; for t in eachindex(q); s += a * q[t]; end; s end),
+        :set_inside => :(begin a = 3.0 * q[1]; a * q[2]; end), :unread => :(c * sum(q)), :in_a_rule => :(rule(q[1]) + q[2])),
+    (kind, set) in (:again => :(a = 1.0; a = 2.0), :once => :(a = 2.0))
+    ALL[Symbol(name, :_, kind)] = Core.eval(@__MODULE__, :((function ()
+        $set
+        c = 2.0
+        reads() = a
+        @kernel graph(x::Float64) = begin
+            y::Float64 = held(a) * x
+            dy_dx::Float64 = held(a)
+        end
+        rule = ReactiveKernels.scalar_derivative_rule(graph; primal = :y, partials = (x = :dy_dx,), name = $(QuoteNode(Symbol(:rule_, kind))))
+        @kernel $name(q::Vector{Float64}) = begin
+            lp::Float64 = $body
+        end
+    end)()))
+end
+end
+@testset "a variable that is assigned more than once around the kernel: $name" for (name, reads_it) in (:multiplied => true, :dotted => true, :in_an_arm => true,
+        :handed_on => true, :asked_for_its_type => true, :in_a_loop => true, :in_a_rule => true, :set_inside => false, :unread => false)
+    q = [0.3, 0.8]
+    for kind in (:once, :again)
+        kernel = AssignedAgain.ALL[Symbol(name, :_, kind)]
+        if reads_it && kind === :again
+            @test_throws GradientError gradient_kernel(kernel; active = :q, want = :lp)
+            # The core keeps an operation of a rule that captures such a box as Julia's own closure, without a source.
+            why = name === :in_a_rule ? "whose source Julia owns" : "`a` is a variable of the code around the kernel that is assigned more than once"
+            @test_throws why gradient_kernel(kernel; active = :q, want = :lp)
+        else
+            plain(z) = only(prepare(kernel)(z))
+            value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(q)
+            @test value ≈ plain(q)
+            @test slope ≈ difference(plain, (q,), 1) rtol = 1e-6
+        end
+    end
+end

@@ -118,7 +118,7 @@ function operation!(b::Builder, op, args::Vector{Any})
     source === nothing && return apply!(b, op, reference!(b, op), args, false)
     names = Dict{Symbol,Any}(zip(source.names, args))
     for (name, captured) in pairs(source.captures)
-        names[name] = constant!(b, name, captured)
+        names[name] = captured isa Core.Box ? ASSIGNED_AGAIN : constant!(b, name, captured)
     end
     reads_on_in!(b, written_in!(Any[known_module(source.module_)], source.body))
     refuse_late_dots(source.module_, source.body)
