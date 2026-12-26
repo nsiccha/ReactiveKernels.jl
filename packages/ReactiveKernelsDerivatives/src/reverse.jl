@@ -27,8 +27,9 @@ end
 function give_entry!(w::Sweep, x, c, index::Vector{Any})
     is_active(w.b, x) || return
     w.inside !== nothing && is_update(c) && return update_now!(w, x, c, index)
-    # Entries of a vector that a loop carries are entries of the matrix that all of them are in.
-    column = length(index) == ndims(atom_type(w.b, x)) ? column_of(w.b, x) : nothing
+    # Entries of a vector that a loop carries are entries of the matrix that all of them are in. A factorization has no axes.
+    T = atom_type(w.b, x)
+    column = is_array(T) && length(index) == ndims(T) ? column_of(w.b, x) : nothing
     column === nothing || return give_entry!(w, column[1], c, Any[index; column[2]])
     if is_shadowed(w, x)
         one = all(i -> atom_type(w.b, i) <: Integer, index)
