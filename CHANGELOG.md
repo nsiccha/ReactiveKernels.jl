@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.352
+
+- `_lowered_source(f, types; loops = true)`, for packages that read the source of an ordinary
+  function, gives a function with `for` loops back with each loop as a loop, also where one
+  `for` holds several, as in `for j in axes(X, 2), i in axes(X, 1)`. A loop with `break`,
+  `return` or `@simd` is still refused. Without the keyword nothing changes: `cpp_source`,
+  `jax_source` and `flatppl_source` still refuse a helper whose loop has no recorded source.
+
 ## 0.2.351
 
 - **Fixed:** a `jax_source` module runs an `input_check!` check where the native
