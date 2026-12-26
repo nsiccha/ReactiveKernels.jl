@@ -337,3 +337,14 @@ function operation_source(op)
     names, body, captures = RK.Emission.operation_body(refuse, f)
     (; names, body, module_ = RK.Emission.record_module(f), captures)
 end
+
+"""
+Tell the core that these functions of the package, named with `!`, write into their first argument
+and keep nothing of the others. It asks Julia for that, whose proof ends at a call of BLAS, and an
+array that a function may keep gets no buffer in a loop.
+"""
+function keep_nothing!(functions...)
+    for f in functions
+        @eval RK._body_known_module(::$(typeof(f))) = true
+    end
+end

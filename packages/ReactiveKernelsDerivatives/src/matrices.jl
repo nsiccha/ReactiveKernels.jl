@@ -894,3 +894,5 @@ function give_factored!(w::Sweep, A, s::Statement, c)
     back = Expr(:call, GlobalRef(@__MODULE__, :factor_back!), new, s.name)
     give_entry!(w, A, Fresh(back, Matrix{eltype(b.types[s.name])}), Any[])
 end
+
+keep_nothing!(add_outer!, add_lower_outer!, add_upper_outer!, add_symmetric_outer!, add_symmetric_square!, add_squares!, add_entries!)
