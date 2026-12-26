@@ -232,8 +232,8 @@ end
         @test theirs isa MethodError && ours isa GradientError
     end
     (; theirs, ours) = only(PlainJulia.both(PlainJulia.LEFT_OUT...))
-    # 2 stands for `NaN`.
-    @test ours[1] == 2 > theirs
+    # 2 stands for `NaN`. Julia 1.10.14 gives that too, other versions up to 1.13.2 do not.
+    @test ours[1] == 2 >= theirs
     (; theirs, ours) = only(PlainJulia.both(PlainJulia.DIVIDED...))
     # Three entries with the weights 1, 2 and 3: `NaN` in each, and `Inf, 2.0, 2 / 3`.
     @test theirs == 2 * (1 + 2 + 3) && ours[1] ≈ atan(Inf) + 2 * atan(2.0) + 3 * atan(2 / 3)

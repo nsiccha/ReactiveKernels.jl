@@ -11,7 +11,7 @@ module Differences
 using Test
 include("differences.jl")
 end
-using .Differences: like_enzyme
+using .Differences: like_enzyme, ask_enzyme, close_to
 
 module In64
 const T = Float64
@@ -32,15 +32,17 @@ central(f, x::Vector; step = cbrt(eps())) = map(eachindex(x)) do i
     down[i] -= h
     (f(up) - f(down)) / (up[i] - down[i])
 end
-# Against the kernel itself and its differences, and against Enzyme.
+# Against the kernel itself and its differences, and against Enzyme where it takes the kernel.
 function compare(kernel, q::Vector{T}, data...; step = cbrt(eps(T))) where {T}
     value, given = prepare(gradient_kernel(kernel; active = :q))(q, data...)
-    theirs = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...))
+    theirs = ask_enzyme(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), q, data...)
     density = prepare(kernel)
     right = density(q, data...)
     @test typeof(value) === typeof(right) && given isa Vector{T}
     @test value ≈ right rtol = 16eps(T)
-    like_enzyme((given,), (theirs,), (central(x -> density(x, data...), q; step),); tolerance = 64eps(T), known = T === Float64 ? 1e-6 : 1e-2)
+    true_ones, known = central(x -> density(x, data...), q; step), T === Float64 ? 1e-6 : 1e-2
+    theirs === nothing ? (@test close_to(given, true_ones; tolerance = known)) :
+        like_enzyme((given,), (last(theirs),), (true_ones,); tolerance = 64eps(T), known)
 end
 
 allocated(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
@@ -840,7 +842,14 @@ end
         # The docstring says so: the old gradient keeps the old function, and a new one has the new.
         @test again(f, [3.0], 0.5) == 13.5 && again(slope, [3.0], 0.5) == (4.5, [3.0])
         @test again(again(gradient), [3.0], 0.5) == (13.5, [13.5])
-        @test again(enzyme, [3.0], 0.5) == (13.5, [13.5])
+        # Enzyme 0.13.233 keeps the old function in a gradient that was made before, with the old value.
+        theirs = again(enzyme, [3.0], 0.5)
+        if theirs == (4.5, [3.0])
+            println("  Enzyme is wrong for a function that is defined again: it keeps the old one")
+            @test_broken false
+        else
+            @test theirs == (13.5, [13.5])
+        end
     finally
         Core.eval(Laws, :(bent(x) = x^2))
     end
