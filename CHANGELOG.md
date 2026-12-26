@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.379
+
+- **Fixed:** `jax_requirements` and the import message of a checked module
+  now name a JAX revision that accepts a batched `while_loop` with checks
+  outside the loop. This lets a Gamma CDF converge separately for each row
+  while the density still rejects invalid parameters. `jax_requirements`
+  recognizes the import guard even when a saved module names an older revision.
+
 ## 0.2.378
 
 - **Fixed:** `@kernel` now finds writes in the expression that supplies the

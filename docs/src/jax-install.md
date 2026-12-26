@@ -33,6 +33,13 @@ With `runtime_checks = :debug_check` it does not. No JAX release has the repaire
 `checkify`, so such a module refuses to import on one. Its error message names the
 same requirement.
 
+For a checked density with a Gamma CDF in a plate, install the revision
+listed by `jax_requirements` from ReactiveKernels 0.2.379 or later. Older
+revisions of the fork can pass the import check and still fail when rows
+take different numbers of iterations. With the default user checks, JAX
+now accepts checks before and after such a loop. The condition and body
+must still be free of checks.
+
 Write the list to a file and install it:
 
 ```text

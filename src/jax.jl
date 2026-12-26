@@ -6273,7 +6273,7 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
 """
 # What such a module needs of the JAX it is imported with.
 const _JAX_CHECKIFY_NEEDED = """
-if not hasattr(checkify.Error, "has_error"):
+$_JAX_CHECKIFY_GUARD
     # A JAX release's checkify differentiates a custom_vjp (every diffrax
     # solve) wrongly or not at all after a check, and has no has_error.
     raise ImportError(
