@@ -384,17 +384,25 @@ end
 matrix_call!(b::Builder, ::typeof(/), args) =
     length(args) == 2 && any(a -> is_active(b, a), args) && is_number(atom_type(b, args[2])) ?
     in_triangle!(b, args[1], entries -> over_entries!(b, /, entries, args[2])) : nothing
-# Whether `X` is `I(n)`. A number times it gets a buffer also where no gradient flows through it.
-function is_unit(b::Builder, X)
+# `n` where `X` is `I(n)`. A number times it gets a buffer also where no gradient flows through it.
+function size_of_unit(b::Builder, X)
     s = get(b.definitions, X, nothing)
-    s isa Statement && s.f === Diagonal || return false
+    s isa Statement && s.f === Diagonal || return nothing
     d = get(b.definitions, only(s.args), nothing)
-    d isa Statement && d.f === all_true
+    d isa Statement && d.f === all_true ? only(d.args) : nothing
 end
-# What is not stored in `X` stays 0, also times `Inf` or divided by 0.
+is_unit(b::Builder, X) = size_of_unit(b, X) !== nothing
+# `k .* I(n)` is a diagonal matrix for any `k`, since `false` times a number is 0.
+function dotted_unit!(b::Builder, args)
+    length(args) == 2 || return nothing
+    k, X = is_unit(b, args[2]) ? args : reverse(args)
+    is_number(atom_type(b, k)) && is_unit(b, X) ? in_triangle!(b, X, entries -> over_entries!(b, *, k, entries)) : nothing
+end
+# What is not stored in `X` stays 0, also times `Inf` or divided by 0. The ones of a unit triangle are entries here.
 function in_triangle!(b::Builder, X, scaled!)
-    for (wrapper, entries) in ((LowerTriangular, dense), (UpperTriangular, dense), (Diagonal, diagonal))
-        atom_type(b, X) <: wrapper || continue
+    for (kind, wrapper, entries) in ((Union{LowerTriangular,UnitLowerTriangular}, LowerTriangular, dense),
+            (Union{UpperTriangular,UnitUpperTriangular}, UpperTriangular, dense), (Diagonal, Diagonal, diagonal))
+        atom_type(b, X) <: kind || continue
         return call!(b, wrapper, GlobalRef(LinearAlgebra, nameof(wrapper)), Any[scaled!(write!(b, entries, X))])
     end
     nothing
@@ -447,14 +455,29 @@ function plus_unit_matrix!(b::Builder, args)
             A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift)), A)
             return write!(b, shifted, A, shift, rows, columns)
         end
-        s isa Statement && s.dotted && s.f === (*) && length(s.args) == 2 || continue
-        for (shift, unit) in (s.args, reverse(s.args))
-            u = get(b.definitions, unit, nothing)
-            u isa Statement && u.f === unit_matrix && is_number(atom_type(b, shift)) && u.args[2] === u.args[3] || continue
-            E = eltype(atom_type(b, unit))
-            A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift), E), A)
-            return write!(b, shifted, A, shift, u.args[2:3]..., (E === Bool ? () : (zero(E),))...)
-        end
+        scaled = number_times_unit(b, term)
+        scaled === nothing && continue
+        shift, E, n = scaled
+        A = with_entries!(b, promote_type(eltype(atom_type(b, A)), atom_type(b, shift), E), A)
+        return write!(b, shifted, A, shift, n, n, (E === Bool ? () : (zero(E),))...)
+    end
+    nothing
+end
+# The number, the type of the ones and `n` where `x` is `s .* Matrix{E}(I, n, n)`, `s .* I(n)` or `s * I(n)`.
+function number_times_unit(b::Builder, x)
+    below(s) = get(b.definitions, only(s.args), nothing)
+    s = get(b.definitions, x, nothing)
+    s isa Statement && s.f === dense && (s = below(s))
+    # `s * I(n)` is a `Diagonal` of `s` times the ones.
+    of_diagonal = s isa Statement && s.f === Diagonal
+    of_diagonal && (s = below(s))
+    s isa Statement && s.dotted && s.f === (*) && length(s.args) == 2 || return nothing
+    for (shift, unit) in (s.args, reverse(s.args))
+        u = get(b.definitions, unit, nothing)
+        u isa Statement && is_number(atom_type(b, shift)) || continue
+        !of_diagonal && u.f === unit_matrix && u.args[2] === u.args[3] && return shift, eltype(atom_type(b, unit)), u.args[2]
+        n = u.f === (of_diagonal ? diagonal : dense) ? size_of_unit(b, only(u.args)) : nothing
+        n === nothing || return shift, Bool, n
     end
     nothing
 end
@@ -467,7 +490,9 @@ function matrix_call!(b::Builder, ::Type{Diagonal}, args)
 end
 function matrix_call!(b::Builder, ::typeof(\), args)
     C, y = args
-    atom_type(b, C) <: Factored && atom_type(b, y) <: StridedVecOrMat || return nothing
+    atom_type(b, C) <: Factored || return nothing
+    keeps_zeros(atom_type(b, y)) && (y = write!(b, dense, y))
+    atom_type(b, y) <: StridedVecOrMat || return nothing
     write!(b, solve_factored, C, with_entries!(b, promote_type(eltype(atom_type(b, C)), eltype(atom_type(b, y))), y))
 end
 function matrix_call!(b::Builder, ::Union{Type{Symmetric},Type{Hermitian}}, args)
@@ -475,6 +500,7 @@ function matrix_call!(b::Builder, ::Union{Type{Symmetric},Type{Hermitian}}, args
     write!(b, from_lower, args[1])
 end
 function matrix_call!(b::Builder, ::typeof(cholesky), args)
+    length(args) == 1 && atom_type(b, only(args)) <: Diagonal{<:LinearAlgebra.BlasReal} && (args = plain!(b, args))
     # A plain matrix is factored in a buffer once it is marked as symmetric.
     length(args) == 1 && atom_type(b, only(args)) <: StridedMatrix{<:LinearAlgebra.BlasReal} || return nothing
     write!(b, cholesky, call!(b, Symmetric, GlobalRef(LinearAlgebra, :Symmetric), Any[write!(b, checked_symmetric, only(args))]))

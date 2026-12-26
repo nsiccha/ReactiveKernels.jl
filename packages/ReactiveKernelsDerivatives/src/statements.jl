@@ -151,7 +151,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     end
     # What a dot makes of a triangle depends on the numbers. Its entries as a plain
     # matrix are the same numbers and always give a plain matrix.
-    dotted && (!b.forward || any(a -> is_active(b, a), args)) && (args = plain!(b, args))
+    dotted && any(a -> keeps_zeros(atom_type(b, a)), args) && (!b.forward || any(a -> is_active(b, a), args) ||
+        !isconcretetype(Base.promote_op(with_dots, Core.Typeof(f), (atom_type(b, a) for a in args)...))) && (args = plain!(b, args))
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)

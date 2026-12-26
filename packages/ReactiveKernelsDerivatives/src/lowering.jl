@@ -409,7 +409,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     end
     f isa OwnedRule && b.forward && any(a -> is_active(b, a), args) &&
         return ruled!(b, f, ref, dotted ? plain!(b, args) : args, dotted && any(is_array, types))
-    step = dotted && f === (+) ? plus_unit_matrix!(b, args) : nothing
+    step = !dotted ? nothing : f === (+) ? plus_unit_matrix!(b, args) : f === (*) ? dotted_unit!(b, args) : nothing
     step === nothing || return step
     result = opened!(b, f, ref, args, dotted)
     result === nothing ? call!(b, f, ref, args; dotted) : result

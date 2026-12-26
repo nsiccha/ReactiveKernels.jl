@@ -366,13 +366,13 @@
   leaves out. In a plate over `eachcol(A)`, a complex number of the cell beside its column
   was conjugated, and `dot` of a column with small whole numbers, such as `UInt8`, did not
   wrap around as Julia's does.
-- `I(n)` is the diagonal matrix it is in Julia, and a triangle or a `Diagonal` divided by a
-  number stays one: `(2.0 * I(n)) * x` with an infinite entry, or a triangle divided by 0,
+- `I(n)` is the diagonal matrix it is in Julia, and a triangle or a `Diagonal` times or
+  divided by a number stays one, also a `UnitLowerTriangular`: `(2.0 * I(n)) * x` with an infinite entry, or a triangle divided by 0,
   gave `NaN` where Julia has 0 beside the diagonal. The solve `(L / k) \ y` is taken now.
   `A .+ s .* Matrix{Float64}(I, n, n)` gives the `NaN` that Julia gives for an infinite `s`,
   and with `Matrix{Float32}(I, n, n)` a whole number above 2^24 is rounded as in Julia.
-- `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` of a `Symmetric`
-  matrix, which Julia does not have, is refused.
+- `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` along an axis of a
+  `Symmetric`, a `Diagonal` or a triangle is refused where Julia has none.
 
 ### Changed
 
