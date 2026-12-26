@@ -1,2 +1,0 @@
-.github/ci-test/patterns_review23.jl
-.github/ci-test/patterns_review24.jl

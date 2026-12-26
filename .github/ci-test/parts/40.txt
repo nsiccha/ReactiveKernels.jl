@@ -1,9 +1,0 @@
-.github/ci-test/patterns_review27_a5.jl
-.github/ci-test/patterns_review27_a6.jl
-.github/ci-test/patterns_review27_b2.jl
-.github/ci-test/patterns_review27_b4.jl
-.github/ci-test/patterns_review27_p1.jl
-.github/ci-test/patterns_review27_p2.jl
-.github/ci-test/patterns_review27_p3.jl
-.github/ci-test/patterns_review27_p4.jl
-.github/ci-test/patterns_review27_p5.jl
