@@ -87,6 +87,34 @@ end
 @kernel law_of_range(q::Vector{Float64}, r::typeof(1.0:3.0)) = begin
     lp::Float64 = sum(plate(r) do i; _student_log1p(3.0, exp(i) / q[1]); end)
 end
+# A range that has no name in the kernel: a constant of the module, one put into the source, and one quoted there.
+const FIXED = Int8(-128):Int8(-125)
+lowered(i, c) = (i - Int8(3)) * c
+const UNNAMED = (constant = :FIXED, spliced = FIXED, quoted = QuoteNode(FIXED))
+const OF_UNNAMED = (summed = r -> :(q[1] * sum(-, $r)), cells = r -> :(sum(plate($r) do i; q[1] * -i; end)), below = r -> :(sum(lowered.($r, q[1]))),
+    cells_below = r -> :(sum(plate($r) do i; (i - $(Int8(3))) * q[1]; end)))
+for (kind, r) in pairs(UNNAMED), (name, body) in pairs(OF_UNNAMED)
+    @eval @kernel $(Symbol(name, :_, kind))(q::Vector{Float64}) = begin
+        lp::Float64 = $(body(r))
+    end
+end
+# A number with an `identity` of its own, which Julia calls for no entry here.
+struct Tag <: Real
+    v::Float64
+end
+Tag(x::Tag) = x
+Base.identity(x::Tag) = Tag(7 * x.v)
+Base.:+(x::Tag, y::Tag) = Tag(x.v + y.v)
+Base.:*(n::Integer, x::Tag) = Tag(n * x.v)
+Base.:*(x::Tag, c::Float64) = x.v * c
+const TAGGED = StepRangeLen{Tag,Tag,Tag,Int}(Tag(1), Tag(1), 3, 1)
+doubled(i, c) = (i * 2.0) * c
+@kernel tagged_cells(q::Vector{Float64}, r::typeof(TAGGED)) = begin
+    lp::Float64 = sum(plate(r) do i; (i * 2.0) * q[1]; end)
+end
+@kernel tagged_dot(q::Vector{Float64}, r::typeof(TAGGED)) = begin
+    lp::Float64 = sum(doubled.(r, q[1]))
+end
 @kernel sixteen_bits_filled(q::Vector{Float16}, n::Int) = begin
     lp::Float16 = begin
         y = zeros(Float16, n)
@@ -152,6 +180,18 @@ end
     # Each entry is negated in eight bits, where a new range is empty.
     @test prepare(gradient_kernel(RangeEntries.summed_eight; active = :q))([1.5], Int8(-128):Int8(-125)) == (375.0, [250.0])
     @test prepare(gradient_kernel(RangeEntries.dotted_eight; active = :q))([1.5], Int8(-128):Int8(-125)) == (0.0, [0.0])
+end
+@testset "entries of ranges: $name of a range without a name, $kind" for name in keys(RangeEntries.OF_UNNAMED), kind in keys(RangeEntries.UNNAMED)
+    by_julia = Float64(name in (:summed, :cells) ? sum(-, RangeEntries.FIXED) : sum(i -> i - Int8(3), RangeEntries.FIXED))
+    @test by_julia == 250
+    kernel = getglobal(RangeEntries, Symbol(name, :_, kind))
+    @test prepare(gradient_kernel(kernel; active = :q))([1.5]) == (1.5 * by_julia, [by_julia])
+end
+@testset "entries of ranges: numbers with an `identity` of their own" begin
+    @test sum(i -> RangeEntries.doubled(i, 1.5), RangeEntries.TAGGED) == 18.0
+    for kernel in (RangeEntries.tagged_cells, RangeEntries.tagged_dot)
+        @test_throws GradientError gradient_kernel(kernel; active = :q)
+    end
 end
 if ReactiveKernelsJS.default_node() !== nothing
     @testset "entries of ranges in JavaScript" begin

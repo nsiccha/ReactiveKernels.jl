@@ -152,7 +152,8 @@ function entries_of_ranges!(b::Builder, f, args::Vector{Any}, types)
 end
 
 # The entries that cells, or a function under a dot, give: an array of their own, no range.
-no_range!(b::Builder, a) = a isa Symbol && is_range(b.types[a]) ? copied!(b, a) : a
+# One that is a constant of a module, or stands in the source itself, gets a name for that.
+no_range!(b::Builder, a) = a isa Union{Each,Column} || !is_range(atom_type(b, a)) ? a : copied!(b, named_array!(b, a))
 # `Union{}`, the type of what always throws, is below every type.
 is_range(T) = T <: AbstractRange && T !== Union{}
 
