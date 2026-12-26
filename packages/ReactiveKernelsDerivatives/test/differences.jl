@@ -20,6 +20,12 @@ function close_to(a, b; tolerance, size_of = largest_or_one)
     size(limit) in ((), size(b)) && all(isfinite, limit) || error("`size_of` has to give a finite number, or one for each entry")
     all((a .== b) .| (isfinite.(b) .& (abs.(a .- b) .<= limit)))
 end
+"""
+Whether a gradient that reuses its arrays gives the `(value, slope)` that the one which makes new ones gives, but for the
+last digits: the two may add up a sum in another order. On Julia 1.12 one test had 0.07440000000000001 for 0.0744.
+"""
+same_with_reused(ours, (value, slope)) = typeof(ours) === typeof((value, slope)) &&
+    close_to([first(ours)], [value]; tolerance = 8eps(float(typeof(value)))) && close_to(last(ours), slope; tolerance = 8eps(eltype(slope)))
 
 """
     like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = tolerance, size_of = largest_or_one)

@@ -62,7 +62,7 @@ function check_behind((kernel, plain), inputs)
         theirs = ask_enzyme(enzyme, q, y)
         theirs === nothing || like_enzyme((slope,), (last(theirs),), (true_ones,); known = 1e-8)
         reused = prepare_nonallocating(g, q, y)
-        @test isequal(reused(q, y), (value, slope))
+        @test same_with_reused(reused(q, y), (value, slope))
         @test bytes_behind(reused, q, y) == 0
     end
 end
@@ -126,7 +126,7 @@ end
         value, slope = prepare(g)(q, y)
         @test value isa Float32 && value ≈ Float32(whole ? s : s * q[1]) && slope ≈ Float32[whole ? by_s : by_s * q[1] + s, 0]
         reused = prepare_nonallocating(g, q, y)
-        @test isequal(reused(q, y), (value, slope)) && bytes_behind(reused, q, y) == 0
+        @test same_with_reused(reused(q, y), (value, slope)) && bytes_behind(reused, q, y) == 0
     end
 end
 @testset "a conversion that keeps the type of what a loop leaves" begin

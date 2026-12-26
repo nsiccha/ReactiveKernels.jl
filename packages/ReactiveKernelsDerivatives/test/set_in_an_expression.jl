@@ -31,7 +31,7 @@ function check_read((kernel, plain), inputs; bytes = 0)
         theirs = ask_enzyme(enzyme, q, y)
         theirs === nothing || like_enzyme((slope,), (last(theirs),), (true_ones,); known = 1e-8)
         reused = prepare_nonallocating(g, q, y)
-        @test isequal(reused(q, y), (value, slope))
+        @test same_with_reused(reused(q, y), (value, slope))
         bytes === nothing || @test bytes_of_a_read(reused, q, y) == bytes
     end
 end
