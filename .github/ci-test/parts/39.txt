@@ -1,0 +1,5 @@
+.github/ci-test/patterns_review26_d2.jl
+.github/ci-test/patterns_review26_e1.jl
+.github/ci-test/patterns_review26_f3.jl
+.github/ci-test/patterns_review27_a3.jl
+.github/ci-test/patterns_review27_a4.jl

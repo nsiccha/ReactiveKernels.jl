@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [part 1, part 2, part 3, part 4, part 5, part 6, part 7, part 8, part 9, part 10, part 11, part 12, part 13, part 14, part 15, part 16, part 17, part 18, part 19, part 20, part 21, part 22, part 23, part 24, part 25, part 26, part 27, part 28, part 29, part 30, part 31, part 32, part 33, part 34, part 35, part 36, part 37]
+        part: [part 1, part 2, part 3, part 4, part 5, part 6, part 7, part 8, part 9, part 10, part 11, part 12, part 13, part 14, part 15, part 16, part 17, part 18, part 19, part 20, part 21, part 22, part 23, part 24, part 25, part 26, part 27, part 28, part 29, part 30, part 31, part 32, part 33, part 34, part 35, part 36, part 37, part 38, part 39, part 40]
     steps:
       # Tests of recorded benchmarks compare the source with earlier commits.
       - uses: actions/checkout@v7
@@ -69,7 +69,7 @@ jobs:
           JULIA_PROJECT: ${{ runner.temp }}/environment-main
         shell: bash
         run: |
-          MAIN=02ff26f19c2d148aa179c5b43c47816666fbd45c
+          MAIN=ddecfff9024026d4a66e91ae739135bd05edbea0
           sort -u "$RUNNER_TEMP/failed.txt" > "$RUNNER_TEMP/again.txt"
           git worktree add --detach "$RUNNER_TEMP/main" "$MAIN"
           mkdir -p "$JULIA_PROJECT" "$RUNNER_TEMP/main/.github/ci-test"

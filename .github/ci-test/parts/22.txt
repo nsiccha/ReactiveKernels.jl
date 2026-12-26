@@ -7,3 +7,4 @@
 .github/ci-test/patterns_review.jl
 .github/ci-test/patterns_stores.jl
 .github/ci-test/patterns_review12.jl
+packages/ReactiveKernelsWGSL/test/test_wgsl.jl

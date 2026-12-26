@@ -6,7 +6,7 @@ const ROOT = normpath(joinpath(@__DIR__, "..", ".."))
 project = TOML.parsefile(joinpath(ROOT, "Project.toml"))
 beside = ("ReactiveKernelsCompatibilityExamples", "ReactiveKernelsDistributionKernels",
           "ReactiveKernelsPPLExamples", "ReactiveKernelsDerivatives",
-          "ReactiveKernelsJS", "ReactiveKernelsFlatPPL", "ReactiveKernelsCpp",
+          "ReactiveKernelsJS", "ReactiveKernelsWGSL", "ReactiveKernelsFlatPPL", "ReactiveKernelsCpp",
           "ReactiveKernelsBatchingExamples", "ReactiveKernelsKernelExamples")
 Pkg.develop([PackageSpec(path = ROOT);
              [PackageSpec(path = joinpath(ROOT, "packages", name)) for name in beside];

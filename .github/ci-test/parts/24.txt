@@ -1,7 +1,6 @@
 test/test_ad.jl
 packages/ReactiveKernelsDistributionKernels/test/test_chinese_restaurant_process.jl
 test/test_factorization_failure.jl
-test/test_wgsl_pairs.jl
 test/test_shared_preparation.jl
 packages/ReactiveKernelsFlatPPL/test/test_recursive_helpers.jl
 test/test_cell_position_maps.jl
@@ -57,3 +56,4 @@ packages/ReactiveKernelsDistributionKernels/test/test_zero_inflated_binomial_log
 test/test_ad_warm.jl
 test/test_declared_plate_clone_ad.jl
 test/test_runtests_selector.jl
+packages/ReactiveKernelsWGSL/test/test_wgsl_precision.jl

@@ -60,3 +60,4 @@ test/test_streaming_helpers.jl
 test/test_plate_fold_lift.jl
 test/test_module_replacement.jl
 packages/ReactiveKernelsCpp/test/test_cpp_authored_errors_ad.jl
+test/test_procedure_derivative_kernels.jl

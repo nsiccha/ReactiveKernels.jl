@@ -1,8 +1,6 @@
 test/test_precompiled_prepared.jl
-test/test_wgsl.jl
 test/test_jax_record_plates.jl
 test/test_nonallocating_loop_order.jl
-test/test_wgsl_precision.jl
 test/test_jax_scalar_rules.jl
 test/test_jax_source_control.jl
 test/test_jax_checked_rules.jl

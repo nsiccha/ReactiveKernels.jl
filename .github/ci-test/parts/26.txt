@@ -60,3 +60,4 @@ test/test_cell_factor_shape_reads.jl
 test/test_native_exemplar_rank.jl
 packages/ReactiveKernelsCpp/test/test_cpp_stable_names.jl
 test/test_ad_exception.jl
+test/test_kernel_transform_table.jl
