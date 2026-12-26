@@ -48,7 +48,7 @@ The RK-owned `rk_symmetric_eigvals` and `rk_symmetric_eigvecs` use the upper
 triangle and retain their authored derivative rules. Their slope belongs to the
 upper triangle too, as that of `eigen(Symmetric(A))` does: an entry above the
 diagonal counts for both places it stands for, and the entries below it get zero
-(ReactiveKernels 0.2.377 and later). A dynamically padded
+(ReactiveKernels 0.2.379 and later). A dynamically padded
 matrix cannot be passed to the eigensolver because the padding would
 contribute additional eigenvalues.
 

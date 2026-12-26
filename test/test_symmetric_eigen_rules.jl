@@ -201,7 +201,7 @@ end
 end
 
 # Only the upper triangle follows `q`: a right value and a wrong slope before
-# ReactiveKernels 0.2.377, 10.5527 instead of 11.0189 at `q = 0.4`.
+# ReactiveKernels 0.2.379, 10.5527 instead of 11.0189 at `q = 0.4`.
 @kernel _seig_upper_loss(q::Vector{Float64}, X::Matrix{Float64}) = begin
     S::Matrix{Float64} = triu(X .* q[1]) + X
     R::Vector{Float64} = rk_symmetric_eigvals(S)

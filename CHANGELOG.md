@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.377
+## 0.2.379
 
 - **Fixed, wrong results:** the slope of `rk_symmetric_eigvals(A)` and `rk_symmetric_eigvecs(A)`
   is right where only the upper triangle of `A` depends on what is differentiated. Both
@@ -35,6 +35,24 @@ are recorded in the git history only.
   for, twice the old number, and an entry below has zero, as JAX gives for
   `eigvals(Symmetric(A))`. `(G + G') / 2` is the old result. A slope with
   respect to the parameters of a symmetric matrix, as a covariance, stays as it was.
+
+## 0.2.378
+
+- **Fixed:** `@kernel` now finds writes in the expression that supplies the
+  function to call, including in dotted calls. For an input `x`, it refuses
+  `scale_by(first(sort!(x)))(v)` just as it refuses `first(sort!(x))`.
+  Use `scale_by(first(sort(x)))(v)` to sort a copy. The check also covers
+  immediately called functions with no arguments, such as `(() -> sort!(x))()`.
+  Inside a `@traceable` helper, native preparation now protects the input
+  when the function expression gives it another name. For example,
+  `(a = x; sum)(sort!(a))` could sort the caller's `x` in place.
+
+## 0.2.377
+
+- When a plate cell computes the indices for a selection such as
+  `effect[groups[c]]`, the selection now uses those indices even if
+  `effect` comes from an earlier broadcast. Preparing the broadcast could
+  read the indices before assignment or use an earlier value.
 
 ## 0.2.376
 
