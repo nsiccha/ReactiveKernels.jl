@@ -386,6 +386,9 @@
   `sum(maximum, zip(w, x))` had the value and the slope of `maximum(zip(w, x))`, without an error.
   `sum(f, z)` is now the sum that Julia gives. `f.(z)` is refused, with "runs over what
   is in a `Zip`, which is no array": write `sum(f, zip(w, x))` for `sum(f.(zip(w, x)))`.
+- Fixed: `x::T` inside an expression, as in `q[1]::Int + 1`, was read as `x`. Where `x` is no `T`
+  Julia throws, and the gradient gave a value. It is refused now. A type that the gradient does
+  not know when it is written, as in `x::typeof(y)`, is still passed over.
 - Refused now, where 0.1.0 gives the right gradient: an array type of yours, or of another
   package, that holds an array or an address, where Julia's code reads it. Examples with a
   type `MyArray` that holds the data `y`:

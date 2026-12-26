@@ -95,7 +95,7 @@ function lower!(b::Builder, s::Scope, ex::Expr)
     elseif head === :let
         lower_let!(lower!, b, s, args)
     elseif head === :(::) && length(args) == 2
-        lower!(b, s, args[1])
+        asserted!(b, s, args...)
     elseif head === :if || head === :elseif
         length(args) == 3 || refuse("an `if` without `else`: `", ex, "`")
         choice!(b, s, lower!(b, s, args[1]), args[2], args[3])
@@ -187,6 +187,42 @@ end
 is_a_copy(b::Builder, a, T::Type) = a isa Symbol && T <: Array && (V = atom_type(b, a)) <: AbstractArray && eltype(V) === eltype(T) &&
     Base.promote_op(copy, V) === T && !any(is_read, named_in(V))
 copied!(b::Builder, a) = write!(b, identity, a; dotted = true)
+# `x::T` inside an expression converts nothing: Julia throws where `x` is no `T`. A type that is
+# not known here, as `x::typeof(y)`, is passed over.
+function asserted!(b::Builder, s::Scope, x, type)
+    value = lower!(b, s, x)
+    never(b, value) && return value
+    T, X = type_in(b, s, type), atom_type(b, value)
+    T isa Type && !(X <: T) && refuse("`", x, "::", type, "`, where `", x, "` is a ", X)
+    value
+end
+"The type or the module that `x` names in `s`, with its parameters, or `nothing` where that is not known here."
+type_in(b::Builder, s::Scope, x) = named_constant(s, x)
+function type_in(b::Builder, s::Scope, x::Symbol)
+    haskey(s.names, x) || return named_constant(s, x)
+    a = s.names[x]
+    a isa Symbol ? get(b.bindings, a, nothing) : a isa GlobalRef ? named_constant(s, a) : a
+end
+type_in(::Builder, ::Scope, x::QuoteNode) = x.value
+function type_in(b::Builder, s::Scope, x::Expr)
+    if x.head === :. && length(x.args) == 2
+        M, name = type_in(b, s, x.args[1]), type_in(b, s, x.args[2])
+        return M isa Module && name isa Symbol ? named_constant(s, GlobalRef(M, name)) : nothing
+    end
+    x.head === :tuple && return (parts = Any[type_in(b, s, a) for a in x.args]; any(isnothing, parts) ? nothing : Tuple(parts))
+    x.head === :curly || return nothing
+    # `<:Real` stands for a parameter of its own.
+    free = TypeVar[]
+    parts = Any[Meta.isexpr(a, :<:, 1) ? (T = type_in(b, s, a.args[1]); T isa Type ? (push!(free, TypeVar(:T, T)); last(free)) : nothing) :
+        type_in(b, s, a) for a in x.args]
+    any(isnothing, parts) && return nothing
+    try
+        foldr(UnionAll, free; init = Core.apply_type(parts...))
+    catch e
+        e isa TypeError || e isa ErrorException || rethrow()
+        nothing
+    end
+end
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
     T isa Type && atom_type(b, value) <: T && return value

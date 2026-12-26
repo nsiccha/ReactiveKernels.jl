@@ -95,6 +95,7 @@ const Named = @NamedTuple{first::V, second::V}
     refused(:(first(sum(halves, zip(x, q)))), "whose terms are no numbers of one type")
     # A pair is no named tuple with the names `first` and `second`. Julia throws here.
     refused(:(begin; p::Named = q => x; sum(p.first); end), "a Pair{Vector{Float64}, Vector{Float64}} as a @NamedTuple")
+    refused(:(sum(((q => x)::Named).first)), "is a Pair{Vector{Float64}, Vector{Float64}}")
     refused(:(sum(p -> p[1] * p[2], zip(x, q))), "a function written in place")
 end
 end

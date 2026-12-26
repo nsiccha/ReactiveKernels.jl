@@ -62,6 +62,8 @@ const FORMS = [
     # `prod`, `extrema` and `only` have no shortcut.
     "one operand" => ([TOGETHER; NUMBERS; ARRAYS], every(:length, :first, :last, :values, :sum, :prod, :maximum, :minimum, :extrema, :only, :isempty, :identity, :typeof, :eltype, :zero, :*, :+, :-)),
     "a function first" => ([TOGETHER; NUMBERS; ARRAYS], [p -> :($f($g, $p)) for f in (:sum, :maximum, :minimum) for g in (:abs2, :abs, :identity, :cos, :half_of)]),
+    # `p::T` converts nothing, and throws where `p` is no `T`.
+    "a type asserted" => ([TOGETHER; NUMBERS; ARRAYS], [p -> Expr(:(::), p, T) for T in (:Float64, :Real, :V, :(Vector{Float64}), :(AbstractArray{<:Real}), :Two, :(Tuple{Any,Any}), :NamedTuple, :(Pair{Float64,Float64}), :Pair)]),
     "over steps" => (STEPS, [p -> :(sum($f, $p)) for f in (:first, :last, :of_both, :told)]),
     "a part" => ([TOGETHER; NUMBERS; VECTORS], [p -> :(first($p, 1)), p -> :(first($p, 2)), p -> :(last($p, 2)), p -> :($p[1]), p -> :($p[2]), p -> :($p[end]), p -> :(getfield($p, 1)),
         p -> :(begin; x, y = $p; told(x) + 2 * told(y); end), p -> :(let; x::Two = $p; x; end)]),
