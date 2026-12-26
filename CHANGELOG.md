@@ -24,6 +24,10 @@ are recorded in the git history only.
 
 ## 0.2.351
 
+- `_lowered_source(f, types; loops = true)`, for packages that read the source of an ordinary
+  function, gives a function with `for` loops back with each loop as a loop. Without the
+  keyword nothing changes: `cpp_source`, `jax_source` and `flatppl_source` still refuse a
+  helper whose loop has no recorded source.
 - `@plate for` over arrays of different types at the loop index, as in
   `r[i] = y[i] - effect[group[i]]`, is type stable. The check that each array has the
   loop's indices ran over all arrays at once, so every call allocated 32 bytes,
