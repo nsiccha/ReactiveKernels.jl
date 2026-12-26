@@ -700,9 +700,13 @@ function cell_call!(ctx, f, args, broadcast)
             return cell_fold!(ctx, f, cell_values!(ctx, only(args)))
         (f === vcat || f === RK._native_vcat) && any(x -> is_cell_vector(x) || is_cell_column(x), args) &&
             return any(is_cell_column, args) ? join_columns!(ctx, args) : cell_vcat!(ctx, args)
-        f === vec && length(args) == 1 && only(args) isa Union{CellSeries,BlockColumn} && return only(args)
-        f === vec && length(args) == 1 && only(args) isa CellInput && !only(args).mapped &&
-            return only(args)
+        if f === vec && length(args) == 1
+            # The column itself is a vector. Keep its blocks and their bounds
+            # until the cell selects one of them.
+            x = only(args)
+            x isa Union{CellSeries,IndexSeries,BlockColumn} && return x
+            x isa CellInput && !x.mapped && return x
+        end
         (f === getindex || f === RK._readonly_gather) && length(args) == 2 &&
             return read_index(ctx, args...)
         if f === view && length(args) == 2 && args[2] isa BlockSelection

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.18
+
+- **Fixed:** in a plate with a scan, `vec(positions)[i]` reads the same
+  integer vector as `positions[i]`. Each cell keeps its own positions.
+
 ## 0.1.17
 
 - **New:** `flatppl_source` translates a helper of any number of arguments that first checks

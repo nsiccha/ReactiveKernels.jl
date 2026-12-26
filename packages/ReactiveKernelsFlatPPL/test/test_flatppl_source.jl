@@ -4849,6 +4849,32 @@ end
     end
 end
 
+@kernel linear_steps(y, positions, weights) = begin
+    out = plate(eachindex(y), y) do i, v
+        selected = weights[vec(positions)[i]]
+        path = scan(selected; init=0.0) do carry, w
+            next = carry + w * v[1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "vec keeps one vector of integer positions per scan cell" begin
+    weights = [0.6, 1.2]
+    d = (; y=[[1.0], [2.0], [3.0]], positions=[[2, 1], [1, 1], [1, 2]], weights)
+    text = check(linear_steps, d).text
+    @test count("scan(", text) == 1
+    for (y, positions) in (([[0.4]], [[2]]), ([[0.3, 0.5], [0.2, -0.4]], [[1, 2, 1], [2, 2, 1]]))
+        @test check(linear_steps, (; y, positions, weights)).text == text
+    end
+    for bad in (0, 3)
+        @test_throws "index outside" emit(linear_steps, (; d..., positions=[[1], [bad], [1]]))
+    end
+    for positions in ([[1], [1, 2], [2]], [Int[], Int[], Int[]])
+        @test_throws "equal nonempty cell lengths" emit(linear_steps, (; d..., positions))
+    end
+end
+
 @kernel flags(r::V, d::Matrix{Float64}) = begin
     rows = 1:size(d, 1)
     same = rows .== transpose(rows)
