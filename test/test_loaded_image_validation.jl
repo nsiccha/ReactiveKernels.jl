@@ -11,6 +11,7 @@ using Test
 # From Julia 1.12 on the loader's log names every such call, so this needs no
 # list of the methods other packages define; `test_image_invalidation.jl` and
 # `test_symbol_invalidation.jl` read the log of Julia 1.10, which does not.
+@testset "cached code beside other packages" begin
 if VERSION >= v"1.12"
     @testset "loading beside other packages discards no cached code" begin
         script = raw"""
@@ -39,26 +40,34 @@ if VERSION >= v"1.12"
             end
             # The log names calls at all: other packages' images have some.
             @assert !isempty(changed)
-            root(m) = (p = parentmodule(m); p === m ? m : root(p))
-            const JULIA = (Base, Core, Core.Compiler)
+            # `Main` is the parent of `Base`, so a module is looked for on the way up.
+            inside(m, owner) = m === owner || (p = parentmodule(m); p !== m && inside(p, owner))
+            julias(m) = inside(m, Base) || inside(m, Core)
+            @assert julias(Base.Iterators) && julias(Core.Compiler) && !julias(ReactiveKernels)
+            # Enzyme 0.13.233 repeats `ndims` and `eltype` of `AbstractArray` for its
+            # `TupleArray`. Those methods are redundant, and our Enzyme has removed them.
+            redundant(m) = m isa Method && m.module === Enzyme &&
+                m.name in (:ndims, :eltype) && occursin("TupleArray", string(m.sig))
             # The call is ours if only functions of Julia stand between it and
             # one of ours: Julia compiled them for the types we passed.
             sites = Dict{String,Vector{String}}()
             for code in keys(callee)
                 method = definition(code)
-                method isa Method && root(method.module) === ReactiveKernels || continue
+                method isa Method && inside(method.module, ReactiveKernels) || continue
                 at, seen = code, Base.IdSet{Any}()
                 while !haskey(changed, at) && haskey(callee, at) && !(at in seen)
                     push!(seen, at)
                     at = callee[at]
                     m = definition(at)
-                    m isa Method && root(m.module) in JULIA || (at = nothing; break)
+                    m isa Method && julias(m.module) || (at = nothing; break)
                 end
                 haskey(changed, at) || continue
                 # A workload of the image runs nowhere else.
                 startswith(string(method.name), "_precompile") && continue
+                all(((_, matches),) -> all(redundant, matches), changed[at]) && continue
                 calls = get!(sites, string(method.name, " at ", basename(string(method.file)), ":", method.line), String[])
                 for (call, matches) in changed[at]
+                    all(redundant, matches) && continue
                     push!(calls, string(first(replace(string(call), r"\s+" => " "), 200), " now matches ",
                         join((first(string(m isa Method ? m : definition(m)), 200) for m in matches), " and ")))
                 end
@@ -85,8 +94,14 @@ if VERSION >= v"1.12"
             ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
             definition(x) = x isa Core.CodeInstance ? definition(x.def) :
                 x isa Core.MethodInstance ? x.def : hasproperty(x, :def) ? definition(x.def) : x
-            root(m) = (p = parentmodule(m); p === m ? m : root(p))
-            const JULIA = (Base, Core, Core.Compiler)
+            # `Main` is the parent of `Base`, so a module is looked for on the way up.
+            inside(m, owner) = m === owner || (p = parentmodule(m); p !== m && inside(p, owner))
+            julias(m) = inside(m, Base) || inside(m, Core)
+            @assert julias(Base.Iterators) && julias(Core.Compiler) && !julias(ReactiveKernels)
+            # Enzyme 0.13.233 repeats `ndims` and `eltype` of `AbstractArray` for its
+            # `TupleArray`. Those methods are redundant, and our Enzyme has removed them.
+            redundant(m) = m isa Method && m.module === Enzyme &&
+                m.name in (:ndims, :eltype) && occursin("TupleArray", string(m.sig))
             sites, pending, chain, discarded = Dict{String,Set{String}}(), Any[], Any[], 0
             let i = START
                 while i < length(LOG)
@@ -98,13 +113,13 @@ if VERSION >= v"1.12"
                         push!(chain, entry)
                         method = definition(entry)
                         # The call is ours if only functions of Julia stand between.
-                        method isa Method && root(method.module) === ReactiveKernels &&
+                        method isa Method && inside(method.module, ReactiveKernels) &&
                             !startswith(string(method.name), "_precompile") &&
-                            all(x -> (m = definition(x); m isa Method && root(m.module) in JULIA), chain[1:end-1]) &&
+                            all(x -> (m = definition(x); m isa Method && julias(m.module)), chain[1:end-1]) &&
                             push!(pending, (method, first(chain)))
                         i += 2
                     elseif entry isa Method && note isa String
-                        for (method, call) in pending
+                        redundant(entry) || for (method, call) in pending
                             push!(get!(Set{String}, sites, string(method.name, " at ", basename(string(method.file)), ":", method.line)),
                                 string(first(replace(string(call), r"\s+" => " "), 200), " now matches ", first(string(entry), 200)))
                         end
@@ -126,4 +141,5 @@ if VERSION >= v"1.12"
                    --project=$(Base.active_project()) -e $script`, String)
         @test out == ""
     end
+end
 end
