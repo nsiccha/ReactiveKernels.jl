@@ -38,7 +38,10 @@ are recorded in the git history only.
   literal in the location, as in `a .+ b .* x .+ 0.5`, where the types of `a` and `b` are
   declared. Where a declared type is left open (`a::Real`), the types are read when the
   kernel is called, and the literal is not seen then: called with 32-bit numbers, such a
-  kernel computes its `Float64` rows itself.
+  kernel computes its `Float64` rows itself. A live value that the kernel computes from
+  inputs without a declared type, right in front of the location, is not read then
+  either. Beside 32-bit numbers it keeps the rows also where it is a `Float64` itself;
+  beside nothing but indices the statistics apply as before, also where it has 32 bits.
 
 ## 0.2.351
 

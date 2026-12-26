@@ -101,6 +101,34 @@ end
     total = sum(cells)
     return total
 end
+# A live part that the region computes itself (`z`), from a value that has no
+# declaration of its own (`tau`).
+@kernel noncentred(X::Matrix{Float64}, g::Vector{Int}, y::Vector{Float64}, beta::Vector{Float64},
+                   raw::Vector{Float64}, log_tau::Float64, sigma::Float64) = begin
+    tau = exp(log_tau)
+    eta = X * beta
+    z = tau .* raw
+    mu = eta .+ z[g]
+    cells = plate(y, mu) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = sum(cells)
+    return total
+end
+# The same with inputs that have no declared type: nothing proves `z`, and the
+# 64-bit design beside it makes the rows Float64 whatever `z` is.
+@kernel noncentred_open(X::Matrix{Float64}, g::Vector{Int}, y::Vector{Float64}, beta::Vector{Float64},
+                        raw, log_tau, sigma) = begin
+    tau = exp(log_tau)
+    eta = X * beta
+    z = tau .* raw
+    mu = eta .+ z[g]
+    cells = plate(y, mu) do yi, mi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total = sum(cells)
+    return total
+end
 
 program(k) = string(ReactiveKernels.code_expr(k))
 bytes(k, args...) = (k(args...); @allocated k(args...))
@@ -196,6 +224,21 @@ bytes_of_check(parts) = (many_parts(parts...); @allocated many_parts(parts...))
         @test k(wide, -0.2, 1.5) isa Float64
         @test k(wide, -0.2, 1.5) ≈ rows(wide, -0.2, 1.5) rtol = 1e-12
     end
+    @testset "a part computed inside the region: $name" for (name, spec) in (
+            ("proven by the plan", noncentred), ("beside a 64-bit design", noncentred_open))
+        wide, response = Float64.(X), Float64.(y)
+        live = (Float64.(beta), Float64.(alpha), -0.4, 1.5)
+        rows = prepare(spec; want = :total, bound = (; X = wide, g, y = copy(response)),
+                       bound_statistics = false)
+        k = prepare(spec; want = :total, bound = (; X = wide, g, y = response))
+        expected = rows(live...)
+        @test k(live...) isa Float64
+        @test k(live...) ≈ expected rtol = 1e-10
+        # The statistics answer and read no row: the value stays when the bound
+        # response is overwritten.
+        response .= NaN
+        @test k(live...) ≈ expected rtol = 1e-10
+    end
     @testset "the check at entry" begin
         @test keeps(Union{}, 1.5, [1f0])
         @test keeps(Float32, 1.5)
@@ -211,6 +254,13 @@ bytes_of_check(parts) = (many_parts(parts...); @allocated many_parts(parts...))
         @test !keeps(Float64, Any[1f0])
         @test !keeps(Union{}, Real[1.0])
         @test !keeps(Float64, "x")
+        # Beside a part that nothing proves.
+        beside(known, parts...) = RK._ls_keeps_rows_beside_unproven(foldl(RK._ls_row_type, parts; init = known))
+        @test beside(Float64, [1f0])
+        @test beside(Union{}, [1, 2])
+        @test beside(Union{})
+        @test !beside(Float32, [1, 2])
+        @test !beside(Union{}, Real[1.0])
         # Decided while compiling, whatever the number of parts.
         wide = ntuple(i -> isodd(i) ? rand(Float32, 4) : 1.5, 33)
         narrow = ntuple(i -> isodd(i) ? rand(Float32, 4) : 1.5f0, 33)

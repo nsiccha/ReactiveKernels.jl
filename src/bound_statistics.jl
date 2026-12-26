@@ -777,6 +777,14 @@ function _ls_rows_narrower(p::Plan, proof::Base.RefValue{Any}, location::Value, 
     E = T isa Type ? _ls_entry_type(T) : Any
     isconcretetype(E) ? !_ls_keeps_rows(E) : _ls_rows_narrower(parts)
 end
+# Beside a part of the location that is computed inside the region and whose
+# type nothing proves, the other parts decide where they can. Parts that make
+# the rows Float64 or wider do so whatever that part is. Parts that show
+# 32-bit numbers, or an element type that is not concrete, keep the rows.
+# Parts that show no floating-point number at all (indices, or none) leave it
+# open, and the statistics apply as they did before this rule.
+@inline _ls_keeps_rows_beside_unproven(::Type{T}) where {T} =
+    _ls_keeps_rows(T) || T === Union{} || isconcretetype(T) && T <: Integer
 # The check at a region's entry is one call of `_ls_row_type` per part whose
 # type the declarations leave open, each with two arguments, so that the
 # compiler decides it for any number of parts (measured with 64 parts on Julia
@@ -2006,6 +2014,10 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
     # multiply two matrices. Only a vector supplies one coefficient per
     # design column. Check its rank at entry, or require proof if the value
     # is produced inside an overlapping region.
+    # What the enclosing lowering has proven for the region's inputs: without
+    # it an input that has no declaration of its own counts as `Any` here, and
+    # so does everything the region computes from it.
+    evidence = get(kwargs, :contract_have_types, nothing)
     proof = nothing
     for r in fast.recipes
         r.op isa Union{_LSLocationCall, _LSWeightedTotal} || continue
@@ -2020,7 +2032,8 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
                 push!(checks, Expr(:call, GlobalRef(Core, :isa), names[id],
                                    GlobalRef(Base, :AbstractVector)))
             else
-                proof === nothing && (proof = _plate_contract_value_types(fast))
+                proof === nothing &&
+                    (proof = _plate_contract_value_types(fast; have_types = evidence))
                 T = get(proof, id, Any)
                 push!(checks, T !== Union{} && T <: AbstractVector)
             end
@@ -2030,15 +2043,18 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         # types of the location's data and live values leave that open, the
         # region reads the open ones as they arrive. What the declarations
         # give is promoted here, and a part computed inside the region counts
-        # by its proven type. Parts that are all declared need no check: a
-        # location that is rewritten although they are narrow has Float64
-        # rows as written, by the type the plan proves for it. A weighted
-        # total needs none either: its guard takes Float64 live values only
-        # (`_LSScaleGuard`), or its cells are proven to be Float64.
+        # by its proven type; one that nothing proves leaves the decision to
+        # the other parts (`_ls_keeps_rows_beside_unproven`).
+        #
+        # Parts that are all declared need no check: a location that is
+        # rewritten although they are narrow has Float64 rows as written, by
+        # the type the plan proves for it. A weighted total needs none
+        # either: its guard takes Float64 live values only (`_LSScaleGuard`),
+        # or its cells are proven to be Float64.
         nlive = typeof(r.op).parameters[3]
         parts = r.inputs[offset - nd + 1:offset + nlive]
         if _ls_rows_narrower(parts) === nothing
-            known, arriving, decided = Union{}, Any[], true
+            known, arriving, unproven = Union{}, Any[], false
             for v in parts
                 T, id = _ls_entry_type(valtype(v)), canon_id(g, v.id)
                 if !isconcretetype(T)
@@ -2046,14 +2062,16 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
                         push!(arriving, names[id])
                         continue
                     end
-                    proof === nothing && (proof = _plate_contract_value_types(fast))
+                    proof === nothing &&
+                        (proof = _plate_contract_value_types(fast; have_types = evidence))
                     P = get(proof, id, Any)
                     T = P isa Type ? _ls_entry_type(P) : Any
                 end
-                isconcretetype(T) ? (known = promote_type(known, T)) : (decided = false)
+                isconcretetype(T) ? (known = promote_type(known, T)) : (unproven = true)
             end
-            push!(checks, !decided ? false : isempty(arriving) ? _ls_keeps_rows(known) :
-                Expr(:call, GlobalRef(@__MODULE__, :_ls_keeps_rows),
+            keeps = unproven ? _ls_keeps_rows_beside_unproven : _ls_keeps_rows
+            push!(checks, isempty(arriving) ? keeps(known) :
+                Expr(:call, GlobalRef(@__MODULE__, nameof(keeps)),
                     foldl((T, x) -> Expr(:call, GlobalRef(@__MODULE__, :_ls_row_type), T, x),
                           arriving; init = QuoteNode(known))))
         end
