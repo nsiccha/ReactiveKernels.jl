@@ -162,12 +162,12 @@ slices_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args.
         name in (:two_sequences, :scaled_rows, :shares_of_rows, :carries_a_row) && n == 0 && continue
         args = slices_inputs(n, m)[1:length(kernel.have_names)]
         value, slope = ours(args...)
-        reference, slopes = enzyme(args...)
+        theirs = ask_enzyme(enzyme, args...)
         @test slices_near(value, density(args...), 1e-13)
-        @test slices_near(value, reference, 1e-13)
+        theirs === nothing || @test slices_near(value, first(theirs), 1e-13)
         true_ones = slices_central(density, args, at)
         @test slices_near(slope, true_ones, 1e-6)
-        like_enzyme((slope,), (slopes,), (true_ones,); known = 1e-6)
+        theirs === nothing || like_enzyme((slope,), (last(theirs),), (true_ones,); known = 1e-6)
         reused = prepare_nonallocating(g, args...)
         again, slopes = reused(args...)
         @test slices_near(again, value, 1e-13) && slices_near(slopes, slope, 1e-12)

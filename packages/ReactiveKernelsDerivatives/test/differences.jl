@@ -52,6 +52,27 @@ function like_enzyme(ours, theirs, true_ones; tolerance = 1e-11, known = toleran
     end
 end
 
+"""
+    ask_enzyme(enzyme, args...)
+
+What Enzyme's gradient kernel `enzyme` gives for `args`, or `nothing` where the Enzyme of this
+run refuses the kernel with an error of its own, such as an `EnzymeRuntimeActivityError`.
+A line says so and the missing comparison counts as broken, as in `like_enzyme`. The
+comparison with `true_ones` remains. Any other error is one of the test.
+"""
+function ask_enzyme(enzyme, args...)
+    try
+        enzyme(args...)
+    catch e
+        # The names of these types differ from version to version.
+        occursin("Enzyme", string(typeof(e))) || rethrow()
+        println("  Enzyme refuses \"", Test.get_testset().description, "\": ", nameof(typeof(e)), ", ",
+            first(replace(sprint(showerror, e), r"\s+" => " "), 200))
+        @test_broken false
+        nothing
+    end
+end
+
 allocated(f::F, args) where {F} = @allocated f(args...)
 
 in32(x) = x isa Float64 ? Float32(x) : x === :V ? :V32 : x === :M ? :M32 : x === :Float64 ? :Float32 :
