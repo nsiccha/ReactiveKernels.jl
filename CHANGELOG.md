@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.372
+
+- With MutatingFunctions loaded, `prepare_into` can write linked broadcasts
+  such as `z = y .* w` followed by `g = z .+ y` into a caller's dense
+  floating-point vector in one pass. The writer needs neither intermediate
+  arrays nor a final copy. This also covers `g = y .+ zero(y)`.
+
 ## 0.2.371
 
 - With `--compiled-modules=no`, a helper can now write into its copy of a view
