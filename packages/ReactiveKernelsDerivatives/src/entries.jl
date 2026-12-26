@@ -59,8 +59,11 @@ function each_entry!(body, b::Builder, ref, args, entries)
     known!(b, own_name!(b, value, before), ref, args, Any[here(p) for p in partials])
 end
 
-# An array that is a constant of a module has entries and a size as others do. For that it needs a name.
+# An array that is a constant of a module, or stands in the source itself, has entries and a size as
+# others do. For that it needs a name.
 named_array!(::Builder, a) = a
+named_array!(b::Builder, a::AbstractArray) = bound!(b, :array, a)
+named_array!(b::Builder, a::QuoteNode) = a.value isa AbstractArray ? bound!(b, :array, a.value) : a
 function named_array!(b::Builder, a::GlobalRef)
     is_array(atom_type(b, a)) || return a
     isconst(a.mod, a.name) || refuse("`", a.name, "`, an array that is a global variable and no constant; hand it in as an input")

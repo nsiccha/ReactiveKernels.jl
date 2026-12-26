@@ -54,13 +54,17 @@ const LINES = split("""
     sum(normal(q[1], 2.0).logpdf.(y))
     sum(rising.(abs(q[1]) + 1, counts))
     sum(rising.(exp.(q), counts))""", '\n')
-const MADE = map(enumerate(LINES)) do (k, line)
-    ex = Meta.parse(line)
+# Arrays that a macro or `@eval` has put into the source.
+const PUT_IN = [:(sum(twice.(q[1], $y, 1.0))), :(sum(twice.(y[1:1], $(QuoteNode(copy(y))), 1.0)) * q[2]),
+    :(sum(twice.(q[1], $(1:3), 1.0))), :(sum(of_one.($(copy(y)), q)))]
+const MADE = map(enumerate([LINES; PUT_IN])) do (k, line)
+    ex = line isa Expr ? line : Meta.parse(line)
     kernel = eval(:(@kernel $(Symbol(:line_, k))(q::Vector{Float64}) = begin; lp::Float64 = $ex; end))
-    (strip(line), kernel, eval(:(q -> $ex)))
+    (strip(string(line)), kernel, eval(:(q -> $ex)))
 end
 @kernel of_no_constant(q::Vector{Float64}) = begin; lp::Float64 = sum(twice.(q[1], changing, 1.0)); end
 @kernel two_sizes(q::Vector{Float64}) = begin; lp::Float64 = sum(twice.(y[1:2], y, q[1])) * q[2]; end
+@eval @kernel one_and_three(q::Vector{Float64}) = begin; lp::Float64 = sum(twice.(q[1:1], $(copy(y)), 1.0)); end
 end
 
 @testset "a constant array under a dot: $line" for (line, kernel, plain) in ConstantArrays.MADE
@@ -79,4 +83,6 @@ end
 @testset "a constant array under a dot: no slope from one that can be another array later, or of another size" begin
     @test_throws r"`changing`, an array that is a global variable" gradient_kernel(ConstantArrays.of_no_constant; active = :q)
     @test_throws DimensionMismatch prepare(gradient_kernel(ConstantArrays.two_sizes; active = :q))([0.5, -0.8, 1.5])
+    # Julia repeats the one entry. An array that the gradient flows through has to have the size of the others.
+    @test_throws DimensionMismatch prepare(gradient_kernel(ConstantArrays.one_and_three; active = :q))([0.5, -0.8, 1.5])
 end
