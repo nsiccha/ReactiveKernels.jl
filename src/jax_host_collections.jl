@@ -305,6 +305,8 @@ struct _HostLocalFunction <: Function
     body::Any
     captures::Vector{Symbol}
     mod::Module
+    # Whether the frame that has it now was given its captures under their names.
+    given::Bool
 end
 
 function _host_local_function!(ctx::_JaxContext, signature::Expr, body)
@@ -324,7 +326,7 @@ function _host_local_function!(ctx::_JaxContext, signature::Expr, body)
     rebound = intersect(assigned, Set(captures))
     isempty(rebound) || _jax_error("rebinding the captured local(s) ", join(sort!(collect(rebound)), ", "),
                                    " in a local function has no host translation", _jax_where(ctx))
-    fn = _HostLocalFunction(name, params, body, captures, ctx.source_module)
+    fn = _HostLocalFunction(name, params, body, captures, ctx.source_module, false)
     v = _PyVal("<local function>", _JaxCallable(fn), true)
     ctx.locals[name] = v
     v

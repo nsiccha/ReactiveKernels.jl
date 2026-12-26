@@ -1127,10 +1127,41 @@ _takes_entries(x::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,Linear
 @inline _slot_arrays_apart(a::Tuple, b::Tuple) = length(a) == length(b) &&
     _slot_array_apart(first(a), first(b), Base.tail(a), Base.tail(b)) &&
     _slot_arrays_apart(Base.tail(a), Base.tail(b))
-@inline _slot_array_apart(x, y, ::Tuple{}, ::Tuple{}) = true
+@inline _slot_array_apart(x, y, ::Tuple{}, ::Tuple{}) = !_shares_storage(x, y)
 @inline _slot_array_apart(x, y, a::Tuple, b::Tuple) =
     !(_shares_storage(x, first(a)) || _shares_storage(x, first(b)) || _shares_storage(first(a), y)) &&
     _slot_array_apart(x, y, Base.tail(a), Base.tail(b))
+# Whether a value that `source` was given, by `set!` or `freeze!`, has an array in it that
+# `destination` made, as after `set!(source, a, get!(destination, b))`. To fill that array for
+# one slot would change what another slot is filled from.
+@generated function _given_own_array(destination::D, own::Vector{Any}, inplace::BitVector,
+                                     source::S, valid::BitVector, given::BitVector, frozen::BitVector) where {D<:Tuple,S<:Tuple}
+    foldr((i, rest) -> isbitstype(S.parameters[i].parameters[1]) ? rest :
+              :(valid[$i] && (given[$i] || frozen[$i]) && _any_own_array(destination, own, inplace, source[$i][]) || $rest),
+          1:length(S.parameters); init = false)
+end
+@inline _any_own_array(slots, own, inplace, x) = false
+@inline _any_own_array(slots, own, inplace, ::Tuple{}) = false
+@inline _any_own_array(slots, own, inplace, x::NamedTuple) = _any_own_array(slots, own, inplace, Tuple(x))
+@inline _any_own_array(slots, own, inplace, x::Tuple) =
+    _any_own_array(slots, own, inplace, first(x)) || _any_own_array(slots, own, inplace, Base.tail(x))
+function _any_own_array(slots, own, inplace, x::AbstractArray)
+    isbitstype(typeof(x)) && return false
+    _is_own_array(slots, own, inplace, x) && return true
+    _entries_copied(eltype(x)) && return false
+    for i in eachindex(x)
+        isassigned(x, i) && _any_own_array(slots, own, inplace, x[i]) && return true
+    end
+    false
+end
+@generated function _is_own_array(slots::S, own::Vector{Any}, inplace::BitVector, x::AbstractArray) where {S<:Tuple}
+    foldr((i, rest) -> isbitstype(S.parameters[i].parameters[1]) ? rest :
+              :((inplace[$i] || own[$i] !== nothing) && isassigned(slots[$i]) &&
+                _shares_any(x, _slot_arrays(slots[$i][])) || $rest),
+          1:length(S.parameters); init = false)
+end
+@inline _shares_any(x, ::Tuple{}) = false
+@inline _shares_any(x, arrays::Tuple) = _shares_storage(x, first(arrays)) || _shares_any(x, Base.tail(arrays))
 # What `own` keeps of a value that the state made: its arrays, not the numbers beside them,
 # so that a slot with other numbers in the same arrays needs no new entry.
 @inline _own_mark(x) = nothing
@@ -1166,7 +1197,7 @@ end
 end
 
 @generated function _copy_slots!(destination::D, source::S, source_valid::BitVector,
-                                 own::Vector{Any}, inplace::BitVector) where {D<:Tuple,S<:Tuple}
+                                 own::Vector{Any}, inplace::BitVector, fill::Bool = true) where {D<:Tuple,S<:Tuple}
     length(D.parameters) == length(S.parameters) ||
         return :(throw(DimensionMismatch("compiled state slot counts differ")))
     body = Expr(:block)
@@ -1175,7 +1206,7 @@ end
         # A tuple from an in-place recipe may hold an array of the caller beside its buffers.
         buffer = value_type <: AbstractArray ? :(inplace[$index]) : false
         copied = isbitstype(value_type) ? :(source[$index][]) : quote
-            isassigned(destination[$index]) &&
+            fill && isassigned(destination[$index]) &&
                 ($buffer || _is_mark(own[$index], _own_mark(destination[$index][]))) ?
                 _copy_into_slot($value_type, destination[$index][], source[$index][]) :
                 _own_slot_value($value_type, source[$index][])
@@ -1232,8 +1263,10 @@ function Base.copyto!(destination::CompiledReactiveState,
         "compiled states belong to different ReactivePrograms",
     ))
     destination === source && return destination
-    _copy_slots!(destination.slots, source.slots, source.valid,
-                 destination.own, destination.program.inplace)
+    program, own = destination.program, destination.own
+    _copy_slots!(destination.slots, source.slots, source.valid, own, program.inplace,
+                 !_given_own_array(destination.slots, own, program.inplace,
+                                   source.slots, source.valid, program.sources, source.frozen))
     copyto!(destination.valid, source.valid)
     copyto!(destination.frozen, source.frozen)
     _copyto_cellstate!(destination.cellstate, source.cellstate)

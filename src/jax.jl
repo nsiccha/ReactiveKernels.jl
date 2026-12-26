@@ -11679,6 +11679,16 @@ end
 
 function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, referenced)
     excluded = referenced .| _jax_translation_only.(scalars)
+    # `f.(Ref(v), 1:3)`: each call has the whole array, as the one before it left it.
+    if ctx.host === nothing && f isa _JaxLambda && any(referenced)
+        written = _jax_written_names(f.body, Set{Symbol}(f.params), _jax_lambda_callee(f), _jax_written_arguments(ctx),
+                                     Dict{Symbol,Vector{Int}}())
+        for (p, ref) in _zip(f.params, referenced)
+            ref && p in written && _jax_error("a broadcast gives `", p, "` whole to each call of a local function (`Ref`), ",
+                "and the function writes into it. JAX emission has no translation of that: write into the array in a loop",
+                _jax_where(ctx))
+        end
+    end
     outer = ctx.scope
     inner = _JaxScope(outer)
     inner.indent = outer.indent + 1
@@ -11688,13 +11698,15 @@ function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, reference
     for (k, param) in _zip(findall(!, excluded), params)
         inputs[k] = _PyVal(param, scalars[k].T, ctx.host !== nothing)
     end
-    saved = copy(ctx.locals)
+    saved = copy(ctx.locals), ctx.host
     ctx.scope = inner
+    ctx.host === nothing || (ctx.host = _host_nested_state(ctx, params))
     v = try
         _jax_call(ctx, f, inputs)
     finally
         ctx.scope = outer
-        empty!(ctx.locals); merge!(ctx.locals, saved)
+        empty!(ctx.locals); merge!(ctx.locals, saved[1])
+        ctx.host = saved[2]
     end
     _jax_translation_only(v) &&
         _jax_error("returning a callable or type from a broadcast has no JAX translation",
@@ -14251,6 +14263,8 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
     ctx.host === nothing && (source = _local_functions_anonymous(source))
     source = _jax_current_functions(source, names, head -> _jax_call_callee(ctx, head),
                                     _jax_written_arguments(ctx); host = ctx.host !== nothing)
+    ctx.host === nothing ||
+        (source = _host_named_arguments(source, names, head -> _jax_call_callee(ctx, head), _jax_written_arguments(ctx)))
     ctx.host === nothing && (source = _jax_complete_writes(source, names,
         head -> _jax_call_callee(ctx, head); live = given !== nothing ? live : function_body ? names : read_later,
         links, back, holders,

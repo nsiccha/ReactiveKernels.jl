@@ -234,6 +234,55 @@ end
     a, b, c = sort!(x[x .> 0]), sort!(x[2:4]), sort!(vcat(x, [9.0])); d = filter!(q -> q > 0, x[2:4]); e = sort!(x[[3, 1]])
     a[1] + 10b[1] + 100c[5] + 1000sum(d) + 1e4 * e[1] + sum(sort!(unique(x))) + x[1]
 end
+# What a function that writes is given besides: made before the call, and one array where Julia has one.
+@traceable first_written!(w, c) = begin w[1] = 9.0; c[1] end
+@traceable first_pushed!(w, c) = begin push!(w, 1.0); sum(c) end
+@traceable first_row_written!(r, c) = begin r[1][1] = 9.0; c[1] end
+@traceable second_row_read!(w) = begin w[1][1] = 9.0; w[2][1] end
+@traceable buffer_filled!(b, q) = begin for i in eachindex(b); b[i] = q * i; end; nothing end
+@traceable above(v, a) = v[v .> a]
+@traceable computed_beside(x) = begin
+    v, w = copy(x), copy(x); f = (a, b) -> begin push!(a, 1.0); sum(b) + length(a) end
+    f(v, 2 .* v) + 10first_pushed!(w, 2 .* w) + 100first_written!(w, w[1:2]) + v[1]
+end
+@traceable list_given_twice(x) = begin v = Float64[]; push!(v, x[1]); f = (a, b) -> begin a[1] = 9.0; b[1] end; f(v, v) + first_written!(v, v) end
+@traceable list_given_and_read(x) = begin v = Float64[]; push!(v, x[1]); f = a -> begin a[1] = 9.0; v[1] end; f(v) end
+@traceable list_read_by_a_named_function(x) = begin v = Float64[]; add(t) = v .+ t; push!(v, x[1]); push!(v, x[2]); sum(add(1.0)) end
+@traceable view_beside(x) = begin
+    v, w = 2 .* x, 3 .* x; f = (a, b) -> begin a[1] = 9.0; b[1] end
+    f(v, view(v, 1:2)) + 10first_written!(w, view(w, 1:2)) + 100(@views first_written!(v, v[2:3]))
+end
+@traceable transpose_beside(x) = begin M = zeros(2, 2); f = (A, b) -> begin A[1, 2] = 9.0; b[2, 1] end; f(M, M') end
+@traceable row_beside(x) = begin rows = [copy(x), 2 .* x]; first_row_written!(rows, rows[1]) end
+@traceable row_pushed_twice(x) = begin r = copy(x); rows = Vector{Float64}[]; push!(rows, r); push!(rows, r); second_row_read!(rows) end
+@traceable operands_read_before(x) = begin
+    v, w, u = 2 .* x, 2 .* x, 2 .* x; f = a -> begin a[1] = 9.0; a[2] end
+    a = v[1] + f(v); b = sum(w) - first_written!(w, w); c = sum(u[1:2] .+ f(u))
+    v[2] += f(v); t = (u[1], f(u), u[1]); a + 10b + 100c + v[2] + t[1] + 7t[3]
+end
+@traceable operands_read_after(x) = begin v = 2 .* x; f = a -> begin a[1] = 9.0; a[2] end; sum((v .+ 1) .+ f(v)) end
+@traceable length_before_push(x) = begin v = copy(x); add!(t) = (push!(v, t); t); length(v) + length(push!(v, 1.0)) + 10(length(v) + add!(3.0)) end
+@traceable new_array_given(x) = begin
+    f = w -> begin w[1:2] .= 0.0; sum(w) end; g = w -> begin push!(w, 1.0); sum(w) end
+    f(2 .* x) + f(x[2:4]) + g(2 .* x) + x[2]
+end
+@traceable buffer_in_a_comprehension(x) = begin b = 0 .* x; t = [begin buffer_filled!(b, q); sum(b) end for q in x]; sum(t) + b[1] end
+@traceable names_in_nested_loops(x) = begin
+    k = 6.0; t = [begin s = 0.0; for i in 1:2; for k in 1:3; s += q * i * k; end; end; s end for q in x]
+    s = 0.0; for k in 1:3; s += k; end
+    sum(t) + 10k + 100s
+end
+@traceable copied_on_one_path(x) = begin c = x[1:2]; x[1] > 100 && first_written!(c, x) > 0; c[1] = 7.0; c[1] + x[1] end
+@traceable helpers_new_array_sorted(x) = begin v = above(x, 0.0); sort!(v); v[1] + 10sort!(above(x, 1.0))[1] + x[1] end
+@traceable function_with_a_capture_given(x) = begin
+    out = Float64[]; add!(t) = push!(out, t); twice(h, t) = begin h(t); h(2t); nothing end
+    f = w -> begin w[1] = 2.0; add!(sum(w)); nothing end; v = copy(x); f(v); twice(add!, x[1]); sum(out) + length(out)
+end
+@traceable whole_in_a_broadcast(x) = begin v = copy(x); f = (w, k) -> begin w[k] = 9.0; k end; s = sum(f.(Ref(v), 1:3)); s + v[1] end
+foreach(on_the_host, (computed_beside, list_given_twice, list_given_and_read, list_read_by_a_named_function, view_beside, transpose_beside,
+                      row_beside, row_pushed_twice, operands_read_before, operands_read_after, length_before_push, new_array_given,
+                      buffer_in_a_comprehension, names_in_nested_loops, copied_on_one_path, helpers_new_array_sorted,
+                      function_with_a_capture_given, whole_in_a_broadcast))
 foreach(on_the_host, (argument_written_and_replaced, argument_replaced_in_a_let, argument_written, arguments_exchanged, list_argument_written,
                       argument_grown, argument_of_an_argument, written_in_a_comprehension, written_in_a_generator,
                       written_in_two_comprehensions, matrix_filled_in_a_comprehension, names_in_a_comprehension, new_arrays_in_order))
@@ -399,7 +448,16 @@ end
 # Python cannot give a local from outside a comprehension another value there.
 @traceable counted_in_a_comprehension(x) = begin n = 0; t = [begin n += 1; n * q end for q in x]; sum(t) + n end
 @traceable rows_written_in_a_comprehension(x) = begin rows = [copy(x), 2 .* x]; t = [begin q[1] = 9.0; sum(q) end for q in rows]; sum(t) + rows[1][1] end
-@testset "$f is refused" for f in (helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
+# NumPy copies here, and the function reads one array under both names.
+@traceable flat_beside(x) = begin M = zeros(2, 2); f = (A, b) -> begin A[1, 1] = 9.0; b[1] end; f(M, vec(M)) end
+@traceable flat_beside_in_a_helper(x) = begin M = zeros(2, 2); first_written!(M, reshape(M, 4)) end
+@traceable view_of_a_list_beside(x) = begin v = Float64[]; push!(v, x[1]); push!(v, x[2]); first_written!(v, view(v, 1:2)) end
+@traceable row_twice_beside(x) = begin r = copy(x); rows = [r, r]; second_row_read!(rows) end
+@traceable row_filled_twice(x) = begin rows = fill(copy(x), 2); f = w -> begin w[1][1] = 9.0; w[2][1] end; f(rows) end
+@traceable row_captured(x) = begin r = copy(x); rows = [r, 2 .* x]; f = w -> begin w[1][1] = 9.0; r[1] end; f(rows) end
+@traceable sorted_in_views(x) = begin v = copy(x); @views sort!(v[2:3]); v[2] end
+@testset "$f is refused" for f in (flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_twice_beside, row_filled_twice, row_captured,
+        sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
         row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,
         row_appended, rows_joined, rows_collected, joined_rows_written, record_put,
@@ -424,6 +482,13 @@ end
         total = s * q
     end
     @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total, data = (:x,))
+end
+
+# `Ref(v)` gives each call of `f` the whole array, as the call before left it. The JAX functions
+# lost those stores.
+@testset "a store through a broadcast's `Ref` is refused in the JAX functions" begin
+    k = @eval @kernel broadcast_store(s::Float64, x::V) = begin total = s * whole_in_a_broadcast(x) end
+    @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total)
 end
 
 # `a[2]` is a number, which Julia cannot write into.

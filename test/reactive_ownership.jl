@@ -77,6 +77,37 @@ function test_reactive_ownership(make)
         copyto!(other, state)
         @test get!(other, pair) == ([2.0], [1.0]) && get!(other, result) == 12.0
     end
+    @testset "copyto! reads no array that it has filled" begin
+        local x, program
+        g = Graph()
+        x, y, result = value!(g, :x, Vector{Float64}), value!(g, :y, Vector{Float64}), value!(g, :result, Float64)
+        add!(g, (x, y) => result, (x, y) -> x[1] + 10 * y[1])
+        program = make(g; have = (x, y), want = (result,))
+        state = program([1.0], [2.0])
+        other = copy(state)
+        set!(state, x, get!(other, y))
+        set!(state, y, get!(other, x))
+        copyto!(other, state)
+        for s in (state, other)
+            @test get!(s, x) == [2.0] && get!(s, y) == [1.0] && get!(s, result) == 12.0
+        end
+        # `state` has an array of `other`, which has one of its own after the copy.
+        state = program([1.0], [2.0])
+        other = copy(state)
+        set!(state, x, get!(other, x))
+        copyto!(other, state)
+        copyto!(other, program([5.0], [6.0]))
+        @test get!(state, x) == [1.0] && get!(state, result) == 21.0 && get!(other, result) == 65.0
+        # An array in a list.
+        g = Graph()
+        pair, result = value!(g, :pair, Tuple{Vector{Float64},Vector{Vector{Float64}}}), value!(g, :result, Float64)
+        add!(g, pair => result, p -> p[1][1] + 10 * p[2][1][1])
+        state = make(g; have = (pair,), want = (result,))(([1.0], [[2.0]]))
+        other = copy(state)
+        set!(state, pair, ([3.0], [get!(other, pair)[1]]))
+        copyto!(other, state)
+        @test get!(other, pair) == ([3.0], [[1.0]]) && get!(other, result) == 13.0
+    end
     @testset "a program with its data is shared, as on its own" begin
         g, model = Graph(), ProgramWithData(prepare(doubled_number), [1.0, 2.0])
         held, result = value!(g, :held, typeof(model)), value!(g, :result, Float64)

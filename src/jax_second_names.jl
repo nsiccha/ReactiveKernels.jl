@@ -3891,14 +3891,14 @@ function _jax_misses_given(body, names, links, hidden, callee, memo; options...)
     _jax_each_added(completed) do a
         missed[] |= _jax_missed_by_call(a.missed)
     end
-    _jax_each_shared(completed) do shared
+    _jax_each_shared(completed) do shared, _
         missed[] |= _any_of(path -> _any_of(l -> l.given, path), shared.paths)
     end
     missed[]
 end
 function _jax_each_shared(f, ex)
     ex isa Expr || return
-    Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_SHARED_CALL && f(ex.args[2].value)
+    Meta.isexpr(ex, :macrocall) && ex.args[1] === _JAX_SHARED_CALL && f(ex.args[2].value, ex.args[end])
     _each(a -> _jax_each_shared(f, a), ex.args)
 end
 
@@ -4979,6 +4979,8 @@ function _jax_returned_values!(values, ex, tail = true)
     end
     values
 end
+# `x .> 0` is an index that takes several entries.
+_jax_written_mask(i) = Meta.isexpr(i, :call) && i.args[1] in (:.>, :.<, :.>=, :.<=, :.==, :.!=, :.≥, :.≤, :.≠, :.!)
 # The names of the arrays that `links` of a new name lead to, each with the field
 # of that name it is in and the field of the array's name it is, `nothing` for
 # any, and whether it is known to be a new array of entries of that one, as
@@ -4990,7 +4992,7 @@ function _jax_names_reached(w, links)
     # Of an array on the way: `:all` where the value, or its field, is that array,
     # `:entries` where it is a new array of some of its entries, else `:part`.
     taken(l, before) = before !== :part && l.kind === :same ? before :
-        before === :all && l.kind === :entry && any(_jax_written_slice, l.args) ? :entries :
+        before === :all && l.kind === :entry && any(i -> _jax_written_slice(i) || _jax_written_mask(i), l.args) ? :entries :
         before === :entries && l.kind === :field ? :entries : :part
     queue = Any[]
     for l in links

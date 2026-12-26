@@ -25,72 +25,80 @@ are recorded in the git history only.
 ## 0.2.345
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
-  `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled
-  the array again while it was in use. Affected were plate cells that return such an array
-  in a batched or non-allocating kernel, a loop such as `v = Reversed(v) .+ 1` in a
-  non-allocating kernel, results of `reuse = true` handed back in such an array, gradients
-  for two active inputs that share memory, as `x` and `Diagonal(x)`, and pullbacks. A
-  destination of `prepare_into` that is part of such an input is now refused, as a plain
-  one was.
+  `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
+  array again while it was in use. Affected were plate cells that return such an array in a
+  batched or non-allocating kernel, a loop such as `v = Reversed(v) .+ 1` in a non-allocating
+  kernel, results of `reuse = true` handed back in such an array, gradients for two active
+  inputs that share memory, as `x` and `Diagonal(x)`, and pullbacks. A destination of
+  `prepare_into` that is part of such an input is now refused, as a plain one was.
 - **Fixed, changed inputs.** A non-allocating kernel or reactive state no longer keeps an
-  array of the caller as its buffer where the first result of a step is that array. A
-  product `A * x` can return `x` itself for a matrix type of a package.
+  array of the caller as its buffer where the first result of a step is that array. A product
+  `A * x` can return `x` itself for a matrix type of a package.
 - **Fixed:** in a non-allocating kernel, `any(isnan, x; dims = 2)` and other calls of `any`
   and `all` with a function and `dims` returned a `BitMatrix` at the first call and a
   `Matrix{Bool}` later. It is a `Matrix{Bool}` at every call, as in Julia.
-- **Fixed, reactive states.** `freeze!`, `checkpoint`, `copy` and `copyto!` of
-  a `CompiledReactiveState` share no array that a state fills again.
-  A non-allocating state overwrote an array given to `freeze!` and the values
-  of a checkpoint. `copy` shared arrays inside tuples, records and vectors, and `copyto!`
-  wrote into the array that the destination was created with. The first `copyto!` into a
-  state now makes arrays of its own, which later ones fill, also in tuples and records.
-  Vectors of arrays and other objects are copied anew at every call. A value frozen while
-  it is a view, or a part of a vector of arrays, a `Dict` or another container, keeps its
-  numbers, and so does what is computed from it. `freeze!(state, a, value)` can keep
-  `value` itself, so do not write into it afterwards; an array of the state is copied. An
-  object that holds a kernel, such as a model with its data, is shared, as the kernel is.
+- **Fixed, reactive states.** `freeze!`, `checkpoint`, `copy` and `copyto!` of a
+  `CompiledReactiveState` share no array that a state fills again. A non-allocating state
+  overwrote an array given to `freeze!` and the values of a checkpoint. `copy` shared arrays
+  inside tuples, records and vectors, and `copyto!` wrote into the array that the destination
+  was created with. The first `copyto!` into a state now makes arrays of its own, which later
+  ones fill, also in tuples and records. Vectors of arrays and other objects are copied anew
+  at every call. `copyto!` also gives the right values where a state was given arrays of the
+  destination, `set!(a, x, get!(b, y))`. A value frozen while it is a view, or a part of a
+  vector of arrays, a `Dict` or another container, keeps its numbers, and so does what is
+  computed from it. `freeze!(state, a, value)` can keep `value` itself, so do not write into
+  it afterwards; an array of the state is copied. An object that holds a kernel, such as a
+  model with its data, is shared, as the kernel is.
 - **Fixed, wrong results** of `jax_source`. Export a module again to get this. In
-  `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B`
-  was reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
-  `collect(B)` in a helper. `t` then changed with a later store into `B`. It is a copy
-  now, as in Julia.
+  `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B` was
+  reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
+  `collect(B)` in a helper. `t` then changed with a later store into `B`. It is a copy now, as
+  in Julia.
 - **Fixed, wrong results** of `jax_source` with vectors of arrays in `prepare_data`. After
-  `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did
-  not always reach `r`, nor one into `r` reach `rows`. The same held for rows from
-  `append!`, `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Where the other name is read
-  afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
+  `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did not
+  always reach `r`, nor one into `r` reach `rows`. The same held for rows from `append!`,
+  `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Where the other name
+  is read afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
   instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
 - **Fixed, wrong results** of `jax_source` with vectors that grow in `prepare_data`. After
-  `w = rows[1]; push!(w, x)`, `rows` kept the shorter vector. So did a record, list or dictionary that holds `v` after `push!(v, x)`, `append!`, `filter!`
-  or `unique!`, also for `q` in `for q in rows`, after `vcat([v], more)`, `map(i -> v, 1:n)`
-  or `Dict(zip(names, [v, w]))`, and where a helper or a local function grows `v`. This is
-  now a `JAXEmissionError` where the shorter vector is read afterwards. Grow the vector before
-  you put it into the list, or put it back: `d[k] = w` after `w = d[k]; push!(w, x)`.
+  `w = rows[1]; push!(w, x)`, `rows` kept the shorter vector. So did a record, list or
+  dictionary that holds `v` after `push!(v, x)`, `append!`, `filter!` or `unique!`, also for
+  `q` in `for q in rows`, after `vcat([v], more)`, `map(i -> v, 1:n)` or
+  `Dict(zip(names, [v, w]))`, and where a helper or a local function grows `v`. This is now a
+  `JAXEmissionError` where the shorter vector is read afterwards. Grow the vector before you
+  put it into the list, or put it back: `d[k] = w` after `w = d[k]; push!(w, x)`.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: a store such as `v[1] = 0.0` did
-  not reach the array of the same data in `Dict(zip(names, [v, w]))`, `collect(zip(names, [v, w]))`,
-  `get!(d, k, v)`, `values(d)` or `g[1][1] = v`. Nor did `sort!(v)` or `reverse!(v)`, a local
-  function `set!(t) = (v[1] = t)`, or `f(rows)` with `f = w -> for q in w; q .*= 2; end`. Where
-  the other name is read afterwards, this is a `JAXEmissionError` now. So is `sort!(v)` or
-  `v[1] = 0.0` after `v`, built with `push!`, was put into a list, a record or a dictionary.
-- **Fixed, wrong results** of `jax_source` in `prepare_data` with functions such as `f = w -> begin
-  w[1] = 0.0; sum(w) end`. What a call `f(v)` stores into `v`, or appends to it, now reaches
-  every name of `v`. After `w = copy(w)` in the function, `f(v)` leaves `v` as it was.
-- **Fixed, wrong results** of `jax_source` in `prepare_data` with comprehensions that store into an
-  array around them, as `[begin c[1] += 1; c[1] * q end for q in x]`: each element had a
-  copy of `c`. One that gives a variable around it another value, `n += 1`, is now a
+  not reach the array of the same data in `Dict(zip(names, [v, w]))`,
+  `collect(zip(names, [v, w]))`, `get!(d, k, v)`, `values(d)` or `g[1][1] = v`. Nor did
+  `sort!(v)` or `reverse!(v)`, a local function `set!(t) = (v[1] = t)`, or `f(rows)` with
+  `f = w -> for q in w; q .*= 2; end`. Where the other name is read afterwards, this is a
+  `JAXEmissionError` now. So is `sort!(v)` or `v[1] = 0.0` after `v`, built with `push!`, was
+  put into a list, a record or a dictionary.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with functions such as
+  `f = w -> begin w[1] = 0.0; sum(w) end`. What a call `f(v)` stores into `v`, or appends to
+  it, now reaches every name of `v`. After `w = copy(w)` in the function, `f(v)` leaves `v` as
+  it was. What a statement reads before the store has the numbers from before it, as in
+  `f(v, 2 .* v)` and `v[1] + f(v)`. A call that gives the function one array twice where NumPy
+  has two, as `f(M, vec(M))` or `f([r, r])`, is a `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
+  into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
+  is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with comprehensions that store
+  into an array around them, as `[begin c[1] += 1; c[1] * q end for q in x]`: each element had
+  a copy of `c`. One that gives a variable around it another value, `n += 1`, is now a
   `JAXEmissionError`.
-- **Fixed, wrong results** of `jax_source` in `prepare_data`: `sort!(rows[1])`, `filter!(f, st.v)` and
-  the same of a view changed nothing. They are a `JAXEmissionError` now. Give the vector a
-  name, or store the sorted copy back.
-- **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which
-  it refused as if that were a view.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: `sort!(rows[1])`,
+  `filter!(f, st.v)` and the same of a view changed nothing. They are a `JAXEmissionError`
+  now. Give the vector a name, or store the sorted copy back.
+- **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which it
+  refused as if that were a view.
 - **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random
-  generators, as `e = randn()` or `rand(rng)`. All cells of a plate could get one number,
-  and so could all calls with bound data. Take a key as an input and use
-  `random_normal(key, i)`, `random_uniform(key, i)` or `random_index(key, i, n)`
-  ([Random draws](https://nsiccha.github.io/ReactiveKernels.jl/dev/random)).
-  `randn(Xoshiro(seed), n)`, with a generator made in the same statement from a seed, is
-  accepted. A draw in a function that a statement calls is not found.
+  generators, as `e = randn()` or `rand(rng)`. All cells of a plate could get one number, and
+  so could all calls with bound data. Take a key as an input and use `random_normal(key, i)`,
+  `random_uniform(key, i)` or `random_index(key, i, n)` ([Random
+  draws](https://nsiccha.github.io/ReactiveKernels.jl/dev/random)). `randn(Xoshiro(seed), n)`,
+  with a generator made in the same statement from a seed, is accepted. A draw in a function
+  that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
 
