@@ -196,7 +196,7 @@ function asserted!(b::Builder, s::Scope, x, type)
     T isa Type && !(X <: T) || return value
     # An arm that does not run throws nothing.
     b.in_an_arm && typeintersect(X, T) === Union{} || refuse("`", x, "::", type, "`, where `", x, "` is a ", X)
-    write!(b, typeassert, value isa Parts ? whole!(b, value) : value, is_number(T) ? type_name(T) : bound!(b, :asserted_type, T))
+    write!(b, typeassert, value isa Parts ? whole!(b, value) : value, T isa DataType && is_number(T) ? type_name(T) : bound!(b, :asserted_type, T))
 end
 "The type or the module that `x` names in `s`, with its parameters, or `nothing` where that is not known here."
 type_in(b::Builder, s::Scope, x) = named_constant(s, x)

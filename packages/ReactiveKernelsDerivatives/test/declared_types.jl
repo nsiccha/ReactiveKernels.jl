@@ -51,6 +51,7 @@ const BLOCKS = [
 
 module Kernels end
 Core.eval(Kernels, :(using ReactiveKernels))
+Core.eval(Kernels, :(held(v) = v > 0 ? 2v : v::Int))
 in_julia(block) = Core.eval(Kernels, Expr(:(=), Expr(:call, gensym(:block), :x, :k), Expr(:let, Expr(:block), block)))
 kernel_of(block) = Core.eval(Kernels, :(@kernel $(gensym(:kernel))(x::Float64, k::Int) = begin; lp::Float64 = $block; end))
 theirs(kernel, args...) = Base.invokelatest(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :x, want = :lp), args...)
@@ -83,6 +84,7 @@ const ASSERTED = [
     :(begin; y = zeros(2); y[1]::Float64 = 2; y[2] = x; y[1] * y[2]; end) => 2.0,
     :(begin; y = zeros(2); for i in 1:2; y[i]::Float64 = i; end; y[2] * x; end) => 2.0,
     :(x > 0 ? 2x : x::Int) => 2.0, :(k isa Int ? k::Int * 1e-5 * x : k::Float64 * x) => 1.0,
+    :(x > 0 ? 2x : x::Union{Int,Float32} * x) => 2.0, :(sum(held.(x .* ones(2)))) => 4.0,
     :(begin; log(x)::Float64; x::Real * (x::Float64); end) => 0.8,
 ]
 @testset "a type asserted: $block" for (block, slope) in ASSERTED
