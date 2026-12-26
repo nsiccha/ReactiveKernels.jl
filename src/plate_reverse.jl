@@ -5118,6 +5118,8 @@ end
 
 function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing,
                                    record::Union{Nothing,_PRPlateRecord} = nothing)
+    # The caller's closure type names its captures; `replace` below holds it.
+    tape_slot === nothing || (tape_slot = _AnyCallable(tape_slot))
     outer_active = _pr_body_activity(ast.args[2], Set{Symbol}(active_ports))
     lazy = _pr_lazy_cell_arrays(ast.args[2])
     report = Any[]

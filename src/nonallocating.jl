@@ -2386,7 +2386,7 @@ function _update_call_type(f, types)
     count = prod(length, members; init = 1)
     1 < count <= 4 || return _static_type(f, types...)
     returned = Any[]
-    for signature in Iterators.product(members...)
+    for signature in _combinations(members)
         R = _inferred_return_type(f, Tuple(signature))
         R === Union{} || push!(returned, R)
     end
@@ -6354,7 +6354,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     body = Expr(:block)
     # The statement walker is shared across graph sizes; the executable tables
     # below still retain their exact tuple types.
-    recipe_list = collect(Recipe, recipes)
+    recipe_list = _append_items!(Recipe[], recipes)
     # The plan's values keep their planned types; the walker types every other
     # local by the statement that assigns it (`_nonalloc_statement!`).
     value_names = Set{Symbol}(keys(types))

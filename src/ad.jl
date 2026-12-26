@@ -2152,8 +2152,10 @@ function _ad_na_plate_region(node, call, declared)
     _plate_block(_inline_plate_program(call, declared), nothing, program.axes)
 end
 
-function _ad_kernel_call(kernel::NonAllocatingKernel, args::Tuple,
-                         ::Val{I}, splitting = nothing) where {I}
+# Compiled once, as the method for a `PreparedKernel` is.
+Base.@nospecializeinfer function _ad_kernel_call(
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(args::Tuple),
+        ::Val{I}, @nospecialize(splitting = nothing)) where {I}
     f, ad_caches, ad_constants, ad_callables, stmts, program =
         _ad_na_program(kernel, I, args)
     driver = _ad_na_cache_driver(kernel.cache_apply)

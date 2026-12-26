@@ -27,6 +27,66 @@ function _push_each!(out, itr)
     return out
 end
 
+# A kernel keeps its recipes, names and operations in tuples, whose types name
+# their length. `Dict(zip(names, values))`, `append!(recipes, kernel_recipes)`
+# and `Iterators.product(choices...)` compile Base's own code again for every
+# length a model has. The helpers below are compiled once and read the tuple
+# field by field.
+
+"""The elements of a tuple or another collection as a `Vector{Any}`."""
+_items(xs::Vector{Any}) = xs
+Base.@nospecializeinfer function _items(@nospecialize(xs))
+    out = Any[]
+    if xs isa Tuple
+        for k in 1:nfields(xs)
+            push!(out, getfield(xs, k))
+        end
+    else
+        for x in xs
+            push!(out, x)
+        end
+    end
+    return out
+end
+
+"""`Dict{Symbol,Any}(zip(names, values))`."""
+Base.@nospecializeinfer function _named_values(@nospecialize(names), @nospecialize(values))
+    d = Dict{Symbol,Any}()
+    keys, items = _items(names), _items(values)
+    for k in 1:min(length(keys), length(items))
+        d[keys[k]::Symbol] = items[k]
+    end
+    return d
+end
+
+"""`append!(out, xs)` for elements of `out`'s element type."""
+_append_items!(out::Vector, xs) = _push_each!(out, xs)
+Base.@nospecializeinfer function _append_items!(out::Vector{T}, @nospecialize(xs::Tuple)) where {T}
+    for k in 1:nfields(xs)
+        push!(out, getfield(xs, k)::T)
+    end
+    return out
+end
+
+"""One element from each of `lists`, in the order of `Iterators.product(lists...)`."""
+function _combinations(lists)
+    found = Vector{Any}[Any[]]
+    for list in lists
+        longer = Vector{Any}[]
+        for x in list, chosen in found
+            push!(longer, push!(copy(chosen), x))
+        end
+        found = longer
+    end
+    return found
+end
+
+"""A callable whose own type does not enter the type of what holds it."""
+struct _AnyCallable
+    f::Any
+end
+(c::_AnyCallable)(args...) = c.f(args...)
+
 # Construction code also asks `in`, `haskey` and `get` of a collection of
 # Symbols (a `Set{Symbol}`, a `Dict{Symbol,V}`, a tuple or vector of Symbols)
 # only once the key is known to be a Symbol, and compares an untyped value
