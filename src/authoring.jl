@@ -5690,6 +5690,9 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     end
     wrapper = last(entry)
     wrapper === T.name.wrapper && return f
+    # A captured variable that Julia keeps in a box, because it is assigned more than once, has
+    # no parameter in the closure's type: one source can give types with more of them or fewer.
+    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return f
     S = isempty(T.parameters) ? wrapper : wrapper{T.parameters...}
     (S isa DataType && _runtime_call(==, fieldnames(S), fieldnames(T))::Bool && _runtime_call(==, fieldtypes(S), fieldtypes(T))::Bool) ||
         return f

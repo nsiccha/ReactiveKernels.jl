@@ -37,4 +37,22 @@ end
     @test prepare(alone)(3.0) == 6.0
     @test prepare(hidden)(3.0) == 6.0
 end
+
+# One source, whose variables Julia keeps in a box in one function and as values in another. Each
+# kernel has a source of its own here: which function comes first decides whose type is kept.
+boxed_first(c) = (b = 1.0; b = c; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> b * x + 0.0 * 1, [q]); end)
+then_a_value(c) = (b = c; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> b * x + 0.0 * 1, [q]); end)
+value_first(c) = (b = c; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> b * x + 0.0 * 2, [q]); end)
+then_boxed(c) = (b = 1.0; b = c; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> b * x + 0.0 * 2, [q]); end)
+one_of_two_boxed(c) = (b = 1.0; b = c; d = 0.0; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> b * x + d * 3, [q]); end)
+then_none(c) = (b = c; d = 0.0; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> b * x + d * 3, [q]); end)
+the_other_boxed(c) = (b = c; d = 1.0; d = 0.0; @kernel one(q::Float64) = begin; y::Float64 = sum(x -> b * x + d * 3, [q]); end)
+@testset "one source with boxed and plain variables: $(join(map(nameof, fs), ", "))" for fs in ((boxed_first, then_a_value), (value_first, then_boxed), (one_of_two_boxed, then_none, the_other_boxed))
+    kernels = [f(2.0) for f in fs]
+    @test all(k -> prepare(k)(3.0) == 6.0, kernels)
+    # Another value in the same function gives the same type, and its own result.
+    again = [f(4.0) for f in fs]
+    @test all(k -> prepare(k)(3.0) == 12.0, again)
+    @test all(k -> prepare(k)(3.0) == 6.0, kernels)
+end
 end
