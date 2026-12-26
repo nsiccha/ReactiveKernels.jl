@@ -1005,7 +1005,9 @@ end
     @test last(prepare(of(Shorter.line_whole))(q, whole, y)) ≈ by_hand(q, whole, y)
     # What is not finite, in the matrix or in the vector, gives what the product gives.
     dots(A, c) = ReactiveKernelsDerivatives.transposed_times(A, c)
-    as_julia(A, c) = all(((ours, right),) -> isfinite(right) ? ours ≈ right : isequal(ours, right), zip(dots(A, c), transpose(A) * c))
+    # Products that nearly cancel leave little beside what rounding does to them, so their sizes say how far off a sum may be.
+    as_julia(A, c) = all(((ours, right, sizes),) -> isfinite(right) ? abs(ours - right) <= 8eps(right isa Float32 ? Float32 : Float64) * sizes : isequal(ours, right),
+        zip(dots(A, c), transpose(A) * c, transpose(abs.(A)) * abs.(c)))
     for (T, S) in ((Float64, Float64), (Float32, Float32), (Float32, Float64)), columns in (1, 2, 3, 4, 5, 7), bad in (NaN, Inf, -Inf), column in 1:columns
         A, c = randn(T, 6, columns), randn(S, 6)
         A[2, column] = bad
