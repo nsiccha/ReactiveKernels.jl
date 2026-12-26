@@ -108,7 +108,7 @@ the gradient at a masked zero is NaN in both.
 
 ## Shared arrays in `prepare_data`
 
-Arrays are shared and copied as in Julia (RK 0.2.369). `tmp = B[:, 1]` is a copy,
+Arrays are shared and copied as in Julia (RK 0.2.372). `tmp = B[:, 1]` is a copy,
 and a store through `b = B` or `v = view(B, :, j)` reaches `B`. NumPy copies where
 Julia shares for `vec(B)` of a matrix, a view by an index vector and `r` in
 `rows = [r, s]`. A statement that stores through one name, as `rows[1][1] = 0.0`,

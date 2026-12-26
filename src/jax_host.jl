@@ -2115,6 +2115,9 @@ function _host_iterable(ctx::_JaxContext, iter)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
             stop = "(" * hi.code * ") + (1 if " * step.code * " > 0 else -1)"
             return "range(" * lo.code * ", " * stop * ", " * step.code * ")", Int
+        elseif f === vec && length(args) == 1
+            # The entries of the matrix itself, also those that the loop stores before it gets there.
+            return _host_iterable(ctx, args[1])
         elseif f === eachindex && length(args) > 1
             n = _jax_eachindex_length(ctx, [_host_raw(ctx, a) for a in args])
             return "range(1, " * _jax_plus_one(n) * ")", Int
@@ -2153,6 +2156,21 @@ function _host_iterable(ctx::_JaxContext, iter)
     _host_iterable_value(ctx, x)
 end
 
+# Julia reads each element when the loop reaches it. ravel(order="F") can
+# copy the array before the first store. Reverse the axes of a view instead,
+# and make a fresh flat iterator for each pass (a saved zip can be reused).
+const _HOST_COLUMN_MAJOR = """
+class _RKColumnMajor:
+    def __init__(self, array):
+        self.array = np.asarray(array)
+
+    def __iter__(self):
+        return self.array.T.flat
+
+    def __len__(self):
+        return self.array.size
+"""
+
 function _host_iterable_value(ctx::_JaxContext, x::_PyVal)
     _jax_python_value(ctx, x)
     T = x.T
@@ -2163,8 +2181,10 @@ function _host_iterable_value(ctx::_JaxContext, x::_PyVal)
     end
     T isa Type && T <: AbstractDict && return x.code * ".items()", Tuple{Base.keytype(T),Base.valtype(T)}
     T isa Type && T <: Tuple && return x.code, promote_type(fieldtypes(T)...)
-    T isa Type && T <: AbstractArray && ndims(T) > 1 &&
-        return "np.ravel(" * x.code * ", order=\"F\")", eltype(T)
+    if T isa Type && T <: AbstractArray && ndims(T) > 1
+        helper = _jax_module_helper!(ctx.mod, "_RKColumnMajor", _HOST_COLUMN_MAJOR)
+        return helper * "(" * x.code * ")", eltype(T)
+    end
     T isa Type && T <: AbstractSet &&
         _jax_error("iterating a `", T, "` has no host translation: Julia iterates a set in ",
                    "its hash order, which a Python set does not follow", _jax_where(ctx))
@@ -2222,22 +2242,61 @@ function _host_loop_body!(ctx::_JaxContext, body)
     _host_check_rows!(ctx, nothing; owned = true)
 end
 
-function _host_for(ctx::_JaxContext, ex)
+# The locals of `before` that `lines`, a loop's body, copies first to write into them, or to
+# grow them, while the loop runs over them: `for q in v; f!(v); end`. `names`: those that the
+# loop's header reads. One that the body, whose lines start with `pad`, gave another array
+# before is not what the loop runs over.
+function _host_copied_in_loop(ctx::_JaxContext, before, lines, names, pad)
+    found, replaced = Tuple{Symbol,Symbol}[], Set{String}()
+    for line in lines
+        m = match(r"^\s*([A-Za-z_][A-Za-z_0-9]*) = (?:(_rk_deepcopy[A-Za-z_0-9]*|list)\()?([A-Za-z_][A-Za-z_0-9]*)(?:\.copy\(\)|\))$", line)
+        if m === nothing
+            given = startswith(line, pad) ? match(r"^([A-Za-z_][A-Za-z_0-9]*) = ", chopprefix(line, pad)) : nothing
+            given === nothing || push!(replaced, given[1])
+            continue
+        end
+        m[3] in names && !(m[3] in replaced) || continue
+        kind = m[2] === nothing ? :own : m[2] == "list" ? :list : :deep
+        for (s, v) in before
+            v.code == m[3] && haskey(ctx.locals, s) && ctx.locals[s].code == m[1] && !((s, kind) in found) && push!(found, (s, kind))
+        end
+    end
+    sort!(found)
+end
+function _host_for(ctx::_JaxContext, ex, tried = Tuple{Symbol,Symbol}[])
     binding, body = ex.args
     specs = binding isa Expr && binding.head === :block ?
         Any[a for a in binding.args if !(a isa LineNumberNode)] : Any[binding]
     _host_prepare!(ctx, Any[body])
     before = copy(ctx.locals)
+    known, values, start = _host_remember(ctx.host), copy(ctx.scope.values), length(ctx.scope.lines)
     facts = _host_facts(ctx.host)
-    indent = ctx.scope.indent
+    indent, names, pad = ctx.scope.indent, Set{String}(), ""
     try
         for spec in specs
-            _jax_emit!(ctx, _host_iteration!(ctx, spec) * ":")
+            header = _host_iteration!(ctx, spec)
+            union!(names, _py_names(header))
+            _jax_emit!(ctx, header * ":")
             ctx.scope.indent += 1
         end
+        pad = "    "^ctx.scope.indent
         _host_loop_body!(ctx, body)
     finally
         ctx.scope.indent = indent
+    end
+    # Those are made this frame's own before the loop, which then runs over what is written.
+    copied = _host_copied_in_loop(ctx, before, ctx.scope.lines[start+1:end], names, pad)
+    if !isempty(copied)
+        issubset(copied, tried) && _jax_error("the loop over `", first(first(copied)), "`, which its body writes into, has no host translation",
+                                              _jax_where(ctx))
+        empty!(ctx.locals); merge!(ctx.locals, before)
+        _host_go_back!(ctx.host, known)
+        empty!(ctx.scope.values); merge!(ctx.scope.values, values)
+        resize!(ctx.scope.lines, start)
+        for (s, kind) in copied
+            kind === :own ? _host_own!(ctx, s) : kind === :list ? _host_listify!(ctx, s) : _host_own_deep!(ctx, s)
+        end
+        return _host_for(ctx, ex, [tried; copied])
     end
     # The outer locals keep their names; the body's own end with it. The
     # loop runs its body any number of times, none included.

@@ -585,7 +585,61 @@ end
     v = 2 .* x; y = identity.(v); y[1] = 9.0; w = (q -> q).(v); v[2] = 7.0; z = clamp.(v, 0.0, 5.0); z[3] = 1.0
     rows = [v, 3 .* x]; c = copy.(rows); c[1][1] = 4.0; n = sum.(rows); n[1] = 2.0; sum(v) + 10y[1] + 100w[2] + z[3] + c[1][1] + n[1] + n[2]
 end
+# A loop reads what a function called in it stored into the array it runs over.
+@traceable last_zero!(a) = begin a[end] = 0.0; nothing end
+@traceable one_more!(a) = begin push!(a, 1.0); nothing end
+@traceable looped_and_written(x) = begin
+    v = 2 .* x; w = 3 .* x; s = 0.0
+    for (i, q) in enumerate(v); for p in w; s += i * p * q; last_zero!(w); end; last_zero!(v); end
+    s + v[4] + 10w[4]
+end
+@traceable looped_and_replaced(x) = begin
+    v = 2 .* x; s = 0.0; for q in v; s += q; v = 3 .* v; last_zero!(v); end
+    u = 2 .* x; for q in u; s += q; last_zero!(u); u = 3 .* u; end; s + v[1] + 10u[1]
+end
+@traceable looped_and_grown(x) = begin v = 2 .* x; s = 0.0; for q in v; s += q; length(v) < 6 && one_more!(v); end; s + 10length(v) end
+@traceable looped_over_vec(x) = begin
+    A = [x[i] + 10j for i in 1:4, j in 1:2]; s = 0.0; for q in vec(A); s = 2s + q; A[4, 2] = 0.0; end; s
+end
+foreach(on_the_host, (looped_and_written, looped_and_replaced, looped_and_grown, looped_over_vec))
 foreach(on_the_host, (grown_in_an_equal_let, ordered_in_an_equal_let, written_by_a_dotted_call, numbers_by_dotted_calls))
+
+# A loop reads later entries after the store, in column-major order. The
+# rectangular input distinguishes that order, and the empty one never stores.
+@kernel matrix_digits(s::Float64, input::Matrix{Float64}) = begin
+    q = begin
+        A = copy(input)
+        digits = 0.0
+        for a in A
+            A[2, 2] = 9.0
+            digits = 10digits + a
+        end
+        digits
+    end
+    total = s * q
+    return total
+end
+for A in ([1.0 3.0 5.0; 2.0 4.0 6.0], zeros(2, 0))
+    push!(CASES, (; name = "matrix digits $(size(A))", kernel = matrix_digits, args = (2.0, A),
+                  have = (:s, :input), data = (:input,), want = :total, grad = true))
+end
+
+# The same zip starts at the first entry on both passes.
+@traceable twice_over_matrix(x) = begin
+    A = zeros(2, 2)
+    z = zip(A, A)
+    s = 0.0
+    for (a, b) in z
+        A[2, 2] = x[1]
+        s += a + b
+    end
+    for (a, b) in z
+        s += a + b
+    end
+    s
+end
+on_the_host(twice_over_matrix)
+
 # A helper that gives its argument another array on some paths and then writes into it.
 # The caller's array gets the store on the other paths. `prepare_data` dropped it.
 @traceable own_numbers!(v, y) = begin

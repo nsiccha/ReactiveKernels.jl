@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.369
+## 0.2.372
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
@@ -116,6 +116,9 @@ are recorded in the git history only.
   after `y = identity.(rows)` or `y = view.(rows, Ref(1:2))` a store into `y[1]` did not reach
   `rows[1]`. Where the arrays are not new ones, the first is a `JAXEmissionError` now. So is the
   second where the other name is read afterwards.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a loop such as
+  `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, and
+  `for q in vec(A)` over those from before a store into `A`.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.
@@ -137,6 +140,27 @@ are recorded in the git history only.
   that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.371
+
+- With `--compiled-modules=no`, a helper can now write into its copy of a view
+  or of an array in a named tuple. In 0.2.366 the code that made the copy could
+  call a method too new for it. Julia raised a `MethodError` and `js_source`
+  could fail to translate the helper.
+
+## 0.2.370
+
+- **Fixed, wrong results:** in modules from `jax_source`, a `prepare_data` loop
+  over a matrix or higher-dimensional array now sees writes to entries it
+  has yet to visit. NumPy could copy the entries before the loop began.
+  Generate the module again to get the fix.
+
+## 0.2.369
+
+- **Fixed:** `wgsl_source` can emit a shader for a kernel with 31 or more
+  inputs. On Julia 1.10 the device code for the call could still look up a
+  method at run time or allocate an array of types, even for a kernel that
+  only added its inputs.
 
 ## 0.2.368
 
