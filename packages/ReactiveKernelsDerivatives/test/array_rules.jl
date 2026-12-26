@@ -68,24 +68,30 @@ theirs(kernel, args...) = Base.invokelatest(ad_value_and_gradient_kernel(kernel,
     true_ones = Base.invokelatest(difference, f, (q, X), 1)
     like_enzyme((slopes,), (last(theirs(kernel, q, X)),), (true_ones,); tolerance = 1e-10, known = 1e-7)
 end
-# The rule's slope holds for a matrix that stays symmetric. Differences entry by entry would give
-# twice this slope above the diagonal and 0 below it, as only the upper triangle is read.
+# Only the upper triangle is read: an entry above the diagonal stands for two places and has the slope
+# of both, and an entry below it has the slope 0.
 @testset "the matrix itself is the parameter" begin
     @eval @kernel of_the_matrix(A::M, X::M) = begin; lp::Float64 = sum(rk_symmetric_eigvals(A) .* [1.0, 2.0, 4.0]); end
     A = [2.0 0.1 0.3; 0.1 1.0 -0.2; 0.3 -0.2 0.5]
     value, slopes = Base.invokelatest(prepare(gradient_kernel(of_the_matrix; active = :A, want = :lp)), A, A)
     values, vectors = eigen(Symmetric(A))
     @test value === sum(values .* [1.0, 2.0, 4.0])
-    @test slopes ≈ vectors * Diagonal([1.0, 2.0, 4.0]) * vectors' rtol = 1e-12
+    G = vectors * Diagonal([1.0, 2.0, 4.0]) * vectors'
+    @test slopes ≈ triu(G) + triu(G, 1) rtol = 1e-12
+    of_values(A) = sum(eigen(Symmetric(A)).values .* [1.0, 2.0, 4.0])
+    @test slopes ≈ difference(of_values, (A,), 1) rtol = 1e-7
 end
 
-# The limit of the core's rule, which reads the upper triangle and gives the slope of a matrix that
-# stays symmetric. Where only one triangle moves it is not right, and the package gives what Enzyme
-# gives with the same rule.
-@testset "only the upper triangle depends on the parameter" begin
-    kernel = kernel_of(:(sum(rk_symmetric_eigvals(triu(X .* q[1]) + X) .* [1.0, 2.0, 4.0])))
+# The slope is right as well where one triangle moves and the other does not.
+@testset "only one triangle depends on the parameter: $block" for block in (
+        :(sum(rk_symmetric_eigvals(triu(X .* q[1]) + X) .* [1.0, 2.0, 4.0])),
+        :(sum(rk_symmetric_eigvecs(triu(exp.(X .* q[1]))) .^ 2 .* X)),
+        :(sum(rk_symmetric_eigvals(X .* q[1] - triu(X .* q[1]) + X) .* [1.0, 2.0, 4.0]) + q[1]))
+    f, kernel = plain(block), kernel_of(block)
     X = [2.0 0.4 0.3; 0.4 1.0 -0.2; 0.3 -0.2 0.5]
     value, slopes = Base.invokelatest(prepare(gradient_kernel(kernel; active = :q, want = :lp)), [0.4], X)
+    @test value === Base.invokelatest(f, [0.4], X)
+    @test slopes ≈ Base.invokelatest(difference, f, ([0.4], X), 1) rtol = 1e-7
     @test slopes ≈ last(theirs(kernel, [0.4], X)) rtol = 1e-12
 end
 
