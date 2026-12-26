@@ -79,3 +79,4 @@ end
 roots(modules) = map(Base.moduleroot, modules)
 "The top modules whose methods count as the author's."
 own_roots(around::CodeAround) = union(around.kernel, filter(!by_convention, roots(around.modules)))
+own_roots(b::Builder) = own_roots(code_around(b))

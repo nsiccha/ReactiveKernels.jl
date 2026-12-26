@@ -488,6 +488,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
         first_ones = apply!(b, f, ref, args[1:end-1], dotted)
         return apply!(b, f, ref, Any[first_ones, args[end]], dotted)
     end
+    # Some of these write another sum, such as that of `v` for that of `v'`.
+    dotted || own_method || refuse_own_ways_inside(b, f, args)
     step = dotted || own_method ? nothing : matrix_call!(b, f, args)
     step === nothing || return step
     if !dotted && any(a -> is_active(b, a), args) && any(is_array, types)

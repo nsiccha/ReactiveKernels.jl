@@ -75,6 +75,7 @@ function of_parts!(b::Builder, f, args)
     (f === getproperty || f === getindex && p.names !== PAIR) && length(args) == 2 && args[2] isa QuoteNode && return part(p, args[2].value)
     f === sum && length(args) == 1 && n > 0 && all(a -> is_number(atom_type(b, a)), p.atoms) || return nothing
     refuse_an_own_fold(b, sum, typeof(identity), p)
+    refuse_an_own_way(b, sum, typeof(identity), Any[atom_type(b, p)])
     foldl((x, y) -> write!(b, +, x, y), p.atoms[2:end]; init = first_added!(b, p.atoms[1]))
 end
 

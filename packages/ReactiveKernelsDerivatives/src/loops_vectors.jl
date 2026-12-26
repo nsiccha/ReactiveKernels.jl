@@ -432,6 +432,9 @@ function refuse_an_own_fill(b::Builder, X, V)
     is_number(V) || refuse_an_own_write(b, Base.broadcastable, V)
     why = why_not_by_julias_dots(identity, Any[V], [false], code_around(b))
     why === nothing || refuse("a write of a ", V, " into a ", X, " with a dot", why)
+    # What `copyto!` calls inside Julia, such as `unalias`.
+    way = is_number(V) ? nothing : own_way(b, copyto!, typeof(identity), Any[X, V]; inner = true)
+    way === nothing || refuse("a write of a ", V, " into a ", X, " may come to a method of yours for `", name_of(way), "`, which the gradient does not take")
 end
 """
 Refuse `x .= f.(y, Ref(x))`. Julia computes it entry by entry into `x`, so each entry reads the ones written before it.

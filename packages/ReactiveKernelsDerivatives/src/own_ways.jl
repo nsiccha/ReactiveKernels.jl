@@ -1,0 +1,232 @@
+# The author's methods for Julia's functions. Where Julia runs over something, adds it up or collects it, a loop here
+# computes what Julia's own code does, and a method of the author's can stand anywhere in that code. Which functions
+# it goes through differs from version to version. So this starts at the other end, with every method that the
+# author has for a function of Julia's, and mostly there is none. One of them counts as run, unless its own
+# types say that it cannot be.
+
+# The functions that Julia or its `Iterators` export are known by name: those that these calls go through, and those for
+# what is run over. `zip`, `enumerate` and `Iterators.map` are asked about where they stand.
+const ADDING_UP = Set{Any}(Any[sum, prod, maximum, minimum, extrema, count, any, all, reduce, foldl, foldr, mapreduce, mapfoldl, mapfoldr])
+const COLLECTING = Set{Any}(Any[map, collect])
+const RUNNING_OVER = Set{Any}(Any[iterate, length, size, axes, ndims, eltype, isempty, eachindex, firstindex, lastindex, keys,
+    IndexStyle, LinearIndices, CartesianIndices, Iterators.rest, getindex, view, first, last, similar, setindex!, copyto!, push!])
+# Its other functions count all, but for these, which only print an array or say where it is in memory. The checks
+# for the dots ask about the three for `broadcast` themselves. No code of Julia's that is meant here has a power such as
+# `x^2`, so `literal_pow` is asked about where the author has one (`refuse_an_own_power`).
+const APART = union(known_names(Base, (:unsafe_convert, :cconvert, :elsize, :dataids, :mightalias, :showarg, :show_vector, :print_array, :print_matrix, :alignment,
+        :rtoldefault, :decompose, :isvalid, :parentmodule, :kwcall, :literal_pow)),
+    known_names(Base.Broadcast, (:broadcastable, :broadcasted, :BroadcastStyle)), known_names(Core, (:kwcall,)))
+"The exported functions by which Julia may come to a method, where it computes `f`."
+ways_of(f) = f in ADDING_UP ? ADDING_UP : f in COLLECTING ? COLLECTING : (f,)
+
+"A method of the author's for `f`, a function or a type of Julia's, or `nothing` for a call of an object. `is_inner` where `f` is not exported."
+struct OwnWay
+    f::Any
+    method::Method
+    is_inner::Bool
+end
+"The author's methods for Julia's functions, also those that `is_in_use` drops. Looked for once for a state of the session."
+function own_ways(b::Builder)
+    own, world = own_roots(b), Base.get_world_counter()
+    last_asked = get(task_local_storage(), :own_ways, nothing)
+    last_asked !== nothing && last_asked[1] == (own, world) && return last_asked[2]::Vector{OwnWay}
+    ways = OwnWay[]
+    each_method_of_julias() do m
+        Base.moduleroot(m.module) in own || return
+        Fs = filter(F -> F isa DataType && may_be_julias(F), called_types(Base.unwrap_unionall(m.sig).parameters[1]))
+        (isempty(Fs) || any(only_on_a_device, Base.unwrap_unionall(m.sig).parameters)) && return
+        for F in Fs
+            f = named_by(F)
+            any(g -> g === f, APART) || push!(ways, OwnWay(f, m, !is_exported(f)))
+        end
+    end
+    task_local_storage(:own_ways, ((own, world), ways))
+    ways
+end
+# A type of Julia's own that no code of Julia's makes for a call on the CPU: a pointer into the memory of a device.
+# `LLVM`, which comes with Enzyme, has `UInt64(::Core.LLVMPtr)`.
+# `P` is what a method says of an argument, or of what is called: of a number or a pointer it can be the number.
+only_on_a_device(P) = P isa TypeVar ? only_on_a_device(P.ub) : P isa UnionAll ? only_on_a_device(P.body) :
+    P isa Union ? only_on_a_device(P.a) && only_on_a_device(P.b) : P isa DataType &&
+    (P.name === Base.unwrap_unionall(Core.LLVMPtr).name || P <: Type && length(P.parameters) == 1 && only_on_a_device(only(P.parameters)))
+# One that has been deleted or defined again still stands in the table. Asked for those that may run alone: beside a
+# line whose module is not known the methods of every package are in the list.
+is_in_use(m::Method) = any(x -> x.method === m, something(Base._methods_by_ftype(m.sig, -1, Base.get_world_counter()), ()))
+# The types that a method says of what is called. From Julia 1.12 on it can be for the objects of several types.
+called_types(F) = F isa TypeVar ? called_types(F.ub) : F isa UnionAll ? called_types(Base.unwrap_unionall(F)) :
+    F isa Union ? mapreduce(called_types, vcat, Base.uniontypes(F)) : Any[F]
+"The function or the type that a method for the callee `F` is for, or `nothing` for one of several, or for an object."
+function named_by(F::DataType)
+    F <: Type || return isdefined(F, :instance) ? F.instance : nothing
+    # `(::DataType)(x)` is for every type.
+    T = isempty(F.parameters) ? nothing : Base.unwrap_unionall(only(F.parameters))
+    T isa Union{TypeVar,Union} ? nothing : T
+end
+# For `(::Type{T})(x) where {T<:Real}` the bound of `T` says it. A method for the type `Union{Int,Mine}` itself is
+# for that one alone, which Julia's code cannot name.
+function may_be_julias(F)
+    F isa DataType && F <: Type || return Base.moduleroot(home_of(F)) in (Base, Core)
+    isempty(F.parameters) && return true
+    T = only(F.parameters)
+    (T isa TypeVar ? any : all)(may_be_julias, called_types(T))
+end
+# These three are written as `Iterators.map`, and not exported. A number type such as `Float64` is exported by `Core`, and
+# a method for it is one for `convert`, which `Base` exports.
+is_exported(f) = f in (Iterators.map, Iterators.filter, Iterators.reverse) || f isa Type && f <: Number && Base.isexported(Core, nameof(f)) ||
+        f !== nothing && any((Base, Iterators)) do from
+    Base.isexported(from, nameof(f)) && isdefined(from, nameof(f)) || return false
+    named = getglobal(from, nameof(f))
+    named === f || f isa Type && named isa Type && Base.unwrap_unionall(named) === f
+end
+function each_method_of_julias(look)
+    visit(table) = Base.visit(m -> m isa Method && look(m), table)
+    # From Julia 1.12 on there is one table for all methods.
+    hasfield(Core.TypeName, :mt) || return visit(isdefined(Core, :GlobalMethods) ? Core.GlobalMethods : Core.methodtable)
+    tables, seen = Base.IdSet{Any}(), Set{Module}()
+    function look_through(from)
+        push!(seen, from)
+        for n in names(from; all = true)
+            isdefined(from, n) && !Base.isdeprecated(from, n) || continue
+            x = getglobal(from, n)
+            x isa Module && parentmodule(x) === from && !(x in seen) && look_through(x)
+            T = Base.unwrap_unionall(x isa Type ? x : Core.Typeof(x))
+            x isa Union{Function,Type} && T isa DataType && isdefined(T.name, :mt) && push!(tables, T.name.mt)
+        end
+    end
+    look_through(Base)
+    push!(tables, Base.unwrap_unionall(Type).name.mt)
+    foreach(t -> t isa Core.MethodTable && visit(t), tables)
+end
+
+# Whether a value of the author's type `P` can be called, though it is no `Function`.
+can_be_called(P) = !isempty(something(Base._methods_by_ftype(Tuple{P.name.wrapper,Vararg{Any}}, -1, Base.get_world_counter()), ()))
+"""
+Whether what the type `P` names of the author's is also in a call with the types `inside` and the `functions`, or
+`nothing` for these where they are not known. Then a type can be the function too, unless `is_last` says that nothing
+stands behind it: `IteratorSize(::Type{Steps})` is asked about what is run over.
+"""
+function fits(P, functions, inside, is_last = false)
+    P isa TypeVar && return fits(P.ub, functions, inside, is_last)
+    P isa UnionAll && return fits(P.body, functions, inside, is_last)
+    P isa Union && return fits(P.a, functions, inside, is_last) || fits(P.b, functions, inside, is_last)
+    P isa DataType || return true
+    # A constant of the author's, made by `Base.@irrational`, is a type of Julia's with a name that Julia's code never says.
+    P <: Irrational && only(P.parameters) isa Symbol && !isdefined(MathConstants, only(P.parameters)) && return any(T -> T <: P, inside)
+    P <: Type && functions === nothing && !is_last && return true
+    if !(P <: Type) && is_read(P)
+        # A method for `Scale` or `Scale{T}` runs for a `Scale{Float64}`.
+        is_among(types) = any(T -> (N = Base.unwrap_unionall(T); N isa DataType && (is_kin(N, P) || is_kin(P, N))), types)
+        (P <: Function ? functions === nothing || is_among(functions) : is_among(inside) || functions === nothing && can_be_called(P)) || return false
+    end
+    all(X -> fits(X, functions, inside), P.parameters)
+end
+# An array type of the author's, or a `Type{<:P}` of one, as in `IndexStyle(::Type{<:P})`.
+is_an_own_array(P) = P isa Union ? is_an_own_array(P.a) && is_an_own_array(P.b) :
+    P <: Type ? (X = Base.unwrap_unionall(P).parameters[1]; is_an_own_array(X isa TypeVar ? X.ub : X)) : P <: AbstractArray && is_read(P)
+# Whether the type `T` or one above it has the name of `P`.
+is_kin(T, P) = T.name === P.name || T !== Any && is_kin(Base.unwrap_unionall(supertype(T)), P)
+"""
+Whether the method `way` may run where Julia computes something of the author's function `g` for what has the
+`types`. The type `Function` stands for one that is not known.
+
+A function that Julia does not export can get anything that these types name, also the array under a `Generator`, and
+arrays that Julia makes. An exported one gets what the call gives it.
+"""
+function may_run(way::OwnWay, g, types)
+    m = way.method
+    given = Any[Base.unwrap_unionall(m.sig).parameters[2:end]...]
+    # Of the last arguments, as in `f(x, ys::Mine...)`, there can be none.
+    if !isempty(given) && last(given) isa Core.TypeofVararg
+        way.is_inner ? pop!(given) : (given[end] = isdefined(last(given), :T) ? last(given).T : Any)
+    end
+    bound(P) = P isa TypeVar ? bound(P.ub) : P
+    given = map(bound, given)
+    # `copyto!` and its like get an array that Julia has made, which is none of those in the call.
+    fills = way.f isa Function && endswith(string(nameof(way.f)), "!")
+    # `Any` stands for what the type leaves open, such as the function in a `Generator`.
+    names(T) = Any[N for N in named_in(T) if N !== Any && Base.unwrap_unionall(N) isa DataType]
+    named = names(Tuple{types...})
+    met(k, T) = typeintersect(m.sig, Tuple{Any,ntuple(_ -> Any, k - 1)...,T,Vararg{Any}})
+    takes(k, T) = met(k, T) !== Union{}
+    # `Type{<:Steps}` and `Type{<:Vector}` always share `Type{Union{}}`, which no call has.
+    takes_type(k, T) = (I = met(k, Type{<:T}); I !== Union{} && !(fieldtype(I, k + 1) <: Type{Union{}}))
+    inside = Any[Base.unwrap_unionall(T) for T in named]
+    # The author's function can be held in the called one, as in `cos ∘ twice` and `Fix2(times, 2.0)`.
+    g === Function || append!(inside, Any[Base.unwrap_unionall(T) for T in names(g)])
+    functions = g === Function || Function in inside ? nothing : Any[g; filter(T -> T <: Function, inside)]
+    # A method for an object of Julia's, such as `sin ∘ f`, runs where that object is called. Then `f` is in the call too.
+    called = Base.unwrap_unionall(m.sig).parameters[1]
+    functions === nothing || called <: Type || fits(called, inside, inside, true) || return false
+    if way.is_inner
+        # What a generator runs over is asked where its type is known, and then the function of the call is not.
+        can_be(k, P) = P <: Base.Generator && Base.Generator in types || fits(P, functions, inside, k == length(given))
+        all(splat(can_be), enumerate(given)) || return false
+        arrays = findall(P -> P <: AbstractArray, given)
+        return fills || isempty(arrays) || any(k -> any(T -> T <: AbstractArray && takes(k, T), named), arrays)
+    end
+    is_met = false
+    # Where the function is not known, it can be a type or an object of the author's too. What is run over is no function.
+    may_be_it(P) = g === Function && !(way.f in RUNNING_OVER) && (P <: Type || (N = Base.unwrap_unionall(P); N isa DataType && is_read(N) && can_be_called(N)))
+    for (k, P) in enumerate(given)
+        P === Any && continue
+        if !(Function <: P) && takes(k, g) || may_be_it(P) || any(T -> takes(k, T) || takes_type(k, T), types)
+            # What makes the author's array type an array is asked for its entries here too.
+            way.f in RUNNING_OVER && is_an_own_array(P) && return false
+            is_met = true
+        elseif P <: AbstractArray && !fills
+            return false
+        elseif any(is_read, named_in(P))
+            # An entry, a state or a rest that Julia makes itself, such as a `Tuple{Mine,Int}`, can hold what is in the call.
+            P <: Union{Tuple,Pair,Iterators.Rest} && fits(P, functions, inside) || return false
+            is_met = true
+        end
+    end
+    # One that says nothing about its arguments runs for all of them.
+    is_met || all(P -> Function <: P, given)
+end
+"""
+The function for which the author has a method that Julia may run where it computes `f(g, xs...)`, or `nothing`.
+`types` are those of `xs`, and `g` is the type of the function: `Function` for one that is not known, and `identity`
+for one written in place or for none. With `nothing` for `f`, whatever it computes. `inner` leaves out what Julia exports.
+"""
+function own_way(b::Builder, f, g, types; inner = false)
+    Union{} in types && return nothing
+    for way in own_ways(b)
+        # What runs the dots is of no concern elsewhere.
+        of_dots = way.f !== nothing && parentmodule(way.f) === Base.Broadcast ||
+            any(P -> P isa Type && P !== Any && P <: Base.Broadcast.Broadcasted, Base.unwrap_unionall(way.method.sig).parameters)
+        of_dots && f !== broadcast && continue
+        if way.is_inner
+            # The dots ask `unalias` about each of their arrays.
+            inner && f === broadcast && !of_dots && way.f !== Base.unalias && continue
+        else
+            inner && continue
+            way.f in RUNNING_OVER || (f === nothing ? way.f in ADDING_UP || way.f in COLLECTING : way.f in ways_of(f)) || continue
+        end
+        may_run(way, g, types) && is_in_use(way.method) && return way
+    end
+end
+name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_unionall(way.method.sig).parameters[1])) : string(nameof(way.f))
+"Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."
+function refuse_an_own_way(b::Builder, f, g, types)
+    way = own_way(b, f, g, types)
+    way === nothing && return
+    way.f in ways_of(f) && refuse("`", nameof(f), "` runs a method of yours here, which the gradient does not take")
+    refuse("`", nameof(f), "` may come to a method of yours for `", name_of(way), "` here, which the gradient does not take")
+end
+"""
+Refuse the call `f(x)` for a `sum`, a `maximum` and the like, where Julia may run a method of the author's inside of it. Of
+data in a line of the kernel Julia's own call stays, which runs what the author wrote.
+"""
+refuse_own_ways_inside(b::Builder, f, args) = f in ADDING_UP && length(args) == 1 && !(b.forward && !is_active(b, only(args))) &&
+    refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, only(args))])
+has_an_own_way(b::Builder, f, g, types) = own_way(b, f, g, types) !== nothing
+"""
+The type `T` of an object that Julia makes to run over something, such as a `Zip` or a `Filter`, for the function `G`. A
+loop here makes none, so it is refused where the author has a method that takes one, whichever function it is for.
+"""
+function object_of_julias(b::Builder, T, G = typeof(identity))
+    way = own_way(b, nothing, G, Any[T])
+    way === nothing || refuse("Julia runs over a `", name_of_type(T), "` here, for which there is a method of yours for `", name_of(way), "`, which the gradient does not take")
+    T
+end

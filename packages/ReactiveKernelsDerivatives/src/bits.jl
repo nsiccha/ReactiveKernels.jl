@@ -212,6 +212,8 @@ function named_in(T, found = Any[], fields = false)
     T isa Type && T !== Union{} && !(T in found) || return found
     push!(found, T)
     named = Base.unwrap_unionall(T)
+    # `Union{A{T},B{T}} where T`
+    named isa Union && return named_in(named, found, fields)
     named isa DataType && !(named <: Type) && foreach(P -> named_in(P, found, fields), named.parameters)
     # A field's type can be one that leaves its own parameters open.
     fields && named isa DataType && !isabstracttype(named) && of_the_author(T) && foreach(P -> named_in(P, found, fields), fieldtypes(named))

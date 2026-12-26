@@ -66,6 +66,7 @@ function total_of_steps!(b::Builder, s::Scope, g, gref, x)
     for (f, types) in ((sum, Any[G, T]), (mapreduce, Any[G, typeof(Base.add_sum), T]), (mapfoldl, Any[G, typeof(Base.add_sum), T]))
         runs_an_own_method(b, f, types) && refuse("`sum` of a `", nameof(in_step(s, x)), "` runs a method of yours for `", nameof(f), "`, which the gradient does not take")
     end
+    refuse_an_own_way(b, sum, G, Any[T])
     S = g isa Union{Function,Type} ? added_as(Core.Compiler.return_type(Tuple{G,eltype(T)})) : nothing
     S === nothing && refuse("a `sum` over a `", nameof(in_step(s, x)), "` whose terms are no numbers of one type of Julia's")
     # From `-0.0`, which leaves the sign of a first `-0.0`.

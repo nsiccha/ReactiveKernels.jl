@@ -307,6 +307,7 @@ function sum_from!(b::Builder, s::Scope, args, x, init)
     G = length(args) == 1 ? typeof(identity) : Core.Typeof(first(callee(b, s, args[1])))
     any(((f, types),) -> runs_an_own_method(b, f, types), ((sum, length(args) == 1 ? Any[T] : Any[G, T]), (mapreduce, Any[G, typeof(Base.add_sum), T]))) &&
         refuse("`sum` with `init` runs a method of yours here, which the gradient does not take")
+    refuse_an_own_way(b, sum, G, Any[T])
     inside = copy(s)
     inside.names[SUMMED], inside.names[SUM_SO_FAR] = x, init
     entry = length(args) == 1 ? ONE_ENTRY : Expr(:call, args[1], ONE_ENTRY)
@@ -687,7 +688,7 @@ function each_pass!(b::Builder, s::Scope, variable, iterator, read = Any[])
     if f === enumerate && Meta.isexpr(variable, :tuple, 2) && length(iterator.args) == 2
         passes, bind!, T = each_pass!(b, s, variable.args[2], iterator.args[2], read)
         refuse_an_own_step(b, enumerate, Any[T])
-        return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k)), steps_through(b, Iterators.Enumerate{T})
+        return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k)), object_of_julias(b, steps_through(b, Iterators.Enumerate{T}))
     elseif f === zip && Meta.isexpr(variable, :tuple) && length(variable.args) == length(iterator.args) - 1
         # What a part runs over is in use while the next one is computed.
         parts, before = Any[], length(s.hidden)
@@ -703,7 +704,7 @@ function each_pass!(b::Builder, s::Scope, variable, iterator, read = Any[])
         passes = foldl((m, n) -> write!(b, min, m, n), first.(parts))
         types = Any[T for (_, _, T) in parts]
         refuse_an_own_step(b, zip, types)
-        return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts), steps_through(b, Iterators.Zip{Tuple{types...}})
+        return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts), object_of_julias(b, steps_through(b, Iterators.Zip{Tuple{types...}}))
     end
     variable isa Symbol || refuse("a loop over `", iterator, "` that sets `", variable, "`")
     each = lower!(b, s, iterator)
@@ -717,6 +718,7 @@ refuse_an_own_step(b::Builder, f, types) = runs_an_own_method(b, f, types) &&
 function steps_through(b::Builder, T)
     refuse_an_own_step(b, iterate, Any[T])
     refuse_an_own_step(b, iterate, Any[T, Any])
+    refuse_an_own_way(b, iterate, typeof(identity), Any[T])
     T
 end
 """

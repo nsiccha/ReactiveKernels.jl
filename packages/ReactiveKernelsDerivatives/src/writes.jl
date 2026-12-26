@@ -597,8 +597,15 @@ function why_not_by_julias_dots(f, types, made, around; F = Core.Typeof(f))
         styled !== nothing && has_own_method(Tuple{styled.parameters[1:3]...,or_dots(styled.parameters[4:end])...})) && return of_julia
     why_not_by_a_method_for_the_dots(F, types, around)
 end
-why_its_dots_write(b::Builder, f, args) =
-    why_its_dots_write(f, Any[atom_type(b, a) for a in args], Bool[is_made_by_dots(b, a) for a in args], code_around(b))
+function why_its_dots_write(b::Builder, f, args)
+    types = Any[atom_type(b, a) for a in args]
+    something(why_its_dots_write(f, types, Bool[is_made_by_dots(b, a) for a in args], code_around(b)), why_its_dots_are_own(b, f, types), Some(nothing))
+end
+"What a refusal says where the author has a method for one of the steps in which Julia runs the dots of `f.(xs...)`."
+function why_its_dots_are_own(b::Builder, f, types)
+    way = own_way(b, broadcast, Core.Typeof(f), types; inner = true)
+    way === nothing ? nothing : string(" may come to a method of yours for `", name_of(way), "`, which the gradient does not take")
+end
 # A dot hands on the entries, and what a `Ref` holds.
 entries_under_a_dot(T) = T <: Union{AbstractArray,Ref,Tuple} && T !== Tuple{} ? eltype(T) : T
 "What a refusal says about the call `f(args...)` in a kernel's statement if it writes into one of its operands."
@@ -608,7 +615,7 @@ function why_it_writes(b::Builder, f, args, dotted::Bool)
     Union{} in types && return nothing
     made = Bool[is_made_by_dots(b, a) for a in args]
     if dotted
-        why = why_its_dots_write(f, types, made, around)
+        why = why_its_dots_write(b, f, args)
         why === nothing || return why
     elseif (why = why_beside_memory(b, f, args, types)) !== nothing
         return why
@@ -661,6 +668,11 @@ for `f` itself, or for the `mapreduce` that Julia's own `f` calls. `nothing` whe
 function of_an_own_reduction!(given, b::Builder, f, ref, g, x)
     G, T = Core.Typeof(g), atom_type(b, x)
     runs_an_own_method(b, f, Any[G, T]) && return apply!(b, f, ref, Any[given(), x], false)
+    if own_way(b, f, G, Any[T]; inner = true) !== nothing
+        # Of data Julia's own call stays, which runs what the author wrote.
+        is_active(b, x) || return apply!(b, f, ref, Any[given(), x], false)
+        refuse_an_own_way(b, f, G, Any[T])
+    end
     op = reduces_with(f)
     if !is_active(b, x)
         # For an array type without an index of its own, Julia's `mapreduce` goes on to `mapfoldl`.
@@ -776,7 +788,8 @@ function may_run_an_own_method(b::Builder, s::Statement, types)
     f, over = by_julia(s.f, s.args, types)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
     runs_an_own_method(b, f, map(entry, over)) || has_own_dots(b, f, over) || own_inside(b, s.f, types, s.dotted, true) !== nothing ||
-        f in (sum, maximum, minimum) && length(over) == 1 && own_fold(b, f, typeof(identity), only(over), false) !== nothing
+        f in (sum, maximum, minimum) && length(over) == 1 && own_fold(b, f, typeof(identity), only(over), false) !== nothing ||
+        !s.dotted && f in ADDING_UP && has_an_own_way(b, f, typeof(identity), over) || s.dotted && own_way(b, broadcast, Core.Typeof(f), over; inner = true) !== nothing
 end
 """
 Refuse `f.(xs...)` that the gradient writes, with operands of the types `types`, where the author has a method for these dots.
@@ -788,6 +801,8 @@ function refuse_dots_of_the_authors(b::Builder, f, types)
     f === raised && return foreach(((g, k),) -> refuse_dots_of_the_authors(b, g, types[k]), ((max, [1, 2]), (+, [1, 3])))
     f === unless_zero && return foreach(((g, over),) -> refuse_dots_of_the_authors(b, g, over), ((==, Any[types[2], eltype(types[2])]), (ifelse, Any[types[2], eltype(types[1]), types[1]])))
     f === (/) && !b.forward && refuse_dots_of_the_authors(b, *, types)
+    why = why_its_dots_are_own(b, f, types)
+    why === nothing || refuse("the dots of `", f, ".`", why)
     has_own_dots(b, f, types) || return
     refuse("the gradient writes this with the dots of `", f, ".`, for which you have a method. Julia need not run that here")
 end

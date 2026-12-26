@@ -144,6 +144,11 @@ by a function under a dot over data. There you are responsible: the gradient can
 an error.
 The package's changelog lists what the check does not see.
 
+A method of yours for a function that only Julia's own code calls, such as `Base._mapreduce`, is seen
+inside of a sum, a maximum, a dot and a loop, and refused there. Inside of another function of
+Julia's, such as `dot`, `exp` or a product of matrices, it is passed over, and the gradient can be
+wrong without an error.
+
 `gradient_kernel` of a gradient does not find a method that you have for a function of Julia's, such
 as a `+` for a type of yours, where the kernel gets it from another package than the one its lines are
 written in. That second gradient can be wrong without an error.
