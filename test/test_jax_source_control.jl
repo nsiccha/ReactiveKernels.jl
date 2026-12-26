@@ -56,6 +56,20 @@ for (name, marks) in ((:plain_loops, ()), (:marked_loops, (SIMD_MARK,)))
             end
             return z
         end
+        # `prepare_data` computes this one with NumPy.
+        @traceable function $(Symbol(name, :_filled))(x)
+            filled = zeros(length(x))
+            for i in 1:length(x)
+                filled[i] = x[i]^2 + i
+                $(marks...)
+            end
+            filled
+        end
+        @kernel $(Symbol(name, :_of_data))(a::Float64, x::Vector{Float64}) = begin
+            y = $(Symbol(name, :_filled))(x)
+            z = a * sum(y)
+            return z
+        end
     end
 end
 @traceable parity(x, k) = (isodd(k) ? x * x : -x) + (iseven(k) ? x : 0.0)
@@ -120,6 +134,9 @@ end
 @testset "a loop with the mark that `@simd` leaves" begin
     marked, plain = (jax_source(k; have = (:x,), want = :z) for k in (marked_loops, plain_loops))
     @test replace(string(marked), "marked_loops" => "plain_loops") == string(plain)
+    marked_data, plain_data = (string(jax_source(k; have = (:a, :x), data = (:x,), want = :z)) for k in (marked_loops_of_data, plain_loops_of_data))
+    @test occursin("def prepare_data(", plain_data) && occursin("loops_filled_np(", plain_data)
+    @test replace(marked_data, "marked_loops" => "plain_loops") == plain_data
     for x in (Float64[], [0.7], [i / 17 for i in 1:129])
         value = prepare(marked_loops; want = :z)(x)
         @test value ≈ prepare(plain_loops; want = :z)(x) rtol = 1e-13
