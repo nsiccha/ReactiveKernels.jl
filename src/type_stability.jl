@@ -85,7 +85,50 @@ struct _UninferredValue
     inferred::Any
 end
 
-# The type of a recipe's result inferred from concrete input types, or
+# Julia 1.10 and 1.11 can discard inference for an abstract signature when
+# writing a package image. precompile(f, types) can reject such a signature,
+# and forcing compilation of the method can throw on Julia 1.10. Keep
+# the inference Julia already did, with its own dependencies and world bounds.
+@static if hasfield(Core.MethodInstance, :precompiled)
+    Base.@nospecializeinfer function _retain_query_inference(@nospecialize(signature))
+        world = _task_world()
+        matches = Base._methods_by_ftype(signature, -1, world)
+        matches === nothing && return
+        CC = Core.Compiler
+        cache = CC.code_cache(CC.NativeInterpreter(world))
+        result = Union{}
+        for match in matches
+            # return_type can stop before visiting all the matches. Never
+            # create a specialization for a method it didn't reach.
+            mi = CC.specialize_method(match::Core.MethodMatch; preexisting = true)
+            mi === nothing && break
+            code = CC.get(cache, mi, nothing)
+            code === nothing && break
+            if !Base.isdispatchtuple(mi.specTypes)
+                @atomic mi.precompiled = true
+            end
+            result = CC.tmerge(result, code.rettype)
+            result === Any && break
+        end
+        nothing
+    end
+end
+
+# Only preparation asks here. The generated program's _promote_op keeps its
+# direct call to Base._return_type, which the compiler can fold away.
+Base.@nospecializeinfer function _preparation_return_type(
+        @nospecialize(op), @nospecialize(tt::DataType))
+    T = Base._return_type(op, tt)
+    @static if hasfield(Core.MethodInstance, :precompiled)
+        if ccall(:jl_generating_output, Cint, ()) != 0 && !Base.isdispatchtuple(tt) &&
+                !(op isa Core.Builtin)
+            _retain_query_inference(Base.signature_type(op, tt))
+        end
+    end
+    T
+end
+
+# The type of a recipe's result inferred from its input types, or
 # `nothing` when inference proves no result (the call always throws, or no
 # method is visible in this world): such a value is not reported.
 # One instance for every operation type: a program's audit types thousands of
@@ -97,7 +140,7 @@ end
 # caller that passes such a list would be dropped from the package image.
 Base.@nospecializeinfer function _inferred_recipe_type(@nospecialize(op), input_types)
     _any_of(T -> T === Union{}, input_types) && return nothing
-    T = Base._return_type(op, Core.apply_type(Tuple, input_types...))
+    T = _preparation_return_type(op, Core.apply_type(Tuple, input_types...))
     T === Union{} ? nothing : T
 end
 
