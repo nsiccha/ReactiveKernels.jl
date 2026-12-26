@@ -507,6 +507,9 @@
   gradient too, and `x^2` has the type that this method gives.
 - `x .+= q` in a module that has a `+` of its own ran Julia's `+` in the gradient, and
   value and slope were wrong without an error. It is refused now.
+- A write among the operands of an expression that goes through a second name set there,
+  as in `3 .* x .+ (y = x; y[1] = 2.0; 1.0)`, was not seen as one into `x`, and value and
+  slope were wrong without an error. It is refused now, and so is the same in an index.
 
 ## 0.1.1
 

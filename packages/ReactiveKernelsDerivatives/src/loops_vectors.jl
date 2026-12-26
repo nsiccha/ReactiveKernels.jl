@@ -533,9 +533,9 @@ function refuse_late_write(b::Builder, s::Scope, ex::Expr)
             refuse("`", ex, "`, where an operand by position or by keyword sets or writes into what the other kind reads; do that on a line of its own")
     end
     for k in 2:length(args)
-        written = written_names!(Set{Symbol}(), args[k])
+        written = written_by(written_names!, b, s, args[k])
         isempty(written) && continue
-        late, written = shown(b, s, filled_names!(Set{Symbol}(), args[k])), shown(b, s, written)
+        late, written = shown(b, s, written_by(filled_names!, b, s, args[k])), shown(b, s, written)
         any(args[1:k-1]) do a
             !isdisjoint(shown(b, s, handed(a)), late) ||
                 dots !== nothing && operands_of_dots(a) !== nothing && !isdisjoint(shown(b, s, read_with_dots(b, s, a)), written)
@@ -554,7 +554,7 @@ end
 # The core's record of `f(k = a, b)`, where Julia takes `a` before `b`, reads `f(b; k = a)`.
 function sets_what_is_read(b::Builder, s::Scope, some, others)
     set = Set{Symbol}()
-    foreach(a -> (written_names!(set, a); union!(set, assigned_names!(Symbol[], a))), some)
+    foreach(a -> (union!(set, written_by(written_names!, b, s, a)); union!(set, assigned_names!(Symbol[], a))), some)
     !isempty(set) && !isdisjoint(shown(b, s, set), shown(b, s, named_within!(Set{Symbol}(), others)))
 end
 named_within!(names, x) = names
@@ -598,6 +598,21 @@ function written_names!(names, x::Expr)
     end
     foreach(a -> written_names!(names, a), x.args)
     names
+end
+"""
+The names that the operand `x` writes into, by `names!`. In `(y = z; y[1] = 2.0; 1.0)` it writes into a name that it gives
+itself. What that one stands for is known only later, and it can be any array that `x` names.
+"""
+function written_by(names!, b::Builder, s::Scope, x)
+    names = names!(Set{Symbol}(), x)
+    gives_one_of(names, x) || return names
+    shows_memory(n) = haskey(s.names, n) && any(part -> !isempty(memory(b, part)), pieces(s.names[n]))
+    union!(names, filter!(shows_memory, named_within!(Set{Symbol}(), x)))
+end
+gives_one_of(names, x) = false
+function gives_one_of(names, x::Expr)
+    x.head in (:->, :function, :quote) && return false
+    x.head === :(=) && !isdisjoint(names_bound(x), names) || any(a -> gives_one_of(names, a), x.args)
 end
 "Refuse a write into all of `array`, known as `name`, unless the statement made it and no other value shows its memory."
 function not_shared(b::Builder, s::Scope, name::Symbol, array)

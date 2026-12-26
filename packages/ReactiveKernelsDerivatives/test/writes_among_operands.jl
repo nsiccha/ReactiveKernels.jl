@@ -1,0 +1,26 @@
+# A write among the operands of an expression: every way to read an array before it, every kind of write, in a line of the kernel and in a
+# function that it calls. The gradient is right, or refused, and never wrong without an error.
+using ReactiveKernels, ReactiveKernelsDerivatives, LinearAlgebra, Test
+isdefined(@__MODULE__, :verdict) || include("verdicts.jl")
+
+const WRITES = ["(x[1] = 2.0; 2.0)", "(x .= 2.0; 1.0)", "setindex!(x, 2.0, 1)[1]", "(x[1] += 1.0; 1.0)", "fill!(x, 2.0)[1]", "begin; x[1] = q[2]; 1.5; end", "(q[1] > 0 ? (x[1] = 2.0; 2.0) : 1.0)", "(x = 3.0 .* x; x[1])", "(for i in 1:3; x[i] = q[i]^2; end; 1.0)", "changed!(x)", "(y = x; y[1] = 2.0; 1.0)", "(let y = x; y[1] = 2.0; 1.0; end)", "((y, u) = (x, 1.0); y[1] = 2.0; u)", "(y = (x, q); y[1][1] = 2.0; 1.0)", "(for y in (x,); y[1] = 2.0; end; 1.0)",
+    "(y = view(x, 1:2); y[1] = 2.0; 1.0)", "(y = x; y .= 2.0; 1.0)", "(y = x; y .+= 2.0; 1.0)", "(y = same(x); y[1] = 2.0; 1.0)", "(y = q[1] > 0 ? x : 2.0 .* x; y[1] = 2.0; 1.0)", "(copyto!(x, q .+ 1.0); 1.0)", "(@. x = 2.0; 1.0)", "[(x[i] = 2.0; 1.0) for i in 1:1][1]",
+    "(y = zeros(2); y[1] = q[1]; sum(y))", "(f = () -> (x[1] = 2.0; 1.0); f())"]
+const READS = ["sum((3.0 .* x .+ W) .* q)", "x[1] * q[1] + W", "sum(x) * W", "sum(x .* W)", "times(x[1], W) * q[2]", "sum([x[1], W]) * q[1]", "(x[1], W)[1] * q[1] * x[2]", "max(x[1] * q[1], W)", "sum(abs2.(x) .+ W)", "dot(x, q .* W)", "(x[1] < W ? x[1] : x[2]) * q[1]", "sum(view(x, 1:2) .* W) * q[3]",
+    "(a = sum(x), b = W).a * q[1]", "x[1]^2 * W * x[1]", "sum(muladd.(x, q, W))", "(z = x .* q; w = W; sum(z) * w * x[1])", "(z = x; w = W; sum(z) * w * q[1])", "-(x[1]) / W * q[2]", "pick(x; k = W) * q[1]", "pick(W; k = x) * q[1]", "pick(k = x, W) * q[1]", "(z = zeros(3); z[(W; 1)] = sum(x); sum(z) * q[1])", "(z = zeros(3); z[1 + (x[1] > 1.0)] = W; sum(z .* x) * q[1])", "(z = copy(x); z .+= x .* W; sum(z) * q[1])"]
+
+const HELPERS = (:(times(a, b) = a * b), :(same(x) = x), :(pick(a; k) = sum(a) * sum(k)), :(changed!(x) = (x[1] = 2.0; 1.0)))
+"The verdict on `read` with `write` in the place of its `W`, `called` as a function of the module's."
+function verdict_of_a_write(read, write, called)
+    m, line = a_module(), string("(x = 1.0 .* q; ", replace(read, "W" => write), ")")
+    foreach(h -> Core.eval(m, h), HELPERS)
+    called && Core.eval(m, Meta.parse("called(q) = $line"))
+    verdict(a_kernel(m, called ? "called(q)" : line)...)
+end
+@testset "a write among the operands: $read" for read in READS
+    for write in WRITES, called in (false, true)
+        v = verdict_of_a_write(read, write, called)
+        # `v` says what is wrong, if something is.
+        @test (write, called, v) in ((write, called, :right), (write, called, :refused), (write, called, :throws))
+    end
+end

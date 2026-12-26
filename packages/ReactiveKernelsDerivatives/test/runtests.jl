@@ -33,6 +33,7 @@ using Test
     include("behind_loops.jl")
     include("own_writes.jl")
     include("julias_names.jl")
+    include("writes_among_operands.jl")
     include("bare_lines.jl")
     include("set_in_an_expression.jl")
 end

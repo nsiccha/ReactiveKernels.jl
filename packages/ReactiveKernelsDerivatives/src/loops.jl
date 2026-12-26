@@ -854,7 +854,7 @@ function lower_store!(b::Builder, s::Scope, target, source; type = Any)
     # The same for arrays that one of them writes into. The array itself has a name, and each side finds in it what is there by then.
     at = target.args[1] isa Symbol ? target.args[2:end] : target.args
     for (writes, side, reads, other) in ((source, "right side", at, "index"), (at, "index", source, "right side"))
-        written = written_names!(Set{Symbol}(), Expr(:block, (writes isa Vector ? writes : Any[writes])...))
+        written = written_by(written_names!, b, s, Expr(:block, (writes isa Vector ? writes : Any[writes])...))
         isempty(written) || isdisjoint(shown(b, s, written), shown(b, s, named_within!(Set{Symbol}(), reads))) ||
             refuse("the write `", target, " = …`, whose ", side, " writes into what its ", other, " reads; do that on a line of its own")
     end
