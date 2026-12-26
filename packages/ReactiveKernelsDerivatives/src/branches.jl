@@ -51,7 +51,7 @@ function lower_statement!(b::Builder, s::Scope, ex)
         return foldl((check, a) -> both!(b, check, lower_statement!(b, s, a)), assigned; init = nothing)
     elseif head === :for || head === :while
         return lower_loop!(b, s, ex)
-    elseif head in (:call, :ref) || head === :. && length(args) == 2 && Meta.isexpr(args[2], :tuple)
+    elseif head in (:call, :ref) || head === :(::) && args[1] isa Expr || head === :. && length(args) == 2 && Meta.isexpr(args[2], :tuple)
         before = length(b.steps)
         result = lower!(b, s, ex)
         never(b, result) && return result

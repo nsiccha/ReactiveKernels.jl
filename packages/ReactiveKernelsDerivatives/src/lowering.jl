@@ -193,8 +193,10 @@ function asserted!(b::Builder, s::Scope, x, type)
     value = lower!(b, s, x)
     never(b, value) && return value
     T, X = type_in(b, s, type), atom_type(b, value)
-    T isa Type && !(X <: T) && refuse("`", x, "::", type, "`, where `", x, "` is a ", X)
-    value
+    T isa Type && !(X <: T) || return value
+    # An arm that does not run throws nothing.
+    b.in_an_arm && typeintersect(X, T) === Union{} || refuse("`", x, "::", type, "`, where `", x, "` is a ", X)
+    write!(b, typeassert, value isa Parts ? whole!(b, value) : value, T isa DataType && is_number(T) ? type_name(T) : bound!(b, :asserted_type, T))
 end
 "The type or the module that `x` names in `s`, with its parameters, or `nothing` where that is not known here."
 type_in(b::Builder, s::Scope, x) = named_constant(s, x)
@@ -371,6 +373,9 @@ end
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
+    # A call with an operand that always throws does not run. The arm throws there.
+    ends = b.in_an_arm ? findfirst(a -> never(b, a), args) : nothing
+    ends === nothing || return args[ends]
     f === identity && !dotted && !runs_an_own_call(b, f, args) && return only(args)
     any(a -> never(b, a), args) && refuse("an operand of ", show_call(ref, dotted), " always throws")
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(b, f, args), Some(nothing))

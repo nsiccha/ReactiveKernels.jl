@@ -51,6 +51,7 @@ const BLOCKS = [
 
 module Kernels end
 Core.eval(Kernels, :(using ReactiveKernels))
+Core.eval(Kernels, :(held(v) = v > 0 ? 2v : v::Int))
 in_julia(block) = Core.eval(Kernels, Expr(:(=), Expr(:call, gensym(:block), :x, :k), Expr(:let, Expr(:block), block)))
 kernel_of(block) = Core.eval(Kernels, :(@kernel $(gensym(:kernel))(x::Float64, k::Int) = begin; lp::Float64 = $block; end))
 theirs(kernel, args...) = Base.invokelatest(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :x, want = :lp), args...)
@@ -76,6 +77,31 @@ end
     value, slope = prepare(gradient_kernel(called; active = :x, want = :lp))(0.4, 100_000)
     @test value === wide(0.4, 100_000) === 4e19
     @test slope === 1e20
+end
+# `x::T` in an expression converts nothing and throws where `x` is no `T`, and `y[i]::T = v` asks the
+# entry that stands there, not `v`.
+const ASSERTED = [
+    :(begin; y = zeros(2); y[1]::Float64 = 2; y[2] = x; y[1] * y[2]; end) => 2.0,
+    :(begin; y = zeros(2); for i in 1:2; y[i]::Float64 = i; end; y[2] * x; end) => 2.0,
+    :(x > 0 ? 2x : x::Int) => 2.0, :(k isa Int ? k::Int * 1e-5 * x : k::Float64 * x) => 1.0,
+    :(x > 0 ? 2x : x::Union{Int,Float32} * x) => 2.0, :(sum(held.(x .* ones(2)))) => 4.0,
+    :(begin; log(x)::Float64; x::Real * (x::Float64); end) => 0.8,
+]
+@testset "a type asserted: $block" for (block, slope) in ASSERTED
+    f, kernel = in_julia(block), kernel_of(block)
+    value, ours = Base.invokelatest(prepare(gradient_kernel(kernel; active = :x, want = :lp)), 0.4, 100_000)
+    @test value === Base.invokelatest(f, 0.4, 100_000)
+    like_enzyme(([ours],), ([last(theirs(kernel, 0.4, 100_000))],), ([slope],))
+end
+@testset "a type asserted where Julia throws" begin
+    refused(block, words) = @test_throws words gradient_kernel(kernel_of(block); active = :x, want = :lp)
+    refused(:(2 * x::Int), "`x::Int`, where `x` is a Float64")
+    refused(:(begin; y = zeros(2); y[1]::Int = 2; y[1] * x; end), "where the array has entries of the type Float64")
+    # The arm throws if it runs, and so does a line that nobody reads.
+    for (block, error) in (:(x > 1 ? 2x : x::Int) => TypeError, :(x > 1 ? 2x : sin(x::Int) * x) => TypeError, :(begin; log(x - 1)::Float64; x; end) => DomainError)
+        @test_throws error Base.invokelatest(in_julia(block), 0.4, 1)
+        @test_throws error Base.invokelatest(prepare(gradient_kernel(kernel_of(block); active = :x, want = :lp)), 0.4, 1)
+    end
 end
 @testset "a declared type that is refused" begin
     # Julia gives the variable of the loop the type from its first line on.

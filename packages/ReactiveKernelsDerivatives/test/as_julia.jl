@@ -64,6 +64,10 @@ const FORMS = [
     "a function first" => ([TOGETHER; NUMBERS; ARRAYS], [p -> :($f($g, $p)) for f in (:sum, :maximum, :minimum) for g in (:abs2, :abs, :identity, :cos, :half_of)]),
     # `p::T` converts nothing, and throws where `p` is no `T`.
     "a type asserted" => ([TOGETHER; NUMBERS; ARRAYS], [p -> Expr(:(::), p, T) for T in (:Float64, :Real, :V, :(Vector{Float64}), :(AbstractArray{<:Real}), :Two, :(Tuple{Any,Any}), :NamedTuple, :(Pair{Float64,Float64}), :Pair)]),
+    # `y[i]::T = v` asks the entry that stands there, and writes `v` as it is.
+    "a write with a type" => ([:(zeros(2)), :(ones(Float32, 2)), :(zeros(Int, 2)), :(fill(0x01, 2)), :(copy(q)), :(copy(u))],
+        [p -> :(begin; y = $p; y[1]::$T = $x; y[1] * q[1]; end) for T in (:Float64, :Int, :Real, :Float32) for x in (2, 2.0)]),
+    "a moving write with a type" => ([:(zeros(2)), :(copy(q))], [p -> :(begin; y = $p; y[1]::$T = q[2]; y[1] * q[1]; end) for T in (:Float64, :Real)]),
     "over steps" => (STEPS, [p -> :(sum($f, $p)) for f in (:first, :last, :of_both, :told)]),
     "a part" => ([TOGETHER; NUMBERS; VECTORS], [p -> :(first($p, 1)), p -> :(first($p, 2)), p -> :(last($p, 2)), p -> :($p[1]), p -> :($p[2]), p -> :($p[end]), p -> :(getfield($p, 1)),
         p -> :(begin; x, y = $p; told(x) + 2 * told(y); end), p -> :(let; x::Two = $p; x; end)]),
