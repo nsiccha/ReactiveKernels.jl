@@ -544,6 +544,27 @@ foreach(on_the_host, (own_loop_in_a_local_function, argument_copied, argument_re
                       argument_replaced_in_a_loop, argument_copied_and_grown, argument_counted, stored_again_by_index, grown_by_a_local_function, rows_put_by_a_local_function, grown_twice_at_once,
                       grown_twice_by_a_helper, sorted_by_a_helper, grown_from_zip, groups_stored_again, numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
                       copies_in_a_loop, sums_of_a_growing_vector))
+# A new vector that is made from one that grew.
+@traceable copy_grown(x) = begin v = Float64[]; push!(v, x[1]); w = push!(copy(v), 3.0); append!(w, v); sum(w) + 10length(v) end
+@traceable result_grown(x) = begin v = Float64[]; push!(v, x[1]); w = push!(v .* 2, 3.0); u = append!(v + v, [3.0, 4.0]); sum(w) + 10sum(u) + length(v) end
+@traceable longest_kept(x) = begin
+    best = Float64[]; push!(best, 0.0); for q in x; cand = push!(copy(best), q); if sum(cand) > sum(best); best = cand; end; end; sum(best) + length(best)
+end
+# What may be the argument, beside an argument that writes.
+@traceable first_as_ten!(a) = begin a[1] = 10.0; a[2] end
+@traceable scaled_on_one_path(v, c, d) = begin if c > d; v = d .* v; end; v end
+@traceable argument_or_new(x) = begin
+    v, u = copy(x), copy(x); w = scaled_on_one_path(v, x[3] - 1, first_as_ten!(u)); w[1] = 9.0
+    t = scaled_on_one_path(v, x[4] + 10, first_as_ten!(u)); t[2] = 7.0; v[1] + 10v[2] + 100u[1] + 1000t[1]
+end
+# A chain whose right sides have statements: translating it once more for each term would never end.
+@traceable has_large(v, q) = begin n = 0; for t in v; if t > q; n += 1; end; end; n > 0 end
+@eval @traceable one_of_many(x) = begin
+    a = $(foldr((i, r) -> Expr(:||, :(has_large(x, 40.0 - $i)), r), 1:16; init = :(has_large(x, 1.0))))
+    b = $(foldr((i, r) -> Expr(:&&, :(has_large(x, $i - 40.0)), r), 1:16; init = :(has_large(x, 50.0))))
+    (a ? 1.0 : 0.0) + (b ? 10.0 : 0.0) + x[1]
+end
+foreach(on_the_host, (copy_grown, result_grown, longest_kept, argument_or_new, one_of_many))
 # A helper that gives its argument another array on some paths and then writes into it.
 # The caller's array gets the store on the other paths. `prepare_data` dropped it.
 @traceable own_numbers!(v, y) = begin

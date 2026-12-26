@@ -1179,6 +1179,14 @@ end
 # through the other: the frame owns `a` first, so that the store reaches both.
 function _host_own_shared!(ctx::_JaxContext, lhs, rhs = nothing)
     h, returned = ctx.host, nothing
+    # `begin a = v; b = g!(u); f(a, b) end` is the call `f(v, g!(u))` (`_host_named_arguments`),
+    # and `a` is `v` in it.
+    rhs = _jax_last_value(rhs)
+    function outside(a, s)
+        haskey(ctx.locals, s) && return s
+        k = findfirst(((l, _),) -> l.part === s && l.kind === :same && haskey(ctx.locals, l.whole), a.missed.steps)
+        k === nothing ? s : first(a.missed.steps[k]).whole
+    end
     for a in h.missed, (l, _) in a.missed.steps
         # `lhs = rows[1]`, given to a function together with `rows`, whose arrays it writes.
         if a.call !== nothing && l.part === lhs && l.whole !== lhs && l.kind === :entry && haskey(ctx.locals, l.whole)
@@ -1188,15 +1196,18 @@ function _host_own_shared!(ctx::_JaxContext, lhs, rhs = nothing)
         end
         # `lhs = f(v)` of a function that may give `v` back.
         if l.kind === :returned
-            l.part === lhs && l.whole !== lhs && l.args[2] == objectid(rhs) && haskey(ctx.locals, l.whole) || continue
-            v = ctx.locals[l.whole]
+            l.part === lhs && l.whole !== lhs && l.args[4] == objectid(rhs) || continue
+            s = outside(a, l.whole)
+            haskey(ctx.locals, s) || continue
+            v = ctx.locals[s]
             _jax_translation_only(v) || !_host_is_numeric_array(v.T) || _host_listed(ctx, v.code) ||
-                (returned = _host_own!(ctx, l.whole; stores = false))
+                (returned = _host_own!(ctx, s; stores = false))
             continue
         end
         # `lhs = (v, 1.0)` holds `v` itself.
         s = l.part === lhs && l.whole !== lhs && l.kind in (:same, :view, :flip, :shape) ? l.whole :
             l.whole === lhs && l.part !== lhs && l.kind === :field ? l.part : continue
+        s = outside(a, s)
         haskey(ctx.locals, s) || continue
         v = ctx.locals[s]
         # NumPy copies a matrix that it reads as a vector.
@@ -1746,7 +1757,7 @@ function _host_grown_target!(ctx::_JaxContext, f, ex)
     s, c = _host_target(ctx, ex)
     c.T isa Type && c.T <: AbstractSet && return c
     # `push!(f(), 2.0)` with `f = () -> v`: a function returns a list as an array.
-    read = match(r"^(?:np\.asarray|_rk_array_rows)\(([A-Za-z_][A-Za-z_0-9]*)[,)]", c.code)
+    read = match(r"^(?:np\.asarray|_rk_array_rows)\(([A-Za-z_][A-Za-z_0-9]*)(?:, [^()]*)?\)$", c.code)
     s === nothing && read !== nothing && _host_listed(ctx, read[1]) &&
         _jax_error("`", f, "` onto `", ex, "`, a vector that another name has too, has no host translation: use that name", _jax_where(ctx))
     _host_grows!(ctx, ex, c.code)
@@ -1964,6 +1975,11 @@ _host_leaves_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :->, :funct
     (ex.head in (:break, :continue) || any(_host_leaves_loop, ex.args))
 # `a && b`, `a || b`: the right side runs only when Julia's does.
 function _host_short_circuit(ctx::_JaxContext, ex, is_or::Bool)
+    # Its statements run on one path only, as those of an `if` do. Such a right side is
+    # remembered: a chain of `||` would take twice the time for each term.
+    stating = get!(() -> Base.IdSet{Any}(), ctx.mod.helper_names, :right_sides_with_statements)
+    branch() = _host_if(ctx, Expr(:if, ex.args[1], (is_or ? (true, ex.args[2]) : (ex.args[2], false))...), true)
+    ex.args[2] in stating && return branch()
     locals, known, values = copy(ctx.locals), _host_remember(ctx.host), copy(ctx.scope.values)
     a, before = _host_capture(() -> _jax_expr(ctx, ex.args[1]), ctx)
     # A left side decided while emitting is the value, or runs the right side
@@ -1975,11 +1991,11 @@ function _host_short_circuit(ctx::_JaxContext, ex, is_or::Bool)
     left = copy(ctx.locals), _host_remember(ctx.host)
     b, lines = _host_capture(() -> _jax_expr(ctx, ex.args[2]), ctx)
     if !isempty(lines) && (b.T !== Union{} || _host_leaves_loop(ex.args[2]))
-        # Its statements run on one path only, as those of an `if` do.
         empty!(ctx.locals); merge!(ctx.locals, locals)
         empty!(ctx.scope.values); merge!(ctx.scope.values, values)
         _host_go_back!(ctx.host, known)
-        return _host_if(ctx, Expr(:if, ex.args[1], (is_or ? (true, ex.args[2]) : (ex.args[2], false))...), true)
+        push!(stating, ex.args[2])
+        return branch()
     end
     append!(ctx.scope.lines, before)
     _jax_translation_only(b) &&
