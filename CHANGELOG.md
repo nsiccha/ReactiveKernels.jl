@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.384
+
+- **Fixed:** a `@traceable` function that makes an array by its type, as in
+  `Vector{Float64}(undef, n)`, no longer gets a copy of `n` where the type of `n` is not
+  known at preparation. Nor does `Vector{Float64}(x)` get a copy of an array `x` of numbers.
+  Since 0.2.366 such a copy could also take away the row form of the value: a matrix that
+  ReactiveKernelsPPL assembles from the rows of a plate was computed whole for every
+  partition, and `locality = :error` refused it.
+
 ## 0.2.383
 
 - The compiled code of the JAX printer survives loading SparseArrays, StaticArrays,
