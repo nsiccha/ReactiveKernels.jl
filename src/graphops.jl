@@ -532,7 +532,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
             failed = _partial_speculative_failures(entry.plan, entry.boundary, data,
                                                    entry.speculative)
             failed === nothing && rethrow()
-            union!(refused, failed)
+            union!(refused::Set{Any}, failed::Set{Any})
             continue
         end
         break

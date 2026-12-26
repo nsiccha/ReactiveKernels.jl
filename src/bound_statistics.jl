@@ -919,7 +919,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
         shared = Symbol[v for (i, v) in enumerate(columns) if i ∉ grouped]
         quote
             _ls_index_data(data[$index], n) || return $unusable
-            _ls_statistics_mixed(data[$index], $gathered, hcat($(shared...)), b, scales)
+            _ls_statistics_mixed(data[$index], $gathered, _native_hcat($(shared...)), b, scales)
         end
     elseif _ls_grouped(S)
         quote
@@ -928,7 +928,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
                 $(!_all_of(term -> _ls_product_coefficient(first(term)), terms)))
         end
     else
-        :(_ls_statistics_dense(hcat($(columns...)), b, scales))
+        :(_ls_statistics_dense(_native_hcat($(columns...)), b, scales))
     end
     quote
         n = response isa AbstractVector ? length(response) : 0

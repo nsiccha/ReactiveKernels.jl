@@ -219,12 +219,29 @@ _code_typed_by_type(@nospecialize(signature); kwargs...) =
     Base.inferencebarrier(Base.code_typed_by_type)(signature; kwargs...)::Vector{Any}
 
 """The LLVM code of `f` for arguments of the types in the tuple type `types`,
-without debug information. Dispatched at run time: `InteractiveUtils` reaches
-Julia's compiler, which other packages extend with interpreters of their own."""
-function _llvm_code(@nospecialize(f), @nospecialize(types))
-    io = IOBuffer()
-    Base.inferencebarrier(InteractiveUtils.code_llvm)(io, f, types; debuginfo = :none)
-    return String(take!(io))
+without debug information, as `code_llvm` prints it."""
+function _llvm_code end
+@static if v"1.12-" <= VERSION < v"1.14-"
+    # `code_llvm` of Julia 1.12 and 1.13 infers `f` by a direct call of Julia's
+    # inference, which compiles that whole inference again
+    # (`_in_compiler_world`): 9.8 s for the first call of a process beside
+    # SLEEFPirates, 0.2 s this way. Julia 1.14 does it as here.
+    function _llvm_code(@nospecialize(f), @nospecialize(types))
+        world = Base.get_world_counter()
+        method = Base.specialize_method(Base._which(Base.signature_type(f, types); world))
+        code = _in_compiler_world(Core.Compiler.typeinf_code,
+            Core.Compiler.NativeInterpreter(world), method, true)::Core.CodeInfo
+        parameters = Base.CodegenParams(; debug_info_kind = Cint(0),
+            debug_info_level = Cint(2), safepoint_on_entry = false, gcstack_arg = false)
+        return InteractiveUtils._dump_function_llvm(method, code, false, true, false,
+            true, :none, parameters)::String
+    end
+else
+    function _llvm_code(@nospecialize(f), @nospecialize(types))
+        io = IOBuffer()
+        Base.inferencebarrier(InteractiveUtils.code_llvm)(io, f, types; debuginfo = :none)
+        return String(take!(io))
+    end
 end
 
 """`x` as a struct field of type `T`, converted at run time and only when it

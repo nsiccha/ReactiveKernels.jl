@@ -120,7 +120,7 @@ function _ls_statistics_mixed(index, local_column, shared_design, response, scal
     end
     first_block = consecutive ? first_group : 1
     # Last two columns contain the response and the local column itself.
-    columns = hcat(shared_design, response, local_column)
+    columns = _native_hcat(shared_design, response, local_column)
     hi = zeros(k + 2, ng)
     lo = zero(hi)
     # Whether a group's local column has a nonzero entry; a product that

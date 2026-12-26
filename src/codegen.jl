@@ -7376,7 +7376,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         result = gensym(:plate_cell_result)
         push!(loopbody.args, :($result = $kept))
         scalar_result = result
-        released = setdiff(released, Symbol[first(entry) for entry in table_entries])
+        released = setdiff(released::Vector{Symbol},
+                           Symbol[first(entry) for entry in table_entries])
     end
     if !isempty(released)
         result = gensym(:plate_cell_result)

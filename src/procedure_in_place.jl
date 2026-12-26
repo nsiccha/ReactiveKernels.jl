@@ -166,14 +166,14 @@ function _sharing_loop!(pass!, held)
 end
 function _sharing!(x::_Sharing, held, s::If, site::Site)
     _read!(x, held, s.condition)
-    other = _sharing!(x, copy(held), s.no, [site; 2])
-    _merge_held!(_sharing!(x, held, s.yes, [site; 1]), other)
+    other = _sharing!(x, copy(held), s.no, _within(site, 2))
+    _merge_held!(_sharing!(x, held, s.yes, _within(site, 1)), other)
 end
 function _sharing!(x::_Sharing, held, s::Repeat, site::Site)
     foreach(n -> _read!(x, held, n), reads(s))
     _sharing_loop!(held) do h
         s.index === nothing || _assign!(x, h, (s.index,), (Int[],))
-        _sharing!(x, h, s.body, [site; 1])
+        _sharing!(x, h, s.body, _within(site, 1))
     end
     s.next === nothing || _assign!(x, held, (s.next,), (Int[],))
     held
@@ -185,9 +185,9 @@ function _sharing!(x::_Sharing, held, s::Switch, site::Site)
     foldl(_merge_held!, states; init = held)
 end
 function _sharing!(x::_Sharing, held, s::While, site::Site)
-    test(h) = (_sharing!(x, h, s.test, [site; 1]); _read!(x, h, s.condition); h)
+    test(h) = (_sharing!(x, h, s.test, _within(site, 1)); _read!(x, h, s.condition); h)
     test(held)
-    _sharing_loop!(h -> test(_sharing!(x, h, s.body, [site; 2])), held)
+    _sharing_loop!(h -> test(_sharing!(x, h, s.body, _within(site, 2))), held)
 end
 
 # The arrays a procedure updates by slices: those it can write in place as far

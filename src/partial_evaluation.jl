@@ -3336,7 +3336,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
                 err isa InterruptException && rethrow()
                 failed = _partial_speculative_failures(q, boundary, value_tuple, speculative)
                 failed === nothing && rethrow()
-                union!(refused, failed)
+                union!(refused::Set{Any}, failed::Set{Any})
                 continue
             end
             return last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
