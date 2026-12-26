@@ -14,8 +14,10 @@ for name in ARGS
     Core.eval(Main, :(using $(Symbol(name))))
 end
 const RK = ReactiveKernels
-# In the package or in a module inside it, as `Procedures`.
-rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && RK in (mi.def.module, parentmodule(mi.def.module))
+# In the package or in a module inside it, as `Procedures`, or in a back end loaded below.
+const OWNERS = Module[RK]
+rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method &&
+    any(in((mi.def.module, parentmodule(mi.def.module))), OWNERS)
 # A dropped caller is followed by its depth in the log; the callee whose method
 # table changed is not, and it is the package's to extend.
 dropped(log) = unique(log[i] for i in 1:length(log)-1 if log[i+1] isa Integer && rk_owned(log[i]))
@@ -78,6 +80,8 @@ function count_drops(shapes)
     end
 end
 count_drops(shapes)
+import ReactiveKernelsCpp
+push!(OWNERS, ReactiveKernelsCpp)
 # The code that prints JAX and C++ is compiled by the first text of a process,
 # here. A package that prints one in its own image would lose it when JSON or
 # DataStructures loads later.

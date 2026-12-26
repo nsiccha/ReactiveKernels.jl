@@ -608,8 +608,9 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     length(ctx.ops) > before || return nothing
     emitted = Expr(:block, out...)
     steps = ctx.offset + length(ctx.ops)
-    # The same code with each step's index and type in place of its call.
-    code = _nonalloc_map_steps!(deepcopy(emitted), steps) do j, call
+    # The same code with each step's index and type in place of its call. The
+    # code may hold a module as a literal value, which `deepcopy` refuses.
+    code = _nonalloc_map_steps!(_deepcopy_code(emitted, IdDict()), steps) do j, call
         slot = ctx.caches[j-ctx.offset]
         Expr(:body_step, j, _nonalloc_slot_value(eltype(slot)), call.args[4:end]...)
     end

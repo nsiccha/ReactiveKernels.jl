@@ -1077,7 +1077,7 @@ function _kernel_endpoint_arm_child(name::Symbol, spec::KernelSpec, nactuals::In
     n == nactuals || throw(ArgumentError(
         "endpoint :$name is applied in place to $nactuals input(s) but its graph has $n " *
         "($(join((v.name for v in inputs(spec)), ", ")))"))
-    _KernelPreparedChild(name, prepare(spec))
+    _KernelPreparedChild(name, _deferring_unbound_names(() -> prepare(spec)))
 end
 
 """

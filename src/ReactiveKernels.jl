@@ -63,6 +63,7 @@ include("nonallocating.jl")
 include("nonallocating_bodies.jl")
 include("type_stability_audit.jl")
 include("type_stability.jl")
+include("unbound_names.jl")
 include("graphops.jl")
 include("scan_history.jl")
 include("authored_loops.jl")
@@ -182,8 +183,6 @@ include("jax_independent_maps.jl")
 include("jax_fft.jl")
 include("jax_ode.jl")
 include("jax_random.jl")
-include("cpp.jl")
-include(joinpath("procedure_backends", "cpp", "ProceduresCpp.jl"))
 include(joinpath("procedure_backends", "jax", "ProceduresJAX.jl"))
 include(joinpath("procedure_backends", "device", "ProceduresDevice.jl"))
 include("procedure_kernels.jl")
@@ -200,7 +199,7 @@ include("procedure_wgsl.jl")
 include("procedure_wgsl_refusals.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
-export TypeInstabilityError, DerivativeAllocationError
+export TypeInstabilityError, UnboundNameError, DerivativeAllocationError
 export PartitionLocalityError, PartitionSeparabilityError, partition_locality, plate_partition,
     partition_footprint, partition_footprint_kernel,
     partition_footprints, partition_footprints_kernel, partition_separability,

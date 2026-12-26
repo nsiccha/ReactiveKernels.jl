@@ -1,6 +1,6 @@
 module StructuredChildCallTests
 
-using ReactiveKernels, Test, Enzyme, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Enzyme, Libdl
 import Statistics
 import ReactiveKernelsJS
 include("jax_python.jl")
@@ -296,7 +296,7 @@ end
     # A kernel that reaches C++ emission called with no arguments is the graph
     # view native Julia returns for `spec()`, so it has no value to emit.
     err = try
-        ReactiveKernels._cpp_call(ReactiveKernels._CppContext(), nullary, Any[])
+        ReactiveKernelsCpp._cpp_call(ReactiveKernelsCpp._CppContext(), nullary, Any[])
         nothing
     catch e
         e

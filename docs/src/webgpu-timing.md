@@ -69,7 +69,7 @@ The shader computes with 32 bits and WebAssembly with 64. The last row is the la
 Two compartments with absorption and seven daily doses. For each subject it gives the concentrations, the area under them and their peak:
 
 ```@example timing
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 phi(x) = x == 0 ? one(x) : -expm1(-x) / x
 

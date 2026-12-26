@@ -1,6 +1,6 @@
 module CppCdfTests
 
-using Test, Libdl, ReactiveKernels
+using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, lognormal, weibull, gamma
 import SpecialFunctions
 include("../../../test/cpp_test_helpers.jl")

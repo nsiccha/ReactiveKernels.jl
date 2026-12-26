@@ -539,6 +539,26 @@ end end
     @test_logs uninferred_warning("mu") match_mode = :any prepare(U.location)
 end
 
+# The same preference mechanism for names nothing defines
+# (`test_unbound_names.jl`).
+@kernel reads_undefined_name(x) = begin
+    y = nowhere(x + 1)
+end
+@testset "undefined names: the unbound_names preference" begin
+    warning = (:warn, r"`nowhere` is not defined in module")
+    with_type_stability_preferences("unbound_names" => "error") do
+        @test_throws UnboundNameError prepare(reads_undefined_name)
+        @test_throws UnboundNameError prepare!(PreparationCache(), reads_undefined_name)
+        # A call's keyword takes precedence.
+        @test_logs warning prepare(reads_undefined_name; unbound_names = :warn)
+        @test_logs min_level = Base.CoreLogging.Warn prepare(Corpus.plate_location)
+    end
+    with_type_stability_preferences("unbound_names" => "strict") do
+        @test_throws ArgumentError prepare(reads_undefined_name)
+    end
+    @test_logs warning prepare(reads_undefined_name)
+end
+
 # `type_stability_level` sets how far the check reaches (user decision
 # `ReactiveKernels:snag.type-stability-c-7eeae56d/decisions/2026-10-27T21-12-20-388-04ks7hd`:
 # "everything", in levels "either everything rk, or everything everything").

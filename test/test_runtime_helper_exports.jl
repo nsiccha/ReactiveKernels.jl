@@ -1,5 +1,5 @@
 module RuntimeHelperExportTests
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import ReactiveKernelsJS
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, Statistics
@@ -165,7 +165,7 @@ end
 
 # A definition as `@traceable` records it, beside the one `compile_helper` builds.
 module RecordedHelpers
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 end
 function recorded_and_compiled(def; bindings = (;))
     Core.eval(RecordedHelpers, :(@traceable $def))

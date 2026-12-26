@@ -8,7 +8,7 @@ module DerivativeKernelTests
 # `test_value_and_gradient.jl` holds the gradient in one input. The JAX checks
 # run in one Python process, and only when `RK_JAX_PYTHON` names a Python with
 # jax.
-using ReactiveKernels, DifferentiationInterface, Enzyme, LinearAlgebra, Test
+using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, LinearAlgebra, Test
 import ReactiveKernelsJS
 using ReactiveKernels.Procedures: Procedure, Call, Repeat, External, Mapped, interpret, output_types
 using ReactiveKernels.ProceduresJAX: jax_function, jax_prelude

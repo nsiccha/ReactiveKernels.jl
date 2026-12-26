@@ -5,7 +5,7 @@ place (0.2.8 and later): `v -> a * v`, a call's `do` block or
 `function (v) … end`.
 
 ```@example cpp-functions
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel apply_each(f, x) = begin
     y = plate(eachindex(x)) do i
