@@ -1,0 +1,44 @@
+# The search for methods of the author's that the gradient does not see, and `own_ways.jl`, on Julia 1.12. Not landed.
+name: Test a commit
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+  actions: write       # let julia-actions/cache evict its own caches
+jobs:
+  test:
+    name: ${{ matrix.files }} on 1.12
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
+      OPENBLAS_NUM_THREADS: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        files:
+          - own_writes
+          - julias_names
+          - writes_among_operands
+          - inside_julia
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.12'
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - name: The packages the tests load
+        run: |
+          mkdir "$RUNNER_TEMP/environment"
+          echo "JULIA_PROJECT=$RUNNER_TEMP/environment" >> "$GITHUB_ENV"
+          JULIA_PROJECT="$RUNNER_TEMP/environment" julia --startup-file=no .github/ci-test/environment12.jl "$PWD"
+      - name: The test files
+        env:
+          FILES: ${{ matrix.files }}
+        run: |
+          set -o pipefail
+          julia --startup-file=no .github/ci-test/files12.jl $FILES 2>&1 | tee "$RUNNER_TEMP/whole.log"
+          ! grep -a '^WRONG\|^ERROR' "$RUNNER_TEMP/whole.log"
