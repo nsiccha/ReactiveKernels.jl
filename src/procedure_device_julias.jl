@@ -25,7 +25,7 @@ end
 # The first question of a kernel's code for the type of an array, or `nothing`.
 function _asks_for_a_type(k::PreparedKernel)
     for (f, r) in zip(k.callables, k.lowered_recipes)
-        asks = _child_asks(f)
+        asks = _question_in(f)
         if asks === nothing && hasproperty(r.op, :mod) && r.op.mod isa Module
             # A branch has no callable of its own: its operation holds what it reads.
             captures = merge(_captured(f), hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
@@ -39,13 +39,13 @@ end
 # calls with `n` arguments. In a branch, a loop or a function a child is an operation, whose
 # code has names of its own, or a kernel prepared for that place, where it holds a plate or
 # has several results; one with keywords is inside what takes those.
-_child_asks(@nospecialize(x), n = nothing) = nothing
-_child_asks(k::PreparedKernel, n = nothing) = _asks_for_a_type(k)
-_child_asks(child::_KernelPreparedChild, n = nothing) = _asks_for_a_type(child.kernel)
-_child_asks(child::_KernelSignatureCallable, n = nothing) = _child_asks(child.target, _parameter_count(child.signature))
+_question_in(@nospecialize(x), n = nothing) = nothing
+_question_in(k::PreparedKernel, n = nothing) = _asks_for_a_type(k)
+_question_in(child::_KernelPreparedChild, n = nothing) = _asks_for_a_type(child.kernel)
+_question_in(child::_KernelSignatureCallable, n = nothing) = _question_in(child.target, _parameter_count(child.signature))
 _parameter_count(signature) = nothing
 _parameter_count(::_KernelCallSignature{P,K}) where {P,K} = length(P) + length(K)
-function _child_asks(op::_KernelSourceOp, n = nothing)
+function _question_in(op::_KernelSourceOp, n = nothing)
     record, captures = _source_record(op.f), _captured(op.f)
     if op.source isa Expr && op.mod isa Module
         params = record === nothing || n === nothing ? nothing : _source_params(record, n)
@@ -58,6 +58,14 @@ function _child_asks(op::_KernelSourceOp, n = nothing)
     end
     nothing
 end
+# The same where the code around has to run on Julia's arrays for it. A child that calls a
+# derivative has a form of its own in a slot, which alone does (`_slot_form`).
+function _child_asks(@nospecialize(x), n = nothing)
+    asks = _question_in(x, n)
+    asks === nothing || _has_slot_form(x, n) ? nothing : asks
+end
+_has_slot_form(@nospecialize(x), n) = _slot_form(x) !== nothing
+_has_slot_form(op::_KernelSourceOp, n) = n !== nothing && _slot_form(op, n, IdDict{Any,Any}()) !== nothing
 # The values that a kernel's code reads from where the kernel was defined, by their names.
 _captured(@nospecialize(f)) = (record = _source_record(f); record === nothing ? (;) : _source_captures(record))
 const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
