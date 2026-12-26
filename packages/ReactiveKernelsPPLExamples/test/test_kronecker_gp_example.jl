@@ -95,7 +95,7 @@ function _kron_reference(q, x1, y)
 end
 
 # K-generic loop transcription of Stan's `cholesky_corr_constrain` (the small-K
-# oracle for the vectorized helpers; the _KRON_N-fixed oracles above are the
+# oracle for the example's helpers; the _KRON_N-fixed oracles above are the
 # K=30 authority).
 function _kron_L_from_z_K(z, K)
     L = zeros(K, K); L[1, 1] = 1.0; k = 1
@@ -215,10 +215,10 @@ end
 
 @testset "LKJ helpers against the reference formulas" begin
     sandbox = evaluate_kronecker_gp_source(; model_only = true).sandbox
-    # The sandbox methods are defined by the evaluation above; cross the
-    # world-age barrier the same way the kernel call does.
-    lp(z, K) = Base.invokelatest(getfield(sandbox, :_ccl_constraint_lp), z, K)
-    L(z, K) = Base.invokelatest(getfield(sandbox, :_cholesky_corr_constrain_L), z, K)
+    # The evaluation above defines the names as well as the methods, so both are
+    # looked up in the latest world: Julia 1.12 and later warn otherwise.
+    lp(z, K) = Base.invokelatest(() -> getfield(sandbox, :_ccl_constraint_lp)(z, K))
+    L(z, K) = Base.invokelatest(() -> getfield(sandbox, :_cholesky_corr_constrain_L)(z, K))
     for seed in (5, 17, 101)
         zp = 0.9 .* sin.((1:(_KRON_N * (_KRON_N - 1) ÷ 2)) .* (0.7 + seed / 50) .+ seed)
         @test lp(zp, _KRON_N) ≈ _kron_partial_lp(zp)
