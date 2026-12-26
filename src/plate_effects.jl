@@ -244,10 +244,11 @@ end
 # another number, or an error of its own. The programs are read by inference and
 # never run.
 #
-# A number type of a package is asked itself: whether one more than its largest
-# value is less than that. It is for fixed-point numbers, and it is not for dual
-# numbers, whose largest value is `Inf`.
-_wraps_around(::Type{T}) where {T} = Val(typemax(T) + oneunit(T) < typemax(T))
+# A number type of a package is asked itself: whether its largest value is finite,
+# as that of a fixed-point number is and that of a dual number is not. A type that
+# has no `typemax` leaves the cell. That is wrong for one that is whole inside,
+# such as a quaternion of `Int8`.
+_stops_somewhere(::Type{T}) where {T} = Val(isfinite(typemax(T)))
 function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
     T === Union{} && return false
     T isa Union && return _may_be_whole(T.a, world, findings) || _may_be_whole(T.b, world, findings)
@@ -256,12 +257,14 @@ function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
     isconcretetype(T) || return true
     T <: Union{Complex,Rational} && return _may_be_whole(T.parameters[1], world, findings)
     T <: AbstractArray && return _may_be_whole(eltype(T), world, findings)
-    # A date is one too, and has no `+` or `inv` for what would leave.
+    # The `^` and `Val(2)` of a `literal_pow` do not move, and what meets a `missing` is `missing`.
+    T <: Union{Function,Val,Missing} && return false
+    # A date is a whole number inside too, and has no `+` or `inv` for what would leave.
     T <: Number || return true
     ask(f) = _plate_condition_effects(Tuple{typeof(f),Type{T}}, world; allow_type = true)
     largest = ask(typemax)
     (largest === nothing || largest.return_type === Union{}) && return false
-    answer = ask(_wraps_around)
+    answer = ask(_stops_somewhere)
     answer === nothing && return true
     push!(findings, answer)
     answer.return_type !== Val{false}

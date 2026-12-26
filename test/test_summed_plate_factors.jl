@@ -761,8 +761,8 @@ end
     @test prepare(cell_scale)(y, mu, s) ≈ prepare(cell_scale; simplify = false)(y, mu, s) rtol = 1e-14
 end
 
-# A fixed-point number is a whole number inside and wraps around, and a number with its slope
-# is not: its largest value is `Inf`.
+# A fixed-point number is a whole number inside and its largest value is finite. That of a
+# number with its slope is not.
 struct Hundredths <: Real
     i::Int8
 end
@@ -781,10 +781,10 @@ Base.:+(x::Sloped, y::Sloped) = Sloped(x.value + y.value, x.slope + y.slope)
 Base.:*(x::Sloped, y::Sloped) = Sloped(x.value * y.value, x.value * y.slope + x.slope * y.value)
 Base.:<(x::Hundredths, y::Hundredths) = x.i < y.i
 Base.:<(x::Sloped, y::Sloped) = x.value < y.value
+Base.isfinite(::Hundredths) = true
 Base.isfinite(x::Sloped) = isfinite(x.value)
-for (T, one_of, largest) in ((Hundredths, 100, :(typemax(Int8))), (Sloped, 1.0, Inf))
+for (T, largest) in ((Hundredths, :(typemax(Int8))), (Sloped, Inf))
     @eval Base.zero(::Type{$T}) = $T(0)
-    @eval Base.oneunit(::Type{$T}) = $T($one_of)
     @eval Base.typemax(::Type{$T}) = $T($largest)
 end
 const WHOLE_LARGE, WHOLE_BYTE = 4_000_000_000_000_000_000, 0x80
@@ -795,7 +795,8 @@ const WHOLE_FORMS = (
     (:add, :(i + s)), (:sub, :(i - s)), (:sub_from, :(s - i)), (:mul, :(i * s)), (:scaled_add, :(a * (i + s))),
     (:scaled_sub, :(a * (i - s))), (:scaled_mul, :(0.5 * (i * s))), (:over_shared, :(i / s)), (:over_float, :(i / a)),
     (:float_add, :(a + i)), (:float_mul, :(a * i)), (:negated, :(a + -i)), (:negated_abs, :(a + abs(-i))),
-    (:square, :(a - (0.5 * i)^2)), (:square_over, :(-0.5 * (i / a)^2 - a)), (:abs2_over, :(abs2(i / a))),
+    (:square, :(a - (0.5 * i)^2)), (:square_over, :(-0.5 * (i / a)^2 - a)),
+    (:dotted_square, :(a - Base.literal_pow(^, 0.5 * i, Val(2)))), (:abs2_over, :(abs2(i / a))),
     (:product, :((a * i) * (a * i))), (:named, :(begin u = i + s; v = a * u; v - b end)),
     (:chosen, :(a * (i > 2 ? i + s : i))), (:literal, :(a + (0x80 * i) * 0x02)),
     # Operations that the pass would form: `a * (i + j)`, `i - j`, `i + j` and `-j`.
@@ -900,7 +901,9 @@ end
             (:scaled_add, bytes, 1.5, 2), (:scaled_add, bytes, 0x03, 1), (:float_mul, bytes, 0x03, 2),
             (:scaled_add, hundredths, Hundredths(40), 1), (:float_mul, hundredths, Hundredths(40), 2),
             (:scaled_add, sloped, Sloped(1.5, 1.0), 2), (:scaled_add, Rational{Int8}[1//2, 3, 27], Rational{Int8}(1//2), 1),
-            (:square, floats, 1.5, 2), (:literal_factor, floats, 1.5, 2), (:three_factors, floats, 1.5, 2),
+            (:square, floats, 1.5, 2), (:dotted_square, floats, 1.5, 2), (:dotted_square, bytes, 1.5, 1),
+            (:scaled_add, Union{Missing,Float64}[0.5, -1.0, 2.0], 1.5, 2),
+            (:literal_factor, floats, 1.5, 2), (:three_factors, floats, 1.5, 2),
             (:literal_factor, bytes, 1.5, 1), (:three_factors, bytes, 1.5, 1), (:byte_constant, floats, 1.5, 1))
         spec = whole_kernel(name, x, s)
         k, own = Base.invokelatest(prepare, spec), Base.invokelatest(prepare, spec; simplify = false)
