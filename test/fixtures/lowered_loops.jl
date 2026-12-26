@@ -60,7 +60,18 @@ shadows(z) = (s = 0.0; for x in z; for x in 1:2; s += x; end; s *= x; end; s)
 chooses_behind(z) = (s = 0.0; for x in z; s += x; end; s > 1 ? 2s : -s)
 returns_before(z) = (isempty(z) && return -1.0; s = 0.0; for x in z; s += x; end; s)
 splatted(z...) = (s = 0.0; for x in z; s += x; end; s)
+# `@simd` allows any order. Sums of whole numbers are the same in each.
+at_once(z) = (s = 0.0; @simd for i in eachindex(z); s += z[i]; end; s)
+at_once_in_bounds(z) = (s = 0.0; @inbounds @simd for i in eachindex(z); s += z[i]; end; s)
+independent(z) = (y = zeros(length(z)); @simd ivdep for i in 1:length(z); @inbounds y[i] = 2z[i]; end; y)
+at_once_in_a_loop(z) = (s = 0.0; for i in 1:3; t = 0.0; @simd for x in z; t += x * i; end; s += t; end; s)
+two_at_once(z) = (s = 0.0; n = 0; @simd for x in z; if x > 3; y = x; n += 1; else; y = 2x; end; s += y; end; s * n)
+one_after_the_other(z) = (s = 0.0; @simd for x in z; s += x; end; @simd for x in 1:4; s += x; end; s)
+loop_in_it(z) = (s = 0.0; @simd for x in z; for k in 1:2; s += x * k; end; end; s)
+only_counts(z) = (n = 0; @simd for _ in z; n += 1; end; n)
+over_both(z) = (A = z * z'; s = 0.0; @simd for i in CartesianIndices(A); s += A[i] * i[1]; end; s)
 const Z = [0.5, -2.0, 1.5]
+const WHOLE = collect(1.0:40.0)
 const TAKEN = [
     (over_a_range, (5,), 1), (over_a_range, (1,), 1), (over_an_array, (Z,), 1), (over_an_array, (Float64[],), 1),
     (over_indices, (Z,), 1), (in_a_loop, ([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], 4), 2), (in_a_loop, (Z, 1), 2),
@@ -72,6 +83,9 @@ const TAKEN = [
     (chooses_behind, (Z,), 1), (chooses_behind, ([3.0],), 1), (returns_before, (Z,), 1), (returns_before, (Float64[],), 1),
     (splatted, (1.0, 2.5), 1), (several_heads, (Z,), 2), (several_heads, (Float64[],), 2), (three_heads, (Z,), 3),
     (chosen_in_several, (Z,), 2), (named_again, (Z,), 3), (two_of_one_name, (Z,), 2),
+    (at_once, (WHOLE,), 1), (at_once, (Float64[],), 1), (at_once_in_bounds, (WHOLE,), 1), (independent, (WHOLE,), 1),
+    (at_once_in_a_loop, (WHOLE,), 2), (two_at_once, (WHOLE,), 1), (one_after_the_other, (WHOLE,), 2),
+    (loop_in_it, (WHOLE,), 2), (only_counts, (WHOLE,), 1), (over_both, (WHOLE,), 1),
 ]
 
 counted(n) = (s = 0; while s < n; s += 2; end; s)
@@ -82,7 +96,13 @@ stops_inside(z) = (s = 0.0; for x in z; for y in z; y < x && break; s += y; end;
 returns(z) = (for x in z; x < 0 && return x; end; 0.0)
 tries(z) = (s = 0.0; for x in z; try; s += sqrt(x); catch; s = -1.0; end; end; s)
 tries_alone(x) = try; sqrt(x); catch; -1.0; end
-at_once(z) = (s = 0.0; @simd for i in eachindex(z); s += z[i]; end; s)
+# The mark of `@simd` in a `while` of the author's own, also behind Julia's first steps for `@simd`.
+@eval marked(n) = (s = 0; while s < n; s += 2; $(Expr(:loopinfo, Symbol("julia.simdloop"), nothing)); end; s)
+@eval marked_in_a_for(z) = (s = 0.0; for j in Base.simd_outer_range(z); n = Base.simd_inner_length(z, j); i = 0
+    while i < n; s += z[i + 1]; i += 1; $(Expr(:loopinfo, Symbol("julia.simdloop"), nothing)); end; end; s)
+# All of Julia's steps for `@simd`, with a body that sets what they run over. A `for` reads it once.
+@eval marked_over_another(r) = (s = 0.0; for i in Base.simd_outer_range(r); n = Base.simd_inner_length(r, i); if zero(n) < n; j = zero(n)
+    while j < n; x = Base.simd_index(r, i, j); s += x; r = 2 .* r; j += 1; $(Expr(:loopinfo, Symbol("julia.simdloop"), nothing)); end; end; end; s)
 # As source, the loop's variable would be new in each pass.
 the_outer_one(z) = (x = 0.0; for outer x in z; end; x)
 an_argument(z, x) = (for outer x in z; end; x)
@@ -90,14 +110,15 @@ an_argument(z, x) = (for outer x in z; end; x)
 kept_behind(z) = (local y; for x in z; y = x; end; y)
 kept_for_the_next(z) = (s = 0.0; local y; for (k, x) in enumerate(z); k > 1 && (s += y); y = x; end; s)
 kept_for_an_arm(z) = (s = 0.0; local y; for x in z; if x > 0; y = x; end; s += y; end; s)
+kept_at_once(z) = (local y; @simd for x in z; y = x; end; y)
 kept_in_the_outer(z) = (s = 0.0; for x in z; local y; for (k, w) in enumerate(z); k > 1 && (s += y); y = w * x; end; end; s)
 while_in_a_for(z) = (s = 0.0; for x in z; while s < x; s += 1; end; end; s)
 const REFUSED = [
     (counted, (5,)), (stops, (Z,)), (stops_inside, (Z,)), (returns, (Z,)), (tries, (Z,)), (tries_alone, (2.0,)),
-    (stops_both, (Z,)), (one_name, (Z,)), (at_once, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
+    (stops_both, (Z,)), (one_name, (Z,)), (marked, (5,)), (marked_in_a_for, (Z,)), (marked_over_another, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
 ]
 # Read by name: `y` would have to be set in front of the loop.
-const KEPT = [(kept_behind, (Z,)), (kept_for_the_next, (Z,)), (kept_for_an_arm, (Z,)), (kept_in_the_outer, (Z,))]
+const KEPT = [(kept_behind, (Z,)), (kept_for_the_next, (Z,)), (kept_for_an_arm, (Z,)), (kept_in_the_outer, (Z,)), (kept_at_once, (Z,))]
 # Without a loop, both ways to read give the same.
 halves(x, y) = (a = x / 2; b = x > y ? a : y; if b > 1; b = b - 1; end; a * b)
 end
