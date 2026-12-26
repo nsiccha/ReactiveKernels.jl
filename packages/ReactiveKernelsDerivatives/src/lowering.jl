@@ -336,6 +336,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(b, f, args), Some(nothing))
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
+    joined = f === reduce && !dotted ? joined_columns!(b, args) : nothing
+    joined === nothing || return joined
     dotted && any(a -> columns_in(b, a) !== nothing, args) &&
         !is_discrete(Base.promote_op(f, (is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in args))...)) &&
         only_read_one_at_a_time(b, ref, dotted, args)

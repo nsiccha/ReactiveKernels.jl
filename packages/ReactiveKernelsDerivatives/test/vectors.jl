@@ -853,7 +853,7 @@ end
 @kernel column_and_row(q::M, y::V) = begin
     lp::Float64 = sum(q[:, 2] .* q[:, 1]) + sum(q[:, 3]) + sum(abs2, q[1, :]) * y[1]
 end
-# --- a matrix that a loop carries -----------------------------------------------------------
+# --- a matrix that a loop carries, and a scan that gives vectors ---------------------------
 # The last rows, newest first: `m[d, :]` is the row of `d` passes ago.
 @kernel shifts_rows(q::V, y::V, w::V) = begin
     lp::Float64 = begin
@@ -895,6 +895,35 @@ end
         sum(m .* m)
     end
 end
+@kernel scans_vectors(q::V, y::V, w::V) = begin
+    xs = scan(y, Ref(w); init = q) do v, yt, w
+        new = v .* yt .+ v[1]
+        (new, new .* new)
+    end
+    lp::Float64 = sum(abs2, reduce(hcat, xs))
+end
+@kernel scans_a_matrix(q::V, y::V, w::V) = begin
+    start = w .* q'
+    xs = scan(y, Ref(w); init = (; m = start, total = q, scale = q)) do carry, yt, w
+        out = carry.scale .* vec(sum(carry.m .* w; dims = 1))
+        next = vcat(permutedims(out .* yt), carry.m[1:(length(w) - 1), :])
+        ((; m = next, total = carry.total .+ carry.m[1, :], scale = carry.scale), out .+ carry.total)
+    end
+    each = permutedims(reduce(hcat, xs))
+    lp::Float64 = sum(each .* y)
+end
+@kernel scans_and_reads(q::V, y::V, w::V) = begin
+    xs = scan(y; init = q) do v, yt
+        (v .* yt, v .+ yt)
+    end
+    lp::Float64 = begin
+        s = 0.0
+        for x in xs
+            s += sum(x)^2
+        end
+        s
+    end
+end
 end
 
 const VK = VectorKernels
@@ -911,10 +940,10 @@ const VECTORS = [
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
         for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)];
-    [(k, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2,
+    [(k, active, (n, m) -> (vectors_series(m), vectors_series(k in (VK.scans_vectors, VK.scans_a_matrix) ? max(n, 1) : n) .- 0.2,
             cos.(vectors_series(k === VK.turns_over ? m : m + 1))))
-        for k in (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over)
-        for active in (:q, :y, :w)]
+        for k in (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_vectors, VK.scans_a_matrix, VK.scans_and_reads)
+        for active in (:q, :y, :w) if !(active === :w && k in (VK.scans_vectors, VK.scans_and_reads))]
 ]
 vectors_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))
@@ -1005,12 +1034,16 @@ end
     end
 end
 
-@testset "vectors: a matrix of another size in the next pass" begin
+@testset "vectors: a matrix of another size in the next pass, and no pass" begin
     of(kernel) = prepare(gradient_kernel(kernel; active = :q, want = :lp))
     args = ([0.4, 0.3], [0.5], [0.2, 0.7, 0.1])
     @test_throws DimensionMismatch of(VK.turns_over)(args...)
     # A row where a column was has as many numbers.
     @test_throws DimensionMismatch of(VK.turns_over)([0.4], [0.5], [0.2, 0.7, 0.1])
+    for kernel in (VK.scans_vectors, VK.scans_a_matrix)
+        @test_throws ArgumentError prepare(extract(kernel; want = :lp))([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
+        @test_throws ArgumentError of(kernel)([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
+    end
 end
 
 @testset "vectors: a write of another size" begin
