@@ -1,0 +1,9 @@
+.github/ci-test/patterns_both.jl
+.github/ci-test/patterns_grow.jl
+.github/ci-test/patterns_grow2.jl
+.github/ci-test/patterns_growth.jl
+.github/ci-test/patterns_host.jl
+.github/ci-test/patterns_lazy.jl
+.github/ci-test/patterns_review.jl
+.github/ci-test/patterns_stores.jl
+.github/ci-test/patterns_review12.jl

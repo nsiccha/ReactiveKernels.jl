@@ -1,0 +1,17 @@
+test/test_jax_second_names.jl
+test/test_jax_host_records.jl
+test/test_stable_rewrites.jl
+test/test_ad_structured_aliases.jl
+test/test_jax_get.jl
+packages/ReactiveKernelsCpp/test/test_cpp_nested_inputs.jl
+test/test_jax_named_helpers.jl
+test/test_jax_mixed_cell_data.jl
+test/test_jax_typed_stores.jl
+test/test_jax_translations.jl
+test/test_jax_prepared_masks.jl
+test/test_reactive_nonallocating.jl
+test/test_jax_permutations.jl
+test/test_position_nested_outputs.jl
+test/test_nonallocating_immutable_cells.jl
+test/test_jax_triton.jl
+test/test_nonallocating_nested_ownership.jl

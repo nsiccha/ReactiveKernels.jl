@@ -1,0 +1,17 @@
+test/test_jax_source.jl
+test/test_authored_plate.jl
+test/test_structured_child_calls.jl
+test/test_jax_collection_loops.jl
+test/test_shared_softplus.jl
+test/test_jax_recurring_steps.jl
+test/test_jax_float_mixtures.jl
+test/test_jax_empty_records.jl
+test/test_jax_requested_records.jl
+test/test_jax_record_inputs.jl
+test/test_jax_named_conditions.jl
+test/test_jax_checked_conversions.jl
+test/test_nonallocating_vec.jl
+test/test_jax_specialfunctions.jl
+test/test_jax_static_inputs.jl
+test/test_image_names.jl
+test/test_jax_ode_unloaded.jl

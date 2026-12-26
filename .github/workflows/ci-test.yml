@@ -1,0 +1,87 @@
+# The test files this commit can affect, on GitHub's runners (`kb-ci-test`). Not landed.
+name: Test a commit
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+  actions: write       # let julia-actions/cache evict its own caches
+jobs:
+  test:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
+      OPENBLAS_NUM_THREADS: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [part 1, part 2, part 3, part 4, part 5, part 6, part 7, part 8, part 9, part 10, part 11, part 12, part 13, part 14, part 15, part 16, part 17, part 18, part 19, part 20, part 21, part 22, part 23, part 24, part 25, part 26, part 27, part 28, part 29, part 30, part 31, part 32, part 33, part 34, part 35, part 36, part 37]
+    steps:
+      # Tests of recorded benchmarks compare the source with earlier commits.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.part == 'part 21' && '1.12' || '1.10' }}
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Boost and JAX for the tests that run generated code
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --quiet libboost-dev
+          python -m pip install -q "jaxlib==0.12.1" "scipy==1.18.1" "diffrax==0.7.2" \
+            "jax @ git+https://github.com/nsiccha/jax@d8e9d3cf8420675b93debd4d425b1028c0f96b7f"
+          python -c "from jax.experimental import checkify; checkify.Error.has_error"
+          echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+          echo "JULIA_PROJECT=$RUNNER_TEMP/environment" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/environment"
+      - name: The packages the tests load
+        run: julia --startup-file=no .github/ci-test/environment.jl
+      - name: The test files of this part
+        env:
+          PART: ${{ matrix.part }}
+          PREAMBLE: ${{ github.workspace }}/.github/ci-test/js_preamble.jl
+          STARTED: ${{ runner.temp }}/started.txt
+          FAILED: ${{ runner.temp }}/failed.txt
+        run: |
+          crashed=0
+          for try in 1 2 3 4 5 6; do
+            code=0
+            julia --startup-file=no .github/ci-test/whole.jl 1 1 ".github/ci-test/parts/${PART#part }.txt" || code=$?
+            [ "$code" -lt 2 ] && break
+            crashed=1
+            echo "##### $(tail -1 "$STARTED") FAILED: crashed with exit code $code"
+            tail -1 "$STARTED" >> "$FAILED"
+          done
+          [ "$code" = 0 ] && [ "$crashed" = 0 ]
+      - name: The failed files on unedited main
+        if: failure()
+        env:
+          PREAMBLE: ${{ github.workspace }}/.github/ci-test/js_preamble.jl
+          STARTED: ${{ runner.temp }}/started-main.txt
+          JULIA_PROJECT: ${{ runner.temp }}/environment-main
+        shell: bash
+        run: |
+          MAIN=02ff26f19c2d148aa179c5b43c47816666fbd45c
+          sort -u "$RUNNER_TEMP/failed.txt" > "$RUNNER_TEMP/again.txt"
+          git worktree add --detach "$RUNNER_TEMP/main" "$MAIN"
+          mkdir -p "$JULIA_PROJECT" "$RUNNER_TEMP/main/.github/ci-test"
+          cp .github/ci-test/*.jl "$RUNNER_TEMP/main/.github/ci-test/"
+          cd "$RUNNER_TEMP/main"
+          while read -r f; do [ -f "$f" ] && echo "$f" || echo "##### MAIN has no $f"; done < "$RUNNER_TEMP/again.txt" | tee "$RUNNER_TEMP/both.txt" | grep '^##### MAIN' || true
+          grep -v '^#####' "$RUNNER_TEMP/both.txt" > "$RUNNER_TEMP/main-files.txt" || true
+          [ -s "$RUNNER_TEMP/main-files.txt" ] || exit 0
+          julia --startup-file=no .github/ci-test/environment.jl > /dev/null
+          for try in 1 2 3 4 5 6; do
+            code=0
+            julia --startup-file=no .github/ci-test/whole.jl 1 1 "$RUNNER_TEMP/main-files.txt" 2>&1 | sed 's/^#####/##### MAIN/; s/^failed files:/MAIN failed files:/' || code=$?
+            [ "$code" -lt 2 ] && break
+            echo "##### MAIN $(tail -1 "$STARTED") FAILED: crashed with exit code $code"
+          done
