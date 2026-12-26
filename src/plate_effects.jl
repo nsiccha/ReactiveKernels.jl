@@ -259,8 +259,7 @@ function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
     T <: AbstractArray && return _may_be_whole(eltype(T), world, findings)
     # The `^` and `Val(2)` of a `literal_pow` do not move.
     T <: Union{Function,Val} && return false
-    # A date is a whole number inside too, and has no `+` or `inv` for what would leave. The
-    # checks of the factored sum throw for a `missing` one.
+    # A date is a whole number inside too, and has no `+` or `inv` for what would leave.
     T <: Number || return true
     ask(f) = _plate_condition_effects(Tuple{typeof(f),Type{T}}, world; allow_type = true)
     largest = ask(typemax)

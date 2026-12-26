@@ -915,6 +915,7 @@ end
     summed(name) = Base.invokelatest(prepare, whole_kernel(name, x, s))
     @test summed(:common_factor)(x, reverse(x), s, 0.7, 1.3) ≈ 2 * 0.7 * 127.5 rtol = 1e-13
     @test_throws OverflowError summed(:scaled_add)(x, reverse(x), s, 0.7, 1.3)
+    # A total that can be `missing` starts without a number and runs the plate's own loop in any case.
     x = Union{Missing,Float64}[0.5, missing, 2.0]
     @test ismissing(Base.invokelatest(prepare, whole_kernel(:scaled_add, x, 1.5))(x, x, 1.5, 0.7, 1.3))
     # A floating-point factor may leave such a sum, as the whole numbers beside it are added
