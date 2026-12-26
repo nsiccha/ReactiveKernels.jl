@@ -264,18 +264,18 @@ isdefined(@__MODULE__, :difference) || include("differences.jl")
     L = LoopSums
     check(L.of_a_rule, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule")
     check(L.of_a_rule_of_data, q, [0.3, 1.2, 2.5], [2, 0, 3]; name = "the sum of a function with a rule, data alone")
-    # Against the formula and not with `check`: registered Enzyme is known to get this one wrong.
+    # Against the formula and not with `check`: registered Enzyme refuses this one.
     @testset "the sum of a law's density" begin
         g, z = gradient(L.of_a_law), (y .- q[1]) ./ exp(q[2])
         exact, slopes = 2 * sum(-q[2] - log(2pi) / 2 .- z .^ 2 ./ 2), [2 * sum(z) / exp(q[2]), 2 * sum(z .^ 2 .- 1)]
-        theirs = last(ad_value_and_gradient_kernel(L.of_a_law, AutoEnzyme(); active = :q, want = :lp)(q, y))
+        theirs = ask_enzyme(ad_value_and_gradient_kernel(L.of_a_law, AutoEnzyme(); active = :q, want = :lp), q, y)
         fixed = prepare_nonallocating(g, q, y)
         runs = Any[prepare(g)(q, y), fixed(q, y)]
         NODE && push!(runs, only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value)
         for (value, ours) in runs
             @test isapprox(value, exact; rtol = 1e-12) && size(ours) == size(slopes)
             @test typeof(value) === Float64 && ours isa Vector{Float64}
-            like_enzyme((ours,), (theirs,), (slopes,))
+            theirs === nothing ? (@test close_to(ours, slopes; tolerance = 1e-11)) : like_enzyme((ours,), (last(theirs),), (slopes,))
         end
         bytes_of(fixed, (q, y))
         @test bytes_of(fixed, (q, y)) == 0
