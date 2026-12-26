@@ -329,9 +329,10 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     # The running sums of a triangle are one too.
     typeintersect(J, NAMES_ITS_PARTS) === Union{} ? value : in_julia!(b, value, Base.promote_op(Core.kwcall, NamedTuple{(:dims,),Tuple{Int}}, Core.Typeof(f), first..., J))
 end
-# Julia writes the running sums into a matrix of the same kind, and throws where that does not hold them.
-has_running_sums(T::Type, axis) = !(T <: Union{Symmetric,Hermitian,Diagonal,
-    axis == 1 ? Union{UpperTriangular,UnitUpperTriangular} : Union{LowerTriangular,UnitLowerTriangular}})
+# Julia writes the running sums into a matrix of the same kind, and throws where that does not hold them. A branch or a loop can leave
+# open which of several types a matrix has.
+has_running_sums(T::Type, axis) = typeintersect(T, Union{Symmetric,Hermitian,Diagonal,
+    axis == 1 ? Union{UpperTriangular,UnitUpperTriangular} : Union{LowerTriangular,UnitLowerTriangular}}) === Union{}
 # What stands for each with `dims = 1` and with `dims = 2`.
 const OVER_AN_AXIS = IdDict{Any,Tuple{Function,Function}}(sum => (totals_of_columns, totals_of_rows),
     logsumexp => (logsumexp_of_columns, logsumexp_of_rows), maximum => (maximum_of_columns, maximum_of_rows),

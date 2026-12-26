@@ -435,7 +435,8 @@
   They are Julia's now, or the call is refused: `sum(f, 2.0 * S)` where another method than for a plain matrix runs, `parent(2.0 * S)`,
   and a question about the type of a matrix that a loop starts as `Symmetric` and hands on as a plain one. A write into an entry of such
   a matrix is refused too: Julia throws for some entries of it and keeps others twice. Write into `Matrix(X)`. With `X::Matrix{Float64} = 2.0 * S`
-  or `X .= 2.0 * S` for a matrix `X`, it is a plain matrix in both.
+  or `X .= 2.0 * S` for a matrix `X`, it is a plain matrix in both. Where a branch leaves open which type a matrix has, `X::T`, a declared type and
+  running sums are refused if they fit one of the types alone.
 - `cholesky` takes a `Diagonal`, also inside `Symmetric` or `Hermitian`, with solves, `logdet`,
   `.L` and `.U`. It takes the square roots of the diagonal and makes no full matrix.
 - `D \ y` for a `Diagonal` `D`, also one that the gradient flows through.

@@ -309,6 +309,7 @@ function sum_from!(b::Builder, s::Scope, args, x, init)
     any(((f, types),) -> runs_an_own_method(b, f, types), ((sum, length(args) == 1 ? Any[T] : Any[G, T]), (mapreduce, Any[G, typeof(Base.add_sum), T]))) &&
         refuse("`sum` with `init` runs a method of yours here, which the gradient does not take")
     refuse_an_own_way(b, sum, G, Any[T])
+    ask_as_julia_runs(b, sum, length(args) == 1 ? Any[] : Any[G], Any[x]; keywords = (:init => init,))
     inside = copy(s)
     inside.names[SUMMED], inside.names[SUM_SO_FAR] = x, init
     entry = length(args) == 1 ? ONE_ENTRY : Expr(:call, args[1], ONE_ENTRY)

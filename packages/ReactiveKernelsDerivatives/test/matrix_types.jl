@@ -313,6 +313,7 @@ Core.eval(Kinds, quote
     named(X) = nameof(typeof(X)) === :Symmetric
     through(X) = iswrapped(X) ? 5.0 : 2.0
     twice(A) = 2.0 * Symmetric(A)
+    const A32 = AbstractMatrix{Float32}
     half(x::T) where {T<:AbstractVector} = x ./ 2
     by_parameter(x::T) where {T<:AbstractMatrix} = T === M ? 1.0 : 2.0
     function counted(X)     # A `while` cannot be read.
@@ -336,9 +337,15 @@ const KEPT = (
     right = ("X = copy(A); X .= 2.0 * S; " * asking("X isa Matrix"), "X = copy(A); X .= D + D; " * asking("isnan((X * [Inf, 1.0, 2.0])[2])"), "X = copy(A); X .= 2.0 * S; sum(cumsum(X; dims = 1))",
         "P = zeros(3, 3); for k in 1:2; P .= P .+ 2.0 * S; end; " * asking("P isa Matrix"), "P = zeros(3, 3); for k in 1:2; P .= 2.0 * S; end; " * asking("P isa Matrix"),
         "local x::M = 2.0 * S; " * asking("x isa Matrix"), "local x::AbstractMatrix = 2.0 * S; " * asking("x isa Symmetric"),
-        "local x::M = 2.0 * S; x[1, 2] = q[1]; sum(x)"),
+        "local x::M = 2.0 * S; x[1, 2] = q[1]; sum(x)",
+        # A check before it, of the author's or of two sizes, and a type that says less than Julia's keep what it is.
+        "X = begin; q[1] > 0 || throw(DomainError(q[1])); 2.0 * S; end; " * asking("X isa Symmetric"), "(X, t) = begin; q[1] > 0 || throw(DomainError(q[1])); (2.0 * D, q[1]); end; (X isa Diagonal ? 5.0 : 2.0) * t",
+        "X = begin; z = q + y; t = 1.0; for k in 1:1; t += z[k]; end; t * S; end; " * asking("X isa Symmetric"), "local X::A32 = 2.0 * S; " * asking("X isa Symmetric && eltype(X) === Float32"),
+        "local X::A32 = 2.0 * D; " * asking("isnan((X * Float32[1, Inf, 1])[1])")),
     refused = ("X = 2.0 * S; X[1, 2] = q[1]; sum(X)", "X = copy(2.0 * S); X[1, 2] = q[1]; sum(X)", "X = L + L; X[1, 2] = q[1]; sum(X)", "X = 2.0 * D; X .= A .* q[1]; sum(X)",
-        "X = 2.0 * S; X .*= 2.0; sum(X)", "X = 2.0 * S; z = X \\ y; sum(z)", "X = Matrix(S); X .= 2.0 * S; " * asking("X isa Matrix"), "local x::Symmetric{Float64,M} = 2.0 * S; " * asking("x isa Symmetric")))
+        "X = 2.0 * S; X .*= 2.0; sum(X)", "X = q[1] > 0 ? 2.0 * S : Matrix(S); sum(cumsum(X; dims = 1))", "X = q[1] > 0 ? A .* q[1] : 2.0 * D; sum(cumsum(X; dims = 2))",
+        "X = 2.0 * S; for k in 1:0; X = X * A; end; sum(cumsum(X; dims = 1))", "X = q[1] > 0 ? 2.0 * S : A .* q[2]; local Y::M = X; Y[1, 2] = 10.0 * q[1]; sum(X)", "X = 2.0 * S; q[1] > 0 ? sum(X::M) : sum(X)", "X = 2.0 * S; q[1] > 0 ? sum(X) : sum(X::M)",
+        "X = 2.0 * S; z = X \\ y; sum(z)", "X = Matrix(S); X .= 2.0 * S; " * asking("X isa Matrix"), "local x::Symmetric{Float64,M} = 2.0 * S; " * asking("x isa Symmetric")))
 both_agree(x, y) = x ≈ y || isnan(x) && isnan(y)
 "Whether the gradient of the kernel of these statements has the value and the slope that Julia has for them."
 function statements_agree(lines)
@@ -350,6 +357,9 @@ function statements_agree(lines)
     both_agree(value, expected) && (!isfinite(expected) || close_to(slope, difference((a...) -> Base.invokelatest(plain, a...), at, 1); tolerance = 1e-6))
 end
 const OF_STATEMENTS = (
+    ("p::Tuple{A32,Float64} = (2.0 * Symmetric(q * q'), q[1])", "lp::Float64 = (p[1] isa Symmetric ? 5.0 : 2.0) * p[2]"),
+    ("X = begin; q[1] > 0 || throw(DomainError(q[1])); 2.0 * Symmetric(q * q'); end", "lp::Float64 = (X isa Symmetric ? 5.0 : 2.0) * q[1]"),
+    ("X = begin; z = q + y; t = 1.0; for k in 1:1; t += z[k]; end; t * Symmetric(z * z'); end", "lp::Float64 = (X isa Symmetric ? 5.0 : 2.0) * q[1]"),
     ("X = 2.0 * Symmetric(q * q')", "lp::Float64 = (X isa Symmetric ? 5.0 : 2.0) * q[1]"),
     ("X::M = 2.0 * Symmetric(q * q')", "lp::Float64 = (X isa Matrix ? 5.0 : 2.0) * q[1]"),
     ("X::Symmetric{Float64,M} = 2.0 * Symmetric(q * q')", "lp::Float64 = (X isa Symmetric ? 5.0 : 2.0) * q[1]"),
@@ -386,6 +396,41 @@ end
     try
         @test !isempty(own)
         foreach(line -> (@test_throws r"method of yours" gradient_in_kinds(line)), lines)
+    finally
+        foreach(Base.delete_method, own)
+    end
+end
+@testset "matrix types: a check before a matrix still throws" begin
+    for line in ("sum(X)", asking("X isa Symmetric"), asking("iswrapped(X)"))
+        f = Base.invokelatest(prepare, gradient_in_kinds("X = begin; q[1] > 5 || throw(DomainError(q[1])); 2.0 * S; end; $line"))
+        @test_throws DomainError Base.invokelatest(f, KIND_ARGUMENTS...)
+    end
+end
+# Of `X = 2.0 * S` for an `S` of 32 bits, so that no value of the kernel has the type of the author's method but by Julia's types.
+module OfTheResult
+using ReactiveKernels, LinearAlgebra
+const V, M = Vector{Float64}, Matrix{Float64}
+const K = Symmetric{Float64,M}
+const X = 2.0 * Symmetric([1.0 2.0; 2.0 4.0])
+const ALL, COLUMN, COLUMNS = typeof(vec(X)), typeof(view(X, :, 1)), typeof(eachcol(X))
+end
+of_the_result(line) = Base.invokelatest(gradient_kernel, Core.eval(OfTheResult, Meta.parse("@kernel of_$(hash(line))(q::Vector{Float32}, y::V, A::M) = begin; lp::Float64 = begin; X = 2.0 * Symmetric(q * q'); $line; end; end")); active = :q)
+@testset "matrix types: an own method that Julia comes to by the type of a result, $(first(method.args))" for (method, lines) in (
+        :(Base.getindex(X::K, i::Int, j::Int) = 7 * parent(X)[min(i, j), max(i, j)]) => ("sum(X .* 2.0)", "sum(log.(X .+ 9.0))", "Z = copy(A); Z .= X; sum(Z)", "sum(LowerTriangular(X))", "sum(X[:, 1])", "sum(X[1:1, 1:2])"),
+        :(Base.axes(X::K) = (Base.OneTo(1), Base.OneTo(2))) => ("sum(q[1] .* X)", "Z = copy(A); Z .= X; sum(Z)"),
+        :(Base.Broadcast.broadcastable(X::K) = 7 .* parent(X)) => ("sum(X .* 2.0)", "sum(max.(X, 0.5))"),
+        :(Base.iterate(X::K, k = 1) = k > 4 ? nothing : (7 * parent(X)[k], k + 1)) => ("Z = copy(A); Z .= X; sum(Z)",),
+        :(Base.adjoint(X::K) = Symmetric(7.0 .* parent(X))) => ("y' * X * y",),
+        :(Base.sum(x::ALL; init = 0.0) = init + 7 * x[1]) => ("sum(vec(X); init = 0.0)",),
+        :(Base.getindex(x::COLUMN, i::Int) = 7.0 * i) => ("sum(eachcol(X)[1] .* y)", "sum(reduce(hcat, eachcol(X)))"),
+        :(Base.reduce(::typeof(hcat), x::COLUMNS) = 7 .* parent(parent(x))) => ("sum(reduce(hcat, eachcol(X)))",))
+    @test all(line -> of_the_result(line) isa KernelSpec, lines)
+    f = Core.eval(OfTheResult, first(first(method.args).args))
+    Core.eval(OfTheResult, method)
+    own = [m for g in (f, Core.kwcall) for m in Base.invokelatest(methods, g) if m.module === OfTheResult]
+    try
+        @test !isempty(own)
+        foreach(line -> (@test_throws GradientError of_the_result(line)), lines)
     finally
         foreach(Base.delete_method, own)
     end

@@ -407,6 +407,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         refuse("`$source` in a write into all of `", target, "`: Julia writes one entry after the other, and each reads those before it. Let it show `copy(", target, ")`, which nothing writes into")
     f === identity ? foreach(((X, V),) -> refuse_an_own_fill(b, X, V), Iterators.product(kinds_of(b, array), kinds_of(b, value))) :
         (value = apply!(b, f, reference!(b, f), Any[array, value], true))
+    f === identity && has_another_type(b, value) && refuse_an_own_way(b, broadcast, typeof(identity), with_what_they_hold(Base.uniontypes(julias_type(b, value))))
     refuse_a_write_into_a_kind(b, target, array, value)
     J = julias_type(b, array)
     foreach(X -> foreach(n -> refuse_an_own_write(b, setindex!, X, eltype(atom_type(b, value)), fill(Int, n)...), unique((1, ndims(b.types[array])))), kinds_of(b, array))

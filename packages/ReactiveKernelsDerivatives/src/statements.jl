@@ -266,8 +266,7 @@ end
 function sized!(b::Builder, a, sizes)
     for (x, y) in sizes
         checked = write!(b, size_check(b, x, y), a, x, y; base = a isa Symbol ? a : :v)
-        a isa Symbol && is_array(b.types[a]) && shaped_like!(b, checked, a)
-        a = checked
+        a = handed_on!(b, checked, a)
     end
     a
 end

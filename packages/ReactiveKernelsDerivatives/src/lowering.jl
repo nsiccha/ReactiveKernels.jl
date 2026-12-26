@@ -232,8 +232,8 @@ function asserted!(b::Builder, s::Scope, x, type)
         T isa Type && !(Real <: T) && note_types!(b, typeof, Any[value], false)
         return value
     end
-    # An arm that does not run throws nothing.
-    b.in_an_arm && typeintersect(X, T) === Union{} || refuse("`", x, "::", type, "`, where `", x, "` is a ", X)
+    # An arm that does not run throws nothing. One that runs has to throw here as well, where the value can have another type.
+    b.in_an_arm && typeintersect(Union{X,atom_type(b, value)}, T) === Union{} || refuse("`", x, "::", type, "`, where `", x, "` is a ", X)
     write!(b, typeassert, value isa Parts ? whole!(b, value) : value, T isa DataType && is_number(T) ? type_name(T) : bound!(b, :asserted_type, T))
 end
 "The type or the module that `x` names in `s`, with its parameters, or `nothing` where that is not known here."
@@ -269,7 +269,9 @@ function converted!(b::Builder, value, type)
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
     T isa Type && is_a_copy(b, value, T) && return copied!(b, value)
-    write_asked!(b, convert, type, value)
+    # To an abstract type, as `AbstractMatrix{Float32}`, Julia converts the entries, and a `Symmetric` stays one.
+    before = length(b.steps)
+    note_julias_type!(b, convert, Any[type, value], false, write_asked!(b, convert, type, value), before)
 end
 
 # --- calls -------------------------------------------------------------------------

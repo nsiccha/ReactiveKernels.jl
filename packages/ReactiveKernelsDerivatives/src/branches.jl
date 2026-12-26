@@ -17,8 +17,7 @@ checked!(b::Builder, p::Parts, check) = never(b, check) ? check : like(p, Any[ch
 function checked!(b::Builder, value, check)
     check === nothing || never(b, value) ? value : never(b, check) || value === nothing ? check : begin
         name = write!(b, after, value, check; base = value isa Symbol ? value : :v)
-        value isa Symbol && is_array(b.types[value]) && shaped_like!(b, name, value)
-        name
+        handed_on!(b, name, value)
     end
 end
 

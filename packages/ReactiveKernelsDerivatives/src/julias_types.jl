@@ -55,10 +55,12 @@ function known_from_julias_types(b::Builder, f, args, dotted::Bool)
     any(a -> has_another_type(b, a), args) || return nothing
     here, types = Any[atom_type(b, a) for a in args], Any[julias_type(b, a) for a in args]
     if dotted
-        made = Bool[is_made_by_dots(b, a) for a in args]
+        # `2.0 * S` is made by dots here, and in Julia it is a matrix of its own.
+        made = Bool[is_made_by_dots(b, a) && !has_another_type(b, a) for a in args]
         for each in Iterators.product(map(Base.uniontypes, types)...)
             why = why_its_dots_write(f, collect(Any, each), made, code_around(b))
             why === nothing || refuse("`", nameof_called(Any[Core.Typeof(f)]), ".` of a ", join(each, ", a "), why)
+            refuse_an_own_way(b, broadcast, Core.Typeof(f), with_what_they_hold(collect(Any, each)))
         end
         return nothing
     end
@@ -68,8 +70,8 @@ function known_from_julias_types(b::Builder, f, args, dotted::Bool)
         return reference!(b, types[1])
     elseif f === isa && here[2] isa DataType && here[2] <: Type
         T = only(here[2].parameters)
-        types[1] <: T && return true
-        typeintersect(types[1], T) === Union{} && return false
+        types[1] <: T && return answered!(b, true, args[1])
+        typeintersect(types[1], T) === Union{} && return answered!(b, false, args[1])
         refuse("`isa` of a value whose type does not follow from the types of the operands")
     elseif f === eltype && length(args) == 1 && eltype(types[1]) !== eltype(here[1])
         # What `eachcol(X)` runs over.
@@ -80,8 +82,22 @@ function known_from_julias_types(b::Builder, f, args, dotted::Bool)
         refuse("a part of what is a ", types[1], " in Julia, which the gradient keeps as a ", here[1])
     end
     refuse_another_method(b, f, here, types)
-    f isa Function && refuse_an_own_way(b, f, typeof(identity), types)
+    # Julia computes `x' * X` as `(X' * x)'`.
+    f isa Function && foreach(g -> refuse_an_own_way(b, g, typeof(identity), with_what_they_hold(types)), f === (*) ? (f, adjoint, transpose) : (f,))
     nothing
+end
+"`name`, the result of a step that hands `value` on as it is, with the size and the type of `value`."
+function handed_on!(b::Builder, name::Symbol, value)
+    value isa Symbol && is_array(b.types[value]) && shaped_like!(b, name, value)
+    note_julias_type!(b, name, (value,))
+    name
+end
+"The `types` that operands have in Julia, with those that Julia's code comes to in them: the matrix under a triangle or a view, and the columns of `eachcol(X)`."
+with_what_they_hold(types) = unique(Any[types; [N for T in types for N in (named_in(T)..., eltype(T)) if N isa DataType && N <: AbstractArray && any(P -> P isa Type && P <: NAMES_ITS_PARTS, named_in(N))]])
+"The answer to a question about the type of `a`, once `a` is through: Julia computes `a` first, which can throw."
+function answered!(b::Builder, answer::Bool, a)
+    steps = live(Block(b.steps, Any[whole(a)]))
+    any(step -> can_throw(b, step) && !reads_own_entry(b, step), steps) ? write!(b, after, answer, a isa Parts ? whole!(b, a) : a; base = :answer) : answer
 end
 """
 Refuse the call `f(xs...)` where the author has a method that runs with operands of one of the two lists of `types` alone, or
@@ -117,11 +133,11 @@ function ask_as_julia_runs(b::Builder, f, first, xs; keywords = ())
     here, types = whole_call(atom_type), whole_call(julias_type)
     g = isempty(keywords) ? f : Core.kwcall
     here == types || refuse_another_method(b, g, here, types)
-    # A read asks for each method on its way itself, and none runs over the array.
-    f === getindex && return
+    # A read of one entry or one column asks for each method on its way itself. One of several entries runs over them in Julia.
+    f === getindex && all(T -> T <: Integer, @view types[2:end]) && return
     # Such as a `mapreduce` of the author's, which Julia's `sum` runs.
     G, xs = f in ADDING_UP && !isempty(first) ? (only(first), types[end-length(xs)+1:end]) : (typeof(identity), types)
-    foreach(each -> refuse_an_own_way(b, f, G, collect(Any, each)), Iterators.product(map(Base.uniontypes, xs)...))
+    foreach(each -> refuse_an_own_way(b, f, G, with_what_they_hold(collect(Any, each))), Iterators.product(map(Base.uniontypes, xs)...))
 end
 
 # These ask an array for its size and the type of its entries alone, which the matrix that is kept has too.
