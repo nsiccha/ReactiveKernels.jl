@@ -107,6 +107,103 @@ end
     total = sum(parts)
 end
 
+# Vectors selected by masks beside each other: by the same one, by two that select
+# different numbers of entries, and one beside a whole vector. A broadcast repeats a single
+# entry and raises where other numbers differ; `map` stops at the shorter vector.
+@traceable timed_weight(r, w, t) = t * w * sum(r.t) + r.y
+@traceable row_weight(v, w, t) = t * w * sum(v)
+@traceable scaled_by(r, w, t) = (a = t * w * r.a, c = r.b)
+@kernel beside_masked(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    total = sum(weighted.(rows[[x * i > 1.0 for i in 1:length(rows)]], w, x))
+end
+@kernel both_masked(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    keep = [x * i > 1.0 for i in 1:length(rows)]
+    total = sum(weighted.(rows[keep], w[keep], x))
+end
+@kernel two_masks(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    keep = [x * i > 1.0 for i in 1:length(rows)]
+    other = [v < 1.2 for v in w]
+    total = sum(weighted.(rows[keep], w[other], x))
+end
+@kernel mapped_masks(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    keep = [x * i > 1.0 for i in 1:length(rows)]
+    other = [v < 1.2 for v in w]
+    total = sum(map((r, v) -> weighted(r, v, x), rows[keep], w[other]))
+end
+@kernel mapped_mask(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    keep = [x * i > 1.0 for i in 1:length(rows)]
+    total = sum(map((r, v) -> weighted(r, v, x), rows[keep], w[keep]))
+end
+@kernel mapped_numbers(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    total = sum(map((a, b) -> x * a * b, v[[x * a > 1.0 for a in v]], w[[b < 1.2 for b in w]]))
+end
+@kernel holding_masked(x::Float64, rows::Vector{Timed}, w::Vector{Float64}) = begin
+    keep = [x * i > 1.0 for i in 1:length(rows)]
+    total = sum(timed_weight.(rows[keep], w[keep], x))
+end
+@kernel vectors_masked(x::Float64, v::Vector{Vector{Float64}}, w::Vector{Float64}) = begin
+    ids = collect(1:length(v))
+    total = sum(map((a, b) -> row_weight(a, b, x), v[ids[[x * i > 1.0 for i in ids]]], w[ids[[x * i > 1.0 for i in ids]]]))
+end
+@kernel vectors_beside_masked(x::Float64, v::Vector{Vector{Float64}}, w::Vector{Float64}) = begin
+    total = sum(map((a, b) -> row_weight(a, b, x), v, w[[x * i > 1.0 for i in 1:length(w)]]))
+end
+@kernel masked_records(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    keep = [x * i > 1.0 for i in 1:length(rows)]
+    made = scaled_by.(rows[keep], w[keep], x)
+    total = sum(r.a * r.c for r in made; init = 0.0) + length(made)
+end
+@kernel masked_in_plate(x::Vector{Float64}, rows::Vector{Flat}, w::Vector{Float64}) = begin
+    parts = plate(x, Ref(rows), Ref(w)) do t, rs, ws
+        keep = [t * i > 1.0 for i in 1:length(rs)]
+        sum(weighted.(rs[keep], ws[keep], t))
+    end
+    total = sum(parts)
+end
+
+# What Julia does not reach is not evaluated: an entry past the end of the shorter vector, and
+# any entry where masks select none. The function has no value or no derivative there.
+@kernel unreached_log(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    total = sum(map((a, b) -> x * b * log(a), v[[x * i > 0.0 for i in 1:length(v)]], w[[x * b > 0.0 for b in w]]))
+end
+@kernel unreached_root(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    total = sum(map((a, b) -> b * sqrt(x * a), v[[x * i > 0.0 for i in 1:length(v)]], w[[x * b > 0.0 for b in w]]))
+end
+@kernel unreached_whole(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    total = sum(map((a, b) -> b * sqrt(x * a), v, w[[x * b > 0.0 for b in w]]))
+end
+@kernel none_selected(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    total = x + sum(map((a, b) -> x * b * log(a), v[[x * i > 9.0 for i in 1:length(v)]], w[[x * i > 8.0 for i in 1:length(w)]]))
+end
+@kernel none_root(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    total = x + sum(map((a, b) -> b * sqrt(x * a), v[[x * i > 9.0 for i in 1:length(v)]], w[[x * i > 8.0 for i in 1:length(w)]]))
+end
+@kernel none_in_plate(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    parts = plate(w, Ref(v), Ref(w)) do t, a, b
+        sum(map((p, q) -> q * sqrt(x * p), a[[t * i > 1.0 for i in 1:length(a)]], b[[t * i > 0.9 for i in 1:length(b)]]))
+    end
+    total = sum(parts)
+end
+# Whole integers and a range beside selected rows, and whole rows that hold vectors.
+@kernel beside_integers(x::Float64, rows::Vector{Flat}, k::Vector{Int}) = begin
+    total = sum(weighted.(rows[[x * i > 0.0 for i in 1:length(rows)]], k, x))
+end
+@kernel beside_range(x::Float64, rows::Vector{Flat}) = begin
+    total = sum(weighted.(rows[[x * i > 0.0 for i in 1:length(rows)]], 1:length(rows), x))
+end
+@kernel holding_whole(x::Float64, rows::Vector{Timed}, w::Vector{Float64}) = begin
+    total = sum(map((r, v) -> x * v * sum(r.t) + r.y, rows, w[[x * i > 0.0 for i in 1:length(w)]]))
+end
+# Ragged rows of a plate's cells, beside a shared vector and beside other rows.
+@kernel mapped_row(x::Float64, b::Vector{Vector{Float64}}, w::Vector{Float64}) = begin
+    parts = plate(b, Ref(w)) do y, c; sum(map((p, q) -> x * p * q, y, c)); end
+    total = sum(parts)
+end
+@kernel mapped_rows(x::Float64, b::Vector{Vector{Float64}}, c::Vector{Vector{Float64}}) = begin
+    parts = plate(b, c) do y, u; sum(map((p, q) -> q * log(p), y, x .* u)); end
+    total = sum(parts)
+end
+
 const CASES = Any[(name = "$kind, $n rows", kernel = getfield(@__MODULE__, Symbol(:rows_, kind)),
                    args = (; x = 0.7, rows = table(kind, n))) for kind in keys(KINDS) for n in (0, 1, 2, 5)]
 add(kernel, name, args) = push!(CASES, (; name, kernel, args))
@@ -129,6 +226,38 @@ for n in (0, 1, 4)
     add(beside_ref, "beside_ref, $n rows", (; x = [0.7, 0.2], rows))
     add(in_plate, "in_plate, $n rows", (; x = [0.7, 0.2], rows))
 end
+
+for n in (0, 1, 2, 5)
+    w, rows = [0.5k for k in 1:n], table(:flat, n)
+    for kernel in (:both_masked, :beside_masked, :two_masks, :mapped_masks, :mapped_mask, :masked_records)
+        add(getfield(@__MODULE__, kernel), "$kernel, $n rows", (; x = 0.7, rows, w))
+    end
+    add(mapped_numbers, "mapped_numbers, $n entries", (; x = 0.7, v = [1.0k for k in 1:n], w))
+    add(holding_masked, "holding_masked, $n rows", (; x = 0.7, rows = table(:timed, n), w))
+    add(vectors_masked, "vectors_masked, $n rows", (; x = 0.7, v = [collect(1.0:k) for k in 1:n], w))
+    add(vectors_beside_masked, "vectors_beside_masked, $n rows", (; x = 0.7, v = [collect(1.0:k) for k in 1:n], w))
+    add(masked_in_plate, "masked_in_plate, $n rows", (; x = [0.7, 0.3], rows, w))
+end
+# One row selected beside two and more entries, two beside one, and unequal numbers.
+for (x, w) in ((0.26, [0.5, 1.0, 1.5, 2.0, 2.5]), (0.7, [0.5, 1.5, 2.0, 2.5, 3.0]), (0.4, [0.5, 1.0]), (0.4, [0.5, 1.0, 1.1, 1.5]),
+               (0.1, [0.5, 1.0]), (0.1, [0.5, 1.5]), (0.26, Float64[]))
+    rows = table(:flat, 5)
+    for kernel in (:two_masks, :mapped_masks, :beside_masked)
+        add(getfield(@__MODULE__, kernel), "$kernel, x = $x beside $(length(w)) numbers", (; x, rows, w))
+    end
+end
+
+for (name, v, w) in ((:unreached_log, [2.0, -1.0], [3.0, -1.0]), (:unreached_root, [2.0, 0.0], [3.0, -1.0]),
+                       (:unreached_whole, [2.0, 0.0], [3.0, -1.0]), (:none_selected, [-2.0, 1.0], [1.0, 1.0]),
+                       (:none_root, [0.0, 1.0], [1.0, 1.0]), (:none_in_plate, [0.0, 1.0], [0.1, 0.6]))
+    add(getfield(@__MODULE__, name), "$name", (; x = 0.7, v, w))
+end
+add(beside_integers, "beside_integers", (; x = 0.7, rows = table(:flat, 3), k = [2, 3, 4]))
+add(beside_range, "beside_range", (; x = 0.7, rows = table(:flat, 3)))
+add(holding_whole, "holding_whole", (; x = 0.7, rows = table(:timed, 3), w = [0.5, 1.0, 1.5]))
+add(mapped_row, "mapped_row", (; x = 0.7, b = [[1.0, 2.0, 3.0], [4.0]], w = [1.0, 2.0, 3.0]))
+add(mapped_rows, "mapped_rows, two lengths", (; x = 0.7, b = [[1.0, 2.0], [3.0, -1.0]], c = [[2.0, 5.0, 1.0], [5.0]]))
+add(mapped_rows, "mapped_rows, an empty row", (; x = 0.7, b = [[1.0, 2.0], Float64[]], c = [[2.0], [5.0, 6.0]]))
 
 emitted(kernel, args, plate_layout) = jax_source(kernel; have = keys(args), want = :total,
     data = Tuple(k for k in keys(args) if k !== :x), plate_layout)
@@ -173,13 +302,6 @@ end
 @kernel beside_tuple(x::Float64, rows::Vector{Flat}) = begin
     total = sum(weighted.(rows, (1.0, x), x))
 end
-@kernel beside_masked(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
-    total = sum(weighted.(rows[[x * i > 1.0 for i in 1:length(rows)]], w, x))
-end
-@kernel both_masked(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
-    keep = [x * i > 1.0 for i in 1:length(rows)]
-    total = sum(weighted.(rows[keep], w[keep], x))
-end
 @traceable first_of(r, t) = t * r.a
 @kernel listed(x::Float64, rows::Vector{Deep}) = begin
     total = sum(first_of.(rows, x))
@@ -190,8 +312,6 @@ end
         refused(message, kernel, names...) = @test_throws message emitted(kernel, NamedTuple{(:x, names...)}(ntuple(_ -> nothing, length(names) + 1)), layout)
         refused("only numbers, `Ref`s and vectors", beside_matrix, :rows, :w)
         refused("only numbers, `Ref`s and vectors", beside_tuple, :rows)
-        refused("vectors padded to different lengths", beside_masked, :rows, :w)
-        refused("vectors padded to different lengths", both_masked, :rows, :w)
         refused("are not stored by columns", listed, :rows)
     end
 end

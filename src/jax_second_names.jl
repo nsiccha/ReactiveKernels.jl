@@ -4759,6 +4759,17 @@ function _jax_names_links(w, name::Symbol, ex)
         key = ex.args[2].value
         return link(:field, ex.args[1], Any[key isa Symbol ? ex.args[2] : key],
                     ex.args[2].value isa Int ? Expr(:ref, ex.args[1], ex.args[2].value) : ex)
+    elseif head === :. && Meta.isexpr(ex.args[2], :tuple) && !_any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), ex.args[2].args)
+        # `f.(rows, Ref(a), 2)` is `[f(q, a, 2) for q in rows]`.
+        iterations = Any[]
+        given = map(ex.args[2].args) do a
+            a isa Union{Symbol,Expr} || return a
+            Meta.isexpr(a, :call, 2) && w.callee(a.args[1]) === Ref && return a.args[2]
+            push!(iterations, Expr(:(=), Symbol("element ", length(iterations) + 1), a))
+            last(iterations).args[1]
+        end
+        return isempty(iterations) ? _JaxLink[] : _jax_names_links(w, name,
+            Expr(:comprehension, Expr(:generator, Expr(:call, ex.args[1], given...), iterations...)))
     elseif head === Symbol("'")
         return link(:flip, ex.args[1], Any[])
     elseif head === :tuple

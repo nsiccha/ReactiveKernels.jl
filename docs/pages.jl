@@ -2,6 +2,7 @@ const SITE_PAGES = [
     "Start" => ["ReactiveKernels" => "index.md"],
     "Guides" => [
         "Graphs and queries" => "graphs.md",
+        "Inputs stay as they are" => "inputs.md",
         "Merged kernels" => "merging.md",
         "Undefined names" => "undefined-names.md",
         "Bound data" => "bound-data.md",

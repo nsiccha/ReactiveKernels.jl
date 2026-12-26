@@ -2191,6 +2191,7 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
         push!(bindings, Expr(:(=), temp, source))
     end
     statements = bindings
+    memo = _StoreMemo()
     pending_checks = copy(p.checks)
     ready(c) = _check_arguments_known(a -> haskey(expr_of, canon_id(g, a.id)), c)
     emit_checks!() = _emit_ready_checks!(pending_checks, ready) do c
@@ -2231,7 +2232,8 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
                 op = _KernelSourceOp(Val(op.token), Val(op.form), op.f,
                     op.ignored_throws, op.call_identity, op.mod, r.source)
             end
-            inlined = Expr(:call, QuoteNode(op), actual_inputs...)
+            # Over copies of what it writes into, as in the child's own plan.
+            inlined = _owned_operations(Expr(:call, QuoteNode(op), actual_inputs...), memo)
             outs = Symbol[bind_name(v) for v in r.outputs]
             for (v, temp) in zip(r.outputs, outs)
                 expr_of[canon_id(g, v.id)] = temp
@@ -3423,6 +3425,8 @@ function _kernel_mutating_callee(callee)
                callee.args[2] isa QuoteNode && callee.args[2].value isa Symbol ?
                callee.args[2].value : nothing
     name === nothing && return true
+    # An array made for one evaluation of a call that writes into it.
+    (name === :_owned_copy || name === :_owned_here) && return true
     name !== :! && endswith(String(name::Symbol), "!")
 end
 
@@ -3893,7 +3897,9 @@ function _plate_cell_plan(p::Plan)
             push!(recipes, r)
             continue
         end
-        get(graph.recipes, r.id, nothing) === r || throw(ArgumentError(
+        # The graph's recipe itself, or the one `_owned_inputs` put in its place.
+        known = get(graph.recipes, r.id, nothing)
+        known isa Recipe && known.inputs == r.inputs && known.outputs == r.outputs || throw(ArgumentError(
             "plate cell recipe $(r.id) is not its graph's recipe $(r.id)"))
         whole = value!(graph, gensym(:destructured_value), Any)
         root = Recipe(r.id, r.inputs, (whole,), r.op, r.cost, r.cse_key,
@@ -4752,9 +4758,10 @@ function _traceable_definition(def, mod::Module)
     native = Expr(def.head, def.args[1], _kernel_native_body(body, mod, names))
     ignored = _kernel_ignored_traceable_methods(callee, formals, wheres, body, mod, names)
     source = _traceable_source_method(callee, formals, wheres, sourcebody, mod)
+    form = _traceable_form_method(callee, formals, wheres, sourcebody, mod, source)
     result === nothing || any(a -> Meta.isexpr(a, :parameters), formals) ||
         append!(source, _traceable_source_method(callee, formals, wheres, result, mod; registry = :_traceable_result))
-    esc(Expr(:block, _documentable(native), ignored..., source..., callee))
+    esc(Expr(:block, _documentable(native), ignored..., source..., form..., callee))
 end
 
 # The graph calls of a `@traceable` body, lowered where they are written: a
@@ -4814,7 +4821,8 @@ macro _record_source(def)
     body = _traceable_tail_body(method.args[2], signature)
     source = _traceable_source_method(signature.args[1], signature.args[2:end], wheres, body,
                                       __module__)
-    esc(Expr(:block, _documentable(def), source..., signature.args[1]))
+    form = _traceable_form_method(signature.args[1], signature.args[2:end], wheres, body, __module__, source)
+    esc(Expr(:block, _documentable(def), source..., form..., signature.args[1]))
 end
 
 # The method definition under a leading `@inline` (`Base.@inline` included),
@@ -4847,6 +4855,20 @@ _traceable_source(@nospecialize(args...)) = nothing
 # Separate from positional source: source readers that do not bind keywords
 # continue to execute the ordinary Julia call instead of reading free locals.
 _traceable_keyword_source(@nospecialize(args...)) = nothing
+
+# `_traceable_form(::Type{typeof(f)}, ::Val{key}) -> (parameters, body, module)`:
+# a definition of `f` as written, one method for each whose signature
+# `_traceable_source` does not describe: with a default, a keyword or an argument
+# that is taken apart. No translator reads it. `_owned_inputs` does, to see which
+# arguments the definition writes into.
+function _traceable_form end
+function _traceable_form_method(callee, formals, wheres, body, mod, source)
+    isempty(source) || any(a -> Meta.isexpr(a, :parameters), formals) || return Any[]
+    signature = Expr(:call, GlobalRef(@__MODULE__, :_traceable_form),
+        Expr(:(::), Expr(:curly, :Type, Expr(:call, GlobalRef(Core, :typeof), callee))),
+        Expr(:(::), Expr(:curly, GlobalRef(Base, :Val), hash(string(mod, formals, wheres)))))
+    Any[Expr(:(=), signature, Expr(:tuple, QuoteNode(Tuple(formals)), QuoteNode(body), mod))]
+end
 
 # The declared type of a method's result, `f(x)::Float64 = …`, as a record of the same
 # kind with the type in place of the body. A method without one has no record.
@@ -5238,6 +5260,18 @@ function _kernel_operation(rhs, deps::Vector{Symbol}, known::Set{Symbol};
         split = false)
     Expr(:call, GlobalRef(@__MODULE__, :_kernel_with_ignored_throws),
          _kernel_source_functions(normal, mod), _kernel_source_functions(ignored, mod))
+end
+
+# Each default that may call something over an earlier argument, with its text:
+# `_kernel_default` gives it copies of what it writes into.
+function _kernel_owned_defaults(ex, mod)
+    ex isa Expr || return ex
+    if ex.head === :->
+        parameters, value = ex.args
+        return isempty(parameters.args) || !(value isa Expr) ? ex :
+            Expr(:call, GlobalRef(@__MODULE__, :_kernel_default), ex, QuoteNode(ex), QuoteNode(mod))
+    end
+    Expr(ex.head, Any[_kernel_owned_defaults(arg, mod) for arg in ex.args]...)
 end
 
 # Convert the leaves of compiler-owned branch/reduction metadata as well as
@@ -6720,7 +6754,11 @@ function _kernel_deferred_plates(ex, mod, locals)
     if Meta.isexpr(ex, :do, 2)
         callee = _kernel_call_binding(mod, ex.args[1], locals)
         callee === scan && return ex
-        callee === plate && (ex = Expr(:., ex.args[2], Expr(:tuple, ex.args[1].args[2:end]...)))
+        if callee === plate
+            cell = _kernel_deferred_plates(ex.args[2], mod, locals)
+            inputs = Any[_kernel_deferred_plates(a, mod, locals) for a in ex.args[1].args[2:end]]
+            return Expr(:., _owned_deferred_cell(cell, mod, locals), Expr(:tuple, inputs...))
+        end
     end
     Expr(ex.head, Any[_kernel_deferred_plates(a, mod, locals) for a in ex.args]...)
 end
@@ -7711,6 +7749,7 @@ function _kernel_stateless_definition(ex, definition, mod)
     original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
     authored_declarations = _kernel_enclosing_declarations(original_statements, inputs)
     # Default argument providers are lambdas over the earlier arguments.
+    call_signature = _kernel_owned_defaults(call_signature, mod)
     # A runtime definition represents them just like recipe sources.
     if _kernel_expansion_bindings(mod) !== nothing
         call_signature = _kernel_source_functions(call_signature, mod)

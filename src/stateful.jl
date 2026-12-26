@@ -580,7 +580,8 @@ function _prepare_reactive(graph::Graph; have = (), want = (),
 end
 
 function _prepare_reactive_program(graph::Graph, have, want, cache_apply, is_mutating)
-    selected = plan(graph; have = have, want = want)
+    # The state keeps every value, so none is an operation's own to write into.
+    selected = _owned_inputs(plan(graph; have = have, want = want); once = false)
     values = _state_values(selected)
     index = Dict(canon_id(graph, value.id) => i for (i, value) in enumerate(values))
     token = Ref{Nothing}(nothing)

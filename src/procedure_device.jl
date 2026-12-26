@@ -21,11 +21,11 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     # Whether a result can be the entries of a list (`_joined_last`).
     lends::Bool
 end
-function _DeviceKernel(k::PreparedKernel)
-    known = IdDict{Any,Any}()
+# `known` is what was found so far for the functions and children that its code calls.
+function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
-    constants = _slot_constant(k.constants)
+    constants = _slot_constant(k.constants, known)
     code, callables = _arena_code(k, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
     _DeviceKernel(code, constants, callables, lends)
 end
@@ -493,6 +493,12 @@ end
 ProceduresDevice.moved(to, k::_DeviceKernel) =
     _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(to, x), f), k.callables), k.lends)
 
+# A copy that is made for a call to write into is an array of the slot.
+@inline _owned_part(x::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList}) = ProceduresDevice.own_copy(x)
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, owned::_OwnedFunction, arguments::Vararg{Any,N}) where {N} =
+    ProceduresDevice.called(arena, owned.f, _own_arguments(owned, arguments...)...)
+ProceduresDevice._function_in(owned::_OwnedFunction) = owned.f
+
 # What stands for a callee inside a slot.
 _device_binding(f) = f
 _device_binding(f::Function) = something(_traced_function(f, IdDict{Any,Any}()), f)
@@ -500,9 +506,9 @@ function _device_binding(k::PreparedKernel)
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _in_arena_or_julia(k, () -> _DeviceKernel(k))
+    _in_arena_or_julia(k, known -> _DeviceKernel(k, known))
 end
-_device_binding(c::KernelCallee) = _in_arena_or_julia(c.prepared, () -> _DeviceKernel(_device_prepared(c)))
+_device_binding(c::KernelCallee) = _in_arena_or_julia(c.prepared, known -> _DeviceKernel(_device_prepared(c), known))
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 # A kernel whose joined lists are copied, for a step that writes to its results.
