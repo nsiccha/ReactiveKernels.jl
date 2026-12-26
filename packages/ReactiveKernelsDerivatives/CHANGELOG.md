@@ -510,6 +510,10 @@
 - A write among the operands of an expression that goes through a second name set there,
   as in `3 .* x .+ (y = x; y[1] = 2.0; 1.0)`, was not seen as one into `x`, and value and
   slope were wrong without an error. It is refused now, and so is the same in an index.
+- `2^-1` is a `Float64` in the gradient too, as Julia calls `literal_pow` for it, and a
+  method of yours for the dots of a power is asked for also where the dot is over a number,
+  as in `3.0 .^ 3`. Value and slope were wrong without an error. A whole number to a
+  negative power that has a name, `1^n`, is refused.
 
 ## 0.1.1
 

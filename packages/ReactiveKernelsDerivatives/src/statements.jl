@@ -181,9 +181,8 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
         return known
     end
     Union{} in types && refuse("an operand of ", show_call(ref, dotted), " always throws")
-    # What a method of the author's for `literal_pow` gives, which Julia calls for `x^2`, can be of another type.
-    is_own_power = is_literal(f, args) && runs_an_own_method(b, by_julia(f, args, dotted ? map(entries_under_a_dot, types) : types)...)
-    g, over = is_own_power ? by_julia(f, args, types) : (f, types)
+    # `2^-1` is a `Float64`, since Julia calls `literal_pow` for it, for which the author can have a method too.
+    g, over = by_julia(f, args, types)
     T = dotted ? Base.promote_op(with_dots, Core.Typeof(g), over...) :
         f === getproperty && hasfield(types[1], args[2].value) ? fieldtype(types[1], args[2].value) :
         Base.promote_op(g, over...)

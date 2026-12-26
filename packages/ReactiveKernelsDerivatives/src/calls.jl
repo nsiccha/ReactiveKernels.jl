@@ -169,7 +169,12 @@ is_literal_power(head, args) = length(args) == 2 && args[2] isa Int && (head isa
 # The call `f(x, p)` with a `p` that stands in the code. `name` is how the author names `f`.
 function power!(b::Builder, f, ref, name, x, p, dotted::Bool)
     # Julia writes a `literal_pow` for the gradient's own `x^2` too, so a power of data runs what the author wrote for it.
-    (f !== (^) || is_active(b, x)) && refuse_an_own_power(b, f, name, x, p, dotted)
+    if f !== (^) || is_active(b, x)
+        refuse_an_own_power(b, f, name, x, p, dotted)
+    elseif dotted && !is_array(atom_type(b, x))
+        # A dot over a number is written as a plain call, also of data.
+        refuse_the_dots_of_a_power(b, f, name, x, p)
+    end
     apply!(b, f, ref, Any[x, p], dotted; in_the_text = true)
 end
 # Whether `x .^ 2` is `abs2.(x)`: the author can have a method for one of them, for the numbers of `x`.
@@ -183,8 +188,11 @@ end
 function refuse_an_own_power(b::Builder, f, name, x, p, dotted::Bool)
     T = atom_type(b, x)
     refuse_an_own_method(b, Base.literal_pow, Any[Core.Typeof(f), dotted ? entries_under_a_dot(T) : T, Val{p}])
-    # The author can have a method for the dots of a `literal_pow` too, which is not one for those of `f`.
-    why = dotted ? why_its_dots_write(b, Base.literal_pow, Any[f, x, Val(p)]) : nothing
+    dotted && refuse_the_dots_of_a_power(b, f, name, x, p)
+end
+# The author can have a method for the dots of a `literal_pow` too, which is not one for those of `f`.
+function refuse_the_dots_of_a_power(b::Builder, f, name, x, p)
+    why = why_its_dots_write(b, Base.literal_pow, Any[f, x, Val(p)])
     why === nothing || refuse("`", name, "` under a dot, with a power that stands in the code,", why)
 end
 const WRITTEN_BY_LOWERING = Set{Any}(Any[Base.materialize, Base.broadcasted, Base.literal_pow])

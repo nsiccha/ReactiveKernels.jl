@@ -29,6 +29,15 @@ const NAMED_LINES = [["$f(q[1]) * q[2]" for f in NUMBERS]; ["sum($f.(q) .* q)" f
     (x = zeros(3); for i in 1:3; x[i] = q[i]^2; end; sum(x))
     sum(q[1:2]) * q[3]
     q[end] * q[begin]
+    3.0^2 * q[1]
+    (y = 3.0; y^2 * q[1])
+    (3.0 .^ 3) * q[1]
+    (y = 3.0; y .^ 3 * q[1])
+    (typeof(2^(-1)) === Float64 ? 7.0 : 1.0) * q[1]
+    (2^(-1) isa Int ? 7.0 : 1.0) * q[1]
+    1^(-1) * q[1]
+    (n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])
+    (n = -1; 2.0^n * q[1])
     q[1] < q[2] < q[3] ? q[1] * q[2] : q[3]
     q[1] > 0.0 && q[2] >= 0.0 ? q[1] * q[2] : q[3]
     !(q[1] > q[2]) || q[1] == 0.0 ? q[1] * q[2] : q[3]
@@ -90,7 +99,8 @@ function names_in!(found, m, x)
         f = known(dots ? Symbol(String(h)[2:end]) : h)
         args = Any[names_in!(found, m, a) for a in x.args[2:end]]
         is_of_julia(f) && push!(found, (f, dots))
-        f === (^) && length(args) == 2 && args[2] isa Int && (push!(found, (Base.literal_pow, args[2])); return Expr(:call, h, args...))
+        # Julia calls `literal_pow` for such a power, and `broadcasted(literal_pow, …)` for one with a dot.
+        f === (^) && length(args) == 2 && args[2] isa Int && (push!(found, (Base.literal_pow, (args[2], dots))); return Expr(:call, h, args...))
         return Expr(:call, f isa Function && !dots ? seen(f) : h, args...)
     elseif x.head === :. && length(x.args) == 2 && Meta.isexpr(x.args[2], :tuple)
         f = known(x.args[1])
@@ -141,8 +151,12 @@ function variants(line)
     end
     for (f, dots) in found
         if f === Base.literal_pow
-            define_power() = Core.eval(m, :(Base.literal_pow(::typeof(^), x::Float64, ::Val{$dots}) = $(Base.mul_float)(7.0, x)))
-            push!(rows, "a method for `x^$dots`" => beside_methods(() -> verdict(kernel, plain), m, Base.literal_pow, define_power))
+            p, has_dots = dots
+            define_power() = Core.eval(m, :(Base.literal_pow(::typeof(^), x::Float64, ::Val{$p}) = $(Base.mul_float)(7.0, x)))
+            push!(rows, "a method for `x^$p`" => beside_methods(() -> verdict(kernel, plain), m, Base.literal_pow, define_power))
+            define_its_dots() = Core.eval(m, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Union{Float64,Vector{Float64}}, ::Val{$p}) =
+                x isa Float64 ? $(Base.mul_float)(7.0, x) : Base.broadcasted(identity, [7.0, 7.0, 7.0])))
+            has_dots && push!(rows, "a method for the dots of `x .^ $p`" => beside_methods(() -> verdict(kernel, plain), m, Base.broadcasted, define_its_dots))
         elseif dots === true
             define_dots() = Core.eval(m, :(Base.broadcasted(::$(typeof(f)), xs::Union{Vector{Float64},Matrix{Float64},Number,Base.Broadcast.Broadcasted}...) = Base.broadcasted(identity, [7.0, 7.0, 7.0])))
             push!(rows, "a method for the dots of `$(nameof(f))`" => beside_methods(() -> verdict(kernel, plain), m, Base.broadcasted, define_dots))
@@ -152,7 +166,7 @@ function variants(line)
 end
 
 # These lines are refused as they stand.
-const NOT_TAKEN = ("sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
+const NOT_TAKEN = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
     "(x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))", "sum(reverse(q) .* q)", "q[end] * q[begin]", "sum(fill(q[1], 3) .* q)")
 @testset "each name of Julia's with another meaning: $line" for line in strip.(NAMED_LINES)
     rows = variants(line)
