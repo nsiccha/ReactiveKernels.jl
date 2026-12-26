@@ -366,6 +366,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_requested_records.jl",
     "test_jax_grouped_rowdot.jl",
     "test_jax_checks.jl",
+    "test_jax_input_checks.jl",
     "test_jax_in_band_checks.jl",
     "test_jax_checkify_checks.jl",
     "test_jax_checked_rules.jl",

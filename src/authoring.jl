@@ -155,8 +155,9 @@ end
 
 Check the HAVE input `input` at the entry of every prepared cut of `spec` that
 takes it and reads it: native, each `vectorize` lane, the primal of every
-derivative operator, non-allocating and JAX. The cut calls `f(args...)` once
-before it returns, where a `Symbol` in `args` names a value of the kernel (the
+derivative operator, non-allocating and JAX. The cut calls `f(args...)` once,
+as soon as it knows every argument, so a check of inputs alone runs before the
+input is read. A `Symbol` in `args` names a value of the kernel (the
 input itself, or a value computed from data such as a size) and anything else
 is passed as written. `f` throws when the input does not fit and returns
 `nothing`. It must read the input's shape alone, never its entries: no read

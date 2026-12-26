@@ -22,6 +22,42 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.351
+
+- **Fixed:** a `jax_source` module runs an `input_check!` check where the native
+  cut does: as soon as its arguments are known, so before the input is read. It ran
+  these checks after every other statement, and an input of a wrong length was
+  refused with `BoundsError: range exceeds array bounds` instead of the check's own
+  message.
+- **Fixed:** a `jax_source` module of several functions could skip runtime checks
+  and return a wrong value for an input that a check refuses. Regenerate such a
+  module. There were two causes:
+  - Since 0.2.299, the one report of the checks in a straight run of code could
+    stand after the `return` of every function, and never ran.
+  - A check that two functions make in statements of their own, such as the bounds
+    of `x[k]`, was made for the first of them only.
+
+## 0.2.350
+
+- **Fixed:** `jax_source` gave a wrong value without an error where a name keeps an array that
+  a store has replaced in its list: `(p, q) = b; b[1] = y; p[1]`, and `e = b[1]` before a call
+  of a helper that does `b[1] = y`. In Julia `p` and `e` keep the old array, and the module
+  read them from `b` again. Now they keep it. Where the helper may also write into the old
+  array, or a later store goes into it and the source does not show which names still have
+  it, the program is refused. `prepare_data` translates some programs of this kind that it
+  refused.
+
+## 0.2.349
+
+- **Fixed, wrong results:** in `jax_source`, a vector that is the value of an `if` has its
+  length, also where the arms assign another local,
+  `v = if c; n = 1; x[x .> 1]; else; n = 2; x; end`. The padding counted as entries, so
+  `sum(v)` and `length(v)` gave other values, without an error.
+- **Fixed, wrong results:** in `jax_source`, a vector of records that hold records keeps its
+  number of rows when an `if`, a loop or a function hands it out. Where a branch or a step
+  gives it another number of rows, the program is refused with a message. The padding
+  counted as rows, or the module raised a Python error, such as for `length(r)`.
+
 ## 0.2.348
 
 - `prepare` reports a name that a kernel's code uses and its module does not
