@@ -481,6 +481,11 @@ _type_stability_choices(::Val{:branch_arms}) = (:taken, :all)
 #   results, not errors (principle `zero-gradient-allocations`), so this is an
 #   opt-in for a consumer that asserts an allocation-free derivative.
 _type_stability_choices(::Val{:ad_allocations}) = (:ignore, :warn, :error)
+# - `unbound_names`: what preparation does with a name the kernel's own code
+#   reads and its module does not define (`_check_unbound_names`,
+#   unbound_names.jl). `:warn`, the default, logs it once per process; `:error`
+#   refuses the preparation (`UnboundNameError`).
+_type_stability_choices(::Val{:unbound_names}) = (:warn, :error)
 
 function _type_stability_choice(setting::Val{S}, value) where {S}
     choices = _type_stability_choices(setting)
@@ -495,7 +500,7 @@ end
 # are not compiled in, so a new session picks up a change without recompiling.
 # `__init__` forgets values read while an image was generated.
 const _TYPE_STABILITY_PREFERENCES =
-    ntuple(_ -> _PreferenceCache{Symbol}(nothing), 5)
+    ntuple(_ -> _PreferenceCache{Symbol}(nothing), 6)
 _type_stability_preference_cache(::Val{:type_stability}) = _TYPE_STABILITY_PREFERENCES[1]
 _type_stability_preference_cache(::Val{:type_stability_level}) =
     _TYPE_STABILITY_PREFERENCES[2]
@@ -505,6 +510,7 @@ _type_stability_preference_cache(::Val{:cell_locality}) = _TYPE_STABILITY_PREFER
 _cell_locality_preference() = _type_stability_preference(Val(:cell_locality))
 _type_stability_preference_cache(::Val{:branch_arms}) = _TYPE_STABILITY_PREFERENCES[4]
 _type_stability_preference_cache(::Val{:ad_allocations}) = _TYPE_STABILITY_PREFERENCES[5]
+_type_stability_preference_cache(::Val{:unbound_names}) = _TYPE_STABILITY_PREFERENCES[6]
 
 function _type_stability_preference(setting::Val{S}) where {S}
     _cached_preference(_type_stability_preference_cache(setting)) do
@@ -523,6 +529,7 @@ _type_stability_scope(::Val{:type_stability}) = :ReactiveKernels_type_stability
 _type_stability_scope(::Val{:type_stability_level}) = :ReactiveKernels_type_stability_level
 _type_stability_scope(::Val{:branch_arms}) = :ReactiveKernels_branch_arms
 _type_stability_scope(::Val{:ad_allocations}) = :ReactiveKernels_ad_allocations
+_type_stability_scope(::Val{:unbound_names}) = :ReactiveKernels_unbound_names
 
 # A setting of the preparation in progress: the innermost enclosing keyword,
 # else the preference.
@@ -533,10 +540,13 @@ _type_stability() = _type_stability_setting(Val(:type_stability))
 _type_stability_level() = _type_stability_setting(Val(:type_stability_level))
 _branch_arms() = _type_stability_setting(Val(:branch_arms))
 _ad_allocations() = _type_stability_setting(Val(:ad_allocations))
+_unbound_names() = _type_stability_setting(Val(:unbound_names))
 _all_branch_arms() = _branch_arms() === :all
 # `f()` with every preparation inside it given `branch_arms`; `nothing` keeps
 # the enclosing setting.
 _with_branch_arms(f, value) = _with_type_stability_setting(f, Val(:branch_arms), value)
+# `f()` with every preparation inside it given `unbound_names`, likewise.
+_with_unbound_names(f, value) = _with_type_stability_setting(f, Val(:unbound_names), value)
 
 # `f()` with every preparation inside it checked with the given settings;
 # `nothing` keeps the enclosing one. `allocations` is the `ad_allocations`

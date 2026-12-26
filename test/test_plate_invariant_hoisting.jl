@@ -1,6 +1,6 @@
 module PlateInvariantHoistingTests
 
-using ReactiveKernels, Test, Libdl, Enzyme, DifferentiationInterface, MutatingFunctions
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme, DifferentiationInterface, MutatingFunctions
 import ReactiveKernelsJS
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))

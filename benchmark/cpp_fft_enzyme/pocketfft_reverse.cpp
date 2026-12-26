@@ -1,6 +1,6 @@
 // Static Enzyme's ordinary reverse through pocketfft's real and complex
 // transforms, configured as RK's portable C++ runtime includes them
-// (src/cpp_fft.jl): one thread, no exceptions, plain malloc arrays.
+// (packages/ReactiveKernelsCpp/src/cpp_fft.jl): one thread, no exceptions, plain malloc arrays.
 // loss = w' irfft(rfft(a) .* rfft(b), n) + sum(w .* abs2.(fft(a + i b))) / n
 //        + w' (real .* imag)(ifft(fft(a + i b)))
 #define POCKETFFT_NO_MULTITHREADING

@@ -14,7 +14,7 @@ after another. It reads only what `Procedures` exports.
 module ProceduresJAX
 
 using ..Procedures
-import ..Procedures: first_blanks, waiting_phases
+import ..Procedures: first_blanks, waiting_phases, _count_site, _least_count
 import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _unique, _zip
 import ..ReactiveKernels: Emission, JAXTarget, jax_driver
 
@@ -64,6 +64,9 @@ The start of a Python module that holds functions printed by
 - `_check_passes(error)`: the error value of a map among other steps, with one
   entry for each pass, as one check of the function around the map. The host
   reads it back as `error.get_exception().kwargs["error"]`.
+- `_start(body, first, state)`: the state that a loop starts with, where a pass
+  makes an array before anything reads it: zeros of the shape a pass gives it, in
+  place of `None`.
 - `_seldom(condition, yes, no, operands...)`: the `jax.lax.cond` of a branch
   marked `:seldom`. A batch runs `yes` only where some lane takes it.
 
@@ -164,6 +167,18 @@ const PRELUDE_HELPERS = """
         if start < stop and not (0 <= start and stop <= array.shape[axis]):
             raise ValueError($(repr(SLICE_RANGE.message)))
         return (slice(None),) * axis + (slice(start, max(start, stop)),)
+
+
+    def _start(body, first, state):
+        \"\"\"The state a loop starts with: `state`, with zeros in place of `None`.
+        Such a value is made by every pass before it is read, so only its shape
+        matters. That is the shape `body` gives it, which JAX finds without a run.\"\"\"
+        def filled(given, made):
+            if given is not None:
+                return given
+            return jax.tree.map(lambda leaf: jnp.zeros(leaf.shape, leaf.dtype), made)
+        made = jax.eval_shape(body, first, state)
+        return tuple(map(filled, state, made)) if isinstance(state, tuple) else filled(state, made)
 
 
     def _slices(array, axis, start, stop):
@@ -556,13 +571,19 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Switch, live, known)
     _written!(scope, results)
 end
 
+_check_count!(w::Printer, out, indent, scope::Scope, s::Repeat) =
+    _check!(w, out, indent, scope, string(_id(w, s.count), " >= ", _least_count(s)), _count_site(s))
+
 function _print!(w::Printer, out, indent, scope::Scope, s::Repeat, live, known)
     s.until === nothing && s.next === nothing || return _print_left!(w, out, indent, scope, s, live, known)
     _is_map(s, known) && return _print_map!(w, out, indent, scope, s, live, known)
     carried, place = joined(s, live), "the loop over `$(s.count)`"
+    # What only the passes make, in a loop that runs at least once, has no value yet.
+    made = filter(n -> !(n in live.before), carried)
+    _written!(scope, made)
     _sized(w, scope, carried, place)
     count, C = _id(w, s.count), type_of(w.procedure, s.count)
-    _check!(w, out, indent, scope, count * " >= 0", REPEAT_COUNT)
+    _check_count!(w, out, indent, scope, s)
     name = _fresh!(w, "repeat_" * count)
     # The pass number is the index itself, unless the loop also carries the
     # index or the count is no `Int`: JAX numbers the passes of a loop whose
@@ -582,7 +603,9 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Repeat, live, known)
     start = s.first isa Symbol ? _id(w, s.first) : s.first
     lower = s.index !== nothing ? start : start isa Int ? start - 1 : start * " - 1"
     upper = s.index !== nothing ? count * " + 1" : count
-    call = string("jax.lax.fori_loop(", lower, ", ", upper, ", ", name, ", ", _packed(_ids(w, carried)), ")")
+    given = String[n in made ? something(_placeholder(w, type_of(w.procedure, n)), "None") : _id(w, n) for n in carried]
+    entering = "None" in given ? string("_start(", name, ", ", lower, ", ", _packed(given), ")") : _packed(given)
+    call = string("jax.lax.fori_loop(", lower, ", ", upper, ", ", name, ", ", entering, ")")
     _emit(out, indent, isempty(carried) ? call : _listed(_ids(w, carried)) * " = " * call)
     _written!(scope, carried)
 end

@@ -105,7 +105,9 @@ function _step_name(r::Recipe)
     names = String[string(v.name) for v in r.outputs if !_generated_name(v.name)]
     isempty(names) ? "a value without a name" : join(names, ", ")
 end
-_step_source(r::Recipe) = r.source isa Expr ? string(Base.remove_linenums!(copy(r.source))) : r.source isa Union{Symbol,Number} ? string(r.source) : ""
+# The statement as it was written: one written with `@.` is recorded as calls with a dot
+# and shows as the dotted operators again.
+_step_source(r::Recipe) = r.source isa Expr ? _display_text(Base.remove_linenums!(copy(r.source))) : r.source isa Union{Symbol,Number} ? string(r.source) : ""
 _step_line(ex) = nothing
 _step_line(line::LineNumberNode) = line.file === nothing || line.line == 0 ? nothing : line
 function _step_line(ex::Expr)

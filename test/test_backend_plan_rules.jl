@@ -7,7 +7,7 @@ module TestBackendPlanRules
 # stable rewrite, the form it documents), so a target (native included) that
 # drops or moves a rule fails here.
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import ReactiveKernelsJS
 import ReactiveKernels as RK
 include("jax_python.jl")

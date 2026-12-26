@@ -44,6 +44,10 @@ Statements, each appended to the block `out`:
   default `condition` itself.
 - `counted!(target, out, pass, first, last, T, body)`: `body` for `pass` from
   `first` to `last`, both of the integer type `T`.
+- `counted_once!`, with the same arguments, where `first <= last` is checked
+  before: the body runs at least once, and names that only it assigns are read
+  after the loop. By default `counted!`, which is right for a target that gives
+  every name a value where it declares it.
 - `forever!(target, out, body)` and `leave_unless!(target, body, condition)`.
 - `choose!(target, out, selector, cases, site, number)`: run the block
   `cases[selector]`, and fail with `site` for any other number.
@@ -93,6 +97,7 @@ function store! end
 function branch! end
 marked(target, condition, mark::Symbol) = condition
 function counted! end
+counted_once!(target, out, pass, first, last, @nospecialize(T), body) = counted!(target, out, pass, first, last, T, body)
 function forever! end
 function leave_unless! end
 enter_loop!(::StatementTarget, out) = nothing
@@ -257,11 +262,11 @@ function _walk!(w::Statements, out, s::ReplaceSlice)
 end
 
 # A count read once into a temporary and checked.
-function _count!(w::Statements, out, count::Symbol)
+function _count!(w::Statements, out, count::Symbol, least::Int = 0, site::ErrorSite = REPEAT_COUNT)
     t, C = w.target, type_of(w.procedure, count)
     captured = _temporary!(w, C)
     assign!(t, out, captured, _operand(w, count), C)
-    check!(t, out, at_least(t, captured, 0), REPEAT_COUNT, _number(w, 1))
+    check!(t, out, at_least(t, captured, least), site, _number(w, 1))
     captured
 end
 
@@ -285,7 +290,7 @@ _kept(w::Statements, s::Union{Repeat,While}) = [_operand(w, n) => type_of(w.proc
 
 function _walk!(w::Statements, out, s::Repeat)
     t, C = w.target, type_of(w.procedure, s.count)
-    captured = _count!(w, out, s.count)
+    captured = _count!(w, out, s.count, _least_count(s), _count_site(s))
     first = s.first isa Symbol ? _operand(w, s.first) : literal(t, convert(C, s.first))
     pass = _temporary!(w, C)
     body, facts = block(t), only(w.facts.inner)
@@ -294,7 +299,7 @@ function _walk!(w::Statements, out, s::Repeat)
         s.index === nothing || assign!(t, body, _operand(w, s.index), pass, C)
         _walk!(w, body, s.body, facts)
         end_pass!(t, body, entered, kept)
-        return counted!(t, out, pass, first, captured, C, body)
+        return (s.at_least_once ? counted_once! : counted!)(t, out, pass, first, captured, C, body)
     end
     # A loop that can be left early counts by hand.
     assign!(t, out, pass, first, C)

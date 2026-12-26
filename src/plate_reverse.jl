@@ -928,7 +928,8 @@ end
 const _PR_PROGRAM_INERT = Any[Base.typeof, Base.eltype, Base.axes, Base.size,
     Base.length, Base.eachindex, Base.isempty, Base.CartesianIndices, Base.CartesianIndex, Base.:!,
     _promote_op, _plate_result_eltype, _plate_require_axes, _plate_broadcast_shape,
-    _plate_simd_cells, _plate_spans_axis, _plate_total_seed,
+    _plate_simd_cells, _plate_linear_axes, _plate_spans_axis, _plate_rows_inside,
+    _plate_total_seed,
     Base.zero, Base.one, Base.:<, Base.:(==)]
 
 function _pr_call_function(head, mod::Module, values::Dict{Symbol,Any})
@@ -3664,17 +3665,9 @@ end
 # cell work for a generated reverse, so the backend differentiates it.
 _pr_reads_statistics(x) = x isa Expr && x.head !== :quote &&
     (_index_run_call(x, GlobalRef(@__MODULE__, :_ls_rss)) || any(_pr_reads_statistics, x.args))
-# A block the factoring pass produced, also after an embedded plan renamed its
-# locals: the count's name then carries the renaming suffix, which
-# `_spf_produced` does not accept, and the outer lowering factors the kept loop
-# again inside the renamed block's fallback arm.
-_pr_factored_block(x) = x isa Expr && x.head === :block && any(x.args) do a
-    Meta.isexpr(a, :(=), 2) && a.args[1] isa Symbol &&
-        occursin(_spf_mark() * "_count", String(a.args[1]))
-end
 function _pr_factored_source(ast)
     _index_run_replace(ast) do node
-        _pr_factored_block(node) || return node
+        _spf_produced(node) || return node
         _pr_reads_statistics(node) && _pr_fail("the plate is summed from bound statistics")
         fallback = node.args[end]
         Meta.isexpr(fallback, :if, 2) || _pr_fail("unrecognized factored plate")
@@ -4217,7 +4210,8 @@ _PRSites(marks, allowed, selected, schedules = nothing, recording = nothing) =
 
 const _PR_MARKS_SCOPE = :ReactiveKernels_plate_reverse_marks
 _pr_marks() = get(task_local_storage(), _PR_MARKS_SCOPE, nothing)::Union{Nothing,_PRSites}
-_pr_collecting_marks(f, sites::_PRSites) = task_local_storage(f, _PR_MARKS_SCOPE, sites)
+Base.@nospecializeinfer _pr_collecting_marks(@nospecialize(f), sites::_PRSites) =
+    _with_task_value(f, _PR_MARKS_SCOPE, sites)
 _pr_collecting_marks(f, marks::Vector{_PlateRuleMark}) =
     _pr_collecting_marks(f, _PRSites(marks, nothing, nothing))
 
@@ -4420,7 +4414,7 @@ end
 
 function _pr_without_rules(build, err)
     @warn "The native plate-rule check threw at the exemplar. Preparing the plates inline." exception = err
-    with_plate_reverse(build, false), nothing
+    _with_task_value(build, _PLATE_REVERSE_SCOPE, false), nothing
 end
 
 # `recorded` says that the build evaluates the program at the exemplar and
@@ -4443,7 +4437,7 @@ Base.@nospecializeinfer function _pr_prepared_call(@nospecialize(build), allowed
         recording.threw === nothing || return _pr_without_rules(build, something(recording.threw))
         if recording.complete
             schedules === nothing && isempty(sites.marks) &&
-                return with_plate_reverse(build, false), nothing
+                return _with_task_value(build, _PLATE_REVERSE_SCOPE, false), nothing
             return candidate, sites
         end
         schedules === nothing || empty!(schedules)
@@ -4463,7 +4457,7 @@ Base.@nospecializeinfer function _pr_prepared_call(@nospecialize(build), allowed
             return _pr_without_rules(build, err)
         end
         allowed = Dict{Int,Type}(i => types for (i, types) in pairs(selected) if types !== Union{})
-        schedules === nothing && isempty(allowed) && return with_plate_reverse(build, false), nothing
+        schedules === nothing && isempty(allowed) && return _with_task_value(build, _PLATE_REVERSE_SCOPE, false), nothing
     end
     sites = _PRSites(_PlateRuleMark[], allowed, nothing, schedules)
     _pr_collecting_marks(build, sites), sites
@@ -4481,11 +4475,13 @@ end
 
 # A successful trial returns the prepared operator. A refused trial returns
 # the sites to rebuild, then the new derivative is checked from the start.
-# Only a refusal reads the verifier's task-local flag.
-Base.@nospecializeinfer function _pr_checking_sites(@nospecialize(f), sites)
-    (sites === nothing || isempty(sites.marks)) && return f()
+# Only a refusal reads the verifier's task-local flag. The trial is `f(args...)`:
+# a preparation passes its kernel as an argument, because a closure over it would
+# be compiled for every kernel.
+Base.@nospecializeinfer function _pr_checking_sites(@nospecialize(f), sites, @nospecialize(args...))
+    (sites === nothing || isempty(sites.marks)) && return f(args...)
     try
-        task_local_storage(f, _PR_REFUSAL_SCOPE, true)
+        _with_task_value(f, _PR_REFUSAL_SCOPE, true, args...)
     catch err
         err isa _PRDeclined || rethrow()
         ordinal = if err.site isa _PlateRuleMark

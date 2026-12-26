@@ -5,7 +5,7 @@ place (0.2.8 and later): `v -> a * v`, a call's `do` block or
 `function (v) … end`.
 
 ```@example cpp-functions
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel apply_each(f, x) = begin
     y = plate(eachindex(x)) do i
@@ -40,6 +40,13 @@ one that a condition on runtime values selects, and one in a local that also
 holds another value. It also names a body that assigns a local of the scope
 around it, a destructured, optional, keyword or splatted parameter, and a call
 with other argument counts or types than the function declares.
+
+From 0.2.336 a local function with a name may have default arguments and keywords, as in
+`g(a, p = 2a; q = 1.0) = a * p + q`. In a kernel, define it within the value that calls it,
+`y = let … end`: written directly in the kernel's body, it is a method of the kernel. A
+default is computed at the call, from the arguments before it. The name needs one
+definition, and every use of it must be a call after that: for `map(g, x)`, write
+`map(a -> g(a), x)`.
 
 ## Dispatch tags and plain helpers
 

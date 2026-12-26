@@ -128,6 +128,10 @@ cell(spec) = only(r.op.kernel.plan for r in plan(spec).recipes if r.op isa RK._A
 nodes(ex::Expr) = 1 + sum(nodes, ex.args; init = 0)
 nodes(ex) = 1
 native_total(xs) = sum(abs2, xs)
+# The computed arguments of a cell's call run ahead of its body by their place
+# in the plan, where the dependencies alone would not order them.
+ordered_by_place(inner) = !RK._plate_guards_ordered(inner; by_place = false) &&
+    RK._plate_guards_ordered(inner)
 error_text(f) = try f(); "no error" catch err; sprint(showerror, err) end
 struct CustomProofVector <: AbstractVector{Float64} end
 struct CustomProofIndices <: AbstractVector{Int} end
@@ -259,12 +263,12 @@ end
     for xs in (Int[], [1, 2], [typemax(Int)])
         @test converted(xs) == [let y::Float64 = x; (y + 0.25)^2 end for x in xs]
     end
-    @test !RK._plate_guards_proven(cell(ordered_rows), [Float64])
+    @test ordered_by_place(cell(ordered_rows))
     ordered = prepare(ordered_rows)
     @test occursin("argument first", error_text(() -> ordered([-1.0])))
     @test_throws DomainError ordered([1.0])
     @test isempty(ordered(Float64[]))
-    @test !RK._plate_guards_ordered(cell(ordered_arguments))
+    @test ordered_by_place(cell(ordered_arguments))
     arguments = prepare(ordered_arguments)
     @test occursin("argument first", error_text(() -> arguments([-1.0], -1.0)))
     @test occursin("shared second", error_text(() -> arguments([1.0], -1.0)))
@@ -317,7 +321,7 @@ end
     # Two independent arguments that can throw, and a statement of the body
     # that reads one of them alone: the call keeps its checked order, with or
     # without a formal the kernel computes.
-    @test !RK._plate_guards_ordered(cell(twin_root_rows))
+    @test ordered_by_place(cell(twin_root_rows))
     root = prepare(twin_root_rows)
     @test occursin("argument first", error_text(() -> root([-1.0], -1.0)))
     @test occursin("shared second", error_text(() -> root([1.0], -1.0)))
@@ -585,7 +589,7 @@ end
     @test error_text(() -> k(b, [0.1], [0.2], [0.3], [1], -1.0)) == "scale second"
 
     # An operand that can throw keeps the authored order: the argument first.
-    @test !RK._plate_guards_ordered(cell(wide_throwing_rows))
+    @test ordered_by_place(cell(wide_throwing_rows))
     throwing = prepare(wide_throwing_rows)
     rows(x2, scale) = throwing([0.1, 0.2, 0.3], [0.5], [1.0], [x2], scale)
     @test rows(2.0, 1.0) ≈ -0.5 * (0.5 - 0.9)^2
@@ -676,13 +680,13 @@ end
 
     # A multi-step argument chain that can throw or perform a throwing `:local`
     # conversion stays non-movable, preserving the authored exception order.
-    @test !RK._plate_guards_ordered(cell(_composed_throwing_arg))
+    @test ordered_by_place(cell(_composed_throwing_arg))
     k_throw = prepare(_composed_throwing_arg)
     @test occursin("argument first", error_text(() -> k_throw([-1.0], -1.0)))
     @test_throws DomainError k_throw([1.0], -1.0)
     @test isempty(k_throw(Float64[], -1.0))
 
-    @test !RK._plate_guards_ordered(cell(_composed_unsafe_local))
+    @test ordered_by_place(cell(_composed_unsafe_local))
     k_unsafe = prepare(_composed_unsafe_local)
     @test_throws InexactError k_unsafe([0.5], -1.0)
     @test_throws DomainError k_unsafe([2.0], -1.0)

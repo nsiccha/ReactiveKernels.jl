@@ -75,6 +75,22 @@ interpret(descent, [1.0, -2.0], 0.5, 3; externals = (; slope = downhill))
 
 A value that only open calls read may have another type on another target. State the type it has in native Julia, such as `UInt64` for the key of a random number generator. A printed JAX function hands on what it is given, so its caller passes a JAX key.
 
+## A loop that makes its result
+
+What only the passes of a loop assign cannot be read after it, as the count may be zero. `peeled_repeat` has steps for that case:
+
+```@example methods
+rounds = Procedure(:rounds; inputs = [:x => V, :g => V, :rate => Float64, :steps => Int], outputs = (:x, :value),
+    body = peeled_repeat(:steps; captured = :count, positive = :any,
+        body = [                               # every pass
+            Call(:x, move, (:x, :g, :rate)),
+            Call((:value, :g), slope, :x)],
+        empty = [Literal(:value, NaN)]))       # a count of zero
+interpret(rounds, [1.0, -2.0], [-1.0, 2.0], 0.5, 3; externals = (; slope = downhill))
+```
+
+Its `finish` holds steps for after the last pass. `Repeat(…; at_least_once = true)` is the loop alone and fails for a count of zero.
+
 ## Loops that can run together
 
 A loop runs in order. `independent = true` states that no pass reads or replaces a slice that another pass replaces, so a target may run all passes at once. Here each slot of a batch moves the column that `which` names, and a slot that is not `active` is padding.
@@ -146,7 +162,7 @@ result = run_cut(enter, cut, supplied, [1.0, -2.0], 0.5, 3)
 Three printers read a form without going through a kernel. The callees are parameters of what they print.
 
 - `julia_function(procedure)` is an ordinary Julia function.
-- `ReactiveKernels.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
+- `ReactiveKernelsCpp.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
 - `ReactiveKernels.ProceduresJAX.jax_function(procedure)` is a Python function for `jax.jit` and `jax.vmap`.
 
 ```@example methods

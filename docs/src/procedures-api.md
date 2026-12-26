@@ -14,7 +14,7 @@ Private = false
 ## C++ printer
 
 ```@autodocs
-Modules = [ReactiveKernels.ProceduresCpp]
+Modules = [ReactiveKernelsCpp.ProceduresCpp]
 Order = [:module, :type, :function]
 Public = true
 Private = false

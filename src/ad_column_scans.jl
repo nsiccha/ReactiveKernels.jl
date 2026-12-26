@@ -165,7 +165,7 @@ Base.@nospecializeinfer function _ad_ordered_columns!(
         cat, gather, reduce = a.args[2], b.args[2], c.args[2]
         j, l, r = map(x -> _nonalloc_step_index(x, nops), (cat, gather, reduce))
         any(isnothing, (j,l,r)) && continue
-        ops[r] isa _RowReduceStep && ops[r].f === sum && ops[r].dims === 2 &&
+        ops[r] === _RowReduceStep(sum, 2) &&
             ops[l] isa _GatherStep && ops[j] isa _ConcatenateStep &&
             (ops[j].f === vcat || ops[j].f === _native_vcat) || continue
         length(cat.args) == length(gather.args) == 5 && length(reduce.args) == 4 &&

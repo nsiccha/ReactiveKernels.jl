@@ -22,6 +22,15 @@ function add_at!(out::AbstractVector, values::AbstractVector, index::AbstractVec
     end
     out
 end
+# A range names each entry once and in a row: its two ends are checked, once.
+function add_at!(out::AbstractVector, values::AbstractVector, index::AbstractUnitRange{<:Integer})
+    n, before = length(index), first(index) - 1
+    n == 0 || (out[before+1]; out[before+n]; values[1]; values[n])
+    @inbounds for k in 1:n
+        out[before+k] += values[k]
+    end
+    out
+end
 function add_at!(out::AbstractVector, value::Number, index::AbstractVector{<:Integer})
     for k in 1:length(index)
         out[index[k]] += value
@@ -43,8 +52,9 @@ end
 sizes_differ(x, y) = throw(DimensionMismatch(
     "the gradient of an elementwise expression needs arrays of one size"))
 
-# The cotangent of `x` in `A * x`, given that of the product.
-@inline transposed_times(A, c) = transpose(A) * c
+# The cotangent of `x` in `A * x`, given that of the product. Traceable, so that
+# a non-allocating kernel gives the product a buffer.
+ReactiveKernels.@traceable transposed_times(A, c) = transpose(A) * c
 
 # The derivative of `power = x^y` in `y`. A positive power of 0 stays 0. A power of
 # a negative number exists only for whole `y`, so that it has no derivative.

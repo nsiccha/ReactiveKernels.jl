@@ -507,8 +507,7 @@ function _batch_call(c::_BatchContext, callee, f, args)
                 return (:scalar, Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_dot_inv), b[2], a[2]), E)
         end
     end
-    f === Base.:* && return foldl((a, b) -> a === nothing ? nothing : _batch_times(c, a, b),
-                                  parts[2:end]; init = parts[1])
+    f === Base.:* && return _batch_product(c, parts)
     if f === Base.:+ || f === Base.:-
         op = f === Base.:+ ? Symbol(".+") : Symbol(".-")
         length(parts) == 1 && return _batch_negate(only(parts), f)
@@ -531,6 +530,20 @@ _batch_number(kind) = kind === :number || kind === :scalar
 
 # The element type `f` gives over two batched operands' elements, or `nothing`.
 _batch_promote(f, a, b) = _batch_result(f, Any[_batch_eltype(a[1], a[3]), _batch_eltype(b[1], b[3])])
+
+# A product of several factors. Shared matrices in front of the cell's vector
+# apply to it from the right, as Julia computes `U * V' * x`: from the left the
+# product of the matrices would be built whole.
+function _batch_product(c::_BatchContext, parts)
+    parts = copy(parts)
+    while length(parts) > 2 && first(parts[end]) === :vector && first(parts[end - 1]) === :invmat
+        x = pop!(parts)
+        product = _batch_times(c, pop!(parts), x)
+        product === nothing && return nothing
+        push!(parts, product)
+    end
+    foldl((a, b) -> a === nothing ? nothing : _batch_times(c, a, b), parts[2:end]; init = parts[1])
+end
 
 function _batch_times(c::_BatchContext, a, b)
     ka, kb = first(a), first(b)
@@ -600,6 +613,22 @@ function _batch_divide(a, b)
     nothing
 end
 
+# The row sums of `f.(A)`. Base starts `sum(f, A; dims = 2)` from
+# `f(zero(eltype(A)))`, a call that no cell's own `sum(f, v)` makes and that
+# may throw. A plate without cells calls `f` not at all.
+function _plate_batch_row_sums(f::F, A::AbstractMatrix) where {F}
+    columns = axes(A, 2)
+    isempty(columns) && return isempty(axes(A, 1)) ?
+        similar(A, Base.promote_op(f, eltype(A)), 0) : vec(sum(f, A; dims = 2))
+    out = map(x -> Base.reduce_first(Base.add_sum, f(x)), view(A, :, first(columns)))
+    for j in Iterators.drop(columns, 1)
+        @inbounds @simd for i in eachindex(out)
+            out[i] = Base.add_sum(out[i], f(A[i, j]))
+        end
+    end
+    out
+end
+
 # `sum(v)` and `sum(f, v)` of a cell's vector: the tile's row sums.
 function _batch_sum(c::_BatchContext, args)
     rows(arguments...) = Expr(:call, GlobalRef(Base, :vec), Expr(:call, GlobalRef(Base, :sum),
@@ -611,7 +640,8 @@ function _batch_sum(c::_BatchContext, args)
     length(args) == 1 && return (:scalar, rows(v[2]), E)
     g = _batch_callee(c, first(args))
     g === nothing && return nothing
-    (:scalar, rows(first(args), v[2]), _batch_result(g, Any[E]))
+    (:scalar, Expr(:call, GlobalRef(@__MODULE__, :_plate_batch_row_sums), first(args), v[2]),
+     _batch_result(g, Any[E]))
 end
 
 # A read of a shared array at the cell's integer, or of a cell's vector at a

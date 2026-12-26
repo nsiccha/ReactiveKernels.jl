@@ -4,19 +4,26 @@ code_expr(spec::KernelSpec; kwargs...) = code_expr(plan(spec; kwargs...))
 code_expr(g::Graph; kwargs...) = code_expr(plan(g; kwargs...))
 
 _display_expr(x) = x
-function _display_expr(ex::Expr)
-    applied = _display_applied_source(ex)
+_display_expr(ex::Expr) = _display_expr(ex, true)
+# `dots` says whether a dotted operator may be shown the way it is written by
+# hand. It may not below another macro's call or in quoted code, where the two
+# spellings can mean different things: `@fastmath (+).(a, b)` runs
+# `add_fast.(a, b)` and `@fastmath a .+ b` runs the plain sum.
+_display_expr(x, dots::Bool) = _display_expr(x)
+function _display_expr(ex::Expr, dots::Bool)
+    applied = _display_applied_source(ex, dots)
     applied === nothing || return applied
     args = Any[]
     if ex.head === :macrocall
         for (i, arg) in enumerate(ex.args)
-            push!(args, i == 2 && arg isa LineNumberNode ? nothing : _display_expr(arg))
+            push!(args, i == 2 && arg isa LineNumberNode ? nothing : _display_expr(arg, false))
         end
     else
         drop = ex.head === :block || ex.head === :quote
+        below = dots && ex.head !== :quote
         for arg in ex.args
             drop && arg isa LineNumberNode && continue
-            push!(args, _display_expr(arg))
+            push!(args, _display_expr(arg, below))
         end
     end
     # Base prints a short definition `f(x) = y` inline only while its body
@@ -25,7 +32,39 @@ function _display_expr(ex::Expr)
             args[2].head === :block && length(args[2].args) == 1
         args[2] = only(args[2].args)
     end
+    if dots && ex.head === :. && length(args) == 2 && args[2] isa Expr &&
+            args[2].head === :tuple
+        written = _display_dotted_operator(args[1], args[2].args)
+        written === nothing || return written
+    end
     Expr(ex.head, args...)
+end
+
+# A statement written with `@.` is recorded with its dots written out, and
+# `@.` writes `a + b` as `(+).(a, b)`. Show an operator between two operands
+# the way it is written by hand, `a .+ b`. A sum or product of more operands
+# is nested from the left, as Julia reads `a .+ b .+ c`. One operand, a
+# splatted operand, a keyword, and an operator that has no dotted spelling
+# keep the call form. So does `..`: a dot in front of it spells `...`.
+function _display_dotted_operator(op, operands)
+    dotted = _dotted_operator(op, operands)
+    dotted === nothing && return nothing
+    length(operands) == 2 || op === :+ || op === :* || return nothing
+    foldl((left, right) -> Expr(:call, dotted, left, right), operands)
+end
+
+# The dotted operator that a dotted call of an operator can be written with:
+# `.+` for `(+).(a, b)`. `nothing` where the call has no such spelling.
+function _dotted_operator(op, operands)
+    op isa Symbol && Base.isbinaryoperator(op) && length(operands) >= 2 || return nothing
+    # `..` with a dot is `...`. `a .= b`, `a .+= b`, `a .&& b` and `a .|| b` are syntax of
+    # their own and no calls, so they are no second spelling of a dotted call.
+    op in (:.., :., :&&, :||) && return nothing
+    Base.operator_precedence(op) == Base.operator_precedence(:(=)) && op !== :~ && return nothing
+    dotted = Symbol(:., op)
+    Base.isoperator(dotted) || return nothing
+    _any_of(a -> a isa Expr && a.head in (:parameters, :kw, :...), operands) && return nothing
+    dotted
 end
 
 # Operations spliced into a source as objects (`$(QuoteNode(op))`, as composed
@@ -114,7 +153,7 @@ end
 # `((x, location, scale) -> (x - location) / scale)(x, 0.0, s)`. An argument
 # that is not a name or literal and is read more than once, or one a
 # substitution could capture, stays a `let` binding (`_readable_inline_values`).
-function _display_applied_source(ex::Expr)
+function _display_applied_source(ex::Expr, dots::Bool)
     ex.head === :call && !isempty(ex.args) && ex.args[1] isa QuoteNode ||
         return nothing
     lambda = _display_expr(ex.args[1])
@@ -126,7 +165,7 @@ function _display_applied_source(ex::Expr)
     body = lambda.args[2]
     body isa Expr && body.head === :block && length(body.args) == 1 &&
         (body = only(body.args))
-    pairs = Pair{Symbol,Any}[param => _display_expr(arg)
+    pairs = Pair{Symbol,Any}[param => _display_expr(arg, dots)
                              for (param, arg) in zip(params, ex.args[2:end])
                              if param !== arg]
     rhs, kept = _readable_inline_values(body, pairs)

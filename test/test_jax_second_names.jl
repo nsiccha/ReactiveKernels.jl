@@ -1917,6 +1917,25 @@ end
           (16.0, 24.0, 35.0, 27.0, 10.0, 25.0)
 end
 
+# The body of a helper that calls a function of a record has a string.
+@traceable second_checked_field(o, u) = begin
+    length(u) > 0 || error("empty input")
+    o.f(u)
+end
+@traceable second_checked_field_then(o, u) = begin
+    length(u) > 0 || error("empty input")
+    o.f(u)
+    sum(u)
+end
+@kernel jax_second_checked(x::Vector{Float64}) = begin
+    y = let a = copy(x), o = (; f = w -> 2 * sum(w), n = 1)
+        second_checked_field(o, a) + sum(a)
+    end
+end
+@testset "jax_source: a string in a helper that calls a function of a record" begin
+    @test second_compared(jax_second_checked, [1.0, 3.0, 4.0]).y == 24.0
+end
+
 @traceable second_calls_default(f, a, b = a) = f(b)
 @traceable second_twins(u) = [u, u]
 @traceable second_twins_named(u) = begin w = u; [u, identity(w)] end
@@ -2113,6 +2132,9 @@ end
     for read in (:(sum(a[:, 1])), :(sum(a)), :(a[2, 1]), :(sum(view(a, :, 1))), :(sum(a[1, :])))
         refused(:(let a = copy(m), f = $add, s = f(view(a, :, 1)); s + $read end), "writes into an array that `a` shares")
     end
+    # The helper that calls the function has a string in its body.
+    refused(:(let a = copy(x), o = (; f = w -> begin w .*= 2.0; nothing end, n = 1); second_checked_field_then(o, a) end),
+            "passes `u` to a local function that writes into it")
     # The list has a second name, or takes its own entry.
     for body in (:(for (i, q) in pairs(r); q .+= i; end), :(r[1] .+= 1))
         refused(:(let a = copy(x), v = [a, a], r = v; a = 2 .* x; $body; sum(r[2]) end), "writes into an array that `r` shares")
@@ -2238,6 +2260,7 @@ end
 @traceable second_two_fields(u) = (; p = u, q = u)
 @traceable second_two_arrays(u) = (; p = u, q = 2 .* u)
 @traceable second_field_and_other!(s) = begin w = s.p; w .+= 1; sum(s.q) end
+@traceable second_entry_and_other!(t) = begin u = t[1]; u .+= 1; sum(t[2]) end
 @kernel jax_second_through_calls(x::Vector{Float64}) = begin
     back = let a = copy(x), b = second_handed_back(a); b .+= 1; sum(a) end
     from_list = let a = copy(x), b = get([a], 1, x); b .+= 1; sum(a) end
@@ -2303,6 +2326,14 @@ end
         refused(:(let a = copy(x), r = $helper(a); r[1] .+= 1; sum(r[2]) end), "translated")
     end
     refused(:(let a = copy(x), s = second_two_fields(a); second_field_and_other!(s) end), "gives the function as `s` too")
+    # A record that holds such a list, alone or beside the function that writes, and a tuple
+    # of two views that share an entry.
+    refused(:(let a = copy(x), o = (; r = second_twins(a)); o.r[1] .+= 1; sum(o.r[2]) end),
+            "the assignment target `o.r[1]` has no JAX translation")
+    refused(:(let a = copy(x), o = (; f = w -> (w .+= 1; nothing), r = [a, a]); o.f(o.r[1]); sum(o.r[2]) end),
+            "gives a local function one array under two names")
+    refused(:(let a = copy(x); second_entry_and_other!((view(a, 1:2), view(a, 2:3))) end), "gives the function as `t` too")
+    refused(:(let a = x .* x'; second_entry_and_other!((view(a, :, 1), view(a, :, 1))) end), "gives the function as `t` too")
     # A loop puts one array at each place, or the array of the place before.
     filled(value, store) = :(let a = copy(x), o = (; q = a), r = [copy(x), 2 .* x], f = w -> (w .+= 1; nothing)
         for k in 1:2; r[k] = $value; end
@@ -2440,4 +2471,189 @@ end
     refused(:(second_filled_store(copy(x), 3)), shared(:r))
     refused(:(let a = copy(x); sum(fill(a, 2, 3)[2, 3]) end), "`fill` of this array has no JAX translation")
     refused(:(second_calls_itself(x, 2)), "the function `second_calls_itself` calls itself")
+end
+
+# `b[1] = y` puts another array at the place, and a name that was read there keeps the
+# old one, however it was read; `b[1] .= y` writes into the array that the name has.
+@traceable second_replace_first!(b, y) = begin
+    b[1] = y
+    nothing
+end
+@traceable second_replace_inner!(b, y) = begin
+    second_replace_first!(b, y)
+    nothing
+end
+@traceable second_replace_each!(b, y) = begin
+    for k in eachindex(b)
+        b[k] = k * y
+    end
+    nothing
+end
+@traceable second_raise_first!(b) = begin
+    b[1] .+= 1
+    nothing
+end
+@traceable second_replace_and_raise!(b, y) = begin
+    b[1] = 1.0 * y
+    b[1] .+= 1
+    nothing
+end
+# Whether the caller's list has the store depends on `y`.
+@traceable second_replace_perhaps_own!(b, y) = begin
+    if y[1] > 100
+        b = copy(b)
+    end
+    b[1] = y
+    nothing
+end
+@traceable second_apply_to!(g!, b, y) = begin
+    g!(b, y)
+    nothing
+end
+@traceable second_replaced_tuple(x) = begin
+    b = [1.0 * x, 2.0 * x]
+    (p, q) = b
+    b[1] = 5.0 * x
+    p[1] + 10 * b[1][1] + 100 * q[1]
+end
+@traceable second_written_tuple(x) = begin
+    b = [1.0 * x, 2.0 * x]
+    (p, q) = b
+    b[1] .+= 1
+    p[1] + 10 * b[1][1] + 100 * q[1]
+end
+@traceable second_replaced_by_helper(x) = begin
+    b = [1.0 * x, 2.0 * x]
+    e = b[1]
+    second_replace_first!(b, 5.0 * x)
+    e[1] + 10 * b[1][1]
+end
+@kernel jax_second_replaced(x::Vector{Float64}) = begin
+    tuple = second_replaced_tuple(x)
+    written = second_written_tuple(x)
+    helper = second_replaced_by_helper(x)
+    inner = let b = [1.0 * x, 2.0 * x], e = b[1]
+        second_replace_inner!(b, 5.0 * x)
+        e[1] + 10 * b[1][1]
+    end
+    each = let b = [1.0 * x, 2.0 * x], e = b[2]
+        second_replace_each!(b, 5.0 * x)
+        e[1] + 10 * b[2][1]
+    end
+    given = let b = [1.0 * x, 2.0 * x], e = b[1]
+        second_apply_to!(second_replace_first!, b, 5.0 * x)
+        e[1] + 10 * b[1][1]
+    end
+    perhaps = let b = [1.0 * x, 2.0 * x], e = b[1]
+        if x[1] > 0
+            second_replace_first!(b, 5.0 * x)
+        end
+        e[1] + 10 * b[1][1]
+    end
+    raised = let b = [1.0 * x, 2.0 * x], e = b[1]
+        second_raise_first!(b)
+        e[1] + 10 * b[1][1]
+    end
+    # `p` and `e` are one array, which is no longer in `b`.
+    both = let b = [1.0 * x, 2.0 * x], e = b[1]
+        (p, q) = b
+        b[1] = 5.0 * x
+        p .+= 1
+        e[1] + 10 * b[1][1] + 100 * q[1]
+    end
+    swapped = let b = [1.0 * x, 2.0 * x]
+        (p, q) = b
+        b[1] = q
+        b[2] = p
+        p[1] + 10 * b[1][1] + 100 * q[1] + 1000 * b[2][1]
+    end
+    # `copy(b)` holds the arrays that `b` held.
+    copied = let b = [1.0 * x, 2.0 * x], c = copy(b)
+        second_replace_first!(b, 5.0 * x)
+        c[1][1] + 10 * b[1][1]
+    end
+    viewed = let b = [1.0 * x, 2.0 * x], e = view(b[1], 1:2)
+        b[1] = 5.0 * x
+        e[1] + 10 * b[1][1]
+    end
+    # The entry read after the store is the new array.
+    after = let b = [1.0 * x, 2.0 * x]
+        second_replace_first!(b, 5.0 * x)
+        e = b[1]
+        e .+= 1
+        e[1] + 10 * b[1][1]
+    end
+end
+@kernel jax_second_replaced_data(s::Float64, x::Vector{Float64}) = begin
+    tuple = second_replaced_tuple(x)
+    helper = second_replaced_by_helper(x)
+    total = s * (tuple + helper)
+end
+@traceable second_perhaps_replaced(x) = begin
+    b = [1.0 * x, 2.0 * x]
+    e = b[1]
+    second_replace_perhaps_own!(b, 5.0 * x)
+    e[1] + 10 * b[1][1]
+end
+@kernel jax_second_perhaps_replaced(s::Float64, x::Vector{Float64}) = begin
+    q = second_perhaps_replaced(x)
+    total = s * q
+end
+@testset "jax_source: a name of an entry that a store replaces keeps the old array" begin
+    x = [0.5, 1.5, -0.25, 2.0]
+    native = second_compared(jax_second_replaced, x)
+    @test native.tuple == 125.5
+    @test native.written == 116.5
+    @test native.helper == native.inner == native.given == native.perhaps == native.copied == native.viewed == 25.5
+    @test native.raised == 16.5
+    @test native.both == 126.5
+    rk_jax_test_cases([(; name = "prepare_data", kernel = jax_second_replaced_data, args = (2.0, x),
+                          have = (:s, :x), data = (:x,), want = :total, grad = false)])
+    for data in ((), (:x,))
+        @test_throws "rebinds it inside a loop, branch or `let`" jax_source(jax_second_perhaps_replaced;
+                                                                            have = (:s, :x), want = :total, data)
+    end
+    # Whether the name has the store too is not known, or no statement can give it that.
+    refused(name, body) = begin
+        spec = Core.eval(@__MODULE__, :(@kernel $(gensym(:jax_second_refused))(x::Vector{Float64}) = begin
+            y = let b = [1.0 * x, 2.0 * x]; $(body.args...); end
+        end))
+        found = try
+            jax_source(spec; want = :y)
+            "translated"
+        catch e
+            e isa JAXEmissionError ? sprint(showerror, e) : rethrow()
+        end
+        message = "shares, and `$name` is read afterwards"
+        @test (body, occursin(message, found) ? message : found) == (body, message)
+    end
+    refused(:e, quote
+        e = b[1]
+        second_replace_and_raise!(b, 5.0 * x)
+        e[1] + 10 * b[1][1]
+    end)
+    refused(:b, quote
+        e = b[1]
+        second_replace_first!(b, 5.0 * x)
+        e .+= 1
+        e[1] + 10 * b[1][1]
+    end)
+    # `f` may name the array that was at `b[1]`.
+    refused(:f, quote
+        k = length(x) > 3 ? 1 : 2
+        e = b[1]
+        f = b[k]
+        b[1] = 5.0 * x
+        e .+= 1
+        f[1] + 10 * b[1][1]
+    end)
+    # `k` is another position at the store than where `e` was read.
+    refused(:b, quote
+        k = 1
+        e = b[k]
+        k = 2
+        b[k] = 5.0 * x
+        e .+= 1
+        e[1] + 10 * b[1][1]
+    end)
 end

@@ -9,8 +9,8 @@ for their distributions, domains, conditioning data and coordinate map.
 ## Where to connect a model
 
 The C++ emitter resolves source recipes in `_cpp_source_recipe` in
-[`cpp.jl`](../../src/cpp.jl) and enters the plate and scan bodies in
-[`cpp_loops.jl`](../../src/cpp_loops.jl). JavaScript walks canonical
+[`cpp.jl`](../../packages/ReactiveKernelsCpp/src/cpp.jl) and enters the plate and scan bodies in
+[`cpp_loops.jl`](../../packages/ReactiveKernelsCpp/src/cpp_loops.jl). JavaScript walks canonical
 value IDs in `_js_plan_body!` and enters the bodies with `_js_plate!` and
 `_js_scan!` in [`js.jl`](../../packages/ReactiveKernelsJS/src/js.jl).
 [`flatppl.jl`](../../packages/ReactiveKernelsFlatPPL/src/flatppl.jl) reads the same plan, including the

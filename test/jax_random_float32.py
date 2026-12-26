@@ -11,7 +11,7 @@ import numpy as np
 sys.path.insert(0, sys.argv[1])
 X64 = sys.argv[2] == "on"
 jax.config.update("jax_enable_x64", X64)
-import draws_broadcast, draws_draw, draws_fills, draws_index, draws_keys, draws_reparameterized
+import draws_broadcast, draws_draw, draws_fills, draws_handed_on, draws_index, draws_keys, draws_reparameterized
 import expected as E
 
 assert jax.config.jax_enable_x64 == X64, "a Float32 module changed JAX's 64-bit mode"
@@ -77,6 +77,23 @@ for sign, name in ((1, "POSITIVE"), (-1, "NEGATIVE")):
         for port, value, reference in zip(("walked", "streamed", "branched", "plated", "mapped"),
                                           values, getattr(E, "STRUCTURE_%s_%s" % (name, suffix))):
             check(port, value, np.asarray(reference), relative=2 if port != "streamed" else 200)
+
+# Keys through a module that draws nothing: typed ones unchanged, and integers
+# as the module's integers.
+HANDED = ("key", "rejoined", "chosen", "kept", "walked", "plated", "listed")
+wide = np.stack([E.TAIL_KEY, E.HANDED_SPARE])
+for sign, name in ((1, "POSITIVE"), (-1, "NEGATIVE")):
+    x = sign * np.asarray(E.HANDED_X)
+    for draw in (draws_handed_on.kernel, jax.jit(draws_handed_on.kernel)):
+        for keys, kind, read in ((typed(wide), "WORDS", jax.random.key_data),
+                                 (jnp.asarray([5, -42]), "INTEGERS", np.asarray)):
+            values = draw(dict(key=keys[0], counter=3), keys[1], keys, x)
+            for port, value, reference in zip(HANDED, values, getattr(E, "HANDED_%s_%s" % (kind, name)), strict=True):
+                if port == "rejoined":
+                    assert value["counter"] == 4 and value["counter"].dtype == jnp.asarray(1).dtype, value
+                    value = value["key"]
+                check("handed on: %s, %s" % (port, kind.lower()), read(value), reference)
+                assert value.dtype == keys.dtype, (port, value.dtype)
 
 # The derivative of a reparameterized draw is the draw.
 x = np.asarray(E.X)

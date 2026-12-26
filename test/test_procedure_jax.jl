@@ -373,6 +373,31 @@ const RECORDS = python_available() ? run_targets() : nothing
             g, p, q, value = jax.lax.fori_loop(0, steps, repeat_steps, (g, p, q, value))
             return q, p, value
         """
+    # A loop that runs at least once: its body stands there once, and what only
+    # the passes make starts as zeros, of the shape that a pass gives an array.
+    @test printed(:rounds) == """
+        def rounds(callees, q, p, h, steps):
+            drift, gradient, kick = callees
+            captured = steps
+            _check(captured >= 0, "repeat count must be nonnegative", site=1)
+            any = captured > 0
+            def when_any(p, q):
+                _check_traced(captured >= 1, "repeat count must be positive", site=2)
+                def repeat_captured(_, carried):
+                    g, p, q, value = carried
+                    q = drift(q, p, h)
+                    value, g = gradient(q)
+                    p = kick(p, g, h)
+                    return g, p, q, value
+                g, p, q, value = jax.lax.fori_loop(0, captured, repeat_captured, _start(repeat_captured, 0, (None, p, q, jnp.float64(0.0))))
+                p = kick(p, g, h)
+                return p, q, value
+            def unless_any(p, q):
+                value = jnp.float64(-1.0)
+                return p, q, value
+            p, q, value = jax.lax.cond(any, when_any, unless_any, p, q)
+            return q, p, value
+        """
     # The test runs once before the loop, and the body ends with the next test.
     @test printed(:advance) == """
         def advance(callees, x, delta, limit):

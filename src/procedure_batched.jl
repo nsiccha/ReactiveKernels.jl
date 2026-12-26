@@ -289,7 +289,7 @@ _other_names(s::Switch, f) = Switch(f(s.selector), s.cases)
 _other_names(s::While, f) = While(s.test, f(s.condition), s.body)
 _other_names(s::Repeat, f) = Repeat(f(s.count), s.body; index = s.index === nothing ? nothing : f(s.index),
     first = s.first isa Symbol ? f(s.first) : s.first, until = s.until === nothing ? nothing : f(s.until),
-    next = s.next === nothing ? nothing : f(s.next), s.independent)
+    next = s.next === nothing ? nothing : f(s.next), s.independent, s.at_least_once)
 
 # --- the steps of a batch -------------------------------------------------------
 
@@ -426,4 +426,4 @@ end
 _around(s::If, inner) = If(s.condition, inner[1], inner[2]; mark = s.mark)
 _around(s::Switch, inner) = Switch(s.selector, inner)
 _around(s::While, inner) = While(inner[1], s.condition, inner[2])
-_around(s::Repeat, inner) = Repeat(s.count, inner[1]; s.index, s.first, s.until, s.next)
+_around(s::Repeat, inner) = Repeat(s.count, inner[1]; s.index, s.first, s.until, s.next, s.at_least_once)

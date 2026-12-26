@@ -754,7 +754,7 @@ end
 end
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
-# A broadcast or gather can produce a new row length. Keep its fresh
+# A broadcast, a gather or a joined loop can produce a new row length. Keep its fresh
 # destination so _buffer_shapes can regroup the rows by the new lengths. The
 # plate copies a shared result before the next cell borrows it. Terminal
 # destinations have no shared slot. Old buffers and shadows keep their sizes.
@@ -763,7 +763,8 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), cell) = _cell_fill!
     ReactiveKernels._operands_call(cache_fill!, args)
 @inline _cell_fill!(slot::Base.RefValue, op::ReactiveKernels._MaterializeStep, bc) =
     _retain_cell_fill!(slot, op, bc)
-@inline _cell_fill!(slot::Base.RefValue, op::ReactiveKernels._GatherStep{false},
+@inline _cell_fill!(slot::Base.RefValue, op::Union{ReactiveKernels._GatherStep{false},
+                        ReactiveKernels._CollectStep,ReactiveKernels._GatheredSourceStep},
                     args::Vararg{Any,N}) where {N} =
     _retain_cell_fill!(slot, op, args...)
 
@@ -827,6 +828,11 @@ ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
 @inline reactive_cache_apply(cache, op::Union{typeof(\),typeof(/)},
         A::ReactiveKernels._SolveOperand, B::ReactiveKernels._SolveOperand) =
     MutatingFunctions.apply!!(cache, ReactiveKernels._SolveStep(op), A, B)
+
+# A plate prepared to write the slot it is given (`_reactive_native_op`).
+@inline reactive_cache_apply(cache, op::Union{ReactiveKernels._PlateSlotOp,
+        ReactiveKernels._DistinctInputs{I,<:ReactiveKernels._PlateSlotOp} where {I}},
+        args::Vararg{Any,N}) where {N} = ReactiveKernels._plate_slot_fill(op, cache, args...)
 
 # An authored plate's pointwise result is one ordinary single-output recipe.
 # Reuse that recipe's borrowed cache after the first call while preserving the
@@ -968,8 +974,12 @@ end
 end
 
 # A comprehension's array (`ReactiveKernels._CollectStep`): the buffer as it
-# is, since the loops after the step write every entry.
-@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+# is, since the loops after the step write every entry. It is never resized, so
+# the fixed form, which a differentiated program calls, is the same.
+@inline MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._CollectStep{T,N}, args::Vararg{Any,M}) where {T,N,M} =
+    MutatingFunctions.apply_fixed!!(cache, op, args...)
+@inline function MutatingFunctions.apply_fixed!!(cache::Array{T,N},
         op::ReactiveKernels._CollectStep{T,N}, args::Vararg{Any,M}) where {T,N,M}
     size(cache) == ReactiveKernels._fill_update_dims(Val(N), args) &&
         !ReactiveKernels._replicated_aliases(cache, args) || return op(args...)
@@ -1007,6 +1017,15 @@ end
     end
     Base.Broadcast.materialize(instantiated)
 end
+
+# The entries gathers read of a composed vector: the buffer has its length.
+@inline MutatingFunctions.apply!!(cache::Vector, op::ReactiveKernels._GatheredSourceStep,
+        bc::Base.Broadcast.Broadcasted, indices::Vararg{Vector{Int},N}) where {N} =
+    MutatingFunctions.apply_fixed!!(cache, op, bc, indices...)
+@inline MutatingFunctions.apply_fixed!!(cache::Vector, op::ReactiveKernels._GatheredSourceStep,
+        bc::Base.Broadcast.Broadcasted, indices::Vararg{Vector{Int},N}) where {N} =
+    length(cache) == length(bc) ?
+        ReactiveKernels._cell_array_fill_gathered!(cache, bc, indices...) : op(bc, indices...)
 
 const _LA = ReactiveKernels.LinearAlgebra
 
@@ -1501,11 +1520,12 @@ end
 # eltype, and anything else reseeds through the twin call.
 @inline function MutatingFunctions.apply!!(
         cache::Array{T}, op::ReactiveKernels._RowReduceStep, A::StridedArray) where {T}
-    T === Base.promote_op(getfield(op, :f), eltype(A)) || return op(A)
+    g = getfield(op, :map)
+    T === Base.promote_op(getfield(op, :f), Base.promote_op(g, eltype(A))) || return op(A)
     axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) ||
         return op(A)
     Base.mightalias(cache, A) && return op(A)
-    _rk_rowreduce_inplace!(getfield(op, :f), cache, A)
+    _rk_rowreduce_inplace!(getfield(op, :f), g, cache, A)
     cache
 end
 
@@ -1588,10 +1608,10 @@ end
 @inline _rk_reduces(i, d::Integer) = i == d
 @inline _rk_reduces(i, d::Tuple) = i in d
 
-@inline _rk_rowreduce_inplace!(::typeof(sum), r, A) = Base.sum!(r, A)
-@inline _rk_rowreduce_inplace!(::typeof(prod), r, A) = Base.prod!(r, A)
-@inline _rk_rowreduce_inplace!(::typeof(minimum), r, A) = Base.minimum!(r, A)
-@inline _rk_rowreduce_inplace!(::typeof(maximum), r, A) = Base.maximum!(r, A)
+@inline _rk_rowreduce_inplace!(::typeof(sum), g, r, A) = Base.sum!(g, r, A)
+@inline _rk_rowreduce_inplace!(::typeof(prod), g, r, A) = Base.prod!(g, r, A)
+@inline _rk_rowreduce_inplace!(::typeof(minimum), g, r, A) = Base.minimum!(g, r, A)
+@inline _rk_rowreduce_inplace!(::typeof(maximum), g, r, A) = Base.maximum!(g, r, A)
 
 # Running sum or product of a float matrix along a preparation-constant axis
 # (`cumsum(A; dims)`, `cumprod(A; dims)`) into the step's own buffer, through
@@ -1718,10 +1738,12 @@ function ReactiveKernels.prepare_nonallocating(p::ReactiveKernels.Plan,
                                                simplify = nothing,
                                                bound_statistics = nothing,
                                                type_stability = nothing,
-                                               type_stability_level = nothing)
+                                               type_stability_level = nothing,
+                                               unbound_names = nothing)
     # One closure type for every list of exemplars, whose own types it would
     # otherwise carry.
     values = Ref{Any}(exemplars)
+    ReactiveKernels._with_unbound_names(unbound_names) do
     ReactiveKernels._with_settings(simplify, bound_statistics) do
     ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         # As ordinary `prepare`: cell-only producers compose before the bound split.
@@ -1735,6 +1757,7 @@ function ReactiveKernels.prepare_nonallocating(p::ReactiveKernels.Plan,
         kernel
     end
     end
+    end
 end
 
 function ReactiveKernels.prepare_nonallocating(g::ReactiveKernels.Graph,
@@ -1743,12 +1766,14 @@ function ReactiveKernels.prepare_nonallocating(g::ReactiveKernels.Graph,
                                                 bound = (), simplify = nothing,
                                                 bound_statistics = nothing,
                                                 type_stability = nothing,
-                                                type_stability_level = nothing)
+                                                type_stability_level = nothing,
+                                                unbound_names = nothing)
     p = ReactiveKernels.plan(g; have = have, want = want)
     ReactiveKernels.prepare_nonallocating(p, exemplars...; passes = passes,
                                           bound = bound, simplify = simplify,
                                           bound_statistics = bound_statistics,
-                                          type_stability, type_stability_level)
+                                          type_stability, type_stability_level,
+                                          unbound_names)
 end
 
 # The natural consumer call after benchmarking an ordinary prepared kernel:
@@ -1759,9 +1784,11 @@ function ReactiveKernels.prepare_nonallocating(@nospecialize(k::ReactiveKernels.
                                                 exemplars...; passes = (),
                                                 simplify = nothing,
                                                 type_stability = nothing,
-                                                type_stability_level = nothing)
+                                                type_stability_level = nothing,
+                                                unbound_names = nothing)
     # One closure type for every kernel and list of exemplars.
     prepared, values = Ref{Any}(k), Ref{Any}(exemplars)
+    ReactiveKernels._with_unbound_names(unbound_names) do
     ReactiveKernels._with_settings(simplify, nothing) do
     ReactiveKernels._with_type_stability(type_stability, type_stability_level) do
         p = getfield(prepared[], :plan)::ReactiveKernels.Plan
@@ -1772,6 +1799,7 @@ function ReactiveKernels.prepare_nonallocating(@nospecialize(k::ReactiveKernels.
             have_types, exact_signature = have_types !== nothing, passes)
         ReactiveKernels._check_nonallocating(kernel, have_types)
         kernel
+    end
     end
     end
 end
