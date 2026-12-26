@@ -15,7 +15,7 @@ module ProceduresJAX
 
 using ..Procedures
 import ..Procedures: first_blanks, waiting_phases, _count_site, _least_count
-import ..ReactiveKernels: _JAX_ANY_ACTIVE, _each, _unique, _zip
+import ..ReactiveKernels: _JAX_ANY_ACTIVE, _any_of, _each, _sum_of, _symbol_haskey, _symbol_in, _unique, _vector, _zip
 import ..ReactiveKernels: Emission, JAXTarget, jax_driver
 
 export jax_function, jax_prelude, jax_static, jax_driver
@@ -213,7 +213,9 @@ const PRELUDE_HELPERS = """
 mutable struct Printer
     const procedure::Procedure
     const names::Dict{Symbol,String}
-    const functions::IdDict{Callee,String}
+    # Each callee's Python name. `String` values would be converted in
+    # `setindex!`, with a method that CategoricalArrays extends.
+    const functions::IdDict{Any,Any}
     const used::Set{String}
     numbered::Int
     site::Int
@@ -341,7 +343,7 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Call, live, known)
         _require!(out, indent, first(lengths) * " < 1", MAPPED_EMPTY)
     end
     w.failing += 1
-    _emit(out, indent, _listed(_ids(w, s.outputs)), " = ", w.functions[s.callee], "(", join(_ids(w, s.inputs), ", "), ")")
+    _emit(out, indent, _listed(_ids(w, s.outputs)), " = ", w.functions[s.callee]::String, "(", join(_ids(w, s.inputs), ", "), ")")
     _written!(scope, s.outputs)
 end
 
@@ -373,8 +375,8 @@ end
 function _placeholder(w::Printer, @nospecialize(T))
     T <: Number && return _constant(w, zero(T))
     T <: Array && return nothing
-    parts = [_placeholder(w, F) for F in fieldtypes(T)]
-    any(isnothing, parts) && return nothing
+    parts = _vector(F -> _placeholder(w, F), Union{Nothing,String}, fieldtypes(T))
+    _any_of(isnothing, parts) && return nothing
     T <: Tuple && return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     "{" * join((_quoted(String(n)) * ": " * part for (n, part) in _zip(fieldnames(T), parts)), ", ") * "}"
 end
@@ -504,7 +506,7 @@ function _arms!(label, w::Printer, out, indent, scope::Scope, s::Union{If,Switch
         isempty(arm) || _print!(w, out, indent * TAB, inner, arm, live.inner[k], known.inner[k])
         intersect!(everywhere, inner.replaced)
         for n in returned
-            any(t -> t isa ReplaceSlice, first.(_touching(arm, n))) && continue
+            _any_of(t -> first(t) isa ReplaceSlice, _touching(arm, n)) && continue
             step = first(t for block in arms for (t, _) in _touching(block, n) if t isa ReplaceSlice)
             T = type_of(w.procedure, step.index)
             _emit(out, indent * TAB, join(scope.written[n], ", "), " = _no_slice(", _id(w, n), ", ", step.dimension - 1, ", ",
@@ -603,7 +605,7 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Repeat, live, known)
     start = s.first isa Symbol ? _id(w, s.first) : s.first
     lower = s.index !== nothing ? start : start isa Int ? start - 1 : start * " - 1"
     upper = s.index !== nothing ? count * " + 1" : count
-    given = String[n in made ? something(_placeholder(w, type_of(w.procedure, n)), "None") : _id(w, n) for n in carried]
+    given = _vector(n -> n in made ? something(_placeholder(w, type_of(w.procedure, n)), "None") : _id(w, n), String, carried)
     entering = "None" in given ? string("_start(", name, ", ", lower, ", ", _packed(given), ")") : _packed(given)
     call = string("jax.lax.fori_loop(", lower, ", ", upper, ", ", name, ", ", entering, ")")
     _emit(out, indent, isempty(carried) ? call : _listed(_ids(w, carried)) * " = " * call)
@@ -820,7 +822,7 @@ function printed_function(p::Procedure; name = p.name, static = nothing, bound =
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
-    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), push!(copy(RESERVED), text), 0, 0, 0, false, "", collect(Callee, total))
+    w = Printer(p, Dict{Symbol,String}(), IdDict{Any,Any}(), push!(copy(RESERVED), text), 0, 0, 0, false, "", collect(Callee, total))
     static = _static_inputs(w, static)
     for v in p.variables
         spelled = _spelling(v.name)
@@ -834,15 +836,15 @@ function printed_function(p::Procedure; name = p.name, static = nothing, bound =
     takes = bound === nothing || any(b -> startswith(b, CALLEES * "["), bound)
     _emit(out, "", "def ", text, "(", join([takes ? [CALLEES] : String[]; _ids(w, p.inputs)], ", "), "):")
     isempty(doc) || _emit(out, TAB, "\"\"\"", doc, "\"\"\"")
-    passed = [w.functions[c] for c in callees(p)]
+    passed = String[w.functions[c]::String for c in callees(p)]
     if bound !== nothing
         foreach((f, b) -> _emit(out, TAB, f, " = ", b), passed, bound)
     elseif !isempty(passed)
         _emit(out, TAB, length(passed) == 1 ? "(" * only(passed) * ",)" : join(passed, ", "), " = ", CALLEES)
     end
     for c in callees(p)
-        made = _callable(w, c, w.functions[c])
-        made == w.functions[c] || _emit(out, TAB, w.functions[c], " = ", made)
+        made = _callable(w, c, w.functions[c]::String)
+        made == w.functions[c]::String || _emit(out, TAB, w.functions[c]::String, " = ", made)
     end
     for n in static
         _emit(out, TAB, _id(w, n), " = _static(", _id(w, n), ", ", _quoted(String(n)), ")")

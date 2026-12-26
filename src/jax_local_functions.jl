@@ -46,6 +46,9 @@ struct _JaxFunctionValue
     ex::Any
     reads::Vector{_JaxVariable}
     others::Set{Symbol}
+    _JaxFunctionValue(given, made, source, ex, reads, others) =
+        new(_field(_JaxMoment, given), _field(_JaxMoment, made), _field(Int, source), ex,
+            _field(Vector{_JaxVariable}, reads), _field(Set{Symbol}, others))
 end
 struct _JaxFunctionUse
     variable::_JaxVariable
@@ -131,7 +134,8 @@ _jax_refused_local_function(ctx, signature) =
 # Whether `ex` declares the type of a local somewhere, `k::Int = v` or `local k::Int`.
 _jax_typed_name(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol
 function _jax_declares_type(ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    ex isa Expr || return false
+    ex.head in (:quote, :inert) && return false
     target(a) = _jax_typed_name(a) || Meta.isexpr(a, (:tuple, :parameters)) && any(target, a.args)
     ex.head === :local && any(target, ex.args) ||
         (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && target(ex.args[1]) ||
@@ -209,7 +213,8 @@ _jax_new_variables!(s, variables, target) =
 # `ex` in the order Julia runs it, with its uses of local functions replaced.
 function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
     ex isa Symbol && return _jax_function_use!(s, ex, variables)
-    ex isa Expr && !(ex.head in (:quote, :inert, :meta, :line, :global)) || return ex
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert, :meta, :line, :global) && return ex
     walk(a) = _jax_functions!(s, a, variables)
     arm(a) = _jax_inside!(() -> walk(a), s.arms, s)
     head = ex.head
@@ -218,11 +223,11 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
     elseif _jax_named_function(ex) !== nothing
         return _jax_local_writer!(s, ex, variables)
     elseif head in (:if, :elseif, :&&, :||)
-        return _jax_with_args(ex, Any[walk(ex.args[1]); map(arm, ex.args[2:end])])
+        return _jax_with_args(ex, Any[walk(ex.args[1]); _vector(arm, Any, ex.args[2:end])])
     elseif head === :for
         inner = copy(variables)
         block = Meta.isexpr(ex.args[1], :block)
-        iterations = map(block ? ex.args[1].args : ex.args[1:1]) do it
+        iterations = _vector(Any, block ? ex.args[1].args : ex.args[1:1]) do it
             Meta.isexpr(it, :(=), 2) || return it
             values = _jax_functions!(s, it.args[2], inner)
             _jax_new_variables!(s, inner, it.args[1])
@@ -242,7 +247,7 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
     elseif head === :let
         inner = copy(variables)
         block = Meta.isexpr(ex.args[1], :block)
-        bindings = map(block ? ex.args[1].args : ex.args[1:1]) do b
+        bindings = _vector(Any, block ? ex.args[1].args : ex.args[1:1]) do b
             Meta.isexpr(b, :(=), 2) && !Meta.isexpr(b.args[1], :call) ||
                 (b isa LineNumberNode || Meta.isexpr(b, :(=)) || _jax_new_variables!(s, inner, b); return b)
             around = copy(inner)
@@ -253,7 +258,7 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
         return _jax_with_args(ex, Any[block ? _jax_with_args(ex.args[1], bindings) : only(bindings), body])
     elseif head === :generator
         inner = copy(variables)
-        specs = map(ex.args[2:end]) do sp
+        specs = _vector(Any, ex.args[2:end]) do sp
             it = Meta.isexpr(sp, :filter) ? sp.args[end] : sp
             Meta.isexpr(it, :(=), 2) || return sp
             values = _jax_functions!(s, it.args[2], inner)
@@ -267,7 +272,7 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
         end
         return _jax_with_args(ex, Any[body; specs])
     elseif head === :try
-        blocks = map(ex.args) do a
+        blocks = _vector(Any, ex.args) do a
             a isa Expr || return a
             _jax_inside!(() -> _jax_functions!(s, a, _jax_scope_variables(s, variables, a)), s.arms, s)
         end
@@ -278,7 +283,7 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
     elseif (head === :(=) || haskey(_JAX_UPDATING, head) || _jax_dotted_store(ex)) && length(ex.args) == 2
         return _jax_function_assignment!(s, ex, variables, variables)
     elseif head === :local
-        _each(a -> _jax_typed_name(a) && (s.declared[variables[a.args[1]]] = a.args[2]), ex.args)
+        _each(a -> _jax_typed_name(a) && (s.declared[variables[a.args[1]::Symbol]] = a.args[2]), ex.args)
         return _jax_with_args(ex, Any[Meta.isexpr(a, :(=), 2) ? walk(a) : a for a in ex.args])
     elseif head in (:tuple, :parameters)
         return _jax_with_args(ex, Any[Meta.isexpr(a, (:(=), :kw), 2) ?
@@ -288,13 +293,13 @@ function _jax_functions!(s::_JaxFunctionsPass, ex, variables)
     elseif head === :(::)
         return _jax_with_args(ex, Any[walk(ex.args[1]); ex.args[2:end]])
     elseif head === :macrocall
-        return _jax_with_args(ex, Any[ex.args[1:2]; map(walk, ex.args[3:end])])
+        return _jax_with_args(ex, Any[ex.args[1:2]; _vector(walk, Any, ex.args[3:end])])
     elseif head === :call
         return _jax_function_call!(s, ex, variables)
     end
-    _jax_with_args(ex, map(walk, ex.args))
+    _jax_with_args(ex, _vector(walk, Any, ex.args))
 end
-_jax_with_args(ex, args) = length(args) == length(ex.args) && all(args .=== ex.args) ? ex : Expr(ex.head, args...)
+_jax_with_args(ex::Expr, args::Vector{Any}) = _jax_same_arguments(args, ex) ? ex : Expr(ex.head, args...)
 _jax_loop_body!(f, s) = _jax_inside!(() -> _jax_inside!(f, s.arms, s), s.loops, s)
 
 # A function written in place: its text, the variables it reaches and its other names.
@@ -324,11 +329,11 @@ end
 
 _jax_note_write!(s, v, kind, now = _jax_moment(s)) = (push!(s.writes, _JaxVariableWrite(v, now, kind)); nothing)
 function _jax_function_use!(s, name, variables; written = _JaxVariable[])
-    haskey(variables, name) || return name
-    v = variables[name]
+    v = _symbol_get(variables, name, nothing)
+    v === nothing && return name
     # A mention of a local function with a name of its own may be its call.
     _each(w -> _jax_note_write!(s, w, :entries), get(s.writers, v, ()))
-    name in s.names || return name
+    _symbol_in(name, s.names) || return name
     push!(s.uses, _JaxFunctionUse(v, _jax_moment(s), variables, s.bodies > 0, written))
     r = get(s.replaced, s.count += 1, nothing)
     r === nothing ? name : r isa String ? Expr(:macrocall, _JAX_REFUSED_FUNCTION, QuoteNode(r)) :
@@ -349,7 +354,7 @@ function _jax_local_writer!(s, ex, variables)
         s.bodies -= 1
     end
     known = collect(values(variables))
-    f = get!(() -> _JaxVariable(signature.args[1], copy(s.loops), nothing), variables, signature.args[1])
+    f = get!(() -> _JaxVariable(signature.args[1], copy(s.loops), nothing), variables, signature.args[1]::Symbol)
     s.writers[f] =
         unique!(_JaxVariable[w.variable for w in @view(s.writes[first_write:end]) if w.variable in known])
     _jax_with_args(ex, Any[ex.args[1], body])
@@ -408,7 +413,7 @@ function _jax_function_target!(s, target, variables, dotted)
         while Meta.isexpr(root, (:ref, :.))
             root = root.args[1]
         end
-        args = Any[target.args[1]; map(a -> _jax_functions!(s, a, variables), target.args[2:end])]
+        args = Any[target.args[1]; _vector(a -> _jax_functions!(s, a, variables), Any, target.args[2:end])]
         root isa Symbol && haskey(variables, root) && _jax_note_write!(s, variables[root], dotted ? :whole : :entries)
         return _jax_with_args(target, args)
     end

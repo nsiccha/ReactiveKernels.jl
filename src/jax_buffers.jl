@@ -89,7 +89,7 @@ end
 function _jax_borrowed_buffer(ctx, target)
     frames = get(ctx.mod.helper_names, :borrowed_slot_frames, nothing)
     borrowed = frames === nothing ? () : get(frames, ctx.locals, ())
-    any(layout -> layout === target.origin, borrowed)
+    _any_of(layout -> layout === target.origin, borrowed)
 end
 function _jax_slots_write!(ctx, lhs, target, row)
     _jax_borrowed_buffer(ctx, target) &&
@@ -99,7 +99,7 @@ function _jax_slots_write!(ctx, lhs, target, row)
     part, _ = _jax_slot_position(ctx, target, lhs.args[2:end])
     name = _jax_fresh(ctx, lhs.args[1])
     # The row converted to the buffer's element type, as `convert` stores it.
-    stored = _jax_stored(ctx, eltype(eltype(target.T)), row)
+    stored = _jax_stored(ctx, eltype(eltype(target.T)), row)::_PyVal
     _jax_emit!(ctx, name * " = (" * _jax_slot_data(target) * ".at[" * part * "].set(" * stored.code *
                     "), " * _jax_slot_mask(target) * ".at[" * part * "].set(True))")
     for (key, v) in ctx.locals
