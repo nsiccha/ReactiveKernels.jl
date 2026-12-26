@@ -194,6 +194,13 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
     elseif st.head === :break || st.head === :continue
         push!(out, Expr(st.head))
         return true
+    elseif st.head === :loopinfo
+        # What `@simd` leaves in its loop for the compiler: the passes may run several at
+        # a time and add up in any order. It names no variable and reads nothing. The promise
+        # of `@simd ivdep`, that no pass reads or writes the memory of another, is left out:
+        # an array that is new in every pass of the source is one reused buffer here.
+        push!(out, Expr(:loopinfo, (a === Symbol("julia.ivdep") ? nothing : a for a in st.args)...))
+        return true
     elseif st.head === :local
         # Its scope has the name already (`_body_inner_scope`).
         return all(st.args) do a
@@ -408,7 +415,7 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         _body_emit!(body.args, ex.args[2], env, inbounds) || return false
         push!(out, Expr(:for, Expr(:(=), index, something(range)), body))
         return true
-    elseif ex.head === :break || ex.head === :continue
+    elseif ex.head === :break || ex.head === :continue || ex.head === :loopinfo
         push!(out, ex)
         return true
     elseif ex.head === :while
@@ -844,7 +851,7 @@ function _body_flow!(held::_BodyHeld, flow::_BodyFlow, ex)
         for name in collect(keys(held))
             held[name] = _BODY_NOTHING
         end
-    elseif !(head in (:inbounds, :meta, :line, :boundscheck, :quote, :inert))
+    elseif !(head in (:inbounds, :loopinfo, :meta, :line, :boundscheck, :quote, :inert))
         for a in ex.args
             held = _body_flow!(held, flow, a)
         end
@@ -1066,7 +1073,7 @@ function _body_live!(live::Set{Symbol}, reads::_BodyLiveness, ex)
         j = ex.args[1]::Int
         union!(get!(Set{Symbol}, reads.after, j), live)
         _body_live_operands!(live, reads, ex.args[3:end])
-    elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck, :quote, :inert))
+    elseif !(ex.head in (:inbounds, :loopinfo, :meta, :line, :boundscheck, :quote, :inert))
         _body_live_operands!(live, reads, ex.args)
     end
     live
