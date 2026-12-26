@@ -19,9 +19,9 @@ end
     different = a !== b
     equal = isequal(a, b)
 end
-@kernel row_identity(rows, target) = begin
-    matches = plate(rows, Ref(target)) do row, reference
-        row !== reference ? 0 : 1
+@kernel row_identity(rows, target, weight) = begin
+    matches = plate(rows, Ref(target), Ref(weight)) do row, reference, w
+        row !== reference ? 0 : w
     end
     total = sum(matches)
 end
@@ -112,11 +112,11 @@ export function spin(x) { for (;;) {} }
                     end
                 end
             end
-            rows = plan(row_identity; have = (:rows, :target), want = :total)
+            rows = plan(row_identity; have = (:rows, :target, :weight), want = :total)
             V = Vector{Float64}
-            source = ReactiveKernels.js_source(rows; types = (Vector{V}, V))
+            source = ReactiveKernels.js_source(rows; types = (Vector{V}, V, Int))
             a = [1.0]
-            cases = [(V[], a), ([a, copy(a), Float64[], a], a), (fill(a, 129), a)]
+            cases = [(V[], a, 1), ([a, copy(a), Float64[], a], a, 2), (fill(a, 129), a, -1)]
             reference = prepare(rows)
             for vectors in (:array, :float64array)
                 for (c, o) in zip(cases, js_run(source, :kernel, cases; vectors))
@@ -126,17 +126,20 @@ export function spin(x) { for (;;) {} }
             end
             @test occursin("for (", source)
             bodies = String[]
-            # Keep the first row as the target as the data grows.
-            for (labels, target) in (([a], a), cases[2], cases[3])
-                bound = prepare(row_identity; have = (:rows, :target), want = :total,
-                                bound = (; rows = labels, target))
-                module_text = ReactiveKernels.js_source(bound)
-                o = only(js_run(module_text, :kernel, [()]))
-                @test o.error === nothing && o.value === bound()
-                push!(bodies, replace(module_text, r"(?m)^const _rk_bound_.*\n\n" => ""))
+            # Keep the weight dynamic and both arms populated. Preparation
+            # can otherwise fold a bound arm or remove an empty one.
+            for n in (1, 2, 3, 129)
+                labels = [isodd(i) ? a : copy(a) for i in 1:2n]
+                bound = prepare(row_identity; have = (:rows, :target, :weight),
+                                want = :total, bound = (; rows = labels, target = a))
+                module_text = ReactiveKernels.js_source(bound; types = (; weight = Int))
+                o = only(js_run(module_text, :kernel, [(2,)]))
+                @test o.error === nothing && o.value === bound(2) === 2n
+                @test occursin("for (", module_text)
+                # Repeated rows get an extra multiplicity factor from n = 2.
+                n > 1 && push!(bodies, replace(module_text, r"(?m)^const _rk_bound_.*\n\n" => ""))
             end
             @test all(==(first(bodies)), bodies)
-            @test occursin("for (", first(bodies))
         end
 
         @testset "Float64 identity compares all bits, isequal groups NaNs" begin
