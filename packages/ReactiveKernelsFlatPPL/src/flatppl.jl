@@ -135,7 +135,8 @@ function packed_matrix(ctx, x, rows, cols)
     Base.Checked.checked_mul(m, k) == x.n || unsupported("incompatible reshape dimensions")
     T = Base.promote_op(reshape, argument_type(x), Int, Int)
     isconcretetype(T) && T <: AbstractMatrix{x.element} || unsupported("unknown reshape type")
-    stack_columns(ctx, x, check_size(ctx, rows), m, k, T)
+    count = standalone_step(ctx) ? fixed_length!(ctx, rows) : check_size(ctx, rows)
+    stack_columns(ctx, x, count, m, k, T)
 end
 stack_columns(ctx, x, rows, m, k, T) = haskey(ctx, :cell) ?
     stacked(gathered_columns!(ctx, x, rows), x, rows, m, k, T) : stack_columns(x, rows, m, k, T)
@@ -806,6 +807,9 @@ function call!(ctx, f, args; broadcast=false)
             unsupported(CELL_RANGE)
         end
         start, stop = args
+        if standalone_step(ctx) && !(step_size(ctx, start) && step_size(ctx, stop))
+            return step_range!(ctx, start, stop)
+        end
         all(x -> x.n === nothing && x.bounds !== nothing &&
                  first(x.bounds) == last(x.bounds), args) || unsupported("range $start:$stop")
         lo, hi = first(start.bounds), last(stop.bounds)
@@ -1675,6 +1679,29 @@ function packed_scan_axis!(ctx, xs, item, params, args)
     ctx.cell.actual[slot] = "[(indicesof(zeros($width)) .+ 1)]"
 end
 
+# The compiler knows the size of an array in the scan context, but not
+# the value of an integer field. Pass a shared range as an array.
+standalone_step(ctx) = haskey(ctx, :step) && !haskey(ctx, :cell)
+function step_size(ctx, n)
+    is_size(ctx, n) && return true
+    # Keep shape arithmetic such as length(x) - 1 inside the step.
+    source = get(ctx.values, n, nothing)
+    source isa Deferred && source.f === (-) && all(a -> step_size(ctx, a), source.args)
+end
+function step_range!(ctx, start, stop)
+    scope = ctx.step
+    bounds = map(x -> outside(ctx, scope, x), (start, stop))
+    any(isnothing, bounds) && unsupported("a scan step needs a range size fixed by array sizes, " *
+        "literals or integers shared by all steps")
+    series = call!(scope.parent, (:), bounds)
+    slot = findfirst(p -> last(p) == series, scope.passed)
+    if slot === nothing
+        slot = length(scope.passed) + 1
+        push!(scope.passed, "range$slot" => series)
+    end
+    rename(series, "ctx.$(first(scope.passed[slot]))")
+end
+
 function scan!(ctx, op, step, args)
     RK._scan_has_history(op) && return history_scan!(ctx, op, step, args)
     shared = RK._scan_shared_parameters(op)
@@ -1715,6 +1742,16 @@ function scan!(ctx, op, step, args)
                       a isa MatrixSlices ? series_arg(a, item) :
                       a isa MatrixTerm ? MatrixTerm("ctx.arg$j", a.rows, a.cols, a.julia_type, nothing) :
                       j in shared ? formal_arg(ctx, inner, a, "ctx.arg$j") : step_arg(ctx, inner, a, item))
+    end
+    if !haskey(ctx, :cell)
+        outer = IdDict{Term,Term}()
+        for j in shared
+            args[j] isa Term && (outer[params[j]] = args[j])
+        end
+        for (field, x) in passed
+            x isa Term && (outer[rename(x, "ctx.$field")] = x)
+        end
+        inner = merge(inner, (; step=(; parent=ctx, shared=outer, passed)))
     end
     before = length(ctx.definitions)
     state, output = body!(inner, step, params)

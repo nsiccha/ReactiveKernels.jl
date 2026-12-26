@@ -5781,6 +5781,45 @@ end
     check(part, (; modes=[7, 1, 2], x=[0.4, 0.7]), (; modes=[7, 2, 2], x=[0.4, 0.7, 0.1, 0.2]))
 end
 
+@kernel prefix_steps(m::Int, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:m])
+        (y, y)
+    end
+end
+@kernel longer_steps(m::Int, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:(m + 1)])
+        (y, y)
+    end
+end
+@kernel product_steps(n::VI, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:prod(n)])
+        (y, y)
+    end
+end
+@kernel varying_steps(ns::VI, x::V) = begin
+    out = scan(ns; init=0.0) do c, n
+        y = c + sum(x[1:n])
+        (y, y)
+    end
+end
+@testset "A range shared by all scan steps" begin
+    x, z = [0.3, 0.4, 0.5, 0.9], [1.0, 2.0, 0.4]
+    for k in (prefix_steps, longer_steps, product_steps)
+        d(m) = k === product_steps ? (; n=m == 2 ? [1, 3] : [m], x, z) : (; m, x, z)
+        text = check(k, d(1), d(2), (; d(3)..., z=[0.6]))
+        @test count("scan(", text) == 1
+        @test occursin("ctx.range", text)
+        @test !occursin("zeros(ctx.", text)
+        @test_throws "index outside" emit(k, d(5))
+    end
+    for ns in ([2, 2], [1, 2])
+        @test_throws "range size" emit(varying_steps, (; ns, x))
+    end
+end
+
 @kernel part_size(modes::VI, x::V) = begin
     out = sum(x[1:prod(modes[1:2])])
 end
