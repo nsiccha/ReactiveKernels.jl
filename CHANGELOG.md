@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.372
+
+- `data_split` now prepares data-only matrices built from the fields of a
+  named tuple unpacked with `(a, b) = record`. It also handles unused trailing
+  fields in plain and named tuples. Previously the split could miss the
+  matrix or fail while inspecting a generated function.
+
 ## 0.2.371
 
 - With `--compiled-modules=no`, a helper can now write into its copy of a view
