@@ -1,0 +1,4 @@
+test/test_stateful.jl
+test/test_reactive_nonallocating.jl
+test/test_prepare_into.jl
+test/test_graph_binding_copies.jl

@@ -1,0 +1,17 @@
+packages/ReactiveKernelsFlatPPL/test/test_flatppl_source.jl
+test/test_jax_slot_buffers.jl
+test/test_lowered_value_parity.jl
+test/test_stable_one_number.jl
+test/test_stable_rewrites_nonallocating.jl
+test/test_jax_grouped_rowdot.jl
+packages/ReactiveKernelsJS/test/test_js_functions.jl
+test/test_jax_guarded_log_scales.jl
+test/test_jax_index_ranges.jl
+test/test_jax_table_expm.jl
+test/test_procedure_together.jl
+test/test_plate_reverse_direct_reads.jl
+test/test_nonallocating_loop_sizes.jl
+test/test_declared_output_types.jl
+test/test_nonallocating_reduced_broadcasts.jl
+test/test_nonallocating_outer_products.jl
+test/test_reuse_with_mutating_functions.jl

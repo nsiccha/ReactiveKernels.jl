@@ -1,0 +1,2 @@
+packages/ReactiveKernelsWGSL/test/test_wgsl.jl
+packages/ReactiveKernelsCpp/test/test_cpp_array_identity.jl

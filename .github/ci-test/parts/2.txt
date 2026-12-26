@@ -1,0 +1,14 @@
+test/test_precompiled_prepared.jl
+test/test_jax_record_plates.jl
+test/test_nonallocating_loop_order.jl
+test/test_jax_scalar_rules.jl
+test/test_jax_source_control.jl
+test/test_jax_checked_rules.jl
+test/test_jax_named_ranges.jl
+test/test_statistics_region_kept_arm.jl
+test/test_jax_cell_products.jl
+test/test_jax_join.jl
+test/test_jax_loop_checks.jl
+packages/ReactiveKernelsDistributionKernels/test/test_probit_inputs.jl
+test/test_nonallocating_dense_arithmetic.jl
+test/test_nonallocating_init.jl
