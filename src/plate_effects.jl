@@ -4,6 +4,18 @@
 # condition. The generated answer keeps inference dependencies so later method
 # definitions invalidate it, just as they invalidate an ordinary caller.
 
+# `f(args...)` for a function `f` of Julia's compiler, run as Julia itself runs
+# its compiler: in the world that code was built in (`Core.Compiler.return_type`
+# does the same). A direct call runs it in the present world instead. There,
+# packages have added methods to functions it uses (`!=`, `>`, `convert`,
+# interpreters of their own), so Julia compiled its whole type inference again
+# for the first such call of a process: 9.6 s on Julia 1.13 beside SLEEFPirates,
+# 0.2 s this way. The world inference answers for is the interpreter's own.
+function _in_compiler_world(@nospecialize(f), @nospecialize(args...))
+    call = Any[f, args...]
+    ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), call, length(call))
+end
+
 # Effects of the one method the concrete `signature` selects in `world`, with
 # its method instance and the worlds the lookup holds for; `nothing` where
 # that is not established.
@@ -12,15 +24,17 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
                                   allow_type::Bool = false)
     _all_of(allow_type ? Base.isdispatchelem : isconcretetype, signature.parameters) || return nothing
     interp = Core.Compiler.NativeInterpreter(world)
-    found = Core.Compiler.findall(signature, Core.Compiler.method_table(interp))
+    found = _in_compiler_world(Core.Compiler.findall, signature,
+                               Core.Compiler.method_table(interp))
     (found === nothing || found === missing) && return nothing
     lookup = VERSION < v"1.11" ? found.matches : found
     (length(lookup.matches) == 1 && !lookup.ambig) || return nothing
     match = only(lookup.matches)::Core.MethodMatch
     match.fully_covers || return nothing
-    frame = Core.Compiler.typeinf_frame(interp, match.method, match.spec_types,
-                                        match.sparams, true)
+    frame = _in_compiler_world(Core.Compiler.typeinf_frame, interp, match.method,
+                               match.spec_types, match.sparams, true)
     frame === nothing && return nothing
+    frame = frame::Core.Compiler.InferenceState
     method = Core.Compiler.specialize_method(match)
     effects = frame.ipo_effects
     nothrow = Core.Compiler.is_nothrow(effects)
@@ -30,7 +44,8 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
         # 1.10's whole-call effects can retain the earlier checked-read result.
         # Ask the compiler's statement analysis about that optimized code;
         # no read is executed and no array implementation is assumed here.
-        ir = Core.Compiler.inflate_ir(frame.src, method)
+        ir = _in_compiler_world(Core.Compiler.inflate_ir, frame.src,
+                                method)::Core.Compiler.IRCode
         # Newer IR retains disabled bounds-check blocks until code generation.
         # Resolve only the checks already disabled by inlining, unless the
         # process forces them on; compiler compaction removes their dead arms.
@@ -42,12 +57,12 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
                     Core.Compiler.setindex!(statement, Core.Const(false), :type)
                 end
             end
-            ir = Core.Compiler.compact!(ir, true)
+            ir = _in_compiler_world(Core.Compiler.compact!, ir, true)::Core.Compiler.IRCode
         end
         lattice = Core.Compiler.optimizer_lattice(interp)
         nothrow = _all_of(ir.stmts) do statement
-            last(Core.Compiler.stmt_effect_flags(
-                lattice, statement[:inst], statement[:type], ir))
+            last(_in_compiler_world(Core.Compiler.stmt_effect_flags,
+                lattice, statement[:inst], statement[:type], ir)::Tuple)::Bool
         end
     end
     frame_worlds = hasfield(typeof(frame), :valid_worlds) ?

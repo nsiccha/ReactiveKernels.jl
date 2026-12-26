@@ -11,8 +11,11 @@ A procedure that cannot be built, checked, transformed or printed.
 """
 struct ProcedureError <: Exception
     message::String
+    # No default constructor for any value: it converts to `String`, which other
+    # packages extend, and a caller with an untyped message is compiled again.
+    ProcedureError(message::String) = new(message)
 end
-ProcedureError(parts...) = ProcedureError(string(parts...))
+ProcedureError(parts...) = ProcedureError(string(parts...)::String)
 Base.showerror(io::IO, e::ProcedureError) = print(io, "ProcedureError: ", e.message)
 
 """

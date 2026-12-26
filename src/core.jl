@@ -3103,8 +3103,15 @@ end
 # `any(f, want)` reached LinearAlgebra's `any` of a transposed matrix, so
 # SparseArrays' `_any` for its matrices, loaded with RKPPL, invalidated the
 # image's `_kernel_constructed_endpoint` (todo 0rb1oyw).
-Base.@nospecializeinfer _value_vector(@nospecialize(vs)) =
-    collect(Value, _value_iter(vs))::Vector{Value}
+# A loop: `collect` also asks the untyped list for its `IteratorSize`, which
+# SparseArrays extends.
+Base.@nospecializeinfer function _value_vector(@nospecialize(vs))
+    list = Value[]
+    for v in _value_iter(vs)
+        push!(list, v::Value)
+    end
+    list
+end
 
 Base.@nospecializeinfer function _bound_list(@nospecialize(bound))
     bound isa Tuple && nfields(bound) > 0 || return bound

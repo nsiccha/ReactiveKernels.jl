@@ -2,6 +2,8 @@
 # numerical transfer rules; this layer only resolves source bindings and
 # translates Julia's call/index/broadcast syntax. No user function is run.
 
+# ReactiveKernelsPPL adds a method for its own callees, so callers dispatch
+# here at run time (`_runtime_call`).
 function _metadata_callable(callee, mod::Module, shadowed)
     callee isa GlobalRef && return isdefined(callee.mod, callee.name) ?
         getglobal(callee.mod, callee.name) : nothing
@@ -37,12 +39,12 @@ function _call_metadata(ex::Expr, args::Vector{OutputSignatures.ValueInfo},
     elseif ex.head === :call && !isempty(ex.args)
         callee = ex.args[1]
         if callee isa Symbol && _is_broadcast_operator(callee)
-            _metadata_callable(Symbol(String(callee)[2:end]), mod, shadowed), true
+            _runtime_call(_metadata_callable, Symbol(String(callee)[2:end]), mod, shadowed), true
         else
-            _metadata_callable(callee, mod, shadowed), false
+            _runtime_call(_metadata_callable, callee, mod, shadowed), false
         end
     elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
-        _metadata_callable(ex.args[1], mod, shadowed), true
+        _runtime_call(_metadata_callable, ex.args[1], mod, shadowed), true
     else
         return unknown("no call syntax")
     end
