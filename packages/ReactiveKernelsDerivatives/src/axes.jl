@@ -238,9 +238,12 @@ function over_axes!(w::Sweep, s, x, c)
     c = with_bits!(b, eltype(b.types[x]), c)
     if b.types[x] <: AbstractVector
         solved = solved_row_sums!(b, eltype(b.types[x]), c)
-        return solved === nothing ? write!(b, row_sums, c) : first(solved)
+        solved === nothing || return first(solved)
+        # The core gives no buffer to an array that another function than `sum` turns into the
+        # result of a statement with a loop: `row_sums` might hand it back.
+        return w.inside === nothing ? write!(b, row_sums, c) : write!(b, vec, write!(b, totals_of_rows, c))
     end
-    b.types[x] <: RowVector ? write!(b, column_sums, c) :
+    b.types[x] <: RowVector ? w.inside === nothing ? write!(b, column_sums, c) : write!(b, vec, write!(b, totals_of_columns, c)) :
         write!(b, kind === :column ? totals_of_rows : totals_of_columns, c)
 end
 # Without a dot a row stays one: `2 * y'` is `(2 * y)'`, and `y' + z'` is `(y + z)'`. Of

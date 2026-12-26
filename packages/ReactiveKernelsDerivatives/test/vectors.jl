@@ -460,6 +460,54 @@ end
 end
 
 # --- refused ---
+# A list of indices that is written into after `v = x[k]`: `x[k]` gives other entries on the way back.
+@kernel index_written_later(q::V, y::V, x::V) = begin
+    lp::Float64 = begin
+        k, c = collect(1:length(q)), 0.0
+        for a in y
+            v = x[k]
+            c = tanh(c * a + sum(v .* q))
+            k[1] = 2
+        end
+        c
+    end
+end
+# And one that the pass computes: computed again, it would lack the write.
+@kernel index_computed_then_written(q::V, y::V, x::V, j::Vector{Int}) = begin
+    lp::Float64 = begin
+        c = 0.0
+        for a in y
+            k = j .+ 0
+            k[1] = 2
+            v = x[k]
+            c = tanh(c * a + sum(v .* q))
+        end
+        c
+    end
+end
+# These two are right: the list is at rest in the loop, and a single index is kept.
+@kernel index_at_rest(q::V, y::V, x::V) = begin
+    lp::Float64 = begin
+        k, c = collect(1:length(q)), 0.0
+        k[1] = 2
+        for a in y
+            v = x[k]
+            c = tanh(c * a + sum(v .* q))
+        end
+        c
+    end
+end
+@kernel entry_of_a_computed_index(q::V, y::V, x::V, j::Vector{Int}) = begin
+    lp::Float64 = begin
+        c = 0.0
+        for a in y
+            k = j .+ 0
+            k[1] = 2
+            c = tanh(c * a + x[k[1]] * q[1] + x[k[2]] * q[2])
+        end
+        c
+    end
+end
 
 @kernel grows(q::V, y::V) = begin
     lp::Float64 = begin
@@ -1203,6 +1251,16 @@ end
     @test value ≈ 10 * 2.5 * 0.25 && slope ≈ 20 * 2.5 .* [0.3, 0.4]
 end
 
+@testset "vectors: a list of indices that is written into, $name" for name in (:index_at_rest, :entry_of_a_computed_index)
+    kernel = getfield(VK, name)
+    ours, density = prepare(gradient_kernel(kernel; active = :q, want = :lp)), prepare(extract(kernel; want = :lp))
+    for y in (Float64[], [1.5], [1.5, 0.5, -0.4])
+        args = ([0.5, 0.8], y, [0.3, -0.7], [1, 1])[1:length(kernel.have_names)]
+        value, slope = ours(args...)
+        @test vectors_near(value, density(args...), 1e-13) && vectors_near(slope, vectors_central(density, args, 1), 1e-6)
+    end
+end
+
 @testset "vectors: what is refused, and why" begin
     message(kernel) = try
         gradient_kernel(kernel; active = :q, want = :lp)
@@ -1216,6 +1274,9 @@ end
         @test occursin("another value may share", message(kernel))
     end
     @test occursin("hands on", message(VK.entry_of_carried))
+    for kernel in (VK.index_written_later, VK.index_computed_then_written)
+        @test occursin("needs a Vector{Float64} from every pass", message(kernel))
+    end
     for kernel in (VK.made_and_filled, VK.copied_and_changed, VK.shows_a_work_array)
         @test occursin("hand on a copy", message(kernel))
     end
