@@ -111,7 +111,7 @@ _py_names(code::AbstractString) = (m.match for m in eachmatch(r"[A-Za-z_][A-Za-z
 # `np.stack([r, s])` copies the rows of a Julia vector that holds `r` and `s` themselves,
 # also where a list is made of its entries. A view of a list reads the list itself, whatever
 # its positions are made of.
-_host_stacks(code::AbstractString) = occursin(r"\b(?:j?np\.stack|_rk_array_rows)\(", code) &&
+_host_stacks(code::AbstractString) = occursin(r"\b(?:j?np\.stack|_rk_array_rows_np)\(", code) &&
     !occursin(r"^_RKListView[A-Za-z_0-9]*\([A-Za-z_][A-Za-z_0-9]*, ", code)
 # The names in `code` of arrays that NumPy copies there: those it stacks, and a Python list
 # that is read as an array.
@@ -290,14 +290,14 @@ _host_dtype(@nospecialize(E)) = E === Char ? "np.uint32" : E isa Type && E <: Bo
 _host_is_numeric_array(@nospecialize(T)) = _stored_array(T) && !_jax_ragged(T) &&
     eltype(T) isa Type && eltype(T) <: Number
 
-# A module-level helper's NumPy twin, `<name>_np`.
+# A module-level helper's NumPy twin, `<name>_np`, which calls itself by that name too.
 function _host_helper!(ctx::_JaxContext, name::AbstractString, text::AbstractString)
     host = name * "_np"
     key = (:helper, host)
     haskey(ctx.mod.helper_names, key) && return host
     ctx.mod.helper_names[key] = host
     push!(ctx.mod.used, host)
-    renamed = replace(text, Regex("\\bdef " * name * "\\(") => "def " * host * "(")
+    renamed = replace(text, Regex("\\b" * name * "\\(") => host * "(")
     push!(ctx.mod.helpers, _host_helper_text(ctx, rstrip(renamed)))
     host
 end
@@ -1516,17 +1516,6 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     ctx.locals[s] = _PyVal(name, v.T, true)
 end
 
-# The same before a loop that writes into `s`. A name that shares the array now need not where
-# the loop writes, as in `w = v .+ 1; v = w; v[1] = 0.0`: then the store there is checked alone.
-_host_own_ahead!(ctx::_JaxContext, s::Symbol) =
-    try
-        _host_own!(ctx, s)
-        true
-    catch e
-        e isa JAXEmissionError || rethrow()
-        false
-    end
-
 # `v` as an array like `target` stores it. NumPy cuts off what an array of integers
 # does not hold, where Julia throws an InexactError.
 function _host_held(ctx::_JaxContext, target::_PyVal, v::_PyVal)
@@ -1850,7 +1839,7 @@ function _host_grown_target!(ctx::_JaxContext, f, ex)
     s, c = _host_target(ctx, ex)
     c.T isa Type && c.T <: AbstractSet && return c
     # `push!(f(), 2.0)` with `f = () -> v`: a function returns a list as an array.
-    read = match(r"^(?:np\.asarray|_rk_array_rows)\(([A-Za-z_][A-Za-z_0-9]*)(?:, [^()]*)?\)$", c.code)
+    read = match(r"^(?:np\.asarray|_rk_array_rows_np)\(([A-Za-z_][A-Za-z_0-9]*)(?:, [^()]*)?\)$", c.code)
     s === nothing && read !== nothing && _host_listed(ctx, read[1]) &&
         _jax_error("`", f, "` onto `", ex, "`, a vector that another name has too, has no host translation: use that name", _jax_where(ctx))
     _host_grows!(ctx, ex, c.code)
@@ -1904,12 +1893,11 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
             _jax_translation_only(v) && continue
             # `c = pi` and another number in a later pass: one text reads both.
             _jax_is_constant(v) && (v = ctx.locals[s] = _PyVal(v.code, v.T, v.static, "", "", 0, _JaxSometimesIrrational()))
-            stored = s in written && !(v.T isa Type && v.T <: AbstractDict)
             if s in nested
                 _host_own_deep!(ctx, s)
-            elseif stored && conditional
+            elseif s in written && !(v.T isa Type && v.T <: AbstractDict)
                 _host_own!(ctx, s)
-            elseif !(stored && _host_own_ahead!(ctx, s)) && !(v.code in ctx.host.frame)
+            elseif !(v.code in ctx.host.frame)
                 name = _host_name!(ctx, s)
                 _jax_emit!(ctx, name * " = " * v.code)
                 v.code in ctx.host.lists && push!(ctx.host.lists, name)
@@ -2323,7 +2311,7 @@ function _host_loop!(ctx::_JaxContext, specs, body, wanted, inner)
     end
     numbers = filter(s -> _host_is_numeric_array(ctx.locals[s].T), read)
     for s in sort!(collect(_host_written_names(ctx, body, numbers)))
-        s in numbers && _host_own_ahead!(ctx, s)
+        s in numbers && _host_own!(ctx, s)
     end
     names = Dict{String,Symbol}(ctx.locals[s].code => s for s in sort!(collect(read)))
     kinds(code) = Set{Symbol}(k for (k, held) in ((:own, h.safe), (:deep, h.deep), (:list, h.lists)) if code in held)
