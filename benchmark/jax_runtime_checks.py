@@ -4,8 +4,8 @@ Run with a Python containing JAX and its CUDA plugin:
     python benchmark/jax_runtime_checks.py
 
 Each case starts a fresh process: JAX reads platform settings at initialization.
-This isolates the exact emitted helper from src/jax.jl; it is not a full model
-emission or a performance benchmark. No Julia environment is needed.
+This runs the helper from packages/ReactiveKernelsJAX/src/jax.jl in isolation.
+No Julia environment is needed.
 """
 
 import argparse
@@ -33,9 +33,10 @@ def probe(case):
 
     platform = "cpu" if case == "cpu" else "gpu"
     device = jax.devices(platform)[0]  # Require the requested device explicitly.
-    source = (Path(__file__).resolve().parents[1] / "src" / "jax.jl").read_text()
+    package = Path(__file__).resolve().parents[1] / "packages" / "ReactiveKernelsJAX"
+    source = (package / "src" / "jax.jl").read_text()
     helper = source.split('const _JAX_CHECK = """\n', 1)[1].split('\n"""', 1)[0]
-    namespace = {"jax": jax, "jnp": jnp}
+    namespace = {"jax": jax, "jnp": jnp, "ArrayLike": jax.typing.ArrayLike}
     exec(compile(helper, "RK emitted _rk_check", "exec"), namespace)
     check = namespace["_rk_check"]
 
