@@ -15,7 +15,12 @@ function verdict_of_a_write(read, write, called)
     m, line = a_module(), string("(x = 1.0 .* q; ", replace(read, "W" => write), ")")
     foreach(h -> Core.eval(m, h), HELPERS)
     called && Core.eval(m, Meta.parse("called(q) = $line"))
-    verdict(a_kernel(m, called ? "called(q)" : line)...)
+    # The core itself refuses `(y = (x, q); y[1][1] = 2.0; 1.0)`, since `y[1]` can be the input `q`.
+    made = try a_kernel(m, called ? "called(q)" : line) catch e
+        e isa LoadError && e.error isa ArgumentError || rethrow()
+        return :refused
+    end
+    verdict(made...)
 end
 # An operand before the write gives `x` a second name.
 const NAMED_BEFORE = ["sum((3.0 .* x .+ sum((u = x; u)) .+ W) .* q)", "sum((3.0 .* x .+ (u = x; 1.0) .+ W) .* q)", "sum(muladd.(3.0 .* x, (u = x; 1.0), W) .* q)", "sum(((u = x; 1.0) .* (3.0 .* x .+ W)) .* q)",
