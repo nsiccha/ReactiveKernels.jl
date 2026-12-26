@@ -556,6 +556,18 @@ end
     total = sum(abs2, slope(q, data)[2])
     out = q isa Vector ? total : -1.0
 end
+@kernel level_1(q::V, data::V, on::Bool) = begin
+    out = on ? slope(q, data)[1] + asking_without_slope(q) : 0.0
+end
+@kernel level_2(q::V, data::V, on::Bool) = begin
+    out = on ? slope(q, data)[1] + level_1(q, data, on) + asking_without_slope(q) : 0.0
+end
+@kernel level_3(q::V, data::V, on::Bool) = begin
+    out = on ? slope(q, data)[1] + level_2(q, data, on) + asking_without_slope(q) : 0.0
+end
+@kernel calls_levels(q::V, data::V, on::Bool) = begin
+    out = on ? level_3(q, data, on) : 0.0
+end
 @kernel joined_in_one(q::V, data::V, list::Vector{V}) = begin
     out = begin
         value = slope(q, data)[1]
@@ -625,6 +637,52 @@ end
         @test in_storage(p) == alone
         same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
     end
+    # A step whose code stays ordinary Julia calls the child as it is, without a form of its
+    # own: a function with a name inside, a `try`, and `push!` beside another function.
+    @kernel asking_in_code(q::V, data::V, on::Bool) = begin
+        local_function = begin
+            f(x) = asking_in_one(x, data) + 1.0
+            f(q)
+        end
+        tried = begin
+            try
+                asking_in_one(q, data)
+            catch
+                -5.0
+            end
+        end
+        pushed = begin
+            found = Float64[]
+            push!(found, asking_in_one(q, data))
+            sum(map(x -> 2x, found))
+        end
+        pushed_deeper = begin
+            found = Float64[]
+            push!(found, asking_deeper(q, data, on))
+            sum(map(x -> 2x, found))
+        end
+        lifted = begin
+            f = x -> asking_in_one(x, data) + 1.0
+            f(q)
+        end
+    end
+    for (want, alone) in ((:local_function, false), (:tried, false), (:pushed, false), (:pushed_deeper, false), (:lifted, true))
+        p = method(asking_in_code, [:q => V, :data => V, :on => Bool], want; types = types(want))
+        @test in_storage(p) == alone
+        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+    end
+    # The form of a child in a child is made once. Made again for every kernel around it,
+    # one more level took several times as long.
+    p = method(calls_levels, [:q => V, :data => V, :on => Bool], :out; types = types(:out))
+    @test in_storage(p)
+    same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+    known, prepared = IdDict{Any,Any}(), KernelCallee(calls_levels; want = :out).prepared
+    @test ReactiveKernels._asks_for_a_type(prepared, known) === nothing
+    # The three levels and what the first asks.
+    children() = Dict(k => v for (k, v) in known if first(k isa Tuple ? k : (k,)) isa ReactiveKernels._KernelSourceOp)
+    before = children()
+    ReactiveKernels._DeviceKernel(prepared, known)
+    @test length(before) == 4 && children() == before
     # The gradient of a kernel that calls such a one is ordinary Julia's.
     @kernel calls_asking(q::V, data::V, on::Bool) = begin
         out = on ? asking_in_one(q, data) : 0.0
