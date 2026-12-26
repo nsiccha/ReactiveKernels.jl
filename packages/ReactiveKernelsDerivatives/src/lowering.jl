@@ -467,8 +467,8 @@ function lower_read!(b::Builder, s::Scope, args)
     why === nothing || refuse("an index", why)
     # An entry of a vector that a loop carries is one of the matrix that all of them are in.
     column = column_of(b, array)
-    column === nothing || length(index) != 1 || !(atom_type(b, only(index)) <: Integer) || atom_type(b, only(index)) === Bool ||
-        return write!(b, getindex, column[1], only(index), column[2])
+    column === nothing || length(index) != ndims(atom_type(b, array)) || !all(i -> (T = atom_type(b, i); T <: Integer && T !== Bool), index) ||
+        return write!(b, getindex, column[1], index..., column[2])
     read_at!(b, array, index...)
 end
 with_end(x, array, k, n) = x

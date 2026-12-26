@@ -349,12 +349,14 @@ function array_rule!(w::Sweep, f::Beside, s::Statement, c)
     before = 0
     for x in s.args
         T = atom_type(b, x)
-        # One column or row, or as many as the array has when the gradient runs.
-        count = T <: Union{Number,axis == 2 ? AbstractVector : RowVector} ? 1 :
+        # One column or row, or as many as the array has when the gradient runs. A matrix with one
+        # row, such as `permutedims(v)`, is not asked: a loop would have to keep it for that.
+        single = T <: Union{Number,axis == 2 ? AbstractVector : RowVector}
+        count = single || T <: AbstractMatrix && axes_of(b, x) === (axis == 2 ? :column : :row) ? 1 :
             T <: AbstractVector ? write!(b, length, x) : write!(b, size, x, axis)
         upto = plus(before, count)
         if is_active(b, x)
-            place = count === 1 ? upto : write!(b, (:), plus(before, 1), upto)
+            place = single ? upto : write!(b, (:), plus(before, 1), upto)
             across = T <: Union{Number,axis == 2 ? RowVector : AbstractVector} ? 1 : GlobalRef(Base, :(:))
             part = is_number(atom_type(b, c)) ? c :
                 write!(b, getindex, c, (b.types[s.name] <: AbstractVector ? (place,) : axis == 2 ? (across, place) : (place, across))...)

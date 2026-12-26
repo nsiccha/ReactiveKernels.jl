@@ -18,7 +18,7 @@ function scan!(b::Builder, r::Recipe, inputs)
             refuse("a scan with a loop in its step")
     end
     seed, each, shared = first(inputs), inputs[scan.each], inputs[scan.shared]
-    all(a -> atom_type(b, a) <: Union{Number,AbstractVector{<:Number}}, leaves(seed)) || refuse("a scan that carries a ", atom_type(b, seed))
+    all(a -> atom_type(b, a) <: Union{Number,AbstractVector{<:Number},Matrix{<:Number}}, leaves(seed)) || refuse("a scan that carries a ", atom_type(b, seed))
     scan.includes_init && is_array(atom_type(b, seed)) && refuse("a scan with `include_init` that carries a vector")
     scan.includes_init && seed isa Parts && refuse("a scan with `include_init` that carries a tuple")
     region_of!(b, Any[only_name(r)]) do inner

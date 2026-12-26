@@ -853,6 +853,48 @@ end
 @kernel column_and_row(q::M, y::V) = begin
     lp::Float64 = sum(q[:, 2] .* q[:, 1]) + sum(q[:, 3]) + sum(abs2, q[1, :]) * y[1]
 end
+# --- a matrix that a loop carries -----------------------------------------------------------
+# The last rows, newest first: `m[d, :]` is the row of `d` passes ago.
+@kernel shifts_rows(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m = w .* q'
+        s = 0.0
+        for t in 1:length(y)
+            now = transpose(m) * w .* y[t]
+            s += sum(now .* m[1, :])
+            m = vcat(permutedims(now), m[1:end-1, :])
+        end
+        s + sum(m)
+    end
+end
+@kernel scales_a_matrix(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m = w .* q'
+        for t in 1:length(y)
+            m = m .* y[t] .+ m[1, 1]
+        end
+        sum(abs2, m)
+    end
+end
+@kernel moves_two(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m, v = w .* q', w .* q[1]
+        for t in 1:length(y)
+            v = m * q .+ v .* y[t]
+            m = m .+ v .* q'
+        end
+        sum(m) + sum(v)
+    end
+end
+@kernel turns_over(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m = w .* q'
+        for t in 1:length(y)
+            m = permutedims(m) .* y[t]
+        end
+        sum(m .* m)
+    end
+end
 end
 
 const VK = VectorKernels
@@ -868,7 +910,11 @@ const VECTORS = [
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
-        for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)]
+        for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)];
+    [(k, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2,
+            cos.(vectors_series(k === VK.turns_over ? m : m + 1))))
+        for k in (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over)
+        for active in (:q, :y, :w)]
 ]
 vectors_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))
@@ -957,6 +1003,14 @@ end
         # No column is copied in a pass, only one that leaves the statement.
         @test !occursin(r"= \w+\[:, [a-z]", source(kernel))
     end
+end
+
+@testset "vectors: a matrix of another size in the next pass" begin
+    of(kernel) = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+    args = ([0.4, 0.3], [0.5], [0.2, 0.7, 0.1])
+    @test_throws DimensionMismatch of(VK.turns_over)(args...)
+    # A row where a column was has as many numbers.
+    @test_throws DimensionMismatch of(VK.turns_over)([0.4], [0.5], [0.2, 0.7, 0.1])
 end
 
 @testset "vectors: a write of another size" begin

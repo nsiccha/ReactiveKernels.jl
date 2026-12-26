@@ -19,7 +19,7 @@ Sweep(b::Builder, inside = nothing) =
 give!(w::Sweep, x, ::Nothing) = nothing
 function give!(w::Sweep, x, c)
     column = is_active(w.b, x) ? column_of(w.b, x) : nothing
-    column === nothing || return give_entry!(w, column[1], c, Any[ALL_ROWS, column[2]])
+    column === nothing || return give_entry!(w, column[1], c, column_index(w.b, x, column[2]))
     is_active(w.b, x) && w.inside !== nothing && x in w.inside.shadows.written && return give_written!(w, x, c)
     is_active(w.b, x) && push!(get!(Vector{Any}, w.whole, x), c)
     nothing
@@ -28,8 +28,8 @@ function give_entry!(w::Sweep, x, c, index::Vector{Any})
     is_active(w.b, x) || return
     w.inside !== nothing && is_update(c) && return update_now!(w, x, c, index)
     # Entries of a vector that a loop carries are entries of the matrix that all of them are in.
-    column = length(index) == 1 ? column_of(w.b, x) : nothing
-    column === nothing || return give_entry!(w, column[1], c, Any[only(index), column[2]])
+    column = length(index) == ndims(atom_type(w.b, x)) ? column_of(w.b, x) : nothing
+    column === nothing || return give_entry!(w, column[1], c, Any[index; column[2]])
     if is_shadowed(w, x)
         one = all(i -> atom_type(w.b, i) <: Integer, index)
         push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))
@@ -622,7 +622,7 @@ function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statem
     if types == [Colon]
         atom_type(b, x) <: AbstractVector || refuse("`x[:]` of a matrix")
         give!(w, x, c)
-    elseif length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
+    elseif is_columns(b, x) && length(types) == 3 || length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
             length(types) == 1 && atom_type(b, x) <: AbstractVector &&
             types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool ||
             length(types) == 2 && atom_type(b, x) <: Matrix &&
