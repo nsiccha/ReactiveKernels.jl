@@ -3,6 +3,7 @@ module FlatPPLWorkTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 import LinearAlgebra, LogExpFunctions, SpecialFunctions
 using ReactiveKernels: @kernel, plate, scan
 

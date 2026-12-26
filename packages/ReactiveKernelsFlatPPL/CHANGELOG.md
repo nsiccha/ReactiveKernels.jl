@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.10
+
+- **New:** a plate cell with a scan can read its own vector of positions
+  from a shared column of equal-length, nonempty integer vectors.
+
+## 0.1.9
+
+- `flatppl_source` now resolves a module used as a type parameter in a
+  recorded helper. A tag such as `Scope{MyModule, false}()` selects the
+  Julia method without adding an input to the FlatPPL program.
+
+## 0.1.8
+
+- **Fixed:** a standalone scan step can use `x[1:m]`, `x[1:(m + 1)]` and
+  `x[1:prod(n)]` for a shared integer or whole integer vector known at
+  compile time. FlatPPL previously rejected the size inside the step.
+
 ## 0.1.7
 
 - **Fixed:** a scalar helper without arguments translates as its expression.

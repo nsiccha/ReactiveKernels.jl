@@ -528,6 +528,10 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         push!(ctx.ownership.fresh, code)
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.built &&
         push!(ctx.ownership.built, code)
+    if T <: Array && isempty(child.returns)
+        origin = _cpp_array_origin(child, value.code)
+        origin === nothing || (ctx.ownership.views.origins[code] = origin)
+    end
     _CppValue(code, T, owned, isempty(child.returns) ? _cpp_char_literal(value) : nothing)
 end
 
@@ -717,7 +721,7 @@ end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
 function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, built = false, returned = ())
-    (; writes, copies) = _cpp_function_views(ctx, params, returned)
+    (; writes, copies, forwarded) = _cpp_function_views(ctx, params, returned)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
     body = join("  " .* _cpp_with_rule_slots([_cpp_error_check(returned); lines]), "\n")
@@ -726,7 +730,7 @@ function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, buil
     name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
     helpers.functions[length(helpers.definitions)] = name
     _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
-    (; name, T, owned, fresh, built, writes, copies)
+    (; name, T, owned, fresh, built, writes, copies, forwarded)
 end
 # A call reads each argument once: a local holding storage alone stops
 # expiring there (`_cpp_pass_storage!`), and the function the signature chose
@@ -759,6 +763,12 @@ function _cpp_called(ctx, called, parameters)
     called.T === Nothing && return _cpp_effects!(ctx, _CppValue(code, Nothing))
     called.fresh && push!(ctx.ownership.fresh, code)
     called.built && push!(ctx.ownership.built, code)
+    if called.forwarded !== nothing
+        # Forward a known binding only. Repeating the same call text with
+        # an allocating argument evaluates that argument afresh each time.
+        origin = _cpp_array_origin(ctx, parameters[called.forwarded].code)
+        origin === nothing || (ctx.ownership.views.origins[code] = origin)
+    end
     _CppValue(code, called.T, called.owned)
 end
 # Only storage passes, so a scalar's call is one signature however it is read.
@@ -1577,6 +1587,7 @@ function _cpp_assign!(ctx, lhs, value)
     end
     lhs isa Symbol && value isa Function && return _cpp_bind_closure!(ctx, lhs, value)
     lhs isa Symbol && value isa _CppTransposed && return _cpp_bind_transposed!(ctx, lhs, value)
+    lhs isa Symbol && value isa _CppSlices && return _cpp_bind_slices!(ctx, lhs, value)
     value = _cpp_value(ctx, value)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     if lhs isa Expr && lhs.head === :(::)
@@ -1884,6 +1895,11 @@ function _cpp_branch_close!(ctx, slots, completing)
                 "it; copy it there, with `permutedims(x)` or `Matrix(transpose(M))`, to keep it"
             continue
         end
+        if any(v -> v isa _CppSlices, values)
+            ctx.unbound[name] = "is assigned a matrix slice or collection of slices in the arms of a " *
+                "conditional and read after it; a C++ local cannot store this view"
+            continue
+        end
         # `_cpp_assign!` binds only numerical values otherwise.
         values = _CppValue[values...]
         T = first(values).T
@@ -2058,6 +2074,11 @@ function _cpp_loop_signature(ex)
     (ex.head, ex.args[1], line === nothing ? nothing : body.args[line])
 end
 function _cpp_loop!(lower_once, ctx, ex)
+    # A comparison can precede the assignment whose result it reads on
+    # the next iteration. Discard such identities before lowering the body.
+    for code in _cpp_loop_roots(ctx, ex)
+        delete!(ctx.ownership.views.origins, code)
+    end
     loops = ctx.ownership.loops
     block(lowered) = (lowered isa Tuple ? last(lowered) : lowered).lines
     leaves = _cpp_leaves_loop(ex.args[2])
@@ -2692,7 +2713,7 @@ function _cpp_expr(ctx, ex)
         head = _cpp_expr(ctx, ex.args[1])
         # `T[x, y, …]` is Julia's typed vector literal, `getindex(T, x, y, …)`.
         head isa Type && return _cpp_vector_literal(ctx, ex.args[2:end], head)
-        head isa _CppTransposed && return _cpp_matrix_ref(ctx, head, ex.args[2:end])
+        head isa Union{_CppTransposed,_CppSlices} && return _cpp_matrix_ref(ctx, head, ex.args[2:end])
         head isa _CppCellRows && return _cpp_cell_ref(ctx, head, ex.args[2:end])
         array = _cpp_current(ctx, _cpp_value(ctx, head))
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
@@ -3218,7 +3239,7 @@ function _cpp_decided_isa(ctx, value, T, f)
     if f === isa && _cpp_singleton(typeof(value)) && !(value isa _CppSliceWrite)
         return _cpp_static_bool(value isa T)
     end
-    S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
+    S = value isa Union{Type,Function,_CppTransposed,_CppSlices} ? _cpp_operand_type(value) :
         _cpp_julia_type(_cpp_value(ctx, value).T)
     S <: T && return _cpp_static_bool(true)
     # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
@@ -3269,6 +3290,13 @@ function _cpp_call(ctx, f, args)
     if any(_cpp_record_operand, args)
         record = _cpp_record_call(ctx, f, args)
         record === nothing || return record
+    end
+    if (f === eachrow || f === eachcol) && length(args) == 1
+        return _cpp_slices(ctx, f, only(args))
+    end
+    if !isempty(args) && first(args) isa _CppSlices
+        read = _cpp_slices_call(ctx, f, args)
+        read === nothing || return read
     end
     if any(a -> a isa _CppTransposed, args)
         read = _cpp_transposed_call(ctx, f, args)
@@ -5249,6 +5277,7 @@ include("cpp_positions.jl")
 include("cpp_optional_index.jl")
 include("cpp_linalg.jl")
 include("cpp_transposed.jl")
+include("cpp_slices.jl")
 include("cpp_plate_cell.jl")
 include("cpp_matvec.jl")
 include("cpp_random.jl")
@@ -5303,6 +5332,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
                         "std::invalid_argument(\"RK input vector\")")
             _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(W)) * "> " * n * "{" * n * "_data, " * n * "_size};")
             push!(ctx.ownership.views.pointers, n)
+            ctx.ownership.views.origins[n] = _CppArrayOrigin(n, false)
         elseif W <: Union{AbstractFloat,Integer,Bool}
             push!(args, _cpp_type(W) * " " * n)
         else

@@ -99,6 +99,12 @@ _alike_before(T, i) = (F = fieldtype(T, i); F <: AbstractArray && ismutabletype(
 # method of its own, also within a tuple.
 _holds_handle(@nospecialize(T)) = T isa DataType && isbitstype(T) && !(T <: Number) &&
     _any_of(F -> F <: AbstractArray || _holds_handle(F), fieldtypes(T))
+# Whether an array of the entries of a view alone, at indices of the same types,
+# gives a view of the same type: a view with evenly spaced indices.
+# The generator below can call only methods already defined here.
+_compact_view(@nospecialize(T)) = T isa DataType && T <: SubArray && T.parameters[3] <: Array &&
+    _holds_no_array(eltype(T)) &&
+    _all_of(I -> I in (Int, UnitRange{Int}, StepRange{Int,Int}, Base.Slice{Base.OneTo{Int}}), fieldtypes(T.parameters[4]))
 @generated function _owned_part(x::T) where {T}
     result = _holds_no_array(T) && !_holds_handle(T) ? :x :
         T <: Array ? (_holds_no_array(eltype(T)) ? :(copy(x)) : :(_owned_elements(x))) :
@@ -108,11 +114,6 @@ _holds_handle(@nospecialize(T)) = T isa DataType && isbitstype(T) && !(T <: Numb
         _with_copies(T, i -> :(_owned_part(getfield(x, $i))))
     Expr(:block, Expr(:meta, :inline), result)
 end
-# Whether an array of the entries of a view alone, at indices of the same types,
-# gives a view of the same type: a view with evenly spaced indices.
-_compact_view(@nospecialize(T)) = T isa DataType && T <: SubArray && T.parameters[3] <: Array &&
-    _holds_no_array(eltype(T)) &&
-    _all_of(I -> I in (Int, UnitRange{Int}, StepRange{Int,Int}, Base.Slice{Base.OneTo{Int}}), fieldtypes(T.parameters[4]))
 _index_like(::Int) = 1
 _index_like(i::UnitRange{Int}) = 1:length(i)
 _index_like(i::StepRange{Int,Int}) = 1:1:length(i)

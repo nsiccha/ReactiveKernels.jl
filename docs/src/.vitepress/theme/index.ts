@@ -8,6 +8,7 @@ import 'virtual:mathjax-styles.css';
 // __DV_PLUGIN_COMPONENT_IMPORTS__
 
 import { enhanceAppWithTabs } from 'vitepress-plugin-tabs/client'
+import { setupVegaFigures } from './docsfits-figure' // copied by docs/make.jl
 
 import './style.css' // You could setup your own, or else a default will be copied.
 import './docstrings.css' // You could setup your own, or else a default will be copied.
@@ -70,6 +71,7 @@ export const Theme: ThemeConfig = {
     // and saved standalone documents outside this host.
     exposeDagLibraries()
     enhanceAppWithTabs(app);
+    setupVegaFigures(router);
 
     // Execute the scripts inside interactive `text/html` outputs (WGLMakie/Bonito, Plotly, …)
     // once their `<ClientOnly>` wrapper has mounted on the client. `mounted` fires on the

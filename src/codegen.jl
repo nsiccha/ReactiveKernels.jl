@@ -14757,6 +14757,18 @@ function _recipe_line(r::Recipe)
     "$outs = $(_opname(r.op))($ins)"
 end
 
+# A recipe for a message about the author's statement. The compiler names a
+# computed argument itself (`##kernel_argument#45`), which the source does not show.
+function _authored_recipe_line(r::Recipe)
+    line = _recipe_line(r)
+    name = string(first(r.outputs).name)
+    startswith(name, "##") && (line = chopprefix(line, name * " = "))
+    _authored_names(line)
+end
+# Code as text, with the author's part of each name that the compiler numbered:
+# `var"##total#45"` and `var"#i#4"` read `total` and `i`.
+_authored_names(text) = replace(text, r"var\"#+([^#\"]+)#\d+\"" => s"\1", r"##+([^#\s]+)#\d+" => s"\1")
+
 """
     explain(p::Plan) -> String
 

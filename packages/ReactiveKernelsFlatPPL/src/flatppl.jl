@@ -135,7 +135,8 @@ function packed_matrix(ctx, x, rows, cols)
     Base.Checked.checked_mul(m, k) == x.n || unsupported("incompatible reshape dimensions")
     T = Base.promote_op(reshape, argument_type(x), Int, Int)
     isconcretetype(T) && T <: AbstractMatrix{x.element} || unsupported("unknown reshape type")
-    stack_columns(ctx, x, check_size(ctx, rows), m, k, T)
+    count = standalone_step(ctx) ? fixed_length!(ctx, rows) : check_size(ctx, rows)
+    stack_columns(ctx, x, count, m, k, T)
 end
 stack_columns(ctx, x, rows, m, k, T) = haskey(ctx, :cell) ?
     stacked(gathered_columns!(ctx, x, rows), x, rows, m, k, T) : stack_columns(x, rows, m, k, T)
@@ -340,7 +341,7 @@ include("flatppl_shared.jl")
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
 # `read` translates the body. An arm of a branch passes its own reader.
-function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing, read=expr!)
+function source!(ctx, @nospecialize(f), @nospecialize(args), source=RK._NO_KERNEL_SOURCE; mod=nothing, read=expr!)
     # This reader moves a whole guard into a function. Inside an arm,
     # arm_call! does that and passes the condition of the arm along.
     if haskey(ctx, :history) && read === expr!
@@ -440,7 +441,7 @@ function argument_type(x::Term)
     isconcretetype(x.julia_type) || unsupported("unknown helper argument type")
     x.julia_type
 end
-function helper!(ctx, f, args; read=expr!)
+function helper!(ctx, @nospecialize(f), @nospecialize(args); read=expr!)
     types = Tuple(argument_type(x) for x in args)
     key = (f, types)
     key in ctx.active && unsupported("recursive helper $f")
@@ -546,7 +547,7 @@ end
 
 # A region of a derivative rule keeps the plan that its compiled body runs.
 const Prepared = Union{RK.PreparedKernel,RK._KernelPreparedChild,RK._RuleRegion}
-function prepared!(ctx, f, args; recipe=recipe!)
+function prepared!(ctx, @nospecialize(f), @nospecialize(args); recipe=recipe!)
     kernel = f isa RK._KernelPreparedChild ? f.kernel : f
     kernel.plan === RK._EXECUTION_PLAN && unsupported("discarded prepared plan")
     length(kernel.plan.want) == 1 || unsupported("prepared kernel needs one output")
@@ -565,7 +566,7 @@ number(ctx, f, ::Type{Float64}) = constant!(ctx, f(Float64))
 number(ctx, f, ::Type{Int}) = Term(string(f(Int)), Int, nothing, (f(Int), f(Int)))
 number(ctx, f, _) = unsupported("$f of a non-scalar value")
 
-function call!(ctx, f, args; broadcast=false)
+function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     f isa Constant && (f = f.value)
     f isa RK._TypeOperation && (f = RK._type_operation_type(f))
     is_materialize(f) && return only(args)
@@ -806,6 +807,9 @@ function call!(ctx, f, args; broadcast=false)
             unsupported(CELL_RANGE)
         end
         start, stop = args
+        if standalone_step(ctx) && !(step_size(ctx, start) && step_size(ctx, stop))
+            return step_range!(ctx, start, stop)
+        end
         all(x -> x.n === nothing && x.bounds !== nothing &&
                  first(x.bounds) == last(x.bounds), args) || unsupported("range $start:$stop")
         lo, hi = first(start.bounds), last(stop.bounds)
@@ -876,11 +880,11 @@ takes_values(f) = !RK._julia_own_module(parentmodule(typeof(f))) &&
 _flatppl_elementwise(ctx, f) = nothing
 const NOT_A_NUMBER = "divide(0.0, 0.0)"
 
-function scalar!(ctx, f, args; broadcast=false)
+function scalar!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     y = scalar_call!(ctx, f, args; broadcast)
     keeps_nonnegative(ctx, f, args) ? nonnegative!(ctx, y) : y
 end
-function scalar_call!(ctx, f, args; broadcast=false)
+function scalar_call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     n = axis(args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
@@ -987,7 +991,7 @@ is_elementary(f) = any(g -> g === f, (tanh, exp, expm1, sin, cos, abs, sqrt, log
 # FlatPPL's min and max differentiate their first argument on ties. Julia
 # selects by signbit(a-b), including -0.0. atan2(d,-1) preserves the sign
 # of either zero and never evaluates at the origin.
-function extremum!(ctx, f, a, b)
+function extremum!(ctx, @nospecialize(f), a, b)
     a.element === b.element && a.element in (Int, Float64) ||
         unsupported("$f requires two Int or two Float64 operands")
     n = axis((a, b))
@@ -1094,7 +1098,7 @@ function guarded(ctx, x::Term, active)
     whole ? mapped(y, false) : y
 end
 # A package's own translation, which it declared valid for such operands.
-function guarded_call!(ctx, f, args, active)
+function guarded_call!(ctx, @nospecialize(f), @nospecialize(args), active)
     _flatppl_valid_in_arm(ctx, f) && all(x -> x isa Union{Term,Static}, args) || return nothing
     any(x -> is_vector(x) && x.element !== Float64, args) && return nothing
     _flatppl_function_call(ctx, f, map(x -> guarded(ctx, x, active), args))
@@ -1103,7 +1107,7 @@ end
 # A helper with Julia source can be read in an arm. RK cannot protect the
 # operands inside a package's own translation, so an arm refuses that one
 # unless the package declares it with `valid_in_arm`.
-function branch_helper(ctx, f, args)
+function branch_helper(ctx, @nospecialize(f), @nospecialize(args))
     f isa Function && takes_values(f) && _flatppl_elementwise(ctx, f) === nothing &&
         (Base.issingletontype(typeof(f)) || f isa DerivativeCall) || return false
     _flatppl_function_call(ctx, f, args) === nothing ||
@@ -1167,7 +1171,7 @@ end
 
 is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
 # A dotted call in an arm protects each entry, as a cell of a plate does.
-function arm_broadcast!(ctx, f, args, active)
+function arm_broadcast!(ctx, @nospecialize(f), @nospecialize(args), active)
     # A condition per cell has the axis of the cells, not that of the call.
     any(x -> x isa Term && x.mapped, (args..., active)) && unsupported("lazy branch: broadcast in a cell")
     axis(x for x in args if x isa Term)
@@ -1178,7 +1182,7 @@ end
 # with regular arguments on inactive lanes, *before* evaluating it. For
 # example, merely selecting away log(0) leaves a 0/0 in the reverse pass.
 # Addition, subtraction and float(::Float64) have constant partials.
-function branch_call!(ctx, f, args, active)
+function branch_call!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa Constant && (f = f.value)
     f isa RK._TypeOperation && (f = RK._type_operation_type(f))
     is_materialize(f) && return only(args)
@@ -1675,6 +1679,29 @@ function packed_scan_axis!(ctx, xs, item, params, args)
     ctx.cell.actual[slot] = "[(indicesof(zeros($width)) .+ 1)]"
 end
 
+# The compiler knows the size of an array in the scan context, but not
+# the value of an integer field. Pass a shared range as an array.
+standalone_step(ctx) = haskey(ctx, :step) && !haskey(ctx, :cell)
+function step_size(ctx, n)
+    is_size(ctx, n) && return true
+    # Keep shape arithmetic such as length(x) - 1 inside the step.
+    source = get(ctx.values, n, nothing)
+    source isa Deferred && source.f === (-) && all(a -> step_size(ctx, a), source.args)
+end
+function step_range!(ctx, start, stop)
+    scope = ctx.step
+    bounds = map(x -> outside(ctx, scope, x), (start, stop))
+    any(isnothing, bounds) && unsupported("a scan step needs a range size fixed by array sizes, " *
+        "literals or integers shared by all steps")
+    series = call!(scope.parent, (:), bounds)
+    slot = findfirst(p -> last(p) == series, scope.passed)
+    if slot === nothing
+        slot = length(scope.passed) + 1
+        push!(scope.passed, "range$slot" => series)
+    end
+    rename(series, "ctx.$(first(scope.passed[slot]))")
+end
+
 function scan!(ctx, op, step, args)
     RK._scan_has_history(op) && return history_scan!(ctx, op, step, args)
     shared = RK._scan_shared_parameters(op)
@@ -1715,6 +1742,16 @@ function scan!(ctx, op, step, args)
                       a isa MatrixSlices ? series_arg(a, item) :
                       a isa MatrixTerm ? MatrixTerm("ctx.arg$j", a.rows, a.cols, a.julia_type, nothing) :
                       j in shared ? formal_arg(ctx, inner, a, "ctx.arg$j") : step_arg(ctx, inner, a, item))
+    end
+    if !haskey(ctx, :cell)
+        outer = IdDict{Term,Term}()
+        for j in shared
+            args[j] isa Term && (outer[params[j]] = args[j])
+        end
+        for (field, x) in passed
+            x isa Term && (outer[rename(x, "ctx.$field")] = x)
+        end
+        inner = merge(inner, (; step=(; parent=ctx, shared=outer, passed)))
     end
     before = length(ctx.definitions)
     state, output = body!(inner, step, params)
@@ -1768,6 +1805,14 @@ struct CellSeries <: CellOperand
     width::Int
     fields::Union{Nothing,Tuple}
 end
+# A column of index vectors. The bounds hold for every entry of every
+# block, so they also hold after a cell chooses its block by position.
+struct IndexSeries <: CellOperand
+    code::String
+    n::Int
+    width::Int
+    bounds::Tuple{Int,Int}
+end
 # The rows or the columns of a matrix, one vector per cell. The Julia type of
 # one of them selects the method of a helper.
 struct MatrixSlices <: CellOperand
@@ -1776,15 +1821,16 @@ struct MatrixSlices <: CellOperand
     width::Int
     julia_type::Type
 end
-const Series = Union{CellSeries,MatrixSlices}
+const Series = Union{CellSeries,IndexSeries,MatrixSlices}
 Base.print(io::IO, x::Series) = print(io, x.code)
 rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields)
+rename(x::IndexSeries, code) = IndexSeries(code, x.n, x.width, x.bounds)
 rename(x::MatrixSlices, code) = MatrixSlices(code, x.n, x.width, x.julia_type)
 
 # A FlatPPL program changes no array, so a copy has the text of its original.
 # Only the Julia type can differ, as the copy of a view is a Vector.
 is_copy(f) = any(g -> g === f, (copy, collect, Array, Vector, Matrix))
-function copied!(ctx, f, x)
+function copied!(ctx, @nospecialize(f), x)
     x isa Union{MatrixTerm,DiscreteMatrix} || is_vector(x) || return copied_entry(f, x)
     T = Base.promote_op(f, x.julia_type)
     T === Union{} && unsupported("$f of a $(x.julia_type)")
@@ -1831,6 +1877,7 @@ function series_arg(x::CellSeries, name)
     ScanRows(name, positions, x.width, nothing)
 end
 series_arg(x::MatrixSlices, name) = Term(name, Float64, x.width, nothing, false, x.julia_type)
+series_arg(x::IndexSeries, name) = Term(name, Int, x.width, x.bounds)
 
 # Project the scan once before broadcasting. The target batches a record
 # of vectors, so each returned column must be an explicit array.
@@ -1877,10 +1924,10 @@ function scan_argument!(ctx, inner, x::DiscreteMatrix, name, whole)
 end
 
 function scan_argument!(ctx, inner, x::CellInput{Vector{Int}}, name, whole)
-    (x.mapped || whole) && unsupported("a cell that needs whole arrays cannot take this operand")
+    x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
     blocks, width = uniform_blocks(x, length.(x.data))
-    push!(inner.cell.actual, blocks)
-    Term(name, Int, width, extrema(Iterators.flatten(x.data)))
+    column = IndexSeries(blocks, x.n, width, extrema(Iterators.flatten(x.data)))
+    scan_argument!(ctx, inner, column, name, whole)
 end
 
 function scan_argument!(ctx, inner, x::CellValues, name, whole)
@@ -1926,7 +1973,7 @@ function whole_cells!(cell_value, ctx, args, shared)
     n = axis(args[iterated])
     n === nothing && unsupported("scan plate needs a cell axis")
     actual = String[]
-    cell = (; parent=ctx, shared=IdDict{Term,Term}(), actual, ranges=IdDict{Term,Tuple{Int,Term}}(), scalars=String[])
+    cell = PlateCell(ctx, IdDict{Term,Term}(), actual, IdDict{Term,Tuple{Int,Term}}(), String[])
     inner = merge(local_context(ctx), (; cell, columns=false))
     # Every cell gets the fields of a shared record that its function reads, and
     # the index vector of a matrix if it reads that too.
@@ -1962,7 +2009,7 @@ function dots_vectors(f, args)
     T = Base.promote_op(f, map(x -> is_vector(x) ? x.element : argument_type(x), args)...)
     T !== Union{} && T <: AbstractVector
 end
-function dotted_cells!(ctx, f, args)
+function dotted_cells!(ctx, @nospecialize(f), @nospecialize(args))
     args = collect(Any, args)
     # A literal such as the position in getindex.(rows, 1) stays in the text.
     passed = findall(x -> !(x isa Static || x isa Term && literal(x)), args)
@@ -2059,7 +2106,7 @@ function column_plate!(ctx, r, args, shared)
     return mapped(y, false)
 end
 
-function recipe!(ctx, r, args)
+function recipe!(ctx, @nospecialize(r), @nospecialize(args))
     op = r.op
     if RK.recipe_kind(r) === :plate
         # Shared arrays stay whole until a gather indexes them. Every cell also reads
@@ -2244,19 +2291,56 @@ function bind_inputs(plan, inputs)
     have, bound, checks
 end
 
+# The cell of a plate that is a FlatPPL function of its own (`whole_cells!`).
+struct PlateCell{C}
+    parent::C
+    shared::IdDict{Term,Term}
+    actual::Vector{String}
+    ranges::IdDict{Term,Tuple{Int,Term}}
+    scalars::Vector{String}
+end
+
+# What `emit` keeps while it writes the program `name`. One concrete type for
+# every place, so that the emitter is compiled once and not again for a plate's
+# cell, a history scan or a step of one.
+Base.@kwdef struct Context
+    name::String
+    definitions::Vector{String} = String[]
+    constants::Vector{Pair{String,Float64}} = Pair{String,Float64}[]
+    active::Vector{Any} = Any[]
+    indices::IdDict{Term,Vector{Int}} = IdDict{Term,Vector{Int}}()
+    lengths::IdDict{Term,Vector{Int}} = IdDict{Term,Vector{Int}}()
+    trajectories::IdDict{Term,Tuple{Term,Term}} = IdDict{Term,Tuple{Term,Term}}()
+    offsets::IdDict{Term,Tuple{Function,Term,Term}} = IdDict{Term,Tuple{Function,Term,Term}}()
+    values::IdDict{Term,Any} = IdDict{Term,Any}()
+    emitted::Dict{Symbol,String} = Dict{Symbol,String}()
+    layouts::IdDict{Term,CellLayout} = IdDict{Term,CellLayout}()
+    literals::Bool = false
+    # Whether a plate is being written as one expression over its columns.
+    columns::Bool = false
+    # There, whether a cell's range of positions stopped that.
+    positions::Union{Nothing,Base.RefValue{Bool}} = nothing
+    # Where the text is written: in a cell of a plate, in a history scan
+    # (`history_scan!`) or in its step (`history_step!`).
+    cell::Union{Nothing,PlateCell{Context}} = nothing
+    history::Union{Nothing,HistoryWindow} = nothing
+    locals::Union{Nothing,Vector{Pair{Term,Term}}} = nothing
+end
+Base.haskey(ctx::Context, place::Symbol) = getfield(ctx, place) !== nothing
+Base.merge(ctx::Context, changes::NamedTuple) = Context(; by_name(ctx)..., changes...)
+# The number of fields as a `Val`: `ntuple(f, n)` calls `similar`, which
+# CategoricalArrays extends, so loading it would discard the emitter's cached code.
+by_name(x::T) where {T<:Union{Context,PlateCell}} =
+    NamedTuple{fieldnames(T)}(ntuple(i -> getfield(x, i), Val(fieldcount(T))))
+saved_state(x::Union{Context,PlateCell}) = saved_state(by_name(x))
+restore!(x::Union{Context,PlateCell}, saved) = restore!(by_name(x), saved)
+
 function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
     occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
     length(plan.want) == 1 || unsupported("expected one output")
     plan = expressible(plan)
     have, bound, checks = bind_inputs(plan, inputs)
-    ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
-           indices=IdDict{Term,Vector{Int}}(), lengths=IdDict{Term,Vector{Int}}(),
-           trajectories=IdDict{Term,Tuple{Term,Term}}(),
-           offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}(),
-           emitted=Dict{Symbol,String}(), layouts=IdDict{Term,CellLayout}(),
-           literals=false,
-           # Whether a plate is being written as one expression over its columns.
-           columns=false)
+    ctx::Context = Context(; name)      # typed: a closure below captures it
     for name in (fixed..., nonnegative...)
         any(v -> v.name === name, plan.have) || unsupported("$name is not an input")
     end

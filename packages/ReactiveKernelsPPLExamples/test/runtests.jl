@@ -28,141 +28,152 @@ using ReactiveKernelsPPLExamples: EightSchoolsExample,
     GLMM1ModelExample, Bym2OffsetOnlyExample, BonesModelExample, MultiOccupancyExample
 using Test
 
-include(joinpath(@__DIR__, "..", "..", "..", "test", "test_native_ode.jl"))
-include(joinpath(@__DIR__, "..", "..", "..", "test", "test_jax_ode.jl"))
-include(joinpath(@__DIR__, "..", "..", "ReactiveKernelsJS", "test", "test_js_ode.jl"))
-include(joinpath(@__DIR__, "..", "..", "ReactiveKernelsCpp", "test", "test_cpp_ode.jl"))
-include("test_gp_first_use.jl")
-include("test_startup_initialization.jl")
-include("test_ppl_workflow.jl")
-include("test_eight_schools_example.jl")
-include("test_sum_to_zero_example.jl")
-include("test_mnist_logistic_example.jl")
-include("test_linear_regression_example.jl")
-include("test_beta_binomial_example.jl")
-include("test_poisson_gamma_example.jl")
-include("test_glm_poisson_example.jl")
-include("test_glm_binomial_example.jl")
-include("test_eight_schools_noncentered_example.jl")
-include("test_glmm_poisson_example.jl")
-include("test_covid19imperial_example.jl")
-include("test_blr_example.jl")
-include("test_mesquite_example.jl")
-include("test_logmesquite_example.jl")
-include("test_logmesquite_logvolume_example.jl")
-include("test_logmesquite_logva_example.jl")
-include("test_logmesquite_logvas_example.jl")
-include("test_logmesquite_logvash_example.jl")
-include("test_logearn_height_male_example.jl")
-include("test_logearn_logheight_male_example.jl")
-include("test_logearn_interaction_z_example.jl")
-include("test_kilpisjarvi_example.jl")
-include("test_earn_height_example.jl")
-include("test_logearn_height_example.jl")
-include("test_log10earn_height_example.jl")
-include("test_logearn_interaction_example.jl")
-include("test_ark_example.jl")
-include("test_mh_example.jl")
-include("test_nes_logit_example.jl")
-include("test_wells_dist_example.jl")
-include("test_wells_dist100_example.jl")
-include("test_dogs_log_example.jl")
-include("test_nes_example.jl")
-include("test_kidscore_mom_work_example.jl")
-include("test_rate_1_example.jl")
-include("test_radon_pooled_example.jl")
-include("test_radon_partially_pooled_centered_example.jl")
-include("test_radon_partially_pooled_noncentered_example.jl")
-include("test_radon_variable_intercept_centered_example.jl")
-include("test_radon_county_example.jl")
-include("test_radon_county_intercept_example.jl")
-include("test_radon_variable_intercept_noncentered_example.jl")
-include("test_radon_variable_slope_centered_example.jl")
-include("test_radon_variable_slope_noncentered_example.jl")
-include("test_radon_variable_intercept_slope_centered_example.jl")
-include("test_radon_variable_intercept_slope_noncentered_example.jl")
-include("test_radon_hierarchical_intercept_centered_example.jl")
-include("test_radon_hierarchical_intercept_noncentered_example.jl")
-include("test_rate_2_example.jl")
-include("test_rate_3_example.jl")
-include("test_rate_4_example.jl")
-include("test_rate_5_example.jl")
-include("test_dogs_example.jl")
-include("test_dogs_hierarchical_example.jl")
-include("test_seeds_example.jl")
-include("test_seeds_centered_model_example.jl")
-include("test_seeds_stanified_model_example.jl")
-include("test_rats_model_example.jl")
-include("test_sesame_one_pred_a_example.jl")
-include("test_pilots_example.jl")
-include("test_lsat_example.jl")
-include("test_surgical_example.jl")
-include("test_m0_example.jl")
-include("test_mb_example.jl")
-include("test_mt_example.jl")
-include("test_mth_model_example.jl")
-include("test_mtbh_model_example.jl")
-include("test_wells_dae_example.jl")
-include("test_wells_dae_c_example.jl")
-include("test_wells_interaction_example.jl")
-include("test_wells_daae_c_example.jl")
-include("test_wells_interaction_c_example.jl")
-include("test_wells_dae_inter_example.jl")
-include("test_wells_dist100ars_example.jl")
-include("test_election88_full_example.jl")
-include("test_kidscore_momhs_example.jl")
-include("test_kidscore_momiq_example.jl")
-include("test_kidscore_momhsiq_example.jl")
-include("test_kidscore_interaction_example.jl")
-include("test_kidscore_interaction_c_example.jl")
-include("test_kidscore_interaction_c2_example.jl")
-include("test_kidscore_interaction_z_example.jl")
-include("test_dugongs_example.jl")
-include("test_arma11_example.jl")
-include("test_garch11_example.jl")
-include("test_hmm_example_example.jl")
-include("test_hmm_gaussian_example.jl")
-include("test_iohmm_reg_example.jl")
-include("test_normal_mixture_example.jl")
-include("test_low_dim_gauss_mix_collapse_example.jl")
-include("test_low_dim_gauss_mix_example.jl")
-include("test_survey_model_example.jl")
-include("test_mvnormal_regression_example.jl")
-include("test_bound_regression_example.jl")
-include("test_diamonds_example.jl")
-include("test_normal_mixture_k_example.jl")
-include("test_dogs_nonhierarchical_example.jl")
-include("test_logistic_regression_rhs_example.jl")
-include("test_nn_rbm_example.jl")
-include("test_lda_example.jl")
-include("test_gp_regr_example.jl")
-include("test_accel_gp_example.jl")
-include("test_gp_pois_regr_example.jl")
-include("test_hierarchical_gp_example.jl")
-include("test_losscurve_sislob_example.jl")
-include("test_accel_splines_example.jl")
-include("test_state_space_stochastic_example.jl")
-include("test_prophet_example.jl")
-# posteriordb IRT batch
-include("test_irt_2pl_example.jl")
-include("test_2pl_latent_reg_irt_example.jl")
-include("test_hier_2pl_example.jl")
-include("test_gpcm_latent_reg_irt_example.jl")
-include("test_glmm1_model_example.jl")
-include("test_bym2_offset_only_example.jl")
-include("test_bones_model_example.jl")
-include("test_multi_occupancy_example.jl")
-# posteriordb dynamics batch (three models; lotka unblocked by core fix 96eaf14d)
-include("test_lotka_volterra_example.jl")
-include("test_sir_example.jl")
-include("test_soil_incubation_example.jl")
-# posteriordb structured batch
-include("test_hmm_drive_1_example.jl")
-include("test_hmm_drive_0_example.jl")
-include("test_grsm_latent_reg_irt_example.jl")
-include("test_kronecker_gp_example.jl")
-include("test_ppl_macro.jl")
-include("test_ppl_posteriordb_parity.jl")
-include("test_ppl_gibbs.jl")
-include("test_ppl_enzyme.jl")
-include("test_ppl_docs_source_authority.jl")
+# Arguments choose files and parts of them, as `test/run_files.jl` explains:
+#     julia --project=packages packages/test.jl ReactiveKernelsPPLExamples test_lda_example.jl
+include(joinpath(@__DIR__, "..", "..", "..", "test", "run_files.jl"))
+
+const FILES = [
+    "../../../test/test_native_ode.jl",
+    "../../../test/test_jax_ode.jl",
+    "../../ReactiveKernelsJS/test/test_js_ode.jl",
+    "../../ReactiveKernelsCpp/test/test_cpp_ode.jl",
+    "test_gp_first_use.jl",
+    "test_startup_initialization.jl",
+    "test_ppl_workflow.jl",
+    "test_eight_schools_example.jl",
+    "test_sum_to_zero_example.jl",
+    "test_mnist_logistic_example.jl",
+    "test_linear_regression_example.jl",
+    "test_beta_binomial_example.jl",
+    "test_poisson_gamma_example.jl",
+    "test_glm_poisson_example.jl",
+    "test_glm_binomial_example.jl",
+    "test_eight_schools_noncentered_example.jl",
+    "test_glmm_poisson_example.jl",
+    "test_covid19imperial_example.jl",
+    "test_blr_example.jl",
+    "test_mesquite_example.jl",
+    "test_logmesquite_example.jl",
+    "test_logmesquite_logvolume_example.jl",
+    "test_logmesquite_logva_example.jl",
+    "test_logmesquite_logvas_example.jl",
+    "test_logmesquite_logvash_example.jl",
+    "test_logearn_height_male_example.jl",
+    "test_logearn_logheight_male_example.jl",
+    "test_logearn_interaction_z_example.jl",
+    "test_kilpisjarvi_example.jl",
+    "test_earn_height_example.jl",
+    "test_logearn_height_example.jl",
+    "test_log10earn_height_example.jl",
+    "test_logearn_interaction_example.jl",
+    "test_ark_example.jl",
+    "test_mh_example.jl",
+    "test_nes_logit_example.jl",
+    "test_wells_dist_example.jl",
+    "test_wells_dist100_example.jl",
+    "test_dogs_log_example.jl",
+    "test_nes_example.jl",
+    "test_kidscore_mom_work_example.jl",
+    "test_rate_1_example.jl",
+    "test_radon_pooled_example.jl",
+    "test_radon_partially_pooled_centered_example.jl",
+    "test_radon_partially_pooled_noncentered_example.jl",
+    "test_radon_variable_intercept_centered_example.jl",
+    "test_radon_county_example.jl",
+    "test_radon_county_intercept_example.jl",
+    "test_radon_variable_intercept_noncentered_example.jl",
+    "test_radon_variable_slope_centered_example.jl",
+    "test_radon_variable_slope_noncentered_example.jl",
+    "test_radon_variable_intercept_slope_centered_example.jl",
+    "test_radon_variable_intercept_slope_noncentered_example.jl",
+    "test_radon_hierarchical_intercept_centered_example.jl",
+    "test_radon_hierarchical_intercept_noncentered_example.jl",
+    "test_rate_2_example.jl",
+    "test_rate_3_example.jl",
+    "test_rate_4_example.jl",
+    "test_rate_5_example.jl",
+    "test_dogs_example.jl",
+    "test_dogs_hierarchical_example.jl",
+    "test_seeds_example.jl",
+    "test_seeds_centered_model_example.jl",
+    "test_seeds_stanified_model_example.jl",
+    "test_rats_model_example.jl",
+    "test_sesame_one_pred_a_example.jl",
+    "test_pilots_example.jl",
+    "test_lsat_example.jl",
+    "test_surgical_example.jl",
+    "test_m0_example.jl",
+    "test_mb_example.jl",
+    "test_mt_example.jl",
+    "test_mth_model_example.jl",
+    "test_mtbh_model_example.jl",
+    "test_wells_dae_example.jl",
+    "test_wells_dae_c_example.jl",
+    "test_wells_interaction_example.jl",
+    "test_wells_daae_c_example.jl",
+    "test_wells_interaction_c_example.jl",
+    "test_wells_dae_inter_example.jl",
+    "test_wells_dist100ars_example.jl",
+    "test_election88_full_example.jl",
+    "test_kidscore_momhs_example.jl",
+    "test_kidscore_momiq_example.jl",
+    "test_kidscore_momhsiq_example.jl",
+    "test_kidscore_interaction_example.jl",
+    "test_kidscore_interaction_c_example.jl",
+    "test_kidscore_interaction_c2_example.jl",
+    "test_kidscore_interaction_z_example.jl",
+    "test_dugongs_example.jl",
+    "test_arma11_example.jl",
+    "test_garch11_example.jl",
+    "test_hmm_example_example.jl",
+    "test_hmm_gaussian_example.jl",
+    "test_iohmm_reg_example.jl",
+    "test_normal_mixture_example.jl",
+    "test_low_dim_gauss_mix_collapse_example.jl",
+    "test_low_dim_gauss_mix_example.jl",
+    "test_survey_model_example.jl",
+    "test_mvnormal_regression_example.jl",
+    "test_bound_regression_example.jl",
+    "test_diamonds_example.jl",
+    "test_normal_mixture_k_example.jl",
+    "test_dogs_nonhierarchical_example.jl",
+    "test_logistic_regression_rhs_example.jl",
+    "test_nn_rbm_example.jl",
+    "test_lda_example.jl",
+    "test_gp_regr_example.jl",
+    "test_accel_gp_example.jl",
+    "test_gp_pois_regr_example.jl",
+    "test_hierarchical_gp_example.jl",
+    "test_losscurve_sislob_example.jl",
+    "test_accel_splines_example.jl",
+    "test_state_space_stochastic_example.jl",
+    "test_prophet_example.jl",
+    # posteriordb IRT batch
+    "test_irt_2pl_example.jl",
+    "test_2pl_latent_reg_irt_example.jl",
+    "test_hier_2pl_example.jl",
+    "test_gpcm_latent_reg_irt_example.jl",
+    "test_glmm1_model_example.jl",
+    "test_bym2_offset_only_example.jl",
+    "test_bones_model_example.jl",
+    "test_multi_occupancy_example.jl",
+    # posteriordb dynamics batch (three models; lotka unblocked by core fix 96eaf14d)
+    "test_lotka_volterra_example.jl",
+    "test_sir_example.jl",
+    "test_soil_incubation_example.jl",
+    # posteriordb structured batch
+    "test_hmm_drive_1_example.jl",
+    "test_hmm_drive_0_example.jl",
+    "test_grsm_latent_reg_irt_example.jl",
+    "test_kronecker_gp_example.jl",
+    "test_ppl_macro.jl",
+    "test_ppl_posteriordb_parity.jl",
+    "test_ppl_gibbs.jl",
+    "test_ppl_enzyme.jl",
+    "test_ppl_docs_source_authority.jl",
+]
+
+let options = RunFiles.options(ARGS), chosen = RunFiles.shard(RunFiles.choose(ARGS, FILES; dir = @__DIR__), options.shard)
+    RunFiles.report("queued", chosen)
+    RunFiles.run("ReactiveKernelsPPLExamples", chosen; options.stop)
+end

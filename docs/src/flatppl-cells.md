@@ -270,6 +270,13 @@ one row. Bind a vector of one-element shape tuples as the integer
 column `first.(shapes)`. Keep offsets and block selectors as integer
 columns. Offsets start at zero and end at the packed vector length.
 
+A cell with a scan can read `weights[positions[i]]`, where `i` is the index
+of the cell and `positions` is a shared vector of integer vectors. Pass the
+original vectors to `flatppl_source` and use `flatppl_segments(positions)` in
+the target. Each vector of positions must have the same positive length.
+It can differ from the length of the series. RK checks every position
+against the length of `weights`, including entries the scan never reads.
+
 For applications that expose their block operations through RK's
 callable hooks, the expression for a local gather is
 `z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block

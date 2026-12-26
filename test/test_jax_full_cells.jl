@@ -211,7 +211,7 @@ for f in (m.kernel, jax.grad(m.kernel)):
     assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
     print('full-cell trace equation counts:', counts)
 """)
-            @test success(`$RK_JAX_PYTHON $driver $module_path`)
+            @test rk_jax_passes(`$driver $module_path`)
         end
     end
 end

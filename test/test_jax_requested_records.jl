@@ -90,7 +90,7 @@ end
                 end
                 println(io, "]")
             end
-            @test success(`$RK_JAX_PYTHON $(joinpath(@__DIR__, "jax_requested_records.py")) $dir`)
+            @test rk_jax_passes(`$(joinpath(@__DIR__, "jax_requested_records.py")) $dir`)
         end
     else
         @test_skip "RK_JAX_PYTHON is not available"

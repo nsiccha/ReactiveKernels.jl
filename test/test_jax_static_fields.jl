@@ -145,7 +145,7 @@ end
         mktempdir() do dir
             write(joinpath(dir, "model.py"), first(sources))
             cp(joinpath(@__DIR__, "jax_static_fields.py"), joinpath(dir, "check.py"))
-            @test success(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`)
+            @test rk_jax_passes(`$(joinpath(dir, "check.py"))`)
         end
     end
 end

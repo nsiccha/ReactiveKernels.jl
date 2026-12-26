@@ -186,6 +186,29 @@ RK refuses a function that holds captured values, because they would be
 missing from the source. Make them inputs of the kernel, or build the function
 with `ReactiveKernels.compile_helper`, whose captures become constants.
 
+## Share a range across scan steps
+
+A step can read `x[1:m]` when all steps share the positive integer `m`.
+The same holds for `x[1:(m + 1)]` and `x[1:prod(n)]` with a whole integer
+input vector `n`. Supply the integers as data that FlatPPL knows when it
+compiles. RK checks the indices on each binding and builds the range once
+where the scan is called.
+
+```@example flatppl_branches
+@kernel prefixes(m::Int, x::Vector{Float64}, z::Vector{Float64}) = begin
+    out = scan(z; init=0.0) do carry, a
+        y = carry * a + sum(x[1:m])
+        (y, y)
+    end
+end
+d = (; m=2, x=[0.3, 0.4, 0.5, 0.9], z=[1.0, 2.0, 0.4])
+print(ReactiveKernels.flatppl_source(prefixes, d; want=:out))
+```
+
+An endpoint taken from the current step can change the number of entries
+from one step to the next. FlatPPL needs a fixed size, even if the endpoints
+happen to agree in one data set.
+
 ## Several series in one history
 
 A scan with `history=` can hold several series in one vector. Compute each

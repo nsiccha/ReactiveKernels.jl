@@ -158,45 +158,14 @@ end
 
 # --- running C++ ----------------------------------------------------------------
 
-c_type(::Type{Int}) = "int64_t"
-c_type(::Type{Float64}) = "double"
-initial(x::Number, arrays) = repr(x)
-initial(x::Tuple, arrays) = string("{", join((initial(y, arrays) for y in x), ", "), "}")
-function initial(x::AbstractArray, arrays)
-    push!(arrays, "const $(c_type(eltype(x))) a$(length(arrays) + 1)[] = {$(join(isempty(x) ? ["0"] : repr.(vec(x)), ", "))};")
-    string("{a", length(arrays), ", ", join(size(x), ", "), "}")
-end
-# Room for a result, and the lines that print it: its sizes, then its entries.
-function received(path, x::AbstractArray, lines, prints)
-    name = string("out", length(lines) + 1)
-    push!(lines, "double $name[64]; $path = {$name, 64};")
-    sizes = x isa AbstractMatrix ? ["$path.rows", "$path.cols"] : ["$path.length"]
-    foreach(s -> push!(prints, "std::printf(\" %d\", (int)$s);"), sizes)
-    push!(prints, "for (int i = 0; i < $(join("(int)" .* sizes, " * ")); ++i) std::printf(\" %.17g\", $name[i]);")
-end
-received(path, x::Number, lines, prints) = push!(prints, "std::printf(\" %.17g\", (double)$path);")
-received(path, x::Tuple, lines, prints) = foreach(i -> received("$path.item_$i", x[i], lines, prints), eachindex(x))
-flat(x::Number) = [Float64(x)]
-flat(x::AbstractArray) = Float64[size(x)...; vec(x)]
-flat(x::Union{Tuple,NamedTuple}) = reduce(vcat, map(flat, values(x)))
+include("procedure_cpp_program.jl")
 
-# The status and the results of one compiled function per procedure, for each of its inputs.
 function cpp_runs(cases)
-    sources, main = String[], IOBuffer()
-    for (name, p, inputs, expected) in cases
-        push!(sources, string(cpp_entry(KernelSpec(p); want = :result, name).source))
-        for (given, e) in zip(inputs, expected)
-            arrays, lines, prints = String[], String[], String[]
-            values_in = initial(given, arrays)
-            e isa NamedTuple ? foreach(n -> received("r.rk_result.rk_$n", e[n], lines, prints), keys(e)) :
-                e === nothing || received("r.rk_result", e, lines, prints)
-            println(main, "  { ", join(arrays, " "), "\n    $(name)_inputs in = $values_in; $(name)_outputs r = {}; ",
-                join(lines, " "), "\n    std::printf(\"%d\", (int)$name(&in, &r)); ", join(prints, " "), " std::printf(\"\\n\"); }")
-        end
-    end
+    program = cpp_program_text((name, cpp_entry(KernelSpec(p); want = :result, name).source, inputs, expected)
+        for (name, p, inputs, expected) in cases)
     mktempdir() do dir
         file = joinpath(dir, "unit.cpp")
-        write(file, "#include <cstdio>\n", join(sources, "\n"), "\nint main() {\n", String(take!(main)), "}\n")
+        write(file, program)
         run(`c++ -std=c++17 -O1 -fno-exceptions $file -o $(joinpath(dir, "unit"))`)
         [parse.(Float64, split(line)) for line in eachline(`$(joinpath(dir, "unit"))`)]
     end
