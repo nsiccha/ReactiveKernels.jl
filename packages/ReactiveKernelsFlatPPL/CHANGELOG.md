@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.19
+
+- **New:** an inner plate over `1:(length(v) * k)` can fill a matrix
+  for a row scan. Each series `v` can have a different positive length.
+  The number of columns `k` comes from a shared array size or a literal.
+
 ## 0.1.18
 
 - **Fixed:** in a plate with a scan, `vec(positions)[i]` reads the same

@@ -5698,6 +5698,19 @@ end
         Laws.hmm_logdensity(E, A, p)
     end
 end
+@kernel flat_paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        m = length(v)
+        k = length(p)
+        w = plate(1:(m * k)) do j
+            t = (j - 1) % m + 1
+            q = (j - 1) ÷ m + 1
+            -0.5 * (v[t] - mu[q])^2
+        end
+        E = reshape(w, m, k)
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
 @kernel logpaths(y::Vector{V}, mu::V, A::M, p::V) = begin
     out = plate(y) do v
         E = -0.5 .* (v .- transpose(mu)) .^ 2
@@ -5721,7 +5734,7 @@ function groups(lengths, k, zero, in_logs)
     in_logs ? (; y, mu, A=log.(A), p=log.(p)) : (; y, mu, A, p)
 end
 @testset "A hidden Markov law starts afresh for each series" begin
-    for k in (paths, logpaths, two_paths)
+    for k in (paths, flat_paths, logpaths, two_paths)
         texts = String[]
         for (lens, states) in (([1], 1), ([2, 2, 2], 2), ([3, 1, 2], 3), ([1, 4], 2)), zero in (false, true)
             k === two_paths && states != 2 && continue
@@ -5734,6 +5747,12 @@ end
         end
         @test allequal(texts)
     end
+    d = groups([4, 8], 2, false, false)
+    src = emit(flat_paths, d)
+    @test evaluate(src, (; d..., y=RK.flatppl_segments(d.y))) ≈ native(paths, d)
+    @test src.text == emit(flat_paths, groups([1, 3, 2], 3, false, false)).text
+    @test_throws ArgumentError emit(flat_paths, (; d..., mu=[0.0]))
+    @test_throws ArgumentError emit(flat_paths, (; d..., y=[Float64[], [1.0]]))
     d = groups([2, 3], 2, false, false)
     @test_throws ArgumentError emit(paths, (; d..., A=ones(3, 2)))
     @test_throws ArgumentError emit(paths, (; d..., mu=[1., 2., 3.]))
