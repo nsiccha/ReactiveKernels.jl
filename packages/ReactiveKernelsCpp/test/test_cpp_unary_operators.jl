@@ -7,6 +7,7 @@ module CppUnaryOperatorTests
 # a vector geometry's one shape extent is `*(n)`.
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
+include("../../../test/cpp_test_helpers.jl")
 
 @kernel integer_product(n::Int64) = *(n)
 @kernel floating_product(x::Float64) = *(x)
@@ -79,8 +80,6 @@ const SCALARS = (
 # `ccall` types must be static: each case's types are spliced into its call.
 @generated exceptions_call(fn, ::Type{T}, args...) where {T} =
     :(ccall(fn, $T, ($(args...),), $((:(args[$i]) for i in eachindex(args))...)))
-@generated portable_call(fn, out::Base.RefValue{T}, args...) where {T} =
-    :(ccall(fn, Cint, ($(args...), Ref{$T}), $((:(args[$i]) for i in eachindex(args))...), out))
 const VECTORS = (Float64[], [0.25], [-1.0, 2.0], fill(0.5, 31))
 const FLAGS = (Bool[], [false], [true, false, true])
 
@@ -106,7 +105,7 @@ const FLAGS = (Bool[], [false], [true, false, true])
                             expected = native(args...)
                             if runtime === :portable
                                 out = Ref{T}(zero(T))
-                                @test portable_call(fn, out, args...) == 0
+                                @test _cpp_call_scalar(fn, out, args...) == 0
                                 actual = out[]
                             else
                                 actual = exceptions_call(fn, T, args...)
