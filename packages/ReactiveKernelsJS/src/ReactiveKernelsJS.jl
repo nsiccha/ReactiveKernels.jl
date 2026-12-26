@@ -33,7 +33,8 @@ using ReactiveKernels: Emission,
     _owns_array_regions, _plate_array_fold, _readonly_gather, _readonly_gather_runs,
     _runtime_check, _scan_result_type, _scan_step_argument_types, _simplify,
     _source_first_cell_values, _source_plate_split, _source_scan_split,
-    _stable_generated_name, _stable_producer, _stable_recipe_op, _translation_input_types,
+    _stable_generated_name, _stable_producer, _stable_recipe_op, _translation_endless,
+    _translation_input_types,
     _uninferred_values!, _unique, _with_simplify, _zip, canon_id, plan, random_fold, random_index,
     random_uniform, rk_ode_bdf_tol, rk_ode_rk45_tol, valtype
 

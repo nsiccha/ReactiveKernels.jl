@@ -282,7 +282,8 @@ const Two = @NamedTuple{t::Vector{Float64}, u::Vector{Float64}}
 @traceable row_value(r::Union{Series,Late}, x) = x * sum(r.t) + r.y + 0.1 * length(r.t)
 @traceable row_value(r::Two, x) = x * sum(r.t) + 3.0 * sum(r.u) + 0.1 * length(r.t) + 0.01 * length(r.u)
 @traceable function read_rows(r, x)
-    s = x * length(r) + 5.0 * sum(map(v -> row_value(v, x), r)) + 7.0 * sum(row_value(v, x) for v in r; init = 0.0)
+    s = x * length(r) + 5.0 * sum(map(v -> row_value(v, x), r)) + 7.0 * sum(row_value(v, x) for v in r; init = 0.0) +
+        2.0 * sum(row_value.(r, x))
     for v in r
         s = 0.5s + row_value(v, x)
     end

@@ -249,11 +249,15 @@ const _normal_central_logmass = scalar_derivative_rule(_normal_interval_graph;
 ReactiveKernels.@_record_source @inline _log_max_float() = log(floatmax(Float64))
 const _LOG_MAX_FLOAT = _log_max_float()
 
+# `x`, held at `bound` from above. At the bound itself the slope stays that of
+# `x`, where `min` takes the constant, whose slope is 0. A NaN stays.
+ReactiveKernels.@_record_source @inline _at_most(x, bound) = ifelse(x > bound, bound, x)
+
 # When the square root of the rate is representable, two multiplications
 # avoid overflow from constructing the entire rate. At x == 0 this also
 # preserves a zero value and its rate derivative for even larger rates.
 ReactiveKernels.@_record_source @inline function _split_scale_product(x, log_rate)
-    root_rate = exp(min(log_rate / 2, _log_max_float()))
+    root_rate = exp(_at_most(log_rate / 2, _log_max_float()))
     return root_rate * (x * root_rate)
 end
 
@@ -1579,7 +1583,7 @@ ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_
     if log_r <= _nb_large_log_shape()
         # The bound is for a backend that evaluates both arms; a select is
         # cheaper per cell than `min`, which orders NaN and signed zeros.
-        shape = exp(ifelse(log_r < _nb_large_log_shape(), log_r, _nb_large_log_shape()))
+        shape = exp(_at_most(log_r, _nb_large_log_shape()))
         # A shape that is a normal number carries its leading factor itself.
         # Below that the factor is taken out as `log_r`, which keeps the mass
         # and its derivative finite when the shape rounds to zero.
@@ -1590,7 +1594,7 @@ ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_
     end
     log_penalty = log_r + log(-log_p)
     return log_penalty > _log_max_float() ? -Inf :
-        observed * log_r - exp(min(log_penalty, _log_max_float()))
+        observed * log_r - exp(_at_most(log_penalty, _log_max_float()))
 end
 
 const NEGATIVE_BINOMIAL_KERNEL_SOURCE = raw"""
@@ -1645,7 +1649,7 @@ ReactiveKernels.@_record_source @inline function _weibull_positive_density(log_k
 end
 
 const WEIBULL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log_max_float, _weibull_positive_density
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _at_most, _log_max_float, _weibull_positive_density
 using LogExpFunctions: log1mexp
 
 @kernel weibull(k::Float64, theta::Float64) = begin
@@ -1657,7 +1661,7 @@ using LogExpFunctions: log1mexp
 
     logpdf(x::Float64)::Float64 = begin
         density_k::Float64 = k > 0 ? k : 0.0
-        @recipe density_k::Float64 = exp(min(log_k, _log_max_float()))
+        @recipe density_k::Float64 = exp(_at_most(log_k, _log_max_float()))
         valid::Bool = (log_k > -Inf) & (log_theta > -Inf)
         log_x::Float64 = x > 0 && isfinite(x) ? log(x) : 0.0
         valid && x >= 0 ?
