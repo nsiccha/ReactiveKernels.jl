@@ -26,6 +26,7 @@ told(x::Symbol) = x === :a ? 1.0 : 2.0
 told(::Type{T}) where {T<:Number} = kind(zero(T))
 told(x) = 0.5
 half_of(x) = x / 2
+of_both(x) = first(x) * last(x)
 const K, N, E = (0.5, UInt8(200)), (; a = UInt8(200), b = 0.1), (UInt8(200), UInt8(100))
 const Two = Tuple{Float64,Float64}
 end
@@ -34,6 +35,8 @@ const TUPLES = [:((q[1], q[2], q[1])), :((q[1], q[2])), :((v[1], v[2])), :((u[1]
     :((q[1],)), :((u[1],)), :((b[1],)), :(()), :((q, v)), :((v, v)), :((u, q)), :(((q[1], v[1]), q[2]))]
 const NAMED = [:((; a = q[1], b = v[1])), :((; a = u[1], b = u[2])), :((; a = q[1])), :((; a = q, b = v)), :((;))]
 const PAIRS = [:(q[1] => v[1]), :(u[1] => u[2]), :(q => v), :(v[1] => q[2])]
+const STEPS = [:(zip(v, q)), :(zip(q, v)), :(zip(q)), :(zip(q, u, v)), :(zip(u, q)), :(zip(j, q)), :(zip(q, 1:5)), :(zip(q[1:1], v)), :(zip(q[1:0], v)), :(zip(v, u)),
+    :(enumerate(q)), :(enumerate(u)), :(enumerate(q[1:0])), :(zip(enumerate(q), v)), :(zip(v, enumerate(q)))]
 const NUMBERS = [:(q[1]), :(v[1]), :(u[1]), :(j[1]), :(b[1])]
 const VECTORS = [:q, :v, :u, :j, :b, :(q[1:0]), :(v[1:0]), :(u[1:0]), :(q[1:1]), :(u[1:1])]
 const MATRICES = [:(A .* q[1]), :A, :C, :(A[1:0, :] .* q[1]), :(A[:, 1:0] .* q[1]), :(C[1:0, :]), :(C[:, 1:0])]
@@ -59,6 +62,7 @@ const FORMS = [
     # `prod`, `extrema` and `only` have no shortcut.
     "one operand" => ([TOGETHER; NUMBERS; ARRAYS], every(:length, :first, :last, :values, :sum, :prod, :maximum, :minimum, :extrema, :only, :isempty, :identity, :typeof, :eltype, :zero, :*, :+, :-)),
     "a function first" => ([TOGETHER; NUMBERS; ARRAYS], [p -> :($f($g, $p)) for f in (:sum, :maximum, :minimum) for g in (:abs2, :abs, :identity, :cos, :half_of)]),
+    "over steps" => (STEPS, [p -> :(sum($f, $p)) for f in (:first, :last, :of_both, :told)]),
     "a part" => ([TOGETHER; NUMBERS; VECTORS], [p -> :(first($p, 1)), p -> :(first($p, 2)), p -> :(last($p, 2)), p -> :($p[1]), p -> :($p[2]), p -> :($p[end]), p -> :(getfield($p, 1)),
         p -> :(begin; x, y = $p; told(x) + 2 * told(y); end), p -> :(let; x::Two = $p; x; end)]),
     "a name" => ([NAMED; PAIRS; TUPLES[1:3]], [p -> :($p.a), p -> :($p[:a]), p -> :(begin; (; a) = $p; a; end), p -> :(isdefined($p, :a)), p -> :(getfield($p, :a)), p -> :(haskey($p, :a)),

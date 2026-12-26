@@ -570,8 +570,7 @@ How many passes a loop over `iterator` makes, what gives `variable` its value
 in each of them, and the type of what the loop runs over.
 """
 function each_pass!(b::Builder, s::Scope, variable, iterator, read = Any[])
-    f = Meta.isexpr(iterator, :call) && iterator.args[1] isa Symbol && !haskey(s.names, iterator.args[1]) &&
-        isdefined(s.mod, iterator.args[1]) ? getglobal(s.mod, iterator.args[1]) : nothing
+    f = Meta.isexpr(iterator, :call) ? named_function(s, iterator.args[1]) : nothing
     if f === enumerate && Meta.isexpr(variable, :tuple, 2) && length(iterator.args) == 2
         passes, bind!, T = each_pass!(b, s, variable.args[2], iterator.args[2], read)
         refuse_an_own_step(b, enumerate, Any[T])

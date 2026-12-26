@@ -8,12 +8,14 @@ struct Parts
     names::Union{Nothing,Vector{Symbol}}
 end
 Parts(atoms) = Parts(atoms, nothing)
+# The names of the two parts of a `Pair`. It is told from a named tuple by this very array.
+const PAIR = [:first, :second]
 "The tuple `p` with other values for its parts."
 like(p::Parts, atoms) = Parts(atoms, p.names)
 
 function atom_type(b::Builder, p::Parts)
     T = Tuple{(atom_type(b, a) for a in p.atoms)...}
-    p.names === nothing ? T : NamedTuple{Tuple(p.names),T}
+    p.names === nothing ? T : p.names === PAIR ? Pair{fieldtypes(T)...} : NamedTuple{Tuple(p.names),T}
 end
 is_active(b::Builder, p::Parts) = any(a -> is_active(b, a), p.atoms)
 
@@ -25,7 +27,7 @@ relieved!(new::Vector{Any}, a) = popfirst!(new)
 relieved!(new::Vector{Any}, p::Parts) = like(p, Any[relieved!(new, a) for a in p.atoms])
 with_leaves(a, new) = relieved!(collect(Any, new), a)
 same_parts(a, b) = !(a isa Parts) && !(b isa Parts)
-same_parts(a::Parts, b::Parts) = a.names == b.names && length(a.atoms) == length(b.atoms) && all(splat(same_parts), zip(a.atoms, b.atoms))
+same_parts(a::Parts, b::Parts) = a.names == b.names && (a.names === PAIR) == (b.names === PAIR) && length(a.atoms) == length(b.atoms) && all(splat(same_parts), zip(a.atoms, b.atoms))
 "A name for each leaf of `a`, from the name of the whole."
 leaf_names(base, a) = Any[base]
 leaf_names(base, p::Parts) = reduce(vcat, map(leaf_names, part_names(base, p), p.atoms); init = Any[])
@@ -53,6 +55,7 @@ function whole!(b::Builder, p::Parts)
     any(a -> a isa Each, leaves(p)) && refuse("a tuple with a value of its own for each cell of a plate, handed on whole")
     parts = Any[whole!(b, a) for a in p.atoms]
     p.names === nothing && return write!(b, tuple, parts...; base = :parts)
+    p.names === PAIR && return write!(b, Pair, parts...; base = :parts)
     call!(b, record_of(Tuple(p.names)), Record(p.names), parts; base = :parts)
 end
 
@@ -66,10 +69,10 @@ function of_parts!(b::Builder, f, args)
         f === length && return n
         f === first && n > 0 && return part(p, 1)
         f === last && n > 0 && return part(p, n)
-        f === values && return Parts(p.atoms)
+        f === values && return p.names === PAIR ? p : Parts(p.atoms)
     end
     f === getindex && length(args) == 2 && args[2] isa Int && return part(p, args[2])
-    f in (getindex, getproperty) && length(args) == 2 && args[2] isa QuoteNode && return part(p, args[2].value)
+    (f === getproperty || f === getindex && p.names !== PAIR) && length(args) == 2 && args[2] isa QuoteNode && return part(p, args[2].value)
     f === sum && length(args) == 1 && n > 0 && all(a -> is_number(atom_type(b, a)), p.atoms) &&
         return foldl((x, y) -> write!(b, +, x, y), p.atoms[2:end]; init = first_added!(b, p.atoms[1]))
     nothing

@@ -374,13 +374,18 @@
 - `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` of a `Symmetric`
   matrix, which Julia does not have, is refused.
 
+- `sum(f, x)` where the gradient flows through an `x` that is no array: a tuple of numbers or
+  arrays, as in `sum(maximum, (q, x))`, a named tuple, a pair, a `zip` or an `enumerate`, as in
+  `sum(f, zip(x, q))`. `f` has to be a function with a name, and its result over a `zip` or an
+  `enumerate` a number of one type. A pair `a => b` can also be taken apart and handed to a function.
+
 ### Changed
 
 - Fixed: `sum(f, z)` and `f.(z)` over something that is no array, such as `zip(w, x)`,
   `enumerate(x)`, `pairs(x)` or a `Ref`, were written as the one call `f(z)`. So
   `sum(maximum, zip(w, x))` had the value and the slope of `maximum(zip(w, x))`, without an error.
-  `sum(f, z)` over data is now the sum that Julia gives. `f.(z)` is refused, with "runs over what
-  is in a `Zip`, which is no array": write `sum(max.(w, x))` for `sum(maximum.(zip(w, x)))`.
+  `sum(f, z)` is now the sum that Julia gives. `f.(z)` is refused, with "runs over what
+  is in a `Zip`, which is no array": write `sum(f, zip(w, x))` for `sum(f.(zip(w, x)))`.
 - Refused now, where 0.1.0 gives the right gradient: an array type of yours, or of another
   package, that holds an array or an address, where Julia's code reads it. Examples with a
   type `MyArray` that holds the data `y`:

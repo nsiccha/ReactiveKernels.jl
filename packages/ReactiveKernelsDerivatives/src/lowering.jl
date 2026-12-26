@@ -261,12 +261,15 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
     if f === sum && !dotted && length(args) == 2
         g, gref = callee(b, s, args[1])
         b.as_a_loop = nothing
+        added = sum_over_steps!(b, s, g, gref, args[2])
+        added === nothing || return added
         x = lower!(b, s, args[2])
         # Not where Julia runs a method of the author's for this function and this array.
         # Nor of data that is no array and no number: Julia adds up what it runs over, as for a `zip`.
         T = atom_type(b, x)
         own = of_an_own_reduction!(() -> lower!(b, s, args[1]), b, sum, ref, g, x)
         own === nothing || return own
+        x isa Parts && is_active(b, x) && return sum_over_parts!(b, g, gref, x)
         !is_active(b, x) && !is_array(T) && !is_number(T) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
         return write_instead!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
     end
@@ -351,6 +354,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         refuse_what_dots_run_over(b, ref, args)
     else
         ismissing(packed_names(f)) || return Parts(args, packed_names(f))
+        # `a => b`. One of data alone stays the call it is.
+        f === Pair && length(args) == 2 && any(a -> is_active(b, a), args) && !runs_an_own_call(b, f, args) && return Parts(args, PAIR)
         any(a -> a isa Parts, args) && (result = of_parts!(b, f, args)) !== nothing && return result
     end
     !dotted && (f === eachindex || f === length) && length(args) == 1 && (args = Any[made_like(b, only(args))])

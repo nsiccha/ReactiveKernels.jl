@@ -658,6 +658,9 @@ function of_an_own_reduction!(given, b::Builder, f, ref, g, x)
         own = any(h -> runs_an_own_method(b, h, Any[G, typeof(op), T]), (mapreduce, mapfoldl))
         return own ? apply!(b, f, ref, Any[given(), x], false) : nothing
     end
+    # Of a tuple, `mapreduce` always goes on to `mapfoldl`.
+    x isa Parts && runs_an_own_method(b, mapfoldl, Any[G, typeof(op), T]) &&
+        refuse("`", nameof(f), "` of a tuple runs a method of yours for `mapfoldl`, which the gradient does not take")
     runs_an_own_method(b, mapreduce, Any[G, typeof(op), T]) || return nothing
     apply!(b, mapreduce, reference!(b, mapreduce), Any[given(), reference!(b, op), x], false)
 end
