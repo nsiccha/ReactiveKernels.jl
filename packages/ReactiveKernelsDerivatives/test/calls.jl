@@ -465,8 +465,8 @@ end
 @testset "calls: refused in a kernel's own statement for a write in another method, $name" for name in sort!(collect(keys(HiddenWrites.CASES)))
     kernel, y = HiddenWrites.CASES[name], [1.5, 2.5]
     Base.invokelatest(kernel, [0.3, 0.8], y)
-    # Julia calls `isempty` there from 1.12 on.
-    name === :is_it_empty && VERSION < v"1.12" || @test y != [1.5, 2.5]
+    # Plain Julia asks `isempty` there from 1.11 on, to see whether the new array overlaps an operand. The core knows that it does not.
+    name === :is_it_empty || @test y != [1.5, 2.5]
     @test_throws r"writes? into|reads a `Own` with Julia's code" gradient_kernel(kernel; active = :q)
 end
 # Objects of the author's that only read, or whose methods Julia does not call there.
