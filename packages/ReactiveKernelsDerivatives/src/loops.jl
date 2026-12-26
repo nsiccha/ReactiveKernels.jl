@@ -472,7 +472,8 @@ function step_stays_same!(results::Vector{Type}, b::Builder, narrow, some, s::St
     any(types -> runs_an_own_method(b, f, types), (small, wide)) && return false
     fewer_bits(a) = haskey(some, a) && eltype(some[a]) !== Int
     whole = !any(fewer_bits, args)
-    (whole ? same_for_whole(f, narrow, args) || noted && has_a_derivative(f, length(args)) : all(a -> !fewer_bits(a) || mixes_with(b, s, a, some), args)) || return false
+    (whole ? same_for_whole(f, narrow, args) || noted && has_a_derivative(f, length(args)) :
+        is_conversion(f) || all(a -> !fewer_bits(a) || mixes_with(b, s, a, some), args)) || return false
     # A sum or product of several numbers is computed from left to right.
     result = nothing
     for n in (f in (+, *) && length(args) > 2 ? (2:length(args)) : (length(args):length(args)))
@@ -505,9 +506,11 @@ const SAME_FOR_WHOLE = Any[+, -, *, /, ^, muladd, abs, abs2, inv, sqrt, exp, exp
     acos, atan, sinh, cosh, tanh, sech, asinh, acosh, atanh, zero, one, min, max, clamp, sign, signbit, floor, ceil, round, trunc, ==, !=, <, <=,
     >, >=, isless, isequal, iszero, isone, isnan, isinf, isfinite, isinteger, !, ifelse, identity, float, convert, sum, prod, dot, maximum, minimum,
     logsumexp, logaddexp, fill, copy, Base.vect, vcat, hcat, getindex, view, length, size, eachindex, vec, adjoint, transpose, only]
-same_for_whole(f, narrow, args) = any(g -> g === f, SAME_FOR_WHOLE) || f isa Type && f <: Real ||
+same_for_whole(f, narrow, args) = any(g -> g === f, SAME_FOR_WHOLE) || is_conversion(f) ||
     any(g -> g === f, (after, with_one_size, with_rows_of, with_columns_of)) ||
     f === of_kind && !haskey(narrow, first(args))
+"Whether `f` is a conversion, as `lp::Float32` asks for one. It gives the same for `0.1f0` and for the `Float64` with that value."
+is_conversion(f) = f === convert || f isa Type && f <: Real
 """
 Note that the call `f(args...)` was written for the types of `args` and has left no step that
 says so: `typeof(x)`, and a function that is taken apart, of which these types pick the method.

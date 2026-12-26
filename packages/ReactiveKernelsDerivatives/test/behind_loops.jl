@@ -114,6 +114,25 @@ end
     kernel, _ = behind("begin; s = 1; for i in eachindex(y); s += y[i]; end; t = 0f0; for i in eachindex(y); t += y[i]; end; (s + t) isa Float64 ? q[1] : q[2]; end")
     @test_throws "a step that goes by the type of `s` or `t`, where Julia can have a `Float32` or an `Int`" gradient_kernel(kernel; active = :q, want = :lp)
 end
+# A conversion takes the number and not its type, also the one that a `Float32` as the kernel's value asks for.
+@testset "a conversion of what a loop leaves: $line" for line in ("s", "Float32(s) * q[1]", "convert(Float32, s) * q[1]", "Float64(s) * q[1]")
+    kernel = Core.eval(BehindLoops, :(@kernel $(gensym(:short))(q::Vector{Float32}, y::Vector{Float64}) = begin
+        lp::Float32 = begin; s = 0.0f0; for i in eachindex(y); s += y[i] * q[1]; end; $(Meta.parse(line)); end
+    end))
+    g = gradient_kernel(kernel; active = :q, want = :lp)
+    for y in ([1.1, 0.4, -0.6], Float64[], [1.1])
+        q, whole = Float32[0.5, -0.8], line == "s"
+        s, by_s = sum(y) * q[1], sum(y)
+        value, slope = prepare(g)(q, y)
+        @test value isa Float32 && value ≈ Float32(whole ? s : s * q[1]) && slope ≈ Float32[whole ? by_s : by_s * q[1] + s, 0]
+        reused = prepare_nonallocating(g, q, y)
+        @test isequal(reused(q, y), (value, slope)) && bytes_behind(reused, q, y) == 0
+    end
+end
+@testset "a conversion that keeps the type of what a loop leaves" begin
+    kernel, _ = behind("begin; s = 0f0; for i in eachindex(y); s += y[i]; end; Real(s) isa Float64 ? q[1] : q[2]; end")
+    @test_throws GOES_BY_TYPE gradient_kernel(kernel; active = :q, want = :lp)
+end
 # One value from two sources with two other types: two arms, and a pass and what stands in front of the loop.
 @testset "a number that can have two other types: $line" for line in ("r = q[1] > 0 ? s : t", "r = t; for i in eachindex(y); r = i; end")
     kernel, _ = behind("begin; s = 1; for i in 3:length(y); s += y[i]; end; t = 0f0; for i in 3:length(y); t += y[i]; end; $line; by_type(r) * q[2]; end")
