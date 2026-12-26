@@ -251,7 +251,54 @@ end
     _plate_hoist_guard(condition, cell, args...)
     true
 end
-# Whether `callee` names one of the three calls above, which take the first
-# cell's statements as programs (`_plate_hoist_guard_call`, `_spf_decided`).
+# Whether a summed plate may take what its cells share out of the sum
+# (`summed_plate_factors.jl`) for the types its operands have: whether no value
+# of the tuples that `operations` and `leaving` return can be a whole number, or
+# one that is a whole number inside, as fixed-point and rational numbers are.
+# Their sums and products wrap around or throw, so taking a part out of one gives
+# another number, or an error of its own. The programs are read by inference and
+# never run.
+#
+# A number type of a package is asked itself: whether its largest value is finite,
+# as that of a fixed-point number is and that of a dual number is not. A type that
+# has no `typemax` leaves the cell. That is wrong for one that is whole inside,
+# such as a quaternion of `Int8`.
+_stops_somewhere(::Type{T}) where {T} = Val(isfinite(typemax(T)))
+function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
+    T === Union{} && return false
+    T isa Union && return _may_be_whole(T.a, world, findings) || _may_be_whole(T.b, world, findings)
+    typeintersect(T, Integer) === Union{} || return true
+    T <: AbstractFloat && return false
+    isconcretetype(T) || return true
+    T <: Union{Complex,Rational} && return _may_be_whole(T.parameters[1], world, findings)
+    T <: AbstractArray && return _may_be_whole(eltype(T), world, findings)
+    # The `^` and `Val(2)` of a `literal_pow` do not move.
+    T <: Union{Function,Val} && return false
+    # A date is a whole number inside too, and has no `+` or `inv` for what would leave.
+    T <: Number || return true
+    ask(f) = _plate_condition_effects(Tuple{typeof(f),Type{T}}, world; allow_type = true)
+    largest = ask(typemax)
+    (largest === nothing || largest.return_type === Union{}) && return false
+    answer = ask(_stops_somewhere)
+    answer === nothing && return true
+    push!(findings, answer)
+    answer.return_type !== Val{false}
+end
+function _plate_moves_no_whole_generator(world::UInt, source, self, operations, leaving, args)
+    @nospecialize
+    findings = Any[_plate_condition_effects(Tuple{program, args...}, world; allow_type = true)
+                   for program in (operations, leaving)]
+    none_whole = _all_of(findings[1:2]) do found
+        T = found === nothing ? Any : found.return_type
+        T isa DataType && T <: Tuple && !Base.isvatuple(T) &&
+            !_any_of(P -> _may_be_whole(P, world, findings), T.parameters)
+    end
+    _plate_effects_answer(world, source, (:operations, :leaving, :args), findings, none_whole)
+end
+@_custom_generated _plate_moves_no_whole_generator function _plate_moves_no_whole(operations, leaving, args...) end
+
+# Whether `callee` names one of the four calls above that take a cell's
+# statements as programs (`_plate_hoist_guard_call`, `_spf_decided`,
+# `_spf_moves_no_whole`).
 _plate_first_cell_call(callee) = callee isa GlobalRef && callee.mod === @__MODULE__() &&
-    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead, :_plate_decided_once)
+    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead, :_plate_decided_once, :_plate_moves_no_whole)
