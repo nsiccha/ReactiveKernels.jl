@@ -299,6 +299,40 @@ const SLOPES = (; first = slope, second = ad_value_and_gradient_kernel(number_de
 end
 
 # The code calls such a branch whole, or its condition and then one of its arms.
+# A call with keywords, defaults or a splat keeps its form in an arm or a loop, and the child
+# binds them when it runs.
+@kernel child_with_keywords(q::V, k::Float64 = 2.0; data::V, shift::Float64 = k + 1) = begin
+    out = k * slope(q, data)[1] + shift
+end
+@kernel child_of_one(q::V; data::V, scale::Float64 = 3.0) = begin
+    out = scale * child_with_keywords(q; data)
+end
+@testset "a child kernel with keywords, defaults and a splat" begin
+    @kernel in_arm(q::V, data::V, on::Bool) = begin
+        y = on ? child_with_keywords(q; data) : 0.0
+        z = on ? child_with_keywords(q, 0.5; shift = 4.0, data = data) : 1.0
+        x = on ? child_of_one(q; data) : 2.0
+        w = child_with_keywords(q; data) + child_of_one(q; data, scale = 2.0)
+    end
+    p = method(in_arm, [:q => V, :data => V, :on => Bool], (:y, :z, :x, :w))
+    m = same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3), zeros(3), zeros(3), zeros(3)))
+    @test (@atomic m.later.callees) === nothing
+    lp(q) = -sum(abs2, q .- DATA) / 2
+    @test prepare_nonallocating(p)(Q[:, 1], DATA, true).y ≈ 2 * lp(Q[:, 1]) + 3
+    @test prepare_nonallocating(p)(Q[:, 1], DATA, true).x ≈ 3 * (2 * lp(Q[:, 1]) + 3)
+    @kernel in_loop(q::V, data::V) = begin
+        y = begin
+            total, both = 0.0, (q, 0.5)
+            for k in 1:3
+                total += child_with_keywords(both...; data) + child_of_one(k .* q; data)
+            end
+            total
+        end
+    end
+    p = method(in_loop, [:q => V, :data => V], (:y,))
+    same_as_julia(p, (Q, Shared(DATA)), (zeros(3),))
+end
+
 @testset "a branch in the cells of a plate" begin
     @kernel by_cell(q::V, data::V, on::Bool) = begin
         x = plate(q) do a

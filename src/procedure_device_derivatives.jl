@@ -69,6 +69,7 @@ _arena_callable(g::ADDerivativeKernel, recipe, known) = _slot_derivative(g)
 const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline _with_arena(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel}) = _BoundToArena(f, arena)
 @inline _with_arena(arena, x::Union{Tuple,NamedTuple}) = _of_all_slots(arena, x)
+@inline _with_arena(arena, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_arena(arena, child.target), child.signature)
 # A method of its own for each kind: Julia would take such a call inside another one for
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
@@ -97,6 +98,15 @@ function _slot_form(k::PreparedKernel)
     form = _DeviceKernel(k)
     _calls_derivative(form) ? _in_arena_or_julia(k, () -> ProceduresDevice._with_own_results(form, true)) : nothing
 end
+# One with keywords or defaults binds them as in Julia. An array of the slot is none of the
+# type that a keyword declares, so the child's kernel alone checks that type.
+function _slot_form(child::_KernelSignatureCallable)
+    form = _slot_form(child.target)
+    form === nothing ? nothing : _KernelSignatureCallable(form, _without_types(child.signature))
+end
+_without_types(signature) = signature
+_without_types(signature::_KernelCallSignature{P,K,M}) where {P,K,M} =
+    _kernel_call_signature(Val(P), Val(K), Val(M), signature.defaults, NTuple{length(P) + length(K),Any})
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
@@ -114,12 +124,13 @@ _own_last(ex) = Meta.isexpr(ex, :let, 2) || Meta.isexpr(ex, :block) && !isempty(
     _is_join(ex) ? Expr(:block, Expr(:(=), Symbol("#joined"), ex), Symbol("#joined")) : ex
 # The values that the code of a kernel took from around it are among its constants.
 _slot_constant(x) = (form = _slot_form(x); form === nothing ? x : form)
-@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena}) = _with_arena(arena, f)
+@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_KernelSignatureCallable}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
 ProceduresDevice.within(f::_InArena) = f.derivatives
 ProceduresDevice.within(k::_OwnResults) = (k.kernel,)
 ProceduresDevice.within(b::_PlainBranch) = (b.call, b.condition, b.then_arm, b.else_arm)
+ProceduresDevice.within(child::_KernelSignatureCallable) = (child.target,)
 ProceduresDevice.within(g::_SlotGradient) = (g.gradient,)
 ProceduresDevice.only_in_julia(g::_JuliaDerivative) = string(g.derivative, " runs as ordinary Julia only. In a method for the arrays of ",
     "a device a derivative is an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`, of a kernel that takes no derivative ",
@@ -131,8 +142,9 @@ _with_moved(move, x::AbstractArray) = move(x)
 _with_moved(move, k::_WholeKernel) = move(k)
 _with_moved(move, f::_InArena) = _InArena(f.f, _with_moved(move, f.derivatives))
 _with_moved(move, b::_PlainBranch) = _PlainBranch(_with_moved(move, ProceduresDevice.within(b))...)
+_with_moved(move, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_moved(move, child.target), child.signature)
 _with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))
-ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
+ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena,_KernelSignatureCallable}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 
 # --- the code that names one ------------------------------------------------------------
 
