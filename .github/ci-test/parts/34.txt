@@ -1,1 +1,7 @@
 packages/ReactiveKernelsDistributionKernels/test/test_laws.jl
+test/test_run_files.jl
+packages/ReactiveKernelsDistributionKernels/test/test_cauchy_tail.jl
+packages/ReactiveKernelsCpp/test/test_cpp_package.jl
+test/test_precompiled_type_queries.jl
+test/test_nonallocating_core.jl
+packages/ReactiveKernelsJS/test/test_js_quantile.jl

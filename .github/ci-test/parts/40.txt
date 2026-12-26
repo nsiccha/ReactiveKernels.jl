@@ -1,2 +1,0 @@
-test/test_precompiled_type_queries.jl
-packages/ReactiveKernelsFlatPPL/test/test_flatppl_recursion.jl

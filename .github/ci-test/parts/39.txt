@@ -1,3 +1,0 @@
-packages/ReactiveKernelsFlatPPL/test/test_flatppl_package.jl
-packages/ReactiveKernelsCpp/test/test_cpp_package.jl
-packages/ReactiveKernelsJS/test/test_js_package.jl

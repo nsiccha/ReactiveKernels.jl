@@ -1,1 +1,6 @@
 test/test_loaded_image_validation.jl
+packages/ReactiveKernelsCpp/test/test_cpp_eachrow.jl
+packages/ReactiveKernelsFlatPPL/test/test_flatppl_package.jl
+packages/ReactiveKernelsJS/test/test_js_package.jl
+packages/ReactiveKernelsFlatPPL/test/test_flatppl_recursion.jl
+packages/ReactiveKernelsWGSL/test/test_wgsl_specialfunctions.jl

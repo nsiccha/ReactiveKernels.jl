@@ -1,1 +1,8 @@
-test/test_run_files.jl
+test/test_loaded_image_validation.jl
+test/test_nonallocating.jl
+test/test_value_metadata.jl
+test/test_branch_partition.jl
+test/test_duplicate_cells.jl
+test/test_stable_rewrites.jl
+test/test_preparation_compiles.jl
+test/test_precompiled_type_queries.jl

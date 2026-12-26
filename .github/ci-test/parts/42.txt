@@ -1,2 +1,0 @@
-packages/ReactiveKernelsWGSL/test/test_wgsl_specialfunctions.jl
-packages/ReactiveKernelsJS/test/test_js_quantile.jl
