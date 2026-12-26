@@ -25,8 +25,10 @@ function both(call, cases)
         G = value(result, args)
         # Each entry has a weight of its own. A result that Julia does not have gets one weight for all.
         W = G isa AbstractArray ? reshape(collect(1.0:length(G)), size(G)) : G isa Number ? 1.0 : ones(1, 1)
+        # Each entry counts between -1.6 and 1.6, and a `NaN` as 2, so that it matters which entries are `NaN`.
+        part(x) = G isa Number ? :(ifelse(isnan($x), 2.0, atan($x)) * W) : :(sum(ifelse.(isnan.($x), 2.0, atan.($x)) .* W))
         complex = G isa Union{Complex,AbstractArray{<:Complex}}
-        lp = complex ? :(sum(atan.(real.(G)) .* W) + 2 * sum(atan.(imag.(G)) .* W)) : G isa Number ? :(atan(G) * W) : :(sum(atan.(G) .* W))
+        lp = complex ? :($(part(:(real.(G)))) + 2 * $(part(:(imag.(G))))) : part(:G)
         body = :(begin G = $in_julia; $lp end)
         plain = get!(() -> @eval((q, $(names...), W) -> $body), PLAIN, (body, names))
         spec = kernel_of(call, ports, typeof(W), lp)
@@ -88,9 +90,13 @@ const ROWS = Any[
     # `I(n)` is a diagonal matrix.
     [f => with(A) for f in (:(I(3) * q), :((2.0 * I(3)) * q), :((q[1] * I(3)) * q), :(I(3) .* q[1]), :(X .+ q[1] .* I(3)), :(X + q[1] * I(3)),
         :((q[2] .* X) - I(3)), :((q[2] .* X) .- I(3)), :(q' * I(3)), :(q[1] .* Matrix(I(3))), :(q[1] * sum(I(3))), :(Matrix(q[1] * I(3))),
-        :(X * (q[1] * I(3))), :((I(3) + X) * q), :((q[2] * I(3)) \ q), :((q[2] .* X) .* I(3)))]...
+        :(X * (q[1] * I(3))), :((I(3) + X) * q), :((q[2] * I(3)) \ q), :((q[2] .* X) .* I(3)),
+        :(LowerTriangular(q[2] .* X) \ I(3)), :(hcat(q[1] .* X, I(3))), :(vcat(q[1] .* X, I(3))), :((2.0 .* I(3)) * q), :((q[1] .* X) .+ 2.0 .* I(3)),
+        :(q[1] .* (1 .- I(3))), :(q[1] .* (I(3) .== 1)), :(q[1] * tr(I(3))), :(q .* diag(2.0 * I(3))), :(I(3) / q[1]), :(X .- q[1] .* I(3)))]...
+    :(cholesky(Symmetric(q[2] .* X)) \ I(3)) => with(A'A + I; q = Q[1:1])
+    [f => with(A; q = Q[1:2]) for f in (:(cholesky(q[1] * I(3)).L), :(cholesky(Diagonal(q)) \ X))]...
     # A number and a triangle: what is not stored stays 0.
-    [f => with(A) for W in (:LowerTriangular, :UpperTriangular) for f in (:(q[1] * $W(X)), :($W(X) * q[1]), :($W(X) / q[1]), :($W(q[2] .* X) / 0.0))]...
+    [f => with(A) for W in (:LowerTriangular, :UpperTriangular, :UnitLowerTriangular, :UnitUpperTriangular) for f in (:(q[1] * $W(X)), :($W(X) * q[1]), :($W(X) / q[1]), :($W(q[2] .* X) / 0.0))]...
     [f => with(A) for f in (:(q[1] * Diagonal(q)), :(Diagonal(q) / q[1]), :(Diagonal(X[:, 1]) / q[1]), :((LowerTriangular(X) / q[2]) \ q))]...
     # Rows.
     [:(q' * X) => with(X) for X in (A, Float32.(A), [1 2 3; 4 5 6; 7 8 9], Symmetric(A), Diagonal([1.0, 2, 3]), A', Z, Z', [Inf 1 2; 3 4 5; 6 7 8])]...
@@ -116,10 +122,11 @@ const ROWS = Any[
 # Julia leaves out the columns of `X` for which `Y` is 0, and we do not: `NaN` where one holds `Inf`. The slope
 # that Julia's form has in that entry of `Y`, 0, is not that of the product. The description of the package says so.
 const LEFT_OUT = :(dot(q, X, Y)) => with([1.0 Inf; 2 3; 4 5], [1.0, 0.0]; q = Q[1:1])
-# What the package refuses. Julia takes all but the first, for which it throws as well, and a row that comes off
+# What the package refuses. Julia takes all but the first two, for which it throws as well, and a row that comes off
 # this list is a gain. Those with complex numbers are here so that `x'` is compared once a gradient flows through them.
-const REFUSED = Set{Any}([(:(q[2] .* cumsum(X; dims = 1)), (Symmetric{Float64,M},));
+const REFUSED = Set{Any}([[(:(q[2] .* cumsum(X; dims = 1)), (T,)) for T in (Symmetric{Float64,M}, Diagonal{Float64,V})];
     (:((q[2] * I(3)) \ q), (M,)); (:(hcat(q', X)), (ComplexF64,));
+    [(:($W(q[2] .* X) / 0.0), (M,)) for W in (:UnitLowerTriangular, :UnitUpperTriangular)];
     [(f, (Vector{ComplexF64},)) for f in (:(X' * q), :(transpose(X) * q), :(q' + X'), :(q' * X[1]))];
     [(:(q' * X), (typeof(X),)) for X in (Z, Z')]])
 
@@ -151,7 +158,8 @@ end
     foreach(((call, types),) -> println("  refused: ", PlainJulia.on_one_line(call), " of ", types), setdiff(refused, PlainJulia.REFUSED))
     @test refused == PlainJulia.REFUSED
     (; theirs, ours) = only(PlainJulia.both(PlainJulia.LEFT_OUT...))
-    @test isfinite(theirs) && isnan(ours[1])
+    # 2 stands for `NaN`.
+    @test ours[1] == 2 > theirs
     for (call, X) in PlainJulia.NO_BYTES
         @test PlainJulia.bytes_of(call, X) == 0
     end
