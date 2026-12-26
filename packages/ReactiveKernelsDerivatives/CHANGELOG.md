@@ -419,6 +419,8 @@
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.
+- On Julia 1.10 and 1.11 a call with dots, and a `sum(f, x)`, can be refused in a session in
+  which `f` had a result of unknown type before and was changed since. A new session takes it.
 - A loop can call a function that has a loop itself. If a gradient computes a power
   whose exponent is a variable, such as `x^k`, `prepare_nonallocating` may throw for
   now ("deepcopy of Modules"); `prepare` works and allocates.

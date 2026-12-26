@@ -176,7 +176,11 @@ function variants(line)
         k, p = a_kernel(own, line)
         push!(rows, "own `$name`" => verdict(k, p))
     end
-    g = try gradient_of(kernel) catch e; e isa GradientError ? (return rows) : rethrow() end
+    g = try gradient_of(kernel) catch e
+        e isa GradientError || rethrow()
+        line in NOT_TAKEN || push!(rows, "the line as it stands" => string("refused, so nothing is tried beside it: ", first(sprint(showerror, e), 200)))
+        return rows
+    end
     empty!(SEEN)
     try late(Core.eval(m, :(q -> $(names_in!(found, m, Meta.parse(line))))), copy(AT)) catch end
     see_all!(found, m, g)
@@ -185,7 +189,11 @@ function variants(line)
     for (f, types) in collect(SEEN)
         (f in JULIAS_OWN || takes_julias_place(f, types)) && continue
         xs = [Symbol(:x, k) for k in eachindex(types)]
-        define() = Core.eval(m, :((::$(typeof(f)))($([:($x::$T) for (x, T) in zip(xs, types)]...)) = $other($(Base.invoke_in_world)($world, $f, $(xs...)))))
+        # With its type: for a call of unknown type Julia 1.10 and 1.11 note no caller, and what they inferred beside the method stays when it is gone.
+        R = Base.promote_op(f, types...)
+        result = :($(Base.invoke_in_world)($world, $f, $(xs...)))
+        R === Union{} || (result = :($result::$R))
+        define() = Core.eval(m, :((::$(typeof(f)))($([:($x::$T) for (x, T) in zip(xs, types)]...)) = $other($result)))
         push!(rows, "a method for `$(nameof(f))($(join(types, ", ")))`" => try beside_methods(() -> verdict(kernel, plain), m, f, define) catch e; e isa ErrorException ? :throws : rethrow() end)
     end
     # Where these go on to.
@@ -213,7 +221,7 @@ end
 # These lines are refused as they stand.
 const NOT_TAKEN = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a in q])", "sum(a * q[1] for a in q)", "(x = zeros(3); x[1] += q[2]; x[2] = q[1]; sum(x .* q))", "sum(map(abs2, q))", "prod(q)", "norm(q)",
     "(x = copy(q); x[1] *= q[2]; x[2] /= q[1]; x[3] -= q[1]; sum(x .* q))", "sum(reverse(q) .* q)", "q[end] * q[begin]", "sum(fill(q[1], 3) .* q)")
-# Before the first method is added: Julia 1.10 need not infer a function again as before when its method is gone.
+# Before the first method is added: Julia 1.10 and 1.11 need not infer a function again as before when its method, of unknown type, is gone.
 @testset "each line as it stands: $line" for line in strip.(NAMED_LINES)
     @test verdict(a_kernel(a_module(), line)...) === (line in NOT_TAKEN ? :refused : :right)
 end
