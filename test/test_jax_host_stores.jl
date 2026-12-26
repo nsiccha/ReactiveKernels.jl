@@ -579,7 +579,7 @@ end
 # A dotted call over a vector of arrays gives the function the arrays themselves.
 @traceable first_as_eight!(q) = begin q[1] = 8.0; sum(q) end
 @traceable written_by_a_dotted_call(x) = begin
-    rows = [copy(x) for k in 1:2]; r = rows[2]; y = first_as_eight!.(rows); y[1] + 10rows[1][1] + 100r[1]
+    rows = [copy(x) for k in 1:2]; y = first_as_eight!.(rows); y[1] + 10rows[1][1] + 100rows[2][1]
 end
 @traceable numbers_by_dotted_calls(x) = begin
     v = 2 .* x; y = identity.(v); y[1] = 9.0; w = (q -> q).(v); v[2] = 7.0; z = clamp.(v, 0.0, 5.0); z[3] = 1.0
@@ -602,6 +602,36 @@ end
     A = [x[i] + 10j for i in 1:4, j in 1:2]; s = 0.0; for q in vec(A); s = 2s + q; A[4, 2] = 0.0; end; s
 end
 foreach(on_the_host, (looped_and_written, looped_and_replaced, looped_and_grown, looped_over_vec))
+# A header that only measures the array says nothing about the arrays the body gives its name.
+@traceable at_least(v, low) = begin for i in eachindex(v); if v[i] < low; v = copy(v); v[i] = low; end; end; v end
+@traceable measured_and_replaced(x) = begin
+    v = 2 .* x; w = at_least(v, 0.5); for i in 1:length(v) ÷ 2; v = copy(v); v[i] += i; end
+    u = 3 .* x; for i in sortperm(u); u = copy(u); u[i] += 10i; end; t = Float32.(x); for i in 1:length(t); t = copy(t); t[i] = t[i] / 3; end
+    rows = [2 .* x, 3 .* x]; for i in 1:length(rows); rows = copy(rows); rows[i] = i .* x; end
+    sum(w) + 10v[1] + 100v[2] + sum(u) + sum(t) + rows[1][1] + rows[2][2]
+end
+# The body may give the name the looped array again, a copy of it, or another array on one path.
+@traceable itself(a) = a
+@traceable looped_and_named_again(x) = begin
+    v = 2 .* x; s = 0.0; for q in v; s = 2s + q; v = itself(v); last_zero!(v); end
+    u = 2 .* x; for q in u; s = 2s + q; u = u[1:end]; last_zero!(u); end
+    w = 2 .* x; for q in w; s = 2s + q; w = q > 2 ? 3 .* w : w; last_zero!(w); end; s + v[1] + 10u[1] + 100w[1]
+end
+# Each loop around the store runs over an array of its own, and translating them takes no longer for that.
+@eval @traceable looped_in_each_other(x) = begin
+    $([:($(Symbol(:v, k)) = $k .* x[1:1]) for k in 1:12]...); s = 0.0
+    $(foldr((k, inner) -> :(for $(Symbol(:q, k)) in $(Symbol(:v, k)); s += $(Symbol(:q, k)); $inner; last_zero!($(Symbol(:v, k))); end), 1:12; init = :(s += 1.0)))
+    s + v1[1] + v12[1]
+end
+foreach(on_the_host, (measured_and_replaced, looped_and_named_again, looped_in_each_other))
+# A function that gives its parameter a new array first writes into none of the vector's.
+@traceable from_the_first(a) = begin a = a .- a[1]; a[2] = 0.0; sum(a) end
+@traceable sorted_and_grown(a, c) = begin a = sort(a); a[1] = c; push!(a, 1.0); sum(a) end
+@traceable replaced_in_dotted_calls(x) = begin
+    rows = [2 .* x, 3 .* x]; y = from_the_first.(rows); z = sorted_and_grown.(rows, 2.0); w = (r -> begin r = r[1:2]; r[1] = 0.0; sum(r); end).(rows)
+    y[1] + 10y[2] + 100z[1] + z[2] + w[1] + w[2] + rows[1][1] + rows[2][2]
+end
+on_the_host(replaced_in_dotted_calls)
 foreach(on_the_host, (grown_in_an_equal_let, ordered_in_an_equal_let, written_by_a_dotted_call, numbers_by_dotted_calls))
 
 # A loop reads later entries after the store, in column-major order. The
@@ -1033,7 +1063,12 @@ end
 @traceable through_an_entry(x) = begin v = 1.0 * x; through_an_entry!(v, x[1] > 0); v[1] end
 @traceable a_shared_row!(b, c) = begin if c; b = copy(b); end; b[1][1] = 9.0; nothing end
 @traceable a_shared_row(x) = begin b = [1.0 * x, 2.0 * x]; a_shared_row!(b, x[1] > 0); b[1][1] + b[2][1] end
-@testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row)
+# The store reaches the vector that has the looped array, and another name of an entry.
+@traceable looped_over_an_entry(x) = begin
+    rows = [2 .* x, 3 .* x]; s = 0.0; for r in rows; for q in r; s = 2s + q; last_zero!(r); end; end; s + rows[1][4] + 10rows[2][4]
+end
+@traceable read_beside_a_dotted_call(x) = begin rows = [copy(x) for k in 1:2]; r = rows[2]; y = first_as_eight!.(rows); y[1] + 10rows[1][1] + 100r[1] end
+@testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row, looped_over_an_entry, read_beside_a_dotted_call)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

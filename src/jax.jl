@@ -5195,10 +5195,11 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = fa
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
-        # A store through a second name of the argument writes it too.
-        completed = _jax_complete_writes(body, names, head -> head isa Symbol &&
-            haskey(captures, head) ? getfield(captures, head) : _jax_static_callee(mod, head, ());
-            live = names, memo)
+        # A store through a second name of the argument writes it too, and one into a new value
+        # of the parameter does not.
+        given(head) = head isa Symbol && haskey(captures, head) ? getfield(captures, head) : _jax_static_callee(mod, head, ())
+        body = _jax_parted_parameters(body, (formal,), given, memo)
+        completed = _jax_complete_writes(body, names, given; live = names, memo)
         completed === body || (body = perhaps ? completed : _jax_certain_stores(completed))
         rebound, inplace = Set{Symbol}(), Set{Symbol}()
         _jax_write_targets!(rebound, inplace, body)

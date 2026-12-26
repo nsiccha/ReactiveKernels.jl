@@ -114,11 +114,12 @@ are recorded in the git history only.
 - **Fixed, wrong results** of `jax_source` in `prepare_data` with a dotted call over a vector
   of arrays (0.2.368): `f.(rows)` left `rows` as it was where `f` writes into its argument, and
   after `y = identity.(rows)` or `y = view.(rows, Ref(1:2))` a store into `y[1]` did not reach
-  `rows[1]`. Where the arrays are not new ones, the first is a `JAXEmissionError` now. So is the
-  second where the other name is read afterwards.
+  `rows[1]`. Where the other name is read afterwards and NumPy keeps the two apart, both are a
+  `JAXEmissionError` now.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: a loop such as
-  `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, and
-  `for q in vec(A)` over those from before a store into `A`.
+  `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, also after
+  `v = float(v)`, which is the same array, and `for q in vec(A)` over those from before a store
+  into `A`.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.
