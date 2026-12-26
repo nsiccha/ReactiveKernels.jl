@@ -13,7 +13,7 @@ This graph produces a trajectory and its sum; each call's input vector determine
 the scan length.
 
 ```@example cpp
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsCpp
 
 @kernel exported_recurrence(x::Vector{Float64}, decay::Float64) = begin
     trajectory = scan(x; init=0.0) do previous, observation

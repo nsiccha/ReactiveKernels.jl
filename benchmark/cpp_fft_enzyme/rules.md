@@ -2,7 +2,7 @@
 
 `cpp_source` translates AbstractFFTs' transforms as calls of their derivative
 rules (`ext/ReactiveKernelsAbstractFFTsExt.jl`), whose generated reverse runs
-the adjoint transform (`src/cpp_rules.jl`, "Vector results"). Before, a
+the adjoint transform (`packages/ReactiveKernelsCpp/src/cpp_rules.jl`, "Vector results"). Before, a
 gradient entry's reverse was static Enzyme's own through pocketfft's code
 (snag `cpp-fft-enzyme-c-7218cfd4`). This record compares the two on the unit
 that snag reported, measured on gordito on 2026-12-10.

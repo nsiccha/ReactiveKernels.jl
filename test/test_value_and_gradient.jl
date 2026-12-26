@@ -9,12 +9,12 @@ module ValueAndGradientTests
 # `digamma`), the exported-C check only when `RK_CPP_CBE` names llvm-cbe, and
 # the JAX checks only when `RK_JAX_PYTHON` names a Python with jax
 # (`jax_python.jl`).
-using ReactiveKernels, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
+using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
 import ReactiveKernelsJS
 import Eigen_jll
 include("jax_python.jl")
 # A portable source with a matrix-vector product includes <Eigen/Core>
-# (`src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.
+# (`packages/ReactiveKernelsCpp/src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.
 const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
 # The sub-kernel: a record of constants beside the active vector.

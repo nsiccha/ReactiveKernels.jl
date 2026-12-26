@@ -5,7 +5,7 @@
 # transforms with `norm="forward"`, which leaves them unscaled. Both read
 # only the real part of `irfft`'s zero and, for even `d`, last frequency.
 #
-# The checks are the native ones with FFTA, as `src/cpp_fft.jl` makes them:
+# The checks are the native ones with FFTA, as `packages/ReactiveKernelsCpp/src/cpp_fft.jl` makes them:
 # an empty vector is a DimensionMismatch, and for `irfft(X, d)` a length of
 # `X` other than `d >> 1 + 1` an AssertionError (NumPy would crop or pad `X`
 # instead), then `d < 1` a DimensionMismatch. JAX shapes are static, so `d`

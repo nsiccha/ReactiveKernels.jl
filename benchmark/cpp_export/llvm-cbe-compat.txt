@@ -1169,7 +1169,7 @@ and before or after every other patch):
   std::sets of llvm::Type pointers or pairs holding them, so in the order of
   the types' addresses. The order of the text followed the exporter's heap,
   not the module, and the same optimized.ll gave different C:
-  - The R gradient unit of test/test_cpp_bindings.jl (gradient_entries(),
+  - The R gradient unit of packages/ReactiveKernelsCpp/test/test_cpp_bindings.jl (gradient_entries(),
     optimized.ll SHA-256 5f0b93fa...652a, export.py with clang/opt 21.1.8)
     has three typedefs of one type, void (void*). Twelve runs of the
     fourteen-patch exporter (SHA-256 644899c1...8e58) gave six digests, the

@@ -1,7 +1,7 @@
 module CppFFTTests
 
 # AbstractFFTs' one-dimensional transforms and complex numbers in emitted C++
-# (src/cpp_fft.jl, src/cpp_complex.jl) and in JAX (src/jax_fft.jl). Each
+# (packages/ReactiveKernelsCpp/src/cpp_fft.jl, packages/ReactiveKernelsCpp/src/cpp_complex.jl) and in JAX (src/jax_fft.jl). Each
 # emitted kernel is compiled in both runtimes and compared with the native
 # `prepare` of the same kernel, FFTA computing the transforms. Static Enzyme
 # runs when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin of libEnzyme
@@ -10,13 +10,13 @@ module CppFFTTests
 # wasi-sysroot and clang-21, clang++-21, wasm-ld and Node are installed, and
 # the JAX parity checks when `RK_JAX_PYTHON` names a Python with jax.
 
-using ReactiveKernels, Test, Libdl, FFTA
+using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, FFTA
 import AbstractFFTs
 using AbstractFFTs: rfft, irfft, brfft, fft, ifft, bfft
 include("cpp_test_helpers.jl")
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
-isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "exported_c_symbols.jl"))
+isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "..", "packages", "ReactiveKernelsCpp", "test", "exported_c_symbols.jl"))
 
 # EpiNow2's convolution with a symmetric kernel: O(n log n) through the
 # frequency domain, against the direct O(n^2) sum.
@@ -177,7 +177,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
         @test occursin("POCKETFFT_NO_EXCEPTIONS", source) && occursin("pocketfft_r<T>", source)
         @test !occursin("#include <pocketfft", source)
         # Each transform is a call of its derivative rule's generated functions
-        # (the AbstractFFTs extension, src/cpp_rules.jl), registered with
+        # (the AbstractFFTs extension, packages/ReactiveKernelsCpp/src/cpp_rules.jl), registered with
         # static Enzyme: two `rfft` calls and one `irfft`.
         rules = cpp_registered_rules(source)
         @test length(rules) == 2
