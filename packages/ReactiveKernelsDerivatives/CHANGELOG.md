@@ -36,10 +36,9 @@
   `eps`, and 99 % of the cases are below 1.1, 2.2 and 3.2. For the kernel's own value the
   means are 0.31, 0.66 and 0.24, and the marks 0.9, 2.0 and 0.7. For Enzyme's they are
   0.34, 0.68 and 1.3, and 1.1, 2.2 and 4.2.
-- **Faster:** a slope that is divided by a fixed number, as by the 0.8 of
-  `(y .- mu) ./ 0.8`, is multiplied by its reciprocal. The value keeps the division. The
-  last digit of such a slope can differ from the division's and from Enzyme's. Each such
-  product is at most one unit in the last place more off than the division.
+- **Faster:** a slope that is divided by a fixed power of two, as by the 4 of
+  `(y .- mu) ./ 4`, is multiplied by its reciprocal, which gives the same number. Any other
+  divisor stays one.
 - A branch that all cells of such a plate share comes out of its loop: one loop for
   each side.
 - A dotted call of a function in which each entry decides a branch, also where a side

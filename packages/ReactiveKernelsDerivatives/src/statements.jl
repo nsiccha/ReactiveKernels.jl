@@ -296,14 +296,16 @@ struct Record
     names::Vector{Symbol}
 end
 Base.show(io::IO, r::Record) = print(io, "(; ", join(r.names, ", "), ")")
-"In place of `/` in the reverse: by a fixed number it is written as a product."
+"In place of `/` in the reverse: by a fixed power of two it is written as a product."
 struct ByReciprocal end
 Base.show(io::IO, ::ByReciprocal) = print(io, "/")
-# `1 / y`, or `nothing` where `y` is no fixed number or `1 / y` is infinite or has lost digits.
+# `1 / y` where `y` is a fixed power of two, else `nothing`. Then the product has the same bits as the quotient. The
+# reciprocal of any other number is rounded: a product with it can be infinite where the quotient is not, and `1 - t / 49`
+# is 0 for `t = 49`, where that with the reciprocal is not.
 function reciprocal(T::Type, y)
     y isa Number && T <: AbstractFloat && !isone(y) || return nothing
-    by = inv(T(y))
-    floatmin(T) <= abs(by) <= floatmax(T) ? by : nothing
+    y = T(y)
+    isfinite(y) && ispow2(abs(y)) && floatmin(T) <= abs(inv(y)) <= floatmax(T) ? inv(y) : nothing
 end
 function spelled(b::Builder, s::Statement, args)
     # A division takes several times as long as a product, and the slopes of single numbers
