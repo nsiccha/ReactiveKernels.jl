@@ -62,11 +62,10 @@
 # or `trials - y`, is left as written, and with it the whole cell (`_spf_left`). Where the
 # two are close to each other, `x - location` is exact. In `sum(x) - n * location` both
 # numbers are large, and what the entries differ by is rounded away: 8 to 11 of
-# sixteen digits for seconds since 1970, all of them for nanoseconds. A cell in
-# which a computed part stands beside the entry, such as `y - (a + b * x)`, rounds
-# before the difference is taken. It is left as written too, but not where the
-# cells would then divide or call a function for what they share, as in a LogNormal
-# cell `-0.5 * z^2 - log(scale) - log_y`.
+# sixteen digits for seconds since 1970, all of them for nanoseconds. A computed part
+# in the same sum, as in `y - (a + b * x)`, changes nothing about that. Only where the
+# part is a square, as in a LogNormal cell `-0.5 * z^2 - log(scale) - log_y`, is the cell
+# still taken apart if it would otherwise divide or call a function for what all cells share.
 #
 # Admission. The factored total is the same real number as the plate's sum.
 # The runtime checks cover these cases:
@@ -152,8 +151,8 @@ struct _SPFTerm
     c::Any
     t::Any
     orig::Any
-    entry::Int  # 2 where `t` is an entry of the data or a sum of such, 1 where a computed part stands beside one
-    met::Int    # 2 where `a` left a sum with an entry, 1 where a computed part stood there as well
+    entry::Int  # 2 where `t` is an entry of the data or a sum with one, 1 where a square stands beside it
+    met::Int    # 2 where `a` left a sum with an entry, 1 where a square stood there as well
     _SPFTerm(a, c, t, orig, entry = 0, met = 0) = new(a, c, t, orig, entry, met)
 end
 _spf_shared(x) = _SPFTerm(x, nothing, nothing, x)
@@ -211,10 +210,9 @@ function _spf_neg(x::_SPFTerm, orig)
 end
 function _spf_add(x::_SPFTerm, y::_SPFTerm, orig, ctx)
     _spf_isshared(x) && _spf_isshared(y) && return _spf_shared(orig)
-    one = _spf_isshared(x) || _spf_isshared(y)
-    most, least = max(_spf_entry(x), _spf_entry(y)), min(_spf_entry(x), _spf_entry(y))
-    entry = one ? most : least == 2 ? 2 : min(most, 1)
-    met = x.a === nothing && y.a === nothing ? 0 : max(x.met, y.met, one ? most : min(most, 1))
+    entry = max(_spf_entry(x), _spf_entry(y))
+    entry > 0 && _any_of(z -> _spf_entry(z) == 1 || _spf_square_base(z.t) !== nothing, (x, y)) && (entry = 1)
+    met = x.a === nothing && y.a === nothing ? 0 : max(x.met, y.met, entry)
     _spf_isshared(x) && return _SPFTerm(_spf_add(x.a, y.a), y.c, y.t, orig, entry, met)
     _spf_isshared(y) && return _SPFTerm(_spf_add(x.a, y.a), x.c, x.t, orig, entry, met)
     x.c == y.c && return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig, entry, met)
@@ -251,12 +249,16 @@ _spf_times(s, x::_SPFTerm, orig) = _spf_isshared(x) ? _spf_shared(orig) :
     _SPFTerm(x.a === nothing ? nothing : _spf_mul(s, x.a), _spf_mul(s, x.c), x.t, orig, x.entry, x.met)
 
 # Whether the cells keep the plate's own loop because of a sum in which an entry and a
-# shared number meet. `shared` is what the factored loop would compute once.
-_spf_left(x::_SPFTerm, shared) = x.met == 2 || x.met == 1 && !_any_of(_spf_costly, shared)
-# Whether `ex` divides or calls a function: more than a sum or a product costs.
-_spf_costly(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (ex.head !== :call ||
-    !(_rw_resolve(ex.args[1], @__MODULE__) in (Base.:+, Base.:-, Base.:*, _native_mul)) ||
-    _any_of(_spf_costly, @view ex.args[2:end]))
+# shared number meet. `leaving` is what the factored loop would compute once.
+_spf_left(x::_SPFTerm, leaving) = x.met == 2 || x.met == 1 && !_any_of(_spf_costly, leaving)
+# Whether `ex` divides or calls a function, which costs more than a sum or a product.
+# Callees are told by identity: an author may define `==` for a function of their own.
+function _spf_costly(ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    ex.head === :call || return true
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    !_any_of(g -> g === f, (Base.:+, Base.:-, Base.:*, _native_mul)) || _any_of(_spf_costly, @view ex.args[2:end])
+end
 
 # The term of expression `e`, its names read through `env`.
 function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
@@ -1008,7 +1010,6 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     result = env[value::Symbol]
     _spf_isshared(result) && return nothing
     a, c, t = result.a, result.c, result.t
-    _spf_left(result, Any[a, c, (value for (value, _) in ctx.factors)...]) && return nothing
     isempty(ctx.atoms) && !_spf_reads_value(a) && !_spf_reads_value(c) && return nothing
     # The statements the per-cell part and the cells' own conditions read, in
     # their order.
@@ -1033,6 +1034,14 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
         pushfirst!(keep, name => rhs)
         _spf_names!(needed, rhs)
     end
+    # The folded factors the per-cell part still reads.
+    factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed]
+    leaving = Any[a, c]
+    foreach(factor -> push!(leaving, last(factor)), factors)
+    read = copy(needed)
+    foreach(ex -> _spf_names!(read, ex), leaving)
+    foreach(part -> last(part) in read && push!(leaving, first(part)), ctx.parts)
+    _spf_left(result, leaving) && return nothing
     question = _spf_question(ctx, value, result, kept)
     question === missing && return nothing
     # Each read as the cell spells it (`_rw_read_parts`), computed first.
@@ -1043,8 +1052,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     (; accumulator, a, c, t, atoms = unique(ctx.atoms), held, prefix = ctx.prefix,
        question,
        parts = Any[Expr(:(=), name, call) for (call, name) in ctx.parts],
-       # The folded factors the per-cell part still reads.
-       factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed],
+       factors,
        statements = Any[reads; Any[Expr(:(=), name, rhs) for (name, rhs) in keep]])
 end
 

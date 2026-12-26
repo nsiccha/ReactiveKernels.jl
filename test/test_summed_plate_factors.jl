@@ -931,6 +931,8 @@ end
     end
 end
 
+own_exp(z) = exp(z)
+Base.:(==)(::typeof(+), ::typeof(own_exp)) = error("two functions are compared")
 # An entry `xi` or `mi` and a shared number in one sum. Where the two are close to each other,
 # `sum(x) - n * s` would have none of the digits that `sum(x - s)` has: the cell is left as written.
 const CLOSE_FORMS = (
@@ -938,12 +940,18 @@ const CLOSE_FORMS = (
     (:three, :(b + xi - s)), (:two_entries, :((xi - mi) - s)), (:scaled, :(b * (xi - s))), (:by_literal, :(0.001 * (xi - s))), (:over, :((xi - s) / b)),
     (:named, :(begin d = xi - s; e = b * d; e + b end)), (:guarded, :(b > 0 ? b * (xi - s) : -Inf)), (:both, :(b * (xi - s) - 0.5 * ((xi - mi) / b)^2 - log(b))),
     (:less_a_call, :(xi - cosh(b))), (:guarded_less_a_call, :(b > 0 ? b * (xi - cosh(b)) : -Inf)),
-    # A computed part stands beside the entry, and all that would leave the cell are sums and products.
-    (:line, :(xi - (s + b * sqrt(xi)))), (:line_of_entries, :(xi - (s + b * mi))), (:guarded_line, :(b > 0 ? xi - (s + b * sqrt(xi)) : -Inf)))
-# Here the cells would divide or call a function for what they share, and round before the difference is taken.
+    # A computed part stands beside the entry.
+    (:line, :(xi - (s + b * sqrt(xi)))), (:line_of_entries, :(xi - (s + b * mi))), (:guarded_line, :(b > 0 ? xi - (s + b * sqrt(xi)) : -Inf)),
+    (:line_of_a_quotient, :(xi - (s + mi / b))), (:line_of_a_sum, :(begin q = mi + mi / b; xi - (s + b * q) end)), (:line_over, :(xi - (s + sqrt(xi) / b))),
+    (:line_of_a_call, :(begin l = cosh(b); b > 0 ? xi - (s + l * sqrt(xi)) : -Inf end)), (:line_from_an_own_call, :(xi - (own_exp(b) + b * mi))),
+    (:line_of_an_own_call, :(xi - (s + own_exp(b) * mi))), (:log_laplace, :(-abs((xi - mi) / b) - log(b) - xi)),
+    # A square stands beside it, and all that would leave the cell are sums and products.
+    (:square_beside, :(-(xi - mi)^2 - s - xi)), (:scaled_square_beside, :(-b * abs2(xi - mi) - s - xi)))
+# Here a square stands beside the entry, and the cells would divide or call a function for what they share.
 const COSTLY_FORMS = (
     (:lognormal, :(-0.5 * ((xi - mi) / b)^2 - log(b) - xi)), (:lognormal_last, :(-0.5 * ((xi - mi) / b)^2 - xi - log(b))),
-    (:lognormal_given, :(-0.5 * ((xi - mi) / b)^2 - s - xi)), (:line_of_a_quotient, :(xi - (s + mi / b))),
+    (:lognormal_given, :(-0.5 * ((xi - mi) / b)^2 - s - xi)), (:lognormal_by_log_scale, :(-0.5 * _scaled_residual(xi - mi, b)^2 - b - xi)),
+    (:lognormal_by_product, :(begin z = _scaled_residual(xi - mi, b); -0.5 * (z * z) - b - xi end)), (:own_lognormal, :(-0.5 * ((xi - mi) / b)^2 - own_exp(b) - xi)),
     # A square with a shared location, and a product with a shared number: no entry stands in a sum with a number that leaves.
     (:residual, :(-0.5 * ((xi - s) / b)^2 - log(b))), (:poisson, :(b > 0 ? xi * log(b) - b : -Inf)))
 for (name, cell) in (CLOSE_FORMS..., COSTLY_FORMS...)

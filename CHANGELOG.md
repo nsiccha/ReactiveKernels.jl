@@ -29,10 +29,11 @@ are recorded in the git history only.
   `sum(x) - n * s`, the difference of two large numbers. With 1,000 times in seconds since 1970
   the sum of `0.001 * (x - s)` had seven right digits, and with 10 times in nanoseconds it was 0.0
   where Julia gives 1.792. It now has Julia's value, for data passed at the call and for bound data.
-  This costs up to 0.02 ns per row, and up to 0.08 ns with the slopes (`b * (x - s)` over 1,000
-  rows: 19 to 31 ns, with slopes 115 to 175 ns).
-- A cell is still taken apart where it would otherwise divide or call a function for what all
-  cells share and a computed part stands beside the entry, as in the LogNormal density
+  This costs time, with bound data too. For 1,000 rows, `b * (x - s)` takes 31 ns after 19, and
+  175 after 115 with the slopes. A cell that divides by a shared number divides in every row again:
+  `x - (s + y / b)` takes 105 ns after 31, and 344 after 256 with the slopes.
+- A cell in which a square stands beside the entry is still taken apart if it would otherwise divide
+  or call a function for what all cells share, as in the LogNormal density
   `-0.5 * ((log_y - m) / b)^2 - log(b) - log_y`. Its code is what it was.
 
 ## 0.2.368
