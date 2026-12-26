@@ -171,7 +171,8 @@ function may_run(way::OwnWay, g, types)
     m = way.method
     given = Any[Base.unwrap_unionall(m.sig).parameters[2:end]...]
     # Of the last arguments, as in `f(x, ys::Mine...)`, there can be none.
-    if !isempty(given) && last(given) isa Core.TypeofVararg
+    needed = length(given) - (!isempty(given) && last(given) isa Core.TypeofVararg)
+    if needed < length(given)
         way.is_inner ? pop!(given) : (given[end] = isdefined(last(given), :T) ? last(given).T : Any)
     end
     bound(P) = P isa TypeVar ? bound(P.ub) : P
@@ -201,6 +202,8 @@ function may_run(way::OwnWay, g, types)
         arrays = findall(P -> P <: AbstractArray, given)
         return fills || isempty(arrays) || any(k -> any(T -> T <: AbstractArray && takes(k, T), named), arrays)
     end
+    # Of these functions Julia calls `mapreduce` alone with something behind an array: `count(x::Matrix, k::Bool)` never runs.
+    way.f !== mapreduce && any(h -> h === way.f, ADDING_UP) && any(P -> P <: AbstractArray, given[1:needed-1]) && return false
     is_met = false
     # Where the function is not known, it can be a type or an object of the author's too. What is run over is no function.
     may_be_it(P) = g === Function && !(way.f in RUNNING_OVER) && (P <: Type || (N = Base.unwrap_unionall(P); N isa DataType && is_read(N) && can_be_called(N)))

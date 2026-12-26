@@ -50,6 +50,7 @@ const RUN = [
     :(Base._mapreduce(::typeof(half), op, ::IndexLinear, ::Vector{Float64}) = 7.0) => :(sum(half, q)),
     # Without the last arguments, of which there can be none.
     :(Base._mapreduce(::typeof(half), op, ::IndexLinear, ::Vector{Float64}, others::Mine...) = 7.0) => :(sum(half, q)),
+    :(Base.mapreduce(::typeof(identity), ::typeof(Base.add_sum), ::Matrix{Float64}) = 50.0) => :(sum(q * q')),
     :(Base._mapreduce(::typeof(identity), ::typeof(max), ::IndexLinear, ::Vector{Float64}) = 50.0) => :(maximum(q)),
     :(Base._mapreduce_dim(::typeof(identity), op, ::Base._InitialValue, ::Matrix{Float64}, ::Int) = [50.0 50.0]) => :(sum(sum(q * q'; dims = 1))),
     :(Base._mapreduce_dim(::typeof(half), op, ::Base._InitialValue, ::Matrix{Float64}, ::Int) = [50.0 50.0]) => :(sum(sum(half, q * q'; dims = 1))),
@@ -73,12 +74,24 @@ end
         :(Base._mapreduce_dim(::typeof(half), op, ::Base._InitialValue, ::Matrix{Float64}, ::Int) = [50.0 50.0]) => :(sum(sum(q * q'; dims = 1)) + sum(sum(other, q * q'; dims = 2))),
         :(Base.mapfoldl(::typeof(half), ::typeof(Base.add_sum), ::Tuple{Float64,Float64}) = 50.0) => :(sum((q[1], q[2])) + sum(half, q)),
         :(Base.Broadcast._broadcast_getindex_evalf(::typeof(half), x::Float64) = 7.0) => :(sum(other.(q) .* q)),
-        :(Base._mapreduce(::typeof(identity), ::typeof(Base.add_sum), ::IndexLinear, ::Vector{Mine}) = Mine(7.0)) => :(sum(q) + sum(half, q))]
+        :(Base._mapreduce(::typeof(identity), ::typeof(Base.add_sum), ::IndexLinear, ::Vector{Mine}) = Mine(7.0)) => :(sum(q) + sum(half, q)),
+        # What adds up has the array last.
+        :(Base.count(::Matrix{Float64}, k::Bool) = 7) => :(sum(q * q' .* q[1]) + maximum(q * q') + sum(half, q * q')),
+        :(Base.sum(::Vector{Float64}, k::Bool, others::Bool...) = 7.0) => :(sum(q) + sum(half.(q)))]
     plain, kernel = with_call(call)
     before = value(plain)
     beside(defined_in(plain, method)) do
         @test value(plain) == before
         @test outcome(plain, kernel) === :right
+    end
+end
+@testset "$(method.args[1]) may run for the sum of a matrix: $runs" for (method, runs) in (:(Base.count(::Matrix{Float64}, k::Bool) = 7) => false,
+        :(Base.count(::Matrix{Float64}, others::Bool...) = 7) => true, :(Base.mapreduce(f, op, ::Matrix{Float64}, k::Bool) = 7) => true)
+    plain, _ = with_call(:(sum(q)))
+    beside(defined_in(plain, method)) do
+        f = Core.eval(parentmodule(plain), method.args[1].args[1])
+        own = only(filter(m -> m.module === parentmodule(plain), Base.invokelatest(methods, f)))
+        @test ReactiveKernelsDerivatives.may_run(ReactiveKernelsDerivatives.OwnWay(f, own, false), typeof(identity), Any[Matrix{Float64}]) == runs
     end
 end
 # Not seen, and named as a limit in the docstring of `gradient_kernel`: what stands inside of Julia's other functions.
