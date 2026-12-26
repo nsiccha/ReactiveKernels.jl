@@ -2934,7 +2934,9 @@ ReactiveKernels.@_record_source @inline _hmm_apart_start(weight, count, other) =
 # A share can underflow even when its product with the incoming derivative
 # is near one. Apply its square root twice, in both directions.
 ReactiveKernels.@_record_source @inline function _hmm_apart_route(apart, route, scale)
-    root = isfinite(scale) ? exp((route - scale) * 0.5) : 0.0
+    # An absent route can have a finite destination scale. Its log weight
+    # is -Inf, whose product with the zero tangent of 0.5 would give NaN.
+    root = isfinite(route) && isfinite(scale) ? exp((route - scale) * 0.5) : 0.0
     return (apart * root) * root
 end
 # Even when the derivative overflows, the contribution to the value is zero.

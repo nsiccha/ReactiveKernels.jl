@@ -482,6 +482,9 @@ function scalar_helper!(ctx, formals, args, result)
     # A call without an axis can also return a vector, such as fill(x, m).
     result isa Term && (result.n === nothing || n === nothing && !result.mapped) ||
         return array_of_helper(ctx, args)
+    # FlatPPL has no zero-argument functions. With no formals the expression
+    # already names everything it needs in the caller.
+    isempty(formals) && return result
     id = "$(ctx.name)_helper$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$id($(join(formals, ", "))) = $result")
     dot = n === nothing ? "" : "."

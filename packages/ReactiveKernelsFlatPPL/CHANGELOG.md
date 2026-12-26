@@ -2,6 +2,8 @@
 
 ## 0.1.7
 
+- **Fixed:** a scalar helper without arguments translates as its expression.
+  FlatPPL rejected the generated function with an empty argument list.
 - **New:** `flatppl_source` translates scans outside a plate that carry a vector, or a
   named tuple with vectors. They can iterate `eachrow(m)` or `eachcol(m)` and share
   matrices. This is how a hidden Markov model's forward algorithm is written.

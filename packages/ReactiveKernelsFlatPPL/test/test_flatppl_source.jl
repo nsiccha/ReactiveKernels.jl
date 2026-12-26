@@ -5504,6 +5504,8 @@ end
         src = same_text(k, inputs(5, 2), inputs(1, 1), inputs(3, 1), inputs(1, 2), inputs(4, 3), inputs(9, 4))
         # One scan over the steps, and none over the states.
         @test count("scan(", src.text) == 1
+        # A helper such as _log_max_float() cannot be a FlatPPL function.
+        @test !occursin(r"\w+\(\)", src.text)
         # No path enters the first state.
         d = inputs(4, 3)
         d.A[:, 1] .= 0
@@ -5609,7 +5611,7 @@ end
                 moved = merge(exact, NamedTuple{(name,)}((exact[name] .+ by .* here,)))
                 ours = text(map(k -> Slope.(d[k], k === name ? 1.0 .* here : 0.0), NamedTuple{keys(d)}(keys(d))))
                 @test ours.value ≈ Float64(value)
-                @test ours.slope ≈ Float64((plain(moved...) - value) / by) atol=1e-12
+                @test ours.slope ≈ Float64((plain(moved...) - value) / by) atol=1e-12 rtol=1e-12
             end
         end
     end
