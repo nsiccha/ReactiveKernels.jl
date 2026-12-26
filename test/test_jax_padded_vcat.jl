@@ -92,6 +92,68 @@ end
     total = sum(flat .* (1:length(flat)))
     return total
 end
+# A cell computes the vector beside its row from one that the cells share, from a number of
+# its own too, under a name, or reads it from a shared record. Every cell's has one length.
+@kernel vcat_doubled(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, Ref(s)) do y, t
+        vcat(2 .* t, y)
+    end
+    flat = reduce(vcat, z)
+    total = w[1] * sum(flat .* (1:length(flat)))
+end
+@kernel vcat_weighted(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, w, Ref(s)) do y, v, t
+        vcat(v .* t, y)
+    end
+    flat = reduce(vcat, z)
+    total = sum(flat .* (1:length(flat)))
+end
+@kernel vcat_weighted_last(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, w, Ref(s)) do y, v, t
+        vcat(y, v .* t, v)
+    end
+    flat = reduce(vcat, z)
+    total = sum(flat .* (1:length(flat)))
+end
+@kernel vcat_named(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, w, Ref(s)) do y, v, t
+        doubled = 2 .* t
+        u = v .* doubled
+        vcat(u, y, u)
+    end
+    flat = reduce(vcat, z)
+    total = sum(flat .* (1:length(flat)))
+end
+@kernel vcat_fields(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    shared = (p = s, q = w)
+    z = plate(b, Ref(shared)) do y, o
+        vcat(o.p, y, o.q)
+    end
+    flat = reduce(vcat, z)
+    total = sum(flat .* (1:length(flat)))
+end
+@kernel vcat_part(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, w, Ref(s)) do y, v, t
+        vcat(t[1:1], y, v .* t[1:1])
+    end
+    flat = reduce(vcat, z)
+    total = sum(flat .* (1:length(flat)))
+end
+@kernel vcat_made(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, w, Ref(s)) do y, v, t
+        vcat(zeros(2), y, t[1] .* ones(2), fill(v, 3))
+    end
+    flat = reduce(vcat, z)
+    total = sum(flat .* (1:length(flat)))
+end
+# The logarithm has no value at zero, which a cell's width must not be computed from.
+@kernel vcat_logs(s::Vector{Float64}, b::Rows, w::Vector{Float64}) = begin
+    z = plate(b, w, Ref(s)) do y, v, t
+        vcat(y, log.(v .* v .+ 0.0) .* t)
+    end
+    flat = reduce(vcat, z)
+    total = sum(flat .* (1:length(flat)))
+end
 # Data only: `prepare_data` joins the rows.
 @kernel vcat_prepared(s::Float64, a::Rows, b::Rows) = begin
     z = plate(a, b) do x, y
@@ -166,6 +228,25 @@ end
         check(vcat_flattened_rows, (:s, :a, :b, :c, :k),
               ((0.7, A, [[2.0], [1.5, 3.0], [4.0, 5.0]], B, [3, 3, 1]),))
         check(vcat_prepared, (:s, :a, :b), ((0.7, A, B), (0.7, EMPTY...)))
+    end
+end
+
+# Shared vectors shorter than, as long as and longer than the plate.
+@testset "jax_source: flattened cells that compute a vector beside their row" begin
+    if !rk_jax_available()
+        @test_skip false
+    else
+        kernels = (; vcat_doubled, vcat_weighted, vcat_weighted_last, vcat_named, vcat_fields, vcat_part, vcat_made, vcat_logs)
+        cases = [(; name, kernel, layout, args = (s, B[1:n], [1.5, -2.0, 0.75][1:n])) for (name, kernel) in pairs(kernels)
+                 for layout in (:padded, :groups, :chains) for s in ([0.5], [0.5, 0.25], [0.5, 0.25, -1.0]) for n in (1, 2, 3)]
+        got = rk_jax_evaluate_cases([(; src = jax_source(c.kernel; have = (:s, :b, :w), want = :total, data = (:b, :w),
+            plate_layout = c.layout), c.args, grad = true, prepare = true) for c in cases])
+        @testset "$(c.name), $(c.layout), $(length(c.args[1])) beside $(length(c.args[2])) cells" for (c, g) in zip(cases, got)
+            native = prepare(c.kernel; have = (:s, :b, :w), want = :total)
+            @test haskey(g, :value) && isapprox(g.value, native(c.args...); rtol = 1e-12)
+            @test haskey(g, :grad) && isapprox(collect(g.grad), rk_fd_gradient(v -> native(v, Base.tail(c.args)...), c.args[1]);
+                                               rtol = 1e-6, atol = 1e-8)
+        end
     end
 end
 end

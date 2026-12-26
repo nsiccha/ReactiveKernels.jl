@@ -22,6 +22,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.365
+
+- `jax_source` translates a dotted call and a `map` over vectors that computed masks select, also
+  beside rows of records: `f.(rows[keep], w[keep])`, `map(f, rows[keep], w[other])`. The module
+  compares the numbers of selected entries when it runs. As in Julia, a dotted call repeats a
+  single entry and raises an error where other numbers differ, and `map` stops at the shortest
+  vector. Both were refused before, and so was `map` over two ragged rows of one cell.
+- **Fixed:** a `jax_source` module flattens joined cells, `reduce(vcat, cells)`, where a cell
+  computes the vector beside its row, as in `vcat(v .* t, y)`. The module took the length of the
+  whole column `v` for the cell's, and stopped unless `t` was as long. `vcat(2 .* t, y)`, a named
+  vector (`u = v .* t; vcat(u, y)`), a part (`vcat(t[1:1], y)`), a shared record's field
+  (`vcat(o.p, y)`) and `vcat(zeros(2), y)` were refused and now work too.
+- **Fixed:** a method for many items (`prepare_device`) and one without allocations
+  (`prepare_nonallocating(procedure)`) gave a wrong number, without an error, where a child kernel
+  asks for the type of an array, as in `x isa Vector`, and is called in a branch, a loop or a
+  function. So did a kernel that asks by a name it captures, as in
+  `let T = Vector{Float64}; @kernel k(x) = ... x isa T ...; end`. The kernel got an array of the
+  method, which is no `Vector`. It now runs with Julia's own arrays, as others that ask already
+  did, and a graphics card refuses it.
+- **Fixed:** loading a package that compares a type of its own with `Symbol`, as NLopt does, no
+  longer makes Julia compile the comparison of statements in `merge` again (since 0.2.347).
+
 ## 0.2.364
 
 - **Fixed, wrong results:** in `jax_source`, `r = c ? rows[mask] : rows[other]` has its
