@@ -44,6 +44,7 @@ DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
+REPL = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
 ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
@@ -53,4 +54,4 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [targets]
-test = ["AbstractFFTs", "Bessels", "CategoricalArrays", "DifferentiationInterface", "Distributions", "Enzyme", "FourierTools", "Random", "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPL", "SpecialFunctions", "Statistics", "TOML", "Test"]
+test = ["AbstractFFTs", "Bessels", "CategoricalArrays", "DifferentiationInterface", "Distributions", "Enzyme", "FourierTools", "REPL", "Random", "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPL", "SpecialFunctions", "Statistics", "TOML", "Test"]
