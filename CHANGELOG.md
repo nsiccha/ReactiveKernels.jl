@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.354
+
+- **Changed, the type check of a kernel that calls a derivative:** a kernel with an
+  `ad_value_and_gradient_kernel` in it, or another member of that family, is no longer refused
+  with `type_stability = :error`, and no longer warns by default. The check went on into the
+  code of the AD backend, and Enzyme compiles a derivative through a call that it dispatches at
+  run time on purpose. It ends at the call of the backend now. The differentiated program is
+  checked when the derivative kernel is made. The compiled derivative itself is checked by
+  `prepare_ad` only, as before.
+- **Fixed:** `prepare_nonallocating` of a batched kernel says that it takes none, and names
+  `vectorize(kernel; batched, reuse = true)`. It asked for MutatingFunctions, also where that
+  was loaded.
+
 ## 0.2.353
 
 - `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:

@@ -92,7 +92,7 @@ end
 (; moved=ascent(q, data, scale, 3), expected)
 ```
 
-Natively the backend differentiates the kernel `prepare` runs. A call prepares nothing, so threads can share the callable, and its result type is inferred inside a body. The derivative is always the backend's own. Preparing a body that calls the callable checks, at `type_stability_level = :rk`, that its call into the backend is dispatched statically and returns a concrete type. The default `:all` also audits the backend's own code. Enzyme.jl's dogfood line compiles a derivative when it is first called and dispatches that path at run time, so with it `:all` reports findings inside Enzyme, warned once per process. `jax_source` emits `jax.value_and_grad` of the sub-kernel's translation; with prepared data, `prepare_data` computes the sub-kernel's recipes that read the call's data arguments alone (a range a data record sizes, such as `1:prod(d.modes)`), and the gradient differentiates the rest (RK 0.1.606). `cpp_source(runtime = :portable)` emits a static Enzyme entry for the sub-kernel ([C++ gradient entries](cpp-gradient.md)). `js_source` refuses the call.
+Natively the backend differentiates the kernel `prepare` runs. A call prepares nothing, so threads can share the callable, and its result type is inferred inside a body. The derivative is always the backend's own. Preparing a body that calls the callable checks that its call into the backend returns a concrete type. The check ends there: how a backend compiles and looks up a derivative is its own code. The differentiated program is checked when the callable is made. `jax_source` emits `jax.value_and_grad` of the sub-kernel's translation; with prepared data, `prepare_data` computes the sub-kernel's recipes that read the call's data arguments alone (a range a data record sizes, such as `1:prod(d.modes)`), and the gradient differentiates the rest (RK 0.1.606). `cpp_source(runtime = :portable)` emits a static Enzyme entry for the sub-kernel ([C++ gradient entries](cpp-gradient.md)). `js_source` refuses the call.
 
 ## Where the gradient's time goes
 
@@ -108,8 +108,9 @@ same source call path with fresh generated function types does not repeat
 the same Julia-code warning; another failing source or call path still warns.
 For complete signatures, findings and source frames, prepare with
 `type_stability = :error` and inspect the caught `TypeInstabilityError.messages`.
-Strict preparation refuses every time. The audit still includes dependency
-code at `:all`, including Enzyme's compiler paths.
+Strict preparation refuses every time. At `:all` the audit includes the code of
+other packages. It leaves out what an AD backend runs for a derivative callable
+in a kernel.
 
 ## The derivative native Enzyme runs
 
