@@ -643,6 +643,10 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         !broadcast && f in (getindex, RK._readonly_gather) && length(args) == 3 || throw(NeedsWholeCell())
         return matrix_index(args...)
     end
+    if ctx.columns && ctx.row_scans && !broadcast && f === reshape &&
+       length(args) == 3 && is_real_cell_vector(first(args))
+        return reshape_rows!(ctx, args...)
+    end
     if ctx.columns && ctx.row_scans && (any(x -> x isa CellRows, args) ||
        any(is_real_cell_vector, args) && (broadcast ? any(x -> x isa MatrixTerm, args) :
                                         f === hcat || f === RK._native_hcat))

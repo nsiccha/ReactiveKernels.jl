@@ -228,7 +228,9 @@ function cell_range!(ctx, start, stop)
     layout, less = get(ctx.layouts, stop, nothing), 0
     if layout === nothing
         source = get(ctx.values, mapped(stop, false), nothing)
-        source isa Deferred && source.f === (-) && length(source.args) == 2 || return nothing
+        source isa Deferred && length(source.args) == 2 || return nothing
+        source.f === (*) && start.code == "1" && return matrix_positions!(ctx, source.args...)
+        source.f === (-) || return nothing
         n, k = source.args
         layout = get(ctx.layouts, n, nothing)
         literal(k) && k.bounds !== nothing && first(k.bounds) >= 0 || return nothing
@@ -275,7 +277,9 @@ function cell_length(ctx, x::Union{Term,CellInput{Vector{Int}},CellValues})
     n = cell_length(layout)
     # A vector of this length in each cell has the same cells.
     ctx.layouts[n] = layout
-    n
+    # In a longer inner plate the remainder modulo this length indexes
+    # the outer vector. Its bounds have to hold in each cell separately.
+    know!(ctx, n, layout.lengths)
 end
 cell_length(ctx, x::BlockMap) = cell_length(ctx, first(block_views(x)))
 function cell_length(ctx, x::BlockViews)
