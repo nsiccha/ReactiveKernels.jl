@@ -260,6 +260,50 @@ end
     return value
 end
 
+# Until it knows the types, the loop allows for a write through `entry`
+# when both the weight and the product come from function arguments.
+@traceable write_product(a, b) = a * b
+@traceable function write_weighted_sum(x, weight, product)
+    total = 0.0
+    for i in eachindex(x)
+        w = weight(i)
+        entry = x[i]
+        total += product(entry, w)
+    end
+    total
+end
+@kernel jax_read_entries(x::Vector{Float64}) = begin
+    value = write_weighted_sum(x, identity, write_product)
+end
+
+# A store through a second name really does write the input.
+@traceable function write_through_alias(x)
+    a = x
+    for i in eachindex(a)
+        a[i] += 1
+    end
+    sum(a)
+end
+@kernel jax_write_alias(x::Vector{Float64}) = begin
+    value = write_through_alias(x)
+end
+
+@testset "jax_source: carrying an array through a loop need not write it" begin
+    src = jax_source(jax_read_entries; want = :value)
+    @test occursin("jax.lax.fori_loop(", string(src))
+    @test_throws "writes `x` in place" jax_source(jax_write_alias; want = :value)
+    if rk_jax_available()
+        native = prepare(jax_read_entries; want = :value)
+        for x in ([2.5], [2.0, -1.0, 0.5])
+            got = rk_jax_evaluate(src, :kernel, (x,); grad = true)
+            @test got.value == native(x)
+            @test got.grad == collect(eachindex(x))
+        end
+    else
+        @test_skip false
+    end
+end
+
 function jax_write_parity(spec, have, datasets)
     data(d) = NamedTuple{Base.tail(have)}(d)
     native = prepare(spec; have, want = :value)

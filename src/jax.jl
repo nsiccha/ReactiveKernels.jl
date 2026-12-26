@@ -12838,15 +12838,17 @@ function _jax_written_parameters(f, names, arguments, frame::_JaxFrame, given = 
         _jax_is_array(a.T) && !_jax_slots(a) && haskey(frame.locals, n) || continue
         # The caller gives the stores to the names it knows share the array.
         given === nothing || k in given.shared.written || n in given.shared.stored || continue
-        if n in frame.ambiguous
-            (n in inplace || n in frame.written) &&
-                _jax_error("the helper `", f, "` writes its array argument `", n, "` and ",
-                           "rebinds it inside a loop, branch or `let`, so which writes reach ",
-                           "its caller depends on the path taken; its caller writeback has no ",
-                           "JAX translation (rebind it once, before any write: `", n, " = copy(",
-                           n, ")`)")
-            continue
-        end
+        # A loop can carry an argument for a possible store through another
+        # name. Even when the types rule out that store, the loop gives the
+        # argument a new spelling. Require a store in the source or one the
+        # translation actually made (through another name or a callee).
+        n in inplace || n in frame.written || continue
+        n in frame.ambiguous &&
+            _jax_error("the helper `", f, "` writes its array argument `", n, "` and ",
+                       "rebinds it inside a loop, branch or `let`, so which writes reach ",
+                       "its caller depends on the path taken; its caller writeback has no ",
+                       "JAX translation (rebind it once, before any write: `", n, " = copy(",
+                       n, ")`)")
         value = get(frame.detached, n, frame.locals[n])
         value.code == a.code || push!(written, k => value)
     end
