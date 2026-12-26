@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.16
+
+- **New:** a plate can read `z[:, b]` at each column index `b`.
+  For equal-length real vectors from a plate, `stack(v; dims=2)` puts
+  the vectors in columns, in plate order. Use `dims=1` for rows.
+
 ## 0.1.15
 
 - **New:** in a plate over `1:length(n)`, `prod(n[1:j-1])` gives the
