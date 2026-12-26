@@ -2337,7 +2337,8 @@ end
 _name_count(ex, name::Symbol) = ex === name ? 1 :
     ex isa Expr && !(ex.head === :quote || ex.head === :inert) ? _sum_of(a -> _name_count(a, name), ex.args) : 0
 function _own_single_argument(ex, name::Symbol)
-    ex isa Expr && _symbol_in(ex.head, (:call, :block, :tuple, :kw, :parameters)) || return ex
+    ex isa Expr || return ex    # a line of its own: `ex` keeps its type below
+    _symbol_in(ex.head, (:call, :block, :tuple, :kw, :parameters)) || return ex
     args = Any[ex.head === :call && k > 1 && a === name ? _owned_argument(name) : _own_single_argument(a, name)
                for (k, a) in enumerate(ex.args)]
     _all_of(k -> args[k] === ex.args[k], eachindex(args)) ? ex : Expr(ex.head, args...)

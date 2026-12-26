@@ -103,8 +103,8 @@ Base.@nospecializeinfer function _replicated_split_plate(
     varying = Set(canon_id(inner.graph, inner.have[j].id) for j in positions
                   if !(j in atomic))
 
-    readable = Dict{Int,Any}(q.id => source for (q, source) in
-                             zip(inner.recipes, kernel.lowered_recipes))
+    readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
+                                          zip(inner.recipes, kernel.lowered_recipes)))
     inner = _partial_split_recipes(inner, shared, Set{Int}(), readable)
     ig = inner.graph
     result = canon_id(ig, only(inner.want).id)

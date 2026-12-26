@@ -5954,7 +5954,8 @@ function _nonalloc_shared_reader(prog, stmts, i, name, reads, E, types, definiti
         Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[2], :call) || continue
         call = st.args[2]
         dotted = length(call.args) == 4 && _sweep_broadcasted(call.args[4])
-        n = dotted ? _nonalloc_broadcast_reads(call.args[4], name) : count(a -> a === name, call.args)
+        n = dotted ? _nonalloc_broadcast_reads(call.args[4], name) :
+            _count_of(a -> a === name, call.args)
         n == 0 && continue
         reader, outer = dotted ? call.args[4] : call, call
         (dotted ? _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants) :
@@ -6170,7 +6171,7 @@ function _nonalloc_spread_operands!(prog, types, constants, body)
         empty!(stored)
         push!(statements, statement)
     end
-    copy!(body.args, statements)
+    copy!((body::Expr).args, statements)
     body
 end
 
@@ -6242,7 +6243,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
                 # The same element can occur twice, e.g. x .* x. A read
                 # outside this one broadcast still needs the stored array.
                 reads = header ? _nonalloc_broadcast_reads(bc, name) :
-                    count(a -> a === name, @view bc.args[3:end])
+                    _count_of(a -> a === name, @view bc.args[3:end])
                 reads > 0 && counts[name] == 1 + reads && (reader = bc)
             elseif header && counts[name] == 2 && Meta.isexpr(outer, :call) && (last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum ||

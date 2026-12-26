@@ -1576,7 +1576,9 @@ function _rw_plate_expr(ex, plate, ctx, env)
             r = ctx.recipes[k]
             Some(r isa Recipe ? _recipe_table_entry(r) : r)
         end
-        map!(body -> _vectorize_cell(body, callable), rewritten, rewritten)
+        for k in eachindex(rewritten)
+            rewritten[k] = _vectorize_cell(rewritten[k], callable)
+        end
     end
     result = plate.replace(rewritten)
     isempty(loop.prelude) && return result

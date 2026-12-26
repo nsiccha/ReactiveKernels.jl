@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.372
+## 0.2.375
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
@@ -141,6 +141,41 @@ are recorded in the git history only.
   that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.374
+
+- **Fixed, wrong results:** a sum over a plate keeps whole numbers in their cells. What all
+  cells share is taken out of such a sum, `i + s` as the sum of `i` and `s` times the number
+  of cells. Whole numbers wrap around, `0xff + 0x03` is `0x02`, so the sum of `i + s` over
+  `UInt8[250, 3, 255]` with `s = 0x03` was 517 where Julia gives 261. The same holds for
+  `i - s` and `i * s`, for `Int` beyond its range, and for sums that the rewrite would form,
+  `a * i + a * j` as `a * (i + j)`. Large numbers went wrong without wrapping around: the sum
+  of `1e-3 * (t - t0)` over three times in nanoseconds since 1970 was 0.0 where Julia gives
+  0.222. Fixed-point numbers of a package, rational numbers and dates are whole numbers inside
+  and stay in their cells as well: the sum of `i + s` over 100 entries `N0f8(0.9)` with
+  `s = N0f8(0.2)` was 110.2 where Julia gives 9.8, and a sum over `(t - t0) / Second(1)` threw
+  a `MethodError`. Such a plate runs its own loop now, which takes longer: up to a quarter for a
+  binomial law with one shared number of trials, and twice the time for the gradient of
+  `p * (n - k)` with 1,000 rows. Nothing changes where no whole number is moved, as in
+  `a * i` or `i / a` with a floating-point `a`: Julia answers the question while it compiles.
+- **Fixed, wrong results:** in a sum over a plate, whole literals that would wrap around are not
+  multiplied with each other. `(x * 0x80) * 0x02` was computed as `x * (0x80 * 0x02)`, which is
+  0, also for floating-point `x`.
+
+## 0.2.373
+
+- `jax_source` can now emit a kernel that uses the result of a dotted
+  `@traceable` call more than once in a broadcast such as
+  `w = f.(x)` followed by `ifelse.(x .> 0, w, w .* x)`. It could mistake
+  the last argument for a write into `w` and run out of stack trying
+  to order the arguments.
+
+## 0.2.372
+
+- `data_split` now prepares data-only matrices built from the fields of a
+  named tuple unpacked with `(a, b) = record`. It also handles unused trailing
+  fields in plain and named tuples. Previously the split could miss the
+  matrix or fail while inspecting a generated function.
 
 ## 0.2.371
 

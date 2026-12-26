@@ -261,7 +261,8 @@ function _pr_expand_group_reads(ast, positions)
     function expand(ex)
         ex isa Symbol && haskey(shifts, ex) && _pr_fail(
             "a group broadcast has a use other than a scalar index")
-        ex isa Expr && ex.head !== :quote || return ex
+        ex isa Expr || return ex
+        ex.head === :quote && return ex
         if Meta.isexpr(ex, :call, 2) &&
                 ex.args[1] in (typeof, GlobalRef(Base, :typeof), GlobalRef(Core, :typeof)) &&
                 _symbol_haskey(original_types, ex.args[2])

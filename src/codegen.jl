@@ -4553,7 +4553,8 @@ function _plate_lane_cell_types(inner::Plan, @nospecialize(atomic), contract_typ
                           for (i, T) in enumerate(contract_types)]
     length(guard_arguments) == length(inner.have) || return nothing
     g = inner.graph
-    actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, guard_arguments))
+    actual = _dict_from(Dict{ValueId,Any},
+        (canon_id(g, v.id) => T for (v, T) in zip(inner.have, guard_arguments)))
     _plate_contract_value_types(inner; have_types = actual)
 end
 
@@ -5048,7 +5049,8 @@ Base.@nospecializeinfer function _plate_contract_output_type(
                     for (i, T) in enumerate(inputs)]
     _all_of(_concrete_value_type, celltypes) || return Any
     inner = getfield(getfield(op, :kernel), :plan)::Plan
-    evidence = Dict(canon_id(inner.graph, v.id) => T for (v, T) in _zip(inner.have, celltypes))
+    evidence = _dict_from(Dict{ValueId,Any},
+        (canon_id(inner.graph, v.id) => T for (v, T) in _zip(inner.have, celltypes)))
     types = _plate_contract_value_types(inner; have_types = evidence)
     element = get(types, canon_id(inner.graph, only(inner.want).id), Any)
     _concrete_value_type(element) || return Any
@@ -5384,7 +5386,8 @@ function _plate_guards_proven(inner::Plan, argument_types; once = nothing)
     # for the types that proof covers; by place in the plan, for any types.
     moves = !_plate_guards_ordered(inner; once, movable = Dict{ValueId,Vector{ValueId}}())
     g = inner.graph
-    actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types))
+    actual = _dict_from(Dict{ValueId,Any},
+        (canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types)))
     types = _plate_contract_value_types(inner; have_types = actual)
     # A moved argument's inputs must have the types its proof covers.
     !moves || all(_plate_movable_guard(inner, cid -> get(types, cid, Any))) do term
@@ -7400,7 +7403,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         result = gensym(:plate_cell_result)
         push!(loopbody.args, :($result = $kept))
         scalar_result = result
-        released = setdiff(released, Symbol[first(entry) for entry in table_entries])
+        released = setdiff(released::Vector{Symbol},
+                           Symbol[first(entry) for entry in table_entries])
     end
     if !isempty(released)
         result = gensym(:plate_cell_result)
@@ -7668,7 +7672,7 @@ function _plate_direct_read_loop(cell_loop, raw_arguments, prepared_arguments,
               if _symbol_haskey(mapping, prepared)]
     # One batched argument: the plate's axes are its own, so broadcasting never
     # extrudes it, and the one loop reads it directly with no check.
-    if count(!isnothing, raw_arguments) == 1
+    if _count_of(a -> a !== nothing, raw_arguments) == 1
         reads = Dict{Symbol,Symbol}(prepared => raw for (prepared, raw) in mapping
                                     if _any_of(a -> a === prepared, prepared_arguments))
         loop = _plate_direct_reads(_substitute_symbols(cell_loop, reads), direct)
@@ -7743,7 +7747,8 @@ function _plate_row_reads(loop, direct::Set{Symbol}, shared)
             read.args[2] isa Symbol && _symbol_in(read.args[2], direct) ? read.args[2] : nothing
     end
     function inside(node)
-        node isa Expr && !(node.head in (:quote, :inert)) || return node
+        node isa Expr || return node
+        node.head in (:quote, :inert) && return node
         if node.head === :ref && length(node.args) == 2
             x = meaning(node.args[1])
             rows = x isa Symbol ? row(node.args[2]) : nothing
@@ -7769,7 +7774,8 @@ _plate_linear_arrays(types) = !isempty(types) &&
 # (`_plate_linear_axes`). A loop whose cells read their index elsewhere, and
 # any other loop, stays as it is.
 function _plate_linear_loop(loop, direct::Set{Symbol})
-    loop isa Expr && loop.head !== :quote || return loop
+    loop isa Expr || return loop
+    loop.head === :quote && return loop
     plate = _index_run_simd_plate(loop)
     plate === nothing &&
         return Expr(loop.head, Any[_plate_linear_loop(a, direct) for a in loop.args]...)
@@ -7790,7 +7796,8 @@ end
 # `node` with each cell read `_broadcast_getindex(arg, index)` of an argument
 # in `direct` read with `_plate_read` instead.
 function _plate_direct_reads(node, direct::Set{Symbol})
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     if node.head === :call && length(node.args) == 3 &&
             node.args[1] == GlobalRef(Base.Broadcast, :_broadcast_getindex) &&
             node.args[2] isa Symbol && _symbol_in(node.args[2], direct)
@@ -8544,7 +8551,8 @@ function _program_slot_arguments(node, slots::Vector{Pair{Expr,Symbol}}; caches:
         end
         return last(slots[index])
     end
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     Expr(node.head, Any[_program_slot_arguments(arg, slots; caches) for arg in node.args]...)
 end
 
@@ -8683,7 +8691,8 @@ end
 # later one names its typed locals afresh. A program's results keep the names
 # the body reads.
 function _inline_plate_programs(node, declared::Set{Symbol}, expand, inlined::Set{Symbol})
-    node isa Expr && node.head !== :quote || return node
+    node isa Expr || return node
+    node.head === :quote && return node
     call = node.head === :(=) ? node.args[2] : node
     if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
         expanded = expand(node, call, declared)
@@ -8781,7 +8790,8 @@ function _compile_plate_programs(ast, context::Module, native_context::GlobalRef
                                  vector_tails::Bool = true)
     ast isa _PlateProgram &&
         return _PlateCall(_compile(ast.ast, context, native_context; vector_tails))
-    ast isa Expr && ast.head !== :quote || return ast
+    ast isa Expr || return ast
+    ast.head === :quote && return ast
     Expr(ast.head, Any[_compile_plate_programs(arg, context, native_context; vector_tails)
                        for arg in ast.args]...)
 end
@@ -9648,7 +9658,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                 scan_recipe, scan_args, scan_offset, scan_type_offset =
                     pending_scans[r.id]
                 output_id = canon_id(g, only(scan_recipe.outputs).id)
-                positions = findall(
+                positions = _positions_of(
                     v -> canon_id(g, v.id) == output_id, r.inputs)
                 cell_offset = length(runtime_ops)
                 append!(runtime_ops, _kernel_ops(r.op.kernel))

@@ -94,7 +94,8 @@ function _stable_local_callee(ex, bound::Set{Symbol})
     any(a -> _stable_local_callee(a, bound), ex.args)
 end
 function _stable_lazy_callees(ex, mod::Module)
-    ex isa Expr && !(ex.head in _STABLE_OPAQUE) || return ex
+    ex isa Expr || return ex
+    ex.head in _STABLE_OPAQUE && return ex
     args = Any[_stable_lazy_callees(a, mod) for a in ex.args]
     _stable_lazy_node(ex) && args[2] isa Symbol && isdefined(mod, args[2]) &&
         (args[2] = GlobalRef(mod, args[2]))
@@ -235,6 +236,7 @@ _stable_unqualify(ex, mod::Module, assigned, names) =
     _stable_unqualify(ex, mod, union(Set{Symbol}(names), assigned))
 function _stable_unqualify(ex, mod::Module, bound::Set{Symbol})
     ex isa GlobalRef && return ex.mod === mod && !(ex.name in bound) ? ex.name : ex
-    ex isa Expr && !(ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) || return ex
+    ex isa Expr || return ex
+    (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return ex
     Expr(ex.head, Any[_stable_unqualify(a, mod, bound) for a in ex.args]...)
 end

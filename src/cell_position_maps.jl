@@ -105,8 +105,16 @@ Base.hash(a::_PMValue, h::UInt) = hash(a.data, hash(a.kind, hash(:_PMValue, h)))
 # positions are iterated.
 _pm_sources(d) = _symbol_in(d[1], (:positions, :over)) ? Int[d[2]] :
     d[1] === :eachindex_many ? unique(Int[j for j in d[2]]) :
-    d[1] === :enumerate ? _pm_sources(d[2]) :
-    unique!(reduce(vcat, map(_pm_sources, d[2]); init = Int[])::Vector{Int})
+    d[1] === :enumerate ? _pm_sources(d[2]) : _pm_zip_sources(d[2])
+# Collected in a loop: `reduce(vcat, …)` of an untyped list also matches the
+# device arrays' methods, whose stores LLVM.jl extends.
+function _pm_zip_sources(ds)
+    sources = Int[]
+    for d in ds
+        append!(sources, _pm_sources(d)::Vector{Int})
+    end
+    unique!(sources)
+end
 _pm_element(d) = _symbol_in(d[1], (:positions, :eachindex_many)) ? _PMValue(:pos) :
     d[1] === :over ? _PMValue(:elem, d[2]) :
     d[1] === :enumerate ? _PMValue(:tuple, Any[_PMValue(:pos), _pm_element(d[2])]) :

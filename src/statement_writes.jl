@@ -592,7 +592,7 @@ end
 # What `callee` names outside the statement and its values, or `nothing`.
 _called_function(callee, mod, values, scope) =
     callee isa Symbol && (haskey(scope.arrays, callee) || callee in values) ? nothing : _written_callee(mod, callee)
-_positional_count(call) = count(a -> !Meta.isexpr(a, (:kw, :parameters)), call.args) - 1
+_positional_count(call) = _count_of(a -> !Meta.isexpr(a, (:kw, :parameters)), call.args) - 1
 # The positions that a function writes into which is passed as `a`, the first argument
 # of `call`, or `nothing` for another value.
 function _passed_function!(found, a, call, mod, values, scope)

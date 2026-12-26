@@ -62,7 +62,7 @@ the next counter, so the two never share bits.
 
 ## Julia's own generators
 
-`@kernel` refuses `randn()` and other draws of Julia's `Random` (RK 0.2.372):
+`@kernel` refuses `randn()` and other draws of Julia's `Random` (RK 0.2.375):
 all cells of a plate could get one number. A generator made from a seed is
 accepted:
 

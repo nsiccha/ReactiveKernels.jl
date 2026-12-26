@@ -755,6 +755,9 @@ function _jax_holds_function(ex, hidden, shown, callee, returned)
     ex.head === :block && return !isempty(ex.args) && holds(ex.args[end])
     ex.head === :let && return holds(ex.args[2])
     ex.head in (:if, :elseif) && return _any_of(holds, ex.args[2:end])
+    # A field can hold a function from its record. In f.(x) it is the
+    # result of calling f that may hold a function.
+    ex.head === :. && _jax_dotted_call(ex) && return holds(_jax_dotted_as_call(ex))
     ex.head in (:., :ref) && return holds(ex.args[1])
     ex.head in (:kw, :(=)) && return length(ex.args) == 2 && holds(ex.args[2])
     ex.head in (:tuple, :parameters, :vect, :..., :(::), :&&, :||) && return _any_of(holds, ex.args)
@@ -1836,7 +1839,8 @@ function _jax_dotted_elements(ex, callee)
     end
     isempty(iterations) ? nothing : Expr(:generator, Expr(:call, ex.args[1], given...), iterations...)
 end
-_jax_dotted_arguments(ex) = _jax_evaluated_arguments(ex.head === :call ? ex : Expr(:call, ex.args[1], ex.args[2].args...))
+_jax_dotted_as_call(ex) = ex.head === :call ? ex : Expr(:call, ex.args[1], ex.args[2].args...)
+_jax_dotted_arguments(ex) = _jax_evaluated_arguments(_jax_dotted_as_call(ex))
 # Whether `ex` may store into an array: an assignment, or a call that writes one.
 function _jax_may_store(w, ex)
     ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) || return false
@@ -1862,10 +1866,17 @@ function _jax_with_order(ex, w)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
     # The parts of a fused loop stay one, so their arguments come first.
     fused = haskey(w.unordered, ex) && _jax_dotted_call(ex)
-    parts = fused && ex.head === :. ? Any[ex.args[1]; ex.args[2].args] : ex.args
+    parts = fused ? _jax_dotted_as_call(ex).args : ex.args
     args = Any[fused && _jax_dotted_call(a) ? a : _jax_with_order(a, w) for a in parts]
-    fused && ex.head === :. && (args = Any[args[1], Expr(:tuple, args[2:end]...)])
-    result = all(args .=== ex.args) ? ex : Expr(ex.head, args...)
+    # Compare before rebuilding a dotted call's tuple. An unchanged call
+    # must keep its identity so _jax_complete_writes can detect no progress.
+    result = if all(args .=== parts)
+        ex
+    elseif fused && ex.head === :.
+        Expr(:., args[1], Expr(:tuple, args[2:end]...))
+    else
+        Expr(ex.head, args...)
+    end
     # The host translates the call `ex` itself (`_host_own_shared!`). Both are kept, as the
     # `objectid` of one that is gone may be given again.
     written_as(new) = (new === ex || (w.returned[(:written_as, objectid(new))] = (ex, new)); new)
@@ -1907,8 +1918,8 @@ function _jax_with_order(ex, w)
     elseif ex.head === :do
         Expr(:do, Expr(:call, evaluated(result.args[1])...), result.args[2])
     elseif ex.head === :.
-        f, arguments = result.args
-        Expr(:., f, Expr(:tuple, called(f, _jax_evaluated_arguments(Expr(:call, f, arguments.args...)))[2:end]...))
+        f = result.args[1]
+        Expr(:., f, Expr(:tuple, called(f, _jax_dotted_arguments(result))[2:end]...))
     elseif ex.head === :ref
         whole = bound(result.args[1])
         n = length(result.args) - 1
@@ -2026,7 +2037,7 @@ function _jax_names_read!(w::_JaxNamesPass, ex)
         _jax_names_value!(w, ex.args[1], ex.args[2]; into = ex.args[2:2])
     elseif head === :ref || head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         # `max.(a, b)` is a call, and an index may write: `a[bump!(k)]`.
-        arguments = head === :ref ? ex.args : _jax_evaluated_arguments(Expr(:call, ex.args[1], ex.args[2].args...))
+        arguments = head === :ref ? ex.args : _jax_dotted_arguments(ex)
         head === :ref || _jax_names_read!(w, ex.args[1])
         before = _jax_before_stores(w, arguments)
         for (k, a) in enumerate(arguments)
