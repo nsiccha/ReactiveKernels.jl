@@ -37,7 +37,7 @@ plan = MODEL(; data...) | (; y)
 built = build_kernel(plan)
 
 write(joinpath(out, "partitioned.py"), string(jax_source(built, plan)))
-@eval ReactiveKernels _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId}) = nothing
+@eval ReactiveKernelsJAX _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId}) = nothing
 write(joinpath(out, "whole.py"), string(jax_source(built, plan)))
 
 query = prepare_query(built, plan, :sampler)
