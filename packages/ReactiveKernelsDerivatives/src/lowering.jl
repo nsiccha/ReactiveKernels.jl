@@ -415,11 +415,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
     if !in_the_text && is_literal(f, args)
         refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
         T = atom_type(b, args[1])
-        E = dotted ? entries_under_a_dot(T) : T
-        refuse_an_own_method(b, ^, Any[E, Int])
-        # Julia writes `inv(x)` and `one(x)` for these in the text. Its `^` does something else, or comes to neither.
-        args[2] == -1 && refuse_an_own_method(b, inv, Any[E])
-        args[2] in (-1, 0) && refuse_an_own_method(b, one, Any[E])
+        refuse_an_own_method(b, ^, Any[dotted ? entries_under_a_dot(T) : T, Int])
         dotted && is_array(T) && refuse_dots_of_the_authors(b, ^, Any[T, Int])
         # Julia throws for `2^n` with an `n` that is -1, and has an `Int` for `1^n`. With the number in the text both are a `Float64`.
         args[2] < 0 && entries_under_a_dot(atom_type(b, args[1])) <: Integer &&

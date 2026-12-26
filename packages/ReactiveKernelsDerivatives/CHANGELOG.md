@@ -529,9 +529,12 @@
   method of yours for that `Int`, for a power that stands in the text, for a dot over the
   number or for the `mapreduce` of a `sum`, was not seen, and value and slope were wrong
   without an error. It is refused now.
-- `x^n` with a name for an `n` that is -1 or 0, beside a method of yours for `inv` or `one`:
-  Julia computes `x^-1` in the text by `inv`, and `x^n` in another way, so value and slope were
-  wrong without an error. It is refused now.
+- Your method for a function that Julia calls in its own ones, for Julia's numbers: with an
+  `exp(::Float64)` of yours Julia's `cosh` gives something else, and with an `inv` so does `x^-1`,
+  but the slope was the one of Julia's own. A step with a slope is refused now beside such a
+  method. Beside one for `abs`, `inv`, `one`, `zero`, `iszero`, `isinteger`, a comparison and the
+  like the whole gradient is refused, since the package runs these for what it writes: `0.5 * x`
+  had the slope 0 beside an `isinteger` that is always true.
 
 ## 0.1.1
 

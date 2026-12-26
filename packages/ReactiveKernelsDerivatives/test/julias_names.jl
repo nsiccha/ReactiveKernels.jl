@@ -156,6 +156,8 @@ function see_all!(found, m, g)
         length(r.outputs) == 1 ? (there[only(r.outputs).name] = values) : foreach((x, v) -> there[x.name] = v, r.outputs, values)
     end
 end
+"Whether a method for `f` with operands of these `types` would take the place of Julia's own, which does not come back afterwards before Julia 1.12."
+takes_julias_place(f, types) = VERSION < v"1.12" && hasmethod(f, Tuple{types...}) && which(f, Tuple{types...}).sig == Tuple{typeof(f),types...}
 "Every variant of `line` with its verdict."
 function variants(line)
     m = a_module()
@@ -181,7 +183,7 @@ function variants(line)
     late(plain, copy(AT))
     world = Base.get_world_counter()
     for (f, types) in collect(SEEN)
-        f in JULIAS_OWN && continue
+        f in JULIAS_OWN || takes_julias_place(f, types) && continue
         xs = [Symbol(:x, k) for k in eachindex(types)]
         define() = Core.eval(m, :((::$(typeof(f)))($([:($x::$T) for (x, T) in zip(xs, types)]...)) = $other($(Base.invoke_in_world)($world, $f, $(xs...)))))
         push!(rows, "a method for `$(nameof(f))($(join(types, ", ")))`" => try beside_methods(() -> verdict(kernel, plain), m, f, define) catch e; e isa ErrorException ? :throws : rethrow() end)
@@ -218,4 +220,36 @@ const NOT_TAKEN = ("(n = -1; (1^n isa Int ? 7.0 : 1.0) * q[1])", "sum([a^2 for a
         # `v` says what is wrong, if something is.
         @test (what, v) in ((what, :right), (what, :refused), (what, :throws))
     end
+end
+
+# Julia's own functions call these: `cosh` runs `exp`, and `x^-1` in the text `inv`. A method of the author's for one of them changes what
+# others give, and no line names it. Which one calls which differs between the versions of Julia, so each line is tried beside each of them.
+const CALLED_INSIDE = [[(f, (Float64,), :(Base.mul_float(7.0, x1))) for f in (sin, cos, tan, exp, expm1, log, log1p, log2, log10, sqrt, abs, inv, one, oneunit, zero, float, conj, round, trunc)];
+    [(f, (Float64,), v) for (f, v) in (isnan => true, isinf => true, isfinite => false, isinteger => true, iszero => true, isone => true, signbit => true)];
+    [(f, types, :(Base.mul_float(7.0, x1))) for (f, types) in (copysign => (Float64, Float64), flipsign => (Float64, Float64), ldexp => (Float64, Int),
+        muladd => (Float64, Float64, Float64), fma => (Float64, Float64, Float64), round => (Float64, RoundingMode{:Nearest}))]]
+define_inside(m, f, types, body) = Core.eval(m, :((::$(typeof(f)))($([:($(Symbol(:x, k))::$T) for (k, T) in enumerate(types)]...)) = $body))
+@testset "each line beside a method for `$f` with $types, which Julia's own functions call" for (f, types, body) in CALLED_INSIDE
+    if !takes_julias_place(f, types)
+        m = a_module()
+        rows = [(line, a_kernel(m, line)...) for line in strip.(NAMED_LINES) if !(line in NOT_TAKEN)]
+        verdicts = beside_methods(m, f, () -> define_inside(m, f, types, body)) do
+            # With an `isnan` that is always true the core itself throws.
+            [line => (try gradient_of(kernel); verdict(kernel, plain) catch e; e isa GradientError ? :refused : :throws end) for (line, kernel, plain) in rows]
+        end
+        @test [row for row in verdicts if !(last(row) in (:right, :refused, :throws))] == []
+        @test any(row -> last(row) !== :right, verdicts)
+    end
+end
+@testset "a step whose inside has a method of the author's is refused, and over data it runs as in Julia: $line" for (line, f, body, v) in (
+        ("q[1]^-1", inv, 7.0, :refused), ("q[1]^-3", inv, 7.0, :refused), ("q[1]^0 * q[2]", one, :x1, :refused), ("sum(q .^ -1)", inv, 7.0, :refused), ("oneunit(q[1]) * q[2]", one, :x1, :refused),
+        ("cosh(q[1] + 1)", exp, :x1, :refused), ("sinh(q[1] + 1)", exp, :x1, :refused), ("sum(cosh.(q .+ 1))", exp, :x1, :refused), ("sum(cosh, q .+ 1)", exp, :x1, :refused),
+        ("(s = 0.0; for a in q; s += cosh(a + 1); end; s)", exp, :x1, :refused), ("sum(view(q, 1:2)' .* q[3])", conj, :(Base.mul_float(7.0, x1)), :refused),
+        ("(y = 1.4; cosh(y) * q[1])", exp, :x1, :right), ("(y = [1.4, 1.3]; sum(cosh.(y)) * q[1])", exp, :x1, :right), ("sum(q .* 2.0 .+ q)", exp, :x1, :right),
+        # The package itself runs these: for the numbers in its text, and in the functions that the text calls.
+        ("0.5 * q[1]", isinteger, true, :refused), ("sum(0.5 .* q)", isinteger, true, :refused), ("q[1] * q[2]", iszero, true, :refused), ("q[1] * q[2]", zero, 7.0, :refused))
+    m = a_module()
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), body)) === v
 end

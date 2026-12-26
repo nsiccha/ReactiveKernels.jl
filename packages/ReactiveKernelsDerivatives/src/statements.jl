@@ -158,6 +158,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     dotted = dotted && any(is_array, types)
     # Before a step that is there already answers the call: that one can be the kernel's own, which runs what the author wrote.
     b.forward || refuse_for_the_reverse(b, f, args, types, dotted)
+    b.forward && refuse_an_own_inside(b, f, types, dotted, any(a -> is_active(b, a), args))
     # A power of data runs what the author wrote for it, in a line of the kernel.
     dotted && !(b.forward && is_literal(f, args) && !is_active(b, args[1])) && refuse_dots_of_the_authors(b, by_julia(f, args, types)...)
     # A `sum` of data runs what the author wrote for it, in a line of the kernel.

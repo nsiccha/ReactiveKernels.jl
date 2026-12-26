@@ -697,10 +697,56 @@ function refuse_an_own_method(b::Builder, f, types)
     runs_an_own_method(b, f, types) || return
     refuse("the gradient writes this as a call of `", nameof(f), "`, for which you have a method. Julia need not run that here")
 end
+# With these the package works out what it writes, and its functions what they give: `0.5` would stand as `0` with an `isinteger` that is always true.
+const OF_THE_WRITER = Any[abs, inv, one, oneunit, zero, float, isnan, isinf, isfinite, isinteger, iszero, isone, max, min, ==, !=, <, <=, >, >=, ifelse, +, -, *, /]
+# Julia's functions of numbers call these and some of the above: `cosh` runs `exp`, and `x^-1` in the text `inv`. Which one calls which differs
+# between the versions of Julia.
+const INSIDE_JULIAS = Any[sin, cos, tan, exp, expm1, log, log1p, log2, log10, sqrt, conj, signbit, copysign, flipsign, round, trunc, muladd, fma, ldexp]
+# These come to none of them. A product of two arrays can.
+const COMES_TO_NONE = union(ONLY_PICKS, ONLY_LOOKS, Any[+, -, *, sum, identity, copy, similar, view, reshape, vec, transpose])
+const JULIAS_NUMBERS = Base.uniontypes(Union{Base.IEEEFloat,Base.BitInteger,Bool})
+"With which operands Julia calls the function `f` of these lists for a number of the type `T`."
+operands_inside(f, T) = f in (copysign, flipsign, max, min, ==, !=, <, <=, >, >=, +, *, /) ? ((T, T),) : f === (-) ? ((T,), (T, T)) : f in (muladd, fma) ? ((T, T, T),) :
+    f === ifelse ? ((Bool, T, T),) : f === ldexp ? ((T, Int),) : f in (round, trunc) ? ((T,), (Type{Int}, T), (T, RoundingMode{:Nearest})) : ((T,),)
+"""
+The functions of these lists that have a method for Julia's numbers which is not Julia's, each with the top module of that method.
+Looked for once, and again when a method has been added.
+"""
+function replaced_in_julia()
+    world = Base.get_world_counter()
+    known = get(task_local_storage(), :replaced_in_julia, nothing)
+    known !== nothing && first(known) === world && return last(known)::Vector{Tuple{Any,Module}}
+    found = Tuple{Any,Module}[]
+    for f in Iterators.flatten((OF_THE_WRITER, INSIDE_JULIAS)), T in JULIAS_NUMBERS, types in operands_inside(f, T)
+        m = Base._which(Tuple{Core.Typeof(f),types...}; raise = false)
+        m === nothing || by_convention(m.method.module) || push!(found, (f, Base.moduleroot(m.method.module)))
+    end
+    task_local_storage(:replaced_in_julia, (world, unique!(found)))
+    found
+end
+"""
+The one of these functions that has a method of the author's, if the step `f` for operands of the types `types` cannot be written beside it, or
+`nothing`. `moves` says whether a slope goes through the step. Without one it runs what Julia runs.
+"""
+function own_inside(b::Builder, f, types, dotted::Bool, moves::Bool)
+    found = replaced_in_julia()
+    isempty(found) && return nothing
+    own = own_roots(code_around(b))
+    asked = moves && (!(f in COMES_TO_NONE) || f === (*) && !dotted && count(is_array, types) > 1)
+    k = findfirst(((g, root),) -> root in own && (asked || g in OF_THE_WRITER), found)
+    k === nothing ? nothing : first(found[k])
+end
+function refuse_an_own_inside(b::Builder, f, types, dotted::Bool, moves::Bool)
+    g = own_inside(b, f, types, dotted, moves)
+    g === nothing && return
+    g in OF_THE_WRITER && refuse("you have a method for `", nameof(g), "` of Julia's own numbers, and what writes the gradient would run it")
+    refuse("`", nameof(f), "` can call `", nameof(g), "`, for which you have a method. The gradient knows the slope of Julia's own `", nameof(f), "` alone")
+end
 # The kernel's lines do not name what the reverse calls by itself, so nobody has asked for it yet. An array type of the
 # author's has its own `getindex` and `length`, which the reverse is to run.
 function refuse_for_the_reverse(b::Builder, f, args, types, dotted::Bool)
     (f in ONLY_PICKS || f in ONLY_LOOKS) && return
+    has_a_derivative(f, length(args)) && refuse_an_own_inside(b, f, types, dotted, true)
     f, types = by_julia(f, args, types)
     refuse_an_own_method(b, f, dotted ? map(entries_under_a_dot, types) : types)
 end
@@ -718,12 +764,12 @@ function has_own_dots(b::Builder, f, types)
 end
 """
 Whether Julia may run a method of the author's in the step `s` for operands of the types `types`: one for the call, for its dots,
-which a step with numbers alone does not show, or for the `mapreduce` that a `sum` comes to.
+which a step with numbers alone does not show, for the `mapreduce` that a `sum` comes to, or for what Julia's `f` calls.
 """
 function may_run_an_own_method(b::Builder, s::Statement, types)
     f, over = by_julia(s.f, s.args, types)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
-    runs_an_own_method(b, f, map(entry, over)) || has_own_dots(b, f, over) ||
+    runs_an_own_method(b, f, map(entry, over)) || has_own_dots(b, f, over) || own_inside(b, s.f, types, s.dotted, true) !== nothing ||
         f in (sum, maximum, minimum) && length(over) == 1 && own_fold(b, f, typeof(identity), only(over), false) !== nothing
 end
 """
