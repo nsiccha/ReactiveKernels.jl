@@ -150,11 +150,32 @@ function written_by_lowering!(b::Builder, s::Scope, f, args)
     end
     nothing
 end
+"""
+`literal_pow(f, x, Val(2))`, which Julia writes for `x^2`. It is `f(x, 2)`, unless the author has a method for `literal_pow`
+itself. The `^` of a module can be a function of the author's.
+"""
 function literal_power!(b::Builder, s::Scope, args, dotted::Bool)
     length(args) == 3 || refuse("a power with ", length(args), " operands")
     power = args[3] isa QuoteNode ? args[3].value : args[3]
     power isa Val || (power = Meta.isexpr(power, :call) ? Val(last(power.args)) : refuse("the power `", power, "`"))
-    apply!(b, ^, GlobalRef(Base, :^), Any[lower!(b, s, args[2]), typeof(power).parameters[1]], dotted)
+    p = typeof(power).parameters[1]
+    f, ref = callee(b, s, args[1])
+    f isa Function || refuse("a power by `", args[1], "`")
+    power!(b, f, f === (^) ? GlobalRef(Base, :^) : ref, args[1], lower!(b, s, args[2]), p, dotted)
+end
+"Whether Julia writes a `literal_pow` for the call of `head` with `args`, as for `x^2`."
+is_literal_power(head, args) = length(args) == 2 && args[2] isa Integer && (head isa GlobalRef ? head.name : head) === :^
+# The call `f(x, p)` with a `p` that stands in the code. `name` is how the author names `f`.
+function power!(b::Builder, f, ref, name, x, p, dotted::Bool)
+    # Julia writes a `literal_pow` for the gradient's own `x^2` too, so a power of data runs what the author wrote for it.
+    if f !== (^) || is_active(b, x)
+        T = atom_type(b, x)
+        refuse_an_own_method(b, Base.literal_pow, Any[Core.Typeof(f), dotted ? entries_under_a_dot(T) : T, Val{p}])
+        # The author can have a method for the dots of a `literal_pow` too, which is not one for those of `f`.
+        why = dotted ? why_its_dots_write(b, Base.literal_pow, Any[f, x, Val(p)]) : nothing
+        why === nothing || refuse("`", name, "` under a dot, with a power that stands in the code,", why)
+    end
+    apply!(b, f, ref, Any[x, p], dotted)
 end
 const WRITTEN_BY_LOWERING = Set{Any}(Any[Base.materialize, Base.broadcasted, Base.literal_pow])
 

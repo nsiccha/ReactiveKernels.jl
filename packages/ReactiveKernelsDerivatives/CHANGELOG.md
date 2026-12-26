@@ -491,6 +491,9 @@
   slope were wrong without an error. The same held for `copy`, `similar`, `collect`, `+` and others. Such a write is refused now. So is `x .= v` for a `v`
   with a `copy` that is not Julia's, whose entries the gradient took: Julia does not call it there.
 - `sum(x .* r)` with a range `r` threw where the statement had written into entries of `x` before, and its slope was wrong for an `r` with such a `copy`.
+- `x^2` in a function that a line calls took Julia's `^`, also where the module of the function has its own, and a method of yours for `Base.literal_pow`, which
+  Julia calls for such a power, was not seen, in the lines of a kernel neither. Value and slope were wrong without an error. The `^` of a module is taken
+  apart now like any function, and a power with such a method is refused.
 
 ## 0.1.1
 

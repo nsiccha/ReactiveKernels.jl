@@ -201,3 +201,45 @@ end
     @test close_to(slope, difference(plain, args, 1); tolerance = 1e-6)
     @test args[3] == i
 end
+
+# Julia writes `literal_pow(^, x, Val(2))` for `x^2`, with the `^` of the module that the function stands in.
+module OwnPowers
+using ReactiveKernels
+module Elsewhere
+^(a, n) = n * a
+one(q) = q[1]^2 * q[2]
+all_of(q) = sum(q .^ 2) * q[2]
+end
+^(a, n) = n * a
+scale(x, n) = x * n
+Base.literal_pow(::typeof(scale), x::Float64, ::Val{2}) = 7x
+other(x, n) = x * n
+Base.broadcasted(::Base.Broadcast.DefaultArrayStyle{1}, ::typeof(Base.literal_pow), ::Base.RefValue{typeof(other)}, x::Vector{Float64}, ::Base.RefValue{Val{2}}) = 7 .* x
+added(q) = Base.literal_pow(+, q[1], Val(2)) * q[2]
+added_to_all(q) = sum(Base.materialize(Base.broadcasted(Base.literal_pow, +, q, Val(2)))) * q[1]
+scaled(q) = sum(Base.materialize(Base.broadcasted(Base.literal_pow, scale, q, Val(4)))) * Base.literal_pow(scale, q[1], Val(3))
+own_literal(q) = Base.literal_pow(scale, q[1], Val(2))
+own_literals(q) = sum(Base.materialize(Base.broadcasted(Base.literal_pow, scale, q, Val(2))))
+own_dots(q) = sum(Base.materialize(Base.broadcasted(Base.literal_pow, other, q, Val(2))))
+# For `x^5` alone, in the lines of a kernel too.
+Base.literal_pow(::typeof(^), x::Float64, ::Val{5}) = 7x
+end
+"The kernel in `q` whose value is `line`, written in the module `M`, and `line` as a plain function."
+of_a_line(M, line) = Core.eval(M, Meta.parse("@kernel row_$(string(hash(line); base = 16))(q::Vector{Float64}) = begin; lp::Float64 = $line; end")), Core.eval(M, Meta.parse("q -> $line"))
+function is_right_at(kernel, plain, q)
+    f(q) = Base.invokelatest(plain, q)
+    value, slope = Base.invokelatest(prepare(gradient_kernel(kernel; active = :q, want = :lp)), q)
+    @test value ≈ f(q) rtol = 1e-14
+    @test slope ≈ [(f(q .+ 1e-4 .* (1:3 .== j)) - f(q .- 1e-4 .* (1:3 .== j))) / 2e-4 for j in 1:3] rtol = 1e-7
+end
+@testset "a power that is not Julia's: $line" for (M, line) in ((OwnPowers, "Elsewhere.one(q)"), (OwnPowers, "Elsewhere.all_of(q)"), (OwnPowers, "added(q)"),
+    (OwnPowers, "added_to_all(q)"), (OwnPowers, "scaled(q)"), (OwnPowers, "q[1]^2 * q[2]"), (OwnPowers, "sum(q .^ 2) * q[2]"), (OwnPowers, "begin; s = 0.0; for a in q; s += a^2; end; s * q[2]; end"))
+    kernel, plain = of_a_line(M, line)
+    is_right_at(kernel, plain, [0.5, -0.8, 1.5])
+end
+@testset "a method of the author's for a power that stands in the code is refused: $line" for (line, why) in ("own_literal(q)" => "a call of `literal_pow`, for which you have a method",
+    "own_literals(q)" => "a call of `literal_pow`, for which you have a method", "own_dots(q)" => "is run by a method for `broadcasted` that is not Julia's",
+    (("q[1]^5 * q[2]", "sum(q .^ 5) * q[2]", "begin; s = 0.0; for a in q; s += a^5; end; s * q[2]; end") .=> "a call of `literal_pow`, for which you have a method")...)
+    kernel, _ = of_a_line(OwnPowers, line)
+    @test_throws why gradient_kernel(kernel; active = :q, want = :lp)
+end

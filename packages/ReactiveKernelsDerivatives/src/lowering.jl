@@ -315,6 +315,7 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         return called_kernel!(b, p, head, Any[lower!(b, s, a) for a in args])
     end
     f in WRITTEN_BY_LOWERING && return written_by_lowering!(b, s, f, args)
+    f isa Function && is_literal_power(head, args) && return power!(b, f, ref, head, lower!(b, s, args[1]), args[2], dotted)
     if ref === :operation
         dotted && refuse("an operation of a graph with a dot")
         return operation!(b, f, Any[lower!(b, s, a) for a in args])
