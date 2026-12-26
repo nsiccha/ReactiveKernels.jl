@@ -381,10 +381,13 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     f = updates_all(ex.head)
     f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
+    never(b, value) && refuse("what is written into all of `", target, "` always throws")
     still_named(s, target, array)
     # What is written may have given the array a second name.
     has_one_name(b, s, target, array)
     refuse_read_while_written(b, s, target, array, f === identity ? source : Expr(:., f, Expr(:tuple, target, source)))
+    f === identity && isempty(under_the_dots(source)) && shows_while_written(b, array, value) &&
+        refuse("`$source` in a write into all of `", target, "`: Julia writes one entry after the other, and each reads those before it. Let it show `copy(", target, ")`, which nothing writes into")
     f === identity ? refuse_an_own_fill(b, b.types[array], atom_type(b, value)) :
         (value = apply!(b, f, reference!(b, f), Any[array, value], true))
     foreach(n -> refuse_an_own_write(b, setindex!, b.types[array], eltype(atom_type(b, value)), fill(Int, n)...), unique((1, ndims(b.types[array]))))
@@ -476,6 +479,12 @@ end
 # reads in each place only what stands there.
 is_copied_first(T) = T <: Array || T <: LinearAlgebra.AbstractTriangular && isconcretetype(T) && fieldtype(T, 1) <: Array || which(Base.dataids, Tuple{T}) !== which(Base.dataids, Tuple{AbstractArray}) &&
     all(X -> !(X isa Type && X <: AbstractArray) || is_copied_first(X), Base.unwrap_unionall(T).parameters)
+"Whether `value` without a dot shows `array` in a way of its own while Julia writes it there. A `Symmetric` gives the same as one of the old array."
+function shows_while_written(b::Builder, array, value)
+    V = atom_type(b, value)
+    V <: AbstractArray && !is_copied_first(V) && !(V <: Union{LinearAlgebra.Symmetric{<:Any,<:Array},LinearAlgebra.Hermitian{<:Any,<:Array}}) &&
+        !isdisjoint(memory(b, value), delete!(memory(b, array), :elsewhere))
+end
 # `Symmetric(X)` reads what stands above the diagonal of `X`, and Julia writes that of a column after all that reads it.
 function reads_above(b::Builder, a, array)
     d = get(b.definitions, a, nothing)

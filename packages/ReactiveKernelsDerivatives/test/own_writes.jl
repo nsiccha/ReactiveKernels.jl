@@ -43,6 +43,10 @@ Base.broadcasted(::typeof(identity), h::Dotted) = 10 .* h.v
 halved(x) = x / 2
 Base.Broadcast.materialize!(x, dots::Broadcast.Broadcasted{<:Any,<:Any,typeof(halved)}) = (x .= 5.0; x)
 
+struct Turned <: AbstractVector{Float64}; v::Vector{Float64}; end
+Base.size(h::Turned) = size(h.v)
+Base.getindex(h::Turned, i::Int) = h.v[end+1-i]
+
 "The kernel and the plain function with `line` between an array that they make and what reads it."
 function of(line, T)
     body = Meta.parse("begin; x = q .* 2; X = q .* y'; $line; sum(x) * q[2] + sum(abs2, X); end")
@@ -71,6 +75,20 @@ end
     x = [0.0, 0.0, 0.0]
     @test (x .= v; x) == [10.0, 20.0, 30.0]
     @test_throws GradientError gradient_kernel(kernel; active = :q, want = :lp)
+end
+# An array type of the author's that shows another array. Julia does not know that, and writes one entry after the other.
+@testset "an array that shows the one it is written into: $line" for (line, taken) in ("w .= Turned(w)" => false, "w .+= Turned(w)" => false,
+        "w .= Turned(copy(w))" => true, "w .= view(w, 3:-1:1)" => true, "w .= w" => true)
+    kernel, plain = OwnWrites.of("w = copy(y); $line; x[3] += w[1] * q[1] + w[2] * q[2] + w[3] * q[3]", Float64)
+    @test Base.invokelatest(plain, [0.5, -0.8, 1.5], [1.1, 0.4, -0.6], 1.0) isa Float64
+    if taken
+        is_julias(gradient_kernel(kernel; active = :q, want = :lp), plain, 2.0)
+    else
+        @test_throws "Julia writes one entry after the other" gradient_kernel(kernel; active = :q, want = :lp)
+    end
+end
+@testset "a write of what always throws is refused: $line" for line in ("x .= error(\"never\")", "x .+= error(\"never\")", "if q[1] > 9; x .+= error(\"never\"); end")
+    @test_throws GradientError gradient_kernel(first(OwnWrites.of(line, Float64)); active = :q, want = :lp)
 end
 @testset "a step with a method of the author's is followed or refused: $line" for line in OwnWrites.STEPS
     kernel, plain = OwnWrites.of(line, OwnWrites.Five)
