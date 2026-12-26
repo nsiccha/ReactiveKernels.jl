@@ -6580,4 +6580,60 @@ end
     @test_throws "no recorded source for -" emit(negative_matrix, (; m=ones(2, 2)))
 end
 
+@kernel vector_times(x::V, a::Float64) = y = x * a
+@kernel times_vector(x::V, a::Float64) = y = a * x
+@kernel vector_over(x::V, a::Float64) = y = x / a
+@kernel vector_twice(x::V) = y = 2 * x
+@kernel vector_times_count(x::V, n::Int) = y = x * n
+@kernel scaled_twice(x::V, a::Float64) = y = 0.5 * x * a / 3
+scaled_total(v, a) = sum(v * a) + sum(a * v) + sum(v / a)
+standardized(v, a, b) = (v .- a) / b
+@kernel standardized_vector(x::V, a::Float64, b::Float64) = y = standardized(x, a, b)
+@kernel rows_scaled(m::M, a::Float64) = begin
+    y = plate(eachrow(m)) do r
+        scaled_total(r, a)
+    end
+end
+@kernel cells_scaled(x::V, cells::Vector{Vector{Int}}, b::V) = begin
+    y = plate(cells, b) do i, a
+        v = x[i]
+        scaled_total(v, a)
+    end
+end
+@kernel over_in_arm(x::V, a::Float64, flag::Bool) = y = flag ? sum(x / a) + sum(log.(x) * a) : x[1]
+
+@testset "A whole real vector times or over a number" begin
+    same(k, f, ds...) = @test allequal(check(k, f, d).text for d in ds)
+    lengths(rest...) = map(x -> merge((; x), rest...), ([0.4, -1.3, 0.0], [2.5], sin.(1.0:60)))
+    # The call is the dotted one.
+    for (k, f) in ((vector_times, (x, a) -> x * a), (times_vector, (x, a) -> a * x), (vector_over, (x, a) -> x / a),
+                   (scaled_twice, (x, a) -> 0.5 * x * a / 3))
+        same(k, f, lengths((; a=-1.7))...)
+    end
+    same(vector_twice, x -> 2 * x, lengths((;))...)
+    same(vector_times_count, (x, n) -> x * n, lengths((; n=3))...)
+    same(standardized_vector, standardized, lengths((; a=0.3, b=1.9))...)
+    # Zero, infinity and NaN are the ones of Julia.
+    for k in (vector_times, times_vector, vector_over), a in (0.0, -2.0, Inf)
+        d = (; x=[0.0, -0.0, Inf, -Inf, NaN], a)
+        @test isequal(evaluate(emit(k, d), d), native(k, d))
+    end
+    same(rows_scaled, (m, a) -> map(r -> scaled_total(r, a), eachrow(m)),
+         (; m=[0.1 0.2; 0.4 -0.5], a=1.7), (; m=sin.(reshape(1.0:21, 7, 3)), a=1.7))
+    same(cells_scaled, (x, cells, b) -> [scaled_total(x[i], a) for (i, a) in zip(cells, b)],
+         (; x=[0.1, 0.2, 0.7], cells=[[1, 3], [2]], b=[0.4, -1.1]),
+         (; x=sin.(1.0:30), cells=[collect(1:5), [2, 2], collect(3:30)], b=[0.4, -1.1, 2.0]))
+    # The arm that is not taken leaves no NaN in a slope.
+    for d in ((; x=[0.4, 1.3], a=0.7, flag=true), (; x=[-0.4, 1.3], a=0.0, flag=false))
+        check(over_in_arm, (x, a, flag) -> flag ? sum(x / a) + sum(log.(x) * a) : x[1], d)
+    end
+    # What Julia refuses, or takes as another product, stays refused.
+    @kernel vector_product(x::V, z::V) = y = x * z
+    @kernel counts_times(i::Vector{Int}, a::Float64) = y = i * a
+    @kernel matrix_times(m::M, a::Float64) = y = m * a
+    @test_throws ArgumentError emit(vector_product, (; x=[1.0, 2.0], z=[1.0, 2.0]))
+    @test_throws ArgumentError emit(counts_times, (; i=[1, 2], a=2.0))
+    @test_throws ArgumentError emit(matrix_times, (; m=ones(2, 2), a=2.0))
+end
+
 end

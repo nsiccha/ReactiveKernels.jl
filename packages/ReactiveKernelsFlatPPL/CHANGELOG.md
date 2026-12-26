@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.18
+
+- **New:** `x * a`, `a * x`, `x / a` and `a \ x` of a whole real vector `x` and a number `a`
+  translate, as `x .* a` and `x ./ a` did. They stopped with `no recorded source for *`. A vector
+  of integers or a matrix times a number is still refused.
+
 ## 0.1.17
 
 - **New:** `flatppl_source` translates a helper of any number of arguments that first checks

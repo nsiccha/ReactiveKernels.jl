@@ -595,7 +595,7 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     if !broadcast
         value = fold_or_share((g, xs) -> call!(ctx, g, xs), f, args)
         value === nothing || return value
-        negates_vector(f, args) && return call!(ctx, f, args; broadcast=true)
+        is_entrywise(f, args) && return call!(ctx, f, args; broadcast=true)
     end
     if f isa Prepared
         broadcast && unsupported("broadcast of a prepared kernel")
@@ -1211,9 +1211,17 @@ function arm_call!(translate, ctx, args, active)
 end
 
 is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
-# Julia's -x of a real vector is .-x, also for the vector of one cell.
-negates_vector(f, args) = f === (-) && length(args) == 1 &&
-    (is_vector(only(args)) && only(args).element === Float64 || is_real_cell_vector(only(args)))
+# Julia's -x, x * a, a * x, x / a and a \ x of a real vector x and a number a are the dotted
+# operations, also for the vector of one cell.
+function is_entrywise(f, args)
+    length(args) == 1 && return f === (-) && is_real_vector(only(args))
+    length(args) == 2 || return false
+    a, b = args
+    vector_first, vector_last = is_real_vector(a) && is_factor(b), is_factor(a) && is_real_vector(b)
+    f === (*) || f === RK._native_mul ? vector_first || vector_last : f === (/) ? vector_first : f === (\) && vector_last
+end
+is_real_vector(x) = is_vector(x) && x.element === Float64 || is_real_cell_vector(x)
+is_factor(x) = branch_scalar(x) && x.element in (Float64, Int)
 # A dotted call in an arm protects each entry, as a cell of a plate does.
 function arm_broadcast!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa Closure && return arm_broadcast!(ctx, f.method, dotted_operands(f, args), active)
@@ -1239,7 +1247,7 @@ function branch_call!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa Closure && return branch_call!(ctx, f.method, operands(f, args), active)
     value = fold_or_share((g, xs) -> branch_call!(ctx, g, xs, active), f, args)
     value === nothing || return value
-    negates_vector(f, args) && return arm_broadcast!(ctx, f, args, active)
+    is_entrywise(f, args) && return arm_broadcast!(ctx, f, args, active)
     # The entries were computed under the condition of the arm.
     if (f === sum || f === prod) && length(args) == 2 && first(args) isa Union{Function,Closure} && is_vector(last(args))
         return call!(ctx, f, (arm_broadcast!(ctx, first(args), (last(args),), active),))
