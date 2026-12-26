@@ -106,6 +106,9 @@ end
 # By axis, as the JavaScript printer has no tuple of sizes.
 @inline one_size(x::AbstractVector, y::AbstractVector) = length(x) == length(y)
 @inline one_size(x::AbstractMatrix, y::AbstractMatrix) = size(x, 1) == size(y, 1) && size(x, 2) == size(y, 2)
+# As `x + y` takes them, a vector is a matrix with one column.
+@inline one_size(x::AbstractMatrix, y::AbstractVector) = size(x, 1) == length(y) && size(x, 2) == 1
+@inline one_size(x::AbstractVector, y::AbstractMatrix) = one_size(y, x)
 @inline one_size(x, y) = size(x) == size(y)
 sizes_differ(x, y) = throw(DimensionMismatch(
     "the gradient of an elementwise expression needs arrays of one size"))

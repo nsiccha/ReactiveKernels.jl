@@ -312,6 +312,9 @@
   50 columns and 10,000 entries. The last digits of such a slope may differ from before.
 - The same way back takes less time for a matrix of 32 bits beside parameters of 64, whatever
   the size. The last digits may differ here too.
+- `A + x`, `A - x'` and `x + y'` of a matrix, a vector and a row throw where Julia throws. They were
+  taken as `A .+ x` and so on, and gave a value and a slope. `x + 2.0` of an array and a number,
+  for which Julia has no method, is refused.
 - `cpp_source` with `runtime = :portable` takes more gradients. It refused each one that calls a
   function of this package, as most do, with an error that names the function, such as
   `add_at!`, and each one with `exp` of an array. It still refuses those whose function has a
