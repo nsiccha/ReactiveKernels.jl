@@ -316,14 +316,27 @@ function _host_note_names!(ctx::_JaxContext, source, names; live = ())
 end
 # `lhs = a` or `lhs = view(a, ...)`, one of whose names is read after a store
 # through the other: the frame owns `a` first, so that the store reaches both.
-function _host_own_shared!(ctx::_JaxContext, lhs)
+function _host_own_shared!(ctx::_JaxContext, lhs, rhs)
+    returned = nothing
     for a in ctx.host.missed, (l, _) in a.missed.steps
-        l.part === lhs && l.whole !== lhs && l.kind in (:same, :view, :flip) &&
-            haskey(ctx.locals, l.whole) || continue
+        l.part === lhs && l.whole !== lhs && haskey(ctx.locals, l.whole) || continue
+        call = l.kind === :returned && l.args[2] == objectid(rhs)
+        call || l.kind in (:same, :view, :flip) || continue
         v = ctx.locals[l.whole]
-        _jax_translation_only(v) || !_host_is_numeric_array(v.T) || _host_listed(ctx, v.code) ||
-            _host_own!(ctx, l.whole; stores = false)
+        (_jax_translation_only(v) || !_host_is_numeric_array(v.T) || _host_listed(ctx, v.code)) && continue
+        owned = _host_own!(ctx, l.whole; stores = false)
+        call && (returned = owned)
     end
+    returned
+end
+# A fresh Julia result can be a NumPy slice. Keep the actual argument
+# itself, but give a replacement its own writable memory.
+function _host_returned_array!(ctx, result, argument)
+    _host_is_numeric_array(result.T) || return
+    value = result.code
+    _jax_emit!(ctx, value * " = " * value * " if " * value * " is " * argument.code *
+               " else " * value * ".copy()")
+    push!(ctx.host.safe, value)
 end
 # A store is about to go through local `s`, which is `owned` or else copied
 # first. A name that shares its array and is read afterwards has to be one this

@@ -1446,6 +1446,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name = ex.args[1]
     name isa GlobalRef && (name = name.name)
     name === _JAX_ADDED_STORE && return _jax_added_store(ctx, ex)
+    name === _JAX_TRACK_RETURN && return _jax_expr(ctx, Val(:call), ex.args[end], ex.args[2].value)
     name === _JAX_REFUSED_FUNCTION && _jax_error(ex.args[2].value, _jax_where(ctx))
     name === _JAX_SHARED_CALL && return _jax_shared_call(ctx, ex)
     name === _JAX_POSITIONS_APART && return _jax_positions_apart(ctx, ex)
@@ -1682,12 +1683,13 @@ function _jax_assign!(ctx::_JaxContext, lhs, rhs)
         return _host_local_function!(ctx, lhs, rhs)
     Meta.isexpr(lhs, (:call, :where)) && _jax_refused_local_function(ctx, lhs)
     name = lhs isa Expr && lhs.head === :(::) ? lhs.args[1] : lhs
-    ctx.host === nothing || _host_own_shared!(ctx, name)
+    shared = ctx.host === nothing ? nothing : _host_own_shared!(ctx, name, rhs)
     # On the host `y = x` of a local names the same value, as Julia's does, so
     # a list grown through either name is grown through both.
     ctx.host !== nothing && name isa Symbol && rhs isa Symbol && haskey(ctx.locals, rhs) &&
         (v = ctx.locals[rhs]; _jax_destructure!(ctx, lhs, v); return _host_read(ctx, v))
     v = _jax_with_target(() -> _jax_expr(ctx, rhs), ctx, rhs, name)
+    shared === nothing || _host_returned_array!(ctx, v, shared)
     _jax_destructure!(ctx, lhs, v)
     v
 end
@@ -6717,7 +6719,7 @@ end
 # The numbers whose dtype `_jax_dtype` names.
 const _JaxBranchReal = Union{Integer,AbstractFloat}
 
-function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
+function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex, tracked = 0)
     head = ex.args[1]
     args = ex.args[2:end]
     kwargs = Pair{Symbol,Any}[]
@@ -6811,6 +6813,11 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
                          _jax_literal_power_operands(ctx, f, values[1], positional[2]))
     kw = Pair{Symbol,_PyVal}[k => _jax_expr(ctx, v) for (k, v) in kwargs]
     result = _jax_with_call_arguments(ctx, f, positional, ex) do
+        if tracked != 0
+            pair = _jax_traceable_call(ctx, f, values, kw; tracked)
+            pair === nothing && _jax_error("cannot follow the array returned by `", f, "`", _jax_where(ctx))
+            return pair
+        end
         _jax_call(ctx, f, values, kw)
     end
     if ctx.host === nothing && ctx.target !== nothing && first(ctx.target) === ex &&
@@ -12411,7 +12418,7 @@ _jax_local_rooted(ctx::_JaxContext, ex) = ex isa Symbol ? _jax_has_local(ctx, ex
 # A `@traceable` helper, or a method whose source a registered provider
 # supplies: its authored body over the arguments, as the compiled
 # path reads it. Its locals are scoped to the call.
-function _jax_traceable_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pair{Symbol,_PyVal}[])
+function _jax_traceable_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pair{Symbol,_PyVal}[]; tracked = 0)
     source = _jax_traceable_body(ctx, f, args, kw)
     source === nothing && return nothing
     names, body, mod, inputs = source
@@ -12420,6 +12427,13 @@ function _jax_traceable_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
             return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
         call = _jax_authored_call(ctx, f)
         given = call === nothing ? nothing : _jax_take_given!(ctx, call, args, inputs)
+        if tracked != 0
+            # A separate signature keeps ordinary calls of this helper unchanged.
+            flag = _jax_unused_name(_jax_all_symbols!(Set(names), body), "same_array")
+            body = _jax_tracking_body(body, names[tracked], flag)
+            names = Symbol[names..., flag]
+            inputs = _PyVal[inputs..., _PyVal("True", Bool)]
+        end
         _jax_authored_function_call(ctx, f, names, body, mod, inputs, given)
     end
 end
