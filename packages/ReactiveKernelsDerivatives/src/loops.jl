@@ -963,6 +963,7 @@ lines_of(b::Builder, s::StoreAll, uses, operand, stored) =
 function lines_of(b::Builder, l::Loop, uses, operand, stored)
     lines = Any[Expr(:(=), x, operand(a)) for (x, a) in zip(l.carried, l.seeds)]
     for (array, a) in l.kept
+        refuse_an_own_method(b, zeros, Any[Type{b.types[a]}, Int])
         push!(lines, Expr(:(=), array, Expr(:call, GlobalRef(Base, :zeros), type_name(b.types[a]), l.passes)))
     end
     values = Any[l.body.results; Any[a for (_, a) in l.kept]]

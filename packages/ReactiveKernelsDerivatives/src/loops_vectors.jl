@@ -252,7 +252,7 @@ function read_in_place!(b::Builder, steps, results)
             if inside && s isa Statement && s.f === vec && atom_type(b, only(s.args)) <: AbstractMatrix && axes_of(b, only(s.args)) !== :full
                 steps[k] = Statement(s.name, entries_of, GlobalRef(@__MODULE__, :entries_of), s.args, false)
             elseif s isa Statement && s.dotted && s.f === (^) && s.args[2] === 2 && eltype(b.types[s.name]) <: Real &&
-                    eltype(atom_type(b, s.args[1])) <: Real
+                    eltype(atom_type(b, s.args[1])) <: Real && is_a_square(b, s.args[1])
                 steps[k] = Statement(s.name, abs2, GlobalRef(Base, :abs2), s.args[1:1], true)
             end
             s isa Statement && s.f === getindex && any(a -> atom_type(b, a) === Colon, s.args) && rests(s.args[1]) && !(s.name in handed_on) &&

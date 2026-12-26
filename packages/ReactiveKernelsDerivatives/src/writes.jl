@@ -681,6 +681,14 @@ function refuse_an_own_method(b::Builder, f, types)
     runs_an_own_method(b, f, types) || return
     refuse("the gradient writes this as a call of `", nameof(f), "`, for which you have a method. Julia need not run that here")
 end
+# The kernel's lines do not name what the reverse calls by itself, so nobody has asked for it yet. An array type of the
+# author's has its own `getindex` and `length`, which the reverse is to run.
+function refuse_for_the_reverse(b::Builder, f, args, types, dotted::Bool)
+    (f in ONLY_PICKS || f in ONLY_LOOKS) && return
+    # Julia calls `literal_pow` for a power that stands in the text.
+    f === (^) && args[2] isa Int && return refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
+    refuse_an_own_method(b, f, dotted ? map(entries_under_a_dot, types) : types)
+end
 # A call that is written as it stands, once it is known that it writes into nothing.
 function write_asked!(b::Builder, f, args...)
     why = why_it_writes(b, f, Any[args...], false)

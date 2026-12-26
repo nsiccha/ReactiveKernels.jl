@@ -187,8 +187,8 @@ function summed_product!(b::Builder, T::Type, x, y)
         end
     end
     # The density often has the sum of the squares already.
-    squares = x === y ? found(b, abs2, Any[x], true) : nothing
-    squares === nothing && x === y && (squares = found(b, ^, Any[x, 2], true))
+    squares = x === y ? something(found(b, abs2, Any[x], true), found(b, ^, Any[x, 2], true), Some(nothing)) : nothing
+    squares === nothing || is_a_square(b, x) || (squares = nothing)
     total = squares === nothing ? nothing : found(b, sum, Any[squares], false)
     # The density's own sum may have fewer bits than the derivative.
     total !== nothing && b.types[total] === T && return total

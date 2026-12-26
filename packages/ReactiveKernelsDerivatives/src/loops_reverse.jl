@@ -82,6 +82,7 @@ sizes_of(T::Type, x::Symbol) = !is_structured(T) && ndims(T) == 1 ? Any[Expr(:ca
     Any[Expr(:call, GlobalRef(Base, :size), x, k) for k in 1:ndims(total_type(T))]
 function new_shadow(b::Builder, shadows::Shadows, x::Symbol, sizes = sizes_of(b.types[x], x))
     T = b.types[x]
+    refuse_an_own_method(b, zeros, Any[Type{eltype(T)}, (Int for _ in sizes)...])
     Written(shadows.names[x], Expr(:call, GlobalRef(Base, :zeros), type_name(eltype(T)), sizes...), true)
 end
 
@@ -575,7 +576,7 @@ function running_sums!(after, pass::LoopReverse, x::Symbol, c, factors = Any[]; 
         for (z, quotient) in (s.args, reverse(s.args))
             of = made_by(b, quotient)
             of !== nothing && of.f === (/) && of.args[1] === z && fixed(of.args[2]) !== nothing &&
-                b.types[z] === T && only_squared(pass.loop, z) && !stays_in(pass, quotient) || continue
+                b.types[z] === T && only_squared(pass.loop, z) && !stays_in(pass, quotient) && is_a_square(b, z) || continue
             behind(times) = Any[factors; (*, times); (/, fixed(of.args[2]))]
             own = sum_of_halves(pass, z, T)
             own === nothing || return push!(after, (x, own[1], behind(own[2])))

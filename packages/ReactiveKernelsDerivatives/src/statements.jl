@@ -189,6 +189,7 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     isconcretetype(T) || T === Union{} || only_read_one_at_a_time(b, ref, dotted, args)
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),
         " does not follow from its arguments' types ", join(types, ", "))
+    b.forward || refuse_for_the_reverse(b, f, args, types, dotted)
     name = fresh!(b, base)
     b.types[name] = T
     if moves

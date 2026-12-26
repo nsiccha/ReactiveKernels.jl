@@ -169,14 +169,23 @@ is_literal_power(head, args) = length(args) == 2 && args[2] isa Integer && (head
 # The call `f(x, p)` with a `p` that stands in the code. `name` is how the author names `f`.
 function power!(b::Builder, f, ref, name, x, p, dotted::Bool)
     # Julia writes a `literal_pow` for the gradient's own `x^2` too, so a power of data runs what the author wrote for it.
-    if f !== (^) || is_active(b, x)
-        T = atom_type(b, x)
-        refuse_an_own_method(b, Base.literal_pow, Any[Core.Typeof(f), dotted ? entries_under_a_dot(T) : T, Val{p}])
-        # The author can have a method for the dots of a `literal_pow` too, which is not one for those of `f`.
-        why = dotted ? why_its_dots_write(b, Base.literal_pow, Any[f, x, Val(p)]) : nothing
-        why === nothing || refuse("`", name, "` under a dot, with a power that stands in the code,", why)
-    end
+    (f !== (^) || is_active(b, x)) && refuse_an_own_power(b, f, name, x, p, dotted)
     apply!(b, f, ref, Any[x, p], dotted)
+end
+# Whether `x .^ 2` is `abs2.(x)`: the author can have a method for one of them, for the numbers of `x`.
+function is_a_square(b::Builder, x)
+    T = atom_type(b, x)
+    E = entries_under_a_dot(T)
+    !runs_an_own_method(b, Base.literal_pow, Any[typeof(^), E, Val{2}]) && !runs_an_own_method(b, ^, Any[E, Int]) && !runs_an_own_method(b, abs2, Any[E]) &&
+        why_its_dots_write(b, Base.literal_pow, Any[^, x, Val(2)]) === nothing
+end
+"Refuse `f(x, p)` with a `p` that stands in the code, where the author has a method for the `literal_pow` that Julia calls for it."
+function refuse_an_own_power(b::Builder, f, name, x, p, dotted::Bool)
+    T = atom_type(b, x)
+    refuse_an_own_method(b, Base.literal_pow, Any[Core.Typeof(f), dotted ? entries_under_a_dot(T) : T, Val{p}])
+    # The author can have a method for the dots of a `literal_pow` too, which is not one for those of `f`.
+    why = dotted ? why_its_dots_write(b, Base.literal_pow, Any[f, x, Val(p)]) : nothing
+    why === nothing || refuse("`", name, "` under a dot, with a power that stands in the code,", why)
 end
 const WRITTEN_BY_LOWERING = Set{Any}(Any[Base.materialize, Base.broadcasted, Base.literal_pow])
 
