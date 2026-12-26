@@ -7,6 +7,7 @@ const BACK_ENDS = (
     "ReactiveKernelsCpp",
     "ReactiveKernelsFlatPPL",
     "ReactiveKernelsJS",
+    "ReactiveKernelsWGSL",
 )
 
 if Sys.islinux() && VERSION < v"1.11-"

@@ -57,11 +57,12 @@ together a `DimensionMismatch`.
 function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
     types = storage_types(p)
     buffers = map(T -> zeros(T, 256), types)
-    derivatives = any(x -> x isa DeviceGradient, values(externals))
+    in_slot = device_callees(p; externals)
+    derivatives = any(takes_derivative, in_slot)
     results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
     shadows = map(b -> derivatives ? zero(b) : similar(b, 0), buffers)
     arena = Arena(buffers, OwnCounters{false}(Ptr{Int}(C_NULL), length(buffers) + 1), 1, OneSlot(), shadows)
-    called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), device_callees(p; externals))
+    called = map((c, f) -> _with_own_arrays(_with_copies(c, f, typeof(arena))), Tuple(callees(p)), in_slot)
     SingleMethod(compiled(device_function(p)), called, buffers, shadows, results, error_sites(p), p.name, OnJuliasLater(p, externals))
 end
 # An open call whose function takes the declared arrays of numbers only as `Array`s: as if
@@ -122,7 +123,7 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
         elseif number == 0
             return _result(m.results)
         else
-            _throw_failure(m.sites, m.name, number)
+            _throw_failure(m.sites, m.name, number, state)
         end
     end
 end
@@ -134,12 +135,14 @@ end
     foreach(b -> resize!(b, n), m.buffers)
     foreach(b -> isempty(b) || fill!(resize!(b, n), zero(eltype(b))), m.shadows)
 end
-@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int)
-    number > 0 && throw(exception(sites[number]))
-    number in (WRONG_SHAPE, RESULT_SIZES) && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$name`"))
-    throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$name`" :
-        number == UNORDERED ? "a quantile of entries of which one is NaN is undefined, in a call of procedure `$name`" :
-        "a reduction of no entries has no value in a call of procedure `$name`"))
+# `state` is the arena's own status. A call that has a number says only that it failed,
+# and the arena knows what went wrong in it.
+@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int, state::Int)
+    number > 0 && (state == 0 || sites[number].kind !== :failure) && throw(exception(sites[number]))
+    why, place = number > 0 ? (state, string(" in procedure `", name, "`: ", sites[number].message)) : (number, string(" in a call of procedure `", name, "`"))
+    why in (WRONG_SHAPE, RESULT_SIZES) && throw(DimensionMismatch(string("arrays of different sizes meet", place)))
+    throw(ArgumentError(string(why == OUT_OF_RANGE ? "an index is out of range" :
+        why == UNORDERED ? "a quantile of entries of which one is NaN is undefined" : "a reduction of no entries has no value", place)))
 end
 
 """

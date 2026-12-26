@@ -55,8 +55,8 @@ end
 _CppTransposedMatrix(matrix) = _CppTransposedMatrix(matrix, transpose)
 _cpp_value(ctx, ::_CppTransposedMatrix) = _cpp_error(ctx,
     "a transposed matrix has no C++ storage of its own: it is translated where it is named, passed to a ",
-    "kernel or function, measured, indexed, reduced, or an operand of `*`, `\\`, `transpose`, `adjoint` or a ",
-    "dotted call; to return or store it, copy it with `Matrix(transpose(M))`")
+    "kernel or function, measured, indexed, reduced, or an operand of `*`, `\\`, `transpose`, `adjoint`, `vcat`, ",
+    "`hcat` or a dotted call; to return or store it, copy it with `Matrix(transpose(M))`")
 
 # A transposed vector or matrix as a broadcast operand (`A .* v'`,
 # `A .+ transpose(B)`): Julia's `1 × n` row and `n × m` matrix, read in place

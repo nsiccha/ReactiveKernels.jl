@@ -245,6 +245,130 @@ struct JSOutcome
     inputs_mutated::Bool
 end
 
+# --- WebGPU
+
+"""
+    WGSLEmissionError(message)
+
+The code of one item has something WGSL has no form for. The message names it.
+"""
+struct WGSLEmissionError <: Exception
+    message::String
+end
+Base.showerror(io::IO, e::WGSLEmissionError) = print(io, "WGSLEmissionError: ", e.message)
+
+"""
+    WGSLSource
+
+What [`wgsl_source`](@ref) returns. `source.shader` is the WGSL text and
+`string(source)` the JavaScript module that holds it.
+"""
+struct WGSLSource
+    shader::String
+    layout::String
+    # The JavaScript that runs the shader, the same for every kernel.
+    runner::String
+end
+Base.show(io::IO, s::WGSLSource) = print(io, "WGSLSource(", count(==('\n'), s.shader), " lines of WGSL)")
+Base.print(io::IO, s::WGSLSource) =
+    print(io, "const SHADER = `", _in_backticks(s.shader), "`;\nconst LAYOUT = ", s.layout, ";\n", s.runner)
+# Text as it stands between the backticks of a JavaScript string.
+_in_backticks(text) = replace(text, '\\' => "\\\\", '`' => "\\`", '$' => "\\\$")
+
+"""
+    WGSLPrecision
+
+What [`wgsl_precision`](@ref) found. `results` has one entry for each result (for a
+tuple or record, for each of its parts):
+
+- `name`, and the largest `relative` and `absolute` error with the places where they
+  are, `relative_at` and `absolute_at`: `(; item, index)`, the index in the result's
+  array. A number below 1e-30 counts as 1e-30 in the relative error, since 32 bits end
+  at 1e-38. An item that succeeds in 64 bits and fails in 32 has an error of `Inf`;
+- `largest`, the size of the largest number in the result;
+- `lost`: the steps at which its digits were lost, the worst first, as
+  `(; step, relative, factor)`: a position in `steps`, the largest error of the result
+  that comes from it, and by how much the step multiplied the error of its operands. A
+  small factor says that the errors of many steps add up.
+
+`steps` has one for each operation of the shader, in its order: its `code`, by the
+names of the kernel; the kernel's `value` that it is part of, and the author's `line`,
+where these are known; its largest `relative` and `absolute` error and the items where
+they are; and `before`, the relative error of its operands there.
+
+`failures` lists the items that do not succeed: `(; item, number, reason)`, with the
+number that the shader gives and what is known of the reason.
+"""
+struct WGSLPrecision
+    results::Vector{@NamedTuple{name::String, relative::Float64, relative_at::@NamedTuple{item::Int, index::Vector{Int}},
+        absolute::Float64, absolute_at::@NamedTuple{item::Int, index::Vector{Int}}, largest::Float64,
+        lost::Vector{@NamedTuple{step::Int, relative::Float64, factor::Float64}}}}
+    steps::Vector{@NamedTuple{code::String, value::Union{Symbol,Nothing}, line::Union{String,Nothing}, relative::Float64, before::Float64,
+        relative_item::Int, absolute::Float64, absolute_item::Int}}
+    failures::Vector{@NamedTuple{item::Int, number::Int, reason::String}}
+    items::Int
+end
+function Base.show(io::IO, r::WGSLPrecision)
+    worst = maximum(x -> x.relative, r.results; init = 0.0)
+    print(io, "WGSLPrecision(", length(r.results), " results of ", r.items, " item", r.items == 1 ? "" : "s", ", relative error up to ", _short(worst), ")")
+end
+_short(x) = x == 0 ? "0" : isfinite(x) ? string(round(x; sigdigits = 2)) : string(x)
+function Base.show(io::IO, ::MIME"text/plain", r::WGSLPrecision)
+    print(io, "32 bits against 64, for ", r.items, " item", r.items == 1 ? "" : "s", ":")
+    where_(at) = string("item ", at.item, isempty(at.index) ? "" : string(" at [", join(at.index, ", "), "]"))
+    for x in r.results
+        failed = any(f -> f.item == x.relative_at.item, r.failures)
+        print(io, "\n  ", x.name, ": ", failed ? string("item ", x.relative_at.item, " has none") : x.relative == 0 ? "no error" : string("relative error up to ", _short(x.relative), " (", where_(x.relative_at),
+            "), absolute up to ", _short(x.absolute), " (", where_(x.absolute_at), "; the largest number is ", _short(x.largest), ")"))
+        for (step, relative, factor) in first(x.lost, 3)
+            s = r.steps[step]
+            within = join(Iterators.filter(!isnothing, (s.value === nothing ? nothing : string("in `", s.value, "`"), s.line)), ", ")
+            print(io, "\n    ", factor > 8 ? "loses digits at `" : "the errors of many steps add up, most at `", s.code, "`", isempty(within) ? "" : string(" (", within, ")"), ": ", _short(relative))
+        end
+    end
+    for f in first(r.failures, 5)
+        print(io, "\n  item ", f.item, " fails (", f.number, "): ", f.reason)
+    end
+    length(r.failures) > 5 && print(io, "\n  and ", length(r.failures) - 5, " more items fail")
+end
+
+"""
+    WGSLRefusal
+
+One step that [`wgsl_source`](@ref) refuses: `step`, the names of its results,
+`source`, its code, `line`, where the code says it (`nothing` where it does not), and
+the `message`.
+"""
+struct WGSLRefusal
+    step::String
+    source::String
+    line::Union{Nothing,LineNumberNode}
+    message::String
+end
+function Base.show(io::IO, r::WGSLRefusal)
+    print(io, r.step)
+    r.line === nothing || print(io, " (", r.line.file, ":", r.line.line, ")")
+    print(io, ": ", r.message)
+    isempty(r.source) || print(io, "\n    ", replace(r.source, "\n" => "\n    "))
+end
+
+"""
+    WGSLRefusals
+
+What [`wgsl_refusals`](@ref) returns: a vector of [`WGSLRefusal`](@ref)s in the order
+of the steps. `steps` is the number of steps tried.
+"""
+struct WGSLRefusals <: AbstractVector{WGSLRefusal}
+    refusals::Vector{WGSLRefusal}
+    steps::Int
+end
+Base.size(r::WGSLRefusals) = size(r.refusals)
+Base.getindex(r::WGSLRefusals, k::Int) = r.refusals[k]
+function Base.show(io::IO, ::MIME"text/plain", r::WGSLRefusals)
+    print(io, length(r), " refused, ", r.steps, " steps tried")
+    foreach(x -> print(io, "\n\n", x), r.refusals)
+end
+
 # --- FlatPPL
 
 # FlatPPL functions are embedded in a caller's program. Keep the names of

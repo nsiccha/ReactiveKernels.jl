@@ -273,9 +273,11 @@ end
 
 # The hoisted-constant boundary: every value the residual body (or the WANT
 # list) consumes whose authoritative binding is bind-time — a bound HAVE port
-# or a prefix-owned output. Ordered deterministically by first residual use,
-# then first WANT use.
-function _partial_constants(p::Plan, prefix_owned::Set{ValueId},
+# or a prefix-owned output. Order by first use in recipes, WANTs, then checks.
+# A split that adds values outside the graph supplies its own lookup by id.
+_partial_constants(p::Plan, prefix_owned::Set{ValueId}, residual::Vector{Recipe}) =
+    _partial_constants(getindex, p, prefix_owned, residual)
+function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
                             residual::Vector{Recipe})
     g = p.graph
     constants = Value[]
@@ -285,7 +287,7 @@ function _partial_constants(p::Plan, prefix_owned::Set{ValueId},
         cid in prefix_owned || return
         cid in seen && return
         push!(seen, cid)
-        push!(constants, g.values[cid])
+        push!(constants, resolve(g.values, cid))
     end
     for r in residual, inp in r.inputs
         consider(inp)
@@ -2990,7 +2992,7 @@ Base.@nospecializeinfer function _partition_arm_plates(
                 _lower_with_ops(arm_plan; inline_embedded = false)...)
             _prepared_kernel(prepared.f, prepared.constants, prepared.callables,
                 prepared.inputs, prepared.outputs, prepared.plan, prepared.ast,
-                _tuple(readable[r.id] for r in arm_recipes))
+                _tuple(r === replaced ? replaced : readable[r.id] for r in arm_recipes))
         else
             prepared = _prepare(spliced.plan,
                 _lower_with_ops(spliced.plan; inline_embedded = false)...)

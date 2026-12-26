@@ -104,11 +104,10 @@ end
     @atomic later.callees = later.make()
 end
 # Why a method allocates: the questions in its kernels, or the container that a run has met.
-_whys(c) = String[]
+_whys(c) = _whys(within(c))
 _whys(c::OnJulias) = isempty(c.why) ? String[] : [c.why]
-_whys(c::MappedFunction) = _whys(c.f)
-_whys(c::DeviceGradient) = _whys(c.density)
-_whys(callees::Tuple, later) = unique(String[reduce(vcat, map(_whys, callees); init = String[]); later === nothing || (@atomic later.callees) === nothing ? String[] : later.why])
+_whys(xs::Several) = reduce(vcat, map(_whys, values(xs)); init = String[])
+_whys(callees::Tuple, later) = unique(String[_whys(callees); later === nothing || (@atomic later.callees) === nothing ? String[] : later.why])
 _show_whys(io, whys) = isempty(whys) || print(io, ", which allocates Julia's own arrays: ", join(whys, "; "))
 # An array that a slot keeps and that the method updates where it is: the first run can have
 # changed it, so a second one would not start from the same values.
@@ -127,7 +126,8 @@ on_julias(f) = OnJulias(f, "")
 on_julias(c::OnJulias) = c
 on_julias(c::MappedFunction) = MappedFunction(on_julias(c.f), c.mapped)
 
-@noinline _no_heap(c::OnJulias) = throw(ProcedureError("a kernel of this method needs Julia's own arrays, which only a processor has: ", c.why))
+only_in_julia(c::OnJulias) = string("a kernel of this method needs Julia's own arrays, which only a processor has: ", c.why)
+@noinline _no_heap(c::OnJulias) = throw(ProcedureError(only_in_julia(c)))
 _on_processor(to) = to === identity || to(zeros(Int32, 1)) isa Array
 moved(to, c::OnJulias) = _on_processor(to) ? c : _no_heap(c)
 

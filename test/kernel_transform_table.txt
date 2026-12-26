@@ -1,0 +1,17 @@
+transforms               gives                   in Julia  called by a kernel  JAX                   C++
+none                     kernel                  same      same                printed               printed
+gradient                 kernel                  same      same                printed               printed
+bind                     function                same      same                refused: MethodError  refused: MethodError
+batch                    function                same      same                refused: MethodError  refused: MethodError
+storage                  function                same      same                refused: MethodError  refused: MethodError
+gradient, bind           function                same      same                refused: MethodError  refused: MethodError
+gradient, batch          function                same      same                refused: MethodError  refused: MethodError
+gradient, storage        function                same      same                refused: MethodError  refused: MethodError
+gradient, bind, batch    function                same      same                refused: MethodError  refused: MethodError
+gradient, bind, storage  function                same      same                refused: MethodError  refused: MethodError
+bind, gradient           refused: MethodError    -         -                   -                     -
+bind, batch              function                same      same                refused: MethodError  refused: MethodError
+bind, storage            function                same      same                refused: MethodError  refused: MethodError
+batch, gradient          refused: MethodError    -         -                   -                     -
+batch, bind              refused: MethodError    -         -                   -                     -
+batch, storage           refused: ArgumentError  -         -                   -                     -

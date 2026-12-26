@@ -100,12 +100,15 @@ const _CODE_FINDINGS_MAX_UNION = 4
 #   creates its slot before any cell has typed the call's arguments, so the
 #   slot holds the table untyped, and each shared cell reads it once, under the
 #   lock it takes anyway; the read returns the typed table.
-const _CODE_FINDINGS_JUSTIFIED = ((:_concurrent_shared_table,),)
+# - `_ad_backend_call` (ad_derivative_kernels.jl): a derivative kernel's call of
+#   its AD backend, whose code is not the kernel's. It is a boundary below, and
+#   named here for where the compiler inlines it.
+const _CODE_FINDINGS_JUSTIFIED = ((:_concurrent_shared_table,), (:_ad_backend_call,))
 
 # RK's deliberate dynamic boundaries: functions of RK's own that a prepared
 # program calls with concretely typed operands, and that hand those operands on
 # to a call they dispatch at run time, once per call of the program, never per
-# value. The one boundary is the launcher of a prefix plate's scheduled cells
+# value. The one such boundary is the launcher of a prefix plate's scheduled cells
 # (`_scheduled_prefix_cells`, `native_scheduling.jl`). Its own body is not the
 # program's code: its run-time dispatch is the boundary itself. What it
 # dispatches to is the program's code, so the audit enters that instead, for
@@ -114,7 +117,10 @@ const _CODE_FINDINGS_JUSTIFIED = ((:_concurrent_shared_table,),)
 # signatures of the calls the boundary makes, or `nothing` if `F` is not a
 # boundary; each boundary defines its method beside its own definition. The
 # same hook follows callbacks through Julia's own higher-order methods without
-# auditing those methods' implementation. Targets still obey `recurse`.
+# auditing those methods' implementation, and ends the audit at a derivative
+# kernel's call of its AD backend (`_ad_backend_call`,
+# `ad_derivative_kernels.jl`), which has no targets. Targets still obey
+# `recurse`.
 _code_boundary_calls(@nospecialize(F), ci, statement) = nothing
 
 # Dict's lazy default is client code even though get! itself is Julia's code.

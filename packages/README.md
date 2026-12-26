@@ -28,11 +28,11 @@ semantics. Compatibility examples are isolated from current authoring examples.
 
 ## Back ends
 
-`ReactiveKernelsJAX`, `ReactiveKernelsCpp`, `ReactiveKernelsJS` and
-`ReactiveKernelsFlatPPL` each name one language ReactiveKernels writes code
-for, and declare what a package uses to add a translation of its own. The
-JavaScript and FlatPPL generators are in their packages. The files of the JAX
-and C++ generators are still in the core and move next; the declared names stay. A package that adds translations does so in an
+`ReactiveKernelsJAX`, `ReactiveKernelsCpp`, `ReactiveKernelsJS`,
+`ReactiveKernelsWGSL` (WebGPU) and `ReactiveKernelsFlatPPL` each name one
+language ReactiveKernels writes code for. All but the WebGPU one declare what a
+package uses to add a translation of its own. The files of the JAX generator are
+still in the core and move next; the declared names stay. A package that adds translations does so in an
 extension that loads with the back end, so that a change to a printer does not
 rebuild the package.
 
@@ -77,6 +77,17 @@ Passing package names or `--exclude=<name>` to `packages/test.jl` skips the
 repository-wide check and restricts the package tests to the selection.
 A package failure still lets the other packages and the piracy check run.
 The runner reports all failures at the end.
+
+The C++ comparison tests also differentiate a Julia kernel with Enzyme.
+At `NaN` the kernel takes a constant branch, so its gradient must be zero.
+With the stock native library the discarded square can give a `NaN` gradient.
+On Ubuntu 24.04 x86-64 the check passed on Julia 1.10.14 and 1.13.5 with
+Enzyme and EnzymeCore from
+[commit 671968b59](https://github.com/nsiccha/Enzyme.jl/blob/671968b59b9e4fbbe4e32fbfe7dc952e436e82c1/deps/dogfood-libenzyme/README.md#consumer-setup)
+and its matching native library. To reproduce it, follow that commit's
+installation steps in the test environment and check that
+`Enzyme.has_dogfood_repair(:select_nonfinite_products)` returns `true` in
+the Julia process running the test.
 
 The checked-in `[sources]` entries become useful automatically on newer Julia
 versions; `setup.jl` remains the Julia-1.10-compatible source of local path

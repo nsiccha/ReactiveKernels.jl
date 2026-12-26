@@ -398,22 +398,25 @@ checked_by(run) = cases -> map(cases) do d
     count(k -> !same_results(f(d.arguments[k]...), d.expected[k]), eachindex(d.arguments))
 end
 
-"""
-    transform_table(targets) -> String
+order_name(order) = isempty(order) ? "none" : join(replace.(string.(order), "_" => " "), ", ")
 
-The table of transform orders by target. `targets` are `name => check` pairs.
-`check(cases)` is called once, with the derived cases of all orders, so that
-a target can print and build them together. It returns one entry per case:
-the number of its runs that do not give the reference results (compare with
-`same_results`), or `nothing` when the target does not print the procedure.
 """
-function transform_table(targets)
-    derived = [derived_cases(order) for order in TRANSFORM_ORDERS]
+    transform_table(targets; orders = TRANSFORM_ORDERS) -> rows
+
+The table of transform orders by target, as rows of cells. `targets` are
+`name => check` pairs. `check(cases)` is called once, with the derived cases
+of all orders, so that a target can print and build them together. It returns
+one entry per case: the number of its runs that do not give the reference
+results (compare with `same_results`), or `nothing` when the target does not
+print the procedure. `orders` names the rows to make.
+"""
+function transform_table(targets; orders = TRANSFORM_ORDERS)
+    derived = [derived_cases(order) for order in orders]
     cases = reduce(vcat, first.(derived))
     verdicts = [check(cases) for (_, check) in targets]
     rows = [["order of transforms", "procedures", "refused", "runs", first.(targets)...]]
     offset = 0
-    for (order, (made, refused)) in zip(TRANSFORM_ORDERS, derived)
+    for (order, (made, refused)) in zip(orders, derived)
         range = offset+1:offset+length(made)
         offset += length(made)
         cells = map(verdicts) do verdict
@@ -422,9 +425,46 @@ function transform_table(targets)
             isempty(made) ? "-" : differing > 0 ? "$differing runs differ" :
                 unprinted > 0 ? "same, $unprinted not printed" : "same"
         end
-        push!(rows, [isempty(order) ? "none" : join(replace.(string.(order), "_" => " "), ", "),
+        push!(rows, [order_name(order),
             string(length(made)), string(refused), string(sum(d -> length(d.arguments), made; init = 0)), cells...])
     end
+    rows
+end
+
+# The table as text, and back: at least two spaces stand between two cells.
+function table_text(rows)
     widths = [maximum(length(row[k]) for row in rows) for k in eachindex(rows[1])]
     join((rstrip(join((rpad(cell, w) for (cell, w) in zip(row, widths)), "  ")) for row in rows), "\n") * "\n"
+end
+table_rows(text) = [String.(split(line, r"  +")) for line in split(chomp(text), "\n")]
+
+"""
+    table_columns(names) -> rows
+
+The rows of the committed `procedure_table.txt` with the columns of the
+targets `names` only. The test of a target compares its own columns with what
+`transform_table` gives, so each target is built and run in one place.
+"""
+function table_columns(names)
+    rows = table_rows(read(joinpath(@__DIR__, "procedure_table.txt"), String))
+    # A name without a column gives an empty one, which no table equals.
+    kept = Any[1:4; [findfirst(==(name), rows[1]) for name in names]]
+    [[k === nothing ? "" : row[k] for k in kept] for row in rows]
+end
+
+"""
+    same_table(targets; orders = TRANSFORM_ORDERS) -> Bool
+
+Whether the table of `targets` is the committed one. Prints the new one if it
+is not. A target that is slow to build runs some `orders` only; the table says
+`not run` for its others.
+"""
+function same_table(targets; orders = TRANSFORM_ORDERS)
+    rows = transform_table(targets; orders)
+    head, committed... = table_columns(first.(targets))
+    run = order_name.(orders)
+    same = rows == [[head]; filter(row -> row[1] in run, committed)] &&
+        all(row -> row[1] in run || all(==("not run"), row[5:end]), committed)
+    same || print("These columns of the table are now:\n", table_text(rows))
+    same
 end

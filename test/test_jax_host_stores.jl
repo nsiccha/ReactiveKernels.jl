@@ -193,7 +193,7 @@ end
 @traceable grown_twice_at_once(x) = begin v = Float64[]; push!(push!(v, x[1]), x[2]); append!(sizehint!(v, 5), x); sum(v) end
 @traceable lengthened!(v, t) = begin push!(v, t); nothing end
 @traceable in_order!(v) = begin sort!(v); nothing end
-@traceable grown_by_a_helper(x) = begin v = copy(x); lengthened!(v, 1.0); lengthened!(v, 2.0); sum(v) + 10length(v) end
+@traceable grown_twice_by_a_helper(x) = begin v = copy(x); lengthened!(v, 1.0); lengthened!(v, 2.0); sum(v) + 10length(v) end
 @traceable sorted_by_a_helper(x) = begin v = copy(x); in_order!(v); w = sort!(copy(x)); w[1] = 9.0; v[1] + 10w[1] end
 @traceable grown_from_zip(x) = begin b = Float64[]; y = 2 .* x; for (p, q) in zip(x, y); push!(b, p * q); end; t = (; b); sum(t.b) end
 @traceable own_loop_in_a_local_function(x) = begin
@@ -483,13 +483,10 @@ end
 @traceable first_by_name!(r, a) = begin t = identity(r); t[1] = a; 7.0 end
 @traceable first_by_view!(r, a) = begin t = view(r, 1:1); t[1] = a; 7.0 end
 @traceable first_by_parts!(r, a) = begin t, n = r, 1; t[1] = a; 7.0 end
-@traceable row_replaced_by_a_method(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += first_by_type!(rows, 1.0, 5 .* x); rows[1][2] + 10rows[2][2] end
-@traceable row_replaced_in_parts(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += (begin ((rows[1], k), l) = ((5 .* x, 1), 2); 7.0 end); rows[1][2] + 10rows[2][2] end
-@traceable row_of_a_parameter(x) = begin i = 1; rows = [2 .* x, 3 .* x]; put(i) = begin rows[i] = 5 .* x; 7.0 end; rows[2][1] += put(i + 1); 10rows[2][1] + rows[1][1] end
 # A list of arrays that grew after the function was made.
 @traceable list_that_grew(x) = begin rows = [2 .* x, 3 .* x]; f = t -> sum(exp.(rows[1] .* t)) + length(rows[end]); push!(rows, 4 .* x); f(0.5) + length(rows) end
 foreach(on_the_host, (read_by_a_function, started_beside_views, other_row_replaced, same_row_replaced, target_renamed,
-                      row_replaced_by_a_method, row_replaced_in_parts, row_of_a_parameter, list_that_grew))
+                      list_that_grew))
 # The names of a generator, a loop and a `let` are their own.
 @traceable names_of_a_generator(x) = begin
     v, w, A = 2 .* x, 2 .* x, [x[i] * j for i in 1:4, j in 1:2]; v .= [2v for v in x]; w[1:2] .= sum(w for w in x); A[:, 1] .= sum(A for A in x)
@@ -520,10 +517,16 @@ foreach(on_the_host, (lengths_in_an_index, factor_from_init, logs_of_a_base))
 @traceable rounded_constants(x) = begin c = pi; (constant_beside_a_call(q -> 2q, x), c * x[1], log(2, x[4]), log(x[4], 3)) end
 # `c` is `pi` in the first pass only: `c * x[1]` is a `Float32` there, and a `Float64` later.
 @traceable constant_in_a_loop(x) = begin c = pi; t = 0.0; for i in 1:3; t += c * x[i]; c = c + 1.0; end; t end
+@traceable constant_in_a_branch(x) = begin c = 2.0; if x[1] > 0; c = pi; end; c * x[1] end
+@traceable constant_in_an_arm(x) = begin c = x[1] > 0 ? pi : 0.7f0; c * x[1] end
 @testset "Float32 in prepare_data" begin
     single = Float32[0.1, 1.3, -0.25, 2.7]
     @kernel constant_of_a_loop(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_loop(x) end
-    @test_throws JAXEmissionError jax_source(constant_of_a_loop; have = (:s, :x), want = :total, data = (:x,))
+    @kernel constant_of_a_branch(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_branch(x) end
+    @kernel constant_of_an_arm(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_an_arm(x) end
+    for k in (constant_of_a_loop, constant_of_a_branch, constant_of_an_arm), data in ((), (:x,))
+        @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total, data)
+    end
     @testset "entry $k" for k in 1:4
         spec = @eval @kernel $(Symbol(:rounded_constant_, k))(s::Float64, x::Vector{Float32}) = begin r = rounded_constants(x); total = s * r[$k] end
         src = jax_source(spec; have = (:s, :x), want = :total, data = (:x,))
@@ -539,8 +542,67 @@ foreach(on_the_host, (argument_written_and_replaced, argument_replaced_in_a_let,
                       written_in_two_comprehensions, matrix_filled_in_a_comprehension, names_in_a_comprehension, new_arrays_in_order))
 foreach(on_the_host, (own_loop_in_a_local_function, argument_copied, argument_replaced, argument_replaced_in_a_branch,
                       argument_replaced_in_a_loop, argument_copied_and_grown, argument_counted, stored_again_by_index, grown_by_a_local_function, rows_put_by_a_local_function, grown_twice_at_once,
-                      grown_by_a_helper, sorted_by_a_helper, grown_from_zip, groups_stored_again, numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
+                      grown_twice_by_a_helper, sorted_by_a_helper, grown_from_zip, groups_stored_again, numbers_copied, numbers_copied_in_a_loop, entries_copied, entries_computed, part_of_an_entry,
                       copies_in_a_loop, sums_of_a_growing_vector))
+# A helper that gives its argument another array on some paths and then writes into it.
+# The caller's array gets the store on the other paths. `prepare_data` dropped it.
+@traceable own_numbers!(v, y) = begin
+    if y[1] > 100
+        v = copy(v)
+    end
+    v[1] = 9.0
+    nothing
+end
+@traceable own_list!(b, y) = begin
+    if y[1] > 100
+        b = copy(b)
+    end
+    b[1] = y
+    b = [y, y]
+    b[2] = 2.0 * y
+    nothing
+end
+@traceable own_or_new!(v, y, c) = begin if c; v = y .+ 1.0; end; v[1] = 9.0; nothing end
+@traceable own_second_name!(v, c) = begin w = v; if c; w = copy(w); end; w[1] = 9.0; nothing end
+@traceable own_in_a_loop!(v) = begin for i in 1:3; if i == 2; v = copy(v); end; v[i] = 9.0; end; nothing end
+@traceable own_every_pass!(v, y) = begin for i in 1:2; v = y .+ i; v[1] = 9.0; end; nothing end
+@traceable the_other!(v, y, c) = begin if c; v = y; end; v[1] = 9.0; nothing end
+
+@traceable branch_not_taken(x) = begin v = 1.0 * x; own_numbers!(v, x); v[1] end
+@traceable branch_taken(x) = begin v = 1.0 * x; own_numbers!(v, 300.0 * x); v[1] end
+@traceable list_not_taken(x) = begin b = [1.0 * x, 2.0 * x]; own_list!(b, 5.0 * x); b[1][1] + 10b[2][1] end
+@traceable list_taken(x) = begin b = [1.0 * x, 2.0 * x]; own_list!(b, 500.0 * x); b[1][1] + 10b[2][1] end
+# Both ways in one program, and the input is as it was.
+@traceable new_array(x) = begin
+    v, w = 1.0 * x, 2.0 * x
+    own_or_new!(v, x, x[1] > 0); own_or_new!(w, x, x[1] < 0)
+    v[1] + 10w[1] + 100x[1]
+end
+@traceable by_a_second_name(x) = begin v, w = 1.0 * x, 2.0 * x; own_second_name!(v, x[1] > 0); own_second_name!(w, x[1] < 0); v[1] + 10w[1] end
+@traceable from_the_second_pass(x) = begin v = 1.0 * x; own_in_a_loop!(v); v[1] + 10v[2] + 100v[3] end
+@traceable new_in_every_pass(x) = begin v = 1.0 * x; own_every_pass!(v, x); v[1] end
+@traceable another_argument(x) = begin
+    v, y, w, z = 1.0 * x, 2.0 * x, 3.0 * x, 4.0 * x
+    the_other!(v, y, x[1] > 0); the_other!(w, z, x[1] < 0)
+    v[1] + 10y[1] + 100w[1] + 1000z[1]
+end
+@traceable own_chosen!(v) = begin if v[1] > 0; v = v[v .> 0]; end; v[1] = 9.0; nothing end
+@traceable entries_chosen(x) = begin v, w = 1.0 * x, -1.0 * x; own_chosen!(v); own_chosen!(w); v[1] + 10w[1] end
+@traceable own_sorted!(v, c) = begin if c; v = copy(v); end; sort!(v); nothing end
+@traceable own_set!(v, c) = begin if c; v = copy(v); end; set_to!(v, 3.0); nothing end
+@traceable sorted_and_by_a_helper(x) = begin
+    v, w = 1.0 * x, 2.0 * x
+    own_sorted!(v, x[1] < 0); own_set!(w, x[1] < 0)
+    v[1] + 10v[4] + 100w[2]
+end
+@traceable append_one!(a) = begin push!(a, 1.0); nothing end
+@traceable own_grown!(v, c) = begin if c; v = copy(v); end; append_one!(v); v[1] = 9.0; nothing end
+@traceable grown_by_a_helper(x) = begin v, w = 1.0 * x, 2.0 * x; own_grown!(v, x[1] > 0); own_grown!(w, x[1] < 0); sum(v) + 10sum(w) + length(w) end
+@traceable own_matrix!(A, c) = begin if c; A = 2.0 .* A; end; A[:, 2] .= 9.0; A[1, 1] = 4.0; nothing end
+@traceable whole_matrix(x) = begin A, B = x * x', x * x'; own_matrix!(A, x[1] > 0); own_matrix!(B, x[1] < 0); sum(A) + 10sum(B) end
+foreach(on_the_host, (branch_not_taken, branch_taken, list_not_taken, list_taken, new_array,
+                      by_a_second_name, from_the_second_pass, new_in_every_pass, another_argument,
+                      entries_chosen, sorted_and_by_a_helper, grown_by_a_helper, whole_matrix))
 
 # Integers, and what the type does not hold.
 @traceable whole_numbers(x) = begin n = zeros(Int, 4); n .= 2 .* round.(x); n[1] = 2x[1]; n[2] += 3; sum(n) / 4 end
@@ -741,15 +803,19 @@ end
 @traceable replaced_by_name(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += first_by_name!(rows, 5 .* x); rows[1][2] + 10rows[2][2] end
 @traceable replaced_by_view(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += first_by_view!(rows, 5 .* x); rows[1][2] + 10rows[2][2] end
 @traceable replaced_by_parts(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += first_by_parts!(rows, 5 .* x); rows[1][2] + 10rows[2][2] end
+@traceable row_replaced_by_a_method(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += first_by_type!(rows, 1.0, 5 .* x); rows[1][2] + 10rows[2][2] end
+@traceable row_replaced_in_parts(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += (begin ((rows[1], k), l) = ((5 .* x, 1), 2); 7.0 end); rows[1][2] + 10rows[2][2] end
+@traceable row_of_a_parameter(x) = begin i = 1; rows = [2 .* x, 3 .* x]; put(i) = begin rows[i] = 5 .* x; 7.0 end; rows[2][1] += put(i + 1); 10rows[2][1] + rows[1][1] end
 @traceable rows_exchanged_beside(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += (begin rows[1], rows[2] = rows[2], rows[1]; 7.0 end); rows[1][2] + 10rows[2][2] end
 @traceable called_with_two(f) = f(2.0) + 1.0
-@traceable written_by_a_given_function(x) = begin v = copy(x); f = t -> first_as_nine!(v) * t; called_with_two(f) + 10v[1] end
+@traceable captured_and_given(x) = begin v = copy(x); f = t -> first_as_nine!(v) * t; called_with_two(f) + 10v[1] end
 @traceable grown_in_a_let(x) = begin v = copy(x); let v = v; makes_it_longer!(v); end; length(v) + v[1] end
 @traceable grown_through_a_function(x) = begin v = copy(x); push!(v, 1.0); f = () -> v; push!(f(), 2.0); length(v) + v[1] end
 # `R` has the entries of `A` in Julia.
 @traceable rows_of_a_matrix(x) = begin A = [x[i] * j for i in 1:4, j in 1:2]; R = eachrow(A); A[1, 1] = 9.0; sum(sum(r) for r in R) end
 @testset "$f is refused" for f in (row_replaced_by_its_value, rows_exchanged_by_the_value, exchanged_in_a_sum, replaced_by_keyword, replaced_by_a_given_function, replaced_by_another_name, rows_of_a_matrix, replaced_by_name, replaced_by_view,
-                                  replaced_by_parts, rows_exchanged_beside, written_by_a_given_function, grown_in_a_let,
+                                  replaced_by_parts, rows_exchanged_beside, captured_and_given, grown_in_a_let,
+                                  row_replaced_by_a_method, row_replaced_in_parts, row_of_a_parameter,
                                   grown_through_a_function, written_by_a_given_function, grown_beside_a_product,
         flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_twice_beside, row_filled_twice, row_captured,
         list_beside, tuple_written_beside, tuple_written, grown_in_a_dotted_call, sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
@@ -798,6 +864,29 @@ end
                                                         argument_renamed_on_the_device, captured_in_a_map)
     k = @eval @kernel $(Symbol(:refused_on_the_device_, f))(s::Float64, x::V) = begin total = s * $f(x) end
     @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total)
+end
+
+# `v` may be the caller's array still, or NumPy holds a copy of what Julia shares. The store
+# reaches the caller or the program is refused, but it is never lost.
+@traceable maybe_the_same!(v, c) = begin v = c ? copy(v) : v; v[1] = 9.0; nothing end
+@traceable maybe_the_same(x) = begin v = 1.0 * x; maybe_the_same!(v, x[1] < 0); v[1] end
+@traceable through_an_entry!(v, c) = begin l = [v, 2.0 .* v]; r = l[1]; if c; v = r; end; v[1] = 9.0; nothing end
+@traceable through_an_entry(x) = begin v = 1.0 * x; through_an_entry!(v, x[1] > 0); v[1] end
+@traceable a_shared_row!(b, c) = begin if c; b = copy(b); end; b[1][1] = 9.0; nothing end
+@traceable a_shared_row(x) = begin b = [1.0 * x, 2.0 * x]; a_shared_row!(b, x[1] > 0); b[1][1] + b[2][1] end
+@testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row)
+    k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, x::V) = begin
+        q = $f(x)
+        total = s * q
+        return total
+    end
+    src = try
+        jax_source(k; have = (:s, :x), want = :total, data = (:x,))
+    catch e
+        e isa JAXEmissionError || rethrow()
+        nothing
+    end
+    @test src === nothing || rk_jax_evaluate(src, :kernel, (2.0, X); prepare = true) ≈ 2 * f(copy(X))
 end
 
 # `a[2]` is a number, which Julia cannot write into.

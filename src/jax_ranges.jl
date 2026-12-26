@@ -67,6 +67,61 @@ function _jax_constant_range(ctx::_JaxContext, lo::_PyVal, hi::_PyVal)
     _PyVal(_py_infix("+", [lo.code, "jnp.arange(" * string(width) * ")"]), UnitRange{Int})
 end
 
+# Does an integer index advance by one position (in either direction)
+# per step? Count occurrences of the iterator under + and -; a product
+# may occur in the offset, never on the iterator. Even with wrapping,
+# a translation or reflection of machine integers is one-to-one.
+function _jax_index_occurrences(ctx, ex, var)
+    ex === var && return 1
+    ex isa Int && return 0
+    if ex isa Symbol
+        v = get(ctx.locals, ex, nothing)
+        return v !== nothing && v.T === Int ? 0 : nothing
+    end
+    Meta.isexpr(ex, :call) || return nothing
+    f = _jax_call_callee(ctx, ex.args[1])
+    f in (+, -, *) || return nothing
+    n = 0
+    for arg in @view ex.args[2:end]
+        k = _jax_index_occurrences(ctx, arg, var)
+        k === nothing && return nothing
+        n += k
+    end
+    f === (*) && n != 0 ? nothing : n
+end
+
+# Only look through eager expressions. In particular a conditional may
+# skip the read and an assignment may change what a name denotes.
+_jax_straight_element(ex) = !(ex isa Expr) ||
+    (ex.head in (:call, :ref, :tuple) && all(_jax_straight_element, ex.args))
+
+# A required read of distinct entries bounds a reduction even when neither
+# endpoint does. Map one *more* step than fits: if the range is too long,
+# at least one of these reads must raise, including on an empty axis. The
+# ordinary guarded access reports it. Merely capping at the size loses it.
+function _jax_read_capacity(ctx, ex, var, vars)
+    ex isa Expr || return nothing
+    args = ex.args
+    if ex.head === :ref || ex.head === :call && _jax_call_callee(ctx, args[1]) === getindex
+        first = ex.head === :ref ? 1 : 2
+        name = args[first]
+        x = name isa Symbol && !(name in vars) ? get(ctx.locals, name, nothing) : nothing
+        if x !== nothing && x.T isa Type && x.T <: Array{<:Number} &&
+           ndims(x.T) == length(args) - first && !_jax_packed_matrix(x) &&
+           !(x.origin isa _JaxHistoryLayout) && !_jax_slots(x)
+            for d in 1:ndims(x.T)
+                _jax_index_occurrences(ctx, args[first + d], var) === 1 &&
+                    return _jax_dim_code(ctx, x, d)
+            end
+        end
+    end
+    for arg in args
+        capacity = _jax_read_capacity(ctx, arg, var, vars)
+        capacity === nothing || return capacity
+    end
+    nothing
+end
+
 # The largest `b[i + d] - a[i]` of prepared integer vectors `a` and `b`, for ends that
 # are entries `d` positions apart.
 const _JAX_SHIFTED_SPAN = """

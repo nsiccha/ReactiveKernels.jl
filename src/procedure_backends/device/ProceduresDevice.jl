@@ -15,6 +15,7 @@ module ProceduresDevice
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
 import .._canonical_locals, .._displaces, .._quantile_between, .._quantile_types
+import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
 
@@ -420,20 +421,39 @@ _with_own_results(f, written::Bool) = f
 device_callee(c::Callee, externals) = Procedures.callable(c, externals)
 device_callee(c::Mapped, externals) = MappedFunction(device_callee(c.callee, externals), c.mapped)
 
+# What a callee calls in turn, as far as this module knows it.
+within(x) = ()
+within(x::MappedFunction) = (x.f,)
+_first_within(f, x) = (found = f(x)) !== nothing ? found : _first_within(f, within(x))
+function _first_within(f, xs::Several)
+    for x in xs
+        found = _first_within(f, x)
+        found === nothing || return found
+    end
+    nothing
+end
+# Why only ordinary Julia runs a callee, or `nothing`; and the error of a method that calls one.
+only_in_julia(x) = nothing
+function check_compiles(callees::Tuple)
+    reason = _first_within(only_in_julia, callees)
+    reason === nothing || throw(ProcedureError(reason))
+end
+
 # The names of loops are numbered from one, so preparing a method again gives the
 # function that is compiled already.
 compiled(code) = RuntimeGeneratedFunctions.drop_expr(
     RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _canonical_locals(code)))
 
 """
-    prepare_device(procedure, slots; storage, keep = (;), externals = (;), derivatives = false, to = identity) -> DeviceMethod
+    prepare_device(procedure, slots; storage, keep = (;), externals = (;), derivatives, to = identity) -> DeviceMethod
 
 A procedure ready to run for `slots` items at once with [`launch!`](@ref).
 `storage` gives the entries of each element type one slot needs, as
 [`storage_needed`](@ref) measures them. An open call takes a function, a
-`KernelSpec` or a [`DeviceGradient`](@ref) from `externals`, which needs
-`derivatives = true`: storage for the derivatives beside that of the values.
-`to` moves an array to the device, such as `CuArray`.
+`KernelSpec`, an [`ad_value_and_gradient_kernel`](@ref ReactiveKernels.ad_value_and_gradient_kernel)
+or a [`DeviceGradient`](@ref) from `externals`. A method that takes a derivative
+gets storage for the derivatives beside that of the values; `derivatives = false`
+leaves it out, and such a call is then a failure of its slot. `to` moves an array to the device, such as `CuArray`.
 
 `keep` names values of the procedure that stay on the device from one launch to
 the next, each with an example of its size for one slot: `keep = (; q = zeros(3))`.
@@ -447,7 +467,7 @@ is both an input and a result to be passed as both: an input that
 of a result too.
 """
 function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple = NamedTuple(), externals::NamedTuple = NamedTuple(),
-                        derivatives::Bool = false, to = identity)
+                        derivatives::Union{Bool,Nothing} = nothing, to = identity)
     entries = Dict{Type,Int}(storage)
     types = storage_types(p)
     for T in types
@@ -456,9 +476,12 @@ function prepare_device(p::Procedure, slots::Integer; storage, keep::NamedTuple 
     end
     places, taken = _places(p, types, keep)
     vectors() = map((T, n) -> to(zeros(T, (entries[T] + n) * slots)), types, taken)
-    buffers, called = vectors(), map(c -> moved(to, c), device_callees(p; externals))
+    callees = device_callees(p; externals)
+    _on_processor(to) || check_compiles(callees)
+    buffers, called = vectors(), map(c -> moved(to, c), callees)
     DeviceMethod(compiled(device_function(p)), called, buffers,
-        derivatives ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken, _on_processor(to) ? OnJuliasLater(p, externals) : nothing)
+        something(derivatives, any(takes_derivative, callees)) ? vectors() : map(b -> similar(b, 0), buffers), Int(slots), places, taken,
+        _on_processor(to) ? OnJuliasLater(p, externals) : nothing)
 end
 # Every array a callee holds, moved to the device.
 moved(to, x) = x
@@ -518,7 +541,7 @@ function _run_measured(p::Procedure, f, called, types::Tuple, taken::Tuple, fill
         number === nothing && continue
         # The status, not the number: a call that found no storage gives its own.
         if numbers[1] != OUT_OF_STORAGE
-            number == 0 || _throw_failure(error_sites(p), p.name, number)
+            number == 0 || _throw_failure(error_sites(p), p.name, number, numbers[1])
             return Pair[T => numbers[2n+k+1] - taken[k] for (k, T) in enumerate(types)]
         end
         entries > 2^30 && throw(ProcedureError("procedure `", p.name, "` finds no storage for these inputs"))
