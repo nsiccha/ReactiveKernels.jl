@@ -172,7 +172,8 @@ emit(graph, T=Float64) = jax_source(graph; have=(:A,), functions=(evaluate=:resu
                 V = np.asarray(jax.jit(owned)(B)[1])
                 covector = V @ np.array([[0., 1e308], [-1e308, 0.]])
                 g = jax.jit(jax.grad(lambda a: jnp.sum(owned(a)[1] * covector)))(B)
-                np.testing.assert_allclose(np.asarray(g) / 1e308, [[-1., 0.], [0., 1.]], atol=1e-12)
+                d = np.sign(V[0, 0] * V[0, 1])  # the columns of V are defined up to sign
+                np.testing.assert_allclose(np.asarray(g) / 1e308, [[d, 0.], [0., -d]], atol=1e-12)
                 """
             nonsymmetric = [-0.5 0.3; 0.1 1.0]
             for positive in (false, true)

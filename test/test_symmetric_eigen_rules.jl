@@ -214,7 +214,8 @@ end
     A = [1.5 0.5; 0.5 1.5]
     V = eigen(Symmetric(A)).vectors
     (Abl,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, V * [0.0 1e308; -1e308 0.0])
-    @test Abl ./ 1e308 ≈ [-1.0 0.0; 0.0 1.0]
+    d = sign(V[1, 1] * V[1, 2])      # The columns of `V` are defined up to sign.
+    @test Abl ./ 1e308 ≈ [d 0.0; 0.0 -d]
     A = [1.0 0.0; 0.0 2.0]
     V = eigen(Symmetric(A)).vectors
     (Abs,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, V * [0.0 5e-324; -5e-324 0.0])
