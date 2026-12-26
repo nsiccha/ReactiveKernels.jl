@@ -478,11 +478,18 @@ end
 # `generated_callfunc` and not `k.native(…)`: the method's own code is a generated
 # function too, and Julia would take the call of one by the other for a recursion
 # and give up on its type (`_mark_prepared_call_recursion!`).
-@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
-    @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
-# Inside a gradient, where the argument is an array that is only read, so are the data.
-@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, constants...) =
-    _called_in_gradient(arena, k, q, constants...)
+# As in `_prepared_call`, forward each input by position so that even a kernel
+# with more than 32 inputs has no run-time splat.
+@inline @generated function ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel{F}, args...) where {F}
+    constants = :(_of_all_slots(arena, k.constants))
+    # Inside a gradient, where the argument is an array that is only read, so are the data.
+    if !isempty(args) && first(args) <: ProceduresDevice.Unstored
+        constants = :(ProceduresDevice.unstored($constants))
+    end
+    callables = :(ProceduresDevice._entries(_with_arena, arena, k.callables))
+    positional = _operand_fields(Tuple{args...})
+    _native_body_call_expr(F, :(k.native), Any[:arena, constants, callables, positional...]; boundary = false)
+end
 @inline _called_in_gradient(arena, k::_DeviceKernel, arguments...) =
     @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
         ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)

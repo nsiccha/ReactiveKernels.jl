@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.369
+
+- **Fixed:** `wgsl_source` can emit a shader for a kernel with 31 or more
+  inputs. On Julia 1.10 the device code for the call could still look up a
+  method at run time or allocate an array of types, even for a kernel that
+  only added its inputs.
+
 ## 0.2.368
 
 - **Fixed, wrong results** of `prepare_data` of a `jax_source` module, without a message:
