@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.383
+
+- With ReactiveKernelsWGSL 0.1.2, `wgsl_source` asks the providers registered
+  with `register_source_provider!` for positional calls to named helpers.
+  A package can supply the loop that fills an array even when its macro
+  generates the helper and the caller cannot mark it `@traceable`.
+
 ## 0.2.382
 
 - `writes_directly(write!)` tells whether a writer from `prepare_into` can

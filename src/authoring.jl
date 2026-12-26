@@ -5107,7 +5107,7 @@ end
     TraceableSource(argument_names, body, mod::Module; keywords = ())
 
 The Julia source of one method, as a package that generates the method hands
-it to `jax_source` and `cpp_source` through [`register_source_provider!`](@ref):
+it to source emitters through [`register_source_provider!`](@ref):
 the method's formal names in order, its body, and the module whose globals the
 body reads.
 
@@ -5123,7 +5123,8 @@ translates an [`@traceable`](@ref) body: a `for` loop becomes
 `jax.lax.fori_loop`, an `if` becomes `jax.lax.cond`, `A[i] = v` becomes
 `A.at[i].set(v)`, and `prepare_data` runs the body as host Python with Python
 loops and branches. `cpp_source` likewise translates it as it translates an
-`@traceable` body.
+`@traceable` body. `wgsl_source` uses bodies without keyword formals for
+positional calls that it can translate like an `@traceable` call.
 
 The body is one expression whose value is the method's result. Body-level
 early returns become lazy conditional expressions; returns inside loops
@@ -5134,8 +5135,7 @@ the current carry and skips the rest of that iteration. `prepare_data`
 also supports `break`. Static parameters of the method (`where T`) are not bound: the body
 reads its arguments and the globals of `mod`.
 
-Native execution, `prepare` and the compiled paths never read the source: the
-method itself runs there.
+Native execution and `prepare` still use the method itself.
 """
 struct TraceableSource
     argument_names::Tuple{Vararg{Symbol}}
@@ -5179,8 +5179,8 @@ const _SOURCE_PROVIDERS_LOCK = ReentrantLock()
 """
     register_source_provider!(provider) -> provider
 
-Register `provider` to supply the Julia source of methods that `jax_source`
-and `cpp_source` have no other source for, so their loops and branches
+Register `provider` to supply the Julia source of methods that `jax_source`,
+`cpp_source` and `wgsl_source` have no other source for, so their loops and branches
 translate. For a method that a package generates, such as one a macro writes
 into its caller's module, the method's author cannot write
 [`@traceable`](@ref); the generating package supplies the source instead.
@@ -5190,25 +5190,31 @@ own and no `@traceable` method for the call, it calls
 `provider(f, argument_types)`, with `argument_types` the `Tuple` type of the
 call's argument types, in the JAX functions and in `prepare_data` alike.
 `cpp_source` asks the same way for a call with no C++ translation and no
-`@traceable` method. The
-provider returns `nothing` when it has no source for that call, or the
+`@traceable` method. `wgsl_source` asks for named positional calls with
+concrete inferred Julia argument types and no matching `@traceable` method.
+It uses a body without keyword formals for both storage measurement and the
+shader. `wgsl_precision` and `wgsl_refusals` use the same translation.
+The provider returns `nothing` when it has no source for that call, or the
 [`TraceableSource`](@ref) of the method that arguments of those types call
 natively, so the translation computes what native execution computes.
-A call with keyword arguments asks the same question, since Julia selects
+`jax_source` and `cpp_source` ask the same question for keyword calls, since Julia selects
 the method of a keyword call by its positional argument types alone; the
 source then declares the method's keyword formals (`keywords`), which bind the
 call's keywords and defaults. `jax_source` translates a keyword call whose
 source declares no keyword formals from lowered code; `cpp_source` refuses it.
+WGSL keeps its ordinary Julia translation for keyword calls and sources
+with keyword formals. Inside a supplied body it can also recognize a helper
+that forwards its arguments directly to `fill`, `zeros` or `ones` even when
+no provider supplies that helper.
 Providers are asked in the order they were registered, and the first source
 wins. A call that no provider answers is translated by `jax_source` from its
 lowered code, which must be straight-line; `cpp_source` refuses it with a
 `CppEmissionError`. An error the provider throws propagates out of
-`jax_source` and `cpp_source`.
+`jax_source`, `cpp_source` and `wgsl_source`.
 
 Register a provider once, from the `__init__` of the package extension that
 loads with ReactiveKernels; registering the same provider again changes
-nothing. A provider only hands over source: nothing is evaluated, and native
-execution is unchanged.
+nothing. Registration leaves native execution unchanged.
 """
 function register_source_provider!(provider)
     Base.@lock _SOURCE_PROVIDERS_LOCK begin

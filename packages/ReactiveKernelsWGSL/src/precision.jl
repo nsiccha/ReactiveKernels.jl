@@ -27,7 +27,8 @@ function Emission.emission(::WGSLTarget, ::typeof(wgsl_precision), p::Procedure,
     types = map(typeof, first(all_items))
     foreach(x -> map(typeof, x) == types || throw(ProcedureError("the inputs of all items need the same types")), all_items)
     _check_inputs(p, first(all_items), Tuple(p.inputs))
-    code, u, ports, held = _one_item(p, first(all_items), Tuple(p.inputs), externals; pairs)
+    callees = _device_source_callees(p, externals)
+    code, u, ports, held = _one_item(p, first(all_items), Tuple(p.inputs), callees; pairs)
     pairs || simplify!(code; in_place = false)
     run, steps = twin_function(code, [Symbol("u.", n) for n in u.names])
     names, ledger = Names(code, u), Ledger(length(steps))
@@ -38,7 +39,7 @@ function Emission.emission(::WGSLTarget, ::typeof(wgsl_precision), p::Procedure,
     for (k, inputs) in enumerate(all_items)
         ledger.item, ledger.parted = k, 0
         wanted = try
-            storage = ProceduresDevice.storage_needed(p, inputs...; externals)
+            storage = ProceduresDevice._storage_needed(p, inputs, callees, externals)
             results = Procedures.interpret(p, map(deepcopy, inputs)...; externals)
             (Dict{Type,Int}(storage), length(p.outputs) == 1 ? (results,) : Tuple(results))
         catch e
