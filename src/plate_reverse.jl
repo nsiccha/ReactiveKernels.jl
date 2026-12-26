@@ -907,7 +907,7 @@ Base.@nospecializeinfer function _pr_expression_cut(ex, mod, args, flags, @nospe
     body = _pr_tail_value(ex.args[2])
     _inline_contains_return(body) && return nothing
     body = _pr_source_body(body, Dict{Symbol,Symbol}(n => n for n in names), Dict{Symbol,Any}(), mod)
-    values = Dict{Symbol,Any}(n => v for (n,(v,_)) in _zip(names, known))
+    values = _dict_from(Dict{Symbol,Any}, (n => v for (n,(v,_)) in _zip(names, known)))
     inputs = names[length(known)+1:end][collect(flags)]
     seed = gensym(:seed)
     sweep = _pr_scalar_reverse(body, inputs, mod; seed, values, prefix = gensym(:source))

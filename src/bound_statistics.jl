@@ -804,7 +804,8 @@ function _ls_columns(n::Int, parts...)
     columns = Matrix{promote_type(map(eltype, parts)...)}(undef, n, sum(part -> size(part, 2), parts))
     done = 0
     for part in parts
-        done = _ls_copy_columns!(columns, done, part)
+        # Dispatched at run time, so it is only ever compiled for known types.
+        done = Base.inferencebarrier(_ls_copy_columns!)(columns, done, part)::Int
     end
     columns
 end

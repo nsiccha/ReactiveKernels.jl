@@ -265,7 +265,8 @@ function _decompose_collection(ctx::_FusedDecomposition, node; stacked::Bool = f
     node = _comprehension_syntax(ctx, node)
     node === nothing && return nothing
     generator = last(node.args)
-    Meta.isexpr(generator, :generator) && length(generator.args) >= 2 || return nothing
+    generator isa Expr || return nothing
+    generator.head === :generator && length(generator.args) >= 2 || return nothing
     specs = generator.args[2:end]
     parts = Any[_collection_spec(ctx, s) for s in specs]
     any(isnothing, parts) && return nothing
