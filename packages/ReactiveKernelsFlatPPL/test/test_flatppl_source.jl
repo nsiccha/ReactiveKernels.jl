@@ -6012,6 +6012,51 @@ end
     check(part, (; modes=[7, 1, 2], x=[0.4, 0.7]), (; modes=[7, 2, 2], x=[0.4, 0.7, 0.1, 0.2]))
 end
 
+@kernel axis_strides(modes::VI) = begin
+    out = plate(1:length(modes)) do j
+        prod(modes[1:j-1])
+    end
+end
+@kernel frequencies(modes::VI, width::V) = begin
+    rows = plate(1:prod(modes)) do b
+        row = plate(1:length(modes)) do j
+            mode = div(b - 1, prod(modes[1:j-1])) % modes[j] + 1
+            (mode * pi / (2 * width[j]))^2
+        end
+        row
+    end
+    out = stack(rows; dims=1)
+end
+@kernel given_strides(modes::VI, width::V, stride::VI) = begin
+    rows = plate(1:prod(modes)) do b
+        row = plate(1:length(modes)) do j
+            mode = div(b - 1, stride[j]) % modes[j] + 1
+            (mode * pi / (2 * width[j]))^2
+        end
+        row
+    end
+    out = isempty(rows) ? zeros(0, length(modes)) : stack(rows; dims=1)
+end
+@kernel remainders(a::VI, b::VI) = out = rem.(a, b)
+
+@testset "Products before each axis and the remainder of an integer quotient" begin
+    inputs = ((; modes=[4]), (; modes=[2, 3]), (; modes=[2, 1, 3]))
+    text = check(axis_strides, inputs..., (; modes=[-2, 0, 3]))
+    @test count("scan(", text) == 1
+    @test evaluate(emit(axis_strides, inputs[2]), inputs[2]) == [1, 2]
+    @test_throws OverflowError emit(axis_strides, (; modes=[typemax(Int), 2, 1]))
+    # The last entry never occurs in a prefix.
+    check(axis_strides, (; modes=[typemax(Int), 2]))
+    data = map(inputs) do d
+        (; d.modes, width=collect(1.0:length(d.modes)) .+ 0.5)
+    end
+    @test count("scan(", check(frequencies, data...)) == 1
+    check(given_strides, map(d -> (; d..., stride=[prod(d.modes[1:j-1]) for j in eachindex(d.modes)]), data)...)
+    check(remainders, (; a=[-7, 7, -7, 7, 0], b=[3, -3, -3, 3, 2]), (; a=[6], b=[-3]))
+    @test_throws "zero" emit(remainders, (; a=[1, 2], b=[1, 0]))
+    @test_throws "empty scan or plate range" emit(frequencies, (; modes=[2, 0], width=[0.7, 0.8]))
+end
+
 @kernel prefix_steps(m::Int, x::V, z::V) = begin
     out = scan(z; init=0.0) do c, a
         y = c * a + sum(x[1:m])

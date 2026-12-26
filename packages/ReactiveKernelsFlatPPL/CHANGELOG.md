@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.15
+
+- **New:** in a plate over `1:length(n)`, `prod(n[1:j-1])` gives the
+  product before each position of a shared integer vector. The first is 1.
+- **New:** `rem(a, b)` and `a % b` on integers keep the sign of `a`.
+  When an inner plate makes equal-length real rows, `stack(rows; dims=1)`
+  forms a matrix and `isempty(rows)` gives false. Plate axes must be nonempty.
+
 ## 0.1.14
 
 - **Fixed:** `vcat(vcat.(a), d)` joins the singleton vectors made from
