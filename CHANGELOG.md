@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.352
+
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a statement whose
+  branch has an arm that never returns, as in
+  `(c, w) = if v < 5; (nothing, v); else; error("…"); end`. The arm that throws gave the
+  branch's value the type `Any`, so the names had no type that the body could be compiled
+  with, and a loop with such a check made its arrays anew in every call. The arm now adds
+  nothing to the type, for `throw`, `error` and a helper that always throws. A name that
+  the arm sets itself, `stop = pair; stop(v)`, is not taken for a function of the module
+  with that name.
+
 ## 0.2.351
 
 - **Fixed:** a `jax_source` module runs an `input_check!` check where the native
