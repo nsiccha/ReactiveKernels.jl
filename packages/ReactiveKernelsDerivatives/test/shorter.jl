@@ -374,6 +374,20 @@ end
 @kernel short(q::Vector{Float32}, x, y) = begin
     lp::Float32 = -sum(abs2, (y .- q[1] .- q[2] .* x) ./ 0.8f0) / 2
 end
+@kernel near_the_end(q::V, w::Float64, t::Float64) = begin
+    lp::Float64 = (q[1] * w / 0.11) * t
+end
+@kernel near_the_end32(q::Vector{Float32}, w::Float32, t::Float32) = begin
+    lp::Float32 = (q[1] * w / 0.03f0) * t
+end
+@kernel cancels(q::V, w::Float64, t::Float64) = begin
+    b = q[1] * w
+    lp::Float64 = b - (b / 49.0) * t
+end
+@kernel cancels32(q::Vector{Float32}, w::Float32, t::Float32) = begin
+    b = q[1] * w
+    lp::Float32 = b - (b / 41f0) * t
+end
 @kernel shared_factor(q::V, y::V, a::Float64, b::Float64) = begin
     lp::Float64 = -sum(abs2, (y .- (q[1] + q[2]^2)) ./ a .* b) / 2
 end
@@ -700,24 +714,23 @@ end
     end
 end
 
-@testset "a slope over a fixed number is multiplied by its reciprocal" begin
+@testset "a slope over a fixed power of two is multiplied by its reciprocal" begin
     q, floats = [0.3, 0.8], (; x = Vector{Float64}, y = Vector{Float64})
     slope_lines(g) = join(filter(contains("add_at!"), split(source_of(g), "\n")), "\n")
     reciprocal = ReactiveKernelsDerivatives.reciprocal
-    @test reciprocal(Float64, 0.8) === 1.25 && reciprocal(Float32, 0.8) === 1.25f0 && reciprocal(Float64, -3) === -1 / 3
-    # Not where the reciprocal has fewer digits or is no number, and not for a number that is only known in a call.
-    @test all(isnothing, (reciprocal(Float64, c) for c in (0, 0.0, 1, 1.0, 1e-310, 1.7e308, Inf, NaN, :s)))
-    @test reciprocal(Float32, 1e-39) === reciprocal(Float32, 3e38) === nothing
-    # Half a unit in the last place for the division, and at most one more for the product.
-    for T in (Float32, Float64), c in (0.8, 3, 0.1, 49, -7.3, 1e5)
-        by = reciprocal(T, c)
-        worst = maximum(x -> abs(big(x * by) - big(x) / big(T(c))) / eps(x / T(c)), T[sin(i) * 10.0^mod(i, 7) for i in 1:2000])
-        @test worst <= 1.5
+    @test reciprocal(Float64, 0.25) === 4.0 && reciprocal(Float32, 0.25) === 4f0 && reciprocal(Float64, -4) === -0.25
+    # Any other reciprocal is rounded. Nor where it is no number of full length, and not for a number only known in a call.
+    @test all(isnothing, (reciprocal(Float64, c) for c in (0.8, 0.11, 3, 49, 0, 0.0, 1, 1.0, 1e-310, 2.0^-1030, 2.0^1023, Inf, NaN, :s)))
+    @test reciprocal(Float32, 1e-39) === reciprocal(Float32, 2.0^127) === nothing
+    # The product is the quotient, bit for bit.
+    for T in (Float32, Float64), c in (2, 0.5, -8, 2.0^60, 2.0^-60), x in T[1.7, 3, floatmax(T), nextfloat(zero(T)), floatmin(T), 0, -0.0, Inf]
+        @test x * reciprocal(T, c) === x / T(c)
     end
     for (kernel, c) in ((ShorterFixed.scale, 0.8), (ShorterFixed.whole, 3), (ShorterFixed.quarter, 4)),
             (X, Y) in ((Float64, Float64), (Int32, Float64), (UInt8, Float32))
         g = gradient_kernel(kernel; active = :q, types = (; x = Vector{X}, y = Vector{Y}))
-        @test occursin("* $(1 / c)", source_of(g)) && !occursin("/", slope_lines(g))
+        product = c == 4
+        @test occursin("* $(1 / c)", source_of(g)) == product && occursin("/", slope_lines(g)) == !product
         enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
         for n in (0, 1, 10, 10_000)
             x, y = X[mod(7i, 5) for i in 1:n], Y[sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
@@ -734,11 +747,22 @@ end
             terms = (big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)) ./ big(c)^2
             exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
             off(slopes) = n == 0 ? Float64(maximum(abs, slopes)) : Float64(maximum(abs.(slopes .- exact) ./ max.(scale, floatmin()))) / eps()
-            # One row has no order, and shows the reciprocal alone.
+            # One row has no order. The division stands before the product with `x` or behind it.
             @test off(slopes) <= (n <= 1 ? off([sum(z) / c, sum(z .* x) / c]) + 1 : limit)
             X === Y === Float64 && @test off(last(enzyme(q, x, y))) <= limit
             @test bytes(f, (q, x, y)) == 0
         end
+    end
+    # `t / 0.11` is the largest number, and `t` times the reciprocal of 0.11 is infinite. So is what comes behind it.
+    for (kernel, t, c) in ((ShorterFixed.near_the_end, 1.9774624483485473e307, 0.11), (ShorterFixed.near_the_end32, 1.020847f37, 0.03f0))
+        f = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+        for w in (one(t), floatmin(t))
+            @test only(last(f(zeros(typeof(t), 1), w, t))) === t / c * w
+        end
+    end
+    # `1 - t / 49` is 0, and `1 - t * inv(49)` times a large number is not.
+    for (kernel, t, w) in ((ShorterFixed.cancels, 49.0, 2.0^53), (ShorterFixed.cancels32, 41f0, 2f0^24))
+        @test last(prepare(gradient_kernel(kernel; active = :q, want = :lp))([t], w, t)) == [0]
     end
     large = gradient_kernel(ShorterFixed.large; active = :q, types = floats)
     @test count("/ 1.7e308", source_of(large)) == 3
@@ -1005,7 +1029,9 @@ end
     @test last(prepare(of(Shorter.line_whole))(q, whole, y)) ≈ by_hand(q, whole, y)
     # What is not finite, in the matrix or in the vector, gives what the product gives.
     dots(A, c) = ReactiveKernelsDerivatives.transposed_times(A, c)
-    as_julia(A, c) = all(((ours, right),) -> isfinite(right) ? ours ≈ right : isequal(ours, right), zip(dots(A, c), transpose(A) * c))
+    # Products that nearly cancel leave little beside what rounding does to them, so their sizes say how far off a sum may be.
+    as_julia(A, c) = all(((ours, right, sizes),) -> isfinite(right) ? abs(ours - right) <= 8eps(right isa Float32 ? Float32 : Float64) * sizes : isequal(ours, right),
+        zip(dots(A, c), transpose(A) * c, transpose(abs.(A)) * abs.(c)))
     for (T, S) in ((Float64, Float64), (Float32, Float32), (Float32, Float64)), columns in (1, 2, 3, 4, 5, 7), bad in (NaN, Inf, -Inf), column in 1:columns
         A, c = randn(T, 6, columns), randn(S, 6)
         A[2, column] = bad
