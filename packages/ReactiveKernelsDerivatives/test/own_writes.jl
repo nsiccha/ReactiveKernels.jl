@@ -224,6 +224,11 @@ own_dots(q) = sum(Base.materialize(Base.broadcasted(Base.literal_pow, other, q, 
 # For `x^5` alone, in the lines of a kernel too.
 Base.literal_pow(::typeof(^), x::Float64, ::Val{5}) = 7x
 end
+# The loops of the gradient count with Julia's `:`.
+module OwnColon
+using ReactiveKernels
+(:)(a::Int, b::Int) = Base.:(:)(a, b - 1)
+end
 "The kernel in `q` whose value is `line`, written in the module `M`, and `line` as a plain function."
 of_a_line(M, line) = Core.eval(M, Meta.parse("@kernel row_$(string(hash(line); base = 16))(q::Vector{Float64}) = begin; lp::Float64 = $line; end")), Core.eval(M, Meta.parse("q -> $line"))
 function is_right_at(kernel, plain, q)
@@ -232,8 +237,9 @@ function is_right_at(kernel, plain, q)
     @test value ≈ f(q) rtol = 1e-14
     @test slope ≈ [(f(q .+ 1e-4 .* (1:3 .== j)) - f(q .- 1e-4 .* (1:3 .== j))) / 2e-4 for j in 1:3] rtol = 1e-7
 end
-@testset "a power that is not Julia's: $line" for (M, line) in ((OwnPowers, "Elsewhere.one(q)"), (OwnPowers, "Elsewhere.all_of(q)"), (OwnPowers, "added(q)"),
-    (OwnPowers, "added_to_all(q)"), (OwnPowers, "scaled(q)"), (OwnPowers, "q[1]^2 * q[2]"), (OwnPowers, "sum(q .^ 2) * q[2]"), (OwnPowers, "begin; s = 0.0; for a in q; s += a^2; end; s * q[2]; end"))
+@testset "a power or a `:` that is not Julia's: $line" for (M, line) in ((OwnPowers, "Elsewhere.one(q)"), (OwnPowers, "Elsewhere.all_of(q)"), (OwnPowers, "added(q)"),
+    (OwnPowers, "added_to_all(q)"), (OwnPowers, "scaled(q)"), (OwnPowers, "q[1]^2 * q[2]"), (OwnPowers, "sum(q .^ 2) * q[2]"), (OwnPowers, "begin; s = 0.0; for a in q; s += a^2; end; s * q[2]; end"),
+    (OwnColon, "begin; s = 0.0; for a in q; s += a * a; end; s * q[2]; end"), (OwnColon, "begin; s = 0.0; for i in 1:3; s += q[i]^2; end; s; end"))
     kernel, plain = of_a_line(M, line)
     is_right_at(kernel, plain, [0.5, -0.8, 1.5])
 end
