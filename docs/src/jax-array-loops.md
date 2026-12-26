@@ -127,10 +127,10 @@ drawing one after another.
 ## Joining arrays inside a plate
 
 Since 0.2.6, `vcat(x, y)` or `[x; t; y]` joins a cell's ragged rows, numbers
-and fixed vectors in any order. The result holds the valid entries in
-Julia's order, also in a later plate and in `reduce(vcat, cells)`. Matrices
-padded along their rows join likewise. Ragged rows of records before other
-values are refused.
+and fixed or computed (`v .* t`) vectors in any order. The result holds the
+valid entries in Julia's order, also in a later plate and in
+`reduce(vcat, cells)`. Matrices padded along their rows join likewise. Ragged
+rows of records before other values are refused.
 
 Since 0.2.1, `hcat` of a cell's columns keeps the cell's row count when
 those columns are padded along their rows: ragged vectors, products such as

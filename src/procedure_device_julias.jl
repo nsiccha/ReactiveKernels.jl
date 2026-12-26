@@ -25,24 +25,52 @@ end
 # The first question of a kernel's code for the type of an array, or `nothing`.
 function _asks_for_a_type(k::PreparedKernel)
     for (f, r) in zip(k.callables, k.lowered_recipes)
-        asks = f isa PreparedKernel ? _asks_for_a_type(f) : nothing
+        asks = _child_asks(f)
         if asks === nothing && hasproperty(r.op, :mod) && r.op.mod isa Module
-            record, own = _source_record(f), Set{Symbol}(v.name for v in r.inputs)
-            asks = _asks_for_a_type(r.source, r.op.mod, record isa _KernelSource ? own ∪ keys(_source_captures(record)) : own)
+            # A branch has no callable of its own: its operation holds what it reads.
+            captures = merge(_captured(f), hasproperty(r.op, :f) ? _captured(r.op.f) : (;))
+            asks = _asks_for_a_type(r.source, r.op.mod, Set{Symbol}(v.name for v in r.inputs), captures)
         end
         asks === nothing || return asks
     end
     nothing
 end
+# The same of a child kernel, or anything else that a kernel's code holds as a value and
+# calls with `n` arguments. In a branch, a loop or a function a child is an operation, whose
+# code has names of its own, or a kernel prepared for that place, where it holds a plate or
+# has several results; one with keywords is inside what takes those.
+_child_asks(@nospecialize(x), n = nothing) = nothing
+_child_asks(k::PreparedKernel, n = nothing) = _asks_for_a_type(k)
+_child_asks(child::_KernelPreparedChild, n = nothing) = _asks_for_a_type(child.kernel)
+_child_asks(child::_KernelSignatureCallable, n = nothing) = _child_asks(child.target, _parameter_count(child.signature))
+_parameter_count(signature) = nothing
+_parameter_count(::_KernelCallSignature{P,K}) where {P,K} = length(P) + length(K)
+function _child_asks(op::_KernelSourceOp, n = nothing)
+    record, captures = _source_record(op.f), _captured(op.f)
+    if op.source isa Expr && op.mod isa Module
+        params = record === nothing || n === nothing ? nothing : _source_params(record, n)
+        asks = _asks_for_a_type(op.source, op.mod, Set{Symbol}(something(params, ())), captures)
+        asks === nothing || return asks
+    end
+    for value in captures
+        asks = _child_asks(value)
+        asks === nothing || return asks
+    end
+    nothing
+end
+# The values that a kernel's code reads from where the kernel was defined, by their names.
+_captured(@nospecialize(f)) = (record = _source_record(f); record === nothing ? (;) : _source_captures(record))
 const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 # Only one whose answer differs for an array of the arena: it names a type of Julia's
 # arrays, also within another as in `Tuple{Vector{Float64},Int}`, or compares the types of
 # two values, as `typeof(x) == typeof(y)`. `own` are the names of variables, which name
-# nothing in the module.
-function _asks_for_a_type(ex, mod, own)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return nothing
+# nothing in the module, and `captures` the values that others have in its place.
+function _asks_for_a_type(ex, mod, own, captures = (;))
+    ex isa Expr || return _child_asks(ex isa QuoteNode ? ex.value : ex)
+    ex.head in (:quote, :inert) && return nothing
     own = union(own, _bound_by(ex), _locals(ex, true))
-    value(a) = a isa Symbol && a in own ? nothing : _value_named(a, mod)
+    value(a) = !(a isa Symbol) ? _value_named(a, mod) : a in own ? nothing :
+        haskey(captures, a) ? (c = captures[a]; c isa Union{Function,Type} ? c : nothing) : _value_named(a, mod)
     names_julias(a) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(names_julias, a.args))
     type_of_a_name(a) = Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol && value(a.args[1]) === typeof
     dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
@@ -52,8 +80,9 @@ function _asks_for_a_type(ex, mod, own)
         any(names_julias, parts) && return ex
         count(type_of_a_name, parts) + (test === isa && first(parts) isa Symbol) > 1 && return ex
     end
-    for a in ex.args
-        asks = _asks_for_a_type(a, mod, own)
+    called = ex.head === :call && first(ex.args) isa QuoteNode
+    for (k, a) in pairs(ex.args)
+        asks = called && k == 1 ? _child_asks(a.value, length(ex.args) - 1) : _asks_for_a_type(a, mod, own, captures)
         asks === nothing || return asks
     end
     nothing
