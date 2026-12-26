@@ -22,6 +22,41 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.366
+
+- **Fixed, wrong results:** a native kernel leaves its inputs as they are where a
+  function that it calls writes into an argument. `@kernel` refuses a write that a
+  statement spells out (0.2.305). It does not see one in a `@traceable` helper, also
+  through the helpers and kernels this calls, one into a later argument of a function
+  whose name ends in `!`, one in the default of a kernel's argument, or one in a `Recipe`
+  built by hand. Such a call changed the
+  caller's array or bound data, and other statements read the old or the new values
+  depending on their order. It now gets a copy. This covers `prepare`,
+  `prepare_nonallocating`, `prepare_batched`, reactive state, derivative rules, an
+  endpoint called on an object's value, procedures that are interpreted, prepared or run
+  on a device, and the modules of `js_source`. `cpp_source` copies an array that another
+  statement computes, and any array in a plate. Elsewhere it still refuses a write into an
+  input. See [Inputs stay as they are](docs/src/inputs.md).
+- **Fixed, wrong results:** in a plate or scan, such a call on an array that all cells
+  share, or on a copy written by hand, `bump(copy(xs), v)`, went on from what the cell
+  before had left. Each cell now starts from the original values, including in
+  a `plate` inside a branch, loop or local function.
+- **Fixed, wrong results:** a gradient of a `prepare_nonallocating` kernel changed from
+  call to call where a `@traceable` helper writes into an array computed from bound data
+  alone: every call wrote into the same array. Each call now starts from the array as it was.
+- **Fixed, wrong results:** a derivative rule whose graph calls a function that writes
+  into its argument gave another value on each call, and a wrong gradient. In a procedure,
+  interpreted or prepared, a function that writes into its argument passed the changed value
+  on to later steps, or to the next slice of a mapped call.
+- **Fixed, wrong results:** a `prepare_nonallocating` kernel with `broadcast(f, i, Ref(x))`
+  over a number, `f.(i, Ref(x))` in a loop, or `map(f, i)` in a helper kept the array that
+  `f` returns as its own storage. Where that array was an input, the next call overwrote it.
+- **Breaking:** a helper no longer returns results through an input of the kernel that is
+  given as scratch space. Use `prepare_into` to fill an array of your own.
+- A kernel without such a call lowers to the same program as before. The copy costs one
+  allocation per call in `prepare`; `prepare_nonallocating` keeps its storage, except for
+  an array of arrays or one whose length the call changes.
+
 ## 0.2.365
 
 - `jax_source` translates a dotted call and a `map` over vectors that computed masks select, also

@@ -68,11 +68,14 @@ end
 # An open call whose function takes the declared arrays of numbers only as `Array`s: as if
 # it had been given as `OnArrays`. The other callees stay in the arena, of the type `A`.
 _with_copies(c, f, A) = f
+# The function in a callee that copies some of its arguments first.
+_function_in(f) = f
 _with_copies(c::Mapped, f::MappedFunction, A) = MappedFunction(_with_copies(c.callee, f.f, A), f.mapped)
 function _with_copies(c::External, f, ::Type{A}) where {A}
     of_numbers(T) = T <: Array{<:Number} && isconcretetype(T)
     in_arena = map(T -> of_numbers(T) ? ArenaArray{eltype(T),ndims(T),A} : T, c.inputs)
-    hasmethod(f, Tuple{c.inputs...}) && !hasmethod(f, Tuple{in_arena...}) || return f
+    own = _function_in(f)
+    hasmethod(own, Tuple{c.inputs...}) && !hasmethod(own, Tuple{in_arena...}) || return f
     OnArrays(f, (of_numbers(T) ? T(undef, ntuple(_ -> 0, ndims(T))) : nothing for T in c.inputs)...)
 end
 
@@ -168,8 +171,13 @@ _with_own_arrays(c) = c
 on_julias(c::OnArrays) = _with_own_arrays(c)
 _with_own_arrays(c::OnArrays) = OnArrays(c.f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
 _with_own_arrays(c::MappedFunction) = MappedFunction(_with_own_arrays(c.f), c.mapped)
+# A shared array is given as it is, so a function that writes into it gets a copy.
+function Procedures.by_value(c::OnArrays, calls)
+    f = Procedures.by_value(c.f, calls)
+    f === c.f ? c : OnArrays(f, map(x -> x isa OwnResult ? x.value : x, c.kept)...)
+end
 _copied_for(c) = String[]
-_copied_for(c::OnArrays) = String[string(_name_of(c.f))]
+_copied_for(c::OnArrays) = String[string(_name_of(_function_in(c.f)))]
 _copied_for(c::MappedFunction) = _copied_for(c.f)
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
     _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))

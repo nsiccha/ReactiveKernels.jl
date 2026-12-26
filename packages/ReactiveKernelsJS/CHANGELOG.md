@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5
+
+- **Fixed, wrong results:** a function that writes into its argument, such as a
+  `@traceable` helper, gets its own copy in a module, as it does in Julia. In a
+  plate or scan all cells or steps shared one copy, and each went on from what
+  the last one had left. This needs ReactiveKernels 0.2.366.
+- A module may ask `isassigned(x, i)` and build a `NamedTuple` from a tuple.
+
 ## 0.1.4
 
 - On Julia 1.13, loops over integer ranges again use a single counter and

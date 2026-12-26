@@ -418,6 +418,10 @@ end
 # `Base.promote_op`, Julia would take one such question within another for a recursion.
 @inline @generated _only_fails(f, arguments...) = :(Core.Compiler.return_type(f, $(Tuple{arguments...})) === Union{})
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, t::_TracedFunction, arguments...) = t(arena, arguments...)
+# Over copies of the arguments that the function writes into, as the function itself.
+Procedures.by_value(t::_TracedFunction, calls) = _over_copies(t, _owned_function(t.f, calls))
+_over_copies(t, f) = t
+_over_copies(t, ::_OwnedFunction{Copied}) where {Copied} = _OwnedFunction{Copied,typeof(t)}(t)
 # The signature of the method that Julia calls for a tuple type of a function and arguments.
 function _signature_called(signatures, called)
     fitting = filter(S -> called <: S, collect(Any, signatures))

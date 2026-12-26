@@ -66,11 +66,11 @@ Field names from `keys(record)` or `record::NamedTuple{names}` stay structural t
 
 For structs you define, see [immutable structs](exported-structs.md).
 
-In-place writes reach callers, even through callees. `prepare_data` (0.1.278)
-passes owned locals, copies inputs and constants, and supports `sort!` and
-`push!` (list growth). Slices and non-local expressions raise `JAXEmissionError`.
-Device helpers return written arrays (0.1.303), including across loops and
-branches (0.1.304). Impossible rebindings raise `JAXEmissionError`.
+In generated Python, helper writes reach callers. `prepare_data` (0.1.278)
+copies inputs and constants into locals supporting `sort!` and `push!` (list growth).
+Device helpers return modified arrays (0.1.303), even across loops and branches
+(0.1.304). Slices, non-local expressions and impossible rebindings raise
+`JAXEmissionError`. See [native inputs](inputs.md).
 
 When an `@traceable` helper returns `v` after `if replace; v = copy(v); end`,
 writes through its result change the original vector only when `replace` is false.

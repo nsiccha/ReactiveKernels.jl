@@ -1788,6 +1788,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     decomposed === nothing && return nothing
     args, types = decomposed
     BT = dotted === nothing ? nothing : types[dotted]
+    _gives_one_result(BT) && return nothing
     dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
     T = _static_type(f, types...)
     if (product || f === Base.zero) && T isa DataType && isconcretetype(T) && T <: Array
@@ -1879,7 +1880,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return (_emit_step!(ctx, _MatMulStep(), T, args...), T)
     end
     if f === _native_broadcast_materialize && length(args) == 1 &&
-       T isa DataType && isconcretetype(T) && T <: Array
+       T isa DataType && isconcretetype(T) && T <: Array && !_gives_one_result(only(types))
         return (_emit_step!(ctx, _MaterializeStep(), T, args...), T)
     end
     # A triangular solve fills its buffer with the values of the authored call.
@@ -3302,9 +3303,16 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
               fref, args...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
-    T isa Type || return nothing
+    T isa Type && !_gives_one_result(BT) || return nothing
     (_materialize_broadcast!(ctx, bc, T), T)
 end
+
+# Over numbers and `Ref`s alone a broadcast makes no array: it gives what its
+# function returns, which may be one of the arguments. Such a call is left as it
+# is written, unless it gives a number.
+_gives_one_result(@nospecialize(BT)) =
+    BT isa Type && BT <: Base.Broadcast.Broadcasted{<:Base.Broadcast.AbstractArrayStyle{0}} &&
+    !isbitstype(_static_type(Base.Broadcast.materialize, BT))
 
 function _materialize_broadcast!(ctx::_FusedDecomposition, bc, T)
     isconcretetype(T) && isbitstype(T) &&
@@ -4307,8 +4315,13 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         # A store anywhere inside the value, as in a block, keeps what it
         # stores, and so may a mutating call (`push!(v, x)`) or a plate's
         # program that may store a reference.
-        (_nonalloc_has_store(rhs) || _nonalloc_program_retains(types, ops, rhs)) &&
-            union!(escaped, _nonalloc_reached(origins, ops_length, holders, rhs))
+        if _nonalloc_has_store(rhs) || _nonalloc_program_retains(types, ops, rhs)
+            reached = _nonalloc_reached(origins, ops_length, holders, rhs)
+            # A copy made for a call to write into: what else the call writes
+            # into is such a copy too, so nothing that lasts can hold it.
+            _nonalloc_assigns(rhs) || filter!(j -> !(j isa Int && ops[j] === _owned_copy), reached)
+            union!(escaped, reached)
+        end
         if lhs isa Symbol
             origins[lhs] = _nonalloc_bits_local(types, lhs) ? Set{Any}() :
                 _nonalloc_reached(origins, ops_length, holders, rhs)
@@ -4446,15 +4459,17 @@ function _nonalloc_reached!(reached::Set{Any}, origins, ops_length::Int,
     reached
 end
 
-# Whether `ex` may store a value it reads: an indexed or dotted store, or a call
-# of a function whose name ends in `!`. `s += v` gives the local `s` a new value,
-# and `!x` negates.
+# An indexed or dotted store. `s += v` gives the local `s` a new value.
+_nonalloc_is_assignment(ex::Expr) = ex.head === :.= ||
+    ex.head === :(=) && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :ref) ||
+    ex.head in (:+=, :-=, :*=, :/=) && !(ex.args[1] isa Symbol)
+# Whether `ex` stores by an assignment, and not only through what it calls.
+_nonalloc_assigns(ex) = ex isa Expr && (_nonalloc_is_assignment(ex) || any(_nonalloc_assigns, ex.args))
+# Whether `ex` may store a value it reads: by such a store, or by a call of a
+# function whose name ends in `!`. `!x` negates.
 function _nonalloc_has_store(ex)
     ex isa Expr || return false
-    ex.head === :(=) && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :ref) &&
-        return true
-    ex.head === :.= && return true
-    ex.head in (:+=, :-=, :*=, :/=) && !(ex.args[1] isa Symbol) && return true
+    _nonalloc_is_assignment(ex) && return true
     if ex.head === :call && _nonalloc_step_index(ex, typemax(Int)) === nothing
         f = first(ex.args)
         name = f isa Symbol ? f : f isa GlobalRef ? f.name : nothing

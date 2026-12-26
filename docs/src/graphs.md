@@ -278,10 +278,12 @@ would select the same input twice. Position batching still names each
 requested argument separately. Equal array copies are accepted without
 modifying them; checking their agreement reads their elements.
 Binding either alias fixes the shared value, so derivatives through the
-remaining consistency arguments are zero. Every function of one `jax_source`
+remaining arguments are zero. Every function of one `jax_source`
 module (its `functions`) takes the names in the same argument slots and checks
 their agreement; with bound data, `prepare_data` computes each name once for
 all the functions.
+
+[Inputs stay unchanged](inputs.md).
 
 ## Plan
 

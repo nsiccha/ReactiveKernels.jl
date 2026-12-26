@@ -493,6 +493,12 @@ end
 ProceduresDevice.moved(to, k::_DeviceKernel) =
     _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(to, x), f), k.callables), k.lends)
 
+# A copy that is made for a call to write into is an array of the slot.
+@inline _owned_part(x::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList}) = ProceduresDevice.own_copy(x)
+@inline ProceduresDevice.called(arena::ProceduresDevice.Arena, owned::_OwnedFunction, arguments::Vararg{Any,N}) where {N} =
+    ProceduresDevice.called(arena, owned.f, _own_arguments(owned, arguments...)...)
+ProceduresDevice._function_in(owned::_OwnedFunction) = owned.f
+
 # What stands for a callee inside a slot.
 _device_binding(f) = f
 _device_binding(f::Function) = something(_traced_function(f, IdDict{Any,Any}()), f)
