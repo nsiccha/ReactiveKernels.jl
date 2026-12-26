@@ -339,7 +339,9 @@ const CASES = [(X, 3, [3, 1, 1]), (X, 3, [2, 1]), (X, 3, Int64[]), (X, 3, [4, 7]
 status_of(::BoundsError) = 3
 status_of(::KeyError) = 3
 status_of(::InexactError) = 7
-status_of(::ArgumentError) = 1
+# An empty minimum raises MethodError on Julia 1.10 and ArgumentError on
+# 1.13. Both C++ runtimes report the same empty reduction as status 10.
+status_of(err::ArgumentError) = err.msg == ReactiveKernelsCpp._CPP_EMPTY_REDUCTION ? 10 : 1
 status_of(::ErrorException) = 10
 status_of(::MethodError) = 10        # Julia's reduction over no entries
 status_of(err) = throw(err)
