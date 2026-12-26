@@ -6,8 +6,11 @@ using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module SetInAnExpression
-using ReactiveKernels
+using ReactiveKernels, LinearAlgebra
 product((a, b)) = a * b
+part(x, y) = x * sum(y)
+keyed(x; k) = x * sum(k)
+@traceable marked(x) = (v = copy(x); v .= part.(v, Ref(v)); v)
 end
 
 "The kernel whose value is `line`, and the same as a function of `q` and `y`."
@@ -17,7 +20,7 @@ function read_with(line)
     Core.eval(SetInAnExpression, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), plain
 end
 bytes_of_a_read(f::F, q, y) where {F} = (f(q, y); f(q, y); @allocated f(q, y))
-function check_read((kernel, plain), inputs)
+function check_read((kernel, plain), inputs; bytes = 0)
     g = gradient_kernel(kernel; active = :q, want = :lp)
     ours, enzyme = prepare(g), ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
     for (q, y) in inputs
@@ -29,7 +32,7 @@ function check_read((kernel, plain), inputs)
         theirs === nothing || like_enzyme((slope,), (last(theirs),), (true_ones,); known = 1e-8)
         reused = prepare_nonallocating(g, q, y)
         @test isequal(reused(q, y), (value, slope))
-        @test bytes_of_a_read(reused, q, y) == 0
+        bytes === nothing || @test bytes_of_a_read(reused, q, y) == bytes
     end
 end
 const Q = [0.31, -0.42, 0.53, 0.7]
@@ -118,4 +121,31 @@ end
 @testset "an extremum of what a pass makes: $line" for line in ("s = 0.0; for n in 1:2; s += n * maximum(q[2:end]); end; s", "s = 0.0; for n in 1:3; s += n * minimum(q .* n); end; s",
         "s = 0.0; for a in y; s += maximum(abs, q[2:end]) * a; end; s", "s = 0.0; for a in y; s += maximum(q .* a) - minimum(q[1:3]); end; s")
     Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6]), (-Q, [-0.3])])
+end
+# `v .= f.(x, Ref(v))`: Julia writes into `v` entry by entry, so each entry reads those before it. The entries were all
+# computed from the old `v`, which gave 60 instead of 140 for the first of these with `y = [2, 4]` and `q = [1, 2]`.
+@testset "read while it is written: $line" for line in ("v = copy(y); v .= part.(v, Ref(v)); sum(v .* q[1])", "v = copy(y); v .+= part.(y, Ref(v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, (v,)); sum(v .* q[1])",
+        "v = copy(y); v .= part.(v, [v]); sum(v .* q[1])", "v = copy(y); v .= 2 .* part.(v, Ref(v)) .+ 1; sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(view(v, 1:1))); sum(v .* q[1])",
+        "v = copy(y); for k in 1:2; v .= part.(v, Ref(v)); end; sum(v .* q[1])", "M = copy(y * y'); M .= M .+ sum.(eachrow(M)); sum(M) * q[1]")
+    @test_throws "each reads those before it" Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)
+end
+# The same with a keyword, or where the gradient flows through what the `Ref` holds.
+@testset "read while it is written, refused: $line" for line in ("v = copy(y); v .= keyed.(y; k = v); sum(v .* q[1])", "v = copy(y); v .= keyed.(y, k = v); sum(v .* q[1])", "sum(marked(q))",
+        "v = copy(q); v .= part.(v, Ref(v)); sum(v)", "M = copy(q * y'); M .= part.(M, Ref(M)); sum(M)", "M = copy(q * y'); M .= M .+ sum.(eachrow(M)); sum(M)")
+    @test_throws GradientError Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)
+end
+# What Julia computes before it writes, what it copies, and what reads only entries that are written later.
+@testset "read before it is written: $line" for line in ("v = copy(q); v .= v .* sum(v); sum(v)", "v = copy(q); w = 2 .* q; v .= v .* w; sum(v .* w)", "M = copy(q * q'); M .= M' .* 2; sum(M .* q)")
+    Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])])
+end
+# These take memory in a call that is used again, with or without the write: a `Ref` beside data, and a `Symmetric` under a dot.
+@testset "read before it is written, value and slope: $line" for line in ("v = copy(y); v = part.(v, Ref(v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(2 .* v)); sum(v .* q[1])", "v = copy(y); v .= part.(v, Ref(v[1])); sum(v .* q[1])",
+        "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M) .* 2; sum(M .* q)", "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M, :U) .* 2 .+ M'; sum(M .* q)")
+    Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])]; bytes = nothing)
+end
+# Before Julia 1.12 this reads below the diagonal what the columns before have written; since then Julia copies it.
+@testset "`Symmetric(M, :L)` in a write into `M`" begin
+    line = "M = copy(q * (q .+ 1.0)'); M .= Symmetric(M, :L) .* 2; sum(M .* q)"
+    VERSION < v"1.12-" ? (@test_throws "each reads those before it" Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)) :
+        Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])]; bytes = nothing)
 end

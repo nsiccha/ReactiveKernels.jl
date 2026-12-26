@@ -19,6 +19,9 @@
 - What an expression sets holds after it, and it runs once: `s += q[k += 1]` read `q[1]` each time and gave a wrong value
   and slope, as did a name set in what a `for` runs over or in the head of a `let` in a loop. A name set in the middle of a
   chain such as `1 < (k += 1) < 5`, in a `zip` that a `sum` runs over, or in the head of a `let` that binds it is refused now.
+- `v .= f.(x, Ref(v))` is refused: Julia writes into `v` entry by entry, so each entry reads the ones before it, and the entries were
+  all computed from the old `v`, which gave a wrong value and slope. The same holds for `(v,)`, `[v]`, a view of `v` in a `Ref`,
+  a keyword, `M .= M .+ sum.(eachrow(M))`, and before Julia 1.12 for `Symmetric(M, :L)`. `v = f.(x, Ref(v))` computes all entries first and is taken.
 - `let (a, b) = v` and `local a, b = v` bind names of their own; the ones outside were overwritten. The `end` of `w[y[end] > 0 ? 1 : 2]`
   belongs to `y`, also where `w` is a tuple. A write `x[i] = v` is refused where `i` writes into an array that `v` reads, or the
   other way round, and `x .= v` where `v` sets the name `x`. So is one whose index changes the whole of `x`, as `x[(x .*= 2; 1)] = v`,
