@@ -106,9 +106,9 @@ function can_have_thrown(b::Builder, a)
         name isa Symbol && !(name in seen) || continue
         push!(seen, name)
         s = get(b.definitions, name, nothing)
-        # What a loop carries, or comes out of the branch of a plate, has no step here. An input has none either, and Julia's type.
-        s === nothing && haskey(b.julias, name) && return true
-        (s === nothing || s isa AnyOrder) && continue
+        # What a loop carries, a plate of data or the branch of a plate has no step here. An input has none either, and is waited for too.
+        s === nothing && return true
+        s isa AnyOrder && continue
         throws(s) && return true
         append!(open, names_read((s,)))
     end

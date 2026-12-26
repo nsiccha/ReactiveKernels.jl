@@ -413,6 +413,18 @@ end
         @test_throws DomainError Base.invokelatest(f, KIND_ARGUMENTS...)
         @test agrees_in_kinds("X = 2.0 * S; $line")
     end
+    # And for what a plate of data or the cells of a plate have made beside the matrix.
+    kept = "X = 2.0 * S; w = plate(y) do yi; z = yi > 0 ? yi : throw(DomainError(yi)); 2.0 * z; end; asked = q[1] * 5.0"
+    for (k, body) in enumerate(("$kept; lp::Float64 = q[1] > 0 ? ((X, w) isa Tuple ? asked : 2.0) : q[2]",
+            "$kept; lp::Float64 = begin; s = 0.0; for k in 1:2; s += (X, w) isa Tuple ? asked : 2.0; end; s / 2; end",
+            "lp::Float64 = sum(plate(y) do yi; v = vec(2.0 * S); n = y[1] > 0 && y[2] > 0 ? q[2] : throw(DomainError(y[1])); (yi > 0.9 ? ((v, n) isa Tuple ? 5.0 : 2.0) : 0.0) * q[1]; end)"))
+        kernel = Core.eval(Kinds, Meta.parse("@kernel beside_$k(q::V, y::V) = begin; S = Symmetric(q * q'); $body; end"))
+        f = Base.invokelatest(prepare, Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp))
+        @test_throws DomainError Base.invokelatest(f, [1.0, 2.0], [1.0, -0.8])
+        value, slope = Base.invokelatest(f, [1.0, 2.0], [1.0, 0.8])
+        @test value ≈ 5.0
+        @test slope ≈ [5.0, 0.0]
+    end
 end
 # What the cells of a plate share comes out of a branch, for the case that there is no cell.
 @testset "matrix types: work that the cells of a plate share" begin
