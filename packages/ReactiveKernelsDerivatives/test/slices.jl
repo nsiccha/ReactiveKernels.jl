@@ -73,6 +73,12 @@ end
         s
     end
 end
+# `permutedims(q)` is a matrix with one row, which a dot repeats beside a larger one.
+@kernel row_of_a_vector(q::V, X::M, y::V) = begin
+    A::M = permutedims(q .^ 2) .* X .+ y
+    B::M = vcat(permutedims(q), A) .* permutedims(q .+ 1.0)
+    lp::Float64 = sum(abs2, A) + sum(B) + sum(permutedims(q) .* permutedims(q))
+end
 # Here the values say how many rows there are.
 @kernel rows_by_their_sums(q::V, X::M) = begin
     lp::Float64 = begin
@@ -138,7 +144,7 @@ slices_near(a, b, tolerance) = size(a) == size(b) && all(abs.(a .- b) .<= tolera
 slices_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args...))
 
 @testset "slices: $name, in $active" for name in (:entries, :states, :two_sequences, :part_of_a_row, :scaled_rows, :shares_of_rows,
-            :carries_a_row, :carries_a_column),
+            :row_of_a_vector, :carries_a_row, :carries_a_column),
         active in (:q, :X, :y)
     kernel = getfield(SK, name)
     active === :y && name in (:part_of_a_row, :carries_a_row, :carries_a_column) && continue

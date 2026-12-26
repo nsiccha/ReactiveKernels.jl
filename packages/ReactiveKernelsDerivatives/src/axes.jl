@@ -166,7 +166,8 @@ end
 # Elementwise calls keep the axes that all of their arrays have.
 function note_axes!(b::Builder, s::Statement)
     b.types[s.name] <: AbstractMatrix || return
-    kinds = haskey(TOTALS, s.f) ? Symbol[TOTALS[s.f]] : s.dotted ?
+    kinds = haskey(TOTALS, s.f) ? Symbol[TOTALS[s.f]] :
+        s.f === permutedims && length(s.args) == 1 && atom_type(b, only(s.args)) <: AbstractVector ? Symbol[:row] : s.dotted ?
         unique!(Symbol[axes_of(b, x) for x in s.args if is_array(atom_type(b, x))]) : Symbol[]
     length(kinds) == 1 && only(kinds) !== :full && (b.axes[s.name] = only(kinds))
     nothing
