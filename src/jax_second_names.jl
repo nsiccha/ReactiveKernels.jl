@@ -2105,13 +2105,17 @@ function _jax_names_call!(w, ex, call = ex)
         _jax_note_argument!(w, before, k, a, _jax_dotted_call(ex))
     end
     _jax_check_order!(w, call, before)
+    for (k, a) in enumerate(arguments)
+        a isa Symbol && k < length(arguments) && _jax_may_store(w, Expr(:call, head, arguments[1:k]...)) &&
+            a in _jax_rebound_names(Expr(:block, arguments[k+1:end]...)) &&
+            _jax_error("`", call, "` may write into `", a, "`, which a later argument gives another value: compute that argument first")
+    end
     # `sum(q for q in v; init = f!(v))` takes the elements after the call of `f!`.
     generator = findfirst(a -> Meta.isexpr(a, (:generator, :flatten)), arguments)
     if generator !== nothing
         later = arguments[generator+1:end]
         # `sum(n * q for q in v; init = (n = 3.0; 1.0))` has the new `n`.
-        renamed = Set{Symbol}()
-        _each(a -> _jax_write_targets!(renamed, Set{Symbol}(), a), later)
+        renamed = _jax_rebound_names(Expr(:block, later...))
         (_any_of(a -> _jax_may_store(w, a), later) || _any_of(n -> _jax_reads_name(arguments[generator], n), renamed)) && (w.unordered[call] = true)
     end
     if closure !== nothing
@@ -4198,9 +4202,44 @@ function _jax_put_off!(w, ex)
     end
     put_off
 end
-# Whether `ex` has the assignment `target = a`.
-_jax_gives_value(ex, target) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (Meta.isexpr(ex, :(=), 2) && ex.args[1] == target || _any_of(a -> _jax_gives_value(a, target), ex.args))
+# The names around `ex` that it gives another value. The names of a loop, a generator and a `let`
+# are their own, and a function gives a value where it is called.
+_jax_rebound_names(ex) = _jax_rebound_names!(Set{Symbol}(), ex)
+function _jax_rebound_names!(names, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) || return names
+    if ex.head in (:generator, :filter, :for, :let)
+        looped = ex.head in (:generator, :filter)
+        own, inner = Set{Symbol}(), _jax_rebound_names(ex.args[looped ? 1 : 2])
+        _each(a -> _jax_own_names!(names, own, inner, a), looped ? ex.args[2:end] : ex.args[1:1])
+        return union!(names, setdiff!(inner, own))
+    end
+    (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], (:tuple, :(::)))) &&
+        _jax_binder_names!(names, ex.args[1])
+    _each(a -> _jax_rebound_names!(names, a), _jax_tuple_items(ex))
+    names
+end
+# `own`: the names that `a`, one of the `i = xs` of a loop or a `let`, makes. `inner`: those that its body gives a value.
+function _jax_own_names!(names, own, inner, a)
+    a isa Symbol && return push!(own, a)
+    a isa Expr || return
+    a.head === :filter && _jax_rebound_names!(inner, a.args[1])
+    a.head in (:block, :filter) && return _each(b -> _jax_own_names!(names, own, inner, b), a.head === :filter ? a.args[2:end] : a.args)
+    Meta.isexpr(a, :(=), 2) || return
+    _jax_rebound_names!(names, a.args[2])
+    Meta.isexpr(a.args[1], (:call, :where)) || _jax_binder_names!(own, a.args[1])
+end
+# The places that an assignment to `t` writes: `rows[1]` and `k` of `(rows[1]::V, k)`.
+_jax_targets(t) = Meta.isexpr(t, (:tuple, :parameters)) ? Any[b for a in t.args for b in _jax_targets(a)] :
+    Meta.isexpr(t, (:(::), :..., :kw)) ? _jax_targets(t.args[1]) : Any[t]
+# Whether `ex` may put another array in place of the one that `target` is, `rows[i]`.
+function _jax_replaces_entry(w, ex, target)
+    ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) || return false
+    root, depth = _host_ref_depth(target)
+    same(b) = b === root || b isa Symbol && _any_of(l -> l.part === b && l.whole === root || l.part === root && l.whole === b, w.state.links)
+    apart(t) = t.args[1] == target.args[1] && length(t.args) == length(target.args) == 2 && t.args[2] isa Int && target.args[2] isa Int && t.args[2] != target.args[2]
+    replaces(t) = Meta.isexpr(t, :ref) && ((b, n) = _host_ref_depth(t); n <= depth && same(b)) && !apart(t)
+    Meta.isexpr(ex, :(=), 2) && _any_of(replaces, _jax_targets(ex.args[1])) || _any_of(a -> _jax_replaces_entry(w, a, target), ex.args)
+end
 # `v[2:3] .= (v = a; 1.0)` stores into the array that `v` was before.
 _jax_check_target!(ex, target, dotted, renamed) = dotted && target isa Symbol && target in renamed &&
     _jax_error("`", ex, "` stores into `", target, "`, which its right side gives another value: compute the right side first")
@@ -4228,19 +4267,16 @@ function _jax_names_assignment!(w, ex)
     _jax_check_order!(w, ex, before)
     if ex.head !== :(=) && Meta.isexpr(lhs, :ref) && rhs isa Expr
         # `v[i:3] .= (i = 2; 9.0)`
-        renamed = Set{Symbol}()
-        _jax_write_targets!(renamed, Set{Symbol}(), rhs)
-        _jax_check_target!(ex, first(_host_ref_depth(lhs)), dotted, renamed)
+        renamed = _jax_rebound_names(rhs)
+        root = first(_host_ref_depth(lhs))
+        _jax_check_target!(ex, root, dotted, renamed)
         # `rows[1] .= (rows[1] = a; 1.0)` fills the row that was there.
-        dotted && lhs.args[end] isa Int && _jax_gives_value(rhs, lhs) && _jax_check_target!(ex, first(_host_ref_depth(lhs)), dotted, (first(_host_ref_depth(lhs)),))
+        dotted && !_any_of(i -> i === :(:) || Meta.isexpr(i, :call) && _jax_colon_name(i.args[1]), lhs.args[2:end]) &&
+            _jax_replaces_entry(w, rhs, lhs) && _jax_check_target!(ex, root, dotted, (root,))
         _any_of(i -> i isa Symbol ? dotted && i in renamed : _any_of(n -> _jax_reads_name(i, n), renamed), lhs.args[2:end]) &&
             (w.unordered[ex] = true)
     end
-    if dotted && lhs isa Symbol && rhs isa Expr
-        renamed = Set{Symbol}()
-        _jax_write_targets!(renamed, Set{Symbol}(), rhs)
-        _jax_check_target!(ex, lhs, dotted, renamed)
-    end
+    dotted && lhs isa Symbol && _jax_check_target!(ex, lhs, dotted, _jax_rebound_names(rhs))
     if lhs isa Symbol && !dotted
         ex.head === :(=) || _jax_names_value!(w, lhs)
         links = ex.head === :(=) ? _jax_names_links(w, _JAX_NEW_NAME, rhs) : _JaxLink[]

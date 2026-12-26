@@ -1146,6 +1146,8 @@ function _may_hold(@nospecialize(S), @nospecialize(T), open, seen)
     T isa Union && return _may_hold(S, T.a, open, seen) || _may_hold(S, T.b, open, seen)
     T isa DataType && isconcretetype(T) || return open
     (isbitstype(T) || T <: _NoStorage && !(T <: Function) || T in seen) && return false
+    # A type whose parameters grow with each field has no end.
+    length(seen) > 200 && return true
     T <: AbstractArray || !ismutabletype(T) || return false
     push!(seen, T)
     any(F -> F === S || _may_hold(S, F, open, seen), T <: AbstractArray ? Any[eltype(T)] : fieldtypes(T))
@@ -1172,14 +1174,15 @@ function _any_own_array(slots, own, inplace, x::AbstractArray)
     isbitstype(typeof(x)) && return false
     _is_own_array(slots, own, inplace, x) && return true
     _entries_copied(eltype(x)) && return false
-    # A vector of anything can hold itself.
-    _entries_closed(typeof(x)) || return _any_own_shared(slots, own, inplace, x)
+    _holds_itself(typeof(x)) && return _any_own_shared(slots, own, inplace, x)
     for i in eachindex(x)
         isassigned(x, i) && _any_own_array(slots, own, inplace, x[i]) && return true
     end
     false
 end
-@generated _entries_closed(::Type{T}) where {T<:AbstractArray} = !_may_hold(T, T, true, Base.IdSet{Any}())
+# A vector of anything can hold itself, and so can a tuple with one.
+@generated _holds_itself(::Type{T}) where {T<:Union{AbstractArray,Tuple,NamedTuple}} = _may_hold(T, T, true, Base.IdSet{Any}())
+_holds_itself(::Type) = false
 @generated function _is_own_array(slots::S, own::Vector{Any}, inplace::BitVector, x::AbstractArray) where {S<:Tuple}
     foldr((i, rest) -> isbitstype(S.parameters[i].parameters[1]) ? rest :
               :(_holds_own(slots[$i], own[$i], inplace[$i]) && _shares_any(x, _slot_arrays(slots[$i][])) || $rest),

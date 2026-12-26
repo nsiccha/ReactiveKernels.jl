@@ -327,6 +327,23 @@ function test_reactive_ownership(make)
         copyto!(destination, source)
         @test get!(source, z) == get!(destination, z) == 10.0 && get!(destination, y) == [10.0]
     end
+    @testset "a vector that holds itself$(name)" for (name, wrap) in (("", identity), (", in a record", v -> (; v)))
+        list = Any[[3.0]]
+        push!(list, list)
+        n0 = wrap(list)
+        g = Graph()
+        n, h = value!(g, :n, typeof(n0)), value!(g, :h, Vector{Float64})
+        y, z = value!(g, :y, Vector{Float64}), value!(g, :z, Float64)
+        add!(g, h => y, h -> 2 .* h)
+        add!(g, n => z, n -> Float64((n isa NamedTuple ? n.v : n)[1][1]))
+        program = make(g; have = (n, h), want = (y, z))
+        source = program(n0, [2.0])
+        destination = copy(source)
+        set!(source, n, wrap(Any[get!(destination, y), list]))
+        set!(source, h, [5.0])
+        copyto!(destination, source)
+        @test get!(source, z) == get!(destination, z) == 4.0 && get!(destination, y) == [10.0]
+    end
     @testset "copyto! of a value that is its input's array" begin
         g = Graph()
         x, flat, total = value!(g, :x, Vector{Float64}), value!(g, :flat, Vector{Float64}), value!(g, :total, Float64)

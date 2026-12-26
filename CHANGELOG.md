@@ -88,7 +88,9 @@ are recorded in the git history only.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: `max(a, b, c)`, `min` of three or
   more values and `log(b, x)`, also with dots. NumPy wrote the result into the third argument,
   or into `x`. In the JAX functions these calls raised an error. `log(2, x)` of `Float32`
-  numbers is `Float32` now, as in Julia, and so is `c * x` after `c = pi` in the same function.
+  numbers is `Float32` now, as in Julia, and so is `c * x` after `c = pi`
+  in the same function. In `prepare_data`, a loop or branch that gives `c` another number makes
+  `c * x` a `JAXEmissionError` for `Float32` numbers: write `c = Float32(pi)`.
 - **Fixed, wrong results** of `jax_source`: in `a < f(v) < b`, Julia calls `f` before it reads
   `a`, and the module read `a` first. In the JAX functions, `sum(q for q in v; init = f(v))`
   took `v` from before the call of `f`, and `v[i:3] .= (i = 2; 0.0)` the new `i`.
@@ -96,7 +98,13 @@ are recorded in the git history only.
   `prepare_data` now, and is a `JAXEmissionError` in the JAX functions.
 - **Fixed, wrong results** of `jax_source` in `prepare_data` with a local function that reads a
   vector which grows later, as `f = t -> maximum(v .- t); push!(v, 1.0); f(2.0)`, and with
-  `push!(v, (v = a; 2.0))`.
+  `push!(v, (v = a; 2.0))`. A local function that reads a vector of arrays, `rows[1] .* t`,
+  no longer fails in Python after `push!(rows, r)`.
+- **Fixed, wrong results** of `jax_source`: with `f = t -> g!(v) * t`, where the
+  `@traceable` function `g!` writes into `v`, the store did not reach the `v` around `f`. It
+  does now. Where `f` is given to another function, or called in a broadcast or `map` in the
+  JAX functions, this is a `JAXEmissionError`. So is `let v = v; push!(v, 1.0); end` in
+  `prepare_data`, where the outer `v` stayed shorter.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.

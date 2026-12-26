@@ -46,8 +46,9 @@ _field_hides_array(@nospecialize(F)) =
 # two disjoint views of one array count as sharing.
 @inline function _any_storage_shared(a::A, b::B) where {A,B}
     (isbitstype(A) || isbitstype(B)) && return false
-    _is_plain_array(A) && return _replicated_alias(a, b)
-    _is_plain_array(B) && return _replicated_alias(b, a)
+    # What can hold itself, as a vector of anything, is searched with a note of what was seen.
+    _is_plain_array(A) && !_holds_itself(B) && return _replicated_alias(a, b)
+    _is_plain_array(B) && !_holds_itself(A) && return _replicated_alias(b, a)
     held = _storage_ids!(Set{UInt}(), a, Base.IdSet{Any}())
     !isempty(held) && !isdisjoint(held, _storage_ids!(Set{UInt}(), b, Base.IdSet{Any}()))
 end

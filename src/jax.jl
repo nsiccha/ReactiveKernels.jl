@@ -1126,6 +1126,9 @@ end
 struct _JaxIrrational
     T::Type
 end
+# `c = pi` that a loop or a branch gives another value: one text reads both, and beside a `Float32`
+# number they have different types.
+struct _JaxSometimesIrrational end
 # `Float64(pi)`, or `pi` in a `Float64` local, is a number as any other.
 _jax_rounded(v::_PyVal) = v.origin isa _JaxIrrational ? _PyVal(v.code, v.T, v.static) : v
 # `pi isa Float64` is false: a declared local converts it for that reason.
@@ -7147,9 +7150,7 @@ function _jax_lambda_expr(ctx::_JaxContext, ex)
     end
     free = _jax_symbols_read!(Symbol[], body, Set{Symbol}(names))
     capture_names = Symbol[s for s in free if haskey(ctx.locals, s)]
-    captures = _PyVal[ctx.host === nothing || _jax_translation_only(ctx.locals[s]) ?
-                      ctx.locals[s] : _host_read(ctx, ctx.locals[s])
-                      for s in capture_names]
+    captures = _PyVal[ctx.locals[s] for s in capture_names]
     source_captures = if ctx.captures isa NamedTuple
         ks = Tuple(s for s in free if !haskey(ctx.locals, s) && haskey(ctx.captures, s))
         isempty(ks) ? nothing : NamedTuple{ks}(Tuple(getfield(ctx.captures, k) for k in ks))
@@ -7177,9 +7178,10 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
             _jax_error("argument `", p, "` of anonymous function requires `", T, "`; got `",
                        S, "`", _jax_where(ctx))
     end
-    # The host has made a list of a captured vector that grew since.
-    captures = ctx.host === nothing ? f.captures : _PyVal[_jax_translation_only(a) ? a : _host_read(ctx, a) for a in f.captures]
-    ctx.host !== nothing && _host_writes_arguments(ctx, f, args) &&
+    # On the host a captured vector that grows, before this or since the function was made, is a list.
+    captures = ctx.host === nothing ? f.captures :
+        _PyVal[_jax_translation_only(a) ? a : _host_read(ctx, a) for a in f.captures]
+    ctx.host !== nothing && (_host_writes_captures(ctx, f) || _host_writes_arguments(ctx, f, args)) &&
         return _host_function_call(ctx, f, Symbol[f.params; f.capture_names], f.body, f.source_module,
                                    _PyVal[args; f.captures]; source_captures = f.source_captures)
     host_args = ctx.host === nothing ? args :
@@ -7209,13 +7211,23 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
         _host_note_names!(ctx, f.body, names; live = names)
     end
     frame === nothing || push!(_jax_frames(), frame)
-    try
+    stored = Pair{Symbol,_PyVal}[]
+    value = try
         v = _jax_expr(ctx, f.body)
-        return ctx.host === nothing || _jax_translation_only(v) ? v : _host_read(ctx, v)
+        frame === nothing || append!(stored, n => ctx.locals[n] for n in f.capture_names if n in frame.written)
+        ctx.host === nothing || _jax_translation_only(v) ? v : _host_read(ctx, v)
     finally
         frame === nothing || pop!(_jax_frames())
         ctx.locals, ctx.source_module, ctx.captures, ctx.host, ctx.unbound = saved
     end
+    # What a helper stored into a captured array is in the array of the caller.
+    for (n, v) in stored
+        haskey(ctx.locals, n) && ctx.locals[n].code == captures[findfirst(==(n), f.capture_names)].code ||
+            _jax_error("a function that is given to another one writes into `", n, "`, a local of the first: ",
+                       "give it the array as an argument", _jax_where(ctx))
+        _jax_writeback!(ctx, "an anonymous function", n, n, v)
+    end
+    value
 end
 
 # A local called as a function: a function value (including an anonymous
@@ -8491,6 +8503,19 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     any(c -> c === f, _JAX_COMPARISONS) && length(args) == 2 && all(_jax_int_literal, args) &&
         return _jax_literal(f(parse(Int, args[1].code), parse(Int, args[2].code)))
     args = _jax_constants_beside_single(f, args)
+    if f === log && length(args) == 2
+        # `log(b, x)` is `log(x) / log(b)`, which NumPy would write into `x`. Julia promotes both numbers first.
+        E = _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
+        logs = map(reverse(args)) do a
+            S = _jax_eltype(a.T)
+            # A `Float32` literal is a Python number, which NumPy takes for a `Float64`.
+            literal = E !== Float64 && a.static && !_jax_is_array(a.T) && _jax_constant_real(a.code) !== nothing
+            E isa Type && E <: AbstractFloat && S isa Type && S <: Union{AbstractFloat,Integer} && (S !== E || literal) &&
+                (a = _jax_as_float(ctx, a, E))
+            _jax_scalar_or_elementwise(ctx, log, _PyVal[a])
+        end
+        return _jax_scalar_or_elementwise(ctx, /, logs)
+    end
     args = _jax_float_operands(ctx, f, args)
     args = _jax_bool_operands(f, args)
     any(a -> !a.static, args) && (args = map(a -> _jax_float_static(ctx, a), args))
@@ -8523,20 +8548,10 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         return _jax_result(f, args, _jax_power_code(ctx, args...))
     end
     f in (rem, mod) && length(args) == 2 && _jax_integer_divisor!(ctx, f, args...)
-    # `max(a, b, c)` is `max(max(a, b), c)`, and `log(b, x)` is `log(x) / log(b)`. NumPy
-    # would write into another argument (`numpy.maximum(a, b, out)`).
+    # `max(a, b, c)` is `max(max(a, b), c)`. NumPy would write into another argument
+    # (`numpy.maximum(a, b, out)`).
     f in (min, max) && length(args) > 2 &&
         return foldl((a, b) -> _jax_scalar_or_elementwise(ctx, f, _PyVal[a, b]), args)
-    if f === log && length(args) == 2
-        # Julia promotes both numbers first.
-        E = _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
-        logs = map(reverse(args)) do a
-            S = _jax_eltype(a.T)
-            E isa Type && E <: AbstractFloat && S isa Type && S <: Union{AbstractFloat,Integer} && S !== E && (a = _jax_as_float(ctx, a, E))
-            _jax_scalar_or_elementwise(ctx, log, _PyVal[a])
-        end
-        return _jax_scalar_or_elementwise(ctx, /, logs)
-    end
     v = _jax_elementwise_call(ctx, f, args)
     v === nothing || return v
     length(args) > _jax_elementwise_arguments(f) && return nothing
@@ -8733,6 +8748,9 @@ end
 # type of the value it meets, in a longer sum or product that of the terms before it.
 function _jax_constants_beside_single(f, args::Vector{_PyVal})
     constant(a) = a.origin isa _JaxIrrational
+    any(a -> a.origin isa _JaxSometimesIrrational, args) && any(_jax_is_single, args) &&
+        _jax_error("a constant such as `pi`, which a loop or a branch replaces by another number, beside a `Float32` number: ",
+                   "convert it first, `c = Float32(pi)`")
     any(constant, args) && any(_jax_is_single, args) || return args
     E = Any[constant(a) ? a.origin.T : a.T isa Type ? _jax_eltype(a.T) : Any for a in args]
     chained = f in ((+), (*)) && length(args) > 2
