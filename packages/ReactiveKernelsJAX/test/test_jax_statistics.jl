@@ -50,7 +50,7 @@ end
 end
 
 @testset "jax_source: Statistics mean, var and std" begin
-    @test Base.get_extension(ReactiveKernels, :ReactiveKernelsStatisticsExt) !== nothing
+    @test Base.get_extension(ReactiveKernelsJAX, :ReactiveKernelsJAXStatisticsExt) !== nothing
     v = jax_source(jax_stat_vector; have = (:x, :s), want = :total)
     @test !occursin("_mean", string(v))
     @test occursin("jnp.sum(x)", string(v))

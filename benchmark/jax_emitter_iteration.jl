@@ -12,6 +12,7 @@
 #   JAXEmitterIteration.check_fresh(candidate)
 module JAXEmitterIteration
 
+import ReactiveKernelsJAX
 using ReactiveKernelsPPL, Serialization
 include(joinpath(pkgdir(ReactiveKernelsPPL), "test", "jax_ppl_data.jl"))
 

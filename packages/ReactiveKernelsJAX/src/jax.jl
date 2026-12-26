@@ -7749,7 +7749,7 @@ end
 
 _jax_call_positional(ctx::_JaxContext, f, args::Vector{_PyVal}) =
     _jax_error("the function `", f, "` (", typeof(f), ") has no JAX translation",
-               _jax_where(ctx), ". Give it one with a `ReactiveKernels._jax_call_positional` ",
+               _jax_where(ctx), ". Give it one with a `ReactiveKernelsJAX.translate_positional` ",
                "method, or author it as a kernel")
 
 # A result is static when its operands are. Under `jax.jit` a `jax.numpy` call
@@ -9033,7 +9033,7 @@ function _jax_traceable_or_lowered(ctx::_JaxContext, f, args::Vector{_PyVal})
     v === nothing || return v
     _jax_error("the function `", f, "` has no JAX translation for argument types (",
                join((string(a.T) for a in args), ", "), ")", _jax_where(ctx),
-               ". Give it one with a `ReactiveKernels._jax_function_call` method, or ",
+               ". Give it one with a `ReactiveKernelsJAX.translate_call` method, or ",
                "author it as a kernel")
 end
 
@@ -13671,7 +13671,7 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
         _jax_error("the function `", f, "` has loops or branches, so its lowered code is ",
                    "not translated", _jax_where(ctx), ". Define it with `@traceable` (its ",
                    "authored body is translated), author it as a kernel, or give it a ",
-                   "`ReactiveKernels._jax_function_call` method; for a method ",
+                   "`ReactiveKernelsJAX.translate_call` method; for a method ",
                    "a package generates, the package supplies its source with ",
                    "`ReactiveKernels.register_source_provider!`")
     ssa = Vector{Any}(undef, length(ci.code))
@@ -16181,8 +16181,8 @@ a trace, and new metadata trace the functions again.
 integers while JAX traces, so an array can take its length from them, as in
 `vcat(x, zeros(n - length(x)))` with `static = :n`. `jax.jit` takes such an input
 closed over or as one of its `static_argnames`, and `jax.vmap` does not batch it. A
-traced value there is a `TypeError`. [`Procedures.ProceduresJAX.jax_function`](@ref
-ReactiveKernels.ProceduresJAX.jax_function) takes the same keyword.
+traced value there is a `TypeError`. [`ProceduresJAX.jax_function`](@ref
+ReactiveKernelsJAX.ProceduresJAX.jax_function) takes the same keyword.
 
 `float_type` (`Float64`, the default, or `Float32`) is the dtype of every
 float value the program does not type `Float32` itself: Julia's default

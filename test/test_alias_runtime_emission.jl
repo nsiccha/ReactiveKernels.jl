@@ -1,6 +1,6 @@
 using Test, ReactiveKernels, ReactiveKernelsCpp
 import ReactiveKernelsJS
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel runtime_alias_sum(raw::Vector{Float64}, scale::Float64) = begin
     left = copy(raw)

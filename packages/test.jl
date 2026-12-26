@@ -15,7 +15,7 @@ const EXAMPLE_PACKAGES = (
 )
 
 # These choose files with `test/run_files.jl`.
-const FILE_CHOOSING_PACKAGES = ("ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS",
+const FILE_CHOOSING_PACKAGES = ("ReactiveKernelsJAX", "ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS",
     "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
 
 # No arguments test every package. Package names restrict the run to those

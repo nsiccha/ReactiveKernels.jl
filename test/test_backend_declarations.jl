@@ -3,7 +3,7 @@ module TestBackendDeclarations
 using ReactiveKernels
 import ReactiveKernelsJS
 using Test
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel scalar_input(x::Float64) = begin
     z = x + 1

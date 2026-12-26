@@ -19,7 +19,7 @@ end
 end
 
 @testset "jax_source: SpecialFunctions edge values and derivatives" begin
-    @test Base.get_extension(ReactiveKernels, :ReactiveKernelsSpecialFunctionsExt) !== nothing
+    @test Base.get_extension(ReactiveKernelsJAX, :ReactiveKernelsJAXSpecialFunctionsExt) !== nothing
     tg = jax_source(jax_trigamma_edges; have = (:x,), want = (:values, :total))
     bi = jax_source(jax_besseli_edges; have = (:x, :n), want = (:values, :total))
     @test occursin("_rk_trigamma(x)", string(tg))

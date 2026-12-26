@@ -1,4 +1,5 @@
 module JAXKeepTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include("jax_python.jl")
 
@@ -92,8 +93,8 @@ end
     @test error isa JAXEmissionError
     @test occursin("unavailable", sprint(showerror, error))
     @test occursin("no applicable Julia method", sprint(showerror, error))
-    @test !ReactiveKernels._jax_numeric_tuple(Union{})
-    @test !ReactiveKernels._jax_numeric_tuple(Tuple{Vararg{Float64}})
-    @test ReactiveKernels._jax_numeric_tuple(Tuple{Float64,Float64})
+    @test !ReactiveKernelsJAX._jax_numeric_tuple(Union{})
+    @test !ReactiveKernelsJAX._jax_numeric_tuple(Tuple{Vararg{Float64}})
+    @test ReactiveKernelsJAX._jax_numeric_tuple(Tuple{Float64,Float64})
 end
 end

@@ -4,9 +4,10 @@
 # and the emission checks still run.
 #
 #     python -m venv jaxenv && jaxenv/bin/pip install "jax[cpu]"
-#     RK_JAX_PYTHON=$PWD/jaxenv/bin/python julia --project=. test/test_jax_source.jl
+#     RK_JAX_PYTHON=$PWD/jaxenv/bin/python julia --project=packages packages/ReactiveKernelsJAX/test/test_jax_source.jl
 
-#
+import ReactiveKernelsJAX
+
 # The variable is a path or a command name on `PATH` (`kb-jax-python`), which
 # is resolved to its path: a name that resolves to no file skips the checks.
 const RK_JAX_PYTHON = let python = get(ENV, "RK_JAX_PYTHON", "")

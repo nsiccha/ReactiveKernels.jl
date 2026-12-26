@@ -83,7 +83,7 @@ end
 end
 @testset "every pointwise operation may run side by side" begin
     quoted(text, from, to) = Set(m[1] for m in eachmatch(r"['\"](\w+)['\"]", split(split(text, from)[2], to)[1]))
-    shared = read(joinpath(pkgdir(ReactiveKernels), "src", "jax_indexed.py"), String)
+    shared = read(joinpath(pkgdir(ReactiveKernelsJAX), "src", "jax_indexed.py"), String)
     pointwise = quoted(shared, "_RK_POINTWISE = {", "}")
     # Complex numbers are not translated.
     known = quoted(jax_source(count_rows; have = (:a, :x, :y), data = (:x, :y), want = :total).text, "elementwise = {", "}")

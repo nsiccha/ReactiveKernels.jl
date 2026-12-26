@@ -4,6 +4,7 @@
 # the kernel's statement; it neither runs without end nor overflows the stack.
 # `test_js_functions.jl` has the JavaScript cases, and ReactiveKernelsFlatPPL its own.
 module RecursiveHelperTests
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp, Test
 
 # Larger argument types at every call, and the same ones; recorded and plain.

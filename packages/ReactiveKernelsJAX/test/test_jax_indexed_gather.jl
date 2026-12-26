@@ -1,10 +1,11 @@
 module JAXIndexedGatherTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include("jax_python.jl")
 
 @testset "Indexed JAX events retain gather fill values and gradients" begin
     if rk_jax_available()
-        script = "import jax, jax.numpy as jnp\n" * ReactiveKernels._JAX_INDEXED * raw"""
+        script = "import jax, jax.numpy as jnp\n" * ReactiveKernelsJAX.INDEXED * raw"""
 
 import numpy as np
 from jax.experimental.layout import Layout, with_layout_constraint

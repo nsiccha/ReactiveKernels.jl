@@ -1,7 +1,7 @@
 module OnlySourceTests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 # Base.only checks cardinality; replacing it with x[1] changes the authored
 # contract. All rejection assertions below compare that Base behavior.

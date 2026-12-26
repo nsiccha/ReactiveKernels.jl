@@ -23,6 +23,7 @@ MutatingFunctions = "0.1.6"
 ReactiveKernels = "0.2.335"
 ReactiveKernelsCpp = "0.1.2"
 ReactiveKernelsFlatPPL = "0.1.7"
+ReactiveKernelsJAX = "0.1.2"
 SpecialFunctions = "2"
 julia = "1.10"
 
@@ -35,9 +36,10 @@ Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
 ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["ADTypes", "DifferentiationInterface", "Distributions", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS", "Test"]
+test = ["ADTypes", "DifferentiationInterface", "Distributions", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJAX", "ReactiveKernelsJS", "Test"]

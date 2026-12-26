@@ -2,7 +2,7 @@ module JAXGuardedExpmTests
 
 using ReactiveKernels, Test
 include("jax_python.jl")
-include(joinpath(@__DIR__, "..", "examples", "jax_translations.jl"))
+include(joinpath(@__DIR__, "..", "..", "..", "examples", "jax_translations.jl"))
 
 # The (1, 2) entry of exp([d 1; 0 0]) is expm1(d)/d, including its
 # removable singularity at zero. Exercise a package mapping in a plate.

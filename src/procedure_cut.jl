@@ -344,7 +344,7 @@ makes the call that was cut. A cut at several names takes one function for
 each, `(; slope = f, scale = g)`. `blank(T)` gives the value to pass, on the first
 entry, for a value of type `T` that the procedure keeps between entries.
 
-[`jax_driver`](@ref ReactiveKernels.ProceduresJAX.jax_driver) prints this loop in
+[`jax_driver`](@ref ReactiveKernelsJAX.ProceduresJAX.jax_driver) prints this loop in
 Python, [`js_driver`](@ref ReactiveKernels.js_driver) in JavaScript.
 """
 function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)

@@ -1,4 +1,5 @@
 module JaxWorldAgeTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 import ReactiveKernelsJS
 

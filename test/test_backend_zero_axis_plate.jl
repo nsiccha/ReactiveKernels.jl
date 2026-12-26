@@ -1,7 +1,7 @@
 module TestBackendZeroAxisPlate
 using ReactiveKernels, Test
 import ReactiveKernelsJS
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 _rk_py(x::AbstractArray{T,0}) where {T} = _rk_py(x[])
 
 @kernel addition(x, y) = begin

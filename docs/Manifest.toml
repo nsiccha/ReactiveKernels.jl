@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "93f2788009419cbb1bd6ec815ed02c0f883ad98a"
+project_hash = "cc976c02818e2a36f5f8778bbf463d1b87785283"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -1207,7 +1207,7 @@ version = "1.6.0"
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
 path = ".."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.382"
+version = "0.2.384"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1256,7 +1256,7 @@ weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.53"
+version = "0.1.55"
 weakdeps = ["ReactiveKernelsFlatPPL"]
 
     [deps.ReactiveKernelsDistributionKernels.extensions]
@@ -1266,29 +1266,47 @@ weakdeps = ["ReactiveKernelsFlatPPL"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels"]
 path = "../packages/ReactiveKernelsFlatPPL"
 uuid = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
-version = "0.1.17"
+version = "0.1.20"
 weakdeps = ["SpecialFunctions"]
 
     [deps.ReactiveKernelsFlatPPL.extensions]
     ReactiveKernelsFlatPPLSpecialFunctionsExt = "SpecialFunctions"
 
+[[deps.ReactiveKernelsJAX]]
+deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
+path = "../packages/ReactiveKernelsJAX"
+uuid = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
+version = "0.1.2"
+weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
+
+    [deps.ReactiveKernelsJAX.extensions]
+    ReactiveKernelsJAXAbstractFFTsExt = "AbstractFFTs"
+    ReactiveKernelsJAXFourierToolsExt = ["FourierTools", "AbstractFFTs"]
+    ReactiveKernelsJAXSpecialFunctionsExt = "SpecialFunctions"
+    ReactiveKernelsJAXStatisticsExt = "Statistics"
+
 [[deps.ReactiveKernelsJS]]
 deps = ["LinearAlgebra", "Random", "ReactiveKernels"]
 path = "../packages/ReactiveKernelsJS"
 uuid = "3b2df419-72fe-4a56-9440-54492fa0891f"
-version = "0.1.6"
-weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions"]
+version = "0.1.7"
+weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsJS.extensions]
     ReactiveKernelsJSAbstractFFTsExt = "AbstractFFTs"
     ReactiveKernelsJSFourierToolsExt = ["FourierTools", "AbstractFFTs"]
     ReactiveKernelsJSSpecialFunctionsExt = "SpecialFunctions"
+    ReactiveKernelsJSStatisticsExt = "Statistics"
 
 [[deps.ReactiveKernelsWGSL]]
 deps = ["ReactiveKernels"]
 path = "../packages/ReactiveKernelsWGSL"
 uuid = "ebcbc221-fc8e-4a23-af16-b327e8475fd7"
-version = "0.1.0"
+version = "0.1.1"
+weakdeps = ["SpecialFunctions"]
+
+    [deps.ReactiveKernelsWGSL.extensions]
+    ReactiveKernelsWGSLSpecialFunctionsExt = "SpecialFunctions"
 
 [[deps.Reexport]]
 git-tree-sha1 = "45e428421666073eab6f2da5c9d310d99bb12f9b"

@@ -12,6 +12,7 @@
 # receives model_coords.py, charted.py, data.json (the bound data) and
 # native.json (the native sampler density at 0.1 sin(1:n)). The data are
 # synthetic, from Xoshiro(1), with 20 observations per group.
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsPPL, Random
 
 const MODEL = @rkppl begin

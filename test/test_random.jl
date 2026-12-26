@@ -8,7 +8,7 @@ module RandomDrawTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, SpecialFunctions, Statistics
 import ReactiveKernelsJS
 using ReactiveKernels: cpp_source, cpp_header, JAXEmissionError, JSEmissionError, js_source, js_run
-include(joinpath(@__DIR__, "jax_python.jl"))
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 # Random123's known-answer vectors for Threefry2x32 with 20 rounds
 # (`tests/kat_vectors`: all-zero, all-one, and digits of pi), with the key's,

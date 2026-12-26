@@ -1,3 +1,4 @@
+import ReactiveKernelsJAX
 using ReactiveKernels
 using Test
 using LinearAlgebra: dot
@@ -1601,7 +1602,7 @@ end
                 import jax, numpy as np
                 jax.config.update("jax_enable_x64", True)
                 import jax.numpy as jnp
-                $(ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
+                $(ReactiveKernelsJAX.PRELUDE["_rk_logsumexp"])
                 v = np.asarray($(_rk_py(v)), dtype=np.float64)
                 f = lambda x: jnp.sum(jnp.where(jnp.isfinite(_rk_logsumexp(x, $axis)), _rk_logsumexp(x, $axis), 0.0))
                 g = jax.grad(f)(v)
@@ -2655,7 +2656,7 @@ end
                 import jax, numpy as np
                 jax.config.update("jax_enable_x64", True)
                 import jax.numpy as jnp
-                $(ReactiveKernels._JAX_PRELUDE["_rk_logsumexp"])
+                $(ReactiveKernelsJAX.PRELUDE["_rk_logsumexp"])
                 v = np.asarray($(_rk_py(v)), dtype=np.float64)
                 g = jax.grad(_rk_logsumexp)(v)
                 print(repr(float(_rk_logsumexp(v))), *(repr(float(d)) for d in g))
@@ -2682,7 +2683,7 @@ end
                 import jax, numpy as np
                 jax.config.update("jax_enable_x64", True)
                 import jax.numpy as jnp
-                $(ReactiveKernels._JAX_PRELUDE["_rk_logaddexp"])
+                $(ReactiveKernelsJAX.PRELUDE["_rk_logaddexp"])
                 u, v = np.float64($(_rk_py(u))), np.float64($(_rk_py(v)))
                 g = jax.grad(_rk_logaddexp, argnums=(0, 1))(u, v)
                 print(repr(float(_rk_logaddexp(u, v))), repr(float(g[0])), repr(float(g[1])))

@@ -1,4 +1,5 @@
 using LinearAlgebra: Diagonal, Symmetric
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 
 isdefined(@__MODULE__, :rk_jax_evaluate) || include("jax_python.jl")
@@ -183,8 +184,8 @@ end
 end
 
 @testset "jax_source: a source without such a read stays the same object" begin
-    complete(ex) = ReactiveKernels._jax_complete_writes(ex, [:x],
-        head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ()))
+    complete(ex) = ReactiveKernelsJAX._jax_complete_writes(ex, [:x],
+        head -> ReactiveKernelsJAX._jax_static_callee(@__MODULE__, head, ()))
     for ex in (:(b = x; b .+= 1; b), :(a = zeros(3, 2); v = view(a, :, 1); sum(v)),
                :(a = copy(x); a .+= 1; a[1] = 2.0; sum(a)),
                :(a = zeros(3, 2); for k in 1:2; a[:, k] = x; end; sum(a)))
@@ -193,7 +194,7 @@ end
     ex = :(a = copy(x); b = a; b .+= 1; a)
     @test complete(ex) !== ex
     # Whether a helper writes an argument is asked before its type is known.
-    writes(f, k) = ReactiveKernels._jax_may_write(f, k, Dict{Tuple{Any,Int},Bool}())
+    writes(f, k) = ReactiveKernelsJAX._jax_may_write(f, k, Dict{Tuple{Any,Int},Bool}())
     @test writes(second_clear_start!, 1) && writes(second_halve!, 1)
     @test !writes(second_gathered, 1) && !writes(second_scratch, 1)
 end
@@ -728,7 +729,7 @@ end
         for k in 1:2; $([:($n = $n .+ k) for n in names]...); end
         (; $(names...))
     end; q = r.v1; q .= 0.0; r.v2)
-    pass() = ReactiveKernels._jax_complete_writes(many, [:x], head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ()))
+    pass() = ReactiveKernelsJAX._jax_complete_writes(many, [:x], head -> ReactiveKernelsJAX._jax_static_callee(@__MODULE__, head, ()))
     pass()
     @test (@elapsed pass()) < 5
 end
@@ -749,7 +750,7 @@ end
     chained = Expr(:block, :(a0 = [copy(x), 2 .* x]), Any[:($(Symbol(:a, k)) = [$(Symbol(:a, k - 1))[1], a0[2]]) for k in 1:20]...,
                    :(for k in 1:2; a0[k] = a20[1]; end), :(u = a20[1]), :(u .+= 1), :(sum(a0[2])))
     for source in (again, chained)
-        @test (@elapsed ReactiveKernels._jax_complete_writes(source, [:x], head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ()))) < 20
+        @test (@elapsed ReactiveKernelsJAX._jax_complete_writes(source, [:x], head -> ReactiveKernelsJAX._jax_static_callee(@__MODULE__, head, ()))) < 20
     end
 end
 
@@ -757,9 +758,9 @@ end
 @testset "jax_source: stores that are errors where the other name is read" begin
     errors(ex) = begin
         found = Any[]
-        completed = ReactiveKernels._jax_complete_writes(Base.remove_linenums!(ex), [:x, :m],
-            head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ()))
-        ReactiveKernels._jax_each_added(a -> a.statement === nothing && push!(found, a), completed)
+        completed = ReactiveKernelsJAX._jax_complete_writes(Base.remove_linenums!(ex), [:x, :m],
+            head -> ReactiveKernelsJAX._jax_static_callee(@__MODULE__, head, ()))
+        ReactiveKernelsJAX._jax_each_added(a -> a.statement === nothing && push!(found, a), completed)
         !isempty(found)
     end
     for ex in (
@@ -1573,10 +1574,10 @@ end
     # Even if marked, a call with nothing to bind must stop the ordering pass.
     ex = :(ifelse.(x .> 0, w, w .* x))
     pass = (; unordered = IdDict(ex => true), symbols = Set([:x, :w]))
-    @test ReactiveKernels._jax_with_order(ex, pass) === ex
+    @test ReactiveKernelsJAX._jax_with_order(ex, pass) === ex
 
-    callee = head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ())
-    holds(ex) = ReactiveKernels._jax_holds_function(ex, Set{Symbol}(), Set{Symbol}(), callee, Dict{Any,Any}())
+    callee = head -> ReactiveKernelsJAX._jax_static_callee(@__MODULE__, head, ())
+    holds(ex) = ReactiveKernelsJAX._jax_holds_function(ex, Set{Symbol}(), Set{Symbol}(), callee, Dict{Any,Any}())
     @test !holds(:(second_square.(x)))
     @test holds(:(second_scaling.(x)))
 

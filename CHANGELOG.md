@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.384
+
+- **Breaking:** To call `jax_source` or `jax_driver`, add
+  `packages/ReactiveKernelsJAX` at the same revision and load it with
+  `using ReactiveKernelsJAX`. The requests, results and errors remain in
+  ReactiveKernels. Reading a result still needs only the core.
+- The procedure printer is now `ReactiveKernelsJAX.ProceduresJAX`. Packages
+  that add translations use the names documented by `?ReactiveKernelsJAX`,
+  such as `translate_call` and `elementwise`, in place of private core names.
+- FlatPPL and JAX share the core's graph copy for emission. Neither back
+  end loads the other.
+
 ## 0.2.383
 
 - The compiled code of the JAX printer survives loading SparseArrays, StaticArrays,

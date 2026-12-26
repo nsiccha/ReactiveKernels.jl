@@ -34,15 +34,6 @@ struct Sliced
     written::Bool                      # the loop hands it on
 end
 
-# Every step in `block` that reads or assigns `name`, in the order of the text.
-function _touching(block, name::Symbol, top::Bool = true, found = Tuple{Step,Bool}[])
-    for s in block
-        (name in reads(s) || name in writes(s)) && push!(found, (s, top))
-        _each(inner -> _touching(inner, name, false, found), blocks(s))
-    end
-    found
-end
-
 # The names of the arrays that `block` touches by slices, in the order of the text.
 function _sliced_names(block, found = Symbol[])
     for s in block
@@ -77,34 +68,6 @@ function _replacement(w::Printer, scope::Scope, s::Repeat, a::Sliced)
     allequal(t.dimension for t in steps) || refuse("replaces slices of `", a.name, "` along two dimensions")
     allequal(t.add for t in steps) || refuse("replaces a slice of `", a.name, "` in one step and adds to one in another")
     first(steps), _after_replacing(refuse, a.name, s.body, NOT_YET, first(steps).add) === PERHAPS
-end
-
-# What `block` did to the array `name`: the index of the slice it replaced, or
-# one of these.
-const NOT_YET, PERHAPS = Symbol("not yet"), Symbol("perhaps")
-function _after_replacing(refuse, name::Symbol, block, state::Symbol, adds::Bool)
-    for s in block
-        if s isa ReplaceSlice && s.array === name
-            state === NOT_YET || refuse(s.add ? "adds to" : "replaces", " slices of `", name,
-                "` in two steps that do not all use the index of the loop")
-            state = s.index
-        elseif s isa ReadSlice && s.array === name
-            state === NOT_YET || state === s.index && !adds || refuse("reads a slice of `", name,
-                adds ? "` after it added to one" : "` after it replaced one, and not the same slice by the same index")
-        elseif s isa Union{If,Switch}
-            states = _unique(_after_replacing(refuse, name, arm, state, adds) for arm in blocks(s))
-            state = length(states) == 1 ? only(states) : PERHAPS
-            continue
-        else
-            for inner in blocks(s)
-                _any_of(t -> first(t) isa ReplaceSlice, _touching(inner, name)) && refuse(
-                    adds ? "adds to" : "replaces", " a slice of `", name, "` in a loop inside it, and not every step that touches `", name, "` uses the index of the loop")
-                _after_replacing(refuse, name, inner, state, adds)
-            end
-        end
-        _symbol_in(state, assigned_in(s)) && (state = PERHAPS)    # the index moved on
-    end
-    state
 end
 
 # Whether a step in `block` reads the number of the pass, other than to take

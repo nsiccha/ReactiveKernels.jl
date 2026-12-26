@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2
+
+- The JAX printer, including `ProceduresJAX` and the translations for
+  AbstractFFTs, FourierTools, SpecialFunctions and Statistics, lives here.
+  Load this package before calling `jax_source` or `jax_driver` with
+  ReactiveKernels 0.2.384 or later. The translation interface is unchanged.
+
 ## 0.1.1
 
 - Exports `jax_driver`, `jax_has_checks` and `jax_requirements`. Needs ReactiveKernels

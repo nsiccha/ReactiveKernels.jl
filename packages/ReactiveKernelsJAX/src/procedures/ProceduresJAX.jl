@@ -1,5 +1,5 @@
 """
-    ReactiveKernels.ProceduresJAX
+    ReactiveKernelsJAX.ProceduresJAX
 
 A [`Procedure`](@ref ReactiveKernels.Procedures.Procedure) as one Python
 function that JAX can `jit` and `vmap`: [`jax_function`](@ref), with the few
@@ -9,14 +9,16 @@ JAX runs no statements. A branch is `jax.lax.cond` or `jax.lax.switch`, a
 counted loop `jax.lax.fori_loop`, a `while` `jax.lax.while_loop` and a loop
 whose passes are independent `jax.vmap`, each over the names the step threads,
 so this printer does not use the walk of the targets that run one statement
-after another. It reads only what `Procedures` exports.
+after another. It reads what `Procedures` exports, and how the
+passes of a loop touch an array.
 """
 module ProceduresJAX
 
 using ..Procedures
+import ..Procedures: NOT_YET, PERHAPS, _after_replacing, _touching
 import ..Procedures: first_blanks, waiting_phases, _count_site, _least_count
-import ..ReactiveKernels: _JAX_ANY_ACTIVE, _any_of, _each, _sum_of, _symbol_haskey, _symbol_in, _unique, _vector, _zip
-import ..ReactiveKernels: Emission, JAXTarget, jax_driver
+import ..ReactiveKernelsJAX: _JAX_ANY_ACTIVE, _any_of, _each, _sum_of, _symbol_haskey, _symbol_in, _unique, _vector, _zip
+import ..ReactiveKernelsJAX: Emission, JAXTarget, jax_driver
 
 export jax_function, jax_prelude, jax_static, jax_driver
 

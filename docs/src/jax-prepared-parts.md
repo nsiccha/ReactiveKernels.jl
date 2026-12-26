@@ -7,7 +7,7 @@ alone. Since 0.2.317 it also runs the data-only part of a statement that reads
 a parameter as well:
 
 ```@example prepared_parts
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 
 @kernel lognormal(b::Vector{Float64}, X::Matrix{Float64}, y::Vector{Float64}) = begin
     total = -sum(abs2, log.(y) .- X * b) / 2

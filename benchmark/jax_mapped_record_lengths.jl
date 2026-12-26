@@ -5,9 +5,9 @@
 # Python/JAX. RK 0.1.295 raised `JAXEmissionError: a ragged array without its
 # lengths` for both spellings; the native value and ordinary reverse gradient
 # are the reference. The permanent compiler regression is
-# test/test_jax_mapped_records.jl.
+# packages/ReactiveKernelsJAX/test/test_jax_mapped_records.jl.
 using ReactiveKernels, Enzyme, Test
-include(joinpath(@__DIR__, "..", "test", "jax_python.jl"))
+include(joinpath(@__DIR__, "..", "packages", "ReactiveKernelsJAX", "test", "jax_python.jl"))
 
 @traceable function sum_columns(values)
     result = similar(first(values), Float64)

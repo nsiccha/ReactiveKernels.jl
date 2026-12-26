@@ -2333,7 +2333,7 @@ function expressible(plan)
     while true
         avoided = Set(r.id for r in plan.recipes if r.cost < last_resort && reads_own_outputs(plan, r))
         isempty(avoided) && return plan
-        graph = RK._jax_graph_copy(plan.graph)
+        graph = RK._emission_graph_copy(plan.graph)
         map!(graph.recipes, graph.recipes) do r
             r.id in avoided || return r
             RK.Recipe(r.id, r.inputs, r.outputs, r.op, last_resort, r.cse_key, r.effectful, r.source)

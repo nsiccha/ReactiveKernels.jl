@@ -16,7 +16,7 @@ ReactiveKernelsFlatPPLSpecialFunctionsExt = "SpecialFunctions"
 
 [compat]
 LogExpFunctions = "0.3.6, 1.0.2"
-ReactiveKernels = "0.2.379"
+ReactiveKernels = "0.2.384"
 SpecialFunctions = "2"
 julia = "1.10"
 

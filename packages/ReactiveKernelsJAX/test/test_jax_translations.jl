@@ -2,7 +2,7 @@ using ReactiveKernels
 using Test
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
-include(joinpath(@__DIR__, "..", "examples", "jax_translations.jl"))
+include(joinpath(@__DIR__, "..", "..", "..", "examples", "jax_translations.jl"))
 
 jax_mapped_plain(x) = JAXTranslationExample.triple(x)
 @traceable jax_mapped_recorded(x) = JAXTranslationExample.triple(x)
@@ -78,7 +78,7 @@ end
         mktempdir() do dir
             path = joinpath(dir, "matrix_model.py")
             write(path, host)
-            consumer = joinpath(@__DIR__, "..", "examples", "jax_translations.py")
+            consumer = joinpath(@__DIR__, "..", "..", "..", "examples", "jax_translations.py")
             @test rk_jax_passes(`$consumer $path`)
         end
         for M in (A, [0.2;;], [0.1 0.2 0.0; 0.0 -0.1 0.3; -0.2 0.0 0.1])

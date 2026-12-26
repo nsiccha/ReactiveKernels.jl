@@ -1,6 +1,6 @@
 # AbstractFFTs' one-dimensional transforms in `cpp_source` (`packages/ReactiveKernelsCpp/src/cpp_fft.jl`,
-# through the vendored pocketfft header) and `jax_source` (`src/jax_fft.jl`,
-# through `jnp.fft`), and their generated native and C++ derivatives.
+# through the vendored pocketfft header), and their generated native and C++
+# derivatives.
 #
 # Derivatives. Each transform is linear, so its tangent is the same transform
 # of the direction and its cotangent another transform of the covector. Each
@@ -26,11 +26,10 @@
 # Native source lowering selects these owned callables for dense vectors of
 # Float32/Float64 or their complex counterparts. The generic Enzyme adapter
 # runs the same graph cuts as C++; no rule is attached to AbstractFFTs.
-# JAX keeps `jnp.fft`'s derivatives.
 module ReactiveKernelsAbstractFFTsExt
 
 using ReactiveKernels
-using ReactiveKernels: _JaxContext, _PyVal, _fourier_weight
+using ReactiveKernels: _fourier_weight
 using ReactiveKernels: _plain_rfft, _plain_irfft, _plain_brfft, _plain_fft, _plain_ifft, _plain_bfft
 import AbstractFFTs
 
@@ -142,14 +141,6 @@ for (f, kind) in _KINDS
             @inline ReactiveKernels.$native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $real_rule(x)
         end
     end
-end
-
-# `jax_source` translates each transform, as authored and as native lowering
-# names it, through `jnp.fft`.
-for kind in ReactiveKernels.Emission.FOURIER_KINDS,
-        f in (:(AbstractFFTs.$kind), :(ReactiveKernels.$(Symbol(:_native_, kind))))
-    @eval ReactiveKernels._jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal}) =
-        ReactiveKernels._jax_fft(ctx, $(QuoteNode(kind)), args)
 end
 
 end

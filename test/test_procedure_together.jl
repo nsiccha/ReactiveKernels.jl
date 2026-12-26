@@ -3,6 +3,7 @@ module ProcedureTogetherTests
 # Loops whose passes `run_together` lets a target run together: the results of
 # the plain loop on every target, and the reason for each loop it leaves.
 
+import ReactiveKernelsJAX
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using Test

@@ -7,7 +7,7 @@ using ReactiveKernels, LinearAlgebra
 using Test  # the JAX test helper reports a missing interpreter through it
 # The fleet's CPU build of JAX, unless the caller names another interpreter.
 haskey(ENV, "RK_JAX_PYTHON") || (ENV["RK_JAX_PYTHON"] = "kb-jax-python")
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include(joinpath(pkgdir(ReactiveKernels), "packages", "ReactiveKernelsJAX", "test", "jax_python.jl"))
 
 @kernel padded_row_minus_matrix(a::Float64, X::Vector{Vector{Float64}}, M::Matrix{Float64}) = begin
     lp = plate(X, Ref(M)) do xr, Ms

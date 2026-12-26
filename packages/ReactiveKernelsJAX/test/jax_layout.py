@@ -241,7 +241,7 @@ else:
     raise AssertionError("an error other than memory exhaustion must be raised")
 
 
-example = Path(__file__).resolve().parents[1] / "examples" / "jax_plate_layout.py"
+example = Path(__file__).resolve().parents[3] / "examples" / "jax_plate_layout.py"
 example_functions = runpy.run_path(str(example))
 tune_gradient = example_functions["tune_gradient"]
 raw = {"xs": [np.array([1.0, 2.0]), np.array([3.0])]}

@@ -2,7 +2,7 @@ using ReactiveKernels, OrdinaryDiffEqBDF, OrdinaryDiffEqLowOrderRK,
     SciMLBase, SciMLSensitivity, Enzyme, Test
 using DifferentiationInterface: AutoEnzyme, gradient
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
-    include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+    include(joinpath(@__DIR__, "jax_python.jl"))
 
 # The emitted module solves ODEs with diffrax; the parity checks need it in
 # the `RK_JAX_PYTHON` environment (`pip install diffrax`).

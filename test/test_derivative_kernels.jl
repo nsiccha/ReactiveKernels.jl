@@ -11,8 +11,8 @@ module DerivativeKernelTests
 using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, LinearAlgebra, Test
 import ReactiveKernelsJS
 using ReactiveKernels.Procedures: Procedure, Call, Repeat, External, Mapped, interpret, output_types
-using ReactiveKernels.ProceduresJAX: jax_function, jax_prelude
-include("jax_python.jl")
+using ReactiveKernelsJAX.ProceduresJAX: jax_function, jax_prelude
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 include("cpp_test_helpers.jl")
 
 # The energy of a spring of stiffness `s` between the points `a` and `b`.

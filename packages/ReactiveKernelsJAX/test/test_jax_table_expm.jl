@@ -2,7 +2,7 @@ module JAXTableExpmTests
 
 using ReactiveKernels, Test
 include("jax_python.jl")
-include(joinpath(@__DIR__, "..", "examples", "jax_translations.jl"))
+include(joinpath(@__DIR__, "..", "..", "..", "examples", "jax_translations.jl"))
 
 # A recurrence whose step reads a shared record table and takes a matrix
 # exponential only where its closed form has a removable singularity: the

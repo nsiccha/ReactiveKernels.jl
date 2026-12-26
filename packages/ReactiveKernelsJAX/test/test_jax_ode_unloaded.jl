@@ -2,6 +2,7 @@
 # environment has none): a call names what to load, and `jax_source`, which
 # needs no Julia solver, still translates code calling them. With the solvers,
 # `test_jax_ode.jl` (PPLExamples) checks the emitted solve against native.
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 
 _jax_unloaded_decay(t, y, k) = -k .* y

@@ -1,7 +1,7 @@
 module CppFFTTests
 
 # AbstractFFTs' one-dimensional transforms and complex numbers in emitted C++
-# (packages/ReactiveKernelsCpp/src/cpp_fft.jl, packages/ReactiveKernelsCpp/src/cpp_complex.jl) and in JAX (src/jax_fft.jl). Each
+# (packages/ReactiveKernelsCpp/src/cpp_fft.jl, packages/ReactiveKernelsCpp/src/cpp_complex.jl) and in JAX (packages/ReactiveKernelsJAX/src/jax_fft.jl). Each
 # emitted kernel is compiled in both runtimes and compared with the native
 # `prepare` of the same kernel, FFTA computing the transforms. Static Enzyme
 # runs when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin of libEnzyme
@@ -15,7 +15,7 @@ import AbstractFFTs
 using AbstractFFTs: rfft, irfft, brfft, fft, ifft, bfft
 include("cpp_test_helpers.jl")
 
-isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+isdefined(@__MODULE__, :rk_jax_available) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "..", "packages", "ReactiveKernelsCpp", "test", "exported_c_symbols.jl"))
 
 # EpiNow2's convolution with a symmetric kernel: O(n log n) through the

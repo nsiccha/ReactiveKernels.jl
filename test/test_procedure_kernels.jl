@@ -2,6 +2,7 @@ module ProcedureKernelTests
 
 # A kernel as a callee of a procedure, and a procedure as one kernel.
 
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp
 using ReactiveKernels.Procedures
 using Test

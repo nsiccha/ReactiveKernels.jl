@@ -1,4 +1,5 @@
 module JAXNamedHelpersTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test, TOML, LinearAlgebra
 include(joinpath(@__DIR__, "jax_python.jl"))
 
@@ -88,7 +89,7 @@ docstring(text, name) = split(split(text, "def " * name * "(")[2], "\"\"\"")[2]
     # The test runner can already have loaded REPL, which supplies the
     # interactive doc lookup on recent Julia versions.
     script = raw"""
-        using ReactiveKernels
+        using ReactiveKernels, ReactiveKernelsJAX
         @kernel draw(key::Int64, position::Int64) = begin
             z = random_normal(random_fold(key, position), 0)
         end
@@ -236,17 +237,17 @@ end
     @test own(Base.PkgId(Base.uuid5(id.uuid, "ReactiveKernelsPPLNewExt"), "ReactiveKernelsPPLNewExt"))
     @test !own(Base.PkgId(Base.UUID("5f3a6a52-6b3e-4d1c-9a51-7f6e0c2b9d41"), "ReactiveKernelsLookalike"))
     @test !own(Base.PkgId("Main"))
-    @test ReactiveKernels._jax_internal_module(ReactiveKernels)
+    @test ReactiveKernelsJAX._jax_internal_module(ReactiveKernels)
     for ext in keys(projects[1]["extensions"])
         m = Base.get_extension(ReactiveKernels, Symbol(ext))
-        m === nothing || @test ReactiveKernels._jax_internal_module(m)
+        m === nothing || @test ReactiveKernelsJAX._jax_internal_module(m)
     end
     # Julia's own functions are internal; a dependency's and an authored
     # helper of this test are not.
-    @test ReactiveKernels._jax_internal_function(+)
-    @test ReactiveKernels._jax_internal_function(LinearAlgebra.dot)
-    @test !ReactiveKernels._jax_internal_module(ReactiveKernels.OutputSignatures)
-    @test !ReactiveKernels._jax_internal_function(named_mean)
+    @test ReactiveKernelsJAX._jax_internal_function(+)
+    @test ReactiveKernelsJAX._jax_internal_function(LinearAlgebra.dot)
+    @test !ReactiveKernelsJAX._jax_internal_module(ReactiveKernels.OutputSignatures)
+    @test !ReactiveKernelsJAX._jax_internal_function(named_mean)
 end
 
 end

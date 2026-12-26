@@ -118,10 +118,13 @@ struct LaterStyle <: Base.Broadcast.AbstractArrayStyle{1} end
 end
 """
 
-# The code that prints JAX: this package's own image holds none of it, so these
+# The JAX package compiles its printer on first use, so these
 # three texts compile what is tested. A package that defines one of these methods
 # must drop none of it.
 const _JAX_PROBE = raw"""
+import ReactiveKernelsJAX
+push!(OWNERS, ReactiveKernelsJAX)
+@assert rk_owned(first(methods(ReactiveKernelsJAX._jax_error)))
 RK.jax_source(guard_text; want = :total)
 # Rows of different lengths and records, with `prepare_data` for the data.
 @kernel guard_rows(rows::Vector{Vector{Float64}}, weight::Vector{Float64}, group::Vector{Int64}) = begin
@@ -160,10 +163,10 @@ count_drops([
     # BayesianRegressionModels names its components so.
     "JAX, nameof" => :(Base.nameof(::typeof(later_function)) = :later),
     "JAX, parentmodule" => :(Base.parentmodule(::typeof(later_function)) = Main),
-    "JAX, special function" => :(RK._jax_elementwise(::typeof(later_function)) = "later"),
-    # `ReactiveKernelsStatisticsExt`, which any package that loads Statistics brings.
+    "JAX, special function" => :(ReactiveKernelsJAX.elementwise(::typeof(later_function)) = "later"),
+    # `ReactiveKernelsJAXStatisticsExt`, which any package that loads Statistics brings.
     "JAX, Statistics quantile" =>
-        :(RK._jax_call(ctx::RK._JaxContext, ::typeof(later_function), args::Vector{RK._PyVal}, kw) = nothing),
+        :(ReactiveKernelsJAX.call(ctx::ReactiveKernelsJAX.Context, ::typeof(later_function), args::Vector{ReactiveKernelsJAX.Operand}, kw) = nothing),
     "JAX, StaticArrays length, by type" => :(Base.length(::Type{LaterVector}) = 0),
     "JAX, StaticArrays convert" => :(Base.convert(::Type{Array{T}}, ::LaterVector) where {T} = T[]),
     "JAX, StaticArrays convert(Array)" =>

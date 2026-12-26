@@ -1,4 +1,5 @@
 module JAXFlatProvenanceTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test, Enzyme
 include("jax_python.jl")
 
@@ -146,7 +147,7 @@ end
                Y = [isodd(i) ? collect(1.0:(i % 6)) : Float64[i] for i in 1:17])]
     have = (:a, :picks, :X, :Y)
     functions = (flat = :flat, total = :total)
-    region = ReactiveKernels._JaxSourceRegion(:combine_rows, collect(have), [:records],
+    region = ReactiveKernelsJAX.SourceRegion(:combine_rows, collect(have), [:records],
         Dict(:records => :combined), "Combine the selected rows.")
     options = (; have, functions, source_regions = [region])
     src = jax_source(broadcast_rows; options..., data = first(data))

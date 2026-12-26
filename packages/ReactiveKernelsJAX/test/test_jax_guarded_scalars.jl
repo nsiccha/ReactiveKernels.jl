@@ -1,4 +1,5 @@
 module JAXGuardedScalarTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include("jax_python.jl")
 
@@ -228,25 +229,25 @@ end
     # values: a static count left behind would make a later check on values
     # look static, and a padded plate would reorder its rows around it.
     RK = ReactiveKernels
-    ctx = RK._JaxContext(RK._JaxModule(), RK._JaxScope(), nothing, Main, Dict{Symbol,RK._PyVal}(), nothing)
-    mark = RK._jax_effects_mark()
-    emitted = RK._jax_scratch_effects(ctx) do probe
-        RK._JAX_EFFECTS[] += 2
-        RK._JAX_STATIC_EFFECTS[] += 1
+    ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(), ReactiveKernelsJAX._JaxScope(), nothing, Main, Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
+    mark = ReactiveKernelsJAX._jax_effects_mark()
+    emitted = ReactiveKernelsJAX._jax_scratch_effects(ctx) do probe
+        ReactiveKernelsJAX._JAX_EFFECTS[] += 2
+        ReactiveKernelsJAX._JAX_STATIC_EFFECTS[] += 1
     end
     @test emitted == 2
-    @test RK._jax_effects_mark() == mark
-    @test RK._jax_ordered_effects_since(mark) == 0
+    @test ReactiveKernelsJAX._jax_effects_mark() == mark
+    @test ReactiveKernelsJAX._jax_ordered_effects_since(mark) == 0
 end
 
 @testset "a probe reads the helpers written so far and keeps its own to itself" begin
     # The copy of the module has the keys of every kind that name a helper.
     RK = ReactiveKernels
-    mod = RK._JaxModule()
+    mod = ReactiveKernelsJAX._JaxModule()
     known = (:layout, (:helper, "_rk_one"), ("two", Float64), Float64)
     foreach(k -> mod.helper_names[k] = string(k), known)
-    ctx = RK._JaxContext(mod, RK._JaxScope(), nothing, Main, Dict{Symbol,RK._PyVal}(), nothing)
-    RK._jax_scratch_effects(ctx) do probe
+    ctx = ReactiveKernelsJAX.Context(mod, ReactiveKernelsJAX._JaxScope(), nothing, Main, Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
+    ReactiveKernelsJAX._jax_scratch_effects(ctx) do probe
         @test all(k -> probe.mod.helper_names[k] == string(k), known)
         probe.mod.helper_names[(:helper, "_rk_two")] = "_rk_two"
     end
@@ -257,12 +258,12 @@ end
 # A package names its function's helper, or gives its source, with any string type.
 twice_shifted(x) = 2x + 1
 thrice(x) = 3x
-ReactiveKernels._jax_elementwise(::typeof(twice_shifted)) =
+ReactiveKernelsJAX.elementwise(::typeof(twice_shifted)) =
     "_example_twice_shifted" => strip("""
 def _example_twice_shifted(x):
     return 2 * x + 1
 """)
-ReactiveKernels._jax_elementwise(::typeof(thrice)) = strip(" jnp.example_thrice ")
+ReactiveKernelsJAX.elementwise(::typeof(thrice)) = strip(" jnp.example_thrice ")
 @kernel package_strings(x::Float64) = begin
     y::Float64 = twice_shifted(x) + thrice(x)
 end

@@ -1,4 +1,5 @@
 module JAXGatheredCheckTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include("jax_python.jl")
 
@@ -85,9 +86,9 @@ reports(text) = count("_rk_check(", text)
     text = string(entries_source)
     @test count("_rk_check((holds", text) == 1
     @test first(findfirst("_rk_check((holds", text)) < first(findfirst("if _entry == ", text))
-    @test ReactiveKernels._jax_returns(["if a:", "    if b:", "        return c"])
-    @test !ReactiveKernels._jax_returns(["if a:", "    def f(b):", "        return b", "    c = f(a)"])
-    @test ReactiveKernels._jax_returns(["if a:", "    def f(b):", "        return b", "    return f(a)"])
+    @test ReactiveKernelsJAX._jax_returns(["if a:", "    if b:", "        return c"])
+    @test !ReactiveKernelsJAX._jax_returns(["if a:", "    def f(b):", "        return b", "    c = f(a)"])
+    @test ReactiveKernelsJAX._jax_returns(["if a:", "    def f(b):", "        return b", "    return f(a)"])
     # The other modes read nothing on the host, and keep each check.
     for mode in (:checkify, :debug_check)
         other = string(jax_source(gathered; have = (:x, :y, :w), want = :total, runtime_checks = mode))

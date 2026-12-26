@@ -3902,8 +3902,6 @@ function _jax_split_statements(p::Plan, owned::Set{ValueId}, excluded::Set{Int},
     end
     length(recipes) == length(p.recipes) ? p : _partial_subplan(p, p.have, p.want, recipes)
 end
-_jax_graph_copy(g::Graph) = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-                                  g.version, nothing, copy(g.checks))
 _jax_on_graph(p::Plan, g::Graph) =
     Plan(g, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
 
@@ -3920,7 +3918,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                             cells = Dict{Int,Set{Int}}(), host_constants = Set{Int}(),
                             layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}(),
                             helper_names = _AnyTable())
-    g = _jax_graph_copy(first(plans).second[1].graph)
+    g = _emission_graph_copy(first(plans).second[1].graph)
     split = Dict{Int,Any}()
     plans = [fname => (_jax_split_statements(_jax_on_graph(p, g),
                            Set{ValueId}(canon_id(g, v.id) for v in p.have if _symbol_in(v.name, data_ports)), excluded,
@@ -4031,7 +4029,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                     types[canon_id(body.graph, port.id)] = iterated ? eltype(T) : _jax_unref(T)
                 end
                 if layout !== :chains && isempty(body.checks)
-                    whole = _jax_on_graph(body, _jax_graph_copy(body.graph))
+                    whole = _jax_on_graph(body, _emission_graph_copy(body.graph))
                     parted = _jax_split_statements(whole, bound, refused, types, Dict{Int,Any}();
                                                    label = first(r.outputs).name)
                     if parted !== whole

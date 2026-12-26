@@ -1,6 +1,6 @@
 using ReactiveKernels, Test, Enzyme
 
-isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+isdefined(@__MODULE__, :rk_jax_available) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @traceable function keyword_sum(xs::AbstractVector{T}; scale::T = one(T),
                               shift = scale / 2, count::Integer = length(xs)) where {T}

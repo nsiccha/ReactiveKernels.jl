@@ -31,10 +31,11 @@ semantics. Compatibility examples are isolated from current authoring examples.
 `ReactiveKernelsJAX`, `ReactiveKernelsCpp`, `ReactiveKernelsJS`,
 `ReactiveKernelsWGSL` (WebGPU) and `ReactiveKernelsFlatPPL` each name one
 language ReactiveKernels writes code for. All but the WebGPU one declare what a
-package uses to add a translation of its own. The files of the JAX generator are
-still in the core and move next; the declared names stay. A package that adds translations does so in an
-extension that loads with the back end, so that a change to a printer does not
-rebuild the package.
+package uses to add a translation of its own. Add the back end at the same revision as
+the core and load it before asking for code. For example, `using ReactiveKernels,
+ReactiveKernelsJAX` makes `jax_source` available. A package can put translations
+in an extension that loads with the back end so an edit to the printer leaves
+the rest of that package compiled.
 
 ## ReactiveKernelsDerivatives
 

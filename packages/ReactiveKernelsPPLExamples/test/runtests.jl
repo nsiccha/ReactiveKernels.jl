@@ -34,7 +34,7 @@ include(joinpath(@__DIR__, "..", "..", "..", "test", "run_files.jl"))
 
 const FILES = [
     "../../../test/test_native_ode.jl",
-    "../../../test/test_jax_ode.jl",
+    "../../ReactiveKernelsJAX/test/test_jax_ode.jl",
     "../../ReactiveKernelsJS/test/test_js_ode.jl",
     "../../ReactiveKernelsCpp/test/test_cpp_ode.jl",
     "test_gp_first_use.jl",

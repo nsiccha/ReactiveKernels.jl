@@ -4,7 +4,7 @@ using ReactiveKernels: js_source, js_run
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: beta_binomial, negative_binomial
 import SpecialFunctions
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
-    include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
+    include(joinpath(@__DIR__, "../../ReactiveKernelsJAX/test/jax_python.jl"))
 
 @kernel _beta_binomial_jax_cells(shapes::Vector{Float64}, ns::Vector{Int}, ys::Vector{Int}) = begin
     terms = plate(ns, ys) do n, y

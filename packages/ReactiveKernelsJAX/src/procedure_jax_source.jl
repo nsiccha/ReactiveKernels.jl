@@ -48,8 +48,8 @@ end
 
 A method made of kernels as one Python module with the function
 `name(inputs...)`, for `jax.jit` and `jax.vmap`. The method's loops and
-branches are those of [`Procedures.ProceduresJAX.jax_function`](@ref
-ReactiveKernels.ProceduresJAX.jax_function), and each kernel it calls is what
+branches are those of [`ProceduresJAX.jax_function`](@ref
+ReactiveKernelsJAX.ProceduresJAX.jax_function), and each kernel it calls is what
 `jax_source` makes of it.
 
 `externals` holds a `KernelSpec` for each open call, by name. An open call

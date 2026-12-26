@@ -38,7 +38,7 @@ function _jax_dotted_operands(ex)
     if ex.head === :call
         callee = _broadcast_operator_callee(ex.args[1])
         callee === nothing || return callee, ex.args[2:end]
-        lazy = GlobalRef(@__MODULE__, :_native_broadcasted)
+        lazy = GlobalRef(ReactiveKernels, :_native_broadcasted)
         return ex.args[1] == lazy && length(ex.args) >= 2 ? (ex.args[2], ex.args[3:end]) : nothing
     end
     ex.head === :. && Meta.isexpr(ex.args[end], :tuple) ? (ex.args[1], ex.args[2].args) : nothing

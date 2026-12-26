@@ -15,13 +15,14 @@ module FactorizationFailureTests
 # whose failure is `ArgumentError`, factored by the `_cholesky_lower` that
 # ReactiveKernelsPPL's laws call.
 
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, LinearAlgebra
 import ReactiveKernelsJS
 using ReactiveKernels: FactorizationFailure, NumericalFailure, ODESolveFailure,
     cpp_source, js_source, js_run
 using DifferentiationInterface: AutoEnzyme, gradient
 import Enzyme, Eigen_jll
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 const EIGEN_INCLUDE = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
     isempty(override) ? joinpath(Eigen_jll.artifact_dir, "include", "eigen3") : override
@@ -156,7 +157,7 @@ end
     @test fork != old_fork
     @test jax_requirements(saved) == jax_requirements(source)
     @test jax_requirements(jax_source(plain_square; have = (:x,), want = :total)) == ["jax"]
-    @test ReactiveKernels._jax_text_requirements(ReactiveKernels._JAX_ODE_SOLVE) == ["jax", "diffrax", "equinox"]
+    @test ReactiveKernels._jax_text_requirements(ReactiveKernelsJAX._JAX_ODE_SOLVE) == ["jax", "diffrax", "equinox"]
     pivots = [jax_source(k; have = (:x,), functions = (density = :total, value = :total),
                          rejecting = (:density,)) for k in (thrown_pivot, checked_pivot_density)]
     @test all(s -> occursin("_rk_reject(", string(s)), pivots)

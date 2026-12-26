@@ -6,7 +6,7 @@ using ReactiveKernels: DistributionParameterFailure, NumericalFailure, js_source
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     _checked_distribution_parameter, _checked_trial_distribution_parameter
 import DifferentiationInterface as DI, Enzyme
-include("../../../test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 # A trial argument and a fixed argument of the same law must be checked
 # independently. Keep the arithmetic simple to isolate the two guards.

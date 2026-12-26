@@ -6,7 +6,7 @@ module JAXCellLKJTailAcceptance
 using Test, LinearAlgebra, ReactiveKernels, ReactiveKernelsPPL
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
-include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+include(joinpath(pkgdir(ReactiveKernels), "packages", "ReactiveKernelsJAX", "test", "jax_python.jl"))
 const PPL_TEST = joinpath(pkgdir(ReactiveKernelsPPL), "test")
 include(joinpath(PPL_TEST, "jax_ppl_data.jl"))
 include(joinpath(PPL_TEST, "jax_cell_lkj_fixture.jl"))

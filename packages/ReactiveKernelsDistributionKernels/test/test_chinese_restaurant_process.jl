@@ -6,7 +6,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     chinese_restaurant_process, chinese_restaurant_process_logdensity
 import Enzyme, SpecialFunctions
 import DifferentiationInterface as DI
-include("../../../test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 include("../../../test/cpp_test_helpers.jl")
 
 @kernel crp_density(alpha::Float64, observed::Vector{Int}, n::Int) = begin

@@ -10,6 +10,7 @@ module JAXNestedSourceOpTests
 # "a prepared kernel of 0 inputs called with 3" and the second with "the loop
 # range ... has no JAX translation" (snag jax-source-a-pre-0239076f:
 # PreWarmupHMC's first-step search over a chart's frame density).
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include("jax_python.jl")
 
@@ -158,10 +159,10 @@ end
     RK = ReactiveKernels
     copy = RK._embedded_execution_copy(prepare(jn_two; want = (:lp, :gx)))
     @test copy.plan === RK._EXECUTION_PLAN
-    ctx = RK._JaxContext(RK._JaxModule(), RK._JaxScope(), nothing, Main,
-                         Dict{Symbol,RK._PyVal}(), nothing)
-    args = [RK._PyVal("s", Float64, false), RK._PyVal("x", Vector{Float64}, false)]
-    @test_throws r"embedded prepared kernel for `lp, gx` \(called with 2 arguments\) is an execution copy" RK._jax_call_positional(
+    ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(), ReactiveKernelsJAX._JaxScope(), nothing, Main,
+                         Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
+    args = [ReactiveKernelsJAX.Operand("s", Float64, false), ReactiveKernelsJAX.Operand("x", Vector{Float64}, false)]
+    @test_throws r"embedded prepared kernel for `lp, gx` \(called with 2 arguments\) is an execution copy" ReactiveKernelsJAX.translate_positional(
         ctx, copy, args)
 end
 

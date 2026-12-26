@@ -1,4 +1,5 @@
 module StraightRuleGraphTests
+import ReactiveKernelsJAX
 using Test, ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     _gamma_beyond_logpdf, _log1mexp_negexp, _standard_normal_logcdf
@@ -6,7 +7,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
 # A derivative rule's helpers are shared by every call site, so a source
 # backend runs the rule's argument checks where it is called. It can do that
 # for the checks that stand before every operation of a cut
-# (`ReactiveKernels._jax_rule_entry_checks`). A cut with a lazy branch of its
+# (`ReactiveKernelsJAX._jax_rule_entry_checks`). A cut with a lazy branch of its
 # own is compiled as one region with the checks inside, and `jax_source` then
 # refuses the rule under a condition that depends on data ("a throw that
 # depends on data has no JAX translation"). The Gamma law's tail rule, the
@@ -47,7 +48,7 @@ end
             ("rk_expm1", rk_expm1, straight_expm1_cells))
         _, _, inputs, primal, cuts = typeof(rule).parameters
         @testset "every cut checks its arguments first" for spec in (primal, cuts...)
-            @test length(ReactiveKernels._jax_rule_entry_checks(spec)) == length(inputs)
+            @test length(ReactiveKernelsJAX._jax_rule_entry_checks(spec)) == length(inputs)
         end
         # Emission alone needs no Python.
         source = string(jax_source(cells; have = (:xs, :t), want = :total))

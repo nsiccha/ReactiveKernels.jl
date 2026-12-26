@@ -13,13 +13,14 @@ Base.Experimental.@optlevel 0
 # `packages/ReactiveKernelsCpp`, `no allocation` to `test_procedure_single.jl`. The column `jax` needs a Python with JAX
 # (`RK_JAX_PYTHON`); without one it is not compared.
 
+import ReactiveKernelsJAX
 using ReactiveKernels
 using ReactiveKernels.Procedures
-using ReactiveKernels.ProceduresJAX
+using ReactiveKernelsJAX.ProceduresJAX
 using Test
 
-include("procedure_cases.jl")
-include("procedure_jax_runs.jl")
+include(joinpath(@__DIR__, "..", "..", "..", "test", "procedure_cases.jl"))
+include(joinpath(@__DIR__, "..", "..", "..", "test", "procedure_jax_runs.jl"))
 
 function julia_run(p)
     f = Core.eval(Module(:ProcedureTableScope), julia_function(p))
@@ -108,7 +109,7 @@ function jax_check(cases)
     numbers = map(cases) do d
         p = d.procedure
         text, _, returns_error = try
-            ReactiveKernels.ProceduresJAX.printed_function(p; name = :procedure)
+            ReactiveKernelsJAX.ProceduresJAX.printed_function(p; name = :procedure)
         catch e
             e isa ProcedureError || rethrow()
             return nothing

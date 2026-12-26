@@ -5,6 +5,7 @@
 # benchmark points, and the parameter layout to `inputs.json`.
 #
 #     julia --project=ENV benchmark/jax_censored_lanes/emit.jl OUT [ROWS] [CENSORED]
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsPPL, Random
 import Enzyme
 using DifferentiationInterface: AutoEnzyme, gradient

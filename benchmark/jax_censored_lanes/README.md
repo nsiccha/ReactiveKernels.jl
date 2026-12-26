@@ -9,7 +9,7 @@ incomplete-beta continued fraction ran on every row although only the
 censored rows take it.
 
 `jax_source` with `data` now partitions such a plate by its data-only
-branches (`src/jax_lanes.jl`): `prepare_data` returns each decision pattern's
+branches (`packages/ReactiveKernelsJAX/src/jax_lanes.jl`): `prepare_data` returns each decision pattern's
 cells, and the functions run one `vmap` per pattern, so the tail runs only
 on the censored rows.
 

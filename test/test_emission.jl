@@ -1,5 +1,6 @@
 module TestEmission
 
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp, Test
 import ReactiveKernelsJS
 using ReactiveKernels.Emission
@@ -92,7 +93,7 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         @test python_identifier(used, Symbol("2a!")) == "v_2a"
         @test python_parameter(used, :_y) == "_y"          # an identifier keeps its spelling
         @test python_parameter(used, :class) == "class_"
-        @test RK._jax_identifier === python_identifier
+        @test ReactiveKernelsJAX._jax_identifier === python_identifier
     end
     @testset "requests" begin
         # A target of another package answers through the one entry function.
@@ -122,8 +123,8 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         @test Base.return_types(jax_source, Tuple{KernelSpec}) == [JAXSource]
     end
     # The private names of the JAX files forward for packages that use them.
-    @test RK._translate_in_latest_world === in_latest_world
-    @test RK._jax_internal_function === is_internal_function
+    @test ReactiveKernelsJAX._translate_in_latest_world === in_latest_world
+    @test ReactiveKernelsJAX._jax_internal_function === is_internal_function
 end
 
 end

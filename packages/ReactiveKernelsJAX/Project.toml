@@ -1,17 +1,56 @@
 name = "ReactiveKernelsJAX"
 uuid = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.1"
+version = "0.1.2"
 
 [deps]
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+
+[weakdeps]
+AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
+FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+
+[extensions]
+ReactiveKernelsJAXAbstractFFTsExt = "AbstractFFTs"
+ReactiveKernelsJAXFourierToolsExt = ["FourierTools", "AbstractFFTs"]
+ReactiveKernelsJAXSpecialFunctionsExt = "SpecialFunctions"
+ReactiveKernelsJAXStatisticsExt = "Statistics"
 
 [compat]
-ReactiveKernels = "0.2.308"
+AbstractFFTs = "1"
+Bessels = "0.2"
+CategoricalArrays = "0.10, 1"
+DifferentiationInterface = "0.7"
+Distributions = "0.25"
+Enzyme = "0.13"
+FourierTools = "0.5.2"
 julia = "1.10"
+LogExpFunctions = "0.3.6, 1.0.2"
+ReactiveKernels = "0.2.384"
+ReactiveKernelsDistributionKernels = "0.1"
+ReactiveKernelsPPL = "0.2.152"
+SpecialFunctions = "2"
 
 [extras]
+AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
+Bessels = "0e736298-9ec6-45e8-9647-e4fc86a2fe38"
+CategoricalArrays = "324d7699-5711-5eae-9e2f-1d82baa6b597"
+DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
+Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
+ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
+SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [targets]
-test = ["Test"]
+test = ["AbstractFFTs", "Bessels", "CategoricalArrays", "DifferentiationInterface", "Distributions", "Enzyme", "FourierTools", "Random", "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPL", "SpecialFunctions", "Statistics", "TOML", "Test"]

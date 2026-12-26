@@ -1,3 +1,4 @@
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
@@ -59,9 +60,9 @@ end
     have = (:z, :s, :PHI, :g, :w)
     native = prepare(jax_grouped_rowdot; have, want = :total)
     cases = grouped_rowdot_cases()
-    region = ReactiveKernels._JaxSourceRegion(:grouped_term, [:z, :s, :PHI, :g], [:value, :rows],
+    region = ReactiveKernelsJAX.SourceRegion(:grouped_term, [:z, :s, :PHI, :g], [:value, :rows],
         Dict(:value => :value, :rows => :rows), "A grouped term.")
-    for regions in (ReactiveKernels._JaxSourceRegion[], [region]), layout in (:default, :padded, :chains)
+    for regions in (ReactiveKernelsJAX.SourceRegion[], [region]), layout in (:default, :padded, :chains)
         options = layout === :default ? (;) : (; plate_layout = layout)
         src = jax_source(jax_grouped_rowdot; have, want = :total, data = have[2:end],
                          source_regions = regions, options...)
@@ -247,7 +248,7 @@ print(out)
 
 @testset "Only groups averaging 16 rows or more are read in blocks" begin
     if rk_jax_available()
-        script = ReactiveKernels._JAX_ROW_GROUPS * ReactiveKernels._JAX_GROUPED_ROWDOT *
+        script = ReactiveKernelsJAX._JAX_ROW_GROUPS * ReactiveKernelsJAX._JAX_GROUPED_ROWDOT *
                  GROUPED_ROWDOT_PATHS
         @test strip(read(`$RK_JAX_PYTHON -c $script`, String)) ==
               "[(3, True, True), (0, False, True), (0, False, True)]"

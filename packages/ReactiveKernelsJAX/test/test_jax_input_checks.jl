@@ -4,6 +4,7 @@
 # refused by the first read past its end, with a message that names neither the
 # input nor its size (snag `jax-input-check-feb452e9`).
 module JAXInputCheckTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 const RK = ReactiveKernels
 
@@ -12,10 +13,10 @@ isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_pyt
 for name in (:x, :y)
     check, message = Symbol(:jax_input_size_, name), "$name must have n entries"
     @eval $check(v, n) = (length(v) == n || throw(DimensionMismatch($message)); nothing)
-    @eval function RK._jax_function_call(ctx::RK._JaxContext, ::typeof($check), args::Vector{RK._PyVal})
+    @eval function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context, ::typeof($check), args::Vector{ReactiveKernelsJAX.Operand})
         v, n = args
-        same = RK._jax_call(ctx, ==, [RK._jax_call(ctx, length, [v]), n])
-        RK._jax_call(ctx, RK._runtime_check, [same, RK._PyVal(repr($message), DimensionMismatch)])
+        same = ReactiveKernelsJAX.call(ctx, ==, [ReactiveKernelsJAX.call(ctx, length, [v]), n])
+        ReactiveKernelsJAX.call(ctx, RK._runtime_check, [same, ReactiveKernelsJAX.Operand(repr($message), DimensionMismatch)])
     end
 end
 
@@ -102,7 +103,7 @@ jax_input_agrees(native, actual) = false
 jax_input_agrees(native::Float64, actual::Float64) = actual ≈ native
 jax_input_agrees(native::String, actual::String) = occursin(native, actual)
 # Every entry gives the native value, or fails with the native message.
-function jax_input_test(kernel, have, functions, inputs; regions = RK._JaxSourceRegion[])
+function jax_input_test(kernel, have, functions, inputs; regions = ReactiveKernelsJAX.SourceRegion[])
     src = jax_source(kernel; have, functions, source_regions = regions)
     if !rk_jax_available()
         @test_skip "JAX is needed (RK_JAX_PYTHON)"
@@ -127,9 +128,9 @@ at(text, src) = first(something(findfirst(text, src.text), typemax(Int):typemax(
 @testset "jax_source: an input check comes before the reads of its input" begin
     x = collect(1.0:5.0)
     single, joint = (total = :total,), (total = :total, scaled = :scaled)
-    region = RK._JaxSourceRegion(:tail_sum, [:x, :n], [:total], Dict(:total => :value), "The tail's sum.")
+    region = ReactiveKernelsJAX.SourceRegion(:tail_sum, [:x, :n], [:total], Dict(:total => :value), "The tail's sum.")
     @testset "size given: $(keys(functions)), $(length(regions)) regions" for functions in (single, joint),
-            regions in (RK._JaxSourceRegion[], [region])
+            regions in (ReactiveKernelsJAX.SourceRegion[], [region])
         src = jax_input_test(jax_input_tail, (:x, :n), functions, [(x[1:3], 5), (x, 5), (x, 4)]; regions)
         @test count("x must have n entries", src.text) == 1
         isempty(regions) && @test at("x must have n entries", src) < at("range exceeds array bounds", src)

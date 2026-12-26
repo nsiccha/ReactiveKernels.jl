@@ -1,3 +1,4 @@
+import ReactiveKernelsJAX
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, LinearAlgebra, Test
 using Random: Xoshiro, randn!
 import Enzyme

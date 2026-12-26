@@ -1,3 +1,4 @@
+import ReactiveKernelsJAX
 using ReactiveKernels, Test, SpecialFunctions
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
@@ -47,30 +48,30 @@ end
 @testset "jax_source: type checks and oftype" begin
     # Abstract annotations are upper bounds, not exact runtime types. Folding
     # a partially overlapping bound to false would silently select the wrong arm.
-    ctx = ReactiveKernels._JaxContext(ReactiveKernels._JaxModule(),
-        ReactiveKernels._JaxScope(), nothing, @__MODULE__,
-        Dict{Symbol,ReactiveKernels._PyVal}(), nothing)
+    ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(),
+        ReactiveKernelsJAX._JaxScope(), nothing, @__MODULE__,
+        Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
     for (S, T, expected) in ((Float64, Real, true), (Float64, Integer, false),
                              (Real, Number, true), (Real, AbstractString, false),
                              (Union{Float64,Int}, Real, true),
                              (Vector{Float64}, AbstractVector, true),
                              (Type{Float64}, DataType, true),
                              (Type{Vector}, UnionAll, true))
-        x = ReactiveKernels._PyVal("x", S)
-        for t in (ReactiveKernels._jax_type_value(T),
-                  ReactiveKernels._jax_value(ctx, T, :T))
-            value = ReactiveKernels._jax_call(ctx, isa, [x, t])
+        x = ReactiveKernelsJAX.Operand("x", S)
+        for t in (ReactiveKernelsJAX.type_value(T),
+                  ReactiveKernelsJAX._jax_value(ctx, T, :T))
+            value = ReactiveKernelsJAX.call(ctx, isa, [x, t])
             @test value.code == (expected ? "True" : "False")
             @test value.static
         end
     end
     for S in (Real, Any, Union{Float64,Int})
-        @test_throws JAXEmissionError ReactiveKernels._jax_call(ctx, isa,
-            [ReactiveKernels._PyVal("x", S), ReactiveKernels._jax_type_value(Float64)])
+        @test_throws JAXEmissionError ReactiveKernelsJAX.call(ctx, isa,
+            [ReactiveKernelsJAX.Operand("x", S), ReactiveKernelsJAX.type_value(Float64)])
     end
     for T in (Type, DataType, Union{Type{Float32},Type{Float64}})
-        @test_throws JAXEmissionError ReactiveKernels._jax_call(ctx, isa,
-            [ReactiveKernels._PyVal("x", Float64), ReactiveKernels._PyVal("target", T)])
+        @test_throws JAXEmissionError ReactiveKernelsJAX.call(ctx, isa,
+            [ReactiveKernelsJAX.Operand("x", Float64), ReactiveKernelsJAX.Operand("target", T)])
     end
 
     branches = jax_source(jax_type_branches; have = (:x,), want = :value)

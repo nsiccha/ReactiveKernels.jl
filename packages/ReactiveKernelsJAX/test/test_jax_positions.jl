@@ -2,7 +2,7 @@ module JaxPositionsTests
 # `any`, `all`, `argmin`, `argmax`, `findmin` and `findmax` along a dimension in JAX.
 using ReactiveKernels, Test
 include("jax_python.jl")
-include("fixtures/reductions_along_dimension.jl")
+include(joinpath(@__DIR__, "..", "..", "..", "test", "fixtures", "reductions_along_dimension.jl"))
 
 @kernel along_position(x::Matrix{Float64}, i::Int) = begin
     at = argmin(x; dims = 2)[i]

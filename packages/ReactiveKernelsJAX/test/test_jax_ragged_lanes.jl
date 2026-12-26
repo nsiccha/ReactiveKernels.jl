@@ -1,4 +1,5 @@
 module JAXRaggedLaneTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test, Enzyme
 include("jax_python.jl")
 
@@ -38,14 +39,14 @@ end
     # as a plate passes them out (`lengths[index - 1]`), are proven from
     # both prepared arrays; anything else that is not prepared is not.
     let RK = ReactiveKernels
-        ctx = RK._JaxContext(RK._JaxModule(), RK._JaxScope(), nothing, Main, Dict{Symbol,RK._PyVal}(), nothing)
+        ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(), ReactiveKernelsJAX._JaxScope(), nothing, Main, Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
         merge!(ctx.scope.prepared_keys, Dict("bound" => "obs_row_lengths", "loc_lengths" => "loc_rows_lengths",
                                              "which" => "obs_subject"))
-        proof = RK._jax_ragged_counts_proof(ctx, ["bound", "loc_lengths[which - 1]"])
+        proof = ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "loc_lengths[which - 1]"])
         @test (proof, :ragged_counts, ("obs_row_lengths", "loc_rows_lengths", "obs_subject")) in
-              RK._jax_prepared_bounds(ctx.mod)
-        @test RK._jax_ragged_counts_proof(ctx, ["bound", "loc_lengths[other - 1]"]) === nothing
-        @test RK._jax_ragged_counts_proof(ctx, ["bound", "jnp.full((m.shape[0],), m.shape[1])"]) === nothing
+              ReactiveKernelsJAX._jax_prepared_bounds(ctx.mod)
+        @test ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "loc_lengths[other - 1]"]) === nothing
+        @test ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "jnp.full((m.shape[0],), m.shape[1])"]) === nothing
     end
     native = prepare(weighted_rows; have, want = :score)
     if rk_jax_available()
@@ -345,22 +346,22 @@ end
     @test !occursin("_rk_prepare_row_layout", whole.text)
     @test occursin(r"\n\s+if not _rk_ragged_counts_\w+:\n", whole.text)
     let RK = ReactiveKernels
-        ctx = RK._JaxContext(RK._JaxModule(), RK._JaxScope(), nothing, Main, Dict{Symbol,RK._PyVal}(), nothing)
+        ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(), ReactiveKernelsJAX._JaxScope(), nothing, Main, Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
         merge!(ctx.scope.prepared_keys, Dict("bound" => "obs_row_lengths", "which" => "obs_subject"))
         sources = ["base_lengths", "subject", "t_lengths", "subject"]
         ctx.mod.helper_names[(:row_sources, ctx.scope, "plate_lengths[1]")] = sources
-        proof = RK._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[1][which - 1]"])
-        bounds = RK._jax_prepared_bounds(ctx.mod)
+        proof = ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[1][which - 1]"])
+        bounds = ReactiveKernelsJAX._jax_prepared_bounds(ctx.mod)
         layout = only(name for (name, kind, _) in bounds if kind === :row_layout)
         @test (layout, :row_layout, Tuple(sources)) in bounds
         @test (proof, :ragged_counts, ("obs_row_lengths", layout, "obs_subject")) in bounds
         # Read whole, the rows' own prepared sources are the operands.
-        whole_proof = RK._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[1]"])
-        @test (whole_proof, :ragged_counts, ("obs_row_lengths", sources...)) in RK._jax_prepared_bounds(ctx.mod)
+        whole_proof = ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[1]"])
+        @test (whole_proof, :ragged_counts, ("obs_row_lengths", sources...)) in ReactiveKernelsJAX._jax_prepared_bounds(ctx.mod)
         # A selector that is not prepared, and rows no plate recorded, are not proven.
-        @test RK._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[1][other - 1]"]) === nothing
-        @test RK._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[0][which - 1]"]) === nothing
-        @test RK._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[0]"]) === nothing
+        @test ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[1][other - 1]"]) === nothing
+        @test ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[0][which - 1]"]) === nothing
+        @test ReactiveKernelsJAX._jax_ragged_counts_proof(ctx, ["bound", "plate_lengths[0]"]) === nothing
     end
     native = prepare(located_rows; have, want = :score)
     native_whole = prepare(located_whole; have = whole_have, want = :score)

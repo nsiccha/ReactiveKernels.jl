@@ -162,7 +162,7 @@ end
         [([-1, 0, 1, 2], [0.2, 0.7]), (Int[], Float64[]), ([-2, 3], [0.5])])
 end
 
-isdefined(@__MODULE__, :MatrixRecordPlateFixture) || include("fixtures/matrix_record_plate.jl")
+isdefined(@__MODULE__, :MatrixRecordPlateFixture) || include(joinpath(@__DIR__, "..", "..", "..", "test", "fixtures", "matrix_record_plate.jl"))
 
 jax_record_right_field(record) = record.pointwise.b
 

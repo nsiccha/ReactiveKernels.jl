@@ -12,5 +12,5 @@ function rk_owned(m::Method)
     while root ∉ OWNERS && parentmodule(root) !== root
         root = parentmodule(root)
     end
-    root in OWNERS || Base.get_extension(ReactiveKernels, nameof(root)) === root
+    root in OWNERS || any(owner -> Base.get_extension(owner, nameof(root)) === root, OWNERS)
 end

@@ -10,7 +10,7 @@ module CppBaseOperationsTests
 # same inputs, its errors by status (portable) and message (exceptions).
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @traceable g_interp(x) = x > 0 ? x : throw(ArgumentError("need positive, got $x"))
 @traceable g_repeat(n) = sum(repeat(1:n, 2) .* (1:(2n)))

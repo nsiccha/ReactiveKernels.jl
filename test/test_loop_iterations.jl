@@ -9,7 +9,7 @@ module LoopIterationTests
 # hygiene makes it.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, jax_source, compile
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 const BLOCK_LOOP = Expr(:for, Expr(:block, :(i = 1:length(q))), :(s += w * q[i]))
 

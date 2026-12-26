@@ -10,7 +10,7 @@ using ReactiveKernels
 import ReactiveKernelsJS
 using ReactiveKernels: Emission, js_driver, js_run, js_source
 using ReactiveKernels.Procedures
-using ReactiveKernels.ProceduresJAX
+using ReactiveKernelsJAX.ProceduresJAX
 using Test
 
 include("procedure_cases.jl")

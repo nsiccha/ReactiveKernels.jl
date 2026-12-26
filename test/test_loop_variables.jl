@@ -6,7 +6,7 @@ module LoopVariableTests
 # loop. The JAX and C++ of each program give the numbers of `prepare`.
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 const PROGRAMS = Pair{Symbol,Any}[]
 macro program(name, body)

@@ -1,3 +1,4 @@
+import ReactiveKernelsJAX
 using ReactiveKernels, Test, Enzyme
 using LogExpFunctions: log1pexp
 
@@ -205,25 +206,25 @@ end
 @testset "jax_source: static predicates respect operand boundaries" begin
     RK = ReactiveKernels
     for name in ("n", "p", "j", "np", "sp", "ax", "finite", "count")
-        arg = RK._PyVal(name, Int, true)
-        result = RK._jax_typed_result(Bool, [arg], "jnp.isfinite(" * name * ")")
+        arg = ReactiveKernelsJAX.Operand(name, Int, true)
+        result = ReactiveKernelsJAX._jax_typed_result(Bool, [arg], "jnp.isfinite(" * name * ")")
         @test result.static
         @test result.code == "np.isfinite(" * name * ")"
-        special = RK._jax_typed_result(Float64, [arg], "jsp.gammaln(" * name * ")")
+        special = ReactiveKernelsJAX._jax_typed_result(Float64, [arg], "jsp.gammaln(" * name * ")")
         @test special.static
         @test special.code == "ssp.gammaln(" * name * ")"
-        staged = RK._jax_typed_result(Int, [arg], "jax.lax.stop_gradient(" * name * ")")
+        staged = ReactiveKernelsJAX._jax_typed_result(Int, [arg], "jax.lax.stop_gradient(" * name * ")")
         @test !staged.static
     end
     # A shape expression is static even if the array it describes is staged.
     # Mask the whole operand before a shorter argument within it, and never
     # treat text inside a Python string as a backend operation.
-    n = RK._PyVal("n", Int, true)
-    shape = RK._PyVal("jnp.asarray(n).shape[0]", Int, true)
-    @test !RK._jax_stages("n + jnp.asarray(n).shape[0]", [n, shape])
-    @test RK._jax_stages("jnp.log(jnp.asarray(n).shape[0]) + n", [n, shape])
-    @test !RK._jax_stages("'jnp.isfinite(n)' == label", [n])
-    @test !RK._jax_stages("jnp.pi + n", [n])
+    n = ReactiveKernelsJAX.Operand("n", Int, true)
+    shape = ReactiveKernelsJAX.Operand("jnp.asarray(n).shape[0]", Int, true)
+    @test !ReactiveKernelsJAX._jax_stages("n + jnp.asarray(n).shape[0]", [n, shape])
+    @test ReactiveKernelsJAX._jax_stages("jnp.log(jnp.asarray(n).shape[0]) + n", [n, shape])
+    @test !ReactiveKernelsJAX._jax_stages("'jnp.isfinite(n)' == label", [n])
+    @test !ReactiveKernelsJAX._jax_stages("jnp.pi + n", [n])
 end
 
 @testset "jax_source: prepared integer guards preserve values and ordinary AD" begin

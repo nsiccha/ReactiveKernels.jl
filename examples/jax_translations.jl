@@ -2,9 +2,10 @@ module JAXTranslationExample
 
 using ReactiveKernels
 using LinearAlgebra
-const RK = ReactiveKernels
+import ReactiveKernelsJAX as J
 
-# A package owns these Julia functions; its RK extension owns the mappings.
+# A package owns these Julia functions; its extension for ReactiveKernelsJAX owns
+# the mappings.
 function triple(x)
     result = zero(x)
     for _ in 1:3
@@ -13,22 +14,22 @@ function triple(x)
     result
 end
 
-RK._jax_elementwise(::typeof(triple)) = "_example_triple" => """
+J.elementwise(::typeof(triple)) = "_example_triple" => """
 def _example_triple(x):
     return 3 * x
 """
 
 # An ordinary call on an array has its own translation. Here its mathematics
 # happens to be elementwise too, so preserve the input's padded axes as well.
-function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(triple),
-                               args::Vector{RK._PyVal})
-    RK._jax_elementwise_result(triple, args, "3 * (" * only(args).code * ")")
+function J.translate_call(ctx::J.Context, ::typeof(triple),
+                          args::Vector{J.Operand})
+    J.elementwise_result(triple, args, "3 * (" * only(args).code * ")")
 end
 
 matrix_exponential(A::AbstractMatrix) = exp(A)
-function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(matrix_exponential),
-                               args::Vector{RK._PyVal})
-    RK._jax_result(matrix_exponential, args,
+function J.translate_call(ctx::J.Context, ::typeof(matrix_exponential),
+                          args::Vector{J.Operand})
+    J.result(matrix_exponential, args,
                    "jax.scipy.linalg.expm(" * only(args).code * ")")
 end
 

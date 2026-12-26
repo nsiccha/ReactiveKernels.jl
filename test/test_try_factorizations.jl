@@ -13,7 +13,7 @@ module TryFactorizationTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, LinearAlgebra
 using DifferentiationInterface: AutoEnzyme, gradient
 import Enzyme, Eigen_jll
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel try_factor(A::Matrix{Float64}) = begin
     (L, ok) = rk_try_cholesky_lower(A)

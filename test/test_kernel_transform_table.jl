@@ -8,6 +8,7 @@ module KernelTransformTableTests
 # the printed JAX and C++ compute is tested in `test_derivative_kernels.jl`.
 # The transforms of methods have a table of their own: `test_procedure_table.jl`.
 
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp
 using DifferentiationInterface
 import Enzyme

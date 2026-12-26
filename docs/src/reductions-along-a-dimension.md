@@ -11,7 +11,7 @@ finite number stands for a choice that is not allowed. The kernel picks each
 row's cheapest choice and reads another matrix there.
 
 ```@example along
-using ReactiveKernels, ReactiveKernelsCpp
+using ReactiveKernels, ReactiveKernelsJAX, ReactiveKernelsCpp
 @kernel cheapest(cost::Matrix{Float64}, value::Matrix{Float64}) = begin
     allowed = vec(any(isfinite, cost; dims = 2))
     at = argmin(ifelse.(isfinite.(cost), cost, Inf); dims = 2)

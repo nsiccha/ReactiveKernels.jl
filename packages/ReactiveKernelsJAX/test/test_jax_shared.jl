@@ -1,3 +1,4 @@
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include(joinpath(@__DIR__, "jax_python.jl"))
 
@@ -20,9 +21,9 @@ end
 end
 
 @testset "named helpers retain returned ragged positions" begin
-    region = ReactiveKernels._JaxSourceRegion(:ragged_group, [:flag, :rows], [:values],
+    region = ReactiveKernelsJAX.SourceRegion(:ragged_group, [:flag, :rows], [:values],
         Dict(:values => :value), "A ragged value returned by an authored region.")
-    for regions in (ReactiveKernels._JaxSourceRegion[], [region])
+    for regions in (ReactiveKernelsJAX.SourceRegion[], [region])
         src = jax_source(jax_returned_ragged; have = (:flag, :rows), want = :total,
             data = (; rows = [[1.0, 2.0], Float64[], [3.0]]), source_regions = regions)
         @test count(r"(?m)^def jax_ragged_identity\w*\(", src.text) == 1
@@ -52,9 +53,9 @@ jax_returned_record_native(a, xs) =
     sum(2a * x + (a + 1.0) + 4a * x^2 for x in xs; init = 0.0) + (a + 1.0) * 3a
 
 @testset "a record a region returns is read by its field names" begin
-    region = ReactiveKernels._JaxSourceRegion(:record_group, [:a], [:rec],
+    region = ReactiveKernelsJAX.SourceRegion(:record_group, [:a], [:rec],
         Dict(:rec => :value), "A record returned by an authored region.")
-    for regions in (ReactiveKernels._JaxSourceRegion[], [region])
+    for regions in (ReactiveKernelsJAX.SourceRegion[], [region])
         # Two entries: `count` does not demand the record, so the region it
         # calls returns no `value` and the entry must read none of its keys.
         src = jax_source(jax_returned_record; have = (:a, :xs),
@@ -141,14 +142,14 @@ end
     add!(g, b => c, cos)
     p = plan(g; have = x, want = (a, c))
     regions = [
-        ReactiveKernels._JaxSourceRegion(:outer, [:x, :b], [:a, :c],
+        ReactiveKernelsJAX.SourceRegion(:outer, [:x, :b], [:a, :c],
             Dict(:a => :early, :c => :value), "Interleaved outer computation."),
-        ReactiveKernels._JaxSourceRegion(:middle, [:a], [:b],
+        ReactiveKernelsJAX.SourceRegion(:middle, [:a], [:b],
             Dict(:b => :value), "Middle computation.")]
-    schedule = ReactiveKernels._jax_region_schedule(p, regions)
+    schedule = ReactiveKernelsJAX._jax_region_schedule(p, regions)
     @test length(schedule) == 3
     @test all(unit -> unit.region !== nothing, schedule)
-    src = ReactiveKernels._jax_module_source([:kernel => (p, (:a, :c))],
+    src = ReactiveKernelsJAX._jax_module_source([:kernel => (p, (:a, :c))],
         (Float64,), NamedTuple(), "Interleaved regions."; source_regions = regions)
     @test count(r"(?m)^def outer\w*\(", src.text) == 2
     @test count(r"(?m)^def middle\w*\(", src.text) == 1
@@ -280,10 +281,10 @@ jax_joint_alternative(x) = (sin(x), cos(x))
     add!(g; inputs = x, outputs = (a, b), op = jax_joint_alternative, cost = 1.5)
     independent = plan(g; have = x, want = a)
     joint = plan(g; have = x, want = (a, b))
-    @test !ReactiveKernels._jax_compatible_plans(independent, joint)
-    mod = ReactiveKernels._JaxModule()
+    @test !ReactiveKernelsJAX._jax_compatible_plans(independent, joint)
+    mod = ReactiveKernelsJAX._JaxModule()
     bodies, functions = String[], ReactiveKernels.JAXFunction[]
-    ReactiveKernels._jax_functions!(mod, bodies, functions,
+    ReactiveKernelsJAX._jax_functions!(mod, bodies, functions,
         [:independent => (independent, :a), :joint => (joint, (:a, :b))], (Float64,))
     @test length(bodies) == 2
     @test [f.name for f in functions] == ["independent", "joint"]
@@ -349,9 +350,9 @@ end
     )
     have = (:a, :x, :R, :S)
     native = prepare(jax_returned_tuple; have, want = :total)
-    region = ReactiveKernels._JaxSourceRegion(:tuple_group, [:paired], [:retained],
+    region = ReactiveKernelsJAX.SourceRegion(:tuple_group, [:paired], [:retained],
         Dict(:retained => :value), "Retain independently sized tuple fields.")
-    for regions in (ReactiveKernels._JaxSourceRegion[], [region])
+    for regions in (ReactiveKernelsJAX.SourceRegion[], [region])
         sources = [jax_source(jax_returned_tuple; have, want = :total, data,
                               source_regions = regions) for data in cases]
         structure(text) = [count(pattern, text) for pattern in

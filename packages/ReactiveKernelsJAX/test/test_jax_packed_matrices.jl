@@ -1,18 +1,19 @@
 module JAXPackedMatrixTests
+import ReactiveKernelsJAX
 using ReactiveKernels, Test
 include("jax_python.jl")
 const RK = ReactiveKernels
 
 # The same reshape is available to an extension that owns the block read.
 read_block(block, shape) = reshape(block, shape)
-function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(read_block),
-                               args::Vector{RK._PyVal})
-    RK._jax_function_call(ctx, reshape, args)
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context, ::typeof(read_block),
+                               args::Vector{ReactiveKernelsJAX.Operand})
+    ReactiveKernelsJAX.translate_call(ctx, reshape, args)
 end
 double_entries(M) = 2 .* M
-function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(double_entries),
-                               args::Vector{RK._PyVal})
-    RK._jax_elementwise_result(double_entries, args, "2 * (" * only(args).code * ")")
+function ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context, ::typeof(double_entries),
+                               args::Vector{ReactiveKernelsJAX.Operand})
+    ReactiveKernelsJAX.elementwise_result(double_entries, args, "2 * (" * only(args).code * ")")
 end
 
 # One shape per block. Read it again in a separate plate, including an
