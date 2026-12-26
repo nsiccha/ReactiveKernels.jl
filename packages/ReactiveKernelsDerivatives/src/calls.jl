@@ -87,7 +87,8 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
 end
 
 function opened_body!(b::Builder, f, source, args, types)
-    reads_on_in!(b, Any[source.module_])
+    # A package extension writes a method for a function of another package.
+    reads_on_in!(b, Any[source.module_, home_of(Core.Typeof(f))])
     names = Dict{Symbol,Any}(zip(source.names, args))
     if source.trailing !== nothing
         whole, rest = source.trailing

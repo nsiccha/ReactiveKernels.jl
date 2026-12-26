@@ -23,6 +23,7 @@ const LINES = quote
     # The reverse of the first writes a `dot`. In a loop the second makes a `Float64` of a counter that is an `Int`.
     scaled(q, p, y) = sum(abs2.(y .- q .* p))
     beside_a_counter(q, c, v) = q * (c + v)
+    function extended end
     @kernel scaled_in_a_kernel(q::Float64, p::Ones, y::Vector{Float64}) = begin
         lp::Float64 = 1.0 * sum(abs2, y - q * p)
     end
@@ -175,6 +176,12 @@ end
 # The function is of this package, and its method for `Five` of the other one.
 function added end
 Core.eval(Elsewhere, :((::$(typeof(added)))(q, v::Five) = q + v))
+# As in a package extension: the function and `Ones` are of one package, and the method of another.
+const Extension = Core.eval(Base.__toplevel__, Expr(:module, true, :BareLinesOfAnExtension, quote end))
+Core.eval(Extension, :((::$(typeof(Elsewhere.extended)))(q, p, y) = sum(abs2.(y .- q .* p))))
+@kernel own_dot_behind_an_extension(q::Float64, p::Elsewhere.Ones, y::Vector{Float64}) = begin
+    lp::Float64 = 1.0 * Elsewhere.extended(q, p, y)
+end
 @kernel by_a_method_of_the_other(q::Float64, v::Elsewhere.Five) = begin
     lp::Float64 = 1.0 * added(q, v)
 end
@@ -233,7 +240,7 @@ end
 
 # The reverse is written, and the types in a loop are compared, when the function of the other package is closed again.
 @testset "a method of another package counts to the end of the kernel" begin
-    for k in (Between.own_dot_behind, Between.own_dot_behind_a_branch, Between.own_dot_behind_a_kernel)
+    for k in (Between.own_dot_behind, Between.own_dot_behind_a_branch, Between.own_dot_behind_a_kernel, Between.own_dot_behind_an_extension)
         @test gradient(k, 2.0, Elsewhere.Ones(2), [5.0, 6.0]) == (25.0, -14.0)
     end
     @test_throws "its passes compute with different types" gradient_kernel(Between.own_plus_behind; active = :q, want = :lp)
