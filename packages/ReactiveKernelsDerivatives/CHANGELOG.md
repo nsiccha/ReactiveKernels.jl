@@ -498,7 +498,7 @@
   The same held for a loop that runs backwards where the module has a `+` or a `-` of its own.
 - A method of yours for a function that only the gradient calls was not seen, as one for `Base.literal_pow` with `Val(5)` beside `x^6`, or one for `cosh`
   beside `sinh`, and the slope was wrong without an error. It is refused now, and so is one for the dots of such a function. For the dots of what a function
-  calls, as `sin` in `f.(x)` with `f(x) = sin(x) * x`, the value was wrong as well, as for `x^n` with an `n` that is 2 and a method for `Base.literal_pow` with `Val(2)`. `sum(x .^ 2)` of data with such a power was taken for the sum of the squares.
+  calls, as `sin` in `f.(x)` with `f(x) = sin(x) * x`, the value was wrong as well, as for `x^n` with an `n` that is 2 and a method for `Base.literal_pow` with `Val(2)`, and for `y .^ 2` in a loop with one for the dots of `abs2`. `sum(x .^ 2)` of data with such a power was taken for the sum of the squares.
 - `3 .* x .+ (x[1] = 2.0)` in a function that a line calls: Julia works the dots out after the write, and the gradient did before it, so value and slope were
   wrong without an error. It is refused now, as it was in a line of the kernel already.
 - A method of yours for `Base.broadcasted` that gets dots inside of dots, as for `f.(x, g.(x))`, was not seen, and value and slope were wrong without an

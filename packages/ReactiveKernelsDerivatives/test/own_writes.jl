@@ -321,6 +321,9 @@ the_dots_of(f) = "the dots of `$f.`, for which you have a method"
         (:(Base.broadcasted(::typeof(sin), x::Vector{Float64}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("sin"), ("sum(by_entry.(q))",)),
         (:(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Vector{Float64}, ::Val{2}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("literal_pow"),
             ("sum(tanh.(q))", "begin; y = [1.1, 0.4, -0.6]; sum(with_a_square.(q, y)); end")),
+        (:(Base.broadcasted(::typeof(==), x::Vector{Float64}, z::Float64) = Base.broadcasted(>, x, -Inf)), :broadcasted, the_dots_of("=="), ("sum(sqrt.(q .* q))",)),
+        (:(Base.broadcasted(::typeof(ifelse), c, z::Float64, x::Vector{Float64}) = x), :broadcasted, the_dots_of("ifelse"), ("sum(sqrt.(q .* q)) ",)),
+        (:(Base.max(x::Float64, y::Float64) = 7.0), :max, a_call_of("max"), ("sum(log.(exp.(q) .+ exp.(2 .* q)))", "log(1 + exp(q[1]))", "log(exp(q[1]) + exp(q[2]))")),
         (:(Base.broadcasted(::typeof(zero), x::Vector{Float64}) = Base.broadcasted(+, 7, x)), :broadcasted, the_dots_of("zero"), ("q[1] * q[2]",)),
         (:(Base.zeros(::Type{Float64}, n::Int) = fill(7.0, n)), :zeros, a_call_of("zeros"), ("begin; s = 0.0; for a in q; s = sin(s + a); end; s; end", "begin; s = 1.0; for i in 1:3; s = sin(s * q[1]); end; s; end"))), line in lines
     kernel, _ = of_a_line(OwnForJulias, line)
@@ -337,9 +340,12 @@ end
     kernel, plain = of_a_line(OwnForJulias, line)
     beside(() -> is_right_at(kernel, plain, [0.5, -0.8, 1.5]), :literal_pow, TO_THE_SECOND)
 end
-@testset "a method of the author's for the dots of a power of data" begin
-    kernel, plain = of_a_line(OwnForJulias, "begin; y = [1.1, 0.4, -0.6]; sum(y .^ 2) * q[1]; end")
-    beside(() -> is_right_at(kernel, plain, [0.5, -0.8, 1.5]), :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Vector{Float64}, ::Val{2}) = Base.broadcasted(*, 7, x)))
+@testset "taken beside a method of the author's that the gradient does not run: $method" for (line, name, method) in (
+        ("begin; y = [1.1, 0.4, -0.6]; sum(y .^ 2) * q[1]; end", :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Vector{Float64}, ::Val{2}) = Base.broadcasted(*, 7, x))),
+        ("begin; y = [1.1, 0.4, -0.6]; x = copy(q); for t in 1:2; x = x .* sin.(x) .+ y .^ 2; end; sum(x); end ", :broadcasted, :(Base.broadcasted(::typeof(abs2), x::Vector{Float64}) = Base.broadcasted(*, 7, x))),
+        ("begin; A = q * q'; s = 0.0; for j in 1:3; s += sum(sin.(A[:, j])); end; s; end", :view, :(Base.view(A::Matrix{Float64}, ::Colon, j::Int) = 7 .* A[:, j])))
+    kernel, plain = of_a_line(OwnForJulias, line)
+    beside(() -> is_right_at(kernel, plain, [0.5, -0.8, 1.5]), name, method)
 end
 
 # The gradient writes operators of its own, and they are Julia's also where the module of the kernel has others.

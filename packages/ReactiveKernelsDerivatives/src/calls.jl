@@ -177,7 +177,7 @@ function is_a_square(b::Builder, x)
     T = atom_type(b, x)
     E = entries_under_a_dot(T)
     !runs_an_own_method(b, Base.literal_pow, Any[typeof(^), E, Val{2}]) && !runs_an_own_method(b, ^, Any[E, Int]) && !runs_an_own_method(b, abs2, Any[E]) &&
-        why_its_dots_write(b, Base.literal_pow, Any[^, x, Val(2)]) === nothing
+        why_its_dots_write(b, Base.literal_pow, Any[^, x, Val(2)]) === nothing && why_its_dots_write(b, abs2, Any[x]) === nothing
 end
 "Refuse `f(x, p)` with a `p` that stands in the code, where the author has a method for the `literal_pow` that Julia calls for it."
 function refuse_an_own_power(b::Builder, f, name, x, p, dotted::Bool)

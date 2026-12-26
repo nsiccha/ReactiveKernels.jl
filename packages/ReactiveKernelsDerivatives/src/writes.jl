@@ -699,7 +699,7 @@ function refuse_dots_of_the_authors(b::Builder, f, types)
     any(is_array, types) && !(Union{} in types) || return
     # These stand in the text as other calls.
     f === raised && return foreach(((g, k),) -> refuse_dots_of_the_authors(b, g, types[k]), ((max, [1, 2]), (+, [1, 3])))
-    f === unless_zero && return foreach(((g, over),) -> refuse_dots_of_the_authors(b, g, over), ((==, Any[types[2], Int]), (ifelse, Any[types[2], Int, types[1]])))
+    f === unless_zero && return foreach(((g, over),) -> refuse_dots_of_the_authors(b, g, over), ((==, Any[types[2], eltype(types[2])]), (ifelse, Any[types[2], eltype(types[1]), types[1]])))
     f === (/) && !b.forward && refuse_dots_of_the_authors(b, *, types)
     # An operand that is dots itself gets there as a `Broadcasted`.
     or_dots(over) = (Union{T,Base.Broadcast.Broadcasted} for T in over)
@@ -707,7 +707,7 @@ function refuse_dots_of_the_authors(b::Builder, f, types)
     styled = with_a_style(F, types)
     runs_an_own_method(b, Base.broadcasted, Any[F, or_dots(types)...]) ||
         styled !== nothing && runs_an_own_method(b, Base.broadcasted, Any[styled.parameters[2:3]..., or_dots(styled.parameters[4:end])...]) || return
-    refuse("the gradient writes this with the dots of `", nameof(f), ".`, for which you have a method. Julia need not run that here")
+    refuse("the gradient writes this with the dots of `", f, ".`, for which you have a method. Julia need not run that here")
 end
 # A call that is written as it stands, once it is known that it writes into nothing.
 function write_asked!(b::Builder, f, args...)

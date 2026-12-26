@@ -21,6 +21,7 @@ scalar_partials(::typeof(softplus_from), result::Symbol, (x, q)::Vector{Any}) =
     Any[:(ifelse($x >= 0, 1, $q) / (1 + $q)), 0]
 function softplus_number!(b::Builder, x; base)
     # As in the reverse: nothing here is a `log1p(exp(...))` of the author.
+    refuse_an_own_method(b, max, Any[atom_type(b, x), atom_type(b, x)])
     steps = quiet(b, false)
     q = write!(steps, exp, write!(steps, -, write!(steps, abs, x)))
     write!(b, softplus_from, x, q; base, as_written = true)
@@ -55,6 +56,7 @@ end
 
 function softplus_sum!(b::Builder, x, y; dotted::Bool, base)
     T = promote_type(eltype(atom_type(b, x)), eltype(atom_type(b, y)))
+    refuse_an_own_method(b, max, Any[eltype(atom_type(b, x)), eltype(atom_type(b, y))])
     # From here on `x` and `y` have one size.
     dotted && over_entries!(b, -, x, y)
     # The last step has all of the derivative. The author may have written one of the
