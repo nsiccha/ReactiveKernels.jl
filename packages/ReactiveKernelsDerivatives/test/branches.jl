@@ -141,22 +141,15 @@ isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKe
     end
     kernel, q = getglobal(In32, name), Float32[0.5, 1.25]
     g = gradient_kernel(kernel; active = :q)
-    if name === :checked_first
-        # Its message holds a number, and a shader has no text: the kernel does not
-        # print either.
-        @test_throws "in a branch or a loop" wgsl_source(kernel, q, 1)
-        @test_throws "in a branch or a loop" wgsl_source(g, q, 1)
+    source = wgsl_source(g, q, 1)
+    if rk_wgsl_available(source)
+        got(k) = rk_wgsl_evaluate(source, (; q, k = [k]), 1)
+        good, bad = got(1), got(-1)
+        @test all(iszero, good["failures"]) && close((only(good["lp"]), good["q_bar"]), Float32)
+        @test !all(iszero, bad["failures"])
     else
-        source = wgsl_source(g, q, 1)
-        if rk_wgsl_available(source)
-            got(k) = rk_wgsl_evaluate(source, (; q, k = [k]), 1)
-            good, bad = got(1), got(-1)
-            @test all(iszero, good["failures"]) && close((only(good["lp"]), good["q_bar"]), Float32)
-            @test !all(iszero, bad["failures"])
-        else
-            @warn "no Chrome with WebGPU: the shader was printed and did not run"
-            @test_broken false
-        end
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
     end
 end
 

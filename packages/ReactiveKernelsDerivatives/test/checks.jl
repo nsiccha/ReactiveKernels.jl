@@ -391,8 +391,9 @@ end
 @kernel sum_over_numbered(q::Vector{Float64}, w::Vector{Float64}, x::Vector{Float64}) = begin
     lp = sum(last, enumerate(w)) * q[1] + sum(abs2, q)
 end
-# Julia cannot tell the type of these two sums from the types of their
-# arguments (`Base.promote_op` gives `Any`), so the gradient is refused.
+# Whether Julia can tell the type of these two sums from the types of their
+# arguments depends on what it has compiled before. Where `Base.promote_op`
+# gives `Any`, the gradient is refused.
 @kernel sum_of_no_known_type_over_a_zip(q::Vector{Float64}, w::Vector{Float64}, x::Vector{Float64}) = begin
     lp = sum(maximum, zip(w, x)) * q[1] + sum(abs2, q)
 end
@@ -410,7 +411,7 @@ end
 @kernel sum_over_a_string(q::Vector{Float64}) = begin
     lp = sum(isascii, "abc") * q[1] + sum(abs2, q)
 end
-# The gradient would have to flow through the tuple.
+# The gradient flows through the tuple.
 @kernel sum_over_a_tuple_of_parameters(q::Vector{Float64}, x::Vector{Float64}) = begin
     lp = sum(maximum, (q, x))
 end
@@ -450,12 +451,20 @@ end
             (sum_over_a_string, ()), (dots_over_numbers, (a,)))
         @test first(both(kernel, data...)) ≈ prepare(kernel)(q, data...)
     end
-    for (kernel, named) in ((dot_over_a_tuple, "`maximum.` runs over what is in a `Tuple`, which is no array"),
+    @test close(both(sum_over_a_tuple_of_parameters, x), (0.8 + 0.5, [0.0, 1.0]))
+    @test close(prepare(gradient_kernel(sum_over_a_tuple_of_parameters; active = :q))([-0.7], [2.0, 3.0]), (-0.7 + 3.0, [1.0]))
+    for (kernel, factor) in ((sum_of_no_known_type_over_a_zip, 0.5 + 0.8), (sum_of_no_known_type_over_numbered, 1 * 0.3 + 2 * 0.8))
+        made = try
+            both(kernel, w, x)
+        catch e
+            e isa GradientError || rethrow()
+            sprint(showerror, e)
+        end
+        @test made isa String ? occursin("the type of the result of `sum` does not follow from its arguments' types", made) : close(made, right(factor))
+    end
+    for (kernel, named) in ((dot_over_a_tuple, "`maximum.` runs over the parts of a tuple"),
             (dot_over_a_zip, "`maximum.` runs over what is in a `Zip`, which is no array"),
-            (dot_over_a_ref, "`length.` runs over what is in a `RefValue`, which is no array"),
-            (sum_of_no_known_type_over_a_zip, "the type of the result of `sum` does not follow from its arguments' types"),
-            (sum_of_no_known_type_over_numbered, "the type of the result of `sum` does not follow from its arguments' types"),
-            (sum_over_a_tuple_of_parameters, "the result of `tuple` is a Tuple{Vector{Float64}, Vector{Float64}}, and no gradient is followed through that"))
+            (dot_over_a_ref, "`length.` runs over what is in a `RefValue`, which is no array"))
         @test_throws GradientError gradient_kernel(kernel; active = :q)
         @test_throws named gradient_kernel(kernel; active = :q)
     end
