@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10
+
+- **New:** a plate cell with a scan can read its own vector of positions
+  from a shared column of equal-length, nonempty integer vectors.
+
 ## 0.1.9
 
 - `flatppl_source` now resolves a module used as a type parameter in a

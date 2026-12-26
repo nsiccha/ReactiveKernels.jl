@@ -4782,6 +4782,34 @@ function check(k, d)
     src
 end
 
+@kernel indexed_steps(y, positions, weights, scale) = begin
+    out = plate(eachindex(y), y) do i, v
+        selected = weights[positions[i]] .* scale[1]
+        path = scan(1:length(v); init=0.0) do carry, j
+            next = carry + selected[1] * v[j]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "A scan cell indexes a shared column of integer vectors" begin
+    weights, scale = [0.6, 1.2], [0.5]
+    d = (; y=[[0.3, -0.5], [0.2, 0.1], [0.4, 0.7]], positions=[[1], [2], [1]], weights, scale)
+    text = check(indexed_steps, d).text
+    @test count("scan(", text) == 1
+    for (y, positions) in (([[0.4]], [[2]]), ([[0.3, 0.5], [0.2, -0.4]], [[2, 1], [1, 2]]),
+                           ([[0.1, 0.3, 0.4], [0.5, 0.8, 0.2]], [[1, 2, 1], [2, 2, 1]]))
+        @test check(indexed_steps, (; y, positions, weights, scale)).text == text
+    end
+    # Even an unused entry of the gather must be in bounds.
+    for bad in (0, 3)
+        @test_throws "index outside" emit(indexed_steps, (; d..., positions=[[1, 2], [2, bad], [1, 1]]))
+    end
+    for positions in ([[1], [1, 2], [2]], [Int[], Int[], Int[]])
+        @test_throws "equal nonempty cell lengths" emit(indexed_steps, (; d..., positions))
+    end
+end
+
 @kernel flags(r::V, d::Matrix{Float64}) = begin
     rows = 1:size(d, 1)
     same = rows .== transpose(rows)
