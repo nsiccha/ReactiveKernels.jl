@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.17
+
+- **New:** `flatppl_source` translates a helper of any number of arguments that first checks
+  the sizes of its arrays, `size(x) == size(y) || throw(...)`, and then calls a scalar function
+  for every entry, as in `apply.(Ref(tag), Ref(scope), args...)`. It stopped with
+  `constructs a ... (a closure or a struct built field by field)`. The check leaves no text.
+  Inputs whose sizes differ are refused, where Julia throws. For this, a helper can define a
+  function and call it, `(v -> a * v).(x)` or `sum(v -> a * v, x)`, which can capture numbers and
+  constants but, with a dot, no array. `Ref(x)` shares a number or a constant between the calls
+  of a dotted call. A helper can read its trailing arguments `args...` as a tuple, `Val(f)` of a
+  function selects a method, `size(x)` gives all lengths, and `==` compares tuples of numbers.
+- **New:** `-x` of a whole real vector translates, as `.-x` did. It stopped with
+  `no recorded source for -`.
+
 ## 0.1.16
 
 - **New:** a plate can read `z[:, b]` at each column index `b`.

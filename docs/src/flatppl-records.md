@@ -62,6 +62,34 @@ of the same name, its value must be the same. An array must keep the size and
 the element type of the array it stands for. Julia, JAX and C++ do not use this
 method.
 
+## Helpers that check sizes or define functions
+
+A dotted call in a helper shares a number or a constant between its calls with
+`Ref`, as in `pick.(Ref(Val(:exp)), x)`. A helper can define a function itself,
+`(v -> a * v).(x)`. With a dot the function can capture numbers and constants,
+but no arrays.
+
+A helper can take any number of arguments and check them before it uses them.
+RK settles a check of the sizes from the bound inputs. It leaves no text, and
+inputs whose sizes differ are refused.
+
+```@example flatpplrecords
+same_size(x, y) = size(x) == size(y) || throw(DimensionMismatch("sizes differ"))
+first_array(first, x) = first
+first_array(::Nothing, x::AbstractArray) = x
+first_array(first::AbstractArray, x::AbstractArray) = (same_size(first, x); first)
+apply(::Val{f}, args...) where {f} = f(args...)
+function each_entry(tag, args...)
+    Base.afoldl((first, x) -> first_array(first, x), nothing, args...)
+    apply.(Ref(tag), args...)
+end
+decay(x, rate) = exp(-rate * x)
+@kernel decays(x, rate) = y = each_entry(Val(decay), x, rate)
+decays_src = ReactiveKernels.flatppl_source(decays, (x=[0.1, 0.4], rate=2.0); want=:y)
+@assert decays_src.dims == (2,)
+print(decays_src)
+```
+
 ## Translate a function as one of your graphs
 
 The function that reads such data can loop over the original form, which FlatPPL
