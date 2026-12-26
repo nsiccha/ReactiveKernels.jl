@@ -190,7 +190,7 @@ with_end(x, n::Int) = x === :end ? n : x isa Expr ? Expr(x.head, (with_end(a, n)
 # A tuple as the tuple type `T`, one part at a time.
 function with_type!(b::Builder, p::Parts, T::Type)
     T <: Union{Tuple,NamedTuple} && fieldcount(T) == length(p.atoms) && (T <: Tuple ? p.names === nothing :
-        p.names !== nothing && fieldnames(T) == Tuple(p.names)) || refuse("a ", atom_type(b, p), " as a ", T)
+        p.names !== nothing && p.names !== PAIR && fieldnames(T) == Tuple(p.names)) || refuse("a ", atom_type(b, p), " as a ", T)
     like(p, Any[with_type!(b, a, fieldtype(T, k)) for (k, a) in enumerate(p.atoms)])
 end
 with_type!(b::Builder, a, T::Type) = atom_type(b, a) === T ? a : is_a_copy(b, a, T) ? copied!(b, a) :

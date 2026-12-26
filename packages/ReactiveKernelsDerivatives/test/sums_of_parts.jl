@@ -89,9 +89,12 @@ end
 
 # Not known without a value: which type `f` gives, or what a function of the author's does.
 halves((a, b)) = (a, b)
+const Named = @NamedTuple{first::V, second::V}
 @testset "a sum over steps that is refused" begin
     refused(block, words) = @test_throws words gradient_kernel(kernel_of(block); active = :q, want = :lp)
     refused(:(first(sum(halves, zip(x, q)))), "whose terms are no numbers of one type")
+    # A pair is no named tuple with the names `first` and `second`. Julia throws here.
+    refused(:(begin; p::Named = q => x; sum(p.first); end), "a Pair{Vector{Float64}, Vector{Float64}} as a @NamedTuple")
     refused(:(sum(p -> p[1] * p[2], zip(x, q))), "a function written in place")
 end
 end
