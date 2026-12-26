@@ -93,6 +93,9 @@ function value_call!(ctx, f, args)
     if f === (===) && length(args) == 2 && any(x -> x isa Constant, args)
         return constant_term(ctx, args[1] === args[2])
     end
+    # Both limits depend only on the floating-point type, even in a guarded arm.
+    limit = f === floatmin || f === floatmax
+    limit && isempty(args) && return constant_term(ctx, f())
     if length(args) == 1
         x = only(args)
         if x isa Tuple
@@ -100,10 +103,10 @@ function value_call!(ctx, f, args)
             f === last && return last(x)
             f isa RK._KernelDestructureElement && return tuple_entry(f, x)
         elseif x isa Type
-            f in (zero, one, floatmax) && x in (Float64, Float32) && return constant_term(ctx, f(x))
+            (limit || f in (zero, one)) && x in (Float64, Float32) && return constant_term(ctx, f(x))
             f in (zero, one) && return number(ctx, f, x)
         elseif branch_scalar(x) && x.element in (Int, Float64)
-            f === floatmax && return number(ctx, f, x.element)
+            limit && x.element === Float64 && return constant_term(ctx, f(x.element))
             (f === one || f === zero) && return Term(string(f(x.element)), x.element, nothing,
                 x.element === Int ? (f(Int), f(Int)) : nothing)
             f === Float64 && return to_real(x)

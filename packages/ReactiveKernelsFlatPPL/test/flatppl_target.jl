@@ -6,6 +6,7 @@ module FlatPPLFunctions
 import SpecialFunctions, LogExpFunctions, LinearAlgebra
 const inf = Inf
 divide(a, b) = a / b
+atan2(y, x) = atan(y, x)
 const loggamma = SpecialFunctions.loggamma
 const logsumexp = LogExpFunctions.logsumexp
 const lall = all
@@ -39,7 +40,7 @@ standard_module(name, version) = (name, version) == ("special-functions", "0.1")
     (; SpecialFunctions.erf, SpecialFunctions.erfc, SpecialFunctions.erfcx) : error(name)
 const NAMES = (:inf, :divide, :loggamma, :logsumexp, :lall, :lany, :lengthof, :indicesof, :sizeof,
     :splitblocks, :joinblocks, :colstack, :rowstack, :diag, :lower_cholesky, :linsolve, :record,
-    :cat, :scan, :standard_module)
+    :cat, :scan, :atan2, :standard_module)
 end
 
 evaluate(src, d) = target(src)(d)
