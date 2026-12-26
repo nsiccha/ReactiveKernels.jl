@@ -721,11 +721,12 @@ end
 # numbers it is not: `0xff + 0x03` is `0x02`, and so a cell's `i + s` over
 # `UInt8` data is not `i` with `s` added after the sum. The types of a cell are
 # not known here. So each call that something is moved through is noted with
-# - the call as written and what the pass forms in its place (`1.5i + 1.5j` as
-#   `1.5(i + j)`, `(i / s)^2` as `inv(s)^2 * i^2`): neither may be a whole
-#   number;
+# - the call as written, step by step (`0x02 * i * a` is `0x02 * i` first), and what the
+#   pass forms in its place (`1.5i + 1.5j` as `1.5(i + j)`, `(i / s)^2` as
+#   `inv(s)^2 * i^2`): none of them may be a whole number;
 # - its shared operands, which leave the cell: a whole number would be
-#   multiplied by the number of cells, or by another one.
+#   multiplied by the number of cells, or by another one. A whole literal is
+#   left out, as `_spf_plate` judges it by its value.
 # `_plate_moves_no_whole` asks for the types where the plate is compiled, and the plate's
 # own loop runs if one can be a whole number.
 _spf_moved(x::_SPFTerm, ctx::_SPFCtx) = !_spf_isshared(x) &&
@@ -735,9 +736,12 @@ function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
     (_spf_isshared(term) || term.t === term.orig) && return
     _spf_moved(term, ctx) || _any_of(x -> _spf_moved(x, ctx), terms) || return
     operations = Any[term.orig]
+    f = _rw_resolve(term.orig.args[1], @__MODULE__)
+    (f === Base.:+ || f === Base.:* || f === _native_mul) &&
+        append!(operations, Any[Expr(:call, term.orig.args[1:k]...) for k in 3:length(terms)])
     _spf_formed!(operations, term.t, terms)
     ctx.moved[term.orig] = (; operations,
-        leaving = Any[x.orig for x in terms if _spf_isshared(x) && _spf_reads_value(x.orig)],
+        leaving = Any[x.orig for x in terms if _spf_isshared(x) && _spf_whole_literal(x.orig, big) === nothing],
         through = Any[x.orig for x in terms if _spf_moved(x, ctx)])
     nothing
 end
@@ -757,6 +761,9 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
     statements = Dict{Symbol,Any}(kept)
     operations, leaving, open = Any[], Any[], Any[value]
     result.a === nothing && result.c === nothing && empty!(open)
+    # `_spf_plate` multiplies by a literal factor in the cell.
+    result.c === nothing || result.c == -1 || _spf_reads_value(result.c) ||
+        push!(operations, _spf_scale(result.c, result.t))
     while !isempty(open)
         x = pop!(open)
         ahead = length(open)

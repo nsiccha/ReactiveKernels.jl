@@ -238,19 +238,44 @@ end
 end
 # Whether a summed plate may take what its cells share out of the sum
 # (`summed_plate_factors.jl`) for the types its operands have: whether no value
-# of the tuples that `operations` and `leaving` return can be a whole number.
-# Sums and products of whole numbers wrap around, so taking a part out of one
-# gives another number. The programs are read by inference and never run.
-_may_be_whole(@nospecialize(T)) = typeintersect(T, Union{Integer,Complex{<:Integer}}) !== Union{}
-_all_not_whole(@nospecialize(T)) = T isa DataType && T <: Tuple && !Base.isvatuple(T) &&
-    !_any_of(_may_be_whole, T.parameters)
+# of the tuples that `operations` and `leaving` return can be a whole number, or
+# one that is a whole number inside, as fixed-point and rational numbers are.
+# Their sums and products wrap around or throw, so taking a part out of one gives
+# another number, or an error of its own. The programs are read by inference and
+# never run.
+#
+# A number type of a package is asked itself: whether one more than its largest
+# value is less than that. It is for fixed-point numbers, and it is not for dual
+# numbers, whose largest value is `Inf`.
+_wraps_around(::Type{T}) where {T} = Val(typemax(T) + oneunit(T) < typemax(T))
+function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
+    T === Union{} && return false
+    T isa Union && return _may_be_whole(T.a, world, findings) || _may_be_whole(T.b, world, findings)
+    typeintersect(T, Integer) === Union{} || return true
+    T <: AbstractFloat && return false
+    isconcretetype(T) || return true
+    T <: Union{Complex,Rational} && return _may_be_whole(T.parameters[1], world, findings)
+    T <: AbstractArray && return _may_be_whole(eltype(T), world, findings)
+    # A date is one too, and has no `+` or `inv` for what would leave.
+    T <: Number || return true
+    ask(f) = _plate_condition_effects(Tuple{typeof(f),Type{T}}, world; allow_type = true)
+    largest = ask(typemax)
+    (largest === nothing || largest.return_type === Union{}) && return false
+    answer = ask(_wraps_around)
+    answer === nothing && return true
+    push!(findings, answer)
+    answer.return_type !== Val{false}
+end
 function _plate_moves_no_whole_generator(world::UInt, source, self, operations, leaving, args)
     @nospecialize
-    moved = _plate_condition_effects(Tuple{operations, args...}, world; allow_type = true)
-    left = _plate_condition_effects(Tuple{leaving, args...}, world; allow_type = true)
-    no_whole(found) = found !== nothing && _all_not_whole(found.return_type)
-    _plate_effects_answer(world, source, (:operations, :leaving, :args), (moved, left),
-        no_whole(moved) && no_whole(left))
+    findings = Any[_plate_condition_effects(Tuple{program, args...}, world; allow_type = true)
+                   for program in (operations, leaving)]
+    none_whole = _all_of(findings[1:2]) do found
+        T = found === nothing ? Any : found.return_type
+        T isa DataType && T <: Tuple && !Base.isvatuple(T) &&
+            !_any_of(P -> _may_be_whole(P, world, findings), T.parameters)
+    end
+    _plate_effects_answer(world, source, (:operations, :leaving, :args), findings, none_whole)
 end
 @_custom_generated _plate_moves_no_whole_generator function _plate_moves_no_whole(operations, leaving, args...) end
 

@@ -31,7 +31,10 @@ are recorded in the git history only.
   `i - s` and `i * s`, for `Int` beyond its range, and for sums that the rewrite would form,
   `a * i + a * j` as `a * (i + j)`. Large numbers went wrong without wrapping around: the sum
   of `1e-3 * (t - t0)` over three times in nanoseconds since 1970 was 0.0 where Julia gives
-  0.222. Such a plate runs its own loop now, which takes longer: up to a quarter for a
+  0.222. Fixed-point numbers of a package, rational numbers and dates are whole numbers inside
+  and stay in their cells as well: the sum of `i + s` over 100 entries `N0f8(0.9)` with
+  `s = N0f8(0.2)` was 110.2 where Julia gives 9.8, and a sum over `(t - t0) / Second(1)` threw
+  a `MethodError`. Such a plate runs its own loop now, which takes longer: up to a quarter for a
   binomial law with one shared number of trials, and twice the time for the gradient of
   `p * (n - k)` with 1,000 rows. Nothing changes where no whole number is moved, as in
   `a * i` or `i / a` with a floating-point `a`: Julia answers the question while it compiles.
