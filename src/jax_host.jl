@@ -1516,17 +1516,6 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     ctx.locals[s] = _PyVal(name, v.T, true)
 end
 
-# The same before a loop that writes into `s`. A name that shares the array now need not where
-# the loop writes, as in `w = v .+ 1; v = w; v[1] = 0.0`: then the store there is checked alone.
-_host_own_ahead!(ctx::_JaxContext, s::Symbol) =
-    try
-        _host_own!(ctx, s)
-        true
-    catch e
-        e isa JAXEmissionError || rethrow()
-        false
-    end
-
 # `v` as an array like `target` stores it. NumPy cuts off what an array of integers
 # does not hold, where Julia throws an InexactError.
 function _host_held(ctx::_JaxContext, target::_PyVal, v::_PyVal)
@@ -1904,12 +1893,11 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
             _jax_translation_only(v) && continue
             # `c = pi` and another number in a later pass: one text reads both.
             _jax_is_constant(v) && (v = ctx.locals[s] = _PyVal(v.code, v.T, v.static, "", "", 0, _JaxSometimesIrrational()))
-            stored = s in written && !(v.T isa Type && v.T <: AbstractDict)
             if s in nested
                 _host_own_deep!(ctx, s)
-            elseif stored && conditional
+            elseif s in written && !(v.T isa Type && v.T <: AbstractDict)
                 _host_own!(ctx, s)
-            elseif !(stored && _host_own_ahead!(ctx, s)) && !(v.code in ctx.host.frame)
+            elseif !(v.code in ctx.host.frame)
                 name = _host_name!(ctx, s)
                 _jax_emit!(ctx, name * " = " * v.code)
                 v.code in ctx.host.lists && push!(ctx.host.lists, name)
@@ -2323,7 +2311,7 @@ function _host_loop!(ctx::_JaxContext, specs, body, wanted, inner)
     end
     numbers = filter(s -> _host_is_numeric_array(ctx.locals[s].T), read)
     for s in sort!(collect(_host_written_names(ctx, body, numbers)))
-        s in numbers && _host_own_ahead!(ctx, s)
+        s in numbers && _host_own!(ctx, s)
     end
     names = Dict{String,Symbol}(ctx.locals[s].code => s for s in sort!(collect(read)))
     kinds(code) = Set{Symbol}(k for (k, held) in ((:own, h.safe), (:deep, h.deep), (:list, h.lists)) if code in held)

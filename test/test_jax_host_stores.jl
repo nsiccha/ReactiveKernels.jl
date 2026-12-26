@@ -627,12 +627,11 @@ end
     $(foldr((k, inner) -> :(for $(Symbol(:q, k)) in $(Symbol(:v, k)); s += $(Symbol(:q, k)); $inner; last_zero!($(Symbol(:v, k))); end), 1:12; init = :(s += 1.0)))
     s + v1[1] + v12[1]
 end
-# The looped array is this frame's own before the loop, and the store goes into another one.
+# The store goes into an array that the pass before it made, or into the looped one by another name.
 @traceable replaced_before_the_store(x) = begin
-    v = 2 .* x; w = zeros(4); for i in 1:length(v); w = v .+ 1; v = w; v[i] += 1.0; end
     a = 2 .* x; b = copy(a); for k in 1:3; b = a ./ 2; a = b; last_zero!(a); end
     c = 2 .* x; s = 0.0; for q in c; u = c; last_zero!(u); s = 2s + q; end
-    sum(v) + 10w[2] + 100(sum(a) + b[4]) + 1000(s + c[4])
+    sum(a) + b[4] + 10(s + c[4])
 end
 @traceable second_row_as_seven!(rows) = begin rows[2][1] = 7.0; nothing end
 @traceable one_row_more!(rows) = begin push!(rows, [5.0]); nothing end
@@ -1012,13 +1011,18 @@ end
 end
 # A name that grew once holds a list, also after it gets the array of another name.
 @traceable list_of_another_array(x) = begin w = copy(x); u = copy(w); push!(u, 50.0); u = w; u[2] = 7.0; 100w[2] + w[1] end
+# From the second pass on, all three name one array.
+@traceable named_in_an_earlier_pass(x) = begin z = zeros(4); w = zeros(4); v = 2 .* x; for i in 1:2; z = w; w = v; v[1] += 1.0; end; z[1] end
+@traceable named_in_one_pass(x) = begin
+    best = zeros(4); last = zeros(4); u = 2 .* x; for i in 1:3; last = u; u[i] += 1.0; if i == 1; best = u; end; end; sum(best) + sum(last)
+end
 # The function that writes is an argument, so the call does not show the store.
 @traceable called_with(f, q) = f(q)
 @traceable each_row_by(f, rows) = f.(rows)
 @traceable written_through_a_pipe(x) = begin rows = [2 .* x, 3 .* x]; rows .|> first_as_eight!; rows[1][1] end
 @traceable written_by_an_argument(x) = begin rows = [2 .* x, 3 .* x]; called_with.(first_as_eight!, rows); rows[1][1] end
 @traceable written_by_a_given_lambda(x) = begin rows = [2 .* x, 3 .* x]; each_row_by(q -> (q[1] = 9.0; q[2]), rows); rows[1][1] end
-@testset "$f is refused" for f in (written_through_a_pipe, written_by_an_argument, written_by_a_given_lambda, row_replaced_by_its_value, rows_exchanged_by_the_value, exchanged_in_a_sum, replaced_by_keyword, replaced_by_a_given_function, rows_of_a_matrix, replaced_by_name, replaced_by_view,
+@testset "$f is refused" for f in (named_in_an_earlier_pass, named_in_one_pass, written_through_a_pipe, written_by_an_argument, written_by_a_given_lambda, row_replaced_by_its_value, rows_exchanged_by_the_value, exchanged_in_a_sum, replaced_by_keyword, replaced_by_a_given_function, rows_of_a_matrix, replaced_by_name, replaced_by_view,
                                   replaced_by_parts, rows_exchanged_beside, captured_and_given, grown_in_a_let,
                                   written_in_a_dotted_call, written_after_a_dotted_call, views_of_a_dotted_call, exchanged_by_a_local_function, list_of_another_array,
                                   row_replaced_by_a_method, row_replaced_in_parts, row_of_a_parameter,
