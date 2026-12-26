@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.368
+
+- **Fixed, wrong results** of `prepare_data` of a `jax_source` module, without a message:
+  - An entry read from a vector of arrays written as `rows = [a, b]` changed when the entry
+    was replaced later: `e = rows[1]; rows[1] = c` left `e` equal to `c`. So did the row of
+    a loop over `rows`, and an entry kept from one pass of a loop to the next. `e` is now
+    the array that was read, as in Julia.
+  - `collect(rows)` of a vector of arrays or records that comes from a comprehension was the
+    same vector: replacing an entry of one replaced it in the other.
+  - `view(rows, 1:2)` of a vector of arrays that comes from a comprehension or `push!` was a
+    copy: replacing an entry of the view or of the vector did not reach the other. The same
+    held for a view taken by a helper that stores through it.
+  - `2 .* rows` and `rows .+ rows` of a vector of arrays that is an input or comes from a
+    comprehension repeated or joined the vector. They now take its arrays one by one.
+- **Fixed:** `prepare_data` computes these, which raised a Python error or were refused:
+  `[a, b]` of arrays that differ in length, `sum.(rows)`, `length.(rows)` and other
+  functions of each array of a vector, `-rows`, `2rows` and `rows / 2`, and `push!` onto a
+  literal of tuples or named tuples. Export a module again to get the fixes.
+
 ## 0.2.367
 
 - **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line

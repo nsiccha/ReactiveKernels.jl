@@ -11,7 +11,7 @@ const V = Vector{Float64}
 const X = [0.5, 1.5, -0.25, 2.0]
 const CASES = NamedTuple[]
 # `q`, computed from data alone, and a value and a gradient that read it.
-function on_the_host(f, args::Tuple = (X,))
+function host_case(f, args::Tuple = (X,))
     names = (:x, :n)[1:length(args)]
     params = (:(x::V), :(n::Int))[1:length(args)]
     k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, $(params...)) = begin
@@ -19,9 +19,10 @@ function on_the_host(f, args::Tuple = (X,))
         total = s * q
         return total
     end
-    push!(CASES, (; name = string(f), kernel = k, args = (2.0, args...), have = (:s, names...),
-                  data = names, want = :total, grad = true))
+    (; name = string(f), kernel = k, args = (2.0, args...), have = (:s, names...),
+       data = names, want = :total, grad = true)
 end
+on_the_host(f, args::Tuple = (X,)) = push!(CASES, host_case(f, args))
 
 # Whole arrays.
 @traceable whole(x) = begin a = zeros(length(x)); a .= 2 .* x; sum(a) + a[1] end
@@ -122,6 +123,50 @@ foreach(on_the_host, (branch_not_taken, branch_taken, list_not_taken, list_taken
                       by_a_second_name, from_the_second_pass, new_in_every_pass, another_argument,
                       entries_chosen, sorted_and_by_a_helper, grown_by_a_helper, whole_matrix))
 
+# `rows[1] = c` replaces an entry of a vector of arrays. An entry read before it is
+# still the old array (snag on-the-numpy-pat-f2b502c1).
+@traceable entry_replaced(x) = begin b = copy([x, 2x]); e = b[1]; b[1] = 5x; e[1] + 10b[1][1] end
+@traceable entries_replaced(x) = begin b = [1x, 2x]; s = 0.0; for i in 1:2; e = b[i]; b[i] = 0 * x; s += e[1]; end; s end
+@traceable swapped_entries(x) = begin b = [1x, 2x]; t = b[1]; b[1] = b[2]; b[2] = t; b[1][1] + 10b[2][1] end
+@traceable replaced_while_looped(x) = begin b = [1x, 2x]; s = 0.0; for r in b; b[2] = 9x; s = 10s + r[1]; end; s end
+@traceable replaced_while_numbered(x) = begin b = [1x, 2x]; s = 0.0; for (i, r) in enumerate(b); b[i] = 7x; s = 10s + r[1]; end; s end
+@traceable entry_carried(x) = begin b = [1x, 2x]; e = b[1]; s = 0.0; for i in 1:2; s += e[1]; e = b[i]; b[i] = 4x; end; s + e[1] end
+@traceable matrix_replaced(x) = begin b = [ones(2, 2), 2 .* ones(2, 2)]; e = b[1]; b[1] = fill(x[1], 2, 2); e[1, 2] + 10b[1][1, 2] end
+@traceable replaced_by_another_length(x) = begin b = [1x, x[1:2]]; e = b[1]; b[1] = x[2:4]; e[4] + 10b[1][3] + length(b[1]) + sum(b[2]) end
+@traceable record_replaced(x) = begin b = [(; m = 1x), (; m = 2x)]; r = b[1]; b[1] = (; m = 5x); r.m[1] + 10b[1].m[1] end
+struct Reading
+    v::V
+    w::Float64
+end
+@traceable struct_replaced(x) = begin b = [Reading(1x, 2.0), Reading(2x, 3.0)]; r = b[1]; b[1] = Reading(5x, 4.0); r.v[1] + 10b[1].v[1] + b[2].w end
+@traceable record_pushed(x) = begin b = [(x[1], 2.0)]; push!(b, (3.0, 4.0)); b[2][1] + 10length(b) end
+foreach(on_the_host, (entry_replaced, entries_replaced, swapped_entries, replaced_while_looped, replaced_while_numbered,
+                      entry_carried, matrix_replaced, replaced_by_another_length, record_replaced, struct_replaced,
+                      record_pushed))
+
+# A slice, `copy` and `collect` hold the entries of their time. A view of the vector reads
+# and replaces the entries of the vector itself.
+@traceable slice_kept(x) = begin b = copy([1x, 2x]); e = b[1:2]; b[1] = 9x; e[1][1] + 10b[1][1] end
+@traceable collected_kept(x) = begin b = [1x, 2x]; c = collect(b); d = collect(view(b, 1:2)); b[1] = 9x; c[1][1] + 10d[1][1] + 100b[1][1] end
+@traceable replaced_under_view(x) = begin b = [1x, 2x]; v = view(b, 1:2); b[1] = 5x; v[1][1] + 10b[1][1] end
+@traceable replaced_through_view(x) = begin b = [k * x for k in 1:3]; v = @view b[2:3]; v[1] = 5x; b[2][1] + 10b[3][1] + 100length(v) end
+@traceable replaced_under_mask(x) = begin b = [1x, 2x, 3x]; v = view(b, [true, false, true]); b[3] = 5x; v[2][1] + 10v[1][1] end
+@traceable replace_by_view!(b, y) = begin v = view(b, 1:2); v[1] = y; nothing end
+@traceable replaced_by_helper(x) = begin b = [1x, 2x]; replace_by_view!(b, 5x); b[1][1] + 10b[2][1] end
+@traceable view_replaced_in_loop(x) = begin b = [1x, 2x]; v = view(b, 1:2); s = 0.0; for i in eachindex(v); v[i] = 3v[i]; s += b[i][1]; end; s end
+@traceable record_under_view(x) = begin b = [(; a = x[1]), (; a = x[2])]; v = view(b, 1:2); b[1] = (; a = 9.0); v[1].a + 10v[2].a end
+foreach(on_the_host, (slice_kept, collected_kept, replaced_under_view, replaced_through_view, replaced_under_mask,
+                      replaced_by_helper, view_replaced_in_loop, record_under_view))
+
+# Arithmetic of a whole vector of arrays takes its arrays one by one.
+@traceable rows_added(x) = begin b = [1x, 2x]; c = b + b; c[1][1] + 10c[2][2] + 100length(c) end
+@traceable rows_scaled(x) = begin b = [k * x for k in 1:2]; c = 2b - b ./ 4; d = -b / 2; c[1][1] + 10c[2][2] + 100length(c) + d[2][1] end
+@traceable rows_dotted(x) = begin b = [1x, x[1:2]]; c = 2 .* b .+ b; d = [2, 3] .* b; c[1][1] + 10c[2][2] + 100length(c) + d[2][1] end
+@traceable numbers_of_rows(x) = begin b = [1x, x[1:2]]; sum(length.(b)) + sum.(b)[2] + sum.(abs2, b)[1] + (r -> r[1] + x[2]).(b)[2] end
+@traceable one_row_spread(x) = begin b = [1x, 2x]; c = [x] .+ b; c[1][1] + 10c[2][2] end
+@traceable rows_of_three_and_two(x) = begin b = [1x, 2x]; c = b .+ [x, x, x]; c[1][1] end
+foreach(on_the_host, (rows_added, rows_scaled, rows_dotted, numbers_of_rows, one_row_spread, rows_of_three_and_two))
+
 # Integers, and what the type does not hold.
 @traceable whole_numbers(x) = begin n = zeros(Int, 4); n .= 2 .* round.(x); n[1] = 2x[1]; n[2] += 3; sum(n) / 4 end
 @traceable converted(x) = begin k = Int(x[4]); j = Int32(x[4]); b = Bool(x[4] - 1); k + j + b + 0.5 end
@@ -167,6 +212,32 @@ end
         nothing
     end
     @test src === nothing || rk_jax_evaluate(src, :kernel, (2.0, X); prepare = true) ≈ 2 * f(copy(X))
+end
+
+# Replacing the list entry must work. The last two helpers write into x itself
+# in Julia, so the exporter may refuse them to protect the caller's input.
+@traceable input_replaced(x) = begin b = [x, 2x]; e = b[1]; b[1] = 5x; e[1] + 10b[1][1] end
+@traceable data_kept(x) = begin b = [x, 2x]; b[1][1] = 50.0; b[1][1] + b[2][2] end
+@traceable data_kept_beside_copies(x) = begin z = [x, 2x]; b = [x, [copy(v)[2] for v in z]]; b[1][1] = 50.0; b[1][1] + b[2][2] end
+@testset "prepare_data leaves the caller's array as it was: $f" for f in (input_replaced, data_kept, data_kept_beside_copies)
+    c = host_case(f, (copy(X),))
+    src = try
+        jax_source(c.kernel; c.have, c.want, c.data)
+    catch e
+        f !== input_replaced && e isa JAXEmissionError || rethrow()
+        @test occursin("writes into an array that the argument `x` holds too", sprint(showerror, e))
+        continue
+    end
+    @test !occursin("no host translation", src.text)
+    rk_jax_test_cases([c])
+    if rk_jax_available()
+        dir = mktempdir()
+        write(joinpath(dir, "model.py"), src.text)
+        write(joinpath(dir, "check.py"), "import numpy as np, model\nx = np.array($X)\nmodel.prepare_data(x=x)\nprint(x.tolist())\n")
+        @test readchomp(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`) == string(X)
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
+    end
 end
 
 # `a[2]` is a number, which Julia cannot write into.

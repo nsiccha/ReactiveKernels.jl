@@ -2029,6 +2029,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
     T = isempty(values) ? Float64 : promote_type((_jax_argument_type(v) for v in values)...)
     isempty(values) && ctx.host !== nothing && return _host_list(ctx, Vector{T})
     isempty(values) && return _PyVal("jnp.zeros((0,), dtype=" * _jax_dtype(T) * ")", Vector{T})
+    rows = ctx.host === nothing ? nothing : _host_literal_rows(values, T)
+    rows === nothing || return rows
     v = _PyVal("jnp.stack([" * join((v.code for v in values), ", ") * "])", Vector{T})
     if ctx.host === nothing && T <: AbstractVector{<:Number}
         # A literal's rows remain vectors for Julia dispatch. Their logical
@@ -8488,6 +8490,8 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
     # Adjoint vectors are stored with their sole non-singleton axis. Give
     # broadcasting their logical matrix rank before aligning trailing axes.
     v = _jax_broadcast(ctx, f, _jax_row_matrices(args); equal_sizes = true)
+    # Inference gives `Any` for the sum of two vectors of arrays.
+    ctx.host !== nothing && _jax_ragged(v.T) && return v
     T = _jax_return_type(f, Any[a.T for a in args])
     _PyVal(v.code, T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
@@ -8570,6 +8574,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     args = _jax_bool_operands(f, args)
     any(a -> !a.static, args) && (args = map(a -> _jax_float_static(ctx, a), args))
     args = _jax_double_beside_single(ctx, f, _jax_literal_operands(ctx, f, args))
+    f in ((-), (/)) && _host_scales_rows(ctx, args) && return _jax_broadcast(ctx, f, args)
     if haskey(_JAX_INFIX, f)
         op = _JAX_INFIX[f]
         length(args) == 1 && f === (-) &&
@@ -9057,6 +9062,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
         left = ndims(a.T) == 1 && ndims(b.T) == 2 ? _py_atom(a.code) * "[:, None]" : a.code
         return _jax_result(*, args, _jax_matmul_code(ctx, a, b, left, b.code))
     end
+    _host_scales_rows(ctx, args) && return _jax_broadcast(ctx, *, args)
     all(a -> _jax_multiplied_as_number(ctx, a), args) ||
         return _jax_traceable_or_lowered(ctx, *, args)
     _jax_elementwise_result(*, args, _jax_product_code(ctx, args))
@@ -11334,6 +11340,9 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
     _jax_is_array(x.T) || _jax_error("`collect` of `", x.T, "`", _jax_where(ctx))
     # An adjoint vector collects to its matrix of one row.
     _jax_adjoint_vector(x.T) && return _jax_row_matrix(x)
+    # The host's list of arrays or records: the collected one holds the same entries.
+    ctx.host !== nothing && (_jax_ragged(x.T) || _host_tuple_vector(x.T)) && ndims(x.T) == 1 &&
+        return _PyVal("list(" * x.code * ")", Vector{eltype(x.T)}, true)
     # The copy has the lengths `x` has, of a row, of a group's rows or of
     # records. It is a new array, so the mark of a view is not its own.
     _host_detached(ctx, x, _PyVal(x.code, Array{eltype(x.T),ndims(x.T)}, false, x.extent, x.limit,
@@ -11655,6 +11664,8 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
         T = _jax_type_of_value(args[1])
         T isa Type && T <: Integer && return _jax_function_call(ctx, f, args)
     end
+    rows = _host_row_broadcast(ctx, f, args)
+    rows === nothing || return rows
     ctx.host === nothing && any(a -> _jax_record_rows(a.T), args) &&
         return _jax_broadcast_rows(ctx, f, args)
     single_row = _jax_only_adjoint_vectors(args)
@@ -14061,9 +14072,9 @@ function _jax_call_positional(ctx::_JaxContext,
         return _jax_property(ctx, x, _jax_static_symbol(ctx, args[2]))
     _jax_is_tuple(x.T) && length(args) >= 2 && return _jax_tuple_element(ctx, x, args[2])
     if f !== getfield && _jax_is_array(x.T)
-        v = _jax_index_values(ctx, x, args[2:end])
-        ctx.host === nothing && return v
-        return f === getindex ? _host_slice(ctx, x, v) : _host_with_views(() -> _host_slice(ctx, x, v), ctx)
+        ctx.host === nothing && return _jax_index_values(ctx, x, args[2:end])
+        read() = _host_slice(ctx, x, _jax_index_values(ctx, x, args[2:end]))
+        return f === getindex ? read() : _host_with_views(read, ctx)
     end
     _jax_function_call(ctx, f, args)
 end
