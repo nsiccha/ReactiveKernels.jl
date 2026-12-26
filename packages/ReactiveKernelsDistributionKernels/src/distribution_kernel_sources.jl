@@ -2704,12 +2704,36 @@ ReactiveKernels.@_record_source _hmm_checked_transition(log_transition, K, T) =
     return forward
 end
 
+# The same recursion with one scan step for each step of the series. The carry
+# holds the log weight with which the paths so far enter each state. A step
+# allocates that vector, so the scan's cost keeps it out of every plan that can
+# use a history. FlatPPL has no history of a scan's own outputs, and its scan
+# carries a vector as it is: `flatppl_source` plans this recipe.
+ReactiveKernels.@_record_source _hmm_moves(log_transition, t) =
+    ndims(log_transition) == 3 ?
+    log_transition[:, :, min(t, size(log_transition, 3))] : log_transition
+@kernel _hmm_log_weights_by_step(log_emissions, log_transition,
+        log_initial) = begin
+    K = length(log_initial)
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, K)
+    checked_transition = _hmm_checked_transition(log_transition, K, T)
+    @recipe (cost = 100) totals = scan(1:T; init = log_initial) do entering, t
+        weights = entering .+ checked_emissions[t, :]
+        moved = logsumexp(weights .+ _hmm_moves(checked_transition, t); dims = 1)
+        (vec(moved), logsumexp(weights))
+    end
+    return T == 0 ? 0.0 : totals[T]
+end
+
 @kernel hmm_log_weights_logdensity(log_emissions, log_transition,
         log_initial) = begin
     K = length(log_initial)
     T = size(log_emissions, 1)
     forward = _hmm_log_weights_forward(log_emissions, log_transition, log_initial)
-    return T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
+    @recipe logpdf = T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
+    @recipe logpdf = _hmm_log_weights_by_step(log_emissions, log_transition, log_initial)
+    return logpdf
 end
 
 # The probability laws' forward pass weighs each step in probability space.
@@ -2891,6 +2915,67 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
     return sum(steps)
 end
 
+# The probability law with one scan step per step of the series, the twin of
+# `_hmm_log_weights_by_step`. For each state the carry holds the log weight with
+# which the paths so far enter it.
+#
+# The logarithm of a weight that is zero has no derivative. The paths that use
+# such a weight are therefore carried apart, as a weight that is zero but has
+# their derivative. It is relative to exp(scale), with a scale for each state,
+# the log weight of these paths with one in place of the zero.
+ReactiveKernels.@_record_source @inline _hmm_log_weight(weight) =
+    weight == 0 ? oftype(float(weight), -Inf) : log(weight)
+ReactiveKernels.@_record_source @inline _hmm_shift(total) =
+    isfinite(total) ? total : zero(total)
+ReactiveKernels.@_record_source @inline _hmm_if_zero(weight, zero_weight, other) =
+    weight == 0 ? zero_weight : other
+ReactiveKernels.@_record_source @inline _hmm_apart_start(weight, count, other) =
+    weight == 0 ? weight * count : other
+# A share can underflow even when its product with the incoming derivative
+# is near one. Apply its square root twice, in both directions.
+ReactiveKernels.@_record_source @inline function _hmm_apart_route(apart, route, scale)
+    root = isfinite(scale) ? exp((route - scale) * 0.5) : 0.0
+    return (apart * root) * root
+end
+# Even when the derivative overflows, the contribution to the value is zero.
+# Two finite factors then give zero in the forward pass and Inf in reverse.
+ReactiveKernels.@_record_source @inline function _hmm_apart_weight(apart, gap)
+    overflow = gap > _log_max_float()
+    factor = overflow ? floatmax(Float64) : exp(gap)
+    return (apart * factor) * (overflow ? 2.0 : 1.0)
+end
+@kernel _hmm_by_step(log_emissions, transition, initial) = begin
+    K = length(initial)
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, K)
+    checked_transition = _hmm_checked_transition(transition, K, T)
+    log_transition = _hmm_log_weight.(checked_transition)
+    weight = float.(initial)
+    # Several zero weights can lead to the same state. Their derivatives can
+    # sum to more than floatmax even if each fits. Carry their mean, counting
+    # all input weights, and undo the division at each zero weight in reverse.
+    count = float(K + K * K)
+    log_count = log(count)
+    @recipe (cost = 100) totals = scan(1:T; init = (; log_entering = _hmm_log_weight.(weight),
+            apart = _hmm_apart_start.(weight, count, 0.0),
+            scale = _hmm_if_zero.(weight, 0.0, -Inf))) do carry, t
+        emissions = checked_emissions[t, :]
+        weights = carry.log_entering .+ emissions
+        scales = carry.scale .+ emissions
+        total = logsumexp(weights)
+        moves = _hmm_moves(checked_transition, t)
+        log_moves = _hmm_moves(log_transition, t)
+        routes = _hmm_if_zero.(moves, weights, scales .+ log_moves)
+        scale = logsumexp(routes; dims = 1)
+        apart = sum(_hmm_apart_route.(_hmm_apart_start.(moves, count, carry.apart),
+                                      routes, scale); dims = 1)
+        ((; log_entering = vec(logsumexp(weights .+ log_moves; dims = 1)),
+            apart = vec(apart), scale = vec(scale)),
+            total + sum(_hmm_apart_weight.(carry.apart, scales .- _hmm_shift(total) .- log_count)))
+    end
+    return T == 0 ? 0.0 : totals[T]
+end
+
 @kernel hmm_logdensity(log_emissions, transition, initial) = begin
     K = length(initial)
     T = size(log_emissions, 1)
@@ -2899,7 +2984,7 @@ end
     # data, and only the selected scans run. The two-state pass is NaN where
     # the log-space law has to answer; one state always takes that law.
     weighed = K == 2 ? _hmm_pair_logdensity(log_emissions, transition, initial) : NaN
-    return if K > 2
+    @recipe logpdf = if K > 2
         forward = _hmm_forward(log_emissions, transition, log_initial)
         T == 0 ? 0.0 : _hmm_total(forward.alpha, (T - 1) * K, K)
     elseif isfinite(weighed)
@@ -2907,6 +2992,9 @@ end
     else
         hmm_log_weights_logdensity(log_emissions, log.(transition), log_initial)
     end
+    # One program for every number of states, at a higher cost.
+    @recipe logpdf = _hmm_by_step(log_emissions, transition, initial)
+    return logpdf
 end
 
 # The state path's posterior. Each law sums the weights of every state path;

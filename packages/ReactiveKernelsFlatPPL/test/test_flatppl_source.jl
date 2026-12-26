@@ -903,12 +903,12 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(ranges), args) =
 ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(block), args) =
     ReactiveKernelsFlatPPL._FlatPPL.cell_vector(args...)
 
-@kernel cells(z, offsets, dims, pick, ord, g, t, y, s) = begin
+@kernel cells(z, offsets, dims, pick, g, t, y, s) = begin
     blocks = ranges(offsets)
     views = plate(pick) do j
         block(view(z, blocks[j]), dims[j])
     end
-    means = plate(ord, views) do i, u
+    means = plate(collect(eachindex(t)), views) do i, u
         u[vec(g)[i]] .+ vec(t)[i]
     end
     sums = plate(means, y, s) do m, w, scale
@@ -954,29 +954,28 @@ end
           (values=[0, 4, 0, 0], starts=[2, 1, 0, 2], ends=[1, 3, 4], cells=[1, 2, 2, 3])
 
     data = (; z=collect(1.0:5.0), offsets=[0, 2, 5], dims=[(2,), (3,)],
-            pick=[2, 1], ord=[1, 2], g=[[3, 1, 3], [2]], t=[[0.5, 0.1, 0.2], [0.3]],
+            pick=[2, 1], g=[[3, 1, 3], [2]], t=[[0.5, 0.1, 0.2], [0.3]],
             y=[[1.0, 2.0, 3.0], [1.0]], s=[1.0, 2.0])
     emit(d) = RK.flatppl_source(cells, d; want=:total)
     mu = RK.flatppl_source(cells, data; want=:means)
     @test mu.dims == (4,)
-    @test endswith(mu.text, "(port1[port2[port4[port6.cells]] .+ port6.values] .+ port7.values)")
+    @test endswith(mu.text, "(port1[port2[port4[port5.cells]] .+ port5.values] .+ port6.values)")
     src = emit(data)
     @test src.dims == ()
     @test count("scan(", src.text) == 1
-    @test occursin("port9[port6.cells]", src.text)
+    @test occursin("port8[port5.cells]", src.text)
     @test isempty(src.constants)
     expected = (5.5-1.0)^2 + (3.1-2.0)^2 + (5.2-3.0)^2 + ((2.3-1.0)/2.0)^2
     @test RK.prepare(RK.plan(cells; want=:total))(values(data)...) ≈ expected
 
     for n in (1, 17)
         g = [fill(1, i) for i in 1:n]
-        ord = collect(1:n)
-        repeated = (; data..., g, ord, pick=ones(Int, n), s=ones(n),
-                    t=[zeros(i) for i in ord], y=[ones(i) for i in ord])
+        repeated = (; data..., g, pick=ones(Int, n), s=ones(n),
+                    t=[zeros(i) for i in 1:n], y=[ones(i) for i in 1:n])
         @test emit(repeated).text == src.text
         other = RK.flatppl_source(cells, repeated; want=:means)
         @test other.text == mu.text
-        @test other.dims == (sum(ord),)
+        @test other.dims == (sum(1:n),)
     end
 
     # The third local element of the first block would spill into the
@@ -991,7 +990,6 @@ end
     @test_throws "packed block length" emit((; data..., offsets=[0, 2, 4]))
     @test_throws "outside block table" emit((; data..., pick=[3, 1]))
     @test_throws "block shape mismatch" emit((; data..., dims=[(3,), (2,)]))
-    @test_throws "needs cell order" emit((; data..., ord=[2, 1]))
     @test_throws "unaligned ragged inputs" emit((; data..., t=[ones(2), ones(2)]))
     @test_throws "unaligned ragged inputs" emit((; data..., y=[ones(2), ones(2)]))
     @test_throws "unequal vector lengths" emit((; data..., s=[1.0]))
@@ -1300,9 +1298,10 @@ end
     @test_throws "outside local block" emit((; m..., g=[m.g[1],[1,3]]))
     select(rows) = RK.flatppl_source(selected, (; m..., rows); want=:y)
     @test select([1,2]).dims == pred.dims
-    @test_throws "needs cell order" select([2,1])
-    @test_throws "needs cell order" select([1,1])
-    @test_throws "needs cell order" select([1])
+    @test select([2,1]).dims == pred.dims
+    @test select([2,1]).text == select([1,2]).text
+    @test_throws "take each of them once" select([1,1])
+    @test_throws "take each of them once" select([1])
     for k in (3,17)
         @test scale((; s..., pick=fill(2,k), t=fill(t[1],k))).text == f.text
         other = (; m..., ia=fill(2,k), ib=fill(1,k),
@@ -1323,6 +1322,7 @@ using ReactiveKernels: @kernel
 @kernel scaled(a, b, M) = y = a * (b * sqrt(2pi)) ^ (size(M, 2) / 2)
 @kernel greek(a, b, M) = y = a * (b * sqrt(2π)) ^ (size(M, 2) / 2)
 @kernel extent(M, d) = y = size(M, d)
+@kernel trailing(M) = y = size(M, 2) + 10 * size(M, 3)
 @kernel power(x, y) = z = x^y
 @kernel first_value(a, b) = y = ifelse(true, a, b)
 @kernel second_value(a, b) = y = ifelse(false, a, b)
@@ -1378,7 +1378,11 @@ end
         for d in (0, 2, 1.0, [1])
             @test_throws "vector dimension" RK.flatppl_source(extent, (; M, d); want=:y)
         end
+        # The source can name such an axis: its length is one for every binding.
+        @test RK.flatppl_source(trailing, (; M); want=:y).text == "kernel(port1) = (1 + (10 * 1))"
+        @test RK.prepare(trailing; want=:y)(M) == 11
     end
+    @test RK.flatppl_source(trailing, (; M=ones(2, 4)); want=:y).text == "kernel(port1) = (sizeof(port1)[2] + (10 * 1))"
 end
 
 @testset "Matrix axes remain in the exponent" begin
@@ -1595,7 +1599,13 @@ end
         @test emit(rows, data).text == v.text
         @test emit(rows, data).dims == (n,)
     end
-    @test_throws ArgumentError emit(cols, (; A))
+    # The sums of the columns are one row.
+    c = emit(cols, (; A))
+    @test c.dims == size(RK.prepare(cols)(A)) == (1, 2)
+    for (n,k) in ((1,1), (4,1), (1,9), (17,5))
+        @test emit(cols, (A=ones(n,k),)).text == c.text
+        @test emit(cols, (A=ones(n,k),)).dims == (1,k)
+    end
     @test_throws ArgumentError emit(other_axis, (; A, d=2))
     @test_throws ArgumentError emit(with_init, (; A))
     @test_throws ArgumentError emit(rows, (A=ones(4),))
@@ -1624,8 +1634,6 @@ end
     groups = [[2,4],[1],[3,5,6]]
     src = emit(picked, (; z,groups))
     @test src.text == "predict(port1, port2) = port1[port2.values]"
-    @test emit(by_order, (; z,groups,ord=[1,2,3])).text ==
-          "predict(port1, port2, port3) = port1[port2.values]"
     sums = emit(totals, (; z,groups))
     @test count("scan(", sums.text) == 1
     @test occursin("values = port1[port2.values]", sums.text)
@@ -1640,7 +1648,13 @@ end
     for g in ([[1],[0,2]], [[7],[1]], [[1],Int[]])
         @test_throws ArgumentError emit(picked, (; z,groups=g))
     end
-    @test_throws "ragged gather needs cell order" emit(by_order, (; z,groups,ord=[2,1,3]))
+    # One text for every order, also for the one that changes nothing.
+    ordered = emit(by_order, (; z,groups,ord=[2,1,3]))
+    @test ordered.dims == (6,)
+    for ord in ([3,1,2], [1,2,3])
+        @test emit(by_order, (; z,groups,ord)).text == ordered.text
+    end
+    @test_throws "take each of them once" emit(by_order, (; z,groups,ord=[2,1,1]))
     @test_throws ArgumentError emit(picked, (; z=1.0, groups))
     @test_throws ArgumentError emit(picked, (; z=[1,2,3,4,5,6], groups))
 end
@@ -2029,10 +2043,14 @@ emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:path)
     @test RK.prepare(projected; want=:y)(values(args)...) ≈
           [args.b; args.b .- cumsum(args.a .+ cumsum(z))]
     @test endswith(emit(scalar, args).text, ".v2")
-    @test_throws "not a carried value" emit(different, args)
+    # An output that the carry does not hold becomes one more field of it.
+    apart = emit(different, args)
+    @test endswith(apart.text, ".value")
+    @test RK.prepare(different; want=:y)(values(args)...) ≈
+          cumsum(args.a .+ cumsum(z)) .* -1 .- args.b .+ args.a .+ cumsum(z)
     @test_throws "changed scan fields" emit(renamed, args)
-    @test_throws "real scalar fields" emit(scalar, (; args..., b=1))
-    @test_throws "real scalar fields" emit(scalar, (; args..., a=[1.0]))
+    @test_throws "fields that are real numbers" emit(scalar, (; args..., b=1))
+    @test_throws ArgumentError emit(scalar, (; args..., a=[1.0]))
     @test_throws "empty input" emit(scalar, (; args..., z=Float64[]))
     @test endswith(emit(single, (; z, a=0.4)).text, "scan(path_step1, port2, port1)")
 end
@@ -2869,7 +2887,7 @@ end
     @test_throws "index outside" emit(packed, (; data..., ids=[1,3]))
     @test_throws "unequal vector lengths" emit(packed, (; data..., seeds=[1.0]))
     @test_throws "empty scan" emit(packed, (; data..., steps=1))
-    @test_throws "real scalar fields" emit(packed, (; data..., totals=[1,2]))
+    @test_throws "fields that are real numbers" emit(packed, (; data..., totals=[1,2]))
 
     ab = (; a=[1.0,2.0], b=[0.1,-0.1], z=[0.1,0.3])
     @test emit(with_history, (; z=ab.z, previous=ab.a)).dims == (4,)
@@ -4823,6 +4841,39 @@ end
     end
 end
 
+# Whole blocks, and an operation on them, in another order.
+@kernel ordered_blocks(z, offsets, dims, pick, s::V, i::Vector{Int}) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    scaled = plate(views, s) do v, scale
+        v .* scale .+ 1.0
+    end
+    a = views[i]
+    b = scaled[i]
+    out = plate(a, b) do u, v
+        sum(u .* v)
+    end
+end
+
+@testset "Whole blocks in another order" begin
+    data(lengths, pick, i) = (z=sin.(1.0:sum(lengths)), offsets=[0; cumsum(lengths)],
+                              dims=[(n,) for n in lengths], pick, s=collect(0.5 .* (1.0:length(pick))), i)
+    checked(d) = (src = emit(ordered_blocks, d); julia = native(ordered_blocks, d);
+                  @test src.dims == size(julia);
+                  @test evaluate(src, (; d..., dims=first.(d.dims))) ≈ julia; src)
+    src = checked(data([3, 3], [1, 2], [2, 1]))
+    # Blocks of one length can repeat, in the selection and in the order.
+    for (pick, i) in (([1, 2], [1, 2]), ([2, 2, 1], [3, 1, 1]), ([2, 1], [2]))
+        @test checked(data([3, 3], pick, i)).text == src.text
+    end
+    # Blocks of different lengths are each taken once.
+    @test checked(data([2, 4, 1], [2, 3, 1], [3, 1, 2])).text == src.text
+    @test_throws ArgumentError emit(ordered_blocks, data([2, 4], [1, 2], [2, 2]))
+    @test_throws "outside the cells" emit(ordered_blocks, data([3, 3], [1, 2], [3, 1]))
+end
+
 @testset "A cell uses its own block of a packed vector" begin
     blocks(lengths, pick) = (z=sin.(1.0:sum(lengths)), offsets=[0; cumsum(lengths)],
                              dims=[(n,) for n in lengths], pick)
@@ -4970,12 +5021,12 @@ end
     for other in ([[0.7, 0.1], Float64[]], [Float64[], [0.7, 0.1], Float64[], [0.3]])
         @test check(scaled_by_first, (; a=0.5, y=other)).text == src.text
     end
+    src = check(steps_of, (; a=0.5, y))
+    @test check(steps_of, (; a=0.5, y=[[0.3, -0.5], [0.1, 0.4], [0.7, 0.1]])).text == src.text
     # These cells are functions of their vectors, which need one length.
-    for k in (steps_of, centred)
-        src = check(k, (; a=0.5, y=[[0.3, -0.5, 0.2], [0.1, 0.4, 0.6]]))
-        @test check(k, (; a=0.5, y=[[0.3, -0.5], [0.1, 0.4], [0.7, 0.1]])).text == src.text
-        @test_throws "equal nonempty" emit(k, (; a=0.5, y))
-    end
+    src = check(centred, (; a=0.5, y=[[0.3, -0.5, 0.2], [0.1, 0.4, 0.6]]))
+    @test check(centred, (; a=0.5, y=[[0.3, -0.5], [0.1, 0.4], [0.7, 0.1]])).text == src.text
+    @test_throws "equal nonempty" emit(centred, (; a=0.5, y))
     src = check(by_position, (; a=0.5, y, at=[[3, 1, 1], [2, 2]]))
     @test check(by_position, (; a=0.5, y=[[0.7, 0.1]], at=[[1, 2]])).text == src.text
     # An index vector alone, which can be longer than the vector it reads.
@@ -5039,6 +5090,866 @@ end
     end
     @test_throws "equal nonempty" emit(nested_reads, (; a=0.5, y=[sin.(1.0:5), cos.(1.0:4)]))
     @test_throws "shared inner plate operand" emit(integer_lengths, (; a=0.5, n=[[2, 1, 3], [1, 2]]))
+end
+
+end
+
+# Series of different lengths: steps through each of them, and whole series in
+# another order or joined with others.
+module FlatPPLSeriesTests
+
+using Test
+import ReactiveKernels as RK
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: @kernel, plate
+
+include("flatppl_target.jl")
+
+const V = Vector{Float64}
+const VI = Vector{Int}
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+const PREPARED = IdDict{Any,Any}()
+native(k, d) = get!(() -> RK.prepare(k; want=:out), PREPARED, k)(values(d)...)
+given(x) = x isa Union{Vector{V},Vector{VI}} ? RK.flatppl_segments(x) : x
+flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+# The written text has Julia's value, in the order of the series.
+function check(k, d)
+    src, julia = emit(k, d), flat(native(k, d))
+    @test src.dims == size(julia)
+    @test flat(evaluate(src, map(given, d))) ≈ julia
+    src
+end
+# Series with these lengths, whose entries all differ.
+series(lengths...) = [sin.((1.0:n) .+ 10i) for (i, n) in enumerate(lengths)]
+counts(lengths...) = [mod.((1:n) .* (i + 1), 5) for (i, n) in enumerate(lengths)]
+
+@kernel steps(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(1:length(v)) do t
+            -0.5 * (v[t] - a)^2
+        end
+        sum(s)
+    end
+end
+@kernel each_step(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(eachindex(v)) do t
+            v[t] * exp(a * t)
+        end
+        sum(s)
+    end
+end
+# A step reads its own series, another one, and a number of the group.
+@kernel two_series(b::V, y::Vector{V}, z::Vector{V}) = begin
+    out = plate(b, y, z) do m, v, w
+        c = w .* m
+        s = plate(1:length(v)) do t
+            before = t > 1 ? c[t-1] : m
+            v[t] * before
+        end
+        sum(s)
+    end
+end
+@kernel regression(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(2:length(v)) do t
+            (v[t] - a * v[t-1])^2
+        end
+        sum(s)
+    end
+end
+# The entries themselves, joined.
+@kernel residuals(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        plate(2:length(v)) do t
+            v[t] - a * v[t-1] * t
+        end
+    end
+end
+@kernel count_steps(a::Float64, n::Vector{VI}, y::Vector{V}) = begin
+    out = plate(n, y) do k, v
+        s = plate(1:length(k), k) do t, c
+            c * exp(a * v[t])
+        end
+        sum(s)
+    end
+end
+@kernel each_count(a::Float64, n::Vector{VI}) = begin
+    out = plate(n) do k
+        s = plate(k) do c
+            c * a
+        end
+        sum(s)
+    end
+end
+# Operations that need the positions, or the steps, as one array.
+@kernel weighted_positions(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        at = 1:length(v)
+        sum(v .* at) * a
+    end
+end
+@kernel centred_steps(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(1:length(v)) do t
+            a * (v[t] - sum(v))
+        end
+        sum(s)
+    end
+end
+
+@testset "An inner plate steps through series of different lengths" begin
+    for k in (steps, each_step)
+        src = check(k, (; a=0.5, y=series(2, 3)))
+        # As many series as steps, one series, and series without a step.
+        for y in (series(2, 2), series(3), series(1, 1, 1), series(0, 2, 0, 1), series(4, 1, 3))
+            @test check(k, (; a=0.5, y)).text == src.text
+        end
+    end
+    @test occursin("scan(", emit(steps, (; a=0.5, y=series(2, 3))).text)
+    src = check(two_series, (; b=[0.5, -1.0], y=series(2, 3), z=reverse.(series(2, 3))))
+    for lengths in ((2, 2), (1, 4, 2), (3, 0, 1))
+        y = series(lengths...)
+        @test check(two_series, (; b=cos.(1.0:length(y)), y, z=map(v -> v .+ 1, y))).text == src.text
+    end
+    # The third step reads the second entry of the other series.
+    @test check(two_series, (; b=[0.5, 1.0], y=series(2, 3), z=series(1, 2))).text == src.text
+    @test_throws ArgumentError emit(two_series, (; b=[0.5, 1.0], y=series(2, 3), z=series(1, 1)))
+    for k in (regression, residuals)
+        src = check(k, (; a=0.5, y=series(2, 3)))
+        for y in (series(2, 2), series(5), series(4, 2, 3))
+            @test check(k, (; a=0.5, y)).text == src.text
+        end
+        # The positions come from a scan over all steps, which runs once.
+        @test count("_later(", src.text) == 2
+        # The number of steps does not follow from array sizes then.
+        @test_throws "2:length(v) that is empty" emit(k, (; a=0.5, y=series(1, 3)))
+        @test_throws "2:length(v) that is empty" emit(k, (; a=0.5, y=series(0, 3)))
+    end
+    # Two series of one length at this binding can differ at the next.
+    @test emit(count_steps, (; a=0.5, n=counts(1, 2), y=series(3, 2))).text ==
+          emit(count_steps, (; a=0.5, n=counts(1, 2), y=series(1, 2))).text
+    src = check(count_steps, (; a=0.5, n=counts(2, 3), y=series(2, 3)))
+    @test check(count_steps, (; a=0.5, n=counts(1, 0, 4), y=series(1, 0, 4))).text == src.text
+    @test check(count_steps, (; a=0.5, n=counts(1, 2), y=series(3, 2))).text == src.text
+    @test_throws "outside a vector of the outer cell" emit(count_steps, (; a=0.5, n=counts(2, 3), y=series(3, 2)))
+    src = check(each_count, (; a=0.5, n=counts(2, 3)))
+    @test check(each_count, (; a=0.5, n=counts(0, 1, 4))).text == src.text
+    # FlatPPL has no array without entries.
+    for (k, d) in ((steps, (; a=0.5, y=series(0, 0))), (each_count, (; a=0.5, n=counts(0, 0))),
+                   (two_series, (; b=[0.5, 1.0], y=series(0, 0), z=series(0, 0))),
+                   (count_steps, (; a=0.5, n=counts(0, 0), y=series(0, 0))))
+        @test_throws "column of empty cells" emit(k, d)
+    end
+    # These cells are functions of their series, which need one length.
+    for k in (weighted_positions, centred_steps)
+        src = check(k, (; a=0.5, y=series(3, 3)))
+        @test check(k, (; a=0.5, y=series(2, 2, 2))).text == src.text
+        @test_throws ArgumentError emit(k, (; a=0.5, y=series(2, 3)))
+    end
+end
+
+@kernel reordered(a::Float64, y::Vector{V}, i::VI) = begin
+    c = plate(y) do v
+        v .* a
+    end
+    d = c[i]
+    out = plate(d) do v
+        sum(v .* v)
+    end
+end
+@kernel reordered_data(b::V, y::Vector{V}, i::VI) = begin
+    d = y[i]
+    out = plate(d, b) do v, m
+        sum(log.(v .+ m))
+    end
+end
+@kernel reordered_entries(a::Float64, y::Vector{V}, i::VI) = begin
+    c = plate(y) do v
+        v .* a
+    end
+    out = c[i]
+end
+# The plate iterates the order.
+@kernel by_order(b::V, y::Vector{V}, n::Vector{VI}, i::VI) = begin
+    c = plate(y) do v
+        2.0 .* v
+    end
+    out = plate(b, i) do m, j
+        sum(n[j] .* log.(y[j] .+ m)) + sum(c[j])
+    end
+end
+@kernel lengths_by_order(n::Vector{VI}, i::VI) = begin
+    out = plate(i) do j
+        length(n[j]) * 1.0
+    end
+end
+# Two orders one after the other, and then steps through the series.
+@kernel ordered_twice(a::Float64, y::Vector{V}, i::VI) = begin
+    c = plate(y) do v
+        v .* a
+    end
+    d = c[i]
+    e = d[i]
+    out = plate(e) do v
+        s = plate(2:length(v)) do t
+            v[t] - v[t-1]
+        end
+        sum(s)
+    end
+end
+
+@testset "Whole series in another order" begin
+    ns(y) = [mod.(1:length(v), 3) for v in y]
+    for k in (reordered, reordered_data, reordered_entries, by_order, ordered_twice)
+        inputs(y, i) = (; a=0.5, b=collect(1.5 .+ (1.0:length(y))), y, n=ns(y), i)
+        data(y, i) = NamedTuple{Tuple(k.have_names)}(inputs(y, i))
+        src = check(k, data(series(2, 3), [2, 1]))
+        for (y, i) in ((series(2, 2), [2, 1]), (series(2, 4, 3), [3, 1, 2]), (series(2, 4, 3), [1, 3, 2]))
+            @test check(k, data(y, i)).text == src.text
+        end
+        # The scan that orders the entries runs once for each order.
+        @test 2 <= count("_ordered(", src.text) <= 3
+        # The order that changes nothing is one of them.
+        @test check(k, data(series(2, 3), [1, 2])).text == src.text
+        for i in ([1, 1], [2, 2])
+            @test_throws "take each of them once" emit(k, data(series(2, 3), i))
+        end
+        @test_throws ArgumentError emit(k, data(series(2, 3), [0, 1]))
+        @test_throws ArgumentError emit(k, data(series(2, 3), [3, 1]))
+    end
+    # A series without entries keeps its place in the order.
+    for k in (reordered, reordered_data, by_order)
+        inputs(y, i) = (; a=0.5, b=collect(1.5 .+ (1.0:length(y))), y, n=ns(y), i)
+        data(y, i) = NamedTuple{Tuple(k.have_names)}(inputs(y, i))
+        src = emit(k, data(series(2, 3), [2, 1]))
+        for (y, i) in ((series(0, 3), [2, 1]), (series(2, 0, 1), [2, 3, 1]), (series(0, 0, 2, 0), [4, 3, 2, 1]))
+            @test check(k, data(y, i)).text == src.text
+        end
+    end
+    src = check(lengths_by_order, (; n=counts(2, 0, 3), i=[3, 1, 2]))
+    @test check(lengths_by_order, (; n=counts(1, 2), i=[2, 1])).text == src.text
+    @test_throws "take each of them once" emit(reordered, (; a=0.5, y=series(2, 3), i=[2]))
+    @test_throws "take each of them once" emit(reordered, (; a=0.5, y=series(2, 3), i=[2, 1, 2]))
+end
+
+@kernel joined(a::V, y::Vector{V}) = begin
+    c = plate(y) do v
+        v .* a[1]
+    end
+    d = plate(y) do v
+        v .* a[2]
+    end
+    e = vcat(c, d)
+    out = plate(e) do v
+        sum(v .* v)
+    end
+end
+# Data beside computed series, with a number for each of all series.
+@kernel joined_data(a::Float64, b::V, y::Vector{V}, z::Vector{V}) = begin
+    c = plate(z) do v
+        exp.(v .* a)
+    end
+    e = vcat(y, c, z)
+    out = plate(e, b) do v, m
+        sum(log.(v .+ m))
+    end
+end
+@kernel joined_entries(a::Float64, y::Vector{V}, z::Vector{V}) = begin
+    c = plate(z) do v
+        v .* a
+    end
+    out = vcat(y, c)
+end
+@kernel joined_counts(b::V, n::Vector{VI}, m::Vector{VI}) = begin
+    e = vcat(n, m)
+    out = plate(e, b) do k, x
+        sum(k .* x) + length(k)
+    end
+end
+# Joined series with an entry of their own, then in another order.
+@kernel joined_then_ordered(b::V, y::Vector{V}, z::Vector{V}, i::VI) = begin
+    c = plate(y, b) do v, m
+        vcat(m, v)
+    end
+    d = plate(z, b) do v, m
+        vcat(v .* m, m)
+    end
+    e = vcat(c, d)
+    f = e[i]
+    out = plate(f) do v
+        s = plate(1:length(v)) do t
+            v[t] * t
+        end
+        sum(s)
+    end
+end
+@kernel joined_with_numbers(b::V, y::Vector{V}) = begin
+    e = vcat(y, [b])
+    out = plate(e) do v
+        sum(v)
+    end
+end
+
+@testset "Series of several columns joined" begin
+    src = check(joined, (; a=[0.1, 0.7], y=series(2, 3)))
+    for y in (series(2, 2), series(4), series(0, 3, 1), series(2, 0))
+        @test check(joined, (; a=[0.1, 0.7], y)).text == src.text
+    end
+    src = check(joined_data, (; a=0.3, b=collect(2.0 .+ (1.0:5)), y=series(3), z=series(2, 1)))
+    @test check(joined_data, (; a=0.3, b=collect(2.0 .+ (1.0:7)), y=series(0, 2, 1), z=series(1, 0))).text == src.text
+    src = check(joined_entries, (; a=0.3, y=series(3, 1), z=series(2)))
+    @test check(joined_entries, (; a=0.3, y=series(1), z=series(2, 2, 4))).text == src.text
+    src = check(joined_counts, (; b=[0.5, 1.5, -1.0], n=counts(2, 1), m=counts(3)))
+    @test check(joined_counts, (; b=[0.5, 1.5, -1.0], n=counts(0), m=counts(3, 0))).text == src.text
+    src = check(joined_then_ordered, (; b=[0.5, 1.5], y=series(2, 3), z=series(1, 4), i=[3, 1, 4, 2]))
+    @test check(joined_then_ordered, (; b=[0.5], y=series(2), z=series(2), i=[2, 1])).text == src.text
+    @test_throws ArgumentError emit(joined_with_numbers, (; b=[0.5], y=series(2)))
+end
+
+end
+
+module FlatPPLVectorScanTests
+
+using Test
+import ReactiveKernels as RK
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
+using ReactiveKernels: @kernel, plate, scan
+using LogExpFunctions: logsumexp
+
+include("flatppl_target.jl")
+
+const V = Vector{Float64}
+const M = Matrix{Float64}
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+const PREPARED = IdDict{Any,Any}()
+native(k, d) = get!(() -> RK.prepare(k; want=:out), PREPARED, k)(values(d)...)
+function check(k, d)
+    src, julia = emit(k, d), native(k, d)
+    @test src.dims == size(julia)
+    @test evaluate(src, d) ≈ julia
+    src
+end
+# The text of a kernel serves every size.
+function same_text(k, first, others...)
+    src = check(k, first)
+    for d in others
+        @test check(k, d).text == src.text
+    end
+    src
+end
+
+# The library's laws of a hidden Markov model.
+@kernel law(E::M, A::M, p::V) = begin
+    out = Laws.hmm_logdensity(E, A, p)
+end
+@kernel log_law(E::M, A::M, p::V) = begin
+    out = Laws.hmm_log_weights_logdensity(E, log.(A), log.(p))
+end
+# The recursion as a model writes it: the first entry starts it, and a step
+# returns the weights of the states and their sum.
+@kernel own_law(y::V, mu::V, logA::M, logp::V) = begin
+    first_weights = logp .- 0.5 .* (y[1] .- mu) .^ 2
+    n = length(y)
+    totals = scan(y[2:n]; init=first_weights) do weights, x
+        moved = vec(logsumexp(weights .+ logA; dims=1))
+        next = moved .- 0.5 .* (x .- mu) .^ 2
+        (next, logsumexp(next))
+    end
+    out = totals[n - 1]
+end
+# Each step reads a row, whose third entry scales the moves.
+@kernel by_rows(rows::M, logA::M, logp::V) = begin
+    totals = scan(eachrow(rows); init=logp) do weights, row
+        next = vec(logsumexp(weights .+ row[3] .* logA; dims=1)) .+ row[1] .* logp .- row[2]
+        (next, logsumexp(next))
+    end
+    out = sum(totals)
+end
+# A row holds the moves and the emissions of its step, one half each.
+@kernel by_halves(rows::M, logp::V) = begin
+    totals = scan(eachrow(rows); init=logp) do weights, row
+        k = length(row) ÷ 2
+        next = logsumexp(weights .+ row[1:k]) .+ row[(k + 1):(2 * k)]
+        (next, logsumexp(next))
+    end
+    out = totals
+end
+@kernel by_columns(columns::M, start::V) = begin
+    out = scan(eachcol(columns); init=start) do s, column
+        next = 0.5 .* s .+ column
+        (next, sum(next .^ 2))
+    end
+end
+@kernel into_rows(m::M) = begin
+    out = vec(logsumexp(m; dims=2)) .+ vec(sum(m; dims=2))
+end
+@kernel into_columns(m::M) = begin
+    out = vec(logsumexp(m; dims=1)) .+ vec(sum(m; dims=1))
+end
+
+# Without vec both are matrices with one row or one column.
+@kernel one_row(m::M) = out = sum(m; dims=1)
+@kernel one_column(m::M) = out = sum(m; dims=2)
+@kernel one_log_row(m::M) = out = logsumexp(m; dims=1)
+@kernel one_log_column(m::M) = out = logsumexp(m; dims=2)
+@kernel weighted_rows(m::M, w::V) = out = sum((sum(m; dims=1) * w) .^ 2)
+
+@testset "A scan that carries one number per state" begin
+    emissions(T, K) = [-3abs(sin(1.7t + 2.3k)) for t in 1:T, k in 1:K]
+    moves(K) = (r = [abs(sin(3i + j)) + 0.05 for i in 1:K, j in 1:K]; r ./ sum(r; dims=2))
+    inputs(T, K) = (; E=emissions(T, K), A=moves(K), p=fill(1 / K, K))
+    for k in (law, log_law)
+        src = same_text(k, inputs(5, 2), inputs(1, 1), inputs(3, 1), inputs(1, 2), inputs(4, 3), inputs(9, 4))
+        # One scan over the steps, and none over the states.
+        @test count("scan(", src.text) == 1
+        # No path enters the first state.
+        d = inputs(4, 3)
+        d.A[:, 1] .= 0
+        @test check(k, d).text == src.text
+        @test_throws ArgumentError emit(k, merge(d, (; p=[0.5, 0.5])))
+        # Weights that do not depend on the state entered are not repeated.
+        @test_throws ArgumentError emit(k, merge(d, (; A=fill(0.5, 3, 1))))
+    end
+    series(n, K) = (; y=sin.(1.0:n), mu=collect(0.1:0.6:0.6K), logA=log.(moves(K)), logp=fill(-log(K), K))
+    @test count("scan(", same_text(own_law, series(5, 2), series(2, 2), series(4, 3), series(3, 1)).text) == 1
+    rows(n, K) = (; rows=[sin(i + 2.0j) for i in 1:n, j in 1:3], logA=log.(moves(K)), logp=fill(-log(K), K))
+    same_text(by_rows, rows(4, 2), rows(1, 2), rows(3, 3))
+    halves(n, K) = (; rows=[sin(i + 2.0j) for i in 1:n, j in 1:2K], logp=fill(-log(K), K))
+    same_text(by_halves, halves(4, 2), halves(2, 1), halves(3, 3))
+    columns(n, K) = (; columns=[sin(i + 2.0j) for i in 1:K, j in 1:n], start=collect(1.0:K))
+    same_text(by_columns, columns(4, 2), columns(1, 3), columns(3, 1))
+    for k in (into_rows, into_columns, one_row, one_column, one_log_row, one_log_column)
+        same_text(k, (; m=emissions(4, 2)), (; m=emissions(2, 3)), (; m=emissions(1, 1)))
+    end
+    weighted(n, K) = (; m=emissions(n, K), w=collect(0.5:K))
+    same_text(weighted_rows, weighted(4, 2), weighted(2, 3), weighted(1, 1))
+end
+
+# A number with a slope. FlatPPL's reverse mode multiplies the derivative of an
+# arm that is not selected by zero, which leaves NaN if that derivative is not
+# finite. Here ifelse does the same.
+struct Slope <: Real
+    value::Float64
+    slope::Float64
+end
+Slope(x::Real) = Slope(x, 0.0)
+Slope(x::Slope) = x
+Base.promote_rule(::Type{Slope}, ::Type{<:Real}) = Slope
+Base.convert(::Type{Slope}, x::Real) = Slope(x)
+Base.:+(a::Slope, b::Slope) = Slope(a.value + b.value, a.slope + b.slope)
+Base.:-(a::Slope, b::Slope) = Slope(a.value - b.value, a.slope - b.slope)
+Base.:*(a::Slope, b::Slope) = Slope(a.value * b.value, a.slope * b.value + a.value * b.slope)
+Base.:-(a::Slope) = Slope(-a.value, -a.slope)
+Base.exp(a::Slope) = Slope(exp(a.value), exp(a.value) * a.slope)
+Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
+Base.:<(a::Slope, b::Slope) = a.value < b.value
+Base.:<=(a::Slope, b::Slope) = a.value <= b.value
+Base.isfinite(a::Slope) = isfinite(a.value)
+Base.ifelse(c::Bool, a::Slope, b::Slope) = Slope(ifelse(c, a.value, b.value), c * a.slope + !c * b.slope)
+Base.ifelse(c::Bool, a::Slope, b::Real) = ifelse(c, a, Slope(b))
+Base.ifelse(c::Bool, a::Real, b::Slope) = ifelse(c, Slope(a), b)
+function LogExpFunctions.logsumexp(x::AbstractVector{Slope})
+    values = [a.value for a in x]
+    total = logsumexp(values)
+    share = isfinite(total) ? exp.(values .- total) : zero(values)
+    Slope(total, sum(share .* [a.slope for a in x]))
+end
+
+@testset "The derivative of a hidden Markov law at weights that are zero" begin
+    # The law without logarithms, for weights that stay within Float64's range.
+    function plain(E, A, p)
+        weights = p .* exp.(E[1, :])
+        for t in 2:size(E, 1)
+            weights = vec(sum(weights .* A; dims=1)) .* exp.(E[t, :])
+        end
+        log(sum(weights))
+    end
+    E = [-1.2 -0.4 -2.0; -0.3 -1.9 -0.8; -2.2 -0.6 -1.1; -0.9 -0.7 -0.2]
+    forward_only, never_entered = [0.6 0.4 0.0; 0.0 0.5 0.5; 0.0 0.0 1.0], [0.0 0.4 0.6; 0.0 0.5 0.5; 0.0 0.9 0.1]
+    for A in (forward_only, never_entered), p in ([1.0, 0.0, 0.0], [0.2, 0.3, 0.5])
+        d = (; E, A, p)
+        text = target(emit(law, d))
+        along(name, direction) = map(keys(d)) do k
+            k === name ? Slope.(d[k], direction) : Slope.(d[k])
+        end
+        # The slope along each entry, zeros included, and along a common factor.
+        for name in keys(d), entry in [collect(eachindex(d[name])); 0]
+            direction = entry == 0 ? d[name] : [i == entry ? 1.0 : 0.0 for i in reshape(eachindex(d[name]), size(d[name]))]
+            x = along(name, direction)
+            ours, expected = text(NamedTuple{keys(d)}(x)), plain(x...)
+            @test ours.value ≈ expected.value
+            @test ours.slope ≈ expected.slope atol=1e-12
+        end
+    end
+    # The weights of the states lie more than exp(745) apart, so some leave
+    # Float64's range. The expected slope is a difference in 4096-bit numbers.
+    far = [0.0 -800.0 -5.0; -900.0 0.0 -3.0; 0.0 -1.0 -760.0; -2.0 -2.0 -2.0]
+    moves = [0.0 0.5 0.5; 0.3 0.0 0.7; 1.0 0.0 0.0]
+    almost_lost = [0.0 0.0; -900.0 0.0; 0.0 -700.0; 0.0 -700.0; 0.0 -1.0]
+    # A single zero initial or transition weight has slope exp(701) or exp(709).
+    # Two zero transitions into one state each have slope exp(710)/2.
+    # With unequal starts their slopes can be exp(709) and 1, even if the
+    # smaller share on its own would round to zero on the target.
+    identity_moves = [1.0 0.0; 0.0 1.0]
+    into_first = [1.0 0.0 0.0; 1.0 0.0 0.0; 1.0 0.0 0.0]
+    for d in ((; E=far, A=moves, p=[1.0, 0.0, 0.0]), (; E=far, A=moves, p=[1.0, 1e-300, 1.0]),
+            (; E=[-701.0 0.0], A=identity_moves, p=[1.0, 0.0]),
+            (; E=[0.0 -Inf; -709.0 0.0], A=identity_moves, p=[1.0, 0.0]),
+            (; E=[0.0 0.0 -Inf; -710.0 -Inf 0.0], A=into_first, p=[0.5, 0.5, 0.0]),
+            (; E=[0.0 -709.0 -Inf; -709.0 -Inf 0.0], A=into_first, p=[0.5, 0.5, 0.0]),
+            (; E=almost_lost, A=[1.0 0.0; 0.001 0.999], p=[0.5, 0.5]))
+        text = target(emit(law, d))
+        setprecision(BigFloat, 4096) do
+            exact = map(x -> big.(x), d)
+            value, by = plain(exact...), big(10.0)^-600
+            for name in keys(d), entry in eachindex(d[name])
+                here = reshape(eachindex(d[name]) .== entry, size(d[name]))
+                moved = merge(exact, NamedTuple{(name,)}((exact[name] .+ by .* here,)))
+                ours = text(map(k -> Slope.(d[k], k === name ? 1.0 .* here : 0.0), NamedTuple{keys(d)}(keys(d))))
+                @test ours.value ≈ Float64(value)
+                @test ours.slope ≈ Float64((plain(moved...) - value) / by) atol=1e-12
+            end
+        end
+    end
+    # Even a slope that overflows must leave the log density intact.
+    d = (; E=[-2000.0 0.0], A=identity_moves, p=[1.0, 0.0])
+    @test target(emit(law, d))(d) == -2000.0
+end
+
+# A carry with fields. The output is one of them, or a value of its own.
+@kernel level_and_states(x::V, start::V, a::Float64) = begin
+    out = scan(x; init=(; states=start, level=a)) do s, v
+        states = 0.5 .* s.states .+ v
+        level = s.level + sum(states)
+        ((; states, level), level)
+    end
+end
+@kernel own_output(x::V, start::V, a::Float64) = begin
+    out = scan(x; init=(; states=start, level=a)) do s, v
+        states = 0.5 .* s.states .+ v
+        ((; states, level=s.level * a), sum(states) - s.level)
+    end
+end
+@kernel number_and_output(x::V, a::Float64) = begin
+    out = scan(x; init=a) do s, v
+        (0.5 * s + v, s * v)
+    end
+end
+@kernel state_per_step(x::V, start::V) = begin
+    states = scan(x; init=start) do s, v
+        next = s .+ v
+        (next, next)
+    end
+    out = sum(states[1])
+end
+@kernel shrinking(x::V, start::V) = begin
+    out = scan(x; init=start) do s, v
+        ([v, v], sum(s))
+    end
+end
+@kernel with_start(x::V, start::V) = begin
+    out = scan(x; init=start, include_init=true) do s, v
+        next = s .+ v
+        (next, sum(next))
+    end
+end
+
+@testset "A scan's carry and its output" begin
+    d(n, K) = (; x=sin.(1.0:n), start=collect(1.0:K), a=0.7)
+    for k in (level_and_states, own_output)
+        same_text(k, d(4, 2), d(1, 2), d(3, 1))
+    end
+    same_text(number_and_output, (; x=sin.(1.0:4), a=0.7), (; x=[0.3], a=-0.2))
+    @test_throws "distinct carry and output" emit(state_per_step, (; x=[0.1, 0.2], start=[1.0, 2.0]))
+    @test_throws "length of its carry" emit(shrinking, (; x=[0.1, 0.2], start=[1.0, 2.0, 3.0]))
+    @test_throws "include_init" emit(with_start, (; x=[0.1, 0.2], start=[1.0, 2.0]))
+end
+
+# One way to compute a value reads the scan's own outputs, which FlatPPL cannot
+# do. The other costs more. Julia takes the first, and the text the second.
+@kernel two_ways(x::V) = begin
+    n = length(x)
+    path = scan(1:n; init=0.0, history=0.0) do s, t, earlier
+        v = t == 1 ? x[1] : earlier[t-1] + x[t]
+        (v, v)
+    end
+    @recipe out = path[n]
+    @recipe (cost = 100) out = sum(x)
+end
+@kernel only_way(x::V) = begin
+    n = length(x)
+    path = scan(1:n; init=0.0, history=0.0) do s, t, earlier
+        v = t == 1 ? x[1] : earlier[t-1] + x[t]
+        (v, v)
+    end
+    out = path[n]
+end
+
+@testset "A graph with another way to compute a value" begin
+    @test any(r -> RK.recipe_kind(r) === :scan, RK.plan(two_ways; want=:out).recipes)
+    @test check(two_ways, (; x=[0.1, 0.2, 0.4])).text == "kernel(port1) = sum(port1)"
+    @test_throws "history=" emit(only_way, (; x=[0.1, 0.2, 0.4]))
+end
+
+end
+
+module FlatPPLProductTests
+
+using Test
+import ReactiveKernels as RK
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: @kernel, plate, scan
+
+include("flatppl_target.jl")
+
+const V = Vector{Float64}
+const VI = Vector{Int}
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+given(x) = x isa Vector{V} ? RK.flatppl_segments(x) : x
+flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+# One text for all inputs, with Julia's value for each.
+function check(k, inputs...)
+    prepared = RK.prepare(k; want=:out)
+    texts = map(inputs) do d
+        src, julia = emit(k, d), flat(prepared(values(d)...))
+        @test src.dims == size(julia)
+        @test flat(evaluate(src, map(given, d))) ≈ julia
+        src.text
+    end
+    @test allequal(texts)
+    first(texts)
+end
+
+@kernel product(x::V) = begin
+    out = prod(x)
+end
+@kernel squares(x::V, s::Float64) = begin
+    out = s * prod(abs2, x)
+end
+@kernel guarded(x::V, a::Float64) = begin
+    out = a > 0.0 ? prod(x) : a
+end
+@kernel matrix(m::Matrix{Float64}, x::V) = begin
+    out = prod(m) + prod(m .* x)
+end
+@kernel rows(m::Matrix{Float64}) = begin
+    out = plate(eachrow(m)) do v
+        prod(v)
+    end
+end
+@testset "Products of real numbers" begin
+    @test check(product, (; x=[0.7, -1.3, 0.4]), (; x=[0.0, 2.0]), (; x=[3.0])) == "kernel(port1) = prod(port1)"
+    check(squares, (; x=[0.7, -1.3], s=0.5), (; x=[2.0], s=0.5))
+    check(guarded, (; x=[0.7, -1.3], a=0.4), (; x=[0.7, -1.3], a=-0.4))
+    check(matrix, (; m=[0.5 2.0 0.3; 1.0 -0.7 0.9], x=[1.5, 0.5]))
+    check(rows, (; m=[0.5 2.0; 1.0 -0.7; 3.0 0.1]))
+end
+
+@kernel basis(modes::VI, s::Float64) = begin
+    B = prod(modes)
+    out = sum(s .* sqrt.(1:B))
+end
+@kernel one_more(modes::VI, x::Float64) = begin
+    w = plate(1:(prod(modes) + 1)) do i
+        x * i
+    end
+    out = sum(w) / prod(modes)
+end
+@kernel table(modes::VI, x::V) = begin
+    w = reshape(x[1:prod(modes)], modes[1], :)
+    out = sum(vec(sum(w; dims=1)) .^ 2)
+end
+@kernel cells(modes::VI, x::V, z::V) = begin
+    out = plate(z) do a
+        sum(a .* x[1:prod(modes)]) + sum(x[2:(prod(modes) + 1)])
+    end
+end
+@kernel part(modes::VI, x::V) = begin
+    out = x[1] * prod(modes[2:3]) + prod(modes .+ 1) + x[prod(modes[2:3])]
+end
+@testset "A product of integers is a size" begin
+    text = check(basis, (; modes=[2, 3], s=0.6), (; modes=[4], s=0.6), (; modes=[2, 2, 2], s=0.6))
+    @test occursin("zeros(prod(port1))", text)
+    check(one_more, (; modes=[2, 3], x=0.3), (; modes=[2, 2], x=0.3))
+    check(table, (; modes=[2, 1, 3], x=collect(1.0:7)), (; modes=[2, 2], x=collect(1.0:4)))
+    x = [0.3, 0.4, 0.5, 0.7, 0.9]
+    check(cells, (; modes=[1, 2], x, z=[1.0, 2.0]), (; modes=[2, 2], x, z=[1.0, 2.0, 3.0]))
+    check(part, (; modes=[7, 1, 2], x=[0.4, 0.7]), (; modes=[7, 2, 2], x=[0.4, 0.7, 0.1, 0.2]))
+end
+
+@kernel part_size(modes::VI, x::V) = begin
+    out = sum(x[1:prod(modes[1:2])])
+end
+@kernel part_zeros(modes::VI, x::V) = begin
+    out = sum(x[1] .+ zeros(prod(modes .+ 1)))
+end
+@kernel part_rows(modes::VI, x::V) = begin
+    w = reshape(x, prod(modes[1:2]), modes[3])
+    out = sum(vec(sum(w; dims=2)) .^ 2)
+end
+@kernel entries(modes::VI, x::V) = begin
+    out = sum(x[1:(modes[1] * modes[2])])
+end
+@kernel cell_size(modes::VI, x::V) = begin
+    out = plate(1:2) do i
+        sum(x[1:prod(modes .* i)])
+    end
+end
+@testset "FlatPPL does not fix every product when it compiles" begin
+    d = (; modes=[2, 1, 3], x=collect(1.0:6))
+    for k in (part_size, part_zeros, part_rows)
+        @test_throws "an array size from the product of computed integers" emit(k, d)
+    end
+    check(entries, d)
+    @test_throws "prod of integers that a cell computes" emit(cell_size, (; modes=[2, 1], x=collect(1.0:9)))
+end
+
+# `modes .* t` has one entry per mode. The scan has as many steps as there are modes.
+@kernel positions(modes::VI, x::V) = begin
+    path = scan(1:2; init=0.0) do total, t
+        y = total + sum(x[modes .* t])
+        (y, y)
+    end
+    out = sum(path)
+end
+@kernel step_product(modes::VI, x::V) = begin
+    path = scan(1:2; init=0.0) do total, t
+        y = total + x[prod(modes .* t)]
+        (y, y)
+    end
+    out = sum(path)
+end
+
+# The interval of the position is wider than x. Only the values of the cells prove it,
+# through a sum, a minimum and a condition that are formed in several steps.
+@kernel by_steps(x, n, k, s) = begin
+    out = plate(1:length(x)) do i
+        g = div(i - 1, n) + 1
+        t = i - (g - 1) * n
+        a = x[1 + (t - 1) + (g - 1) * n - s]
+        b = x[min(i + 1, length(x), k * n)]
+        0 < t && t + g > 2 && i > 1 ? a * x[i - 1] - b : a - b
+    end
+end
+@testset "A position formed in several steps" begin
+    d = (x=[1.5, -0.5, 2.0, 0.25, 3.0, -1.0], n=3, k=2, s=0)
+    check(by_steps, d, (x=collect(1.0:8), n=2, k=4, s=0))
+    @test_throws "index outside" emit(by_steps, (; d..., s=1))
+end
+
+@testset "Entries of a vector are not values of the steps" begin
+    check(positions, (; modes=[2, 1], x=collect(1.0:4)))
+    @test_throws BoundsError RK.prepare(positions; want=:out)([2, 1], collect(1.0:3))
+    @test_throws "index outside" emit(positions, (; modes=[2, 1], x=collect(1.0:3)))
+    # The products are 2 and 8, not 2 * 1 times 1 * 2.
+    @test_throws "prod of integers that the inputs do not fix" emit(step_product, (; modes=[2, 1], x=collect(1.0:4)))
+end
+
+@kernel cell_products(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        prod(v .* a) + prod(v)
+    end
+end
+@kernel cell_product(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        a * prod(v)
+    end
+end
+@testset "A product per cell" begin
+    y = [[0.3, -0.5], [0.2, 0.1, 0.4]]
+    check(cell_products, (; y, a=1.5), (; y=[[0.3], [0.2, 0.0, 0.4], [2.0, 1.5]], a=1.5))
+    # The product of an empty cell is one.
+    check(cell_product, (; y, a=1.5), (; y=[[0.3], V(), [0.2, 0.1], V()], a=1.5))
+end
+
+@kernel differences(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        d = v[2:n] .- v[1:(n - 1)]
+        sum(d .* d .* a)
+    end
+end
+@kernel three(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        c = v .* a
+        sum(c[3:n] .* v[2:(n - 1)] .* c[1:(n - 2)])
+    end
+end
+@kernel each_difference(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        (v[2:n] .- v[1:(n - 1)]) .* a
+    end
+end
+@kernel two_vectors(y::Vector{V}, z::Vector{V}, a::Float64) = begin
+    out = plate(y, z) do v, u
+        n = length(v)
+        sum(v[2:n] .* exp.(a .* u[2:n])) + prod(u[1:(n - 1)])
+    end
+end
+@kernel shared_vector(y::Vector{V}, s::V) = begin
+    out = plate(y) do v
+        n = length(v)
+        sum(v .* s[1:n]) + sum(v[1:(n - 1)] .* s[2:n])
+    end
+end
+@kernel logs(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        sum(log.(v[1:length(v)] .* a))
+    end
+end
+@kernel stepped(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        d = v[2:n] .- v[1:(n - 1)]
+        s = plate(1:(n - 1)) do t
+            d[t] * v[t] * a * t
+        end
+        sum(s)
+    end
+end
+@testset "Ranges of a cell's own vector" begin
+    y = [[0.3, 0.5, 0.9, 1.1], [0.2, 0.1, 0.4], [1.3, 0.7, 0.2]]
+    short, same = [[0.3, 0.5], [0.2, 0.1, 0.4]], [[0.3, 0.5, 0.8], [0.2, 0.1, 0.4]]
+    for k in (differences, each_difference, stepped)
+        check(k, (; y, a=0.6), (; y=short, a=0.6), (; y=same, a=0.6))
+    end
+    check(three, (; y, a=0.6), (; y=same, a=0.6))
+    check(two_vectors, (; y, z=reverse.(y), a=0.6), (; y=short, z=reverse.(short), a=0.6))
+    s = [0.6, 1.2, 0.3, 0.9]
+    check(shared_vector, (; y, s), (; y=short, s=s[1:3]))
+    # Only a range without an entry in some cell is refused.
+    check(logs, (; y, a=0.6), (; y=[[0.3], V(), [0.2, 0.1], V()], a=0.6))
+    single = [[0.3], [0.2, 0.1]]
+    @test_throws "a range 2:length(v) that is empty in a cell" emit(differences, (; y=single, a=0.6))
+    @test_throws "a range 1:(length(v) - 1) that is empty in a cell" emit(shared_vector, (; y=single, s))
+    @test_throws "a range that ends outside a vector" emit(two_vectors, (; y=short, z=reverse(short), a=0.6))
+    @test_throws "a range that ends outside a vector" emit(shared_vector, (; y, s=s[1:3]))
+end
+
+@kernel until(y::Vector{V}, n::VI) = begin
+    out = plate(y, n) do v, m
+        sum(v[1:m])
+    end
+end
+@kernel until_each(y::Vector{V}, n::VI) = begin
+    out = plate(y, n) do v, m
+        s = plate(eachindex(v)) do t
+            t <= m ? log(v[t]) : 0.0
+        end
+        sum(s)
+    end
+end
+@testset "A range that ends at a number of the cell" begin
+    y, same = [[0.3, 0.5], [0.2, 0.1, 0.4]], [[0.3, 0.5, 0.8], [0.2, 0.1, 0.4]]
+    for d in ((; y, n=[1, 2]), (; y=same, n=[2, 2]))
+        @test_throws "a range whose ends are values of each cell" emit(until, d)
+    end
+    # The message names this form.
+    check(until_each, (; y, n=[1, 2]), (; y=same, n=[2, 2]), (; y=[[0.3], V(), [0.2, 0.1]], n=[1, 0, 1]))
 end
 
 end
