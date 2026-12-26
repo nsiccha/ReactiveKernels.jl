@@ -411,6 +411,8 @@ function step_stays_same!(b::Builder, narrow, s::Statement)
     f, args = s.f === (^) && s.args[2] isa Int && s.args[2] < 0 ? (inv, s.args[1:1]) : (s.f, s.args)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
     small, wide = Type[entry(get(narrow, a, atom_type(b, a))) for a in args], Type[entry(atom_type(b, a)) for a in args]
+    # A method of the author's may go by the type, also one for `*`.
+    any(types -> runs_an_own_method(b, f, types), (small, wide)) && return false
     whole = !any(a -> haskey(narrow, a) && eltype(narrow[a]) !== Int, args)
     (whole ? same_for_whole(f, narrow, args) : all(a -> !haskey(narrow, a) || mixes_with(b, s, a, narrow[a]), args)) || return false
     # A sum or product of several numbers is computed from left to right.

@@ -302,10 +302,14 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     end
     f === cumsum && axis == 1 && atom_type(b, x) <: AbstractVector && return write!(b, cumsum, x)
     atom_type(b, x) <: AbstractMatrix || refuse("`", nameof(f), "` over an axis of a ", atom_type(b, x))
-    f === cumsum && atom_type(b, x) <: Union{Symmetric,Hermitian} && refuse("`cumsum` of a symmetric matrix, for which Julia has none")
+    f === cumsum && !has_running_sums(atom_type(b, x), axis) &&
+        refuse("`cumsum` with `dims = ", axis, "` of a ", atom_type(b, x), ", for which Julia has none")
     is_structured(atom_type(b, x)) && (x = write!(b, dense, x))
     write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
 end
+# Julia writes the running sums into a matrix of the same kind, and throws where that does not hold them.
+has_running_sums(T::Type, axis) = !(T <: Union{Symmetric,Hermitian,Diagonal,
+    axis == 1 ? Union{UpperTriangular,UnitUpperTriangular} : Union{LowerTriangular,UnitLowerTriangular}})
 # What stands for each with `dims = 1` and with `dims = 2`.
 const OVER_AN_AXIS = IdDict{Any,Tuple{Function,Function}}(sum => (totals_of_columns, totals_of_rows),
     logsumexp => (logsumexp_of_columns, logsumexp_of_rows), maximum => (maximum_of_columns, maximum_of_rows),
@@ -374,6 +378,7 @@ append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, runn
 # These keep their call, which has a reverse above.
 function matrix_call!(b::Builder, f::Beside, args)
     any(a -> is_active(b, a), args) || return nothing
+    args = plain!(b, args)
     # `hcat(x', y')` is the row `vcat(x, y)'`.
     if f === hcat && any(a -> atom_type(b, a) <: RowVector, args) && all(a -> atom_type(b, a) <: Union{Number,RowVector}, args)
         row = row_call!(b, vcat, GlobalRef(Base, :vcat), args)

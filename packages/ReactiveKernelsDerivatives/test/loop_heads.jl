@@ -7,6 +7,7 @@ using ReactiveKernels, ReactiveKernelsDerivatives, MutatingFunctions, Test
 
 module LoopHeads
 using ReactiveKernels
+using LinearAlgebra: Diagonal, LowerTriangular, Tridiagonal
 const V = Vector{Float64}
 const ROWS = NamedTuple[]
 # Functions that go by the type of a number, and one that does not.
@@ -84,6 +85,8 @@ row!(:set_beside_an_outer_one, :(begin s = 0.0; i = 7; for i in 1:n, j in 1:2; i
 # What an inner loop or a `let` declares `local` is not the variable of that name around it.
 row!(:local_in_an_inner_loop, :(begin t, s = 0.0, 0.0; for i in eachindex(q); for j in 1:2; local t = q[i] * j; s += t; end; t = q[i]; end; s + t end))
 row!(:local_in_a_loop_in_a_let, :(begin t, s = 0.0, 0.0; let; for i in eachindex(q); local t = q[i]^2; s += t; end; t = s / 2; end; s + 3t end))
+row!(:typed_local_in_an_inner_loop, :(begin t, s = 0.0, 0.0; for i in eachindex(q); for j in 1:2; local t::Float32 = j / 3; s += t * q[i]; end; t = q[i]; end; s + t end))
+row!(:typed_position, passes(nothing_before, heads(:(i = 1:3), :(j = 1:2)), :(i::Float32 = (i + j) / 3; s += i * q[1])))
 row!(:local_in_the_loop, :(begin t, s = 0.0, 0.0; for i in eachindex(q); local t; t = q[i]; s += t^2; end; s + t end))
 # In a loop in a loop, the inner one does carry `i` on.
 row!(:in_a_loop, :(begin s = 0.0; for i in eachindex(q); for j in eachindex(y); i = min(i, j); s += q[i] * y[j]; end; end; s end))
@@ -141,6 +144,28 @@ row!(:to_32_bits, passes(:(c = 1.0), :(v = q), :(s += c * 1.0f30 * 1.0f30 / 1.0e
 row!(:written_after_a_call, :(begin z = zeros(n + 1); z[1] = q[1]; for t in 1:n; z[t+1] = earlier_entry(z, t) * y[t]; z[t+1] += q[1]; end; sum(z) end))
 row!(:written_after_a_type, :(begin z = zeros(n + 1); for t in 1:n; z[t] = q[1] * one(eltype(z)); z[t] += y[t]^2; end; sum(z) end))
 
+# --- ranges ---------------------------------------------------------------------------------
+# With a range `r`, `r ./ 0.0` is `NaN` throughout, and `Inf` for a vector of the same entries.
+row!(:filled_by_a_range, :(begin x = zeros(n); x .= (1.0:n) ./ 2.0; sum(exp.(-(x ./ 0.0))) + sum(q) end))
+row!(:filled_by_a_named_range, :(begin r = 1.0:n; x = zeros(n); x .= r; sum(exp.(-(x ./ 0.0))) + sum(q) end))
+row!(:filled_by_a_range_that_moves, :(begin x = zeros(n); x .= (1.0:n) .* q[1]; sum(abs2, x) end))
+row!(:filled_by_a_range_in_a_loop, passes(:(x = zeros(n)), :(i = 1:2), :(x .= (1.0:n) .* i; s += sum(exp.(-(x ./ 0.0))) + sum(x) * sum(q))))
+row!(:a_range_is_added, :(begin x = zeros(n); x .+= 1.0:n; sum(exp.(-(x ./ 0.0))) + sum(q) end))
+# --- matrices with zeros that are not stored, and rows ----------------------------------------
+row!(:filled_by_a_diagonal, :(begin x = zeros(n, n); x .= Diagonal(y); (isnan(sum(x * Inf)) ? 1.0 : 2.0) * sum(q) end))
+row!(:filled_by_a_diagonal_that_moves, :(begin x = zeros(length(q), length(q)); x .= Diagonal(q); sum(exp.(x)) end))
+row!(:filled_by_a_triangle, :(begin x = zeros(n, n); x .= LowerTriangular(y .* y'); (isnan(sum(exp.(-(x / 0.0)))) ? 1.0 : 2.0) * sum(x) * sum(q) end))
+row!(:filled_by_three_diagonals, :(begin x = zeros(n, n); x .= Tridiagonal(y[2:n], y, y[2:n]); (isnan(sum(x * Inf)) ? 1.0 : 2.0) * sum(x) * sum(q) end))
+row!(:filled_by_three_that_move, :(begin x = zeros(n, n); x .= Tridiagonal(q[2:n], q, q[2:n]); sum(exp.(x)) end), "into all of `x`")
+row!(:filled_by_a_collected_one, :(begin r = collect(1.0:n); x = zeros(n); x .= r; z = zeros(n); z .= r; x .= x .+ y; (sum(x) + 2sum(r) + 3sum(z)) * sum(q) end))
+row!(:times_a_diagonal, :(begin x = ones(length(q), length(q)); x .*= Diagonal(q); sum(exp.(x)) end))
+row!(:filled_by_a_row, :(begin x = zeros(1, n); x .= y'; sum(x * x') * sum(q) end))
+row!(:filled_by_a_row_that_moves, :(begin x = zeros(1, length(q)); x .= q'; sum(abs2, x) + sum(exp.(x)) end))
+const CARRIES_A_RANGE = "carries the range `x` from pass to pass"
+row!(:carried_range, passes(:(x = (1.0:n) ./ 2.0), :(i = 1:2), :(s += sum(exp.(-(x ./ 0.0))) + sum(q); x = x .* 2.0)), CARRIES_A_RANGE)
+row!(:becomes_a_range, passes(:(x = zeros(n)), :(i = 1:2), :(s += sum(x) * sum(q); x = (1.0:n) .* i)), CARRIES_A_RANGE)
+row!(:carried_vector_of_a_range, passes(:(x = collect((1.0:n) ./ 2.0)), :(i = 1:2), :(s += sum(exp.(-(x ./ 0.0))) + sum(x) * sum(q); x = x .* 2.0)))
+
 # --- assignments inside of others -----------------------------------------------------------
 row!(:value_before_its_type, :(begin a = (b::Float32 = q[1] / 3); s = 0.0; for i in 1:n; s += a * i; end; s + b * 0 end))
 row!(:index_set_on_the_right, :(begin z = zeros(3); i = 1; z[i] = (i = 2; q[1]); z[1] * 5 + z[2] * 7 end), "whose right side sets `i`")
@@ -171,6 +196,54 @@ end
         (new, new)
     end
     lp::Float64 = sum(x)
+end
+end
+
+# A `*` of the author's that goes by the type of a number, and a sum that starts as an `Int`.
+module OwnMethods
+using ReactiveKernels
+const V = Vector{Float64}
+struct Mine <: Number
+    x::Float64
+end
+Base.:*(c::Int, m::Mine) = c * m.x
+Base.:*(c::Float64, m::Mine) = -c * m.x
+@kernel own_product(q::V, m::Mine) = begin
+    lp::Float64 = begin
+        c, s = 3, 0.0
+        for v in q
+            s += (c * m) * v
+            c = 3.0
+        end
+        s
+    end
+end
+# A vector that is something else than its entries, as a sparse one is.
+struct Alike <: AbstractVector{Float64}
+    entry::Float64
+    n::Int
+end
+Base.size(x::Alike) = (x.n,)
+Base.getindex(x::Alike, i::Int) = (checkbounds(x, i); x.entry)
+Base.copy(x::Alike) = x
+@kernel carries_its_own(q::V, x::Alike) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for v in q
+            s += sum(x) * v
+            x = x .* 2.0
+        end
+        s
+    end
+end
+@kernel total(q::V, y::V) = begin
+    lp = begin
+        s = 0
+        for yt in y
+            s += yt * q[1]
+        end
+        s
+    end
 end
 end
 
@@ -214,4 +287,15 @@ end
     @test occursin("is a UInt8 and then a Float64", heads_message(() -> of(ScanTypes.from_a_byte)))
     # 0.5, then 0.5 + 1.
     @test prepare(of(ScanTypes.all_are_alike))([0.5], [1.0, 2.0]) == (2.0, [4.0])
+end
+
+@testset "loop heads: a method of the author's, and a loop without a pass" begin
+    of(kernel) = gradient_kernel(kernel; active = :q, want = :lp)
+    @test occursin(LoopHeads.ANOTHER_TYPE(Int, Float64), heads_message(() -> of(OwnMethods.own_product)))
+    @test occursin("carries `x`, a", heads_message(() -> of(OwnMethods.carries_its_own)))
+    # The documentation names this difference: the same value, of another type.
+    ours, density = prepare(of(OwnMethods.total)), prepare(extract(OwnMethods.total; want = :lp))
+    @test density([2.0], Float64[]) === 0 && ours([2.0], Float64[]) == (0.0, [0.0])
+    @test first(ours([2.0], Float64[])) === 0.0
+    @test density([2.0], [3.0]) === first(ours([2.0], [3.0])) === 6.0
 end
