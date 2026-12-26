@@ -1,7 +1,7 @@
 name = "ReactiveKernelsCpp"
 uuid = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.4"
+version = "0.1.5"
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"

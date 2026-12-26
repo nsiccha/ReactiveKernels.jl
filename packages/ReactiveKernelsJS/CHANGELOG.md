@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5
+
+- `js_source` translates `!==` of arrays. `js_run` now preserves shared input
+  arrays within a call, including repeated rows of a nested vector.
+- `===` and `!==` of `Float64` values compare the sign and payload of NaNs
+  when the JavaScript engine preserves those bits. `isequal` still treats all
+  NaNs as equal.
+
 ## 0.1.4
 
 - On Julia 1.13, loops over integer ranges again use a single counter and

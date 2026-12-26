@@ -219,6 +219,18 @@ function _js_number(x::Integer)
 end
 _js_string_literal(s) = "\"" * escape_string(String(s)) * "\""
 
+# A Number literal loses a NaN's payload, and an optimizer can merge NaN
+# and -NaN. Load the original bits from module storage at the point of use.
+function _js_nan(mod, x)
+    bits = reinterpret(UInt64, Float64(x))
+    name, _ = get!(mod.helpers, (:nan, bits)) do
+        name = _js_module_name!(mod, "_rk_", "nan")
+        push!(mod.defs, "const $name = new Float64Array(new BigUint64Array([$(bits)n]).buffer);")
+        (name, bits)
+    end
+    _js_rt(name * "[0]", typeof(x); ref = true)
+end
+
 # The runtime code of a value known while translating.
 function _js_runtime(mod::_JsModule, v::_JsVal)
     v.static || return v
@@ -226,6 +238,7 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
     if x isa Bool
         return _js_rt(x ? "true" : "false", Bool; ref = true)
     elseif x isa Union{Float64,Float32,Int64,Int32,UInt8,UInt32}
+        isnan(x) && return _js_nan(mod, x)
         code = _js_number(x)
         return _js_rt(code, typeof(x); prec = startswith(code, "-") ? _JS_UNARY : _JS_ATOM, ref = true)
     elseif x === nothing
@@ -308,6 +321,17 @@ end
 
 # Each helper: (definition, helpers it uses). Emitted only when used.
 const _JS_RUNTIME = Dict{Symbol,Tuple{String,Vector{Symbol}}}(
+    :_rk_egal => (raw"""
+const _rk_floats = new Float64Array(2);
+const _rk_words = new Uint32Array(_rk_floats.buffer);
+function _rk_egal(x, y) {
+  if (!Object.is(x, y)) return false;
+  if (x === x) return true;
+  // Only two NaNs reach here. Compare both words, in either byte order.
+  _rk_floats[0] = x;
+  _rk_floats[1] = y;
+  return _rk_words[0] === _rk_words[2] && _rk_words[1] === _rk_words[3];
+}""", Symbol[]),
     :JuliaError => ("""
 export class JuliaError extends Error {
   constructor(type, message, value) {
@@ -2156,7 +2180,7 @@ function _js_check_bigint_and_params!(ir::_JsIR, f, args::Vector{Any})
         length(args) >= 2 && _js_isbigint(args[2]) && refuse(f)
         foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args)
         return nothing
-    elseif f in (Base.vect, vcat, _native_vcat, copy, push!, ==, !=, ===, <, <=, >, >=,
+    elseif f in (Base.vect, vcat, _native_vcat, copy, push!, ==, !=, ===, !==, <, <=, >, >=,
                  iszero, ifelse, Core.ifelse, string, LazyString, Float64, float, something) ||
            (f isa Type && f <: Exception) ||
            (f === convert && length(args) == 2 && args[1] isa _JsVal && args[1].static && args[1].value === Float64) ||
@@ -2671,6 +2695,11 @@ function _js_function_call(ir::_JsIR, ::typeof(_kernel_destructure_element), arg
     i = args[2].value
     1 <= i <= fieldcount(S) || _js_error(ir.fn.mod, "destructuring element ", i, " of a `", S, "`")
     _js_function_call(ir, Core.getfield, Any[args[1], args[2]], T)
+end
+
+function _js_function_call(ir::_JsIR, ::typeof(!==), args, T)
+    same = _js_function_call(ir, ===, args, T)
+    same === nothing ? nothing : _js_not(ir.fn.mod, same)
 end
 
 function _js_function_call(ir::_JsIR, f::Function, args, T)
@@ -3308,7 +3337,7 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
                 return _js_rt(_js_code(mod, a, _JS_ADD) * " > " * string(only(a.T.parameters)), Bool; prec = _JS_EQ)
             return _js_rt(_js_code(mod, a, _JS_EQ) * " === null", Bool; prec = _JS_EQ)
         end
-        all(_js_isfloat, args) && return _js_fcall(ir, "Object.is", args, Bool)
+        all(_js_isfloat, args) && return _js_fcall(ir, _js_use!(mod, :_rk_egal), args, Bool)
         all(a -> _js_isint(a) || _js_isbool(a), args) &&
             return _js_infix(ir, (_js_isbigint(a) || _js_isbigint(b)) ? "==" : "===", _JS_EQ, a, b, Bool)
         all(a -> _js_type(a) <: Array && (_js_isvector(a) || _js_ismatrix(a)), args) &&
