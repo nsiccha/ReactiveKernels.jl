@@ -497,6 +497,8 @@
 - A loop in a kernel whose module has a `:` of its own counted with that one, and value and slope were wrong without an error, or the gradient threw.
 - `3 .* x .+ (x[1] = 2.0)` in a function that a line calls: Julia works the dots out after the write, and the gradient did before it, so value and slope were
   wrong without an error. It is refused now, as it was in a line of the kernel already.
+- A method of yours for `Base.broadcasted` that gets dots inside of dots, as for `f.(x, g.(x))`, was not seen, and value and slope were wrong without an
+  error. Such a call is refused now, and so is `f.(x, y)` without dots inside where you have such a method for `f`.
 
 ## 0.1.1
 

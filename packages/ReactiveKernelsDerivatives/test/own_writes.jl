@@ -273,3 +273,22 @@ end
 @testset "dots that Julia keeps under a name are taken: $line" for line in ("beside_arms(q)", "named_again(q)", "the_array_itself(q)")
     is_right_at(of_a_line(LateDots, line)..., [0.5, -0.8, 1.5])
 end
+
+# Dots inside of dots reach a method for `broadcasted` as a `Broadcasted`.
+module OwnDots
+using ReactiveKernels
+^(x, n) = x * n
+Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Base.Broadcast.Broadcasted, ::Val{2}) = Base.broadcasted(*, 7, x)
+plus(x, y) = x + y
+Base.broadcasted(::typeof(plus), x::Vector{Float64}, y::Base.Broadcast.Broadcasted) = Base.broadcasted(*, 7, y)
+twice(x) = 2x
+Base.broadcasted(::Base.Broadcast.DefaultArrayStyle{1}, ::typeof(twice), x::Base.Broadcast.Broadcasted) = Base.broadcasted(*, 9, x)
+power(q) = sum(abs2.(q) .^ 2)
+end
+@testset "a method of the author's for dots inside of dots is refused: $line" for line in ("power(q)", "sum(abs2.(q) .^ 2)", "sum(plus.(q, abs2.(q)))", "sum(twice.(abs2.(q)))", "sum(plus.(q, abs2.(q[1])))")
+    kernel, _ = of_a_line(OwnDots, line)
+    @test_throws "is run by a method for `broadcasted` that is not Julia's" gradient_kernel(kernel; active = :q, want = :lp)
+end
+@testset "dots inside of dots beside such a method are taken: $line" for line in ("sum(abs2.(q) .^ 4)", "sum(abs2.(q) .* q) + plus(q[1], q[2])")
+    is_right_at(of_a_line(OwnDots, line)..., [0.5, -0.8, 1.5])
+end

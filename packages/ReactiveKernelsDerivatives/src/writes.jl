@@ -582,15 +582,20 @@ function why_its_dots_write(f, types, made, around)
     why_not_by_julias_dots(f, types, made, around)
 end
 "The same for methods that are not Julia's and run the dots, or a part of them, in place of Julia's own."
-function why_not_by_julias_dots(f, types, made, around)
+function why_not_by_julias_dots(f, types, made, around; F = Core.Typeof(f))
     why = why_not_by_its_style(types; made, apart = true)
     why === nothing || return why
     # The author can have a method for the dots themselves. The gradient goes entry by entry.
-    for callee in (Tuple{typeof(Base.broadcasted),Core.Typeof(f),types...}, with_a_style(Core.Typeof(f), types))
-        callee !== nothing && has_own_method(callee) &&
-            return something(why_it_writes(callee, around), " is run by a method for `broadcasted` that is not Julia's, which need not go entry by entry")
+    styled, of_julia = with_a_style(F, types), " is run by a method for `broadcasted` that is not Julia's, which need not go entry by entry"
+    for callee in (Tuple{typeof(Base.broadcasted),F,types...}, styled)
+        callee !== nothing && has_own_method(callee) && return something(why_it_writes(callee, around), of_julia)
     end
-    why_not_by_a_method_for_the_dots(Core.Typeof(f), types, around)
+    # An operand that is dots itself, as in `f.(x) .* y`, gets there as a `Broadcasted`, also where those give a number. The
+    # steps do not say of each operand whether it is, so a method for one refuses `f.(x, y)` without dots inside as well.
+    or_dots(over) = (Union{T,Base.Broadcast.Broadcasted} for T in over)
+    (has_own_method(Tuple{typeof(Base.broadcasted),F,or_dots(types)...}) ||
+        styled !== nothing && has_own_method(Tuple{styled.parameters[1:3]...,or_dots(styled.parameters[4:end])...})) && return of_julia
+    why_not_by_a_method_for_the_dots(F, types, around)
 end
 why_its_dots_write(b::Builder, f, args) =
     why_its_dots_write(f, Any[atom_type(b, a) for a in args], Bool[is_made_by_dots(b, a) for a in args], code_around(b))
