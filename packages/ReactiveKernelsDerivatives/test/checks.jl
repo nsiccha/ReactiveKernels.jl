@@ -2,7 +2,7 @@
 # process on one CPU.
 
 using ReactiveKernels, ReactiveKernelsDerivatives, Test
-import ReactiveKernelsJS
+import ReactiveKernelsJS, ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 using LinearAlgebra: dot
 import Enzyme, LogExpFunctions
@@ -79,7 +79,7 @@ end
 
 # A shader computes with 32 bits. The helpers run it in Chrome, on a device that
 # needs no graphics card.
-include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
+include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
 @testset "2. the same kernel in WebGPU: $(d.name)" for d in D32
     g = gradient_of(d)
     source = wgsl_source(g, d.q, d.data...)

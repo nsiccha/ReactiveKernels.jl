@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.362
+
+- **Breaking:** the WebGPU back end is now a package of its own,
+  `ReactiveKernelsWGSL` under `packages/`. Add it to your project and write
+  `using ReactiveKernelsWGSL` before `wgsl_source`, `wgsl_precision` or
+  `wgsl_refusals`. Without it, they stop with an error that says so.
+  `ReactiveKernels.ProceduresWGSL` is `ReactiveKernelsWGSL`.
+- A change to the WebGPU back end no longer makes ReactiveKernels compile again
+  in a checkout. The generated shaders and JavaScript are unchanged.
+
 ## 0.2.361
 
 - `jax_source` can batch a generator reduction such as

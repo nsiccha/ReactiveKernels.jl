@@ -1,45 +1,6 @@
 # What a kernel has that no shader can hold, all of it at once: every step is tried
 # alone, with the types of the values that it gets when the kernel runs natively.
 
-"""
-    WGSLRefusal
-
-One step that [`wgsl_source`](@ref) refuses: `step`, the names of its results,
-`source`, its code, `line`, where the code says it (`nothing` where it does not), and
-the `message`.
-"""
-struct WGSLRefusal
-    step::String
-    source::String
-    line::Union{Nothing,LineNumberNode}
-    message::String
-end
-function Base.show(io::IO, r::WGSLRefusal)
-    print(io, r.step)
-    r.line === nothing || print(io, " (", r.line.file, ":", r.line.line, ")")
-    print(io, ": ", r.message)
-    isempty(r.source) || print(io, "\n    ", replace(r.source, "\n" => "\n    "))
-end
-
-"""
-    WGSLRefusals
-
-What [`wgsl_refusals`](@ref) returns: a vector of [`WGSLRefusal`](@ref)s in the order
-of the steps. `steps` is the number of steps tried.
-"""
-struct WGSLRefusals <: AbstractVector{WGSLRefusal}
-    refusals::Vector{WGSLRefusal}
-    steps::Int
-end
-Base.size(r::WGSLRefusals) = size(r.refusals)
-Base.getindex(r::WGSLRefusals, k::Int) = r.refusals[k]
-function Base.show(io::IO, ::MIME"text/plain", r::WGSLRefusals)
-    print(io, length(r), " refused, ", r.steps, " steps tried")
-    foreach(x -> print(io, "\n\n", x), r.refusals)
-end
-
-function wgsl_refusals end
-
 # A value that one step hands to the next and that is neither a number nor an array, such as
 # a range. It never leaves the item, so the shader needs no port for it.
 struct Passed{T}

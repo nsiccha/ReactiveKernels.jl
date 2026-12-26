@@ -28,11 +28,11 @@ semantics. Compatibility examples are isolated from current authoring examples.
 
 ## Back ends
 
-`ReactiveKernelsJAX`, `ReactiveKernelsCpp`, `ReactiveKernelsJS` and
-`ReactiveKernelsFlatPPL` each name one language ReactiveKernels writes code
-for, and declare what a package uses to add a translation of its own. The
-JavaScript and FlatPPL generators are in their packages. The files of the JAX
-and C++ generators are still in the core and move next; the declared names stay. A package that adds translations does so in an
+`ReactiveKernelsJAX`, `ReactiveKernelsCpp`, `ReactiveKernelsJS`,
+`ReactiveKernelsWGSL` (WebGPU) and `ReactiveKernelsFlatPPL` each name one
+language ReactiveKernels writes code for. All but the WebGPU one declare what a
+package uses to add a translation of its own. The files of the JAX generator are
+still in the core and move next; the declared names stay. A package that adds translations does so in an
 extension that loads with the back end, so that a change to a printer does not
 rebuild the package.
 

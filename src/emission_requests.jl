@@ -17,6 +17,9 @@ function cpp_library_tools end
 function js_source end
 function js_run end
 function js_driver end
+function wgsl_source end
+function wgsl_precision end
+function wgsl_refusals end
 function flatppl_source end
 function flatppl_segments end
 
@@ -46,6 +49,13 @@ js_source(program::Union{KernelSpec,Plan,PreparedKernel,_ShapedKernel}; options.
 js_run(source::AbstractString, entry::Union{Symbol,AbstractString}, cases::AbstractVector; options...) =
     Emission.emit(:js, js_run, source, entry, cases; options...)
 js_driver(cut::Procedures.Cut; options...) = Emission.emit(:js, js_driver, cut; options...)::String
+
+wgsl_source(program::Union{KernelSpec,Procedures.Procedure}, inputs...; options...) =
+    Emission.emit(:wgsl, wgsl_source, program, inputs...; options...)::WGSLSource
+wgsl_precision(program::Union{KernelSpec,Procedures.Procedure}, items; options...) =
+    Emission.emit(:wgsl, wgsl_precision, program, items; options...)::WGSLPrecision
+wgsl_refusals(spec::KernelSpec, inputs...; options...) =
+    Emission.emit(:wgsl, wgsl_refusals, spec, inputs...; options...)::WGSLRefusals
 
 flatppl_source(program::Union{KernelSpec,Plan}, inputs; options...) =
     Emission.emit(:flatppl, flatppl_source, program, inputs; options...)::FlatPPLSource

@@ -194,10 +194,6 @@ include("procedure_device_functions.jl")
 include("procedure_device_derivatives.jl")
 include("procedure_partition.jl")
 include("procedure_jax_source.jl")
-include(joinpath("procedure_backends", "wgsl", "ProceduresWGSL.jl"))
-using .ProceduresWGSL: wgsl_source, wgsl_precision, WGSLSource, WGSLPrecision, WGSLEmissionError, wgsl_refusals, WGSLRefusal, WGSLRefusals
-include("procedure_wgsl.jl")
-include("procedure_wgsl_refusals.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, UnboundNameError, DerivativeAllocationError
