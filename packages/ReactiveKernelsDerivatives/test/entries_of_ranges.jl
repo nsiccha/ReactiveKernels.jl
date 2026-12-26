@@ -68,9 +68,20 @@ end
 @kernel dotted_range(q::Vector{Float64}, r::UnitRange{Int}) = begin
     lp::Float64 = sum(exp.(-(r ./ q[1])))
 end
-# The slope in `q[2]` is a sum over `-i / q[2]^2`, and that in `q[1]` one over `i`, both infinite at 0.
+# The slope in `q[1]` is a sum over `-i / q[1]^2`, infinite at 0.
 @kernel slopes_of_range(q::Vector{Float64}, r::UnitRange{Int}) = begin
     lp::Float64 = sum(plate(r) do i; i / q[1]; end)
+end
+# Julia calls a function that a sum takes for each entry, where a dot would give a range.
+less(i) = -i
+const REDUCED = (summed = :(sum(-, r)), summed_own = :(sum(less, r)), kept = :(sum(+, r)), largest = :(maximum(-, r)),
+    smallest = :(minimum(-, r)), dotted = :(sum(.-r)))
+const REDUCED_OVER = (; eight = Int8(-128):Int8(-125), unsigned = 0x00:0x05, steps = 0.1:0.1:1.0)
+for (over, r) in pairs(REDUCED_OVER), (name, body) in pairs(REDUCED)
+    @eval @kernel $(Symbol(name, :_, over))(q::Vector{Float64}, r::$(typeof(r))) = begin
+        lp::Float64 = q[1] * $body
+    end
+    @eval $(Symbol(:by_julia_, name))(r) = $body
 end
 # The core's form of this function takes the entry minus `log(abs(q[1]))`.
 @kernel law_of_range(q::Vector{Float64}, r::typeof(1.0:3.0)) = begin
@@ -125,6 +136,22 @@ end
         @test same_number(first(law([c], 1.0:3.0)), sum(RangeEntries._student_log1p(3.0, exp(i) / c) for i in 1.0:3.0))
     end
     @test first(prepare(gradient_kernel(RangeEntries.sixteen_bits_filled; active = :q))(Float16[1], 4096)) === Float16(4096)
+end
+@testset "entries of ranges: what a sum, a maximum or a minimum takes of each" begin
+    @testset "$name over $over" for (over, r) in pairs(RangeEntries.REDUCED_OVER), name in keys(RangeEntries.REDUCED)
+        kernel = getglobal(RangeEntries, Symbol(name, :_, over))
+        g = gradient_kernel(kernel; active = :q)
+        by_julia = Float64(getglobal(RangeEntries, Symbol(:by_julia_, name))(r))
+        value, slopes = prepare(g)([1.5], r)
+        @test value ≈ 1.5 * by_julia
+        @test slopes ≈ [by_julia]
+        @test value ≈ prepare(kernel; want = :lp, simplify = false)([1.5], r)
+        fixed = prepare_nonallocating(g, [1.5], r)
+        @test last(fixed([1.5], r)) ≈ [by_julia]
+    end
+    # Each entry is negated in eight bits, where a new range is empty.
+    @test prepare(gradient_kernel(RangeEntries.summed_eight; active = :q))([1.5], Int8(-128):Int8(-125)) == (375.0, [250.0])
+    @test prepare(gradient_kernel(RangeEntries.dotted_eight; active = :q))([1.5], Int8(-128):Int8(-125)) == (0.0, [0.0])
 end
 if ReactiveKernelsJS.default_node() !== nothing
     @testset "entries of ranges in JavaScript" begin
