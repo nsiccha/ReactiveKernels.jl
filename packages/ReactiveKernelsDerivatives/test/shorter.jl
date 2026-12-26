@@ -723,16 +723,20 @@ end
             x, y = X[mod(7i, 5) for i in 1:n], Y[sin(0.7i) + cos(1.7i) / 2 for i in 1:n]
             f = prepare_nonallocating(g, q, x, y)
             value, slopes = f(q, x, y)
-            # The value keeps the division. Both loops add up in one order here, but nothing
-            # makes them do so for more rows than one.
+            # How many rows are added up at a time, and so the order, is the processor's. In any order an
+            # addition is off by at most half a unit of the sum of the magnitudes, which `off` counts in.
+            # What is off in a term itself comes to less than 4 units here.
+            limit = n / 2 + 4
+            # The value keeps the division.
             own = prepare_nonallocating(kernel, q, x, y; want = :lp)(q, x, y)
-            @test n <= 1 ? value === own : abs(value - own) <= 3 * eps() * abs(own)
+            @test n <= 1 ? value === own : abs(value - own) <= 2 * limit * eps() * abs(own)
             z = (y .- q[1] .- q[2] .* x) ./ c
             terms = (big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)) ./ big(c)^2
             exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
             off(slopes) = n == 0 ? Float64(maximum(abs, slopes)) : Float64(maximum(abs.(slopes .- exact) ./ max.(scale, floatmin()))) / eps()
-            @test off(slopes) <= off([sum(z) / c, sum(z .* x) / c]) + 1
-            X === Y === Float64 && @test off(slopes) <= off(last(enzyme(q, x, y))) + 1
+            # One row has no order, and shows the reciprocal alone.
+            @test off(slopes) <= (n <= 1 ? off([sum(z) / c, sum(z .* x) / c]) + 1 : limit)
+            X === Y === Float64 && @test off(last(enzyme(q, x, y))) <= limit
             @test bytes(f, (q, x, y)) == 0
         end
     end
