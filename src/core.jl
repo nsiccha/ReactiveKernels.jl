@@ -1551,7 +1551,10 @@ _scan_history_offset(columns::NamedTuple) = map(_scan_history_offset, columns)
 
 # The element type of a history scan's result from its history value's type.
 _scan_history_element(::Type{T}) where {T} = T
-_scan_history_element(::Type{V}) where {V<:AbstractVector} = eltype(V)
+_scan_history_element(::Type{V}) where {V<:AbstractVector} = _vector_type_element(V)
+# `eltype` of a vector type, without calling it: other packages add methods to it.
+_vector_type_element(::Type{<:AbstractVector{E}}) where {E} = E
+_vector_type_element(::Type{<:AbstractVector}) = Any
 _scan_history_result_type(::Type{T}) where {T} = Vector{_scan_history_element(T)}
 function _scan_history_result_type(::Type{NamedTuple{names,types}}) where {names,types}
     NamedTuple{names,Tuple{map(_scan_history_result_type, fieldtypes(types))...}}
