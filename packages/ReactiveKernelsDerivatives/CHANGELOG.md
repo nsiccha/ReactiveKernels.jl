@@ -11,6 +11,10 @@
   side of the branch that is taken runs. A loop or a `scan` in a cell and cells that
   give an array are refused. In any plate, also in one without an array, which has a
   single cell, a statement with a loop cannot call a function with a loop.
+- A macro in a statement, such as `@.` or `@view`, is written out before the gradient is
+  derived. `for v in x; @. x = 2x; … end` gave a wrong value and slope, and is refused now,
+  as `x .= 2x` there is. So are operands that a later operand of the same call writes into,
+  `x .* (x .= v)`.
 - A check of an input in a cell, such as the one the Student-t law makes of its
   standardized value. One that the types always pass is left out. Any other stays where
   it is written, and its cells run in a loop; so does a call on a line of its own that

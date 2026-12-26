@@ -1266,12 +1266,14 @@ end
     for (k, line) in enumerate((:(x .* (x .= q[1])), :([x; (x .= q[1])]), :((x, (x .= q[1]))[1]), :(x .* begin; x .= q[1]; x; end), :(identity(x) .* (x .= 1.0)),
             :(x .+= (x .= q[1])), :(let z = x; z; end .* (x .= 1.0)),
             # Julia computes the first operand of these last, with the sum.
-            :((x .* 2) .+ (x .= q[1])), :(sin.(x .+ 1) .+ begin; x[1] = q[2]; x; end), :(((x .* 2) .+ 1) .+ begin; x[1] += 1.0; q; end)))
+            :((x .* 2) .+ (x .= q[1])), :(sin.(x .+ 1) .+ begin; x[1] = q[2]; x; end), :(((x .* 2) .+ 1) .+ begin; x[1] += 1.0; q; end),
+            # A macro is written out before anything looks for a write.
+            :(x .* @.(x = q[1])), :(@view(x[1:3]) .* (x .= q[1]))))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:late_write_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum($line); end; end))
         @test_throws "on a line of its own" gradient_kernel(kernel; active = :q, want = :lp)
     end
     for (k, line) in enumerate((:((x .= q[1]) .* x), :(sum(x .* 1.0) .+ (x .= q[1])), :(x[2] .* (x .= q[1])), :(x .+ begin; x[1] = q[2]; x; end),
-            :(+(x .* 2, (x .= q[1])))))
+            :(+(x .* 2, (x .= q[1]))), :(@. x = 2x + q[1]), :(@. x += q^2), :(@view(x[1:2]) .* q[2:3])))
         kernel = Core.eval(VK, :(@kernel $(Symbol(:early_read_, k))(q::V) = begin; lp::Float64 = begin; x = q .* 2; sum(sin.($line)); end; end))
         q = [0.5, -0.8, 1.5]
         value, slope = Base.invokelatest(prepare(Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), q)

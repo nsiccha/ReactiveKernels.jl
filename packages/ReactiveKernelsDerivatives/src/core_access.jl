@@ -98,7 +98,7 @@ function recipe_statement(r::Recipe)
     getfield(op, :f) isa RK._KernelSplitApply && return nothing
     record = RK._source_record(getfield(op, :f))
     record isa RK._KernelSource || return nothing
-    (; source = r.source, names = RK._recipe_source_names(r), module_ = mod,
+    (; source = without_macros(mod, r.source), names = RK._recipe_source_names(r), module_ = mod,
        captures = RK._source_captures(record))
 end
 
@@ -243,11 +243,11 @@ function source_of(f, types)
         record = Base._which(Tuple{typeof(RK._traceable_source),Type{typeof(f)},(Type{T} for T in types)...})
         called !== nothing && called.method.sig == source[4] && isempty(source[5]) && !source[6] &&
             length(source) < 7 && called.method.primary_world <= record.method.primary_world &&
-            return (; names = source[1], body = source[2], module_ = source[3], trailing = nothing, recorded = true)
+            return (; names = source[1], body = without_macros(source[3], source[2]), module_ = source[3], trailing = nothing, recorded = true)
     end
     source = RK._provided_source(f, types)
     source !== nothing && length(source) < 7 &&
-        return (; names = source[1], body = source[2], module_ = source[3], trailing = nothing, recorded = false)
+        return (; names = source[1], body = without_macros(source[3], source[2]), module_ = source[3], trailing = nothing, recorded = false)
     source = RK._lowered_source(f, types)
     source isa Union{String,Nothing} && return source
     (; names = source[1], body = source[2], module_ = source[3], trailing = source[4], recorded = false)
@@ -335,7 +335,8 @@ function operation_source(op)
     f isa RK._KernelBranch && getfield(f, :call) isa RK._KernelSource && (f = getfield(f, :call))
     f isa Union{RK._KernelSource,RK._KernelSplit} || return nothing
     names, body, captures = RK.Emission.operation_body(refuse, f)
-    (; names, body, module_ = RK.Emission.record_module(f), captures)
+    mod = RK.Emission.record_module(f)
+    (; names, body = without_macros(mod, body), module_ = mod, captures)
 end
 
 """

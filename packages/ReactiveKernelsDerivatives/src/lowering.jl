@@ -166,9 +166,21 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
 end
 
 # `@inbounds` and `@simd` say how fast something may run, not what it does.
-function without_macro(s::Scope, ex::Expr)
+function is_about_speed(ex::Expr)
     name = ex.args[1] isa GlobalRef ? ex.args[1].name : Meta.isexpr(ex.args[1], :., 2) ? ex.args[1].args[2].value : ex.args[1]
-    name in (Symbol("@inbounds"), Symbol("@simd")) ? last(ex.args) : macroexpand(s.mod, ex; recursive = false)
+    name in (Symbol("@inbounds"), Symbol("@simd"))
+end
+without_macro(s::Scope, ex::Expr) = is_about_speed(ex) ? last(ex.args) : macroexpand(s.mod, ex; recursive = false)
+"""
+A source with every macro in it written out but those two, so that all that looks at a source sees
+what Julia runs: `@. x = 2x` writes into `x`.
+"""
+without_macros(mod::Module, x) = x
+function without_macros(mod::Module, x::Expr)
+    x.head in (:quote, :inert) && return x
+    x.head === :macrocall && !is_about_speed(x) && return without_macros(mod, macroexpand(mod, x; recursive = false))
+    args = Any[without_macros(mod, a) for a in x.args]
+    all(((a, b),) -> a === b, zip(args, x.args)) ? x : Expr(x.head, args...)
 end
 
 module_of(s::Scope, x) = nothing
