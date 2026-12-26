@@ -120,7 +120,9 @@ function operation!(b::Builder, op, args::Vector{Any})
     for (name, captured) in pairs(source.captures)
         names[name] = constant!(b, name, captured)
     end
-    lower!(b, Scope(names, source.module_, nothing, Symbol[], Any[], declared_types(source.body, keys(names))), source.body)
+    in_called_lines(b, written_in!(Any[known_module(source.module_)], source.body)) do
+        lower!(b, Scope(names, source.module_, nothing, Symbol[], Any[], declared_types(source.body, keys(names))), source.body)
+    end
 end
 
 "The number `x` as a `T`, as `convert` gives it."

@@ -479,8 +479,9 @@
   their own, whose types end with them. A type declared for the variable of a loop is refused.
 - A line that is one bare call, such as `lp = q + v` or `lp = sum(q)`, runs the method that you have for a type of yours, or for
   Julia's function. The gradient took the rule for Julia's own `+` and gave a wrong slope, `1` for a `+` that computes `2q`, where no
-  line of the kernel was more than one call, and in a kernel put together from those of several modules.
+  line of the kernel was more than one call, in a kernel put together from those of several modules, and where a line calls a kernel or a law of another package.
   Where the module of a line is not known, a package's method for one of Julia's functions counts as yours, so its code is read or the call is refused.
+  Not found is such a method in the gradient of a gradient, where some lines of the kernel were one bare call of another package than the others.
 
 ## 0.1.1
 

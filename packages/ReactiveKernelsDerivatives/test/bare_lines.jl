@@ -40,6 +40,10 @@ const LINES = quote
     @kernel own_dot(q::Vector{Float64}, p::Ones) = begin
         lp::Float64 = dot(p, q)
     end
+    @kernel twice_the_sum(q::Float64, v::Five) = begin
+        a::Float64 = q + v
+        lp::Float64 = 2.0 * (a + v)
+    end
     @kernel plate_alone(q::Vector{Float64}, v::Five) = begin
         lp::Float64 = sum(plate(q) do a; a + v; end)
     end
@@ -56,6 +60,16 @@ const LINES = quote
             (b, b)
         end
         lp::Float64 = sum(s)
+    end
+    @kernel long_side(q::Float64, r::Float64, v::Five) = begin
+        a::Float64 = r + v
+        lp::Float64 = hypot(q, a)
+    end
+    @kernel shifted(v::Five) = begin
+        logpdf(x::Float64)::Float64 = begin
+            density::Float64 = x + v
+            density
+        end
     end
     @kernel own_function(q::Float64) = begin
         lp::Float64 = twice(q)
@@ -90,6 +104,51 @@ const bare = Elsewhere.plus
     a::Float64 = bare(q, v)
     lp::Float64 = 3a + a^2
 end
+# A kernel called inside an expression, whose own line has a module.
+@kernel a_bare_part_inside(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = 2.0 * bare(q, v)
+end
+@kernel a_part_inside(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = 2.0 * more(q, v)
+end
+@kernel in_a_loop(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for k in 1:3
+            s += k * bare(q, v)
+        end
+        s
+    end
+end
+const some_lines = Elsewhere.twice_the_sum
+@kernel lines_in_a_loop(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for k in 1:3
+            s += k * some_lines(q, v)
+        end
+        s
+    end
+end
+@kernel more_in_a_loop(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for k in 1:3
+            s += k * more(q, v)
+        end
+        s
+    end
+end
+@kernel in_a_branch(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = q > 0 ? more(q, v) : 0.5 * q
+end
+const law = Elsewhere.shifted
+@kernel of_a_law(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = 2.0 * law(v).logpdf(q)
+end
+@kernel of_a_dotted_law(q::Vector{Float64}, v::Elsewhere.Five) = begin
+    lp::Float64 = 2.0 * sum(law(v).logpdf.(q))
+end
 @kernel of_two_modules(q::Float64, v::Elsewhere.Five, w::Three) = begin
     a::Float64 = more(q, v)
     lp::Float64 = (a + w) * 2.0
@@ -121,7 +180,23 @@ end
     end
     @test gradient(Between.with_a_part, 3.0, Elsewhere.Five(), Between.Three()) == (30.0, 10.0)
     @test gradient(Between.around_a_bare_part, 3.0, Elsewhere.Five()) == (54.0, 30.0)
+    @test gradient(Between.a_bare_part_inside, 3.0, Elsewhere.Five()) == (12.0, 4.0)
+    @test gradient(Between.a_part_inside, 3.0, Elsewhere.Five()) == (12.0, 4.0)
+    @test gradient(Between.in_a_loop, 3.0, Elsewhere.Five()) == (36.0, 12.0)
+    @test gradient(Between.more_in_a_loop, 3.0, Elsewhere.Five()) == (36.0, 12.0)
+    @test gradient(Between.lines_in_a_loop, 3.0, Elsewhere.Five()) == (144.0, 48.0)
+    @test gradient(Between.in_a_branch, 3.0, Elsewhere.Five()) == (6.0, 2.0)
+    @test gradient(Between.in_a_branch, -3.0, Elsewhere.Five()) == (-1.5, 0.5)
+    @test gradient(Between.of_a_law, 3.0, Elsewhere.Five()) == (12.0, 4.0)
+    @test gradient(Between.of_a_dotted_law, [3.0, 4.0], Elsewhere.Five()) == (28.0, [4.0, 4.0])
     @test gradient(Between.of_two_modules, 3.0, Elsewhere.Five(), Between.Three()) == (60.0, 20.0)
+end
+
+@testset "the gradient of a gradient" begin
+    # `hypot(q, r + v)` is one line there, and carries the module of this package, since no line of the kernel had one.
+    once = gradient_kernel(Elsewhere.long_side; active = :q, want = :lp)
+    twice = prepare(gradient_kernel(once; active = :r, want = :lp))
+    @test all(twice(2.0, 0.5, Elsewhere.Five()) .≈ (sqrt(5.0), 2 / sqrt(5.0)))
 end
 
 @testset "a bare line without a method of the author's is taken" begin

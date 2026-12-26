@@ -158,7 +158,7 @@ function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} =
 
     p = plan(spec; want = (result,))
     mods = unique!(Module[s.module_ for s in map(recipe_statement, p.recipes) if s !== nothing])
-    task_local_storage(AUTHORS, authors_of(p.recipes)) do
+    task_local_storage(AUTHORS, authors_of(line_modules!(Any[], p.recipes))) do
         backwards(spec, p, result, wrt, types, length(mods) == 1 ? only(mods) : @__MODULE__)
     end
 end

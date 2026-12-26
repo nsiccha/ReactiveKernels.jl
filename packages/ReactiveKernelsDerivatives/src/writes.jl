@@ -634,11 +634,9 @@ the kernel is a bare call, whose module is not known: that package may be the au
 function runs_an_own_method(b::Builder, f, types)
     # An operand that always throws: the call never runs.
     Union{} in types && return false
-    # A method of the author's for Julia's `-` that is taken apart is not Julia's code.
-    around, home = code_around(b), Base.moduleroot(home_of(Core.Typeof(f)))
-    !by_convention(home) && home in roots(around.modules) && return false
-    # The rule for a package's function knows the methods that come with it.
-    own = setdiff(own_roots(around), [home])
+    # The rule for a function knows the methods that come with it. One of the author's for their own is no
+    # other method either.
+    own = setdiff(own_roots(code_around(b)), [Base.moduleroot(home_of(Core.Typeof(f)))])
     callee = Tuple{Core.Typeof(f),types...}
     found = Base.isdispatchtuple(callee) ? [Base._which(callee; raise = false)] : Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found isa Vector && any(m -> m !== nothing && !by_convention(m.method.module) && Base.moduleroot(m.method.module) in own, found)

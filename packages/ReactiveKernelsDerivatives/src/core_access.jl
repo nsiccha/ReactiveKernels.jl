@@ -104,12 +104,16 @@ end
 
 """
 The module in which the line of the recipe `r` is written, or `nothing` where the core keeps none:
-for a bare call, such as `lp = sum(q)`, whose recipe holds the function alone.
+for a bare call, such as `lp = sum(q)`, whose recipe holds the function alone. `missing` for a recipe that
+the core has added, which reads a part of a tuple or checks an input. A gradient has lines in the module
+of this package where those of its kernel had none.
 """
 function module_of(r::Recipe)
-    mod = r.op isa RK._KernelSourceOp ? RK._kernel_endpoint_source_module(r.op) : nothing
-    mod === RK ? nothing : mod
+    (!ismissing(packed_names(r.op)) || destructured_element(r.op) !== nothing || is_input_check(r.op)) && return missing
+    known_module(r.op isa RK._KernelSourceOp ? RK._kernel_endpoint_source_module(r.op) : nothing)
 end
+
+known_module(mod) = mod in (RK, @__MODULE__) ? nothing : mod
 
 "The function a recipe without a source calls: a `Type` is kept in an object of its own."
 called_function(op) = op isa RK._TypeOperation ? RK._type_operation_type(op) : op

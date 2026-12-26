@@ -124,7 +124,7 @@ function called_kernel!(b::Builder, p::Plan, head, args::Vector{Any})
             ", not a ", atom_type(b, a))
         values[canon_id(p.graph, v.id)] = a
     end
-    foreach(r -> recipe!(b, p, values, r), p.recipes)
+    in_called_lines(() -> foreach(r -> recipe!(b, p, values, r), p.recipes), b, line_modules!(Any[], p.recipes))
     values[canon_id(p.graph, only(p.want).id)]
 end
 
