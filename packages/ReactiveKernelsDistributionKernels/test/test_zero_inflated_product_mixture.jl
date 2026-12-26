@@ -4,9 +4,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
 using Distributions: Binomial, logpdf
 import DifferentiationInterface as DI
 import Enzyme
-
-# Runs after `test_product_mixture.jl`, whose 512-bit fold
-# `product_mixture_logit_reference(cell, observed, args, weights)` it reuses.
+@isdefined(product_mixture_logit_reference) || include("product_mixture_reference.jl")
 
 # Zero-inflated Binomial cells with both probabilities on the log-odds scale.
 # The reference cell is the exact log mass at success log-odds `l` and

@@ -1559,6 +1559,41 @@ end
     @test native.rebound == 1608.0
 end
 
+# The entries of w are numbers. Treating w as a function made the last
+# argument of ifelse look like a write into an array that it also reads.
+@traceable second_square(x) = x * x
+@traceable function second_weighted(x)
+    w = second_square.(x)
+    sum(ifelse.(x .> 0, w, w .* x))
+end
+@kernel jax_second_weighted(x::Vector{Float64}) = begin
+    y = second_weighted(x)
+end
+@testset "jax_source: the result of a dotted helper in a fused call" begin
+    # Even if marked, a call with nothing to bind must stop the ordering pass.
+    ex = :(ifelse.(x .> 0, w, w .* x))
+    pass = (; unordered = IdDict(ex => true), symbols = Set([:x, :w]))
+    @test ReactiveKernels._jax_with_order(ex, pass) === ex
+
+    callee = head -> ReactiveKernels._jax_static_callee(@__MODULE__, head, ())
+    holds(ex) = ReactiveKernels._jax_holds_function(ex, Set{Symbol}(), Set{Symbol}(), callee, Dict{Any,Any}())
+    @test !holds(:(second_square.(x)))
+    @test holds(:(second_scaling.(x)))
+
+    src = jax_source(jax_second_weighted; want = :y)
+    native = prepare(jax_second_weighted; want = :y)
+    inputs = (Float64[], [-2.0, 3.0], [-4.0, -1.0, 2.0, 5.0])
+    if rk_jax_available()
+        results = rk_jax_evaluate_cases([(; src, args = (x,), grad = true, prepare = false) for x in inputs])
+        for (x, r) in zip(inputs, results)
+            @test r.value == native(x)
+            @test r.grad == [v > 0 ? 2v : 3v^2 for v in x]
+        end
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
+    end
+end
+
 # What a method fills in, and loops whose two names are views of one array.
 @traceable second_default_read(a; b = a) = begin a .+= 1; sum(b) end
 @traceable second_default_part(a; b = view(a, 1:2)) = begin a .+= 1; sum(b) end

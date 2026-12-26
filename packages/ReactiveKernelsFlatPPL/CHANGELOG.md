@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.1.14
+
+- **Fixed:** `vcat(vcat.(a), d)` joins the singleton vectors made from
+  real numbers in `a` to the vectors of `d`, even when their lengths differ.
+  The same join used to require passing the singletons as data.
+
+## 0.1.13
+
+- **New:** `hmm_logdensity` and `hmm_log_weights_logdensity` in a plate
+  can share one transition matrix across nonempty series of different
+  lengths. Each series starts with the supplied initial weights.
+
+## 0.1.12
+
+- **Fixed:** `flatppl_source` translates `floatmin(Float64)` inside a conditional.
+  The beta and beta-binomial log densities with a predicted mean and precision
+  can again select their formula for very small shapes.
+
+## 0.1.11
+
+- **Fixed:** scans outside a plate, and ranges like `1:n`, translate again. Two changes that landed
+  together had left `flatppl_source` with `type Context has no field step`.
+
+## 0.1.10
+
+- **New:** a plate cell with a scan can read its own vector of positions
+  from a shared column of equal-length, nonempty integer vectors.
+
+## 0.1.9
+
+- `flatppl_source` now resolves a module used as a type parameter in a
+  recorded helper. A tag such as `Scope{MyModule, false}()` selects the
+  Julia method without adding an input to the FlatPPL program.
+
+## 0.1.8
+
+- **Fixed:** a standalone scan step can use `x[1:m]`, `x[1:(m + 1)]` and
+  `x[1:prod(n)]` for a shared integer or whole integer vector known at
+  compile time. FlatPPL previously rejected the size inside the step.
+
 ## 0.1.7
 
 - **Fixed:** a scalar helper without arguments translates as its expression.

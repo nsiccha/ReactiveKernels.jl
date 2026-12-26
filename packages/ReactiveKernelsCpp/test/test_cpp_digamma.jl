@@ -8,8 +8,7 @@ end
 
 @testset "C++ digamma through Boost.Math" begin
     compiler = Sys.which("c++")
-    header = "boost/math/special_functions/digamma.hpp"
-    boost_flags, boost = cpp_boost(header; compiler)
+    boost_flags, boost = cpp_boost(DIGAMMA_HEADER; compiler)
     values = [-1000000.5, -100.25, -2.5, -1.25, -0.5, -0.1, -1e-5,
               1e-10, 0.1, 1.0, 1.4616321449683623, 2.0, 8.0, 1e10, 1e300,
               -3.0, -2.0, -1.0, -0.0, 0.0, Inf, NaN]
@@ -23,7 +22,7 @@ end
             continue
         end
         if !boost
-            @test_skip cpp_boost_skip(header)
+            @test_skip cpp_boost_skip(DIGAMMA_HEADER)
             continue
         end
         mktempdir() do dir

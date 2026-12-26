@@ -1,87 +1,114 @@
+# The tests that need the optional MutatingFunctions extension, in an
+# environment of their own that has it:
+#
+#     julia test/run_nonallocating_integration.jl [files, parts and options]
+#
+# `run_files.jl` explains the arguments. If the active project already has
+# MutatingFunctions, the files run in it and nothing is installed. With `--here`
+# they run in this process, without the forced bounds checks of the full run.
+include("run_files.jl")
+
+const FILES = [
+    "test_nonallocating.jl",
+    "test_nonallocating_dense_arithmetic.jl",
+    "test_nonallocating_fresh_kernels.jl",
+    "test_nonallocating_module_literals.jl",
+    "test_nonallocating_symbol_invalidation.jl",
+    "test_unbound_names_nonallocating.jl",
+    "test_nonallocating_image_invalidation.jl",
+    "test_nonallocating_reduced_broadcasts.jl",
+    "test_nonallocating_gradient_lengths.jl",
+    "test_literal_broadcast_nonallocating.jl",
+    "test_literal_broadcast_nonallocating_ad.jl",
+    "test_declared_type_nonallocating.jl",
+    "test_zero_axis_plate_nonallocating.jl",
+    "test_nonallocating_init.jl",
+    "test_nonallocating_init_ad.jl",
+    "test_nonallocating_nested_products.jl",
+    "test_nonallocating_outer_products.jl",
+    "test_nonallocating_triangular_solves.jl",
+    "test_nonallocating_nested_buffers.jl",
+    "test_nonallocating_array_readers.jl",
+    "test_nonallocating_authored_forms.jl",
+    "test_nonallocating_scalar_products.jl",
+    "test_nonallocating_readonly_cells.jl",
+    "test_nonallocating_plate_lanes.jl",
+    "test_nonallocating_gathered_row_sums.jl",
+    "test_nonallocating_vec.jl",
+    "test_nonallocating_reshaped_columns.jl",
+    "test_nonallocating_nested_ownership.jl",
+    "test_nonallocating_immutable_cells.jl",
+    "test_nonallocating_mnist.jl",
+    "test_nonallocating_ad.jl",
+    "test_kernel_transform_table.jl",
+    "test_ad_workers.jl",
+    "test_nonallocating_retained_outputs.jl",
+    "test_nonallocating_inactive_plate_ad.jl",
+    "test_nonallocating_sweep_order.jl",
+    "test_nonallocating_sparse_product_ad.jl",
+    "test_nonallocating_nonfinite_ad.jl",
+    "test_nonallocating_repeated.jl",
+    "test_nonallocating_ownership.jl",
+    "test_nonallocating_wrapped_arrays.jl",
+    "test_owned_inputs.jl",
+    "test_nonallocating_helper_arrays.jl",
+    "test_nonallocating_kept_values.jl",
+    "test_nonallocating_loop_order.jl",
+    "test_nonallocating_loop_sizes.jl",
+    "test_nonallocating_plate_steps.jl",
+    "test_nonallocating_shared_cells.jl",
+    "test_nonallocating_throwing_exemplar.jl",
+    "test_nonallocating_exemplar_run.jl",
+    "test_nonallocating_plate_record.jl",
+    "test_nonallocating_plate_reverse.jl",
+    "test_scan_plate_nonallocating.jl",
+    "test_branch_regions_nonallocating.jl",
+    "test_scan_history_columns_nonallocating.jl",
+    "test_reductions_along_dimension.jl",
+    "test_reactive_nonallocating.jl",
+    "../packages/ReactiveKernelsBatchingExamples/test/test_batched_nonallocating.jl",
+    "test_joined_loops.jl",
+    "test_plate_direct_reads_nonallocating.jl",
+    "test_stable_rewrites_nonallocating.jl",
+]
+# These count the methods a first call compiles, so no other file runs before them.
+const OWN_PROCESS = ("test_nonallocating_fresh_kernels.jl", "test_nonallocating_exemplar_run.jl",
+                     "test_nonallocating_sweep_order.jl")
+@assert OWN_PROCESS ⊆ basename.(FILES)
+const TEST_FLAGS = `--check-bounds=yes`
+const DEFAULT_FLAGS = `--check-bounds=auto`
+const FILES_PER_PROCESS = 8
+# Forced bounds checks keep every loop scalar, so the check for vector code
+# needs a run without them.
+const VECTOR_CHECK = "test_nonallocating.jl:a materialize step reads unextruded operands"
+
+const HERE = "--here" in ARGS
+const ARGUMENTS = filter(!=("--here"), ARGS)
+const OPTIONS = RunFiles.options(ARGUMENTS)
+choose(arguments) = RunFiles.choose(arguments, FILES; dir = @__DIR__)
+const CHOSEN = RunFiles.shard(choose(ARGUMENTS), OPTIONS.shard)
+
+if HERE
+    @eval using MutatingFunctions, ReactiveKernels
+    RunFiles.run("non-allocating", CHOSEN; into = RunFiles.own_module, OPTIONS.stop)
+    exit()
+end
+
 using Pkg
 include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
 
-# MutatingFunctions comes from the PPL examples' source pin
-# (`rk_source_dependencies`), the revision every setup entrypoint uses.
-const MUTATING_FUNCTIONS_REV = rk_source_pins()["MutatingFunctions"]["rev"]
-
-root = normpath(joinpath(@__DIR__, ".."))
-testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
-             joinpath(@__DIR__, "test_nonallocating_dense_arithmetic.jl"),
-             joinpath(@__DIR__, "test_nonallocating_fresh_kernels.jl"),
-             joinpath(@__DIR__, "test_nonallocating_module_literals.jl"),
-             joinpath(@__DIR__, "test_nonallocating_symbol_invalidation.jl"),
-             joinpath(@__DIR__, "test_unbound_names_nonallocating.jl"),
-             joinpath(@__DIR__, "test_nonallocating_image_invalidation.jl"),
-             joinpath(@__DIR__, "test_nonallocating_reduced_broadcasts.jl"),
-             joinpath(@__DIR__, "test_nonallocating_gradient_lengths.jl"),
-             joinpath(@__DIR__, "test_literal_broadcast_nonallocating.jl"),
-             joinpath(@__DIR__, "test_literal_broadcast_nonallocating_ad.jl"),
-             joinpath(@__DIR__, "test_declared_type_nonallocating.jl"),
-             joinpath(@__DIR__, "test_zero_axis_plate_nonallocating.jl"),
-             joinpath(@__DIR__, "test_nonallocating_init.jl"),
-             joinpath(@__DIR__, "test_nonallocating_init_ad.jl"),
-             joinpath(@__DIR__, "test_nonallocating_nested_products.jl"),
-             joinpath(@__DIR__, "test_nonallocating_outer_products.jl"),
-             joinpath(@__DIR__, "test_nonallocating_triangular_solves.jl"),
-             joinpath(@__DIR__, "test_nonallocating_nested_buffers.jl"),
-             joinpath(@__DIR__, "test_nonallocating_array_readers.jl"),
-             joinpath(@__DIR__, "test_nonallocating_authored_forms.jl"),
-             joinpath(@__DIR__, "test_nonallocating_scalar_products.jl"),
-             joinpath(@__DIR__, "test_nonallocating_readonly_cells.jl"),
-             joinpath(@__DIR__, "test_nonallocating_plate_lanes.jl"),
-             joinpath(@__DIR__, "test_nonallocating_gathered_row_sums.jl"),
-             joinpath(@__DIR__, "test_nonallocating_vec.jl"),
-             joinpath(@__DIR__, "test_nonallocating_reshaped_columns.jl"),
-             joinpath(@__DIR__, "test_nonallocating_nested_ownership.jl"),
-             joinpath(@__DIR__, "test_nonallocating_immutable_cells.jl"),
-             joinpath(@__DIR__, "test_nonallocating_mnist.jl"),
-             joinpath(@__DIR__, "test_nonallocating_ad.jl"),
-             joinpath(@__DIR__, "test_kernel_transform_table.jl"),
-             joinpath(@__DIR__, "test_ad_workers.jl"),
-             joinpath(@__DIR__, "test_nonallocating_retained_outputs.jl"),
-             joinpath(@__DIR__, "test_nonallocating_inactive_plate_ad.jl"),
-             joinpath(@__DIR__, "test_nonallocating_sweep_order.jl"),
-             joinpath(@__DIR__, "test_nonallocating_sparse_product_ad.jl"),
-             joinpath(@__DIR__, "test_nonallocating_nonfinite_ad.jl"),
-             joinpath(@__DIR__, "test_nonallocating_repeated.jl"),
-             joinpath(@__DIR__, "test_nonallocating_ownership.jl"),
-             joinpath(@__DIR__, "test_nonallocating_wrapped_arrays.jl"),
-             joinpath(@__DIR__, "test_owned_inputs.jl"),
-             joinpath(@__DIR__, "test_nonallocating_helper_arrays.jl"),
-             joinpath(@__DIR__, "test_nonallocating_kept_values.jl"),
-             joinpath(@__DIR__, "test_nonallocating_loop_order.jl"),
-             joinpath(@__DIR__, "test_nonallocating_loop_sizes.jl"),
-             joinpath(@__DIR__, "test_nonallocating_plate_steps.jl"),
-             joinpath(@__DIR__, "test_nonallocating_shared_cells.jl"),
-             joinpath(@__DIR__, "test_nonallocating_throwing_exemplar.jl"),
-             joinpath(@__DIR__, "test_nonallocating_exemplar_run.jl"),
-             joinpath(@__DIR__, "test_nonallocating_plate_record.jl"),
-             joinpath(@__DIR__, "test_nonallocating_plate_reverse.jl"),
-             joinpath(@__DIR__, "test_scan_plate_nonallocating.jl"),
-             joinpath(@__DIR__, "test_branch_regions_nonallocating.jl"),
-             joinpath(@__DIR__, "test_scan_history_columns_nonallocating.jl"),
-             joinpath(@__DIR__, "test_reductions_along_dimension.jl"),
-             joinpath(@__DIR__, "test_reactive_nonallocating.jl"),
-             joinpath(root, "packages", "ReactiveKernelsBatchingExamples",
-                      "test", "test_batched_nonallocating.jl"),
-             joinpath(@__DIR__, "test_joined_loops.jl"),
-             joinpath(@__DIR__, "test_plate_direct_reads_nonallocating.jl"),
-             # Last: it reruns all of test_stable_rewrites.jl, whose literal
-             # negative controls fail on registered Enzyme (todo 0f0a3be),
-             # and a failing file ends this loop.
-             joinpath(@__DIR__, "test_stable_rewrites_nonallocating.jl")]
-
-mktempdir() do env
-    Pkg.activate(env)
+const PACKAGES = ("DifferentiationInterface", "Enzyme", "BenchmarkTools", "StaticArrays", "SpecialFunctions")
+function install()
+    root = normpath(joinpath(@__DIR__, ".."))
     # test_batched_nonallocating.jl exercises the reverse-mode gradient path, so
     # the integration environment also needs the AD and benchmarking stack.
     # test_nonallocating_throwing_exemplar.jl and
     # test_nonallocating_plate_reverse.jl write `@rkppl` models.
     # test_stable_rewrites_nonallocating.jl runs test_stable_rewrites.jl, whose
     # BigFloat oracles call SpecialFunctions.
-    Pkg.add(["DifferentiationInterface", "Enzyme", "BenchmarkTools",
-             "StaticArrays", "SpecialFunctions"])
+    Pkg.add(collect(PACKAGES))
+    # MutatingFunctions comes from the PPL examples' source pin, the revision
+    # every setup entrypoint uses.
     Pkg.develop([PackageSpec(path = root); rk_source_dependencies()])
     # test_nonallocating_mnist.jl runs the real MNIST example graph. Julia 1.10
     # ignores [sources], so the nested example packages are developed by path,
@@ -94,10 +121,47 @@ mktempdir() do env
     Pkg.develop([rk_ppl_dependency()])
     Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsPPLExamples"))
     Pkg.instantiate()
+    println("NONALLOCATING_DEP\tMutatingFunctions\t", rk_source_pins()["MutatingFunctions"]["rev"])
+end
 
-    println("NONALLOCATING_DEP\tMutatingFunctions\t", MUTATING_FUNCTIONS_REV)
-    julia = Base.julia_cmd()
-    for testfile in testfiles
-        run(`$julia --startup-file=no --check-bounds=yes --project=$env $testfile`)
+julia(flags) = `$(Base.julia_cmd()) --startup-file=no $flags --project=$(Base.active_project())`
+
+function run_all()
+    alone(c) = basename(c.path) in OWN_PROCESS
+    processes = [[([c], TEST_FLAGS) for c in CHOSEN if alone(c)];
+                 [(collect(part), TEST_FLAGS) for part in Iterators.partition(filter(!alone, CHOSEN), FILES_PER_PROCESS)]]
+    vector = only(choose([VECTOR_CHECK]))
+    runs_it(c) = c.path == vector.path && (isempty(c.words) || RunFiles.matches(c.words, only(vector.words)))
+    any(runs_it, CHOSEN) && push!(processes, ([vector], DEFAULT_FLAGS))
+    foreach(((chosen, _),) -> RunFiles.report("queued", chosen), processes)
+
+    # The tests need the packages built for `--check-bounds=yes`.
+    run(`$(julia(TEST_FLAGS)) -e 'using Pkg; Pkg.precompile()'`)
+    bad = String[]
+    for (i, (chosen, flags)) in enumerate(processes)
+        names = RunFiles.failures(chosen; OPTIONS.stop) do arguments
+            `$(julia(flags)) $(@__FILE__) --here $arguments`
+        end
+        append!(bad, flags == DEFAULT_FLAGS ? names .* " without forced bounds checks" : names)
+        if !isempty(bad) && OPTIONS.stop
+            foreach(((chosen, _),) -> RunFiles.report("skipped", chosen), processes[i+1:end])
+            break
+        end
+    end
+    isempty(bad) || error("failed files: " * join(bad, ", "))
+end
+
+# An environment that already has what these files load is used as it is.
+if all(name -> haskey(Pkg.project().dependencies, name),
+       ("MutatingFunctions", "ReactiveKernelsPPL", "ReactiveKernelsPPLExamples", PACKAGES...))
+    run_all()
+else
+    mktempdir() do env
+        # Installing would also build every package without those flags.
+        withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
+            Pkg.activate(env)
+            install()
+        end
+        run_all()
     end
 end

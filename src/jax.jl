@@ -19,7 +19,12 @@
 # Integer index data stay 1-based; the emitted code subtracts one where it
 # indexes.
 
-_jax_error(message...) = throw(JAXEmissionError(string(message...)))
+# An expression in a message reads as the author wrote it, without places in
+# files and without names the compiler made.
+_jax_message_part(part) = part
+_jax_message_part(part::Expr) = _display_text(_jax_as_written(part))
+_jax_error(message...) =
+    throw(JAXEmissionError(_authored_names(string(map(_jax_message_part, message)...))))
 
 # The target JAX requests are answered by (`Emission.emit`).
 struct JAXTarget <: Emission.Target end
@@ -882,7 +887,7 @@ _JaxContext(mod, scope, recipe, source_module, locals, captures; caller = nothin
 _jax_known(ctx::_JaxContext, v::_PyVal) = ctx.host !== nothing || v.static
 
 _jax_where(ctx::_JaxContext) = ctx.recipe isa Recipe ?
-    " in recipe `" * _recipe_line(ctx.recipe) * "`" : ""
+    " in recipe `" * _authored_recipe_line(ctx.recipe) * "`" : ""
 
 _jax_emit!(ctx::_JaxContext, line::AbstractString) =
     push!(ctx.scope.lines, "    "^ctx.scope.indent * line)
@@ -5195,10 +5200,11 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = fa
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
-        # A store through a second name of the argument writes it too.
-        completed = _jax_complete_writes(body, names, head -> head isa Symbol &&
-            haskey(captures, head) ? getfield(captures, head) : _jax_static_callee(mod, head, ());
-            live = names, memo)
+        # A store through a second name of the argument writes it too, and one into a new value
+        # of the parameter does not.
+        given(head) = head isa Symbol && haskey(captures, head) ? getfield(captures, head) : _jax_static_callee(mod, head, ())
+        body = _jax_parted_parameters(body, (formal,), given, memo)
+        completed = _jax_complete_writes(body, names, given; live = names, memo)
         completed === body || (body = perhaps ? completed : _jax_certain_stores(completed))
         rebound, inplace = Set{Symbol}(), Set{Symbol}()
         _jax_write_targets!(rebound, inplace, body)
@@ -7109,7 +7115,7 @@ const _JAX_MUTATING_CALLS = (:push!, :append!, :union!, :delete!, :sort!, :uniqu
 # (`outer_ex`) makes to a local around it.
 _jax_writer(outer_ex) =
     string(Meta.isexpr(outer_ex, :generator) ? "the generator `" : "the anonymous function `",
-           _jax_as_written(outer_ex))
+           _display_text(_jax_as_written(outer_ex)))
 function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set{Symbol})
     ex isa Expr || return nothing
     ex.head in (:quote, :inert, :meta, :line) && return nothing

@@ -434,7 +434,7 @@ _cpp_plate_shares(T, atomic::Bool) = T isa Type && (atomic ? isconcretetype(T) :
 # which has no `_HoistedPlateOp` to carry one (`plate_invariants.jl`).
 function _cpp_plate_split(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     p = op.kernel.plan
-    arg_types = Tuple(a isa Union{_CppValue,_CppTransposed} ? _cpp_operand_type(a) : Any for a in args)
+    arg_types = Tuple(a isa Union{_CppValue,_CppTransposed,_CppSlices} ? _cpp_operand_type(a) : Any for a in args)
     all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
     shared_types = Tuple(a isa _CppValue && _cpp_plate_shares(T, j in A) ? all_types[j] : nothing
                          for (j, (a, T)) in enumerate(_zip(args, arg_types)))

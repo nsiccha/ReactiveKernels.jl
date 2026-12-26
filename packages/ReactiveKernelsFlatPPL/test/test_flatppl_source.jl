@@ -2,6 +2,7 @@ module FlatPPLSourceTests
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, plate, scan
 
 @kernel indexed(x, i) = value = x[i]
@@ -2272,13 +2273,9 @@ end
 
 @testset "Locals of an arm stay inside it" begin
     F = ReactiveKernelsFlatPPL._FlatPPL
-    ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
-             active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
-             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}(),
-             literals=false, columns=false)
     x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
-    function read_arm(ex; context=ctx())
-        F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
+    function read_arm(ex)
+        F.expr!(F.Context(; name="k"), ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
     end
     zero_or(body) = Expr(:if, :(s > 0), body, 0.0)
     spelled = read_arm(zero_or(:(log(s) + x)))
@@ -3497,6 +3494,14 @@ const lbeta = scalar_derivative_rule(lbeta_graph; primal=:y, partials=(a=:da, b=
 end
 @kernel beta_term(x::Float64, a::Float64, b::Float64) =
     y = 0 < x < 1 ? (a - 1) * log(x) + (b - 1) * log1p(-x) - lbeta(a, b) : -Inf
+@kernel log_normal(x::Vector{Float64}) = begin
+    y = plate(x) do a
+        a < floatmin(Float64) ? a : log(a)
+    end
+end
+@kernel lower_limit(x::Float64) = y = x + floatmin(typeof(x))
+@kernel default_limits(x::Float64) = y = x < floatmin() ? floatmax() : floatmin(x)
+@kernel single_limit(x::Float64) = y = x + floatmin(Float32)
 @kernel cauchy_term(z::Float64) = y = -log(π) - log1p(z^2) + log(2) - z / π
 @kernel softplus_terms(x::Vector{Float64}, seen::AbstractVector{Bool}) = begin
     y = plate(x, seen) do v, s
@@ -3519,8 +3524,9 @@ end
     # Both forms of log beta, on either side of the change at 10.
     for (a, b) in ((2.0, 0.5), (0.5, 40.0), (40.0, 0.5), (12.0, 12.0), (1e3, 2e8))
         t = (; x=0.4, a, b)
-        @test evaluate(emit(beta_term, t), t) ≈ native(beta_term, t) rtol=1e-13
-        @test evaluate(emit(beta_term, t), (; t..., x=1.5)) == -Inf
+        density = target(emit(beta_term, t))
+        @test density(t) ≈ native(beta_term, t) rtol=1e-13
+        @test density((; t..., x=1.5)) == -Inf
     end
     # Julia throws for a negative shape. Like log, the target answers NaN.
     t = (; x=0.4, a=-0.5, b=2.0)
@@ -3531,6 +3537,37 @@ end
     y = emit(softplus_terms, s; want=:y)
     @test evaluate(y, s) ≈ native(softplus_terms, s; want=:y)
     @test y.text == emit(softplus_terms, (; s..., seen=BitVector(s.seen)); want=:y).text
+end
+
+@testset "Floating-point limits do not depend on the input value" begin
+    lo = floatmin(Float64)
+    d = (; x=[-1.0, 0.0, prevfloat(lo), lo, nextfloat(lo), 0.5])
+    src = emit(log_normal, d)
+    @test last.(src.constants) == [lo]
+    @test evaluate(src, d) == native(log_normal, d)
+    @test src.text == emit(log_normal, (; x=ones(500))).text
+    for k in (lower_limit, default_limits, single_limit)
+        f = target(emit(k, (; x=1.0)))
+        for x in (0.0, lo)
+            @test f((; x)) == native(k, (; x))
+        end
+    end
+end
+
+@testset "Linked beta shapes on both sides of the smallest normal number" begin
+    for (k, obs) in ((Laws.beta.logpdf, (; x=0.4)),
+                     (Laws.beta_binomial.logpdf, (; observed=2, n=5)))
+        d = (; obs..., logit_mu=0.0, precision=2.0)
+        have = keys(d)
+        src = emit(k, d; have, want=:logpdf)
+        f = target(src)
+        ref = RK.prepare(k; have, want=:logpdf)
+        for logit_mu in (-800.0, -720.0, -1.5, 0.0, 720.0, 800.0)
+            e = (; d..., logit_mu)
+            @test isfinite(f(e))
+            @test f(e) ≈ ref(e...) rtol=1e-12
+        end
+    end
 end
 
 @testset "A count can select each form of a rule" begin
@@ -3637,6 +3674,37 @@ end
     @test src.inputs == [:x]
     @test src.text == emit(by_type, (; x)).text
     @test_throws "no source for pick" emit(by_input, (; x, kind=Val(:none)))
+end
+
+module FirstScope end
+module SecondScope end
+struct Scope{Owner,Flag} end
+@traceable apply_in(::Scope{FirstScope,false}, x) = exp.(x)
+@traceable apply_in(::Scope{SecondScope,false}, x) = 2.0 .* x
+@traceable scoped_read(x, i) = apply_in(Scope{FirstScope,false}(), x[i])
+@kernel selected(x::Vector{Float64}, i::Vector{Int}) = y = scoped_read(x, i)
+@kernel other_scope(x::Vector{Float64}, i::Vector{Int}) = y = apply_in(Scope{SecondScope,false}(), x[i])
+
+@testset "A module in a singleton selects the helper at translation time" begin
+    small = (x=[0.1, -0.5], i=[2, 1, 2])
+    large = (x=[-0.8, 0.4, 0.5, 0.7], i=[3, 1, 2, 4, 1])
+    for k in (selected, other_scope)
+        src = emit(k, small)
+        @test src.inputs == [:x, :i]
+        @test src.text == emit(k, large).text
+        for d in (small, large)
+            @test evaluate(src, d) ≈ native(k, d)
+        end
+    end
+    # A source provider may splice the module directly or quote it. A local
+    # with the same spelling shadows only the name, never the module object.
+    F = ReactiveKernelsFlatPPL._FlatPPL
+    env = Dict(:FirstScope => 1)
+    for owner in (FirstScope, QuoteNode(FirstScope))
+        call = Expr(:call, Expr(:curly, :Scope, owner, false))
+        @test F.singleton_call(call, env, @__MODULE__, (;)).value === Scope{FirstScope,false}()
+    end
+    @test F.singleton_call(:(Scope{FirstScope,false}()), env, @__MODULE__, (;)) === nothing
 end
 
 @kernel over_tuple(a::Float64, b::Float64, m::Vector{Float64}) = begin
@@ -3852,8 +3920,9 @@ end
         @test evaluate(src, e) ≈ native(arm_sum, e)
     end
     @test src.text == emit(arm_sum, (; d..., x=ones(400))).text
+    selected = target(emit(either, d))
     for e in (d, (; d..., s=-1.0))
-        @test evaluate(emit(either, d), e) ≈ native(either, e)
+        @test selected(e) ≈ native(either, e)
     end
     # The target would repeat the scalar arm along the vector.
     @test_throws "arms with different shapes" emit(one_shape, d)
@@ -4332,8 +4401,8 @@ end
     text(k, d) = emit(k, d; want=:out)
     flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
     given(x) = x isa Vector{Vector{Float64}} ? RK.flatppl_segments(x) : x
-    function check(k, d)
-        src, julia = text(k, d), flat(native(k, d; want=:out))
+    function check(k, d, kernel=RK.prepare(k; want=:out))
+        src, julia = text(k, d), flat(kernel(d...))
         result = flat(evaluate(src, map(given, d)))
         @test src.dims == size(julia)
         @test size(result) == size(julia)
@@ -4343,16 +4412,20 @@ end
     distances(n, m) = reduce(vcat, [vec(float(i) .* abs.((1:m) .- (1:m)'))' for i in 1:n])
     y(n, m) = sin.((1:n) .+ 2 .* (1:m)')
     # One text serves every number of cells and every size of the matrices.
-    first_text, reported = check(built_blocks, (D=distances(2, 3), Y=y(2, 3), len=1.0))
+    blocks = RK.prepare(built_blocks; want=:out)
+    first_text, reported = check(built_blocks, (D=distances(2, 3), Y=y(2, 3), len=1.0), blocks)
     @test all(isfinite, reported)
-    for (n, m) in ((1, 3), (7, 3), (2, 5), (1, 1))
-        src, _ = check(built_blocks, (D=distances(n, m), Y=y(n, m), len=0.7))
+    for (n, m) in ((1, 3), (7, 3), (2, 5))
+        src, _ = check(built_blocks, (D=distances(n, m), Y=y(n, m), len=0.7), blocks)
         @test src.text == first_text.text
     end
+    # A kernel prepared after them for one cell of one entry.
+    src, _ = check(built_blocks, (D=distances(1, 1), Y=y(1, 1), len=0.7))
+    @test src.text == first_text.text
     # A matrix without a factor fails its own cell only.
     D = distances(3, 3)
     D[2, :] .= 0
-    _, values = check(built_blocks, (D, Y=y(3, 3), len=1.0))
+    _, values = check(built_blocks, (D, Y=y(3, 3), len=1.0), blocks)
     @test isfinite.(values) == [true, false, true]
 
     check(cell_sums, (; D=y(4, 6)))
@@ -4748,6 +4821,34 @@ function check(k, d)
     src
 end
 
+@kernel indexed_steps(y, positions, weights, scale) = begin
+    out = plate(eachindex(y), y) do i, v
+        selected = weights[positions[i]] .* scale[1]
+        path = scan(1:length(v); init=0.0) do carry, j
+            next = carry + selected[1] * v[j]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "A scan cell indexes a shared column of integer vectors" begin
+    weights, scale = [0.6, 1.2], [0.5]
+    d = (; y=[[0.3, -0.5], [0.2, 0.1], [0.4, 0.7]], positions=[[1], [2], [1]], weights, scale)
+    text = check(indexed_steps, d).text
+    @test count("scan(", text) == 1
+    for (y, positions) in (([[0.4]], [[2]]), ([[0.3, 0.5], [0.2, -0.4]], [[2, 1], [1, 2]]),
+                           ([[0.1, 0.3, 0.4], [0.5, 0.8, 0.2]], [[1, 2, 1], [2, 2, 1]]))
+        @test check(indexed_steps, (; y, positions, weights, scale)).text == text
+    end
+    # Even an unused entry of the gather must be in bounds.
+    for bad in (0, 3)
+        @test_throws "index outside" emit(indexed_steps, (; d..., positions=[[1, 2], [2, bad], [1, 1]]))
+    end
+    for positions in ([[1], [1, 2], [2]], [Int[], Int[], Int[]])
+        @test_throws "equal nonempty cell lengths" emit(indexed_steps, (; d..., positions))
+    end
+end
+
 @kernel flags(r::V, d::Matrix{Float64}) = begin
     rows = 1:size(d, 1)
     same = rows .== transpose(rows)
@@ -5091,7 +5192,54 @@ end
     @test_throws "equal nonempty" emit(nested_reads, (; a=0.5, y=[sin.(1.0:5), cos.(1.0:4)]))
     @test_throws "shared inner plate operand" emit(integer_lengths, (; a=0.5, n=[[2, 1, 3], [1, 2]]))
 end
+end
 
+module OneContext
+using Test
+import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel cells(a, z) = begin
+    y = plate(a) do u
+        scan(z; init=u) do s, x
+            h = s + x
+            (h, h)
+        end
+    end
+end
+@kernel lags(z, w) = begin
+    n = length(w)
+    y = scan(z, eachindex(z); init=0.0, history=w) do s, x, t, earlier
+        h = earlier[n + t - 1] + x
+        (s + h, h)
+    end
+end
+
+# The emitter compiles once, not again for a plate's cell or a history scan:
+# every method that passes the context on takes the same type. When the whole
+# file runs, this covers what the other modules emit too.
+@testset "The emitter is compiled for one type of context" begin
+    F = ReactiveKernelsFlatPPL._FlatPPL
+    RK.flatppl_source(cells, (a=[1.0, 2.0], z=[0.5, 0.25]))
+    RK.flatppl_source(lags, (z=[0.5, 0.25], w=[1.0, 2.0]))
+    # The methods that are compiled for each type of context.
+    compiled = Dict{Any,Set{String}}()
+    for name in names(F; all=true)
+        isdefined(F, name) && getfield(F, name) isa Function || continue
+        for m in methods(getfield(F, name)), mi in Base.specializations(m)
+            i = findfirst(==(:ctx), Base.method_argnames(m))
+            (i === nothing || mi === nothing) && continue
+            T = Base.unwrap_unionall(mi.specTypes).parameters[i]
+            # A call compiles its method for the concrete types it passes. An
+            # abstract type here is a caller's inference, which Julia 1.10 keeps.
+            isconcretetype(T) && push!(get!(Set{String}, compiled, T), "$name:$(m.line)")
+        end
+    end
+    @test haskey(compiled, F.Context)
+    # `gather` also works without a context.
+    @test isempty(filter(((T, _),) -> !(T in (F.Context, Nothing)), compiled))
+end
 end
 
 # Series of different lengths: steps through each of them, and whole series in
@@ -5384,6 +5532,29 @@ end
         sum(s)
     end
 end
+@kernel joined_singletons(a::V, y::Vector{V}) = begin
+    c = vcat.(a)
+    d = plate(y) do v
+        v .+ 0.4
+    end
+    e = vcat(c, d)
+    out = plate(e) do v
+        sum(v)
+    end
+end
+@kernel joined_pairs(a::V, y::Vector{V}, i::VI) = begin
+    c = vcat.(a, 1 .- a)
+    e = vcat(y, c)
+    f = e[i]
+    out = plate(f) do v
+        sum(v .* v)
+    end
+end
+@kernel joined_rows(a::V, b::V) = begin
+    c = vcat.(a, 1 .- a)
+    d = vcat.(b)
+    out = vcat(c, d)
+end
 @kernel joined_with_numbers(b::V, y::Vector{V}) = begin
     e = vcat(y, [b])
     out = plate(e) do v
@@ -5405,6 +5576,17 @@ end
     src = check(joined_then_ordered, (; b=[0.5, 1.5], y=series(2, 3), z=series(1, 4), i=[3, 1, 4, 2]))
     @test check(joined_then_ordered, (; b=[0.5], y=series(2), z=series(2), i=[2, 1])).text == src.text
     @test_throws ArgumentError emit(joined_with_numbers, (; b=[0.5], y=series(2)))
+end
+
+@testset "Join computed rows to other columns" begin
+    data = (; a=[0.1, 0.2], y=[[1.0, 2.0, 3.0], [4.0]])
+    src = check(joined_singletons, data)
+    @test native(joined_singletons, data) ≈ [0.1, 0.2, 7.2, 4.4]
+    @test check(joined_singletons, (; a=[0.6], y=series(0, 2, 4))).text == src.text
+    src = check(joined_pairs, (; data..., i=[3, 1, 4, 2]))
+    @test check(joined_pairs, (; a=[0.6], y=series(2, 0), i=[2, 3, 1])).text == src.text
+    src = check(joined_rows, (; a=[0.1, 0.2], b=[0.5]))
+    @test check(joined_rows, (; a=[0.6], b=[0.4, 0.3, 0.7])).text == src.text
 end
 
 end
@@ -5447,6 +5629,55 @@ end
 @kernel log_law(E::M, A::M, p::V) = begin
     out = Laws.hmm_log_weights_logdensity(E, log.(A), log.(p))
 end
+
+@kernel paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
+@kernel logpaths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_log_weights_logdensity(E, A, p)
+    end
+end
+@kernel two_paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        a = -0.5 .* abs2.(v .- mu[1])
+        b = -0.5 .* abs2.(v .- mu[2])
+        Laws.hmm_logdensity(hcat(a, b), A, p)
+    end
+end
+function groups(lengths, k, zero, in_logs)
+    y = [sin.(1.0:n) .+ i / 5 for (i, n) in enumerate(lengths)]
+    mu = collect(1:k) ./ k
+    A = [1.0 + i + j^2 for i in 1:k, j in 1:k]
+    zero && k > 1 && (A[1, 2] = 0.0)
+    A ./= sum(A; dims=2)
+    p = fill(1.0 / k, k)
+    in_logs ? (; y, mu, A=log.(A), p=log.(p)) : (; y, mu, A, p)
+end
+@testset "A hidden Markov law starts afresh for each series" begin
+    for k in (paths, logpaths, two_paths)
+        texts = String[]
+        for (lens, states) in (([1], 1), ([2, 2, 2], 2), ([3, 1, 2], 3), ([1, 4], 2)), zero in (false, true)
+            k === two_paths && states != 2 && continue
+            d = groups(lens, states, zero, k === logpaths)
+            src = emit(k, d)
+            result = evaluate(src, (; d..., y=RK.flatppl_segments(d.y)))
+            @test src.dims == (length(lens),)
+            @test result ≈ native(k, d)
+            push!(texts, src.text)
+        end
+        @test allequal(texts)
+    end
+    d = groups([2, 3], 2, false, false)
+    @test_throws ArgumentError emit(paths, (; d..., A=ones(3, 2)))
+    @test_throws ArgumentError emit(paths, (; d..., mu=[1., 2., 3.]))
+    @test_throws ArgumentError emit(paths, (; d..., y=[Float64[], [1.0]]))
+end
+
 # The recursion as a model writes it: the first entry starts it, and a step
 # returns the weights of the states and their sum.
 @kernel own_law(y::V, mu::V, logA::M, logp::V) = begin
@@ -5779,6 +6010,45 @@ end
     x = [0.3, 0.4, 0.5, 0.7, 0.9]
     check(cells, (; modes=[1, 2], x, z=[1.0, 2.0]), (; modes=[2, 2], x, z=[1.0, 2.0, 3.0]))
     check(part, (; modes=[7, 1, 2], x=[0.4, 0.7]), (; modes=[7, 2, 2], x=[0.4, 0.7, 0.1, 0.2]))
+end
+
+@kernel prefix_steps(m::Int, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:m])
+        (y, y)
+    end
+end
+@kernel longer_steps(m::Int, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:(m + 1)])
+        (y, y)
+    end
+end
+@kernel product_steps(n::VI, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:prod(n)])
+        (y, y)
+    end
+end
+@kernel varying_steps(ns::VI, x::V) = begin
+    out = scan(ns; init=0.0) do c, n
+        y = c + sum(x[1:n])
+        (y, y)
+    end
+end
+@testset "A range shared by all scan steps" begin
+    x, z = [0.3, 0.4, 0.5, 0.9], [1.0, 2.0, 0.4]
+    for k in (prefix_steps, longer_steps, product_steps)
+        d(m) = k === product_steps ? (; n=m == 2 ? [1, 3] : [m], x, z) : (; m, x, z)
+        text = check(k, d(1), d(2), (; d(3)..., z=[0.6]))
+        @test count("scan(", text) == 1
+        @test occursin("ctx.range", text)
+        @test !occursin("zeros(ctx.", text)
+        @test_throws "index outside" emit(k, d(5))
+    end
+    for ns in ([2, 2], [1, 2])
+        @test_throws "range size" emit(varying_steps, (; ns, x))
+    end
 end
 
 @kernel part_size(modes::VI, x::V) = begin

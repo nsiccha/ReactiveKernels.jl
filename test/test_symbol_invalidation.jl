@@ -1,9 +1,9 @@
 using Test
+include("symbol_invalidation.jl")
 
 # A package loaded after construction can compare its own status codes with
 # Symbols (e.g. NLopt). On Julia 1.10 this discarded compiled kernel builders
-# through untyped name lookups. Each definition needs a fresh process because
-# the first one can invalidate the callers that the next one would reach.
+# through untyped name lookups.
 # This checks the Julia 1.10 MethodInstance log. The separate Julia 1.13
 # investigation is tracked in ReactiveKernels todo 195exs2.
 if VERSION < v"1.11-"
@@ -51,31 +51,7 @@ if VERSION < v"1.11-"
             paired_rows = RK._cell_position_form(paired, params, args)
             @assert gathered.roles == [:linear_gather, :index]
             @assert paired_rows.roles == [:row, :row]
-
-            struct Status end
-            # A deliberately untyped comparison must appear in this very log.
-            control(xs) = (isequal(xs[1], :name), isequal(:name, xs[1]))
-            @assert control(Any[:name]) == (true, true)
-            records = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
             """
-        check = raw"""
-            ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
-            invalidated = [mi.def for mi in records if mi isa Core.MethodInstance && mi.def isa Method]
-            @assert which(control, (Vector{Any},)) in invalidated
-            for m in unique(invalidated)
-                parentmodule(m) === ReactiveKernels && println(m)
-            end
-            """
-        @testset "$definition" for definition in (
-            "Base.:(==)(::Status, ::Symbol) = false",
-            "Base.:(==)(::Symbol, ::Status) = false",
-            "Base.isequal(::Status, ::Symbol) = false",
-            "Base.isequal(::Symbol, ::Status) = false",
-        )
-            script = fixture * definition * "\n" * check
-            out = read(`$(Base.julia_cmd()) --startup-file=no
-                       --project=$(Base.active_project()) -e $script`, String)
-            @test isempty(out)
-        end
+        test_nothing_dropped(fixture, SYMBOL_COMPARISONS)
     end
 end

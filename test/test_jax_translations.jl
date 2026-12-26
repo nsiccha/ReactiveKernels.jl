@@ -79,7 +79,7 @@ end
             path = joinpath(dir, "matrix_model.py")
             write(path, host)
             consumer = joinpath(@__DIR__, "..", "examples", "jax_translations.py")
-            @test success(`$RK_JAX_PYTHON $consumer $path`)
+            @test rk_jax_passes(`$consumer $path`)
         end
         for M in (A, [0.2;;], [0.1 0.2 0.0; 0.0 -0.1 0.3; -0.2 0.0 0.1])
             for (src, prep) in ((device, false), (host, :arguments))

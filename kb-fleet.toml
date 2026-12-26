@@ -1,4 +1,4 @@
 [[landing_check]]
 name = "docs lint"
-run = ["julia", "--startup-file=no", "-e", "include(\"docs/pages.jl\"); include(\"docs/lint.jl\"); lint_docs(SITE_PAGES)"]
+run = ["julia", "--startup-file=no", "docs/lint.jl"]
 timeout_s = 120

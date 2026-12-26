@@ -1,25 +1,13 @@
-using ReactiveKernels, ReactiveKernelsCpp, Test
-import ReactiveKernelsCpp as C
+# Arguments choose files and parts of them, as `test/run_files.jl` explains:
+#     julia --project=packages packages/test.jl ReactiveKernelsCpp test_cpp_loops.jl
+include(joinpath(@__DIR__, "..", "..", "..", "test", "run_files.jl"))
 
-twice(x) = error("no Julia source to read")
-C.translate_call(ctx, ::typeof(twice), args) =
-    (x = C.value(ctx, only(args)); C.Operand("(2.0 * " * x.code * ")", x.T))
-
-@kernel doubled(x::Float64) = begin
-    y = twice(x)
-end
-
-@testset "ReactiveKernelsCpp" begin
-    @test occursin("(2.0 * ", cpp_source(doubled))
-    @test cpp_entry(doubled) isa CppEntry
-    @test_throws CppEmissionError C.refuse(C.Context(), "no")
-end
-
-# The generator's tests, each a module of its own. Names as arguments run those
-# files only: `Pkg.test("ReactiveKernelsCpp"; test_args = ["test_cpp_loops"])`.
-const FILES = (
+# `test_cpp_ode.jl` needs the ODE solvers: ReactiveKernelsPPLExamples runs it.
+const FILES = [
+    "test_cpp_package.jl",
     "test_cpp_source.jl",
     "test_cpp_plate_invariants.jl",
+    "test_cpp_eachrow.jl",
     "test_cpp_semantics.jl",
     "test_cpp_portable.jl",
     "test_cpp_view.jl",
@@ -99,7 +87,6 @@ const FILES = (
     "test_cpp_nothing_arguments.jl",
     "test_cpp_findfirst_loops.jl",
     "test_procedure_cpp.jl",
-    "test_cpp_ode.jl",
     "test_cpp_rule_adapters.jl",
     "test_cpp_matvec.jl",
     "test_cpp_products.jl",
@@ -113,15 +100,9 @@ const FILES = (
     "test_cpp_bindings.jl",
     "test_cpp_library.jl",
     "test_cpp_workspace.jl",
-)
-const SELECTED = isempty(ARGS) ? collect(FILES) : [endswith(name, ".jl") ? name : name * ".jl" for name in ARGS]
-let unknown = setdiff(SELECTED, FILES)
-    isempty(unknown) || error("unknown test files: $(join(unknown, ", ")). Known: $(join(FILES, ", "))")
-end
+]
 
-@testset "ReactiveKernelsCpp: $file" for file in SELECTED
-    started = time_ns()
-    println(stderr, "[ReactiveKernelsCpp tests] begin ", file)
-    include(file)
-    println(stderr, "[ReactiveKernelsCpp tests] finish ", file, " (", round((time_ns() - started) / 1.0e9; digits = 1), " s)")
+let options = RunFiles.options(ARGS), chosen = RunFiles.shard(RunFiles.choose(ARGS, FILES; dir = @__DIR__), options.shard)
+    RunFiles.report("queued", chosen)
+    RunFiles.run("ReactiveKernelsCpp", chosen; options.stop)
 end

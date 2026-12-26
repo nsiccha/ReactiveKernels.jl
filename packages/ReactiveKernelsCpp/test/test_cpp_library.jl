@@ -12,40 +12,55 @@ end
 @kernel checked_root(x::Float64) = begin
     y = root(x)
 end
+@kernel trial(u::Vector{Float64}, rows::Vector{Int64}, scale::Float64, offset::Int64) = begin
+    y = begin
+        scale > 0 || throw(ReactiveKernels.DistributionParameterFailure("nonpositive scale"))
+        scale * u[rows[end]] + offset
+    end
+end
+
+# Exercise the first call from an ordinary function. A newly evaluated
+# closure would be too new to call here, even with a known function pointer.
+function check_trial(fn, e)
+    world = Base.get_world_counter()
+    call(u, rows, scale) = cpp_call_scalar(fn, e, (; offset = Int32(1), scale, rows, u); initial = 7.0)
+    @test call(Float32[2], Int32[1], 4) === (Cint(0), 9.0)
+    @test call([2.0, 5.0], [1, 2], 2.0) === (Cint(0), 11.0)
+    @test call([3.0], [1], -1.0) === (Cint(12), 7.0)
+    @test Base.get_world_counter() == world
+end
 
 const NO_TOOLS = (; clang = nothing, opt = nothing, plugin = nothing)
-entry(; options...) = cpp_source(energy_model; want = :energy, name = :energy, runtime = :portable, options...)
-function energy(library, s, x)
-    value = Ref(NaN)
-    status = ccall(Libdl.dlsym(library, :energy), Cint, (Float64, Ptr{Float64}, Int64, Ref{Float64}), s, x, length(x), value)
-    status, value[]
-end
+energy_entry(; options...) = cpp_entry(energy_model; want = :energy, name = :energy, options...)
 failure(f) = try f(); nothing catch e; e end
 
 @testset "cpp_library" begin
     @test keys(cpp_library_tools()) == (:clang, :opt, :plugin)
     @test_throws ArgumentError withenv(cpp_library_tools, "RK_CPP_ENZYME_PLUGIN" => joinpath(@__DIR__, "no-such-plugin.so"))
     # A gradient names every tool this host does not have.
-    e = failure(() -> cpp_library(entry(; gradient = :x); tools = NO_TOOLS))
+    e = failure(() -> cpp_library(energy_entry(; gradient = :x).source; tools = NO_TOOLS))
     @test e isa CppBuildError && e.failure == "no clang and no opt and no plugin"
     @test occursin("cpp_library_tools", sprint(showerror, e))
-    e = failure(() -> cpp_library(entry(); tools = (; NO_TOOLS..., clang = joinpath(@__DIR__, "no-such-clang"))))
+    energy = energy_entry()
+    e = failure(() -> cpp_library(energy.source; tools = (; NO_TOOLS..., clang = joinpath(@__DIR__, "no-such-clang"))))
     @test e isa CppBuildError && occursin("no-such-clang", e.output)
-    @test_throws TypeError cpp_library(entry(); flags = "-DTWICE=2")
+    @test_throws TypeError cpp_library(energy.source; flags = "-DTWICE=2")
     if Sys.which("c++") === nothing
         @test_skip "no C++ compiler"
     else
         # A value needs only the C++ compiler, and takes one without clang.
-        library = Libdl.dlopen(cpp_library(entry(); tools = NO_TOOLS))
-        @test energy(library, 3.0, [1.0, 2.0]) == (0, 7.5)
+        library = Libdl.dlopen(cpp_library(energy.source; tools = NO_TOOLS))
+        @test cpp_call_scalar(Libdl.dlsym(library, :energy), energy, (; s = 3.0, x = [1.0, 2.0])) == (0, 7.5)
         # `flags` reach the compiler, and several entries share a library.
-        both = Libdl.dlopen(cpp_library(entry() * """
+        e_trial = cpp_entry(trial; name = :trial)
+        both = Libdl.dlopen(cpp_library(energy.source * "\n" * e_trial.source * """
             #ifndef TWICE
             #error TWICE is not defined
             #endif
             extern "C" double twice(double x) { return TWICE * x; }
             """; flags = `-DTWICE=2`))
-        @test energy(both, 1.0, [2.0]) == (0, 2.0)
+        @test cpp_call_scalar(Libdl.dlsym(both, :energy), energy, (; s = 1.0, x = [2.0])) == (0, 2.0)
+        check_trial(Libdl.dlsym(both, e_trial.name), e_trial)
         @test ccall(Libdl.dlsym(both, :twice), Float64, (Float64,), 1.5) == 3.0
         # The exceptions runtime needs `exceptions = true`.
         throwing = cpp_source(checked_root; want = :y, name = :checked_root, runtime = :exceptions)
@@ -66,7 +81,7 @@ failure(f) = try f(); nothing catch e; e end
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         mktempdir() do dir
-            library = Libdl.dlopen(cpp_library(entry(; gradient = (:s, :x)); dir, name = "energy"))
+            library = Libdl.dlopen(cpp_library(energy_entry(; gradient = (:s, :x)).source; dir, name = "energy"))
             try
                 x, value, ds, dx = [1.0, 2.0], Ref(NaN), Ref(NaN), fill(NaN, 2)
                 @test ccall(Libdl.dlsym(library, :energy_gradient), Cint,

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.372
+## 0.2.379
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
@@ -114,11 +114,13 @@ are recorded in the git history only.
 - **Fixed, wrong results** of `jax_source` in `prepare_data` with a dotted call over a vector
   of arrays (0.2.368): `f.(rows)` left `rows` as it was where `f` writes into its argument, and
   after `y = identity.(rows)` or `y = view.(rows, Ref(1:2))` a store into `y[1]` did not reach
-  `rows[1]`. Where the arrays are not new ones, the first is a `JAXEmissionError` now. So is the
-  second where the other name is read afterwards.
+  `rows[1]`. Where the other name is read afterwards and NumPy keeps the two apart, both are a
+  `JAXEmissionError` now. So is a call whose writing function is an argument or a local one, as
+  `rows .|> f` or `g.(f, rows)`, also where `rows` is not read again.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: a loop such as
-  `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, and
-  `for q in vec(A)` over those from before a store into `A`.
+  `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, also after
+  `v = float(v)`, which is the same array, and `for q in vec(A)` over those from before a store
+  into `A`.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.
@@ -140,6 +142,73 @@ are recorded in the git history only.
   that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.378
+
+- **Fixed:** `@kernel` now finds writes in the expression that supplies the
+  function to call, including in dotted calls. For an input `x`, it refuses
+  `scale_by(first(sort!(x)))(v)` just as it refuses `first(sort!(x))`.
+  Use `scale_by(first(sort(x)))(v)` to sort a copy. The check also covers
+  immediately called functions with no arguments, such as `(() -> sort!(x))()`.
+  Inside a `@traceable` helper, native preparation now protects the input
+  when the function expression gives it another name. For example,
+  `(a = x; sum)(sort!(a))` could sort the caller's `x` in place.
+
+## 0.2.377
+
+- When a plate cell computes the indices for a selection such as
+  `effect[groups[c]]`, the selection now uses those indices even if
+  `effect` comes from an earlier broadcast. Preparing the broadcast could
+  read the indices before assignment or use an earlier value.
+
+## 0.2.376
+
+- **Fixed:** `wgsl_source` can now emit a shader for a kernel built with
+  ReactiveKernelsPPL's `KernelBuildCache` when a call takes a literal argument,
+  as in `vcat(0.0, b)`. The device code could refer to an undefined name for
+  the literal even on the first build with the cache.
+
+## 0.2.375
+
+- With MutatingFunctions loaded, `prepare_into` can write linked broadcasts
+  such as `z = y .* w` followed by `g = z .+ y` into a caller's dense
+  floating-point vector in one pass. The writer needs neither intermediate
+  arrays nor a final copy. This also covers `g = y .+ zero(y)`.
+
+## 0.2.374
+
+- **Fixed, wrong results:** a sum over a plate keeps whole numbers in their cells. What all
+  cells share is taken out of such a sum, `i + s` as the sum of `i` and `s` times the number
+  of cells. Whole numbers wrap around, `0xff + 0x03` is `0x02`, so the sum of `i + s` over
+  `UInt8[250, 3, 255]` with `s = 0x03` was 517 where Julia gives 261. The same holds for
+  `i - s` and `i * s`, for `Int` beyond its range, and for sums that the rewrite would form,
+  `a * i + a * j` as `a * (i + j)`. Large numbers went wrong without wrapping around: the sum
+  of `1e-3 * (t - t0)` over three times in nanoseconds since 1970 was 0.0 where Julia gives
+  0.222. Fixed-point numbers of a package, rational numbers and dates are whole numbers inside
+  and stay in their cells as well: the sum of `i + s` over 100 entries `N0f8(0.9)` with
+  `s = N0f8(0.2)` was 110.2 where Julia gives 9.8, and a sum over `(t - t0) / Second(1)` threw
+  a `MethodError`. Such a plate runs its own loop now, which takes longer: up to a quarter for a
+  binomial law with one shared number of trials, and twice the time for the gradient of
+  `p * (n - k)` with 1,000 rows. Nothing changes where no whole number is moved, as in
+  `a * i` or `i / a` with a floating-point `a`: Julia answers the question while it compiles.
+- **Fixed, wrong results:** in a sum over a plate, whole literals that would wrap around are not
+  multiplied with each other. `(x * 0x80) * 0x02` was computed as `x * (0x80 * 0x02)`, which is
+  0, also for floating-point `x`.
+
+## 0.2.373
+
+- `jax_source` can now emit a kernel that uses the result of a dotted
+  `@traceable` call more than once in a broadcast such as
+  `w = f.(x)` followed by `ifelse.(x .> 0, w, w .* x)`. It could mistake
+  the last argument for a write into `w` and run out of stack trying
+  to order the arguments.
+
+## 0.2.372
+
+- `data_split` now prepares data-only matrices built from the fields of a
+  named tuple unpacked with `(a, b) = record`. It also handles unused trailing
+  fields in plain and named tuples. Previously the split could miss the
+  matrix or fail while inspecting a generated function.
 
 ## 0.2.371
 

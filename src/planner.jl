@@ -1015,7 +1015,10 @@ end
 # Bound input validation precedes prefix caching: an unused join or a cached
 # canonical result must not hide contradictory supplies at the boundary.
 function _check_alias_bound(g::Graph, ports, data)
-    supplied = Dict(canon_id(g, v.id) => i for (i, v) in enumerate(ports))
+    supplied = Dict{ValueId,Int}()
+    for (i, v) in enumerate(ports)
+        supplied[canon_id(g, v.id)] = i
+    end
     for r in g.recipes
         r.op isa _AliasInputs || continue
         prior = 0
