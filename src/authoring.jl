@@ -356,7 +356,7 @@ end
         # Julia checks supplied keyword values while unpacking them. Omitted
         # keyword defaults are evaluated first, then enter the typed body.
         (T === Any || supplied_index === nothing) || push!(body.args,
-            :($value isa $T || $_taken_for($T, $value) || throw(TypeError(:keyword, $(string(name)), $T, $value))))
+            :($value isa $T || throw(TypeError(:keyword, $(string(name)), $T, $value))))
         push!(resolved, value)
     end
     if helper

@@ -81,10 +81,16 @@ are recorded in the git history only.
   type of an array, as in `q isa Vector` or `typeof(q) == typeof(w)`, and the code reaches that child
   through a tuple, a structure, a container, `bound` data, another module, a function or the cells
   of a `plate_partition`. The same held for a `@traceable` function that asks, for a question about a
-  type that a variable holds (`T = Vector{Float64}; q isa T`), and for a `try` whose `catch` took an error
-  that only the method's own storage gives. Such a method now runs with Julia's own arrays, so it
-  allocates, and a graphics card refuses it. A function without `@traceable` is still not read, nor is
-  one that is called in a kernel reached through a value.
+  type that something holds (`S = typeof(q); T = typeof(w); S == T`, `q isa types[1]`,
+  `typeof(q) in (Vector{Float64}, Matrix{Float64})`), for a local function with several methods of which
+  one takes a `Vector`, and for a `try` whose `catch` took an error that only the method's own storage
+  gives. Such a method now runs with Julia's own arrays, so it allocates, and a graphics card refuses
+  it. Questions about numbers alone, as `x isa eltype(q)`, change nothing. A function without
+  `@traceable` is still not read, nor is one that is called in a kernel reached through a value.
+- **Fixed:** such a method also gave a wrong number, or stopped with a `MethodError`, where a step calls
+  a function that writes into an input of the kernel and has a comprehension beside it, as in
+  `out = begin; update(q); xs = [k .* q for k in 1:2]; q isa Vector ? sum(xs[1]) : 0.0; end` (since 0.2.366).
+  A step of that form that asks nothing no longer allocates for its arrays.
 - **Fixed:** where such a child gives back an array that it was given, a later write through one of
   the two names shows in the other, as in Julia. In such a method the two were separate arrays.
 - **Fixed:** in such a method, a child kernel takes an array for a keyword with a declared type, as in

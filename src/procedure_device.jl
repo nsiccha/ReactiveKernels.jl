@@ -3,10 +3,8 @@
 
 # A declared input takes the device's array where it takes the `Array` that this stands
 # for, also inside a tuple or a named tuple.
-const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}
-@inline (check::_AuthoredInputCheck{T})(value::_HasDevice) where {T} =
-    value isa T || _taken_for(T, value) ? nothing : throw(MethodError(check, (value,)))
-@inline _taken_for(::Type{T}, value::_HasDevice) where {T} = _takes_device(T, typeof(value))
+@inline (check::_AuthoredInputCheck{T})(value::Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) where {T} =
+    value isa T || _takes_device(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
 _stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{Vector{eltype(eltype(D))}} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
@@ -27,6 +25,11 @@ end
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
+    # A step that writes into what it is given calls its operation on copies, as a constant.
+    for r in k.lowered_recipes
+        op = _called_on_copies(r)
+        op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))
+    end
     constants = _slot_constant(k.constants, known)
     code, callables = _arena_code(k, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
     _DeviceKernel(code, constants, callables, lends)

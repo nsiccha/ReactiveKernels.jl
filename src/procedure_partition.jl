@@ -129,6 +129,7 @@ end
 @inline function _partition_loop(at, op::Union{_PartitionLoop{D},_SlotLoop{D}}, rows, (order, keys), label, cells, shared) where {D}
     plate = _placed(at, rows, shared)
     T = _sum_type(D, plate)
+    T === Union{} && _no_cell_ends(at)
     _axes_of(plate) == 1 || (_not_a_vector(at, _axes_of(plate)); return zero(T))
     plate.n == cells || (_wrong_key(at, op, cells, plate.n); return zero(T))
     first, last = searchsortedfirst(keys, label), searchsortedlast(keys, label)
@@ -143,6 +144,11 @@ end
 _wrong_key(::Nothing, op, cells, n) = _partition_cells_error(cells, n, op.key)
 _not_once(::Nothing, op, label, n) = _partition_lane_error(op.key, label, n)
 _not_a_vector(::Nothing, n) = _partition_domain_error(n)
+
+# No cell gives a value. In a slot that can come from its array, as where the cell asks for
+# the type of one; the cells then run on Julia's own arrays.
+_no_cell_ends(at) = nothing
+@noinline _no_cell_ends(::ProceduresDevice.Arena) = ProceduresDevice._needs_julias("no cell of a plate gives a value for an array in an item's storage")
 
 # The label, where some table holds it.
 struct _PartitionKnownLabel end

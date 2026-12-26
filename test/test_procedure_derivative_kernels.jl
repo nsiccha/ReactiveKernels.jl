@@ -949,6 +949,100 @@ end
     @test f([1.0, 2.0]) == 3.0 && f(nothing) == 0.0
 end
 
+# A type that something holds, or that the code computes, in a question.
+const HOLDS_A_TYPE = (; T = Vector)
+module HoldsAType; const T = Vector; end
+@kernel holds_two(q::V, data::V) = begin; out = begin; S = typeof(q); T = typeof(data); S == T ? 1.0 : -1.0; end; end
+@kernel holds_ports(q::V, data::V) = begin; S = typeof(q); T = typeof(data); out = S === T ? 1.0 : -1.0; end
+@kernel holds_a_test(q::V, data::V) = begin; S = typeof(q); T = typeof(data); same = S == T; out = same ? 1.0 : -1.0; end
+@kernel holds_a_port(q::V, data::V) = begin; T = typeof(data); is = isa(q, T); out = is ? 1.0 : -1.0; end
+@kernel holds_a_bound(q::V, data::V) = begin; out = begin; T = Vector{Float64}; S = typeof(q); S <: T ? 1.0 : -1.0; end; end
+@kernel holds_in_a_tuple(q::V, data::V) = begin; out = begin; ks = (Vector, Matrix); q isa ks[1] ? 1.0 : -1.0; end; end
+@kernel holds_in_a_constant(q::V, data::V) = begin; out = q isa HOLDS_A_TYPE.T ? 1.0 : -1.0; end
+@kernel holds_in_a_module(q::V, data::V) = begin; out = q isa HoldsAType.T ? 1.0 : -1.0; end
+@kernel holds_one_of_two(q::V, data::V) = begin; out = q isa (length(q) > 1 ? Vector : Matrix) ? 1.0 : -1.0; end
+@kernel holds_a_value(q::V, data::V) = begin; out = begin; p = (; x = data); typeof(q) == typeof(p.x) ? 1.0 : -1.0; end; end
+@kernel holds_a_function(q::V, data::V) = begin; out = begin; is(x, K) = x isa K; is(q, Vector) ? 1.0 : -1.0; end; end
+@kernel holds_methods(q::V, data::V) = begin; out = begin; kind(x::Vector) = 1.0; kind(x) = -1.0; kind(q); end; end
+@kernel is_among(q::V, data::V) = begin; out = typeof(q) in (Vector{Float64}, Matrix{Float64}) ? 1.0 : -1.0; end
+@kernel is_equal(q::V, data::V) = begin; out = isequal(typeof(q), Vector{Float64}) ? 1.0 : -1.0; end
+# None of these asks about an array.
+@kernel compares_entries(q::V, data::V) = begin; out = begin; T = eltype(q); s = 0.0; for x in q; s += x isa T ? x : zero(T); end; s; end; end
+@kernel compares_one(q::V, data::V) = begin; T = eltype(q); out = q[1] isa T ? sum(q) : 0.0; end
+@kernel compares_numbers(q::V, data::V) = begin; m = length(data); n = 2; out = typeof(m) == Int && typeof(n) == typeof(m) ? sum(q) : 0.0; end
+@kernel compares_values(q::V, data::V) = begin; out = begin; s = 0.0; for i in eachindex(q); s += q[i] == data[i] || i in (1, 2) ? q[i] : 0.0; end; s; end; end
+@kernel has_methods(q::V, data::V) = begin; out = begin; f(x::Float64) = 2x; f(x::Int) = x; f(q[1]) + f(2); end; end
+@kernel takes_a_keyword(q::V, data::V) = begin; out = data[1] > 0 ? scaled_sum(q; data) : 0.0; end
+# A kernel that a value without a type holds, and what it is given.
+@kernel asks_for_a_list(x) = begin; out = x isa Vector{Vector{Float64}} ? 1 + sum(x[1]) : 2.0; end
+@kernel asks_for_an_entry(x) = begin; out = x[1] isa Vector ? sum(x[1]) : -1.0; end
+@kernel asks_for_a_held(x) = begin; out = x[] isa Vector ? sum(x[]) : -1.0; end
+@kernel asks_for_a_named(x) = begin; out = x[:q] isa Vector ? sum(x[:q]) : -1.0; end
+@kernel asks_for_it(x) = begin; out = x isa Vector ? sum(x) : -1.0; end
+const ASKS_OF = map(k -> Ref{Any}(KernelCallee(k).prepared), (; list = asks_for_a_list, entry = asks_for_an_entry, held = asks_for_a_held, named = asks_for_a_named, it = asks_for_it))
+@kernel given_a_list(q::V, data::V) = begin; out::Float64 = ASKS_OF.list[]([q, data]); end
+@kernel given_any(q::V, data::V) = begin; out::Float64 = ASKS_OF.entry[](Any[q]); end
+@kernel given_abstract(q::V, data::V) = begin; out::Float64 = ASKS_OF.entry[](AbstractVector{Float64}[q]); end
+@kernel given_a_reference(q::V, data::V) = begin; out::Float64 = ASKS_OF.held[](Ref{Any}(q)); end
+@kernel given_a_dictionary(q::V, data::V) = begin; out::Float64 = ASKS_OF.named[](Dict{Symbol,Any}(:q => q)); end
+@kernel given_data(q::V, data::V) = begin; out::Float64 = ASKS_OF.it[](data); end
+@kernel asks_of_a_number(q::V, T) = begin; out = begin; s = 0.0; for x in q; s += x isa T ? x : 0.0; end; s; end; end
+@kernel tries_a_number(q::V, T) = begin; out = try; log(q[1]); catch; 0.0; end; end
+@kernel asks_of_an_array(q::V, T) = begin; out = q isa Vector ? sum(q) : -1.0; end
+@kernel calls_the_bound(q::V, f) = begin; out::Float64 = f.a(q, Float64); end
+@testset "a type that something holds, in a question" begin
+    in_question(name) = method(getfield(@__MODULE__, name), [:q => V, :data => V], :out; types = (; out = Float64))
+    @testset "$name" for name in (:holds_two, :holds_ports, :holds_a_test, :holds_a_port, :holds_a_bound, :holds_in_a_tuple, :holds_in_a_constant, :holds_in_a_module, :holds_one_of_two,
+            :holds_a_value, :holds_a_function, :holds_methods, :is_among, :is_equal, :given_a_list, :given_any, :given_abstract, :given_a_reference, :given_a_dictionary, :given_data)
+        same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
+    end
+    @testset "no question: $name" for name in (:compares_entries, :compares_one, :compares_numbers, :compares_values, :has_methods, :takes_a_keyword)
+        same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false)
+    end
+end
+
+# Bound data that hold such a kernel are searched before the first run. A run that stops
+# after it has written to a kept array cannot start again.
+@testset "a kernel in bound data, and an array updated in place" begin
+    @testset "$name" for (name, kernel, wanted) in (("a number", asks_of_a_number, 6.0), ("an error", tries_a_number, log(3.0)), ("an array", asks_of_an_array, 6.0))
+        c = KernelCallee(calls_the_bound; have = (:q,), want = :out, bound = (; f = (; a = KernelCallee(kernel).prepared)))
+        p = update_in_place(Procedure(:kept; inputs = [:t => M, :k => Int], outputs = (:t, :a), types = (; a = Float64, c = V, v = V),
+            body = [Call(:c, FunctionCallee(:next, (t, k) -> t[:, k] .+ 1), (:t, :k)), ReplaceSlice(:t, :t, :k, :c; dimension = 2),
+                Call(:v, FunctionCallee(:column, t -> t[:, 1]), :t), Call(:a, c, :v)]))
+        keep = (; t = fill(2.0, 2, 2))
+        m = prepare_device(p, 2; storage = storage_needed(p, fill(2.0, 2, 2), 1; keep), keep)
+        keep!(m, :t, fill(2.0, 2, 2, 2))
+        numbers, a = fill(-1, 2), zeros(2)
+        launch!(m, numbers, (m.kept.t, a), (m.kept.t, 1))
+        @test all(iszero, numbers) && a ≈ [wanted, wanted]
+    end
+end
+
+# A step that writes into an input calls its code on a copy. What that code asks, the
+# derivatives it takes and the arrays it makes are those of the step.
+@traceable adds_one(x) = (x[1] += 1; x)
+@kernel writes_and_asks(q::V, data::V) = begin; out = begin; adds_one(q); s = sum([k * q[1] for k in 1:2]); q isa Vector ? s : -1.0; end; end
+@kernel writes_and_calls(q::V, data::V) = begin; out = begin; adds_one(q); sum([asks_one_vector(k .* q) for k in 1:2]); end; end
+@kernel writes_and_derives(q::V, data::V) = begin; out = begin; adds_one(q); sum([slope(k .* q, data)[2][1] for k in 1:2]); end; end
+@kernel writes_a_list(q::V, data::V) = begin; out = begin; adds_one(q); xs = [k .* q for k in 1:2]; xs[1][1] = 100.0; xs[1][1] + xs[2][1] + q[1]; end; end
+@testset "a step that writes into an input" begin
+    @testset "$name" for (name, allocates) in ((:writes_and_asks, true), (:writes_and_calls, true), (:writes_and_derives, false), (:writes_a_list, false))
+        given = copy(Q)
+        same_as_julia(method(getfield(@__MODULE__, name), [:q => V, :data => V], :out; types = (; out = Float64)), (given, Shared(DATA)), (zeros(3),); named = false, allocates)
+        @test given == Q
+    end
+end
+
+# A keyword from a dictionary: Julia knows the result as if it had checked the type itself.
+@kernel keyword_of(q::V; s::Float64 = 2.0, data::V = q) = begin; out = -s * sum(abs2, q .- data); end
+@kernel keyword_from(q::V, d::Dict{Symbol,Any}) = begin; out = haskey(d, :s) ? keyword_of(q; s = d[:s]) : 0.0; end
+@testset "a keyword whose type only a run shows" begin
+    f = KernelCallee(keyword_from).prepared
+    @test only(Base.return_types(f, (V, Dict{Symbol,Any}))) === Float64
+    @test f([1.0, 2.0], Dict{Symbol,Any}(:s => 3.0)) == 0.0
+    @test_throws TypeError f([1.0, 2.0], Dict{Symbol,Any}(:s => "x"))
+end
+
 @testset "a range, a tuple and a wrapped array" begin
     @kernel rows_density(q::V, rows::UnitRange{Int}, data::V) = begin
         lp = -sum(abs2, q[rows] .- data[rows]) / 2

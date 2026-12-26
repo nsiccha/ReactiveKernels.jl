@@ -2853,8 +2853,6 @@ Base.show(io::IO, ::_AuthoredInputCheck{T,Name}) where {T,Name} =
     value isa T || throw(MethodError(check, (value,)))
     nothing
 end
-# Whether a value that is no `T` is taken for one (`procedure_device.jl`).
-@inline _taken_for(::Type, value) = false
 
 # A live inlined call checks every supplied argument before its body. `body`
 # contains compile-time graph identities for scheduling, never runtime data.

@@ -54,6 +54,12 @@ _why_julias(e::NeedsJulias) = e.why
     nothing
 end
 
+# A type that is declared for a value, as for a keyword, takes no array of the arena either.
+@noinline function _why_julias(e::TypeError)
+    j = _as_julias(e.got)
+    typeof(j) !== typeof(e.got) && e.expected isa Type && j isa e.expected ? string("`", e.expected, "` takes no others") : nothing
+end
+
 _name_of(f) = f isa Union{Function,DataType,UnionAll} ? nameof(f) : typeof(f)
 
 # Every callee of a method like that, made when a run finds that one needs it. That run

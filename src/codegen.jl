@@ -13577,7 +13577,7 @@ end
         args::Vararg{Any,N}) where {F,C,O,IN,OUT,RR,S,N}
     N == fieldcount(IN) || throw(MethodError(k, args))
     S === Nothing || args isa S || _prepared_argument_types_error(k, S, args)
-    _from_storage(typeof(args)) && k.asks && _asks_in_storage()
+    _asks_given(k, args)
     _prepared_call(k, args, Val(N))
 end
 

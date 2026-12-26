@@ -69,7 +69,7 @@ _arena_callable(g::ADDerivativeKernel, recipe, known) = _slot_derivative(g)
 const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline _with_arena(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel}) = _BoundToArena(f, arena)
 @inline _with_arena(arena, x::Union{Tuple,NamedTuple}) = _of_all_slots(arena, x)
-@inline _with_arena(arena, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_arena(arena, child.target), child.signature)
+@inline _with_arena(arena, child::_KernelSignatureCallable) = _KernelSignatureCallable(_of_all_slots(arena, child.target), child.signature)
 # A method of its own for each kind: Julia would take such a call inside another one for
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
@@ -121,12 +121,13 @@ end
 # One with keywords or defaults binds them as in Julia. An array of the slot is none of the
 # type that a keyword declares, so the child's kernel alone checks that type.
 function _slot_form(child::_KernelSignatureCallable, known)
-    form = _form_in(child.target, nothing, known)
-    form === nothing ? nothing : _KernelSignatureCallable(form, _without_types(child.signature))
+    form, signature = _form_in(child.target, nothing, known), _without_array_types(child.signature)
+    form === nothing && typeof(signature) === typeof(child.signature) ? nothing :
+        _KernelSignatureCallable(something(form, child.target), signature)
 end
-_without_types(signature) = signature
-_without_types(signature::_KernelCallSignature{P,K,M}) where {P,K,M} =
-    _kernel_call_signature(Val(P), Val(K), Val(M), signature.defaults, NTuple{length(P) + length(K),Any})
+_without_array_types(signature) = signature
+_without_array_types(signature::_KernelCallSignature{P,K,M,T}) where {P,K,M,T} =
+    _kernel_call_signature(Val(P), Val(K), Val(M), signature.defaults, Tuple{(_has_julias(D) ? Any : D for D in T.parameters)...})
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
@@ -147,8 +148,8 @@ _slot_constant(x, known) = (form = _form_in(x, nothing, known); form === nothing
 # its own children, so each is made once for the kernel that `known` belongs to.
 _form_in(@nospecialize(x), n, known) = _slot_form(x, known)
 _form_in(x::Union{ADDerivativeKernel,PreparedKernel}, n, known) = get!(() -> _slot_form(x, known), known, (x,))
-_form_in(op::_KernelSourceOp, n, known) = n === nothing ? nothing : get!(() -> _slot_form(op, n, known), known, (op, n))
-@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_KernelSignatureCallable}) = _with_arena(arena, f)
+_form_in(op::_KernelSourceOp, n, known) = n === nothing ? get(known, (op, nothing), nothing) : get!(() -> _slot_form(op, n, known), known, (op, n))
+@inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_PlainBranch,_KernelSignatureCallable}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
 ProceduresDevice.within(f::_InArena) = f.derivatives
@@ -168,7 +169,7 @@ _with_moved(move, f::_InArena) = _InArena(f.f, _with_moved(move, f.derivatives))
 _with_moved(move, b::_PlainBranch) = _PlainBranch(_with_moved(move, ProceduresDevice.within(b))...)
 _with_moved(move, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_moved(move, child.target), child.signature)
 _with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))
-ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena,_KernelSignatureCallable}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
+ProceduresDevice.moved(to, f::Union{_SlotGradient,_InArena,_PlainBranch,_KernelSignatureCallable}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 
 # --- the code that names one ------------------------------------------------------------
 

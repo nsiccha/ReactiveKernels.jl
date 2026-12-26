@@ -2184,9 +2184,23 @@ function _owned_by_call(r::Recipe, written::Vector{Int})
                 (k in written ? _owned_argument(n) : n for (k, n) in enumerate(names))...)
     token = r.op isa _KernelSourceOp ? kernel_sourceop_token(r.op) : Symbol(:owned_, r.id)
     op = _partial_source_op(token, :_owned, names, body, @__MODULE__;
-                            captures = named === nothing ? (; owned_operation = r.op) : (;))
+                            captures = named === nothing ? (; owned_operation = _with_source(r.op, r.source)) : (;))
     Recipe(r.id, r.inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, body)
 end
+# `op` with the source of its recipe, which readers of a recorded source need.
+_with_source(@nospecialize(op), source) = op
+_with_source(@nospecialize(op::_KernelSourceOp), source::Expr) = getfield(op, :source) isa Expr ? op :
+    _KernelSourceOp(Val(op.token), Val(op.form), op.f, op.ignored_throws, op.call_identity, op.mod, source)
+# The operation that the step `r` calls on copies, with the source `r` had before
+# (`_owned_by_call`), or `nothing`.
+function _called_on_copies(@nospecialize(r))
+    Meta.isexpr(r.source, :call) && r.source.args[1] === :owned_operation && r.op isa _KernelSourceOp || return nothing
+    record = _source_record(r.op.f)
+    op = record === nothing ? nothing : get(_source_captures(record), :owned_operation, nothing)
+    op isa _KernelSourceOp && op.source isa Expr && op.mod isa Module ? op : nothing
+end
+_before_copies(r::Recipe, @nospecialize(op::_KernelSourceOp)) =
+    Recipe(r.id, r.inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, op.source)
 # Recompile only a whole authored call. A split with precomputed operands can
 # still have a source record for its captures, but its arguments have changed.
 function _is_source(@nospecialize(op::_KernelSourceOp))

@@ -424,7 +424,7 @@ end
 @inline function (t::_TracedFunction)(arena, arguments::Vararg{Any,N}) where {N}
     method = _method_called(t, arguments...)
     method === nothing && return ProceduresDevice.called(arena, t.f, arguments...)
-    method.code isa _Asks && return _from_storage(typeof(arguments)) ? _asks_in_storage() : ProceduresDevice.called(arena, t.f, arguments...)
+    method.code isa _Asks && return _given_storage(arguments) ? _asks_in_storage() : ProceduresDevice.called(arena, t.f, arguments...)
     given = (_type_arguments(t.f, method, arguments...)..., _formals(method, arguments)...)
     # What Base has for a `Vector` only fails for sure with another array. Where a plain call
     # reaches another method than the one that is meant, that one fails here.
