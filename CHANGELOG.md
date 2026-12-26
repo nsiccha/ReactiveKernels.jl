@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.355
+
+- `jax_source` accepts a helper that reads an array entry in a loop and
+  passes it to a function along with the result of another function. It
+  could report a write to the input array even when the entry was a number
+  and neither function wrote anything.
+
 ## 0.2.354
 
 - **Fixed:** a method for many items (`prepare_device`), or for one without
