@@ -3244,7 +3244,7 @@ end
 # Generators and comprehensions: the element expression as a function of the
 # iteration variable, `jax.vmap`ped over the range (a range with a
 # data-dependent bound runs to its static limit; reductions mask the rest).
-# Reductions combine the mapped values; `init` is added (or multiplied) in.
+# Reductions combine the mapped values with any initial value.
 const _JAX_GENERATOR_REDUCTIONS = Dict{Any,Tuple{String,String}}(
     sum => ("jnp.sum", "0.0"), prod => ("jnp.prod", "1.0"),
     maximum => ("jnp.max", "-jnp.inf"), minimum => ("jnp.min", "jnp.inf"),
@@ -3469,7 +3469,7 @@ function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condi
     _jax_generated(values, E, rank), masks, axis
 end
 
-function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :element)
+function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :element; reduction = nothing)
     # The elements are computed at once: a write to what is around them would
     # be lost.
     _jax_lambda_check_writes!(ctx, gen, gen, Set{Symbol}())
@@ -3482,66 +3482,89 @@ function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :elem
     end
     !isempty(specs) && all(s -> s isa Expr && s.head === :(=) && length(s.args) == 2, specs) ||
         _jax_error("the generator `", gen, "` has no JAX translation", _jax_where(ctx))
-    # `f(i, j) for i in a, j in b`: Julia's product of the iterators, one
-    # axis per iterator (`_jax_product_values`).
-    length(specs) > 1 && return _jax_product_values(ctx, body, specs, condition, hint)
-    spec = only(specs)
-    target, iter = spec.args
-    target isa Symbol && _jax_is_range_form(ctx, iter) &&
-        return _jax_indexed_values(ctx, body, target, condition, hint, _jax_range_ends(ctx, iter)...)
-    target isa Symbol && !_jax_loop_iterator(ctx, iter) &&
-        return _jax_collection_values(ctx, body, target, iter, condition, hint)
-    # `enumerate`, `zip` or a destructured element: the generator over the
-    # positions, binding the targets at each (`_JaxLoopElement`).
-    _jax_with_loop_element(ctx, spec) do var, n
-        _jax_indexed_values(ctx, body, var, condition, hint, _jax_literal(1), n)
+    if length(specs) == 1
+        target, iter = only(specs).args
+        target isa Symbol && !_jax_is_range_form(ctx, iter) && !_jax_loop_iterator(ctx, iter) &&
+            return _jax_collection_values(ctx, body, target, iter, condition, hint)
     end
+    # A reduction consumes the whole range, except for short-circuiting
+    # any/all. With a filter, only the predicate must run at every position.
+    required = reduction in (sum, prod, maximum, minimum) ?
+        (condition === nothing ? body : condition) : nothing
+    _jax_product_values(ctx, body, specs, condition, hint, required)
 end
-# A generator over several iterators (`[f(i, j) for i in a, j in b]`): every
+# A generator over one or more iterators (`[f(i, j) for i in a, j in b]`): every
 # iterator's indices, from the first iterator to the last, then the element
 # over all of them (`_jax_indexed_values`). Julia evaluates each iterator
 # before any element, outside the others' targets. A range is read as a
 # range; any other iterator (a vector, `enumerate`, `zip`, a destructured
 # element) is its positions, as one iterator's generator reads it.
-function _jax_product_values(ctx::_JaxContext, body, specs::Vector{Any}, condition, hint,
+function _jax_product_values(ctx::_JaxContext, body, specs::Vector{Any}, condition, hint, required,
                              vars::Vector{Any} = Any[], ranges::Vector{Tuple{_PyVal,_PyVal}} =
                              Tuple{_PyVal,_PyVal}[])
     k = length(vars) + 1
-    k > length(specs) && return _jax_indexed_values(ctx, body, vars, condition, hint, ranges)
+    k > length(specs) && return _jax_indexed_values(ctx, body, vars, condition, hint, ranges, required)
     target, iter = specs[k].args
     if target isa Symbol && _jax_is_range_form(ctx, iter)
-        return _jax_product_values(ctx, body, specs, condition, hint, Any[vars..., target],
+        return _jax_product_values(ctx, body, specs, condition, hint, required, Any[vars..., target],
                                    [ranges..., _jax_range_ends(ctx, iter)])
     end
     _jax_with_loop_element(ctx, specs[k]) do var, n
-        _jax_product_values(ctx, body, specs, condition, hint, Any[vars..., var],
+        _jax_product_values(ctx, body, specs, condition, hint, required, Any[vars..., var],
                             [ranges..., (_jax_literal(1), n)])
     end
 end
 # Whether `iter` is a call of an iterator `_jax_loop_element` reads.
 _jax_loop_iterator(ctx::_JaxContext, iter) = _jax_iterator_callee(ctx, iter) in (enumerate, zip, pairs)
-# The generator's values over the indices from `lo` to `hi`, `var` (a name,
-# or the targets of a collection's elements) bound at each.
-_jax_indexed_values(ctx::_JaxContext, body, var, condition, hint, lo::_PyVal, hi::_PyVal) =
-    _jax_indexed_values(ctx, body, Any[var], condition, hint, [(lo, hi)])
+
+# Prefer bounds from the range itself. A reduction can also bound the
+# steps by a required read. Include one excess step to expose bad reads.
+function _jax_generator_axis(ctx, lo, hi, required, var, vars)
+    lo, hi, bound, steps = _jax_loop_range(ctx, lo, hi)
+    unbounded = steps === nothing
+    if unbounded
+        n = required !== nothing && all(v -> v isa Symbol, vars) && allunique(vars) &&
+            _jax_straight_element(required) ? _jax_read_capacity(ctx, required, var, vars) : nothing
+        n === nothing && _jax_error("a loop whose ", lo.static ? "trip count" : "first index",
+            " depends on data has no JAX translation: its number of steps needs a static ",
+            "bound. Ends that are entries of integer arrays of the prepared data ",
+            "(`jax_source(...; data)`) have one", _jax_where(ctx))
+        if lo.static && lo.code == "1"
+            bound, hi, steps = hi.code, _PyVal(_py_infix("+", [n, "1"]), Int, true), ""
+        else
+            steps = _py_infix("+", [n, "1"])
+            lo, hi = _jax_bind!(ctx, :first, lo), _jax_bind!(ctx, :last, hi)
+        end
+    end
+    stepped = !isempty(steps)
+    reach = nothing
+    if stepped
+        reach = _jax_bind!(ctx, :reach, _PyVal(_py_infix("-", [hi.code, lo.code]), Int))
+        if unbounded
+            # A subtraction can wrap in either direction. On a nonempty
+            # range a negative difference reaches every mapped step.
+            span = "jnp.where(" * lo.code * " > " * hi.code * ", -1, jnp.where(" *
+                   reach.code * " < 0, " * steps * ", " * reach.code * "))"
+            reach = _jax_bind!(ctx, :reach, _PyVal(span, Int))
+        end
+    end
+    (; lo, hi, bound, steps, stepped, reach, masked = stepped || !isempty(bound))
+end
+
 # The values over the product of index ranges `ranges`, one per target in
 # `vars`: an array with one axis per range, entry `[i, j]` the element at the
 # `i`th index of the first range and the `j`th of the second, Julia's
 # `[f(a, b) for a in r, b in s]`. One range gives a vector.
 function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, condition, hint,
-                             ranges::Vector{Tuple{_PyVal,_PyVal}})
+                             ranges::Vector{Tuple{_PyVal,_PyVal}}, required)
     rank = length(ranges)
     # Ends that are data (`steps`): the element at step `k` is the range's
     # `lo + k` (clamped to `hi`), Julia's while `k <= hi - lo`. It is a lazy
     # branch, `jax.lax.cond`, whose other arm is a zero the reduction masks,
     # so a later step's reads reach neither value nor derivative (as a
     # stepped `for`, `_jax_stepped_for`).
-    axes = map(ranges) do (lo, hi)
-        lo, hi, bound, steps = _jax_loop_range(ctx, lo, hi)
-        stepped = !isempty(steps)
-        reach = stepped ? _jax_bind!(ctx, :reach, _PyVal(_py_infix("-", [hi.code, lo.code]), Int)) :
-            nothing
-        (; lo, hi, bound, steps, stepped, reach, masked = stepped || !isempty(bound))
+    axes = map(ranges, vars) do (lo, hi), var
+        _jax_generator_axis(ctx, lo, hi, required, var, vars)
     end
     masked = any(a -> a.masked, axes)
     indices_names = [_jax_fresh(ctx, a.stepped ? :step : _jax_loop_hint(var)) for (a, var) in _zip(axes, vars)]
@@ -3688,7 +3711,11 @@ function _jax_reduced_array_type(f, @nospecialize(T))
     E === eltype(T) ? T : Array{E,ndims(T)}
 end
 
-# Julia throws for `sum` or `prod` of a generator without elements and without `init`.
+# The filter and every dynamic range must hold. Python's & binds more
+# tightly than the comparison in an axis mask.
+_jax_generator_mask(masks) = length(masks) == 1 ? only(masks) : _py_infix("&", masks)
+
+# Julia throws for a sum, product or extremum without elements and without `init`.
 # A length that JAX knows while tracing is tested then, and one that is data by
 # `prepare_data` where it can (`_jax_nonempty_proof`).
 function _jax_generator_nonempty!(ctx::_JaxContext, values::_PyVal, masks, count)
@@ -3701,27 +3728,34 @@ function _jax_generator_nonempty!(ctx::_JaxContext, values::_PyVal, masks, count
         check(_jax_call(ctx, >, [n, _jax_literal(0)]))
         _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonempty_proof(ctx, n))
     else
-        check(_PyVal("jnp.any(" * join(masks, " & ") * ")", Bool))
+        mask = _jax_generator_mask(masks)
+        # Another, unmasked axis can have length zero.
+        ndims(values.T) > 1 && (mask = "jnp.broadcast_to(" * mask * ", " * values.code * ".shape)")
+        check(_PyVal("jnp.any(" * mask * ")", Bool))
     end
     nothing
 end
 function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     ctx.host === nothing || return _host_generator_reduce(ctx, f, gen, kwargs)
-    values, masks, count = _jax_generator_values(ctx, gen)
-    if f in (sum, prod) && !any(kw -> first(kw) === :init, kwargs)
+    values, masks, count = _jax_generator_values(ctx, gen; reduction = f)
+    if f in (sum, prod, maximum, minimum) && !any(kw -> first(kw) === :init, kwargs)
         values = _jax_bind!(ctx, :values, values)
         _jax_generator_nonempty!(ctx, values, masks, count)
     end
     reduce, neutral = _JAX_GENERATOR_REDUCTIONS[f]
     E = eltype(values.T)
     _jax_number_element(ctx, E)
+    if f in (maximum, minimum) && length(kwargs) == 1 && first(only(kwargs)) === :init
+        init = _jax_expr(ctx, last(only(kwargs)))
+        return _jax_generator_extremum(ctx, f, values.code, masks, E, init)
+    end
     if !isempty(masks)
         (f === maximum || f === minimum) && E isa Type && E <: Integer && E !== Bool &&
             (values = _jax_bind!(ctx, :values, values))
         neutral = _jax_reduction_identity(f, values, neutral)
     end
     operand = isempty(masks) ? values.code :
-        "jnp.where(" * join(masks, " & ") * ", " * values.code * ", " * neutral * ")"
+        "jnp.where(" * _jax_generator_mask(masks) * ", " * values.code * ", " * neutral * ")"
     R = f in (any, all) ? Bool : _jax_reduced_type(f, E)
     result = _PyVal(reduce * "(" * operand * ")", R)
     for (k, v) in kwargs
@@ -3735,6 +3769,21 @@ function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
                         promote_type(_jax_typeof(init), R))
     end
     result
+end
+
+# Give NumPy and JAX the initial value even when there are no entries.
+# Their reductions convert it to the array's dtype, so promote first.
+function _jax_generator_extremum(ctx, f, entries, masks, E, init)
+    R = promote_type(E, _jax_typeof(init))
+    R <: Real && isconcretetype(R) ||
+        _jax_error("a generator extremum with initial type `", init.T, "` and entries `", E, "`", _jax_where(ctx))
+    device = ctx.host === nothing
+    np = device ? "jnp." : "np."
+    dtype = device ? _jax_dtype(R) : _host_dtype(R)
+    values = np * "asarray(" * entries * ", dtype=" * dtype * ")"
+    mask = isempty(masks) ? "" : ", where=" * _jax_generator_mask(masks)
+    name = f === maximum ? "max" : "min"
+    _PyVal(np * name * "(" * values * ", initial=" * init.code * mask * ")", R, !device)
 end
 
 function _jax_expr(ctx::_JaxContext, ::Val{:comprehension}, ex)
@@ -4036,8 +4085,8 @@ function _jax_carried_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal;
         if _jax_padded_stop(lo, hi)
             return _jax_stepped_for(ctx, var, body, lo, hi, _jax_trip_bound(ctx, lo, hi); running)
         end
-        lo, hi, _, steps = _jax_loop_range(ctx, lo, hi; dynamic = true)
-        isempty(steps) || return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
+        lo, hi, _, steps = _jax_loop_range(ctx, lo, hi)
+        steps === nothing || isempty(steps) || return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
     end
     assigned = _jax_loop_carried_names(ctx, body)
     _jax_slot_aliases!(ctx, assigned)
@@ -5105,6 +5154,8 @@ _jax_target_parts(target::Expr) =
 #   entries of the prepared data, `starts[r]:stops[r]`): the loop takes
 #   `steps` steps, element `first + k` at step `k`, and Julia's elements are
 #   those up to `last`; `first` and `last` are bound to names.
+# - No static bound from the ends: `steps` is `nothing`. A carried loop
+#   runs to the end and a generator needs a bound from an indexed read.
 _jax_loop_range(ctx::_JaxContext, iter) = _jax_loop_range(ctx, _jax_range_ends(ctx, iter)...)
 # A stop that is a padded group's length: data with a static limit, from a
 # static start (a `for` can use the logical prefix up to this limit).
@@ -5146,18 +5197,14 @@ function _jax_range_ends(ctx::_JaxContext, iter)
     # A loop's trip count is static: a prepared integer end is a `StaticInt`.
     (_jax_static_scalar!(ctx, lo), _jax_static_scalar!(ctx, hi))
 end
-function _jax_loop_range(ctx::_JaxContext, lo::_PyVal, hi::_PyVal; dynamic::Bool = false)
+function _jax_loop_range(ctx::_JaxContext, lo::_PyVal, hi::_PyVal)
     lo.static && hi.static && return (lo, hi, "", "")
     _jax_padded_stop(lo, hi) && return (lo, _PyVal(hi.limit, Int, true), hi.code, "")
     steps = _jax_trip_bound(ctx, lo, hi)
     # A dynamic fori_loop retains iteration but is not reverse-differentiable
     # by JAX itself. An owned derivative rule can supply its authored reverse
-    # branch; collections still need a capacity and keep the default refusal.
-    dynamic && steps === nothing && return (lo, hi, "", "")
-    steps === nothing && _jax_error("a loop whose ", lo.static ? "trip count" : "first index",
-        " depends on data has no JAX translation: its number of steps needs a static ",
-        "bound. Ends that are entries of integer arrays of the prepared data ",
-        "(`jax_source(...; data)`) have one", _jax_where(ctx))
+    # branch. A generator reduction instead looks for a bound in its reads.
+    steps === nothing && return (lo, hi, "", nothing)
     (_jax_bind!(ctx, :first, lo), _jax_bind!(ctx, :last, hi), "", steps)
 end
 

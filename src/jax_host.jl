@@ -1428,6 +1428,9 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     _jax_float_type() === Float64 && E === Float32 && any(v -> v.T === Float64, values(starts)) &&
         (element = "np.float64(" * element * ")")
     entries = "[" * element * " " * clauses * "]"
+    if f in (maximum, minimum) && length(kwargs) == 1 && haskey(starts, :init)
+        return _jax_generator_extremum(ctx, f, entries, String[], E, starts[:init])
+    end
     # Julia has no value for `sum` and `prod` of nothing; Python gives 0 and 1.
     some = f in (sum, prod) && !any(kw -> first(kw) === :init, kwargs)
     some && (entries = _jax_helper!(ctx, "_rk_some_entries", _HOST_SOME_ENTRIES) * "(" * entries * ")")

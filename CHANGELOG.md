@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.361
+
+- `jax_source` can batch a generator reduction such as
+  `sum(x[i] * x[i + lag] for i in 1:n-lag; init = 0.0)` when the end is a
+  runtime input. A required read of consecutive array entries bounds the
+  work. The module checks active reads even if the range exceeds the array.
+  Generator `maximum` and `minimum` also accept `init`.
+
 ## 0.2.360
 
 - **Fixed:** `jax_source` keeps a size that only an `input_check!` reads,

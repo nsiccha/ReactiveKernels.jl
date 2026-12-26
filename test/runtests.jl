@@ -406,6 +406,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_collect_generator.jl",
     "test_jax_product_comprehensions.jl",
     "test_jax_filtered_generators.jl",
+    "test_jax_generator_ranges.jl",
     "test_jax_eachindex.jl",
     "test_jax_get.jl",
     "test_jax_first_last.jl",
