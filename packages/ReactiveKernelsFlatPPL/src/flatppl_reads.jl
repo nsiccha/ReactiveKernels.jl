@@ -13,8 +13,11 @@ mutable struct Deferred
     const args::Tuple
     value::Any
 end
-defer!(ctx, result, f, args) =
-    (ctx.values[mapped(result, false)] = Deferred(f, Tuple(args), nothing); result)
+# The result has one value per cell if an operand has, also as a part of a longer sum.
+function defer!(ctx, result, f, args)
+    ctx.values[mapped(result, false)] = Deferred(f, Tuple(args), nothing)
+    mapped(result, any(x -> x isa Term && x.mapped, args))
+end
 know!(ctx, formal, value) = (ctx.values[mapped(formal, false)] = value; formal)
 
 function known(ctx, x::Term)
@@ -48,7 +51,11 @@ function evaluate(ctx, f, args)
         raw === nothing && return missing
         return broadcast(j -> j !== missing && checkbounds(Bool, raw, j) ? raw[j] : missing, known(ctx, i))
     end
-    broadcast(lane(f), (known(ctx, x) for x in args)...)
+    values = map(x -> known(ctx, x), args)
+    # The entries of a whole vector and the values of the lanes are different axes.
+    whole = map((x, v) -> v isa AbstractVector ? x.n !== nothing && !x.mapped : missing, args, values)
+    any(isequal(true), whole) && any(isequal(false), whole) && return missing
+    broadcast(lane(f), values...)
 end
 # Julia's & and | already give the three-valued results. A comparison of
 # reals has unknown operands, and so has an unknown result.

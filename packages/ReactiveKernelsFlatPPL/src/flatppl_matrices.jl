@@ -73,14 +73,19 @@ function row_numbers!(ctx, rows)
     slot === nothing && (slot = length(push!(ctx.cell.actual, actual)))
     "arg$slot"
 end
-fixed_length!(ctx, n) = !haskey(ctx, :cell) || is_size(ctx, n) ? n :
+fixed_length!(ctx, n) = !haskey(ctx, :cell) || is_size(ctx, n) ? check_size(ctx, n) :
     Term("lengthof($(row_numbers!(ctx, n)))", Int, nothing, n.bounds)
 # The same integer in the scope around the plate, or `nothing`.
 function outside_cell(ctx, n)
     haskey(ctx.cell.shared, n) && return ctx.cell.shared[n]
     occursin(r"^\d+\z", n.code) && return n
     source = get(ctx.values, n, nothing)
-    source isa Deferred && any(f -> f === source.f, (+, -, *, div, min, max)) || return nothing
+    source isa Deferred || return nothing
+    if source.f === prod
+        x = get(ctx.cell.shared, only(source.args), nothing)
+        return x === nothing ? nothing : prod!(ctx.cell.parent, x)
+    end
+    any(f -> f === source.f, (+, -, *, div, min, max)) || return nothing
     args = map(x -> outside_cell(ctx, x), source.args)
     any(isnothing, args) ? nothing : scalar!(ctx.cell.parent, source.f, args)
 end
@@ -120,6 +125,18 @@ function column_major!(ctx, x::DiscreteMatrix)
     x.values.code == x.code || return x.values
     # Keep the binding's index values under the expression a gather will see.
     formal_arg(ctx, ctx, x.values, column_major_code!(ctx, x))
+end
+
+# Julia keeps the axis that logsumexp reduces, with length one, until a caller
+# uses vec.
+function logsumexp_axis!(ctx, x, d)
+    x isa MatrixTerm || unsupported("logsumexp over dims requires a real matrix")
+    slice, count, key, n = d == 1 ? ("m[:, i]", "m[1, :]", :logsumexp_column, x.cols) :
+                                    ("m[i, :]", "m[:, 1]", :logsumexp_row, x.rows)
+    entry = once!(id -> "$id(m, i) = logsumexp($slice)", ctx, key)
+    each = once!(id -> "$id(m) = $entry.([m], indicesof($count))", ctx, Symbol(key, :s))
+    rows = d == 1 ? Term("1", Int, nothing, (1, 1)) : Term("sizeof($x)[1]", Int, nothing, (n, n))
+    stack_columns(ctx, Term("$each($x)", Float64, n), rows, d == 1 ? 1 : n, d == 1 ? n : 1, Matrix{Float64})
 end
 
 # One vector per row or per column of a matrix, for a plate over them.
