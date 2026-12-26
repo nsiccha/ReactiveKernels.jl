@@ -1,0 +1,150 @@
+# A line that is one bare call, such as `lp = q + v`. The core keeps no module for it, so the
+# methods of every module that is loaded can be the author's. A method that the author has for
+# Julia's `+` or `sum` computes what that method says: a rule for Julia's own would give a wrong slope.
+module BareLines
+using Test, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsDerivatives
+
+# In a module of its own at the top, as a package is, and once more in this one, which stands under `Main`.
+const LINES = quote
+    using LinearAlgebra, ReactiveKernels
+    struct Five <: Real end
+    Base.:+(a::Float64, ::Five) = 2a
+    Base.:*(a::Float64, ::Five) = 7a
+    # Without memory. What Julia's `p' * x` runs is `dot(p, x)`.
+    struct Ones <: AbstractVector{Float64}
+        n::Int
+    end
+    Base.size(p::Ones) = (p.n,)
+    Base.getindex(::Ones, ::Int) = 1.0
+    LinearAlgebra.dot(::Ones, x::Vector{Float64}) = 3sum(x)
+    twice(q) = 2q
+    @kernel plus(q::Float64, v::Five) = begin
+        lp::Float64 = q + v
+    end
+    @kernel plus_and_more(q::Float64, v::Five) = begin
+        lp::Float64 = (q + v) * 1.0
+    end
+    @kernel two_lines(q::Float64, v::Five) = begin
+        a::Float64 = q * v
+        lp::Float64 = a * a
+    end
+    @kernel one_of_two(q::Float64, v::Five) = begin
+        a::Float64 = q + v
+        lp::Float64 = 3a + exp(a)
+    end
+    @kernel adjoint_times(q::Vector{Float64}, p::Ones) = begin
+        a::Adjoint{Float64,Ones} = adjoint(p)
+        lp::Float64 = a * q
+    end
+    @kernel own_dot(q::Vector{Float64}, p::Ones) = begin
+        lp::Float64 = dot(p, q)
+    end
+    @kernel plate_alone(q::Vector{Float64}, v::Five) = begin
+        lp::Float64 = sum(plate(q) do a; a + v; end)
+    end
+    @kernel plate_and_sum(q::Vector{Float64}, v::Five) = begin
+        a::Vector{Float64} = plate(q) do a
+            b = a + v
+            b
+        end
+        lp::Float64 = sum(a)
+    end
+    @kernel scan_alone(q::Vector{Float64}, v::Five) = begin
+        s = scan(q; init = 1.0) do a, x
+            b = a * x + v
+            (b, b)
+        end
+        lp::Float64 = sum(s)
+    end
+    @kernel own_function(q::Float64) = begin
+        lp::Float64 = twice(q)
+    end
+    @kernel total(q::Vector{Float64}) = begin
+        lp::Float64 = sum(q)
+    end
+    @kernel product(q::Vector{Float64}, y::Vector{Float64}) = begin
+        lp::Float64 = dot(q, y)
+    end
+    @kernel largest(q::Vector{Float64}) = begin
+        lp::Float64 = maximum(q)
+    end
+end
+const Elsewhere = Core.eval(Base.__toplevel__, Expr(:module, true, :BareLinesOfAPackage, LINES))
+@eval module Here
+    $(LINES.args...)
+end
+# A kernel of the other package, whose lines have a module, and one bare line of this one.
+module Between
+using ReactiveKernels
+using ..BareLines: Elsewhere
+struct Three <: Real end
+Base.:+(a::Float64, ::Three) = 5a
+const more = Elsewhere.plus_and_more
+@kernel with_a_part(q::Float64, v::Elsewhere.Five, w::Three) = begin
+    a::Float64 = more(q, v)
+    lp::Float64 = a + w
+end
+const bare = Elsewhere.plus
+@kernel around_a_bare_part(q::Float64, v::Elsewhere.Five) = begin
+    a::Float64 = bare(q, v)
+    lp::Float64 = 3a + a^2
+end
+@kernel of_two_modules(q::Float64, v::Elsewhere.Five, w::Three) = begin
+    a::Float64 = more(q, v)
+    lp::Float64 = (a + w) * 2.0
+end
+end
+
+gradient(k, args...) = prepare(gradient_kernel(k; active = :q, want = :lp))(args...)
+answer(k, args...) = try
+    gradient(k, args...)
+catch e
+    e isa GradientError ? e.message : rethrow()
+end
+
+@testset "a bare line in a module at the top, and in one under `Main`" begin
+    @test Base.moduleroot(Elsewhere) === Elsewhere && Base.moduleroot(Here) === Main
+    @testset "$M" for M in (Elsewhere, Here)
+        # `q + v` is `2q` and `q * v` is `7q` by the author's methods.
+        @test gradient(M.plus, 3.0, M.Five()) == (6.0, 2.0)
+        @test gradient(M.plus_and_more, 3.0, M.Five()) == (6.0, 2.0)
+        @test gradient(M.two_lines, 3.0, M.Five()) == (441.0, 294.0)
+        @test all(gradient(M.one_of_two, 0.5, M.Five()) .≈ (3 + exp(1.0), 6 + 2exp(1.0)))
+        @test gradient(M.own_dot, [3.0, 4.0], M.Ones(2)) == (21.0, [3.0, 3.0])
+        @test gradient(M.plate_alone, [3.0, 4.0], M.Five()) == (14.0, [2.0, 2.0])
+        @test gradient(M.plate_and_sum, [3.0, 4.0], M.Five()) == (14.0, [2.0, 2.0])
+        # `b = 2(a * x)` in each pass, so `6 + 48`, or refused as a whole.
+        @test answer(M.scan_alone, [3.0, 4.0], M.Five()) == (54.0, [18.0, 12.0])
+        # Julia's code hands both on to the author's `dot`, which gives 21.
+        @test occursin("Julia's code may hand both to another method of yours", answer(M.adjoint_times, [3.0, 4.0], M.Ones(2)))
+    end
+    @test gradient(Between.with_a_part, 3.0, Elsewhere.Five(), Between.Three()) == (30.0, 10.0)
+    @test gradient(Between.around_a_bare_part, 3.0, Elsewhere.Five()) == (54.0, 30.0)
+    @test gradient(Between.of_two_modules, 3.0, Elsewhere.Five(), Between.Three()) == (60.0, 20.0)
+end
+
+@testset "a bare line without a method of the author's is taken" begin
+    q, y = [3.0, 4.0], [0.5, -2.0]
+    for M in (Elsewhere, Here)
+        @test gradient(M.own_function, 3.0) == (6.0, 2.0)
+        @test gradient(M.total, q) == (7.0, [1.0, 1.0])
+        @test gradient(M.product, q, y) == (-6.5, y)
+        @test gradient(M.largest, q) == (4.0, [0.0, 1.0])
+    end
+end
+
+@testset "a method of the author's for a type of Julia's" begin
+    q = [3.0, 4.0]
+    for M in (Elsewhere, Here), (f, k) in ((sum, :total), (maximum, :largest))
+        before = Set(methods(f))
+        Core.eval(M, :(Base.$(nameof(f))(::Vector{Float64}) = 77.0))
+        try
+            kernel = getglobal(M, k)
+            @test Base.invokelatest(gradient, kernel, q) == (77.0, [0.0, 0.0])
+        finally
+            foreach(Base.delete_method, setdiff(Base.invokelatest(methods, f), before))
+        end
+    end
+end
+end

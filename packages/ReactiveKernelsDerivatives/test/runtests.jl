@@ -32,5 +32,6 @@ using Test
     include("plain_julia.jl")
     include("behind_loops.jl")
     include("own_writes.jl")
+    include("bare_lines.jl")
     include("set_in_an_expression.jl")
 end

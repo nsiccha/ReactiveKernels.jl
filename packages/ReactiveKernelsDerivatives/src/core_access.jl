@@ -102,6 +102,15 @@ function recipe_statement(r::Recipe)
        captures = RK._source_captures(record))
 end
 
+"""
+The module in which the line of the recipe `r` is written, or `nothing` where the core keeps none:
+for a bare call, such as `lp = sum(q)`, whose recipe holds the function alone.
+"""
+function module_of(r::Recipe)
+    mod = r.op isa RK._KernelSourceOp ? RK._kernel_endpoint_source_module(r.op) : nothing
+    mod === RK ? nothing : mod
+end
+
 "The function a recipe without a source calls: a `Type` is kept in an object of its own."
 called_function(op) = op isa RK._TypeOperation ? RK._type_operation_type(op) : op
 

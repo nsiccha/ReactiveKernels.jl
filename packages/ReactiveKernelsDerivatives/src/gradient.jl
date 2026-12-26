@@ -158,7 +158,12 @@ function gradient_kernel(spec::KernelSpec; active, want::Union{Symbol,Nothing} =
 
     p = plan(spec; want = (result,))
     mods = unique!(Module[s.module_ for s in map(recipe_statement, p.recipes) if s !== nothing])
-    b = Builder(length(mods) == 1 ? only(mods) : @__MODULE__)
+    task_local_storage(AUTHORS, authors_of(p.recipes)) do
+        backwards(spec, p, result, wrt, types, length(mods) == 1 ? only(mods) : @__MODULE__)
+    end
+end
+function backwards(spec::KernelSpec, p, result::Symbol, wrt, types::NamedTuple, mod::Module)
+    b = Builder(mod)
     values = Dict{Any,Any}()       # what each value of the graph is called here
     signature = Any[]
     names = Dict{Symbol,Symbol}()

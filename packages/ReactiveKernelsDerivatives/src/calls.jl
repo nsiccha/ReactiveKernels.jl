@@ -160,7 +160,7 @@ What a refusal says about the recipe `r`, called as a whole with operands of the
 if it writes into one of them. Of a plate the recipes of its cell are asked, not the
 core's code around them.
 """
-function why_it_writes(r::Recipe, types, around = ())
+function why_it_writes(r::Recipe, types, around = NOWHERE)
     recipe_kind(r) === :plate || return why_it_writes(Tuple{Core.Typeof(called_function(r.op)),types...}, around)
     (; cell, shared) = plate_parts(r)
     id(v) = canon_id(cell.graph, v.id)
