@@ -19,7 +19,7 @@ struct _LocalFunction
     body::Any
 end
 _local_function_name(ex) = Meta.isexpr(ex, (:(=), :function), 2) && Meta.isexpr(ex.args[1], :call) &&
-    ex.args[1].args[1] isa Symbol ? ex.args[1].args[1] : nothing
+    ex.args[1].args[1] isa Symbol ? ex.args[1].args[1]::Symbol : nothing
 # The definition `ex`, or `nothing` where it is none or a parameter is not a name with or
 # without a type.
 function _local_function(ex)
@@ -33,7 +33,8 @@ function _local_function(ex)
         filled = Meta.isexpr(p, (:kw, :(=)), 2)
         parameter = filled ? p.args[1] : p
         n = Meta.isexpr(parameter, :(::), 2) ? parameter.args[1] : parameter
-        n isa Symbol && !(n in f.names) || return nothing
+        n isa Symbol || return nothing
+        n in f.names && return nothing
         filled && (f.defaults[n] = p.args[2])
         push!(f.parameters, parameter)
         push!(f.names, n)
@@ -44,7 +45,8 @@ end
 # Every expression inside `ex` that is code, with the labels of named arguments and fields
 # left out.
 function _each_code(visit, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    ex isa Expr || return
+    ex.head in (:quote, :inert) && return
     labels = ex.head in (:call, :tuple, :parameters, :kw)
     for (k, a) in enumerate(ex.args)
         ex.head === :kw && k == 1 && continue
@@ -53,21 +55,23 @@ function _each_code(visit, ex)
 end
 # How often `ex` defines `name`, and gives it a value of another kind.
 function _local_function_givings(ex, name)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return (0, 0)
-    defined, bound = 0, 0
+    ex isa Expr || return (0, 0)
+    ex.head in (:quote, :inert) && return (0, 0)
+    defined::Int = 0
+    bound::Int = 0
     binds(target) = name in Emission.binder_names!(Set{Symbol}(), target)
     if (named = _local_function_name(ex)) !== nothing
         defined += named === name
-        bound += any(binds, ex.args[1].args[2:end])
+        bound += _any_of(binds, ex.args[1].args[2:end])
     elseif ex.head in (:->, :function, :(=)) || _kernel_assignment_head(ex.head)
         bound += binds(ex.args[1])
     elseif ex.head in (:local, :global)
-        bound += any(binds, ex.args)
+        bound += _any_of(binds, ex.args)
     elseif ex.head === :let
-        bound += any(a -> a === name, Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1])
+        bound += _any_of(a -> a === name, Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1])
     end
     _each_code(ex) do a
-        d, b = _local_function_givings(a, name)
+        d, b = _local_function_givings(a, name)::Tuple{Int,Int}
         defined += d
         bound += b
     end
@@ -152,25 +156,25 @@ function _local_function_filled(f::_LocalFunction, rest)
                               isempty(missed) ? whole : Expr(:let, Expr(:block, missed...), whole)))
             name
         end
-        replaced[call] = (callee, Any[positional; map(last, keywords)])
+        replaced[call] = (callee, Any[positional; _vector(last, Any, keywords)])
     end
     rewrite(ex) = begin
         ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
-        haskey(replaced, ex) || return _with_args(ex, map(rewrite, ex.args))
+        haskey(replaced, ex) || return _with_args(ex, _vector(rewrite, Any, ex.args))
         callee, arguments = replaced[ex]
-        arguments = map(rewrite, arguments)
-        ex.head === :. ? Expr(:., callee, Expr(:tuple, arguments...)) :
-            Expr(:call, ex.args[1:_local_function_callee(ex)-1]..., callee, arguments...)
+        given = _vector(rewrite, Any, arguments)
+        ex.head === :. ? Expr(:., callee, Expr(:tuple, given...)) :
+            Expr(:call, ex.args[1:_local_function_callee(ex)-1]..., callee, given...)
     end
-    [added; map(rewrite, rest)]
+    Any[added; _vector(rewrite, Any, rest)]
 end
 _with_args(ex, args) = length(args) == length(ex.args) && all(args .=== ex.args) ? ex : Expr(ex.head, args...)
 
 # `source` with the defaults of its local functions filled in, as described above.
 _local_functions_filled(source) = _local_function_defaults(source) ? _fill_local_functions(source, source) : source
 _local_function_defaults(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (_local_function_name(ex) !== nothing && any(p -> Meta.isexpr(p, (:kw, :(=), :parameters)), ex.args[1].args) ||
-     any(_local_function_defaults, ex.args))
+    (_local_function_name(ex) !== nothing && _any_of(p -> Meta.isexpr(p, (:kw, :(=), :parameters)), ex.args[1].args) ||
+     _any_of(_local_function_defaults, ex.args))
 function _fill_local_functions(ex, source)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
     written = ex
@@ -210,7 +214,7 @@ end
 function _without_last_return(body)
     Meta.isexpr(body, :return, 1) && return body.args[1]
     Meta.isexpr(body, (:if, :elseif), 3) &&
-        return _with_args(body, Any[body.args[1]; map(_without_last_return, body.args[2:3])])
+        return _with_args(body, Any[body.args[1]; _vector(_without_last_return, Any, body.args[2:3])])
     Meta.isexpr(body, :block) && !isempty(body.args) || return body
     _with_args(body, Any[body.args[1:end-1]; Any[_without_last_return(body.args[end])]])
 end

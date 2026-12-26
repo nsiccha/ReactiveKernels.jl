@@ -70,7 +70,7 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _stored_array, _tie_exact_logaddexp, _traceable_arguments, _traceable_keyword_source,
     _traceable_source, _translation_endless, _triangle_outer_builtin,
     _triangle_transpose_vector_builtin, _triangle_vector_builtin, _type_operation_type,
-    _TypeOperation, _zip
+    _TypeOperation, _zip, _any_of, _field, _push_each!, _runtime_call, _unique!
 
 export cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppEntry, CppDataSplit, CppEmissionError, CppBuildError
 

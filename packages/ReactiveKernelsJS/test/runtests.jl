@@ -20,6 +20,7 @@ const FILES = [
     "test_js_plate_inputs.jl",
     "test_js_nested_vectors.jl",
     "test_js_vector_copy.jl",
+    "test_js_quantile.jl",
     "test_js_custom_structs.jl",
     "test_js_reshape.jl",
     "test_js_complex.jl",

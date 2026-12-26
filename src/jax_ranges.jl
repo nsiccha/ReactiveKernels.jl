@@ -105,7 +105,7 @@ function _jax_read_capacity(ctx, ex, var, vars)
     if ex.head === :ref || ex.head === :call && _jax_call_callee(ctx, args[1]) === getindex
         first = ex.head === :ref ? 1 : 2
         name = args[first]
-        x = name isa Symbol && !(name in vars) ? get(ctx.locals, name, nothing) : nothing
+        x = name isa Symbol && !_any_of(v -> v === name, vars) ? get(ctx.locals, name, nothing) : nothing
         if x !== nothing && x.T isa Type && x.T <: Array{<:Number} &&
            ndims(x.T) == length(args) - first && !_jax_packed_matrix(x) &&
            !(x.origin isa _JaxHistoryLayout) && !_jax_slots(x)
@@ -214,17 +214,18 @@ function _jax_mapped_entries!(ctx::_JaxContext, inner::_JaxScope, index, axis, c
     read = Regex("(?<![\\w.])([A-Za-z_]\\w*)\\[" * index * "((?: [+-] [0-9]{1,9})*)(\\]|, )")
     function entry(text)
         m = match(read, text)
-        x = String(m[1])
-        shift = sum(k -> parse(Int, k[1] * k[2]), eachmatch(r"([+-]) (\d+)", m[2]); init = 0)
+        x = String(something(m[1]))
+        shift = sum(k -> parse(Int, string(k[1], k[2])), eachmatch(r"([+-]) (\d+)", something(m[2])); init = 0)::Int
         x in ctx.scope.used && !_jax_binds(inner.lines, x) || return text
         name = get!(names, (x, shift)) do
-            name = _jax_identifier(inner.used, Symbol(x, :_, index))
+            # Another name than the `name` around it, which would lose its type.
+            entry_name = _jax_identifier(inner.used, Symbol(x, :_, index))::String
             moved(code, k) = k == 0 ? code : _jax_static_integer_op(k < 0 ? "-" : "+", code, string(abs(k)))
             start, stop = moved(axis.lo.code, shift), moved(axis.hi.code, shift + 1)
             whole = start == "0" && stop == x * ".shape[0]"
-            push!(entries, name => whole ? x : _jax_helper!(ctx, "_rk_entries", _JAX_ENTRIES) *
+            push!(entries, entry_name => whole ? x : _jax_helper!(ctx, "_rk_entries", _JAX_ENTRIES)::String *
                 "(" * x * ", " * start * ", " * stop * ")")
-            name
+            entry_name
         end
         m[3] == "]" ? name : name * "["
     end

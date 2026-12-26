@@ -36,6 +36,8 @@ mutable struct _CppTakenView
     roots::Set{String}
     source::Any
     current::Bool
+    _CppTakenView(order, copied, roots, source, current) =
+        new(_field(Int, order), _field(Bool, copied), _field(Set{String}, roots), source, _field(Bool, current))
 end
 # What a value may hold: the arrays whose storage it may share, the views it may
 # be or be read from, the C++ names that a read of it goes through, and the
@@ -46,6 +48,9 @@ struct _CppHeld
     taken::Vector{_CppTakenView}
     names::Set{String}
     view::Union{Nothing,_CppTakenView}
+    _CppHeld(storage, taken, names, view) =
+        new(_field(Set{String}, storage), _field(Vector{_CppTakenView}, taken), _field(Set{String}, names),
+            _field(Union{Nothing,_CppTakenView}, view))
 end
 _CppHeld(; storage = Set{String}(), taken = _CppTakenView[], names = Set{String}(), view = nothing) =
     _CppHeld(storage, taken, names, view)
@@ -587,7 +592,7 @@ function _cpp_restore_views!(ctx, entry)
         binding.held, binding.latest = held, latest
     end
     for log in (:reads, :lost, :cut, :assigned)
-        resize!(getfield(views, log), getfield(entry, log))
+        _runtime_call(resize!, getfield(views, log), getfield(entry, log))
     end
     # Those of a discarded lowering name locals that no line declares.
     filter!(entry_ -> get(views.made, last(last(entry_)).code, 0) <= entry.order, views.again)
@@ -641,7 +646,7 @@ function _cpp_reach(ctx, before)
     end
     reach
 end
-function _cpp_loop_held(ctx, held, order, reach)
+function _cpp_loop_held(ctx, held::_CppHeld, order, reach)
     made = ctx.ownership.views.made
     function arrays(names)
         outside = Set{Any}()
@@ -651,8 +656,12 @@ function _cpp_loop_held(ctx, held, order, reach)
         end
         _CppLoopArrays(outside, any(name -> get(made, name, 0) > order, names))
     end
-    _CppLoopHeld(arrays(held.storage), unique((view.copied, view.current, arrays(view.roots)) for view in held.taken
-                                              if view.copied || !_cpp_is_portable(ctx)))
+    storage, taken = arrays(held.storage), Tuple{Bool,Bool,_CppLoopArrays}[]
+    for view in held.taken
+        (view.copied || !_cpp_is_portable(ctx)) &&
+            push!(taken, (view.copied, view.current, arrays(view.roots)))
+    end
+    _CppLoopHeld(storage, unique(taken))
 end
 # `left` as a record of the pass that starts from it.
 function _cpp_left_held(ctx, left, run, name)

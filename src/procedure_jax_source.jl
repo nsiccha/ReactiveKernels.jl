@@ -15,7 +15,7 @@ function _callee_uses(p::Procedures.Procedure, static)
     found = IdDict{Procedures.Callee,_CalleeUse}()
     walk(block, known) = for (s, k) in zip(block, known)
         if s isa Procedures.Call
-            types = Tuple(Procedures.type_of(p, n) for n in s.inputs)
+            types = _tuple(Procedures.type_of(p, n) for n in s.inputs)
             c, use = _unmapped(s.callee, _CalleeUse(types, Tuple(T <: Integer && n in k.before for (T, n) in zip(types, s.inputs))))
             earlier = get(found, c, use)
             earlier.types === use.types || throw(Procedures.ProcedureError("procedure `", p.name, "` calls `",
@@ -100,7 +100,7 @@ function Emission.emission(::JAXTarget, ::typeof(jax_source), p::Procedures.Proc
     print(out, "\n\n", text)
     JAXSource(String(take!(out)), [JAXFunction(String(name),
         Pair{String,Any}[i => Procedures.type_of(p, n) for (i, n) in zip(names, p.inputs)],
-        [returns_error ? Pair{String,Any}["error" => Any] : Pair{String,Any}[];
+        [returns_error ? _named_types("error" => Any) : Pair{String,Any}[];
             Pair{String,Any}[String(f) => Procedures.type_of(p, n) for (f, n) in zip(p.output_names, p.outputs)]])], Dict{Symbol,String}())
 end
 function _in_module_function(spec::KernelSpec, use::_CalleeUse, runtime_checks)

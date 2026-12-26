@@ -315,7 +315,7 @@ function _jax_cell_shadows(ctx, inputs, mapped, ragged, cell_types, R)
     _jax_shadows_apply(ctx) && R == 1 || return nothing
     shared(code) = (s = _jax_shadow(ctx, code); s === nothing || s.cells ? nothing : s)
     numeric(T) = T isa Type && T <: Real
-    shadows = map(enumerate(inputs)) do (i, v)
+    shadows = _vector(Any, enumerate(inputs)) do (i, v)
         T = v.T
         T isa Type && T <: AbstractArray || return (nothing, nothing)
         (_jax_tuple_valued(T) || _jax_group_rows(v) || v.origin isa _JaxRecordLayout) &&

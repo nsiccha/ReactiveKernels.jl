@@ -186,6 +186,40 @@ Base.print(io::IO, x::CellValues) = print(io, x.code)
 map_cells(x::CellValues, flag) = CellValues(x.code, x.layout, x.n, flag)
 contract_type(x::CellValues) = x.mapped ? Vector{Float64} : Vector{Vector{Float64}}
 
+# In a plate over 1:length(x), defer 1:j-1 and x[1:j-1] until the
+# reduction. The first prefix is empty. No prefix array is needed.
+struct PrefixIndices <: CellOperand
+    n::Int
+end
+struct IntegerPrefixes <: CellOperand
+    x::Term
+end
+function read_index(ctx, x::Term, i::PrefixIndices)
+    !x.mapped && x.element === Int && x.n == i.n || unsupported(CELL_RANGE)
+    IntegerPrefixes(x)
+end
+function prefix_products!(ctx, prefixes)
+    x = prefixes.x
+    values = get(ctx.indices, x, nothing)
+    values === nothing && unsupported("prefix products need a shared integer input")
+    # Validate exactly the products that Julia reads, omitting the last factor.
+    strides = accumulate(Base.Checked.checked_mul, [1; values[1:end-1]])
+    mul = once!(id -> "$id(acc, x) = acc * x", ctx, :multiply)
+    scan(v) = "scan($mul, 1, cat([1], $v)[indicesof($v)])"
+    # All rows of an enclosing plate share the same strides.
+    code = if haskey(ctx, :cell) && haskey(ctx.cell.shared, x)
+        actual = "[$(scan(ctx.cell.shared[x]))]"
+        slot = findfirst(==(actual), ctx.cell.actual)
+        slot === nothing && (slot = length(push!(ctx.cell.actual, actual)))
+        "arg$slot"
+    else
+        scan(x)
+    end
+    y = Term(code, Int, x.n, extrema(strides))
+    ctx.indices[y] = strides
+    mapped(y, true)
+end
+
 # The range start:stop in a cell, if `stop` is the length of a vector of the cell,
 # or a fixed number less, as in 1:(length(v) - 1).
 # The number of all positions follows from array sizes only if no range is empty.
@@ -194,11 +228,17 @@ function cell_range!(ctx, start, stop)
     layout, less = get(ctx.layouts, stop, nothing), 0
     if layout === nothing
         source = get(ctx.values, mapped(stop, false), nothing)
-        source isa Deferred && source.f === (-) && length(source.args) == 2 || return nothing
+        source isa Deferred && length(source.args) == 2 || return nothing
+        source.f === (*) && start.code == "1" && return matrix_positions!(ctx, source.args...)
+        source.f === (-) || return nothing
         n, k = source.args
         layout = get(ctx.layouts, n, nothing)
         literal(k) && k.bounds !== nothing && first(k.bounds) >= 0 || return nothing
         less = first(k.bounds)
+        if layout === nothing && less == 1 && start.code == "1" && n.mapped &&
+           n.julia_type <: AbstractUnitRange{Int} && counts_to(n, n.n)
+            return PrefixIndices(n.n)
+        end
     end
     layout === nothing && return nothing
     literal(start) && start.element === Int && start.bounds !== nothing || return nothing
@@ -237,7 +277,9 @@ function cell_length(ctx, x::Union{Term,CellInput{Vector{Int}},CellValues})
     n = cell_length(layout)
     # A vector of this length in each cell has the same cells.
     ctx.layouts[n] = layout
-    n
+    # In a longer inner plate the remainder modulo this length indexes
+    # the outer vector. Its bounds have to hold in each cell separately.
+    know!(ctx, n, layout.lengths)
 end
 cell_length(ctx, x::BlockMap) = cell_length(ctx, first(block_views(x)))
 function cell_length(ctx, x::BlockViews)
@@ -534,6 +576,10 @@ function cell_broadcast!(ctx, f, args)
     layout = common_layout(ctx, args)
     parts = map(args) do a
         a isa Term && a.element === Float64 && a.n === nothing && return a
+        # A shared vector, e.g. the weights of a sum, starts again
+        # at the first entry of each cell.
+        is_vector(a) && a.element === Float64 &&
+            return mapped(repeated_entries!(ctx, layout, a), false)
         entry_column(ctx, layout, a, false)
     end
     real_entries(scalar!(ctx, f, parts; broadcast=true), layout)
@@ -644,10 +690,17 @@ function cell_vcat!(ctx, args)
 end
 
 function cell_call!(ctx, f, args, broadcast)
-    # An inner plate reads such a vector by position. Any other use needs it whole.
+    # An inner plate can read a vector by position and ask its length.
+    !broadcast && f === length && length(args) == 1 && only(args) isa CellReads &&
+        return selected_lengths!(ctx, only(args))
     any(x -> x isa CellReads, args) && !(f === getindex || f === RK._readonly_gather) &&
         throw(NeedsWholeCell())
     if !broadcast
+        if length(args) == 1
+            x = only(args)
+            f === prod && x isa IntegerPrefixes && return prefix_products!(ctx, x)
+            f === isempty && x isa CellSeries && x.n > 0 && return Term("false", Bool)
+        end
         if f === length && length(args) == 1
             x = only(args)
             x isa Union{CellInput{Vector{Int}},CellValues,BlockColumn} && x.mapped &&
@@ -657,9 +710,13 @@ function cell_call!(ctx, f, args, broadcast)
             return cell_fold!(ctx, f, cell_values!(ctx, only(args)))
         (f === vcat || f === RK._native_vcat) && any(x -> is_cell_vector(x) || is_cell_column(x), args) &&
             return any(is_cell_column, args) ? join_columns!(ctx, args) : cell_vcat!(ctx, args)
-        f === vec && length(args) == 1 && only(args) isa Union{CellSeries,BlockColumn} && return only(args)
-        f === vec && length(args) == 1 && only(args) isa CellInput && !only(args).mapped &&
-            return only(args)
+        if f === vec && length(args) == 1
+            # The column itself is a vector. Keep its blocks and their bounds
+            # until the cell selects one of them.
+            x = only(args)
+            x isa Union{CellSeries,IndexSeries,BlockColumn} && return x
+            x isa CellInput && !x.mapped && return x
+        end
         (f === getindex || f === RK._readonly_gather) && length(args) == 2 &&
             return read_index(ctx, args...)
         if f === view && length(args) == 2 && args[2] isa BlockSelection
@@ -699,7 +756,7 @@ function position_read(ctx, x::CellReads, i)
     # The inner plate steps through the vector itself. Equal lengths would not
     # show that, for they can differ at the next binding.
     !(x.vector isa BlockColumn) && cell_layout(ctx, x.vector).record == x.layout.record &&
-        i.code == entry_places!(ctx, x.layout) &&
+        x.cells == entry_cells!(ctx, x.layout) && i.code == entry_places!(ctx, x.layout) &&
         return Term(cell_entries(ctx, x.layout, x.vector), Float64, n, nothing, true)
     mapped(cell_reads(ctx, x.vector, x.cells, i.code, n), true)
 end
@@ -749,6 +806,69 @@ function inner_cells!(ctx, r, args, shared)
     y isa Term && y.mapped && y.n == n && y.element === Float64 ||
         unsupported("ragged inner result axis")
     CellValues(y.code, layout)
+end
+
+# The inner index of a comprehension selects a vector from a shared
+# column, possibly many times. Keep the indices until a scalar read,
+# without making another copy of each selected vector.
+struct CapturedColumn <: CellOperand
+    column::Union{Term,CellValues,BlockColumn}
+    layout::CellLayout
+end
+function read_index(ctx, x::CapturedColumn, i)
+    a = x.column
+    scalar_index(i) && i.mapped || unsupported("expected one vector index per entry")
+    ids = known(ctx, i)
+    ids isa Int && (ids = fill(ids, i.n))
+    ids isa AbstractVector{Int} && length(ids) == i.n && all(j -> 1 <= j <= a.n, ids) ||
+        unsupported("index outside a captured vector of vectors")
+    CellReads(a, cell_lengths(ctx, a), x.layout, i.code, ids)
+end
+function selected_lengths!(ctx, x::CellReads)
+    layout = cell_layout(ctx, x.vector)
+    widths = x.lengths[x.ids]
+    n = Term("$(cell_length(layout))[$(x.cells)]", Int, length(widths), extrema(widths), true)
+    know!(ctx, n, widths)
+end
+
+# A runtime kernel definition records the function of a comprehension
+# as a lambda with named captures. Read those in the enclosing cell,
+# then bind them under the names of the recorded body on the entry axis.
+# The capture record can hold a function. It never becomes a FlatPPL tuple.
+function collect_entries!(ctx, gen, lower)
+    Meta.isexpr(gen, :call, 3) && gen.args[1] === GlobalRef(Base, :Generator) || return nothing
+    f, domain = gen.args[2:3]
+    Meta.isexpr(f, :call) && first(f.args) === GlobalRef(RK, :_KernelSource) || return nothing
+    closure = RK.Emission.recorded_lambda((m...) -> unsupported(string(m...)), f.args[2:end])
+    closure === nothing && return nothing
+    lambda, refs, mod = closure
+    length(lambda.args[1].args) == 1 || unsupported("expected one comprehension variable")
+    captured = map(lower, refs)
+    over = lower(domain)
+    is_vector(over) && over.element === Int && over.n > 0 ||
+        unsupported("a comprehension needs one nonempty integer axis")
+    cell = findfirst(is_cell_scalar, captured)
+    cell === nothing && throw(NeedsWholeCell())
+    outer = captured[cell]
+    record = "$(equal_segments!(ctx))(lengthof($(cell_axis(outer))), lengthof($over))"
+    layout = CellLayout(record, fill(over.n, outer.n), false, true)
+    vars = Dict{Symbol,Any}()
+    for (name, a) in pairs(captured)
+        vars[name] = if is_cell_scalar(a)
+            entry_column(ctx, layout, a, true)
+        elseif a isa Union{Term,CellValues,BlockColumn} && is_cell_column(a)
+            CapturedColumn(a, layout)
+        elseif !in_cell(a)
+            a
+        else
+            unsupported("unsupported capture in a comprehension")
+        end
+    end
+    vars[only(lambda.args[1].args)] = repeated_entries!(ctx, layout, over)
+    y = expr!(ctx, typed_locals(lambda.args[2]), vars, mod, (;))
+    y isa Term && y.mapped && y.n == entry_count(layout) ||
+        unsupported("expected one value per entry of a comprehension")
+    real_entries(y, layout)
 end
 
 # A plate is first written as one expression over the columns of its cells. Some

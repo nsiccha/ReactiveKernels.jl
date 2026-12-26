@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.379
+## 0.2.384
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
@@ -142,6 +142,56 @@ are recorded in the git history only.
   that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.383
+
+- The compiled code of the JAX printer survives loading SparseArrays, StaticArrays,
+  CategoricalArrays, DataStructures, JSON or ReactiveKernelMethods, and a package
+  that compares its own type with a `Symbol`, as NLopt does. ReactiveKernelMethods
+  compiles its NUTS code in advance, where its preference `nuts_workload` is on. The
+  first JAX text of that sampler then takes 5.4 s instead of about 50 s with those
+  five packages loaded, and 1.5 s without them. ReactiveKernels itself compiles no
+  JAX text in advance, and the first one of a small kernel still takes 50 s. No
+  generated text changes.
+- The compiled code of the C++ printer also survives the methods that JSON and
+  DataStructures add to `lastindex`, `append!`, `resize!`, `keys` and
+  `IteratorSize`. In 0.2.287 it survived only those for `zip` and `foreach`.
+
+## 0.2.382
+
+- `writes_directly(write!)` tells whether a writer from `prepare_into` can
+  fill a matching dense array in one pass without an intermediate array or
+  a final copy. The query uses the prepared input types and runs no kernel.
+
+## 0.2.381
+
+- **Fixed, wrong results:** the slope of `rk_symmetric_eigvals(A)` and `rk_symmetric_eigvecs(A)`
+  is right where only the upper triangle of `A` depends on what is differentiated. Both
+  functions read only that triangle, but their rules gave the slope of a matrix whose two
+  triangles move together. With `S = triu(X .* q) + X` for a symmetric 3 × 3 matrix `X`, the
+  slope of a weighted sum of the eigenvalues was 10.5527 where differences give 11.0189, without an
+  error. A direction in forward mode counts by its upper triangle as well.
+  **Breaking** for code that reads the slope of `A` itself: it need no longer be symmetric. An
+  entry above the diagonal has the slope of both places it stands for, twice the old number, and
+  an entry below has zero, as JAX gives for `eigvals(Symmetric(A))`. With
+  `A = [2.0 0.4; 0.4 1.0]`, `reverse_cut(rk_symmetric_eigvals, Val(1), A, [1.0, 3.0])` held
+  `[2.7809 0.6247; 0.6247 1.2191]` and holds `[2.7809 1.2494; 0.0 1.2191]`. `(G + G') / 2` of
+  the new slope `G` is the old one. A slope with respect to the parameters of a symmetric matrix,
+  as a covariance, stays as it was.
+
+## 0.2.380
+
+- **Fixed:** `jax_requirements` and the import message of a checked module
+  now name a JAX revision that accepts a batched `while_loop` with checks
+  outside the loop. This lets a Gamma CDF converge separately for each row
+  while the density still rejects invalid parameters. `jax_requirements`
+  recognizes the import guard even when a saved module names an older revision.
+
+## 0.2.379
+
+- ReactiveKernelsFlatPPL 0.1.16 translates helpers that define functions of their own, as in
+  `(v -> a * v).(x)`. It needs this version, whose reader of plain Julia helpers can hand such
+  a function on. No other export changes.
 
 ## 0.2.378
 

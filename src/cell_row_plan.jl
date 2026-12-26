@@ -18,7 +18,7 @@ _readable_callee(::_CellSum) = :partition_sum
 _readable_callee(op::_CellProducer) = _readable_callee(op.recipe.op)
 const _PartitionOps = Union{_PartitionTable,_PartitionOrder,_PartitionCells,_PartitionLabel,_PartitionLanes,_PartitionLane}
 
-_has_plate_cells(p) = any(r -> r.op isa _AuthoredPlateCellOp, p.recipes)
+_has_plate_cells(p) = _any_of(r -> r.op isa _AuthoredPlateCellOp, p.recipes)
 
 # An index the cell passes write into a plan (the 3 of `x[3]`, the one-row axis
 # `1:1`) is part of the program: the targets read it as that literal. `given`

@@ -95,8 +95,8 @@ function _host_dict(ctx::_JaxContext, T::Type, x::_PyVal)
         converted = _host_convert(ctx, code, S, D)
         D <: Number && !(S <: D) ? _host_dtype(D) * "(" * converted * ")" : converted
     end
-    k = convert_element(key, fieldtype(E, 1), Base.keytype(R))
-    v = convert_element(value, fieldtype(E, 2), Base.valtype(R))
+    k = convert_element(key, fieldtype(E, 1), _runtime_call(Base.keytype, R))
+    v = convert_element(value, fieldtype(E, 2), _runtime_call(Base.valtype, R))
     name = _jax_module_helper!(ctx.mod, "_RKDict", _HOST_DICT)
     _PyVal(name * "((" * k * ", " * v * ") for " * key * ", " * value *
            " in " * iterable * ")", R, true)
@@ -254,7 +254,7 @@ function _host_sort_projection(ex, parameter::Symbol, T)
         parts = filter(x -> !(x isa LineNumberNode), ex.args)
         return length(parts) == 1 ? _host_sort_projection(only(parts), parameter, T) : nothing
     elseif ex.head === :tuple
-        fields = [_host_sort_projection(x, parameter, T) for x in ex.args]
+        fields = Any[_host_sort_projection(x, parameter, T) for x in ex.args]
         return all(x -> x isa Type, fields) ? Tuple{fields...} : nothing
     elseif ex.head === :ref && length(ex.args) == 2
         row = _host_sort_projection(ex.args[1], parameter, T)

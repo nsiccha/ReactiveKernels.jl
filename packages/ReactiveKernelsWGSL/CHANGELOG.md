@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- With SpecialFunctions 2.6.1 or later, shaders can use `loggamma`,
+  `logabsgamma` and `rk_logbesselix` on `Float64` inputs, including inside a
+  `plate`. The paired-precision shader for a plate of Bessel weights ran on
+  NVIDIA hardware, but Chrome's software device (SwiftShader) crashed while
+  compiling it. The default single-precision shader ran on SwiftShader.
+
 ## 0.1.0
 
 - The WebGPU generator's files, which were in ReactiveKernels, are this package:
