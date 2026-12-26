@@ -1,0 +1,109 @@
+# The tests the JAX move can affect, on GitHub's runners (`kb-ci-test`). Not landed.
+name: Test a commit
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+  actions: write       # let julia-actions/cache evict its own caches
+env:
+  JULIA_CPU_TARGET: 'haswell,-rdrnd'   # compiled packages load on every x86 runner
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  package:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: 'JAX 1', files: 'ReactiveKernelsJAX test_jax_array_lists.jl test_jax_mixed_cell_data.jl test_jax_prepared_scalar_types.jl test_jax_static_host_leaves.jl test_jax_named_helpers.jl test_jax_permutations.jl test_jax_join.jl test_jax_ragged_storage.jl test_jax_cell_products.jl test_jax_table_expm.jl test_jax_host_arguments.jl test_jax_products.jl test_jax_fma.jl test_jax_columns.jl test_jax_event_rounds.jl test_jax_requested_records.jl test_jax_padded_fields.jl test_jax_nested_source_ops.jl test_jax_collection_loops.jl test_jax_derivative_rules.jl test_jax_generator_ranges.jl test_jax_plate_cell.jl test_jax_joined_rows.jl test_jax_tuple_fold.jl' }
+          - { part: 'JAX 2', files: 'ReactiveKernelsJAX test_jax_dotted_stores.jl test_jax_static_guards.jl test_jax_mapped_entries.jl test_jax_char.jl test_jax_changed_lengths.jl test_jax_repeat.jl test_jax_allocations.jl test_jax_shared_lengths.jl test_jax_range_widths.jl test_jax_layout.jl test_jax_lambdas.jl test_jax_row_products.jl test_jax_shifts.jl test_jax_data_ranges.jl test_jax_prepared_indices.jl test_jax_grouped_rowdot.jl test_jax_full_cells.jl test_jax_source_control.jl test_jax_independent_maps.jl test_jax_rule_guards.jl test_jax_eachindex.jl test_jax_row_matrices.jl test_jax_named_conditions.jl test_procedure_table.jl' }
+          - { part: 'JAX 3', files: 'ReactiveKernelsJAX test_jax_source.jl test_jax_static_fields.jl test_jax_named_ranges.jl test_jax_cholesky.jl test_jax_static_callee.jl test_jax_scalar_rules.jl test_jax_early_returns.jl test_jax_row_scalar_lanes.jl test_jax_index_ranges.jl test_jax_elementwise.jl test_jax_host_constructs.jl test_jax_constant_preparation.jl test_jax_float_mixtures.jl test_jax_oneto.jl test_jax_index_arrays.jl test_jax_checks.jl test_jax_scaled_lengths.jl test_jax_helper_values.jl test_jax_independent_steps.jl test_jax_rule_host.jl test_jax_get.jl test_jax_masks.jl test_jax_row_statements.jl test_procedure_jax.jl' }
+          - { part: 'JAX 4', files: 'ReactiveKernelsJAX test_jax_packed_matrices.jl test_jax_static_broadcast.jl test_jax_prepared_masks.jl test_jax_symmetric_eigen.jl test_jax_specialfunctions.jl test_jax_rule_static_integers.jl test_jax_slot_buffers.jl test_jax_checked_row_sums.jl test_jax_view_loops.jl test_jax_captured_records.jl test_jax_host_stores.jl test_jax_record_plates.jl test_jax_float_type.jl test_jax_empty_axes.jl test_jax_indexed_gather.jl test_jax_input_checks.jl test_jax_padded_loops.jl test_jax_prepared_children.jl test_jax_recurring_steps.jl test_jax_value_ports.jl test_jax_first_last.jl test_jax_bool_arithmetic.jl test_jax_data_parts.jl test_procedure_jax_source.jl' }
+          - { part: 'JAX 5', files: 'ReactiveKernelsJAX test_jax_padded_matrix_gathers.jl test_jax_record_inputs.jl test_jax_prepared_scalars.jl test_jax_qr.jl test_jax_statistics.jl test_jax_guarded_scalars.jl test_jax_keep.jl test_jax_ragged_vcat.jl test_jax_flat_provenance.jl test_jax_tuple_writes.jl test_jax_host_collections.jl test_jax_record_selection.jl test_jax_random_float32.jl test_jax_scan_bounds.jl test_jax_prepared_data.jl test_jax_in_band_checks.jl test_jax_names.jl test_jax_loop_checks.jl test_jax_matrix_entries.jl test_jax_comprehension_names.jl test_jax_padded_broadcasts.jl test_jax_julia_results.jl test_jax_padded_ranges.jl test_jax_matvec.jl' }
+          - { part: 'JAX 6', files: 'ReactiveKernelsJAX test_jax_packed_row_gathers.jl test_jax_record_rows.jl test_jax_record_scalars.jl test_jax_module_doc.jl test_jax_search.jl test_jax_guarded_log_scales.jl test_jax_empty_plate.jl test_jax_type_broadcast.jl test_jax_nested_inputs.jl test_jax_argument_writes.jl test_jax_host_records.jl test_jax_empty_records.jl test_jax_static_conversions.jl test_jax_scan_fixed_work.jl test_jax_shared_record_reads.jl test_jax_checkify_checks.jl test_jax_helper_names.jl test_jax_gathered_checks.jl test_jax_tuple_splats.jl test_jax_collect_generator.jl test_jax_second_names.jl test_jax_local_functions.jl test_jax_guarded_rows.jl' }
+          - { part: 'JAX 7', files: 'ReactiveKernelsJAX test_jax_padded_hcat.jl test_jax_nested_rows.jl test_jax_mixed_records.jl test_jax_shared.jl test_jax_argmax.jl test_jax_shared_normalizers.jl test_jax_lane_partition.jl test_jax_dot.jl test_jax_translations.jl test_jax_type_checks.jl test_jax_host_missing.jl test_jax_mapped_records.jl test_jax_typed_stores.jl test_jax_scan_plate_reads.jl test_jax_scan_row_inputs.jl test_jax_checked_rules.jl test_jax_branch_forms.jl test_jax_loop_exits.jl test_jax_optional.jl test_jax_product_comprehensions.jl test_jax_positions.jl test_jax_typed_locals.jl test_jax_checked_conversions.jl' }
+          - { part: 'JAX 8', files: 'ReactiveKernelsJAX test_jax_padded_vcat.jl test_jax_row_broadcasts.jl test_jax_plate_destructuring.jl test_jax_ode_unloaded.jl test_jax_static_inputs.jl test_jax_shared_softplus.jl test_jax_ragged_lanes.jl test_jax_matrix_products.jl test_jax_guarded_expm.jl test_jax_zero_predicates.jl test_jax_categorical_labels.jl test_jax_vec_records.jl test_jax_outputs.jl test_jax_chain_rows.jl test_jax_declared_subject_walk.jl test_jax_history.jl test_jax_branch_locals.jl test_jax_triton.jl test_jax_polynomial.jl test_jax_filtered_generators.jl test_jax_plate_broadcast.jl test_jax_empty_generators.jl test_jax_integer_data.jl' }
+          - { part: 'distributions', files: 'ReactiveKernelsDistributionKernels test_beta_binomial_jax.jl test_chinese_restaurant_process.jl test_distribution_parameter_failure.jl test_gamma_increments.jl test_nb2_real_observations.jl test_straight_rule_graphs.jl' }
+          - { part: 'ODE', files: 'ReactiveKernelsPPLExamples test_jax_ode.jl' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.10'
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Boost and JAX for the tests that run generated code
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --quiet libboost-dev
+          python -m pip install -q "jaxlib==0.12.2" "scipy==1.18.1" "diffrax==0.7.2" \
+            "jax @ git+https://github.com/nsiccha/jax@d9060efacb6acdeebb650b6a57f6eb9b34c3f1e4"
+          python -c "from jax.experimental import checkify; checkify.Error.has_error"
+          echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - run: julia --startup-file=no --project=packages packages/setup.jl
+      - run: julia --startup-file=no --project=packages packages/test.jl ${{ matrix.files }}
+  core:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: 'core 1', files: 'test_alias_runtime_emission.jl test_backend_plan_rules.jl test_cpp_base_operations.jl test_derivative_kernels.jl test_factorization_failure.jl test_jax_plate_partition.jl test_julia_syntax_exports.jl test_kernel_transform_table.jl test_loop_iterations.jl test_nested_records.jl test_order_statistics.jl test_procedure_batched.jl test_procedure_kernels_printed.jl test_random.jl test_runtime_definition.jl test_traceable_endpoints.jl test_value_and_gradient.jl test_rk_repository_module.jl' }
+          - { part: 'core 2', files: 'test_backend_arithmetic_parity.jl test_backend_zero_axis_plate.jl test_cpp_fft.jl test_emission.jl test_gamma_incomplete_rules.jl test_jax_seldom.jl test_kernel_construction.jl test_local_function_defaults.jl test_loop_variables.jl test_nonallocating_nested_products.jl test_plate_fold_reductions.jl test_procedure_drivers.jl test_procedure_targets.jl test_record_input.jl test_runtime_helper_exports.jl test_traceable_keywords.jl test_changelog.jl' }
+          - { part: 'core 3', files: 'test_backend_declarations.jl test_composition_cse.jl test_czt_compiler_records.jl test_exported_structs.jl test_identity_matrix.jl test_jax_world_age.jl test_kernel_object_values.jl test_logbesselix.jl test_named_tuple_assignments.jl test_only_source.jl test_plate_invariant_hoisting.jl test_procedure_kernels.jl test_procedure_together.jl test_recursive_helpers.jl test_structured_child_calls.jl test_try_factorizations.jl test_package_boundary.jl' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.10'
+      - uses: julia-actions/cache@v3
+        with:
+          include-matrix: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Boost and JAX for the tests that run generated code
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --quiet libboost-dev
+          python -m pip install -q "jaxlib==0.12.2" "scipy==1.18.1" "diffrax==0.7.2" \
+            "jax @ git+https://github.com/nsiccha/jax@d9060efacb6acdeebb650b6a57f6eb9b34c3f1e4"
+          python -c "from jax.experimental import checkify; checkify.Error.has_error"
+          echo "RK_JAX_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+          echo "JULIA_PROJECT=$RUNNER_TEMP/environment" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/environment"
+      - run: julia --startup-file=no .github/ci-test/environment.jl
+      - run: julia --startup-file=no test/runtests.jl ${{ matrix.files }}
+  loading:
+    name: type piracy
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.10'
+      - uses: julia-actions/cache@v3
+      - run: julia --startup-file=no --project=packages packages/setup.jl
+      - run: julia --startup-file=no --project=packages packages/test_piracies.jl
+  docs:
+    name: documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.10'
+      - uses: julia-actions/cache@v3
+      - run: julia --startup-file=no --project=docs -e 'using Pkg; Pkg.instantiate()'
+      - run: julia --startup-file=no --project=docs .github/ci-test/files.jl .github/ci-test/docnames_jax.jl .github/ci-test/docscheck.jl .github/ci-test/docpages_jax.jl
