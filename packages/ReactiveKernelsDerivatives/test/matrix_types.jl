@@ -407,7 +407,7 @@ end
     end
     # Also where the question stands in an arm or in a loop, and the check before it, and for a tuple that holds the matrix.
     asked = "(X isa Symmetric ? 5.0 : 2.0) * q[1]"
-    for line in ("q[1] > 0 ? $asked : q[2]", "q[1] > 0 ? (q[2] > 0 ? $asked : 1.0) : q[2]", "s = 0.0; for k in 1:2; s += $asked; end; s", "s = 0.0; Y = X; for k in 1:2; s += (Y isa Symmetric ? 5.0 : 2.0) * q[1]; Y = Y'; end; s",
+    for line in ("q[1] > 0 ? $asked : q[2]", "q[1] > 0 ? (q[2] > 0 ? $asked : 1.0) : q[2]", "s = 0.0; for k in 1:2; s += $asked; end; s", "s = 0.0; Y = X; for k in 1:2; s += (Y isa Symmetric ? 5.0 : 2.0) * q[1]; Y = 2.0 * Y; end; s",
             "(X, q[1]) isa Tuple ? 5.0 * q[1] : q[1]", "q[1] > 0 ? ((X, q[1]) isa Tuple ? 5.0 * q[1] : q[1]) : q[2]")
         f = Base.invokelatest(prepare, gradient_in_kinds("X = begin; q[1] > 5 || throw(DomainError(q[1])); 2.0 * S; end; $line"))
         @test_throws DomainError Base.invokelatest(f, KIND_ARGUMENTS...)
