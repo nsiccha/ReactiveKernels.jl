@@ -44,7 +44,7 @@ is_group(x) = x isa Group || is_converted(x)
 is_converted(x::Term) = isconcretetype(x.julia_type) &&
     (x.n === nothing ? !(x.julia_type <: AbstractArray || x.julia_type === x.element) :
                        !(x.julia_type <: AbstractArray))
-is_converted(x::MatrixTerm) = isconcretetype(x.julia_type) && !(x.julia_type <: AbstractArray)
+is_converted(x::Union{MatrixTerm,DiscreteMatrix}) = isconcretetype(x.julia_type) && !(x.julia_type <: AbstractArray)
 is_converted(x) = false
 # FlatPPL reserves these four words. Its other names are free as fields.
 has_field_name(name) = occursin(r"^[A-Za-z_][A-Za-z0-9_]*\z", String(name)) &&
@@ -86,6 +86,7 @@ function bind_input!(ctx, code, x, y=_flatppl_input(x); fixed=false)
         unsupported("ReactiveKernelsFlatPPL.translate_input returned a $(typeof(y)) for a $(typeof(x)) with other entries")
     param = typed(input(code, y), typeof(x))
     y isa Vector{Int} && (ctx.indices[param] = y)
+    y isa Matrix{Int} && (ctx.indices[param.values] = vec(y))
     y isa Union{Bool,Vector{Bool},BitVector} && know!(ctx, param, y)
     y isa Vector{Vector{Float64}} && (ctx.lengths[param] = length.(y))
     fixed && y isa Union{Float64,Vector{Float64}} && know!(ctx, param, y)

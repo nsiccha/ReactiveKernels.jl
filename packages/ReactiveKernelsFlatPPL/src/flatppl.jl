@@ -107,8 +107,9 @@ end
 
 # Integers or flags over the axes of a matrix, such as the column numbers
 # reshape(eachindex(x), 1, :) beside the row numbers eachindex(x), or a
-# comparison of the two. `values` holds the type and range of the entries. For a
-# reshaped index vector it is that vector, whose entries check a later gather.
+# comparison of the two. `values` holds the type and range of the entries.
+# A reshaped vector keeps its own expression. A matrix input uses the matrix
+# name until a call to vec asks for the entries in column order.
 struct DiscreteMatrix
     code::String
     rows::Int
@@ -117,6 +118,7 @@ struct DiscreteMatrix
     values::Term
 end
 Base.print(io::IO, x::DiscreteMatrix) = print(io, x.code)
+input(code, data::Matrix{Int}) = DiscreteMatrix(code, size(data)..., typeof(data), input(code, vec(data)))
 
 function packed_matrix(ctx, x, rows, cols)
     x isa Term && x.element in (Float64, Int) && x.n !== nothing && !x.mapped ||
@@ -651,7 +653,7 @@ function call!(ctx, f, args; broadcast=false)
     if any(x -> x isa DiscreteMatrix, args)
         broadcast && return matrix_broadcast!(ctx, f, args)
         x = first(args)
-        f === vec && x isa DiscreteMatrix && x.values.code != x.code && return x.values
+        f === vec && length(args) == 1 && x.values.element === Int && return column_major!(ctx, x)
         unsupported("operation $f on a matrix of integers or flags")
     end
     if any(x -> x isa MatrixTerm, args)
@@ -1759,7 +1761,7 @@ end
 function scan_argument!(ctx, inner, x::DiscreteMatrix, name, whole)
     whole || unsupported("a plate whose cells need whole arrays must iterate over vectors")
     push!(inner.cell.actual, "[$(x.code)]")
-    values = x.values.code == x.code ? rename(x.values, name) :
+    values = x.values.code == x.code ? formal_arg(ctx, inner, x.values, name) :
         scan_argument!(ctx, inner, x.values, "arg$(length(inner.cell.actual)+1)", whole)
     DiscreteMatrix(name, x.rows, x.cols, x.julia_type, values)
 end
@@ -2113,7 +2115,7 @@ function emit(plan::RK.Plan, inputs, name; fixed=(), nonnegative=())
             real && all(>=(0), x) || unsupported("$(v.name) is not a real input that is never negative")
             nonnegative!(ctx, param)
         end
-        v.name in fixed && !(real || param isa Union{Group,Tuple} || x isa Union{Int,Bool,AbstractVector{Bool},Vector{Int}}) &&
+        v.name in fixed && !(real || param isa Union{Group,Tuple} || x isa Union{Int,Bool,AbstractVector{Bool},VecOrMat{Int}}) &&
             unsupported("$(v.name) is not a real number or vector, so it cannot be fixed")
         param
     end
@@ -2159,8 +2161,9 @@ using ._FlatPPL: _flatppl_function_call, _flatppl_valid_in_arm, _flatppl_element
 
 Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
-scalars, nonempty vectors of those types and nonempty `Matrix{Float64}`
-inputs. Supply a scalar `Bool` for an eager `ifelse` flag, or a vector of
+scalars, nonempty vectors or nonempty matrices of those types.
+An integer matrix can supply a plate's indices or the positions in
+`x[vec(idx)]`. Supply a scalar `Bool` for an eager `ifelse` flag, or a vector of
 them for one flag per cell. An input whose type has one value, such as
 `Val(:exp)`, selects a method and is not listed in `src.inputs`. For a
 matrix product use a `Vector{Float64}` or a matrix. Bind again for
