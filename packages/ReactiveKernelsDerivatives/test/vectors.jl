@@ -893,10 +893,12 @@ handed_back(x) = x
     end
     lp::Float64 = s + sum(w)
 end
+# Written as `(w, 1.0)[1]`, `@kernel` refuses it itself.
+first_part(x) = x[1]
 @kernel another_statements_part(q::V) = begin
     w = q .* 2.0
     s::Float64 = begin
-        v = (w, 1.0)[1]
+        v = first_part((w, 1.0))
         v[1] = q[1]
         sum(v)
     end
