@@ -102,7 +102,10 @@ Where the slope of a function is infinite or undefined at a single point and Enz
 gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its operands
 are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`, `acosh` and
 `pow` of NaNMath. So `sqrt(q[1])` at 0 has the slope 0 where the true one is infinite,
-and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1.
+and `sqrt(q[1])^2` at 0 has the slope 0 where the true one is 1. This is what Enzyme's
+development line gives (`dogfood`, 0.13.228). The released Enzyme 0.13.233 gives other
+numbers at `x = 0`: `NaN` for `xlogx(x)` and for `x^k` with `k = 0`, also with `pow` of
+NaNMath, and 1 for `hypot(x, 2x)` in 64 bits.
 
 Where several entries are equal to the `maximum`, the first of them has its slope, and
 where several are equal to the `minimum`, the last, as with Enzyme.

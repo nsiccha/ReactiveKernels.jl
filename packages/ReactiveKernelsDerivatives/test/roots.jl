@@ -1,9 +1,12 @@
 # `sqrt` at exactly 0, `acosh` at exactly 1 and others: the value is finite, and the slope
-# is infinite or undefined. Such an entry adds 0 to the gradient, as in Enzyme.
+# is infinite or undefined. Such an entry adds 0 to the gradient, as in Enzyme's `dogfood`
+# line. Registered Enzyme 0.13.233 gives another number for `hypot` and `xlogx` at 0 and for
+# `0^0`: the numbers here are held against the table and Enzyme against them.
 
 using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
 isdefined(@__MODULE__, :rk_wgsl_available) || include(joinpath(pkgdir(ReactiveKernels), "test", "wgsl_chrome.jl"))
 
 module Roots
@@ -159,7 +162,8 @@ slope_at(f, args...) = (r = f(args...); (r[1], only(r[2])))
     value, slope = slope_at(prepare(g), q, l, w)
     @test slope isa T && isapprox(slope, expected; rtol = 8eps(T))
     theirs = slope_at(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), q, l, w)
-    @test value == theirs[1] && isapprox(slope, theirs[2]; rtol = 8eps(T))
+    @test value == theirs[1]
+    like_enzyme(([slope],), ([theirs[2]],), ([T(expected)],); tolerance = 8eps(T), size_of = x -> abs.(x))
     if T === Float64
         # From above, where every root exists.
         f, h = prepare(kernel; want = :lp), 1e-7
@@ -193,7 +197,10 @@ end
     kernel, zeros_ = roots(name, T), (T[0], T[0], T[0])
     value, slope = slope_at(prepare(gradient_kernel(kernel; active = :q)), zeros_...)
     @test value === prepare(kernel; want = :lp)(zeros_...) && slope === zero(T)
-    @test slope_at(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), zeros_...) == (value, slope)
+    theirs = slope_at(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp), zeros_...)
+    @test theirs[1] == value
+    # 0 is the rule here and not the true slope, which the table names.
+    like_enzyme(([slope],), ([theirs[2]],), ([zero(T)],); tolerance = 0)
 end
 
 @testset "an author's own function of the same name: $name" for (name, q, expected) in (
@@ -220,7 +227,9 @@ end
         lp::Float64 = log(hypot(q[1], q[1]))
     end
     @test isnan(last(slope_at(prepare(gradient_kernel(outside; active = :q)), [0.0])))
-    @test isnan(last(slope_at(ad_value_and_gradient_kernel(outside, AutoEnzyme(); active = :q, want = :lp), [0.0])))
+    theirs = last(slope_at(ad_value_and_gradient_kernel(outside, AutoEnzyme(); active = :q, want = :lp), [0.0]))
+    # `like_enzyme` compares numbers, and `NaN` is none.
+    isnan(theirs) ? (@test true) : (println("  Enzyme gives ", theirs, " for `log(hypot(q, q))` at 0, not NaN"); @test_broken false)
 end
 
 @testset "the 0 is chosen where the loop runs, without a call" begin

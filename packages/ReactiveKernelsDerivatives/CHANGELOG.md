@@ -369,7 +369,8 @@
   one `l` is 0. Where the slope of a root is summed, its last digits can change. With 10
   rows the choice takes 3 to 4 ns: the gradients of `sum(sqrt.(q[1]^2 .* x .^ 2))` and
   of the length of a vector took about a tenth longer there, and as long as before with
-  1,000.
+  1,000. "Enzyme" is its development line here, `dogfood` 0.13.228: the released 0.13.233
+  gives `NaN` at `x = 0` for `xlogx(x)` and for `x^k` with `k = 0`, and 1 for `hypot(x, 2x)`.
 - The slope of `x^k` in `x` is 0 for `k = 0`, also at `x = 0`, where it was `NaN`.
 - A call whose result nobody reads is refused if it could do something else, such
   as `push!`. One that can fail throws where the kernel throws, but an assignment that
