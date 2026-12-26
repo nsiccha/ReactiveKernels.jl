@@ -232,6 +232,8 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         dotted && refuse("the law `", head, "` with a dot")
         return law!(b, f, head, Any[lower!(b, s, a) for a in args], keywords, Any[lower!(b, s, a) for a in given])
     end
+    f === sum && !dotted && keywords == [:init] && length(args) in (1, 2) &&
+        return sum_from!(b, s, args, lower!(b, s, last(args)), lower!(b, s, only(given)))
     isempty(keywords) ||
         return with_keywords!(b, f, head, Any[lower!(b, s, a) for a in args], keywords, Any[lower!(b, s, a) for a in given], dotted)
     f isa LawMethod && return called_law!(b, f, Any[lower!(b, s, a) for a in args], dotted)

@@ -290,6 +290,23 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     last(finals)
 end
 
+# Julia adds `init` and the entries of a vector up from the first to the last, unlike `sum(x)`.
+# These names stand in no source.
+const SUMMED, ONE_ENTRY, SUM_SO_FAR = Symbol("all entries"), Symbol("one entry"), Symbol("sum so far")
+"`sum(x; init)` or `sum(f, x; init)` of the vector `x`, as a loop. `args` is `(x,)` or `(f, x)` as written."
+function sum_from!(b::Builder, s::Scope, args, x, init)
+    T = atom_type(b, x)
+    T <: Vector{<:Union{AbstractFloat,Int,UInt}} && is_number(atom_type(b, init)) ||
+        refuse("`sum` with `init` of a ", T, "; it is taken of a `Vector`")
+    types = length(args) == 1 ? Any[T] : Any[Core.Typeof(first(callee(b, s, args[1]))), T]
+    runs_an_own_method(b, sum, types) && refuse("`sum` with `init` runs a method of yours here, which the gradient does not take")
+    inside = copy(s)
+    inside.names[SUMMED], inside.names[SUM_SO_FAR] = x, init
+    entry = length(args) == 1 ? ONE_ENTRY : Expr(:call, args[1], ONE_ENTRY)
+    pass = Expr(:(=), SUM_SO_FAR, Expr(:call, GlobalRef(Base, :+), SUM_SO_FAR, entry))
+    region!(b, inside, Expr(:block, Expr(:for, Expr(:(=), ONE_ENTRY, SUMMED), pass), SUM_SO_FAR), [SUM_SO_FAR])
+end
+
 """
     loop!(body, builder, passes, bases, seeds) -> finals
 

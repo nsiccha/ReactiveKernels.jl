@@ -166,6 +166,16 @@ row!(:carried_range, passes(:(x = (1.0:n) ./ 2.0), :(i = 1:2), :(s += sum(exp.(-
 row!(:becomes_a_range, passes(:(x = zeros(n)), :(i = 1:2), :(s += sum(x) * sum(q); x = (1.0:n) .* i)), CARRIES_A_RANGE)
 row!(:carried_vector_of_a_range, passes(:(x = collect((1.0:n) ./ 2.0)), :(i = 1:2), :(s += sum(exp.(-(x ./ 0.0))) + sum(x) * sum(q); x = x .* 2.0)))
 
+# --- `sum` with `init`, which Julia adds up from the first entry to the last -----------------
+row!(:sum_from_a_number, :(sum(y; init = 0.1) * sum(q)))
+row!(:sum_in_its_order, :(sum([1.0e16; y; -1.0e16]; init = 1.0) * sum(q)))
+row!(:sum_by_a_size, :(begin z = q .* 2.0; sum(z) - sum(sqrt.(0.5 .+ collect(0:(length(z) - 2))); init = 0.0) end))
+row!(:sum_from_a_slope, :(sum(q .* 2.0; init = q[1]^2)))
+row!(:sum_of_a_function, :(sum(abs2, q; init = 1) * 2.0))
+row!(:sum_in_a_loop, passes(:(x = 0.0), :(v = y), :(s += sum(q .* v; init = 0.5)^2)))
+row!(:sum_of_bits, :(sum(y .> 0; init = 0) * sum(q)), "`sum` with `init` of a BitVector")
+row!(:sum_of_a_matrix, :(sum(q * q'; init = 0.0)), "`sum` with `init` of a Matrix")
+
 # --- assignments inside of others -----------------------------------------------------------
 row!(:value_before_its_type, :(begin a = (b::Float32 = q[1] / 3); s = 0.0; for i in 1:n; s += a * i; end; s + b * 0 end))
 row!(:index_set_on_the_right, :(begin z = zeros(3); i = 1; z[i] = (i = 2; q[1]); z[1] * 5 + z[2] * 7 end), "whose right side sets `i`")
@@ -241,6 +251,11 @@ Base.collect(x::Collected) = zeros(x.n)
         sum(y) * sum(q)
     end
 end
+twice(v) = 2v
+Base.sum(::typeof(twice), x::V; init = 0.0) = init
+@kernel sums_by_its_own(q::V) = begin
+    lp::Float64 = sum(twice, q; init = 1.0)
+end
 @kernel carries_its_own(q::V, x::Alike) = begin
     lp::Float64 = begin
         s = 0.0
@@ -310,6 +325,7 @@ end
     @test occursin("carries `x`, a", heads_message(() -> of(OwnMethods.carries_its_own)))
     @test prepare(extract(OwnMethods.fills_from_its_own; want = :lp))([2.0], OwnMethods.Collected(3)) == 18.0
     @test startswith(heads_message(() -> of(OwnMethods.fills_from_its_own)), "GradientError")
+    @test occursin("`sum` with `init` runs a method of yours", heads_message(() -> of(OwnMethods.sums_by_its_own)))
     # The documentation names this difference: the same value, of another type.
     ours, density = prepare(of(OwnMethods.total)), prepare(extract(OwnMethods.total; want = :lp))
     @test density([2.0], Float64[]) === 0 && ours([2.0], Float64[]) == (0.0, [0.0])

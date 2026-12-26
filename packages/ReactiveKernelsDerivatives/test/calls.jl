@@ -681,7 +681,7 @@ end
 
 @testset "calls: refused by name" begin
     @test_throws "`rand` reads none of them" gradient_kernel(In64.draws; active = :q)
-    @test_throws "`sum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
+    @test_throws "`maximum` with keyword arguments" gradient_kernel(In64.keyword_of_base; active = :q)
     @test_throws "`calls_itself` calls itself" gradient_kernel(In64.recursive; active = :q)
     @test_throws "`fills!` changes what it is given" gradient_kernel(In64.writes_an_array; active = :q)
     @test_throws "reads the bits" gradient_kernel(In64.reads_bits; active = :q)
