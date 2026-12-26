@@ -902,7 +902,7 @@ end
             (:scaled_add, hundredths, Hundredths(40), 1), (:float_mul, hundredths, Hundredths(40), 2),
             (:scaled_add, sloped, Sloped(1.5, 1.0), 2), (:scaled_add, Rational{Int8}[1//2, 3, 27], Rational{Int8}(1//2), 1),
             (:square, floats, 1.5, 2), (:dotted_square, floats, 1.5, 2), (:dotted_square, bytes, 1.5, 1),
-            (:scaled_add, Union{Missing,Float64}[0.5, -1.0, 2.0], 1.5, 2),
+            (:scaled_add, Union{Missing,Float64}[0.5, -1.0, 2.0], 1.5, 1),
             (:literal_factor, floats, 1.5, 2), (:three_factors, floats, 1.5, 2),
             (:literal_factor, bytes, 1.5, 1), (:three_factors, bytes, 1.5, 1), (:byte_constant, floats, 1.5, 1))
         spec = whole_kernel(name, x, s)
@@ -915,6 +915,8 @@ end
     summed(name) = Base.invokelatest(prepare, whole_kernel(name, x, s))
     @test summed(:common_factor)(x, reverse(x), s, 0.7, 1.3) ≈ 2 * 0.7 * 127.5 rtol = 1e-13
     @test_throws OverflowError summed(:scaled_add)(x, reverse(x), s, 0.7, 1.3)
+    x = Union{Missing,Float64}[0.5, missing, 2.0]
+    @test ismissing(Base.invokelatest(prepare, whole_kernel(:scaled_add, x, 1.5))(x, x, 1.5, 0.7, 1.3))
     # A floating-point factor may leave such a sum, as the whole numbers beside it are added
     # up as floating-point numbers: 25,000 for the bytes, and five times the largest `Int`.
     @testset "$name of $(length(x)) $(eltype(x))" for name in (:float_mul, :over_float), x in (fill(0xfa, 100), fill(typemax(Int), 5))
