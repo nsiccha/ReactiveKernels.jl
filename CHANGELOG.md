@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.381
+
+- **Fixed, wrong results:** the slope of `rk_symmetric_eigvals(A)` and `rk_symmetric_eigvecs(A)`
+  is right where only the upper triangle of `A` depends on what is differentiated. Both
+  functions read only that triangle, but their rules gave the slope of a matrix whose two
+  triangles move together. With `S = triu(X .* q) + X` for a symmetric 3 × 3 matrix `X`, the
+  slope of a weighted sum of the eigenvalues was 10.5527 where differences give 11.0189, without an
+  error. A direction in forward mode counts by its upper triangle as well.
+  **Breaking** for code that reads the slope of `A` itself: it need no longer be symmetric. An
+  entry above the diagonal has the slope of both places it stands for, twice the old number, and
+  an entry below has zero, as JAX gives for `eigvals(Symmetric(A))`. With
+  `A = [2.0 0.4; 0.4 1.0]`, `reverse_cut(rk_symmetric_eigvals, Val(1), A, [1.0, 3.0])` held
+  `[2.7809 0.6247; 0.6247 1.2191]` and holds `[2.7809 1.2494; 0.0 1.2191]`. `(G + G') / 2` of
+  the new slope `G` is the old one. A slope with respect to the parameters of a symmetric matrix,
+  as a covariance, stays as it was.
+
 ## 0.2.380
 
 - **Fixed:** `jax_requirements` and the import message of a checked module

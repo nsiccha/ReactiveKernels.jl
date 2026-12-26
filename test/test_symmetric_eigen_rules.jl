@@ -10,7 +10,7 @@
 using DifferentiationInterface: AutoEnzyme, gradient
 import Enzyme
 using Enzyme: Const, Duplicated, Forward
-using LinearAlgebra: Diagonal, Symmetric, dot, eigen, qr
+using LinearAlgebra: Diagonal, Symmetric, dot, eigen, istriu, qr, tril, triu
 using ReactiveKernels
 using Test
 
@@ -42,8 +42,10 @@ function _seig_align!(Qm, Q0)
     Qm
 end
 
-# Central FD over symmetric perturbations: the rules read only the upper
-# triangle, so the perturbation stays in the documented symmetric domain.
+# Central FD over symmetric perturbations, the slope of a matrix whose two
+# triangles move together. The rules give the whole slope to the upper triangle,
+# which is the one they read, so its symmetric part is compared with this.
+_seig_symmetric(G) = (G + G') / 2
 function _seig_fd_gradient(f, X; h = 1e-6)
     G = similar(X, Float64)
     for i in eachindex(X)
@@ -109,15 +111,15 @@ end
         # staged checks below compare against the authored cut, not FD).
         g_rule = gradient(M -> sum(rk_symmetric_eigvals(M)), backend, A)
         g_fd = _seig_fd_gradient(M -> sum(eigen(Symmetric(M)).values), A)
-        @test maximum(abs.(g_rule .- g_fd)) < 5e-8
+        @test maximum(abs.(_seig_symmetric(g_rule) .- g_fd)) < 5e-8
         (Ab,) = reverse_cut(rk_symmetric_eigvals, Val(1), A, rb)
-        @test maximum(abs.(Ab .-
+        @test maximum(abs.(_seig_symmetric(Ab) .-
             _seig_fd_gradient(M -> dot(rb, eigen(Symmetric(M)).values), A))) < 1e-8
         # Vectors: the VJP branch against the sign-aligned functional.
         (Abq,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, qb)
         aligned_dot(M) = dot(qb,
             _seig_align!(copy(eigen(Symmetric(M)).vectors), F.vectors))
-        @test maximum(abs.(Abq .- _seig_fd_gradient(aligned_dot, A))) < 1e-7
+        @test maximum(abs.(_seig_symmetric(Abq) .- _seig_fd_gradient(aligned_dot, A))) < 1e-7
         # Staged reverse equals the self-contained cut; residuals are the
         # covector-independent frontier (Q for values; Q and the F matrix
         # for vectors), computed once.
@@ -158,6 +160,80 @@ end
         Qp = _seig_align!(eigen(Symmetric(A + h * dA)).vectors, F.vectors)
         Qm = _seig_align!(eigen(Symmetric(A - h * dA)).vectors, F.vectors)
         @test maximum(abs.(Qd .- (Qp .- Qm) / (2h))) < 1e-6
+    end
+end
+
+# The functions read the upper triangle, so their slope is the slope of its
+# entries: zero below the diagonal, and right where only the upper triangle
+# depends on what is differentiated. Each entry moves by itself here.
+function _seig_entry_slopes(f, X; h = 1e-5)
+    map(CartesianIndices(X)) do i
+        E = zeros(size(X)); E[i] = h
+        (f(X + E) - f(X - E)) / 2h
+    end
+end
+
+@testset "symmetric eigen slopes belong to the triangle that is read" begin
+    (S, _), n = first(_SEIG_CASES), 4
+    rb, qb = _seig_rbar(n, 1.0), _seig_qbar(n, 1.0)
+    F = eigen(Symmetric(S))
+    values_loss(M) = dot(rb, eigen(Symmetric(M)).values)
+    vectors_loss(M) = dot(qb, _seig_align!(copy(eigen(Symmetric(M)).vectors), F.vectors))
+    # What stands below the diagonal is not read, whether it mirrors the upper triangle or not.
+    for A in (S, triu(S), triu(S) + tril(fill(NaN, n, n), -1))
+        @test rk_symmetric_eigvals(A) == F.values
+        @test rk_symmetric_eigvecs(A) == F.vectors
+        (Ab,) = reverse_cut(rk_symmetric_eigvals, Val(1), A, rb)
+        @test istriu(Ab)
+        @test Ab ≈ _seig_entry_slopes(values_loss, S) atol = 1e-8
+        (Abq,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, qb)
+        @test istriu(Abq)
+        @test Abq ≈ _seig_entry_slopes(vectors_loss, S) atol = 1e-7
+        # A direction counts by its upper triangle as well.
+        D = triu(_seig_direction(n, 1.0))
+        for dA in (D, D + tril(fill(NaN, n, n), -1))
+            _, Rd = forward_cut(rk_symmetric_eigvals, A, dA)
+            @test dot(rb, Rd) ≈ dot(Ab, D)
+            _, Qd = forward_cut(rk_symmetric_eigvecs, A, dA)
+            @test dot(qb, Qd) ≈ dot(Abq, D)
+        end
+    end
+    # The changelog's numbers.
+    G = only(reverse_cut(rk_symmetric_eigvals, Val(1), [2.0 0.4; 0.4 1.0], [1.0, 3.0]))
+    @test G ≈ [2.7809 1.2494; 0.0 1.2191] atol = 1e-4
+    # An entry on the diagonal counts once and is never doubled on the way.
+    @test only(reverse_cut(rk_symmetric_eigvals, Val(1), fill(4.0, 1, 1), [1e308])) == fill(1e308, 1, 1)
+    A = [1.0 0.125 0.125; 0.125 1.0 0.0; 0.125 0.0 1.15]
+    R, V = eigen(Symmetric(A))
+    H = [i == j ? 0.0 : 8e307 * sign(V[1, i] * V[1, j]) for i in 1:3, j in 1:3]
+    large = V * (H .* (R' .- R))
+    (Abl,) = reverse_cut(rk_symmetric_eigvecs, Val(1), A, large)
+    @test Abl[1, 1] > 1.4e308 && all(isfinite, Abl)
+    @test Abl ./ 1e307 ≈ only(reverse_cut(rk_symmetric_eigvecs, Val(1), A, large ./ 1e307))
+end
+
+# Only the upper triangle follows `q`: a right value and a wrong slope before
+# ReactiveKernels 0.2.381, 10.5527 instead of 11.0189 at `q = 0.4`.
+@kernel _seig_upper_loss(q::Vector{Float64}, X::Matrix{Float64}) = begin
+    S::Matrix{Float64} = triu(X .* q[1]) + X
+    R::Vector{Float64} = rk_symmetric_eigvals(S)
+    values::Float64 = sum(R .* [1.0, 2.0, 4.0])
+    # `S` keeps its eigenvectors: read as symmetric it is `(1 + q) * X`. These turn.
+    P::Matrix{Float64} = triu(X .* q[1], 1) + X
+    Q::Matrix{Float64} = rk_symmetric_eigvecs(P)
+    vectors::Float64 = sum((Q .^ 2) * [1.0, 2.0, 4.0] .* [3.0, 1.0, 2.0])
+end
+
+@testset "a kernel that fills only the upper triangle has the right slope" begin
+    X, q = [2.0 0.4 0.3; 0.4 1.0 -0.2; 0.3 -0.2 0.5], [0.4]
+    for (want, slope) in ((:values, 11.0189), (:vectors, nothing))
+        k = prepare(_seig_upper_loss; have = (:q, :X), want)
+        prep = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), q, X; active = :q)
+        value, g = ReactiveKernels.ad_value_and_gradient!(prep, similar(q), q, X)
+        h = 1e-5
+        @test value ≈ k(q, X)
+        @test only(g) ≈ (k(q .+ h, X) - k(q .- h, X)) / 2h rtol = 1e-7
+        slope === nothing || @test only(g) ≈ slope atol = 1e-4
     end
 end
 
