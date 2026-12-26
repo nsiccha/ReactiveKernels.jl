@@ -332,6 +332,7 @@ function prod!(ctx, x)
 end
 
 include("flatppl_constants.jl")
+include("flatppl_closures.jl")
 include("flatppl_records.jl")
 include("flatppl_statements.jl")
 include("flatppl_matrices.jl")
@@ -394,16 +395,22 @@ function helper_source(f, types)
         source = RK._lowered_source(f, types)
         # Lowered code has no expression for a body with an early return or an
         # `if` that assigns. An owner may have recorded such a body.
-        source isa Union{String,Nothing} || return checked_arity(f, source)
+        source isa Union{String,Nothing} || return source
         recorded = RK._traceable_source(typeof(f), types...)
-        if recorded !== nothing
-            recorded[6] && unsupported("vararg tuple in $f")
+        if recorded !== nothing && !recorded[6]
             return (recorded[1], undotted(RK.Emission.splice_static_parameters(recorded[2], recorded[5])), recorded[3])
         end
-        source isa String && unsupported(source)
-        source === nothing && unsupported("no source for $f")
+        # A body that builds a closure has only its lowered code to read.
+        source isa String && (source = RK._lowered_source(f, types; closures=true))
+        source isa Union{String,Nothing} || return source
+        unsupported(source isa String ? source : "no source for $f")
     end
     source
+end
+function helper_source(f::RK._LoweredClosure, types)
+    source = RK._lowered_source(f, types; closures=true)
+    source isa String && unsupported(source)
+    source === nothing ? unsupported("no source for $(called(f))") : source
 end
 # A recorded body keeps x .* y as written, a call of the name `.*`.
 function undotted(ex)
@@ -413,7 +420,6 @@ function undotted(ex)
     length(op) > 1 && startswith(op, ".") && Base.isoperator(Symbol(op[2:end])) || return Expr(ex.head, args...)
     Expr(:., Symbol(op[2:end]), Expr(:tuple, args[2:end]...))
 end
-checked_arity(f, source) = source[4] === nothing ? source : unsupported("vararg tuple in $f")
 # A derivative rule is the calculation it differentiates. FlatPPL has no
 # derivative rules, so its target differentiates that calculation.
 const DerivativeCall = Union{RK.ScalarDerivativeRule,RK.DerivativeRule}
@@ -457,9 +463,15 @@ function helper!(ctx, @nospecialize(f), @nospecialize(args); read=expr!)
     length(names) == length(args) || unsupported("helper arity")
     length(source) >= 7 && !isempty(source[7]) && unsupported("helper keywords")
     length(source) >= 9 && !isempty(source[9]) && unsupported("helper defaults")
+    env = Dict{Symbol,Any}(zip(names, args))
+    # The lowered code of a Vararg method can read its last arguments as one tuple.
+    if length(source) == 4 && source[4] !== nothing
+        tuple_name, entries = source[4]
+        env[tuple_name] = Tuple(env[name] for name in entries)
+    end
     push!(ctx.active, key)
     try
-        read(ctx, body, Dict{Symbol,Any}(zip(names, args)), mod, (;))
+        read(ctx, body, env, mod, (;))
     finally
         pop!(ctx.active)
     end
@@ -480,6 +492,7 @@ function scalar_helper!(ctx, formals, args, results::Tuple)
     end
 end
 function scalar_helper!(ctx, formals, args, result)
+    result isa Closure && unsupported("a helper that returns $result")
     # A scalar identity preserves checked integer bounds (for example
     # a bound length used in the next packed slice).
     length(args) == 1 && result === only(formals) && return only(args)
@@ -575,7 +588,14 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     f isa RK._TypeOperation && (f = RK._type_operation_type(f))
     is_materialize(f) && return only(args)
     is_broadcasted(f) && return call!(ctx, first(args), args[2:end]; broadcast=true)
+    f isa Closure && return call!(ctx, f.method, broadcast ? dotted_operands(f, args) : operands(f, args); broadcast)
+    f isa Applied && !broadcast && return call!(ctx, f.f, supplied(f, args))
+    broadcast && any(x -> x isa Shared, args) && return shared_call!(ctx, f, args)
     f === identity && return only(args)
+    if !broadcast
+        value = fold_or_share((g, xs) -> call!(ctx, g, xs), f, args)
+        value === nothing || return value
+    end
     if f isa Prepared
         broadcast && unsupported("broadcast of a prepared kernel")
         return prepared!(ctx, f, args)
@@ -609,7 +629,13 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
             unsupported("history= requires a checked lag or weighted sum")
         return read_index(ctx, args...)
     end
-    any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    if any(x -> x isa Union{Symbol,Closure,Shared}, args) && !((f === sum || f === prod) && first(args) isa Closure)
+        refuse_shared(f, args)
+        # A helper can take a name or a closure and pass it on.
+        !broadcast && takes_values(f) && return helper!(ctx, f, args)
+        any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+        unsupported("$(first(filter(x -> x isa Closure, collect(Any, args)))) as an argument of $f")
+    end
     any(is_group, args) && return group_call!(ctx, f, args, broadcast)
     is_copy(f) && !broadcast && length(args) == 1 && return copied!(ctx, f, only(args))
     if any(x -> x isa StepRows, args)
@@ -642,10 +668,11 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     f === Base.vect && !broadcast && return vector_literal(ctx, args)
     f === fill && !broadcast && return filled!(ctx, args)
     if (f === sum || f === prod) && !broadcast && length(args) == 2
-        first(args) isa Function || unsupported("$f(f, x) of $(first(args)), which is not a function")
+        first(args) isa Union{Function,Closure} || unsupported("$f(f, x) of $(first(args)), which is not a function")
         return call!(ctx, f, (call!(ctx, first(args), args[2:end]; broadcast=true),))
     end
     (f === eachrow || f === eachcol) && !broadcast && return slices!(ctx, f, args)
+    f === size && !broadcast && length(args) == 1 && return axis_lengths(ctx, only(args))
     if any(x -> x isa CellOperand, args)
         return cell_call!(ctx, f, args, broadcast)
     end
@@ -1136,7 +1163,7 @@ compound(x) = count(r"\w+", x.code) > 8
 # The FlatPPL operands of a call, with the entries of its tuples in order.
 terms(x::Term) = (x,)
 terms(x::Tuple) = mapreduce(terms, (a, b) -> (a..., b...), x; init=())
-terms(::Static) = ()
+terms(::Union{Static,Symbol}) = ()
 terms(x) = unsupported("lazy branch: non-scalar operand")
 each_term(f, x::Term) = f(x)
 each_term(f, x::Tuple) = map(y -> each_term(f, y), x)
@@ -1185,6 +1212,11 @@ end
 is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
 # A dotted call in an arm protects each entry, as a cell of a plate does.
 function arm_broadcast!(ctx, @nospecialize(f), @nospecialize(args), active)
+    f isa Closure && return arm_broadcast!(ctx, f.method, dotted_operands(f, args), active)
+    if any(x -> x isa Shared, args)
+        shared = Any[shared_operand(f, x) for x in args]
+        return arm_broadcast!(ctx, f, Any[x isa Shared ? x.value : x for x in shared], active)
+    end
     # A condition per cell has the axis of the cells, not that of the call.
     any(x -> x isa Term && x.mapped, (args..., active)) && unsupported("lazy branch: broadcast in a cell")
     axis(x for x in args if x isa Term)
@@ -1200,8 +1232,11 @@ function branch_call!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa RK._TypeOperation && (f = RK._type_operation_type(f))
     is_materialize(f) && return only(args)
     is_broadcasted(f) && return arm_broadcast!(ctx, first(args), args[2:end], active)
+    f isa Closure && return branch_call!(ctx, f.method, operands(f, args), active)
+    value = fold_or_share((g, xs) -> branch_call!(ctx, g, xs, active), f, args)
+    value === nothing || return value
     # The entries were computed under the condition of the arm.
-    if (f === sum || f === prod) && length(args) == 2 && first(args) isa Function && is_vector(last(args))
+    if (f === sum || f === prod) && length(args) == 2 && first(args) isa Union{Function,Closure} && is_vector(last(args))
         return call!(ctx, f, (arm_broadcast!(ctx, first(args), (last(args),), active),))
     end
     any(is_vector, args) && f in (sum, prod, all, any, length) && return call!(ctx, f, args)
@@ -1371,7 +1406,7 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
             return guarded_read(ctx, lower(ex.args[2]), child.(ex.args[3:end])..., active)
         elseif f === isempty && length(ex.args) == 2 && is_named(ex.args[2], env)
             return call!(ctx, f, (lower(ex.args[2]),))
-        elseif f in (length, size) && length(ex.args) == (f === length ? 2 : 3) && is_named(ex.args[2], env)
+        elseif f in (length, size) && length(ex.args) in (2, f === length ? 2 : 3) && is_named(ex.args[2], env)
             # The length of an array that exists does not depend on the arm.
             return call!(ctx, f, lower.(ex.args[2:end]))
         elseif f in (isa, typeof, ndims) && length(ex.args) == (f === isa ? 3 : 2) && is_named(ex.args[2], env)
@@ -1386,6 +1421,8 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
         return arm_broadcast!(ctx, lower(first(ex.args)), child.(ex.args[2].args), active)
     elseif Meta.isexpr(ex, (:<:, :>:), 2)
         return subtype_test(ctx, ex.head, child.(ex.args)...)
+    elseif Meta.isexpr(ex, :new)
+        return closure(ex, child)
     elseif Meta.isexpr(ex, (:for, :while))
         refuse_loop(ex)
     end
@@ -1398,7 +1435,7 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
 end
 function arm_operand(x)
     x isa CellPositions && throw(NeedsWholeCell())
-    x isa Union{Tuple,Static,Group} || branch_scalar(x) || is_vector(x) && x.element !== Vector{Float64} ||
+    x isa Union{Tuple,Static,Group,Closure,Shared,Symbol} || branch_scalar(x) || is_vector(x) && x.element !== Vector{Float64} ||
         unsupported("lazy branch: non-scalar operand")
     x
 end
@@ -1593,6 +1630,8 @@ function expr!(ctx, ex, env, mod, captures)
         return call!(ctx, adjoint, (lower(only(ex.args)),))
     elseif Meta.isexpr(ex, (:<:, :>:), 2)
         return subtype_test(ctx, ex.head, lower.(ex.args)...)
+    elseif Meta.isexpr(ex, :new)
+        return closure(ex, lower)
     elseif Meta.isexpr(ex, (:for, :while))
         refuse_loop(ex)
     elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
@@ -2568,7 +2607,9 @@ SpecialFunctions loaded, so do `erf`, `erfc`, `erfcx`, `logerfc`, and
 `rk_try_cholesky_lower` and `rk_try_triangular_solve` translate with their flag.
 `rk_cholesky_lower` throws and is refused.
 A helper that branches on `isa`, `typeof` or `<:` keeps only the arm that
-the types of the bound inputs select.
+the types of the bound inputs select. It can take any number of arguments,
+define a function that captures numbers and constants, and share one of them
+between the calls of a dotted call with `Ref`.
 A check that throws holds or fails during translation if bound integers and
 flags decide it. A check that reads a real is refused, because FlatPPL has no
 exceptions. List a real input in `fixed` when its value is data. Checks then

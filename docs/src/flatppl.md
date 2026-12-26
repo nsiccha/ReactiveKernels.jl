@@ -124,6 +124,8 @@ A plate can [form a matrix in each cell](flatppl-cells.md#Form-a-matrix-in-each-
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `ReactiveKernelsFlatPPL.translate_call`.
+Helpers can also [define functions](flatppl-records.md#Helpers-that-check-sizes-or-define-functions).
+
 For `Float64`, `float(x)` preserves the value. Square scalars with `x^2`
 and vectors with `x .^ 2`.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
