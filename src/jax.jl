@@ -1935,6 +1935,10 @@ end
 
 function _jax_record_field(x::_PyVal, k::Integer)
     _jax_symbols(x) === nothing || return _jax_literal(x.origin.value[k])
+    # A tuple that is still written out has its elements at hand. `(a, b)[1]` would
+    # repeat all of them for each, and again in every call that passes them on.
+    x.origin isa _JaxRecordLayout && x.code == _jax_tuple_code(x.origin.fields) &&
+        return x.origin.fields[k]
     T = fieldtype(x.T, k)
     code = _py_atom(x.code) * "[" * string(k - 1) * "]"
     extent = _jax_field_extent(x, k, T)
@@ -2996,6 +3000,9 @@ function _jax_expr(ctx::_JaxContext, ::Val{:.}, ex)
                 (callee.head === :function && length(callee.args) == 2 &&
                  !(Meta.isexpr(callee.args[1], :call) || Meta.isexpr(callee.args[1], :where))))
             _jax_lambda_expr(ctx, callee).T.f
+        elseif _jax_local_rooted(ctx, callee)
+            # `d.cdf.(x)` of a local kernel object or record `d`.
+            _jax_callable(_jax_expr(ctx, callee))
         else
             _jax_resolve(ctx, callee)
         end
@@ -11590,7 +11597,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     # array. A captured callable and these objects live in the enclosing
     # Python scope, so their values and padding metadata are not lost in a
     # module-level helper or accidentally vectorized by NumPy/JAX.
-    if any(referenced) || f isa Union{_JaxClosure,_JaxLambda} || any(_jax_translation_only, scalars)
+    if any(referenced) || f isa Union{_JaxClosure,_JaxLambda,_JaxKernelObjectEndpoint} ||
+       any(_jax_translation_only, scalars)
         R == 0 && return _jax_call(ctx, f, scalars)
         code, E = _jax_captured_broadcast(ctx, f, scalars, padded, referenced)
         return _PyVal(code, Array{E,R}, false, _jax_extent(meta), "",
@@ -12340,30 +12348,31 @@ function _jax_traceable_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
     source = _jax_traceable_body(ctx, f, args, kw)
     source === nothing && return nothing
     names, body, mod, inputs = source
-    ctx.host === nothing ||
-        return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
-    call = _jax_authored_call(ctx, f)
-    given = call === nothing ? nothing : _jax_take_given!(ctx, call, args, inputs)
-    _jax_not_endless(ctx, f, args) do
+    _jax_inside_call(ctx, f, Any[_jax_argument_type(a) for a in args]) do
+        ctx.host === nothing ||
+            return _host_function_call(ctx, f, names, body, mod, args, inputs; kw)
+        call = _jax_authored_call(ctx, f)
+        given = call === nothing ? nothing : _jax_take_given!(ctx, call, args, inputs)
         _jax_authored_function_call(ctx, f, names, body, mod, inputs, given)
     end
 end
-# A function that calls itself is translated anew at each call, and its translation ends
-# only where a condition is known while emitting, or where the types differ.
-function _jax_not_endless(translate, ctx::_JaxContext, f, args)
-    key = (_JAX_CALLS_ITSELF, f, Tuple(Any[_jax_argument_type(a) for a in args]))
-    storage = task_local_storage()
-    depth = get(storage, key, 0)::Int
-    depth < 32 || _jax_error("the function `", f, "` calls itself, and its translation finds no end: JAX emission ",
-                             "translates each call, whatever the numbers are. Write the calls as a loop", _jax_where(ctx))
-    storage[key] = depth + 1
+
+# `translate()`, the code of a call of `f`, unless the call belongs to a
+# recursion without an end (`_translation_endless`).
+function _jax_inside_call(translate, ctx::_JaxContext, f, types)
+    signature = Tuple{Core.Typeof(f),types...}
+    endless = _translation_endless(_JAX_SOURCE_CALLS, signature)
+    endless === nothing || _jax_error("the function `", f, "` ", first(endless), ". Its translation follows every ",
+        "call, so it has no end. Use a loop", _jax_where(ctx))
+    push!(_JAX_SOURCE_CALLS, signature)
     try
         return translate()
     finally
-        depth == 0 ? delete!(storage, key) : (storage[key] = depth)
+        pop!(_JAX_SOURCE_CALLS)
     end
 end
-const _JAX_CALLS_ITSELF = :jax_calls_itself
+# The calls of helpers being translated, outermost first, by signature.
+const _JAX_SOURCE_CALLS = Any[]
 
 # `f`'s recorded or provided source over `args`: `(names, body, module,
 # inputs)`, or `nothing`.
@@ -13351,7 +13360,7 @@ function _jax_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
         "translation", _jax_where(ctx))
     push!(_JAX_LOWERING_STACK, key)
     try
-        return _jax_lowered_call_body(ctx, f, args, types)
+        return _jax_inside_call(() -> _jax_lowered_call_body(ctx, f, args, types), ctx, f, types)
     finally
         pop!(_JAX_LOWERING_STACK)
     end
@@ -14490,6 +14499,9 @@ def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=Non
         lengths = (None,) * len(args) if counts is None else counts
         logical = [n for n in lengths if n is not None]
         length = _rk_broadcast_length(*logical) if logical else None
+        def arrays(result):
+            # JAX stacks arrays. A row that the cell computes on demand is not one.
+            return jax.tree.map(_rk_vcat_tail, result, is_leaf=lambda a: isinstance(a, _RKChainRow))
         def cell(i):
             def select(x, count):
                 def index(a):
@@ -14500,7 +14512,7 @@ def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=Non
                     return a[0 if a.shape[0] == 1 else i]
                 return jax.tree.map(index, x, is_leaf=lambda a: isinstance(a, _RKChainRows))
             values = tuple(select(x, n) if axis == 0 else x for x, n, axis in zip(args, lengths, axes))
-            return f(*values, i < length) if logical else f(*values)
+            return arrays(f(*values, i < length) if logical else f(*values))
         rows = [a for x, axis in zip(args, axes) if axis == 0 for a in leaves(x)
                 if isinstance(a, _RKChainRow)]
         if rows and row_dtypes is not None:
@@ -14524,7 +14536,7 @@ def _rk_serial_map(f, in_axes=None, row_dtypes=None, broadcast=False, counts=Non
                     return jnp.empty((0, a.max_length) + a.values.shape[1:], dtype=a.values.dtype)
                 return _rk_row_values(a)
             empty = jax.tree.map(empty_operand, args, is_leaf=lambda a: isinstance(a, _RKChainRows))
-            return jax.lax.map(lambda values: f(*values), empty)
+            return jax.lax.map(lambda values: arrays(f(*values)), empty)
         if logical:
             return _rk_if_nonempty(length > 0, lambda: jax.lax.map(cell, jnp.arange(size)))
         return jax.lax.map(cell, jnp.arange(size))
@@ -14848,7 +14860,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         empty *= " and " * shape * " == " * first(shapes)
     end
     function result_extent(extent, lengths)
-        outer(e) = _jax_outer_extent(e, cell_params, args, axes; field_lengths)
+        outer(e; shared::Bool = false) = _jax_outer_extent(e, cell_params, args, axes; field_lengths, shared)
         if haskey(row_layouts, extent)
             size_key = something(outer(extent), lengths)
             ctx.scope.chain_layouts[size_key] = row_layouts[extent]
@@ -15010,7 +15022,7 @@ function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer,
     function width(n)
         m = match(r"^([A-Za-z_]\w*)\.shape\[0\]$", n)
         k = m === nothing ? nothing : findfirst(==(m[1]), params)
-        k === nothing || axes[k] != "0" ? outer(n) : _py_atom(args[k]) * ".shape[1]"
+        k === nothing || axes[k] != "0" ? outer(n; shared = true) : _py_atom(args[k]) * ".shape[1]"
     end
     _jax_joined_total(total, joined, map(width, joined.widths), _py_atom(lengths) * ".shape[0]")
 end
@@ -15081,10 +15093,10 @@ end
 # is "0"), or `nothing` when it reads anything else or reads a mapped argument
 # by more than its value (`row.shape`, `row[i]`). An extent that reads no mapped
 # argument (the length of a row the cells share) is one length for every cell,
-# not the plate's vector of them, and is `nothing` too. No extent (a field that
-# is not padded, beside one that is) stays none.
+# not the plate's vector of them, and is `nothing` too, unless `shared` asks for
+# it. No extent (a field that is not padded, beside one that is) stays none.
 function _jax_outer_extent(extent::AbstractString, params, args, axes;
-                           field_lengths = Dict{String,Tuple{String,String}}())
+                           field_lengths = Dict{String,Tuple{String,String}}(), shared::Bool = false)
     isempty(extent) && return ""
     mapping = Dict(_zip(params, _zip(args, axes)))
     out = IOBuffer()
@@ -15111,7 +15123,7 @@ function _jax_outer_extent(extent::AbstractString, params, args, axes;
         per_cell |= axis == "0"
         print(out, _py_atom(arg))
     end
-    per_cell || return nothing
+    per_cell || shared || return nothing
     print(out, SubString(extent, last))
     String(take!(out))
 end
