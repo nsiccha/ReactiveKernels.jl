@@ -635,7 +635,8 @@ end # module
     for kernel in (:dotted_beside_a_tuple, :dotted_beside_a_reference)
         @test_throws "neither a number nor an array" gradient(getglobal(L, kernel))
     end
-    @test_throws "an array that has no name" gradient(L.dotted_beside_a_constant)
+    # The one loop that could take the branch does not read a constant of the module.
+    @test_throws "where `log` can throw" gradient(L.dotted_beside_a_constant)
     rows = [sin(0.3i * j) for i in 1:7, j in 1:2]
     check(L.regression, q, rows, y; name = "a second array with a gradient")
     check(L.regression_first, q, rows, y; name = "a first array with a gradient")
