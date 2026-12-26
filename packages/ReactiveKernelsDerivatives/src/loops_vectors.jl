@@ -367,6 +367,8 @@ function updates_all(head::Symbol)
     f = Symbol(text[2:prevind(text, end)])
     f in (:+, :-, :*, :/) ? getglobal(Base, f) : nothing
 end
+"Whether `name` stands for Julia's `f` in the module `m`."
+is_julias(m::Module, name::Symbol, f) = isdefined(m, name) && getglobal(m, name) === f
 is_filled(x::Expr) = updates_all(x.head) !== nothing && length(x.args) == 2
 
 """
@@ -379,6 +381,8 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     array = lower!(b, s, target)
     not_shared(b, s, target, array)
     f = updates_all(ex.head)
+    f === identity || is_julias(s.mod, nameof(f), f) ||
+        refuse("`", target, " ", ex.head, " …` in ", s.mod, ", where `", nameof(f), "` is not Julia's; write `", target, " .= ", target, " .", nameof(f), " …`")
     f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
     never(b, value) && refuse("what is written into all of `", target, "` always throws")

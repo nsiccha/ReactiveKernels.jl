@@ -505,6 +505,8 @@
   error. Such a call is refused now, and so is `f.(x, y)` without dots inside where you have such a method for `f`.
 - A power of constants, `3.0^2`, runs the author's method for `literal_pow` in the
   gradient too, and `x^2` has the type that this method gives.
+- `x .+= q` in a module that has a `+` of its own ran Julia's `+` in the gradient, and
+  value and slope were wrong without an error. It is refused now.
 
 ## 0.1.1
 
