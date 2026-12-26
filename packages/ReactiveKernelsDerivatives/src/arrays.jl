@@ -73,6 +73,12 @@ function add_at!(out::AbstractMatrix, c, i::Integer, ::Colon)
     end
     out
 end
+# Into one of the matrices that a loop carries, or into a part of it: they stand one behind the other.
+function add_at!(out::AbstractArray{<:Any,3}, c, i::I, j::J, k::Integer) where {I,J}
+    add_at!(view(out, :, :, k), c, i, j)
+    out
+end
+add_at!(out::AbstractMatrix, c, ::Colon, ::Colon) = (add_all!(out, c); out)
 along(out, axis, ::Colon) = 1:size(out, axis)
 along(out, axis, i::Integer) = i:i
 along(out, axis, i) = i

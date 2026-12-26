@@ -1,27 +1,33 @@
 # A vector that a loop carries from pass to pass. The way back reads what it was in every
 # pass, so all of them stand in one matrix: a column for the start and one for each pass. A
 # pass reads one column and writes the next one, so nothing is made anew for the next pass.
+# The matrices that a loop carries stand in an array with three axes, one behind the other;
+# what is called a column here is then one of these matrices.
 
 """
-Room for `count` vectors of `n` numbers side by side, each written once and whole. A kernel
-says `zeros` for it: what prints it in another language knows that name.
+Room for `count` vectors of `n` numbers side by side, or for `count` matrices of `n` by `m`,
+each written once and whole. A kernel says `zeros` for it: what prints it in another language
+knows that name.
 """
 columns(T, n, count) = zeros(T, n, count)
+columns(T, n, m, count) = zeros(T, n, m, count)
 write!(b::Builder, f::typeof(columns), args...; kw...) = call!(b, f, GlobalRef(Base, :zeros), Any[args...]; kw...)
 
 const ALL_ROWS = GlobalRef(Base, :(:))
 is_columns(b::Builder, m) = m isa Symbol && (d = get(b.definitions, m, nothing); d isa Statement && d.f === columns)
-"The matrix of `columns` and the place in it that the vector `x` was read from, or `nothing`."
+"The index of the column `k` that the vector or matrix `x` takes in the array of `columns`."
+column_index(b::Builder, x, k) = Any[(ALL_ROWS for _ in 1:ndims(atom_type(b, x)))...; k]
+is_column(index::Vector{Any}) = length(index) > 1 && all(==(ALL_ROWS), index[1:end-1])
+is_column(s::Store) = is_column(s.index)
+"The array of `columns` and the place in it that the vector or matrix `x` was read from, or `nothing`."
 function column_of(b::Builder, x)
     s = x isa Symbol ? get(b.definitions, x, nothing) : nothing
-    s isa Statement && s.f === getindex && length(s.args) == 3 && s.args[2] == ALL_ROWS && is_columns(b, s.args[1]) ?
-        (s.args[1], s.args[3]) : nothing
+    s isa Statement && s.f === getindex && is_columns(b, s.args[1]) && is_column(s.args[2:end]) ? (s.args[1], last(s.args)) : nothing
 end
-is_column(s::Store) = length(s.index) == 2 && first(s.index) == ALL_ROWS
 
 function put_column!(b::Builder, m::Symbol, x::Symbol, k)
     is_active(b, x) && push!(b.active, m)
-    push!(b.steps, Store(m, x, Any[ALL_ROWS, k], false))
+    push!(b.steps, Store(m, x, column_index(b, x, k), false))
     # The author's vector goes on under two names.
     shared!(b, x)
 end
@@ -44,8 +50,9 @@ function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
     (at === nothing || column_of(b, x) !== nothing) && return false
     s = b.steps[at]
     # `x .= w` copies `w`, and so does writing it into the column. A copy that nothing reads is not made.
+    # The place of a matrix would also take one with its rows and columns changed over.
     before = at > 1 ? b.steps[at-1] : nothing
-    if s.f === with_one_size && is_copy(before) && s.args[1] === s.args[3] === before.name
+    if s.f === with_one_size && b.types[x] <: AbstractVector && is_copy(before) && s.args[1] === s.args[3] === before.name
         # The column takes only as many entries as it has, which is what the step checks. It must not
         # stay: it would hand on `w`, which could not be written into again.
         s = Statement(x, copy, before.ref, before.args, false)
@@ -64,8 +71,8 @@ function put_where_made!(b::Builder, m::Symbol, x::Symbol, k)
         at += 1
     end
     x in b.active && push!(b.active, m)
-    column = b.definitions[x] = Statement(x, getindex, GlobalRef(Base, :getindex), Any[m, ALL_ROWS, k], false)
-    insert!(b.steps, at, Store(m, value, Any[ALL_ROWS, k], false))
+    column = b.definitions[x] = Statement(x, getindex, GlobalRef(Base, :getindex), Any[m; column_index(b, x, k)], false)
+    insert!(b.steps, at, Store(m, value, column_index(b, x, k), false))
     insert!(b.steps, at + 1, column)
     true
 end
@@ -86,26 +93,29 @@ function longer(b::Builder, x, like, asked = Set{Symbol}())
         any(a -> a isa Symbol && is_array(atom_type(b, a)) && (size_name(b, a) === like || longer(b, a, like, asked)), s.args)
 end
 
-"`loop!` where some of the `seeds` are vectors."
+"Whether a copy of a `T` is a plain array. That of a range or a sparse vector is one again."
+copies_plainly(T::Type) = Base.promote_op(copy, T) <: Union{Array,BitArray}
+"`loop!` where some of the `seeds` are vectors or matrices."
 function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
     numbers = setdiff(eachindex(seeds), of)
     kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
     # A range computes in another way than a vector of its entries: `r ./ 0.0` is `NaN` throughout.
     # So does a sparse vector: `x * Inf` leaves out its zeros. A copy of either is one again.
-    only_plain(j, T) = T <: Union{AbstractVector{Bool},Array} || !(T <: AbstractVector) || Base.promote_op(copy, T) <: Array ||
+    only_plain(j, T) = T <: Array || !(T <: AbstractVector) || copies_plainly(T) ||
         refuse("a loop that carries ", T <: AbstractRange ? "the range `" : "`", bases[j], "`", T <: AbstractRange ? "" : string(", a ", T, ","),
             " from pass to pass; `collect` makes a vector of it")
     for (j, T) in zip(of, kinds)
         only_plain(j, atom_type(b, seeds[j]))
-        atom_type(b, seeds[j]) <: AbstractVector && T <: Number && isbitstype(T) ||
+        atom_type(b, seeds[j]) <: Union{AbstractVector,Matrix} && T <: Number && isbitstype(T) ||
             refuse("a loop that carries `", bases[j], "`, a ", atom_type(b, seeds[j]), ", from pass to pass")
     end
     count = write!(b, +, passes, 1; base = :count)
-    rooms = Any[write!(b, columns, type_name(T), write!(b, length, seeds[j]; base = :n), count; base = bases[j]) for (j, T) in zip(of, kinds)]
+    size_of(x) = atom_type(b, x) <: AbstractVector ? Any[write!(b, length, x; base = :n)] : Any[write!(b, size, x, 1; base = :n), write!(b, size, x, 2; base = :m)]
+    rooms = Any[write!(b, columns, type_name(T), size_of(seeds[j])..., count; base = bases[j]) for (j, T) in zip(of, kinds)]
     foreach((m, j) -> put_column!(b, m, seeds[j], 1), rooms, of)
     function column!(inner, m, k, j)
-        x = write!(inner, getindex, m, ALL_ROWS, k; base = bases[j])
+        x = write!(inner, getindex, m, column_index(b, seeds[j], k)...; base = bases[j])
         like = size_name(inner, seeds[j])
         x === like || (inner.parent[x] = like)
         x
@@ -122,12 +132,14 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
             x = next[j]
             V = atom_type(b, x)
             only_plain(j, V)
-            V <: AbstractVector && eltype(V) === T ||
+            V <: AbstractArray && eltype(V) === T && ndims(V) == ndims(atom_type(b, seeds[j])) && (V <: AbstractVector || V <: Matrix) ||
                 refuse("a loop in which `", bases[j], "` is a ", atom_type(b, seeds[j]), " and then a ", V)
             # All of them stand in one matrix.
             more && refuse("a loop in which the vector `", bases[j], "` gets longer; fill an array that has its last length from the start")
             # The next pass would write into the vector that this one hands on.
             isdisjoint(memory(inner, x), stored_arrays(inner.steps)) || refuse("a loop that hands on `", x, "`, a vector it writes into; hand on a copy")
+            # `m[:, :, k] = x` takes a row for a column. A vector has only its length, which the column asks for.
+            V <: Matrix && size_name(inner, x) !== size_name(inner, values[j]) && (next[j] = x = write!(inner, with_one_size, x, x, values[j]; base = bases[j]))
             alone = length(findall(l -> next[l] === x, of)) == 1
             alone && put_where_made!(inner, m, x, after) || put_column!(inner, m, x, after)
         end
@@ -380,7 +392,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         # Any other type whose copy is no plain array, such as a `Tridiagonal`. A `Symmetric` stores each of its numbers.
         if !(Base.promote_op(copy, atom_type(b, value)) <: Array)
             is_active(b, value) ? V <: Union{LinearAlgebra.Symmetric,LinearAlgebra.Hermitian} ||
-                refuse("a write of a ", V, " into all of `", target, "`, a ", T) : (value = write!(b, collect, value; base = target))
+                refuse("a write of a ", V, " into all of `", target, "`, a ", T) : (value = write_instead!(b, collect, value))
         end
         # What a dot or `collect` has just made is new. What a name has, two names would have after this.
         d, one_size = get(b.definitions, value, nothing), size_name(b, value) === size_name(b, array)

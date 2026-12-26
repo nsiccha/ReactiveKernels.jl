@@ -31,10 +31,10 @@ kernel calls, functions with a reverse of their own by `derivative_rule`, plates
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
   or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
-  carry numbers from one pass to the next, and vectors that keep their length, and write
-  into arrays that their statement makes with `zeros`, `ones`, `fill` or `copy`. The
-  number of passes is data. So is that of a `scan`, which may carry the same and whose
-  output is numbers.
+  carry numbers from one pass to the next, and vectors and matrices that keep their size,
+  and write into arrays that their statement makes with `zeros`, `ones`, `fill` or `copy`.
+  The number of passes is data. So is that of a `scan`, which may carry the same and whose
+  output is numbers or vectors of one length.
 - **Plates** have cells that give one number each. A cell can decide a branch for
   itself, read entries of vectors and matrices, run over a row of data, also where the
   rows have different lengths, and contain another plate. What the cells share runs
@@ -68,8 +68,8 @@ gradient does not know, the loop is refused. A start of another type that a pass
 is refused, such as `c = 0xff`, and so is one of 32 bits, such as `c = 1f0`, unless it
 is 0 and every step that reads it computes with a number of 64 bits. A loop over the
 entries of `x` that writes into all of `x`, as in `x .= 2 .* x`, is refused too. So is a
-loop that carries a range from pass to pass, as `r = r .* 2`: `collect(r)` makes a
-vector of it.
+loop that carries a range or a sparse vector from pass to pass, as `r = r .* 2`:
+`collect(r)` makes a plain vector of it.
 
 A factor that all entries share is multiplied with the sum over the entries, not with
 each entry. With `n` entries the slope can therefore be infinite or `NaN` where a number

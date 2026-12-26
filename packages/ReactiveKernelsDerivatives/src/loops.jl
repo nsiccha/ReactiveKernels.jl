@@ -290,6 +290,27 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
     last(finals)
 end
 
+# Julia adds `init` and the entries of a vector up from the first to the last, unlike `sum(x)`.
+# These names stand in no source.
+const SUMMED, ONE_ENTRY, SUM_SO_FAR = Symbol("all entries"), Symbol("one entry"), Symbol("sum so far")
+has_sum_from(x) = x isa Expr && (Meta.isexpr(x, :call) && x.args[1] === :sum && :init in by_keyword(:sum, x.args[2:end])[2] || any(has_sum_from, x.args))
+"`sum(x; init)` or `sum(f, x; init)` of the vector `x`, as a loop. `args` is `(x,)` or `(f, x)` as written."
+function sum_from!(b::Builder, s::Scope, args, x, init)
+    any(a -> a isa Union{Each,Column}, (x, init)) && refuse("a `sum` with `init` in the cell of a plate, which is a loop")
+    # Two numbers of few bits Julia adds in a wider type.
+    T, wide = atom_type(b, x), Union{AbstractFloat,Int,UInt}
+    T <: Vector{<:wide} || refuse("`sum` with `init` of a ", T, "; it is taken of a `Vector` of floating-point numbers, `Int` or `UInt`")
+    atom_type(b, init) <: wide || refuse("`sum` with an `init` that is a ", atom_type(b, init))
+    G = length(args) == 1 ? typeof(identity) : Core.Typeof(first(callee(b, s, args[1])))
+    any(((f, types),) -> runs_an_own_method(b, f, types), ((sum, length(args) == 1 ? Any[T] : Any[G, T]), (mapreduce, Any[G, typeof(Base.add_sum), T]))) &&
+        refuse("`sum` with `init` runs a method of yours here, which the gradient does not take")
+    inside = copy(s)
+    inside.names[SUMMED], inside.names[SUM_SO_FAR] = x, init
+    entry = length(args) == 1 ? ONE_ENTRY : Expr(:call, args[1], ONE_ENTRY)
+    pass = Expr(:(=), SUM_SO_FAR, Expr(:call, GlobalRef(Base, :+), SUM_SO_FAR, entry))
+    region!(b, inside, Expr(:block, Expr(:for, Expr(:(=), ONE_ENTRY, SUMMED), pass), SUM_SO_FAR), [SUM_SO_FAR])
+end
+
 """
     loop!(body, builder, passes, bases, seeds) -> finals
 
@@ -658,6 +679,8 @@ function size_reads_active(b::Builder, a, seen)
     s.f === reshape && return any(x -> reads_active(b, x, seen), s.args[2:end]) ||
         any(x -> has_colon(atom_type(b, x)), s.args[2:end]) && size_reads_active(b, first(s.args), seen)
     s.f === convert && return size_reads_active(b, last(s.args), seen)
+    # These check the sizes of the others and hand on the first.
+    s.f in (with_one_size, with_rows_of, with_columns_of) && return size_reads_active(b, first(s.args), seen)
     # `similar(x)` has the size of `x`, or the one it is given. It reads no entry of `x`.
     s.f === similar && return size_reads_active(b, first(s.args), seen) || any(x -> reads_active(b, x, seen), s.args[2:end])
     # `zeros(n)` and its kind, `1:n`: the numbers are the size. Any other call may count entries.
@@ -732,6 +755,19 @@ function store!(b::Builder, array::Symbol, value, index)
         push!(b.active, array)
     end
     push!(b.steps, Store(array, value, index, false))
+end
+
+"""
+What the last write into `array` put into its entry `index`, or `nothing` where another entry was
+written since, which may be the same one. Read back as that number, the entry is not needed on the
+way back, where later passes may have written over it: `L[i, j] = v; s += L[i, j]^2`.
+"""
+function written_there(b::Builder, array, index)
+    k = array isa Symbol ? findlast(s -> array in stored_arrays((s,)), b.steps) : nothing
+    k === nothing && return nothing
+    s = b.steps[k]
+    s isa Store && !s.adds && !is_column(s) && length(s.index) == length(index) && all(((i, j),) -> i === j, zip(s.index, index)) &&
+        atom_type(b, s.value) === eltype(b.types[array]) ? s.value : nothing
 end
 
 # From an author's write into it on, an array is no longer what the call that made it gave,

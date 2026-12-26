@@ -8,7 +8,7 @@ isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module VectorKernels
 using ReactiveKernels
-using LinearAlgebra: dot
+using LinearAlgebra: diag, dot
 using LogExpFunctions: logsumexp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -322,6 +322,16 @@ end
             x .= w
         end
         sum(x)
+    end
+end
+@kernel matrix_of_another_size(q::V, w::V, A::M) = begin
+    lp::Float64 = begin
+        m, s = w .* q', 0.0
+        for t in 1:2
+            s += sum(m)
+            m .= A
+        end
+        s + sum(m)
     end
 end
 # What a pass calls the vector is gone after the loop.
@@ -853,6 +863,138 @@ end
 @kernel column_and_row(q::M, y::V) = begin
     lp::Float64 = sum(q[:, 2] .* q[:, 1]) + sum(q[:, 3]) + sum(abs2, q[1, :]) * y[1]
 end
+# --- a matrix that a loop carries, and a scan that gives vectors ---------------------------
+# The last rows, newest first: `m[d, :]` is the row of `d` passes ago.
+@kernel shifts_rows(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m = w .* q'
+        s = 0.0
+        for t in 1:length(y)
+            now = transpose(m) * w .* y[t]
+            s += sum(now .* m[1, :])
+            m = vcat(permutedims(now), m[1:end-1, :])
+        end
+        s + sum(m)
+    end
+end
+@kernel scales_a_matrix(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m = w .* q'
+        for t in 1:length(y)
+            m = m .* y[t] .+ m[1, 1]
+        end
+        sum(abs2, m)
+    end
+end
+@kernel moves_two(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m, v = w .* q', w .* q[1]
+        for t in 1:length(y)
+            v = m * q .+ v .* y[t]
+            m = m .+ v .* q'
+        end
+        sum(m) + sum(v)
+    end
+end
+@kernel turns_over(q::V, y::V, w::V) = begin
+    lp::Float64 = begin
+        m = w .* q'
+        for t in 1:length(y)
+            m = permutedims(m) .* y[t]
+        end
+        sum(m .* m)
+    end
+end
+@kernel scans_vectors(q::V, y::V, w::V) = begin
+    xs = scan(y, Ref(w); init = q) do v, yt, w
+        new = v .* yt .+ v[1]
+        (new, new .* new)
+    end
+    lp::Float64 = sum(abs2, reduce(hcat, xs))
+end
+# What a step gives is what it hands on, or what was handed to it.
+@kernel scans_what_it_carries(q::V, y::V, w::V) = begin
+    xs = scan(y, Ref(w); init = q) do v, yt, w
+        new = v .* yt .+ w[1]
+        (new, new)
+    end
+    olds = scan(y; init = q) do v, yt
+        (v .* yt, v)
+    end
+    lp::Float64 = sum(abs2, reduce(hcat, xs)) + sum(abs2, reduce(hcat, olds) .+ y[1])
+end
+@kernel scans_a_matrix(q::V, y::V, w::V) = begin
+    start = w .* q'
+    xs = scan(y, Ref(w); init = (; m = start, total = q, scale = q)) do carry, yt, w
+        out = carry.scale .* vec(sum(carry.m .* w; dims = 1))
+        next = vcat(permutedims(out .* yt), carry.m[1:(length(w) - 1), :])
+        ((; m = next, total = carry.total .+ carry.m[1, :], scale = carry.scale), out .+ carry.total)
+    end
+    each = permutedims(reduce(hcat, xs))
+    lp::Float64 = sum(each .* y)
+end
+@kernel scans_and_reads(q::V, y::V, w::V) = begin
+    xs = scan(y; init = q) do v, yt
+        (v .* yt, v .+ yt)
+    end
+    lp::Float64 = begin
+        s = 0.0
+        for x in xs
+            s += sum(x)^2
+        end
+        s
+    end
+end
+# --- an entry that is read back where it was just written ----------------------------------
+# The Cholesky factor of a correlation matrix, row by row.
+@kernel triangle(q::V, K::Int) = begin
+    lp::Float64 = begin
+        L = zeros(K, K); k = 1
+        for i in 2:K
+            s = 0.0
+            for j in 1:(i - 1)
+                L[i, j] = q[k] * sqrt(1.0 - s)
+                s += L[i, j] * L[i, j]
+                k += 1
+            end
+            L[i, i] = sqrt(1.0 - s)
+        end
+        sum(L)
+    end
+end
+ReactiveKernels.@traceable triangle_again(z, K) = begin
+    L = zeros(K, K)
+    L[1, 1] = 1.0
+    k = 1
+    for i in 2:K
+        L[i, 1] = z[k]
+        s = z[k] * z[k]
+        k += 1
+        for j in 2:(i - 1)
+            L[i, j] = z[k] * sqrt(1.0 - s)
+            s += L[i, j] * L[i, j]
+            k += 1
+        end
+        L[i, i] = sqrt(1.0 - s)
+    end
+    L
+end
+@kernel triangle_in_a_function(q::V, K::Int) = begin
+    L::Matrix{Float64} = triangle_again(q, K)
+    lp::Float64 = sum(L) + sum(log.(diag(L)))
+end
+# Another entry is written in between, in the first pass the same one.
+@kernel written_again_between(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = zeros(length(y)), 0.0
+        for t in 1:length(y)
+            x[1] = q[1] * y[t]
+            x[t] = q[1]^2
+            s += x[1]
+        end
+        s + sum(x)
+    end
+end
 end
 
 const VK = VectorKernels
@@ -868,7 +1010,13 @@ const VECTORS = [
     (VK.filled_with_its_size, :q, (n, m) -> (vectors_series(m), vectors_series(n)));
     [(VK.filled_twice, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2, cos.(vectors_series(m)))) for active in (:q, :y, :z)];
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(max(n, k === VK.hmm_scan ? 2 : 1)), vectors_moves(m)))
-        for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)]
+        for k in (VK.hmm_in_place, VK.hmm_carried, VK.hmm_by_rows, VK.squares_of_rows, VK.hmm_scan) for active in (:q, :y, :moves)];
+    [(k, active, (n, m) -> (vectors_series(m), vectors_series(k in (VK.scans_vectors, VK.scans_what_it_carries, VK.scans_a_matrix) ? max(n, 1) : n) .- 0.2,
+            cos.(vectors_series(k === VK.turns_over ? m : m + 1))))
+        for k in (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_vectors, VK.scans_what_it_carries, VK.scans_a_matrix, VK.scans_and_reads)
+        for active in (:q, :y, :w) if !(active === :w && k in (VK.scans_vectors, VK.scans_and_reads))];
+    [(k, :q, (n, m) -> (K = clamp(n, k === VK.triangle ? 0 : 1, 4); (vectors_series(K * (K - 1) ÷ 2) ./ 2, K))) for k in (VK.triangle, VK.triangle_in_a_function)];
+    [(VK.written_again_between, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2)) for active in (:q, :y)]
 ]
 vectors_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))
@@ -891,12 +1039,12 @@ vectors_shut(kernel, (q, y, moves), which) = (q, y, [vectors_leads(which, (kerne
     for n in (0, 1, 2, 7), m in (1, 3), which in (kernel in HIDDEN && n > 1 && m > 1 ? (:all, :never, :forward) : (:all,))
         args = which === :all ? inputs(n, m) : vectors_shut(kernel, inputs(n, m), which)
         value, slope = ours(args...)
-        reference, slopes = enzyme(args...)
+        theirs = ask_enzyme(enzyme, args...)
         @test vectors_near(value, density(args...), 1e-13)
-        @test vectors_near(value, reference, 1e-13)
+        theirs === nothing || @test vectors_near(value, first(theirs), 1e-13)
         true_ones = vectors_central(density, args, at)
         @test vectors_near(slope, true_ones, 1e-6)
-        like_enzyme((slope,), (slopes,), (true_ones,); known = 1e-6)
+        theirs === nothing || like_enzyme((slope,), (last(theirs),), (true_ones,); known = 1e-6)
         reused = prepare_nonallocating(gradient_kernel(kernel; active, want = :lp), args...)
         again, slopes = reused(args...)
         @test vectors_near(again, value, 1e-13) && vectors_near(slopes, slope, 1e-12)
@@ -959,11 +1107,28 @@ end
     end
 end
 
+@testset "vectors: a matrix of another size in the next pass, and no pass" begin
+    of(kernel) = prepare(gradient_kernel(kernel; active = :q, want = :lp))
+    args = ([0.4, 0.3], [0.5], [0.2, 0.7, 0.1])
+    @test_throws DimensionMismatch of(VK.turns_over)(args...)
+    # A row where a column was has as many numbers.
+    @test_throws DimensionMismatch of(VK.turns_over)([0.4], [0.5], [0.2, 0.7, 0.1])
+    for kernel in (VK.scans_vectors, VK.scans_a_matrix)
+        @test_throws "reducing over an empty collection" prepare(extract(kernel; want = :lp))([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
+        @test_throws "reducing over an empty collection" of(kernel)([0.4, 0.3], Float64[], [0.2, 0.7, 0.1])
+    end
+end
+
 @testset "vectors: a write of another size" begin
     ours = prepare(gradient_kernel(VK.of_another_size; active = :q, want = :lp))
     @test_throws DimensionMismatch ours([0.3, 0.4], [1.0])
     @test_throws DimensionMismatch prepare(extract(VK.of_another_size; want = :lp))([0.3, 0.4], [1.0])
     @test ours([0.3, 0.4], Float64[]) == (0.7, [1.0, 1.0])
+    # A matrix of one row where one of one column was has as many numbers.
+    of_a_matrix = prepare(gradient_kernel(VK.matrix_of_another_size; active = :q, want = :lp))
+    @test_throws DimensionMismatch of_a_matrix([0.5], [1.0, 2.0], [3.0 4.0])
+    @test_throws DimensionMismatch prepare(extract(VK.matrix_of_another_size; want = :lp))([0.5], [1.0, 2.0], [3.0 4.0])
+    @test of_a_matrix([0.5], [1.0, 2.0], [3.0; 4.0;;]) == (15.5, [3.0])
 end
 
 @testset "vectors: what a pass hands on is copied once" begin

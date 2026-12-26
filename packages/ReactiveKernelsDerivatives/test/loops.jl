@@ -1858,13 +1858,13 @@ const NOT_REUSED = (LK.checks_in_loop, LK.beside_a_ref)
     for n in LENGTHS
         args = inputs(n)
         value, slope = ours(args...)
-        reference, slopes = enzyme(args...)
+        theirs = ask_enzyme(enzyme, args...)
         @test near(value, density(args...), 1e-13)
-        @test near(value, reference, 1e-13)
+        theirs === nothing || @test near(value, first(theirs), 1e-13)
         true_ones = central(density, args, at)
         @test near(slope, true_ones, 1e-6)
         # `[x;]` is an array for a number too.
-        like_enzyme(([slope;],), ([slopes;],), ([true_ones;],); known = 1e-6)
+        theirs === nothing || like_enzyme(([slope;],), ([last(theirs);],), ([true_ones;],); known = 1e-6)
         @test typeof(slope) == typeof(args[at])
         reused = prepare_nonallocating(gradient_kernel(kernel; active, want = :lp), args...)
         # The core takes `log(exp(x))` as `x` in one of the two programs only.

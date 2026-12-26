@@ -115,9 +115,9 @@ end
     end
     lp = sum(cells)
 end
-total_from(x) = sum(x; init = zero(eltype(x)))
+largest_from(x) = maximum(x; init = zero(eltype(x)))
 @kernel keyword_of_base(q::V, y::V) = begin
-    lp = total_from(q)
+    lp = largest_from(q)
 end
 
 # The same helpers in the cells of a plate: over its arrays, with what the cells

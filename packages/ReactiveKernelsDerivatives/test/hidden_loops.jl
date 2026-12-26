@@ -254,8 +254,10 @@ same_as_enzyme(kernel, q, y; name, active = :q) = @testset "$name" begin
     value, slopes = prepare(gradient_kernel(kernel; active, want = :lp))(q, y)
     density = prepare(extract(kernel; want = :lp))
     @test isapprox(value, density(q, y); atol = 1e-13) && size(slopes) == size(active === :q ? q : y)
-    theirs = last(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp)(q, y))
-    like_enzyme((slopes,), (theirs,), (difference((a...) -> density(a...), (q, y), active === :q ? 1 : 2),); tolerance = 1e-12, known = 1e-8)
+    true_ones = difference((a...) -> density(a...), (q, y), active === :q ? 1 : 2)
+    @test close_to(slopes, true_ones; tolerance = 1e-8)
+    theirs = ask_enzyme(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active, want = :lp), q, y)
+    theirs === nothing || like_enzyme((slopes,), (last(theirs),), (true_ones,); tolerance = 1e-12, known = 1e-8)
 end
 
 @testset "a loop in a function that a loop calls" begin

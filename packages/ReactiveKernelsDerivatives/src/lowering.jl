@@ -270,6 +270,8 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         dotted && refuse("the law `", head, "` with a dot")
         return law!(b, f, head, Any[lower!(b, s, a) for a in args], keywords, Any[lower!(b, s, a) for a in given])
     end
+    f === sum && !dotted && keywords == [:init] && length(args) in (1, 2) &&
+        return sum_from!(b, s, args, lower!(b, s, last(args)), lower!(b, s, only(given)))
     isempty(keywords) ||
         return with_keywords!(b, f, head, Any[lower!(b, s, a) for a in args], keywords, Any[lower!(b, s, a) for a in given], dotted)
     f isa LawMethod && return called_law!(b, f, Any[lower!(b, s, a) for a in args], dotted)
@@ -381,6 +383,8 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(b, f, args), Some(nothing))
     held === nothing || return held
     changes_its_operands(f) && refuse(show_call(ref, dotted), " changes what it is given")
+    joined = f === reduce && !dotted ? joined_columns!(b, args) : nothing
+    joined === nothing || return joined
     dotted && any(a -> columns_in(b, a) !== nothing, args) &&
         !is_discrete(Base.promote_op(f, (is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in args))...)) &&
         only_read_one_at_a_time(b, ref, dotted, args)
@@ -513,10 +517,12 @@ function lower_read!(b::Builder, s::Scope, args)
     end
     why = why_an_index_writes(b, Any[array; index])
     why === nothing || refuse("an index", why)
+    just_written = written_there(b, array, index)
+    just_written === nothing || return just_written
     # An entry of a vector that a loop carries is one of the matrix that all of them are in.
     column = column_of(b, array)
-    column === nothing || length(index) != 1 || !(atom_type(b, only(index)) <: Integer) || atom_type(b, only(index)) === Bool ||
-        return write!(b, getindex, column[1], only(index), column[2])
+    column === nothing || length(index) != ndims(atom_type(b, array)) || !all(i -> (T = atom_type(b, i); T <: Integer && T !== Bool), index) ||
+        return write!(b, getindex, column[1], index..., column[2])
     read_at!(b, array, index...)
 end
 with_end(x, array, k, n) = x

@@ -166,6 +166,17 @@ row!(:carried_range, passes(:(x = (1.0:n) ./ 2.0), :(i = 1:2), :(s += sum(exp.(-
 row!(:becomes_a_range, passes(:(x = zeros(n)), :(i = 1:2), :(s += sum(x) * sum(q); x = (1.0:n) .* i)), CARRIES_A_RANGE)
 row!(:carried_vector_of_a_range, passes(:(x = collect((1.0:n) ./ 2.0)), :(i = 1:2), :(s += sum(exp.(-(x ./ 0.0))) + sum(x) * sum(q); x = x .* 2.0)))
 
+# --- `sum` with `init`, which Julia adds up from the first entry to the last -----------------
+row!(:sum_from_a_number, :(sum(y; init = 0.1) * sum(q)))
+row!(:sum_in_its_order, :(sum([1.0e16; y; -1.0e16]; init = 1.0) * sum(q)))
+row!(:sum_by_a_size, :(begin z = q .* 2.0; sum(z) - sum(sqrt.(0.5 .+ collect(0:(length(z) - 2))); init = 0.0) end))
+row!(:sum_from_a_slope, :(sum(q .* 2.0; init = q[1]^2)))
+row!(:sum_of_a_function, :(sum(abs2, q; init = 1) * 2.0))
+row!(:sum_in_a_loop, passes(:(x = 0.0), :(v = y), :(s += sum(q .* v; init = 0.5)^2)))
+row!(:sum_from_few_bits, :(sum(y; init = 0x01) * sum(q)), "an `init` that is a UInt8")
+row!(:sum_of_bits, :(sum(y .> 0; init = 0) * sum(q)), "`sum` with `init` of a BitVector")
+row!(:sum_of_a_matrix, :(sum(q * q'; init = 0.0)), "`sum` with `init` of a Matrix")
+
 # --- assignments inside of others -----------------------------------------------------------
 row!(:value_before_its_type, :(begin a = (b::Float32 = q[1] / 3); s = 0.0; for i in 1:n; s += a * i; end; s + b * 0 end))
 row!(:index_set_on_the_right, :(begin z = zeros(3); i = 1; z[i] = (i = 2; q[1]); z[1] * 5 + z[2] * 7 end), "whose right side sets `i`")
@@ -226,6 +237,40 @@ end
 Base.size(x::Alike) = (x.n,)
 Base.getindex(x::Alike, i::Int) = (checkbounds(x, i); x.entry)
 Base.copy(x::Alike) = x
+# Julia's `y .= x` reads the entries and does not call this method.
+struct Collected <: AbstractVector{Float64}
+    n::Int
+end
+Base.size(x::Collected) = (x.n,)
+Base.getindex(x::Collected, i::Int) = (checkbounds(x, i); 1.5i)
+Base.copy(x::Collected) = x
+Base.collect(x::Collected) = zeros(x.n)
+@kernel fills_from_its_own(q::V, x::Collected) = begin
+    lp::Float64 = begin
+        y = zeros(3)
+        y .= x
+        sum(y) * sum(q)
+    end
+end
+twice(v) = 2v
+Base.sum(::typeof(twice), x::V; init = 0.0) = init
+@kernel sums_by_its_own(q::V) = begin
+    lp::Float64 = sum(twice, q; init = 1.0)
+end
+thrice(v) = 3v
+Base.mapreduce(::typeof(thrice), ::typeof(Base.add_sum), x::V; init = 0.0) = -1.0
+@kernel reduces_by_its_own(q::V) = begin
+    lp::Float64 = sum(thrice, q; init = 0.0)
+end
+@kernel sums_in_a_cell(q::V, y::V) = begin
+    lp::Float64 = sum(plate(y) do yi; sum(q; init = yi); end)
+end
+@kernel sums_in_a_step(q::V, y::V) = begin
+    outs = scan(y; init = 0.5) do c, yt
+        (sum(q; init = c * yt), c)
+    end
+    lp::Float64 = sum(outs)
+end
 @kernel carries_its_own(q::V, x::Alike) = begin
     lp::Float64 = begin
         s = 0.0
@@ -293,6 +338,11 @@ end
     of(kernel) = gradient_kernel(kernel; active = :q, want = :lp)
     @test occursin(LoopHeads.ANOTHER_TYPE(Int, Float64), heads_message(() -> of(OwnMethods.own_product)))
     @test occursin("carries `x`, a", heads_message(() -> of(OwnMethods.carries_its_own)))
+    @test prepare(extract(OwnMethods.fills_from_its_own; want = :lp))([2.0], OwnMethods.Collected(3)) == 18.0
+    @test startswith(heads_message(() -> of(OwnMethods.fills_from_its_own)), "GradientError")
+    @test all(k -> occursin("`sum` with `init` runs a method of yours", heads_message(() -> of(k))), (OwnMethods.sums_by_its_own, OwnMethods.reduces_by_its_own))
+    @test occursin("`sum` with `init` in the cell of a plate", heads_message(() -> of(OwnMethods.sums_in_a_cell)))
+    @test occursin("a scan with a loop in its step", heads_message(() -> of(OwnMethods.sums_in_a_step)))
     # The documentation names this difference: the same value, of another type.
     ours, density = prepare(of(OwnMethods.total)), prepare(extract(OwnMethods.total; want = :lp))
     @test density([2.0], Float64[]) === 0 && ours([2.0], Float64[]) == (0.0, [0.0])

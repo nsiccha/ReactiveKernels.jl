@@ -6,9 +6,19 @@ matrix_call!(b::Builder, f::Union{typeof(eachcol),typeof(eachrow)}, args) =
 function columns!(b::Builder, f, A::Symbol)
     # No step hands these on as a value, so that their type is no obstacle.
     name = write!(quiet(b), f, A; base = :columns)
-    push!(b.active, name)
+    is_active(b, A) && push!(b.active, name)
     name
 end
+# `reduce(hcat, eachcol(A))`, as after a scan that gives vectors: the matrix that they stand in.
+function joined_columns!(b::Builder, args)
+    length(args) == 2 || return nothing
+    d, joins = columns_in(b, args[2]), args[1] isa GlobalRef ? getglobal(args[1].mod, args[1].name) : args[1]
+    d !== nothing && d.f === eachcol && joins === hcat ? write!(b, side_by_side, only(d.args)) : nothing
+end
+"The columns of `A` as one matrix. Without a column there is nothing to join, as for `reduce`."
+@inline side_by_side(A) = size(A, 2) == 0 ? throw(ArgumentError("reducing over an empty collection is not allowed")) : A
+array_rule!(w::Sweep, ::typeof(side_by_side), s::Statement, c) = give!(w, only(s.args), c)
+push!(SIZED_BY_ARRAYS, side_by_side)
 # How many there are says nothing about their entries, and comes from the matrix.
 append!(SIZED_BY_ARRAYS, Any[eachcol, eachrow])
 matrix_call!(b::Builder, ::typeof(length), args) =

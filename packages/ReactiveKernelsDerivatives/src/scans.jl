@@ -14,14 +14,15 @@ function scan!(b::Builder, r::Recipe, inputs)
     scan.history && refuse("a scan that reads all of its earlier outputs")
     for q in scan.plan.recipes
         statement = recipe_statement(q)
-        recipe_kind(q) === :ordinary && (statement === nothing || !has_loop(statement.source)) ||
+        recipe_kind(q) === :ordinary && (statement === nothing || !has_loop(statement.source) && !has_sum_from(statement.source)) ||
             refuse("a scan with a loop in its step")
     end
     seed, each, shared = first(inputs), inputs[scan.each], inputs[scan.shared]
-    all(a -> atom_type(b, a) <: Union{Number,AbstractVector{<:Number}}, leaves(seed)) || refuse("a scan that carries a ", atom_type(b, seed))
+    all(a -> atom_type(b, a) <: Union{Number,AbstractVector{<:Number},Matrix{<:Number}}, leaves(seed)) || refuse("a scan that carries a ", atom_type(b, seed))
     scan.includes_init && is_array(atom_type(b, seed)) && refuse("a scan with `include_init` that carries a vector")
     scan.includes_init && seed isa Parts && refuse("a scan with `include_init` that carries a tuple")
-    region_of!(b, Any[only_name(r)]) do inner
+    gives_vectors = Ref(false)
+    outputs = region_of!(b, Any[only_name(r)]) do inner
         parts = [each_entry!(inner, x) for x in each]
         passes = first(first(parts))
         # The rows of a matrix are counted by the matrix: JavaScript has no `eachrow`.
@@ -34,10 +35,22 @@ function scan!(b::Builder, r::Recipe, inputs)
             foreach(q -> recipe!(body, scan.plan, values, q), scan.plan.recipes)
             next, output = values[scan.want[1]], values[scan.want[2]]
             T = atom_type(b, output)
-            is_number(T) || refuse("a scan whose output is a ", T)
             # The first time, the carry has the type of `init`. The scan makes its array for what the step gives then.
             first_type[] === nothing && (first_type[] = T)
             first_type[] === T || refuse("a scan whose first output is a ", first_type[], " and the next one a ", T, "; give `init` the type of the carry")
+            if T <: AbstractVector{<:Number} && isbitstype(eltype(T)) && output isa Symbol
+                # Side by side in one matrix, as the vectors that it carries.
+                scan.includes_init && refuse("a scan with `include_init` whose output is a vector")
+                # The columns hold the entries of a range or a sparse vector, which computes in another way.
+                copies_plainly(T) || refuse("a scan whose output is a ", T, "; `collect` makes a vector of it")
+                gives_vectors[] = true
+                n = length_of!(inner, body, output, Any[leaves(seed); shared])
+                array = out[] = write!(inner, columns, type_name(eltype(T)), n, passes; base = only_name(r))
+                put_where_made!(body, array, output, k) || put_column!(body, array, output, k)
+                same_parts(next, seed) || refuse("a scan that carries a ", atom_type(b, seed), " and then a ", atom_type(b, next))
+                return leaves(next)
+            end
+            is_number(T) || refuse("a scan whose output is a ", T)
             scan.includes_init && (T = promote_type(T, atom_type(b, seed)))
             # The array is made before the loop, by the time its entries' type is known.
             size = scan.includes_init ? write!(inner, +, passes, 1) : passes
@@ -49,4 +62,23 @@ function scan!(b::Builder, r::Recipe, inputs)
         end
         out[]
     end
+    # The scan gives a list of vectors. What reads them reads the columns of the matrix.
+    gives_vectors[] ? columns!(b, eachcol, outputs) : outputs
+end
+
+"""
+The length of the vector `x` of the pass `body`, written by `b` in front of the loop: that of one of
+the arrays `outside`, or how many columns or rows a matrix has.
+"""
+function length_of!(b::Builder, body::Builder, x::Symbol, outside)
+    root = size_name(body, x)
+    for a in outside
+        a isa Symbol && atom_type(b, a) <: AbstractVector && size_name(body, a) === root && return write!(b, length, a; base = :n)
+    end
+    d = get(body.definitions, root, nothing)
+    if d isa Statement && d.f === view && length(d.args) == 3 && atom_type(b, d.args[1]) <: Matrix && !(d.args[1] in names_made(body.steps))
+        axis = findfirst(i -> atom_type(b, i) === Colon, d.args[2:3])
+        axis === nothing || return write!(b, size, d.args[1], axis; base = :n)
+    end
+    refuse("a scan whose output is a vector with a length that is only known in its step")
 end

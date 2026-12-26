@@ -163,10 +163,14 @@ function axes_of(b::Builder, a)
     is_array(T) || return :none
     ndims(T) == 1 ? :column : T <: RowVector ? :row : a isa Symbol ? get(b.axes, a, :full) : :full
 end
+# A dot runs over the parts of a tuple as well, so `sum(X; dims = 1) .* (1.0, 2.0)` has two rows.
+one_in_a_dot(T) = is_number(T) || under_a_dot(T) <: Ref
 # Elementwise calls keep the axes that all of their arrays have.
 function note_axes!(b::Builder, s::Statement)
     b.types[s.name] <: AbstractMatrix || return
-    kinds = haskey(TOTALS, s.f) ? Symbol[TOTALS[s.f]] : s.dotted ?
+    kinds = haskey(TOTALS, s.f) ? Symbol[TOTALS[s.f]] :
+        s.f === permutedims && length(s.args) == 1 && atom_type(b, only(s.args)) <: AbstractVector ? Symbol[:row] :
+        s.dotted && all(a -> (T = atom_type(b, a); is_array(T) || one_in_a_dot(T)), s.args) ?
         unique!(Symbol[axes_of(b, x) for x in s.args if is_array(atom_type(b, x))]) : Symbol[]
     length(kinds) == 1 && only(kinds) !== :full && (b.axes[s.name] = only(kinds))
     nothing
@@ -352,12 +356,14 @@ function array_rule!(w::Sweep, f::Beside, s::Statement, c)
     before = 0
     for x in s.args
         T = atom_type(b, x)
-        # One column or row, or as many as the array has when the gradient runs.
-        count = T <: Union{Number,axis == 2 ? AbstractVector : RowVector} ? 1 :
+        # One column or row, or as many as the array has when the gradient runs. A matrix with one
+        # row, such as `permutedims(v)`, is not asked: a loop would have to keep it for that.
+        single = T <: Union{Number,axis == 2 ? AbstractVector : RowVector}
+        count = single || T <: AbstractMatrix && axes_of(b, x) === (axis == 2 ? :column : :row) ? 1 :
             T <: AbstractVector ? write!(b, length, x) : write!(b, size, x, axis)
         upto = plus(before, count)
         if is_active(b, x)
-            place = count === 1 ? upto : write!(b, (:), plus(before, 1), upto)
+            place = single ? upto : write!(b, (:), plus(before, 1), upto)
             across = T <: Union{Number,axis == 2 ? RowVector : AbstractVector} ? 1 : GlobalRef(Base, :(:))
             part = is_number(atom_type(b, c)) ? c :
                 write!(b, getindex, c, (b.types[s.name] <: AbstractVector ? (place,) : axis == 2 ? (across, place) : (place, across))...)
@@ -373,7 +379,7 @@ array_rule!(w::Sweep, ::typeof(permutedims), s::Statement, c) = is_number(atom_t
 # Each makes an array of its own. `permutedims` does not: of a vector it shows the vector's memory.
 append!(OWN_MEMORY, Any[hcat, vcat, cumsum, running_down, running_across])
 # The size of what these give follows from those of their operands.
-append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, running_across])
+append!(SIZED_BY_ARRAYS, Any[hcat, vcat, permutedims, cumsum, running_down, running_across, keys(TOTALS)...])
 
 # These keep their call, which has a reverse above.
 function matrix_call!(b::Builder, f::Beside, args)
