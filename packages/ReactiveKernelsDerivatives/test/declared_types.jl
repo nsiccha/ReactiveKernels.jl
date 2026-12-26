@@ -86,16 +86,26 @@ const ASSERTED = [
     :(x > 0 ? 2x : x::Int) => 2.0, :(k isa Int ? k::Int * 1e-5 * x : k::Float64 * x) => 1.0,
     :(x > 0 ? 2x : x::Union{Int,Float32} * x) => 2.0, :(sum(held.(x .* ones(2)))) => 4.0,
     :(begin; log(x)::Float64; x::Real * (x::Float64); end) => 0.8,
+    # `s` is an `Int` in the first pass.
+    :(begin; s = 0; for i in 1:3; s = i > 0 ? s::Real + x : x + s; end; s; end) => 3.0,
+    :(begin; s = 0.0; for i in 1:3; s = i > 0 ? s::Float64 + x : x + s; end; s; end) => 3.0,
 ]
 @testset "a type asserted: $block" for (block, slope) in ASSERTED
     f, kernel = in_julia(block), kernel_of(block)
     value, ours = Base.invokelatest(prepare(gradient_kernel(kernel; active = :x, want = :lp)), 0.4, 100_000)
     @test value === Base.invokelatest(f, 0.4, 100_000)
-    like_enzyme(([ours],), ([last(theirs(kernel, 0.4, 100_000))],), ([slope],))
+    # Enzyme refuses a loop whose number is an `Int` and then a `Float64`.
+    enzyme = ask_enzyme((args...) -> theirs(kernel, args...), 0.4, 100_000)
+    enzyme === nothing ? (@test ours ≈ slope rtol = 1e-14) : like_enzyme(([ours],), ([last(enzyme)],), ([slope],))
 end
 @testset "a type asserted where Julia throws" begin
     refused(block, words) = @test_throws words gradient_kernel(kernel_of(block); active = :x, want = :lp)
     refused(:(2 * x::Int), "`x::Int`, where `x` is a Float64")
+    for start in (0, 0.0f0)
+        block = :(begin; s = $start; for i in 1:3; s = i > 0 ? s::Float64 + x : x + s; end; s; end)
+        @test_throws TypeError Base.invokelatest(in_julia(block), 0.4, 1)
+        refused(block, "`s`")
+    end
     refused(:(begin; y = zeros(2); y[1]::Int = 2; y[1] * x; end), "where the array has entries of the type Float64")
     # The arm throws if it runs, and so does a line that nobody reads.
     for (block, error) in (:(x > 1 ? 2x : x::Int) => TypeError, :(x > 1 ? 2x : sin(x::Int) * x) => TypeError, :(begin; log(x - 1)::Float64; x; end) => DomainError)

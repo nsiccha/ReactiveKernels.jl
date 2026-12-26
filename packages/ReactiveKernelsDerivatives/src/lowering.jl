@@ -193,7 +193,11 @@ function asserted!(b::Builder, s::Scope, x, type)
     value = lower!(b, s, x)
     never(b, value) && return value
     T, X = type_in(b, s, type), atom_type(b, value)
-    T isa Type && !(X <: T) || return value
+    if !(T isa Type) || X <: T
+        # A number that a loop starts as an `Int` is one here in its first pass.
+        T isa Type && !(Real <: T) && note_types!(b, typeof, Any[value], false)
+        return value
+    end
     # An arm that does not run throws nothing.
     b.in_an_arm && typeintersect(X, T) === Union{} || refuse("`", x, "::", type, "`, where `", x, "` is a ", X)
     write!(b, typeassert, value isa Parts ? whole!(b, value) : value, T isa DataType && is_number(T) ? type_name(T) : bound!(b, :asserted_type, T))

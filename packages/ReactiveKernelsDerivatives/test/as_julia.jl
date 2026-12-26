@@ -67,6 +67,9 @@ const FORMS = [
     # `y[i]::T = v` asks the entry that stands there, and writes `v` as it is.
     "a write with a type" => ([:(zeros(2)), :(ones(Float32, 2)), :(zeros(Int, 2)), :(fill(0x01, 2)), :(copy(q)), :(copy(u))],
         [p -> :(begin; y = $p; y[1]::$T = $x; y[1] * q[1]; end) for T in (:Float64, :Int, :Real, :Float32) for x in (2, 2.0)]),
+    # In the first pass `s` is what the loop starts from.
+    "a type asserted in a pass" => ([0, 0.0, 0.0f0, 0x00, true, :(q[2])],
+        [p -> :(begin; s = $p; for i in 1:3; s = i > 0 ? s::$T + q[1] : q[1] + s; end; s; end) for T in (:Float64, :AbstractFloat, :Real, :Any)]),
     "a moving write with a type" => ([:(zeros(2)), :(copy(q))], [p -> :(begin; y = $p; y[1]::$T = q[2]; y[1] * q[1]; end) for T in (:Float64, :Real)]),
     "over steps" => (STEPS, [p -> :(sum($f, $p)) for f in (:first, :last, :of_both, :told)]),
     "a part" => ([TOGETHER; NUMBERS; VECTORS], [p -> :(first($p, 1)), p -> :(first($p, 2)), p -> :(last($p, 2)), p -> :($p[1]), p -> :($p[2]), p -> :($p[end]), p -> :(getfield($p, 1)),

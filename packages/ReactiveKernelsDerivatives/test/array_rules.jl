@@ -116,6 +116,9 @@ end
     refused(:(sum(energy.(q))), "`energy`: the reverse of this function is written for one call, not for a dot")
     refused(:(begin; A = zeros(2); for i in 1:2; A[i] = q[i]; end; e = energy(A); for i in 1:2; A[i] = 2 * q[i]; end; e + sum(A); end), "a write into `A`, which another value may share")
     refused(:(energy((q[1], q[2]))), "`energy`")
+    # Each pass writes over the array that the rule keeps for the way back.
+    refused(:(begin; A = zeros(2); s = 0.0; for k in 1:3; for i in 1:2; A[i] = q[i] * k; end; s += energy(A); end; s; end), "a loop whose reverse needs a")
+    refused(:(begin; A = zeros(2); s = 0.0; e = 0.0; for k in 1:3; for i in 1:2; A[i] = q[i] * k; end; s += e * q[1]; e = energy(A); end; s; end), "a loop whose reverse needs a")
     # Each pass reads the one before, so the way back needs what every pass kept.
     refused(:(begin; s = 1.0; for k in 1:size(X, 1); s = s * energy(q .* k); end; s; end), "a loop whose reverse needs a")
     @test_throws "`energy` of a value for each cell of a plate" gradient_kernel(in_a_plate; active = :q)
