@@ -232,6 +232,18 @@ _arena_rows(m::_MadeAtRow{F,A,L}) where {F,A,L} = _MadeAtRow(_arena_row_callable
 _arena_rows(b::_BlockOf) = _BlockOf(_arena_rows(b.array), b.first, b.last)
 _arena_row_callable(f) = f
 _arena_row_callable(f::PreparedKernel) = _DeviceKernel(f)
+# What the code of its cells asks for the type of an array.
+_question_in(f::_PartitionLoop, n = nothing) = _question_at_rows(f.rows)
+_question_at_rows(n) = nothing
+_question_at_rows(b::_BlockOf) = _question_at_rows(b.array)
+function _question_at_rows(m::_MadeAtRow)
+    asks = m.f isa PreparedKernel ? _asks_for_a_type(m.f, IdDict{Any,Any}()) : nothing
+    for operand in m.operands
+        asks === nothing || return asks
+        asks = _question_at_rows(operand)
+    end
+    asks
+end
 @inline _outside(arena::ProceduresDevice.Arena, x, i) = ProceduresDevice.fail!(arena, ProceduresDevice.OUT_OF_RANGE)
 @inline _uneven(arena::ProceduresDevice.Arena, n, m) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
 @inline _not_a_vector(arena::ProceduresDevice.Arena, n) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)

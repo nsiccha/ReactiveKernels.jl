@@ -74,8 +74,27 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 # a recursion and give up on its type, and the call would allocate.
 @inline (b::_BoundToArena{<:Union{_SlotGradient,_JuliaDerivative}})(arguments::Vararg{Any,N}) where {N} = @inline b.f(b.arena, arguments...)
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
-@inline (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N} =
-    ProceduresDevice._stored_in(b.arena, b.f.f(map(_for_a_question, arguments)...))
+@inline function (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N}
+    given = map(_for_a_question, arguments)
+    value = b.f.f(given...)
+    _still(given, arguments) || ProceduresDevice._needs_julias("a function that a kernel calls writes into an array that the kernel was given")
+    _given_back(ProceduresDevice._stored_in(b.arena, value), value, given, arguments)
+end
+# Whether the call has left the arrays that it was given as they were.
+@inline _still(given, argument) = true
+@inline _still(given::Array, argument::Union{ProceduresDevice.ArenaArray,ProceduresDevice.Wrapped}) = all(k -> isequal(given[k], argument[k]), 1:length(given))
+@inline _still(given::Union{Tuple,NamedTuple}, argument::Union{Tuple,NamedTuple}) = all(map(_still, Tuple(given), Tuple(argument)))
+# A kernel can give back an array that it was given. The code around then has one array by
+# two names, which a write into it shows, and not a copy.
+@inline _given_back(stored, value, given, arguments) = stored
+@inline _given_back(stored::Union{Tuple,NamedTuple}, value::Union{Tuple,NamedTuple}, given, arguments) =
+    map((s, v) -> _given_back(s, v, given, arguments), stored, value)
+@inline _given_back(stored::ProceduresDevice.ArenaArray, value::Array, given, arguments) = something(_one_given(typeof(stored), value, given, arguments), stored)
+@inline _one_given(S, value, given, argument) = nothing
+@inline _one_given(::Type{S}, value, given::Array, argument) where {S} = given === value && argument isa S ? argument : nothing
+@inline _one_given(::Type{S}, value, given::NamedTuple, argument::NamedTuple) where {S} = _one_given(S, value, Tuple(given), Tuple(argument))
+@inline _one_given(::Type{S}, value, given::Tuple, argument::Tuple) where {S} = isempty(given) ? nothing :
+    something(_one_given(S, value, first(given), first(argument)), _one_given(S, value, Base.tail(given), Base.tail(argument)), Some(nothing))
 # An argument of a kernel that asks for the type of an array, as Julia has it. A view, a
 # list and an array inside another value would need Julia's own arrays there, and so does
 # one of `Bool`: that of `x .> 0` is a `BitArray` in Julia, that of `fill(true, 3)` is not.
@@ -97,7 +116,7 @@ _slot_form(child::_KernelPreparedChild, known) = _form_in(child.kernel, nothing,
 function _slot_form(k::PreparedKernel, _)
     known = IdDict{Any,Any}()
     form = _DeviceKernel(k, known)
-    _calls_derivative(form) ? _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), known) : nothing
+    _calls_derivative(form) ? _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known) : nothing
 end
 # One with keywords or defaults binds them as in Julia. An array of the slot is none of the
 # type that a keyword declares, so the child's kernel alone checks that type.

@@ -319,6 +319,10 @@ function _looked_at(@nospecialize(f), known::IdDict{Any,Any})
         # Functions that call each other, or one that calls itself, have no code for the
         # arena. If one of them needs some, all are Julia's.
         foreach(g -> known[g] = state(g, false), circle)
+        if any(g -> any(m -> _asks_in_method(m, known), _sources_of(g, known).methods), circle)
+            foreach(g -> known[g] = state(g, true, Tuple(map(_asking_method, _sources_of(g, known).methods))), circle)
+            return known[f]
+        end
         julias = any(g -> any(m -> _calls_julias(m, known) || _wants_code(m) || _calls_traced(m, known), _sources_of(g, known).methods), circle)
         foreach(g -> known[g] = state(g, julias), circle)
         return known[f]
@@ -368,12 +372,26 @@ _calls_traced(m, known) = any(((g, _),) -> g isa Function && !_ours_or_julias(pa
 # Whether a method makes arrays or declares some.
 _wants_code(m, body = _native_body(m)) = _names_array(m.result, m.mod) || _makes_arrays(body) || _calls_fill(body, m.mod) || _calls_one_of(body) || _takes_julias(body, m.mod) || _only_julias(m.signature)
 _native_body(m) = _kernel_native_body(m.body, m.mod, Set{Symbol}([collect(Symbol, m.names); m.given]))
+# In place of the code of a method that asks for the type of an array: for one of the arena
+# it needs Julia's own.
+struct _Asks end
+_name_count(m) = m.more ? -length(m.names) : length(m.names)
+_asking_method(m) = _TracedMethod{m.signature,_name_count(m),_Asks}(_Asks())
+# Whether a method asks: itself, in a kernel that it calls, whose code stands in its own, or
+# in another such function. What `where` binds is mostly the type of a number.
+function _asks_in_method(m, known, body = _native_body(m))
+    bound = NamedTuple{Tuple(m.given)}(map(_ -> nothing, Tuple(m.given)))
+    _asks_for_a_type(body, m.mod, Set{Symbol}(m.names), bound, known) === nothing || return true
+    any(((g, _),) -> g isa Function && !_ours_or_julias(parentmodule(g)) && _has_asking_method(_traced(g, known)), m.read.uses)
+end
+_has_asking_method(t) = t isa _TracedFunction && any(m -> m.code isa _Asks, t.methods)
 # A method with code for the arena; `nothing` for one that needs none, and `:julias` for one
 # that needs Julia's own arrays.
 function _traced_method(m, known)
-    _calls_julias(m, known) && return :julias
     (; names, mod, given) = m
     body = _native_body(m)
+    _asks_in_method(m, known, body) && return _asking_method(m)
+    _calls_julias(m, known) && return :julias
     if m.result !== nothing
         returned = Symbol("#returned")
         body = Expr(:block, Expr(:(=), returned, body), Expr(:call, GlobalRef(@__MODULE__, :_declared_local), m.result, returned))
@@ -390,7 +408,7 @@ function _traced_method(m, known)
     bindings = _traced_bindings(around)
     _lifts(arguments, code, keys(bindings)) || return :julias
     code = _helper_record(arguments, code, mod, bindings)
-    _TracedMethod{m.signature,m.more ? -length(names) : length(names),typeof(code)}(code)
+    _TracedMethod{m.signature,_name_count(m),typeof(code)}(code)
 end
 # Whether an argument is declared as an `Array`, which no array of the arena is, or as a
 # type that holds some.
@@ -406,6 +424,7 @@ end
 @inline function (t::_TracedFunction)(arena, arguments::Vararg{Any,N}) where {N}
     method = _method_called(t, arguments...)
     method === nothing && return ProceduresDevice.called(arena, t.f, arguments...)
+    method.code isa _Asks && return _from_storage(typeof(arguments)) ? _asks_in_storage() : ProceduresDevice.called(arena, t.f, arguments...)
     given = (_type_arguments(t.f, method, arguments...)..., _formals(method, arguments)...)
     # What Base has for a `Vector` only fails for sure with another array. Where a plain call
     # reaches another method than the one that is meant, that one fails here.

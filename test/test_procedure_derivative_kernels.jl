@@ -9,6 +9,7 @@ using ReactiveKernels.ProceduresDevice
 using DifferentiationInterface
 using KernelAbstractions: KernelAbstractions
 import Enzyme
+using LinearAlgebra: LinearAlgebra
 using Test
 
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -711,6 +712,241 @@ end
     p = method(writes, [:q => V, :data => V], :y; types = (; y = Float64))
     @test interpret(p, Q[:, 1], DATA) ≈ 1105.0
     same_as_julia(p, (Q, Shared(DATA)), (zeros(3),); named = false)
+end
+
+# Prepared kernels that the code of another one reaches in every way there is.
+const PREPARED_IN_ONE = KernelCallee(asking_in_one).prepared
+const PREPARED_WITHOUT_SLOPE = KernelCallee(asking_without_slope).prepared
+const PREPARED_KERNELS = (PREPARED_IN_ONE, PREPARED_WITHOUT_SLOPE)
+struct HoldsKernel{F}
+    f::F
+    scale::Float64
+end
+const HOLDS_IN_ONE = HoldsKernel(PREPARED_IN_ONE, 2.0)
+const HOLDS_DEEPER = HoldsKernel((; inner = HoldsKernel(PREPARED_WITHOUT_SLOPE, 1.0)), 1.0)
+const HOLDS_AUTHORED = HoldsKernel(asking_without_slope, 1.0)
+const IN_VECTOR, IN_DICTIONARY, IN_REFERENCE = [PREPARED_WITHOUT_SLOPE], Dict(:a => PREPARED_WITHOUT_SLOPE), Ref(PREPARED_WITHOUT_SLOPE)
+module AskingKernels
+    using ..ReactiveKernels
+    const OF_ANOTHER_MODULE = KernelCallee(@kernel asks(q::Vector{Float64}) = begin
+        out = q isa Vector ? sum(q) : -1.0
+    end).prepared
+end
+calls_prepared(q) = PREPARED_WITHOUT_SLOPE(q)
+# One that names the value that holds it, and values that hold each other.
+mutable struct NamesItself
+    f::Any
+    scale::Float64
+end
+const NAMES_ITSELF = NamesItself(nothing, 2.0)
+@kernel names_itself(q::V) = begin
+    out = NAMES_ITSELF.scale * sum(q)
+end
+NAMES_ITSELF.f = KernelCallee(names_itself).prepared
+@kernel gives_its_argument(q::V, data::V) = begin
+    out = q isa Vector ? q : slope(q, data)[2]
+end
+@kernel gives_of_a_tuple(p, data::V) = begin
+    out = p[1] isa Vector ? p[1] : slope(p[1], data)[2]
+end
+@testset "a kernel that asks for a type, however the code reaches it" begin
+    in_storage(p) = ReactiveKernels._device_binding(only(p.body).callee) isa ReactiveKernels._DeviceKernel
+    function checked(kernel, wants...)
+        for want in wants
+            p = method(kernel, [:q => V, :data => V, :on => Bool], want; types = NamedTuple{(want,)}((Float64,)))
+            same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+        end
+    end
+    @kernel by_name(q::V, data::V, on::Bool) = begin
+        in_loop = begin
+            total = 0.0
+            for i in 1:2
+                total += PREPARED_WITHOUT_SLOPE(i .* q)
+            end
+            total
+        end
+        in_function = sum(map(x -> PREPARED_WITHOUT_SLOPE([x, x]), q))
+        in_named_function = begin
+            f(x) = PREPARED_IN_ONE(x, data) + 1.0
+            f(q)
+        end
+        tried = begin
+            try
+                PREPARED_IN_ONE(q, data)
+            catch
+                -5.0
+            end
+        end
+        of_a_module = AskingKernels.OF_ANOTHER_MODULE(q)
+        of_a_function = calls_prepared(q)
+        itself::Float64 = on ? NAMES_ITSELF.f(q) : 0.0
+    end
+    checked(by_name, :in_loop, :in_function, :in_named_function, :tried, :of_a_module, :of_a_function, :itself)
+    @kernel in_values(q::V, data::V, on::Bool) = begin
+        first_of_two = on ? PREPARED_KERNELS[1](q, data) : 0.0
+        second_of_two = on ? PREPARED_KERNELS[2](q) : 0.0
+        held = on ? HOLDS_IN_ONE.f(q, data) : 0.0
+        held_deeper = on ? HOLDS_DEEPER.f.inner.f(q) : 0.0
+        held_authored::Float64 = HOLDS_AUTHORED.f(q)
+        in_vector = IN_VECTOR[1](q)
+        in_dictionary = IN_DICTIONARY[:a](q)
+        in_reference = IN_REFERENCE[](q)
+        # The kernel beside this number is not called.
+        only_a_number = HOLDS_IN_ONE.scale * sum(q)
+    end
+    checked(in_values, :first_of_two, :second_of_two, :held, :held_deeper, :held_authored, :in_vector, :in_dictionary, :in_reference, :only_a_number)
+    @test in_storage(method(in_values, [:q => V, :data => V, :on => Bool], :only_a_number; types = (; only_a_number = Float64)))
+    # Bound data that hold one.
+    @kernel from_data(q::V, model) = begin
+        out = model.f(q) + sum(model.f(k .* q) for k in 1:2)
+    end
+    c = KernelCallee(from_data; have = (:q,), want = :out, bound = (; model = (; f = PREPARED_WITHOUT_SLOPE)))
+    same_as_julia(Procedure(:bound; inputs = [:q => V], outputs = :out, types = (; out = Float64), body = [Call(:out, c, (:q,))]), (Q,), (zeros(3),); named = false, allocates = true)
+    # A variable, a function, a keyword or a field of the same name is no kernel.
+    @kernel own_name(q::V, data::V, on::Bool) = begin
+        variable = begin
+            PREPARED_WITHOUT_SLOPE = 2.0
+            PREPARED_WITHOUT_SLOPE * sum(k .* q for k in 1:2)[1]
+        end
+        its_function = begin
+            PREPARED_WITHOUT_SLOPE(x) = 2 * sum(x)
+            PREPARED_WITHOUT_SLOPE(q)
+        end
+        field = (; PREPARED_WITHOUT_SLOPE = 2.0).PREPARED_WITHOUT_SLOPE * sum(q)
+    end
+    checked(own_name, :variable, :its_function, :field)
+    # The array that such a kernel was given and gives back is one array, not two.
+    @kernel one_array(q::V, data::V, on::Bool) = begin
+        writes_result = begin
+            x = 2 .* q
+            r = gives_its_argument(x, data)
+            r[1] = 100.0
+            x[1] + r[1]
+        end
+        writes_argument = begin
+            x = 2 .* q
+            r = gives_its_argument(x, data)
+            x[1] = 100.0
+            r[1] + r[2]
+        end
+        of_a_tuple = begin
+            x = 2 .* q
+            r = gives_of_a_tuple((x, 1.0), data)
+            r[1] = 100.0
+            x[1] + r[2]
+        end
+    end
+    checked(one_array, :writes_result, :writes_argument, :of_a_tuple)
+    # In the cells of a partition.
+    @kernel asking_cells(q::V, y::V, unit::Vector{Int}) = begin
+        cells = plate(q, y) do a, b
+            asking_in_one([a, b], [b, 2b])
+        end
+    end
+    unit, y = [1, 2, 1, 2], [0.5, 1.0, 1.5, 2.0]
+    per_unit = plate_partition(asking_cells, :cells; by = :unit, index = :label, name = :total)
+    c = KernelCallee(per_unit; have = (:q, :label), want = :total, bound = (; y, unit))
+    p = Procedure(:units; inputs = [:q => V, :label => Int], outputs = :total, body = [Call(:total, c, (:q, :label))])
+    same_as_julia(p, ([i + 0.1s for i in 1:4, s in 1:3], [1, 2, 1]), (zeros(3),); named = false, allocates = true)
+end
+
+# The questions themselves. Each kernel is behind a reference, where no search before a run sees it.
+const ALSO_A_VECTOR = Vector{Float64}
+@kernel asks_a_union(q::V) = begin; out = q isa Union{Nothing,Vector{Float64}} ? 1.0 : 0.0; end
+@kernel asks_an_array(q::V) = begin; out = (q isa Array) + 2 * (q isa AbstractVector) + 4 * (q isa Matrix); end
+@kernel asks_a_view(q::V) = begin; w = view(q, 1:1); out = (w isa Vector) + 2 * (w isa SubArray{Float64,1,Vector{Float64}}); end
+@kernel asks_a_transpose(q::V) = begin; w = q'; out = (w isa Matrix) + 2 * (w isa LinearAlgebra.Adjoint{Float64,Vector{Float64}}); end
+@kernel asks_a_tuple(q::V) = begin; w = (q, 1); out = (w isa Tuple{Vector{Float64},Int}) + 2 * (w isa Tuple); end
+@kernel asks_two_types(q::V) = begin; w = 2 .* q; out = (typeof(q) == typeof(w)) + 2 * (typeof(q) === Vector{Float64}) + 4 * (typeof(w) != Vector{Float64}); end
+@kernel asks_a_bound(q::V) = begin; out = (typeof(q) <: Vector) + 2 * (Matrix{Float64} >: typeof(q)); end
+@kernel asks_a_mask(q::V) = begin; w = q .> 2; out = (w isa AbstractVector{Bool}) + 2 * (w isa BitVector); end
+@kernel asks_by_a_name(q::V) = begin; out = (q isa ALSO_A_VECTOR) + 2 * (typeof(q) == ALSO_A_VECTOR); end
+@kernel asks_with_a_value(q::V, T) = begin; out = (q isa T) + 2 * (typeof(q) == T); end
+@kernel asks_with_a_local(q::V) = begin; T = Vector{Float64}; out = (q isa T) + 2 * (typeof(q) == T); end
+@kernel asks_of_each(q::V) = begin; out = sum(isa.((q, 1.0), Vector)) + 2 * any(x -> isa(x, Vector), (1.0, q)); end
+@kernel asks_one_vector(q::V) = begin; out = q isa Vector ? sum(q) : -1.0; end
+@traceable calls_an_asking_kernel(q) = asks_one_vector(q) + sum(zeros(2))
+@traceable calls_a_comparing_kernel(q) = asks_two_types(q) + sum(zeros(2))
+@traceable asks_for_a_vector(q) = (q isa Vector ? 1.0 : -1.0) + sum(zeros(2))
+@traceable calls_one_that_asks(q) = asks_for_a_vector(2 .* q) + sum(ones(2))
+@traceable asks_after_steps(q, n) = n == 0 ? asks_for_a_vector(q) + sum(q) : asks_after_steps(2 .* q, n - 1)
+struct LinkedList
+    value::Float64
+    next::Union{Nothing,LinkedList}
+end
+@kernel asks_with_a_list(q::V, l) = begin; out = q isa Vector ? sum(q) * l.value : -1.0; end
+const ASKS_WITH_A_LIST, LINKED = Ref{Any}(KernelCallee(asks_with_a_list).prepared), LinkedList(2.0, LinkedList(3.0, nothing))
+@traceable catches_an_error(q) = try; only_a_vector(q) + sum(zeros(2)); catch; -5.0; end
+only_a_vector(q::Vector) = sum(q)
+@traceable asks_for_a_number(q, x::T) where {T} = (z = zeros(T, 2); z[1] = x isa T ? x : -1.0; sum(z) + sum(q))
+const ASKS = map(k -> KernelCallee(k).prepared, (asks_a_union, asks_an_array, asks_a_view, asks_a_transpose, asks_a_tuple, asks_two_types,
+    asks_a_bound, asks_a_mask, asks_by_a_name, asks_with_a_local, asks_of_each))
+const ASKS_BEHIND = map(f -> Ref{Any}(f), ASKS)
+const ASKS_WITH_A_VALUE = Ref{Any}(KernelCallee(asks_with_a_value).prepared)
+@kernel scaled_sum(q::V, k::Float64 = 2.0; data::V, shift::Float64 = k + 1) = begin
+    out = k * sum(q .* data) + shift
+end
+@testset "a keyword of a child kernel takes an array of the method" begin
+    @kernel with_keywords(q::V, data::V, on::Bool) = begin
+        in_an_arm = on ? scaled_sum(q; data) : 0.0
+        at_once = scaled_sum(q; data) + scaled_sum(2 .* q, 3.0; data = data .+ 1, shift = 1.0)
+        in_a_loop = begin
+            total = 0.0
+            for i in 1:2
+                total += scaled_sum(i .* q; data)
+            end
+            total
+        end
+    end
+    for want in (:in_an_arm, :at_once, :in_a_loop)
+        same_as_julia(method(with_keywords, [:q => V, :data => V, :on => Bool], want), (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false)
+    end
+    # Another type is refused as before.
+    @kernel gives_a_matrix(q::V, on::Bool) = begin
+        out = on ? scaled_sum(q; data = [q q]) : 0.0
+    end
+    @test_throws TypeError prepare(gives_a_matrix; have = (:q, :on), want = :out)([1.0, 2.0], true)
+end
+
+@testset "questions for the type of an array give Julia's answer in storage" begin
+    @kernel by_position(q::V, k::Int) = begin
+        out::Float64 = ASKS_BEHIND[k][](q)
+    end
+    p = method(by_position, [:q => V, :k => Int], :out; types = (; out = Float64))
+    m = prepare_nonallocating(p)
+    @testset "question $k" for k in eachindex(ASKS)
+        @test interpret(p, Q[:, 1], k) == m(Q[:, 1], k) == ASKS[k](Q[:, 1])
+    end
+    @kernel with_a_value(q::V) = begin
+        out::Float64 = ASKS_WITH_A_VALUE[](q, Vector{Float64}) + 10 * ASKS_WITH_A_VALUE[](q, Matrix{Float64})
+    end
+    @test prepare_nonallocating(method(with_a_value, [:q => V], :out; types = (; out = Float64)))(Q[:, 1]) == 3.0
+    # In functions whose source is kept, by themselves or in the code of a kernel they call.
+    @kernel in_functions(q::V, data::V, on::Bool) = begin
+        of_a_kernel::Float64 = calls_an_asking_kernel(q)
+        of_code::Float64 = calls_a_comparing_kernel(q)
+        its_own::Float64 = asks_for_a_vector(q)
+        one_calls_another::Float64 = calls_one_that_asks(q)
+        calls_itself::Float64 = asks_after_steps(q, 3)
+        its_catch::Float64 = catches_an_error(q)
+        of_numbers::Float64 = asks_for_a_number(q, 1.5)
+    end
+    for want in (:of_a_kernel, :of_code, :its_own, :one_calls_another, :calls_itself, :its_catch, :of_numbers)
+        p = method(in_functions, [:q => V, :data => V, :on => Bool], want; types = NamedTuple{(want,)}((Float64,)))
+        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+    end
+    # The search ends for the type of a value that holds one of its own type.
+    @kernel with_a_list(q::V, data::V, on::Bool) = begin
+        out::Float64 = ASKS_WITH_A_LIST[](q, LINKED)
+    end
+    same_as_julia(method(with_a_list, [:q => V, :data => V, :on => Bool], :out; types = (; out = Float64)), (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+    # Julia knows the type after the question as it does after a plain `isa`.
+    @kernel may_be_missing(q::Union{Nothing,Vector{Float64}}) = begin
+        out = q isa Vector ? sum(q) : 0.0
+    end
+    f = prepare(may_be_missing; have = (:q,), want = :out)
+    @test only(Base.return_types(f, (Union{Nothing,Vector{Float64}},))) === Float64
+    @test f([1.0, 2.0]) == 3.0 && f(nothing) == 0.0
 end
 
 @testset "a range, a tuple and a wrapped array" begin

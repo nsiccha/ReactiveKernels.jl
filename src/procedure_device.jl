@@ -3,8 +3,10 @@
 
 # A declared input takes the device's array where it takes the `Array` that this stands
 # for, also inside a tuple or a named tuple.
-@inline (check::_AuthoredInputCheck{T})(value::Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) where {T} =
-    value isa T || _takes_device(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
+const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}
+@inline (check::_AuthoredInputCheck{T})(value::_HasDevice) where {T} =
+    value isa T || _taken_for(T, value) ? nothing : throw(MethodError(check, (value,)))
+@inline _taken_for(::Type{T}, value::_HasDevice) where {T} = _takes_device(T, typeof(value))
 _stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
     D <: ProceduresDevice.ArrayList ? Vector{Vector{eltype(eltype(D))}} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
@@ -502,7 +504,10 @@ function _device_binding(k::PreparedKernel)
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
     _in_arena_or_julia(k, known -> _DeviceKernel(k, known))
 end
-_device_binding(c::KernelCallee) = _in_arena_or_julia(c.prepared, known -> _DeviceKernel(_device_prepared(c), known))
+function _device_binding(c::KernelCallee)
+    k = _device_prepared(c)
+    _in_arena_or_julia(k, known -> _DeviceKernel(k, known), c.prepared)
+end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 # A kernel whose joined lists are copied, for a step that writes to its results.

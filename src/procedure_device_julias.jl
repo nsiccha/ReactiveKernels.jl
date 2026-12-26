@@ -1,8 +1,8 @@
 # A kernel whose own code asks for the type of an array, as `x isa Vector` or
 # `typeof(x) == typeof(y)`, runs with Julia's own arrays (`ProceduresDevice.OnJulias`): one
 # of the arena is an `AbstractVector` and no `Vector`. What only takes a copy of an array,
-# such as a `Vector{Vector{Float64}}`, is found where that happens (`_needs_julias`). A
-# function that the kernel calls is not read.
+# such as a `Vector{Vector{Float64}}`, is found where that happens (`_needs_julias`). Of the
+# functions that the kernel calls, only those with `@traceable` are read (`_Asks`).
 
 # A type that takes an `Array` and no array of the arena, also `DenseVector`, or that holds
 # one, as a tuple. What a broadcast of tests gives is a `BitArray` in Julia.
@@ -14,7 +14,7 @@ _has_julias(@nospecialize(T)) = T isa TypeVar ? _has_julias(T.ub) : Base.isvarar
 
 # What a name in a kernel's code stands for, as its module `mod` has it, or `nothing`.
 _value_named(@nospecialize(x), mod) = x isa Union{Function,Type} ? x : nothing
-_value_named(x::GlobalRef, mod) = isdefined(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing
+_value_named(x::GlobalRef, mod) = _kernel_global_binding(x.mod, x.name)
 _value_named(x::Symbol, mod) = mod === nothing ? nothing : _value_named(GlobalRef(mod, x), mod)
 function _value_named(x::Expr, mod)
     Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol || return nothing
@@ -25,8 +25,9 @@ end
 # The first question of a kernel's code for the type of an array, or `nothing`. With `known`,
 # only one that the kernel's form in a slot leaves to the arrays it gets there: a child that
 # has a form of its own in that slot (`_form_in`) answers for itself.
-function _asks_for_a_type(k::PreparedKernel, known = nothing)
-    for (f, r) in zip(k.callables, k.lowered_recipes)
+_asks_for_a_type(k::PreparedKernel, known = nothing) = _asks_for_a_type(k.callables, k.lowered_recipes, known)
+function _asks_for_a_type(@nospecialize(callables::Tuple), @nospecialize(recipes::Tuple), known = nothing)
+    for (f, r) in zip(callables, recipes)
         asks = _asks_in_step(f, r, known)
         asks === nothing || return asks
         known === nothing && continue
@@ -75,23 +76,28 @@ end
 _captured(@nospecialize(f)) = (record = _source_record(f); record === nothing ? (;) : _source_captures(record))
 const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 # Only one whose answer differs for an array of the arena: it names a type of Julia's
-# arrays, also within another as in `Tuple{Vector{Float64},Int}`, or compares the types of
-# two values, as `typeof(x) == typeof(y)`. `own` are the names of variables, which name
-# nothing in the module, and `captures` the values that others have in its place.
+# arrays, also within another as in `Tuple{Vector{Float64},Int}`, compares the types of
+# two values, as `typeof(x) == typeof(y)`, or tests against a type that a variable holds,
+# which may be any. `own` are the names of variables, which name nothing in the module, and
+# `captures` the values that others have in its place. A `catch` counts too: it would also
+# take the errors that only an array of the arena gives, as from a function for a `Vector`.
 function _asks_for_a_type(ex, mod, own, captures = (;), known = nothing)
     ex isa Expr || return _child_asks(ex isa QuoteNode ? ex.value : ex, nothing, known)
     ex.head in (:quote, :inert) && return nothing
+    ex.head === :try && length(ex.args) > 2 && ex.args[3] !== false && return ex
     own = union(own, _bound_by(ex), _locals(ex, true))
     value(a) = !(a isa Symbol) ? _value_named(a, mod) : a in own ? nothing :
         haskey(captures, a) ? (c = captures[a]; c isa Union{Function,Type} ? c : nothing) : _value_named(a, mod)
     names_julias(a) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(names_julias, a.args))
     type_of_a_name(a) = Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol && value(a.args[1]) === typeof
+    held(a) = a isa Symbol && a in own
     dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
     test = ex.head === :call || dotted ? value(ex.args[1]) : nothing
     if ex.head in (:comparison, :<:, :>:) || any(f -> f === test, _TYPE_TESTS)
         parts = dotted ? ex.args[2].args : test === nothing ? ex.args : ex.args[2:end]
         any(names_julias, parts) && return ex
         count(type_of_a_name, parts) + (test === isa && first(parts) isa Symbol) > 1 && return ex
+        (test === isa ? held(last(parts)) : any(type_of_a_name, parts) && any(held, parts)) && return ex
     end
     called = ex.head === :call && first(ex.args) isa QuoteNode
     for (k, a) in pairs(ex.args)
@@ -101,10 +107,20 @@ function _asks_for_a_type(ex, mod, own, captures = (;), known = nothing)
     nothing
 end
 
-# A kernel as a callee: its code in the arena, or itself where that asks.
-function _in_arena_or_julia(k::PreparedKernel, in_arena, known = IdDict{Any,Any}())
+# The search reads what the code names. A kernel that it reaches through a container, a
+# structure, bound data or a function is called itself. Where it gets an array of the arena
+# and asks (`PreparedKernel.asks`), the callees of the method get Julia's own arrays.
+# The type of such an array is among the parameters of what holds one. The fields of a type
+# can come back to it, as in a linked list.
+_in_storage(@nospecialize(T)) = T isa Union ? any(_in_storage, Base.uniontypes(T)) :
+    T isa DataType && (T <: ProceduresDevice.Arena || any(P -> P isa Type && _in_storage(P), T.parameters))
+@generated _from_storage(::Type{A}) where {A<:Tuple} = any(_in_storage, fieldtypes(A))
+_asks_in_storage() = ProceduresDevice._needs_julias("a kernel that the code reaches through a value or a function asks for the type of an array, or catches errors")
+
+# A kernel as a callee: its code in the arena, or where that asks `itself` as Julia runs it.
+function _in_arena_or_julia(k::PreparedKernel, in_arena, itself = k, known = IdDict{Any,Any}())
     asks = _asks_for_a_type(k, known)
-    asks === nothing ? in_arena(known) : ProceduresDevice.OnJulias(k, string("`", _without_lines(asks), "`"))
+    asks === nothing ? in_arena(known) : ProceduresDevice.OnJulias(itself, string("`", _without_lines(asks), "`"))
 end
 _without_lines(ex) = ex isa Expr ? Expr(ex.head, Any[_without_lines(a) for a in ex.args if ex.head === :macrocall || !(a isa LineNumberNode)]...) : ex isa LineNumberNode ? nothing : ex
 ProceduresDevice.on_julias(k::KernelCallee) = ProceduresDevice.on_julias(k.prepared)

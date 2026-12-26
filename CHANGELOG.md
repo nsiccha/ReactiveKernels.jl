@@ -76,6 +76,20 @@ are recorded in the git history only.
   Such a result is filled again by the next call: `copy` it to keep it. A typed local that is
   assigned a name or a conditional, or that stands in a plate's cell or a scan's step, still makes
   a new array.
+- **Fixed:** a method for many items (`prepare_device`) or without allocations
+  (`prepare_nonallocating`) gave a wrong number, without an error, where a child kernel asks for the
+  type of an array, as in `q isa Vector` or `typeof(q) == typeof(w)`, and the code reaches that child
+  through a tuple, a structure, a container, `bound` data, another module, a function or the cells
+  of a `plate_partition`. The same held for a `@traceable` function that asks, for a question about a
+  type that a variable holds (`T = Vector{Float64}; q isa T`), and for a `try` whose `catch` took an error
+  that only the method's own storage gives. Such a method now runs with Julia's own arrays, so it
+  allocates, and a graphics card refuses it. A function without `@traceable` is still not read, nor is
+  one that is called in a kernel reached through a value.
+- **Fixed:** where such a child gives back an array that it was given, a later write through one of
+  the two names shows in the other, as in Julia. In such a method the two were separate arrays.
+- **Fixed:** in such a method, a child kernel takes an array for a keyword with a declared type, as in
+  `on ? child(q; data) : 0.0` with `child(q::Vector{Float64}; data::Vector{Float64})`. It stopped with a
+  `TypeError`.
 
 ## 0.2.365
 
