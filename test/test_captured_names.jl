@@ -56,6 +56,19 @@ converting(x::T) where {T} = @kernel one(q::Float64) = begin; y = T(2) * T(q); e
     @test kernel(3.0) === right
     @test @inferred(kernel(3.0)) === right
 end
+# A default that writes gets a copy of what it writes into: the function it calls is looked up by its name.
+@traceable stores(x, v) = (x[1] += v; x[1])
+stores_too!(x, v) = (x[1] += v; x[1])
+only_reads(x, v) = x[1] + v
+harmless(x, v) = x[1] + v            # not this one, which the captured `harmless` hides
+default_of(f) = (g = sum; let g = f; @kernel(d(x::Vector{Float64}, s::Float64 = g(x, 1.0)) = begin; t::Float64 = sum(x); return s, t; end); end)
+default_over(f) = (harmless = sum; let harmless = f; @kernel(d(x::Vector{Float64}, s::Float64 = harmless(x, 1.0)) = begin; t::Float64 = sum(x); return s, t; end); end)
+@testset "a default that calls a hidden function keeps the caller's array: $(nameof(make)), $(nameof(f))" for make in (default_of, default_over), f in (stores, stores_too!, only_reads)
+    x, kernel = [3.0, 1.0, 2.0], make(f)
+    @test prepare(kernel)(x) == (4.0, 6.0)
+    @test x == [3.0, 1.0, 2.0]
+    @test any(d -> d isa ReactiveKernels._OwnedFunction, getfield(kernel, :call_signature).defaults) == (f !== only_reads)
+end
 @testset "a variable that is not captured is the module's" begin
     @test prepare(the_global(2.0))(3.0) == 15.0
 end

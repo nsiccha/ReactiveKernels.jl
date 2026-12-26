@@ -32,6 +32,9 @@ are recorded in the git history only.
   is refused.
 - **Fixed:** the same for a type parameter of the function around the kernel:
   `f(x::T) where {T} = @kernel …` read the module's `T`, or threw.
+- **Fixed:** the default of an argument, as in `s = g(x)`, wrote into the
+  caller's `x` where `g` writes into its argument and hides another `g`. It gets
+  a copy, as every other default that writes.
 - **Fixed:** `@kernel` threw `TypeError: in Type{...} expression, expected
   UnionAll` for a correct kernel with a function written in place, where the
   same text had been made before with a variable that is assigned more than once.
