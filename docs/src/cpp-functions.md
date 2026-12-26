@@ -73,13 +73,18 @@ function: its callee is a global of a module the scope's type names
 (`getglobal(M, name)`), and it passes its trailing arguments on with
 `f(args...)`. `@traceable` and provided sources come first, and a function of
 Julia, a standard library or ReactiveKernels keeps its own translation. A loop
-or an exception handler, a closure or struct built field by field in the
-lowered code, and a helper that calls itself with the same argument types
-raise `CppEmissionError`: author such a helper with `@traceable`, or supply its
-source with a provider. In the exception runtime, so does a Vararg helper that
+or an exception handler, and a closure or struct built field by field in the
+lowered code raise `CppEmissionError`: author such a helper with `@traceable`, or
+supply its source with a provider. In the exception runtime, so does a Vararg helper that
 reads its trailing arguments as one tuple holding an array, as the literal
 `(x, a)` does; one that reads them at literal positions (`args[2]`) or only
 passes them on to a function that never reads them translates.
+
+A helper that calls itself is written once per call, so its argument types have
+to end the recursion, as they do for `f(x, a, rest...)` that calls
+`f(x, rest...)`. A helper that only a value ends, such as a count that reaches
+zero, raises `CppEmissionError`, with or without `@traceable`. Write a loop
+instead.
 
 ## Symbols
 
