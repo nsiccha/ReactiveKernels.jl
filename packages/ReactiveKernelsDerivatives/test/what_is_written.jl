@@ -110,6 +110,17 @@ end
         @test all(k -> k == at || Written.same(given[k], args[k]), eachindex(args))
     end
 end
+@testset "a call that a record would be wrong for is not taken" begin
+    # The entries would be arrays that both hold.
+    nested = [[1.0], [2.0]]
+    for (name, args) in (:copy_entries! => (similar(nested), nested), :copy_diagonal! => (similar(nested, 1), [nested nested]),
+            :read_column_entries! => (similar(nested, 1), [nested;;], 1))
+        @test_throws MethodError getglobal(ReactiveKernelsDerivatives, name)(args...)
+    end
+    # Since Julia 1.11 such a solve writes into the matrix.
+    U = Tridiagonal([0.1, 0.2], [4.0, 5.0, 6.0], [0.3, 0.4])
+    @test_throws MethodError ReactiveKernelsDerivatives.solve_both_sides!(U, Written.m(3, 3))
+end
 @testset "a gradient leaves its inputs as they were, without a copy of them: $(kernel_name)" for (kernel_name, (kernel, active)) in
         zip((:product, :solved, :factored, :largest, :columns, :by_index, :in_a_loop), Written.GRADIENTS)
     g = gradient_kernel(kernel; active, want = :lp)
@@ -129,7 +140,8 @@ end
 end
 @testset "a function of the author's gets its copy" begin
     kernel = extract(Written.raised; want = :lp)
-    @test ReactiveKernels._owned_inputs(plan(kernel)) !== plan(kernel)
+    steps = plan(kernel)
+    @test ReactiveKernels._owned_inputs(steps) !== steps
     q, y = [1.0, 2.0], [3.0, 4.0]
     for f in (prepare(kernel), prepare_nonallocating(kernel, q, y)), _ in 1:2
         @test f(q, y) == 20.0

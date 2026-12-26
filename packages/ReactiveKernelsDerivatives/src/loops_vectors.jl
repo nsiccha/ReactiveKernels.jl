@@ -302,7 +302,7 @@ ReactiveKernels.@traceable entries_of(A) = copy_entries!(zeros(eltype(A), length
 "The vector `x` as a matrix with one row, or with one column."
 ReactiveKernels.@traceable as_row(x) = copy_entries!(zeros(eltype(x), 1, length(x)), x)
 ReactiveKernels.@traceable as_column(x) = copy_entries!(zeros(eltype(x), length(x), 1), x)
-function copy_entries!(out, x)
+function copy_entries!(out::AbstractArray{<:Number}, x)
     for i in 1:length(x)
         out[i] = x[i]
     end

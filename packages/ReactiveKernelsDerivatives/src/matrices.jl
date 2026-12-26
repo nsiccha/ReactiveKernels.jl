@@ -33,7 +33,7 @@ stored_factor(C) = C.factors
 stored_triangle(L) = parent(L)
 ReactiveKernels.@traceable diagonal(A) = copy_diagonal!(zeros(eltype(A), min(size(A, 1), size(A, 2))), A)
 # The loops over a diagonal are written out: a view of it allocates.
-function copy_diagonal!(out, A)
+function copy_diagonal!(out::AbstractVector{<:Number}, A)
     for j in 1:length(out)
         out[j] = A[j, j]
     end
@@ -229,7 +229,8 @@ const ROWS_FOR_SYRK = 50
 add_squares!(out, Z) = mul!(out, Z, transpose(Z), true, true)
 add_squares!(out::Matrix{T}, Z::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
     size(Z, 1) < ROWS_FOR_SYRK ? BLAS.gemm!('N', 'T', one(T), Z, Z, one(T), out) : mul!(out, Z, transpose(Z), true, true)
-solve_both_sides!(U, S) = rdiv!(ldiv!(U, S), transpose(U))
+# A solve with another matrix may write into it: one with a `Tridiagonal` does since Julia 1.11.
+solve_both_sides!(U::UpperTriangular, S) = rdiv!(ldiv!(U, S), transpose(U))
 # What `s * X * X'` gives, where `S` is `X * X'` for many columns and `X` for few.
 add_solved!(out, uplo, s, S, many) = many ? add_folded!(out, S, uplo, s) : add_symmetric_square!(out, uplo, s, S)
 
@@ -960,5 +961,4 @@ keep_nothing!(add_outer!, add_lower_outer!, add_upper_outer!, add_symmetric_oute
 writes_first!(copy_diagonal!, add_entries!, add_lower!, add_upper!, add_folded!, add_to_diagonal!, add_unit!, add_inverse_diagonal!,
     add_outer!, add_lower_outer!, add_upper_outer!, add_diagonal_outer!, add_symmetric_outer!, add_symmetric_square!, add_squares!,
     add_solved!, add_inverse!, factor_back!)
-# This one works in its second argument.
-ReactiveKernels._traceable_form(::Type{typeof(solve_both_sides!)}, ::Val{:writes}) = ((:U, :S), :(S[1] = 0; S), @__MODULE__)
+writes_second!(solve_both_sides!)
