@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8
+
+- **Fixed:** a standalone scan step can use `x[1:m]`, `x[1:(m + 1)]` and
+  `x[1:prod(n)]` for a shared integer or whole integer vector known at
+  compile time. FlatPPL previously rejected the size inside the step.
+
 ## 0.1.7
 
 - **Fixed:** a scalar helper without arguments translates as its expression.
