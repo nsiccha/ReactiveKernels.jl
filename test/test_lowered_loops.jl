@@ -25,9 +25,14 @@ end
         @test read_back(f, args) == refusal(f)
     end
 end
+@testset "a name that only a pass sets and that is read later is refused by its name" begin
+    for (f, args) in LoopShapes.KEPT
+        @test read_back(f, args) == kept_refusal(f)
+    end
+end
 
 @testset "no loop is read unless it is asked for" begin
-    for (f, args) in Iterators.flatten((((f, args) for (f, args, _) in LoopShapes.TAKEN), LoopShapes.REFUSED))
+    for (f, args) in Iterators.flatten((((f, args) for (f, args, _) in LoopShapes.TAKEN), LoopShapes.REFUSED, LoopShapes.KEPT))
         @test _lowered_source(f, map(typeof, args)) == refusal(f)
         @test _lowered_source(f, map(typeof, args); loops = false) == refusal(f)
     end

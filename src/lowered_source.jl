@@ -138,7 +138,8 @@ end
 # pass: `given` is `%p`, `item` reads `x`, `state` reads `%t`,
 # `first:next - 1` is one pass and `next:last` goes to the next one.
 #
-# It gives `nothing` where a reachable jump goes back in any other way, a
+# It gives the variable's number where a pass sets a name that has to be set in
+# front of the loop, and `nothing` where a reachable jump goes back in any other way, a
 # handler is entered, a pass leaves its loop (`break`, `return`), or the loop
 # written as source would have other variables: Julia gives a name that only a
 # pass sets to each pass anew. So a name that is read behind the loop, or from
@@ -218,8 +219,9 @@ function _lowered_loops(code, reachable, sparams, nargs)
     machinery = Set(l.slot.id for l in values(loops))
     for (id, places) in set_in
         (id in machinery || all(isempty, places)) && continue
-        # Set in the innermost scope that it is seen in, or an argument.
-        id <= nargs || reduce(intersect, seen_in[id]) in places || return nothing
+        # Set in the innermost scope that it is seen in, or an argument. If not, `id`: the
+        # caller names the variable.
+        id <= nargs || reduce(intersect, seen_in[id]) in places || return id
     end
     for (k, l) in loops
         item = code[l.item]
@@ -290,6 +292,10 @@ function _lowered_source(f, types; loops::Bool = false)
     fors === nothing &&
         return string("the function `", f, "` has loops or exception handlers, so its lowered ",
                       "code is not translated")
+    fors isa Int &&
+        return string("in the function `", f, "`, only a loop sets `", ci.slotnames[fors], "`, which is read ",
+                      "behind the loop or in its next pass, so its lowered code is not translated; set `",
+                      ci.slotnames[fors], "` in front of the loop")
     items = Dict(k => code[l.item] for (k, l) in fors)
     if !isempty(fors)
         code = copy(code)

@@ -75,9 +75,10 @@ tries(z) = (s = 0.0; for x in z; try; s += sqrt(x); catch; s = -1.0; end; end; s
 tries_alone(x) = try; sqrt(x); catch; -1.0; end
 several_heads(z) = (s = 0.0; for i in 1:2, x in z; s += i * x; i += 1; end; s)
 at_once(z) = (s = 0.0; @simd for i in eachindex(z); s += z[i]; end; s)
-# As source, the loop's variable, and what only a pass sets, would be new in each pass.
+# As source, the loop's variable would be new in each pass.
 the_outer_one(z) = (x = 0.0; for outer x in z; end; x)
 an_argument(z, x) = (for outer x in z; end; x)
+# And so would `y`, which only a pass sets.
 kept_behind(z) = (local y; for x in z; y = x; end; y)
 kept_for_the_next(z) = (s = 0.0; local y; for (k, x) in enumerate(z); k > 1 && (s += y); y = x; end; s)
 kept_for_an_arm(z) = (s = 0.0; local y; for x in z; if x > 0; y = x; end; s += y; end; s)
@@ -85,9 +86,10 @@ kept_in_the_outer(z) = (s = 0.0; for x in z; local y; for (k, w) in enumerate(z)
 while_in_a_for(z) = (s = 0.0; for x in z; while s < x; s += 1; end; end; s)
 const REFUSED = [
     (counted, (5,)), (stops, (Z,)), (stops_inside, (Z,)), (returns, (Z,)), (tries, (Z,)), (tries_alone, (2.0,)),
-    (several_heads, (Z,)), (at_once, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (kept_behind, (Z,)),
-    (kept_for_the_next, (Z,)), (kept_for_an_arm, (Z,)), (kept_in_the_outer, (Z,)), (while_in_a_for, (Z,)),
+    (several_heads, (Z,)), (at_once, (Z,)), (the_outer_one, (Z,)), (an_argument, (Z, 1.0)), (while_in_a_for, (Z,)),
 ]
+# Read by name: `y` would have to be set in front of the loop.
+const KEPT = [(kept_behind, (Z,)), (kept_for_the_next, (Z,)), (kept_for_an_arm, (Z,)), (kept_in_the_outer, (Z,))]
 # Without a loop, both ways to read give the same.
 halves(x, y) = (a = x / 2; b = x > y ? a : y; if b > 1; b = b - 1; end; a * b)
 end
@@ -101,4 +103,6 @@ function read_back(f, args)
     trailing === nothing || (body = Expr(:block, :($(trailing[1]) = ($(trailing[2]...),)), body))
     (; body, call = Core.eval(mod, Expr(:->, Expr(:tuple, names...), Expr(:block, body))))
 end
+kept_refusal(f) = "in the function `$f`, only a loop sets `y`, which is read behind the loop or in its next pass, " *
+    "so its lowered code is not translated; set `y` in front of the loop"
 refusal(f) = "the function `$f` has loops or exception handlers, so its lowered code is not translated"
