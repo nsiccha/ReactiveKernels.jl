@@ -81,10 +81,12 @@ are recorded in the git history only.
   of an array and got that of the method's own storage. The code now gets the type that Julia has,
   as `Vector{Float64}`, wherever it takes it: `typeof(q) == typeof(w)`, a type in a variable, a
   tuple, a list or a dictionary, its name, `f(x::T) where {T}`, a function that gets a type, a child
-  kernel however the code reaches it, and a `@traceable` function.
+  kernel however the code reaches it, and a `@traceable` function. `sizeof(x)`, `summary(x)`,
+  `nfields(x)`, `propertynames(x)` and `repr(MIME"text/plain"(), x)` give Julia's answers too.
 - In such a method, a kernel that compares the type of an array, as `q isa Vector ? a : b`, no
   longer allocates for that, and a graphics card takes it. The method still runs with Julia's own
   arrays where a type can be another one in Julia (an array of `Bool` can be a `BitArray`), where
+  the code asks for a text about an array, where
   the code that asks also makes a list of views or has both a `try` and a function in it, and where
   a kernel or function that asks is reached through a value, called with keywords, or called beside a
   `push!`. It then allocates, and a graphics card refuses it. A function without `@traceable` is
@@ -98,6 +100,8 @@ are recorded in the git history only.
 - **Fixed:** in such a method, a child kernel takes an array for a keyword with a declared type, as in
   `on ? child(q; data) : 0.0` with `child(q::Vector{Float64}; data::Vector{Float64})`. It stopped with a
   `TypeError`.
+- Another package's `similar` for its own element type no longer makes Julia discard compiled code of
+  sums over plates and of methods, which it then compiled again.
 
 ## 0.2.378
 

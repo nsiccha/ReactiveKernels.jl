@@ -45,7 +45,15 @@ _evaluated(ex::Expr) = ex.head in (:tuple, :parameters) ? Any[Meta.isexpr(a, :(=
 _assigns(ex::Expr) = (head = String(ex.head); endswith(head, "=") && !startswith(head, "."))
 _assigned_by(ex::Expr) = _assigns(ex) ? _targets(ex.args[1]) : Symbol[]
 _targets(target) = target isa Symbol ? Symbol[target] : Meta.isexpr(target, :(::)) || Meta.isexpr(target, :...) ? _targets(target.args[1]) :
-    Meta.isexpr(target, :tuple) || Meta.isexpr(target, :parameters) ? reduce(vcat, map(_targets, target.args); init = Symbol[]) : Symbol[]
+    Meta.isexpr(target, :tuple) || Meta.isexpr(target, :parameters) ? _names_in_each(_targets, target.args) : Symbol[]
+# The names that `f` gives for each of `parts`, after `names`. A `map` whose type Julia knows only
+# as it runs calls `similar` for any type, so another package's `similar` would discard this code.
+function _names_in_each(f, parts, names = Symbol[])
+    for part in parts
+        append!(names, f(part)::Vector{Symbol})
+    end
+    names
+end
 # The code that has names of its own, and those names: what it binds, as a loop its index,
 # and what it declares, unless code inside it has that for itself.
 const _LOOPS = (:for, :while)
@@ -56,11 +64,11 @@ _runs_later(ex::Expr) = ex.head in _LATER || ex.head === :(=) && (Meta.isexpr(ex
 _bindings(ex) = Meta.isexpr(ex, :block) ? ex.args : Any[ex]
 function _bound_by(ex::Expr)
     _has_scope(ex) || return Symbol[]
-    reduce(append!, map(_locals, ex.args); init = _binds(ex))
+    _names_in_each(_locals, ex.args, _binds(ex))
 end
 function _binds(ex::Expr)
-    of(a) = Meta.isexpr(a, :(=)) ? _targets(a.args[1]) : Meta.isexpr(a, :block) || Meta.isexpr(a, :filter) ? reduce(vcat, map(of, a.args); init = Symbol[]) : _targets(a)
-    ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? reduce(vcat, map(of, ex.args[2:end]); init = Symbol[]) :
+    of(a) = Meta.isexpr(a, :(=)) ? _targets(a.args[1]) : Meta.isexpr(a, :block) || Meta.isexpr(a, :filter) ? _names_in_each(of, a.args) : _targets(a)
+    ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? _names_in_each(of, ex.args[2:end]) :
         ex.head === :try && ex.args[2] isa Symbol ? Symbol[ex.args[2]] : Symbol[]
 end
 # The names that `ex` declares, and with `all` also those that it assigns, both without the
@@ -69,9 +77,9 @@ _locals(ex, all = false) = Symbol[]
 function _locals(ex::Expr, all = false)
     ex.head in (:quote, :inert) && return Symbol[]
     _has_scope(ex) && return _locals(_before_scope(ex), all)
-    mine = ex.head === :local ? reduce(vcat, (_targets(Meta.isexpr(a, :(=)) ? a.args[1] : a) for a in ex.args); init = Symbol[]) :
+    mine = ex.head === :local ? _names_in_each(a -> _targets(Meta.isexpr(a, :(=)) ? a.args[1] : a), ex.args) :
         all ? _assigned_by(ex) : Symbol[]
-    reduce(append!, (_locals(a, all) for a in _evaluated(ex)); init = mine)
+    _names_in_each(a -> _locals(a, all), _evaluated(ex), mine)
 end
 # What code with names of its own runs before it has them: the condition of a `while`, and
 # the first value of a `for` or a `let`.

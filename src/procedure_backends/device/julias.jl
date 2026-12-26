@@ -224,6 +224,19 @@ end
 @inline julias_applicable(f, xs...) = any(x -> _names_ours(typeof(x)), xs) ? hasmethod(f, Tuple{map(julias_Typeof, xs)...}) : applicable(f, xs...)
 @inline julias_ismutable(x) = x isa DeviceArray || x isa ArrayList || ismutable(x)
 @inline julias_isbits(x) = !(x isa DeviceArray || x isa ArrayList) && isbitstype(julias_type(x))
+@inline @generated function julias_sizeof(x)
+    (x <: Type || !_names_ours(x)) && return :(sizeof(x))
+    J = _one_in_julia(x)
+    J !== nothing && J <: AbstractArray ? :(length(x) * Base.elsize($J)) : :(_needs_julias("the code asks for the size in memory of a value that can have another one in Julia"))
+end
+# A function that tells how an array is made, as in a text with its type: only Julia's own array can answer.
+struct OfJulias{F} <: Function
+    f::F
+end
+@inline (a::OfJulias)(xs::Vararg{Any,N}; keywords...) where {N} =
+    _gives_array(xs) ? _needs_julias("the code asks how an array is made, or for a text that can tell it") : a.f(xs...; keywords...)
+const julias_summary, julias_repr, julias_show = OfJulias(summary), OfJulias(repr), OfJulias(show)
+const julias_nfields, julias_propertynames = OfJulias(nfields), OfJulias(propertynames)
 
 """
     unread(f, arguments...)

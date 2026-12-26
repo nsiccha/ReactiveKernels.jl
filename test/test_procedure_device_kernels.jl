@@ -1427,6 +1427,16 @@ end
         v > 0.15 && v < 9 ? (v > 0.25 ? device_twice(v) : device_total(v)) : 0.0
     end)
 end
+# Questions about how an array is made. Julia's own arrays answer all but the first two.
+@kernel asks_how_made(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    size_given = Float64(sizeof(x))
+    size_made = Float64(sizeof(2 .* view(x, 2:3)) + sizeof(x[1]) + sizeof(Float32))
+    size_tests = Float64(sizeof(x .> 0.2))
+    told = Float64(length(summary(x)))
+    told_to = Float64(length(sprint(summary, 2 .* x)))
+    shown = Float64(length(repr(MIME"text/plain"(), x)))
+    fields = Float64(nfields(2 .* x) + length(propertynames(x)))
+end
 # Functions that are only for Julia's own arrays.
 device_vector_only(v::Vector{Float64}) = sum(v)
 device_scaled_only(v::Vector{Float64}; by = 1.0) = sum(v) * by
@@ -1471,6 +1481,15 @@ end
     @test occursin("another one in Julia", shown(needs_arrays, :asked_bits))
     @test occursin("`device_scaled_only` takes no others", shown(calls_vectors_only, :keyword))
     @test shown(needs_none, :total) == "SingleMethod(plated)"
+    for want in asks_how_made.want_names
+        p = plated_method(asks_how_made, (want,), (x, rows))
+        alone, value = prepare_nonallocating(p), prepare(asks_how_made; want)(x, rows)
+        @test alone(x, rows) == value && alone(x, rows) == value
+        @test (string(alone) == "SingleMethod(plated)") == (want in (:size_given, :size_made))
+        numbers, out = fill(-1, 2), zeros(2)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, x, rows)), numbers, (out,), ([x x], Shared(rows)))
+        @test numbers == [0, 0] && out == [value, value]
+    end
     # An input of another type is an error, after which the method goes on as before.
     alone = prepare_nonallocating(plated_method(needs_none, (:total,), (x, rows)))
     @test_throws MethodError alone([1, 2, 3], rows)

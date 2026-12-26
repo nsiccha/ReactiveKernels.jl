@@ -28,7 +28,8 @@ end
 
 # In place of these functions of Julia, those that tell a type as Julia has it.
 const _ANSWERS = (typeof => :julias_type, isa => :julias_isa, Core.Typeof => :julias_Typeof, eltype => :julias_eltype, Base.valtype => :julias_valtype,
-    Base.keytype => :julias_keytype, Base.promote_typeof => :julias_promote_typeof, applicable => :julias_applicable, ismutable => :julias_ismutable, isbits => :julias_isbits)
+    Base.keytype => :julias_keytype, Base.promote_typeof => :julias_promote_typeof, applicable => :julias_applicable, ismutable => :julias_ismutable, isbits => :julias_isbits,
+    sizeof => :julias_sizeof, summary => :julias_summary, repr => :julias_repr, show => :julias_show, nfields => :julias_nfields, propertynames => :julias_propertynames)
 _answer_to(@nospecialize(f)) = f isa Function ? (k = findfirst(p -> first(p) === f, _ANSWERS); k === nothing ? nothing : GlobalRef(ProceduresDevice, last(_ANSWERS[k]))) : nothing
 # A function of someone's own that no code here has read.
 _is_unread(@nospecialize(f)) = f isa Function && !(f isa Union{_Fill,RuntimeGeneratedFunctions.RuntimeGeneratedFunction}) && !_ours_or_julias(_module_of(f)) && isempty(_sources_of(f, IdDict{Any,Any}()).methods)

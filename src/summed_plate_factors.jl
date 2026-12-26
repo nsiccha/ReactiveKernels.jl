@@ -149,16 +149,10 @@ _spf_isshared(x::_SPFTerm) = x.t === nothing
 
 struct _SPFAbort <: Exception end
 
-# What a call read as algebra rests on (`_spf_note_moved!`). The fields have a
-# type, for `append!` of an unknown value depends on methods that other packages add.
-struct _SPFMoved
-    operations::Vector{Any}
-    leaving::Vector{Any}
-    through::Vector{Any}
-end
 mutable struct _SPFCtx
-    moved::IdDict{Any,_SPFMoved}   # by the call's expression
-    _SPFCtx(args...) = new(IdDict{Any,_SPFMoved}(), args...)
+    # What a call read as algebra rests on, by its expression (`_spf_note_moved!`).
+    moved::IdDict{Any,Any}
+    _SPFCtx(args...) = new(IdDict{Any,Any}(), args...)
     index::Symbol
     percell::Set{Symbol}           # names the cell binds
     atoms::Vector{Pair{Any,Bool}}  # shared condition => the value assumed
@@ -746,9 +740,9 @@ function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
     (f === Base.:+ || f === Base.:* || f === _native_mul) &&
         append!(operations, Any[Expr(:call, term.orig.args[1:k]...) for k in 3:length(terms)])
     _spf_formed!(operations, term.t, terms)
-    ctx.moved[term.orig] = _SPFMoved(operations,
-        Any[x.orig for x in terms if _spf_isshared(x) && _spf_whole_literal(x.orig, big) === nothing],
-        Any[x.orig for x in terms if _spf_moved(x, ctx)])
+    ctx.moved[term.orig] = (; operations,
+        leaving = Any[x.orig for x in terms if _spf_isshared(x) && _spf_whole_literal(x.orig, big) === nothing],
+        through = Any[x.orig for x in terms if _spf_moved(x, ctx)])
     nothing
 end
 # The calls in a per-cell part that no operand's part holds already.
@@ -791,9 +785,10 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
         length(open) == ahead && return missing
     end
     isempty(operations) && return nothing
-    before = Pair{Symbol,Any}[[name => call for (call, name) in ctx.parts];
-                              [name => c for (c, name) in ctx.factors];
-                              [name => call for (call, name) in ctx.reads]; kept]
+    # Lists of a known type, or another package's `similar` would discard this code.
+    before = Pair{Symbol,Any}[Pair{Symbol,Any}[name => call for (call, name) in ctx.parts];
+                              Pair{Symbol,Any}[name => c for (c, name) in ctx.factors];
+                              Pair{Symbol,Any}[name => call for (call, name) in ctx.reads]; kept]
     map((unique(operations), unique(leaving))) do asked
         needed = Set{Symbol}()
         foreach(x -> _spf_names!(needed, x), asked)

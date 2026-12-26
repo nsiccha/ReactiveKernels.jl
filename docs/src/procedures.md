@@ -175,7 +175,17 @@ print(Base.remove_linenums!(julia_function(descent)))
 
 ## One run in reused storage
 
-`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size. That holds also where a name keeps an array of an earlier pass, as the candidate of a sampler does. A kernel that needs Julia's own arrays gets them and allocates: one that puts an array into a `Vector{Vector{Float64}}`, a `Dict` or a field declared as a `Vector`, also in a function that it calls, or one that calls a function only for a `Vector`, as `f(v::Vector{Float64})`. A list of arrays written as `[a, b]` or as a comprehension needs none. Neither does a question for the type of an array, as `x isa Vector` or `typeof(x) == typeof(y)`: the code gets the type that Julia has. One about an array of `Bool` does need them, for that can be a `Vector` or a `BitVector`, and so does one in a `try` that also has a function in it, one beside a list of views (`[view(x, 1:k) for k in 1:3]`), and one in a function that the kernel calls with keywords or hands to another function. A `catch` never gets an error that only this storage gives, as that of a function for a `Vector`: the method then runs again with Julia's own arrays. To find out, call the method once and show it, as the REPL does: `SingleMethod(step), which allocates Julia's own arrays: …` says why. A function that a kernel calls is not read for such questions unless it is `@traceable`, and gets an `AbstractVector` that is no `Vector`: with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, `kind(2 .* x)` is 2 in such a method and 1 in Julia. Where the two methods give different values, call `kind(collect(2 .* x))`. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
+`prepare_nonallocating(procedure; externals)` gives a method that keeps its storage. After the first call it allocates nothing until a size changes, and one preparation takes arrays of every size, also where a name keeps an array of an earlier pass.
+
+In a kernel, a question for a type, as `x isa Vector`, has Julia's answer. The method runs with Julia's own arrays, and allocates, where a kernel
+
+- puts an array into a `Vector{Vector{Float64}}`, a `Dict{Int,Vector{Float64}}` or a field declared as a `Vector`, or calls a function only for a `Vector`, as `f(v::Vector{Float64})`;
+- asks for a text about an array, as `summary(x)`, or for the type of an array of `Bool`, which can be a `Vector` or a `BitVector`;
+- asks for a type beside a list of views, in a `try` with a function in it, or in a function that it calls with keywords or through a value.
+
+A list written as `[a, b]` allocates only itself, and a comprehension nothing. Call the method once and show it: `SingleMethod(step), which allocates Julia's own arrays: …` says why.
+
+A function without `@traceable` is not read for such questions: with `kind(v::Vector) = 1` and `kind(v::AbstractVector) = 2`, `kind(2 .* x)` is 2 here and 1 in Julia. Call `kind(collect(2 .* x))` instead. The kernel `KernelSpec(procedure)` keeps no storage for the loops of a method, with either preparation.
 
 ```@example methods
 repeatedly = prepare_nonallocating(trajectory)
