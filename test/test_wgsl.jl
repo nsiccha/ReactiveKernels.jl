@@ -58,6 +58,52 @@ wgsl_record(p, x) = (; total = p.scale * sum(x), parts = (p.scale, 2 .* x))
     end
 end
 
+# Julia 1.10 left a dynamic call in the return type query at 31 inputs,
+# allocated an array of types at 32 and left the call itself dynamic at 33.
+@testset "wgsl_source with $n vector inputs" for n in (31, 32, 33)
+    names = [Symbol(:x, i) for i in 1:n]
+    inputs = [:($x::Vector{Float64}) for x in names]
+    added = foldl((a, b) -> :($a .+ $b), names)
+    kernel = KernelSpec(:(wide_sum($(inputs...)) = begin
+        total::Vector{Float64} = $added
+        return total
+    end); mod = @__MODULE__)
+    given = [Float64[i, 2i] for i in 1:n]
+    shared = Tuple(names[2:end])
+    source = wgsl_source(kernel, given...; want = (:total,), shared)
+    @test source isa WGSLSource
+
+    if n == 33
+        shorter = [Float64[-i] for i in 1:n]
+        @test wgsl_source(kernel, shorter...; want = (:total,), shared).shader == source.shader
+        if rk_wgsl_available(source)
+            native = prepare(kernel)
+            other = [-3.0, 7.0]
+            batch = NamedTuple{Tuple(names)}((hcat(given[1], other), given[2:end]...))
+            got = rk_wgsl_evaluate(source, batch, 2)
+            @test all(iszero, got["failures"])
+            @test got["total"] == vcat(native(given...), native(other, given[2:end]...))
+        end
+    end
+end
+
+wgsl_difference(xs...) = xs[1] - xs[end]
+
+@testset "wgsl_source with a call of 33 arguments to a Julia function" begin
+    names = ntuple(i -> Symbol(:x, i), 33)
+    step = Call(:y, FunctionCallee(:difference, wgsl_difference), names)
+    p = Procedure(:difference; inputs = [x => Float64 for x in names], outputs = (:y,),
+        types = (; y = Float64), body = [step])
+    given = Float64.(1:33)
+    source = wgsl_source(p, given...)
+    @test source isa WGSLSource
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, NamedTuple{names}(Tuple([[x] for x in given])), 1)
+        @test got["failures"] == [0]
+        @test got["y"] == [wgsl_difference(given...)]
+    end
+end
+
 @testset "wgsl_source: loops, branches, matrices, integers" begin
     want = (:y, :table, :turned, :first_big, :counted, :signs)
     xs, m = [0.5, 1.0, 2.0], [1.0 2.0; 3.0 4.0; 5.0 6.0]

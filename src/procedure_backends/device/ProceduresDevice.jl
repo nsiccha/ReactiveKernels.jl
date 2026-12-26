@@ -14,7 +14,7 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
-import .._canonical_locals, .._displaces, .._quantile_between, .._quantile_types
+import .._canonical_locals, .._displaces, .._operand_fields, .._quantile_between, .._quantile_types
 import ..ADDerivativeKernel, ..Graph, ..KernelSpec, ..Plan, ..PreparedKernel, .._KernelSource
 import ..Procedures: ProcedureError, exception, JuliaStatements, MappedFunction, block, assign!, assign_all!, call_of, copied,
     copied_array, copy_code, slice_of, store!, placeholder, enter_loop!, end_pass!, _call
@@ -66,13 +66,20 @@ call_of(t::DeviceTarget, position::Int, c::Callee, arguments, number) =
 _number_of(c::Callee, number) = isempty(sites(c)) ? nothing : number
 _number_of(c::Mapped, number) = Expr(:call, _own(:mapped_number), :arena, number, isempty(sites(c.callee)))
 # A callee that holds arrays of its own needs the slot's arena for what it makes of them.
-@inline called(arena::Arena, f::F, arguments...) where {F} = @inline f(arguments...)
+@inline @generated called(arena::Arena, f::F, args...) where {F} =
+    :(@inline f($(_operand_fields(Tuple{args...})...)))
 # What a callee gives, as one type. One that by a branch gives either an array that
 # all slots share or one of the slot's own, as `b ? x : y`, gives the slot's own:
 # code for a value of two types calls and allocates at run time, which no GPU does.
-@inline function result_of(arena::Arena, f::F, arguments::Vararg{Any,N}) where {F,N}
-    value = @inline called(arena, f, arguments...)
-    isconcretetype(Base.promote_op(called, typeof(arena), F, map(typeof, arguments)...)) ? value : _of_one_type(value)
+# Write out both the call and its signature. With 31 inputs, the arena and
+# the callee, the splat inside `promote_op` exceeds Julia 1.10's limit of 32.
+# At 32 inputs even `map(typeof, args)` allocates a Vector{Any}.
+@inline @generated function result_of(arena::Arena, f::F, args...) where {F}
+    signature = Tuple{arena,F,args...}
+    quote
+        value = @inline called(arena, f, $(_operand_fields(Tuple{args...})...))
+        isconcretetype(Core.Compiler.return_type(called, $signature)) ? value : _of_one_type(value)
+    end
 end
 # `owned`, entry by entry for what the compiler knows of each: a function that is
 # generated for the type of a tuple would be looked up for each of its types.
