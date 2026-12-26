@@ -33,7 +33,7 @@ stored_factor(C) = C.factors
 stored_triangle(L) = parent(L)
 ReactiveKernels.@traceable diagonal(A) = copy_diagonal!(zeros(eltype(A), min(size(A, 1), size(A, 2))), A)
 # The loops over a diagonal are written out: a view of it allocates.
-function copy_diagonal!(out::AbstractVector{<:Number}, A)
+function copy_diagonal!(out, A)
     for j in 1:length(out)
         out[j] = A[j, j]
     end

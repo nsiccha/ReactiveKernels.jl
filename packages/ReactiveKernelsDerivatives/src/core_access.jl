@@ -376,16 +376,15 @@ end
 Tell the core that these functions of the package, named with `!`, write into their first argument
 alone. It takes every argument of such a function as written if nothing is recorded, and gives the
 call a copy of each, on every call of the gradient. The record says which argument is written and
-returned. It is no source to translate: only the core's reading of what a call writes uses it.
+returned, and that it may hold afterwards what the others hold, as where entries that are arrays are
+put into it. It is no source to translate: only the core's reading of what a call writes uses it.
 
 A record is a promise of every method of the function, also of one that is added later: a method
-that writes into another argument would change an input of the kernel without an error. So a function
-that puts entries of another argument into the first as they are takes numbers alone: an entry that
-is an array would be shared.
+that writes into another argument would change an input of the kernel without an error.
 """
 writes_first!(functions...) = foreach(f -> record_what_is_written(f, (:out, Expr(:..., :read))), functions)
 "The same for functions that write into their second argument alone."
 writes_second!(functions...) = foreach(f -> record_what_is_written(f, (:first, :out, Expr(:..., :read))), functions)
 record_what_is_written(f, names) =
-    @eval RK._traceable_form(::Type{$(typeof(f))}, ::Val{:writes}) = ($names, :(out[1] = 0; out), $(@__MODULE__))
+    @eval RK._traceable_form(::Type{$(typeof(f))}, ::Val{:writes}) = ($names, :(out[1] = read; out), $(@__MODULE__))
 writes_first!(add_at!, add_if!, add_all!, column_dots!)

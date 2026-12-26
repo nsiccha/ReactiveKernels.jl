@@ -72,6 +72,17 @@ const GRADIENTS = [(product, (:q, :A, :B)), (solved, (:q, :A, :B)), (factored, (
     (by_index, (:q, :A, :B)), (in_a_loop, (:q, :A, :B))]
 points(kernel, n) = (v(n), spd(n), m(n, n), [mod1(3i, n) for i in 1:n])[1:length(kernel.have_names)]
 
+# Data whose entries are no numbers, beside an active vector.
+@kernel places(q::V, A::Matrix{CartesianIndex{2}}) = begin; lp::Float64 = diag(A)[1][1] * q[1]; end
+@kernel missings(q::V, A::Matrix{Union{Missing,Float64}}) = begin; lp::Float64 = length(diag(A)) * q[1]; end
+@kernel places_in_a_loop(q::V, A::Matrix{CartesianIndex{2}}) = begin
+    lp::Float64 = begin; s = 0.0; for i in 1:2; w = vec(A[i:i, :]); s += w[1][1] * q[i]; end; s; end
+end
+# A helper that copies entries, which are arrays, with a function of the package.
+import ReactiveKernelsDerivatives
+@traceable changed_entry(y) = (z = ReactiveKernelsDerivatives.copy_entries!(similar(y), y); z[1][1] = 9.0; z[1][1] + z[2][1])
+@kernel shared_entries(y::Vector{Vector{Float64}}) = begin; a::Float64 = changed_entry(y); lp::Float64 = a + 100 * y[1][1]; end
+
 # An author's own: the core copies what it may write, as before.
 raise!(x, y) = (x[1] += y[1]; y[2] = 0.0; sum(x) + sum(y))
 @kernel raised(q::V, y::V) = begin
@@ -110,17 +121,27 @@ end
         @test all(k -> k == at || Written.same(given[k], args[k]), eachindex(args))
     end
 end
-@testset "a call that a record would be wrong for is not taken" begin
-    # The entries would be arrays that both hold.
-    nested = [[1.0], [2.0]]
-    for (name, args) in (:copy_entries! => (similar(nested), nested), :copy_diagonal! => (similar(nested, 1), [nested nested]),
-            :read_column_entries! => (similar(nested, 1), [nested;;], 1))
-        @test !applicable(getglobal(ReactiveKernelsDerivatives, name), args...)
+@testset "entries that are arrays are shared, and the core knows it" begin
+    kernel, given = Written.shared_entries, [[1.0], [2.0]]
+    for f in (prepare(kernel), prepare_nonallocating(kernel, given))
+        # The helper writes into an entry that both arrays would hold.
+        @test f(given) == 9.0 + 2.0 + 100 * 1.0
+        @test given == [[1.0], [2.0]]
     end
-    # Since Julia 1.11 such a solve writes into the matrix. It could throw a `MethodError` after that, so none is asked for.
+end
+@testset "a solve that could write into its matrix is not taken" begin
+    # Since Julia 1.11 one with a `Tridiagonal` does. It could throw a `MethodError` after that, so none is asked for.
     U = Tridiagonal([0.1, 0.2], [4.0, 5.0, 6.0], [0.3, 0.4])
     @test !applicable(ReactiveKernelsDerivatives.solve_both_sides!, U, Written.m(3, 3))
     @test applicable(ReactiveKernelsDerivatives.solve_both_sides!, UpperTriangular(Written.m(3, 3)), Written.m(3, 3))
+end
+@testset "data without numbers in it is still taken: $name" for (name, kernel, A, value, slope) in (
+        (:places, Written.places, fill(CartesianIndex(2, 1), 2, 2), 6.0, [2.0, 0.0]),
+        (:missings, Written.missings, Union{Missing,Float64}[3.0 missing; 1.0 2.0], 6.0, [2.0, 0.0]),
+        (:places_in_a_loop, Written.places_in_a_loop, fill(CartesianIndex(2, 1), 2, 2), 16.0, [2.0, 2.0]))
+    g, q = gradient_kernel(kernel; active = :q), [3.0, 5.0]
+    @test prepare(g)(q, A) == (value, slope)
+    @test prepare_nonallocating(g, q, A)(q, A) == (value, slope)
 end
 @testset "a gradient leaves its inputs as they were, without a copy of them: $(kernel_name)" for (kernel_name, (kernel, active)) in
         zip((:product, :solved, :factored, :largest, :columns, :by_index, :in_a_loop), Written.GRADIENTS)

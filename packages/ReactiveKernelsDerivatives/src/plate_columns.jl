@@ -102,7 +102,7 @@ end
 
 # `A[i, k]` for each column `k`, with one row `i` for all or one for each.
 ReactiveKernels.@traceable column_entries(A, i) = read_column_entries!(zeros(eltype(A), size(A, 2)), A, i)
-function read_column_entries!(out::AbstractVector{<:Number}, A, i)
+function read_column_entries!(out, A, i)
     for k in 1:length(out)
         out[k] = A[i isa Number ? i : i[k], k]
     end
