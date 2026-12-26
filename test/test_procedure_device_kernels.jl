@@ -1372,6 +1372,22 @@ device_twice(v::Vector{Float64}) = 2 .* v
         l
     end
 end
+# Stands in for the arrays of a graphics card: a type of its own, which `similar` keeps.
+struct DeviceCard{T,N} <: AbstractArray{T,N}
+    held::Array{T,N}
+end
+Base.size(x::DeviceCard) = size(x.held)
+Base.IndexStyle(::Type{<:DeviceCard}) = IndexLinear()
+Base.getindex(x::DeviceCard, i::Int) = x.held[i]
+Base.setindex!(x::DeviceCard, v, i::Int) = (x.held[i] = v)
+Base.similar(::DeviceCard, ::Type{T}, dims::Dims) where {T} = DeviceCard(Array{T}(undef, dims))
+@kernel asks_in_a_try(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    asked = try
+        x isa Vector ? sum(x) : -1.0
+    catch
+        -2.0
+    end
+end
 @kernel calls_for_arrays(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
     in_field::Float64 = let r = 2 .* x
         device_holds(r)
@@ -1440,7 +1456,7 @@ end
 
 @testset "what needs Julia's own arrays" begin
     x, rows = [0.3, 0.1, 0.2, 0.4], [[1.0, 2.0], [3.0, 4.0, 5.0]]
-    for k in (needs_arrays, calls_for_arrays, calls_vectors_only, needs_none), want in k.want_names
+    for k in (needs_arrays, asks_in_a_try, calls_for_arrays, calls_vectors_only, needs_none), want in k.want_names
         alone = prepare_nonallocating(plated_method(k, (want,), (x, rows)))
         # The second call keeps to what the first has found out.
         @test alone(x, rows) == prepare(k; want)(x, rows)
@@ -1450,7 +1466,9 @@ end
     # A method says that it allocates for this, and why; one that needs none does not.
     shown(k, want) = (alone = prepare_nonallocating(plated_method(k, (want,), (x, rows))); alone(x, rows); string(alone))
     @test occursin("something for a `Vector{Float64}`", shown(calls_for_arrays, :in_list))
-    @test occursin("`r isa Vector{Float64}`", shown(needs_arrays, :asked))
+    # A question for a type has Julia's answer without them, except where Julia has two.
+    @test shown(needs_arrays, :asked) == shown(needs_arrays, :compared) == "SingleMethod(plated)"
+    @test occursin("another one in Julia", shown(needs_arrays, :asked_bits))
     @test occursin("`device_scaled_only` takes no others", shown(calls_vectors_only, :keyword))
     @test shown(needs_none, :total) == "SingleMethod(plated)"
     # An input of another type is an error, after which the method goes on as before.
@@ -1500,9 +1518,16 @@ end
     numbers, a = fill(-1, 2), zeros(Float32, 2)
     launch!(prepare_device(q, 2; storage = storage_needed(q, Float32[1, 2]), to), numbers, (a,), (Float32[1 3; 2 4],))
     @test numbers == [0, 0] && a == [6, 14]
-    # A graphics card has no such arrays.
-    p = plated_method(needs_arrays, (:asked,), (x, rows))
-    @test_throws "`r isa Vector{Float64}`" prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))
+    # A graphics card has no such arrays. What it can run there gives Julia's values, and the
+    # rest is refused, when the method is prepared or at its launch.
+    on_a_card(k, want) = prepare_device(plated_method(k, (want,), (x, rows)), 2; storage = [Float64 => 60, Int => 60, Bool => 60], to = DeviceCard)
+    launched(m) = (numbers = fill(-1, 2); out = zeros(2); launch!(m, numbers, (out,), ([x 2x], Shared(rows))); (numbers, out))
+    for (k, want) in ((asks_in_a_try, :asked), (needs_arrays, :asked), (needs_arrays, :compared), (needs_arrays, :asked_any))
+        @test launched(on_a_card(k, want)) == ([0, 0], [prepare(k; want)(y, rows) for y in (x, 2x)])
+    end
+    @test_throws "only a processor has: `y::Vector{Float64} = r`" on_a_card(needs_arrays, :declared)
+    @test_throws "another one in Julia" launched(on_a_card(needs_arrays, :asked_bits))
+    @test_throws "something for a `Vector{Float64}`" launched(on_a_card(needs_arrays, :stored))
 end
 
 # A child kernel that asks for the type of an array, called in a branch, a loop or a
@@ -1593,14 +1618,13 @@ end
         @test prepare(k; want = :y)(x, true) === value
         alone = prepare_nonallocating(p)
         @test alone(x, true) === value && alone(x, true) === value
-        question = k === asks_by_alias || k === alias_in_function ? "`x isa Held`" : "`x isa Vector`"
-        @test occursin(question, string(alone)) == (k !== asks_nowhere)
+        # The code gets Julia's answer from the arrays of the slot.
+        @test string(alone) == "SingleMethod(evaluate)" && (bytes_of(alone, (x, true)); bytes_of(alone, (x, true))) == 0
         numbers, y = fill(-1, 2), zeros(2)
         launch!(prepare_device(p, 2; storage = storage_needed(p, x, true)), numbers, (y,), ([x 2x], [true, false]))
         @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
-        # A graphics card has no such arrays.
-        k === asks_nowhere ||
-            @test_throws question prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :))
+        # So a graphics card can run it.
+        @test prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :)) isa Any
     end
 end
 

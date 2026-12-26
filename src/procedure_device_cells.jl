@@ -60,7 +60,8 @@ function _bound_by(ex::Expr)
 end
 function _binds(ex::Expr)
     of(a) = Meta.isexpr(a, :(=)) ? _targets(a.args[1]) : Meta.isexpr(a, :block) || Meta.isexpr(a, :filter) ? reduce(vcat, map(of, a.args); init = Symbol[]) : _targets(a)
-    ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? reduce(vcat, map(of, ex.args[2:end]); init = Symbol[]) : Symbol[]
+    ex.head in (:for, :let, :->) ? of(ex.args[1]) : ex.head === :generator ? reduce(vcat, map(of, ex.args[2:end]); init = Symbol[]) :
+        ex.head === :try && ex.args[2] isa Symbol ? Symbol[ex.args[2]] : Symbol[]
 end
 # The names that `ex` declares, and with `all` also those that it assigns, both without the
 # code in it that has names of its own.
@@ -231,7 +232,7 @@ end
 # that it took from around it is one, any name may stand for that.
 _takes_storage(ex, callables, may_be_one) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (ex.head === :call && _calls_storage(ex.args[1], callables, may_be_one) || any(a -> _takes_storage(a, callables, may_be_one), ex.args))
-_calls_storage(f::GlobalRef, callables, may_be_one) = f.mod === ProceduresDevice && f.name in (:made, :collected, :stacked, :called, :called_at) ||
+_calls_storage(f::GlobalRef, callables, may_be_one) = f.mod === ProceduresDevice && f.name in (:made, :collected, :collected_as_told, :stacked, :called, :called_at) ||
     f == GlobalRef(@__MODULE__, :_call_traced)
 # Also a part of a branch, `getfield(callables[k], :then_arm)`.
 _calls_storage(f, callables, may_be_one) = may_be_one(f) || (Meta.isexpr(f, :call, 3) && f.args[1] === :getfield ? _calls_storage(f.args[2], callables, may_be_one) :

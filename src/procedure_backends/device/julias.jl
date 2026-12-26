@@ -49,18 +49,33 @@ _why_julias(e::NeedsJulias) = e.why
         given = map(a -> (j = _as_julias(a); bits && j isa Array{Bool} ? BitArray(j) : j), e.args)
         types = Tuple{map(Core.Typeof, given)...}
         # With keyword arguments, the function comes second.
-        types == Tuple{map(Core.Typeof, e.args)...} || !hasmethod(e.f, types) || return string("`", _name_of(e.f === Core.kwcall ? e.args[2] : e.f), "` takes no others")
+        # Also one that something holds, as a `Symmetric` or a `Ref` of it.
+        held = Tuple{map(a -> _has_in_julia(Core.Typeof(a), bits), e.args)...}
+        any(t -> t !== Tuple{map(Core.Typeof, e.args)...} && hasmethod(e.f, t), (types, held)) && return string("`", _name_of(e.f === Core.kwcall ? e.args[2] : e.f), "` takes no others")
     end
     nothing
 end
+_has_in_julia(@nospecialize(T), bits) = something(_in_julia(T, bits), T)
 
 # A type that is declared for a value, as for a keyword, takes no array of the arena either.
 @noinline function _why_julias(e::TypeError)
     j = _as_julias(e.got)
-    typeof(j) !== typeof(e.got) && e.expected isa Type && j isa e.expected ? string("`", e.expected, "` takes no others") : nothing
+    T = typeof(e.got)
+    e.expected isa Type && (typeof(j) !== T && j isa e.expected || any(bits -> (J = _has_in_julia(T, bits); J !== T && J <: e.expected), (false, true))) ?
+        string("`", e.expected, "` takes no others") : nothing
 end
 
+# Base says of any other array only in words that it has no address, as `pointer` and BLAS ask for one.
+Base.unsafe_convert(::Type{Ptr{T}}, x::DeviceArray{T}) where {T} = _needs_julias("the code asks for the address of an array")
+
 _name_of(f) = f isa Union{Function,DataType,UnionAll} ? nameof(f) : typeof(f)
+# First in each `catch` of the code for a slot: an error that only an array of the arena gives
+# is none of the code's own, and goes on to the run.
+@noinline function not_caught(e)
+    why = _why_julias(e)
+    why === nothing || throw(NeedsJulias(why))
+    nothing
+end
 
 # Every callee of a method like that, made when a run finds that one needs it. That run
 # starts again from its inputs, as one does that gets more storage.
@@ -144,3 +159,85 @@ const _Stands{T,N} = Union{StoredArray{T,N},SharedArray{T,N},Unstored{T,N},Row{T
 const _AsArray{T,N} = Union{_Stands{T,N},Base.ReshapedArray{T,N,<:_Stands}}
 @inline Base.convert(::Type{A}, x::_AsArray{T,N}) where {T,N,A<:Array} = Array{T,N} <: A ? _needs_julias(A) : A(x)::A
 @inline Base.convert(::Type{A}, x::_AsArray{Bool,N}) where {N,A<:BitArray} = BitArray{N} <: A ? _needs_julias(A) : A(x)::A
+
+# --- the types that Julia has -----------------------------------------------------------
+
+# Whether a type names one of this module, as the type of an array of an arena does. The
+# fields of a type can come back to it, as in a linked list; its parameters cannot.
+_names_ours(@nospecialize(T)) = T isa Union ? any(_names_ours, Base.uniontypes(T)) : T isa UnionAll ? _names_ours(Base.unwrap_unionall(T)) :
+    T isa DataType && (parentmodule(T) === ProceduresDevice || any(P -> P isa Type && _names_ours(P), T.parameters))
+# A list whose entries have no type in common but an abstract one. That of an array of the
+# arena and of one that all slots share is `AbstractVector{Float64}`, where Julia's two are `Vector{Float64}`.
+_is_mixed(@nospecialize(T)) = T isa DataType && (T <: AbstractArray && !(parentmodule(T) === ProceduresDevice) &&
+    (E = eltype(T); E !== Any && !isconcretetype(E) && typeintersect(E, ArenaArray) !== Union{}) || any(P -> P isa Type && _is_mixed(P), T.parameters))
+# The type that Julia has in place of `T`, or `nothing` where this module does not say it. An
+# array of `Bool` can be a `BitArray` there, as that of `x .> 0`: with `bits` it is one.
+function _in_julia(@nospecialize(T), bits::Bool)
+    _names_ours(T) || return _is_mixed(T) ? nothing : T
+    T isa Union && return (parts = map(P -> _in_julia(P, bits), Base.uniontypes(T)); any(isnothing, parts) ? nothing : Union{parts...})
+    T isa DataType || return nothing
+    T <: SharedArray && T.parameters[3] <: Array && return T.parameters[3]
+    if T <: Union{DeviceArray,Constant}
+        E = _in_julia(eltype(T), bits)
+        return E === nothing ? nothing : E === Bool && bits ? BitArray{ndims(T)} : Array{E,ndims(T)}
+    end
+    T <: ArrayList && return bits && eltype(eltype(T)) === Bool ? Vector{BitVector} : Vector{Vector{eltype(eltype(T))}}
+    parentmodule(T) === ProceduresDevice && return nothing
+    parameters = map(P -> P isa Type ? _in_julia(P, bits) : P, collect(Any, T.parameters))
+    any(isnothing, parameters) && return nothing
+    try
+        T <: Tuple ? Tuple{parameters...} : T.name.wrapper{parameters...}
+    catch
+        nothing
+    end
+end
+_one_in_julia(@nospecialize(T)) = (J = _in_julia(T, false); J === T || J === _in_julia(T, true) ? J : nothing)
+@noinline _ask_type(x) = x isa Array && !any(k -> isassigned(x, k) && _names_ours(typeof(x[k])), eachindex(x)) ? typeof(x) :
+    _needs_julias("the code asks for the type of a value that can have another one in Julia")
+
+"""
+    julias_type(x)
+
+What `typeof(x)` is in Julia, for code that runs in a slot: `Vector{Float64}` for an array of
+the arena, and a view of one is a view of that. Where that is not certain, as whether an array
+of `Bool` is a `BitArray`, the callees of the method get Julia's own arrays ([`NeedsJulias`](@ref)).
+"""
+@inline @generated function julias_type(x)
+    x <: Type && return :(typeof(x))
+    J = _one_in_julia(x)
+    J === nothing ? :(_ask_type(x)) : J === x ? :(typeof(x)) : J
+end
+@inline @generated function julias_isa(x, T)
+    x <: Type && return :(isa(x, T))
+    is, bits = _in_julia(x, false), _in_julia(x, true)
+    is === x ? :(isa(x, T)) : is === nothing || bits === nothing ? :(_ask_type(x) <: T) : is === bits ? :($is <: T) :
+        :(($is <: T) === ($bits <: T) ? $is <: T : _ask_type(x))
+end
+@inline julias_Typeof(x) = x isa Type ? Core.Typeof(x) : julias_type(x)
+# A function of a type, asked of a value. The type of the entries is certain where that of the array is not.
+@inline @generated _of_julias(f, x) = x <: Type || !_names_ours(x) && !_is_mixed(x) ? :(f(x)) :
+    x <: DeviceArray && !_names_ours(eltype(x)) ? :(f(x)) : :(f(julias_type(x)))
+@inline julias_eltype(x) = _of_julias(eltype, x)
+@inline julias_valtype(x) = _of_julias(valtype, x)
+@inline julias_keytype(x) = _of_julias(keytype, x)
+@inline julias_promote_typeof(xs...) = promote_type(map(julias_type, xs)...)
+@inline julias_applicable(f, xs...) = any(x -> _names_ours(typeof(x)), xs) ? hasmethod(f, Tuple{map(julias_Typeof, xs)...}) : applicable(f, xs...)
+@inline julias_ismutable(x) = x isa DeviceArray || x isa ArrayList || ismutable(x)
+@inline julias_isbits(x) = !(x isa DeviceArray || x isa ArrayList) && isbitstype(julias_type(x))
+
+"""
+    unread(f, arguments...)
+
+A call of a function that no code here has read, in a kernel that asks for types. A type that
+it gives is the one that Julia has. With both an array and the type of one, `f` could compare
+them, and gets Julia's own.
+"""
+@inline function unread(f::F, arguments::Vararg{Any,N}; keywords...) where {F,N}
+    _gives_array(arguments) && (any(_is_array_type, arguments) || any(_is_array_type, values(values(keywords)))) && _needs_julias("a function that a kernel calls gets an array and the type of one")
+    _julias_value(f(arguments...; keywords...))
+end
+@generated _gives_array(::A) where {A<:Tuple} = _names_ours(A)
+@inline _is_array_type(x) = false
+@inline _is_array_type(::Type{T}) where {T} = T !== Union{} && T <: AbstractArray
+@inline _julias_value(x) = x
+@inline @generated _julias_value(::Type{T}) where {T} = !_names_ours(T) ? T : (J = _one_in_julia(T); J === nothing ? :(_needs_julias("a function gives a type that can be another one in Julia")) : J)

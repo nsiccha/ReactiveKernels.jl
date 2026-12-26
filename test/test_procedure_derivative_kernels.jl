@@ -585,8 +585,8 @@ end
     end
 end
 @testset "a child kernel that asks for a type, and one that joins a list" begin
-    # Where a child stands in an expression, only that child runs on Julia's own arrays. One with
-    # a plate becomes a part of the kernel that calls it, which then runs on them as a whole.
+    # A child gets the type that Julia has, where it stands in an expression and also where it
+    # becomes a part of the kernel that calls it. Nothing needs Julia's own arrays for that.
     inside(p) = only(p.body).callee
     in_storage(p) = ReactiveKernels._device_binding(inside(p)) isa ReactiveKernels._DeviceKernel
     types(want) = NamedTuple{(want,)}((Float64,))
@@ -596,11 +596,11 @@ end
     end
     for want in (:y, :z)
         p = method(in_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
-        @test in_storage(p) == (want === :z) && interpret(p, Q[:, 1], DATA, true) != -1.0
-        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+        @test in_storage(p) && interpret(p, Q[:, 1], DATA, true) != -1.0
+        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false)
         m = prepare_nonallocating(p)
         m(Q[:, 1], DATA, true)
-        @test occursin("isa Vector", sprint(show, m)) && !occursin("holds an array", sprint(show, m))
+        @test !occursin("own arrays", sprint(show, m))
         # No run found that the rest of the method needs them too.
         @test (@atomic m.later.callees) === nothing
     end
@@ -616,11 +616,11 @@ end
     for (want, data) in ((:record, Shared(DATA)), (:record, Q), (:a_view, Q), (:a_test, Q), (:an_entry, Q), (:a_list, Q))
         p = method(inside_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
         @test in_storage(p) && (interpret(p, Q[:, 1], DATA, true) == -1.0) == (want !== :record)
-        same_as_julia(p, (Q, data, [true, false, true]), (zeros(3),); named = false, allocates = true)
+        # A test can be a `BitArray` in Julia, and a list of views is none of vectors.
+        same_as_julia(p, (Q, data, [true, false, true]), (zeros(3),); named = false, allocates = want in (:a_test, :an_entry, :a_list))
     end
-    # One that asks through a child of its own runs on them alone, too. The kernel that calls it
-    # does where what asks takes no derivative: a child without one, or a step of a child, whose
-    # steps become steps of the kernel that calls it.
+    # The same for one that asks through a child of its own, for one of two steps, which become
+    # steps of the kernel that calls it, for one that takes no derivative, and in a loop.
     @kernel mixed_arm(q::V, data::V, on::Bool) = begin
         deeper = on ? asking_deeper(q, data, on) : 0.0
         steps = on ? asking_in_two_steps(q, data) : 0.0
@@ -633,13 +633,13 @@ end
             total
         end
     end
-    for (want, alone) in ((:deeper, true), (:steps, false), (:both, false), (:in_loop, true))
+    for want in (:deeper, :steps, :both, :in_loop)
         p = method(mixed_arm, [:q => V, :data => V, :on => Bool], want; types = types(want))
-        @test in_storage(p) == alone
-        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+        @test in_storage(p)
+        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false)
     end
     # A step whose code stays ordinary Julia calls the child as it is, without a form of its
-    # own: a function with a name inside, a `try`, and `push!` beside another function.
+    # own, where that has a function with a name inside, or `push!` beside another function.
     @kernel asking_in_code(q::V, data::V, on::Bool) = begin
         local_function = begin
             f(x) = asking_in_one(x, data) + 1.0
@@ -667,23 +667,20 @@ end
             f(q)
         end
     end
-    for (want, alone) in ((:local_function, false), (:tried, false), (:pushed, false), (:pushed_deeper, false), (:lifted, true))
+    for (want, alone) in ((:local_function, false), (:tried, true), (:pushed, false), (:pushed_deeper, false), (:lifted, true))
         p = method(asking_in_code, [:q => V, :data => V, :on => Bool], want; types = types(want))
         @test in_storage(p) == alone
-        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
+        same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = !alone)
     end
     # The form of a child in a child is made once. Made again for every kernel around it,
     # one more level took several times as long.
     p = method(calls_levels, [:q => V, :data => V, :on => Bool], :out; types = types(:out))
     @test in_storage(p)
     same_as_julia(p, (Q, Shared(DATA), [true, false, true]), (zeros(3),); named = false, allocates = true)
-    known, prepared = IdDict{Any,Any}(), KernelCallee(calls_levels; want = :out).prepared
-    @test ReactiveKernels._asks_for_a_type(prepared, known) === nothing
+    known = IdDict{Any,Any}()
+    ReactiveKernels._DeviceKernel(KernelCallee(calls_levels; want = :out).prepared, known)
     # The three levels and what the first asks.
-    children() = Dict(k => v for (k, v) in known if first(k isa Tuple ? k : (k,)) isa ReactiveKernels._KernelSourceOp)
-    before = children()
-    ReactiveKernels._DeviceKernel(prepared, known)
-    @test length(before) == 4 && children() == before
+    @test count(k -> k isa Tuple && first(k) isa ReactiveKernels._KernelSourceOp, keys(known)) == 4
     # The gradient of a kernel that calls such a one is ordinary Julia's.
     @kernel calls_asking(q::V, data::V, on::Bool) = begin
         out = on ? asking_in_one(q, data) : 0.0
@@ -949,6 +946,88 @@ end
     @test f([1.0, 2.0]) == 3.0 && f(nothing) == 0.0
 end
 
+# The `catch` of the code gets no error that an array has only in a slot, as that of a function for
+# a `Vector`: the run starts again with Julia's own arrays, and gives what Julia gives.
+only_a_ref(r::Base.RefValue{V}) = sum(r[])
+@traceable tries_a_vector(q) = try; only_a_vector(q); catch; -5.0; end
+@traceable tries_after_steps(q, n) = n == 0 ? tries_a_vector(q) : tries_after_steps(q, n - 1)
+@traceable tries_in_a_loop(q) = (s = 0.0; for k in 1:2; s += try; only_a_vector(k .* q); catch; -5.0; end; end; s)
+@kernel tries(q::V) = begin
+    a_vector = begin; try; only_a_vector(q); catch; -5.0; end; end
+    by_its_type = begin; try; only_a_vector(2 .* q); catch e; e isa MethodError ? -5.0 : rethrow(); end; end
+    a_longer_one = begin; try; sum(push!(copy(q), 1.0)); catch; -5.0; end; end
+    within_another = begin; try; try; only_a_vector(q); catch e; error("another"); end; catch; -5.0; end; end
+    with_a_function = begin; try; sum(map(x -> only_a_vector([x, x]), q)); catch; -5.0; end; end
+    bare::Float64 = try only_a_vector(q) catch; -5.0 end
+    named::Float64 = try only_a_vector(q) catch e; e isa MethodError ? -5.0 : -6.0 end
+    assigned::Float64 = begin; e = 2.0; y = try only_a_vector(e .* q) catch e; -5.0 end; e isa Float64 ? y : -7.0; end
+    of_a_symmetric::Float64 = try sum(LinearAlgebra.eigvals(LinearAlgebra.Symmetric(q * q'))) catch; -5.0 end
+    held::Float64 = try only_a_ref(Ref(q)) catch; -5.0 end
+    by_its_address::Float64 = try unsafe_load(pointer(q)) catch; -5.0 end
+    in_a_function::Float64 = tries_a_vector(q)
+    in_a_loop::Float64 = tries_in_a_loop(q)
+    after_steps::Float64 = tries_after_steps(q, 2)
+end
+@kernel catches_its_own(q::V) = begin
+    its_own = begin; try; q[1] > 1.5 ? error("its own") : sum(2 .* q); catch; sum(q); end; end
+    the_same_name::Float64 = begin; e = 2.0; y = try; q[1] > -1.0e9 ? error("its own") : 1.0; catch e; -5.0; end; e isa Float64 ? y : y - 2.0; end
+    its_type = begin; try; q isa Vector ? sum(q) : -1.0; catch; -5.0; end; end
+    at_last = begin; try; sum(2 .* q); finally; nothing; end; end
+end
+@testset "an error that only a slot gives passes a `catch`" begin
+    @testset "$want" for want in (:a_vector, :by_its_type, :a_longer_one, :within_another, :with_a_function, :bare, :named, :assigned, :of_a_symmetric, :held, :by_its_address, :in_a_function, :in_a_loop, :after_steps)
+        same_as_julia(method(tries, [:q => V], want; types = NamedTuple{(want,)}((Float64,))), (Q,), (zeros(3),); named = false, allocates = true)
+    end
+    # An error of its own takes storage for what it says.
+    @testset "$want" for want in (:its_own, :the_same_name, :its_type, :at_last)
+        same_as_julia(method(catches_its_own, [:q => V], want; types = NamedTuple{(want,)}((Float64,))), (Q,), (zeros(3),); named = false, allocates = want in (:its_own, :the_same_name))
+    end
+end
+
+# A `@traceable` function that asks for a type, by every way to call it, and a list of views, which
+# is none of vectors in Julia.
+@traceable tells(x) = x isa Vector ? 1.0 : 2.0
+@traceable tells_by_keyword(; x) = x isa Vector ? 1.0 : 2.0
+@traceable calls_by_keyword(x) = tells_by_keyword(; x) + 1.0
+@traceable sums_by_keyword(; x) = sum(x)
+@traceable applied(f, x) = f(x)
+@traceable entry_type(x::AbstractVector{T}) where {T} = sum(x; init = zero(T))
+const TELLS = (tells,)
+@kernel tells_of_first(list) = begin; out = (list[1] isa Vector ? 1.0 : 2.0) + sum(list[1]); end
+@kernel told_in_storage(q::V) = begin
+    called::Float64 = tells(q)
+    of_a_view::Float64 = tells(view(q, 1:2))
+    of_arrays::Float64 = tells_of_first([q[1:k] for k in 1:2])
+    asks_nothing::Float64 = sums_by_keyword(; x = q) + applied(sum, q)
+    only_its_entries::Float64 = applied(entry_type, q)
+    no_question::Float64 = sum(sum, [view(q, 1:k) for k in 1:2])
+end
+# The list allocates, also without a question.
+@kernel told_of_a_list(q::V) = begin
+    mapped::Float64 = sum(map(tells, [q, q]))
+    in_a_broadcast::Float64 = sum(tells.([q, q]))
+    summed::Float64 = sum(tells, [q, q])
+end
+@kernel told_with_julias(q::V) = begin
+    by_keyword::Float64 = tells_by_keyword(; x = q)
+    within_another::Float64 = calls_by_keyword(q)
+    given::Float64 = applied(tells, q)
+    held::Float64 = TELLS[1](q)
+    by_another_name::Float64 = begin; f = tells; f(q); end
+    composed::Float64 = (sqrt ∘ tells)(q)
+    pushed::Float64 = begin; found = Float64[]; push!(found, tells(q)); sum(map(x -> 2x, found)); end
+    of_views::Float64 = tells_of_first([view(q, 1:k) for k in 1:2])
+    of_views_here::Float64 = begin; list = [view(q, 1:k) for k in 1:2]; list isa Vector{V} ? 1.0 : 2.0; end
+end
+@testset "a function that asks for a type, however it is called" begin
+    for (k, wants, allocates) in ((told_in_storage, (:called, :of_a_view, :of_arrays, :asks_nothing, :only_its_entries, :no_question), false), (told_of_a_list, (:mapped, :in_a_broadcast, :summed), true),
+            (told_with_julias, (:by_keyword, :within_another, :given, :held, :by_another_name, :composed, :pushed, :of_views, :of_views_here), true))
+        @testset "$want" for want in wants
+            same_as_julia(method(k, [:q => V], want; types = NamedTuple{(want,)}((Float64,))), (Q,), (zeros(3),); named = false, allocates)
+        end
+    end
+end
+
 # A type that something holds, or that the code computes, in a question.
 const HOLDS_A_TYPE = (; T = Vector)
 module HoldsAType; const T = Vector; end
@@ -1057,7 +1136,9 @@ const ONE_KIND = Float64
     in_question(name) = method(getfield(@__MODULE__, name), [:q => V, :data => V], :out; types = (; out = Float64))
     @testset "$name" for name in (:given_or_not, :given_in_a_loop, :kind_of_a_constant, :kinds_taken_apart, :kinds_inside, :kinds_mapped, :kinds_of_all, :kinds_by_steps,
             :kind_by_a_function, :kind_by_a_test, :kind_by_a_name, :kind_looked_up, :kind_stored, :kind_of_a_cell, :kind_in_a_scan, :kind_by_methods, :list_as_a_keyword, :entry_of_a_list, :two_of_a_pair, :two_in_a_function)
-        same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
+        # A list, a dictionary, a `return` and two methods for one name are built as in Julia.
+        allocates = name in (:kinds_of_all, :kind_by_a_function, :kind_looked_up, :kind_stored, :kind_by_methods, :list_as_a_keyword, :entry_of_a_list)
+        same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false, allocates)
     end
     @testset "no question: $name" for name in (:entry_of_numbers, :two_of_numbers, :two_numbers_in_a_function, :number_in_a_scan, :numbers_without_types, :numbers_in_a_function)
         same_as_julia(in_question(name), (Q, Shared(DATA)), (zeros(3),); named = false)
@@ -1065,21 +1146,20 @@ const ONE_KIND = Float64
     @testset "bound to $S" for S in (Vector, Float64)
         c = KernelCallee(given_again; have = (:q, :data), want = :out, bound = (; S))
         p = Procedure(:bound; inputs = [:q => V, :data => V], outputs = :out, types = (; out = Float64), body = [Call(:out, c, (:q, :data))])
-        # A test against a bound type allocates in a method: Julia finds its result when it runs.
-        m = same_as_julia(p, (Q, Shared(DATA)), (zeros(3),); named = false, allocates = true)
-        @test c.prepared.asks == (S === Vector ? 2 : 0)
+        m = same_as_julia(p, (Q, Shared(DATA)), (zeros(3),); named = false)
+        @test c.prepared.asks
         @test (@atomic m.later.callees) === nothing
     end
     @testset "a bound list: $(typeof(xs))" for xs in ([1.0, 2.0], [[1.0], [2.0]], Any[[1.0], 2.0], ([1.0], [2.0]))
         c = KernelCallee(in_the_list; have = (:q,), want = :out, bound = (; xs))
         p = Procedure(:bound; inputs = [:q => V], outputs = :out, types = (; out = Float64), body = [Call(:out, c, (:q,))])
-        same_as_julia(p, (Q,), (zeros(3),); named = false, allocates = !(xs isa V))
+        same_as_julia(p, (Q,), (zeros(3),); named = false)
     end
     # A network of comparisons, where every name gets its value from others.
     names = [Symbol(:x, k) for k in 1:12]
     swaps = [:(if $a > $b; t = $a; $a = $b; $b = t; end) for (k, a) in enumerate(names) for b in names[k+1:end]]
     network = Expr(:block, (:($x = q[$k]) for (k, x) in enumerate(names))..., swaps..., :(x1 == x12 ? 0.0 : x1))
-    asks() = ReactiveKernels._asks_for_a_type(network, @__MODULE__, Dict(:q => ReactiveKernels._UNKNOWN))
+    asks() = ReactiveKernels._found_in_code(ReactiveKernels._tells_a_type, network, @__MODULE__, Set([:q]))
     @test asks() === nothing
     @test (@elapsed asks()) < 1
 end

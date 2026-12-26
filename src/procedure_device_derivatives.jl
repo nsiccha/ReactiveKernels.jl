@@ -52,7 +52,8 @@ function _slot_derivative(g::ADValueAndGradientKernel)
     kernel = KernelCallee(g.spec; have = (active..., filter(!in(active), names)...), want = g.want)
     # Its key is an argument here, and the rows of each label are found once, with bound data.
     any(r -> r.op isa _PartitionTable, plan(kernel.spec).recipes) && return _JuliaDerivative(g)
-    # One that asks for the type of an array is `OnJulias`.
+    # Enzyme does not go through a comparison with the type of an array.
+    _compares(kernel.prepared) === nothing || return _JuliaDerivative(g)
     density = _device_binding(kernel)
     density isa _DeviceKernel && !_calls_derivative(density) || return _JuliaDerivative(g)
     _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active),g.inputs}(ProceduresDevice.DeviceGradient(density))
@@ -109,14 +110,18 @@ end
 # that calls no derivative kernel.
 _slot_form(x, known) = nothing
 _slot_form(g::ADDerivativeKernel, known) = _slot_derivative(g)
-_slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _form_in(y, nothing, known) !== nothing, x) ? map(y -> _slot_constant(y, known), x) : nothing
+_slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _slot_constant(y, known) !== y, x) ? map(y -> _slot_constant(y, known), x) : nothing
 _slot_form(child::_KernelPreparedChild, known) = _form_in(child.kernel, nothing, known)
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
-function _slot_form(k::PreparedKernel, _)
-    known = IdDict{Any,Any}()
+function _slot_form(k::PreparedKernel, around)
+    known = IdDict{Any,Any}(:told => get(around, :told, false))
     form = _DeviceKernel(k, known)
-    _calls_derivative(form) ? _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known) : nothing
+    _calls_derivative(form) && return _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known)
+    _asks_for_types(k) || (_leave!(around, _left(known)); return nothing)
+    # The kernel around runs with Julia's own arrays where this one has a question left.
+    asks = _found_at(_calls_unread, k) === nothing ? _left(known) : something(_compares(k), Some(_left(known)))
+    asks === nothing ? ProceduresDevice._with_own_results(form, true) : _leave!(around, asks)
 end
 # One with keywords or defaults binds them as in Julia.
 _slot_form(child::_KernelSignatureCallable, known) =
@@ -124,11 +129,14 @@ _slot_form(child::_KernelSignatureCallable, known) =
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
+    if get(known, :asks, false)
+        answer = _answer_to(op.f)
+        answer === nothing || return getglobal(answer.mod, answer.name)
+        _is_unread(op.f) && return _Unread(op.f)
+    end
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
-    _calls_derivative(f) || return nothing
-    asks = _question_in(op, n, _QuestionSearch(known, 2))
-    asks === nothing ? f : ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`"))
+    _calls_derivative(f) || get(known, :asks, false) && !(f === op.f) ? f : nothing
 end
 # With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its
 # value (`_joined_last`): the code around may write into it.
@@ -137,6 +145,8 @@ _own_last(ex) = Meta.isexpr(ex, :let, 2) || Meta.isexpr(ex, :block) && !isempty(
     _is_join(ex) ? Expr(:block, Expr(:(=), Symbol("#joined"), ex), Symbol("#joined")) : ex
 # The values that the code of a kernel took from around it are among its constants.
 _slot_constant(x, known) = (form = _form_in(x, nothing, known); form === nothing ? x : form)
+# `typeof` as a value, which the code can call by another name.
+_slot_constant(f::Function, known) = (answer = _answer_to(f)) === nothing ? something(_form_in(f, nothing, known), Some(f)) : getglobal(answer.mod, answer.name)
 # The form in a slot of what the code names, or calls with `n` arguments. A child has it from
 # its own children, so each is made once for the kernel that `known` belongs to.
 _form_in(@nospecialize(x), n, known) = _slot_form(x, known)

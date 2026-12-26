@@ -238,18 +238,21 @@ _arena_rows(m::_MadeAtRow{F,A,L}) where {F,A,L} = _MadeAtRow(_arena_row_callable
 _arena_rows(b::_BlockOf) = _BlockOf(_arena_rows(b.array), b.first, b.last)
 _arena_row_callable(f) = f
 _arena_row_callable(f::PreparedKernel) = _DeviceKernel(f)
-# What the code of its cells asks for the type of an array.
-_question_in(f::_PartitionLoop, n = nothing, search = nothing, given = nothing) = _question_at_rows(f.rows)
-_question_at_rows(n) = nothing
-_question_at_rows(b::_BlockOf) = _question_at_rows(b.array)
-function _question_at_rows(m::_MadeAtRow)
-    asks = m.f isa PreparedKernel ? _asks_for_a_type(m.f, IdDict{Any,Any}()) : nothing
-    for operand in m.operands
-        asks === nothing || return asks
-        asks = _question_at_rows(operand)
+# What the code of its cells asks and has no answer for.
+_note_rows!(known, n) = nothing
+_note_rows!(known, b::_BlockOf) = _note_rows!(known, b.array)
+function _note_rows!(known, m::_MadeAtRow)
+    if m.f isa PreparedKernel
+        own = IdDict{Any,Any}()
+        _DeviceKernel(m.f, own)
+        _leave!(known, _found_at(_calls_unread, m.f) === nothing ? _left(own) : something(_compares(m.f), Some(_left(own))))
     end
-    asks
+    foreach(operand -> _note_rows!(known, operand), m.operands)
 end
+_found_at(asks, f::_PartitionLoop, n = nothing) = _found_in_rows(asks, f.rows)
+_found_in_rows(asks, n) = nothing
+_found_in_rows(asks, b::_BlockOf) = _found_in_rows(asks, b.array)
+_found_in_rows(asks, m::_MadeAtRow) = something(_found_at(asks, m.f), Some(_first_found(operand -> _found_in_rows(asks, operand), m.operands)))
 @inline _outside(arena::ProceduresDevice.Arena, x, i) = ProceduresDevice.fail!(arena, ProceduresDevice.OUT_OF_RANGE)
 @inline _uneven(arena::ProceduresDevice.Arena, n, m) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
 @inline _not_a_vector(arena::ProceduresDevice.Arena, n) = ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
@@ -259,7 +262,10 @@ struct _LoopInArena{O,R}
     op::O
     rows::R
 end
-_arena_callable(f::_PartitionLoop{T}, recipe, known) where {T} = _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
+function _arena_callable(f::_PartitionLoop{T}, recipe, known) where {T}
+    _note_rows!(known, f.rows)
+    _LoopInArena(_SlotLoop{T}(f.single), _arena_rows(f.rows))
+end
 struct _LabelInArena end
 _arena_callable(::_PartitionKnownLabel, recipe, known) = _LabelInArena()
 @inline _with_arena(arena, f::Union{_LoopInArena,_LabelInArena}) = _BoundToArena(f, arena)

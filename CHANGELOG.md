@@ -77,27 +77,27 @@ are recorded in the git history only.
   assigned a name or a conditional, or that stands in a plate's cell or a scan's step, still makes
   a new array.
 - **Fixed:** a method for many items (`prepare_device`) or without allocations
-  (`prepare_nonallocating`) gave a wrong number, without an error, where a child kernel asks for the
-  type of an array, as in `q isa Vector` or `typeof(q) == typeof(w)`, and the code reaches that child
-  through a tuple, a structure, a container, `bound` data, another module, a function or the cells
-  of a `plate_partition`. The same held for a `@traceable` function that asks; for a question about a
-  type that something holds, computes or looks up (`S = typeof(q); T = typeof(w); S == T`,
-  `q isa types[1]`, `typeof(q) in KINDS`, `map(typeof, (q, w))`); for a local function with several
-  methods that are chosen by the type of an array; and for a `try` whose `catch` took an error that
-  only the method's own storage gives. Such a method now runs with Julia's own arrays, so it
-  allocates, and a graphics card refuses it. Questions about numbers alone, as `x isa eltype(q)` or
-  `typeof(sum(q)) == typeof(s)`, change nothing. A function without `@traceable` is still not read, nor
-  is one that is called in a kernel reached through a value.
-- **Fixed:** such a method also gave a wrong number, or stopped with a `MethodError`, where a step calls
-  a function that writes into an input of the kernel and has a comprehension beside it, as in
-  `out = begin; update(q); xs = [k .* q for k in 1:2]; q isa Vector ? sum(xs[1]) : 0.0; end`.
-  A step of that form that asks nothing no longer allocates for its arrays.
-- **Fixed:** where such a child gives back an array that it was given, a later write through one of
+  (`prepare_nonallocating`) gave a wrong number, without an error, where a kernel asks for the type
+  of an array and got that of the method's own storage. The code now gets the type that Julia has,
+  as `Vector{Float64}`, wherever it takes it: `typeof(q) == typeof(w)`, a type in a variable, a
+  tuple, a list or a dictionary, its name, `f(x::T) where {T}`, a function that gets a type, a child
+  kernel however the code reaches it, and a `@traceable` function.
+- In such a method, a kernel that compares the type of an array, as `q isa Vector ? a : b`, no
+  longer allocates for that, and a graphics card takes it. The method still runs with Julia's own
+  arrays where a type can be another one in Julia (an array of `Bool` can be a `BitArray`), where
+  the code that asks also makes a list of views or has both a `try` and a function in it, and where
+  a kernel or function that asks is reached through a value, called with keywords, or called beside a
+  `push!`. It then allocates, and a graphics card refuses it. A function without `@traceable` is
+  not read, so what it asks itself still gets the wrong answer.
+- **Fixed:** in such a method, a `try` with a `catch` in a kernel or in a `@traceable` function could take an error
+  that only the storage gives, as that of `f(v::Vector)`, `svd(A)`, `pointer(x)` or `push!(copy(x), 1.0)`, and go on with the value of
+  its `catch`. It gave another number than Julia, without an error. The method now runs again with Julia's own arrays.
+  Where nothing needs them, a `try` allocates nothing in itself.
+- **Fixed:** where a child kernel that runs with Julia's own arrays gives back an array that it was given, a later write through one of
   the two names shows in the other, as in Julia. In such a method the two were separate arrays.
 - **Fixed:** in such a method, a child kernel takes an array for a keyword with a declared type, as in
-  `on ? child(q; data) : 0.0` with `child(q::Vector{Float64}; data::Vector{Float64})`, and a list of an
-  item's array and one that all items share, as `[q, data]`, for a `Vector{Vector{Float64}}`. It
-  stopped with a `TypeError` or a `MethodError`.
+  `on ? child(q; data) : 0.0` with `child(q::Vector{Float64}; data::Vector{Float64})`. It stopped with a
+  `TypeError`.
 
 ## 0.2.371
 
