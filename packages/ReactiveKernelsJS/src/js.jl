@@ -85,6 +85,10 @@ mutable struct _JsModule
     taken::Set{String}
     runtime::Set{Symbol}
     stack::Vector{String}
+    # The signatures of the Julia functions being translated, outermost first,
+    # each with the length of `stack` where its translation began.
+    signatures::Vector{Any}
+    depths::Vector{Int}
     callables::Set{String}
     scopes::Vector{Set{String}}
     # Whether the module writes into an array: `vec(m)` and `reshape(x, m, n)`
@@ -93,7 +97,7 @@ mutable struct _JsModule
     total::Set{String}  # translated Julia functions that raise no error
 end
 _JsModule() = _JsModule(String[], Dict{Any,Tuple{String,Any}}(), Dict{String,Tuple{Bool,BitVector}}(),
-                        Set{String}(), Set{Symbol}(), String[], Set{String}(), Set{String}[], false,
+                        Set{String}(), Set{Symbol}(), String[], Any[], Int[], Set{String}(), Set{String}[], false,
                         Set{String}())
 
 # Work on values a loop does not change, inside a branch of its body: the names
@@ -864,7 +868,8 @@ _js_range_length(r::_JsVal) =
 
 # --- typed code ------------------------------------------------------------------------
 
-function _js_typed(mod::_JsModule, f, argtypes)
+# The translation of `f`'s code begins here and ends at `_js_leave!`.
+function _js_enter!(mod::_JsModule, f, argtypes)
     tt = Tuple{f isa _JsStruct ? f.T : Core.Typeof(f),argtypes...}
     results = try
         Base.code_typed_by_type(tt; optimize = false)
@@ -897,8 +902,19 @@ function _js_typed(mod::_JsModule, f, argtypes)
         _js_error(mod, "`", f isa _JsStruct ? f.T : f, "` calls the C function `", name,
                   "`, which has no JavaScript translation")
     end
+    # More levels than the other exports: a count known here can end the recursion.
+    endless = _translation_endless(mod.signatures, tt, 100)
+    if endless !== nothing
+        reason, outermost = endless
+        resize!(mod.stack, mod.depths[outermost])  # the place named is the outermost call's
+        _js_error(mod, "`", f isa _JsStruct ? f.T : f, "` ", reason, ". Its translation writes the code for each ",
+                  "of these types and has no end. Use a loop, or arguments that keep their types")
+    end
+    push!(mod.signatures, tt)
+    push!(mod.depths, length(mod.stack))
     (ci, rt, m, match.sparams)
 end
+_js_leave!(mod::_JsModule) = (pop!(mod.signatures); pop!(mod.depths); nothing)
 
 function _js_return_type(f, argtypes)
     if !(f isa _JsStruct)
@@ -2316,7 +2332,7 @@ function _js_helper_call!(ir::_JsIR, f, args::Vector{Any}, T)
 end
 
 function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = falses(length(args)))
-    ci, RT, m, sparams = _js_typed(mod, f, argtypes)
+    ci, RT, m, sparams = _js_enter!(mod, f, argtypes)
     name = _js_helper_name!(mod, f)
     mod.helpers[key] = (name, RT)
     push!(mod.stack, "`" * string(nameof(f)) * "(" * join(("::" * string(T) for T in argtypes), ", ") * ")`")
@@ -2358,6 +2374,7 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = false
     _js_body!(ir)
     pop!(mod.scopes)
     pop!(mod.stack)
+    _js_leave!(mod)
     ret_bigint = any(_js_isbigint, ir.returned)
     h_key_params = BitVector(fn.key_params[k] && !fn.nonkey_params[k] for k in 1:length(args))
     mod.helper_meta[name] = (ret_bigint, h_key_params)
@@ -2393,7 +2410,7 @@ end
 function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     mod = fn.mod
     argtypes = Any[_js_argtype(a) for a in args]
-    ci, RT, m, sparams = _js_typed(mod, f, argtypes)
+    ci, RT, m, sparams = _js_enter!(mod, f, argtypes)
     nargs = Int(m.nargs)
     ir = _js_ir(fn, ci, nargs, sparams)
     # Its body may read an argument in a loop or a branch, more than once or not at all.
@@ -2413,6 +2430,7 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
         ir.multiblock = false
         _js_declare_slots!(ir)
         _js_straight!(ir)
+        _js_leave!(mod)
         v = only(ir.returned)
         return v, RT
     end
@@ -2425,6 +2443,7 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     ir.exit_label = label
     _js_declare_slots!(ir)
     _js_body!(ir)
+    _js_leave!(mod)
     fn.indent -= 1
     # The last jump out of the region is its end; a region left by no other
     # jump needs no label.

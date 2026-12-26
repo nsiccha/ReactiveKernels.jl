@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+- **Fixed:** `flatppl_source` refuses a helper that calls itself with argument types
+  that grow at every call, with an error that names the helper. It did not return, or
+  overflowed the stack. This needs ReactiveKernels 0.2.352.
+
 ## 0.1.4
 
 - The FlatPPL generator's files are in this package now: `flatppl_source` and

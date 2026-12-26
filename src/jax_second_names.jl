@@ -3508,8 +3508,18 @@ function _jax_path_type(type, path)
     # An entry of a list of arrays is no function.
     isempty(held) && path.head === :ref && _jax_is_array(T) && (_jax_is_array(eltype(T)) || _jax_is_scalar(eltype(T))) && return eltype(T)
     owner = T isa _JaxAggregate ? T.T : T
+    T isa _JaxAggregate && owner <: KernelObjectValue && return _jax_law_field_type(T, key)
     k = key isa Int ? key : isempty(held) || !(owner <: NamedTuple) ? nothing : findfirst(==(key), fieldnames(owner))
     k === nothing || !(k in eachindex(held)) ? nothing : held[k]
+end
+# The type of `d.key` for a kernel object `d` called with values: a parameter's,
+# which follow the object itself, or that of an endpoint, a kernel, which writes
+# into nothing.
+function _jax_law_field_type(T::_JaxAggregate, key)
+    P = T.T.parameters[2]
+    key === :parameters && return _JaxAggregate(P, T.fields[2:end])
+    k = findfirst(==(key), fieldnames(P))
+    k === nothing ? KernelSpec : T.fields[k+1].T
 end
 const _JAX_NAMED_WRITER = QuoteNode(:named)
 const _JAX_SHOWN_WRITER = QuoteNode(:shown)
