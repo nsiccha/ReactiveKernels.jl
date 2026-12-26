@@ -166,7 +166,7 @@
   yours. Before, the gradient used the derivative of the function's own method, and was wrong
   without an error where yours computes something else. "Yours" is what is defined under the
   top module of the kernel. What another package defines counts as that package's, also if you
-  wrote it.
+  wrote it, until the kernel calls code of that package: from there on it counts as yours.
 - Where the gradient writes another call than you did, such as `dot(x, A * y)` for
   `dot(x, A, y)`, it is refused if you have a method for the call that it writes. Before, the
   value and the slope could be those of your method, where Julia does not run it.

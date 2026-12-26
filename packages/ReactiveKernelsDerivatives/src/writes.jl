@@ -629,7 +629,8 @@ Whether the call `f(xs...)` with operands of the types `types` runs a method tha
 author has written for a function of Julia's or of a package's, such as a `-` for a type of
 theirs, or may run one where the types leave that open. The rules know what the methods compute
 that come with the function. Those of another package are taken to do the same, unless a line of
-the kernel is a bare call, whose module is not known: that package may be the author's then.
+the kernel is a bare call, whose module is not known: that package may be the author's then. Where
+code of a package has been taken apart, its methods count as the author's from there on.
 """
 function runs_an_own_method(b::Builder, f, types)
     # An operand that always throws: the call never runs.
