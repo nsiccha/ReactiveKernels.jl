@@ -756,7 +756,10 @@ function _jax_holds_function(ex, hidden, shown, callee, returned)
     ex.head === :call || return false
     # What a local function returns, or one that is not shown.
     _symbol_in(ex.args[1], shown) && return true
-    holds(ex.args[1]) && !(ex.args[1] isa Symbol) && return true
+    # One that is written in place, `(w -> ...)(a)`, or an entry of a record, `o.f(a)`. A
+    # named function is asked below what it returns: `Base.size`, as the body of a
+    # `compile_helper` function spells it, as well as `size`.
+    holds(ex.args[1]) && !(ex.args[1] isa Union{Symbol,GlobalRef,QuoteNode}) && return true
     _symbol_in(ex.args[1], hidden) && return true
     f = callee(ex.args[1])
     _any_of(g -> g === f, _JAX_HOLDING_CALLS) && return _any_of(holds, ex.args[2:end])
