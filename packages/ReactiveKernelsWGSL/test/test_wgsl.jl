@@ -1321,6 +1321,48 @@ end
     end
 end
 
+# Sums over the cells of a plate that read arrays of different types: a `plate`, a loop
+# whose check of the indices goes over these arrays, and one with a factor for all cells,
+# which the lowering takes out of the sum.
+@kernel wgsl_gathered(q::Vector{Float32}, group::Vector{Int}, x::Vector{Float32}) = begin
+    cells = plate(group, x) do g, xi
+        q[g] * xi
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel wgsl_gathered_loop(q::Vector{Float32}, group::Vector{Int}, x::Vector{Float32}) = begin
+    @plate for i in eachindex(x)
+        cells[i] = q[group[i]] * x[i]
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel wgsl_one_factor(q::Vector{Float32}, x::Vector{Float32}) = begin
+    @plate for i in eachindex(x)
+        cells[i] = q[1] * x[i]
+    end
+    lp::Float32 = sum(cells)
+end
+@testset "wgsl_source: a summed plate over arrays of 32 bits" begin
+    q, group, x = Float32[0.5, -2], [1, 2, 1, 2], Float32[1, 2, 3, 0.25]
+    for kernel in (wgsl_gathered, wgsl_gathered_loop, wgsl_one_factor)
+        gathers = kernel !== wgsl_one_factor
+        of(n, m = n) = gathers ? (; q, group = group[1:n], x = x[1:m]) : (; q, x = x[1:m])
+        source, native = wgsl_source(kernel, of(4)...), prepare(kernel)
+        if gathers
+            @test_throws DimensionMismatch native(of(3, 4)...)
+            @test_throws DimensionMismatch native(of(4, 3)...)
+        end
+        rk_wgsl_available(source) || continue
+        for n in (4, 1, 0)
+            got = rk_wgsl_evaluate(source, of(n), 1)
+            @test iszero(only(got["failures"])) && only(got["lp"]) ≈ native(of(n)...)
+        end
+        # Arrays that do not fit fail the item.
+        gathers && @test !iszero(only(rk_wgsl_evaluate(source, of(3, 4), 1)["failures"]))
+        gathers && @test !iszero(only(rk_wgsl_evaluate(source, of(4, 3), 1)["failures"]))
+    end
+end
+
 @kernel wgsl_running(x::Vector{Float64}, counts::Vector{Int}) = begin
     sums = cumsum(x)
     seen = cumsum(counts)
