@@ -193,7 +193,9 @@ end
 
 A pure computation mapping input graph values to one or more output graph
 values via `op`. RK does not inspect `op` to prove purity: registering an
-ordinary recipe asserts this contract. Set `effectful=true` when the operation
+ordinary recipe asserts this contract. One departure is seen and repaired: a
+native program gives an `op` that writes into an input a copy of it, where the
+write is in a recorded source or behind a name that ends in `!`. Set `effectful=true` when the operation
 is known not to satisfy it; effectful operations are rejected by the stateless
 planner and therefore cannot enter a prepared kernel or plate. `cost` is a
 deterministic planning hint (not measured runtime). `cse_key`, when

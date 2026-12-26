@@ -121,7 +121,8 @@ struct KeptChanged <: Exception
 end
 Base.showerror(io::IO, e::KeptChanged) = print(io, "KeptChanged: a launch found that the method needs Julia's own arrays (", e.why,
     ") after it may have changed arrays that the slots keep. Set those again; the next launch starts with Julia's own arrays")
-callees_on_julias(p::Procedure, externals) = Tuple(on_julias(Procedures.callable(c, externals)) for c in callees(p))
+# A shared array is given as it is, so a function that writes into it gets a copy.
+callees_on_julias(p::Procedure, externals) = Tuple(on_julias(Procedures.by_value(Procedures.callable(c, externals), Procedures.argument_types(p, c))) for c in callees(p))
 on_julias(f) = OnJulias(f, "")
 on_julias(c::OnJulias) = c
 on_julias(c::MappedFunction) = MappedFunction(on_julias(c.f), c.mapped)

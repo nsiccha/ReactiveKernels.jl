@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5
+
+- `cpp_source` now gives a function that writes into another statement's
+  array its own copy. A plate cell gets a fresh copy on every iteration.
+  Elsewhere a write to a borrowed input is still refused. This needs
+  ReactiveKernels 0.2.366.
+
 ## 0.1.4
 
 - **Added:** `cpp_source` and `cpp_entry` translate `vcat` and `hcat` (`[a; b]`, `[a b]`) with

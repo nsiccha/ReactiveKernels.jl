@@ -769,6 +769,64 @@ end
 view_nest(:view_nest_3, 3)
 view_nest(:view_nest_16, 16)
 
+# One statement writes into an array that others read: each of them reads it as it
+# was computed, as in native Julia.
+@traceable write_first(a, v) = (a[1] = v; sum(a))
+@traceable add_first(a, v) = (a[1] += v; sum(a))
+@kernel called_writes(x::V) = begin
+    a::V = x .* 1.0
+    s::Float64 = add_first(a, 1.0)
+    t::Float64 = add_first(a, 1.0)
+    y::Float64 = s + 1000.0 * t
+end
+@kernel cells_write(x::V) = begin
+    a::V = x .* 1.0
+    c::V = plate(eachindex(x)) do i
+        add_first(a, 10.0^i)
+    end
+    y::Float64 = c[1] + 1000.0 * c[2] + 1.0e6 * c[3]
+end
+@kernel steps_write(x::V) = begin
+    a::V = x .* 1.0
+    c::V = scan(x, Ref(a); init = 0.0) do carry, v, xs
+        n = carry + add_first(xs, v)
+        (n, n)
+    end
+    y::Float64 = c[1] + 1000.0 * c[2] + 1.0e6 * c[3] + sum(a)
+end
+@kernel cells_write_copies(x::V) = begin
+    a::V = x .* 1.0
+    c::V = plate(x, Ref(a)) do v, xs
+        add_first(copy(xs), v)
+    end
+    y::Float64 = c[1] + 1000.0 * c[2] + 1.0e6 * c[3] + sum(a)
+end
+@kernel cells_write_inputs(x::V) = begin
+    c::V = plate(x, Ref(x)) do v, xs
+        add_first(xs, v)
+    end
+    y::Float64 = c[1] + 1000.0 * c[2] + 1.0e6 * c[3]
+end
+@kernel writing_child(a::V) = begin
+    s::Float64 = write_first(a, 100.0)
+end
+@traceable beside_child(a) = writing_child(a) + 1000.0 * sum(a)
+@kernel child_writes(x::V) = begin
+    a::V = x .* 1.0
+    y::Float64 = beside_child(a)
+end
+@traceable write_field(t) = (t[1][1] = 100.0; sum(t[1]))
+@kernel tuple_field_writes(x::V) = begin
+    pair::Tuple{V,Float64} = (x .* 1.0, 2.0)
+    s::Float64 = write_field(pair)
+    y::Float64 = s + 1000.0 * sum(pair[1])
+end
+@kernel named_field_writes(x::V) = begin
+    pair::@NamedTuple{first::V, n::Float64} = (first = x .* 1.0, n = 2.0)
+    s::Float64 = write_field(pair)
+    y::Float64 = s + 1000.0 * sum(pair.first)
+end
+
 const STALE = "read after a write"
 const LOOPED = "a loop reads a view and writes its parent"
 const REASSIGNED = "read after a loop or an arm assigned the name of its parent another array"
@@ -848,6 +906,14 @@ const CASES = [
     (:shared_fields,          TUPLE,                         nothing),
     (:fresh_and_shared,       nothing,                       nothing),
     (:view_nest_3,            nothing,                       nothing),
+    (:called_writes,          nothing,                       nothing),
+    (:cells_write,            nothing,                       nothing),
+    (:steps_write,            nothing,                       nothing),
+    (:cells_write_copies,     nothing,                       nothing),
+    (:cells_write_inputs,     nothing,                       nothing),
+    (:child_writes,           nothing,                       nothing),
+    (:tuple_field_writes,     TUPLE,                         nothing),
+    (:named_field_writes,     TUPLE,                         nothing),
 ]
 kernel(name) = getglobal(CppViewWriteTests, name)
 const INPUTS = ([1.0, 2.0, 3.0], [-0.5, 4.0, 0.25], [2.0, -3.5, 1.5])

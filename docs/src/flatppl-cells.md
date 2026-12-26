@@ -169,7 +169,86 @@ The inner plate iterates a range that all cells share, or vectors of its cell,
 such as a vector of positions. RK checks each position against the length of its
 cell's vector. In `e > 1 ? c[e-1] : 0.0` it checks only the positions that the
 condition selects. Cells need one length if the inner plate uses a whole vector,
-as in `sum(c)`, or a range that depends on the cell, such as `2:length(v)`.
+as in `sum(c)`.
+
+## Step through each cell's vector
+
+An inner plate can also iterate the positions of its own cell's vector, with
+`1:length(v)`, `eachindex(v)` or a later start such as `2:length(v)`. The cells
+can have vectors of different lengths:
+
+```@example flatppl_cells
+@kernel autoregression(a::Float64, y::Vector{Vector{Float64}}) = begin
+    out = plate(y) do v
+        s = plate(2:length(v)) do t
+            -0.5 * (v[t] - a * v[t-1])^2
+        end
+        sum(s)
+    end
+end
+series = (a=0.5, y=[[0.3, -0.5], [0.2, 0.1, 0.4]])
+steps = ReactiveKernels.flatppl_source(autoregression, series)
+@assert steps.dims == (2,)
+print(steps)
+```
+
+The text is the same for every number of series and steps. With `1:length(v)` a
+series can be empty. With `2:length(v)` every series needs at least two entries:
+FlatPPL fixes array sizes when it compiles, and otherwise the number of all steps
+would depend on the lengths of the series.
+
+Such a range is also an index of the cell's own vector, or of a vector that all cells
+share. The end can be a fixed number less than the length:
+
+```@example flatppl_cells
+@kernel roughness(a::Float64, y::Vector{Vector{Float64}}) = begin
+    out = plate(y) do v
+        n = length(v)
+        d = v[2:n] .- v[1:(n - 1)]
+        sum(a .* d .^ 2)
+    end
+end
+changes = ReactiveKernels.flatppl_source(roughness, series)
+@assert changes.dims == (2,)
+print(changes)
+```
+
+A range cannot end at a number `m` that each cell has of its own, as in `v[1:m]`. The
+number of all entries would then depend on data. Iterate the whole vector instead and
+write the end as a condition, as in `t <= m ? v[t] : 0.0`.
+
+If a cell uses the positions as one array, as in `v .* (1:length(v))`, all cells need
+one length.
+
+## Reorder and join vectors of vectors
+
+`c[i]` takes whole vectors in the order of the integers `i`, and `vcat(c, d)`
+puts the vectors of `d` after those of `c`. Both work for data and for the results
+of a plate:
+
+```@example flatppl_cells
+@kernel arranged(a::Vector{Float64}, y::Vector{Vector{Float64}}, i::Vector{Int}) = begin
+    c = plate(y) do v
+        a[1] .* v
+    end
+    d = plate(y) do v
+        a[2] .* v
+    end
+    e = vcat(c, d)
+    f = e[i]
+    out = plate(f) do v
+        sum(abs2.(v))
+    end
+end
+parts = (a=[0.5, 2.0], y=[[0.3, -0.5], [0.2, 0.1, 0.4]], i=[3, 1, 4, 2])
+arranged_src = ReactiveKernels.flatppl_source(arranged, parts)
+@assert arranged_src.dims == (4,)
+print(arranged_src)
+```
+
+The order must take every vector exactly once, for the same reason as above. A plate
+can iterate the order too, as in `plate(i) do j; sum(y[j]); end`. One text serves
+every order. `vcat` joins vectors of vectors of one element type.
 
 ## Gather positions from shared or packed vectors
 
@@ -214,7 +293,8 @@ Within a cell, `a .* exp.(b)` can precede a local gather. The selected
 vectors must have the same length within that cell. Their block numbers
 and offsets can differ. The result uses the same local positions in
 each vector and preserves repeated positions. When indexing whole cells
-of this result, keep every cell in order.
+of this result, take every cell once, in any order. Whole blocks that no gather
+has read can also be repeated or left out, as in the selection itself.
 
 A cell can also sum its block, combine it with scalars and with vectors of
 the same length, return it, or scan over it. A scan needs blocks of one
