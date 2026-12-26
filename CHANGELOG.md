@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.375
+
+- **Fixed:** `@kernel` now finds writes in the expression that supplies the
+  function to call, including in dotted calls. For an input `x`, it refuses
+  `scale_by(first(sort!(x)))(v)` just as it refuses `first(sort!(x))`.
+  Use `scale_by(first(sort(x)))(v)` to sort a copy. The check also covers
+  immediately called functions with no arguments, such as `(() -> sort!(x))()`.
+  Inside a `@traceable` helper, native preparation now protects the input
+  when the function expression gives it another name. For example,
+  `(a = x; sum)(sort!(a))` could sort the caller's `x` in place.
+
 ## 0.2.374
 
 - **Fixed, wrong results:** a sum over a plate keeps whole numbers in their cells. What all
