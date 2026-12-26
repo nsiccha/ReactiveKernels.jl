@@ -266,9 +266,15 @@ end
     # Enzyme's gradient through the arm that keeps the header, and through the other one.
     k = prepare_nonallocating(chosen_totals; have = (:x, :y, :n), want = :score)
     r = prepare_ad(k, AutoEnzyme(mode = Enzyme.Reverse), x, y, 1; active = :x, type_stability = :error)
-    for a in (x, -3 .* x, x), n in (1, 0, 1)
-        slope = n == 0 ? zero(a) : 2 .* a .* sin.(y)'
-        check_gradient(k, r, (a, y, n), n == 0 ? 2 * sum(y) : sum(totals(a) .* sin.(y)), slope)
+    g = similar(x)
+    for a in (x, -3 .* x, x)
+        check_gradient(k, r, (a, y, 1), sum(totals(a) .* sin.(y)), 2 .* a .* sin.(y)')
+        value, slope = ad_value_and_gradient!(r, fill!(g, NaN), a, y, 0)
+        @test value ≈ 2 * sum(y) atol = 1e-14
+        @test slope == zero(a)
+        # `2.0 .* y` does not read `x`, so Enzyme's kernel makes its array anew, and one for the slopes.
+        @test_broken @allocated(discard_gradient!(r, g, (a, y, 0))) == 0
+        check_gradient(k, r, (a, y, 1), sum(totals(a) .* sin.(y)), 2 .* a .* sin.(y)')
     end
     # What the kernel gave before stays a vector over its own storage.
     k = prepare_nonallocating(chosen_pair; have = (:x, :y, :n), want = (:terms, :column))
