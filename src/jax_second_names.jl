@@ -1896,7 +1896,8 @@ function _jax_with_order(ex, w)
         Meta.isexpr(a, :...) && return Expr(:..., bound(a.args[1]))
         (a isa Symbol && !(a in rebound) || !(a isa Union{Symbol,Expr}) || Meta.isexpr(a, (:->, :function))) && return a
         # A generator computes its elements in the call that takes it, from arrays that it is given before.
-        (Meta.isexpr(a, (:generator, :flatten)) || Meta.isexpr(a, :call) && any(g -> g === w.callee(a.args[1]), (zip, enumerate, pairs))) &&
+        (Meta.isexpr(a, (:generator, :flatten)) || Meta.isexpr(a, :call) && !_jax_dotted_call(a) &&
+                                                   any(g -> g === w.callee(a.args[1]), (zip, enumerate, pairs))) &&
             return _jax_generator_sources(b -> _jax_through_views(bound, b, w.callee), a)
         Meta.isexpr(a, :call) && _jax_colon_name(a.args[1]) && return Expr(:call, a.args[1], map(bound, a.args[2:end])...)
         if fused && _jax_dotted_call(a)

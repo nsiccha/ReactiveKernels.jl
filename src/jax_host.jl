@@ -1516,6 +1516,17 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     ctx.locals[s] = _PyVal(name, v.T, true)
 end
 
+# The same before a loop that writes into `s`. A name that shares the array now need not where
+# the loop writes, as in `w = v .+ 1; v = w; v[1] = 0.0`: then the store there is checked alone.
+_host_own_ahead!(ctx::_JaxContext, s::Symbol) =
+    try
+        _host_own!(ctx, s)
+        true
+    catch e
+        e isa JAXEmissionError || rethrow()
+        false
+    end
+
 # `v` as an array like `target` stores it. NumPy cuts off what an array of integers
 # does not hold, where Julia throws an InexactError.
 function _host_held(ctx::_JaxContext, target::_PyVal, v::_PyVal)
@@ -1893,11 +1904,12 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
             _jax_translation_only(v) && continue
             # `c = pi` and another number in a later pass: one text reads both.
             _jax_is_constant(v) && (v = ctx.locals[s] = _PyVal(v.code, v.T, v.static, "", "", 0, _JaxSometimesIrrational()))
+            stored = s in written && !(v.T isa Type && v.T <: AbstractDict)
             if s in nested
                 _host_own_deep!(ctx, s)
-            elseif s in written && !(v.T isa Type && v.T <: AbstractDict)
+            elseif stored && conditional
                 _host_own!(ctx, s)
-            elseif !(v.code in ctx.host.frame)
+            elseif !(stored && _host_own_ahead!(ctx, s)) && !(v.code in ctx.host.frame)
                 name = _host_name!(ctx, s)
                 _jax_emit!(ctx, name * " = " * v.code)
                 v.code in ctx.host.lists && push!(ctx.host.lists, name)
@@ -2297,20 +2309,21 @@ function _host_loop_body!(ctx::_JaxContext, body)
 end
 
 # The arrays that the header of a loop reads and that its body writes into through a function,
-# `for q in v; f!(v); end`, are this frame's own before the loop, as those it writes itself.
-# `wanted` are more of them, by what an earlier translation of the body did.
+# `for q in v; f!(v); end`, are this frame's own before the loop, which then runs over what is
+# written. `wanted` are more of them, those that an earlier translation of the body copied.
 function _host_loop!(ctx::_JaxContext, specs, body, wanted, inner)
     h, read = ctx.host, Set{Symbol}()
     _each(spec -> spec isa Expr && length(spec.args) == 2 && _jax_all_symbols!(read, spec.args[2]), specs)
     filter!(s -> haskey(ctx.locals, s) && !_jax_translation_only(ctx.locals[s]) && _jax_is_array(ctx.locals[s].T), read)
+    # A list made of `s` holds its arrays, so those are copied after it.
     for s in sort!(collect(read))
-        (s, :deep) in wanted && _host_own_deep!(ctx, s)
         (s, :list) in wanted && _host_listify!(ctx, s)
+        (s, :deep) in wanted && _host_own_deep!(ctx, s)
         (s, :own) in wanted && _host_own!(ctx, s)
     end
     numbers = filter(s -> _host_is_numeric_array(ctx.locals[s].T), read)
     for s in sort!(collect(_host_written_names(ctx, body, numbers)))
-        s in numbers && _host_own!(ctx, s)
+        s in numbers && _host_own_ahead!(ctx, s)
     end
     names = Dict{String,Symbol}(ctx.locals[s].code => s for s in sort!(collect(read)))
     kinds(code) = Set{Symbol}(k for (k, held) in ((:own, h.safe), (:deep, h.deep), (:list, h.lists)) if code in held)
@@ -2345,7 +2358,10 @@ function _host_for(ctx::_JaxContext, ex, wanted, inner)
     tried, wanted = wanted, union(wanted, loop.wanted)
     isempty(ctx.host.loops) || (last(ctx.host.loops).inner[ex] = (wanted, inner))
     # What the header reads was not this frame's own, although the body writes into it.
-    if !issubset(loop.wanted, tried)
+    if !isempty(loop.wanted)
+        issubset(loop.wanted, tried) &&
+            _jax_error("the loop over `", first(first(loop.wanted)), "`, which its body writes into, has no host translation",
+                       _jax_where(ctx))
         locals, known, values, lines = start
         empty!(ctx.locals); merge!(ctx.locals, locals)
         _host_go_back!(ctx.host, known)
@@ -3383,6 +3399,12 @@ def _rk_spread(*columns):
     n = lengths.pop() if lengths else 1
     return zip(*(c if len(c) == n else [c[0]] * n for c in columns))
 """
+# Whether the argument `v` is a function that may write into what it is given.
+function _host_given_writer(ctx::_JaxContext, v::_PyVal)
+    v.T isa _JaxCallable || _jax_dataless(v) && v.T <: Function || return false
+    f, memo = _jax_function_of(v), _jax_written_arguments(ctx)
+    f isa _JaxLambda ? !isempty(_jax_lambda_writes(f, memo)) : f isa Function && _jax_writes_arguments(f, memo)
+end
 # Julia's `-rows`, `2rows` and `rows / 2` are such broadcasts.
 _host_scales_rows(ctx::_JaxContext, args) = ctx.host !== nothing && count(a -> _jax_ragged(a.T), args) == 1 &&
     all(a -> _jax_ragged(a.T) || a.T isa Type && a.T <: Number, args)
@@ -3390,6 +3412,8 @@ function _host_row_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal})
     ctx.host !== nothing && any(a -> _jax_ragged(a.T), args) || return nothing
     before = copy(ctx.locals)
     columns, bound, operands = _PyVal[], Symbol[], Union{Symbol,_PyVal}[]
+    # A function or type, as in `sum.(abs2, rows)`, has no Python value.
+    named(v) = _jax_translation_only(v) || _jax_dataless(v)
     for a in args
         if a.T isa Type && a.T <: AbstractVector
             # The names that `_jax_dotted_elements` gives them.
@@ -3397,13 +3421,11 @@ function _host_row_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal})
             continue
         end
         whole = a.T isa _JaxAggregate && a.T.T <: Ref ? only(a.T.fields) : a
-        # A function or type, as in `sum.(abs2, rows)`, has no Python value.
-        named = _jax_translation_only(whole) || _jax_dataless(whole)
-        whole !== a || named || a.T isa Type && a.T <: Union{Number,AbstractString} ||
+        whole !== a || named(whole) || a.T isa Type && a.T <: Union{Number,AbstractString} ||
             _jax_error("broadcasting `", f, "` over a vector of arrays and a `", _jax_argument_type(a),
                        "` has no host translation", _jax_where(ctx))
         # Every row reads it.
-        push!(operands, named || _jax_atom(whole) ? whole : _jax_bind!(ctx, :operand, whole))
+        push!(operands, named(whole) || _jax_atom(whole) ? whole : _jax_bind!(ctx, :operand, whole))
     end
     try
         for (s, c) in _zip(bound, columns)
@@ -3417,11 +3439,17 @@ function _host_row_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal})
             _each(((s, own),) -> own && push!(ctx.host.safe, entry(s)), _zip(bound, owned))
             v = _jax_call(ctx, f, _PyVal[o isa Symbol ? ctx.locals[o] : o for o in operands])
             # It gets a copy of any other. In a function's own source the analysis of names says
-            # whether that matters (`_host_note_names!`); it does not see lowered code or a recipe.
-            seen = ctx.host.in_function && isempty(_JAX_LOWERING_STACK)
-            writes(s) = !(f isa Function) || isempty(_jax_recorded_sources(f)) ||
+            # whether that matters (`_host_note_names!`). It sees no lowered code or recipe, and no
+            # store of a function that is an argument, `f!.(rows)` in `each(f!, rows)` or `rows .|> f!`.
+            given = !(f isa Function && Base.issingletontype(typeof(f))) || any(o -> o isa _PyVal && named(o), operands) ||
+                any(v -> v.T isa _JaxCallable && v.T.f === f || v.T === typeof(f), values(before))
+            seen = !given && ctx.host.in_function && isempty(_JAX_LOWERING_STACK)
+            writes(s) = given || isempty(_jax_recorded_sources(f)) ||
                 _jax_may_write(f, findfirst(==(s), operands), _jax_written_arguments(ctx); perhaps = true)
-            seen || any(((s, own),) -> !own && entry(s) in ctx.host.safe && writes(s), _zip(bound, owned)) &&
+            # `sum.(f!, groups)` writes into the arrays that the entries hold.
+            within = any(o -> o isa _PyVal && _host_given_writer(ctx, o), operands)
+            seen || any(((s, own),) -> !own && (entry(s) in ctx.host.safe && writes(s) || within && _jax_ragged(ctx.locals[s].T)),
+                        _zip(bound, owned)) &&
                 _jax_error("broadcasting `", nameof_or(f), "`, which writes into the arrays of a vector, has no host ",
                            "translation: call it for each array in a loop", _jax_where(ctx))
             v

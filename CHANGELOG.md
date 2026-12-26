@@ -115,7 +115,8 @@ are recorded in the git history only.
   of arrays (0.2.368): `f.(rows)` left `rows` as it was where `f` writes into its argument, and
   after `y = identity.(rows)` or `y = view.(rows, Ref(1:2))` a store into `y[1]` did not reach
   `rows[1]`. Where the other name is read afterwards and NumPy keeps the two apart, both are a
-  `JAXEmissionError` now.
+  `JAXEmissionError` now. So is a call whose writing function is an argument or a local one, as
+  `rows .|> f` or `g.(f, rows)`, also where `rows` is not read again.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: a loop such as
   `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, also after
   `v = float(v)`, which is the same array, and `for q in vec(A)` over those from before a store
