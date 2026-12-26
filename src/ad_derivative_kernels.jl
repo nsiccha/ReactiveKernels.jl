@@ -155,6 +155,19 @@ end
     :(_ADPackedOperandsCall{$packed,C}(call))
 end
 
+# Every member's call of the backend: `derivative`, a function of
+# DifferentiationInterface, on the adapter `call`. The type-stability check of a
+# kernel that calls a member ends here, as `prepare_ad` ends at the program it
+# hands to the backend. What the backend does to compile, look up and call a
+# derivative is its own code, which a kernel's author cannot change, and Enzyme
+# compiles through a call it dispatches on purpose: checked, it refused every
+# kernel with a gradient in it at `type_stability = :error`. The constructor has
+# checked the differentiated program, and a result whose type is not inferred
+# is still reported where the member reads it.
+@inline _ad_backend_call(derivative::D, call::C, operands::Vararg{Any,N}) where {D,C,N} =
+    derivative(call, operands...)
+_code_boundary_calls(::Type{typeof(_ad_backend_call)}, ci, statement) = ()
+
 _ad_kernel_primal(call, point, contexts) =
     call(point, map(DifferentiationInterface.unwrap, contexts)...)
 
@@ -240,7 +253,7 @@ function (g::ADDerivativeKernel{:pushforward,A})(args::Vararg{Any,N}) where {A,N
 end
 
 function _ad_kernel_pushforward(adapter, call, backend, point, direction, contexts)
-    value, tangents = DifferentiationInterface.value_and_pushforward(
+    value, tangents = _ad_backend_call(DifferentiationInterface.value_and_pushforward,
         call, backend, point, (direction,), contexts...)
     value, only(tangents)
 end
@@ -350,7 +363,7 @@ function (g::ADDerivativeKernel{:pullback})(args::Vararg{Any,N}) where {N}
 end
 
 _ad_kernel_pullback(adapter, call, backend, point, cotangent, contexts) =
-    DifferentiationInterface.gradient(_ADSeededCall{false,typeof(call)}(call), backend, point,
-                                      _ad_seeded_contexts(contexts, cotangent)...)
+    _ad_backend_call(DifferentiationInterface.gradient, _ADSeededCall{false,typeof(call)}(call),
+        backend, point, _ad_seeded_contexts(contexts, cotangent)...)
 _ad_kernel_pullback(::_ADConstantCall, call, backend, point, cotangent, contexts) =
     _ad_zero_cotangent(point)

@@ -35,6 +35,26 @@ thrown(f) = try f(); nothing catch e; e end
     end
 end
 
+# The column `no allocation` of `procedure_table.txt`: a run counts as different
+# also when it allocates or writes into an input. Each case is compiled for
+# itself, so the two orders here are those that use every transform. All orders
+# were run for 0.2.342, with the same result.
+single_check(cases) = map(cases) do d
+    m = prepare_single(d.procedure; externals = SINGLE_FUNCTIONS)
+    count(eachindex(d.arguments)) do k
+        arguments, expected = d.arguments[k], d.expected[k]
+        kept = deepcopy(arguments)
+        right = Base.invokelatest(same, Base.invokelatest(m, arguments...), expected)
+        Base.invokelatest(bytes, m, arguments)
+        !(right && Base.invokelatest(bytes, m, arguments) == 0 && isequal(arguments, kept))
+    end
+end
+
+@testset "methods after every transform, for one item" begin
+    @test same_table(["no allocation" => single_check];
+        orders = [[:cut, :together, :in_place], [:cut, :together, :batched, :in_place]])
+end
+
 # One HMC transition: leapfrog steps, then the choice between two points.
 moved(x, v, h) = x .+ h .* v
 halved(h) = h / 2

@@ -8,8 +8,10 @@ Base.Experimental.@optlevel 0
 # changes. A cell is `same` when the target, for every shared case under that
 # order, gives the results of the step-by-step reference.
 #
-# The column `jax` needs a Python with JAX (`RK_JAX_PYTHON`). Without one the
-# other columns are compared.
+# This file compares the columns `julia` and `jax`. The others belong to the
+# tests that build those targets: `cpp` to `test_procedure_cpp.jl` in
+# `packages/ReactiveKernelsCpp`, `no allocation` to `test_procedure_single.jl`. The column `jax` needs a Python with JAX
+# (`RK_JAX_PYTHON`); without one it is not compared.
 
 using ReactiveKernels
 using ReactiveKernels.Procedures
@@ -129,23 +131,11 @@ function jax_check(cases)
     map(k -> k === nothing ? nothing : count(in(differing), k), numbers)
 end
 
-# The table without its last column.
-function without_last(table)
-    lines = split(chomp(table), "\n")
-    from = findlast(" ", lines[1])[1]
-    join((rstrip(first(line, from)) for line in lines), "\n") * "\n"
-end
-
 @testset "the table of transform orders by target" begin
     targets = Pair["julia" => checked_by(julia_run)]
     python_available() ? push!(targets, "jax" => jax_check) :
         @info "RK_JAX_PYTHON names no Python with JAX: the table is compared without its column `jax`"
-    table = transform_table(targets)
-    path = joinpath(@__DIR__, "procedure_table.txt")
-    expected = isfile(path) ? read(path, String) : ""
-    python_available() || (expected = without_last(expected))
-    table == expected || print("The table is now:\n", table)
-    @test table == expected
+    @test same_table(targets)
 end
 
 end
