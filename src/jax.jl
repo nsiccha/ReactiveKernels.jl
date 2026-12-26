@@ -15689,8 +15689,10 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     end
     # A sequence padded past a data-dependent length (a group's range, run to
     # its static limit) is scanned to the limit: past the length the carry
-    # stays as it was, and the outputs there are padding, which the result's
-    # extent masks, as a padded group's loop does.
+    # stays as it was, as in a padded group's loop. The outputs there repeat the
+    # last one, as a row's padding does, since a later function (`a ./ h`) runs on
+    # them too. Where a step gives back its new state, the kept carry is that; any
+    # other step carries its last output along.
     position = isempty(extent) ? "" : _jax_identifier(inner.used, :position)
     isempty(position) || push!(unpack, position)
     fixed = _JaxFixedWork((1 + length(iterated)) .+ eachindex(shared), String[])
@@ -15750,13 +15752,21 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         _jax_numeric_namedtuple(E) || _jax_numeric_tuple(E) ?
         "(" * join((_jax_no_values(F, false) for F in fieldtypes(E)), ", ") * ",)" : nothing
     steps = width === nothing ? _jax_mapped_array(inputs[first(iterated)]) * ".shape[0]" : width
+    dtypes = ctx.mod.layout === :chains && !isempty(extent) ? _jax_chain_dtypes(E) : nothing
+    gives_state = wants[2].code == wants[1].code
+    # The scans of `:chains` rows and of all subjects at once run no step past an end.
+    carries_last = !isempty(position) && !gives_state && !subject_scan && dtypes === nothing &&
+        (!I || E <: Number && inputs[1].T === E)
+    state = carries_last ? _jax_identifier(inner.used, :state) : carry
+    last_output = carries_last ? _jax_identifier(inner.used, :last) : ""
     _jax_emit_fixed!(outer, inner, fixed, empty === nothing ? nothing : _jax_nonempty("1", steps))
     if !subject_scan && any(i -> _jax_columns(inputs[i].T), shared) && (pure || shapes_checked)
         decorator = _jax_helper!(ctx, "_rk_table_scan_step", _JAX_TABLE_SCAN_STEP)
         _jax_emit!(ctx, "@" * decorator)
     end
-    step_args = join([carry; xs; shared_names], ", ")
+    step_args = join([state; xs; shared_names], ", ")
     push!(outer.lines, "    "^outer.indent * "def " * step * "(" * step_args * "):")
+    carries_last && push!(outer.lines, "    "^inner.indent * carry * ", " * last_output * " = " * state)
     isempty(unpack) || push!(outer.lines, "    "^inner.indent * join(unpack, ", ") *
                             (length(unpack) == 1 ? "," : "") * " = " * xs)
     if !isempty(position) && (gathered || !_jax_polynomial_step(inner.lines, wants))
@@ -15769,47 +15779,59 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         push!(outer.lines, indent * "def " * advance * "():")
         append!(outer.lines, ("    " * line for line in inner.lines))
         push!(outer.lines, indent * "    return " * wants[1].code * ", " * wants[2].code)
-        empty_output = _jax_empty_record(wants[2], "()")
-        push!(outer.lines, indent * "return jax.lax.cond(" * position * " < " * extent * ", " *
-                           advance * ", lambda: (" * carry * ", " * empty_output * "))")
-    else
-        next_carry = wants[1].code
-        if !isempty(position)
-            C = _jax_typeof(wants[1])
-            live = position * " < " * extent
-            # Any carry (a number, an array, the named numbers of several carried
-            # values) keeps its previous value past the length, leaf by leaf.
-            next_carry = C <: Number || _jax_is_array(C) ?
-                "jnp.where(" * live * ", " * wants[1].code * ", " * carry * ")" :
-                "jax.tree_util.tree_map(lambda new, old: jnp.where(" * live * ", new, old), " *
-                wants[1].code * ", " * carry * ")"
+        kept = gives_state ? carry : carries_last ? last_output : _jax_empty_record(wants[2], "()")
+        advanced = "jax.lax.cond(" * position * " < " * extent * ", " * advance *
+                   ", lambda: (" * carry * ", " * kept * "))"
+        if carries_last
+            push!(outer.lines, indent * carry * ", " * last_output * " = " * advanced)
+            advanced = "(" * carry * ", " * last_output * "), " * last_output
         end
+        push!(outer.lines, indent * "return " * advanced)
+    else
+        # Any carry (a number, an array, the named numbers of several carried
+        # values) keeps its previous value past the length, leaf by leaf.
+        live = position * " < " * extent
+        keep(new, old) = _jax_typeof(new) <: Number || _jax_is_array(_jax_typeof(new)) ?
+            "jnp.where(" * live * ", " * new.code * ", " * old * ")" :
+            "jax.tree_util.tree_map(lambda new, old: jnp.where(" * live * ", new, old), " *
+            new.code * ", " * old * ")"
+        next_carry = isempty(position) ? wants[1].code : keep(wants[1], carry)
+        output = wants[2].code
         append!(outer.lines, inner.lines)
-        push!(outer.lines, "    "^inner.indent * "return " * next_carry * ", " * wants[2].code)
+        if gives_state && !isempty(position)
+            push!(outer.lines, "    "^inner.indent * carry * " = " * next_carry)
+            next_carry = output = carry
+        elseif carries_last
+            push!(outer.lines, "    "^inner.indent * last_output * " = " * keep(wants[2], last_output))
+            next_carry, output = "(" * next_carry * ", " * last_output * ")", last_output
+        end
+        push!(outer.lines, "    "^inner.indent * "return " * next_carry * ", " * output)
     end
     sequences = "(" * join(seqs, ", ") * (length(seqs) == 1 ? ",)" : ")")
     result = _jax_fresh(ctx, :scan_result)
-    call = "jax.lax.scan(" * step * ", " * _jax_scan_init(ctx, inputs[1]).code * ", " *
-           sequences * ")[1]"
+    init = _jax_scan_init(ctx, inputs[1]).code
+    # A row without entries repeats the initial value where that is stored before the outputs.
+    carries_last && (init = "(" * init * ", " * (I ? "jnp.asarray(" * inputs[1].code * ", dtype=" * _jax_dtype(E) * ")" :
+                                                 _jax_empty_record(wants[2], "()")) * ")")
+    call = "jax.lax.scan(" * step * ", " * init * ", " * sequences * ")[1]"
     if subject_scan
         schedule = _jax_subject_scan_schedule!(ctx, lengths_key)
         names = unique(last.(subject_rows.reads))
         tables = _jax_chain_tuple(names)
         reads = _jax_chain_tuple(["(" * string(i) * ", " * string(findfirst(==(t), names) - 1) * ")"
                                   for (i, t) in subject_rows.reads])
+        _jax_helper!(ctx, "_rk_repeat_last", _JAX_REPEAT_LAST)
         helper = _jax_helper!(ctx, "_rk_subject_scan", _JAX_SUBJECT_SCAN)
         decorate = _jax_helper!(ctx, "_rk_table_scan_step", _JAX_TABLE_SCAN_STEP)
-        call = helper * "(" * join((step, _jax_scan_init(ctx, inputs[1]).code, sequences,
+        call = helper * "(" * join((step, init, sequences,
                                     _jax_chain_tuple(shared_names), schedule, tables, reads, decorate), ", ") * ")"
     end
-    dtypes = ctx.mod.layout === :chains && !isempty(extent) ? _jax_chain_dtypes(E) : nothing
     if dtypes !== nothing
         _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
         cols = [inputs[i].code for i in iterated]
         capacity = width === nothing ? _py_atom(first(cols)) * ".shape[0]" : width
         localcols = _jax_chain_tuple([cols; "jnp.arange(" * capacity * ")"; seqs[base_count+1:end]])
-        localcall = "_rk_local_scan(" * join((step, _jax_scan_init(ctx, inputs[1]).code,
-                                              localcols, extent, dtypes), ", ") * ")"
+        localcall = "_rk_local_scan(" * join((step, init, localcols, extent, dtypes), ", ") * ")"
         call = "(" * localcall * " if any(isinstance(x, _RKChainRow) for x in " *
                _jax_chain_tuple(cols) * ") else " * call * ")"
     end
@@ -15828,6 +15850,12 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         end
         isempty(extent) || (extent = _py_infix("+", [extent, "1"]))
     end
+    # The scan of all subjects at once fills its rows itself, except for the initial value
+    # of one without entries.
+    if !isempty(extent) && (subject_scan ? I : !gives_state && !carries_last)
+        _jax_emit!(ctx, result * " = " * _jax_helper!(ctx, "_rk_repeat_last", _JAX_REPEAT_LAST) *
+                        "(" * result * ", " * extent * ")")
+    end
     # A step output of named numbers stacks field by field: the vector of
     # named tuples is the tuple of its columns, as `jax.lax.scan` returns it,
     # and a plate over it maps every column.
@@ -15839,6 +15867,18 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     # of its columns, each padded alike.
     [_PyVal(result, Vector{E}, false, extent)]
 end
+
+const _JAX_REPEAT_LAST = """
+def _rk_repeat_last(rows, n):
+    # Rows of `n` entries, stored with the last of them repeated past their end. A row that
+    # is read entry by entry, not stored as an array, has none there.
+    def fill(x):
+        if x.shape[0] < 2 or not hasattr(x, "at"):
+            return x
+        within = (jnp.arange(x.shape[0]) < n).reshape((-1,) + (1,) * (x.ndim - 1))
+        return jnp.where(within, x, x[jnp.maximum(n - 1, 0)])
+    return jax.tree.map(fill, rows)
+"""
 
 # Padded sequences of one length may be stored with different widths (a
 # window of one row beside another row of its length). A scan runs them to
@@ -15880,7 +15920,15 @@ end
 function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
                            op::_AuthoredScanOp{K,A,I,H}, inputs) where {K,A,I,H}
     body = op.kernel.plan
+    # JAX scans arrays. A row that `:chains` reads entry by entry becomes one.
+    as_array(v) = if ctx.mod.layout === :chains && !isempty(v.extent)
+        _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+        _PyVal("jax.tree.map(_rk_repeated_row, " * v.code * ")", v.T, v.static, v.extent)
+    else
+        v
+    end
     history, args = inputs[end], inputs[1:end-1]
+    ctx.mod.layout === :chains && !isempty(history.extent) && (history = _jax_bind!(ctx, :seeds, as_array(history)))
     iterated = [i for i in 2:length(args) if !(i in A)]
     shared = [i for i in 2:length(args) if i in A]
     isempty(iterated) && _jax_error("a history scan without a sequence", _jax_where(ctx))
@@ -15986,12 +16034,12 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
         append!(outer.lines, run.lines)
         push!(outer.lines, "    "^run.indent * output * " = jnp.asarray(" * wants[2].code * ", dtype=" * dtype * ")")
         push!(outer.lines, "    "^run.indent * "return " * written)
-        # A skipped step's output is padding, which the result's extent masks.
+        # A skipped step's output is padding, which is filled in below.
         push!(outer.lines, "    "^inner.indent * "return jax.lax.cond(" * live * ", " * run_name *
               ", lambda: ((" * carry * ", " * earlier * "), jnp.asarray(" * layout.fill *
               ", dtype=" * dtype * ")))")
     end
-    seqs = String[[_jax_scan_sequence(args[i], width) for i in iterated]; "jnp.arange(" * steps * ")"]
+    seqs = String[[_jax_scan_sequence(as_array(args[i]), width) for i in iterated]; "jnp.arange(" * steps * ")"]
     result = _jax_fresh(ctx, :scan_result)
     full = _jax_fresh(ctx, :history_result)
     init = _jax_scan_init(ctx, args[1]).code
@@ -16009,6 +16057,9 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
             ", " * offset * ", axis=0)"
     end
     _jax_emit!(ctx, result * " = " * compact_result * " if " * storage.use_compact * " else " * full)
+    isempty(result_extent) ||
+        _jax_emit!(ctx, result * " = " * _jax_helper!(ctx, "_rk_repeat_last", _JAX_REPEAT_LAST) *
+                        "(" * result * ", " * result_extent * ")")
     [_PyVal(result, Vector{E}, false, result_extent)]
 end
 

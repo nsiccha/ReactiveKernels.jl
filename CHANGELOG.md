@@ -41,6 +41,16 @@ are recorded in the git history only.
   `cumsum(y)` of a ragged row and has no value or slope at the sum that would follow if the row's last
   entry came again, as `sqrt.(x .* cumsum(y))` with `y = [3.0, -2.0]` beside a longer row; and
   where it reads `vcat(x, y)` with an empty row `y`, as `x ./ vcat(x, y)`.
+- **Fixed:** a `jax_source` module gave a `NaN` gradient, or stopped with a false `DomainError`,
+  where a function reads what a `scan` over a ragged row gives back, as in
+  `h = scan(y; init = x) do s, p; s = 0.5s + abs(p) * x; (s, s); end; sum(x ./ h)`, and the row is
+  shorter than another. With `include_init = true` and with `history` too.
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped with a false `DomainError`
+  where a function uses a row of ragged data and a number of that row, as in
+  `sum(map(p -> log(p - least), y))` with another `least` for each row `y`. It also read entries
+  of the next row, which can be smaller than this row's `least`.
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped where a `scan` with
+  `history` runs over a row of ragged data.
 - With `plate_layout = :chains`, `jax_source` translates a dotted call that checks its argument
   (`sqrt.(x .* y)`) in a branch that depends on data. It was refused.
 - **Fixed:** a `jax_source` module can run under `jax.vmap` where the cell of a plate selects by the

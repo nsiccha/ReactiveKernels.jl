@@ -2894,8 +2894,9 @@ def _rk_subject_scan_schedule(lengths, tags, schedule):
     owners = np.abs(tags) - 1
     local = np.arange(len(tags)) - offsets[owners]
     width = int(lengths.max(initial=0))
-    columns = np.arange(width)
-    where = np.where(columns < lengths[:, None], offsets[:, None] + columns, len(tags))
+    # Padding repeats the last entry of each nonempty row.
+    columns = np.minimum(np.arange(width), np.maximum(lengths[:, None] - 1, 0))
+    where = np.where(lengths[:, None] > 0, offsets[:, None] + columns, len(tags))
     return (tuple((owners[p], local[p], sends) for p, sends in phases),
             np.append(restore, len(tags))[where])
 """),

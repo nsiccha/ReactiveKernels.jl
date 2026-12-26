@@ -440,3 +440,90 @@ print('RETAINED_SCAN_BODIES', inventories)
         end
     end
 end
+
+# What a scan gives back is stored for its longest row. The entries past a shorter
+# row's end repeat its last one, as those of any row do: a function of them is
+# evaluated there, and what it gives there reaches neither the value nor a slope.
+const ScanRows = Vector{Vector{Float64}}
+for (name, step, output, after, more) in (
+        (:state_divided, :(st * 0.5 + abs(p) * q), :n, :(sum(a ./ h)), ()),
+        (:state_checked, :(st * 0.5 + abs(p) * q), :n, :(sum(map(p -> log(p - 0.1), h))), ()),
+        (:state_polynomial, :(st + p * q), :n, :(sum(sqrt.(h))), ()),
+        (:state_joined, :(st * 0.5 + abs(p) * q), :n, :(sum(a ./ vcat(a, h))), ()),
+        (:state_after_first, :(st * 0.5 + abs(p) * q), :n, :(sum(a ./ h)), (:include_init => true,)),
+        (:output_divided, :(st * 0.5 + abs(p) * q), :(exp(-n) + q), :(sum(a ./ h)), ()),
+        (:output_checked, :(st * 0.5 + abs(p) * q), :(2n + 1), :(sum(map(p -> log(p - 0.1), h))), ()),
+        (:output_polynomial, :(st + p * q), :(n * q), :(sum(sqrt.(h))), ()),
+        (:output_joined, :(st * 0.5 + abs(p) * q), :(n + q), :(sum(a ./ vcat(a, h))), ()),
+        (:output_after_first, :(st * 0.5 + abs(p) * q), :(n + q), :(sum(a ./ h)), (:include_init => true,)),
+        (:output_record, :(st * 0.5 + abs(p) * q), :((; u = n, w = exp(-n))), :(sum(map(r -> a / r.u + log(r.w), h))), ()))
+    options = Expr(:parameters, Expr(:kw, :init, :a), (Expr(:kw, k, v) for (k, v) in more)...)
+    @eval @kernel $(Symbol(:jax_scan_bound_, name))(x::Float64, rows::ScanRows) = begin
+        cells = plate(rows, Ref(x)) do y, a
+            h = $(Expr(:do, Expr(:call, :scan, options, :y, :(Ref(a))), :((st, p, q) -> begin
+                n = $step
+                (n, $output)
+            end)))
+            $after
+        end
+        total = sum(cells)
+    end
+end
+@kernel jax_scan_bound_with_history(x::Float64, rows::ScanRows) = begin
+    cells = plate(rows, Ref(x)) do y, a
+        h = scan(y, Ref(a); init = a, history = a) do st, p, q, past
+            n = st * 0.5 + abs(p) * q
+            (n, n + past[1])
+        end
+        sum(a ./ h)
+    end
+    total = sum(cells)
+end
+
+# A guarded read of a table: `:padded` runs one scan for all rows together.
+@kernel jax_scan_bound_all_rows(x::Float64, rows::ScanRows) = begin
+    cells = plate(rows, Ref(x)) do y, a
+        kinds = map(p -> p > 0 ? 3 : 1, y)
+        entries = map(p -> 1, y)
+        offsets = plate(y, Ref(a)) do p, b
+            (b * abs(p), 2b * p)
+        end
+        h = scan(kinds, entries, Ref(offsets), Ref(a); init = 0.5) do st, kind, j, table, b
+            moved = 0.75 * st + b
+            n = kind == 3 ? moved + table[j][1] : moved
+            (n, 2n + 1)
+        end
+        sum(map(p -> log(p - 0.1), h))
+    end
+    total = sum(cells)
+end
+# No scan, but a number of each row: what is behind a row's end belongs to another row.
+@kernel jax_scan_bound_row_number(x::Float64, rows::ScanRows) = begin
+    cells = plate(rows, Ref(x)) do y, a
+        least = minimum(vcat(10.0, y)) - 0.5
+        sum(map(p -> log(a * (p - least)), y))
+    end
+    total = sum(cells)
+end
+
+@testset "jax_source: a scan's output past a short row's end" begin
+    if !rk_jax_available()
+        @test_skip false
+    else
+        kernels = [name => getfield(@__MODULE__, Symbol(:jax_scan_bound_, name)) for name in (
+            :state_divided, :state_checked, :state_polynomial, :state_joined, :state_after_first, :output_divided, :output_checked,
+            :output_polynomial, :output_joined, :output_after_first, :output_record, :with_history, :all_rows, :row_number)]
+        rows = [[3.0, -2.0], [1.0, 1.0, 1.0, 1.0], [2.5], Float64[], [0.5, 1.0, 1.5]]
+        jobs = [(; name, kernel, layout) for (name, kernel) in kernels for layout in (:padded, :groups, :chains)]
+        sources = Dict((name, layout) => jax_source(kernel; have = (:x, :rows), want = :total, data = (:rows,), plate_layout = layout)
+                       for (name, kernel) in kernels for layout in (:padded, :groups, :chains))
+        got = rk_jax_evaluate_cases([(; src = sources[j.name, j.layout], args = (0.7, rows), grad = true, prepare = true) for j in jobs])
+        for (j, g) in zip(jobs, got)
+            f = prepare(j.kernel; have = (:x, :rows), want = :total)
+            @testset "$(j.name), $(j.layout)" begin
+                @test haskey(g, :value) && isapprox(g.value, f(0.7, rows); rtol = 1e-12)
+                @test haskey(g, :grad) && isapprox(g.grad, only(rk_fd_gradient(u -> f(u[1], rows), [0.7])); rtol = 1e-5, atol = 1e-6)
+            end
+        end
+    end
+end

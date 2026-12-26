@@ -40,7 +40,9 @@ class _RKChainRow:
         self.length = length
         self.shape = (capacity,)
         self.dtype = dtype
-        self.read = read
+        # A map of a cell runs on every stored position. As in the other layouts, a position
+        # past the row's end has its last entry, and not what is stored behind the row.
+        self.read = lambda i: read(jnp.clip(i, 0, jnp.maximum(length - 1, 0)))
         # An array-backed read can gather several positions and fill missing
         # entries with zero. An arbitrary cell must only run on real entries.
         self.gather = gather
