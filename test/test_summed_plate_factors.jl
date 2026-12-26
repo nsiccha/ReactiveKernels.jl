@@ -10,7 +10,7 @@ module SummedPlateFactorsTest
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
 using InteractiveUtils: InteractiveUtils
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    normal, laplace, cauchy, logistic, student_t, lognormal, uniform
+    normal, laplace, cauchy, logistic, student_t, lognormal, uniform, _scaled_residual
 include("type_stability_audit.jl")
 using .TypeStabilityAudit: findings, ad_call_findings
 
@@ -759,6 +759,98 @@ end
     end
     y, mu, s = [0.3, -0.2, 1.1], [0.1, 0.0, 0.9], [0.5, 1.0, 2.0]
     @test prepare(cell_scale)(y, mu, s) ≈ prepare(cell_scale; simplify = false)(y, mu, s) rtol = 1e-14
+end
+
+# Whole numbers wrap around: `0xff + 0x03` is `0x02`. What the cells share cannot leave a
+# sum or product of them, and no such sum or product may be formed. A name, the cell's
+# value over the entries `i` of `x` and `j` of `y`, with `s`, `a` and `b` shared.
+const WHOLE_FORMS = (
+    (:add, :(i + s)), (:sub, :(i - s)), (:sub_from, :(s - i)), (:mul, :(i * s)), (:scaled_add, :(a * (i + s))),
+    (:scaled_sub, :(a * (i - s))), (:scaled_mul, :(0.5 * (i * s))), (:over_shared, :(i / s)), (:over_float, :(i / a)),
+    (:float_add, :(a + i)), (:float_mul, :(a * i)), (:negated, :(a + -i)), (:negated_abs, :(a + abs(-i))),
+    (:square, :(a - (0.5 * i)^2)), (:square_over, :(-0.5 * (i / a)^2 - a)), (:abs2_over, :(abs2(i / a))),
+    (:product, :((a * i) * (a * i))), (:named, :(begin u = i + s; v = a * u; v - b end)),
+    (:chosen, :(a * (i > 2 ? i + s : i))), (:literal, :(a + (0x80 * i) * 0x02)),
+    # Operations that the pass would form: `a * (i + j)`, `i - j`, `i + j` and `-j`.
+    (:common_factor, :(a * i + a * j)), (:around_shared, :((i + a) - j)), (:two_terms, :((a + i) + (b + j))),
+    (:two_factors, :(b + (a * i - j))), (:pair, :(a * (i + j))),
+    # A law's residual times the reciprocal of its shared log scale leaves on a path of its own.
+    (:log_scaled, :(_scaled_residual(b * (i - s), a)^2 - a)))
+for (name, cell) in WHOLE_FORMS
+    @eval $(Symbol(:cell_, name))(i, j, s, a, b) = $cell
+end
+# The form with the types of `x` and `s` stated: a plate whose types the kernel does not
+# state keeps its loop in any case.
+function whole_kernel(name, x, s)
+    cell = last(WHOLE_FORMS[findfirst(form -> first(form) === name, WHOLE_FORMS)])
+    full = gensym(name)
+    @eval @kernel $full(x::$(typeof(x)), y::$(typeof(x)), s::$(typeof(s)), a::Float64, b::Float64) = begin
+        rows = plate(x, y) do i, j
+            $cell
+        end
+        total = sum(rows)
+        return total
+    end
+    getglobal(@__MODULE__, full)
+end
+@kernel literals_that_wrap(x::Vector{Float64}, a::Float64) = begin
+    rows = plate(x) do xi
+        (a * xi * 0x80) * 0x02 + 0xff + 0x01
+    end
+    total = sum(rows)
+    return total
+end
+# Times in nanoseconds since 1970: no sum of them overflows as a `Float64`, and none has a digit
+# left of `t - t0` once `n * t0` is taken from it.
+@kernel since_1970(t::Vector{Int}, t0::Int, a::Float64) = begin
+    rows = plate(t) do ti
+        a * (ti - t0)
+    end
+    total::Float64 = sum(rows)
+    return total
+end
+# The loops that are left once Julia has compiled the program for these types.
+function _compiled_loops(k, args...)
+    k(args...)
+    code = only(InteractiveUtils.code_typed(ReactiveKernels.RuntimeGeneratedFunctions.generated_callfunc,
+        Tuple{typeof(k.f.native),typeof(k.constants),typeof(k.callables),map(typeof, args)...})).first.code
+    count(i -> code[i] isa Core.GotoNode && code[i].label <= i || code[i] isa Core.GotoIfNot && code[i].dest <= i, eachindex(code))
+end
+
+@testset "whole numbers stay in their cells" begin
+    whole = Any[UInt8[250, 3, 255] => 0x03, Int8[100, 3, -100] => Int8(60), Int16[32000, 3, -32000] => Int16(900),
+        UInt16[65000, 3, 1] => 0x0900, Int32[typemax(Int32), 3, 5] => Int32(2), [typemax(Int), 3, 5] => 2,
+        BitVector([1, 0, 1]) => true, Bool[1, 0, 1] => true, Complex{Int8}[100, 3im, 1] => Complex{Int8}(50),
+        # One of the two is no whole number.
+        [0.5, -1.0, 2.0] => 3, UInt8[250, 3, 255] => 1.5, [0.5, -1.0, 2.0] => 1.5]
+    # Each form for bytes and for `Int` beyond its range, and five of them for every kind.
+    every = (:scaled_add, :scaled_mul, :square, :common_factor, :around_shared)
+    @testset "$name" for (name, _) in WHOLE_FORMS
+        cell = getglobal(@__MODULE__, Symbol(:cell_, name))
+        for (x, s) in (name in every ? whole : whole[[1, 6]])
+            y = typeof(x)(reverse(x))
+            k = Base.invokelatest(prepare, whole_kernel(name, x, s))
+            # Literals that wrap around are told from the source alone.
+            @test _factored(k) == (name !== :literal)
+            value, expected = k(x, y, s, 0.7, 1.3), sum(cell(i, j, s, 0.7, 1.3) for (i, j) in zip(x, y))
+            @test value ≈ expected rtol = 1e-13
+            @test typeof(value) === typeof(expected)
+            @test iszero(k(x[1:0], y[1:0], s, 0.7, 1.3))
+        end
+    end
+    @test prepare(literals_that_wrap)([0.5, 2.0], 0.3) ≈ sum((0.3 * xi * 0x80) * 0x02 + 0xff + 0x01 for xi in (0.5, 2.0)) rtol = 1e-13
+    @testset "$rows times since 1970" for rows in (3, 10, 1000)
+        t0 = 1_766_707_200_000_000_000
+        @test prepare(since_1970)(collect(t0 .+ 37 .* (1:rows)), t0, 1e-3) ≈ 0.037 * rows * (rows + 1) / 2 rtol = 1e-13
+    end
+    # The factored loop is compiled where no whole number is moved, and only there.
+    floats, bytes = [0.5, -1.0, 2.0], UInt8[250, 3, 255]
+    @testset "$name of $(eltype(x)) and $(typeof(s))" for (name, x, s, loops) in ((:scaled_add, floats, 1.5, 2),
+            (:scaled_add, bytes, 1.5, 2), (:scaled_add, bytes, 0x03, 1), (:float_mul, bytes, 0x03, 2))
+        spec = whole_kernel(name, x, s)
+        k, own = Base.invokelatest(prepare, spec), Base.invokelatest(prepare, spec; simplify = false)
+        @test _compiled_loops(k, x, x, s, 0.7, 1.3) == loops * _compiled_loops(own, x, x, s, 0.7, 1.3)
+    end
 end
 
 @testset "index runs group the factored cells" begin

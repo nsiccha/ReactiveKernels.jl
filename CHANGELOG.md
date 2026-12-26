@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.352
+
+- **Fixed, wrong results:** a sum over a plate keeps whole numbers in their cells. What all
+  cells share is taken out of such a sum, `i + s` as the sum of `i` and `s` times the number
+  of cells. Whole numbers wrap around, `0xff + 0x03` is `0x02`, so the sum of `i + s` over
+  `UInt8[250, 3, 255]` with `s = 0x03` was 517 where Julia gives 261. The same holds for
+  `i - s` and `i * s`, for `Int` beyond its range, and for sums that the rewrite would form,
+  `a * i + a * j` as `a * (i + j)`. Large numbers went wrong without wrapping around: the sum
+  of `1e-3 * (t - t0)` over three times in nanoseconds since 1970 was 0.0 where Julia gives
+  0.222. Such a plate runs its own loop now, which takes longer: up to a quarter for a
+  binomial law with one shared number of trials, and twice the time for the gradient of
+  `p * (n - k)` with 1,000 rows. Nothing changes where no whole number is moved, as in
+  `a * i` or `i / a` with a floating-point `a`: Julia answers the question while it compiles.
+- **Fixed, wrong results:** in a sum over a plate, whole literals that would wrap around are not
+  multiplied with each other. `(x * 0x80) * 0x02` was computed as `x * (0x80 * 0x02)`, which is
+  0, also for floating-point `x`.
+
 ## 0.2.351
 
 - **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line

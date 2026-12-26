@@ -236,7 +236,26 @@ end
     _plate_hoist_guard(condition, cell, args...)
     true
 end
-# Whether `callee` names one of the three calls above, which take the first
-# cell's statements as programs (`_plate_hoist_guard_call`, `_spf_decided`).
+# Whether a summed plate may take what its cells share out of the sum
+# (`summed_plate_factors.jl`) for the types its operands have: whether no value
+# of the tuples that `operations` and `leaving` return can be a whole number.
+# Sums and products of whole numbers wrap around, so taking a part out of one
+# gives another number. The programs are read by inference and never run.
+_may_be_whole(@nospecialize(T)) = typeintersect(T, Union{Integer,Complex{<:Integer}}) !== Union{}
+_all_not_whole(@nospecialize(T)) = T isa DataType && T <: Tuple && !Base.isvatuple(T) &&
+    !_any_of(_may_be_whole, T.parameters)
+function _plate_moves_no_whole_generator(world::UInt, source, self, operations, leaving, args)
+    @nospecialize
+    moved = _plate_condition_effects(Tuple{operations, args...}, world; allow_type = true)
+    left = _plate_condition_effects(Tuple{leaving, args...}, world; allow_type = true)
+    no_whole(found) = found !== nothing && _all_not_whole(found.return_type)
+    _plate_effects_answer(world, source, (:operations, :leaving, :args), (moved, left),
+        no_whole(moved) && no_whole(left))
+end
+@_custom_generated _plate_moves_no_whole_generator function _plate_moves_no_whole(operations, leaving, args...) end
+
+# Whether `callee` names one of the four calls above that take a cell's
+# statements as programs (`_plate_hoist_guard_call`, `_spf_decided`,
+# `_spf_moves_no_whole`).
 _plate_first_cell_call(callee) = callee isa GlobalRef && callee.mod === @__MODULE__() &&
-    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead, :_plate_decided_once)
+    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead, :_plate_decided_once, :_plate_moves_no_whole)
