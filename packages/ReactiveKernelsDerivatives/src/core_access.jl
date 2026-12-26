@@ -11,6 +11,8 @@ using ReactiveKernels.LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlo
 # `exp` of a number, written out where it is called, so that a loop with it can run
 # several entries at a time.
 const native_exp = RK._native_scalar_exp
+# What the core writes for `*` in the operations of a graph that it has built.
+const native_mul = RK._native_mul
 const NATIVE_EXP = GlobalRef(RK, :_native_scalar_exp)
 # The same for a call without a dot, by the name that the core puts there itself and that
 # all its printers know. It can go when `prepare_nonallocating` puts it there as well: in
@@ -114,6 +116,8 @@ packed_names(f::RK._KernelRecord) = collect(RK._record_names(f))
 "Which element of a tuple the function `f` reads, as `a, b = t` does, or `nothing`."
 destructured_element(f) = f === RK._kernel_destructure_first ? 1 : nothing
 destructured_element(::RK._KernelDestructureElement{K}) where {K} = K
+"The function that reads element `k`, of a type that follows from the tuple's."
+element_function(k::Int) = RK._KernelDestructureElement{k}()
 
 """
     scan_parts(recipe) -> (; plan, have, want, each, shared, includes_init, history)
@@ -291,13 +295,33 @@ Without a flag it is what a plain call of the rule runs.
 function rule_cut(rule::RK.ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts}, flags) where {Name,N,Inputs,Primal,Cuts}
     mask = RK._activity_mask(flags, 1)
     names, body, results = mask == 0 ? Primal : Cuts[mask]
-    operations = mask == 0 ? getfield(rule, :primal_ops) : getfield(rule, :cut_ops)[mask]
+    cut_steps(names, body, results, mask == 0 ? getfield(rule, :primal_ops) : getfield(rule, :cut_ops)[mask])
+end
+"The same for the value of an owned rule of arrays."
+value_cut(rule::RK.DerivativeRule{Name,N,Inputs,Primal}) where {Name,N,Inputs,Primal} = cut_steps(Primal..., getfield(rule, :primal_ops))
+function cut_steps(names, body, results, operations)
     steps = map(body) do (output, op, args)
         op === :local ? (; kind = :declare, output, what = RK._rule_step_declared_type(args), args = ()) :
             output === nothing ? (; kind = :check, output, what = RK._rule_step_check(op), args) :
             (; kind = :call, output, what = operations[op], args)
     end
     (; names, steps, results = results isa Symbol ? (results,) : results)
+end
+
+"A function of arrays whose reverse ReactiveKernels owns, written beside its value in one graph."
+const OwnedArrayRule = RK.DerivativeRule
+rule_name(::RK.DerivativeRule{Name}) where {Name} = Name
+"""
+    array_rule_mask(rule, flags) -> Val or nothing
+
+Which reverse of an owned rule of arrays gives the cotangents of the flagged inputs. The core splits
+the graph for it: `stage_primal(rule, mask, args...)` gives `(value, kept)`, and
+`stage_reverse(rule, mask, kept, c)` a tuple with a cotangent for each flagged input. `nothing`
+where the graph has no reverse in one of them.
+"""
+function array_rule_mask(rule::RK.DerivativeRule{Name,N,Inputs,Primal,Forward,Reverse}, flags) where {Name,N,Inputs,Primal,Forward,Reverse}
+    mask = RK._activity_mask(flags, 1)
+    Reverse === nothing || Reverse[mask] === nothing ? nothing : Val(mask)
 end
 
 "The source of a graph's operation, as `recipe_statement` gives it, or `nothing` for a plain function."

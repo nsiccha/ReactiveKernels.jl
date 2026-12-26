@@ -27,5 +27,6 @@ using Test
     include("as_julia.jl")
     include("declared_types.jl")
     include("sums_of_parts.jl")
+    include("array_rules.jl")
     include("plain_julia.jl")
 end

@@ -372,13 +372,13 @@ has_cotangent(w::Sweep, x) = haskey(w.whole, x) || haskey(w.entries, x) ||
 "Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
     # What gives the value of a rule is the rule's own step, of whatever kind.
-    known = Set{Symbol}(s.name for s in steps if s isa Known)
+    known = Set{Symbol}(s.name for s in steps if s isa KnownStep)
     for s in Iterators.reverse(steps)
         any(in(known), results_of(s)) && continue
         before = length(w.b.steps)
         if s isa Choice
             any(n -> has_cotangent(w, n), s.names) && hand_back!(w, s)
-        elseif s isa Known
+        elseif s isa KnownStep
             hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
             hand_back_unfactored!(w, s) && continue
@@ -389,7 +389,7 @@ function backwards!(w::Sweep, steps)
             hand_back!(w, s)
         end
         # (A loop looks at what its passes read itself.)
-        w.inside !== nothing && s isa Union{Statement,Choice,Known} && check_reads(w, s, before)
+        w.inside !== nothing && s isa Union{Statement,Choice,KnownStep} && check_reads(w, s, before)
     end
 end
 

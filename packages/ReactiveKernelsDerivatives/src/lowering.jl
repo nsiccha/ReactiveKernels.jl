@@ -370,6 +370,7 @@ end
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
+    f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
     f === identity && !dotted && !runs_an_own_call(b, f, args) && return only(args)
     any(a -> never(b, a), args) && refuse("an operand of ", show_call(ref, dotted), " always throws")
     held = dotted ? nothing : something(of_known!(b, f, args), of_keywords(b, f, args), Some(nothing))
@@ -379,7 +380,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
         !is_discrete(Base.promote_op(f, (is_array(T) ? eltype(T) : T for T in (atom_type(b, a) for a in args))...)) &&
         only_read_one_at_a_time(b, ref, dotted, args)
     why = why_it_writes(b, f, args, dotted)
-    if why !== nothing
+    if why !== nothing && !(f isa OwnedArrayRule && !dotted && b.forward && reads_only(b, f, ref, args))
         # What is not known of a function of the author's from Julia's types can be known of
         # its steps, which have the types of their values and are each asked on their own.
         value = why !== SURELY_WRITES && !dotted && is_read(Core.Typeof(f)) ? opened_or_nothing!(b, f, ref, args) : nothing
@@ -450,6 +451,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
     end
     f isa OwnedRule && b.forward && any(a -> is_active(b, a), args) &&
         return ruled!(b, f, ref, dotted ? plain!(b, args) : args, dotted && any(is_array, types))
+    f isa OwnedArrayRule && b.forward && any(a -> is_active(b, a), args) && return ruled!(b, f, ref, args, dotted)
     step = dotted && f === (+) ? plus_unit_matrix!(b, args) : nothing
     step === nothing || return step
     result = opened!(b, f, ref, args, dotted)

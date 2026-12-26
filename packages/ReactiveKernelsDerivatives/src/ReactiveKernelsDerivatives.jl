@@ -17,7 +17,7 @@ module ReactiveKernelsDerivatives
 using LinearAlgebra: LinearAlgebra, Adjoint, BLAS, Cholesky, Diagonal, Hermitian, I, LowerTriangular, Symmetric,
     Transpose, UpperTriangular, cholesky, diag, dot, ldiv!, rdiv!, logdet, mul!, tr, tril, tril!, triu, triu!
 import ReactiveKernels
-using ReactiveKernels: KernelSpec, Plan, Recipe, canon_id, plan, recipe_kind, valtype
+using ReactiveKernels: KernelSpec, Plan, Recipe, canon_id, plan, recipe_kind, rule_inputs, stage_primal, stage_reverse, valtype
 
 export gradient_kernel, GradientError
 
@@ -57,6 +57,7 @@ include("branches.jl")
 include("constants.jl")
 include("entries.jl")
 include("rules.jl")
+include("array_rules.jl")
 include("axes.jl")
 include("stable.jl")
 include("matrices.jl")

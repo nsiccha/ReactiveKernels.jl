@@ -2,21 +2,24 @@
 # A call of it becomes the steps of that graph, so that value and derivatives
 # share what they have in common, and `live` leaves out what nobody reads.
 
+"A value whose way back is known. It stands behind the steps that give the value, and writes nothing itself."
+abstract type KnownStep end
+results_of(::KnownStep) = ()
+pure(::KnownStep) = true
+can_throw(::Builder, ::KnownStep) = false
+only_gives_its_result(::Builder, ::KnownStep) = nothing
+
 """
 A value whose derivatives are known: `partials[k]` is that in `args[k]`, or
 `nothing` where none is needed. It stands behind the steps that compute them, and
 writes nothing itself. The reverse stops here: the step that gives the value is the
 rule's own, and is not run backwards.
 """
-struct Known
+struct Known <: KnownStep
     name::Symbol
     args::Vector{Any}
     partials::Vector{Any}
 end
-results_of(::Known) = ()
-pure(::Known) = true
-can_throw(::Builder, ::Known) = false
-only_gives_its_result(::Builder, ::Known) = nothing
 
 function hand_back!(w::Sweep, s::Known)
     b = w.b
@@ -65,8 +68,8 @@ function ruled!(b::Builder, rule::OwnedRule, ref, args::Vector{Any})
 end
 
 "The value of `rule(args...)` and its derivatives in the flagged operands, by the steps of its graph."
-function cut_results!(q::Builder, rule::OwnedRule, flags, ref, args::Vector{Any})
-    cut = rule_cut(rule, flags)
+cut_results!(q::Builder, rule::OwnedRule, flags, ref, args::Vector{Any}) = cut_results!(q, rule_cut(rule, flags), ref, args)
+function cut_results!(q::Builder, cut, ref, args::Vector{Any})
     names, types = Dict{Symbol,Any}(zip(cut.names, args)), Dict{Symbol,Type}()
     for step in cut.steps
         if step.kind === :declare

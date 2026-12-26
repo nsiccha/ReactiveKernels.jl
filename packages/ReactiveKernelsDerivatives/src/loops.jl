@@ -499,7 +499,7 @@ function leaves_loop!(b::Builder, steps, changing::Set{Symbol}, passes)
     is_fixed(a) = !(a in changing) && !(a in written)
     # The gradient takes the derivatives in `Known` instead of the step beside it, which
     # it can only do where both are in one block.
-    known = Set{Symbol}(s.name for s in steps if s isa Known)
+    known = Set{Symbol}(s.name for s in steps if s isa KnownStep)
     filter!(steps) do s
         # An array made anew in every pass, such as `mu[rows]`, would cost its length each time.
         leaves = s isa Statement && (is_number(b.types[s.name]) || b.types[s.name] <: Array) && !(s.name in written) && !(s.name in known) &&

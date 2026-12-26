@@ -378,6 +378,10 @@
   arrays, as in `sum(maximum, (q, x))`, a named tuple, a pair, a `zip` or an `enumerate`, as in
   `sum(f, zip(x, q))`. `f` has to be a function with a name, and its result over a `zip` or an
   `enumerate` a number of one type. A pair `a => b` can also be taken apart and handed to a function.
+- A function of arrays that has its own reverse in ReactiveKernels: `rk_symmetric_eigvals`,
+  `rk_symmetric_eigvecs`, and what you make with `derivative_rule` from a graph with a reverse
+  in it. The gradient calls that reverse. It is refused in an input for which the graph has
+  none, and with a dot.
 
 ### Changed
 

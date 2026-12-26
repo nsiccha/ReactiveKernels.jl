@@ -26,7 +26,8 @@ julia> slope([1.0, 2.0], [3.0, 5.0], 2.0)
 It covers arithmetic, elementwise expressions, `sum`, `dot`, products of a matrix
 and a vector or a matrix, reads such as `effect[group]`, branches, tuples and named
 tuples, `hcat`, `vcat`, `maximum`, `minimum`, `cumsum`, functions and kernels that the
-kernel calls, plates and `for` loops.
+kernel calls, functions with a reverse of their own by `derivative_rule`, plates and
+`for` loops.
 
 - **Loops** run over a range, `eachindex`, `enumerate`, `zip`, a vector, or the columns
   or rows of a matrix, `eachcol(A)` and `eachrow(A)`, which they only read. They may
@@ -43,7 +44,8 @@ kernel calls, plates and `for` loops.
   `dot`, `maximum`, `minimum` or `logsumexp`.
 - **Linear algebra:** `cholesky`, `rk_cholesky_lower`, `logdet` of a factorization or a
   triangle, `\\` with either, `diag`, `tr`, `LowerTriangular`, `UpperTriangular`,
-  `Symmetric`, `Hermitian`, `Diagonal` and `A + s * I`. JavaScript and WebGPU have no
+  `Symmetric`, `Hermitian`, `Diagonal`, `A + s * I`, `rk_symmetric_eigvals` and
+  `rk_symmetric_eigvecs`. JavaScript and WebGPU have no
   form of the factorization and the triangles, and refuse a kernel with them.
 
 The sum of an array that a loop fills is added up in that loop, for a `for` loop in
