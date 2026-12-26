@@ -187,13 +187,14 @@ function assigned_names!(names, x::Expr)
         outside!(part) = foreach(n -> n in own || n in names || push!(names, n), assigned_names!(Symbol[], part))
         for a in (Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]])
             Meta.isexpr(a, :(=), 2) && !Meta.isexpr(a.args[1], (:call, :where)) && outside!(a.args[2])
-            x.head === :for ? variables!(own, Meta.isexpr(a, :(=), 2) ? a.args[1] : nothing) : (n = bound_name(a); n === nothing || push!(own, n))
+            x.head === :for ? variables!(own, Meta.isexpr(a, :(=), 2) ? a.args[1] : nothing) : union!(own, names_bound(a))
         end
         local_names!(own, x.args[2])
         outside!(x.args[2])
         return names
     end
-    foreach(a -> assigned_names!(names, a), x.args)
+    # `(a = 1, b = 2)` names two entries and sets no name.
+    foreach(a -> assigned_names!(names, x.head === :tuple && Meta.isexpr(a, :(=), 2) ? a.args[2] : a), x.args)
     names
 end
 sets_or_writes(x) = !isempty(assigned_names!(Symbol[], x)) || !isempty(written_names!(Set{Symbol}(), x))
@@ -817,12 +818,19 @@ function lower_store!(b::Builder, s::Scope, target, source; type = Any)
     for (sets, side, reads, other) in ((source, "right", target, "left"), (target, "left", source, "right")), n in assigned_names!(Symbol[], sets)
         mentions(reads, n) > 0 && refuse("the write `", target, " = …`, whose ", side, " side sets `", n, "`, which its ", other, " side reads")
     end
+    # The same for arrays that one of them writes into. The array itself has a name, and each side finds in it what is there by then.
+    at = target.args[1] isa Symbol ? target.args[2:end] : target.args
+    for (writes, side, reads, other) in ((source, "right side", at, "index"), (at, "index", source, "right side"))
+        written = written_names!(Set{Symbol}(), Expr(:block, (writes isa Vector ? writes : Any[writes])...))
+        isempty(written) || isdisjoint(shown(b, s, written), shown(b, s, named_within!(Set{Symbol}(), reads))) ||
+            refuse("the write `", target, " = …`, whose ", side, " writes into what its ", other, " reads; do that on a line of its own")
+    end
     array = lower!(b, s, target.args[1])
     own_array(b, target.args[1], array)
     T, E = type_in(b, s, type), eltype(b.types[array])
     T isa Type && !(E <: T) && refuse("the write `", target, "::", type, " = …`, where the array has entries of the type ", E)
     n = length(target.args) - 1
-    index = Any[lower!(b, s, with_end(i, target.args[1], k, n)) for (k, i) in enumerate(target.args[2:end])]
+    index = lower_indices!(b, s, target.args[1], array, target.args[2:end])
     n == ndims(b.types[array]) && all(i -> atom_type(b, i) <: Integer && atom_type(b, i) !== Bool, index) ||
         refuse("a write into `", target, "`, which is more than one entry")
     value = lower!(b, s, source)

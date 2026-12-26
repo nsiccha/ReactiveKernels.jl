@@ -135,9 +135,8 @@ end
 set_here!(names, x) = names
 function set_here!(names, x::Expr)
     x.head in OWN_SCOPES && return names
-    x.head === :local && union!(names, filter(!isnothing, map(bound_name, x.args)))
-    (x.head === :(=) || updates(x.head) !== nothing) &&
-        union!(names, filter(!isnothing, map(bound_name, targets(x.args[1]))))
+    x.head === :local && foreach(a -> union!(names, names_bound(a)), x.args)
+    (x.head === :(=) || updates(x.head) !== nothing) && union!(names, names_bound(x.args[1]))
     # `(a = 1, b = 2)` names two entries and sets no name.
     foreach(a -> set_here!(names, x.head === :tuple && Meta.isexpr(a, :(=), 2) ? a.args[2] : a), x.args)
     names
@@ -164,8 +163,7 @@ end
 function own_names(x::Expr)
     own = local_names!(Set{Symbol}(), x.args[2])
     for head in (Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]])
-        x.head === :for && Meta.isexpr(head, :(=), 2) ? variables!(own, head.args[1]) :
-            union!(own, filter(!isnothing, map(bound_name, targets(Meta.isexpr(head, :(=), 2) ? head.args[1] : head))))
+        x.head === :for && Meta.isexpr(head, :(=), 2) ? variables!(own, head.args[1]) : union!(own, names_bound(head))
     end
     own
 end
@@ -185,7 +183,8 @@ function as_declared!(b::Builder, s::Scope, target, value)
 end
 
 "An index with `end` for a tuple of `n` parts."
-with_end(x, n::Int) = x === :end ? n : x isa Expr ? Expr(x.head, (with_end(a, n) for a in x.args)...) : x
+with_end(x, n::Int) = x === :end ? n : !(x isa Expr) ? x :
+    x.head === :ref ? Expr(:ref, with_end(x.args[1], n), x.args[2:end]...) : Expr(x.head, (with_end(a, n) for a in x.args)...)
 
 # A tuple as the tuple type `T`, one part at a time.
 function with_type!(b::Builder, p::Parts, T::Type)

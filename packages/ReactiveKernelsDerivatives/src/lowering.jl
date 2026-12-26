@@ -27,12 +27,14 @@ const NOT_SET = Unreadable("is read before it is set")
 bound_name(x) = nothing
 bound_name(x::Symbol) = x
 bound_name(x::Expr) = x.head in (:(=), :(::)) ? bound_name(x.args[1]) : nothing
+"The names that `x` binds: an assignment, a part of the head of a `let` or of what stands behind `local`. `(a, b) = v` binds two."
+names_bound(x) = Symbol[n for n in map(bound_name, targets(Meta.isexpr(x, :(=), 2) ? x.args[1] : x)) if n !== nothing]
 # The names a `let` body declares with `local`. They are its own from its first
 # line on; those of a `let` or a loop inside it are not. The same for the body of a loop.
 local_names!(names, x) = names
 function local_names!(names, x::Expr)
     x.head in (:let, :for, :while) && return names
-    x.head === :local && union!(names, filter(!isnothing, map(bound_name, x.args)))
+    x.head === :local && foreach(a -> union!(names, names_bound(a)), x.args)
     foreach(a -> local_names!(names, a), x.args)
     names
 end
@@ -156,7 +158,7 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
     # What the head of the `let` binds or its body declares `local` is new.
     # Any other name of the outside is the same variable inside.
     declared = local_names!(Set{Symbol}(), args[2])
-    own = union!(Set{Symbol}(filter(!isnothing, map(bound_name, bindings))), declared)
+    own = union!(Set{Symbol}(), declared, map(names_bound, bindings)...)
     append!(inside.hidden, (s.names[name] for name in own if haskey(s.names, name)))
     declare_own!(inside, own, Expr(:block, bindings..., args[2]))
     bound = Set{Symbol}()
@@ -166,9 +168,9 @@ function lower_let!(lower_body!, b::Builder, s::Scope, args)
             n in own && !(n in bound) && haskey(s.names, n) &&
                 refuse("a `let` whose head sets `", n, "` of the outside and binds the same name; do that on a line of its own")
         end
-        check = both!(b, check, lower_statement!(b, inside, a))
-        n = bound_name(a)
-        n === nothing || push!(bound, n)
+        # `let k` binds a new name and gives it no value.
+        a isa Symbol || Meta.isexpr(a, :(::), 2) ? (inside.names[bound_name(a)] = NOT_SET) : (check = both!(b, check, lower_statement!(b, inside, a)))
+        union!(bound, names_bound(a))
     end
     foreach(name -> inside.names[name] = NOT_SET, declared)
     result = lower_body!(b, inside, args[2])
@@ -592,4 +594,4 @@ with_end(x, array, k, n) = x
 with_end(x::Symbol, array, k, n) = x !== :end ? x :
     n == 1 ? Expr(:call, GlobalRef(Base, :lastindex), array) : Expr(:call, GlobalRef(Base, :lastindex), array, k)
 with_end(x::Expr, array, k, n) =
-    x.head === :ref ? Expr(:ref, x.args[1], x.args[2:end]...) : Expr(x.head, (with_end(a, array, k, n) for a in x.args)...)
+    x.head === :ref ? Expr(:ref, with_end(x.args[1], array, k, n), x.args[2:end]...) : Expr(x.head, (with_end(a, array, k, n) for a in x.args)...)

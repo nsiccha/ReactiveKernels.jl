@@ -381,6 +381,7 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     f = updates_all(ex.head)
     f === identity || refuse_late_write(b, s, Expr(:tuple, target, source))
     value = lower!(b, s, source)
+    still_named(s, target, array)
     f === identity || (value = over_entries!(b, f, array, value))
     T, V = b.types[array], atom_type(b, value)
     if is_number(V)
@@ -405,6 +406,9 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
     end
     s.names[target] = value
 end
+# Julia writes into the array that `name` had before it computed what is written.
+still_named(s::Scope, name::Symbol, array) = s.names[name] === array ||
+    refuse("a write into `", name, "` whose value sets `", name, "`; do that on a line of its own")
 """
 Refuse `x .* (x .= v)`: `x .= v` gives the name `x` another vector here, while in Julia the first
 `x` is the same array and shows what is written after it was named. Julia computes `x .* 2` in

@@ -5,15 +5,16 @@ import Enzyme, MutatingFunctions
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 
-module SetInAnIndex
+module SetInAnExpression
 using ReactiveKernels
+product((a, b)) = a * b
 end
 
 "The kernel whose value is `line`, and the same as a function of `q` and `y`."
 function read_with(line)
     ex = Meta.parse("begin; $line; end")
-    plain = Core.eval(SetInAnIndex, :((q, y) -> $(deepcopy(ex))))
-    Core.eval(SetInAnIndex, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), plain
+    plain = Core.eval(SetInAnExpression, :((q, y) -> $(deepcopy(ex))))
+    Core.eval(SetInAnExpression, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), plain
 end
 bytes_of_a_read(f::F, q, y) where {F} = (f(q, y); f(q, y); @allocated f(q, y))
 function check_read((kernel, plain), inputs)
@@ -47,13 +48,25 @@ const IN_A_HEAD = ["w = (1.0, 2.0, 4.0); k = 0; s = 0.0; for i in 1:2; s += w[k 
     "k = 0; s = 0.0; for (i, v) in enumerate((k += 1; q)); s += i * v * k; k += 1; end; s * k", "k = 0; s = 0.0; for (v, w) in zip((k += 1; q), (k += 1; y)); s += w * v * k; k += 1; end; s * k",
     "x = copy(q); s = 0.0; for v in (x = x .* 2; x); s += v * x[1]; x = x .+ 1; end; s + sum(x)", "x = copy(q); s = 0.0; for i in (x .= x .* 2; 1:3); s += x[i]; x .= x .+ 1; end; s + sum(x)",
     "x = copy(q); s = 0.0; for i in 1:2; for j in (x .= x .* 2; 1:2); s += x[j]; end; end; s + sum(x)", "x = copy(q); s = 0.0; for i in 1:2; let a = (x[1] = q[i]; 2.0); s += a * x[1]; end; end; s + sum(x)"]
-@testset "a name set in an expression: $line" for line in [IN_AN_INDEX; IN_A_HEAD]
+# A head or a `local` that binds several names at once has them for itself, and the ones outside stay what they are.
+const TWO_AT_ONCE = ["a = q[1]; s = 0.0; let (a, b) = (q[2], 2.0); s = a * b; end; s * a", "a = q[1]; s = 0.0; for i in 1:3; local a, b = q[i], 2.0; s += a * b; end; s * a",
+    "a = q[1]; s = 0.0; let; local a, b = q[2], 2.0; s = a * b; end; s * a", "a = q[1]; s = 0.0; for i in 1:2; local a::Float64, b = q[i], 2.0; s += a * b; end; s * a",
+    "a = q[1]; s = 0.0; let (; a, b) = (a = q[2], b = 2.0); s = a * b; end; s * a", "s = 0.0; k = 0; for i in 1:3; let (a, b) = (q[i], k += 1); s += a * b; end; end; s * k",
+    "a = q[1]; s = 0.0; for i in 1:3; let (a, b) = (q[2], 2.0); s += a * b * i; end; s += a; end; s * a", "a = q[1]; b = 1.0; s = 0.0; for i in 1:2; (a, b) = (q[i], b + 1.0); s += a * b; end; s * a * b"]
+# `end` belongs to the innermost index around it, and to the array before that index, if it stands in there.
+const WHOSE_END = ["w = (1.0, 2.0); q[1] * w[y[end] > 0 ? 1 : 2]", "w = (1.0, 2.0); s = 0.0; for i in 1:3; s += q[i] * w[y[end] > 0 ? 1 : 2]; end; s", "w = (1.0, 2.0, 4.0); q[1] * w[(y .* 2)[end] > 0 ? 1 : end]",
+    "w = (q[1], q[2], q[3]); w[(1, end)[2]] * 2", "q[(1, end)[2]] * 2"]
+# Julia takes the right side of a write before the index.
+const IN_A_WRITE = ["k = 0; x = copy(q); (k += 1; x)[end] = 2.0; sum(x) * k", "x = copy(q); x[1] = (x[2] = 5.0); x[1] * y[1] + x[2] * y[2]", "x = copy(q); z = copy(q); x[(z[1] = 2.0; 1)] = q[2]; sum(x .* z)",
+    "x = copy(q); x[(x[2] = 1.0; 2)] = q[3]; x[1] * y[1] + x[2] * y[2]", "x = copy(q); x[1] = (x[1] = 5.0; q[2]); x[1] * y[1] + x[2] * y[2]"]
+const EACH_FORM = [IN_AN_INDEX; IN_A_HEAD; TWO_AT_ONCE; WHOSE_END; IN_A_WRITE]
+@testset "a name set in an expression: $line" for line in EACH_FORM
     Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6]), (-Q, [-0.3, 0.4, 0.9])])
 end
 # The same in each pass of a loop around it. Some of these are refused, as an array from every pass would be needed.
 @testset "a name set in an expression, in a loop" begin
     taken = 0
-    for line in [IN_AN_INDEX; IN_A_HEAD]
+    for line in EACH_FORM
         both = read_with("total = 0.0; for n in 1:2; total += n * begin; $line; end; end; total")
         try
             Base.invokelatest(gradient_kernel, first(both); active = :q, want = :lp)
@@ -64,8 +77,8 @@ end
         Base.invokelatest(check_read, both, [(Q, [0.8, -1.1, 0.6]), (-Q, [-0.3, 0.4, 0.9])])
         taken += 1
     end
-    println("  a name set in an expression, in a loop: $taken of $(length(IN_AN_INDEX) + length(IN_A_HEAD)) taken")
-    @test taken >= 25
+    println("  a name set in an expression, in a loop: $taken of $(length(EACH_FORM)) taken")
+    @test taken >= 40
 end
 # With no pass, one and several.
 @testset "a name set in an expression of a loop: $line" for line in ["k = 0; s = 0.0; for i in eachindex(y); s += q[k += 1] * y[i]; end; s * q[1]", "k = 0; s = 0.0; for v in y; s += v * q[(k += 1; k)] * k; end; s * k",
@@ -76,11 +89,17 @@ end
 @testset "a name set in an expression, refused: $line" for (line, why) in [
         # An operand in the middle of a chain stands in two comparisons, and Julia computes it once.
         "k = 1; s = 1 < (k += 1) < 5 ? q[1] : q[2]; s * k" => "sets or writes in its middle", "k = 1; s = 0 < (k += 1) < (k += 1) < 9 ? q[1] : q[2]; s * k" => "sets or writes in its middle",
-        "k = 0; s = 0.0; for i in 1:2; s += 0 < (k += 1) < 3 ? q[1] : q[2]; end; s * q[k]" => "sets or writes in its middle", "k = 0; s = sum(prod, zip((k += 1; q), q)); s * k" => "sets or writes what the `sum` runs over",
+        "k = 0; s = 0.0; for i in 1:2; s += 0 < (k += 1) < 3 ? q[1] : q[2]; end; s * q[k]" => "sets or writes in its middle", "k = 0; s = sum(product, zip((k += 1; q), q)); s * k" => "sets or writes what the `sum` runs over",
         "k = 0; let k = (k += 1; 5); end; q[k + 1]" => "whose head sets `k` of the outside", "k = 0; s = 0.0; for j in 1:3; let k = (k += 1; 2); s += q[k]; end; end; s * k" => "whose head sets `k` of the outside",
-        "x = copy(q); s = x[(x .= y[1] .* x; 1)]; s * sum(x)" => "stands before the write as an operand"]
+        "x = copy(q); s = x[(x .= y[1] .* x; 1)]; s * sum(x)" => "stands before the write as an operand",
+        "x = copy(q); z = copy(y); x[(z[1] += 1.0; 1)] += q[2]; sum(x) * z[1]" => "writes into what its", "x = copy(q); z = copy(q); x[(z[1] = 2.0; 1)] = z[1]; sum(x) * z[1]" => "whose index writes into what its right side reads",
+        "x = copy(q); z = copy(y); x[z[1] > 0 ? 1 : 2] = (z[1] = -1.0; q[3]); x[1] * z[1]" => "whose right side writes into what its index reads",
+        "x = copy(q); z = 2 .* q; x .+= (x = z; 1.0); sum(x)" => "whose value sets `x`", "x = copy(q); z = 2 .* q; x .= (x = z; 1.0); sum(x)" => "whose value sets `x`",
+        # Julia has no value for this either.
+        "k = 2.0; let k; k * q[1]; end" => "is read before it is set"]
     @test_throws why Base.invokelatest(gradient_kernel, first(read_with(line)); active = :q, want = :lp)
 end
-@testset "a name set on a line of its own" for line in ["k = 1; k += 1; s = 1 < k < 5 ? q[1] : q[2]; s * k", "k = 0; k += 1; s = sum(prod, zip(q, q)); s * k", "k = 0; k += 1; let k = 5; end; q[k + 1]"]
+@testset "a name set on a line of its own" for line in ["k = 1; k += 1; s = 1 < k < 5 ? q[1] : q[2]; s * k", "k = 0; k += 1; s = sum(product, zip(q, q)); s * k", "k = 0; k += 1; let k = 5; end; q[k + 1]",
+        "x = copy(q); z = copy(y); z[1] += 1.0; x[1] += q[2]; sum(x) * z[1]"]
     Base.invokelatest(check_read, read_with(line), [(Q, [0.8, -1.1, 0.6])])
 end
