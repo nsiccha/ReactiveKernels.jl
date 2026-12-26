@@ -41,7 +41,7 @@ Base.copyto!(x::AbstractArray, dots::Broadcast.Broadcasted{Broadcast.ArrayStyle{
 Base.Broadcast.materialize!(x, dots::Broadcast.Broadcasted{<:Any,<:Any,typeof(identity),Tuple{Written}}) = copyto!(x, 10 .* only(dots.args).v)
 Base.broadcasted(::typeof(identity), h::Dotted) = 10 .* h.v
 halved(x) = x / 2
-Base.copyto!(x::Vector{Float64}, dots::Broadcast.Broadcasted{<:Any,<:Any,typeof(halved)}) = (x .= 5.0; x)
+Base.Broadcast.materialize!(x, dots::Broadcast.Broadcasted{<:Any,<:Any,typeof(halved)}) = (x .= 5.0; x)
 
 "The kernel and the plain function with `line` between an array that they make and what reads it."
 function of(line, T)
@@ -85,7 +85,7 @@ end
 end
 # The same method for the dots of another function than `identity`, which no write has to do with.
 @testset "a dotted call that a method of the author's runs is refused" begin
-    kernel, plain = OwnWrites.of("x = halved.(q)", Float64)
+    kernel, plain = OwnWrites.of("x .= halved.(q)", Float64)
     @test Base.invokelatest(plain, [0.5, -0.8, 1.5], zeros(3), 1.0) == 15 * -0.8
     @test_throws "is run by the method of" gradient_kernel(kernel; active = :q, want = :lp)
 end
