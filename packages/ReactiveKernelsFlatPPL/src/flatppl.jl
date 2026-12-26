@@ -184,6 +184,9 @@ function stack_rows(rows, width, nrows)
 end
 
 function select_column(f, x, rows, i)
+    # In z[:, b] each cell supplies one b and needs its entire column.
+    x isa MatrixTerm && rows === (:) && is_cell_scalar(i) && i.element === Int &&
+        throw(NeedsWholeCell())
     x isa MatrixTerm && rows === (:) && i isa Term && i.element === Int &&
         i.n === nothing && i.bounds !== nothing || unsupported("expected a scalar column index")
     1 <= first(i.bounds) <= last(i.bounds) <= x.cols || unsupported("column index outside $x")
@@ -1546,11 +1549,12 @@ function expr!(ctx, ex, env, mod, captures)
         f = lower(first(ex.args))
         if f === stack && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
-            Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && kw.args[2] === 1 ||
-                unsupported("expected literal dims=1 for a stack of rows")
+            Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && (kw.args[2] === 1 || kw.args[2] === 2) ||
+                unsupported("expected literal dims=1 or dims=2 for a stack of vectors")
             x = lower(ex.args[3])
-            x isa CellSeries && x.fields === nothing || unsupported("expected real rows of one length")
-            return MatrixTerm("rowstack($x)", x.n, x.width, Matrix{Float64}, nothing)
+            x isa CellSeries && x.fields === nothing || unsupported("expected real vectors of one length")
+            kw.args[2] === 1 && return MatrixTerm("rowstack($x)", x.n, x.width, Matrix{Float64}, nothing)
+            return MatrixTerm("colstack($x)", x.width, x.n, Matrix{Float64}, nothing)
         end
         if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
@@ -2515,7 +2519,9 @@ broadcasts, sums, real vector `cumsum`, gathers and slices, `fill`, real matrix
 products and transposes, `logsumexp(m; dims = 1)` or `dims = 2`, elementwise plates and scans over equally long sequences.
 For a shared integer vector `n`, a plate over `1:length(n)` can compute
 `prod(n[1:j-1])`, starting with 1. Use `div` and `%` for integer quotients and
-remainders, and `stack(rows; dims=1)` for equal-length real rows from an inner plate.
+remainders. A plate can read `z[:, b]` at each column index `b`.
+Stack its equal-length real vectors with `stack(v; dims=1)` for rows
+or `stack(v; dims=2)` for columns.
 Write a `for` loop as a scan or as a sum of a broadcast.
 A scalar scan returns its new state. A scan carrying several named
 `Float64` fields can output a

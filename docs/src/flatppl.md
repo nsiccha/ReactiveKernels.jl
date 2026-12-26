@@ -157,12 +157,13 @@ RK checks for zero divisors and overflow.
 
 For a shared integer vector `n = [2, 3, 4]`, `prod(n[1:j-1])`
 over `1:length(n)` gives `[1, 2, 6]`.
-Use `stack(rows; dims=1)` for equal-length real rows from an inner plate.
+Stack equal-length real vectors from a plate with `stack(v; dims=1)`
+for rows or `stack(v; dims=2)` for columns.
 
 `fill(s, length(y))` repeats one scalar and takes its length from the inputs.
 `sum(f, x)` sums `f.(x)`, and `prod(f, x)` multiplies them. A helper can keep whole vectors in a tuple.
 
-A plate over `eachrow(m)` or `eachcol(m)` has one vector per cell. Matrices and
+A plate can read `m[:, b]` over `axes(m, 2)` or iterate `eachrow(m)` or `eachcol(m)`. Matrices and
 vectors take `transpose`, `adjoint` and `permutedims`. A matrix combines with
 integers as in `1 .- m`, and `i .== transpose(i)` marks its diagonal. An index
 vector can be reshaped to a row, which gives a plate over `eachindex(x)` and

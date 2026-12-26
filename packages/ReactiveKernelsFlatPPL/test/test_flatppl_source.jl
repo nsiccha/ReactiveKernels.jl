@@ -6057,6 +6057,49 @@ end
     @test_throws "empty scan or plate range" emit(frequencies, (; modes=[2, 0], width=[0.7, 0.8]))
 end
 
+@kernel stacked_columns(z) = begin
+    pieces = plate(axes(z, 2)) do b
+        2.0 .* z[:, b]
+    end
+    out = stack(pieces; dims=2)
+end
+@kernel stacked_rows(z) = begin
+    pieces = plate(axes(z, 2)) do b
+        2.0 .* z[:, b]
+    end
+    out = stack(pieces; dims=1)
+end
+@kernel column_totals(z) = begin
+    out = plate(axes(z, 2)) do b
+        sum(2.0 .* z[:, b])
+    end
+end
+@kernel column_products(A, z, indices) = begin
+    pieces = plate(indices) do b
+        A * z[:, b]
+    end
+    out = stack(pieces; dims=2)
+end
+@kernel invalid_stack(a) = out = stack(vcat.(a); dims=3)
+
+@testset "Stack a plate of vectors as rows or columns" begin
+    z = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    inputs = ((; z), (; z=permutedims(z)), (; z=z[:, 1:1]), (; z=z[1:1, :]))
+    @test occursin("colstack(", check(stacked_columns, inputs...))
+    @test occursin("rowstack(", check(stacked_rows, inputs...))
+    check(column_totals, inputs...)
+    @test evaluate(emit(stacked_columns, (; z)), (; z)) == 2 .* z
+    @test evaluate(emit(stacked_rows, (; z)), (; z)) == 2 .* transpose(z)
+    @test evaluate(emit(column_totals, (; z)), (; z)) == [10, 14, 18]
+
+    A = [1.0 2.0; 0.0 -0.5]
+    d = (; A, z, indices=[3, 1, 3])
+    check(column_products, d, (; A=permutedims(z), z, indices=[2, 1]))
+    @test evaluate(emit(column_products, d), d) == A * z[:, d.indices]
+    @test_throws "column index outside" emit(column_products, (; A, z, indices=[2, 4]))
+    @test_throws "dims=1 or dims=2" emit(invalid_stack, (; a=[1.0, 2.0]))
+end
+
 @kernel prefix_steps(m::Int, x::V, z::V) = begin
     out = scan(z; init=0.0) do c, a
         y = c * a + sum(x[1:m])
