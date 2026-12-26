@@ -148,13 +148,16 @@ Combining `Int` and `Float64` with `+`, `-`, `*` or `Int / Float64` yields a rea
 Real sums and products keep their order. `min` and `max` take operands
 of one type, `Int` or `Float64`. On equal reals `min` selects the second
 argument and `max` the first, with negative zero below positive zero.
-If `n` is an array size, `min(1, n)` is written as 1 and `max(1, n)` as `n`,
-because no array is empty. The FlatPPL compiler does not accept any other `min`
-or `max` as an array size, such as the end of `x[1:min(2, n)]`.
+Array sizes are positive, so `min(1, n)` becomes 1 and `max(1, n)` becomes `n`
+for a size `n`. Other `min` or `max` sizes, as in `x[1:min(2, n)]`, fail to compile.
 `ifelse(class == 2, a, b)` selects by an integer class in a plate.
-Use `div(a,b)` on two `Int` operands.
-It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible
-zero divisors and integer overflow.
+Integer division truncates toward zero. A nonzero remainder takes the
+dividend’s sign. For example, `div(-7,3) == -2` and `-7 % 3 == -1`.
+RK checks for zero divisors and overflow.
+
+For a shared integer vector `n = [2, 3, 4]`, `prod(n[1:j-1])`
+over `1:length(n)` gives `[1, 2, 6]`.
+Use `stack(rows; dims=1)` for equal-length real rows from an inner plate.
 
 `fill(s, length(y))` repeats one scalar and takes its length from the inputs.
 `sum(f, x)` sums `f.(x)`, and `prod(f, x)` multiplies them. A helper can keep whole vectors in a tuple.

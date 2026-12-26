@@ -186,6 +186,40 @@ Base.print(io::IO, x::CellValues) = print(io, x.code)
 map_cells(x::CellValues, flag) = CellValues(x.code, x.layout, x.n, flag)
 contract_type(x::CellValues) = x.mapped ? Vector{Float64} : Vector{Vector{Float64}}
 
+# In a plate over 1:length(x), defer 1:j-1 and x[1:j-1] until the
+# reduction. The first prefix is empty. No prefix array is needed.
+struct PrefixIndices <: CellOperand
+    n::Int
+end
+struct IntegerPrefixes <: CellOperand
+    x::Term
+end
+function read_index(ctx, x::Term, i::PrefixIndices)
+    !x.mapped && x.element === Int && x.n == i.n || unsupported(CELL_RANGE)
+    IntegerPrefixes(x)
+end
+function prefix_products!(ctx, prefixes)
+    x = prefixes.x
+    values = get(ctx.indices, x, nothing)
+    values === nothing && unsupported("prefix products need a shared integer input")
+    # Validate exactly the products that Julia reads, omitting the last factor.
+    strides = accumulate(Base.Checked.checked_mul, [1; values[1:end-1]])
+    mul = once!(id -> "$id(acc, x) = acc * x", ctx, :multiply)
+    scan(v) = "scan($mul, 1, cat([1], $v)[indicesof($v)])"
+    # All rows of an enclosing plate share the same strides.
+    code = if haskey(ctx, :cell) && haskey(ctx.cell.shared, x)
+        actual = "[$(scan(ctx.cell.shared[x]))]"
+        slot = findfirst(==(actual), ctx.cell.actual)
+        slot === nothing && (slot = length(push!(ctx.cell.actual, actual)))
+        "arg$slot"
+    else
+        scan(x)
+    end
+    y = Term(code, Int, x.n, extrema(strides))
+    ctx.indices[y] = strides
+    mapped(y, true)
+end
+
 # The range start:stop in a cell, if `stop` is the length of a vector of the cell,
 # or a fixed number less, as in 1:(length(v) - 1).
 # The number of all positions follows from array sizes only if no range is empty.
@@ -199,6 +233,10 @@ function cell_range!(ctx, start, stop)
         layout = get(ctx.layouts, n, nothing)
         literal(k) && k.bounds !== nothing && first(k.bounds) >= 0 || return nothing
         less = first(k.bounds)
+        if layout === nothing && less == 1 && start.code == "1" && n.mapped &&
+           n.julia_type <: AbstractUnitRange{Int} && counts_to(n, n.n)
+            return PrefixIndices(n.n)
+        end
     end
     layout === nothing && return nothing
     literal(start) && start.element === Int && start.bounds !== nothing || return nothing
@@ -648,6 +686,11 @@ function cell_call!(ctx, f, args, broadcast)
     any(x -> x isa CellReads, args) && !(f === getindex || f === RK._readonly_gather) &&
         throw(NeedsWholeCell())
     if !broadcast
+        if length(args) == 1
+            x = only(args)
+            f === prod && x isa IntegerPrefixes && return prefix_products!(ctx, x)
+            f === isempty && x isa CellSeries && x.n > 0 && return Term("false", Bool)
+        end
         if f === length && length(args) == 1
             x = only(args)
             x isa Union{CellInput{Vector{Int}},CellValues,BlockColumn} && x.mapped &&
