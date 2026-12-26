@@ -8,7 +8,7 @@ isdefined(@__MODULE__, :difference) || include("differences.jl")
 
 module VectorKernels
 using ReactiveKernels
-using LinearAlgebra: dot
+using LinearAlgebra: diag, dot
 using LogExpFunctions: logsumexp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -924,6 +924,56 @@ end
         s
     end
 end
+# --- an entry that is read back where it was just written ----------------------------------
+# The Cholesky factor of a correlation matrix, row by row.
+@kernel triangle(q::V, K::Int) = begin
+    lp::Float64 = begin
+        L = zeros(K, K); k = 1
+        for i in 2:K
+            s = 0.0
+            for j in 1:(i - 1)
+                L[i, j] = q[k] * sqrt(1.0 - s)
+                s += L[i, j] * L[i, j]
+                k += 1
+            end
+            L[i, i] = sqrt(1.0 - s)
+        end
+        sum(L)
+    end
+end
+ReactiveKernels.@traceable triangle_again(z, K) = begin
+    L = zeros(K, K)
+    L[1, 1] = 1.0
+    k = 1
+    for i in 2:K
+        L[i, 1] = z[k]
+        s = z[k] * z[k]
+        k += 1
+        for j in 2:(i - 1)
+            L[i, j] = z[k] * sqrt(1.0 - s)
+            s += L[i, j] * L[i, j]
+            k += 1
+        end
+        L[i, i] = sqrt(1.0 - s)
+    end
+    L
+end
+@kernel triangle_in_a_function(q::V, K::Int) = begin
+    L::Matrix{Float64} = triangle_again(q, K)
+    lp::Float64 = sum(L) + sum(log.(diag(L)))
+end
+# Another entry is written in between, in the first pass the same one.
+@kernel written_again_between(q::V, y::V) = begin
+    lp::Float64 = begin
+        x, s = zeros(length(y)), 0.0
+        for t in 1:length(y)
+            x[1] = q[1] * y[t]
+            x[t] = q[1]^2
+            s += x[1]
+        end
+        s + sum(x)
+    end
+end
 end
 
 const VK = VectorKernels
@@ -943,7 +993,9 @@ const VECTORS = [
     [(k, active, (n, m) -> (vectors_series(m), vectors_series(k in (VK.scans_vectors, VK.scans_a_matrix) ? max(n, 1) : n) .- 0.2,
             cos.(vectors_series(k === VK.turns_over ? m : m + 1))))
         for k in (VK.shifts_rows, VK.scales_a_matrix, VK.moves_two, VK.turns_over, VK.scans_vectors, VK.scans_a_matrix, VK.scans_and_reads)
-        for active in (:q, :y, :w) if !(active === :w && k in (VK.scans_vectors, VK.scans_and_reads))]
+        for active in (:q, :y, :w) if !(active === :w && k in (VK.scans_vectors, VK.scans_and_reads))];
+    [(k, :q, (n, m) -> (K = clamp(n, k === VK.triangle ? 0 : 1, 4); (vectors_series(K * (K - 1) ÷ 2) ./ 2, K))) for k in (VK.triangle, VK.triangle_in_a_function)];
+    [(VK.written_again_between, active, (n, m) -> (vectors_series(m), vectors_series(n) .- 0.2)) for active in (:q, :y)]
 ]
 vectors_central(f, args, k; h = 1e-5) = map(LinearIndices(args[k])) do i
     moved(h) = (x = copy(args[k]); x[i] += h; f(args[1:k-1]..., x, args[k+1:end]...))

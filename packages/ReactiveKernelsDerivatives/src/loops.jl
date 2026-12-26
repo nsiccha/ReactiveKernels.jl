@@ -734,6 +734,19 @@ function store!(b::Builder, array::Symbol, value, index)
     push!(b.steps, Store(array, value, index, false))
 end
 
+"""
+What the last write into `array` put into its entry `index`, or `nothing` where another entry was
+written since, which may be the same one. Read back as that number, the entry is not needed on the
+way back, where later passes may have written over it: `L[i, j] = v; s += L[i, j]^2`.
+"""
+function written_there(b::Builder, array, index)
+    k = array isa Symbol ? findlast(s -> array in stored_arrays((s,)), b.steps) : nothing
+    k === nothing && return nothing
+    s = b.steps[k]
+    s isa Store && !s.adds && !is_column(s) && length(s.index) == length(index) && all(((i, j),) -> i === j, zip(s.index, index)) &&
+        atom_type(b, s.value) === eltype(b.types[array]) ? s.value : nothing
+end
+
 # From an author's write into it on, an array is no longer what the call that made it gave,
 # and what was computed from it before is a value of its own: no step may stand for that
 # call again. Only the number of entries is what it was.
