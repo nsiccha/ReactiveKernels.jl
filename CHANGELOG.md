@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.363
+
+- **Fixed:** `@kernel` used to accept `sort!(ifelse(flag, x, w))` and
+  `append!(rows[k], z)` for an input `k::Int`. A call could change the caller's
+  arrays and give a different answer the next time. The check for writes now
+  follows integer indices, tuple entries, `getindex`, `first`, `last`, `only`,
+  `ifelse`, `something`, `coalesce`, `oftype` and `convert`. Copy the selected
+  array in the statement that changes it, as in `append!(copy(rows[k]), z)`.
+
 ## 0.2.362
 
 - **Breaking:** the WebGPU back end is now a package of its own,
