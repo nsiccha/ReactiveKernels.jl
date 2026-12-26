@@ -31,8 +31,8 @@ are recorded in the git history only.
   of each field where a row has several vectors. With as many rows as such fields, one
   field's lengths were read as another's.
 - **Fixed:** in `jax_source`, these forms give Julia's value, where the module raised an
-  unclear Python error: `map(f, rows[mask])` and `c ? rows[mask] : rows` for records of
-  numbers, and `c ? rows[[2, 1]] : rows` for records with vectors as fields.
+  unclear Python error: `c ? rows[mask] : rows` for records of numbers, and
+  `c ? rows[[2, 1]] : rows` for records with vectors as fields.
 
 ## 0.2.353
 
