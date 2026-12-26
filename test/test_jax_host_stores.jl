@@ -448,11 +448,54 @@ end
 @traceable sum_of_sums(a, up) = begin b = a + a; c = b + b; d = c + c; e = d + d; f = e + e; g = f + f; h = g + g; i = h + h; !up ? i : b end
 @traceable without_a_flag(x) = sum_of_sums(x[1], x[1] > 1) + x[2]
 foreach(on_the_host, (started_beside_a_slice, ends_of_entries, dotted_beside_its_index, beside_written_rows, beside_a_given_function, pairs_with_a_sum, without_a_flag))
+# The host makes a list of `v` for `push!`. A function that read `v` before that reads the list as a vector.
+@traceable grown_beside_its_reader(h, x) = begin
+    v = copy(x); f = t -> maximum(v .* h(t)); far = t -> maximum(abs.(v .- t)); push!(v, f(1)); push!(v, far(1.0))
+    w = copy(x); twice = () -> w + w; append!(w, twice()); sum(v) + 10sum(w) + length(v) + length(w)
+end
+@traceable read_by_a_function(x) = grown_beside_its_reader(t -> 2t, x)
+# A generator over a view, or over a tuple of arrays, has the entries that `init` stores.
+@traceable second_after_corner(A) = begin A[1, 1] = 9.0; A[2, 1] end
+@traceable started_beside_views(x) = begin
+    A, B, C = [x[i] * j for i in 1:4, j in 1:2], [x[i] * j for i in 1:4, j in 1:2], [x[i] * j for i in 1:4, j in 1:2]; v, w = 2 .* x, 2 .* x
+    sum(sum(r) for r in eachrow(A); init = second_after_corner(A)) + 10sum(p * sum(r) for (p, r) in zip(x, eachrow(B)); init = second_after_corner(B)) +
+        100sum(q for q in vec(C); init = second_after_corner(C)) + 1000sum(sum(q) for q in (v[1:2], v); init = second_after_store(v)) +
+        1e4 * sum(sum(q) for q in [w, x]; init = second_after_store(w))
+end
+# Which row a value replaces: the second one, or the first, whose old numbers the store then does not reach.
+@traceable second_replaced!(r) = begin i = 2; r[i] = 5 .* r[2]; 7.0 end
+@traceable through_another!(r) = second_replaced!(r)
+@traceable other_row_replaced(x) = begin
+    rows, more = [2 .* x, 3 .* x], [2 .* x, 3 .* x]; i = 2; rows[1][2] += through_another!(rows); put() = begin more[i] = 5 .* x; 7.0 end
+    more[1][2] += put(); more[1][end] = (begin more[i] = 4 .* x; 7.0 end); rows[1][2] + 10rows[2][2] + 100more[1][2] + 1000more[2][2] + more[1][4]
+end
+@traceable same_row_replaced(x) = begin
+    rows, more, list = [2 .* x, 3 .* x], [2 .* x, 3 .* x], [2 .* x, 3 .* x]; put() = begin rows[1] = 5 .* x; 7.0 end; rows[1][2] += put()
+    more[1][2:3] .= (begin more[1] = 5 .* x; 7.0 end); list[1][end] = (begin list[1] = 5 .* x; 7.0 end); rows[1][2] + 10more[1][2] + 100list[1][4]
+end
+# `v[2:3] .= (v = a; 7.0)` stores into the vector that `v` was.
+@traceable target_renamed(x) = begin
+    v, w, u = 2 .* x, 2 .* x, 2 .* x; v[2:3] .= (begin v = 5 .* x; 7.0 end); w .= (begin w = 5 .* x; 7.0 end); u[2:3] .+= (begin u = 5 .* x; 7.0 end); v[2] + 10w[2] + 100u[2]
+end
+foreach(on_the_host, (read_by_a_function, started_beside_views, other_row_replaced, same_row_replaced, target_renamed))
+# An index that reads a length reads no entry that the value could write.
+@traceable lengths_in_an_index(x) = begin
+    v, w, A = 2 .* x, 3 .* x, [x[i] * j for i in 1:4, j in 1:2]; v[1:length(v)] .= second_after_store(v); w[1:div(length(v), 2)] .= second_after_store(v)
+    A[1:size(A, 1), 2] .= second_after_corner(A); sum(v .* (1:4)) + 10sum(w .* (1:4)) + 100A[1, 2] + 1000A[1, 1]
+end
+@traceable factor_from_init(x) = begin v = 2 .* x; n = 2.0; sum(n * q for q in v; init = (n = 3.0; 1.0)) + n end
+@traceable logs_of_a_base(x) = log(2.0, x[4]) + log(x[4], 3.0) + sum(log.(2.0, x .+ 1))
+foreach(on_the_host, (lengths_in_an_index, factor_from_init, logs_of_a_base))
 # Julia rounds `pi` and an integer to the type of the number beside it.
 @traceable constant_beside_a_call(g, x) = pi * g(x[1])
 @traceable rounded_constants(x) = begin c = pi; (constant_beside_a_call(q -> 2q, x), c * x[1], log(2, x[4]), log(x[4], 3)) end
+# `c` is `pi` in the first pass only.
+@traceable constant_in_a_loop(x) = begin c = pi; t = 0.0; for i in 1:3; if i > 1; t += c * x[i]; end; c = c + 1.0; end; t end
 @testset "Float32 in prepare_data" begin
     single = Float32[0.1, 1.3, -0.25, 2.7]
+    @kernel constant_of_a_loop(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_loop(x) end
+    src = jax_source(constant_of_a_loop; have = (:s, :x), want = :total, data = (:x,))
+    rk_jax_available() && @test rk_jax_evaluate(src, "kernel", (1.0, single); prepare = true).value ≈ constant_in_a_loop(single) rtol = 1e-11
     @testset "entry $k" for k in 1:4
         spec = @eval @kernel $(Symbol(:rounded_constant_, k))(s::Float64, x::Vector{Float32}) = begin r = rounded_constants(x); total = s * r[$k] end
         src = jax_source(spec; have = (:s, :x), want = :total, data = (:x,))
@@ -516,7 +559,8 @@ end
     v, w = 2 .* x, 2 .* x; i = 1; v[i:3] .= (begin i = 2; 9.0 end); i = 1; w[i] += (begin i = 2; 9.0 end); v[1] + 10v[2] + 100w[1] + 1000w[2]
 end
 @testset "$f in the JAX functions" for f in (compared_in_order, functions_of_several_numbers, index_before_the_value, started_after_a_store,
-                                             name_of_another_function, qualified_calls, started_beside_a_slice)
+                                             name_of_another_function, qualified_calls, started_beside_a_slice,
+                                             lengths_in_an_index, factor_from_init, logs_of_a_base)
     k = @eval @kernel $(Symbol(:on_the_device_, f))(s::Float64, x::V) = begin total = s * $f(x) end
     rk_jax_test_cases([(; name = string(f), kernel = k, args = (2.0, X), have = (:s, :x), data = (), want = :total, grad = false)])
 end
@@ -660,7 +704,15 @@ end
 @traceable row_replaced_by_its_value(x) = begin rows = [2 .* x, 3 .* x]; old = rows[1]; rows[1][2] += (begin rows[1] = 5 .* x; 7.0 end); old[2] + 10rows[1][2] end
 @traceable exchanged!(r) = begin r[1], r[2] = r[2], r[1]; 7.0 end
 @traceable rows_exchanged_by_the_value(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += exchanged!(rows); rows[1][2] + 10rows[2][2] end
-@testset "$f is refused" for f in (row_replaced_by_its_value, rows_exchanged_by_the_value, written_by_a_given_function, grown_beside_a_product,
+@traceable exchanged_in_a_sum(x) = begin rows = [2 .* x, 3 .* x]; f = r -> sum([exchanged!(r), 1.0]); rows[1][2] += f(rows); rows[1][2] + 10rows[2][2] end
+@traceable first_put!(; r, q) = begin r[1] = q; 7.0 end
+@traceable replaced_by_keyword(x) = begin rows = [2 .* x, 3 .* x]; rows[1][2] += first_put!(; r = rows, q = 5 .* x); rows[1][2] + 10rows[2][2] end
+@traceable with_the_rows(h, r) = begin r[1][2] += h(r); r[1][2] end
+@traceable replaced_by_a_given_function(x) = begin rows = [2 .* x, 3 .* x]; with_the_rows(exchanged!, rows) end
+@traceable replaced_by_another_name(x) = begin rows = [2 .* x, 3 .* x]; other = rows; rows[1][end] = (begin other[1] = 5 .* x; 7.0 end); rows[1][4] end
+# `R` has the entries of `A` in Julia.
+@traceable rows_of_a_matrix(x) = begin A = [x[i] * j for i in 1:4, j in 1:2]; R = eachrow(A); A[1, 1] = 9.0; sum(sum(r) for r in R) end
+@testset "$f is refused" for f in (row_replaced_by_its_value, rows_exchanged_by_the_value, exchanged_in_a_sum, replaced_by_keyword, replaced_by_a_given_function, replaced_by_another_name, rows_of_a_matrix, written_by_a_given_function, grown_beside_a_product,
         flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_twice_beside, row_filled_twice, row_captured,
         list_beside, tuple_written_beside, tuple_written, grown_in_a_dotted_call, sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
@@ -693,6 +745,14 @@ end
 # lost those stores.
 @testset "a store through a broadcast's `Ref` is refused in the JAX functions" begin
     k = @eval @kernel broadcast_store(s::Float64, x::V) = begin total = s * whole_in_a_broadcast(x) end
+    @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total)
+end
+
+# The JAX functions have no name for the vector that `v` was, or for the row.
+@traceable target_renamed_on_the_device(x) = begin v = 2 .* x; v[2:3] .= (begin v = 5 .* x; 7.0 end); v[2] end
+@traceable row_filled_and_replaced(x) = begin rows = [2 .* x, 3 .* x]; rows[1] .= (begin rows[1] = 5 .* x; 7.0 end); rows[1][2] end
+@testset "$f is refused in the JAX functions" for f in (target_renamed_on_the_device, row_filled_and_replaced)
+    k = @eval @kernel $(Symbol(:refused_on_the_device_, f))(s::Float64, x::V) = begin total = s * $f(x) end
     @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total)
 end
 

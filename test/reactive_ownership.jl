@@ -17,6 +17,15 @@ struct HoldsArray
     entries::Vector{Float64}
 end
 @kernel doubled_number(q::Float64) = begin twice = 2q end
+# Nodes that can hold themselves, directly or in what they hold.
+struct NodeWithChildren
+    children::Vector{NodeWithChildren}
+    entries::Vector{Float64}
+end
+struct NodeWithAnything
+    around::Vector{Any}
+    entries::Vector{Float64}
+end
 scaled_by(q) = y -> q .* y
 function test_reactive_ownership(make)
     head(v) = view(v, 1:2)
@@ -296,6 +305,27 @@ function test_reactive_ownership(make)
         bytes(destination, source) = @allocated copyto!(destination, source)
         bytes(destination, source); bytes(destination, source)
         @test bytes(destination, source) == 0
+    end
+    @testset "copyto! of $(name)" for (name, node) in (
+            ("a node among its own children", (n = NodeWithChildren(NodeWithChildren[], [3.0]); push!(n.children, n); n)),
+            ("a child that holds its parent", (n = NodeWithChildren(NodeWithChildren[], [3.0]); push!(n.children, NodeWithChildren([n], [1.0])); n)),
+            ("a node in a vector of anything", (n = NodeWithAnything([], [3.0]); push!(n.around, n); n)))
+        g = Graph()
+        n, h = value!(g, :n, typeof(node)), value!(g, :h, Vector{Float64})
+        y, z = value!(g, :y, Vector{Float64}), value!(g, :z, Float64)
+        add!(g, h => y, h -> 2 .* h)
+        add!(g, n => z, n -> sum(n.entries))
+        program = make(g; have = (n, h), want = (y, z))
+        source = program(node, [2.0])
+        destination = copy(source)
+        set!(source, h, [5.0])
+        copyto!(destination, source)
+        @test get!(destination, z) == 3.0 && get!(destination, y) == [10.0]
+        # An array of the destination is found in it.
+        push!(node.entries, 4.0)
+        set!(source, n, typeof(node)(getfield(node, 1), get!(destination, y)))
+        copyto!(destination, source)
+        @test get!(source, z) == get!(destination, z) == 10.0 && get!(destination, y) == [10.0]
     end
     @testset "copyto! of a value that is its input's array" begin
         g = Graph()

@@ -88,10 +88,15 @@ are recorded in the git history only.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: `max(a, b, c)`, `min` of three or
   more values and `log(b, x)`, also with dots. NumPy wrote the result into the third argument,
   or into `x`. In the JAX functions these calls raised an error. `log(2, x)` of `Float32`
-  numbers and `c = pi; c * x` are `Float32` now, as in Julia.
+  numbers is `Float32` now, as in Julia, and so is `c * x` after `c = pi` in the same function.
 - **Fixed, wrong results** of `jax_source`: in `a < f(v) < b`, Julia calls `f` before it reads
   `a`, and the module read `a` first. In the JAX functions, `sum(q for q in v; init = f(v))`
   took `v` from before the call of `f`, and `v[i:3] .= (i = 2; 0.0)` the new `i`.
+  `v[2:3] .= (v = a; 0.0)` stored into the new `v`. It stores into the old one in
+  `prepare_data` now, and is a `JAXEmissionError` in the JAX functions.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with a local function that reads a
+  vector which grows later, as `f = t -> maximum(v .- t); push!(v, 1.0); f(2.0)`, and with
+  `push!(v, (v = a; 2.0))`.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.

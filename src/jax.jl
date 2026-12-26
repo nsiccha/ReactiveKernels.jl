@@ -7177,6 +7177,8 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
             _jax_error("argument `", p, "` of anonymous function requires `", T, "`; got `",
                        S, "`", _jax_where(ctx))
     end
+    # The host has made a list of a captured vector that grew since.
+    captures = ctx.host === nothing ? f.captures : _PyVal[_jax_translation_only(a) ? a : _host_read(ctx, a) for a in f.captures]
     ctx.host !== nothing && _host_writes_arguments(ctx, f, args) &&
         return _host_function_call(ctx, f, Symbol[f.params; f.capture_names], f.body, f.source_module,
                                    _PyVal[args; f.captures]; source_captures = f.source_captures)
@@ -7185,7 +7187,7 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
     bound_args = _PyVal[_jax_translation_only(a) ? a : _jax_bind!(ctx, p, a)
                         for (p, a) in _zip(f.params, host_args)]
     locals = Dict{Symbol,_PyVal}()
-    for (n, v) in _zip(f.capture_names, f.captures)
+    for (n, v) in _zip(f.capture_names, captures)
         locals[n] = v
     end
     for (p, a) in _zip(f.params, bound_args)
@@ -8019,6 +8021,7 @@ function _jax_constant_real(ex)
     ex isa Expr && ex.head === :call || return nothing
     op, terms = ex.args[1], map(_jax_constant_real, ex.args[2:end])
     any(isnothing, terms) && return nothing
+    (op == :(jnp.float64) || op == :(np.float64)) && length(terms) == 1 && return only(terms)
     op === :- && length(terms) == 1 && return -only(terms)
     length(terms) == 2 && op in (:+, :-, :*, :/) || return nothing
     op === :+ ? +(terms...) : op === :- ? -(terms...) : op === :* ? *(terms...) : /(terms...)

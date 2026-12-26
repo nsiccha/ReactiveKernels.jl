@@ -668,6 +668,7 @@ function _host_named_arguments(source, names, callee, memo)
         a.args[end]
     end
     range(a) = Meta.isexpr(a, :call) && _jax_colon_name(a.args[1])
+    seen_through(f, a) = _jax_through_views(f, a, callee)
     bind!(bindings, a) = (push!(bindings, Expr(:(=), _jax_unused_name(symbols, _JAX_ARGUMENT_VALUE), a)); last(bindings).args[1])
     # `ex` with names for those of its operands that `needed` or a later one asks for.
     # `fused`: the operands of all the dotted calls in one loop.
@@ -679,8 +680,8 @@ function _host_named_arguments(source, names, callee, memo)
         # An index outside the brackets has no `end`.
         inside(a, at) = ex.head === :ref && at > 1 ? _jax_without_end(a, whole, at - 1, n) : a
         function name(a, late, wanted, at)
-            a isa Symbol && return !any(b -> b === a, kept) && any(b -> assigns(b, a) || grows(b, a), late) ? bind!(bindings, a) : a
-            lazy(a) && return _jax_generator_sources(b -> name(b, late, wanted, at), a)
+            a isa Symbol && return any(b -> assigns(b, a) || !(a in kept) && grows(b, a), late) ? bind!(bindings, a) : a
+            lazy(a) && return _jax_generator_sources(b -> seen_through(c -> name(c, late, wanted, at), b), a)
             made(a) && wanted || return a
             range(a) ? Expr(:call, a.args[1], Any[name(inside(b, at), late, wanted, at) for b in a.args[2:end]]...) : bind!(bindings, inside(a, at))
         end
@@ -711,41 +712,112 @@ function _host_named_arguments(source, names, callee, memo)
         longer = !isempty(positional) && any(g -> g === callee(f), _HOST_LENGTH_CHANGES) ? positional[1:1] : ()
         ordered(ex, needed; kept = Tuple(a for a in (written..., longer...) if a isa Symbol))
     end
-    # Whether `ex` may put another value into `root` in place of its part `whole`, as `rows[1] = q` for
-    # `rows[1]`. A function that gets `root` may, unless its source only stores deeper than that.
-    function replaces(ex, root, whole)
-        root isa Symbol && ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) || return false
-        number(i) = i isa Integer
-        apart(a) = Meta.isexpr(a, :ref, 2) && Meta.isexpr(whole, :ref, 2) && number(a.args[2]) && number(whole.args[2]) && a.args[2] != whole.args[2]
-        depth = _host_ref_depth(whole)[2]
-        (ex.head === :(=) || _jax_dotted_store(ex)) && stored_above(ex.args[1], root, depth) && !apart(ex.args[1]) && return true
-        if ex.head === :call
-            given = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
-            any(k -> k <= length(given) && given[k] === root && replaces_given(ex.args[1], k, depth), places(ex.args[1])) && return true
+    # Whether `ex` may put another value in place of `whole`, an entry `rows[1]` of a list, as
+    # `rows[1] = q` does, itself or in a function that gets `rows` or reads it around itself.
+    function replaces(ex, whole)
+        root, path = steps(whole)
+        root isa Symbol && replaced(ex, same_list!(Set{Symbol}((root,)), assigned), path, (; callee, bodies, assigned, names), Set{Any}())
+    end
+    # `rows` and `[1, 2]` of `rows[1][2]`, `nothing` for an index whose number is not known here.
+    fixed(i, assigned, names) = i isa Integer ? i :
+        i isa Symbol && !(i in names) && length(get(assigned, i, ())) == 1 && only(assigned[i]) isa Integer ? only(assigned[i]) : nothing
+    function steps(ex, assigned = assigned, names = names)
+        path = Any[]
+        while Meta.isexpr(ex, :ref)
+            pushfirst!(path, length(ex.args) == 2 ? fixed(ex.args[2], assigned, names) : nothing)
+            ex = ex.args[1]
         end
-        any(a -> replaces(a, root, whole), ex.args)
+        ex, path
     end
-    stored_above(target, root, depth) = Meta.isexpr(target, :tuple) ? any(t -> stored_above(t, root, depth), target.args) :
-        ((s, n) = _host_ref_depth(target); s === root && n <= depth)
-    function replaces_given(head, k, depth)
-        f = callee(head)
-        sources = head isa Symbol && haskey(bodies, head) ? Any[(params.args, body) for (params, body) in bodies[head] if Meta.isexpr(params, :tuple)] :
-            Meta.isexpr(head, (:->, :function), 2) && Meta.isexpr(head.args[1], :tuple) ? Any[(head.args[1].args, head.args[2])] :
-            f isa Union{_JaxLambda,_HostLocalFunction} ? Any[(f.params, f.body)] :
-            f isa Function ? Any[(names, body) for (names, body) in _jax_recorded_sources(f)] : Any[]
-        isempty(sources) || any(((names, body),) -> !(k <= length(names) && names[k] isa Symbol) || hands_on(body, names[k], depth), sources)
+    # With the other names that `values` gives the same list: `other = rows`.
+    function same_list!(roots, values)
+        while true
+            n = length(roots)
+            for (name, list) in values, v in list
+                v isa Symbol && (name in roots || v in roots) && push!(roots, name, v)
+            end
+            length(roots) == n && return roots
+        end
     end
-    # Whether `ex` stores above `depth` indices into `s`, or gives `s` to another function or name.
-    hands_on(ex, s, depth) = ex === s || ex isa Expr && !(ex.head in (:quote, :inert)) &&
-        (ex.head === :ref ? ex.args[1] !== s && hands_on(ex.args[1], s, depth) || any(a -> hands_on(a, s, depth), ex.args[2:end]) :
-         (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head) || _jax_dotted_store(ex)) && stored_above(ex.args[1], s, depth) ||
-         any(a -> hands_on(a, s, depth), ex.head === :call && any(g -> g === callee(ex.args[1]), _HOST_READERS) ? Any[] : ex.args))
+    # `place`: the functions and values that names have where `ex` stands.
+    function replaced(ex, roots, path, place, seen)
+        isempty(roots) && return false
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+        again(a) = replaced(a, roots, path, place, seen)
+        # The body of a function, where `inner` are the names that it has for the list.
+        function within(params, body, inner)
+            inner = same_list!(union(inner, setdiff(roots, _jax_binder_names!(Set{Symbol}(), params))),
+                               _jax_named_values!(Dict{Symbol,Vector{Any}}(), body))
+            key = (objectid(body), inner)
+            key in seen && return false
+            push!(seen, key)
+            replaced(body, inner, path, place, seen)
+        end
+        ex.head in (:->, :function) && return length(ex.args) == 2 && within(ex.args[1], ex.args[2], Set{Symbol}())
+        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head) || _jax_dotted_store(ex)) && length(ex.args) == 2
+            _any_of(t -> stored_above(t, roots, path, _jax_dotted_store(ex), place), Meta.isexpr(ex.args[1], :tuple) ? ex.args[1].args : ex.args[1:1]) &&
+                return true
+        elseif ex.head === :call && !_host_dot_call(ex)
+            head, given = ex.args[1], filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
+            local bodies = place.bodies
+            f = place.callee(head)
+            at = findall(a -> a isa Symbol && a in roots, given)
+            option(a) = a isa Symbol ? a : a.args[2]
+            named = Symbol[a isa Symbol ? a : a.args[1] for a in keywords(ex) if option(a) isa Symbol && option(a) in roots]
+            inner(params) = Set{Symbol}([Symbol[params[k] for k in at if k <= length(params) && params[k] isa Symbol]; named])
+            functions = head isa Symbol && haskey(bodies, head) ? bodies[head] :
+                Meta.isexpr(head, (:->, :function), 2) ? [(head.args[1], head.args[2])] : ()
+            if !isempty(functions)
+                _any_of(((params, body),) -> within(params, body, inner(_jax_parameters(params))), functions) && return true
+            elseif f isa Union{_JaxLambda,_HostLocalFunction}
+                within(Expr(:tuple, f.params...), f.body, inner(f.params)) && return true
+            elseif !isempty(at) || !isempty(named)
+                sources = f isa Function ? collect(_jax_recorded_sources(f)) : Any[]
+                f isa Type || _any_of(g -> g === f, _HOST_READERS) || _any_of(g -> g === f, (push!, append!, sizehint!)) ||
+                    !isempty(sources) && !_any_of(s -> replaced_in(f, s, inner(collect(Any, s[1])), length(at) + length(named), path, seen), sources) ||
+                    isempty(sources) && f isa Function && isempty(places(head)) || return true
+            end
+            # A function that the call is given.
+            _any_of(a -> a isa Symbol && haskey(bodies, a) && _any_of(((params, body),) -> within(params, body, Set{Symbol}()), bodies[a]), given) &&
+                return true
+            # The list within a tuple or another list, for a call that writes.
+            _any_of(a -> Meta.isexpr(a, (:tuple, :vect)) && _any_of(b -> b isa Symbol && b in roots, a.args), given) && effects(ex) && return true
+        end
+        _any_of(again, _jax_tuple_items(ex))
+    end
+    # In a recorded source of `f`, which has the names `own` for the list that `count` arguments are.
+    function replaced_in(f, (names, body, mod, _, captures), own, count, path, seen)
+        length(own) < count && return true
+        values = _jax_named_values!(Dict{Symbol,Vector{Any}}(), body)
+        own = same_list!(own, values)
+        (f, own) in seen && return false
+        push!(seen, (f, own))
+        inside = Dict{Symbol,Vector{Any}}()
+        _host_each_function((name, params, b) -> push!(get!(() -> Any[], inside, name), (params, b)), body)
+        replaced(body, own, path, (; callee = _jax_source_callee(mod, captures), bodies = inside, assigned = values, names), seen)
+    end
+    # Whether a store into `target` replaces what is at `path`. `rows[1] .= a` fills the row that is there.
+    function stored_above(target, roots, path, dotted, place)
+        root, own = steps(target, place.assigned, place.names)
+        n = length(own)
+        root in roots && n <= length(path) && !(dotted && n == length(path) && n > 0 && last(own) !== nothing) &&
+            _all_of(k -> own[k] === nothing || path[k] === nothing || own[k] == path[k], 1:n)
+    end
     # What is written to: its indices are operands, and it is no value itself.
     target(ex) = Meta.isexpr(ex, (:ref, :tuple, :., :(::))) ? with_args(ex, map(target, ex.args)) : walk(ex)
     # Julia takes the right side of `v[i] = a` first, and the index of `v[i] += a` and `v[i] .= a`.
     # It takes `rows[i]` before `a` in `rows[i][end] = a` too.
     function store(ex)
         left, value = ex.args
+        # `v .= (v = a; 1.0)` and `v[1:2] .= (v = a; 1.0)` store into the array that `v` was before.
+        root = first(steps(left))
+        if startswith(String(ex.head), '.') && root isa Symbol && assigns(value, root)
+            before = Any[]
+            kept = bind!(before, root)
+            under(a) = a === root ? kept : Expr(:ref, under(a.args[1]), a.args[2:end]...)
+            stored = store(Expr(ex.head, under(left), value))
+            return Expr(:block, before..., (Meta.isexpr(stored, :block) ? stored.args : Any[stored])...)
+        end
         Meta.isexpr(left, :ref) || return ex
         moving(a) = effects(a) || assigns_any(a)
         moving(left) || moving(value) || return ex
@@ -778,7 +850,8 @@ function _host_named_arguments(source, names, callee, memo)
             end
             whole = Expr(:ref, whole, indices...)
             # `rows[1][2] += a` stores into the row that is there before `a`, which may put another one there.
-            l == length(levels) - 1 && (updated || !isempty(early)) && replaces(value, levels[1].args[1], whole) && (whole = bind!(bindings, whole))
+            (l == length(levels) - 1 && (!plain || !isempty(early)) || l == length(levels) && startswith(head, '.') && last(last(steps(whole))) !== nothing) &&
+                replaces(value, whole) && (whole = bind!(bindings, whole))
         end
         left = whole
         if updated && moving(value)
@@ -1428,6 +1501,8 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
         if haskey(ctx.locals, s)
             v = ctx.locals[s]
             _jax_translation_only(v) && continue
+            # `c = pi` and another number in a later pass: one text reads both.
+            v.origin isa _JaxIrrational && (v = ctx.locals[s] = _jax_rounded(v))
             if s in nested
                 _host_own_deep!(ctx, s)
             elseif s in written && !(v.T isa Type && v.T <: AbstractDict)
