@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.13
+
+- **New:** `hmm_logdensity` and `hmm_log_weights_logdensity` in a plate
+  can share one transition matrix across nonempty series of different
+  lengths. Each series starts with the supplied initial weights.
+
 ## 0.1.12
 
 - **Fixed:** `flatppl_source` translates `floatmin(Float64)` inside a conditional.

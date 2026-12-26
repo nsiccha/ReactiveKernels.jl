@@ -5595,6 +5595,55 @@ end
 @kernel log_law(E::M, A::M, p::V) = begin
     out = Laws.hmm_log_weights_logdensity(E, log.(A), log.(p))
 end
+
+@kernel paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
+@kernel logpaths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_log_weights_logdensity(E, A, p)
+    end
+end
+@kernel two_paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        a = -0.5 .* abs2.(v .- mu[1])
+        b = -0.5 .* abs2.(v .- mu[2])
+        Laws.hmm_logdensity(hcat(a, b), A, p)
+    end
+end
+function groups(lengths, k, zero, in_logs)
+    y = [sin.(1.0:n) .+ i / 5 for (i, n) in enumerate(lengths)]
+    mu = collect(1:k) ./ k
+    A = [1.0 + i + j^2 for i in 1:k, j in 1:k]
+    zero && k > 1 && (A[1, 2] = 0.0)
+    A ./= sum(A; dims=2)
+    p = fill(1.0 / k, k)
+    in_logs ? (; y, mu, A=log.(A), p=log.(p)) : (; y, mu, A, p)
+end
+@testset "A hidden Markov law starts afresh for each series" begin
+    for k in (paths, logpaths, two_paths)
+        texts = String[]
+        for (lens, states) in (([1], 1), ([2, 2, 2], 2), ([3, 1, 2], 3), ([1, 4], 2)), zero in (false, true)
+            k === two_paths && states != 2 && continue
+            d = groups(lens, states, zero, k === logpaths)
+            src = emit(k, d)
+            result = evaluate(src, (; d..., y=RK.flatppl_segments(d.y)))
+            @test src.dims == (length(lens),)
+            @test result ≈ native(k, d)
+            push!(texts, src.text)
+        end
+        @test allequal(texts)
+    end
+    d = groups([2, 3], 2, false, false)
+    @test_throws ArgumentError emit(paths, (; d..., A=ones(3, 2)))
+    @test_throws ArgumentError emit(paths, (; d..., mu=[1., 2., 3.]))
+    @test_throws ArgumentError emit(paths, (; d..., y=[Float64[], [1.0]]))
+end
+
 # The recursion as a model writes it: the first entry starts it, and a step
 # returns the weights of the states and their sum.
 @kernel own_law(y::V, mu::V, logA::M, logp::V) = begin

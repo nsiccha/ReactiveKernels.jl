@@ -333,6 +333,7 @@ include("flatppl_records.jl")
 include("flatppl_statements.jl")
 include("flatppl_matrices.jl")
 include("flatppl_cells.jl")
+include("flatppl_cell_scans.jl")
 include("flatppl_history.jl")
 include("flatppl_folds.jl")
 include("flatppl_reads.jl")
@@ -608,6 +609,15 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
     any(is_group, args) && return group_call!(ctx, f, args, broadcast)
     is_copy(f) && !broadcast && length(args) == 1 && return copied!(ctx, f, only(args))
+    if any(x -> x isa StepRows, args)
+        !broadcast && f in (getindex, RK._readonly_gather) && length(args) == 3 || throw(NeedsWholeCell())
+        return matrix_index(args...)
+    end
+    if ctx.columns && ctx.row_scans && (any(x -> x isa CellRows, args) ||
+       any(is_real_cell_vector, args) && (broadcast ? any(x -> x isa MatrixTerm, args) :
+                                        f === hcat || f === RK._native_hcat))
+        return row_call!(ctx, f, args, broadcast)
+    end
     if ctx.columns && f === eachindex && !broadcast && length(args) == 1 &&
        !(only(args) isa Union{BlockColumn,CellPositions}) && is_cell_vector(only(args))
         return cell_positions(ctx, cell_layout(ctx, only(args)), 1, Base.OneTo{Int})
@@ -1362,7 +1372,7 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
         elseif f in (isa, typeof, ndims) && length(ex.args) == (f === isa ? 3 : 2) && is_named(ex.args[2], env)
             # Neither does the type of a value, which can also be a matrix.
             return type_query(ctx, f, lower.(ex.args[2:end]))
-        elseif active === nothing && any(x -> x isa Symbol && get(env, x, nothing) isa MatrixTerm, ex.args[2:end])
+        elseif active === nothing && any(x -> x isa Symbol && get(env, x, nothing) isa Union{MatrixTerm,CellRows}, ex.args[2:end])
             # Julia always makes this call, so it can take whole matrices.
             return lower(ex)
         end
@@ -1557,7 +1567,7 @@ function expr!(ctx, ex, env, mod, captures)
         dotted = is_broadcasted(f) && dotted_square(ex.args)
         if dotted || literal_square(f, ex)
             x = lower(ex.args[end-1])
-            dotted && (x isa MatrixTerm || is_cell_vector(x)) ||
+            dotted && (x isa Union{MatrixTerm,CellRows} || is_cell_vector(x)) ||
                 x isa Term && x.element === Float64 && (dotted || x.n === nothing || x.mapped) ||
                 unsupported("non-real square")
             return call!(ctx, *, (x,x); broadcast=dotted)
@@ -1694,7 +1704,8 @@ function step_range!(ctx, start, stop)
     rename(series, "ctx.$(first(scope.passed[slot]))")
 end
 
-function scan!(ctx, op, step, args)
+function scan!(ctx, op, step, args; rows=nothing)
+    ctx.columns && return row_scan!(ctx, op, step, args)
     RK._scan_has_history(op) && return history_scan!(ctx, op, step, args)
     shared = RK._scan_shared_parameters(op)
     all(j -> args[j] isa Union{Term,Function} || (j in shared ? args[j] isa Union{Group,MatrixTerm} :
@@ -1721,11 +1732,11 @@ function scan!(ctx, op, step, args)
     end
     # A FlatPPL scan consumes one axis. Multiple series share an index
     # and keep the original arrays in the context, in argument order.
-    indexed = length(iterated) > 1 || xs isa MatrixSlices
+    indexed = length(iterated) > 1 || xs isa MatrixSlices || rows !== nothing
     columns = filter(j -> !(args[j] isa Union{Function,Group}), indexed ? (2:length(args)) : shared)
     series = indexed ? "indicesof($xs)" : xs.code
     inner = local_context(ctx)
-    params = Any[firstarg]
+    params = Any[rows === nothing ? firstarg : restarted(firstarg)]
     passed = Pair{String,Any}[]
     for j in 2:length(args)
         a = args[j]
@@ -1734,6 +1745,11 @@ function scan!(ctx, op, step, args)
                       a isa MatrixSlices ? series_arg(a, item) :
                       a isa MatrixTerm ? MatrixTerm("ctx.arg$j", a.rows, a.cols, a.julia_type, nothing) :
                       j in shared ? formal_arg(ctx, inner, a, "ctx.arg$j") : step_arg(ctx, inner, a, item))
+    end
+    if rows !== nothing
+        for j in rows
+            params[j] = StepRows(params[j], params[2])
+        end
     end
     if !haskey(ctx, :cell)
         outer = IdDict{Term,Term}()
@@ -1772,6 +1788,7 @@ function scan!(ctx, op, step, args)
              apart ? "record(carry = $state, value = $output)" : state
     name = "$(ctx.name)_step$(length(ctx.definitions)+1)"
     context = ["arg$j = $(args[j])" for j in columns]
+    rows === nothing || push!(context, "seed = $seed")
     append!(context, "$f = $x" for (f, x) in read_fields(passed, "ctx", ["$result"; ctx.definitions[before+1:end]]))
     formal = isempty(context) ? "" : ", ctx"
     actual = isempty(context) ? "" : ", record($(join(context, ", ")))"
@@ -2034,7 +2051,7 @@ cell_axis(x::SegmentItems) = cell_axis(x.column)
 cell_axis(x) = unsupported("a cell with the same value for every block")
 
 # A plate as one expression, in which a column stands for the scalars of all cells.
-function column_plate!(ctx, r, args, shared)
+function column_plate!(ctx, r, args, shared, body=RK.plate_body(r))
     if any(is_cell_vector, args)
         return inner_cells!(ctx, r, args, shared)
     end
@@ -2077,7 +2094,7 @@ function column_plate!(ctx, r, args, shared)
         mapped(x, !(j in shared))
     end
     n = axis(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
-    y = only(body!(ctx, RK.plate_body(r), cell))
+    y = only(body!(ctx, body, cell))
     y isa SegmentItems && (y = cell_values!(ctx, y))
     if y isa Union{BlockColumn,CellValues}
         grid === nothing && y.mapped && y.n == n || unsupported("cell result axis")
@@ -2113,8 +2130,11 @@ function recipe!(ctx, @nospecialize(r), @nospecialize(args))
             y isa Term && y.mapped || unsupported("scan column projection")
             return mapped(y, false)
         end
-        body = RK.plate_body(r)
-        if any(x -> x isa Series, args) || any(reads_whole_cell, body.recipes)
+        # A cell can have a history-free producer for the same result,
+        # just like a kernel called outside the plate.
+        body = expressible(RK.plate_body(r))
+        scans = any(reads_whole_cell, body.recipes)
+        if any(x -> x isa Series, args) || scans && !any(x -> x isa Term && x.element === Vector{Float64}, args)
             return scan_plate!(ctx, body, args, shared)
         end
         # Most cells are one expression over the columns of all cells. A cell that
@@ -2122,15 +2142,16 @@ function recipe!(ctx, @nospecialize(r), @nospecialize(args))
         saved = saved_state(ctx)
         positions = Ref(false)
         reason = try
-            return column_plate!(merge(ctx, (; columns=true, positions)), r, args, shared)
+            inner = merge(ctx, (; columns=true, positions, row_scans=scans))
+            return column_plate!(inner, r, args, shared, body)
         catch e
             # A range such as 1:length(v) differs in length between the cells. If the
             # columns cannot express its use, a function can for cells of one length.
-            e isa NeedsWholeCell || is_refusal(e) && positions[] || rethrow()
+            e isa NeedsWholeCell || is_refusal(e) && (scans || positions[]) || rethrow()
             restore!(ctx, saved)
             e
         end
-        reason isa NeedsWholeCell && return scan_plate!(ctx, body, args, shared)
+        (scans || reason isa NeedsWholeCell) && return scan_plate!(ctx, body, args, shared)
         try
             return scan_plate!(ctx, body, args, shared)
         catch e
@@ -2316,6 +2337,8 @@ Base.@kwdef struct Context
     emitted::Dict{Symbol,String} = Dict{Symbol,String}()
     layouts::IdDict{Term,CellLayout} = IdDict{Term,CellLayout}()
     literals::Bool = false
+    # Whether a scan in a plate may need the rows of each cell's matrix.
+    row_scans::Bool = false
     # Whether a plate is being written as one expression over its columns.
     columns::Bool = false
     # There, whether a cell's range of positions stopped that.
