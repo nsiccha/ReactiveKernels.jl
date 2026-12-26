@@ -205,8 +205,10 @@ end
 @kernel _seig_upper_loss(q::Vector{Float64}, X::Matrix{Float64}) = begin
     S::Matrix{Float64} = triu(X .* q[1]) + X
     R::Vector{Float64} = rk_symmetric_eigvals(S)
-    Q::Matrix{Float64} = rk_symmetric_eigvecs(S)
     values::Float64 = sum(R .* [1.0, 2.0, 4.0])
+    # `S` keeps its eigenvectors: read as symmetric it is `(1 + q) * X`. These turn.
+    P::Matrix{Float64} = triu(X .* q[1], 1) + X
+    Q::Matrix{Float64} = rk_symmetric_eigvecs(P)
     vectors::Float64 = sum((Q .^ 2) * [1.0, 2.0, 4.0] .* [3.0, 1.0, 2.0])
 end
 
