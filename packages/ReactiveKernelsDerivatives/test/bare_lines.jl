@@ -18,6 +18,11 @@ const LINES = quote
     Base.size(p::Ones) = (p.n,)
     Base.getindex(::Ones, ::Int) = 1.0
     LinearAlgebra.dot(::Ones, x::Vector{Float64}) = 3sum(x)
+    LinearAlgebra.dot(x::Vector{Float64}, ::Ones) = 3sum(x)
+    Base.:+(::Int, ::Five) = 100.0
+    # The reverse of the first writes a `dot`. In a loop the second makes a `Float64` of a counter that is an `Int`.
+    scaled(q, p, y) = sum(abs2.(y .- q .* p))
+    beside_a_counter(q, c, v) = q * (c + v)
     twice(q) = 2q
     side(q, r, v) = hypot(q, r + v)
     @kernel plus(q::Float64, v::Five) = begin
@@ -143,6 +148,29 @@ end
 @kernel in_a_branch(q::Float64, v::Elsewhere.Five) = begin
     lp::Float64 = q > 0 ? more(q, v) : 0.5 * q
 end
+@kernel own_dot_behind(q::Float64, p::Elsewhere.Ones, y::Vector{Float64}) = begin
+    lp::Float64 = 1.0 * Elsewhere.scaled(q, p, y)
+end
+@kernel own_dot_behind_a_branch(q::Float64, p::Elsewhere.Ones, y::Vector{Float64}) = begin
+    lp::Float64 = q > 0 ? Elsewhere.scaled(q, p, y) : 1.0 * q
+end
+@kernel own_plus_behind(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = begin
+        s = 0.0
+        c = 0
+        for k in 1:2
+            s += Elsewhere.beside_a_counter(q, c, v)
+            c += 0.5
+        end
+        s
+    end
+end
+# The function is of this package, and its method for `Five` of the other one.
+function added end
+Core.eval(Elsewhere, :((::$(typeof(added)))(q, v::Five) = q + v))
+@kernel by_a_method_of_the_other(q::Float64, v::Elsewhere.Five) = begin
+    lp::Float64 = 1.0 * added(q, v)
+end
 @kernel side_by_a_function(q::Float64, r::Float64, v::Elsewhere.Five) = begin
     lp::Float64 = 2.0 * Elsewhere.side(q, r, v)
 end
@@ -194,6 +222,15 @@ end
     @test gradient(Between.of_a_law, 3.0, Elsewhere.Five()) == (12.0, 4.0)
     @test gradient(Between.of_a_dotted_law, [3.0, 4.0], Elsewhere.Five()) == (28.0, [4.0, 4.0])
     @test gradient(Between.of_two_modules, 3.0, Elsewhere.Five(), Between.Three()) == (60.0, 20.0)
+end
+
+# The reverse is written, and the types in a loop are compared, when the function of the other package is closed again.
+@testset "a method of another package counts to the end of the kernel" begin
+    for k in (Between.own_dot_behind, Between.own_dot_behind_a_branch)
+        @test gradient(k, 2.0, Elsewhere.Ones(2), [5.0, 6.0]) == (25.0, -14.0)
+    end
+    @test_throws "its passes compute with different types" gradient_kernel(Between.own_plus_behind; active = :q, want = :lp)
+    @test gradient(Between.by_a_method_of_the_other, 3.0, Elsewhere.Five()) == (6.0, 2.0)
 end
 
 @testset "the gradient of a gradient" begin

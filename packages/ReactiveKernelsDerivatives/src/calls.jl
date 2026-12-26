@@ -87,6 +87,7 @@ function opened!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool)
 end
 
 function opened_body!(b::Builder, f, source, args, types)
+    reads_on_in!(b, Any[source.module_])
     names = Dict{Symbol,Any}(zip(source.names, args))
     if source.trailing !== nothing
         whole, rest = source.trailing
@@ -124,7 +125,8 @@ function called_kernel!(b::Builder, p::Plan, head, args::Vector{Any})
             ", not a ", atom_type(b, a))
         values[canon_id(p.graph, v.id)] = a
     end
-    in_called_lines(() -> foreach(r -> recipe!(b, p, values, r), p.recipes), b, line_modules!(Any[], p.recipes))
+    reads_on_in!(b, line_modules!(Any[], p.recipes))
+    foreach(r -> recipe!(b, p, values, r), p.recipes)
     values[canon_id(p.graph, only(p.want).id)]
 end
 

@@ -59,12 +59,16 @@ end
 
 kernel_around(b::Builder) = get(() -> CodeAround([b.mod], [Base.moduleroot(b.mod)]), task_local_storage(), AUTHORS)::CodeAround
 """
-Do `write` with lines out of the modules `found` that a line calls, as those of a kernel. They are the
-author's too, and so is what stands outside, whose values they are given.
+From here on code out of the modules `found` is taken apart, that of a function, a kernel or a law which a line
+calls. It is the author's too, and stays so to the end of the kernel: what the reverse writes, and whether a
+value keeps its type in a loop, is asked when that code is closed again.
 """
-function in_called_lines(write, b::Builder, found)
-    outside, inside = kernel_around(b), authors_of(found)
-    task_local_storage(write, AUTHORS, CodeAround(union(outside.modules, inside.modules), union(outside.kernel, inside.kernel)))
+function reads_on_in!(b::Builder, found)
+    mine = filter(m -> m === nothing || !by_convention(m) && !is_known_package(Base.moduleroot(m)), found)
+    haskey(task_local_storage(), AUTHORS) && (isempty(found) || !isempty(mine)) || return
+    around, inside = kernel_around(b), authors_of(mine)
+    task_local_storage(AUTHORS, CodeAround(union(around.modules, inside.modules), union(around.kernel, inside.kernel)))
+    nothing
 end
 
 "Where the statement that is written stands: in the kernel, and in the functions it is in."
