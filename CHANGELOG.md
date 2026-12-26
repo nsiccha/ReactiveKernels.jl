@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.373
+
+- `jax_source` can now emit a kernel that uses the result of a dotted
+  `@traceable` call more than once in a broadcast such as
+  `w = f.(x)` followed by `ifelse.(x .> 0, w, w .* x)`. It could mistake
+  the last argument for a write into `w` and run out of stack trying
+  to order the arguments.
+
 ## 0.2.372
 
 - `data_split` now prepares data-only matrices built from the fields of a
