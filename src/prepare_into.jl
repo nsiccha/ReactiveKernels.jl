@@ -332,8 +332,11 @@ function _prepare_into(k::PreparedKernel, bound, exemplars)
         map(valtype, k.inputs)
     end
     lowering = ext === nothing ? nothing : _into_lowering(k, direct, types, ext.cache_apply!)
-    lowering isa _IntoJoined ? _IntoWriter(direct, bound, nothing, lowering) :
-                               _IntoWriter(direct, bound, lowering, nothing)
+    # A joined writer already handles the direct write. Its fallback needs
+    # the complete ordinary result, including for a destination whose copyto!
+    # accepts an array but cannot store individual broadcast entries.
+    lowering isa _IntoJoined && return _IntoWriter(k, bound, nothing, lowering)
+    _IntoWriter(direct, bound, lowering, nothing)
 end
 
 @inline function (callable::_KernelSignatureCallable{<:_IntoWriter})(
