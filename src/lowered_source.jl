@@ -137,7 +137,19 @@ end
 # `for y in ys, x in xs` first copies `y` for its pass. `_lowered_loops` finds
 # these loops in `code`, each by the statement that enters its first pass:
 # `given` is `%p`, `item` reads `x`, `state` reads `%t`, `first:next - 1` is one
-# pass and `next:last` goes to the next one.
+# pass and `next:last` goes to the next one. `own` are the statements that the
+# loop's source does not have, and `slots` the variables that only they use.
+#
+# `@simd for x in xs … end` is such a loop with another one in it, a `while`
+# that counts and whose jump back has a mark:
+#
+#     r = %xs;  for j in Base.simd_outer_range(r)
+#         n = Base.simd_inner_length(r, j)
+#         if zero(n) < n;  i = zero(n)
+#             while i < n;  x = Base.simd_index(r, j, i);  …;  i += 1;  $(Expr(:loopinfo, …));  end
+#
+# `_lowered_simd` reads the two as `for x in r`, one of the orders that `@simd`
+# allows. Any other `while` stays refused.
 #
 # It gives the variable's number where a pass sets a name that has to be set in
 # front of the loop, and `nothing` where a reachable jump goes back in any other way, a
@@ -166,11 +178,15 @@ function _lowered_loops(code, reachable, sparams, nargs)
     reads_part(st, p, part) = called(st) === getfield && length(st.args) == 3 &&
         st.args[2] === ssa(p) && st.args[3] === part
     jump(st) = st isa Core.GotoNode ? Int(st.label) : st isa Core.GotoIfNot ? Int(st.dest) : 0
-    loops = Dict{Int,Any}()
+    loops, counted = Dict{Int,Any}(), Int[]
     for k in reachable
         _lowered_handler(code[k]) && return nothing
         first = jump(code[k])
         0 < first <= k || continue
+        if k > 1 && Meta.isexpr(code[k - 1], :loopinfo) && code[k - 1].args[1] === Symbol("julia.simdloop")
+            push!(counted, k)
+            continue
+        end
         code[k] isa Core.GotoNode && first > 1 && !haskey(loops, first - 1) || return nothing
         enter, again = step(first - 1), step(k - 1)
         (enter === nothing || again === nothing) && return nothing
@@ -192,13 +208,19 @@ function _lowered_loops(code, reachable, sparams, nargs)
                                        view(code, first:given - 1)) && return nothing
         given + 1 < state < again.from && reads_part(code[state], given, 2) || return nothing
         reads_part(Meta.isexpr(item, :(=)) ? item.args[2] : item, given, 1) || return nothing
-        loops[first - 1] = (; over = enter.args[1], enter.slot, enter.from, first, given, item = given + 1,
-                            state, next = again.from, last = k, enter.exit)
+        own = BitSet(Iterators.flatten((enter.from:first - 1, given:given + 1, state, again.from:k)))
+        loops[first - 1] = (; over = enter.args[1], slots = [enter.slot], first, given, item = given + 1,
+                            next = again.from, last = k, enter.exit, own)
+    end
+    for k in counted
+        at = findfirst(l -> l.next == k + 1, loops)
+        both = at === nothing ? nothing : _lowered_simd(code, loops[at], Int(jump(code[k])), k, sparams)
+        both === nothing && return nothing
+        loops[at] = both
     end
 
-    # The statements of a loop that its source does not have, and the loops
-    # that statement `i` is in a pass of.
-    own(l, i) = l.from <= i < l.first || i in (l.given, l.state) || l.next <= i <= l.last
+    # The statements that only the loop has, and the loops that statement `i` is in a pass of.
+    own(l, i) = i in l.own && i != l.item
     passes(i) = BitSet(k for (k, l) in loops if l.first <= i < l.next)
     mentions(x, y) = x === y || x isa Expr && any(a -> mentions(a, y), x.args) ||
         x isa Core.GotoIfNot && mentions(x.cond, y) ||
@@ -209,9 +231,9 @@ function _lowered_loops(code, reachable, sparams, nargs)
         # Each pass runs to its end, and nothing enters one from elsewhere.
         inside && st isa Core.ReturnNode && return nothing
         to == 0 || (inside ? l.first < to <= l.next : !(l.first <= to <= l.last)) || return nothing
-        mentions(st, l.slot) && return nothing
-        any(j -> own(l, j) && !(i == l.item && j == l.given) && mentions(st, ssa(j)), l.from:l.last) &&
-            return nothing
+        i == l.item && continue
+        any(slot -> mentions(st, slot), l.slots) && return nothing
+        any(j -> j != l.item && mentions(st, ssa(j)), l.own) && return nothing
     end
     # Where each variable is set, and where it is set, read or declared: where a
     # variable may be read before it is set, a `NewvarNode` stands in its scope.
@@ -225,7 +247,7 @@ function _lowered_loops(code, reachable, sparams, nargs)
         Meta.isexpr(code[i], :(=)) && code[i].args[1] isa Core.SlotNumber &&
             push!(get!(Vector{BitSet}, set_in, code[i].args[1].id), passes(i))
     end
-    machinery = Set(l.slot.id for l in values(loops))
+    machinery = Set(slot.id for l in values(loops) for slot in l.slots)
     for (id, places) in set_in
         (id in machinery || all(isempty, places)) && continue
         # Set in the innermost scope that it is seen in, or an argument. If not, `id`: the
@@ -238,6 +260,54 @@ function _lowered_loops(code, reachable, sparams, nargs)
             all(in_these -> k in in_these, seen_in[item.args[1].id])) && return nothing
     end
     loops
+end
+
+# The loop `l` over `Base.simd_outer_range(r)` and the `while` in it, whose test starts at `test`
+# and whose jump back is at `back`, as one loop over `r`; `nothing` if a step is not that of `@simd`.
+function _lowered_simd(code, l, test, back, sparams)
+    # What is computed at `x`, with the steps before it, `parts`, written into it.
+    parts = BitSet()
+    function written(x)
+        x isa Core.SSAValue && return (push!(parts, x.id); written(code[x.id]))
+        known = x isa Core.SlotNumber ? nothing : _lowered_constant(x, sparams)
+        known === nothing || return something(known)
+        Meta.isexpr(x, :call) || return x
+        args = Any[written(a) for a in x.args]
+        args[1] === Base.getproperty && length(args) == 3 && args[2] isa Module && args[3] isa Symbol &&
+            isdefined(args[2], args[3]) && isconst(args[2], args[3]) && return getglobal(args[2], args[3])
+        Expr(:call, args...)
+    end
+    sets(i) = Meta.isexpr(code[i], :(=)) && code[i].args[1] isa Core.SlotNumber
+    call(f, args...) = Expr(:call, f, args...)
+    over = written(l.over)
+    Meta.isexpr(over, :call, 2) && over.args[1] === Base.simd_outer_range && over.args[2] isa Core.SlotNumber &&
+        sets(l.item) || return nothing
+    r, j = over.args[2], code[l.item].args[1]
+    # In front of the body: what is set, and the two tests, in this order.
+    steps = Int[]
+    i = l.item + 1
+    while length(steps) < 5
+        i < back - 2 || return nothing
+        st = code[i]
+        (sets(i) || st isa Core.GotoIfNot || Meta.isexpr(st, :call) && written(st) isa Expr &&
+            written(st).args[1] === Base.simd_index) && push!(steps, i)
+        st isa Core.GotoNode && return nothing
+        i += 1
+    end
+    count, some, start, more, item = steps
+    sets(count) && sets(start) || return nothing
+    n, k = code[count].args[1], code[start].args[1]
+    leaves(i, condition) = code[i] isa Core.GotoIfNot && Int(code[i].dest) == back + 1 && written(code[i].cond) == condition
+    next = back - 2
+    written(code[count].args[2]) == call(Base.simd_inner_length, r, j) && leaves(some, call(<, call(zero, n), n)) &&
+        written(code[start].args[2]) == call(zero, n) && start < test <= more && leaves(more, call(<, k, n)) &&
+        written(sets(item) ? code[item].args[2] : code[item]) == call(Base.simd_index, r, j, k) &&
+        sets(next) && code[next].args[1] == k && written(code[next].args[2]) == call(+, k, 1) || return nothing
+    allunique((r, j, n, k)) || return nothing
+    # All else there is a part of these.
+    all(i -> !(code[i] isa Expr) || i in l.own || i in steps || i in parts, l.first:item) || return nothing
+    own = union(l.own, l.over.id, l.first:item, next:back)
+    (; l..., over = r, slots = [l.slots; j; n; k], item, next, own)
 end
 
 """
@@ -309,7 +379,7 @@ function _lowered_source(f, types; loops::Bool = false)
     if !isempty(fors)
         code = copy(code)
         for (k, l) in fors
-            foreach(i -> code[i] = nothing, Iterators.flatten((l.from:l.first - 1, l.given:l.item, l.state, l.next:l.last)))
+            foreach(i -> code[i] = nothing, l.own)
         end
         for (k, l) in fors
             code[k] = Expr(:for, l.over)
