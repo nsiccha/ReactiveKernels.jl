@@ -77,6 +77,17 @@ function with_keywords!(b::Builder, f, head, args::Vector{Any}, names, values, d
         refuse("the call of `", head, "` with keyword arguments")
     apply!(b, Core.kwcall, GlobalRef(Core, :kwcall), Any[Parts(values, names), f, args...], false)
 end
+"""
+The law that `kwcall(t, normal)` makes, or `nothing` for another call. Julia 1.12 and later read a global such as `normal`
+before the call, so `normal(; location = m)` in a function comes with its keywords in a variable `t`.
+"""
+function law_by_keywords!(b::Builder, s::Scope, f, args)
+    f === Core.kwcall && VERSION >= v"1.12-" && length(args) == 2 && args[1] isa Symbol && args[2] isa Union{Symbol,GlobalRef} || return nothing
+    given, law = lower!(b, s, args[1]), lower!(b, s, args[2])
+    law isa GlobalRef && (law = getglobal(law.mod, law.name))
+    is_law(law) && given isa Parts && given.names !== nothing || return nothing
+    law!(b, law, args[2], Any[], given.names, given.atoms)
+end
 const NO_PAIRS = typeof(pairs(NamedTuple()))
 "What Julia's keyword method asks about the names of the keywords, or `nothing` for another call."
 function of_keywords(b::Builder, f, args)
