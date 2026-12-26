@@ -159,7 +159,8 @@ slices_bytes(f::F, args) where {F} = (f(args...); f(args...); @allocated f(args.
     at = findfirst(==(active), (:q, :X, :y))
     for n in (0, 1, 2, 5), m in (1, 3)
         # Two sequences have one length, and a first row is there to start from.
-        name in (:two_sequences, :scaled_rows, :shares_of_rows, :carries_a_row) && n == 0 && continue
+        # And one number for each row, where a matrix has none, is of another size.
+        name in (:two_sequences, :scaled_rows, :shares_of_rows, :row_of_a_vector, :carries_a_row) && n == 0 && continue
         args = slices_inputs(n, m)[1:length(kernel.have_names)]
         value, slope = ours(args...)
         theirs = ask_enzyme(enzyme, args...)
@@ -183,6 +184,7 @@ end
     # The slope of a row is `(yi - row * q) * q`, and one row with a `NaN` leaves the others alone.
     value, slope = of(SK.entries, :X)([1.0, 2.0], [3.0 4.0; NaN 1.0], [0.0, 0.0])
     @test isnan(value) && slope[1, :] == [-11.0, -22.0] && all(isnan, slope[2, :])
+    @test_throws DimensionMismatch of(SK.row_of_a_vector)([1.0, 2.0], zeros(0, 2), [0.5])
     @test_throws DimensionMismatch of(SK.two_sequences)([1.0, 2.0], [3.0 4.0], [0.0, 1.0])
 end
 
