@@ -196,6 +196,7 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
         T = atom_type(b, a)
         name = fresh!(b, a isa Symbol ? a : :shared)
         b.types[name] = T
+        note_julias_type!(b, name, (a,))
         is_active(b, a) && push!(b.active, name)
         push!(instead, without_entries!(none, T, like, columns))
         push!(given, a)

@@ -405,6 +405,28 @@ end
         f = Base.invokelatest(prepare, gradient_in_kinds("X = begin; q[1] > 5 || throw(DomainError(q[1])); 2.0 * S; end; $line"))
         @test_throws DomainError Base.invokelatest(f, KIND_ARGUMENTS...)
     end
+    # Also where the question stands in an arm or in a loop, and the check before it, and for a tuple that holds the matrix.
+    asked = "(X isa Symmetric ? 5.0 : 2.0) * q[1]"
+    for line in ("q[1] > 0 ? $asked : q[2]", "q[1] > 0 ? (q[2] > 0 ? $asked : 1.0) : q[2]", "s = 0.0; for k in 1:2; s += $asked; end; s", "s = 0.0; Y = X; for k in 1:2; s += (Y isa Symmetric ? 5.0 : 2.0) * q[1]; Y = Y'; end; s",
+            "(X, q[1]) isa Tuple ? 5.0 * q[1] : q[1]", "q[1] > 0 ? ((X, q[1]) isa Tuple ? 5.0 * q[1] : q[1]) : q[2]")
+        f = Base.invokelatest(prepare, gradient_in_kinds("X = begin; q[1] > 5 || throw(DomainError(q[1])); 2.0 * S; end; $line"))
+        @test_throws DomainError Base.invokelatest(f, KIND_ARGUMENTS...)
+        @test agrees_in_kinds("X = 2.0 * S; $line")
+    end
+end
+# What the cells of a plate share comes out of a branch, for the case that there is no cell.
+@testset "matrix types: work that the cells of a plate share" begin
+    Core.eval(Kinds, :(plain(v::Vector{Float64}) = 5.0; plain(v) = 2.0))
+    of_a_plate(line) = Core.eval(Kinds, Meta.parse("@kernel shared_$(hash(line))(q::V, y::V) = begin; S = Symmetric(q * q'); lp::Float64 = sum(plate(y) do yi; v = vec(2.0 * S); $line; end); end"))
+    gradient(line) = Base.invokelatest(gradient_kernel, of_a_plate(line); active = :q, want = :lp)
+    q, y = [1.0, 2.0], [1.0, 0.5]
+    for line in ("(v isa Vector ? 5.0 : 2.0) * yi * q[1]", "(v isa Base.ReshapedArray ? 5.0 : 2.0) * yi * sum(v)")
+        value(q) = Base.invokelatest(Base.invokelatest(prepare, of_a_plate(line); want = :lp), q, y)
+        found = Base.invokelatest(Base.invokelatest(prepare, gradient(line)), q, y)
+        @test found[1] ≈ value(q)
+        @test found[2] ≈ [(value(q + h) - value(q - h)) / 2e-5 for h in ([1e-5, 0.0], [0.0, 1e-5])] rtol = 1e-6
+    end
+    @test_throws r"`plain` is given a" gradient("plain(v) * yi * q[1]")
 end
 # Of `X = 2.0 * S` for an `S` of 32 bits, so that no value of the kernel has the type of the author's method but by Julia's types.
 module OfTheResult

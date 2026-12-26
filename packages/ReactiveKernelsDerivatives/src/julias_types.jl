@@ -95,9 +95,24 @@ end
 "The `types` that operands have in Julia, with those that Julia's code comes to in them: the matrix under a triangle or a view, and the columns of `eachcol(X)`."
 with_what_they_hold(types) = unique(Any[types; [N for T in types for N in (named_in(T)..., eltype(T)) if N isa DataType && N <: AbstractArray && any(P -> P isa Type && P <: NAMES_ITS_PARTS, named_in(N))]])
 "The answer to a question about the type of `a`, once `a` is through: Julia computes `a` first, which can throw."
-function answered!(b::Builder, answer::Bool, a)
-    steps = live(Block(b.steps, Any[whole(a)]))
-    any(step -> can_throw(b, step) && !reads_own_entry(b, step), steps) ? write!(b, after, answer, a isa Parts ? whole!(b, a) : a; base = :answer) : answer
+answered!(b::Builder, answer::Bool, a) = foldl((answer, x) -> can_have_thrown(b, whole(x)) ? write!(b, after, answer, x; base = :answer) : answer, leaves(a); init = answer)
+"Whether a step that `a` needs can throw, also one that stands before the arm or the loop which `b` writes."
+function can_have_thrown(b::Builder, a)
+    throws(s) = can_throw(b, s) && !reads_own_entry(b, s)
+    any(throws, live(Block(b.steps, Any[a]))) && return true
+    open, seen = Any[a], Set{Symbol}()
+    while !isempty(open)
+        name = pop!(open)
+        name isa Symbol && !(name in seen) || continue
+        push!(seen, name)
+        s = get(b.definitions, name, nothing)
+        # What a loop carries, or comes out of the branch of a plate, has no step here. An input has none either, and Julia's type.
+        s === nothing && haskey(b.julias, name) && return true
+        (s === nothing || s isa AnyOrder) && continue
+        throws(s) && return true
+        append!(open, names_read((s,)))
+    end
+    false
 end
 """
 Refuse the call `f(xs...)` where the author has a method that runs with operands of one of the two lists of `types` alone, or
