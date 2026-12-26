@@ -65,10 +65,10 @@
 # is rounded away. For seconds since 1970 that cost 8 to 11 of sixteen digits, for
 # nanoseconds all of them. A call in such a number is still computed once, before
 # the loop, also where it stands in an arm (`_spf_kept!`). The rest is the cell's own
-# arithmetic, literals and their order included. In `y * log(s) - s` the product is
-# rounded in the cell already, and `s` leaves it. A power of such a sum stays as
-# written, as that of any sum with a shared number does. Limit: `x - (s + y / b)` has
-# `inv(b) * y`, which differs from `y / b` by the rounding of `inv(b)`.
+# arithmetic (`_spf_here!`), but for a quotient: in `x - (s + y / b)` the cell computes
+# `inv(b) * y`, which can be further from the exact quotient by one unit in the last
+# place. In `y * log(s) - s` the product is rounded in the cell already, and `s` leaves it.
+# A power of such a sum stays as written, as that of any sum with a shared number does.
 #
 # Admission. The factored total is the same real number as the plate's sum.
 # The runtime checks cover these cases:
@@ -159,7 +159,7 @@ struct _SPFTerm
     # (`_spf_here!`). The same as `orig` where nothing is.
     here::Any
     entry::Bool  # `t` is a sum in which a value stands that the cell only reads
-    # What the cells share and `t` holds all the same (`_spf_in_cell!`): 0 for nothing,
+    # What the cells share and `t` holds all the same (`_spf_here!`): 0 for nothing,
     # 1 for a literal, 2 for a number that reads a value, and 3 where it also holds a
     # local that is computed before the loop, so that the factored loop saves something.
     stays::Int
@@ -180,7 +180,7 @@ mutable struct _SPFCtx
     # What a call read as algebra rests on, by its expression (`_spf_note_moved!`).
     moved::IdDict{Any,Any}
     kept::Vector{Pair{Any,Symbol}}  # a shared number that stays in the cell => its local
-    inverses::Vector{Pair{Any,Symbol}}  # the inverse of one that the cell divides by => its local
+    quotients::Vector{Pair{Any,Symbol}}  # the factor of a quotient that stays there => its local
     written::Int                   # how much code has been read (`_spf_grown!`)
     _SPFCtx(args...) = new(IdDict{Any,Any}(), Pair{Any,Symbol}[], Pair{Any,Symbol}[], 0, args...)
     index::Symbol
@@ -255,25 +255,29 @@ function _spf_add(x::_SPFTerm, y::_SPFTerm, orig, here, ctx)
     _SPFTerm(_spf_add(x.a, y.a), nothing, t, orig, here, entry, _spf_saves(ctx, stays, t))
 end
 
-# An operand of arithmetic as the factored cell computes it. A literal stays where the
-# author wrote it: `x / 3f0` is a `Float64` division for a `Float64`, and
+# The arithmetic `callee(terms...)` as the factored cell computes it. A literal stays
+# where the author wrote it: `x / 3f0` is a `Float64` division for a `Float64`, and
 # `inv(3f0) * x` is off in the eighth digit.
-_spf_in_cell!(ctx::_SPFCtx, x::_SPFTerm) = _spf_isshared(x) ? _spf_kept!(ctx, x.orig) : x.here
-# The arithmetic `callee(terms...)` with these operands. A division by a number that
-# reads a value is a product with its inverse, which is computed once and admitted as a
-# factor is (`_spf_folded!`).
-function _spf_here!(ctx::_SPFCtx, f, callee, terms)
-    f === Base.:/ && length(terms) == 2 && _spf_isshared(terms[2]) && _spf_reads_value(terms[2].orig) &&
-        return _spf_call(:*, _spf_local!(ctx.inverses, ctx, "_inverse_", _spf_call(:inv, terms[2].orig)), _spf_in_cell!(ctx, terms[1]))
-    _spf_authored(Expr(:call, callee, Any[_spf_in_cell!(ctx, x) for x in terms]...))
+_spf_here!(ctx::_SPFCtx, callee, terms, in_cell = _spf_operand!) =
+    _spf_authored(Expr(:call, callee, Any[in_cell(ctx, x) for x in terms]...))
+_spf_operand!(ctx::_SPFCtx, x::_SPFTerm) = _spf_isshared(x) ? _spf_kept!(ctx, x.orig) : x.here
+# An operand of a sum. Where the cell divides by a number that reads a value, the term's
+# factor is computed once and admitted as one that an addition folds into the cell is
+# (`_spf_folded!`): a division in every cell takes three times as long.
+function _spf_summand!(ctx::_SPFCtx, x::_SPFTerm)
+    !_spf_isshared(x) && _spf_divides(x.c) || return _spf_operand!(ctx, x)
+    t = _spf_call(:*, _spf_local!(ctx.quotients, ctx, "_quotient_", x.c), x.t)
+    x.a === nothing ? t : _spf_call(:+, _spf_kept!(ctx, x.a), t)
 end
+_spf_divides(c) = Meta.isexpr(c, :call) && (_any_of(_spf_divides, c.args) ||
+    length(c.args) == 2 && _spf_reads_value(c.args[2]) && _rw_resolve(c.args[1], @__MODULE__) === Base.inv)
 # A sign that the author wrote is no sign that this pass writes (`_spf_negated`):
 # `x + (-s)` is not `x - s` for `s = 0x03`.
 _spf_authored(call) = _spf_negated(call) ? Expr(:call, GlobalRef(@__MODULE__, :-), call.args[2]) : call
 # A shared number that stays in the cell. One with a call in it is computed once,
 # before the loop. Julia's compiler takes arithmetic out of a loop.
 _spf_kept!(ctx::_SPFCtx, a) = _spf_arithmetic(a) ? a : _spf_local!(ctx.kept, ctx, "_kept_", a)
-# The local that holds `x`, a new one in `entries` unless it has one.
+# The local that holds `x`: the one that `entries` has for it, or a new one.
 function _spf_local!(entries, ctx::_SPFCtx, kind, x)
     k = _spf_position(entries, x)
     k === nothing || return last(entries[k])
@@ -283,9 +287,9 @@ end
 _spf_arithmetic(a) = !(a isa Expr) || a.head === :call && _all_of(_spf_arithmetic, @view a.args[2:end]) &&
     _rw_resolve(a.args[1], @__MODULE__) in (Base.:+, Base.:-, Base.:*, _native_mul, Base.:/, Base.inv)
 # Whether code of the cell reads a number that is computed before the loop.
-_spf_reads_local(ctx::_SPFCtx, t) = !(isempty(ctx.kept) && isempty(ctx.inverses) && isempty(ctx.factors)) &&
+_spf_reads_local(ctx::_SPFCtx, t) = !(isempty(ctx.kept) && isempty(ctx.quotients) && isempty(ctx.factors)) &&
     (names = _spf_names!(Set{Symbol}(), t);
-     _any_of(entries -> _any_of(p -> last(p) in names, entries), (ctx.kept, ctx.inverses, ctx.factors)))
+     _any_of(entries -> _any_of(p -> last(p) in names, entries), (ctx.kept, ctx.quotients, ctx.factors)))
 _spf_saves(ctx::_SPFCtx, stays, t) = stays == 2 && _spf_reads_local(ctx, t) ? 3 : stays
 
 # A factor that an addition puts back into the cell. One that reads a value is
@@ -475,9 +479,9 @@ end
 # not taken.
 _spf_state(ctx::_SPFCtx) = (length(ctx.atoms), length(ctx.reads), length(ctx.effects),
     ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held), length(ctx.seen), length(ctx.kept),
-    length(ctx.inverses), ctx.written)
+    length(ctx.quotients), ctx.written)
 function _spf_restore!(ctx::_SPFCtx, state)
-    atoms, reads, effects, guarded, parts, factors, held, seen, kept, inverses, written = state
+    atoms, reads, effects, guarded, parts, factors, held, seen, kept, quotients, written = state
     resize!(ctx.atoms, atoms)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
@@ -487,7 +491,7 @@ function _spf_restore!(ctx::_SPFCtx, state)
     resize!(ctx.held, held)
     resize!(ctx.seen, seen)
     resize!(ctx.kept, kept)
-    resize!(ctx.inverses, inverses)
+    resize!(ctx.quotients, quotients)
     ctx.written = written
     ctx
 end
@@ -745,7 +749,7 @@ end
 # The term of a call of `f` with an operand of the cell: arithmetic where `f`
 # is, and the call as written otherwise.
 function _spf_algebra(f, callee, args, terms::Vector{_SPFTerm}, orig::Expr, ctx::_SPFCtx)
-    here() = _spf_here!(ctx, f, callee, terms)
+    here() = _spf_here!(ctx, callee, terms)
     if f === Base.identity && length(terms) == 1
         x = only(terms)
         return _spf_like(x, x.a, x.c, x.t, orig, here())
@@ -754,14 +758,15 @@ function _spf_algebra(f, callee, args, terms::Vector{_SPFTerm}, orig::Expr, ctx:
         for k in 2:length(terms)
             pair = (result, terms[k])
             result = _spf_add(pair..., k == length(terms) ? orig : _spf_call(:+, result.orig, terms[k].orig),
-                              _spf_here!(ctx, f, callee, pair), ctx)
+                              _spf_here!(ctx, callee, pair, _spf_summand!), ctx)
         end
         return length(terms) == 1 ? _spf_like(result, result.a, result.c, result.t, orig, here()) : result
     elseif f === Base.:- && length(terms) == 1
         return _spf_neg(terms[1], orig, here())
     elseif f === Base.:- && length(terms) == 2
         x, y = terms
-        return _spf_add(x, _spf_neg(y, _spf_call(:-, y.orig), nothing), orig, here(), ctx)
+        return _spf_add(x, _spf_neg(y, _spf_call(:-, y.orig), nothing), orig,
+                        _spf_here!(ctx, callee, terms, _spf_summand!), ctx)
     elseif f === Base.:* || f === _native_mul
         cells = findall(!_spf_isshared, terms)
         if length(cells) == 1
@@ -878,7 +883,7 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
     isempty(operations) && return nothing
     before = Pair{Symbol,Any}[[name => call for (call, name) in ctx.parts];
                               [name => a for (a, name) in ctx.kept];
-                              [name => c for (c, name) in [ctx.inverses; ctx.factors]];
+                              [name => c for (c, name) in [ctx.quotients; ctx.factors]];
                               [name => call for (call, name) in ctx.reads]; kept]
     map((_spf_distinct(operations), _spf_distinct(leaving))) do asked
         needed = Set{Symbol}()
@@ -1103,7 +1108,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
        parts = Any[[Expr(:(=), name, call) for (call, name) in ctx.parts];
                    [Expr(:(=), name, a) for (a, name) in ctx.kept if name in needed]],
        # The folded factors the per-cell part still reads.
-       factors = Pair{Symbol,Any}[name => value for (value, name) in [ctx.inverses; ctx.factors] if name in needed],
+       factors = Pair{Symbol,Any}[name => value for (value, name) in [ctx.quotients; ctx.factors] if name in needed],
        statements = Any[reads; Any[Expr(:(=), name, rhs) for (name, rhs) in keep]])
 end
 

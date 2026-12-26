@@ -1022,8 +1022,12 @@ const KEPT_FORMS = (
     (:divided_off_a_call, (; x = [5 * 2.0^58], s = 5 * 2.0^58 / 3.0, b = 3.0), :(b > 0 ? b * ((xi - expm1(s - s)) / 3.0 - s) : -Inf)),
     (:two_literals, (; x = [0x1p600], s = 0x1p-600, b = 0x1p600), :(b * (abs((xi * 0x1p-600) * 0x1p-600) - s))),
     (:two_literals_off_a_call, (; x = [3e18], s = 9e16, b = 3f0), :(b > 0 ? b * (0.1f0 * (0.3f0 * (xi - expm1(b - b))) - s) : -Inf)),
+    # A division by a value stays where it is as well.
+    (:divided_and_back, (; x = [1.7667072e18 + 1024], s = 0.0, b = 3.0), :(xi - (s + (xi / b) * b) + 0 * tanh(b))),
+    (:divided_and_back_far, (; x = [0.9 * floatmax(Float64)], s = 0.0, b = 0.9), :(b > 0 ? xi - (s + tanh(s) + (xi / b) * b) : -Inf)),
+    (:divided_beside_an_entry, (; x = [1.7667072e18], s = 256.0, b = 3.0), :(b > 0 ? xi - (s + expm1(b - b) + (3 * xi) / b) : -Inf)),
     # Reading an arm on trial does not count as code of the cell.
-    (:doubled_behind_conditions, (; x = [2.0, 3.5], s = 1.0, b = 20.0), doubled(:($(guarded(:(begin u = xi - s; u end), 6)) / b), 12)),
+    (:doubled_behind_conditions, (; x = [2.0, 3.5], s = 1.0, b = 20.0), doubled(:($(guarded(:(begin u = xi - s; u end), 10)) / b), 12)),
     # Each line reads the one before it twice.
     (:doubled_square, (; x = [1.0, 2.5], s = 1.0, b = 0.5), doubled(:((xi - (s + b * xi))^2), 20)),
     (:doubled_factor, (; x = [1.0, 2.5], s = 1.0, b = 0.5), doubled(:((xi - s) / b), 20)),
