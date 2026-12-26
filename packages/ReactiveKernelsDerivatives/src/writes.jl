@@ -668,6 +668,7 @@ for `f` itself, or for the `mapreduce` that Julia's own `f` calls. `nothing` whe
 function of_an_own_reduction!(given, b::Builder, f, ref, g, x)
     G, T = Core.Typeof(g), atom_type(b, x)
     runs_an_own_method(b, f, Any[G, T]) && return apply!(b, f, ref, Any[given(), x], false)
+    has_another_type(b, x) && ask_as_julia_runs(b, f, Any[G], Any[x])
     if own_way(b, f, G, Any[T]; inner = true) !== nothing
         # Of data Julia's own call stays, which runs what the author wrote.
         is_active(b, x) || return apply!(b, f, ref, Any[given(), x], false)

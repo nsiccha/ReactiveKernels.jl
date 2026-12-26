@@ -81,6 +81,9 @@ function call_with_columns!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool;
         total = number(write!(b, vec, write!(b, along, a.name); base))
         return f === sum ? Each(total.name, a.log_of) : total
     elseif length(args) == 1 && f === length
+        # The matrix answers, and not the column, for which Julia would run it.
+        own = findfirst(g -> runs_an_own_method(b, g, Any[a.T]), (length, size))
+        own === nothing || refuse("`length` of a column in the cell of a plate runs a method of yours for `", (length, size)[own], "`, which the gradient does not take")
         return write!(b, size, a.name, 1; base)
     elseif length(args) == 2 && f === getindex && a isa Column && (I = atom_type(b, args[2])) <: Integer && I !== Bool
         return number(write!(b, column_entries, a.name, whole(args[2]); base))

@@ -97,6 +97,16 @@ end
 copies_plainly(b::Builder, T::Type) = Base.promote_op(copy, T) <: Union{Array,BitArray} && does_as_named(b, copy, T)
 "`loop!` where some of the `seeds` are vectors or matrices."
 function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
+    # The type in Julia of what each pass is given: that of the seed, or one above it and what the passes hand on.
+    julias, before = Type[julias_type(b, a) for a in seeds], snapshot(b)
+    while true
+        known = copy(julias)
+        values = loop_with_vectors!(body, b, passes, bases, seeds, julias)
+        known == julias && return values
+        restore!(b, before)
+    end
+end
+function loop_with_vectors!(body, b::Builder, passes, bases, seeds, julias)
     of = findall(a -> is_array(atom_type(b, a)), seeds)
     numbers = setdiff(eachindex(seeds), of)
     kinds = Any[eltype(atom_type(b, seeds[j])) for j in of]
@@ -118,6 +128,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
         x = write!(inner, getindex, m, column_index(b, seeds[j], k)...; base = bases[j])
         like = size_name(inner, seeds[j])
         x === like || (inner.parent[x] = like)
+        julias[j] === b.types[x] || (b.julias[x] = julias[j])
         x
     end
     finals = loop!(b, passes, bases[numbers], seeds[numbers]) do inner, k, inside
@@ -126,6 +137,7 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
         foreach((m, j) -> values[j] = column!(inner, m, k, j), rooms, of)
         after = write!(inner, +, k, 1; base = :next)
         next = body(inner, k, values)
+        foreach(j -> julias[j] = one_of(julias[j], julias_type(inner, next[j])), of)
         # Asked before the first column is written: that changes what a name is made of.
         gets_longer = Bool[longer(inner, next[j], size_name(inner, values[j])) for j in of]
         for (m, j, T, more) in zip(rooms, of, kinds, gets_longer)

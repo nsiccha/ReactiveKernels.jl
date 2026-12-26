@@ -429,6 +429,11 @@
   and with `Matrix{Float32}(I, n, n)` a whole number above 2^24 is rounded as in Julia.
 - `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` along an axis of a
   `Symmetric`, a `Diagonal` or a triangle is refused where Julia has none.
+- `2.0 * S`, `S + S`, `C.L + C.L` or `-D` of a `Symmetric`, a triangle or a `Diagonal` is one again in Julia, and was a plain matrix in
+  the gradient. `typeof(x)`, `x isa Symmetric`, a function or a method of yours that Julia picks by that type, and a loop over the
+  columns went another way there, and `(D + D) * y` with an infinite entry gave `NaN`. Value and slope were wrong without an error.
+  They are Julia's now, or the call is refused: `sum(f, 2.0 * S)` where another method than for a plain matrix runs, `parent(2.0 * S)`,
+  and a question about the type of a matrix that a loop starts as `Symmetric` and hands on as a plain one.
 - `cholesky` takes a `Diagonal`, also inside `Symmetric` or `Hermitian`, with solves, `logdet`,
   `.L` and `.U`. It takes the square roots of the diagonal and makes no full matrix.
 - `D \ y` for a `Diagonal` `D`, also one that the gradient flows through.

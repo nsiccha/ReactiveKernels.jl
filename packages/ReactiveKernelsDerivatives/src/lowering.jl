@@ -129,14 +129,18 @@ function lower!(b::Builder, s::Scope, ex::Expr)
         lower_read!(b, s, args)
     elseif head === :vect
         any(a -> Meta.isexpr(a, :...), args) && refuse("`", ex, "`: a splat")
-        write_asked!(b, Base.vect, (lower!(b, s, a) for a in args)...)
+        entries = Any[lower!(b, s, a) for a in args]
+        any(a -> has_another_type(b, a), entries) && refuse("a vector of what the gradient keeps as another type than Julia")
+        write_asked!(b, Base.vect, entries...)
     elseif (head === :vcat || head === :hcat) && !any(a -> Meta.isexpr(a, (:row, :..., :nrow)), args)
         f = head === :vcat ? vcat : hcat
         apply!(b, f, GlobalRef(Base, nameof(f)), Any[lower!(b, s, a) for a in args], false)
     elseif head === :tuple
         parts!(b, s, args)
     elseif head === Symbol("'")
-        write_asked!(b, adjoint, lower!(b, s, args[1]))
+        x, before = Any[lower!(b, s, args[1])], length(b.steps)
+        known_from_julias_types(b, adjoint, x, false)
+        note_julias_type!(b, adjoint, x, false, write_asked!(b, adjoint, only(x)), before)
     elseif head === :macrocall
         lower!(b, s, without_macro(s, ex))
     elseif head === :for || head === :while
@@ -222,7 +226,7 @@ copied!(b::Builder, a) = write!(b, identity, a; dotted = true)
 function asserted!(b::Builder, s::Scope, x, type)
     value = lower!(b, s, x)
     never(b, value) && return value
-    T, X = type_in(b, s, type), atom_type(b, value)
+    T, X = type_in(b, s, type), julias_type(b, value)
     if !(T isa Type) || X <: T
         # A number that a loop starts as an `Int` is one here in its first pass.
         T isa Type && !(Real <: T) && note_types!(b, typeof, Any[value], false)
@@ -411,6 +415,12 @@ end
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
 function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
+    args = in_julias_types!(b, f, args, dotted)
+    known, before = known_from_julias_types(b, f, args, dotted), length(b.steps)
+    known === nothing || return known
+    note_julias_type!(b, f, args, dotted, apply_as_here!(b, f, ref, args, dotted; in_the_text), before)
+end
+function apply_as_here!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
     # The exponent has a name in the code, as in `x^n`, and Julia calls `^` there.
     if !in_the_text && is_literal(f, args)
@@ -589,6 +599,7 @@ function lower_read!(b::Builder, s::Scope, args)
         held === nothing || return held
     end
     index === nothing && (index = lower_indices!(b, s, args[1], array, args[2:end]))
+    ask_as_julia_runs(b, getindex, Any[], Any[array; index])
     why = why_an_index_writes(b, Any[array; index])
     why === nothing || refuse("an index", why)
     just_written = written_there(b, array, index)

@@ -125,10 +125,13 @@ function for_a_sum!(b::Builder, value)
     loop, b.as_a_loop = b.as_a_loop, nothing
     # The whole branch would be refused for a loop in one of its arms.
     !b.in_an_arm && loop !== nothing && loop.value === value && loop.last == length(b.steps) || return value
-    in_steps = mark(b)
+    in_steps, J = mark(b), julias_type(b, value)
+    another = J !== b.types[value]
     take_back!(b, loop.before)
     try
-        called_in_a_loop!(loop.body, b, loop.args)
+        in_a_loop = called_in_a_loop!(loop.body, b, loop.args)
+        another && (b.julias[in_a_loop] = J)
+        in_a_loop
     catch e
         e isa GradientError || rethrow()
         # Such as one over the entries of a matrix.

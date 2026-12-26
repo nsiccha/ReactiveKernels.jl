@@ -305,6 +305,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
         refuse_an_own_sum(b, f, Any[Core.Typeof(g), atom_type(b, x)])
         refuse_an_own_sum(b, mapreduce, Any[Core.Typeof(g), typeof(reduces_with(f)), atom_type(b, x)])
         refuse_an_own_way(b, f, Core.Typeof(g), Any[atom_type(b, x)])
+        ask_as_julia_runs(b, f, Any[Core.Typeof(g)], Any[x]; keywords = (:dims => axis,))
         x = apply!(b, g, gref, Any[x], true)
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))
@@ -314,13 +315,14 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
             f in (sum, maximum, minimum) && refuse_an_own_sum(b, mapreduce, Any[typeof(identity), typeof(reduces_with(f)), atom_type(b, x)])
             refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, x)])
         end
+        ask_as_julia_runs(b, f, Any[], Any[x]; keywords = (:dims => axis,))
     else
         return nothing
     end
     f === cumsum && axis == 1 && atom_type(b, x) <: AbstractVector && return write!(b, cumsum, x)
     atom_type(b, x) <: AbstractMatrix || refuse("`", nameof(f), "` over an axis of a ", atom_type(b, x))
-    f === cumsum && !has_running_sums(atom_type(b, x), axis) &&
-        refuse("`cumsum` with `dims = ", axis, "` of a ", atom_type(b, x), ", for which Julia has none")
+    f === cumsum && !has_running_sums(julias_type(b, x), axis) &&
+        refuse("`cumsum` with `dims = ", axis, "` of a ", julias_type(b, x), ", for which Julia has none")
     is_structured(atom_type(b, x)) && (x = write!(b, dense, x))
     write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
 end

@@ -47,7 +47,12 @@ plate's cells read them through this. `entry(builder, k, base)` writes `view(A, 
 function each_column!(b::Builder, each)
     d = columns_in(b, each)
     A, every = only(d.args), GlobalRef(Base, :(:))
-    how_many!(b, each), (inner, k, base) -> write!(inner, view, A, (d.f === eachcol ? (every, k) : (k, every))...; base)
+    how_many!(b, each), function (inner, k, base)
+        at = Any[A; d.f === eachcol ? Any[every, k] : Any[k, every]]
+        x = write!(inner, view, at...; base)
+        has_another_type(b, A) && (inner.julias[x] = type_in_julia(view, at, Any[julias_type(inner, a) for a in at], false))
+        x
+    end
 end
 
 # `array[index...]`, in the source or as what a loop runs over.

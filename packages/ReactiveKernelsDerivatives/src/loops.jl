@@ -154,6 +154,7 @@ function region_of!(fill, b::Builder, bases)
     for (base, a) in zip(bases, results)
         name = fresh!(b, base)
         b.types[name] = atom_type(b, a)
+        note_julias_type!(b, name, (a,))
         is_active(b, a) && push!(b.active, name)
         push!(names, name)
     end
@@ -203,7 +204,7 @@ variables!(names, x::Symbol) = push!(names, x)
 variables!(names, x::Expr) = (foreach(a -> variables!(names, a), x.args); names)
 
 # What a second attempt at a loop's body must not find of the first.
-tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent, b.axes, b.bindings)
+tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent, b.axes, b.bindings, b.julias)
 snapshot(b::Builder) = (map(copy, tables(b)), length(b.steps))
 function restore!(b::Builder, (saved, steps))
     for (now, before) in zip(tables(b), saved)
@@ -681,14 +682,15 @@ start!(b::Builder, T::Type, a) = atom_type(b, a) === T ? a : a isa Number ? T(a)
 
 """
 How many passes a loop over `iterator` makes, what gives `variable` its value
-in each of them, and the type of what the loop runs over.
+in each of them, and the types that what the loop runs over can have.
 """
 function each_pass!(b::Builder, s::Scope, variable, iterator, read = Any[])
     f = Meta.isexpr(iterator, :call) ? named_function(s, iterator.args[1]) : nothing
     if f === enumerate && Meta.isexpr(variable, :tuple, 2) && length(iterator.args) == 2
-        passes, bind!, T = each_pass!(b, s, variable.args[2], iterator.args[2], read)
-        refuse_an_own_step(b, enumerate, Any[T])
-        return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k)), object_of_julias(b, steps_through(b, Iterators.Enumerate{T}))
+        passes, bind!, types = each_pass!(b, s, variable.args[2], iterator.args[2], read)
+        foreach(T -> refuse_an_own_step(b, enumerate, Any[T]), types)
+        return passes, (inner, scope, k) -> (set_variable!(scope, variable.args[1], k); bind!(inner, scope, k)),
+            Any[object_of_julias(b, steps_through(b, Iterators.Enumerate{T})) for T in types]
     elseif f === zip && Meta.isexpr(variable, :tuple) && length(variable.args) == length(iterator.args) - 1
         # What a part runs over is in use while the next one is computed.
         parts, before = Any[], length(s.hidden)
@@ -702,15 +704,16 @@ function each_pass!(b::Builder, s::Scope, variable, iterator, read = Any[])
             resize!(s.hidden, before)
         end
         passes = foldl((m, n) -> write!(b, min, m, n), first.(parts))
-        types = Any[T for (_, _, T) in parts]
-        refuse_an_own_step(b, zip, types)
-        return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts), object_of_julias(b, steps_through(b, Iterators.Zip{Tuple{types...}}))
+        each_way = vec(collect(Iterators.product((types for (_, _, types) in parts)...)))
+        foreach(types -> refuse_an_own_step(b, zip, collect(Any, types)), each_way)
+        return passes, (inner, scope, k) -> foreach(((_, bind!),) -> bind!(inner, scope, k), parts),
+            Any[object_of_julias(b, steps_through(b, Iterators.Zip{Tuple{types...}})) for types in each_way]
     end
     variable isa Symbol || refuse("a loop over `", iterator, "` that sets `", variable, "`")
     each = lower!(b, s, iterator)
     push!(read, each)
     passes, entry = each_entry!(b, each)
-    passes, (inner, scope, k) -> set_variable!(scope, variable, entry(inner, k, variable)), steps_through(b, atom_type(b, each))
+    passes, (inner, scope, k) -> set_variable!(scope, variable, entry(inner, k, variable)), Any[steps_through(b, T) for T in Base.uniontypes(julias_type(b, each))]
 end
 refuse_an_own_step(b::Builder, f, types) = runs_an_own_method(b, f, types) &&
     refuse("this loop goes on by a method of yours for `", nameof(f), "`, which the gradient does not follow. Loop over `eachindex(x)` instead")

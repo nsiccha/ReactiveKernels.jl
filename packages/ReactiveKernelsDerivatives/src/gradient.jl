@@ -391,6 +391,7 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     inputs = Any[whole!(b, a) for a in inputs]
     why = why_it_writes(r, Type[atom_type(b, a) for a in inputs], code_around(b))
     why === nothing || refuse("`", only_name(r), "`", why)
+    any(a -> has_another_type(b, a), inputs) && refuse("`", only_name(r), "`, which is called whole, of a value that has another type in Julia")
     any(a -> a isa Column, inputs) && refuse("`", only_name(r), "`, which is called whole, of a column in the cell of a plate")
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)

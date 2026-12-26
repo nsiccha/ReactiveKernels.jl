@@ -61,13 +61,13 @@ function sum_over_steps!(b::Builder, s::Scope, g, gref, x)
 end
 function total_of_steps!(b::Builder, s::Scope, g, gref, x)
     variable = names_in_a_step(b, s, x)
-    passes, bind!, T = each_pass!(b, s, variable, x)
+    passes, bind!, each_way = each_pass!(b, s, variable, x)
     G = Core.Typeof(g)
-    for (f, types) in ((sum, Any[G, T]), (mapreduce, Any[G, typeof(Base.add_sum), T]), (mapfoldl, Any[G, typeof(Base.add_sum), T]))
+    for T in each_way, (f, types) in ((sum, Any[G, T]), (mapreduce, Any[G, typeof(Base.add_sum), T]), (mapfoldl, Any[G, typeof(Base.add_sum), T]))
         runs_an_own_method(b, f, types) && refuse("`sum` of a `", nameof(in_step(s, x)), "` runs a method of yours for `", nameof(f), "`, which the gradient does not take")
     end
-    refuse_an_own_way(b, sum, G, Any[T])
-    S = g isa Union{Function,Type} ? added_as(Core.Compiler.return_type(Tuple{G,eltype(T)})) : nothing
+    foreach(T -> refuse_an_own_way(b, sum, G, Any[T]), each_way)
+    S = g isa Union{Function,Type} ? added_as(Core.Compiler.return_type(Tuple{G,mapreduce(eltype, typejoin, each_way)})) : nothing
     S === nothing && refuse("a `sum` over a `", nameof(in_step(s, x)), "` whose terms are no numbers of one type of Julia's")
     # From `-0.0`, which leaves the sign of a first `-0.0`.
     only(loop!(b, write!(b, at_least_one, passes; base = :n), [:total], Any[-zero(S)]) do inner, position, inside

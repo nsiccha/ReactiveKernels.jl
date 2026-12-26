@@ -445,7 +445,12 @@ function matrix_call!(b::Builder, f::LinearAlgebra.UniformScaling, args)
 end
 # `A + s * I`, for which there is no buffer otherwise.
 matrix_call!(b::Builder, ::typeof(+), args) = plus_identity!(b, args, identity)
-matrix_call!(b::Builder, ::typeof(-), args) = plus_identity!(b, args, -)
+function matrix_call!(b::Builder, ::typeof(-), args)
+    # Beside a triangle or a diagonal Julia has `0.0`, where a minus of all entries has `-0.0`.
+    length(args) == 1 && is_active(b, only(args)) && atom_type(b, only(args)) <: Union{Triangle,Diagonal} &&
+        return apply!(b, *, GlobalRef(Base, :*), Any[-1, only(args)], false)
+    plus_identity!(b, args, -)
+end
 function plus_identity!(b::Builder, args, sign_)
     length(args) == 2 && any(a -> is_active(b, a), args) || return nothing
     A, J = sign_ === identity && atom_type(b, args[1]) <: LinearAlgebra.UniformScaling ? reverse(args) : args
