@@ -995,6 +995,8 @@ end
 # Cells that keep the plate's value where a shared number stays in them: the arguments, the cell and the number of cells.
 minus = GlobalRef(Base, :-)
 doubled(first, lines) = Expr(:block, :(d0 = $first), (:($(Symbol(:d, k)) = $(Symbol(:d, k - 1)) + $(Symbol(:d, k - 1))) for k in 1:lines)..., Symbol(:d, lines))
+# A value behind this many conditions that all hold for `b = 20`.
+guarded(value, conditions) = foldl((arm, k) -> :(b > $k ? $arm : -Inf), 1:conditions; init = value)
 const KEPT_FORMS = (
     # The square of a residual is not taken apart: no check of its range would follow.
     (:far_square, (; x = [1.5e154], s = 0.0, b = 2.0), :(-0.5 * ((xi - s) / b)^2 - s - xi)),
@@ -1012,13 +1014,23 @@ const KEPT_FORMS = (
     # `-1.0 * x` is a `Float64`, `-x` is a `Float32`.
     (:narrow, (; x = Float32[2f0^-26], s = 1f0, b = 2.0), :(b * ((s - (-1.0 * xi)) - s))),
     (:narrow_whole, (; x = [16777217], s = -16777216f0, b = 1.0), :(b * (s - (-1.0 * xi)))),
+    # A literal stays where it is: next to `s`, all that is left is how `x / 3.0` is rounded.
+    (:divided, (; x = [5 * 2.0^58], s = 5 * 2.0^58 / 3.0, b = 3.0), :(b * (xi / 3.0 - s))),
+    (:divided_by_name, (; x = [5 * 2.0^58], s = 5 * 2.0^58 / 3.0, b = 3.0), :(begin d = xi / 3.0; b * (d - s) end)),
+    (:divided_narrow, (; x = [3e18], s = 1e18, b = 3f0), :(b * (xi / 3f0 - s))),
+    (:divided_small, (; x = [3.0], s = 1.0, b = 3f0), :(b * (xi / 3f0 - s))),
+    (:divided_off_a_call, (; x = [5 * 2.0^58], s = 5 * 2.0^58 / 3.0, b = 3.0), :(b > 0 ? b * ((xi - expm1(s - s)) / 3.0 - s) : -Inf)),
+    (:two_literals, (; x = [0x1p600], s = 0x1p-600, b = 0x1p600), :(b * (abs((xi * 0x1p-600) * 0x1p-600) - s))),
+    (:two_literals_off_a_call, (; x = [3e18], s = 9e16, b = 3f0), :(b > 0 ? b * (0.1f0 * (0.3f0 * (xi - expm1(b - b))) - s) : -Inf)),
+    # Reading an arm on trial does not count as code of the cell.
+    (:doubled_behind_conditions, (; x = [2.0, 3.5], s = 1.0, b = 20.0), doubled(:($(guarded(:(begin u = xi - s; u end), 6)) / b), 12)),
     # Each line reads the one before it twice.
     (:doubled_square, (; x = [1.0, 2.5], s = 1.0, b = 0.5), doubled(:((xi - (s + b * xi))^2), 20)),
     (:doubled_factor, (; x = [1.0, 2.5], s = 1.0, b = 0.5), doubled(:((xi - s) / b), 20)),
     (:doubled_call, (; x = [1.0, 2.5], s = 1.0, b = 0.5), :(b > 0 ? $(doubled(:(xi - cosh(b)), 20)) : 0.0)))
 @testset "a cell that keeps a shared number has its own value: $name" for (name, args, cell) in KEPT_FORMS
     full = gensym(name)
-    @eval @kernel $full(x::$(typeof(args.x)), s::$(typeof(args.s)), b::Float64) = begin
+    @eval @kernel $full(x::$(typeof(args.x)), s::$(typeof(args.s)), b::$(typeof(args.b))) = begin
         rows = plate(x) do xi
             $cell
         end

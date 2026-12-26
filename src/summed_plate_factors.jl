@@ -64,9 +64,11 @@
 # `sum(x) - n * location` both numbers are large, and what the entries differ by
 # is rounded away. For seconds since 1970 that cost 8 to 11 of sixteen digits, for
 # nanoseconds all of them. A call in such a number is still computed once, before
-# the loop, also where it stands in an arm (`_spf_in_cell!`). In `y * log(s) - s` the
-# product is rounded in the cell already, and `s` leaves it. A power of such a sum
-# stays as written, as that of any sum with a shared number does.
+# the loop, also where it stands in an arm (`_spf_kept!`). The rest is the cell's own
+# arithmetic, literals and their order included. In `y * log(s) - s` the product is
+# rounded in the cell already, and `s` leaves it. A power of such a sum stays as
+# written, as that of any sum with a shared number does. Limit: `x - (s + y / b)` has
+# `inv(b) * y`, which differs from `y / b` by the rounding of `inv(b)`.
 #
 # Admission. The factored total is the same real number as the plate's sum.
 # The runtime checks cover these cases:
@@ -152,16 +154,20 @@ struct _SPFTerm
     c::Any
     t::Any
     orig::Any
+    # The value as the factored cell computes it where all of it stays there: the
+    # author's arithmetic, step by step, less what is computed before the loop
+    # (`_spf_here!`). The same as `orig` where nothing is.
+    here::Any
     entry::Bool  # `t` is a sum in which a value stands that the cell only reads
     # What the cells share and `t` holds all the same (`_spf_in_cell!`): 0 for nothing,
     # 1 for a literal, 2 for a number that reads a value, and 3 where it also holds a
     # local that is computed before the loop, so that the factored loop saves something.
     stays::Int
-    _SPFTerm(a, c, t, orig, entry = false, stays = 0) = new(a, c, t, orig, entry, stays)
+    _SPFTerm(a, c, t, orig, here, entry = false, stays = 0) = new(a, c, t, orig, here, entry, stays)
 end
-_spf_shared(x) = _SPFTerm(x, nothing, nothing, x)
-_spf_cell(x, entry = false) = _SPFTerm(nothing, nothing, x, x, entry)
-_spf_like(x::_SPFTerm, a, c, t, orig) = _SPFTerm(a, c, t, orig, x.entry, x.stays)
+_spf_shared(x) = _SPFTerm(x, nothing, nothing, x, x)
+_spf_cell(x, entry = false) = _SPFTerm(nothing, nothing, x, x, x, entry)
+_spf_like(x::_SPFTerm, a, c, t, orig, here) = _SPFTerm(a, c, t, orig, here, x.entry, x.stays)
 _spf_isshared(x::_SPFTerm) = x.t === nothing
 # Whether the term is `c * t` with nothing that the cells share in `t`.
 _spf_isproduct(x::_SPFTerm) = !_spf_isshared(x) && x.a === nothing && x.stays == 0
@@ -174,8 +180,9 @@ mutable struct _SPFCtx
     # What a call read as algebra rests on, by its expression (`_spf_note_moved!`).
     moved::IdDict{Any,Any}
     kept::Vector{Pair{Any,Symbol}}  # a shared number that stays in the cell => its local
+    inverses::Vector{Pair{Any,Symbol}}  # the inverse of one that the cell divides by => its local
     written::Int                   # how much code has been read (`_spf_grown!`)
-    _SPFCtx(args...) = new(IdDict{Any,Any}(), Pair{Any,Symbol}[], 0, args...)
+    _SPFCtx(args...) = new(IdDict{Any,Any}(), Pair{Any,Symbol}[], Pair{Any,Symbol}[], 0, args...)
     index::Symbol
     percell::Set{Symbol}           # names the cell binds
     atoms::Vector{Pair{Any,Bool}}  # shared condition => the value assumed
@@ -224,60 +231,61 @@ _spf_reads_value(x) = x isa Symbol ||
 
 # --- terms --------------------------------------------------------------------
 
-function _spf_neg(x::_SPFTerm, orig)
+function _spf_neg(x::_SPFTerm, orig, here)
     _spf_isshared(x) && return _spf_shared(orig)
     _spf_like(x, x.a === nothing ? nothing : _spf_neg(x.a),
-              x.c === nothing ? -1 : (x.c === -1 ? nothing : _spf_neg(x.c)), x.t, orig)
+              x.c === nothing ? -1 : (x.c === -1 ? nothing : _spf_neg(x.c)), x.t, orig, here)
 end
-function _spf_add(x::_SPFTerm, y::_SPFTerm, orig, ctx)
+function _spf_add(x::_SPFTerm, y::_SPFTerm, orig, here, ctx)
     _spf_isshared(x) && _spf_isshared(y) && return _spf_shared(orig)
     entry, stays = _spf_sums_entry(x) || _spf_sums_entry(y), max(x.stays, y.stays)
     if entry && (x.a !== nothing || y.a !== nothing)
-        t = _spf_add(_spf_in_cell!(ctx, x), _spf_in_cell!(ctx, y))
         stays = max(stays, _spf_reads_value(x.a) || _spf_reads_value(y.a) ? 2 : 1)
-        return _SPFTerm(nothing, nothing, t, orig, true, _spf_saves(ctx, stays, t))
+        return _SPFTerm(nothing, nothing, here, orig, here, true, _spf_saves(ctx, stays, here))
     end
-    _spf_isshared(x) && return _spf_like(y, _spf_add(x.a, y.a), y.c, y.t, orig)
-    _spf_isshared(y) && return _spf_like(x, _spf_add(x.a, y.a), x.c, x.t, orig)
+    _spf_isshared(x) && return _spf_like(y, _spf_add(x.a, y.a), y.c, y.t, orig, here)
+    _spf_isshared(y) && return _spf_like(x, _spf_add(x.a, y.a), x.c, x.t, orig, here)
     _spf_same(x.c, y.c) &&
-        return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig, x.entry || y.entry, stays)
+        return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig, here, x.entry || y.entry, stays)
     x.c === nothing && y.c === -1 &&
-        return _SPFTerm(_spf_add(x.a, y.a), nothing, _spf_call(:-, x.t, y.t), orig, entry, stays)
+        return _SPFTerm(_spf_add(x.a, y.a), nothing, _spf_call(:-, x.t, y.t), orig, here, entry, stays)
     # Two parts with different factors have no one factor to take out: each
     # factor goes back into the cell.
     t = _spf_call(:+, _spf_scale(_spf_folded!(ctx, x.c), x.t), _spf_scale(_spf_folded!(ctx, y.c), y.t))
-    _SPFTerm(_spf_add(x.a, y.a), nothing, t, orig, entry, _spf_saves(ctx, stays, t))
+    _SPFTerm(_spf_add(x.a, y.a), nothing, t, orig, here, entry, _spf_saves(ctx, stays, t))
 end
 
-# A term as the cell computes it: the number that the cells share stays in it.
-# It is the cell's own code, unless that would compute in every cell what the
-# factored loop computes once.
-function _spf_in_cell!(ctx::_SPFCtx, x::_SPFTerm)
-    _spf_isshared(x) && return _spf_kept!(ctx, x.a)
-    _spf_arithmetic(x.a) && _spf_arithmetic(x.c, false) && !_spf_reads_local(ctx, x.t) && return x.orig
-    t = _spf_scale(_spf_folded!(ctx, x.c), x.t)
-    x.a === nothing ? t : _spf_add(_spf_kept!(ctx, x.a), t)
+# An operand of arithmetic as the factored cell computes it. A literal stays where the
+# author wrote it: `x / 3f0` is a `Float64` division for a `Float64`, and
+# `inv(3f0) * x` is off in the eighth digit.
+_spf_in_cell!(ctx::_SPFCtx, x::_SPFTerm) = _spf_isshared(x) ? _spf_kept!(ctx, x.orig) : x.here
+# The arithmetic `callee(terms...)` with these operands. A division by a number that
+# reads a value is a product with its inverse, which is computed once and admitted as a
+# factor is (`_spf_folded!`).
+function _spf_here!(ctx::_SPFCtx, f, callee, terms)
+    f === Base.:/ && length(terms) == 2 && _spf_isshared(terms[2]) && _spf_reads_value(terms[2].orig) &&
+        return _spf_call(:*, _spf_local!(ctx.inverses, ctx, "_inverse_", _spf_call(:inv, terms[2].orig)), _spf_in_cell!(ctx, terms[1]))
+    _spf_authored(Expr(:call, callee, Any[_spf_in_cell!(ctx, x) for x in terms]...))
 end
+# A sign that the author wrote is no sign that this pass writes (`_spf_negated`):
+# `x + (-s)` is not `x - s` for `s = 0x03`.
+_spf_authored(call) = _spf_negated(call) ? Expr(:call, GlobalRef(@__MODULE__, :-), call.args[2]) : call
 # A shared number that stays in the cell. One with a call in it is computed once,
 # before the loop. Julia's compiler takes arithmetic out of a loop.
-function _spf_kept!(ctx::_SPFCtx, a)
-    _spf_negated(a) && return _spf_neg(_spf_kept!(ctx, a.args[2]))
-    _spf_arithmetic(a) && return a
-    k = _spf_position(ctx.kept, a)
-    k === nothing || return last(ctx.kept[k])
-    name = Symbol(ctx.prefix, "_kept_", length(ctx.kept) + 1)
-    push!(ctx.kept, a => name)
-    name
+_spf_kept!(ctx::_SPFCtx, a) = _spf_arithmetic(a) ? a : _spf_local!(ctx.kept, ctx, "_kept_", a)
+# The local that holds `x`, a new one in `entries` unless it has one.
+function _spf_local!(entries, ctx::_SPFCtx, kind, x)
+    k = _spf_position(entries, x)
+    k === nothing || return last(entries[k])
+    push!(entries, x => Symbol(ctx.prefix, kind, length(entries) + 1))
+    last(last(entries))
 end
-_spf_arithmetic(a, divides = true) = !(a isa Expr) ||
-    a.head === :call && _all_of(x -> _spf_arithmetic(x, divides), @view a.args[2:end]) && begin
-        f = _rw_resolve(a.args[1], @__MODULE__)
-        f in (Base.:+, Base.:-, Base.:*, _native_mul) || divides && f in (Base.:/, Base.inv)
-    end
+_spf_arithmetic(a) = !(a isa Expr) || a.head === :call && _all_of(_spf_arithmetic, @view a.args[2:end]) &&
+    _rw_resolve(a.args[1], @__MODULE__) in (Base.:+, Base.:-, Base.:*, _native_mul, Base.:/, Base.inv)
 # Whether code of the cell reads a number that is computed before the loop.
-_spf_reads_local(ctx::_SPFCtx, t) = !(isempty(ctx.kept) && isempty(ctx.factors)) &&
+_spf_reads_local(ctx::_SPFCtx, t) = !(isempty(ctx.kept) && isempty(ctx.inverses) && isempty(ctx.factors)) &&
     (names = _spf_names!(Set{Symbol}(), t);
-     _any_of(p -> last(p) in names, ctx.kept) || _any_of(p -> last(p) in names, ctx.factors))
+     _any_of(entries -> _any_of(p -> last(p) in names, entries), (ctx.kept, ctx.inverses, ctx.factors)))
 _spf_saves(ctx::_SPFCtx, stays, t) = stays == 2 && _spf_reads_local(ctx, t) ? 3 : stays
 
 # A factor that an addition puts back into the cell. One that reads a value is
@@ -286,24 +294,17 @@ _spf_saves(ctx::_SPFCtx, stays, t) = stays == 2 && _spf_reads_local(ctx, t) ? 3 
 # into the cell as an expression, an infinite `inv(scale)^2` met a zero
 # residual there and made the total NaN where every cell's own value is
 # finite. A literal factor stays as written.
-function _spf_folded!(ctx::_SPFCtx, c)
-    _spf_reads_value(c) || return c
-    k = _spf_position(ctx.factors, c)
-    k === nothing || return last(ctx.factors[k])
-    name = Symbol(ctx.prefix, "_factor_", length(ctx.factors) + 1)
-    push!(ctx.factors, c => name)
-    name
-end
+_spf_folded!(ctx::_SPFCtx, c) = _spf_reads_value(c) ? _spf_local!(ctx.factors, ctx, "_factor_", c) : c
 # A shared value `s` times `x`.
-_spf_times(s, x::_SPFTerm, orig) = _spf_isshared(x) ? _spf_shared(orig) :
-    _spf_like(x, x.a === nothing ? nothing : _spf_mul(s, x.a), _spf_mul(s, x.c), x.t, orig)
+_spf_times(s, x::_SPFTerm, orig, here) = _spf_isshared(x) ? _spf_shared(orig) :
+    _spf_like(x, x.a === nothing ? nothing : _spf_mul(s, x.a), _spf_mul(s, x.c), x.t, orig, here)
 
 # Whether a term has outgrown the code `source` that it was read from and all code
 # in front of it, `times` over. A line that reads another one twice holds its term
 # twice, and so 20 lines `d2 = d1 + d1` would hold the first one a million times.
 function _spf_grown!(ctx::_SPFCtx, source, x::_SPFTerm, times)
     ctx.written += _spf_nodes(source)
-    _spf_nodes(x.a) + _spf_nodes(x.c) + _spf_nodes(x.t) + _spf_nodes(x.orig) > times * ctx.written + 32
+    sum(_spf_nodes, (x.a, x.c, x.t, x.orig, x.here)) > times * ctx.written + 32
 end
 _spf_nodes(ex) = ex isa Expr ? 1 + sum(_spf_nodes, ex.args; init = 0) : 1
 
@@ -379,7 +380,7 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         no = _spf_guarded(e.args[3], env, ctx)
         orig = Expr(:if, condition.orig, yes.orig, no.orig)
         selected = _spf_cell_selection(e, condition, yes, no, env, ctx)
-        selected === nothing || return _spf_like(selected, selected.a, selected.c, selected.t, orig)
+        selected === nothing || return _spf_like(selected, selected.a, selected.c, selected.t, orig, orig)
         return _spf_isshared(condition) && _spf_isshared(yes) && _spf_isshared(no) ?
             _spf_shared(orig) : _spf_cell(orig, _spf_sums_entry(yes) || _spf_sums_entry(no))
     elseif head === :call
@@ -473,9 +474,10 @@ end
 # What reading a term adds to the context, to be undone when the reading is
 # not taken.
 _spf_state(ctx::_SPFCtx) = (length(ctx.atoms), length(ctx.reads), length(ctx.effects),
-    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held), length(ctx.seen), length(ctx.kept))
+    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held), length(ctx.seen), length(ctx.kept),
+    length(ctx.inverses), ctx.written)
 function _spf_restore!(ctx::_SPFCtx, state)
-    atoms, reads, effects, guarded, parts, factors, held, seen, kept = state
+    atoms, reads, effects, guarded, parts, factors, held, seen, kept, inverses, written = state
     resize!(ctx.atoms, atoms)
     resize!(ctx.reads, reads)
     resize!(ctx.effects, effects)
@@ -485,6 +487,8 @@ function _spf_restore!(ctx::_SPFCtx, state)
     resize!(ctx.held, held)
     resize!(ctx.seen, seen)
     resize!(ctx.kept, kept)
+    resize!(ctx.inverses, inverses)
+    ctx.written = written
     ctx
 end
 
@@ -696,7 +700,7 @@ function _spf_product_term(f, terms::Vector{_SPFTerm}, ctx::_SPFCtx)
     k = _spf_position(ctx.parts, call)
     name = k === nothing ? Symbol(ctx.prefix, "_part_", length(ctx.parts) + 1) : last(ctx.parts[k])
     k === nothing && push!(ctx.parts, call => name)
-    term = _spf_times(name, x, _spf_call(:*, x.orig, name))
+    term = _spf_times(name, x, _spf_call(:*, x.orig, name), _spf_call(:*, x.here, name))
     _spf_note_moved!(ctx, term, _SPFTerm[x, _spf_shared(name)])
     term
 end
@@ -712,10 +716,7 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
     args = e.args[2:end]
     terms = _SPFTerm[_spf_term(a, env, ctx) for a in args]
     orig = Expr(:call, callee, Any[t.orig for t in terms]...)
-    # A sign that the author wrote is no sign that this pass writes (`_spf_negated`):
-    # `x + (-s)` is not `x - s` for `s = 0x03`.
-    all(_spf_isshared, terms) && return _spf_shared(!_spf_negated(orig) ? orig :
-        Expr(:call, GlobalRef(@__MODULE__, :-), orig.args[2]))
+    all(_spf_isshared, terms) && return _spf_shared(_spf_authored(orig))
     f = _rw_resolve(callee, @__MODULE__)
     if f === nothing
         # A call through the callables table (`__callables__[k]`) of a function.
@@ -744,33 +745,37 @@ end
 # The term of a call of `f` with an operand of the cell: arithmetic where `f`
 # is, and the call as written otherwise.
 function _spf_algebra(f, callee, args, terms::Vector{_SPFTerm}, orig::Expr, ctx::_SPFCtx)
+    here() = _spf_here!(ctx, f, callee, terms)
     if f === Base.identity && length(terms) == 1
         x = only(terms)
-        return _spf_like(x, x.a, x.c, x.t, orig)
+        return _spf_like(x, x.a, x.c, x.t, orig, here())
     elseif f === Base.:+
         result = terms[1]
         for k in 2:length(terms)
-            result = _spf_add(result, terms[k], k == length(terms) ? orig : nothing, ctx)
+            pair = (result, terms[k])
+            result = _spf_add(pair..., k == length(terms) ? orig : _spf_call(:+, result.orig, terms[k].orig),
+                              _spf_here!(ctx, f, callee, pair), ctx)
         end
-        return length(terms) == 1 ? _spf_like(result, result.a, result.c, result.t, orig) : result
+        return length(terms) == 1 ? _spf_like(result, result.a, result.c, result.t, orig, here()) : result
     elseif f === Base.:- && length(terms) == 1
-        return _spf_neg(terms[1], orig)
+        return _spf_neg(terms[1], orig, here())
     elseif f === Base.:- && length(terms) == 2
-        return _spf_add(terms[1], _spf_neg(terms[2], _spf_call(:-, terms[2].orig)), orig, ctx)
+        x, y = terms
+        return _spf_add(x, _spf_neg(y, _spf_call(:-, y.orig), nothing), orig, here(), ctx)
     elseif f === Base.:* || f === _native_mul
         cells = findall(!_spf_isshared, terms)
         if length(cells) == 1
             k = only(cells)
             shared = Any[t.orig for (j, t) in enumerate(terms) if j != k]
             s = foldl(_spf_mul, shared; init = nothing)
-            return _spf_times(s, terms[k], orig)
+            return _spf_times(s, terms[k], orig, here())
         elseif length(cells) == 2
-            sq = _spf_square_product(terms, cells, orig)
+            sq = _spf_square_product(terms, cells, orig, here)
             sq === nothing || return sq
         end
         return _spf_cell(orig)
     elseif f === Base.:/ && length(terms) == 2 && _spf_isshared(terms[2]) && !_spf_isshared(terms[1])
-        return _spf_times(_spf_call(:inv, terms[2].orig), terms[1], orig)
+        return _spf_times(_spf_call(:inv, terms[2].orig), terms[1], orig, here())
     # A shared factor passes through an integer power, `literal_pow`, `abs` and
     # `abs2` of `c * t`; `_spf_plate` guards extracted squares and powers with
     # `_plate_square_sum_usable` / `_plate_power_range_key` against subnormal
@@ -778,21 +783,21 @@ function _spf_algebra(f, callee, args, terms::Vector{_SPFTerm}, orig::Expr, ctx:
     elseif f === Base.:^ && length(terms) == 2 && args[2] isa Int && _spf_isproduct(terms[1])
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c, args[2]),
-                        Expr(:call, callee, x.t, args[2]), orig)
+                        Expr(:call, callee, x.t, args[2]), orig, Expr(:call, callee, x.here, args[2]))
     elseif f === Base.literal_pow && length(terms) == 3 &&
             _rw_resolve(args[1], @__MODULE__) === Base.:^ && _spf_isproduct(terms[2]) &&
             _spf_val_int(args[3]) !== nothing
         x = terms[2]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, args[1], x.c, args[3]),
-                        Expr(:call, callee, args[1], x.t, args[3]), orig)
+                        Expr(:call, callee, args[1], x.t, args[3]), orig, Expr(:call, callee, args[1], x.here, args[3]))
     elseif f === Base.abs && length(terms) == 1 && _spf_isproduct(terms[1])
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c),
-                        Expr(:call, callee, x.t), orig, x.entry)
+                        Expr(:call, callee, x.t), orig, here(), x.entry)
     elseif f === Base.abs2 && length(terms) == 1 && _spf_isproduct(terms[1])
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c),
-                        Expr(:call, callee, x.t), orig)
+                        Expr(:call, callee, x.t), orig, here())
     end
     # A read, or a call that hands one of its operands on without rounding a sum.
     _spf_cell(orig, f === Base.getindex ||
@@ -817,7 +822,7 @@ _spf_moved(x::_SPFTerm, ctx::_SPFCtx) = !_spf_isshared(x) &&
     (x.a !== nothing || x.c !== nothing || haskey(ctx.moved, x.orig) || x.stays == 3)
 function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
     # A call that stays as written moves nothing.
-    (_spf_isshared(term) || term.t === term.orig) && return
+    (_spf_isshared(term) || _spf_same(term.t, term.orig)) && return
     _spf_moved(term, ctx) || _any_of(x -> _spf_moved(x, ctx), terms) || return
     operations = Any[term.orig]
     f = _rw_resolve(term.orig.args[1], @__MODULE__)
@@ -831,7 +836,7 @@ function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
 end
 # The calls in a per-cell part that no operand's part holds already.
 function _spf_formed!(out::Vector{Any}, t, terms::Vector{_SPFTerm})
-    Meta.isexpr(t, :call) && !_any_of(x -> _spf_same(x.t, t), terms) || return out
+    Meta.isexpr(t, :call) && !_any_of(x -> _spf_same(x.t, t) || _spf_same(x.here, t), terms) || return out
     push!(out, t)
     foreach(a -> _spf_formed!(out, a, terms), @view t.args[2:end])
     out
@@ -873,7 +878,7 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
     isempty(operations) && return nothing
     before = Pair{Symbol,Any}[[name => call for (call, name) in ctx.parts];
                               [name => a for (a, name) in ctx.kept];
-                              [name => c for (c, name) in ctx.factors];
+                              [name => c for (c, name) in [ctx.inverses; ctx.factors]];
                               [name => call for (call, name) in ctx.reads]; kept]
     map((_spf_distinct(operations), _spf_distinct(leaving))) do asked
         needed = Set{Symbol}()
@@ -949,7 +954,7 @@ end
 
 # Factor a product of two cell terms with the same per-cell base (`z * z`,
 # `-0.5 * z * z`, `(-0.5 * z) * z`, `(-z) * z`, etc.) as a square.
-function _spf_square_product(terms::Vector{_SPFTerm}, cells::Vector{Int}, orig)
+function _spf_square_product(terms::Vector{_SPFTerm}, cells::Vector{Int}, orig, here)
     x, y = terms[cells[1]], terms[cells[2]]
     _spf_isproduct(x) && _spf_isproduct(y) && _spf_same(x.t, y.t) || return nothing
     fx, fy = Any[], Any[]
@@ -975,11 +980,8 @@ function _spf_square_product(terms::Vector{_SPFTerm}, cells::Vector{Int}, orig)
         c_extra = c_extra === nothing ? -1 : _spf_neg(c_extra)
     end
     c_out = c_extra === -1 ? (c_sq === nothing ? -1 : _spf_neg(c_sq)) : _spf_mul(c_extra, c_sq)
-    _SPFTerm(nothing, c_out, _spf_call(:^, x.t, 2), orig)
+    _SPFTerm(nothing, c_out, _spf_call(:^, x.t, 2), orig, here())
 end
-# `_spf_add` with an `orig` of `nothing` is an intermediate of an n-ary sum.
-_spf_add(x::_SPFTerm, y::_SPFTerm, ::Nothing, ctx) =
-    _spf_add(x, y, _spf_call(:+, x.orig, y.orig), ctx)
 
 # --- the loop -----------------------------------------------------------------
 
@@ -1052,9 +1054,9 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
                 # the statement's value is read by its name.
                 env[name] = _spf_grown!(ctx, s.args[2], term, 4) ||
                         term.a === nothing && term.c === nothing && term.stays < 3 ?
-                    _SPFTerm(nothing, nothing, name, name, term.a === nothing && _spf_sums_entry(term),
+                    _SPFTerm(nothing, nothing, name, name, name, term.a === nothing && _spf_sums_entry(term),
                              term.a === nothing ? min(term.stays, 2) : 2) :
-                    _spf_like(term, term.a, term.c, term.t, name)
+                    _spf_like(term, term.a, term.c, term.t, name, _spf_reads_local(ctx, term.here) ? term.here : name)
             end
         end
     catch err
@@ -1101,7 +1103,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
        parts = Any[[Expr(:(=), name, call) for (call, name) in ctx.parts];
                    [Expr(:(=), name, a) for (a, name) in ctx.kept if name in needed]],
        # The folded factors the per-cell part still reads.
-       factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed],
+       factors = Pair{Symbol,Any}[name => value for (value, name) in [ctx.inverses; ctx.factors] if name in needed],
        statements = Any[reads; Any[Expr(:(=), name, rhs) for (name, rhs) in keep]])
 end
 
