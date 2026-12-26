@@ -495,6 +495,7 @@
   Julia calls for such a power, was not seen, in the lines of a kernel neither. Value and slope were wrong without an error. The `^` of a module is taken
   apart now like any function, and a power with such a method is refused.
 - A loop in a kernel whose module has a `:` of its own counted with that one, and value and slope were wrong without an error, or the gradient threw.
+  The same held for a loop that runs backwards where the module has a `+` or a `-` of its own.
 - `3 .* x .+ (x[1] = 2.0)` in a function that a line calls: Julia works the dots out after the write, and the gradient did before it, so value and slope were
   wrong without an error. It is refused now, as it was in a line of the kernel already.
 - A method of yours for `Base.broadcasted` that gets dots inside of dots, as for `f.(x, g.(x))`, was not seen, and value and slope were wrong without an

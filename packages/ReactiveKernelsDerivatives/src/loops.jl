@@ -975,11 +975,11 @@ function lines_of(b::Builder, l::Loop, uses, operand, stored)
         foreach(((x, a),) -> push!(inside, Expr(:(=), x, a)), next)
     end
     counter = something(l.counter, l.position)
+    # The module of the kernel can have a `:`, a `+` or a `-` of its own.
+    of_julia(name) = spelled(b, GlobalRef(Base, name))
     l.counter === nothing ||
-        pushfirst!(inside, Expr(:(=), l.position, Expr(:call, :-, Expr(:call, :+, l.passes, 1), counter)))
-    # The module of the kernel can have a `:` of its own.
-    colon = isdefined(b.mod, :(:)) && getglobal(b.mod, :(:)) === (:) ? :(:) : GlobalRef(Base, :(:))
-    push!(lines, arranged(b, l, Expr(:for, Expr(:(=), counter, Expr(:call, colon, 1, l.passes)), Expr(:block, inside...))))
+        pushfirst!(inside, Expr(:(=), l.position, Expr(:call, of_julia(:-), Expr(:call, of_julia(:+), l.passes, 1), counter)))
+    push!(lines, arranged(b, l, Expr(:for, Expr(:(=), counter, Expr(:call, of_julia(:(:)), 1, l.passes)), Expr(:block, inside...))))
     foreach((f, x) -> haskey(uses, f) && push!(lines, Expr(:(=), f, x)), l.finals, l.carried)
     lines
 end

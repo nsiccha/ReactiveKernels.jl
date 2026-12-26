@@ -292,3 +292,24 @@ end
 @testset "dots inside of dots beside such a method are taken: $line" for line in ("sum(abs2.(q) .^ 4)", "sum(abs2.(q) .* q) + plus(q[1], q[2])")
     is_right_at(of_a_line(OwnDots, line)..., [0.5, -0.8, 1.5])
 end
+
+# The gradient writes operators of its own, and they are Julia's also where the module of the kernel has others.
+module OwnOperators
+using ReactiveKernels
+module Elsewhere
+both(q) = sum(log.(exp.(q) .+ exp.(2 .* q)))
+end
+-(a, b) = Base.:-(b, a)
++(a, b) = Base.:-(a, b)
+end
+calls_by_a_bare_name(x) = Symbol[]
+calls_by_a_bare_name(x::Expr) = union(x.head === :call && x.args[1] isa Symbol ? [x.args[1]] : Symbol[], map(calls_by_a_bare_name, x.args)...)
+@testset "operators of the kernel's module are not the gradient's: $line" for line in ("begin; s = 1.0; for a in q; s = sin(s * a); end; s * q[2]; end", "begin; x = copy(q); for t in 1:3; x = x .* sin.(x); end; sum(x); end",
+    "begin; s = 1.0; for a in q; s = max(s * a, 0.3); end; s * q[2]; end", "Elsewhere.both(q)", "sum(log1p.(exp.(q))) * q[2]")
+    kernel, plain = of_a_line(OwnOperators, line)
+    is_right_at(kernel, plain, [0.5, -0.8, 1.5])
+    for recipe in gradient_kernel(kernel; active = :q, want = :lp).graph.recipes, name in calls_by_a_bare_name(recipe.source)
+        base = Symbol(lstrip(String(name), '.'))
+        @test !isdefined(OwnOperators, base) || !isdefined(Base, base) || getglobal(OwnOperators, base) === getglobal(Base, base)
+    end
+end

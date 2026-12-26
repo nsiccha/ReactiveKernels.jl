@@ -334,7 +334,7 @@ function spelled(b::Builder, s::Statement, args)
     # With its full name, as `v = sum(x)` of a plain name is no part of a loop for the core.
     s.f in (sum, dot) && !s.dotted && return Expr(:call, GlobalRef(s.f === sum ? Base : LinearAlgebra, nameof(s.f)), args...)
     s.dotted || return Expr(:call, s.f === exp && is_number(b.types[s.name]) ? NATIVE_EXP : spelled(b, s.ref), args...)
-    s.f === raised && return Expr(:call, :.+, Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3])
+    s.f === raised && return called(spelled(b, GlobalRef(Base, :+)), Any[Expr(:., spelled(b, GlobalRef(Base, :max)), Expr(:tuple, args[1:2]...)), args[3]], true)
     called(s.f === exp ? NATIVE_EXP : spelled(b, s.ref), args, true)
 end
 function called(head, args, dotted::Bool)
