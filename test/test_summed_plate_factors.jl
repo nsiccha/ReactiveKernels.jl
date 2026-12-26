@@ -1038,16 +1038,16 @@ const LEFT_FORMS = (
     @test slope(k) === slope(own)
 end
 
-# Of the cell below only the exponential of its log scale is taken once for all rows. That is
-# the work of another pass; the second kernel writes it by hand.
-@kernel log_laplace_left(x::Vector{Float64}, s::Float64, b::Float64) = begin
-    rows = plate(x) do xi; -abs(_scaled_residual(xi - s, b)) - b - xi; end
+# Of the cell below, with a location for each row, only the exponential of its log scale is taken
+# once for all rows. That is the work of another pass; the second kernel writes it by hand.
+@kernel log_laplace_left(x::Vector{Float64}, m::Vector{Float64}, b::Float64) = begin
+    rows = plate(x, m) do xi, mi; -abs(_scaled_residual(xi - mi, b)) - b - xi; end
     total = sum(rows)
     return total
 end
-@kernel log_laplace_by_hand(x::Vector{Float64}, s::Float64, b::Float64) = begin
+@kernel log_laplace_by_hand(x::Vector{Float64}, m::Vector{Float64}, b::Float64) = begin
     r = _reciprocal_scale(b)
-    rows = plate(x) do xi; -abs(_scaled_residual(xi - s, b, r)) - b - xi; end
+    rows = plate(x, m) do xi, mi; -abs(_scaled_residual(xi - mi, b, r)) - b - xi; end
     total = sum(rows)
     return total
 end
@@ -1055,12 +1055,15 @@ end
     k, by_hand = prepare(log_laplace_left), prepare(log_laplace_by_hand; simplify = false)
     @test !_factored(k)
     @test occursin("_reciprocal_scale", _code(k))
-    slope(k, args...) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(args[1]), Enzyme.Const(args[2]), Enzyme.Active(args[3]))[1][3]
-    @testset "$(length(x)) rows from $s, b = $b" for (s, step) in ((0.8, 0.3), (1.7667072e9, 0.01)), x in (Float64[], [s + step * i for i in 1:10]), b in (0.7, -0.3)
-        @test k(x, s, b) === by_hand(x, s, b)
-        @test slope(k, x, s, b) === slope(by_hand, x, s, b)
-        bound = prepare(log_laplace_left; bound = (; x, s))
-        @test bound(b) === by_hand(x, s, b)
+    slope(k, x, m, b) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(x), Enzyme.Const(m), Enzyme.Active(b))[1][3]
+    @testset "$rows rows from $s, b = $b" for (s, step) in ((0.8, 0.3), (1.7667072e9, 0.01)), rows in (0, 10), b in (0.7, -0.3)
+        x = [s + step * i for i in 1:rows]
+        m = [s - 0.5step + step * i for i in 1:rows]
+        @test k(x, m, b) === by_hand(x, m, b)
+        @test slope(k, x, m, b) === slope(by_hand, x, m, b)
+        bound = prepare(log_laplace_left; bound = (; x, m))
+        @test !_factored(bound)
+        @test bound(b) === by_hand(x, m, b)
     end
 end
 
