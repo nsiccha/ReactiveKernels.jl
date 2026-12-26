@@ -244,12 +244,13 @@ function lower_loop!(b::Builder, s::Scope, ex::Expr)
         a isa Unreadable && refuse("`", n, "` ", a.why)
     end
     filled = intersect(carried, filled_names!(Set{Symbol}(), body))
-    foreach(n -> not_shared(b, s, n, s.names[n]), filled)
-    # `x .= …` gives `x` another vector here, and the loop would go on with the entries of the old one.
+    # `x .= …` gives `x` another vector here, and the loop would go on with the entries of the old one. In front of
+    # `not_shared`: a loop over a view of `x` is refused there too, and this one says what to do.
     for n in filled, each in read
         isdisjoint(memory(b, s.names[n]), memory(b, each)) ||
             refuse("a loop over the entries of `", n, "` that writes into all of `", n, "`; let it run over `eachindex(", n, ")` or over a copy")
     end
+    foreach(n -> not_shared(b, s, n, s.names[n]), filled)
     # Each part of a carried tuple is carried on its own.
     whole = Parts(seeds)
     # Each carried vector has a column of its own in a pass, also where another value has the same
