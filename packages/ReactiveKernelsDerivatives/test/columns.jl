@@ -390,17 +390,6 @@ end
     end
 end
 end
-# Enzyme's slope, or `NaN` in the shape of `like` where Enzyme throws, which `like_enzyme` counts as wrong:
-# in `hands_on_its_row` the vector that is carried is an array first and then a row of one.
-function slope_or_nan(theirs, args, like)
-    try
-        theirs(args...)[2]
-    catch e
-        e isa Enzyme.Compiler.IllegalTypeAnalysisException || rethrow()
-        println("  Enzyme throws in \"", Test.get_testset().description, "\", ", size(args[2]), ": ", first(split(sprint(showerror, e), '\n')))
-        fill(NaN, size(like))
-    end
-end
 # The slopes by hand.
 function slope_of_follows(q, X, w)
     x, d, s = copy(w), zero(w), 0.0
@@ -428,8 +417,10 @@ end
         for n in (4, 1, 0)
             args = [0.7, 0.2], X[1:n, :], w
             value, slope = g(args...)
-            @test value ≈ f(args...)
-            like_enzyme((slope,), (slope_or_nan(theirs, args, slope),), (by_hand(args...),))
+            @test value ≈ f(args...) && close_to(slope, by_hand(args...); tolerance = 1e-11)
+            # In `hands_on_its_row` the vector that is carried is an array first and then a row of one. Not every Enzyme takes that.
+            enzyme = ask_enzyme(theirs, args...)
+            enzyme === nothing || like_enzyme((slope,), (last(enzyme),), (by_hand(args...),))
         end
         for short in ([0.3, 1.0], [0.3])    # `follows_the_rows` repeats a single entry
             name === :follows_the_rows && length(short) == 1 && continue
