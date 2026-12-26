@@ -797,6 +797,26 @@ end
     end)
 end
 
+# `hcat(parts...)` of dense vectors and matrices with `n` rows each. SparseArrays
+# has a method of `hcat` for dense arrays too, so code that calls it is discarded
+# and compiled again when SparseArrays loads after RK.
+function _ls_columns(n::Int, parts...)
+    columns = Matrix{promote_type(map(eltype, parts)...)}(undef, n, sum(part -> size(part, 2), parts))
+    done = 0
+    for part in parts
+        done = _ls_copy_columns!(columns, done, part)
+    end
+    columns
+end
+function _ls_copy_columns!(columns, done::Int, part)
+    size(part, 1) == size(columns, 1) || throw(DimensionMismatch(
+        "$(size(part, 1)) rows beside columns of $(size(columns, 1)) rows"))
+    for j in axes(part, 2), i in axes(part, 1)
+        columns[i, done + j] = part[i, j]
+    end
+    done + size(part, 2)
+end
+
 # A design the binding may copy entry by entry: its entries are stored in an
 # `Array`, directly or through a view, reshape, adjoint or transpose
 # (`_native_mul_operand`, the operands RK's own product loop reads the same
@@ -919,7 +939,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
         shared = Symbol[v for (i, v) in enumerate(columns) if i ∉ grouped]
         quote
             _ls_index_data(data[$index], n) || return $unusable
-            _ls_statistics_mixed(data[$index], $gathered, _native_hcat($(shared...)), b, scales)
+            _ls_statistics_mixed(data[$index], $gathered, _ls_columns(n, $(shared...)), b, scales)
         end
     elseif _ls_grouped(S)
         quote
@@ -928,7 +948,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
                 $(!_all_of(term -> _ls_product_coefficient(first(term)), terms)))
         end
     else
-        :(_ls_statistics_dense(_native_hcat($(columns...)), b, scales))
+        :(_ls_statistics_dense(_ls_columns(n, $(columns...)), b, scales))
     end
     quote
         n = response isa AbstractVector ? length(response) : 0
