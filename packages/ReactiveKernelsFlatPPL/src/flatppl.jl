@@ -899,9 +899,9 @@ function scalar_call!(ctx, f, args; broadcast=false)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
     f === RK._native_exp && (f = exp)
-    if f === div
-        length(args) == 2 || unsupported("div requires two Int operands")
-        return defer!(ctx, quotient!(ctx, args..., n), div, args)
+    if f === div || f === rem
+        length(args) == 2 || unsupported("$f requires two Int operands")
+        return defer!(ctx, integer_division!(ctx, f, args..., n), f, args)
     elseif (f === min || f === max) && length(args) >= 2
         return foldl((a, b) -> extremum!(ctx, f, a, b), args)
     end
@@ -1372,6 +1372,8 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
             return constant!(ctx, floatmax(Float64))
         elseif (f === getindex || f === RK._readonly_gather) && length(ex.args) in (3, 4) && is_named(ex.args[2], env)
             return guarded_read(ctx, lower(ex.args[2]), child.(ex.args[3:end])..., active)
+        elseif f === isempty && length(ex.args) == 2 && is_named(ex.args[2], env)
+            return call!(ctx, f, (lower(ex.args[2]),))
         elseif f in (length, size) && length(ex.args) == (f === length ? 2 : 3) && is_named(ex.args[2], env)
             # The length of an array that exists does not depend on the arm.
             return call!(ctx, f, lower.(ex.args[2:end]))
@@ -1548,6 +1550,14 @@ function expr!(ctx, ex, env, mod, captures)
         singleton = singleton_call(ex, env, mod, captures)
         singleton === nothing || return singleton
         f = lower(first(ex.args))
+        if f === stack && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
+            kw = only(ex.args[2].args)
+            Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && kw.args[2] === 1 ||
+                unsupported("expected literal dims=1 for a stack of rows")
+            x = lower(ex.args[3])
+            x isa CellSeries && x.fields === nothing || unsupported("expected real rows of one length")
+            return MatrixTerm("rowstack($x)", x.n, x.width, Matrix{Float64}, nothing)
+        end
         if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
             Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && kw.args[2] in (1, 2) ||
@@ -2463,6 +2473,9 @@ calls with a retained plan, tuple fields at literal positions, plates
 over a tuple of numbers or the rows or columns of a matrix, vector
 broadcasts, sums, real vector `cumsum`, gathers and slices, `fill`, real matrix
 products and transposes, `logsumexp(m; dims = 1)` or `dims = 2`, elementwise plates and scans over equally long sequences.
+For a shared integer vector `n`, a plate over `1:length(n)` can compute
+`prod(n[1:j-1])`, starting with 1. Use `div` and `%` for integer quotients and
+remainders, and `stack(rows; dims=1)` for equal-length real rows from an inner plate.
 Write a `for` loop as a scan or as a sum of a broadcast.
 A scalar scan returns its new state. A scan carrying several named
 `Float64` fields can output a

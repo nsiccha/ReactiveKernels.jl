@@ -150,9 +150,13 @@ If `n` is an array size, `min(1, n)` is written as 1 and `max(1, n)` as `n`,
 because no array is empty. The FlatPPL compiler does not accept any other `min`
 or `max` as an array size, such as the end of `x[1:min(2, n)]`.
 `ifelse(class == 2, a, b)` selects by an integer class in a plate.
-Use `div(a,b)` on two `Int` operands.
-It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible
-zero divisors and integer overflow.
+On two integers `div(a,b)` truncates toward zero and `a % b` gives the remainder.
+For example, `div(-7,3) == -2` and `-7 % 3 == -1`. RK checks for zero divisors
+and integer overflow.
+
+Over `1:length(n)`, `prod(n[1:j-1])` gives the products before each
+position of a shared integer vector, like `[1, 2, 6]` for `[2, 3, 4]`.
+Use `stack(rows; dims=1)` for equal-length real rows from an inner plate.
 
 `fill(s, length(y))` repeats one scalar and takes its length from the inputs.
 `sum(f, x)` sums `f.(x)`, and `prod(f, x)` multiplies them. A helper can keep whole vectors in a tuple.
