@@ -247,7 +247,7 @@ function _derivative_cut_lowering(spec::KernelSpec, name::Symbol, have, want;
 end
 
 function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol)
-    p = _fuse_authored_plate_chains(_partial_apply(p, ()))
+    p = _fuse_authored_plate_chains(_owned_inputs(_partial_apply(p, ())))
     # A branch's compiled companion can embed execution-only prepared
     # children. Keep its authored region for source backends, just as for a
     # plate or scan; a linear operation table has lost that source boundary.
@@ -864,7 +864,7 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     end
     staged_specs = staged === nothing ? nothing : map(s -> s === nothing ? nothing : first(s), staged)
     staged_ops = staged === nothing ? nothing : map(s -> s === nothing ? nothing : last(s), staged)
-    lane = _lane_kernel(_partial_apply(plan(spec; have = inputs, want = primal), ()))
+    lane = _lane_kernel(_owned_inputs(_partial_apply(plan(spec; have = inputs, want = primal), ())))
     rule(Result) = DerivativeRule{name,N,inputs,primal_spec,forward_spec,reverse_specs,
                                   staged_specs,typeof(primal_ops),typeof(forward_ops),
                                   typeof(reverse_ops),typeof(staged_ops),typeof(lane),

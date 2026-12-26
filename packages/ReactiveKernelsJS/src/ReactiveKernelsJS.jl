@@ -17,7 +17,7 @@ using LinearAlgebra, Random
 using ReactiveKernels: RuntimeGeneratedFunctions
 # What ties the printer to the core: beside the declared `Emission`, every core
 # name its files read. A change to one of them is a change here too.
-using ReactiveKernels: Emission,
+using ReactiveKernels: Emission, _first_places,
     ADDerivativeKernel, ADValueAndGradientKernel, Graph, InputCheck, KernelSpec, Plan,
     PreparedKernel, Procedures, Recipe, Value, ValueId, _AuthoredCallCheck,
     _AuthoredInputCheck, _AuthoredPlateOp, _AuthoredScanOp, _BoundConstant, _EXECUTION_PLAN,
@@ -30,7 +30,7 @@ using ReactiveKernels: Emission,
     _kernel_destructure_element, _kernel_want_leaves, _native_broadcast_materialize,
     _native_broadcasted, _native_exp, _native_hcat, _native_hvcat, _native_mul,
     _native_scalar_exp, _native_sum_add, _native_sum_value, _native_vcat,
-    _owns_array_regions, _plate_array_fold, _readonly_gather, _readonly_gather_runs,
+    _owned_inputs, _owns_array_regions, _plate_array_fold, _readonly_gather, _readonly_gather_runs,
     _runtime_check, _scan_result_type, _scan_step_argument_types, _simplify,
     _source_first_cell_values, _source_plate_split, _source_scan_split,
     _stable_generated_name, _stable_producer, _stable_recipe_op, _translation_endless,

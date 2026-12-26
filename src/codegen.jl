@@ -4462,7 +4462,7 @@ _kernel_ops(variant::_PlateArmVariant) =
 
 # Preparation may cut an arm's already selected plan at cached values. Keep
 # that exact recipe selection instead of asking the planner to choose again.
-_plate_arm_plan(spec) = plan(spec)
+_plate_arm_plan(spec) = _owned_inputs(plan(spec); once = false)
 _plate_arm_plan(p::Plan) = p
 
 # The cell kernel with every branch its cells' concrete operand types decide
@@ -6726,7 +6726,7 @@ function _plate_has_sum(ex)
 end
 _plate_sum_candidate(r) = !r.effectful && length(r.outputs) == 1 &&
     (r.op === sum && length(r.inputs) == 1 ||
-     r.op isa _KernelSourceOp && _plate_has_sum(r.source))
+     r.op isa _KernelSourceOp && (_plate_has_sum(r.source) || _has_owned_copy(r.source)))
 
 Base.@nospecializeinfer function _plate_sum_lanes!(
         inner::Plan, groups, @nospecialize(atomic), @nospecialize(callvalues))
@@ -6759,6 +6759,7 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
     # the Symbol keys visible to inference in the operand lookup below.
     inputs = _symbol_dict(Value, _zip(params, r.inputs))
     lowered = _index_run_replace(source) do call
+        _is_owned_copy(call) && return _plate_owned_copy!(lanes, p, r, inputs, call)
         Meta.isexpr(call, :call) && length(call.args) in (2, 3) &&
             _cell_array_function(first(call.args)) === sum || return call
         operand = last(call.args)
@@ -6790,6 +6791,32 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
         Expr(:call, GlobalRef(@__MODULE__, helper), slot, args...)
     end
     lowered === source ? nothing : lowered
+end
+
+# The copy a call in the cell writes into (`_owned_copy`), in a slot the cells
+# share: each cell fills it again. Only where the value of the recipe holds no
+# array, which could be the slot's own and outlive the cell.
+function _plate_owned_copy!(lanes, p::Plan, r::Recipe, inputs, call::Expr)
+    input = _symbol_get(inputs, call.args[2], nothing)
+    input === nothing && return call
+    _holds_no_array(get(lanes.types, canon_id(p.graph, only(r.outputs).id), Any)) || return call
+    V = get(lanes.types, canon_id(p.graph, input.id), Any)
+    V isa Type && isconcretetype(V) && V <: AbstractArray{<:Number} && !isbitstype(V) || return call
+    A = V <: Array ? V : _compact_view(V) ? V.parameters[3] : return call
+    slot = gensym(:owned_copy)
+    push!(lanes.lanes, slot => A)
+    Expr(:call, GlobalRef(@__MODULE__, :_lane_owned_copy), slot, call.args[2])
+end
+@inline _lane_owned_copy(slot, x) = _owned_copy(x)
+@inline function _lane_owned_copy(slot::Base.RefValue{Union{Nothing,A}}, x::A) where {A<:Array}
+    buffer = slot[]
+    buffer === nothing || size(buffer) != size(x) ? _lane_keep!(slot, copy(x)) : copyto!(buffer, x)
+end
+@inline function _lane_owned_copy(slot::Base.RefValue{Union{Nothing,A}},
+                                  x::SubArray{T,N,A}) where {T,N,A<:Array}
+    buffer, dims = slot[], map(length, parentindices(x))
+    entries = buffer === nothing || size(buffer) != dims ? _lane_keep!(slot, A(undef, dims)) : buffer
+    copyto!(_view_like(x, entries), x)
 end
 
 # The recipes of a plate cell over shared values alone that the cells as
@@ -10647,6 +10674,8 @@ end
 function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     _replicated_graph_plan(p) || throw(ArgumentError(
         "position batching requires pure recipes"))
+    # A value the positions share is computed once for all of them.
+    p = _owned_inputs(p; once = false)
     analysis = _replicated_dependency_analysis(p, batched)
     parts = _replicated_parts(p, analysis)
     p = parts.plan
@@ -13849,6 +13878,7 @@ function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
                                 lowered_recipes::Union{Nothing,Base.RefValue{Any}}=nothing,
                                 bound=Set{ValueId}(),
                                 row_ports::Union{Nothing,Base.RefValue{Any}}=nothing)
+    p = _owned_inputs(p; have_types)
     r = _nonallocating_unsupported_recipe(p)
     if r !== nothing
         throw(ArgumentError(
@@ -14133,7 +14163,7 @@ end
 function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing,
                             exemplars = nothing, _data_cache = nothing,
                             _nonallocating = nothing)
-    p = _kernel_error_policy(p, on_error)
+    p = _kernel_error_policy(_owned_inputs(p; bound = _bound_values(bound)), on_error)
     # The bound pre-pass uses the same exemplars to type the remaining HAVE ports.
     unbound = p
     p = _with_partial_exemplars(() -> _partial_apply(unbound, bound; _data_cache),

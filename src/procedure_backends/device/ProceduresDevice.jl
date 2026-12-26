@@ -393,7 +393,7 @@ What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
 device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
-    (written = _written_results(p); Tuple(_with_own_results(device_callee(c, externals), c in written) for c in callees(p)))
+    (written = _written_results(p); Tuple(_with_own_results(Procedures.by_value(device_callee(c, externals), Procedures.argument_types(p, c)), c in written) for c in callees(p)))
 # The callees whose results a step written with `in_place = true` may change. A kernel's
 # join of a list can be the list's own entries, so such a step gets a copy.
 function _written_results(p::Procedure)

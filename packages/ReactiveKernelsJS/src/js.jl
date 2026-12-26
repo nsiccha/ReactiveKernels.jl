@@ -345,6 +345,14 @@ function _rk_at(x, i) {
   if (x[k] === undefined) throw new JuliaError("UndefRefError", "access to undefined reference");
   return x[k];
 }""", [:JuliaError]),
+    :_rk_first_places => ("""
+function _rk_first_places(x) {
+  const found = new Map();
+  return Array.from(x, (v, i) => {
+    if (!found.has(v)) found.set(v, i + 1);
+    return found.get(v);
+  });
+}""", Symbol[]),
     :_rk_set => ("""
 function _rk_set(x, v, i) {
   if (!(Number.isInteger(i) && i >= 1 && i <= x.length))
@@ -1520,6 +1528,9 @@ function _js_expr!(ir::_JsIR, i, ex, T)
             _js_error(mod, "constructing a value of a runtime type")
         fields = Any[_js_operand(ir, a) for a in ex.args[2:end]]
         _js_record_type(S.value) && return _js_new_record(ir, S.value, fields)
+        # `NamedTuple{names}(tuple)`, inlined.
+        S.value <: NamedTuple &&
+            return _js_call!(ir, S.value, Any[_JsTuple(fields, Tuple{fieldtypes(S.value)...})], S.value)
         S.value <: Function ||
             _js_error(mod, "constructing a `", S.value, "` has no JavaScript translation")
         all(a -> a isa _JsVal && a.static, fields) && return _js_static(ccall(:jl_new_structv, Any,
@@ -2933,6 +2944,11 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === size && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
         d = args[2]
         d isa _JsVal && d.static && d.value == 1 && return _js_call!(ir, length, Any[args[1]], Int64)
+    elseif f === _first_places && length(args) == 1 && _js_isanyvector(args[1])
+        return _js_fcall(ir, _js_use!(mod, :_rk_first_places), args, T; pure = false)
+    elseif f === isassigned && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
+        x = _js_simple!(ir, args[1], "x")
+        return _js_rt("(" * x.code * "[" * _js_code(mod, args[2], _JS_ADD) * " - 1] !== undefined)", Bool; prec = _JS_ATOM)
     elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
         r = _js_entry!(ir, args[1], args[2], T)
         return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = r.pure, prec = r.prec, bigint = true) : r
@@ -4303,6 +4319,8 @@ Emission.emission(::JSTarget, ::typeof(js_source), p::Plan; types = nothing, nam
 
 function _js_source(p::Plan, types, name, shape)
     argtypes = _js_have_types(p, types)
+    # A called function that writes its argument gets a copy, as in Julia.
+    p = _owned_inputs(p; have_types = argtypes)
     p = _hoist_plan_plates(p, argtypes)
     mod = _JsModule()
     _js_identifier(name) == string(name) ||

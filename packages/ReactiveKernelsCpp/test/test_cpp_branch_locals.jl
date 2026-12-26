@@ -540,10 +540,10 @@ const REASSIGNED_CASES = (
     source = cpp_source(rebinding_caller; want=:result, runtime=:portable)
     @test occursin(r"rk_cpp::array<double> rk_p\w*[,)]", source)
     @test !occursin(r"auto&& rk_p\w* = ", source)
-    # Natively that writes the caller's vector.
+    # Natively that writes into a copy of the vector.
     x = [3.0, 2.0]
-    prepare(written_after_input; want=:result)(x, true)
-    @test x == [1.0, 2.0]
+    @test prepare(written_after_input; want=:result)(x, true) == [1.0, 2.0]
+    @test x == [3.0, 2.0]
 
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for execution checks"

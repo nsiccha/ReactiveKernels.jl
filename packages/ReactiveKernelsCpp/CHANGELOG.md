@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4
+
+- `cpp_source` now gives a function that writes into another statement's
+  array its own copy. A plate cell gets a fresh copy on every iteration.
+  Elsewhere a write to a borrowed input is still refused. This needs
+  ReactiveKernels 0.2.362.
+
 ## 0.1.3
 
 - `cpp_source` refuses a helper that calls itself until a value ends it, with an error
