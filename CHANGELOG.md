@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.368
+
+- With `--compiled-modules=no`, a helper can now write into its copy of a view
+  or of an array in a named tuple. In 0.2.366 the code that made the copy could
+  call a method too new for it. Julia raised a `MethodError` and `js_source`
+  could fail to translate the helper.
+
 ## 0.2.367
 
 - **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line
