@@ -16,6 +16,10 @@
   as `x .= 2x` there is. So are operands that a later operand of the same call writes into,
   `x .* (x .= v)`, and a call where an operand by keyword writes into or sets what one by
   position reads, or the other way round.
+- A function of the author's under a dot takes an array that is a constant of the module,
+  as it takes one that is handed in. The function was given the whole array instead of an
+  entry, and the result had too few entries if it did not read the array: `sum(f.(y[1:1], y))`
+  with `const y` could give a wrong value and slope. A global array that is no constant is refused.
 - A check of an input in a cell, such as the one the Student-t law makes of its
   standardized value. One that the types always pass is left out. Any other stays where
   it is written, and its cells run in a loop; so does a call on a line of its own that

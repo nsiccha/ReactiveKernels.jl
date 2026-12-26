@@ -15,6 +15,7 @@ function each_entry!(body, b::Builder, ref, args, entries)
     # first: `for_each_entry!` tries a loop only for what has passed it.
     all(a -> (T = atom_type(b, a); is_array(T) || is_number(T) || T <: Union{Type,Function}), args) ||
         refuse(show_call(ref, true), " runs over something that is neither a number nor an array")
+    args = Any[named_array!(b, a) for a in args]
     cell = Builder(b.mod, b.types, copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
         b.used, Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart, b.in_cells)
     meaning = Dict{Symbol,Any}()
@@ -56,6 +57,14 @@ function each_entry!(body, b::Builder, ref, args, entries)
     lifted!(q, cell, live(Block(cell.steps, Any[result; filter(!isnothing, partials)])), meaning, args)
     value = over_all!(q, here(result), args)
     known!(b, own_name!(b, value, before), ref, args, Any[here(p) for p in partials])
+end
+
+# An array that is a constant of a module has entries and a size as others do. For that it needs a name.
+named_array!(::Builder, a) = a
+function named_array!(b::Builder, a::GlobalRef)
+    is_array(atom_type(b, a)) || return a
+    isconst(a.mod, a.name) || refuse("`", a.name, "`, an array that is a global variable and no constant; hand it in as an input")
+    bound!(b, a.name, getglobal(a.mod, a.name))
 end
 
 # The value of `f.(x, y)` has an entry for each of `x` and `y`, also where `f` does not read them.
