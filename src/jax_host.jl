@@ -1068,6 +1068,21 @@ function _host_iterable(ctx::_JaxContext, iter)
     _host_iterable_value(ctx, x)
 end
 
+# Julia reads each element when the loop reaches it. ravel(order="F") can
+# copy the array before the first store. Reverse the axes of a view instead,
+# and make a fresh flat iterator for each pass (a saved zip can be reused).
+const _HOST_COLUMN_MAJOR = """
+class _RKColumnMajor:
+    def __init__(self, array):
+        self.array = np.asarray(array)
+
+    def __iter__(self):
+        return self.array.T.flat
+
+    def __len__(self):
+        return self.array.size
+"""
+
 function _host_iterable_value(ctx::_JaxContext, x::_PyVal)
     _jax_python_value(ctx, x)
     T = x.T
@@ -1078,8 +1093,10 @@ function _host_iterable_value(ctx::_JaxContext, x::_PyVal)
     end
     T isa Type && T <: AbstractDict && return x.code * ".items()", Tuple{Base.keytype(T),Base.valtype(T)}
     T isa Type && T <: Tuple && return x.code, promote_type(fieldtypes(T)...)
-    T isa Type && T <: AbstractArray && ndims(T) > 1 &&
-        return "np.ravel(" * x.code * ", order=\"F\")", eltype(T)
+    if T isa Type && T <: AbstractArray && ndims(T) > 1
+        helper = _jax_module_helper!(ctx.mod, "_RKColumnMajor", _HOST_COLUMN_MAJOR)
+        return helper * "(" * x.code * ")", eltype(T)
+    end
     T isa Type && T <: AbstractSet &&
         _jax_error("iterating a `", T, "` has no host translation: Julia iterates a set in ",
                    "its hash order, which a Python set does not follow", _jax_where(ctx))

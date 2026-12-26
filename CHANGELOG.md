@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.370
+
+- **Fixed, wrong results:** in modules from `jax_source`, a `prepare_data` loop
+  over a matrix or higher-dimensional array now sees writes to entries it
+  has yet to visit. NumPy could copy the entries before the loop began.
+  Generate the module again to get the fix.
+
 ## 0.2.369
 
 - **Fixed:** `wgsl_source` can emit a shader for a kernel with 31 or more
