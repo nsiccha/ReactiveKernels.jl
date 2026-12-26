@@ -1,11 +1,12 @@
 # Standalone CPU reproducer: only Enzyme is required.
 #
-# Native Enzyme reverse mode copies a `Const` array on every call when a tuple or
-# a lazy `Broadcasted` holds it beside active data and `Base.mightalias` checks
-# another member of that tuple. The gradient is right; the zero-filled copy is
-# waste that grows with the array. Without the check there is no copy.
+# Without its repair `constant_inactive_reads`, native Enzyme reverse mode copies
+# a `Const` array on every call when a tuple or a lazy `Broadcasted` holds it
+# beside active data and `Base.mightalias` checks another member of that tuple.
+# The gradient is right; the zero-filled copy is waste that grows with the array.
+# Without the check there is no copy.
 #
-# Enzyme's constant-field proof (`walk_constant_field_call!` in
+# Without the repair, Enzyme's constant-field proof (`walk_constant_field_call!` in
 # `src/compiler/constant_fields.jl`) follows a pointer into the tuple only into
 # functions without a handler of their own. `mightalias` has one, `inactive_noinl`,
 # so the call counts as letting the whole tuple escape, though it only reads. The
@@ -19,6 +20,8 @@
 # has the repair `constant_broadcast_copies`, 2026-12-23:
 #   checked!   256 B at n=24, 8320 B at n=1024
 #   unchecked! 0 B, 0 B
+# Recorded on a Linux fleet host (x86_64), Julia 1.10.12, Enzyme `dogfood`
+# ae40227f, which has `constant_inactive_reads` too, 2026-12-25: 0 B in every row.
 using Enzyme
 
 # A lazy `x[idx]`, as an operand of a dotted expression. Its `dataids` name both

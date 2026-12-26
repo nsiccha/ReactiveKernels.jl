@@ -1,9 +1,9 @@
 # Standalone CPU reproducer: only Enzyme is required.
 #
-# Native Enzyme reverse mode copies a `Const` array on every call when the
-# program compares it with the active destination (`dest === src`) and LLVM then
-# merges the data pointers of the two. The gradient is right; the zero-filled
-# copy is waste that grows with the array.
+# Without its repair `constant_equal_pointers`, native Enzyme reverse mode copies
+# a `Const` array on every call when the program compares it with the active
+# destination (`dest === src`) and LLVM then merges the data pointers of the two.
+# The gradient is right; the zero-filled copy is waste that grows with the array.
 #
 # Base's `copyto!` of a lazy `Broadcasted` makes that comparison for each
 # operand (`broadcast_unalias`). Where the two are equal LLVM may read the
@@ -16,7 +16,7 @@
 # Enzyme's constant-field proof (`constant_field_uses_safe` in
 # `src/compiler/constant_fields.jl`) refuses a merge of constant and active data.
 # `restore_unaliased_operands!` puts the right array back in a merge of arrays,
-# not in one of pointers read from them.
+# not in one of pointers read from them; the repair does that for the pointers.
 #
 # ReactiveKernels asks `x === dest || !Base.mightalias(dest, x)` before it fills
 # a buffer (`_direct_operand`, `_ad_na_column_operand`).
@@ -25,6 +25,8 @@
 # `constant_broadcast_copies` and `constant_inactive_reads`, 2026-12-23:
 #   broadcast! 256 B at n=24, 8320 B at n=1024
 #   loop!      0 B, 0 B
+# Recorded on a Linux fleet host (x86_64), Julia 1.10.12, Enzyme `dogfood`
+# ae40227f, which has `constant_equal_pointers` too, 2026-12-25: 0 B in every row.
 using Enzyme
 
 # A lazy `x[idx]`, as an operand of a dotted expression.
