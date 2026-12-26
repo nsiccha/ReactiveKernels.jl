@@ -1515,7 +1515,7 @@ _pr_tuple_operand(::Type) = false
             push!(exprs, :(convert($V, $(Expr(:tuple, elements...)))::$V))
         elseif T <: Active
             k = findfirst(==(i), S)
-            push!(exprs, k === nothing ? :(_pr_zero(getfield(args, $i).val)) :
+            push!(exprs, k === nothing ? :(zero(getfield(args, $i).val)) :
                   :(convert($(T.parameters[1]), getfield(cot, $k))::$(T.parameters[1])))
         else
             push!(exprs, :nothing)
@@ -1523,8 +1523,6 @@ _pr_tuple_operand(::Type) = false
     end
     Expr(:tuple, exprs...)
 end
-_pr_zero(x) = zero(x)
-_pr_zero(x::Tuple) = ntuple(k -> _pr_zero(x[k]), Val(length(x)))
 
 # A batched reverse returns, for each Active operand, the tuple of its lanes'
 # cotangents. Each entry of `lanes` is one lane's `_pr_reverse_return`.
