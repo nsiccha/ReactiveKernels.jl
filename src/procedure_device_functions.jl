@@ -429,7 +429,9 @@ function _traced_method(m, known)
     body = _native_body(m)
     asks = _method_asks(m, body)
     without_code() = (level = _level(m, known); level > 0 ? _asking_method(m, level) : :julias)
-    _calls_julias(m, known) || _found_in_code(_is_for_julias, body, mod, Set{Symbol}((names..., given...))) !== nothing && return without_code()
+    if _calls_julias(m, known) || _found_in_code(_is_for_julias, body, mod, Set{Symbol}((names..., given...))) !== nothing
+        return without_code()
+    end
     asks && _holds_question(body) && return _asking_method(m, 2)
     asks && (body = _functions_as_values(_with_answers(body, mod, Set{Symbol}((names..., given...)))))
     asks && _found_in_code(_is_unanswered, body, mod, Set{Symbol}((names..., given...))) !== nothing && return _asking_method(m, 2)

@@ -1643,7 +1643,9 @@ end
         launch!(prepare_device(p, 2; storage = storage_needed(p, x, true)), numbers, (y,), ([x 2x], [true, false]))
         @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
         # So a graphics card can run it.
-        @test prepare_device(p, 2; storage = [Float64 => 9, Int => 9, Bool => 0], to = a -> view(a, :)) isa Any
+        fill!(numbers, -1); fill!(y, 0)
+        launch!(prepare_device(p, 2; storage = storage_needed(p, x, true), to = DeviceCard), numbers, (y,), ([x 2x], [true, false]))
+        @test numbers == [0, 0] && y == [value, prepare(k; want = :y)(2x, false)]
     end
 end
 
