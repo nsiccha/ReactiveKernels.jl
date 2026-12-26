@@ -461,6 +461,8 @@ function step_stays_same!(b::Builder, narrow, s::Statement)
 end
 "The same where those in `some` have the other type and no others. What the step makes of them joins `results`."
 function step_stays_same!(results::Vector{Type}, b::Builder, narrow, some, s::Statement)
+    # A method of the author's may go by the type, also one for `*`.
+    any(types -> may_run_an_own_method(b, s, types), (Any[get(some, a, atom_type(b, a)) for a in s.args], Any[atom_type(b, a) for a in s.args])) && return false
     # `s^-1` is `inv(s)`: the exponent stands in the source.
     f, args = s.f === (^) && s.args[2] isa Int && s.args[2] < 0 ? (inv, s.args[1:1]) : (s.f, s.args)
     entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
@@ -468,8 +470,6 @@ function step_stays_same!(results::Vector{Type}, b::Builder, narrow, some, s::St
     # Julia throws there for the `Int` that a loop without a pass leaves, as a law with a `Float64` parameter does.
     noted = haskey(narrow, NOTED)
     noted && Base.promote_op(f, small...) === Union{} && return true
-    # A method of the author's may go by the type, also one for `*`.
-    any(types -> runs_an_own_method(b, f, types), (small, wide)) && return false
     fewer_bits(a) = haskey(some, a) && eltype(some[a]) !== Int
     whole = !any(fewer_bits, args)
     (whole ? same_for_whole(f, narrow, args) || noted && has_a_derivative(f, length(args)) :

@@ -525,6 +525,10 @@
 - Whether a power that stands in the text can throw, and whether it always gives the same, is
   asked about Julia's `literal_pow` and the author's dots of it. A power of data that nobody
   reads was left out also where such a method throws.
+- After a loop that made no pass, a number that started as an `Int` is still one in Julia. A
+  method of yours for that `Int`, for a power that stands in the text, for a dot over the
+  number or for the `mapreduce` of a `sum`, was not seen, and value and slope were wrong
+  without an error. It is refused now.
 
 ## 0.1.1
 

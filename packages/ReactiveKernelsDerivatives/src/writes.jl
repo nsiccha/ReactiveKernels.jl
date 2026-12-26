@@ -677,13 +677,13 @@ The one of Julia's `mapreduce` and `mapfoldl` for which a method of the author's
 for a `g` of the type `G`, or `nothing`. The `mapreduce` of Julia's goes on to `mapfoldl` for a tuple, and for an array without an
 index of its own: a block view, a `Diagonal`, a triangle. The `sum(x)` of a tuple comes to `sum(identity, x)` first.
 """
-function own_fold(b::Builder, f, G, x)
-    T = atom_type(b, x)
-    T <: AbstractArray || x isa Parts || return nothing
+own_fold(b::Builder, f, G, x) = own_fold(b, f, G, atom_type(b, x), x isa Parts)
+function own_fold(b::Builder, f, G, T, is_tuple::Bool)
+    T <: AbstractArray || is_tuple || return nothing
     types = Any[G, typeof(reduces_with(f)), T]
-    x isa Parts && f === sum && runs_an_own_method(b, sum, Any[G, T]) && return sum
+    is_tuple && f === sum && runs_an_own_method(b, sum, Any[G, T]) && return sum
     runs_an_own_method(b, mapreduce, types) && return mapreduce
-    (x isa Parts || IndexStyle(T) !== IndexLinear()) && runs_an_own_method(b, mapfoldl, types) ? mapfoldl : nothing
+    (is_tuple || IndexStyle(T) !== IndexLinear()) && runs_an_own_method(b, mapfoldl, types) ? mapfoldl : nothing
 end
 function refuse_an_own_fold(b::Builder, f, G, x)
     h = own_fold(b, f, G, x)
@@ -707,6 +707,25 @@ end
 # Julia calls `literal_pow(^, x, Val(p))` for `x^p` with a `p` that stands in the text.
 is_literal(f, args) = f === (^) && length(args) == 2 && args[2] isa Int
 by_julia(f, args, types) = is_literal(f, args) ? (Base.literal_pow, Any[typeof(^), types[1], Val{args[2]}]) : (f, types)
+"Whether the author has a method for the dots in `f.(xs...)`, with operands of the types `types`."
+function has_own_dots(b::Builder, f, types)
+    # An operand that is dots itself gets there as a `Broadcasted`.
+    or_dots(over) = (Union{T,Base.Broadcast.Broadcasted} for T in over)
+    F = Core.Typeof(f)
+    styled = with_a_style(F, types)
+    runs_an_own_method(b, Base.broadcasted, Any[F, or_dots(types)...]) ||
+        styled !== nothing && runs_an_own_method(b, Base.broadcasted, Any[styled.parameters[2:3]..., or_dots(styled.parameters[4:end])...])
+end
+"""
+Whether Julia may run a method of the author's in the step `s` for operands of the types `types`: one for the call, for its dots,
+which a step with numbers alone does not show, or for the `mapreduce` that a `sum` comes to.
+"""
+function may_run_an_own_method(b::Builder, s::Statement, types)
+    f, over = by_julia(s.f, s.args, types)
+    entry(T) = s.dotted && T <: AbstractArray ? eltype(T) : T
+    runs_an_own_method(b, f, map(entry, over)) || has_own_dots(b, f, over) ||
+        f in (sum, maximum, minimum) && length(over) == 1 && own_fold(b, f, typeof(identity), only(over), false) !== nothing
+end
 """
 Refuse `f.(xs...)` that the gradient writes, with operands of the types `types`, where the author has a method for these dots.
 The kernel need not have them: it may call `f` for one entry after the other, or not at all where the reverse does.
@@ -717,12 +736,7 @@ function refuse_dots_of_the_authors(b::Builder, f, types)
     f === raised && return foreach(((g, k),) -> refuse_dots_of_the_authors(b, g, types[k]), ((max, [1, 2]), (+, [1, 3])))
     f === unless_zero && return foreach(((g, over),) -> refuse_dots_of_the_authors(b, g, over), ((==, Any[types[2], eltype(types[2])]), (ifelse, Any[types[2], eltype(types[1]), types[1]])))
     f === (/) && !b.forward && refuse_dots_of_the_authors(b, *, types)
-    # An operand that is dots itself gets there as a `Broadcasted`.
-    or_dots(over) = (Union{T,Base.Broadcast.Broadcasted} for T in over)
-    F = Core.Typeof(f)
-    styled = with_a_style(F, types)
-    runs_an_own_method(b, Base.broadcasted, Any[F, or_dots(types)...]) ||
-        styled !== nothing && runs_an_own_method(b, Base.broadcasted, Any[styled.parameters[2:3]..., or_dots(styled.parameters[4:end])...]) || return
+    has_own_dots(b, f, types) || return
     refuse("the gradient writes this with the dots of `", f, ".`, for which you have a method. Julia need not run that here")
 end
 # A call that is written as it stands, once it is known that it writes into nothing.

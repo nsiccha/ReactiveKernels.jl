@@ -382,6 +382,27 @@ end
         try @test run(11.0) finally OfPowers.SEVEN[] = 7.0 end
     end
 end
+# After no pass `s` is still an `Int` in Julia, and a `Float64` in the gradient. The author can have a method for the one.
+@testset "a whole number that a loop leaves, beside a method of the author's for it: $line" for (line, name, method) in (
+        ("s^2 * q[1]", :literal_pow, :(Base.literal_pow(::typeof(^), x::Int, ::Val{2}) = 7x)), ("s^-1 * q[1]", :literal_pow, :(Base.literal_pow(::typeof(^), x::Int, ::Val{-1}) = 7.0x)),
+        ("begin; s = s^2; s * q[1]; end", :literal_pow, :(Base.literal_pow(::typeof(^), x::Int, ::Val{2}) = 7x)), ("sin(s) * q[1]", :sin, :(Base.sin(x::Int) = 7.0x)),
+        ("sin.(s) * q[1]", :broadcasted, :(Base.broadcasted(::typeof(sin), x::Int) = Base.broadcasted(*, 7, x))), ("sum([1.0, 2.0] .* sin.(s)) * q[1]", :broadcasted, :(Base.broadcasted(::typeof(sin), x::Int) = Base.broadcasted(*, 7, x))),
+        ("s .^ 2 * q[1]", :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Int, ::Val{2}) = Base.broadcasted(*, 7, x))),
+        ("sum([1, 2] .* s) * q[1]", :mapreduce, :(Base.mapreduce(f, op, x::Vector{Int}) = 7)), ("sum([1, 2] .* s) * q[1]", :broadcasted, :(Base.broadcasted(::typeof(*), x::Vector{Int}, y::Int) = Base.broadcasted(+, 7, x))))
+    body = "begin; s = 1; for i in 1:length(y); s += y[i]; end; $line; end"
+    kernel = Core.eval(OfPowers, Meta.parse("@kernel whole_$(string(hash(line); base = 16))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $body; end"))
+    plain = Core.eval(OfPowers, Meta.parse("(q, y) -> $body"))
+    function right_or_refused(; or_refused)
+        g = try Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp) catch e; e isa GradientError && or_refused ? (return @test true) : rethrow() end
+        for y in (Float64[], [1.0])
+            value, slope = Base.invokelatest(Base.invokelatest(prepare, g), [3.0], y)
+            factor = Base.invokelatest(plain, [1.0], y)
+            @test abs(value - 3 * factor) < 1e-12 && abs(only(slope) - factor) < 1e-12
+        end
+    end
+    right_or_refused(; or_refused = false)
+    beside(() -> right_or_refused(; or_refused = true), name, method)
+end
 @testset "a method of the author's for a power of constants, which gives a $R: $name" for (R, name, plain, own) in (
         (Float64, :of_a_constant, 9.0, 21.0), (Float64, :of_a_name, 9.0, 21.0), (Float64, :of_data, 9.0, 21.0), (Float64, :by_its_type, 1.0, 1.0), (Float64, :of_all, 9.0, 21.0),
         (Float32, :of_a_constant, 9.0, 21.0), (Float32, :of_a_name, 9.0, 21.0), (Float32, :of_data, 9.0, 21.0), (Float32, :by_its_type, 1.0, 2.0), (Float32, :of_all, 9.0, 21.0))
