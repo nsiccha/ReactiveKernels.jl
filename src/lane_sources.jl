@@ -251,7 +251,7 @@ end
 # lifted cell invariant reads by, is the parameter `cell_invariant#7`), so the
 # source may read a parameter by either spelling.
 function _lane_source_arguments(params, callargs)
-    arguments = Dict{Symbol,Any}(zip(params, callargs))
+    arguments = _named_values(params, callargs)
     for (param, callarg) in zip(params, callargs)
         name = string(param)
         occursin('#', name) && !startswith(name, "##") || continue

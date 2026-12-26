@@ -2632,7 +2632,7 @@ rewritten only where its call runs once, through its declared one-call form
 (`jax_source`, which translates that form and not the parameter part's
 `NamedTuple`). Returns `ast` itself when nothing applies.
 """
-function _stable_rewrites(ast::Expr, recipes::Tuple,
+Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recipes::Tuple),
                           definitions::Dict{Symbol,Any} = Dict{Symbol,Any}();
                           hoisted::Bool = false, parts::Bool = true, vectorize_cells::Bool = false)
     ast.head in (:function, :->) && length(ast.args) == 2 &&

@@ -128,6 +128,7 @@ end
     for schedule in (nothing, NativeScheduling(workers=2, chunk_size=2)), reuse in (false, true)
         reader = vectorize(prepare(scaled; want=(:left,:right,:total)); batched=:p, schedule, reuse)
         write! = prepare_into(reader)
+        @test !writes_directly(write!)
         bank = fill(-100., 2length(x) + 1, length(p) + 2)
         columns = 2:length(p)+1
         dest = (view(bank, 1:length(x), columns), view(bank, length(x)+1:2length(x), columns),
@@ -145,6 +146,7 @@ end
         @test write!(dest, p, x) === dest
 
         kw = prepare_into(vectorize(scaled_with_keyword; batched=:p, schedule, reuse))
+        @test !writes_directly(kw)
         float32 = zeros(Float32, length(x), length(p))
         @test kw(float32, p; data=x) === float32
         @test float32 == x .* transpose(p)

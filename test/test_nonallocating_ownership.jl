@@ -582,6 +582,9 @@ end
 @kernel pointwise(a, h, g) = begin
     y = a .+ (h / 2) .* g
 end
+@kernel undotted(a, h, b) = begin
+    y = a + h * b
+end
 @kernel ragged_copy(x) = begin
     y = reverse(x)
 end
@@ -611,6 +614,7 @@ end
         for (spec, args) in ((linked, (a, b)), (shared, (a, b)), (add_zero, (a,)))
             have = Tuple(spec.have_names)
             w = prepare_into(spec, args...; have, want = :y)
+            @test (@inferred writes_directly(w)) === true
             reference = prepare(spec; have, want = :y)
             @test w.scratch === nothing
             ast = w.joined.ast
@@ -644,6 +648,7 @@ end
     @test_throws InexactError w(ints, a, b)
     @test ints == fill(7, 3)
     declared = prepare_into(nested; want = :y)
+    @test writes_directly(declared)
     @test declared.joined !== nothing
     @test declared(dst, a, b) == (a .* b) .* (a .* b .+ a)
     @test_throws ArgumentError w(dst, a, Float32.(b))
@@ -651,6 +656,7 @@ end
     @test w(retained, a, b) === retained
     @test retained.source[] == a .* b .+ a
     held = prepare_into(linked, a; have = (:a, :b), want = :y, bound = (; b))
+    @test writes_directly(held)
     @test held.scratch === nothing && held.joined !== nothing
     @test_throws ArgumentError held(b, a)
     b[1] = -3.
@@ -668,9 +674,11 @@ end
                 (joined, (x, b, c), (x .- b) .+ c),
                 (centered, (x, b, c), x .- (b .+ c) ./ 2),
                 (staged, (A, x, c), A * x .- c),
+                (undotted, (x, T(0.5), b), x + T(0.5) * b),
                 (pointwise, (x, T(0.25), c), x .+ T(0.125) .* c))
             k = prepare(spec; have = Tuple(spec.have_names), want = :y)
             w, f = prepare_into(k, xs...), prepare_nonallocating(k, xs...)
+            @test writes_directly(w) == (spec === pointwise)
             dst = similar(expected)
             @test (@inferred w(dst, xs...)) === dst
             @test isequal(dst, expected)
@@ -680,12 +688,19 @@ end
         end
     end
 
+    # A Float64 scale promotes the intermediate, so the addition can also
+    # allocate. Neither case writes straight into the caller's array.
+    mixed = prepare_into(undotted, Float32[], 0.5, Float32[])
+    @test !writes_directly(mixed)
+    @test mixed(zeros(2), Float32[2, 4], 0.5, Float32[1, 3]) == [2.5, 5.5]
+
     x = collect(1.:8.)
     A = reshape(collect(1.:64.), 8, 8)
     k = prepare(product; have = (:A, :x), want = :y)
     w = prepare_into(k, A, x)
     kept = w(similar(x), A, x)
     declared = prepare_into(typed_product)
+    @test !writes_directly(declared)
     @test declared(similar(x), A, x) == kept
     writer_bytes(declared, similar(x), (A, x))
     @test writer_bytes(declared, similar(x), (A, x)) == 0
