@@ -132,8 +132,10 @@ end
 end
 
 # A call's active values, the point the backend differentiates at, the
-# constant contexts and the callable for these operands.
-@inline function _ad_kernel_operands(g::ADDerivativeKernel{M,A,I,P}, args::Tuple) where {M,A,I,P}
+# constant contexts and the callable for these operands. An array in the storage of
+# a method's item becomes one of its own (`procedure_device_derivatives.jl`).
+@inline function _ad_kernel_operands(g::ADDerivativeKernel{M,A,I,P}, given::Tuple) where {M,A,I,P}
+    args = _ad_without_slot_arrays(given)
     active = _ad_separate_leaves(_ad_active_arguments(args, Val(I)))
     _ad_differentiable_value(active) || _ad_kernel_active_error(g, active)
     operands = (_ad_box_plan(_ad_replace_active(args, Val(I), active), Val(P))...,
@@ -230,7 +232,7 @@ ad_value_and_pushforward_kernel(spec::KernelSpec,
 function (g::ADDerivativeKernel{:pushforward,A})(args::Vararg{Any,N}) where {A,N}
     N == g.inputs + 1 || _ad_kernel_arguments_error(g, N)
     active, point, contexts, call = _ad_kernel_operands(g, Base.front(args))
-    direction = _ad_kernel_direction(Val(A), active, last(args))
+    direction = _ad_kernel_direction(Val(A), active, only(_ad_without_slot_arrays((last(args),))))
     # The point's scalars are references in a tuple of active ports, and so
     # are the direction's.
     A isa Symbol || (direction = map(_ad_active_point_component, direction))
@@ -342,7 +344,7 @@ function (g::ADDerivativeKernel{:pullback})(args::Vararg{Any,N}) where {N}
     N == g.inputs + 1 || _ad_kernel_arguments_error(g, N)
     _, point, contexts, call = _ad_kernel_operands(g, Base.front(args))
     value = _ad_kernel_primal(call, point, contexts)
-    cotangent = _ad_like_value(value, last(args), "the cotangent of :$(g.want)")
+    cotangent = _ad_like_value(value, only(_ad_without_slot_arrays((last(args),))), "the cotangent of :$(g.want)")
     value, _ad_kernel_result(g, point,
         _ad_kernel_pullback(g.call, call, g.backend, point, cotangent, contexts))
 end

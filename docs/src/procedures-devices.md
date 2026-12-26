@@ -91,9 +91,37 @@ If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for
 
 ## Gradients inside the method
 
-`DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density, which Enzyme takes inside the kernel. It needs `derivatives = true` in `prepare_device`. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
+A kernel of the method can call an [`ad_value_and_gradient_kernel`](derivative-kernels.md) with the backend `AutoEnzyme()`, as in ordinary Julia. Enzyme then takes the gradient inside the kernel, for every item in its own storage, which `prepare_device` sets aside. The call can stand in a loop or a plate, and inputs that are not active can differ between the items or be `Shared`.
+
+```@example devices
+using DifferentiationInterface
+import Enzyme
+
+@kernel posterior(position::Vector{Float64}, control::Vector{Float64}, data::Vector{Float64}) = begin
+    logdensity = -sum(abs2, position .* exp.(control) .- data) / 2
+end
+const slope = ad_value_and_gradient_kernel(posterior, AutoEnzyme(); active=:position, want=:logdensity)
+@kernel ascent(position::Vector{Float64}, control::Vector{Float64}, data::Vector{Float64}) = begin
+    logdensity, gradient = slope(position, control, data)
+    next = position .+ 0.1 .* gradient
+end
+
+climb = Procedure(:climb; inputs=[:q => Vector{Float64}, :control => Vector{Float64}, :data => Vector{Float64}],
+    outputs=(:q, :logdensity), body=[Call((:q, :logdensity), KernelCallee(ascent; want=(:next, :logdensity)), (:q, :control, :data))])
+positions, controls = [1.0 2.0 3.0; 4.0 5.0 6.0], [0.0 0.1 0.2; 0.3 0.2 0.1]
+climbing = prepare_device(climb, 3; storage=storage_needed(climb, positions[:, 1], controls[:, 1], target))
+climbed = (zeros(2, 3), zeros(3))
+launch!(climbing, zeros(Int, 3), climbed, (positions, controls, Shared(target)))
+climbed
+```
+
+An open call takes such a gradient kernel from `externals` as it is, `externals = (; slope)`. Every other derivative runs as ordinary Julia, which allocates, and a device refuses the method: a pushforward, Jacobian or pullback kernel, a gradient that a function calls, one with another backend or a mode of its own, and one of a kernel that takes a derivative itself or has a `plate_partition`. So does one that gets an array of the method inside another value, such as `Problem(data)`. Pass the array itself, or a tuple or named tuple of arrays.
+
+`DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density that is not a kernel. The gradient is taken for the first argument. A density with more inputs is called with them, as in `slope(q, step, control)`: numbers, arrays and named tuples of them, each with its own value in every item. They are constants of the derivative, and a density that writes into one is refused.
 
 Elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. An array that the density stores, a matrix product among them, is different: Enzyme saves its entries in memory that it allocates. For 10,000 chains on an RTX 5060 Ti, a gradient with a product of a 2×3 matrix took 1.1 ms, and one without it 0.03 ms.
+
+With KernelAbstractions 0.10, `launch!(CPU(), …)` compiles the kernel as for a device and has narrower limits than an NVIDIA GPU: a gradient through `exp`, `sin`, a matrix product or a branch over bound data does not compile there. Test such a density on ordinary arrays or on the GPU.
 
 ## Gradients between the kernels
 

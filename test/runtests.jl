@@ -467,6 +467,7 @@ const _MATRIX_CORE_TESTS = (
     "test_wgsl.jl",
     "test_wgsl_precision.jl", "test_wgsl_pairs.jl",
     "test_procedure_gradients.jl",
+    "test_procedure_derivative_kernels.jl",
     "test_jax_matvec.jl",
     "test_random.jl",
     "test_data_split.jl",

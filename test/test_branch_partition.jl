@@ -1186,3 +1186,23 @@ end
         @test C.arm_calls[] == count(>(0), y)
     end
 end
+
+# An arm that is a branch itself was read as the outer branch: `x` below as `log(x)`,
+# which is `u`.
+@kernel nested_arm_rewrites(q::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(q, y) do u, c
+        x = exp(u)
+        c > 1 ? log(x) : (x > 2 ? x : 2x)
+    end
+    total = sum(cells)
+end
+@testset "an arm that is a branch keeps its own arms" begin
+    q, y = [1.0, 1.0, 0.5], [0.5, 2.0, 0.5]
+    by_hand = [exp(1.0), 1.0, 2exp(0.5)]
+    @test prepare(nested_arm_rewrites; have = (:q, :y), want = :cells)(q, y) ≈ by_hand
+    @test prepare(nested_arm_rewrites; have = (:q, :y), want = :cells, bound = (; y))(q) ≈ by_hand
+    k = prepare(nested_arm_rewrites; have = (:q, :y), want = :total, bound = (; y))
+    value, gradient = ReactiveKernels.ad_value_and_gradient(prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), q; active = :q), q)
+    @test value ≈ sum(by_hand)
+    @test gradient ≈ by_hand
+end

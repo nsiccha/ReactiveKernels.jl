@@ -22,6 +22,48 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.354
+
+- **Fixed:** a method for many items (`prepare_device`), or for one without
+  allocations (`prepare_nonallocating(procedure)`), could return a gradient that lacks
+  terms, without a failure, when one of its kernels calls an
+  `ad_value_and_gradient_kernel`. With a newer Enzyme it stops with an
+  `EnzymeRuntimeActivityError` instead. It happened when the density combines an active
+  number, or a new array such as `[a, b]`, with an array of the method: Enzyme did not
+  see the values that the density put in the method's storage.
+  The other derivative kernels had the same defect, and so had a call in a branch in
+  a cell of a plate.
+- In such a method an `ad_value_and_gradient_kernel` with the backend `AutoEnzyme()`
+  is now taken as `DeviceGradient` takes a gradient: inside the kernel, without
+  allocations, and on a GPU. It can have several active inputs, numbers and tuples
+  among them, and stand in a loop, a plate, a cell of a `plate_partition` or a child
+  kernel. An open call takes one from `externals`. Before, it allocated and could not be
+  compiled for a device. The density must not write into its inputs.
+- The other derivative kernels still run as ordinary Julia in such a method. So does a
+  gradient with another backend or a mode of its own, and one of a kernel that takes a
+  derivative itself or has a `plate_partition`. `launch!` on a device refuses them and
+  says what to use.
+- **Fixed:** the terms of an array of the method inside another value, such as
+  `Problem(data)`, a dictionary or a list with arrays of two types, could be missing from
+  a derivative that got it as an argument, or it stopped with the same error. Julia now
+  runs such a method with its own arrays, which it allocates, as the method says when it
+  is shown. A device refuses it.
+- `prepare_device` sets storage for derivatives aside when the method takes one
+  inside. `derivatives = true` is no longer needed, and `derivatives = false` leaves
+  the storage out.
+- **Fixed:** a kernel prepared with bound data could give a wrong value and gradient when
+  an arm of a branch over that data is a branch itself. With `x = exp(u)` in the cell and
+  `c` bound, `c > 1 ? log(x) : (x > 2 ? x : 2x)` gave `u` where it should give `x`.
+- **Fixed:** in such a method a sum over a generator that makes an array in a cell of a
+  plate, `sum(a * w for w in [0.2, 0.8]; init = 0.0)`, stopped with a `MethodError`.
+- **Fixed:** a kernel made by `plate_partition` can run on a GPU in such a method. Its
+  loop kept the plan of the kernel, which a device cannot take.
+- **Fixed:** a branch over bound data in a cell of a plate, `b > 1 ? 2a : a` with `b` bound,
+  can run on a device in such a method. It did not compile there.
+- **Fixed:** `prepare_nonallocating(procedure)` throws a `DimensionMismatch` when arrays of
+  different sizes meet in a kernel, and an `ArgumentError` for an index out of range, as
+  its documentation says. It threw an `ErrorException` that said only which call failed.
+
 ## 0.2.353
 
 - `jax_source` translates a dotted call over a vector of records, `f.(rows, x)`:

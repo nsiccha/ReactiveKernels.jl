@@ -7,13 +7,15 @@ using KernelAbstractions
 using KernelAbstractions: Adapt, synchronize
 using ReactiveKernels.ProceduresDevice
 import ReactiveKernels.ProceduresDevice: Both, DeviceCut, DeviceGradient, FlatLists, Shared, SlotLists, THREW, launch!
-using ReactiveKernels: _DeviceKernel, _OwnResults
+using ReactiveKernels: _DeviceKernel, _InArena, _LoopInArena, _OwnResults, _PlainBranch, _SlotGradient, _with_moved
 using ReactiveKernels.Procedures: MappedFunction
 
 # Every field of these moves to the device, also one that is added later.
 for T in (:DeviceGradient, :_DeviceKernel, :_OwnResults, :MappedFunction, :Shared, :FlatLists, :SlotLists, :Both)
     @eval Adapt.@adapt_structure $T
 end
+# And of a kernel's callables the data of the derivatives in them.
+Adapt.adapt_structure(to, f::Union{_InArena,_LoopInArena,_PlainBranch,_SlotGradient}) = _with_moved(x -> Adapt.adapt(to, x), f)
 
 # The number of an item that has begun and not ended. `launch!` returns none of these.
 const BEGUN = typemin(Int)
@@ -41,6 +43,7 @@ function ProceduresDevice.launch!(backend::Backend, m::DeviceMethod, numbers::Ab
     # library may own them and know nothing of this queue.
     synchronize(backend)
     run = _runner(backend)
+    run === run_slot! && ProceduresDevice.check_compiles(m.callees)
     # Without a `catch` there is no second run, with Julia's own arrays.
     callees = run === run_slot! ? m.callees : ProceduresDevice._or_on_julias(m)
     try
