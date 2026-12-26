@@ -647,10 +647,14 @@ function _kernel_provenance_key(recipe::Recipe)
             return _KernelProvenanceKey(_kernel_source_token(op),
                                         _kernel_provenance_captures(op))
         return (:kernel_lowered_call, call_identity, recipe.cost,
-                map(valtype, recipe.outputs))
+                _kernel_output_types(recipe))
     end
-    (:kernel_plain_op, op, recipe.cost, map(valtype, recipe.outputs))
+    (:kernel_plain_op, op, recipe.cost, _kernel_output_types(recipe))
 end
+# With the type that a recipe gives an input: the same call without a type is checked there,
+# not converted, so the two stay apart.
+_kernel_output_types(recipe::Recipe) = _any_of(_input_assignment, recipe.outputs) ?
+    (map(valtype, recipe.outputs), map(_input_assignment, recipe.outputs)) : map(valtype, recipe.outputs)
 
 # The key of one of the two identity recipes around a guarded call's private
 # boundary (`_kernel_add!`): `:entry` reads the child's result into the
@@ -716,7 +720,7 @@ end
 function _kernel_assignment_identity(graph::Graph, target::Value, source::Value)
     declaration = target.declaration
     declaration === nothing && return true
-    declaration.role === :local || return true
+    _converts(declaration) || return true
     T = declaration.type
     T in (Bool, Int8, Int16, Int32, Int64, Int128,
           UInt8, UInt16, UInt32, UInt64, UInt128, Float16, Float32, Float64) &&
@@ -887,6 +891,9 @@ Base.@nospecializeinfer function _kernel_add!(
     # chains remain valid if a later boundary attachment reparents their final
     # canonical representative.
     for id in sort!(collect(keys(child_graph.aliases)))
+        # A converted value and its input are one value in the child already.
+        _input_assignment(child_graph.values[id]) &&
+            _kernel_join!(graph, cloned[id], cloned[canon_id(child_graph, id)])
         _kernel_inline_alias!(
             graph,
             cloned[id],
@@ -1036,6 +1043,31 @@ function _kernel_alias_argument!(graph::Graph, argument::Value, result::Value,
         _add_recipe!(graph, (result,), (argument,), op, cost, nothing, false, source)
     end
     graph
+end
+
+# The value that a recipe with a type, `@recipe W::T = rhs`, assigns to `W`, an input of the
+# kernel too: a value of its own, which converts as a typed local does, joined with the input. The
+# input keeps its declaration, so a value that the caller or another recipe gives is checked.
+function _kernel_typed_output!(graph::Graph, input::Value)
+    declaration = input.declaration
+    declaration === nothing && return input
+    result = value!(graph, input.name, valtype(input);
+                    declaration = _AuthoredDeclaration(declaration.type, :assigned))
+    _kernel_join!(graph, result, input)
+    _kernel_follow!(graph, result, input)
+    result
+end
+# The values that recipes with a type assign to the input `port`, under its own name.
+_kernel_input_assignments(graph::Graph, port::Value) =
+    ValueId[id for (id, v) in graph.values if _input_assignment(v) && v.name === port.name &&
+            canon_id(graph, id) == canon_id(graph, port.id)]
+# `@recipe W::T = a`: one value where `a` is declared with such a type, else a conversion.
+function _kernel_alias_typed!(graph::Graph, input::Value, from::Value, @nospecialize(op), cost,
+                              @nospecialize(source = _NO_KERNEL_SOURCE))
+    declaration = input.declaration
+    declaration === nothing || _kernel_source_proves(graph, from, declaration.type) ||
+        (input = _kernel_typed_output!(graph, input))
+    _kernel_assign_alias!(graph, input, from, op, cost, source)
 end
 
 # --- macro parsing ---------------------------------------------------------
@@ -7252,6 +7284,11 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         end
     end
 
+    # The value that a recipe assigns to `name`, annotated with `T` or not.
+    function assigned_value(name, T)
+        port = :($port_values_var[$(port_indices[name])])
+        T !== nothing && name in have_names ? :($(GlobalRef(@__MODULE__, :_kernel_typed_output!))($graph_var, $port)) : port
+    end
     recipe_statements = Any[]
     consumed_names = Set{Symbol}()
     produced_names = Symbol[]
@@ -7264,7 +7301,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
            authored_rhs in known && authored_rhs !== outputs[1][1] && isempty(metadata)
             push!(recipe_statements, :($first_ref($graph_var,
                                      $port_values_var[$(port_indices[authored_rhs])],
-                                     $port_values_var[$(port_indices[outputs[1][1]::Symbol])])))
+                                     $(assigned_value(outputs[1][1]::Symbol, outputs[1][2])))))
             _kernel_push_unique!(produced_names, outputs[1][1])
             push!(consumed_names, authored_rhs)
             continue
@@ -7280,7 +7317,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             op = _kernel_operation(authored_rhs, Symbol[authored_rhs], known; mod = mod)
             cost = 1.0
             join_ref = _runtime_call(==, outputs[1][1] => authored_rhs, converted_argument)::Bool ?
-                       GlobalRef(@__MODULE__, :_kernel_alias_argument!) : alias_ref
+                       GlobalRef(@__MODULE__, :_kernel_alias_argument!) :
+                       outputs[1][2] !== nothing && outputs[1][1] in have_names ?
+                       GlobalRef(@__MODULE__, :_kernel_alias_typed!) : alias_ref
             push!(recipe_statements, :($join_ref($graph_var,
                                      $port_values_var[$(port_indices[outputs[1][1]::Symbol])],
                                      $port_values_var[$(port_indices[authored_rhs])],
@@ -7303,8 +7342,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         end
         dep_values = Expr(:tuple, (:($port_values_var[$(port_indices[name::Symbol])])
                                    for name in deps)...)
-        out_values = Expr(:tuple, (:($port_values_var[$(port_indices[name::Symbol])])
-                                   for (name, _) in outputs)...)
+        out_values = Expr(:tuple, (assigned_value(name::Symbol, T) for (name, T) in outputs)...)
         cost = get(metadata, :cost, 1.0)
         cse_key = get(metadata, :cse_key, nothing)
         effectful = get(metadata, :effectful, false)
@@ -8578,6 +8616,12 @@ Base.@nospecializeinfer outputs(@nospecialize(spec::KernelSpec)) = _kernel_selec
 function _kernel_clone_value_map!(graph::Graph, ports::Dict{Symbol,Value},
                                   spec::KernelSpec, port_name = identity)
     public_ids = Dict(value.id => ports[port_name(name)] for (name, value) in spec.ports)
+    # What a recipe assigns to an input is shown under the input's name.
+    renamed = Dict{ValueId,Symbol}()
+    port_name === identity || for (name, value) in spec.ports
+        value.declaration === nothing && continue
+        foreach(id -> renamed[id] = port_name(name), _kernel_input_assignments(spec.graph, value))
+    end
     mapped = Dict{ValueId,Value}()
     for id in sort!(collect(keys(spec.graph.values)))
         source = spec.graph.values[id]
@@ -8585,7 +8629,8 @@ function _kernel_clone_value_map!(graph::Graph, ports::Dict{Symbol,Value},
             # Nested inclusions carry graph-visible values which intentionally
             # are not public ports.  Preserve them by identity mapping rather
             # than assuming every recipe value can be recovered by name.
-            value!(graph, source.name, valtype(source); declaration = source.declaration)
+            value!(graph, get(renamed, id, source.name), valtype(source);
+                   declaration = source.declaration)
         end
     end
     mapped

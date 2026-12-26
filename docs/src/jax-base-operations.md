@@ -8,7 +8,9 @@ Base operations that an `@traceable` helper writes in plain Julia, as
 ## Reductions, tests and stores
 
 In `jax_source` device code, `maximum(f, x)`, `minimum(f, x)` and
-`prod(f, x)` of an array reduce `f.(x)`, as `sum(f, x)` does. `all(p, x)` and
+`prod(f, x)` of an array reduce `f.(x)`, as `sum(f, x)` does. Over no entries
+they raise an error where they do in Julia, since 0.2.366 also `sum` and `prod`;
+`sum(f, x; init = 0.0)` gives 0. `all(p, x)` and
 `any(p, x)` test every entry for a predicate that is total and pure over
 numbers, `iszero`, `isfinite`, `isnan`, `isinf`, `signbit` or `!` of one;
 another predicate is refused because Julia stops at the first entry that

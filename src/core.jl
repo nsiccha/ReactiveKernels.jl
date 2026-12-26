@@ -123,10 +123,14 @@ function __init__()
     nothing
 end
 
+# `role` says what the type does to the value: `:input` checks it, `:local` converts it, and
+# `:assigned` converts what a recipe with a type gives to an input (`_kernel_typed_output!`).
 struct _AuthoredDeclaration
     type::Type
     role::Symbol
 end
+_converts(d::_AuthoredDeclaration) = d.role === :local || d.role === :assigned
+_input_assignment(v) = v.declaration !== nothing && v.declaration.role === :assigned
 
 """
     Value{T}
@@ -2875,7 +2879,7 @@ _authored_check(f) = f isa Union{_AuthoredInputCheck,_AuthoredCallCheck}
 # constant is validated as a boundary value and is not assigned.
 function _assigned_type(value::Value)
     declaration = value.declaration
-    declaration !== nothing && declaration.role === :local ? declaration.type : Any
+    declaration !== nothing && _converts(declaration) ? declaration.type : Any
 end
 _assigned_type(recipe::Recipe, value::Value) =
     recipe.op isa _BoundConstant ? Any : _assigned_type(value)

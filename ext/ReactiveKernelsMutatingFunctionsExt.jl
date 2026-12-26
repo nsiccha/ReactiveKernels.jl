@@ -941,6 +941,13 @@ end
     copyto!(cache, A)
 end
 
+# A typed local's `Array` made of a lazy array (`ReactiveKernels._ConvertStep`).
+@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._ConvertStep{Array{T,N}}, x::AbstractArray{T,N}) where {T,N}
+    axes(cache) == axes(x) && !ReactiveKernels._replicated_aliases(cache, (x,)) || return op(x)
+    copyto!(cache, x)
+end
+
 # A step of a loop whose arrays have other lengths in every pass
 # (`ReactiveKernels._ResizedStep`).
 @inline function MutatingFunctions.apply!!(cache::Vector, op::ReactiveKernels._ResizedStep,

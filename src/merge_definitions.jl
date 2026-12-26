@@ -105,7 +105,9 @@ function _kernel_replacements(@nospecialize(specs::Tuple), names::Vector{Symbol}
                 string("only the ", _ordinal(only(computing)), " kernel computes it"),
             ". `replace` names a value that an earlier kernel computes and a later one computes anew.")))
         for p in computing[1:end-1]
-            push!(cuts[p], getfield(specs[p]::KernelSpec, :ports)[name].id)
+            port = getfield(specs[p]::KernelSpec, :ports)[name]
+            push!(cuts[p], port.id)
+            union!(cuts[p], _kernel_input_assignments(getfield(specs[p]::KernelSpec, :graph), port))
         end
     end
     cuts

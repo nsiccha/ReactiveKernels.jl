@@ -327,7 +327,9 @@ end
     q = prepare!(cache, inline_coefficients; bound = (; X, y))
     rows = prepare(inline_coefficients; bound = (; X, y), bound_statistics = false)
     for (a, b) in ((0.8, 1.3), (ones(4, 2), ones(4, 2)))
-        @test isequal(q(a, b, 1.0), rows(a, b, 1.0))
+        # Both run the same statements, but the sum is a `@simd` loop, which the compiler may
+        # add in another order in each of two functions.
+        @test q(a, b, 1.0) ≈ rows(a, b, 1.0) rtol = 1e-14
     end
 
     X = CountingMatrix(randn(rng, 24, 4), Ref(0))

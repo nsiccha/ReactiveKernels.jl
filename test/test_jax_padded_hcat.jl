@@ -157,7 +157,7 @@ end
     last_row = jax_source(hcat_padded_last; have = (:a, :xs), want = :total)
     last_chain = jax_source(hcat_padded_last; have = (:a, :xs), want = :total, data = (:xs,),
                             plate_layout = :chains)
-    @test occursin("_rk_vcat_tail(", string(chains))
+    @test occursin("_rk_repeated_row(", string(chains))
     @test_throws "padded along its columns before other values" jax_source(hcat_padded_first;
         have = (:a, :xs), want = :total)
     @test_throws "beside values padded along their rows" jax_source(hcat_row_and_column;

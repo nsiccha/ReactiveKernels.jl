@@ -22,6 +22,51 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.366
+
+- **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
+  function is applied to a vector with no entries and has no value or slope at the number that
+  fills its storage. This affected `map(p -> sqrt(x * p), y)` and `[x * log(p) for p in y]` where a
+  row `y` of ragged data is empty or a mask selects nothing; `x * v[mask]` where the first entry
+  of `v` is `NaN` or infinite; and, with `plate_layout = :chains`, `f.(v[mask])` and
+  `x .* v[mask]`, also without `jax.jit` and under `jax.vmap`. The function now counts for no entry,
+  as in Julia. `sum([w[1] * a for a in v[mask]])` no longer stops where `w` is empty too.
+- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped where a cell hands a
+  row of ragged data to a function that reads all of it. These work now: `sum(p -> sqrt(x * p), y)`,
+  `prod(f, y)`, `maximum(f, y)`, `count(f, y)`, `g.(y)` with a local function `g`, a dotted call with
+  a `Ref` beside the row, `cumsum(y)`, `dot(y, z)`, `y' * z`, `y * z'`, `norm(y)`, `zero(y)`,
+  `sum(y; dims = 1)`, `y[1:2]`, `view(y, 1:2)` and `c ? y : z`. Beside a whole vector, as in
+  `g.(y, w)`, a row of one entry is repeated and other lengths raise an error, as in Julia.
+- **Fixed:** a `jax_source` module gave a `NaN` gradient, or stopped, where a function reads
+  `cumsum(y)` of a ragged row and has no value or slope at the sum that would follow if the row's last
+  entry came again, as `sqrt.(x .* cumsum(y))` with `y = [3.0, -2.0]` beside a longer row; and
+  where it reads `vcat(x, y)` with an empty row `y`, as `x ./ vcat(x, y)`.
+- With `plate_layout = :chains`, `jax_source` translates a dotted call that checks its argument
+  (`sqrt.(x .* y)`) in a branch that depends on data. It was refused.
+- **Fixed:** a `jax_source` module can run under `jax.vmap` where the cell of a plate selects by the
+  parameters, as in `y[x .* y .> 1.0]`. JAX stopped with `Cannot lower jaxpr with verifier errors`.
+- **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
+  where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
+  that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
+- **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
+  converts its value where `W` is an input of the kernel too, as any typed assignment does. The
+  kernel used to refuse the value with a `MethodError`. A value for `W` from the caller, or
+  from a recipe without a type, is checked as before.
+- **Fixed:** a call of a child kernel checks its declared arguments where it let a wrong type
+  through, without an error: where several of the child's results are read, as in
+  `(t, k) = child(view(u, 2:3))` with `child(v::Vector{Float64})`; where two equal calls stand in one
+  kernel; and in a plate's cell where the child does not read one of its arguments. Such a call
+  raises the `MethodError` that other calls raise. Convert the argument, as in
+  `part::Vector{Float64} = view(u, 2:3)`. With `bound` data, a call whose result preparation
+  computes is not checked yet where another of its arguments is still open and has no declared type,
+  or where a plate's cell uses the result with an open value, as in `child(k) * z`.
+- `prepare_nonallocating` keeps one buffer for the `Array` that a typed local or recipe makes of
+  a view, a reshaped view, a transpose or a range where the assignment calls the function itself,
+  as in `W::Matrix{Float64} = reshape(view(u, r), m, n)`. It used to make a new array at every call.
+  Such a result is filled again by the next call: `copy` it to keep it. A typed local that is
+  assigned a name or a conditional, or that stands in a plate's cell or a scan's step, still makes
+  a new array.
+
 ## 0.2.365
 
 - `jax_source` translates a dotted call and a `map` over vectors that computed masks select, also

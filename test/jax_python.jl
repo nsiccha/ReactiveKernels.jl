@@ -187,7 +187,7 @@ function rk_jax_evaluate(src::JAXSource, name, args; grad::Union{Bool,Symbol} = 
     _rk_jax_unarray(Base.eval(Module(), Meta.parse(output)))
 end
 const _RK_JAX_CASES_DRIVER = _RK_JAX_DRIVER_PRELUDE * raw"""
-import os, jax
+import os, jax, jax.numpy as jnp
 def run(path):
     spec = importlib.util.spec_from_file_location("rk_module_" + os.path.basename(path), os.path.join(path, "rk_module.py"))
     module = importlib.util.module_from_spec(spec)
@@ -200,9 +200,14 @@ def run(path):
         call = lambda u: module.kernel(u, **prepared)
     else:
         call = lambda u: module.kernel(u, *rest)
-    out = "(value = " + jl(jax.jit(call)(first))
+    way = open(os.path.join(path, "way")).read()
+    def compiled(f):
+        if way == "batched":
+            return lambda u: jax.jit(jax.vmap(f))(jnp.stack([jnp.asarray(u)] * 2))[1]
+        return f if way == "plain" else jax.jit(f)
+    out = "(value = " + jl(compiled(call)(first))
     if os.path.exists(os.path.join(path, "grad")):
-        out += ", grad = " + jl(jax.jit(jax.grad(call))(first))
+        out += ", grad = " + jl(compiled(jax.grad(call))(first))
     return out + ",)"
 for path in sys.argv[1:]:
     try:
@@ -216,7 +221,8 @@ for path in sys.argv[1:]:
 
 `rk_jax_evaluate` of the function `kernel` of many modules in one Python
 process. A case is `(; src, args, grad, prepare)`; one whose module raises
-gives the error's text, and the others still run.
+gives the error's text, and the others still run. With `way = "plain"` a case runs
+without `jax.jit`, and with `way = "batched"` for two copies of its first argument at once.
 """
 function rk_jax_evaluate_cases(cases)
     root = mktempdir()
@@ -226,6 +232,7 @@ function rk_jax_evaluate_cases(cases)
         inputs = c.prepare ? Any[c.args...] : rk_jax_inputs(c.args)
         write(joinpath(dir, "args.py"), _rk_jax_args(inputs, c.prepare ? c.src : nothing))
         c.grad && write(joinpath(dir, "grad"), "")
+        write(joinpath(dir, "way"), get(c, :way, "jit"))
         dir
     end
     driver = joinpath(root, "driver.py")

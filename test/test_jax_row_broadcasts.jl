@@ -184,6 +184,33 @@ end
     end
     total = sum(parts)
 end
+# One vector of which nothing is selected: the function runs for no entry either.
+@traceable rooted(a, x) = sqrt(x * a)
+@kernel none_mapped(x::Float64, t::Float64, v::Vector{Float64}) = begin
+    total = sum(map(a -> sqrt(x * a), v[[t * i > 1.0 for i in 1:length(v)]]))
+end
+@kernel none_logs(x::Float64, t::Float64, v::Vector{Float64}) = begin
+    total = sum(map(a -> x * log(a), v[[t * i > 1.0 for i in 1:length(v)]]))
+end
+@kernel none_listed(x::Float64, t::Float64, v::Vector{Float64}) = begin
+    kept = v[[t * i > 1.0 for i in 1:length(v)]]
+    total = sum([sqrt(x * a) for a in kept]) + sum((x * log(a) for a in kept); init = 0.0)
+end
+@kernel none_dotted(x::Float64, t::Float64, v::Vector{Float64}) = begin
+    kept = v[[t * i > 1.0 for i in 1:length(v)]]
+    total = sum(sqrt.(x .* kept)) + sum(rooted.(kept, x)) + sum(x .* log.(kept))
+end
+@kernel none_cells(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    z = plate(w, Ref(v)) do t, a
+        kept = a[[t * i > 1.0 for i in 1:length(a)]]
+        sum(map(p -> sqrt(x * p), kept)) + sum(sqrt.(x .* kept))
+    end
+    total = sum(z)
+end
+@kernel none_ragged(x::Float64, b::Vector{Vector{Float64}}) = begin
+    z = plate(b) do y; sum(map(p -> sqrt(x * p), y)) + sum(x .* log.(y)) + sum([x * log(p) for p in y]); end
+    total = sum(z)
+end
 # Whole integers and a range beside selected rows, and whole rows that hold vectors.
 @kernel beside_integers(x::Float64, rows::Vector{Flat}, k::Vector{Int}) = begin
     total = sum(weighted.(rows[[x * i > 0.0 for i in 1:length(rows)]], k, x))
@@ -252,6 +279,11 @@ for (name, v, w) in ((:unreached_log, [2.0, -1.0], [3.0, -1.0]), (:unreached_roo
                        (:none_root, [0.0, 1.0], [1.0, 1.0]), (:none_in_plate, [0.0, 1.0], [0.1, 0.6]))
     add(getfield(@__MODULE__, name), "$name", (; x = 0.7, v, w))
 end
+for (name, v) in ((:none_mapped, [0.0, 1.0, 2.0]), (:none_logs, [-1.0, 1.0, 2.0]), (:none_listed, [0.0, 1.0, 2.0]), (:none_dotted, [0.0, 1.0, 2.0])), t in (0.1, 0.4, 0.6)
+    add(getfield(@__MODULE__, name), "$name, $(count(i -> t * i > 1.0, 1:3)) selected", (; x = 0.7, t, v))
+end
+add(none_cells, "none_cells", (; x = 0.7, v = [0.0, 1.0, 2.0], w = [0.1, 0.4, 0.6]))
+add(none_ragged, "none_ragged", (; x = 0.7, b = [[1.0, 2.0, 3.0], [2.0], Float64[]]))
 add(beside_integers, "beside_integers", (; x = 0.7, rows = table(:flat, 3), k = [2, 3, 4]))
 add(beside_range, "beside_range", (; x = 0.7, rows = table(:flat, 3)))
 add(holding_whole, "holding_whole", (; x = 0.7, rows = table(:timed, 3), w = [0.5, 1.0, 1.5]))

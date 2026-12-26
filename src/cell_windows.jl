@@ -3361,7 +3361,7 @@ function _cell_split_tuple_plates(p::Plan)
             recipe = Recipe(next_id, (inputs..., values[part.lanes]...), (value,), part.draft,
                             part.cost, nothing, false, r.source)
             next_id -= 1
-            push!(recipes, _built_plate_recipe(something(_plate_without_unread_operands(recipe), recipe)))
+            push!(recipes, _built_plate_recipe(something(_plate_without_unread_operands(g, recipe), recipe)))
             push!(values, value)
         end
         for (reader, group) in _zip(split.readers, split.group)

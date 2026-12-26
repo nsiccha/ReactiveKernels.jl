@@ -32,7 +32,7 @@ the input should accept a wider family of values, including views in the
 latter case. Bound inputs obey the same declaration.
 
 A typed assignment such as `y::Float64 = x` converts at the assignment,
-including in a plain kernel with no plate or scan. Supplying that named
+also where `y` is an input that a recipe can compute. Supplying that named
 value through a selected `have` boundary instead checks its declared type.
 Inferred graph types do not add restrictions to unannotated source.
 

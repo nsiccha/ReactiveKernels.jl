@@ -59,8 +59,7 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
     selected = InputCheck[c for c in g.checks
                           if _check_reads(g, c, have_ids, reads, alternatives) &&
                              all(available, c.args)]
-    bodies = _call_check_bodies(g, selected)
-    checks = InputCheck[c for c in selected if !_call_check_proven(g, c, selected, bodies)]
+    checks = _unproven_call_checks(g, selected)
     declarations = isempty(have) ? _NO_AUTHORED_DECLARATION_INDEX : _authored_declarations(g)
     for v in have, declaration in _authored_boundary_declarations(declarations, g, v)
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -72,6 +71,9 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
         cid = canon_id(g, v.id)
         cid in have_ids && continue
         haskey(producer, cid) || continue
+        # A recipe with that type converts its value itself (`_kernel_typed_output!`).
+        any(o -> canon_id(g, o.id) == cid && _assigned_type(o) !== Any && _assigned_type(o) <: declaration.type,
+            producer[cid].outputs) && continue
         # Composition can produce another fragment's formal at an internal
         # boundary. It checks the produced value; it does not convert it.
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -85,15 +87,14 @@ end
 # it is assigned. A call spliced where its actuals had no declaration yet (an
 # endpoint's own graph, whose owner names and locals the owner declares) keeps
 # its check only in a graph where that proof is still missing.
-function _call_check_proven(g::Graph, c::InputCheck, selected = InputCheck[],
-                            bodies = _call_check_bodies(g, selected))
+function _call_check_proven(g::Graph, c::InputCheck, bodies, dropped)
     types = _call_check_types(c)
     types === nothing && return false
     anchor = canon_id(g, c.input)
     # A selected check of a call whose body holds this call's boundary checks
     # its own arguments before that body runs.
     asserted(a::Value, T) = any(get(bodies, anchor, ())) do o
-        o === c && return false
+        (o === c || o in dropped) && return false
         otypes = _call_check_types(o)
         any(zip(o.args, otypes)) do (b, U)
             b isa Value && canon_id(g, b.id) == canon_id(g, a.id) && U <: T
@@ -102,6 +103,18 @@ function _call_check_proven(g::Graph, c::InputCheck, selected = InputCheck[],
     all(zip(c.args, types)) do (a, T)
         a isa Value && (_kernel_source_proves(g, a, T) || asserted(a, T))
     end
+end
+# The `selected` checks that must run: those not proven in `g`. Only a check that
+# runs itself proves another. The checks of one call's several results hold each
+# other's boundary in their body, and so do those of two equal calls whose results
+# are joined: if each proved the other, none of them would run (todo `1wsebma`).
+function _unproven_call_checks(g::Graph, selected)
+    bodies = _call_check_bodies(g, selected)
+    dropped = Base.IdSet{InputCheck}()
+    for c in selected
+        _call_check_proven(g, c, bodies, dropped) && push!(dropped, c)
+    end
+    InputCheck[c for c in selected if !(c in dropped)]
 end
 # The selected call checks whose body holds each value, by canonical id: a
 # check asks for those of its own boundary, once for each argument.
@@ -257,9 +270,7 @@ function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, w
     reads = _SelectionReads(g, recipes, want)
     live = InputCheck[c for c in g.checks if (c.f isa _AuthoredCallCheck) == authored &&
                       _check_reads(g, c, have_ids, reads, alternatives)]
-    bodies = authored ? _call_check_bodies(g, live) : nothing
-    for c in live
-        authored && _call_check_proven(g, c, live, bodies) && continue
+    for c in (authored ? _unproven_call_checks(g, live) : live)
         for a in c.args
             a isa Value || continue
             cid = canon_id(g, a.id)

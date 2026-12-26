@@ -61,6 +61,7 @@ function _jax_port_pack_as(ctx, v, layout)
         return _jax_tuple_code([_PyVal(p, Any) for p in parts])
     end
     layout === nothing && return v.code
+    ctx.host === nothing && !_jax_ragged(v.T) && (v = _jax_row_array(ctx, v))
     extent = v.extent
     if layout isa _JaxFieldLengths
         isempty(extent) && _jax_error("a branch gives a `", v.T, "` whose vectors have lengths of their own in ",
