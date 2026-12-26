@@ -55,7 +55,7 @@ _is_plain_array(::Type{T}) where {T} =
     T <: AbstractArray && isbitstype(eltype(T)) && !_hides_storage(T)
 function _storage_ids!(ids::Set{UInt}, @nospecialize(value), seen)
     T = typeof(value)
-    (isbitstype(T) || value isa _NoStorage) && return ids
+    (isbitstype(T) || value isa _NoStorage && !(value isa Function)) && return ids
     if ismutable(value)
         value in seen && return ids
         push!(seen, value)

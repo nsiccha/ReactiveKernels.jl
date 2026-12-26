@@ -342,6 +342,10 @@ end
     v = Float64[]; push!(v, x[1]); u = v; f = (a, b) -> begin a[1] = 9.0; b[1] end; g = (a, b) -> begin push!(a, 1.0); length(b) end
     f(u, v) + 10first_written!(u, v) + 100g(u, v)
 end
+@traceable values_given_together(x) = begin
+    v, w = 2 .* x, 3 .* x; b, c = v, x[1]; v[1] = 9.0; t, u = 2 .* x, 3 .* x; t, u = u, t; t[2] = 5.0; r = 3 .* x; d, e = r, second_after_store(r)
+    b[1] + 10c + 100d[1] + 1000e + 1e4 * t[2] + 1e5 * u[2] + w[1]
+end
 # A condition reads the vector that a branch or the loop makes longer.
 @traceable grown_on_a_condition(x) = begin
     v, w = copy(x), copy(x)
@@ -364,10 +368,55 @@ end
     a = sum(max.(x, 1.0, w)) + 10w[1]; b = sum(min.(x, 1.0, 3 .* x, x .+ 0.5)) + min(x[1], x[2], x[3])
     a + 10b + 100(sum(log.(2.0, u)) + u[1] + log(2.0, x[4]) + log(2, 8.0))
 end
+# What a store reads on the way to an entry of an entry, and an index that its value changes.
+@traceable entries_of_entries(x) = begin
+    g = a -> begin a[1] = 2; 9.0 end; h = a -> begin a[1] = 2; 1 end; rows, k = [2 .* x, 3 .* x], [1, 2]; rows[k[1]][2] += g(k)
+    more, l = [2 .* x, 3 .* x], [1, 2]; more[l[1]][h(l)] = 7.0; v = 2 .* x; i = 1; v[i] += (begin i = 2; 9.0 end)
+    rows[1][2] + 10rows[2][2] + 100more[1][1] + 1000more[2][1] + 1e4 * v[1] + 1e5 * v[2]
+end
+# Functions that write into an array around them, through another one or one of its arguments.
+@traceable second_from!(w, k) = begin w[1] = 9.0; w[k] end
+@traceable written_by_a_function_in_between(x) = begin
+    v = 2 .* x; f(k) = begin v[k] = 9.0; k end; g(k) = f(k) + 1; h(k) = g(k); w = Float64[]; push!(w, x[1]); add!(t) = begin push!(w, t); t end
+    more(t) = add!(t); u = 2 .* x; p = Base.Fix1(second_from!, u); v[1] + h(1) + 10(length(w) + more(1.0)) + 100(u[1] + p(2))
+end
+# `get!` and `delete!` in a function without `!` in its name.
+@traceable stored_default(d, k) = get!(d, k, 0.5)
+@traceable default_and_one(d, k) = stored_default(d, k) + 1.0
+@traceable changed_by_a_function(x) = begin
+    d, e, r = Dict{Int,Float64}(), Dict{Int,Float64}(), Dict{Int,Float64}(); g = k -> get!(d, k, x[k]); r[1] = 2.0
+    without(k) = begin delete!(r, k); 1.0 end
+    length(d) + g(1) + 10(length(e) + default_and_one(e, 1)) + 100(length(r) + without(1))
+end
+@traceable grown_beside_its_name(x) = begin v = Float64[]; push!(v, x[1]); add!(t) = begin push!(v, t); 2 end; sum(v .* add!(1.0)) end
+# A function with the name of one in Julia.
+@traceable name_of_another_function(x) = begin
+    v, w = 2 .* x, 2 .* x; o = (; step = a -> begin a[1] = 9.0; a[2] end); step = o.step; g = (sum, w) -> w[1] + sum(w)
+    v[1] + step(v) + 10g(step, w)
+end
+@traceable qualified_calls(x) = begin
+    s = x[1]; v = 2 .* x; k = 1; o = (; f = w -> w[1]); v[k] += Base.sum(v)
+    s + Base.sum(x) + sum([s, Base.maximum(v)]) + s + o.f(x) + (w -> w[2])(x) + v[k] + v[Base.length(v)]
+end
+@traceable nested_blocks(x) = sum(map(x) do t; sum(map(x) do q; sum(map(x) do r; q * t + r end) end) end)
+@traceable started_with_a_call(h, v) = sum(q * q for q in v; init = h(v))
+@traceable fields_and_generators(x) = begin
+    f = a -> begin a[1] = 9.0; a[2] end; v, w = 2 .* x, 2 .* x; st = (; b = 3.0, c = 1.0); r = (; st.b, c = f(v))
+    r.b + 10r.c + 100started_with_a_call(f, w)
+end
+@traceable ranges_from_a_call(x) = begin
+    f = a -> begin a[1] = 9.0; 3 end; n = 1; v, w, u = 2 .* x, 2 .* x, 2 .* x; p = view(v, (n + 1):f(v)); p[1] = 7.0; w[(n + 1):f(w)] .= 5.0
+    v[1] + 10v[2] + 100sum(w) + 1000sum(u[(n + 1):f(u)])
+end
+@traceable renamed_beside(x) = begin s = x[1]; s + (begin s, t = 3.0, 4.0; s + t end) end
 foreach(on_the_host, (operands_in_containers, operands_in_nested_calls, operands_in_dotted_calls, indices_of_a_store,
                       range_before_the_store, chain_of_comparisons, keywords_evaluated, keywords_written, functions_given,
-                      function_in_a_do_block, tuple_beside, shape_beside, list_under_two_names, grown_on_a_condition,
+                      function_in_a_do_block, tuple_beside, shape_beside, list_under_two_names, values_given_together, grown_on_a_condition,
                       loops_left, functions_of_several_numbers))
+@traceable started_after_a_store(x) = begin v = 2 .* x; sum(q * q for q in v; init = second_after_store(v)) + v[1] end
+foreach(on_the_host, (entries_of_entries, written_by_a_function_in_between, changed_by_a_function, grown_beside_its_name,
+                      name_of_another_function, qualified_calls, nested_blocks, fields_and_generators, ranges_from_a_call, renamed_beside,
+                      started_after_a_store))
 foreach(on_the_host, (computed_beside, list_given_twice, list_given_and_read, list_read_by_a_named_function, view_beside, transpose_beside,
                       row_beside, row_pushed_twice, operands_read_before, operands_read_after, length_before_push, new_array_given,
                       buffer_in_a_comprehension, names_in_nested_loops, copied_on_one_path, helpers_new_array_sorted,
@@ -420,7 +469,12 @@ end
 
 # The JAX functions evaluate the operands of a comparison in Julia's order, too.
 @traceable compared_in_order(x) = begin v = 2 .* x; (v[1] < second_after_store(v) < 10.0 ? 1.0 : 0.0) + v[1] end
-@testset "$f in the JAX functions" for f in (compared_in_order, functions_of_several_numbers)
+# An index of a dotted store is the one before its value, and a generator runs after `init`.
+@traceable index_before_the_value(x) = begin
+    v, w = 2 .* x, 2 .* x; i = 1; v[i:3] .= (begin i = 2; 9.0 end); i = 1; w[i] += (begin i = 2; 9.0 end); v[1] + 10v[2] + 100w[1] + 1000w[2]
+end
+@testset "$f in the JAX functions" for f in (compared_in_order, functions_of_several_numbers, index_before_the_value, started_after_a_store,
+                                             name_of_another_function, qualified_calls)
     k = @eval @kernel $(Symbol(:on_the_device_, f))(s::Float64, x::V) = begin total = s * $f(x) end
     rk_jax_test_cases([(; name = string(f), kernel = k, args = (2.0, X), have = (:s, :x), data = (), want = :total, grad = false)])
 end
@@ -556,7 +610,12 @@ end
 @traceable tuple_written(x) = begin v = 2 .* x; f = s -> begin s[1][1] = 9.0; s[2] end; f((v, 1.0)) + v[1] end
 @traceable grown_in_a_dotted_call(x) = begin v = copy(x); maximum(2 .* v .* length(push!(v, 1.0))) end
 @traceable sorted_in_views(x) = begin v = copy(x); @views sort!(v[2:3]); v[2] end
-@testset "$f is refused" for f in (flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_twice_beside, row_filled_twice, row_captured,
+# A function that is given to a helper and writes into an array around it.
+@traceable called_with_one(h, v) = v[1] + h(1)
+@traceable written_by_a_given_function(x) = begin v = 2 .* x; w = k -> begin v[k] = 9.0; k end; called_with_one(w, v) end
+@traceable grown_beside_a_product(x) = begin v = copy(x); add!(t) = begin push!(v, t); 2 end; maximum(v .* add!(1.0)) end
+@testset "$f is refused" for f in (written_by_a_given_function, grown_beside_a_product,
+        flat_beside, flat_beside_in_a_helper, view_of_a_list_beside, row_twice_beside, row_filled_twice, row_captured,
         list_beside, tuple_written_beside, tuple_written, grown_in_a_dotted_call, sorted_in_views, helpers_view, row_read, row_read_after_helper, row_read_after_loop, row_held_twice, row_of_a_slice,
         row_put_later, row_put_in_a_loop, row_put_in_an_arm, row_put_twice, row_pushed, rows_in_two_lists,
         row_of_a_helpers_slice, split_slice, split_slice_read, named_slice, inline_slice,

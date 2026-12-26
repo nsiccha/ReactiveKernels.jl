@@ -17,6 +17,7 @@ struct HoldsArray
     entries::Vector{Float64}
 end
 @kernel doubled_number(q::Float64) = begin twice = 2q end
+scaled_by(q) = y -> q .* y
 function test_reactive_ownership(make)
     head(v) = view(v, 1:2)
     chain = Graph()
@@ -268,6 +269,29 @@ function test_reactive_ownership(make)
         copyto!(destination, source)
         @test array(get!(source, o)) == [8.0] && get!(source, z) == 8.0
         @test array(get!(destination, o)) == [8.0] && get!(destination, z) == 8.0 && get!(destination, y) == [4.0]
+    end
+    @testset "copyto! from a state whose $(name) holds an array of the destination" for (name, wrap, array) in (
+            ("model with data", q -> ProgramWithData(prepare(doubled_number), q), o -> o.data),
+            ("function", scaled_by, o -> o([1.0])), ("function in a tuple", q -> (scaled_by(q), 1.0), o -> o[1]([1.0])))
+        g = Graph()
+        o, h = value!(g, :o, typeof(wrap([1.0]))), value!(g, :h, Vector{Float64})
+        y, z = value!(g, :y, Vector{Float64}), value!(g, :z, Float64)
+        add!(g, h => y, h -> 2 .* h)
+        add!(g, o => z, o -> array(o)[1])
+        program = make(g; have = (o, h), want = (y, z))
+        source = program(wrap([1.0]), [2.0])
+        destination = copy(source)
+        set!(source, o, wrap(get!(destination, h)))
+        set!(source, h, [9.0])
+        copyto!(destination, source)
+        @test get!(source, z) == get!(destination, z) == 2.0 && get!(destination, y) == [18.0]
+        # The states share it, and asking whether it holds such an array allocates nothing.
+        source = program(wrap(ones(100)), ones(100))
+        destination = copy(source)
+        get!(source, y); get!(source, z)
+        bytes(destination, source) = @allocated copyto!(destination, source)
+        bytes(destination, source); bytes(destination, source)
+        @test bytes(destination, source) == 0
     end
     @testset "copyto! of a value that is its input's array" begin
         g = Graph()

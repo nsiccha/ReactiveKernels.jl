@@ -1683,15 +1683,26 @@ function _jax_assign!(ctx::_JaxContext, lhs, rhs)
         return _host_local_function!(ctx, lhs, rhs)
     Meta.isexpr(lhs, (:call, :where)) && _jax_refused_local_function(ctx, lhs)
     name = lhs isa Expr && lhs.head === :(::) ? lhs.args[1] : lhs
-    ctx.host === nothing || _host_own_shared!(ctx, name)
+    ctx.host === nothing || _each(n -> _host_own_shared!(ctx, n), Meta.isexpr(name, :tuple) ? name.args : Any[name])
     # On the host `y = x` of a local names the same value, as Julia's does, so
     # a list grown through either name is grown through both.
     ctx.host !== nothing && name isa Symbol && rhs isa Symbol && haskey(ctx.locals, rhs) &&
         (v = ctx.locals[rhs]; _jax_destructure!(ctx, lhs, v); return _host_read(ctx, v))
+    if ctx.host !== nothing && _jax_names_beside(lhs, rhs)
+        # `b, c = v, x[1]` is `b = v; c = x[1]`, so `b` is the array itself.
+        values = Any[a isa Symbol && haskey(ctx.locals, a) ? a : _jax_bind!(ctx, :value, _jax_expr(ctx, a)) for a in rhs.args]
+        _each(((n, a),) -> a isa Symbol ? _jax_assign!(ctx, n, a) : _jax_destructure!(ctx, n, a), _zip(lhs.args, values))
+        return _jax_expr(ctx, lhs)
+    end
     v = _jax_with_target(() -> _jax_expr(ctx, rhs), ctx, rhs, name)
     _jax_destructure!(ctx, lhs, v)
     v
 end
+# Whether `lhs = rhs` gives each of several names a value of its own, and reads none of them.
+_jax_names_beside(lhs, rhs) = Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple) && length(lhs.args) == length(rhs.args) &&
+    all(n -> n isa Symbol, lhs.args) && allunique(lhs.args) && any(a -> a isa Symbol, rhs.args) &&
+    !any(a -> Meta.isexpr(a, (:parameters, :(=), :kw, :...)), rhs.args) &&
+    isdisjoint(lhs.args, _jax_all_symbols!(Set{Symbol}(), rhs))
 
 # The Python index of the entries that `A[...] = v` writes, from the read
 # `indexed` of the same entries. One index into a matrix counts through its
@@ -8485,14 +8496,30 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     # would write into another argument (`numpy.maximum(a, b, out)`).
     f in (min, max) && length(args) > 2 &&
         return foldl((a, b) -> _jax_scalar_or_elementwise(ctx, f, _PyVal[a, b]), args)
-    f === log && length(args) == 2 && return _jax_scalar_or_elementwise(ctx, /,
-        _PyVal[_jax_scalar_or_elementwise(ctx, log, _PyVal[a]) for a in reverse(args)])
+    if f === log && length(args) == 2
+        # Julia promotes both numbers first.
+        E = _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
+        logs = map(reverse(args)) do a
+            S = _jax_eltype(a.T)
+            E isa Type && E <: AbstractFloat && S isa Type && S <: AbstractFloat && S !== E && (a = _jax_as_float(ctx, a, E))
+            _jax_scalar_or_elementwise(ctx, log, _PyVal[a])
+        end
+        return _jax_scalar_or_elementwise(ctx, /, logs)
+    end
     v = _jax_elementwise_call(ctx, f, args)
     v === nothing || return v
     length(args) > _jax_elementwise_arguments(f) && return nothing
     name = _jax_elementwise_name(ctx, f, args)
     name === nothing && return nothing
     _jax_result(f, args, name * "(" * _jax_args(args) * ")")
+end
+
+# The number or array `a` with elements of the float type `E`.
+function _jax_as_float(ctx::_JaxContext, a::_PyVal, E)
+    T = a.T <: AbstractArray ? Array{E,ndims(a.T)} : E
+    host = ctx.host !== nothing || a.static
+    code = (host ? "np" : "jnp") * ".asarray(" * a.code * ", dtype=" * (host ? _host_dtype(E) : _jax_dtype(E)) * ")"
+    _PyVal(host && !(a.T <: AbstractArray) ? code * "[()]" : code, T, a.static, a.extent, a.limit, a.padded, nothing)
 end
 
 # A float that a float32 module computes from traced integers or `Bool`s

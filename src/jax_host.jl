@@ -467,7 +467,10 @@ end
 # A function that is not seen here, `h(v)` for an argument `h`, may write.
 function _host_named_arguments(source, names, callee, memo)
     source isa Expr || return source
-    callee = first(_jax_renamed_callee(source, names, callee))
+    assigned = _jax_named_values!(Dict{Symbol,Vector{Any}}(), source)
+    outer, renamed = _jax_renamed_callee(source, names, callee)
+    # A name that `source` gives a value is not the function of the module with that name.
+    callee = head -> head isa Symbol && haskey(assigned, head) && !(head in renamed) ? nothing : outer(head)
     writers = _jax_local_writers(source, callee, memo)
     symbols = _jax_all_symbols!(Set{Symbol}(names), source)
     written_names(body, among) = _jax_written_names(body, among, callee, memo, writers)
@@ -485,25 +488,43 @@ function _host_named_arguments(source, names, callee, memo)
         sources = _jax_recorded_sources(f)
         isempty(sources) ? Int[] : filter(k -> _jax_may_write(f, k, memo; perhaps = true), 1:maximum(s -> length(first(s)), sources))
     end
-    # Whether a function writes into an array around it.
-    function reaches_out(params, body)
-        own = union(_jax_binder_names!(Set{Symbol}(), params), keys(_jax_named_values!(Dict{Symbol,Vector{Any}}(), body)))
-        around = setdiff(_jax_all_symbols!(Set{Symbol}(), body), own)
-        !isempty(around) && !isempty(written_names(body, around))
-    end
+    # The local functions, and those of them that may write into an array around them, or call
+    # what may.
     bodies, outer_writers = Dict{Symbol,Vector{Any}}(), Set{Symbol}()
-    _host_each_function(source) do name, params, body
-        push!(get!(() -> Any[], bodies, name), (params, body))
-        name in outer_writers || !reaches_out(params, body) || push!(outer_writers, name)
-    end
+    _host_each_function((name, params, body) -> push!(get!(() -> Any[], bodies, name), (params, body)), source)
     # Whether what the function `head` does is not known here.
     function unseen(head)
-        Meta.isexpr(head, (:->, :function), 2) || head isa Symbol && haskey(bodies, head) && return false
+        (Meta.isexpr(head, (:->, :function), 2) || Meta.isexpr(head, :curly) || head isa Symbol && haskey(bodies, head)) && return false
         f = callee(head)
         f isa Union{Base.ComposedFunction,Base.Fix1,Base.Fix2} || !(f isa Union{Function,Type,_JaxLambda})
     end
-    writes(head) = !isempty(places(head)) || head isa Symbol && (head in outer_writers || endswith(String(head), '!')) ||
-        head isa GlobalRef && endswith(String(head.name), '!')
+    calls_unseen(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+        (ex.head === :call && !_host_dot_call(ex) && unseen(ex.args[1]) || _host_dot_call(ex) && ex.head === :. && unseen(ex.args[1]) ||
+         any(calls_unseen, ex.args))
+    changing = IdDict{Any,Bool}()
+    function reaches_out(params, body)
+        own = union(_jax_binder_names!(Set{Symbol}(), params), keys(_jax_named_values!(Dict{Symbol,Vector{Any}}(), body)))
+        around = setdiff(_jax_all_symbols!(Set{Symbol}(), body), own)
+        !isdisjoint(around, outer_writers) || !isempty(around) && !isempty(written_names(body, around)) ||
+            calls_unseen(body) || _host_changes(body, callee, changing)
+    end
+    while true
+        found = [name for (name, list) in bodies if !(name in outer_writers) && any(((params, body),) -> reaches_out(params, body), list)]
+        isempty(found) && break
+        union!(outer_writers, found)
+    end
+    writing = IdDict{Any,Bool}()
+    writes(head) = get!(() -> writes_of(head), writing, head)
+    function writes_of(head)
+        head isa Symbol && (head in outer_writers || endswith(String(head), '!')) && return true
+        head isa GlobalRef && endswith(String(head.name), '!') && return true
+        isempty(places(head)) || return true
+        head isa Symbol && haskey(bodies, head) && return false
+        Meta.isexpr(head, (:->, :function), 2) && return reaches_out(head.args[1], head.args[2])
+        f = callee(head)
+        f isa Union{_JaxLambda,_HostLocalFunction} ? reaches_out(Expr(:tuple, f.params...), f.body) :
+            f isa Function && _host_function_changes(f, changing)
+    end
     returned = Dict{Any,Any}()
     keywords(ex) = Any[a for b in ex.args for a in (Meta.isexpr(b, :parameters) ? b.args : (b,))
                        if a isa Symbol && b !== a || Meta.isexpr(a, :kw, 2)]
@@ -512,10 +533,12 @@ function _host_named_arguments(source, names, callee, memo)
         f = head isa Symbol && haskey(bodies, head) ? nothing : callee(head)
         !(f isa Function) || _jax_may_write_keyword(f, a isa Symbol ? a : a.args[1], memo)
     end
-    # Whether `head` may call a parameter that it is given, whose function is not known here.
-    function calls_parameter(head, args)
-        length(args) > 1 && any(a -> a isa Symbol && a in names && callee(a) === nothing, args) || return false
-        any(k -> k <= length(args) && args[k] isa Symbol && callee(args[k]) === nothing, _jax_called_positions(returned, callee(head)))
+    # Whether `head` may call a function that it is given and that is not known here.
+    function calls_given(head, args)
+        f = callee(head)
+        length(args) > 1 || !any(g -> g === f, _JAX_CALLING_FIRST) || return false
+        hidden(a) = (a isa Symbol && !haskey(bodies, a) || Meta.isexpr(a, :., 2)) && callee(a) === nothing
+        any(k -> k <= length(args) && hidden(args[k]), _jax_called_positions(returned, f))
     end
     known = IdDict{Any,Bool}()
     # Whether `ex` may write into an array that has a name.
@@ -529,21 +552,42 @@ function _host_named_arguments(source, names, callee, memo)
         ex.head === :do && any(given_writer, ex.args[2:2]) && return true
         any(effects, ex.args)
     end
-    given_writer(a) = a isa Symbol && writes(a) || Meta.isexpr(a, (:->, :function), 2) && !isempty(places(a))
+    given_writer(a) = (a isa Symbol || Meta.isexpr(a, (:->, :function), 2)) && writes(a)
     function call_effects(ex)
         head = bare(ex.args[1])
         args = ex.head === :. ? ex.args[2].args : ex.args[2:end]
         head === :|> && length(args) == 2 && return effects(Expr(:call, args[2], args[1]))
-        writes(head) || any(given_writer, args) || unseen(head) && any(a -> a isa Union{Symbol,Expr}, args) ||
-            calls_parameter(head, args) || any(a -> keyword_written(head, a), keywords(Expr(:call, args...)))
+        writes(head) || any(given_writer, args) || unseen(head) || calls_given(head, args) ||
+            any(a -> keyword_written(head, a), keywords(Expr(:call, args...)))
     end
+    # Whether `ex` gives the name `s` another value, or any name.
+    renames(ex) = (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], (:tuple, :(::))))
     assigns(ex, s) = ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) &&
-        (((ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && ex.args[1] === s) || any(a -> assigns(a, s), ex.args))
+        (renames(ex) && s in _jax_binder_names!(Set{Symbol}(), ex.args[1]) || any(a -> assigns(a, s), ex.args))
+    renaming = IdDict{Any,Bool}()
+    assigns_any(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) &&
+        get!(() -> renames(ex) || any(assigns_any, _jax_tuple_items(ex)), renaming, ex)
     # Whether a call in `ex` that is given the vector `s` may change its length: the host makes a
-    # list of it then, and the text `2 * v` means another thing.
-    grows(ex, s) = ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) &&
-        (ex.head === :call && !_jax_dotted_operator(ex.args[1]) && any(a -> a === s, ex.args) && may_grow(ex.args[1]) ||
-         any(a -> grows(a, s), ex.args))
+    # list of it then, and the text `2 * v` means another thing. So may a local function that
+    # reads `s` around it, and one that is not seen.
+    grows(ex, s, seen = Set{Symbol}()) = ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) &&
+        (ex.head === :call && !_host_dot_call(ex) && (any(a -> a === s, ex.args) && may_grow(ex.args[1]) || grows_around(ex, s, seen)) ||
+         any(a -> grows(a, s, seen), ex.args))
+    function grows_around(ex, s, seen)
+        head = ex.args[1]
+        inside(params, body) = !(s in _jax_binder_names!(Set{Symbol}(), params)) && _jax_reads_name(body, s) && grows(body, s, seen)
+        for a in ex.args
+            Meta.isexpr(a, (:->, :function), 2) && inside(a.args...) && return true
+            a isa Symbol && haskey(bodies, a) && !(a in seen) || continue
+            push!(seen, a)
+            any(((params, body),) -> inside(params, body) || grows_through(body, s, seen), bodies[a]) && return true
+        end
+        f = callee(head)
+        f isa Union{_JaxLambda,_HostLocalFunction} ? inside(Expr(:tuple, f.params...), f.body) : unseen(head)
+    end
+    # `more(t) = add!(t)` for a local `add!` that changes the length of `s`.
+    grows_through(ex, s, seen) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+        (ex.head === :call && grows_around(ex, s, seen) || any(a -> grows_through(a, s, seen), ex.args))
     growing = IdDict{Any,Bool}()
     function may_grow(head, callee = callee, bodies = bodies)
         head isa Symbol && haskey(bodies, head) && return get!(growing, bodies[head]) do
@@ -562,9 +606,21 @@ function _host_named_arguments(source, names, callee, memo)
         end
     end
     grows_within(ex, callee, bodies) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-        (ex.head === :call && !_jax_dotted_operator(ex.args[1]) && may_grow(ex.args[1], callee, bodies) ||
+        (ex.head === :call && !_host_dot_call(ex) && may_grow(ex.args[1], callee, bodies) ||
          any(a -> grows_within(a, callee, bodies), ex.args))
-    made(a) = a isa Expr && !(a.head in (:->, :function, :quote, :inert, :$))
+    # A generator computes its elements in the call that takes it.
+    made(a) = a isa Expr && !(a.head in (:->, :function, :quote, :inert, :$, :generator)) &&
+        !(Meta.isexpr(a, :call, 2) && a.args[1] === :Ref && a.args[2] isa Symbol)
+    # The blocks that this pass makes: names, and what they are for. Where one is an operand, its
+    # names come first in the block of the whole.
+    blocks = Base.IdSet{Any}()
+    block(bindings, ex) = (b = Expr(:block, bindings..., ex); push!(blocks, b); b)
+    # Takes the names of `a` out of it.
+    function opened!(bindings, a, inside = identity)
+        a in blocks || return a
+        _each(b -> push!(bindings, Expr(:(=), b.args[1], inside(b.args[2]))), a.args[1:end-1])
+        a.args[end]
+    end
     range(a) = Meta.isexpr(a, :call) && _jax_colon_name(a.args[1])
     bind!(bindings, a) = (push!(bindings, Expr(:(=), _jax_unused_name(symbols, _JAX_ARGUMENT_VALUE), a)); last(bindings).args[1])
     # `ex` with names for those of its operands that `needed` or a later one asks for.
@@ -584,11 +640,12 @@ function _host_named_arguments(source, names, callee, memo)
         result = _host_operands(ex; fused) do a
             k += 1
             late = operands[k+1:end]
-            b = name(a, late, needed(a) || any(effects, late), k)
+            wanted = needed(a) || any(effects, late) || any(assigns_any, late)
+            b = name(opened!(bindings, a, b -> inside(b, k)), late, wanted, k)
             k == 1 && (whole = b)
             b
         end
-        isempty(bindings) ? ex : Expr(:block, bindings..., result)
+        isempty(bindings) ? ex : block(bindings, result)
     end
     function call(ex)
         f = ex.args[1]
@@ -610,20 +667,37 @@ function _host_named_arguments(source, names, callee, memo)
     # Julia takes the right side of `v[i] = a` first, and the index of `v[i] += a` and `v[i] .= a`.
     function store(ex)
         left, value = ex.args
-        Meta.isexpr(left, :ref) && (effects(left) || effects(value)) || return ex
-        bindings, whole, indices = Any[], left.args[1], left.args[2:end]
-        head, plain = String(ex.head), ex.head === :(=)
-        n, updated = length(indices), !plain && ex.head !== Symbol(".=")
-        plain && effects(left) && (made(value) || value isa Symbol) && (value = bind!(bindings, value))
-        for k in 1:n
-            i = indices[k]
-            any(effects, indices[k+1:end]) || !plain && effects(value) || updated && effects(i) || continue
-            index(a) = a isa Expr && made(a) ? bind!(bindings, a) : a
-            i = _jax_without_end(i, whole, k, n)
-            indices[k] = range(i) ? Expr(:call, i.args[1], map(index, i.args[2:end])...) : index(i)
+        Meta.isexpr(left, :ref) || return ex
+        moving(a) = effects(a) || assigns_any(a)
+        moving(left) || moving(value) || return ex
+        # `rows[i][j] = a` has the index `i` before `j`.
+        levels, whole = Expr[], left
+        while Meta.isexpr(whole, :ref)
+            pushfirst!(levels, whole)
+            whole = whole.args[1]
         end
-        left = Expr(:ref, whole, indices...)
-        if updated && effects(value)
+        bindings, head, plain = Any[], String(ex.head), ex.head === :(=)
+        updated = !plain && ex.head !== Symbol(".=")
+        plain && moving(left) && (made(value) || value isa Symbol) && (value = bind!(bindings, opened!(bindings, value)))
+        late = Any[i for level in levels for i in level.args[2:end]]
+        for level in levels
+            indices = level.args[2:end]
+            n = length(indices)
+            for k in 1:n
+                popfirst!(late)
+                after = plain ? late : Any[late; value]
+                i = opened!(bindings, indices[k], b -> _jax_without_end(b, whole, k, n))
+                wanted = any(moving, after) || updated && effects(i)
+                # `v[i] += a` reads the name `i` once more for the store.
+                again = indices[k] isa Symbol && level === left && updated && !startswith(head, '.')
+                index(a) = wanted && made(a) || a isa Symbol && !again && any(b -> assigns(b, a), after) ? bind!(bindings, a) : a
+                wanted && (i = _jax_without_end(i, whole, k, n))
+                indices[k] = range(i) ? Expr(:call, i.args[1], map(index, i.args[2:end])...) : index(i)
+            end
+            whole = Expr(:ref, whole, indices...)
+        end
+        left = whole
+        if updated && moving(value)
             # `v[1] += f(v)` reads `v[1]` before the call.
             old = bind!(bindings, left)
             value = Expr(:call, Symbol(head[1:prevind(head, end)]), old, value)
@@ -638,17 +712,19 @@ function _host_named_arguments(source, names, callee, memo)
         done = map(walk, operands)
         all(((a, b),) -> a === b, _zip(done, operands)) ? ex : _host_operands(_ -> done[k += 1], ex; fused)
     end
+    finished = Base.IdSet{Any}()
     function walk(ex)
-        ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+        ex isa Expr && !(ex.head in (:quote, :inert)) && !(ex in finished) || return ex
         if ex.head === :do && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :call)
             # `f(a) do t; ...; end` is `f(t -> ..., a)`.
-            inner, block = ex.args[1], walk(ex.args[2])
+            inner, given = ex.args[1], walk(ex.args[2])
+            push!(finished, given)
             options = filter(a -> Meta.isexpr(a, :parameters), inner.args)
-            whole = walked(Expr(:call, inner.args[1], options..., block, filter(a -> !Meta.isexpr(a, :parameters), inner.args[2:end])...))
+            whole = walked(Expr(:call, inner.args[1], options..., given, filter(a -> !Meta.isexpr(a, :parameters), inner.args[2:end])...))
             named = call(whole)
             last_call = named === whole ? whole : last(named.args)
-            back = Expr(:do, Expr(:call, filter(a -> a !== block, last_call.args)...), block)
-            return named === whole ? back : Expr(:block, named.args[1:end-1]..., back)
+            back = Expr(:do, Expr(:call, filter(a -> a !== given, last_call.args)...), given)
+            return named === whole ? back : block(named.args[1:end-1], back)
         elseif ex.head === :call
             head = walk(ex.args[1])
             head === ex.args[1] || (ex = Expr(:call, head, ex.args[2:end]...))
@@ -683,8 +759,10 @@ function _host_operands(f, ex; fused = false)
     keyword(a) = Meta.isexpr(a, ex.head === :tuple ? (:kw, :(=)) : :kw, 2)
     function operand(a)
         keyword(a) && return Expr(a.head, a.args[1], operand(a.args[2]))
-        # `(; a)` is `(; a = a)`.
-        Meta.isexpr(a, :parameters) && return Expr(:parameters, Any[b isa Symbol ? ((c = f(b)) === b ? b : Expr(:kw, b, c)) :
+        # `(; a)` is `(; a = a)`, and `(; r.a)` is `(; a = r.a)`.
+        named(b, name) = (c = f(b); c === b ? b : Expr(:kw, name, c))
+        Meta.isexpr(a, :parameters) && return Expr(:parameters, Any[b isa Symbol ? named(b, b) :
+                                                                    Meta.isexpr(b, :., 2) && b.args[2] isa QuoteNode ? named(b, b.args[2].value) :
                                                                     Meta.isexpr(b, :kw, 2) ? Expr(:kw, b.args[1], operand(b.args[2])) :
                                                                     operand(b) for b in a.args]...)
         Meta.isexpr(a, (:row, :...)) && return Expr(a.head, map(operand, a.args)...)
@@ -705,6 +783,43 @@ end
 # `f.(a, b)` and `a .+ b`.
 _host_dot_call(ex) = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) ||
     Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && _jax_dotted_operator(ex.args[1])
+# Whether `body` may change something from outside it by a function of Julia without a recorded
+# source, as `get!(d, k, v)` and `pop!(v)` do, or by a function that does.
+function _host_changes(body, callee, memo)
+    values = _jax_named_values!(Dict{Symbol,Vector{Any}}(), body)
+    # What `body` makes is its own. Another call may return its argument.
+    function outside(a, seen = ())
+        a isa Symbol && return !(a in seen) && (haskey(values, a) ? any(v -> v === nothing || outside(v, (seen..., a)), values[a]) :
+                                                !(callee(a) isa Union{Function,Type,Module}))
+        a isa Expr && !(a.head in (:quote, :inert, :->, :function)) || return false
+        a.head in (:ref, :.) && !isempty(a.args) && return outside(a.args[1], seen)
+        a.head === :call && (Meta.isexpr(a.args[1], :curly) || callee(a.args[1]) isa Type ||
+                             any(g -> g === callee(a.args[1]), _HOST_NEW_ARRAYS)) && return false
+        any(b -> outside(b, seen), a.head === :call ? a.args[2:end] : a.args)
+    end
+    function changes(ex)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+        if ex.head === :call && !_host_dot_call(ex)
+            head = ex.args[1]
+            f, name = callee(head), head isa Symbol ? head : head isa GlobalRef ? head.name :
+                Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode && head.args[2].value isa Symbol ? head.args[2].value : :other
+            changing = f isa Function && !isempty(_jax_recorded_sources(f)) ? _host_function_changes(f, memo) :
+                endswith(String(name), '!') && (f === nothing || _jax_written_position(f) == 0)
+            changing && any(outside, ex.args[2:end]) && return true
+        end
+        any(changes, ex.args)
+    end
+    changes(body)
+end
+const _HOST_NEW_ARRAYS = (copy, deepcopy, similar, zeros, ones, fill, trues, falses, collect)
+function _host_function_changes(f, memo)
+    haskey(memo, f) && return memo[f]
+    memo[f] = false
+    memo[f] = any(_jax_recorded_sources(f)) do (names, body, mod, _, captures, others)
+        around = _jax_source_callee(mod, captures)
+        _host_changes(body, head -> head isa Symbol && (head in names || head in others) ? nothing : around(head), memo)
+    end
+end
 # Calls `f` with the name, the parameters and the body of each function that `ex` names.
 function _host_each_function(f, ex)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return
