@@ -154,9 +154,13 @@ function singleton_call(ex, env, mod, captures)
     length(ex.args) == 1 && isconcretetype(T) && Base.issingletontype(T) || return nothing
     Constant(T.instance)
 end
-# The type a name or a type application spells, or `nothing`. A local shadows
-# a type of its name.
+# A module can parameterize a type, but cannot itself be a declared type
+# or the head of a type application.
 function julia_type(ex, env, mod, captures)
+    T = type_binding(ex, env, mod, captures)
+    T isa Type ? T : nothing
+end
+function type_binding(ex, env, mod, captures)
     ex isa Type && return ex
     if Meta.isexpr(ex, :curly)
         T = julia_type(first(ex.args), env, mod, captures)
@@ -170,12 +174,11 @@ function julia_type(ex, env, mod, captures)
         root = first(root.args)
     end
     root isa Symbol && haskey(env, root) && return nothing
-    T = RK._helper_binding(ex, mod, captures)
-    T isa Type ? T : nothing
+    RK._helper_binding(ex, mod, captures)
 end
 function type_parameter(ex, env, mod, captures)
     ex isa QuoteNode && ex.value isa Symbol && return Some(ex.value)
     ex isa Union{Int,Bool} && return Some(ex)
-    T = julia_type(ex, env, mod, captures)
-    T === nothing ? nothing : Some(T)
+    p = type_binding(ex, env, mod, captures)
+    p isa Union{Type,Module} ? Some(p) : nothing
 end

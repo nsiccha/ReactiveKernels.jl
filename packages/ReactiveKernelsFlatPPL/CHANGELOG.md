@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9
+
+- `flatppl_source` now resolves a module used as a type parameter in a
+  recorded helper. A tag such as `Scope{MyModule, false}()` selects the
+  Julia method without adding an input to the FlatPPL program.
+
 ## 0.1.8
 
 - **Fixed:** a standalone scan step can use `x[1:m]`, `x[1:(m + 1)]` and

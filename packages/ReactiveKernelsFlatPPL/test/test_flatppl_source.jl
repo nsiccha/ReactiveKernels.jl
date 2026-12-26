@@ -3637,6 +3637,37 @@ end
     @test_throws "no source for pick" emit(by_input, (; x, kind=Val(:none)))
 end
 
+module FirstScope end
+module SecondScope end
+struct Scope{Owner,Flag} end
+@traceable apply_in(::Scope{FirstScope,false}, x) = exp.(x)
+@traceable apply_in(::Scope{SecondScope,false}, x) = 2.0 .* x
+@traceable scoped_read(x, i) = apply_in(Scope{FirstScope,false}(), x[i])
+@kernel selected(x::Vector{Float64}, i::Vector{Int}) = y = scoped_read(x, i)
+@kernel other_scope(x::Vector{Float64}, i::Vector{Int}) = y = apply_in(Scope{SecondScope,false}(), x[i])
+
+@testset "A module in a singleton selects the helper at translation time" begin
+    small = (x=[0.1, -0.5], i=[2, 1, 2])
+    large = (x=[-0.8, 0.4, 0.5, 0.7], i=[3, 1, 2, 4, 1])
+    for k in (selected, other_scope)
+        src = emit(k, small)
+        @test src.inputs == [:x, :i]
+        @test src.text == emit(k, large).text
+        for d in (small, large)
+            @test evaluate(src, d) ≈ native(k, d)
+        end
+    end
+    # A source provider may splice the module directly or quote it. A local
+    # with the same spelling shadows only the name, never the module object.
+    F = ReactiveKernelsFlatPPL._FlatPPL
+    env = Dict(:FirstScope => 1)
+    for owner in (FirstScope, QuoteNode(FirstScope))
+        call = Expr(:call, Expr(:curly, :Scope, owner, false))
+        @test F.singleton_call(call, env, @__MODULE__, (;)).value === Scope{FirstScope,false}()
+    end
+    @test F.singleton_call(:(Scope{FirstScope,false}()), env, @__MODULE__, (;)) === nothing
+end
+
 @kernel over_tuple(a::Float64, b::Float64, m::Vector{Float64}) = begin
     t = (a, b)
     p = plate(t, m) do v, c
