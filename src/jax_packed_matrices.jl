@@ -193,7 +193,7 @@ end
 # Every argument with a packed matrix read as its storage, or nothing when a
 # packed matrix has none.
 function _jax_stacked_storage_args(ctx, args, what)
-    all(a -> !_jax_packed_matrix(a) || _jax_stacked_packed(a), args) || return nothing
+    _all_of(a -> !_jax_packed_matrix(a) || _jax_stacked_packed(a), args) || return nothing
     _PyVal[_jax_stacked_storage(ctx, a, what) for a in args]
 end
 
@@ -265,14 +265,14 @@ function _jax_packed_call(ctx, f, args, kw)
         return _jax_long_product(ctx, args)
     end
     if f === (*) && isempty(kw) && length(args) == 2 &&
-       all(a -> a.T isa Type && a.T <: AbstractArray{<:Number}, args)
+       _all_of(a -> a.T isa Type && a.T <: AbstractArray{<:Number}, args)
         a, b = args
         _jax_packed_matrix(a) || return _jax_matmul_packed(ctx, a, b)
         return _jax_packed_matrix(b) ? _jax_packed_product(ctx, a, b) : _jax_packed_matmul(ctx, a, b)
     end
     f in (transpose, adjoint) && isempty(kw) && return _jax_packed_transpose(ctx, f, only(args))
     if f in (sum, prod, maximum, minimum, all, any, LogExpFunctions.logsumexp)
-        if any(p -> first(p) === :dims, kw)
+        if _any_of(p -> first(p) === :dims, kw)
             if f === sum && length(args) == 1 && length(kw) == 1
                 d = last(only(kw))
                 _jax_known(ctx, d) && d.T isa Type && d.T <: Integer &&
@@ -280,13 +280,13 @@ function _jax_packed_call(ctx, f, args, kw)
                     return _jax_packed_sum(ctx, only(args), parse(Int, d.code))
             end
             storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "` with `dims`")
-            storage === nothing || return _jax_call(ctx, f, storage, kw)
+            storage === nothing || return _jax_any_call(ctx, f, storage, kw)
             _jax_error("a dimension reduction on a packed matrix", _jax_where(ctx))
         end
-        return _jax_call(ctx, f, [_jax_packed_matrix(a) ? _jax_packed_vector(a) : a
-                                  for a in args], kw)
+        return _jax_any_call(ctx, f, _PyVal[_jax_packed_matrix(a) ? _jax_packed_vector(a) : a
+                                             for a in args], kw)
     end
-    if isempty(kw) && (f in (+, -) && all(_jax_packed_matrix, args) ||
+    if isempty(kw) && (f in (+, -) && _all_of(_jax_packed_matrix, args) ||
        f in (*, /) && length(args) == 2 && (_jax_is_scalar(args[2].T) ||
                                              f === (*) && _jax_is_scalar(args[1].T)))
         return _jax_packed_elementwise(ctx, f, args; broadcast = false)
@@ -299,7 +299,7 @@ function _jax_packed_call(ctx, f, args, kw)
                getfield, getproperty, identity, eltype, typeof, isa, typeassert,
                Base.broadcasted, Base.materialize))
         storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "`")
-        storage === nothing || return _jax_call(ctx, f, storage, kw)
+        storage === nothing || return _jax_any_call(ctx, f, storage, kw)
         _jax_error("`", f, "` on a packed matrix", _jax_where(ctx))
     end
     nothing
@@ -534,9 +534,9 @@ end
 # `nothing` without one for each. A size of one bounds nothing: the
 # broadcast takes the other operands' size.
 function _jax_max_bound(parts)
-    parts = unique(filter(p -> p != "1", collect(parts)))
+    parts = _unique(p for p in parts if !(p isa String && p == "1"))
     any(isnothing, parts) && return nothing
-    isempty(parts) ? "1" : length(parts) == 1 ? only(parts) : _JaxMaxBound(Tuple(parts))
+    isempty(parts) ? "1" : length(parts) == 1 ? only(parts) : _JaxMaxBound(_tuple(parts))
 end
 
 # A broadcast of a packed matrix with an array of another layout or another
@@ -546,8 +546,8 @@ end
 # entries. Julia also broadcasts a row against a column of another length,
 # into more entries than either has: the check refuses that.
 function _jax_packed_broadcast(ctx, f, args)
-    operands = [_jax_is_array(a.T) ? _jax_packed_broadcast_operand(ctx, f, a) : nothing
-                for a in args]
+    operands = Any[_jax_is_array(a.T) ? _jax_packed_broadcast_operand(ctx, f, a) : nothing
+                   for a in args]
     arrays = filter(!isnothing, operands)
     shape, valid, fits = map(h -> _jax_fresh(ctx, h), (:broadcast_shape, :valid_shape, :fits_shape))
     helper = _jax_helper!(ctx, "_rk_packed_broadcast_shape", _JAX_PACKED_BROADCAST_SHAPE)
@@ -561,7 +561,7 @@ function _jax_packed_broadcast(ctx, f, args)
     width = _jax_bind!(ctx, :width, _PyVal(length(storage) == 1 ? only(storage) :
                                            "max(" * join(storage, ", ") * ")", Int, true))
     entries = "(" * shape * "[0] * " * shape * "[1])"
-    inputs = map(args, operands) do a, o
+    inputs = _vector(_PyVal, _zip(args, operands)) do (a, o)
         o === nothing && return a
         code = if o.packed
             _jax_helper!(ctx, "_rk_packed_broadcast", _JAX_PACKED_BROADCAST) * "(" *
@@ -586,7 +586,7 @@ end
 # A broadcast with an unpacked array or with packed matrices whose sizes
 # can differ has the broadcast's shape (`_jax_packed_broadcast`).
 function _jax_packed_elementwise(ctx, f, args; broadcast)
-    unpacked = any(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
+    unpacked = _any_of(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
     if unpacked
         storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "` with an unpacked array")
         storage === nothing ||
@@ -595,7 +595,7 @@ function _jax_packed_elementwise(ctx, f, args; broadcast)
                                 _jax_where(ctx))
     end
     x = args[findfirst(_jax_packed_matrix, args)]
-    broadcast && (unpacked || any(a -> _jax_packed_matrix(a) && a.extent != x.extent, args)) &&
+    broadcast && (unpacked || _any_of(a -> _jax_packed_matrix(a) && a.extent != x.extent, args)) &&
         return _jax_packed_broadcast(ctx, f, args)
     inputs = map(args) do a
         _jax_is_array(a.T) || return a
@@ -613,7 +613,7 @@ end
 # the row bound and storage of operands that share them.
 function _jax_packed_result(code, T, x, args)
     packed = filter(_jax_packed_matrix, args)
-    same = all(a -> a.limit == x.limit && a.origin == x.origin, packed)
+    same = _all_of(a -> a.limit == x.limit && a.origin == x.origin, packed)
     _PyVal(code, T, false, x.extent, same ? x.limit : "", 3, same ? x.origin : _JaxPackedMatrix())
 end
 
@@ -737,7 +737,7 @@ function _jax_packed_index(ctx, x, indices; target = false)
     length(indices) == 2 && !any(k -> !_jax_written_colon(indices[k]) &&
                                         _jax_written_slice(indices[k]), 1:2) ||
         return storage_index("slicing a packed matrix")
-    i, j = map(1:2) do k
+    i, j = _vector(_PyVal, 1:2) do k
         index = indices[k]
         _jax_written_colon(index) && return _jax_value(ctx, Colon(), :index)
         _jax_bind!(ctx, :index, _jax_bound_expr(ctx, x, k, index))

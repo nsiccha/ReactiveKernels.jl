@@ -914,7 +914,7 @@ Base.@nospecializeinfer function _pr_expression_cut(ex, mod, args, flags, @nospe
     result = Expr(:tuple, sweep.result, (_symbol_get(sweep.bars, n, 0.0) for n in inputs)...)
     code = Expr(:block, :($seed = 1.0), sweep.forward..., sweep.reverse..., result)
     actuals = Any[(ref for (_, ref) in known)..., args...]
-    bindings = map(params, names, actuals) do p, name, value
+    bindings = _vector(Any, _zip(params, names, actuals)) do (p, name, value)
         rhs = p isa Symbol ? value : Expr(:(::), value, p.args[2])
         Expr(:(=), name, rhs)
     end
@@ -1529,7 +1529,7 @@ _pr_sorted_strings(inv) = sort!(String[string(x)::String for x in inv::Vector{An
 # The coefficient `num · ∏ inv` as an atom, computed once above the loop.
 function _pr_coef!(fc::_PRFactored, num::Float64, inv::Vector{Any})
     isempty(inv) && return num
-    get!(fc.coefs, _pr_coef_key(num, inv)) do
+    get!(fc.coefs, _untyped(_pr_coef_key(num, inv))) do
         num == 1.0 && length(inv) == 1 && inv[1] isa Symbol && return inv[1]
         k = _pr_fresh!(fc, :coef)
         prod = length(inv) == 1 ? inv[1] : Expr(:call, GlobalRef(Base, :*), inv...)
@@ -1559,8 +1559,8 @@ end
 # collapse into one bound value.
 function _pr_normalize!(out, fc::_PRFactored, terms::Vector{_PRTerm})
     length(terms) <= 1 && return terms
-    groups = Dict{Any,Vector{_PRTerm}}()
-    order = Any[]
+    groups = Dict{Vector{String},Vector{_PRTerm}}()
+    order = Vector{String}[]
     for t in terms
         k = _untyped(_pr_sorted_strings(t.inv))
         haskey(groups, k) || push!(order, k)
@@ -3098,7 +3098,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             if c isa Symbol && c in invariant && haskey(defs, c)
                 d = defs[c]
                 key = (d.fref, _tuple(_pr_outer_atom(a, aliases, cellvars) for a in d.args))
-                any(isnothing, key[2]) || push!(get!(conds, key, Symbol[]), c)
+                any(isnothing, key[2]) || push!(get!(conds, _untyped(key), Symbol[]), c)
             end
             collect_conds(s.then_stmts); collect_conds(s.else_stmts)
         end
@@ -3106,10 +3106,10 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
     collect_conds(stmts)
     keys_ = length(conds) > _PR_MAX_UNSWITCH ? Any[] : collect(keys(conds))
     cond_syms = [gensym(:shared_condition) for _ in keys_]
-    pre = Any[:($(cs) = $(Expr(:call, k[1], k[2]...))::Bool) for (cs, k) in zip(cond_syms, keys_)]
+    pre = Any[:($(cs) = $(Expr(:call, k[1], k[2]...))::Bool) for (cs, k) in _zip(cond_syms, keys_)]
     function variant(assignment)
         known = Dict{Symbol,Bool}()
-        for (k, v) in zip(keys_, assignment), c in conds[k]
+        for (k, v) in _zip(keys_, assignment), c in conds[k]
             known[c] = v
         end
         # Fixing a condition fixes its statement too.
@@ -3176,8 +3176,8 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         if _symbol_in(result, active)
             shared = Set{Symbol}(s for s in st.outer if !(s in st.totals))
             union!(shared, hoisted_active)
-            fc = _PRFactored(st, cellvars, inv2, shared, active, linear, ncells,
-                             coefficients, Any[], Dict{Any,Any}(), Dict{Any,Symbol}(), Dict{Any,Any}(),
+            fc = _PRFactored(st, cellvars, inv2, shared, active, linear::Symbol, ncells,
+                             coefficients::Vector{Any}, Any[], Dict{Any,Any}(), Dict{Any,Symbol}(), Dict{Any,Any}(),
                              _pr_single_reads(inloop, st, active), Dict{Symbol,Vector{Any}}())
             # The cell density's adjoint is the total's (the seed), the same
             # at every cell.

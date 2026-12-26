@@ -5268,6 +5268,9 @@ struct _SweepLink
     T::DataType
     args::Vector{Any}
     name::Symbol
+    _SweepLink(step, kind, @nospecialize(T), args, name) =
+        new(_field(Int, step), _field(Symbol, kind), _field(DataType, T), _field(Vector{Any}, args),
+            _field(Symbol, name))
 end
 function _sweep_link(prog::_StepProgram, stmt)
     Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || return nothing
@@ -5852,7 +5855,7 @@ end
 
 # How often a broadcast tree reads a name as an operand.
 _nonalloc_broadcast_reads(ex, name) = _sweep_broadcasted(ex) ?
-    sum(a -> _nonalloc_broadcast_reads(a, name), @view(ex.args[3:end]); init = 0) :
+    _sum_of(a -> _nonalloc_broadcast_reads(a, name), ex.args[3:end]) :
     Int(ex === name)
 
 # Only an operand of these numeric readers can lose its dense array. `outer` is

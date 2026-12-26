@@ -132,7 +132,7 @@ _lowered_captures(f) = ()
 _lowered_captures(::_LoweredClosure{T}) where {T} = fieldnames(T)
 _lowered_signature(f, types) = Tuple{typeof(f), types...}
 _lowered_signature(::_LoweredClosure{T}, types) where {T} = Tuple{T, types[fieldcount(T)+1:end]...}
-_lowered_code(f, types, m) = Base.code_lowered(f, Tuple{types...})
+_lowered_code(f, types, m) = _runtime_call(Base.code_lowered, f, Tuple{types...})::Vector
 _lowered_code(::_LoweredClosure, types, m) =
     Base.hasgenerator(m) ? Core.CodeInfo[] : [Base.uncompressed_ast(m)]
 

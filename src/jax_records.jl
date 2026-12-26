@@ -100,7 +100,7 @@ function _jax_record_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
         return v
     end
     any(_jax_record_array, args) || _jax_error("`", f, "` with operands of types (",
-        join(string.(types), ", "), ") is Julia's generic method, which has no translation for an ",
+        join(types, ", "), ") is Julia's generic method, which has no translation for an ",
         "immutable struct", _jax_where(ctx))
     f === (*) && length(args) > 2 && return _jax_record_product(ctx, args)
     if isempty(kw) && length(args) in (1, 2) && _jax_record_array(first(args))
@@ -125,7 +125,7 @@ function _jax_record_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
     end
     f === checkbounds && _jax_record_array(first(args)) && length(args) >= 2 &&
         return _jax_record_bounds(ctx, args)
-    _jax_call(ctx, f, _PyVal[_jax_stored_entries(ctx, a) for a in args], kw)
+    _jax_any_call(ctx, f, _PyVal[_jax_stored_entries(ctx, a) for a in args], kw)
 end
 
 # `A * B * x`: a product of matrices with a vector applies from the right, as

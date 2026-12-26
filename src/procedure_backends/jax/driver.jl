@@ -62,7 +62,7 @@ jax_driver
 
 function Emission.emission(::JAXTarget, ::typeof(jax_driver), c::Cut; name = _spelling(Symbol(:run_, c.procedure.name)))
     p, text = c.procedure, String(name)
-    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), union!(copy(RESERVED), DRIVER_NAMES), 0, 0, 0, false, "", Callee[])
+    w = Printer(p, Dict{Symbol,String}(), IdDict{Any,Any}(), union!(copy(RESERVED), DRIVER_NAMES), 0, 0, 0, false, "", Callee[])
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in w.used) ||
         _refuse(w, "`", text, "` is not a name a Python function can have")
     push!(w.used, text)

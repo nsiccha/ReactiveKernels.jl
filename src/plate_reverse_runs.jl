@@ -140,7 +140,7 @@ function _pr_index_run_schedule(reverse, runs, prepared, shadow, params, batched
         cached = Dict(op => Symbol(cells, :_read_, i) for (i, op) in enumerate(spec.operands))
         affected = Symbol[]
         for op in spec.operands
-            p = prepared[op]
+            p = prepared[op]::Symbol
             haskey(shadow, p) && !(p in affected) && push!(affected, p)
         end
         sums = Dict(shadow[p] => Symbol(cells, :_sum_, i) for (i, p) in enumerate(affected))

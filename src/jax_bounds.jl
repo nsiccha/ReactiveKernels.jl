@@ -20,7 +20,7 @@ function _jax_bounds_tests(ctx::_JaxContext, f, A::_PyVal, indices::Vector{_PyVa
     length(indices) == 1 || !isempty(indices) && length(indices) >= ndims(T) ||
         _jax_error("`", f, "` of a `", T, "` with ", length(indices),
                    " indices (one integer or one per axis translates)", _jax_where(ctx))
-    map(enumerate(indices)) do (d, i)
+    _vector(Tuple{_PyVal,_PyVal}, enumerate(indices)) do (d, i)
         n = length(indices) == 1 ? _jax_call(ctx, length, _PyVal[A]) :
             _jax_call(ctx, size, _PyVal[A, _jax_literal(d)])
         _PyVal("((" * i.code * " >= 1) & (" * i.code * " <= " * n.code * "))", Bool, i.static && n.static),
@@ -63,7 +63,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(get), args::Vector{_PyVal
     A, index, default = args
     position = _jax_fixed_tuple_type(index)
     indices = _jax_bound_indices!(ctx, position === nothing || position <: NamedTuple ? [index] :
-        [_jax_tuple_element(ctx, index, _jax_literal(k)) for k in 1:fieldcount(position)])
+        _vector(k -> _jax_tuple_element(ctx, index, _jax_literal(k)), _PyVal, 1:(fieldcount(position)::Int)))
     tests = _jax_bounds_tests(ctx, get, A, indices)
     T = _jax_branch_type(eltype(A.T), _jax_typeof(default))
     if _jax_selects_number(ctx, A, length(indices), T)

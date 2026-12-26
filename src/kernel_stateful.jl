@@ -1566,7 +1566,7 @@ every call for the same object, names and endpoint.
 """
 Base.@nospecializeinfer function _kernel_object_value_endpoint(@nospecialize(object),
         names::Tuple{Vararg{Symbol}}, endpoint::Symbol)
-    key = (object, names, endpoint)
+    key = _untyped((object, names, endpoint))
     spec = @lock _KERNEL_OBJECT_VALUE_ENDPOINTS_LOCK get(_KERNEL_OBJECT_VALUE_ENDPOINTS, key, nothing)
     spec === nothing || return spec::KernelSpec
     spec = _kernel_object_value_extract(object, names, endpoint)

@@ -238,4 +238,37 @@ end
     @test RK._jax_effects_mark() == mark
     @test RK._jax_ordered_effects_since(mark) == 0
 end
+
+@testset "a probe reads the helpers written so far and keeps its own to itself" begin
+    # The copy of the module has the keys of every kind that name a helper.
+    RK = ReactiveKernels
+    mod = RK._JaxModule()
+    known = (:layout, (:helper, "_rk_one"), ("two", Float64), Float64)
+    foreach(k -> mod.helper_names[k] = string(k), known)
+    ctx = RK._JaxContext(mod, RK._JaxScope(), nothing, Main, Dict{Symbol,RK._PyVal}(), nothing)
+    RK._jax_scratch_effects(ctx) do probe
+        @test all(k -> probe.mod.helper_names[k] == string(k), known)
+        probe.mod.helper_names[(:helper, "_rk_two")] = "_rk_two"
+    end
+    @test length(mod.helper_names) == length(known)
+    @test !haskey(mod.helper_names, (:helper, "_rk_two"))
+end
+
+# A package names its function's helper, or gives its source, with any string type.
+twice_shifted(x) = 2x + 1
+thrice(x) = 3x
+ReactiveKernels._jax_elementwise(::typeof(twice_shifted)) =
+    "_example_twice_shifted" => strip("""
+def _example_twice_shifted(x):
+    return 2 * x + 1
+""")
+ReactiveKernels._jax_elementwise(::typeof(thrice)) = strip(" jnp.example_thrice ")
+@kernel package_strings(x::Float64) = begin
+    y::Float64 = twice_shifted(x) + thrice(x)
+end
+@testset "a package's translation may be a part of a string" begin
+    text = string(jax_source(package_strings; want = :y))
+    @test occursin("def _example_twice_shifted(x):", text)
+    @test occursin("jnp.example_thrice(", text)
+end
 end
