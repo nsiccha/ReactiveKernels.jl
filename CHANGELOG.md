@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.380
+## Unreleased
 
 - **Fixed:** the reverse rule of `rk_symmetric_eigvecs` takes the mean of two finite entries
   without overflowing when only their sum is too large, as for two numbers near 1e308. Where their
