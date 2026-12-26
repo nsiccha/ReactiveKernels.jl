@@ -166,6 +166,8 @@ emit(graph, T=Float64) = jax_source(graph; have=(:A,), functions=(evaluate=:resu
                     g = jax.jit(jax.grad(lambda a: f(a)[0] @ np.array([1., 3.])))(A)
                     assert g[1, 0] == 0
                     np.testing.assert_allclose(np.sum(g * np.triu(D)), $dv, rtol=1e-7)
+                g = jax.jit(jax.grad(lambda a: owned(a)[0] @ np.array([1e308])))(np.array([[4.]]))
+                np.testing.assert_array_equal(g, [[1e308]])
                 """
             nonsymmetric = [-0.5 0.3; 0.1 1.0]
             for positive in (false, true)

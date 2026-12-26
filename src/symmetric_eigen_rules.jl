@@ -23,7 +23,7 @@
 #   values JVP:  R_dot = diag(Q' * A_dot * Q)
 #   values VJP:  A_bar = Q * Diagonal(R_bar) * Q'
 #   vectors JVP: Q_dot = Q * (F .* (Q' * A_dot * Q))
-#   vectors VJP: A_bar = Q * Symmetric(F .* (Q' * Q_bar)) * Q'
+#   vectors VJP: A_bar = Q * ((X + X') / 2) * Q' with X = F .* (Q' * Q_bar)
 #   with F[i, j] = 1 / (R[j] - R[i]) for i != j and F[i, i] = 0.
 #
 # These are the slopes for the symmetric matrix. The functions take a matrix `A`
@@ -41,7 +41,7 @@
 # makes F singular (the same documented restriction JAX's `eigh` rule
 # carries). Eigenvector columns are defined up to sign; a vectors covector
 # is only meaningful sign-aligned with the primal's columns.
-using LinearAlgebra: Diagonal, Symmetric, UpperTriangular, eigen, diag, I
+using LinearAlgebra: Symmetric, UpperTriangular, eigen, diag, I
 
 @kernel rk_symmetric_eigvals_rule(A::Matrix{Float64}, A_dot::Matrix{Float64},
         R_bar::Vector{Float64}) = begin
@@ -56,7 +56,10 @@ using LinearAlgebra: Diagonal, Symmetric, UpperTriangular, eigen, diag, I
     QD::Matrix{Float64} = Q .* transpose(R_bar)
     S_bar::Matrix{Float64} = QD * transpose(Q)
     U::Matrix{Float64} = Matrix(UpperTriangular(S_bar))
-    A_bar::Matrix{Float64} = 2 .* U - Diagonal(diag(S_bar))
+    # Twice what stands above the diagonal and once what stands on it. The size is
+    # read off `Q`: a staged reverse has `Q`, not `A`.
+    m::Int = size(Q, 1)
+    A_bar::Matrix{Float64} = U .* (2 .- Matrix{Float64}(I, m, m))
     return R, R_dot, A_bar
 end
 
@@ -81,7 +84,10 @@ end
     H::Matrix{Float64} = (FC + transpose(FC)) / 2
     S_bar::Matrix{Float64} = Q * H * transpose(Q)
     U::Matrix{Float64} = Matrix(UpperTriangular(S_bar))
-    A_bar::Matrix{Float64} = 2 .* U - Diagonal(diag(S_bar))
+    # Twice what stands above the diagonal and once what stands on it. The size is
+    # read off `Q`: a staged reverse has `Q`, not `A`.
+    m::Int = size(Q, 1)
+    A_bar::Matrix{Float64} = U .* (2 .- Matrix{Float64}(I, m, m))
     return Q, Q_dot, A_bar
 end
 

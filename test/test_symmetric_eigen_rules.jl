@@ -198,6 +198,11 @@ end
             @test dot(qb, Qd) ≈ dot(Abq, D)
         end
     end
+    # The changelog's numbers.
+    G = only(reverse_cut(rk_symmetric_eigvals, Val(1), [2.0 0.4; 0.4 1.0], [1.0, 3.0]))
+    @test G ≈ [2.7809 1.2494; 0.0 1.2191] atol = 1e-4
+    # An entry on the diagonal counts once and is never doubled on the way.
+    @test only(reverse_cut(rk_symmetric_eigvals, Val(1), fill(4.0, 1, 1), [1e308])) == fill(1e308, 1, 1)
 end
 
 # Only the upper triangle follows `q`: a right value and a wrong slope before
