@@ -45,6 +45,39 @@ source = jax_source(padded; static = :n)
 Pass `n` to `jax.jit` as one of its `static_argnames`, or close over it. A traced
 value for it is refused with its name.
 
+## Reductions with runtime bounds
+
+Since 0.2.352 a generator reduction can get its bound from an array it
+reads. Here both `n` and `lag` can change between calls to the compiled
+function.
+
+```@example lagged
+using ReactiveKernels
+@kernel pairsum(x::Vector{Float64}, n::Int, lag::Int) = begin
+    total = sum(x[i] * x[i + lag] for i in 1:n-lag; init = 0.0)
+end
+source = jax_source(pairsum; have = (:x, :n, :lag), want = :total)
+@assert occursin("jax.vmap(", string(source))
+```
+
+Each step must read a distinct entry of `x`. JAX maps the element over
+the storage length plus one position and masks positions past `n - lag`.
+The extra position lets an overlong range raise a bounds error. A shifted
+read can also fail earlier. When `lag == n`, the result is `0.0` even for
+an empty vector.
+
+This works for `sum`, `prod`, `maximum` and `minimum`, including
+`maximum(x[i] for i in 1:n; init = -Inf)`. The emitter looks for an
+unconditional read along a dense array axis at `i` or at a fixed integer
+offset from `i` or `-i` during that reduction, such as `x[(k-1)*n + i]`.
+With a filter, the read must occur in the filter itself. A skipped read
+or a repeated index cannot establish a bound. If the range has no other
+bound, emission then raises `JAXEmissionError`.
+
+The map uses space and work proportional to the storage it spans, even
+for short ranges. Measure against an ordered loop when many entries are
+inactive. The two forms can round a floating-point sum differently.
+
 ## Stacking vectors inside a plate
 
 For a group of vectors, `stack(rows; dims = 1)` puts each vector in a
