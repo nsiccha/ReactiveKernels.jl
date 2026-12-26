@@ -105,6 +105,8 @@
   of one, where the object's type is not known and may be one of yours, as for a field
   that has no type, or one that is declared as `AbstractVector` in a module with an array
   type of its own: declare the field with its full type.
+  A called function with a loop may read an array that the kernel writes into afterwards. Where its slope needs the
+  entries as they were, the kernel is refused.
 - A call must not change its inputs, as `CONTRIBUTING.md` says under "Pure kernels and generated
   writes". Where the check above does not see a write, the author is responsible, and the
   gradient can be wrong without an error. It does not see these:

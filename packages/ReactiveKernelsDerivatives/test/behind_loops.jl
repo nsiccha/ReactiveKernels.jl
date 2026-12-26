@@ -13,6 +13,22 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 by_type(s::Int) = 3.0
 by_type(s::Float64) = 5.0
 squared_and_twice(a) = (a^2, 2a)
+# These have a loop, so they are recorded.
+@traceable function squares(x)
+    out = zeros(length(x))
+    for i in eachindex(x); out[i] = x[i]^2; end
+    out
+end
+@traceable function sum_and_product(x)
+    s, p = 0.0, 1.0
+    for i in eachindex(x); s += x[i]^2; p *= x[i]; end
+    (s, p)
+end
+@traceable function sum_of_squares(x)
+    s = 0.0
+    for i in eachindex(x); s += x[i]^2; end
+    s
+end
 # Methods for two numbers, of which one alone can be an `Int`.
 one_less(a::Int, b::Float64) = 3.0
 one_less(a::Float64, b::Float64) = 5.0
@@ -148,4 +164,25 @@ end
 end
 @testset "a step that goes by the type in $name" for name in (:two_statements, :in_a_plate)
     @test_throws GOES_BY_TYPE gradient_kernel(getfield(BehindLoops, name); active = :q, want = :lp)
+end
+# The way back of a called loop can stand behind the whole statement. What the loop has read may be written over by then.
+@testset "an array that a called loop reads and the kernel then writes into: $line" for (line, is_taken) in (
+        "begin; x = copy(q); a, c = sum_and_product(x); x[1] = 5.0; a * c + sum(x); end" => false,
+        "begin; x = copy(q); a, c = sum_and_product(x); x .= 2 .* x; a * c + sum(x); end" => false,
+        "begin; x, s = copy(q), 0.0; for k in 1:2; a, c = sum_and_product(x); x[k] = 5.0; s += a * c + sum(x); end; s; end" => false,
+        "begin; s = 0.0; for k in 1:2; x = q .* k; v = squares(x); x[1] = 5.0; s += sum(v) + sum(x); end; s; end" => false,
+        "begin; x = copy(q); v = squares(x); x[1] = 5.0; sum(v) + sum(x); end" => true,
+        "begin; x = copy(q); v = squares(x); x .= 2 .* x; sum(v) + sum(x); end" => true,
+        "begin; x = copy(q); a = sum_of_squares(x); x[1] = 5.0; a * 2 + sum(x); end" => true,
+        "begin; x = copy(q); x[1] = 5.0; v = squares(x); sum(v) + sum(x); end" => true,
+        "begin; x = copy(q); x[1] = 5.0; a, c = sum_and_product(x); a * c + sum(x); end" => true)
+    kernel, plain = behind(line)
+    # Right, or refused: never a slope of what stands there afterwards.
+    g = try gradient_kernel(kernel; active = :q, want = :lp) catch e; e isa GradientError ? e : rethrow() end
+    @test !is_taken || !(g isa GradientError)
+    g isa GradientError || foreach(((3.0, 2.0), (0.5, -0.8, 1.5))) do entries
+        q, y = collect(entries), Float64[]
+        value, slope = prepare(g)(q, y)
+        @test value ≈ plain(q, y) && close_to(slope, difference(plain, (q, y), 1); tolerance = 1e-8)
+    end
 end

@@ -193,7 +193,10 @@ function hand_back!(w::Sweep, r::Region)
         end
         pushfirst!(back, Written(a, name, false))
     end
-    push!(b.steps, Region(names, back, totals))
+    new = Region(names, back, totals)
+    # It stands behind all steps around it, which may have written into what a called function was given.
+    w.inside === nothing || check_read_again(w, r, new)
+    push!(b.steps, new)
     foreach((x, n) -> give!(w, x, n), outside, names)
 end
 
