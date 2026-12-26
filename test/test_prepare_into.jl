@@ -49,6 +49,17 @@ end
 @kernel declared_read(x) = begin
     result::Vector{Float64} = read_first.(x)
 end
+@kernel pairwise(x, y) = begin
+    result = x .* y
+end
+@traceable normalize_entries(x) = x ./ sum(x)
+@kernel normalized(x) = begin
+    y = normalize_entries(x)
+end
+@kernel normalized_shift(x) = begin
+    z = normalize_entries(x)
+    y = z .+ x
+end
 
 # Only accepts an already evaluated source, which it can retain.
 struct KeepsCopy <: AbstractVector{Float64}
@@ -89,6 +100,8 @@ end
 @testset "a terminal broadcast respects its declared result" begin
     x = [1., 2.]
     square! = prepare_into(declared_square, x)
+    @test writes_directly(square!)
+    @test writes_directly(prepare_into(declared_square))
     for n in (0, 2, 1024)
         a = collect(1.0:n)
         check_disjoint_writes(square!, a, a .+ 1, v -> v .* v)
@@ -100,6 +113,7 @@ end
 
     offset = fill(0.5f0, 2, 3)
     shift! = prepare_into(declared_shift; bound = (; offset))
+    @test writes_directly(prepare_into(declared_shift, similar(offset); bound = (; offset)))
     check_disjoint_writes(shift!, ones(Float32, 2, 3), fill(2f0, 2, 3),
                           v -> v .* v .+ offset)
     @test_throws ArgumentError shift!(offset, copy(offset))
@@ -107,6 +121,8 @@ end
     # A wider destination does not excuse skipping conversion at the local.
     v = [1., 1.1]
     rounded! = prepare_into(prepare(rounded_square))
+    @test !writes_directly(prepare_into(rounded_square, v))
+    @test writes_directly(prepare_into(rounded_square, Float32.(v)))
     @test rounded!(similar(v), v) == Float32.(v .* v) != v .* v
     dst = fill(-1., 2)
     integer! = prepare_into(integer_square)
@@ -144,6 +160,26 @@ end
     @test prepare_into(declared_read)(observed, input) == expected
 end
 
+@testset "one pass is a property of the whole prepared writer" begin
+    x = Vector{Float64}(undef, 5)
+    w = prepare_into(pairwise, x, x)
+    @test (@inferred writes_directly(w)) === true
+    @test writes_directly(prepare_into(pairwise, ComplexF64[], ComplexF64[]))
+    @test !writes_directly(prepare_into(pairwise))
+    @test !writes_directly(prepare_into(pairwise, 1., 2.))
+    @test !writes_directly(prepare_into(normalized, x))
+    @test !writes_directly(prepare_into(normalized_shift, x; want = :y))
+    @test !writes_directly(prepare_into(shifted_by_total, x, x; want = :y))
+    @test !writes_directly(prepare_into(declared_read, x))
+    @test !writes_directly(prepare_into(pairwise, Unread(), Unread()))
+    a, b = [2., 3.], [-1., 5.]
+    @test w(similar(a), a, b) == a .* b
+    @test writes_directly(w)
+    kw! = prepare_into(keyword_step, a, 2)
+    @test writes_directly(kw!)
+    @test kw!(similar(a), a; h = 2) == a .+ 2
+end
+
 @kernel scaled_entry(t, s::Float64) = begin
     a = t[:a]
     y = s .* a[end:-1:1]
@@ -179,6 +215,8 @@ end
     g = [3., 2., 1.]
     kernel = prepare(step)
     writer = prepare_into(kernel, x, 0.25, g)
+    @test writes_directly(writer)
+    @test writes_directly(prepare_into(step, x, 0.25; bound = (; g)))
     @test typeof(writer.program.f) === typeof(prepare_into(kernel, zeros(64), 0.5, ones(64)).program.f)
     for n in (0, 1, 5, 8, 16, 64)
         a, b, weights = zeros(n), zeros(n), cos.(1.0:n)
@@ -196,6 +234,7 @@ end
     # Preparing an existing kernel must preserve passes already applied to it.
     return_x(ast) = Expr(:function, ast.args[1], Expr(:block, :(return x)))
     passed = prepare(step; passes = (return_x,))
+    @test !writes_directly(prepare_into(passed, x, 0.25, g))
     @test prepare_into(passed)(similar(x), x, 0.25, g) == passed(x, 0.25, g) == x
     @test_throws ArgumentError writer(x, x, 0.125, g)
     @test_throws ArgumentError writer(g, x, 0.125, g)
@@ -265,7 +304,8 @@ end
     calls = Ref(0)
     add!(graph, a => (b, c), v -> (calls[] += 1; (reverse(v), v)))
     other! = prepare_into(graph; have = (a,), want = (b,))
-    calls[] = 0
+    @test !writes_directly(other!)
+    @test calls[] == 0
     @test other!(similar(x), x) == reverse(x)
     @test calls[] == 1
     @test_throws ArgumentError prepare_into(graph; have = (a,), want = (b,c))

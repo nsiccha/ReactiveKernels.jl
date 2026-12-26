@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.382
+## 0.2.383
 
 - **Fixed, wrong type:** with `prepare_nonallocating`, `sum` and `prod` over a view of one
   entry give the type that Julia gives. `sum(view(b, i:i))` read the entry and returned it as
@@ -83,6 +83,12 @@ are recorded in the git history only.
   the only place to set a name that is read after it or in its next pass: set that name in
   front of the loop. Without the keyword nothing changes: `cpp_source`, `jax_source` and
   `flatppl_source` still refuse a helper whose loop has no recorded source.
+
+## 0.2.382
+
+- `writes_directly(write!)` tells whether a writer from `prepare_into` can
+  fill a matching dense array in one pass without an intermediate array or
+  a final copy. The query uses the prepared input types and runs no kernel.
 
 ## 0.2.381
 

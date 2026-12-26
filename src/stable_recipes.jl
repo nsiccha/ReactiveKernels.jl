@@ -170,7 +170,7 @@ function _stable_definition(scope, p::Plan, v::Value, k::Int)
     view = _stable_view(r)
     view === nothing && return nothing
     fresh = Symbol[Symbol("#stable_definition#", k, "#", i) for i in eachindex(view.names)]
-    _rw_substitute(_stable_lazy(view), Dict{Symbol,Any}(zip(view.names, fresh))), fresh, values
+    _rw_substitute(_stable_lazy(view), _named_values(view.names, fresh)), fresh, values
 end
 # The recipe that defines `v` as above, and the values of its inputs.
 function _stable_producer(scope, p::Plan, v::Value)

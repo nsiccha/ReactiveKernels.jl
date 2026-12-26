@@ -4849,6 +4849,32 @@ end
     end
 end
 
+@kernel linear_steps(y, positions, weights) = begin
+    out = plate(eachindex(y), y) do i, v
+        selected = weights[vec(positions)[i]]
+        path = scan(selected; init=0.0) do carry, w
+            next = carry + w * v[1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "vec keeps one vector of integer positions per scan cell" begin
+    weights = [0.6, 1.2]
+    d = (; y=[[1.0], [2.0], [3.0]], positions=[[2, 1], [1, 1], [1, 2]], weights)
+    text = check(linear_steps, d).text
+    @test count("scan(", text) == 1
+    for (y, positions) in (([[0.4]], [[2]]), ([[0.3, 0.5], [0.2, -0.4]], [[1, 2, 1], [2, 2, 1]]))
+        @test check(linear_steps, (; y, positions, weights)).text == text
+    end
+    for bad in (0, 3)
+        @test_throws "index outside" emit(linear_steps, (; d..., positions=[[1], [bad], [1]]))
+    end
+    for positions in ([[1], [1, 2], [2]], [Int[], Int[], Int[]])
+        @test_throws "equal nonempty cell lengths" emit(linear_steps, (; d..., positions))
+    end
+end
+
 @kernel flags(r::V, d::Matrix{Float64}) = begin
     rows = 1:size(d, 1)
     same = rows .== transpose(rows)
@@ -5240,6 +5266,86 @@ end
     # `gather` also works without a context.
     @test isempty(filter(((T, _),) -> !(T in (F.Context, Nothing)), compiled))
 end
+end
+
+module FlatPPLComprehensionTests
+
+using Test
+import ReactiveKernels as RK, ReactiveKernelsFlatPPL as F
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: plate
+include("flatppl_target.jl")
+
+# A runtime definition records the function and captures of the generator.
+const scaled = RK.KernelSpec(:(function scale(values, y, weights, n)
+    out = plate(eachindex(y)) do i
+        selected = [values[j] * i for j in 1:n]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__)
+
+const ordered = RK.KernelSpec(:(function select(values, y, weights, order)
+    out = plate(eachindex(y)) do i
+        selected = [values[j][i] for j in order]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__)
+
+# An application can choose which element to read, including the first
+# element for a singleton. Select the index before reading the vector.
+at(x::Float64, i) = x
+at(x::Vector{Float64}, i) = x[length(x) == 1 ? 1 : i]
+function F.translate_call(ctx, ::typeof(at), args)
+    x, i = args
+    x isa F.Operand && x.element === Float64 && return x
+    n = F.call(ctx, length, (x,))
+    one = F.input_operand("1", 1)
+    j = F.call(ctx, ifelse, (F.call(ctx, ==, (n, one)), one, i))
+    F.call(ctx, getindex, (x, j))
+end
+const gathered = RK.KernelSpec(:(function gather(values, y, weights, n)
+    out = plate(eachindex(y)) do i
+        selected = [read_one(values[j], i) for j in 1:n]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__, bindings=(; read_one=at))
+
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+function check(k, d)
+    src = emit(k, d)
+    native = RK.prepare(k; want=:out)(values(d)...)
+    data = d.values isa Vector{Float64} ? d : (; d..., values=RK.flatppl_segments(d.values))
+    @test src.dims == size(native)
+    @test evaluate(src, data) ≈ native
+    src.text
+end
+
+@testset "A comprehension reads the outer cell and each shared vector in order" begin
+    d = (; values=[1.0, -0.5], y=zeros(3), weights=[0.3, 0.8], n=2)
+    s = check(scaled, d)
+    @test check(scaled, (; values=[0.8], y=zeros(1), weights=[1.0], n=1)) == s
+    check(gathered, d)
+    a, b = [0.2, 0.5, 0.7], [-0.5]
+    text = check(gathered, (; d..., values=[a, b]))
+    for xs in ([b, a], [a, reverse(a)], [a, [a; 2.0]], [b, [1.0]])
+        @test check(gathered, (; d..., values=xs)) == text
+    end
+    more = (; values=[b, a, reverse(a)], y=zeros(2), weights=[0.8, 0.3, -0.1], n=3)
+    @test check(gathered, more) == text
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, a[1:2]]))
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, Float64[]]))
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, b], n=3))
+    @test_throws ArgumentError emit(gathered, (; d..., values=[a, b], weights=ones(3)))
+end
+
+@testset "The member order can repeat a vector and omit another" begin
+    data = (; values=[[1.0, 3.0], [4.0], [7.0, 9.0, -2.0]], y=zeros(2),
+              weights=[0.1, 0.2, 0.4], order=[3, 1, 3])
+    text = check(ordered, data)
+    @test check(ordered, (; data..., order=[1, 1, 1])) == text
+    @test_throws "index outside" emit(ordered, (; data..., order=[1, 2, 3]))
+end
+
 end
 
 # Series of different lengths: steps through each of them, and whole series in
@@ -5672,6 +5778,19 @@ end
         Laws.hmm_logdensity(E, A, p)
     end
 end
+@kernel flat_paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        m = length(v)
+        k = length(p)
+        w = plate(1:(m * k)) do j
+            t = (j - 1) % m + 1
+            q = (j - 1) ÷ m + 1
+            -0.5 * (v[t] - mu[q])^2
+        end
+        E = reshape(w, m, k)
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
 @kernel logpaths(y::Vector{V}, mu::V, A::M, p::V) = begin
     out = plate(y) do v
         E = -0.5 .* (v .- transpose(mu)) .^ 2
@@ -5695,7 +5814,7 @@ function groups(lengths, k, zero, in_logs)
     in_logs ? (; y, mu, A=log.(A), p=log.(p)) : (; y, mu, A, p)
 end
 @testset "A hidden Markov law starts afresh for each series" begin
-    for k in (paths, logpaths, two_paths)
+    for k in (paths, flat_paths, logpaths, two_paths)
         texts = String[]
         for (lens, states) in (([1], 1), ([2, 2, 2], 2), ([3, 1, 2], 3), ([1, 4], 2)), zero in (false, true)
             k === two_paths && states != 2 && continue
@@ -5708,6 +5827,12 @@ end
         end
         @test allequal(texts)
     end
+    d = groups([4, 8], 2, false, false)
+    src = emit(flat_paths, d)
+    @test evaluate(src, (; d..., y=RK.flatppl_segments(d.y))) ≈ native(paths, d)
+    @test src.text == emit(flat_paths, groups([1, 3, 2], 3, false, false)).text
+    @test_throws ArgumentError emit(flat_paths, (; d..., mu=[0.0]))
+    @test_throws ArgumentError emit(flat_paths, (; d..., y=[Float64[], [1.0]]))
     d = groups([2, 3], 2, false, false)
     @test_throws ArgumentError emit(paths, (; d..., A=ones(3, 2)))
     @test_throws ArgumentError emit(paths, (; d..., mu=[1., 2., 3.]))
