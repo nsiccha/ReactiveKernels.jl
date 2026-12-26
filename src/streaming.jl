@@ -69,7 +69,7 @@ function _stream_check_pointwise(ex, names)
 end
 
 function _stream_point_expression(spec::KernelSpec, arguments, series_arguments, operation!, carry!)
-    p = plan(spec)
+    p = _owned_inputs(plan(spec))
     length(arguments) == length(p.have) || throw(ArgumentError(
         "incremental kernel arguments differ from its authored boundary"))
     values = Dict(canon_id(p.graph,v.id) => ex for (v,ex) in zip(p.have,arguments))

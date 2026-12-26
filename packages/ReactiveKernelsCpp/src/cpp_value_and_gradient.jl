@@ -37,7 +37,7 @@ function _cpp_value_and_gradient(ctx, g::ADValueAndGradientKernel, args)
         "its derivative is static Enzyme's, and Enzyme through C++ exceptions is not established")
     spec, want = g.spec, g.want
     active = _ad_kernel_active_names(g)
-    p = plan(spec; want)
+    p = _owned_inputs(plan(spec; want))
     names = [v.name for v in p.have]
     length(args) == length(names) || _cpp_error(ctx, "ad_value_and_gradient_kernel(…; want = :", want,
         ") takes the kernel's ", length(names), " inputs (", join(names, ", "), "); got ", length(args))

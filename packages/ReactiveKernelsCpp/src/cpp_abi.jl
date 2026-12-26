@@ -141,6 +141,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
         expression = _cpp_abi_input!(ctx, leaves, layout, field, v.name, v.name)
         value = _cpp_abi_decode(ctx, T, _CppValue(expression, layout.T))
         _cpp_line!(ctx, "auto $n = $(value.code);")
+        T <: Array && (ctx.ownership.views.origins[n] = _CppArrayOrigin(n, false))
         values[canon_id(p.graph, v.id)] = _CppValue(n, T, value.owned)
     end
     input_end = length(ctx.lines)

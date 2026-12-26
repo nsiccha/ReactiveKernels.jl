@@ -64,6 +64,7 @@ Base.show(io::IO, c::KernelCallee) = print(io, "KernelCallee(", c.name, ": ", c.
 
 Procedures.callee_name(c::KernelCallee) = c.name
 Procedures.callable(c::KernelCallee, externals) = c.prepared
+Procedures.by_value(f::Function, calls) = _owned_function(f, calls)
 function Procedures.output_types(c::KernelCallee, inputs::Tuple)
     length(inputs) == length(c.inputs) || throw(Procedures.ProcedureError("the kernel `", c.name,
         "` takes ", length(c.inputs), " values (", join(c.inputs, ", "), "), not ", length(inputs)))
@@ -103,16 +104,18 @@ const _SLICE_COUNTS = map(f -> Procedures.FunctionCallee(nameof(f), f), (length,
 const _STACKS_LIKE = map(f -> Procedures.FunctionCallee(nameof(f), f), (_numbers_like, _columns_like, _pages_like, _volumes_like))
 const _SAME_COUNT = Procedures.FunctionCallee(:same_count, ==)
 
+function _fresh_variable!(types::Dict{Symbol,Type}, base, @nospecialize(T))
+    name = Symbol(base)
+    while haskey(types, name)
+        name = Symbol(name, :_)
+    end
+    types[name] = T
+    name
+end
+
 function _with_mapped_loops(p::Procedures.Procedure)
     types = Dict{Symbol,Type}(v.name => v.type for v in p.variables)
-    function fresh(base, @nospecialize(T))
-        name = Symbol(base)
-        while haskey(types, name)
-            name = Symbol(name, :_)
-        end
-        types[name] = T
-        name
-    end
+    fresh(base, @nospecialize(T)) = _fresh_variable!(types, base, T)
     lowered(block::Procedures.Block) = Procedures.Block(reduce(vcat, map(lowered, block); init = Procedures.Step[]))
     lowered(s::Procedures.Step) = Procedures.Step[Procedures.with_blocks(s, map(lowered, Procedures.blocks(s))...)]
     function lowered(s::Procedures.Call)
@@ -156,6 +159,41 @@ function _with_mapped_loops(p::Procedures.Procedure)
     Procedures.Procedure(p.name; inputs = Pair{Symbol,Type}[n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
 end
 
+# The copy of a value that a `Copy` step does not take, such as a list of arrays.
+const _OWN_COPY = Procedures.FunctionCallee(:own_copy, _owned_copy)
+
+# A call of a function that writes into an argument as two steps, a copy and the
+# call on the copy: a procedure's meaning is by value, and a kernel has all steps
+# in one statement.
+function _with_own_arguments(p::Procedures.Procedure, externals)
+    types = Dict{Symbol,Type}(v.name => v.type for v in p.variables)
+    memo, changed = _StoreMemo(), false
+    function own(block::Procedures.Block)
+        steps = Procedures.Step[]
+        for s in block
+            _push_each!(steps, own(s))
+        end
+        Procedures.Block(steps)
+    end
+    own(s::Procedures.Step) = Procedures.Step[Procedures.with_blocks(s, map(own, Procedures.blocks(s))...)]
+    function own(s::Procedures.Call)
+        f = s.callee isa Procedures.Mapped ? nothing : _procedure_binding(s.callee, externals)
+        written = _stored_positions(f, Any[types[n] for n in s.inputs], memo)
+        isempty(written) && return Procedures.Step[s]
+        changed, given, steps = true, copy(s.inputs), Procedures.Step[]
+        for k in written
+            n = s.inputs[k]
+            simple = Procedures._copies(types[n])
+            given[k] = _fresh_variable!(types, string(n, "_own"), simple ? types[n] : Base.promote_op(_owned_copy, types[n]))
+            push!(steps, simple ? Procedures.Copy(given[k], n) : Procedures.Call(given[k], _OWN_COPY, n))
+        end
+        push!(steps, Procedures.Call(s.outputs, s.callee, given))
+    end
+    body = own(p.body)
+    changed || return p
+    Procedures.Procedure(p.name; inputs = Pair{Symbol,Type}[n => types[n] for n in p.inputs], p.outputs, p.output_names, body, types)
+end
+
 # The inputs of a procedure that some step replaces a slice of.
 function _replaced_inputs(p::Procedures.Procedure)
     found = Symbol[]
@@ -181,7 +219,7 @@ one is called in a loop. An open call takes a `KernelSpec` or a function from
 `externals`, keyed by its name. A function is native Julia only.
 """
 function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple())
-    p = _with_mapped_loops(p)
+    p = _with_own_arguments(_with_mapped_loops(p), externals)
     called = Procedures.callees(p)
     names = [Symbol(:callee_, k) for k in eachindex(called)]
     # An input whose slices the method replaces is copied first, under a name of
@@ -204,5 +242,6 @@ function KernelSpec(p::Procedures.Procedure; externals::NamedTuple = NamedTuple(
     statement = Expr(:(=), :result, Expr(:block, body..., result))
     KernelSpec(Expr(:(=), Expr(:call, Procedures.spelling(target, p.name), arguments...), Expr(:block, statement));
         mod = @__MODULE__,
-        bindings = NamedTuple{Tuple(names)}(_tuple(_procedure_binding(c, externals) for c in called)))
+        bindings = NamedTuple{Tuple(names)}(_tuple(c isa Procedures.Mapped ? Procedures.by_value(
+            _procedure_binding(c, externals), Procedures.argument_types(p, c)) : _procedure_binding(c, externals) for c in called)))
 end

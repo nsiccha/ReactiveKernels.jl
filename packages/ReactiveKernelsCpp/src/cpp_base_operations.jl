@@ -1164,6 +1164,7 @@ function _cpp_egal(ctx, a, b)
     end
     S === Nothing && return _cpp_static_bool(true)
     S === String && return _cpp_call(ctx, ==, Any[a, b])
+    S <: Array && return _cpp_array_egal(ctx, a, b)
     S in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`===` of two ", S,
         " values compares their identity, which is not translated yet; of numbers it is")
     get!(ctx.helpers.cache, :egal_runtime) do
@@ -1172,6 +1173,28 @@ function _cpp_egal(ctx, a, b)
     end
     _CppValue("rk_cpp::egal($(a.code), $(b.code))", Bool)
 end
+
+# Equal data pointers cannot establish Julia identity. Different empty
+# arrays can both have null data, and reshape can share storage. Decide
+# only when we can trace the two values to the same binding or to distinct
+# allocations. Even a statically decided comparison evaluates both operands.
+function _cpp_array_egal(ctx, a, b)
+    left, right = _cpp_array_origin(ctx, a.code), _cpp_array_origin(ctx, b.code)
+    same = if a.code == b.code && _cpp_is_local_name(ctx, a.code)
+        true
+    elseif _cpp_is_new_array(ctx, a.code) || _cpp_is_new_array(ctx, b.code)
+        false
+    elseif left !== nothing && right !== nothing && (left == right || left.fresh || right.fresh)
+        left == right
+    else
+        _cpp_error(ctx, "`===` of two ", a.T, " values needs their Julia object identity, ",
+                   "which their C++ storage alone cannot determine")
+    end
+    _cpp_line!(ctx, "static_cast<void>($(a.code));")
+    _cpp_line!(ctx, "static_cast<void>($(b.code));")
+    _cpp_static_bool(same)
+end
+
 _cpp_egal_runtime() = raw"""
 #ifndef REACTIVEKERNELS_CPP_EGAL_HPP
 #define REACTIVEKERNELS_CPP_EGAL_HPP

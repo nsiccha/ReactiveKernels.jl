@@ -45,6 +45,7 @@ const FILES = (
     "test_cpp_complex_abi.jl",
     "test_cpp_ifelse.jl",
     "test_cpp_comparisons.jl",
+    "test_cpp_array_identity.jl",
     "test_cpp_unary_operators.jl",
     "test_cpp_log1mexp.jl",
     "test_cpp_logexp_functions.jl",

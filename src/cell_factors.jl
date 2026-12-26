@@ -98,7 +98,7 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
             data_kernel = prepare(data_plan; on_error)
             _partial_prefix_values(frontier, Base.invokelatest(data_kernel, data...))
         else
-            effective = _kernel_error_policy(data_plan, on_error)
+            effective = _kernel_error_policy(_owned_inputs(data_plan; once = false), on_error)
             boundary = _partial_boundary(effective, data_have)
             # This one-off plan keeps no prefix programs. `_partial_split`
             # lifts no speculative nodes, so none is excluded from sharing.

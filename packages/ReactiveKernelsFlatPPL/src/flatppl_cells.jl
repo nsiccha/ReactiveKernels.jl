@@ -123,7 +123,19 @@ struct CellLayout
 end
 CellLayout(record, lengths, padded) = CellLayout(record, lengths, padded, false)
 entry_count(x::CellLayout) = sum(n -> max(n, 1), x.lengths)
+# The positions in the vector of each cell, such as 1:length(v) or 2:length(v),
+# for an inner plate that iterates them. The layout has one entry per position,
+# and `first` is the first of them. Any other use needs them as one array.
+struct CellPositions <: CellOperand
+    layout::CellLayout
+    first::Int
+    n::Int
+    julia_type::Type
+end
+cell_layout(ctx, x::CellPositions) = x.layout
+contract_type(x::CellPositions) = x.julia_type
 cell_layout(ctx, x::CellInput{Vector{Int}}) = CellLayout(x.code, length.(x.data), true)
+cell_layout(ctx, x::SegmentItems) = cell_layout(ctx, x.column)
 function index_layout(x::CellInput{Vector{Int}})
     any(isempty, x.data) && unsupported("empty index cell")
     CellLayout(x.code, length.(x.data), false)
@@ -166,13 +178,49 @@ function equal_layout(ctx, x::BlockColumn)
     width = "div(lengthof($(v.source)), lengthof($(blocks.offsets)) - 1)"
     CellLayout("$(equal_segments!(ctx))(lengthof($(v.selection.index)), $width)", cell_lengths(ctx, x), false, true)
 end
-cell_lengths(ctx, x::Union{Term,CellInput{Vector{Int}},CellValues}) = cell_layout(ctx, x).lengths
+cell_lengths(ctx, x::Union{Term,CellInput{Vector{Int}},CellValues,CellPositions}) = cell_layout(ctx, x).lengths
 cell_lengths(ctx, x::SegmentItems) = cell_lengths(ctx, x.column)
 cell_lengths(ctx, x::BlockColumn) = [block_width(x, i) for i in 1:x.n]
 CellValues(code, layout::CellLayout) = CellValues(code, layout, length(layout.lengths), true)
 Base.print(io::IO, x::CellValues) = print(io, x.code)
 map_cells(x::CellValues, flag) = CellValues(x.code, x.layout, x.n, flag)
 contract_type(x::CellValues) = x.mapped ? Vector{Float64} : Vector{Vector{Float64}}
+
+# The range start:stop in a cell, if `stop` is the length of a vector of the cell,
+# or a fixed number less, as in 1:(length(v) - 1).
+# The number of all positions follows from array sizes only if no range is empty.
+function cell_range!(ctx, start, stop)
+    stop.mapped || return nothing
+    layout, less = get(ctx.layouts, stop, nothing), 0
+    if layout === nothing
+        source = get(ctx.values, mapped(stop, false), nothing)
+        source isa Deferred && source.f === (-) && length(source.args) == 2 || return nothing
+        n, k = source.args
+        layout = get(ctx.layouts, n, nothing)
+        literal(k) && k.bounds !== nothing && first(k.bounds) >= 0 || return nothing
+        less = first(k.bounds)
+    end
+    layout === nothing && return nothing
+    literal(start) && start.element === Int && start.bounds !== nothing || return nothing
+    from = first(start.bounds)
+    from == 1 && less == 0 && return cell_positions(ctx, layout, 1, UnitRange{Int})
+    from >= 1 || return nothing
+    ctx.positions[] = true
+    skip = from - 1 + less
+    all(>(skip), layout.lengths) || unsupported("a range $from:" *
+        (less == 0 ? "length(v)" : "(length(v) - $less)") * " that is empty in a cell")
+    segments = nonempty_segments!(ctx)
+    later = once!(ctx, :later) do id
+        "$id(r, skip) = $segments(r.ends .- skip .* indicesof(r.ends), " *
+        "lengthof(r.starts) - skip * lengthof(r.ends))"
+    end
+    cell_positions(ctx, CellLayout("$later($(layout.record), $skip)", layout.lengths .- skip, false, true),
+                   from, UnitRange{Int})
+end
+function cell_positions(ctx, layout, first, T)
+    ctx.positions[] = true
+    CellPositions(layout, first, length(layout.lengths), T)
+end
 
 # Take differences of adjacent ends, including the implicit initial zero.
 # Only input columns pad empty cells. A gather inherits its index
@@ -226,12 +274,10 @@ function read_index(ctx, x, i)
             unsupported("index outside local block")
         y = cell_reads(ctx, x, "$i.cells", "$i.values", sum(length, i.data))
         return real_entries(y, index_layout(i))
-    elseif x isa CellValues
-        # A subset or permutation would require new segment boundaries.
-        !x.mapped && i isa Term && !i.mapped && i.n == x.n &&
-            bound_indices(ctx, i) == Base.OneTo(x.n) ||
-            unsupported("ragged result gather needs cell order")
-        return x
+    elseif is_cell_column(x)
+        return select_cells!(ctx, x, i)
+    elseif i isa Term && is_cell_vector(x)
+        unsupported("a position in a vector of each cell. Read it in an inner plate, as in plate(1:1) do e; v[e]; end")
     elseif x isa CellInput{Tuple{}}
         x.mapped && unsupported("scalar field of a cell shape")
         return ScalarShapes(length(select_blocks(ctx, i, x.data)))
@@ -240,12 +286,6 @@ function read_index(ctx, x, i)
         x.mapped && unsupported("scalar field of a cell shape")
         ids = select_blocks(ctx, i, x.data)
         return BlockShapes(first.(x.data[ids]))
-    elseif x isa CellInput || (x isa Term && x.element === Vector{Float64})
-        # The source accesses an entire column in cell order. Arbitrary
-        # permutations require a second gather of the segment boundaries.
-        !x.mapped && i isa Term && i.mapped &&
-            bound_indices(ctx, i) == Base.OneTo(x.n) || unsupported("ragged gather needs cell order")
-        return x isa CellInput ? map_cells(x,true) : mapped(x,true)
     elseif x isa Term && i isa CellInput{Vector{Int}}
         # A shared vector has a single index space across all cells.
         !x.mapped && x.element === Float64 && x.n !== nothing && i.mapped ||
@@ -253,9 +293,120 @@ function read_index(ctx, x, i)
         all(group -> all(j -> 1 <= j <= x.n, group), i.data) ||
             unsupported("index outside shared vector")
         return CellValues("$x[$i.values]", index_layout(i))
+    elseif i isa CellPositions && (is_real_cell_vector(x) ||
+                                   x isa Term && !x.mapped && x.element === Float64 && x.n !== nothing)
+        return read_positions!(ctx, x, i)
     end
     (x isa CellOperand || i isa CellOperand) && unsupported("unsupported cell index")
     x isa Term ? gather(x, i; ctx) : gather(x, i)
+end
+
+# A range of the cell, such as 2:length(v), as an index of a vector of the cell or
+# of a vector that all cells share.
+function read_positions!(ctx, x, i)
+    layout, skip = i.layout, i.first - 1
+    any(>(0), layout.lengths) || unsupported("operation on a column of empty cells")
+    shared = !is_cell_vector(x)
+    sizes = shared ? fill(x.n, i.n) : cell_lengths(ctx, x)
+    all(((n, size),) -> n == 0 || n + skip <= size, zip(layout.lengths, sizes)) ||
+        unsupported("a range that ends outside a vector")
+    places = entry_places!(ctx, layout)
+    skip == 0 || (places = "($places .+ $skip)")
+    shared && return CellValues("$x[$places]", layout)
+    real_entries(cell_reads(ctx, x, entry_cells!(ctx, layout), places, entry_count(layout)), layout)
+end
+
+# A vector of vectors, whole. A plate that iterates it makes it a cell vector.
+is_cell_column(x) = x isa Union{CellValues,BlockColumn,CellInput{Vector{Int}}} && !x.mapped ||
+    x isa Term && !x.mapped && x.element === Vector{Float64}
+
+# Whole cells by their index, such as c[[2, 1]], or c[i] in a plate that iterates
+# the index. FlatPPL fixes array sizes when it compiles, so the number of entries
+# must follow from them: the index takes every cell once.
+function select_cells!(ctx, x, i)
+    i isa Term && i.element === Int && i.n !== nothing || unsupported("expected an index for each cell")
+    counts_to(i, x.n) && return x isa Term ? mapped(x, i.mapped) : map_cells(x, i.mapped)
+    ids = known(ctx, i)
+    ids === missing && unsupported("expected bound integer indices")
+    ids isa Int && (ids = fill(ids, i.n))
+    all(in(1:x.n), ids) || unsupported("index outside the cells")
+    x isa BlockColumn && return map_cells(select_blocks(ctx, x, mapped(i, false), ids), i.mapped)
+    length(ids) == x.n && allunique(ids) || unsupported("a selection of vectors must take each of them once. " *
+        "FlatPPL fixes the number of entries when it compiles, and here it depends on the index")
+    order = mapped(i, false)
+    if x isa CellInput
+        put = once!(ctx, :put) do id
+            "$id(values, r) = record(values = values[r.entries], starts = r.starts, ends = r.ends, cells = r.cells)"
+        end
+        return CellInput("$put($x.values, $(ordered_segments!(ctx, x.code, order)))", x.data[ids], x.n, i.mapped)
+    end
+    y = cell_values!(ctx, x)
+    old = y.layout
+    record = ordered_segments!(ctx, old.record, order)
+    layout = CellLayout(record, old.lengths[ids], old.padded, !old.padded)
+    CellValues(real_padding(ctx, "$y[$record.entries]", layout), layout, x.n, i.mapped)
+end
+# Whether the text of an index is 1:n for every binding, also after a copy. Data
+# that happen to be 1:n are not, for the text must serve their other values.
+counts_to(i, n) = i.bounds == (1, n) && i.n == n &&
+    (i.julia_type <: AbstractUnitRange{Int} || occursin(r"^indicesof\([\w.()]+\)\z", i.code))
+# A block column takes other blocks. Their entries stay where they are.
+function select_blocks(ctx, x::BlockViews, order, ids)
+    sel = x.selection
+    index = gather(mapped(sel.index, false), order; ctx)
+    ctx.indices[index] = sel.ids[ids]
+    BlockViews(x.source, BlockSelection(sel.blocks, mapped(index, true), sel.ids[ids]), length(ids), true)
+end
+select_blocks(ctx, x::BlockMap, order, ids) = BlockMap(x.f, map(x.args) do a
+    a isa BlockColumn && return select_blocks(ctx, a, order, ids)
+    a.n === nothing ? a : mapped(gather(mapped(a, false), order; ctx), true)
+end, length(ids), true)
+# The segment record of cells in another order, and `entries`, the position that
+# each entry had before. A padding entry moves with its mark.
+function ordered_segments!(ctx, record, order)
+    segments, ends = nonempty_segments!(ctx), running_ends!(ctx)
+    pick = once!(ctx, :pick) do id
+        "$id(starts, r, at) = record(values = r.values, starts = starts[at], " *
+        "ends = r.ends, cells = r.cells, entries = at)"
+    end
+    take = once!(ctx, :take) do id
+        "$id(starts, ends, order, r) = $pick(starts, r, cat([0], ends)[order[r.cells]] .+ r.values)"
+    end
+    ordered = once!(ctx, :ordered) do id
+        "$id(starts, ends, order) = $take(starts, ends, order, " *
+        "$segments($ends((ends .- cat([0], ends)[indicesof(ends)])[order]), lengthof(starts)))"
+    end
+    "$ordered($record.starts, $record.ends, $order)"
+end
+# The padding of an empty cell must read the last real entry of its new column.
+real_padding(ctx, code, layout) =
+    layout.padded ? "($code)[$(entry_lanes!(ctx))($(layout.record).starts)]" : code
+
+# The vectors of several columns, one column after the other, as vcat gives them.
+function join_columns!(ctx, args)
+    integers = all(x -> x isa CellInput{Vector{Int}}, args)
+    all(is_cell_column, args) && (integers || !any(x -> x isa CellInput, args)) ||
+        unsupported("vcat of vectors of vectors requires all its arguments to be such vectors, of one element type")
+    length(args) == 1 && return only(args)
+    function joined(records, values, cells)
+        key = Symbol("append", values ? "" : "_ends", cells ? "" : "_padded")
+        append = once!(ctx, key) do id
+            "$id(a, b) = record(values = $(values ? "cat(a.values, b.values)" : "indicesof(cat(a.starts, b.starts))"), " *
+            "starts = cat(a.starts, b.starts), ends = cat(a.ends, lengthof(a.starts) .+ b.ends)" *
+            (cells ? ", cells = cat(a.cells, lengthof(a.ends) .+ b.cells))" : ")")
+        end
+        foldl((a, b) -> "$append($a, $b)", records)
+    end
+    if integers
+        data = reduce(vcat, [x.data for x in args])
+        return CellInput(joined([x.code for x in args], true, true), data, length(data), false)
+    end
+    xs = [cell_values!(ctx, x) for x in args]
+    padded = any(x -> x.layout.padded, xs)
+    placed = !padded && all(x -> x.layout.placed, xs)
+    lengths = reduce(vcat, [x.layout.lengths for x in xs])
+    layout = CellLayout(joined([x.layout.record for x in xs], placed, !padded), lengths, padded, placed)
+    CellValues(real_padding(ctx, "cat($(join((x.code for x in xs), ", ")))", layout), layout, length(lengths), false)
 end
 
 # An empty cell has no entry in Julia, only a padding zero in the target.
@@ -290,10 +441,10 @@ function entry_places!(ctx, layout)
 end
 
 is_cell_vector(x) = x isa Union{CellValues,BlockColumn,CellInput{Vector{Int}}} && x.mapped ||
-    x isa SegmentItems || x isa Term && x.mapped && x.element === Vector{Float64}
-is_real_cell_vector(x) = is_cell_vector(x) && !(x isa CellInput)
+    x isa Union{SegmentItems,CellPositions} || x isa Term && x.mapped && x.element === Vector{Float64}
+is_real_cell_vector(x) = is_cell_vector(x) && !(x isa Union{CellInput,CellPositions})
 # Whether an operand has a value of its own for each cell of an outer plate.
-in_cell(x) = x isa Union{SegmentItems,BlockSelection,ScalarShapes,BlockShapes,CellReads} ||
+in_cell(x) = x isa Union{SegmentItems,BlockSelection,ScalarShapes,BlockShapes,CellReads,CellPositions} ||
     x isa Union{Term,CellInput,CellValues,BlockColumn,SelectedRows} && x.mapped
 in_cell(x::Tuple) = any(in_cell, x)
 in_cell(x::Record) = any(in_cell, values(x.fields))
@@ -330,14 +481,29 @@ function cell_entries(ctx, layout, a)
     a isa Union{Term,CellInput} && !layout.padded ? "$a.values" : cell_values!(ctx, a).code
 end
 
+# The last cell with an entry, which padding reads.
+function last_filled(lengths)
+    cell = findlast(>(0), lengths)
+    cell === nothing ? unsupported("operation on a column of empty cells") : cell
+end
 # The entries of one operand as a column. Bound integers, and what is known of a
 # value per cell, prove positions and checks here as they do in a flat column. A
 # padding entry reads the last real one, as in the target.
 function entry_column(ctx, layout, a::CellInput{Vector{Int}}, in_cell)
     code = cell_entries(ctx, layout, a)
-    padding = [last(a.data[findlast(!isempty, a.data)])]
+    padding = [last(a.data[last_filled(length.(a.data))])]
     values = reduce(vcat, [isempty(xs) ? padding : xs for xs in a.data])
     column = Term(code, Int, length(values), extrema(values), in_cell)
+    ctx.indices[mapped(column, false)] = values
+    column
+end
+function entry_column(ctx, layout, a::CellPositions, in_cell)
+    a.layout.lengths == layout.lengths || unsupported("unaligned ragged inputs")
+    from, lengths = a.first, layout.lengths
+    places = entry_places!(ctx, layout)
+    last_place = lengths[last_filled(lengths)]
+    values = reduce(vcat, [n > 0 ? collect(1:n) : [last_place] for n in lengths]) .+ (from - 1)
+    column = Term(from == 1 ? places : "($places .+ $(from - 1))", Int, length(values), extrema(values), in_cell)
     ctx.indices[mapped(column, false)] = values
     column
 end
@@ -360,7 +526,7 @@ function common_layout(ctx, args)
     j === nothing && (j = findfirst(a -> is_cell_vector(a) && !(a isa BlockColumn), args))
     j === nothing && (j = findfirst(is_cell_vector, args))
     x = args[j]
-    x isa BlockColumn ? cell_layout(ctx, x) : cell_values!(ctx, x).layout
+    x isa Union{BlockColumn,CellPositions} ? cell_layout(ctx, x) : cell_values!(ctx, x).layout
 end
 
 # Apply a pointwise operation to scalars and to vectors within each cell.
@@ -373,11 +539,12 @@ function cell_broadcast!(ctx, f, args)
     real_entries(scalar!(ctx, f, parts; broadcast=true), layout)
 end
 
-function cell_sum!(ctx, x)
-    x.mapped || unsupported("expected a sum within a cell")
+function cell_fold!(ctx, f, x)
+    x.mapped || unsupported("expected a $f within a cell")
     r = x.layout.record
-    item = x.layout.padded ? "ifelse(data.starts[i] == 2, 0.0, data.values[i])" : "data.values[i]"
-    segment_sum!(ctx, r, x.n, item, "record(starts = $r.starts, values = $(x.code))")
+    empty = f === prod ? "1.0" : "0.0"
+    item = x.layout.padded ? "ifelse(data.starts[i] == 2, $empty, data.values[i])" : "data.values[i]"
+    segment_fold!(ctx, f, r, x.n, item, "record(starts = $r.starts, values = $(x.code))")
 end
 
 # The segment record of cells without an empty one, from the cell of each entry
@@ -486,10 +653,10 @@ function cell_call!(ctx, f, args, broadcast)
             x isa Union{CellInput{Vector{Int}},CellValues,BlockColumn} && x.mapped &&
                 return cell_length(ctx, x)
         end
-        f === sum && length(args) == 1 && only(args) isa Union{CellValues,BlockColumn} &&
-            return cell_sum!(ctx, cell_values!(ctx, only(args)))
-        (f === vcat || f === RK._native_vcat) && any(is_cell_vector, args) &&
-            return cell_vcat!(ctx, args)
+        (f === sum || f === prod) && length(args) == 1 && only(args) isa Union{CellValues,BlockColumn} &&
+            return cell_fold!(ctx, f, cell_values!(ctx, only(args)))
+        (f === vcat || f === RK._native_vcat) && any(x -> is_cell_vector(x) || is_cell_column(x), args) &&
+            return any(is_cell_column, args) ? join_columns!(ctx, args) : cell_vcat!(ctx, args)
         f === vec && length(args) == 1 && only(args) isa Union{CellSeries,BlockColumn} && return only(args)
         f === vec && length(args) == 1 && only(args) isa CellInput && !only(args).mapped &&
             return only(args)
@@ -515,6 +682,7 @@ end
 struct CellReads <: CellOperand
     vector::Any
     lengths::Vector{Int}
+    layout::CellLayout
     cells::String
     ids::Vector{Int}
 end
@@ -526,11 +694,18 @@ function read_index(ctx, x::CellReads, i)
         unsupported("index outside a vector of the outer cell")
     position_read(ctx, x, i)
 end
-position_read(ctx, x::CellReads, i) =
-    mapped(cell_reads(ctx, x.vector, x.cells, i.code, length(x.ids)), true)
+function position_read(ctx, x::CellReads, i)
+    n = length(x.ids)
+    # The inner plate steps through the vector itself. Equal lengths would not
+    # show that, for they can differ at the next binding.
+    !(x.vector isa BlockColumn) && cell_layout(ctx, x.vector).record == x.layout.record &&
+        i.code == entry_places!(ctx, x.layout) &&
+        return Term(cell_entries(ctx, x.layout, x.vector), Float64, n, nothing, true)
+    mapped(cell_reads(ctx, x.vector, x.cells, i.code, n), true)
+end
 
 captured_vector!(ctx, layout, a) =
-    CellReads(a, cell_lengths(ctx, a), entry_cells!(ctx, layout), entry_cells(layout))
+    CellReads(a, cell_lengths(ctx, a), layout, entry_cells!(ctx, layout), entry_cells(layout))
 
 # A vector that every outer cell iterates, such as 1:2.
 function repeated_entries!(ctx, layout, a)
@@ -556,6 +731,7 @@ end
 # Map each cell's scalar operands to its own rows. Lower the pointwise
 # program once. Its checks and branch restrictions apply unchanged.
 function inner_cells!(ctx, r, args, shared)
+    any(j -> args[j] isa CellPositions, shared) && throw(NeedsWholeCell())
     layout = inner_layout!(ctx, args, shared)
     n = entry_count(layout)
     cell = map(enumerate(args)) do (j, a)

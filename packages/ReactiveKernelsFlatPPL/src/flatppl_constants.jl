@@ -84,6 +84,12 @@ function value_call!(ctx, f, args)
         all(x -> branch_scalar(x) && x.element in (Int, Float64), args) || return nothing
         return Tuple(any(x -> x.element === Float64, args) ? map(to_real, args) : args)
     end
+    # Membership in a tuple compares with its entries, one after the other.
+    if f === in && length(args) == 2 && last(args) isa Tuple && !isempty(last(args)) &&
+       all(x -> branch_scalar(x) && x.element in (Int, Float64), (first(args), last(args)...))
+        return foldl((a, b) -> mapped(predicate!(ctx, |, (a, b)), true),
+                     [mapped(predicate!(ctx, ==, (first(args), x)), true) for x in last(args)])
+    end
     if f === (===) && length(args) == 2 && any(x -> x isa Constant, args)
         return constant_term(ctx, args[1] === args[2])
     end
@@ -121,6 +127,8 @@ end
 function type_query(ctx, f, args)
     if f === typeof && length(args) == 1
         return operand_type(only(args))
+    elseif f === ndims && length(args) == 1
+        return constant_term(ctx, ndims(operand_type(only(args))))
     elseif f === isa && length(args) == 2 && last(args) isa Type
         return constant_term(ctx, operand_type(first(args)) <: last(args))
     elseif (f === (<:) || f === (>:)) && length(args) == 2

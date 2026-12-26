@@ -836,6 +836,16 @@ end
     end
 end
 
+# Adapt makes the callee anew from its type's parameters.
+@testset "a callee that writes into its argument, moved to a device" begin
+    by = [1.0, 10.0]
+    raised!(x) = (x .+= by; sum(x))
+    p = Procedure(:p; inputs = [:x => V], outputs = :s, body = [Call(:s, FunctionCallee(:raised!, raised!), :x)])
+    callee, x = only(callables(p)), [3.0, 1.0]
+    there = KernelAbstractions.Adapt.adapt(Array, callee)
+    @test typeof(there) === typeof(callee) && there(x) == 15.0 && x == [3.0, 1.0]
+end
+
 # The package's functions that make a vector take it from the slot's storage: as a
 # callee of a method, in a kernel's own text, and in an expression with a function
 # of its own.

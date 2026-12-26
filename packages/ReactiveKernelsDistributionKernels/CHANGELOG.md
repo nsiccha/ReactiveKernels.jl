@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.54
+
+- `ReactiveKernels.flatppl_source` writes `hmm_logdensity` and
+  `hmm_log_weights_logdensity`, for one transition matrix, with
+  ReactiveKernelsFlatPPL 0.1.7. For this each law has a second recipe, with one scan
+  step per step of the series and the weights of the states in the carry. That of
+  `hmm_logdensity` keeps the derivative with respect to a transition or initial
+  weight that is zero. A derivative can exceed the range of `Float64` even for
+  a finite log density. Prepared Julia kernels use the same passes as before.
+
 ## 0.1.53
 
 - **Fixed:** the slope of three laws was wrong at single numbers, where a law holds

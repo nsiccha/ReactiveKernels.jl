@@ -150,6 +150,44 @@ end
     @test_throws DimensionMismatch law(log_emissions, varying[:, :, 1:3], initial)
 end
 
+@testset "one scan step per step of the series" begin
+    DK = ReactiveKernelsDistributionKernels.DistributionKernelSources
+    steps = (prepare(DK._hmm_by_step), prepare(DK._hmm_log_weights_by_step))
+    laws = (prepare(hmm_logdensity), prepare(hmm_log_weights_logdensity))
+    for K in 1:3, T in (0, 1, 2, 6)
+        log_emissions = [-3abs(sin(1.7t + 2.3k)) for t in 1:T, k in 1:K]
+        initial = [0.2 + abs(cos(k)) for k in 1:K]
+        moves = max(T - 1, 1)
+        zeroed = rand_stochastic(K, 2)
+        zeroed[:, 1] .= 0
+        ruled_out = copy(log_emissions)
+        ruled_out[1:min(T, 1), 1] .= -Inf
+        for transition in (rand_stochastic(K, 1), zeroed, fill(0.3, K, 1), fill(0.2, 1, K),
+                cat((rand_stochastic(K, seed) for seed in 1:moves)...; dims = 3),
+                reshape([abs(sin(i + 2t)) + 0.01 for i in 1:K, t in 1:moves], K, 1, :),
+                1e-300 .* rand_stochastic(K, 1), 1e250 .* rand_stochastic(K, 1)),
+                emissions in (log_emissions, ruled_out)
+            @test steps[1](emissions, transition, initial) ≈
+                laws[1](emissions, transition, initial) rtol=1e-13
+            args = (emissions, log.(transition), log.(initial))
+            @test steps[2](args...) ≈ laws[2](args...) rtol=1e-13
+        end
+    end
+    # Weights that lie more than exp(745) apart.
+    apart = [0.0 -800.0 -5.0; -900.0 0.0 -3.0; 0.0 -1.0 -760.0; -2.0 -2.0 -2.0]
+    moves = [0.0 0.5 0.5; 0.3 0.0 0.7; 1.0 0.0 0.0]
+    for initial in ([1.0, 0.0, 0.0], [1.0, 1e-300, 1.0])
+        @test steps[1](apart, moves, initial) ≈ laws[1](apart, moves, initial) rtol=1e-13
+    end
+    for by_step in steps
+        @test_throws DimensionMismatch by_step(zeros(3, 2), zeros(3, 3), zeros(2))
+    end
+    # Prepared laws keep the passes that store their steps in a history.
+    for kernel in (hmm_logdensity, hmm_log_weights_logdensity)
+        @test all(r -> r.cost < 100, ReactiveKernels.plan(kernel).recipes)
+    end
+end
+
 @testset "forward derivatives: finite ties and a shared incoming term" begin
     law = prepare(hmm_logdensity)
     backend = DI.AutoEnzyme(; mode = Enzyme.Reverse)

@@ -226,6 +226,15 @@ end
     out = (row, a, b)
 end
 
+# W and V are constant and stand beside a read of an active vector.
+@kernel weighted_reads(q::Vector{Float64}, z::Matrix{Float64}, W::Matrix{Float64},
+                       V::Matrix{Float64}, J::Matrix{Int}) = begin
+    g::Vector{Float64} = exp.(q)
+    a::Vector{Float64} = z * q .+ vec(sum(W .* g[J]; dims = 2))
+    b::Vector{Float64} = q[1] .+ vec(sum(V .* g[J]; dims = 2))
+    return a, b
+end
+
 # This declaration converts, so the assignment has to run.
 @kernel converted_column(q::Vector{Float64}, z::Matrix{Float64}) = begin
     w = q[1] .* z
@@ -417,6 +426,46 @@ end
         @test kept(q, scale .* z) ≈ plain(q, scale .* z)
     end
     @test q == given
+end
+
+# Measured in a function of its own: the call is inferred there, so the returned
+# tuples are not boxed.
+pullback_bytes(p, g, seed, x) = @allocated ad_value_and_pullback!(p, g, seed, x)
+
+# The gradient of one result does not show the copies; a pullback of both does.
+function check_weighted_reads(q, z, W, V, J)
+    have = (:q, :z, :W, :V, :J)
+    kernel = prepare_nonallocating(weighted_reads, q; have, want = (:a, :b),
+                                   bound = (; z, W, V, J), audit...)
+    seed = (cos.(axes(z, 1)), sin.(axes(z, 1)))
+    pullback = prepare_ad_pullback(kernel, backend, seed, q; active = :q, audit...)
+    g = similar(q)
+    for x in (q, reverse(q), q)
+        reads = [sum((W .* seed[1] .+ V .* seed[2]) .* (J .== k)) for k in eachindex(x)]
+        expected = z' * seed[1] .+ exp.(x) .* reads
+        expected[1] += sum(seed[2])
+        (a, b), dest = ad_value_and_pullback!(pullback, g, seed, x)
+        @test a ≈ z * x .+ vec(W) .* exp.(x)[vec(J)]
+        @test b ≈ x[1] .+ vec(V) .* exp.(x)[vec(J)]
+        @test dest === g
+        @test g ≈ expected
+        @test pullback_bytes(pullback, g, seed, x) == 0
+        @test g ≈ expected
+    end
+end
+
+@testset "a constant matrix beside a read of an active vector" begin
+    # Enzyme without this repair copies W and V on every reverse call.
+    if isdefined(Enzyme, :has_dogfood_repair) &&
+            Enzyme.has_dogfood_repair(:constant_inactive_reads)
+        q = [0.61, -0.23, 1.2, 2.4]
+        z = [0.3 -0.2 1.1 0.4; 0.7 0.5 -0.6 0.9; -1.0 0.2 0.1 0.8]
+        W, V, J = z[:, 1:1], z[:, 2:2], reshape([4, 1, 4], 3, 1)
+        check_weighted_reads(q, z, W, V, J)
+        check_weighted_reads(q, repeat(z, 10), repeat(W, 10), repeat(V, 10), repeat(J, 10))
+    else
+        @test_skip "warm pullbacks without a copy of the constant matrices"
+    end
 end
 
 @testset "declared types keep the in-place readers" begin

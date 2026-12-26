@@ -25,7 +25,9 @@ next_result = run([4.0, 5.0, 6.0])
 (; saved, next_result=copy(next_result), input_unchanged=input == [1.0, 2.0, 3.0])
 ```
 
-Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as an input.
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as input.
+
+[Inputs stay unchanged](inputs.md).
 
 A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, unless one product or elementary dotted expression reads the array: `z .+ reshape(v, 1, :)`. An input vector allows several such reads. `permutedims(v)` follows these rules. Reshaping an input keeps Julia's aliasing.
 

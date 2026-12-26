@@ -20,8 +20,12 @@ function target(src)
                        error("linsolve requires a nonsingular matrix");
                    record(; fields...) = (; fields...);
                    cat(xs...) = vcat(xs...);
-                   scan(f, init, xs) = columns(accumulate(f, xs; init));
-                   scan(f, init, xs, data) = columns(accumulate((s, x) -> f(s, x, data), xs; init));
+                   scan(f, init, xs) = columns(accumulate((s, x) -> next_state(s, f(s, x)), xs; init));
+                   scan(f, init, xs, data) = columns(accumulate((s, x) -> next_state(s, f(s, x, data)), xs; init));
+                   # Every state has the fields and the array sizes of the first one.
+                   next_state(a, b) = b;
+                   next_state(a::NamedTuple, b) = map(size, a) == map(size, b) ? b :
+                       error("a scan step changes the shape of its state");
                    # A scan over a record returns one array for each field.
                    columns(xs) = xs;
                    columns(xs::Vector{T}) where {T<:NamedTuple} =

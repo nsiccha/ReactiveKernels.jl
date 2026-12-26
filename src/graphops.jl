@@ -516,7 +516,8 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
             existing = get(cache.bound, _untyped(entry_key), nothing)
             if existing === nothing
                 existing = _bound_entry(
-                    _kernel_error_policy(plan(g; have = have, want = want), on_error), ports,
+                    _kernel_error_policy(_owned_inputs(plan(g; have = have, want = want);
+                                                       bound = ports), on_error), ports,
                     copy(refused))
                 cache.bound[_untyped(entry_key)] = existing
             end

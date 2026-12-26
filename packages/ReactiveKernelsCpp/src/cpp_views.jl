@@ -82,9 +82,18 @@ struct _CppParameter
     T::Any
     sole::Bool
 end
+# An exact Julia array identity, where known. Unlike _CppHeld.storage,
+# this does not follow a view to its parent or an incidental C++ copy.
+# Different parameters may denote the same array. A fresh array, including
+# an empty one, is distinct from every parameter and every other allocation.
+struct _CppArrayOrigin
+    name::String
+    fresh::Bool
+end
 mutable struct _CppViews
     count::Int
     bindings::Dict{String,_CppBinding}
+    origins::Dict{String,_CppArrayOrigin}
     # The place in the order of declarations of the local that holds an array.
     made::Dict{String,Int}
     # What the value of an expression holds, where its text does not say it.
@@ -112,7 +121,8 @@ mutable struct _CppViews
     cut::Vector{Tuple{_CppTakenView,Any}}
     assigned::Vector{Tuple{_CppBinding,_CppHeld,Any}}
 end
-_CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,Int}(), Dict{String,_CppHeld}(), Set{String}(),
+_CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,_CppArrayOrigin}(),
+    Dict{String,Int}(), Dict{String,_CppHeld}(), Set{String}(),
     Dict{String,_CppParameter}(), Set{String}(), Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppBinding}}(), Dict{String,Tuple{Any,_CppValue}}(),
@@ -122,11 +132,23 @@ _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,Int}(), Dict{
 _cpp_holds_array(T) = _cpp_has_array(T) && !(T <: AbstractUnitRange)
 _cpp_borrows(v::_CppValue) = v.T isa Type && v.owned !== true && _cpp_holds_array(v.T)
 _cpp_is_new_array(ctx, code) = code in ctx.ownership.fresh || code in ctx.ownership.built
+_cpp_array_origin(ctx, code) = get(ctx.ownership.views.origins, code, nothing)
+function _cpp_note_origin!(ctx, name, code)
+    origins = ctx.ownership.views.origins
+    origin = _cpp_is_new_array(ctx, code) ? _CppArrayOrigin(name, true) : _cpp_array_origin(ctx, code)
+    origin === nothing ? delete!(origins, name) : (origins[name] = origin)
+    nothing
+end
 
 # Records the local `name`, which holds one of `codes`, or an array of its own
 # where there are none.
 function _cpp_note_binding!(ctx, name, reference, codes; block = ctx.lines)
     views = ctx.ownership.views
+    if block !== nothing && length(codes) == 1
+        _cpp_note_origin!(ctx, name, only(codes))
+    else
+        delete!(views.origins, name)
+    end
     delete!(views.known, name)
     order = views.made[name] = views.count += 1
     points = !isempty(codes) && _cpp_points(ctx, first(codes))
@@ -165,6 +187,7 @@ function _cpp_note_parameter!(ctx, name, T; sole = false, fields = ())
     views = ctx.ownership.views
     views.parameters[name] = _CppParameter(name, T, sole)
     _cpp_note_binding!(ctx, name, true, String[])
+    T <: Array && (views.origins[name] = _CppArrayOrigin(name, false))
     isempty(fields) && return nothing
     storage, names = Set([name]), Set([name])
     for (i, F) in enumerate(_cpp_record_types(T))
@@ -217,6 +240,7 @@ function _cpp_note_arm!(ctx, name, value)
     views = ctx.ownership.views
     before = get(views.bindings, name, nothing)
     _cpp_note_binding!(ctx, name, false, String[value.code])
+    delete!(views.origins, name)
     _cpp_note_own!(ctx, name, value)
     binding = views.bindings[name]
     binding.block, binding.latest = nothing, (ctx.lines, binding.held)
@@ -227,6 +251,7 @@ function _cpp_note_arm!(ctx, name, value)
 end
 function _cpp_note_arms!(ctx, name, values, value)
     views = ctx.ownership.views
+    delete!(views.origins, name)
     held = _cpp_either_held(_CppHeld[_cpp_trace(ctx, v.code) for v in values])
     haskey(views.bindings, name) || _cpp_note_binding!(ctx, name, false, String[]; block = nothing)
     binding = views.bindings[name]
@@ -760,6 +785,7 @@ end
 function _cpp_note_assigned!(ctx, name, old, value, text)
     _cpp_holds_array(old.T) || return text
     views = ctx.ownership.views
+    delete!(views.origins, old.code)
     shown = _cpp_authored_name(name)
     binding = get(views.bindings, old.code, nothing)
     if !_cpp_is_portable(ctx)
@@ -838,7 +864,11 @@ function _cpp_function_views(ctx, params, values)
         _each(view -> view.copied && union!(roots, view.roots), _cpp_trace(ctx, value.code).taken)
     end
     copied = Set{String}(p.name for (storage, p) in views.parameters if storage in roots)
-    (; writes = findall(in(views.written), names), copies = findall(in(copied), names))
+    # A helper can return an input unchanged, including via a local alias.
+    result = length(values) == 1 ? only(values) : nothing
+    origin = result isa _CppValue && result.T <: Array ? _cpp_array_origin(ctx, result.code) : nothing
+    forwarded = origin === nothing || origin.fresh ? nothing : findfirst(==(origin.name), names)
+    (; writes = findall(in(views.written), names), copies = findall(in(copied), names), forwarded)
 end
 # An argument that is a view's copy misses what the function writes.
 function _cpp_check_written_arguments(ctx, called, parameters)

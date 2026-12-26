@@ -3,6 +3,7 @@ module ProcedureDeviceTests
 # The device form of a method on the CPU: every shared case gives the results
 # and failure numbers of `interpret`, and allocates nothing.
 
+using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
 using Test
@@ -102,6 +103,82 @@ end
     e = interpret(p, ones(3), 3)
     run = device_run(p, (ones(3), 3), e)
     @test run.number == 0 && run.results == (e.x, e.total) && run.bytes == 0
+end
+
+# A callee that writes into its argument writes into a copy: later steps, slices
+# and cells read the value as it was.
+@traceable raised(x, by) = (x[1] = x[1] + by; sum(x))
+@traceable raised_by_first(v, w) = raised(w, v[1])
+@kernel raised_cells(x::Vector{Float64}) = begin
+    y::Vector{Float64} = plate(x, Ref(x)) do xi, xs
+        raised(xs, xi)
+    end
+    s::Float64 = sum(y)
+end
+@testset "a callee that writes into its argument" begin
+    V, M = Vector{Float64}, Matrix{Float64}
+    x, m, w = [3.0, 1.0, 2.0], [1.0 3.0; 2.0 4.0], [1.0, 10.0]
+    total, plus = FunctionCallee(:sum, sum), FunctionCallee(:plus, +)
+    called = Procedure(:called; inputs = [:x => V, :by => Float64], outputs = :u,
+        body = [Call(:s, FunctionCallee(:raised, raised), (:x, :by)), Call(:t, total, :x), Call(:u, plus, (:s, :t))])
+    mapped = Procedure(:mapped; inputs = [:m => M, :w => V], outputs = :t,
+        body = [Call(:r, Mapped(FunctionCallee(:raised_by_first, raised_by_first); mapped = (true, false)), (:m, :w)), Call(:t, total, :r)])
+    cells = Procedure(:cells; inputs = [:x => V], outputs = :s, body = [Call(:s, KernelCallee(raised_cells), :x)])
+    for (p, arguments, expected) in ((called, (x, 100.0), 112.0), (mapped, (m, w), 26.0), (cells, (x,), 24.0))
+        run = device_run(p, arguments, interpret(p, arguments...))
+        @test interpret(p, arguments...) == expected && run.results == (expected,)
+        @test run.number == 0 && run.bytes == 0
+    end
+end
+
+# The same where the device form does not call the function as it is: with code for the
+# arena, on Julia's own arrays, on arrays kept for it, and for a list of arrays.
+@traceable raised_and_doubled(x, by) = (x[1] = x[1] + by; y = [2v for v in x]; sum(y))
+raised_vector!(x::Vector{Float64}, by) = (x[1] += by; sum(x))
+@traceable raised_first_row(rows, by) = (rows[1][1] = rows[1][1] + by; sum(rows[1]))
+@kernel raised_in_kernel(x::Vector{Float64}, by::Float64) = begin
+    a::Float64 = raised_and_doubled(x, by)
+    b::Float64 = sum(x)
+    s::Float64 = a + b
+end
+@testset "a callee that writes into its argument, called in another way" begin
+    V = Vector{Float64}
+    total, plus, x = FunctionCallee(:sum, sum), FunctionCallee(:plus, +), [3.0, 1.0, 2.0]
+    after(c) = Procedure(:after; inputs = [:x => V, :by => Float64], outputs = :u,
+        body = [Call(:s, c, (:x, :by)), Call(:t, total, :x), Call(:u, plus, (:s, :t))])
+    open = External(:raised; inputs = (V, Float64), outputs = (Float64,))
+    for (name, c, externals, expected) in (
+            ("code for the arena", FunctionCallee(:raised_and_doubled, raised_and_doubled), (;), 218.0),
+            ("a kernel that calls it", KernelCallee(raised_in_kernel), (;), 224.0),
+            ("a function of an `Array`", FunctionCallee(:raised_vector!, raised_vector!), (;), 112.0),
+            ("an open call of one", open, (; raised = raised_vector!), 112.0),
+            ("`OnArrays`", open, (; raised = OnArrays(raised_vector!, [0.0], 0.0)), 112.0))
+        @testset "$name" begin
+            given = copy(x)
+            @test interpret(after(c), given, 100.0; externals = map(f -> f isa OnArrays ? f.f : f, externals)) == expected && given == x
+            single = prepare_single(after(c); externals)
+            @test (single(given, 100.0), single(given, 100.0)) == (expected, expected) && given == x
+            # An array that all slots share is given to such a function as it is.
+            sums, m = zeros(2), prepare_device(after(c), 2; externals, storage = Dict(Float64 => 100, Int => 20, Bool => 20))
+            @test launch!(m, fill(-1, 2), (sums,), (Shared(given), [100.0, 100.0])) == [0, 0]
+            @test sums == [expected, expected] && given == x
+            # With its arrays kept for it, a method for one item does not need Julia's own.
+            c === open && @test endswith(sprint(show, single), "copies the arrays for `raised_vector!`")
+        end
+    end
+    rows = [[3.0, 1.0], [2.0]]
+    lists = Procedure(:lists; inputs = [:x => V, :by => Float64], outputs = :u, body = [
+        Call(:rows, FunctionCallee(:halves, x -> [[x[1], x[2]], [x[3]]]; outputs = 1), :x),
+        Call(:s, FunctionCallee(:raised_first_row, raised_first_row), (:rows, :by)),
+        Call(:t, FunctionCallee(:first_row, rows -> sum(rows[1])), :rows), Call(:u, plus, (:s, :t))])
+    @test interpret(lists, x, 100.0) == 108.0 && prepare_single(lists)(x, 100.0) == 108.0
+    numbers = zeros(Int, 16)
+    arena = D.Arena((zeros(200), zeros(Int, 20), zeros(Bool, 20)), D.OwnCounters{false}(pointer(numbers), 4), 1, 1)
+    list = D._stored_list(arena, Float64, rows)
+    own = GC.@preserve numbers ReactiveKernels._owned_copy(list)
+    @test typeof(own) === typeof(list) && own.arena === list.arena && own.entries.before != list.entries.before
+    own[1][1] = 7.0
+    @test [collect(own[k]) for k in 1:2] == [[7.0, 1.0], [2.0]] && [collect(list[k]) for k in 1:2] == rows
 end
 
 @testset "a mapped callee, a tuple of arrays and an assignment" begin

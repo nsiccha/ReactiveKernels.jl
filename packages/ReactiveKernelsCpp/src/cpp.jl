@@ -528,6 +528,10 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         push!(ctx.ownership.fresh, code)
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.built &&
         push!(ctx.ownership.built, code)
+    if T <: Array && isempty(child.returns)
+        origin = _cpp_array_origin(child, value.code)
+        origin === nothing || (ctx.ownership.views.origins[code] = origin)
+    end
     _CppValue(code, T, owned, isempty(child.returns) ? _cpp_char_literal(value) : nothing)
 end
 
@@ -717,7 +721,7 @@ end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
 function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, built = false, returned = ())
-    (; writes, copies) = _cpp_function_views(ctx, params, returned)
+    (; writes, copies, forwarded) = _cpp_function_views(ctx, params, returned)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
     body = join("  " .* _cpp_with_rule_slots([_cpp_error_check(returned); lines]), "\n")
@@ -726,7 +730,7 @@ function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, buil
     name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
     helpers.functions[length(helpers.definitions)] = name
     _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
-    (; name, T, owned, fresh, built, writes, copies)
+    (; name, T, owned, fresh, built, writes, copies, forwarded)
 end
 # A call reads each argument once: a local holding storage alone stops
 # expiring there (`_cpp_pass_storage!`), and the function the signature chose
@@ -759,6 +763,12 @@ function _cpp_called(ctx, called, parameters)
     called.T === Nothing && return _cpp_effects!(ctx, _CppValue(code, Nothing))
     called.fresh && push!(ctx.ownership.fresh, code)
     called.built && push!(ctx.ownership.built, code)
+    if called.forwarded !== nothing
+        # Forward a known binding only. Repeating the same call text with
+        # an allocating argument evaluates that argument afresh each time.
+        origin = _cpp_array_origin(ctx, parameters[called.forwarded].code)
+        origin === nothing || (ctx.ownership.views.origins[code] = origin)
+    end
     _CppValue(code, called.T, called.owned)
 end
 # Only storage passes, so a scalar's call is one signature however it is read.
@@ -2058,6 +2068,11 @@ function _cpp_loop_signature(ex)
     (ex.head, ex.args[1], line === nothing ? nothing : body.args[line])
 end
 function _cpp_loop!(lower_once, ctx, ex)
+    # A comparison can precede the assignment whose result it reads on
+    # the next iteration. Discard such identities before lowering the body.
+    for code in _cpp_loop_roots(ctx, ex)
+        delete!(ctx.ownership.views.origins, code)
+    end
     loops = ctx.ownership.loops
     block(lowered) = (lowered isa Tuple ? last(lowered) : lowered).lines
     leaves = _cpp_leaves_loop(ex.args[2])
@@ -3643,7 +3658,9 @@ function _cpp_call(ctx, f, args)
         isempty(args) && _cpp_error(ctx, "the kernel `", f, "` called with no arguments is a ",
                                     "graph view, not a value")
         # One plan per kernel and emission, so every call of it calls one function.
-        return _cpp_plan_call(ctx, get!(() -> plan(f), ctx.helpers.cache, (:kernel_plan, _CppSame(f))), args)
+        return _cpp_plan_call(ctx, _cpp_called_plan(ctx, f), args)
+    elseif f === _owned_here
+        return only(args)
     elseif f === rk_ode_rk45_tol
         return _cpp_ode_rk45(ctx, args)
     elseif f === rk_ode_bdf_tol
@@ -3808,6 +3825,7 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
         # these argument types call natively. Julia selects the method of a
         # keyword call by its positional argument types alone.
         source === nothing && (source = _provided_source(f, argtypes))
+        source === nothing && f === _owned_copy && (source = _owned_copy_source(only(argtypes)))
     end
     lowered = source === nothing && isempty(kw) && all(T -> T isa Type, argtypes) &&
         (source = _cpp_lowered_source(ctx, f, argtypes)) !== nothing
@@ -4723,7 +4741,7 @@ end
 function _cpp_callee_object_fields(ctx, f, j)
     f isa _KernelSourceOp && return _cpp_source_op_field_keys(ctx, f, f.source, j)
     f isa _KernelPreparedChild && (f = f.kernel)
-    p = f isa KernelSpec ? get!(() -> plan(f), ctx.helpers.cache, (:kernel_plan, _CppSame(f))) :
+    p = f isa KernelSpec ? _cpp_called_plan(ctx, f) :
         f isa PreparedKernel && f.plan !== _EXECUTION_PLAN ? f.plan : nothing
     p isa Plan && 1 <= j <= length(p.have) || return nothing
     get(_cpp_plan_field_keys(ctx, p), canon_id(p.graph, p.have[j].id), nothing)
@@ -4746,6 +4764,10 @@ function _cpp_callee_fields(ctx, mod, captures)
         _cpp_callee_object_fields(ctx, callee, j)
     end
 end
+# The plan of a kernel that a source calls. The arrays it is given are the
+# caller's, so a call in it that writes into one gets a copy, as in Julia.
+_cpp_called_plan(ctx, f::KernelSpec) =
+    get!(() -> _owned_inputs(plan(f)), ctx.helpers.cache, (:kernel_plan, _CppSame(f)))
 function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
     # A cell that writes the locals its loop holds is emitted in that loop.
     if _cpp_is_portable(ctx) && first_cell === nothing
@@ -5270,6 +5292,9 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     input_types = types === nothing ? Any[valtype(v) for v in p.have] :
         types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
+    # A call that writes into an array of another statement gets a copy, as in
+    # Julia. A write into an input is refused where it is translated.
+    p = _owned_inputs(p; have_types = input_types, inputs = false)
     p = _hoist_plan_plates(p, input_types;
         output_allowed = T -> T in _CPP_SCALAR_TYPES,
         shared_input = (j, atomic, T) -> _cpp_plate_shares(T, j in atomic))
@@ -5293,6 +5318,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
                         "std::invalid_argument(\"RK input vector\")")
             _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(W)) * "> " * n * "{" * n * "_data, " * n * "_size};")
             push!(ctx.ownership.views.pointers, n)
+            ctx.ownership.views.origins[n] = _CppArrayOrigin(n, false)
         elseif W <: Union{AbstractFloat,Integer,Bool}
             push!(args, _cpp_type(W) * " " * n)
         else

@@ -56,6 +56,7 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _median_of_floats, _median_of_integers, _native_broadcast_materialize, _native_broadcasted,
     _native_exp, _native_hcat, _native_mul, _native_vcat, _nested_loop_iterations,
     _NO_IDENTITY_MATRIX, _NO_KERNEL_SOURCE, _one_part_cell_form, _only_indexed, _partial_split,
+    _owned_copy, _owned_copy_source, _owned_here, _owned_inputs,
     _partial_subplan, _partition_order, _PartitionCells, _PartitionLabel, _PartitionLane,
     _PartitionLanes, _PartitionOrder, _PartitionTable, _plate_contract_argument_type,
     _pointwise_cell_form, _provided_source, _quantile_of, _quantile_types, _quantiles_of,

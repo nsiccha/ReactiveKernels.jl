@@ -167,7 +167,7 @@ ha_keep(x)::Float64 = (push!(HA_KEPT, x); 0.0)
     a[1] += ha_keep(a)
     (a, b)
 end
-# A store into an input is the caller's to see.
+# A store into an input stays in the call: the caller's array keeps its values.
 @traceable function ha_store_input(x)
     a, b = zeros(length(x)), zeros(length(x))
     for i in 1:length(x)
@@ -346,7 +346,7 @@ ha_nodes(ex) = ex isa Expr ? 1 + sum(ha_nodes, ex.args; init = 0) : 1
         k = prepare_nonallocating(HA_STORING, copy(x))
         given = copy(x)
         @test k(given) == (x, ones(3))
-        @test iszero(given)
+        @test given == x
         @test k(copy(2x)) == (2x, ones(3))
     end
 
@@ -472,7 +472,7 @@ end
     body = Expr(:block, :(y = $(nested(step))), :(z = $(nested(:y))), nested(:(z[1] = 1.0)))
     buffers = ReactiveKernels._ad_na_buffers(body, length(ops))
     @test buffers == Dict(:y => Set([2999]), :z => Set([2999]))
-    @test ReactiveKernels._ad_na_stored!(Set{Int}(), buffers, body, ops) == Set([2999])
+    @test ReactiveKernels._ad_na_stored!(Set{Int}(), buffers, body, ops, Dict{Any,Any}()) == Set([2999])
 end
 
 # `zeros` and `ones` with the element type named: read only, in a kernel, and

@@ -19,17 +19,34 @@ const out = (x) => process.stdout.write(JSON.stringify(x) + "\n");
 // `cols`, which crosses JSON as `{ __cols: n }`. A complex number is `{ re, im }`.
 // A 64-bit BigInt (e.g. from `random_fold` or a 64-bit seed) crosses JSON as
 // `{ __bigint: "<decimal>" }`.
-const decode = (x) => typeof x === "string" ?
-  (x === "NaN" ? NaN : x === "Infinity" ? Infinity : x === "-Infinity" ? -Infinity : x === "-0" ? -0 : x) :
-  Array.isArray(x) ? x.map(decode) :
-  x !== null && typeof x === "object" && Object.keys(x).length === 1 && Number.isInteger(x.__cols) ?
-    Object.assign([], { cols: x.__cols }) :
-  x !== null && typeof x === "object" && Object.keys(x).length === 1 && typeof x.__bigint === "string" ?
-    BigInt(x.__bigint) :
-  x !== null && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, decode(v)])) : x;
+const floats = new Float64Array(1), bits = new BigUint64Array(floats.buffer);
+function decode(x, arrays, type) {
+  if (typeof x === "string") {
+    return x === "Infinity" ? Infinity : x === "-Infinity" ? -Infinity : x === "-0" ? -0 : x;
+  }
+  if (x === null || typeof x !== "object") return x;
+  if (typeof x.__nan === "string") { bits[0] = BigInt(x.__nan); return floats[0]; }
+  if (Number.isInteger(x.__ref)) return arrays[x.__ref];
+  if (Number.isInteger(x.__array)) {
+    const a = decode(x.items, arrays, type);
+    arrays[x.__array] = a;
+    return a;
+  }
+  if (Number.isInteger(x.__cols)) return Object.assign([], { cols: x.__cols });
+  if (typeof x.__bigint === "string") return BigInt(x.__bigint);
+  if (Array.isArray(x)) {
+    const inner = type.startsWith("Vector{") ? type.slice(7, -1) :
+      type.startsWith("Matrix{") ? "Vector" + type.slice(6) : "";
+    const a = x.map(v => decode(v, arrays, inner));
+    return vectors === "float64array" && /^Vector\{(Float64|Int64)\}$/.test(type) &&
+      a.every(v => typeof v === "number") ? Float64Array.from(a) : a;
+  }
+  return Object.fromEntries(Object.entries(x).map(([k, v]) => [k, decode(v, arrays, "")]));
+}
+function encodeNaN(x) { floats[0] = x; return "NaN:" + bits[0]; }
 const encode = (x) => typeof x === "bigint" ? { __bigint: x.toString() } :
   typeof x === "number" ?
-  (Number.isNaN(x) ? "NaN" : x === Infinity ? "Infinity" : x === -Infinity ? "-Infinity" : Object.is(x, -0) ? "-0" : x) :
+  (Number.isNaN(x) ? encodeNaN(x) : x === Infinity ? "Infinity" : x === -Infinity ? "-Infinity" : Object.is(x, -0) ? "-0" : x) :
   Array.isArray(x) && x.length === 0 && Number.isInteger(x.cols) && x.cols > 0 ? { __cols: x.cols } :
   Array.isArray(x) || ArrayBuffer.isView(x) ? Array.from(x, encode) :
   x !== null && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, encode(v)])) :
@@ -48,17 +65,9 @@ if (typeof m[entry] !== "function") {
   process.exit(0);
 }
 const inputs = Array.isArray(m.INPUTS) ? m.INPUTS : [];
-function inputVector(a, type) {
-  if (vectors !== "float64array" || !Array.isArray(a)) return a;
-  if (/^Vector\{(Float64|Int64)\}$/.test(type)) return a.every((v) => typeof v === "number") ? Float64Array.from(a) : a;
-  if (type.startsWith("Vector{") && type.endsWith("}"))
-    return a.map((x) => inputVector(x, type.slice(7, -1)));
-  if (/^Matrix\{(Float64|Int64)\}$/.test(type))
-    return Object.assign(a.map((r) => Float64Array.from(r)), a.length === 0 ? { cols: a.cols } : {});
-  return a;
-}
 const results = cases.map((raw) => {
-  const args = raw.map(decode).map((a, i) => inputVector(a, inputs[i]?.type ?? ""));
+  const arrays = [];
+  const args = raw.map((x, i) => decode(x, arrays, inputs[i]?.type ?? ""));
   const before = JSON.stringify(encode(args));
   let r;
   try {
@@ -80,17 +89,27 @@ function _js_run_json(x::Integer)
         throw(ArgumentError("js_run: the integer $x is not exact as a JavaScript number"))
     string(x)
 end
-_js_run_json(x::AbstractFloat) = isnan(x) ? "\"NaN\"" : isinf(x) ? (x > 0 ? "\"Infinity\"" : "\"-Infinity\"") :
+_js_run_json(x::AbstractFloat) = isnan(x) ? "{\"__nan\":\"$(reinterpret(UInt64, Float64(x)))\"}" :
+    isinf(x) ? (x > 0 ? "\"Infinity\"" : "\"-Infinity\"") :
     iszero(x) && signbit(x) ? "\"-0\"" : repr(Float64(x))
 _js_run_json(x::Complex) = "{\"re\":" * _js_run_json(float(real(x))) * ",\"im\":" * _js_run_json(float(imag(x))) * "}"
-_js_run_json(x::AbstractVector) = "[" * join(map(_js_run_json, x), ",") * "]"
-# A matrix as an array of rows; one without rows as its column count.
-_js_run_json(x::AbstractMatrix) = size(x, 1) == 0 && size(x, 2) > 0 ? "{\"__cols\":" * string(size(x, 2)) * "}" :
-    "[" * join((_js_run_json(collect(r)) for r in eachrow(x)), ",") * "]"
-_js_run_json(x::Union{Tuple,AbstractString,Symbol}) = x isa Tuple ? _js_run_json(collect(Any, x)) :
-    "\"" * escape_string(String(x)) * "\""
+_js_run_json(x::Union{AbstractString,Symbol}) = "\"" * escape_string(String(x)) * "\""
 _js_run_json(x) = throw(ArgumentError(
     "js_run: an argument of type $(typeof(x)) has no JavaScript form; arguments are numbers, Booleans, complex numbers and vectors of them"))
+
+# JSON alone would turn two references to one input into two copies. Number
+# the arrays in each call, including rows shared across ragged inputs.
+_js_run_input(x, arrays) = _js_run_json(x)
+_js_run_items(xs, arrays) = "[" * join((_js_run_input(x, arrays) for x in xs), ",") * "]"
+_js_run_input(x::Tuple, arrays) = _js_run_items(x, arrays)
+function _js_run_input(x::Union{AbstractVector,AbstractMatrix}, arrays)
+    haskey(arrays, x) && return "{\"__ref\":$(arrays[x])}"
+    id = arrays[x] = length(arrays)
+    items = x isa AbstractVector ? _js_run_items(x, arrays) :
+        size(x, 1) == 0 ? "{\"__cols\":$(size(x, 2))}" :
+        "[" * join((_js_run_items(r, arrays) for r in eachrow(x)), ",") * "]"
+    "{\"__array\":$id,\"items\":$items}"
+end
 
 """
     js_run(source, entry, cases; node, vectors = :array, timeout = 60) -> Vector{JSOutcome}
@@ -105,7 +124,8 @@ Arguments are `Float64`, `Int64` and `Bool` values and nested vectors of them, a
 nonfinite numbers and `-0.0` (a `BigInt` crosses as a JavaScript `BigInt`, for
 64-bit random keys beyond `2^53`, and a `BigInt` returned from `random_fold`
 decodes back to `Int64`); they are copied, so the caller's arrays are never
-changed. `vectors = :float64array` passes `Vector{Float64}` and
+changed. Repeated references to an array within a case share that copy.
+`vectors = :float64array` passes `Vector{Float64}` and
 `Vector{Int64}` inputs (including nested leaves) as `Float64Array`s. A call that
 throws inside the module is reported in its outcome; `js_run` throws a
 [`JSRunError`](@ref ReactiveKernels.JSRunError) only when the run itself
@@ -128,7 +148,7 @@ function Emission.emission(::JSTarget, ::typeof(js_run), source::AbstractString,
         "Node.js is not available: put `node` on the PATH, set ENV[\"RK_JS_NODE\"], or pass `node`"))
     cmd = node isa Cmd ? node : `$node`
     payload = "{\"entry\":" * _js_run_json(String(entry)) * ",\"vectors\":\"" * String(vectors) *
-              "\",\"cases\":[" * join((_js_run_json(Tuple(c)) for c in cases), ",") * "]}"
+              "\",\"cases\":[" * join((_js_run_items(c, IdDict{Any,Int}()) for c in cases), ",") * "]}"
     stdout_text, stderr_text = mktempdir() do dir
         modpath = joinpath(dir, "module.mjs")
         driver = joinpath(dir, "driver.mjs")
@@ -221,7 +241,8 @@ _js_run_shape(returns, x, types) = _js_run_value(nothing, x)
 _js_run_keys(d::Dict) = get(d, :__order, collect(keys(d)))
 
 _js_run_number(x::Real) = Float64(x)
-_js_run_number(x::String) = x == "NaN" ? NaN : x == "Infinity" ? Inf : x == "-Infinity" ? -Inf :
+_js_run_number(x::String) = startswith(x, "NaN:") ? reinterpret(Float64, parse(UInt64, x[5:end])) :
+    x == "Infinity" ? Inf : x == "-Infinity" ? -Inf :
     x == "-0" ? -0.0 : throw(JSRunError("the module returned the string $(repr(x)) where a number was expected"))
 _js_run_value(::Type{Float64}, x) = _js_run_number(x)
 _js_run_value(::Type{String}, x::String) = x
