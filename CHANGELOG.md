@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.367
+
+- **Fixed, wrong results:** a sum over a plate whose cells share a factor throws where a line
+  of a block in the cell throws, as the kernel does without `simplify`. In the cell
+  `begin t = sqrt(yi * a); yi * b end` nothing reads `t`, and in
+  `begin t = sqrt(yi * a); b * (yi > 0 ? t : 0.0) end` only some cells read it. The kernel
+  computes the line for every cell and throws a `DomainError` for a negative `yi`. The sum
+  computed it only where it was read, or not at all, and returned a number. The same holds
+  for a line that all cells share, such as `t = sqrt(a)`, for a line that is read only behind
+  a condition on shared values (`(s == 0 && t > 1) ? 1.0 : b`), and for a line that only
+  gives a statement of the cell another name (`let t = x`), as an inlined recipe binds its
+  arguments. A line that cannot throw costs nothing: Julia removes it. A statement of the
+  cell itself that nothing reads is a recipe that nobody computes, with and without
+  `simplify`; that is unchanged.
+- **Fixed, wrong results:** a sum over a plate whose cells share a factor reads the new value
+  of a name that an arm of the cell sets again. In
+  the cell `begin t = yi; u = if yi > 0; t = 2.0 * yi; t * a else 0.0 end; b * (t + u) end`
+  the sum went on with the first `t` behind the `if`: 1.5 where 1.875 is right, for
+  `y = [0.5, 1.0]`, `a = 1.5`, `b = 0.25`. Such a cell keeps its own loop now.
+
 ## 0.2.366
 
 - **Fixed, wrong results:** a native kernel leaves its inputs as they are where a
