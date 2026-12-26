@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.10
+
+- **New:** `hmm_logdensity` and `hmm_log_weights_logdensity` in a plate
+  can share one transition matrix across nonempty series of different
+  lengths. Each series starts with the supplied initial weights.
+
 ## 0.1.9
 
 - **New:** a plate cell with a scan can read its own vector of positions
