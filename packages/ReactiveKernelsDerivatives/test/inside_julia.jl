@@ -52,6 +52,7 @@ const RUN = [
     :(Base._mapreduce(::typeof(half), op, ::IndexLinear, ::Vector{Float64}, others::Mine...) = 7.0) => :(sum(half, q)),
     :(Base.mapreduce(::typeof(identity), ::typeof(Base.add_sum), ::Matrix{Float64}) = 50.0) => :(sum(q * q')),
     :(Base._mapreduce(::typeof(identity), ::typeof(max), ::IndexLinear, ::Vector{Float64}) = 50.0) => :(maximum(q)),
+    :(Base.reduce(::typeof(hcat), X::typeof(eachcol(zeros(2, 2)))) = 7 .* parent(X)) => :(sum(reduce(hcat, eachcol(q * q')))),
     :(Base._mapreduce_dim(::typeof(identity), op, ::Base._InitialValue, ::Matrix{Float64}, ::Int) = [50.0 50.0]) => :(sum(sum(q * q'; dims = 1))),
     :(Base._mapreduce_dim(::typeof(half), op, ::Base._InitialValue, ::Matrix{Float64}, ::Int) = [50.0 50.0]) => :(sum(sum(half, q * q'; dims = 1))),
     :(Base.mapfoldl_impl(::typeof(half), op, ::Base._InitialValue, ::Tuple{Float64,Float64}) = 50.0) => :(sum(half, (q[1], q[2]))),
@@ -77,7 +78,8 @@ end
         :(Base._mapreduce(::typeof(identity), ::typeof(Base.add_sum), ::IndexLinear, ::Vector{Mine}) = Mine(7.0)) => :(sum(q) + sum(half, q)),
         # What adds up has the array last.
         :(Base.count(::Matrix{Float64}, k::Bool) = 7) => :(sum(q * q' .* q[1]) + maximum(q * q') + sum(half, q * q')),
-        :(Base.sum(::Vector{Float64}, k::Bool, others::Bool...) = 7.0) => :(sum(q) + sum(half.(q)))]
+        :(Base.sum(::Vector{Float64}, k::Bool, others::Bool...) = 7.0) => :(sum(q) + sum(half.(q))),
+        :(Base.reduce(::typeof(hcat), X::typeof(eachrow(zeros(2, 2)))) = 7 .* parent(X)) => :(sum(reduce(hcat, eachcol(q * q'))))]
     plain, kernel = with_call(call)
     before = value(plain)
     beside(defined_in(plain, method)) do
