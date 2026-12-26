@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3
+
+- `cpp_source` refuses a helper that calls itself until a value ends it, with an error
+  that names the helper. It overflowed the stack, or did not return where an argument's
+  type grows at every call. This needs ReactiveKernels 0.2.352.
+
 ## 0.1.2
 
 - The C++ generator's files are in this package now: `cpp_source` and its
