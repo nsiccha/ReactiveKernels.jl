@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.11
+
+- **Fixed:** `vcat(vcat.(a), d)` joins the singleton vectors made from
+  real numbers in `a` to the vectors of `d`, even when their lengths differ.
+  The same join used to require passing the singletons as data.
+
 ## 0.1.10
 
 - **New:** `hmm_logdensity` and `hmm_log_weights_logdensity` in a plate

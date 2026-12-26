@@ -250,6 +250,9 @@ The order must take every vector exactly once, for the same reason as above. A p
 can iterate the order too, as in `plate(i) do j; sum(y[j]); end`. One text serves
 every order. `vcat` joins vectors of vectors of one element type.
 
+`vcat(vcat.(a), d)` puts each real in `a` in its own vector before the
+vectors of `d`. For pairs use `vcat.(a, 1 .- a)` in place of `vcat.(a)`.
+
 ## Gather positions from shared or packed vectors
 
 Pass the original integer vectors to `flatppl_source` and pack them

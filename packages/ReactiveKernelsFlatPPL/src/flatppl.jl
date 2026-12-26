@@ -1822,6 +1822,18 @@ struct CellSeries <: CellOperand
     width::Int
     fields::Union{Nothing,Tuple}
 end
+
+# A dotted call such as vcat.(a) gives one real vector per row. When vcat
+# joins columns, give those rows the same boundaries as other equal blocks.
+# A named scan returns records, which cannot join a column of real vectors.
+is_cell_column(x::CellSeries) = x.fields === nothing
+function cell_values!(ctx, x::CellSeries)
+    segments = equal_segments!(ctx)
+    record = "$segments(lengthof($x), lengthof($x[1]))"
+    layout = CellLayout(record, fill(x.width, x.n), false, true)
+    CellValues("joinblocks($x)", layout, x.n, false)
+end
+
 # A column of index vectors. The bounds hold for every entry of every
 # block, so they also hold after a cell chooses its block by position.
 struct IndexSeries <: CellOperand
@@ -2477,7 +2489,8 @@ return one small vector per row, such as `vcat.(1 .- w, w)`, for a plate to take
 per cell. An inner plate can step through its cell's vector `v` over `1:length(v)`
 or `2:length(v)`, and `v[2:length(v)]` takes the entries of such a range. Whole
 vectors can be taken in another order, `c[i]`, each of
-them once, and joined with `vcat(c, d)`. For a plate
+them once, and joined with `vcat(c, d)`. For example, `vcat(vcat.(a), d)`
+puts each real number in `a` in its own vector before the vectors of `d`. For a plate
 of local gathers from packed vector blocks, bind the integer index
 column with `flatppl_segments` too. Every index cell must be nonempty.
 A vector result from each such cell is concatenated in cell order.

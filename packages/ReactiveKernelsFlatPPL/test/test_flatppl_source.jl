@@ -5412,6 +5412,29 @@ end
         sum(s)
     end
 end
+@kernel joined_singletons(a::V, y::Vector{V}) = begin
+    c = vcat.(a)
+    d = plate(y) do v
+        v .+ 0.4
+    end
+    e = vcat(c, d)
+    out = plate(e) do v
+        sum(v)
+    end
+end
+@kernel joined_pairs(a::V, y::Vector{V}, i::VI) = begin
+    c = vcat.(a, 1 .- a)
+    e = vcat(y, c)
+    f = e[i]
+    out = plate(f) do v
+        sum(v .* v)
+    end
+end
+@kernel joined_rows(a::V, b::V) = begin
+    c = vcat.(a, 1 .- a)
+    d = vcat.(b)
+    out = vcat(c, d)
+end
 @kernel joined_with_numbers(b::V, y::Vector{V}) = begin
     e = vcat(y, [b])
     out = plate(e) do v
@@ -5433,6 +5456,17 @@ end
     src = check(joined_then_ordered, (; b=[0.5, 1.5], y=series(2, 3), z=series(1, 4), i=[3, 1, 4, 2]))
     @test check(joined_then_ordered, (; b=[0.5], y=series(2), z=series(2), i=[2, 1])).text == src.text
     @test_throws ArgumentError emit(joined_with_numbers, (; b=[0.5], y=series(2)))
+end
+
+@testset "Join computed rows to other columns" begin
+    data = (; a=[0.1, 0.2], y=[[1.0, 2.0, 3.0], [4.0]])
+    src = check(joined_singletons, data)
+    @test native(joined_singletons, data) ≈ [0.1, 0.2, 7.2, 4.4]
+    @test check(joined_singletons, (; a=[0.6], y=series(0, 2, 4))).text == src.text
+    src = check(joined_pairs, (; data..., i=[3, 1, 4, 2]))
+    @test check(joined_pairs, (; a=[0.6], y=series(2, 0), i=[2, 3, 1])).text == src.text
+    src = check(joined_rows, (; a=[0.1, 0.2], b=[0.5]))
+    @test check(joined_rows, (; a=[0.6], b=[0.4, 0.3, 0.7])).text == src.text
 end
 
 end
