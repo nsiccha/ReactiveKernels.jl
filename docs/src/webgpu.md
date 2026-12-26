@@ -11,7 +11,7 @@ Use it to simulate many items at once in a browser. It has only 32-bit numbers. 
 One compartment with absorption, read at several times:
 
 ```@example webgpu
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsWGSL
 
 @kernel concentration(ka::Float64, ke::Float64, v::Float64, times::Vector{Float64}) = begin
     curve = ka / (v * (ka - ke)) .* (exp.(-ke .* times) .- exp.(-ka .* times))

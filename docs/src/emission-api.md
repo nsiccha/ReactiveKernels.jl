@@ -1,6 +1,6 @@
 # Source target API
 
-What the source targets (JAX, C++, JavaScript, FlatPPL) share, and what the
+What the source targets (JAX, C++, JavaScript, WebGPU, FlatPPL) share, and what the
 core asks of a target. It is for those who write a target; to emit code, start
 with the [source guides](jax.md).
 

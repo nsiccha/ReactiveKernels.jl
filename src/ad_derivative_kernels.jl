@@ -132,8 +132,10 @@ end
 end
 
 # A call's active values, the point the backend differentiates at, the
-# constant contexts and the callable for these operands.
-@inline function _ad_kernel_operands(g::ADDerivativeKernel{M,A,I,P}, args::Tuple) where {M,A,I,P}
+# constant contexts and the callable for these operands. An array in the storage of
+# a method's item becomes one of its own (`procedure_device_derivatives.jl`).
+@inline function _ad_kernel_operands(g::ADDerivativeKernel{M,A,I,P}, given::Tuple) where {M,A,I,P}
+    args = _ad_without_slot_arrays(given)
     active = _ad_separate_leaves(_ad_active_arguments(args, Val(I)))
     _ad_differentiable_value(active) || _ad_kernel_active_error(g, active)
     operands = (_ad_box_plan(_ad_replace_active(args, Val(I), active), Val(P))...,
@@ -152,6 +154,19 @@ end
     isempty(packed) && return :call
     :(_ADPackedOperandsCall{$packed,C}(call))
 end
+
+# Every member's call of the backend: `derivative`, a function of
+# DifferentiationInterface, on the adapter `call`. The type-stability check of a
+# kernel that calls a member ends here, as `prepare_ad` ends at the program it
+# hands to the backend. What the backend does to compile, look up and call a
+# derivative is its own code, which a kernel's author cannot change, and Enzyme
+# compiles through a call it dispatches on purpose: checked, it refused every
+# kernel with a gradient in it at `type_stability = :error`. The constructor has
+# checked the differentiated program, and a result whose type is not inferred
+# is still reported where the member reads it.
+@inline _ad_backend_call(derivative::D, call::C, operands::Vararg{Any,N}) where {D,C,N} =
+    derivative(call, operands...)
+_code_boundary_calls(::Type{typeof(_ad_backend_call)}, ci, statement) = ()
 
 _ad_kernel_primal(call, point, contexts) =
     call(point, map(DifferentiationInterface.unwrap, contexts)...)
@@ -230,7 +245,7 @@ ad_value_and_pushforward_kernel(spec::KernelSpec,
 function (g::ADDerivativeKernel{:pushforward,A})(args::Vararg{Any,N}) where {A,N}
     N == g.inputs + 1 || _ad_kernel_arguments_error(g, N)
     active, point, contexts, call = _ad_kernel_operands(g, Base.front(args))
-    direction = _ad_kernel_direction(Val(A), active, last(args))
+    direction = _ad_kernel_direction(Val(A), active, only(_ad_without_slot_arrays((last(args),))))
     # The point's scalars are references in a tuple of active ports, and so
     # are the direction's.
     A isa Symbol || (direction = map(_ad_active_point_component, direction))
@@ -238,7 +253,7 @@ function (g::ADDerivativeKernel{:pushforward,A})(args::Vararg{Any,N}) where {A,N
 end
 
 function _ad_kernel_pushforward(adapter, call, backend, point, direction, contexts)
-    value, tangents = DifferentiationInterface.value_and_pushforward(
+    value, tangents = _ad_backend_call(DifferentiationInterface.value_and_pushforward,
         call, backend, point, (direction,), contexts...)
     value, only(tangents)
 end
@@ -342,13 +357,13 @@ function (g::ADDerivativeKernel{:pullback})(args::Vararg{Any,N}) where {N}
     N == g.inputs + 1 || _ad_kernel_arguments_error(g, N)
     _, point, contexts, call = _ad_kernel_operands(g, Base.front(args))
     value = _ad_kernel_primal(call, point, contexts)
-    cotangent = _ad_like_value(value, last(args), "the cotangent of :$(g.want)")
+    cotangent = _ad_like_value(value, only(_ad_without_slot_arrays((last(args),))), "the cotangent of :$(g.want)")
     value, _ad_kernel_result(g, point,
         _ad_kernel_pullback(g.call, call, g.backend, point, cotangent, contexts))
 end
 
 _ad_kernel_pullback(adapter, call, backend, point, cotangent, contexts) =
-    DifferentiationInterface.gradient(_ADSeededCall{false,typeof(call)}(call), backend, point,
-                                      _ad_seeded_contexts(contexts, cotangent)...)
+    _ad_backend_call(DifferentiationInterface.gradient, _ADSeededCall{false,typeof(call)}(call),
+        backend, point, _ad_seeded_contexts(contexts, cotangent)...)
 _ad_kernel_pullback(::_ADConstantCall, call, backend, point, cotangent, contexts) =
     _ad_zero_cotangent(point)

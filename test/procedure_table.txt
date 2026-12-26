@@ -1,20 +1,20 @@
-order of transforms                    procedures  refused  runs  julia  jax
-none                                   19          0        73    same   same
-in place                               19          0        73    same   same
-cut                                    32          0        383   same   same
-cut, in place                          32          0        383   same   same
-cut, cut                               21          0        419   same   same
-batched                                19          0        21    same   same, 1 not printed
-batched, in place                      19          0        21    same   same, 1 not printed
-cut, batched                           32          0        88    same   same, 3 not printed
-cut, batched, in place                 32          0        88    same   same, 3 not printed
-together                               19          0        73    same   same
-together, in place                     19          0        73    same   same
-cut, together, in place                32          0        383   same   same
-together, batched, in place            19          0        21    same   same, 1 not printed
-cut, together, batched, in place       32          0        88    same   same, 3 not printed
-cut, cut, together, batched, in place  21          0        116   same   same, 3 not printed
-in place, cut                          20          12       246   same   same
-in place, together                     12          7        49    same   same
-in place, batched                      12          7        12    same   same
-batched, cut                           0           32       0     -      -
+order of transforms                    procedures  refused  runs  julia  jax                  cpp                  no allocation
+none                                   19          0        73    same   same                 same                 not run
+in place                               19          0        73    same   same                 same                 not run
+cut                                    32          0        383   same   same                 same                 not run
+cut, in place                          32          0        383   same   same                 same                 not run
+cut, cut                               21          0        419   same   same                 same                 not run
+batched                                19          0        21    same   same, 1 not printed  same                 not run
+batched, in place                      19          0        21    same   same, 1 not printed  same                 not run
+cut, batched                           32          0        88    same   same, 3 not printed  same                 not run
+cut, batched, in place                 32          0        88    same   same, 3 not printed  same                 not run
+together                               19          0        73    same   same                 same, 1 not printed  not run
+together, in place                     19          0        73    same   same                 same, 1 not printed  not run
+cut, together, in place                32          0        383   same   same                 same                 same
+together, batched, in place            19          0        21    same   same, 1 not printed  same, 1 not printed  not run
+cut, together, batched, in place       32          0        88    same   same, 3 not printed  same                 same
+cut, cut, together, batched, in place  21          0        116   same   same, 3 not printed  same                 not run
+in place, cut                          20          12       246   same   same                 same                 not run
+in place, together                     12          7        49    same   same                 same                 not run
+in place, batched                      12          7        12    same   same                 same                 not run
+batched, cut                           0           32       0     -      -                    -                    not run

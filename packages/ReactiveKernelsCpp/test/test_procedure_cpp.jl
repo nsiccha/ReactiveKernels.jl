@@ -325,26 +325,28 @@ too_many_axes(p) = any(v -> v.type <: AbstractArray && ndims(v.type) > 3, p.vari
 # printed by `cpp_source(KernelSpec(p))`: `test_procedure_kernels_printed.jl`.
 calls_kernels(p) = any(c -> c isa KernelCallee, callees(p))
 
-@testset "every case under every order of transforms gives the reference results in C++" begin
+# Prints the derived cases and the cases of this file into one program and runs
+# it. Returns for each derived case how many runs differ, or `nothing` where no
+# C++ is printed, as the table of transform orders takes it.
+function cpp_check(cases)
     procedures, runs, expected = Procedure[], Tuple{Int,Tuple}[], Tuple{Int,Any}[]
     function add!(p, lists, results)
         push!(procedures, p)
         append!(runs, (length(procedures), a) for a in lists)
         append!(expected, results)
+        length(runs)-length(lists)+1:length(runs)
     end
-    unprinted = 0
-    for order in TRANSFORM_ORDERS, d in first(derived_cases(order))
+    of_case = map(cases) do d
         if too_many_axes(d.procedure)
             @test_throws "no C++ type for Array{Float64, 4}" cpp_function(d.procedure)
-            unprinted += 1
+            nothing
         elseif calls_kernels(d.procedure)
             @test_throws "C++ is printed for open calls" cpp_function(d.procedure)
-            unprinted += 1
+            nothing
         else
             add!(d.procedure, d.arguments, [(0, r) for r in d.expected])
         end
     end
-    @test 0 < unprinted < length(procedures)
     for case in [PROCEDURE_CASES; OWN_CASES], p in (case.procedure, update_in_place(case.procedure))
         lists = Tuple[case in OWN_CASES ? case.arguments : Tuple[]; first.(case.failures)]
         results = [reference(case.procedure, a) for a in lists]
@@ -352,29 +354,38 @@ calls_kernels(p) = any(c -> c isa KernelCallee, callees(p))
         add!(p, lists, results)
     end
     add!(LAST_PASSES, [(typemax(Int) - 2, typemax(Int))], [(0, (; passes = 3.0, i = typemax(Int)))])
+    made = cpp_runs(procedures, runs; compiler = COMPILER)
+    right = map(runs, expected, made) do (k, arguments), (status, result), m
+        name = procedures[k].name
+        same = (m.status == status) & isequal(m.arguments, fields(arguments))
+        if same && status == 0
+            wanted = fields(results_of(result))
+            same = length(m.results) == length(wanted) &&
+                (name === :literals ? isequal(m.results, wanted) : all(map(same_value, m.results, wanted)))
+        end
+        # Names the procedure where a run differs.
+        @test (name, same) == (name, true)
+        same
+    end
+    # A loop frees what its passes drop: seven steps own no more than one.
+    owned = Dict{Any,Int}()
+    for ((k, arguments), m) in zip(runs, made)
+        name = procedures[k].name
+        name in (:leapfrog, :rotated, :nudged) && (owned[(name, last(arguments))] = m.blocks)
+    end
+    @test owned[(:leapfrog, 1)] == owned[(:leapfrog, 7)] == 4
+    @test owned[(:nudged, 1)] == owned[(:nudged, 4)] == 2
+    @test owned[(:rotated, 7)] == 3
+    map(range -> range === nothing ? nothing : count(!, right[range]), of_case)
+end
+
+@testset "every case under every order of transforms gives the reference results in C++" begin
     if COMPILER === nothing
         @info "No C++ compiler: `g++` and `clang++` are not on PATH and CXX is not set. The printed C++ was not run."
         @test_skip COMPILER !== nothing
     else
-        made = cpp_runs(procedures, runs; compiler = COMPILER)
-        for ((k, arguments), (status, result), m) in zip(runs, expected, made)
-            name = procedures[k].name
-            @test (name, m.status) == (name, status)
-            @test isequal(m.arguments, fields(arguments))
-            status == 0 || continue
-            wanted = fields(results_of(result))
-            @test length(m.results) == length(wanted)
-            @test name === :literals ? isequal(m.results, wanted) : all(map(same_value, m.results, wanted))
-        end
-        # A loop frees what its passes drop: seven steps own no more than one.
-        owned = Dict{Any,Int}()
-        for ((k, arguments), m) in zip(runs, made)
-            name = procedures[k].name
-            name in (:leapfrog, :rotated, :nudged) && (owned[(name, last(arguments))] = m.blocks)
-        end
-        @test owned[(:leapfrog, 1)] == owned[(:leapfrog, 7)] == 4
-        @test owned[(:nudged, 1)] == owned[(:nudged, 4)] == 2
-        @test owned[(:rotated, 7)] == 3
+        # The column `cpp` of `procedure_table.txt`.
+        @test same_table(["cpp" => cpp_check])
     end
 end
 

@@ -68,8 +68,8 @@ end
 # of the code that ReactiveKernels generates.
 function _author_line(origins)
     k = findfirst(origins) do o
-        (isabspath(o.file) || startswith(o.file, "REPL[")) && !startswith(o.file, joinpath(dirname(dirname(dirname(@__DIR__))), "")) &&
-            !startswith(o.file, Sys.STDLIB) && !occursin("RuntimeGeneratedFunctions", o.file)
+        (isabspath(o.file) || startswith(o.file, "REPL[")) && !startswith(o.file, joinpath(pkgdir(ReactiveKernels), "")) &&
+            !startswith(o.file, joinpath(@__DIR__, "")) && !startswith(o.file, Sys.STDLIB) && !occursin("RuntimeGeneratedFunctions", o.file)
     end
     k === nothing ? nothing : origins[k]
 end

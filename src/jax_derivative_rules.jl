@@ -125,6 +125,8 @@ class _RKDerivativeRule(_rk_hijax.HiPrim):
 
 _jax_rule_layout_code(::Nothing) = "None"
 _jax_rule_layout_code(layout::Integer) = string(layout)
+# Records are data of a rule, of which it reads the lengths only.
+_jax_rule_layout_code(::_JaxFieldLengths) = "1"
 _jax_rule_layout_code(layout::Tuple) = "(" * join(_jax_rule_layout_code.(layout), ", ") *
     (length(layout) == 1 ? ",)" : ")")
 

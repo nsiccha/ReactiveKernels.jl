@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6
+
+- `flatppl_source` accepts a nonempty `Matrix{Int}` as an input. A plate can
+  pair a vector of row numbers with a matrix of column numbers. In
+  `x[vec(idx)]`, the positions follow Julia's column order and are checked
+  against `x` at each binding.
+
 ## 0.1.5
 
 - **Fixed:** `flatppl_source` refuses a helper that calls itself with argument types

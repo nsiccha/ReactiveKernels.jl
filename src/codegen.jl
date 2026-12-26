@@ -14308,6 +14308,10 @@ over the declared HAVE types. A `PreparedKernel` argument contributes its plan,
 not its settings: the keywords here, or the enclosing setting, apply.
 """
 function prepare_nonallocating(args...; kwargs...)
+    Base.get_extension(@__MODULE__, :ReactiveKernelsMutatingFunctionsExt) === nothing || throw(ArgumentError(
+        "prepare_nonallocating takes a kernel, a prepared kernel, a method, a Plan or a Graph (with have/want)" *
+        (isempty(args) ? "" : string(", not a ", typeof(args[1]).name.name)) *
+        ". A batched kernel reuses its output buffers as `vectorize(kernel; batched, reuse = true)`"))
     throw(ArgumentError(
         "prepare_nonallocating requires the optional MutatingFunctions extension; " *
         "install MutatingFunctions and load it with `using MutatingFunctions`. " *

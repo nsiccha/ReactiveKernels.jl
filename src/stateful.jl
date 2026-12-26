@@ -1140,13 +1140,27 @@ _takes_entries(x::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,Linear
               :(valid[$i] && (given[$i] || frozen[$i]) && _any_own_array(destination, own, inplace, source[$i][]) || $rest),
           1:length(S.parameters); init = false)
 end
+# Whether a value of type `T` may hold one of type `S`, at any depth, but for what a mutable
+# object holds: that is searched as a whole. `open`: a field of an abstract type may hold anything.
+function _may_hold(@nospecialize(S), @nospecialize(T), open, seen)
+    T isa Union && return _may_hold(S, T.a, open, seen) || _may_hold(S, T.b, open, seen)
+    T isa DataType && isconcretetype(T) || return open
+    (isbitstype(T) || T <: _NoStorage && !(T <: Function) || T in seen) && return false
+    # A type whose parameters grow with each field has no end.
+    length(seen) > 200 && return true
+    T <: AbstractArray || !ismutabletype(T) || return false
+    push!(seen, T)
+    any(F -> F === S || _may_hold(S, F, open, seen), T <: AbstractArray ? Any[eltype(T)] : fieldtypes(T))
+end
 # In an object, at any depth. The states share a function and an object that holds a kernel, and a
-# copy asks each time, so this looks at the fields without a new array. What can hold itself is
-# searched as a whole.
+# copy asks each time, so this looks at the fields without a new array. What can hold itself, as a
+# node with a vector of nodes, is searched as a whole, with a note of what was seen.
 @inline _any_own_array(slots, own, inplace, x::T) where {T} =
     isbitstype(T) || x isa _NoStorage && !(x isa Function) ? false :
-    !ismutabletype(T) ? _any_own_field(slots, own, inplace, x) :
+    _searched_by_field(T) ? _any_own_field(slots, own, inplace, x) :
     _any_own_shared(slots, own, inplace, x)
+@generated _searched_by_field(::Type{T}) where {T} =
+    !ismutabletype(T) && !_may_hold(T, T, !(T <: Function || _program_in_fields(T, Base.IdSet{Any}())), Base.IdSet{Any}())
 @generated function _any_own_field(slots, own, inplace, x::T) where {T}
     foldr((i, rest) -> isbitstype(fieldtype(T, i)) ? rest :
               :(isdefined(x, $i) && _any_own_array(slots, own, inplace, getfield(x, $i)) || $rest),
@@ -1160,11 +1174,15 @@ function _any_own_array(slots, own, inplace, x::AbstractArray)
     isbitstype(typeof(x)) && return false
     _is_own_array(slots, own, inplace, x) && return true
     _entries_copied(eltype(x)) && return false
+    _holds_itself(typeof(x)) && return _any_own_shared(slots, own, inplace, x)
     for i in eachindex(x)
         isassigned(x, i) && _any_own_array(slots, own, inplace, x[i]) && return true
     end
     false
 end
+# A vector of anything can hold itself, and so can a tuple with one.
+@generated _holds_itself(::Type{T}) where {T<:Union{AbstractArray,Tuple,NamedTuple}} = _may_hold(T, T, true, Base.IdSet{Any}())
+_holds_itself(::Type) = false
 @generated function _is_own_array(slots::S, own::Vector{Any}, inplace::BitVector, x::AbstractArray) where {S<:Tuple}
     foldr((i, rest) -> isbitstype(S.parameters[i].parameters[1]) ? rest :
               :(_holds_own(slots[$i], own[$i], inplace[$i]) && _shares_any(x, _slot_arrays(slots[$i][])) || $rest),

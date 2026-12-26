@@ -34,7 +34,7 @@ pair
 
 One reverse sweep gives all the fields. An array passed to two active inputs gives each field its own partial derivative.
 
-In a [structured method](procedures.md) a derivative is a step like any other. `KernelCallee(spring_pair; want=(:energy, :pull_a))` is a step that calls the kernel above, with one output per name. An open call can take a derivative kernel in one input directly: with `g` built for `active=:a`, the outputs of `KernelSpec(procedure; externals=(; slope=g))`'s call `slope` are the value and the gradient.
+In a [structured method](procedures.md) a derivative is a step like any other. `KernelCallee(spring_pair; want=(:energy, :pull_a))` is a step that calls the kernel above, with one output per name. An open call can take a derivative kernel in one input directly: with `g` built for `active=:a`, the outputs of `KernelSpec(procedure; externals=(; slope=g))`'s call `slope` are the value and the gradient. For many items at once, also on a GPU, a gradient is [taken inside the method](procedures-devices.md#Gradients-inside-the-method).
 
 ```@example derivatives
 @kernel moments(x::Vector{Float64}, weight::Float64) = begin
@@ -86,6 +86,7 @@ Each target differentiates with its own automatic differentiation:
 | Target | Gradient | Pushforward | Jacobian | Pullback |
 | --- | --- | --- | --- | --- |
 | Native Julia, `AutoEnzyme()` | Enzyme reverse | Enzyme forward | Enzyme forward, one unit direction per column | Enzyme reverse of the cotangent's inner product with the value, and one evaluation for the value |
+| [`prepare_device`](procedures-devices.md) and `prepare_nonallocating` of a procedure, `AutoEnzyme()` | Enzyme reverse, in the item's storage | as native Julia, on ordinary arrays only | as native Julia, on ordinary arrays only | as native Julia, on ordinary arrays only |
 | `jax_source` | `jax.value_and_grad` | `jax.jvp` | `jax.jacfwd` | `jax.vjp` |
 | `cpp_source(runtime = :portable)` | static Enzyme reverse; active scalars and vectors | refused | refused | refused |
 | `js_source`, FlatPPL | refused | refused | refused | refused |

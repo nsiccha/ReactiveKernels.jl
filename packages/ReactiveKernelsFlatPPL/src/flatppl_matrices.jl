@@ -107,11 +107,19 @@ function matrix_product(a, b)
 end
 
 # Read a matrix column by column, which is Julia's storage order.
-function column_major!(ctx, x::MatrixTerm)
-    x.packed === nothing || return x.packed.values
+function column_major_code!(ctx, x)
     column = once!(id -> "$id(m, j) = m[:, j]", ctx, :column)
     join = once!(id -> "$id(m) = joinblocks($column.([m], indicesof(m[1, :])))", ctx, :vec)
-    Term("$join($x)", Float64, x.rows * x.cols)
+    "$join($x)"
+end
+function column_major!(ctx, x::MatrixTerm)
+    x.packed === nothing || return x.packed.values
+    Term(column_major_code!(ctx, x), Float64, x.rows * x.cols)
+end
+function column_major!(ctx, x::DiscreteMatrix)
+    x.values.code == x.code || return x.values
+    # Keep the binding's index values under the expression a gather will see.
+    formal_arg(ctx, ctx, x.values, column_major_code!(ctx, x))
 end
 
 # One vector per row or per column of a matrix, for a plate over them.

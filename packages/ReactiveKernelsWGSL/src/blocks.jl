@@ -5,15 +5,6 @@
 # expression is a variable, a literal, or `Expr(:call, op, operands...)` with an
 # operator of WGSL; `print.jl` spells them.
 
-"""
-    WGSLEmissionError(message)
-
-The code of one item has something WGSL has no form for. The message names it.
-"""
-struct WGSLEmissionError <: Exception
-    message::String
-end
-Base.showerror(io::IO, e::WGSLEmissionError) = print(io, "WGSLEmissionError: ", e.message)
 _refuse(parts...) = throw(WGSLEmissionError(string(parts...)))
 
 # WGSL has 32-bit numbers: `Float64` and `Int` are printed as those. Smaller ones

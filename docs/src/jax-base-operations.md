@@ -108,13 +108,17 @@ the gradient at a masked zero is NaN in both.
 
 ## Shared arrays in `prepare_data`
 
-Arrays are shared and copied as in Julia (RK 0.2.291). `tmp = B[:, 1]` is a copy,
-also where a helper, a closure or a child kernel takes the column (RK 0.2.354),
-so two columns can be swapped through it. A store through `b = B` or
-`v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
-matrix, for a view by an index vector and for `r` in `rows = [r, s]`. A statement
-that stores through one of those names, as `rows[1][1] = 0.0`, and then reads the
-other runs in the JAX functions instead, or is refused where they cannot run it.
+Arrays are shared and copied as in Julia (RK 0.2.365). `tmp = B[:, 1]` is a copy,
+and a store through `b = B` or `v = view(B, :, j)` reaches `B`. NumPy copies where
+Julia shares for `vec(B)` of a matrix, a view by an index vector and `r` in
+`rows = [r, s]`. A statement that stores through one name, as `rows[1][1] = 0.0`,
+and then reads the other runs in the JAX functions, or is refused.
+
+A helper may give its argument another array on some paths and then write into it,
+`if c; v = copy(v); end; v[1] = 9.0` (RK 0.2.357): the caller's array gets the store
+where the argument still is that array. If the new array may be the caller's own in Julia
+and a copy in NumPy, as after `v = c ? copy(v) : v`, a store through `v` raises
+`JAXEmissionError`. Write `if c; v = copy(v); end` instead.
 
 ## Order statistics
 

@@ -37,6 +37,7 @@ testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_immutable_cells.jl"),
              joinpath(@__DIR__, "test_nonallocating_mnist.jl"),
              joinpath(@__DIR__, "test_nonallocating_ad.jl"),
+             joinpath(@__DIR__, "test_kernel_transform_table.jl"),
              joinpath(@__DIR__, "test_ad_workers.jl"),
              joinpath(@__DIR__, "test_nonallocating_retained_outputs.jl"),
              joinpath(@__DIR__, "test_nonallocating_inactive_plate_ad.jl"),
@@ -87,6 +88,8 @@ mktempdir() do env
     # packages/Project.toml pins.
     Pkg.develop(path = joinpath(root, "packages",
                                 "ReactiveKernelsDistributionKernels"))
+    # test_kernel_transform_table.jl prints C++.
+    Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsCpp"))
     Pkg.develop([rk_ppl_dependency()])
     Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsPPLExamples"))
     Pkg.instantiate()

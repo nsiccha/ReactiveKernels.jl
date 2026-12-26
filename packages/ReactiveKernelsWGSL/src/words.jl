@@ -1,4 +1,4 @@
-# The random draws of `src/random.jl` in a shader. Threefry works on 32-bit words,
+# The random draws of the core's `src/random.jl` in a shader. Threefry works on 32-bit words,
 # which WGSL has. A key that `random_fold` gives fills 64 bits, though, and an `Int`
 # of the shader has 32: such a key is there as its two words (`Wide` in `blocks.jl`).
 # A seed or a counter is one of the shader's numbers, with its sign extended.
@@ -14,7 +14,7 @@
 
 # `(m + 1/2) / 2^52` of the top 52 bits `m` of a block, cut to the 24 digits that a
 # 32-bit number has: they are its significand, and the zeros before them give the
-# exponent. Rounded, the largest would be 1. `src/jax_random.jl` cuts in the same way.
+# exponent. Rounded, the largest would be 1. `jax_source` cuts in the same way.
 @inline function _unit32(high::UInt32, low::UInt32)
     low = (low & 0xfffff000) | 0x00000800
     zeros = high != 0 ? leading_zeros(high) : 32 + leading_zeros(low)

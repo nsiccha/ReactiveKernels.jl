@@ -63,7 +63,7 @@ ad_value_and_gradient_kernel(spec::KernelSpec,
 function (g::ADDerivativeKernel{:gradient})(args::Vararg{Any,N}) where {N}
     N == g.inputs || _ad_kernel_arguments_error(g, N)
     _, point, contexts, call = _ad_kernel_operands(g, args)
-    value, gradient = DifferentiationInterface.value_and_gradient(
+    value, gradient = _ad_backend_call(DifferentiationInterface.value_and_gradient,
         call, g.backend, point, contexts...)
     value, _ad_kernel_result(g, point, gradient)
 end

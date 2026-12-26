@@ -25,8 +25,9 @@ function _DeviceKernel(k::PreparedKernel)
     known = IdDict{Any,Any}()
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
-    code, callables = _arena_code(k, callables, known)
-    _DeviceKernel(code, k.constants, callables, lends)
+    constants = _slot_constant(k.constants)
+    code, callables = _arena_code(k, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
+    _DeviceKernel(code, constants, callables, lends)
 end
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)
 _is_join(ex) = Meta.isexpr(ex, :call, 3) && _last_name(ex.args[1]) === :reduce && _last_name(ex.args[2]) === :vcat
@@ -49,14 +50,14 @@ _draw_of(::typeof(random_gammas)) = random_gamma
 end
 # Whether `f` in a kernel's code names one: in the printed code with its module, in
 # an expression with a function of its own as that expression has it.
-_names_fill(f::GlobalRef, mod) = isdefined(f.mod, f.name) && getglobal(f.mod, f.name) isa _Fill
+_names_fill(f::GlobalRef, mod) = (value = _global_value(f.mod, f.name)) !== nothing && something(value) isa _Fill
 _names_fill(f::Symbol, mod) = mod !== nothing && _names_fill(GlobalRef(mod, f), mod)
 _names_fill(f, mod) = f isa _Fill
 # With its module written out, as `ReactiveKernels.random_normals`.
 _names_fill(f::Expr, mod) = Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode && f.args[2].value isa Symbol &&
     (within = _module_named(f.args[1], mod); within !== nothing && _names_fill(GlobalRef(within, f.args[2].value), within))
 _module_named(x::Module, mod) = x
-_module_named(x::GlobalRef, mod) = isdefined(x.mod, x.name) ? _module_named(getglobal(x.mod, x.name), mod) : nothing
+_module_named(x::GlobalRef, mod) = (value = _global_value(x.mod, x.name)) === nothing ? nothing : _module_named(something(value), mod)
 _module_named(x::Symbol, mod) = mod === nothing ? nothing : _module_named(GlobalRef(mod, x), mod)
 _module_named(x::Expr, mod) = Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol ?
     (within = _module_named(x.args[1], mod); within === nothing ? nothing : _module_named(GlobalRef(within, x.args[2].value), within)) : nothing
@@ -75,14 +76,21 @@ _calls_one_of(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (_call_at(e
 
 # An expression of a kernel that has a function of its own, with the arrays it
 # makes in the arena. Others stay as they are.
-struct _InArena{F}
+# `derivatives` stand for the derivative kernels it names, its first arguments after the arena.
+struct _InArena{F,D<:Tuple}
     f::F
+    derivatives::D
 end
-struct _BoundToArena{F,A} <: Function
+struct _BoundToArena{F,A,D<:Tuple} <: Function
     f::F
     arena::A
+    derivatives::D
 end
-@inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, arguments...)
+@inline _InArena(f) = _InArena(f, ())
+@inline _BoundToArena(f, arena) = _BoundToArena(f, arena, ())
+@inline (b::_BoundToArena)(arguments...) = @inline b.f(b.arena, b.derivatives..., arguments...)
+# A sum over a generator that makes arrays: the cell calls it whole.
+@inline _plate_reduction_ready(::_BoundToArena, ::Type, ::Type) = false
 # What runs in a slot has to be plain data, also where a branch is a way of another.
 _without_plans(f) = f
 _without_plans(b::_KernelBranch) = _PlainBranch(map(part -> _without_plans(getfield(b, part)), (:call, :condition, :then_arm, :else_arm))...)
@@ -91,19 +99,24 @@ _without_plans(b::_KernelBranchCall{CI,TI,EI,Names}) where {CI,TI,EI,Names} = _K
 function _arena_callable(f, recipe, known)
     own = _traced_function(f, known)
     own === nothing || return _InArena(own)
-    source, record = recipe.source, _source_record(f)
-    record isa _KernelSource || return _without_plans(f)
+    _source_record(f) isa _KernelSource || return _without_plans(f)
+    _source_callable(f, recipe.source, recipe.op.mod, length(recipe.inputs), recipe.inputs, known)
+end
+# `inputs` are the values that the `n` arguments have in the graph, where they are known.
+function _source_callable(f, source, mod, n, inputs, known)
     # The source reads its inputs by the names of the kernel it stands in, which
     # need not be those of the values a calling kernel gives it.
-    params = _source_params(record, length(recipe.inputs))
+    params = _source_params(_source_record(f), n)
     (params === nothing || _grows(source)) && return _without_plans(f)
-    names = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), recipe.inputs)
-    something(_in_arena(f, source, names, recipe.op.mod, _source_captures(record), known), Some(_without_plans(f)))
+    names = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), inputs)
+    something(_in_arena(f, source, names, mod, _source_captures(_source_record(f)), known), Some(_without_plans(f)))
 end
 # `source` as the code of a step: `f` itself where it needs no arena, or `nothing` where
 # only Julia itself can build that.
 function _in_arena(f, source, names, mod, captured, known)
-    names, types = (_ARENA, names...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type})
+    source, named, derivatives = _source_derivatives(source, names, captured, mod, known)
+    captured = NamedTuple{Tuple(n for n in keys(captured) if !(n in named))}(captured)
+    names, types = (_ARENA, named..., names...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type})
     function rewritten(source)
         around = _Surroundings(mod, known, source, (names..., keys(captured)...), types)
         code = _with_arena_locals(_joined_last(source), _declared_within(Dict{Symbol,Any}(), source, mod), around)
@@ -111,14 +124,14 @@ function _in_arena(f, source, names, mod, captured, known)
     end
     if _found_in(e -> e.head in _LOOPS, source)
         code, captures, _ = rewritten(_expanded(source, mod, _WRITTEN_OUT))
-        code, loops = _storage_given_back(Expr(:->, Expr(:tuple, names..., keys(captures)...), code), (), mod)
+        code, loops = _storage_given_back(Expr(:->, Expr(:tuple, names..., keys(captures)...), code), (), mod, f -> any(in(named), _source_symbols!(Set{Symbol}(), f)))
         code = _expanded(code.args[2], mod, (Symbol("@simd"),))
-        loops > 0 && _lifts(names, code, keys(captures)) && return _InArena(_helper_record(names, code, mod, captures))
+        loops > 0 && _lifts(names, code, keys(captures)) && return _InArena(_helper_record(names, code, mod, captures), derivatives)
     end
-    makes = _makes_arrays(source) || _calls_fill(source, mod) || _calls_one_of(source)
+    makes = !isempty(derivatives) || _makes_arrays(source) || _calls_fill(source, mod) || _calls_one_of(source)
     code, captures, calls = rewritten(_plain_macros(source))
     makes || calls || return _without_plans(f)
-    _lifts(names, code, keys(captures)) ? _InArena(_helper_record(names, code, mod, captures)) : nothing
+    _lifts(names, code, keys(captures)) ? _InArena(_helper_record(names, code, mod, captures), derivatives) : nothing
 end
 # A cell calls the condition and the arms of a branch each for itself.
 function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known) where {CI,TI,EI}
@@ -133,8 +146,69 @@ function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, kno
 end
 _traced_function(f, known) = f isa Function && !(f isa _Fill) ? _traced(f, known) : nothing
 @inline _with_arena(arena, f) = f
-@inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena)
+@inline _with_arena(arena, f::_InArena) = _BoundToArena(f.f, arena, ProceduresDevice._entries(_with_arena, arena, f.derivatives))
+# Without a function for the four: Julia would give up on the type of a branch in a branch.
 @inline _with_arena(arena, f::_PlainBranch) = _PlainBranch(_with_arena(arena, f.call), _with_arena(arena, f.condition), _with_arena(arena, f.then_arm), _with_arena(arena, f.else_arm))
+# A branch over bound data makes one plate of each arm, and `_LaneGather` picks the
+# arm's entries of a live argument. Which view it returns depends on the number of
+# cells, its errors are thrown, and it asks for a `Base.RefValue`, which a GPU does
+# not have. In a slot a vector's entries are one type of view for all the cases.
+struct _LanePositions{L<:AbstractVector{Int}} <: AbstractVector{Int}
+    lanes::L
+    kind::Int
+    cells::Int
+end
+const _OWN_ENTRY, _FIRST_ENTRY, _EACH_ENTRY = 0, 1, 2
+Base.size(p::_LanePositions) = (p.cells,)
+Base.IndexStyle(::Type{<:_LanePositions}) = IndexLinear()
+@inline Base.getindex(p::_LanePositions, i::Int) =
+    p.kind == _EACH_ENTRY ? i : p.kind == _FIRST_ENTRY ? 1 : ProceduresDevice._read(p.lanes, i)
+# Positions in a view, as positions in the array it views.
+struct _PositionsIn{I<:AbstractVector{Int},P<:AbstractVector{Int}} <: AbstractVector{Int}
+    index::I
+    positions::P
+end
+Base.size(p::_PositionsIn) = size(p.positions)
+Base.IndexStyle(::Type{<:_PositionsIn}) = IndexLinear()
+@inline Base.getindex(p::_PositionsIn, i::Int) = ProceduresDevice._read(p.index, ProceduresDevice._read(p.positions, i))
+@inline _positions_in(index::Int, positions) = index
+@inline _positions_in(index::AbstractVector{Int}, positions) = _PositionsIn(index, positions)
+@inline _entries_at(x::AbstractVector, positions) = Base.SubArray(x, (positions,))
+@inline _entries_at(x::SubArray{<:Any,1,<:Any,<:Tuple{Vararg{Union{Int,AbstractVector{Int}}}}}, positions) =
+    Base.SubArray(parent(x), map(index -> _positions_in(index, positions), parentindices(x)))
+@inline _entries_at(x::ProceduresDevice.Unstored{T,1}, positions) where {T} =
+    ProceduresDevice.Unstored{T}(x.arena, size(positions), ProceduresDevice.Picked(x, positions))
+@inline _lane_entries(arena, x, lanes, count) = _LaneGather()(x, lanes, count)
+@inline _lane_entries(arena, x::Union{Number,Ref}, lanes, count) = x
+@inline function _lane_entries(arena, x::AbstractVector, lanes, count)
+    n, entries, cells = count[], length(x), length(lanes)
+    kind = _OWN_ENTRY
+    if entries != n
+        # One bound row beside a live array of any length, or one live entry beside many rows.
+        kind = n <= 1 ? _EACH_ENTRY : _FIRST_ENTRY
+        fits = n == 1 || entries == 1
+        fits || ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
+        cells = !fits || cells == 0 ? 0 : n == 1 ? entries : cells
+    end
+    _entries_at(x, _LanePositions(lanes, kind, cells))
+end
+_arena_callable(::_LaneGather, recipe, known) = _InArena(_lane_entries)
+# The results of its arms in the order of the cells (`_LaneAssemble`). There an entry is
+# looked up with a check whose message has the lengths, which a GPU cannot compile.
+struct _LanesInOrder{W} end
+@inline function (::_LanesInOrder{W})(arena, order, parts::Vararg{Any,N}) where {W,N}
+    T, n = Base.promote_eltypeof(parts...), length(order)
+    ProceduresDevice._holds(arena, T) || return _LaneAssemble{W}()(order, parts...)
+    joined = ProceduresDevice._joined(arena, T, parts)
+    W && (n <= 1 || _lane_whole_part(n, parts...)) && return joined
+    n <= length(joined) || ProceduresDevice.fail!(arena, ProceduresDevice.WRONG_SHAPE)
+    out = ProceduresDevice.allocate(arena, T, (ProceduresDevice.status(arena) == 0 ? n : 0,))
+    for i in 1:length(out)
+        ProceduresDevice._write!(out, ProceduresDevice._read(joined, ProceduresDevice._read(order, i)), i)
+    end
+    out
+end
+_arena_callable(::_LaneAssemble{W}, recipe, known) where {W} = _InArena(_LanesInOrder{W}())
 # A filtered comprehension or one with nested `for` clauses has no size before
 # it has run. It stays Julia's, which a kernel on a GPU refuses to compile.
 _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_comprehension) &&
@@ -239,13 +313,16 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
-function _arena_code(k::PreparedKernel, callables, known)
+function _arena_code(k::PreparedKernel, callables, known, may_be_one)
     ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
+    # The derivative kernels that the code names stand after the kernel's own callables.
+    ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
+    callables = (callables..., derivatives...)
     ast = _statements_joined(ast)
     around = _Surroundings(known, length(callables))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
     callables = (callables..., around.called...)
-    code = _cells_give_back(code, callables)
+    code = _cells_give_back(code, callables, may_be_one)
     compile(Expr(code.head, Expr(:tuple, _ARENA, code.args[1].args...), Expr(:block, Expr(:meta, :inline), code.args[2]))), callables
 end
 # `reduce(vcat, list)` as the last thing an expression of the kernel does: its value
@@ -405,14 +482,16 @@ end
     @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, _of_all_slots(arena, k.constants), ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, q::ProceduresDevice.Unstored, constants...) =
+    _called_in_gradient(arena, k, q, constants...)
+@inline _called_in_gradient(arena, k::_DeviceKernel, arguments...) =
     @inline RuntimeGeneratedFunctions.generated_callfunc(k.native, arena, ProceduresDevice.unstored(_of_all_slots(arena, k.constants)),
-        ProceduresDevice._entries(_with_arena, arena, k.callables), q, constants...)
+        ProceduresDevice._entries(_with_arena, arena, k.callables), arguments...)
 @inline _of_all_slots(arena, x) = x
 @inline _of_all_slots(arena, x::AbstractArray) = ProceduresDevice.SharedArray(arena, x)
 @inline _of_all_slots(arena, x::AbstractRange) = x
 @inline _of_all_slots(arena, x::Union{Tuple,NamedTuple}) = ProceduresDevice._entries(_of_all_slots, arena, x)
 ProceduresDevice.moved(to, k::_DeviceKernel) =
-    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), k.callables, k.lends)
+    _DeviceKernel(k.native, ProceduresDevice.moved(to, k.constants), map(f -> _with_moved(x -> ProceduresDevice.moved(to, x), f), k.callables), k.lends)
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f
@@ -450,7 +529,11 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    ProceduresDevice.DeviceGradient(_Density(_device_binding(given), given), ())
+    density = _device_binding(given)
+    # Both would keep their derivatives in the same storage.
+    _calls_derivative(density isa ProceduresDevice.OnJulias ? _DeviceKernel(kernel) : density) && throw(Procedures.ProcedureError(
+        "a kernel whose gradient is taken inside a method takes a derivative itself; a `DeviceGradient` takes first derivatives only"))
+    ProceduresDevice.DeviceGradient(_Density(density, given), ())
 end
 # A kernel as the density of a gradient, prepared once for all methods that call it, and as
 # it was given, for a method that needs Julia's own arrays.

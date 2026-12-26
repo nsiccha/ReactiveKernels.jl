@@ -35,6 +35,24 @@ RK.input_check!(jax_input_tail, :x, jax_input_size_x, :x, :n)
 end
 RK.input_check!(jax_input_computed, :x, jax_input_size_x, :x, :n)
 
+# Only the check needs n, supplied directly or computed from m. Request each
+# result separately so another entry cannot keep the check's argument alive.
+@kernel jax_input_prepared(x::Vector{Float64}, y::Vector{Float64}, m::Int64) = begin
+    n::Int64 = m + 1
+    simple = x[1] + sum(y)
+    values = plate(y) do yi
+        yi > 0 ? x[1] + yi : x[1] - yi
+    end
+    total = sum(values)
+    terms = plate(y) do yi
+        weight = exp(yi)
+        weight * x[1]
+    end
+    weighted = sum(terms)
+    return n, simple, total, weighted
+end
+RK.input_check!(jax_input_prepared, :x, jax_input_size_x, :x, :n)
+
 # `total_x` does not read `y` and has no check of it. `both` checks `y` first.
 @kernel jax_input_pair(x::Vector{Float64}, y::Vector{Float64}, n::Int64) = begin
     head = x[1:n]
@@ -124,6 +142,40 @@ at(text, src) = first(something(findfirst(text, src.text), typemax(Int):typemax(
         inputs = [(a, b, 4) for a in (x[1:3], x[1:4], x) for b in (x[1:3], x[1:4], x)]
         src = jax_input_test(jax_input_pair, (:x, :y, :n), functions, inputs)
         @test all(count("$name must have n entries", src.text) == 1 for name in (:x, :y))
+    end
+end
+
+@testset "jax_source: prepare_data keeps a size used only by an input check" begin
+    x, y = [2.0], [1.0, -2.0]
+    cases = NamedTuple[]
+    @testset "prepare $port for $want" for (port, valid) in ((:n, 1), (:m, 0)),
+            want in (:simple, :total, :weighted)
+        have = (:x, :y, port)
+        src = jax_source(jax_input_prepared; have, want, data = (:y, port))
+        @test haskey(src.prepared, :n)
+        @test !haskey(src.prepared, :m)
+        @test haskey(src.prepared, :values_lane_order) == (want === :total)
+        @test haskey(src.prepared, :weight) == (want === :weighted)
+        @test count("x must have n entries", src.text) == 1
+        native = prepare(jax_input_prepared; have, want)
+        @test_throws DimensionMismatch native(x, y, valid + 1)
+        push!(cases, (; port, want, src, args = (x, y, valid), prepare = true, grad = true,
+                       value = native(x, y, valid),
+                       slope = rk_fd_gradient(u -> native(u, y, valid), x)))
+        push!(cases, (; port, want, src, args = (x, y, valid + 1), prepare = true, grad = false))
+    end
+    if rk_jax_available()
+        results = rk_jax_evaluate_cases(cases)
+        @testset "$(c.want) with $(c.port) = $(last(c.args))" for (c, got) in zip(cases, results)
+            if c.grad
+                @test got.value ≈ c.value
+                @test got.grad ≈ c.slope rtol = 1e-5
+            else
+                @test occursin("x must have n entries", get(got, :error, ""))
+            end
+        end
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
     end
 end
 
