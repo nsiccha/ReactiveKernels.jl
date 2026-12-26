@@ -218,6 +218,24 @@ Base.:*(c::Float64, m::Mine) = -c * m.x
         s
     end
 end
+# A vector that is something else than its entries, as a sparse one is.
+struct Alike <: AbstractVector{Float64}
+    entry::Float64
+    n::Int
+end
+Base.size(x::Alike) = (x.n,)
+Base.getindex(x::Alike, i::Int) = (checkbounds(x, i); x.entry)
+Base.copy(x::Alike) = x
+@kernel carries_its_own(q::V, x::Alike) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for v in q
+            s += sum(x) * v
+            x = x .* 2.0
+        end
+        s
+    end
+end
 @kernel total(q::V, y::V) = begin
     lp = begin
         s = 0
@@ -274,6 +292,7 @@ end
 @testset "loop heads: a method of the author's, and a loop without a pass" begin
     of(kernel) = gradient_kernel(kernel; active = :q, want = :lp)
     @test occursin(LoopHeads.ANOTHER_TYPE(Int, Float64), heads_message(() -> of(OwnMethods.own_product)))
+    @test occursin("carries `x`, a", heads_message(() -> of(OwnMethods.carries_its_own)))
     # The documentation names this difference: the same value, of another type.
     ours, density = prepare(of(OwnMethods.total)), prepare(extract(OwnMethods.total; want = :lp))
     @test density([2.0], Float64[]) === 0 && ours([2.0], Float64[]) == (0.0, [0.0])
