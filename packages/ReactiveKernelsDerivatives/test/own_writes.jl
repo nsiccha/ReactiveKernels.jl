@@ -293,6 +293,9 @@ end
 # What only the gradient calls: the slope of `x^6` has `x^5` in it, and that of `sinh` has `cosh`.
 module OwnForJulias
 using ReactiveKernels, LinearAlgebra
+by_entry(x) = sin(x) * x
+with_a_square(x, y) = sin(x) * y^2
+@kernel of_few_bits(q::Vector{Float16}) = begin; lp::Float16 = begin; s = one(Float16); for a in q; s = s * a + a * a; end; s; end; end
 end
 "Runs `check` while there is this `method` for the function `name` of Julia's. It would change every later kernel and test too, so it goes afterwards."
 function beside(check, name, method)
@@ -301,20 +304,38 @@ function beside(check, name, method)
     try check() finally Base.delete_method(own) end
 end
 const TO_THE_FIFTH, TO_THE_SECOND = (:(Base.literal_pow(::typeof(^), x::Float64, ::Val{$n}) = 7x) for n in (5, 2))
-@testset "a method of the author's for what the gradient calls is refused: $line" for (method, name, lines) in (
-        (TO_THE_FIFTH, "literal_pow", ("q[1]^5 * q[2]", "sum(q .^ 5) * q[2]", "begin; s = 0.0; for a in q; s += a^5; end; s * q[2]; end", "q[1]^6 * q[2]", "sum(q .^ 6) * q[2]", "exp(-q[1]^6)", "begin; s = 1.0; for a in q; s = s * a + a^6; end; s; end")),
-        (TO_THE_SECOND, "literal_pow", ("tanh(q[1]) * q[2]", "sum(tanh.(q)) * q[2]", "atan(q[1])", "q[1]^3")),
-        (:(Base.cosh(x::Float64) = 7x), "cosh", ("sinh(q[1])", "sum(sinh.(q))")),
-        (:(Base.sum(x::Vector{Float64}) = 7.0), "sum", ("begin; y = [1.1, 0.4, -0.6]; dot(y, q[1] .+ y); end",)),
-        (:(Base.zeros(::Type{Float64}, n::Int) = fill(7.0, n)), "zeros", ("begin; s = 0.0; for a in q; s = sin(s + a); end; s; end", "begin; s = 1.0; for i in 1:3; s = sin(s * q[1]); end; s; end"))), line in lines
+a_call_of(f) = "a call of `$f`, for which you have a method"
+the_dots_of(f) = "the dots of `$f.`, for which you have a method"
+@testset "a method of the author's for what the gradient calls is refused: $line" for (method, name, why, lines) in (
+        (TO_THE_FIFTH, :literal_pow, a_call_of("literal_pow"), ("q[1]^5 * q[2]", "sum(q .^ 5) * q[2]", "begin; s = 0.0; for a in q; s += a^5; end; s * q[2]; end", "q[1]^6 * q[2]", "sum(q .^ 6) * q[2]", "exp(-q[1]^6)", "begin; s = 1.0; for a in q; s = s * a + a^6; end; s; end")),
+        (TO_THE_SECOND, :literal_pow, a_call_of("literal_pow"), ("tanh(q[1]) * q[2]", "sum(tanh.(q)) * q[2]", "atan(q[1])", "q[1]^3")),
+        (:(Base.cosh(x::Float64) = 7x), :cosh, a_call_of("cosh"), ("sinh(q[1])", "sum(sinh.(q))")),
+        (:(Base.sum(x::Vector{Float64}) = 7.0), :sum, a_call_of("sum"), ("begin; y = [1.1, 0.4, -0.6]; dot(y, q[1] .+ y); end", "begin; y = [1.1, 0.4, -0.6]; sum(y) + dot(y, q[1] .+ y); end")),
+        (:(Base.broadcasted(::typeof(cos), x::Vector{Float64}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cos"), ("sum(sin.(q))",)),
+        (:(Base.broadcasted(::Base.Broadcast.DefaultArrayStyle{1}, ::typeof(cos), x) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cos"), ("sum(sin.(q)) ", "sum(sin.(2 .* q))")),
+        (:(Base.broadcasted(::typeof(cosh), x::Base.Broadcast.Broadcasted) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("cosh"), ("sum(tanh.(2 .* q))",)),
+        (:(Base.broadcasted(::typeof(sin), x::Vector{Float64}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("sin"), ("sum(by_entry.(q))",)),
+        (:(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Vector{Float64}, ::Val{2}) = Base.broadcasted(*, 7, x)), :broadcasted, the_dots_of("literal_pow"),
+            ("sum(tanh.(q))", "begin; y = [1.1, 0.4, -0.6]; sum(with_a_square.(q, y)); end")),
+        (:(Base.broadcasted(::typeof(zero), x::Vector{Float64}) = Base.broadcasted(+, 7, x)), :broadcasted, the_dots_of("zero"), ("q[1] * q[2]",)),
+        (:(Base.zeros(::Type{Float64}, n::Int) = fill(7.0, n)), :zeros, a_call_of("zeros"), ("begin; s = 0.0; for a in q; s = sin(s + a); end; s; end", "begin; s = 1.0; for i in 1:3; s = sin(s * q[1]); end; s; end"))), line in lines
     kernel, _ = of_a_line(OwnForJulias, line)
     @test gradient_kernel(kernel; active = :q, want = :lp) isa KernelSpec
-    beside(() -> (@test_throws "a call of `$name`, for which you have a method" Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), Symbol(name), method)
+    beside(() -> (@test_throws why Base.invokelatest(gradient_kernel, kernel; active = :q, want = :lp)), name, method)
+end
+@testset "a product and a sum are not joined where the author has a `muladd`" begin
+    text() = string([r.source for r in Base.invokelatest(gradient_kernel, OwnForJulias.of_few_bits; active = :q, want = :lp).graph.recipes])
+    @test occursin("muladd", text())
+    beside(() -> (@test !occursin("muladd", text())), :muladd, :(Base.muladd(x::Float16, y::Float16, z::Float16) = Float16(7)))
 end
 # A power of data runs that method in the gradient too, so its sum is not that of the squares.
 @testset "a method of the author's for a power of data: $line" for line in ("begin; y = [1.1, 0.4, -0.6]; sum(y .^ 2) * sum(q[1] .* y .* y); end", "inv(q[1]) * q[2]", "begin; y = [1.1, 0.4, -0.6]; x = copy(q); for t in 1:2; x = x .* sin.(x) .+ y .^ 2; end; sum(x); end")
     kernel, plain = of_a_line(OwnForJulias, line)
     beside(() -> is_right_at(kernel, plain, [0.5, -0.8, 1.5]), :literal_pow, TO_THE_SECOND)
+end
+@testset "a method of the author's for the dots of a power of data" begin
+    kernel, plain = of_a_line(OwnForJulias, "begin; y = [1.1, 0.4, -0.6]; sum(y .^ 2) * q[1]; end")
+    beside(() -> is_right_at(kernel, plain, [0.5, -0.8, 1.5]), :broadcasted, :(Base.broadcasted(::typeof(Base.literal_pow), ::typeof(^), x::Vector{Float64}, ::Val{2}) = Base.broadcasted(*, 7, x)))
 end
 
 # The gradient writes operators of its own, and they are Julia's also where the module of the kernel has others.

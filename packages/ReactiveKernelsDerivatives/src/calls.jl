@@ -165,7 +165,7 @@ function literal_power!(b::Builder, s::Scope, args, dotted::Bool)
     power!(b, f, f === (^) ? GlobalRef(Base, :^) : ref, args[1], lower!(b, s, args[2]), p, dotted)
 end
 "Whether Julia writes a `literal_pow` for the call of `head` with `args`, as for `x^2`."
-is_literal_power(head, args) = length(args) == 2 && args[2] isa Integer && (head isa GlobalRef ? head.name : head) === :^
+is_literal_power(head, args) = length(args) == 2 && args[2] isa Int && (head isa GlobalRef ? head.name : head) === :^
 # The call `f(x, p)` with a `p` that stands in the code. `name` is how the author names `f`.
 function power!(b::Builder, f, ref, name, x, p, dotted::Bool)
     # Julia writes a `literal_pow` for the gradient's own `x^2` too, so a power of data runs what the author wrote for it.

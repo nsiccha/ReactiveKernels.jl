@@ -136,7 +136,7 @@ function several!(b::Builder, s::Statement, operands, T::Type, args)
     arrays = Symbol[a for a in operands if a isa Symbol && is_array(b.types[a])]
     isempty(arrays) && return call!(b, s.f, s.ref, operands)
     !b.in_cells && all(a -> b.types[a] <: AbstractVector, arrays) && isconcretetype(T) && all(is_number, fieldtypes(T)) ||
-        return Statement(s.name, s.f, s.ref, operands, true)
+        return (refuse_dots_of_the_authors(b, s.f, Any[atom_type(b, a) for a in operands]); Statement(s.name, s.f, s.ref, operands, true))
     # A loop reads by place, so the sizes are compared in front of it.
     sizes = Tuple{Symbol,Symbol}[(size_name(b, arrays[1]), size_name(b, a)) for a in arrays[2:end]]
     n = sized!(b, write!(b, length, arrays[1]; base = :n), filter!(((x, y),) -> x !== y, sizes))
@@ -158,7 +158,11 @@ only_asks(cell::Builder, s::Choice) = all(n -> cell.types[n] === Bool, s.names) 
 function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool = false)
     here(a) = a isa Symbol ? there(get(meaning, a, a)) : a
     there(a) = a
-    there(s::Statement) = call!(b, s.f, s.ref, s.args; dotted = true)
+    there(s::Statement) = over_all(s, s.args)
+    function over_all(s, operands)
+        is_literal(s.f, operands) && refuse_dots_of_the_authors(b, by_julia(s.f, operands, Any[atom_type(b, a) for a in operands])...)
+        call!(b, s.f, s.ref, operands; dotted = true)
+    end
     for s in steps
         if s isa Statement
             any(a -> is_array(atom_type(cell, a)), s.args) && refuse("an array inside a function that runs over entries")
@@ -176,7 +180,7 @@ function lifted!(b::Builder, cell::Builder, steps, meaning, args; chosen::Bool =
                 operands = for_every_entry!(b, s, operands, args)
             end
             meaning[s.name] = cell.types[s.name] <: Tuple ? several!(b, s, operands, cell.types[s.name], args) :
-                call!(b, s.f, s.ref, operands; dotted = true)
+                over_all(s, operands)
         elseif is_number(atom_type(b, here(s.condition))) && !only_asks(cell, s)
             # One arm for all entries.
             blocks = map((s.yes, s.no)) do block

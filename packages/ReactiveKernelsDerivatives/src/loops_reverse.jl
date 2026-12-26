@@ -94,6 +94,7 @@ function give_written!(w::Sweep, x::Symbol, c)
         push!(b.steps, StoreAll(shadow!(w, x), c))
     else
         C = atom_type(b, c)
+        is_array(C) && !copies_plainly(b, C) && refuse_dots_of_the_authors(b, identity, Any[C])
         # `c` can be data. The copy of a range is one again, which nothing can be written into, and one that is not Julia's can have other entries.
         first_ones = !is_array(C) ? Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, c)) :
             copies_plainly(b, C) ? Expr(:call, GlobalRef(Base, :copy), c) : Expr(:., GlobalRef(Base, :identity), Expr(:tuple, c))
@@ -427,7 +428,7 @@ function joined!(pass::LoopReverse)
         T <: AbstractFloat && (computes(s, +, T) || computes(s, -, T)) || continue
         products = [findfirst(p -> computes(p, *, T) && p.name === a && uses[a] == 1, steps) for a in s.args]
         k = findlast(!isnothing, products)
-        k === nothing && continue
+        (k === nothing || runs_an_own_method(b, muladd, Any[T, T, T])) && continue
         (x, y), other = steps[products[k]].args, s.args[3-k]
         new = Any[]
         if s.f === (-)
@@ -458,7 +459,7 @@ function in_factors!(pass::LoopReverse)
         computes(s, f) = s isa Statement && s.f === f && !s.dotted && length(s.args) == 2 && all(a -> atom_type(b, a) === T, s.args)
         product = findfirst(s -> computes(s, *) && s.name === pass.next[k], steps)
         sum = findfirst(s -> (computes(s, +) || computes(s, -) && s.args[1] === slope) && slope in s.args, steps)
-        T <: AbstractFloat && product !== nothing && sum !== nothing && uses[slope] == 1 || continue
+        T <: AbstractFloat && product !== nothing && sum !== nothing && uses[slope] == 1 && !runs_an_own_method(b, muladd, Any[T, T, T]) || continue
         factors, s = steps[product].args, steps[sum]
         other = s.args[s.args[1] === slope ? 2 : 1]
         names = map(side -> (n = fresh!(b, string(slope, side)); b.types[n] = T; n), ("_left", "_right"))

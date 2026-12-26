@@ -156,6 +156,10 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     types = Type[atom_type(b, a) for a in args]
     # A dot over numbers alone is an ordinary call.
     dotted = dotted && any(is_array, types)
+    # Before a step that is there already answers the call: that one can be the kernel's own, which runs what the author wrote.
+    b.forward || refuse_for_the_reverse(b, f, args, types, dotted)
+    # A power of data runs what the author wrote for it, in a line of the kernel.
+    dotted && !(b.forward && is_literal(f, args) && !is_active(b, args[1])) && refuse_dots_of_the_authors(b, by_julia(f, args, types)...)
     value = dotted ? nothing : worked_out(f, args)
     value === nothing || return value
     if b.forward
@@ -189,7 +193,6 @@ function call!(b::Builder, f, ref, args::Vector{Any}; dotted::Bool = false, base
     isconcretetype(T) || T === Union{} || only_read_one_at_a_time(b, ref, dotted, args)
     isconcretetype(T) || T === Union{} || refuse("the type of the result of ", show_call(ref, dotted),
         " does not follow from its arguments' types ", join(types, ", "))
-    b.forward || refuse_for_the_reverse(b, f, args, types, dotted)
     name = fresh!(b, base)
     b.types[name] = T
     if moves

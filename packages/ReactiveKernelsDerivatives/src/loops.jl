@@ -636,6 +636,7 @@ The entries `x[index]` of the step `s`, one at a time into an array made with
 function gather!(b::Builder, condition, s::Statement)
     x, index = s.args
     n = write!(b, ifelse, condition, write!(b, length, index), 0; base = :n)
+    refuse_an_own_method(b, zeros, Any[Type{eltype(b.types[x])}, Int])
     made = Statement(s.name, zeros, GlobalRef(Base, :zeros), Any[type_name(eltype(b.types[x])), n], false)
     push!(b.steps, made)
     b.definitions[s.name] = made

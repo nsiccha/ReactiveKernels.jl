@@ -314,6 +314,7 @@ function whole_in_cells!(b::Builder, r::Recipe, inputs)
     shared(a) = !(a isa Each) && !is_number(atom_type(b, a))
     args = Any[shared(a) ? Expr(:call, GlobalRef(Base, :Ref), a) : whole(a) for a in inputs]
     types = Type[shared(a) ? Base.RefValue{atom_type(b, a)} : atom_type(b, whole(a)) for a in inputs]
+    refuse_dots_of_the_authors(b, r.op, types)
     name = fresh!(b, only_name(r))
     b.types[name] = Base.promote_op(with_dots, Core.Typeof(r.op), types...)
     push!(b.steps, Written(name, Expr(:., op, Expr(:tuple, args...)), true))

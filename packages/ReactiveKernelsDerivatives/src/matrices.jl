@@ -679,11 +679,15 @@ function start_of_total(b::Builder, x::Symbol, whole, entries = nothing)
         findfirst(((c, _),) -> c isa Fresh && c.type === (is_structured(T) ? total_type(T) : T), entries)
     k === nothing || return first(popat!(entries, k)).expression
     if is_structured(T)
+        refuse_an_own_method(b, zeros, Any[Type{eltype(T)}, Int, Int])
         zeros_ = Expr(:call, GlobalRef(Base, :zeros), Expr(:call, GlobalRef(Base, :eltype), x),
             Expr(:call, GlobalRef(Base, :size), x, 1), Expr(:call, GlobalRef(Base, :size), x, 2))
         return whole === nothing ? zeros_ : added(zeros_, Update(GlobalRef(@__MODULE__, :add_entries!)), Any[whole])
     end
-    whole === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) : computed_anew(b, x, whole)
+    whole === nothing || return computed_anew(b, x, whole)
+    refuse_an_own_method(b, zero, Any[eltype(T)])
+    refuse_dots_of_the_authors(b, zero, Any[T])
+    Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x))
 end
 total_type(T::Type) = is_structured(T) ? Matrix{eltype(T)} : T
 # The cotangent `c` of `x` as each arm of a branch hands it out: of one type.

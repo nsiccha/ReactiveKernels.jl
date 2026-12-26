@@ -685,9 +685,29 @@ end
 # author's has its own `getindex` and `length`, which the reverse is to run.
 function refuse_for_the_reverse(b::Builder, f, args, types, dotted::Bool)
     (f in ONLY_PICKS || f in ONLY_LOOKS) && return
-    # Julia calls `literal_pow` for a power that stands in the text.
-    f === (^) && args[2] isa Int && return refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
+    f, types = by_julia(f, args, types)
     refuse_an_own_method(b, f, dotted ? map(entries_under_a_dot, types) : types)
+end
+# Julia calls `literal_pow(^, x, Val(p))` for `x^p` with a `p` that stands in the text.
+is_literal(f, args) = f === (^) && args[2] isa Int
+by_julia(f, args, types) = is_literal(f, args) ? (Base.literal_pow, Any[typeof(^), types[1], Val{args[2]}]) : (f, types)
+"""
+Refuse `f.(xs...)` that the gradient writes, with operands of the types `types`, where the author has a method for these dots.
+The kernel need not have them: it may call `f` for one entry after the other, or not at all where the reverse does.
+"""
+function refuse_dots_of_the_authors(b::Builder, f, types)
+    any(is_array, types) && !(Union{} in types) || return
+    # These stand in the text as other calls.
+    f === raised && return foreach(((g, k),) -> refuse_dots_of_the_authors(b, g, types[k]), ((max, [1, 2]), (+, [1, 3])))
+    f === unless_zero && return foreach(((g, over),) -> refuse_dots_of_the_authors(b, g, over), ((==, Any[types[2], Int]), (ifelse, Any[types[2], Int, types[1]])))
+    f === (/) && !b.forward && refuse_dots_of_the_authors(b, *, types)
+    # An operand that is dots itself gets there as a `Broadcasted`.
+    or_dots(over) = (Union{T,Base.Broadcast.Broadcasted} for T in over)
+    F = Core.Typeof(f)
+    styled = with_a_style(F, types)
+    runs_an_own_method(b, Base.broadcasted, Any[F, or_dots(types)...]) ||
+        styled !== nothing && runs_an_own_method(b, Base.broadcasted, Any[styled.parameters[2:3]..., or_dots(styled.parameters[4:end])...]) || return
+    refuse("the gradient writes this with the dots of `", nameof(f), ".`, for which you have a method. Julia need not run that here")
 end
 # A call that is written as it stands, once it is known that it writes into nothing.
 function write_asked!(b::Builder, f, args...)
