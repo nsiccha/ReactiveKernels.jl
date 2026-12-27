@@ -45,7 +45,8 @@ function _cpp_feature_runtime(ctx)
     complex = (:complex in ctx.features || :fft in ctx.features) ? _cpp_complex_runtime() : ""
     fft = :fft in ctx.features ? _cpp_fft_runtime(_cpp_is_portable(ctx)) : ""
     cumulative = :cumulative in ctx.features ? _cpp_cumulative_runtime(_cpp_is_portable(ctx)) : ""
-    matrix * cube * failure * ode * linalg * matvec * complex * fft * cumulative
+    step_range = :step_range in ctx.features ? _cpp_step_range_runtime(_cpp_is_portable(ctx)) : ""
+    step_range * matrix * cube * failure * ode * linalg * matvec * complex * fft * cumulative
 end
 
 # Retained by the maintainer C exporter as well as in emitted C++.

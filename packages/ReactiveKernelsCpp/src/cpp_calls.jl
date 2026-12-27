@@ -34,7 +34,8 @@ _cpp_is_vector(a) = a isa _CppValue && a.T <: AbstractVector && _stored_array(a.
 _cpp_is_matrix(a) = a isa _CppValue && a.T <: AbstractMatrix && _stored_array(a.T)
 _cpp_is_number(a) = a isa _CppValue && a.T <: Number
 _cpp_operand_type(a) = a isa _CppTransposed ? _cpp_transposed_type(a) :
-    a isa _CppLazyArray ? a.T : a isa _CppValue ? a.T : Core.Typeof(a)
+    a isa _CppLazyArray ? a.T :
+    a isa _CppValue ? (a.T === _CppStepRange ? _cpp_julia_type(a.T) : a.T) : Core.Typeof(a)
 
 function _cpp_real_array(ctx, name, value)
     eltype(value.T) in _CPP_REAL_ELEMENTS || _cpp_error(ctx, name,
@@ -170,7 +171,7 @@ function _cpp_reshape(ctx, args)
         "`reshape` of a transposed array is not translated yet; `permutedims` copies one first")
     value = _cpp_value(ctx, a)
     # A range has no storage to share, and Julia writes none through its reshape.
-    value.T <: AbstractUnitRange && (value = _cpp_borrow(_cpp_call(ctx, collect, Any[value])))
+    _cpp_lazy_range(value.T) && (value = _cpp_borrow(_cpp_call(ctx, collect, Any[value])))
     value.T <: Union{Vector,Matrix} || _cpp_is_cube(value.T) || _cpp_error(ctx, "`reshape` of a ", value.T,
         " is not translated yet; a vector's, a dense matrix's or a unit range's is")
     value = _cpp_matrix_operand!(ctx, value)
@@ -247,7 +248,7 @@ function _cpp_permutedims(ctx, args)
     row = a isa _CppRowVector
     value = row ? a.vector : _cpp_value(ctx, a)
     if _cpp_is_vector(value)
-        fresh = _cpp_call(ctx, value.T <: AbstractUnitRange ? collect : copy, Any[value])
+        fresh = _cpp_call(ctx, _cpp_lazy_range(value.T) ? collect : copy, Any[value])
         fresh = _cpp_argument!(ctx, fresh, false)
         n = "rk_cpp::length($(fresh.code))"
         return _cpp_reshaped(ctx, permutedims, fresh, row ? [n, "int64_t(1)"] : ["int64_t(1)", n])

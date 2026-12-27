@@ -50,19 +50,24 @@ _cpp_keep!(ctx, value, ::Nothing, j; read = false, written = false) = value
 _cpp_keep!(ctx, value, order::_CppOperandOrder, j; read = false, written = false) = value
 function _cpp_keep!(ctx, value::_CppValue, order::_CppOperandOrder, j; read = false, written = false)
     T, later = value.T, @view order.operands[j+1:end]
+    # The exception runtime reads a record that holds an array where it lies (`_cpp_reference`).
+    record = !_cpp_is_portable(ctx) && !_stored_array(T) && _cpp_holds_array(T)
     !isempty(value.code) && value.literal === nothing && !_cpp_is_bottom(value) && T !== Nothing &&
         any(_cpp_assigns_name, later) || return value
     if read
         _cpp_is_local_name(ctx, value.code) || (value = _cpp_argument!(ctx, value, false))
     else
         # Any other operand's local is a copy already (`_cpp_argument!`).
-        _stored_array(T) || _cpp_is_table(T) || return value
+        _stored_array(T) || _cpp_is_table(T) || record || return value
     end
     name = _cpp_assigned_later(ctx, value.code, later)
     name === nothing && return value
     shown = "`" * string(_cpp_authored_name(name)) * "`"
     _cpp_is_table(T) && _cpp_error(ctx, "an expression reads the table ", shown, " and then assigns ", shown,
         " another one in a later operand; only one name may hold a table. Give the new table another name")
+    record && _cpp_error(ctx, "an expression reads ", shown, ", a tuple that holds an array, and then assigns ", shown,
+        " another one in a later operand. The exception runtime frees the first one there. Give the new tuple ",
+        "another name, or use `runtime = :portable`, which keeps it")
     any(x -> name in _cpp_pushed_names!(Set{Symbol}(), x), later) && _cpp_error(ctx, "an expression reads ", shown,
         " and then both lengthens it with `push!` and assigns ", shown, " another array in a later operand, ",
         "which is not translated; give the new array another name")
