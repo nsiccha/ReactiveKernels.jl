@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11
+
+- On Julia 1.13, `jax_source` again translates positional calls such as
+  `p = Base.Fix1(f, x)` followed by `p(y)`, and likewise for `Base.Fix2`.
+  It could stop at an empty keyword collection even when no keywords
+  were supplied.
+
 ## 0.1.10
 
 - Re-export modules that broadcast a function with an inner reduction.
