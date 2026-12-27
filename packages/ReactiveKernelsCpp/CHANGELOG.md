@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.8
+
+- **Fixed:** `cpp_source` keeps an operand's array where a later operand of the
+  same expression assigns its name another one. `f(a, (a = ones(n); 1.0))` passed
+  the new array to `f`; it passes the first one, as Julia does. This holds for
+  calls, dotted calls, tuples, indices, keywords and `.=`. The portable runtime
+  keeps the array itself. The exception runtime keeps a copy, and refuses with a
+  `CppEmissionError` where a later operand also writes into the array.
+- **Fixed:** `a[i] = x` evaluates `x` before `i`, and the keywords of a call run
+  in Julia's order. `a[i] = (i = 2; 9.0)` could store at the wrong position. A
+  dotted call reads a view at integer positions after a later operand's write
+  into its parent.
+
 ## 0.1.7
 
 - `cpp_source` translates plates over `eachrow` and `eachcol` of matrices.
