@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4
+
+- `wgsl_source` accepts a function that hands on keywords of several types, such as
+  `f(x; kw...) = g(x; kw...)` called as `f(x; by = 2, shift = 0.5)`. It was refused for
+  a value of the type `Any` in a branch or a loop.
+- With ReactiveKernels 0.2.389, shaders can use `logsumexp(U; dims = 1)`, and `mapreduce`
+  and `reduce` with `dims`.
+
 ## 0.1.3
 
 - `wgsl_source`, `wgsl_precision` and `wgsl_refusals` use the Julia source

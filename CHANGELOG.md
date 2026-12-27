@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.389
+
+- `mapreduce`, `reduce`, `count` and `extrema` take `dims` in a kernel for a device, one
+  axis or two, as `sum` does. So does `logsumexp` of LogExpFunctions, which is made of
+  them: `wgsl_source` ended in a `MethodError` for `logsumexp(U; dims = 1)` of a matrix,
+  and refused it for a view and for `U'`. The running value may be a tuple, as in
+  `mapreduce(x -> (x, x^2), (p, r) -> p .+ r, U; dims = 1, init = (0.0, 0.0))`.
+
 ## 0.2.388
 
 - With ReactiveKernelsWGSL 0.1.3, `wgsl_source` asks the providers registered
