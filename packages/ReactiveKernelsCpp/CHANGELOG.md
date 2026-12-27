@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.16
+
+- Regenerate R bindings to reject factors on ordinary numeric and Boolean
+  inputs. Earlier bindings silently read the integer codes. Pass
+  `as.integer(f)` to use codes explicitly. Categorical inputs still read labels.
+
 ## 0.1.15
 
 - **Fixed:** Portable C++ can return an array's block to the workspace

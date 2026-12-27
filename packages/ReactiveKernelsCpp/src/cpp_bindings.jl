@@ -183,8 +183,11 @@ static void rk_r_set_dim(SEXP x, int64_t rows, int64_t cols, const char *entry) 
     UNPROTECT(1);
 }
 static void rk_r_numeric(SEXP x, const char *name, const char *entry) {
-    if (TYPEOF(x) != REALSXP && TYPEOF(x) != INTSXP)
+    if (TYPEOF(x) == REALSXP) return;
+    if (TYPEOF(x) != INTSXP)
         Rf_error("%s: input '%s' must be a numeric vector", entry, name);
+    if (Rf_isFactor(x))
+        Rf_error("%s: input '%s' is a factor. Supply numeric values or explicit integer codes", entry, name);
 }
 static void rk_r_scalar(SEXP x, const char *name, const char *entry) {
     if (XLENGTH(x) != 1) Rf_error("%s: input '%s' must have length one", entry, name);
@@ -231,14 +234,13 @@ static uint32_t rk_r_uint32_element(SEXP x, R_xlen_t j, const char *name, const 
     return (uint32_t)v;
 }
 static bool rk_r_bool_element(SEXP x, R_xlen_t j, const char *name, const char *entry) {
-    double v;
     if (TYPEOF(x) == LGLSXP) {
         int b = LOGICAL(x)[j];
         if (b == NA_LOGICAL) Rf_error("%s: input '%s' cannot represent NA as Bool", entry, name);
         return b != 0;
     }
-    rk_r_numeric(x, name, entry);
-    v = TYPEOF(x) == REALSXP ? REAL(x)[j] : (INTEGER(x)[j] == NA_INTEGER ? NA_REAL : INTEGER(x)[j]);
+    /* The scalar and vector readers check the numeric type once per input. */
+    double v = rk_r_double_element(x, j);
     if (v != 0.0 && v != 1.0) Rf_error("%s: input '%s' must be TRUE, FALSE, zero or one", entry, name);
     return v == 1.0;
 }
@@ -897,6 +899,9 @@ and 67,000 for the search.
 A `Float64` or `Float32`
 input is a numeric R value, an `Int64`, `Int32`, `UInt64` or `UInt32` input
 a numeric one holding representable integers (no `NA`), and a `Bool` input a logical, zero or one.
+Only categorical inputs accept factors and use their labels. For ordinary
+numeric or Boolean inputs, pass the values explicitly, for example
+`as.integer(f)` for the codes or `as.numeric(as.character(f))` for numeric labels.
 Scalar inputs have length one; vector inputs are R vectors of any length.
 
 The value binding returns the WANT: an R double for `Float64`, `Float32`,
