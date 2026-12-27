@@ -7,7 +7,7 @@ using ReactiveKernels, ReactiveKernelsCpp
 import ReactiveKernelsJS
 using Libdl
 using Test
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 const RK = ReactiveKernels
 

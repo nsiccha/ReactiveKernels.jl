@@ -22,42 +22,8 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.394
+## 0.2.396
 
-- **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
-  function is applied to a vector with no entries and has no value or slope at the number that
-  fills its storage. This affected `map(p -> sqrt(x * p), y)` and `[x * log(p) for p in y]` where a
-  row `y` of ragged data is empty or a mask selects nothing; `x * v[mask]` where the first entry
-  of `v` is `NaN` or infinite; and, with `plate_layout = :chains`, `f.(v[mask])` and
-  `x .* v[mask]`, also without `jax.jit` and under `jax.vmap`. The function now counts for no entry,
-  as in Julia. `sum([w[1] * a for a in v[mask]])` no longer stops where `w` is empty too.
-- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped where a cell hands a
-  row of ragged data to a function that reads all of it. These work now: `sum(p -> sqrt(x * p), y)`,
-  `prod(f, y)`, `maximum(f, y)`, `count(f, y)`, `g.(y)` with a local function `g`, a dotted call with
-  a `Ref` beside the row, `cumsum(y)`, `dot(y, z)`, `y' * z`, `y * z'`, `norm(y)`, `zero(y)`,
-  `sum(y; dims = 1)`, `y[1:2]`, `view(y, 1:2)` and `c ? y : z`. Beside a whole vector, as in
-  `g.(y, w)`, a row of one entry is repeated and other lengths raise an error, as in Julia.
-- **Fixed:** a `jax_source` module gave a `NaN` gradient, or stopped, where a function reads
-  `cumsum(y)` of a ragged row and has no value or slope at the sum that would follow if the row's last
-  entry came again, as `sqrt.(x .* cumsum(y))` with `y = [3.0, -2.0]` beside a longer row; and
-  where it reads `vcat(x, y)` with an empty row `y`, as `x ./ vcat(x, y)`.
-- **Fixed:** a `jax_source` module gave a `NaN` gradient, or stopped with a false `DomainError`,
-  where a function reads what a `scan` over a ragged row gives back, as in
-  `h = scan(y; init = x) do s, p; s = 0.5s + abs(p) * x; (s, s); end; sum(x ./ h)`, and the row is
-  shorter than another. With `include_init = true` and with `history` too.
-- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped with a false `DomainError`
-  where a function uses a row of ragged data and a number of that row, as in
-  `sum(map(p -> log(p - least), y))` with another `least` for each row `y`. It also read entries
-  of the next row, which can be smaller than this row's `least`.
-- **Fixed:** with `plate_layout = :chains`, a `jax_source` module stopped where a `scan` with
-  `history` runs over a row of ragged data.
-- With `plate_layout = :chains`, `jax_source` translates a dotted call that checks its argument
-  (`sqrt.(x .* y)`) in a branch that depends on data. It was refused.
-- **Fixed:** a `jax_source` module can run under `jax.vmap` where the cell of a plate selects by the
-  parameters, as in `y[x .* y .> 1.0]`. JAX stopped with `Cannot lower jaxpr with verifier errors`.
-- **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
-  where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
-  that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
   kernel used to refuse the value with a `MethodError`. A value for `W` from the caller, or
@@ -120,6 +86,27 @@ are recorded in the git history only.
   `TypeError`.
 - Another package's `similar` for its own element type no longer makes Julia discard compiled code of
   sums over plates and of methods, which it then compiled again.
+- The repairs of `jax_source` that were made together with this version are in the changelog of
+  ReactiveKernelsJAX, under 0.1.3.
+
+## 0.2.395
+
+- **Breaking:** To call `jax_source` or `jax_driver`, add
+  `packages/ReactiveKernelsJAX` at the same revision and load it with
+  `using ReactiveKernelsJAX`. The requests, results and errors remain in
+  ReactiveKernels. Reading a result still needs only the core.
+- The procedure printer is now `ReactiveKernelsJAX.ProceduresJAX`. Packages
+  that add translations use the names documented by `?ReactiveKernelsJAX`,
+  such as `translate_call` and `elementwise`, in place of private core names.
+- FlatPPL and JAX share the core's graph copy for emission. Neither back
+  end loads the other.
+
+## 0.2.394
+
+- `Base.vect(a, b)` and `getindex(Float64, a, b)`, the calls that Julia makes of `[a, b]` and
+  `Float64[a, b]`, make their array in the item's storage, as those do. `wgsl_source` refused a
+  kernel with such a call, which generated code may write, and `prepare_nonallocating` of a
+  `Procedure` allocated there.
 
 ## 0.2.393
 

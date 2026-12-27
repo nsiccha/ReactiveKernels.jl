@@ -16,7 +16,7 @@ using Test
 include("procedure_cases.jl")
 include("procedure_cpp_program.jl")
 include("cpp_test_helpers.jl")
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel energy(x::Float64) = begin
     value = x * x / 4

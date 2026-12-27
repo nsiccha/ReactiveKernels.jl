@@ -275,7 +275,7 @@ end
 end
 
 @testset "composition keeps builds of one definition over other captures apart" begin
-    isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+    isdefined(@__MODULE__, :rk_jax_available) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
     rename = ReactiveKernels.rename
     literals(x, y) = compose(rename(x, :value => :a), rename(y, :value => :b),
                              composition_literal_reader)

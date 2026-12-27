@@ -1,4 +1,5 @@
 using ReactiveKernels, Test
+include("image_invalidation.jl")
 
 # ReactiveKernels caches compiled code for authoring, binding and gradient
 # preparation in its package image (`src/precompile.jl`). A method another
@@ -13,85 +14,11 @@ const _PROBE_START = raw"""
 const LOADING = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
 using ReactiveKernels
 ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
-""" * "include($(repr(joinpath(@__DIR__, "invalidation_owner.jl"))))\n" * raw"""
-for name in ARGS
-    Core.eval(Main, :(using $(Symbol(name))))
-end
-const RK = ReactiveKernels
-@assert rk_owned(first(methods(RK.Procedures.Repeat))) && !rk_owned(first(methods(sin)))
-# A dropped caller is followed by its depth in the log; the callee whose method
-# table changed is not, and it is the package's to extend.
-dropped(log) = unique(log[i] for i in 1:length(log)-1 if log[i+1] isa Integer && rk_owned(log[i]))
-function count_drops(shapes)
-    for (name, definition) in shapes
-        log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
-        try
-            Core.eval(Main, definition)
-        finally
-            ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
-        end
-        println("SHAPE\t", name, "\t", length(dropped(log)))
-    end
-end
+""" * _PROBE_TOOLS * raw"""
 # Loading logs each inserted Method too. Only MethodInstances are compiled code.
 instances = unique(x for x in LOADING if x isa Core.MethodInstance)
 println("SHAPE\tloading\t", count(rk_owned, instances))
 println("SHAPE\tcontrol, loading\t", length(instances))
-struct GuardValue end
-guard_predicate(x::Int) = x > 0
-RK._any_of(guard_predicate, Any[1, 2])
-# Positive control: an RK method instance whose call the new method matches.
-count_drops(["control" => :(guard_predicate(::GuardValue) = false)])
-"""
-
-# What the image holds.
-const _IMAGE_PROBE = raw"""
-struct GuardMatrix <: AbstractMatrix{Float64} end
-struct GuardVector <: AbstractVector{Float64} end
-struct GuardTag end
-guard_reducer() = 1
-const RGF = RK.RuntimeGeneratedFunctions
-shapes = Any[
-    "SparseArrays _any" => :(Base._any(f, ::GuardMatrix, ::Colon) = false),
-    "SparseArrays _all" => :(Base._all(f, ::GuardMatrix, ::Colon) = true),
-    "SparseArrays resize!" => :(Base.resize!(x::GuardVector, l) = x),
-    "SparseArrays eltype" => :(Base.eltype(::GuardVector) = Float64),
-    "LLVM convert(Ptr)" => :(Base.convert(::Type{Ptr{T}}, ::GuardValue) where {T} = Ptr{T}(0)),
-    "LLVM convert(String)" => :(Base.convert(::Type{String}, ::GuardValue) = ""),
-    "StaticArrays convert(Array)" =>
-        :(Base.convert(::Type{Array{T,N}}, ::GuardValue) where {T,N} =
-            Array{T,N}(undef, ntuple(_ -> 0, N))),
-    "CategoricalArrays convert" =>
-        :(Base.convert(::Type{S}, ::GuardValue) where
-            {S<:Union{AbstractChar,AbstractString,Number}} = error("no value")),
-    "CategoricalArrays similar" =>
-        :(Base.similar(A::Vector, ::Type{GuardValue}, d::NTuple{N,Int} = size(A)) where {N} =
-            error("no value")),
-    "DataStructures zip" => :(Base.zip(a::GuardValue, b::GuardValue...) = a),
-    "SparseArrays vcat" =>
-        :(Base.vcat(a::Union{GuardMatrix,GuardVector}, b::Union{GuardMatrix,GuardVector}...) = a),
-    "OrderedCollections merge" => :(Base.merge(a::GuardValue, b...) = a),
-    "Statistics reducer" => :(ReactiveKernels._plate_counted_fold(::typeof(guard_reducer)) = true),
-    # RK's own extension points: its SparseArrays extension and
-    # ReactiveKernelsPPL add methods to them, which dropped 600 functions.
-    "sparse rows" => :(RK._cell_sparse_rows(::GuardMatrix) = nothing),
-    "sparse type" => :(RK._cell_sparse_type(::Type{GuardMatrix}) = true),
-    "row method" => :(RK._cell_row_method(::typeof(guard_reducer)) = nothing),
-    "metadata function" => :(RK._metadata_function(::typeof(guard_reducer)) = guard_reducer),
-    "gather call" => :(RK._cell_gather_call(::typeof(guard_reducer)) = true),
-    "log gamma" => :(RK._rw_loggamma(::typeof(guard_reducer)) = nothing),
-    "nested plate result" => :(RK._nested_plate_result_type(::Base.RefValue{GuardMatrix}) = Any),
-    "nonallocating" => :(ReactiveKernels.prepare_nonallocating(::GuardMatrix, exemplars...; kwargs...) = nothing),
-    "checked alias" => :(RK._footprint_checked_alias(::typeof(guard_reducer)) = 1),
-    "lazy view" => :(RK._cell_lazy_view(::typeof(guard_reducer)) = true),
-    "graph constructor" => :(RK._kernel_resolve_graph_constructor(
-        ::typeof(guard_reducer), arguments, mod::Module) = nothing),
-    # Each package that caches generated functions adds a method like this one.
-    "RuntimeGeneratedFunctions tag" =>
-        :(RGF.generated_callfunc(f::RGF.RuntimeGeneratedFunction{A,GuardTag,B,C}, args...) where
-            {A,B,C} = nothing),
-]
-count_drops(shapes)
 """
 
 # A kernel whose text a printer writes, and types of another package.
@@ -118,10 +45,13 @@ struct LaterStyle <: Base.Broadcast.AbstractArrayStyle{1} end
 end
 """
 
-# The code that prints JAX: this package's own image holds none of it, so these
+# The JAX package compiles its printer on first use, so these
 # three texts compile what is tested. A package that defines one of these methods
 # must drop none of it.
 const _JAX_PROBE = raw"""
+import ReactiveKernelsJAX
+push!(OWNERS, ReactiveKernelsJAX)
+@assert rk_owned(first(methods(ReactiveKernelsJAX._jax_error)))
 RK.jax_source(guard_text; want = :total)
 # Rows of different lengths and records, with `prepare_data` for the data.
 @kernel guard_rows(rows::Vector{Vector{Float64}}, weight::Vector{Float64}, group::Vector{Int64}) = begin
@@ -160,10 +90,10 @@ count_drops([
     # BayesianRegressionModels names its components so.
     "JAX, nameof" => :(Base.nameof(::typeof(later_function)) = :later),
     "JAX, parentmodule" => :(Base.parentmodule(::typeof(later_function)) = Main),
-    "JAX, special function" => :(RK._jax_elementwise(::typeof(later_function)) = "later"),
-    # `ReactiveKernelsStatisticsExt`, which any package that loads Statistics brings.
+    "JAX, special function" => :(ReactiveKernelsJAX.elementwise(::typeof(later_function)) = "later"),
+    # `ReactiveKernelsJAXStatisticsExt`, which any package that loads Statistics brings.
     "JAX, Statistics quantile" =>
-        :(RK._jax_call(ctx::RK._JaxContext, ::typeof(later_function), args::Vector{RK._PyVal}, kw) = nothing),
+        :(ReactiveKernelsJAX.call(ctx::ReactiveKernelsJAX.Context, ::typeof(later_function), args::Vector{ReactiveKernelsJAX.Operand}, kw) = nothing),
     "JAX, StaticArrays length, by type" => :(Base.length(::Type{LaterVector}) = 0),
     "JAX, StaticArrays convert" => :(Base.convert(::Type{Array{T}}, ::LaterVector) where {T} = T[]),
     "JAX, StaticArrays convert(Array)" =>
@@ -240,25 +170,11 @@ count_drops([
 if VERSION < v"1.11-"
 @testset "other packages' methods drop no code from the image" begin
 @testset "$label" for (label, probe, shapes) in (
-        ("the image and JAX texts", _IMAGE_PROBE * _TEXT_PROBE * _JAX_PROBE, 78),
+        ("the image and JAX texts", _IMAGE_PROBE * _TEXT_PROBE * _JAX_PROBE, 81),
         ("C++ texts", _TEXT_PROBE * _CPP_PROBE, 11))
-    command = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project())
-               -e $(_PROBE_START * probe)`
-    counts = Dict{String,Int}()
-    for line in eachline(pipeline(command; stderr = stderr))
-        startswith(line, "SHAPE\t") || continue
-        _, name, n = split(line, '\t')
-        counts[name] = parse(Int, n)
-    end
-    @test length(counts) == shapes
-    # The count sees RK's own dropped functions at all.
-    @test get(counts, "control", 0) > 0
+    counts = test_image_keeps_code(_PROBE_START * probe, shapes)
     # The log was on while the package and its dependencies loaded.
     @test get(counts, "control, loading", 0) > 0
-    for (name, n) in counts
-        startswith(name, "control") && continue
-        @test (name, n) == (name, 0)
-    end
 end
 end
 end

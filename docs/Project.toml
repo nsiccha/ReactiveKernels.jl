@@ -19,6 +19,7 @@ Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
 ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
+ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
 ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
 ReactiveKernelsWGSL = "ebcbc221-fc8e-4a23-af16-b327e8475fd7"
@@ -65,6 +66,9 @@ path = "../packages/ReactiveKernelsFlatPPL"
 
 [sources.ReactiveKernelsCpp]
 path = "../packages/ReactiveKernelsCpp"
+
+[sources.ReactiveKernelsJAX]
+path = "../packages/ReactiveKernelsJAX"
 
 [sources.ReactiveKernelsDistributionKernels]
 path = "../packages/ReactiveKernelsDistributionKernels"

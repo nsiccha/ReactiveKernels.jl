@@ -3,7 +3,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import ReactiveKernelsJS
 using DifferentiationInterface: AutoEnzyme
 import Enzyme, Statistics
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 function totals(shift)
     @kernel shifted(offset::Float64, xs::Vector{Float64}) = begin

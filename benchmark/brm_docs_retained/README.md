@@ -14,7 +14,7 @@ prefix, and the complete public OU and wastewater model sources. It writes
 the actual Julia expressions with their ordinary printers.
 
 Use a consumer environment resolved with this ReactiveKernels worktree,
-ReactiveKernelsPPL, the pinned BRM source, and StanBlocks. Run through the
+ReactiveKernelsJAX from the same revision, ReactiveKernelsPPL, the pinned BRM source, and StanBlocks. Run through the
 usual compute-token wrapper on the KB fleet:
 
 ```sh

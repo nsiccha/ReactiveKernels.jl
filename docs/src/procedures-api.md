@@ -23,7 +23,7 @@ Private = false
 ## JAX printer
 
 ```@autodocs
-Modules = [ReactiveKernels.ProceduresJAX]
+Modules = [ReactiveKernelsJAX.ProceduresJAX]
 Order = [:module, :type, :function]
 Public = true
 Private = false

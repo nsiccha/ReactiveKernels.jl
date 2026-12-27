@@ -5,7 +5,7 @@ module TestExportedStructs
 # derivatives against closed forms.
 using ReactiveKernels, ReactiveKernelsCpp, Test
 import Eigen_jll
-include(joinpath(@__DIR__, "jax_python.jl"))
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 include(joinpath(@__DIR__, "cpp_test_helpers.jl"))
 
 # A plain struct beside arrays, built by Julia's own constructor.

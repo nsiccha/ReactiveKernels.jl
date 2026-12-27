@@ -66,7 +66,7 @@ tracing the result is a Python integer, so it can size an array.
 
 ## Statistics reductions
 
-With Statistics loaded (`ReactiveKernelsStatisticsExt`, RK 0.1.262), `mean(x)`, `mean(f, x)`, `var(x)` and `std(x)` translate, with the keywords `dims` (one integer known while JAX traces, or `:`), and for `var` and `std` also `corrected` (a literal `true` or `false`) and `mean`. Each is the core `sum`, `length` and `size` translation it composes, `sum(x) / length(x)` and `sum(abs2.(x .- m)) / (n - corrected)`, so a padded row or a `dims` reduction reads only its valid entries and `prepare_data` takes NumPy's spelling. Over `dims` the reduced axis keeps length one, as in Julia. An empty argument, or one entry with `corrected`, gives Julia's NaN. Before, Statistics' own methods, which branch, were refused as "the function `_mean` has loops or branches".
+With Statistics loaded (`ReactiveKernelsJAXStatisticsExt`), `mean(x)`, `mean(f, x)`, `var(x)` and `std(x)` translate, with the keywords `dims` (one integer known while JAX traces, or `:`), and for `var` and `std` also `corrected` (a literal `true` or `false`) and `mean`. Each is the core `sum`, `length` and `size` translation it composes, `sum(x) / length(x)` and `sum(abs2.(x .- m)) / (n - corrected)`, so a padded row or a `dims` reduction reads only its valid entries and `prepare_data` takes NumPy's spelling. Over `dims` the reduced axis keeps length one, as in Julia. An empty argument, or one entry with `corrected`, gives Julia's NaN. Before, Statistics' own methods, which branch, were refused as "the function `_mean` has loops or branches".
 
 ## Rows read at a prepared index
 
@@ -90,19 +90,19 @@ functions compute, keep the literal translation.
 
 A package extension can map its own callable during source emission. Julia execution is unchanged; ordinary `jax.grad` differentiates the emitted primal without a registered derivative rule.
 
-Use `ReactiveKernels._jax_elementwise(::typeof(f))` for scalar calls and `f.(xs)`. Return a Python callable name, `name => source` defining a module-level helper, or `nothing` for fallback translation. This does **not** register ordinary array calls: Julia's `exp(A)` is a matrix exponential; `exp.(A)` applies scalar exponentials.
+Use `ReactiveKernelsJAX.elementwise(::typeof(f))` for scalar calls and `f.(xs)`. Return a Python callable name, `name => source` defining a module-level helper, or `nothing` for fallback translation. This does **not** register ordinary array calls: Julia's `exp(A)` is a matrix exponential; `exp.(A)` applies scalar exponentials.
 
 For a positional whole-function call, including an array-valued helper, define
-`_jax_function_call(ctx::_JaxContext, ::typeof(my_function), args::Vector{_PyVal})`.
-Qualify RK names with `ReactiveKernels`, as in the executable example below.
+`translate_call(ctx::Context, ::typeof(my_function), args::Vector{Operand})`.
+Qualify these names with `ReactiveKernelsJAX`, as in the executable example below.
 
 The annotations specialize RK's generic method. This positional hook follows scalar/elementwise mappings and precedes recorded/provider source and lowered code. It leaves keywords untouched.
 
-Each argument has a Python expression `code` and Julia type `T`. Parenthesize operands. Return a `_PyVal` or call `_jax_traceable_or_lowered(ctx, f, args)` for source fallback.
+Each argument has a Python expression `code` and Julia type `T`. Parenthesize operands. Return an `Operand` or call `source_call(ctx, f, args)` for source fallback.
 
-`_jax_result(f, args, expression)` infers the native result type and rank from the call. Implement that result and shape with runtime expressions. It carries an input extent without deriving new lengths or padding axes. For shape-preserving elementwise calls, `_jax_elementwise_result(f, args, expression)` also preserves padded axes and packed shapes.
+`result(f, args, expression)` infers the native result type and rank from the call. Implement that result and shape with runtime expressions. It carries an input extent without deriving new lengths or padding axes. For shape-preserving elementwise calls, `elementwise_result(f, args, expression)` also preserves padded axes and packed shapes.
 
-For changed shape or ragged structure, the full constructor is `_PyVal(code, T, static, extent, limit, padded)`. Short constructors default `static=false`, `extent=""`, `limit=""`, and `padded=0`.
+For changed shape or ragged structure, the full constructor is `Operand(code, T, static, extent, limit, padded)`. Short constructors default `static=false`, `extent=""`, `limit=""`, and `padded=0`.
 
 | Field | Meaning |
 | --- | --- |
@@ -111,20 +111,26 @@ For changed shape or ragged structure, the full constructor is `_PyVal(code, T, 
 | `limit::String` | Static upper-bound expression of a data-dependent integer, for loops and allocation; empty when absent. |
 | `padded::Int` | Bitmask of padded axes (bit `k-1` for axis `k`), implicit for a vector; for a tuple, of its fields with a length. |
 
-Use `_jax_function_call(ctx, reshape, _PyVal[block, shape])` with a padded vector and integer pair, or pass separate dimensions. Blocks of lengths four and three can represent `(2,2)` and `(1,3)`. Use the emitter's `size`, `vec`, broadcast and reduction translations. Reading `code.shape` sees only flat column-major storage. The matrix-exponential example requires dense input.
+Use `translate_call(ctx, reshape, Operand[block, shape])` with a padded vector and integer pair, or pass separate dimensions. Blocks of lengths four and three can represent `(2,2)` and `(1,3)`. Use the emitter's `size`, `vec`, broadcast and reduction translations. Reading `code.shape` sees only flat column-major storage. The matrix-exponential example requires dense input.
+
+### Declared names
+
+```@docs
+ReactiveKernelsJAX
+```
 
 ### Host preparation and helpers
 
-The hook also serves `prepare_data`, where `ctx.host !== nothing`. RK rewrites `jnp.*` to `np.*`, `jsp.*` to `ssp.*` (SciPy special functions), and `jax.scipy.linalg.*` to `scipy.linalg.*`. `_jax_result` uses these host spellings for all-static operands too, keeping shape/literal arithmetic usable in Python guards. Branch on `ctx.host` if different host mathematics is needed. Leftover device-only constructs (`jax.lax`, `.at[...]`) cannot form host preparation: the recipe stays on device or is reported untranslated, according to the preparation boundary.
+The hook also serves `prepare_data`, where `ctx.host !== nothing`. RK rewrites `jnp.*` to `np.*`, `jsp.*` to `ssp.*` (SciPy special functions), and `jax.scipy.linalg.*` to `scipy.linalg.*`. `result` uses these host spellings for all-static operands too, keeping shape/literal arithmetic usable in Python guards. Branch on `ctx.host` if different host mathematics is needed. Leftover device-only constructs (`jax.lax`, `.at[...]`) cannot form host preparation: the recipe stays on device or is reported untranslated, according to the preparation boundary.
 
-Define Python helpers with `_jax_helper!(ctx, name, source)` and use its **returned name**. It emits each name once; host mode emits a NumPy twin with an `_np` suffix. Names must be unique across the module. For all-static operands in device mode, use `_host_helper!(ctx, name, source)` when a host spelling exists: `_jax_result` cannot discover JAX calls inside separate helper bodies. `_jax_elementwise` pairs select automatically. Custom helpers must not mutate inputs; RK cannot enforce ownership on arbitrary Python text or translate independently written derivatives.
+Define Python helpers with `helper!(ctx, name, source)` and use its **returned name**. It emits each name once; host mode emits a NumPy twin with an `_np` suffix. Names must be unique across the module. For all-static operands in device mode, use `host_helper!(ctx, name, source)` when a host spelling exists: `result` cannot discover JAX calls inside separate helper bodies. `elementwise` pairs select automatically. Custom helpers must not mutate inputs; RK cannot enforce ownership on arbitrary Python text or translate independently written derivatives.
 
 ### Executable scalar and matrix example
 
 This file defines owned helpers, mappings and kernels. The loop in `triple` requires its mapping for translation; matrix exponential demonstrates whole-array mathematics distinct from elementwise mapping.
 
 ```@example jax
-using ReactiveKernels, Markdown # hide
+using ReactiveKernels, ReactiveKernelsJAX, Markdown # hide
 translation_file = joinpath(pkgdir(ReactiveKernels), "examples", "jax_translations.jl") # hide
 include(translation_file) # hide
 Markdown.parse("```julia\n" * read(translation_file, String) * "\n```") # hide
