@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.7
+
+- `jax_source` translates generators and comprehensions in a function built with
+  `compile_helper`, such as `sum(2v for v in x)` and `[v * s for v in x]`. It refused
+  them all. As in an `@kernel`, a filtered comprehension such as `[v for v in x if v > 0]`
+  is still refused: its length depends on the values. Requires ReactiveKernels 0.2.402.
+- **Fixed:** in an exported module, `map(f, x)` over an empty vector gives an empty
+  vector, as in Julia and in a comprehension. It raised an error where `f` reduces
+  another empty vector, as in `sum(map(v -> sum(w * v for w in x), x))`.
+
 ## 0.1.6
 
 - **Fixed, wrong results and overwritten inputs.** Re-export modules that

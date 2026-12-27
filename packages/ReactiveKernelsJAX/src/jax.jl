@@ -3438,7 +3438,22 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
     end
     fn = _jax_element_callable!(ctx, inner, hint, params_code, result.code)
     active === nothing || (fn = _jax_slots_active_cell(ctx, _py_atom(fn), params_code))
-    v = _PyVal(mapped(_jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")"), T, false, axis)
+    # Julia calls the function for no element of an empty vector. `jax.vmap` traces it then
+    # too, and a check in it can raise: an empty vector maps to no values, as in a
+    # comprehension (`_jax_collection_values`). Arrays keep their width where nothing raises.
+    unmapped = isempty(selected) && active === nothing && !repeating && isempty(axis) && E isa Type &&
+        (E <: Number || (_jax_element_array(E) || _jax_element_record(E)) &&
+                        any(line -> startswith(lstrip(line), "raise "), inner.lines))
+    if unmapped
+        rows = _jax_bind!(ctx, :collection, first(collections))
+        args_code[1] = rows.code
+        entries = eltype(rows.T)
+        stored = _jax_is_tuple(entries) ? first(_jax_record_leaf(rows.code, entries)) : rows.code
+    end
+    call = _jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")"
+    unmapped && (call = _jax_unless_empty(call, _jax_no_values(E, false),
+                                          _py_infix("<", ["0", _py_atom(stored) * ".shape[0]"])))
+    v = _PyVal(mapped(call), T, false, axis)
     # Numerical arrays of one stored shape (every mapped element has the
     # shape of the others under `vmap`) stack into rows without padding: a
     # row read is the dense array it is, as an earlier plate's full rows are.
@@ -3551,11 +3566,13 @@ _jax_oneto_call(ctx::_JaxContext, iter) =
     _jax_iterator_callee(ctx, iter) in (Base.OneTo, Base.OneTo{Int}, Base.oneto)
 # `a:b`, also as a generated body spells it, its callee qualified
 # (`Base.:(:)`): a kernel's loop embedded in another kernel's loop is
-# translated from that body (`_jax_source_call`).
+# translated from that body (`_jax_source_call`). There `2 .* xs` has a qualified
+# operator too, which is no function.
 _jax_colon_call(ctx::_JaxContext, iter, nargs = 2) =
     iter isa Expr && iter.head === :call && length(iter.args) == nargs + 1 &&
     (iter.args[1] === :(:) ||
-     iter.args[1] isa Union{GlobalRef,QuoteNode} && _jax_resolve(ctx, iter.args[1]) === Colon())
+     iter.args[1] isa Union{GlobalRef,QuoteNode} && _broadcast_operator_callee(iter.args[1]) === nothing &&
+     _jax_resolve(ctx, iter.args[1]) === Colon())
 
 # A generator's element and whether its filter keeps it (`nothing` without a
 # filter). Julia evaluates the filter at every element, and the element only
@@ -7486,7 +7503,12 @@ function _jax_lambda_expr(ctx::_JaxContext, ex)
 end
 _jax_expr(ctx::_JaxContext, ::Val{:->}, ex) = _jax_lambda_expr(ctx, ex)
 
-_translation_lambda(args) = Emission.recorded_lambda(_jax_error, args)
+function _translation_lambda(args)
+    lifted = Emission.recorded_lambda(_jax_error, args)
+    lifted === nothing && return nothing
+    lambda, captures, mod = lifted
+    Emission.written_generators(_jax_error, lambda, mod), captures, mod
+end
 
 function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyVal})
     f.write_error === nothing || throw(JAXEmissionError(f.write_error))
@@ -12396,7 +12418,11 @@ _jax_source_call(ctx::_JaxContext, f, args::Vector{_PyVal}, mod, source = _NO_KE
 
 # The parameters, body and captures of a source function, refused in this
 # target's words (`Emission.operation_body`).
-_jax_op_body(f) = Emission.operation_body(_jax_error, f)
+# A function built with `compile_helper` keeps no other source of its generators.
+function _jax_op_body(f)
+    params, body, captures = Emission.operation_body(_jax_error, f)
+    params, Emission.written_generators(_jax_error, body, Emission.record_module(f)), captures
+end
 _translation_op_body(f, source) = Emission.operation_body(_jax_error, f, source)
 const _translate_whole_branch = Emission.translates_whole_branch
 

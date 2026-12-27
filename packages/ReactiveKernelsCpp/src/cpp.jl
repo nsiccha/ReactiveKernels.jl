@@ -2479,6 +2479,7 @@ function _cpp_expr(ctx, ex; final = false)
             lifted = Emission.recorded_lambda(_cpp_refusal(ctx), ex.args[2:end])
             lifted === nothing && _cpp_error(ctx, "unrecognized source record constructor")
             lambda, captures, mod = lifted
+            lambda = Emission.written_generators(_cpp_refusal(ctx), lambda, mod)
             locals = Dict{Symbol,Any}(n => _cpp_expr(ctx, x) for (n, x) in pairs(captures))
             return _cpp_closure(_cpp_subcontext(ctx; mod, locals, captures = nothing), lambda)
         end
@@ -4451,6 +4452,8 @@ function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURC
         "has no generated body, and no recipe source reached it")
     params, body, captures = Emission.operation_body(_cpp_refusal(ctx), f, source)
     mod = _kernel_endpoint_source_module(f)
+    # A function built with `compile_helper` keeps no other source of its generators.
+    source isa Expr || (body = Emission.written_generators(_cpp_refusal(ctx), body, Emission.record_module(f)))
     body = _stable_spliced_body(body, params, captures, mod)
     _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(_zip(params, args)),
                 mod, captures, arguments = params)

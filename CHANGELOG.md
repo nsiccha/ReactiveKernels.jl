@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.402
+
+- **Added:** `ReactiveKernels.Emission.written_generators(refuse, body, mod)`, for
+  packages that translate kernels. In the code of a function built with
+  `compile_helper`, it writes generators and comprehensions as Julia does, such as
+  `[2x for x in xs]`. ReactiveKernelsCpp 0.1.14 and ReactiveKernelsJAX 0.1.7 use it to
+  export such functions, which they refused.
+
 ## 0.2.401
 
 - `wgsl_source` and the device form of a method accept a derivative rule whose only array has the

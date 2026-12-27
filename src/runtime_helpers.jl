@@ -156,7 +156,8 @@ Multiple methods, `where` parameters, varargs and macros are unsupported.
 Supply trusted code only. Calls execute the Julia operations in the definition.
 
 Use [`@kernel`](@ref) for a graph with named inputs and outputs. A helper
-called in a kernel is translated within each exporter's supported subset.
+called in a kernel is translated within each exporter's supported subset,
+generators included.
 """
 function compile_helper(def::Expr; mod::Module, bindings::NamedTuple = (;))
     def.head in (:function, :(=)) && length(def.args) == 2 &&
