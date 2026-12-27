@@ -128,7 +128,7 @@ function _in_arena(f, source, names, mod, captured, known)
         code = _expanded(code.args[2], mod, (Symbol("@simd"),))
         loops > 0 && _lifts(names, code, keys(captures)) && return _InArena(_helper_record(names, code, mod, captures), derivatives)
     end
-    makes = !isempty(derivatives) || _makes_arrays(source) || _calls_fill(source, mod) || _calls_one_of(source)
+    makes = !isempty(derivatives) || _makes_arrays(source, _type_names(source, mod, types, (names..., keys(captured)...))) || _calls_fill(source, mod) || _calls_one_of(source)
     code, captures, calls = rewritten(_plain_macros(source))
     makes || calls || return _without_plans(f)
     _lifts(names, code, keys(captures)) ? _InArena(_helper_record(names, code, mod, captures), derivatives) : nothing
@@ -215,8 +215,8 @@ _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_com
     Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
 _sized_stack(ex) = Meta.isexpr(ex, :call, 2) && _last_name(ex.args[1]) === :stack && Meta.isexpr(ex.args[2], :generator) &&
     all(s -> Meta.isexpr(s, :(=)), ex.args[2].args[2:end])
-_makes_arrays(ex) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex) !== nothing ||
-    ex isa Expr && !(ex.head in (:quote, :inert)) && any(_makes_arrays, ex.args)
+_makes_arrays(ex, types = ()) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex, types) !== nothing ||
+    ex isa Expr && !(ex.head in (:quote, :inert)) && any(a -> _makes_arrays(a, types), ex.args)
 
 # A call that may make an array out of numbers alone, as `(function, arguments...)`
 # for `ProceduresDevice.made`; `nothing` for any other expression. A name decides
@@ -234,8 +234,34 @@ _makes_undefined(ex) = length(ex.args) >= 2 && Meta.isexpr(ex.args[1], :curly) &
     _last_name(ex.args[1].args[1]) in (:Vector, :Matrix, :Array) && _last_name(ex.args[2]) === :undef
 _last_name(f) = f isa Symbol ? f : f isa GlobalRef ? f.name :
     Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : nothing
-_names_number_type(x) = (name = _last_name(x); name isa Symbol && isdefined(Base, name) &&
-    (T = getglobal(Base, name); T isa Type && T <: Number))
+# What may be a type of numbers before the brackets of `Float64[a, b]`: one by its name, also
+# by a name that its module gives it; the type of something, as in `eltype(x)[a, b]`; and a
+# variable of `types`, those that hold a type wherever the code has them (`_type_names`).
+_names_number_type(x, types = ()) = x isa Symbol && x in types || _gives_type(x, types) || _is_number_type(_value_named(x, nothing)) ||
+    (name = _last_name(x); name isa Symbol && isdefined(Base, name) && _is_number_type(getglobal(Base, name)))
+_is_number_type(@nospecialize(T)) = T isa Type && T <: Number
+_gives_type(x, types) = Meta.isexpr(x, :call) && length(x.args) >= 2 && (name = _last_name(x.args[1]);
+    name in (:eltype, :typeof, :promote_type, :promote_typeof, :promote_eltype) || name in (:float, :real, :widen) && _names_number_type(x.args[2], types))
+_made_call(ex, types) = Meta.isexpr(ex, :ref) && _names_number_type(ex.args[1], types) ? (GlobalRef(Base, :getindex), ex.args...) : _made_call(ex)
+# The names in `code` that stand for a type and nothing else: `given`, which `where` binds,
+# each variable that only ever gets one, as in `T = eltype(x)`, and the types of the module.
+# `arguments` are the variables that have a value before.
+function _type_names(code, mod, given = (), arguments = ())
+    types, others = Set{Symbol}(given), setdiff!(Set{Symbol}(arguments), given)
+    function walk(ex)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return
+        if ex.head === :(=) && ex.args[1] isa Symbol
+            push!(_names_number_type(ex.args[2], types) ? types : others, ex.args[1])
+        elseif ex.head === :ref && ex.args[1] isa Symbol
+            _is_number_type(_value_named(ex.args[1], mod)) && push!(types, ex.args[1])
+        else
+            union!(others, ex.head in (:->, :function) || _runs_later(ex) && ex.head === :(=) ? _parameters(ex.args[1]) : _assigned_by(ex))
+        end
+        foreach(walk, ex.args)
+    end
+    walk(code)
+    setdiff!(types, others)
+end
 # What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
 const _DeviceColumn = Union{Number,ProceduresDevice.DeviceVector{<:Number}}
 for f in (:vcat, :_native_vcat)
@@ -320,7 +346,7 @@ function _arena_code(k::PreparedKernel, callables, known, may_be_one)
     ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
     callables = (callables..., derivatives...)
     ast = _statements_joined(ast)
-    around = _Surroundings(known, length(callables))
+    around = _Surroundings(known, length(callables), _type_names(ast, nothing))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables, may_be_one)
@@ -374,7 +400,7 @@ function _with_arena_locals(ex, types, around)
         return Expr(:call, GlobalRef(@__MODULE__, _gives_julias(ex.args[2:end], around) ? :_call_plainly : :_call_traced), _ARENA,
             _reads_traced(around, traced), ex.args[1], map(go, ex.args[2:end])...)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)
-    made = _made_call(ex)
+    made = _made_call(ex, around.named)
     made === nothing || return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, map(a -> _lifted(go(a), around), made)...)
     _runs_at_once(ex, around) && return Expr(:call, ex.args[1], map(a -> _runs(a, go, around), (Meta.isexpr(ex.args[end], :generator) ? _plain_clauses(ex) : ex).args[2:end])...)
     Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) && return Expr(:., _runs(ex.args[1], go, around), go(ex.args[2]))
