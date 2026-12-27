@@ -8,7 +8,7 @@ using ReactiveKernels: cpp_source, CppEmissionError, @traceable
 
 # What a refusal says.
 const ALIAS = "alias"
-const TUPLE = "tuples containing arrays"
+const SHARED = "another array while `p` holds its first one"
 const NESTED = "nested arrays"
 const BORROWED = "holds a borrowed array and is assigned an owned one"
 const IDENTITY = "needs their Julia object identity"

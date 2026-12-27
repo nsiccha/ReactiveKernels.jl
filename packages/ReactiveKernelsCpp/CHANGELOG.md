@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.11
+## 0.1.12
 
 - **Fixed:** a generator sum, a comprehension or `Tuple(… for q in t)` whose body assigns
   an input to an array's name, as in `sum((b[1] += t; b = x; b[1]) for t in 1:3)`, is
@@ -18,7 +18,23 @@
   the element read the filter's `v`. Both runtimes gave a wrong value.
 - **Fixed:** a generator in the body of a `for` loop can assign the loop's variable, as in
   `for v in x; s += sum((v = v + 1.0; v * u) for u in 1:2); end`. The C++ did not compile.
-  This needs ReactiveKernels 0.2.396.
+  This needs ReactiveKernels 0.2.397.
+
+## 0.1.11
+
+- **Added:** `cpp_source` translates integer ranges with a step, such as
+  `for i in length(x):-1:1` and `x[a:s:b]`, and `promote_type` of known types,
+  as in `convert(promote_type(Float64, typeof(a)), a)`, in both runtimes.
+- **Added:** in the exception runtime, a helper may write its array argument
+  and return it. Both names then hold one array, so a later write through
+  either is read through both. A tuple may hold arrays.
+- **Added:** in the exception runtime, one tuple or named tuple WANT returns
+  through input and output records:
+  `void name(const name_inputs*, name_outputs*)`. The records are those of
+  `runtime = :portable`; errors throw. Scalar and vector entries keep their
+  signatures.
+- **Fixed:** in the exception runtime, `a = b = zeros(n)` gives both names one
+  array. A write through `a` was not read through `b`.
 
 ## 0.1.10
 

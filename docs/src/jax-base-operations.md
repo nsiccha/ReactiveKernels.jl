@@ -30,6 +30,7 @@ of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. Fro
 share an array but need not (`b = flag ? A : C`), or no store spells the entry (a
 list that holds one array twice, `rows = [A, A]`), a later read of the other name is
 refused. So is one of an array that a local function (`f = w -> …`) wrote into.
+From ReactiveKernelsJAX 0.1.4 `v = fill!(out, x)` names `out` too.
 `rows[1] = y` puts another array into a list: a name that was read before, by
 `a = rows[1]` or `(a, b) = rows`, keeps the old one, also where a helper makes the
 store (from 0.2.350; before, `a` got the new values without an error). From
@@ -108,11 +109,11 @@ the gradient at a masked zero is NaN in both.
 
 ## Shared arrays in `prepare_data`
 
-Arrays are shared and copied as in Julia (RK 0.2.291). `tmp = B[:, 1]` is a copy,
-so two columns can be swapped through it, and a store through `b = B` or
-`v = view(B, :, j)` reaches `B`. NumPy copies where Julia shares for `vec(B)` of a
-matrix and for a view by an index vector. A statement that stores through one of
-those names and then reads the other runs in the JAX functions instead.
+Arrays are shared and copied as in Julia (RK 0.2.379). `tmp = B[:, 1]` is a copy,
+and a store through `b = B` or `v = view(B, :, j)` reaches `B`. NumPy copies where
+Julia shares for `vec(B)` of a matrix, a view by an index vector and `r` in
+`rows = [r, s]`. A statement that stores through one name, as `rows[1][1] = 0.0`,
+and then reads the other runs in the JAX functions, or is refused.
 
 A helper may give its argument another array on some paths and then write into it,
 `if c; v = copy(v); end; v[1] = 9.0` (RK 0.2.357): the caller's array gets the store

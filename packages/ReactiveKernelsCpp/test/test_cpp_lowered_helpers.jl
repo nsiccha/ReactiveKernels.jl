@@ -208,13 +208,6 @@ lowered_text(n) = "n is $n, not 1"
 # that the exception runtime's message is Julia's.
 const AUTHORED = (:string_message, :joined_message, :described_message, :listed_positions, :called, :interpolated)
 
-# The exception runtime refuses these forms with two existing limitations,
-# which `cpp_entry`'s portable runtime does not have: a tuple holding arrays
-# ("tuples containing arrays require reference-preserving storage") and a
-# helper returning an array its argument owns, as `unoriented(::Columns, P)`
-# returns `P` (todo `1c8hdjy`).
-const PORTABLE_ONLY = (:simplex_columns, :named_rows, :tuple_loop)
-
 const X = [-1.25, 0.25, 0.75, 2.0, 1.0, -0.5]
 const CASES = [(X, 3, [3, 1, 1]), (X, 3, [2, 1]), (X, 1, [1]), (X[1:2], 1, [1]), (Float64[], 0, Int64[]),
                ([0.5, 1.5, -2.0, 4.0, 0.0, 0.0, 3.0, 1.0], 4, [1, 2, 3, 4])]
@@ -283,11 +276,10 @@ end
     end
     @testset "values and errors ($runtime)" for runtime in (:portable, :exceptions)
         portable = runtime === :portable
-        forms = portable ? FORMS : filter(form -> !(first(form) in PORTABLE_ONLY), FORMS)
-        sources = [cpp_source(spec; want = :result, name, runtime) for (name, spec) in forms]
-        portable || push!(sources, CHECKED, (checked(name) for (name, _) in forms)...)
+        sources = [cpp_source(spec; want = :result, name, runtime) for (name, spec) in FORMS]
+        portable || push!(sources, CHECKED, (checked(name) for (name, _) in FORMS)...)
         compiled(sources; flags = portable ? ["-fno-exceptions", "-Wall", "-Werror"] : ["-Wall"]) do symbol
-            @testset "$name" for (name, spec) in forms
+            @testset "$name" for (name, spec) in FORMS
                 native, fn = prepare(spec; want = :result), symbol(portable ? name : Symbol(:checked_, name))
                 for (x, n, k) in CASES
                     expected = try native(copy(x), n, k) catch err; err end

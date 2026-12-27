@@ -127,6 +127,8 @@ mutable struct _CppViews
     assigned::Vector{Tuple{_CppBinding,_CppHeld,Any}}
     # The copies of an expression's operands (`_cpp_keep!`), which are no views.
     kept::Vector{_CppTakenView}
+    # What each C++ reference of the exception runtime refers to (`cpp_aliases.jl`).
+    objects::Dict{String,Union{Nothing,String}}
 end
 _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,_CppArrayOrigin}(),
     Dict{String,Int}(), Dict{String,_CppHeld}(), Set{String}(),
@@ -134,9 +136,9 @@ _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,_CppArrayOrig
     Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppBinding}}(), Dict{String,Tuple{Any,_CppValue}}(),
     Tuple{_CppTakenView,Set{String}}[], _CppTakenView[], Tuple{_CppTakenView,Any}[],
-    Tuple{_CppBinding,_CppHeld,Any}[], _CppTakenView[])
+    Tuple{_CppBinding,_CppHeld,Any}[], _CppTakenView[], Dict{String,Union{Nothing,String}}())
 
-_cpp_holds_array(T) = _cpp_has_array(T) && !(T <: AbstractUnitRange)
+_cpp_holds_array(T) = _cpp_has_array(T) && !_cpp_lazy_range(T)
 _cpp_borrows(v::_CppValue) = v.T isa Type && v.owned !== true && _cpp_holds_array(v.T)
 _cpp_is_new_array(ctx, code) = code in ctx.ownership.fresh || code in ctx.ownership.built
 _cpp_array_origin(ctx, code) = get(ctx.ownership.views.origins, code, nothing)
@@ -157,6 +159,7 @@ function _cpp_note_binding!(ctx, name, reference, codes; block = ctx.lines)
         delete!(views.origins, name)
     end
     delete!(views.known, name)
+    _cpp_note_object!(ctx, name, reference, codes, block)
     order = views.made[name] = views.count += 1
     points = !isempty(codes) && _cpp_points(ctx, first(codes))
     port = block !== nothing && length(codes) == 1 && _cpp_is_port(ctx, only(codes))
@@ -178,7 +181,8 @@ function _cpp_local_held(ctx, name, own, reference, code)
     storage = if _cpp_is_portable(ctx)
         isempty(held.storage) ? Set([own]) : held.storage
     elseif _cpp_points(ctx, code) ||
-           reference && (haskey(ctx.ownership.views.bindings, code) || startswith(code, "std::get<"))
+           reference && (haskey(ctx.ownership.views.bindings, code) || startswith(code, "std::get<") ||
+                         haskey(ctx.ownership.views.objects, code))
         held.storage
     else
         # A `std::vector` of its own, unless it is a reference to another.
@@ -233,8 +237,8 @@ function _cpp_note_line!(ctx, line)
     end
     nothing
 end
-# An array of its own that the exception runtime's local `name` holds: its
-# owned vectors are never two names' (`_cpp_assign!`).
+# An array of its own that the exception runtime's local `name` holds. A name
+# that shares another's array is a reference to it (`cpp_aliases.jl`).
 function _cpp_note_own!(ctx, name, value)
     !_cpp_is_portable(ctx) && value.owned === true && _cpp_holds_array(value.T) || return nothing
     binding = get(ctx.ownership.views.bindings, name, nothing)
@@ -410,7 +414,14 @@ function _cpp_current(ctx, value::_CppValue, name = nothing)
     block, held = get(views.again, value.code, (nothing, value))
     block === ctx.lines && _cpp_read_current!(ctx, held.code) && return held
     again = _cpp_retaken(ctx, value.code)
-    again === nothing && _cpp_stale_error(ctx, name, filter(view -> !view.current, _cpp_trace(ctx, value.code).taken))
+    if again === nothing
+        !_cpp_is_portable(ctx) && _cpp_is_record(value.T) && _cpp_error(ctx,
+            name isa Symbol ? "`" * _cpp_authored_name(name) * "`" : "a tuple", " holds an array and is read after a ",
+            "write to that array through another name; the exception runtime's tuple holds a copy, which misses the ",
+            "write. Read the tuple before the write, write before it is made, hold `copy(x)` in it to keep the old ",
+            "entries, or use `runtime = :portable`, whose tuple shares the array")
+        _cpp_stale_error(ctx, name, filter(view -> !view.current, _cpp_trace(ctx, value.code).taken))
+    end
     local_name = _cpp_name!(ctx, :current_view)
     _cpp_line!(ctx, "auto&& $local_name = $(again.code);")
     held = _CppValue(local_name, value.T, value.owned)
@@ -737,7 +748,7 @@ function _cpp_loop_array!(ctx, x, body, copied; name = _cpp_name!(ctx, :enumerat
         push!(copied, _cpp_same_view(ctx, true, _cpp_view_roots(ctx, x.code), true))
         _cpp_line!(ctx, "const auto $name = rk_cpp::copy($(x.code));")
     else
-        reference |= !(_cpp_is_portable(ctx) || x.T <: AbstractUnitRange)
+        reference |= !(_cpp_is_portable(ctx) || _cpp_lazy_range(x.T))
         _cpp_line!(ctx, "const auto$(reference ? "&" : "") $name = $(x.code);")
     end
     _CppValue(name, x.T)
