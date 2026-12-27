@@ -29,7 +29,9 @@ are recorded in the git history only.
   a scan using such a constructor could infer `Any`. If preparation
   warned about a non-concrete value, check any reverse gradients computed
   with that program. They could be wrong even when the value was correct.
-  The warning now mentions this risk.
+  The warning now mentions this risk. If Enzyme's `make_zero` fails on a
+  named tuple with a `Type{T}` field during gradient preparation, the
+  Enzyme dogfood repair `make_zero_namedtuple_types` fixes that error.
 
 ## 0.2.396
 
