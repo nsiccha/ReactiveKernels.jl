@@ -205,6 +205,26 @@ end
     end
     lp::Float64 = a * b^2
 end
+# A line that is one call of a function, which the core calls as it is. What nobody reads of its tuple is no reason to take the whole tuple for the rest.
+doubled_and_one(q) = (q .* 2.0, 1.0)
+low_and_high(q, y) = (q[1] * sum(y), 2.0 * q[2], q[1]^2)
+doubled(q) = 2.0 .* q
+@kernel nobody_reads_the_second(q::V, y::V) = begin
+    (a, b) = doubled_and_one(q)
+    lp::Float64 = sum(q) * length(a) + q[1] * last(a) + sum(y)
+end
+@kernel nobody_reads_the_first(q::V, y::V) = begin
+    (a, b, c) = low_and_high(q, y)
+    lp::Float64 = b * q[1] + c
+end
+@kernel all_are_read(q::V, y::V) = begin
+    (a::Float64, b::Float64) = low_and_high(q, y)
+    lp::Float64 = a * b
+end
+@kernel an_array_of_a_function(q::V, y::V) = begin
+    (a, b) = doubled(q)
+    lp::Float64 = q[1] * length(a) + sum(y)
+end
 # Tuples in the cells of a plate, and beside it.
 @kernel in_a_cell(q::V, y::V) = begin
     p = (; mu = q[1], scale = exp(q[2]))
@@ -345,6 +365,9 @@ const CASES = [
     (K.all_of_it, (series(3),)),
     (K.nested_from_a_loop, (series(5), Float64[], series(1))),
     (K.more_than_names, (series(5), Float64[], series(1))),
+    (K.nobody_reads_the_second, (series(5), Float64[])),
+    (K.nobody_reads_the_first, (series(5), Float64[])),
+    (K.all_are_read, (series(5), Float64[])),
 ]
 named(kernel) = only(n for n in names(K; all = true) if isdefined(K, n) && getfield(K, n) === kernel)
 
@@ -417,6 +440,41 @@ end
     @test_throws "a tuple that the gradient flows through is handed on whole" gradient_kernel(getglobal(AsJuliaHasThem, name); active = :q, want = :lp)
 end
 
+# A line that is one call, `(a, b) = f(q)`, with one of its names read or both. These readers take a whole tuple as well, so a gradient that
+# reads the tuple for its first part gives another number without an error.
+module LinesOfTwoNames
+using ReactiveKernels
+const V = Vector{Float64}
+array_first(q) = (2.0 .* q, 1.5)
+number_first(q) = (q[1] * q[2], 2.0 * q[2])
+centred(w) = (w .- sum(w) / length(w), sum(w) / length(w))
+const LINES = (:((a, b) = array_first(q)), :((a, b) = number_first(q)), :((a, b) = centred(w)), :((a, b) = Pair(c, d)))
+const READERS = (:(sum(q) * length(a)), :(q[2] * first(a)), :(q[2] * last(a)), :((s = 0.0; for i in eachindex(a); s += q[1] * i; end; s)), :(sum(a) * q[2]))
+const NAMES = Tuple{String,Symbol}[]
+for (i, line) in enumerate(LINES), (j, reader) in enumerate(READERS), (other, lp) in (("the other name is not read", reader), ("both are read", :($reader + b * q[1])))
+    # A `sum` of one number has no gradient in any kernel.
+    j == length(READERS) && i in (2, 4) && continue
+    name = Symbol(:line_, i, :_reader_, j, lp === reader ? :_alone : :_with_b)
+    @eval @kernel $name(q::V, w::V) = begin
+        c = q[1] * 1.0
+        d = q[2] * 3.0
+        $line
+        lp::Float64 = $lp
+    end
+    push!(NAMES, ("$line, $(Base.remove_linenums!(reader)), $other", name))
+end
+@kernel sum_of_the_first(q::V) = begin
+    (a, b) = number_first(q)
+    lp::Float64 = sum(a) * q[2]
+end
+end
+@testset "tuples: a line with two names: $what" for (what, name) in LinesOfTwoNames.NAMES
+    kernel, q, w = getglobal(LinesOfTwoNames, name), [3.0, 1.0], [4.0, 1.0, 2.0, 7.0]
+    density = prepare(extract(kernel; want = :lp))
+    value, slope = prepare(gradient_kernel(kernel; active = :q, want = :lp))(q, w)
+    @test value ≈ density(q, w) rtol = 1e-13
+    @test slope ≈ central(x -> density(x, w), q) rtol = 1e-7 atol = 1e-9
+end
 @testset "tuples: other number types and JavaScript" begin
     value, slope = prepare(gradient_kernel(K.of_singles; active = :q))(Float32[3, 5], Int32(4))
     @test (value, slope) === (46.0f0, slope) && slope == Float32[24, 2] && slope isa Vector{Float32}
@@ -440,6 +498,8 @@ end
         @test_throws "runs over the parts of a tuple" gradient_kernel(kernel; active = :q, want = :lp)
     end
     @test_throws "one expression with several results" gradient_kernel(K.an_array_to_names; active = :q, want = :lp)
+    @test_throws "one expression with several results" gradient_kernel(K.an_array_of_a_function; active = :q, want = :lp)
+    @test_throws ReactiveKernelsDerivatives.GradientError gradient_kernel(LinesOfTwoNames.sum_of_the_first; active = :q, want = :lp)
     for kernel in (K.loop_in_a_cell, K.shared_loop_in_a_cell, K.waiting_loop_in_a_cell,
             K.waiting_scan_in_a_cell)
         @test_throws "a loop in the cell of a plate" gradient_kernel(kernel; active = :q, want = :lp)

@@ -329,7 +329,7 @@ function recipe!(b::Builder, p, values, r::Recipe)
         elseif called_function(r.op) isa Union{Function,Type}
             f = called_function(r.op)
             f === sum && length(inputs) == 1 && read_by_one(p, values, only(r.inputs)) && (inputs[1] = for_a_sum!(b, inputs[1]))
-            Any[apply!(b, f, f isa Type ? type_name(f) : reference!(b, f), inputs, false)]
+            one_for_each_name!(b, r, apply!(b, f, f isa Type ? type_name(f) : reference!(b, f), inputs, false))
         else
             refuse("an operation of type ", typeof(r.op))
         end
@@ -355,6 +355,8 @@ function recipe!(b::Builder, p, values, r::Recipe)
     # The kernel adds up the cells of a plate from `0.0` on. Julia's `sum` of nothing but
     # `-0.0` is `-0.0`.
     adds_up_cells(p, r) && (results = Any[from_zero!(b, only(results))])
+    # Without this a name would go without its value, and the first could stand for all of them.
+    length(results) == length(r.outputs) || error("the gradient has ", length(results), " values for the names `", join((v.name for v in r.outputs), ", "), "`")
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
         isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
@@ -373,10 +375,17 @@ function take_back!(b::Builder, before)
 end
 
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
-    names = Symbol[v.name for v in r.outputs]
-    value = has_loop(source) ? region!(b, s, source, names) : lower!(b, s, source)
+    one_for_each_name!(b, r, has_loop(source) ? region!(b, s, source, Symbol[v.name for v in r.outputs]) : lower!(b, s, source))
+end
+"What each name on the left of the recipe `r` gets of the `value` on its right: `(a, b) = f(q)` gives `a` the first part, also where nothing reads `b`."
+function one_for_each_name!(b::Builder, r::Recipe, value)
+    names = r.outputs
     length(names) == 1 && return Any[value]
     never(b, value) && return Any[value for _ in names]
+    T = atom_type(b, value)
+    # A tuple of data, which a call gave whole.
+    value isa Parts || T isa DataType && T <: Union{Tuple,NamedTuple} && isconcretetype(T) && fieldcount(T) >= length(names) &&
+        return Any[write!(b, getindex, value, k) for k in eachindex(names)]
     value isa Parts && length(value.atoms) >= length(names) || refuse("one expression with several results")
     value.atoms[1:length(names)]
 end
