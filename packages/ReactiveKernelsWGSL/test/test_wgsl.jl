@@ -1691,8 +1691,8 @@ end
     end
 end
 # `mapreduce` and `reduce` along an axis, and functions that hand on keywords of several types.
-wgsl_scaled(x; by = 1, shift = 0.0, pair = (0.0, 0.0)) = x * by + shift + pair[2]
-wgsl_hands_on(x; kw...) = wgsl_scaled(x; kw...)
+wgsl_keywords(x; by = 1, shift = 0.0, pair = (0.0, 0.0)) = x * by + shift + pair[2]
+wgsl_hands_on(x; kw...) = wgsl_keywords(x; kw...)
 @kernel wgsl_reduced(X::Matrix{Float64}) = begin
     squares::Vector{Float64} = vec(mapreduce(abs2, +, X; dims = 1))
     tops::Vector{Float64} = vec(reduce(max, X; dims = 2, init = 0.75))
