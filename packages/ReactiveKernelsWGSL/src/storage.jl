@@ -81,6 +81,11 @@ end
 # method from here takes part (`getindex` of a tuple): as types, the names are known by then.
 @on_gpu @inline Base.diff_names(given::Tuple{Vararg{Symbol}}, known::Tuple{Vararg{Symbol}}) = _unknown_names(Val(given), Val(known))
 @generated _unknown_names(::Val{given}, ::Val{known}) where {given,known} = Base.diff_names(given, known)
+# The type that the values of a tuple have in common. A function that hands on `kw...`, as
+# Base's `reduce(op, a; dims, init)` does, asks for that of the keywords' values. Julia finds
+# it while it compiles, but for values of several types not where a method from here takes part.
+@on_gpu @inline Base.eltype(::Type{T}) where {T<:Tuple} = _common_type(T)
+@generated _common_type(::Type{T}) where {T} = eltype(T)
 
 # The last number of a range with a step, where Julia guards against an overflow.
 @on_gpu function Base.steprange_last(start::T, step::T, stop::T) where {T<:Union{Int64,Int32}}

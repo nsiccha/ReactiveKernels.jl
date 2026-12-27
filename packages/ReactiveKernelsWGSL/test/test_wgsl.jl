@@ -1643,3 +1643,78 @@ end
     dotted = only(r for r in wgsl_refusals(wgsl_dotted, x) if r.step == "out")
     @test occursin("exp.(x) .+ names[1]", dotted.source) && !occursin("(+)", dotted.source)
 end
+
+# Reductions along an axis whose running value is no number. `logsumexp` has a pair, the
+# largest entry so far and a sum beside it, which the storage holds in two arrays.
+using ReactiveKernels.LogExpFunctions: logsumexp
+@traceable wgsl_less(U) = U .- logsumexp(U; dims = 1)
+# A set of simplexes, one in each column, as ReactiveKernelsPPL makes them.
+@traceable function wgsl_log_simplexes(U)
+    j = 1:size(U, 1)
+    w = U ./ sqrt.(j .* (j .+ one(eltype(U))))
+    z = vcat(zeros(1, size(U, 2)), .-(cumsum(w; dims = 1) .+ j .* w))
+    z .- logsumexp(z; dims = 1)
+end
+@kernel wgsl_logsumexp(q::Float64, X::Matrix{Float64}) = begin
+    columns::Vector{Float64} = vec(logsumexp(X .* q; dims = 1))
+    rows::Vector{Float64} = vec(logsumexp(X .* q; dims = 2))
+    both::Float64 = sum(logsumexp(X .* q; dims = (1, 2)))
+    whole::Float64 = logsumexp(X .* q)
+    given::Float64 = sum(logsumexp(X; dims = 1))
+    part::Vector{Float64} = vec(logsumexp(view(X, 1:2, 2:3); dims = 1))
+    turned::Vector{Float64} = vec(logsumexp(X'; dims = 1))
+    less::Matrix{Float64} = wgsl_less(X)
+    simplexes::Matrix{Float64} = wgsl_log_simplexes(X)
+end
+@kernel wgsl_logsumexp32(q::Vector{Float32}, X::Matrix{Float32}) = begin
+    lp::Float32 = sum(logsumexp(X .* q[1]; dims = 1))
+end
+@testset "wgsl_source: logsumexp along an axis" begin
+    want = (:columns, :rows, :both, :whole, :given, :part, :turned, :less, :simplexes)
+    X = [1.0 2.0 -3.0; 3.0 4.0 0.5]
+    source = wgsl_source(wgsl_logsumexp, 0.3, X; want)
+    kernel = prepare(wgsl_logsumexp; want)
+    narrow = wgsl_source(wgsl_logsumexp32, Float32[0.3], Float32[1 2; 3 4])
+    @test !occursin("f64", source.shader) && !occursin("f64", narrow.shader)
+    if rk_wgsl_available(source)
+        # Entries whose exponential overflows 32 bits, and entries far below the largest.
+        given = [(0.3, X), (60.0, X), (1.0, [200.0 -200.0 0.0; 199.0 -500.0 0.0]), (-1.0, 2 .* X)]
+        native = [kernel(q, m) for (q, m) in given]
+        got = rk_wgsl_evaluate(source, (; q = first.(given), X = reduce(vcat, vec.(last.(given)))), length(given))
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, (vec(collect(Float64, v[k])) for v in native)); rtol = 2e-6)
+        end
+        got = rk_wgsl_evaluate(narrow, (; q = Float32[0.3], X = Float32[1, 3, 2, 4]), 1)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["lp"], [prepare(wgsl_logsumexp32)(Float32[0.3], Float32[1 2; 3 4])]; rtol = 2e-6)
+    end
+end
+# `mapreduce` and `reduce` along an axis, and functions that hand on keywords of several types.
+wgsl_keywords(x; by = 1, shift = 0.0, pair = (0.0, 0.0)) = x * by + shift + pair[2]
+wgsl_hands_on(x; kw...) = wgsl_keywords(x; kw...)
+@kernel wgsl_reduced(X::Matrix{Float64}) = begin
+    squares::Vector{Float64} = vec(mapreduce(abs2, +, X; dims = 1))
+    tops::Vector{Float64} = vec(reduce(max, X; dims = 2, init = 0.75))
+    above::Vector{Int} = vec(count(>(0.5), X; dims = 1))
+    spans::Vector{Float64} = [high - low for (low, high) in vec(extrema(X; dims = 2))]
+    moments::Vector{Float64} = [b - a^2 for (a, b) in vec(mapreduce(x -> (x, x^2), (p, r) -> (p[1] + r[1], p[2] + r[2]), X; dims = 1, init = (0.0, 0.0)))]
+    # The order of the entries counts, and none takes two running values.
+    noted::Vector{Float64} = [a + n for (a, n) in vec(reduce((p, x) -> (p[1] / 2 + x, p[2] + 1), X; dims = (1, 2), init = (0.25, 0)))]
+    # Two axes with a number to start at, and without one.
+    both::Vector{Float64} = [sum(X; dims = (1, 2))[1], maximum(X; dims = (2, 1), init = 3.5)[1], reduce(max, X; dims = (1, 2))[1]]
+    handed::Float64 = wgsl_hands_on(X[1]; by = 2, shift = 0.5) + wgsl_hands_on(X[2]; by = 3, pair = (1.0, 2.0))
+end
+@testset "wgsl_source: mapreduce along an axis, and keywords handed on" begin
+    want = (:squares, :tops, :above, :spans, :moments, :noted, :both, :handed)
+    given = [[1.0 2.0 -3.0; 3.0 4.0 0.5], [0.1 0.2 0.3; -0.4 0.6 0.9]]
+    source = wgsl_source(wgsl_reduced, given[1]; want)
+    native = map(prepare(wgsl_reduced; want), given)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; X = reduce(vcat, vec.(given))), length(given))
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, (vec(collect(Float64, v[k])) for v in native)); rtol = 2e-6)
+        end
+    end
+end
