@@ -142,10 +142,10 @@ end
 end
 # Where such a step makes its new array in one pass and fills the old one in another, registered
 # Enzyme 0.13.233 and 0.13.234 give a wrong value and gradient on Julia 1.12, also without
-# ReactiveKernels (`benchmark/enzyme_loop_new_or_filled_array.jl`). Enzyme's `dogfood` line
-# gives the right ones.
-const WRONG_IN_ENZYME = VERSION.major == 1 && VERSION.minor == 12 && !isdefined(Enzyme, :has_dogfood_repair) &&
-    pkgversion(Enzyme) in (v"0.13.233", v"0.13.234")
+# ReactiveKernels: they lose the pass that makes a new array. The repair on Enzyme's `dogfood`
+# line is `noinline_replaced_calls`.
+const WRONG_IN_ENZYME = VERSION.major == 1 && VERSION.minor == 12 && pkgversion(Enzyme) in (v"0.13.233", v"0.13.234") &&
+    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:noinline_replaced_calls))
 const WRONG_THERE = (turned_loss, viewed_loss, gathered_loss, transposed_loss)
 @testset "the gradient of a loop that reads its array in another order: $(name)" for (name, spec, p, once) in (
         ("an array type of the user", turned_loss, [1, 2, 3], reverse), ("a view", viewed_loss, [1, 2, 3], reverse),
