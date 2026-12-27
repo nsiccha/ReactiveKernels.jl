@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.10
+
+- **Fixed:** a generator sum or comprehension whose body assigns an array of the
+  function around it, such as `sum((b = b .* 2.0; b[1]) for t in 1:3)`, keeps that
+  array for the next step and for the code after the loop. The portable runtime
+  freed it at the end of each step and then read it. It now frees the array that a
+  step replaces, so storage does not grow with the number of steps.
+- **Fixed:** such a body can also assign the name of the sequence it runs over, as in
+  `[(b = b .* 2.0; v * u) for v in b, u in 1:3]`. The loops run over the first value
+  of `b`, as in Julia. The exception runtime read freed storage there. It now runs
+  over a copy, and refuses with a `CppEmissionError` where the body also writes
+  entries of that array.
+- **Fixed:** the portable runtime refuses `===` in such a body where a later step can
+  change which array a name holds, as it does in a `for` loop. It decided the
+  comparison once for all steps, which gave a wrong value. The exception runtime
+  already refused these programs.
+
 ## 0.1.9
 
 - **Fixed:** `cpp_source` translates comprehensions and generators in a kernel
