@@ -214,7 +214,6 @@ const _MATRIX_CORE_TESTS = (
     "test_partition_guarded_plan.jl",
     "test_partition_prefix.jl",
     "test_partition_prefix_types.jl",
-    "test_call_argument_checks.jl",
     "test_input_checks.jl",
     "test_authored_loops.jl",
     "test_scan_seed_order.jl",

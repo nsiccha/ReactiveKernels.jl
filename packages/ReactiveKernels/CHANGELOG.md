@@ -28,19 +28,6 @@ are recorded in the git history only.
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
   kernel used to refuse the value with a `MethodError`. A value for `W` from the caller, or
   from a recipe without a type, is checked as before.
-- **Fixed:** a call of a child kernel checks its declared arguments where it let a wrong type
-  through, without an error: where several of the child's results are read, as in
-  `(t, k) = child(view(u, 2:3))` with `child(v::Vector{Float64})`; where two equal calls stand in one
-  kernel; and in a plate's cell where the child does not read one of its arguments. Such a call
-  raises the `MethodError` that other calls raise. Convert the argument, as in
-  `part::Vector{Float64} = view(u, 2:3)`. With `bound` data, a call whose result preparation
-  computes is not checked yet where another of its arguments is still open and has no declared type,
-  or where a plate's cell uses the result with an open value, as in `child(k) * z`.
-- **Fixed:** where a value has two alternative calls, as in `n = law(y, mu)` with
-  `@recipe n = law_of_log(y, log_mu)`, the plan makes one of them, and the arguments of the other
-  are neither computed nor checked. It counts what the check of a call asks for, so it takes the
-  call whose arguments are given or cost less. The kernel used to compute the argument of the call
-  that it does not make, which could raise an error, and could refuse such a kernel as cyclic.
 - `prepare_nonallocating` keeps one buffer for the `Array` that a typed local or recipe makes of
   a view, a reshaped view, a transpose or a range where the assignment calls the function itself,
   as in `W::Matrix{Float64} = reshape(view(u, r), m, n)`. It used to make a new array at every call.

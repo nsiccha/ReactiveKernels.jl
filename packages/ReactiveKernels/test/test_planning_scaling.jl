@@ -133,59 +133,10 @@ end
     end
 end
 
-# A law by its mean or by the logarithm of it, whose two calls compute one value: the choice
-# between the calls is no part of the search, which would try both for every term.
-@kernel mean_or_log(y::Real, mu::Float64) = begin
-    log_mu::Float64 = log(mu)
-    @recipe mu::Float64 = exp(log_mu)
-    value::Float64 = y * log_mu - exp(log_mu)
-    @recipe value::Float64 = y * log(mu) - mu
-end
-const given_log = extract(mean_or_log; have = (:y, :log_mu), want = :value)
-@kernel two_way_law(mu::Float64) = begin
-    log_mu::Float64 = log(mu)
-    @recipe mu::Float64 = exp(log_mu)
-    logpdf(y::Real)::Float64 = begin
-        lp::Float64 = given_log(y, log_mu)
-        @recipe lp::Float64 = mean_or_log(y, mu)
-        lp + 1.0
-    end
-end
-@testset "terms of one law with two ways to call it: $name" for (name, before, mean) in (
-        ("one mean", "m = exp(q[1])", i -> "m"),
-        ("a mean of its own", "s = 2.0", i -> "exp(q[$i])"),
-        ("a random walk", "m0 = q[1]", i -> "exp(m$i)"))
-    function planned(n)
-        kernel = Symbol(:two_way_terms_, count(!isspace, name), :_, n)
-        walk(i) = name == "a random walk" ? "m$i = m$(i - 1) + q[$i]; " : ""
-        terms = join(("$(walk(i))z$i = two_way_law($(mean(i))).logpdf(ys[$i])" for i in 1:n), "\n")
-        Core.eval(@__MODULE__, Meta.parse("@kernel $kernel(q, ys) = begin\n$before\n$terms\nreturn " *
-                                          join(("z$i" for i in 1:n), " + ") * "\nend"))
-        Base.invokelatest() do
-            k = getfield(@__MODULE__, kernel)
-            q, ys = fill(0.1, n), fill(2.0, n)
-            means = name == "one mean" ? fill(0.1, n) : name == "a random walk" ? 0.1 .* (2:(n + 1)) : q
-            @test prepare(k)(q, ys) ≈ sum(ys .* means .- exp.(means) .+ 1.0)
-            cut() = plan(getfield(k, :graph); have = RK.inputs(k), want = RK.outputs(k))
-            cut()
-            @allocated cut()
-        end
-    end
-    # Both ways to call it in every term took 4^n steps, 2600 times as much for twice the
-    # terms. The search still tries both ways inside a call for terms that share a mean, 2^n
-    # steps, which shows from about 14 terms on.
-    small = planned(6)
-    @test planned(12) < 16 * small
-end
-
 # Independent scheduling oracle: a candidate may run after its ordinary input
 # producers and every argument of a call whose body it contributes to. Scan in
-# the supplied plan order, which need not be recipe-id order. With `shared`, a call
-# leaves alone what its arguments are computed from, and what another code wrote (its value
-# has another id): the call reads a value that is there before it is made.
-function authored_order_reference(g, recipes, checks, producer; shared = false)
-    from(v, r) = v isa Value && (p = get(producer, canon_id(g, v.id), nothing);
-        p !== nothing && (p.id == r.id || any(u -> from(u, r), p.inputs)))
+# the supplied plan order, which need not be recipe-id order.
+function authored_order_reference(g, recipes, checks, producer)
     emitted = Set{Int}()
     pending = copy(recipes)
     ordered = Recipe[]
@@ -198,9 +149,8 @@ function authored_order_reference(g, recipes, checks, producer; shared = false)
             all(ready, r.inputs) || return false
             all(checks) do c
                 c.f isa RK._AuthoredCallCheck || return true
-                same(v, o) = shared ? v.id == o.id : canon_id(g, v.id) == canon_id(g, o.id)
-                in_body = any(o -> any(v -> same(v, o), c.f.body), r.outputs) &&
-                          !(shared && any(a -> from(a, r), c.args))
+                in_body = any(o -> any(v -> canon_id(g, v.id) == canon_id(g, o.id),
+                                       c.f.body), r.outputs)
                 !in_body || all(ready, c.args)
             end
         end
@@ -217,7 +167,7 @@ authored_order_check(body, args) = RK.InputCheck(first(body).id,
 
 @testset "authored call ordering preserves plan priority and dependency semantics" begin
     rng = MersenneTwister(20261203)
-    completed = shared = stalled = 0
+    completed = stalled = 0
     for trial in 1:200
         g = Graph()
         vals = [value!(g, Symbol(:v, i), Float64) for i in 1:10]
@@ -242,10 +192,6 @@ authored_order_check(body, args) = RK.InputCheck(first(body).id,
         snapshot = copy(recipes)
         expected = authored_order_reference(g, recipes, checks, producer)
         if expected === nothing
-            expected = authored_order_reference(g, recipes, checks, producer; shared = true)
-            shared += expected !== nothing
-        end
-        if expected === nothing
             stalled += 1
             @test_throws PlanningError("authored call argument dependencies are cyclic") begin
                 RK._authored_call_order(g, recipes, checks, producer)
@@ -257,7 +203,7 @@ authored_order_check(body, args) = RK.InputCheck(first(body).id,
         @test recipes == snapshot
         @test RK._authored_call_order(g, recipes, (), producer) === recipes
     end
-    @test completed > shared > 0
+    @test completed > 0
     @test stalled > 0
 
     g = Graph()

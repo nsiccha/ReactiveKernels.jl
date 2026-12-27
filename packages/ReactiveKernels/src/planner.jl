@@ -54,11 +54,13 @@ end
 function _plan_checks(g::Graph, have, recipes, producer, want = ())
     have_ids = Set(canon_id(g, v.id) for v in have)
     available(a) = !(a isa Value) || (cid = canon_id(g, a.id); cid in have_ids || haskey(producer, cid))
+    alternatives = _authored_call_alternatives(g)
     reads = _SelectionReads(g, recipes, want)
     selected = InputCheck[c for c in g.checks
-                          if _check_reads(g, c, have_ids, reads) &&
+                          if _check_reads(g, c, have_ids, reads, alternatives) &&
                              all(available, c.args)]
-    checks = _unproven_call_checks(g, selected)
+    bodies = _call_check_bodies(g, selected)
+    checks = InputCheck[c for c in selected if !_call_check_proven(g, c, selected, bodies)]
     declarations = isempty(have) ? _NO_AUTHORED_DECLARATION_INDEX : _authored_declarations(g)
     for v in have, declaration in _authored_boundary_declarations(declarations, g, v)
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -86,14 +88,15 @@ end
 # it is assigned. A call spliced where its actuals had no declaration yet (an
 # endpoint's own graph, whose owner names and locals the owner declares) keeps
 # its check only in a graph where that proof is still missing.
-function _call_check_proven(g::Graph, c::InputCheck, bodies, dropped)
+function _call_check_proven(g::Graph, c::InputCheck, selected = InputCheck[],
+                            bodies = _call_check_bodies(g, selected))
     types = _call_check_types(c)
     types === nothing && return false
     anchor = canon_id(g, c.input)
     # A selected check of a call whose body holds this call's boundary checks
     # its own arguments before that body runs.
     asserted(a::Value, T) = any(get(bodies, anchor, ())) do o
-        (o === c || o in dropped) && return false
+        o === c && return false
         otypes = _call_check_types(o)
         any(zip(o.args, otypes)) do (b, U)
             b isa Value && canon_id(g, b.id) == canon_id(g, a.id) && U <: T
@@ -102,177 +105,6 @@ function _call_check_proven(g::Graph, c::InputCheck, bodies, dropped)
     all(zip(c.args, types)) do (a, T)
         a isa Value && (_kernel_source_proves(g, a, T) || asserted(a, T))
     end
-end
-# `g` as a selection for `want_ids` reads it: what takes a call's result into its checked
-# value also needs the arguments that the call's check asks for. Of two calls that could
-# make a value the plan then makes the one whose arguments cost less, and none whose
-# arguments cannot be had. Where the check of the call around it proves a check, only the
-# arguments that no declaration proves count: the two checks ask for the same ones, so they
-# cost nothing where that other call is made, and a plan that leaves it out needs them. The
-# rest `_check_arguments` adds. The recipes keep their places, so a selection of them is one
-# of `g`'s.
-function _with_call_arguments(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{ValueId})
-    calls = Dict{ValueId,Vector{InputCheck}}()   # by their checked value
-    for c in g.checks
-        c.f isa _AuthoredCallCheck && push!(get!(Vector{InputCheck}, calls, canon_id(g, c.input)), c)
-    end
-    isempty(calls) && return g
-    needed, pending = Set{ValueId}(), copy(want_ids)
-    while !isempty(pending)
-        v = pop!(pending)
-        (v in have_ids || v in needed) && continue
-        push!(needed, v)
-        for rid in get(g.producers, v, ()), input in g.recipes[rid].inputs
-            push!(pending, canon_id(g, input.id))
-        end
-        for c in get(calls, v, ()), a in c.args
-            a isa Value && push!(pending, canon_id(g, a.id))
-        end
-    end
-    live = InputCheck[c for c in g.checks if c.f isa _AuthoredCallCheck && canon_id(g, c.input) in needed]
-    isempty(live) && return g
-    running = Base.IdSet{InputCheck}()
-    foreach(c -> push!(running, c), _unproven_call_checks(g, live))
-    asked = Dict{ValueId,Vector{Value}}()
-    for c in live
-        types = c in running ? nothing : _call_check_types(c)
-        for (i, a) in enumerate(c.args)
-            a isa Value && (types === nothing || !_kernel_source_proves(g, a, types[i])) || continue
-            push!(get!(Vector{Value}, asked, canon_id(g, c.input)), a)
-        end
-    end
-    recipes = copy(g.recipes)
-    for (v, arguments) in asked, rid in get(g.producers, v, ())
-        r = g.recipes[rid]
-        _is_call_entry(r) && (recipes[rid] = Recipe(r.id, (r.inputs..., arguments...), r.outputs, r.op,
-                                                    r.cost, r.cse_key, r.effectful, r.source))
-    end
-    selecting = Graph(g.values, recipes, g.producers, g.aliases, g.version, nothing, g.checks, g.definitions)
-    _without_spare_calls(selecting, have_ids, want_ids, needed)
-end
-_is_call_entry(r::Recipe) = _kernel_call_boundary(r) && r.cse_key[2] === :entry
-# What a producer of a value needs: for a call of a kernel its result and the arguments that
-# its check asks for, in place of its checked value, which nothing else makes.
-function _producer_needs(g::Graph, r::Recipe, have_ids)
-    ids = ValueId[canon_id(g, v.id) for v in r.inputs]
-    entry = _call_entry(g, r, have_ids)
-    entry === nothing ? ids : ValueId[canon_id(g, v.id) for v in entry.inputs]
-end
-function _call_entry(g::Graph, r::Recipe, have_ids)
-    _kernel_call_boundary(r) && r.cse_key[2] === :exit || return nothing
-    checked = canon_id(g, only(r.inputs).id)
-    made = get(g.producers, checked, ())
-    checked in have_ids || length(made) != 1 || !_is_call_entry(g.recipes[only(made)]) ? nothing :
-        g.recipes[only(made)]
-end
-# Two calls that make one value from one result (a law of a mean and the same law of its
-# logarithm, joined where they compute the same) differ in their arguments alone. Where all
-# that one of them needs is given, is needed by the other call too, or is computed by every
-# plan and never from the value itself, it serves wherever the other does, at no greater
-# cost. The search would try both in every combination of such values: 12 terms of one law
-# took 20 seconds. A choice that this does not settle stays with the search.
-function _without_spare_calls(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{ValueId}, needed)
-    groups = Dict{Tuple{ValueId,ValueId},Vector{Int}}()   # by the value and the result
-    for v in needed
-        made = get(g.producers, v, ())
-        length(made) > 1 || continue
-        for rid in made
-            entry = _call_entry(g, g.recipes[rid], have_ids)
-            entry === nothing || push!(get!(Vector{Int}, groups, (v, canon_id(g, first(entry.inputs).id))), rid)
-        end
-    end
-    filter!(group -> length(last(group)) > 1, groups)
-    isempty(groups) && return g
-    always = _needed_by_every_plan(g, have_ids, want_ids)
-    cycle = _dependency_cycles(g, have_ids, needed)
-    spare = Set{Int}()
-    for ((v, _), calls) in groups
-        # `v` is computed from its calls' arguments, so one computed from `v` is in a cycle with it.
-        free(id) = id in have_ids || id in always && cycle[id] != cycle[v]
-        extra = [filter!(!free, _producer_needs(g, g.recipes[rid], have_ids)) for rid in calls]
-        best = argmin(eachindex(calls)) do i
-            (length(extra[i]), calls[i])
-        end
-        for i in eachindex(calls)
-            i == best || !issubset(extra[best], extra[i]) || push!(spare, calls[i])
-        end
-    end
-    isempty(spare) && return g
-    producers = copy(g.producers)
-    for rid in spare
-        v = canon_id(g, only(g.recipes[rid].outputs).id)
-        producers[v] = filter(!in(spare), producers[v])
-    end
-    Graph(g.values, g.recipes, producers, g.aliases, g.version, nothing, g.checks, g.definitions)
-end
-# For each of `values`, one value that stands for all those that can be computed from it and
-# it from them (Tarjan's strongly connected components, without recursion).
-function _dependency_cycles(g::Graph, have_ids::Set{ValueId}, values)
-    order, low, cycle = Dict{ValueId,Int}(), Dict{ValueId,Int}(), Dict{ValueId,ValueId}()
-    open, path = ValueId[], Tuple{ValueId,Vector{ValueId}}[]
-    function enter(v)
-        order[v] = low[v] = length(order) + 1
-        reads = ValueId[]
-        for rid in get(g.producers, v, ()), input in g.recipes[rid].inputs
-            id = canon_id(g, input.id)
-            g.recipes[rid].effectful || id in have_ids || push!(reads, id)
-        end
-        push!(open, v)
-        push!(path, (v, reads))
-    end
-    for root in values
-        haskey(order, root) || enter(root)
-        while !isempty(path)
-            v, reads = last(path)
-            if isempty(reads)
-                pop!(path)
-                isempty(path) || (reader = first(last(path)); low[reader] = min(low[reader], low[v]))
-                low[v] == order[v] || continue
-                while !haskey(cycle, v)
-                    cycle[pop!(open)] = v
-                end
-            else
-                read = pop!(reads)
-                if !haskey(order, read)
-                    enter(read)
-                elseif !haskey(cycle, read)
-                    low[v] = min(low[v], order[read])
-                end
-            end
-        end
-    end
-    cycle
-end
-# The values that every selection for `want_ids` computes: those wanted, and what all
-# producers of such a value need.
-function _needed_by_every_plan(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{ValueId})
-    always, pending = Set{ValueId}(), copy(want_ids)
-    while !isempty(pending)
-        v = pop!(pending)
-        (v in have_ids || v in always) && continue
-        push!(always, v)
-        shared = nothing
-        for rid in get(g.producers, v, ())
-            r = g.recipes[rid]
-            (r.effectful || _needs_own_output(g, v, r, have_ids)) && continue
-            needs = _producer_needs(g, r, have_ids)
-            shared = shared === nothing ? needs : intersect!(shared, needs)
-        end
-        shared === nothing || append!(pending, shared)
-    end
-    always
-end
-# The `selected` checks that must run: those not proven in `g`. Only a check that
-# runs itself proves another. The checks of one call's several results hold each
-# other's boundary in their body, and so do those of two equal calls whose results
-# are joined: if each proved the other, none of them would run (todo `1wsebma`).
-function _unproven_call_checks(g::Graph, selected)
-    bodies = _call_check_bodies(g, selected)
-    dropped = Base.IdSet{InputCheck}()
-    for c in selected
-        _call_check_proven(g, c, bodies, dropped) && push!(dropped, c)
-    end
-    InputCheck[c for c in selected if !(c in dropped)]
 end
 # The selected call checks whose body holds each value, by canonical id: a
 # check asks for those of its own boundary, once for each argument.
@@ -370,20 +202,52 @@ function _SelectionReads(g::Graph, recipes, want = ())
     end
     _SelectionReads(wanted, read, written)
 end
-_check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = ()) =
-    _check_reads(g, c, have_ids, _SelectionReads(g, recipes, want))
-function _check_reads(g::Graph, c::InputCheck, have_ids, reads::_SelectionReads)
+_check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = (), alternatives = nothing) =
+    _check_reads(g, c, have_ids, _SelectionReads(g, recipes, want), alternatives)
+function _check_reads(g::Graph, c::InputCheck, have_ids, reads::_SelectionReads,
+                      alternatives = nothing)
     input = canon_id(g, c.input)
     c.f isa _AuthoredInputCheck && return input in have_ids
     if c.f isa _AuthoredCallCheck
-        # A supplied result bypasses the call. Each call has a checked result of its own,
-        # so a call whose result nothing takes was passed over for another one.
-        input in have_ids && return false
-        return input in reads.wanted || input in reads.read || input in reads.written
+        input in have_ids && return false # a supplied result bypasses the call
+        (input in reads.wanted || input in reads.read || input in reads.written) ||
+            return false
+        group = alternatives === nothing ? nothing : get(alternatives, input, nothing)
+        return group === nothing || _authored_call_selected(g, c, group, reads)
     end
     input in have_ids && input in reads.read
 end
 
+# Inlined calls that produce the same result: alternative recipes of one value,
+# each written as a call (`lp = f(a, b)` beside `lp = h(a, c)`). By the
+# result's value, and only where there is more than one such call; one read of
+# the graph's checks.
+function _authored_call_alternatives(g::Graph)
+    groups = Dict{ValueId,Vector{InputCheck}}()
+    for c in g.checks
+        c.f isa _AuthoredCallCheck || continue
+        push!(get!(Vector{InputCheck}, groups, canon_id(g, c.input)), c)
+    end
+    filter!(entry -> length(last(entry)) > 1, groups)
+end
+
+# Whether a selection makes this one of several alternative calls. The calls
+# share their result, so the result being computed says nothing: the call that
+# is made is the one a selected recipe computes a body value of that no
+# alternative's body holds. An alternative the selection passed over is not
+# called, and none of its arguments is evaluated for it, like the call a
+# supplied result bypasses. A call recorded twice has no value of its own and
+# stays live with its result.
+function _authored_call_selected(g::Graph, c::InputCheck, group, reads::_SelectionReads)
+    others = Set{ValueId}()
+    for d in group
+        d === c && continue
+        union!(others, (canon_id(g, v.id) for v in d.f.body))
+    end
+    own = Set{ValueId}(id for id in (canon_id(g, v.id) for v in c.f.body) if !(id in others))
+    isempty(own) && return true
+    any(in(reads.written), own)
+end
 # The arguments of the checks a selection would run that it does not compute.
 # A call check proven in `g` (`_call_check_proven`) does not run, so it
 # requires none of its arguments: the call is then the unguarded call a splice
@@ -392,10 +256,13 @@ end
 function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, want = ();
                           authored = false)
     missing_ids = ValueId[]
+    alternatives = authored ? _authored_call_alternatives(g) : nothing
     reads = _SelectionReads(g, recipes, want)
     live = InputCheck[c for c in g.checks if (c.f isa _AuthoredCallCheck) == authored &&
-                      _check_reads(g, c, have_ids, reads)]
-    for c in (authored ? _unproven_call_checks(g, live) : live)
+                      _check_reads(g, c, have_ids, reads, alternatives)]
+    bodies = authored ? _call_check_bodies(g, live) : nothing
+    for c in live
+        authored && _call_check_proven(g, c, live, bodies) && continue
         for a in c.args
             a isa Value || continue
             cid = canon_id(g, a.id)
@@ -411,16 +278,17 @@ end
 function _authored_call_order(g::Graph, recipes, checks, producer)
     calls = [c for c in checks if c.f isa _AuthoredCallCheck]
     isempty(calls) && return recipes
-    predecessors = _recipe_predecessors(g, recipes, producer)
+    predecessors = Dict(r.id => Set{Int}() for r in recipes)
     writers = Dict{ValueId,Vector{Int}}()
-    written_in = Dict{ValueId,Vector{Int}}()   # by the value as it was written, before any join
     for r in recipes
+        for input in r.inputs
+            p = get(producer, canon_id(g, input.id), nothing)
+            p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
+        end
         for output in r.outputs
             push!(get!(Vector{Int}, writers, canon_id(g, output.id)), r.id)
-            push!(get!(Vector{Int}, written_in, output.id), r.id)
         end
     end
-    edges = Pair{Set{Int},Set{Int}}[]
     for c in calls
         argument_producers = Set{Int}()
         for a in c.args
@@ -428,55 +296,21 @@ function _authored_call_order(g::Graph, recipes, checks, producer)
             p = get(producer, canon_id(g, a.id), nothing)
             p === nothing || push!(argument_producers, p.id)
         end
-        body_recipes, own_recipes = Set{Int}(), Set{Int}()
+        body_recipes = Set{Int}()
         for value in c.f.body
             union!(body_recipes, get(writers, canon_id(g, value.id), ()))
-            union!(own_recipes, get(written_in, value.id, ()))
         end
-        push!(edges, argument_producers => own_recipes)
         for rid in body_recipes, argument in argument_producers
             rid == argument || push!(predecessors[rid], argument)
         end
     end
     # Priority is the existing plan position, not the recipe id: argument
     # edges refine this order without rearranging otherwise-ready recipes.
-    ordered(needs) = first(_availability_order(eachindex(recipes), Set{Int}(),
-        i -> needs[recipes[i].id], i -> (recipes[i].id,)))
-    order = ordered(predecessors)
-    if length(order) < length(recipes)
-        # A value of a call's body can be one that an argument is computed from, or one that
-        # the code before the call computed: the call shares it with the code around it.
-        computed_from, needs = _recipe_predecessors(g, recipes, producer), _recipe_predecessors(g, recipes, producer)
-        for (arguments, body) in edges
-            before = _all_before(arguments, computed_from)
-            for rid in body
-                rid in before || union!(needs[rid], arguments)
-            end
-        end
-        order = ordered(needs)
-    end
+    order, _ = _availability_order(eachindex(recipes), Set{Int}(),
+        i -> predecessors[recipes[i].id], i -> (recipes[i].id,))
     length(order) == length(recipes) ||
         throw(PlanningError("authored call argument dependencies are cyclic"))
     Recipe[recipes[i] for i in order]
-end
-# The recipes that compute what each of `recipes` reads.
-function _recipe_predecessors(g::Graph, recipes, producer)
-    predecessors = Dict(r.id => Set{Int}() for r in recipes)
-    for r in recipes, input in r.inputs
-        p = get(producer, canon_id(g, input.id), nothing)
-        p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
-    end
-    predecessors
-end
-# `recipes` and all that they are computed from.
-function _all_before(recipes, predecessors)
-    found, open = Set{Int}(recipes), collect(Int, recipes)
-    while !isempty(open)
-        for p in predecessors[pop!(open)]
-            p in found || (push!(found, p); push!(open, p))
-        end
-    end
-    found
 end
 
 # --- backward reachability -------------------------------------------------
@@ -1240,8 +1074,7 @@ function _plan_with_inputs(g::Graph, have::Vector{Value}, wants::Vector{Value})
         all(v -> canon_id(g, v.id) in have_ids, r.inputs) || continue
         push!(want_ids, canon_id(g, only(r.outputs).id))
     end
-    selecting = _with_call_arguments(g, have_ids, want_ids)
-    recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, want_ids, selecting)
+    recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, want_ids)
     # Unlike optional shape checks, a live authored call requires every
     # argument, including an unused typed formal. Discover nested calls until
     # adding their argument producers reaches a fixed point.
@@ -1250,7 +1083,7 @@ function _plan_with_inputs(g::Graph, have::Vector{Value}, wants::Vector{Value})
         extra = _check_arguments(g, have_ids, recipes, producer, wants; authored = true)
         isempty(extra) && break
         append!(required, extra)
-        recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, unique(required), selecting)
+        recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, unique(required))
     end
     # An input check this selection runs also reads values it may not compute
     # (a total read from data): select their producers too, when the boundary
@@ -1258,7 +1091,7 @@ function _plan_with_inputs(g::Graph, have::Vector{Value}, wants::Vector{Value})
     extra = _check_arguments(g, have_ids, recipes, producer, wants)
     if !isempty(extra)
         try
-            recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, [required; extra], selecting)
+            recipes, producer, cost, cand_ids = _plan_selection(g, have_ids, [required; extra])
         catch err
             err isa PlanningError || rethrow()
         end
@@ -1341,12 +1174,11 @@ function _have_port_index(g::Union{Graph,Nothing}, have, name::Symbol)
     index === nothing ? _have_alias_index(g, have, name) : index
 end
 
-# `selecting` is `g` with what a selected recipe needs besides its inputs (`_with_call_arguments`).
-function _plan_selection(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{ValueId}, selecting::Graph)
-    reachable = _backward_recipes(selecting, have_ids, want_ids)
-    split = _forced_split_selection(selecting, have_ids, want_ids, reachable)
+function _plan_selection(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{ValueId})
+    reachable = _backward_recipes(g, have_ids, want_ids)
+    split = _forced_split_selection(g, have_ids, want_ids, reachable)
     order, cost, candidates = split === nothing ?
-        _whole_selection(selecting, have_ids, want_ids, reachable) : split
+        _whole_selection(g, have_ids, want_ids, reachable) : split
     recipes = [g.recipes[rid] for rid in order]
     producer = Dict{ValueId,Recipe}()
     for r in recipes, o in r.outputs

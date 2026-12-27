@@ -667,40 +667,9 @@ _kernel_output_types(recipe::Recipe) = _any_of(_input_assignment, recipe.outputs
 # `_kernel_synthesize_inverse_edges!`) merged with the exit: the child's
 # unchecked result joined the call's result, the child's own producer then
 # computed that result without the boundary, and the plan left out the
-# argument check. The output type rides along as in the plain key. The key of
-# `:entry` also names the call's check and its arguments (`calls`): two calls with
-# equal results share the boundary only where one check speaks for both. Otherwise
-# a plan could not tell which of them it makes, and whose arguments are checked.
-_call_boundary_key(role::Symbol, output::Value, calls = nothing) =
-    (:authored_call_boundary, role, (valtype(output),), calls)
-_call_identity(graph::Graph, @nospecialize(check), arguments) =
-    Any[check; Any[a isa Value ? canon_id(graph, a.id) : a for a in arguments]]
-# The keys that a clone of `source`'s recipes into `graph` gets, `mapped` being its values
-# there: provenance keys, where an `:entry` names its call as `graph` knows it.
-struct _SpliceKeys
-    graph::Graph
-    source::Graph
-    mapped::Dict{ValueId,Value}
-    calls::Dict{ValueId,Vector{InputCheck}}   # by the checked result, in `source`
-end
-function _SpliceKeys(graph::Graph, mapped::Dict{ValueId,Value}, source::Graph)
-    calls = Dict{ValueId,Vector{InputCheck}}()
-    for c in source.checks
-        c.f isa _AuthoredCallCheck && push!(get!(Vector{InputCheck}, calls, canon_id(source, c.input)), c)
-    end
-    _SpliceKeys(graph, source, mapped, calls)
-end
-function (keys::_SpliceKeys)(recipe::Recipe)
-    key = _kernel_provenance_key(recipe)
-    _kernel_call_boundary(recipe) && key[2] === :entry || return key
-    output = only(recipe.outputs)
-    calls = Any[]
-    for c in get(keys.calls, canon_id(keys.source, output.id), ())
-        call = _call_identity(keys.graph, typeof(c.f), Any[a isa Value ? keys.mapped[a.id] : a for a in c.args])
-        call in calls || push!(calls, call)
-    end
-    _call_boundary_key(:entry, output, calls)
-end
+# argument check. The output type rides along as in the plain key.
+_call_boundary_key(role::Symbol, output::Value) =
+    (:authored_call_boundary, role, (valtype(output),))
 # Whether `recipe` is one of those two identities, in the graph that spliced
 # the call or in any graph a later splice cloned it into (a clone keeps its key).
 _kernel_call_boundary(recipe::Recipe) = (key = recipe.cse_key;
@@ -942,8 +911,6 @@ Base.@nospecializeinfer function _kernel_add!(
                           for recipe in child_graph.recipes for value in recipe.inputs)
     cloned_ids = Set{ValueId}(value.id for value in values(cloned))
     guard_anchors = Value[]
-    check_type = guarded ? _AuthoredCallCheck{Core.apply_type(Tuple, argument_types...),
-        Tuple(_input_list(v -> v.name, Tuple(child_inputs)))} : Nothing
     for (actual, formal) in zip(outs, child_outputs)
         result = cloned[formal.id]
         root = canon_id(graph, result.id)
@@ -960,8 +927,7 @@ Base.@nospecializeinfer function _kernel_add!(
                 boundary = value!(graph, _kernel_scoped_port(actual.name, :checked_call),
                                   valtype(result))
                 _add_recipe!(graph, (result,), (boundary,), identity, 0.0,
-                             _call_boundary_key(:entry, boundary,
-                                                Any[_call_identity(graph, check_type, call_inputs)]), false,
+                             _call_boundary_key(:entry, boundary), false,
                              Expr(:call, GlobalRef(Base, :identity), result.name))
                 push!(guard_anchors, boundary)
                 result = boundary
@@ -987,7 +953,6 @@ Base.@nospecializeinfer function _kernel_add!(
         _kernel_follow!(graph, actual, result)
     end
 
-    splice_key = _SpliceKeys(graph, cloned, child_graph)
     for recipe in child_graph.recipes
         # A nested recipe that produces only HAVE values recomputes
         # caller-supplied inputs: every nested HAVE is aliased to a caller
@@ -1003,7 +968,7 @@ Base.@nospecializeinfer function _kernel_add!(
         _add_recipe!(graph,
              Tuple(_input_list(value -> cloned[value.id], recipe.inputs)),
              Tuple(_input_list(value -> cloned[value.id], recipe.outputs)),
-             recipe.op, recipe.cost, splice_key(recipe),
+             recipe.op, recipe.cost, _kernel_provenance_key(recipe),
              recipe.effectful, recipe.source)
     end
     # The child's input checks follow its values: one runs in a cut that takes
@@ -1014,7 +979,8 @@ Base.@nospecializeinfer function _kernel_add!(
         for r in child_graph.recipes, v in r.outputs
             canon_id(child_graph, v.id) in child_have || push!(body, cloned[v.id])
         end
-        check = check_type((body..., guard_anchors..., outs...))
+        check = _AuthoredCallCheck{Core.apply_type(Tuple, argument_types...),
+            Tuple(_input_list(v -> v.name, Tuple(child_inputs)))}((body..., guard_anchors..., outs...))
         for output in guard_anchors
             push!(graph.checks, InputCheck(output.id, check, Tuple(call_inputs)))
         end
@@ -8783,12 +8749,11 @@ function _kernel_clone_recipes!(graph::Graph, mapped::Dict{ValueId,Value},
                                 keyed::Union{Nothing,_KeyedRecipes} = nothing)
     # The merged graph's recipe for each of `spec`'s.
     placed = Int[]
-    splice_key = _SpliceKeys(graph, mapped, spec.graph)
     for recipe in spec.graph.recipes
         ins = Tuple(_input_list(value -> mapped[value.id], recipe.inputs))
         outs = Tuple(_input_list(value -> mapped[value.id], recipe.outputs))
         push!(placed, _add_recipe!(graph, ins, outs, recipe.op, recipe.cost,
-             splice_key(recipe), recipe.effectful, recipe.source, keyed).id)
+             _kernel_provenance_key(recipe), recipe.effectful, recipe.source, keyed).id)
     end
     placed
 end
