@@ -263,15 +263,17 @@
   can use such a function where your kernel does not name it. The value or the slope can then be
   wrong without an error.
 - **Limit:** in a loop, the gradient reads a column or a block of a matrix through a view, where your kernel makes a copy. The
-  copy stays beside a method of yours that would run for only one of the two, but some such methods are missed:
+  copy stays beside a method of yours that would run for only one of the two, but some such methods are missed. These are the
+  ones found so far, and there are probably more:
   - your `sum` or `logsumexp` of a matrix with `dims`, in `sum(A[:, j:j]; dims = 1)` or `logsumexp(A[:, j:j]; dims = 1)` over
     data `A`: your kernel runs it, and the gradient does not;
   - your `logsumexp` of a view of a matrix with `dims`, in `logsumexp(A[:, j:j]; dims = 1)`: the gradient runs it, and your
     kernel does not. So it is with a method written for `Core.kwcall` itself, for `sum` or `logsumexp` of such a view. Both
     are missed on Julia 1.10, and seen on 1.12;
-  - your method for a function that a library calls by itself: `mul!`, for arrays or for views of them, over data in
-    `A * A[:, j:j]`, and in `S * A[:, j]` with a matrix `S` of whole numbers, a `Symmetric` or a triangle; or
-    `LogExpFunctions._logsumexp` for a view in the calls above.
+  - your method for a function that a library calls by itself, such as `mul!`, for arrays or for views of them, in a product
+    over data: `A * A[:, j:j]`; `S * A[:, j]` with a matrix `S` of whole numbers, a `Symmetric` or a triangle; three factors and
+    more, as in `A * A * A[:, j]` or `2.0 * A * A[:, j:j]`; or a row times a block, as in `K[:, 1]' * K[:, j:j]` with whole
+    numbers. Another one is `LogExpFunctions._logsumexp` for a view in the calls above.
 
   The value and the slope can then be wrong without an error. So can the slope outside of a loop, where it flows through
   `sum(B; dims = 1)` or `logsumexp(B; dims = 1)` beside a method that you wrote for `Core.kwcall` itself and a matrix: the
