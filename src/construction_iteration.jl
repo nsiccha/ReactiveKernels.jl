@@ -278,6 +278,16 @@ function _sum_of(f, itr)
     return total
 end
 
+"""`foldl(f, itr)` as a loop. FillArrays extends the reduction behind it."""
+function _fold_left(f, itr)
+    folded, started = nothing, false
+    for x in itr
+        folded, started = started ? f(folded, x) : x, true
+    end
+    started || throw(ArgumentError("reducing over an empty collection is not allowed"))
+    return folded
+end
+
 """`Tuple(itr)`, collected into a `Vector{Any}` first so that no element type
 is widened."""
 function _tuple(itr)
@@ -325,6 +335,10 @@ _slice(x, idx) = x[idx]
 
 """`f(args...)`, dispatched at run time."""
 _runtime_call(f, args...) = Base.inferencebarrier(f)(args...)
+
+"""`which(f, types)`, dispatched at run time: without a method it prints an
+error, and that printing calls functions that many packages extend."""
+_method_of(@nospecialize(f), @nospecialize(types)) = Base.inferencebarrier(which)(f, types)::Method
 
 """`Base.code_typed_by_type`, dispatched at run time: it strips line numbers
 with a `resize!` that SparseArrays extends."""

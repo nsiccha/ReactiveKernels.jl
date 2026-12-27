@@ -2030,7 +2030,7 @@ function _cell_capture_body(op::_AuthoredScanOp, n)
     atomic = typeof(op).parameters[2]
     last = n - _scan_has_history(op)
     iterated = _count_of(i -> !(i in atomic), 2:last)
-    shared = [i for i in 2:last if i in atomic]
+    shared = _vector(Int, (i for i in 2:last if i in atomic))
     pairs = _runtime_collect(1 + iterated + j => i for (j, i) in enumerate(shared))
     (op.kernel.plan, pairs, true)
 end
@@ -2425,7 +2425,7 @@ function _cell_field_projection(T)
     T isa Type || return false
     T <: NamedTuple && return true
     isconcretetype(T) && isstructtype(T) || return false
-    m = which(Base.getproperty, Tuple{T,Symbol})
+    m = _method_of(Base.getproperty, Tuple{T,Symbol})
     m.module === Base && m.sig == Tuple{typeof(Base.getproperty),Any,Symbol}
 end
 
@@ -2524,7 +2524,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
         for o in r.outputs
             push!(get!(producers, cidof(o), Recipe[]), r)
         end
-        for c in unique(map(cidof, r.inputs))
+        for c in unique!(_vector(cidof, ValueId, r.inputs))
             push!(get!(readers, c, Recipe[]), r)
         end
     end
@@ -2654,7 +2654,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
         foreach(k -> get!(refused, cidof(r.inputs[1 + k]), :untyped_index), unknown)
         foreach(k -> reach!(cidof(r.inputs[1 + k]), :linear_gather, r.id), keys(positions))
         atomic = typeof(r.op.plate).parameters[2]
-        lanes = Set(k for k in 1:length(r.inputs)-1 if !(k in atomic))
+        lanes = Set{Int}(k for k in 1:(length(r.inputs)::Int - 1) if !(k in atomic))
         batched[r.id] = lanes
         foreach(k -> reach!(cidof(r.inputs[1 + k]), :leaf, r.id), lanes)
     end
@@ -2882,7 +2882,7 @@ function _cell_expand_selected(p::Plan, blocked, types)
         end
         body = r.op.plate.kernel.plan
         atomic = _plate_atomic(r.op.plate)
-        batched = [i for i in eachindex(body.have) if !(i in atomic)]
+        batched = _vector(Int, (i for i in eachindex(body.have) if !(i in atomic)))
         mapping = Dict{ValueId,Value}()
         for (i, v) in enumerate(body.have)
             mapping[canon_id(body.graph, v.id)] = if i in atomic
@@ -2896,7 +2896,7 @@ function _cell_expand_selected(p::Plan, blocked, types)
                 plate = _authored_plate_op(scalar, (), checks)
                 output = value!(g, Symbol(only(r.outputs).name, :_input_, i), valtype(v))
                 push!(recipes, Recipe(freshid(),
-                    (first(r.inputs), Tuple(r.inputs[j + 1] for j in batched)...),
+                    (first(r.inputs), _tuple(r.inputs[j + 1] for j in batched)...),
                     (output,), _AuthoredPlateCellOp(plate, r.op.locality),
                     r.cost, nothing, false, nothing))
                 output
@@ -4105,7 +4105,7 @@ end
 # The full axes of a `vcat`'s operands, in order: a tuple expression.
 function _cell_vcat_part_shapes!(e::_CellEmitter, r::Recipe, f::_CellForm)
     d = e.pushdowns
-    shapes = map(f.parts) do part
+    shapes = _runtime_map(f.parts) do part
         part isa _CellInputLiteral || return Expr(:tuple)
         input = canon_id(d.graph, r.inputs[part.input].id)
         input in d.pushed ? _cell_shape!(e, input) :

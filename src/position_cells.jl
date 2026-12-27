@@ -104,7 +104,7 @@ Base.@nospecializeinfer function _replicated_split_plate(
                   if !(j in atomic))
 
     readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
-                                          zip(inner.recipes, kernel.lowered_recipes)))
+                                          _zip(inner.recipes, kernel.lowered_recipes)))
     inner = _partial_split_recipes(inner, shared, Set{Int}(), readable)
     ig = inner.graph
     result = canon_id(ig, only(inner.want).id)
@@ -175,14 +175,14 @@ Base.@nospecializeinfer function _replicated_split_plate(
                     inner.cost, inner.candidates)
     prefix_plan = _partial_subplan(template, inner.have[positions], Value[cells],
                                    selected)
-    position_plan = _partial_subplan(template, vcat(inner.have, cells),
+    position_plan = _partial_subplan(template, push!(_vector(Value, inner.have), cells),
                                      inner.want, keep)
     prefix_kernel = _position_cell_kernel(prefix_plan, readable)
     position_kernel = _position_cell_kernel(position_plan, readable)
 
     prefix_atomic = Tuple(i for (i, j) in enumerate(positions) if j in atomic)
     output = value!(g, Symbol(only(recipe.outputs).name, :_shared), Any)
-    prefix_recipe = Recipe(fresh(), Tuple(recipe.inputs[j] for j in positions),
+    prefix_recipe = Recipe(fresh(), _tuple(recipe.inputs[j] for j in positions),
         (output,), _authored_plate_op(prefix_kernel, prefix_atomic, ()), recipe.cost,
         nothing, false)
     position_recipe = Recipe(recipe.id, (recipe.inputs..., output), recipe.outputs,

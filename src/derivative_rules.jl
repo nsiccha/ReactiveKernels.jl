@@ -297,7 +297,7 @@ function _rule_region_cut(p::Plan, name::Symbol)
     cut_spec = (signature, ((ret, 1, arguments),), ret)
     recipes = _tuple(
         (length(r.outputs) == 1 ? nm(only(r.outputs)) : _tuple(map(nm, r.outputs)),
-         0, _tuple(unique(map(nm, r.inputs))))
+         0, _tuple(_unique(map(nm, r.inputs))))
         for r in p.recipes)
     (cut_spec, (region,), (signature, recipes, ret))
 end

@@ -536,8 +536,8 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
     end
     body = fuse(part.body)
     changed[] || return part, op
-    reads = Set(_kernel_free_ports(body, Set(ports)))
-    direct = Int[i for i in eachindex(ports) if ports[i] in reads]
+    reads = _symbol_set(_kernel_free_ports(body, _symbol_set(ports)))
+    direct = Int[i for i in eachindex(ports) if _symbol_in(ports[i], reads)]
     spelled = _kernel_collect_symbols!(Set{Symbol}(), body)
     kids = Int[k for k in eachindex(nodes) if _kernel_split_placeholder(k) in spelled]
     params = vcat(ports[direct], Symbol[_kernel_split_placeholder(k) for k in kids])
@@ -1043,8 +1043,9 @@ function _partial_selected_literals(r::Recipe, reads, refused)
         # The let split exposes only closed right-hand sides. The existing
         # root callable executes all remaining bindings in their original
         # lexical scope and order.
-        nodes = [(; inputs=(), native=parts.native.wholes[i], source=n.expr, key, guards=())
-                 for (i,n) in enumerate(split.nodes)]
+        nodes = _runtime_collect(
+            (; inputs=(), native=parts.native.wholes[i], source=n.expr, key, guards=())
+            for (i,n) in enumerate(split.nodes))
         root_positions = (split.root.direct..., (count+i for i in split.root.kids)...)
         op = _KernelSourceOp(Val(Symbol(kernel_sourceop_token(r.op), :_speculative)),
                              Val(kernel_sourceop_form(r.op)), parts.native.root,
@@ -1394,9 +1395,14 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)..., flag_values...],
                           Value[mapped(v) for v in arm.want], recipes)
     native = _partial_arm_function(cut)
-    indices = Tuple(vcat([positions[v.name::Symbol] for v in arm.have],
-                         _runtime_collect(available[canon_id(ag, v.id)] for v in frontier),
-                         Int[held[q.id].slot for q in residual if haskey(held, q.id)]))
+    slots = _vector(v -> positions[v.name::Symbol], Int, arm.have)
+    for v in frontier
+        push!(slots, available[canon_id(ag, v.id)]::Int)
+    end
+    for q in residual
+        haskey(held, q.id) && push!(slots, held[q.id].slot::Int)
+    end
+    indices = Tuple(slots)
     plans[getfield(leaf, :path)] = (; native, positions = indices, spec = cut)
     mapping[getfield(leaf, :source)] = Expr(:call, QuoteNode(native), (names[i] for i in indices)...)
     nothing
@@ -2647,7 +2653,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     for r in (written === nothing ? inner.recipes : ())
         r.op isa _KernelSourceOp && getfield(r.op, :f) isa _KernelBranch || continue
         CI = (typeof(getfield(r.op, :f))::DataType).parameters[1]
-        ports = [canon_id(inner.graph, r.inputs[i].id) for i in CI]
+        ports = _vector(i -> canon_id(inner.graph, r.inputs[i].id), ValueId, CI)
         if _all_of(cid -> haskey(bound, cid), ports)
             push!(targets, (r, ports))
         elseif !all_arms && n > 0 && candidate === nothing &&
@@ -3188,7 +3194,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
         elseif partitioned.key !== nothing
             # A kept multi-arm partition: its key's arm programs and values.
             push!(signature, partitioned.key)
-            merge!(arm_rewrites, partitioned.plate_rewrites)
+            merge!(arm_rewrites, partitioned.plate_rewrites::IdDict{Any,Any})
         else
             keyed = false
         end

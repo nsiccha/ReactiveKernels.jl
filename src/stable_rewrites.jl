@@ -2316,7 +2316,7 @@ function _rw_name_rounded(st, ctx::_RwContext, env)
     # One group: the operands' names and the value's are kept or go together.
     names = lifted isa Tuple ? Symbol[] : pop!(ctx.named).names
     statements = Any[lifted..., Expr(:(=), st.args[1], raw)]
-    push!(ctx.named, _RwNamed(statements, Symbol[names; raw], st))
+    push!(ctx.named, _RwNamed(statements, Symbol[names..., raw], st))
     statements
 end
 function _rw_lift_definition(st, ctx::_RwContext, env)

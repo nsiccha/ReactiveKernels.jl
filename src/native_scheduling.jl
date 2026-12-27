@@ -266,8 +266,8 @@ function _position_schedule(@nospecialize(kernel::PreparedKernel), @nospecialize
     prefix = _scheduled_prefix(parts.prefix)
     residual = _scheduled_residual(parts.residual, batched)
     graph = kernel.plan.graph
-    input_ids = [canon_id(graph, value.id) for value in inputs(kernel)]
-    prefix_ids = [canon_id(graph, value.id) for value in parts.prefix.want]
+    input_ids = _vector(value -> canon_id(graph, value.id), ValueId, inputs(kernel))
+    prefix_ids = _vector(value -> canon_id(graph, value.id), ValueId, parts.prefix.want)
     sources = map(inputs(residual)) do value
         id = canon_id(graph, value.id)
         index = findfirst(==(id), input_ids)
