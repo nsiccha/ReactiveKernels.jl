@@ -50,7 +50,7 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _kernel_object_value_endpoint, _kernel_tuple_pack, _kernel_want_leaves, _KernelBranch,
     _KernelDestructureElement, _KernelObjectSkeleton, _KernelPreparedChild, _KernelRecord,
     _KernelReduction, _KernelSource, _KernelSourceOp, _KernelSplit, _label_level, _LABEL_ORDERINGS,
-    _label_struct, _literal_field, _local_functions_filled, _lowered_source,
+    _label_struct, _labeled_value, _literal_field, _local_functions_filled, _lowered_source,
     _matmul_builtin, _matmul_left_builtin,
     _matmul_right_builtin, _matvec_builtin, _matvec_outer_builtin, _matvec_transpose_builtin,
     _median_of_floats, _median_of_integers, _native_broadcast_materialize, _native_broadcasted,
