@@ -377,15 +377,15 @@ end
 function taken_apart!(b::Builder, s::Scope, source, r::Recipe)
     one_for_each_name!(b, r, has_loop(source) ? region!(b, s, source, Symbol[v.name for v in r.outputs]) : lower!(b, s, source))
 end
+"Whether `T` is the type of a tuple with at least `n` parts."
+is_tuple_of(T, n::Int) = isconcretetype(T) && T <: Union{Tuple,NamedTuple} && fieldcount(T) >= n
 "What each name on the left of the recipe `r` gets of the `value` on its right: `(a, b) = f(q)` gives `a` the first part, also where nothing reads `b`."
 function one_for_each_name!(b::Builder, r::Recipe, value)
     names = r.outputs
     length(names) == 1 && return Any[value]
     never(b, value) && return Any[value for _ in names]
-    T = atom_type(b, value)
     # A tuple of data, which a call gave whole.
-    value isa Parts || T isa DataType && T <: Union{Tuple,NamedTuple} && isconcretetype(T) && fieldcount(T) >= length(names) &&
-        return Any[write!(b, getindex, value, k) for k in eachindex(names)]
+    value isa Parts || !is_tuple_of(atom_type(b, value), length(names)) || return Any[part_of_tuple!(b, value, k) for k in eachindex(names)]
     value isa Parts && length(value.atoms) >= length(names) || refuse("one expression with several results")
     value.atoms[1:length(names)]
 end
@@ -412,12 +412,12 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     any(a -> a isa Each, inputs) && return whole_in_cells!(b, r, inputs)
     op = bound!(b, string("whole_", only_name(r)), r.op)
     T = result_type(r, Type[atom_type(b, a) for a in inputs])
-    length(r.outputs) == 1 || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
+    length(r.outputs) == 1 || is_tuple_of(T, length(r.outputs)) || refuse("`", only_name(r), "` and others come from one call that cannot be taken apart")
     isconcretetype(T) || refuse("the type of `", only_name(r), "` does not follow from its inputs' types")
     name = fresh!(b, only_name(r))
     b.types[name] = T
     push!(b.steps, Written(name, Expr(:call, op, inputs...), false))
     made_by!(b, last(b.steps))
-    Any[name]
+    one_for_each_name!(b, r, name)
 end
 only_name(r::Recipe) = first(r.outputs).name

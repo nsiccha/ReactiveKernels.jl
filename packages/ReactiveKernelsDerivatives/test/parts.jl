@@ -467,6 +467,11 @@ end
     (a, b) = number_first(q)
     lp::Float64 = sum(a) * q[2]
 end
+@kernel largest(q::V, w::V) = begin
+    (m, i) = findmax(w)
+    lp::Float64 = m * q[1]^2 + i * q[2]
+end
+push!(NAMES, ("(m, i) = findmax(w), both are read", :largest))
 end
 @testset "tuples: a line with two names: $what" for (what, name) in LinesOfTwoNames.NAMES
     kernel, q, w = getglobal(LinesOfTwoNames, name), [3.0, 1.0], [4.0, 1.0, 2.0, 7.0]

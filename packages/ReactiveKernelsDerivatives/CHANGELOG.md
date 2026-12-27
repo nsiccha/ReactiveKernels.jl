@@ -4,10 +4,12 @@
 
 - **Fixed:** a line that is one call and sets several names, `(a, b) = f(q)`, gave `a` the whole tuple where `b` was neither read nor asked
   for. Where what reads `a` takes a tuple too, as `length`, `first`, `last`, `sum` and a loop over `eachindex` do, value and slope were
-  wrong without an error: `sum(q) * length(a)` with `f(q) = (2q, 1.0)`. This was so in every version until 0.1.3. A line that read both
-  names stopped with a `KeyError`. Each name gets its own part now, also where the call is over data alone, as in `(m, i) = findmax(w)`.
-  Names with a declared type, a tuple written out on the right, a loop and a branch were right or refused before. An array on the right, as
-  in `(a, b) = 2 .* q`, is still refused: write `a = q[1]` and `b = q[2]`.
+  wrong without an error: `sum(q) * length(a)` with `f(q) = (2q, 1.0)`. This was so in every version up to and with 0.1.3. A line that read both
+  names stopped with a `KeyError`. Each name gets its own part now, where the call gives a tuple, a named tuple or a pair.
+- Such a line is also taken where the call is over data alone and Julia knows the type of the tuple, as in `(m, i) = findmax(w)`. Its
+  parts may differ in type.
+- Still refused is a line with several names where the right side gives an array, as in `(a, b) = 2 .* q` (write `a = q[1]` and
+  `b = q[2]`), and such a call inside of the cell of a plate.
 
 ## 0.1.3
 
