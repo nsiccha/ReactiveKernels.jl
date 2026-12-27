@@ -77,6 +77,9 @@ are recorded in the git history only.
 - **Fixed:** in such a method, a child kernel takes an array for a keyword with a declared type, as in
   `on ? child(q; data) : 0.0` with `child(q::Vector{Float64}; data::Vector{Float64})`. It stopped with a
   `TypeError`.
+- One `@traceable` method of a function of Julia's own, as `Base.size` for a type of yours, no longer
+  makes such a method allocate wherever it asks `size(A, 1)` of a plain matrix. A graphics card
+  refused that method. The values were right.
 - Another package's `similar` for its own element type no longer makes Julia discard compiled code of
   sums over plates and of methods, which it then compiled again.
 - The repairs of `jax_source` that were made together with this version are in the changelog of

@@ -128,10 +128,10 @@ _with_moved(move, rule::_MathRule) = _with_operations(ops -> _with_moved(move, o
 _with_moved(move, region::_RuleRegion{Name}) where {Name} =
     _RuleRegion{Name}(region.f, _with_moved(move, region.constants), _with_moved(move, region.callables), region.plan)
 _with_moved(move, r::_RuleInArena) = _RuleInArena(_with_moved(move, r.kernel))
-function _with_moved(move, t::_TracedFunction{F,A,M,G}) where {F,A,M,G}
+function _with_moved(move, t::_TracedFunction{F,A,M,G,Added}) where {F,A,M,G,Added}
     methods = map(m -> _with_moved(move, m), t.methods)
     f = isbits(t.f) ? t.f : _LeftOnProcessor{F}()
-    _TracedFunction{F,A,typeof(methods),typeof(f)}(f, methods)
+    _TracedFunction{F,A,typeof(methods),typeof(f),Added}(f, methods)
 end
 # The function itself is called where only Julia's own arrays would do, which no device has.
 struct _LeftOnProcessor{F} end

@@ -14,13 +14,16 @@ end
 _TracedMethod{S,N}(code::F, call = nothing, asks::Bool = false) where {S,N,F} = _TracedMethod{S,N,F,call,asks}(code)
 _asks_for_one(::_TracedMethod{S,N,F,C,Asks}) where {S,N,F,C,Asks} = Asks
 # `A` are the signatures of all methods of the function `F`, and `f` is that function as
-# plain data.
-struct _TracedFunction{F,A,M<:Tuple,G}
+# plain data. `Added` are, for one of Julia's functions, those of the methods that others
+# gave it, and else `nothing`.
+struct _TracedFunction{F,A,M<:Tuple,G,Added}
     f::G
     methods::M
 end
 ProceduresDevice._has_code(::Type{<:_TracedFunction}) = true
-_TracedFunction(f, methods, signatures) = (plain = _without_plans(f); _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods),typeof(plain)}(plain, methods))
+_TracedFunction(f, methods, signatures) = (plain = _without_plans(f); _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods),typeof(plain),_added_methods(f)}(plain, methods))
+_added_methods(@nospecialize(f)) = f isa Function && _ours_or_julias(_module_of(f)) ?
+    Tuple{(m.sig for m in Base.methods(f) if !_ours_or_julias(m.module))...} : nothing
 
 # What the code that `_with_arena_locals` goes through may call: the module that gives its
 # names their values, the functions looked at before, and those that this code calls. It
@@ -657,10 +660,6 @@ _only_julias(signature) = any(Base.unwrap_unionall(signature).parameters[2:end])
     _has_julias(T)
 end
 
-# Whether a call of one of Julia's functions reaches none of its marked methods, as `size(A, 1)`
-# of a matrix beside `@traceable Base.size(x::Own)`. It is a plain call, as without that one.
-_reaches_julias(F, M, reached) = _ours_or_julias(_module_of(F.instance)) && !any(m -> m.parameters[1] == reached, fieldtypes(M))
-
 # In place of `f(arguments...)`. The name may be another function's where the code runs.
 @inline _call_traced(arena, t::_TracedFunction{F}, f::F, arguments...) where {F} = t(arena, arguments...)
 @inline _call_traced(arena, t, f, arguments...) = ProceduresDevice.called(arena, f, arguments...)
@@ -694,6 +693,10 @@ function _signature_called(signatures, called)
     k = findfirst(S -> all(other -> other == S || Base.morespecific(S, other), fitting), fitting)
     k === nothing ? nothing : fitting[k]
 end
+# Whether the methods that Julia calls and that a plain call reaches are both Julia's own, as for
+# `size(A, 1)` of a matrix beside `@traceable Base.size(x::Own)`: a plain call, as without that one.
+_both_julias(Added, S, reached) = Added !== nothing && S !== nothing && reached !== nothing &&
+    !(S in fieldtypes(Added)) && !(reached in fieldtypes(Added))
 _cannot_take(@nospecialize(F), arguments, why = ": mark it `@traceable`, without keyword arguments, defaults, arrays that grow or calls of itself") =
     :(ProceduresDevice._needs_julias($(string("the method of `", F.instance, "` for ", join(map(_stands_for, arguments), ", "),
         " cannot take arrays that stand in an item's storage", why))))
@@ -704,21 +707,22 @@ _cannot_take(@nospecialize(F), arguments, why = ": mark it `@traceable`, without
 # for the arena, or `nothing` for one of Julia's own that a plain call reaches too. A plain
 # call with the arena's arrays that reaches another one would give another value. Of a
 # function without any code, only a call that reaches none is stopped.
-@inline @generated function _method_called(t::_TracedFunction{F,A,M}, arguments::Vararg{Any,N}) where {F,A,M,N}
+@inline @generated function _method_called(t::_TracedFunction{F,A,M,G,Added}, arguments::Vararg{Any,N}) where {F,A,M,G,Added,N}
     called = Tuple{F,map(_stands_for, arguments)...}
     S = _signature_called(fieldtypes(A), called)
     k = findfirst(m -> m.parameters[1] == S && m.parameters[4] in (nothing, called), fieldtypes(M))
     k === nothing || return :(getfield(t.methods, $k))
     reached = _signature_called(fieldtypes(A), Tuple{F,arguments...})
-    (reached == S || reached !== nothing && (isempty(fieldtypes(M)) || _reaches_julias(F, M, reached))) && return nothing
+    (reached == S || reached !== nothing && isempty(fieldtypes(M)) || _both_julias(Added, S, reached)) && return nothing
     S === nothing ? nothing : _cannot_take(F, arguments)
 end
 # In place of `f(arguments...)` with something that needs Julia's own arrays: a plain call,
 # so that `f` makes those.
-@inline @generated _call_plainly(arena, t::_TracedFunction{F,A}, f, arguments::Vararg{Any,N}) where {F,A,N} =
-    _signature_called(fieldtypes(A), Tuple{F,arguments...}) == _signature_called(fieldtypes(A), Tuple{F,map(_stands_for, arguments)...}) ?
-    :(ProceduresDevice.called(arena, f, arguments...)) :
-    _cannot_take(F, arguments, " with a function or a type that is for a `Vector`: declare its arrays as `AbstractVector`")
+@inline @generated function _call_plainly(arena, t::_TracedFunction{F,A,M,G,Added}, f, arguments::Vararg{Any,N}) where {F,A,M,G,Added,N}
+    reached, S = (_signature_called(fieldtypes(A), Tuple{F,given...}) for given in (arguments, map(_stands_for, arguments)))
+    reached == S || _both_julias(Added, S, reached) ? :(ProceduresDevice.called(arena, f, arguments...)) :
+        _cannot_take(F, arguments, " with a function or a type that is for a `Vector`: declare its arrays as `AbstractVector`")
+end
 # What `where` binds, from the record of that method. (Written as a parameter of a type, a
 # signature can lose it.)
 @inline _type_arguments(f, ::_TracedMethod, arguments...) = ()

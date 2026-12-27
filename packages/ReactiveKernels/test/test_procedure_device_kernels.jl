@@ -2514,6 +2514,17 @@ end
     r::Float64 = size(m, 1) > 1 ? 2 * sum(q) : 0.0
     s::Float64 = size(m .* 2, 2) + length(q)
 end
+# Of a function with such a method, one that is not marked is never passed over for Julia's.
+struct Doubled <: Real
+    value::Float64
+end
+Base.Float64(d::Doubled) = d.value
+@traceable Base.count(h::HalfOf) = 0
+Base.count(x::Vector{Doubled}) = -1
+Base.count(x::AbstractVector{Doubled}) = -2
+@kernel by_count(q::Vector{Float64}) = begin
+    n::Int = count(map(Doubled, q))
+end
 @testset "a marked method of one of Julia's functions" begin
     inputs = ([1.0, 2.0], [1.0 2.0 3.0; 4.0 5.0 6.0])
     for (want, value) in ((:r, 6.0), (:s, 5.0))
@@ -2521,6 +2532,7 @@ end
         @test alone(inputs...) === value
         @test (string(alone), bytes_of(alone, inputs)) == ("SingleMethod(evaluate)", 0)
     end
+    @test prepare_nonallocating(plated_method(by_count, (:n,), ([1.0, 2.0],)))([1.0, 2.0]) === -1
 end
 
 end

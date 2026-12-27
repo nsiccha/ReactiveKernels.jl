@@ -39,11 +39,12 @@ isdefined(@__MODULE__, :AuthoredPlateChains) ||
     @test (both_mu, both_pw) == (mu, pw)
     @test both_total ≈ kernel(q, x, y) rtol = 1e-14
     shared = prepare(C.chain; want = (:total, :extra))
-    @test first(shared(q, x, y)) == kernel(q, x, y)
+    # A loop of its own again, which can use the processor's vectors otherwise.
+    @test first(shared(q, x, y)) ≈ kernel(q, x, y) rtol = 1e-14
     @test last(shared(q, x, y)) ≈ sum(mu) atol = 1e-10
     @test occursin("similar", string(code_expr(shared)))
     cut = prepare(C.chain; have = (:mu, :y), want = :total)
-    @test cut(mu, y) == kernel(q, x, y)
+    @test cut(mu, y) ≈ kernel(q, x, y) rtol = 1e-14
     bound = prepare(C.chain; bound = (; x, y))
     @test bound(q) == kernel(q, x, y)
     @test !occursin("similar", string(code_expr(bound)))

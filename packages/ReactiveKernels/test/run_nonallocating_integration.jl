@@ -121,6 +121,8 @@ function install()
                                 "ReactiveKernelsDistributionKernels"))
     # test_kernel_transform_table.jl prints C++.
     Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsCpp"))
+    # test_nonallocating_nested_products.jl writes a JAX module.
+    Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsJAX"))
     Pkg.develop([rk_ppl_dependency()])
     Pkg.develop(path = joinpath(root, "packages", "ReactiveKernelsPPLExamples"))
     Pkg.instantiate()
