@@ -195,6 +195,79 @@ end)
     end
 end
 
+# A rule whose value is that of one of several kernels, by itself, behind a kernel of its
+# own and in the cells of a plate. Each item takes the arm of its own number.
+@kernel wgsl_grown(x, a) = begin
+    y = [a * v for v in x]
+end
+@kernel wgsl_summed(x, a) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        next = carry + a * v
+        (next, next)
+    end
+end
+@kernel wgsl_one_of(x, a) = begin
+    y = a > 1.0 ? wgsl_grown(x, a) : a > 0.0 ? wgsl_summed(x, a) : x
+end
+@kernel wgsl_chosen_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64, ybar::Vector{Float64}) = begin
+    y::Vector{Float64} = a > 1.0 ? wgsl_grown(x, a) : a > 0.0 ? wgsl_summed(x, a) : x
+    dy::Vector{Float64} = a .* dx .+ da .* x
+    xbar::Vector{Float64} = a .* ybar
+    abar::Float64 = sum(x .* ybar)
+    return y, dy, xbar, abar
+end
+const wgsl_chosen = derivative_rule(wgsl_chosen_graph; primal = :y, directions = (x = :dx, a = :da), tangent = :dy,
+    covector = :ybar, cotangents = (x = :xbar, a = :abar), name = :wgsl_chosen)
+@kernel wgsl_chosen_deeper_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
+    y::Vector{Float64} = wgsl_one_of(x, a)
+    dy::Vector{Float64} = a .* dx .+ da .* x
+    return y, dy
+end
+const wgsl_chosen_deeper = derivative_rule(wgsl_chosen_deeper_graph; primal = :y,
+    directions = (x = :dx, a = :da), tangent = :dy, name = :wgsl_chosen_deeper)
+@kernel wgsl_chosen_step(x, a) = begin
+    y = wgsl_chosen(x, a)
+end
+@kernel wgsl_chosen_behind(x, a) = begin
+    y = wgsl_chosen_deeper(x, a)
+end
+@kernel wgsl_chosen_cells(x, a) = begin
+    cells = plate([0.0, 1.0, 4.0], Ref(x), Ref(a)) do s, all, a
+        wgsl_chosen(all, s * a)
+    end
+    y = reduce(vcat, cells)
+end
+wgsl_chosen_plain(x, a) = a > 1 ? a .* x : a > 0 ? a .* cumsum(x) : x
+@testset "a rule whose value is one of several kernels: $name" for (name, kernel, expected) in (
+        ("by itself", wgsl_chosen_step, wgsl_chosen_plain),
+        ("behind a kernel", wgsl_chosen_behind, wgsl_chosen_plain),
+        ("in a plate", wgsl_chosen_cells, (x, a) -> reduce(vcat, [wgsl_chosen_plain(x, s * a) for s in (0.0, 1.0, 4.0)])))
+    x = [1.0, -2.0, 0.5]
+    source = wgsl_source(kernel, x, 0.5)
+    @test isempty(wgsl_refusals(kernel, x, 0.5))
+    @test all(a -> prepare(kernel)(x, a) ≈ expected(x, a), (2.0, 0.5, -1.0))
+    @test wgsl_source(kernel, repeat(x, 50), 0.5).shader == source.shader
+    wgsl_same_values(source, (:x, :a), [(x, 0.5), (x .- 1, 2.0), (2 .* x, -1.0)], expected)
+end
+# A choice inside an expression is refused with the reason that a kernel gets.
+@kernel wgsl_choice_inside(x, a) = begin
+    y = 2 .* (a > 1.0 ? wgsl_summed(x, a) : x .+ a)
+end
+@kernel wgsl_choice_inside_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
+    y::Vector{Float64} = 2 .* (a > 1.0 ? wgsl_summed(x, a) : x .+ a)
+    dy::Vector{Float64} = 2 .* dx .+ da
+    return y, dy
+end
+const wgsl_choice_inside_rule = derivative_rule(wgsl_choice_inside_graph; primal = :y,
+    directions = (x = :dx, a = :da), tangent = :dy, name = :wgsl_choice_inside_rule)
+@kernel wgsl_choice_inside_step(x, a) = begin
+    y = wgsl_choice_inside_rule(x, a)
+end
+@testset "a rule with a choice inside an expression" begin
+    reasons = map(k -> try wgsl_source(k, [1.0, 2.0], 0.5); "" catch e; e end, (wgsl_choice_inside, wgsl_choice_inside_step))
+    @test all(e -> e isa WGSLEmissionError, reasons)
+end
+
 # As for a kernel: an array in an item's storage is an `AbstractVector` and no
 # `Vector`, so code that asks would give another value there.
 const wgsl_asking = derivative_rule(@kernel(wgsl_asking_graph(x::AbstractVector{Float64}, dx::AbstractVector{Float64}) = begin

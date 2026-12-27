@@ -27,7 +27,8 @@ function _rule_kernel(rule::_MathRule)
         end
         target, op = output isa Symbol ? output : Expr(:tuple, output...), getfield(rule, :primal_ops)[index]
         if op isa _RuleRegion
-            ast, own_constants, own_callables, own_recipes = _lower_with_ops(op.plan)
+            # As `prepare` lowers it: the kernels in the arms of a branch are code, too.
+            ast, own_constants, own_callables, own_recipes = _lower_with_ops(_branch_regions(_native_lowering_plan(op.plan)))
             append!(body, _embedded_statements(ast, Any[arguments...], target, length(recipes)))
             append!(constants, own_constants), append!(callables, own_callables), append!(recipes, own_recipes)
         else

@@ -1108,6 +1108,32 @@ end
     @test _rule_call_allocations(listed, x, a) <= _rule_call_allocations(compiled, x, a)
 end
 
+# So does one with an expression that calls a kernel with a loop: a kernel that the module
+# names is prepared by itself for such a call.
+@kernel summed_child(x, a) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        next = carry + a * v
+        (next, next)
+    end
+end
+@kernel calls_child_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
+    y::Vector{Float64} = 2 .* (a > 1.0 ? summed_child(x, a) : x .+ a)
+    dy::Vector{Float64} = a > 1.0 ? 2 .* cumsum(da .* x .+ a .* dx) : 2 .* (dx .+ da)
+    return y, dy
+end
+@testset "a derivative rule whose value calls a prepared kernel in an expression" begin
+    calls_child = derivative_rule(calls_child_graph; primal = :y, directions = (x = :dx, a = :da),
+        tangent = :dy, name = :calls_child)
+    x = [1.0, -2.0, 0.5]
+    @test @inferred(calls_child(x, 2.0)) == 4 .* cumsum(x)
+    @test calls_child(x, 0.5) == 2 .* x .+ 1
+    @test forward_cut(calls_child, x, 2.0, one.(x), 0.0) == (4 .* cumsum(x), 4 .* cumsum(one.(x)))
+    @test only(calls_child.primal_ops) isa ReactiveKernels._RuleRegion
+    @test _rule_execution_isbits(calls_child)
+    compiled = prepare(calls_child_graph; have = (:x, :a), want = :y)
+    @test _rule_call_allocations(calls_child, x, 2.0) <= _rule_call_allocations(compiled, x, 2.0)
+end
+
 @testset "vector derivative rule: plates and scans in the graph" begin
     decay = _DRR.decay_primitive
     recurrence = derivative_rule(_DRR.recurrence_rule; primal = :y, covector = :y_bar,

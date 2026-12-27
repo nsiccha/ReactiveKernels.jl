@@ -246,9 +246,10 @@ function _derivative_cut_lowering(spec::KernelSpec, name::Symbol, have, want;
     _derivative_plan_lowering(p, name; generator, keeps_source)
 end
 
-# With `keeps_source`, a cut whose table would hold a closure that Julia owns (a
-# comprehension, a local function) is a region too: such an operation has no text
-# of its own, and only the plan has that of its recipe.
+# With `keeps_source`, a cut whose table would hold an operation without its text
+# is a region too, since the plan has that of its recipe: a closure that Julia owns
+# (a comprehension, a local function), or one that calls a prepared kernel, of
+# which a compiled closure holds the execution copy, without recipes.
 function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol,
                                    keeps_source::Bool = false)
     p = _fuse_authored_plate_chains(_owned_inputs(_partial_apply(p, ())))
@@ -259,7 +260,7 @@ function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol,
     # source, with the values it was bound to; neither is an operation call.
     (_owns_array_regions(p) || any(r -> r.op isa _KernelSourceOp &&
         r.op.f isa _KernelBranch || _spliced_kernel(r.op) ||
-        keeps_source && _owned_by_julia(r.op), p.recipes)) &&
+        keeps_source && (_owned_by_julia(r.op) || _calls_prepared(r.source)), p.recipes)) &&
         return _rule_region_cut(p, name)
     # The cut is encoded from the operation calls (`_encode_cut_body`), so
     # this lowering keeps every recipe's call in the table; a cut holds no
@@ -273,6 +274,8 @@ function _owned_by_julia(op)
     record = op isa _KernelSourceOp ? _source_record(op.f) : nothing
     record !== nothing && _source_native(record) !== nothing
 end
+_calls_prepared(ex) = ex isa QuoteNode ? _enclosed_plan(ex.value) !== nothing :
+    ex isa Expr && any(_calls_prepared, ex.args)
 
 # Whether the lowering splices this operation's body into its caller's. A
 # literal child stays one call of the table (`_literal_body_call`).

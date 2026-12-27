@@ -95,6 +95,46 @@ of_kernel(kernel, types, want; kw...) = Procedure(:evaluate; inputs = [n => T fo
     outputs = want, body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(kernel; want), Tuple(kernel.have_names))])
 
 const X, A = [1.0 -2.0; 0.5 3.0; 2.0 0.0], [0.5, -2.0]
+# Its value is that of one of several kernels, one of them behind a kernel of its own.
+@kernel listed(x, a) = begin
+    y = [a * v for v in x]
+end
+@kernel multiplied(x, a) = begin
+    y = plate(x, Ref(a)) do v, a
+        a * v
+    end
+end
+@kernel summed(x, a) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        next = carry + a * v
+        (next, next)
+    end
+end
+@kernel one_of(x, a) = begin
+    y = a > 0 ? listed(x, a) : a < -1 ? summed(x, a) : x
+end
+@kernel chosen_graph(x::Vector{Float64}, a::Float64, ybar::Vector{Float64}) = begin
+    y::Vector{Float64} = a > 0 ? multiplied(x, a) : a < -1 ? summed(x, a) : x
+    xbar::Vector{Float64} = 3 .* a .* ybar
+    abar::Float64 = 3 * sum(ybar .* x)
+    return y, xbar, abar
+end
+const chosen = derivative_rule(chosen_graph; primal = :y, covector = :ybar, cotangents = (x = :xbar, a = :abar), name = :chosen)
+@kernel chosen_deeper_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
+    y::Vector{Float64} = one_of(x, a)
+    dy::Vector{Float64} = a .* dx .+ da .* x
+    return y, dy
+end
+const chosen_deeper = derivative_rule(chosen_deeper_graph; primal = :y, directions = (x = :dx, a = :da), tangent = :dy, name = :chosen_deeper)
+@kernel choosing(x::Vector{Float64}, a::Float64) = begin
+    direct = chosen(x, a)
+    deeper = chosen_deeper(x, a)
+    inside = sum(2 .* chosen(x, a))
+    plated = plate(x, Ref(x)) do v, all
+        sum(chosen(all, v))
+    end
+end
+
 @kernel steps(x::Vector{Float64}, a::Float64) = begin
     direct = scaled(x, a)
     looped = cells(x, a)
@@ -135,6 +175,10 @@ end
     check(of_kernel(holding, (V,), (:y, :s, :inside)), (X,), x -> (2 .* x .+ 3, 2 * sum(x), 2 * sum(x) + 3 * length(x)))
     check(of_kernel(holding_plainly, (V,), (:y,)), (X,), x -> (2 .* x,))
     check(of_kernel(holding_rules, (V,), (:y,)), (X,), x -> (7 .* x .+ 6,))
+    # Each slot takes the arm of its own number.
+    one(x, a) = a > 0 ? a .* x : a < -1 ? a .* cumsum(x) : x
+    check(of_kernel(choosing, (V, Float64), (:direct, :deeper, :inside, :plated)), ([X X[:, 1]], [0.5, -2.0, -0.5]),
+        (x, a) -> (one(x, a), one(x, a), 2 * sum(one(x, a)), [sum(one(x, v)) for v in x]))
     matrices = reshape(collect(1.0:12.0), 2, 3, 2)
     @kernel product(A::Matrix{Float64}, x::Vector{Float64}) = begin
         y = applied(A, x)
@@ -171,6 +215,9 @@ end
 @kernel of_cells(q::Vector{Float64}) = begin
     lp::Float64 = sum(2 .* cells(q, 0.5))
 end
+@kernel of_chosen(q::Vector{Float64}) = begin
+    lp::Float64 = sum(2 .* chosen(q, 0.5))
+end
 @kernel of_square(q::Vector{Float64}) = begin
     terms = plate(q) do v
         square(v)
@@ -192,7 +239,7 @@ end
     slope = External(:slope; inputs = (V,), outputs = (Float64, V))
     p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), slope, :q)])
     for (kernel, expected) in ((of_scaled, q -> (sum(q) / 2, fill(1.5, 3))), (of_cells, q -> (sum(q), fill(3.0, 3))),
-                               (of_held, q -> (sum(q), fill(3.0, 3))),
+                               (of_held, q -> (sum(q), fill(3.0, 3))), (of_chosen, q -> (sum(q), fill(3.0, 3))),
                                (of_square, q -> (sum(abs2, q), 6 .* q)), (of_stored, q -> (sum(abs2, q), 6 .* q)))
         q = X[:, 1]
         value, g = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(kernel))))(q)
