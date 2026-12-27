@@ -376,6 +376,15 @@ end
 js_moments(x, y) = (x + y, x - y, x * y)
 js_span(x, y) = (lo = min(x, y), hi = max(x, y))
 js_scaled(x, v) = (v .* x, v .+ x)
+
+# Outside a plate, one recipe binds the helper's fields in declaration
+# order, even when the local names differ from the field names.
+@kernel js_named_outputs(x, y) = begin
+    (a, b) = js_span(x, y)
+    width = b - a
+    return (a, b, width)
+end
+
 @kernel js_cell_destructuring(xs, ys, w) = begin
     products = plate(xs, ys) do x, y
         (s, d, p) = js_moments(x, y)   # `d` is never read
@@ -502,6 +511,8 @@ const CASES = [
       ([1.0, 2.0], 0, [1.0, 2.0, 3.0], zeros(0, 1)),   # view(x, 0:2): a BoundsError
       ([1.0, 2.0, 3.0], 2, [1.0, 2.0, 3.0], zeros(0, 1)),   # two entries beside three
       ([1.0, 2.0], 1, [1.0, 2.0], ones(3, 1))]),   # view(y, 1:3): a BoundsError
+    (:js_named_outputs, js_named_outputs, (:x, :y), (:a, :b, :width),
+     (; x = Float64, y = Float64), [(3.0, -2.0), (-1.0, 1.0)]),
     (:js_cell_destructuring, js_cell_destructuring, (:xs, :ys, :w),
      (:products, :spans, :named, :firsts, :dropped, :shared), (; xs = V, ys = V, w = V),
      [([0.5, 1.0, -2.0], [1.0, 0.0, 3.0], [1.0, -2.0]), (Float64[], Float64[], Float64[]),

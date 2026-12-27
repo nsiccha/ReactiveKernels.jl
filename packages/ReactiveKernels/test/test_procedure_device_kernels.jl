@@ -2504,4 +2504,23 @@ end
     @test_throws "the call of `top` failed" prepare_nonallocating(plated_method(largest_of, (:top,), ([1.0],)))(Float64[])
 end
 
+# A marked method of `Base.size` for a type of its own leaves `size` of another array a plain call.
+struct HalfOf <: AbstractMatrix{Float64}
+    values::Matrix{Float64}
+end
+@traceable Base.size(h::HalfOf) = (size(h.values, 1), size(h.values, 2) ÷ 2)
+@traceable Base.getindex(h::HalfOf, i::Int, j::Int) = h.values[i, j]
+@kernel by_size(q::Vector{Float64}, m::Matrix{Float64}) = begin
+    r::Float64 = size(m, 1) > 1 ? 2 * sum(q) : 0.0
+    s::Float64 = size(m .* 2, 2) + length(q)
+end
+@testset "a marked method of one of Julia's functions" begin
+    inputs = ([1.0, 2.0], [1.0 2.0 3.0; 4.0 5.0 6.0])
+    for (want, value) in ((:r, 6.0), (:s, 5.0))
+        alone = prepare_nonallocating(plated_method(by_size, (want,), inputs))
+        @test alone(inputs...) === value
+        @test (string(alone), bytes_of(alone, inputs)) == ("SingleMethod(evaluate)", 0)
+    end
+end
+
 end

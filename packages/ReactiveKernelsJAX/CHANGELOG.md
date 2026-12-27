@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.9
+## 0.1.11
 
 - **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
   function is applied to a vector with no entries and has no value or slope at the number that
@@ -36,6 +36,21 @@
 - **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
   where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
   that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
+
+## 0.1.10
+
+- Re-export modules that broadcast a function with an inner reduction.
+  For empty `x`, `(v -> sum(w * v for w in x)).(x)` now returns an empty
+  vector, as in Julia. Previously JAX raised while tracing the inner sum.
+  A nonempty broadcast still runs the function, and `sum(f, x)` with
+  this function still needs an entry or an initial value.
+
+## 0.1.9
+
+- Extensions can use `ReactiveKernelsJAX.host_call(ctx, f, args)` to run a
+  Julia helper on values known while JAX traces, such as array dimensions.
+  Calling a host helper from device code no longer assumes the caller has
+  a host frame. This fixes export of correlation factors in ReactiveKernelsPPL.
 
 ## 0.1.8
 

@@ -4111,6 +4111,25 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxAg
     _PyVal(v.code, _JaxAggregate(T.T, fields), true)
 end
 
+# During a JAX trace, Python can call a host helper on known values such as
+# array dimensions. Emit the call in the same scope, but there are no host
+# locals to own or alias. In prepare_data keep the caller's actual frame.
+function _host_call_context(ctx::_JaxContext, f, args)
+    ctx.host === nothing || return ctx
+    _all_of(a -> a.static, args) ||
+        _jax_error("the host call of `", f, "` needs arguments known while tracing", _jax_where(ctx))
+    host = _JaxContext(ctx.mod, ctx.scope, ctx.recipe, ctx.source_module,
+                       Dict{Symbol,_PyVal}(), nothing; caller = ctx)
+    host.host = _HostState()
+    host
+end
+
+function _host_function_call(ctx::_JaxContext, f, args::Vector{_PyVal})
+    v = _jax_traceable_call(_host_call_context(ctx, f, args), f, args)
+    v === nothing && _jax_error("the host call of `", f, "` needs recorded or provided Julia source", _jax_where(ctx))
+    v
+end
+
 # A `@traceable` helper on the host: a module-level function of its body. The
 # call's `args` select it; `inputs` are the values its formals `names` take
 # (a Vararg formal's is the tuple of the trailing arguments).
@@ -4121,9 +4140,10 @@ end
 # a parameter is the caller's to own: the helper writes it in place, and the
 # caller passes a value it owns (`_host_mutable_argument!`). The helper's body
 # is translated once, and again with the parameters it had to copy owned.
-function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, mod::Module,
+function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body, mod::Module,
                              args::Vector{_PyVal}, inputs::Vector{_PyVal} = args;
                              kw = Pair{Symbol,_PyVal}[], source_captures = nothing)
+    ctx = _host_call_context(caller, f, args)
     formals, body, mod, captures = _jax_function_source(names, body, mod)
     names = formals::Vector{Symbol}
     unread, args = args, _PyVal[_host_read_captures(ctx, a) for a in args]

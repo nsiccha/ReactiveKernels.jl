@@ -428,10 +428,15 @@ end
 # Resolve only the plain argument bindings of an inlined recipe. A capture
 # or an expression in a binding must be evaluated where it stands.
 function _device_sum_operand(rhs)
-    _inline_statement_call(rhs) === nothing && return rhs
-    bindings = rhs.args[1].args
-    all(b -> b.args[1] isa Symbol && b.args[2] isa Symbol, bindings) || return rhs
-    _substitute_symbols(rhs.args[2], Dict(b.args[1] => b.args[2] for b in bindings))
+    if _inline_statement_call(rhs) !== nothing
+        bindings = rhs.args[1].args
+        all(b -> b.args[1] isa Symbol && b.args[2] isa Symbol, bindings) || return rhs
+        rhs = _substitute_symbols(rhs.args[2], Dict(b.args[1] => b.args[2] for b in bindings))
+    end
+    while Meta.isexpr(rhs, :call, 2) && _cell_array_function(first(rhs.args)) === identity
+        rhs = rhs.args[2]
+    end
+    rhs
 end
 
 _device_row_gather(e) = Meta.isexpr(e, :ref, 3) &&
@@ -448,11 +453,16 @@ function _device_gathered_sums(ast)
     assigned = _cell_array_assignments(statements)
     reads = _rw_reads!(Dict{Symbol,Int}(), body)
     typed = Set(name for (name, decl) in _rw_declared!(Pair{Symbol,Any}[], body) if decl isa Expr)
-    function previous(name, at)
-        name isa Symbol || return name, at
-        get(assigned, name, 0) == at - 1 > 0 && get(reads, name, 0) == 1 &&
-            !(name in typed) || return nothing, at
-        _device_sum_operand(statements[at - 1].args[2]), at - 1
+    # A checked kernel call can pass its result through several identities.
+    # Require the same single use at every step, leaving the checks in place.
+    function previous(operand, at)
+        while operand isa Symbol
+            get(assigned, operand, 0) == at - 1 > 0 && get(reads, operand, 0) == 1 &&
+                !(operand in typed) || return nothing, at
+            at -= 1
+            operand = _device_sum_operand(statements[at].args[2])
+        end
+        operand, at
     end
     changed = copy(statements)
     dropped = BitSet()
@@ -461,10 +471,10 @@ function _device_gathered_sums(ast)
         lhs === nothing && continue
         read = _lane_sum(_cell_array_function, _device_sum_operand(stmt.args[2]))
         read === nothing && continue
-        product, k = previous(read.operand, at)
+        product, k = previous(_device_sum_operand(read.operand), at)
         sides = _lane_product(_cell_array_function, product)
         sides === nothing && continue
-        a, b = sides
+        a, b = map(_device_sum_operand, sides)
         a === b && continue
         for (rows, x, first) in ((a, b, true), (b, a, false))
             x isa Symbol || continue

@@ -558,7 +558,7 @@ end
     end
 end
 
-@testset "the R bindings take a factor for a categorical port" begin
+@testset "the R bindings take a factor only for a categorical port" begin
     R, Rscript = Sys.which("R"), Sys.which("Rscript")
     if Sys.which("c++") === nothing || R === nothing || Rscript === nothing
         @test_skip "R binding checks need a C++17 compiler, R and Rscript"
@@ -583,6 +583,15 @@ end
                 cat(.Call("rk_r_r_text", list(theta = 2, labels = c("b", "a", "c", "b"), known = c("c", "b", "a"))), "\\n")
                 cat(tryCatch(.Call("rk_r_r_numbers", list(theta = 1, labels = factor(c("x", "10")), known = 10)),
                              error = function(e) conditionMessage(e)), "\\n")
+                # Only the categorical argument reads labels from a factor.
+                score <- function(theta, known) tryCatch(
+                    .Call("rk_r_r_numbers", list(theta = theta, labels = f, known = known)),
+                    error = function(e) conditionMessage(e))
+                known <- ordered(c(10, 20, 30))
+                cat(score(f[1], as.integer(known)), "\\n")
+                cat(score(1, known), "\\n")
+                cat(score(0.5, as.numeric(as.character(known))), "\\n")
+                cat(score(1, as.integer(known)), "\\n")
                 """)
             lines = split(read(`$Rscript --vanilla $script $(joinpath(dir, "labels." * Libdl.dlext))`, String), '\n')
             n = native(number_codes, (; labels = NUMBERS, known = [10, 20, 30]))(0.5, NUMBERS, [10, 20, 30])
@@ -592,6 +601,10 @@ end
             @test parse(Float64, lines[3]) == t
             @test parse(Float64, lines[4]) == t
             @test occursin("has the level 'x', which is not a number", lines[5])
+            @test occursin("r_numbers: input 'theta' is a factor", lines[6])
+            @test occursin("r_numbers: input 'known' is a factor", lines[7])
+            @test parse(Float64, lines[8]) == n
+            @test parse(Float64, lines[9]) == 0 # codes 1, 2, 3 match none of the labels
         end
     end
 end

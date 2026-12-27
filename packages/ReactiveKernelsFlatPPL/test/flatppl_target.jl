@@ -6,6 +6,9 @@ module FlatPPLFunctions
 import SpecialFunctions, LogExpFunctions, LinearAlgebra
 const inf = Inf
 divide(a, b) = a / b
+# The emitted adjustment from floor to truncation must run exactly once.
+const div = fld
+const invlogit = LogExpFunctions.logistic
 atan2(y, x) = atan(y, x)
 const loggamma = SpecialFunctions.loggamma
 const logsumexp = LogExpFunctions.logsumexp
@@ -38,9 +41,9 @@ columns(xs::Vector{T}) where {T<:NamedTuple} =
     NamedTuple{fieldnames(T)}(map(f -> getfield.(xs, f), fieldnames(T)))
 standard_module(name, version) = (name, version) == ("special-functions", "0.1") ?
     (; SpecialFunctions.erf, SpecialFunctions.erfc, SpecialFunctions.erfcx) : error(name)
-const NAMES = (:inf, :divide, :loggamma, :logsumexp, :lall, :lany, :lengthof, :indicesof, :sizeof,
+const NAMES = (:inf, :divide, :div, :loggamma, :logsumexp, :lall, :lany, :lengthof, :indicesof, :sizeof,
     :splitblocks, :joinblocks, :colstack, :rowstack, :diag, :lower_cholesky, :linsolve, :record,
-    :cat, :scan, :atan2, :standard_module)
+    :cat, :scan, :atan2, :invlogit, :standard_module)
 end
 
 evaluate(src, d) = target(src)(d)
