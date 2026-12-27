@@ -3267,7 +3267,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
     f = head isa Symbol && _jax_has_local(ctx, head) ? _jax_local_callable(ctx, head) :
         _jax_resolve(ctx, head)
     f === map || return _jax_expr(ctx, _jax_desugar_do(call, lambda))
-    _jax_lambda_check_writes!(ctx, lambda, lambda, Set{Symbol}())
+    _jax_lambda_check_writes!(ctx, lambda, ex, Set{Symbol}())
     # A buffer of rows maps its assigned rows (`_jax_slots_rows` checks them).
     collections = [_jax_slots_rows(ctx, _jax_expr(ctx, a)) for a in call.args[2:end]]
     _all_of(c -> _jax_rank(c.T) == 1, collections) ||
@@ -7277,7 +7277,7 @@ const _JAX_MUTATING_CALLS = (:push!, :append!, :union!, :delete!, :sort!, :uniqu
 # (`outer_ex`) makes to a local around it.
 _jax_writer(outer_ex) =
     string(Meta.isexpr(outer_ex, :generator) ? "the generator `" : "the anonymous function `",
-           _display_text(_jax_as_written(outer_ex)))
+           _display_text(_jax_as_written(Meta.isexpr(outer_ex, :do) ? outer_ex.args[2] : outer_ex)))
 function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set{Symbol})
     ex isa Expr || return nothing
     ex.head in (:quote, :inert, :meta, :line) && return nothing
@@ -7405,11 +7405,11 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
                        target_arg, "`, which has no JAX translation", _jax_where(ctx))
         end
     end
-    if ctx.host === nothing && ex.head === :call && !isempty(ex.args) && !_symbol_in(ex.args[1], shadowed)
-        # A helper can write a captured array even when its name is not
-        # one of the built-in mutators. Its result has no slot for that
-        # array in the surrounding map or comprehension. A host call
-        # passes writable captures explicitly in _host_writes_captures.
+    if Meta.isexpr(outer_ex, (:do, :generator)) && ex.head === :call &&
+            !isempty(ex.args) && !_symbol_in(ex.args[1], shadowed)
+        # A direct call of a closure propagates helper writes to its
+        # captures in _jax_call_positional. The parallel elements of a
+        # map or generator have no slot for that changed array.
         for (k, a) in enumerate(filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end]))
             a isa Symbol && !(a in shadowed) && haskey(ctx.locals, a) &&
                 _jax_is_array(ctx.locals[a].T) || continue
