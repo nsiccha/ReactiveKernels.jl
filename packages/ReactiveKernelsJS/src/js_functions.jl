@@ -25,7 +25,7 @@
 
 const _JS_FIX2_COMPARISONS = (==, !=, <, <=, >, >=, isequal)
 
-_js_findsource(v) = (_js_isanyvector(v) && !(v isa _JsVal && v.static)) || _js_isrange(v)
+_js_findsource(v) = _js_isanyvector(v) || _js_isrange(v)
 _js_elementtype(v) = _js_isrange(v) ? Int64 : eltype(_js_type(v))
 _js_callable_name(g) = g isa _JsStruct ? g.T : g
 
@@ -100,6 +100,7 @@ function _js_mapreduce!(ir::_JsIR, op, g, x, T)
         _js_error(mod, "`", op, "(", _js_callable_name(g), ", …)` gives a `", T,
                   "`; a translated reduction gives a Float64, an Int64 or a Bool")
     empty = _js_empty_mapreduction(op, g, x)
+    x isa _JsVal && x.static && !_js_isrange(x) && (x = _js_runtime(mod, x))  # a constant's stored entries
     bc = _js_bcvalues(mod, _JsBroadcast(g, Any[x], Nothing))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves

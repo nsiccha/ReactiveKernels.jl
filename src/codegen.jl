@@ -11866,13 +11866,21 @@ function _nest_variables!(names::Vector{Symbol}, target)
     Meta.isexpr(target, (:tuple, :parameters)) && foreach(a -> _nest_variables!(names, a), target.args)
     names
 end
-# The names a loop's body assigns, in the loops and branches in it too. One that
-# such a loop, a `let` or a `local` made another variable counts as well: the
-# outer one then has a name of its own that it did not need.
+# The names a loop's body assigns, in the loops, branches and generators in it too,
+# and in what those run over. One that such a loop, a `let` or a `local` made
+# another variable counts as well: the outer one then has a name of its own that it
+# did not need.
 function _nest_assigned!(names::Set{Symbol}, ex)
     ex isa Expr || return names
-    ex.head in (:quote, :inert, :(->), :function, :generator, :comprehension, :typed_comprehension) && return names
-    ex.head in (:for, :let) && return _nest_assigned!(names, ex.args[2])
+    ex.head in (:quote, :inert, :(->), :function) && return names
+    if ex.head in (:for, :let)
+        _nest_bound_assigned!(names, ex.args[1])
+        return _nest_assigned!(names, ex.args[2])
+    elseif ex.head in (:generator, :filter)
+        _nest_assigned!(names, ex.args[1])
+        foreach(a -> _nest_bound_assigned!(names, a), ex.args[2:end])
+        return names
+    end
     if ex.head === :tuple
         foreach(a -> _nest_assigned!(names, Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.args)
         return names
@@ -11881,6 +11889,13 @@ function _nest_assigned!(names::Set{Symbol}, ex)
         _lhs_names!(names, ex.args[1])
     foreach(a -> _nest_assigned!(names, a), ex.args)
     names
+end
+# The names assigned by what `binding` binds a variable to: `a` in `i = a`, or in each
+# of several.
+function _nest_bound_assigned!(names::Set{Symbol}, binding)
+    Meta.isexpr(binding, :block) && foreach(a -> _nest_bound_assigned!(names, a), binding.args)
+    Meta.isexpr(binding, :block) ? names :
+        _nest_assigned!(names, Meta.isexpr(binding, :(=), 2) ? binding.args[2] : binding)
 end
 # `body` with each `break` that leaves the loop it is written in replaced by
 # setting `_NEST_BREAK` first, or `body` itself when it has none.

@@ -3,23 +3,11 @@ module CppGeneratorAssignmentTests
 # them, in both C++ runtimes. Julia's closure shares that name, so each step reads
 # what the step before it assigned, and the code after the loop reads what the last
 # step did. The portable runtime frees each step's arrays, but not that one (snag
-# `cpp-portable-gen-e23740d6`). Each program here agrees with native Julia or is
-# refused with a `CppEmissionError` that names the case. They run under the address
-# and undefined-behaviour sanitizers where the compiler has them, so a read of a
-# freed array fails.
-using ReactiveKernels, ReactiveKernelsCpp, Test
-using ReactiveKernels: cpp_source, CppEmissionError, @traceable
+# `cpp-portable-gen-e23740d6`).
+include("cpp_generator_cases.jl")
 
 @traceable shifted(v, t) = v .+ t
 
-const ALIAS = "alias"
-const SHARED = "another array while `p` holds its first one"
-const NESTED = "nested arrays"
-const BORROWED = "holds a borrowed array and is assigned an owned one"
-const IDENTITY = "needs their Julia object identity"
-const WRITTEN = "its body both writes entries of that array and assigns its name another array"
-# Each program with the message that each runtime refuses it with, or `nothing`
-# where it translates. `b` is the vector `x .+ 1`.
 const CASES = [
     # A sum over a generator.                                                       exceptions  portable
     (:sum_new,         :(sum((b = x .* t; b[1] + t) for t in 1:3) + b[1]),          nothing,    nothing),
@@ -74,85 +62,31 @@ const CASES = [
     (:same_filter,     :(c = x; sum((c = copy(x); 1.0) for t in 1:3 if c === x)),   IDENTITY,   IDENTITY),
     (:same_list,       :(c = x; sum([(r = c === x ? 1.0 : 0.0; c = copy(x); r) for t in 1:3])), IDENTITY, IDENTITY),
     (:same_kept,       :(c = x; sum((c === x ? 1.0 : 0.0) for t in 1:3)),           nothing,    nothing),
+    # A step may leave `b` holding the input `x`: no later statement writes `b`, in the
+    # loop or after it, as a call does not change its inputs (`CONTRIBUTING.md`).
+    (:input_sum,       :(sum((b[1] += t; b = x; b[1]) for t in 1:3)),               INPUT,      VIEW),
+    (:input_two,       :(sum((b[1] += t; b = x; b[1]) for t in 1:3, u in 1:2)),     INPUT,      VIEW),
+    (:input_filter,    :(sum((b[1] += t; b[1]) for t in 1:3 if (b = x; true))),     INPUT,      VIEW),
+    (:input_list,      :(sum([(b[1] += t; b = x; b[1]) for t in 1:3])),             INPUT,      VIEW),
+    (:input_filtered,  :(sum([(b[1] += t; b = x; b[1]) for t in 1:3 if t > 0])),    INPUT,      INPUT),
+    (:input_nested,    :(sum((b[1] += t; sum((b = x; b[1]) for u in 1:2)) for t in 1:3)), INPUT, VIEW),
+    (:input_in_loop,   :(s = 0.0; for t in 1:3; b[1] += t; s += sum((b = x; b[1]) for u in 1:2); end; s), INPUT, VIEW),
+    (:input_after,     :(s = sum((b = x; b[1]) for t in 1:3); b[1] = 9.0; s + b[1] + x[1]), INPUT, VIEW),
+    (:input_after_list, :(s = sum([(b = x; b[1]) for t in 1:3]); b[1] = 9.0; s + b[1] + x[1]), INPUT, VIEW),
+    (:input_tuple,     :(s = sum(Tuple((b[1] += q; b = x; b[1]) for q in (1.0, 2.0))); s + b[1]), INPUT, INPUT),
+    (:input_after_tuple, :(s = sum(Tuple((b = x; b[1] * q) for q in (1.0, 2.0))); b[1] = 9.0; s + b[1] + x[1]), INPUT, INPUT),
+    (:input_read,      :(sum((r = b[1]; b = x; r) for t in 1:3) + b[1]),            nothing,    VIEW),
+    (:input_read_list, :(sum([(r = b[1]; b = x; r) for t in 1:3]) + b[1]),          nothing,    VIEW),
 ]
-for (name, body, _, _) in CASES
-    f = Symbol(:run_, name)
-    @eval @traceable function $f(x)
-        b = x .+ 1
-        $body
-    end
-    @eval @kernel $name(x::Vector{Float64}) = begin
-        y = $f(x)
-    end
-end
+define_cases(CASES)
 # Nothing here assigns a name of the function around it.
 @traceable run_unassigned(x) = sum(sum(x .* t) * v for v in x, t in 1:3) + sum([(c = x .* v; c[1]) for v in x])
 @kernel unassigned(x::Vector{Float64}) = begin
     y = run_unassigned(x)
 end
-kernel(name) = getglobal(CppGeneratorAssignmentTests, name)
-native(name, x) = getglobal(CppGeneratorAssignmentTests, Symbol(:run_, name))(copy(x))
-const INPUTS = ([2.0, 3.0], [-0.5, 4.0, 0.25])
 
-# The sanitizers' flags where the compiler can build and run a program with them.
-function sanitizers(compiler, dir)
-    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
-    probe = joinpath(dir, "probe")
-    write(probe * ".cpp", "int main() { return 0; }\n")
-    ok = success(pipeline(`$compiler $flags $probe.cpp -o $probe`; stderr = devnull)) &&
-        success(pipeline(`$probe`; stderr = devnull))
-    ok ? flags : String[]
-end
-
-@testset "C++ generators that assign an outer name: $runtime" for (column, runtime) in ((3, :exceptions), (4, :portable))
-    translated = [case[1] for case in CASES if case[column] === nothing]
-    @testset "$(case[1]) is refused" for case in filter(case -> case[column] !== nothing, CASES)
-        error = try
-            cpp_source(kernel(case[1]); want = :y, runtime)
-            nothing
-        catch e
-            e
-        end
-        @test error isa CppEmissionError
-        @test occursin(case[column], sprint(showerror, error))
-    end
-    compiler = Sys.which("c++")
-    if compiler === nothing
-        @test_skip "a C++17 compiler is needed to run the emitted functions"
-        continue
-    end
-    sources = [cpp_source(kernel(name); want = :y, name, runtime) for name in translated]
-    # Each program runs in a process of its own, as a sanitizer ends one.
-    calls = ["if (program == $i) " * (runtime === :portable ?
-        "{ double out = 0; int status = $name(x, n, &out); std::printf(\"%d %.17g\\n\", status, out); }" :
-        "std::printf(\"0 %.17g\\n\", $name(x, n));") for (i, name) in enumerate(translated)]
-    program = """
-    $(join(sources, "\n"))
-    #include <cstdio>
-    #include <cstdlib>
-    int main(int, char** args) {
-      const int program = std::atoi(args[1]);
-      const double inputs[][3] = {$(join(("{" * join(x, ", ") * "}" for x in INPUTS), ", "))};
-      const int64_t sizes[] = {$(join(length.(INPUTS), ", "))};
-      for (int i = 0; i < $(length(INPUTS)); ++i) {
-        const double* x = inputs[i];
-        const int64_t n = sizes[i];
-        $(join(calls, "\n    "))
-      }
-    }
-    """
-    mktempdir() do dir
-        file, binary = joinpath(dir, "generators.cpp"), joinpath(dir, "generators")
-        write(file, program)
-        run(`$compiler -std=c++17 $(sanitizers(compiler, dir)) $file -o $binary`)
-        @testset "$name" for (i, name) in enumerate(translated)
-            out = IOBuffer()
-            @test success(pipeline(ignorestatus(`$binary $i`); stdout = out, stderr = devnull))
-            results = split.(split(String(take!(out)), '\n'; keepempty = false))
-            @test [(status, parse(Float64, value)) for (status, value) in results] ==
-                  [("0", native(name, x)) for x in INPUTS]
-        end
-    end
+@testset "C++ generators that assign an outer name" begin
+    check_cases(CASES)
 end
 
 @testset "C++ generators that assign no outer name keep nothing" begin

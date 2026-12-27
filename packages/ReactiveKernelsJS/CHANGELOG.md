@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.9
+
+- **Added:** `js_source` translates every function that reads the entries of a vector
+  also for a constant of the kernel's module and for a bound vector: `sum`, `maximum`
+  and `minimum` of a generator or with a function, `count`, `any`, `all`, `findfirst`,
+  `findlast`, `filter`, `argmax`, `findmax`, `isempty` and filtered comprehensions, such
+  as `sum(a * x for x in WEIGHTS)`. It refused them for such vectors. The module holds
+  the entries, and their number adds no code.
+
 ## 0.1.8
 
 - **Fixed:** in a kernel built from an expression, `KernelSpec(expr; mod)` or
