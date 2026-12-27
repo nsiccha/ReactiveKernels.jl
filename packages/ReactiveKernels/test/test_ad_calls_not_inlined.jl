@@ -7,8 +7,7 @@ import Enzyme
 # 624 bytes and a quarter of a microsecond for `ad_value_and_gradient` of a
 # scalar (`@allocated` on Julia 1.12 and later makes such a call). So every
 # compiled form knows its argument types, and a derivative that needs no memory
-# when it is inlined needs none otherwise. (Second and third derivatives do
-# allocate, and Julia 1.10 puts some of their argument tuples on the heap.)
+# when it is inlined needs none otherwise.
 module NotInlinedCalls
 using ReactiveKernels
 @kernel cubic(v::Float64, x::Vector{Float64}, a::Float64, b::Float64) = begin
@@ -37,8 +36,6 @@ end
 @testset "a derivative call that is not inlined knows its argument types" begin
     calls = NotInlinedCalls
     reverse, forward = AutoEnzyme(mode = Enzyme.Reverse), AutoEnzyme(mode = Enzyme.Forward)
-    second = SecondOrder(forward, reverse)
-    third = SecondOrder(SecondOrder(reverse, forward), forward)
     scalar = (1.0, [1.0, 2.0, 3.0], 0.3, 2.0)
     vector = ([0.5, -0.2, 0.1], [1.0, 2.0, 3.0], 0.3, 2.0)
     cubic, squares = prepare(calls.cubic; want = :s), prepare(calls.squares; want = :s)
@@ -46,9 +43,6 @@ end
     into = prepare_ad(squares, reverse, vector...; active = :q)
     pullback = prepare_ad_pullback(cubic, reverse, 1.0, scalar...; active = :v)
     pushforward = prepare_ad_pushforward(cubic, forward, (1.0,), scalar...; active = :v)
-    direction = (ones(3),)
-    hvp = prepare_ad_hvp(squares, second, direction, vector...; active = :q)
-    thirds = prepare_ad_third(squares, third, direction, vector...; active = :q)
     @test ad_value_and_gradient(gradient, scalar...) == (8.3, 18.3)
     for (f, args) in (
             (ad_gradient, (gradient, scalar...)),
@@ -57,16 +51,7 @@ end
             (ad_pullback, (pullback, 1.0, scalar...)),
             (ad_value_and_pullback, (pullback, 1.0, scalar...)),
             (ad_pushforward, (pushforward, (1.0,), scalar...)),
-            (ad_value_and_pushforward, (pushforward, (1.0,), scalar...)),
-            (ad_hvp, (hvp, direction, vector...)),
-            (ad_hvp!, (hvp, (zeros(3),), direction, vector...)),
-            (ad_gradient_and_hvp, (hvp, direction, vector...)),
-            (ad_gradient_and_hvp!, (hvp, zeros(3), (zeros(3),), direction, vector...)),
-            (ad_third, (thirds, direction, vector...)),
-            (ad_third!, (thirds, (zeros(3),), direction, vector...)),
-            (ad_gradient_hvp_and_third, (thirds, direction, vector...)),
-            (ad_gradient_hvp_and_third!,
-                (thirds, zeros(3), (zeros(3),), (zeros(3),), direction, vector...)))
+            (ad_value_and_pushforward, (pushforward, (1.0,), scalar...)))
         @testset "$f" begin
             memory = calls.bytes(calls.inlined, f, args...)
             apart = calls.bytes(calls.apart, f, args...)

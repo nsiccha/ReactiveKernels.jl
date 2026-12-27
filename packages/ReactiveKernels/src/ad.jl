@@ -4967,7 +4967,7 @@ Evaluate one Hessian-vector product of the prepared scalar WANT per input
 tangent in `tangents`, returning a tuple of results in the same order.
 `tangents` must hold as many directions as the preparation exemplar.
 """
-function ad_hvp(prepared::PreparedADHVP, tangents, args::Vararg{Any,N}; kwargs...) where {N}
+function ad_hvp(prepared::PreparedADHVP, tangents, args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_restore_tangents(point, _ad_hvps(
@@ -4981,8 +4981,8 @@ end
 Evaluate the Hessian-vector products of [`ad_hvp`](@ref) into caller-owned
 `results`, a tuple holding one destination array per direction.
 """
-function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args::Vararg{Any,N};
-                 kwargs...) where {N}
+function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args...;
+                 kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_hvps!(prepared.call, results, prepared.preparation, prepared.backend,
@@ -4998,8 +4998,8 @@ reverse-over-forward backend (`SecondOrder(reverse, forward)`) the gradient
 takes one sweep of the reverse backend and each Hessian-vector product one
 sweep of the Hessian-vector backend.
 """
-function ad_gradient_and_hvp(prepared::PreparedADHVP, tangents, args::Vararg{Any,N};
-                             kwargs...) where {N}
+function ad_gradient_and_hvp(prepared::PreparedADHVP, tangents, args...;
+                             kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient, results = _ad_gradient_and_hvp(
@@ -5016,7 +5016,7 @@ In-place form of [`ad_gradient_and_hvp`](@ref): writes the gradient into
 destination array per direction. Returns `(gradient, results)`.
 """
 function ad_gradient_and_hvp!(prepared::PreparedADHVP, gradient,
-                              results::Tuple, tangents, args::Vararg{Any,N}; kwargs...) where {N}
+                              results::Tuple, tangents, args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_gradient_and_hvp!(
@@ -5124,7 +5124,7 @@ scalar WANT per input tangent `v` in `tangents`, returning a tuple of results
 in the same order, each shaped like the active point. `tangents` must hold as
 many directions as the preparation exemplar.
 """
-function ad_third(prepared::PreparedADThird, tangents, args::Vararg{Any,N}; kwargs...) where {N}
+function ad_third(prepared::PreparedADThird, tangents, args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_restore_tangents(point, map(
@@ -5138,8 +5138,8 @@ end
 Evaluate the third-order directional derivatives of [`ad_third`](@ref) into
 caller-owned `results`, a tuple holding one destination array per direction.
 """
-function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args::Vararg{Any,N};
-                   kwargs...) where {N}
+function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args...;
+                   kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_third_results!(prepared, results, point,
@@ -5156,8 +5156,8 @@ gradient takes one sweep of the outermost backend, each Hessian-vector product
 one sweep of the Hessian-vector backend, and each third-order derivative one
 sweep as in [`ad_third`](@ref).
 """
-function ad_gradient_hvp_and_third(prepared::PreparedADThird, tangents, args::Vararg{Any,N};
-                                   kwargs...) where {N}
+function ad_gradient_hvp_and_third(prepared::PreparedADThird, tangents, args...;
+                                   kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient, hvps, thirds = _ad_gradient_hvp_and_third(
@@ -5191,7 +5191,7 @@ Returns `(gradient, hvps, thirds)`.
 """
 function ad_gradient_hvp_and_third!(prepared::PreparedADThird, gradient,
                                     hvps::Tuple, thirds::Tuple, tangents,
-                                    args::Vararg{Any,N}; kwargs...) where {N}
+                                    args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     directions = _ad_prepared_tangents(point, tangents)
