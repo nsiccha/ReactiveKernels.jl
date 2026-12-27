@@ -149,31 +149,26 @@ intrinsics of a QR or eigendecomposition unless they are turned off with
 such as an R package with the [R bindings](cpp-bindings.md), needs only
 Eigen's headers on its include path.
 
-Eigen allocates its own working storage. In WebAssembly, a panel for
-matrix multiplication can exceed the default 64 KiB stack. From
-ReactiveKernelsCpp 0.1.17, generated code sets
-`EIGEN_STACK_ALLOCATION_LIMIT` to zero before including Eigen on that target
-unless the build already defines it. Eigen then allocates dynamic work
-buffers on the heap. When such an allocation fails, Eigen
-calls C++'s `operator new` for an impossible size, which ends the process: the
-portable runtime returns status 5 only for its own allocations. Eigen also
-checks its arguments with assertions; the portable runtime checks every size
-it passes Eigen first and returns the status of Julia's error, so these cannot
-fail on its calls.
+A matrix product can exceed WebAssembly's default 64 KiB stack.
+ReactiveKernelsCpp 0.1.17 sets `EIGEN_STACK_ALLOCATION_LIMIT` to zero
+before including Eigen on WebAssembly unless the build already defines it.
+Eigen then allocates dynamic work buffers on the heap.
 
-In WebAssembly both failure paths write to standard error by default: an
-assertion through the C library's `__assert_fail`, and the C++ ABI library's
-`operator new` (`noeh/libc++abi.a`) before it aborts. A module that links
-either imports WASI's `fd_write`, `fd_seek`, `fd_close` and `clock_time_get`,
-and a page cannot instantiate it with `{}`. From ReactiveKernels 0.2.92 the
-[exporter](cpp-bindings.md) compiles WebAssembly with `EIGEN_NO_DEBUG`, Eigen's
-switch for its assertions, and links its own `operator new`, which traps where
-an allocation fails. A module of its matrix-vector products and libc therefore
-imports nothing, as one built with `--matvec loop` does, and needs no
-libc++abi; the export manifest lists a linked module's imports as
-`link.imports`. A build that compiles the emitted C++ itself defines
-`EIGEN_NO_DEBUG` (or `NDEBUG`) and an `operator new` of its own, such as the
-exporter's `operator-new.cpp`, for the same result.
+If Eigen runs out of memory, it calls `operator new` with an impossible
+size and aborts. Status 5 covers only the portable runtime's allocations.
+The runtime checks dimensions before calling Eigen and returns the status
+of Julia's error before an Eigen assertion can fail.
+
+On WebAssembly, linking either `__assert_fail` or the default `operator new`
+from `noeh/libc++abi.a` pulls in WASI's `fd_write`, `fd_seek`, `fd_close`
+and `clock_time_get` for error reporting. A page cannot instantiate that
+module with `{}`. Since ReactiveKernels 0.2.92 the
+[exporter](cpp-bindings.md) disables assertions with `EIGEN_NO_DEBUG` and
+links its own `operator new` that traps on allocation failure. Matrix-vector
+products with libc then need no imports or libc++abi, as with `--matvec loop`.
+Check `link.imports` in the export manifest. For a standalone build, define
+`EIGEN_NO_DEBUG` (or `NDEBUG`) and supply an `operator new` such as the
+exporter's `operator-new.cpp`.
 
 ## Gradients
 
