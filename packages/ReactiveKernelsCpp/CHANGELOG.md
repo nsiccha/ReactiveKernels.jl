@@ -12,8 +12,10 @@
   of `b`, as in Julia. The exception runtime read freed storage there. It now runs
   over a copy, and refuses with a `CppEmissionError` where the body also writes
   entries of that array.
-- **Fixed:** `===` in such a body, between arrays whose identity a later step can
-  change, is refused, as it is in a `for` loop. It was decided once for all steps.
+- **Fixed:** the portable runtime refuses `===` in such a body where a later step can
+  change which array a name holds, as it does in a `for` loop. It decided the
+  comparison once for all steps, which gave a wrong value. The exception runtime
+  already refused these programs.
 
 ## 0.1.8
 

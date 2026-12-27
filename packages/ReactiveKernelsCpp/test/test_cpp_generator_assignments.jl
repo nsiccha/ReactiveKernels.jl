@@ -69,10 +69,11 @@ const CASES = [
     (:list_range,      :(r = 1:2; sum([(r = 5:9; 1.0 * v) for v in r]) + length(r)), nothing,   nothing),
     (:list_view,       :(w = view(x, 1:1); sum([(w = view(x, 2:2); v * u) for v in w, u in 1:3]) + w[1]), nothing, nothing),
     (:list_matrix,     :(m = x .* x'; sum([(m = m .* 2.0; v) for v in m]) + m[1]),  nothing,    nothing),
-    # Whether `b` is `x` differs from one step to the next.
-    (:same_sum,        :(b = x; sum((r = b === x ? 1.0 : 0.0; b = copy(x); r) for t in 1:3)), IDENTITY, IDENTITY),
-    (:same_filter,     :(b = x; sum((b = copy(x); 1.0) for t in 1:3 if b === x)),   IDENTITY,   IDENTITY),
-    (:same_list,       :(b = x; sum([(r = b === x ? 1.0 : 0.0; b = copy(x); r) for t in 1:3])), IDENTITY, IDENTITY),
+    # Whether `c` is `x` differs from one step to the next, or does not.
+    (:same_sum,        :(c = x; sum((r = c === x ? 1.0 : 0.0; c = copy(x); r) for t in 1:3)), IDENTITY, IDENTITY),
+    (:same_filter,     :(c = x; sum((c = copy(x); 1.0) for t in 1:3 if c === x)),   IDENTITY,   IDENTITY),
+    (:same_list,       :(c = x; sum([(r = c === x ? 1.0 : 0.0; c = copy(x); r) for t in 1:3])), IDENTITY, IDENTITY),
+    (:same_kept,       :(c = x; sum((c === x ? 1.0 : 0.0) for t in 1:3)),           nothing,    nothing),
 ]
 for (name, body, _, _) in CASES
     f = Symbol(:run_, name)
