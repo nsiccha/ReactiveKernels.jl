@@ -248,10 +248,18 @@ function fill_loop!(ctx, f, lines, env, mod, read)
         prefix = lines[1:k-1]
         locals = RK._kernel_scope_assignments!(Set{Symbol}(), Expr(:block, prefix...))
         for line in prefix
-            Meta.isexpr(line, :(=), 2) || unsupported("unexpected statement $line")
-            name, rhs = line.args
+            check = Meta.isexpr(line, :call)
+            check || Meta.isexpr(line, :(=), 2) || unsupported("unexpected statement $line")
+            rhs = check ? line : last(line.args)
             fill_expression(rhs)
             RK._kernel_mentions_any(rhs, setdiff(locals, keys(env))) && unsupported("early read in $line")
+            if check
+                # Translate the call in order, so a failed or undecidable
+                # check refuses. Never discard a calculation such as log(x).
+                lower(line) === Constant(nothing) || unsupported("unexpected statement $line")
+                continue
+            end
+            name = first(line.args)
             if name === output && width === nothing
                 width = fill_length(ctx, rhs, env, mod)
             elseif Meta.isexpr(name, :ref, 2) && name.args[1] === output && name.args[2] === 1 &&

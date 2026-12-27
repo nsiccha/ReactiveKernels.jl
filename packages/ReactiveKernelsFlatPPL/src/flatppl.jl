@@ -200,7 +200,7 @@ end
 # never a license to choose a tuple field based on one binding. An entry can
 # be a whole vector or matrix, which the reader of that field uses as it is.
 function fields(args)
-    all(x -> x isa Union{Static,Tuple,Term,MatrixTerm,DiscreteMatrix,Group}, args) ||
+    all(x -> x isa Union{Static,Symbol,Tuple,Term,MatrixTerm,DiscreteMatrix,Group}, args) ||
         unsupported("a tuple entry that is not a number, an array or a constant")
     Tuple(args)
 end
