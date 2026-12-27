@@ -99,6 +99,8 @@ end
 @testset "no JavaScript: $name" for name in (:log_softmax, :shapes, :products, :plus_identity, :rows)
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(gradient_kernel(Axes.KERNELS[name]; active = (:A, :x, :y)); name = :f)
 end
+# This shows nothing about the printer of WebGPU: these kernels are declared for numbers of
+# 64 bits and get 32 here, which is refused before.
 @testset "no WebGPU: $name" for (name, kernel) in pairs(Axes.KERNELS)
     args = map(x -> Float32.(x), points_with(4, 3))
     @test_throws ProcedureError wgsl_source(gradient_kernel(kernel; active = (:A, :x, :y)), args...)
@@ -543,6 +545,7 @@ end
     @test allocated(reusing, args) == 0
 end
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :shader_unless) || include("shaders.jl")
 @testset "nothing leads anywhere: $name" for name in (:nowhere, :nowhere_in_a_column)
     # The density is `-Inf` and has no slope. The entries of `-Inf` hand on 0, as with Enzyme.
     args = ([0.3, 0.7, -0.2], log.([0.6 0.4 0.0; 0.3 0.7 0.0; 0.5 0.5 0.0]))
@@ -878,8 +881,10 @@ end
         @test first(there) ≈ value && last(there) ≈ slope
     end
     g32, args32 = gradient_kernel(getglobal(Printed, Symbol(name, 32)); active = :q, want = :lp), map(x -> Float32.(x), args)
-    on_gpu || (@test_throws WGSLEmissionError wgsl_source(g32, args32...); continue)
-    source = wgsl_source(g32, args32...)
+    # WebGPU does not take the two whose last entry is `false` yet.
+    source = shader_unless(e -> !on_gpu && e isa WGSLEmissionError, g32, args32...)
+    source === nothing && continue
+    @test occursin("@compute", source.shader)
     if rk_wgsl_available(source)
         got = rk_wgsl_evaluate(source, (; q = args32[1], x = args32[2], X = args32[3]), 1)
         @test all(iszero, got["failures"]) && isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(Float32.(vec(got["q_bar"])), slope; rtol = 1e-4)

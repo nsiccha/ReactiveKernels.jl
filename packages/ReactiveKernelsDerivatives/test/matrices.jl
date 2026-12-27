@@ -119,6 +119,7 @@ matrix_of(n) = Float64[(i == j) * (2.5 + i / n) + sin(i + 2j) / n for i in 1:n, 
 points_of(n) = (matrix_of(n), Float64[cos(i) for i in 1:n], Float64[1 / 2 + sin(i) for i in 1:n])
 
 include("differences.jl")
+include("shaders.jl")
 const M64, M32 = Matrix{Float64}, Matrix{Float32}
 
 # A program with buffers can add a sum up in a loop that the core joins, in the loop's own order and without rounding each
@@ -383,8 +384,9 @@ message(f) = try f(); "no error" catch e; e isa GradientError ? sprint(showerror
     end
 end
 
-# Neither printer has a triangle or a factorization yet. Both say so for the density
-# and for its gradient, and print nothing.
+# JavaScript has no triangle and no factorization yet, and says so for the density and for
+# its gradient. The row for WebGPU shows nothing about its printer: these kernels are
+# declared for numbers of 64 bits and get 32 here, which is refused before.
 @testset "not in JavaScript and not in WebGPU: $name" for (name, kernel) in pairs(Matrices.KERNELS)
     for k in (extract(kernel; want = :lp), gradient_kernel(kernel; active = (:A, :m, :y)))
         @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(k; name = :f)
@@ -1030,8 +1032,9 @@ end
     exact = prepare(gradient_kernel(NormalColumns.upper; active = (:A, :m)))(args...)
     @test all(close_to(a, b; tolerance = 1e-5) for (a, b) in zip(Tuple(ours)[2:3], Tuple(exact)[2:3]))
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
-    # A limit: the printer has no refusal here, it stops where `add_inverse!` meets its arrays.
-    @test_throws MethodError wgsl_source(g, map(x -> Float32.(x), args)...)
+    # WebGPU does not take this one yet: it has no `add_inverse!` for its arrays.
+    source = shader_unless(e -> e isa MethodError && e.f === ReactiveKernelsDerivatives.add_inverse!, g, map(x -> Float32.(x), args)...)
+    @test source === nothing || occursin("@compute", source.shader)
 end
 @testset "a normal density over no columns, with an infinite weight" begin
     args = (Matrix(Symmetric(matrix_of(3))), [0.1, -0.2, 0.0], zeros(3, 0))

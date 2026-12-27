@@ -7,6 +7,7 @@ import ReactiveKernelsWGSL
 using DifferentiationInterface: AutoEnzyme
 isdefined(@__MODULE__, :difference) || include("differences.jl")
 isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
+isdefined(@__MODULE__, :shader_unless) || include("shaders.jl")
 
 module ColumnPlates
 import ..@both
@@ -260,23 +261,21 @@ end
         there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [args])).value
         @test first(there) ≈ f(args...) && last(there) ≈ prepare(g)(args...)[2]
     end
-    # The laws take numbers of 64 bits alone. The printer of WebGPU has no `logsumexp` over an
-    # axis, for which it throws a `MethodError`, and no array of `Bool` of the program's own.
+    # The laws take numbers of 64 bits alone. WebGPU does not take `by_row` yet, whose gradient
+    # makes an array of `Bool`.
     isdefined(ColumnPlates, Symbol(name, 32)) || continue
     args = input(5, 4)
     g32, args32 = gradient_kernel(getglobal(ColumnPlates, Symbol(name, 32)); active = :q, want = :lp), map(x -> eltype(x) === Int ? x : Float32.(x), args)
-    if !(name in (:shared_work, :decides, :decides_by_row, :by_entries, :used_outside))
-        @test_throws Union{WGSLEmissionError,MethodError} wgsl_source(g32, args32...)
+    source = shader_unless(e -> name === :by_row && e isa WGSLEmissionError, g32, args32...)
+    source === nothing && continue
+    @test occursin("@compute", source.shader)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; q = args32[1], X = args32[2], y = args32[3], a = args32[4]), 1)
+        @test all(iszero, got["failures"]) && isapprox(only(got["lp"]), f(args...); rtol = 1e-4) &&
+            isapprox(Float32.(vec(got["q_bar"])), prepare(g)(args...)[2]; rtol = 1e-4)
     else
-        source = wgsl_source(g32, args32...)
-        if rk_wgsl_available(source)
-            got = rk_wgsl_evaluate(source, (; q = args32[1], X = args32[2], y = args32[3], a = args32[4]), 1)
-            @test all(iszero, got["failures"]) && isapprox(only(got["lp"]), f(args...); rtol = 1e-4) &&
-                isapprox(Float32.(vec(got["q_bar"])), prepare(g)(args...)[2]; rtol = 1e-4)
-        else
-            @warn "no Chrome with WebGPU: the shader was printed and did not run"
-            @test_broken false
-        end
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
     end
 end
 @testset "columns: the matrix itself in `active`, and what does not fit" begin
