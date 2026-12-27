@@ -144,6 +144,7 @@ end
 struct _JaxRaggedSum
     ports::Vector{Int} # inner HAVE positions in the outer plate
     bound::Vector{Int} # outer axes included in the prepared domain
+    _JaxRaggedSum(ports, bound) = new(_field(Vector{Int}, ports), _field(Vector{Int}, bound))
 end
 
 # The plate partitioned: the original recipe and its operation, the branch
@@ -246,7 +247,7 @@ function _jax_lane_value(id::ValueId, cg::Graph, made, port_of, data_ports, mod:
     _jax_lane_with_values(_jax_lane_unwrap(r.source), values)
 end
 _jax_lane_with_values(ex, values) = ex isa Symbol ? get(values, ex, ex) :
-    ex isa Expr ? Expr(ex.head, map(a -> _jax_lane_with_values(a, values), ex.args)...) : ex
+    ex isa Expr ? Expr(ex.head, _vector(a -> _jax_lane_with_values(a, values), Any, ex.args)...) : ex
 
 # The partition points of a cell: in emission order, each branch node of
 # recipe `r`'s source whose condition reads only data, with that recipe's
@@ -429,7 +430,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     lanes = [Value(Symbol(stem, :_lanes_, j), Vector{Int}) for j in eachindex(patterns)]
     layout = nested === nothing ? (:_lane_order,) : (:_lane_rows, :_lane_columns, :_row_lengths)
     extra = [Value(Symbol(stem, suffix), Vector{Int}) for suffix in layout]
-    prefix = Recipe(_jax_lane_prefix_id(r.id), Tuple(r.inputs[i] for i in read),
+    prefix = Recipe(_jax_lane_prefix_id(r.id), _tuple(r.inputs[i] for i in read),
                     Tuple([lanes; extra]),
                     _JaxLanePrefix(conditions, patterns, read, Bool[i in atomic_inputs for i in read],
                                    r.id, nested !== nothing),

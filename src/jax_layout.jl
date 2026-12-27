@@ -482,7 +482,7 @@ function _jax_layout_functions!(mod, bodies, functions, constants)
         push!(bodies, rstrip(replace(_JAX_PREPARE_GUARDED_READS,
             "prepare_guarded_reads" => read_selector, "@read_bounds@" => _jax_py_literal(Tuple(reads)))))
         push!(functions, JAXFunction(read_selector,
-            Pair{String,Any}["prepared" => Dict, "mode" => String], Pair{String,Any}["prepared" => Dict]))
+            _named_types("prepared" => Dict, "mode" => String), _named_types("prepared" => Dict)))
     end
     if mod.layout === :groups
         plates = _jax_layout_plates(mod)
@@ -490,19 +490,19 @@ function _jax_layout_functions!(mod, bodies, functions, constants)
         metadata = "GROUPED_PLATES"
         values = Pair{String,Tuple}[name => Tuple(keys) for (name, keys) in plates]
         source = _JAX_PREPARE_PLATE_LAYOUT
-        args = Pair{String,Any}["prepared" => Dict, "groups" => Int, "sequential" => Bool]
+        args = _named_types("prepared" => Dict, "groups" => Int, "sequential" => Bool)
     else
         metadata = "SUBJECT_SCAN_SCHEDULES"
         values = [name => keys for (name, kind, keys) in bounds if kind === :subject_scan]
         source = _JAX_PREPARE_SUBJECT_LAYOUT
-        args = Pair{String,Any}["prepared" => Dict, "subject_walk" => String]
+        args = _named_types("prepared" => Dict, "subject_walk" => String)
     end
     if mod.layout === :groups || (!isempty(values) && haskey(mod.helper_names, (:helper, "_rk_subject_scan")))
         name = _jax_identifier(mod.used, metadata)
         push!(constants, name * " = " * _jax_py_literal(values))
         prepare = _jax_identifier(mod.used, :prepare_plate_layout)
         push!(bodies, rstrip(replace(source, metadata => name, "prepare_plate_layout" => prepare)))
-        push!(functions, JAXFunction(prepare, args, Pair{String,Any}["prepared" => Dict]))
+        push!(functions, JAXFunction(prepare, args, _named_types("prepared" => Dict)))
     elseif !isempty(reads)
         push!(bodies, "_RK_LAYOUT_NAMES = ('module',)\ndef _rk_layout_candidates(prepared, candidates):\n    yield 'module', None, None, prepared")
     else
@@ -516,10 +516,10 @@ function _jax_layout_functions!(mod, bodies, functions, constants)
         "@measure@" => measure, "@confirm@" => confirm, "@variants@" => variants,
         "select_plate_layout" => select, "@prepare_reads@" => read_selector)))
     push!(functions, JAXFunction(select,
-        Pair{String,Any}["prepared" => Dict, "make_step" => Any, "chains" => Any,
-                         "candidates" => Any, "repeats" => Int, "alternatives" => Any, "calls" => Any,
-                         "guarded_reads" => Any, "confirmation_rounds" => Int],
-        Pair{String,Any}["prepared" => Dict, "report" => Vector{Any}]))
+        _named_types("prepared" => Dict, "make_step" => Any, "chains" => Any,
+                     "candidates" => Any, "repeats" => Int, "alternatives" => Any, "calls" => Any,
+                     "guarded_reads" => Any, "confirmation_rounds" => Int),
+        _named_types("prepared" => Dict, "report" => Vector{Any})))
     (; measure, confirm, variants)
 end
 
@@ -558,9 +558,9 @@ function _jax_gradient_binding!(mod, bodies, functions, layout)
         "_CONFIRM_LAYOUTS" => (isnothing(layout) ? "None" : layout.confirm),
         "_LAYOUT_VARIANTS" => (isnothing(layout) ? "None" : layout.variants))))
     push!(functions, JAXFunction(name,
-        Pair{String,Any}["density" => Any, "prepared" => Dict, "device" => Any,
-                         "memory_budget_bytes" => Int, "compiler_options" => Dict],
-        Pair{String,Any}["gradient" => Any]))
+        _named_types("density" => Any, "prepared" => Dict, "device" => Any,
+                     "memory_budget_bytes" => Int, "compiler_options" => Dict),
+        _named_types("gradient" => Any)))
 end
 
 # The plate arguments whose rows a group cuts to its width: each mapped ragged
@@ -572,7 +572,7 @@ function _jax_layout_arguments(ctx::_JaxContext, inputs, mapped, ragged)
     for (i, v) in enumerate(inputs)
         if ragged[i]
             if mapped[i] && _jax_ragged(v.T) && !_jax_tuple_valued(v.T) && eltype(eltype(v.T)) <: Number
-                key = get(ctx.scope.prepared_keys, v.extent, nothing)
+                key = get(ctx.scope.prepared_keys, v.extent::String, nothing)
                 if key === nothing
                     key = get(ctx.mod.helper_names, (:layout_lengths, ctx.scope, v.extent), nothing)
                 end
@@ -603,21 +603,21 @@ end
 # index; the module is emitted without layouts).
 function _jax_layout_call(ctx::_JaxContext, cell::AbstractString, axes_text::AbstractString,
                           args, padded, rows_at, rows)
-    _jax_plate_layout() === :groups && (!isempty(padded) || any(!isnothing, rows)) ||
+    _jax_plate_layout() === :groups && (!isempty(padded) || _any_of(!isnothing, rows)) ||
         return nothing
     # An untracked row may be zipped with a known row by a nested plate.
     # Cutting just its partner would give the inner vmap different widths.
-    any(p -> last(p) === nothing, padded) && return nothing
-    any(isnothing, rows) && return nothing
+    _any_of(p -> last(p) === nothing, padded) && return nothing
+    _any_of(isnothing, rows) && return nothing
     plates = get!(() -> Pair{String,Vector{Any}}[], ctx.mod.helper_names, :layout_plates)
     entries = Any[[key for (_, key) in padded]; rows]
     # One name per distinct plate: a plate emitted for several functions keeps
     # its entry, and another plate whose cell has the same name gets its own.
     name, k = String(cell), 1
-    while any(p -> first(p) == name && last(p) != entries, plates)
+    while _any_of(p -> first(p) == name && last(p) != entries, plates)
         name = cell * "_" * string(k += 1)
     end
-    any(p -> first(p) == name, plates) || push!(plates, name => entries)
+    _any_of(p -> first(p) == name, plates) || push!(plates, name => entries)
     helper = _jax_helper!(ctx, "_rk_grouped_plate", _JAX_GROUPED_PLATE)
     positions = "(" * join((string(position) * "," for (position, _) in padded), " ") * ")"
     helper * "(" * cell * ", " * axes_text * ", (" * join(args, ", ") * ",), " * positions *

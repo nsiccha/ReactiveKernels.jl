@@ -477,7 +477,7 @@ end
 # The table describes the graph, not this pass's executable types. Keeping its
 # tuple length in the recursive walkers compiled them again for every model.
 Base.@nospecializeinfer _lower_indexed_invariants(ast::Expr, @nospecialize(recipes); lanes = nothing) =
-    _lower_indexed_invariants(ast, collect(Recipe, recipes); lanes)
+    _lower_indexed_invariants(ast, _append_items!(Recipe[], recipes); lanes)
 
 function _lower_indexed_invariants(ast::Expr, recipes::Vector{Recipe}; lanes = nothing)
     any(r -> r.effectful, recipes) && return ast

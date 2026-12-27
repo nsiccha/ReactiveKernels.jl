@@ -22,7 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.382
+## 0.2.388
+
+- With ReactiveKernelsWGSL 0.1.3, `wgsl_source` asks the providers registered
+  with `register_source_provider!` for positional calls to named helpers.
+  A package can supply the loop that fills an array even when its macro
+  generates the helper and the caller cannot mark it `@traceable`.
+
+## 0.2.387
 
 - **Fixed, wrong type:** with `prepare_nonallocating`, `sum` and `prod` over a view of one
   entry give the type that Julia gives. `sum(view(b, i:i))` read the entry and returned it as
@@ -83,6 +90,52 @@ are recorded in the git history only.
   the only place to set a name that is read after it or in its next pass: set that name in
   front of the loop. Without the keyword nothing changes: `cpp_source`, `jax_source` and
   `flatppl_source` still refuse a helper whose loop has no recorded source.
+
+## 0.2.386
+
+- **Fixed, wrong results:** a prepared gradient runs the method that is defined now, as its
+  kernel does. On Julia 1.12 and later, since 0.2.373, it could keep a function's old method
+  after that function was redefined, without an error, and so could a gradient prepared
+  after the redefinition. This concerned kernels with a plate or a composed broadcast. For
+  example, after `location(m) = 2m` became `location(m) = 3m`, the kernel gave -210.2 and its
+  gradient call the old -74.6. Julia 1.10 was right in the reported case.
+- A plate or broadcast that was compiled before a function had a method for its values is
+  compiled again once it has one. It could keep the slower form chosen without that method.
+
+## 0.2.385
+
+- Device procedures can read nested vectors of numbers as packed lists.
+  An array of ranges keeps each range's endpoints, including those of an
+  empty range.
+
+## 0.2.384
+
+- **Fixed:** a `@traceable` function that makes an array by its type, as in
+  `Vector{Float64}(undef, n)`, no longer gets a copy of `n` where the type of `n` is not
+  known at preparation. Nor does `Vector{Float64}(x)` get a copy of an array `x` of numbers.
+  Since 0.2.366 such a copy could also take away the row form of the value: a matrix that
+  ReactiveKernelsPPL assembles from the rows of a plate was computed whole for every
+  partition, and `locality = :error` refused it.
+
+## 0.2.383
+
+- The compiled code of the JAX printer survives loading SparseArrays, StaticArrays,
+  CategoricalArrays, DataStructures, JSON or ReactiveKernelMethods, and a package
+  that compares its own type with a `Symbol`, as NLopt does. ReactiveKernelMethods
+  compiles its NUTS code in advance, where its preference `nuts_workload` is on. The
+  first JAX text of that sampler then takes 5.4 s instead of about 50 s with those
+  five packages loaded, and 1.5 s without them. ReactiveKernels itself compiles no
+  JAX text in advance, and the first one of a small kernel still takes 50 s. No
+  generated text changes.
+- The compiled code of the C++ printer also survives the methods that JSON and
+  DataStructures add to `lastindex`, `append!`, `resize!`, `keys` and
+  `IteratorSize`. In 0.2.287 it survived only those for `zip` and `foreach`.
+
+## 0.2.382
+
+- `writes_directly(write!)` tells whether a writer from `prepare_into` can
+  fill a matching dense array in one pass without an intermediate array or
+  a final copy. The query uses the prepared input types and runs no kernel.
 
 ## 0.2.381
 

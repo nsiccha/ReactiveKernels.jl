@@ -156,9 +156,9 @@ function _host_lines!(ctx::_JaxContext, first::Int)
 end
 
 # NumPy prepares integers at their Julia width, independently of JAX's x64 mode.
-_host_dtype(@nospecialize(E)) = E === Char ? "np.uint32" : E isa Type && E <: Bool ? "np.bool_" :
+_host_dtype(@nospecialize(E)) = (E === Char ? "np.uint32" : E isa Type && E <: Bool ? "np.bool_" :
     E isa Type && E <: Union{Integer,AbstractFloat,ComplexF32,ComplexF64} ? "np." * _jax_dtype_name(E) :
-    "object"
+    "object")::String
 _host_is_numeric_array(@nospecialize(T)) = _stored_array(T) && !_jax_ragged(T) &&
     eltype(T) isa Type && eltype(T) <: Number
 
@@ -231,7 +231,8 @@ _host_fresh(code::AbstractString) = code in ("[]", "{}", "set()") ||
     any(p -> startswith(code, p) && _host_one_call(code), _HOST_ALLOCATIONS)
 # A list of allocations (`[np.zeros(n) for k in ...]`): each element is a
 # fresh array (a list, a dictionary), so its elements may be written in place.
-function _host_fresh_elements(code::AbstractString)
+function _host_fresh_elements(written::AbstractString)
+    code = String(written)::String
     startswith(code, "[") && _host_one_call(code) || return false
     clauses = findfirst(" for ", code)
     clauses === nothing && return false
@@ -327,14 +328,14 @@ end
 function _host_note_names!(ctx::_JaxContext, source, names; live = ())
     completed = _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live,
         memo = _jax_written_arguments(ctx),
-        followed = get!(() -> IdDict{Any,Set{Symbol}}(), ctx.mod.helper_names, :followed_stores))
+        followed = _jax_followed_stores!(ctx.mod))
     _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
 end
 # `lhs = a` or `lhs = view(a, ...)`, one of whose names is read after a store
 # through the other: the frame owns `a` first, so that the store reaches both.
 function _host_own_shared!(ctx::_JaxContext, lhs, rhs)
     returned = nothing
-    for a in ctx.host.missed, (l, _) in a.missed.steps
+    for a::_JaxAddedStore in ctx.host.missed, (l::_JaxLink, _) in a.missed.steps
         l.part === lhs && l.whole !== lhs && haskey(ctx.locals, l.whole) || continue
         call = l.kind === :returned && l.args[2] == objectid(rhs)
         call || l.kind in (:same, :view, :flip) || continue
@@ -360,12 +361,12 @@ end
 # (`_host_function_call` translates again); anything else has no host translation.
 function _host_check_names!(ctx::_JaxContext, s::Symbol, owned::Bool)
     h = ctx.host
-    for a in h.missed
+    for a::_JaxAddedStore in h.missed
         a.missed.written === s || continue
-        name = first(split(String(a.name), ' '))
+        name = String(first(split(String(a.name), ' ')))
         haskey(ctx.locals, Symbol(name)) || continue
         reader = get(ctx.locals, a.name, ctx.locals[Symbol(name)])
-        any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
+        _any_of(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
         if haskey(ctx.locals, a.name) && !(a.name === _jax_caller_name(name) && s in h.unclear)
             owned && reader.code in h.safe && continue
             if reader.code in h.params && !(reader.code in h.safe)
@@ -383,11 +384,11 @@ end
 # `s` and what it holds. An argument that has this array too is the caller's to own.
 function _host_check_elements!(ctx::_JaxContext, s::Symbol)
     h = ctx.host
-    for a in h.missed
+    for a::_JaxAddedStore in h.missed
         a.missed.written === s && a.missed.through && haskey(ctx.locals, a.name) || continue
         code = ctx.locals[a.name].code
         code in h.params || continue
-        any(((l, _),) -> _jax_link_apart(ctx, l, true), a.missed.steps) && continue
+        _any_of(((l, _),) -> _jax_link_apart(ctx, l, true), a.missed.steps) && continue
         code in h.deep || (_host_copying!(h, code, :deep); continue)
         a.name === _jax_caller_name(s) && _host_some_paths_error(ctx, s, a.missed.site)
         _jax_error("`", a.missed.site, "` writes into an array that the argument `", a.name, "` holds too. ",
@@ -409,7 +410,7 @@ _host_some_paths_error(ctx::_JaxContext, s::Symbol, site) =
 # have too, `r = l[1]`, with those that get it from them, `v = r`. A store behind each
 # assignment (`_HOST_ASKING`) asks the analysis for them.
 const _HOST_ASKING = QuoteNode(Symbol("a store that asks"))
-function _host_rebound(names, inputs, body, callee, memo)
+function _host_rebound(names::Vector{Symbol}, inputs, body, callee, memo)
     rebound, unclear = Set{Symbol}(), Set{Symbol}()
     arrays = Set{Symbol}(n for (n, a) in _zip(names, inputs) if !_jax_translation_only(a) && _jax_is_array(a.T))
     setdiff!(arrays, _host_grown((body,)))
@@ -425,7 +426,7 @@ function _host_rebound(names, inputs, body, callee, memo)
         if ex.head in (:for, :let)
             stores = Any[]
             for b in (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : ex.args[1:1])
-                Meta.isexpr(b, :(=), 2) && append!(stores, ex.head === :for ? asking(symbols(b.args[1])) : assigned(b))
+                Meta.isexpr(b, :(=), 2) && _push_each!(stores, ex.head === :for ? asking(symbols(b.args[1])) : assigned(b))
             end
             return Expr(ex.head, ex.args[1], Expr(:block, stores..., ask(ex.args[2], true)))
         end
@@ -448,8 +449,9 @@ function _host_rebound(names, inputs, body, callee, memo)
     end
     type(ex) = ex isa Symbol ? get(types, ex, nothing) : nothing
     _jax_each_added(_jax_complete_writes(asked, names, callee; live = names, memo)) do a
-        a.missed.site isa Expr && a.missed.site.args[end] == _HOST_ASKING || return
-        any(((l, _),) -> _jax_link_apart(type, l, a.missed.through), a.missed.steps) && return
+        site = a.missed.site
+        site isa Expr && site.args[end] == _HOST_ASKING || return
+        _any_of(((l, _),) -> _jax_link_apart(type, l, a.missed.through), a.missed.steps) && return
         s = a.missed.written
         push!(unclear, s)
         s in arrays && a.name in (s, _jax_caller_name(s)) && push!(rebound, s)
@@ -515,7 +517,7 @@ function _host_assign!(ctx::_JaxContext, lhs, v::_PyVal)
     lhs isa Symbol && return _host_bind!(ctx, lhs, v)
     _jax_translation_only(v) &&
         _jax_error("storing a callable or type in a collection has no host translation", _jax_where(ctx))
-    lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol && haskey(ctx.locals, lhs.args[1]) &&
+    lhs isa Expr && lhs.head === :ref && _symbol_haskey(ctx.locals, lhs.args[1]) &&
         return _host_write!(ctx, lhs, v)
     root = _host_ref_root(lhs)
     root === nothing || haskey(ctx.locals, root) && return _host_nested_write!(ctx, lhs, root, v)
@@ -563,7 +565,7 @@ end
 
 # `A[i] = v`, `d[k] = v`: written in place.
 function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
-    s = lhs.args[1]
+    s = lhs.args[1]::Symbol
     target = ctx.locals[s]
     if target.T isa Type && target.T <: AbstractDict
         length(lhs.args) == 2 || _jax_error("a dictionary key of several indices", _jax_where(ctx))
@@ -1026,12 +1028,12 @@ function _host_iterable(ctx::_JaxContext, iter)
             _each(v -> _jax_python_value(ctx, v), (lo, hi))
             return "range(" * lo.code * ", " * _jax_plus_one(hi) * ")", Int
         elseif f === Colon() && length(args) == 3
-            lo, step, hi = (_jax_expr(ctx, a) for a in args)
+            lo, step, hi = _vector(a -> _jax_expr(ctx, a), _PyVal, args)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
             stop = "(" * hi.code * ") + (1 if " * step.code * " > 0 else -1)"
             return "range(" * lo.code * ", " * stop * ", " * step.code * ")", Int
         elseif f === eachindex && length(args) > 1
-            n = _jax_eachindex_length(ctx, [_host_raw(ctx, a) for a in args])
+            n = _jax_eachindex_length(ctx, _vector(a -> _host_raw(ctx, a), _PyVal, args))
             return "range(1, " * _jax_plus_one(n) * ")", Int
         elseif (f === eachindex || f === keys || f === values || f === pairs) && length(args) == 1
             x = _host_raw(ctx, args[1])
@@ -1057,8 +1059,8 @@ function _host_iterable(ctx::_JaxContext, iter)
             return "enumerate(" * x * ", 1)", Tuple{Int,E}
         elseif f === zip
             isempty(args) && return "iter(lambda: (), None)", Tuple{}
-            parts = [_host_iterable(ctx, a) for a in args]
-            return "zip(" * join(first.(parts), ", ") * ")", Tuple{last.(parts)...}
+            parts = _vector(a -> _host_iterable(ctx, a), Any, args)
+            return "zip(" * join(_vector(first, String, parts), ", ") * ")", Tuple{_vector(last, Any, parts)...}
         elseif f === reverse && length(args) == 1
             x, E = _host_iterable(ctx, args[1])
             return "reversed(list(" * x * "))", E
@@ -1459,8 +1461,8 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     # Python's `sum` of NumPy's narrow integers would wrap around.
     f === sum && R !== E && (element = "int(" * element * ")")
     # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
-    starts = Dict(k => _jax_expr(ctx, v) for (k, v) in kwargs if k === :init)
-    _jax_float_type() === Float64 && E === Float32 && any(v -> v.T === Float64, values(starts)) &&
+    starts = _symbol_dict(_PyVal, ((k, _jax_expr(ctx, v)::_PyVal) for (k, v) in kwargs if k === :init))
+    _jax_float_type() === Float64 && E === Float32 && _any_of(v -> v.T === Float64, values(starts)) &&
         (element = "np.float64(" * element * ")")
     entries = "[" * element * " " * clauses * "]"
     if f in (maximum, minimum) && length(kwargs) == 1 && haskey(starts, :init)
@@ -1479,7 +1481,7 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     for (k, v) in kwargs
         k === :init && f in (sum, prod) ||
             _jax_error("the keyword `", k, "` of `", f, "` over a generator", _jax_where(ctx))
-        init = starts[k]
+        init = starts[:init]
         result = _PyVal(_py_infix(f === sum ? "+" : "*", [init.code, result.code]),
                         promote_type(_jax_typeof(init), R), true)
     end
@@ -1560,7 +1562,7 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
             v = _host_collected("[" * element * " " * clauses * "]", E)
             return f === collect ? v : _host_construct(ctx, f, [v])
         elseif f === collect && ex isa Expr && ex.head === :call &&
-               ex.args[1] in (:keys, :values, :pairs)
+               _symbol_in(ex.args[1], (:keys, :values, :pairs))
             iterable, E = _host_iterable(ctx, ex)
             return _host_collected("list(" * iterable * ")", E)
         end
@@ -2022,10 +2024,8 @@ end
 # loop that reads it as it grows (`last(v)` of a run test) stays linear rather
 # than converting the whole list on each pass; `nothing` for any other call.
 function _host_list_read(ctx::_JaxContext, f, positional)
-    s = isempty(positional) ? nothing : positional[1]
-    s isa Symbol && haskey(ctx.locals, s) && _host_listed(ctx, ctx.locals[s].code) ||
-        return nothing
-    c = ctx.locals[s]
+    c = isempty(positional) ? nothing : _symbol_get(ctx.locals, positional[1], nothing)
+    c !== nothing && _host_listed(ctx, c.code) || return nothing
     if (f === first || f === last) && length(positional) == 1
         return _PyVal(_py_atom(c.code) * (f === last ? "[-1]" : "[0]"), _jax_eltype(c.T), true)
     elseif (f === searchsortedfirst || f === searchsortedlast) && length(positional) == 2
@@ -2314,7 +2314,7 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     mapped = Bool[!(i in A) && _jax_is_array(v.T) for (i, v) in enumerate(inputs)]
     any(mapped) || _jax_error("a plate without a batched array argument", _jax_where(ctx))
     ranks = _unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
-    ranks == [1] || _jax_error("a plate over arrays of rank ", join(string.(ranks), ", "),
+    ranks == [1] || _jax_error("a plate over arrays of rank ", join(ranks, ", "),
                                " has no host translation yet", _jax_where(ctx))
     cell_types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
     closed = Any[!mapped[i] ? _jax_closed_callable(v) : nothing for (i, v) in enumerate(inputs)]
@@ -2381,7 +2381,7 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
         insert!(ctx.scope.lines, start, "    "^ctx.scope.indent *
                 join(sort!(collect(first_cell.used)), " = ") * " = None")
     E = _jax_typeof(only(wants))
-    sources = [inputs[i].code for i in eachindex(inputs) if mapped[i]]
+    sources = String[inputs[i].code::String for i in eachindex(inputs) if mapped[i]]
     iterable = length(sources) == 1 ? only(sources) : "zip(" * join(sources, ", ") * ")"
     if !has_setup
         return [_host_collected("[" * cell * "(" * join(args, ", ") * ") for " * join(targets, ", ") *
@@ -2490,8 +2490,8 @@ function _host_input_key(a::_PyVal)
     (a.T, _jax_symbols(a))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxAggregate)
-    fields = [_host_function_input!(scope, params, passed, Symbol(hint, :_, i), a)
-              for (i, a) in enumerate(T.fields)]
+    fields = _vector(((i, a),) -> _host_function_input!(scope, params, passed, Symbol(hint, :_, i), a),
+                     _PyVal, enumerate(T.fields))
     _PyVal(v.code, _JaxAggregate(T.T, fields), true)
 end
 
@@ -2508,10 +2508,11 @@ end
 function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, mod::Module,
                              args::Vector{_PyVal}, inputs::Vector{_PyVal} = args;
                              kw = Pair{Symbol,_PyVal}[])
-    names, body, mod, captures = _jax_function_source(names, body, mod)
+    formals, body, mod, captures = _jax_function_source(names, body, mod)
+    names = formals::Vector{Symbol}
     types = Any[_jax_argument_type(a) for a in args]
     key = (:host_traceable, objectid(f), Tuple(names),
-           Tuple(_host_input_key(a) for a in inputs))
+           _tuple(_host_input_key(a) for a in inputs))
     frame() = begin
         scope = _JaxScope()
         params, passed = String[], _PyVal[]
@@ -2555,12 +2556,12 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
             union!(h.unclear, unclear)
             # A list it ends with (`unique!(sort!(v))`) leaves as an array.
             v = _host_read(inner, _jax_expr(inner, body))
-            all(((p, k),) -> haskey(owned, p) && _HOST_COPY_RANK[owned[p]] >= _HOST_COPY_RANK[k],
+            _all_of(((p, k),) -> haskey(owned, p) && _HOST_COPY_RANK[owned[p]::Symbol] >= _HOST_COPY_RANK[k::Symbol],
                 h.copied) && break
             pass == 4 && _jax_error("the helper `", f, "` writes its arguments in ways that have ",
                                     "no host translation", _jax_where(ctx))
             for (p, k) in h.copied
-                _HOST_COPY_RANK[k] >= _HOST_COPY_RANK[get(owned, p, :own)] && (owned[p] = k)
+                _HOST_COPY_RANK[k::Symbol] >= _HOST_COPY_RANK[get(owned, p, :own)::Symbol] && (owned[p] = k)
             end
         end
         _jax_translation_only(v) &&
@@ -2582,7 +2583,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         ctx.mod.helper_names[(:host_traceable_type, name)] = T
         returned = v.T === Union{} ? inner.host.returns : [inner.host.returns; v]
         symbols = isempty(returned) ? nothing : _jax_symbols(first(returned))
-        all(value -> _jax_symbols(value) == symbols, returned) || (symbols = nothing)
+        _all_of(value -> _jax_symbols(value) == symbols, returned) || (symbols = nothing)
         ctx.mod.helper_names[(:host_traceable_symbols, name)] = symbols
         ctx.mod.helper_names[(:host_traceable_owned, name)] = owned
     end
@@ -3440,7 +3441,7 @@ def _rk_nested_columns_np(rows, dtypes):
 """
 # The dtypes of the numbers in a record `E`, nested as its fields are.
 _jax_nested_dtypes(dtype, @nospecialize(E)) = _jax_is_tuple(E) ?
-    "(" * join((_jax_nested_dtypes(dtype, F) * ", " for F in fieldtypes(E))) * ")" : dtype(E)
+    "(" * join(_vector(F -> _jax_nested_dtypes(dtype, F)::String * ", ", String, fieldtypes(E))) * ")" : String(dtype(E))::String
 # The NumPy dtype of a column: a number field's, or a vector field's entries.
 _host_column_dtype(@nospecialize(F)) = _host_dtype(F isa Type && F <: AbstractArray ? eltype(F) : F)
 
@@ -3473,6 +3474,9 @@ struct _JaxCellPrefix
     shared_outputs::Vector{Int}
     plate::Int
     targets::Vector{Int}
+    _JaxCellPrefix(plan, atomic, percell, shared_outputs, plate, targets) =
+        new(_field(Plan, plan), _field(Vector{Bool}, atomic), _field(Bool, percell),
+            _field(Vector{Int}, shared_outputs), _field(Int, plate), _field(Vector{Int}, targets))
 end
 
 # The id of the `prepare_data` recipe of plate `plate`'s cell values: apart
@@ -3519,7 +3523,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     needed = Set{ValueId}(canon_id(cg, v.id) for x in targets for v in x.inputs)
     for x in Iterators.reverse(pre)
         x.id in selected && continue
-        any(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
+        _any_of(o -> canon_id(cg, o.id) in needed, x.outputs) || continue
         push!(selected, x.id)
         _each(v -> push!(needed, canon_id(cg, v.id)), x.inputs)
     end
@@ -3529,7 +3533,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     rest = Recipe[]
     for x in Iterators.reverse(body.recipes)
         x.id in target_ids && continue
-        any(o -> canon_id(cg, o.id) in need, x.outputs) || continue
+        _any_of(o -> canon_id(cg, o.id) in need, x.outputs) || continue
         push!(rest, x)
         _each(v -> push!(need, canon_id(cg, v.id)), x.inputs)
     end
@@ -3551,7 +3555,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     # An otherwise unused bound axis can broadcast a singleton or make the
     # whole plate empty. Include it when preparation owns the complete domain.
     inputs = Int[i for i in eachindex(data) if data[i] && canon_id(cg, body.have[i].id) in read]
-    percell = any(i -> mapped[i], inputs)
+    percell = _any_of(i -> mapped[i], inputs)
     if complete_domain && percell
         inputs = Int[i for i in eachindex(data) if data[i] &&
                      (canon_id(cg, body.have[i].id) in read || mapped[i])]
@@ -3574,7 +3578,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
         collect(eachindex(frontier))
     end
     values = Value[Value(v.name, Any) for v in frontier]
-    prefix = Recipe(_jax_cell_prefix_id(r.id), Tuple(r.inputs[i] for i in (inputs..., domain...)),
+    prefix = Recipe(_jax_cell_prefix_id(r.id), _tuple(r.inputs[i] for i in (inputs..., domain...)),
                     Tuple(values),
                     _JaxCellPrefix(plan, atomic, percell, shared_outputs, r.id,
                                    Int[x.id for x in targets]),
@@ -3590,7 +3594,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     kernel = (; plan = cell, host_domain = complete_domain)
     shared = Tuple(k for (k, i) in enumerate(kept) if i in atomic_inputs)
     added = Tuple(length(kept) .+ shared_outputs)
-    plate = Recipe(r.id, (Tuple(r.inputs[i] for i in kept)..., values...), r.outputs,
+    plate = Recipe(r.id, (_tuple(r.inputs[i] for i in kept)..., values...), r.outputs,
                    _authored_plate_op(kernel, (shared..., added...), op.axis_checks),
                    r.cost, r.cse_key, r.effectful, r.source)
     (; prefix, plate)
@@ -3614,7 +3618,7 @@ function _jax_unvisited_shared(ctx, @nospecialize(T))
         return "np.empty(" * shape * ", dtype=" * _host_dtype(eltype(T)) * ")"
     end
     if _jax_is_tuple(T)
-        parts = [_jax_unvisited_shared(ctx, fieldtype(T, i)) for i in 1:fieldcount(T)]
+        parts = String[_jax_unvisited_shared(ctx, fieldtype(T, i)) for i in 1:(fieldcount(T)::Int)]
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     end
     _jax_error("a shared cell value of type ", T, " on an empty plate", _jax_where(ctx))
@@ -3637,7 +3641,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxCellPref
         "no array of its cells", _jax_where(ctx))
     ranks = _unique(_jax_rank(inputs[i].T) for i in eachindex(inputs) if mapped[i])
     isempty(ranks) || ranks == [1] || _jax_error("a plate over arrays of rank ",
-        join(string.(ranks), ", "), " whose cell's data-only recipes have no host translation",
+        join(ranks, ", "), " whose cell's data-only recipes have no host translation",
         _jax_where(ctx))
     types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
     cell, wants, _ = _jax_plan_function!(ctx, :cell_data, op.plan, types)
@@ -3667,7 +3671,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxCellPref
         return [_PyVal(shared.code * "[" * string(j - 1) * "]", _jax_typeof(wants[j]), true)
                 for j in 1:n]
     end
-    sources = [inputs[i].code for i in eachindex(inputs) if mapped[i]]
+    sources = String[inputs[i].code::String for i in eachindex(inputs) if mapped[i]]
     iterable = if length(sources) == 1
         only(sources)
     else
@@ -3682,8 +3686,9 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_JaxCellPref
         T = _jax_typeof(wants[j])
         field = n == 1 ? "" : "[" * string(j - 1) * "]"
         if j in op.shared_outputs
-            empty = _jax_unvisited_shared(ctx, T)
-            _PyVal("(" * rows.code * "[0]" * field * " if " * rows.code * " else " * empty * ")", T, true)
+            # A name of its own: `empty` is one of the function around this closure.
+            unvisited = _jax_unvisited_shared(ctx, T)::String
+            _PyVal("(" * rows.code * "[0]" * field * " if " * rows.code * " else " * unvisited * ")", T, true)
         else
             _host_collected("[" * row * field * " for " * row * " in " * rows.code * "]", T)
         end
@@ -3694,7 +3699,7 @@ end
 # leaves to the functions: those reading the cell recipe that raised it,
 # transitively, or all of them when it was raised outside the cell's recipes.
 function _jax_cell_refused(mod::_JaxModule, op::_JaxCellPrefix, e::JAXEmissionError)
-    path = get(mod.failure_paths, e, Tuple{Plan,Recipe}[])
+    path = get(mod.failure_paths, e, Tuple{Plan,Recipe}[])::Vector{Tuple{Plan,Recipe}}
     at = findfirst(step -> first(step) === op.plan, path)
     at === nothing && return copy(op.targets)
     g = op.plan.graph
@@ -3733,7 +3738,7 @@ end
 # `_CellHostNeeded` for it, or, when `prepare_data` has no host translation
 # of it either, the error naming both reasons. `nothing` for any other.
 function _jax_cell_failure(mod::_JaxModule, split, rp::Plan, e::JAXEmissionError)
-    path = get(mod.failure_paths, e, nothing)
+    path = get(mod.failure_paths, e, nothing)::Union{Nothing,Vector{Tuple{Plan,Recipe}}}
     (path === nothing || length(path) < 2) && return nothing
     (outer, plate), (emitted, recipe) = path[1], path[2]
     # Shared entries emit a union plan of the same graph. Its selected
@@ -3783,13 +3788,13 @@ end
 
 # `functions` is the graph of the module's functions, a copy of the plans' with the same ids.
 function _jax_constant_failure(mod::_JaxModule, plans, excluded, e::JAXEmissionError, functions::Graph)
-    path = get(mod.failure_paths, e, nothing)
+    path = get(mod.failure_paths, e, nothing)::Union{Nothing,Vector{Tuple{Plan,Recipe}}}
     (path === nothing || isempty(path)) && return nothing
     outer, recipe = first(path)
     for (_, (p, _)) in plans
-        outer.graph === functions && any(r -> r.id == recipe.id, p.recipes) || continue
+        outer.graph === functions && _any_of(r -> r.id == recipe.id, p.recipes) || continue
         prefix, _, _ = _partial_split(p, Set{ValueId}(), excluded)
-        any(r -> r.id == recipe.id, prefix) && return _ConstantHostNeeded(recipe.id, e)
+        _any_of(r -> r.id == recipe.id, prefix) && return _ConstantHostNeeded(recipe.id, e)
     end
     nothing
 end
@@ -3872,12 +3877,12 @@ function _jax_split_statement(g::Graph, r::Recipe, owned::Set{ValueId}, excluded
     end
     isempty(parts) && return nothing
     body = _kernel_split_replace(r.source, taken)
-    ports = collect(Symbol, first(_kernel_split_spec(native)))
-    reads = Set(_kernel_free_ports(body, Set(ports)))
+    ports = collect(Symbol, first(_kernel_split_spec(native)))::Vector{Symbol}
+    reads = _symbol_set(_kernel_free_ports(body, Set(ports)))
     direct = Int[i for i in eachindex(ports) if ports[i] in reads]
     op = _partial_source_op(token, :_rest, [ports[direct]; names], body, mod; form = kernel_sourceop_form(r.op))
     op === nothing && return nothing
-    rest = Recipe(r.id, (r.inputs[direct]..., (only(x.outputs) for x in parts)...), r.outputs, op,
+    rest = Recipe(r.id, (_slice(r.inputs, direct)..., (only(x.outputs) for x in parts)...), r.outputs, op,
                   r.cost, nothing, false, body)
     (; parts, rest)
 end
@@ -3914,11 +3919,11 @@ its remaining ports followed by those values.
 function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); have_types, keep = (),
                             cells = Dict{Int,Set{Int}}(), host_constants = Set{Int}(),
                             layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}(),
-                            helper_names = Dict{Any,Any}())
+                            helper_names = _AnyTable())
     g = _jax_graph_copy(first(plans).second[1].graph)
     split = Dict{Int,Any}()
     plans = [fname => (_jax_split_statements(_jax_on_graph(p, g),
-                           Set{ValueId}(canon_id(g, v.id) for v in p.have if v.name in data_ports), excluded,
+                           Set{ValueId}(canon_id(g, v.id) for v in p.have if _symbol_in(v.name, data_ports)), excluded,
                            Dict(canon_id(g, v.id) => have_types[v.name] for v in p.have), split), w)
              for (fname, (p, w)) in plans]
     p1 = first(plans).second[1]
@@ -3934,13 +3939,13 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     ad_rewrites = Dict{Int,Any}()
     hosted = Dict{ValueId,Value}()
     for (fname, (p, w)) in plans
-        bound = Value[v for v in p.have if v.name in data_ports]
+        bound = Value[v for v in p.have if _symbol_in(v.name, data_ports)]
         ids = Set{ValueId}(canon_id(g, v.id) for v in bound)
         # A gather on bound arrays can still be invalid at an unselected
         # position. Keep the row reads with the cell that requests them.
         omit = excluded
         if _has_plate_cells(p)
-            p = _cell_row_plan(_jax_error, p, [have_types[v.name] for v in p.have])
+            p = _cell_row_plan(_jax_error, p, Any[have_types[v.name] for v in p.have])
             omit = union!(copy(excluded), (r.id for r in p.recipes
                                            if r.op isa Union{_CellProducer,_CellSelection,_CellSum,_PartitionOps}))
         end
@@ -4003,14 +4008,14 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                 port_types = Dict(canon_id(g, v.id) => have_types[v.name] for v in p.have)
                 outer = _bound_shape_context(p, port_types)
             end
-            input_types = map(r.inputs) do input
+            input_types = _vector(Any, r.inputs) do input
                 cid = canon_id(g, input.id)
                 T = get(outer.types, cid) do
                     cid in dependent ? _bound_shape_type(outer, input) : valtype(input)
                 end
                 T === Union{} ? Any : T
             end
-            mapped = [!(i in atomic) && !(input_types[i] <: Number) for i in eachindex(r.inputs)]
+            mapped = Bool[!(i in atomic) && !(input_types[i] <: Number) for i in eachindex(r.inputs)]
             complete_domain = all(i -> !mapped[i] || canon_id(g, r.inputs[i].id) in dependent,
                                          eachindex(r.inputs))
             if complete_domain
@@ -4110,7 +4115,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         found = [o for r in prefix if !(r.op isa _JaxCellPrefix) for o in r.outputs
                  if canon_id(g, o.id) == cid]
         isempty(found) && append!(found, (v for v in p1.have
-            if canon_id(g, v.id) == cid && v.name in data_ports))
+            if canon_id(g, v.id) == cid && _symbol_in(v.name, data_ports)))
         v = isempty(found) ? nothing : first(found)
         # The caller refuses it, unless a definition gives a value it reads
         # (`_jax_module_source`).
@@ -4128,10 +4133,10 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
         _each(v -> push!(needed, canon_id(g, v.id)), r.inputs)
     end
     prefix = reverse!(kept)
-    raw = Value[v for v in p1.have if v.name in data_ports]
-    remaining = Value[v for v in p1.have if !(v.name in data_ports)]
-    residuals = [fname => (_partial_subplan(p, [remaining; constants], p.want, residual), w)
-                 for (fname, p, w, residual) in boundaries]
+    raw = Value[v for v in p1.have if _symbol_in(v.name, data_ports)]
+    remaining = Value[v for v in p1.have if !_symbol_in(v.name, data_ports)]
+    residuals = Any[fname => (_partial_subplan(p, [remaining; constants], p.want, residual), w)
+                    for (fname, p, w, residual) in boundaries]
     left = Recipe[]
     for (_, (p, _)) in plans, r in p.recipes
         r.id in excluded && !any(x -> x.id == r.id, left) && push!(left, r)
@@ -4311,9 +4316,11 @@ end
 # the expression; a named tuple's fields are read into a local first. `path`
 # (`_host_path`) names the caller's data. A value that `prepare_data` computed
 # has none, and its integers are cast unchecked.
-function _host_input!(ctx::_JaxContext, code::AbstractString, @nospecialize(T), path = nothing)
+_host_input!(ctx::_JaxContext, code::AbstractString, @nospecialize(T), path = nothing) = _host_input!(ctx, String(code), T, path)
+function _host_input!(ctx::_JaxContext, code::String, @nospecialize(T), path)
     if T === Char || _stored_array(T) && T <: AbstractArray{Char}
-        helper = _jax_helper!(ctx, "_rk_char_input", raw"""
+        # The closure of the rows below reads `helper`, which is assigned once.
+        char_input = _jax_helper!(ctx, "_rk_char_input", raw"""
 def _rk_char_input(value):
     # Raw character data are single-character Python strings. UInt32 values
     # also accept Julia's packed storage, including malformed UTF-8.
@@ -4322,10 +4329,10 @@ def _rk_char_input(value):
     if not isinstance(value, str) or len(value) != 1:
         raise TypeError("a Char input must be one character or its np.uint32 storage")
     return np.uint32(int.from_bytes(value.encode("utf-8", errors="surrogatepass").ljust(4, b"\0"), "big"))
-""")
-        T === Char && return helper * "(" * code * ")"
+""")::String
+        T === Char && return char_input * "(" * code * ")"
         return "(np.asarray(" * code * ") if np.asarray(" * code * ").dtype == np.uint32 else " *
-               "np.vectorize(" * helper * ", otypes=[np.uint32])(np.asarray(" * code * ", dtype=object)))"
+               "np.vectorize(" * char_input * ", otypes=[np.uint32])(np.asarray(" * code * ", dtype=object)))"
     end
     _host_checked(T) || (path = nothing)
     if _jax_nested_rows(T)
@@ -4337,7 +4344,8 @@ def _rk_char_input(value):
     _jax_ragged(T) &&
         return _host_input_rows(at -> _host_numbers!(ctx, "a", eltype(eltype(T)), at), ctx, code, "a", path)
     if _host_tuple_vector(T)
-        code = _host_record_rows!(ctx, code, eltype(T))
+        # `code` stays assigned once: the closures below read it.
+        records = String(_host_record_rows!(ctx, code, eltype(T)))::String
         E = eltype(T)
         counted = path === nothing ? Symbol[] : [:i]
         helper, _ = _host_nested_function!(ctx, :record, [:row; counted], Any[E; fill(Int, length(counted))], () -> begin
@@ -4345,25 +4353,27 @@ def _rk_char_input(value):
             _PyVal(_host_input!(ctx, ctx.locals[:row].code, E, at), E, true)
         end)
         row = _jax_fresh(ctx, :row)
-        return _host_input_rows(ctx, code, row, path) do at
+        return _host_input_rows(ctx, records, row, path) do at
             helper * "(" * row * (at === nothing ? "" : ", " * String(last(at))) * ")"
         end
     end
     _jax_is_array(T) && return _host_numbers!(ctx, code, eltype(T), path)
     if T isa Type && T <: Tuple && isconcretetype(T)
-        parts = [_host_input!(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k),
-                              _host_path(path, "[" * string(k - 1) * "]"))
-                 for k in 1:fieldcount(T)]
+        parts = _vector(String, 1:(fieldcount(T)::Int)) do k
+            _host_input!(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k),
+                         _host_path(path, "[" * string(k - 1) * "]"))
+        end
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     end
     T isa Type && T <: Integer && return _host_numbers!(ctx, code, T, path; scalar = true)
     T isa Type && T <: NamedTuple && isconcretetype(T) || _record_struct(T) || return code
     fields = _jax_fresh(ctx, occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ?
-                             Symbol(code, :_fields) : :fields)
-    _jax_emit!(ctx, fields * " = " * _jax_named_fields!(ctx.mod, code, T))
-    parts = [_host_input!(ctx, fields * "[" * string(k - 1) * "]", fieldtype(T, k),
-                          _host_path(path, "." * String(fieldname(T, k))))
-             for k in 1:fieldcount(T)]
+                             Symbol(code, :_fields) : :fields)::String
+    _jax_emit!(ctx, fields * " = " * _jax_named_fields!(ctx.mod, code, T)::String)
+    parts = _vector(String, 1:(fieldcount(T)::Int)) do k
+        _host_input!(ctx, fields * "[" * string(k - 1) * "]", fieldtype(T, k),
+                     _host_path(path, "." * String(fieldname(T, k)::Symbol)))
+    end
     "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
 end
 
@@ -4430,7 +4440,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     known = Dict{Symbol,_PyVal}()
     returned = Set{ValueId}(canon_id(p.graph, c.id) for c in split.constants)
     for (v, T, param, name) in _zip(params, raw_types, input_locals, param_names)
-        known[v.name] = _PyVal(param, T, true)
+        known[v.name::Symbol] = _PyVal(param, T, true)
         code = _host_input!(ctx, param, T, (name,))
         code == param || _jax_emit!(ctx, param * " = " * code)
         # A raw value that only the definitions read is no value of the program.
@@ -4474,13 +4484,13 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         finally
             ctx.locals = Dict{Symbol,_PyVal}()
         end
-        known[name] = local_val
+        known[name::Symbol] = local_val
     end
     ctx.source_module = Main
     for v in p.have
-        scope.values[canon_id(p.graph, v.id)] = known[v.name]
+        scope.values[canon_id(p.graph, v.id)] = known[v.name::Symbol]
     end
-    p = _hoist_plan_plates(p, Any[known[v.name].T for v in p.have];
+    p = _hoist_plan_plates(p, Any[known[v.name::Symbol].T for v in p.have];
                            output_allowed = _host_hoistable_type)
     for recipe in p.recipes
         try
@@ -4528,14 +4538,14 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
             call = if matrices && reason === nothing
                 mod.helper_names[(:matrix_cells, name)] = _JaxMatrixCells(3, true, name * "_lengths")
                 helper = _jax_module_helper!(mod, "_rk_matrix_rows", _JAX_MATRIX_ROWS)
-                helper * "(" * v.code * ", " * dtype * ", " * store * ")"
+                helper * "(" * v.code * ", " * dtype * ", " * (store::String) * ")"
             else
                 rows = v.code
                 if matrices
                     helper = _jax_module_helper!(mod, "_rk_common_columns", _JAX_COMMON_COLUMNS)
                     rows = helper * "(" * join((rows, repr(name), replace(repr(reason), "\\\$" => "\$")), ", ") * ")"
                 end
-                store * "(" * rows * ", " * dtype * ", " * string(ndims(eltype(T))) * ")"
+                store * "(" * rows * ", " * dtype * ", " * string(ndims(eltype(T))::Int) * ")"
             end
             suffixes = chains ? ("", "_lengths") : ("", "_lengths", "_flat")
             label = chains ? "_rows" : "_padded"

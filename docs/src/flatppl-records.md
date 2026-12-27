@@ -62,6 +62,33 @@ of the same name, its value must be the same. An array must keep the size and
 the element type of the array it stands for. Julia, JAX and C++ do not use this
 method.
 
+## Read a shared column in a comprehension
+
+When you build a kernel from an expression with `KernelSpec`, a comprehension
+inside a plate can use both the outer position `i` and its own index `j`.
+Here every cell uses the same vector of weights. The first cell computes
+`0.3 * 1.0 + 0.8 * (-0.5)`. The second doubles that sum.
+
+```@example flatpplrecords
+scaled = KernelSpec(:(function scale(values, y, weights, n)
+    out = plate(eachindex(y)) do i
+        selected = [values[j] * i for j in 1:n]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__)
+data = (; values=[1.0, -0.5], y=zeros(3), weights=[0.3, 0.8], n=2)
+scaled_src = ReactiveKernels.flatppl_source(scaled, data; want=:out)
+@assert scaled_src.dims == (3,)
+print(scaled_src)
+```
+
+Use one nonempty integer axis shared by the cells. Supply `n` as a dimension
+when compiling the program. Each entry must return one real number. To read a
+vector of vectors, use `values[j][i]` where each selected vector has enough
+entries. If a length-one vector supplies every observation, select index
+`1` for it before the read. Pass the original vectors to `flatppl_source`
+and bind `flatppl_segments(values)` in FlatPPL.
+
 ## Helpers that check sizes or define functions
 
 A dotted call in a helper shares a number or a constant between its calls with

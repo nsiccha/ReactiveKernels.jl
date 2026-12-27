@@ -1056,7 +1056,7 @@ function _rw_restore!(scope, (bindings, edges))
     end
 end
 
-function _rw_set!(scope, name, value)
+function _rw_set!(scope, name::Symbol, value)
     push!(scope.saved, (name, get(scope.defs, name, _RwAbsent())))
     value isa _RwAbsent ? delete!(scope.defs, name) : (scope.defs[name] = value)
 end
@@ -1359,7 +1359,7 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     la = _rw_view(a, ctx, env)
     lb = _rw_view(b, ctx, env)
     if la !== nothing && lb !== nothing && la.f === lb.f &&
-            (fref = _runtime_call(_rw_loggamma, la.f)) !== nothing &&
+            (fref = _runtime_call(_rw_loggamma, la.f)::Union{Nothing,GlobalRef}) !== nothing &&
             length(la.args) == length(lb.args) == 1 &&
             _rw_fits(outer, la) && _rw_fits(outer, lb)
         step = _rw_gamma_step(outer, la, lb, fref, false, ctx, env)
@@ -1574,7 +1574,7 @@ end
 
 # A cell can contain many inlined sources. Undo only the names each adds
 # instead of copying the growing set of earlier assignments at every `let`.
-function _rw_cell_seen!(seen, name)
+function _rw_cell_seen!(seen, name::Symbol)
     name in seen.names && return
     push!(seen.names, name)
     push!(seen.added, name)
@@ -2632,7 +2632,7 @@ rewritten only where its call runs once, through its declared one-call form
 (`jax_source`, which translates that form and not the parameter part's
 `NamedTuple`). Returns `ast` itself when nothing applies.
 """
-function _stable_rewrites(ast::Expr, recipes::Tuple,
+Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recipes::Tuple),
                           definitions::Dict{Symbol,Any} = Dict{Symbol,Any}();
                           hoisted::Bool = false, parts::Bool = true, vectorize_cells::Bool = false)
     ast.head in (:function, :->) && length(ast.args) == 2 &&

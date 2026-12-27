@@ -95,6 +95,11 @@ item. For a kernel, `have` and `want` choose its inputs and results, as in
 (`storage`, as from `storage_needed`). They fix no size and no number. An input
 named in `shared` is the same for all items.
 
+For a positional call of a named function without a matching `@traceable`
+method, a package can supply its body through `register_source_provider!`.
+The provider gets the inferred Julia argument types. A body without keyword
+formals uses the same storage for its arrays as an `@traceable` body.
+
 The JavaScript module exports `prepare(device)`, which gives a runner:
 `run({ items, inputs, sizes, storage })` takes typed arrays by name, with the
 items as the last axis, and gives the results by name and `failures`, 0 for an
@@ -122,8 +127,12 @@ wgsl_source
 function Emission.emission(::WGSLTarget, ::typeof(wgsl_source), p::Procedure, inputs...; shared = (), externals::NamedTuple = NamedTuple(), group::Integer = 64,
                      storage = nothing, pairs::Bool = false)
     _check_inputs(p, inputs, shared)
-    storage === nothing && (storage = ProceduresDevice.storage_needed(p, map((n, x) -> n in shared ? _for_all(x) : x, Tuple(p.inputs), inputs)...; externals))
-    code, u, ports, held = _one_item(p, inputs, shared, externals; pairs)
+    callees = _device_source_callees(p, externals)
+    if storage === nothing
+        examples = map((n, x) -> n in shared ? _for_all(x) : x, Tuple(p.inputs), inputs)
+        storage = ProceduresDevice._storage_needed(p, examples, callees, externals)
+    end
+    code, u, ports, held = _one_item(p, inputs, shared, callees; pairs)
     simplify!(code)
     # Such a shader would only give failures.
     if !any(b -> any(_stores_result, b.code), code.blocks)
@@ -155,14 +164,14 @@ end
 
 # The code of one item, the numbers and the arrays it reads and writes, and the
 # element types of its storage with their classes.
-function _one_item(p::Procedure, inputs::Tuple, shared, externals; pairs = false)
+function _one_item(p::Procedure, inputs::Tuple, shared, callees; pairs = false)
     types = Dict{Symbol,Any}(v.name => v.type for v in p.variables)
     u, ports = Uniforms(), Port[]
     _uniform!(u, "items", :i32, "items")
     buffers, held = _storage_values(p, u)
     given = [_port!(u, ports, string(n), typeof(x), :inputs, n in shared) for (n, x) in zip(p.inputs, inputs)]
     made = [_port!(u, ports, string(n), types[n], :results, false) for n in p.outputs]
-    _item_code(p, u, buffers, given, made, externals; pairs), u, ports, held
+    _item_code(p, u, buffers, given, made, callees; pairs), u, ports, held
 end
 
 # The storage of all items as the shader sees it.
@@ -183,9 +192,8 @@ _or_refuse(print) = try print() catch e; why = ProceduresDevice._why_julias(e); 
 _refuse_julias(why::String) = _refuse("one of Julia's own arrays, which this code needs: ", why, ". An array in an item's storage is an `AbstractVector` and no `Vector`")
 _refuse_julias(callee) = ProceduresDevice._first_within(c -> c isa ProceduresDevice.OnJulias ? _refuse_julias(c.why) : nothing, callee)
 # The code of one item. Each of `buffers`, `given` and `made` is a type and a value.
-function _item_code(p, u, buffers, given, made, externals; pairs = false)
+function _item_code(p, u, buffers, given, made, callees; pairs = false)
     together(parts) = (P = Tuple{first.(parts)...}; (P, Parts(P, Any[last.(parts)...])))
-    callees = ProceduresDevice.device_callees(p; externals)
     foreach(_refuse_julias, callees)
     f = ProceduresDevice.compiled(ProceduresDevice.device_function(p))
     arguments = Any[(typeof(f), Known(f)), (typeof(callees), _known(callees)), together(buffers), (Int, :slot),

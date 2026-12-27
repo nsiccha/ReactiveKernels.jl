@@ -1401,6 +1401,39 @@ default_with(v) = @kernel function default_captures(x::V, s::Float64 = bump(x, v
     return s, t
 end
 
+# An array made by its type is new, and what it is made with is only read: a size,
+# here of no known type, and an array of numbers.
+const MADE_BY_TYPE = (:(Vector{Float64}(undef, n)), :(Vector{eltype(x)}(undef, n)),
+    :(Base.Array{Float64,1}(undef, n)), :(Array{Float64}(undef, (n,)...)), :(Vector(undef, n)),
+    :(BitVector(undef, n)), :(first(Vector{Float64}.(undef, (n, n)))), :(Vector{Float64}(x)))
+const READ_BY_TYPE = map(enumerate(MADE_BY_TYPE)) do (k, made)
+    helper = Symbol(:made_by_type_, k)
+    @eval @traceable function $helper(x, n)
+        y = $made
+        for i in eachindex(x)
+            y[i] = 2.0 * x[i]
+        end
+        y[1:1] .= 0.0
+        sum(y)
+    end
+    string(made) => @eval @kernel $(Symbol(:reads_by_type_, k))(x::V, n) = s::Float64 = $helper(x, n)
+end
+# But not where the new array holds an array it was given, or is a view of it.
+struct Sharing{T} <: AbstractVector{T}
+    entries::Vector{T}
+end
+Base.size(s::Sharing) = size(s.entries)
+Base.getindex(s::Sharing, i::Int) = s.entries[i]
+Base.setindex!(s::Sharing, v, i::Int) = (s.entries[i] = v)
+@traceable clears_entry(rows, n) = (y = Vector{Vector{Float64}}(rows); y[1][1] = 0.0; sum(y[1]) + n)
+@traceable clears_stored(x, n) = (y = Vector{Vector{Float64}}(undef, n); y[1] = x; y[1][1] = 0.0; sum(x))
+@traceable clears_shared(x, n) = (y = Sharing{Float64}(x); y[1] = 0.0; sum(x) + n)
+@traceable clears_renamed(x, n) = (Vector = Sharing; y = Vector{Float64}(x); y[1] = 0.0; sum(x) + n)
+@kernel by_entry(rows::Vector{V}, n) = s::Float64 = clears_entry(rows, n)
+@kernel by_stored(x::V, n) = s::Float64 = clears_stored(x, n)
+@kernel by_shared(x::V, n) = s::Float64 = clears_shared(x, n)
+@kernel by_renamed(x::V, n) = s::Float64 = clears_renamed(x, n)
+
 @testset "inputs stay as they are" begin
 
 @testset "however the call is written: $name" for (name, form) in FORMS
@@ -1962,6 +1995,18 @@ end
     # An array made for the one call that writes into it is that call's own.
     @test !occursin("_owned_copy", string(code_expr(prepare(made_for_one_call))))
     @test keeps(prepare(made_for_one_call), 13.0, x)
+end
+
+@testset "an array made by its type copies no size: $name" for (name, form) in FORMS
+    x = [0.5, 0.0, 0.5]
+    @testset "$made" for (made, k) in READ_BY_TYPE
+        @test !occursin("_owned_copy", string(code_expr(prepare(k))))
+        @test keeps(form(k), 1.0, x, 3)
+    end
+    @test keeps(form(by_entry), 3.0, [[3.0, 1.0], [4.0]], 2)
+    for k in (by_stored, by_shared, by_renamed)
+        @test keeps(form(k), k === by_stored ? 1.0 : 3.0, [3.0, 1.0], 2)
+    end
 end
 
 @kernel draws(rng::MersenneTwister, z::V) = begin

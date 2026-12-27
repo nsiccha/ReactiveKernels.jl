@@ -1834,8 +1834,11 @@ end
 # independent, so it is captured once as an appended constant), and compile
 # the resulting unbound program alongside its owned AD caches and tables.
 # Returns the rewritten statements too, which name the hidden operands.
-function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
-                        exemplars::Tuple)
+# Compiled once: for a kernel's own type this large function was compiled
+# again for every program, and what it calls does the work on the tables.
+Base.@nospecializeinfer function _ad_na_program(
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(active_selector),
+        @nospecialize(exemplars::Tuple))
     original = kernel
     expanded = kernel.f isa _SweptBody ? kernel.f.expanded : ()
     swept = kernel.f isa _SweptBody ? kernel.ast : nothing
@@ -1883,7 +1886,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     threw = seeded ? nothing : _ad_na_seed!(kernel, exemplars, record)
     recording === nothing || (recording.threw = threw)
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
-    length(ops) == length(caches) || throw(ArgumentError(
+    length(ops)::Int == length(caches)::Int || throw(ArgumentError(
         "AD preparation over a non-allocating kernel requires aligned " *
         "callables and cache tables; got $(length(ops)) callables and " *
         "$(length(caches)) caches"))
@@ -1927,11 +1930,12 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         # the cache table, so the backend owns and shadows it with them.
         slots = _PlateTapeSlot[]
         sites = _pr_marks()
+        steps = length(caches)::Int     # the closure's type must not name the table's
         function tape_slot(mark)
             slot = _PlateTapeSlot()
             push!(slots, slot)
             push!(sites.slots, mark.ordinal => slot)
-            Expr(:ref, _CACHES_ARG, length(caches) + length(slots))
+            Expr(:ref, _CACHES_ARG, steps + length(slots))
         end
         rewritten = first(_pr_inline_plate_programs(_extract_plate_programs(rewritten),
             (; constants = ad_constants, callables = ops),
@@ -2129,7 +2133,8 @@ end
 # unreached steps' buffer reuse is lost, and the warning names the error and
 # that cost. An interrupt is not the program's error: it is rethrown.
 # Returns what the program threw, as `Some(error)`, or `nothing`.
-function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple, record = nothing)
+Base.@nospecializeinfer function _ad_na_seed!(@nospecialize(kernel::NonAllocatingKernel),
+                                              @nospecialize(exemplars::Tuple), record = nothing)
     try
         _ad_exemplar_run!(kernel, exemplars, record)
         return nothing
@@ -2152,8 +2157,10 @@ function _ad_na_plate_region(node, call, declared)
     _plate_block(_inline_plate_program(call, declared), nothing, program.axes)
 end
 
-function _ad_kernel_call(kernel::NonAllocatingKernel, args::Tuple,
-                         ::Val{I}, splitting = nothing) where {I}
+# Compiled once, as the method for a `PreparedKernel` is.
+Base.@nospecializeinfer function _ad_kernel_call(
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(args::Tuple),
+        ::Val{I}, @nospecialize(splitting = nothing)) where {I}
     f, ad_caches, ad_constants, ad_callables, stmts, program =
         _ad_na_program(kernel, I, args)
     driver = _ad_na_cache_driver(kernel.cache_apply)

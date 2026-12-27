@@ -203,7 +203,7 @@ export PartitionLocalityError, PartitionSeparabilityError, partition_locality, p
     partition_footprints, partition_footprints_kernel, partition_separability,
     partition_plan, partition_plan_kernel
 export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
-export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan
+export value, value!, add!, plan, prepare, prepare_into, writes_directly, prepare_nonallocating, plate, scan, @plate, @scan
 export partial_evaluation
 export prepare_ad, prepare_workers, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
     ad_value_and_gradient_kernel, ad_value_and_pushforward_kernel,

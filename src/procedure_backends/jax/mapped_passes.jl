@@ -55,7 +55,7 @@ end
 function _sliced(w::Printer, scope::Scope, s::Repeat, carried)
     assigned = Set{Symbol}()
     _each(t -> assigned_in(t, assigned), s.body)
-    map(filter(n -> n in carried || !(n in assigned), _sliced_names(s.body))) do name
+    _vector(Sliced, filter(n -> n in carried || !(n in assigned), _sliced_names(s.body))) do name
         steps = _touching(s.body, name)
         at_index(t) = t isa Union{ReadSlice,ReplaceSlice} && t.array === name && t.index === s.index
         own = s.index !== nothing && !haskey(scope.own, name) && all(at_index ∘ first, steps) &&
@@ -97,22 +97,22 @@ function _after_replacing(refuse, name::Symbol, block, state::Symbol, adds::Bool
             continue
         else
             for inner in blocks(s)
-                any(t -> t isa ReplaceSlice, first.(_touching(inner, name))) && refuse(
+                _any_of(t -> first(t) isa ReplaceSlice, _touching(inner, name)) && refuse(
                     adds ? "adds to" : "replaces", " a slice of `", name, "` in a loop inside it, and not every step that touches `", name, "` uses the index of the loop")
                 _after_replacing(refuse, name, inner, state, adds)
             end
         end
-        state in assigned_in(s) && (state = PERHAPS)    # the index moved on
+        _symbol_in(state, assigned_in(s)) && (state = PERHAPS)    # the index moved on
     end
     state
 end
 
 # Whether a step in `block` reads the number of the pass, other than to take
 # or replace the pass's own slice of an array in `own`.
-_reads_number(block, index, own) = any(block) do s
+_reads_number(block, index, own) = _any_of(block) do s
     slices = s isa Union{ReadSlice,ReplaceSlice} && s.array in own
     (slices ? s isa ReplaceSlice && s.value === index : index in reads(s)) ||
-        any(inner -> _reads_number(inner, index, own), blocks(s))
+        _any_of(inner -> _reads_number(inner, index, own), blocks(s))
 end
 
 # The axis that slices along `dimension` are mapped over, the last one as -1;
@@ -152,21 +152,23 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
     _check_count!(w, out, indent, scope, s)
     arrays = _sliced(w, scope, s, carried)
     own = Symbol[a.name for a in arrays if a.own]
-    replacements = Dict(a.name => _replacement(w, scope, s, a) for a in arrays if a.written && !a.own)
+    replacements = Dict{Symbol,Tuple{ReplaceSlice,Bool}}(
+        a.name => _replacement(w, scope, s, a) for a in arrays if a.written && !a.own)
 
     # The first steps that only take the pass's own slices are the parameters
     # of the mapped function, and the last ones that only replace them its
     # results: `taken` and `given` have the name of the slice by array.
     stop, given = length(body), Dict{Symbol,Symbol}()
-    while stop >= 1 && body[stop] isa ReplaceSlice && !body[stop].add && body[stop].array in own && !haskey(given, body[stop].array)
-        given[body[stop].array] = body[stop].value
+    while stop >= 1 && body[stop] isa ReplaceSlice && !body[stop].add &&
+            _symbol_in(body[stop].array, own) && !_symbol_haskey(given, body[stop].array)
+        given[body[stop].array::Symbol] = body[stop].value
         stop -= 1
     end
     others(a::Sliced) = length(a.steps) - haskey(given, a.name)
     start, taken = 1, Dict{Symbol,Symbol}()
-    while start <= stop && body[start] isa ReadSlice && !(body[start].destination in values(taken)) &&
+    while start <= stop && body[start] isa ReadSlice && !_any_of(name -> name === body[start].destination, values(taken)) &&
             any(a -> a.own && a.name === body[start].array && others(a) == 1, arrays)
-        taken[body[start].array] = body[start].destination
+        taken[body[start].array::Symbol] = body[start].destination
         start += 1
     end
 
@@ -200,9 +202,9 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
     # The body, with the steps that became parameters and results numbered as if printed.
     _emit(out, indent, "def ", name, "(", join(parameters, ", "), "):")
     failing = w.failing
-    w.numbered += sum(t -> length(sites(t)), body[1:start-1]; init = 0)
+    w.numbered += _sum_of(t -> length(sites(t)), body[1:start-1])
     _print!(w, out, indent * TAB, inner, body[start:stop], only(live.inner)[start:stop], only(known.inner)[start:stop])
-    w.numbered += sum(t -> length(sites(t)), body[stop+1:end]; init = 0)
+    w.numbered += _sum_of(t -> length(sites(t)), body[stop+1:end])
     fails = w.failing > failing
     results, stacked, out_axes, after = String[], String[], Union{Nothing,Int}[], String[]
     for a in arrays

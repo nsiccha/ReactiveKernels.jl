@@ -115,16 +115,30 @@ function _into_operand(ctx, ex, k)
     Expr(:call, callee, args...)
 end
 
+# The buffered lowering records statements. The one-pass check only needs
+# operand types. Both read the same lexical scopes of the prepared program.
+_into_names(ctx::_FusedDecomposition) = ctx.argmap
+_into_names(types::Dict) = types
+function _into_record!(ctx::_FusedDecomposition, name, d)
+    ctx.argmap[name], ctx.argtypes[name] = _traced_value!(ctx, d)
+end
+_into_record!(types::Dict, name, T) = types[name] = T
+function _into_forget!(ctx::_FusedDecomposition, name)
+    delete!(ctx.argmap, name)
+    delete!(ctx.argtypes, name)
+end
+_into_forget!(types::Dict, name) = delete!(types, name)
+
 function _into_bind!(ctx, stmt, k, locals = nothing)
     Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || return false
     name = stmt.args[1]
     name in (_CONSTANTS_ARG, _CALLABLES_ARG) && return false
     # The native emitter gives each let fresh names. A pass that shadows or
     # changes an outer binding keeps Julia's ordinary lexical evaluation.
-    locals !== nothing && haskey(ctx.argmap, name) && return false
+    locals !== nothing && haskey(_into_names(ctx), name) && return false
     d = _into_expression!(ctx, stmt.args[2], k, locals)
     d === nothing && return false
-    ctx.argmap[name], ctx.argtypes[name] = _traced_value!(ctx, d)
+    _into_record!(ctx, name, d)
     locals === nothing || push!(locals, name)
     true
 end
@@ -138,8 +152,7 @@ function _into_expression!(ctx, ex, k, locals = nothing)
         end
         d = _into_expression!(ctx, body, k, names)
         for name in names
-            delete!(ctx.argmap, name)
-            delete!(ctx.argtypes, name)
+            _into_forget!(ctx, name)
         end
         return d
     elseif Meta.isexpr(ex, :block) && !isempty(ex.args)
@@ -148,6 +161,10 @@ function _into_expression!(ctx, ex, k, locals = nothing)
         end
         return _into_expression!(ctx, last(ex.args), k, locals)
     end
+    _into_term(ctx, ex, k)
+end
+
+function _into_term(ctx::_FusedDecomposition, ex, k)
     operand = _into_operand(ctx, ex, k)
     operand === nothing ? nothing : _decompose(ctx, operand, false)
 end
@@ -163,6 +180,68 @@ function _into_direct_operand_type(T::Type{<:Base.Broadcast.Broadcasted})
 end
 _into_direct_result(T) = false
 _into_direct_result(::Type{<:_IntoBroadcast{B}}) where {B} = _into_direct_operand_type(B)
+
+# Deferring the last broadcast says nothing about work before it. Follow the
+# bindings in the prepared body, permitting scalar arithmetic and lazy broadcast
+# construction, but no eager array calls (even scalar reductions such as sum).
+function _into_term(types::Dict, ex, k)
+    ex isa Symbol && return get(types, ex, nothing)
+    ex isa _NativeBroadcastNumber && return typeof(ex)
+    slot = _constant_slot(ex)
+    slot === nothing || return 1 <= slot <= length(k.constants) ? typeof(k.constants[slot]) : nothing
+    Meta.isexpr(ex, :call) && !isempty(ex.args) || return nothing
+    f = _into_callee(first(ex.args), k)
+    if f === _IntoBroadcast && length(ex.args) == 3 && ex.args[3] isa Type
+        B = _into_expression!(types, ex.args[2], k)
+        B isa DataType && B <: Base.Broadcast.Broadcasted || return nothing
+        return _IntoBroadcast{B,ex.args[3]}
+    end
+    lazy = f === _native_broadcasted
+    lazy || any(g -> g === f, (+, -, *, /, min, max)) || return nothing
+    args = Any[]
+    if lazy
+        length(ex.args) >= 3 || return nothing
+        op = _into_callee(ex.args[2], k)
+        op isa _NativeBroadcastArithmetic || return nothing
+        push!(args, typeof(op))
+    end
+    for arg in @view ex.args[(lazy ? 3 : 2):end]
+        T = _into_expression!(types, arg, k)
+        T === nothing && return nothing
+        (lazy ? _into_direct_operand_type(T) : T <: _NativeBroadcastNumber) || return nothing
+        push!(args, T)
+    end
+    _static_type(f, args...)
+end
+
+function _into_callee(ex, k)
+    slot = _callable_slot(ex)
+    slot === nothing || 1 <= slot <= length(k.callables) || return nothing
+    _nonalloc_callee(ex, k.callables)
+end
+
+_into_type_check(stmt) = Meta.isexpr(stmt, :call) && length(stmt.args) >= 2 &&
+    stmt.args[1] == GlobalRef(@__MODULE__, :_input_check) &&
+    stmt.args[2] isa QuoteNode && _authored_check(stmt.args[2].value) &&
+    all(a -> a isa Symbol, @view stmt.args[3:end])
+
+# Match the guards in _write_result! for a disjoint Array of the result
+# element type. A typed assignment must also preserve the array Julia would
+# allocate and be safe to perform directly into caller-visible storage.
+_into_single_broadcast(result) = false
+function _into_single_broadcast(::Type{_IntoBroadcast{B,D}}) where
+        {N,B<:Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}},D}
+    N != 0 && _into_direct_operand_type(B) || return false
+    ready = _static_type(Base.Broadcast.instantiate, B)
+    isconcretetype(ready) || return false
+    E = _static_type(Base.Broadcast.combine_eltypes, fieldtype(ready, :f), fieldtype(ready, :args))
+    E isa DataType && Base.isType(E) || return false
+    T = only(E.parameters)
+    isconcretetype(T) && T <: _NativeBroadcastNumber || return false
+    D === Any && return true
+    _cell_broadcast_tree_eltype(ready, _task_world(), Any[]) !== nothing &&
+        _into_declared_compatible(ready, T, D)
+end
 
 # Whether `stmt` checks inputs (`_input_check_call`) and reads nothing else.
 _into_input_check(stmt, ctx) = Meta.isexpr(stmt, :call) &&
@@ -216,7 +295,21 @@ function _into_joined(ctx, constants, ports, S, result)
     _IntoJoined{S,last(steps).T,typeof(f)}(f, ast)
 end
 
-function _into_lowering(k, direct, types, cache_apply)
+_into_input!(types::Dict, name, T) = types[name] = T
+function _into_input!(ctx::_FusedDecomposition, name, T)
+    ctx.argmap[name], ctx.argtypes[name] = name, T
+end
+
+# The existing writer runs input checks before doing any work. A custom
+# check can itself traverse an array, so only type checks prove one pass.
+_into_check!(::Dict, stmt) = _into_type_check(stmt)
+function _into_check!(ctx::_FusedDecomposition, stmt)
+    _into_input_check(stmt, ctx) || return false
+    push!(ctx.stmts, stmt)
+    true
+end
+
+function _into_body!(ctx, k, types)
     all(T -> isconcretetype(T) && T <: _IntoNumeric, types) || return nothing
     ast = k.ast
     Meta.isexpr(ast, :function, 2) || return nothing
@@ -225,21 +318,23 @@ function _into_lowering(k, direct, types, cache_apply)
         signature.args[1:2] == [_CONSTANTS_ARG, _CALLABLES_ARG] || return nothing
     Meta.isexpr(body, :block) && !isempty(body.args) &&
         Meta.isexpr(last(body.args), :return, 1) || return nothing
-    ports = signature.args[3:end]
-    ctx = _FusedDecomposition(@__MODULE__, Dict{Symbol,Any}(), Dict{Symbol,Any}(),
-        Any[], Any[], Any[], 0, cache_apply)
-    for (port, T) in zip(ports, types)
+    for (port, T) in zip(signature.args[3:end], types)
         name = Meta.isexpr(port, :(::), 2) ? port.args[1] : port
         name isa Symbol || return nothing
         name in (_TABLES_ARG, _CACHES_ARG, _CACHE_APPLY_ARG) && return nothing
-        ctx.argmap[name], ctx.argtypes[name] = name, T
+        _into_input!(ctx, name, T)
     end
     for stmt in @view body.args[1:end-1]
         stmt isa LineNumberNode && continue
-        # A check of the inputs runs before anything is computed, as it is.
-        _into_input_check(stmt, ctx) ? push!(ctx.stmts, stmt) : _into_bind!(ctx, stmt, k) || return nothing
+        _into_check!(ctx, stmt) || _into_bind!(ctx, stmt, k) || return nothing
     end
-    d = _into_expression!(ctx, only(last(body.args).args), k)
+    _into_expression!(ctx, only(last(body.args).args), k)
+end
+
+function _into_lowering(k, direct, types, cache_apply)
+    ctx = _FusedDecomposition(@__MODULE__, Dict{Symbol,Any}(), Dict{Symbol,Any}(),
+        Any[], Any[], Any[], 0, cache_apply)
+    d = _into_body!(ctx, k, types)
     d === nothing && return nothing
     result, T = d
     isempty(ctx.caches) && return nothing
@@ -248,6 +343,7 @@ function _into_lowering(k, direct, types, cache_apply)
        _into_direct_result(Base.promote_op(direct, types...))
         return nothing
     end
+    ports = k.ast.args[1].args[3:end]
     S = Tuple{types...}
     joined = _into_joined(ctx, k.constants, ports, S, result)
     joined === nothing || return joined
@@ -264,7 +360,24 @@ struct _IntoWriter{K,B,S,J}
     bound::B
     scratch::S
     joined::J
+    direct::Bool
 end
+
+"""
+    writes_directly(write!) -> Bool
+
+Can the writer returned by [`prepare_into`](@ref) fill one dense `Array` in
+one pass, without an intermediate array or a final copy? The answer uses the
+prepared program and concrete input types. It never runs the kernel.
+
+Supply all inputs explicitly with the prepared types and use a disjoint
+destination with the result's axes and element type. The guarantee applies
+to ordinary Julia calls outside automatic differentiation. A `false` answer
+means there is no guarantee, including for batched readers. A writer that
+reuses private buffers can allocate zero bytes and still copy its result.
+"""
+writes_directly(w::_IntoWriter) = w.direct
+writes_directly(w::_KernelSignatureCallable{<:_IntoWriter}) = writes_directly(w.target)
 
 """
     prepare_into(spec, exemplars...; kwargs...)
@@ -280,6 +393,7 @@ A terminal native array broadcast can fill the destination directly. With
 MutatingFunctions loaded and concrete input types from exemplars or declared
 ports, linked broadcasts of plain arithmetic on floating-point vectors
 can run in one loop directly into a dense vector of the result type.
+Use [`writes_directly`](@ref) to check for a one-pass write at preparation.
 Other straight-line dense numerical recipes can reuse private buffers
 before copying the result. Other recipes evaluate once and copy.
 Array elements are copied shallowly, as with `copyto!`. A call that throws
@@ -336,8 +450,13 @@ function _prepare_into(k::PreparedKernel, bound, exemplars)
     # A joined writer already handles the direct write. Its fallback needs
     # the complete ordinary result, including for a destination whose copyto!
     # accepts an array but cannot store individual broadcast entries.
-    lowering isa _IntoJoined && return _IntoWriter(k, bound, nothing, lowering)
-    _IntoWriter(direct, bound, lowering, nothing)
+    if lowering isa _IntoJoined
+        checks = all(s -> !Meta.isexpr(s, :call) || _into_type_check(s), k.ast.args[2].args)
+        return _IntoWriter(k, bound, nothing, lowering, checks)
+    end
+    single = lowering === nothing && direct !== k &&
+        _into_single_broadcast(_into_body!(Dict{Symbol,Any}(), direct, types))
+    _IntoWriter(direct, bound, lowering, nothing, single)
 end
 
 @inline function (callable::_KernelSignatureCallable{<:_IntoWriter})(
@@ -457,7 +576,11 @@ end
     D === Any && return true
     dst isa _IntoDense && dst isa StridedArray{<:_NativeBroadcastNumber} || return false
     _cell_broadcast_composable(ready) || return false
-    result = _promote_op(similar, typeof(ready), Type{T})
+    _into_declared_compatible(typeof(ready), T, D)
+end
+
+@inline function _into_declared_compatible(ready, ::Type{T}, ::Type{D}) where {T,D}
+    result = _promote_op(similar, ready, Type{T})
     isconcretetype(result) && result <: D
 end
 
@@ -546,6 +669,9 @@ mutable struct _IntoBatchWriter{K}
     reader::K
     @atomic busy::Bool
 end
+
+writes_directly(::_IntoBatchWriter) = false
+writes_directly(::_KernelSignatureCallable{<:_IntoBatchWriter}) = false
 
 _into_batch_writer(k) = _IntoBatchWriter(k, copy(k), false)
 prepare_into(k::GraphReplicatedKernel) = _into_batch_writer(_borrowed_batch(k))

@@ -129,9 +129,10 @@ end
 # The parts of a Python condition that all hold where it does. Each is parsed
 # on its own: one that has no spelling in Julia (`a if c else b`) hides none
 # of the others.
-function _jax_conjuncts(code::AbstractString)
+_jax_conjuncts(code::AbstractString) = _jax_conjuncts(String(code))
+function _jax_conjuncts(code::String)
     prefix = "jnp.logical_and("
-    startswith(code, prefix) && endswith(code, ")") && !occursin('\\', code) || return [String(code)]
+    startswith(code, prefix) && endswith(code, ")") && !occursin('\\', code) || return String[code]
     inner = code[nextind(code, lastindex(prefix)):prevind(code, lastindex(code))]
     depth, quoted, comma = 0, false, 0
     for (i, c) in pairs(inner)
@@ -139,15 +140,16 @@ function _jax_conjuncts(code::AbstractString)
         quoted && continue
         depth += c in "([{" ? 1 : c in ")]}" ? -1 : 0
         # The closing parenthesis is not the one that `prefix` opened.
-        depth < 0 && return [String(code)]
+        depth < 0 && return String[code]
         c == ',' && depth == 0 && comma == 0 && (comma = i)
     end
-    comma == 0 && return [String(code)]
-    [_jax_conjuncts(inner[1:prevind(inner, comma)]); _jax_conjuncts(lstrip(inner[nextind(inner, comma):end]))]
+    comma == 0 && return String[code]
+    append!(_jax_conjuncts(inner[1:prevind(inner, comma)])::Vector{String},
+            _jax_conjuncts(String(lstrip(inner[nextind(inner, comma):end])))::Vector{String})
 end
 # A parsed integer `x + 2`, `x - 2` or `x` as the term `x` and its literal offset.
 function _jax_integer_offset(ex)
-    Meta.isexpr(ex, :call, 3) && ex.args[1] in (:+, :-) && ex.args[3] isa Int || return ex, 0
+    Meta.isexpr(ex, :call, 3) && _symbol_in(ex.args[1], (:+, :-)) && ex.args[3] isa Int || return ex, 0
     ex.args[2], ex.args[1] === :+ ? ex.args[3] : -ex.args[3]
 end
 # The greatest literal the integer `term` is known to reach where the parsed
@@ -172,7 +174,7 @@ function _jax_integer_floor(condition, term, known; holds::Bool = true)
     holds || (f = get(_JAX_NEGATED_COMPARISON, f, f === :(==) ? :(!=) : f === :(!=) ? :(==) : :none))
     c = b - offset
     f === :(!=) && return known == c ? c + 1 : known
-    bound = f in (:>=, :(==)) ? c : f === :> ? c + 1 : return known
+    bound = _symbol_in(f, (:>=, :(==))) ? c : f === :> ? c + 1 : return known
     known === nothing ? bound : max(known, bound)
 end
 

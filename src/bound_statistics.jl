@@ -1209,7 +1209,7 @@ function _ls_read_operand(p::Plan, v::Value, dataonly, guarded, seen, depth)
     source === nothing && return _LSLive(id, v)
     names, source = source
     length(names) == length(r.inputs) || return _LSLive(id, v)
-    env = Dict{Symbol,Any}(zip(names, r.inputs))
+    env = _named_values(names, r.inputs)
     # A named projection of a live vector (`beta1 = beta[1]`) is a live number
     # of its own. Read as a position of its owner (`_ls_expr`) its recipe would
     # be a producer of the location, which the statistics arm drops, and the
