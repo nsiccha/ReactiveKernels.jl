@@ -41,6 +41,8 @@ const CASES = [
     (:loop_left,       :(s = 0.0; for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end; s), nothing, nothing),
     (:loop_left_three, :(s = 0.0; for v in x, u in (v = v + 1.0; 1:2), w in (v = v * 2.0; 1:2); v += u; s += v * w; end; s), nothing, nothing),
     (:loop_left_break, :(s = 0.0; for v in x, u in (v = v + 1.0; 1:3); v += u; v > 5.5 && break; s += v; end; s), nothing, nothing),
+    (:loop_break,      :(s = 0.0; for v in x, u in 1:3; v * u > 5.5 && break; s += v * u; end; s), nothing, nothing),
+    (:loop_break_or,   :(s = 0.0; for v in x, u in 1:3; v * u < 5.5 || (s = -s; break); s += v * u; end; s), nothing, nothing),
     (:loop_left_end,   :(s = 0.0; for v in x, u in 1:(v = v + 1.0; 2); v += 1.0; s += v * u; end; s), nothing, nothing),
     (:loop_left_pair,  :(s = 0.0; for (a, c) in zip(x, b), u in (a = a + c; 1:2); a += u; s += a * c; end; s), nothing, nothing),
     (:loop_left_index, :(s = 0.0; for i in 1:2, u in (i = 3 - i; 1:2); s += x[i] * u; i = 1; s += x[i]; end; s), nothing, nothing),
