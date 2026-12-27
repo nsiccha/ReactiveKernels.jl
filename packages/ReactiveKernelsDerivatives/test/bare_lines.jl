@@ -286,7 +286,8 @@ end
 # Packages have methods for Julia's functions that need an object of their own, as StructArrays has `similar(::Type{<:StructArray}, dims)` beside StaticArrays, and
 # Julia's `sum` may call `similar`. All of them count beside a line whose module is not known, so nearly every plate and `scan` was refused. One module here
 # stands for the package with the types, and another for an extension with methods for them.
-const HAS_THE_TYPES, EXTENDS_IT = (only(filter(m -> nameof(m) === name, Base.loaded_modules_array())) for name in (:LogExpFunctions, :MutatingFunctions))
+import LogExpFunctions, MutatingFunctions
+const HAS_THE_TYPES, EXTENDS_IT = LogExpFunctions, MutatingFunctions
 Core.eval(HAS_THE_TYPES, :(module BesideTheKernel
     struct Theirs{T} <: AbstractVector{T}
         v::Vector{T}

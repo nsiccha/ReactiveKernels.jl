@@ -379,7 +379,8 @@ end
 # A method that needs an object of a package does not run where the kernel has nothing of that package. For ZipFile's `write(::Writer, ::SubArray)`, which comes
 # with some of the example models, the gradient of a hidden Markov model copied its columns in every pass. One module here stands for the package with the
 # types, and one for an extension with methods for them. Nothing in Julia calls `bitreverse` with an array, so no code has to be compiled anew.
-const HAS_THE_TYPES, EXTENDS_IT = (only(filter(m -> nameof(m) === name, Base.loaded_modules_array())) for name in (:LogExpFunctions, :MutatingFunctions))
+import LogExpFunctions, MutatingFunctions
+const HAS_THE_TYPES, EXTENDS_IT = LogExpFunctions, MutatingFunctions
 Core.eval(HAS_THE_TYPES, :(module OfAnotherPackage; abstract type Kind end; struct Writer <: Kind; level::Int; end; abstract type Tracer <: Real end; ours(x) = x; end))
 struct OfThisFile <: HAS_THE_TYPES.OfAnotherPackage.Kind end
 function views_beside(kernel, package, method)
