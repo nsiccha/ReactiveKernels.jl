@@ -221,14 +221,16 @@ _makes_arrays(ex) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(e
 # A call that may make an array out of numbers alone, as `(function, arguments...)`
 # for `ProceduresDevice.made`; `nothing` for any other expression. A name decides
 # only that `made` is asked: it gets the function the name has at that place.
-_may_make_array(name) = name in (:zeros, :ones, :fill, :vcat, :hcat, :hvcat, :_native_vcat, :_native_hcat, :_native_hvcat,
+_may_make_array(name) = name in (:zeros, :ones, :fill, :vect, :vcat, :hcat, :hvcat, :_native_vcat, :_native_hcat, :_native_hvcat,
     :_native_broadcast_materialize, :_plate_similar_output, :_scan_similar_output)
 function _made_call(ex)
     ex isa Expr && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
     ex.head === :vect && return (GlobalRef(Base, :vect), ex.args...)
     ex.head === :ref && _names_number_type(ex.args[1]) && return (GlobalRef(Base, :getindex), ex.args...)
-    ex.head === :call && (_may_make_array(_last_name(ex.args[1])) || _makes_undefined(ex)) ? Tuple(ex.args) : nothing
+    ex.head === :call && (_may_make_array(_last_name(ex.args[1])) || _makes_undefined(ex) || _makes_typed(ex)) ? Tuple(ex.args) : nothing
 end
+# `getindex(Float64, a, b)`, the call that `Float64[a, b]` is.
+_makes_typed(ex) = length(ex.args) >= 2 && _last_name(ex.args[1]) === :getindex && _names_number_type(ex.args[2])
 # `Vector{Float64}(undef, n)`
 _makes_undefined(ex) = length(ex.args) >= 2 && Meta.isexpr(ex.args[1], :curly) &&
     _last_name(ex.args[1].args[1]) in (:Vector, :Matrix, :Array) && _last_name(ex.args[2]) === :undef

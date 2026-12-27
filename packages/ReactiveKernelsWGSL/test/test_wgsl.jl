@@ -1242,6 +1242,34 @@ end
     @test_throws "the method of `wgsl_only_vectors` for Vector{Float64} cannot take" wgsl_source(wgsl_calls_only_vectors, x)
 end
 
+# `[a, b]` and `Float64[a, b]` as the calls that Julia makes of them, which generated code
+# may write: in a kernel, in a plate and in a function. The shader is the same.
+@traceable wgsl_pair_listed(x) = [x[1], x[2]] .* Float64[x[2], 3]
+@traceable wgsl_pair_called(x) = Base.vect(x[1], x[2]) .* getindex(Float64, x[2], 3)
+@kernel wgsl_list_literals(x::Vector{Float64}) = begin
+    out = [x[1], 2]
+    typed = Float64[x[1], 2]
+    cells = plate(1:2) do i
+        [x[i]]
+    end
+    joined = reduce(vcat, cells)
+    made = wgsl_pair_listed(x)
+end
+@kernel wgsl_list_calls(x::Vector{Float64}) = begin
+    out = Base.vect(x[1], 2)
+    typed = getindex(Float64, x[1], 2)
+    cells = plate(1:2) do i
+        Base.vect(x[i])
+    end
+    joined = reduce(vcat, cells)
+    made = wgsl_pair_called(x)
+end
+@testset "wgsl_source: a list of numbers written as a call" begin
+    x, want = [1.5, -2.0, 0.5], (:out, :typed, :joined, :made)
+    @test prepare(wgsl_list_calls; want)(x) == prepare(wgsl_list_literals; want)(x)
+    @test wgsl_source(wgsl_list_calls, x; want).shader == wgsl_source(wgsl_list_literals, x; want).shader
+end
+
 # Julia's own reductions with one of an expression inside.
 @traceable wgsl_three(x) = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
 @traceable wgsl_inner(v) = sum([v, 2v])

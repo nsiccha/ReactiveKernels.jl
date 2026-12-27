@@ -12,6 +12,12 @@ using Test
     w = Float64[a, n, 3] .+ [1.0, 2.0, a]
     out = sum(v) .* w
 end
+# The calls that `[a, n]` and `Float64[a, n, 3]` are, as generated code writes them.
+@kernel literal_calls(a::Float64, n::Int) = begin
+    v = Base.vect(a, n)
+    w = getindex(Float64, a, n, 3) .+ Base.vect(1.0, 2.0, a)
+    out = sum(v) .* w .+ sum(sum, plate(1:n) do i; Base.vect(a, i); end)
+end
 @kernel filled(a::Float64, n::Int) = begin
     v = zeros(n) .+ fill(a, n) .+ ones(n)
     at = fill(2, n)
@@ -32,6 +38,11 @@ end
         x .* fill(a, n)
     end
 end
+@kernel shadowed_calls(a::Float64, n::Int) = begin
+    out = let vect = (value, times) -> value * times, Float64 = [a, 1.0, 2.0]
+        [a, 1.0] .* vect(a, n) .+ getindex(Float64, 2)
+    end
+end
 @kernel sized(a::Float64, n::Int) = begin
     out = zeros(n) .+ a
 end
@@ -40,7 +51,8 @@ method(name, kernel) = Procedure(name; inputs = [:a => Float64, :n => Int], outp
 @noinline bytes_with(f::F, inputs) where {F} = @allocated f(inputs...)
 
 @testset "arrays made from numbers: $name" for (name, kernel) in
-        ((:literal, literal), (:filled, filled), (:matrices, matrices), (:joined, joined), (:shadowed, shadowed))
+        ((:literal, literal), (:literal_calls, literal_calls), (:filled, filled), (:matrices, matrices), (:joined, joined),
+         (:shadowed, shadowed), (:shadowed_calls, shadowed_calls))
     held, native = prepare_nonallocating(method(name, kernel)), prepare(kernel; want = :out)
     for given in ((1.5, 3), (-0.5, 1))
         @test isequal(collect(held(given...)), native(given...))
