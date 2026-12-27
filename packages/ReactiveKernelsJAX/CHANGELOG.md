@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.5
+
+- **Fixed, wrong results.** Re-export modules that apply a function to a
+  vector of arrays or use `pi` next to `Float32` data. A dotted call,
+  `sum(f, rows)` or `count(f, rows)` gives `f` each whole row, including a
+  matrix. Vector literals keep the lengths of unequal rows. For example,
+  `sum(a -> sum(a)^2, rows)` squares each row sum once.
+- Helpers, tuple fields and mixed literals such as `[pi, 1f0]` preserve
+  single precision where Julia does. Export raises `JAXEmissionError`
+  for arrays of irrational constants and for some branches and generator
+  reductions that would lose the distinction between `pi` and `Float64(pi)`.
+  Write a generator directly in its reduction instead of passing it to a
+  helper that reduces it.
+- In `prepare_data`, a store into `rows = [x[i:i+1] for i in 1:3]` can
+  update a copied slice even when its source overlaps another slice.
+  Views and repeated references to one array can still share storage.
+  A JAX loop that replaces a fixed array with a literal slice of a
+  different known size now fails at export.
+- Export reuses the analysis of helpers that write their arguments when
+  several paths through a chain of calls reach the same helper.
+
 ## 0.1.4
 
 - `jax_source` translates a helper that writes an array it is given and returns the

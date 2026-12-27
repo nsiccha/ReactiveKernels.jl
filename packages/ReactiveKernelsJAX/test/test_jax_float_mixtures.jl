@@ -75,6 +75,26 @@ end
 @case "pi beside the input" a * pi + x[1]
 @case "the type of pi" (pi isa Float64 ? a : 2a) + (Float64(pi) isa Float64 ? 0.1 : 0.2) * x[1]
 
+# Keep pi distinct from Float64(pi) when the same helper sees both in
+# one module. The factor and the product each round in single precision.
+@traceable scale_by(c, v) = c * v
+@traceable scale_by_keyword(v; c = pi) = c * v
+@traceable by_argument(x) = scale_by(pi, x[1]) + scale_by(Float64(pi), x[1])
+@traceable by_keyword(x) = scale_by_keyword(x[1]; c = pi) + scale_by_keyword(x[1]; c = Float64(pi))
+@traceable by_field(x) = begin t = (pi, 1.0f0); t[1] * x[1] end
+@traceable by_vector(x) = begin v = [pi, 1.0f0]; v[1] * x[1] end
+for f in (:by_argument, :by_keyword, :by_field, :by_vector)
+    k = @eval @kernel $(Symbol(:mixed_, f))(a::Float64, x::Singles) = begin
+        s = $f(x)
+        total = a * s
+        return total
+    end
+    for data in ((), (:x,))
+        push!(CASES, (; name = "$f, $data", kernel = k, args = (0.7, X),
+                      have = (:a, :x), data, want = :total, grad = true))
+    end
+end
+
 # A value that changes from `Float32` to `Float64` in a loop or in one arm of a branch: JAX refuses
 # two types there.
 @traceable function halved(x)
@@ -154,6 +174,23 @@ end
 
 @testset "a Float64 number beside a Float32 value" begin
     rk_jax_test_cases(MixedFloats.CASES)
+end
+
+@traceable filled_constant(x) = fill(pi, 2)[1] * x[1]
+@traceable single_constant(x) = [pi][1] * x[1]
+@traceable starting_constant(x) = sum(q for q in x; init = pi)
+@traceable chosen_constant(x) = ifelse(x[1] > 0, pi, 1.0) * x[1]
+@testset "irrational constants that lose their type" begin
+    for f in (:filled_constant, :single_constant, :starting_constant, :chosen_constant)
+        k = @eval @kernel $(Symbol(:mixed_, f))(a::Float64, x::Vector{Float32}) = begin
+            s = $f(x)
+            total = a * s
+            return total
+        end
+        for data in ((), (:x,))
+            @test_throws JAXEmissionError jax_source(k; have = (:a, :x), want = :total, data)
+        end
+    end
 end
 
 mixed_doubles = @kernel mixed_doubles(a::Float64, y::Vector{Float64}, n::Int) = begin

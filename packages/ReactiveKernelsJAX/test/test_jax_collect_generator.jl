@@ -9,6 +9,21 @@ module JAXCollectGeneratorTests
 using ReactiveKernels, Test
 include("jax_python.jl")
 
+# A helper sees the iterator itself. Sending it to np.sum fails when
+# prepare_data runs, even though a direct sum over a generator works.
+@traceable total_of(g) = sum(g)
+@traceable indirect_sum(x) = total_of(q * 2 for q in x)
+@kernel generator_argument(t::Float64, x::Vector{Float64}) = begin
+    s = indirect_sum(x)
+    total = t * s
+    return total
+end
+@testset "a generator passed to a reduction helper" begin
+    for data in ((), (:x,))
+        @test_throws JAXEmissionError jax_source(generator_argument; have = (:t, :x), want = :total, data)
+    end
+end
+
 @kernel jcg_collect(x::Vector{Float64}) = begin
     s = collect((x[j]^2 for j in eachindex(x)))
     total = sum(s)
