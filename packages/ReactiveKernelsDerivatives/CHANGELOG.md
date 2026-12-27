@@ -262,6 +262,18 @@
   `evalpoly(::Float64, ::Tuple)` in an `exp`, or one that a product of matrices runs. The gradient
   can use such a function where your kernel does not name it. The value or the slope can then be
   wrong without an error.
+- **Limit:** in a loop, the gradient reads a column or a block of a matrix through a view, where your kernel makes a copy. The
+  copy stays beside a method of yours that would run for only one of the two, but some such methods are missed for a block:
+  - your `sum` or `logsumexp` of a matrix with `dims`, in `sum(A[:, j:j]; dims = 1)` or `logsumexp(A[:, j:j]; dims = 1)` over
+    data `A`: your kernel runs it, and the gradient does not;
+  - your `logsumexp` of a view of a matrix with `dims`, in `logsumexp(A[:, j:j]; dims = 1)`: the gradient runs it, and your
+    kernel does not. So it is with a method written for `Core.kwcall` itself, for `sum` or `logsumexp` of such a view. Both
+    are missed on Julia 1.10, and seen on 1.12;
+  - your method for a function that a library calls by itself: `mul!`, for matrices or for a view of one, in `A * A[:, j:j]`
+    over data `A`, or `LogExpFunctions._logsumexp` for a view in the calls above.
+
+  The value and the slope can then be wrong without an error. This was tried on Julia 1.10 and 1.12. The package has not been
+  tried on 1.11 with such methods; the search there leaves out the same ones as on 1.10.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written
