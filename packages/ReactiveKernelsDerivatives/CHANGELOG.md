@@ -513,7 +513,7 @@
 - **Limit:** the gradient has a plain matrix where Julia keeps the type of a `Symmetric` in arithmetic, as in `2.0 * S`, `S + S`,
   `-S` and `S + I`, and that of a triangle or a `Diagonal` in a sum of two. If your kernel asks for the type, as in
   `K isa Symmetric`, or has a method of yours for it, value and slope can be wrong without an error: one kernel gave 1800
-  for 18. `(D + D) * y` of a `Diagonal` `D` gives `NaN` in the other rows too where an entry of `y` is infinite.
+  for 18. `(D + D) * y` of a `Diagonal` `D` gives `NaN` in the other rows where an entry of `y` is infinite.
 - `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` along an axis of a
   `Symmetric`, a `Diagonal` or a triangle is refused where Julia has none.
 - `cholesky` takes a `Diagonal`, also inside `Symmetric` or `Hermitian`, with solves, `logdet`,

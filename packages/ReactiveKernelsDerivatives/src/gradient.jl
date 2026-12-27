@@ -60,8 +60,9 @@ order. `sum` of an array adds in another order, so the last digits of the value 
 differ from the kernel's. Where the terms cancel, these are the last digits of the
 terms, not of their sum, and where a part of the sum overflows, the order decides
 between `Inf` and a finite number. In 32 bits it is more than the last digits for a long
-array: a million times `0.1f0` is 1 % off, in the value and in the slope, and random
-numbers 7e-6. With `sum(Float64, x)` the value is right, and the slope is as far off.
+array: a million times `0.1f0` is 1 % off, in the value and in the slope, and the sum of
+a million numbers from `rand(Float32)` is typically 1e-5 off, and up to 4.5e-5 in 2,000
+draws. With `sum(Float64, x)` the value is right, and the slope is as far off.
 
 A number that a loop or a `scan` carries has one type in every pass. Where it starts as
 an `Int` and a pass makes a `Float64` of it, as `s = 0` in a sum, it is a `Float64` from
