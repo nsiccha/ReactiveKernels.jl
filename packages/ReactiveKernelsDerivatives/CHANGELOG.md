@@ -449,7 +449,7 @@
   `maximum(c)` over the columns `c` of a matrix beside another term with `c`, as in `dot(c, a) + maximum(c)`, also without a kernel,
   and can crash (snag `registered-enzym-b182d925`). Enzyme's `dogfood` line does not in the cases tried, and on Julia 1.10 both are right.
   The gradient of this package is right on both.
-- On Julia 1.12 and later `only(x)` of a number that the gradient flows through is refused, since Julia puts the number into a
+- On Julia 1.11 and later `only(x)` of a number that the gradient flows through is refused, since Julia puts the number into a
   tuple there. Write `x` instead.
 - On Julia 1.10 and 1.11 a call with dots, and a `sum(f, x)`, can be refused in a session in
   which `f` had a result of unknown type before and was changed since. A new session takes it.
