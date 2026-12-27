@@ -113,6 +113,51 @@ end
     end
 end
 
+# `map` over an empty vector calls its function for no element, whose inner reduction
+# would raise for an empty `u`. With an element in `x` that reduction does raise.
+module EmptyMaps
+using ReactiveKernels
+@kernel numbers(x::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum(map(v -> sum(w * v for w in u), x))
+    return total
+end
+@kernel several(x::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum(map((v, k) -> maximum(w * v for w in u) + k, 2 .* x, eachindex(x)))
+    return total
+end
+@kernel block(x::Vector{Float64}, u::Vector{Float64}) = begin
+    y = map(x) do v
+        s = sum(w * v for w in u)
+        s^2
+    end
+    total = sum(y)
+    return total
+end
+@kernel arrays(x::Vector{Float64}, u::Vector{Float64}) = begin
+    y = map(v -> u .* sum(w * v for w in u), x)
+    total = 0.5 * length(y)
+    return total
+end
+@kernel comprehension(x::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum([sum(w * v for w in u) for v in x])
+    return total
+end
+end
+
+@testset "jax_source: map over an empty vector: $name" for name in (:numbers, :several, :block, :arrays, :comprehension)
+    kernel = getfield(EmptyMaps, name)
+    native, src = prepare(kernel; have = (:x, :u), want = :total), jax_source(kernel; have = (:x, :u), want = :total)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for args in ((Float64[], Float64[]), (Float64[], [1.0, 2.0]), ([0.5, -2.0], [1.0, 2.0, 3.0]))
+            @test rk_jax_evaluate(src, "kernel", args).value ≈ native(args...) atol = 1e-14
+        end
+        @test_throws Exception native([1.0], Float64[])
+        @test_throws "reducing over an empty collection" rk_jax_evaluate(src, "kernel", ([1.0], Float64[]))
+    end
+end
+
 @testset "jax_source: a helper gathers members of mixed length in a plate cell" begin
     have = (:bias, :rows, :weights, :y)
     native = prepare(jcg_members; have, want = :total)

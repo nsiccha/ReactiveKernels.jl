@@ -6,6 +6,9 @@
   `compile_helper`, such as `sum(2v for v in x)` and `[v * s for v in x]`. It refused
   them all. As in an `@kernel`, a filtered comprehension such as `[v for v in x if v > 0]`
   is still refused: its length depends on the values. Requires ReactiveKernels 0.2.400.
+- **Fixed:** in an exported module, `map(f, x)` over an empty vector gives an empty
+  vector, as in Julia and in a comprehension. It raised an error where `f` reduces
+  another empty vector, as in `sum(map(v -> sum(w * v for w in x), x))`.
 
 ## 0.1.5
 

@@ -3411,7 +3411,22 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
     end
     fn = _jax_element_callable!(ctx, inner, hint, params_code, result.code)
     active === nothing || (fn = _jax_slots_active_cell(ctx, _py_atom(fn), params_code))
-    v = _PyVal(mapped(_jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")"), T, false, axis)
+    # Julia calls the function for no element of an empty vector. `jax.vmap` traces it then
+    # too, and a check in it can raise: an empty vector maps to no values, as in a
+    # comprehension (`_jax_collection_values`). Arrays keep their width where nothing raises.
+    unmapped = isempty(selected) && active === nothing && !repeating && isempty(axis) && E isa Type &&
+        (E <: Number || (_jax_element_array(E) || _jax_element_record(E)) &&
+                        any(line -> startswith(lstrip(line), "raise "), inner.lines))
+    if unmapped
+        rows = _jax_bind!(ctx, :collection, first(collections))
+        args_code[1] = rows.code
+        entries = eltype(rows.T)
+        stored = _jax_is_tuple(entries) ? first(_jax_record_leaf(rows.code, entries)) : rows.code
+    end
+    call = _jax_mapper(ctx) * "(" * fn * options * ")(" * join(args_code, ", ") * ")"
+    unmapped && (call = _jax_unless_empty(call, _jax_no_values(E, false),
+                                          _py_infix("<", ["0", _py_atom(stored) * ".shape[0]"])))
+    v = _PyVal(mapped(call), T, false, axis)
     # Numerical arrays of one stored shape (every mapped element has the
     # shape of the others under `vmap`) stack into rows without padding: a
     # row read is the dense array it is, as an earlier plate's full rows are.
