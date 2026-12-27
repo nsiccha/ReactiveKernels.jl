@@ -795,6 +795,68 @@ end
     end
 end
 
+# A child kernel with a scan or a plate, or with several results, that an arm, a loop, a
+# function or a comprehension calls: it is prepared for that place, and is a part of the shader.
+@kernel wgsl_steps(x, a) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        n = carry + a * v
+        (n, n)
+    end
+end
+@kernel wgsl_cells(x, a) = begin
+    y = plate(x, Ref(a)) do v, a
+        a * v + 1.0
+    end
+end
+@kernel wgsl_two(a) = begin
+    double = 2a
+    square = a * a
+end
+@kernel wgsl_steps_or_none(x, a) = begin
+    y::Vector{Float64} = a > 1.0 ? wgsl_steps(x, a) : a .* x
+end
+@kernel wgsl_plated_steps(x, as) = begin
+    u = plate(as, Ref(x)) do a, x
+        wgsl_steps_or_none(x, a)
+    end
+    y = reduce(vcat, u)
+end
+@kernel wgsl_children(x, as) = begin
+    either = plate(as, Ref(x)) do a, x
+        a > 1.0 ? sum(wgsl_steps(x, a)) : sum(wgsl_cells(x, a))
+    end
+    looped = begin
+        total = 0.0
+        for a in as
+            total += sum(wgsl_steps_or_none(x, a))
+        end
+        total
+    end
+    mapped = map(a -> sum(wgsl_steps(x, a)), as)
+    listed = [sum(wgsl_steps_or_none(x, a)) + (a > 1.0 ? wgsl_two(a).square : 0.0) for a in as]
+end
+@testset "wgsl_source: a child kernel in an arm, a loop, a function or a comprehension" begin
+    x = [1.0, 2.0, 3.0]
+    @test prepare(wgsl_plated_steps)(x, [0.5, 1.5]) == [0.5, 1.0, 1.5, 1.5, 4.5, 9.0]
+    source = wgsl_source(wgsl_plated_steps, x, [0.5, 1.5]; shared = (:x,))
+    items = [[0.5, 1.5], [2.0, 0.25], [1.25, 3.0]]
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x, as = reduce(hcat, items)), 3)
+        @test all(iszero, got["failures"])
+        @test got["y"] ≈ reduce(vcat, (prepare(wgsl_plated_steps)(x, as) for as in items)) rtol = 1e-6
+    end
+    want = (:either, :looped, :mapped, :listed)
+    source = wgsl_source(wgsl_children, x, items[1]; shared = (:x,), want)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x, as = reduce(hcat, items)), 3)
+        native = [prepare(wgsl_children; want)(x, as) for as in items]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test got[string(name)] ≈ reduce(vcat, (v[k] for v in native)) rtol = 1e-6
+        end
+    end
+end
+
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
     xs = [x .+ i for i in 1:items]

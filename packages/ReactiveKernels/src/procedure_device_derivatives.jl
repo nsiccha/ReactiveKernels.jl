@@ -76,6 +76,24 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline (b::_BoundToArena{<:_WholeKernel})(arguments::Vararg{Any,N}) where {N} = @inline ProceduresDevice.called(b.arena, b.f, arguments...)
 @inline (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice._stored_in(b.arena, b.f.f(map(_for_a_question, arguments)...))
+# A kernel calls a child kernel or a rule through these methods, and that one its own. It is
+# no endless recursion (`_mark_source_call_recursion!`): each has code of its own. Nor is the
+# question for the type of a plate's cell (`_promote_op`) that a child asks within that of the
+# plate around it. Taken for one, the first such kernel of a process would allocate, or fail.
+_source_callable_type(::Type{<:Union{_DeviceKernel,_OwnResults}}) = true
+function _asks_within_another(@nospecialize(method), @nospecialize(callee), @nospecialize(sig), @nospecialize(parent_sig))
+    inner, outer = _asked_about(sig), _asked_about(parent_sig)
+    inner isa DataType && outer isa DataType && outer <: Union{_BoundToArena,_PlainBranch} && inner !== outer && !_type_mentions(inner, outer)
+end
+_asked_about(@nospecialize(sig)) =
+    (question = Base.unwrap_unionall(sig); question isa DataType && length(question.parameters) > 1 ? question.parameters[2] : nothing)
+if hasfield(Method, :recursion_relation)
+    for method in (which(Tuple{_BoundToArena{<:_WholeKernel},Vararg{Any}}),
+            (which(Tuple{typeof(ProceduresDevice.called),ProceduresDevice.Arena,K,Vararg{Any}}) for K in (_DeviceKernel, _OwnResults))...)
+        method.recursion_relation = _source_call_recursion_well_founded
+    end
+    which(Tuple{typeof(_promote_op),Any,Vararg{Type}}).recursion_relation = _asks_within_another
+end
 # An argument of a kernel that asks for the type of an array, as Julia has it. A view, a
 # list and an array inside another value would need Julia's own arrays there, and so does
 # one of `Bool`: that of `x .> 0` is a `BitArray` in Julia, that of `fill(true, 3)` is not.
@@ -87,17 +105,22 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, g::Union{_SlotGradient,_JuliaDerivative}, arguments::Vararg{Any,N}) where {N} = g(arena, arguments...)
 
 # What stands in a slot for a value that the code of a kernel names, or `nothing` for one
-# that calls no derivative kernel.
+# that stays as it is.
 _slot_form(x, known) = nothing
 _slot_form(g::ADDerivativeKernel, known) = _slot_derivative(g)
 _slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _form_in(y, nothing, known) !== nothing, x) ? map(y -> _slot_constant(y, known), x) : nothing
-_slot_form(child::_KernelPreparedChild, known) = _form_in(child.kernel, nothing, known)
-# One that asks for the type of an array gets Julia's own. The code around may write into
-# the entries of a list that another gives back.
-function _slot_form(k::PreparedKernel, _)
-    known = IdDict{Any,Any}()
+# A child that a kernel calls has code for the arena, as the kernel around it has. A kernel that
+# is given as a value has it only where it calls a derivative: it can go to a derivative kernel,
+# whose density has an arena of its own.
+_slot_form(child::_KernelPreparedChild, known) = _kernel_form(child.kernel, true, _for_a_child(known))
+_slot_form(k::PreparedKernel, known) = _kernel_form(k, false, _for_a_child(known))
+# One that asks for the type of an array gets Julia's own: alone where it calls a derivative,
+# and else with the kernel around it (`_child_asks`). The code around may write into the
+# entries of a list that another gives back.
+function _kernel_form(k::PreparedKernel, called, known)
     form = _DeviceKernel(k, known)
-    _calls_derivative(form) ? _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), known) : nothing
+    _calls_derivative(form) || called && _asks_for_a_type(k) === nothing || return nothing
+    _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), known)
 end
 # One with keywords or defaults binds them as in Julia. An array of the slot is none of the
 # type that a keyword declares, so the child's kernel alone checks that type.
@@ -113,9 +136,10 @@ function _slot_form(op::_KernelSourceOp, n, known)
     op.f isa ADDerivativeKernel && return _slot_derivative(op.f)
     op.source isa Expr && op.mod isa Module && _source_record(op.f) isa _KernelSource || return nothing
     f = _source_callable(op.f, _own_last(op.source), op.mod, n, (), known)
-    _calls_derivative(f) || return nothing
+    derivative = _calls_derivative(f)
+    derivative || _is_in_arena(f) || return nothing
     asks = _question_in(op, n, known)
-    asks === nothing ? f : ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`"))
+    asks === nothing ? f : derivative ? ProceduresDevice.OnJulias(op.f, string("`", _without_lines(asks), "`")) : nothing
 end
 # With `reduce(vcat, list)` as the last thing that the code does, an array of its own is its
 # value (`_joined_last`): the code around may write into it.
@@ -127,7 +151,7 @@ _slot_constant(x, known) = (form = _form_in(x, nothing, known); form === nothing
 # The form in a slot of what the code names, or calls with `n` arguments. A child has it from
 # its own children, so each is made once for the kernel that `known` belongs to.
 _form_in(@nospecialize(x), n, known) = _slot_form(x, known)
-_form_in(x::Union{ADDerivativeKernel,PreparedKernel}, n, known) = get!(() -> _slot_form(x, known), known, (x,))
+_form_in(x::Union{ADDerivativeKernel,PreparedKernel,_KernelPreparedChild}, n, known) = get!(() -> _slot_form(x, known), known, (x,))
 _form_in(op::_KernelSourceOp, n, known) = n === nothing ? nothing : get!(() -> _slot_form(op, n, known), known, (op, n))
 @inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_KernelSignatureCallable}) = _with_arena(arena, f)
 
