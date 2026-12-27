@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.399
+
+- `wgsl_source` and the device form of a method accept a derivative rule whose only array has the
+  type of its entries in a variable, as in `T[a, b]` with `T = eltype(x)`. Since 0.2.393 they
+  accept such an array in a kernel or a `@traceable` function, but still refused such a rule.
+
 ## 0.2.398
 
 - A `@traceable` function that a kernel has through `bindings`, as in
