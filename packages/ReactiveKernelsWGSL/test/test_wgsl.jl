@@ -834,6 +834,10 @@ end
     end
     mapped = map(a -> sum(wgsl_steps(x, a)), as)
     listed = [sum(wgsl_steps_or_none(x, a)) + (a > 1.0 ? wgsl_two(a).square : 0.0) for a in as]
+    # A choice that is no whole statement, and one that an arm calls.
+    doubled = 2 .* (as[1] > 1.0 ? wgsl_steps(x, as[1]) : wgsl_cells(x, as[1]))
+    given = wgsl_cells(as[1] > 1.0 ? wgsl_steps(x, as[1]) : wgsl_cells(x, as[1]), as[2])
+    deeper = as[1] > 1.0 ? wgsl_steps_or_none(x, as[2]) : wgsl_cells(x, 2.0)
 end
 @testset "wgsl_source: a child kernel in an arm, a loop, a function or a comprehension" begin
     x = [1.0, 2.0, 3.0]
@@ -845,8 +849,10 @@ end
         @test all(iszero, got["failures"])
         @test got["y"] ≈ reduce(vcat, (prepare(wgsl_plated_steps)(x, as) for as in items)) rtol = 1e-6
     end
-    want = (:either, :looped, :mapped, :listed)
-    source = wgsl_source(wgsl_children, x, items[1]; shared = (:x,), want)
+    want = (:either, :looped, :mapped, :listed, :doubled, :given, :deeper)
+    source = wgsl_source(wgsl_children, x, items[3]; shared = (:x,), want)
+    # Longer data give the same code.
+    @test wgsl_source(wgsl_children, repeat(x, 20), repeat(items[3], 20); shared = (:x,), want).shader == source.shader
     if rk_wgsl_available(source)
         got = rk_wgsl_evaluate(source, (; x, as = reduce(hcat, items)), 3)
         native = [prepare(wgsl_children; want)(x, as) for as in items]

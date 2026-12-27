@@ -248,10 +248,10 @@ const of_held = let rule = cells
         lp::Float64 = sum(2 .* rule(q, 0.5))
     end)
 end
-# A child kernel with a scan that calls the rule, in an arm of a cell.
+# A child kernel with a scan that calls a rule with storage of its own, in an arm of a cell.
 @kernel squares(x::Vector{Float64}, a::Float64) = begin
     y = scan(x, Ref(a); init = 0.0) do carry, v, a
-        next = carry + a * square(v)
+        next = carry + a * square_stored(v)
         (next, next)
     end
 end
