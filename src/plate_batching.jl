@@ -91,8 +91,9 @@ _reads_batch_tile(program::_PlateProgram) = _reads_batch_tile(program.ast)
 # `false`, when none of those plates has a batched form and no region is
 # present, proves the lowered program reads no `_PLATE_BATCH_TILE`; `true` is
 # only "may": the lowering decides.
-function _may_batch_plates(p::Plan, exemplar_types)
+Base.@nospecializeinfer function _may_batch_plates(p::Plan, @nospecialize(exemplar_types))
     (exemplar_types === nothing || !_plate_batching_enabled()) && return false
+    exemplar_types = _items(exemplar_types)     # one vector, as for `_lower_with_ops`
     q, _ = _lowering_cell_rewrites(p, exemplar_types; folds = true, pushdowns = true,
                                    outline = true)
     types = nothing

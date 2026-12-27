@@ -111,7 +111,7 @@ function _cpp_int128_operation(ctx, f, values)
         Any[v.T for v in values], " is not translated yet: an Int128 operand is translated ",
         "beside Int128, Int64, Int32, UInt64, UInt32 and Bool operands")
     f === (/) && _cpp_error(ctx, "`/` of an Int128 is not translated yet; convert it with a checked `Int(x)` first")
-    length(values) > 2 && return _cpp_call(ctx, f, Any[_cpp_call(ctx, f, Any[values[1], values[2]]), values[3:end]...])
+    length(values) > 2 && return _cpp_call(ctx, f, Any[_cpp_call(ctx, f, Any[values[1], values[2]]), values[3:length(values)::Int]...])
     _cpp_int128!(ctx)
     T = Base.promote_op(f, (v.T for v in values)...)
     if f in (+, -, *)

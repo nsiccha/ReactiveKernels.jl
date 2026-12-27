@@ -35,7 +35,8 @@ import ..ReactiveKernels
 import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
-    _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each
+    _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each,
+    _symbol_haskey, _tuple, _vector
 
 export operation_body, recorded_lambda, translates_whole_branch, captured_values, record_module,
     desugar_do, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
@@ -80,8 +81,10 @@ function python_identifier(used::Set{String}, hint)
         n += 1
         candidate = string(text, "_", n)
     end
-    push!(used, candidate)
-    candidate
+    # Always a `String`, never the `SubString` that `strip` returns.
+    name = String(candidate)::String
+    push!(used, name)
+    name
 end
 
 """
@@ -247,7 +250,7 @@ function unpack_captures(body, environment::Symbol, captures)
     bindings = inner.args[1]
     list = bindings isa Expr && bindings.head === :block ?
         Any[b for b in bindings.args if !(b isa LineNumberNode)] : Any[bindings]
-    reads = map(list) do b
+    reads = _vector(Any, list) do b
         b isa Expr && b.head === :(=) && b.args[1] isa Symbol || return nothing
         r = b.args[2]
         Meta.isexpr(r, :call, 3) && r.args[2] === environment && r.args[3] isa QuoteNode &&
@@ -256,8 +259,8 @@ function unpack_captures(body, environment::Symbol, captures)
         b.args[1] => r.args[3].value::Symbol
     end
     any(isnothing, reads) && return body, captures
-    names = Tuple(first.(reads))
-    fields = NamedTuple{names}(Tuple(getfield(captures, c) for c in last.(reads)))
+    names = _tuple(first(r) for r in reads)
+    fields = NamedTuple{names}(_tuple(getfield(captures, last(r)) for r in reads))
     _helper_unpack_scope(inner.args[2], fields)
 end
 
@@ -353,9 +356,9 @@ argument reads the literal `k`. A name the body assigns stays.
 """
 function splice_static_parameters(body, statics)
     isempty(statics) && return body
-    assigned = keys(_rw_count!(Dict{Symbol,Int}(), body))
+    assigned = _rw_count!(Dict{Symbol,Int}(), body)
     subst = Dict{Symbol,Any}(k => v for (k, v) in pairs(statics)
-                             if v !== nothing && !(k in assigned))
+                             if v !== nothing && !_symbol_haskey(assigned, k))
     isempty(subst) ? body : _rw_substitute(body, subst)
 end
 

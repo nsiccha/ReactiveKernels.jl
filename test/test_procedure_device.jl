@@ -55,6 +55,23 @@ end
     end
 end
 
+@testset "shared nested lists and ranges" begin
+    numbers = zeros(Int, 1)
+    GC.@preserve numbers begin
+        arena = D.Arena((), D.OwnCounters{false}(pointer(numbers), 1), 1, 1)
+        rows = [[[1], Int[]], Vector{Int}[], [[3, 4]]]
+        for data in (rows, empty(rows))
+            lists = D.load(arena, Shared(data))
+            @test ReactiveKernels._takes_device(typeof(data), typeof(lists))
+            @test D._ordinary(lists)::typeof(data) == data
+        end
+        ranges = D.load(arena, Shared([2:4, 7:6]))
+        @test ranges[2] isa UnitRange{Int}
+        @test (first(ranges[2]), last(ranges[2])) == (7, 6)
+        @test D.status(arena) == 0
+    end
+end
+
 # One callee as a method of its own, against the same function on ordinary arrays.
 @noinline bytes_of(f::F, x, y) where {F} = @allocated f(x, y)
 @testset "expressions over arrays" begin

@@ -213,12 +213,15 @@ changes = ReactiveKernels.flatppl_source(roughness, series)
 print(changes)
 ```
 
-A range cannot end at a number `m` that each cell has of its own, as in `v[1:m]`. The
-number of all entries would then depend on data. Iterate the whole vector instead and
-write the end as a condition, as in `t <= m ? v[t] : 0.0`.
+A scan in cell `i` can use `2:length(column[i])` when the shared column
+contains vectors of equal length with at least two entries each.
+The index selects a vector whose length fixes the step count for all cells.
+Using positions as an array, as in `v .* (1:length(v))`, also requires
+equal lengths.
 
-If a cell uses the positions as one array, as in `v .* (1:length(v))`, all cells need
-one length.
+A scalar `m = counts[i]` cannot set the range `1:m`, even if the counts
+agree in one data set. Iterate the whole vector and use
+`t <= m ? v[t] : 0.0`.
 
 ## Reorder and join vectors of vectors
 
@@ -273,8 +276,8 @@ one row. Bind a vector of one-element shape tuples as the integer
 column `first.(shapes)`. Keep offsets and block selectors as integer
 columns. Offsets start at zero and end at the packed vector length.
 
-A cell with a scan can read `weights[positions[i]]`, where `i` is the index
-of the cell and `positions` is a shared vector of integer vectors. Pass the
+A scan cell `i` can read `weights[positions[i]]` from a shared vector of
+integer vectors. `vec(positions)[i]` selects the same vector. Pass the
 original vectors to `flatppl_source` and use `flatppl_segments(positions)` in
 the target. Each vector of positions must have the same positive length.
 It can differ from the length of the series. RK checks every position

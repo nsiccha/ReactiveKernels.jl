@@ -306,6 +306,12 @@ Pass this record as `y` in FlatPPL. One scan visits the rows in series order,
 starts from `p` at each boundary and returns the last score of each series.
 For log weights use `Laws.hmm_log_weights_logdensity(E, logA, logp)`.
 
+You can also fill `E` one entry at a time. With `m = length(v)` and
+`k = length(p)`, use an inner plate over `1:(m * k)`. At position `j`,
+read observation `(j - 1) % m + 1` and state `(j - 1) ÷ m + 1`.
+Pass `reshape(w, m, k)` to the law, where `w` holds the results of that
+plate. This follows Julia’s column order.
+
 If a graph has several `@recipe` producers for a value, RK takes the cheapest
 one, as for a prepared kernel. A producer whose scan reads its own outputs
 through `history=` without a vector before them is taken last, because FlatPPL

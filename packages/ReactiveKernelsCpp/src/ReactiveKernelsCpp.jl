@@ -50,7 +50,7 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _kernel_object_value_endpoint, _kernel_tuple_pack, _kernel_want_leaves, _KernelBranch,
     _KernelDestructureElement, _KernelObjectSkeleton, _KernelPreparedChild, _KernelRecord,
     _KernelReduction, _KernelSource, _KernelSourceOp, _KernelSplit, _label_level, _LABEL_ORDERINGS,
-    _label_struct, _literal_field, _local_functions_filled, _lowered_source,
+    _label_struct, _labeled_value, _literal_field, _local_functions_filled, _lowered_source,
     _matmul_builtin, _matmul_left_builtin,
     _matmul_right_builtin, _matvec_builtin, _matvec_outer_builtin, _matvec_transpose_builtin,
     _median_of_floats, _median_of_integers, _native_broadcast_materialize, _native_broadcasted,
@@ -70,7 +70,7 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _stored_array, _tie_exact_logaddexp, _traceable_arguments, _traceable_keyword_source,
     _traceable_source, _translation_endless, _triangle_outer_builtin,
     _triangle_transpose_vector_builtin, _triangle_vector_builtin, _type_operation_type,
-    _TypeOperation, _zip
+    _TypeOperation, _zip, _any_of, _field, _push_each!, _runtime_call, _unique!
 
 export cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppEntry, CppDataSplit, CppEmissionError, CppBuildError
 

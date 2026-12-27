@@ -61,7 +61,7 @@ function _bound_index_run_classes(slots::Vector{Int}, constants, specialized, @n
     # A plate that arranged its bound rows has new run metadata, and its
     # rewrite already keys that schedule. Its *original* row order no longer
     # distinguishes executable templates. Keep the classes of other readers.
-    specialized === nothing && return Tuple(hoisted[slot][4] for slot in slots)
+    specialized === nothing && return _tuple(hoisted[slot][4] for slot in slots)
     retained = Set(canon_id(specialized.graph, r.inputs[3].id) for r in specialized.recipes
                    if r.op === _readonly_gather_runs)
     enabled = Dict{ValueId,Bool}()

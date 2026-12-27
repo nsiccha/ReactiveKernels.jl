@@ -107,6 +107,9 @@ function _cpp_push!(ctx, ex)
         _cpp_error(ctx, "`push!` takes the entries to append, each written in the call")
     name isa Symbol && name in ctx.growing || _cpp_error(ctx, _CPP_PUSH_TARGET)
     haskey(ctx.locals, name) || _cpp_error(ctx, "`push!` lengthens `", _cpp_authored_name(name), "` before it is assigned")
+    any(x -> _cpp_rebinds(x, name), ex.args) && _cpp_error(ctx, "`push!` lengthens `", _cpp_authored_name(name),
+        "`, and one of its entries assigns that name another array, which is not translated; ",
+        "give the new array another name")
     vector = _cpp_value(ctx, ctx.locals[name])
     if _cpp_is_table(vector.T) && vector.T <: Set
         for x in ex.args[3:end]

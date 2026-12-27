@@ -48,13 +48,38 @@ end
     end
 end
 
-@inline _over(f, op, a, ::Colon, init) = mapreduce(f, op, a; init)
+@inline _over(f, op, a, ::Colon, init) = _reduce(f, op, a, init)
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} = _along(f, op, a, axis, _of_no_lane(f, op, T))
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, init::Number) where {T} =
     _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Core.Compiler.return_type(f, Tuple{T})), init))
+# A running value that is no number has the type of `init`, as in Base. `logsumexp(a; dims = 1)`
+# has a pair, the largest entry so far and a sum beside it.
+@inline _over(f, op, a::DeviceArray, axis::Int, init) = _along(f, op, a, axis, init)
 # Along two axes, one after the other in the order of the entries. `init` counts once.
 @inline _over(f, op, a, axes::Tuple{Int}, init) = _over(f, op, a, axes[1], init)
-@inline _over(f, op, a, axes::Tuple{Int,Int}, init) = _over(identity, op, _over(f, op, a, min(axes...), nothing), max(axes...), init)
+@inline _over(f, op, a::DeviceArray, axes::Tuple{Int,Int}, init::Union{Nothing,Number}) =
+    _over(identity, op, _over(f, op, a, min(axes...), nothing), max(axes...), init)
+# `op` need not know how to join two running values that are no numbers, so here every entry
+# goes into the one of its lane.
+@inline function _over(f, op, a::DeviceArray{T,N}, axes::Tuple{Int,Int}, init) where {T,N}
+    near = min(axes...)
+    near >= 1 || fail!(a.arena, OUT_OF_RANGE)
+    # The same axis twice is that axis, and the other one here is behind the last, of length one.
+    far = ifelse(axes[1] == axes[2], N + 1, max(axes...))
+    dims = size(a)
+    out = fill!(allocate(a.arena, typeof(init), status(a.arena) == 0 ? _reduced(_reduced(dims, near), far) : map(_ -> 0, dims)), init)
+    length(out) == 0 && return out
+    side, n, _ = _lanes(dims, near)
+    between = prod(ntuple(k -> near < k < far ? dims[k] : 1, Val(N)))
+    _, m, blocks = _lanes(dims, far)
+    i = 0
+    for block in 1:blocks, _ in 1:m, middle in 1:between, _ in 1:n, k in 1:side
+        i += 1
+        o = k + side * (middle - 1 + between * (block - 1))
+        _write!(out, op(_read(out, o), f(_read(a, i))), o)
+    end
+    out
+end
 # Along an axis, Julia has `any(f, x; dims)` of no entries for every function `f`.
 @inline _of_no_lane(f, op, ::Type{T}) where {T} = _of_none(f, op, T)
 @inline _of_no_lane(f, ::typeof(|), ::Type{T}) where {T} = Core.Compiler.return_type(f, Tuple{T}) === Bool ? false : nothing
@@ -63,6 +88,16 @@ for (name, op) in ((:sum, :(Base.add_sum)), (:prod, :(Base.mul_prod)), (:maximum
     @eval @inline Base.$name(a::DeviceArray; dims = :, init = nothing) = _over(identity, $op, a, dims, init)
     @eval @inline Base.$name(f, a::DeviceArray; dims = :, init = nothing) = _over(f, $op, a, dims, init)
 end
+# Base hands the operation of these on by calls that it neither inlines nor compiles for it,
+# which allocates. Arrays of arrays are left to Base's `reduce(vcat, list)`.
+const _Plain = Union{Number,Tuple,NamedTuple}
+@inline Base.reduce(op, a::Union{DeviceArray{<:_Plain},_Viewed{<:_Plain},_Flipped{<:_Plain}}; dims = :, init = nothing) =
+    mapreduce(identity, op, a; dims, init)
+@inline Base.extrema(f, a::DeviceArray; dims = :, init = nothing) = _over(Base.ExtremaMap(f), Base._extrema_rf, a, dims, init)
+@inline Base.extrema(a::DeviceArray; dims = :, init = nothing) = extrema(identity, a; dims, init)
+@inline Base.count(f, a::DeviceArray; dims = :, init = 0) =
+    dims isa Colon ? Base._simple_count(f, a, init) : _over(v -> f(v)::Bool, Base.add_sum, a, dims, init)
+@inline Base.count(a::DeviceArray{Bool}; dims = :, init = 0) = count(identity, a; dims, init)
 @inline _some(a::Bool, b::Bool) = a | b
 @inline _every(a::Bool, b::Bool) = a & b
 for (name, op, start) in ((:any, :_some, false), (:all, :_every, true))

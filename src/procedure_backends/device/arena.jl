@@ -432,8 +432,10 @@ end
 @inline function _stored(arena, bc)
     dims = _shape(arena, bc)
     # The type an entry has, from the function that computes it. Base's own
-    # rule stops being inferred for nested expressions over these arrays.
-    T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    # rule stops being inferred for nested expressions over these arrays. So does
+    # `Base.promote_op`, or any other method in between (`_of_none`), where that
+    # function stores such an expression itself.
+    T = Core.Compiler.return_type(_entry, Tuple{typeof(bc),typeof(dims)})
     _holds(arena, T) || return _on_heap(T, status(arena) == 0 ? dims : map(_ -> 0, dims), bc)
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
 end
@@ -497,7 +499,7 @@ end
 @inline function _unstored(bc)
     arena = _arena_of(bc)
     dims = _shape(arena, bc)
-    T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    T = Core.Compiler.return_type(_entry, Tuple{typeof(bc),typeof(dims)})
     Unstored{T}(arena, status(arena) == 0 ? dims : map(_ -> 0, dims), _applied(bc))
 end
 
@@ -519,8 +521,8 @@ const _Adding = Union{typeof(+),typeof(Base.add_sum)}
 const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
 # In the order of the entries. Without `init`, a sum or product starts at its
 # neutral element, and any other operation at the first entry. Some have a result
-# for no entries (`_of_none`).
-@inline Base.mapreduce(f, op, a::DeviceArray; init = nothing) = _reduce(f, op, a, init)
+# for no entries (`_of_none`). With `dims`, along an axis (`along.jl`).
+@inline Base.mapreduce(f, op, a::DeviceArray; dims = :, init = nothing) = _over(f, op, a, dims, init)
 # A view, a reshaped array or `x'` as well. Base's own method takes many entries by a
 # function that calls itself, and throws a text where there are none: no graphics card and
 # no shader can hold that. A processor can, and there Base has faster loops for all but sums
@@ -532,7 +534,7 @@ const _Multiplying = Union{typeof(*),typeof(Base.mul_prod)}
 # Whether a type alone tells a zero and a one. That of an array does not tell its size.
 @inline _has_neutral(::Type{R}) where {R} = isconcretetype(R) && !(R <: Union{Array,DeviceArray,Wrapped})
 @inline _reduce_in_slot(f, op, a, ::Colon, init) = _reduce(f, op, _in_memory(f, op, a), init)
-@inline _reduce_in_slot(f, op, a, axes::Union{Int,Tuple{Int},Tuple{Int,Int}}, init::Union{Nothing,Number}) = _over(f, op, _within(a), axes, init)
+@inline _reduce_in_slot(f, op, a, axes::Union{Int,Tuple{Int},Tuple{Int,Int}}, init) = _over(f, op, _within(a), axes, init)
 @inline _reduce_in_slot(f, op, a, axes, init) = _reduce_in_base(f, op, a, axes, init)
 # What Base's `mapreduce` for arrays calls, without keywords, which would allocate here.
 @inline _reduce_in_base(f, op, a, dims, init) = Base._mapreduce_dim(f, op, init, a, dims)

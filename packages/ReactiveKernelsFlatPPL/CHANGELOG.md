@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.1.21
+
+- **Fixed:** a scan in plate cell `i` can use `2:length(column[i])`
+  when the vectors in the shared column have the same length.
+  A scalar read such as `counts[i]` still cannot set the scan length.
+
+## 0.1.20
+
+- **New:** in a plate built with `KernelSpec`, a comprehension over
+  one shared integer axis can read the cell index and a shared column
+  of real vectors. A weighted sum keeps the order of the comprehension.
+
+## 0.1.19
+
+- **New:** an inner plate over `1:(length(v) * k)` can fill a matrix
+  for a row scan. Each series `v` can have a different positive length.
+  The number of columns `k` comes from a shared array size or a literal.
+
+## 0.1.18
+
+- **Fixed:** in a plate with a scan, `vec(positions)[i]` reads the same
+  integer vector as `positions[i]`. Each cell keeps its own positions.
+
+## 0.1.17
+
+- **New:** `flatppl_source` translates a helper of any number of arguments that first checks
+  the sizes of its arrays, `size(x) == size(y) || throw(...)`, and then calls a scalar function
+  for every entry, as in `apply.(Ref(tag), Ref(scope), args...)`. It stopped with
+  `constructs a ... (a closure or a struct built field by field)`. The check leaves no text.
+  Inputs whose sizes differ are refused, where Julia throws. For this, a helper can define a
+  function and call it, `(v -> a * v).(x)` or `sum(v -> a * v, x)`, which can capture numbers and
+  constants but, with a dot, no array. `Ref(x)` shares a number or a constant between the calls
+  of a dotted call. A helper can read its trailing arguments `args...` as a tuple, `Val(f)` of a
+  function selects a method, `size(x)` gives all lengths, and `==` compares tuples of numbers.
+- **New:** `-x` of a whole real vector translates, as `.-x` did. It stopped with
+  `no recorded source for -`.
+
 ## 0.1.16
 
 - **New:** a plate can read `z[:, b]` at each column index `b`.

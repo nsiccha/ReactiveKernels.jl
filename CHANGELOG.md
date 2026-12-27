@@ -39,6 +39,211 @@ are recorded in the git history only.
   UnionAll` for a correct kernel with a function written in place, where the
   same text had been made before with a variable that is assigned more than once.
 
+## 0.2.393
+
+- An array of numbers in brackets makes its entries in the item's storage also where the code
+  asks for their type, as in `eltype(x)[]`, `typeof(a)[a, b]` or `T[a, b]` with `T = eltype(x)`,
+  a `T` that `where` binds or a constant of the module. Only a type written by its name in Base,
+  as in `Float64[a, b]`, did so: `wgsl_source` refused the others, and `prepare_nonallocating`
+  of a `Procedure` allocated there. A variable that the same code also gives something other than
+  a type stays as it was.
+
+## 0.2.392
+
+- `mapreduce`, `reduce`, `count` and `extrema` take `dims` in a kernel for a device, one
+  axis or two, as `sum` does. So does `logsumexp` of LogExpFunctions, which is made of
+  them: `wgsl_source` ended in a `MethodError` for `logsumexp(U; dims = 1)` of a matrix,
+  and refused it for a view and for `U'`. The running value may be a tuple, as in
+  `mapreduce(x -> (x, x^2), (p, r) -> p .+ r, U; dims = 1, init = (0.0, 0.0))`.
+
+## 0.2.391
+
+- **Fixed, changed input:** a prepared kernel no longer writes into its input through an array
+  that a constructor of yours made and that keeps what it was given. Since 0.2.384 every array
+  made with `undef`, and every `Vector{T}(...)`, counted as new. If a `@traceable` function then
+  wrote into such an array, the input changed, with `prepare` and with `prepare_nonallocating`.
+  There are two cases:
+  - an array type of your own, as in `y = MyArray{Float64}(undef, x); y[1] = 0` with
+    `MyArray{T}(::UndefInitializer, x) where {T} = MyArray{T}(x)`;
+  - a constructor of your own for one of Julia's array types, as in
+    `y = BitVector(undef, x, Keep()); y[1] = false` with
+    `Base.BitVector(::UndefInitializer, x::BitVector, ::Keep) = x`.
+
+  The same goes for `Vector{Float64}(x)` with a constructor of yours. The input is then copied.
+  `Vector{Float64}(undef, n)` still copies no size where only Julia's own constructors can apply.
+- **Known limit, not fixed:** if you define `Base.Vector(a::MyArray) = a.data`, which returns the
+  array that `a` holds, a `@traceable` function that writes into `Vector(x)` still changes an
+  input `x` whose type is not declared. This is older than 0.2.384. Declare the input's type, as
+  in `x::MyArray`.
+
+## 0.2.390
+
+- On Julia 1.13, ReactiveKernels keeps the compiled code that `@kernel`,
+  `prepare` and `prepare_ad` run when CategoricalArrays, DataStructures or
+  Distributions is loaded, before or after it. The first gradient of a small
+  kernel with a plate takes 19 to 23 CPU seconds with these packages loaded, as
+  it does without them. Before, it took 40 to 44. Twelve small functions that
+  ask for Enzyme's list of repairs are still compiled again. Values, gradients
+  and generated code are unchanged. `test/test_preparation_invalidation.jl`
+  now passes on Julia 1.13 as well as on 1.10.
+
+## 0.2.389
+
+- `wgsl_source` and the device form of a method (`prepare_device`) accept a
+  call of a rule from `derivative_rule` or `scalar_derivative_rule` for its
+  value, by itself, inside an expression and in a `plate`, a `scan` or a
+  `@traceable` function. The rule can also be one that the kernel took from
+  the code around it, or has through `bindings`. The value is computed by the code of the rule's
+  primal, whose arrays now stand in the item's storage. A gradient in a slot
+  still takes the derivative that the rule gives.
+- On a device, a comprehension in a kernel can read an array that the kernel
+  took from the code around it.
+
+## 0.2.388
+
+- With ReactiveKernelsWGSL 0.1.3, `wgsl_source` asks the providers registered
+  with `register_source_provider!` for positional calls to named helpers.
+  A package can supply the loop that fills an array even when its macro
+  generates the helper and the caller cannot mark it `@traceable`.
+
+## 0.2.387
+
+- **Fixed, wrong type:** with `prepare_nonallocating`, `sum` and `prod` over a view of one
+  entry give the type that Julia gives. `sum(view(b, i:i))` read the entry and returned it as
+  it was: an `Int32` for a `Vector{Int32}`, where Julia and `prepare` give an `Int64`, and a
+  `Bool` under `sum`, where they give an `Int`. Floats, and `maximum` and `minimum` of any
+  type, are unchanged.
+- **Fixed, wrong type:** a regression in 32 bits keeps its type when its data are bound. With
+  32-bit data beside 32-bit parameters the kernel returned a `Float64` once the data were
+  bound, and a `Float32` without bound data or with `bound_statistics = false`. The statistics
+  of bound data compute a location's rows in `Float64` or wider. Such a kernel now keeps its
+  own rows, so its bound data no longer make it faster. 64-bit parameters beside 32-bit
+  data give `Float64` rows as written and use the statistics as before. So does a 64-bit
+  literal in the location, as in `a .+ b .* x .+ 0.5`, where the types of `a` and `b` are
+  declared. Where a declared type is left open (`a::Real`), the types are read when the
+  kernel is called, and the literal is not seen then: called with 32-bit numbers, such a
+  kernel computes its `Float64` rows itself. A live value that the kernel computes from
+  inputs without a declared type, right in front of the location, is not read then
+  either. Beside 32-bit numbers it keeps the rows also where it is a `Float64` itself;
+  beside nothing but indices the statistics apply as before, also where it has 32 bits.
+- **Faster:** `prepare_nonallocating` runs neighbouring elementwise statements over
+  matrices of one size, and the sums over them, as one loop, as it does for vectors
+  since 0.2.343. A density like `sum(abs2, (X .- a) .* b)` and its gradient now take
+  as long for a matrix as for a vector with the same entries. The density took two to
+  seven times as long before. The last digits of such a sum can change.
+- `@plate for` over arrays of different types at the loop index, as in
+  `r[i] = y[i] - effect[group[i]]`, is type stable. The check that each array has the
+  loop's indices ran over all arrays at once, so every call allocated 32 bytes,
+  `prepare(…; type_stability = :error)` refused the kernel, and `js_source` and
+  `wgsl_source` had no translation for it. The arrays are now checked one at a time. The
+  `DimensionMismatch` and its message are the same.
+- **No bytes per call:** `prepare_nonallocating` keeps the array that `vec`, `reshape` or
+  `dropdims` makes over a buffer of its own also in a branch that gives a value, where the
+  arm names that array or a dotted call in the arm reads it, as in
+  `t = if c; vec(sum(x; dims = 1)) .* y; else; z; end`. Each call made it anew there, 80
+  bytes on Julia 1.10. It is still made anew where it is itself the value of the arm
+  (`if c; vec(sum(x; dims = 1)); else; z; end`), and in the arms from an `elseif` on.
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a statement whose
+  branch has an arm that never returns, as in
+  `(c, w) = if v < 5; (nothing, v); else; error("…"); end`. The arm that throws gave the
+  branch's value the type `Any`, so the names had no type that the body could be compiled
+  with, and a loop with such a check made its arrays anew in every call. The arm now adds
+  nothing to the type, for `throw`, `error` and a helper that always throws. A name that
+  the arm sets itself, `stop = pair; stop(v)`, is not taken for a function of the module
+  with that name.
+- **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over
+  reused buffers also where the loop has the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it. Such
+  a statement was called whole and made the array anew in every call, 8,128 bytes at 1,000
+  entries. The mark stays in the code. The promise of `@simd ivdep` is not handed on: all
+  passes share one reused buffer, so the compiler has to check memory itself.
+- `jax_source` takes a loop with that mark, such as a gradient of
+  ReactiveKernelsDerivatives. The module is that of the same loop without the mark. It was
+  refused as "the construct `loopinfo`".
+- `_lowered_source(f, types; loops = true)`, for packages that read the source of an ordinary
+  function, reads a `for` back as a `for`, also where one `for` holds several loops, as in
+  `for j in axes(X, 2), i in axes(X, 1)`, and where it is marked with `@simd`. Still refused
+  are `while`, and a `for` with `break`, `outer` or a `return` inside it. So is a loop that is
+  the only place to set a name that is read after it or in its next pass: set that name in
+  front of the loop. Without the keyword nothing changes: `cpp_source`, `jax_source` and
+  `flatppl_source` still refuse a helper whose loop has no recorded source.
+
+## 0.2.386
+
+- **Fixed, wrong results:** a prepared gradient runs the method that is defined now, as its
+  kernel does. On Julia 1.12 and later, since 0.2.373, it could keep a function's old method
+  after that function was redefined, without an error, and so could a gradient prepared
+  after the redefinition. This concerned kernels with a plate or a composed broadcast. For
+  example, after `location(m) = 2m` became `location(m) = 3m`, the kernel gave -210.2 and its
+  gradient call the old -74.6. Julia 1.10 was right in the reported case.
+- A plate or broadcast that was compiled before a function had a method for its values is
+  compiled again once it has one. It could keep the slower form chosen without that method.
+
+## 0.2.385
+
+- Device procedures can read nested vectors of numbers as packed lists.
+  An array of ranges keeps each range's endpoints, including those of an
+  empty range.
+
+## 0.2.384
+
+- **Fixed:** a `@traceable` function that makes an array by its type, as in
+  `Vector{Float64}(undef, n)`, no longer gets a copy of `n` where the type of `n` is not
+  known at preparation. Nor does `Vector{Float64}(x)` get a copy of an array `x` of numbers.
+  Since 0.2.366 such a copy could also take away the row form of the value: a matrix that
+  ReactiveKernelsPPL assembles from the rows of a plate was computed whole for every
+  partition, and `locality = :error` refused it.
+
+## 0.2.383
+
+- The compiled code of the JAX printer survives loading SparseArrays, StaticArrays,
+  CategoricalArrays, DataStructures, JSON or ReactiveKernelMethods, and a package
+  that compares its own type with a `Symbol`, as NLopt does. ReactiveKernelMethods
+  compiles its NUTS code in advance, where its preference `nuts_workload` is on. The
+  first JAX text of that sampler then takes 5.4 s instead of about 50 s with those
+  five packages loaded, and 1.5 s without them. ReactiveKernels itself compiles no
+  JAX text in advance, and the first one of a small kernel still takes 50 s. No
+  generated text changes.
+- The compiled code of the C++ printer also survives the methods that JSON and
+  DataStructures add to `lastindex`, `append!`, `resize!`, `keys` and
+  `IteratorSize`. In 0.2.287 it survived only those for `zip` and `foreach`.
+
+## 0.2.382
+
+- `writes_directly(write!)` tells whether a writer from `prepare_into` can
+  fill a matching dense array in one pass without an intermediate array or
+  a final copy. The query uses the prepared input types and runs no kernel.
+
+## 0.2.381
+
+- **Fixed, wrong results:** the slope of `rk_symmetric_eigvals(A)` and `rk_symmetric_eigvecs(A)`
+  is right where only the upper triangle of `A` depends on what is differentiated. Both
+  functions read only that triangle, but their rules gave the slope of a matrix whose two
+  triangles move together. With `S = triu(X .* q) + X` for a symmetric 3 × 3 matrix `X`, the
+  slope of a weighted sum of the eigenvalues was 10.5527 where differences give 11.0189, without an
+  error. A direction in forward mode counts by its upper triangle as well.
+  **Breaking** for code that reads the slope of `A` itself: it need no longer be symmetric. An
+  entry above the diagonal has the slope of both places it stands for, twice the old number, and
+  an entry below has zero, as JAX gives for `eigvals(Symmetric(A))`. With
+  `A = [2.0 0.4; 0.4 1.0]`, `reverse_cut(rk_symmetric_eigvals, Val(1), A, [1.0, 3.0])` held
+  `[2.7809 0.6247; 0.6247 1.2191]` and holds `[2.7809 1.2494; 0.0 1.2191]`. `(G + G') / 2` of
+  the new slope `G` is the old one. A slope with respect to the parameters of a symmetric matrix,
+  as a covariance, stays as it was.
+
+## 0.2.380
+
+- **Fixed:** `jax_requirements` and the import message of a checked module
+  now name a JAX revision that accepts a batched `while_loop` with checks
+  outside the loop. This lets a Gamma CDF converge separately for each row
+  while the density still rejects invalid parameters. `jax_requirements`
+  recognizes the import guard even when a saved module names an older revision.
+
+## 0.2.379
+
+- ReactiveKernelsFlatPPL 0.1.16 translates helpers that define functions of their own, as in
+  `(v -> a * v).(x)`. It needs this version, whose reader of plain Julia helpers can hand such
+  a function on. No other export changes.
+
 ## 0.2.378
 
 - **Fixed:** `@kernel` now finds writes in the expression that supplies the

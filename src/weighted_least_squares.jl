@@ -260,7 +260,7 @@ function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     ast = inner.ast
     length(r.inputs) == 3 && isempty(r.op.axis_checks) || return nothing
     _any_of(q -> q.effectful, inner.plan.recipes) && return nothing
-    names = [_pr_param_name(a) for a in ast.args[1].args[3:end]]
+    names = _vector(_pr_param_name, Any, ast.args[1].args[3:end])
     _all_of(a -> a isa Symbol, names) && length(names) == 3 || return nothing
     evidence = _plate_contract_value_types(parent)
     atomic = typeof(r.op).parameters[2]
@@ -412,7 +412,7 @@ end
         f.square * (_ls_rss(loc) / sigma / sigma)
 end
 
-function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
+function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start, proof)
     length(plate.inputs) == 3 && isempty(typeof(plate.op).parameters[2]) || return nothing
     ids = [canon_id(p.graph, v.id) for v in plate.inputs]
     length(unique(ids)) == 3 && count(in(dataonly), ids) == 1 || return nothing
@@ -434,6 +434,11 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         scaled === nothing && continue
         law, runtime = scaled
         data, live = _ls_inputs(loc)
+        # A location narrower than Float64 keeps its rows (`_ls_rows_narrower`).
+        # The guard would refuse its live values in every call, so this only
+        # saves the fit at binding.
+        _ls_rows_narrower(p, proof, plate.inputs[m],
+            (p.graph.values[i] for i in Iterators.flatten((data, live)))) === true && continue
         append!(data, _ls_data_ids(c))
         unique!(data)
         kept = union(wanted, Set(data), Set(live), Set([shared]))
@@ -443,7 +448,8 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         start = max(earliest, next_start)
         stop = findfirst(==(total), p.recipes)
         # Begin after every input to the guard and bound fit is available.
-        required = Set([shared; ids[y]; live; data])
+        required = push!(Set{ValueId}(), shared, ids[y])
+        union!(union!(required, live), data)
         lastinput = findlast(q -> _any_of(v -> canon_id(p.graph, v.id) in required, q.outputs), p.recipes)
         # A common scale already factors out of the authored row reduction.
         # If an exclusive producer must run before the guard, the fit would
@@ -515,8 +521,8 @@ function _ls_weighted_recipes(g, w, id)
     output = only(w.total.outputs)
     stats = value!(g, Symbol(output.name, :_weighted_statistics), _LSWeightedStatistics{_ls_fit_type(w.S)})
     usable = value!(g, Symbol(output.name, :_weighted_usable), Bool)
-    data = [g.values[i] for i in w.data]
-    live = [g.values[i] for i in w.live]
+    data = _vector(i -> g.values[i], Value, w.data)
+    live = _vector(i -> g.values[i], Value, w.live)
     a = Recipe(id, (w.response, data...), (stats,), _LSWeightedBind{w.S,w.W,w.runtime}(), 0.0, nothing, false)
     headroom = floatmax(Float64) / 4
     # |log(s)| is at most about 745 on positive finite Float64 scales,
@@ -542,7 +548,8 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
     at = findfirst(==(r), p.recipes)
     stop = findfirst(==(total), p.recipes)
     earliest = minimum((i for (i, q) in enumerate(p.recipes) if q.id in drop); init = at)
-    required = Set([canon_id(g, response.id); live; data])
+    required = push!(Set{ValueId}(), canon_id(g, response.id))
+    _push_each!(_push_each!(required, live), data)
     lastinput = findlast(q -> any(v -> canon_id(g, v.id) in required, q.outputs), p.recipes)
     start = max(earliest, next_start, lastinput === nothing ? 1 : lastinput + 1)
     # An exclusive producer in front of the region would run beside the fit.

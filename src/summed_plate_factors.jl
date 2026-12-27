@@ -262,10 +262,11 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         lines = Tuple{Symbol,_SPFTerm,Int}[]
         for s in statements[1:end-1]
             Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol || throw(_SPFAbort())
-            haskey(env, s.args[1]) && throw(_SPFAbort())
+            name = s.args[1]::Symbol
+            haskey(env, name) && throw(_SPFAbort())
             term = _spf_term(s.args[2], inner, ctx)
-            inner[s.args[1]] = term
-            push!(lines, (s.args[1], term, length(ctx.seen)))
+            inner[name] = term
+            push!(lines, (name, term, length(ctx.seen)))
         end
         return _spf_with_lines(_spf_term(statements[end], inner, ctx), lines, ctx)
     elseif head === :let
@@ -785,9 +786,11 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
         length(open) == ahead && return missing
     end
     isempty(operations) && return nothing
-    before = Pair{Symbol,Any}[[name => call for (call, name) in ctx.parts];
-                              [name => c for (c, name) in ctx.factors];
-                              [name => call for (call, name) in ctx.reads]; kept]
+    before = Pair{Symbol,Any}[]
+    for bindings in (ctx.parts, ctx.factors, ctx.reads), (rhs, name) in bindings
+        push!(before, name => rhs)
+    end
+    append!(before, kept)
     map((unique(operations), unique(leaving))) do asked
         needed = Set{Symbol}()
         foreach(x -> _spf_names!(needed, x), asked)

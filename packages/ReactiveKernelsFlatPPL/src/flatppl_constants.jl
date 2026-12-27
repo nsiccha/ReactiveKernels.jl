@@ -90,6 +90,10 @@ function value_call!(ctx, f, args)
         return foldl((a, b) -> mapped(predicate!(ctx, |, (a, b)), true),
                      [mapped(predicate!(ctx, ==, (first(args), x)), true) for x in last(args)])
     end
+    if (f === (==) || f === (!=)) && length(args) == 2 && all(x -> x isa Tuple, args)
+        equal = equal_tuples(ctx, args...)
+        return f === (==) ? equal : mapped(predicate!(ctx, !, (equal,)), true)
+    end
     if f === (===) && length(args) == 2 && any(x -> x isa Constant, args)
         return constant_term(ctx, args[1] === args[2])
     end
@@ -181,7 +185,7 @@ function type_binding(ex, env, mod, captures)
 end
 function type_parameter(ex, env, mod, captures)
     ex isa QuoteNode && ex.value isa Symbol && return Some(ex.value)
-    ex isa Union{Int,Bool} && return Some(ex)
+    ex isa Union{Int,Bool,Function} && return Some(ex)
     p = type_binding(ex, env, mod, captures)
-    p isa Union{Type,Module} ? Some(p) : nothing
+    p isa Union{Type,Module,Function} ? Some(p) : nothing
 end

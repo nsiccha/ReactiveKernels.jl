@@ -98,6 +98,14 @@ end
     return level, slope, either, mean, terms, total
 end
 
+# Whether two programs are the same code, an array written into it (the positions
+# `2:3:8` below) compared by its contents. From Julia 1.13 on, `==` of two
+# expressions asks for the very same array there.
+same_code(a, b) = isequal(a, b)
+same_code(a::QuoteNode, b::QuoteNode) = same_code(a.value, b.value)
+same_code(a::Expr, b::Expr) =
+    a.head === b.head && length(a.args) == length(b.args) && all(map(same_code, a.args, b.args))
+
 @testset "bound indices, literal reads, branches and plates" begin
     u = collect(1.0:10)
     have = (:u, :group, :cut, :x)
@@ -112,7 +120,7 @@ end
     # Bound positions are read from the constants table, so another binding of
     # the program runs the same body, whatever its size.
     small, large = map(partition_footprints_kernel, kernels)
-    @test code_expr(small) == code_expr(large)
+    @test same_code(code_expr(small), code_expr(large))
     @test typeof(small.f) === typeof(large.f)
 end
 

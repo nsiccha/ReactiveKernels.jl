@@ -21,6 +21,7 @@ end
 @inline _as_julias(x::Union{DeviceArray,Wrapped}) = Array(x)
 @inline _as_julias(x::Array{T}) where {T} = T <: Union{Wrapped,Array} || _has_arena(T) ? map(_as_julias, x) : x
 @inline _as_julias(x::ArrayList) = Vector{_entry_type(x)}[Array(_read(x, k)) for k in 1:length(x)]
+@inline _as_julias(x::ArrayList{<:ArrayList}) = [_as_julias(_read(x, k)) for k in 1:length(x)]
 @inline _as_julias(x::Several) = _entries((_, y) -> _as_julias(y), nothing, x)
 
 """

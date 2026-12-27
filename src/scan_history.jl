@@ -47,7 +47,7 @@ function _history_interval(ex, loopvar, env)
     f = ex.args[1]
     ivs = Any[_history_interval(x, loopvar, env) for x in ex.args[2:end]]
     _any_of(isnothing, ivs) && return nothing
-    f === :+ && return foldl(_history_iv_add, ivs)
+    f === :+ && return _fold_left(_history_iv_add, ivs)
     f === :- && length(ivs) == 1 && return _history_iv_neg(only(ivs))
     f === :- && length(ivs) == 2 && return _history_iv_add(ivs[1], _history_iv_neg(ivs[2]))
     return nothing

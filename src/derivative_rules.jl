@@ -217,7 +217,7 @@ function scalar_derivative_rule(spec::KernelSpec; primal::Symbol,
     end
     generator = :scalar_derivative_rule
     primal_spec, primal_ops = _derivative_cut_lowering(spec, name, inputs, primal;
-                                                       generator)
+                                                       generator, keeps_source = true)
     cuts = _ntuple(2^N - 1) do mask
         selected = _tuple(partials[i] for i in 1:N if (mask >> (i - 1)) & 1 == 1)
         _derivative_cut_lowering(spec, name, inputs, (primal, selected...); generator)
@@ -238,15 +238,20 @@ end
 # and lists the plan's top-level recipes (`_rule_region_cut`); the reverse
 # staging reads its residuals from it.
 function _derivative_cut_lowering(spec::KernelSpec, name::Symbol, have, want;
-                                  generator::Symbol)
+                                  generator::Symbol, keeps_source::Bool = false)
     p = plan(spec; have = have, want = want)
     Tuple(v.name for v in p.have) === have || throw(ArgumentError(
         "$(generator)($(name)): the planned HAVE order " *
         "$(Tuple(v.name for v in p.have)) differs from the signature order $(have)"))
-    _derivative_plan_lowering(p, name; generator)
+    _derivative_plan_lowering(p, name; generator, keeps_source)
 end
 
-function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol)
+# With `keeps_source`, a cut whose table would hold an operation without its text
+# is a region too, since the plan has that of its recipe: a closure that Julia owns
+# (a comprehension, a local function), or one that calls a prepared kernel, of
+# which a compiled closure holds the execution copy, without recipes.
+function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol,
+                                   keeps_source::Bool = false)
     p = _fuse_authored_plate_chains(_owned_inputs(_partial_apply(p, ())))
     # A branch's compiled companion can embed execution-only prepared
     # children. Keep its authored region for source backends, just as for a
@@ -254,7 +259,8 @@ function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol)
     # A kernel the graph calls is spliced into the body as its own lowered
     # source, with the values it was bound to; neither is an operation call.
     (_owns_array_regions(p) || any(r -> r.op isa _KernelSourceOp &&
-        r.op.f isa _KernelBranch || _spliced_kernel(r.op), p.recipes)) &&
+        r.op.f isa _KernelBranch || _spliced_kernel(r.op) ||
+        keeps_source && (_owned_by_julia(r.op) || _calls_prepared(r.source)), p.recipes)) &&
         return _rule_region_cut(p, name)
     # The cut is encoded from the operation calls (`_encode_cut_body`), so
     # this lowering keeps every recipe's call in the table; a cut holds no
@@ -263,6 +269,13 @@ function _derivative_plan_lowering(p::Plan, name::Symbol; generator::Symbol)
     cut_spec = _encode_cut_body(ast, name, generator)
     (cut_spec, callables, cut_spec)
 end
+
+function _owned_by_julia(op)
+    record = op isa _KernelSourceOp ? _source_record(op.f) : nothing
+    record !== nothing && _source_native(record) !== nothing
+end
+_calls_prepared(ex) = ex isa QuoteNode ? _enclosed_plan(ex.value) !== nothing :
+    ex isa Expr && any(_calls_prepared, ex.args)
 
 # Whether the lowering splices this operation's body into its caller's. A
 # literal child stays one call of the table (`_literal_body_call`).
@@ -297,7 +310,7 @@ function _rule_region_cut(p::Plan, name::Symbol)
     cut_spec = (signature, ((ret, 1, arguments),), ret)
     recipes = _tuple(
         (length(r.outputs) == 1 ? nm(only(r.outputs)) : _tuple(map(nm, r.outputs)),
-         0, _tuple(unique(map(nm, r.inputs))))
+         0, _tuple(_unique(map(nm, r.inputs))))
         for r in p.recipes)
     (cut_spec, (region,), (signature, recipes, ret))
 end
@@ -310,16 +323,17 @@ kernel (`_rule_region_cut`): the cut's compiled native body and the table it
 reads, plus its source plan for source backends. Native calls never read the
 plan; keeping it outside the execution tables preserves their concrete types.
 """
-struct _RuleRegion{Name,F,C,O}
+struct _RuleRegion{Name,F,C,O,P<:Union{Plan,Nothing}}
     f::F
     constants::C
     callables::O
     # Source backends translate the same mathematical region. The compiled
-    # native body's embedded execution copies deliberately omit their plans.
-    plan::Plan
+    # native body's embedded execution copies deliberately omit their plans,
+    # and a rule as plain data for a device has none (`_without_plans`).
+    plan::P
 end
-_RuleRegion{Name}(f::F, constants::C, callables::O, plan::Plan) where {Name,F,C,O} =
-    _RuleRegion{Name,F,C,O}(f, constants, callables, plan)
+_RuleRegion{Name}(f::F, constants::C, callables::O, plan::P) where {Name,F,C,O,P} =
+    _RuleRegion{Name,F,C,O,P}(f, constants, callables, plan)
 
 # Embedded native bodies keep only execution state, just as PreparedKernel
 # does. The source plan belongs to the authored callable, not to each copy in
@@ -818,7 +832,9 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
     differentiable = _activity_mask(map(!isnothing, values(mapping)), 1)
     generator = :derivative_rule
     cut(have, want) = _derivative_cut_lowering(spec, name, have, want; generator)
-    primal_spec, primal_ops = cut(inputs, primal)
+    # An ordinary call of the rule in another target's code is this cut's code.
+    primal_spec, primal_ops = _derivative_cut_lowering(spec, name, inputs, primal;
+                                                       generator, keeps_source = true)
     forward_spec, forward_ops = has_forward ?
         cut((inputs..., direction_names...), (primal, tangent)) : (nothing, nothing)
     reverse = if has_reverse
