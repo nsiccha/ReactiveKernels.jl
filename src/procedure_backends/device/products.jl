@@ -53,3 +53,29 @@ for A in (:_OtherMatrix, :_Triangle)
     @eval @inline Base.:*(a::$A, x::DeviceVector{<:Number}) = _product(a, x, (size(a, 1),))
 end
 @inline Base.:*(a::DeviceArray{<:Number,2}, x::_Viewed{<:Number,1}) = _product(a, x, (size(a, 1),))
+
+# sum(x .* table[index, :]; dims = D). Check the gather even when the
+# broadcast is empty. The running total visits one row or column in the
+# order of _combine!, but never stores the individual products.
+@inline function _indexed_sum(::Val{D}, ::Val{First}, flatten, x, table, index) where {D,First}
+    arena = _arena(table)
+    checkbounds(table, index, :)
+    m, n = _joint(arena, size(x), (length(index), size(table, 2)))
+    dims = flatten === identity ? _reduced((m, n), D) : (D == 2 ? m : n,)
+    a0, b0 = zero(eltype(x)), zero(eltype(table))
+    start = _neutral(Base.add_sum, typeof(First ? b0 * a0 : a0 * b0))
+    out = allocate(arena, typeof(start), status(arena) == 0 ? dims : map(_ -> 0, dims))
+    for lane in 1:length(out)
+        fixed = D == 2 ? _entry(index, (lane,)) : 0
+        total = start
+        for k in 1:(D == 2 ? n : m)
+            i, j = D == 2 ? (lane, k) : (k, lane)
+            row = D == 2 ? fixed : _entry(index, (i,))
+            a = _entry(x, (i, j))
+            b = _at(table, row % Int, size(table, 2) == 1 ? 1 : j)
+            total = Base.add_sum(total, First ? b * a : a * b)
+        end
+        _write!(out, total, lane)
+    end
+    out
+end
