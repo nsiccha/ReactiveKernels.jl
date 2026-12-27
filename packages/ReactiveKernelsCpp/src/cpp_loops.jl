@@ -61,7 +61,7 @@ end
 # A vector (one the call owns, a `view` or a `range`) of numbers, which
 # `_cpp_in_range_read` reads.
 _cpp_in_range_vector(x) = x isa _CppValue && x.T <: AbstractVector && eltype(x.T) in _CPP_SCALAR_TYPES &&
-    (x.T <: AbstractUnitRange || !(x.T <: AbstractRange))
+    (_cpp_lazy_range(x.T) || !(x.T <: AbstractRange))
 # The entry of the vector `x` at `i`, which the loop the emitter
 # wrote around it keeps within `1:length(x)`, as Julia's own loops over an
 # array's axes assume (`@inbounds`); with `repeat`, an extent of 1 repeats its
@@ -509,7 +509,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
         # An inner loop runs over its sequence again, and a range's bounds
         # proof reads its ends, so both need a name.
-        ranged = _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
+        ranged = _cpp_is_portable(child) && _cpp_bounds_range(sequence.T)
         if several || ranged
             name = _cpp_name!(child, :sequence)
             _cpp_line!(child, "const auto$(ranged ? "" : "&") $name = $(sequence.code);")

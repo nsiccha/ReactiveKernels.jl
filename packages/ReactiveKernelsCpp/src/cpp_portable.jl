@@ -18,7 +18,7 @@ function _cpp_portable_type(T, owned)
     _cpp_is_record(T) && return "std::tuple<" * join(
         (_cpp_record_type(T, i) === Nothing ? "std::nullptr_t" :
          _cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
-    if (T <: AbstractArray && !(T <: AbstractUnitRange)) || _cpp_is_qr_q(T)
+    if (T <: AbstractArray && !_cpp_lazy_range(T)) || _cpp_is_qr_q(T)
         kind = T <: AbstractMatrix || _cpp_is_qr_q(T) ? (owned ? "matrix" : "matrix_view") :
             _cpp_is_cube(T) ? (owned ? "cube" : "cube_view") : (owned ? "array" : "view")
         return "rk_cpp::$kind<$(_cpp_portable_type(eltype(T), false))>"
@@ -32,7 +32,7 @@ _cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} ?
 # preserve this recursively. The runtime constructs elements in place. Only a
 # write into an element that its nested array alone holds writes through one
 # (`_cpp_element_target`).
-_cpp_element_needs_alias(T) = T <: AbstractUnitRange ? false :
+_cpp_element_needs_alias(T) = _cpp_lazy_range(T) ? false :
     _stored_array(T) || _cpp_is_qr_q(T) ||
     (_cpp_is_record(T) && any(_cpp_element_needs_alias, _cpp_record_types(T)))
 function _cpp_array_element(ctx, T)
@@ -668,7 +668,7 @@ _cpp_loop_release(mark, roots = String[]) =
 function _cpp_loop_roots(ctx, ex)
     roots = String[]
     for (name, v) in ctx.locals
-        name isa Symbol && v isa _CppValue && (_cpp_has_array(v.T) && !(v.T <: AbstractUnitRange) &&
+        name isa Symbol && v isa _CppValue && (_cpp_has_array(v.T) && !_cpp_lazy_range(v.T) &&
             _cpp_assigns(ex, name) || _cpp_is_table(v.T) && _cpp_changes_table(ex, name)) &&
             !(v.code in roots) && push!(roots, v.code)
     end
@@ -695,7 +695,7 @@ end
 const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "uninitialized", "copy", "prefix", "broadcast_length",
     "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "convert_int128", "sin", "cos", "tan", "loggamma", "checked_size_add",
     "size", "filled_matrix", "filled_cube", "ode_rk45", "dict_insert", "dict_set", "dict_get_set", "dict_get",
-    "dict_sorted_keys", "dict_sorted_values")
+    "dict_sorted_keys", "dict_sorted_values", "stepped")
 function _cpp_portable_body(body)
     for name in _CPP_CONTEXT_HELPERS
         replacement = name == "at" ? "get" : name

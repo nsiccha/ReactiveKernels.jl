@@ -7,17 +7,21 @@ struct _CppLoopBounds
     locals::Dict{Symbol,Any}
     iterator::Symbol
     iteration::_CppValue
-    sequence::String
+    interval::String
     body::Any
     names::Dict{String,String}
     lines::Vector{String}
 end
 
+# A loop over one of these stays between its ends.
+_cpp_bounds_range(T) = T <: AbstractUnitRange{Int64} || T === _CppStepRange
+
 function _cpp_bounds_loop!(child, parent, symbol, iteration, T, sequence, body)
-    _cpp_is_portable(child) && T <: AbstractUnitRange{Int64} || return
+    _cpp_is_portable(child) && _cpp_bounds_range(T) || return
     _cpp_assigns(body, symbol) && return
     push!(child.bounds, _CppLoopBounds(copy(parent.locals),
-        symbol, iteration, sequence, body, Dict{String,String}(), String[]))
+        symbol, iteration, T === _CppStepRange ? "rk_cpp::index_span($sequence)" :
+            "rk_cpp::index_interval{$sequence.first, $sequence.last, $sequence.first <= $sequence.last}", body, Dict{String,String}(), String[]))
 end
 
 function _cpp_bounds_lines(child, parent)
@@ -61,8 +65,7 @@ function _cpp_bounds_interval(loop, ctx, ex, array)
         if ex === loop.iterator
             now = get(ctx.locals, ex, nothing)
             now isa _CppValue && now.T === Int64 && now.code == loop.iteration.code || return nothing
-            s = loop.sequence
-            return "rk_cpp::index_interval{$s.first, $s.last, $s.first <= $s.last}"
+            return loop.interval
         end
         value = _cpp_bounds_local(loop, ctx, ex)
         value isa _CppValue && value.T === Int64 || return nothing

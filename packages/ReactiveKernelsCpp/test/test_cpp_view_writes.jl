@@ -830,7 +830,11 @@ end
 const STALE = "read after a write"
 const LOOPED = "a loop reads a view and writes its parent"
 const REASSIGNED = "read after a loop or an arm assigned the name of its parent another array"
-const TUPLE = "tuples containing arrays"
+# The exception runtime's tuple holds a copy of an array that another name reads.
+const HELD = "the exception runtime's tuple holds a copy, which misses the write"
+const HELD_WRITE = "writing an array of a tuple is not translated yet by the exception runtime"
+const TAKEN = "shares an array only with a name that is new there"
+const KEPT = "holds its first one is not translated yet by the exception runtime"
 # Each program with the message that each runtime refuses it with, or
 # `nothing` where it translates.
 const CASES = [
@@ -879,8 +883,8 @@ const CASES = [
     (:view_of_itself_written, STALE,                         STALE),
     (:last_entries,           nothing,                       nothing),
     (:closure_view,           nothing,                       nothing),
-    (:tuple_view,             TUPLE,                         nothing),
-    (:tuple_gather,           TUPLE,                         STALE),
+    (:tuple_view,             HELD,                          nothing),
+    (:tuple_gather,           HELD,                          STALE),
     (:stored_over_array,      nothing,                       nothing),
     (:transposed_gather,      nothing,                       nothing),
     (:reassigned_view,        nothing,                       nothing),
@@ -893,17 +897,17 @@ const CASES = [
     (:refreshed_before_a_read, nothing,                      nothing),
     (:taken_for_the_next_run, STALE,                         STALE),
     (:left_in_the_middle,     STALE,                         STALE),
-    (:written_through_a_later_name, "alias assignment",      nothing),
+    (:written_through_a_later_name, KEPT,                    nothing),
     (:unrelated_writes,       nothing,                       nothing),
-    (:splat_range,            TUPLE,                         nothing),
-    (:splat_gather,           TUPLE,                         "also passed a view of it"),
+    (:splat_range,            HELD_WRITE,                    nothing),
+    (:splat_gather,           HELD_WRITE,                    "also passed a view of it"),
     (:similar_rebound,        nothing,                       nothing),
-    (:fresh_copied,           "alias assignment",            nothing),
-    (:fresh_given,            "alias assignment",            nothing),
-    (:fresh_fields,           TUPLE,                         nothing),
+    (:fresh_copied,           KEPT,                          nothing),
+    (:fresh_given,            KEPT,                          nothing),
+    (:fresh_fields,           nothing,                       nothing),
     (:fresh_beside_chosen,    nothing,                       nothing),
     (:shared_chosen,          STALE,                         STALE),
-    (:shared_fields,          TUPLE,                         nothing),
+    (:shared_fields,          TAKEN,                         nothing),
     (:fresh_and_shared,       nothing,                       nothing),
     (:view_nest_3,            nothing,                       nothing),
     (:called_writes,          nothing,                       nothing),
@@ -912,8 +916,8 @@ const CASES = [
     (:cells_write_copies,     nothing,                       nothing),
     (:cells_write_inputs,     nothing,                       nothing),
     (:child_writes,           nothing,                       nothing),
-    (:tuple_field_writes,     TUPLE,                         nothing),
-    (:named_field_writes,     TUPLE,                         nothing),
+    (:tuple_field_writes,     nothing,                       nothing),
+    (:named_field_writes,     nothing,                       nothing),
 ]
 kernel(name) = getglobal(CppViewWriteTests, name)
 const INPUTS = ([1.0, 2.0, 3.0], [-0.5, 4.0, 0.25], [2.0, -3.5, 1.5])
