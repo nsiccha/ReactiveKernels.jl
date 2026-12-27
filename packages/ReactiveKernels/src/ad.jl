@@ -2091,10 +2091,45 @@ end
     slot[] = op($(_operand_fields(args)...))
 end
 
+# Compiling both arms of a choice otherwise compiles the array loops of
+# fresh! even for steps the exemplar never reaches. Let inference see the
+# result type, but share the call site so fresh! compiles on first use.
+# Pay that dispatch only in conditional steps of the sizing evaluation.
+@inline branch!(::Driver, slot::Base.RefValue, op, args::Vararg{Any,N}) where {N} =
+    deferred!(slot, op, args)
+@noinline deferred!(slot::Base.RefValue, @nospecialize(op), @nospecialize(args::Tuple)) =
+    fresh!(slot, op, args)
+@inline branch!(driver::Driver, slot::Base.RefValue, op::_AuthoredPlateOp,
+                args::Vararg{Any,N}) where {N} = driver(slot, op, args...)
+
 @generated run(f::F, tables, args::Tuple) where {F} = quote
     $(Expr(:meta, :noinline))
     $(_native_body_call_expr(F, :f, Any[:tables, _operand_fields(args)...]))
 end
+end
+
+# Instrument the sizing body in one pass. Keep the kernel's own function
+# when no call changes, and leave the shared program and its guards intact.
+Base.@nospecializeinfer function _ad_exemplar_expr!(
+        calls::Vector{Vector{Any}}, @nospecialize(node), conditional::Bool = false)
+    node isa Expr && node.head !== :quote || return node
+    call = node.head === :(=) ? node.args[2] : node
+    if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
+        return _pr_noting_plate!(calls, node, call)
+    end
+    choice = node.head === :if || node.head === :elseif ||
+             node.head === :&& || node.head === :||
+    args = node.args
+    for (i, arg) in enumerate(node.args)
+        changed = _ad_exemplar_expr!(calls, arg, conditional || (choice && i > 1))
+        changed === arg && continue
+        args === node.args && (args = copy(args))
+        args[i] = changed
+    end
+    if conditional && node.head === :call && first(args) === _CACHE_APPLY_ARG
+        return Expr(:call, GlobalRef(_ADExemplarRun, :branch!), args...)
+    end
+    args === node.args ? node : Expr(node.head, args...)
 end
 
 # The body every exemplar run of a kernel evaluates: the kernel's own, with a
@@ -2112,8 +2147,9 @@ Base.@nospecializeinfer function _ad_exemplar_body(@nospecialize(kernel::NonAllo
     @lock programs.lock begin
         programs.exemplar === nothing || return programs.exemplar::_ADExemplarBody
         f, calls = getfield(kernel, :f), Vector{Any}[]
-        if f isa RuntimeGeneratedFunction && _has_plate_programs(ast)
-            f = compile(_nonallocating_body(_pr_noting_plates!(calls, ast)))
+        if f isa RuntimeGeneratedFunction
+            body = _ad_exemplar_expr!(calls, ast)
+            body === ast || (f = compile(_nonallocating_body(body)))
         end
         programs.exemplar = _ADExemplarBody(f, calls)
     end
