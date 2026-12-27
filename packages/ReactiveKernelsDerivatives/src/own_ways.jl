@@ -288,16 +288,21 @@ A method of the author's for one of Julia's functions that can get a `V`, which 
 
 Beside a line whose module is not known, every package that is loaded counts as the author's. All of them have methods that take
 anything, as Compat's `Iterators.cycle(xs, n)`. Such a one takes the `T` too, so one of these packages needs a type that has the `V` alone.
+Nor does one run that needs an object of a package of which the kernel has nothing, as `write(::Writer, ::SubArray)` in ZipFile does:
+`at_hand` are those that it has something of, or `nothing` where that is not known (`packages_at_hand`).
 """
-function own_way_for(b::Builder, V, T)
+function own_way_for(b::Builder, V, T, at_hand)
     known, own, of_lines = answers(b), own_roots(b), roots(code_around(b).modules)
     is_open(P) = P === Any || P isa TypeVar && P.ub === Any || P isa Core.TypeofVararg && (!isdefined(P, :T) || is_open(P.T))
     # What a method says of an argument. In `f(::Type{P})` it is `P`, and what is left open in `P{T} where {T}` can be anything.
     said(P) = (U = Base.unwrap_unionall(P); U isa DataType && U <: Type && !isempty(U.parameters) ? first(U.parameters) : P)
-    get!(known.of_a_call, (own_way_for, V, T, of_lines)) do
+    # In an extension the method is from one package, and the type from another.
+    is_away(N) = (home = Base.moduleroot(parentmodule(N)); !(home in of_lines || home in at_hand || by_convention(home)))
+    get!(known.of_a_call, (own_way_for, V, T, of_lines, at_hand)) do
         for (root, m) in task_local_storage(:own_ways).methods
             called, given... = Base.unwrap_unionall(m.sig).parameters
             root in own && any(F -> F isa DataType && may_be_julias(F), called_types(called)) || continue
+            root in of_lines || at_hand === nothing || !any(P -> needs(is_away, P), given) || continue
             named = mapreduce(P -> named_in(said(P)), vcat, given; init = Any[])
             has(N, X) = N !== Any && typeintersect(closed(N), X) !== Union{}
             # One for an object of the author's and any array, such as `*(::Mine, ::AbstractVector)`, was asked about with the `T`.
@@ -306,6 +311,54 @@ function own_way_for(b::Builder, V, T)
         end
         nothing
     end
+end
+"""
+Whether no value of the type `P`, out of a signature, gets by without a type that `is_away`: an object, a type or a function. An
+`xs::Theirs...` can be empty, and a `Union{Theirs,Float64}` be a number.
+"""
+needs(is_away, P) = P isa TypeVar ? needs(is_away, P.ub) : P isa UnionAll ? needs(is_away, P.body) :
+    P isa Union ? needs(is_away, P.a) && needs(is_away, P.b) :
+    P isa Core.TypeofVararg ? isdefined(P, :N) && P.N isa Int && P.N > 0 && needs(is_away, P.T) :
+    P isa DataType && (is_away(P) || any(X -> needs(is_away, X), P.parameters))
+"""
+The packages that the kernel has something of: a value, a constant, or a function in one of its `steps`, also as a part of another.
+`nothing` where a type leaves open what it holds, or where nobody asks.
+"""
+function packages_at_hand(b::Builder, steps)
+    # Where the module of each line is known, no package counts only because it is loaded.
+    issubset(own_roots(b), roots(code_around(b).modules)) && return nothing
+    types = Set{Any}(values(b.types))
+    foreach(x -> push!(types, Core.Typeof(x)), values(b.bindings))
+    look(x) = x isa Expr ? foreach(look, x.args) : x isa Union{Symbol,LineNumberNode} ? nothing : push!(types, x isa QuoteNode ? Core.Typeof(x.value) : atom_type(b, x))
+    each_step(steps) do s
+        s isa Statement && (push!(types, Core.Typeof(s.f)); foreach(look, s.args))
+        s isa Written && look(s.expression)
+    end
+    found = Set{Module}()
+    all(T -> roots_named!(found, T), types) ? sort!(filter(!by_convention, collect(found)); by = string) : nothing
+end
+"""
+Put the top modules of all types that `T` names into `found`, and of those above them: an object of one package can be an `AbstractTheirs`
+of another. `false` where a value of the type can hold anything, as a `Vector{Any}` can. A type such as `Symmetric`, as a constant, holds nothing.
+"""
+function roots_named!(found, T, is_a_constant = false)
+    for N in named_in(T, Any[], true)
+        N = Base.unwrap_unionall(N)
+        # The two of a `Union` are in the list themselves.
+        N isa DataType || continue
+        if N <: Type
+            X = isempty(N.parameters) ? nothing : only(N.parameters)
+            X isa Type || return false
+            roots_named!(found, X, true)
+            continue
+        end
+        is_a_constant || !isabstracttype(N) || return false
+        while N !== Any
+            push!(found, Base.moduleroot(parentmodule(N)))
+            N = Base.unwrap_unionall(supertype(N))
+        end
+    end
+    true
 end
 name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_unionall(way.method.sig).parameters[1])) : string(nameof(way.f))
 "Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."

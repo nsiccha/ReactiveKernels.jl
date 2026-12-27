@@ -374,6 +374,55 @@ views_in(kernel) = length(collect(eachmatch(r"\bview\(", string(late(code_expr, 
         foreach(Base.delete_method, theirs())
     end
 end
+# A method that needs an object of a package does not run where the kernel has nothing of that package. For ZipFile's `write(::Writer, ::SubArray)`, which comes
+# with some of the example models, the gradient of a hidden Markov model copied its columns in every pass. One module here stands for the package with the
+# types, and one for an extension with methods for them. Nothing in Julia calls `bitreverse` with an array, so no code has to be compiled anew.
+const HAS_THE_TYPES, EXTENDS_IT = (only(filter(m -> nameof(m) === name, Base.loaded_modules_array())) for name in (:LogExpFunctions, :MutatingFunctions))
+Core.eval(HAS_THE_TYPES, :(module OfAnotherPackage; abstract type Kind end; struct Writer <: Kind; level::Int; end; abstract type Tracer <: Real end; ours(x) = x; end))
+struct OfThisFile <: HAS_THE_TYPES.OfAnotherPackage.Kind end
+function views_beside(kernel, package, method)
+    before = collect(methods(bitreverse))
+    try
+        Core.eval(package, Expr(:block, :(using LinearAlgebra: Diagonal), :(const $(gensym()) = nothing), method))
+        return views_in(kernel)
+    finally
+        foreach(Base.delete_method, setdiff(collect(methods(bitreverse)), before))
+    end
+end
+const NEEDS_THEIRS = let P = HAS_THE_TYPES.OfAnotherPackage, V = SubArray{Float64,1}
+    ["ZipFile's `write`" => :(Base.bitreverse(w::$(P.Writer), x::SubArray{T,N,A}) where {T,N,A<:Array} = 7.0), "a vector of theirs" => :(Base.bitreverse(x::$V, y::Vector{<:$(P.Tracer)}) = 7.0),
+        "a type of theirs" => :(Base.bitreverse(::Type{<:$(P.Kind)}, x::$V) = 7.0), "a number of theirs in the view" => :(Base.bitreverse(x::SubArray{T}, y::T) where {T<:$(P.Tracer)} = 7.0),
+        "in a tuple" => :(Base.bitreverse(x::$V, t::Tuple{$(P.Writer),Any}) = 7.0), "their function" => :(Base.bitreverse(::typeof($(P.ours)), x::$V) = 7.0)]
+end
+const RUNS_WITHOUT = let P = HAS_THE_TYPES.OfAnotherPackage, V = SubArray{Float64,1}
+    ["a view alone" => :(Base.bitreverse(x::$V) = 7.0), "a number instead" => :(Base.bitreverse(x::$V, y::Union{$(P.Writer),Float64}) = 7.0), "a view or theirs" => :(Base.bitreverse(x::Union{$V,$(P.Writer)}) = 7.0),
+        "one of two vectors" => :(Base.bitreverse(x::$V, y::Union{Vector{Float64},Vector{<:$(P.Tracer)}}) = 7.0), "any type" => :(Base.bitreverse(x::$V, y::T) where {T} = 7.0),
+        "behind two of any type" => :(Base.bitreverse(f, op, x::$V) = 7.0), "none of theirs behind it" => :(Base.bitreverse(x::$V, ys::$(P.Writer)...) = 7.0),
+        "a tuple that can be empty" => :(Base.bitreverse(x::$V, ys::Tuple{Vararg{$(P.Writer)}}) = 7.0), "its own number" => :(Base.bitreverse(x::SubArray{T}, y::Vector{T}) where {T<:Real} = 7.0),
+        "a type of the standard library" => :(Base.bitreverse(x::$V, D::Diagonal) = 7.0)]
+end
+@testset "a method that needs an object of another package does not make the gradient copy its columns: $what" for (what, method) in NEEDS_THEIRS, package in (HAS_THE_TYPES, EXTENDS_IT)
+    @test views_beside(WithoutAModule.scans_columns, package, method) == 6
+end
+# Two of the views are the kernel's own, those of `eachcol`.
+@testset "but one that can run without such an object does: $what" for (what, method) in RUNS_WITHOUT
+    @test views_beside(WithoutAModule.scans_columns, HAS_THE_TYPES, method) == 2
+end
+# The last can hold anything, so what the other packages of the session have counts too.
+@testset "and one that needs it, where the kernel has a `$T`" for (T, needed) in let P = HAS_THE_TYPES.OfAnotherPackage
+        [Vector{P.Writer} => P.Writer, Vector{OfThisFile} => P.Kind, Vector{Tuple{Int,P.Writer}} => P.Writer, Vector{typeof(P.ours)} => typeof(P.ours), Vector{Type{P.Writer}} => Type{P.Writer}, Vector{Any} => P.Writer]
+    end
+    kernel = Core.eval(WithoutAModule, :(@kernel scans_beside_an_object(q::Vector{Float64}, X::Matrix{Float64}, held::$T) = begin
+        xs = eachcol(X)
+        ys::Vector{Float64} = scan(xs; init = q) do s, x
+            t = tanh.(s .* 0.5 .+ x)
+            t, dot(t, x)
+        end
+        lp::Float64 = sum(ys) * length(held)
+    end))
+    T === Vector{Any} || @test late(views_in, kernel) == 6
+    @test late(views_beside, kernel, EXTENDS_IT, :(Base.bitreverse(x::SubArray{Float64,1}, w::$needed) = 7.0)) == 2
+end
 # With `Float32`: Julia itself does not get by with another `getindex` for a `Vector{Float64}`. Without the refusal the
 # slope of the first line was 164.01 for 3.04 beside this one: the gradient reads there the numbers that it has kept of each pass.
 # Those of `dot(view(q, 1:2), Float32[2, 3])` were [7, 7, 7] for [2, 3, 0], as it reads the slopes that it adds up.
