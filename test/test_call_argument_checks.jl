@@ -167,4 +167,49 @@ end
     @test_throws MethodError prepare(cells_made_untyped)(1:4, [1.5])
 end
 
+# A law of a mean or of its logarithm, and one around it that calls it either way. Each call
+# computes the other's argument, and two results of the outer law make both calls.
+const means = Ref(0)
+mean_of(l) = (means[] += 1; exp(l))
+@kernel inner_law(y::Real, mu::Float64, phi::Float64) = begin
+    log_mu::Float64 = mu >= 0 ? log(mu) : NaN
+    @recipe mu::Float64 = mean_of(log_mu)
+    value::Float64 = y * log_mu - phi
+    @recipe value::Float64 = y * log(mu) - phi
+end
+const inner_by_log = extract(inner_law; have = (:y, :log_mu, :phi), want = :value)
+@kernel outer_law(mu::Float64, phi::Float64) = begin
+    log_mu::Float64 = mu >= 0 ? log(mu) : NaN
+    @recipe mu::Float64 = mean_of(log_mu)
+    logpdf(y::Real)::Float64 = begin
+        lp::Float64 = inner_by_log(y, log_mu, phi)
+        @recipe lp::Float64 = inner_law(y, mu, phi)
+        lp + 1.0
+    end
+    logkernel(y::Real)::Float64 = begin
+        lk::Float64 = inner_by_log(y, log_mu, phi)
+        @recipe lk::Float64 = inner_law(y, mu, phi)
+        lk
+    end
+end
+@kernel by_log(q, y) = outer_law(; log_mu = q[1], phi = q[2]).logpdf(y)
+@kernel kernel_by_log(q, y) = outer_law(; log_mu = q[1], phi = q[2]).logkernel(y)
+@kernel by_mean(q, y) = outer_law(q[1], q[2]).logpdf(y)
+@kernel cells_by_log(q, ys) = begin
+    total = sum(plate(ys, Ref(q)) do y, q; outer_law(; log_mu = q[1], phi = q[2]).logpdf(y); end)
+end
+
+@testset "of two calls that compute each other's arguments, one is made" begin
+    for (kernel, q, y, expected) in ((by_log, [0.5, 2.0], 3.0, 0.5), (kernel_by_log, [0.5, 2.0], 3.0, -0.5),
+                                     (by_mean, [exp(0.5), 2.0], 3.0, 0.5), (cells_by_log, [0.5, 2.0], [3.0, 1.0], 0.0))
+        k = prepare(kernel)
+        means[] = 0
+        @test k(q, y) ≈ expected
+        # The mean is an argument of the call that is not made.
+        @test means[] == 0
+        @test_throws MethodError k(Float32.(q), y)
+        @test_throws MethodError k(q, complex(y))
+    end
+end
+
 end

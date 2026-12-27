@@ -192,6 +192,7 @@ Base.@nospecializeinfer _check_authored_bound(g::Graph, ports::Vector{Value},
 # graph's checks asks whether a selection reads or computes its value, so the
 # selection is indexed once rather than scanned for every check.
 struct _SelectionReads
+    recipes::Vector{Recipe}
     wanted::Set{ValueId}
     read::Set{ValueId}
     written::Set{ValueId}
@@ -210,7 +211,7 @@ function _SelectionReads(g::Graph, recipes, want = ())
             push!(written, canon_id(g, v.id))
         end
     end
-    _SelectionReads(wanted, read, written)
+    _SelectionReads(recipes, wanted, read, written)
 end
 _check_reads(g::Graph, c::InputCheck, have_ids, recipes, want = (), alternatives = nothing) =
     _check_reads(g, c, have_ids, _SelectionReads(g, recipes, want), alternatives)
@@ -242,21 +243,53 @@ function _authored_call_alternatives(g::Graph)
 end
 
 # Whether a selection makes this one of several alternative calls. The calls
-# share their result, so the result being computed says nothing: the call that
+# share their result, so the result being computed says nothing. The call that
 # is made is the one a selected recipe computes a body value of that no
-# alternative's body holds. An alternative the selection passed over is not
-# called, and none of its arguments is evaluated for it, like the call a
-# supplied result bypasses. A call recorded twice has no value of its own and
-# stays live with its result.
+# alternative's body holds and no call is given. Where the calls compute each
+# other's arguments, as a law of `mu` beside the same law of `log_mu` does, it
+# is the one whose own argument a selected recipe of its body reads. An
+# alternative the selection passed over is not called, and none of its
+# arguments is evaluated for it, like the call a supplied result bypasses. A
+# call recorded twice is one call.
 function _authored_call_selected(g::Graph, c::InputCheck, group, reads::_SelectionReads)
-    others = Set{ValueId}()
-    for d in group
-        d === c && continue
-        union!(others, (canon_id(g, v.id) for v in d.f.body))
+    alternatives = InputCheck[d for d in group if !_is_same_call(g, c, d)]
+    isempty(alternatives) && return true
+    given = Set{ValueId}()
+    foreach(d -> union!(given, _call_argument_ids(g, d)), group)
+    made = _call_made(g, c, alternatives, given, reads)
+    made in (:computed, :passed_over) && return made === :computed
+    others = Symbol[_call_made(g, d, InputCheck[e for e in group if !_is_same_call(g, d, e)], given, reads)
+                    for d in alternatives]
+    made === :read ? !(:computed in others) : !(:computed in others || :read in others)
+end
+_call_argument_ids(g::Graph, c::InputCheck) = ValueId[canon_id(g, a.id) for a in c.args if a isa Value]
+_is_same_call(g::Graph, c::InputCheck, d::InputCheck) = c === d || typeof(c.f) === typeof(d.f) &&
+    length(c.args) == length(d.args) && all(zip(c.args, d.args)) do (a, b)
+        a isa Value && b isa Value ? canon_id(g, a.id) == canon_id(g, b.id) : a === b
     end
-    own = Set{ValueId}(id for id in (canon_id(g, v.id) for v in c.f.body) if !(id in others))
-    isempty(own) && return true
-    any(in(reads.written), own)
+# What a selection shows of the call `c`: it has `:computed` a value of its body alone,
+# or `:read` an argument that `c` alone is given, or computes none of its own values
+# (`:passed_over`), or `c` has none (`:unknown`).
+function _call_made(g::Graph, c::InputCheck, alternatives, given, reads::_SelectionReads)
+    body = Set{ValueId}(canon_id(g, v.id) for v in c.f.body)
+    own, arguments = setdiff(body, given), Set{ValueId}(_call_argument_ids(g, c))
+    for d in alternatives
+        setdiff!(own, (canon_id(g, v.id) for v in d.f.body))
+        setdiff!(arguments, _call_argument_ids(g, d))
+    end
+    any(in(reads.written), own) && return :computed
+    isempty(arguments) || for r in reads.recipes
+        # Plain loops, as in `_SelectionReads`.
+        within = reading = false
+        for v in r.outputs
+            within |= canon_id(g, v.id) in body
+        end
+        for v in r.inputs
+            reading |= canon_id(g, v.id) in arguments
+        end
+        within && reading && return :read
+    end
+    isempty(own) ? :unknown : :passed_over
 end
 # The arguments of the checks a selection would run that it does not compute.
 # A call check proven in `g` (`_call_check_proven`) does not run, so it
@@ -286,17 +319,14 @@ end
 function _authored_call_order(g::Graph, recipes, checks, producer)
     calls = [c for c in checks if c.f isa _AuthoredCallCheck]
     isempty(calls) && return recipes
-    predecessors = Dict(r.id => Set{Int}() for r in recipes)
+    predecessors = _recipe_predecessors(g, recipes, producer)
     writers = Dict{ValueId,Vector{Int}}()
     for r in recipes
-        for input in r.inputs
-            p = get(producer, canon_id(g, input.id), nothing)
-            p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
-        end
         for output in r.outputs
             push!(get!(Vector{Int}, writers, canon_id(g, output.id)), r.id)
         end
     end
+    edges = Pair{Set{Int},Set{Int}}[]
     for c in calls
         argument_producers = Set{Int}()
         for a in c.args
@@ -308,17 +338,50 @@ function _authored_call_order(g::Graph, recipes, checks, producer)
         for value in c.f.body
             union!(body_recipes, get(writers, canon_id(g, value.id), ()))
         end
+        push!(edges, argument_producers => body_recipes)
         for rid in body_recipes, argument in argument_producers
             rid == argument || push!(predecessors[rid], argument)
         end
     end
     # Priority is the existing plan position, not the recipe id: argument
     # edges refine this order without rearranging otherwise-ready recipes.
-    order, _ = _availability_order(eachindex(recipes), Set{Int}(),
-        i -> predecessors[recipes[i].id], i -> (recipes[i].id,))
+    ordered(needs) = first(_availability_order(eachindex(recipes), Set{Int}(),
+        i -> needs[recipes[i].id], i -> (recipes[i].id,)))
+    order = ordered(predecessors)
+    if length(order) < length(recipes)
+        # A value of a call's body can be one that an argument is computed from: the call
+        # shares it with the code around it, which computes it first.
+        computed_from, needs = _recipe_predecessors(g, recipes, producer), _recipe_predecessors(g, recipes, producer)
+        for (arguments, body) in edges
+            before = _all_before(arguments, computed_from)
+            for rid in body
+                rid in before || union!(needs[rid], arguments)
+            end
+        end
+        order = ordered(needs)
+    end
     length(order) == length(recipes) ||
         throw(PlanningError("authored call argument dependencies are cyclic"))
     Recipe[recipes[i] for i in order]
+end
+# The recipes that compute what each of `recipes` reads.
+function _recipe_predecessors(g::Graph, recipes, producer)
+    predecessors = Dict(r.id => Set{Int}() for r in recipes)
+    for r in recipes, input in r.inputs
+        p = get(producer, canon_id(g, input.id), nothing)
+        p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
+    end
+    predecessors
+end
+# `recipes` and all that they are computed from.
+function _all_before(recipes, predecessors)
+    found, open = Set{Int}(recipes), collect(Int, recipes)
+    while !isempty(open)
+        for p in predecessors[pop!(open)]
+            p in found || (push!(found, p); push!(open, p))
+        end
+    end
+    found
 end
 
 # --- backward reachability -------------------------------------------------
