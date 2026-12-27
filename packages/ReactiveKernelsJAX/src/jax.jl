@@ -7759,7 +7759,7 @@ function _jax_call_keywords(ctx::_JaxContext,
     length(args) in (1, 2) && _jax_fixed_tuple_type(args[end]) !== nothing &&
         return _jax_tuple_fold(ctx, f, length(args) == 2 ? _jax_function_of(args[1]) : nothing,
                                args[end], last(only(kw)))
-    ctx.host === nothing && length(args) == 2 && _jax_is_array(args[2].T) && !_jax_ragged(args[2].T) &&
+    ctx.host === nothing && length(args) == 2 && _jax_is_array(args[2].T) &&
         (args = _PyVal[_jax_mapped_values(ctx, f, args; init = true)])
     reduced = _jax_call_positional(ctx, f, _jax_entries_beside_init(ctx, args, last(only(kw))))
     _jax_call(ctx, f === sum ? (+) : (*), [last(only(kw)), reduced])
@@ -10016,11 +10016,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal
     length(args) == 2 && _jax_fixed_tuple_type(args[2]) !== nothing &&
         return _jax_tuple_fold(ctx, sum, _jax_function_of(args[1]), args[2], nothing)
     length(args) == 2 && _jax_is_array(args[2].T) || _jax_error("this `sum` call", _jax_where(ctx))
-    # A row function can itself return an array. Reduce its results along
-    # their outer axis, with the lengths of those results.
-    _jax_ragged(args[2].T) &&
-        return _jax_function_call(ctx, sum, [_jax_broadcast(ctx, _jax_function_of(args[1]), [args[2]])])
     masked = _jax_mapped_values(ctx, sum, args)
+    _jax_ragged(args[2].T) && return _jax_function_call(ctx, sum, [masked])
     _PyVal("jnp.sum(" * _jax_padded_reduced(ctx, sum, masked, "0") * ")", _jax_reduced_type(sum, eltype(masked.T)))
 end
 # `g.(x)`, which the reduction `f(g, x)` reads. `g` of a padded array's padding is not part
@@ -10040,7 +10037,8 @@ function _jax_mapped_values(ctx::_JaxContext, f, args; init::Bool = false)
         end
     end
     mapped = _jax_broadcast(ctx, g, [x])
-    _PyVal(mapped.code, mapped.T, false, x.extent, "", _jax_padded_axes(x))
+    # A function of a row can itself return an array: its results have lengths of their own.
+    _jax_ragged(x.T) ? mapped : _PyVal(mapped.code, mapped.T, false, x.extent, "", _jax_padded_axes(x))
 end
 function _jax_reduces_nothing_to_error(f, g, @nospecialize(E))
     try

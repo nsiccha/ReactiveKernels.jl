@@ -2522,8 +2522,12 @@ Base.Float64(d::Doubled) = d.value
 @traceable Base.count(h::HalfOf) = 0
 Base.count(x::Vector{Doubled}) = -1
 Base.count(x::AbstractVector{Doubled}) = -2
+@traceable Base.prod(h::HalfOf) = 1.0
+@eval Base prod(x::Vector{$Doubled}) = 9.0
+@eval Base prod(x::AbstractVector{$Doubled}) = 8.0
 @kernel by_count(q::Vector{Float64}) = begin
     n::Int = count(map(Doubled, q))
+    p::Float64 = prod(map(Doubled, q))
 end
 @testset "a marked method of one of Julia's functions" begin
     inputs = ([1.0, 2.0], [1.0 2.0 3.0; 4.0 5.0 6.0])
@@ -2532,7 +2536,7 @@ end
         @test alone(inputs...) === value
         @test !occursin("Julia's own arrays", string(alone)) && bytes_of(alone, inputs) == 0
     end
-    @test prepare_nonallocating(plated_method(by_count, (:n,), ([1.0, 2.0],)))([1.0, 2.0]) === -1
+    @test prepare_nonallocating(plated_method(by_count, (:n, :p), ([1.0, 2.0],)))([1.0, 2.0]) === (n = -1, p = 9.0)
 end
 
 end

@@ -23,7 +23,13 @@ end
 ProceduresDevice._has_code(::Type{<:_TracedFunction}) = true
 _TracedFunction(f, methods, signatures) = (plain = _without_plans(f); _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods),typeof(plain),_added_methods(f)}(plain, methods))
 _added_methods(@nospecialize(f)) = f isa Function && _ours_or_julias(_module_of(f)) ?
-    Tuple{(m.sig for m in Base.methods(f) if !_ours_or_julias(m.module))...} : nothing
+    Tuple{(m.sig for m in Base.methods(f) if !_ours_or_julias(m.module) || _names_others(m.sig))...} : nothing
+# Whether a signature has a type of someone else's, also in a method that `@eval Base` defines.
+_names_others(@nospecialize(T)) =
+    T isa DataType ? !_ours_or_julias(parentmodule(T)) || any(_names_others, T.parameters) :
+    T isa UnionAll ? _names_others(T.var.ub) || _names_others(T.body) :
+    T isa Union ? _names_others(T.a) || _names_others(T.b) :
+    Base.isvarargtype(T) && isdefined(T, :T) && _names_others(T.T)
 
 # What the code that `_with_arena_locals` goes through may call: the module that gives its
 # names their values, the functions looked at before, and those that this code calls. It

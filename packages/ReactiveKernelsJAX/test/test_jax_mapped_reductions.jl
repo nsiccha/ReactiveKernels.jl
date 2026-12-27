@@ -56,6 +56,16 @@ end
 @kernel single(x::Float64, v::Vector{Float32}) = begin
     total = sum(a -> a * 2.0f0, v; init = x)
 end
+# Of whole rows: no row at all is an error too, unless there is a value to start from.
+@kernel over_rows(x::Float64, b::Rows) = begin
+    total = sum(r -> x * sum(r), b)
+end
+@kernel over_first(x::Float64, b::Rows) = begin
+    total = sum(r -> sum(w * r[1] * x for w in (2.0, 3.0)), b)
+end
+@kernel over_rows_from(x::Float64, b::Rows) = begin
+    total = sum(r -> x * sum(r), b; init = x) + prod(r -> x * r[1], b; init = x)
+end
 
 @kernel counted(x::Float64, b::Rows) = begin
     z = plate(b) do y; x * count(p -> x * p > 1.0, y); end
@@ -174,6 +184,9 @@ add(whole, "whole, empty", (; v = Float64[]))
 add(whole_matrix, "whole_matrix", (; m = [1.0 2.0; 3.0 4.0]))
 add(whole_matrix, "whole_matrix, no rows", (; m = zeros(0, 2)))
 add(whole_matrix, "whole_matrix, no columns", (; m = zeros(2, 0)))
+for kernel in (:over_rows, :over_first, :over_rows_from), (name, b) in (("full rows", [[1.0, 2.0, 3.0], [2.0]]), ("no row", Vector{Float64}[]))
+    add(getfield(@__MODULE__, kernel), "$kernel, $name", (; b))
+end
 add(single, "single", (; v = Float32[1.1, 2.2]))
 
 @testset "jax_source: sum(f, x) and prod(f, x)" begin
@@ -196,7 +209,7 @@ add(single, "single", (; v = Float32[1.1, 2.2]))
                 @test haskey(g, :grad) && isapprox(only(g.grad), only(rk_fd_gradient(v -> f(v[1]), [j.args.x])); rtol = 1e-5, atol = 1e-6)
             end
         end
-        @test errors == 3 * (8 + 8)
+        @test errors == 3 * (8 + 8 + 2)
     else
         @test_skip "RK_JAX_PYTHON names no Python with jax"
     end
