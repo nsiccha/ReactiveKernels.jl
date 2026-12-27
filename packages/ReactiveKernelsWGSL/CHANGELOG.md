@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4
+
+- `wgsl_source` accepts a kernel that calls a rule from `derivative_rule` or
+  `scalar_derivative_rule` for its value, also in a `plate`. The shader
+  computes the rule's primal, as for a kernel with the same formula.
+  Requires ReactiveKernels 0.2.389.
+
 ## 0.1.3
 
 - `wgsl_source`, `wgsl_precision` and `wgsl_refusals` use the Julia source
