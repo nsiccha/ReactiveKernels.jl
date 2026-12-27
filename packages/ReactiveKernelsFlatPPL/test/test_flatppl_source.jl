@@ -6600,6 +6600,16 @@ end
         scaled_total(v, a)
     end
 end
+@kernel shared_scaled(x::V, b::V) = begin
+    y = plate(b) do a
+        sum(x .* a)
+    end
+end
+@kernel shared_times(x::V, b::V) = begin
+    y = plate(b) do a
+        sum(x * a)
+    end
+end
 @kernel over_in_arm(x::V, a::Float64, flag::Bool) = y = flag ? sum(x / a) + sum(log.(x) * a) : x[1]
 
 @testset "A whole real vector times or over a number" begin
@@ -6623,6 +6633,15 @@ end
     same(cells_scaled, (x, cells, b) -> [scaled_total(x[i], a) for (i, a) in zip(cells, b)],
          (; x=[0.1, 0.2, 0.7], cells=[[1, 3], [2]], b=[0.4, -1.1]),
          (; x=sin.(1.0:30), cells=[collect(1:5), [2, 2], collect(3:30)], b=[0.4, -1.1, 2.0]))
+    # A vector that all cells share, with as many entries as there are cells and with more.
+    for d in ((; x=[0.4, -1.3], b=[0.7, 2.0]), (; x=[0.4, -1.3, 0.2], b=[0.7, 2.0]))
+        dotted = try emit(shared_scaled, d) catch e; e end
+        if dotted isa Exception
+            @test_throws typeof(dotted) emit(shared_times, d)
+        else
+            check(shared_times, (x, b) -> [sum(x * a) for a in b], d)
+        end
+    end
     # The arm that is not taken leaves no NaN in a slope.
     for d in ((; x=[0.4, 1.3], a=0.7, flag=true), (; x=[-0.4, 1.3], a=0.0, flag=false))
         check(over_in_arm, (x, a, flag) -> flag ? sum(x / a) + sum(log.(x) * a) : x[1], d)
