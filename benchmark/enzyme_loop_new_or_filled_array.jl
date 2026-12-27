@@ -2,9 +2,10 @@
 # a pass fills a buffer from the array of the pass before, or makes a new array
 # where that array is the buffer itself. Registered Enzyme 0.13.233 and 0.13.234
 # on Julia 1.12.7 give a wrong value and gradient from the second pass on, without
-# an error (5.5 for 8.5 after two passes). The same loop without `axes` and `@simd`
-# ends in a segmentation fault there. Registered 0.13.233 on Julia 1.10.12 is right,
-# and so is Enzyme dogfood 0.13.234 (libEnzyme 9ed4dae4) on Julia 1.12.7.
+# an error (5.5 for 8.5 after two passes). Another form ended in a segmentation fault
+# there: the buffer passed as it is and not in a `Ref`, the loop `for i in 1:3`
+# without `@simd`, and no comparison of the `axes`. Registered 0.13.233 on Julia 1.10.12
+# is right, and so is Enzyme dogfood 0.13.234 (libEnzyme 9ed4dae4) on Julia 1.12.7.
 # No RK package is needed here.
 using Enzyme, Test
 
