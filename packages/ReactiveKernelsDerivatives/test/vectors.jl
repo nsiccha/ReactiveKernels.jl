@@ -1108,6 +1108,20 @@ vectors_shut(kernel, (q, y, moves), which) = (q, y, [vectors_leads(which, (kerne
     end
 end
 
+# Enzyme brings methods for Julia's functions with it. Where a line has no module that is known, as in a `scan` or beside a bare call, those of
+# every package that is loaded count as the author's. The gradient is the same as without Enzyme, and does not copy its columns.
+@kernel vectors_beside_a_bare_call(q::Vector{Float64}, y::Vector{Float64}) = begin
+    z = cumsum(y)
+    lp::Float64 = begin
+        x = copy(q)
+        for t in 1:3; x = x .* sin.(x) .+ z; end
+        sum(x)
+    end
+end
+@testset "vectors: a column is read through a view beside Enzyme: $name" for (name, kernel) in ((:scans_vectors, VK.scans_vectors), (:beside_a_bare_call, vectors_beside_a_bare_call))
+    @test length(collect(eachmatch(r"\bview\(", string(code_expr(gradient_kernel(kernel; active = :q, want = :lp)))))) == 5
+end
+
 @testset "vectors: two slopes with the same numbers are two arrays" begin
     g = gradient_kernel(VK.two_results; active = (:q, :x, :z), want = :lp)
     args = ([0.7, 0.2], [0.1, -0.4, 0.3], [1.0, 0.5, -2.0], [0.6, -1.1, 0.9])

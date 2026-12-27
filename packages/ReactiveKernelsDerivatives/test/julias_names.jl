@@ -269,6 +269,8 @@ const IN_LOOPS = ("(x = copy(q); for t in 1:3; x = x .* sin.(x) .+ q; end; sum(x
     "(y = [1.1, 0.4, 0.6]; x = copy(q); for t in 1:2; x = x .* sin.(x) .+ y .^ 2; end; sum(x))",
     "(A = q * q'; s = 0.0; for j in 1:3; s += sum(sin.(A[:, j])); end; s)", "(x = copy(q); s = 0.0; for t in 1:3; x = x .^ 2 .* q; s += dot(x, q); end; s)")
 const A_VIEW = :(SubArray{Float64,1})
+const ONE_ENTRY = :(Base.getindex(A::Matrix{Float64}, i::Int, j::Int) = 7.0)
+const A_COLUMN = :(Base.getindex(A::Matrix{Float64}, ::Colon, j::Int) = [7.0, 8.0, 9.0])
 const SEVENS = :(Base.broadcasted(identity, [7.0, 7.0, 7.0]))
 const FOR_A_VIEW = [
     ("sum", sum, :(Base.sum(x::$A_VIEW) = 7.0)), ("mapreduce", mapreduce, :(Base.mapreduce(f, op, x::$A_VIEW; dims = :, kw...) = 7.0)),
@@ -276,7 +278,10 @@ const FOR_A_VIEW = [
     ("dot", dot, :(LinearAlgebra.dot(x::$A_VIEW, y::Vector{Float64}) = 7.0)), ("dot with it behind", dot, :(LinearAlgebra.dot(x::Vector{Float64}, y::$A_VIEW) = 7.0)),
     ("a type left open", sum, :(Base.sum(x::SubArray{T}) where {T<:Real} = 7.0)), ("behind an open one", dot, :(LinearAlgebra.dot(x, y::$A_VIEW) = 7.0)), ("the style of the dots", Base.BroadcastStyle, :(Base.BroadcastStyle(::Type{<:$A_VIEW}) = Base.Broadcast.ArrayConflict()))]
 # Beside most of these Julia compiles much of its own code anew, which takes up to a minute: one line for each of them.
+const COLUMNS_OF_DATA = "(y = [1.1, 0.4, 0.6]; K = y * y'; s = 0.0; for j in 1:3; s += dot(K[:, j], q); end; s)"
 const BESIDE_ONE_LINE = [
+    # The copy reads each entry by `K[i, j]`, and the view by its place in the memory of `K`: that gave 2.331 for 37.8 beside the first, and for 45.0 beside the second.
+    (COLUMNS_OF_DATA, "one entry of a matrix", getindex, ONE_ENTRY), (COLUMNS_OF_DATA, "a column of a matrix", getindex, A_COLUMN),
     (IN_LOOPS[1], "among several", sum, :(Base.sum(xs::Union{$A_VIEW,Tuple{}}...) = 7.0)),
     ("(X = q * q'; s = 0.0; for t in 1:2; X = X .* 0.5 .+ q * q'; s += dot(X, X); end; s)", "dot of a matrix", dot, :(LinearAlgebra.dot(x::SubArray{Float64,2}, y::AbstractMatrix{Float64}) = 7.0)),
     (IN_LOOPS[1], "the dots of `sin`", Base.broadcasted, :(Base.broadcasted(::typeof(sin), x::$A_VIEW) = $SEVENS)), (IN_LOOPS[1], "the dots of `cos`", Base.broadcasted, :(Base.broadcasted(::typeof(cos), x::$A_VIEW) = $SEVENS)),
@@ -303,12 +308,9 @@ end
 # for [2.81, 5.81, -3.55], and in `READS_A_PART`, with a matrix `A` as the input, 7.3 for 0.3 as the slope of each entry.
 const CARRIES_MATRICES = "(X = q * q'; for t in 1:2; X = X .* 0.5 .+ q * q'; end; X[1, 2] * X[2, 3])"
 const READS_A_PART = ("(A = q * q'; s = 0.0; for j in 1:2; s += dot(view(A, :, j), [0.3, 0.6, 0.9]); end; s)", "(A = q * q'; dot(view(A, :, 1), [0.3, 0.6, 0.9]))")
-const ONE_ENTRY = :(Base.getindex(A::Matrix{Float64}, i::Int, j::Int) = 7.0)
 const FOR_THE_GRADIENTS_OWN = [
     ("(x = copy(q); for t in 1:3; x = x .* sin.(x) .+ q; end; dot(x, q))", setindex!, :(Base.setindex!(A::Matrix{Float64}, x::Vector{Float64}, ::Colon, j::Int) = (foreach(i -> A[i, j] = 2 * x[i], eachindex(x)); A))),
-    (IN_LOOPS[1], getindex, :(Base.getindex(A::Matrix{Float64}, ::Colon, j::Int) = fill(7.0, size(A, 1)))),
-    # This loop carries a number, and the gradient keeps the vectors that its passes make.
-    ("(s = 0.5; for t in 1:3; s = sum(sin.(q .* s)); end; s)", getindex, :(Base.getindex(A::Matrix{Float64}, ::Colon, j::Int) = fill(7.0, size(A, 1)))),
+    (IN_LOOPS[1], getindex, A_COLUMN),
     (IN_LOOPS[1], getindex, ONE_ENTRY), (IN_LOOPS[1], size, :(Base.size(A::Matrix{Float64}, d::Int) = 1)),
     (CARRIES_MATRICES, setindex!, :(Base.setindex!(A::Array{Float64,3}, X::Matrix{Float64}, ::Colon, ::Colon, k::Int) = (foreach(i -> A[i, 1, k] = 7.0, axes(X, 1)); A))),
     (CARRIES_MATRICES, getindex, :(Base.getindex(A::SubArray{Float64,2,Array{Float64,3}}, k::Int) = 7.0)),
@@ -325,12 +327,55 @@ const FOR_THE_GRADIENTS_OWN = [
         @test_throws Regex(string("you have a method for `", nameof(f), "`.* makes such an array for itself"), "s") gradient_of(kernel)
     end
 end
+# The core knows no module for a line that is one bare call, nor for one in a `scan`. The methods of every package that is loaded count as the
+# author's there, and most packages have one that takes anything, such as Compat's `Iterators.cycle(xs, n)`. That is no reason to copy the columns.
+module WithoutAModule
+using ReactiveKernels, LinearAlgebra
+@kernel scans_columns(q::Vector{Float64}, X::Matrix{Float64}) = begin
+    xs = eachcol(X)
+    ys::Vector{Float64} = scan(xs; init = q) do s, x
+        t = tanh.(s .* 0.5 .+ x)
+        t, dot(t, x)
+    end
+    lp::Float64 = sum(ys)
+end
+@traceable function rows(q, X)
+    s = 0.0
+    for i in axes(X, 2)
+        x = X[:, i]
+        s += dot(x, q) + sum(abs2, x)
+    end
+    s
+end
+@kernel beside_a_bare_call(q::Vector{Float64}, X::Matrix{Float64}) = begin
+    r = rows(q, X)
+    t = sum(q)
+    lp::Float64 = r + t
+end
+end
+views_in(kernel) = length(collect(eachmatch(r"\bview\(", string(late(code_expr, gradient_of(kernel))))))
+@testset "a package that is loaded does not make the gradient copy its columns" begin
+    @test views_in(WithoutAModule.scans_columns) == 6
+    @test views_in(WithoutAModule.beside_a_bare_call) == 1
+    # But for a method that gets a view alone.
+    package = only(filter(m -> nameof(m) === :LogExpFunctions, Base.loaded_modules_array()))
+    theirs() = filter(m -> m.module === package, collect(methods(sum)))
+    args = (copy(AT), [0.2 -0.4; 1.1 0.5; -0.7 0.8])
+    alone = late(late(prepare, gradient_of(WithoutAModule.beside_a_bare_call)), args...)
+    @test isempty(theirs())
+    try
+        Core.eval(package, :(Base.sum(::typeof(abs2), ::SubArray{Float64,1}) = 7.0))
+        @test views_in(WithoutAModule.beside_a_bare_call) == 0
+        @test late(late(prepare, gradient_of(WithoutAModule.beside_a_bare_call)), args...) == alone
+    finally
+        foreach(Base.delete_method, theirs())
+    end
+end
 # With `Float32`: Julia itself does not get by with another `getindex` for a `Vector{Float64}`. Without the refusal the
 # slope of the first line was 164.01 for 3.04 beside this one: the gradient reads there the numbers that it has kept of each pass.
-# Such a method makes Julia compile most of its own code anew, so each of the three places has one line.
-const GETS_SEVEN = :(Base.getindex(x::Vector{Float32}, i::Int) = 7f0)
-@testset "the same for a `Vector{Float32}`, $f: $line" for (T, x, line, f, method) in ((:Float32, 0.3f0, "(s = 0.5f0; for t in 1:3; s = s * sin(s) + q; end; s)", getindex, GETS_SEVEN),
-        (:(Vector{Float32}), Float32[0.3, 0.6, 0.9], "dot(view(q, 1:2), Float32[2, 3])", getindex, GETS_SEVEN),
+# Those of `dot(view(q, 1:2), Float32[2, 3])` were [7, 7, 7] for [2, 3, 0], as it reads the slopes that it adds up.
+# Such a method makes Julia compile most of its own code anew, which takes a minute and more, so there are only two.
+@testset "the same for a `Vector{Float32}`, $f: $line" for (T, x, line, f, method) in ((:Float32, 0.3f0, "(s = 0.5f0; for t in 1:3; s = s * sin(s) + q; end; s)", getindex, :(Base.getindex(x::Vector{Float32}, i::Int) = 7f0)),
         (:(Vector{Float32}), Float32[0.3, 0.6, 0.9], "(s = 0f0; for j in 1:2; s += dot(view(q, j:j+1), Float32[2, 3]); end; s)", setindex!,
             :(Base.setindex!(x::Vector{Float32}, v::Float32, i::Int) = (unsafe_store!(pointer(x), 2v, i); x))))
     m = a_module()

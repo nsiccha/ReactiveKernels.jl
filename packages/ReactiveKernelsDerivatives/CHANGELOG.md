@@ -193,16 +193,19 @@
 - The gradient makes arrays for itself that your kernel does not have: for the slopes of single entries, for the
   numbers that the passes of a loop make, and, in a loop or a scan with vectors or matrices, one array with those
   of all passes. It is refused where you have a method for `getindex`, `setindex!`, `length`, `size` or `axes` that such
-  an array would come to, as `Base.getindex(::Matrix{Float64}, ::Int, ::Int)`. It reads a column of such a matrix through a
-  view, and where you have a method for one of Julia's functions that can get such a view, it copies the column in
-  each pass instead, which takes memory.
-- **Limit:** a method of yours for one of Julia's functions, such as one for `Vector{Float64}`, is looked for in the steps
+  an array would come to, as `Base.getindex(::Matrix{Float64}, ::Int, ::Int)`. It reads a column of a matrix in a loop through a
+  view. Where you have a method for one of Julia's functions that can get such a view, or a `getindex` for such a
+  matrix, it copies the column in each pass instead, which takes memory.
+- **Limit:** a method of yours for one of Julia's functions, such as one for `Vector{Float64}`, is looked for in most steps
   of your kernel, in the calls that the gradient writes in place of them, and in what reads, writes and sizes the
-  arrays above. It is not looked for in the rest of the gradient's own work, nor where the gradient writes one of
-  these calls over data in another form: `cholesky(K)` as that of `Symmetric(K)`, `logdet(cholesky(Diagonal(d)))` as a sum
-  of logarithms, `sum(S; dims = 1)` of a symmetric matrix or a triangle as that of a plain matrix, `view(K, :, 1)[2]` as
-  `K[2, 1]`, `zero(y)` and `similar(y)` as `zeros`, `y[rows]` in a loop as one entry after the other, and `Matrix{Float64}(S)`.
-  There your method can still run where your kernel does not run it, or the other way round, and the value or the slope can
+  arrays above. It is not looked for in the rest of the gradient's own work, nor, or not wholly, in these steps of
+  your kernel, which the gradient writes in another form:
+  - over data `cholesky(K)`, written as that of `Symmetric(K)`; `logdet(cholesky(Diagonal(d)))`, as a sum of logarithms;
+    `view(K, :, 1)[2]`, as `K[2, 1]`; `zero(y)`, as `zeros`; and `y[rows]` in a loop, as one entry after the other;
+  - over data and where the gradient flows, `sum(S; dims = 1)`, also of a function, and `maximum` and the like over an axis of a
+    symmetric matrix or a triangle, written as those of a plain matrix; and `Matrix{Float64}(S)` of these and of a `Diagonal`.
+
+  There your method can run where your kernel does not run it, or the other way round, and the value or the slope can
   then be wrong without an error.
 - A method of yours for a function that only Julia's own code calls inside of a `sum`, a `maximum`,
   a `minimum`, a dot, a loop over a `zip` or an `enumerate`, or one of these over an axis, such as

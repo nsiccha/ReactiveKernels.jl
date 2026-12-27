@@ -242,6 +242,15 @@ or_a_view(T) = T <: Array ? Union{T,SubArray{eltype(T),ndims(T)}} : T
 # `own_way_for` asks about the functions of `Base`, and this about one of a library, such as `dot`.
 gets_no_own_view(b::Builder, s::Statement) = may_be_julias(Core.Typeof(s.f)) || !runs_an_own_method(b, s.f, Any[or_a_view(atom_type(b, a)) for a in s.args])
 """
+Whether the column `A[:, j]` of the step `s` is the same through a `view`: no method of the author's can get that, and none of theirs
+reads the column, or the entries of `A`, by which Julia's own copy and view come to theirs.
+"""
+function reads_as_julia(b::Builder, s::Statement)
+    T, index... = Any[atom_type(b, a) for a in s.args]
+    any(places -> runs_an_own_method(b, getindex, Any[T; places]), (index, Any[Int], Any[Int for _ in 1:ndims(T)])) && return false
+    !runs_an_own_method(b, view, Any[T; index]) && own_way_for(b, Base.promote_op(view, T, index...), b.types[s.name]) === nothing
+end
+"""
 Read a column of a matrix through a `view` where no other name gets hold of it and nothing
 writes into it from then on: a copy would cost as much as the step that reads it.
 
@@ -277,8 +286,7 @@ function read_in_place!(b::Builder, steps, results)
                 steps[k] = Statement(s.name, abs2, GlobalRef(Base, :abs2), s.args[1:1], true)
             end
             s isa Statement && s.f === getindex && any(a -> atom_type(b, a) === Colon, s.args) && rests(s.args[1]) && !(s.name in handed_on) &&
-                !runs_an_own_method(b, view, Any[atom_type(b, a) for a in s.args]) && own_way_for(b, Base.promote_op(view, (atom_type(b, a) for a in s.args)...), b.types[s.name]) === nothing &&
-                (steps[k] = Statement(s.name, view, GlobalRef(Base, :view), s.args, false))
+                reads_as_julia(b, s) && (steps[k] = Statement(s.name, view, GlobalRef(Base, :view), s.args, false))
             s isa Loop && views!(s.body.steps, true)
             s isa Choice && (views!(s.yes.steps, inside); views!(s.no.steps, inside))
         end

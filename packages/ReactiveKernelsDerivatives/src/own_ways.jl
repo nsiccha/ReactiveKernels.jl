@@ -255,22 +255,30 @@ end
 """
 A method of the author's for one of Julia's functions that can get a `V`, which the gradient has where the kernel has a `T`, or
 `nothing`. Whichever function it is for: the steps were asked about with a `T`, and Julia's own code hands a `V` on to others.
+
+Beside a line whose module is not known, every package that is loaded counts as the author's. All of them have methods that take
+anything, as Compat's `Iterators.cycle(xs, n)`. Such a one takes the `T` too, so one of these packages needs a type that has the `V` alone.
 """
 function own_way_for(b::Builder, V, T)
-    known, own = answers(b), own_roots(b)
+    known, own, of_lines = answers(b), own_roots(b), roots(code_around(b).modules)
     is_open(P) = P === Any || P isa TypeVar && P.ub === Any || P isa Core.TypeofVararg && (!isdefined(P, :T) || is_open(P.T))
     # What a method says of an argument. In `f(::Type{P})` it is `P`, and what is left open in `P{T} where {T}` can be anything.
     said(P) = (U = Base.unwrap_unionall(P); U isa DataType && U <: Type && !isempty(U.parameters) ? first(U.parameters) : P)
-    widest(N) = !Base.has_free_typevars(N) ? N : (U = Base.unwrap_unionall(N); U isa DataType ? U.name.wrapper : Any)
-    meets(N, X) = N !== Any && typeintersect(widest(N), X) !== Union{}
-    get!(known.of_a_call, (own_way_for, V, T)) do
+    # What is open in `N` with the bounds that it has in the signature `S`: `SubArray{T,N,<:TheirArray}` has no view of a `Matrix`.
+    function closed(N, S)
+        Base.has_free_typevars(N) && (N = Base.rewrap_unionall(N, S))
+        U = Base.unwrap_unionall(N)
+        !Base.has_free_typevars(N) ? N : U isa DataType ? U.name.wrapper : Any
+    end
+    get!(known.of_a_call, (own_way_for, V, T, of_lines)) do
         for (root, m) in task_local_storage(:own_ways).methods
             called, given... = Base.unwrap_unionall(m.sig).parameters
             root in own && any(F -> F isa DataType && may_be_julias(F), called_types(called)) || continue
             named = mapreduce(P -> named_in(said(P)), vcat, given; init = Any[])
+            has(N, X) = N !== Any && typeintersect(closed(N, m.sig), X) !== Union{}
             # One for an object of the author's and any array, such as `*(::Mine, ::AbstractVector)`, was asked about with the `T`.
-            theirs = any(is_read, named)
-            (any(N -> meets(N, V) && !(theirs && meets(N, T)), named) || !theirs && any(is_open, given)) && is_in_use(m) && return OwnWay(nothing, m, false)
+            only_the_view = !(root in of_lines) || any(is_read, named)
+            (any(N -> has(N, V) && !(only_the_view && has(N, T)), named) || !only_the_view && any(is_open, given)) && is_in_use(m) && return OwnWay(nothing, m, false)
         end
         nothing
     end
