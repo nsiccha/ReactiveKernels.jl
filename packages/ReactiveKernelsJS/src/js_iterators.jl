@@ -41,13 +41,15 @@ function _rk_findmax(x, empty) {
 
 _js_isiterstruct(v) = v isa _JsStruct && (v.T === Base.Generator || v.T === Base.Iterators.Filter)
 _js_isiterstatic(v) = v isa _JsVal && v.static && v.value isa Union{Base.Generator,Base.Iterators.Filter}
-_js_isloopsource(v) = v isa _JsVal && ((!v.static && _js_isanyvector(v)) || _js_isrange(v))
+# A vector known while translating, such as a module's constant, is looped over as one
+# passed at run time is: the module stores its entries, and its length adds no code.
+_js_isloopsource(v) = v isa _JsVal && (_js_isanyvector(v) || _js_isrange(v))
 _js_isiterable(v) = _js_isiterstruct(v) || _js_isiterstatic(v) || _js_isloopsource(v)
 _js_stagefn(f) = f isa _JsVal && f.static ? f.value : f
 
 # The source of an iterator and its stages, innermost first: `(:map, f)` for a
 # generator, `(:filter, p)` for a filter. `nothing` when the innermost
-# iterator is not a runtime vector or a range.
+# iterator is not a vector or a range.
 function _js_iterchain(v)
     stages = Tuple{Symbol,Any}[]
     while true

@@ -99,3 +99,48 @@ end
         @test got["y"] == vcat(x / 4, zeros(length(x)))
     end
 end
+
+# A function that a kernel has from around it (`bindings = (; f = scaled)`), as a package gives
+# one to the kernels it writes, stands in the shader as if the kernel's module named it.
+@traceable function wgsl_scaled(x, a, b)
+    y = zeros(length(x))
+    for i in 1:length(x)
+        y[i] = a * x[i] + b
+    end
+    y
+end
+wgsl_supplied(x, a) = [v > 0 ? a * v : v - a for v in x]
+register_source_provider!() do f, types
+    f === wgsl_supplied || return nothing
+    TraceableSource((:x, :a), quote
+        y = zeros(length(x))
+        for i in 1:length(x)
+            if x[i] > 0
+                y[i] = a * x[i]
+            else
+                y[i] = x[i] - a
+            end
+        end
+        y
+    end, @__MODULE__)
+end
+wgsl_with(name, body) = KernelSpec(:(k(x::Vector{Float64}, a::Float64) = begin; $(wgsl_named(body, name)); end);
+    mod = @__MODULE__, bindings = name === :f ? (; f = wgsl_scaled, g = wgsl_supplied) : (;))
+wgsl_named(ex, name) = ex isa Expr ? Expr(ex.head, map(a -> wgsl_named(a, name), ex.args)...) :
+    name === :f ? ex : ex === :f ? :wgsl_scaled : ex === :g ? :wgsl_supplied : ex
+@testset "wgsl_source: a function that the kernel binds, $(Base.remove_linenums!(copy(body)))" for body in (
+        :(y = f(x, a, 8.0)), :(y = f(x, 2a, a)), :(y = f(x, a, a)), :(y = sum(f(x, a, 8.0))),
+        :(y = a > 0 ? f(x, a, 8.0) : f(x, a, 2.0)), :(y = [f(x, a, 8.0)[i] for i in 1:3]),
+        :(y = sum(v -> sum(f(x, v, 8.0)), x)), :(y = plate(x) do v; sum(f(x, v, 8.0)); end),
+        :(y = scan(x; init = 0.0) do c, v; n = c + sum(f(x, v, 8.0)); (n, n); end),
+        :(y = g(x, 2a)), :(y = plate(x) do v; sum(g(x, 2v)); end))
+    x, a = [1.0, -2.0, 0.0], 0.5
+    kernel = wgsl_with(:f, body)
+    source = wgsl_source(kernel, x, a)
+    @test source.shader == wgsl_source(wgsl_with(:named, body), x, a).shader
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x, a = [a]), 1)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["y"], vcat(prepare(kernel)(x, a)); rtol = 2e-6)
+    end
+end

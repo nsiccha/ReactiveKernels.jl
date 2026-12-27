@@ -113,4 +113,34 @@ end
     @test_throws Exception held(2.0, -1)
     @test held(3.0, 2) == [3.0, 3.0]
 end
+
+# A function that a kernel has from around it, by a name of its own (`bindings`), is the one
+# its module names: also where the call has a number, an expression or one argument twice.
+@traceable function shifted(a, n, by)
+    y = zeros(n)
+    for i in 1:n
+        y[i] = a * i + by
+    end
+    y
+end
+bound(body; bindings...) = KernelSpec(:(bound(a::Float64, n::Int) = begin; $body; end); mod = @__MODULE__, bindings = (; bindings...))
+@testset "arrays that a bound function makes: $(Base.remove_linenums!(copy(body)))" for body in (
+        :(out = f(a, n, 8.0)), :(out = f(2a, n, a)), :(out = f(a, n, a) .+ f(a, n, 1.0)),
+        :(out = a > 0 ? f(a, n, 8.0) : f(a, n, 2.0)),
+        :(out = [sum(f(a, i, 8.0)) for i in 1:n]),
+        :(out = plate(1:n) do i; sum(f(a, i, 8.0)); end),
+        # The name of a field, and of a function that makes an array itself.
+        :(out = (p = (f = f(a, n, 8.0), g = a); p.f .* p.g)), :(out = z(n) .+ a))
+    kernel = bound(body; f = shifted, z = zeros)
+    held, native = prepare_nonallocating(method(:bound, kernel)), prepare(kernel; want = :out)
+    for given in ((1.5, 3), (-0.5, 1))
+        @test isequal(collect(held(given...)), native(given...))
+        bytes_with(held, given)
+        @test bytes_with(held, given) == 0
+    end
+end
+@testset "a bound function whose name the code also gives to something else" begin
+    kernel = bound(:(out = f(a, n, 8.0) .+ sum(f -> 2f, 1:n)); f = shifted)
+    @test prepare_nonallocating(method(:bound, kernel))(1.5, 3) == prepare(kernel; want = :out)(1.5, 3) == shifted(1.5, 3, 20.0)
+end
 end

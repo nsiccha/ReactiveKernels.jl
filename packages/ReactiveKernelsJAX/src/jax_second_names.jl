@@ -341,7 +341,7 @@ function _jax_with_defaults(ex, callee, returned, memo, symbols)
     Meta.isexpr(ex, :call) && !_any_of(several, ex.args) || return ex
     f = callee(ex.args[1])
     _jax_has_source(returned, f) && _any_of(source -> !isempty(source[7]), _jax_recorded_sources(f)) || return ex
-    writes = _jax_writes_arguments(f, memo) || _jax_calls_given(returned, f)
+    writes = _jax_writes_arguments(f, memo, returned) || _jax_calls_given(returned, f)
     # `q = h(a)` of `h(u; b = u) = b` is `a`.
     writes || _any_of(r -> first(r) isa Symbol, _jax_returned_arguments!(returned, f, memo)) || return ex
     positional = Any[a for a in ex.args[2:end] if !Meta.isexpr(a, (:parameters, :kw))]
@@ -1940,7 +1940,7 @@ function _jax_may_store(w, ex)
         isempty(_jax_head_writes(w, head)) && !_jax_hidden_path(w, head) || return true
         f = isempty(_jax_local_definitions(w, head)) ? w.callee(head) : nothing
         f isa _JaxLambda && !isempty(_jax_lambda_writes(w, f)) && return true
-        _jax_has_source(w.returned, f) && _jax_writes_arguments(f, w.memo) && return true
+        _jax_has_source(w.returned, f) && _jax_writes_arguments(f, w.memo, w.returned) && return true
         found, unseen = Set{Symbol}(), Any[]
         _each(a -> _jax_given_functions!(found, unseen, w, a), Any[ex.head === :do ? ex.args[2:2] : Any[]; call.args[2:end]])
         isempty(found) && isempty(unseen) || return true
@@ -2392,7 +2392,7 @@ function _jax_names_call!(w::_JaxNamesPass, ex, call = ex)
     together = _jax_names_share!(w, call, f, positional, _jax_given_keywords(arguments))
     for (k, a) in enumerate(positional)
         grows && k == 1 && continue
-        a isa Symbol && a in w.known && _jax_may_write(f, k, w.memo; perhaps = true) || continue
+        a isa Symbol && a in w.known && _jax_may_write(f, k, w.memo; perhaps = true, w.returned) || continue
         push!(w.called, (w.site, a))
         # Where no two names share an array, it does not matter what the call writes.
         _each(at -> _jax_names_store!(w, a, at; certain = false),
@@ -2426,7 +2426,7 @@ function _jax_names_call!(w::_JaxNamesPass, ex, call = ex)
         _jax_names_put!(w, call, f, positional, _jax_given_keywords(arguments))
     # A field that `f` writes through a view: its translation hands none back.
     _jax_returned_arguments!(w.returned, f, w.memo)
-    for (k, field, container) in get(w.returned, (f, :fields), ())
+    for (k, field, container) in get(_jax_function_facts(w.returned), (f, :fields), ())
         k <= length(positional) || continue
         a, path = _jax_store_path(positional[k])
         if !(a isa Symbol)
@@ -2503,6 +2503,7 @@ function _jax_replacing_first(steps)
 end
 # For each recorded source of `f` its arguments, and what it stores into each.
 function _jax_stores_made(returned, f, memo)
+    returned = _jax_function_facts(returned)
     haskey(returned, (f, :stores_made)) && return returned[(f, :stores_made)]
     sources = _jax_recorded_sources(f)
     # A call of itself may store anywhere.
@@ -2529,7 +2530,7 @@ function _jax_stored_given(w, on, arguments, by, k, a)
         j == k || continue
         # It takes an entry of `a`, or a view.
         part === a || return Any[nothing]
-        _jax_may_write(g, i, w.memo; perhaps = true) && union!(found, _jax_stored_at(w.returned, g, i, w.memo))
+        _jax_may_write(g, i, w.memo; perhaps = true, w.returned) && union!(found, _jax_stored_at(w.returned, g, i, w.memo))
     end
     _jax_replacing_first(found)
 end
@@ -2948,6 +2949,7 @@ _jax_new_put(s, v) = Meta.isexpr(v, :...) ? _jax_own_entries(s, v.args[1]) >= 2 
 # The sources of `f` with what each says of its values: `(names, values)`, where
 # `values` is `nothing` while those are being made.
 function _jax_sources_of(returned, f, memo)
+    returned = _jax_function_facts(returned)
     key = (f, :source_values)
     haskey(returned, key) && return returned[key]
     records = _jax_recorded_sources(f)
@@ -3807,8 +3809,8 @@ _jax_path_root(a) = a isa Symbol ? a :
 _jax_function_name(w, a) = a isa Symbol ? haskey(w.functions, a) || haskey(w.writers, a) || w.callee(a) isa Function && !(a in w.known) :
     Meta.isexpr(a, (:->, :function)) || a isa Union{GlobalRef,QuoteNode} || Meta.isexpr(a, :.) && _jax_hidden_path(w, a)
 # Whether `f` may store into an argument.
-_jax_writes_arguments(f, memo) =
-    _any_of(((names, _),) -> _any_of(k -> _jax_may_write(f, k, memo; perhaps = true), eachindex(names)), _jax_recorded_sources(f))
+_jax_writes_arguments(f, memo, returned = nothing) =
+    _any_of(((names, _),) -> _any_of(k -> _jax_may_write(f, k, memo; perhaps = true, returned), eachindex(names)), _jax_recorded_sources(f))
 # The functions in the argument `a` that write what they are given. `found` takes
 # `:shown` for a local one, `:lent` for one that this function was given and
 # `:named` for a named one; `unseen` takes the paths of those that are not shown.
@@ -3818,7 +3820,7 @@ function _jax_given_functions!(found, unseen, w, a)
         a isa Symbol && a in w.hidden && return push!(unseen, a)
         f = _jax_value_callee(w, a)
         f isa _JaxLambda ? isempty(_jax_lambda_writes(w, f)) || push!(found, :lent) :
-            _jax_has_source(w.returned, f) && _jax_writes_arguments(f, w.memo) && push!(found, :named)
+            _jax_has_source(w.returned, f) && _jax_writes_arguments(f, w.memo, w.returned) && push!(found, :named)
     elseif Meta.isexpr(a, (:->, :function), 2)
         isempty(_jax_literal_writes(w, a)) || push!(found, :shown)
     elseif _jax_hidden_path(w, a)
@@ -4257,9 +4259,9 @@ function _jax_names_share!(w, call, f, positional, keywords)
     together = Tuple{Symbol,Symbol}[]
     isempty(_jax_recorded_sources(f)) && return together
     _jax_returned_arguments!(w.returned, f, w.memo)
-    fields = get(w.returned, (f, :fields), ())
+    fields = get(_jax_function_facts(w.returned), (f, :fields), ())
     written = Int[k for k in eachindex(positional)
-                  if _jax_may_write(f, k, w.memo; perhaps = true) || _any_of(x -> first(x) == k, fields)]
+                  if _jax_may_write(f, k, w.memo; perhaps = true, w.returned) || _any_of(x -> first(x) == k, fields)]
     isempty(written) && return together
     names = Any[a isa Expr ? _jax_names_part!(w, a, k) : a isa Symbol && a in w.known ? a : nothing
                 for (k, a) in enumerate(Any[positional; _vector(last, Any, keywords)])]
@@ -4295,26 +4297,56 @@ function _jax_given_keywords(arguments)
     end
     keywords
 end
+# Several calls can each leave the same list with a possible repeated
+# entry. In the callee all these paths say just that, with no particular
+# index or caller's name. Keep the original paths for checking the call.
+function _jax_shared_query(shared)
+    paths = shared.links
+    if length(paths) > 1 && isempty(shared.hidden)
+        name = first(first(paths)).whole
+        # A part named by another argument, a known index or a view
+        # carries additional information and still needs its own query.
+        repeated(path) = length(path) == 2 && path[1].part === path[2].part &&
+            startswith(String(path[1].part), "shared array ") &&
+            all(l -> l.whole === name && l.container === name && l.kind === :entry &&
+                     !l.sure && l.put && l.given && l.read === nothing, path) &&
+            path[1].args == Any[_JAX_SOME_ENTRY] && path[2].args == Any[_JAX_ANOTHER_ENTRY]
+        all(repeated, paths) && return (shared.written, :repeated, name)
+    end
+    _jax_shared_key(shared)
+end
 function _jax_misses_shared(w, f, shared)
-    key = (f, :shared, string(_jax_shared_key(shared)))
-    haskey(w.returned, key) && return w.returned[key]
-    # A call of itself adds none.
-    open = get!(() -> Any[], w.returned, :open_shared)
+    returned = _jax_function_facts(w.returned)
+    key = (f, :shared, Tuple(shared.keywords), string(_jax_shared_query(shared)))
+    # A recursive edge adds no store yet. Only callers that saw such an
+    # unfinished answer need to reconsider a negative result. Independent
+    # calls of the same helper can reuse both answers.
+    cycles = get(returned, :shared_cycles, 0)
+    if haskey(returned, key)
+        answer = returned[key]
+        answer === nothing || return answer
+        returned[:shared_cycles] = cycles + 1
+        return false
+    end
+    open = get!(() -> Any[], returned, :open_shared)
     # One that gives itself more every time may miss a store.
     count(k -> first(k) === f, open) > 5 && return true
-    w.returned[key] = false
+    returned[key] = nothing
     push!(open, key)
     missed = _any_of(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         trailing = vararg ? length(names) : 0
         own = Symbol[names...]
         _each(n -> _symbol_in(n, own) || push!(own, n::Symbol), shared.keywords)
         links, hidden = _jax_given_links(shared, own, trailing)
-        _jax_misses_given(body, own, links, hidden, _jax_source_callee(mod, captures), w.memo; w.returned,
+        _jax_misses_given(body, own, links, hidden, _jax_source_callee(mod, captures), w.memo; returned,
                           back = Symbol[n for (k, n) in enumerate(names) if k in shared.written])
     end
     pop!(open)
-    # Within another one, `false` may only mean that the other is not decided yet.
-    missed || isempty(open) ? (w.returned[key] = missed) : delete!(w.returned, key)
+    if missed || isempty(open) || cycles == get(returned, :shared_cycles, 0)
+        returned[key] = missed
+    else
+        delete!(returned, key)
+    end
     missed
 end
 _jax_shared_key(shared) = (shared.written, Any[Any[(_jax_link_key(l), l.sure) for l in own] for own in shared.links])
@@ -4717,7 +4749,7 @@ function _jax_names_view(w::_JaxNamesPass, ex)
         any(g -> g === f, (view, transpose, adjoint)) && return true
         (any(g -> g === f, (vec, reshape, identity, float)) || f === (+) && length(ex.args) == 2) && return _jax_names_view(w, ex.args[2])
         f === nothing || _jax_returned_arguments!(w.returned, f, w.memo)
-        return get(w.returned, (f, :view), false)
+        return get(_jax_function_facts(w.returned), (f, :view), false)
     end
     false
 end
@@ -4736,8 +4768,11 @@ function _jax_names_part!(w, ex, place = "")
     outer = w.place
     w.place = (outer..., place)
     links = _jax_names_links(w, _JAX_NEW_NAME, ex)
-    # A record of copies is as new as a copy.
-    new(l) = l.kind === :rows || l.whole === _JAX_NEW_NAME
+    # Give separate evaluations of a slice separate names, even when they
+    # read the same positions. Keep the links to the entries: a slice of a
+    # list can still share its arrays. Views keep their original name.
+    new(l) = l.kind === :rows || l.whole === _JAX_NEW_NAME ||
+             l.kind === :entry && any(_jax_written_slice, l.args)
     copied = _all_of(new, links) ? string(" at ", join(w.place, ", ")) : ""
     w.place = outer
     isempty(links) && return nothing
@@ -5262,14 +5297,40 @@ function _jax_tracking_body(body, n, flag)
     end
     Expr(:block, track(body), Expr(:tuple, n, flag))
 end
-# The position of the argument, of `count`, that `f` does nothing with but return it; 0 for none.
-_jax_gives_back(returned, f, memo, count) = get!(returned, (f, :gives_back, count)) do
+# The position of the argument, of `count`, that every call of `f` returns, 0 for none:
+# `f` ends with that parameter, or with a call that gives it back, wherever it returns, and
+# never gives its name another value. What `f` stores into the array before that stays in it:
+# the caller has the array as the call left it under both names (`_jax_writeback!`).
+function _jax_gives_back(returned, f, memo, count)
+    key = (f, :gives_back, count)
+    haskey(returned, key) && return returned[key]::Int
+    # A call of itself says nothing about what it returns.
+    returned[key] = 0
+    returned[key] = _jax_given_back(returned, f, memo, count)
+end
+function _jax_given_back(returned, f, memo, count)
     sources = _jax_has_source(returned, f) ? _jax_sources_of(returned, f, memo) : ()
     length(sources) == 1 && last(only(sources)) !== nothing && length(first(only(sources))) == count || return 0
     names, s = only(sources)
     value = _jax_only_statement(s.source)
-    value === nothing && return 0
-    something(findfirst(n -> n === value, names), 0)
+    value isa Symbol && return something(findfirst(n -> n === value, names), 0)
+    # Its own translation may return another array than the one it writes.
+    _jax_default_translation(f) || return 0
+    agreed(values) = (positions = _unique(Int[position(a) for a in values]); length(positions) == 1 ? only(positions) : 0)
+    function position(a)
+        a isa Symbol && return haskey(s.values, a) ? 0 : something(findfirst(n -> n === a, names), 0)
+        # Each arm of an `if` that the function ends with. Without an `else` it may end with `nothing`.
+        Meta.isexpr(a, (:if, :elseif)) && return length(a.args) == 3 ? agreed(@view a.args[2:3]) : 0
+        Meta.isexpr(a, :block) && return agreed(_jax_returned_values!(Any[], a))
+        Meta.isexpr(a, :call) && !_any_of(b -> Meta.isexpr(b, (:parameters, :kw, :...)), a.args) ? through(a) : 0
+    end
+    function through(call)
+        g = _jax_known_head(s, call.args[1])
+        g isa Function && !(g isa _JaxLambda) || return 0
+        k = _jax_gives_back(returned, g, memo, length(call.args) - 1)
+        k == 0 ? 0 : position(call.args[k+1])
+    end
+    agreed(_jax_returned_values!(Any[], s.source))
 end
 # The value of a source that has one statement, `nothing` for another one.
 function _jax_only_statement(value)
@@ -5523,6 +5584,7 @@ end
 # which asks for these in turn: with one of its own, a function that calls itself
 # would be followed without end.
 function _jax_returned_arguments!(returned, f, memo)
+    returned = _jax_function_facts(returned)
     haskey(returned, f) && return returned[f]
     # A call of itself adds none.
     found = returned[f] = Tuple{Union{Int,Symbol},Any,Any,Bool}[]

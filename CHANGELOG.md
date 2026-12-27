@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.397
+## 0.2.399
 
 - **Fixed, wrong value and gradient, without an error:** `ad_value_and_gradient` and the other
   gradients of a `prepare_nonallocating` kernel, for a loop whose step reads the array of the pass
@@ -31,6 +31,24 @@ are recorded in the git history only.
   From the second pass on, a cell read entries that the same step had already written. The
   kernel itself, and the gradient of one that is not prepared with `prepare_nonallocating`,
   were right. Where a step still reads the old array in this way, it now makes a new one.
+
+## 0.2.398
+
+- A `@traceable` function that a kernel has through `bindings`, as in
+  `KernelSpec(…; bindings = (; f = scaled))`, makes its arrays in the item's storage in every
+  call, as the same function does by its name in the module. `wgsl_source` refused a call with a
+  number, an expression or one argument twice, such as `f(x, a, 8.0)`, and
+  `prepare_nonallocating` allocated there. The same holds for a function whose source a provider
+  gives (`register_source_provider!`). A call stays as it was where the same expression gives the
+  function's name to something else, as in `sum(f(x, a, 8.0)) + sum(f -> 2f, x)`.
+
+## 0.2.397
+
+- **Fixed:** a `for` loop's variable counts as assigned also where a generator or a
+  comprehension in the body assigns it, as in
+  `for v in x; s += sum((v = v + 1.0; v * u) for u in 1:2); end`, or the range of an inner
+  loop or the value of a `let` does. Each pass then starts with `v` as the loop bound it, as in
+  Julia. The C++ of such a loop did not compile.
 
 ## 0.2.396
 

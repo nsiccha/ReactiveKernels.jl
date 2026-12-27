@@ -25,7 +25,7 @@
 
 const _JS_FIX2_COMPARISONS = (==, !=, <, <=, >, >=, isequal)
 
-_js_findsource(v) = (_js_isanyvector(v) && !(v isa _JsVal && v.static)) || _js_isrange(v)
+_js_findsource(v) = _js_isanyvector(v) || _js_isrange(v)
 _js_elementtype(v) = _js_isrange(v) ? Int64 : eltype(_js_type(v))
 _js_callable_name(g) = g isa _JsStruct ? g.T : g
 
@@ -100,6 +100,7 @@ function _js_mapreduce!(ir::_JsIR, op, g, x, T)
         _js_error(mod, "`", op, "(", _js_callable_name(g), ", …)` gives a `", T,
                   "`; a translated reduction gives a Float64, an Int64 or a Bool")
     empty = _js_empty_mapreduction(op, g, x)
+    x isa _JsVal && x.static && !_js_isrange(x) && (x = _js_runtime(mod, x))  # a constant's stored entries
     bc = _js_bcvalues(mod, _JsBroadcast(g, Any[x], Nothing))
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
@@ -265,10 +266,14 @@ function _js_functions_call(ir::_JsIR, f, args, T)
     nothing
 end
 
-# Calling a comparison predicate: the comparison with its value second.
+# Calling a comparison predicate: the comparison with its value second. Calling a
+# function of one typed argument, given one of that type: the function it holds.
 function _js_function_call(ir::_JsIR, f::_JsStruct, args, T)
     if f.T <: Base.Fix2 && length(args) == 1 && f.fields[1] isa _JsVal && f.fields[1].static
         return _js_call!(ir, f.fields[1].value, Any[args[1], f.fields[2]], T)
+    elseif f.T <: _TypedUnary && length(args) == 1 && _js_argtype(args[1]) <: f.T.parameters[1]
+        target = only(f.fields)
+        return _js_call!(ir, target isa _JsVal ? target.value : target, args, T)
     end
     nothing
 end
@@ -276,3 +281,18 @@ function _js_function_call(ir::_JsIR, f::Base.Fix2, args, T)
     length(args) == 1 && return _js_call!(ir, f.f, Any[args[1], _js_static(f.x)], T)
     invoke(_js_function_call, Tuple{_JsIR,Function,Any,Any}, ir, f, args, T)
 end
+
+# The function of a comprehension, a generator or a `map` in a kernel built from an
+# expression (`KernelSpec(expr)`, `kernel_from_expr`): a source record built where the
+# function is written, with what it captures (`_constructor_lambda`), around it the
+# type of an argument that has one (`_TypedUnary`). A closure's equal: its captures
+# are read where it is called.
+function _js_function_call(ir::_JsIR, f::Type{_KernelSource}, args, T)
+    _js_concrete_function(T) && length(args) == fieldcount(T) && return _JsStruct(T, Any[args...], T)
+    invoke(_js_function_call, Tuple{_JsIR,Type,Any,Any}, ir, f, args, T)
+end
+function _js_function_call(ir::_JsIR, f::Type{_TypedUnary}, args, T)
+    _js_concrete_function(T) && length(args) == 2 && return _JsStruct(T, Any[args[1]], T)
+    invoke(_js_function_call, Tuple{_JsIR,Type,Any,Any}, ir, f, args, T)
+end
+_js_concrete_function(T) = T isa DataType && T <: Function && isconcretetype(T)

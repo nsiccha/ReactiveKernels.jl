@@ -199,6 +199,36 @@ end
     @test !writes(second_gathered, 1) && !writes(second_scratch, 1)
 end
 
+# Each helper calls the previous two. The source grows by two calls per
+# level, even though following every path to the store grows much faster.
+@traceable second_chain_pair(x, y) = x + y
+@traceable second_chain1(d, q) = begin d[1] = q; q end
+@traceable second_chain2(d, q) = second_chain1(d, q)
+for i in 3:20
+    @eval @traceable $(Symbol(:second_chain, i))(d, q) =
+        second_chain_pair($(Symbol(:second_chain, i - 1))(d, q), $(Symbol(:second_chain, i - 2))(d, q / 2))
+end
+@traceable second_chain_result(x) = begin
+    d = copy(x)
+    s = second_chain12(d, x[1])
+    d[1] + s
+end
+@kernel second_chain_kernel(t::Float64, x::Vector{Float64}) = begin
+    s = second_chain_result(x)
+    total = t * s
+    return total
+end
+@testset "jax_source: repeated calls to helpers that write" begin
+    writes(f) = ReactiveKernelsJAX._jax_may_write(f, 1, Dict{Tuple{Any,Int},Bool}())
+    # Warm both paths. Compare allocation, independent of host load.
+    @test writes(second_chain12) && writes(second_chain20)
+    short = @allocated writes(second_chain12)
+    long = @allocated writes(second_chain20)
+    @test long <= 3 * short
+    rk_jax_test_cases([(; name = "returned value and last write", kernel = second_chain_kernel,
+                         have = (:t, :x), want = :total, data = (:x,), args = (2.0, [0.5]), grad = true)])
+end
+
 @kernel jax_second_either(x::Vector{Float64}) = begin
     y = let a = copy(x), c = 2 .* x
         b = x[1] > 0 ? a : c
@@ -2329,6 +2359,100 @@ end
                         have = (:x,), want = :y, data = (), args = (x,), grad = true))
     end
     rk_jax_test_cases(cases)
+end
+
+# A helper that writes a whole array and returns it, on one path or on every one: the
+# caller's two names hold one array, so a later write through either is read through both.
+@traceable function second_fill!(out, x)
+    for k in eachindex(x)
+        out[k] = x[k] + 1
+    end
+    return out
+end
+@traceable function second_first!(out, x)
+    out[1] = x[1] + 1
+    out
+end
+@traceable function second_calls_fill!(a, out)
+    a[1] = 7.0
+    second_fill!(out, a)
+end
+@traceable function second_by_sign!(out, x)
+    if x[1] > 0
+        out[1] = 1.0
+        return out
+    end
+    out[2] = 5.0
+    out
+end
+@traceable function second_fill_copied!(out, x)
+    out[1] = x[1]
+    copy(out)
+end
+@traceable second_filled(x) = begin
+    out = similar(x, length(x))
+    v = second_first!(out, x)
+    out[1] = out[1] + x[1]
+    out[1] + v[1]
+end
+@traceable second_filled_whole(x) = begin
+    out = similar(x, length(x))
+    v = second_fill!(out, x)
+    v[1] = 10 * v[1]
+    out[2] += 1
+    sum(out) + 100 * sum(v)
+end
+@traceable second_filled_through(x) = begin
+    out = similar(x, length(x))
+    a = copy(x)
+    v = second_calls_fill!(a, out)
+    out[2] = out[2] + a[1]
+    v[2] + 10 * out[1]
+end
+@traceable second_filled_by_sign(x) = begin
+    out = zero(x)
+    v = second_by_sign!(out, x)
+    out[1] += 3
+    v[1] + 10 * v[2]
+end
+@traceable second_filled_copy(x) = begin
+    out = zero(x)
+    v = second_fill_copied!(out, x)
+    out[1] += 3
+    v[1] + 10 * out[1]
+end
+@kernel jax_second_filled(x::Vector{Float64}) = begin
+    first = second_filled(x)
+    whole = second_filled_whole(x)
+    through = second_filled_through(x)
+    by_sign = second_filled_by_sign(x)
+    copied = second_filled_copy(x)
+end
+# The same calls on bound data, which `prepare_data` runs.
+@kernel jax_second_filled_bound(s::Float64, x::Vector{Float64}) = begin
+    all = s .* [second_filled(x), second_filled_whole(x), second_filled_through(x),
+                second_filled_by_sign(x), second_filled_copy(x)]
+end
+# The helper may return another array: which one the two names hold is not known.
+@traceable second_given_or_new(out, x) = x[1] > 0 ? out : zero(x)
+@kernel jax_second_given_or_new(x::Vector{Float64}) = begin
+    y = begin
+        out = zero(x)
+        v = second_given_or_new(out, x)
+        v[1] = 4.0
+        sum(out)
+    end
+end
+@testset "jax_source: a helper writes an array and returns it" begin
+    @test second_filled([2.0, 3.0]) == 10.0
+    xs = ([2.0, 3.0], [-1.0, 4.0, 8.0, 0.25])
+    traced = [(; name = "$want, length $(length(x))", kernel = jax_second_filled, have = (:x,), want, data = (),
+                 args = (x,), grad = true)
+              for x in xs for want in (:first, :whole, :through, :by_sign, :copied)]
+    bound = [(; name = "bound, length $(length(x))", kernel = jax_second_filled_bound, have = (:s, :x), want = :all,
+                data = (:x,), args = (1.5, x), grad = false) for x in xs]
+    rk_jax_test_cases([traced; bound])
+    @test_throws JAXEmissionError jax_source(jax_second_given_or_new; want = :y)
 end
 
 # An array that a call gives back, wraps, or puts into a list or a record, and lists that a
