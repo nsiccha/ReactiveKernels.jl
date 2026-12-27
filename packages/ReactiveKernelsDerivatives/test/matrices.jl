@@ -1107,3 +1107,89 @@ end
         foreach(Base.delete_method, own)
     end
 end
+
+# Calls that the gradient writes in another form, most of them over data, where a method of the author's runs in one of the two alone. The call of
+# the author's stays over data, and where a gradient flows it is followed or refused. The numbers are the values before that and in Julia.
+module OtherForms
+    using ReactiveKernels, LinearAlgebra
+    const V, M = Vector{Float64}, Matrix{Float64}
+    const S, WHOLE = "Symmetric(A)", "Symmetric(q * q')"
+    # Each method with the lines that are refused beside it, and those that are taken.
+    const CASES = (
+        # `cholesky(A)` is written as `cholesky(Symmetric(A))`: 2.62 for 0.49.
+        :(LinearAlgebra.cholesky(X::Symmetric{Float64,M}) = cholesky(Hermitian(Matrix(X) + 5.0I))) => (String[], ["logdet(cholesky(A)) * q[1]", "sum(cholesky(A) \\ q)"]),
+        :(LinearAlgebra.Symmetric(X::M) = Symmetric(X + 5.0I, :U)) => (String[], ["logdet(cholesky(A)) * q[1]"]),
+        # The logarithms of the diagonal are added up by a `sum`: 1.42 for -0.84.
+        :(Base.sum(v::V) = 5.0 * v[1]) => (["logdet(cholesky(Diagonal(exp.(q))))"], ["logdet(cholesky(Diagonal(y))) * q[1]"]),
+        # `sum(S; dims = 1)` is written as that of `Matrix(S)`, and `sum(f, S; dims = 1)` as that of `f.(S)`.
+        :(Base.maximum(X::M; dims = :) = 2 .* X[1:1, :]) => (["sum(maximum($WHOLE; dims = 1) * y)"], ["sum(maximum($S; dims = 1) * q)", "sum(sum($WHOLE; dims = 1) * y)", "sum(sum(abs2, $S; dims = 1) * q)"]),
+        :(Base.mapreduce(f, op, X::M; dims = :) = 9 .* X[1:1, :]) => (["sum(sum($WHOLE; dims = 1) * y)", "sum(sum(abs2, $S; dims = 1) * q)"], ["sum(sum($S; dims = 1) * q)", "sum(maximum($S; dims = 1) * q)", "sum(sum(LowerTriangular(A); dims = 1) * q)", "dot(vec(sum(LowerTriangular(A); dims = 2)), q)"]),
+        :(Base.sum(X::Symmetric{Float64,M}; dims = :) = 2 .* sum(Matrix(X); dims)) => (String[], ["sum(sum($S; dims = 1) * q)", "sum(sum(A; dims = 1) * q)", "sum(sum(q * q'; dims = 1) * y)"]),
+        :(Base.maximum(X::Symmetric{Float64,M}; dims = :) = 2 .* maximum(Matrix(X); dims)) => (String[], ["sum(maximum($S; dims = 1) * q)"]),
+        # `Matrix{Float64}(S)` is written as a copy of the entries: 0.10 for 0.20, and where a gradient flows through it 0.29 for 0.58.
+        :((::Type{Matrix{Float64}})(X::Symmetric{Float64,M}) = 2 .* X.data) => (["sum(Matrix{Float64}($WHOLE) * y)"], ["sum(Matrix{Float64}($S) * q)", "sum(Matrix{Float64}(LowerTriangular(A .* q')) * y)"]),
+        :((::Type{Matrix{Float64}})(X::LowerTriangular{Float64,M}) = 2 .* X.data) => (["sum(Matrix(LowerTriangular(A .* q')) * y)"], ["sum(Matrix{Float64}(LowerTriangular(A)) * q)", "sum(Matrix(LowerTriangular(A)) * q)", "sum(Matrix{Float64}($S) * q)"]))
+    # Still wrong: a method that runs inside of Julia's own code for a call. The gradient computes what Julia would without that method.
+    const WRONG = (
+        :(Base.adjoint(X::Symmetric{Float64,M}) = Symmetric(2 .* X.data)) => "y' * $S * q", # 0.87 for 1.73
+        :(Base.adjoint(v::V) = transpose(2 .* v)) => "y' * $S * q", # 0.87 for 1.73
+        :(Base.getindex(X::Symmetric{Float64,M}, i::Int, j::Int) = 2 * X.data[min(i, j), max(i, j)]) => "sum($WHOLE .* y)", # a slope of 1.42 for 2.84
+        :(Base.iterate(X::Symmetric{Float64,M}, s = 1) = s > 4 ? nothing : (2 * X[s], s + 1)) => "sum(abs2, $S) * q[1]", # 3.50 for 14.00
+        :(Base.parent(X::Symmetric{Float64,M}) = 2 .* X.data) => "sum($WHOLE * y)", # a slope of 1.42 for 2.84
+        # Julia 1.12 makes no copy here. 2.52 for 3.92.
+        (VERSION < v"1.11-" ? (:(Base.copy(X::M) = X .+ 1.0) => "sum(Matrix($S)) * q[1]",) : ())...)
+    # Not seen yet: a method that writes into the data it is given, where the author's call stays over data. Never run these with `AT`, whose matrix they change.
+    const WRITES = (
+        :(Base.sum(X::Symmetric{Float64,M}; dims = :) = (X.data[1, 1] = 77.0; sum(X.data; dims))) => "sum(sum($S; dims = 1) * q)",
+        :(Base.maximum(X::Symmetric{Float64,M}; dims = :) = (X.data[1, 1] = 77.0; maximum(X.data; dims))) => "sum(maximum($S; dims = 1) * q)",
+        :(Base.mapreduce(f, op, X::Symmetric{Float64,M}; dims = :) = (X.data[1, 1] = 77.0; X.data[1:1, :])) => "sum(sum($S; dims = 1) * q)",
+        :((::Type{Matrix{Float64}})(X::LowerTriangular{Float64,M}) = (X.data[1, 1] = 77.0; X.data)) => "sum(Matrix(LowerTriangular(A)) * q)")
+    const AT = ([0.7, -0.4], [1.5, 0.2], [1.1 0.3; 0.3 1.9])
+    kernel_of(line) = Core.eval(@__MODULE__, :(@kernel $(gensym(:line))(q::V, y::V, A::M) = begin; lp::Float64 = $(Meta.parse(line)); end))
+    plain_of(line) = Core.eval(@__MODULE__, :((q, y, A) -> $(Meta.parse(line))))
+    own_ones() = Set{Method}(m for f in (cholesky, Symmetric, sum, maximum, mapreduce, Matrix{Float64}, adjoint, getindex, iterate, parent, copy, Core.kwcall)
+        for m in Base.invokelatest(methods, f) if m.module === @__MODULE__)
+    "Run `f` while the author has `method`."
+    function beside(f, method)
+        Core.eval(@__MODULE__, method)
+        own = own_ones()
+        isempty(own) && error("no method was added")
+        try Base.invokelatest(f) finally foreach(Base.delete_method, own) end
+    end
+end
+@testset "another form beside an own method: $(first(method.args))" for (method, (refused, taken)) in OtherForms.CASES
+    OtherForms.beside(method) do
+        for line in refused
+            @test_throws r"a method of yours" gradient_kernel(OtherForms.kernel_of(line); active = :q)
+        end
+        for line in taken
+            plain = OtherForms.plain_of(line)
+            value, slope = Base.invokelatest(prepare(gradient_kernel(OtherForms.kernel_of(line); active = :q)), OtherForms.AT...)
+            @test value ≈ Base.invokelatest(plain, OtherForms.AT...)
+            @test close_to(slope, difference(q -> Base.invokelatest(plain, q, OtherForms.AT[2:3]...), OtherForms.AT[1:1], 1); tolerance = 1e-6)
+        end
+    end
+end
+@testset "known wrong beside an own method: $(first(method.args))" for (method, line) in OtherForms.WRONG
+    OtherForms.beside(method) do
+        plain = OtherForms.plain_of(line)
+        value, slope = Base.invokelatest(prepare(gradient_kernel(OtherForms.kernel_of(line); active = :q)), OtherForms.AT...)
+        # Outside of `@test_broken`, which takes any error for a broken test.
+        right = value ≈ Base.invokelatest(plain, OtherForms.AT...) &&
+            close_to(slope, difference(q -> Base.invokelatest(plain, q, OtherForms.AT[2:3]...), OtherForms.AT[1:1], 1); tolerance = 1e-6)
+        @test_broken right
+    end
+end
+@testset "known, an own method that writes: $(first(method.args))" for (method, line) in OtherForms.WRITES
+    OtherForms.beside(method) do
+        # Outside of `@test_broken`, which takes any error for a broken test.
+        said = try
+            gradient_kernel(OtherForms.kernel_of(line); active = :q)
+            "no error"
+        catch e
+            e isa GradientError ? sprint(showerror, e) : rethrow()
+        end
+        refused = occursin("writes into an array it is given", said)
+        @test_broken refused
+    end
+end

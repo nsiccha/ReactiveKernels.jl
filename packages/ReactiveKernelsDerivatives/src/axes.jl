@@ -306,9 +306,10 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
         refuse_an_own_sum(b, mapreduce, Any[Core.Typeof(g), typeof(reduces_with(f)), atom_type(b, x)])
         refuse_an_own_way(b, f, Core.Typeof(g), Any[atom_type(b, x)])
         x = apply!(b, g, gref, Any[x], true)
+        any(T -> runs_an_own_reduction(b, f, T), added_up(b, x)) && refuse_an_own_reduction(f, atom_type(b, x))
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))
-        # Over data nothing is asked: a method for a plain array runs as in the kernel, and one for a symmetric matrix or a triangle does not.
+        # Of data, these below are the author's calls as they stand, and run their method.
         if is_active(b, x)
             refuse_an_own_sum(b, f, Any[atom_type(b, x)])
             f in (sum, maximum, minimum) && refuse_an_own_sum(b, mapreduce, Any[typeof(identity), typeof(reduces_with(f)), atom_type(b, x)])
@@ -321,9 +322,21 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     atom_type(b, x) <: AbstractMatrix || refuse("`", nameof(f), "` over an axis of a ", atom_type(b, x))
     f === cumsum && !has_running_sums(atom_type(b, x), axis) &&
         refuse("`cumsum` with `dims = ", axis, "` of a ", atom_type(b, x), ", for which Julia has none")
-    is_structured(atom_type(b, x)) && (x = write!(b, dense, x))
+    # The plain matrix of a triangle or a `Symmetric`, unless a method of the author's runs for one of the two. Then data is added up as Julia does.
+    if is_structured(atom_type(b, x))
+        own = any(T -> runs_an_own_reduction(b, f, T), added_up(b, x))
+        own && is_active(b, x) && refuse_an_own_reduction(f, total_type(atom_type(b, x)))
+        own || (x = write!(b, dense, x))
+    end
     write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
 end
+# The types that the author's array `x` has where it is added up: its own, and that of the plain matrix the gradient makes of it.
+added_up(b::Builder, x) = unique(Any[atom_type(b, x), total_type(atom_type(b, x))])
+"Whether a method of the author's runs where Julia computes `f(x)` or `f(x; dims)` for an `x` of type `T`. One for `maximum` is none for a `sum`; both come to `mapreduce`."
+runs_an_own_reduction(b::Builder, f, T) = runs_an_own_method(b, f, Any[T]) ||
+    f in (sum, maximum, minimum) && runs_an_own_method(b, mapreduce, Any[typeof(identity), typeof(reduces_with(f)), T]) ||
+    way_among(filter(way -> way.f in (f, mapreduce) || !(way.f in ADDING_UP), own_ways(b)), f, typeof(identity), Any[T], false) !== nothing
+refuse_an_own_reduction(f, T) = refuse("the gradient writes this with the `", nameof(f), "` over an axis of a ", T, ", for which a method of yours runs. Julia need not run that here")
 # Julia writes the running sums into a matrix of the same kind, and throws where that does not hold them.
 has_running_sums(T::Type, axis) = !(T <: Union{Symmetric,Hermitian,Diagonal,
     axis == 1 ? Union{UpperTriangular,UnitUpperTriangular} : Union{LowerTriangular,UnitLowerTriangular}})

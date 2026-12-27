@@ -373,13 +373,23 @@ function matrix_call!(b::Builder, M::Type{<:Matrix}, args)
         return s isa Number && isone(s) ? write!(b, unit_matrix, type_name(E), args[2], args[3]) :
             write!(b, scaled_unit, type_name(E), args[2], args[3], s)
     end
+    if M === Matrix && length(args) == 1 && b.forward && runs_an_own_method(b, Matrix{E}, Any[T])
+        # Julia's `Matrix(A)` can come to this constructor of the author's. Its own call stays for data.
+        is_active(b, args[1]) && refuse("Julia's `Matrix` can run a method of yours for `", Matrix{E}, "` here, which the gradient does not take")
+        return nothing
+    end
     length(args) == 1 && is_structured(T) && !(T <: Cholesky) ? with_entries!(b, E, write!(b, dense, args[1])) : nothing
 end
 # `Matrix{Float64}(…)`, whose type is an expression and not a name.
 function typed_matrix!(b::Builder, s::Scope, head::Expr, args)
     parts = Any[named_constant(s, a) for a in head.args]
     length(parts) == 2 && first(parts) === Matrix && last(parts) isa Type || return nothing
-    matrix_call!(b, Matrix{last(parts)}, Any[lower!(b, s, a) for a in args])
+    M, atoms = Matrix{last(parts)}, Any[lower!(b, s, a) for a in args]
+    if b.forward && runs_an_own_method(b, M, Any[atom_type(b, a) for a in atoms])
+        any(a -> is_active(b, a), atoms) && refuse("`", M, "` runs a method of yours here, which the gradient does not take")
+        return apply!(b, M, reference!(b, M), atoms, false)
+    end
+    matrix_call!(b, M, atoms)
 end
 named_constant(s::Scope, x) = x
 named_constant(s::Scope, x::Expr) = nothing
@@ -529,6 +539,9 @@ function matrix_call!(b::Builder, ::typeof(cholesky), args)
     length(args) == 1 && atom_type(b, only(args)) <: Diagonal{<:LinearAlgebra.BlasReal} && (args = plain!(b, args))
     # A plain matrix is factored in a buffer once it is marked as symmetric.
     length(args) == 1 && atom_type(b, only(args)) <: StridedMatrix{<:LinearAlgebra.BlasReal} || return nothing
+    # Julia's own call stays for data where the author has a method for the marked one.
+    K = atom_type(b, only(args))
+    !is_active(b, only(args)) && (runs_an_own_method(b, Symmetric, Any[K]) || runs_an_own_method(b, cholesky, Any[Base.promote_op(Symmetric, K)])) && return nothing
     write!(b, cholesky, call!(b, Symmetric, GlobalRef(LinearAlgebra, :Symmetric), Any[write!(b, checked_symmetric, only(args))]))
 end
 # `D \ y` for a `Diagonal`, whose reverse is that of a division.
@@ -557,6 +570,8 @@ end
 function matrix_call!(b::Builder, ::typeof(logdet), args)
     r = factored_roots(b, only(args))
     r === nothing && return nothing
+    # Julia adds the logarithms up in a loop, which runs no `sum` of the author's. Its own call stays for data.
+    !is_active(b, r) && runs_an_own_reduction(b, sum, atom_type(b, r)) && return nothing
     call!(b, *, GlobalRef(Base, :*), Any[2, call!(b, sum, GlobalRef(Base, :sum), Any[dotted!(b, log, r)])])
 end
 """

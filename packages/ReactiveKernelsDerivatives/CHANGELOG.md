@@ -123,6 +123,10 @@
   type of its own: declare the field with its full type.
   A called function with a loop may read an array that the kernel writes into afterwards. Where its slope needs the
   entries as they were, the kernel is refused.
+  The check can miss a write by a method of yours for `sum(A; dims = 1)`, `maximum(A; dims = 1)` or the `mapreduce` inside
+  them, even for a plain matrix `A`. It can also miss a write by your `Matrix{Float64}(L)` where you write `Matrix(L)` for a
+  triangle `L` of `Float64`. Over data your method then changes them, as it does in Julia. A `sum(A)` or a
+  `Matrix{Float64}(L)` that you write yourself is checked.
 - A call must not change its inputs, as `CONTRIBUTING.md` says under "Pure kernels and generated
   writes". Where the check above does not see a write, the author is responsible, and the
   gradient can be wrong without an error. It does not see these:
@@ -204,17 +208,32 @@
   view. Where you have a method for one of Julia's functions that can get such a view, or a `getindex` for such a
   matrix, it copies the column in each pass instead, which takes memory. In a kernel with a `scan`, or with a line that is
   one bare call, a method of any loaded package counts as yours there if it is for a view alone.
-- **Limit:** a method of yours for one of Julia's functions, such as one for `Vector{Float64}`, is looked for in most steps
-  of your kernel, in the calls that the gradient writes in place of them, and in what reads, writes and sizes the
-  arrays above. It is not looked for in the rest of the gradient's own work, nor, or not wholly, in these steps of
-  your kernel, which the gradient writes in another form:
-  - over data `cholesky(K)`, written as that of `Symmetric(K)`; `logdet(cholesky(Diagonal(d)))`, as a sum of logarithms;
-    `view(K, :, 1)[2]`, as `K[2, 1]`; `zero(y)`, as `zeros`; and `y[rows]` in a loop, as one entry after the other;
-  - over data and where the gradient flows, `sum(S; dims = 1)`, also of a function, and `maximum` and the like over an axis of a
-    symmetric matrix or a triangle, written as those of a plain matrix; and `Matrix{Float64}(S)` of these and of a `Diagonal`.
+- Where the gradient writes a call of your kernel in another form, a method of yours for one of the two forms ran in one of
+  them alone, and the value or the slope could be wrong without an error. This is repaired in these cases:
+  - `cholesky(K)` of a plain matrix, which it writes as `cholesky(Symmetric(K))`, beside a method of yours for `cholesky` of a
+    `Symmetric` or for `Symmetric(::Matrix{Float64})`;
+  - `logdet(cholesky(Diagonal(d)))`, which it writes as a sum of logarithms, beside a `sum` of yours for a vector;
+  - `sum`, `maximum` and the like over an axis of a symmetric matrix, a triangle or a `Diagonal`, which it writes as those of a
+    plain matrix, beside such a method of yours for either of the two;
+  - `Matrix{Float64}(S)` of such a matrix, and `Matrix(L)` of a triangle or a `Diagonal` of `Float64`, which Julia computes
+    as `Matrix{Float64}(L)`, beside a method of yours for `Matrix{Float64}(…)`.
 
-  There your method can run where your kernel does not run it, or the other way round, and the value or the slope can
-  then be wrong without an error.
+  In these cases, if you have such a method, the call of your kernel stays over data, and is refused where a gradient flows
+  through it. Two calls are refused though Julia need not run your method there: `sum(f, S; dims = 1)`, also over data,
+  beside a `sum` or a `mapreduce` of yours for a plain matrix, and, with a gradient, `Matrix(S)` of a symmetric matrix
+  beside a `Matrix{Float64}(S)` of yours, which it comes to from Julia 1.11 on.
+- **Limit:** the search for methods of yours for Julia's functions, such as one for `Vector{Float64}`, is not complete. It looks
+  in the steps of your kernel, in the calls that the gradient writes in place of them, and in what reads, writes and sizes
+  the arrays above, and can miss one there: in `y' * S * q` with a symmetric matrix `S` it misses your `adjoint` of the
+  vector `y`. It does not look in the rest of the gradient's own work, nor in places such as these:
+  - where the gradient writes one of these calls over data in another form: `view(K, :, 1)[2]` as `K[2, 1]`, `zero(y)` as
+    `zeros`, and `y[rows]` in a loop as one entry after the other;
+  - where your method runs inside of Julia's own code for a call, over data or with a gradient. For a symmetric matrix `S`
+    that is seen for your `getindex`, `iterate` or `parent` of `S` in `S .* y`, `sum(abs2, S)`, `S * y` and `Matrix(S)`, for
+    your `adjoint` of `S` in `y' * S * q`, and on Julia 1.10 for your `copy` of a plain matrix in `Matrix(S)`.
+
+  There your method can run where your kernel does not run it, be passed over where your kernel runs it, or run while the
+  slope is that of Julia's method. The value or the slope can then be wrong without an error.
 - **Limit:** a `reshape` or a `vec` can take the header of an array in each call, in the kernel and in its gradient, also with
   `prepare_nonallocating`. With Julia 1.12 that is 48 and 32 bytes, whatever the size of the array.
 - A method of yours for a function that only Julia's own code calls inside of a `sum`, a `maximum`,
