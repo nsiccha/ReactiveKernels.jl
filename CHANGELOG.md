@@ -30,7 +30,7 @@ are recorded in the git history only.
   `m = transpose(m) .+ 1`, `m = m .+ m'` and arrays of a type of your own that read another one.
   From the second pass on, a cell read entries that the same step had already written. The
   kernel itself, and the gradient of one that is not prepared with `prepare_nonallocating`,
-  were right. Such a step now makes a new array in every other pass.
+  were right. Where a step still reads the old array in this way, it now makes a new one.
 
 ## 0.2.396
 

@@ -158,6 +158,19 @@ end
     end
 end
 
+# The fill takes any broadcast, also one that reads the whole array through something that is
+# no array itself. The kernels above are right without that question, so it is asked directly.
+@testset "the gradient's fill and an array that a broadcast reads whole: $(name)" for (name, reads) in (
+        ("a `Ref`", v -> Base.broadcasted(reads_all, [1, 2, 3], Ref(v))),
+        ("a tuple", v -> Base.broadcasted(+, Base.broadcasted(getindex, (v,), [3, 2, 1]), 1.0)),
+        ("a closure", v -> Base.broadcasted(i -> reads_all(i, v), [1, 2, 3])))
+    v = [1.0, 2.0, 3.5]
+    @test ReactiveKernels._ad_na_materialize_loop!(Ref(v), reads(v)) == [4.5, 3.0, 2.0]
+    @test v == [1.0, 2.0, 3.5]
+    # An entry read where it is written needs no new array.
+    @test ReactiveKernels._ad_na_materialize_loop!(Ref(v), Base.broadcasted(+, v, 1.0)) === v == [2.0, 3.0, 4.5]
+end
+
 # Pure methods that return their argument, or the array that it stores.
 struct Identity <: AbstractMatrix{Float64}
     n::Int
