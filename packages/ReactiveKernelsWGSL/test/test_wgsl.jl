@@ -1701,10 +1701,12 @@ wgsl_hands_on(x; kw...) = wgsl_keywords(x; kw...)
     moments::Vector{Float64} = [b - a^2 for (a, b) in vec(mapreduce(x -> (x, x^2), (p, r) -> (p[1] + r[1], p[2] + r[2]), X; dims = 1, init = (0.0, 0.0)))]
     # The order of the entries counts, and none takes two running values.
     noted::Vector{Float64} = [a + n for (a, n) in vec(reduce((p, x) -> (p[1] / 2 + x, p[2] + 1), X; dims = (1, 2), init = (0.25, 0)))]
+    # Two axes with a number to start at, and without one.
+    both::Vector{Float64} = [sum(X; dims = (1, 2))[1], maximum(X; dims = (2, 1), init = 3.5)[1], reduce(max, X; dims = (1, 2))[1]]
     handed::Float64 = wgsl_hands_on(X[1]; by = 2, shift = 0.5) + wgsl_hands_on(X[2]; by = 3, pair = (1.0, 2.0))
 end
 @testset "wgsl_source: mapreduce along an axis, and keywords handed on" begin
-    want = (:squares, :tops, :above, :spans, :moments, :noted, :handed)
+    want = (:squares, :tops, :above, :spans, :moments, :noted, :both, :handed)
     given = [[1.0 2.0 -3.0; 3.0 4.0 0.5], [0.1 0.2 0.3; -0.4 0.6 0.9]]
     source = wgsl_source(wgsl_reduced, given[1]; want)
     native = map(prepare(wgsl_reduced; want), given)

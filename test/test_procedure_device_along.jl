@@ -41,6 +41,18 @@ plain(x) = x
             fill!(numbers, 0)
         end
     end
+    # Along two axes, with a number to start at and without one.
+    for x in (ALONG_X, cube), axes in ((1, 2), (2, 1), (1, 3), (3, 2)),
+            f in (x -> sum(x; dims = axes), x -> sum(abs2, x; dims = axes, init = 1.0), x -> maximum(x; dims = axes),
+                x -> mapreduce(abs2, +, x; dims = axes), x -> reduce(max, x; dims = axes, init = 3.5), x -> count(>(1.5), x; dims = axes),
+                x -> extrema(x; dims = axes), x -> sum(view(x, :, 1:2, ntuple(_ -> :, ndims(x) - 2)...); dims = axes))
+        maximum(axes) <= ndims(x) || continue
+        y = into(x)
+        found, expected = plain(f(y)), f(x)
+        @test isequal(found, expected) || found ≈ expected
+        @test bytes_of(f, y) == 0
+        fill!(numbers, 0)
+    end
     # A running value that is no number. The order of the entries counts for its first half, and
     # `noted` takes one with an entry only, so two of them are never joined.
     noted(seen, v) = (seen[1] / 2 + v, seen[2] + 1)

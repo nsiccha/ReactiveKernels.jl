@@ -57,7 +57,7 @@ end
 @inline _over(f, op, a::DeviceArray, axis::Int, init) = _along(f, op, a, axis, init)
 # Along two axes, one after the other in the order of the entries. `init` counts once.
 @inline _over(f, op, a, axes::Tuple{Int}, init) = _over(f, op, a, axes[1], init)
-@inline _over(f, op, a, axes::Tuple{Int,Int}, init::Union{Nothing,Number}) =
+@inline _over(f, op, a::DeviceArray, axes::Tuple{Int,Int}, init::Union{Nothing,Number}) =
     _over(identity, op, _over(f, op, a, min(axes...), nothing), max(axes...), init)
 # `op` need not know how to join two running values that are no numbers, so here every entry
 # goes into the one of its lane.
