@@ -1,12 +1,20 @@
 # Changelog
 
-## 0.1.3
+## 0.1.4
 
 - `jax_source` translates a helper that writes an array it is given and returns the
   whole array, also where it returns early or passes on what another helper returned:
   after `v = fill!(out, x)` a later write through `v` or `out` is read through both. It
   was refused, because the names might share an array. A helper that returns its
   argument on one path and another array on the other is still refused.
+
+## 0.1.3
+
+- Re-export modules to pick up fixes for shared arrays in `prepare_data`.
+  The printer now preserves more writes and rejects some programs where
+  another name would still see an old value or length. Copying numeric
+  tuples into a new vector still allows the copy to be sorted.
+  See the [ReactiveKernels release notes](../../CHANGELOG.md) for examples.
 
 ## 0.1.2
 
