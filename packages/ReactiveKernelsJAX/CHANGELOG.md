@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.10
+
+- Re-export modules that broadcast a function with an inner reduction.
+  For empty `x`, `(v -> sum(w * v for w in x)).(x)` now returns an empty
+  vector, as in Julia. Previously JAX raised while tracing the inner sum.
+  A nonempty broadcast still runs the function, and `sum(f, x)` with
+  this function still needs an entry or an initial value.
+
 ## 0.1.9
 
 - Extensions can use `ReactiveKernelsJAX.host_call(ctx, f, args)` to run a
