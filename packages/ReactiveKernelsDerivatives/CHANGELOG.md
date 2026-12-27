@@ -210,9 +210,12 @@
   one bare call, a method of any loaded package counts as yours there if it is for a view alone. Not so one that needs an
   object of a package of which your kernel has nothing, such as `write(::Writer, ::SubArray)` in ZipFile. That misses two
   methods of yours of which the first gives an object of your package inside of Julia's code, and the second takes it and the view.
-- **Limit:** in a kernel with a `scan`, or with a line that is one bare call, the methods that loaded packages have for Julia's
-  own functions count as yours in other calls too, also where they cannot run. Beside StructArrays and StaticArrays, which
-  SciMLSensitivity loads, such a kernel can be refused with the message that `sum` may come to a method of yours for `similar`.
+- In such a kernel the methods that loaded packages have for Julia's own functions count as yours in other calls too, such as
+  a `sum`. Not so one that needs an object of a package, where neither the call nor your kernel has one: with StructArrays and
+  StaticArrays, which SciMLSensitivity loads, their method for `similar` does not count in a kernel of plain arrays.
+  - **Limit:** all of them count where an operand of the call, or what your function gives in it, is not of Julia's own types, or
+    where its type is not known. The kernel can then be refused though no such method runs, with the message that `sum` may
+    come to a method of yours for `similar`.
 - Where the gradient writes a call of your kernel in another form, a method of yours for one of the two forms ran in one of
   them alone, and the value or the slope could be wrong without an error. This is repaired in these cases:
   - `cholesky(K)` of a plain matrix, which it writes as `cholesky(Symmetric(K))`, beside a method of yours for `cholesky` of a

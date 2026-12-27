@@ -282,4 +282,151 @@ end
         end
     end
 end
+
+# Packages have methods for Julia's functions that need an object of their own, as StructArrays has `similar(::Type{<:StructArray}, dims)` beside StaticArrays, and
+# Julia's `sum` may call `similar`. All of them count beside a line whose module is not known, so nearly every plate and `scan` was refused. One module here
+# stands for the package with the types, and another for an extension with methods for them.
+const HAS_THE_TYPES, EXTENDS_IT = (only(filter(m -> nameof(m) === name, Base.loaded_modules_array())) for name in (:LogExpFunctions, :MutatingFunctions))
+Core.eval(HAS_THE_TYPES, :(module BesideTheKernel
+    struct Theirs{T} <: AbstractVector{T}
+        v::Vector{T}
+    end
+    Base.size(a::Theirs) = size(a.v)
+    Base.getindex(a::Theirs, i::Int) = a.v[i]
+    struct Axis
+        n::Int
+    end
+    struct Num <: Real
+        v::Float64
+    end
+    struct Style <: Base.Broadcast.BroadcastStyle end
+    unchanged(x) = x
+end))
+const P = HAS_THE_TYPES.BesideTheKernel
+module BesideAPackage
+using ReactiveKernels, LinearAlgebra
+import ..P
+const V, M = Vector{Float64}, Matrix{Float64}
+@kernel plate_with_for(q::V, y::V) = begin
+    @plate for i in eachindex(y)
+        cells[i] = -(y[i] - q[1])^2 / 2
+    end
+    lp::Float64 = sum(cells) - q[1]^2 / 2
+end
+@kernel plate_with_do(q::V, y::V) = begin
+    cells = plate(y) do yi
+        -(yi - q[1])^2 / 2
+    end
+    lp::Float64 = sum(cells) - q[1]^2 / 2
+end
+@kernel with_a_scan(q::V, X::M) = begin
+    seen::V = scan(eachrow(X); init = q[1]) do s, row
+        (s * q[2] + row[1], sin(s) + row[2])
+    end
+    lp::Float64 = sum(seen)
+end
+@kernel sum_alone(q::V) = begin; lp = sum(q); end
+@kernel sum_over_an_axis(q::V, X::M) = begin
+    seen::V = scan(eachrow(X); init = q[1]) do s, row
+        (s * q[2] + row[1], sin(s) + row[2])
+    end
+    lp::Float64 = sum(sum(seen .* X; dims = 1) .* q')
+end
+@kernel normal(x::V, mean::V, precision::M) = begin
+    d = x .- mean
+    value::Float64 = -dot(d, precision * d) / 2
+end
+@kernel curve(q::V, times::V) = begin; level::V = q[1] .* exp.(-q[2] .* times) .+ q[3] .* tanh.(times); end
+@kernel calls_two_kernels(q::V, times::V, y::V, precision::M) = begin
+    level = curve(q, times)
+    fit = normal(y, level, precision)
+    lp::Float64 = fit - sum(cos, q) - sum(q .^ 2) / 2
+end
+@kernel holds_one(q::V, held::P.Theirs{Float64}) = begin; lp = sum(q); end
+@kernel holds_a_list(q::V, held::Vector{Tuple{Int,P.Theirs{Float64}}}) = begin; lp = sum(q); end
+# What is in here does not get into the `sum`.
+@kernel holds_anything(q::V, held::Vector{Any}) = begin; lp = sum(q); end
+@kernel dots_in32(q::V, w::Vector{Float32}) = begin
+    a = q[1] .* w
+    lp = sum(a)
+end
+# What these give is an object of a package that their names do not show.
+twice(x) = P.Num(2x)
+at_times(x) = x > 0 ? P.Num(x) : x
+anything(x) = Base.inferencebarrier(x)
+ours(x) = 2x
+@kernel maps_twice(q::V) = begin; a = map(twice, q); lp = sum(q); end
+@kernel maps_in_place(q::V) = begin; a = map(v -> twice(v), q); lp = sum(q); end
+end
+"What `ask()` gives while `package` has the `methods`, each for one of Julia's functions."
+function beside(ask, package, methods...)
+    added = Method[]
+    try
+        for (f, method) in methods
+            before = collect(Base.methods(f))
+            Core.eval(package, method)
+            append!(added, setdiff(collect(Base.methods(f)), before))
+        end
+        length(added) == length(methods) || error("a method has taken the place of another")
+        return Base.invokelatest(ask)
+    finally
+        foreach(Base.delete_method, added)
+    end
+end
+const FOR_THEIR_ARRAY = similar => :(Base.similar(::Type{<:$(P.Theirs){T}}, n::Tuple{Vararg{Union{Integer,$(P.Axis)}}}) where {T} = $(P.Theirs)(zeros(T, 1)))
+const FOR_THEIR_NUMBER = similar => :(Base.similar(x::Vector{Float64}, ::Type{<:$(P.Num)}, n::Dims{1}) = Vector{$(P.Num)}(undef, n))
+const PLAIN = (:plate_with_for => ([0.3], [1.0, 2.0]), :plate_with_do => ([0.3], [1.0, 2.0]), :with_a_scan => ([0.3, 0.8], [1.0 2.0; 0.5 0.1]), :sum_alone => ([0.3, 0.8],),
+    :sum_over_an_axis => ([0.3, 0.8], [1.0 2.0; 0.5 0.1]), :calls_two_kernels => ([1.1, 0.4, -0.3], [0.5, 1.5], [0.2, 0.7], [2.0 0.3; 0.3 1.0]),
+    :holds_anything => ([0.3, 0.8], Any[1.0]))
+of_plain() = Any[try Base.invokelatest(gradient, getglobal(BesideAPackage, name), args...) catch e; e isa GradientError ? sprint(showerror, e) : rethrow() end for (name, args) in PLAIN]
+@testset "a method that needs an object of a package does not make the gradient refuse a kernel without one" begin
+    alone, by_an_extension = of_plain(), beside(of_plain, EXTENDS_IT, FOR_THEIR_ARRAY, FOR_THEIR_NUMBER)
+    @testset "$name" for (k, (name, (q, data...))) in enumerate(PLAIN)
+        kernel = getglobal(BesideAPackage, name)
+        moved(i, by) = kernel([q[j] + (j == i) * by for j in eachindex(q)], data...)
+        @test alone[k][1] ≈ kernel(q, data...)
+        @test alone[k][2] ≈ [(moved(i, 1e-5) - moved(i, -1e-5)) / 2e-5 for i in eachindex(q)] rtol = 1e-7
+        @test by_an_extension[k] == alone[k]
+    end
+end
+why_not(name) = try Base.invokelatest(gradient_kernel, getglobal(BesideAPackage, name); active = :q); "taken" catch e; e isa GradientError ? sprint(showerror, e) : rethrow() end
+@testset "but it does where the kernel has such an object" begin
+    @test gradient(BesideAPackage.holds_one, [0.3, 0.8], P.Theirs([1.0])) == gradient(BesideAPackage.holds_a_list, [0.3, 0.8], [(1, P.Theirs([1.0]))]) == (1.1, [1.0, 1.0])
+    for (package, method) in ((HAS_THE_TYPES, FOR_THEIR_ARRAY), (EXTENDS_IT, FOR_THEIR_NUMBER))
+        # The same call, first in a kernel without one.
+        without, with... = beside(() -> map(why_not, (:sum_alone, :holds_one, :holds_a_list)), package, method)
+        @test without == "taken"
+        @test all(contains("may come to a method of yours for `similar`"), with)
+    end
+end
+# `map(twice, x)` runs `similar(x, Num, dims)`. The kernel is not whole yet where this is asked, and nothing in it shows the `Num`.
+@testset "and where the function of the call gives one, or something that is not known" begin
+    D, own, V = ReactiveKernelsDerivatives, BesideAPackage, Vector{Float64}
+    may_meet(f, g, T = V) = task_local_storage(D.AUTHORS, D.authors_of(Any[own, nothing])) do
+        D.own_way(D.Builder(own), f, g, Any[T]) !== nothing
+    end
+    plain = [typeof(identity), typeof(abs2), typeof(own.ours), Type{Float64}]
+    gives_one = [typeof(own.twice), typeof(own.at_times), typeof(own.anything), Function, typeof(P.unchanged), Type{P.Num}]
+    holds_one = [Vector{P.Num}, Vector{Real}, Vector{Any}, Vector{P.Theirs{Float64}}, Vector{Union{Float64,P.Num}}]
+    asked = beside(EXTENDS_IT, FOR_THEIR_NUMBER, FOR_THEIR_ARRAY) do
+        [may_meet(f, g) for f in (map, sum), g in plain], [may_meet(f, g) for f in (map, sum), g in gives_one], [may_meet(sum, typeof(identity), T) for T in holds_one], map(why_not, (:maps_twice, :maps_in_place))
+    end
+    @test !any(asked[1])
+    @test asked[2] == trues(2, length(gives_one))
+    @test all(asked[3])
+    # The gradient takes neither of these two in any case.
+    @test all(!=("taken"), asked[4])
+end
+# One that gives an object of the package without having been given one is refused itself, and so is a style for the dots.
+@testset "a second method, for what a first one gives" begin
+    gives = Base.mapreduce_first => :(Base.mapreduce_first(::typeof(identity), ::typeof(Base.add_sum), x::Float64) = $(P.Num)(x))
+    takes = Base.add_sum => :(Base.add_sum(a::$(P.Num), b::Float64) = 7.0)
+    @test beside(() -> why_not(:sum_alone), EXTENDS_IT, takes) == "taken"
+    @test contains(beside(() -> why_not(:sum_alone), EXTENDS_IT, gives, takes), "may come to a method of yours for `mapreduce_first`")
+    style = Base.Broadcast.BroadcastStyle => :(Base.Broadcast.BroadcastStyle(::Type{Vector{Float32}}) = $(P.Style)())
+    made = similar => :(Base.similar(bc::Base.Broadcast.Broadcasted{$(P.Style)}, ::Type{T}) where {T} = fill(T(7), 2))
+    @test gradient(BesideAPackage.dots_in32, [0.5, 0.0], Float32[1, 2]) == (1.5, [3.0, 0.0])
+    @test beside(() -> why_not(:dots_in32), EXTENDS_IT, made) == "taken"
+    @test beside(() -> why_not(:dots_in32), EXTENDS_IT, style, made) != "taken"
+end
 end

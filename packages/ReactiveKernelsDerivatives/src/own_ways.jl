@@ -227,16 +227,25 @@ end
 """
 The function for which the author has a method that Julia may run where it computes `f(g, xs...)`, or `nothing`.
 `types` are those of `xs`, and `g` is the type of the function: `Function` for one that is not known, and `identity`
-for one written in place or for none. With `nothing` for `f`, whatever it computes. `inner` leaves out what Julia exports.
+for one written in place or for none. With `nothing` for `f`, whatever it computes. `inner` leaves out what Julia exports,
+and `alone` those of the functions that add up which are neither `f` nor `mapreduce`.
+
+Beside a line whose module is not known, every package that is loaded counts as the author's. One of its methods does not run
+that needs an object which nothing in the call can be or give, as `similar(::Type{<:StructArray}, dims)` does (`packages_in_reach`).
 """
-function own_way(b::Builder, f, g, types; inner = false)
+function own_way(b::Builder, f, g, types; inner = false, alone = false)
     Union{} in types && return nothing
-    known = answers(b)
+    known, call = answers(b), (f, g, Any[types...], inner, alone)
     isempty(known.ways) && return nothing
-    get!(() -> way_among(known.ways, f, g, types, inner), known.of_a_call, (f, g, Any[types...], inner))
+    way = get!(() -> way_among(known.ways, call...), known.of_a_call, call)
+    way === nothing && return nothing
+    in_reach, of_lines = packages_in_reach(b, g, types), roots(code_around(b).modules)
+    in_reach === nothing && return way
+    get!(() -> way_among(filter(way -> !lacks_an_object(way.method, of_lines, in_reach), known.ways), call...), known.of_a_call, (call..., of_lines, in_reach))
 end
-function way_among(ways, f, g, types, inner)
+function way_among(ways, f, g, types, inner, alone)
     for way in ways
+        alone && way.f in ADDING_UP && !(way.f in (f, mapreduce)) && continue
         # What runs the dots is of no concern elsewhere.
         of_dots = way.f !== nothing && parentmodule(way.f) === Base.Broadcast ||
             any(P -> P isa Type && P !== Any && P <: Base.Broadcast.Broadcasted, Base.unwrap_unionall(way.method.sig).parameters)
@@ -296,13 +305,11 @@ function own_way_for(b::Builder, V, T, at_hand)
     is_open(P) = P === Any || P isa TypeVar && P.ub === Any || P isa Core.TypeofVararg && (!isdefined(P, :T) || is_open(P.T))
     # What a method says of an argument. In `f(::Type{P})` it is `P`, and what is left open in `P{T} where {T}` can be anything.
     said(P) = (U = Base.unwrap_unionall(P); U isa DataType && U <: Type && !isempty(U.parameters) ? first(U.parameters) : P)
-    # In an extension the method is from one package, and the type from another.
-    is_away(N) = (home = Base.moduleroot(parentmodule(N)); !(home in of_lines || home in at_hand || by_convention(home)))
     get!(known.of_a_call, (own_way_for, V, T, of_lines, at_hand)) do
         for (root, m) in task_local_storage(:own_ways).methods
             called, given... = Base.unwrap_unionall(m.sig).parameters
             root in own && any(F -> F isa DataType && may_be_julias(F), called_types(called)) || continue
-            root in of_lines || at_hand === nothing || !any(P -> needs(is_away, P), given) || continue
+            lacks_an_object(m, of_lines, at_hand) && continue
             named = mapreduce(P -> named_in(said(P)), vcat, given; init = Any[])
             has(N, X) = N !== Any && typeintersect(closed(N), X) !== Union{}
             # One for an object of the author's and any array, such as `*(::Mine, ::AbstractVector)`, was asked about with the `T`.
@@ -311,6 +318,16 @@ function own_way_for(b::Builder, V, T, at_hand)
         end
         nothing
     end
+end
+"""
+Whether the method `m` is one of a package and needs an object of a package of which there is nothing `at_hand`, or nothing in the modules
+`of_lines` of the kernel's own code. With `nothing` for `at_hand` that is not known.
+"""
+function lacks_an_object(m::Method, of_lines, at_hand)
+    (at_hand === nothing || Base.moduleroot(m.module) in of_lines) && return false
+    # In an extension the method is from one package, and the type from another.
+    is_away(N) = (home = Base.moduleroot(parentmodule(N)); !(home in of_lines || home in at_hand || by_convention(home)))
+    any(P -> needs(is_away, P), Base.unwrap_unionall(m.sig).parameters[2:end])
 end
 """
 Whether no value of the type `P`, out of a signature, gets by without a type that `is_away`: an object, a type or a function. An
@@ -342,23 +359,38 @@ Put the top modules of all types that `T` names into `found`, and of those above
 of another. `false` where a value of the type can hold anything, as a `Vector{Any}` can. A type such as `Symmetric`, as a constant, holds nothing.
 """
 function roots_named!(found, T, is_a_constant = false)
+    is_known = true
     for N in named_in(T, Any[], true)
         N = Base.unwrap_unionall(N)
         # The two of a `Union` are in the list themselves.
         N isa DataType || continue
         if N <: Type
             X = isempty(N.parameters) ? nothing : only(N.parameters)
-            X isa Type || return false
-            roots_named!(found, X, true)
+            X isa Type ? roots_named!(found, X, true) : (is_known = false)
             continue
         end
-        is_a_constant || !isabstracttype(N) || return false
+        is_known &= is_a_constant || !isabstracttype(N)
         while N !== Any
             push!(found, Base.moduleroot(parentmodule(N)))
             N = Base.unwrap_unionall(supertype(N))
         end
     end
-    true
+    is_known
+end
+"""
+The packages of which Julia's code can get an object where it computes something of the author's function `g` for `xs` of the `types`: those that the
+kernel has something of so far, and that of `g`. `nothing` where that is not known: the call has something in it that is not Julia's, or that can
+be anything, or `g` gives such a thing for the entries. The kernel is not whole yet where this is asked, and no name in the call shows what
+`twice(x) = Num(2x)` gives. What another value of the kernel leaves open does not get into this call.
+"""
+function packages_in_reach(b::Builder, g, types)
+    # Where the module of each line is known, no package counts only because it is loaded.
+    (g === Function || issubset(own_roots(b), roots(code_around(b).modules))) && return nothing
+    given = Core.Compiler.return_type(Tuple{g,map(entries_under_a_dot, types)...})
+    in_the_call, at_hand = Set{Module}(), Set{Module}()
+    given !== Union{} && all(T -> roots_named!(in_the_call, T), Any[types; given]) && all(by_convention, in_the_call) || return nothing
+    foreach(T -> roots_named!(at_hand, T), Set{Any}(Iterators.flatten((values(b.types), Iterators.map(Core.Typeof, values(b.bindings)), (g,)))))
+    sort!(filter(!by_convention, collect(at_hand)); by = string)
 end
 name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_unionall(way.method.sig).parameters[1])) : string(nameof(way.f))
 "Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."
