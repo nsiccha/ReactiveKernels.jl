@@ -9,7 +9,8 @@ changelog. The targets still read private structures of the core besides (the
 plan, its recipes and operations); those are not declared.
 
 - The code of an operation: [`operation_body`](@ref), [`recorded_lambda`](@ref),
-  [`translates_whole_branch`](@ref), [`captured_values`](@ref), [`record_module`](@ref).
+  [`written_generators`](@ref), [`translates_whole_branch`](@ref),
+  [`captured_values`](@ref), [`record_module`](@ref).
 - Reading expressions: [`desugar_do`](@ref), [`without_line_numbers`](@ref),
   [`splice_static_parameters`](@ref), [`binder_names!`](@ref), [`symbols_read!`](@ref).
 - Running a translation: [`in_latest_world`](@ref), [`is_internal_function`](@ref),
@@ -35,10 +36,10 @@ import ..ReactiveKernels
 import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
-    _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each,
+    _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
     _symbol_haskey, _tuple, _vector
 
-export operation_body, recorded_lambda, translates_whole_branch, captured_values, record_module,
+export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
     desugar_do, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
     in_latest_world, is_internal_function, is_internal_module,
     translated_value, enclosing_value, translated_type,
@@ -292,6 +293,127 @@ function recorded_lambda(@nospecialize(refuse), args)
     params, body, captures = operation_body(refuse, record)
     lambda = Expr(:->, Expr(:tuple, params...), body)
     lambda, captures, record_module(record)
+end
+
+"""
+    written_generators(refuse, body, mod) -> body
+
+`body`, the code of a function built from an expression ([`operation_body`](@ref),
+[`recorded_lambda`](@ref)), with its generators and comprehensions as Julia writes
+them. `compile_helper` builds a function without Julia's closure lowering, so
+`[2x for x in xs]` is `collect(Base.Generator(record, xs))` in it, the element a
+source record of its own. A target that translates the written form in a `@kernel`
+gets that form here. `mod` is the module of `body` ([`record_module`](@ref)). A
+generator that was not built this way, or whose element belongs to another module,
+stays a call. `refuse` as in [`operation_body`](@ref).
+"""
+function written_generators(@nospecialize(refuse), body, mod::Module)
+    calls_generator(body) || return body
+    _written(refuse, body, mod, all_symbols!(Set{Symbol}(), body))
+end
+
+calls_generator(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :meta)) &&
+    (ex.head === :call && ex.args[1] == GlobalRef(Base, :Generator) || any(calls_generator, ex.args))
+
+all_symbols!(names, ex) = ex isa Symbol ? push!(names, ex) :
+    (ex isa Expr && foreach(a -> all_symbols!(names, a), ex.args); names)
+
+is_call(ex, mod::Module, name::Symbol, n::Int) = Meta.isexpr(ex, :call, n + 1) && ex.args[1] == GlobalRef(mod, name)
+is_written_generator(ex) = Meta.isexpr(ex, (:generator, :flatten))
+
+# `_constructor_lift` read backwards. `taken` holds the names in use so far.
+function _written(refuse, ex, mod, taken)
+    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return ex
+    if is_call(ex, Base, :Generator, 2)
+        generator = _written_generator(refuse, ex.args[2], ex.args[3], mod, taken)
+        generator === nothing || return generator
+    end
+    ex = Expr(ex.head, Any[_written(refuse, a, mod, taken) for a in ex.args]...)
+    if is_call(ex, Base, :collect, 1) && is_written_generator(ex.args[2])
+        return Expr(:comprehension, ex.args[2])
+    elseif is_call(ex, Base, :collect, 2) && is_written_generator(ex.args[3])
+        return Expr(:typed_comprehension, ex.args[2], ex.args[3])
+    elseif is_call(ex, ReactiveKernels, :_constructor_collect, 2) && is_written_generator(ex.args[2])
+        return Expr(:typed_comprehension, ex.args[3], ex.args[2])
+    elseif is_call(ex, Base.Iterators, :flatten, 1) && Meta.isexpr(ex.args[2], :generator) &&
+           is_written_generator(ex.args[2].args[1])
+        return Expr(:flatten, ex.args[2])
+    end
+    ex
+end
+
+# `Base.Generator(f, sequence)` as `(element for x in xs, y in ys if keep)`.
+function _written_generator(refuse, f, sequence, mod, taken)
+    keep = nothing
+    is_call(sequence, Base.Iterators, :filter, 2) && ((keep, sequence) = sequence.args[2:3])
+    # Over several ranges, the function takes each one's entry (`splat`).
+    several = is_call(f, Base, :splat, 1)
+    several && !(Meta.isexpr(sequence, :call) && sequence.args[1] == GlobalRef(Base.Iterators, :product)) && return nothing
+    sequences = several ? sequence.args[2:end] : Any[sequence]
+    element = f == GlobalRef(Base, :identity) ? nothing : _written_element(refuse, f, mod, taken)
+    kept = keep === nothing ? nothing : _written_element(refuse, keep, mod, taken)
+    (element === missing || kept === missing) && return nothing
+    names = element !== nothing ? first(element) : kept !== nothing ? first(kept) : Symbol[_untaken!(taken, Symbol("#entry"))]
+    length(names) == length(sequences) || return nothing
+    clauses = Any[Expr(:(=), n, _written(refuse, s, mod, taken)) for (n, s) in zip(names, sequences)]
+    if kept !== nothing
+        length(first(kept)) == length(names) || return nothing
+        condition = _rw_substitute(last(kept), Dict{Symbol,Any}(zip(first(kept), names)))
+        clauses = Any[Expr(:filter, condition, clauses...)]
+    end
+    Expr(:generator, element === nothing ? only(names) : last(element), clauses...)
+end
+
+# The parameters and code of the function of a generator, which reads its captures
+# under their names in the code around it, or `missing` for one that is no record
+# of `mod`.
+function _written_element(refuse, f, mod, taken)
+    is_call(f, Base, :splat, 1) && (f = f.args[2])
+    Meta.isexpr(f, :call) && f.args[1] == GlobalRef(ReactiveKernels, :_KernelSource) || return missing
+    lifted = recorded_lambda(refuse, f.args[2:end])
+    lifted === nothing && return missing
+    lambda, captures, home = lifted
+    home === mod || return missing
+    params, body = Symbol[lambda.args[1].args...], _single_statement(lambda.args[2])
+    names = Dict{Symbol,Any}(pairs(captures))
+    # A module or type travels as `Val(T)`, which a `let` reads (`_helper_scope`).
+    if Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block) && all(b -> _reads_constant(b, names), body.args[1].args)
+        for b in body.args[1].args
+            names[b.args[1]] = names[b.args[2].args[2]].args[2]
+        end
+        body = _single_statement(body.args[2])
+    end
+    # A record numbers its generated names from one, as the code around it does:
+    # one spelled as a name in use is another variable, and takes a new name.
+    for s in sort!(collect(all_symbols!(Set{Symbol}(params), body)))
+        _symbol_haskey(names, s) && continue
+        _lowering_gensym(s) && s in taken ? (names[s] = _untaken!(taken, s)) : push!(taken, s)
+    end
+    Symbol[get(names, p, p) for p in params],
+        _single_statement(_written(refuse, _rw_substitute(body, names), mod, taken))
+end
+
+_reads_constant(b, names) = Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol &&
+    is_call(b.args[2], ReactiveKernels, :_helper_value, 1) && b.args[2].args[2] isa Symbol &&
+    is_call(get(names, b.args[2].args[2], nothing), Base, :Val, 1)
+
+function _untaken!(taken, name)
+    base, k = replace(String(name), r"#\d+$" => ""), 1
+    while Symbol(base, '#', k) in taken
+        k += 1
+    end
+    push!(taken, Symbol(base, '#', k))
+    Symbol(base, '#', k)
+end
+
+# A block of one statement is that statement.
+function _single_statement(ex)
+    while Meta.isexpr(ex, :block)
+        statements = Any[a for a in ex.args if !(a isa LineNumberNode)]
+        length(statements) == 1 || return ex
+        ex = only(statements)
+    end
+    ex
 end
 
 """

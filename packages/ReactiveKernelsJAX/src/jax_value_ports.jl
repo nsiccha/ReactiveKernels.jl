@@ -102,7 +102,7 @@ _jax_read_by_layout(v::_PyVal) = v.origin === nothing && _jax_nested_records(v.T
 # same lengths: how its rows are stored and how many there are, and nothing of the values.
 function _jax_handed_origin(v::_PyVal)
     _jax_is_constant(v) && return _JaxSometimesIrrational()
-    _jax_layout_rows_in(v) || return _jax_carried_origin(v)
+    _jax_layout_rows_in(v) || _jax_has_constant(v) || return _jax_carried_origin(v)
     fields = _vector(_PyVal, v.origin.fields) do f
         _PyVal("", f.T, false, "", "", f.padded, _jax_handed_origin(f), f.field_extents)
     end

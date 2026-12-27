@@ -14193,7 +14193,8 @@ checks is `type_stability_level`:
   libraries, which stay leaves.
 
 Every recipe and plate cell that reads a non-concrete value dispatches
-dynamically, and native reverse-mode AD may refuse the program.
+dynamically. Native reverse-mode AD may refuse the program or return an
+incorrect gradient even when the value is correct.
 [`prepare_ad`](@ref) repeats the check with the types of its exemplar
 arguments, auditing the callable its backend differentiates.
 

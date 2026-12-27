@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14
+
+- **Added:** `cpp_source` translates generators and comprehensions in a function
+  built with `compile_helper`, such as `sum(2v for v in x)` and `[v * s for v in x]`,
+  also typed, filtered, nested or over several ranges. It refused them all. Requires
+  ReactiveKernels 0.2.402.
+
 ## 0.1.13
 
 - **Fixed:** in nested loops, a body that assigns an outer loop's variable begins with what an

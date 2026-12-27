@@ -175,9 +175,9 @@ FlatPPL has no local names, so RK writes a Julia local at each use. In a long
 kernel it writes a repeated part once, as an argument of a further function
 named `<name>_shared<n>`.
 
-Helpers can start from `zero(eltype(x))`. RK refuses `for` and `while` loops,
-whose bodies it would have to repeat in the text. Write a recurrence as a
-scan and an accumulation as a sum.
+Helpers can start from `zero(eltype(x))` or
+[fill a fresh vector in a loop](flatppl-records.md#Fill-a-vector-in-a-helper).
+RK maps independent entries and scans for reads of earlier entries.
 
 A real sum over `1:n` with a real initializer retains its accumulation order.
 For weights `w`, use this moving sum with `h=length(past)` and

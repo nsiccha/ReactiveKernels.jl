@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.402
+## 0.2.404
 
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
@@ -88,6 +88,25 @@ are recorded in the git history only.
   sums over plates and of methods, which it then compiled again.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.6.
+
+## 0.2.403
+
+- Julia 1.10 can now infer a constructor such as `M{1,2}(x, y)` when
+  `kernel_from_expr` receives `M = SMatrix` in its bindings. Previously
+  a scan using such a constructor could infer `Any`. If preparation
+  warned about a non-concrete value, check any reverse gradients computed
+  with that program. They could be wrong even when the value was correct.
+  The warning now mentions this risk. If Enzyme's `make_zero` fails on a
+  named tuple with a `Type{T}` field during gradient preparation, the
+  Enzyme dogfood repair `make_zero_namedtuple_types` fixes that error.
+
+## 0.2.402
+
+- **Added:** `ReactiveKernels.Emission.written_generators(refuse, body, mod)`, for
+  packages that translate kernels. In the code of a function built with
+  `compile_helper`, it writes generators and comprehensions as Julia does, such as
+  `[2x for x in xs]`. ReactiveKernelsCpp 0.1.14 and ReactiveKernelsJAX 0.1.7 use it to
+  export such functions, which they refused.
 
 ## 0.2.401
 

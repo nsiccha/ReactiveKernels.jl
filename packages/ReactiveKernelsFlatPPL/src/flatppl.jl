@@ -339,6 +339,7 @@ include("flatppl_matrices.jl")
 include("flatppl_cells.jl")
 include("flatppl_cell_scans.jl")
 include("flatppl_history.jl")
+include("flatppl_loops.jl")
 include("flatppl_folds.jl")
 include("flatppl_reads.jl")
 include("flatppl_shared.jl")
@@ -401,7 +402,7 @@ function helper_source(f, types)
             return (recorded[1], undotted(RK.Emission.splice_static_parameters(recorded[2], recorded[5])), recorded[3])
         end
         # A body that builds a closure has only its lowered code to read.
-        source isa String && (source = RK._lowered_source(f, types; closures=true))
+        source isa String && (source = RK._lowered_source(f, types; loops=true, closures=true))
         source isa Union{String,Nothing} || return source
         unsupported(source isa String ? source : "no source for $f")
     end
@@ -471,6 +472,9 @@ function helper!(ctx, @nospecialize(f), @nospecialize(args); read=expr!)
     end
     push!(ctx.active, key)
     try
+        if Meta.isexpr(body, :block) && any(x -> Meta.isexpr(x, :for), body.args)
+            return fill_loop!(ctx, f, statements(body), env, mod, read)
+        end
         read(ctx, body, env, mod, (;))
     finally
         pop!(ctx.active)
@@ -1187,14 +1191,13 @@ function arm_call!(translate, ctx, args, active)
     guarded = active === nothing ? operands : [operands; active]
     # A FlatPPL function called per cell cannot take a whole vector as well.
     any(is_vector, operands) && return translate(ctx, args, active)
-    # A result of operands per cell is one scalar per cell. Without such an
-    # operand a vector is one of its own, such as fill(x, m).
+    # A helper can return a whole vector even when it takes a scalar per
+    # cell, e.g. if it ignores that scalar. Never turn its entries into cells.
     cells = any(x -> x.mapped, guarded)
-    whole = !any(x -> x.mapped, operands)
     place(x) = cells ? mapped(x, true) : x
     # The body reads the fields of a record where they are.
     any(compound, guarded) && !any(is_group, args) || return each_term(translate(ctx, args, active)) do x
-        cells && whole && is_vector(x) && unsupported("lazy branch: a vector in each cell")
+        cells && is_vector(x) && unsupported("lazy branch: a vector in each cell")
         place(x)
     end
     # The formals of nested calls share their names, but not their values.
@@ -2599,7 +2602,10 @@ For a shared integer vector `n`, a plate over `1:length(n)` can compute
 remainders. A plate can read `z[:, b]` at each column index `b`.
 Stack its equal-length real vectors with `stack(v; dims=1)` for rows
 or `stack(v; dims=2)` for columns.
-Write a `for` loop as a scan or as a sum of a broadcast.
+A helper can allocate `v = Vector{Float64}(undef, n)` and fill it in
+`for i in 1:n`. Each arm must write `v[i]` once. It may read an earlier
+entry under a guard, or fold a scalar over a second range starting at one.
+The translator maps independent entries and uses a scan for earlier reads.
 A scalar scan returns its new state. A scan carrying several named
 `Float64` fields can output a
 new field or a named tuple of new fields for a plate to select from.

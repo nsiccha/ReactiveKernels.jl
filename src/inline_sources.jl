@@ -179,7 +179,7 @@ function _inline_source_form(r::Recipe, callargs, slot::Int)
         push!(bindings, Expr(:(=), renamed[name::Symbol], _inline_capture_expr(slot, name)))
     end
     isempty(bindings) && return rewritten, entry
-    Expr(:let, Expr(:block, bindings...), rewritten), entry
+    Expr(:let, Expr(:block, bindings...), _type_capture_scope(rewritten, captures, renamed)), entry
 end
 
 # `getfield(__constants__[k], :name)`: the captured value `name` of the source

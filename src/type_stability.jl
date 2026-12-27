@@ -4,8 +4,8 @@
 # client function whose result Julia infers as a non-concrete type (`Any`, an
 # abstract type, a `Union`, or an array of such elements) breaks that from the
 # inside: every recipe and plate cell that reads the value dispatches
-# dynamically on each evaluation, and native reverse-mode AD can refuse the
-# program long into its derivative compilation (snag
+# dynamically on each evaluation, and native reverse-mode AD can return
+# an incorrect gradient or refuse the program during compilation (snag
 # `joint-nlme-enzym-f8d3cb5f`, where one `Any` result made every downstream
 # plate dynamic). By default preparation does not fail on such a kernel. It
 # warns once per value, naming the value and the recipe that computes it (user
@@ -444,6 +444,9 @@ function _type_stability_warning(message, summarized)
     summarized[] ? message * _TYPE_STABILITY_WARNING_DETAIL : message
 end
 
+const _AD_INSTABILITY_WARNING =
+    "Native reverse-mode AD may refuse the prepared program or return an incorrect gradient."
+
 function _uninferred_value_message(u::_UninferredValue; summarized = nothing, detail_limit = 512)
     # Print types without inferring `string(::Any)` over the untyped vector:
     # LibGit2's `string(::GitShortHash)` invalidates that specialization
@@ -453,8 +456,8 @@ function _uninferred_value_message(u::_UninferredValue; summarized = nothing, de
     "ReactiveKernels: $(text(_uninferred_value_label(u))) is not concretely typed. " *
     "Its recipe `$(text(_uninferred_recipe_text(u)))` infers `$(text(u.inferred))` from " *
     "input types ($inputs). Recipes and plate cells that read it dispatch " *
-    "at run time on every evaluation, and native reverse-mode AD may refuse " *
-    "the prepared program. Make the called function's result inferable, or " *
+    "at run time on every evaluation. $_AD_INSTABILITY_WARNING " *
+    "Make the called function's result inferable, or " *
     "assert its type inside that function (`f(args...) = (...)::T`)."
 end
 
@@ -790,8 +793,8 @@ function _code_finding_message(method::String, found; summarized = nothing,
     "ReactiveKernels: $(text(_code_method_description(method))) is not type stable:\n" *
     lines * (following == 0 ? "" : "\n  and $follow from these.") *
     _code_calls_text(first(found).calls; summarized, detail_limit, item_limit) *
-    "\nEvery evaluation pays for the dynamic dispatch, and native reverse-mode AD " *
-    "may refuse the prepared program. Make that code type stable; " *
+    "\nEvery evaluation pays for the dynamic dispatch. $_AD_INSTABILITY_WARNING " *
+    "Make that code type stable. " *
     "`type_stability_level = :values` checks only the types of the program's values."
 end
 

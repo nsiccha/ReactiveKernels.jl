@@ -365,12 +365,98 @@ end
     end
 end
 
-# An exporter names the form it has no translation of.
-@testset "a helper's generator is refused by name" begin
-    spec = local_form(first(LOCAL_GENERATOR))
-    @test_throws "generator" jax_source(spec; have = :xs, want = :total)
-    @test_throws "Base.Generator" cpp_source(spec; have = :xs, want = :total,
-                                             runtime = :portable, name = :total)
+# A helper is built without Julia's closure lowering, so each generator in it holds a
+# record of its element and what that reads. The exporters write it as a generator again.
+# Each form is beside its value as a plain Julia function of the same input.
+const GENERATORS = [
+    :element => LOCAL_GENERATOR,
+    :capture => :(f(x) = begin s = sum(x); sum([v * s for v in x] .* (1:length(x))) end) =>
+        x -> sum(v * sum(x) * i for (i, v) in enumerate(x); init = 0.0),
+    :typed => :(f(x) = 1.0 * sum(Float32[v^2 for v in x])) => x -> 1.0 * sum(Float32[v^2 for v in x]),
+    :entries => :(f(x) = sum([v for v in x])) => x -> sum(x),
+    :binding => :(f(x) = sum(bound(v) for v in x; init = 1.0)) => x -> 1 + sum(abs, x),
+    :type => :(f(x) = sum([T(i) for i in 1:length(x)] .* x)) => x -> sum(i * v for (i, v) in enumerate(x); init = 0.0),
+    :kept => :(f(x) = sum(v for v in x if bound(v) > 1; init = 0.0)) => x -> sum(v for v in x if abs(v) > 1; init = 0.0),
+    :ranges => :(f(x) = sum([v * w + v for v in x, w in 1:3])) => x -> 9sum(x),
+    :ranges_kept => :(f(x) = sum(v * w for v in x, w in 1:2 if v > w; init = 0.0)) =>
+        x -> sum(v * w for v in x, w in 1:2 if v > w; init = 0.0),
+    :nested => :(f(x) = begin a = sum(x); sum(sum(w * v * a for w in x; init = 0.0) for v in x; init = 0.0) end) => x -> sum(x)^3,
+    :dotted => :(f(x) = sum([p[1] * p[2] for p in zip(x, 2 .* x)]) + sum(v for v in x .+ 1.0; init = 0.0)) =>
+        x -> 2sum(abs2, x) + sum(x) + length(x),
+    :in_function => :(f(x) = sum(map(v -> sum(w * v for w in x; init = 0.0), x))) =>
+        x -> sum(x) * sum(x),
+    # A record numbers its own names, so `s` of both elements and of the helper are
+    # spelled alike: they stay three variables.
+    :names => :(f(x) = begin
+        s = 2.0
+        u = sum(let s = v; s * s end for v in x; init = 0.0)
+        sum([let r = v; r * s end + s for v in x]) + u * s
+    end) => x -> 2sum(x) + 2length(x) + 2sum(abs2, x),
+    :hidden => :(f(x) = begin a = sum(x); sum([let a = v; a + 1 end + a for v in x]) end) =>
+        x -> sum(v + 1 + sum(x) for v in x; init = 0.0)]
+generator_form(def) = centered(compile_helper(def; mod = @__MODULE__, bindings = (; bound = abs, T = Float64)))
+const GENERATOR_INPUTS = ([-2.0, 3.0], [0.5], collect(-3.0:4.0), Float64[])
+# `nothing` where the form raises an error, as `sum` of an empty generator does.
+generator_value(f, xs) = try f(xs) catch; nothing end
+
+@testset "a helper's generator in JAX: $name" for (name, (def, reference)) in GENERATORS
+    native = prepare(generator_form(def))
+    source = jax_source(generator_form(def); have = :xs, want = :total)
+    @test string(source) == string(jax_source(generator_form(def); have = :xs, want = :total))
+    if rk_jax_available()
+        for xs in GENERATOR_INPUTS
+            value = generator_value(reference, xs)
+            @test generator_value(native, xs) == value || native(xs) ≈ value
+            if value === nothing
+                @test_throws Exception rk_jax_evaluate(source, :kernel, (xs,))
+            else
+                result = rk_jax_evaluate(source, :kernel, (xs,); grad = true)
+                @test result.value ≈ value
+                isempty(xs) || @test result.grad ≈ only(Enzyme.gradient(Enzyme.Reverse, reference, xs))
+            end
+        end
+    else
+        @test_skip "RK_JAX_PYTHON is not configured"
+    end
+end
+
+# These have a length that depends on the values, which no JAX array has.
+const GROWN_GENERATORS = [
+    :kept_entries => :(f(x) = sum([v for v in x if bound(v) > 1] .+ 1.0)) => x -> sum(v + 1 for v in x if abs(v) > 1; init = 0.0),
+    :kept_typed => :(f(x) = sum(T[v^2 for v in x if v > 0])) => x -> sum(v^2 for v in x if v > 0; init = 0.0),
+    :clauses => :(f(x) = sum([v * w for v in x for w in 1:2])) => x -> 3sum(x)]
+
+@testset "a helper's generator in C++" begin
+    forms = [GENERATORS; GROWN_GENERATORS]
+    sources = [cpp_source(generator_form(def); have = :xs, want = :total, runtime = :portable, name = Symbol(:generator_, name))
+               for (name, (def, _)) in forms]
+    @test all(zip(sources, forms)) do (source, (name, (def, _)))
+        string(source) == string(cpp_source(generator_form(def); have = :xs, want = :total, runtime = :portable, name = Symbol(:generator_, name)))
+    end
+    for (_, (def, _)) in GROWN_GENERATORS
+        @test_throws JAXEmissionError jax_source(generator_form(def); have = :xs, want = :total)
+    end
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "C++17 compiler unavailable"
+    else
+        mktempdir() do dir
+            file, lib = joinpath(dir, "generators.cpp"), joinpath(dir, "generators." * Libdl.dlext)
+            write(file, join(sources, "\n"))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $lib`)
+            Libdl.dlopen(lib) do handle
+                @testset "$name" for (name, (_, reference)) in forms
+                    for xs in GENERATOR_INPUTS
+                        value, output = generator_value(reference, xs), Ref(0.0)
+                        status = ccall(Libdl.dlsym(handle, Symbol(:generator_, name)), Cint,
+                                       (Ptr{Cdouble}, Int64, Ref{Cdouble}), xs, length(xs), output)
+                        @test (status == 0) == (value !== nothing)
+                        value === nothing || @test output[] ≈ value
+                    end
+                end
+            end
+        end
+    end
 end
 
 @testset "nested functions with their own locals in C++" begin

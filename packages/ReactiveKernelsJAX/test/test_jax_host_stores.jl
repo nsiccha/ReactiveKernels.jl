@@ -551,6 +551,14 @@ foreach(on_the_host, (own_loop_in_a_local_function, argument_copied, argument_re
                       copies_in_a_loop, sums_of_a_growing_vector))
 # A new vector that is made from one that grew.
 @traceable copy_grown(x) = begin v = Float64[]; push!(v, x[1]); w = push!(copy(v), 3.0); append!(w, v); sum(w) + 10length(v) end
+@traceable grown_temporaries(x) = begin
+    v = Float64[]
+    push!(v, x[1])
+    w = push!(Float64.(v), 3.0)
+    u = push!(collect(v), 3.0)
+    t = push!(v[v .> 0], 2.0)
+    sum(w) + sum(u) + sum(t) + 10length(v)
+end
 @traceable result_grown(x) = begin v = Float64[]; push!(v, x[1]); w = push!(v .* 2, 3.0); u = append!(v + v, [3.0, 4.0]); sum(w) + 10sum(u) + length(v) end
 @traceable longest_kept(x) = begin
     best = Float64[]; push!(best, 0.0); for q in x; cand = push!(copy(best), q); if sum(cand) > sum(best); best = cand; end; end; sum(best) + length(best)
@@ -569,7 +577,7 @@ end
     b = $(foldr((i, r) -> Expr(:&&, :(has_large(x, $i - 40.0)), r), 1:16; init = :(has_large(x, 50.0))))
     (a ? 1.0 : 0.0) + (b ? 10.0 : 0.0) + x[1]
 end
-foreach(on_the_host, (copy_grown, result_grown, longest_kept, argument_or_new, one_of_many))
+foreach(on_the_host, (copy_grown, grown_temporaries, result_grown, longest_kept, argument_or_new, one_of_many))
 # `let v = v` is the vector around it, also where that one grew.
 @traceable grown_in_an_equal_let(x) = begin
     v = Float64[]; push!(v, x[1]); let v = v; push!(v, 2.0); append!(v, x); end
@@ -863,6 +871,57 @@ foreach(on_the_host, (slice_for_the_next_pass, slice_for_a_helper, slice_of_a_fu
 @traceable plus_of_a_vector(x) = begin v = 2 .* x; w = +v; w[1] = 9.0; v[1] + 10w[1] end
 @traceable plus_of_a_matrix(x) = begin A = [x[i] * j for i in 1:4, j in 1:2]; B = +A; B[1, 1] = 9.0; A[1, 1] + 10B[1, 1] end
 foreach(on_the_host, (plus_in_a_helper, plus_of_a_vector, plus_of_a_matrix))
+
+# A saved iterator reads the same array even when the first store happens
+# after its construction. Growing a rebound vector changes the next pass.
+@traceable saved_zip(x) = begin
+    u = 2 .* x
+    v = 3 .* x
+    z = zip(u, v)
+    v[1] = 9.0
+    sum(p * q for (p, q) in z)
+end
+@traceable add_one!(a) = begin push!(a, 1.0); nothing end
+@traceable growing_each_pass(x) = begin
+    v = 2 .* x
+    for i in 1:2
+        v = v .+ 1
+        add_one!(v)
+    end
+    sum(v) + length(v)
+end
+@traceable converted_row(x) = begin
+    rows = Vector{Float64}[]
+    push!(rows, [1, 2])
+    append!(rows, [[3, 4], [5, 6]])
+    rows[1][1] += x[1]
+    rows[2][1] += x[2]
+    rows[1][1] + 10rows[2][1]
+end
+@traceable integer_rows(x) = begin
+    indices = Vector{Int}[]
+    push!(indices, [2, 3])
+    push!(indices, Int[])
+    push!(indices, [1])
+    sum(x[reduce(vcat, indices)])
+end
+@traceable kept_entry(q) = Base.tail((1.0, q))[1]
+@traceable change_entry!(q) = begin q[1] = 7.0; q[2] end
+@traceable entry_of_a_list(x) = begin
+    y = 2 .* x
+    a, b = [kept_entry(y), 3 .* x]
+    t = change_entry!(vec(a))
+    t + 10y[1] + b[1]
+end
+@traceable entry_in_a_loop(x) = begin
+    y = 2 .* x
+    t = 0.0
+    for q in [kept_entry(y)]
+        t += change_entry!(vec(q))
+    end
+    t + 10y[1]
+end
+foreach(on_the_host, (saved_zip, growing_each_pass, converted_row, integer_rows, entry_of_a_list, entry_in_a_loop))
 
 @testset "stores in prepare_data give Julia's results" begin
     rk_jax_test_cases(CASES)
@@ -1353,17 +1412,66 @@ struct HoldsTheOther; v::Vector{Float64}; w::Vector{Float64}; HoldsTheOther(a, b
     @test src === nothing || rk_jax_evaluate(src, :kernel, (2.0, X); prepare = true).value ≈ 2 * f(copy(X))
 end
 
+# The array that gets written on the next pass may now be a slice of x.
+# In Julia the slice is a copy. NumPy would overwrite x through it.
+@traceable rotated_slice(x) = begin
+    old = x[1:4]
+    v = zeros(4)
+    for i in 1:3
+        v[1] = 7.0
+        old, v = v, old
+    end
+    x[1] + sum(v)
+end
+@traceable rotated_while(x) = begin
+    old = x[1:4]
+    v = zeros(4)
+    i = 1
+    while i <= 3
+        v[1] = 7.0
+        old, v = v, old
+        i += 1
+    end
+    x[1] + sum(v)
+end
+@traceable add_one_at!(v, i) = begin v[i] += 1.0; nothing end
+@traceable earlier_names(x) = begin
+    z = zeros(4)
+    w = zeros(4)
+    v = 2 .* x
+    for i in 1:3
+        z = w
+        w = v
+        add_one_at!(v, i)
+    end
+    sum(z) + 10sum(w)
+end
+@traceable first_name(x) = begin
+    z = zeros(4)
+    w = zeros(4)
+    v = 2 .* x
+    for i in 1:3
+        z = v
+        add_one_at!(z, i)
+        if i == 1
+            w = v
+        end
+    end
+    sum(w) + z[1]
+end
+
 # Replacing the list entry must work. The last two helpers write into x itself
 # in Julia, so the exporter may refuse them to protect the caller's input.
 @traceable input_replaced(x) = begin b = [x, 2x]; e = b[1]; b[1] = 5x; e[1] + 10b[1][1] end
 @traceable data_kept(x) = begin b = [x, 2x]; b[1][1] = 50.0; b[1][1] + b[2][2] end
 @traceable data_kept_beside_copies(x) = begin z = [x, 2x]; b = [x, [copy(v)[2] for v in z]]; b[1][1] = 50.0; b[1][1] + b[2][2] end
-@testset "prepare_data leaves the caller's array as it was: $f" for f in (input_replaced, data_kept, data_kept_beside_copies)
+@testset "prepare_data leaves the caller's array as it was: $f" for f in (
+    rotated_slice, rotated_while, earlier_names, first_name, input_replaced, data_kept, data_kept_beside_copies)
     c = host_case(f, (copy(X),))
     src = try
         jax_source(c.kernel; c.have, c.want, c.data)
     catch e
-        f !== input_replaced && e isa JAXEmissionError || rethrow()
+        f in (data_kept, data_kept_beside_copies) && e isa JAXEmissionError || rethrow()
         @test occursin("writes into an array that the argument `x` holds too", sprint(showerror, e))
         continue
     end
