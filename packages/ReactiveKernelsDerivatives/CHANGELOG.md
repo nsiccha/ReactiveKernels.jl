@@ -270,10 +270,11 @@
   also outside of a loop.
 
   **Limit:** some methods of yours for a function that a library calls by itself are still missed. Found so far are
-  `LogExpFunctions._logsumexp` for a view, in `logsumexp(A[:, j:j]; dims = 1)`; and, where the slope flows through the call,
-  `mul!` for plain matrices in a product, and one for `Core.kwcall` and `reduce` of a matrix in that `logsumexp`. There are
-  probably more. The value or the slope can then be wrong without an error. This was tried on Julia 1.10 and 1.12, and not on
-  1.11.
+  `LogExpFunctions._logsumexp` for a view, in `logsumexp(A[:, j:j]; dims = 1)`; `dot` for two vectors, or for a vector and a
+  view of one, in a row times a column over data in a loop, as in `x' * A[:, j]`, where your kernel runs the first and the
+  gradient the second; and, where the slope flows through the call, `mul!` for plain matrices in a product, and one for
+  `Core.kwcall` and `reduce` of a matrix in that `logsumexp`. There are probably more. The value or the slope can then be
+  wrong without an error. This was tried on Julia 1.10 and 1.12, and not on 1.11.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written
