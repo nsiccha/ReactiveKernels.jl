@@ -239,8 +239,30 @@ function handed(x::Expr)
     reduce(vcat, map(handed, adds ? x.args[2:2] : x.args[2:end]); init = Symbol[])
 end
 or_a_view(T) = T <: Array ? Union{T,SubArray{eltype(T),ndims(T)}} : T
-# `own_way_for` asks about the functions of `Base`, and this about one of a library, such as `dot`.
-gets_no_own_view(b::Builder, s::Statement) = may_be_julias(Core.Typeof(s.f)) || !runs_an_own_method(b, s.f, Any[or_a_view(atom_type(b, a)) for a in s.args])
+"The type of the array `x'` for an `x` of type `T`, or of the one that `x` is the `y'` of."
+turned(T) = T <: Union{Adjoint,Transpose} ? fieldtype(T, :parent) : Union{Adjoint{<:Any,<:T},Transpose{<:Any,<:T}}
+"""
+Whether the step `s` runs no method of the author's with a view for an array, or with the array itself where another function stands for the one that the
+kernel calls. `own_way_for` asks about the functions of `Base` that Julia's code hands the view on to, and this about what the step calls itself:
+- a sum or a `logsumexp` over an axis is a function of this package, which calls the kernel's with `dims`;
+- a product hands its arrays to `mul!`, two at a time in an order that goes by their sizes, and a row from behind: `y' * A` as `(A' * y)'`;
+- a function of a library, such as `dot`.
+"""
+function gets_no_own_view(b::Builder, s::Statement)
+    types = Any[atom_type(b, a) for a in s.args]
+    given = map(or_a_view, types)
+    over_an_axis = findfirst(over -> s.f in over, OVER_AN_AXIS)
+    over_an_axis === nothing || return !any(T -> runs_an_own_reduction(b, over_an_axis, T), (only(types), only(given)))
+    arrays = filter(T -> T <: AbstractArray, given)
+    if s.f === (*) && length(arrays) > 1
+        made = Base.promote_op(*, types...)
+        # Of three factors and more, a product of two can hold other numbers than the result, and a number in front is one that `mul!` multiplies by.
+        between, by = length(types) == 2 && made !== Union{} && isconcretetype(eltype(made)) ? (Array{eltype(made)}, Bool) : (Array, Number)
+        factor = Union{between,arrays...,map(turned, arrays)...}
+        any(rest -> runs_an_own_method(b, mul!, Any[between; factor; factor; rest]), (Any[], Any[by, by])) && return false
+    end
+    may_be_julias(Core.Typeof(s.f)) || !runs_an_own_method(b, s.f, given)
+end
 """
 Whether the column `A[:, j]` of the step `s` is the same through a `view`: no method of the author's can get that, and none of theirs
 reads the column, or the entries of `A`, by which Julia's own copy and view come to theirs. `at_hand` is for `own_way_for`.

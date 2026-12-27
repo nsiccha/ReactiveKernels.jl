@@ -305,6 +305,52 @@ end
     @test beside_methods(has_a_view, m, *, () -> Core.eval(m, :(Base.:*(a::Mine, x::AbstractVector{Float64}) = a.a .* x)))
     @test !beside_methods(has_a_view, m, sum, () -> Core.eval(m, :(Base.sum(x::$A_VIEW) = 7.0)))
 end
+# A sum over an axis stands in the gradient as a function of the package, and a product hands its arrays on to `mul!`: neither names what the author has a
+# method for. Beside the first method below the kernel gave 44.1 for the block of a 3×3 matrix, and the gradient 0.318. The copy stays beside a method for
+# either of the two, and where a slope flows through a sum for which the author has the method, the call is refused.
+using LogExpFunctions: LogExpFunctions, logsumexp
+const A_BLOCK = :(SubArray{Float64,2})
+const BLOCKS_OF_DATA = "y = [1.1, 0.4, 0.6]; K = y * y'; F = Float32.(K); n = [1, 2, 3]; N = n * n'"
+over_blocks(made, body) = "($made; s = 0.0; for j in 1:3; s += q[1] * sum(abs2, $body); end; s)"
+fills(f, T) = :(Core.kwcall(by::NamedTuple, ::typeof($f), a::$T) = fill(7.0, 1, size(a, 2)))
+const FOR_ONE_OF_THE_TWO = [
+    ("sum(K[:, j:j]; dims = 1)", sum, "a matrix", :(Base.sum(a::Matrix{Float64}; dims = :) = fill(7.0, 1, size(a, 2))), :refused),
+    ("sum(K[:, 1:j]; dims = 2)", sum, "a matrix", :(Base.sum(a::Matrix{Float64}; dims = :) = fill(7.0, size(a, 1), 1)), :refused),
+    ("sum(K[:, j:j]; dims = 1)", sum, "a matrix, by `kwcall`", fills(sum, Matrix{Float64}), :refused), ("sum(K[:, j:j]; dims = 1)", sum, "a view, by `kwcall`", fills(sum, A_BLOCK), :right),
+    ("sum(K[:, j:j]; dims = 1)", mapreduce, "a view, by `kwcall`", :(Core.kwcall(by::NamedTuple, ::typeof(mapreduce), f, op, a::$A_BLOCK) = fill(7.0, 1, size(a, 2))), :right),
+    ("logsumexp(K[:, j:j]; dims = 1)", logsumexp, "a view", :(LogExpFunctions.logsumexp(a::$A_BLOCK; dims = :) = fill(7.0, 1, size(a, 2))), :right),
+    ("logsumexp(K[:, 1:j]; dims = 2)", logsumexp, "a view", :(LogExpFunctions.logsumexp(a::$A_BLOCK; dims = :) = fill(7.0, size(a, 1), 1)), :right),
+    ("logsumexp(K[:, j:j]; dims = 1)", logsumexp, "a matrix", :(LogExpFunctions.logsumexp(a::Matrix{Float64}; dims = :) = fill(7.0, 1, size(a, 2))), :refused),
+    ("logsumexp(K[:, j:j]; dims = 1)", logsumexp, "a view, by `kwcall`", fills(logsumexp, A_BLOCK), :right), ("logsumexp(K[:, j:j]; dims = 1)", logsumexp, "a matrix, by `kwcall`", fills(logsumexp, Matrix{Float64}), :refused),
+    # `nothing` where the slope is not asked for: what a product runs with one is a limit that the changelog names.
+    ("K * K[:, j:j]", mul!, "a view", :(LinearAlgebra.mul!(y::Matrix{Float64}, a::Matrix{Float64}, x::$A_BLOCK, c::Number, d::Number) = fill!(y, 7.0)), nothing),
+    ("K * K[:, j:j]", mul!, "a matrix", :(LinearAlgebra.mul!(y::Matrix{Float64}, a::Matrix{Float64}, x::Matrix{Float64}, c::Number, d::Number) = fill!(y, 7.0)), nothing),
+    ("N * N[:, j]", mul!, "a view", :(LinearAlgebra.mul!(y::Vector{Int}, a::Matrix{Int}, x::SubArray{Int,1}, c::Number, d::Number) = fill!(y, 7)), nothing),
+    ("Symmetric(K) * K[:, j]", mul!, "a view", :(LinearAlgebra.mul!(y::Vector{Float64}, a::Symmetric{Float64,Matrix{Float64}}, x::$A_VIEW, c::Number, d::Number) = fill!(y, 7.0)), nothing),
+    # Julia multiplies two at a time, which can give other numbers than the whole, with a number in front in the same step, and a row from behind: `(N[:, j:j]' * n)'`.
+    ("K * F * F[:, j:j]", mul!, "a view", :(LinearAlgebra.mul!(y::Matrix{Float32}, a::Matrix{Float32}, x::SubArray{Float32,2}, c::Number, d::Number) = fill!(y, 7.0f0)), nothing),
+    ("2.0 * K * K[:, j:j]", mul!, "a view, with a number", :(LinearAlgebra.mul!(y::Matrix{Float64}, a::Matrix{Float64}, x::$A_BLOCK, c::Float64, d::Bool) = fill!(y, 7.0)), nothing),
+    ("n' * N[:, j:j]", mul!, "the matrix `x'` of a view", :(LinearAlgebra.mul!(y::Vector{Int}, a::Adjoint{Int,<:SubArray{Int,2}}, x::Vector{Int}, c::Number, d::Number) = fill!(y, 7)), nothing)]
+@testset "a block that a loop reads stays a copy beside a method for a copy or a view of it, `$(nameof(f))` for $what: $body" for (body, f, what, method, with_a_slope) in FOR_ONE_OF_THE_TWO
+    m = a_module()
+    Core.eval(m, :(using LogExpFunctions))
+    kernel, plain = a_kernel(m, over_blocks(BLOCKS_OF_DATA, body))
+    has_a_view(kernel) = occursin(r"\bview\(", string(late(code_expr, gradient_of(kernel))))
+    @test verdict(kernel, plain) === :right
+    @test has_a_view(kernel)
+    # A function of the author's own with a keyword, which the kernel does not call.
+    @test beside_methods(() -> has_a_view(kernel), m, f, () -> Core.eval(m, :(shown(a::Union{$A_BLOCK,SubArray{Int,1},$A_VIEW}; by = 1.0) = by)))
+    beside_methods(m, f, () -> Core.eval(m, method)) do
+        @test verdict(kernel, plain) === :right
+        @test !has_a_view(kernel)
+    end
+    # With a slope, inside of a loop and outside.
+    with_a_slope === nothing || for line in (over_blocks("K = q * q'", body), "(K = q * q'; j = 2; q[1] * sum(abs2, $body))")
+        kernel, plain = a_kernel(m, line)
+        @test verdict(kernel, plain) === :right
+        @test beside_methods(() -> verdict(kernel, plain), m, f, () -> Core.eval(m, method)) === with_a_slope
+    end
+end
 # The kernel has none of the arrays below: a loop's vectors or matrices side by side, and the slopes of single entries. Without the refusal the first
 # `setindex!` gave 11.63 for 3.46 and the slopes [-4.48, 17.02, -13.81] for [1.34, 5.41, -0.81], the `getindex` of one entry the slopes [38.96, 42.48, 17.60]
 # for [2.81, 5.81, -3.55], and in `READS_A_PART`, with a matrix `A` as the input, 7.3 for 0.3 as the slope of each entry.

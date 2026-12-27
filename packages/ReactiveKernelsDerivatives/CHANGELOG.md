@@ -262,23 +262,18 @@
   `evalpoly(::Float64, ::Tuple)` in an `exp`, or one that a product of matrices runs. The gradient
   can use such a function where your kernel does not name it. The value or the slope can then be
   wrong without an error.
-- **Limit:** in a loop, the gradient reads a column or a block of a matrix through a view, where your kernel makes a copy. The
-  copy stays beside a method of yours that would run for only one of the two, but some such methods are missed. These are the
-  ones found so far, and there are probably more:
-  - your `sum` or `logsumexp` of a matrix with `dims`, in `sum(A[:, j:j]; dims = 1)` or `logsumexp(A[:, j:j]; dims = 1)` over
-    data `A`: your kernel runs it, and the gradient does not;
-  - your `logsumexp` of a view of a matrix with `dims`, in `logsumexp(A[:, j:j]; dims = 1)`: the gradient runs it, and your
-    kernel does not. So it is with a method written for `Core.kwcall` itself, for `sum` or `logsumexp` of such a view. Both
-    are missed on Julia 1.10, and seen on 1.12;
-  - your method for a function that a library calls by itself, such as `mul!`, for arrays or for views of them, in a product
-    over data: `A * A[:, j:j]`; `S * A[:, j]` with a matrix `S` of whole numbers, a `Symmetric` or a triangle; three factors and
-    more, as in `A * A * A[:, j]` or `2.0 * A * A[:, j:j]`; or a row times a block, as in `K[:, 1]' * K[:, j:j]` with whole
-    numbers. Another one is `LogExpFunctions._logsumexp` for a view in the calls above.
+- In a loop, the gradient reads a column or a block of a matrix through a view, where your kernel makes a copy. The copy stays
+  beside a method of yours that would run for only one of the two. That now holds for a sum or a `logsumexp` over an axis, as in
+  `sum(A[:, j:j]; dims = 1)` beside your `sum` with `dims` of a matrix or of a view, also where you wrote it for `Core.kwcall`
+  itself; and for a product beside your `mul!`, as in `A * A[:, j:j]`, `A * A * A[:, j]` or `K[:, 1]' * K[:, j:j]`. Where the
+  slope flows through a sum or a `logsumexp` of a matrix that runs a method of yours for `Core.kwcall`, the call is refused,
+  also outside of a loop.
 
-  The value and the slope can then be wrong without an error. So can the slope outside of a loop, where it flows through
-  `sum(B; dims = 1)` or `logsumexp(B; dims = 1)` beside a method that you wrote for `Core.kwcall` itself and a matrix: the
-  value is that of your method, and the slope is not. In a loop the value can be wrong too. This was tried on Julia 1.10 and
-  1.12. The package has not been tried on 1.11 with such methods; the search there leaves out the same ones as on 1.10.
+  **Limit:** some methods of yours for a function that a library calls by itself are still missed. Found so far are
+  `LogExpFunctions._logsumexp` for a view, in `logsumexp(A[:, j:j]; dims = 1)`; and, where the slope flows through the call,
+  `mul!` for plain matrices in a product, and one for `Core.kwcall` and `reduce` of a matrix in that `logsumexp`. There are
+  probably more. The value or the slope can then be wrong without an error. This was tried on Julia 1.10 and 1.12, and not on
+  1.11.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written

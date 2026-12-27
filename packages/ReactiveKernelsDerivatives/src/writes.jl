@@ -643,14 +643,15 @@ author has written for a function of Julia's or of a package's, such as a `-` fo
 theirs, or may run one where the types leave that open. The rules know what the methods compute
 that come with the function. Those of another package are taken to do the same, unless a line of
 the kernel is a bare call, whose module is not known: that package may be the author's then. Where
-code of a package has been taken apart, its methods count as the author's from there on.
+code of a package has been taken apart, its methods count as the author's from there on. The `owner` is the
+function that the call is for, where `f` is `kwcall`.
 """
-function runs_an_own_method(b::Builder, f, types)
+function runs_an_own_method(b::Builder, f, types, owner = f)
     # An operand that always throws: the call never runs.
     Union{} in types && return false
     # The rule for a function knows the methods that come with it. One of the author's for their own is no
     # other method either.
-    own = setdiff(own_roots(code_around(b)), [Base.moduleroot(home_of(Core.Typeof(f)))])
+    own = setdiff(own_roots(code_around(b)), [Base.moduleroot(home_of(Core.Typeof(owner)))])
     callee = Tuple{Core.Typeof(f),types...}
     found = Base.isdispatchtuple(callee) ? [Base._which(callee; raise = false)] : Base._methods_by_ftype(callee, -1, Base.get_world_counter())
     found isa Vector && any(m -> m !== nothing && !by_convention(m.method.module) && Base.moduleroot(m.method.module) in own, found)

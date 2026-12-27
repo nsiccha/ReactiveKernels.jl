@@ -127,7 +127,8 @@ function tables_of(library)
         end
     end
     look_through(library)
-    push!(tables, Base.unwrap_unionall(Type).name.mt)
+    # `Type` has the methods for all types, and `kwcall` those with keywords for all functions.
+    push!(tables, Base.unwrap_unionall(Type).name.mt, typeof(Core.kwcall).name.mt)
     filter!(t -> t isa Core.MethodTable, collect(Any, tables))
 end
 
@@ -308,6 +309,8 @@ function own_way_for(b::Builder, V, T, at_hand)
     get!(known.of_a_call, (own_way_for, V, T, of_lines, at_hand)) do
         for (root, m) in task_local_storage(:own_ways).methods
             called, given... = Base.unwrap_unionall(m.sig).parameters
+            # Julia runs `f(xs...; by = 1)` as `kwcall((; by = 1), f, xs...)`, so such a method is one for `f`: for Julia's `sum`, or for a function of the author's own.
+            called === typeof(Core.kwcall) && length(given) > 1 && ((_, called, given...) = given)
             root in own && any(F -> F isa DataType && may_be_julias(F), called_types(called)) || continue
             lacks_an_object(m, of_lines, at_hand) && continue
             named = mapreduce(P -> named_in(said(P)), vcat, given; init = Any[])

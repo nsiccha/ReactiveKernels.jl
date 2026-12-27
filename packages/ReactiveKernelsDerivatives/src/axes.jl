@@ -278,8 +278,10 @@ end
 
 # --- the author's calls ---------------------------------------------------------------------
 
+"Whether a method of the author's runs for `f(xs...)` or `f(xs...; by = 1)`. One with keywords has one without them beside it, unless it is written for `kwcall`."
+runs_an_own_form(b::Builder, f, types) = runs_an_own_method(b, f, types) || runs_an_own_method(b, Core.kwcall, Any[NamedTuple; Core.Typeof(f); types], f)
 refuse_an_own_sum(b::Builder, f, types) =
-    runs_an_own_method(b, f, types) && refuse("`", nameof(f), "` over an axis runs a method of yours here, which the gradient does not take")
+    runs_an_own_form(b, f, types) && refuse("`", nameof(f), "` over an axis runs a method of yours here, which the gradient does not take")
 "The axis in `f(x; dims = 1)` or `f(x; dims = 2)`, and the call without it, or `nothing`."
 function taken_axis(args)
     keywords = Any[]
@@ -333,8 +335,8 @@ end
 # The types that the author's array `x` has where it is added up: its own, and that of the plain matrix the gradient makes of it.
 added_up(b::Builder, x) = unique(Any[atom_type(b, x), total_type(atom_type(b, x))])
 "Whether a method of the author's runs where Julia computes `f(x)` or `f(x; dims)` for an `x` of type `T`. One for `maximum` is none for a `sum`; both come to `mapreduce`."
-runs_an_own_reduction(b::Builder, f, T) = runs_an_own_method(b, f, Any[T]) ||
-    f in (sum, maximum, minimum) && runs_an_own_method(b, mapreduce, Any[typeof(identity), typeof(reduces_with(f)), T]) ||
+runs_an_own_reduction(b::Builder, f, T) = runs_an_own_form(b, f, Any[T]) ||
+    f in (sum, maximum, minimum) && runs_an_own_form(b, mapreduce, Any[typeof(identity), typeof(reduces_with(f)), T]) ||
     own_way(b, f, typeof(identity), Any[T]; alone = true) !== nothing
 refuse_an_own_reduction(f, T) = refuse("the gradient writes this with the `", nameof(f), "` over an axis of a ", T, ", for which a method of yours runs. Julia need not run that here")
 # Julia writes the running sums into a matrix of the same kind, and throws where that does not hold them.
