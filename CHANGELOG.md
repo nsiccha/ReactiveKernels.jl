@@ -134,6 +134,8 @@ are recorded in the git history only.
   and writes into an array of it, `f(o) = g!(o.v)` or `w = o.v; w[1] = 0.0`, left `o.v` of the
   caller as it was. This is a `JAXEmissionError` now, also where the caller does not read `o.v`
   again. Give the function the array itself.
+- **Fixed, wrong results** of `jax_source`: after `o = R(v, 1.0)` for a struct `R`, a store into
+  `v` did not reach `o.v`, nor one into `o.v` reach `v`. This is a `JAXEmissionError` now.
 - **Fixed, wrong results** of `jax_source`: after `w = v |> vec` or another function that gives
   back its argument, and after `w = parent(view(v, 1:2))`, a store into `w` did not reach `v`.
   It does now, or the program is refused with a `JAXEmissionError`.

@@ -11509,8 +11509,10 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
         iterable, E = _host_iterable_value(ctx, x)
         return _host_collected("list(" * iterable * ")", E)
     end
+    # The host has an array for the range, too, which may have another name.
     x.T isa Type && x.T <: AbstractRange &&
-        return _PyVal(x.code, Vector{eltype(x.T)}, x.static, x.extent)
+        return _PyVal(ctx.host === nothing || startswith(x.code, "np.arange(") && _host_one_call(x.code) ? x.code :
+                      _py_atom(x.code) * ".copy()", Vector{eltype(x.T)}, x.static, x.extent)
     _jax_is_array(x.T) || _jax_error("`collect` of `", x.T, "`", _jax_where(ctx))
     # An adjoint vector collects to its matrix of one row.
     _jax_adjoint_vector(x.T) && return _jax_row_matrix(x)

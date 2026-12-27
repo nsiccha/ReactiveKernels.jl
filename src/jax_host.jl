@@ -77,13 +77,15 @@ mutable struct _HostState
                          # a new array bound to one is copied (`_host_made`)
     made::Set{Symbol}    # those of them that the assignment being translated gives a new array
     viewed::Set{String}  # the code of each `view`, and the names that may be one: `+v` is the view itself
+    loose::Set{Symbol}   # those of `spelled` that may be an array which the analysis of names does
+                         # not know: a copy of one would lose a store (`_jax_followed`)
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
                _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
-               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}())
+               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Set{Symbol}())
 # What `h` knows, to go back to after a translation that is thrown away.
 _host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
                                     for k in 1:fieldcount(_HostState)]
@@ -488,7 +490,15 @@ end
 # `_jax_complete_writes` finds them for the device. `live` are the names whose
 # arrays the caller reads.
 function _host_note_names!(ctx::_JaxContext, source, names; live = ())
-    _host_note_spelled!(ctx.host.spelled, source)
+    spelled = _host_note_spelled!(Dict{Symbol,Any}(), source)
+    if !isempty(spelled)
+        merge!(ctx.host.spelled, spelled)
+        callee = first(_jax_renamed_callee(source, names, head -> _jax_call_callee(ctx, head)))
+        wholes, returned = _jax_given_wholes!(Dict{Symbol,Vector{Any}}(), source), _AnyTable()
+        for s in keys(spelled)
+            _jax_followed(s, callee, wholes, returned) ? delete!(ctx.host.loose, s) : push!(ctx.host.loose, s)
+        end
+    end
     # NumPy gets a copy of an array that a record holds where it is written, so the caller lacks
     # each store into one that it may read.
     records = Symbol[n for n in live if haskey(ctx.locals, n) && _host_is_record(ctx.locals[n])]
@@ -1695,9 +1705,10 @@ end
 _host_shown(ctx::_JaxContext, ex) = ex isa Symbol ? (haskey(ctx.host.spelled, ex) ? _host_shown(ctx, ctx.host.spelled[ex]) : ex) :
     ex isa Expr && !isempty(ctx.host.spelled) ? Expr(ex.head, Any[_host_shown(ctx, a) for a in ex.args]...) : ex
 function _host_note_spelled!(spelled, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return spelled
     _jax_names_argument(ex) && (spelled[ex.args[1]] = ex.args[2])
     _each(a -> _host_note_spelled!(spelled, a), ex.args)
+    spelled
 end
 
 # The pairs of locals that lead from the array a store wrote to the name that misses it.
@@ -4037,6 +4048,10 @@ function _host_mutable_argument!(ctx::_JaxContext, f, v::_PyVal, kind::Symbol)
         _jax_translation_only(l) && continue
         l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code ||
             continue
+        s in ctx.host.loose && !(l.code in ctx.host.safe) &&
+            _jax_error("the helper `", f, "` writes its argument `", _host_shown(ctx, s), "` in place, and it is not known here ",
+                       "whether that is a new array (Julia writes the caller's value, which the expression may or may not share): ",
+                       "give the array a name, or take a `copy`", _jax_where(ctx))
         _host_check_call!(ctx, s, l.code in ctx.host.safe && (!(kind in (:list, :deep_list)) || l.code in ctx.host.lists) &&
                                   (!(kind in (:deep, :deep_list)) || l.code in ctx.host.deep))
         if kind in (:list, :deep_list)
