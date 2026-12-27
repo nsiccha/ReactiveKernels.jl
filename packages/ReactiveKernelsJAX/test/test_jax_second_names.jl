@@ -199,6 +199,36 @@ end
     @test !writes(second_gathered, 1) && !writes(second_scratch, 1)
 end
 
+# Each helper calls the previous two. The source grows by two calls per
+# level, even though following every path to the store grows much faster.
+@traceable second_chain_pair(x, y) = x + y
+@traceable second_chain1(d, q) = begin d[1] = q; q end
+@traceable second_chain2(d, q) = second_chain1(d, q)
+for i in 3:20
+    @eval @traceable $(Symbol(:second_chain, i))(d, q) =
+        second_chain_pair($(Symbol(:second_chain, i - 1))(d, q), $(Symbol(:second_chain, i - 2))(d, q / 2))
+end
+@traceable second_chain_result(x) = begin
+    d = copy(x)
+    s = second_chain12(d, x[1])
+    d[1] + s
+end
+@kernel second_chain_kernel(t::Float64, x::Vector{Float64}) = begin
+    s = second_chain_result(x)
+    total = t * s
+    return total
+end
+@testset "jax_source: repeated calls to helpers that write" begin
+    writes(f) = ReactiveKernelsJAX._jax_may_write(f, 1, Dict{Tuple{Any,Int},Bool}())
+    # Warm both paths. Compare allocation, independent of host load.
+    @test writes(second_chain12) && writes(second_chain20)
+    short = @allocated writes(second_chain12)
+    long = @allocated writes(second_chain20)
+    @test long <= 3 * short
+    rk_jax_test_cases([(; name = "returned value and last write", kernel = second_chain_kernel,
+                         have = (:t, :x), want = :total, data = (:x,), args = (2.0, [0.5]), grad = true)])
+end
+
 @kernel jax_second_either(x::Vector{Float64}) = begin
     y = let a = copy(x), c = 2 .* x
         b = x[1] > 0 ? a : c

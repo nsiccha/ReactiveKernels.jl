@@ -315,4 +315,92 @@ end
         refused("are not stored by columns", listed, :rows)
     end
 end
+
+# These functions accept scalars too. Applying them to the individual
+# numbers can silently change the result, even if all rows fit in a matrix.
+@traceable row_squares(x) = begin
+    rows = [2 .* x, 3 .* x]
+    sum(a -> sum(a)^2, rows)
+end
+@traceable row_count(x) = count(a -> sum(a) > 10, [2 .* x, 3 .* x])
+@traceable row_maxima(x) = sum(maximum.([2 .* x, 3 .* x]))
+@traceable paired(x) = sum(((a, b) -> sum(a) * sum(b)).([x], [2 .* x, 3 .* x]))
+@traceable unequal(x) = sum(a -> length(a) * sum(a), [x, x[2:end], [3.0, 4.0]])
+@traceable matrices(x) = sum(a -> sum(a)^2, [x * x', 2 .* (x * x')])
+@traceable different_sizes(x) = sum(a -> length(a) * sum(a), [x * x', x * x[2:end]'])
+@traceable one_array(x) = sum(((a, k) -> sum(a)^2 * k).((x,), 1:3))
+@traceable piped_rows(x) = begin
+    rows = [x[1:2], x[3:4]]
+    g(r) = begin r = 2 .* r; r[1] = 5.0; r[1] + r[2] end
+    sum(rows .|> g) + rows[1][1]
+end
+@kernel apply_piped(t::Float64, x::Vector{Float64}) = begin
+    s = piped_rows(x)
+    total = t * s
+    return total
+end
+const ARRAY_CALLS = (:row_squares, :row_count, :row_maxima, :paired, :unequal, :matrices, :different_sizes, :one_array)
+for f in ARRAY_CALLS
+    @eval @kernel $(Symbol(:apply_, f))(t::Float64, x::Vector{Float64}) = begin
+        s = $f(x)
+        total = t * s
+        return total
+    end
+end
+
+@kernel active_rows(t::Float64, b::Vector{Vector{Float64}}) = begin
+    values = ((a, u) -> isempty(a) ? zero(u) : log(u * sum(a))).(b, t)
+    total = sum(values)
+    return total
+end
+
+@kernel unequal_log(t::Float64, x::Vector{Float64}) = begin
+    rows = [x, x[2:end]]
+    total = sum(v -> sum(log.(t .* v)), rows)
+    return total
+end
+
+@testset "jax_source applies a function to whole arrays" begin
+    x = [1.0, 2.0, 3.0, 4.0]
+    have = (:t, :x)
+    want = :total
+    @test prepare(apply_row_squares; have, want)(2.0, x) == 2600
+    cases = NamedTuple[]
+    for f in ARRAY_CALLS, data in ((), (:x,))
+        kernel = getfield(@__MODULE__, Symbol(:apply_, f))
+        for v in (f === :row_maxima ? (x,) : (x, Float64[]))
+            push!(cases, (; name = "$f, $data, length $(length(v))", kernel,
+                           args = (2.0, v), have, want, data, grad = true))
+        end
+    end
+    for data in ((), (:x,))
+        push!(cases, (; name = "rebind a piped row, $data", kernel = apply_piped,
+                       args = (2.0, x), have, want, data, grad = true))
+    end
+    # Masking the sum alone would leave a NaN derivative at a padded zero.
+    for v in (x, [1.0], Float64[])
+        push!(cases, (; name = "log of unequal rows, length $(length(v))", kernel = unequal_log,
+                       args = (2.0, v), have, want, data = (), grad = true))
+    end
+    rk_jax_test_cases(cases)
+
+    # Keep one mapped body as both the number of rows and their sizes grow.
+    # The empty row must never take the logarithm or contribute a derivative.
+    short = [[1.0], Float64[], [3.0, 4.0]]
+    long = [collect(1.0:k) for k in 1:20]
+    for plate_layout in (:padded, :groups, :chains)
+        source(b) = jax_source(active_rows; have = (:t, :b), want, data = (; b), plate_layout)
+        src = source(short)
+        @test string(src) == string(source(long))
+        @test !occursin("jnp.vectorize(", string(src))
+        rk_jax_available() || continue
+        rows = (short, long, Vector{Float64}[])
+        jobs = [(; src, args = (2.0, b), grad = true, prepare = true) for b in rows]
+        native = prepare(active_rows; have = (:t, :b), want)
+        for (b, g) in zip(rows, rk_jax_evaluate_cases(jobs))
+            @test haskey(g, :value) && g.value ≈ native(2.0, b)
+            @test haskey(g, :grad) && g.grad ≈ count(!isempty, b) / 2
+        end
+    end
+end
 end

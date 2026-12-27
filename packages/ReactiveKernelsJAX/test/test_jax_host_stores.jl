@@ -1150,6 +1150,63 @@ end
 @traceable written_by_its_default(x) = begin v = 2 .* x; first_as_nine!(second_of_two(v)) + 10v[1] end
 @traceable row_of_a_written_list(x) = begin v = 2 .* x; w = 3 .* x; first_row_as_nine!([v, w]) + 10v[1] + 100w[1] end
 @traceable row_that_is_not_followed(x) = begin v = 2 .* x; first_row_as_nine!([not_followed(v)]) + 10v[1] end
+# The windows overlap in x. Each slice has its own entries, even if the
+# same slice occurs twice. Keep both the source and a neighbouring row live.
+@traceable sliding_rows(x) = begin
+    rows = [x[i:i+1] for i in 1:3]
+    rows[1][2] += 5.0
+    x[2] + rows[2][1] + 10rows[1][2]
+end
+@traceable sliding_loop(x) = begin
+    rows = [x[i:i+1] for i in 1:3]
+    for i in 1:3
+        rows[i][1] += 5.0
+    end
+    x[2] + rows[2][1] + 10rows[1][2]
+end
+@traceable same_slice_twice(x) = begin
+    rows = [x[1:2], x[1:2]]
+    rows[1][1] += 5.0
+    x[1] + rows[2][1] + 10rows[1][1]
+end
+@traceable sliding_views(x) = begin
+    v = copy(x)
+    rows = [view(v, 1:2), view(v, 2:3)]
+    rows[1][2] += 5.0
+    v[2] + rows[2][1] + 10rows[1][2]
+end
+@traceable three_entries(x) = x[1:3]
+@traceable shorter_in_loop(x) = begin
+    w = 3 .* x
+    v = zeros(4)
+    for i in 1:2
+        v[1] = 7.0
+        v = three_entries(w)
+    end
+    w[1]
+end
+@testset "a fixed slice changes the size of a loop variable" begin
+    c = host_case(shorter_in_loop)
+    rk_jax_test_cases([c])
+    @test_throws "changes shape from (4,) to (3,)" jax_source(c.kernel; c.have, c.want)
+end
+@testset "prepare_data distinguishes slices from overlapping views" begin
+    cases = host_case.((sliding_rows, sliding_loop, same_slice_twice))
+    for c in cases
+        src = jax_source(c.kernel; c.have, c.want, c.data)
+        @test !occursin("no host translation", src.text)
+    end
+    rk_jax_test_cases(collect(cases))
+    c = host_case(sliding_views)
+    src = try
+        jax_source(c.kernel; c.have, c.want, c.data)
+    catch e
+        @test e isa JAXEmissionError
+        nothing
+    end
+    src === nothing || rk_jax_test_cases([c])
+end
+
 # A list literal holds the arrays themselves, so a store reaches the other names of each.
 @testset "stores that reach the arrays of a list" begin
     rk_jax_test_cases([host_case(f) for f in (
