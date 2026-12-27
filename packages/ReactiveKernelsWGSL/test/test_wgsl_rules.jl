@@ -286,6 +286,71 @@ end
     @test_throws "isa Vector`" wgsl_source(wgsl_asks_inside, [1.0])
 end
 
+# A rule whose only array says the type of its entries by its name, asks for it, or has it
+# in a variable: of one step, of several, and in a rule with a loop, whose code is lowered whole.
+@kernel wgsl_pair_named_graph(x::Vector{Float64}, dx::Vector{Float64}) = begin
+    y::Float64 = sum(Float64[x[1], 2.0])
+    dy::Float64 = dx[1]
+    return y, dy
+end
+@kernel wgsl_pair_asked_graph(x::Vector{Float64}, dx::Vector{Float64}) = begin
+    y::Float64 = sum(eltype(x)[x[1], 2.0])
+    dy::Float64 = dx[1]
+    return y, dy
+end
+@kernel wgsl_pair_held_graph(x::Vector{Float64}, dx::Vector{Float64}) = begin
+    T = eltype(x)
+    y::Float64 = sum(T[x[1], 2.0])
+    dy::Float64 = dx[1]
+    return y, dy
+end
+@kernel wgsl_pair_derived_graph(x::Vector{Float64}, dx::Vector{Float64}) = begin
+    S = eltype(x)
+    T = float(promote_type(S, Int))
+    y::Float64 = sum(T[x[1], 2.0])
+    dy::Float64 = dx[1]
+    return y, dy
+end
+@kernel wgsl_pair_looped_graph(x::Vector{Float64}, dx::Vector{Float64}) = begin
+    T = eltype(x)
+    cells = plate(x, Ref(T)) do v, S
+        sum(S[v, 2.0])
+    end
+    y::Float64 = sum(cells) - x[2] - 2
+    dy::Float64 = dx[1]
+    return y, dy
+end
+wgsl_pair_rule(graph, name) = derivative_rule(graph; primal = :y, directions = (x = :dx,), tangent = :dy, name)
+const wgsl_pair_named = wgsl_pair_rule(wgsl_pair_named_graph, :wgsl_pair_named)
+const wgsl_pair_asked = wgsl_pair_rule(wgsl_pair_asked_graph, :wgsl_pair_asked)
+const wgsl_pair_held = wgsl_pair_rule(wgsl_pair_held_graph, :wgsl_pair_held)
+const wgsl_pair_derived = wgsl_pair_rule(wgsl_pair_derived_graph, :wgsl_pair_derived)
+const wgsl_pair_looped = wgsl_pair_rule(wgsl_pair_looped_graph, :wgsl_pair_looped)
+@kernel wgsl_names_pair(x) = begin
+    y = wgsl_pair_named(x) + 1
+end
+@kernel wgsl_asks_for_pair(x) = begin
+    y = wgsl_pair_asked(x) + 1
+end
+@kernel wgsl_holds_pair(x) = begin
+    y = wgsl_pair_held(x) + 1
+end
+@kernel wgsl_derives_pair(x) = begin
+    y = wgsl_pair_derived(x) + 1
+end
+@kernel wgsl_loops_over_pairs(x) = begin
+    y = wgsl_pair_looped(x) + 1
+end
+@testset "a rule whose only array has its type $name" for (name, kernel) in (
+        "by its name" => wgsl_names_pair, "asked for" => wgsl_asks_for_pair, "in a variable" => wgsl_holds_pair,
+        "worked out in steps" => wgsl_derives_pair, "in the loop of a rule" => wgsl_loops_over_pairs)
+    x = [1.5, -2.0]
+    @test prepare(kernel; want = :y)(x) == 4.5
+    source = wgsl_source(kernel, x)
+    @test source isa WGSLSource
+    wgsl_same_values(source, (:x,), [(x,), (x .- 3,)], x -> x[1] + 3)
+end
+
 # A function of a package, whose loop a provider supplies, in a single operation and in
 # the cell of a plate.
 wgsl_store(x, v, i) = (setindex!(x, v, i); x)

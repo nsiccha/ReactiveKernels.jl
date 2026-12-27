@@ -14,7 +14,7 @@ _rule_primal(::DerivativeRule{Name,N,Inputs,Primal}) where {Name,N,Inputs,Primal
 function _rule_kernel(rule::_MathRule)
     names, steps, returned = _rule_primal(rule)
     values = Dict{Symbol,Value}()
-    named(name::Symbol) = get!(() -> Value(name, Any), values, name)
+    named(name::Symbol, T = Any) = get!(() -> Value(name, T), values, name)
     named(number) = Value(gensym(:number), typeof(number))
     body, constants, callables, recipes = Any[], Any[], Any[], Any[]
     for (output, index, arguments) in steps
@@ -33,7 +33,10 @@ function _rule_kernel(rule::_MathRule)
             append!(constants, own_constants), append!(callables, own_callables), append!(recipes, own_recipes)
         else
             push!(constants, _source_constant(op)), push!(callables, op)
-            push!(recipes, _rule_recipe(op, map(named, arguments), map(named, output isa Symbol ? (output,) : output)))
+            inputs = map(named, arguments)
+            # Each step is a function of its own, which has to be told that an argument is a type.
+            output isa Symbol && _rule_gives_type(op, inputs) && named(output, Type)
+            push!(recipes, _rule_recipe(op, inputs, map(named, output isa Symbol ? (output,) : output)))
             push!(body, Expr(:(=), target, Expr(:call, Expr(:ref, _CALLABLES_ARG, length(recipes)), arguments...)))
         end
     end
@@ -43,12 +46,27 @@ function _rule_kernel(rule::_MathRule)
                      map(named, returned isa Symbol ? (returned,) : returned), _EXECUTION_PLAN, ast, Tuple(recipes))
 end
 _rule_kernel(rule, known) = get!(() -> _rule_kernel(rule), get!(() -> IdDict{Any,Any}(), known, _rule_kernel), rule)
-# The recipe of one operation of the cut's table, which keeps the code but not its text.
+# The arguments and the code of one operation of the cut's table, which keeps the code but
+# not its text.
+function _rule_code(f)
+    record = _source_record(f)
+    record !== nothing && getfield(record, :companion) !== nothing || return (), _NO_KERNEL_SOURCE
+    Emission.operation_body((message...) -> error(message...), record)[1:2]
+end
+# Whether the value of an operation is a type, as that of `eltype(x)` or `float(eltype(x))`.
+function _rule_gives_type(f, inputs)
+    arguments, source = _rule_code(f)
+    if source isa _NoKernelSource
+        f isa Function && _source_record(f) === nothing || return false
+        arguments = map(input -> input.name, inputs)
+        source = Expr(:call, nameof(f), arguments...)
+    end
+    _names_number_type(source, _holding_types(arguments, inputs))
+end
 function _rule_recipe(f, inputs, outputs)
-    op, source, record = f, _NO_KERNEL_SOURCE, _source_record(f)
-    if record !== nothing && getfield(record, :companion) !== nothing
-        _, source, _ = Emission.operation_body((message...) -> error(message...), record)
-        op = _KernelSourceOp(Val(:rule), Val(:fused), f, nothing, nothing, Emission.record_module(record), source)
+    op, (_, source) = f, _rule_code(f)
+    if !(source isa _NoKernelSource)
+        op = _KernelSourceOp(Val(:rule), Val(:fused), f, nothing, nothing, Emission.record_module(_source_record(f)), source)
     end
     Recipe(0, inputs, outputs, op, 1.0, nothing, false, source)
 end
@@ -80,7 +98,7 @@ end
 _slot_form(rule::_MathRule, known) = (own = _traced(rule, known); own === nothing ? nothing : _InArena(own))
 function _takes_storage(k::PreparedKernel, form::_DeviceKernel)
     ast = _device_ast(k)
-    !isempty(_array_locals!(Dict{Symbol,Any}(), ast)) || _makes_arrays(ast) || _calls_fill(ast, nothing) || _calls_one_of(ast) ||
+    !isempty(_array_locals!(Dict{Symbol,Any}(), ast)) || _makes_arrays(ast, _type_names(ast, nothing)) || _calls_fill(ast, nothing) || _calls_one_of(ast) ||
         ProceduresDevice._first_within(f -> f isa Union{_InArena,_TracedFunction} || _calls_derivative(f) ? true : nothing, form.callables) !== nothing
 end
 # A rule as plain data: without the plans of its loops, and without what only a position
