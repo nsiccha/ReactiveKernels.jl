@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.389
+
+- An array of numbers in brackets makes its entries in the item's storage also where the code
+  asks for their type, as in `eltype(x)[]`, `typeof(a)[a, b]` or `T[a, b]` with `T = eltype(x)`,
+  a `T` that `where` binds or a constant of the module. Only a type written by its name in Base,
+  as in `Float64[a, b]`, did so: `wgsl_source` refused the others, and `prepare_nonallocating`
+  of a `Procedure` allocated there. A variable that the same code also gives something other than
+  a type stays as it was.
+
 ## 0.2.388
 
 - With ReactiveKernelsWGSL 0.1.3, `wgsl_source` asks the providers registered

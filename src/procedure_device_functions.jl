@@ -23,7 +23,8 @@ _TracedFunction(f, methods, signatures) = _TracedFunction{typeof(f),Tuple{signat
 # reads them as the last of a kernel's callables, or by a name of its own. `scope` are the
 # variables that the code can read at a place, `types` those of them that hold a type,
 # `unsure` those that may have no value yet where something reads them, and `changing`
-# those that can get another value later.
+# those that can get another value later. `named` are the names that stand for a type
+# wherever the code has them, also those of the module.
 struct _Surroundings
     mod::Union{Module,Nothing}
     known::IdDict{Any,Any}
@@ -33,6 +34,7 @@ struct _Surroundings
     types::_ConstructorNames
     unsure::Set{Symbol}
     changing::Set{Symbol}
+    named::Set{Symbol}
 end
 # The names that some code may read before it gives them a value, where `scope` are those
 # that it has from outside. A function in it reads those that are not its own.
@@ -88,10 +90,11 @@ function _names_from_outside(ex::Expr)
 end
 # For a kernel's own code, which reads the functions as the callables after `before`; for
 # the code of a function with these arguments; and for code in it that has a scope.
-_Surroundings(known, before::Int) = _Surroundings(nothing, known, Any[], before, Set{Symbol}(), (), Set{Symbol}(), Set{Symbol}())
+_Surroundings(known, before::Int, named) = _Surroundings(nothing, known, Any[], before, Set{Symbol}(), (), Set{Symbol}(), Set{Symbol}(), named)
 _Surroundings(mod, known, code, arguments, types) =
     _Surroundings(mod, known, Any[], nothing, union!(Set{Symbol}(arguments), _locals(code, true)), types, setdiff!(_read_first(code, mod, arguments), arguments),
-        Set{Symbol}(name for (name, times) in _times_given!(Dict{Symbol,Int}(name => 1 for name in arguments), code) if times > 1))
+        Set{Symbol}(name for (name, times) in _times_given!(Dict{Symbol,Int}(name => 1 for name in arguments), code) if times > 1),
+        _type_names(code, mod, types, arguments))
 function _within(a::_Surroundings, ex)
     a.mod === nothing && return a
     unsure = setdiff(a.unsure, _binds(ex))
@@ -101,7 +104,7 @@ function _within(a::_Surroundings, ex)
         own = setdiff!(union!(_names_in(code).mentioned, keys(_names_in(code).assigned)), a.scope)
         unsure = union!(setdiff!(unsure, own), intersect!(own, setdiff!(_read_first(code, a.mod, a.scope), _binds(ex))))
     end
-    _Surroundings(a.mod, a.known, a.called, a.before, union!(copy(a.scope), _bound_by(ex), (_locals(x, true) for x in ex.args)...), a.types, unsure, a.changing)
+    _Surroundings(a.mod, a.known, a.called, a.before, union!(copy(a.scope), _bound_by(ex), (_locals(x, true) for x in ex.args)...), a.types, unsure, a.changing, a.named)
 end
 _traced_name(k) = Symbol("#traced", k)
 function _reads_traced(around::_Surroundings, t)
@@ -475,7 +478,7 @@ _circle(@nospecialize(f), known) = (reached = _reached(f, known); f in reached ?
 _calls_julias(m, known) = m.read.julias || any(use -> _needs_julias(use..., known), m.read.uses)
 _calls_traced(m, known) = any(((g, _),) -> g isa Function && !_ours_or_julias(parentmodule(g)) && _traced(g, known) !== nothing, m.read.uses)
 # Whether a method makes arrays or declares some.
-_wants_code(m, body = _native_body(m)) = _names_array(m.result, m.mod) || _makes_arrays(body) || _calls_fill(body, m.mod) || _calls_one_of(body) || _takes_julias(body, m.mod) || _only_julias(m.signature)
+_wants_code(m, body = _native_body(m)) = _names_array(m.result, m.mod) || _makes_arrays(body, _type_names(body, m.mod, m.given, m.names)) || _calls_fill(body, m.mod) || _calls_one_of(body) || _takes_julias(body, m.mod) || _only_julias(m.signature)
 _native_body(m) = _kernel_native_body(m.body, m.mod, Set{Symbol}([collect(Symbol, m.names); m.given]))
 # A method with code for the arena; `nothing` for one that needs none, and `:julias` for one
 # that needs Julia's own arrays.

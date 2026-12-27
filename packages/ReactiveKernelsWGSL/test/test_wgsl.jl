@@ -1270,6 +1270,58 @@ end
     end
 end
 
+# An array of numbers whose type the code asks for, `eltype(x)[]`, is one of `Float64[]`: the
+# shader is the same. So is the join of a plate's cells that generated code writes, where
+# only a run tells how many there are.
+@kernel wgsl_entries_named(x::Vector{Float64}) = begin
+    y = isempty(x) ? Float64[] : 2 .* x
+    pair = Float64[x[1], 2]
+end
+@kernel wgsl_entries_asked(x::Vector{Float64}) = begin
+    y = isempty(x) ? eltype(x)[] : 2 .* x
+    pair = eltype(x)[x[1], 2]
+end
+@kernel wgsl_flat_cells(cells) = begin
+    values = eltype(cells) <: Number ? cells : (isempty(cells) ? eltype(eltype(cells))[] : reduce(vcat, cells))
+    return values
+end
+@traceable wgsl_entries_where(x::AbstractVector{T}) where {T} = isempty(x) ? T[] : T[x[1], 2]
+@kernel wgsl_joined_cells(x::Vector{Float64}, n::Int) = begin
+    cells = plate(1:n) do i
+        x .* i
+    end
+    joined = wgsl_flat_cells(cells)
+    again = plate(1:n) do i
+        i > 1 ? cells[i] .+ 1 : eltype(x)[]
+    end
+    nested = wgsl_flat_cells(again)
+    made = wgsl_entries_where(x)
+end
+@kernel wgsl_lists_asked(x::Vector{Float64}) = begin
+    cells = plate(1:2) do i
+        x .* i
+    end
+    y = reduce(vcat, isempty(cells) ? eltype(cells)[] : cells)
+end
+@testset "wgsl_source: an array of a type that the code asks for" begin
+    x, want = [1.5, -2.0, 0.5], (:y, :pair)
+    @test wgsl_source(wgsl_entries_asked, x; want).shader == wgsl_source(wgsl_entries_named, x; want).shader
+    # An empty list of lists is one of Julia's own.
+    @test_throws "in a branch or a loop" wgsl_source(wgsl_lists_asked, x)
+    want = (:joined, :nested, :made)
+    source, kernel = wgsl_source(wgsl_joined_cells, x, 2; want), prepare(wgsl_joined_cells; want)
+    if rk_wgsl_available(source)
+        for n in (2, 1)
+            items = [x, [0.25, 3.0, -1.0]]
+            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, items), n = [n, n]), 2; sizes = "{ joined: [$(3n)], nested: [$(3n - 3)], made: [2] }")
+            @test all(iszero, got["failures"])
+            for (k, name) in enumerate(want)
+                @test isapprox(get(got, string(name), Float64[]), reduce(vcat, [kernel(y, n)[k] for y in items]); rtol = 2e-6)
+            end
+        end
+    end
+end
+
 # A plate of vectors that is both kept and summed, and a reduction of no entries.
 @kernel wgsl_both_ways(x::Vector{Float64}, k::Vector{Float64}) = begin
     cells::Vector{Vector{Float64}} = plate(k) do a
