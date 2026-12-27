@@ -3,7 +3,7 @@ module TestBackendArithmeticParity
 using ReactiveKernels
 import ReactiveKernelsJS
 using Test
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 (..)(x, y) = x + 2y
 @kernel ordinary_dots_scalar(x::Float64, y::Float64) = begin

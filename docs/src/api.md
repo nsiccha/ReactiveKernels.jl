@@ -24,7 +24,7 @@ ReactiveKernels.JSOutcome
 For a Julia kernel that fills a caller's array, see the [alternating-buffer example](nonallocating.md#Caller-owned-outputs).
 
 ```@autodocs
-Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp, ReactiveKernelsWGSL]
+Modules = [ReactiveKernels, ReactiveKernelsJS, ReactiveKernelsFlatPPL, ReactiveKernelsCpp, ReactiveKernelsWGSL, ReactiveKernelsJAX]
 Order = [:function]
 Public = true
 Private = false

@@ -163,7 +163,7 @@ Three printers read a form without going through a kernel. The callees are param
 
 - `julia_function(procedure)` is an ordinary Julia function.
 - `ReactiveKernelsCpp.ProceduresCpp.cpp_function(procedure)` is a C++17 function on the types of the portable runtime. It throws nothing and returns through a status.
-- `ReactiveKernels.ProceduresJAX.jax_function(procedure)` is a Python function for `jax.jit` and `jax.vmap`.
+- After `using ReactiveKernelsJAX`, `ReactiveKernelsJAX.ProceduresJAX.jax_function(procedure)` is a Python function for `jax.jit` and `jax.vmap`.
 
 ```@example methods
 print(Base.remove_linenums!(julia_function(descent)))

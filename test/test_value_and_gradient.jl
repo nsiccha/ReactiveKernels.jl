@@ -12,7 +12,7 @@ module ValueAndGradientTests
 using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
 import ReactiveKernelsJS
 import Eigen_jll
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 include("cpp_test_helpers.jl")
 # A portable source with a matrix-vector product includes <Eigen/Core>
 # (`packages/ReactiveKernelsCpp/src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.

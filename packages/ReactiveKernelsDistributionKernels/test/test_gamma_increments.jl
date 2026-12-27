@@ -5,7 +5,7 @@ import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, negative_binomial
 import Enzyme, SpecialFunctions
 import DifferentiationInterface as DI
-include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
+include(joinpath(@__DIR__, "../../ReactiveKernelsJAX/test/jax_python.jl"))
 
 @kernel increment(a, m) = begin
     value = loggamma(m + a) - loggamma(a)

@@ -3,7 +3,7 @@ module StructuredChildCallTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Enzyme, Libdl
 import Statistics
 import ReactiveKernelsJS
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel pair(x, y) = begin
     result = 10x + y

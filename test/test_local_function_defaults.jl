@@ -5,7 +5,7 @@ module LocalFunctionDefaultTests
 # values. What they do not translate is refused, with the function's signature.
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 const PROGRAMS, REFUSED = Symbol[], Symbol[]
 macro program(list, definition)
