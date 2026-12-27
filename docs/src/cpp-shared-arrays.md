@@ -41,7 +41,9 @@ it must know while translating that two names hold the same array. It raises
 - a name that holds one array on one path and another on the next, such as
   `v = flag ? out : zeros(n)`, or a helper that returns either;
 - a new array for a name while a second name holds its first one:
-  `v = plus_one!(out, x); out = zeros(n)`. Give the new array a new name.
+  `v = plus_one!(out, x); out = zeros(n)`. Give the new array a new name;
+- a new tuple for a name in a later operand of an expression that reads the
+  first one, where that holds an array: `f(t, (t = (zeros(n), 1.0); 2.0))`.
 
 A tuple takes over an array that nothing else reads later. Of any other array it
 holds a copy, where Julia's shares. Reading the tuple after a write to that
