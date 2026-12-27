@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.8
+
+- `jax_source` now accepts a helper that writes into `z = x[at]` after
+  another helper passed `x` to a callback. For a numeric vector `x` and
+  a vector or range of indices `at`, the selection already makes a copy.
+  A write into a shared row still reaches the original array.
+
 ## 0.1.7
 
 - `jax_source` translates generators and comprehensions in a function built with
