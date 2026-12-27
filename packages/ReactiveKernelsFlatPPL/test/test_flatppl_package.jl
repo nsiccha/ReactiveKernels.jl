@@ -52,12 +52,12 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(halved), args) =
 @kernel halves(x::Float64) = y = halved(x)
 @kernel halves_direct(x::Float64) = y = half(x)
 
-# The core reads a `for` for callers that ask for it, and this package does not.
+# This scalar accumulation has no private vector to fill.
 loop_total(x) = (s = 0.0; for v in x; s += v; end; s)
 @kernel loops(x) = y = loop_total(x)
 
 @testset "ReactiveKernelsFlatPPL" begin
-    @test_throws "the function `loop_total` has loops or exception handlers, so its lowered code is not translated" flatppl_source(
+    @test_throws r"loop_total.*for v" flatppl_source(
         loops, (; x = [1.0, 2.0]))
     @test_throws "package translation of root_of" flatppl_source(rooted, (; x = 1.5))
     @eval ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(root_of)) = true

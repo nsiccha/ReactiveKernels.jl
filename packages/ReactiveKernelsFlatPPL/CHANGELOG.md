@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.23
+
+- **New** A helper can allocate a `Vector{Float64}` and write one entry per
+  iteration of a `for` loop. Independent entries use a map, a scalar
+  accumulation in an inner loop keeps its order, and a read of an earlier
+  entry uses a scan. The loop can start at two if the helper writes the first
+  entry beforehand. A rejected fill names the helper and the statement.
+- **Fixed** A helper called once per cell could ignore its argument and return
+  a whole vector that the translator treated as one number per cell. That call
+  is now refused.
+
 ## 0.1.22
 
 - **New:** `x * a`, `a * x` and `x / a` of a whole real vector `x` and a number `a`

@@ -175,9 +175,30 @@ FlatPPL has no local names, so RK writes a Julia local at each use. In a long
 kernel it writes a repeated part once, as an argument of a further function
 named `<name>_shared<n>`.
 
-Helpers can start from `zero(eltype(x))`. RK refuses `for` and `while` loops,
-whose bodies it would have to repeat in the text. Write a recurrence as a
-scan and an accumulation as a sum.
+Helpers can start from `zero(eltype(x))`. A helper can also fill a fresh
+real vector one entry at a time. Here the first entry starts a recurrence.
+The text contains one scan even for a single entry.
+
+```@example flatppl
+function smooth_series(x, a)
+    y = Vector{Float64}(undef, length(x))
+    y[1] = a * x[1]
+    for i in 2:length(x)
+        y[i] = y[i-1] * a + x[i]
+    end
+    y
+end
+@kernel smooth(x, a) = y = smooth_series(x, a)
+src = flatppl_source(smooth, (x=[0.1, 0.3, 0.5], a=0.8))
+print(src)
+```
+
+For a full loop over `1:n`, each arm must write `y[i]` exactly once.
+Independent entries translate like a comprehension. An inner loop over
+`1:m` can accumulate a real number in order. A guarded read of `y[i-j]`
+for inner index `j` uses a window of `m` entries. The guard must exclude
+positions before the first entry. The lengths must be positive. RK refuses
+unproved writes and reads, and general `while` loops.
 
 A real sum over `1:n` with a real initializer retains its accumulation order.
 For weights `w`, use this moving sum with `h=length(past)` and

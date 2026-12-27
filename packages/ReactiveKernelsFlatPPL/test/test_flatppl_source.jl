@@ -6897,4 +6897,217 @@ end
     @test_throws ArgumentError emit(matrix_times, (; m=ones(2, 2), a=2.0))
 end
 
+# Private buffers. The plain functions exercise the lowered Julia reader,
+# and the recorded one keeps the same control flow as a source provider.
+function proportions(a, n)
+    v = Vector{Float64}(undef, n)
+    for i in 1:n
+        if i <= a
+            v[i] = exp(a - i)
+        else
+            v[i] = log(i - a)
+        end
+    end
+    v / sum(v)
+end
+@kernel normalized(a::Float64, n::Int) = y = proportions(a, n)
+
+function weighted_sum_at_each_index(x, w)
+    v = Array{Float64}(undef, length(x))
+    for i in eachindex(x)
+        s = 0.0
+        for j in 1:length(w)
+            k = i - j + 1
+            s = s + (k >= 1 ? w[j] * x[k] : 0.0)
+        end
+        v[i] = s
+    end
+    v
+end
+@kernel filtered(x::V, w::V) = y = weighted_sum_at_each_index(x, w)
+
+private_storage(dims) = Array{Float64}(undef, dims)
+function storage_source(f, types)
+    f === private_storage && types === Tuple{Tuple{Int}} || return nothing
+    RK.TraceableSource((:dims,), :(Array{Float64}(undef, dims)), @__MODULE__)
+end
+RK.register_source_provider!(storage_source)
+
+@traceable function previous_values(x, w, a, n)
+    m = size(x, 1)
+    r = length(w)
+    v = private_storage((m,))
+    for i in 1:m
+        if i <= n
+            v[i] = a * i
+        else
+            s = 0.0
+            for j in 1:r
+                previous = i - j >= 1 ? v[i - j] : 0.0
+                s = s + w[j] * previous
+            end
+            v[i] = exp(x[i] - s) * s
+        end
+    end
+    v
+end
+@kernel previous(x::V, w::V, a::Float64, n::Int) = y = previous_values(x, w, a, n)
+
+function successive(x, a)
+    v = Vector{Float64}(undef, length(x))
+    v[1] = a * x[1]
+    for i in 2:length(x)
+        v[i] = v[i-1] * a + x[i]
+    end
+    v
+end
+@kernel successive_values(x::V, a::Float64) = y = successive(x, a)
+
+tick(x) = 2
+@traceable function initialized(x)
+    v = Vector{Float64}(undef, length(x))
+    v[1] = tick(x)
+    for tick in 2:length(x)
+        v[tick] = v[tick-1] + x[tick]
+    end
+    v
+end
+@kernel seeded(x::V) = y = initialized(x)
+
+@testset "A helper fills a private vector" begin
+    function ratio(a, n)
+        parts = [i <= a ? exp(a - i) : log(i - a) for i in 1:n]
+        parts / sum(parts)
+    end
+    convolution(x, w) = [sum(w[j] * x[i-j+1] for j in 1:min(i,length(w))) for i in eachindex(x)]
+    function feedback(x, w, a, n)
+        v = Vector{promote_type(eltype(x), eltype(w), typeof(a))}()
+        for i in eachindex(x)
+            s = sum((w[j] * v[i-j] for j in 1:min(i-1,length(w))); init=0.0)
+            push!(v, i <= n ? a * i : exp(x[i] - s) * s)
+        end
+        v
+    end
+    function lag_one(x, a)
+        y = [a * x[1]]
+        for i in 2:length(x)
+            push!(y, last(y) * a + x[i])
+        end
+        y
+    end
+    # Inactive log arguments can be negative, and the lag window can be
+    # longer than the whole series. Neither may affect values or slopes.
+    texts = map(((1, 1, 1), (2, 4, 1), (5, 2, 0), (7, 3, 2))) do (m, r, n)
+        x, w = sin.(1.0:m), cos.(1.0:r) .* 0.2
+        a = 0.7
+        map(s -> s.text, (
+            check(normalized, ratio, (; a=1.5, n=m)),
+            check(filtered, convolution, (; x, w)),
+            check(previous, feedback, (; x, w, a, n)),
+            check(successive_values, lag_one, (; x, a))))
+    end
+    @test allequal(texts)
+    @test count.("scan(", first(texts)) == (0, 1, 2, 1)
+    x = [0.2, 0.4]
+    @test evaluate(emit(seeded, (; x)), (; x)) ≈ initialized(x)
+end
+
+# CONTRIBUTING.md, Pure kernels and generated writes, Lazy branches.
+# A shape coincidence or a path not taken at this binding proves neither
+# full initialization nor absence of a second write.
+function missing_entry(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        if x[i] > 0.0
+            v[i] = x[i]
+        end
+    end
+    v
+end
+function twice_written(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i]
+        v[i] = 0.0
+    end
+    v
+end
+function shifted(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i + 1] = x[i]
+    end
+    v
+end
+function self_read(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i] + v[i]
+    end
+    v
+end
+function unguarded(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = v[i-1] + x[i]
+    end
+    v
+end
+function unfinished(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i] / length(v)
+    end
+    v
+end
+const gain = 8.0
+@traceable function early_read(x)
+    a = gain
+    gain = 2.0
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = a * x[i]
+    end
+    v
+end
+function unequal(x, n)
+    v = Vector{Float64}(undef, n)
+    for i in 1:length(x)
+        v[i] = x[i]
+    end
+    v
+end
+whole_result(i) = fill(9.0, 2)
+function array_in_entry(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = ndims(whole_result(i)) * x[i]
+    end
+    v
+end
+full_count(x) = length(x)
+first_only(x) = 1
+@traceable function local_range(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        full_count = first_only
+        s = 0.0
+        for j in 1:full_count(x)
+            s = s + x[j]
+        end
+        v[i] = s
+    end
+    v
+end
+@kernel filling(f, x::V) = y = f(x)
+@kernel different_length(x::V, n::Int) = y = unequal(x, n)
+@testset "A refused fill identifies the function and statement" begin
+    x = [0.2, 0.4]
+    for f in (missing_entry, twice_written, shifted, self_read, unguarded, unfinished,
+              early_read, array_in_entry, local_range)
+        @test_throws Regex("$f.*for i") emit(filling, (; f, x))
+    end
+    @test_throws r"unequal.*for i" emit(different_length, (; x, n=length(x)))
+end
+
 end
