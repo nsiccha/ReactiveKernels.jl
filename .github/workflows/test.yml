@@ -15,32 +15,46 @@ concurrency:
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
 jobs:
   test:
-    name: test (${{ matrix.julia-version }}, ${{ matrix.julia-arch }}, ${{ matrix.os }}, ${{ matrix.test-shard }})
+    name: test (${{ matrix.julia-version }}, ${{ matrix.os }}, ${{ matrix.test-shard }})
     runs-on: ${{ matrix.os }}
-    # Core compatibility tops out near 65 minutes on the slowest current
-    # Windows lane. Keep a bounded margin without letting a silent test consume
-    # a hosted runner for three hours.
-    timeout-minutes: 90
+    # A part of the core tests takes up to about 75 minutes, on Windows. The
+    # limit leaves room for more tests and still ends one that hangs.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
+      # GitHub runs 40 jobs at once for all packages of the account.
+      max-parallel: 20
       matrix:
+        # Core owns supported Julia/OS compatibility: every Julia version on
+        # Linux, the current one on Windows and macOS. All nine pairs would
+        # take twice the runners, and GitHub runs only 5 macOS jobs at once.
+        os: [ubuntu-latest, windows-latest, macOS-latest]
+        julia-version: ['lts', '1', 'pre']
+        # All core files take 8 to 11 hours, and GitHub ends a job after 6.
+        test-shard:
+          - core --shard=1/12
+          - core --shard=2/12
+          - core --shard=3/12
+          - core --shard=4/12
+          - core --shard=5/12
+          - core --shard=6/12
+          - core --shard=7/12
+          - core --shard=8/12
+          - core --shard=9/12
+          - core --shard=10/12
+          - core --shard=11/12
+          - core --shard=12/12
+        exclude:
+          - { os: windows-latest, julia-version: 'lts' }
+          - { os: windows-latest, julia-version: 'pre' }
+          - { os: macOS-latest, julia-version: 'lts' }
+          - { os: macOS-latest, julia-version: 'pre' }
         include:
-          # Core owns supported Julia/OS compatibility.
-          - { julia-version: 'lts', julia-arch: x64, os: ubuntu-latest, test-shard: core }
-          - { julia-version: 'lts', julia-arch: x64, os: windows-latest, test-shard: core }
-          - { julia-version: 'lts', julia-arch: x64, os: macOS-latest, test-shard: core }
-          - { julia-version: '1', julia-arch: x64, os: ubuntu-latest, test-shard: core }
-          - { julia-version: '1', julia-arch: x64, os: windows-latest, test-shard: core }
-          - { julia-version: '1', julia-arch: x64, os: macOS-latest, test-shard: core }
-          - { julia-version: 'pre', julia-arch: x64, os: ubuntu-latest, test-shard: core }
-          - { julia-version: 'pre', julia-arch: x64, os: windows-latest, test-shard: core }
-          - { julia-version: 'pre', julia-arch: x64, os: macOS-latest, test-shard: core }
-
           # Acceptance asserts platform-independent semantics once. Repeating
           # these runtime/benchmark suites on every supported Julia/OS cell
           # spent runners proving the same contract.
-          - { julia-version: 'lts', julia-arch: x64, os: ubuntu-latest, test-shard: acceptance-runtime }
-          - { julia-version: 'lts', julia-arch: x64, os: ubuntu-latest, test-shard: acceptance-benchmarks }
+          - { os: ubuntu-latest, julia-version: 'lts', test-shard: acceptance-runtime }
+          - { os: ubuntu-latest, julia-version: 'lts', test-shard: acceptance-benchmarks }
     steps:
       - uses: actions/checkout@v7
         if: matrix.test-shard != 'acceptance-runtime'
@@ -56,8 +70,14 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
-          arch: ${{ matrix.julia-arch }}
+          # No `arch`: the runner's own, which is arm64 on macOS.
+      - name: Compile packages for every x86 runner, so that the parts share a cache
+        if: runner.os == 'Linux'
+        run: echo 'JULIA_CPU_TARGET=haswell,-rdrnd' >> "$GITHUB_ENV"
       - uses: julia-actions/cache@v3
+        with:
+          cache-name: julia-cache;tests;${{ matrix.julia-version }}
+          include-matrix: false
       - name: Resolve pinned source dependencies
         run: julia --startup-file=no --project=. deps/source_dependencies.jl
       - name: Boost's headers, which emitted C++ includes for special functions

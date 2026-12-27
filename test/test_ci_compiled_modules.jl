@@ -37,28 +37,27 @@ end
     @test occursin(
         r"(?m)^  cancel-in-progress: \$\{\{ startsWith\(github\.ref, 'refs/pull/'\) \}\}$",
         workflow)
-    @test occursin("timeout-minutes: 90", package_matrix)
+    @test occursin("timeout-minutes: 120", package_matrix)
 
-    matrix_rows = Set(
-        replace(strip(line), r"^- " => "")
-        for line in split(package_matrix, '\n')
-        if occursin("{ julia-version:", line)
-    )
-    expected_rows = Set{String}()
-    for version in ("lts", "1", "pre")
-        for os in ("ubuntu-latest", "windows-latest", "macOS-latest")
-            push!(expected_rows,
-                "{ julia-version: '$version', julia-arch: x64, " *
-                "os: $os, test-shard: core }")
-        end
-    end
-    for shard in ("acceptance-runtime", "acceptance-benchmarks")
-        push!(expected_rows,
-            "{ julia-version: 'lts', julia-arch: x64, " *
-            "os: ubuntu-latest, test-shard: $shard }")
-    end
-    @test matrix_rows == expected_rows
-    @test length(matrix_rows) == 11
+    # Core runs with every Julia version on Linux and the current one elsewhere.
+    @test occursin("os: [ubuntu-latest, windows-latest, macOS-latest]", package_matrix)
+    @test occursin("julia-version: ['lts', '1', 'pre']", package_matrix)
+    pairs_of(text) = [(String(m[1]), String(m[2]), m[3] === nothing ? nothing : String(m[3]))
+        for m in eachmatch(r"\{ os: (\S+), julia-version: '(\w+)'(?:, test-shard: (\S+))? \}", text)]
+    excluded, included = split(split(package_matrix, "exclude:")[2], "include:")
+    @test pairs_of(excluded) == [(os, version, nothing)
+        for os in ("windows-latest", "macOS-latest") for version in ("lts", "pre")]
+    @test pairs_of(included) == [("ubuntu-latest", "lts", shard)
+        for shard in ("acceptance-runtime", "acceptance-benchmarks")]
+    # The parts hold every core file: a missing one would hide its share of them.
+    parts = [parse.(Int, (m[1], m[2])) for m in eachmatch(r"(?m)^ +- core --shard=(\d+)/(\d+)$", package_matrix)]
+    @test length(parts) > 1
+    @test parts == [(part, length(parts)) for part in eachindex(parts)]
+    # setup-julia refuses x64 on the arm64 runners of macOS.
+    @test !occursin(r"(?m)^ +arch:", package_matrix)
+    # The parts of one Julia version and system share a cache.
+    @test occursin("include-matrix: false", package_matrix)
+    @test occursin("cache-name: julia-cache;tests;\${{ matrix.julia-version }}", package_matrix)
     @test occursin("uses: julia-actions/cache", package_matrix)
     @test occursin(
         "if: matrix.test-shard != 'acceptance-runtime'", package_matrix)
