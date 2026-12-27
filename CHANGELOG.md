@@ -22,12 +22,33 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.399
+## 0.2.400
 
 - **Fixed:** in the C++ and JAX of nested loops, a body that assigns an outer loop's variable
   begins with what an inner loop's range assigned to it, as in
   `for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end`. It began with what the
   loop had bound, which gave a wrong value.
+
+## 0.2.399
+
+- **Fixed:** a kernel reads a captured variable that hides another of the same
+  name around it, as in `let a = c`, `for a in …` or `let a = 2a` inside a
+  function that has another `a`, or a variable that a macro made. It read the
+  module's global of that name, a wrong number without an error, or threw
+  `UndefVarError`. A statement that reads two variables that are written alike
+  is refused.
+- **Fixed:** the same for a type parameter of the function around the kernel:
+  `f(x::T) where {T} = @kernel …` read the module's `T`, or threw.
+- **Fixed:** the default of an argument, as in `s = g(x)`, wrote into the
+  caller's `x` where `g` writes into its argument and hides another `g`. It gets
+  a copy, as any other `g` that is `@traceable` or whose own name ends in `!`.
+  The writes of a plain function are still not seen.
+- **Fixed:** `@kernel` threw `TypeError: in Type{...} expression, expected
+  UnionAll` for a correct kernel with a function written in place, where the
+  same text had been made before with a variable that is assigned more than once.
+- **Fixed:** the reverse rule of `rk_symmetric_eigvecs` takes the mean of two finite entries
+  without overflowing when only their sum is too large, as for two numbers near 1e308. Where their
+  sum is finite the order of operations is unchanged.
 
 ## 0.2.398
 

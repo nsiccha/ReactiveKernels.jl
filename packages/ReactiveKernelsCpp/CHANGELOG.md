@@ -5,7 +5,7 @@
 - **Fixed:** in nested loops, a body that assigns an outer loop's variable begins with what an
   inner loop's range assigned to it, as in
   `for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end`. Both runtimes gave a wrong
-  value. This needs ReactiveKernels 0.2.399.
+  value. This needs ReactiveKernels 0.2.400.
 - **Added:** `a && break` and `a || break` leave nested loops such as `for i in 1:n, j in 1:m`,
   and `a && (x = y; break)` is a statement in any loop. They were refused with
   "non-Boolean control operand is not translated yet".
