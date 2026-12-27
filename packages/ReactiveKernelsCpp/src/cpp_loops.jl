@@ -525,8 +525,8 @@ function _cpp_generator_sum(ctx, generator, initial)
         symbol = iterator.args[1]
         index = _cpp_name!(child, symbol)
         parent = _cpp_subcontext(child)
-        child.locals[symbol] = _CppValue(index, eltype(sequence.T))
-        _cpp_bounds_loop!(child, parent, symbol, child.locals[symbol], sequence.T, sequence.code, element)
+        variable = _cpp_declare_local!(child, symbol, _CppValue(index, eltype(sequence.T)))
+        _cpp_bounds_loop!(child, parent, symbol, variable, sequence.T, sequence.code, element)
         proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
         push!(loops, (index, sequence, symbol, proof))
     end
@@ -626,10 +626,10 @@ function _cpp_comprehension(ctx, generator, T)
         element = _cpp_name!(ctx, iterator.args[1])
         push!(elements, element)
         delete!(body.declarations, iterator.args[1])
-        body.locals[iterator.args[1]] = _CppValue(element, eltype(sequence.T))
+        variable = _cpp_declare_local!(body, iterator.args[1], _CppValue(element, eltype(sequence.T)))
         # A read `x[i]` over a range that lies in `x` compares no bound, as in a
         # `for` loop.
-        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], body.locals[iterator.args[1]],
+        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], variable,
                                                     sequence.T, sequence.code, generator.args[1])
     end
     proof = length(body.bounds) > length(child.bounds) ? last(body.bounds) : nothing
@@ -725,7 +725,8 @@ function _cpp_grown_comprehension(ctx, generator, T)
         for table in (probe.declarations, probe.unbound, probe.pending)
             delete!(table, iterator.args[1])
         end
-        probe.locals[iterator.args[1]] = _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T))
+        _cpp_declare_local!(probe, iterator.args[1],
+                            _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T)))
     end
     _cpp_shadow_locals!(probe, element)
     value = _cpp_value(probe, _cpp_expr(probe, element))
@@ -793,7 +794,7 @@ function _cpp_tuple_generator(ctx, generator)
         for table in (body.declarations, body.unbound, body.pending)
             delete!(table, name)
         end
-        body.locals[name] = entry
+        _cpp_declare_local!(body, name, entry)
         value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         _cpp_has_array(value.T) && _cpp_error(ctx, "`Tuple` of a generator whose elements hold arrays ",

@@ -93,6 +93,8 @@ function _cpp_shadow!(ctx, name)
     _cpp_hide!(ctx, "the outer `$(_cpp_authored_name(name))`", get(ctx.locals, name, nothing))
     delete!(ctx.locals, name)
 end
+# Declares the name `name` anew in the scope of `ctx`, for `value`.
+_cpp_declare_local!(ctx, name, value) = (_cpp_shadow!(ctx, name); ctx.locals[name] = value)
 
 # Checks the assignment of `value` to `name` against the other names of either
 # array. Returns the local where it already holds `value`, as in

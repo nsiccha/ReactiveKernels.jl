@@ -413,12 +413,25 @@ end
     end
     v[1]
 end
+@traceable function name_hidden_by_a_comprehension(x)
+    out = copy(x)
+    v = same(out)
+    c = [(out = x .* v; out[1]) for v in 2:3]
+    v[1] + c[1]
+end
+@traceable function name_hidden_by_a_sum(x)
+    out = copy(x)
+    v = same(out)
+    c = sum((out = x .* v; out[1]) for v in 2:3)
+    v[1] + c
+end
 const REFUSALS = (perhaps_shared = "from one arm of a conditional", first_name_assigned = "while `v` holds its first one",
     second_name_assigned = "while `out` holds its first one", shared_in_an_arm = "only with a name that is new there",
     chosen_by_a_conditional = "from one arm of a conditional", tuple_read_after_a_write = "which misses the write",
     tuple_write_beside_a_name = "writing an array of a tuple", tuple_write_one_of_two = "writing an array of a tuple",
     name_hidden_by_a_loop = "while the outer `v` holds its first one", name_hidden_by_a_let = "while the outer `v` holds",
-    name_hidden_by_a_local = "while the outer `v` holds its first one")
+    name_hidden_by_a_local = "while the outer `v` holds its first one",
+    name_hidden_by_a_comprehension = "while the outer `v` holds", name_hidden_by_a_sum = "while the outer `v` holds")
 for f in keys(REFUSALS)
     @eval @program PORTABLE $f
 end
