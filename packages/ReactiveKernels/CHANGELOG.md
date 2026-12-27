@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.405
+## 0.2.406
 
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
@@ -80,6 +80,19 @@ are recorded in the git history only.
   sums over plates and of methods, which it then compiled again.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.9.
+
+## 0.2.405
+
+- **Fixed, wrong value and gradient, without an error:** `ad_value_and_gradient` and the other
+  gradients of a `prepare_nonallocating` kernel, for a loop whose step reads the array of the pass
+  before in another order than it fills the new one. Examples are `v = view(v, n:-1:1) .+ 1`,
+  `m = transpose(m) .+ 1`, `m = m .+ m'` and arrays of a type of your own that read another one.
+  From the second pass on, a cell read entries that the same step had already written. The
+  kernel itself, and the gradient of one that is not prepared with `prepare_nonallocating`,
+  were right. Where a step still reads the old array in this way, it now makes a new one.
+  On Julia 1.12, registered Enzyme (0.13.233 and 0.13.234) still gives a wrong value and gradient
+  for such a loop. It does so for the same loop in plain Julia, too. Julia 1.10 gives the right
+  ones, and so does Enzyme's `dogfood` line with its repair `noinline_replaced_calls`.
 
 ## 0.2.404
 

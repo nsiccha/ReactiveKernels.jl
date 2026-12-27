@@ -142,16 +142,21 @@ workspace cannot be made, the entry allocates with `malloc`.
 
 ## Storage within a call
 
-In the portable runtime an array lives until the call returns, except in a
-loop (0.1.536 and later): `while` and `for` loops, scans, plates, generator
-reductions and a broadcast's element loop mark the call's storage before
-they start. When each iteration begins, and after the loop, they free what
-was allocated since the mark unless a local assigned in the loop still holds
-it, such as the new value of a rebound local or an alias of its previous
-one. Since ReactiveKernelsCpp 0.1.10 this also holds for a local that the body
-of a generator or comprehension assigns. Peak storage then follows the arrays one iteration keeps live, not the
-iteration count. Each iteration still allocates its new arrays, and a loop
-whose code allocates nothing gets no mark.
+Since ReactiveKernelsCpp 0.1.15, a portable plan can release its arrays
+after their last read, even within a plate cell. After `s = sum(a)` and
+`b = a .+ s`, the next step can reuse `a`'s block. This chain needs two
+vector blocks. Without a workspace, release frees the block.
+
+Results and live aliases, including views and tuple fields, keep their
+blocks. A function, transpose, deferred expression, gathered view or
+nested array can delay release. The call releases remaining blocks on return.
+
+Since 0.1.536, allocating `while` and `for` loops, scans, plates, generator
+reductions and broadcast element loops mark storage on entry. Each iteration
+allocates its new arrays. At each iteration's start and after the loop, the
+runtime releases allocations since the mark except those still held by
+locals assigned in the loop, including aliases. Since ReactiveKernelsCpp
+0.1.10 this includes assignments in generators and comprehensions.
 
 [Nested results](cpp-arrays.md#nested-results-and-stacking) retain storage.
 
