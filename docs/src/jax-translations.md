@@ -88,15 +88,15 @@ functions compute, keep the literal translation.
 
 ## Package translations
 
-A package extension can map its own callable during source emission. Julia execution is unchanged; ordinary `jax.grad` differentiates the emitted primal without a registered derivative rule.
+Extensions map their own callables during emission. Julia execution stays unchanged. Ordinary `jax.grad` differentiates the emitted primal.
 
 Use `ReactiveKernelsJAX.elementwise(::typeof(f))` for scalar calls and `f.(xs)`. Return a Python callable name, `name => source` defining a module-level helper, or `nothing` for fallback translation. This does **not** register ordinary array calls: Julia's `exp(A)` is a matrix exponential; `exp.(A)` applies scalar exponentials.
 
-For a positional whole-function call, including an array-valued helper, define
+For positional calls, including array-valued helpers, define
 `translate_call(ctx::Context, ::typeof(my_function), args::Vector{Operand})`.
-Qualify these names with `ReactiveKernelsJAX`, as in the executable example below.
+Qualify these names with `ReactiveKernelsJAX` as below.
 
-The annotations specialize RK's generic method. This positional hook follows scalar/elementwise mappings and precedes recorded/provider source and lowered code. It leaves keywords untouched.
+This hook specializes RK's generic method after scalar/elementwise mappings and before recorded/provider source or lowered code. Keywords bypass it.
 
 Each argument has a Python expression `code` and Julia type `T`. Parenthesize operands. Return an `Operand` or call `source_call(ctx, f, args)` for source fallback.
 
@@ -121,9 +121,15 @@ ReactiveKernelsJAX
 
 ### Host preparation and helpers
 
-The hook also serves `prepare_data`, where `ctx.host !== nothing`. RK rewrites `jnp.*` to `np.*`, `jsp.*` to `ssp.*` (SciPy special functions), and `jax.scipy.linalg.*` to `scipy.linalg.*`. `result` uses these host spellings for all-static operands too, keeping shape/literal arithmetic usable in Python guards. Branch on `ctx.host` if different host mathematics is needed. Leftover device-only constructs (`jax.lax`, `.at[...]`) cannot form host preparation: the recipe stays on device or is reported untranslated, according to the preparation boundary.
+With `import ReactiveKernelsJAX as J`, `w = J.host_call(ctx, f, args)` runs a
+pure Julia helper (recorded or provided source) in Python while JAX traces.
+Use it for known inputs such as dimensions, when `all(a -> J.is_known(ctx, a), args)`.
+Return `w` on the host or `J.Operand("jnp.asarray(" * w.code * ")", w.T)`
+for a device array constant. Use `J.source_call` for dynamic inputs.
 
-Define Python helpers with `helper!(ctx, name, source)` and use its **returned name**. It emits each name once; host mode emits a NumPy twin with an `_np` suffix. Names must be unique across the module. For all-static operands in device mode, use `host_helper!(ctx, name, source)` when a host spelling exists: `result` cannot discover JAX calls inside separate helper bodies. `elementwise` pairs select automatically. Custom helpers must not mutate inputs; RK cannot enforce ownership on arbitrary Python text or translate independently written derivatives.
+In `prepare_data` (`ctx.host !== nothing`), RK rewrites `jnp.*` to `np.*`, `jsp.*` to `ssp.*` (SciPy special functions), and `jax.scipy.linalg.*` to `scipy.linalg.*`. For static operands `result` does likewise, keeping shape/literal arithmetic usable in Python guards. Branch on `ctx.host` for different host mathematics. Remaining device constructs (`jax.lax`, `.at[...]`) keep the recipe on device or leave it untranslated, depending on the preparation boundary.
+
+Use the **returned name** of `helper!(ctx, name, source)`. Each module-wide unique name emits once, with an `_np` NumPy twin on the host. For static operands on device use `host_helper!(ctx, name, source)` where possible because `result` cannot see inside Python helpers. `elementwise` pairs select automatically. Keep inputs read-only. RK cannot enforce Python ownership or translate independently written derivatives.
 
 ### Executable scalar and matrix example
 

@@ -28,7 +28,10 @@ stands for a value of the Julia type `T`.
 What a translation is written with:
 
 - Calls: `call(ctx, f, args)` translates any call, `broadcast_call(ctx, f, args)`
-  a broadcast, `source_call(ctx, f, args)` the source of `f`.
+  a broadcast, `source_call(ctx, f, args)` the source of `f`. For a pure helper
+  with recorded or provided Julia source and arguments that satisfy `is_known`,
+  `host_call(ctx, f, args)` runs the helper in Python and returns a host operand,
+  even while JAX traces a device function.
 - Results: `result(f, args, code)` is `code` with the type Julia infers for the
   call; `elementwise_result(f, args, code)` also keeps padded axes.
 - Text: `arguments(args)` is the comma-separated code, `literal(x)` a number as an
@@ -165,6 +168,7 @@ const Operand = _PyVal
 # What it is written with.
 const call = _jax_call
 const source_call = _jax_traceable_or_lowered
+const host_call = _host_function_call
 const broadcast_call = _jax_broadcast
 const refuse = _jax_error
 const location = _jax_where
@@ -206,7 +210,6 @@ const MatrixCells = _JaxMatrixCells
 const expression = _jax_expr
 const resolve = _jax_resolve
 const inline_lambda = _jax_inline_lambda
-const host_call = _host_function_call
 const host_dtype = _host_dtype
 const source_body = _jax_traceable_body
 const index_values = _jax_index_values
