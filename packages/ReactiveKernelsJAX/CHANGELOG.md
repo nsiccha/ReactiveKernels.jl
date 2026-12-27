@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- Extensions can use `ReactiveKernelsJAX.host_call(ctx, f, args)` to run a
+  Julia helper on values known while JAX traces, such as array dimensions.
+  Calling a host helper from device code no longer assumes the caller has
+  a host frame. This fixes export of correlation factors in ReactiveKernelsPPL.
+
 ## 0.1.8
 
 - `jax_source` now accepts a helper that writes into `z = x[at]` after
