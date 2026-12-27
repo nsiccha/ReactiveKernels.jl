@@ -22,12 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.398
+## 0.2.399
 
 - **Fixed:** in the C++ and JAX of nested loops, a body that assigns an outer loop's variable
   begins with what an inner loop's range assigned to it, as in
   `for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end`. It began with what the
   loop had bound, which gave a wrong value.
+
+## 0.2.398
+
+- A `@traceable` function that a kernel has through `bindings`, as in
+  `KernelSpec(…; bindings = (; f = scaled))`, makes its arrays in the item's storage in every
+  call, as the same function does by its name in the module. `wgsl_source` refused a call with a
+  number, an expression or one argument twice, such as `f(x, a, 8.0)`, and
+  `prepare_nonallocating` allocated there. The same holds for a function whose source a provider
+  gives (`register_source_provider!`). A call stays as it was where the same expression gives the
+  function's name to something else, as in `sum(f(x, a, 8.0)) + sum(f -> 2f, x)`.
 
 ## 0.2.397
 
