@@ -148,7 +148,8 @@ reductions and a broadcast's element loop mark the call's storage before
 they start. When each iteration begins, and after the loop, they free what
 was allocated since the mark unless a local assigned in the loop still holds
 it, such as the new value of a rebound local or an alias of its previous
-one. Peak storage then follows the arrays one iteration keeps live, not the
+one. Since ReactiveKernelsCpp 0.1.9 this also holds for a local that the body
+of a generator or comprehension assigns. Peak storage then follows the arrays one iteration keeps live, not the
 iteration count. Each iteration still allocates its new arrays, and a loop
 whose code allocates nothing gets no mark.
 

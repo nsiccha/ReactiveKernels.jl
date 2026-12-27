@@ -674,6 +674,17 @@ function _cpp_loop_roots(ctx, ex)
     end
     sort!(roots)
 end
+# Ahead of lowering the body `ex` of a loop, a generator or a comprehension:
+# its roots (`_cpp_loop_roots`), whose identity (`===`) a later iteration no
+# longer knows. A comparison can precede the assignment whose result it reads
+# on the next iteration.
+function _cpp_carried_roots!(ctx, ex)
+    roots = _cpp_loop_roots(ctx, ex)
+    for code in roots
+        delete!(ctx.ownership.views.origins, code)
+    end
+    roots
+end
 _cpp_assigns(ex, name) = ex isa Expr &&
     ((ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && name in _cpp_local_names(ex.args[1])) ||
      _cpp_is_push(ex, name) ||

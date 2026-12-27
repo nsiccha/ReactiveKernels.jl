@@ -725,6 +725,21 @@ function _cpp_loop_array!(ctx, x, body, copied; name = _cpp_name!(ctx, :enumerat
     end
     _CppValue(name, x.T)
 end
+# The sequence `x` of a generator or comprehension with this element (and
+# condition) `body`, under the C++ name `name`. Julia evaluates it once and runs
+# over that value, also for an inner index's later passes, where the body
+# assigns its name another one: a range, a number, a view or a portable array
+# is then held by value, and the exception runtime's own array as a copy.
+function _cpp_generator_sequence!(ctx, x, body, copied, name)
+    if _cpp_loses_array(ctx, x, body)
+        _cpp_loop_array!(ctx, x, body, copied; name)
+    else
+        held = (_cpp_is_portable(ctx) || !_cpp_holds_array(x.T) || _cpp_points(ctx, x.code)) &&
+            any(name -> name isa Symbol && _cpp_assigns(body, name), keys(ctx.locals))
+        _cpp_line!(ctx, "const auto$(held ? "" : "&") $name = $(x.code);")
+    end
+    _CppValue(name, x.T, x.owned)
+end
 function _cpp_loses_array(ctx, x, body)
     !_cpp_is_portable(ctx) && _cpp_holds_array(x.T) && !_cpp_points(ctx, x.code) || return false
     roots = _cpp_view_roots(ctx, x.code)

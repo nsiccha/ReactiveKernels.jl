@@ -2075,11 +2075,7 @@ function _cpp_loop_signature(ex)
     (ex.head, ex.args[1], line === nothing ? nothing : body.args[line])
 end
 function _cpp_loop!(lower_once, ctx, ex)
-    # A comparison can precede the assignment whose result it reads on
-    # the next iteration. Discard such identities before lowering the body.
-    for code in _cpp_loop_roots(ctx, ex)
-        delete!(ctx.ownership.views.origins, code)
-    end
+    _cpp_carried_roots!(ctx, ex)
     loops = ctx.ownership.loops
     block(lowered) = (lowered isa Tuple ? last(lowered) : lowered).lines
     leaves = _cpp_leaves_loop(ex.args[2])
