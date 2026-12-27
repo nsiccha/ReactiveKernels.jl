@@ -77,22 +77,14 @@ const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
 @inline (b::_BoundToArena{<:ProceduresDevice.OnJulias})(arguments::Vararg{Any,N}) where {N} =
     ProceduresDevice._stored_in(b.arena, b.f.f(map(_for_a_question, arguments)...))
 # A kernel calls a child kernel or a rule through these methods, and that one its own. It is
-# no endless recursion (`_mark_source_call_recursion!`): each has code of its own. Nor is the
-# question for the type of a plate's cell (`_promote_op`) that a child asks within that of the
-# plate around it. Taken for one, the first such kernel of a process would allocate, or fail.
+# no endless recursion (`_mark_source_call_recursion!`): each has code of its own. Taken for
+# one, the first such kernel of a process would allocate, or fail.
 _source_callable_type(::Type{<:Union{_DeviceKernel,_OwnResults}}) = true
-function _asks_within_another(@nospecialize(method), @nospecialize(callee), @nospecialize(sig), @nospecialize(parent_sig))
-    inner, outer = _asked_about(sig), _asked_about(parent_sig)
-    inner isa DataType && outer isa DataType && outer <: Union{_BoundToArena,_PlainBranch} && inner !== outer && !_type_mentions(inner, outer)
-end
-_asked_about(@nospecialize(sig)) =
-    (question = Base.unwrap_unionall(sig); question isa DataType && length(question.parameters) > 1 ? question.parameters[2] : nothing)
 if hasfield(Method, :recursion_relation)
     for method in (which(Tuple{_BoundToArena{<:_WholeKernel},Vararg{Any}}),
             (which(Tuple{typeof(ProceduresDevice.called),ProceduresDevice.Arena,K,Vararg{Any}}) for K in (_DeviceKernel, _OwnResults))...)
         method.recursion_relation = _source_call_recursion_well_founded
     end
-    which(Tuple{typeof(_promote_op),Any,Vararg{Type}}).recursion_relation = _asks_within_another
 end
 # An argument of a kernel that asks for the type of an array, as Julia has it. A view, a
 # list and an array inside another value would need Julia's own arrays there, and so does
