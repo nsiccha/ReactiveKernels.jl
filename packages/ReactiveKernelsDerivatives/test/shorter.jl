@@ -663,7 +663,7 @@ end
 end
 
 # Adding several numbers at a time needs loops without bounds checks. `Pkg.test` forces the checks, and then a sum is added one number after
-# the other, which loses more last digits. There ours is held against a plain loop that adds the same numbers in that way.
+# the other, a long one in blocks of 1,024, which loses more last digits. There ours may be off by as much as a plain loop over the same numbers.
 const ONE_BY_ONE = Base.JLOptions().check_bounds == 1
 function added_one_by_one(q, x, y)
     slopes = zeros(2)
@@ -738,7 +738,9 @@ end
             q = [5.1 + 5sin(0.7i * k + k) for i in 1:n]
             (value, slopes), own, exact = f(q), kernel(q), sum(big, sqrt.(q))
             @test abs(value - own) <= limit * eps() * own
-            @test abs(value - (ONE_BY_ONE ? added_one_by_one(sqrt, q) : exact)) <= max(limit, 3) * eps() * exact
+            known = max(limit, 3) * eps() * exact
+            ONE_BY_ONE && (known = max(known, abs(added_one_by_one(sqrt, q) - exact)))
+            @test abs(value - exact) <= known
             @test isapprox(slopes, 0.5 ./ sqrt.(q); rtol = 1e-15)
         end
     end
