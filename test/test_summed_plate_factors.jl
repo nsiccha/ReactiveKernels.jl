@@ -824,7 +824,8 @@ function whole_kernel(name, x, s)
         total = sum(rows)
         return total
     end
-    getglobal(@__MODULE__, full)
+    # From Julia 1.12 on a new binding is seen from the next world only.
+    Base.invokelatest(getglobal, @__MODULE__, full)
 end
 @kernel literals_that_wrap(x::Vector{Float64}, a::Float64) = begin
     rows = plate(x) do xi

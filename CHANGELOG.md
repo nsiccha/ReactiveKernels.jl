@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.386
+
+- **Fixed, wrong results:** a prepared gradient runs the method that is defined now, as its
+  kernel does. On Julia 1.12 and later, since 0.2.373, it could keep a function's old method
+  after that function was redefined, without an error, and so could a gradient prepared
+  after the redefinition. This concerned kernels with a plate or a composed broadcast. For
+  example, after `location(m) = 2m` became `location(m) = 3m`, the kernel gave -210.2 and its
+  gradient call the old -74.6. Julia 1.10 was right in the reported case.
+- A plate or broadcast that was compiled before a function had a method for its values is
+  compiled again once it has one. It could keep the slower form chosen without that method.
+
 ## 0.2.385
 
 - Device procedures can read nested vectors of numbers as packed lists.
