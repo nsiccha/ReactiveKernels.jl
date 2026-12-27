@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.11
+
+- **Fixed:** a generator sum, a comprehension or `Tuple(… for q in t)` whose body assigns
+  an input to an array's name, as in `sum((b[1] += t; b = x; b[1]) for t in 1:3)`, is
+  refused with a `CppEmissionError` where a later step, or the code after it, writes
+  entries of `b`. In Julia those writes go into `x`. The exception runtime gave a wrong
+  value, and for the `Tuple` form the portable runtime did too. A body that only reads
+  `b` translates as before.
+- **Fixed:** the body or the filter of a generator sum or comprehension can assign its
+  own variable, as in `sum((v = v * 2.0; v) for v in x)` and
+  `[(b = b .* 2.0; b[1]) for b in bs]`. The C++ did not compile. As in Julia, the
+  sequence and the next step keep their own value.
+- **Fixed:** in a comprehension with a filter or nested `for` clauses, each element has the
+  clauses' variables of its own. `[(v = v + 1.0; v * u) for v in x for u in 1:2]` changed
+  `v` for the elements after it, and in `[(v = v * 2.0; v) for v in x if (v = v + 1.0; v > 2.0)]`
+  the element read the filter's `v`. Both runtimes gave a wrong value.
+- **Fixed:** a generator in the body of a `for` loop can assign the loop's variable, as in
+  `for v in x; s += sum((v = v + 1.0; v * u) for u in 1:2); end`. The C++ did not compile.
+  This needs ReactiveKernels 0.2.396.
+
 ## 0.1.10
 
 - **Fixed:** a generator sum or comprehension whose body assigns an array of the

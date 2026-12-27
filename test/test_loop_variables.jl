@@ -232,6 +232,27 @@ const X = [0.5, 2.0, -1.25]
     @test occursin("nest_", string(rewritten(:(for i in a, j in b; j = 1; end); last = true)))
 end
 
+# A generator, a comprehension, or what an inner loop or a `let` runs over or binds
+# assigns the loop's variable too. Julia runs each loop as written and rewritten.
+@testset "loop variables that a generator in the body assigns" begin
+    rewritten = ReactiveKernels._nested_loop_iterations
+    for (loop, last) in (
+            :(for i in x, j in 1:2; s += sum((i = i + 1; i * k) for k in 1:2) * j; end) => false,
+            :(for i in x, j in 1:2; s += sum([(i = i + 1; i * k) for k in 1:2]) * j; end) => false,
+            :(for i in x, j in 1:2; s += sum(i * k for k in 1:2 if (i = i + 1; true)) * j; end) => false,
+            :(for i in x, j in 1:2; for k in (i = i + 1; 1:2); s += i * k * j; end; end) => false,
+            :(for i in x, j in 1:2; let k = (i = i + 1; i); s += k * j; end; end) => false,
+            :(for i in x; s += sum((i = i + 1; i * k) for k in 1:2) + i; end) => true)
+        new = rewritten(loop; last)
+        @test occursin("nest_", string(new))
+        written, renamed = (@eval(x -> (s = 0.0; $l; s)) for l in (loop, new))
+        @test Base.invokelatest(renamed, [2.0, 3.0]) == Base.invokelatest(written, [2.0, 3.0])
+    end
+    # The generator's own `i` is another variable, and nothing assigns the loop's.
+    loop = :(for i in x; s += sum(k * i for k in 1:2) + i; end)
+    @test rewritten(loop; last = true) === loop
+end
+
 @testset "assigned loop variables in JAX" begin
     if rk_jax_available()
         @testset "$name" for (name, kernel) in PROGRAMS

@@ -144,6 +144,11 @@ of the function around it (ReactiveKernelsCpp 0.1.10 and later). In
 before it, and the code after the sum reads the last one.
 `[(b = b .* 2.0; v) for v in b]` runs over the first `b`.
 
+A step's own variable is that step's alone (ReactiveKernelsCpp 0.1.11 and later):
+`sum((v = v * 2.0; v) for v in x)` changes neither `x` nor the next `v`. Where a step
+may leave an array's name holding an input, a write into that array in a later step or
+after the loop raises `CppEmissionError`, as a call does not change its inputs.
+
 ## An operand that a later one changes
 
 Operands run in Julia's order (ReactiveKernelsCpp 0.1.8 and later). An array
