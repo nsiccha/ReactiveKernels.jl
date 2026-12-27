@@ -12,19 +12,19 @@ without other work, profiling or nested threaded loops. Sampling clears the
 process-wide Julia Profile buffer and restores its size and sampling interval.
 
 ```sh
-julia --project --startup-file=no -t4 benchmark/gradient_workers/example.jl
-julia --project --startup-file=no -t4 benchmark/gradient_workers/example.jl --perf
-julia --project --startup-file=no -t4 benchmark/gradient_workers/runtests.jl
+julia --project=<env> --startup-file=no -t4 benchmark/gradient_workers/example.jl
+julia --project=<env> --startup-file=no -t4 benchmark/gradient_workers/example.jl --perf
+julia --project=<env> --startup-file=no -t4 benchmark/gradient_workers/runtests.jl
 ```
 
-Replace `--project` with `--project=/path/to/env` for a separate environment.
+`<env>` is an environment with the packages these scripts load.
 The first command needs no system profiler. The tests exercise the optional
 Linux counters when available. They check correctness and accounting without
 requiring a speed difference or a minimum number of random samples.
 
 ## Compare worker preparation
 
-Run `julia --project --startup-file=no -t4 benchmark/gradient_workers/shared_preparation.jl`
+Run `julia --project=<env> --startup-file=no -t4 benchmark/gradient_workers/shared_preparation.jl`
 in the same environment. Both paths start with one warm prepared gradient.
 The comparison reports the median of five group setup times and bytes allocated
 in that trial. Fixed matrix bytes count distinct coefficient arrays across the
@@ -36,7 +36,7 @@ Each worker alternates two points and checks against ordinary matrix arithmetic.
 
 Include [GradientWorkers.jl](GradientWorkers.jl) from the matching checkout.
 The module reuses that checkout's statement and memory classification from
-[`ad_cost_profile`](../../src/ad_cost.jl). Its prepared overload measures an
+[`ad_cost_profile`](../../packages/ReactiveKernels/src/ad_cost.jl). Its prepared overload measures an
 owning gradient. Thunks can preserve the in-place call, but the statement
 profile selects the calling thread.
 
@@ -140,8 +140,8 @@ a temporary directory without installing anything system-wide.
   export RK_TRAFFIC_LIB="$tmp/traffic.so"
   c++ -std=c++17 -pthread -O2 -shared -fPIC -I"$tmp/q/usr/include" -L"$lib" \
       -Wl,-rpath,"$lib" benchmark/gradient_workers/traffic.cpp -o "$RK_TRAFFIC_LIB" -lQBDI
-  julia --project --startup-file=no -t1 benchmark/gradient_workers/traffic.jl
-  julia --project --startup-file=no -t1 benchmark/gradient_workers/test_traffic.jl
+  julia --project=<env> --startup-file=no -t1 benchmark/gradient_workers/traffic.jl
+  julia --project=<env> --startup-file=no -t1 benchmark/gradient_workers/test_traffic.jl
 )
 ```
 

@@ -1,8 +1,12 @@
-# ReactiveKernels example packages
+# ReactiveKernels packages
 
-The examples are ordinary nested Julia packages in this monorepo. Core
-`ReactiveKernels` never depends on them; the root documentation environment is
-the one integration sink and still builds one Documenter/VitePress site.
+The core lives in `packages/ReactiveKernels`. When installing it from Git,
+specify that subdirectory. Add any code generators from the same commit.
+Each package has its own source tree so an edit to one generator leaves
+the core's tree unchanged.
+
+The example packages depend on the core. The repository builds one
+Documenter/VitePress site.
 
 ```text
 ReactiveKernels
@@ -79,8 +83,8 @@ repository-wide check and restricts the package tests to the selection.
 After the name of `ReactiveKernelsFlatPPL`, `ReactiveKernelsJS`,
 `ReactiveKernelsDistributionKernels` or `ReactiveKernelsPPLExamples`, test files choose what runs, for example
 `packages/test.jl ReactiveKernelsPPLExamples test_lda_example.jl`.
-`test/run_files.jl` lists the forms, which `test/runtests.jl` and
-`test/run_nonallocating_integration.jl` accept as well.
+See `packages/ReactiveKernels/test/run_files.jl` for the forms accepted by
+`runtests.jl` and `run_nonallocating_integration.jl` in that directory.
 A package failure still lets the other packages and the piracy check run.
 The runner reports all failures at the end.
 
@@ -98,8 +102,8 @@ the Julia process running the test.
 The checked-in `[sources]` entries become useful automatically on newer Julia
 versions; `setup.jl` remains the Julia-1.10-compatible source of local path
 development. CI runs the same path development explicitly rather than assuming
-that root `Pkg.test()` recurses into nested packages. `setup.jl` also pins
-the OutputSignatures numerical metadata API from the root `Project.toml` through
+that `Pkg.test()` for the core runs other packages' tests. `setup.jl` also pins
+the OutputSignatures numerical metadata API from `packages/ReactiveKernels/Project.toml` through
 `deps/source_dependencies.jl`, in the same batched resolve as the local packages.
 The exact source checkouts persist in `.rk-deps` beside the active environment.
 This prevents a nested-package setup from resolving an older metadata interface.

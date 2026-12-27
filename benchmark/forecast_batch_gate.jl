@@ -21,7 +21,7 @@
 # exercised by binding
 # ONLY the raw data ports each model declares. This is the PUBLIC-package AD gate;
 # it is distinct from the package's committed native-oracle regression tests
-# (`test/runtests.jl`) and from the model-only import sentinel
+# (`packages/ReactiveKernels/test/runtests.jl`) and from the model-only import sentinel
 # (`test/test_startup_initialization.jl`).
 #
 # Run (needs BridgeStan 2.9 / Stan 2.39, PosteriorDB, Enzyme, DI — all

@@ -37,7 +37,7 @@ FourierTools = "0.5.2"
 NodeJS = "2.0.2"
 
 [sources.ReactiveKernels]
-path = ".."
+path = "../packages/ReactiveKernels"
 
 [sources.DocsFits]
 url = "https://github.com/nsiccha/DocsFits.jl.git"

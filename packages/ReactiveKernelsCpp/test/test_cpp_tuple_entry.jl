@@ -7,7 +7,7 @@ module CppTupleEntryTests
 # throws has written nothing.
 using ReactiveKernels, ReactiveKernelsCpp, Test
 using ReactiveKernels: cpp_source, cpp_header, CppEmissionError
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 @traceable function first_count_plus_one(x)

@@ -17,5 +17,5 @@ let root = dirname(@__DIR__), packages = ("DistributionKernels", "JAX", "Cpp", "
             "jax-data.md" => "text", "jax-records.md" => "text",
             "undefined-names.md" => "text"],
         # Exported docstrings are rendered into the reference pages too.
-        sources=[joinpath(root, "src"); [joinpath(root, "packages", "ReactiveKernels" * p, "src") for p in packages]])
+        sources=[joinpath(root, "packages", "ReactiveKernels", "src"); [joinpath(root, "packages", "ReactiveKernels" * p, "src") for p in packages]])
 end

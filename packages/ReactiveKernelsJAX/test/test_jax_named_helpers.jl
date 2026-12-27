@@ -207,7 +207,7 @@ end
 
 # ReactiveKernels' own modules, whose functions are translated in place, are
 # its packages and their extensions, by UUID: the packages of its repository
-# (its root and each package of `packages/`) and ReactiveKernelsPPL, which has
+# (each package of `packages/`) and ReactiveKernelsPPL, which has
 # a repository of its own. The same whether a package is developed under
 # ReactiveKernels' root or installed in a tree of its own (snags
 # jax-source-layou-340a531c, rkppl-split-repo-7fedbaff; the layouts
@@ -215,8 +215,8 @@ end
 @testset "ReactiveKernels' packages and their extensions are its own, by UUID" begin
     root = pkgdir(ReactiveKernels)
     own = ReactiveKernels._rk_repository_package
-    packages = [joinpath(root, "packages", d, "Project.toml") for d in readdir(joinpath(root, "packages"))]
-    projects = [TOML.parsefile(file) for file in [joinpath(root, "Project.toml"); filter(isfile, packages)]]
+    packages = [joinpath(dirname(root), d, "Project.toml") for d in readdir(dirname(root))]
+    projects = [TOML.parsefile(file) for file in filter(isfile, packages)]
     # The core's list is what the repository holds, and ReactiveKernelsPPL.
     ppl = "ReactiveKernelsPPL" => "e266ea2a-6817-46cd-8bec-6238f0035f44"
     @test Set(ReactiveKernels._RK_PACKAGES) == Set([[p["name"] => p["uuid"] for p in projects]; ppl])
@@ -238,7 +238,8 @@ end
     @test !own(Base.PkgId(Base.UUID("5f3a6a52-6b3e-4d1c-9a51-7f6e0c2b9d41"), "ReactiveKernelsLookalike"))
     @test !own(Base.PkgId("Main"))
     @test ReactiveKernelsJAX._jax_internal_module(ReactiveKernels)
-    for ext in keys(projects[1]["extensions"])
+    core = only(p for p in projects if p["name"] == "ReactiveKernels")
+    for ext in keys(core["extensions"])
         m = Base.get_extension(ReactiveKernels, Symbol(ext))
         m === nothing || @test ReactiveKernelsJAX._jax_internal_module(m)
     end

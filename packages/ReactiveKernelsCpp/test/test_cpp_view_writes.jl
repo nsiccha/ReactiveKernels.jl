@@ -9,7 +9,7 @@ module CppViewWriteTests
 # Enzyme plugin and clang++-21 and opt-21 are found.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError, @traceable
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 

@@ -46,7 +46,7 @@ function _ensure_env()
             "OrdinaryDiffEqBDF","OrdinaryDiffEqLowOrderRK","OrdinaryDiffEqTsit5",
             "SciMLBase","SciMLSensitivity")])
         Pkg.develop([
-            Pkg.PackageSpec(path = root),
+            Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernels")),
             Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernelsDistributionKernels")),
             Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernelsPPLExamples")),
         ])
@@ -97,7 +97,7 @@ function _write_phase_source_lock(phase, up, requested_keys, run_id)
     root = normpath(joinpath(@__DIR__, ".."))
     snapshot = All80Receipt.freeze_provenance!(;
         packages = Dict(
-            "ReactiveKernels" => root,
+            "ReactiveKernels" => joinpath(root, "packages", "ReactiveKernels"),
             "ReactiveKernelsDistributionKernels" =>
                 joinpath(root, "packages", "ReactiveKernelsDistributionKernels"),
             "ReactiveKernelsPPLExamples" =>

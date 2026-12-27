@@ -18,7 +18,7 @@ compiled scheduling contract.
 Run from the package environment:
 
 ```sh
-julia --startup-file=no --threads=4 --project=. benchmark/native_position_scheduling.jl
+julia --startup-file=no --threads=4 --project=packages/ReactiveKernels benchmark/native_position_scheduling.jl
 ```
 
 The final Julia 1.10.12 run on x86-64 Linux passed **181 assertions**. These

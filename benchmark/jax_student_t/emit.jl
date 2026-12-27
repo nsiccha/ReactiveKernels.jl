@@ -4,7 +4,7 @@ using Test     # `jax_python.jl` records what it skips
 length(ARGS) == 1 || error("usage: emit.jl OUTPUT_DIRECTORY")
 const OUTPUT = abspath(only(ARGS))
 mkpath(OUTPUT)
-isdefined(@__MODULE__, :rk_jax_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "packages", "ReactiveKernelsJAX", "test", "jax_python.jl"))
+isdefined(@__MODULE__, :rk_jax_evaluate) || include(joinpath(@__DIR__, "..", "..", "packages", "ReactiveKernelsJAX", "test", "jax_python.jl"))
 const RK = ReactiveKernels
 const BASELINE = Ref(false)
 const SOURCES = Dict{String,String}()

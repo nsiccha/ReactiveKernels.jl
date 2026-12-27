@@ -13,7 +13,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
 import SpecialFunctions
 using SpecialFunctions: beta, logbeta, logabsbeta, logabsgamma, digamma
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 # Julia leaves the entries of a new array undefined, so every kernel writes
 # each entry it reads.
