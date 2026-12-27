@@ -411,6 +411,59 @@ end
     end
 end
 
+# A method added to a Julia function can change an input even when the
+# function's name has no bang. The first and third entries start equal,
+# but only the first entry changes before the row reads it.
+struct RowMark end
+@traceable Base.sum(::RowMark, x, y) = (x[1] += 1; y)
+
+@kernel marked_rows(x::Vector{Float64}, w::Vector{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        return [sum(RowMark(), x, 2.0) + x[i], x[i]]
+    end
+    basis = stack(rows; dims = 1)
+    result = basis * w
+end
+
+@kernel separate_entries(x::Vector{Float64}, w::Vector{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        return [sum(RowMark(), x, 2.0), x[i]]
+    end
+    basis = stack(rows; dims = 1)
+    result = basis * w
+end
+
+@kernel marked_groups(x::Vector{Float64}, w::Matrix{Float64}, groups::Vector{Int}) = begin
+    rows = plate(1:length(x)) do i
+        return [sum(RowMark(), x, 2.0) + x[i], x[i]]
+    end
+    basis = stack(rows; dims = 1)
+    result = vec(sum(basis .* w[groups, :]; dims = 2))
+end
+
+@testset "a write through a row argument keeps every row" begin
+    x, w = [1.0, 3.0, 1.0, 5.0], [2.0, 0.5]
+    for (spec, third) in ((marked_rows, 6.5), (separate_entries, 4.5))
+        expected = prepare(spec)(copy(x), w)
+        @test expected[3] == third
+        @test prepare(spec; bound = (; x = copy(x)))(w) == expected
+        for compact_rows in (true, false)
+            split = data_split(spec; data = :x, compact_rows)
+            @test :basis_compact ∉ split.prepared
+            input = copy(x)
+            @test natively(split, (input, w), (input,)) == expected
+        end
+    end
+    weights, groups = [2.0 0.5; 1.0 0.5], [1, 2, 1, 2]
+    expected = prepare(marked_groups)(copy(x), weights, groups)
+    @test expected[3] == 6.5
+    @test prepare(marked_groups; bound = (; x = copy(x), groups))(weights) == expected
+    split = data_split(marked_groups; data = (:x, :groups))
+    @test :basis_compact ∉ split.prepared
+    input = copy(x)
+    @test natively(split, (input, weights, groups), (input, groups)) == expected
+end
+
 @testset "reverse through the shared and grouped products" begin
     s = data_split(row_basis; data = (:x, :m, :groups), want = :score)
     make, score = prepare(s.data), prepare(s.varying)

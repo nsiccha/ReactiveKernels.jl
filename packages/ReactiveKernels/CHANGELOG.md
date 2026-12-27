@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.408
+
+- Fixed a wrong result in `data_split` and preparation with bound inputs.
+  When a row calls a method that may write into an argument, shared
+  products and grouped sums keep every row. This includes `@traceable`
+  methods added to Julia functions such as `sum`.
+
 ## 0.2.407
 
 - `data_split` and native preparation with bound inputs can compute a

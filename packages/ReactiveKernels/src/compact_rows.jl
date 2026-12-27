@@ -86,6 +86,18 @@ function (::_RowDots)(a, w, rows, groups)
     _row_dots(a, w, rows, groups, zero(promote_type(eltype(a), eltype(w))))
 end
 
+# Equal input rows can give different results if a call writes through
+# an argument. Check the entire body, even statements that do not mention
+# the row position. Both data splitting and binding use this test.
+function _row_may_write(r, memo)
+    r.effectful && return true
+    if r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}
+        body = r.op.kernel.plan
+        return !(body isa Plan) || any(cell -> _row_may_write(cell, memo), body.recipes)
+    end
+    _operation_may_store(r, memo)
+end
+
 # Collect all external columns that a plate's position selects. A nested
 # plate may capture the position, but cannot iterate over it or use its
 # numerical value. At a leaf every use must select a row of an input. An
@@ -346,6 +358,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
     held = union(Set(cid(v) for v in p.want), Set(cid(v) for v in keep), cells)
     ctx = _row_shape_context(p, types)
     sums = _gathered_sum_plan(p)
+    memo = _StoreMemo(; include_extensions = true)
     g = nothing
     tables = Dict{ValueId,Tuple{Value,Value}}()
     replacements = Dict{Int,Vector{Recipe}}()
@@ -363,6 +376,9 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
         id in data || continue
         definition = _row_definition(p, id, fixed, held, data, ctx)
         definition === nothing && continue
+        producer = definition.form.producer
+        _row_may_write(producer, memo) && continue
+        any(v -> _type_may_store(_bound_shape_type(ctx, v), memo), producer.inputs) && continue
         T = _bound_shape_type(ctx, a)
         _row_array(T) && T <: Matrix{<:AbstractFloat} || continue
         if grouped === nothing
