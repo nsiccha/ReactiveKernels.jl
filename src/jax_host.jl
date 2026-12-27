@@ -489,7 +489,10 @@ end
 # arrays the caller reads.
 function _host_note_names!(ctx::_JaxContext, source, names; live = ())
     _host_note_spelled!(ctx.host.spelled, source)
-    completed = _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live,
+    # NumPy gets a copy of an array that a record holds where it is written, so the caller lacks
+    # each store into one that it may read.
+    records = Symbol[n for n in live if haskey(ctx.locals, n) && _host_is_record(ctx.locals[n])]
+    completed = _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live, records,
         memo = _jax_written_arguments(ctx),
         followed = _jax_followed_stores!(ctx.mod))
     _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
@@ -1299,7 +1302,7 @@ function _host_check_names!(ctx::_JaxContext, s::Symbol, owned::Bool)
             ctx.locals[captured.part].code in h.safe && !_host_apart(ctx, a) && continue
         if haskey(ctx.locals, a.name) && !(a.name === _jax_caller_name(name) && s in h.unclear)
             owned && reader.code in h.safe && !_host_apart(ctx, a) && continue
-            if reader.code in h.params && !(reader.code in h.safe)
+            if reader.code in h.params && !(reader.code in h.safe) && !_host_is_record(reader)
                 _host_copying!(h, reader.code, :own)
                 continue
             end
@@ -1319,7 +1322,7 @@ function _host_check_elements!(ctx::_JaxContext, s::Symbol)
         code = ctx.locals[a.name].code
         code in h.params || continue
         _any_of(((l, _),) -> _jax_link_apart(ctx, l, true), a.missed.steps) && continue
-        code in h.deep || (_host_copying!(h, code, :deep); continue)
+        code in h.deep || _host_is_record(ctx.locals[a.name]) || (_host_copying!(h, code, :deep); continue)
         a.name === _jax_caller_name(s) && _host_some_paths_error(ctx, s, a.missed.site)
         _jax_error("`", a.missed.site, "` writes into an array that the argument `", a.name, "` holds too. ",
                    "NumPy keeps the two apart here, so this has no host translation", _jax_where(ctx))
@@ -4020,41 +4023,10 @@ function _host_given_functions(ctx::_JaxContext, names::Vector{Symbol}, args::Ve
     names, args
 end
 
-# `f(o.v)`, where `f` writes into its argument and `o` is a record that this function was given.
-# The caller may read `o.v` afterwards, and nothing here tells it of the store. `s` is the name
-# of the array in this frame, `value for argument` of the call.
+# Whether `v` is a record, or a vector of records: the arrays in it are not the host's to write.
 _host_is_record(v::_PyVal) = !_jax_translation_only(v) && v.T isa Type && v.T !== Union{} && _host_is_record(v.T)
 _host_is_record(@nospecialize(T::Type)) = T <: AbstractArray ? isconcretetype(eltype(T)) && _host_is_record(eltype(T)) :
     isstructtype(T) && !(T <: Union{AbstractDict,AbstractSet,Number,AbstractString,Nothing,Function,Type})
-function _host_check_lent!(ctx::_JaxContext, f, s::Symbol)
-    ex, h = _host_shown(ctx, s), ctx.host
-    ex isa Expr || return
-    lent(code) = code in h.params || _any_of(((a, b),) -> a == code && b in h.params, h.shares)
-    for root in _host_whole_names!(Symbol[], ex, head -> _jax_call_callee(ctx, head))
-        haskey(ctx.locals, root) && _host_is_record(ctx.locals[root]) && lent(ctx.locals[root].code) || continue
-        _jax_error("the helper `", f, "` writes its argument `", ex, "` in place, which may be an array of a record that this ",
-                   "function was given (`", root, "`). This has no host translation: the caller may read the array afterwards ",
-                   "(give the function the array itself)", _jax_where(ctx))
-    end
-end
-# The names that have the array `ex`, a part of it or what holds it: `o` of `view(o.v, 1:2)`.
-function _host_whole_names!(names, ex, callee)
-    ex isa Symbol && return push!(names, ex)
-    ex isa Expr || return names
-    if ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
-        _host_whole_names!(names, ex.args[1], callee)
-    elseif ex.head === :ref
-        _any_of(_jax_written_slice, ex.args[2:end]) || _host_whole_names!(names, ex.args[1], callee)
-    elseif ex.head in (:if, :elseif)
-        _each(a -> _host_whole_names!(names, a, callee), ex.args[2:end])
-    elseif ex.head in (:block, :macrocall)
-        isempty(ex.args) || _host_whole_names!(names, Meta.isexpr(ex.args[end], :ref) && ex.head === :macrocall ? ex.args[end].args[1] : ex.args[end], callee)
-    elseif ex.head === :call && length(ex.args) > 1
-        f = callee(ex.args[1])
-        _any_of(g -> g === f, (view, vec, reshape, identity, float, transpose, adjoint, +)) && _host_whole_names!(names, ex.args[2], callee)
-    end
-    names
-end
 # The caller's side of a helper that writes argument `v` in place (`kind`:
 # `:own` by index, `:deep` its elements by index, `:list` grown, `:deep_list` both): a local is
 # made the caller's own (a list, to grow) and passed itself, so the write
@@ -4065,7 +4037,6 @@ function _host_mutable_argument!(ctx::_JaxContext, f, v::_PyVal, kind::Symbol)
         _jax_translation_only(l) && continue
         l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code ||
             continue
-        _host_check_lent!(ctx, f, s)
         _host_check_call!(ctx, s, l.code in ctx.host.safe && (!(kind in (:list, :deep_list)) || l.code in ctx.host.lists) &&
                                   (!(kind in (:deep, :deep_list)) || l.code in ctx.host.deep))
         if kind in (:list, :deep_list)

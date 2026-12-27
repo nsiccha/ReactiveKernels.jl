@@ -131,8 +131,12 @@ are recorded in the git history only.
   where the source does not show that `w` is a view: where a condition chooses `w`, where it
   comes out of a tuple, a record or a list, and where it is the argument of a function.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: a function that is given a record
-  and writes into an array of it through another function, `f(o) = g!(o.v)`, left `o.v` of the
-  caller as it was. This is a `JAXEmissionError` now. Give the function the array itself.
+  and writes into an array of it, `f(o) = g!(o.v)` or `w = o.v; w[1] = 0.0`, left `o.v` of the
+  caller as it was. This is a `JAXEmissionError` now, also where the caller does not read `o.v`
+  again. Give the function the array itself.
+- **Fixed, wrong results** of `jax_source`: after `w = v |> vec` or another function that gives
+  back its argument, and after `w = parent(view(v, 1:2))`, a store into `w` did not reach `v`.
+  It does now, or the program is refused with a `JAXEmissionError`.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
   is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop. So is

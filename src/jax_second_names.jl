@@ -244,6 +244,8 @@ mutable struct _JaxNamesPass
     arguments::Set{Symbol}
     # Whether the caller sees the stores of `lent`.
     lend::Bool
+    # The names of `live` that are records whose arrays the caller reads, too.
+    records::Set{Symbol}
     # The names stored through so far, and the expressions that read an argument
     # before a later one writes into it.
     stored::Vector{Symbol}
@@ -286,7 +288,7 @@ _JaxNamesPass(callee, memo, live, names, symbols, source; added = IdDict{Any,Any
               writers = _jax_local_writers(source, callee, memo),
               links = _JaxLink[], back = live, shared = IdDict{Any,_JaxShared}(),
               functions = Dict{Symbol,Vector{Any}}(),
-              hidden = Set{Symbol}(), holders = Set{Symbol}(), renamed = Set{Symbol}(), lend = true,
+              hidden = Set{Symbol}(), holders = Set{Symbol}(), renamed = Set{Symbol}(), lend = true, records = (),
               values = Ref{Any}(nothing), indexed = IdDict{Any,Any}(), reached = nothing) =
     _JaxNamesPass(callee, _field(Dict{Tuple{Any,Int},Bool}, memo), _symbol_set(live), _symbol_set(names),
                   _field(Set{Symbol}, symbols),
@@ -300,7 +302,7 @@ _JaxNamesPass(callee, memo, live, names, symbols, source; added = IdDict{Any,Any
                   _field(Dict{Symbol,Vector{Any}}, functions),
                   Set{Tuple{Any,Symbol}}(), _field(Set{Symbol}, hidden), _field(Set{Symbol}, holders),
                   Dict{Tuple{Any,Symbol},Vector{_JaxUnseen}}(),
-                  Set{Tuple{Any,Symbol,Bool}}(), _field(Set{Symbol}, renamed), _symbol_set(names), _field(Bool, lend),
+                  Set{Tuple{Any,Symbol,Bool}}(), _field(Set{Symbol}, renamed), _symbol_set(names), _field(Bool, lend), _symbol_set(records),
                   Symbol[], Symbol[], nothing, Set{_AnyKey}(), Dict{_AnyKey,Vector{_JaxMissed}}(), IdDict{Any,Bool}(), IdDict{Any,Bool}(),
                   Symbol[names...], source, _field(Base.RefValue{Any}, values), _field(Vector{_JaxLink}, links),
                   Tuple{Any,Vector{Symbol}}[], Set{Symbol}(),
@@ -321,7 +323,8 @@ _jax_followed_stores!(mod) = get!(() -> IdDict{Any,Any}(), mod.helper_names, :fo
 # are read after `source`. `links` are what `names` share where `source` starts;
 # of the stores that a name of `live` lacks through those, only the names `back`
 # take them at its end. `holders` are the names whose values hold functions, and
-# `lend` says that the caller sees what a function that it gave wrote.
+# `lend` says that the caller sees what a function that it gave wrote, and `records` which names
+# of `live` are records whose arrays the caller may read: the host copies those (`_host_note_names!`).
 # `reached` takes the steps to the entries of `names` that `source` stores.
 # `h(a)` of `h(a; b = a)` gives `h` one array under two names, as `h(a; b = a)` does. The
 # calls with the defaults that share an argument, or another keyword, where `h` may write.
@@ -456,7 +459,7 @@ end
 function _jax_complete_writes(source, names, callee; live = (),
                               memo = Dict{Tuple{Any,Int},Bool}(),
                               followed = IdDict{Any,Any}(),
-                              writers = nothing, holders = (), lend = true,
+                              writers = nothing, holders = (), lend = true, records = (),
                               returned = _AnyTable(), links = _JaxLink[], back = live, reached = nothing)
     source isa Expr || return source
     symbols = _jax_all_symbols!(_symbol_set(names), source)
@@ -479,7 +482,7 @@ function _jax_complete_writes(source, names, callee; live = (),
     shared = IdDict{Any,_JaxShared}()
     noted() = reached === nothing ? nothing : Dict{Symbol,Set{Any}}()
     w = _JaxNamesPass(callee, memo, live, names, symbols, source; followed, returned, writers, links, back, shared,
-                      hidden, holders, renamed, lend, reached = noted())
+                      hidden, holders, renamed, lend, records, reached = noted())
     while true
         _jax_names_statement!(w, source, true)
         _jax_names_end!(w)
@@ -488,19 +491,19 @@ function _jax_complete_writes(source, names, callee; live = (),
             ordered === source && _jax_error("`", first(keys(w.unordered)), "` writes into an array that another argument of it ",
                                              "reads: give the arguments names first")
             return _jax_complete_writes(ordered, names, inner; live, memo, followed,
-                                        writers = given_writers, holders, lend, returned, links, back, reached)
+                                        writers = given_writers, holders, lend, records, returned, links, back, reached)
         end
         isempty(w.given) && break
         # The added stores are walked too: they may need others.
         w = _JaxNamesPass(callee, memo, live, names, symbols, source; followed, w.added, w.used, w.values,
                           w.counters, w.counted, w.sites, w.returned, w.writers, links, back, shared,
-                          hidden, holders, renamed, lend, w.indexed, reached = noted())
+                          hidden, holders, renamed, lend, records, w.indexed, reached = noted())
     end
     _jax_rebinding_sites!(w)
     if !isempty(w.rebinding)
         apart = _jax_with_value_first(source, w.rebinding, symbols)
         apart === source || return _jax_complete_writes(apart, names, inner; live, memo, followed,
-                                                        writers = given_writers, holders, lend, returned, links, back, reached)
+                                                        writers = given_writers, holders, lend, records, returned, links, back, reached)
     end
     reached === nothing || _each(names) do n
         # Where a branch gives an argument another array, a store may be into either.
@@ -1108,9 +1111,10 @@ function _jax_names_end!(w)
         # A field of an argument is often scratch memory its caller never
         # reads; whether it does is not known here. `a[1]` may be a row.
         for name in (n, _jax_caller_name(n))
-            w.lend && filter!(m -> !((m.site, m.written) in w.lent), get(w.state.missed, name, _JaxMissed[]))
+            lend = w.lend && !(n in w.records)
+            lend && filter!(m -> !((m.site, m.written) in w.lent), get(w.state.missed, name, _JaxMissed[]))
             # What a local function writes counts all the same (`_jax_written_names`).
-            _jax_names_value!(w, name, w.lend ? _JAX_NO_FIELD : nothing, n in w.back)
+            _jax_names_value!(w, name, lend ? _JAX_NO_FIELD : nothing, n in w.back)
         end
     end
 end
@@ -4709,6 +4713,7 @@ function _jax_names_view(w::_JaxNamesPass, ex)
         return found
     elseif head === :call && length(ex.args) >= 2
         f = w.callee(ex.args[1])
+        f === (|>) && length(ex.args) == 3 && return _jax_names_view(w, Expr(:call, ex.args[3], ex.args[2]))
         any(g -> g === f, (view, transpose, adjoint)) && return true
         (any(g -> g === f, (vec, reshape, identity, float)) || f === (+) && length(ex.args) == 2) && return _jax_names_view(w, ex.args[2])
         f === nothing || _jax_returned_arguments!(w.returned, f, w.memo)
@@ -5042,7 +5047,9 @@ function _jax_names_links(w::_JaxNamesPass, name::Symbol, ex)
         return f isa _JaxLambda ? _jax_given_function_links(w, name, f, ex) : _JaxLink[]
     elseif head === :call && length(ex.args) >= 2
         f, a, rest = w.callee(ex.args[1]), ex.args[2], ex.args[3:end]
-        if f === dropdims
+        if f === (|>) && length(rest) == 1
+            return _jax_names_links(w, name, Expr(:call, only(rest), a))
+        elseif f === dropdims
             given = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
             return length(given) == 1 ? link(:shape, only(given), Any[]) : _JaxLink[]
         elseif f === map && !isempty(rest)
@@ -5102,7 +5109,7 @@ function _jax_names_links(w::_JaxNamesPass, name::Symbol, ex)
             end
             entry = i isa QuoteNode ? Expr(:., list, i) : Expr(:ref, list, (Meta.isexpr(i, :tuple) ? i.args : Any[i])...)
             return map(_jax_unsure, _JaxLink[_jax_names_links(w, name, entry); _jax_names_links(w, name, instead)])
-        elseif _any_of(g -> g === f, _JAX_WRAPPERS)
+        elseif f === parent || _any_of(g -> g === f, _JAX_WRAPPERS)
             return link(:other, a, Any[], nothing; sure = false)
         elseif f === something || f === coalesce
             # The first that is there.

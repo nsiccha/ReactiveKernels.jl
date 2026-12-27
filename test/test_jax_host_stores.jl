@@ -1111,12 +1111,22 @@ end
     @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total, data = (:x,))
 end
 
+# A copy of an array of a record is the function's own, and so is what a pipe makes anew.
+@traceable copies_the_array(o) = begin w = copy(o.v); first_as_nine!(w) + w[1] + o.v[1] end
+@traceable names_a_new_array(o) = begin (; v) = o; v = 2 .* v; v[1] = 9.0; v[1] + v[2] + o.v[1] end
+@traceable reads_the_array(o) = begin w = o.v; s = 0.0; for i in eachindex(w); s += w[i]; end; s end
+@traceable copied_out_of_a_record(x) = begin o = (; v = 2 .* x); copies_the_array(o) + 10o.v[1] end
+@traceable renamed_out_of_a_record(x) = begin o = (; v = 2 .* x); names_a_new_array(o) + 10o.v[1] end
+@traceable read_out_of_a_record(x) = begin o = (; v = 2 .* x); reads_the_array(o) + 10o.v[1] end
+@traceable piped_to_a_copy(x) = begin v = 2 .* x; (v |> copy |> first_as_nine!) + 10v[1] end
+@traceable piped_to_a_function(x) = begin v = 2 .* x; (v |> first_as_nine!) + 10v[1] end
 # A list literal holds the arrays themselves, so a store reaches the other names of each.
 @testset "stores that reach the arrays of a list" begin
     rk_jax_test_cases([host_case(f) for f in (
         replaced_by_another_name, row_twice_beside, row_filled_twice, row_put_later, row_put_in_an_arm, rows_in_two_lists,
         row_appended, rows_joined, rows_collected, record_put, filled_by_name, sorted_in_rows, sorted_in_rows_by_a_helper,
-        written_by_a_local_function, written_by_an_earlier_local_function, written_after_a_scope)])
+        written_by_a_local_function, written_by_an_earlier_local_function, written_after_a_scope,
+        copied_out_of_a_record, renamed_out_of_a_record, read_out_of_a_record, piped_to_a_copy, piped_to_a_function)])
 end
 
 # `Ref(v)` gives each call of `f` the whole array, as the call before left it. The JAX functions
@@ -1167,6 +1177,30 @@ end
 @traceable vector_of_a_record(x) = begin o = (; v = 2 .* x); into_the_vector_of_a_record(o) + 10o.v[1] end
 @traceable view_of_a_record(x) = begin o = (; v = 2 .* x); into_a_view_of_a_record(o) + 10o.v[1] end
 @traceable either_of_a_record(x) = begin o = (; v = 2 .* x, w = 3 .* x); into_one_of_two(o, x[1]) + 10o.v[1] end
+# The caller reads the array of the record after the call, whatever the function calls it.
+@traceable a_name_of_its_array(o) = begin w = o.v; w[1] = 9.0; w[2] end
+@traceable viewed_by_a_macro(o) = @views first_as_nine!(o.v[1:2])
+@traceable a_field_by_its_name(o) = first_as_nine!(getfield(o, :v))
+@traceable with_its_type(o) = first_as_nine!(o.v::Vector{Float64})
+@traceable an_early_return(o) = begin first_as_nine!(o.v); return 1.0 end
+@traceable either_record(o, p, c) = begin q = c > 0 ? o : p; first_as_nine!(q.v) end
+@traceable each_of_the_rows(o) = begin s = 0.0; for r in o.rows; s += first_as_nine!(r); end; s end
+@traceable first_of_the_rows(o) = first_as_nine!(first(o.rows))
+@traceable a_given_function(o, f) = begin w = o.v; f(w) end
+@traceable array_named(x) = begin o = (; v = 2 .* x); a_name_of_its_array(o) + 10o.v[1] end
+@traceable array_viewed_by_a_macro(x) = begin o = (; v = 2 .* x); viewed_by_a_macro(o) + 10o.v[1] end
+@traceable array_by_the_name_of_its_field(x) = begin o = (; v = 2 .* x); a_field_by_its_name(o) + 10o.v[1] end
+@traceable array_with_its_type(x) = begin o = (; v = 2 .* x); with_its_type(o) + 10o.v[1] end
+@traceable array_before_a_return(x) = begin o = (; v = 2 .* x); an_early_return(o) + 10o.v[1] end
+@traceable array_of_either_record(x) = begin o = (; v = 2 .* x); p = (; v = 3 .* x); either_record(o, p, x[1]) + 10o.v[1] end
+@traceable rows_in_a_loop(x) = begin o = (; rows = [2 .* x, 3 .* x]); each_of_the_rows(o) + 10o.rows[1][1] + 100o.rows[2][1] end
+@traceable first_row_of_a_record(x) = begin o = (; rows = [2 .* x, 3 .* x]); first_of_the_rows(o) + 10o.rows[1][1] end
+@traceable array_for_a_given_function(x) = begin o = (; v = 2 .* x); a_given_function(o, q -> (q[1] = 9.0; q[2])) + 10o.v[1] end
+# `v |> f` is `f(v)`, and `parent(view(v, i))` is `v`.
+@traceable piped_to_identity(x) = begin v = 2 .* x; first_as_nine!(v |> identity) + 10v[1] end
+@traceable piped_to_a_view(x) = begin v = 2 .* x; first_as_nine!(v |> q -> view(q, 1:2)) + 10v[1] end
+@traceable name_of_a_piped_array(x) = begin v = 2 .* x; w = v |> vec; w[1] = 9.0; v[1] + 10w[2] end
+@traceable parent_of_a_view(x) = begin v = 2 .* x; first_as_nine!(parent(view(v, 1:2))) + 10v[1] end
 # `jnp.vectorize` gave the local function the numbers of a row, one by one.
 @traceable rows_written_by_a_local_function(x) = begin rows = [2 .* x, 3 .* x]; f = q -> (q[1] = 9.0; q[2]); y = f.(rows); y[1] + 10y[2] end
 @traceable rows_piped_to_a_local_function(x) = begin rows = [2 .* x, 3 .* x]; f = q -> (q[1] = 9.0; q[2]); y = rows .|> f; y[1] + 10y[2] end
@@ -1181,7 +1215,9 @@ end
 @traceable plus_that_a_helper_gives(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = plus_of_the_view(w); end; w[4] end
 @testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row, looped_over_an_entry, read_beside_a_dotted_call,
         record_written_by_a_helper, tuple_written_by_a_helper, records_written_in_a_broadcast, named_record, vector_of_a_record,
-        view_of_a_record, either_of_a_record, rows_written_by_a_local_function, rows_piped_to_a_local_function,
+        view_of_a_record, either_of_a_record, array_named, array_viewed_by_a_macro, array_by_the_name_of_its_field,
+        array_with_its_type, array_before_a_return, array_of_either_record, rows_in_a_loop, first_row_of_a_record,
+        array_for_a_given_function, piped_to_identity, piped_to_a_view, name_of_a_piped_array, parent_of_a_view, rows_written_by_a_local_function, rows_piped_to_a_local_function,
         either_for_the_next_pass, plus_of_a_view, plus_of_a_named_view, plus_in_a_loop, plus_that_a_helper_gives)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, x::V) = begin
         q = $f(x)
