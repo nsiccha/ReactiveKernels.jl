@@ -695,8 +695,10 @@ end
     @test sum(ours) / sets <= sum(others) / sets + 0.1
     # From one draw of 3,000 sets to the next the mark moves by about 0.05.
     @test mark(ours) <= 1.4
-    # Not so on Julia 1.12: 0.997 for ours and 0.746 for Enzyme's. Both are better there than before, and Enzyme's more so.
-    # Skipped and not marked as broken, as another draw can come out the other way.
+    # Which of the two marks is lower depends on the processor and on the Julia version, and another processor gives other
+    # numbers. For these sets, ours and that of Enzyme 0.13.233: 1.001 and 1.728 on `znver5` with Julia 1.10.12, 1.001 and
+    # 1.026 on `znver5` with 1.12.7, 0.997 and 0.746 on `icelake-server` with 1.12.7.
+    # Skipped and not marked as broken, as it holds on the one processor and not on the other.
     @test mark(ours) <= mark(others) + 0.2 skip = VERSION >= v"1.12-"
 end
 

@@ -55,8 +55,12 @@
   with 100 and 47 % less with 10,000. The last digits of such a slope can change.
   With 100, 1,000 and 100,000 rows its mean error is 0.43, 0.53 and 0.74 `eps`, and 99 %
   of the cases are below 1.3, 1.7 and 2.0. It was 0.43, 0.53 and 0.81 before, and
-  Enzyme's is 0.40, 0.49 and 4.9. That is with Julia 1.10. With 1.12 and 100 rows, 99 % of the
-  cases are below about 1.0, and Enzyme's below about 0.75.
+  Enzyme's is 0.40, 0.49 and 4.9. That is with Julia 1.10, on a processor that was not noted.
+  Another processor gives other numbers, and which of the two is closer depends on the processor
+  and on the Julia version. For the same 3,000 sets of 100 rows, 99 % of the cases are below about
+  1.00 here and 1.73 with Enzyme 0.13.233 on an AMD Ryzen 9 9950X with Julia 1.10.12, about 1.00
+  and 1.03 on that processor with Julia 1.12.7, and about 1.00 and 0.75 on an Intel Ice Lake
+  server with Julia 1.12.7.
 - The value beside the gradient can differ from the kernel's own value in the last digits
   where it is a bare `sum(x)`, as in `lp = sum(x)`: it is now added up in the loop over the
   entries, the kernel's own value after that loop. From how many numbers on they can differ,
