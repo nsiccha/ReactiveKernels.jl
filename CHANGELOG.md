@@ -31,6 +31,9 @@ are recorded in the git history only.
   From the second pass on, a cell read entries that the same step had already written. The
   kernel itself, and the gradient of one that is not prepared with `prepare_nonallocating`,
   were right. Where a step still reads the old array in this way, it now makes a new one.
+  On Julia 1.12, registered Enzyme (0.13.233) still gives a wrong value and gradient for such a
+  loop. It does so for the same loop in plain Julia, too. Julia 1.10 and Enzyme's `dogfood`
+  line give the right ones.
 
 ## 0.2.398
 

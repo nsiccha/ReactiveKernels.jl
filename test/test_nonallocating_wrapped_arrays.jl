@@ -140,6 +140,10 @@ end
 @kernel transposed_loss(x::Matrix{Float64}, w::Matrix{Float64}, n::Int, p::Vector{Int}) = begin
     total::Float64 = sum(w .* transposed(x, n))
 end
+# Where such a step makes its new array in one pass and fills the old one in another, registered
+# Enzyme gives a wrong value and gradient on Julia 1.12, also for a plain Julia loop without
+# ReactiveKernels. Enzyme's `dogfood` line gives the right ones.
+const WRONG_IN_ENZYME = v"1.12" <= VERSION < v"1.13" && !isdefined(Enzyme, :has_dogfood_repair)
 @testset "the gradient of a loop that reads its array in another order: $(name)" for (name, spec, p, once) in (
         ("an array type of the user", turned_loss, [1, 2, 3], reverse), ("a view", viewed_loss, [1, 2, 3], reverse),
         ("a gather", gathered_loss, [2, 3, 1], x -> x[[2, 3, 1]]), ("a whole array in each cell", captured_loss, [1, 2, 3], reverse),
@@ -153,7 +157,8 @@ end
         ad, gradient = prepare_ad(program, REV, x, w, 2, p; active), zero(x)
         for n in (2, 1, 3, 4, 2)
             value, = ad_value_and_gradient!(ad, gradient, x, w, n, p)
-            @test value ≈ sum(w .* (after(x, n) .+ n)) && gradient ≈ slope(n)
+            known = WRONG_IN_ENZYME && active === :x && n > 1 && !(spec in (captured_loss, rows_loss))
+            @test value ≈ sum(w .* (after(x, n) .+ n)) && gradient ≈ slope(n) broken = known
         end
     end
 end
