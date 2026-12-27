@@ -2209,10 +2209,13 @@ function _cpp_return!(ctx, value)
     nothing
 end
 # Whether `ex` is a statement that only runs: it leaves the body or loop, or
-# assigns or lengthens a vector. `a && ex` then is `if a; ex; end`, not a Boolean.
+# assigns or lengthens a vector, or is a block that ends in such a statement, as a
+# `break` of nested loops is (`_nest_breaks`). `a && ex` then is `if a; ex; end`, not a
+# Boolean.
 _cpp_only_runs(ex) = _cpp_transparent_macro(ex) ? _cpp_only_runs(ex.args[end]) :
     ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :(+=), :(-=), :(*=), :(/=)) ||
-    _cpp_is_push(ex) || ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]))
+    _cpp_is_push(ex) || ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]) ||
+    ex.head === :block && !isempty(ex.args) && _cpp_only_runs(ex.args[end]))
 # Macros that change no value the translation computes: `@inbounds` and
 # `@boundscheck` decide only whether Julia checks indices, which the
 # translation always checks, and `@simd` lets Julia reorder a loop's

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.400
+## 0.2.402
 
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
@@ -88,6 +88,19 @@ are recorded in the git history only.
   sums over plates and of methods, which it then compiled again.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.6.
+
+## 0.2.401
+
+- `wgsl_source` and the device form of a method accept a derivative rule whose only array has the
+  type of its entries in a variable, as in `T[a, b]` with `T = eltype(x)`. Since 0.2.393 they
+  accept such an array in a kernel or a `@traceable` function, but still refused such a rule.
+
+## 0.2.400
+
+- **Fixed:** in the C++ and JAX of nested loops, a body that assigns an outer loop's variable
+  begins with what an inner loop's range assigned to it, as in
+  `for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end`. It began with what the
+  loop had bound, which gave a wrong value.
 
 ## 0.2.399
 

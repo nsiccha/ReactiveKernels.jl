@@ -1668,6 +1668,8 @@ using Test
 import ReactiveKernels as RK
 using ReactiveKernels: @kernel, plate
 
+include("flatppl_target.jl")
+
 @kernel literal(z, x, groups) = begin
     y = plate(z, groups) do u, g
         exp(u) .+ 0.0 .* x[g]
@@ -1740,7 +1742,13 @@ emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
     @test_throws "different cell layouts" emit(paired, (; x, groups, other=reverse(groups)))
     @test_throws "lazy branch" emit(guarded, (; x, groups, w=-1.0))
     @test_throws ArgumentError emit(weighted, (; d..., w=z))
-    @test_throws ArgumentError emit(weighted, (; d..., w=1))
+    # An integer that all cells share scales their entries as Julia does.
+    for w in (1, -2, 0), g in (groups, [[4,4,2],[6]])
+        inputs = (; z=z[1:length(g)], x, groups=g, w)
+        packed = (; inputs..., groups=RK.flatppl_segments(g))
+        @test evaluate(emit(weighted, inputs), packed) ≈ reduce(vcat, RK.prepare(weighted; want=:y)(values(inputs)...))
+        @test evaluate(emit(totals, inputs), packed) ≈ RK.prepare(totals; want=:y)(values(inputs)...)
+    end
     @test_throws ArgumentError emit(weighted, (; d..., z=[1.,2.]))
     @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],Int[],[1]]))
     @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],[7],[1]]))
@@ -5760,6 +5768,7 @@ Base.convert(::Type{Slope}, x::Real) = Slope(x)
 Base.:+(a::Slope, b::Slope) = Slope(a.value + b.value, a.slope + b.slope)
 Base.:-(a::Slope, b::Slope) = Slope(a.value - b.value, a.slope - b.slope)
 Base.:*(a::Slope, b::Slope) = Slope(a.value * b.value, a.slope * b.value + a.value * b.slope)
+Base.:/(a::Slope, b::Slope) = Slope(a.value / b.value, (a.slope - a.value / b.value * b.slope) / b.value)
 Base.:-(a::Slope) = Slope(-a.value, -a.slope)
 Base.exp(a::Slope) = Slope(exp(a.value), exp(a.value) * a.slope)
 Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
@@ -6748,6 +6757,152 @@ end
     @kernel negative_matrix(m::M) = y = -m
     @test_throws "no recorded source for -" emit(negative_counts, (; i=[1, 2]))
     @test_throws "no recorded source for -" emit(negative_matrix, (; m=ones(2, 2)))
+end
+
+@kernel vector_times(x::V, a::Float64) = y = x * a
+@kernel times_vector(x::V, a::Float64) = y = a * x
+@kernel vector_over(x::V, a::Float64) = y = x / a
+@kernel vector_twice(x::V) = y = 2 * x
+@kernel vector_times_count(x::V, n::Int) = y = x * n
+@kernel vector_over_count(x::V, n::Int) = y = x / n
+@kernel scaled_twice(x::V, a::Float64) = y = 0.5 * x * a / 3
+scaled_total(v, a) = sum(v * a) + sum(a * v) + sum(v / a)
+standardized(v, a, b) = (v .- a) / b
+@kernel standardized_vector(x::V, a::Float64, b::Float64) = y = standardized(x, a, b)
+@kernel rows_scaled(m::M, a::Float64) = begin
+    y = plate(eachrow(m)) do r
+        scaled_total(r, a)
+    end
+end
+@kernel cells_scaled(x::V, cells::Vector{Vector{Int}}, b::V) = begin
+    y = plate(cells, b) do i, a
+        v = x[i]
+        sum(v * a) + sum(a * v) + sum(v / a)
+    end
+end
+@kernel shared_scaled(x::V, b::V) = begin
+    y = plate(b) do a
+        sum(x .* a)
+    end
+end
+@kernel shared_times(x::V, b::V) = begin
+    y = plate(b) do a
+        sum(x * a)
+    end
+end
+@kernel integers_first(x::V, n::Int) = y = 2 * n * x
+@kernel integers_first_in_arm(x::V, n::Int) = y = x[1] > 0 ? 2 * n * x : x
+@kernel integers_first_scalar(x::V, n::Int) = y = x[1] > 0 ? 2 * n * x[1] : x[1]
+@kernel single_first(x::V, n::Int) = y = 0.1f0 * n * x
+@kernel single_first_scalar(x::V, n::Int) = y = 0.1f0 * n * x[1]
+@kernel single_twice(x::V, n::Int) = y = 1f30 * 1f30 * x
+struct Scaled
+    w::V
+    s::Float64
+end
+whole_times(p, y) = p.w * y
+whole_dotted(p, y) = p.w .* y
+whole_vector(p, y) = p.w
+whole_number(p, y) = p.s
+whole_sum(p, y) = sum(p.w) * y + p.s
+@kernel record_times(p::Scaled, b::V) = y = whole_times.(Ref(p), b)
+@kernel record_dotted(p::Scaled, b::V) = y = whole_dotted.(Ref(p), b)
+@kernel record_vector(p::Scaled, b::V) = y = whole_vector.(Ref(p), b)
+@kernel record_number(p::Scaled, b::V) = y = whole_number.(Ref(p), b)
+@kernel record_sum(p::Scaled, b::V) = y = whole_sum.(Ref(p), b)
+@kernel over_in_arm(x::V, a::Float64, flag::Bool) = y = flag ? sum(x / a) + sum(log.(x) * a) : x[1] + a
+@kernel integer_beside(cells::Vector{V}, n::Int) = begin
+    y = plate(cells) do v
+        sum(1 .- v .* v) + sum(2 * v) + sum(v ./ n) + sum(n .- v)
+    end
+end
+@kernel integer_each(x::V, cells::Vector{Vector{Int}}, ns::Vector{Int}) = begin
+    y = plate(cells, ns) do i, n
+        v = x[i]
+        sum(1 .- v .* v) + sum(n .- v) + sum(v * n) + sum(v / 2)
+    end
+end
+@kernel cells_unaligned(cells::Vector{V}, others::Vector{V}) = begin
+    y = plate(cells, others) do v, w
+        sum(1 .- v .* w)
+    end
+end
+
+@testset "A whole real vector times or over a number" begin
+    same(k, f, ds...) = @test allequal(check(k, f, d).text for d in ds)
+    lengths(rest...) = map(x -> merge((; x), rest...), ([0.4, -1.3, 0.0], [2.5], sin.(1.0:60)))
+    # The call is the dotted one.
+    for (k, f) in ((vector_times, (x, a) -> x * a), (times_vector, (x, a) -> a * x), (vector_over, (x, a) -> x / a),
+                   (scaled_twice, (x, a) -> 0.5 * x * a / 3))
+        same(k, f, lengths((; a=-1.7))...)
+    end
+    same(vector_twice, x -> 2 * x, lengths((;))...)
+    same(vector_times_count, (x, n) -> x * n, lengths((; n=3))...)
+    same(vector_over_count, (x, n) -> x / n, lengths((; n=3))...)
+    same(standardized_vector, standardized, lengths((; a=0.3, b=1.9))...)
+    # Zero, infinity and NaN are the ones of Julia.
+    for k in (vector_times, times_vector, vector_over), a in (0.0, -2.0, Inf)
+        d = (; x=[0.0, -0.0, Inf, -Inf, NaN], a)
+        @test isequal(evaluate(emit(k, d), d), native(k, d))
+    end
+    same(rows_scaled, (m, a) -> map(r -> scaled_total(r, a), eachrow(m)),
+         (; m=[0.1 0.2; 0.4 -0.5], a=1.7), (; m=sin.(reshape(1.0:21, 7, 3)), a=1.7))
+    same(cells_scaled, (x, cells, b) -> [scaled_total(x[i], a) for (i, a) in zip(cells, b)],
+         (; x=[0.1, 0.2, 0.7], cells=[[1, 3], [2]], b=[0.4, -1.1]),
+         (; x=sin.(1.0:30), cells=[collect(1:5), [2, 2], collect(3:30)], b=[0.4, -1.1, 2.0]))
+    # A vector that all cells share, with as many entries as there are cells and with more.
+    for d in ((; x=[0.4, -1.3], b=[0.7, 2.0]), (; x=[0.4, -1.3, 0.2], b=[0.7, 2.0]))
+        dotted = try emit(shared_scaled, d) catch e; e end
+        if dotted isa Exception
+            @test_throws typeof(dotted) emit(shared_times, d)
+        else
+            check(shared_times, (x, b) -> [sum(x * a) for a in b], d)
+        end
+    end
+    # An integer beside the vector of a cell, with cells of one length, of several and of none.
+    beside(v, n) = sum(1 .- v .* v) + sum(2 * v) + sum(v ./ n) + sum(n .- v)
+    each_cell(cells, n) = [beside(v, n) for v in cells]
+    same(integer_beside, each_cell, (; cells=[[0.2], [0.6, 0.8]], n=3), (; cells=[[0.2, -0.1, 0.4], [0.7], sin.(1.0:9)], n=2))
+    check(integer_beside, each_cell, (; cells=[[0.2, 0.3], [0.6, 0.8]], n=3))
+    check(integer_beside, each_cell, (; cells=[[0.2], Float64[], [0.6, 0.8]], n=3))
+    each(x, cells, ns) = [(v = x[i]; sum(1 .- v .* v) + sum(n .- v) + sum(v * n) + sum(v / 2)) for (i, n) in zip(cells, ns)]
+    for cells in ([[1, 3], [2, 2]], [[1, 3], [2]], [[1, 2, 3], [2], [3]])
+        check(integer_each, each, (; x=[0.1, -0.2, 0.7], cells, ns=[3, -1, 2][1:length(cells)]))
+    end
+    @test_throws ArgumentError emit(cells_unaligned, (; cells=[[0.2, 0.3], [0.6, 0.8]], others=[[0.2], [0.6, 0.8]]))
+    # The arm that is not taken leaves no NaN in a slope.
+    for d in ((; x=[0.4, 1.3], a=0.7, flag=true), (; x=[-0.4, 1.3], a=0.0, flag=false))
+        check(over_in_arm, (x, a, flag) -> flag ? sum(x / a) + sum(log.(x) * a) : x[1] + a, d)
+    end
+    # An integer that divides has to be positive, in the dotted call too.
+    @test_throws ArgumentError emit(vector_over_count, (; x=[1.0, 2.0], n=-2))
+    # Julia multiplies from the left. Integers come first as integers, which do not become reals
+    # where they overflow, and single precision is not translated.
+    for k in (integers_first, integers_first_in_arm, integers_first_scalar), n in (3, -5, 0)
+        d = (; x=[1.0, 2.0], n)
+        @test evaluate(emit(k, d), d) == native(k, d)
+    end
+    for k in (integers_first, integers_first_in_arm, integers_first_scalar)
+        @test_throws OverflowError emit(k, (; x=[1.0, 2.0], n=2^62))
+    end
+    for k in (single_first, single_first_scalar, single_twice)
+        @test_throws "arithmetic on the Float32" emit(k, (; x=[1.0, 2.0], n=3))
+    end
+    # A dotted call over a record: its vector is whole in each cell, also where it has as many
+    # entries as there are cells.
+    for b in ([0.7, -0.2], [0.7, -0.2, 3.0]), k in (record_times, record_dotted, record_vector, record_number)
+        @test_throws ArgumentError emit(k, (; p=Scaled([0.4, 1.3], 0.7), b))
+    end
+    let d = (; p=Scaled([0.4, 1.3], 0.7), b=[0.7, -0.2])
+        @test evaluate(emit(record_sum, d), d) ≈ native(record_sum, d)
+    end
+    # What Julia refuses, or takes as another product, stays refused.
+    @kernel vector_product(x::V, z::V) = y = x * z
+    @kernel counts_times(i::Vector{Int}, a::Float64) = y = i * a
+    @kernel matrix_times(m::M, a::Float64) = y = m * a
+    @test_throws ArgumentError emit(vector_product, (; x=[1.0, 2.0], z=[1.0, 2.0]))
+    @test_throws ArgumentError emit(counts_times, (; i=[1, 2], a=2.0))
+    @test_throws ArgumentError emit(matrix_times, (; m=ones(2, 2), a=2.0))
 end
 
 end

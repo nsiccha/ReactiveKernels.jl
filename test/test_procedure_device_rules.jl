@@ -166,6 +166,18 @@ const holding_rules = let first_rule = with_table, second_rule = cells
         y = 2 .* first(first_rule(x)) .+ second_rule(x, 3.0)
     end)
 end
+# The only array of a rule, with the type of its entries in a variable.
+@kernel pair_graph(x::Vector{Float64}, dx::Vector{Float64}) = begin
+    T = eltype(x)
+    y::Float64 = sum(T[x[1], 2.0])
+    dy::Float64 = dx[1]
+    return y, dy
+end
+const pair = derivative_rule(pair_graph; primal = :y, directions = (x = :dx,), tangent = :dy, name = :pair)
+@kernel paired(x::Vector{Float64}) = begin
+    y = pair(x)
+    inside = 2 * pair(x) + 1
+end
 @testset "the value of a rule in a slot" begin
     check(of_kernel(steps, (V, Float64), (:direct, :looped, :inside, :entries)), (X, A),
         (x, a) -> (a .* x, a .* x, 3 * a * sum(x), x .^ 2))
@@ -175,6 +187,7 @@ end
     check(of_kernel(holding, (V,), (:y, :s, :inside)), (X,), x -> (2 .* x .+ 3, 2 * sum(x), 2 * sum(x) + 3 * length(x)))
     check(of_kernel(holding_plainly, (V,), (:y,)), (X,), x -> (2 .* x,))
     check(of_kernel(holding_rules, (V,), (:y,)), (X,), x -> (7 .* x .+ 6,))
+    check(of_kernel(paired, (V,), (:y, :inside)), (X,), x -> (x[1] + 2, 2 * x[1] + 5))
     # Each slot takes the arm of its own number.
     one(x, a) = a > 0 ? a .* x : a < -1 ? a .* cumsum(x) : x
     check(of_kernel(choosing, (V, Float64), (:direct, :deeper, :inside, :plated)), ([X X[:, 1]], [0.5, -2.0, -0.5]),

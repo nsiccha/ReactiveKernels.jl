@@ -159,13 +159,16 @@ function _source_callable(f, source, mod, n, inputs, known)
         _answered(f, source, names, mod, captured, known)
     else
         code, values = _functions_in_place(source, captured, known)
-        _in_arena(f, code, names, mod, values, known)
+        _in_arena(f, code, names, mod, values, known, _holding_types(names, inputs))
     end
     form === nothing && asks(_left_in(known), Set{Symbol}(names))
     # A function has no form of its own in code that stays as it is.
     (form === nothing || _grows(source)) && asks(_names_asking(known), Set{Symbol}(names))
     something(form, Some(_without_plans(f)))
 end
+# Those of `names` that stand for a value of the graph that is a type, as `T` for the one of
+# `T = eltype(x)`.
+_holding_types(names, inputs) = Symbol[name for (name, input) in zip(names, inputs) if valtype(input) <: Type]
 # What is a question in code that stays as it is.
 _left_in(known) = get(known, :asks, false) ? _asks_left : _compares_types
 function _answered(f, source, names, mod, captured, known)
@@ -181,8 +184,8 @@ end
 # Whether the code calls no kernel, which would need a form of its own.
 _nothing_nested(ex) = _found_in(e -> any(a -> a isa QuoteNode && !(a.value isa Union{Symbol,Function}), e.args), ex) === false
 # `source` as the code of a step: `f` itself where it needs no arena, or `nothing` where
-# only Julia itself can build that.
-function _in_arena(f, source, names, mod, captured, known)
+# only Julia itself can build that. `held` are the arguments that are types.
+function _in_arena(f, source, names, mod, captured, known, held)
     given = source
     get(known, :asks, false) && (source = _with_answers(source, mod, Set{Symbol}((names..., keys(captured)...))))
     makes = source !== given
@@ -190,7 +193,8 @@ function _in_arena(f, source, names, mod, captured, known)
     get(known, :asks, false) && _leave!(known, _found_in_code(_is_unanswered, source, mod, Set{Symbol}((names..., keys(captured)...)), captured))
     source, named, derivatives = _source_derivatives(source, names, captured, mod, known)
     captured = NamedTuple{Tuple(n for n in keys(captured) if !(n in named))}(captured)
-    names, types = (_ARENA, named..., names...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type})
+    types = (Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type})..., Tuple(n for n in names if n in held)...)
+    names = (_ARENA, named..., names...)
     function rewritten(source)
         around = _Surroundings(mod, known, source, (names..., keys(captured)...), types)
         code = _with_arena_locals(_joined_last(source), _declared_within(Dict{Symbol,Any}(), source, mod), around)
@@ -209,13 +213,13 @@ function _in_arena(f, source, names, mod, captured, known)
     _lifts(names, code, keys(captures)) ? _InArena(_slot_record(names, code, mod, captures), derivatives) : nothing
 end
 # A cell calls the condition and the arms of a branch each for itself.
-function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known) where {CI,TI,EI}
+function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known, held) where {CI,TI,EI}
     parts = _kernel_branch_parts(source)
     parts === nothing && return nothing
-    call = _in_arena(f.call, source, names, mod, captured, known)
+    call = _in_arena(f.call, source, names, mod, captured, known, held)
     call === nothing && return nothing
     call isa _InArena || return _without_plans(f)
-    part(field, ex, I) = (own = getfield(f, field); ex isa Expr ? _in_arena(own, ex, names[collect(Int, I)], mod, captured, known) : _without_plans(own))
+    part(field, ex, I) = (own = getfield(f, field); ex isa Expr ? _in_arena(own, ex, names[collect(Int, I)], mod, captured, known, held) : _without_plans(own))
     condition, then_arm, else_arm = part(:condition, parts[1], CI), part(:then_arm, parts[2], TI), part(:else_arm, parts[3], EI)
     any(isnothing, (condition, then_arm, else_arm)) ? nothing : _PlainBranch(call, condition, then_arm, else_arm)
 end
