@@ -411,6 +411,38 @@ end
     end
 end
 
+@kernel typed_stack(x::Vector{Float64}, w::Vector{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        return [x[i] / 3, x[i]^2 / 7]
+    end
+    basis::Matrix{Float32} = stack(rows; dims = 1)
+    result = basis * w
+end
+
+@kernel typed_rows(x::Vector{Float64}, w::Vector{Float64}) = begin
+    rows::Vector{Vector{Float32}} = plate(1:length(x)) do i
+        return [x[i] / 3, x[i]^2 / 7]
+    end
+    basis = stack(rows; dims = 1)
+    result = basis * w
+end
+
+@testset "a compact table keeps conversions of its rows and of the stack" begin
+    x, w = [1.0, 3.0, 1.0, 5.0], [2.0, 0.5]
+    expected = Float32.(hcat(x ./ 3, x .^ 2 ./ 7)) * w
+    for spec in (typed_stack, typed_rows)
+        @test prepare(spec)(x, w) == expected
+        @test prepare(spec; bound = (; x))(w) == expected
+        split = data_split(spec; data = :x)
+        prepared = prepare(split.data)(x)
+        fields = NamedTuple{Tuple(split.prepared)}(prepared)
+        @test split.types.basis_compact === Matrix{Float32}
+        @test fields.basis_compact isa Matrix{Float32}
+        @test size(fields.basis_compact) == (3, 2)
+        @test prepare(split.varying)(x, w, prepared...) == expected
+    end
+end
+
 # A method added to a Julia function can change an input even when the
 # function's name has no bang. The first and third entries start equal,
 # but only the first entry changes before the row reads it.

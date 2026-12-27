@@ -28,6 +28,9 @@ are recorded in the git history only.
   When a row calls a method that may write into an argument, shared
   products and grouped sums keep every row. This includes `@traceable`
   methods added to Julia functions such as `sum`.
+- Compact tables retain declared conversions on a plate's rows and on
+  the stacked matrix, so a product uses the same precision as it does
+  with all rows present.
 
 ## 0.2.407
 

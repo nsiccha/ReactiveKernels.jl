@@ -293,18 +293,21 @@ function _make_row_table!(g, form, name)
     fresh(suffix) = value!(g, Symbol(name, suffix), Any)
     lanes, index = fresh(:_representatives), fresh(:_index)
     _push_recipe!(g, form.args, (lanes, index), form.op, 1.0, nothing, false, _NO_KERNEL_SOURCE)
-    function clone(r, slot, arg, out)
+    function clone(r, slot, arg, suffix)
+        # A typed local converts the result of the recipe. Keep the
+        # conversion at the original step, before stacking or multiplying.
+        original = only(r.outputs)
+        out = value!(g, Symbol(name, suffix), valtype(original); declaration = original.declaration)
         inputs = Base.setindex(r.inputs, arg, slot)
         _push_recipe!(g, inputs, (out,), r.op, r.cost, nothing, false, r.source)
+        out
     end
-    table = fresh(:_compact)
-    if form.stack === nothing
-        clone(form.producer, form.slot, lanes, table)
+    table = if form.stack === nothing
+        clone(form.producer, form.slot, lanes, :_compact)
     else
-        rows = fresh(:_rows)
-        clone(form.producer, form.slot, lanes, rows)
+        rows = clone(form.producer, form.slot, lanes, :_rows)
         stack, slot = form.stack
-        clone(stack, slot, rows, table)
+        clone(stack, slot, rows, :_compact)
     end
     table, index
 end

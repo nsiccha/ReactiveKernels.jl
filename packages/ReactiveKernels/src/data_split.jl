@@ -181,7 +181,8 @@ function _split_native_types(r::Recipe, operands::Vector{Any})
         Any
     end
     n = length(r.outputs)
-    n == 1 && return Any[T]
+    # A prepared field and its readers see the value after assignment.
+    n == 1 && return Any[_assigned_value_type(_assigned_type(r, only(r.outputs)), T)]
     # Positional destructuring takes the leading fields, including when a
     # called kernel returned its results together as a named tuple.
     if T isa DataType && T <: Union{Tuple,NamedTuple} && isconcretetype(T) && fieldcount(T) >= n
