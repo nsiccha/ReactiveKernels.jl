@@ -267,6 +267,18 @@ print("HOST_RECORD_TRACE_COUNTS", counts)
     end
 end
 
+@testset "storage shared through a copied row" begin
+    # After the loop in jhrec_raw_rows, only the vector's type is still known.
+    # A nested vector can carry a write between rows. Numeric fields cannot.
+    link = ReactiveKernels._JaxLink(:row, :rows, :entry, Any[:i], :(rows[i]), :rows, false, true)
+    apart(T) = ReactiveKernels._jax_link_apart(n -> n === :rows ? Vector{T} : nothing, link, true)
+    @test apart(Tuple{Int,Float64})
+    @test apart(@NamedTuple{a::Int, b::Tuple{Int,Float64}})
+    @test !apart(@NamedTuple{a::Int, b::Tuple{Int,Vector{Float64}}})
+    @test !apart(Vector{Float64})
+    @test !apart(Any)
+end
+
 @testset "host tuple records, dictionaries, closures and comparisons" begin
     datasets = [(; labels = [2, 1, 2, 0], values = [4.0, 2.0, 3.0, 1.0]),
                 (; labels = Int[], values = Float64[]),

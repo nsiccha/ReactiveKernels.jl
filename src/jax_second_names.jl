@@ -6443,7 +6443,9 @@ function _jax_link_apart(type, l::_JaxLink, through)
     l.put || !any(_jax_written_slice, l.args) || !number(entries(P)) || return true
     E = entries(_jax_read_type(ex -> ex === _JAX_SOME_ENTRY ? Int : type(ex), l.container))
     E === nothing && return false
-    number(E) && return true
+    # Copying a row of numbers into another vector cannot connect the two
+    # vectors through that row. A record with an array field still can.
+    (number(E) || _jax_number_record(E)) && return true
     l.kind === :rows && return !through
     P isa Type || return false
     # The element itself, or a vector that holds some of them. One that is put
