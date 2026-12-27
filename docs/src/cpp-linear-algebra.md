@@ -149,7 +149,12 @@ intrinsics of a QR or eigendecomposition unless they are turned off with
 such as an R package with the [R bindings](cpp-bindings.md), needs only
 Eigen's headers on its include path.
 
-Eigen allocates its own working storage. When such an allocation fails, Eigen
+Eigen allocates its own working storage. In WebAssembly, a panel for
+matrix multiplication can exceed the default 64 KiB stack. From
+ReactiveKernelsCpp 0.1.17, generated code sets
+`EIGEN_STACK_ALLOCATION_LIMIT` to zero before including Eigen on that target
+unless the build already defines it. Eigen then allocates dynamic work
+buffers on the heap. When such an allocation fails, Eigen
 calls C++'s `operator new` for an impossible size, which ends the process: the
 portable runtime returns status 5 only for its own allocations. Eigen also
 checks its arguments with assertions; the portable runtime checks every size

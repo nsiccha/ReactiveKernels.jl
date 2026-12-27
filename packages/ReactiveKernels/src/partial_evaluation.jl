@@ -3327,6 +3327,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     bound_values, value_tuple, _ = _partial_unique_bound(p.graph, bound_values, value_tuple)
     _check_alias_bound(p.graph, bound_values, value_tuple)
     p = _owned_inputs(p; bound = bound_values)
+    p = _compact_row_plan(p, bound_values)
     p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     split = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     # Speculative arm nodes whose evaluation threw on these values;
@@ -3963,6 +3964,7 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     # Keep a cell's single-use argument producer inside the cell before bound
     # specialization can split a guarded producer into materialized arms.
     bound_values = _alias_bound_ports(p, _value_vector(ports))
+    p = _compact_row_plan(p, bound_values)
     p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
     p, speculative = _partial_speculate_bound(p, bound_values, refused)

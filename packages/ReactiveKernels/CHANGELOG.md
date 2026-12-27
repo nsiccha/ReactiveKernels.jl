@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.406
+
+- `data_split` and native preparation with bound inputs can compute a
+  matrix on distinct data rows and restore observation order after a
+  varying product. Grouped sums share repeated row and group pairs.
+  **Breaking:** Prepared fields for these products change. Use
+  `compact_rows = false` on the split to retain the previous layout, or
+  name the full matrix in `keep` or `want` to retain that matrix.
+
 ## 0.2.405
 
 - **Fixed, wrong value and gradient, without an error:** `ad_value_and_gradient` and the other
