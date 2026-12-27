@@ -5327,6 +5327,56 @@ function _kernel_source_functions(ex, mod)
     Expr(ex.head, Any[_kernel_source_functions(arg, mod) for arg in ex.args]...)
 end
 
+# The values that a closure holds, by the names under which its source reads them. A name that
+# is missing here is read from the module: another value, or none. Two kinds of names are not
+# those of the closure's fields. Where a variable hides another of the same name around the
+# closure, or a macro made it, Julia calls the field `#614#a`, while the source still says `a`.
+# And a type parameter of the function around it (`where {T}`) stands in the closure's type alone.
+Base.@nospecializeinfer function _kernel_captures(@nospecialize(f), source::Expr)
+    T = typeof(f)
+    fields = fieldnames(T)
+    values = Any[getfield(f, i) for i in 1:length(fields)]
+    # A captured value whose type is a parameter gives that parameter the name of its field.
+    variables = (Base.unwrap_unionall(T.name.wrapper)::DataType).parameters
+    others = Int[i for i in 1:length(variables) if variables[i] isa TypeVar && !(variables[i].name in fields)]
+    isempty(others) && all(name -> _kernel_authored_name(name) === name, fields) && return NamedTuple{fields}(Tuple(values))
+    mentioned = _kernel_mentioned_names!(Set{Symbol}(), source)
+    names = Symbol[_kernel_name_in_source(name, mentioned) for name in fields]
+    types = Any[typeof(value) for value in values]
+    for i in others
+        name, value = _kernel_name_in_source(variables[i].name, mentioned), T.parameters[i]
+        name in mentioned || continue
+        push!(names, name)
+        push!(values, value)
+        push!(types, value isa Type ? Type{value} : typeof(value))
+    end
+    allunique(names) || throw(ArgumentError(string("@kernel: a statement reads two variables that are both written `",
+        first(name for name in names if count(==(name), names) > 1), "`. Give one of them another name.")))
+    NamedTuple{Tuple(names),Tuple{types...}}(Tuple(values))
+end
+
+# `field` without the prefixes that Julia put before it, as far as the source mentions the name:
+# a macro and a variable that hides another each add one (`#21##12#a`). A name that the source
+# never mentions stays as it is.
+function _kernel_name_in_source(field::Symbol, mentioned::Set{Symbol})
+    name = field
+    while !(name in mentioned)
+        shorter = _kernel_authored_name(name)
+        shorter === name && return field
+        name = shorter
+    end
+    name
+end
+
+# `a` for a name `#614#a` that Julia made of `a`; any other name as it is, also `##a#226` of `gensym`.
+function _kernel_authored_name(name::Symbol)
+    text = String(name)
+    startswith(text, '#') || return name
+    stop = findnext('#', text, 2)
+    (stop === nothing || stop == 2 || stop == lastindex(text) || !all(isdigit, SubString(text, 2, stop - 1))) && return name
+    Symbol(SubString(text, stop + 1))
+end
+
 # The record of an authored source closure `f` (`_KernelSource`, `src/core.jl`):
 # its captured values from the closure's fields, and either the source
 # compiled as a runtime-generated function over `(captures, params...)`, with
@@ -5334,8 +5384,7 @@ end
 # own, the closure itself. Inferring this construction helper for every fresh
 # closure type only repeats compiler work before the callable is prepared.
 Base.@nospecializeinfer function _kernel_source_function(@nospecialize(f), source::Expr, mod::Module)
-    names = fieldnames(typeof(f))
-    captures = NamedTuple{names}(Tuple(Any[getfield(f, i) for i in 1:length(names)]))
+    captures = _kernel_captures(f, source)
     # Local functions, generators and exception scopes are lowered by Julia
     # itself. Do not reinterpret those scopes through RGF's closure converter.
     # Julia owns shared lexical cells too: retain their exact read/write and
@@ -5709,6 +5758,9 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     end
     wrapper = last(entry)
     wrapper === T.name.wrapper && return f
+    # A captured variable that Julia keeps in a box, because it is assigned more than once, has
+    # no parameter in the closure's type: one source can give types with more of them or fewer.
+    length((Base.unwrap_unionall(wrapper)::DataType).parameters) == length(T.parameters) || return f
     S = isempty(T.parameters) ? wrapper : wrapper{T.parameters...}
     (S isa DataType && _runtime_call(==, fieldnames(S), fieldnames(T))::Bool && _runtime_call(==, fieldtypes(S), fieldtypes(T))::Bool) ||
         return f
