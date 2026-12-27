@@ -199,6 +199,142 @@ end
     @test !writes(second_gathered, 1) && !writes(second_scratch, 1)
 end
 
+@traceable second_run(f) = f()
+@traceable second_apply(f, a) = f(a)
+@traceable second_write_rows!(rows) = begin
+    s = 0.0
+    for q in rows
+        q[1] = 7.0
+        s += q[2]
+    end
+    s
+end
+@traceable second_literal(x) = begin
+    y = 2 .* x
+    z = 3 .* x
+    t = second_write_rows!([y, z])
+    t + 10y[1]
+end
+@traceable second_returned(x) = begin
+    v = 2 .* x
+    r = second_run(() -> v)
+    r[1] = 9.0
+    10v[1] + r[1]
+end
+@traceable second_returned_row(x) = begin
+    rows = [2 .* x, 3 .* x]
+    r = second_apply(q -> q[1], rows)
+    r[1] = 9.0
+    10rows[1][1] + r[1]
+end
+@traceable second_fresh(x) = begin
+    v = 2 .* x
+    r = second_apply(q -> 2 .* q, v)
+    r[1] = 9.0
+    10v[1] + r[1]
+end
+@testset "a function writes a list literal or returns an array from its callback" begin
+    cases = NamedTuple[]
+    for f in (second_literal, second_returned, second_returned_row, second_fresh)
+        kernel = @eval @kernel $(Symbol(:kernel_for_, f))(s::Float64, x::Vector{Float64}) = begin
+            q = $f(x)
+            total = s * q
+            return total
+        end
+        for data in ((), (:x,))
+            push!(cases, (; name = "$f, data = $data", kernel, args = (2.0, [0.5, 1.5, -0.25, 2.0]),
+                           have = (:s, :x), want = :total, data, grad = true))
+        end
+    end
+    rk_jax_test_cases(cases)
+end
+
+@traceable second_change_lengths(x) = begin
+    r = [copy(x), 2 .* x]
+    r[1] = x[1:2]
+    t = [x[1:1], x[1:2]]
+    t[2] = x[1:4]
+    sum(r[1]) + sum(t[2]) + length(r[1]) + 10length(t[2]) + t[1][1]
+end
+@traceable second_sum_plus(q) = sum(+q)
+@traceable second_read_view(x) = second_sum_plus(view(x, 1:3))
+@traceable second_pipe(x) = begin
+    rows = [2 .* x, 3 .* x]
+    a = rows .|> sum .|> abs
+    b = x .|> abs .|> sqrt
+    a[1] + a[2] + b[1] + b[2]
+end
+@testset "replacement slices keep their lengths and dotted pipes call their functions" begin
+    cases = NamedTuple[]
+    for f in (second_change_lengths, second_read_view, second_pipe)
+        kernel = @eval @kernel $(Symbol(:kernel_for_, f))(s::Float64, x::Vector{Float64}) = begin
+            q = $f(x)
+            total = s * q
+            return total
+        end
+        for data in ((), (:x,))
+            push!(cases, (; name = "$f, data = $data", kernel, args = (2.0, [0.5, 1.5, -0.25, 2.0]),
+                           have = (:s, :x), want = :total, data, grad = true))
+        end
+    end
+    rk_jax_test_cases(cases)
+end
+
+# These forms used to emit code which left an earlier value in the caller,
+# or failed in Python. An unsupported write must fail during export.
+@traceable second_kw_store(; o) = begin w = o.v; w[1] = 7.0; w[2] end
+@traceable second_tuple_store(o) = begin w = o[1]; w[1] = 7.0; w[2] end
+@traceable second_pick(a, b) = b
+@traceable second_store_picked!(q) = begin q[1] = 7.0; q[2] end
+@traceable second_shallow(a) = begin a = copy(a); a[1][1] = 9.0; a[2][1] end
+@traceable second_callback_rows(f, rows) = [f(r) for r in rows]
+@traceable second_plus_helper(a) = begin b = +a; b[1] = 9.0; b[2] end
+@traceable second_last!(v) = begin v[end] = 0.0; nothing end
+@testset "a caller would read an old value or the emitted call would fail" begin
+    bodies = (
+        keyword = :(begin o = (; v = 2 .* x); t = second_kw_store(; o); t + o.v[1] end),
+        tuple_arg = :(begin o = (; v = 2 .* x); t = second_tuple_store(o); t + o.v[1] end),
+        splatted = :(begin y = 2 .* x; t = (3 .* x, y); u = second_store_picked!(second_pick(t...)); y[1] + u end),
+        shallow = :(begin a = [2 .* x, 3 .* x]; t = second_shallow(a); t + a[1][1] end),
+        callback = :(begin a = [2 .* x, 3 .* x]; second_callback_rows(q -> (q[1] = 9.0; q[2]), a); a[1][1] end),
+        piped = :(begin rows = [2 .* x, 3 .* x]; g = [rows]; y = g .|> (rr -> sum(second_store_picked!, rr)); rows[1][1] end),
+        nested = :(begin
+            rows = [2 .* x, 3 .* x]
+            g = [rows]
+            cb = rr -> sum(second_store_picked!, rr)
+            y = cb.(g)
+            rows[1][1]
+        end),
+        growing = :(begin v = copy(x); push!(v, 1.0); r = second_run(() -> v); push!(v, 2.0); length(r) + 10length(v) end),
+        view_arg = :(begin v = 2 .* x; t = second_plus_helper(view(v, 1:3)); t + v[1] end),
+        view_field = :(begin v = 2 .* x; o = (; w = view(v, 1:3)); u = +o.w; u[1] = 9.0; v[1] + u[1] end),
+        captured = :(begin
+            v = 2 .* x
+            w = map(1:2) do k
+                s = 0.0
+                for q in v
+                    s = 2s + q
+                    second_last!(v)
+                end
+                s + k
+            end
+            sum(w) + v[4]
+        end),
+    )
+    for (name, body) in pairs(bodies)
+        f = Symbol(:second_case_, name)
+        @eval @traceable $f(x) = $body
+        k = @eval @kernel $(Symbol(:second_fail_, name))(s::Float64, x::Vector{Float64}) = begin
+            q = $f(x)
+            total = s * q
+            return total
+        end
+        for data in ((), (:x,))
+            @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total, data)
+        end
+    end
+end
+
 # Each helper calls the previous two. The source grows by two calls per
 # level, even though following every path to the store grows much faster.
 @traceable second_chain_pair(x, y) = x + y
