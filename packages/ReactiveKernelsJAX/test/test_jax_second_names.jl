@@ -285,6 +285,8 @@ end
 @traceable second_kw_store(; o) = begin w = o.v; w[1] = 7.0; w[2] end
 @traceable second_tuple_store(o) = begin w = o[1]; w[1] = 7.0; w[2] end
 @traceable second_pick(a, b) = b
+@traceable second_same(a) = a
+@traceable second_shadow_copy(a) = begin copy = second_same; a = copy(a); a[1] = 9.0; a[2] end
 @traceable second_store_picked!(q) = begin q[1] = 7.0; q[2] end
 @traceable second_shallow(a) = begin a = copy(a); a[1][1] = 9.0; a[2][1] end
 @traceable second_callback_rows(f, rows) = [f(r) for r in rows]
@@ -296,6 +298,7 @@ end
         tuple_arg = :(begin o = (; v = 2 .* x); t = second_tuple_store(o); t + o.v[1] end),
         splatted = :(begin y = 2 .* x; t = (3 .* x, y); u = second_store_picked!(second_pick(t...)); y[1] + u end),
         shallow = :(begin a = [2 .* x, 3 .* x]; t = second_shallow(a); t + a[1][1] end),
+        shadowed = :(begin y = 2 .* x; t = second_shadow_copy(y); t + 10y[1] end),
         callback = :(begin a = [2 .* x, 3 .* x]; second_callback_rows(q -> (q[1] = 9.0; q[2]), a); a[1][1] end),
         piped = :(begin rows = [2 .* x, 3 .* x]; g = [rows]; y = g .|> (rr -> sum(second_store_picked!, rr)); rows[1][1] end),
         nested = :(begin
@@ -1631,6 +1634,12 @@ end
         s = second_bump!(a)
         s + t + 10 * sum(b)
     end
+    named_in_let = let a = copy(x), b = a, t = let second_bump! = sum
+            second_bump!(x)
+        end
+        s = second_bump!(a)
+        s + t + 10 * sum(b)
+    end
     readers = let a = copy(x), o = (; f = w -> sum(w), g = w -> 2 * sum(w))
         s = o.f(a) + o.g(a)
         s + sum(a)
@@ -1645,6 +1654,7 @@ end
 @testset "jax_source: what a function gives the function that it is given" begin
     native = second_compared(jax_second_buffers, [1.0, 3.0, 4.0], [4.0 1.0; 2.0 1.0; 5.0 3.0])
     @test native.buffer == 18.0
+    @test native.named_in_let == 129.0 # sum(x) + 11sum(x .+ 1)
     @test native.columns == native.given_columns - 10
     @test native.readers == 32.0
 end

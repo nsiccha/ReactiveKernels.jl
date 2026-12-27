@@ -729,9 +729,13 @@ end
 # may be either: `let bump! = same; ... end; bump!(a)`.
 function _jax_renamed_callee(source, names, callee, values = _jax_named_values!(Dict{Symbol,Vector{Any}}(), source))
     renamed = Dict{Symbol,Any}()
+    assigned(ex, n) = Meta.isexpr(ex, :(=), 2) && ex.args[1] === n
     for (n, list) in values
-        # A local such as `copy = same` takes precedence over Base.copy.
         length(list) == 1 && only(list) isa Union{Symbol,GlobalRef} && !_symbol_in(n, names) || continue
+        # A local such as `copy = same` takes precedence over Base.copy
+        # in this block. A binding inside a nested let does not.
+        callee(n) === nothing || assigned(source, n) ||
+            Meta.isexpr(source, :block) && any(a -> assigned(a, n), source.args) || continue
         (_symbol_haskey(values, only(list)) || _symbol_in(only(list), names)) && continue
         f = callee(only(list))
         f isa Function && !(f isa _JaxLambda) && (renamed[n] = f)
