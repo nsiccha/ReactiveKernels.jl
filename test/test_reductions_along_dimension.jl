@@ -69,16 +69,18 @@ allocated(f, args) = (f(args...); f(args...); @allocated f(args...))
     @testset "$name" for (name, kernel, given, want) in CASES
         native = prepare(kernel; want)
         held = prepare_nonallocating(kernel, given...; want)
-        @test isequal(held(given...), native(given...))
-        @test typeof(held(given...)) === typeof(native(given...))
+        # The first call returns the same type of array as the later ones.
+        first_result, expected = held(given...), native(given...)
+        @test isequal(first_result, expected) && typeof(first_result) === typeof(expected)
+        @test isequal(held(given...), expected) && typeof(held(given...)) === typeof(expected)
         @test allocated(held, values(given)) == 0
         # Other entries of the same sizes, then other sizes.
         other = map(a -> a isa AbstractArray ? reverse(a) : a, given)
         @test isequal(held(other...), native(other...))
         more = map(a -> a isa AbstractArray ? cat(a, a; dims = 1) : a, given)
-        @test isequal(held(more...), native(more...))
+        @test isequal(held(more...), native(more...)) && typeof(held(more...)) === typeof(native(more...))
         one = map(a -> a isa AbstractMatrix ? a[1:1, :] : a isa AbstractVector ? a[1:1] : a, given)
-        @test isequal(held(one...), native(one...))
+        @test isequal(held(one...), native(one...)) && typeof(held(one...)) === typeof(native(one...))
     end
 end
 @testset "Base's answer for an empty dimension" begin
@@ -88,6 +90,9 @@ end
     held = prepare_nonallocating(any_above, TIES, 1.5; want = :rows)
     @test held(zeros(3, 0), 1.0) == falses(3)
     @test held(zeros(0, 3), 1.0) == falses(0)
+    held = prepare_nonallocating(undefined_rows, TIES; want = :out)
+    @test held(zeros(3, 0))::Matrix{Bool} == falses(3, 1)
+    @test held(zeros(0, 3))::Matrix{Bool} == falses(0, 1)
 end
 
 @kernel lowest_squares(x::M) = begin

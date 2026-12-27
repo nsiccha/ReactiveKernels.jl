@@ -88,7 +88,7 @@ _direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
 @inline _direct_operand(dest, ax, ::Union{Number,Ref}) = true
 @inline _direct_operand(dest, ax, ::AbstractArray{<:Any,0}) = true
 @inline _direct_operand(dest, ax, x::AbstractArray) =
-    axes(x) == ax && (x === dest || !Base.mightalias(dest, x))
+    axes(x) == ax && (x === dest || !_shares_storage(dest, x))
 @inline _direct_operand(dest, ax, x::Base.Broadcast.Broadcasted) =
     _direct_operands(dest, ax, x.args)
 @inline _direct_operand(dest, ax, x) = false
@@ -321,7 +321,16 @@ end
 # `any` and `all` over a broadcast read each entry where their loop needs it, so
 # a mask such as `x .> c` takes no array of its own. Called, the step builds the
 # mask and reduces it, as the source does.
-const _Truth = Union{typeof(any),typeof(all)}
+# `any(p, x; dims)` has no mask in the source. Its result has the type `T` that Julia
+# gives it, where that of a mask is a `BitArray`.
+struct _TruthOf{T,F}
+    f::F
+end
+_TruthOf{T}(f::F) where {T,F} = _TruthOf{T,F}(f)
+@inline (t::_TruthOf{T})(mask; dims) where {T} = convert(T, t.f(mask; dims))
+const _Truth = Union{typeof(any),typeof(all),_TruthOf}
+_decides(f) = f === any
+_decides(t::_TruthOf) = t.f === any
 @inline (op::_RowReduceStep{<:_Truth})(bc::Base.Broadcast.Broadcasted) =
     op.f(Base.Broadcast.materialize(bc); dims = op.dims)
 
@@ -335,7 +344,7 @@ const _Truth = Union{typeof(any),typeof(all)}
 # `any(entries; dims)` or `all(entries; dims)` into `out`, which has the reduced
 # axes. `entries` is an array or a broadcast that `Broadcast.preprocess` prepared.
 @inline function _fill_truth!(f::_Truth, out::AbstractArray{Bool}, entries, dims)
-    decided = f === any
+    decided = _decides(f)
     fill!(out, !decided)
     @inbounds for I in CartesianIndices(axes(entries))
         _entry_at(entries, I) === decided && (out[_lane_start(I, dims)] = decided)
@@ -601,7 +610,7 @@ struct _GatheredColumn{X}
     offset::Int
 end
 @inline _ad_na_column_operand(dest, ax, g::_GatheredRows) =
-    axes(g) == ax && !Base.mightalias(dest, g)
+    axes(g) == ax && !_shares_storage(dest, g)
 @inline _ad_na_column(g::_GatheredRows, J, sizes) =
     _GatheredColumn(g.x, g.rows, (J[1] - 1) * size(g.x, 1))
 Base.@propagate_inbounds _direct_at(c::_GatheredColumn, i) = c.x[c.offset + c.rows[i]]
@@ -985,10 +994,13 @@ struct _SweepStep end
 # Whether the cells of a broadcast read a whole array, as `f.(x, Ref(q))`, a list
 # of arrays or a function that captured one do, and that array is the destination
 # `cache`. Julia copies an operand that shares memory with the destination, but
-# does not look into these.
+# does not look into these, nor into an array type that hides what it stores
+# (`_hides_storage`), as the reversed vector of `v = Reversed(v) .+ 1` in a loop.
 _broadcast_holds_array(::Type{<:Base.Broadcast.Broadcasted{<:Any,<:Any,F,A}}) where {F,A} =
     _broadcast_holds_array(F) || !(A isa DataType) || any(_broadcast_holds_array, fieldtypes(A))
-_broadcast_holds_array(T) = T <: Union{AbstractArray,Base.RefValue} ? !isbitstype(eltype(T)) :
+_broadcast_holds_array(T) =
+    T <: AbstractArray ? !isbitstype(eltype(T)) || _hides_array(T) :
+    T <: Base.RefValue ? !isbitstype(eltype(T)) :
     !isbitstype(T) && !(T <: Type)
 @generated function _broadcast_reads_whole(cache, bc::Base.Broadcast.Broadcasted{S,X,F,A}) where {S,X,F,A}
     reads = Any[:(_broadcast_reads_whole(cache, bc.args[$i]))
@@ -3037,6 +3049,7 @@ function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
         X = _static_type(Base.Broadcast.materialize, _static_type(Base.Broadcast.broadcasted,
             typeof(identity), fieldtype(fieldtype(B, :args), 1)))
         T = _static_type((p, x) -> f(p, x; dims), P, X)
+        reduction = _TruthOf{T}(f)
     elseif length(positional) == 1
         d = _decompose(ctx, only(positional), true)
         d === nothing && return nothing
@@ -3044,12 +3057,12 @@ function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
         M = B isa DataType && B <: Base.Broadcast.Broadcasted ?
             _static_type(Base.Broadcast.materialize, B) : B
         M isa Type && M <: AbstractArray{Bool} || return nothing
-        T = _static_dims_type(f, dims, M)
+        T, reduction = _static_dims_type(f, dims, M), f
     else
         return nothing
     end
     T isa DataType && isconcretetype(T) && T <: Union{Array{Bool},BitArray} || return nothing
-    (_emit_step!(ctx, _RowReduceStep(f, dims), T, entries), T)
+    (_emit_step!(ctx, _RowReduceStep(reduction, dims), T, entries), T)
 end
 
 # `argmin`/`argmax(A; dims)`, and `findmin`/`findmax` as the entries of `A` at

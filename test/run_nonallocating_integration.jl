@@ -51,6 +51,7 @@ const FILES = [
     "test_nonallocating_nonfinite_ad.jl",
     "test_nonallocating_repeated.jl",
     "test_nonallocating_ownership.jl",
+    "test_nonallocating_wrapped_arrays.jl",
     "test_owned_inputs.jl",
     "test_nonallocating_helper_arrays.jl",
     "test_nonallocating_kept_values.jl",

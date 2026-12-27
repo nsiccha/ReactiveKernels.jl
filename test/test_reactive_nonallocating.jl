@@ -138,3 +138,8 @@ end
     # `y = copy(x)` keeps its registered in-place operation.
     @test occursin("__cache_apply__", string(code_expr(stable, reactive_na_stable.y)))
 end
+
+include("reactive_ownership.jl")
+@testset "arrays of a non-allocating reactive state" begin
+    test_reactive_ownership(prepare_reactive_nonallocating)
+end
