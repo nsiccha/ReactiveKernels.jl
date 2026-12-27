@@ -2,9 +2,12 @@
 
 ## 0.1.22
 
-- **New:** `x * a`, `a * x`, `x / a` and `a \ x` of a whole real vector `x` and a number `a`
-  translate, as `x .* a` and `x ./ a` did. They stopped with `no recorded source for *`. A vector
-  of integers or a matrix times a number is still refused.
+- **New:** `x * a`, `a * x` and `x / a` of a whole real vector `x` and a number `a`
+  translate, as `x .* a` and `x ./ a` did, and so does a product with several numbers, as
+  `0.5 * x * a`. They stopped with `no recorded source for *`. A vector of integers or a matrix
+  times a number is still refused, and so is an integer input as divisor that is not positive.
+- **Fixed:** in a plate's cell, an integer can stand beside a vector of the cell, as in
+  `sum(1 .- v .* v)` or `2 * v`. It stopped with `unaligned ragged inputs`; only `1.0 .- v .* v` worked.
 
 ## 0.1.21
 

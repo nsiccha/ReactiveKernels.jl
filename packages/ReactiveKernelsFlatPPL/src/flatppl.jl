@@ -1220,14 +1220,13 @@ function arm_call!(translate, ctx, args, active)
 end
 
 is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
-# Julia's -x, x * a, a * x, x / a and a \ x of a real vector x and a number a are the dotted
-# operations, also for the vector of one cell.
+# Julia's -x, x * a, a * x and x / a of a real vector x and a number a are the dotted
+# operations, also for the vector of one cell. So is a product of one vector and several numbers.
 function is_entrywise(f, args)
     length(args) == 1 && return f === (-) && is_real_vector(only(args))
-    length(args) == 2 || return false
-    a, b = args
-    vector_first, vector_last = is_real_vector(a) && is_factor(b), is_factor(a) && is_real_vector(b)
-    f === (*) || f === RK._native_mul ? vector_first || vector_last : f === (/) ? vector_first : f === (\) && vector_last
+    (f === (*) || f === RK._native_mul) &&
+        return count(is_real_vector, args) == 1 && all(x -> is_real_vector(x) || is_factor(x), args)
+    f === (/) && length(args) == 2 && is_real_vector(first(args)) && is_factor(last(args))
 end
 is_real_vector(x) = is_vector(x) && x.element === Float64 || is_real_cell_vector(x)
 is_factor(x) = branch_scalar(x) && x.element in (Float64, Int)

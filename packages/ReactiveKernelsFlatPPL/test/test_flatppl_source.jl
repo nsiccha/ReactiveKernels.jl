@@ -5760,6 +5760,7 @@ Base.convert(::Type{Slope}, x::Real) = Slope(x)
 Base.:+(a::Slope, b::Slope) = Slope(a.value + b.value, a.slope + b.slope)
 Base.:-(a::Slope, b::Slope) = Slope(a.value - b.value, a.slope - b.slope)
 Base.:*(a::Slope, b::Slope) = Slope(a.value * b.value, a.slope * b.value + a.value * b.slope)
+Base.:/(a::Slope, b::Slope) = Slope(a.value / b.value, (a.slope - a.value / b.value * b.slope) / b.value)
 Base.:-(a::Slope) = Slope(-a.value, -a.slope)
 Base.exp(a::Slope) = Slope(exp(a.value), exp(a.value) * a.slope)
 Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
@@ -6755,6 +6756,7 @@ end
 @kernel vector_over(x::V, a::Float64) = y = x / a
 @kernel vector_twice(x::V) = y = 2 * x
 @kernel vector_times_count(x::V, n::Int) = y = x * n
+@kernel vector_over_count(x::V, n::Int) = y = x / n
 @kernel scaled_twice(x::V, a::Float64) = y = 0.5 * x * a / 3
 scaled_total(v, a) = sum(v * a) + sum(a * v) + sum(v / a)
 standardized(v, a, b) = (v .- a) / b
@@ -6767,7 +6769,7 @@ end
 @kernel cells_scaled(x::V, cells::Vector{Vector{Int}}, b::V) = begin
     y = plate(cells, b) do i, a
         v = x[i]
-        scaled_total(v, a)
+        sum(v * a) + sum(a * v) + sum(v / a)
     end
 end
 @kernel shared_scaled(x::V, b::V) = begin
@@ -6780,7 +6782,23 @@ end
         sum(x * a)
     end
 end
-@kernel over_in_arm(x::V, a::Float64, flag::Bool) = y = flag ? sum(x / a) + sum(log.(x) * a) : x[1]
+@kernel over_in_arm(x::V, a::Float64, flag::Bool) = y = flag ? sum(x / a) + sum(log.(x) * a) : x[1] + a
+@kernel integer_beside(cells::Vector{V}, n::Int) = begin
+    y = plate(cells) do v
+        sum(1 .- v .* v) + sum(2 * v) + sum(v ./ n) + sum(n .- v)
+    end
+end
+@kernel integer_each(x::V, cells::Vector{Vector{Int}}, ns::Vector{Int}) = begin
+    y = plate(cells, ns) do i, n
+        v = x[i]
+        sum(1 .- v .* v) + sum(n .- v) + sum(v * n) + sum(v / 2)
+    end
+end
+@kernel cells_unaligned(cells::Vector{V}, others::Vector{V}) = begin
+    y = plate(cells, others) do v, w
+        sum(1 .- v .* w)
+    end
+end
 
 @testset "A whole real vector times or over a number" begin
     same(k, f, ds...) = @test allequal(check(k, f, d).text for d in ds)
@@ -6792,6 +6810,7 @@ end
     end
     same(vector_twice, x -> 2 * x, lengths((;))...)
     same(vector_times_count, (x, n) -> x * n, lengths((; n=3))...)
+    same(vector_over_count, (x, n) -> x / n, lengths((; n=3))...)
     same(standardized_vector, standardized, lengths((; a=0.3, b=1.9))...)
     # Zero, infinity and NaN are the ones of Julia.
     for k in (vector_times, times_vector, vector_over), a in (0.0, -2.0, Inf)
@@ -6812,10 +6831,23 @@ end
             check(shared_times, (x, b) -> [sum(x * a) for a in b], d)
         end
     end
+    # An integer beside the vector of a cell, with cells of one length, of several and of none.
+    beside(v, n) = sum(1 .- v .* v) + sum(2 * v) + sum(v ./ n) + sum(n .- v)
+    each_cell(cells, n) = [beside(v, n) for v in cells]
+    same(integer_beside, each_cell, (; cells=[[0.2], [0.6, 0.8]], n=3), (; cells=[[0.2, -0.1, 0.4], [0.7], sin.(1.0:9)], n=2))
+    check(integer_beside, each_cell, (; cells=[[0.2, 0.3], [0.6, 0.8]], n=3))
+    check(integer_beside, each_cell, (; cells=[[0.2], Float64[], [0.6, 0.8]], n=3))
+    each(x, cells, ns) = [(v = x[i]; sum(1 .- v .* v) + sum(n .- v) + sum(v * n) + sum(v / 2)) for (i, n) in zip(cells, ns)]
+    for cells in ([[1, 3], [2, 2]], [[1, 3], [2]], [[1, 2, 3], [2], [3]])
+        check(integer_each, each, (; x=[0.1, -0.2, 0.7], cells, ns=[3, -1, 2][1:length(cells)]))
+    end
+    @test_throws ArgumentError emit(cells_unaligned, (; cells=[[0.2, 0.3], [0.6, 0.8]], others=[[0.2], [0.6, 0.8]]))
     # The arm that is not taken leaves no NaN in a slope.
     for d in ((; x=[0.4, 1.3], a=0.7, flag=true), (; x=[-0.4, 1.3], a=0.0, flag=false))
-        check(over_in_arm, (x, a, flag) -> flag ? sum(x / a) + sum(log.(x) * a) : x[1], d)
+        check(over_in_arm, (x, a, flag) -> flag ? sum(x / a) + sum(log.(x) * a) : x[1] + a, d)
     end
+    # An integer that divides has to be positive, in the dotted call too.
+    @test_throws ArgumentError emit(vector_over_count, (; x=[1.0, 2.0], n=-2))
     # What Julia refuses, or takes as another product, stays refused.
     @kernel vector_product(x::V, z::V) = y = x * z
     @kernel counts_times(i::Vector{Int}, a::Float64) = y = i * a

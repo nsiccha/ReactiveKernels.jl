@@ -575,7 +575,8 @@ end
 function cell_broadcast!(ctx, f, args)
     layout = common_layout(ctx, args)
     parts = map(args) do a
-        a isa Term && a.element === Float64 && a.n === nothing && return a
+        # A number that all cells share, also an integer, as in `1 .- v`.
+        a isa Term && a.element in (Float64, Int) && a.n === nothing && return a
         # A shared vector, e.g. the weights of a sum, starts again
         # at the first entry of each cell.
         is_vector(a) && a.element === Float64 &&
