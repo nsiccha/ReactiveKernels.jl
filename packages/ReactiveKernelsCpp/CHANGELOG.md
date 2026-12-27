@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- **Fixed:** `cpp_source` translates comprehensions and generators in a kernel
+  built from an expression, `KernelSpec(expr; mod)` or `kernel_from_expr`. It
+  refused every one with "call to Base.Generator … has no C++ translation". The
+  C++ is the same as for the `@kernel` with that definition.
+
 ## 0.1.8
 
 - **Fixed:** `cpp_source` keeps an operand's array where a later operand of the
