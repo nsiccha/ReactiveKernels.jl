@@ -471,7 +471,7 @@ end
 function _kernel_source_call_expr(var"#C", var"#R", var"#N", var"#K", f, args)
     @nospecialize
     forwarded = [Expr(:call, GlobalRef(Core, :getfield), _SOURCE_ARGS, index)
-                 for index in 1:var"#K"]
+                 for index in 1:var"#K"::Int]
     if var"#N" === Nothing
         spliced = _companion_call_body(var"#R", forwarded)
         spliced === nothing || return spliced
@@ -608,7 +608,7 @@ end
 # this closure on its own.
 @inline @generated function _kernel_source_call(
         op::_KernelSourceOp, args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     value = gensym(:value)
     Expr(:block,
          Expr(:inline, true),
@@ -624,7 +624,7 @@ end
 # module call with a bound data vector failed reverse mode with
 # `EnzymeRuntimeActivityError` (snag `rkppl-module-cal-79cad594`).
 @inline @generated function (op::_KernelSourceOp)(args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     :(_kernel_source_call(op, $(forwarded...)))
 end
 # A deep copy of a plan copies its operations; the authoring module is a
@@ -1305,7 +1305,7 @@ end
 # Whether `_native_mul` with arguments of `types` is `*` itself: no method
 # above takes them, so the call is `_native_mul(args...) = *(args...)`.
 _native_mul_forwards(types) =
-    _unique_method(_native_mul, types) === which(_native_mul, Tuple{Vararg{Any}})
+    _unique_method(_native_mul, types) === _method_of(_native_mul, Tuple{Vararg{Any}})
 
 # Whether `op(::A, ::B)` reaches Base's product or quotient of an array and a
 # number (arraymath.jl): `a * x`, `x * a`, `x / a` or `a \ x`, each
@@ -1316,7 +1316,7 @@ function _scalar_array_method(op, A, B)
     op === Base.:* && kinds in ((Number, AbstractArray), (AbstractArray, Number)) ||
         op === Base.:/ && kinds == (AbstractArray, Number) ||
         op === Base.:\ && kinds == (Number, AbstractArray) || return false
-    _unique_method(op, (A, B)) === which(op, Tuple{kinds...})
+    _unique_method(op, (A, B)) === _method_of(op, Tuple{kinds...})
 end
 
 # What native source lowering puts in place of AbstractFFTs' functions
@@ -2262,7 +2262,7 @@ end
 # arguments as one tuple): the table holds the branch itself, which the
 # generated body calls directly.
 @inline @generated function (branch::_KernelBranch)(args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     :(Base.@inline getfield(branch, :call)($(forwarded...)))
 end
 
@@ -2331,7 +2331,7 @@ Base.@nospecializeinfer _source_record(@nospecialize(split::_KernelSplit)) =
     _source_record(getfield(split, :call))
 # Forwarded positionally and inlined, as a source record's call forwards.
 @inline @generated function (split::_KernelSplit)(args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     :(Base.@inline split.call($(forwarded...)))
 end
 

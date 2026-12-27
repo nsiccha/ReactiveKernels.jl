@@ -432,8 +432,10 @@ end
 @inline function _stored(arena, bc)
     dims = _shape(arena, bc)
     # The type an entry has, from the function that computes it. Base's own
-    # rule stops being inferred for nested expressions over these arrays.
-    T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    # rule stops being inferred for nested expressions over these arrays. So does
+    # `Base.promote_op`, or any other method in between (`_of_none`), where that
+    # function stores such an expression itself.
+    T = Core.Compiler.return_type(_entry, Tuple{typeof(bc),typeof(dims)})
     _holds(arena, T) || return _on_heap(T, status(arena) == 0 ? dims : map(_ -> 0, dims), bc)
     _evaluate!(allocate(arena, T, status(arena) == 0 ? dims : map(_ -> 0, dims)), bc)
 end
@@ -497,7 +499,7 @@ end
 @inline function _unstored(bc)
     arena = _arena_of(bc)
     dims = _shape(arena, bc)
-    T = Base.promote_op(_entry, typeof(bc), typeof(dims))
+    T = Core.Compiler.return_type(_entry, Tuple{typeof(bc),typeof(dims)})
     Unstored{T}(arena, status(arena) == 0 ? dims : map(_ -> 0, dims), _applied(bc))
 end
 

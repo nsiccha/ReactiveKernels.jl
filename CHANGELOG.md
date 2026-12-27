@@ -22,6 +22,49 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.391
+
+- **Fixed, changed input:** a prepared kernel no longer writes into its input through an array
+  that a constructor of yours made and that keeps what it was given. Since 0.2.384 every array
+  made with `undef`, and every `Vector{T}(...)`, counted as new. If a `@traceable` function then
+  wrote into such an array, the input changed, with `prepare` and with `prepare_nonallocating`.
+  There are two cases:
+  - an array type of your own, as in `y = MyArray{Float64}(undef, x); y[1] = 0` with
+    `MyArray{T}(::UndefInitializer, x) where {T} = MyArray{T}(x)`;
+  - a constructor of your own for one of Julia's array types, as in
+    `y = BitVector(undef, x, Keep()); y[1] = false` with
+    `Base.BitVector(::UndefInitializer, x::BitVector, ::Keep) = x`.
+
+  The same goes for `Vector{Float64}(x)` with a constructor of yours. The input is then copied.
+  `Vector{Float64}(undef, n)` still copies no size where only Julia's own constructors can apply.
+- **Known limit, not fixed:** if you define `Base.Vector(a::MyArray) = a.data`, which returns the
+  array that `a` holds, a `@traceable` function that writes into `Vector(x)` still changes an
+  input `x` whose type is not declared. This is older than 0.2.384. Declare the input's type, as
+  in `x::MyArray`.
+
+## 0.2.390
+
+- On Julia 1.13, ReactiveKernels keeps the compiled code that `@kernel`,
+  `prepare` and `prepare_ad` run when CategoricalArrays, DataStructures or
+  Distributions is loaded, before or after it. The first gradient of a small
+  kernel with a plate takes 19 to 23 CPU seconds with these packages loaded, as
+  it does without them. Before, it took 40 to 44. Twelve small functions that
+  ask for Enzyme's list of repairs are still compiled again. Values, gradients
+  and generated code are unchanged. `test/test_preparation_invalidation.jl`
+  now passes on Julia 1.13 as well as on 1.10.
+
+## 0.2.389
+
+- `wgsl_source` and the device form of a method (`prepare_device`) accept a
+  call of a rule from `derivative_rule` or `scalar_derivative_rule` for its
+  value, by itself, inside an expression and in a `plate`, a `scan` or a
+  `@traceable` function. The rule can also be one that the kernel took from
+  the code around it, or has through `bindings`. The value is computed by the code of the rule's
+  primal, whose arrays now stand in the item's storage. A gradient in a slot
+  still takes the derivative that the rule gives.
+- On a device, a comprehension in a kernel can read an array that the kernel
+  took from the code around it.
+
 ## 0.2.388
 
 - With ReactiveKernelsWGSL 0.1.3, `wgsl_source` asks the providers registered

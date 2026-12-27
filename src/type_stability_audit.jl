@@ -130,7 +130,8 @@ function _code_boundary_calls(::Type{typeof(get!)}, ci, statement)
     length(statement.args) == 5 || return nothing
     mi = _code_method_instance(statement)
     mi !== nothing && mi.def isa Method && mi.def.module === Base || return nothing
-    F, D = map(x -> _code_argument_type(ci, x), statement.args[3:4])
+    F = _code_argument_type(ci, statement.args[3])
+    D = _code_argument_type(ci, statement.args[4])
     F isa DataType && F <: Union{Function,Type} && D <: Dict || return nothing
     target = Tuple{F}
     Core._hasmethod(target) ? (target,) : ()
@@ -270,7 +271,15 @@ function _code_signature_text(@nospecialize(tt))
     F, arguments = tt.parameters[1], tt.parameters[2:end]
     callee = F isa DataType && Base.issingletontype(F) && F <: Function ?
         string(F.instance) : "(::$F)"
-    callee * "(" * join(("::$T" for T in arguments), ", ") * ")"
+    # Printed, not joined: a string joined from values of unknown type may be
+    # annotated, and that code is discarded with other packages' strings.
+    io = IOBuffer()
+    print(io, callee, "(")
+    for (k, T) in enumerate(arguments)
+        print(io, k == 1 ? "::" : ", ::", T)
+    end
+    print(io, ")")
+    String(take!(io))
 end
 
 # The call `statement` of `ci` makes into `mi`, from the method labelled

@@ -24,6 +24,8 @@ The rule owns a callable. It does not attach a method to somebody else's primiti
 
 A rule's graph may call a prepared kernel, for instance as its primal: `y = child(x)`. That kernel may hold bound values natively. `jax_source` and `cpp_source` translate the call when the kernel has none, and refuse bound values as they do in any kernel.
 
+`wgsl_source` and `prepare_device` translate an ordinary call of a rule, which asks for its value only, as they translate a kernel with the code of the primal. A `DeviceGradient` of a kernel that calls the rule takes the derivative from the graph.
+
 ## Vector directions
 
 A general derivative graph names forward directions, the output tangent, the output covector and input cotangents. Fixed data is marked with `nothing` in both derivative mappings.

@@ -552,7 +552,7 @@ function _kernel_arms_disagree(values, record_of)
         r = record_of(value)
         r === nothing || push!(records, r)
     end
-    records = unique(records)
+    records = _unique(records)
     length(records) > 1 || (length(records) == 1 && _any_of(_kernel_plain_tuple, values))
 end
 function _kernel_plain_results(ex)
@@ -3524,7 +3524,7 @@ function _kernel_property_call(ex, mod, ports, unread)
     results = spec === nothing ? nothing : _kernel_record_names(spec)
     results === nothing && return Any[_kernel_property_statement(ex)]
     names = Any[name(t) for t in targets]
-    missing_names = unique(Any[n for n in names if !_symbol_in(n, results)])
+    missing_names = _unique(Any[n for n in names if !_symbol_in(n, results)])
     isempty(missing_names) || throw(ArgumentError(string("@kernel: `", ex, "` reads `", join(missing_names, "`, `"),
         "`, but the kernel's results are `", join(results, "`, `"), "`")))
     positions = Int[findfirst(result -> result === n, results)::Int for n in names]
@@ -3595,7 +3595,7 @@ function _kernel_authored_plate_expr(rhs, mod,
             push!(arguments, generated)
         end
     end
-    length(unique(formals)) == length(formals) || throw(ArgumentError(
+    length(_unique(formals)) == length(formals) || throw(ArgumentError(
         "plate do-block argument names must be unique"))
 
     # A caller name the cell reads without threading it is a closure capture: the
@@ -3765,7 +3765,8 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
         # The arm is one statement as written, so it may write into its arrays:
         # it stays whole, for its parts would run in no fixed order.
         locals = Set{Symbol}(first(d) for d in _kernel_enclosing_declarations(arm.args, ()))
-        _any_of(s -> !isempty(_written_values(s, mod, union(names, locals))) || _writes_somewhere(s, mod), arm.args) &&
+        known = union!(_symbol_set(names), locals)
+        _any_of(s -> !isempty(_written_values(s, mod, known)) || _writes_somewhere(s, mod), arm.args) &&
             return nothing
         bind_arguments || _kernel_check_cell_statements(arm, names, "a plate cell branch", mod)
     end
@@ -3952,7 +3953,7 @@ function _kernel_authored_scan_expr(rhs, mod,
                   "scan do-block arguments must be bare names: (carry, x, shared...)"))
     length(formals) >= 2 || throw(ArgumentError(
         "scan do-block needs at least (carry, x): the threaded carry and the per-step element"))
-    length(unique(formals)) == length(formals) || throw(ArgumentError(
+    length(_unique(formals)) == length(formals) || throw(ArgumentError(
         "scan do-block argument names must be unique"))
 
     # Split the call into positional operands, the required `init =` carry seed
@@ -5413,8 +5414,9 @@ _destructures_properties(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 # The statements of `(; a, b) = x`, the last one its value.
 function _property_statements(ex)
     slot = gensym(:destructured)
-    Any[Expr(:(=), slot, _split_property_destructuring(ex.args[2]));
-        _property_reads(ex.args[1], slot); slot]
+    statements = Any[Expr(:(=), slot, _split_property_destructuring(ex.args[2]))]
+    _push_each!(statements, _property_reads(ex.args[1], slot))
+    push!(statements, slot)
 end
 # A binding whose target stays: only its value is rewritten.
 _split_binding_value(b) = Meta.isexpr(b, :(=), 2) ?
@@ -5851,8 +5853,9 @@ function _kernel_branch_parts(ex)
 end
 
 function _kernel_branch_unwrap(ex)
-    ex isa Expr && ex.head === :block || return ex
-    statements = [arg for arg in ex.args if !(arg isa LineNumberNode)]
+    ex isa Expr || return ex
+    ex.head === :block || return ex
+    statements = Any[arg for arg in ex.args if !(arg isa LineNumberNode)]
     length(statements) == 1 ? _kernel_branch_unwrap(only(statements)) : ex
 end
 

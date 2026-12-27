@@ -285,7 +285,7 @@ function _walk!(w::Statements, out, s::If)
 end
 
 # The names a loop threads that may hold arrays, with their types.
-_kept(w::Statements, s::Union{Repeat,While}) = [_operand(w, n) => type_of(w.procedure, n)
+_kept(w::Statements, s::Union{Repeat,While}) = Any[_operand(w, n) => type_of(w.procedure, n)
     for n in joined(s, w.facts) if !isbitstype(type_of(w.procedure, n))]
 
 function _walk!(w::Statements, out, s::Repeat)

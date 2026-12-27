@@ -408,7 +408,7 @@ end
 # call, so such a preparation is not retained.
 function _reuses_bound_preparation(@nospecialize(bound), @nospecialize(passes))
     bound === () && return false
-    all(pass -> Base.issingletontype(typeof(pass)), passes) || return false
+    _all_of(pass -> Base.issingletontype(typeof(pass)), passes) || return false
     # Whether there is any pair, without building the pairs `_prepare_bound!`
     # builds (and checks) again.
     bound isa Pair || !isempty(bound)

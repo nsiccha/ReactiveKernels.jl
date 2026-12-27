@@ -104,7 +104,7 @@ Base.hash(a::_PMValue, h::UInt) = hash(a.data, hash(a.kind, hash(:_PMValue, h)))
 # `(:enumerate, d)` and `(:zip, ds)`. The sources are the arguments whose
 # positions are iterated.
 _pm_sources(d) = _symbol_in(d[1], (:positions, :over)) ? Int[d[2]] :
-    d[1] === :eachindex_many ? unique(Int[j for j in d[2]]) :
+    d[1] === :eachindex_many ? unique!(_vector(Int, d[2])) :
     d[1] === :enumerate ? _pm_sources(d[2]) : _pm_zip_sources(d[2])
 # Collected in a loop: `reduce(vcat, …)` of an untyped list also matches the
 # device arrays' methods, whose stores LLVM.jl extends.
@@ -150,7 +150,7 @@ function _pm_standard_vector(T)
         return I isa DataType && all(_pm_onebased_index, I.parameters)
     end
     isconcretetype(T) && !(T <: Union{Base.IdentityUnitRange,Base.Slice}) || return false
-    generic(f, sig) = (m = which(f, sig); m.module === Base && m.sig isa DataType &&
+    generic(f, sig) = (m = _method_of(f, sig); m.module === Base && m.sig isa DataType &&
                        m.sig.parameters[2] in (AbstractArray, AbstractVector, Any))
     generic(iterate, Tuple{T}) && generic(eachindex, Tuple{T}) && generic(axes, Tuple{T})
 end
@@ -167,7 +167,7 @@ function _pm_standard_matrix(T)
         return I isa DataType && all(_pm_onebased_index, I.parameters)
     end
     isconcretetype(T) && !(T <: Base.ReinterpretArray) || return false
-    m = which(axes, Tuple{T})
+    m = _method_of(axes, Tuple{T})
     m.module === Base && m.sig isa DataType && m.sig.parameters[2] in (AbstractArray, Any)
 end
 _pm_is_matrix(T) = T isa Type && T !== Union{} && T <: AbstractMatrix
@@ -1058,7 +1058,7 @@ function _cell_position_form(f, params, args)
     matrices = unique!(Int[inputs[k] for k in proof.matrices]::Vector{Int})
     extents = Tuple{Symbol,Vararg{Int}}[e[1] === :size ? (:size, inputs[e[2]], e[3]) : e
                                         for e in proof.extents]
-    n = length(params)
+    n = length(params)::Int
     indices = [Int[] for _ in 1:n]
     _CellForm(:position_map, roles, zeros(Int, n), sources, 0, indices, Any[],
         _cell_direct_reads(indices), nothing, Any[nothing for _ in 1:n], nothing,

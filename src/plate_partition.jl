@@ -2492,7 +2492,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
     for (k, st) in enumerate(body.args)
         kinds[k] === :plan && _symbol_refs!(refs, st)
     end
-    needed_shapes = intersect(refs, keys(shapes))
+    needed_shapes = Set{Symbol}(ref for ref in refs if haskey(shapes, _untyped(ref)))
     pending_shapes = collect(needed_shapes)
     while !isempty(pending_shapes)
         name = pop!(pending_shapes)
@@ -2503,7 +2503,7 @@ function _partition_plan_classify(body::Expr, data_names, ops, forced::Set{Symbo
         end
     end
     for (k, st) in enumerate(body.args)
-        kinds[k] === :shape && !(st.args[1] in needed_shapes) && (kinds[k] = :main)
+        kinds[k] === :shape && !_symbol_in(st.args[1], needed_shapes) && (kinds[k] = :main)
     end
     any(k -> k !== :main, kinds) || return nothing
     # The plan's body: its statements with every statement they depend on (a
