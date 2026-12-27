@@ -79,7 +79,7 @@ _cpp_is_slice_index(index) = index === Colon() || (index isa _CppValue && index.
 # (status 3), as an element read's is. The copy is one runtime loop per kept
 # axis.
 function _cpp_slice(ctx, array, indices)
-    array.T <: AbstractUnitRange && _cpp_error(ctx, "a slice of a range is not translated yet")
+    _cpp_lazy_range(array.T) && _cpp_error(ctx, "a slice of a range is not translated yet")
     E = eltype(array.T)
     E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a slice of a ", array.T, " is not translated yet; ",
         "slices of numerical vectors and matrices are")
@@ -335,10 +335,10 @@ function _cpp_slice_index_value(target, d)
     _CppValue("rk_cpp::range{$(target.firsts[d]), $(target.firsts[d]) + $(target.counts[k]) - 1}", UnitRange{Int64})
 end
 
-# A gather index: a vector of integer positions. A range is a slice
-# (`_cpp_slice`) and a Boolean vector a mask, so neither is one.
+# A gather index: a vector of integer positions, or a stepped range of them. A
+# unit range is a slice (`_cpp_slice`) and a Boolean vector a mask, so neither is one.
 _cpp_is_gather_index(index) = index isa _CppValue && index.T <: AbstractVector &&
-    !(index.T <: AbstractRange) && eltype(index.T) <: Integer && eltype(index.T) !== Bool
+    (!(index.T <: AbstractRange) || index.T === _CppStepRange) && eltype(index.T) <: Integer && eltype(index.T) !== Bool
 # A gather index or a mask, a vector of Booleans selecting the entries where it
 # is true.
 _cpp_is_array_index(index) = _cpp_is_gather_index(index) ||

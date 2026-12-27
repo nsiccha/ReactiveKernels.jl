@@ -124,8 +124,6 @@ end
     @test_throws CppEmissionError cpp_source(boolean_index; want = :result)
     @test_throws CppEmissionError cpp_source(nonboolean_not; want = :result)
     @test_throws CppEmissionError cpp_source(unsupported_literal; want = :result)
-    @test_throws CppEmissionError cpp_source(helper_alias; want = :result)
-    @test_throws CppEmissionError cpp_source(branch_alias; want = :result)
 
     compiler = Sys.which("c++")
     if compiler === nothing
@@ -137,7 +135,8 @@ end
             (minimum_pair, :sem_minimum), (maximum_pair, :sem_maximum),
             (integer_conversion, :sem_integer_conversion), (integer_store, :sem_integer_store),
             (real_power, :sem_power), (real_sine, :sem_sine),
-            (call_order, :sem_call_order), (repeated_condition, :sem_repeated_condition))
+            (call_order, :sem_call_order), (repeated_condition, :sem_repeated_condition),
+            (helper_alias, :sem_helper_alias), (branch_alias, :sem_branch_alias))
         sources = [cpp_source(spec; want = :result, name) for (spec, name) in specs]
         mktempdir() do dir
             source = joinpath(dir, "semantics.cpp")
@@ -210,6 +209,14 @@ end
                 @test_throws DomainError sin(Inf)
                 @test ccall(sine, Cint, (Cdouble, Ref{Cdouble}), 0.5, scalar_result) == 0
                 @test scalar_result[] ≈ sin(0.5)
+
+                # A write through the second name is read through the first.
+                helper, branch = Libdl.dlsym(handle, :sem_helper_alias), Libdl.dlsym(handle, :sem_branch_alias)
+                for n in (1, 3)
+                    @test ccall(helper, Cdouble, (Int64,), n) == prepare(helper_alias; want = :result)(n) == 2.0
+                    @test all(ccall(branch, Cdouble, (Int64, Bool), n, flag) ==
+                              prepare(branch_alias; want = :result)(n, flag) == 3.0 for flag in (true, false))
+                end
 
                 order = Libdl.dlsym(handle, :sem_call_order)
                 repeated = Libdl.dlsym(handle, :sem_repeated_condition)

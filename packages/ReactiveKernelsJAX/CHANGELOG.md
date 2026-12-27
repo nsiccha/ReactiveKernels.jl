@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4
+
+- `jax_source` translates a helper that writes an array it is given and returns the
+  whole array, also where it returns early or passes on what another helper returned:
+  after `v = fill!(out, x)` a later write through `v` or `out` is read through both. It
+  was refused, because the names might share an array. A helper that returns its
+  argument on one path and another array on the other is still refused.
+
 ## 0.1.3
 
 - Re-export modules to pick up fixes for shared arrays in `prepare_data`.

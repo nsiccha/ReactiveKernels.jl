@@ -23,6 +23,7 @@ const SITE_PAGES = [
         "C++ arrays" => "cpp-arrays.md",
         "C++ arrays with three axes" => "cpp-cubes.md",
         "C++ views" => "cpp-views.md",
+        "C++ shared arrays and tuples" => "cpp-shared-arrays.md",
         "C++ vectors that grow" => "cpp-growth.md",
         "C++ tables, tuples and local helpers" => "cpp-tables.md",
         "C++ summary operations" => "cpp-summaries.md",

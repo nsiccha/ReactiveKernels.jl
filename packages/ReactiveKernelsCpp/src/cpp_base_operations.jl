@@ -445,6 +445,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_call(ctx, _cpp_concatenated, Any[rows, eltype(eltype(rows.T))])
     elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))
+    elseif f === step && length(args) == 1 && args[1] isa _CppValue && args[1].T === _CppStepRange
+        return _cpp_step_range_field(ctx, args[1], "step")
     elseif f in (first, last) && length(args) == 2 && _cpp_indexed(args[1])
         return _cpp_end_entries(ctx, f, _cpp_value.(Ref(ctx), args)...)
     elseif f === push!
@@ -588,6 +590,7 @@ end
 # empty. A unit range holds its ends, so an empty one has both, as in Julia:
 # `last(3:1)` is 2.
 function _cpp_end_entry(ctx, f, x)
+    x.T === _CppStepRange && return _cpp_step_range_field(ctx, x, f === first ? "first" : "last")
     if x.T <: AbstractUnitRange
         r = _cpp_name!(ctx, :range_operand)
         _cpp_line!(ctx, "const rk_cpp::range $r = $(x.code);")
@@ -619,7 +622,7 @@ function _cpp_array_copy(ctx, A, x)
         "`", A, "` of a ", x.T, " is not translated yet; of a numerical vector, matrix or unit range it is")
     N = ndims(x.T)
     Array{eltype(x.T),N} <: A &&
-        return _cpp_call(ctx, x.T <: AbstractUnitRange ? _cpp_collect : copy, Any[x])
+        return _cpp_call(ctx, _cpp_lazy_range(x.T) ? _cpp_collect : copy, Any[x])
     E = eltype(A)
     E in _CPP_SCALAR_TYPES && Array{E,N} <: A || _cpp_error(ctx, "`", A, "` of a ", x.T, " is not translated; ",
         "an array type of the operand's dimensions, with a numerical element type or none, is")
@@ -1510,7 +1513,7 @@ function _cpp_broadcast_assign!(ctx, ex)
     cube = element === nothing && _cpp_is_cube(destination.T)
     cube || destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
         _cpp_error(ctx, "`.=` into a ", destination.T, " is not translated yet; into a vector or matrix it is")
-    destination.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+    destination.owned || _cpp_refuse_write(ctx, destination)
     _cpp_wrapper_write!(ctx, destination)
     if !_cpp_is_local_name(ctx, destination.code)
         name = _cpp_name!(ctx, :broadcast_destination)
@@ -1652,7 +1655,7 @@ function _cpp_indexed_broadcast_assign!(ctx, ex)
         _cpp_operand_order(Any[lhs.args; rhs]), 1; read = true, written = true))
     _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
     array.T <: AbstractArray || _cpp_error(ctx, "`", ex, "` into a ", array.T, " is not translated yet")
-    array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+    array.owned || _cpp_refuse_write(ctx, array)
     _cpp_element_needs_alias(eltype(array.T)) && _cpp_error(ctx,
         "replacing an array element that contains arrays needs storage-escape tracking; not translated yet")
     _cpp_wrapper_write!(ctx, array)

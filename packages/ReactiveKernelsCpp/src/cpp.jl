@@ -10,7 +10,9 @@ Emission.register_target!(:cpp, CppTarget())
 # A template's `literal` is that text where it is known
 # (`_cpp_interpolation`, `_cpp_string_product`, `_cpp_join`).
 struct _CppMessageTemplate end
-_cpp_julia_type(T) = T === _CppMessageTemplate ? String : T
+_cpp_julia_type(T) = T === _CppMessageTemplate ? String : T === _CppStepRange ? StepRange{Int64,Int64} : T
+# Whether a value of type `T` is a range that both runtimes hold by its ends, not by its entries.
+_cpp_lazy_range(T) = T <: AbstractUnitRange || T === _CppStepRange
 # A value held as text: a string, an authored message, or a `Symbol` that a
 # translation reads at run time (`_cpp_value`), which is its name.
 _cpp_textual(T) = _cpp_julia_type(T) === String || T === Symbol
@@ -165,7 +167,7 @@ _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
     String[], Set{String}(), Dict{String,Int}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
     Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}(), Any[], Set{Symbol}())
 
-_cpp_error_text(ctx, parts...) = string(parts...) *
+_cpp_error_text(ctx, parts...) = string((p === _CppStepRange ? _cpp_julia_type(p) : p for p in parts)...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")
 _cpp_error(ctx, parts...) = throw(CppEmissionError(_cpp_error_text(ctx, parts...)))
 # `_cpp_error` in the form the readers shared by all targets take (`Emission.operation_body`).
@@ -275,6 +277,7 @@ function _cpp_type(T)
     (_cpp_is_table(T) ? any(_cpp_int128_contained, (_cpp_table_key(T), _cpp_table_value(T))) :
         T isa DataType && T <: AbstractArray && _cpp_int128_contained(eltype(T))) && _cpp_int128_element(T)
     T <: AbstractUnitRange && return "rk_cpp::range"
+    T === _CppStepRange && return "rk_cpp::step_range"
     _cpp_is_table(T) && return _cpp_table_type(T)
     (_stored_array(T) && T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     _stored_array(T) && T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
@@ -357,7 +360,7 @@ end
 # A never-returning arm has no Julia value. The portable runtime represents
 # its exit with the shared error channel; contextualize only the unreachable
 # C++ return slot, so a lazy conditional can retain its other arm's type.
-function _cpp_bottom_as(ctx, value, T; owned = false)
+function _cpp_bottom_as(ctx, value, T; owned = false, like = nothing)
     _cpp_is_bottom(value) || return value
     child = _cpp_subcontext(ctx)
     _cpp_bottom!(child, value)
@@ -367,6 +370,12 @@ function _cpp_bottom_as(ctx, value, T; owned = false)
         # type without requiring that type to have a default constructor.
         _cpp_line!(child, "std::terminate(); // the authored throw cannot return")
         body = join("  " .* child.lines, "\n")
+        if _cpp_is_shared(ctx, like)
+            # So a conditional with this arm stays a reference to the other's array.
+            code = "([&]() RK_CPP_INLINE_LAMBDA -> $type& {\n$body\n}())"
+            _cpp_note_reference!(ctx, code, _cpp_object(ctx, like.code))
+            return _CppValue(code, T, owned)
+        end
         return _CppValue("([&]() RK_CPP_INLINE_LAMBDA -> $type {\n$body\n}())", T, owned)
     end
     _cpp_line!(child, "return $type{};")
@@ -374,9 +383,9 @@ function _cpp_bottom_as(ctx, value, T; owned = false)
 end
 function _cpp_conditional(ctx, condition, left, right)
     if _cpp_is_bottom(left) && !_cpp_is_bottom(right)
-        left = _cpp_bottom_as(ctx, left, right.T; owned = right.owned)
+        left = _cpp_bottom_as(ctx, left, right.T; owned = right.owned, like = right)
     elseif _cpp_is_bottom(right) && !_cpp_is_bottom(left)
-        right = _cpp_bottom_as(ctx, right, left.T; owned = left.owned)
+        right = _cpp_bottom_as(ctx, right, left.T; owned = left.owned, like = left)
     end
     if left.T !== right.T && _cpp_julia_type(left.T) === _cpp_julia_type(right.T) === String
         return _CppValue("($condition ? $(left.code) : $(right.code))", _CppMessageTemplate)
@@ -384,6 +393,7 @@ function _cpp_conditional(ctx, condition, left, right)
     left.T == right.T || _cpp_error(ctx, "conditional arms have different types: ", left.T, " and ", right.T)
     code = "($condition ? $(left.code) : $(right.code))"
     _cpp_note_conditional!(ctx, code, left, right)
+    _cpp_note_conditional_alias!(ctx, code, left, right)
     _CppValue(code, left.T, _cpp_common_owned(left.T, (left.owned, right.owned)))
 end
 
@@ -444,7 +454,7 @@ end
 # only on its path, which keeps its call as the value's code.
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[], completed = nothing,
-                     lazy = false)
+                     lazy = false, final = false)
     if locals !== nothing
         locals = copy(locals)
         for name in arguments
@@ -471,7 +481,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         rebound = _cpp_rebinds(body, name)
         _cpp_constant_exception(operand) && !rebound && continue
         binding = _cpp_name!(child, name)
-        declaration = (_stored_array(operand.T) || _cpp_is_table(operand.T)) && !rebound ? "auto&& " : "auto "
+        declaration = rebound ? "auto " : _cpp_reference(ctx, operand.T)
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
         # A callee only reads a table (`cpp_tables.jl`).
         child.locals[name] = _CppValue(binding, operand.T, _cpp_is_table(operand.T) ? false : operand.owned,
@@ -484,9 +494,9 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         # shares with the caller: writing the copy refuses, as for a copied input.
         rebound && !_cpp_is_portable(ctx) && _cpp_set_owned!(child, name, _cpp_borrowed(operand.T))
     end
-    borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && _stored_array(v.T))
     mark = length(ctx.ownership.changes)
     levels = length(_cpp_branch_locals(ctx))
+    _cpp_begin_body!(child, locals !== nothing, final)
     value = _cpp_body!(child, body; result = true, completed, functions = !lazy)
     _cpp_settle_owned!(ctx, mark)
     if _cpp_unstored(value)
@@ -497,16 +507,16 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         return value
     end
     escaping = Any[child.returns...; value]
+    alias = _cpp_returned_alias!(ctx, child.lines, escaping, order; lazy, what = "a source helper")
+    alias === nothing || return alias
     if !_cpp_is_portable(ctx)
-        alias = "returning an existing owned-array alias from a source helper is not translated yet"
         for v in escaping
-            v isa _CppValue && _stored_array(v.T) && v.owned || continue
-            v.code in borrowed_names && _cpp_error(ctx, alias)
+            _cpp_owns_array(v) || continue
             # A local of an enclosing conditional's arms may live in storage
             # declared outside this body; that is known once the source is.
             level = _cpp_branch_level(ctx, v.code)
-            level === nothing ||
-                push!(_cpp_branch_escapes(ctx), (level, levels, CppEmissionError(_cpp_error_text(ctx, alias))))
+            level === nothing || push!(_cpp_branch_escapes(ctx), (level, levels, CppEmissionError(_cpp_error_text(ctx,
+                "returning an existing owned-array alias from a source helper is not translated yet"))))
         end
     end
     types = Any[v.T for v in child.returns if v.T !== Union{}]
@@ -772,7 +782,7 @@ function _cpp_called(ctx, called, parameters)
     _CppValue(code, called.T, called.owned)
 end
 # Only storage passes, so a scalar's call is one signature however it is read.
-_cpp_holds_alone(ctx, v::_CppValue) = _cpp_has_array(v.T) && !(v.T <: AbstractUnitRange) &&
+_cpp_holds_alone(ctx, v::_CppValue) = _cpp_has_array(v.T) && !_cpp_lazy_range(v.T) &&
     (v.code in ctx.ownership.fresh || v.code in ctx.ownership.expiring)
 # The C++ parameter of a numerical argument: its portable storage type. A
 # value whose C++ code is no ordinary value of that type (a scan's history
@@ -786,7 +796,7 @@ end
 _cpp_parameter_representable(T) =
     (_cpp_label(T) || _cpp_label_column(T)) && _cpp_parameter_representable(_cpp_label_storage(T)) ||
     T in _CPP_SCALAR_TYPES || T === Vector{String} || T === Vector{Symbol} ||
-    T === UnitRange{Int64} || T === Base.OneTo{Int64} || _cpp_exception_info(T) !== nothing ||
+    T === UnitRange{Int64} || T === Base.OneTo{Int64} || T === _CppStepRange || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) || _cpp_is_cube(T) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T))) ||
     (_record_struct(T) && all(F -> F === Nothing || _cpp_parameter_representable(F), _cpp_record_types(T)))
@@ -958,7 +968,7 @@ function _cpp_field_indices(T, keys)
         i = key isa Integer ? Int(key) : T <: NamedTuple ? findfirst(==(key), fieldnames(T)) : nothing
         i isa Int && 1 <= i <= fieldcount(T) || return ()
         F = fieldtype(T, i)
-        _cpp_has_array(F) && !(F <: AbstractUnitRange) && push!(indices, i)
+        _cpp_has_array(F) && !_cpp_lazy_range(F) && push!(indices, i)
     end
     Tuple(indices)
 end
@@ -1392,7 +1402,7 @@ end
 _cpp_owned_differs(T, a, b) = _cpp_is_record(T) ?
     any(i -> _cpp_owned_differs(_cpp_record_type(T, i), _cpp_field_owned(a, i), _cpp_field_owned(b, i)),
         eachindex(_cpp_record_types(T))) :
-    _cpp_has_array(T) && !(T <: AbstractUnitRange) && a != b
+    _cpp_has_array(T) && !_cpp_lazy_range(T) && a != b
 _cpp_borrowed(T) = _cpp_common_owned(T, [false])
 _cpp_storage_owned(ctx, v::_CppValue) = get(ctx.ownership.storage, v.code, v.owned)
 function _cpp_set_owned!(ctx, name, owned)
@@ -1491,8 +1501,9 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
     end
     value = _cpp_reassigned_view(ctx, name, value)
     code = _cpp_name!(ctx, name)
-    _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
-    _cpp_note_own!(ctx, code, value)
+    shared = _cpp_is_shared(ctx, value)
+    _cpp_line!(ctx, (shared ? "auto& " : "auto ") * code * " = " * value.code * ";")
+    shared || _cpp_note_own!(ctx, code, value)
     _cpp_pass_new_local!(ctx, name, value, code)
     _cpp_hold_elements!(ctx, name, value, code)
     ctx.locals[name] = _CppValue(code, value.T, value.owned)
@@ -1600,10 +1611,9 @@ function _cpp_assign!(ctx, lhs, value)
     if lhs isa Symbol && haskey(ctx.declarations, lhs)
         value = _cpp_assigned(ctx, ctx.declarations[lhs], value)
     end
-    if !_cpp_is_portable(ctx) && lhs isa Symbol && _stored_array(value.T) && value.owned &&
-           any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
-                       last(pair).code == value.code, ctx.locals)
-        _cpp_error(ctx, "owned-array alias assignment `$lhs` is not translated yet")
+    if !_cpp_is_portable(ctx) && lhs isa Symbol && _cpp_holds_array(value.T)
+        held = _cpp_check_aliases(ctx, lhs, value)
+        held === nothing || return held
     end
     lhs isa Symbol && _cpp_is_table(value.T) && any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
             last(pair).code == value.code, ctx.locals) && _cpp_error(ctx, "`", _cpp_authored_name(lhs),
@@ -1621,7 +1631,7 @@ function _cpp_assign!(ctx, lhs, value)
             return _cpp_table_set!(ctx, array, _cpp_expr(ctx, lhs.args[2]), value)
         _record_struct(array.T) && _cpp_error(ctx, "writing an entry of a `", array.T, "`, an immutable ",
                                              "record of its fields, is not translated")
-        array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+        array.owned || _cpp_refuse_write(ctx, array)
         # A newly allocated element could escape through this store from an
         # inner loop or callee. Until those mutation roots are tracked, do
         # not emit a store whose element would be freed at that scope's end.
@@ -1663,7 +1673,7 @@ function _cpp_assign!(ctx, lhs, value)
         return value
     elseif lhs isa Expr && lhs.head === :tuple
         name = _cpp_name!(ctx, :unpack)
-        _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+        _cpp_line!(ctx, (_cpp_is_shared(ctx, value) ? "auto& " : "auto ") * name * " = " * value.code * ";")
         if !_cpp_is_record(value.T) && value.T <: AbstractVector
             # Each target binds its entry in order (`_cpp_destructure_element`).
             _cpp_pass_storage!(ctx, value.code, name, false)
@@ -1716,7 +1726,7 @@ function _cpp_shadow_locals!(ctx, body; keep = Set{Symbol}())
     if body.head === :local
         for declaration in body.args, name in _cpp_local_names(declaration)
             name in keep && continue
-            delete!(ctx.locals, name)
+            _cpp_shadow!(ctx, name)
             delete!(ctx.declarations, name)
             delete!(ctx.unbound, name)
             delete!(ctx.pending, name)
@@ -1779,7 +1789,7 @@ function _cpp_local_type(ctx, T, owned)
     T === Nothing && return nothing
     _cpp_is_portable(ctx) && return _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return nothing
-    _cpp_has_array(T) && !(T <: AbstractUnitRange) && owned !== true && return nothing
+    _cpp_has_array(T) && !_cpp_lazy_range(T) && owned !== true && return nothing
     _cpp_type(T)
 end
 # Julia's conditional opens no scope: a local first assigned in its arms is
@@ -2240,7 +2250,7 @@ function _cpp_let_scope(ctx, bindings, body)
         end
         for name in _cpp_local_names(binding)
             push!(bound, name)
-            delete!(child.locals, name)
+            _cpp_shadow!(child, name)
             delete!(child.declarations, name)
             delete!(child.pending, name)
             haskey(declared.declarations, name) &&
@@ -2370,7 +2380,7 @@ function _cpp_statement!(ctx, ex)
                 local child = _cpp_subcontext(ctx)
                 delete!(child.locals, _CPP_TUPLE_BREAK)
                 _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
-                delete!(child.locals, iterator.args[1])
+                _cpp_shadow!(child, iterator.args[1])
                 delete!(child.declarations, iterator.args[1])
                 delete!(child.pending, iterator.args[1])
                 _cpp_collect_declarations!(child, ex.args[2])
@@ -2452,7 +2462,8 @@ function _cpp_statement!(ctx, ex)
 end
 _cpp_known_value(x) = x isa Union{Symbol,Type,Function,Module} ||
     Base.issingletontype(typeof(x)) && !(x isa Nothing)
-function _cpp_expr(ctx, ex)
+# `final` tells that `ex` is the value of the body around it.
+function _cpp_expr(ctx, ex; final = false)
     ex isa _CppValue && return ex
     ex isa _CppEvaluated && return ex.value
     ex isa Symbol && return _cpp_lookup(ctx, ex)
@@ -2653,28 +2664,31 @@ function _cpp_expr(ctx, ex)
                 # Julia introduces a fresh nested scope for each authored
                 # header binding; later local declarations belong to the last.
                 inner = Expr(:let, Expr(:block, bindings[2:end]...), ex.args[2])
-                return _cpp_expr(ctx, Expr(:let, first(bindings), inner))
+                return _cpp_expr(ctx, Expr(:let, first(bindings), inner); final)
             end
             order = ctx.ownership.views.count
             child, bottom = _cpp_let_scope(ctx, bindings, ex.args[2])
             bottom === nothing || return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
             mark = length(ctx.ownership.changes)
+            _cpp_begin_body!(child, false, final)
             value = _cpp_body!(child, ex.args[2]; result = true, functions = true)
             _cpp_settle_owned!(ctx, mark)
             if _cpp_unstored(value)
                 append!(ctx.lines, child.lines)
                 return value
             end
+            alias = _cpp_returned_alias!(ctx, child.lines, Any[child.returns...; value], order; what = "a `let`")
+            alias === nothing || return alias
             value = _CppValue(_cpp_wrap_array(ctx, child.lines, value.T, value.owned, [value.code], order),
                               value.T, value.owned)
             return value.T === Nothing ? _cpp_effects!(ctx, value) : value
         end
-        return _cpp_lambda(ctx, ex)
+        return _cpp_lambda(ctx, ex; final)
     elseif ex.head in (:if, :elseif)
         length(ex.args) == 3 || _cpp_error(ctx, "an if used as a value must have an else arm")
         condition = _cpp_expr(ctx, _cpp_condition_source(ex.args[1]))
         taken = _cpp_static_condition(condition)
-        taken === nothing || return _cpp_static_arm(ctx, taken ? ex.args[2] : ex.args[3])
+        taken === nothing || return _cpp_static_arm(ctx, taken ? ex.args[2] : ex.args[3]; final)
         condition = _cpp_boolean(ctx, condition)
         slots = _cpp_branch_open!(ctx, (ex.args[2], ex.args[3]))
         completing = Dict{Symbol,Any}[]
@@ -2682,8 +2696,8 @@ function _cpp_expr(ctx, ex)
             _cpp_branch_epilogue!(child, slots)
             push!(completing, child.locals)
         end
-        left = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[2]; completed, lazy = true), ctx, ex.args[1], ex.args[2], true)
-        right = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[3]; completed, lazy = true), ctx, ex.args[1], ex.args[3], false)
+        left = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[2]; completed, lazy = true, final), ctx, ex.args[1], ex.args[2], true)
+        right = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[3]; completed, lazy = true, final), ctx, ex.args[1], ex.args[3], false)
         _cpp_branch_close!(ctx, slots, completing)
         value = _cpp_conditional(ctx, condition, left, right)
         # Arms that return `nothing` run for their effects (`_cpp_lambda`).
@@ -2783,6 +2797,8 @@ function _cpp_expr(ctx, ex)
         named |= !isempty(elements) && all(x -> x isa Expr && x.head in (:(=), :kw), elements)
         names = Symbol[]
         alone = true
+        ends = Bool[]
+        hidden = get(ctx.locals, _CPP_HIDDEN_KEY, Tuple{String,String}[])
         order = _cpp_operand_order(Any[_labeled_value(x) for x in elements])
         for (j, x) in enumerate(elements)
             if named
@@ -2793,22 +2809,23 @@ function _cpp_expr(ctx, ex)
             end
             value = _cpp_keep!(ctx, _cpp_value(ctx, _cpp_expr(ctx, x)), order, j)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+            push!(ends, !_cpp_is_nothing(value) && _cpp_holds_array(value.T) && _cpp_ends_in_tuple(ctx, x, value, final))
             if _cpp_is_nothing(value)
                 push!(values, value)
                 continue
             end
             name = _cpp_name!(ctx, :tuple_element)
-            kind = _stored_array(value.T) ? "auto&& " : "auto "
-            _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+            _cpp_line!(ctx, _cpp_reference(ctx, value.T) * name * " = " * value.code * ";")
             # The literal holds alone the storage of every element that held
             # its own alone: fresh, or a local read here for the last time.
-            alone &= !_cpp_has_array(value.T) || value.T <: AbstractUnitRange || _cpp_holds_alone(ctx, value)
+            alone &= !_cpp_has_array(value.T) || _cpp_lazy_range(value.T) || _cpp_holds_alone(ctx, value)
             _cpp_pass_storage!(ctx, value.code, name, false)
             push!(values, _CppValue(name, value.T, value.owned))
+            _cpp_hide!(ctx, "an earlier value of the same tuple", last(values))
         end
-        !_cpp_is_portable(ctx) && any(value -> _stored_array(value.T) && !(value.T <: AbstractUnitRange), values) &&
-            _cpp_error(ctx, "tuples containing arrays require reference-preserving storage, not translated yet")
-        tuple = _cpp_tuple(values)
+        _cpp_is_portable(ctx) || (ctx.locals[_CPP_HIDDEN_KEY] = hidden)
+        _cpp_check_kept(ctx, order)
+        tuple = _cpp_held_tuple!(ctx, values, i -> ends[i])
         alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T) && push!(ctx.ownership.fresh, tuple.code)
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
     elseif ex.head === :vect
@@ -2833,10 +2850,11 @@ function _cpp_expr(ctx, ex)
         # The assigned value has two holders: the name and the expression.
         _cpp_check_grown_alias(ctx, ex.args[1], ex.args[2], value)
         name = _cpp_name!(ctx, :assigned_value)
-        kind = _stored_array(value.T) ? "auto&& " : "auto "
-        _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+        _cpp_line!(ctx, _cpp_reference(ctx, value.T) * name * " = " * value.code * ";")
         original = _CppValue(name, value.T, value.owned)
         _cpp_assign_in_order!(ctx, ex.args[1], ex.args[2], original)
+        # The exception runtime's local holds the array itself (`cpp_aliases.jl`).
+        !_cpp_is_portable(ctx) && ex.args[1] isa Symbol && _cpp_owns_array(original) && return ctx.locals[ex.args[1]]
         return original
     elseif ex.head === :local
         _cpp_statement!(ctx, ex)
@@ -2940,14 +2958,14 @@ end
 # The arm a conditional used as a value takes when its condition is known
 # while translating: the arm alone, and the locals it assigns are defined
 # after the conditional as when every completing arm assigns them.
-function _cpp_static_arm(ctx, arm)
+function _cpp_static_arm(ctx, arm; final = false)
     slots = _cpp_branch_open!(ctx, (arm,))
     completing = Dict{Symbol,Any}[]
     completed = isempty(slots) ? nothing : function (child)
         _cpp_branch_epilogue!(child, slots)
         push!(completing, child.locals)
     end
-    value = _cpp_lambda(ctx, arm; completed)
+    value = _cpp_lambda(ctx, arm; completed, final)
     _cpp_branch_close!(ctx, slots, completing)
     value
 end
@@ -3064,8 +3082,12 @@ function _cpp_tuple_fold(ctx, f, a::_CppValue)
 end
 function _cpp_held_record(ctx, value::_CppValue)
     _cpp_names_storage(value.code) && return value
+    # The exception runtime's record holds its arrays: a copy would not see a
+    # write. Another arm's local names storage too, and so may a conditional.
+    shared = !_cpp_is_portable(ctx) && _cpp_holds_array(value.T) && _cpp_is_lvalue(ctx, value.code)
+    shared && !haskey(ctx.ownership.views.objects, value.code) && return value
     name = _cpp_name!(ctx, :record)
-    _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+    _cpp_line!(ctx, (shared ? "auto& " : "auto ") * name * " = " * value.code * ";")
     _cpp_pass_storage!(ctx, value.code, name, false)
     _CppValue(name, value.T, value.owned, value.literal)
 end
@@ -3328,9 +3350,9 @@ function _cpp_call(ctx, f, args)
     f isa _TypeOperation && return _cpp_call(ctx, _type_operation_type(f), args)
     f === _native_mul && return _cpp_call(ctx, *, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
-    f === _kernel_tuple_pack && return _cpp_tuple(_cpp_value.(Ref(ctx), args))
+    f === _kernel_tuple_pack && return _cpp_held_tuple!(ctx, _cpp_value.(Ref(ctx), args))
     if f isa _KernelRecord
-        fields = _cpp_tuple(_cpp_value.(Ref(ctx), args))
+        fields = _cpp_held_tuple!(ctx, _cpp_value.(Ref(ctx), args))
         return _CppValue(fields.code, NamedTuple{_record_names(f),fields.T}, fields.owned)
     end
     f === stack && return _cpp_stack(ctx, args, Pair{Symbol,Any}[])
@@ -3517,7 +3539,8 @@ function _cpp_call(ctx, f, args)
         value = only(args)
         # Text is empty when it holds no bytes, as Julia's `isempty` of a
         # string tests (`ncodeunits(s) == 0`).
-        value isa _CppValue && value.T <: AbstractString && return _CppValue("(" * value.code * ").empty()", Bool)
+        value isa _CppValue && (value.T <: AbstractString || value.T === _CppStepRange) &&
+            return _CppValue("(" * value.code * ").empty()", Bool)
         return _CppValue("(rk_cpp::length(" * _cpp_code(ctx, only(args)) * ") == 0)", Bool)
     elseif f === eachindex
         length(args) == 1 || _cpp_error(ctx, "multiple eachindex arguments are not translated yet")
@@ -3528,7 +3551,8 @@ function _cpp_call(ctx, f, args)
     elseif f === Base.Broadcast.broadcast_shape
         return _cpp_broadcast_shape(ctx, args)
     elseif f === Colon() || f === (:)
-        length(args) == 2 || _cpp_error(ctx, "stepped ranges are not translated yet")
+        length(args) == 3 && return _cpp_stepped_range(ctx, args)
+        length(args) == 2 || _cpp_error(ctx, "a range of ", length(args), " parts has no method in Julia")
         return _CppValue("rk_cpp::range{" * join(_cpp_code.(Ref(ctx), args), ", ") * "}", UnitRange{Int64})
     elseif f === Base.OneTo || f === Base.OneTo{Int64} || f === Base.oneto
         return _cpp_oneto(ctx, args)
@@ -3556,7 +3580,7 @@ function _cpp_call(ctx, f, args)
         return _CppValue(code, Array{T,length(dims)}, true)
     elseif f === copy
         a = _cpp_value(ctx, only(args))
-        a.T <: AbstractUnitRange && return a
+        _cpp_lazy_range(a.T) && return a
         a.T <: AbstractMatrix && push!(ctx.features, :matrix)
         T = _cpp_is_cube(a.T) ? a.T : a.T <: AbstractMatrix ? Matrix{eltype(a.T)} : Vector{eltype(a.T)}
         # Storage nothing else holds, read for the last time, is already the
@@ -3664,6 +3688,9 @@ function _cpp_call(ctx, f, args)
         return _CppValue(convert * "<" * _cpp_type(f) * ">(" * a.code * ")", f)
     elseif f === identity
         return only(args)
+    elseif f === promote_type && all(a -> a isa Type, args)
+        # Known while translating. The operand of `typeof(x[i])` was evaluated in order.
+        return promote_type(args...)
     elseif f === eltype || f === typeof
         # Both read only the operand's static representation; the operand
         # itself was already evaluated in order.
@@ -3782,8 +3809,9 @@ end
 
 # Whether the exception runtime's `code` computes an array, which it then
 # returns by value: a function body's closure, or a runtime function other than
-# an element access. A name, a field and a conditional refer to existing storage.
-_cpp_computes_array(code) = startswith(code, "([&]()") ||
+# an element access. A name, a field, a conditional and a closure that returns
+# a reference (`_cpp_returned_alias!`) refer to existing storage.
+_cpp_computes_array(code) = startswith(code, "([&]()") && !startswith(code, "([&]() RK_CPP_INLINE_LAMBDA -> auto& ") ||
     startswith(code, "rk_cpp::") && !startswith(code, "rk_cpp::at(")
 # A call argument, held in a local of its own. An argument whose storage only
 # it holds passes that storage to a callee that `takes` it.
@@ -3795,8 +3823,7 @@ function _cpp_argument!(ctx, value, takes, fields = nothing)
     _cpp_constant_exception(value) && return value
     name = _cpp_name!(ctx, :argument)
     # A table is filled through the name that holds it (`cpp_tables.jl`).
-    kind = _stored_array(value.T) || _cpp_is_table(value.T) ? "auto&& " : "auto "
-    _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+    _cpp_line!(ctx, _cpp_reference(ctx, value.T) * name * " = " * value.code * ";")
     # A deferred `cumsum` result (`_cpp_cumsum_deferred`) binds by reference,
     # so the storage given to its name later is this argument's too.
     record = get(ctx.ownership.deferred, value.code, nothing)
@@ -4654,8 +4681,9 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
         # for its first entry, which gets a local of its own below.
         name = _cpp_name!(ctx, length(recipe.outputs) == 1 || _cpp_is_record(value.T) ?
                           first(recipe.outputs).name : :unpack)
-        _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
-        _cpp_note_own!(ctx, name, value)
+        shared = _cpp_is_shared(ctx, value)
+        _cpp_line!(ctx, (shared ? "auto& " : "auto ") * name * " = " * value.code * ";")
+        shared || _cpp_note_own!(ctx, name, value)
         _cpp_pass_storage!(ctx, value.code, name, length(recipe.outputs) == 1 &&
             get(reads, canon_id(plan.graph, only(recipe.outputs).id), 0) == 1)
         for (i, output) in enumerate(recipe.outputs)
@@ -4843,13 +4871,12 @@ function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
     if !_cpp_is_portable(ctx)
         length(outs) > 1 && any(v -> _stored_array(v.T), outs) && _cpp_error(ctx,
             "multiple array outputs require reference-preserving storage, not translated by the exception runtime")
-        length(outs) == 1 && _stored_array(only(outs).T) && only(outs).owned &&
-            any(v -> v isa _CppValue && v.code == only(outs).code, args) && _cpp_error(ctx,
-                "returning an existing owned-array alias from a prepared helper is not translated yet")
     end
     result = length(outs) == 1 ? only(outs) :
         _cpp_tuple(outs)
     _cpp_line!(child, "return " * result.code * ";")
+    alias = _cpp_returned_alias!(ctx, child.lines, Any[result], order; what = "a prepared helper")
+    alias === nothing || return alias
     _CppValue(_cpp_wrap_array(ctx, child.lines, result.T, result.owned, [result.code], order), result.T, result.owned)
 end
 
@@ -5206,12 +5233,15 @@ template<class T> view<T> prefix(const std::vector<T>& a, int64_t n) {
     cpp_source(spec; have, want, types=nothing, name=:kernel, runtime=:exceptions, gradient=()) -> String
 
 Emit C++17 source for a supported RK plan. In the default exception runtime,
-one scalar or vector output is supported. Scalars are C ABI
+one scalar, vector or tuple output is supported. Scalars are C ABI
 arguments; each vector input becomes `const T* <name>_data, int64_t <name>_size`.
 The selected `name` has C linkage. A scalar WANT returns its scalar value. A
 vector WANT appends `T* rk_result_data, int64_t rk_result_capacity` and returns
 its length as `int64_t`; the caller owns that result storage. Passing a null
 result pointer and zero capacity queries the length without copying.
+A tuple of numbers, vectors and matrices returns through the records that
+`runtime=:portable` uses, described below:
+`void name(const name_inputs*, name_outputs*)`.
 Lengths remain runtime inputs. Index checks
 throw C++ exceptions, which an embedding wrapper must catch before crossing its
 foreign-function boundary. This emitter contains no AD implementation: compile
@@ -5300,6 +5330,8 @@ function Emission.emission(::CppTarget, ::typeof(cpp_source), spec::KernelSpec; 
     cpp_source(p; types, name, runtime, gradient)
 end
 
+include("cpp_ranges.jl")
+include("cpp_aliases.jl")
 include("cpp_closures.jl")
 include("cpp_loops.jl")
 include("cpp_steps.jl")
@@ -5365,8 +5397,9 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
         e = _cpp_source_portable(ctx, p, input_types, name, ports)
         return entry ? e : e.source
     end
-    args = String[]
+    args, names = String[], String[]
     values = Dict{ValueId,Any}()
+    record = nothing
     for (v, T) in _zip(p.have, input_types)
         isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
         _cpp_int128_port(ctx, T, v.name)
@@ -5377,9 +5410,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
         W = _cpp_label_storage(T)
         if W <: Vector && eltype(W) <: Union{AbstractFloat,Integer,Bool}
             push!(args, "const " * _cpp_type(eltype(W)) * "* " * n * "_data", "int64_t " * n * "_size")
-            _cpp_guard!(ctx, n * "_size < 0 || (" * n * "_size != 0 && " * n * "_data == nullptr)", 1,
-                        "std::invalid_argument(\"RK input vector\")")
-            _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(W)) * "> " * n * "{" * n * "_data, " * n * "_size};")
+            _cpp_vector_input!(ctx, n, eltype(W), n * "_data", n * "_size")
             push!(ctx.ownership.views.pointers, n)
             ctx.ownership.views.origins[n] = _CppArrayOrigin(n, false)
         elseif W <: Union{AbstractFloat,Integer,Bool}
@@ -5389,7 +5420,9 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
                 "; this pointer/length ABI requires ordinary vectors with one-based contiguous storage")
         end
         values[canon_id(p.graph, v.id)] = _CppValue(n, T)
+        push!(names, n)
     end
+    input_end = length(ctx.lines)
     outs = _cpp_plan_body!(ctx, p, values)
     length(outs) == 1 || _cpp_error(ctx, "the C ABI currently returns one WANT")
     result = _cpp_unlabelled(only(outs))
@@ -5410,14 +5443,18 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     elseif result.T <: Union{AbstractFloat,Integer,Bool}
         _cpp_line!(ctx, "return " * result.code * ";")
         return_type = _cpp_type(result.T)
+    elseif result.T <: Union{Tuple,NamedTuple}
+        # A tuple returns through records, as the portable runtime's does.
+        record = _cpp_record_export(ctx, p, input_types, names, input_end, result, name)
+        args, return_type = record.args, "void"
     else
-        _cpp_error(ctx, "the C ABI output must be a numerical scalar or vector; `", only(p.want).name, "` is a ", result.T)
+        _cpp_error(ctx, "the C ABI output must be a numerical scalar, vector or tuple; `", only(p.want).name, "` is a ", result.T)
     end
     prototype = return_type * " " * string(name) * "(" * join(args, ", ") * ")"
-    header = _cpp_c_header("", prototype, name)
+    header = _cpp_c_header(record === nothing ? "" : record.declarations, prototype, name)
     body = _cpp_finished(ctx, join("  " .* _cpp_with_rule_slots(ctx.lines), "\n"))
     "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_header_source(header) *
-        _cpp_runtime() * _cpp_feature_runtime(ctx) * _cpp_helper_text(ctx) *
+        _cpp_runtime() * _cpp_feature_runtime(ctx) * (record === nothing ? "" : record.runtime) * _cpp_helper_text(ctx) *
         "\nextern \"C\" " *
         return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" * body * "\n}\n"
 end
