@@ -1492,7 +1492,13 @@ _js_isclosure(v) = v isa _JsStruct && v.T isa Type && v.T <: Function
 
 function _js_assign_slot!(ir::_JsIR, n, v)
     name = ir.slot_names[n]
-    if isempty(name) && v isa _JsComposite
+    if v isa _JsVal && !v.static && !v.ref && v.T === Union{}
+        # `x = throw(e)` assigns nothing, and JavaScript's `throw` is a statement.
+        _js_flush!(ir)
+        _js_line!(ir.fn, v.code * ";")
+        # A local that another arm assigns too keeps what that arm gives it.
+        isempty(name) && (ir.slots[n] = v)
+    elseif isempty(name) && v isa _JsComposite
         if !_js_settled(ir, v, ir.multiblock)
             _js_flush!(ir)
             v = _js_settle!(ir, v, ir.ci.slotnames[n]; everywhere = ir.multiblock)
@@ -2585,9 +2591,22 @@ _js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
 _js_numbers_first!(ir::_JsIR, v) =
     v isa _JsVal && !v.static && v.T isa Type && v.T <: Number ? _js_simple!(ir, v, "s") : v
 
+# A broadcast reads a matrix slice, `view(m, :, k) .+ 1`, and a part of a vector,
+# `view(x, 2:n) .+ 1`, from a copy taken before its loop, as the functions of a
+# whole slice do (`_js_slice_copy`).
+_js_slices_first!(ir::_JsIR, v::_JsBroadcast) =
+    _JsBroadcast(v.f, Any[_js_slices_first!(ir, a) for a in v.args], v.T)
+_js_slices_first!(ir::_JsIR, v) = _js_isslice(v) ? _js_slice_copy(ir, v) : _js_vector_view(v) ? _js_view_copy(ir, v) : v
+function _js_view_copy(ir, v)
+    x, r = v.fields
+    start = "(" * _js_range_start(r) * " - 1)"
+    _js_rt(_js_runtime(ir.fn.mod, x).code * ".slice(" * start * ", " * start * " + " * _js_range_length(r) * ")",
+           Vector{eltype(_js_type(x))}; pure = false, bigint = _js_isbigint(x))
+end
+
 function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
-    bc = _js_bcvalues(mod, bc)
+    bc = _js_slices_first!(ir, _js_bcvalues(mod, bc))
     dest === nothing && _js_bc2d(bc) && return _js_materialize2!(ir, bc, T)
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
@@ -3025,6 +3044,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
                       _js_range_stop(r) * ")", T)
     elseif f === length && length(args) == 1 && args[1] isa _JsStruct && args[1].T === view
         return _js_call!(ir, length, Any[args[1].fields[2]], Int64)
+    elseif f === isempty && length(args) == 1 && _js_vector_view(args[1])
+        return _js_call!(ir, isempty, Any[args[1].fields[2]], Bool)
     elseif f === getindex && length(args) == 2 && args[1] isa _JsStruct && args[1].T === view && _js_isint(args[2])
         x, r = args[1].fields
         i = _js_simple!(ir, args[2], "i")
@@ -3159,9 +3180,9 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         _js_flush!(ir)
         return _js_materialize!(ir, args[2], T; dest = _js_simple!(ir, args[1], "dest"))
     elseif f in (zeros, ones) && length(args) in (1, 2) && _js_isint(args[end]) &&
-           (length(args) == 1 || (args[1] isa _JsVal && args[1].static && args[1].value === Float64))
-        return _js_rt("new Array(" * _js_runtime(mod, args[end]).code * ").fill(" *
-                      (f === zeros ? "0" : "1") * ")", T; pure = false)
+           (length(args) == 1 || (args[1] isa _JsVal && args[1].static && args[1].value in (Float64, Int64, Bool)))
+        entry = T === Vector{Bool} ? string(f === ones) : f === zeros ? "0" : "1"
+        return _js_rt("new Array(" * _js_runtime(mod, args[end]).code * ").fill(" * entry * ")", T; pure = false)
     elseif f === fill && length(args) == 2 && _js_isnumber(args[1]) && _js_isint(args[2])
         return _js_rt("new Array(" * _js_runtime(mod, args[2]).code * ").fill(" *
                       _js_runtime(mod, args[1]).code * ")", T; pure = false, bigint = _js_isbigint(args[1]))
