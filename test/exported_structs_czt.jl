@@ -2,6 +2,7 @@
 # FourierTools with `plan_czt` (0.5.2, not registered yet; benchmark/czt holds
 # its other acceptance checks): an `AbstractMatrix` struct holding a chirp-z
 # plan, its C++ construction and application cut apart, and its derivatives.
+import ReactiveKernelsJAX
 using FourierTools
 
 # A sine basis sum(sin(m w (x - a)) b_m): a chirp-z transform on a uniform

@@ -35,6 +35,8 @@ These need an environment with ReactiveKernels and ReactiveKernelsPPL.
 
 ## ReactiveKernels
 
+Use ReactiveKernels, ReactiveKernelsJAX and ReactiveKernelsJS from the same revision.
+
 | Script | What it compares |
 |---|---|
 | `core.jl <groups> [limit]` | one `@kernel` per form compared with plain Julia through native execution, `jax_source` and `js_source`. Pass `operators,functions,special,transpose` for the sweep or `pilot` for a small sample. |

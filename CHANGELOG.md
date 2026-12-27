@@ -30,6 +30,18 @@ are recorded in the git history only.
   loop or the value of a `let` does. Each pass then starts with `v` as the loop bound it, as in
   Julia. The C++ of such a loop did not compile.
 
+## 0.2.395
+
+- **Breaking:** To call `jax_source` or `jax_driver`, add
+  `packages/ReactiveKernelsJAX` at the same revision and load it with
+  `using ReactiveKernelsJAX`. The requests, results and errors remain in
+  ReactiveKernels. Reading a result still needs only the core.
+- The procedure printer is now `ReactiveKernelsJAX.ProceduresJAX`. Packages
+  that add translations use the names documented by `?ReactiveKernelsJAX`,
+  such as `translate_call` and `elementwise`, in place of private core names.
+- FlatPPL and JAX share the core's graph copy for emission. Neither back
+  end loads the other.
+
 ## 0.2.394
 
 - `Base.vect(a, b)` and `getindex(Float64, a, b)`, the calls that Julia makes of `[a, b]` and

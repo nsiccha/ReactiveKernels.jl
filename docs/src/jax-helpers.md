@@ -80,7 +80,7 @@ A package-generated method (such as a macro-generated method in the caller's mod
 The example below stands in for such a package. Its macro defines the method and keeps its source.
 
 ```@example jax
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 
 const GENERATED = Dict{Any,TraceableSource}()
 

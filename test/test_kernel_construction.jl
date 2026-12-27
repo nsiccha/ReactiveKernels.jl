@@ -1,4 +1,5 @@
 module KernelConstructionTests
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp, Test
 const RK = ReactiveKernels
 

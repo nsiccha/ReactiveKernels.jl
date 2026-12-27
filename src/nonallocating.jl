@@ -1761,7 +1761,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         dimsval === nothing && return nothing
         # A dimensional reduction retains singleton axes, including when
         # its operand already has just one entry.
-        decomposed = _decompose_arguments(ctx, positional[end:end])
+        decomposed = _decompose_arguments(ctx, Any[last(positional)])
         decomposed === nothing && return nothing
         args, types = decomposed
         length(types) == 1 && types[1] isa Type || return nothing
@@ -5246,7 +5246,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
         if length(node.args) >= 3 && named(last(node.args)) &&
                 (fn === _plate_dependency_changed || fn === _plate_total_seed ||
                  fn === _plate_spans_axis || fn === _plate_rows_inside)
-            return sum(a -> _nonalloc_entry_reads(a, names), node.args[2:end-1]; init = 0)
+            return _sum_of(a -> _nonalloc_entry_reads(a, names)::Int, node.args[2:end-1])
         end
         callee = node.args[1]
         if Meta.isexpr(callee, :function, 2) && Meta.isexpr(callee.args[1], :tuple) &&
@@ -5259,7 +5259,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
             return reads
         end
     end
-    sum(a -> _nonalloc_entry_reads(a, names), node.args; init = 0)
+    _sum_of(a -> _nonalloc_entry_reads(a, names)::Int, node.args)
 end
 
 function _nonalloc_mentions!(names::Set{Symbol}, node)
