@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.397
+
+- Julia 1.10 can now infer a constructor such as `M{1,2}(x, y)` when
+  `kernel_from_expr` receives `M = SMatrix` in its bindings. Previously
+  a scan using such a constructor could infer `Any`. If preparation
+  warned about a non-concrete value, check any reverse gradients computed
+  with that program. They could be wrong even when the value was correct.
+  The warning now mentions this risk.
+
 ## 0.2.396
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a

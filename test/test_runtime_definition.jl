@@ -1,6 +1,7 @@
 module RuntimeDefinitionTests
 import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp, Test
+using StaticArrays: SA, SMatrix, MMatrix
 import Enzyme
 const RK = ReactiveKernels
 
@@ -187,6 +188,53 @@ end
     ys = @inferred f([1.0, 2.0])
     @test ys isa Vector{Float32}
     @test ys == Float32[1.25, 2.25]
+end
+
+@testset "applying parameters to a locally captured type" begin
+    function build(M)
+        @kernel row(x::Float64) = M{1,2}(x, x + 1)
+    end
+    for M in (SMatrix, MMatrix)
+        spec = build(M)
+        kernel = prepare(spec; type_stability = :error)
+        result = @inferred kernel(2.0)
+        @test result isa M{1,2,Float64,2}
+        @test result == [2.0 3.0]
+
+        # Source emitters still see the type and the original constructor.
+        op = only(r.op for r in spec.graph.recipes if r.op isa RK._KernelSourceOp)
+        _, body, captures = RK.Emission.operation_body(error, op.f)
+        @test only(values(captures)) === M
+        @test Meta.isexpr(body, :call) && body.args[1] == Expr(:curly, only(keys(captures)), 1, 2)
+    end
+end
+
+@testset "a scan applies parameters to a captured type" begin
+    strict = (; type_stability = :error, type_stability_level = :all)
+    definition = :(running(xs::Vector{Float64}) = begin
+        path = scan(xs; init = 0.0) do carry, x
+            updated = if x < 0
+                carry - x
+            else
+                only(M{1,2}(x, 1.0) * V[x, carry])
+            end
+            (updated, updated)
+        end
+        return sum(path)
+    end)
+    bindings = (; M = SMatrix, V = SA)
+    spec = kernel_from_expr(definition; mod = @__MODULE__, bindings)
+    kernel = prepare(spec; strict...)
+    backend = RK.DifferentiationInterface.AutoEnzyme(mode = Enzyme.Reverse)
+    ad = prepare_ad(kernel, backend, [1.0, -2.0]; active = :xs, strict...)
+    for xs in (Float64[], [3.0], [-4.0, 7.0], collect(-8.0:8.0))
+        total = sum(cumsum(map(x -> x < 0 ? -x : x^2, xs)))
+        @test (@inferred kernel(xs)) === total
+        value, gradient = ad_value_and_gradient(ad, xs)
+        @test value === total
+        @test gradient == [(length(xs) - i + 1) * (xs[i] < 0 ? -1.0 : 2xs[i])
+                           for i in eachindex(xs)]
+    end
 end
 
 @testset "a recipe's nested function assigns its own locals" begin

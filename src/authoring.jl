@@ -5321,8 +5321,11 @@ end
 # creating a closure to hold them.
 Base.@nospecializeinfer function _kernel_compiled_source(
         @nospecialize(captures::NamedTuple), source::Expr, mod::Module)
+    captures = _constructor_environment(captures)
     names = keys(captures)
     params = source.args[1]
+    body = _type_capture_scope(source.args[2], captures)
+    body === source.args[2] || (source = Expr(:->, params, body))
     params = params isa Expr && params.head === :tuple ? params.args : Any[params]
     companion = compile(_kernel_hygienic_source(source, names, params, mod))
     T = _KernelSource{typeof(captures),typeof(companion),Nothing}
