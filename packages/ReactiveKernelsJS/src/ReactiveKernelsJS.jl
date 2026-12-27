@@ -21,8 +21,8 @@ using ReactiveKernels: Emission, _first_places,
     ADDerivativeKernel, ADValueAndGradientKernel, Graph, InputCheck, KernelSpec, Plan,
     PreparedKernel, Procedures, Recipe, Value, ValueId, _AuthoredCallCheck,
     _AuthoredInputCheck, _AuthoredPlateOp, _AuthoredScanOp, _BoundConstant, _EXECUTION_PLAN,
-    _HoistedPlateOp, _KERNEL_DEFAULT_BOUNDARY, _KernelDestructureElement, _KernelSourceOp,
-    _LSRegion, _LSScaleGuard, _LaneGather, _NO_KERNEL_SOURCE, _NoFoldInit, _ShapedKernel,
+    _HoistedPlateOp, _KERNEL_DEFAULT_BOUNDARY, _KernelDestructureElement, _KernelSource,
+    _KernelSourceOp, _LSRegion, _LSScaleGuard, _LaneGather, _NO_KERNEL_SOURCE, _NoFoldInit, _ShapedKernel,
     _UninferredValue, _ad_kernel_constructor, _assigned_type, _authored_argument_checks,
     _authored_check, _check_arguments_known, _checked_plate_element!, _display_text, _emit_ready_checks!,
     _entry_or, _entry_or_call, _exact_signature, _hoist_plan_plates, _index_within,
@@ -35,8 +35,8 @@ using ReactiveKernels: Emission, _first_places,
     _source_first_cell_values, _source_plate_split, _source_scan_split,
     _stable_generated_name, _stable_producer, _stable_recipe_op, _translation_endless,
     _translation_input_types,
-    _uninferred_values!, _unique, _with_simplify, _zip, canon_id, plan, random_fold, random_index,
-    random_uniform, rk_ode_bdf_tol, rk_ode_rk45_tol, valtype
+    _TypedUnary, _uninferred_values!, _unique, _with_simplify, _zip, canon_id, plan, random_fold,
+    random_index, random_uniform, rk_ode_bdf_tol, rk_ode_rk45_tol, valtype
 
 export js_source, js_run, js_driver, JSEmissionError, JSRunError, JSOutcome
 

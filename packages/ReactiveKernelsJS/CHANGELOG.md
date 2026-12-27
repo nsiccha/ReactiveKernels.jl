@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.8
+
+- **Fixed:** in a kernel built from an expression, `KernelSpec(expr; mod)` or
+  `kernel_from_expr`, `js_source` translates a comprehension, a generator or a
+  function argument that reads another value of its step, such as
+  `[a * x for x in w]` and `map(x -> a * x, w)`. It refused each one with
+  "`ReactiveKernels._KernelSource` … has no JavaScript translation".
+
 ## 0.1.7
 
 - With `using Statistics`, `js_source` translates `quantile(x, p)` for a
