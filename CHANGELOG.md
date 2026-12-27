@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.390
+
+- On Julia 1.13, ReactiveKernels keeps the compiled code that `@kernel`,
+  `prepare` and `prepare_ad` run when CategoricalArrays, DataStructures or
+  Distributions is loaded, before or after it. The first gradient of a small
+  kernel with a plate takes 19 to 23 CPU seconds with these packages loaded, as
+  it does without them. Before, it took 40 to 44. Twelve small functions that
+  ask for Enzyme's list of repairs are still compiled again. Values, gradients
+  and generated code are unchanged. `test/test_preparation_invalidation.jl`
+  now passes on Julia 1.13 as well as on 1.10.
+
 ## 0.2.389
 
 - `wgsl_source` and the device form of a method (`prepare_device`) accept a

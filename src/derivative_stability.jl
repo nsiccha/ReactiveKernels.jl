@@ -393,8 +393,10 @@ function _derivative_finding_line(finding)
     finding.count == 1 || push!(details, "$(finding.count) calls")
     head = "  - $(_DERIVATIVE_FINDING_TEXT[finding.kind]), `$(finding.callee)` (" *
            join(details, ", ") * ")"
-    lines = [head; ["      at $(frame.func) @ $(frame.file):$(frame.line)"
-                    for frame in finding.frames]]
+    lines = String[head]
+    for frame in finding.frames
+        push!(lines, "      at $(frame.func) @ $(frame.file):$(frame.line)")
+    end
     # Enzyme's dogfood repair `derivative_report_call_sites` adds the field.
     hasproperty(finding, :call_sites) &&
         _derivative_call_site_lines!(lines, finding.call_sites, "      ", Base.IdSet{Any}())

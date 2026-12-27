@@ -186,7 +186,7 @@ function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = fa
         params = Symbol[v.name for v in r.inputs]
         positions = collect(eachindex(params))
     end
-    args = [_CellHelperArg(params[j], input_types[j]) for j in positions]
+    args = _vector(j -> _CellHelperArg(params[j], input_types[j]), _CellHelperArg, positions)
     (; f, params, args)
 end
 
@@ -217,7 +217,7 @@ function _cell_comprehension_form(f, params, args, input_types)
     body === nothing && return nothing
     roles = fill(:whole, length(params))
     roles[iterator] = :index
-    indices = [Int[] for _ in params]
+    indices = [Int[] for _ in 1:length(params)::Int]
     tails = Any[nothing for _ in params]
     for (j, param) in enumerate(params)
         input_types[j] <: AbstractArray || continue
@@ -293,8 +293,8 @@ function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
         length(matches) == 1 && only(matches).fully_covers || return nothing
         method = only(matches).method
         method.module === Base || return nothing
-        standard = which(f, Tuple{AbstractArray,AbstractArray})
-        dense = which(f, Tuple{Array,Array})
+        standard = _method_of(f, Tuple{AbstractArray,AbstractArray})
+        dense = _method_of(f, Tuple{Array,Array})
         method in (standard, dense) || return nothing
         return (; f, args, types)
     end
@@ -309,7 +309,7 @@ function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
     # A transparent wrapper does exactly one call and returns that call. In
     # particular, do not discard unused calls, checks, conversions or effects.
     # Julia 1.13 can load the constant callee in a separate SSA statement.
-    statements = [(i, st) for (i, st) in enumerate(ci.code) if
+    statements = Tuple{Int,Any}[(i, st) for (i, st) in enumerate(ci.code) if
         !(st === nothing || st isa LineNumberNode || st isa Core.NewvarNode ||
           st isa Expr && st.head in (:meta, :code_coverage_effect, :inbounds) ||
           st isa GlobalRef && isdefined(st.mod, st.name) && isconst(st.mod, st.name))]
@@ -326,7 +326,7 @@ function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
     push!(stack, key)
     try
         _cell_forwarded_arithmetic(getglobal(callee.mod, callee.name),
-            [args[a.id - 1] for a in ex.args[2:end]], stack)
+            _runtime_collect(args[a.id - 1] for a in ex.args[2:end]), stack)
     finally
         delete!(stack, key)
     end
@@ -355,8 +355,8 @@ function _cell_elementwise_arithmetic(f, args)
         f = Base.:*
     end
     if f in (Base.:-, Base.:+) && kinds == (AbstractArray,)
-        standards = f === Base.:- ? (which(-, Tuple{AbstractArray}),) :
-            (which(+, Tuple{AbstractArray{<:Number}}), which(+, Tuple{Array}))
+        standards = f === Base.:- ? (_method_of(-, Tuple{AbstractArray}),) :
+            (_method_of(+, Tuple{AbstractArray{<:Number}}), _method_of(+, Tuple{Array}))
         _unique_method(f, types) in standards || return nothing
     else
         length(types) == 2 && _scalar_array_method(f, types...) || return nothing
@@ -386,7 +386,10 @@ function _cell_helper_window!(e, mapping, args)
     result, position = gensym(:helper_rows), gensym(:helper_position)
     parameters = mapping.params
     iterator = parameters[mapping.iterator]
-    bindings = Expr(:block, [Expr(:(=), p, a) for (p, a) in zip(parameters, args)]...)
+    bindings = Expr(:block)
+    for (p, a) in _zip(parameters, args)
+        push!(bindings.args, Expr(:(=), p, a))
+    end
     types = Any[Expr(:call, GlobalRef(Core, :typeof), p) for p in parameters]
     push!(types, Expr(:call, GlobalRef(Base, :eltype), iterator))
     element = Expr(:call, GlobalRef(@__MODULE__, :_promote_op),

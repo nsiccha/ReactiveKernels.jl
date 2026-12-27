@@ -246,9 +246,9 @@ function _kernel_capture_child(name::Symbol, child::KernelSpec)
     # builds of one child, and with it these tuples' types.
     _ChildSnapshot(
         name,
-        Tuple(g.values[id] for id in sort!(collect(keys(g.values)))),
+        _tuple(g.values[id] for id in sort!(collect(keys(g.values)))),
         Tuple(g.recipes),
-        Tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
+        _tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
         Tuple(k => v for (k, v) in g.aliases),
         Tuple(g.checks),
         Tuple(sort!(collect(g.definitions.assigned))),

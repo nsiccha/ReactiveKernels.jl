@@ -95,7 +95,7 @@ function _cell_vec_reshapes(p::Plan; argument_types = nothing, outlined = Set{In
             continue
         end
         q, v, parts = t
-        dims = map(enumerate(parts)) do (k, part)
+        dims = _runtime_map(enumerate(parts)) do (k, part)
             part isa _CellInputLiteral && return q.inputs[part.input]
             value = value!(g, Symbol(only(r.outputs).name, :_dim, k), Int)
             push!(rewritten, Recipe(next_id, (), (value,), _BoundConstant(part), 0.0,

@@ -206,7 +206,7 @@ function _indexed_source(rhs, recipes)
             assigned[position] = true
         end
     end
-    all(assigned) || return rhs
+    _all_of(identity, assigned) || return rhs
     source = _cell_array_source(recipe, arguments)
     source === nothing ? rhs : source
 end

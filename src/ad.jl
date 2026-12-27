@@ -2652,8 +2652,8 @@ const _AD_UNPACKED_OPERANDS = 16
 # always cross as themselves.
 function _ad_packed_ordinals(I, types::Tuple)
     indices = _ad_selector_indices(I)
-    inactive = [types[index] for index in eachindex(types) if !(index in indices)]
-    plain = Tuple(ordinal for (ordinal, T) in enumerate(inactive)
+    inactive = Any[types[index] for index in eachindex(types) if !(index in indices)]
+    plain = _tuple(ordinal for (ordinal, T) in enumerate(inactive)
                   if !(T <: DifferentiationInterface.Context))
     length(plain) > _AD_UNPACKED_OPERANDS ? plain : ()
 end

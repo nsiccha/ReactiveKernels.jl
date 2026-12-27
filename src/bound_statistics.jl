@@ -684,7 +684,7 @@ end
     # `X * v` requires `v` to be a vector with one entry per column of `X`.
     checks = Any[:(_ls_check_product(data[$m], live[$l])) for (_, l, m) in terms if m != 0]
     norm = if _ls_mixed(S)
-        local_sources = [sources.args[j] for j in grouped]
+        local_sources = Any[sources.args[j] for j in grouped]
         gathered = length(grouped) == 1 ? only(local_sources) : Expr(:tuple, local_sources...)
         shared = Expr(:tuple, (v for (j, v) in enumerate(sources.args) if j ∉ grouped)...)
         :(_ls_rss_mixed(x.stats, $gathered, $shared))
@@ -763,8 +763,8 @@ _ls_entry_type(@nospecialize(T)) = T <: Number ? T : T <: AbstractArray ? eltype
 # (`_ls_region_program`).
 function _ls_rows_narrower(values)
     entries = Any[_ls_entry_type(valtype(v)) for v in values]
-    all(isconcretetype, entries) || return nothing
-    !isempty(entries) && !_ls_keeps_rows(foldl(promote_type, entries))
+    _all_of(isconcretetype, entries) || return nothing
+    !isempty(entries) && !_ls_keeps_rows(_fold_left(promote_type, entries))
 end
 # The same before a rewrite, where the plan is at hand: the type that the plan
 # proves for the authored location decides, where it is concrete. It counts
@@ -852,7 +852,8 @@ end
 # has a method of `hcat` for dense arrays too, so code that calls it is discarded
 # and compiled again when SparseArrays loads after RK.
 function _ls_columns(n::Int, parts...)
-    columns = Matrix{promote_type(map(eltype, parts)...)}(undef, n, sum(part -> size(part, 2), parts))
+    columns = Matrix{promote_type(map(eltype, parts)...)}(undef, n,
+        _sum_of(part -> size(part, 2)::Int, parts))
     done = 0
     for part in parts
         # Dispatched at run time, so it is only ever compiled for known types.
@@ -1152,7 +1153,8 @@ _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
 _ls_scale(x::_LSInconsistentForm, d::_LSCoefficient) = x
 function _ls_add(forms::Vector{Any})
     any(x -> x isa _LSInconsistentForm, forms) && return _LSInconsistentForm()
-    x = _LSLinearForm(reduce(vcat, _runtime_collect(x.terms for x in forms)), reduce(vcat, _runtime_collect(x.offsets for x in forms)))
+    x = _LSLinearForm(_runtime_call(reduce, vcat, _runtime_collect(x.terms for x in forms)),
+        _runtime_call(reduce, vcat, _runtime_collect(x.offsets for x in forms)))
     _ls_consistent(x) ? x : _LSInconsistentForm()
 end
 
@@ -1408,7 +1410,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
         firstform = _ls_affine_of(first(operands), p)
         return firstform === nothing ? nothing : _ls_add(Any[firstform, negative])
     elseif f === Base.:* && length(operands) >= 2
-        return foldl((a,b) -> _ls_product(a, b, p, dotted), operands)
+        return _fold_left((a,b) -> _ls_product(a, b, p, dotted), operands)
     elseif f === Base.muladd && length(operands) == 3 && dotted
         product = _ls_affine_of(_ls_product(operands[1], operands[2], p, true), p)
         addend = _ls_affine_of(operands[3], p)
@@ -1474,12 +1476,12 @@ end
 # live value is read by two terms. `_ls_add` asks it of every sum: a form that
 # fails it fails it in every sum and multiple that holds it.
 function _ls_consistent(x::_LSLinearForm)
-    local_terms = [t for t in x.terms if t[4] !== nothing]
+    local_terms = Any[t for t in x.terms if t[4] !== nothing]
     all(t -> t[3] === nothing, local_terms) || return false
     length(_runtime_call(unique, (t[4] for t in local_terms))::Vector) <= 1 || return false
-    reads = [l for (_, l, _, _) in x.terms]
-    allunique(reads) && isdisjoint((l for l in reads if l isa ValueId),
-        (first(l) for l in reads if l isa Tuple))
+    reads = Any[l for (_, l, _, _) in x.terms]
+    _runtime_call(allunique, reads)::Bool && _runtime_call(isdisjoint,
+        (l for l in reads if l isa ValueId), (first(l) for l in reads if l isa Tuple))::Bool
 end
 
 # Whether this preparation rewrites: the setting, and the lowering that sums
@@ -1898,9 +1900,9 @@ function _ls_regions(p::Plan, residual::Vector{Recipe})
         plate === nothing && return nothing
         total = _authored_plate_sum_recipe(p, residual[plate])
         total === nothing && return nothing
-        stop = get(positions, total.id, 0)
+        stop = get(positions, total.id, 0)::Int
         stop >= i || return nothing
-        start = minimum((get(positions, id, i) for id in _ls_drop(r.op)); init = i)
+        start = minimum((get(positions, id, i) for id in _ls_drop(r.op)); init = i)::Int
         push!(regions, start:stop)
     end
     sort!(regions; by = first)
@@ -2099,7 +2101,7 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         r.op isa _LSLocationCall{_LS_DIRECT_PRODUCT} || continue
         push!(checks, _ls_product_guard(fast, r, names))
     end
-    condition = foldl((a, c) -> Expr(:&&, a, c), checks)
+    condition = _fold_left((a, c) -> Expr(:&&, a, c), checks)
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
         Expr(:block, Expr(:if, condition,
