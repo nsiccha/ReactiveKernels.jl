@@ -7,7 +7,8 @@ Numerical scalar/vector-only calls keep the signatures in [C++ source](cpp.md). 
 `cpp_header(source)` for the matching C header, or
 `cpp_header(spec; kwargs...)` with the same options as `cpp_source`. With one
 scalar WANT, `gradient` adds an entry that takes the same input record
-([C++ gradient entries](cpp-gradient.md#Record-inputs)).
+([C++ gradient entries](cpp-gradient.md#Record-inputs)). The default runtime
+[returns one tuple](cpp-shared-arrays.md#Return-a-tuple) this way too.
 
 ```@example cppaggregate
 using ReactiveKernels, ReactiveKernelsCpp

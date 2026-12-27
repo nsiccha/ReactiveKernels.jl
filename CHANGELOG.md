@@ -87,7 +87,7 @@ are recorded in the git history only.
 - Another package's `similar` for its own element type no longer makes Julia discard compiled code of
   sums over plates and of methods, which it then compiled again.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
-  ReactiveKernelsJAX, under 0.1.4.
+  ReactiveKernelsJAX, under 0.1.5.
 
 ## 0.2.396
 

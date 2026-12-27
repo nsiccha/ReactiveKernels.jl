@@ -61,7 +61,7 @@ end
 # A vector (one the call owns, a `view` or a `range`) of numbers, which
 # `_cpp_in_range_read` reads.
 _cpp_in_range_vector(x) = x isa _CppValue && x.T <: AbstractVector && eltype(x.T) in _CPP_SCALAR_TYPES &&
-    (x.T <: AbstractUnitRange || !(x.T <: AbstractRange))
+    (_cpp_lazy_range(x.T) || !(x.T <: AbstractRange))
 # The entry of the vector `x` at `i`, which the loop the emitter
 # wrote around it keeps within `1:length(x)`, as Julia's own loops over an
 # array's axes assume (`@inbounds`); with `repeat`, an extent of 1 repeats its
@@ -510,7 +510,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
         # An inner loop runs over its sequence again, and a range's bounds
         # proof reads its ends, so both need a name.
-        ranged = _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
+        ranged = _cpp_is_portable(child) && _cpp_bounds_range(sequence.T)
         if ranged
             name = _cpp_name!(child, :sequence)
             _cpp_line!(child, "const auto $name = $(sequence.code);")
@@ -530,8 +530,8 @@ function _cpp_generator_sum(ctx, generator, initial)
         symbol = iterator.args[1]
         index = _cpp_name!(child, symbol)
         parent = _cpp_subcontext(child)
-        child.locals[symbol] = _CppValue(index, eltype(sequence.T))
-        _cpp_bounds_loop!(child, parent, symbol, child.locals[symbol], sequence.T, sequence.code, element)
+        variable = _cpp_declare_local!(child, symbol, _CppValue(index, eltype(sequence.T)))
+        _cpp_bounds_loop!(child, parent, symbol, variable, sequence.T, sequence.code, element)
         proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
         push!(loops, (index, sequence, symbol, proof))
     end
@@ -636,10 +636,10 @@ function _cpp_comprehension(ctx, generator, T)
         element = _cpp_name!(ctx, iterator.args[1])
         push!(elements, element)
         delete!(body.declarations, iterator.args[1])
-        body.locals[iterator.args[1]] = _CppValue(element, eltype(sequence.T))
+        variable = _cpp_declare_local!(body, iterator.args[1], _CppValue(element, eltype(sequence.T)))
         # A read `x[i]` over a range that lies in `x` compares no bound, as in a
         # `for` loop.
-        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], body.locals[iterator.args[1]],
+        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], variable,
                                                     sequence.T, sequence.code, generator.args[1])
     end
     proof = length(body.bounds) > length(child.bounds) ? last(body.bounds) : nothing
@@ -737,7 +737,8 @@ function _cpp_grown_comprehension(ctx, generator, T)
         for table in (probe.declarations, probe.unbound, probe.pending)
             delete!(table, iterator.args[1])
         end
-        probe.locals[iterator.args[1]] = _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T))
+        _cpp_declare_local!(probe, iterator.args[1],
+                            _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T)))
     end
     _cpp_shadow_locals!(probe, element)
     value = _cpp_value(probe, _cpp_expr(probe, element))
@@ -805,7 +806,7 @@ function _cpp_tuple_generator(ctx, generator)
         for table in (body.declarations, body.unbound, body.pending)
             delete!(table, name)
         end
-        body.locals[name] = entry
+        _cpp_declare_local!(body, name, entry)
         value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         _cpp_has_array(value.T) && _cpp_error(ctx, "`Tuple` of a generator whose elements hold arrays ",

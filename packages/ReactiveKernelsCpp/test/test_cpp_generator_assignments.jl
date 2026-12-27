@@ -13,7 +13,7 @@ using ReactiveKernels: cpp_source, CppEmissionError, @traceable
 @traceable shifted(v, t) = v .+ t
 
 const ALIAS = "alias"
-const TUPLE = "tuples containing arrays"
+const SHARED = "another array while `p` holds its first one"
 const NESTED = "nested arrays"
 const BORROWED = "holds a borrowed array and is assigned an owned one"
 const IDENTITY = "needs their Julia object identity"
@@ -38,8 +38,8 @@ const CASES = [
     (:sum_grown,       :(sum((r = b[t]; b = vcat(b, x); r) for t in 1:5) + b[1]),   nothing,    nothing),
     (:sum_matrix,      :(m = x .* x'; sum((m = m .+ t; m[1, 2]) for t in 1:3) + m[2, 1]), nothing, nothing),
     (:sum_dict,        :(d = Dict{Int,Float64}(); sum((d[t] = t * x[1]; d[t]) for t in 1:20) + d[3]), nothing, nothing),
-    (:sum_tuple,       :(s = (b, 0.0); sum((s = (s[1] .+ t, s[2] + t); s[1][1]) for t in 1:3) + s[1][1] + s[2]), TUPLE, nothing),
-    (:sum_previous,    :(p = b; sum((p = b; b = b .+ t; b[1] - t * p[1]) for t in 1:3) + p[1] + b[1]), ALIAS, nothing),
+    (:sum_tuple,       :(s = (b, 0.0); sum((s = (s[1] .+ t, s[2] + t); s[1][1]) for t in 1:3) + s[1][1] + s[2]), nothing, nothing),
+    (:sum_previous,    :(p = b; sum((p = b; b = b .+ t; b[1] - t * p[1]) for t in 1:3) + p[1] + b[1]), SHARED, nothing),
     (:sum_argument,    :(sum((x = x .* 2.0; x[1] + t) for t in 1:3) + x[1]),        BORROWED,   nothing),
     # A comprehension.
     (:list_copy,       :(sum([(b = copy(b); b[1] + t) for t in 1:3]) + b[1]),       nothing,    nothing),

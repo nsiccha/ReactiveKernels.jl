@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.4
+## 0.1.5
 
 - **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
   function is applied to a vector with no entries and has no value or slope at the number that
@@ -36,6 +36,14 @@
 - **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
   where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
   that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
+
+## 0.1.4
+
+- `jax_source` translates a helper that writes an array it is given and returns the
+  whole array, also where it returns early or passes on what another helper returned:
+  after `v = fill!(out, x)` a later write through `v` or `out` is read through both. It
+  was refused, because the names might share an array. A helper that returns its
+  argument on one path and another array on the other is still refused.
 
 ## 0.1.3
 
