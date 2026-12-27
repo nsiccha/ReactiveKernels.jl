@@ -1395,7 +1395,7 @@ function _cpp_rebinds(body, name)
     body isa Expr || return false
     body.head in (:function, :(->)) && return false
     body.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && name in _cpp_local_names(body.args[1]) && return true
-    any(x -> _cpp_rebinds(x, name), body.args)
+    any(x -> _cpp_rebinds(x, name), _assignment_children(body))
 end
 # Whether ownerships `a` and `b` of a `T` differ for an array it holds; a scalar's
 # ownership means nothing.
@@ -1623,6 +1623,7 @@ function _cpp_assign!(ctx, lhs, value)
         array = _cpp_element_target(ctx, lhs.args[1])
         if array === nothing
             array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+            array = _cpp_keep!(ctx, array, _cpp_operand_order(lhs.args), 1; read = true, written = true)
         elseif _cpp_is_bottom(array)
             return _cpp_bottom!(ctx, array)
         end
@@ -2288,7 +2289,7 @@ function _cpp_statement!(ctx, ex)
         elseif ex.head === :(=)
             value = _cpp_expr(ctx, ex.args[2])
             _cpp_check_grown_alias(ctx, ex.args[1], ex.args[2], value)
-            return _cpp_assign!(ctx, ex.args[1], value)
+            return _cpp_assign_in_order!(ctx, ex.args[1], ex.args[2], value)
         elseif ex.head in (:(+=), :(-=), :(*=), :(/=))
             op = Symbol(first(String(ex.head)))
             target = _cpp_update_target!(ctx, ex.args[1])
@@ -2468,6 +2469,7 @@ _cpp_known_value(x) = x isa Union{Symbol,Type,Function,Module} ||
 # `final` tells that `ex` is the value of the body around it.
 function _cpp_expr(ctx, ex; final = false)
     ex isa _CppValue && return ex
+    ex isa _CppEvaluated && return ex.value
     ex isa Symbol && return _cpp_lookup(ctx, ex)
     ex isa QuoteNode && return _cpp_literal(ctx, ex.value)
     ex isa GlobalRef && return _cpp_lookup(_cpp_subcontext(ctx; mod = ex.mod, locals = Dict{Symbol,Any}()), ex.name)
@@ -2543,7 +2545,10 @@ function _cpp_expr(ctx, ex; final = false)
         args = Any[]
         # Keyword arguments, `f(x; k = v)` or `f(x, k = v)`, are evaluated
         # after the positional ones and bound to the callee's keyword formals.
-        keywords = Pair{Symbol,Any}[]
+        # With any, Julia reads a positional argument that is a name last.
+        keywords = _cpp_call_keywords(ctx, @view ex.args[2:end])
+        order = _cpp_call_order(filter(!_cpp_is_keyword, ex.args[2:end]), keywords)
+        place, last_read = 0, Int[]
         # An argument whose storage only it holds passes that storage to a
         # callee that binds it once and runs once (`_cpp_takes_storage`). A
         # function's recorded source does too, but only the call's translation
@@ -2561,6 +2566,8 @@ function _cpp_expr(ctx, ex; final = false)
         # call leaves to its own `vcat`.
         enclosing = lazy == 0 ? nothing : Set(keys(ctx.ownership.deferred))
         for (j, x) in enumerate(ex.args[2:end])
+            _cpp_is_keyword(x) && continue
+            place += 1
             if j == lazy
                 marked = _cpp_deferrable!(ctx, x)
                 value = try
@@ -2572,11 +2579,9 @@ function _cpp_expr(ctx, ex; final = false)
                 push!(args, value)
                 continue
             end
-            if x isa Expr && x.head === :parameters
-                _each(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
-                continue
-            elseif x isa Expr && x.head === :kw
-                push!(keywords, _cpp_keyword_argument(ctx, x))
+            if !isempty(keywords) && order !== nothing && x isa Symbol && any(o -> _cpp_rebinds(o, x), order.operands)
+                push!(args, x)
+                push!(last_read, length(args))
                 continue
             elseif Meta.isexpr(x, :..., 1)
                 spread = _cpp_splat!(ctx, x)
@@ -2591,17 +2596,19 @@ function _cpp_expr(ctx, ex; final = false)
             end
             wrapper = j == 1 && length(ex.args) == 3 ? _cpp_triangle_wrapper(ctx, f, x) : nothing
             if wrapper !== nothing
-                value = _cpp_bind_argument!(ctx, x.args[2], false)
+                value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x.args[2]), order, place), false)
                 _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
                 push!(args, _cpp_triangle_operand!(ctx, wrapper, value))
                 continue
             end
             fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
-            value = _cpp_bind_argument!(ctx, x, takes || provisional, fields)
+            value = _cpp_keep!(ctx, _cpp_expr(ctx, x), order, place)
+            value = _cpp_argument!(ctx, value, takes || provisional, fields)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
         # A later argument may write what an earlier one views.
+        _cpp_check_kept(ctx, order)
         map!(a -> _cpp_current(ctx, a), args, args)
         length(args) == 2 && first(args) isa _CppTriangleOperand &&
             return _cpp_triangle_product(ctx, first(args), last(args))
@@ -2628,9 +2635,14 @@ function _cpp_expr(ctx, ex; final = false)
         end
         kw = Pair{Symbol,Any}[]
         for (key, x) in keywords
-            value = _cpp_bind_argument!(ctx, x, takes)
+            value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x), order, place += 1), takes)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(kw, key => value)
+        end
+        _each(i -> args[i] = _cpp_bind_argument!(ctx, args[i], false), last_read)
+        if order !== nothing
+            _cpp_check_kept(ctx, order)
+            map!(a -> _cpp_current(ctx, a), args, args)
         end
         result = f === stack ? _cpp_stack(ctx, args, kw) :
             f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
@@ -2722,6 +2734,14 @@ function _cpp_expr(ctx, ex; final = false)
         right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]; lazy = true))
         return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
     elseif ex.head === :ref
+        order = ex.args[1] isa _CppEvaluated ? nothing : _cpp_operand_order(ex.args)
+        if order !== nothing
+            # An index assigns a name, which the array may be read through.
+            head = _cpp_keep!(ctx, _cpp_expr(ctx, ex.args[1]), order, 1; read = true)
+            value = _cpp_expr(ctx, Expr(:ref, _CppEvaluated(head), @view(ex.args[2:end])...))
+            _cpp_check_kept(ctx, order)
+            return value
+        end
         entry = length(ex.args) == 2 ? _cpp_current_entry(ctx, ex.args[1], ex.args[2]) : nothing
         entry === nothing || return entry
         head = _cpp_expr(ctx, ex.args[1])
@@ -2783,14 +2803,15 @@ function _cpp_expr(ctx, ex; final = false)
         alone = true
         ends = Bool[]
         hidden = get(ctx.locals, _CPP_HIDDEN_KEY, Tuple{String,String}[])
-        for x in elements
+        order = _cpp_operand_order(Any[_labeled_value(x) for x in elements])
+        for (j, x) in enumerate(elements)
             if named
                 field = _literal_field(x)
                 field === nothing && _cpp_error(ctx, "named tuple fields must be structural names")
                 push!(names, first(field))
                 x = last(field)
             end
-            value = _cpp_value(ctx, _cpp_expr(ctx, x))
+            value = _cpp_keep!(ctx, _cpp_value(ctx, _cpp_expr(ctx, x)), order, j)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(ends, !_cpp_is_nothing(value) && _cpp_holds_array(value.T) && _cpp_ends_in_tuple(ctx, x, value, final))
             if _cpp_is_nothing(value)
@@ -2807,6 +2828,7 @@ function _cpp_expr(ctx, ex; final = false)
             _cpp_hide!(ctx, "an earlier value of the same tuple", last(values))
         end
         _cpp_is_portable(ctx) || (ctx.locals[_CPP_HIDDEN_KEY] = hidden)
+        _cpp_check_kept(ctx, order)
         tuple = _cpp_held_tuple!(ctx, values, i -> ends[i])
         alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T) && push!(ctx.ownership.fresh, tuple.code)
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
@@ -2834,7 +2856,7 @@ function _cpp_expr(ctx, ex; final = false)
         name = _cpp_name!(ctx, :assigned_value)
         _cpp_line!(ctx, _cpp_reference(ctx, value.T) * name * " = " * value.code * ";")
         original = _CppValue(name, value.T, value.owned)
-        _cpp_assign!(ctx, ex.args[1], original)
+        _cpp_assign_in_order!(ctx, ex.args[1], ex.args[2], original)
         # The exception runtime's local holds the array itself (`cpp_aliases.jl`).
         !_cpp_is_portable(ctx) && ex.args[1] isa Symbol && _cpp_owns_array(original) && return ctx.locals[ex.args[1]]
         return original
@@ -3151,8 +3173,11 @@ function _cpp_kernel_object_call(ctx, f, arguments)
     any(n -> n === :have || n === :want, names) && _cpp_error(ctx,
         "the graph view of the kernel object `", f, "` is not a value")
     values = Any[]
-    for x in (isempty(named) ? positional : named)
+    order = _cpp_operand_order(isempty(named) ? positional : named)
+    for (j, x) in enumerate(isempty(named) ? positional : named)
         v = _cpp_expr(ctx, x)
+        # The parameters are read in one C++ expression.
+        order === nothing || (v = _cpp_argument!(ctx, _cpp_keep!(ctx, v, order, j), false))
         _cpp_is_bottom(v) && return _cpp_bottom!(ctx, v)
         push!(values, v)
     end
@@ -5311,6 +5336,7 @@ include("cpp_transposed.jl")
 include("cpp_slices.jl")
 include("cpp_plate_cell.jl")
 include("cpp_matvec.jl")
+include("cpp_operand_order.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")
 include("cpp_entry.jl")

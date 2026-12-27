@@ -15,6 +15,7 @@ function _cpp_matrix_indices(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
     array = _cpp_matrix_operand!(ctx, array)
     values = Any[]
+    order = _cpp_operand_order(indices)
     for (d, index) in enumerate(indices)
         child = _cpp_subcontext(ctx)
         child.locals[:begin] = _cpp_literal(ctx, Int64(1))
@@ -23,6 +24,7 @@ function _cpp_matrix_indices(ctx, array, indices)
             _CppValue(_cpp_array_extent(array, d), Int64)
         value = _cpp_expr(child, index)
         append!(ctx.lines, child.lines)
+        value = _cpp_keep!(ctx, value, order, d)
         # A literal index of a transposed array can decide its axis of extent
         # 1 while translating, and no C++ reads it then.
         if value isa _CppValue && !(array isa _CppTransposed && value.literal !== nothing)
@@ -32,6 +34,7 @@ function _cpp_matrix_indices(ctx, array, indices)
         end
         push!(values, value)
     end
+    _cpp_check_kept(ctx, order)
     array, values
 end
 function _cpp_matrix_ref(ctx, array, indices)

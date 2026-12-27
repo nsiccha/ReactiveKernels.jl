@@ -1507,7 +1507,8 @@ function _cpp_broadcast_assign!(ctx, ex)
     if head != ".="
         rhs = Expr(:call, Symbol(head[1:end-1]), lhs, rhs)
     end
-    destination = element === nothing ? _cpp_value(ctx, _cpp_expr(ctx, lhs)) : element
+    destination = element === nothing ? _cpp_keep!(ctx, _cpp_value(ctx, _cpp_expr(ctx, lhs)),
+        _cpp_operand_order(Any[lhs, rhs]), 1; read = true, written = true) : element
     _cpp_is_bottom(destination) && return _cpp_bottom!(ctx, destination)
     cube = element === nothing && _cpp_is_cube(destination.T)
     cube || destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
@@ -1650,7 +1651,8 @@ function _cpp_indexed_broadcast_assign!(ctx, ex)
     head = String(ex.head)
     lhs, rhs = ex.args
     array = _cpp_element_target(ctx, lhs.args[1])
-    array === nothing && (array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1])))
+    array === nothing && (array = _cpp_keep!(ctx, _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1])),
+        _cpp_operand_order(Any[lhs.args; rhs]), 1; read = true, written = true))
     _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
     array.T <: AbstractArray || _cpp_error(ctx, "`", ex, "` into a ", array.T, " is not translated yet")
     array.owned || _cpp_refuse_write(ctx, array)

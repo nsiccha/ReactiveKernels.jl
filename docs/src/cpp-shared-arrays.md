@@ -2,7 +2,7 @@
 
 An ordinary Julia helper often writes an array it is given and returns it, or
 returns a tuple of numbers and arrays. Both translate as they are written
-(ReactiveKernelsCpp 0.1.8+ for `runtime=:exceptions`, the default).
+(ReactiveKernelsCpp 0.1.9+ for `runtime=:exceptions`, the default).
 
 ```@example cppshared
 using ReactiveKernels, ReactiveKernelsCpp

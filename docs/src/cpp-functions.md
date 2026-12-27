@@ -109,7 +109,7 @@ keeps no text. Keywords, as in `string(n; base = 2)`, are not translated.
 
 An integer range may have a step of either sign that is known only when the code
 runs: `for i in length(x):-1:1`, `x[n:-k:1]` and `sum(a:s:b)` translate for
-`Int64` ends and steps (ReactiveKernelsCpp 0.1.8+). A loop stays one loop however
+`Int64` ends and steps (ReactiveKernelsCpp 0.1.9+). A loop stays one loop however
 long the range is. A step of 0 is Julia's `ArgumentError`. `length` of a range
 with more than `typemax(Int64)` entries is an overflow error, where Julia's wraps.
 

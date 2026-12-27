@@ -425,24 +425,53 @@ end
     c = sum((out = x .* v; out[1]) for v in 2:3)
     v[1] + c
 end
+@traceable function tuple_written_then_rebound(x)
+    y = x .+ 1
+    t = (y, (y[1] = 9.0; y = x .* 3; 1.0))
+    t[1][1] + y[1]
+end
+@traceable function second_name_beside_its_tuple(x)
+    y = x .+ 1
+    v = same(y)
+    t = (y, (y = x .* 3; 1.0))
+    t[1][1] + 10 * v[1]
+end
+@traceable firsts(t, b) = t[1][1] + b
+@traceable function tuple_rebound_beside_its_call(x)
+    s = (x .+ 1, 2.0)
+    r = firsts(s, (s = (x .* 3, 1.0); 1.0))
+    r + 10 * s[1][1]
+end
 const REFUSALS = (perhaps_shared = "from one arm of a conditional", first_name_assigned = "while `v` holds its first one",
     second_name_assigned = "while `out` holds its first one", shared_in_an_arm = "only with a name that is new there",
     chosen_by_a_conditional = "from one arm of a conditional", tuple_read_after_a_write = "which misses the write",
     tuple_write_beside_a_name = "writing an array of a tuple", tuple_write_one_of_two = "writing an array of a tuple",
     name_hidden_by_a_loop = "while the outer `v` holds its first one", name_hidden_by_a_let = "while the outer `v` holds",
     name_hidden_by_a_local = "while the outer `v` holds its first one",
-    name_hidden_by_a_comprehension = "while the outer `v` holds", name_hidden_by_a_sum = "while the outer `v` holds")
+    name_hidden_by_a_comprehension = "while the outer `v` holds", name_hidden_by_a_sum = "while the outer `v` holds",
+    tuple_written_then_rebound = "a later operand both writes entries of that array",
+    second_name_beside_its_tuple = "while `v` holds its first one",
+    tuple_rebound_beside_its_call = "a tuple that holds an array, and then assigns `s`")
 for f in keys(REFUSALS)
     @eval @program PORTABLE $f
 end
-# `t` holds the first array of `y`. The portable runtime gives it the second one (snag `cpp-source-reads-c1dc1205`).
+# `t` holds the first array of `y`, also where a later element gives `y` a new one.
 @traceable function rebound_beside_its_tuple(x)
     y = x .+ 1
     t = (y, (y = x .* 3; 1.0))
-    t[1][1]
+    t[1][1] + 10 * y[1]
 end
-@kernel rebound_beside_its_tuple_kernel(x::V) = begin
-    result = rebound_beside_its_tuple(x)
+@traceable function rebound_in_a_loop(x)
+    y = x .+ 1
+    r = 0.0
+    for k in 1:3
+        t = (y, (y = x .* k; 1.0 * k))
+        r += t[1][1] * t[2]
+    end
+    r + y[1]
+end
+for f in (:rebound_beside_its_tuple, :rebound_in_a_loop)
+    @eval @program SHARED $f
 end
 
 const INPUTS = [[2.0, 3.0], [-1.0, 4.0, 8.0, 0.25], [9.0]]
@@ -453,8 +482,6 @@ const INPUTS = [[2.0, 3.0], [-1.0, 4.0, 8.0, 0.25], [9.0]]
     for (name, spec) in PORTABLE
         @test_throws REFUSALS[name] cpp_source(spec; want = :result, runtime = :exceptions)
     end
-    @test_throws "while an earlier value of the same tuple holds" cpp_source(rebound_beside_its_tuple_kernel;
-        want = :result, runtime = :exceptions)
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for the compiled checks"
         return

@@ -125,6 +125,8 @@ mutable struct _CppViews
     lost::Vector{_CppTakenView}
     cut::Vector{Tuple{_CppTakenView,Any}}
     assigned::Vector{Tuple{_CppBinding,_CppHeld,Any}}
+    # The copies of an expression's operands (`_cpp_keep!`), which are no views.
+    kept::Vector{_CppTakenView}
     # What each C++ reference of the exception runtime refers to (`cpp_aliases.jl`).
     objects::Dict{String,Union{Nothing,String}}
 end
@@ -134,7 +136,7 @@ _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,_CppArrayOrig
     Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppBinding}}(), Dict{String,Tuple{Any,_CppValue}}(),
     Tuple{_CppTakenView,Set{String}}[], _CppTakenView[], Tuple{_CppTakenView,Any}[],
-    Tuple{_CppBinding,_CppHeld,Any}[], Dict{String,Union{Nothing,String}}())
+    Tuple{_CppBinding,_CppHeld,Any}[], _CppTakenView[], Dict{String,Union{Nothing,String}}())
 
 _cpp_holds_array(T) = _cpp_has_array(T) && !_cpp_lazy_range(T)
 _cpp_borrows(v::_CppValue) = v.T isa Type && v.owned !== true && _cpp_holds_array(v.T)
@@ -468,6 +470,7 @@ function _cpp_current_entry(ctx, head, index)
     _cpp_call(ctx, getindex, Any[source[1], _cpp_call(ctx, getindex, Any[source[2], i])])
 end
 function _cpp_stale_error(ctx, name, views)
+    any(in(ctx.ownership.views.kept), views) && _cpp_kept_error(ctx)
     shown = name isa Symbol ? "`" * _cpp_authored_name(name) * "`" : "a view"
     any(view -> view.copied, views) && _cpp_error(ctx, shown, " is a view, or holds one, read after a write to ",
         "its parent or its positions; this translation holds a copy of its entries here, which misses the write. ",
