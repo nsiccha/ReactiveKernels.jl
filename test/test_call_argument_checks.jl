@@ -212,4 +212,139 @@ end
     end
 end
 
+# Two calls whose results are equal are two calls: each is checked where it is made, and
+# only there.
+plus_one(x) = x + 1
+plus_two(x) = x + 2
+together(x, y) = x + y
+tripled(y) = 3.0 * y
+@kernel sine_and_next(x, m::Int) = begin; s = sin(x); c = m + 1; return (s, c); end
+@kernel sine_with(x, n::Int) = begin; s = sin(x); return s; end
+@kernel sines(x, m, n) = begin; (a, c) = sine_and_next(x, m); b = sine_with(x, n); return a + b + c; end
+@kernel around_sines(x, m, n) = begin; r = sines(x, m, n); return r; end
+@kernel sum_of_sines(x, m, n) = begin; r = sine_with(x, m) + sine_with(x, n); return r; end
+@kernel around_sum_of_sines(x, m, n) = begin; r = sum_of_sines(x, m, n); return r; end
+@kernel counts(mu::Float64) = begin
+    log_mu = log(mu)
+    lognorm(y::Real) = begin; ln = tripled(y); return ln; end
+    logpdf(y::Real) = begin; ln = tripled(y); lp = y * log_mu - mu - ln; return lp; end
+end
+@kernel two_norms(y, m1, m2) = begin; a = counts(m1).lognorm(y); b = counts(m2).lognorm(y); return a + b; end
+@kernel around_norms(y, m1, m2) = begin; r = two_norms(y, m1, m2); return r; end
+@kernel pair_of_sines(x, m, n) = begin; a = sine_with(x, m); b = sine_with(x, n); return (a, b); end
+@kernel around_pair(x, m, n) = begin; (o1, o2) = pair_of_sines(x, m, n); end
+
+@testset "two calls with equal results are both checked" begin
+    @test prepare(around_sines)(1.0, 2, 3) == 2sin(1.0) + 3
+    @test_throws MethodError prepare(around_sines)(1.0, 2, 3.5)
+    @test_throws MethodError prepare(around_sines)(1.0, 2.5, 3)
+    @test prepare(around_sum_of_sines)(1.0, 2, 3) == 2sin(1.0)
+    @test_throws MethodError prepare(around_sum_of_sines)(1.0, 2, 3.5)
+    @test_throws MethodError prepare(around_sum_of_sines)(1.0, 2.5, 3)
+    @test prepare(around_norms)(2.0, 1.5, 2.5) == 12.0
+    @test_throws MethodError prepare(around_norms)(2.0im, 1.5, 2.5)
+    @test_throws MethodError prepare(around_norms)(2.0, 1, 2.5)
+    @test_throws MethodError prepare(around_norms)(2.0, 1.5, "a")
+    # The call that a cut leaves out asks for nothing.
+    @test prepare(around_pair; want = :o1)(1.0, 2, 3.5) == sin(1.0)
+    @test prepare(around_pair; want = :o1, have = (:x, :m))(1.0, 2) == sin(1.0)
+    @test_throws MethodError prepare(around_pair)(1.0, 2, 3.5)
+end
+
+# Calls whose bodies compute again what the code around them computed for another call.
+@kernel given_p(x, p::Float64) = begin; q::Float64 = plus_two(x); r = q * p; s = q + p; return (r, s); end
+@kernel given_q(x, q::Float64) = begin; p::Float64 = plus_one(x); r = q - p; s = q / p; return (r, s); end
+@kernel crossed(x) = begin
+    p = plus_one(x); q = plus_two(x)
+    (a, a2) = given_p(x, p); (b, b2) = given_q(x, q)
+    return a + a2 + b + b2
+end
+@kernel around_crossed(x) = begin; r = crossed(x); return r; end
+@kernel first_given(x, k::Float64) = begin; r = together(x, x); s = plus_one(r); return (r, s); end
+@kernel then_given(x, a::Float64) = begin; k::Float64 = plus_one(x); t = together(k, x); return (k, t); end
+@kernel in_sequence(x) = begin
+    k = plus_one(x)
+    (a, s) = first_given(x, k)
+    (b, t) = then_given(x, a)
+    return a + s + b + t
+end
+@kernel around_sequence(x) = begin; r = in_sequence(x); return r; end
+
+@testset "calls that compute each other's arguments again keep their order" begin
+    for kernel in (crossed, around_crossed)
+        @test prepare(kernel)(1.0) == 13.5
+        @test_throws MethodError prepare(kernel)(1)
+    end
+    for kernel in (in_sequence, around_sequence)
+        @test prepare(kernel)(1.5) == 13.5
+        @test_throws MethodError prepare(kernel)(1)
+    end
+end
+
+# Two calls that make one value and differ only in what they are given.
+const logs = Ref(0)
+log_of(x) = (logs[] += 1; log(x))
+@kernel normed(y::Real, mu::Float64, phi::Float64) = begin
+    log_mu::Float64 = log_of(mu)
+    @recipe mu::Float64 = exp(log_mu)
+    norm::Float64 = tripled(y)
+    value::Float64 = y * log_mu - phi - norm
+end
+const norm_by_log = extract(normed; have = (:y, :log_mu, :phi), want = :norm)
+const norm_by_mean = extract(normed; have = (:y, :mu, :phi), want = :norm)
+@kernel normed_law(mu::Float64, phi) = begin
+    log_mu::Float64 = log_of(mu)
+    @recipe mu::Float64 = exp(log_mu)
+    mean_first(y::Real)::Float64 = begin
+        n::Float64 = norm_by_mean(y, mu, phi)
+        @recipe n::Float64 = norm_by_log(y, log_mu, phi)
+        n
+    end
+    log_first(y::Real)::Float64 = begin
+        n::Float64 = norm_by_log(y, log_mu, phi)
+        @recipe n::Float64 = norm_by_mean(y, mu, phi)
+        n
+    end
+end
+
+@testset "of two calls that make one value, the one whose arguments are there is made" begin
+    for kernel in (normed_law.mean_first, normed_law.log_first)
+        k = prepare(kernel)
+        logs[] = 0
+        @test k(-1.0, 2.0, 3.0) == 9.0
+        @test logs[] == 0
+        @test_throws MethodError k(-1.0, 2, 3.0)
+    end
+end
+
+# A plan pays for the arguments of the call it makes, and for none of a check that the call
+# around it proves.
+dear(x) = 10.0 * x
+@kernel takes_dear(y, d::Float64) = begin; r = y + 1; return r; end
+@kernel takes_none(y) = begin; r = y + 1; return r; end
+@kernel cheap_or_dear(x, y) = begin
+    d = dear(x)
+    r = takes_dear(y, d)
+    @recipe r = takes_none(y)
+    return r
+end
+@kernel inner_of_two(z::Float64, s::Float64) = begin; v::Float64 = z + 1.0; return v; end
+@kernel outer_of_two(z::Float64, log_s::Float64) = begin
+    s::Float64 = exp(log_s)
+    v = inner_of_two(z, s)
+    return v
+end
+@kernel calls_outer_of_two(z, log_s) = begin; v = outer_of_two(z, log_s); return v; end
+
+@testset "a plan counts the arguments of the checks it runs" begin
+    names(k) = [string(k.graph.values[v.id].name) for r in k.recipes for v in r.outputs]
+    planned(k) = plan(getfield(k, :graph); have = ReactiveKernels.inputs(k), want = ReactiveKernels.outputs(k))
+    @test !("d" in names(planned(cheap_or_dear)))
+    @test prepare(cheap_or_dear)("a", 2.0) == 3.0      # `dear("a")` would raise
+    @test !any(endswith(".s"), names(planned(calls_outer_of_two)))
+    @test prepare(calls_outer_of_two)(1.0, 0.5) == 2.0
+    @test_throws MethodError prepare(calls_outer_of_two)(1, 0.5)
+    @test_throws MethodError prepare(calls_outer_of_two)(1.0, 1)
+end
+
 end

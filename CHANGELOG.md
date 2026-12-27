@@ -36,6 +36,11 @@ are recorded in the git history only.
   `part::Vector{Float64} = view(u, 2:3)`. With `bound` data, a call whose result preparation
   computes is not checked yet where another of its arguments is still open and has no declared type,
   or where a plate's cell uses the result with an open value, as in `child(k) * z`.
+- **Fixed:** where a value has two alternative calls, as in `n = law(y, mu)` with
+  `@recipe n = law_of_log(y, log_mu)`, the plan makes one of them, and the arguments of the other
+  are neither computed nor checked. It counts what the check of a call asks for, so it takes the
+  call whose arguments are given or cost less. The kernel used to compute the argument of the call
+  that it does not make, which could raise an error, and could refuse such a kernel as cyclic.
 - `prepare_nonallocating` keeps one buffer for the `Array` that a typed local or recipe makes of
   a view, a reshaped view, a transpose or a range where the assignment calls the function itself,
   as in `W::Matrix{Float64} = reshape(view(u, r), m, n)`. It used to make a new array at every call.
