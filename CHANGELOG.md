@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## Unreleased
+## 0.2.394
 
 - **Fixed:** a kernel reads a captured variable that hides another of the same
   name around it, as in `let a = c`, `for a in …` or `let a = 2a` inside a
@@ -38,6 +38,9 @@ are recorded in the git history only.
 - **Fixed:** `@kernel` threw `TypeError: in Type{...} expression, expected
   UnionAll` for a correct kernel with a function written in place, where the
   same text had been made before with a variable that is assigned more than once.
+- **Fixed:** the reverse rule of `rk_symmetric_eigvecs` takes the mean of two finite entries
+  without overflowing when only their sum is too large, as for two numbers near 1e308. Where their
+  sum is finite the order of operations is unchanged.
 
 ## 0.2.393
 
