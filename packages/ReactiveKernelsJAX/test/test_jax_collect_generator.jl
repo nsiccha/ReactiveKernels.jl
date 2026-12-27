@@ -164,12 +164,18 @@ end
     total = sum(inner.(x, Ref(u))) + sum(inner.(2 .* x, Ref(u)))
     return total
 end
+# With no captured argument the two calls share a module-level scalar function.
+@traceable emptysum(v) = sum(w * v for w in Float64[])
+@kernel twice(x::Vector{Float64}) = begin
+    total = sum(emptysum.(x)) + sum(emptysum.(2 .* x))
+    return total
+end
 @kernel reduced(x::Vector{Float64}, u::Vector{Float64}) = begin
     total = sum(v -> sum(w * v for w in u), x)
     return total
 end
 @kernel initialized(x::Vector{Float64}, u::Vector{Float64}) = begin
-    total = sum(v -> sum(w * v for w in u), x; init = 3.0)
+    total = sum(v -> (sum(w * v for w in u)::Float64), x; init = 3.0)
     return total
 end
 end
@@ -191,24 +197,30 @@ end
 @testset "only a nonempty broadcast calls its function" begin
     none = Float64[]
     cases = NamedTuple[]
+    # With no entries there are no differences to take. Check the empty gradient directly.
+    gradient(x) = isempty(x) ? Float64[] : true
     plain = jax_source(EmptyMaps.plain; have = (:x,), want = :values)
     @test !occursin("0 not in ", plain.text)
     for x in (none, [1.0, 2.0]), want in (:values, :total)
         push!(cases, (; name = "$want over $x", kernel = EmptyMaps.self, args = (x,),
-                      have = (:x,), data = (), want, grad = want === :total))
+                      have = (:x,), data = (), want, grad = want === :total ? gradient(x) : false))
+    end
+    for x in (none, [1.0])
+        push!(cases, (; name = "twice over $x", kernel = EmptyMaps.twice, args = (x,),
+                      have = (:x,), data = (), want = :total, grad = gradient(x)))
     end
     for name in (:dotted, :reused, :reduced, :initialized)
         kernel = getfield(EmptyMaps, name)
         for (x, u) in ((none, none), (none, [2.0]), ([1.0], none), ([0.5, -2.0], [1.0, 3.0]))
             push!(cases, (; name = "$name over $x with $u", kernel, args = (x, u),
-                          have = (:x, :u), data = (), want = :total, grad = true))
+                          have = (:x, :u), data = (), want = :total, grad = gradient(x)))
         end
     end
     # Either singleton can repeat zero times, but incompatible lengths must still fail.
     for (x, y, u) in ((none, none, none), ([1.0], none, none), (none, [1.0], none),
                       (none, [1.0, 2.0], [2.0]), ([1.0], [2.0], none), ([1.0], [2.0, 3.0], [4.0]))
         push!(cases, (; name = "pair over $x and $y with $u", kernel = EmptyMaps.pair,
-                      args = (x, y, u), have = (:x, :y, :u), data = (), want = :total, grad = true))
+                      args = (x, y, u), have = (:x, :y, :u), data = (), want = :total, grad = gradient(x)))
     end
     rk_jax_test_cases(cases)
 end
