@@ -16,26 +16,60 @@ function _in_compiler_world(@nospecialize(f), @nospecialize(args...))
     ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), call, length(call))
 end
 
-# Effects of the one method the concrete `signature` selects in `world`, with
-# its method instance and the worlds the lookup holds for; `nothing` where
-# that is not established.
+# The last world an answer may claim that Julia's inference found to hold up to
+# `last_world`. What holds in the present world holds until one of its edges
+# changes, and code says so with `typemax(UInt)`. Inference reads the present
+# world as `typemax(UInt)` where it runs in a generator, but from Julia 1.12 as
+# its number behind `_in_compiler_world`. Code bounded by that number is code
+# without a future to an inference that itself runs in a generator, as Enzyme's
+# does: it stored no edges for any caller of a query, and a gradient kept the
+# methods it was prepared with (snag `stale-gradient-a-67e3066a`).
+function _open_ended_world(last_world::UInt)
+    present = _in_compiler_world(Core.Compiler.get_world_counter)::UInt
+    last_world >= present ? typemax(UInt) : last_world
+end
+
+# The edge that a later method for `signature` invalidates.
+function _method_table_edge(@nospecialize(signature::Type))
+    @static if isdefined(Core, :methodtable)
+        Any[signature, Core.methodtable]
+    else
+        Any[ccall(:jl_method_table_for, Any, (Any,), signature), signature]
+    end
+end
+
+# Effects of the one method the concrete `signature` selects in `world`;
+# `nothing` where that is not established. `findings` receives what this rests
+# on either way: the worlds it holds in, and the edges that end it.
 function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
+                                  findings::Vector{Any} = Any[],
                                   refine_nothrow::Bool = false,
                                   allow_type::Bool = false)
+    # Known from the types alone, in every world.
     _all_of(allow_type ? Base.isdispatchelem : isconcretetype, signature.parameters) || return nothing
     interp = Core.Compiler.NativeInterpreter(world)
     found = _in_compiler_world(Core.Compiler.findall, signature,
                                Core.Compiler.method_table(interp))
-    (found === nothing || found === missing) && return nothing
+    if found === nothing || found === missing
+        push!(findings, (; worlds = Core.Compiler.WorldRange(world, world),
+                         edges = _method_table_edge(signature)))
+        return nothing
+    end
     lookup = VERSION < v"1.11" ? found.matches : found
-    (length(lookup.matches) == 1 && !lookup.ambig) || return nothing
+    if length(lookup.matches) != 1 || lookup.ambig ||
+            !(only(lookup.matches)::Core.MethodMatch).fully_covers
+        push!(findings, (; worlds = lookup.valid_worlds, edges = _method_table_edge(signature)))
+        return nothing
+    end
     match = only(lookup.matches)::Core.MethodMatch
-    match.fully_covers || return nothing
+    method = Core.Compiler.specialize_method(match)
     frame = _in_compiler_world(Core.Compiler.typeinf_frame, interp, match.method,
                                match.spec_types, match.sparams, true)
-    frame === nothing && return nothing
+    if frame === nothing
+        push!(findings, (; worlds = lookup.valid_worlds, edges = Any[method]))
+        return nothing
+    end
     frame = frame::Core.Compiler.InferenceState
-    method = Core.Compiler.specialize_method(match)
     effects = frame.ipo_effects
     nothrow = Core.Compiler.is_nothrow(effects)
     if refine_nothrow && !nothrow && Core.Compiler.is_effect_free(effects) &&
@@ -69,18 +103,22 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
         frame.valid_worlds : frame.world.valid_worlds
     # Julia 1.12 can omit the inferred dependencies from a constant-return
     # CodeInfo. Keep the inference frame's edges as well as optimized ones.
-    edges = Any[]
+    # Newer compilers can infer without caching this method instance. Keep its
+    # direct dependencies as well as its own edge.
+    edges = Any[method]
     frame.src.edges === nothing || append!(edges, frame.src.edges)
     hasfield(typeof(frame), :edges) && append!(edges, frame.edges)
-    (; effects, nothrow, method,
-       worlds = Core.Compiler.WorldRange(
+    push!(findings, (; worlds = Core.Compiler.WorldRange(
            max(lookup.valid_worlds.min_world, frame_worlds.min_world),
-           min(lookup.valid_worlds.max_world, frame_worlds.max_world)),
-       return_type = Core.Compiler.widenconst(frame.result.result),
-       edges)
+           min(lookup.valid_worlds.max_world, _open_ended_world(frame_worlds.max_world))),
+       edges))
+    (; effects, nothrow,
+       return_type = Core.Compiler.widenconst(frame.result.result))
 end
 
-function _plate_effects_answer(world, source, names, findings, answer)
+# The code of a query that returns `answer`, which rests on `findings`
+# (`_plate_condition_effects`).
+function _plate_effects_answer(source, names, findings::Vector{Any}, answer)
     lambda = Expr(:lambda, Any[Symbol("#self#"), names...],
         Expr(Symbol("scope-block"), Expr(:block, Expr(:return, answer))))
     code = @static if VERSION >= v"1.13.0-DEV"
@@ -99,17 +137,10 @@ function _plate_effects_answer(world, source, names, findings, answer)
     if isempty(findings)
         code.min_world = one(UInt)
         code.max_world = typemax(UInt)
-    elseif any(isnothing, findings)
-        # Nothing to hang an edge on: the answer holds for this world only.
-        code.min_world = world
-        code.max_world = world
     else
         code.edges = Any[]
-        # Newer compilers can infer without caching this method instance.
-        # Preserve its direct dependencies as well as the method edge.
         for found in findings
-            push!(code.edges, found.method)
-            found.edges === nothing || append!(code.edges, found.edges)
+            append!(code.edges, found.edges)
         end
         code.min_world = maximum(found.worlds.min_world for found in findings)
         code.max_world = minimum(found.worlds.max_world for found in findings)
@@ -119,30 +150,33 @@ end
 
 function _plate_condition_movable_generator(world::UInt, source, self, f, args)
     @nospecialize
-    found = _plate_condition_effects(Tuple{f, args...}, world)
+    findings = Any[]
+    found = _plate_condition_effects(Tuple{f, args...}, world; findings)
     # Bool also proves that the enclosing `if` cannot itself throw before the
     # first cell's preceding statements (an integer-valued condition can).
     movable = found !== nothing && found.return_type <: Bool &&
         Core.Compiler.is_foldable(found.effects) && Core.Compiler.is_nothrow(found.effects)
-    _plate_effects_answer(world, source, (:f,:args), (found,), movable)
+    _plate_effects_answer(source, (:f,:args), findings, movable)
 end
 
 # The same for an operand of a condition, which has any type.
 function _plate_operand_movable_generator(world::UInt, source, self, f, args)
     @nospecialize
-    found = _plate_condition_effects(Tuple{f, args...}, world)
+    findings = Any[]
+    found = _plate_condition_effects(Tuple{f, args...}, world; findings)
     movable = found !== nothing && Core.Compiler.is_foldable(found.effects) &&
         Core.Compiler.is_nothrow(found.effects)
-    _plate_effects_answer(world, source, (:f,:args), (found,), movable)
+    _plate_effects_answer(source, (:f,:args), findings, movable)
 end
 
 # Whether one cell (`cell`, a program that computes the first) is free of
 # effects. It may throw, or not be proven to end.
 function _plate_cell_effect_free_generator(world::UInt, source, self, cell, args)
     @nospecialize
-    found = _plate_condition_effects(Tuple{cell, args...}, world; allow_type = true)
+    findings = Any[]
+    found = _plate_condition_effects(Tuple{cell, args...}, world; findings, allow_type = true)
     free = found !== nothing && Core.Compiler.is_effect_free(found.effects)
-    _plate_effects_answer(world, source, (:cell,:args), (found,), free)
+    _plate_effects_answer(source, (:cell,:args), findings, free)
 end
 
 # When the branch is the first recipe, these are the only cell operations
@@ -155,19 +189,20 @@ end
 end
 function _plate_condition_at_entry_generator(world::UInt, source, self, f, reads, axes, args)
     @nospecialize
-    found = _plate_condition_effects(Tuple{f,args...},world)
+    findings = Any[]
+    found = _plate_condition_effects(Tuple{f,args...},world; findings)
     # The caller already proved the domain nonempty. Infer the reads at the
     # coordinate type used by that loop; computing `first` here would ask
     # inference to prove nonemptiness again without that value information.
     coordinate = CartesianIndex{fieldcount(axes)}
     prefix = _plate_condition_effects(Tuple{typeof(_plate_first_reads),reads,coordinate},world;
-                                      refine_nothrow = true)
+                                      findings, refine_nothrow = true)
     movable = found !== nothing && prefix !== nothing &&
         found.return_type <: Bool && Core.Compiler.is_foldable(found.effects) &&
         Core.Compiler.is_effect_free(prefix.effects) &&
         prefix.nothrow &&
         Core.Compiler.is_terminates(prefix.effects)
-    _plate_effects_answer(world, source, (:f,:reads,:axes,:args), (found,prefix), movable)
+    _plate_effects_answer(source, (:f,:reads,:axes,:args), findings, movable)
 end
 
 @_custom_generated _plate_condition_movable_generator function _plate_condition_movable(f, args...) end
@@ -189,13 +224,14 @@ function _plate_hoist_guard_generator(world::UInt, source, self, invariants, pre
     proven(found) = found !== nothing && Core.Compiler.is_effect_free(found.effects) &&
         Core.Compiler.is_nothrow(found.effects) && Core.Compiler.is_terminates(found.effects)
     names = (:invariants, :prefix, :args)
+    findings = Any[]
     work = _plate_condition_effects(Tuple{prefix,args...}, world;
-                                    allow_type = true, refine_nothrow = true)
-    proven(work) && return _plate_effects_answer(world, source, names, (work,), false)
-    computed = _plate_condition_effects(Tuple{invariants,args...}, world; allow_type = true)
+                                    findings, allow_type = true, refine_nothrow = true)
+    proven(work) && return _plate_effects_answer(source, names, findings, false)
+    computed = _plate_condition_effects(Tuple{invariants,args...}, world; findings, allow_type = true)
     needed = !proven(computed) && computed !== nothing &&
         Core.Compiler.is_effect_free(computed.effects)
-    _plate_effects_answer(world, source, names, (computed, work), needed)
+    _plate_effects_answer(source, names, findings, needed)
 end
 @_custom_generated _plate_hoist_guard_generator function _plate_hoist_needs_guard(invariants, prefix, args...) end
 
@@ -224,10 +260,11 @@ end
 # running them once more is then unobservable but for what they raise.
 function _plate_first_cell_repeatable_generator(world::UInt, source, self, prefix, args)
     @nospecialize
-    work = _plate_condition_effects(Tuple{prefix,args...}, world; allow_type = true)
+    findings = Any[]
+    work = _plate_condition_effects(Tuple{prefix,args...}, world; findings, allow_type = true)
     repeatable = work !== nothing && Core.Compiler.is_effect_free(work.effects) &&
         Core.Compiler.is_terminates(work.effects)
-    _plate_effects_answer(world, source, (:prefix, :args), (work,), repeatable)
+    _plate_effects_answer(source, (:prefix, :args), findings, repeatable)
 end
 @_custom_generated _plate_first_cell_repeatable_generator function _plate_first_cell_repeatable(prefix, args...) end
 # Whether the plate runs `prefix` ahead of its loop and of the shared work
@@ -276,24 +313,24 @@ function _may_be_whole(@nospecialize(T), world::UInt, findings::Vector{Any})
     T <: Union{Function,Val} && return false
     # A date is a whole number inside too, and has no `+` or `inv` for what would leave.
     T <: Number || return true
-    ask(f) = _plate_condition_effects(Tuple{typeof(f),Type{T}}, world; allow_type = true)
+    ask(f) = _plate_condition_effects(Tuple{typeof(f),Type{T}}, world; findings, allow_type = true)
     largest = ask(typemax)
     (largest === nothing || largest.return_type === Union{}) && return false
     answer = ask(_stops_somewhere)
     answer === nothing && return true
-    push!(findings, answer)
     answer.return_type !== Val{false}
 end
 function _plate_moves_no_whole_generator(world::UInt, source, self, operations, leaving, args)
     @nospecialize
-    findings = Any[_plate_condition_effects(Tuple{program, args...}, world; allow_type = true)
+    findings = Any[]
+    programs = Any[_plate_condition_effects(Tuple{program, args...}, world; findings, allow_type = true)
                    for program in (operations, leaving)]
-    none_whole = _all_of(findings[1:2]) do found
+    none_whole = _all_of(programs) do found
         T = found === nothing ? Any : found.return_type
         T isa DataType && T <: Tuple && !Base.isvatuple(T) &&
             !_any_of(P -> _may_be_whole(P, world, findings), T.parameters)
     end
-    _plate_effects_answer(world, source, (:operations, :leaving, :args), findings, none_whole)
+    _plate_effects_answer(source, (:operations, :leaving, :args), findings, none_whole)
 end
 @_custom_generated _plate_moves_no_whole_generator function _plate_moves_no_whole(operations, leaving, args...) end
 

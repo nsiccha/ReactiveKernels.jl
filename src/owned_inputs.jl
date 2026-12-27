@@ -309,7 +309,7 @@ end
 # An entry of a value, and a new container of values.
 function _entry(s::_Storage)
     T = s.type
-    E = !(T isa Type) ? Any : T <: Union{Tuple,NamedTuple} && isconcretetype(T) ?
+    E = !(T isa Type) ? Any : T === UndefInitializer ? T : T <: Union{Tuple,NamedTuple} && isconcretetype(T) ?
         _joined_type(fieldtypes(T)) :
         T !== Union{} && T <: Union{AbstractArray,Tuple,NamedTuple,Ref,Base.Iterators.Enumerate,Base.Iterators.Zip} ?
         eltype(T) : Any
@@ -1192,6 +1192,19 @@ _same_part(@nospecialize(a), @nospecialize(b)) = a === b ||
     (a isa Expr ? b isa Expr && a.head === b.head === :parameters && _same_list(a.args, b.args) :
      a isa Tuple{Vector{Any},Any} && b isa Tuple{Vector{Any},Any} && a[2] === b[2] && _same_list(a[1], b[1]))
 
+# `Vector{T}` at the head of a call, by the type `Vector` it names. `T` may be a name
+# of the source, so the type of the array it makes is not known.
+struct _ParametricArray
+    type::Any
+end
+function _parametric_array(w::_StoreReader, head)
+    Meta.isexpr(head, :curly) || return nothing
+    named = head.args[1]
+    named isa Symbol && (haskey(w.env, named) || w.captures isa NamedTuple && haskey(w.captures, named)) && return nothing
+    T = _named_callee(w.mod, named)
+    T isa Type && T <: AbstractArray ? _ParametricArray(T) : nothing
+end
+
 # The functions a call's head may stand for (`_callables`), and what they hold.
 function _read_callees!(w::_StoreReader, head)
     head isa Union{Function,Type,_KernelSourceOp} && return Any[head], _NO_PLACES
@@ -1200,6 +1213,8 @@ function _read_callees!(w::_StoreReader, head)
         f = head isa Symbol && w.captures isa NamedTuple && haskey(w.captures, head) ?
             getfield(w.captures, head) : _named_callee(w.mod, head)
         f === nothing && head isa Expr || return Any[f], _NO_PLACES
+        array = _parametric_array(w, head)
+        array === nothing || return Any[array], _NO_PLACES
     end
     s = head isa Symbol ? w.env[head] : _read_stores!(w, head)
     T = s.type
@@ -1334,7 +1349,7 @@ function _apply_call!(w::_StoreReader, f, a::_Arguments, name = nothing)
     n, splat = _positional(a), a.splat
     f === _owned_copy && return _unnamed(n == 1 ? a.values[1].type : Any), Int[]
     types = Any[_argument_type(s.type) for s in a.values]
-    T = splat > 0 || !isempty(a.names) ? Any : _call_type(f, types)
+    T = splat > 0 || !isempty(a.names) || f isa _ParametricArray ? Any : _call_type(f, types)
     if _all_of(_is_unnamed, a.values)
         # It has nothing to write into, but may give a function that writes.
         f === nothing || !_may_hide_function(T, 1) || !_callable_may_store(f, w.memo) ||
@@ -1405,7 +1420,12 @@ function _call_effect(@nospecialize(f), types::Vector{Any}, splat::Int, names::T
     n = length(types) - length(names)
     everything = _shared(1:length(types))
     f === _owned_here && return _CallEffect(_Shared(), _shared(1:1, 0:0), _shared(1:1, 1:1))
-    f isa Type && f <: Array && return _CallEffect(_Shared(), _Shared(), _shared(1:length(types), 1:1))
+    A = f isa _ParametricArray ? f.type : f
+    if A isa Type && A <: AbstractArray
+        # `Vector{T}(undef, n)` has nothing in it yet, and `n` is only its size.
+        !isempty(types) && types[1] === UndefInitializer && return _CallEffect(_Shared(), _Shared(), _Shared())
+        A <: Array && return _CallEffect(_Shared(), _Shared(), _shared(1:length(types), 1:1))
+    end
     records = f isa _KernelSourceOp ? _operation_records(f, n) :
         f isa Function ? filter(r -> splat > 0 || _takes(r[1], n), _known_sources(f, memo)) : ()
     isempty(records) || return _recorded_effect(f, records, types, splat, names, memo)

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.384
+## 0.2.387
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
   `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
@@ -160,6 +160,32 @@ are recorded in the git history only.
   that a statement calls is not found.
 - **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
   covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.386
+
+- **Fixed, wrong results:** a prepared gradient runs the method that is defined now, as its
+  kernel does. On Julia 1.12 and later, since 0.2.373, it could keep a function's old method
+  after that function was redefined, without an error, and so could a gradient prepared
+  after the redefinition. This concerned kernels with a plate or a composed broadcast. For
+  example, after `location(m) = 2m` became `location(m) = 3m`, the kernel gave -210.2 and its
+  gradient call the old -74.6. Julia 1.10 was right in the reported case.
+- A plate or broadcast that was compiled before a function had a method for its values is
+  compiled again once it has one. It could keep the slower form chosen without that method.
+
+## 0.2.385
+
+- Device procedures can read nested vectors of numbers as packed lists.
+  An array of ranges keeps each range's endpoints, including those of an
+  empty range.
+
+## 0.2.384
+
+- **Fixed:** a `@traceable` function that makes an array by its type, as in
+  `Vector{Float64}(undef, n)`, no longer gets a copy of `n` where the type of `n` is not
+  known at preparation. Nor does `Vector{Float64}(x)` get a copy of an array `x` of numbers.
+  Since 0.2.366 such a copy could also take away the row form of the value: a matrix that
+  ReactiveKernelsPPL assembles from the rows of a plate was computed whole for every
+  partition, and `locality = :error` refused it.
 
 ## 0.2.383
 

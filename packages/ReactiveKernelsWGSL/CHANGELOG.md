@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- `wgsl_source` accepts nested vectors of numbers and vectors of unit ranges
+  as shared or per-item inputs. Give nested arrays in JavaScript and supply
+  a vector of ranges as two arrays named `start` and `stop`.
+
 ## 0.1.1
 
 - With SpecialFunctions 2.6.1 or later, shaders can use `loggamma`,
