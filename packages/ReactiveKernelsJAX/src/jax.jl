@@ -817,6 +817,9 @@ mutable struct _JaxModule
     helper_names::_AnyTable
     used::Set{String}
     counter::Int
+    # Python raises reached while tracing, distinct from the checks that
+    # run on the device. A vectorized call can reach one even with no lanes.
+    trace_raises::Int
     # Why `prepare_data` leaves a data-only recipe (by id in the functions'
     # graph, `host_graph`) to the functions: its host translation's error.
     host_reasons::Dict{Int,JAXEmissionError}
@@ -849,7 +852,7 @@ mutable struct _JaxModule
     dynamic_scalars::Set{String}
     scalar_demands::Set{String}
 end
-_JaxModule(layout::Symbol = :default) = _JaxModule(layout, String[], _AnyTable(), Set{String}(), 0,
+_JaxModule(layout::Symbol = :default) = _JaxModule(layout, String[], _AnyTable(), Set{String}(), 0, 0,
                           Dict{Int,JAXEmissionError}(), nothing, Set{Symbol}(), Main,
                           Dict{Tuple{Int,Int},JAXEmissionError}(), Set{Tuple{Int,Int}}(),
                           Tuple{Plan,Recipe}[],
@@ -6101,6 +6104,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(throw), args::Vector{_P
     e = only(args)
     message = _jax_exception_message(e)
     if ctx.traced_branches == 0
+        ctx.mod.trace_raises += 1
         _jax_emit!(ctx, "raise ValueError(" * message * ")")
     else
         _jax_masked_check(ctx, nothing, message; reject = _jax_numerical_failure(e))
@@ -7738,13 +7742,15 @@ end
 # entries as `Float64`s: they are converted before the reduction, not its result after it.
 function _jax_entries_beside_init(ctx::_JaxContext, args::Vector{_PyVal}, init::_PyVal)
     x = last(args)
-    _jax_float_type() === Float64 && init.T === Float64 && _jax_is_array(x.T) && !_jax_ragged(x.T) &&
-        _jax_is_single(x) || return args
+    widen = _jax_float_type() === Float64 && init.T === Float64 && _jax_is_array(x.T) &&
+            !_jax_ragged(x.T) && _jax_is_single(x)
+    # With an initial value the mapping itself can be empty, just as in f.(x).
+    widen || length(args) == 2 && ctx.host === nothing && _jax_unpadded_array(x) || return args
     if length(args) == 2
         mapped = _jax_broadcast(ctx, _jax_function_of(args[1]), [x])
         x = _PyVal(mapped.code, mapped.T, mapped.static, x.extent, "", _jax_padded_axes(x))
     end
-    _PyVal[_jax_is_single(x) ? _jax_broadcast(ctx, Float64, [x]) : x]
+    _PyVal[widen && _jax_is_single(x) ? _jax_broadcast(ctx, Float64, [x]) : x]
 end
 # A padded array reduces over `dims = d` when its padded axes are known, it is
 # stored with its own axes (not an adjoint vector's one) and `d` is an integer
@@ -9938,6 +9944,19 @@ function _jax_prepared_integer_reduction(ctx::_JaxContext, f, x::_PyVal)
     _jax_scalar_result(result, [key])
 end
 
+# A mapped reduction without an initial value still needs an element for a
+# general function. Skipping its body on an empty input must not turn
+# `sum(f, x)` into `sum(f.(x))`.
+function _jax_reduction_entries(ctx, f, x)
+    before = ctx.mod.trace_raises
+    mapped = _jax_broadcast(ctx, f, [x])
+    if ctx.host === nothing && ctx.mod.trace_raises != before && _jax_unpadded_array(mapped)
+        mapped = _jax_bind!(ctx, :entries, mapped)
+        _jax_generator_nonempty!(ctx, mapped, (), "")
+    end
+    mapped
+end
+
 function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal})
     prepared = length(args) == 1 ? _jax_prepared_integer_reduction(ctx, sum, args[1]) : nothing
     prepared === nothing || return prepared
@@ -9969,7 +9988,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal
     length(args) == 2 && _jax_fixed_tuple_type(args[2]) !== nothing &&
         return _jax_tuple_fold(ctx, sum, _jax_function_of(args[1]), args[2], nothing)
     length(args) == 2 && _jax_is_array(args[2].T) || _jax_error("this `sum` call", _jax_where(ctx))
-    mapped = _jax_broadcast(ctx, _jax_function_of(args[1]), [args[2]])
+    mapped = _jax_reduction_entries(ctx, _jax_function_of(args[1]), args[2])
     # A row function can itself return an array. Reduce its results along
     # their outer axis, with the lengths of those results.
     _jax_ragged(args[2].T) && return _jax_function_call(ctx, sum, [mapped])
@@ -10101,7 +10120,7 @@ for (f, name, neutral) in ((prod, "jnp.prod", "1.0"), (maximum, "jnp.max", "-jnp
             # padded array's padding is not part of it, as for `sum(f, x)`.
             x = args[2]
             g = _jax_function_of(args[1])
-            mapped = _jax_broadcast(ctx, g, [x])
+            mapped = _jax_reduction_entries(ctx, g, x)
             masked = _PyVal(mapped.code, mapped.T, false, x.extent, "", _jax_padded_axes(x))
             if $f === maximum && (g === abs || g === abs2) && _jax_eltype(mapped.T) <: AbstractFloat
                 # Julia's `maximum` of `abs` or `abs2` over no entries is zero
@@ -12237,12 +12256,32 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
         return _PyVal(code, Array{E,R}, false, _jax_extent(meta), "", _jax_broadcast_padded(meta, R))
     end
     E === Union{} && _jax_error("the broadcast of `", f, "` has no known result type for ", eltypes, _jax_where(ctx))
+    before = ctx.mod.trace_raises
     name = _jax_scalar_function!(ctx, f, eltypes)
     # NumPy's `vectorize` needs the result type for empty arrays.
     ctx.host === nothing || return _PyVal("np.vectorize(" * name * ", otypes=[" *
         _host_dtype(E) * "])(" * _jax_args([_host_broadcast_operand(ctx, a) for a in padded]) * ")", T)
-    _PyVal("jnp.vectorize(" * name * ")(" * _jax_args(padded) * ")", T, false,
+    _PyVal(_jax_vectorized_call(ctx, name, padded, E, before), T, false,
            R == 0 ? "" : _jax_extent(meta), "", _jax_broadcast_padded(meta, R))
+end
+
+# jnp.vectorize traces the scalar function even for an empty broadcast.
+# Only a function that can raise while tracing needs a Python branch. Test
+# the combined shape so a singleton repeats zero times, incompatible sizes
+# still fail, and an empty matrix keeps its other dimension.
+function _jax_vectorized_call(ctx, name, operands, E, before)
+    call(args) = "jnp.vectorize(" * name * ")(" * _jax_args(args) * ")"
+    ctx.mod.trace_raises != before && E isa Type && isconcretetype(E) && E <: Number ||
+        return call(operands)
+    args = [_jax_bind!(ctx, :operand, a) for a in operands]
+    shapes = ["jnp.shape(" * a.code * ")" for a in args if _jax_is_array(a.T)]
+    isempty(shapes) && return call(args)
+    shape = first(shapes)
+    if length(shapes) > 1
+        shape = _jax_fresh(ctx, :broadcast_shape)
+        _jax_emit!(ctx, shape * " = jnp.broadcast_shapes(" * join(shapes, ", ") * ")")
+    end
+    _py_conditional(call(args), "0 not in " * shape, _jax_no_values(E, false, shape))
 end
 
 # `f.(Ref(v), 1:3)` gives each call the whole array as the previous call
@@ -12280,6 +12319,7 @@ function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, reference
     saved = copy(ctx.locals), ctx.host
     ctx.scope = inner
     ctx.host === nothing || (ctx.host = _host_nested_state(ctx, params))
+    before = ctx.mod.trace_raises
     v = try
         _jax_call(ctx, f, inputs)
     finally
@@ -12294,10 +12334,10 @@ function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, reference
     append!(outer.lines, inner.lines)
     push!(outer.lines, "    "^inner.indent * "return " * v.code)
     union!(outer.used, inner.used)
-    vectorize = ctx.host === nothing ? "jnp.vectorize(" * name * ")" :
-        "np.vectorize(" * name * ", otypes=[" * _host_dtype(v.T) * "])"
     operands = padded[.!excluded]
-    ctx.host === nothing || (operands = [_host_broadcast_operand(ctx, a) for a in operands])
+    ctx.host === nothing && return _jax_vectorized_call(ctx, name, operands, v.T, before), v.T
+    vectorize = "np.vectorize(" * name * ", otypes=[" * _host_dtype(v.T) * "])"
+    operands = [_host_broadcast_operand(ctx, a) for a in operands]
     vectorize * "(" * _jax_args(operands) * ")", v.T
 end
 
@@ -12315,19 +12355,22 @@ function _jax_scalar_function!(ctx::_JaxContext, f, types)
     host = ctx.host !== nothing
     key = (:scalar, objectid(f), Tuple(types), host)
     if haskey(ctx.mod.helper_names, key)
-        name = ctx.mod.helper_names[key]
+        name, raises = ctx.mod.helper_names[key]
+        ctx.mod.trace_raises += raises
         _jax_shared_guard_check(ctx, name)
         return name
     end
+    raises_before = ctx.mod.trace_raises
     before = _JAX_EFFECTS[]
     named = _jax_vectorized_named_function!(ctx, f, types)
     if named !== nothing
         _jax_shared_effects!(ctx, named, _JAX_EFFECTS[] - before)
-        return (ctx.mod.helper_names[key] = named)
+        ctx.mod.helper_names[key] = (named, ctx.mod.trace_raises != raises_before)
+        return named
     end
     hint = Symbol("_rk_", replace(string(nameof_or(f)), r"[^A-Za-z0-9_]" => "_"), host ? "_np" : "")
     name = _jax_private_identifier(ctx.mod.used, hint)
-    ctx.mod.helper_names[key] = name
+    ctx.mod.helper_names[key] = (name, false)
     scope = _JaxScope()
     params = [_jax_identifier(scope.used, Symbol(:x, i)) for i in eachindex(types)]
     inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module,
@@ -12340,6 +12383,7 @@ function _jax_scalar_function!(ctx::_JaxContext, f, types)
     append!(lines, scope.lines)
     push!(lines, "    return " * v.code)
     push!(ctx.mod.helpers, host ? _host_helper_text(ctx, join(lines, "\n")) : join(lines, "\n"))
+    ctx.mod.helper_names[key] = (name, ctx.mod.trace_raises != raises_before)
     _jax_shared_guard_check(ctx, name)
     name
 end
@@ -13704,6 +13748,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
                             Dict{Symbol,_PyVal}(), nothing; caller = ctx)
         inner.traced_branches = ctx.traced_branches
         before = _JAX_EFFECTS[]
+        raises_before = ctx.mod.trace_raises
         _jax_last_body!(nothing)
         v = if contextual
             emit(inner, arguments)
@@ -13750,12 +13795,14 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         else
             push!(ctx.mod.helpers, join(lines, "\n"))
         end
-        cached = (name, result, bounds, effects, flat, identity, written, laned)
+        cached = (name, result, bounds, effects, flat, identity, written, laned,
+                  ctx.mod.trace_raises != raises_before)
         ctx.mod.helper_names[key] = cached
     else
         # A reused check still prevents its caller's branch from being
         # discarded, even though this call emits no new helper definition.
         _JAX_EFFECTS[] += cached[4]
+        ctx.mod.trace_raises += cached[9]
     end
     name, v, bounds, _, flat, identity, written, laned = cached
     laned && push!(passed, lane)
@@ -13996,6 +14043,20 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxClosure, args::Vector{_Py
 end
 
 function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types)
+    m = try
+        which(Tuple{_jax_callable_type(f), types...})
+    catch
+        nothing
+    end
+    # Julia 1.13 forwards even a positional call through pairs((;)). For
+    # Base's unary methods, pass the original capture so writes reach the
+    # caller's array. More specific methods still need their own bodies.
+    if f isa _JaxClosure && m !== nothing && m.module === Base &&
+            m.sig in (Tuple{Base.Fix1,Any}, Tuple{Base.Fix2,Any})
+        g, x = f.captures
+        y = only(args)
+        return _jax_call(ctx, _jax_function_of(g), f.F <: Base.Fix1 ? [x, y] : [y, x])
+    end
     infos = try
         _jax_lowered_code(f, types)
     catch
@@ -14025,11 +14086,6 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
     for st in ci.code
         st isa Core.ReturnNode ? (isdefined(st, :val) && count_uses(st.val)) :
         st isa Core.GotoIfNot ? count_uses(st.cond) : count_uses(st)
-    end
-    m = try
-        which(Tuple{_jax_callable_type(f), types...})
-    catch
-        nothing
     end
     # A Vararg method's last slot holds its trailing arguments as one tuple.
     # `splats` keeps them as values, so a splat of that slot (`g(args...)`,

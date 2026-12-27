@@ -4868,7 +4868,7 @@ _authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
         # Follow native storage and native integer indices only: an abstract
         # element annotation or a custom indexing protocol is not evidence.
         isconcretetype(I) && _plate_guard_argument_type(P) === E &&
-            all(_plate_guard_index_type, fieldtypes(I)) || return Any
+            _plate_guard_indices(I) || return Any
         E
     elseif T <: Tuple && isconcretetype(T) && fieldcount(T) > 0
         firsttype = fieldtype(T, 1)
@@ -4942,6 +4942,13 @@ _plate_contract_range_element(::Type{UnitRange{T}}) where {T} = _plate_range_ele
 _plate_contract_range_element(::Type{Base.OneTo{T}}) where {T} = _plate_range_element(T)
 _plate_contract_range_element(::Type{StepRange{T,S}}) where {T,S} = _plate_range_element(T)
 _plate_range_element(T) = _plate_guard_primitive(T) ? T : Any
+
+# The index types alone decide this test. On Julia 1.10, `all` over the
+# slice and integer of a matrix column can survive as a run-time call. That
+# leaves each view's guard choosing between its element type and Any. With
+# three such inputs even the cell's _promote_op dispatches at run time.
+@generated _plate_guard_indices(::Type{I}) where {I} =
+    all(_plate_guard_index_type, fieldtypes(I))
 
 # Type evidence for omitting a type-only check, distinct from optimization
 # metadata. HAVE declarations are checked by the enclosing plan; supplied

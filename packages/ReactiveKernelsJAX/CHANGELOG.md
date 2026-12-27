@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.11
+
+- On Julia 1.13, `jax_source` again translates positional calls such as
+  `p = Base.Fix1(f, x)` followed by `p(y)`, and likewise for `Base.Fix2`.
+  It could stop at an empty keyword collection even when no keywords
+  were supplied.
+
+## 0.1.10
+
+- Re-export modules that broadcast a function with an inner reduction.
+  For empty `x`, `(v -> sum(w * v for w in x)).(x)` now returns an empty
+  vector, as in Julia. Previously JAX raised while tracing the inner sum.
+  A nonempty broadcast still runs the function, and `sum(f, x)` with
+  this function still needs an entry or an initial value.
+
+## 0.1.9
+
+- Extensions can use `ReactiveKernelsJAX.host_call(ctx, f, args)` to run a
+  Julia helper on values known while JAX traces, such as array dimensions.
+  Calling a host helper from device code no longer assumes the caller has
+  a host frame. This fixes export of correlation factors in ReactiveKernelsPPL.
+
 ## 0.1.8
 
 - `jax_source` now accepts a helper that writes into `z = x[at]` after

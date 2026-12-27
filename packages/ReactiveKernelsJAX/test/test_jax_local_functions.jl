@@ -66,6 +66,27 @@ append!(PROGRAMS, (:through_another_name, :through_a_view, :by_a_helper))
 @traceable called_in_place(x, n) = begin c = x[1]; (y -> y * c)(3.0) end
 append!(PROGRAMS, (:unchanged, :changed_afterwards, :hidden, :a_loop_of_its_name, :called_in_place))
 
+# The two fixed positions are distinct, and a more specific call method
+# still has its own body. Exercise both prepare_data and the JAX function.
+@traceable fixed_operands(x, n) = begin
+    left = Base.Fix1(-, x[1])
+    right = Base.Fix2(-, x[n])
+    left(x[2]) + 10right(x[2])
+end
+difference(a, b) = a - b
+(f::Base.Fix1{typeof(difference)})(b::Float64) = f.x + b
+@traceable specialized_call(x, n) = begin h = Base.Fix1(difference, x[1]); h(x[n]) end
+append!(PROGRAMS, (:fixed_operands, :specialized_call))
+
+# The call must write the same array the caller reads on either side of it.
+@traceable add_at!(i, a) = begin a[1] += a[i]; a[1] end
+@traceable fixed_array(x, n) = begin
+    a = copy(x)
+    f = Base.Fix2(add_at!, a)
+    before_and_after = a[1] + f(n)
+    before_and_after + 10a[1]
+end
+
 # Refused: the function cannot be written where it is used.
 @traceable changed_and_hidden(x, n) = begin c = x[1]; f = y -> y * c; c = 3.0 * x[1]; let c = 100.0; f(1.0) + c end end
 @traceable writes_while_it_calls!(a, g) = begin a[1] = 9.0; g(1) end
@@ -76,7 +97,7 @@ append!(PROGRAMS, (:unchanged, :changed_afterwards, :hidden, :a_loop_of_its_name
 append!(REFUSED, (:changed_and_hidden => "c", :written_while_called => "a", :part_of_a_value => "c",
                   :calls_one_made_anew => "f", :assigns_a_later_variable => "z"))
 # `prepare_data` reads by name: it gives Julia's value for these.
-const RIGHT_ON_THE_HOST = (:changed_and_hidden, :written_while_called, :part_of_a_value)
+const RIGHT_ON_THE_HOST = (:changed_and_hidden, :written_while_called, :part_of_a_value, :fixed_array)
 
 device(f) = Symbol(:device_, f)
 host(f) = Symbol(:host_, f)
@@ -85,6 +106,8 @@ for f in [PROGRAMS; first.(REFUSED)]
         total = $f(x, n)
         return total
     end
+end
+for f in union(PROGRAMS, first.(REFUSED), RIGHT_ON_THE_HOST)
     @eval @kernel $(host(f))(s::Float64, x::V, n::Int) = begin
         q = $f(x, n)
         total = s * q

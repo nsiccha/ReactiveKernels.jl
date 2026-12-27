@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.406
+
+- On Julia 1.10, combining three matrix views in a `plate` could cause
+  type-stability warnings when preparing a gradient. The check for a
+  cell's argument types now uses the views' index types at compile time,
+  so Julia can infer the result without a run-time call to `_promote_op`.
+
 ## 0.2.405
 
 - **Fixed, wrong value and gradient, without an error:** `ad_value_and_gradient` and the other
