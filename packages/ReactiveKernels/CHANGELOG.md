@@ -35,6 +35,9 @@ are recorded in the git history only.
 - **Fixed:** the first kernel of a process with a plate whose cell calls a child kernel with a
   plate has cells of a concrete type, as a later one had. Its result was a `Vector` of no
   known element type, which `wgsl_source` also refused.
+- **Fixed:** `wgsl_source` accepts a choice between two arrays one of which is reshaped, such
+  as `use ? 2 .* x[:, 1] : vec(sum(x; dims = 2))`. `reshape` and `vec` of an array in the
+  storage of an item give such an array again, as those of an `Array` give an `Array`.
 
 ## 0.2.405
 

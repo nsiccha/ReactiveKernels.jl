@@ -863,6 +863,56 @@ end
     end
 end
 
+# A child kernel with neither, in an arm, that calls a kernel itself. The arm that is not
+# taken does not run: an index outside the table is no failure of the item then.
+@kernel wgsl_child_rows(table, index::AbstractVector{Int64}) = begin
+    rows = table[index, :]
+    return rows
+end
+@kernel wgsl_child_row_sums(x, table, index) = begin
+    rows = wgsl_child_rows(table, index)
+    y = vec(sum(x .* rows; dims = 2))
+end
+@kernel wgsl_row_sums_or_none(use, x, table, index) = begin
+    y = use ? wgsl_child_row_sums(x, table, index) : vec(sum(x; dims = 2))
+end
+@testset "wgsl_source: a child kernel in an arm that is not taken does not run" begin
+    x = [1.0 2.0; 3.0 4.0; 5.0 6.0; 7.0 8.0]
+    tables = [[1.0 0.5; 2.0 0.25], [3.0 1.0; 4.0 2.0], [0.5 0.5; 1.5 1.0]]
+    indices = [[1, 2, 2, 1], [1, 99, 2, 1], [2, 2, 1, 1]]
+    source = wgsl_source(wgsl_row_sums_or_none, true, x, tables[1], indices[1]; shared = (:x,))
+    @test wgsl_source(wgsl_row_sums_or_none, true, repeat(x, 20), tables[1], repeat(indices[1], 20);
+                      shared = (:x,)).shader == source.shader
+    if rk_wgsl_available(source)
+        given = (; x, table = reduce(vcat, vec.(tables)), index = reduce(vcat, indices))
+        use = [true, false, true]
+        got = rk_wgsl_evaluate(source, (; use, given...), 3)
+        @test all(iszero, got["failures"])
+        @test got["y"] ≈ reduce(vcat, prepare(wgsl_row_sums_or_none).(use, Ref(x), tables, indices)) rtol = 1e-6
+        taken = rk_wgsl_evaluate(source, (; use = [true, true, true], given...), 3)
+        @test iszero.(taken["failures"]) == [true, false, true]
+    end
+end
+
+# Arms that give a vector, one of them by `vec`, and a matrix, one of them by `reshape`.
+@kernel wgsl_reshaped_arms(use, x) = begin
+    y = use ? 2 .* x[:, 1] : vec(sum(x; dims = 2))
+    z = use ? reshape(3 .* x, 2, :) : x' .+ 1
+end
+@testset "wgsl_source: an array and a reshaped one in the arms of a choice" begin
+    x = [1.0 2.0; 3.0 4.0; 5.0 6.0; 7.0 8.0]
+    source = wgsl_source(wgsl_reshaped_arms, true, x; shared = (:x,), want = (:y, :z))
+    @test wgsl_source(wgsl_reshaped_arms, true, repeat(x, 20); shared = (:x,), want = (:y, :z)).shader == source.shader
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; use = [true, false], x), 2)
+        native = prepare(wgsl_reshaped_arms; want = (:y, :z)).([true, false], Ref(x))
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(("y", "z"))
+            @test got[name] ≈ reduce(vcat, (vec(v[k]) for v in native)) rtol = 1e-6
+        end
+    end
+end
+
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
     xs = [x .+ i for i in 1:items]
