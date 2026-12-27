@@ -559,9 +559,36 @@ function matrix_call!(b::Builder, ::typeof(logdet), args)
     r === nothing && return nothing
     call!(b, *, GlobalRef(Base, :*), Any[2, call!(b, sum, GlobalRef(Base, :sum), Any[dotted!(b, log, r)])])
 end
+"""
+Whether Julia comes to a method of the author's for `diag` where it computes `diag(A)` for an `A` of type `T`: it calls `diag(A, 0)`, and for a
+triangle or a `Symmetric` the `diag` of the matrix below.
+"""
+comes_to_an_own_diag(b::Builder, T) = runs_an_own_method(b, diag, Any[T]) || runs_an_own_method(b, diag, Any[T, Int]) ||
+    any(N -> comes_to_an_own_diag(b, N), asked_by(diag, T)) || any(N -> comes_to_an_own_diag(b, N), with_its_own_matrix(T))
+# The triangle of a factorization that Julia copies out of the other one lies over the transposed matrix here.
+with_its_own_matrix(T) = ()
+with_its_own_matrix(::Type{<:LowerTriangular{E,<:Union{Transpose{E,M},Adjoint{E,M}}}}) where {E,M<:AbstractMatrix{E}} = (LowerTriangular{E,M},)
+with_its_own_matrix(::Type{<:UpperTriangular{E,<:Union{Transpose{E,M},Adjoint{E,M}}}}) where {E,M<:AbstractMatrix{E}} = (UpperTriangular{E,M},)
+# The matrices in a matrix of type `T` that Julia's `f` for this type may ask. The one for any matrix asks none.
+asked_by(f, T) = T isa DataType && !is_for_any_matrix(f, T) ? filter(N -> N isa Type && N <: AbstractMatrix, collect(Any, T.parameters)) : Any[]
+function is_for_any_matrix(f, T)
+    found = Base._which(Tuple{typeof(f),T}; raise = false)
+    found !== nothing && found.method.sig isa DataType && AbstractMatrix <: found.method.sig.parameters[2]
+end
+# Julia's `tr` for any matrix is `sum(diag(A))`. That of a `Matrix` reads the entries, and that of a triangle or a `Symmetric` asks the matrix below.
+trace_comes_to_an_own_diag(b::Builder, T) = is_for_any_matrix(tr, T) ? comes_to_an_own_diag(b, T) : any(N -> trace_comes_to_an_own_diag(b, N), asked_by(tr, T))
+refuse_an_own_diag() = refuse("Julia reads the diagonal of a matrix with a method of yours for `diag` here, which the gradient does not take")
+function matrix_call!(b::Builder, ::typeof(tr), args)
+    b.forward && length(args) == 1 && is_active(b, only(args)) && atom_type(b, only(args)) <: AbstractMatrix || return nothing
+    trace_comes_to_an_own_diag(b, atom_type(b, only(args))) ? refuse_an_own_diag() : nothing
+end
 function matrix_call!(b::Builder, ::typeof(diag), args)
     length(args) == 1 && atom_type(b, only(args)) <: AbstractMatrix || return nothing
     A = only(args)
+    if b.forward && comes_to_an_own_diag(b, atom_type(b, A))
+        # Of data Julia's own call stays, which runs what the author wrote.
+        return is_active(b, A) ? refuse_an_own_diag() : nothing
+    end
     # These all have the diagonal of the matrix below them; `adjoint` and `Hermitian` only of real numbers.
     while true
         s = get(b.definitions, A, nothing)

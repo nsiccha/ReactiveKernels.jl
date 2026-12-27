@@ -575,6 +575,11 @@
   method of yours for the dots of a power is asked for also where the dot is over a number,
   as in `3.0 .^ 3`. Value and slope were wrong without an error. A whole number to a
   negative power that has a name, `1^n`, is refused.
+- A method of yours for `diag` that Julia itself calls was not seen, as in `Diagonal(A)`, `diag(A)` with a method for `diag(A, 0)`, the
+  `diag` of a triangle or a `Symmetric`, and `tr` of a view where Julia uses `sum(diag(A))`. Value and slope were those of Julia's `diag`,
+  without an error. Where a gradient flows through `A`, it is refused now. The same line over data runs your method, as Julia does.
+  Still wrong is a method of yours for `diag` of a `Symmetric` beside `Diagonal(B)` or `diag(B)` where `B` is `2.0 * S`, `S + S`, `-S` or
+  `Diagonal(q) + S` of a `Symmetric` matrix `S`: the gradient has a plain matrix there.
 - A method of yours for `Base.mapfoldl`, which Julia's `sum`, `maximum` and `minimum` come to
   for a block view, a `Diagonal`, a triangle or a `Symmetric`, was not seen, nor one for
   `Base.mapreduce` in `sum(x)` of an `x` that a loop fills, nor one for `^` in `x^n` with an

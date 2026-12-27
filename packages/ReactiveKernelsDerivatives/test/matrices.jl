@@ -1057,3 +1057,53 @@ end
     theirs = off(Tuple(ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = (:A, :m), want = :lp)(S, m, Y)[2]))
     @test all(ours .<= 10 .* max.(theirs, eps()))
 end
+
+# Julia's `Diagonal(A)` calls `diag(A)`, and that calls `diag(A, 0)`. With a method of the author's for one of them the value is another one.
+module OwnDiagonals
+    using ReactiveKernels, LinearAlgebra
+    const V, M = Vector{Float64}, Matrix{Float64}
+    const S, WHOLE = "Symmetric(q * q' + 3.0I)", "A .* q'"
+    const PART = "view($WHOLE, 1:2, 1:2)"
+    const INSIDE = ["sum(Diagonal(cholesky($S).L))", "sum(Diagonal($WHOLE))", "sum(Diagonal($WHOLE) * y)", "sum(log.(diag(cholesky($S).L)))", "sum(diag(Symmetric($WHOLE)))", "sum(diag(UpperTriangular($WHOLE)))"]
+    # Of a transposed matrix Julia reads the entries itself.
+    const NOT_INSIDE = ["sum(diag(($WHOLE)'))", "sum(Diagonal(q) * y)", "tr($WHOLE)", "logdet(cholesky($S))", "sum(cholesky(Diagonal(exp.(q))) \\ y)"]
+    # Of data Julia's own call stays.
+    const OF_DATA = ["sum(Diagonal(A) * q)", "sum(diag(Symmetric(A)) .* q)"]
+    const CASES = (:(LinearAlgebra.diag(X::M) = 100 .* X[:, 1]) => (INSIDE, ["sum(diag($WHOLE))"; NOT_INSIDE; OF_DATA]),
+        :(LinearAlgebra.diag(X::M, k::Int) = 2 .* X[:, 1]) => (["sum(diag($WHOLE))"; INSIDE], [NOT_INSIDE; OF_DATA]),
+        # `C.L` is a copy in Julia, and the transpose of `C.U` in the gradient.
+        :(LinearAlgebra.diag(X::LowerTriangular{Float64,M}) = 7 .* X[:, 1]) => (["sum(Diagonal(cholesky($S).L))"], ["sum(diag($WHOLE))"; "sum(diag(UpperTriangular($WHOLE)))"; NOT_INSIDE; OF_DATA]),
+        # Whether `tr` of a view comes to `diag` depends on the version of Julia.
+        :(LinearAlgebra.diag(X::SubArray{Float64,2}) = 5 .* X[:, 1]) => (["sum(Diagonal($PART))"; VERSION < v"1.12-" ? ["tr($PART)"] : String[]], ["sum(diag($WHOLE))"; INSIDE; VERSION < v"1.12-" ? String[] : ["tr($PART)"]]),
+        :(LinearAlgebra.diag(X::Matrix{Float32}) = X[:, 1]) => (String[], ["sum(diag($WHOLE))"; INSIDE; "tr($PART)"]))
+end
+# A triangle over a vector that is transposed has no matrix below it.
+@kernel triangle_of_a_row(q::Vector{Float64}, A::LowerTriangular{Float64,Adjoint{Float64,Vector{Float64}}}, B::UpperTriangular{Float64,Transpose{Float64,Vector{Float64}}}) = begin
+    lp::Float64 = sum(diag(A) .* q) + 3.0 * sum(diag(B) .* q) + sum(Diagonal(A) * q)
+end
+@testset "the diagonal of a triangle over a row" begin
+    A, B = LowerTriangular([2.0]'), UpperTriangular(transpose([5.0]))
+    @test prepare(gradient_kernel(triangle_of_a_row; active = :q))([1.5], A, B) == (28.5, [19.0])
+end
+@testset "an own method: $(first(method.args))" for (method, (refused, taken)) in OwnDiagonals.CASES
+    args = ([0.7, -0.4, 1.3], [1.5, 0.2, -0.8], [1.1 0.3 -0.7; 0.2 1.9 0.5; -0.4 0.6 1.4])
+    Core.eval(OwnDiagonals, method)
+    own = [m for m in Base.invokelatest(methods, diag) if m.module === OwnDiagonals]
+    @test length(own) == 1
+    try
+        for line in [refused; taken]
+            ex = Meta.parse(line)
+            kernel = Core.eval(OwnDiagonals, :(@kernel $(gensym(:line))(q::V, y::V, A::M) = begin; lp::Float64 = $ex; end))
+            if line in refused
+                @test_throws "a method of yours for `diag`" Base.invokelatest(gradient_kernel, kernel; active = :q)
+                continue
+            end
+            plain = Core.eval(OwnDiagonals, :((q, y, A) -> $ex))
+            value, slope = Base.invokelatest(Base.invokelatest(prepare, Base.invokelatest(gradient_kernel, kernel; active = :q)), args...)
+            @test value ≈ Base.invokelatest(plain, args...)
+            @test close_to(slope, difference(q -> Base.invokelatest(plain, q, args[2:3]...), (args[1],), 1); tolerance = 1e-6)
+        end
+    finally
+        foreach(Base.delete_method, own)
+    end
+end
