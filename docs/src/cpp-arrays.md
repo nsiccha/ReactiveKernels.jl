@@ -30,6 +30,8 @@ gives a fresh array of the sequence's shape; two iterators,
 first iterator. The element type is the element expression's, or `T`, also
 when empty. Each axis is a runtime loop over a vector, a
 matrix or a unit range.
+Kernels [built from an expression](graphs.md#Graphs-supplied-at-runtime) need
+ReactiveKernelsCpp 0.1.9.
 
 A vector literal `[x, y]` gives a fresh vector of its elements, converted to
 their promoted type as Julia converts them. The typed literal `T[x, y]`
