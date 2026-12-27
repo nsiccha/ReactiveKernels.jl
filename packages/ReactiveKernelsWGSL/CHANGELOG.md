@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3
+
+- `wgsl_source`, `wgsl_precision` and `wgsl_refusals` use the Julia source
+  a package supplies through `register_source_provider!` for positional calls
+  to named helpers without an `@traceable` method. Arrays a loop fills in
+  the supplied body use the same shader storage as in an `@traceable` body.
+
 ## 0.1.2
 
 - `wgsl_source` accepts nested vectors of numbers and vectors of unit ranges

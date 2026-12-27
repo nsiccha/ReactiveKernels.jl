@@ -406,7 +406,15 @@ What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
 device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
-    (written = _written_results(p); Tuple(_with_own_results(Procedures.by_value(device_callee(c, externals), Procedures.argument_types(p, c)), c in written) for c in callees(p)))
+    _device_callees((c, calls) -> device_callee(c, externals), p)
+function _device_callees(bind, p::Procedure)
+    written = _written_results(p)
+    function bound(c)
+        calls = Procedures.argument_types(p, c)
+        _with_own_results(Procedures.by_value(bind(c, calls), calls), c in written)
+    end
+    Tuple(bound(c) for c in callees(p))
+end
 # The callees whose results a step written with `in_place = true` may change. A kernel's
 # join of a list can be the list's own entries, so such a step gets a copy.
 function _written_results(p::Procedure)
@@ -517,7 +525,9 @@ Inputs for which the method fails give no measure: the failure is thrown.
 [`prepare_device`](@ref); what they take is not counted.
 """
 storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple()) =
-    storage_used(p, compiled(device_function(p)), OrOnJulias(device_callees(p; externals), p, externals), inputs, _kept_names(p, keep))
+    _storage_needed(p, inputs, device_callees(p; externals), externals, keep)
+_storage_needed(p, inputs, bound, externals, keep = ()) =
+    storage_used(p, compiled(device_function(p)), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
 _kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))
 function _kept_names(p::Procedure, keep)
     foreach(n -> n in p.inputs || n in p.outputs || throw(ProcedureError(
