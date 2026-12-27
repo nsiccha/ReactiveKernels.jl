@@ -310,7 +310,9 @@ end
             @test first(result) ≈ native_rows(X, y, s .* z, sigma)
             reference = reverse_coefficients(rows, s, z, sigma)
             for (a, b) in zip(result, reference)
-                @test usable ? isapprox(a, b; rtol = 1e-10, atol = 1e-12) : isequal(a, b)
+                # Without the statistics both run the same loops, whose sums the compiler may
+                # still add in another order.
+                @test isapprox(a, b; rtol = usable ? 1e-10 : 1e-13, atol = 1e-12)
             end
         end
         @test isequal(inline(ones(k), ones(k), 0.0), rows(ones(k), ones(k), 0.0))
