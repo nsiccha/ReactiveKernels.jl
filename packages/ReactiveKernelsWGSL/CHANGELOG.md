@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.5
+
+- `wgsl_source` accepts a function that hands on keywords of several types, such as
+  `f(x; kw...) = g(x; kw...)` called as `f(x; by = 2, shift = 0.5)`. It was refused for
+  a value of the type `Any` in a branch or a loop.
+- With ReactiveKernels 0.2.392, shaders can use `logsumexp(U; dims = 1)`, and `mapreduce`
+  and `reduce` with `dims`.
+
 ## 0.1.4
 
 - `wgsl_source` accepts a kernel that calls a rule from `derivative_rule` or
