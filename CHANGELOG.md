@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.397
+
+- **Fixed:** a `for` loop's variable counts as assigned also where a generator or a
+  comprehension in the body assigns it, as in
+  `for v in x; s += sum((v = v + 1.0; v * u) for u in 1:2); end`, or the range of an inner
+  loop or the value of a `let` does. Each pass then starts with `v` as the loop bound it, as in
+  Julia. The C++ of such a loop did not compile.
+
 ## 0.2.396
 
 - **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
