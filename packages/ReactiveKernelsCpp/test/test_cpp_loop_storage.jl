@@ -112,6 +112,44 @@ end
     total = sum(ys)
 end
 
+# Each vector feeds two recipes. Its last reader makes the next vector,
+# so a cell needs storage for just two vectors at a time.
+@kernel storage_chain(x::Vector{Float64}, v::Vector{Float64}) = begin
+    ys = plate(x, Ref(v)) do item, v
+        a = v .+ item
+        sa = sum(a)
+        b = a .+ sa
+        sb = sum(b)
+        c = b .+ sb
+        sc = sum(c)
+        d = c .+ sc
+        sd = sum(d)
+        e = d .+ sd
+        se = sum(e)
+        f = e .+ se
+        sum(f)
+    end
+    total = sum(ys)
+end
+
+# Even a step with just a scalar result can leave a vector behind.
+@kernel storage_reductions(x::Vector{Float64}, v::Vector{Float64}) = begin
+    a = sum(v .+ sum(x))
+    b = sum(v .+ a)
+    c = sum(v .+ b)
+    total = sum(v .+ c)
+end
+
+# The only surviving reference to the first allocation is an interior view.
+# A later allocation of the same size must not overwrite it.
+@kernel storage_view(x::Vector{Float64}, v::Vector{Float64}) = begin
+    a = v .+ sum(x)
+    tail = view(a, 2:length(a))
+    b = a .* 2.0
+    c = b .+ sum(b)
+    total = sum(tail) + sum(c)
+end
+
 # A generator reduction whose body allocates.
 @traceable storage_generator_sum(x, v) = sum(sum(v .* item) for item in x)
 @kernel storage_generator(x::Vector{Float64}, v::Vector{Float64}) = begin
@@ -149,12 +187,13 @@ end
     end
 end
 
-# Counts the shared library's own `malloc`/`free` (linked with
-# `--wrap=malloc,--wrap=free`): `rk_storage_peak` returns the peak live bytes
+# Counts the shared library's own allocations (including the workspace
+# itself, made with calloc): `rk_storage_peak` returns the peak live bytes
 # since its previous call.
 const MALLOC_SHIM = raw"""
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 extern "C" {
 void* __real_malloc(size_t); void __real_free(void*);
 static size_t rk_storage_live = 0, rk_storage_high = 0;
@@ -164,6 +203,11 @@ __attribute__((visibility("hidden"))) void* __wrap_malloc(size_t n) {
   p[0] = n; rk_storage_live += n;
   if (rk_storage_live > rk_storage_high) rk_storage_high = rk_storage_live;
   return reinterpret_cast<char*>(p) + 16;
+}
+__attribute__((visibility("hidden"))) void* __wrap_calloc(size_t n, size_t size) {
+  if (size && n > SIZE_MAX / size) return nullptr;
+  void* p = __wrap_malloc(n * size);
+  return p ? std::memset(p, 0, n * size) : nullptr;
 }
 __attribute__((visibility("hidden"))) void __wrap_free(void* q) {
   if (!q) return;
@@ -204,6 +248,11 @@ int64_t rk_storage_live_bytes(void) { return static_cast<int64_t>(rk_storage_liv
     @test count("rk_loop_mark", sources[1]) == 3
     # The exception runtime's vectors free themselves.
     @test !occursin("release_to", cpp_source(storage_while; want = :result, name = :storage_default))
+    plans = ((:storage_chain, storage_chain, 2), (:storage_reductions, storage_reductions, 1),
+             (:storage_view, storage_view, nothing))
+    for (name, spec, _) in plans
+        push!(sources, cpp_entry(spec; want = :total, name).source)
+    end
     compiler = Sys.which("c++")
     measured = Sys.islinux()
     compiler === nothing && @test_skip "a C++17 compiler is needed for portable loop storage checks"
@@ -211,7 +260,7 @@ int64_t rk_storage_live_bytes(void) { return static_cast<int64_t>(rk_storage_liv
     compiler === nothing || mktempdir() do dir
         file, library = joinpath(dir, "storage.cpp"), joinpath(dir, "storage." * Libdl.dlext)
         write(file, join(sources, "\n") * (measured ? MALLOC_SHIM : ""))
-        wrap = measured ? ["-Wl,--wrap=malloc,--wrap=free"] : String[]
+        wrap = measured ? ["-Wl,--wrap=malloc,--wrap=calloc,--wrap=free"] : String[]
         run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file $wrap -o $library`)
         handle = Libdl.dlopen(library)
         try
@@ -251,8 +300,67 @@ int64_t rk_storage_live_bytes(void) { return static_cast<int64_t>(rk_storage_liv
                 # A scan's or plate's own output grows by one number per item.
                 measured && @test peaks[2] <= peaks[1] + 8 * (200 - 20)
             end
+            for (name, spec, blocks) in plans
+                native = prepare(spec; want = :total)
+                f = Libdl.dlsym(handle, Symbol(name, :_ws))
+                new = Libdl.dlsym(handle, Symbol(name, :_workspace_new))
+                free = Libdl.dlsym(handle, Symbol(name, :_workspace_free))
+                w = ccall(new, Ptr{Cvoid}, ())
+                @test w != C_NULL
+                try
+                    for n in (0, 1, 5), width in (0, 1, d)
+                        items, row = x[1:n], v[1:width]
+                        expected = native(items, row)
+                        for workspace in (w, C_NULL)
+                            @test ccall(f, Cint, (Ptr{Cvoid}, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                                workspace, items, n, row, width, output) == 0
+                            @test output[] ≈ expected
+                        end
+                        @test items == x[1:n] && row == v[1:width]
+                    end
+                    # The workspace keeps every block it has acquired. At d = 1000
+                    # each vector occupies an 8192-byte block. Allow for small
+                    # arrays, including the plate output, and workspace overhead.
+                    if measured && blocks !== nothing
+                        @test blocks * sizeof(v) <= ccall(live, Int64, ()) < (blocks + 1) * sizeof(v)
+                    end
+                finally
+                    ccall(free, Cvoid, (Ptr{Cvoid},), w)
+                end
+                measured && @test ccall(live, Int64, ()) == 0
+            end
         finally
             Libdl.dlclose(handle)
+        end
+    end
+end
+
+@testset "Portable C++ gradients through reused plan storage" begin
+    (; clang, opt, plugin) = cpp_library_tools()
+    if any(isnothing, (clang, opt, plugin)) || !Sys.islinux()
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools (Linux)"
+    else
+        source = cpp_source(storage_chain; want = :total, name = :chain, runtime = :portable, gradient = :v)
+        native = prepare(storage_chain; want = :total)
+        Libdl.dlopen(cpp_library(source)) do handle
+            f = Libdl.dlsym(handle, :chain_gradient_ws)
+            new = Libdl.dlsym(handle, :chain_workspace_new)
+            free = Libdl.dlsym(handle, :chain_workspace_free)
+            w = ccall(new, Ptr{Cvoid}, ())
+            @test w != C_NULL
+            try
+                for (n, d) in ((1, 3), (5, 9), (0, 3), (1, 0), (2, 5))
+                    x, v = collect(Float64, 1:n), fill(0.125, d)
+                    output, dv = Ref(NaN), fill(NaN, d)
+                    @test ccall(f, Cint, (Ptr{Cvoid}, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                        Ref{Cdouble}, Ptr{Cdouble}), w, x, n, v, d, output, dv) == 0
+                    @test output[] ≈ native(x, v)
+                    # Each of the five updates multiplies the sum by 1 + d.
+                    @test dv ≈ fill(n * (1.0 + d)^5, d)
+                end
+            finally
+                ccall(free, Cvoid, (Ptr{Cvoid},), w)
+            end
         end
     end
 end
