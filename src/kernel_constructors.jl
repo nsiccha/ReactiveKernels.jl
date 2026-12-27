@@ -251,7 +251,7 @@ Base.@nospecializeinfer function _constructor_source(
                                  if _constructor_type_binding(getfield(captures, n))])
         source = Expr(:->, params, _constructor_lift(body, locals, mod, constants))
     end
-    _kernel_compiled_source(_constructor_environment(captures), source, mod)
+    _kernel_compiled_source(captures, source, mod)
 end
 
 struct _UnsupportedConstructor <: Exception end

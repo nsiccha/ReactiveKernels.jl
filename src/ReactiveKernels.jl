@@ -121,10 +121,12 @@ include("joined_loops.jl")
 include("symmetric_eigen_rules.jl")
 include("affine_logistic.jl")
 include("shared_softplus.jl")
-# A generator sees the methods available when its generated method is defined.
-# When loading from source it needs the operand and return types registered by
-# stable_rewrites.jl and shared_softplus.jl to keep their broadcasts lazy.
+# On a source load, generators see only bindings and methods already defined.
+# The composability check needs the operand and return types registered above.
+# Both spread generators look up the stable division helpers even for a sum.
 @_custom_generated _cell_broadcast_composable_generator function _cell_broadcast_composable(bc) end
+@generated _spreads_operands(bc) = _spread_matrix(bc) && _spread_expr(bc, :bc) !== nothing
+@inline @generated _spread_operands(bc) = _spread_expr(bc, :bc)
 include("shared_expm1.jl")
 include("vector_log.jl")
 include("vector_cells.jl")

@@ -84,6 +84,7 @@ Base.show(io::IO, ::Type{HugeInferredType}) = print(io, "Huge{", repeat("α", 20
     @test isvalid(message)
     @test ncodeunits(message) <= 8192
     @test occursin("Client.leaf", message)
+    @test occursin("return an incorrect gradient", message)
     @test occursin("at leaf @ client:1", message)
     @test occursin("summarized", message)
     @test occursin("TypeInstabilityError.messages", message)
@@ -135,6 +136,7 @@ end
     @test ncodeunits(message) <= 8192
     @test occursin("`y` in the body of `outer`", message)
     @test occursin("16 input types summarized", message)
+    @test occursin("return an incorrect gradient", message)
     @test occursin("TypeInstabilityError.messages", message)
     @test occursin(string(HugeInferredType), RK._uninferred_value_message(u))
     @test_logs (:warn, r"`outer`") (:warn, r"`other`") begin

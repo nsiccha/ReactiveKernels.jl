@@ -1974,8 +1974,7 @@ end
 function _kernel_default(@nospecialize(f), source::Expr, mod::Module)
     memo, names, value = _StoreMemo(), _push_each!(Symbol[], source.args[1].args), source.args[2]
     record = _source_record(f)
-    captures = record !== nothing ? _source_captures(record) :
-        NamedTuple{fieldnames(typeof(f))}(_tuple(getfield(f, i) for i in 1:fieldcount(typeof(f))))
+    captures = record !== nothing ? _source_captures(record) : _kernel_captures(f, source)
     _may_store(value, mod, captures, memo) || return f
     written = _written_arguments(value, names, mod, captures, memo)
     isempty(written) ? f : _OwnedFunction{(_tuple(n in written for n in names),),typeof(f)}(f)

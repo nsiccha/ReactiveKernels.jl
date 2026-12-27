@@ -22,6 +22,59 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.403
+
+- Julia 1.10 can now infer a constructor such as `M{1,2}(x, y)` when
+  `kernel_from_expr` receives `M = SMatrix` in its bindings. Previously
+  a scan using such a constructor could infer `Any`. If preparation
+  warned about a non-concrete value, check any reverse gradients computed
+  with that program. They could be wrong even when the value was correct.
+  The warning now mentions this risk. If Enzyme's `make_zero` fails on a
+  named tuple with a `Type{T}` field during gradient preparation, the
+  Enzyme dogfood repair `make_zero_namedtuple_types` fixes that error.
+
+## 0.2.402
+
+- **Added:** `ReactiveKernels.Emission.written_generators(refuse, body, mod)`, for
+  packages that translate kernels. In the code of a function built with
+  `compile_helper`, it writes generators and comprehensions as Julia does, such as
+  `[2x for x in xs]`. ReactiveKernelsCpp 0.1.14 and ReactiveKernelsJAX 0.1.7 use it to
+  export such functions, which they refused.
+
+## 0.2.401
+
+- `wgsl_source` and the device form of a method accept a derivative rule whose only array has the
+  type of its entries in a variable, as in `T[a, b]` with `T = eltype(x)`. Since 0.2.393 they
+  accept such an array in a kernel or a `@traceable` function, but still refused such a rule.
+
+## 0.2.400
+
+- **Fixed:** in the C++ and JAX of nested loops, a body that assigns an outer loop's variable
+  begins with what an inner loop's range assigned to it, as in
+  `for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end`. It began with what the
+  loop had bound, which gave a wrong value.
+
+## 0.2.399
+
+- **Fixed:** a kernel reads a captured variable that hides another of the same
+  name around it, as in `let a = c`, `for a in …` or `let a = 2a` inside a
+  function that has another `a`, or a variable that a macro made. It read the
+  module's global of that name, a wrong number without an error, or threw
+  `UndefVarError`. A statement that reads two variables that are written alike
+  is refused.
+- **Fixed:** the same for a type parameter of the function around the kernel:
+  `f(x::T) where {T} = @kernel …` read the module's `T`, or threw.
+- **Fixed:** the default of an argument, as in `s = g(x)`, wrote into the
+  caller's `x` where `g` writes into its argument and hides another `g`. It gets
+  a copy, as any other `g` that is `@traceable` or whose own name ends in `!`.
+  The writes of a plain function are still not seen.
+- **Fixed:** `@kernel` threw `TypeError: in Type{...} expression, expected
+  UnionAll` for a correct kernel with a function written in place, where the
+  same text had been made before with a variable that is assigned more than once.
+- **Fixed:** the reverse rule of `rk_symmetric_eigvecs` takes the mean of two finite entries
+  without overflowing when only their sum is too large, as for two numbers near 1e308. Where their
+  sum is finite the order of operations is unchanged.
+
 ## 0.2.398
 
 - A `@traceable` function that a kernel has through `bindings`, as in

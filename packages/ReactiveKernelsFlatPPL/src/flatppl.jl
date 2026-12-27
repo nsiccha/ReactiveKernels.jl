@@ -339,6 +339,7 @@ include("flatppl_matrices.jl")
 include("flatppl_cells.jl")
 include("flatppl_cell_scans.jl")
 include("flatppl_history.jl")
+include("flatppl_loops.jl")
 include("flatppl_folds.jl")
 include("flatppl_reads.jl")
 include("flatppl_shared.jl")
@@ -401,7 +402,7 @@ function helper_source(f, types)
             return (recorded[1], undotted(RK.Emission.splice_static_parameters(recorded[2], recorded[5])), recorded[3])
         end
         # A body that builds a closure has only its lowered code to read.
-        source isa String && (source = RK._lowered_source(f, types; closures=true))
+        source isa String && (source = RK._lowered_source(f, types; loops=true, closures=true))
         source isa Union{String,Nothing} || return source
         unsupported(source isa String ? source : "no source for $f")
     end
@@ -471,6 +472,9 @@ function helper!(ctx, @nospecialize(f), @nospecialize(args); read=expr!)
     end
     push!(ctx.active, key)
     try
+        if Meta.isexpr(body, :block) && any(x -> Meta.isexpr(x, :for), body.args)
+            return fill_loop!(ctx, f, statements(body), env, mod, read)
+        end
         read(ctx, body, env, mod, (;))
     finally
         pop!(ctx.active)
@@ -595,7 +599,8 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     if !broadcast
         value = fold_or_share((g, xs) -> call!(ctx, g, xs), f, args)
         value === nothing || return value
-        negates_vector(f, args) && return call!(ctx, f, args; broadcast=true)
+        args = from_the_left((g, xs) -> call!(ctx, g, xs), f, args)
+        is_entrywise(f, args) && return call!(ctx, f, args; broadcast=true)
     end
     if f isa Prepared
         broadcast && unsupported("broadcast of a prepared kernel")
@@ -910,6 +915,9 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         end
         return helper!(ctx, f, args)
     end
+    # Lengths that happen to be equal would pair the entries of a whole vector with the cells.
+    broadcast && !ctx.columns && any(is_vector, args) && any(x -> x.mapped, args) &&
+        unsupported("mixed vector and cell call to $f")
     result = scalar!(ctx, f, args; broadcast)
     result isa Tuple && broadcast && unsupported("broadcast of $f, which returns a tuple")
     cell = any(x -> x.mapped, args)
@@ -1183,14 +1191,13 @@ function arm_call!(translate, ctx, args, active)
     guarded = active === nothing ? operands : [operands; active]
     # A FlatPPL function called per cell cannot take a whole vector as well.
     any(is_vector, operands) && return translate(ctx, args, active)
-    # A result of operands per cell is one scalar per cell. Without such an
-    # operand a vector is one of its own, such as fill(x, m).
+    # A helper can return a whole vector even when it takes a scalar per
+    # cell, e.g. if it ignores that scalar. Never turn its entries into cells.
     cells = any(x -> x.mapped, guarded)
-    whole = !any(x -> x.mapped, operands)
     place(x) = cells ? mapped(x, true) : x
     # The body reads the fields of a record where they are.
     any(compound, guarded) && !any(is_group, args) || return each_term(translate(ctx, args, active)) do x
-        cells && whole && is_vector(x) && unsupported("lazy branch: a vector in each cell")
+        cells && is_vector(x) && unsupported("lazy branch: a vector in each cell")
         place(x)
     end
     # The formals of nested calls share their names, but not their values.
@@ -1220,9 +1227,24 @@ function arm_call!(translate, ctx, args, active)
 end
 
 is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
-# Julia's -x of a real vector is .-x, also for the vector of one cell.
-negates_vector(f, args) = f === (-) && length(args) == 1 &&
-    (is_vector(only(args)) && only(args).element === Float64 || is_real_cell_vector(only(args)))
+# Julia's -x, x * a, a * x and x / a of a real vector x and a number a are the dotted
+# operations, also for the vector of one cell. So is a product of one vector and several numbers.
+function is_entrywise(f, args)
+    length(args) == 1 && return f === (-) && is_real_vector(only(args))
+    (f === (*) || f === RK._native_mul) &&
+        return count(is_real_vector, args) == 1 && all(x -> is_real_vector(x) || is_factor(x), args)
+    f === (/) && length(args) == 2 && is_real_vector(first(args)) && is_factor(last(args))
+end
+is_real_vector(x) = is_vector(x) && x.element === Float64 || is_real_cell_vector(x)
+is_factor(x) = branch_scalar(x) && x.element in (Float64, Int)
+# Julia computes 2 * n * x and 0.1f0 * n * x from the left: the first product is one of integers,
+# or of single precision, whatever comes after it.
+function from_the_left(call, f, args)
+    (f === (*) || f === (+) || f === RK._native_mul) && length(args) > 2 || return args
+    leads(x) = x isa Constant ? x.value isa Real : branch_scalar(x) && x.element === Int
+    k = findfirst(!leads, args)
+    k === nothing || k < 3 ? args : (foldl((a, b) -> call(f, (a, b)), args[1:k-1]), args[k:end]...)
+end
 # A dotted call in an arm protects each entry, as a cell of a plate does.
 function arm_broadcast!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa Closure && return arm_broadcast!(ctx, f.method, dotted_operands(f, args), active)
@@ -1248,7 +1270,8 @@ function branch_call!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa Closure && return branch_call!(ctx, f.method, operands(f, args), active)
     value = fold_or_share((g, xs) -> branch_call!(ctx, g, xs, active), f, args)
     value === nothing || return value
-    negates_vector(f, args) && return arm_broadcast!(ctx, f, args, active)
+    args = from_the_left((g, xs) -> branch_call!(ctx, g, xs, active), f, args)
+    is_entrywise(f, args) && return arm_broadcast!(ctx, f, args, active)
     # The entries were computed under the condition of the arm.
     if (f === sum || f === prod) && length(args) == 2 && first(args) isa Union{Function,Closure} && is_vector(last(args))
         return call!(ctx, f, (arm_broadcast!(ctx, first(args), (last(args),), active),))
@@ -2579,7 +2602,10 @@ For a shared integer vector `n`, a plate over `1:length(n)` can compute
 remainders. A plate can read `z[:, b]` at each column index `b`.
 Stack its equal-length real vectors with `stack(v; dims=1)` for rows
 or `stack(v; dims=2)` for columns.
-Write a `for` loop as a scan or as a sum of a broadcast.
+A helper can allocate `v = Vector{Float64}(undef, n)` and fill it in
+`for i in 1:n`. Each arm must write `v[i]` once. It may read an earlier
+entry under a guard, or fold a scalar over a second range starting at one.
+The translator maps independent entries and uses a scan for earlier reads.
 A scalar scan returns its new state. A scan carrying several named
 `Float64` fields can output a
 new field or a named tuple of new fields for a plate to select from.

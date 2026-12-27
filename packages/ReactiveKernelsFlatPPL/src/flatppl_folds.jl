@@ -71,24 +71,32 @@ function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
         return lag_sum!(ctx, lower, counter, iter.args[3], term)
     end
     iter.args[2] === 1 || unsupported("expected a sum starting at one")
-    ids, start = lower(iter), lower(init)
+    ordered_fold!(ctx, lower(iter), lower(init), counter, term, env, mod, captures, active)
+end
+
+# A generator supplies an addend. A loop that fills a vector supplies
+# the complete next accumulator, possibly through a call of a helper.
+function ordered_fold!(ctx, ids, start, counter, term, env, mod, captures, active, acc=nothing)
     start isa Term && start.element === Float64 && branch_scalar(start) ||
         unsupported("sum needs a real scalar initializer")
 
     # Pass shared arrays intact and each mapped scalar separately. The
     # accumulator starts at init so that the additions keep Julia's order.
-    vars = sort!([s for s in keys(env) if RK._kernel_mentions_any(term, Set([s])) && !(env[s] isa Function)])
+    vars = sort!([s for s in keys(env) if s !== acc && RK._kernel_mentions(term, s) &&
+                  !(env[s] isa Static)])
     args = [env[s] for s in vars]
-    all(x -> x isa Union{MatrixTerm,Group} || x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
+    all(x -> x isa Union{MatrixTerm,Group,FillHistory} || x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
     moving(x) = x isa Term && x.mapped
     n = axis(x for x in (start, args...) if moving(x))
     inner = local_context(ctx)
-    localenv = Dict{Symbol,Any}(s => f for (s, f) in env if f isa Function)
+    localenv = Dict{Symbol,Any}(s => f for (s, f) in env if f isa Static)
     localenv[counter] = Term("i", Int, nothing, ids.bounds)
+    acc === nothing || (localenv[acc] = Term("acc", Float64))
     columns, passed = Pair{String,Any}[], Pair{String,Any}[]
     before = length(ctx.definitions)
     for (j,s) in enumerate(vars)
         x = args[j]
+        x isa FillHistory && continue
         if x isa Group
             localenv[s] = pass_fields!(ctx, inner, passed, x, "data", "v$j")
             continue
@@ -98,7 +106,7 @@ function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
                       formal_arg(ctx, inner, x, "data.v$j")
         push!(columns, "v$j" => x)
     end
-    if active === nothing
+    if active === nothing && acc === nothing
         x = expr!(inner, term, localenv, mod, captures)
     else
         # In an arm each term is as lazy as the arm. Lanes are the first
@@ -106,11 +114,21 @@ function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
         lanes(v) = v isa AbstractVector ? reshape(v, :, 1) : v
         know!(inner, localenv[counter], reshape(first(ids.bounds):last(ids.bounds), 1, :))
         foreach((s, a) -> moving(a) && know!(inner, localenv[s], lanes(known(ctx, a))), vars, args)
-        push!(args, active)
-        push!(columns, "active" => active)
-        on = Term("data.active", Bool)
-        know!(inner, on, lanes(known(ctx, active)))
-        n = axis(x for x in (start, args...) if moving(x))
+        for (s, h) in zip(vars, args)
+            h isa FillHistory || continue
+            k = findfirst(==(h.clock), args)
+            k === nothing && unsupported("a lag without the step index")
+            localenv[s] = FillHistory(localenv[vars[k]], localenv[counter])
+            push!(columns, "memory" => Term("state.mem", Float64, ids.n))
+        end
+        on = nothing
+        if active !== nothing
+            push!(args, active)
+            push!(columns, "active" => active)
+            on = Term("data.active", Bool)
+            know!(inner, on, lanes(known(ctx, active)))
+            n = axis(x for x in (start, args...) if moving(x))
+        end
         x = branch!(inner, term, localenv, mod, captures, on)
     end
     x isa Term && x.n === nothing && x.element === Float64 || unsupported("non-real summand")
@@ -118,7 +136,8 @@ function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
     name = "$(ctx.name)_fold$(length(ctx.definitions)+1)"
     params = join(["init", "ids", ("a$j" for j in eachindex(columns))...], ", ")
     data = isempty(columns) ? "0" : "record($(join(("$f = a$j" for (j, (f, _)) in enumerate(columns)), ", ")))"
-    push!(ctx.definitions, "$(name)_step(acc, i, data) = acc + $x")
+    update = acc === nothing ? "acc + $x" : x.code
+    push!(ctx.definitions, "$(name)_step(acc, i, data) = $update")
     push!(ctx.definitions, "$name($params) = scan($(name)_step, init, ids, $data)[lengthof(ids)]")
     actual(x) = n !== nothing && !moving(x) && (x isa MatrixTerm || x.n !== nothing) ? "[$x]" : x.code
     inputs = join(actual.((start, ids, last.(columns)...)), ", ")

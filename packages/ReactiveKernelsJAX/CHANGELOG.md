@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.1.8
+
+- `jax_source` now accepts a helper that writes into `z = x[at]` after
+  another helper passed `x` to a callback. For a numeric vector `x` and
+  a vector or range of indices `at`, the selection already makes a copy.
+  A write into a shared row still reaches the original array.
+
+## 0.1.7
+
+- `jax_source` translates generators and comprehensions in a function built with
+  `compile_helper`, such as `sum(2v for v in x)` and `[v * s for v in x]`. It refused
+  them all. As in an `@kernel`, a filtered comprehension such as `[v for v in x if v > 0]`
+  is still refused: its length depends on the values. Requires ReactiveKernels 0.2.402.
+- **Fixed:** in an exported module, `map(f, x)` over an empty vector gives an empty
+  vector, as in Julia and in a comprehension. It raised an error where `f` reduces
+  another empty vector, as in `sum(map(v -> sum(w * v for w in x), x))`.
+
+## 0.1.6
+
+- **Fixed, wrong results and overwritten inputs.** Re-export modules that
+  write through a slice in a loop, pass a list such as `[y, z]` to a helper
+  that writes its rows, or write through an array returned by a callback.
+  In `prepare_data` a slice taken on one pass stays a copy when the next
+  pass writes it. A saved `zip` sees later changes to its arrays.
+- `prepare_data` converts numeric rows on insertion into a typed list.
+  On the device, replacing a row with a fixed slice of a different width
+  updates its length. Dotted pipes such as `x .|> abs .|> sqrt` apply both
+  functions. More operations with integers and `pi` keep Julia's `Float32`
+  precision.
+- Export raises `JAXEmissionError` when it cannot preserve a write, including
+  some writes through a tuple, a view under unary `+`, or a callback inside
+  a broadcast. Use the view directly to share storage or `copy` to separate
+  it. A loop can make the order of writes explicit.
+- Export reuses the analysis of writes in nested loops and callbacks.
+
 ## 0.1.5
 
 - **Fixed, wrong results.** Re-export modules that apply a function to a

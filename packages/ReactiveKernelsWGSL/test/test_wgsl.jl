@@ -1314,7 +1314,7 @@ end
     return values
 end
 @traceable wgsl_entries_where(x::AbstractVector{T}) where {T} = isempty(x) ? T[] : T[x[1], 2]
-@kernel wgsl_joined_cells(x::Vector{Float64}, n::Int) = begin
+@kernel wgsl_joined_plates(x::Vector{Float64}, n::Int) = begin
     cells = plate(1:n) do i
         x .* i
     end
@@ -1337,7 +1337,7 @@ end
     # An empty list of lists is one of Julia's own.
     @test_throws "in a branch or a loop" wgsl_source(wgsl_lists_asked, x)
     want = (:joined, :nested, :made)
-    source, kernel = wgsl_source(wgsl_joined_cells, x, 2; want), prepare(wgsl_joined_cells; want)
+    source, kernel = wgsl_source(wgsl_joined_plates, x, 2; want), prepare(wgsl_joined_plates; want)
     if rk_wgsl_available(source)
         for n in (2, 1)
             items = [x, [0.25, 3.0, -1.0]]

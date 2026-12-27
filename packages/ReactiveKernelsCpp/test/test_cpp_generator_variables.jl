@@ -37,6 +37,15 @@ const CASES = [
     (:loop_two,        :(s = 0.0; for v in x, u in 1:2; s += sum((v = v + 1.0; v * t) for t in 1:2) * u; end; s), nothing, nothing),
     (:loop_range,      :(s = 0.0; for v in x; for u in (v = v + 1.0; 1:2); s += v * u; end; end; s), nothing, nothing),
     (:loop_index,      :(s = 0.0; for i in 1:2; s += sum((i = 3 - i; x[i]) for u in 1:3) + i; end; s), nothing, nothing),
+    # A range and the body both assign the variable of a loop around them.
+    (:loop_left,       :(s = 0.0; for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end; s), nothing, nothing),
+    (:loop_left_three, :(s = 0.0; for v in x, u in (v = v + 1.0; 1:2), w in (v = v * 2.0; 1:2); v += u; s += v * w; end; s), nothing, nothing),
+    (:loop_left_break, :(s = 0.0; for v in x, u in (v = v + 1.0; 1:3); v += u; v > 5.5 && break; s += v; end; s), nothing, nothing),
+    (:loop_break,      :(s = 0.0; for v in x, u in 1:3; v * u > 5.5 && break; s += v * u; end; s), nothing, nothing),
+    (:loop_break_or,   :(s = 0.0; for v in x, u in 1:3; v * u < 5.5 || (s = -s; break); s += v * u; end; s), nothing, nothing),
+    (:loop_left_end,   :(s = 0.0; for v in x, u in 1:(v = v + 1.0; 2); v += 1.0; s += v * u; end; s), nothing, nothing),
+    (:loop_left_pair,  :(s = 0.0; for (a, c) in zip(x, b), u in (a = a + c; 1:2); a += u; s += a * c; end; s), nothing, nothing),
+    (:loop_left_index, :(s = 0.0; for i in 1:2, u in (i = 3 - i; 1:2); s += x[i] * u; i = 1; s += x[i]; end; s), nothing, nothing),
     (:loop_array,      :(bs = [x .* 2.0, x .* 3.0]; s = 0.0; for b in bs; s += sum((b = b .* 2.0; b[1]) for u in 1:2) + b[1]; end; s), NESTED, nothing),
 ]
 define_cases(CASES)
