@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.15
+
+- Regenerate R bindings to reject factors on ordinary numeric and Boolean
+  inputs. Earlier bindings silently read the integer codes. Pass
+  `as.integer(f)` to use codes explicitly. Categorical inputs still read labels.
+
 ## 0.1.14
 
 - **Added:** `cpp_source` translates generators and comprehensions in a function

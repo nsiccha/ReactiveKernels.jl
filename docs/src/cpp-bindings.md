@@ -44,16 +44,13 @@ returns an entry ([C++ of a probabilistic program](https://nsiccha.github.io/Rea
 
 ## R
 
-`cpp_r_bindings(entries)` writes one C file. For each entry `name` it defines
-`SEXP rk_r_name(SEXP inputs)`, and `rk_r_name_gradient` for a gradient entry.
-`inputs` is one R list: named by HAVE port, in any order and with other
-elements ignored, or unnamed with exactly the entry's inputs in order. One
-list argument keeps any number of inputs within `.Call`'s limit of 65
-arguments. A named list's names are matched by one binary-search pass, about
-400 instructions per input. From 0.2.77, each entry remembers the names it
-matched last and searches again only when they change. While the lists of
-repeated calls have the same names in the same order, a named list costs
-about as much as an unnamed one, also with hundreds of inputs.
+`cpp_r_bindings(entries)` writes one C file defining
+`SEXP rk_r_name(SEXP inputs)` per entry and `rk_r_name_gradient` for gradients.
+Pass one list to stay within `.Call`'s 65-argument limit. Name it by HAVE
+port (any order, extras ignored) or supply exactly the inputs in order.
+Binary search costs about 400 instructions per input. Since 0.2.77,
+reusing the same names in order skips that search and costs about as
+much as an unnamed list.
 
 | Port type | Accepted R value |
 | --- | --- |
@@ -64,11 +61,14 @@ about as much as an unnamed one, also with hundreds of inputs.
 | `Bool` | logical, or integer or double holding zero or one |
 | [Categorical](cpp-categorical.md) (0.2.115) | factor, or vector of its labels |
 
-A scalar port takes a length-one vector. `NA` is refused for integer and
-`Bool` ports, and an inexact or out-of-range value is an R error naming the
-entry and the port. Inputs are read, never modified: a double vector is
-passed to the entry in place, other conversions go through buffers R frees
-after the call.
+Regenerate with ReactiveKernelsCpp 0.1.15+ to reject factors on ordinary
+numeric and Boolean inputs. Older bindings silently read codes.
+Use `as.integer(f)` for codes or `as.numeric(as.character(f))` for numeric labels.
+
+A scalar takes a length-one vector. Integer and `Bool` ports reject `NA`.
+Inexact or out-of-range values raise an R error naming the entry and port.
+Inputs are read-only. Double vectors pass in place. R frees conversion
+buffers after the call.
 
 The value entry returns the WANT as an R vector: double for `Float64` and
 `Float32`, integer for `Int32`, logical for `Bool`, and double for `Int64`, `UInt64` and `UInt32`
