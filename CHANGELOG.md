@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.398
+
+- A `@traceable` function that a kernel has through `bindings`, as in
+  `KernelSpec(…; bindings = (; f = scaled))`, makes its arrays in the item's storage in every
+  call, as the same function does by its name in the module. `wgsl_source` refused a call with a
+  number, an expression or one argument twice, such as `f(x, a, 8.0)`, and
+  `prepare_nonallocating` allocated there. The same holds for a function whose source a provider
+  gives (`register_source_provider!`). A call stays as it was where the same expression gives the
+  function's name to something else, as in `sum(f(x, a, 8.0)) + sum(f -> 2f, x)`.
+
 ## 0.2.397
 
 - **Fixed:** a `for` loop's variable counts as assigned also where a generator or a
