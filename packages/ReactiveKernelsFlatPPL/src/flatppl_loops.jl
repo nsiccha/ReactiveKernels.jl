@@ -180,9 +180,11 @@ function fill_entries!(ctx, value, env, mod, output, index, ids)
     reserved = fill_locals(value, Set([keys(env)..., output, index]))
     axes = Term[]
     body = fill_body(ctx, value, env, mod, reserved, axes)
+    # An assignment in one arm makes its name local in every arm.
+    vars = Dict{Symbol,Any}(s => nothing for s in reserved)
     if !RK._kernel_mentions(value, output)
         # As in a comprehension, only the iteration variable is mapped.
-        vars = copy(env)
+        merge!(vars, env)
         vars[index] = mapped(ids, true)
         y = branch!(ctx, body, vars, mod, (;))
         branch_scalar(y) && y.element in (Int, Float64) || unsupported("expected a scalar entry")
@@ -196,7 +198,6 @@ function fill_entries!(ctx, value, env, mod, output, index, ids)
     # step. The slot is zero until a step has written it.
     all(a -> a.code == first(axes).code, axes) || unsupported("different lag axes")
     inner = local_context(ctx)
-    vars = Dict{Symbol,Any}()
     columns = String[]
     clock = know!(inner, Term("t", Int, nothing, ids.bounds), 1:ids.n)
     vars[index] = clock
@@ -269,6 +270,13 @@ function fill_loop!(ctx, f, lines, env, mod, read)
         width !== nothing || unsupported("no allocation of $output")
         index !== output && !haskey(env, index) || unsupported("shadowed loop index $index")
         fill_expression(domain)
+        # Only eachindex(output) can name the unfinished vector here.
+        # Its name already shadows any global when Julia takes the range.
+        if RK._kernel_mentions(domain, output)
+            Meta.isexpr(domain, :call, 2) && domain.args[2] === output &&
+                !RK._kernel_mentions(domain.args[1], output) ||
+                unsupported("use of $output in range $domain")
+        end
         if Meta.isexpr(domain, :call, 3) && lower(domain.args[1]) === (:)
             domain.args[2] === (seed === nothing ? 1 : 2) && lower(domain.args[3]) === width ||
                 unsupported("range $domain does not cover the allocation")

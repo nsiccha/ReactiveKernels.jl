@@ -7078,6 +7078,26 @@ const gain = 8.0
     end
     v
 end
+@traceable function uninitialized_arm(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(v)
+        if i > 1
+            gain = 2.0
+            v[i] = gain
+        else
+            v[i] = gain
+        end
+    end
+    v
+end
+const buf = 1.0
+@traceable function shadowed_range(x)
+    buf = Vector{Float64}(undef, length(x))
+    for i in 1:(ndims(buf) == 0 ? length(x) : 1)
+        buf[i] = x[i]
+    end
+    buf
+end
 function unequal(x, n)
     v = Vector{Float64}(undef, n)
     for i in 1:length(x)
@@ -7112,7 +7132,7 @@ end
 @testset "A refused fill identifies the function and statement" begin
     x = [0.2, 0.4]
     for f in (missing_entry, twice_written, shifted, self_read, unguarded, unfinished,
-              early_read, array_in_entry, local_range)
+              early_read, uninitialized_arm, shadowed_range, array_in_entry, local_range)
         @test_throws Regex("$f.*for i") emit(filling, (; f, x))
     end
     @test_throws r"unequal.*for i" emit(different_length, (; x, n=length(x)))

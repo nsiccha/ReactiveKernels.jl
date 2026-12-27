@@ -200,6 +200,12 @@ for inner index `j` uses a window of `m` entries. The guard must exclude
 positions before the first entry. The lengths must be positive. RK refuses
 unproved writes and reads, and general `while` loops.
 
+When an inner sum reads earlier entries, the text contains a scan
+inside a scan. Older FlatPPL compilers can confuse the two scans'
+arguments and report `record has no field` during StableHLO compilation.
+The [FlatPPL Rust scope fix](https://github.com/nsiccha/flatppl-rust/commit/30eea4520b2c41e042f8dc354e6c4a773cb4f4ba)
+keeps the two argument lists separate.
+
 A real sum over `1:n` with a real initializer retains its accumulation order.
 For weights `w`, use this moving sum with `h=length(past)` and
 `m=length(w)`. Without history, use `x[t-d]` over `0:min(m-1,t-1)`.
