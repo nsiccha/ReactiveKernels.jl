@@ -253,6 +253,36 @@ function way_among(ways, f, g, types, inner)
     nothing
 end
 """
+The type `N` out of a signature, with what it leaves open bound as there: the `T` of `SubArray{T,1,<:TheirArray} where {T<:Real}`. None of
+these is a view of a `Matrix`, as the name `SubArray` alone would say. The `where` can stand at the method or at the argument.
+"""
+function closed(N)
+    while Base.has_free_typevars(N)
+        free = free_variables(N)
+        # In `SubArray{S,1,P} where {S,P<:Matrix{S}}` the bound of `P` names `S`, so that `P` comes first.
+        is_named(v) = any(w -> w !== v && v in free_variables(w.ub, free_variables(w.lb)), free)
+        k = findfirst(!is_named, free)
+        N = UnionAll(free[something(k, 1)], N)
+    end
+    N
+end
+function free_variables(N, found = TypeVar[], bound = ())
+    if N isa TypeVar
+        N in bound || N in found || push!(found, N)
+    elseif N isa UnionAll
+        foreach(X -> free_variables(X, found, bound), (N.var.lb, N.var.ub))
+        free_variables(N.body, found, (bound..., N.var))
+    elseif N isa Union
+        foreach(X -> free_variables(X, found, bound), (N.a, N.b))
+    elseif N isa DataType
+        foreach(X -> free_variables(X, found, bound), N.parameters)
+    elseif N isa Core.TypeofVararg
+        isdefined(N, :T) && free_variables(N.T, found, bound)
+        isdefined(N, :N) && free_variables(N.N, found, bound)
+    end
+    found
+end
+"""
 A method of the author's for one of Julia's functions that can get a `V`, which the gradient has where the kernel has a `T`, or
 `nothing`. Whichever function it is for: the steps were asked about with a `T`, and Julia's own code hands a `V` on to others.
 
@@ -264,18 +294,12 @@ function own_way_for(b::Builder, V, T)
     is_open(P) = P === Any || P isa TypeVar && P.ub === Any || P isa Core.TypeofVararg && (!isdefined(P, :T) || is_open(P.T))
     # What a method says of an argument. In `f(::Type{P})` it is `P`, and what is left open in `P{T} where {T}` can be anything.
     said(P) = (U = Base.unwrap_unionall(P); U isa DataType && U <: Type && !isempty(U.parameters) ? first(U.parameters) : P)
-    # What is open in `N` with the bounds that it has in the signature `S`: `SubArray{T,N,<:TheirArray}` has no view of a `Matrix`.
-    function closed(N, S)
-        Base.has_free_typevars(N) && (N = Base.rewrap_unionall(N, S))
-        U = Base.unwrap_unionall(N)
-        !Base.has_free_typevars(N) ? N : U isa DataType ? U.name.wrapper : Any
-    end
     get!(known.of_a_call, (own_way_for, V, T, of_lines)) do
         for (root, m) in task_local_storage(:own_ways).methods
             called, given... = Base.unwrap_unionall(m.sig).parameters
             root in own && any(F -> F isa DataType && may_be_julias(F), called_types(called)) || continue
             named = mapreduce(P -> named_in(said(P)), vcat, given; init = Any[])
-            has(N, X) = N !== Any && typeintersect(closed(N, m.sig), X) !== Union{}
+            has(N, X) = N !== Any && typeintersect(closed(N), X) !== Union{}
             # One for an object of the author's and any array, such as `*(::Mine, ::AbstractVector)`, was asked about with the `T`.
             only_the_view = !(root in of_lines) || any(is_read, named)
             (any(N -> has(N, V) && !(only_the_view && has(N, T)), named) || !only_the_view && any(is_open, given)) && is_in_use(m) && return OwnWay(nothing, m, false)

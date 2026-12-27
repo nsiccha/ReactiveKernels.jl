@@ -357,7 +357,7 @@ views_in(kernel) = length(collect(eachmatch(r"\bview\(", string(late(code_expr, 
 @testset "a package that is loaded does not make the gradient copy its columns" begin
     @test views_in(WithoutAModule.scans_columns) == 6
     @test views_in(WithoutAModule.beside_a_bare_call) == 1
-    # But for a method that gets a view alone.
+    # But for a method that gets a view alone, and not one for a view of another array, as the core has for a `quantile` of its device arrays.
     package = only(filter(m -> nameof(m) === :LogExpFunctions, Base.loaded_modules_array()))
     theirs() = filter(m -> m.module === package, collect(methods(sum)))
     args = (copy(AT), [0.2 -0.4; 1.1 0.5; -0.7 0.8])
@@ -367,6 +367,9 @@ views_in(kernel) = length(collect(eachmatch(r"\bview\(", string(late(code_expr, 
         Core.eval(package, :(Base.sum(::typeof(abs2), ::SubArray{Float64,1}) = 7.0))
         @test views_in(WithoutAModule.beside_a_bare_call) == 0
         @test late(late(prepare, gradient_of(WithoutAModule.beside_a_bare_call)), args...) == alone
+        foreach(Base.delete_method, theirs())
+        Core.eval(package, :(Base.sum(::typeof(abs2), x::(Union{SubArray{S,1,<:BitArray},Base.ReshapedArray{S,1,<:BitArray}} where {S<:Real})) = 7.0))
+        @test views_in(WithoutAModule.beside_a_bare_call) == 1
     finally
         foreach(Base.delete_method, theirs())
     end
