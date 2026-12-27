@@ -8,7 +8,11 @@ in `x` is named `x_bar`.
 
 The gradient is taken by reverse mode, and written in the same terms as the
 kernel. It can be prepared, called from another kernel, used as a step of a
-method and printed for every target a kernel can be printed for.
+method and printed for the other targets. A printer that has no form for one of its
+steps refuses it with an error that names the step. `cpp_source` needs
+`runtime = :portable` for most gradients, and has no form yet for the slope of
+`effect[group]` or of a whole column. `jax_source` has none for a slope that is added into
+an entry of an array, such as that of `q[1]`.
 
 ```jldoctest
 julia> using ReactiveKernels, ReactiveKernelsDerivatives
@@ -55,7 +59,9 @@ The sum of an array that a loop fills is added up in that loop, for a `for` loop
 order. `sum` of an array adds in another order, so the last digits of the value can
 differ from the kernel's. Where the terms cancel, these are the last digits of the
 terms, not of their sum, and where a part of the sum overflows, the order decides
-between `Inf` and a finite number.
+between `Inf` and a finite number. In 32 bits it is more than the last digits for a long
+array: a million times `0.1f0` is 1 % off, in the value and in the slope, and random
+numbers 7e-6. With `sum(Float64, x)` the value is right, and the slope is as far off.
 
 A number that a loop or a `scan` carries has one type in every pass. Where it starts as
 an `Int` and a pass makes a `Float64` of it, as `s = 0` in a sum, it is a `Float64` from

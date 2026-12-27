@@ -207,7 +207,12 @@
   an array would come to, as `Base.getindex(::Matrix{Float64}, ::Int, ::Int)`. It reads a column of a matrix in a loop through a
   view. Where you have a method for one of Julia's functions that can get such a view, or a `getindex` for such a
   matrix, it copies the column in each pass instead, which takes memory. In a kernel with a `scan`, or with a line that is
-  one bare call, a method of any loaded package counts as yours there if it is for a view alone.
+  one bare call, a method of any loaded package counts as yours there if it is for a view alone. Not so one that needs an
+  object of a package of which your kernel has nothing, such as `write(::Writer, ::SubArray)` in ZipFile. That misses two
+  methods of yours of which the first gives an object of your package inside of Julia's code, and the second takes it and the view.
+- **Limit:** in a kernel with a `scan`, or with a line that is one bare call, the methods that loaded packages have for Julia's
+  own functions count as yours in other calls too, also where they cannot run. Beside StructArrays and StaticArrays, which
+  SciMLSensitivity loads, such a kernel can be refused with the message that `sum` may come to a method of yours for `similar`.
 - Where the gradient writes a call of your kernel in another form, a method of yours for one of the two forms ran in one of
   them alone, and the value or the slope could be wrong without an error. This is repaired in these cases:
   - `cholesky(K)` of a plain matrix, which it writes as `cholesky(Symmetric(K))`, beside a method of yours for `cholesky` of a
@@ -234,6 +239,8 @@
 
   There your method can run where your kernel does not run it, be passed over where your kernel runs it, or run while the
   slope is that of Julia's method. The value or the slope can then be wrong without an error.
+- With `prepare_nonallocating` a sum over a whole matrix, as the value or in a slope, can differ in its last digits from the one
+  with `prepare`: by up to 1.4e-15 of the slope in a normal density over 2,200 entries.
 - **Limit:** a `reshape` or a `vec` can take the header of an array in each call, in the kernel and in its gradient, also with
   `prepare_nonallocating`. With Julia 1.12 that is 48 and 32 bytes, whatever the size of the array.
 - A method of yours for a function that only Julia's own code calls inside of a `sum`, a `maximum`,
@@ -329,6 +336,11 @@
   `Inf` instead of 1 at -720, where Enzyme has `NaN`. `log(w / exp(x))` has `Inf` instead
   of 1 in `w` at `x = 720`, as with Enzyme. `sqrt(w / exp(x))`, whose value is 0 at
   `x = 800` for `w = 1e-300`, has slope 0 instead of 9.6e-25 in `w`, as with Enzyme.
+  Through a `cholesky` `C`, `1.2e308 * logdet(C)` has `Inf` instead of 3e307 for a matrix with the entry 4, and `c * C.U[1, 1]`
+  has 0 instead of 3.9e-31 for the entry 9.3e-302 and `c = 2.4e-181`, where the value is 0 too.
+- **Limit:** where the sum of a loop is divided by 0 behind it, or multiplied by something infinite, all entries of the array
+  that the loop reads can get the slope `NaN`, also those it does not read. With `rows` such a sum, `min(rows / c, 5.0) + q[1]`
+  at `c = 0` had the slopes `[NaN, NaN]`, and with Enzyme `[1, 0]`. The value is right.
 - Data of 32 bits beside parameters of 64 keep the digits of 64 bits on the way back.
   `sum(w .* (v .* q))` had the slope `w .* v` in 32 bits: off by up to 7e-8, and infinite
   where the product is beyond 3e38. The same went for quotients, sums, products with a
@@ -420,7 +432,10 @@
 - `cpp_source` with `runtime = :portable` takes more gradients. It refused each one that calls a
   function of this package, as most do, with an error that names the function, such as
   `add_at!`, and each one with `exp` of an array. It still refuses those whose function has a
-  loop, such as the slope of a whole column or of a range of entries.
+  loop, such as the slope of a whole column, of a range of entries or of a grouped read `q[group]`.
+  Without `runtime = :portable` it refuses most gradients, also that of `sum(abs2, q .- y)`.
+- **Limit:** `jax_source` refuses a gradient that adds slopes into the entries of an array, as for `q[1]`, `q[group]` or a
+  column of a matrix. It prints those of `sum(abs2, q .- y)` and `sum(abs2, X * q .- y)`. `js_source` prints all of these.
 - Loops that call a function, such as `loggamma.(k .+ 1.0)` with whole numbers `k`,
   take about half the time: the numbers are converted in a loop of their own.
 - A sum over no entries hands back 0 to all that its entries are computed from, also
@@ -428,6 +443,8 @@
   the sum itself is multiplied by a number with an infinite slope, as in
   `sum(x) * (1 / q)` or `sum(x) * q^0.5` at `q == 0`, that slope is 0 too, and
   Enzyme's is `NaN`.
+- **Limit:** beside the gradient the value of `sum(f, x)` over no entries is 0 for every `f`. For most functions Julia
+  throws there, as it does not know the type of the sum: the gradient gives a number where the kernel throws.
 - Where the slope of a function is infinite or undefined at a single point and Enzyme
   gives 0 there, the slope here is 0 too: for `sqrt` at 0, `hypot` where all its
   operands are 0, `acosh` and `asech` at 1, `xlogx` at 0, `0^x` at `x = 0`, and `sqrt`,
@@ -493,6 +510,10 @@
   gave `NaN` where Julia has 0 beside the diagonal. The solve `(L / k) \ y` is taken now.
   `A .+ s .* Matrix{Float64}(I, n, n)` gives the `NaN` that Julia gives for an infinite `s`,
   and with `Matrix{Float32}(I, n, n)` a whole number above 2^24 is rounded as in Julia.
+- **Limit:** the gradient has a plain matrix where Julia keeps the type of a `Symmetric` in arithmetic, as in `2.0 * S`, `S + S`,
+  `-S` and `S + I`, and that of a triangle or a `Diagonal` in a sum of two. If your kernel asks for the type, as in
+  `K isa Symmetric`, or has a method of yours for it, value and slope can be wrong without an error: one kernel gave 1800
+  for 18. `(D + D) * y` of a `Diagonal` `D` gives `NaN` in the other rows too where an entry of `y` is infinite.
 - `tril(A)` and `triu(A)` take a matrix that is not square. `cumsum` along an axis of a
   `Symmetric`, a `Diagonal` or a triangle is refused where Julia has none.
 - `cholesky` takes a `Diagonal`, also inside `Symmetric` or `Hermitian`, with solves, `logdet`,
