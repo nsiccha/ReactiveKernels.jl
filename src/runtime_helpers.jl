@@ -42,6 +42,24 @@ end
 # same path. Julia's let handles local shadowing, field names and quotes.
 _helper_value(::Val{v}) where {v} = v
 
+# On Julia 1.10 reading a field of type Type{T} gives inference Type{T},
+# but applying parameters to that read (T{...}) can still infer Any when T
+# is a UnionAll. Reading the same T as a method parameter gives Core.Const(T).
+# Keep the actual type in the field for graph inspection and source emitters.
+_helper_value(::Type{T}) where {T} = T
+
+Base.@nospecializeinfer function _type_capture_scope(body, @nospecialize(captures::NamedTuple),
+                                                     renamed = nothing)
+    isempty(captures) && return body
+    names = Symbol[]
+    for name in keys(captures)
+        value = getfield(captures, name)
+        value isa UnionAll && _constructor_type_binding(value) || continue
+        push!(names, renamed === nothing ? name : renamed[name])
+    end
+    _helper_scope(body, names)
+end
+
 function _helper_scope(body, constants)
     isempty(constants) && return body
     reads = [Expr(:(=), n, Expr(:call, GlobalRef(@__MODULE__, :_helper_value), n))
@@ -62,7 +80,7 @@ function _helper_unpack_scope(body, captures)
             read.args[1] === GlobalRef(@__MODULE__, :_helper_value) &&
             read.args[2] === name && haskey(captures, name) || return body, captures
         field = getfield(captures, name)
-        field isa Val || return body, captures
+        field isa Union{Val,UnionAll} || return body, captures
         value = _helper_value(field)
         value isa Union{Module,Type} || return body, captures
         push!(fields, name => value)
