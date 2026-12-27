@@ -699,15 +699,18 @@ _lane_source_eligible(r::Recipe) = _lane_source_expr(
 # types with their own multiplication or broadcasting methods.
 struct _GatheredRowSum{GatherFirst,Flatten} end
 
+_drop_first_dim(result) = dropdims(result; dims=1)
 _drop_second_dim(result) = dropdims(result; dims=2)
 
-function _literal_gathered_sum(::_GatheredRowSum{First,Flatten}, X, W, index) where {First,Flatten}
+# Keep the literal operations for other kinds of array or index (a mask,
+# for example). The device form also reads along the first axis.
+function _gathered_sum(::Val{D}, ::_GatheredRowSum{First,Flatten}, X, W, index) where {D,First,Flatten}
     rows = W[index, :]
     product = First ? _native_broadcasted(*, rows, X) : _native_broadcasted(*, X, rows)
-    Flatten(sum(_native_broadcast_materialize(product); dims=2))
+    Flatten(sum(_native_broadcast_materialize(product); dims=D))
 end
 
-_lane_gathered_sum(recycled, op, X, W, index) = _literal_gathered_sum(op, X, W, index)
+_lane_gathered_sum(recycled, op, X, W, index) = _gathered_sum(Val(2), op, X, W, index)
 (op::_GatheredRowSum)(X, W, index) = _lane_gathered_sum(nothing, op, X, W, index)
 
 const _LaneRowMatrix{T} = Union{Matrix{T},SubArray{T,2,<:Array{T},<:Any,true}}
@@ -739,7 +742,7 @@ function _lane_gathered_sum(recycled, op::_GatheredRowSum{First,Flatten},
     n, k = size(X)
     isconcretetype(T) && isconcretetype(S) && !Base.has_offset_axes(X, W, index) &&
         n != 1 && n == length(index) && k == size(W, 2) ||
-        return _literal_gathered_sum(op, X, W, index)
+        return _gathered_sum(Val(2), op, X, W, index)
     checkbounds(W, index, :)
     R = promote_type(T, S)
     out = Flatten === identity ?
@@ -757,14 +760,21 @@ function _lane_gathered_sum(recycled, op::_GatheredRowSum{First,Flatten},
     out
 end
 
-# The two input positions of an elementwise product `a .* b`, or `nothing`.
-function _lane_product_operands(ctx::_LaneSourceContext, position, node)
+# Shared with the device form, where an operand may be the gather itself.
+function _lane_product(resolve, node)
     _lane_materialize_call(node) || return nothing
     product = node.args[2]
     _lane_broadcasted_call(product) && length(product.args) == 4 &&
-        _lane_binding(ctx, product.args[2]) === (*) || return nothing
-    a = get(position, product.args[3], nothing)
-    b = get(position, product.args[4], nothing)
+        resolve(product.args[2]) === (*) || return nothing
+    product.args[3], product.args[4]
+end
+
+# The two input positions of an elementwise product `a .* b`, or `nothing`.
+function _lane_product_operands(ctx::_LaneSourceContext, position, node)
+    pair = _lane_product(name -> _lane_binding(ctx, name), node)
+    pair === nothing && return nothing
+    a = get(position, pair[1], nothing)
+    b = get(position, pair[2], nothing)
     a !== nothing && b !== nothing && a != b || return nothing
     (; a, b)
 end
@@ -779,6 +789,38 @@ function _lane_product_reader(r::Recipe)
     _lane_product_operands(_LaneSourceContext(mod, position), position, ex)
 end
 
+# A sum over one literal axis, optionally flattened along that same axis.
+function _lane_sum(resolve, ex)
+    Meta.isexpr(ex, :call) || return nothing
+    flatten = identity
+    drop = nothing
+    callee = resolve(ex.args[1])
+    if callee === Base.vec
+        length(ex.args) == 2 || return nothing
+        flatten, ex = vec, ex.args[2]
+    elseif callee === Base.dropdims
+        parts = _cell_call_parts(ex)
+        parts === nothing && return nothing
+        args, kwargs = parts
+        length(args) == 1 && length(kwargs) == 1 || return nothing
+        drop = get(kwargs, :dims, nothing)
+        drop === 1 || drop === 2 || return nothing
+        ex = only(args)
+    end
+    Meta.isexpr(ex, :call) && resolve(ex.args[1]) === Base.sum || return nothing
+    parts = _cell_call_parts(ex)
+    parts === nothing && return nothing
+    args, kwargs = parts
+    length(args) == 1 && length(kwargs) == 1 || return nothing
+    axis = get(kwargs, :dims, nothing)
+    axis === 1 || axis === 2 || return nothing
+    if drop !== nothing
+        drop === axis || return nothing
+        flatten = axis == 1 ? _drop_first_dim : _drop_second_dim
+    end
+    (; operand = only(args), axis, flatten)
+end
+
 # A recipe that sums an elementwise product over its second dimension:
 # `sum(P; dims=2)` as written, or under `vec` or `dropdims(…; dims=2)`. `P` is
 # the product itself (`a` and `b` are its input positions, `value` is 0) or one
@@ -791,25 +833,9 @@ function _lane_row_sum_reader(r::Recipe)
     ex, params, mod = native
     position = _lane_source_arguments(params, eachindex(params))
     ctx = _LaneSourceContext(mod, position)
-    Meta.isexpr(ex, :call) || return nothing
-    flatten = identity
-    callee = _lane_binding(ctx, ex.args[1])
-    if callee === Base.vec
-        length(ex.args) == 2 || return nothing
-        flatten, ex = vec, ex.args[2]
-    elseif callee === Base.dropdims
-        parts = _cell_call_parts(ex)
-        parts === nothing && return nothing
-        args, kwargs = parts
-        length(args) == 1 && length(kwargs) == 1 && get(kwargs, :dims, nothing) === 2 || return nothing
-        flatten, ex = _drop_second_dim, only(args)
-    end
-    Meta.isexpr(ex, :call) && _lane_binding(ctx, ex.args[1]) === Base.sum || return nothing
-    parts = _cell_call_parts(ex)
-    parts === nothing && return nothing
-    args, kwargs = parts
-    length(args) == 1 && length(kwargs) == 1 && get(kwargs, :dims, nothing) === 2 || return nothing
-    summed = only(args)
+    read = _lane_sum(name -> _lane_binding(ctx, name), ex)
+    read !== nothing && read.axis == 2 || return nothing
+    summed, flatten = read.operand, read.flatten
     value = summed isa Symbol ? get(position, summed, nothing) : nothing
     value === nothing || return length(r.inputs) == 1 ? (; a = 0, b = 0, value, flatten) : nothing
     sides = _lane_product_operands(ctx, position, summed)
