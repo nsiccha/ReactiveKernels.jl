@@ -4587,13 +4587,18 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
     # A value whose storage only it holds passes that storage on where one
     # recipe input, and no WANT, reads it (`_cpp_pass_storage!`). A check is
     # proved from types (`_cpp_authored_check`) and reads no runtime value.
-    reads, unread = _cpp_plan_reads(plan, kept)
+    storage = _cpp_is_portable(ctx) && length(plan.recipes) > 1 ? _CppPlanStorage(ctx, plan) : nothing
+    reads, unread = _cpp_plan_reads(plan, kept; storage)
     for (id, value) in values
         get(reads, id, 0) == 1 || _cpp_end_expiry!(ctx, value)
     end
     check_ready!()
     scope = _CppStableScope(values)
     for (k, recipe) in enumerate(plan.recipes)
+        if storage !== nothing
+            k > 1 && _cpp_plan_release!(ctx, storage, plan, values, k - 1)
+            storage.step_start = length(ctx.lines) + 1
+        end
         if length(recipe.outputs) == 1 && canon_id(plan.graph, only(recipe.outputs).id) in unread
             values[canon_id(plan.graph, only(recipe.outputs).id)] = _CppUnread()
             continue
@@ -4725,6 +4730,67 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing, kept = (
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
     Any[_cpp_current(ctx, _cpp_value(ctx, values[canon_id(plan.graph, v.id)]), v.name) for v in plan.want]
 end
+
+# At a recipe boundary the live plan values, including the results, are the
+# roots of this plan's storage. Arguments and outer loop carries predate the
+# mark. The loop runtime tests actual allocation ranges, so even an interior
+# view or a field of a tuple can keep another value's block alive.
+mutable struct _CppPlanStorage
+    expires::Vector{Vector{ValueId}}
+    roots::Dict{ValueId,Union{Nothing,String}}
+    start::Int
+    step_start::Int
+    allocated::Bool
+    mark::Union{Nothing,String}
+end
+_CppPlanStorage(ctx, plan) = _CppPlanStorage([ValueId[] for _ in plan.recipes],
+    Dict{ValueId,Union{Nothing,String}}(), length(ctx.lines) + 1, 0, false, nothing)
+
+function _cpp_plan_release!(ctx, storage, plan, bindings, k)
+    roots = storage.roots
+    scalar = true
+    for v in plan.recipes[k].outputs
+        id = canon_id(plan.graph, v.id)
+        value = bindings[id]
+        value isa _CppUnread && continue
+        if _cpp_unstored(value)
+            # A closure, transpose or deferred step may still read its operands.
+            roots[id] = nothing
+        elseif _cpp_plan_storage(value.T)
+            # A gathered view may reread its parent and indices. Wait for its
+            # last read, and likewise for nested arrays: scanning every element
+            # for each block would be quadratic in a ragged result's length.
+            opaque = _cpp_nested_storage(value.T) || any(view -> view.copied, _cpp_trace(ctx, value.code).taken)
+            roots[id] = opaque ? nothing : value.code
+        else
+            continue
+        end
+        scalar = false
+    end
+    died = false
+    for id in storage.expires[k]
+        died |= haskey(roots, id)
+        delete!(roots, id)
+    end
+    # A scalar reduction can allocate an array local to that recipe.
+    allocates = _cpp_may_allocate(ctx, @view(ctx.lines[storage.step_start:end]))
+    storage.allocated |= allocates
+    storage.allocated && (died || (scalar && allocates)) || return
+    any(isnothing, values(roots)) && return
+    # A view taken again after a write can be read from this block's cache.
+    any(entry -> first(entry) === ctx.lines, values(ctx.ownership.views.again)) && return
+    if storage.mark === nothing
+        storage.mark = _cpp_name!(ctx, :plan_mark)
+        insert!(ctx.lines, storage.start, _cpp_loop_mark_line(storage.mark))
+    end
+    push!(ctx.lines, _cpp_loop_release(storage.mark, sort!(collect(values(roots)))))
+    nothing
+end
+_cpp_plan_storage(T) = _cpp_is_record(T) ? any(_cpp_plan_storage, _cpp_record_types(T)) :
+    _cpp_holds_array(T) || _cpp_is_table(T)
+_cpp_nested_storage(T) = _cpp_is_record(T) ? any(_cpp_nested_storage, _cpp_record_types(T)) :
+    _stored_array(T) && _cpp_element_needs_alias(eltype(T))
+
 # How the plan's body reads its values:
 # - `counts`: how many times its recipes, its WANTs and `kept` read each. A
 #   recipe that lowers in its stable form reads operands of its producers:
@@ -4735,7 +4801,9 @@ end
 #   whose recipes can go (`_stable_droppable`), as native drops their statements.
 #   The body computes none of them, and what only their recipes read is not read.
 #   A value that no recipe names is one that code after the body reads.
-function _cpp_plan_reads(plan, kept = ())
+# - `storage.expires[k]`, if requested: values last read by recipe k. Count results
+#   first so a returned or kept value never expires in the body.
+function _cpp_plan_reads(plan, kept = (); storage = nothing)
     id(v) = canon_id(plan.graph, v.id)
     known = Set{ValueId}(id(v) for v in plan.have)
     named = Set{ValueId}()
@@ -4746,7 +4814,13 @@ function _cpp_plan_reads(plan, kept = ())
         _each(v -> push!(known, id(v)), r.outputs)
     end
     counts, needed, unread = Dict{ValueId,Int}(), Set{ValueId}(), Set{ValueId}()
-    count!(v) = (counts[id(v)] = get(counts, id(v), 0) + 1; nothing)
+    function count!(v, k = nothing)
+        key = id(v)
+        n = get(counts, key, 0)
+        storage !== nothing && k !== nothing && n == 0 && push!(storage.expires[k], key)
+        counts[key] = n + 1
+        nothing
+    end
     for values in (plan.want, kept), v in values
         count!(v)
         push!(needed, id(v))
@@ -4762,8 +4836,8 @@ function _cpp_plan_reads(plan, kept = ())
         end
         read = Set{ValueId}(id(v) for v in reads[k])
         union!(needed, read)
-        _each(count!, reads[k])
-        _each(v -> id(v) in read || count!(v), r.inputs)
+        _each(v -> count!(v, k), reads[k])
+        _each(v -> id(v) in read || count!(v, k), r.inputs)
     end
     (; counts, unread)
 end

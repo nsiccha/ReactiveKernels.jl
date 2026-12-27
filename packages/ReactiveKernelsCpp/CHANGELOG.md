@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.15
+
+- **Fixed:** Portable C++ can return an array's block to the workspace
+  after its last reader, even when several steps read it in one plate
+  cell. A chain of vector updates can now reuse blocks within the cell.
+  Regenerate the C++ source to get this change.
+
 ## 0.1.14
 
 - **Added:** `cpp_source` translates generators and comprehensions in a function
