@@ -135,8 +135,12 @@ end
 
 # Independent scheduling oracle: a candidate may run after its ordinary input
 # producers and every argument of a call whose body it contributes to. Scan in
-# the supplied plan order, which need not be recipe-id order.
-function authored_order_reference(g, recipes, checks, producer)
+# the supplied plan order, which need not be recipe-id order. With `shared`, a call
+# leaves alone what its arguments are computed from, and what another code wrote (its value
+# has another id): the call reads a value that is there before it is made.
+function authored_order_reference(g, recipes, checks, producer; shared = false)
+    from(v, r) = v isa Value && (p = get(producer, canon_id(g, v.id), nothing);
+        p !== nothing && (p.id == r.id || any(u -> from(u, r), p.inputs)))
     emitted = Set{Int}()
     pending = copy(recipes)
     ordered = Recipe[]
@@ -149,8 +153,9 @@ function authored_order_reference(g, recipes, checks, producer)
             all(ready, r.inputs) || return false
             all(checks) do c
                 c.f isa RK._AuthoredCallCheck || return true
-                in_body = any(o -> any(v -> canon_id(g, v.id) == canon_id(g, o.id),
-                                       c.f.body), r.outputs)
+                same(v, o) = shared ? v.id == o.id : canon_id(g, v.id) == canon_id(g, o.id)
+                in_body = any(o -> any(v -> same(v, o), c.f.body), r.outputs) &&
+                          !(shared && any(a -> from(a, r), c.args))
                 !in_body || all(ready, c.args)
             end
         end
@@ -167,7 +172,7 @@ authored_order_check(body, args) = RK.InputCheck(first(body).id,
 
 @testset "authored call ordering preserves plan priority and dependency semantics" begin
     rng = MersenneTwister(20261203)
-    completed = stalled = 0
+    completed = shared = stalled = 0
     for trial in 1:200
         g = Graph()
         vals = [value!(g, Symbol(:v, i), Float64) for i in 1:10]
@@ -192,6 +197,10 @@ authored_order_check(body, args) = RK.InputCheck(first(body).id,
         snapshot = copy(recipes)
         expected = authored_order_reference(g, recipes, checks, producer)
         if expected === nothing
+            expected = authored_order_reference(g, recipes, checks, producer; shared = true)
+            shared += expected !== nothing
+        end
+        if expected === nothing
             stalled += 1
             @test_throws PlanningError("authored call argument dependencies are cyclic") begin
                 RK._authored_call_order(g, recipes, checks, producer)
@@ -203,7 +212,7 @@ authored_order_check(body, args) = RK.InputCheck(first(body).id,
         @test recipes == snapshot
         @test RK._authored_call_order(g, recipes, (), producer) === recipes
     end
-    @test completed > 0
+    @test completed > shared > 0
     @test stalled > 0
 
     g = Graph()
