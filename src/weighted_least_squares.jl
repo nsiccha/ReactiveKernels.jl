@@ -412,7 +412,7 @@ end
         f.square * (_ls_rss(loc) / sigma / sigma)
 end
 
-function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
+function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start, proof)
     length(plate.inputs) == 3 && isempty(typeof(plate.op).parameters[2]) || return nothing
     ids = [canon_id(p.graph, v.id) for v in plate.inputs]
     length(unique(ids)) == 3 && count(in(dataonly), ids) == 1 || return nothing
@@ -434,6 +434,11 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         scaled === nothing && continue
         law, runtime = scaled
         data, live = _ls_inputs(loc)
+        # A location narrower than Float64 keeps its rows (`_ls_rows_narrower`).
+        # The guard would refuse its live values in every call, so this only
+        # saves the fit at binding.
+        _ls_rows_narrower(p, proof, plate.inputs[m],
+            (p.graph.values[i] for i in Iterators.flatten((data, live)))) === true && continue
         append!(data, _ls_data_ids(c))
         unique!(data)
         kept = union(wanted, Set(data), Set(live), Set([shared]))

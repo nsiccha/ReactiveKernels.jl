@@ -861,10 +861,15 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         lo >= 1 || unsupported("range must start at a positive index")
         hi >= lo || unsupported("empty scan or plate range")
         foreach(x -> check_size(ctx, x), args)
-        # FlatPPL fixes array sizes when it compiles, so the value of one cell
-        # cannot be one. The length of a vector of the cell can.
-        haskey(ctx, :cell) && any(x -> occursin(Regex("\\b$x\\b"), "$start $stop"), ctx.cell.scalars) &&
-            unsupported(CELL_RANGE)
+        # In length(column[i]) the cell index picks a vector, but all
+        # vectors have the same size. A scalar such as counts[i] can vary.
+        if haskey(ctx, :cell)
+            for endpoint in args
+                step_size(ctx, endpoint) && continue
+                any(x -> occursin(Regex("\\b$x\\b"), endpoint.code), ctx.cell.scalars) &&
+                    unsupported(CELL_RANGE)
+            end
+        end
         # A scalar broadcast argument is dynamic in the target. Build
         # a common range at the caller, where its size is still known.
         outer_stop = !haskey(ctx, :cell) || is_size(ctx, stop) ? nothing : outside_cell(ctx, stop)

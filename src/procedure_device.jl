@@ -313,8 +313,9 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
+_device_ast(k) = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
 function _arena_code(k::PreparedKernel, callables, known, may_be_one)
-    ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
+    ast = _device_ast(k)
     # The derivative kernels that the code names stand after the kernel's own callables.
     ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
     callables = (callables..., derivatives...)
@@ -508,14 +509,14 @@ ProceduresDevice._function_in(owned::_OwnedFunction) = owned.f
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f
-_device_binding(f::Function) = something(_traced_function(f, IdDict{Any,Any}()), f)
-function _device_binding(k::PreparedKernel)
+_device_binding(f::Function, known = IdDict{Any,Any}()) = something(_traced_function(f, known), f)
+function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _in_arena_or_julia(k, known -> _DeviceKernel(k, known))
+    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), known)
 end
-_device_binding(c::KernelCallee) = _in_arena_or_julia(c.prepared, known -> _DeviceKernel(_device_prepared(c), known))
+_device_binding(c::KernelCallee, known = IdDict{Any,Any}()) = _in_arena_or_julia(c.prepared, found -> _DeviceKernel(_device_prepared(c), found), known)
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 # A kernel whose joined lists are copied, for a step that writes to its results.

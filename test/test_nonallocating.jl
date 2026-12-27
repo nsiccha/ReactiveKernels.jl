@@ -960,9 +960,10 @@ end
         row = prepare(TracedTupleFixture.ROW; have = (:v,), want = :out)
         k_row = prepare_nonallocating(TracedTupleFixture.ROW; have = (:v,), want = :out)
         v1, v2 = copy(v), [sin(2i) for i in 1:5]
-        @test k_row(v1) == row(v)
-        @test k_row(v2) == row([sin(2i) for i in 1:5])
-        @test k_row(v1) == row(v)
+        # The sum over the row runs in the joined loop, whose last digits may differ.
+        @test k_row(v1) ≈ row(v) rtol = 1e-14
+        @test k_row(v2) ≈ row([sin(2i) for i in 1:5]) rtol = 1e-14
+        @test k_row(v1) ≈ row(v) rtol = 1e-14
         @test v1 == v && v2 == [sin(2i) for i in 1:5]
         # A destination of another shape, or one sharing memory with the
         # argument, returns the call's own result.
