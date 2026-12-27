@@ -288,11 +288,17 @@ struct Shared{A<:AbstractArray}
     Shared{A}(array::A) where {A<:AbstractArray} = new{A}(array)
 end
 Shared(array::AbstractArray) = Shared{typeof(array)}(array)
-Shared(lists::HeapLists{<:Number}) = (flat = lists isa FlatLists ? lists : FlatLists(lists); Shared{typeof(flat)}(flat))
+function Shared(lists::HeapLists{<:Number})
+    # A range is a record. Expanding it into entries would change its type
+    # and lose both endpoints of an empty range.
+    flat = lists isa FlatLists || eltype(lists) <: AbstractRange ? lists : FlatLists(lists)
+    Shared{typeof(flat)}(flat)
+end
+Shared(lists::NestedLists) = Shared(FlatLists(lists))
 @inline load(arena::Arena, s::Shared) = SharedArray(arena, s.array)
 @inline load(arena::Arena, s::Shared{<:FlatLists}) = _shared_list(arena, s.array, 0, length(s.array))
 @inline _shared_list(arena::Arena, l::FlatLists, before::Int, n::Int) =
-    ArrayList(SharedArray(arena, l.entries), SharedArray(arena, l.ends), before, n)
+    ArrayList(load(arena, Shared{typeof(l.entries)}(l.entries)), SharedArray(arena, l.ends), before, n)
 # A slot's own list is read where it is as well.
 @inline load(arena::Arena, s::Slot{<:SlotLists}) =
     _shared_list(arena, s.array.lists, _get(s.array.before, s.slot), _get(s.array.count, s.slot))
@@ -567,15 +573,19 @@ struct Seen
 end
 @inline _whole(x) = x
 @inline _whole(x::AbstractArray) = Whole(x)
+# Like a SlotLists input, a nested list is read directly from its packed buffers.
+@inline _whole(x::NestedLists) = Shared(x)
 @inline _whole(x::Several) = _entries((_, y) -> _whole(y), nothing, x)
 @inline _on_slot(x::Union{Whole,Nowhere,Seen}, slot) = x
-@inline load(arena::Arena, w::Whole) = store_all!(allocate(arena, eltype(w.array), size(w.array)), w.array)
-@inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} = _stored_list(arena, T, w.array)
+@inline _load_array(arena, x) = store_all!(allocate(arena, eltype(x), size(x)), x)
+@inline load(arena::Arena, w::Whole) = _load_array(arena, w.array)
+@inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} =
+    eltype(w.array) <: AbstractRange ? _load_array(arena, w.array) : _stored_list(arena, T, w.array)
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
 deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)
 _ordinary(x::Number) = x
 _ordinary(x::AbstractArray) = Array(x)
-_ordinary(x::ArrayList) = [Array(row) for row in x]
+_ordinary(x::ArrayList) = _as_julias(x)
 _ordinary(x::Several) = map(_ordinary, x)
 
 """

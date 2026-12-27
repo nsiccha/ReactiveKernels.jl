@@ -66,7 +66,7 @@ end
 
 # Runs one item. Gives its number, and for each result its array and that of 64 bits.
 function _run_twins(run, ledger, code, u, ports, held, p, inputs, storage, results)
-    values = NamedTuple{Tuple(p.inputs)}(inputs), NamedTuple{Tuple(p.outputs)}(results)
+    values = NamedTuple{Tuple(p.inputs)}(map(_packed_input, inputs)), NamedTuple{Tuple(p.outputs)}(results)
     start(q) = at[string(q.region, " ", q.key)]
     of(q) = _port_value(values[q.region === :inputs ? 1 : 2], q.key)
     next, at, sizes = Dict{Tuple{Symbol,Symbol},Int}(), Dict{String,Int}(), Dict{String,Tuple}()
@@ -116,14 +116,19 @@ _given(::Type{T}, x, key) where {T<:Union{Int32,UInt32}} = typemin(T) <= x <= ty
     throw(ProcedureError(string("the input `", key, "` has the number ", x, ", and the whole numbers of a shader end at ", typemax(T))))
 # The number or the array of a port. An array of records has one port for each field, and
 # a list of vectors those of `_list_port!`.
+_packed_input(x) = x
+_packed_input(x::_ListOfVectors) = ProceduresDevice.FlatLists(x)
+_packed_input(x::Union{Tuple,NamedTuple}) = map(_packed_input, x)
 function _port_value(values, key)
-    name, part = occursin(' ', key) ? split(key, ' ') : (key, "")
+    name, parts... = split(key, ' ')
     x = foldl(split(name, '.'); init = values) do y, k
         n = something(tryparse(Int, k), Symbol(k))
         y isa AbstractArray ? map(r -> getfield(r, n), y) : getfield(y, n)
     end
-    part == "" ? x : part == "entries" ? eltype(eltype(x))[y for v in x for y in v] : part == "ends" ? cumsum(Int[length(v) for v in x]) :
-        part == "before" ? 0 : length(x)
+    isempty(parts) && return x
+    first(parts) == "before" && return 0
+    first(parts) == "count" && return length(x)
+    foldl((lists, part) -> getfield(lists, Symbol(part)), parts; init = x)
 end
 
 # A result smaller than this counts as of this size: a factor of it may have been so
