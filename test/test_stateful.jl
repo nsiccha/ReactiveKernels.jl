@@ -871,3 +871,8 @@ end
     mutate!(v -> (v[1] = 1.0), state, xh, 1)
     @test get!(state, th) == 4096.0
 end
+
+include("reactive_ownership.jl")
+@testset "arrays of a reactive state" begin
+    test_reactive_ownership(prepare_reactive)
+end
