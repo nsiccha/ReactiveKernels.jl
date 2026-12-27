@@ -1,0 +1,300 @@
+# A private vector filled in order. Prove coverage from the source, before
+# reading any branch, even one that is unreachable for the current inputs.
+# A write becomes the value of its arm. An inner loop becomes an ordered
+# scalar fold, and only a read of the result requires a history window.
+struct FillFold
+    init::Any
+    index::Symbol
+    ids::Term
+    accumulator::Symbol
+    update::Expr
+end
+
+struct FillHistory
+    clock::Term
+    lag::Union{Nothing,Term}
+end
+
+# The only two positions a step can read are t-1 and t-k for the counter
+# of its inner fold. Neither a coincidentally equal input nor a later step
+# can stand in for one of these. Check availability under the actual guard.
+function guarded_read(ctx, h::FillHistory, i, active)
+    scalar_index(i) || unsupported("expected a scalar lag index")
+    op = get(ctx.offsets, i, nothing)
+    op !== nothing && op[1] === (-) && op[2] === h.clock &&
+        (op[3] === h.lag || op[3].code == "1") ||
+        unsupported("expected an earlier entry indexed by the step minus a positive lag, got $i")
+    selected_inside(ctx, i, last(h.clock.bounds), active) ||
+        unsupported("read of an uninitialized entry at $i")
+    memory = h.lag === nothing ? "state.mem" : "data.memory"
+    Term("$memory[$(op[3])]", Float64)
+end
+
+# While the vector is incomplete its only use can be an indexed read.
+# Its length, shape or identity cannot be inferred from a history window.
+function check_fill_reads(ex, output)
+    ex === output && unsupported("use of the unfinished vector $output")
+    ex isa Expr || return
+    if Meta.isexpr(ex, :ref, 2) && first(ex.args) === output
+        check_fill_reads(last(ex.args), output)
+    else
+        foreach(x -> check_fill_reads(x, output), ex.args)
+    end
+end
+
+# Constructors can appear directly or as the entire source of a call
+# supplied by a registered provider. Read that source with the actual types.
+function fill_length(ctx, ex, env, mod; provider=true)
+    if Meta.isexpr(ex, :block)
+        lines = statements(ex)
+        length(lines) == 1 && (ex = only(lines))
+    end
+    Meta.isexpr(ex, :call) || unsupported("expected a fresh real vector, got $ex")
+    lower(x) = expr!(ctx, x, env, mod, (;))
+    head = first(ex.args)
+    T = julia_type(head, env, mod, (;))
+    if T === Array{Float64} || T === Vector{Float64}
+        length(ex.args) == 3 && lower(ex.args[2]) === Constant(undef) ||
+            unsupported("expected a vector made with undef in $ex")
+        n = lower(ex.args[3])
+        n isa Tuple && length(n) == 1 && (n = only(n))
+        n isa Term && n.element === Int && n.n === nothing && n.bounds !== nothing &&
+            first(n.bounds) == last(n.bounds) > 0 || unsupported("expected one positive length in $ex")
+        return n
+    end
+    if provider && T === nothing
+        f = lower(head)
+        args = lower.(ex.args[2:end])
+        source = RK._provided_source(f, Tuple(argument_type(x) for x in args))
+        if source !== nothing && length(source) == 3
+            names, body, owner = source
+            return fill_length(ctx, body, Dict{Symbol,Any}(zip(names, args)), owner; provider=false)
+        end
+    end
+    unsupported("expected a fresh real vector in $ex")
+end
+
+function fill_control(loop)
+    Meta.isexpr(loop, :for, 2) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        loop.args[1].args[1] isa Symbol || unsupported("expected one loop index in $loop")
+    loop.args[1].args
+end
+
+# Only the final statement of a pass, or of each of its arms, may write.
+# No other mutation, loop-carried local or nested assignment is implicit.
+function fill_value(ex, output, index)
+    if Meta.isexpr(ex, :block)
+        lines = statements(ex)
+        isempty(lines) && unsupported("missing write to $output[$index]")
+        return Expr(:block, lines[1:end-1]..., fill_value(last(lines), output, index))
+    elseif Meta.isexpr(ex, (:if, :elseif), 3)
+        return Expr(:if, ex.args[1], (fill_value(a, output, index) for a in ex.args[2:3])...)
+    end
+    Meta.isexpr(ex, :(=), 2) && ex.args[1] == Expr(:ref, output, index) ||
+        unsupported("expected exactly one write to $output[$index], got $ex")
+    ex.args[2]
+end
+
+function fill_locals(ex, reserved)
+    names = RK._kernel_scope_assignments!(Set{Symbol}(), ex)
+    for name in names
+        name in reserved && unsupported("loop would reassign $name in $ex")
+    end
+    union(reserved, names)
+end
+
+function fill_expression(ex)
+    ex isa Expr || return
+    ex.head in (:(=), :for, :while, :let, :local, :return, :break, :continue) &&
+        unsupported("unexpected statement $ex")
+    foreach(fill_expression, ex.args)
+end
+
+# Reconstruct the inner update as written, including temporaries introduced
+# by Julia for a conditional summand. Its only carry is the initialized local.
+function fill_body(ctx, ex, env, mod, reserved, axes)
+    if Meta.isexpr(ex, (:if, :elseif), 3)
+        fill_expression(ex.args[1])
+        return Expr(:if, ex.args[1], (fill_body(ctx, a, env, mod, reserved, axes) for a in ex.args[2:3])...)
+    elseif !Meta.isexpr(ex, :block)
+        fill_expression(ex)
+        return ex
+    end
+    lines = statements(ex)
+    out = Any[]
+    for line in lines[1:end-1]
+        if Meta.isexpr(line, :for)
+            binding = isempty(out) ? nothing : pop!(out)
+            Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol ||
+                unsupported("expected an initializer before $line")
+            acc, init = binding.args
+            counter, domain = fill_control(line)
+            counter in reserved && unsupported("shadowed index $counter")
+            fill_expression(domain)
+            RK._kernel_mentions_any(domain, setdiff(reserved, keys(env))) &&
+                unsupported("inner range $domain depends on a loop local")
+            ids = expr!(ctx, domain, env, mod, (;))
+            is_vector(ids) && ids.julia_type <: AbstractUnitRange{Int} &&
+                ids.bounds == (1, ids.n) && ids.n > 0 || unsupported("expected a range from one in $line")
+            push!(axes, ids)
+            update = statements(line.args[2])
+            isempty(update) && unsupported("empty inner loop")
+            lastline = pop!(update)
+            Meta.isexpr(lastline, :(=), 2) && lastline.args[1] === acc ||
+                unsupported("expected an update of $acc in $line")
+            update = Expr(:block, update..., lastline.args[2])
+            fill_locals(update, union(reserved, [counter]))
+            check_update(update)
+            push!(out, Expr(:(=), acc, FillFold(init, counter, ids, acc, update)))
+        else
+            check_update(line)
+            push!(out, line)
+        end
+    end
+    Expr(:block, out..., fill_body(ctx, last(lines), env, mod, reserved, axes))
+end
+
+function check_update(line)
+    if Meta.isexpr(line, :(=), 2)
+        first(line.args) isa Symbol || unsupported("unexpected write $line")
+        fill_expression(last(line.args))
+    elseif Meta.isexpr(line, :block)
+        foreach(check_update, statements(line))
+    elseif Meta.isexpr(line, (:if, :elseif), 3)
+        fill_expression(line.args[1])
+        foreach(check_update, line.args[2:3])
+    else
+        fill_expression(line)
+    end
+end
+
+function branch!(ctx, fold::FillFold, env, mod, captures, active=nothing)
+    start = branch!(ctx, fold.init, env, mod, captures, active)
+    ids = any(x -> x isa FillHistory, values(env)) ? rename(fold.ids, "data.lags") : fold.ids
+    ordered_fold!(ctx, ids, start, fold.index, fold.update, env, mod, captures,
+                  active, fold.accumulator)
+end
+
+function fill_entries!(ctx, value, env, mod, output, index, ids)
+    check_fill_reads(value, output)
+    reserved = fill_locals(value, Set([keys(env)..., output, index]))
+    axes = Term[]
+    body = fill_body(ctx, value, env, mod, reserved, axes)
+    # An assignment in one arm makes its name local in every arm.
+    vars = Dict{Symbol,Any}(s => nothing for s in reserved)
+    if !RK._kernel_mentions(value, output)
+        # As in a comprehension, only the iteration variable is mapped.
+        merge!(vars, env)
+        vars[index] = mapped(ids, true)
+        y = branch!(ctx, body, vars, mod, (;))
+        branch_scalar(y) && y.element in (Int, Float64) || unsupported("expected a scalar entry")
+        y = to_real(y)
+        y.mapped && y.n == ids.n && return mapped(y, false)
+        y.n === nothing || unsupported("wrong entry axis")
+        return filled!(ctx, (y, call!(ctx, length, (ids,))))
+    end
+
+    # A lag k needs one slot per entry of its axis, even at the first
+    # step. The slot is zero until a step has written it.
+    all(a -> a.code == first(axes).code, axes) || unsupported("different lag axes")
+    inner = local_context(ctx)
+    columns = String[]
+    clock = know!(inner, Term("t", Int, nothing, ids.bounds), 1:ids.n)
+    vars[index] = clock
+    vars[output] = FillHistory(clock, nothing)
+    for s in sort!(collect(keys(env)))
+        RK._kernel_mentions(value, s) || continue
+        x = env[s]
+        if x isa Static
+            vars[s] = x
+        else
+            x isa Term && !x.mapped || unsupported("expected a shared operand for $s")
+            field = "arg$(length(columns)+1)"
+            vars[s] = formal_arg(ctx, inner, x, "data.$field")
+            push!(columns, "$field = $x")
+        end
+    end
+    # FlatPPL fixes the shape outside the step, even for an integer port.
+    isempty(axes) || push!(columns, "lags = $(first(axes))")
+    isempty(columns) && push!(columns, "steps = $ids")
+    y = branch!(inner, body, vars, mod, (;))
+    y isa Term && y.n === nothing && y.element in (Int, Float64) || unsupported("expected a scalar step")
+    mem = isempty(axes) ? "zeros(1)" : "zeros(lengthof($(first(axes))))"
+    code = window_scan!(ctx, mem, columns, ids, "0.0", "state.carry", to_real(y))
+    Term(code, Float64, ids.n)
+end
+
+function fill_loop!(ctx, f, lines, env, mod, read)
+    k = findfirst(x -> Meta.isexpr(x, :for), lines)
+    loop = lines[k]
+    try
+        read === expr! || refuse_loop(loop)
+        index, domain = fill_control(loop)
+        lastline = loop.args[2]
+        while Meta.isexpr(lastline, (:block, :if, :elseif))
+            parts = statements(lastline)
+            isempty(parts) && unsupported("empty loop")
+            lastline = lastline.head === :block ? last(parts) : last(lastline.args)
+        end
+        Meta.isexpr(lastline, :(=), 2) && Meta.isexpr(first(lastline.args), :ref, 2) &&
+            first(lastline.args).args[1] isa Symbol || refuse_loop(loop)
+        output = first(lastline.args).args[1]
+        haskey(env, output) && unsupported("write to input $output")
+        ctx.columns && throw(NeedsWholeCell())
+        any(x -> x isa Term && x.mapped, values(env)) && unsupported("a vector in each mapped lane")
+        value = fill_value(loop.args[2], output, index)
+        width = seed = nothing
+        lower(x) = expr!(ctx, x, env, mod, (;))
+        prefix = lines[1:k-1]
+        locals = RK._kernel_scope_assignments!(Set{Symbol}(), Expr(:block, prefix...))
+        for line in prefix
+            Meta.isexpr(line, :(=), 2) || unsupported("unexpected statement $line")
+            name, rhs = line.args
+            fill_expression(rhs)
+            RK._kernel_mentions_any(rhs, setdiff(locals, keys(env))) && unsupported("early read in $line")
+            if name === output && width === nothing
+                width = fill_length(ctx, rhs, env, mod)
+            elseif Meta.isexpr(name, :ref, 2) && name.args[1] === output && name.args[2] === 1 &&
+                   width !== nothing && seed === nothing
+                # The initializer runs before the loop binds its index.
+                seed = gensym(:initial)
+                initial = lower(rhs)
+                is_factor(initial) || unsupported("expected a scalar initializer in $line")
+                env[seed] = to_real(initial)
+            else
+                name isa Symbol && name !== output && !haskey(env, name) ||
+                    unsupported("unexpected write $line")
+                env[name] = lower(rhs)
+            end
+        end
+        width !== nothing || unsupported("no allocation of $output")
+        index !== output && !haskey(env, index) || unsupported("shadowed loop index $index")
+        fill_expression(domain)
+        # Only eachindex(output) can name the unfinished vector here.
+        # Its name already shadows any global when Julia takes the range.
+        if RK._kernel_mentions(domain, output)
+            Meta.isexpr(domain, :call, 2) && domain.args[2] === output &&
+                !RK._kernel_mentions(domain.args[1], output) ||
+                unsupported("use of $output in range $domain")
+        end
+        if Meta.isexpr(domain, :call, 3) && lower(domain.args[1]) === (:)
+            domain.args[2] === (seed === nothing ? 1 : 2) && lower(domain.args[3]) === width ||
+                unsupported("range $domain does not cover the allocation")
+        elseif !(seed === nothing && Meta.isexpr(domain, :call, 2) && lower(domain.args[1]) === eachindex &&
+                 (domain.args[2] === output || call!(ctx, length, (lower(domain.args[2]),)) === width))
+            unsupported("range $domain does not cover the allocation")
+        end
+        ids = call!(ctx, (:), (Term("1", Int, nothing, (1,1)), width))
+        if seed !== nothing
+            value = Expr(:if, Expr(:call, ==, index, 1), seed, value)
+        end
+        env[output] = fill_entries!(ctx, value, env, mod, output, index, ids)
+        k < length(lines) || unsupported("missing result")
+        foreach(fill_expression, lines[k+1:end])
+        lower(Expr(:block, lines[k+1:end]...))
+    catch e
+        is_refusal(e) || rethrow()
+        statement = Base.remove_linenums!(copy(loop))
+        unsupported("in function $f at $statement: $(chopprefix(e.msg, REFUSAL))")
+    end
+end
