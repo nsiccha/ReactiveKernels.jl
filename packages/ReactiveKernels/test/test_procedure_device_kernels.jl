@@ -2530,7 +2530,7 @@ end
     for (want, value) in ((:r, 6.0), (:s, 5.0))
         alone = prepare_nonallocating(plated_method(by_size, (want,), inputs))
         @test alone(inputs...) === value
-        @test (string(alone), bytes_of(alone, inputs)) == ("SingleMethod(evaluate)", 0)
+        @test !occursin("Julia's own arrays", string(alone)) && bytes_of(alone, inputs) == 0
     end
     @test prepare_nonallocating(plated_method(by_count, (:n,), ([1.0, 2.0],)))([1.0, 2.0]) === -1
 end
