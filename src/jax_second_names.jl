@@ -5472,9 +5472,10 @@ _jax_builds_record(f) = f isa Type && isstructtype(f) &&
 function _jax_constructs_in_order(f)
     n = fieldcount(Base.unwrap_unionall(f))
     found = Method[m for m in methods(f) if m.nargs == n + 1 && !m.isva]
-    in_order(ex) = Meta.isexpr(ex, :new, n + 1) && _all_of(k -> (a = ex.args[k+1]; a isa Core.SlotNumber && a.id == k + 1), 1:n)
+    news(m) = Any[x for ex in Base.uncompressed_ast(m).code if ex isa Expr for x in Any[ex; ex.args] if Meta.isexpr(x, :new)]
+    in_order(ex) = length(ex.args) == n + 1 && _all_of(k -> (a = ex.args[k+1]; a isa Core.SlotNumber && a.id == k + 1), 1:n)
     !isempty(found) && _all_of(m -> m.line == found[1].line && m.file === found[1].file, found) &&
-        _any_of(m -> !Base.hasgenerator(m) && _any_of(ex -> ex isa Expr && _any_of(in_order, Any[ex; ex.args]), Base.uncompressed_ast(m).code), found)
+        _any_of(m -> !Base.hasgenerator(m) && (made = news(m); length(made) == 1 && in_order(made[1])), found)
 end
 function _jax_constructed_links(w, name, f, ex)
     links, T = _JaxLink[], Base.unwrap_unionall(f)

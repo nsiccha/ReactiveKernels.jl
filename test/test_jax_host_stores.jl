@@ -1133,6 +1133,16 @@ end
 @traceable scaled_by(q, c) = q .* c
 @traceable not_followed(q) = Base.tail((1.0, q))[1]
 @traceable first_row_as_nine!(rows) = begin rows[1][1] = 9.0; rows[1][2] end
+# One array that a call gets twice, or that has a third name, is one array for the call.
+@traceable first_and_second!(rows, q) = begin rows[1][1] = 9.0; q[2] = 5.0; q[1] + rows[1][2] end
+@traceable first_as_nine_beside!(q, r) = begin q[1] = 9.0; q[2] + r[1] end
+@traceable one_array_in_a_list_and_beside(x) = begin v = 2 .* x; first_and_second!([v], identity(v)) + 10v[1] + 100v[2] end
+@traceable one_array_read_beside(x) = begin v = 2 .* x; first_as_nine_beside!(v, second_of_two(v)) + 10v[1] end
+@traceable array_with_a_third_name(x) = begin v = 2 .* x; w = v; first_as_nine!(second_of_two(v)) + 10v[1] + 100w[1] end
+@traceable third_name_of_a_branch(x) = begin v = 2 .* x; z = 3 .* x; w = x[1] < 0 ? z : v; first_as_nine!(second_of_two(v)) + 10v[1] + 100w[1] end
+@traceable collected_and_written(x) = begin v = zeros(4); first_as_nine!(collect(v)) + 10v[1] + x[1] end
+@traceable grown_and_written(x) = begin v = Float64[]; for q in x; push!(v, q); end; first_as_nine!(vec(v)) + 10v[1] end
+@traceable grown_collected_and_written(x) = begin v = Float64[]; for q in x; push!(v, q); end; first_as_nine!(collect(v)) + 10v[1] end
 @traceable new_array_of_a_helper(x) = begin v = zeros(4); first_as_nine!(twice_as_much(v)) + 10v[1] + x[1] end
 @traceable new_array_of_two(x) = begin v = 2 .* x; first_as_nine!(scaled_by(v, sum(v))) + 10v[1] end
 @traceable new_array_of_a_field(x) = begin o = (; v = 2 .* x, s = 1.0); first_as_nine!(twice_as_much(o.v)) + 10o.v[1] end
@@ -1149,7 +1159,8 @@ end
         copied_out_of_a_record, renamed_out_of_a_record, read_out_of_a_record, piped_to_a_copy, piped_to_a_function,
         range_collected_by_a_helper, range_collected_twice, range_piped_to_collect,
         new_array_of_a_helper, new_array_of_two, new_array_of_a_field, new_array_of_a_row, written_by_its_default,
-        row_of_a_written_list, row_that_is_not_followed)])
+        row_of_a_written_list, row_that_is_not_followed, one_array_in_a_list_and_beside, one_array_read_beside,
+        array_with_a_third_name, third_name_of_a_branch, collected_and_written, grown_and_written, grown_collected_and_written)])
 end
 
 # `Ref(v)` gives each call of `f` the whole array, as the call before left it. The JAX functions
@@ -1240,6 +1251,8 @@ Base.@kwdef struct HoldsByName; v::Vector{Float64}; s::Float64 = 1.0; end
 # A constructor of your own may put them into any field.
 struct HoldsTheOther; v::Vector{Float64}; w::Vector{Float64}; HoldsTheOther(a, b) = new(b, a); end
 @traceable struct_with_its_own_constructor(x) = begin v = 2 .* x; w = 3 .* x; o = HoldsTheOther(v, w); q = o.v; q[1] = 9.0; q[2] + 10w[1] end
+# Rows that NumPy makes views and Julia copies.
+@traceable rows_of_slices_written(x) = begin v = 2 .* x; first_row_as_nine!([v[1:3]]) + 10v[1] end
 # What a function writes into, where nothing shows which array it is.
 @traceable first_of_all(xs...) = [xs[1]]
 @traceable entry_of_all_arguments(x) = begin v = 2 .* x; first_as_nine!(first_of_all(v)[1]) + 10v[1] end
@@ -1266,7 +1279,7 @@ struct HoldsTheOther; v::Vector{Float64}; w::Vector{Float64}; HoldsTheOther(a, b
         array_with_its_type, array_before_a_return, array_of_either_record, rows_in_a_loop, first_row_of_a_record,
         array_for_a_given_function, piped_to_identity, piped_to_a_view, name_of_a_piped_array, parent_of_a_view, struct_of_an_array,
         struct_from_a_helper, struct_without_a_name, struct_in_a_struct, struct_by_keyword, struct_made_in_a_helper,
-        array_of_a_struct_written, struct_with_its_own_constructor, entry_of_all_arguments, entry_of_a_copied_list,
+        array_of_a_struct_written, rows_of_slices_written, struct_with_its_own_constructor, entry_of_all_arguments, entry_of_a_copied_list,
         entry_put_there, entry_of_a_splatted_tuple, slice_viewed_by_a_macro, field_of_merged_records, rows_written_by_a_local_function, rows_piped_to_a_local_function,
         either_for_the_next_pass, plus_of_a_view, plus_of_a_named_view, plus_in_a_loop, plus_that_a_helper_gives)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, x::V) = begin

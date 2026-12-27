@@ -130,6 +130,10 @@ are recorded in the git history only.
   with a `JAXEmissionError`: leave out the `+`, or write `copy(w)`. The store is still lost
   where the source does not show that `w` is a view: where a condition chooses `w`, where it
   comes out of a tuple, a record or a list, and where it is the argument of a function.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with calls that write into an
+  argument without a name: `f!(collect(v))` and `f!([v[1:3]])` changed `v`, and where `w = v`,
+  `f!(g(v))` of a function `g` that gives `v` back left `w` as it was. The first and the last
+  give Julia's numbers now, the list of slices is a `JAXEmissionError`.
 - **Fixed, wrong results** of `jax_source` in `prepare_data`: a function that is given a record
   and writes into an array of it, `f(o) = g!(o.v)` or `w = o.v; w[1] = 0.0`, left `o.v` of the
   caller as it was. This is a `JAXEmissionError` now, also where the caller does not read `o.v`
