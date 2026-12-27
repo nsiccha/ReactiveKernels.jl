@@ -3,7 +3,7 @@ module CppCdfTests
 using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, lognormal, weibull, gamma
 import SpecialFunctions
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel cdfs(x::Float64, a::Float64, b::Float64) = begin
     normal_cdf = normal(a, b).cdf(x)

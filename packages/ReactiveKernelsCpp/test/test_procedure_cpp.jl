@@ -17,7 +17,7 @@ using ReactiveKernels.Procedures
 using ReactiveKernelsCpp.ProceduresCpp
 using Test
 
-include("../../../test/procedure_cases.jl")
+include("../../ReactiveKernels/test/procedure_cases.jl")
 
 const V, M = Vector{Float64}, Matrix{Float64}
 const State = NamedTuple{(:q, :h),Tuple{V,Float64}}

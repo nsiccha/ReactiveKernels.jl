@@ -1,6 +1,6 @@
-# Arguments choose files and parts of them, as `test/run_files.jl` explains:
+# Arguments choose files and parts of them, as `packages/ReactiveKernels/test/run_files.jl` explains:
 #     julia --project=packages packages/test.jl ReactiveKernelsJAX test_jax_source.jl
-include(joinpath(@__DIR__, "..", "..", "..", "test", "run_files.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"))
 
 haskey(ENV, "RK_JAX_PLATE_GROUPS") &&
     task_local_storage(:reactivekernels_jax_plate_layout_default, :groups)

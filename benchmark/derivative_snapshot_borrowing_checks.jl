@@ -4,7 +4,7 @@ include(joinpath(@__DIR__, "derivative_snapshot_borrowing.jl"))
 ResidualBorrowPrototype.install!()
 
 @testset "borrowed snapshots retain ownership and concrete audits" begin
-    include(joinpath(@__DIR__, "..", "test", "test_derivative_rule_snapshots.jl"))
+    include(joinpath(@__DIR__, "..", "packages", "ReactiveKernels", "test", "test_derivative_rule_snapshots.jl"))
     r = ResidualBorrowPrototype.retain
     a = [1.0, 2.0]
     tape = (a, a, 1.5)

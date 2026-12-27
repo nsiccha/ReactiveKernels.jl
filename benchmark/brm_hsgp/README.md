@@ -72,7 +72,7 @@ source "${CLAUDE_REPO:?}/lib-repos.sh"
 source "$CLAUDE_REPO/lib-resolve.sh"
 rk_tip=$(git -C "$2" rev-parse HEAD)
 julia --startup-file=no --project="$1" -e "$(resolve_script "$1" ReactiveKernels "$2" "ReactiveKernels=$2=$rk_tip" "${@:3}")"
-' _ "$PWD/benchmark/brm_hsgp" "$PWD" \
+' _ "$PWD/benchmark/brm_hsgp" "$PWD/packages/ReactiveKernels" \
   "ReactiveKernelsPPL=<snapshot path>=<full SHA>" \
   "BayesianRegressionModels=<snapshot path>=<full SHA>" \
   "MutatingFunctions=<snapshot path>=<full SHA>"

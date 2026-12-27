@@ -255,7 +255,7 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
             cc = something(Sys.which("clang-21"), Sys.which("clang"), Some(nothing))
             for (pool, option) in (("off", String[]), ("caller", ["--enzyme-option=-enzyme-pool-allocations=caller"]))
                 export_dir = joinpath(dir, "export-$pool")
-                run(pipeline(`$python $(joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export", "export.py")) $unit $export_dir
+                run(pipeline(`$python $(joinpath(pkgdir(ReactiveKernels), "..", "..", "benchmark", "cpp_export", "export.py")) $unit $export_dir
                     --clang $clang --opt $opt --enzyme $plugin $option --cbe $cbe`;
                     stdout = joinpath(dir, "export-$pool.log"), stderr = joinpath(dir, "export-$pool.err")))
                 kernel = joinpath(export_dir, "kernel.c")

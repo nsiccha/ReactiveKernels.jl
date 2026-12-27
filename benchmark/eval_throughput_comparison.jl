@@ -28,7 +28,7 @@ function _run_pinned_comparison()
     mktempdir(prefix = "reactivekernels-eval-comparison-") do environment
         _with_pkg_setup() do
             Pkg.activate(environment)
-            Pkg.develop(path = root)
+            Pkg.develop(path = joinpath(root, "packages", "ReactiveKernels"))
             Pkg.add([
                 Pkg.PackageSpec(name = "Turing", version = v"0.47.1"),
                 Pkg.PackageSpec(name = "DynamicPPL", version = v"0.42.6"),

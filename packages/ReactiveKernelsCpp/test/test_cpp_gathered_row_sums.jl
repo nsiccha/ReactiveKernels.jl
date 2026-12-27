@@ -2,7 +2,7 @@ module CppGatheredRowSumsTests
 
 # `cpp_source` lowers the gathered row sum `vec(sum(A .* table[k, :]; dims=2))`
 # that the plan rewrite recognizes for every target (`_lane_fuse_gathered_sums`,
-# ../../src/lane_sources.jl) as one loop over the rows that reads each table row in
+# ../../ReactiveKernels/src/lane_sources.jl) as one loop over the rows that reads each table row in
 # place (`_cpp_call` of a `_GatheredRowSum`, src/cpp_arrays.jl). Each kernel is
 # compiled with the portable runtime, whose aggregate records take matrices,
 # and compared with the native `prepare` of the same kernel on toy data: an

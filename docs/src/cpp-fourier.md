@@ -154,7 +154,7 @@ the value's time, and the exported C 8.1 times smaller (1.58 MB, 167 kB with
 `gzip -9`, against 12.8 MB and 1.09 MB); the value's time is unchanged
 (`benchmark/cpp_fft_enzyme/rules.md`). Checked with libEnzyme `49e1ca7a`
 (native `dogfood`).
-`test/test_cpp_fft.jl` compares the gradient entries of a value through every
+`packages/ReactiveKernels/test/test_cpp_fft.jl` compares the gradient entries of a value through every
 transform with central differences, for lengths from 1 to 250, and checks
 that static Enzyme calls each rule's reverse and copies none of pocketfft.
 

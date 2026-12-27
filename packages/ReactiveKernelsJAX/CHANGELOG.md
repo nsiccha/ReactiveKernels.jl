@@ -107,7 +107,7 @@
   The printer now preserves more writes and rejects some programs where
   another name would still see an old value or length. Copying numeric
   tuples into a new vector still allows the copy to be sorted.
-  See the [ReactiveKernels release notes](../../CHANGELOG.md) for examples.
+  See the [ReactiveKernels release notes](../ReactiveKernels/CHANGELOG.md) for examples.
 
 ## 0.1.2
 

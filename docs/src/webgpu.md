@@ -34,7 +34,7 @@ A method in the [structured form](procedures.md) goes in the same way: `wgsl_sou
 `string(source)` is a JavaScript module with one function, `prepare`. A page uses it like this:
 
 ```@example webgpu
-print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-curves.mjs"), String))
+print(read(joinpath(pkgdir(ReactiveKernels), "..", "..", "docs", "src", "assets", "webgpu-curves.mjs"), String))
 ```
 
 It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item. An array input holds the items one after the other, each in Julia's column order, and the results come back in the same way: `curve` has 49 numbers for the first subject, then 49 for the second. A record is an object, `{ rates: { ka, ke } }`, and a tuple is a JavaScript array. A vector of records is an object too, with one array for each field: `Vector{@NamedTuple{time::Float64, dose::Float64}}` is `{ doses: { time, dose } }`. A shared input that is a single number is a plain number. Typed arrays (`Float32Array`, `Int32Array`) are used as they are.
@@ -51,7 +51,7 @@ It returns `curve`, `top` and `failures`. `ka` and `ke` hold one number per item
 A page that runs the same shader again sends only what has changed, and reads back only what it shows:
 
 ```@example webgpu
-print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-slider.mjs"), String))
+print(read(joinpath(pkgdir(ReactiveKernels), "..", "..", "docs", "src", "assets", "webgpu-slider.mjs"), String))
 ```
 
 - **`keep`** names the inputs that stay on the device. A run takes from there what it is not given. `runner.keep({ times })` replaces one of them, and an input given to `run` counts for that run only.

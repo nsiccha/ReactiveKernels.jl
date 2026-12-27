@@ -14,7 +14,7 @@ out of line, as it does in a large kernel, the loop vectorizer compares the
 data pointer with the other array's at run time. The InstCombine run after it
 then freezes the whole returned pair (`freeze { ptr, i64 }`), and the loop's
 stores reach the data through that freeze. With `-fno-vectorize` clang leaves
-no such freeze. `test/test_value_and_gradient.jl` compiles an
+no such freeze. `packages/ReactiveKernels/test/test_value_and_gradient.jl` compiles an
 `ad_value_and_gradient_kernel` sub-kernel of this shape at `-O2`, with
 `-mllvm -inline-threshold=25` so that its small kernel keeps the call out of
 line too, and checks that the freeze is there. With clang 21.1.8 that kernel

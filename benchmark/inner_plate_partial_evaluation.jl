@@ -30,7 +30,10 @@ const expected_compiler_sha = get(ENV, "RK_INNER_PE_COMPILER_SHA",
 occursin(r"^[0-9a-f]{40}$", expected_compiler_sha) ||
     error("an explicit full RK_INNER_PE_COMPILER_SHA is required for a baseline")
 compiler_sha == expected_compiler_sha || error("loaded compiler revision differs from requested SHA")
-realpath(dirname(dirname(pathof(ReactiveKernels)))) == compiler_root ||
+# A compiler checkout from before 0.2.404 has the core at its top.
+const compiler_core = joinpath(compiler_root, "packages", "ReactiveKernels")
+realpath(dirname(dirname(pathof(ReactiveKernels)))) ==
+    realpath(isdir(compiler_core) ? compiler_core : compiler_root) ||
     error("loaded ReactiveKernels must come from the selected exact compiler checkout")
 realpath(dirname(dirname(pathof(ReactiveKernelsDistributionKernels)))) ==
     realpath(joinpath(compiler_root, "packages", "ReactiveKernelsDistributionKernels")) ||

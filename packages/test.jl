@@ -14,7 +14,7 @@ const EXAMPLE_PACKAGES = (
     "ReactiveKernelsCompatibilityExamples",
 )
 
-# These choose files with `test/run_files.jl`.
+# These choose files with `packages/ReactiveKernels/test/run_files.jl`.
 const FILE_CHOOSING_PACKAGES = ("ReactiveKernelsJAX", "ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS",
     "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
 
