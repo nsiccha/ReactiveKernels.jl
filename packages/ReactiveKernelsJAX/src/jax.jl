@@ -7405,10 +7405,11 @@ function _jax_lambda_check_writes!(ctx::_JaxContext, ex, outer_ex, shadowed::Set
                        target_arg, "`, which has no JAX translation", _jax_where(ctx))
         end
     end
-    if ex.head === :call && !isempty(ex.args) && !_symbol_in(ex.args[1], shadowed)
+    if ctx.host === nothing && ex.head === :call && !isempty(ex.args) && !_symbol_in(ex.args[1], shadowed)
         # A helper can write a captured array even when its name is not
         # one of the built-in mutators. Its result has no slot for that
-        # array in the surrounding map or comprehension.
+        # array in the surrounding map or comprehension. A host call
+        # passes writable captures explicitly in _host_writes_captures.
         for (k, a) in enumerate(filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end]))
             a isa Symbol && !(a in shadowed) && haskey(ctx.locals, a) &&
                 _jax_is_array(ctx.locals[a].T) || continue
@@ -13337,14 +13338,16 @@ function _jax_written_parameters(f, names, arguments, frame::_JaxFrame, given = 
     _jax_write_targets!(rebound, inplace, _jax_kept_stores(a -> false, frame.source))
     written = Pair{Int,_PyVal}[]
     for (k, (formal, a)) in enumerate(_zip(names, arguments))
+        # A store through another argument can refresh a tuple field
+        # for a read here. The caller already propagates that store
+        # from the written argument, so the tuple needs no writeback.
+        given === nothing || k in given.shared.written || formal in given.shared.stored || continue
         if formal in frame.written && a.T isa Type && a.T <: Union{Tuple,NamedTuple}
             _jax_error("the helper `", f, "` writes an array in its tuple argument `", formal,
                        "`, but cannot return the changed tuple to the caller. Pass the array itself")
         end
         _jax_is_array(a.T) && !_jax_slots(a) && _symbol_haskey(frame.locals, formal) || continue
         n = formal::Symbol
-        # The caller gives the stores to the names it knows share the array.
-        given === nothing || k in given.shared.written || n in given.shared.stored || continue
         # A loop can carry an argument for a possible store through another
         # name. Even when the types rule out that store, the loop gives the
         # argument a new spelling. Require a store in the source or one the

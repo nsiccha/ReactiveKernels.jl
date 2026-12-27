@@ -2982,10 +2982,20 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     # The generator captures its iterator first, but reads its body
     # after evaluating init. Rebinding a captured local there can change
     # the type of the arithmetic on every element.
+    initial() = _symbol_dict(_PyVal, ((k, _jax_expr(ctx, v)::_PyVal) for (k, v) in kwargs if k === :init))
+    starts = nothing
     for (k, v) in kwargs
-        k === :init && any(n -> _jax_reads_name(gen, n), _jax_rebound_names(v)) &&
+        k === :init || continue
+        rebound = _jax_rebound_names(v)
+        any(n -> _jax_reads_name(gen, n), rebound) || continue
+        # With one unchanged local as iterator, reading it needs no
+        # statements. Bind init before translating the generator body.
+        spec = Meta.isexpr(gen, :generator, 2) ? gen.args[2] : nothing
+        Meta.isexpr(spec, :(=), 2) && _symbol_haskey(ctx.locals, spec.args[2]) &&
+            !(spec.args[2] in rebound) ||
             _jax_error("`init` reassigns a name the generator uses. Compute the initial value before the reduction",
                        _jax_where(ctx))
+        starts = initial()
     end
     element, clauses, E, _ = _host_generator(ctx, gen)
     R = f in (any, all) ? Bool : _jax_reduced_type(f, E)
@@ -2993,7 +3003,7 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     # Python's `sum` of NumPy's narrow integers would wrap around.
     f === sum && R !== E && (element = "int(" * element * ")")
     # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
-    starts = _symbol_dict(_PyVal, ((k, _jax_expr(ctx, v)::_PyVal) for (k, v) in kwargs if k === :init))
+    starts === nothing && (starts = initial())
     f in (sum, prod) && haskey(starts, :init) && _jax_check_generator_init(ctx, starts[:init], E)
     _jax_float_type() === Float64 && E === Float32 && _any_of(v -> v.T === Float64, values(starts)) &&
         (element = "np.float64(" * element * ")")

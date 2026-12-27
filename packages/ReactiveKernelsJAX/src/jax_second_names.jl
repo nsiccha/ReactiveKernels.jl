@@ -5630,6 +5630,13 @@ function _jax_link_root(w, name, kind, container, args, read)
         k = findfirst(isequal(only(args)), _jax_record_keys(root))
         k === nothing || return _jax_names_links(w, name, _labeled_value(_jax_record_items(root)[k]))
     end
+    # In `x, y = [a, b]`, y can only come from b. Conversion to the
+    # common element type can still copy it. A splat shifts positions.
+    if isempty(path) && kind === :field && Meta.isexpr(root, :vect) &&
+            only(args) isa Int && only(args) in eachindex(root.args) &&
+            !_any_of(a -> Meta.isexpr(a, :...), root.args)
+        return map(_jax_unsure, _jax_names_links(w, name, root.args[only(args)]))
+    end
     # `[a, b][k]` is one of the arrays the literal is made of.
     if Meta.isexpr(root, (:vect, :tuple))
         links = _JaxLink[]

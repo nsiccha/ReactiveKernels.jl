@@ -284,6 +284,7 @@ end
 # or failed in Python. An unsupported write must fail during export.
 @traceable second_kw_store(; o) = begin w = o.v; w[1] = 7.0; w[2] end
 @traceable second_tuple_store(o) = begin w = o[1]; w[1] = 7.0; w[2] end
+@traceable second_vararg_store(xs...) = begin w = xs[1]; w[1] = 7.0; w[2] end
 @traceable second_pick(a, b) = b
 @traceable second_same(a) = a
 @traceable second_shadow_copy(a) = begin copy = second_same; a = copy(a); a[1] = 9.0; a[2] end
@@ -296,6 +297,7 @@ end
     bodies = (
         keyword = :(begin o = (; v = 2 .* x); t = second_kw_store(; o); t + o.v[1] end),
         tuple_arg = :(begin o = (; v = 2 .* x); t = second_tuple_store(o); t + o.v[1] end),
+        vararg = :(begin y = 2 .* x; t = second_vararg_store(y, x); t + 10y[1] end),
         splatted = :(begin y = 2 .* x; t = (3 .* x, y); u = second_store_picked!(second_pick(t...)); y[1] + u end),
         shallow = :(begin a = [2 .* x, 3 .* x]; t = second_shallow(a); t + a[1][1] end),
         shadowed = :(begin y = 2 .* x; t = second_shadow_copy(y); t + 10y[1] end),
