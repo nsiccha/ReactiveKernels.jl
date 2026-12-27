@@ -84,4 +84,18 @@ end
     @test occursin("Pkg.precompile(; strict=true)", smoke)
     @test occursin("using ReactiveKernels", smoke)
 
+    # GitHub requires one stable check after every test job. A skipped
+    # dependent job would let a failed prerequisite satisfy that check.
+    jobs = [m[1] for m in eachmatch(r"(?m)^  ([\w-]+):$", split(workflow, "\njobs:\n")[2])]
+    section = match(r"(?ms)^  all-tests:\n.*?(?=^  [\w-]+:|\z)", workflow)
+    @test section !== nothing
+    isnothing(section) && return
+    gate = section.match
+    @test occursin(r"(?m)^    name: all tests$", gate)
+    @test occursin(r"(?m)^    if: always\(\)$", gate)
+    needs = match(r"(?m)^    needs: \[([^\]]+)\]$", gate)
+    @test needs !== nothing &&
+        Set(strip.(split(needs[1], ','))) == setdiff(Set(jobs), ["all-tests"])
+    @test occursin("RESULTS: \${{ toJSON(needs) }}", gate)
+    @test occursin("jq -e 'length > 0 and all(.[]; .result == \"success\")' <<< \"\$RESULTS\"", gate)
 end

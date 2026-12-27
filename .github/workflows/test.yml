@@ -150,3 +150,18 @@ jobs:
         run: julia --startup-file=no --project=packages packages/setup.jl
       - name: Test nested example packages
         run: julia --startup-file=no --project=packages packages/test.jl
+
+  # Branch protection requires this name. Keep it independent of the matrix
+  # and run even after a failure, since a skipped check can allow a merge.
+  all-tests:
+    name: all tests
+    needs: [test, compiled-module-smoke, nonallocating-integration, example-packages]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every test job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$RESULTS"
