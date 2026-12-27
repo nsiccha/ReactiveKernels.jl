@@ -11791,15 +11791,35 @@ function _nested_loop_iterations(ex; last::Bool = false)
         Symbol[name for name in _nest_variables!(Symbol[], iterations[level].args[1]) if name in assigned]
         for level in 1:levels]
     levels >= 2 || !isempty(only(owned)) || return ex
+    # Those of them that what a later loop runs over assigns. Each such assignment
+    # lasts until the next pass of the variable's own loop, and the body begins with it:
+    # the loop binds the variable itself, and a second name takes what each range left.
+    ranges = Set{Symbol}[_nest_assigned!(Set{Symbol}(), iteration.args[2]) for iteration in iterations]
+    left = Vector{Symbol}[Symbol[name for name in owned[level] if any(range -> name in range, ranges[level+1:end])]
+        for level in 1:levels]
+    foreach((names, moved) -> filter!(name -> !(name in moved), names), owned, left)
     # `inner`, begun with the variables of the first `level` loops that `reads` names.
     function begun(level, reads, inner)
         names = Symbol[name for list in owned[1:level] for name in list
                        if _kernel_mentions_any(reads, Set{Symbol}((name,)))]
-        isempty(names) && return inner
-        Expr(:block, Any[Expr(:local, Expr(:(=), name, _nest_own_name(name))) for name in names]..., inner)
+        starts = Any[Expr(:local, Expr(:(=), name, _nest_own_name(name))) for name in names]
+        if level == levels
+            for list in left, name in list
+                push!(starts, Expr(:local, Expr(:(=), name, _nest_left_name(name))))
+            end
+        else
+            for name in left[level]
+                push!(starts, Expr(:local, Expr(:(=), _nest_left_name(name), name)))
+            end
+        end
+        isempty(starts) ? inner : Expr(:block, starts..., inner)
     end
-    over(level) = isempty(owned[level]) ? iterations[level] :
-        Expr(:(=), _nest_own_names(iterations[level].args[1], owned[level]), iterations[level].args[2])
+    function over(level)
+        target, range = iterations[level].args
+        names = Symbol[name for list in left[1:level-1] for name in list if name in ranges[level]]
+        isempty(owned[level]) && isempty(names) && return iterations[level]
+        Expr(:(=), _nest_own_names(target, owned[level]), isempty(names) ? range : _nest_leaving(range, names))
+    end
     body = levels == 1 ? ex.args[2] : _nest_breaks(ex.args[2])
     breaks = body !== ex.args[2]
     nest = Expr(:for, over(levels), begun(levels, ex.args[2], body))
@@ -11811,6 +11831,20 @@ function _nested_loop_iterations(ex; last::Bool = false)
     breaks ? Expr(:block, Expr(:local, Expr(:(=), _NEST_BREAK, false)), nest) : nest
 end
 _nest_own_name(name::Symbol) = Symbol("rk#nest_", name)
+_nest_left_name(name::Symbol) = Symbol("rk#left_", name)
+# `range`, after which the second name of each of `names` holds what `range` left in it.
+# The range stays the last expression of its block where that assigns none of them, so
+# that an emitter still reads its ends.
+function _nest_leaving(range, names)
+    keep = Any[Expr(:(=), _nest_left_name(name), name) for name in names]
+    if Meta.isexpr(range, :block) && !isempty(range.args)
+        value = range.args[end]
+        isdisjoint(_nest_assigned!(Set{Symbol}(), value), names) &&
+            return Expr(:block, range.args[1:end-1]..., keep..., value)
+    end
+    value = Symbol("rk#nest_range")
+    Expr(:block, Expr(:local, Expr(:(=), value, range)), keep..., value)
+end
 _nest_own_names(target, names) =
     target isa Symbol ? (target in names ? _nest_own_name(target) : target) :
     target isa Expr ? Expr(target.head, Any[_nest_own_names(a, names) for a in target.args]...) : target
