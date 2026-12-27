@@ -175,6 +175,12 @@ src = flatppl_source(smooth, (x=[0.1, 0.3, 0.5], a=0.8))
 print(src)
 ```
 
+Before the loop, a helper can call a function that checks input sizes and
+returns `nothing` on success. For example, StanBlocks checks that two
+`vector[n]` arguments have the same length. RK checks the bound inputs
+when it translates the helper. If the lengths differ or RK cannot decide
+whether the check passes, translation stops. Bind again for new sizes.
+
 For a full loop over `1:n`, each arm must write `y[i]` exactly once.
 Independent entries translate like a comprehension. An inner loop over
 `1:m` can accumulate a real number in order. A guarded read of `y[i-j]`
