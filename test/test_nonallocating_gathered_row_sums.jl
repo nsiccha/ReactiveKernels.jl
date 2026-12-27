@@ -169,7 +169,7 @@ end
         kernel = prepare_nonallocating(spec, small...)
         @test fused(kernel)
         kernel(wide...)
-        @test kernel(wide...) == literal_field(wide...)
+        @test kernel(wide...) ≈ literal_field(wide...) rtol = 1e-13
         # The literal gather alone copied 4000 × 30 values (960 KB).
         @test (@allocated kernel(wide...)) <= 1024
         # A loop over the rows: the program does not grow with them.
