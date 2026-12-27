@@ -17,20 +17,19 @@ jobs:
   test:
     name: test (${{ matrix.julia-version }}, ${{ matrix.os }}, ${{ matrix.test-shard }})
     runs-on: ${{ matrix.os }}
-    # A part of the core tests takes up to about 75 minutes, on Windows. The
-    # limit leaves room for more tests and still ends one that hangs.
+    # Allow for setup and uneven file runtimes. Moving a file in the list
+    # can change which shard runs each of the files that follow it.
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # GitHub runs 40 jobs at once for all packages of the account.
+      # Leave hosted runners available to other packages.
       max-parallel: 20
       matrix:
-        # Core owns supported Julia/OS compatibility: every Julia version on
-        # Linux, the current one on Windows and macOS. All nine pairs would
-        # take twice the runners, and GitHub runs only 5 macOS jobs at once.
+        # Test all three Julia versions on Linux and stable on every system.
+        # Running LTS and prerelease on Windows and macOS adds 48 more jobs.
         os: [ubuntu-latest, windows-latest, macOS-latest]
         julia-version: ['lts', '1', 'pre']
-        # All core files take 8 to 11 hours, and GitHub ends a job after 6.
+        # A single core job can exceed the hosted runner's six-hour limit.
         test-shard:
           - core --shard=1/12
           - core --shard=2/12
