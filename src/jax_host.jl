@@ -77,15 +77,14 @@ mutable struct _HostState
                          # a new array bound to one is copied (`_host_made`)
     made::Set{Symbol}    # those of them that the assignment being translated gives a new array
     viewed::Set{String}  # the code of each `view`, and the names that may be one: `+v` is the view itself
-    loose::Set{Symbol}   # those of `spelled` that may be an array which the analysis of names does
-                         # not know: a copy of one would lose a store (`_jax_followed`)
+    given::Dict{Symbol,Tuple{Symbol,String}} # what each of `spelled` has (`_host_given_kind`), and its code
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
                _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
-               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Set{Symbol}())
+               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}())
 # What `h` knows, to go back to after a translation that is thrown away.
 _host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
                                     for k in 1:fieldcount(_HostState)]
@@ -490,15 +489,7 @@ end
 # `_jax_complete_writes` finds them for the device. `live` are the names whose
 # arrays the caller reads.
 function _host_note_names!(ctx::_JaxContext, source, names; live = ())
-    spelled = _host_note_spelled!(Dict{Symbol,Any}(), source)
-    if !isempty(spelled)
-        merge!(ctx.host.spelled, spelled)
-        callee = first(_jax_renamed_callee(source, names, head -> _jax_call_callee(ctx, head)))
-        wholes, returned = _jax_given_wholes!(Dict{Symbol,Vector{Any}}(), source), _AnyTable()
-        for s in keys(spelled)
-            _jax_followed(s, callee, wholes, returned) ? delete!(ctx.host.loose, s) : push!(ctx.host.loose, s)
-        end
-    end
+    _host_note_spelled!(ctx.host.spelled, source)
     # NumPy gets a copy of an array that a record holds where it is written, so the caller lacks
     # each store into one that it may read.
     records = Symbol[n for n in live if haskey(ctx.locals, n) && _host_is_record(ctx.locals[n])]
@@ -1446,6 +1437,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
         v = _PyVal("list(" * v.code * ")", v.T, true)
         listed = true
     end
+    given = haskey(h.spelled, lhs) ? (_host_given_kind(ctx, lhs, v), String(v.code)) : nothing
     name = _host_name!(ctx, lhs)
     v.code in h.viewed ? push!(h.viewed, name) : h.depth == 0 && delete!(h.viewed, name)
     flipped = match(r"^j?np\.transpose\(([A-Za-z_][A-Za-z_0-9]*)\)$", v.code)
@@ -1472,6 +1464,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     !listed && v.code in h.maybe ? push!(h.maybe, name) : delete!(h.maybe, name)
     deep ? push!(h.deep, name) : delete!(h.deep, name)
     owned ? push!(h.safe, name) : delete!(h.safe, name)
+    given === nothing || (h.given[lhs] = given)
     _host_note_holder!(h, name, v)
     source === nothing || _each(m -> m == name || push!(h.apart, (name, String(m))), _py_names(source))
     # `c = pi` is rounded where a call reads it, as `pi` is.
@@ -1704,6 +1697,45 @@ end
 # `ex` as it was written: without the names of `_host_named_arguments`.
 _host_shown(ctx::_JaxContext, ex) = ex isa Symbol ? (haskey(ctx.host.spelled, ex) ? _host_shown(ctx, ctx.host.spelled[ex]) : ex) :
     ex isa Expr && !isempty(ctx.host.spelled) ? Expr(ex.head, Any[_host_shown(ctx, a) for a in ex.args]...) : ex
+# What a function that writes into the argument `s` of a call, whose value is `v`, may do with it:
+# - `:new`, the array and its entries are new, or it is what a function gave: write into it, or a copy;
+# - `:list`, a list written out, `[a, b]`: it has the arrays themselves, so write into those;
+# - `:outer`, it is new and its entries may have other names: write into it, not into them;
+# - `:same`, it is the array of another name: write into that one;
+# - `:unknown`, it may share the array of another name: do not write.
+# What it shares with the names around it is for the analysis of names to find, as far as that sees.
+function _host_given_kind(ctx::_JaxContext, s::Symbol, v::_PyVal)
+    h, ex, code = ctx.host, ctx.host.spelled[s], v.code
+    _any_of(((n, l),) -> n !== s && !_jax_translation_only(l) && l.code == code, collect(ctx.locals)) && return :same
+    occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) && return :new
+    rows = endswith(code, ".copy()") ? chop(code; tail = 7) : code
+    _host_fresh(code) && (startswith(rows, r"\[|list\(") || _host_row_list(h, rows)) &&
+        !occursin(r"(array|_rk_array_rows)\([A-Za-z_][A-Za-z0-9_]*[,)]", code) && return :list
+    new(entries) = !(h.views && _jax_reads_entries(ex)) && _jax_new_array(ex, head -> _jax_call_callee(ctx, head), entries)
+    new(true) ? :new : _host_fresh(code) || new(false) ? :outer : :unknown
+end
+_host_given(h::_HostState, s::Symbol) = haskey(h.given, s) ? h.given[s][1] : :new
+# The arrays that the list `code` has are about to be written: those of the caller are its own then.
+function _host_own_listed!(ctx::_JaxContext, code::AbstractString)
+    found = Set{String}(String(m[1]) for m in eachmatch(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)(?=[,\])])", code))
+    _each(l -> !_jax_translation_only(l) && l.code in found && !(l.code in ctx.host.safe) && _jax_is_array(l.T) &&
+        _host_copying!(ctx.host, l.code, :own), collect(values(ctx.locals)))
+end
+# `s` has the array of another local: make that one an array this frame may write, and give it to `s`.
+function _host_own_same!(ctx::_JaxContext, s::Symbol)
+    h, code = ctx.host, ctx.locals[s].code
+    for (t, l) in collect(ctx.locals)
+        (haskey(h.spelled, t) || _jax_translation_only(l) || !((code, l.code) in h.shares) || !_host_is_numeric_array(l.T)) && continue
+        own = _host_own!(ctx, t; stores = false)
+        _jax_emit!(ctx, code * " = " * own.code)
+        _host_share!(h, code, own.code)
+        push!(h.safe, code)
+        return true
+    end
+    false
+end
+# Whether `ex` reads `a[r]`, which `@views` makes a view.
+_jax_reads_entries(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (ex.head === :ref || _any_of(_jax_reads_entries, ex.args))
 function _host_note_spelled!(spelled, ex)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return spelled
     _jax_names_argument(ex) && (spelled[ex.args[1]] = ex.args[2])
@@ -4048,7 +4080,14 @@ function _host_mutable_argument!(ctx::_JaxContext, f, v::_PyVal, kind::Symbol)
         _jax_translation_only(l) && continue
         l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code ||
             continue
-        s in ctx.host.loose && !(l.code in ctx.host.safe) &&
+        given, deep = _host_given(ctx.host, s), kind in (:deep, :deep_list)
+        if given === :list && deep
+            _host_own_listed!(ctx, ctx.host.given[s][2])
+            _host_check_call!(ctx, s, true)
+            return kind === :deep ? l : _PyVal("list(" * l.code * ")", l.T, true)
+        end
+        given === :new || l.code in (deep ? ctx.host.deep : ctx.host.safe) || (given === :list || given === :outer) && !deep ||
+            given === :same && kind === :own && _host_own_same!(ctx, s) ||
             _jax_error("the helper `", f, "` writes its argument `", _host_shown(ctx, s), "` in place, and it is not known here ",
                        "whether that is a new array (Julia writes the caller's value, which the expression may or may not share): ",
                        "give the array a name, or take a `copy`", _jax_where(ctx))

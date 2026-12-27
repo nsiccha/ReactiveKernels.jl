@@ -1126,6 +1126,20 @@ end
 @traceable range_collected_by_a_helper(x) = begin r = 1:3; t = collects_a_range(r); t + 10r[1] + x[r[1]] end
 @traceable range_collected_twice(x) = begin r = eachindex(x); s = 0.0; for i in 1:2; s += collects_a_range(r) + exchanges_collected(r); end; s + x[r[1]] end
 @traceable range_piped_to_collect(x) = begin r = 1:2:5; w = r |> collect; w[1] = 7; w[1] + 10r[1] + x[1] end
+# What a function writes into without a name for it: a new array, whatever it is made from, a list
+# that is written out, whose entries are the arrays themselves, or the array of another name.
+@traceable second_of_two(a, b = a) = b
+@traceable twice_as_much(q) = 2 .* q
+@traceable scaled_by(q, c) = q .* c
+@traceable not_followed(q) = Base.tail((1.0, q))[1]
+@traceable first_row_as_nine!(rows) = begin rows[1][1] = 9.0; rows[1][2] end
+@traceable new_array_of_a_helper(x) = begin v = zeros(4); first_as_nine!(twice_as_much(v)) + 10v[1] + x[1] end
+@traceable new_array_of_two(x) = begin v = 2 .* x; first_as_nine!(scaled_by(v, sum(v))) + 10v[1] end
+@traceable new_array_of_a_field(x) = begin o = (; v = 2 .* x, s = 1.0); first_as_nine!(twice_as_much(o.v)) + 10o.v[1] end
+@traceable new_array_of_a_row(x) = begin rows = [2 .* x, 3 .* x]; first_as_nine!(twice_as_much(rows[2])) + 10rows[2][1] end
+@traceable written_by_its_default(x) = begin v = 2 .* x; first_as_nine!(second_of_two(v)) + 10v[1] end
+@traceable row_of_a_written_list(x) = begin v = 2 .* x; w = 3 .* x; first_row_as_nine!([v, w]) + 10v[1] + 100w[1] end
+@traceable row_that_is_not_followed(x) = begin v = 2 .* x; first_row_as_nine!([not_followed(v)]) + 10v[1] end
 # A list literal holds the arrays themselves, so a store reaches the other names of each.
 @testset "stores that reach the arrays of a list" begin
     rk_jax_test_cases([host_case(f) for f in (
@@ -1133,7 +1147,9 @@ end
         row_appended, rows_joined, rows_collected, record_put, filled_by_name, sorted_in_rows, sorted_in_rows_by_a_helper,
         written_by_a_local_function, written_by_an_earlier_local_function, written_after_a_scope,
         copied_out_of_a_record, renamed_out_of_a_record, read_out_of_a_record, piped_to_a_copy, piped_to_a_function,
-        range_collected_by_a_helper, range_collected_twice, range_piped_to_collect)])
+        range_collected_by_a_helper, range_collected_twice, range_piped_to_collect,
+        new_array_of_a_helper, new_array_of_two, new_array_of_a_field, new_array_of_a_row, written_by_its_default,
+        row_of_a_written_list, row_that_is_not_followed)])
 end
 
 # `Ref(v)` gives each call of `f` the whole array, as the call before left it. The JAX functions
@@ -1221,6 +1237,17 @@ Base.@kwdef struct HoldsByName; v::Vector{Float64}; s::Float64 = 1.0; end
 @traceable struct_by_keyword(x) = begin v = 2 .* x; o = HoldsByName(; v); first_as_nine!(o.v) + 10v[1] end
 @traceable struct_made_in_a_helper(x) = begin o = HoldsAnArray(2 .* x, 1.0); another_struct_of_it(o) + 10o.v[1] end
 @traceable array_of_a_struct_written(x) = begin v = 2 .* x; o = HoldsAnArray(v, 1.0); v[1] = 9.0; o.v[1] + 10v[2] end
+# A constructor of your own may put them into any field.
+struct HoldsTheOther; v::Vector{Float64}; w::Vector{Float64}; HoldsTheOther(a, b) = new(b, a); end
+@traceable struct_with_its_own_constructor(x) = begin v = 2 .* x; w = 3 .* x; o = HoldsTheOther(v, w); q = o.v; q[1] = 9.0; q[2] + 10w[1] end
+# What a function writes into, where nothing shows which array it is.
+@traceable first_of_all(xs...) = [xs[1]]
+@traceable entry_of_all_arguments(x) = begin v = 2 .* x; first_as_nine!(first_of_all(v)[1]) + 10v[1] end
+@traceable entry_of_a_copied_list(x) = begin v = 2 .* x; w = 3 .* x; rows = [v, w]; first_as_nine!(Vector(rows)[1]) + 10v[1] end
+@traceable entry_put_there(x) = begin v = 2 .* x; rows = [3 .* x, 4 .* x]; rows[1] = not_followed(v); first_as_nine!(rows[1]) + 10v[1] end
+@traceable entry_of_a_splatted_tuple(x) = begin v = 2 .* x; r = (v, 3 .* x); first_as_nine!((r...,)[1]) + 10v[1] end
+@traceable slice_viewed_by_a_macro(x) = begin v = 2 .* x; first_as_nine!(@views not_followed(v)[1:2]) + 10v[1] end
+@traceable field_of_merged_records(x) = begin v = 2 .* x; first_as_nine!(merge((; v = not_followed(v)), (; s = 1.0)).v) + 10v[1] end
 # `jnp.vectorize` gave the local function the numbers of a row, one by one.
 @traceable rows_written_by_a_local_function(x) = begin rows = [2 .* x, 3 .* x]; f = q -> (q[1] = 9.0; q[2]); y = f.(rows); y[1] + 10y[2] end
 @traceable rows_piped_to_a_local_function(x) = begin rows = [2 .* x, 3 .* x]; f = q -> (q[1] = 9.0; q[2]); y = rows .|> f; y[1] + 10y[2] end
@@ -1239,7 +1266,8 @@ Base.@kwdef struct HoldsByName; v::Vector{Float64}; s::Float64 = 1.0; end
         array_with_its_type, array_before_a_return, array_of_either_record, rows_in_a_loop, first_row_of_a_record,
         array_for_a_given_function, piped_to_identity, piped_to_a_view, name_of_a_piped_array, parent_of_a_view, struct_of_an_array,
         struct_from_a_helper, struct_without_a_name, struct_in_a_struct, struct_by_keyword, struct_made_in_a_helper,
-        array_of_a_struct_written, rows_written_by_a_local_function, rows_piped_to_a_local_function,
+        array_of_a_struct_written, struct_with_its_own_constructor, entry_of_all_arguments, entry_of_a_copied_list,
+        entry_put_there, entry_of_a_splatted_tuple, slice_viewed_by_a_macro, field_of_merged_records, rows_written_by_a_local_function, rows_piped_to_a_local_function,
         either_for_the_next_pass, plus_of_a_view, plus_of_a_named_view, plus_in_a_loop, plus_that_a_helper_gives)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, x::V) = begin
         q = $f(x)

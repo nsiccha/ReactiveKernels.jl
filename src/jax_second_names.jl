@@ -989,87 +989,6 @@ function _jax_new_array(ex, callee, entries, known = Returns(false))
         return _jax_new_array(ex.args[2], callee, entries, known)
     known(ex)
 end
-# Functions whose result may be an argument, a part of one or what holds it, which
-# `_jax_names_links` knows.
-const _JAX_FOLLOWED = (view, Base.maybeview, vec, reshape, dropdims, transpose, adjoint, identity, float, real, conj, parent,
-                       tuple, Pair, convert, push!, append!, sizehint!, Base.values, zip, enumerate, pairs, something, coalesce,
-                       ifelse, merge, ntuple, eachrow, eachcol, map, fill, filter, reverse, repeat, copy, collect, vcat)
-const _JAX_FOLLOWED_ENTRIES = (first, last, only, getindex, get, get!)
-# What `ex` gives each name: for a name of a tuple or of a loop, the whole that it is a part of.
-function _jax_given_wholes!(values::Dict{Symbol,Vector{Any}}, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return values
-    if ex.head === :(=) && length(ex.args) == 2 && !Meta.isexpr(ex.args[1], :ref)
-        target, value = ex.args
-        if Meta.isexpr(target, :call)
-            target, value = target.args[1], Expr(:->, Expr(:tuple, target.args[2:end]...), value)
-        end
-        _each(n -> push!(get!(() -> Any[], values, n), value), _jax_binder_names!(Set{Symbol}(), target))
-    end
-    _each(a -> _jax_given_wholes!(values, a), _jax_tuple_items(ex))
-    values
-end
-# Whether the analysis of names knows each array that `ex` may be or, with `entries`, hold: a new
-# one, or one that `_jax_names_links` follows. `values` are those of the names around it.
-function _jax_followed(ex, callee, values::Dict{Symbol,Vector{Any}}, returned, entries::Bool = false, seen = Set{Tuple{Symbol,Bool}}())
-    again(a, entries = entries) = _jax_followed(a, callee, values, returned, entries, seen)
-    if ex isa Symbol
-        (ex, entries) in seen && return true
-        push!(seen, (ex, entries))
-        return _all_of(again, _symbol_get(values, ex, Any[]))
-    end
-    ex isa Expr || return true
-    (ex.head in (:quote, :inert) || isempty(ex.args) || _jax_new_array(ex, callee, entries)) && return true
-    head, args = ex.head, ex.args
-    if head === :ref
-        (Meta.isexpr(args[1], :curly) || !_symbol_haskey(values, args[1]) && callee(args[1]) isa Type) && return _all_of(again, args[2:end])
-        return again(args[1], true)
-    elseif head === :.
-        # The entries of `f.(rows)` are those of `[f(q) for q in rows]`.
-        return Meta.isexpr(args[2], :tuple) ? again(Expr(:call, args[1], args[2].args...), true) : again(args[1], true)
-    elseif head in (:(::), Symbol("'"))
-        return again(args[1])
-    elseif head in (:->, :function)
-        return _all_of(again, _jax_returned_values!(Any[], args[2]))
-    elseif head in (:block, :let, :&&, :||, :kw, :(=))
-        return again(last(args))
-    elseif head in (:if, :elseif)
-        return _all_of(again, args[2:end])
-    elseif head === :macrocall
-        return _symbol_in(_jax_macro_name(ex), _JAX_TRANSPARENT_MACROS) && again(last(args))
-    elseif head in (:tuple, :parameters, :vect, :vcat, :hcat, :row, :comprehension, :generator, :flatten, :filter, :...)
-        return _all_of(again, args)
-    elseif head in (:typed_comprehension, :typed_vcat, :typed_hcat)
-        return _all_of(again, args[2:end])
-    elseif head === :do
-        return again(Expr(:call, args[1].args[1], args[2], args[1].args[2:end]...))
-    elseif head === :call
-        own = Meta.isexpr(args[1], (:->, :function)) ? args[1:1] : args[1] isa Symbol ? _symbol_get(values, args[1], Any[]) : Any[]
-        isempty(own) || !_all_of(v -> Meta.isexpr(v, (:->, :function)), own) || return _all_of(again, own) && _all_of(a -> again(a, true), args[2:end])
-        f = callee(args[1])
-        f === (|>) && length(args) == 3 && return again(Expr(:call, args[3], args[2]))
-        _any_of(g -> g === f, _JAX_FOLLOWED) && return _all_of(again, args[2:end])
-        _any_of(g -> g === f, _JAX_FOLLOWED_ENTRIES) && return _all_of(a -> again(a, true), args[2:end])
-        (f === getfield || f === getproperty) && return length(args) == 3 && args[3] isa Union{QuoteNode,Int} && again(args[2], true)
-        (_jax_builds_record(f) || f isa Type && f <: Union{AbstractDict,AbstractSet,Array} || _any_of(g -> g === f, _JAX_WRAPPERS)) &&
-            return _all_of(again, args[2:end])
-        (f isa _JaxLambda || _jax_has_source(returned, f)) && return _jax_gives_followed(returned, f) && _all_of(a -> again(a, true), args[2:end])
-        return false
-    end
-    # A number, a text or nothing.
-    head in (:string, :comparison, :for, :while) || haskey(_JAX_UPDATING, head)
-end
-# The same of what the function `f` returns, as far as it does not come from its arguments.
-_jax_gives_followed(returned, f) = get!(returned, (f, :followed)) do
-    # A call of itself adds nothing.
-    returned[(f, :followed)] = true
-    sources = f isa _JaxLambda ? Any[(f.body, _jax_lambda_callee(f), false)] :
-        Any[(body, _jax_source_callee(mod, captures), vararg) for (_, body, mod, vararg, captures) in _jax_recorded_sources(f)]
-    _all_of(sources) do (body, callee, vararg)
-        values = _jax_given_wholes!(Dict{Symbol,Vector{Any}}(), body)
-        # `_jax_returned_arguments!` leaves out what a method with `xs...` gives back.
-        _all_of(v -> vararg ? _jax_new_array(v, callee, false) : _jax_followed(v, callee, values, returned), _jax_returned_values!(Any[], body))
-    end
-end
 # Whether every value that `ex` gives the variable `a` is a new array.
 function _jax_only_new(ex, a, callee, entries)
     ex isa Expr || return true
@@ -5548,24 +5467,37 @@ end
 # or convert one, so no statement hands a store on.
 _jax_builds_record(f) = f isa Type && isstructtype(f) &&
     !(f <: Union{AbstractArray,AbstractDict,AbstractSet,Number,AbstractString,Tuple,NamedTuple,Function,Type})
+# Whether `R(a, b)` puts its arguments into the fields in their order, as the constructors that
+# Julia makes do. One that is written, `R(a, b) = new(b, a)`, may put them anywhere.
+function _jax_constructs_in_order(f)
+    n = fieldcount(Base.unwrap_unionall(f))
+    found = Method[m for m in methods(f) if m.nargs == n + 1 && !m.isva]
+    in_order(ex) = Meta.isexpr(ex, :new, n + 1) && _all_of(k -> (a = ex.args[k+1]; a isa Core.SlotNumber && a.id == k + 1), 1:n)
+    !isempty(found) && _all_of(m -> m.line == found[1].line && m.file === found[1].file, found) &&
+        _any_of(m -> !Base.hasgenerator(m) && _any_of(ex -> ex isa Expr && _any_of(in_order, Any[ex; ex.args]), Base.uncompressed_ast(m).code), found)
+end
 function _jax_constructed_links(w, name, f, ex)
-    links, fields = _JaxLink[], Symbol[fieldnames(Base.unwrap_unionall(f))...]
-    # `field`: where the constructor puts `a`, `nothing` where that is not known.
-    function hold!(field, a, k)
-        part = _jax_names_part!(w, a, (:held, k))
-        part === nothing && return
-        push!(links, field === nothing || !_symbol_in(field, fields) ? _JaxLink(name, part, :rows, Any[], nothing, part, false) :
-            _JaxLink(part, name, :field, Any[QuoteNode(field)], Expr(:., name, QuoteNode(field)), name, false, true))
+    links, T = _JaxLink[], Base.unwrap_unionall(f)
+    # Those that may have an array.
+    fields = Symbol[fieldname(T, k) for k in 1:fieldcount(T) if !(fieldtype(T, k) isa Type && fieldtype(T, k) <: Union{Number,AbstractString,Symbol})]
+    # `into`: the fields that the constructor may put `a` into.
+    function hold!(into, a, k)
+        part = _jax_names_part!(w, Meta.isexpr(a, :...) ? a.args[1] : a, (:held, k))
+        part === nothing || _each(into) do field
+            push!(links, Meta.isexpr(a, :...) ? _JaxLink(name, part, :rows, Any[], nothing, part, false) :
+                _JaxLink(part, name, :field, Any[QuoteNode(field)], Expr(:., name, QuoteNode(field)), name, false, true))
+        end
         nothing
     end
-    given, keywords = Any[], Any[]
+    given, keywords, ordered = Any[], Any[], _jax_constructs_in_order(f)
     _each(a -> Meta.isexpr(a, :parameters) ? append!(keywords, a.args) : push!(Meta.isexpr(a, :kw) ? keywords : given, a), ex.args[2:end])
-    each = length(given) == length(fields) && !_any_of(a -> Meta.isexpr(a, :...), given)
+    each = ordered && length(given) == fieldcount(T) && !_any_of(a -> Meta.isexpr(a, :...), given)
     for (k, a) in enumerate(given)
-        hold!(each ? fields[k] : nothing, Meta.isexpr(a, :...) ? a.args[1] : a, k)
+        hold!(each ? Symbol[fieldname(T, k)] : fields, a, k)
     end
     for (k, a) in enumerate(keywords)
-        Meta.isexpr(a, :kw, 2) ? hold!(a.args[1], a.args[2], (:keyword, k)) : hold!(a isa Symbol ? a : nothing, Meta.isexpr(a, :...) ? a.args[1] : a, (:keyword, k))
+        field, value = Meta.isexpr(a, :kw, 2) ? a.args : (a, a)
+        hold!(ordered && field isa Symbol && _symbol_in(field, fields) ? Symbol[field] : fields, value, (:keyword, k))
     end
     links
 end
