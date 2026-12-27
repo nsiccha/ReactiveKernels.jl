@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6
+
+- `jax_source` translates generators and comprehensions in a function built with
+  `compile_helper`, such as `sum(2v for v in x)` and `[v * s for v in x]`. It refused
+  them all. As in an `@kernel`, a filtered comprehension such as `[v for v in x if v > 0]`
+  is still refused: its length depends on the values. Requires ReactiveKernels 0.2.400.
+
 ## 0.1.5
 
 - **Fixed, wrong results.** Re-export modules that apply a function to a

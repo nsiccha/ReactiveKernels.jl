@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.400
+
+- **Added:** `ReactiveKernels.Emission.written_generators(refuse, body, mod)`, for
+  packages that translate kernels. In the code of a function built with
+  `compile_helper`, it writes generators and comprehensions as Julia does, such as
+  `[2x for x in xs]`. ReactiveKernelsCpp 0.1.13 and ReactiveKernelsJAX 0.1.6 use it to
+  export such functions, which they refused.
+
 ## 0.2.399
 
 - **Fixed:** a kernel reads a captured variable that hides another of the same

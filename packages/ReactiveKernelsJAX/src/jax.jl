@@ -3524,11 +3524,13 @@ _jax_oneto_call(ctx::_JaxContext, iter) =
     _jax_iterator_callee(ctx, iter) in (Base.OneTo, Base.OneTo{Int}, Base.oneto)
 # `a:b`, also as a generated body spells it, its callee qualified
 # (`Base.:(:)`): a kernel's loop embedded in another kernel's loop is
-# translated from that body (`_jax_source_call`).
+# translated from that body (`_jax_source_call`). There `2 .* xs` has a qualified
+# operator too, which is no function.
 _jax_colon_call(ctx::_JaxContext, iter, nargs = 2) =
     iter isa Expr && iter.head === :call && length(iter.args) == nargs + 1 &&
     (iter.args[1] === :(:) ||
-     iter.args[1] isa Union{GlobalRef,QuoteNode} && _jax_resolve(ctx, iter.args[1]) === Colon())
+     iter.args[1] isa Union{GlobalRef,QuoteNode} && _broadcast_operator_callee(iter.args[1]) === nothing &&
+     _jax_resolve(ctx, iter.args[1]) === Colon())
 
 # A generator's element and whether its filter keeps it (`nothing` without a
 # filter). Julia evaluates the filter at every element, and the element only
@@ -7437,7 +7439,12 @@ function _jax_lambda_expr(ctx::_JaxContext, ex)
 end
 _jax_expr(ctx::_JaxContext, ::Val{:->}, ex) = _jax_lambda_expr(ctx, ex)
 
-_translation_lambda(args) = Emission.recorded_lambda(_jax_error, args)
+function _translation_lambda(args)
+    lifted = Emission.recorded_lambda(_jax_error, args)
+    lifted === nothing && return nothing
+    lambda, captures, mod = lifted
+    Emission.written_generators(_jax_error, lambda, mod), captures, mod
+end
 
 function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyVal})
     f.write_error === nothing || throw(JAXEmissionError(f.write_error))
@@ -12305,7 +12312,11 @@ _jax_source_call(ctx::_JaxContext, f, args::Vector{_PyVal}, mod, source = _NO_KE
 
 # The parameters, body and captures of a source function, refused in this
 # target's words (`Emission.operation_body`).
-_jax_op_body(f) = Emission.operation_body(_jax_error, f)
+# A function built with `compile_helper` keeps no other source of its generators.
+function _jax_op_body(f)
+    params, body, captures = Emission.operation_body(_jax_error, f)
+    params, Emission.written_generators(_jax_error, body, Emission.record_module(f)), captures
+end
 _translation_op_body(f, source) = Emission.operation_body(_jax_error, f, source)
 const _translate_whole_branch = Emission.translates_whole_branch
 

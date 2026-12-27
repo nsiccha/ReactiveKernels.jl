@@ -62,6 +62,25 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         @test err isa CppEmissionError
         @test occursin("source Julia owns has no generated body", sprint(showerror, err))
     end
+    @testset "the generators of a function built from an expression" begin
+        # As written: without the module of a name, the number of a local and blocks of one statement.
+        plain(ex) = ex
+        plain(ex::GlobalRef) = ex.name
+        plain(ex::Symbol) = Symbol(replace(String(ex), r"^#(.+)#\d+$" => s"\1"))
+        plain(ex::Expr) = Meta.isexpr(ex, :block, 1) ? plain(only(ex.args)) : Expr(ex.head, map(plain, ex.args)...)
+        for def in (:(f(x) = [2v for v in x]), :(f(x) = sum(abs(v) for v in 2 .* x)),
+                    :(f(x) = Float64[v for v in x if v > 0]), :(f(x) = [v * w for v in x, w in 1:2]),
+                    :(f(x) = [v * w for v in x for w in 1:v]), :(f(x) = sum(sum(v * w for w in x) for v in x)),
+                    :(f(x) = begin s = 2.0; [let s = v; s + 1 end + s for v in x] end), :(f(x) = sum(x)))
+            f = getfield(compile_helper(def; mod = @__MODULE__), :target)
+            _, body, _ = operation_body(refuse, f)
+            @test plain(without_line_numbers(written_generators(refuse, body, record_module(f)))) ==
+                  plain(without_line_numbers(def.args[2]))
+        end
+        # A generator over a function that is no record of the expression's stays a call.
+        call = :($(GlobalRef(Base, :Generator))(g, x))
+        @test written_generators(refuse, call, @__MODULE__) == call
+    end
     @testset "stable rewrites ask the target" begin
         p = plan(shifted; have = (:x, :a), want = :y)
         x = p.have[1]
