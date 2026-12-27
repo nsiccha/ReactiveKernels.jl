@@ -391,6 +391,20 @@ end
     @test sum(slope) ≈ (along(1e-5) - along(-1e-5)) / 2e-5 rtol = 1e-5
     @test_throws "you have a method for `$(nameof(f))` of a `Vector{Float32}`" beside_methods(() -> gradient_of(kernel), m, f, () -> Core.eval(m, method))
 end
+# Calls that the gradient writes in another form, each beside a method of the author's that runs in one of the two forms only. These are known to be
+# wrong, and the changelog names them as a limit. The value and the slopes for Julia's: 2.7 and [7, 1, 0] for 1.05 and [1.5, 1, 0], where Julia reads the
+# entry in the view's memory and the gradient `K[2, 1]`; 13.86 and [7.6, 8.2, 8.8] for 1.26 and [0.6, 1.2, 1.8], where the gradient makes `zero(y)` by
+# `zeros`; and 2.64 and [0.8, 2.2, 1.2] for 30.0 and [14, 16, 18], where it reads `y[rows]` one entry after the other.
+const ZEROS_OF_SEVENS = :(Base.zeros(::Type{Float64}, n::Int) = fill(7.0, n))
+@testset "known to be wrong beside a method for `$f`: $line" for (line, f, method) in (
+        ("(y = [1.1, 0.4, 0.6]; K = y .+ y'; view(K, :, 1)[2] * q[1] + q[2])", getindex, ONE_ENTRY),
+        ("(y = [1.1, 0.4, 0.6]; sum((zero(y) .+ q) .* q))", zeros, ZEROS_OF_SEVENS),
+        ("(y = [1.1, 0.4, 0.6]; rows = [2, 1, 3]; s = 0.0; for t in 1:2; s += sum(y[rows] .* q); end; s)", getindex, :(Base.getindex(x::Vector{Float64}, i::Vector{Int}) = [7.0, 8.0, 9.0])))
+    m = a_module()
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    @test_broken beside_methods(() -> verdict(kernel, plain), m, f, () -> Core.eval(m, method)) in (:right, :refused)
+end
 # Beside a method for the first, each of the others gives something else in Julia. All of them have a rule for their slope.
 const RUNS_ANOTHER = [cosh => ("sech(q[1])",), sinh => ("csch(q[1])",), tanh => ("coth(q[1])",), acosh => ("asech(q[1])",), asinh => ("acsch(q[1])",), atanh => ("acoth(q[1] + 1)",),
     asin => ("acsc(q[1] + 1)", "asind(q[1])", "acscd(q[1] + 1)"), acos => ("asec(q[1] + 1)", "acosd(q[1])", "asecd(q[1] + 1)"), atan => ("acot(q[1])", "atand(q[1])", "acotd(q[1])"),
