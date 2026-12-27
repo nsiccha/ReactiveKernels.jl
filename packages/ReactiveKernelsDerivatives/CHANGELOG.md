@@ -57,10 +57,12 @@
   of the cases are below 1.3, 1.7 and 2.0. It was 0.43, 0.53 and 0.81 before, and
   Enzyme's is 0.40, 0.49 and 4.9. That is with Julia 1.10, on a processor that was not noted.
   Another processor gives other numbers, and which of the two is closer depends on the processor
-  and on the Julia version. For the same 3,000 sets of 100 rows, 99 % of the cases are below about
-  1.00 here and 1.73 with Enzyme 0.13.233 on an AMD Ryzen 9 9950X with Julia 1.10.12, about 1.00
-  and 1.03 on that processor with Julia 1.12.7, and about 1.00 and 0.75 on an Intel Ice Lake
-  server with Julia 1.12.7.
+  and on the versions of Julia and Enzyme. For 3,000 other sets of 100 rows, the same ones each
+  time, 99 % of the cases here are below about 1.00 in all five measurements, with Julia 1.10 as
+  with 1.12. With Enzyme 0.13.233 they are below 1.73 on an AMD Ryzen 9 9950X with Julia 1.10.12
+  and 1.03 there with 1.12.7. In the other three Enzyme is the more exact one: 0.85 on that
+  processor and 0.79 on an Intel Ice Lake client processor, both with Julia 1.10.14 and `dogfood`
+  0.13.228, and 0.75 on an Ice Lake server with Julia 1.12.7 and Enzyme 0.13.233.
 - The value beside the gradient can differ from the kernel's own value in the last digits
   where it is a bare `sum(x)`, as in `lp = sum(x)`: it is now added up in the loop over the
   entries, the kernel's own value after that loop. From how many numbers on they can differ,
