@@ -6,6 +6,13 @@
   translate, as `x .* a` and `x ./ a` did, and so does a product with several numbers, as
   `0.5 * x * a`. They stopped with `no recorded source for *`. A vector of integers or a matrix
   times a number is still refused, and so is an integer input as divisor that is not positive.
+- **Fixed, wrong results.** A product or a sum of several numbers is computed from the left, as in
+  Julia, so integers that come first stay integers: `2 * n * x[1]` in an arm of a conditional gave
+  another value where `2n` overflows or is above 2^53. `0.1f0 * n * x[1]`, which Julia starts in
+  single precision, is refused. It was computed in double precision.
+- **Fixed, wrong results.** In a dotted call over a record, `g.(Ref(p), b)`, a function that returns
+  `p.w .* y` with a vector `p.w`, or a field alone, is refused. The text paired the entries of `p.w`
+  with those of `b` where there are equally many, or gave one number for all entries.
 - **Fixed:** in a plate's cell, an integer can stand beside a vector of the cell, as in
   `sum(1 .- v .* v)` or `2 * v`. It stopped with `unaligned ragged inputs`; only `1.0 .- v .* v` worked.
 

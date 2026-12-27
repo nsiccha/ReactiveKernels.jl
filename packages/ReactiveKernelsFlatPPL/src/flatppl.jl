@@ -595,6 +595,7 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     if !broadcast
         value = fold_or_share((g, xs) -> call!(ctx, g, xs), f, args)
         value === nothing || return value
+        args = from_the_left((g, xs) -> call!(ctx, g, xs), f, args)
         is_entrywise(f, args) && return call!(ctx, f, args; broadcast=true)
     end
     if f isa Prepared
@@ -910,6 +911,9 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         end
         return helper!(ctx, f, args)
     end
+    # Lengths that happen to be equal would pair the entries of a whole vector with the cells.
+    broadcast && !ctx.columns && any(is_vector, args) && any(x -> x.mapped, args) &&
+        unsupported("mixed vector and cell call to $f")
     result = scalar!(ctx, f, args; broadcast)
     result isa Tuple && broadcast && unsupported("broadcast of $f, which returns a tuple")
     cell = any(x -> x.mapped, args)
@@ -1230,6 +1234,14 @@ function is_entrywise(f, args)
 end
 is_real_vector(x) = is_vector(x) && x.element === Float64 || is_real_cell_vector(x)
 is_factor(x) = branch_scalar(x) && x.element in (Float64, Int)
+# Julia computes 2 * n * x and 0.1f0 * n * x from the left: the first product is one of integers,
+# or of single precision, whatever comes after it.
+function from_the_left(call, f, args)
+    (f === (*) || f === (+) || f === RK._native_mul) && length(args) > 2 || return args
+    leads(x) = x isa Constant ? x.value isa Real : branch_scalar(x) && x.element === Int
+    k = findfirst(!leads, args)
+    k === nothing || k < 3 ? args : (foldl((a, b) -> call(f, (a, b)), args[1:k-1]), args[k:end]...)
+end
 # A dotted call in an arm protects each entry, as a cell of a plate does.
 function arm_broadcast!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa Closure && return arm_broadcast!(ctx, f.method, dotted_operands(f, args), active)
@@ -1255,6 +1267,7 @@ function branch_call!(ctx, @nospecialize(f), @nospecialize(args), active)
     f isa Closure && return branch_call!(ctx, f.method, operands(f, args), active)
     value = fold_or_share((g, xs) -> branch_call!(ctx, g, xs, active), f, args)
     value === nothing || return value
+    args = from_the_left((g, xs) -> branch_call!(ctx, g, xs, active), f, args)
     is_entrywise(f, args) && return arm_broadcast!(ctx, f, args, active)
     # The entries were computed under the condition of the arm.
     if (f === sum || f === prod) && length(args) == 2 && first(args) isa Union{Function,Closure} && is_vector(last(args))

@@ -6782,6 +6782,26 @@ end
         sum(x * a)
     end
 end
+@kernel integers_first(x::V, n::Int) = y = 2 * n * x
+@kernel integers_first_in_arm(x::V, n::Int) = y = x[1] > 0 ? 2 * n * x : x
+@kernel integers_first_scalar(x::V, n::Int) = y = x[1] > 0 ? 2 * n * x[1] : x[1]
+@kernel single_first(x::V, n::Int) = y = 0.1f0 * n * x
+@kernel single_first_scalar(x::V, n::Int) = y = 0.1f0 * n * x[1]
+@kernel single_twice(x::V, n::Int) = y = 1f30 * 1f30 * x
+struct Scaled
+    w::V
+    s::Float64
+end
+whole_times(p, y) = p.w * y
+whole_dotted(p, y) = p.w .* y
+whole_vector(p, y) = p.w
+whole_number(p, y) = p.s
+whole_sum(p, y) = sum(p.w) * y + p.s
+@kernel record_times(p::Scaled, b::V) = y = whole_times.(Ref(p), b)
+@kernel record_dotted(p::Scaled, b::V) = y = whole_dotted.(Ref(p), b)
+@kernel record_vector(p::Scaled, b::V) = y = whole_vector.(Ref(p), b)
+@kernel record_number(p::Scaled, b::V) = y = whole_number.(Ref(p), b)
+@kernel record_sum(p::Scaled, b::V) = y = whole_sum.(Ref(p), b)
 @kernel over_in_arm(x::V, a::Float64, flag::Bool) = y = flag ? sum(x / a) + sum(log.(x) * a) : x[1] + a
 @kernel integer_beside(cells::Vector{V}, n::Int) = begin
     y = plate(cells) do v
@@ -6848,6 +6868,26 @@ end
     end
     # An integer that divides has to be positive, in the dotted call too.
     @test_throws ArgumentError emit(vector_over_count, (; x=[1.0, 2.0], n=-2))
+    # Julia multiplies from the left. Integers come first as integers, which do not become reals
+    # where they overflow, and single precision is not translated.
+    for k in (integers_first, integers_first_in_arm, integers_first_scalar), n in (3, -5, 0)
+        d = (; x=[1.0, 2.0], n)
+        @test evaluate(emit(k, d), d) == native(k, d)
+    end
+    for k in (integers_first, integers_first_in_arm, integers_first_scalar)
+        @test_throws OverflowError emit(k, (; x=[1.0, 2.0], n=2^62))
+    end
+    for k in (single_first, single_first_scalar, single_twice)
+        @test_throws "arithmetic on the Float32" emit(k, (; x=[1.0, 2.0], n=3))
+    end
+    # A dotted call over a record: its vector is whole in each cell, also where it has as many
+    # entries as there are cells.
+    for b in ([0.7, -0.2], [0.7, -0.2, 3.0]), k in (record_times, record_dotted, record_vector, record_number)
+        @test_throws ArgumentError emit(k, (; p=Scaled([0.4, 1.3], 0.7), b))
+    end
+    let d = (; p=Scaled([0.4, 1.3], 0.7), b=[0.7, -0.2])
+        @test evaluate(emit(record_sum, d), d) ≈ native(record_sum, d)
+    end
     # What Julia refuses, or takes as another product, stays refused.
     @kernel vector_product(x::V, z::V) = y = x * z
     @kernel counts_times(i::Vector{Int}, a::Float64) = y = i * a
