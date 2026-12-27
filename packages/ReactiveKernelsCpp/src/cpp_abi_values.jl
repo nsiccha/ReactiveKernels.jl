@@ -13,6 +13,8 @@ _cpp_abi_is_dense(T) = T isa DataType && T <: Union{LowerTriangular,UpperTriangu
 _cpp_abi_is_range(T) = T <: Union{UnitRange{<:Integer},Base.OneTo{<:Integer}}
 function _cpp_abi_wire_type(T)
     T === Nothing && return Tuple{}
+    # A stepped range crosses as the vector of its elements, in both directions.
+    T === _CppStepRange && return Vector{Int64}
     # A categorical label crosses as its number or text, a column as the
     # vector of its labels (`cpp_labels.jl`).
     (_cpp_label(T) || _cpp_label_column(T)) && return _cpp_label_storage(T)
@@ -81,6 +83,7 @@ function _cpp_abi_encode(ctx, value)
     T = value.T
     _cpp_abi_wire_type(T) === T && return value
     T === Nothing && return _cpp_tuple(_CppValue[])
+    T === _CppStepRange && return _cpp_call(ctx, collect, Any[value])
     _cpp_abi_is_dense(T) && return _CppValue(value.code, Matrix{eltype(T)}, value.owned)
     (_cpp_label(T) || _cpp_label_column(T)) && return _cpp_unlabelled(value)
     if T in _CPP_COMPLEX_TYPES

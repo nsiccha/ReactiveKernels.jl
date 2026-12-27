@@ -21,7 +21,7 @@ function _cpp_zip(ctx, args)
     for a in args
         a isa _CppZip && (push!(parts, a); continue)
         v = _cpp_value(ctx, a)
-        (_cpp_is_vector(v) || v.T <: AbstractUnitRange) && _cpp_zip_part(eltype(v.T)) ||
+        (_cpp_is_vector(v) || _cpp_lazy_range(v.T)) && _cpp_zip_part(eltype(v.T)) ||
             _cpp_error(ctx, "`zip` of a ", v.T, " is not translated yet; of vectors of numbers or tuples ",
                        "and of unit ranges it is")
         push!(parts, _cpp_held_part(ctx, v))
@@ -69,8 +69,8 @@ end
 function _cpp_enumerate_value(ctx, x)
     if !(x isa _CppZip)
         x = _cpp_value(ctx, x)
-        _cpp_is_vector(x) || x.T <: AbstractUnitRange || _cpp_error(ctx, "`enumerate` of a ", x.T,
-            " is not translated yet; of a vector or a unit range it is")
+        _cpp_is_vector(x) || _cpp_lazy_range(x.T) || _cpp_error(ctx, "`enumerate` of a ", x.T,
+            " is not translated yet; of a vector or an integer range it is")
         x = _cpp_held_part(ctx, x)
     end
     _CppZip([_CppValue("rk_cpp::range{1, $(_cpp_zip_length(x))}", UnitRange{Int64}), x])

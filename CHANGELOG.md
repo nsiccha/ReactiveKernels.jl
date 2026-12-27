@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.395
+
+- `jax_source` translates a helper that writes an array it is given and returns the
+  whole array, also where it returns early or passes on what another helper returned:
+  after `v = fill!(out, x)` a later write through `v` or `out` is read through both. It
+  was refused, because the names might share an array. A helper that returns its
+  argument on one path and another array on the other is still refused.
+
 ## 0.2.394
 
 - `Base.vect(a, b)` and `getindex(Float64, a, b)`, the calls that Julia makes of `[a, b]` and

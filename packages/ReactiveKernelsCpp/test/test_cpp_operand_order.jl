@@ -29,7 +29,6 @@ end
 end
 
 const ALIAS = "alias"
-const TUPLE = "tuples containing arrays"
 const WRITTEN = "a later operand both writes entries of that array and assigns its name another array"
 const TARGET = "an expression writes into `a`, and one of its operands assigns `a` another array"
 # Each program with the message that each runtime refuses it with, or `nothing`
@@ -45,7 +44,7 @@ const CASES = [
     (:view_operand,    :(first_plus(view(a, 1:2), (a = ones(n); 1.0))),             nothing,    nothing),
     (:range_operand,   :(r = 1:3; first_plus(r, (r = 5:7; 1.0))),                   nothing,    nothing),
     (:assigned_operand, :(first_plus(a, begin b[1] = (a = ones(n); 3.0); end) + b[1]), nothing, nothing),
-    (:field_operand,   :(s = (p = a, q = 1.0); first_plus(s.p, (s = (p = b, q = 2.0); 1.0))), TUPLE, nothing),
+    (:field_operand,   :(s = (p = a, q = 1.0); first_plus(s.p, (s = (p = b, q = 2.0); 1.0))), nothing, nothing),
     (:object_operand,  :(o = object(a, (a = ones(n); 2.0)); o.total),               nothing,    nothing),
     (:let_of_its_own,  :(first_plus(a, let a = ones(n); a[1] = 3.0; a[1] end)),     nothing,    nothing),
     # A write into the array, before or after its name is assigned.
@@ -57,20 +56,20 @@ const CASES = [
     (:pushed,          :(v = [4.0]; push!(v, (v = [1.0]; 2.0)); v[1]),              "push!",    "push!"),
     # Operands that a loop or product reads later.
     (:dotted,          :(sum(a .* 2.0 .- (a = ones(n); 1.0))),                      nothing,    nothing),
-    (:dotted_arrays,   :(sum(exp.(a .- 4.0) .* 2.0 .+ (a = ones(n); a))),           ALIAS,      nothing),
+    (:dotted_arrays,   :(sum(exp.(a .- 4.0) .* 2.0 .+ (a = ones(n); a))),           nothing,    nothing),
     (:dotted_ref,      :(sum(getindex.(Ref(a), (a = ones(n); [1, 2])))),            nothing,    nothing),
     (:dotted_write,    :(sum(a .* 2.0 .+ (x[1] > 9 ? (a = ones(n); 1.0) : 2.0) .+ (a[1] = 5.0; 1.0))), WRITTEN, nothing),
     (:dotted_view,     :(sum(view(a, [1, 2]) .* 2.0 .+ (a[1] = 5.0; 1.0))),         nothing,    nothing),
     (:dotted_store,    :(b .= a .+ (a = ones(n); 1.0); sum(b)),                     nothing,    nothing),
-    (:dotted_update,   :(c = a; a .+= (a = ones(n); 1.0); sum(a) + 10 * sum(c)),    ALIAS,      nothing),
+    (:dotted_update,   :(c = a; a .+= (a = ones(n); 1.0); sum(a) + 10 * sum(c)),    TARGET,     nothing),
     (:dotted_target,   :(a .+= (a = ones(n); 1.0); sum(a)),                         TARGET,     nothing),
-    (:transposed,      :(a' * (a = ones(n); a)),                                    ALIAS,      nothing),
+    (:transposed,      :(a' * (a = ones(n); a)),                                    nothing,    nothing),
     (:column_view,     :(m = fill(4.0, 3, 3); dot(view(m, :, 1), (m = ones(3, 3); x))), nothing, nothing),
     (:zipped,          :(s = 0.0; for (p, q) in zip(a, (a = ones(n); [2.0, 2.0])); s += p * q; end; s), nothing, nothing),
     (:concatenated,    :(sum([a; (a = ones(n); a)]) + sum([b (b = a; b)])),         ALIAS,      nothing),
     # The elements of a tuple.
-    (:tuple_element,   :(first_field((a, (a = ones(n); 1.0)))),                     TUPLE,      nothing),
-    (:named_tuple,     :(t = (p = a, q = (a = ones(n); 1.0)); t.p[1] + t.q),        TUPLE,      nothing),
+    (:tuple_element,   :(first_field((a, (a = ones(n); 1.0)))),                     nothing,    nothing),
+    (:named_tuple,     :(t = (p = a, q = (a = ones(n); 1.0)); t.p[1] + t.q),        nothing,    nothing),
     (:range_tuple,     :(r = 1:3; t = (r, (r = 5:7; 1.0)); t[1][1] + t[2]),         nothing,    nothing),
     # An index that assigns the name of its array, or of an index before it.
     (:indexed,         :(a[(a = ones(n); 1)]),                                      nothing,    nothing),
@@ -86,8 +85,8 @@ const CASES = [
     (:store_called,    :(p = [1, 2]; a[p[1]] = set_position!(p); a[1] + 10 * a[2]), nothing,    nothing),
     (:store_index,     :(s = 5.0; a[(s = 7.0; 1)] = s; a[1]),                       nothing,    nothing),
     (:store_slice,     :(b[(a = ones(n); 1:3)] = a; b[1]),                          nothing,    nothing),
-    (:store_target,    :(c = a; a[(a = ones(n); 1)] = 7.0; a[1] + 10 * c[1]),       ALIAS,      nothing),
-    (:dotted_slice,    :(c = a; a[1:2] .= (a = ones(n); 7.0); a[1] + 10 * c[1]),    ALIAS,      nothing),
+    (:store_target,    :(c = a; a[(a = ones(n); 1)] = 7.0; a[1] + 10 * c[1]),       TARGET,     nothing),
+    (:dotted_slice,    :(c = a; a[1:2] .= (a = ones(n); 7.0); a[1] + 10 * c[1]),    TARGET,     nothing),
     # Keywords run after the positional arguments, those before the `;` first.
     # Julia reads a positional argument that is a name after all of them.
     (:keywords,        :(k = 1.0; scalar_places(0.0, k = (k = k + 1.0; k); l = (k = 3k; k))), nothing, nothing),

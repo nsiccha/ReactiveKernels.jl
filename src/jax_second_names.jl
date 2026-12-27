@@ -4810,14 +4810,40 @@ function _jax_tracking_body(body, n, flag)
     end
     Expr(:block, track(body), Expr(:tuple, n, flag))
 end
-# The position of the argument, of `count`, that `f` does nothing with but return it; 0 for none.
-_jax_gives_back(returned, f, memo, count) = get!(returned, (f, :gives_back, count)) do
+# The position of the argument, of `count`, that every call of `f` returns, 0 for none:
+# `f` ends with that parameter, or with a call that gives it back, wherever it returns, and
+# never gives its name another value. What `f` stores into the array before that stays in it:
+# the caller has the array as the call left it under both names (`_jax_writeback!`).
+function _jax_gives_back(returned, f, memo, count)
+    key = (f, :gives_back, count)
+    haskey(returned, key) && return returned[key]::Int
+    # A call of itself says nothing about what it returns.
+    returned[key] = 0
+    returned[key] = _jax_given_back(returned, f, memo, count)
+end
+function _jax_given_back(returned, f, memo, count)
     sources = _jax_has_source(returned, f) ? _jax_sources_of(returned, f, memo) : ()
     length(sources) == 1 && last(only(sources)) !== nothing && length(first(only(sources))) == count || return 0
     names, s = only(sources)
     value = _jax_only_statement(s.source)
-    value === nothing && return 0
-    something(findfirst(n -> n === value, names), 0)
+    value isa Symbol && return something(findfirst(n -> n === value, names), 0)
+    # Its own translation may return another array than the one it writes.
+    _jax_default_translation(f) || return 0
+    agreed(values) = (positions = _unique(Int[position(a) for a in values]); length(positions) == 1 ? only(positions) : 0)
+    function position(a)
+        a isa Symbol && return haskey(s.values, a) ? 0 : something(findfirst(n -> n === a, names), 0)
+        # Each arm of an `if` that the function ends with. Without an `else` it may end with `nothing`.
+        Meta.isexpr(a, (:if, :elseif)) && return length(a.args) == 3 ? agreed(@view a.args[2:3]) : 0
+        Meta.isexpr(a, :block) && return agreed(_jax_returned_values!(Any[], a))
+        Meta.isexpr(a, :call) && !_any_of(b -> Meta.isexpr(b, (:parameters, :kw, :...)), a.args) ? through(a) : 0
+    end
+    function through(call)
+        g = _jax_known_head(s, call.args[1])
+        g isa Function && !(g isa _JaxLambda) || return 0
+        k = _jax_gives_back(returned, g, memo, length(call.args) - 1)
+        k == 0 ? 0 : position(call.args[k+1])
+    end
+    agreed(_jax_returned_values!(Any[], s.source))
 end
 # The value of a source that has one statement, `nothing` for another one.
 function _jax_only_statement(value)

@@ -14,7 +14,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
 
 const BOTH = Pair{Symbol,Any}[]      # both runtimes
-const PORTABLE = Pair{Symbol,Any}[]  # the exception runtime refuses a tuple holding arrays
+const PORTABLE = Pair{Symbol,Any}[]
 const EXCEPTIONS = Pair{Symbol,Any}[]  # the portable runtime computes no string
 macro form(list, name, body)
     esc(quote
@@ -283,7 +283,7 @@ end
     (; negative, positive) = split_signs(v)
     vcat(positive, negative)
 end
-@form PORTABLE destructured signs_of(x)
+@form BOTH destructured signs_of(x)
 # `(; a, b) = x` directly in a kernel statement's block, from 0.2.117. Julia's
 # macro hygiene qualified its names as globals of the module, so native
 # preparation failed too (todo 052nxfj). Names in another order than the
@@ -293,7 +293,7 @@ end
     (; high, low) = spread(x)
     [high, low, high - low]
 end
-@form PORTABLE block_destructured begin
+@form BOTH block_destructured begin
     (; positive, negative) = split_signs(x)
     vcat(negative, positive)
 end
@@ -493,7 +493,6 @@ end
         @test_throws "a key of type `Int64` for a `Dict{Float64, Float64}`" cpp_source(
             Refused.other_key; want = :result, runtime)
     end
-    @test_throws "tuples containing arrays" cpp_source(destructured; want = :result, runtime = :exceptions)
     @test_throws "is an error message only, so it cannot be a key or value of a `Dict{String, Int64}`" cpp_source(
         Refused.message_key; want = :result, runtime = :portable)
     @test_throws "is translated by the portable runtime" cpp_source(vector_message; want = :result,
