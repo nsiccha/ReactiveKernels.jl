@@ -44,7 +44,7 @@ does not itself run or authorize a new sampling or benchmarking campaign.
 Run a selected driver in the environment documented beside it. Write newly
 generated receipts and figures to a scratch or output directory rather than
 committing regenerable dumps. The small retained `receipts/` collection is an
-input fixture for `test/test_benchmark_smoke.jl`, including its receipt chains.
+input fixture for `packages/ReactiveKernels/test/test_benchmark_smoke.jl`, including its receipt chains.
 It is not a current performance catalogue. Historical unreferenced dumps were
 removed during the documentation rewrite.
 

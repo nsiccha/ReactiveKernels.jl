@@ -17,6 +17,20 @@ end
 @kernel wgsl_inline_columns(x, table, index) = begin
     y = dropdims(sum(x .* table[index, :]; dims = 1); dims = 1)
 end
+@kernel wgsl_selected_rows(table, index::AbstractVector{Int}) = begin
+    rows = table[index, :]
+    return rows
+end
+@kernel wgsl_checked_rows(x, table, index) = begin
+    rows = wgsl_selected_rows(table, index)
+    y = vec(sum(x .* rows; dims = 2))
+end
+@kernel wgsl_alias_columns(x, table, index) = begin
+    rows = table[index, :]
+    same = identity(rows)
+    products = identity(same .* x)
+    y = sum(products; dims = 1)
+end
 @kernel wgsl_keep_tables(x, table, index) = begin
     rows = table[index, :]
     products = rows .* x
@@ -28,6 +42,10 @@ end
     rows = table[index, :]
     y = sum(rows .* rows; dims = 1)
 end
+@kernel wgsl_squared_alias(table, index) = begin
+    rows = table[index, :]
+    y = sum(rows .* identity(rows); dims = 1)
+end
 
 @noinline gathered_bytes(f::F, inputs) where {F} = @allocated f(inputs...)
 
@@ -37,8 +55,9 @@ end
     shared = (:x, :index)
     inputs(n, k) = (reshape(collect(1.0:n*k), n, k), reshape(collect(2.0:2k+1), 2, k),
                      [mod1(i + 1, 2) for i in 1:n])
-    for (spec, axis) in ((wgsl_rows, 2), (wgsl_columns, 1),
-                         (wgsl_inline_rows, 2), (wgsl_inline_columns, 1))
+    for (spec, axis, flatten) in ((wgsl_rows, 2, true), (wgsl_columns, 1, false),
+                                  (wgsl_inline_rows, 2, false), (wgsl_inline_columns, 1, true),
+                                  (wgsl_checked_rows, 2, true), (wgsl_alias_columns, 1, false))
         p = Procedure(:gathered; inputs = [:x => Matrix{Float64}, :table => Matrix{Float64}, :index => Vector{Int}],
                       outputs = (:y,), body = [Call(:y, KernelCallee(spec; want = :y), (:x, :table, :index))])
         held = prepare_nonallocating(p)
@@ -48,7 +67,7 @@ end
                      (x[1:1, :], table, index), inputs(5, 0), inputs(0, 3))
             a, b, j = args
             expected = sum(a .* b[j, :]; dims = axis)
-            result = spec in (wgsl_rows, wgsl_inline_columns) ? vec(expected) : expected
+            result = flatten ? vec(expected) : expected
             @test native(args...) == result
             @test held(args...) == result
             @test gathered_bytes(held, args) == 0
@@ -70,10 +89,12 @@ end
         end
     end
     x, table, index = inputs(5, 3)
-    squared = wgsl_source(wgsl_squared_rows, table, index)
-    if rk_wgsl_available(squared)
-        got = rk_wgsl_evaluate(squared, (; table, index), 1)
-        @test got["y"] == vec(sum(abs2, table[index, :]; dims = 1))
+    for spec in (wgsl_squared_rows, wgsl_squared_alias)
+        squared = wgsl_source(spec, table, index)
+        if rk_wgsl_available(squared)
+            got = rk_wgsl_evaluate(squared, (; table, index), 1)
+            @test got["y"] == vec(sum(abs2, table[index, :]; dims = 1))
+        end
     end
     kept = wgsl_source(wgsl_keep_tables, x, table, index; shared)
     if rk_wgsl_available(kept)

@@ -3,7 +3,7 @@
 Run the public synthetic recurrence and storage check with:
 
 ```sh
-julia --threads=4 --project=. benchmark/native_position_scheduled_runtime.jl
+julia --threads=4 --project=packages/ReactiveKernels benchmark/native_position_scheduled_runtime.jl
 ```
 
 This exercises `vectorize(...; schedule=NativeScheduling(workers=4,
@@ -46,7 +46,7 @@ not calibrate worker or chunk hints and does not replace whole-operation
 measurement in the first consumer. Private acceptance of the original probe
 is separate evidence; it has not been repeated for this runtime API.
 
-`test/test_native_scheduling.jl` covers owned and borrowed lifetimes, nested
+`packages/ReactiveKernels/test/test_native_scheduling.jl` covers owned and borrowed lifetimes, nested
 outputs, output-to-input alias detachment, independent copies, read-only dense
 lane dispatch, task failure recovery, lazy branches and replicated scalar AD.
 Its Reactant companion test, which checked compiled parity and a retained

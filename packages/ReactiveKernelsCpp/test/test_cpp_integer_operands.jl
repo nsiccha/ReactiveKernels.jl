@@ -7,7 +7,7 @@ module CppIntegerOperandTests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions, LogExpFunctions
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel integer_special(n::Int, m::Int32, x::Float64) = begin
     result = [SpecialFunctions.loggamma(n), SpecialFunctions.loggamma(m + n),

@@ -4,7 +4,7 @@ module CppPositionsTests
 # `prepare`.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
-include("../../../test/fixtures/reductions_along_dimension.jl")
+include("../../ReactiveKernels/test/fixtures/reductions_along_dimension.jl")
 
 @kernel along_position(x::Matrix{Float64}, i::Int64) = begin
     at = argmin(x; dims = 2)[i]

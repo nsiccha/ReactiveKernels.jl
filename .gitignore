@@ -1,6 +1,7 @@
 /Manifest.toml
 /benchmark/brm_hsgp/Manifest.toml
 /packages/Manifest.toml
+/packages/ReactiveKernels/Manifest.toml
 /scratchpad_gist.md
 *.cov
 /docs/build/

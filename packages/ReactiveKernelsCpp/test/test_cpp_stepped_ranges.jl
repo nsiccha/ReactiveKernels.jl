@@ -5,7 +5,7 @@ module CppSteppedRangeTests
 # `ArgumentError`. Every program is compared with the Julia function itself.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, cpp_library
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 

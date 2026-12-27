@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.56
+
+- The log densities of `beta`, `beta_binomial`, `dirichlet` and
+  `lkj_corr_cholesky` now return `-Inf` for nonpositive or NaN shape
+  parameters. Previously a negative shape could give a finite density,
+  produce `NaN` or throw a domain error.
+- Dirichlet keeps positive observations below `floatmin(Float64)`. The
+  two-dimensional LKJ normalizer keeps tiny positive shapes that used to
+  round to zero.
+
 ## 0.1.55
 
 - **Fixed:** the log density of `cauchy`, and of the half-Cauchy prior on a

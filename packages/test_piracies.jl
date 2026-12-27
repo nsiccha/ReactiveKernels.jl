@@ -35,7 +35,7 @@ function check_package(dir, project)
 end
 
 @testset "Type piracy" begin
-    for dir in (dirname(@__DIR__), readdir(@__DIR__; join = true)...)
+    for dir in readdir(@__DIR__; join = true)
         path = joinpath(dir, "Project.toml")
         isfile(path) || continue
         project = TOML.parsefile(path)

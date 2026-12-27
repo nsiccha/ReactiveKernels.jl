@@ -78,13 +78,16 @@ jobs:
           cache-name: julia-cache;tests;${{ matrix.julia-version }}
           include-matrix: false
       - name: Resolve pinned source dependencies
-        run: julia --startup-file=no --project=. deps/source_dependencies.jl
+        run: julia --startup-file=no --project=packages/ReactiveKernels deps/source_dependencies.jl
       - name: Boost's headers, which emitted C++ includes for special functions
         if: runner.os == 'Linux'
         run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet libboost-dev
       - uses: julia-actions/julia-buildpkg@v1
+        with:
+          project: packages/ReactiveKernels
       - uses: julia-actions/julia-runtest@v1
         with:
+          project: packages/ReactiveKernels
           # Coverage instrumentation is exercised on LTS. On Julia 1.12/pre it
           # adds counter allocations to the zero-allocation probe, so use those
           # lanes for the ordinary non-coverage, zero-allocation contract instead.
@@ -118,8 +121,8 @@ jobs:
       # changing the full suite's execution model.
       - name: Precompile and load ReactiveKernels
         run: |
-          julia --startup-file=no --project=. deps/source_dependencies.jl
-          julia --startup-file=no --compiled-modules=yes --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(; strict=true); using ReactiveKernels'
+          julia --startup-file=no --project=packages/ReactiveKernels deps/source_dependencies.jl
+          julia --startup-file=no --compiled-modules=yes --project=packages/ReactiveKernels -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(; strict=true); using ReactiveKernels'
 
   nonallocating-integration:
     runs-on: ubuntu-latest
@@ -132,7 +135,7 @@ jobs:
           version: '1.10'
       - uses: julia-actions/cache@v3
       - name: Test optional MutatingFunctions extension
-        run: julia --startup-file=no test/run_nonallocating_integration.jl
+        run: julia --startup-file=no packages/ReactiveKernels/test/run_nonallocating_integration.jl
 
   example-packages:
     runs-on: ubuntu-latest

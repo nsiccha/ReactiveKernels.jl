@@ -35,7 +35,7 @@ nothing # hide
 The page runs both on one device:
 
 ```@example webgpu
-print(read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "assets", "webgpu-bands.mjs"), String))
+print(read(joinpath(pkgdir(ReactiveKernels), "..", "..", "docs", "src", "assets", "webgpu-bands.mjs"), String))
 ```
 
 For 100,000 curves of 367 numbers, 147 MB, and three percentiles at every time of 1,000 draws, the two shaders took 35 ms this way on an NVIDIA RTX 5060 Ti, and 350 ms through JavaScript. The numbers were the same.

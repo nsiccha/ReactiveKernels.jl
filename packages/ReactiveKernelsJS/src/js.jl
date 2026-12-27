@@ -2024,13 +2024,6 @@ function _js_ir(fn::_JsFn, ci::Core.CodeInfo, nargs::Int, sparams::Core.SimpleVe
 end
 
 # Declare the locals assigned more than once (or in a loop) at the top.
-function _js_static_slot(ir::_JsIR, n)
-    t = ir.ci.slottypes isa Vector ? ir.ci.slottypes[n] : Any
-    t isa Core.Const && return true
-    T = Core.Compiler.widenconst(t)
-    Base.issingletontype(T) || !(T <: Union{Number,Bool,Nothing,String,Vector,Tuple,NamedTuple,UnitRange})
-end
-
 function _js_declare_slots!(ir::_JsIR)
     for n in 1:min(ir.nargs, length(ir.slots))
         v = ir.slots[n]
@@ -3810,7 +3803,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                 item = if result isa _JsTuple
                     _js_settle!(kir, result.items[k], v.name)
                 elseif RT <: Union{Tuple,NamedTuple}
-                    _js_rt(_js_code(mod, result, _JS_ATOM) * "[" * string(k - 1) * "]", fieldtype(RT, k))
+                    _js_function_call(kir, Core.getfield, Any[result, _js_static(k)], fieldtype(RT, k))
                 else
                     # `(a, b) = v` of a vector: entry `k`, as Julia binds it
                     # through `indexed_iterate` and a plate cell reads it

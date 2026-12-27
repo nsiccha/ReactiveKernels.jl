@@ -17,7 +17,7 @@
 # differentiates.  Operands of different element types, all-active operands,
 # and a plain sequence of one inlined copy per operand differentiate.  The
 # last is how ReactiveKernels' native kernel bodies concatenate
-# (`_native_hcat`, `_native_vcat` and `_native_hvcat` in `src/core.jl`).
+# (`_native_hcat`, `_native_vcat` and `_native_hvcat` in `packages/ReactiveKernels/src/core.jl`).
 # Base's generic `cat(...; dims)` differentiates on Julia 1.10.12 / Enzyme
 # 0.13.209 but fails the same way on Julia 1.12.7 / Enzyme 0.13.210.  An
 # `@rkppl` design matrix `hcat(ones(n), x, exp.(a .* x))` hits the Base

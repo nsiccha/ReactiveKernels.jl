@@ -128,7 +128,7 @@ gradient_entries() = [
     cpp_entry(cb_basis; want = :lp, name = :cb_basis, gradient = (:q, :s)),
 ]
 
-const EXPORT = joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export")
+const EXPORT = joinpath(pkgdir(ReactiveKernels), "..", "..", "benchmark", "cpp_export")
 
 # Parse an R/Node result line value: hex floats, integers, logicals, or text.
 parse_value(s) = s == "TRUE" ? true : s == "FALSE" ? false : parse(Float64, s)
@@ -543,8 +543,9 @@ end
                 root = joinpath(dir, "tools")
                 scripts = joinpath(root, "benchmark", "cpp_export")
                 mkpath(scripts)
-                write(joinpath(root, "Project.toml"), "name = \"ReactiveKernels\"\nversion = \"0.0.1\"\n")
-                cp(joinpath(pkgdir(ReactiveKernels), "LICENSE"), joinpath(root, "LICENSE"))
+                core = mkpath(joinpath(root, "packages", "ReactiveKernels"))
+                write(joinpath(core, "Project.toml"), "name = \"ReactiveKernels\"\nversion = \"0.0.1\"\n")
+                cp(joinpath(pkgdir(ReactiveKernels), "..", "..", "LICENSE"), joinpath(root, "LICENSE"))
                 for file in ("export.py", "vendor.py", "tool_inventory.py")
                     cp(joinpath(EXPORT, file), joinpath(scripts, file))
                 end

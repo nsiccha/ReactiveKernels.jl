@@ -5,7 +5,7 @@ module JsPositionsTests
 using ReactiveKernels, Test
 import ReactiveKernelsJS
 using ReactiveKernels: js_source, js_run
-include(joinpath(@__DIR__, "..", "..", "..", "test", "fixtures", "reductions_along_dimension.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "fixtures", "reductions_along_dimension.jl"))
 
 @kernel along_position(x::Matrix{Float64}, i::Int64) = begin
     at = argmin(x; dims = 2)[i]

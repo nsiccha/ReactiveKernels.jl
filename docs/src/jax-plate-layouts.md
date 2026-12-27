@@ -150,7 +150,7 @@ latency; `score_method` names its phase, statistic and objective. With `calls`,
 
 ```@example jax_plate_runtime
 using ReactiveKernels, Markdown # hide
-path = joinpath(pkgdir(ReactiveKernels), "examples", "jax_plate_layout.py") # hide
+path = joinpath(pkgdir(ReactiveKernels), "..", "..", "examples", "jax_plate_layout.py") # hide
 Markdown.parse("```python\n" * read(path, String) * "\n```") # hide
 ```
 

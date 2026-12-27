@@ -6,7 +6,9 @@ Install from a source checkout; this shell command resolves its pinned dependenc
 
 ```sh
 git clone https://github.com/nsiccha/ReactiveKernels.jl.git
-cd ReactiveKernels.jl && julia --project=. deps/source_dependencies.jl
+cd ReactiveKernels.jl
+julia --project=packages/ReactiveKernels deps/source_dependencies.jl
+julia --project=packages/ReactiveKernels
 ```
 
 The prepared function evaluates the affine transformation at the supplied input, scale and offset:
