@@ -36,6 +36,8 @@ mutable struct _CppTakenView
     roots::Set{String}
     source::Any
     current::Bool
+    _CppTakenView(order, copied, roots, source, current) =
+        new(_field(Int, order), _field(Bool, copied), _field(Set{String}, roots), source, _field(Bool, current))
 end
 # What a value may hold: the arrays whose storage it may share, the views it may
 # be or be read from, the C++ names that a read of it goes through, and the
@@ -46,6 +48,9 @@ struct _CppHeld
     taken::Vector{_CppTakenView}
     names::Set{String}
     view::Union{Nothing,_CppTakenView}
+    _CppHeld(storage, taken, names, view) =
+        new(_field(Set{String}, storage), _field(Vector{_CppTakenView}, taken), _field(Set{String}, names),
+            _field(Union{Nothing,_CppTakenView}, view))
 end
 _CppHeld(; storage = Set{String}(), taken = _CppTakenView[], names = Set{String}(), view = nothing) =
     _CppHeld(storage, taken, names, view)
@@ -120,6 +125,8 @@ mutable struct _CppViews
     lost::Vector{_CppTakenView}
     cut::Vector{Tuple{_CppTakenView,Any}}
     assigned::Vector{Tuple{_CppBinding,_CppHeld,Any}}
+    # The copies of an expression's operands (`_cpp_keep!`), which are no views.
+    kept::Vector{_CppTakenView}
 end
 _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,_CppArrayOrigin}(),
     Dict{String,Int}(), Dict{String,_CppHeld}(), Set{String}(),
@@ -127,7 +134,7 @@ _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,_CppArrayOrig
     Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppBinding}}(), Dict{String,Tuple{Any,_CppValue}}(),
     Tuple{_CppTakenView,Set{String}}[], _CppTakenView[], Tuple{_CppTakenView,Any}[],
-    Tuple{_CppBinding,_CppHeld,Any}[])
+    Tuple{_CppBinding,_CppHeld,Any}[], _CppTakenView[])
 
 _cpp_holds_array(T) = _cpp_has_array(T) && !(T <: AbstractUnitRange)
 _cpp_borrows(v::_CppValue) = v.T isa Type && v.owned !== true && _cpp_holds_array(v.T)
@@ -452,6 +459,7 @@ function _cpp_current_entry(ctx, head, index)
     _cpp_call(ctx, getindex, Any[source[1], _cpp_call(ctx, getindex, Any[source[2], i])])
 end
 function _cpp_stale_error(ctx, name, views)
+    any(in(ctx.ownership.views.kept), views) && _cpp_kept_error(ctx)
     shown = name isa Symbol ? "`" * _cpp_authored_name(name) * "`" : "a view"
     any(view -> view.copied, views) && _cpp_error(ctx, shown, " is a view, or holds one, read after a write to ",
         "its parent or its positions; this translation holds a copy of its entries here, which misses the write. ",
@@ -587,7 +595,7 @@ function _cpp_restore_views!(ctx, entry)
         binding.held, binding.latest = held, latest
     end
     for log in (:reads, :lost, :cut, :assigned)
-        resize!(getfield(views, log), getfield(entry, log))
+        _runtime_call(resize!, getfield(views, log), getfield(entry, log))
     end
     # Those of a discarded lowering name locals that no line declares.
     filter!(entry_ -> get(views.made, last(last(entry_)).code, 0) <= entry.order, views.again)
@@ -641,7 +649,7 @@ function _cpp_reach(ctx, before)
     end
     reach
 end
-function _cpp_loop_held(ctx, held, order, reach)
+function _cpp_loop_held(ctx, held::_CppHeld, order, reach)
     made = ctx.ownership.views.made
     function arrays(names)
         outside = Set{Any}()
@@ -651,8 +659,12 @@ function _cpp_loop_held(ctx, held, order, reach)
         end
         _CppLoopArrays(outside, any(name -> get(made, name, 0) > order, names))
     end
-    _CppLoopHeld(arrays(held.storage), unique((view.copied, view.current, arrays(view.roots)) for view in held.taken
-                                              if view.copied || !_cpp_is_portable(ctx)))
+    storage, taken = arrays(held.storage), Tuple{Bool,Bool,_CppLoopArrays}[]
+    for view in held.taken
+        (view.copied || !_cpp_is_portable(ctx)) &&
+            push!(taken, (view.copied, view.current, arrays(view.roots)))
+    end
+    _CppLoopHeld(storage, unique(taken))
 end
 # `left` as a record of the pass that starts from it.
 function _cpp_left_held(ctx, left, run, name)

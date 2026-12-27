@@ -11,7 +11,7 @@ const _HasDevice = Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,Procedure
 @noinline _refuses_list(check::_AuthoredInputCheck{T}, value) where {T} =
     any(k -> isassigned(value, k) && _in_storage(typeof(value[k])), eachindex(value)) ? ProceduresDevice._needs_julias(string("a kernel takes a `", T, "`")) : throw(MethodError(check, (value,)))
 _stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
-    D <: ProceduresDevice.ArrayList ? Vector{Vector{eltype(eltype(D))}} :
+    D <: ProceduresDevice.ArrayList ? Vector{_stands_for(eltype(D))} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
     D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
     D <: NamedTuple && isconcretetype(D) ? NamedTuple{fieldnames(D),Tuple{map(_stands_for, fieldtypes(D))...}} : D
@@ -54,7 +54,7 @@ const _OF_SPECIAL_DATA = "a kernel asks for the type of an array and is bound to
 _holds_special(x) = false
 _holds_special(x::Union{Tuple,NamedTuple}) = any(_holds_special, x)
 _holds_special(x::AbstractArray) = !_is_ordinary(typeof(x))
-_is_ordinary(@nospecialize(T)) = T <: Union{Array,BitArray,AbstractRange} ||
+_is_ordinary(@nospecialize(T)) = T <: Union{Array,BitArray,AbstractRange,ProceduresDevice.Constant} ||
     T <: Union{SubArray,Base.ReshapedArray,PermutedDimsArray} && _is_ordinary(fieldtype(T, :parent))
 # The same for what all slots share. On a graphics card its own arrays are what an `Array` is here.
 _is_special_argument(@nospecialize(T)) = T <: ProceduresDevice.Unstored ? _is_special_argument(T.parameters[3]) : T <: ProceduresDevice.SharedArray && (D = T.parameters[3];
@@ -198,7 +198,7 @@ function _in_arena(f, source, names, mod, captured, known)
         code = _expanded(code.args[2], mod, (Symbol("@simd"),))
         loops > 0 && _lifts(names, code, keys(captures)) && return _InArena(_slot_record(names, code, mod, captures), derivatives)
     end
-    makes = makes || !isempty(derivatives) || _makes_arrays(source) || _calls_fill(source, mod) || _calls_one_of(source)
+    makes = makes || !isempty(derivatives) || _makes_arrays(source, _type_names(source, mod, types, (names..., keys(captured)...))) || _calls_fill(source, mod) || _calls_one_of(source)
     code, captures, calls = rewritten(_plain_macros(source))
     makes || calls || return _without_plans(f)
     _lifts(names, code, keys(captures)) ? _InArena(_slot_record(names, code, mod, captures), derivatives) : nothing
@@ -285,8 +285,8 @@ _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_com
     Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
 _sized_stack(ex) = Meta.isexpr(ex, :call, 2) && _last_name(ex.args[1]) === :stack && Meta.isexpr(ex.args[2], :generator) &&
     all(s -> Meta.isexpr(s, :(=)), ex.args[2].args[2:end])
-_makes_arrays(ex) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex) !== nothing ||
-    ex isa Expr && !(ex.head in (:quote, :inert)) && any(_makes_arrays, ex.args)
+_makes_arrays(ex, types = ()) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex, types) !== nothing ||
+    ex isa Expr && !(ex.head in (:quote, :inert)) && any(a -> _makes_arrays(a, types), ex.args)
 
 # A call that may make an array out of numbers alone, as `(function, arguments...)`
 # for `ProceduresDevice.made`; `nothing` for any other expression. A name decides
@@ -304,8 +304,34 @@ _makes_undefined(ex) = length(ex.args) >= 2 && Meta.isexpr(ex.args[1], :curly) &
     _last_name(ex.args[1].args[1]) in (:Vector, :Matrix, :Array) && _last_name(ex.args[2]) === :undef
 _last_name(f) = f isa Symbol ? f : f isa GlobalRef ? f.name :
     Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : nothing
-_names_number_type(x) = (name = _last_name(x); name isa Symbol && isdefined(Base, name) &&
-    (T = getglobal(Base, name); T isa Type && T <: Number))
+# What may be a type of numbers before the brackets of `Float64[a, b]`: one by its name, also
+# by a name that its module gives it; the type of something, as in `eltype(x)[a, b]`; and a
+# variable of `types`, those that hold a type wherever the code has them (`_type_names`).
+_names_number_type(x, types = ()) = x isa Symbol && x in types || _gives_type(x, types) || _is_number_type(_value_named(x, nothing)) ||
+    (name = _last_name(x); name isa Symbol && isdefined(Base, name) && _is_number_type(getglobal(Base, name)))
+_is_number_type(@nospecialize(T)) = T isa Type && T <: Number
+_gives_type(x, types) = Meta.isexpr(x, :call) && length(x.args) >= 2 && (name = _last_name(x.args[1]);
+    name in (:eltype, :typeof, :promote_type, :promote_typeof, :promote_eltype, :julias_eltype, :julias_type, :julias_promote_typeof) || name in (:float, :real, :widen) && _names_number_type(x.args[2], types))
+_made_call(ex, types) = Meta.isexpr(ex, :ref) && _names_number_type(ex.args[1], types) ? (GlobalRef(Base, :getindex), ex.args...) : _made_call(ex)
+# The names in `code` that stand for a type and nothing else: `given`, which `where` binds,
+# each variable that only ever gets one, as in `T = eltype(x)`, and the types of the module.
+# `arguments` are the variables that have a value before.
+function _type_names(code, mod, given = (), arguments = ())
+    types, others = Set{Symbol}(given), setdiff!(Set{Symbol}(arguments), given)
+    function walk(ex)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return
+        if ex.head === :(=) && ex.args[1] isa Symbol
+            push!(_names_number_type(ex.args[2], types) ? types : others, ex.args[1])
+        elseif ex.head === :ref && ex.args[1] isa Symbol
+            _is_number_type(_value_named(ex.args[1], mod)) && push!(types, ex.args[1])
+        else
+            union!(others, ex.head in (:->, :function) || _runs_later(ex) && ex.head === :(=) ? _parameters(ex.args[1]) : _assigned_by(ex))
+        end
+        foreach(walk, ex.args)
+    end
+    walk(code)
+    setdiff!(types, others)
+end
 # What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
 const _DeviceColumn = Union{Number,ProceduresDevice.DeviceVector{<:Number}}
 for f in (:vcat, :_native_vcat)
@@ -323,7 +349,7 @@ for f in (:hcat, :_native_hcat)
 end
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
-    ProceduresDevice._ranges_only(bc) && ProceduresDevice._holds(arena, Base.promote_op(ProceduresDevice._entry, typeof(bc), typeof(ProceduresDevice._shape(arena, bc)))) ?
+    ProceduresDevice._ranges_only(bc) && ProceduresDevice._holds(arena, Core.Compiler.return_type(ProceduresDevice._entry, Tuple{typeof(bc),typeof(ProceduresDevice._shape(arena, bc))})) ?
         ProceduresDevice._stored(arena, bc) : _native_broadcast_materialize(bc)
 @inline ProceduresDevice.made(::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) = _native_broadcast_materialize(bc)
@@ -386,14 +412,15 @@ end
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
+_device_ast(k) = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
 function _arena_code(k::PreparedKernel, callables, known, may_be_one)
-    ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
+    ast = _device_ast(k)
     # The derivative kernels that the code names stand after the kernel's own callables.
     ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
     callables = (callables..., derivatives...)
     ast = _statements_joined(ast)
     get(known, :asks, false) && (ast = _with_answers(_plain_answers(ast, k.lowered_recipes), nothing))
-    around = _Surroundings(known, length(callables))
+    around = _Surroundings(known, length(callables), _type_names(ast, nothing))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
     _leave!(known, _still_asks(code, nothing, Set{Symbol}(), (;), known))
     callables = (callables..., around.called...)
@@ -428,10 +455,11 @@ _statements_joined(code) = Expr(code.head, code.args[1], Expr(:block,
 const _ARENA = Symbol("#arena")
 _declares_array(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
     (T <: Array || (T <: Union{Tuple,NamedTuple} && any(_declares_array, fieldtypes(T))))
-_array_declaration(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol && _declares_array(ex.args[2])
+_array_declaration(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol && _names_array(ex.args[2], nothing)
 function _array_locals!(found, ex)
     ex isa Expr && ex.head !== :quote || return found
-    ex.head === :local && foreach(d -> _array_declaration(d) && (found[d.args[1]] = d.args[2]), ex.args)
+    # `local y::Vector{Float64}`, and `y::Vector{Float64} = x` in a step of several lines.
+    foreach(d -> _array_declaration(d) && (found[d.args[1]] = d.args[2]), ex.head === :local ? ex.args : ex.head === :(=) ? ex.args[1:1] : ())
     foreach(a -> _array_locals!(found, a), ex.args)
     found
 end
@@ -464,7 +492,7 @@ function _with_arena_locals(ex, types, around)
         return Expr(:call, GlobalRef(@__MODULE__, _gives_julias(ex.args[2:end], around) ? :_call_plainly : :_call_traced), _ARENA,
             _reads_traced(around, traced), ex.args[1], map(go, ex.args[2:end])...)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)
-    made = _made_call(ex)
+    made = _made_call(ex, around.named)
     if made !== nothing
         fills = get(around.known, :told, false) && _last_name(first(made)) in (:_plate_similar_output, :_scan_similar_output)
         return Expr(:call, GlobalRef(ProceduresDevice, fills ? :made_as_told : :made), _ARENA, map(a -> _lifted(go(a), around), made)...)
@@ -476,7 +504,8 @@ function _with_arena_locals(ex, types, around)
             go(a.args[2]), go(a.args[1].args[2])) : a, ex.args)...)
     ex.head === :call && ex.args[1] == GlobalRef(@__MODULE__, :_plate_broadcast_shape) &&
         return Expr(:call, GlobalRef(@__MODULE__, :_shape_in_arena), _ARENA, ex.args[2:end]...)
-    converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, around.mod === nothing ? :_arena_local : :_declared_local), types[name], value)
+    # The kernel's own values have their types as such, and the lines of a step have them as they were written.
+    converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, around.mod === nothing && types[name] isa Type ? :_arena_local : :_declared_local), types[name], value)
     ex.head in _SCOPE_UPDATES && ex.args[1] isa Symbol && haskey(types, ex.args[1]) &&
         (ex = Expr(:(=), ex.args[1], Expr(:call, _scope_update_operator(ex.head), ex.args...)))
     ex.head in (:function, :->) && return Expr(ex.head, ex.args[1], go(ex.args[2]))
@@ -554,14 +583,26 @@ _unchecked_store(ex) = Meta.isexpr(ex, :block) && any(a -> Meta.isexpr(a, :inbou
 # Declared without its entries or its axes, as `Vector` and `Array{Float64}`, or as one of
 # several types.
 @inline _arena_local(D::Union{UnionAll,Union}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) =
-    _takes_device(D, typeof(value)) ? value : convert(D, value)
-@inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
+    _takes_device(D, typeof(value)) ? _as_declared_for(D, value) : convert(D, value)
+@inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = _as_declared_for(Array{T,N}, value)
 @inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.Within{T,N}) where {T,N} = copy(value)
-@inline function _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N}
+@inline _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N} = _new_local(Array{T,N}, value)
+# `reshape(x, m, n)` and `vec(x)` of an array are an array at the same place in Julia: what the
+# code writes into one of the two, the other has too.
+@inline _arena_local(::Type{Array{T,N}}, value::Base.ReshapedArray{T,N,<:ProceduresDevice.StoredArray{T}}) where {T,N} =
+    ProceduresDevice._at_same_place(parent(value), size(value))
+# Julia keeps an array that is of the declared type. Of shared data that are none, as a view or a
+# `BitArray`, it makes a new one.
+@inline _as_declared_for(D, value) = value
+@inline _as_declared_for(D, value::ProceduresDevice.SharedArray{T,N,S}) where {T,N,S} =
+    S <: Union{D,DenseArray,ProceduresDevice.Constant} ? value : _new_local(Array{T,N}, value)
+@inline function _new_local(::Type{Array{T,N}}, value) where {T,N}
     arena = ProceduresDevice._arena(value)
     ProceduresDevice._holds(arena, T) || return copyto!(Array{T,N}(undef, size(value)), value)
     ProceduresDevice.store_all!(ProceduresDevice.allocate(arena, T, size(value)::NTuple{N,Int}), value)
 end
+# `y::Vector{Float64} = 2 .* x` for values that the kernel goes on with.
+@inline _cell_array_as(::Type{D}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList}) where {D} = _arena_local(D, value)
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList{<:AbstractVector{T}}) where {T<:Number} = value
 @inline _arena_local(::Type{Vector{Vector{T}}}, value::ProceduresDevice.ArrayList) where {T<:Number} =
     ProceduresDevice._stored_list(value.arena, T, value)
@@ -605,16 +646,16 @@ ProceduresDevice._function_in(owned::_OwnedFunction) = owned.f
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f
-_device_binding(f::Function) = something(_traced_function(f, IdDict{Any,Any}()), f)
-function _device_binding(k::PreparedKernel)
+_device_binding(f::Function, known = IdDict{Any,Any}()) = something(_traced_function(f, known), f)
+function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _in_arena_or_julia(k, known -> _DeviceKernel(k, known))
+    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), k, known)
 end
-function _device_binding(c::KernelCallee)
+function _device_binding(c::KernelCallee, known = IdDict{Any,Any}())
     k = _device_prepared(c)
-    _in_arena_or_julia(k, known -> _DeviceKernel(k, known), c.prepared)
+    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), c.prepared, known)
 end
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
@@ -642,7 +683,7 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    density = _device_binding(given)
+    density = _device_binding(given, _for_a_derivative())
     # Both would keep their derivatives in the same storage.
     _calls_derivative(density isa ProceduresDevice.OnJulias ? _DeviceKernel(kernel) : density) && throw(Procedures.ProcedureError(
         "a kernel whose gradient is taken inside a method takes a derivative itself; a `DeviceGradient` takes first derivatives only"))

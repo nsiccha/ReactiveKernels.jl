@@ -14,6 +14,64 @@ flagged_outer(x) = flagged(x, Val(false)) + flagged(x, Val(true))
     end
     total
 end
+# The mark that `@simd` leaves at the end of its loop, which generated source writes without
+# the macro: a sum, a loop that copies, one that fills an array, and one in a loop.
+const SIMD_MARK = Expr(:loopinfo, Symbol("julia.simdloop"), nothing)
+for (name, marks) in ((:plain_loops, ()), (:marked_loops, (SIMD_MARK,)))
+    @eval begin
+        @traceable function $(Symbol(name, :_of))(x)
+            total = 0.0
+            for i in 1:length(x)
+                total += x[i]^2
+                $(marks...)
+            end
+            copied = zeros(length(x))
+            for i in 1:length(x)
+                copied[i] = x[i]
+                $(marks...)
+            end
+            filled = zeros(length(x))
+            for i in 1:length(x)
+                filled[i] = total * copied[i]
+                filled[i] += i
+                $(marks...)
+            end
+            for pass in 1:2
+                for i in 1:length(x)
+                    total += filled[i] * x[i]
+                    $(marks...)
+                end
+            end
+            total
+        end
+        @kernel $name(x::Vector{Float64}) = begin
+            y = $(Symbol(name, :_of))(x)
+            z = begin
+                s = 0.0
+                for i in 1:length(x)
+                    s += x[i] * y
+                    $(marks...)
+                end
+                s
+            end
+            return z
+        end
+        # `prepare_data` computes this one with NumPy.
+        @traceable function $(Symbol(name, :_filled))(x)
+            filled = zeros(length(x))
+            for i in 1:length(x)
+                filled[i] = x[i]^2 + i
+                $(marks...)
+            end
+            filled
+        end
+        @kernel $(Symbol(name, :_of_data))(a::Float64, x::Vector{Float64}) = begin
+            y = $(Symbol(name, :_filled))(x)
+            z = a * sum(y)
+            return z
+        end
+    end
+end
 @traceable parity(x, k) = (isodd(k) ? x * x : -x) + (iseven(k) ? x : 0.0)
 checked_log(x) = x > 0 ? log(x) : throw(DomainError(x, "log visited"))
 @traceable between(x) = 0.0 < x < checked_log(x) + 2.0 ? x * x : 0.0
@@ -70,6 +128,29 @@ checked_log(x) = x > 0 ? log(x) : throw(DomainError(x, "log visited"))
         end
     else
         @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+
+@testset "a loop with the mark that `@simd` leaves" begin
+    marked, plain = (jax_source(k; have = (:x,), want = :z) for k in (marked_loops, plain_loops))
+    @test replace(string(marked), "marked_loops" => "plain_loops") == string(plain)
+    marked_data, plain_data = (string(jax_source(k; have = (:a, :x), data = (:x,), want = :z)) for k in (marked_loops_of_data, plain_loops_of_data))
+    @test occursin("def prepare_data(", plain_data) && occursin("loops_filled_np(", plain_data)
+    @test replace(marked_data, "marked_loops" => "plain_loops") == plain_data
+    for x in (Float64[], [0.7], [i / 17 for i in 1:129])
+        value = prepare(marked_loops; want = :z)(x)
+        @test value ≈ prepare(plain_loops; want = :z)(x) rtol = 1e-13
+        if rk_jax_available()
+            got = rk_jax_evaluate(marked, :kernel, (x,); grad = true)
+            @test got.value ≈ value rtol = 1e-13
+            # `total` is `s2 (1 + 2 s2) + 2 s1`, with `s2 = sum(x .^ 2)` and `s1 = sum(i * x[i])`, and `z = sum(x) * total`.
+            s2, s1 = sum(abs2, x), sum(eachindex(x) .* x)
+            slopes = s2 * (1 + 2s2) + 2s1 .+ sum(x) .* ((1 + 4s2) .* 2 .* x .+ 2 .* eachindex(x))
+            @test value ≈ sum(x) * (s2 * (1 + 2s2) + 2s1) rtol = 1e-12
+            @test got.grad ≈ slopes rtol = 1e-12
+        else
+            @test_skip "RK_JAX_PYTHON not set"
+        end
     end
 end
 

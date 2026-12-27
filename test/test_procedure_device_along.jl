@@ -6,6 +6,7 @@ module ProcedureDeviceAlongTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using ReactiveKernels.ProceduresDevice
+using ReactiveKernels.LogExpFunctions: logsumexp
 using Test
 
 const D = ProceduresDevice
@@ -27,7 +28,9 @@ plain(x) = x
         for f in (x -> sum(x; dims = d), x -> prod(x; dims = d), x -> maximum(abs, x; dims = d),
                 x -> minimum(x; dims = d), x -> any(x .> 1.5; dims = d), x -> all(isfinite, x; dims = d),
                 x -> argmin(x; dims = d), x -> argmax(x; dims = d), x -> findmin(x; dims = d), x -> findmax(x; dims = d),
-                x -> x[argmin(x; dims = d)], x -> sum(abs2, x; dims = d, init = 1.0), x -> maximum(x; dims = d, init = 3.5))
+                x -> x[argmin(x; dims = d)], x -> sum(abs2, x; dims = d, init = 1.0), x -> maximum(x; dims = d, init = 3.5),
+                x -> mapreduce(abs2, +, x; dims = d), x -> reduce(max, x; dims = d), x -> count(>(1.5), x; dims = d),
+                x -> extrema(x; dims = d), x -> logsumexp(x; dims = d))
             ndims(x) == 1 && f(x) isa Vector{Int} && continue
             y = into(x)
             found, expected = plain(f(y)), f(x)
@@ -37,6 +40,30 @@ plain(x) = x
             @test bytes_of(f, y) == 0
             fill!(numbers, 0)
         end
+    end
+    # Along two axes, with a number to start at and without one.
+    for x in (ALONG_X, cube), axes in ((1, 2), (2, 1), (1, 3), (3, 2)),
+            f in (x -> sum(x; dims = axes), x -> sum(abs2, x; dims = axes, init = 1.0), x -> maximum(x; dims = axes),
+                x -> mapreduce(abs2, +, x; dims = axes), x -> reduce(max, x; dims = axes, init = 3.5), x -> count(>(1.5), x; dims = axes),
+                x -> extrema(x; dims = axes), x -> sum(view(x, :, 1:2, ntuple(_ -> :, ndims(x) - 2)...); dims = axes))
+        maximum(axes) <= ndims(x) || continue
+        y = into(x)
+        found, expected = plain(f(y)), f(x)
+        @test isequal(found, expected) || found ≈ expected
+        @test bytes_of(f, y) == 0
+        fill!(numbers, 0)
+    end
+    # A running value that is no number. The order of the entries counts for its first half, and
+    # `noted` takes one with an entry only, so two of them are never joined.
+    noted(seen, v) = (seen[1] / 2 + v, seen[2] + 1)
+    for x in (ALONG_X, cube, zeros(2, 0, 3), zeros(0, 3)), axes in (1, 2, (1,), (1, 2), (2, 1), (1, 3), (2, 3), (3, 2), (2, 2))
+        maximum(axes) <= ndims(x) || continue
+        y = into(x)
+        for f in (x -> reduce(noted, x; dims = axes, init = (0.25, 0)), x -> logsumexp(x; dims = axes))
+            @test isequal(plain(f(y)), f(x))
+        end
+        @test status(arena) == 0
+        fill!(numbers, 0)
     end
     # Of a whole array: an integer for a vector, a `CartesianIndex` for a matrix.
     for x in (ALONG_X, cube, [2.0, 0.0, -0.0, 7.0, 7.0]), f in (argmin, argmax, findmin, findmax, x -> x[argmin(x)],

@@ -107,7 +107,7 @@ const _CELL_ROW_DIMENSIONS = (length, size, axes, eachindex, firstindex, lastind
 # The values a call passes: a keyword's value, the entries of a parameter list.
 _cell_call_values(a) = Meta.isexpr(a, :kw, 2) ? (a.args[2],) :
     Meta.isexpr(a, :parameters) ?
-        Tuple(Iterators.flatten(_cell_call_values(b) for b in a.args)) : (a,)
+        _tuple(Iterators.flatten(_cell_call_values(b) for b in a.args)) : (a,)
 
 # How expression `x` of a cell uses the row known under the names `name`:
 # `nothing` when it applies an identity-observing operation to a value that

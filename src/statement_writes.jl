@@ -92,7 +92,8 @@ end
 # The names of `values` that `statement` writes into, on one of its paths, in the
 # order of the writes: through the name itself, a second name (`b = buf`) or a view.
 # `counters` are names known to take one entry when used as indices.
-function _written_values(statement, mod, values, counters = ())
+function _written_values(statement, mod, names, counters = ())
+    values = _symbol_set(names)
     found, scope = Symbol[], _StatementScope()
     union!(scope.counters, counters)
     _follow_writes!(found, statement, mod, values, scope)
@@ -113,11 +114,11 @@ _StatementScope() = _StatementScope(Dict{Symbol,Vector{Symbol}}(), Dict{Symbol,V
                             false, false, false, _StatementScope[])
 _inner_scope(s::_StatementScope; repeated = s.repeated, left = s.left) =
     _StatementScope(copy(s.arrays), copy(s.functions), copy(s.counters), s.dotted, s.views, repeated, left)
-_named_arrays(scope::_StatementScope, values, name) = get(() -> name in values ? Symbol[name] : Symbol[], scope.arrays, name)
+_named_arrays(scope::_StatementScope, values::Set{Symbol}, name) = get(() -> name in values ? Symbol[name] : Symbol[], scope.arrays, name)
 
 # After `parts` of which one has run, or `perhaps` none: a name stands for what any
 # of them left it.
-function _join_scopes!(scope::_StatementScope, values, parts::_StatementScope...; perhaps::Bool)
+function _join_scopes!(scope::_StatementScope, values::Set{Symbol}, parts::_StatementScope...; perhaps::Bool)
     isempty(parts) && return nothing
     before = copy(scope.arrays)
     changed = Set{Symbol}()
@@ -220,7 +221,11 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif head in (:if, :elseif)
         follow(args[1])
         parts = [_inner_scope(scope) for _ in args[2:end]]
-        arrays = union(Symbol[], (follow(a, part) for (a, part) in _zip(args[2:end], parts))...)
+        # In a loop: for a splatted call, the type of the union is not known.
+        arrays = Symbol[]
+        for (a, part) in _zip(args[2:end], parts)
+            union!(arrays, follow(a, part))
+        end
         staying = [part for (a, part) in _zip(args[2:end], parts) if !_leaves(a)]
         _join_scopes!(scope, values, staying...; perhaps = length(args) == 2)
         return arrays
@@ -396,7 +401,11 @@ function _loop_variable!(found, target, range, mod, values, scope)
         end
     elseif Meta.isexpr(range, (:tuple, :vect))
         # Each of some arrays in turn.
-        assign!(target, union(Symbol[], (follow(a) for a in range.args)...))
+        arrays = Symbol[]
+        for a in range.args
+            union!(arrays, follow(a))
+        end
+        assign!(target, arrays)
     else
         # An entry of the range, or what it views (`eachcol(buf)`).
         assign!(target, follow(range))
@@ -576,12 +585,12 @@ function _follow_call!(found, call, block, mod, values, scope)
     f !== nothing && _any_of(g -> g === f, _VIEWING_FUNCTIONS) ? arrays[passed === nothing ? 1 : end] : Symbol[]
 end
 # What `callee` names outside the statement and its values, or `nothing`.
-_called_function(callee, mod, values, scope) =
+_called_function(callee, mod, values::Set{Symbol}, scope) =
     callee isa Symbol && (haskey(scope.arrays, callee) || callee in values) ? nothing : _written_callee(mod, callee)
 _positional_count(call) = _count_of(a -> !Meta.isexpr(a, (:kw, :parameters)), call.args) - 1
 # The positions that a function writes into which is passed as `a`, the first argument
 # of `call`, or `nothing` for another value.
-function _passed_function!(found, a, call, mod, values, scope)
+function _passed_function!(found, a, call, mod, values::Set{Symbol}, scope)
     _is_function_expression(a) && return _follow_function!(found, a, mod, values, scope,
         _entry_ranges(_called_function(call.args[1], mod, values, scope), call, a))
     a isa Symbol && haskey(scope.arrays, a) && return get(scope.functions, a, nothing)

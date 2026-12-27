@@ -23,7 +23,7 @@ function _without_slot_arrays(@nospecialize(T), code)
     held === false && return code
     if held === true && T <: AbstractArray && (T <: Array || !ProceduresDevice._on_heap(T))
         own = T <: Union{Array,ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped,ProceduresDevice.ArrayList} ?
-            GlobalRef(ProceduresDevice, :_as_julias) : Array
+            GlobalRef(ProceduresDevice, :_given_to_julia) : Array
         # Its entries can hold one in a value of another type.
         return :(ProceduresDevice._without_one_of_a_slot($own($code)))
     end
@@ -54,7 +54,7 @@ function _slot_derivative(g::ADValueAndGradientKernel)
     any(r -> r.op isa _PartitionTable, plan(kernel.spec).recipes) && return _JuliaDerivative(g)
     # Enzyme does not go through a comparison with the type of an array.
     _compares(kernel.prepared) === nothing || return _JuliaDerivative(g)
-    density = _device_binding(kernel)
+    density = _device_binding(kernel, _for_a_derivative())
     density isa _DeviceKernel && !_calls_derivative(density) || return _JuliaDerivative(g)
     _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active),g.inputs}(ProceduresDevice.DeviceGradient(density))
 end
@@ -63,8 +63,8 @@ _plain_reverse(backend) = false
 _plain_reverse(backend::DifferentiationInterface.AutoEnzyme{M,A}) where {M,A} =
     backend.mode in (nothing, EnzymeCore.Reverse, EnzymeCore.ReverseWithPrimal) && A <: Union{Nothing,EnzymeCore.Const}
 # Inside a kernel only one that calls a derivative is `OnJulias` (`_slot_form`).
-_calls_derivative(x) = ProceduresDevice._first_within(
-    y -> y isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative,ProceduresDevice.OnJulias} ? true : nothing, x) !== nothing
+_calls_derivative(x) = x isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative,ProceduresDevice.OnJulias} || _calls_derivative(ProceduresDevice.within(x))
+_calls_derivative(xs::Union{Tuple,NamedTuple}) = any(_calls_derivative, xs)
 _device_binding(g::ADDerivativeKernel) = _slot_derivative(g)
 _arena_callable(g::ADDerivativeKernel, recipe, known) = _slot_derivative(g)
 const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
@@ -112,10 +112,20 @@ _slot_form(x, known) = nothing
 _slot_form(g::ADDerivativeKernel, known) = _slot_derivative(g)
 _slot_form(x::Union{Tuple,NamedTuple}, known) = any(y -> _slot_constant(y, known) !== y, x) ? map(y -> _slot_constant(y, known), x) : nothing
 _slot_form(child::_KernelPreparedChild, known) = _form_in(child.kernel, nothing, known)
+# What a child finds out for its own code starts with this from the kernel around it: the
+# sources of the functions, also those that a provider gave, the kernels of the rules, and
+# whether it stands in the density of a gradient. What it asks is its own.
+function _known_within(around)
+    known = IdDict{Any,Any}(:told => get(around, :told, false))
+    for key in (_traceable_source, _traceable_keyword_source, _rule_kernel, _rules_by_type, _MathRule)
+        haskey(around, key) && (known[key] = around[key])
+    end
+    known
+end
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
 function _slot_form(k::PreparedKernel, around)
-    known = IdDict{Any,Any}(:told => get(around, :told, false))
+    known = _known_within(around)
     form = _DeviceKernel(k, known)
     _calls_derivative(form) && return _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known)
     _asks_for_types(k) || (_leave!(around, _left(known)); return nothing)
@@ -124,10 +134,15 @@ function _slot_form(k::PreparedKernel, around)
     asks === nothing ? ProceduresDevice._with_own_results(form, true) : _leave!(around, asks)
 end
 # One with keywords or defaults binds them as in Julia, which a default that asks for a type leaves to it.
+# One that tells a type, as `T = eltype(x)`, gives the one that Julia has.
 function _slot_form(child::_KernelSignatureCallable, known)
-    _leave!(known, _first_found(f -> _default_asks(f) ? f : nothing, child.signature.defaults))
-    form = _form_in(child.target, nothing, known)
-    form === nothing ? nothing : _KernelSignatureCallable(form, child.signature)
+    _leave!(known, _first_found(f -> _default_asks(f, known) ? f : nothing, child.signature.defaults))
+    form, signature = _form_in(child.target, nothing, known), _signature_in_slot(child.signature, known)
+    form === nothing && signature === child.signature ? nothing : _KernelSignatureCallable(something(form, child.target), signature)
+end
+function _signature_in_slot(signature::_KernelCallSignature{P,K,M,Types}, known) where {P,K,M,Types}
+    defaults = map(f -> _default_in_slot(f, known), signature.defaults)
+    defaults === signature.defaults ? signature : _kernel_call_signature(Val(P), Val(K), Val(M), defaults, Types)
 end
 # An operation of a kernel that stands inside an expression of another, called with `n` arguments.
 function _slot_form(op::_KernelSourceOp, n, known)
@@ -158,7 +173,7 @@ _form_in(op::_KernelSourceOp, n, known) = n === nothing ? get(known, (op, nothin
 @inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_PlainBranch,_KernelSignatureCallable}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
-ProceduresDevice.within(f::_InArena) = f.derivatives
+ProceduresDevice.within(f::_InArena) = (f.derivatives..., f.f)
 ProceduresDevice.within(k::_OwnResults) = (k.kernel,)
 ProceduresDevice.within(b::_PlainBranch) = (b.call, b.condition, b.then_arm, b.else_arm)
 ProceduresDevice.within(child::_KernelSignatureCallable) = (child.target,)
@@ -171,7 +186,7 @@ _with_moved(move, f) = f
 _with_moved(move, x::Union{Tuple,NamedTuple}) = map(y -> _with_moved(move, y), x)
 _with_moved(move, x::AbstractArray) = move(x)
 _with_moved(move, k::_WholeKernel) = move(k)
-_with_moved(move, f::_InArena) = _InArena(f.f, _with_moved(move, f.derivatives))
+_with_moved(move, f::_InArena) = _InArena(_with_moved(move, f.f), _with_moved(move, f.derivatives))
 _with_moved(move, b::_PlainBranch) = _PlainBranch(_with_moved(move, ProceduresDevice.within(b))...)
 _with_moved(move, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_moved(move, child.target), child.signature)
 _with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))

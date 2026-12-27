@@ -805,7 +805,7 @@ end
 # Evaluate `parts` in order. A part that is a call gets its own instructions;
 # a read of a name that a later such part can assign takes its value first.
 function _build_parts!(flat, parts)
-    n = length(parts)
+    n = length(parts)::Int
     hoist = Bool[!_build_inline(p) for p in parts]
     stop = something(findlast(hoist), 0)
     after = [Set{Symbol}() for _ in 1:n]

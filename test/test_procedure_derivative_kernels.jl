@@ -917,6 +917,8 @@ end
 @kernel density_of_data(q::V, data) = begin
     lp = (data isa Vector ? 1.0 : 2.0) * sum(abs2, q) + (typeof(data) == typeof(q) ? 1.0 : 3.0) * sum(q)
 end
+@kernel density_with_another(q::V, w::V) = begin; lp = (w isa Vector ? 1.0 : 2.0) * sum(abs2, q) + sum(w); end
+@kernel density_with_a_number(q::V, w::V) = begin; lp = one(typeof(q[1])) * sum(abs2, q) + sum(w); end
 @testset "questions in a density about arrays that are no `Array` in Julia" begin
     gradient_of(k; kw...) = ad_value_and_gradient_kernel(k, AutoEnzyme(); active = :q, want = :lp, kw...)
     for k in (density_of_view, density_of_views, density_of_types)
@@ -929,6 +931,17 @@ end
         q = Q[:, 1]
         @test interpret(p, q) == sum(abs2, q) + 20 * sum(q)
         same_as_julia(p, (Q,), (zeros(3),); named = false, allocates = true)
+    end
+    # What a second array is, and a question that is about a number.
+    for k in (density_with_another, density_with_a_number)
+        g = gradient_of(k)
+        @kernel with_another(q::V, w::V) = begin
+            both = g(q, w)
+            out::Float64 = both[1] + 10 * sum(both[2])
+        end
+        p = method(with_another, [:q => V, :w => V], :out; types = (; out = Float64))
+        @test interpret(p, Q[:, 1], DATA) == sum(abs2, Q[:, 1]) + sum(DATA) + 20 * sum(Q[:, 1])
+        same_as_julia(p, (Q, Shared(DATA)), (zeros(3),); named = false, allocates = k === density_with_another)
     end
     g = gradient_of(density_of_data)
     @kernel with_data(q::V, data) = begin

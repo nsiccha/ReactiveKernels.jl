@@ -1159,7 +1159,7 @@ required_input_names(p::Plan) = _required_input_names(p, p.have)
 # resolved only to a value of the boundary; one naming two is ambiguous.
 _have_alias_index(::Nothing, have, name::Symbol) = nothing
 function _have_alias_index(g::Graph, have, name::Symbol)
-    ids = [canon_id(g, v.id) for v in have]
+    ids = _vector(v -> canon_id(g, v.id), ValueId, have)
     representatives = _alias_representatives(g)
     found = nothing
     for v in values(g.values)

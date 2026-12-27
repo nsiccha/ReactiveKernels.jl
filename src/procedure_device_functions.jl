@@ -5,27 +5,30 @@
 
 # One method of such a function: its signature `S`; how many names it has for its
 # arguments, `N`, negative where the last one is for all that are left; and its code, a
-# function of the arena and the arguments.
-# With `Asks`, code that stays as it is would ask for a type.
-struct _TracedMethod{S,N,F,Asks}
+# function of the arena and the arguments. A provider gives code for just
+# one concrete call C of S, even if S accepts many argument types. With `Asks`, code that
+# stays as it is would ask for a type.
+struct _TracedMethod{S,N,F,C,Asks}
     code::F
 end
-_TracedMethod{S,N}(code::F, asks::Bool = false) where {S,N,F} = _TracedMethod{S,N,F,asks}(code)
-_asks_for_one(::_TracedMethod{S,N,F,Asks}) where {S,N,F,Asks} = Asks
-# `A` are the signatures of all methods of the function.
-struct _TracedFunction{F,A,M<:Tuple}
-    f::F
+_TracedMethod{S,N}(code::F, call = nothing, asks::Bool = false) where {S,N,F} = _TracedMethod{S,N,F,call,asks}(code)
+_asks_for_one(::_TracedMethod{S,N,F,C,Asks}) where {S,N,F,C,Asks} = Asks
+# `A` are the signatures of all methods of the function `F`, and `f` is that function as
+# plain data.
+struct _TracedFunction{F,A,M<:Tuple,G}
+    f::G
     methods::M
 end
 ProceduresDevice._has_code(::Type{<:_TracedFunction}) = true
-_TracedFunction(f, methods, signatures) = _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods)}(f, methods)
+_TracedFunction(f, methods, signatures) = (plain = _without_plans(f); _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods),typeof(plain)}(plain, methods))
 
 # What the code that `_with_arena_locals` goes through may call: the module that gives its
 # names their values, the functions looked at before, and those that this code calls. It
 # reads them as the last of a kernel's callables, or by a name of its own. `scope` are the
 # variables that the code can read at a place, `types` those of them that hold a type,
 # `unsure` those that may have no value yet where something reads them, and `changing`
-# those that can get another value later.
+# those that can get another value later. `named` are the names that stand for a type
+# wherever the code has them, also those of the module.
 struct _Surroundings
     mod::Union{Module,Nothing}
     known::IdDict{Any,Any}
@@ -35,6 +38,7 @@ struct _Surroundings
     types::_ConstructorNames
     unsure::Set{Symbol}
     changing::Set{Symbol}
+    named::Set{Symbol}
 end
 # The names that some code may read before it gives them a value, where `scope` are those
 # that it has from outside. A function in it reads those that are not its own.
@@ -90,10 +94,11 @@ function _names_from_outside(ex::Expr)
 end
 # For a kernel's own code, which reads the functions as the callables after `before`; for
 # the code of a function with these arguments; and for code in it that has a scope.
-_Surroundings(known, before::Int) = _Surroundings(nothing, known, Any[], before, Set{Symbol}(), (), Set{Symbol}(), Set{Symbol}())
+_Surroundings(known, before::Int, named) = _Surroundings(nothing, known, Any[], before, Set{Symbol}(), (), Set{Symbol}(), Set{Symbol}(), named)
 _Surroundings(mod, known, code, arguments, types) =
     _Surroundings(mod, known, Any[], nothing, union!(Set{Symbol}(arguments), _locals(code, true)), types, setdiff!(_read_first(code, mod, arguments), arguments),
-        Set{Symbol}(name for (name, times) in _times_given!(Dict{Symbol,Int}(name => 1 for name in arguments), code) if times > 1))
+        Set{Symbol}(name for (name, times) in _times_given!(Dict{Symbol,Int}(name => 1 for name in arguments), code) if times > 1),
+        _type_names(code, mod, types, arguments))
 function _within(a::_Surroundings, ex)
     a.mod === nothing && return a
     unsure = setdiff(a.unsure, _binds(ex))
@@ -103,7 +108,7 @@ function _within(a::_Surroundings, ex)
         own = setdiff!(union!(_names_in(code).mentioned, keys(_names_in(code).assigned)), a.scope)
         unsure = union!(setdiff!(unsure, own), intersect!(own, setdiff!(_read_first(code, a.mod, a.scope), _binds(ex))))
     end
-    _Surroundings(a.mod, a.known, a.called, a.before, union!(copy(a.scope), _bound_by(ex), (_locals(x, true) for x in ex.args)...), a.types, unsure, a.changing)
+    _Surroundings(a.mod, a.known, a.called, a.before, union!(copy(a.scope), _bound_by(ex), (_locals(x, true) for x in ex.args)...), a.types, unsure, a.changing, a.named)
 end
 _traced_name(k) = Symbol("#traced", k)
 function _reads_traced(around::_Surroundings, t)
@@ -360,16 +365,140 @@ function _sources_of(@nospecialize(f), known, register = _traceable_source)
                 body = Expr(:block, (d.args[2] for d in record.source[7] if Meta.isexpr(d, :kw, 2))..., body)
             end
             given = parameters isa NamedTuple ? collect(Symbol, keys(parameters)) : Symbol[]
-            body = _plain_macros(body)
             result = findfirst(r -> r.source[4] == signature && is_now(r), results)
-            read = _read_source(body, mod, names, given, signature)
-            push!(found, (; names, body, mod, signature, given, more, result = result === nothing ? nothing : results[result].source[2], read))
+            push!(found, _device_source(names, body, mod, signature, given, more, result === nothing ? nothing : results[result].source[2]))
         end
         (; methods = found, signatures = Any[m.sig for m in all_methods])
     end
 end
 _with_keywords(@nospecialize(f), known) = _sources_of(f, known, _traceable_keyword_source).methods
 _all_methods(@nospecialize(f), known) = Any[_sources_of(f, known).methods; _with_keywords(f, known)]
+function _device_source(names, body, mod, signature, given, more, result, call = nothing)
+    body = _plain_macros(body)
+    read = _read_source(body, mod, names, given, signature)
+    (; names, body, mod, signature, given, more, result, read, call)
+end
+
+# Only a source emitter asks providers. Resolve them before building the arena
+# code: a provider needs the types at a call, which the declaration of even a
+# single-method function such as f(x) need not say. The generated dispatch
+# below then reads only this preparation's code, never the mutable registry.
+function _device_source_callees(p, externals)
+    empty = Base.@lock _SOURCE_PROVIDERS_LOCK isempty(_SOURCE_PROVIDERS)
+    empty && return ProceduresDevice.device_callees(p; externals)
+    ProceduresDevice._device_callees((c, calls) -> _device_source_callee(c, calls, externals), p)
+end
+function _device_source_callee(c::Procedures.Mapped, calls, externals)
+    inner = [Any[m && isconcretetype(T) ? Procedures._slice_type(T) : T for (m, T) in zip(c.mapped, types)] for types in calls]
+    Procedures.MappedFunction(_device_source_callee(c.callee, inner, externals), c.mapped)
+end
+function _device_source_callee(c, calls, externals)
+    f = c isa KernelCallee ? c : Procedures.callable(c, externals)
+    f isa KernelSpec && (f = KernelCallee(f))
+    f isa Union{Function,PreparedKernel,KernelCallee} || return ProceduresDevice.device_callee(c, externals)
+    known, seen = IdDict{Any,Any}(), Set{Type}()
+    if f isa Function
+        for types in calls
+            _device_source_call!(known, seen, typeof(f), types)
+        end
+    else
+        _device_source_kernel!(known, seen, f isa KernelCallee ? _device_prepared(f) : f, calls)
+    end
+    _device_binding(f, known)
+end
+function _device_source_kernel!(known, seen, k::PreparedKernel, calls)
+    # The type of a call names a derivative rule, but not the plan of its loops.
+    foreach(f -> f isa _MathRule && (_rules_by_type(known)[typeof(f)] = f), k.callables)
+    native = _native_generated_function(_compile_as_written(_device_ast(k)))
+    GC.@preserve native for types in calls
+        signature = Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
+            (typeof(native), typeof(k.constants), typeof(k.callables), types...))
+        _device_source_calls!(known, seen, signature)
+    end
+end
+_rules_by_type(known) = get!(() -> IdDict{Any,Any}(), known, _rules_by_type)
+
+# Read the calls before Julia inlines them. In particular a loop body is
+# visible even when the example input is empty. Follow only code that the
+# arena translator itself can rewrite.
+function _device_source_calls!(known, seen, signature; supplied = false)
+    entries = _code_typed_by_type(signature; optimize = false)
+    length(entries) == 1 || return
+    code = first(only(entries))
+    code isa Core.CodeInfo || return
+    for (i, stmt) in pairs(code.code)
+        ex = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
+        Meta.isexpr(ex, :call) || continue
+        inferred(x) = Core.Compiler.widenconst(_pr_ir_value(code, x))
+        callee = _pr_ir_value(code, first(ex.args))
+        F = Core.Compiler.widenconst(callee)
+        if F isa DataType && F <: _MathRule
+            rule = callee isa Core.Const ? callee.val : get(_rules_by_type(known), F, nothing)
+            types = Any[inferred(x) for x in @view ex.args[2:end]]
+            known_types = all(T -> T isa Type && isconcretetype(T), types)
+            if rule !== nothing && known_types && !(Tuple{F,types...} in seen)
+                push!(seen, Tuple{F,types...})
+                _device_source_kernel!(known, seen, _rule_kernel(rule, known), (types,))
+            end
+            continue
+        end
+        F isa DataType && F <: Function && (F <: _KernelSource || !_ours_or_julias(parentmodule(F))) || continue
+        makes = supplied && inferred(Core.SSAValue(i)) <: Array
+        _device_source_call!(known, seen, F, Any[inferred(x) for x in @view ex.args[2:end]], makes)
+    end
+end
+# A package may spell an allocation in its supplied body through a dispatcher,
+# e.g. make(::Val{:vector}, x, n) = fill(x, n). Accept only a direct call of a
+# known constructor with the wrapper's arguments or numbers. The call still
+# evaluates every argument of the wrapper once, including the dispatch tags.
+function _forwarded_allocation(f, types)
+    source = _lowered_source(f, types)
+    source isa Tuple || return nothing
+    names, body, mod, trailing = source
+    trailing === nothing && Meta.isexpr(body, :call) || return nothing
+    maker = first(body.args)
+    maker in (fill, zeros, ones) || return nothing
+    args = @view body.args[2:end]
+    all(a -> a isa Number || a isa Symbol && a in names, args) || return nothing
+    (names, Expr(:call, GlobalRef(Base, nameof(maker)), args...), mod)
+end
+function _device_source_call!(known, seen, F, types, makes = false)
+    all(T -> T isa Type && isconcretetype(T), types) || return
+    call = Tuple{F,types...}
+    call in seen && return
+    push!(seen, call)
+    F <: _KernelSource && return _device_source_calls!(known, seen, call)
+    Base.issingletontype(F) && !_ours_or_julias(parentmodule(F)) || return
+    f = F.instance
+    selected = Base._which(call)
+    selected === nothing && return
+    signature = selected.method.sig
+    sources = _sources_of(f, known)
+    recorded = findfirst(m -> m.signature == signature && m.call === nothing, sources.methods)
+    if recorded === nothing
+        source = _provided_source(f, types)
+        source === nothing && makes && (source = _forwarded_allocation(f, types))
+        # A source with keyword formals needs a keyword sorter, which the
+        # arena translator does not build.
+        source !== nothing && length(source) == 3 || return
+        m = _device_source(source..., signature, Symbol[], false, nothing, call)
+        isempty(sources.signatures) && append!(sources.signatures, (method.sig for method in methods(f)))
+        push!(sources.methods, m)
+    else
+        m = sources.methods[recorded]
+    end
+    any(u -> first(u) isa Function && !_ours_or_julias(parentmodule(first(u))), m.read.uses) || return
+    # A provider may spell a nested call differently from the native method.
+    # A recursive group has no arena code.
+    isempty(_circle(f, known)) || return
+    if recorded === nothing
+        body = _helper_record(m.names, _native_body(m), m.mod, (;))
+        GC.@preserve body _device_source_calls!(known, seen, Tuple{typeof(body),types...}; supplied = true)
+    else
+        _device_source_calls!(known, seen, call)
+    end
+end
+
 # The functions that the source of `f` names, and those that theirs do; and those of them
 # that come back to `f`.
 function _reached(@nospecialize(f), known, methods_of = (g, known) -> _sources_of(g, known).methods)
@@ -385,13 +514,13 @@ _circle(@nospecialize(f), known) = (reached = _reached(f, known); f in reached ?
 _calls_julias(m, known) = m.read.julias || any(use -> _needs_julias(use..., known), m.read.uses)
 _calls_traced(m, known) = any(((g, _),) -> g isa Function && !_ours_or_julias(_module_of(g)) && _traced(g, known) !== nothing, m.read.uses)
 # Whether a method makes arrays or declares some.
-_wants_code(m, body = _native_body(m)) = _names_array(m.result, m.mod) || _makes_arrays(body) || _calls_fill(body, m.mod) || _calls_one_of(body) || _takes_julias(body, m.mod) || _only_julias(m.signature)
+_wants_code(m, body = _native_body(m)) = _names_array(m.result, m.mod) || _makes_arrays(body, _type_names(body, m.mod, m.given, m.names)) || _calls_fill(body, m.mod) || _calls_one_of(body) || _takes_julias(body, m.mod) || _only_julias(m.signature)
 _native_body(m) = _kernel_native_body(m.body, m.mod, Set{Symbol}([collect(Symbol, m.names); m.given]))
 # In place of the code of a method that asks for a type and has no code for the arena: with an
 # array of one it needs Julia's own.
 struct _AsksFor{Entries} end
 _name_count(m) = m.more ? -length(m.names) : length(m.names)
-_asking_method(m, level) = (asks = _AsksFor{level == 1}(); _TracedMethod{m.signature,_name_count(m)}(asks))
+_asking_method(m, level) = (asks = _AsksFor{level == 1}(); _TracedMethod{m.signature,_name_count(m)}(asks, m.call))
 # What a method asks where its code stays as it is: 0 nothing, 1 the type of the entries of an
 # array, 2 more. And with all marked functions that it reaches.
 _own_level(m, body = _native_body(m)) = _method_left(m, body, _type_variables!(Any[], m.signature)) || any(((g, _),) -> _takes_both(g), m.read.uses) ? 2 : Int(_method_asks(m, body))
@@ -454,7 +583,7 @@ function _traced_method(m, known)
     around = _Surroundings(mod, known, body, (arguments..., given...), Tuple(given))
     code = _with_arena_locals(body, _declared_within(Dict{Symbol,Any}(), body, mod), around)
     _still_asks(code, mod, Set{Symbol}((arguments..., given...)), (;), known) === nothing || return _asking_method(m, 2)
-    asks || _wants_code(m, body) || !isempty(around.called) || return nothing
+    m.call !== nothing || asks || _wants_code(m, body) || !isempty(around.called) || return nothing
     # What `where` binds comes as a type of its own, so that Julia knows it in the code.
     mentioned = _kernel_mentioned_names!(Set{Symbol}(), code)
     lets = Any[Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, :_helper_value), held(name))) for name in given if name in mentioned]
@@ -462,7 +591,7 @@ function _traced_method(m, known)
     bindings = _traced_bindings(around)
     _lifts(arguments, code, keys(bindings)) || return without_code()
     code = _slot_record(arguments, code, mod, bindings)
-    _TracedMethod{m.signature,_name_count(m)}(code, _level(m, known) == 2)
+    _TracedMethod{m.signature,_name_count(m)}(code, m.call, _level(m, known) == 2)
 end
 # Whether a kernel that stands in the code of a function asks something that has another answer
 # in a slot. It has no form of its own there, as it has in the code of a kernel.
@@ -520,8 +649,9 @@ _cannot_take(@nospecialize(F), arguments, why = ": mark it `@traceable`, without
 # call with the arena's arrays that reaches another one would give another value. Of a
 # function without any code, only a call that reaches none is stopped.
 @inline @generated function _method_called(t::_TracedFunction{F,A,M}, arguments::Vararg{Any,N}) where {F,A,M,N}
-    S = _signature_called(fieldtypes(A), Tuple{F,map(_stands_for, arguments)...})
-    k = findfirst(m -> m.parameters[1] == S, fieldtypes(M))
+    called = Tuple{F,map(_stands_for, arguments)...}
+    S = _signature_called(fieldtypes(A), called)
+    k = findfirst(m -> m.parameters[1] == S && m.parameters[4] in (nothing, called), fieldtypes(M))
     k === nothing || return :(getfield(t.methods, $k))
     reached = _signature_called(fieldtypes(A), Tuple{F,arguments...})
     (reached == S || reached !== nothing && isempty(fieldtypes(M))) && return nothing
@@ -535,7 +665,8 @@ end
     _cannot_take(F, arguments, " with a function or a type that is for a `Vector`: declare its arrays as `AbstractVector`")
 # What `where` binds, from the record of that method. (Written as a parameter of a type, a
 # signature can lose it.)
-@inline @generated _type_arguments(f::F, ::_TracedMethod, arguments::Vararg{Any,N}) where {F,N} =
+@inline _type_arguments(f, ::_TracedMethod, arguments...) = ()
+@inline @generated _type_arguments(f::F, ::_TracedMethod{S,K,B,nothing}, arguments::Vararg{Any,N}) where {F,S,K,B,N} =
     :(map(Val, Tuple($(Expr(:call, GlobalRef(@__MODULE__, :_traceable_source), F, map(_stands_for, arguments)...))[5])))
 @inline _formals(::_TracedMethod{S,N}, arguments::Tuple) where {S,N} =
     N >= 0 ? arguments : (ntuple(k -> arguments[k], Val(-1 - N))..., ntuple(k -> arguments[k-1-N], Val(length(arguments) + 1 + N)))
@@ -574,6 +705,6 @@ function _names_array(T, mod)
     T isa Type && return _is_julias_array(T)
     Meta.isexpr(T, :curly) && return _names_array(T.args[1], mod) ||
         _last_name(T.args[1]) in (:Tuple, :NamedTuple, :Union) && any(a -> _names_array(a, mod), T.args[2:end])
-    (T isa Symbol || T isa GlobalRef || Meta.isexpr(T, :.)) && mod !== nothing || return false
-    _is_julias_array(_kernel_resolve_binding(mod, T))
+    T isa GlobalRef || (T isa Symbol || Meta.isexpr(T, :.)) && mod !== nothing || return false
+    _is_julias_array(_kernel_resolve_binding(T isa GlobalRef ? T.mod : mod, T))
 end

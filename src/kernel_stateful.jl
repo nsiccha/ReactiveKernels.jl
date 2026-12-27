@@ -246,9 +246,9 @@ function _kernel_capture_child(name::Symbol, child::KernelSpec)
     # builds of one child, and with it these tuples' types.
     _ChildSnapshot(
         name,
-        Tuple(g.values[id] for id in sort!(collect(keys(g.values)))),
+        _tuple(g.values[id] for id in sort!(collect(keys(g.values)))),
         Tuple(g.recipes),
-        Tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
+        _tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
         Tuple(k => v for (k, v) in g.aliases),
         Tuple(g.checks),
         Tuple(sort!(collect(g.definitions.assigned))),
@@ -1566,7 +1566,7 @@ every call for the same object, names and endpoint.
 """
 Base.@nospecializeinfer function _kernel_object_value_endpoint(@nospecialize(object),
         names::Tuple{Vararg{Symbol}}, endpoint::Symbol)
-    key = (object, names, endpoint)
+    key = _untyped((object, names, endpoint))
     spec = @lock _KERNEL_OBJECT_VALUE_ENDPOINTS_LOCK get(_KERNEL_OBJECT_VALUE_ENDPOINTS, key, nothing)
     spec === nothing || return spec::KernelSpec
     spec = _kernel_object_value_extract(object, names, endpoint)

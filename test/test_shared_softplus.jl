@@ -777,7 +777,10 @@ end
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     ad = prepare_ad(called, backend, ls, x; active = :ls)
     value, gradient = ad_value_and_gradient(ad, ls, x)
-    @test value == called(ls, x)
+    # The cells are summed under `@simd`, which leaves the order of the additions
+    # to the compiler. The gradient's loop is compiled separately, and on Julia
+    # 1.13 with AVX-512 its sum differs from the plain call's in the last digit.
+    @test value ≈ called(ls, x) rtol = 1e-14
     @test only(gradient) ≈ sum(xi -> -2 * abs2(xi * r) / (1 + abs2(xi * r)), x) rtol = 1e-12
 end
 

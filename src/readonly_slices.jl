@@ -592,8 +592,8 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_boun
         declared = _assigned_type(only(q.outputs))
         viewed <: declared || (_readonly_keeps_copy(q, "its declared type would convert a " *
             "view back to a copy"; declared, viewed); continue)
-        readers = [reader for reader in inner.recipes
-                   if _any_of(v -> canon_id(cell_graph, v.id) == slice, reader.inputs)]
+        readers = Recipe[reader for reader in inner.recipes
+                         if _any_of(v -> canon_id(cell_graph, v.id) == slice, reader.inputs)]
         isempty(readers) && continue
         refusal = nothing
         memo = _ReadOnlyMemo()

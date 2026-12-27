@@ -21,6 +21,7 @@ end
 @inline _as_julias(x::Union{DeviceArray,Wrapped}) = Array(x)
 @inline _as_julias(x::Array{T}) where {T} = T <: Union{Wrapped,Array} || _has_arena(T) ? map(_as_julias, x) : x
 @inline _as_julias(x::ArrayList) = Vector{_entry_type(x)}[Array(_read(x, k)) for k in 1:length(x)]
+@inline _as_julias(x::ArrayList{<:ArrayList}) = [_as_julias(_read(x, k)) for k in 1:length(x)]
 @inline _as_julias(x::Several) = _entries((_, y) -> _as_julias(y), nothing, x)
 
 """
@@ -190,7 +191,7 @@ function _in_julia(@nospecialize(T), bits::Bool)
     if T <: SharedArray
         # On a processor the data are what Julia has. Elsewhere they are an `Array` that has moved (`OnlyArrays`).
         D = T.parameters[3]
-        D <: Array || !_names_ours(D) && _on_processor_only(T.parameters[4]) && return D
+        (D <: Array || !_names_ours(D) && _on_processor_only(T.parameters[4])) && return D
     end
     T <: Unstored && T.parameters[3] <: Union{DeviceArray,Part} && return _source_in_julia(T, T.parameters[3], bits)
     T <: Union{DeviceArray,Constant} && return _array_in_julia(eltype(T), ndims(T), bits)
@@ -268,7 +269,8 @@ end
 @inline julias_keytype(x) = _of_julias(keytype, x)
 @inline julias_promote_typeof(xs...) = promote_type(map(julias_type, xs)...)
 @inline julias_applicable(f, xs...) = any(x -> _names_ours(typeof(x)), xs) ? hasmethod(f, Tuple{map(julias_Typeof, xs)...}) : applicable(f, xs...)
-@inline julias_invoke(f, T, xs...; keywords...) = _gives_array(xs) ? _needs_julias("the code calls a method for the types that arrays have in Julia") : invoke(f, T, xs...; keywords...)
+# With types that an array of the arena has too, as `AbstractVector{Float64}`, the method is the same.
+@inline julias_invoke(f, T, xs...; keywords...) = _gives_array(xs) && !(xs isa T) ? _needs_julias("the code calls a method for the types that arrays have in Julia") : invoke(f, T, xs...; keywords...)
 @inline @generated function julias_ismutable(x)
     _names_ours(x) || return :(ismutable(x))
     J = _in_julia(x, false)
@@ -284,6 +286,11 @@ end
 # The text of an array is that of its entries, and where a matrix has none, that of its type.
 # That of a list, or of a `Ref`, has the type too.
 Base.show(io::IO, x::Union{DeviceArray,Wrapped}) = ndims(x) > 1 && isempty(x) ? _text_with_type() : invoke(show, Tuple{IO,AbstractArray}, io, x)
+# Julia 1.12 and later write `adjoint([1.0, 2.0])` for `x'` of a vector, by methods of their own.
+for (F, E) in ((:Adjoint, :Real), (:Transpose, :Number))
+    parentmodule(which(show, Tuple{IO,getglobal(LinearAlgebra, F){Float64,Vector{Float64}}})) === LinearAlgebra && @eval Base.show(io::IO, x::LinearAlgebra.$F{<:$E,<:DeviceArray{<:Any,1}}) =
+        invoke(show, Tuple{IO,LinearAlgebra.$F{<:$E,<:AbstractVector}}, io, x)
+end
 Base.show(::IO, ::ArrayList) = _text_with_type()
 Base.show(::IO, ::Base.RefValue{<:Union{DeviceArray,Wrapped,ArrayList}}) = _text_with_type()
 _text_with_type() = _needs_julias("the code writes a text with the type of an array")
@@ -293,6 +300,8 @@ struct OfJulias{F} <: Function
 end
 @inline (a::OfJulias)(xs::Vararg{Any,N}; keywords...) where {N} =
     _gives_array(xs) ? _needs_julias("the code asks how an array is made, or for a text that can tell it") : a.f(xs...; keywords...)
+# A tuple has the same names and as many parts here, whatever they are.
+@inline (a::OfJulias{<:Union{typeof(nfields),typeof(propertynames),typeof(hasproperty),typeof(isdefined)}})(x::Union{Tuple,NamedTuple}, names::Vararg{Any,N}) where {N} = a.f(x, names...)
 const julias_summary, julias_repr, julias_show = OfJulias(summary), OfJulias(repr), OfJulias(show)
 const julias_nfields, julias_propertynames, julias_hasproperty = OfJulias(nfields), OfJulias(propertynames), OfJulias(hasproperty)
 const julias_isdefined, julias_own_size, julias_whole_size = OfJulias(isdefined), OfJulias(Core.sizeof), OfJulias(Base.summarysize)

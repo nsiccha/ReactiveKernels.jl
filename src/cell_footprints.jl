@@ -247,11 +247,13 @@ function _footprint_reshape_op(r, slot, types, cid)
     slot == 1 && length(r.inputs) >= 2 || return nothing
     call = _cell_helper_call(r, Any[get(types, cid(v), Any) for v in r.inputs]; stable = true)
     call === nothing && return nothing
-    [a.expr for a in call.args] == call.params || return nothing
+    params, args = call.params::Vector{Symbol}, call.args::Vector{_CellHelperArg}
+    length(args) == length(params) &&
+        _all_of(k -> args[k].expr === params[k], eachindex(params)) || return nothing
     call.f === Base.reshape && return Base.reshape
     call.f isa Function && Base.issingletontype(typeof(call.f)) &&
         !(_parentmodule(call.f) in (Core, Base)) || return nothing
-    code = _cell_helper_code(typeof(call.f), Tuple(a.type for a in call.args))
+    code = _cell_helper_code(typeof(call.f), _tuple(a.type for a in args))
     code === nothing && return nothing
     # Julia 1.12 and later look the callee up in a statement of its own.
     at = length(code.code) - 1

@@ -239,7 +239,7 @@ _is_signature(a) = Meta.isexpr(a, (:(::), :where)) ? _is_signature(a.args[1]) : 
 # function has for itself and its arguments.
 _own_functions(ex, names = Symbol[]) = _defines(ex) ? append!(names, _parameters(ex.args[1])) : _defined_in!(names, ex)
 function _defined_in!(names, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert, :let, :->, :generator, :for, :while)) || return names
+    ex isa Expr && !(ex.head in (:quote, :inert, :let, :->, :generator, :for, :while, :try)) || return names
     for a in ex.args
         _defines(a) ? push!(names, first(_parameters(a.args[1]))) : _defined_in!(names, a)
     end
@@ -283,13 +283,19 @@ function _asks_but_for(same, f, ex, value)
     names(a) = (a isa Union{Symbol,GlobalRef,Function,QuoteNode} || Meta.isexpr(a, :., 2)) && value(a) === f
     ex.head === :call && value(ex.args[1]) === f && return !same(ex) || any(names, ex.args[2:end])
     ex.head === :. && return length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple) && names(ex.args[1])
-    any(names, ex.head in (:call, :(=), :kw) ? ex.args[2:end] : ex.head in (:tuple, :vect) ? ex.args : ())
+    # In any other place it is a value, as in `(first ? sizeof : length)(x)`.
+    any(a -> names(ex.head in (:tuple, :parameters) && Meta.isexpr(a, :(=), 2) ? a.args[2] : a), ex.head in (:call, :(=), :kw) ? ex.args[2:end] : ex.args)
 end
 # The default of an argument, as in `k(x; T = typeof(x))`, is a function without a source, which
 # runs on what the call was given. What Julia made of it says what it calls.
 _is_a_default(@nospecialize(f)) = f isa Function && startswith(String(nameof(f)), "#") && !_ours_or_julias(_module_of(f))
-function _default_asks(@nospecialize(f))
+function _default_asks(@nospecialize(f), known = nothing)
     _is_a_default(f) || return false
+    named = _named_in_default(f)
+    _any_of(x -> _is_firm(x) || x === sizeof || known !== nothing && _asks_by_name(x, known, 2), named) ||
+        _any_of(x -> _any_of(g -> g === x, (isa, eltype, Base.valtype, Base.keytype)), named) && _any_of(x -> x isa Type && _has_julias(x), named)
+end
+function _named_in_default(@nospecialize(f))
     named = Any[]
     look(x) = x isa GlobalRef ? (isdefined(x.mod, x.name) && push!(named, getglobal(x.mod, x.name))) : x isa QuoteNode ? push!(named, x.value) :
         x isa Union{Function,Type} ? push!(named, x) : x isa Expr ? foreach(look, x.args) : x isa Core.GotoIfNot ? look(x.cond) :
@@ -297,7 +303,22 @@ function _default_asks(@nospecialize(f))
     for m in methods(f)
         foreach(look, Base.uncompressed_ir(m).code)
     end
-    any(x -> _is_firm(x) || x === sizeof, named) || any(x -> x === isa, named) && any(x -> x isa Type && _has_julias(x), named)
+    named
+end
+# Such a function in a slot. With `Lists` it calls one that asks for the type of the entries of an
+# array, which only a list shows as another one.
+struct _DefaultInSlot{Lists,F}
+    f::F
+end
+@inline function (default::_DefaultInSlot{Lists})(arguments::Vararg{Any,N}) where {Lists,N}
+    Lists && _have_ours(typeof(arguments)) && _asks_in_storage()
+    ProceduresDevice._julias_value(default.f(arguments...))
+end
+function _default_in_slot(@nospecialize(f), known)
+    _is_a_default(f) || return f
+    named = _named_in_default(f)
+    lists = _any_of(x -> _asks_by_name(x, known, 1), named)
+    lists || _any_of(x -> _answer_to(x) !== nothing || _is_unread(x), named) ? _DefaultInSlot{lists,typeof(f)}(f) : f
 end
 _calls_unread(ex, value) = !Meta.isexpr(ex, (:call, :block)) && _is_unread(ex isa Function ? ex : value(ex))
 _compares(x) = _found_at(_compares_types, x)
@@ -328,7 +349,7 @@ _said(asks) = string("`", _without_lines(asks), "`")
 _said(asks::String) = asks
 _said(asks::QuoteNode) = _said(asks.value)
 _said(asks::GlobalRef) = _said(asks.name)
-_said(asks::Union{Symbol,Function}) = asks isa Function && _is_a_default(asks) ? "a default value in the arguments of a kernel asks for a type" : string("`", asks, "` asks for a type")
+_said(asks::Union{Symbol,Function}) = asks isa Function && _is_a_default(asks) ? "a default value in the arguments of a kernel, or a function without a name, asks for a type" : string("`", asks, "` asks for a type")
 _without_lines(ex) = ex isa Expr ? Expr(ex.head, Any[_without_lines(a) for a in ex.args if ex.head === :macrocall || !(a isa LineNumberNode)]...) : ex isa LineNumberNode ? nothing : ex
 ProceduresDevice.on_julias(k::KernelCallee) = ProceduresDevice.on_julias(k.prepared)
 ProceduresDevice.on_julias(k::KernelSpec) = ProceduresDevice.on_julias(KernelCallee(k))

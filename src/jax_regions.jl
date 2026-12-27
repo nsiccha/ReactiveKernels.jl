@@ -6,14 +6,14 @@
 # Derive their lexical spelling from the same provenance as the authored
 # locals, before emitting bindings, so equal instances share executable code.
 function _jax_region_names(g, region)
-    substitutions = sort!([_jax_identifier(Set{String}(), from) =>
+    substitutions = sort!(Pair{String,String}[_jax_identifier(Set{String}(), from) =>
                             _jax_identifier(Set{String}(), to) for (from, to) in region.names];
                           by = p -> (-length(first(p)), first(p)))
     names = copy(region.names)
     for v in values(g.values)
         haskey(names, v.name) && continue
         label = _jax_identifier(Set{String}(), v.name)
-        for (from, to) in substitutions
+        for (from, to) in substitutions::Vector{Pair{String,String}}
             label = replace(label, Regex("(?<![A-Za-z0-9])" * from * "(?![A-Za-z0-9])") => to)
         end
         names[v.name] = Symbol(label)
@@ -23,8 +23,8 @@ end
 
 function _jax_region_members(p, region)
     g = p.graph
-    boundary = Set(canon_id(g, v.id) for v in p.have)
-    union!(boundary, (canon_id(g, v.id) for v in values(g.values) if v.name in region.inputs))
+    boundary = Set{ValueId}(canon_id(g, v.id) for v in p.have)
+    union!(boundary, (canon_id(g, v.id) for v in values(g.values) if _symbol_in(v.name, region.inputs)))
     selected = Set(r.id for r in p.recipes)
     members = Set{Int}()
     function visit(v)
@@ -36,7 +36,7 @@ function _jax_region_members(p, region)
         push!(members, r.id)
         _each(visit, r.inputs)
     end
-    _each(visit, (v for v in values(g.values) if v.name in region.outputs))
+    _each(visit, (v for v in values(g.values) if _symbol_in(v.name, region.outputs)))
     members
 end
 
@@ -58,8 +58,8 @@ function _jax_region_boundary(p, members)
         length(r.outputs) == 1 && _stable_view(r) !== nothing || continue
         append!(have, (a for a in r.inputs if !(canon_id(g, a.id) in produced)))
     end
-    unique!(v -> canon_id(g, v.id), have)
-    wanted = Set(canon_id(g, v.id) for v in p.want)
+    _unique!(v -> canon_id(g, v.id), have)
+    wanted = Set{ValueId}(canon_id(g, v.id) for v in p.want)
     for r in p.recipes
         r.id in members && continue
         union!(wanted, (canon_id(g, v.id) for v in r.inputs))
@@ -76,7 +76,7 @@ function _jax_region_boundary(p, members)
     end
     want = Value[v for r in p.recipes if r.id in members for v in r.outputs
                   if canon_id(g, v.id) in wanted && canon_id(g, v.id) in produced]
-    unique!(v -> canon_id(g, v.id), want)
+    _unique!(v -> canon_id(g, v.id), want)
     have, want
 end
 
@@ -105,7 +105,7 @@ function _jax_region_schedule(p, regions)
             (region = nothing, members = Set([r.id]), have = collect(Value, r.inputs),
              want = collect(Value, r.outputs)))
     end
-    available = Set(canon_id(p.graph, v.id) for v in p.have)
+    available = Set{ValueId}(canon_id(p.graph, v.id) for v in p.have)
     ordered = Any[]
     while !isempty(units)
         index = findfirst(u -> all(canon_id(p.graph, v.id) in available for v in u.have), units)
@@ -113,7 +113,7 @@ function _jax_region_schedule(p, regions)
             # The underlying recipe graph is acyclic even when its region
             # contraction is not. Expose a ready prefix of one blocked unit.
             for (i, unit) in enumerate(units)
-                ready = copy(available)
+                ready = copy(available::Set{ValueId})
                 prefix = Set{Int}()
                 for r in p.recipes
                     r.id in unit.members || continue
@@ -180,10 +180,10 @@ function _jax_demanded_recipes!(ctx, p, demand, labels, selector, available;
     end
     pending = copy(p.checks)
     # A value of an enclosing scope has no entry in `available`.
-    known(c) = _jax_check_ready(ctx, p.graph, c) && all(c.args) do a
+    known(c) = _jax_check_ready(ctx, p.graph, c) && _all_of(c.args) do a
         a isa Value || return true
         having = get(available, canon_id(p.graph, a.id), nothing)
-        having === nothing || issubset(check_demand[c], having)
+        having === nothing || _runtime_call(issubset, check_demand[c], having)::Bool
     end
     function run_check!(c)
         select!(check_demand[c])
@@ -191,13 +191,13 @@ function _jax_demanded_recipes!(ctx, p, demand, labels, selector, available;
     end
     _emit_ready_checks!(run_check!, pending, known)
     for unit in _jax_region_schedule(p, regions)
-        needed = [label for label in labels if any(label in demand[id] for id in unit.members)]
+        needed = filter(label -> _any_of(id -> label in demand[id], unit.members), labels)
         select!(needed)
         if unit.region === nothing
             r = recipes[only(unit.members)]
             saved = ctx.scope.values
             ctx.scope.values = Dict(id => value for (id, value) in saved
-                if all(in(available[id]), needed))
+                if _runtime_call(issubset, needed, available[id])::Bool)
             try
                 _jax_plan_recipe!(ctx, p, r)
                 for v in r.outputs
@@ -237,7 +237,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     want = sort(unit.want; by = v -> String(hint(v)))
     recipes = [r for r in p.recipes if r.id in unit.members]
     q = Plan(g, have, want, recipes, p.producer, 0.0, Recipe[], InputCheck[])
-    inputs = [_jax_lookup(ctx, g, v) for v in have]
+    inputs = _vector(v -> _jax_lookup(ctx, g, v), _PyVal, have)
     scope = _JaxScope()
     scope.named_hints = names
     push!(scope.used, "outputs", "results")
@@ -327,7 +327,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     cache_key = (:source_region, region.name, Tuple(signature), text, region.doc)
     name = get(ctx.mod.helper_names, cache_key, nothing)
     if name === nothing
-        has_value = any(v -> get(names, v.name, v.name) === :value, want)
+        has_value = _any_of(v -> get(names, v.name, v.name) === :value, want)
         hint = has_value ? region.name : Symbol(region.name, :_density)
         name = _jax_named_function(ctx, hint)
         ctx.mod.helper_names[cache_key] = name
@@ -341,8 +341,8 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
     output_demand = Dict(key => demand[p.producer[canon_id(g, v.id)].id]
                         for (v, key) in _zip(want, keys))
     for (v, slots) in _zip(have, argument_slots)
-        needed = [label for label in labels if any(label in output_demand[key]
-                    for key in input_demand[canon_id(g, v.id)])]
+        needed = filter(label -> _any_of(key -> label in output_demand[key],
+                                         input_demand[canon_id(g, v.id)]), labels)
         if needed != labels || mode === Val(true)
             condition = _jax_entry_condition(selector, needed, mode)
             for slot in slots
