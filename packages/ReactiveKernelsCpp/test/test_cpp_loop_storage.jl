@@ -118,6 +118,24 @@ end
     total = storage_generator_sum(x, v)
 end
 
+# A generator reduction whose body assigns an array of the function around it,
+# and a comprehension that does: each step frees the array it replaces.
+@traceable function storage_generator_carried_sum(x, n)
+    y = x .+ 0.0
+    sum((y = y .* 0.5 .+ 1.0; y[1] * i) for i in 1:n; init = 0.0) + sum(y)
+end
+@kernel storage_generator_carried(x::Vector{Float64}, n::Int64) = begin
+    result = storage_generator_carried_sum(x, n)
+end
+@traceable function storage_comprehension_carried_sum(x, v)
+    y = v .+ 0.0
+    ys = [(y = y .* 0.5 .+ item; y[1]) for item in x]
+    sum(ys) + sum(y)
+end
+@kernel storage_comprehension_carried(x::Vector{Float64}, v::Vector{Float64}) = begin
+    total = storage_comprehension_carried_sum(x, v)
+end
+
 # A loop of scalars allocates nothing, so it keeps its code: no mark, no release.
 @kernel storage_scalar(x::Vector{Float64}, n::Int64) = begin
     result = begin
@@ -162,8 +180,8 @@ int64_t rk_storage_live_bytes(void) { return static_cast<int64_t>(rk_storage_liv
 
 @testset "Portable C++ loops release each iteration's storage" begin
     counted = (storage_while, storage_continue, storage_alias, storage_nested,
-               storage_tuple, storage_condition)
-    data = (storage_scan, storage_plate, storage_generator)
+               storage_tuple, storage_condition, storage_generator_carried)
+    data = (storage_scan, storage_plate, storage_generator, storage_comprehension_carried)
     names = Symbol[]
     sources = String[]
     for (i, spec) in enumerate(counted)
@@ -178,7 +196,9 @@ int64_t rk_storage_live_bytes(void) { return static_cast<int64_t>(rk_storage_liv
     @test all(s -> occursin("rk_cpp::release_to(rk_context, rk_loop_mark", s), sources)
     @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk__y\);", sources[1])
     @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk__previous, rk__y\);", sources[3])
-    @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk_carry\);", sources[7])
+    @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk_carry\);", sources[length(counted) + 1])
+    @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk_y\);", sources[length(counted)])
+    @test occursin(r"release_to\(rk_context, rk_loop_mark\w*, rk_comprehension_value\w*, rk_y\);", sources[end])
     @test !occursin("rk_loop_mark", cpp_source(storage_scalar; want = :result, name = :storage_scalar, runtime = :portable))
     # A broadcast whose elements are scalar arithmetic gets none either.
     @test count("rk_loop_mark", sources[1]) == 3

@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.394
+
+- `Base.vect(a, b)` and `getindex(Float64, a, b)`, the calls that Julia makes of `[a, b]` and
+  `Float64[a, b]`, make their array in the item's storage, as those do. `wgsl_source` refused a
+  kernel with such a call, which generated code may write, and `prepare_nonallocating` of a
+  `Procedure` allocated there.
+
 ## 0.2.393
 
 - An array of numbers in brackets makes its entries in the item's storage also where the code

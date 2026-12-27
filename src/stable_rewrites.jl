@@ -1009,14 +1009,17 @@ end
 
 # During the program's assignment count, keep the writes in traversal order.
 # A statement and its nested statements share slices of this one list.
+# The table's values are `UnitRange{Int}`s. An `IdDict` stores a value through a
+# method that converts whatever it is given to the table's value type, and
+# FillArrays extends `convert` to a range type.
 struct _RwWrites
     names::Vector{Symbol}
-    ranges::IdDict{Expr,UnitRange{Int}}
+    ranges::IdDict{Expr,Any}
 end
-_RwWrites() = _RwWrites(Symbol[], IdDict{Expr,UnitRange{Int}}())
+_RwWrites() = _RwWrites(Symbol[], IdDict{Expr,Any}())
 function _rw_assigned(writes::_RwWrites, ex)
     ex isa Expr || return ()
-    range = get(writes.ranges, ex, nothing)
+    range = get(writes.ranges, ex, nothing)::Union{Nothing,UnitRange{Int}}
     # A rewrite can introduce a new statement (e.g. a lazy denominator).
     range === nothing && return keys(_rw_count!(Dict{Symbol,Int}(), ex))
     view(writes.names, range)

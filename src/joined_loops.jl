@@ -343,7 +343,7 @@ function _joined_sums!(nodes, ctx::_JoinedContext, ex::Expr; beside = false, pri
     end
     beside |= any(a -> _joined_writes(ctx, a), ex.args)
     # A step's own operands: a broadcast there is lazy.
-    Expr(ex.head, map(a -> _joined_sums!(nodes, ctx, a; beside, private), ex.args)...)
+    Expr(ex.head, _vector(a -> _joined_sums!(nodes, ctx, a; beside, private), Any, ex.args)...)
 end
 # Fill `ctx.private`: a step that any other statement mentions is not.
 function _joined_private!(ctx::_JoinedContext, statements, definitions)
@@ -367,7 +367,7 @@ function _joined_writes(ctx::_JoinedContext, ex)
 end
 _joined_unbranched!(parts, ex) = ex
 _joined_unbranched!(parts, ex::Expr) = ex.head in (:if, :elseif, :&&, :||, :block) ?
-    (append!(parts, ex.args); nothing) : Expr(ex.head, map(a -> _joined_unbranched!(parts, a), ex.args)...)
+    (append!(parts, ex.args); nothing) : Expr(ex.head, _vector(a -> _joined_unbranched!(parts, a), Any, ex.args)...)
 function _joined_sum(ctx::_JoinedContext, ex)
     Meta.isexpr(ex, :call) && length(ex.args) in 2:3 && ex.args[1] isa GlobalRef || return nothing
     f = _nonalloc_callee(ex.args[1], ctx.prog.ops)
@@ -664,8 +664,8 @@ function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNo
     loop = _JoinedLoop{types(steps),Tuple{(node.T for node in steps)...},
                        types(sums),Tuple{(node.T for node in sums)...}}()
     push!(statements, Expr(:(=), rows, Expr(:call, here(:_joined_length), vectors...)))
-    sized = map(x -> _symbol_in(x, vectors) ? x : nothing, operands)
-    arrays = map(enumerate(steps)) do (k, node)
+    sized = _vector(x -> _symbol_in(x, vectors) ? x : nothing, Any, operands)
+    arrays = _vector(Any, enumerate(steps)) do (k, node)
         node.name in stored || return nothing
         D = ndims(node.array)
         lengths = [Expr(:call, here(:_joined_rows_of), loop, Val(k), Val(axis), rows, sized...) for axis in 1:D]
@@ -724,7 +724,7 @@ function _joined_type!(operands, statements, ctx::_JoinedContext, ex, place)
         push!(statements, Expr(:(=), name, x))
         name
     end
-    outer = map(zip(ex.args[5:end], numbers)) do (x, number)
+    outer = _vector(Any, _zip(ex.args[5:end], numbers)) do (x, number)
         T = ctx.type_of(x)
         Base.issingletontype(T) ? _JoinedLiteral{T.instance} :
             number isa Number ? _JoinedLiteral{number} : operand(number)
