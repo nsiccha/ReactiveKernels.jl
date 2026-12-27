@@ -261,6 +261,10 @@ _argument_type(@nospecialize(T)) =
 _parameter_type(@nospecialize(T)) = !_may_be_unknown(T) ? T :
     _OneOf(_unique!(identity, Any[_function_type(part) ? part : Any for part in Base.uniontypes(T)]))
 _may_be_unknown(@nospecialize(T)) = T isa Union && _any_of(part -> part === _Unknown, Base.uniontypes(T))
+# Whether a type is that of a stand-in or names one, as `Base.Fix2{_ReadFunction,Int}` does.
+_stands_in(@nospecialize(T)) = T === _ReadFunction || T === _Unknown ||
+    (T isa Union ? _stands_in(T.a) || _stands_in(T.b) : T isa UnionAll ? _stands_in(T.body) :
+     T isa Core.TypeofVararg ? isdefined(T, :T) && _stands_in(T.T) : T isa DataType && _any_of(_stands_in, T.parameters))
 # A function that holds one that writes, such as `Base.Fix2(setindex!, 1)`.
 _write_anything!(@nospecialize(arguments...)) = Base.inferencebarrier(nothing)
 # One whose type says what it holds, and that this does not write: a closure.
@@ -344,9 +348,13 @@ mutable struct _StoreMemo
     loose::Bool
     # Whether reading a statement has met or made one.
     met::Bool
+    # Whether a call has been given a stand-in for a function or value that is not known
+    # (`_ReadFunction`, `_Unknown`). From then on a type may be another when the kernel runs:
+    # `isbitstype(typeof(f))` differs. Only `_made_by_another` asks for this.
+    guessed::Bool
 end
 _StoreMemo() = _StoreMemo(IdDict{Any,Any}(), IdDict{Any,Any}(), 0, Any[], false, IdDict{Any,Any}(),
-                          IdDict{Any,Any}(), nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), false, false)
+                          IdDict{Any,Any}(), nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), false, false, false)
 
 # One reading of a function the source defines: the call, by its arguments and the
 # names in sight, and what it gives. `value`, `after` and `tried` are what is known
@@ -1349,6 +1357,7 @@ function _apply_call!(w::_StoreReader, f, a::_Arguments, name = nothing)
     n, splat = _positional(a), a.splat
     f === _owned_copy && return _unnamed(n == 1 ? a.values[1].type : Any), Int[]
     types = Any[_argument_type(s.type) for s in a.values]
+    _any_of(_stands_in, types) && (w.memo.guessed = true)
     T = splat > 0 || !isempty(a.names) || f isa _ParametricArray ? Any : _call_type(f, types)
     if _all_of(_is_unnamed, a.values)
         # It has nothing to write into, but may give a function that writes.
@@ -1416,14 +1425,35 @@ mutable struct _ReadEffect
 end
 _shared(positions, levels = 0:1) = _Shared([(k, level) for k in positions for level in levels])
 
+# Whether a method that is neither Julia's own nor ours may be what a call of the type `A`, or of
+# `A` with its parameters, runs. The arguments from `splat` on are spread, in any number, and
+# where types are `guessed`, they say nothing.
+function _made_by_another(@nospecialize(A), types::Vector{Any}, splat::Int, names::Tuple, guessed::Bool)
+    isempty(names) || return true
+    given = Any[!guessed && T isa Type && T !== Union{} && !_may_be_unknown(T) ? T : Any for T in types]
+    splat > 0 && (given = Any[given[1:splat-1]; Vararg{Any}])
+    found = Base._methods_by_ftype(Tuple{Type{<:A},given...}, -1, _task_world())
+    # `Type{<:A}` holds `Type{Union{}}` as well, which the constructors of any other type match.
+    found === nothing || _any_of(found) do m
+        !_record_library_module(m.method.module) && Base.unwrap_unionall(m.spec_types).parameters[1] !== Type{Union{}}
+    end
+end
+
 function _call_effect(@nospecialize(f), types::Vector{Any}, splat::Int, names::Tuple, memo)
     n = length(types) - length(names)
     everything = _shared(1:length(types))
     f === _owned_here && return _CallEffect(_Shared(), _shared(1:1, 0:0), _shared(1:1, 1:1))
     A = f isa _ParametricArray ? f.type : f
     if A isa Type && A <: AbstractArray
+        empty = !isempty(types) && types[1] === UndefInitializer
+        # A constructor of the author's may keep the array it is given. One call is not asked about:
+        # `Vector(x)`, without parameters, with an `x` of no known type is taken for Julia's.
+        open = (f === Vector || f === Matrix || f === Array) && splat == 0 && length(types) == 1 &&
+            only(types) === Any && isempty(names)
+        (empty || A <: Array && !open) && _made_by_another(A, types, splat, names, memo.guessed) &&
+            return _CallEffect(_Shared(), everything, everything)
         # `Vector{T}(undef, n)` has nothing in it yet, and `n` is only its size.
-        !isempty(types) && types[1] === UndefInitializer && return _CallEffect(_Shared(), _Shared(), _Shared())
+        empty && return _CallEffect(_Shared(), _Shared(), _Shared())
         A <: Array && return _CallEffect(_Shared(), _Shared(), _shared(1:length(types), 1:1))
     end
     records = f isa _KernelSourceOp ? _operation_records(f, n) :
@@ -1480,7 +1510,7 @@ function _read_effect!(@nospecialize(f), records, types::Vector{Any}, splat::Int
         types = Any[Any for _ in types]
     end
     r = get!(() -> _ReadEffect(_CallEffect(_Shared(), _Shared(), _Shared()), :stale, false),
-             memo.effects, (f, _tuple(types), splat, names))::_ReadEffect
+             memo.effects, (f, _tuple(types), splat, names, memo.guessed))::_ReadEffect
     r.state === :open && (r.used = true)
     r.state === :stale || return r.effect
     r.state = :open
@@ -1508,7 +1538,7 @@ function _read_records(records, types::Vector{Any}, splat::Int, names::Tuple, me
     given = _any_of(T -> _type_may_store(T, memo), types)
     seen = given
     for (parameters, body, mod, captures) in records
-        w, value = _read_loosely(given) do loose
+        w, value = _read_loosely(given, memo) do loose
             reader = _store_reader(mod, captures, Dict{Symbol,_Storage}(), memo)
             reader.loose = loose
             _bind_parameters!(reader, parameters, a)
@@ -1524,9 +1554,12 @@ function _read_records(records, types::Vector{Any}, splat::Int, names::Tuple, me
     _CallEffect(sort!(collect(written)), sort!(collect(own)), sort!(collect(held)), sort!(collect(maybe)), seen)
 end
 # Reads again from the start where a function that writes was seen only after a call
-# of one that is not known: that call may have put one argument into another.
-function _read_loosely(read, loose::Bool)
+# of one that is not known: that call may have put one argument into another. Or where a type
+# was guessed only after a constructor was asked about by its types.
+function _read_loosely(read, loose::Bool, memo)
+    guessed = memo.guessed
     w, value = read(loose)
+    guessed === memo.guessed || ((w, value) = read(loose))
     loose || !w.loose || isempty(w.maybe) ? (w, value) : read(true)
 end
 
@@ -1967,7 +2000,7 @@ end
 function _written_arguments(value, names, mod, captures, memo)
     types = Any[Any for _ in names]
     env = _symbol_dict(_Storage, (n, _parameter_storage(n, Any)) for n in names)
-    w = first(_read_loosely(memo.loose) do loose
+    w = first(_read_loosely(memo.loose, memo) do loose
         reader = _store_reader(mod, captures, copy(env), memo)
         loose && _loosen!(reader)
         reader, _used_anywhere!(reader, _read_stores!(reader, value))
@@ -1978,7 +2011,7 @@ end
 function _written_positions(@nospecialize(f), types::Vector{Any}, memo, name = nothing)
     names = Symbol[Symbol("#", k) for k in eachindex(types)]
     env = _symbol_dict(_Storage, (n, _parameter_storage(n, _parameter_type(T))) for (n, T) in _zip(names, types))
-    w = first(_read_loosely(memo.loose) do loose
+    w = first(_read_loosely(memo.loose, memo) do loose
         reader = _store_reader(@__MODULE__, (;), copy(env), memo)
         loose && _loosen!(reader)
         reader, _read_known_call!(reader, f, _read_arguments!(reader, Any[n for n in names]), name, _NO_PLACES)
@@ -2056,7 +2089,7 @@ end
 # Reads `ex`, the source of `op` or a part of it, whose inputs go by `names`.
 function _read_operation(ex, names, types::Vector{Any}, @nospecialize(op::_KernelSourceOp), memo, made = nothing)
     env = _symbol_dict(_Storage, (n, _parameter_storage(n, T)) for (n, T) in _zip(names, types))
-    w = first(_read_loosely(memo.loose) do loose
+    w = first(_read_loosely(memo.loose, memo) do loose
         reader = _store_reader(_kernel_endpoint_source_module(op), _operation_captures(op), copy(env), memo, made)
         loose && _loosen!(reader)
         reader, _used_anywhere!(reader, _read_stores!(reader, ex))

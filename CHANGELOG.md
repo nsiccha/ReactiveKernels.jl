@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.391
+
+- **Fixed, changed input:** a prepared kernel no longer writes into its input through an array
+  that a constructor of yours made and that keeps what it was given. Since 0.2.384 every array
+  made with `undef`, and every `Vector{T}(...)`, counted as new. If a `@traceable` function then
+  wrote into such an array, the input changed, with `prepare` and with `prepare_nonallocating`.
+  There are two cases:
+  - an array type of your own, as in `y = MyArray{Float64}(undef, x); y[1] = 0` with
+    `MyArray{T}(::UndefInitializer, x) where {T} = MyArray{T}(x)`;
+  - a constructor of your own for one of Julia's array types, as in
+    `y = BitVector(undef, x, Keep()); y[1] = false` with
+    `Base.BitVector(::UndefInitializer, x::BitVector, ::Keep) = x`.
+
+  The same goes for `Vector{Float64}(x)` with a constructor of yours. The input is then copied.
+  `Vector{Float64}(undef, n)` still copies no size where only Julia's own constructors can apply.
+- **Known limit, not fixed:** if you define `Base.Vector(a::MyArray) = a.data`, which returns the
+  array that `a` holds, a `@traceable` function that writes into `Vector(x)` still changes an
+  input `x` whose type is not declared. This is older than 0.2.384. Declare the input's type, as
+  in `x::MyArray`.
+
 ## 0.2.390
 
 - On Julia 1.13, ReactiveKernels keeps the compiled code that `@kernel`,
