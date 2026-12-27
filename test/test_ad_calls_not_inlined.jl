@@ -29,8 +29,9 @@ function bytes(call::C, f::F, args::Vararg{Any,N}) where {C,F,N}
     return Base.gc_bytes() - before
 end
 counted(T) = !Base.isvarargtype(last(Base.unwrap_unionall(T).parameters))
+# The forms compiled for this preparation, not those of earlier tests.
 compiled(f, args) = [mi.specTypes for mi in Base.specializations(which(f, typeof(args)))
-    if mi !== nothing]
+    if mi !== nothing && Base.unwrap_unionall(mi.specTypes).parameters[2] === typeof(args[1])]
 end
 
 @testset "a derivative call that is not inlined knows its argument types" begin
