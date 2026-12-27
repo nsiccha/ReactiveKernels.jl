@@ -201,4 +201,79 @@ embedded_limited(x::Float64) = (push!(TRACE, :embedded); x + 1.0)
     @test value ≈ 5 * log(2.0)
     @test slope ≈ 5 / 2.0
 end
+
+# A gradient follows a new method as its kernel does. Enzyme infers a kernel in a
+# generator, and a query whose code held up to a numbered world only left that
+# code without edges there: from Julia 1.12 a prepared gradient went on with the
+# methods it was prepared with (snag `stale-gradient-a-67e3066a`). Each cell
+# below asks another query; the last one's condition reads a type.
+located(m) = 2m
+@kernel located_factor(u::Vector{Float64}, y::Vector{Float64}) = begin
+    l = located(u[1])
+    total = sum(plate(y, Ref(l)) do yi, li
+        -(yi - 1.5 * li)^2 / 2 * exp(li / 10)
+    end)
+end
+located_factor_cell(l, yi) = -(yi - 1.5 * l)^2 / 2 * exp(l / 10)
+@kernel located_broadcast(u::Vector{Float64}, y::Vector{Float64}) = begin
+    l = located(u[1])
+    squares = (y .- l) .^ 2
+    total = sum(plate(y, squares) do yi, si
+        yi * l - si
+    end)
+end
+located_broadcast_cell(l, yi) = yi * l - (yi - l)^2
+@kernel located_branch(u::Vector{Float64}, y::Vector{Float64}) = begin
+    l = located(u[1])
+    total = sum(plate(y) do yi
+        l > 1.0 ? -(yi - l)^2 * exp(l / 10) : yi * l
+    end)
+end
+@kernel located_type(u::Vector{Float64}, y::Vector{Float64}, T) = begin
+    l = located(u[1])
+    total = sum(plate(y) do yi
+        T === Float64 ? -(yi - l)^2 * exp(l / 10) : yi * l
+    end)
+end
+located_branch_cell(l, yi) = -(yi - l)^2 * exp(l / 10)
+
+const LOCATED_DATA = [0.3, -0.1, 0.5]
+const LOCATED = map(((located_factor, located_factor_cell, ()),
+                     (located_broadcast, located_broadcast_cell, ()),
+                     (located_branch, located_branch_cell, ()),
+                     (located_type, located_branch_cell, (Float64,)))) do (spec, cell, more)
+    kernel = prepare(spec)
+    prepared(k) = prepare_ad(k, BACKEND, [0.4], LOCATED_DATA, more...; active = :u)
+    (; kernel, cell, more, prepared, ad = prepared(kernel))
+end
+function gradients_follow(factor)
+    for (; kernel, cell, more, prepared, ad) in LOCATED
+        expected(u) = sum(cell(factor * u, yi) for yi in LOCATED_DATA)
+        slope = (expected(2 + 1e-5) - expected(2 - 1e-5)) / 2e-5
+        @test kernel([2.0], LOCATED_DATA, more...) ≈ expected(2.0)
+        for gradient in (ad, prepared(kernel))
+            value, du = ad_value_and_gradient(gradient, [2.0], LOCATED_DATA, more...)
+            @test value ≈ expected(2.0)
+            @test only(du) ≈ slope rtol = 1e-7
+        end
+    end
+end
+
+@testset "a prepared gradient, before a method changes" begin
+    gradients_follow(2)
+end
+located(m) = 3m
+@testset "a prepared gradient runs the method defined after it" begin
+    gradients_follow(3)
+end
+
+# Where a query found no method, the first one that matches ends its answer.
+function awaited end
+const AWAITED = Base.broadcasted(awaited, LOCATED_DATA)
+const AWAITED_BEFORE = RK._cell_broadcast_composable(AWAITED)
+awaited(x::Float64) = x * x + 1.0
+@testset "a query asks again once a method matches" begin
+    @test !AWAITED_BEFORE
+    @test RK._cell_broadcast_composable(AWAITED)
+end
 end
