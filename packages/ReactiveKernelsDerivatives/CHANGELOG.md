@@ -55,7 +55,8 @@
   with 100 and 47 % less with 10,000. The last digits of such a slope can change.
   With 100, 1,000 and 100,000 rows its mean error is 0.43, 0.53 and 0.74 `eps`, and 99 %
   of the cases are below 1.3, 1.7 and 2.0. It was 0.43, 0.53 and 0.81 before, and
-  Enzyme's is 0.40, 0.49 and 4.9.
+  Enzyme's is 0.40, 0.49 and 4.9. That is with Julia 1.10. With 1.12 and 100 rows, 99 % of the
+  cases are below about 1.0, and Enzyme's below about 0.75.
 - The value beside the gradient can differ from the kernel's own value in the last digits
   where it is a bare `sum(x)`, as in `lp = sum(x)`: it is now added up in the loop over the
   entries, the kernel's own value after that loop. From how many numbers on they can differ,
@@ -195,7 +196,8 @@
   of all passes. It is refused where you have a method for `getindex`, `setindex!`, `length`, `size` or `axes` that such
   an array would come to, as `Base.getindex(::Matrix{Float64}, ::Int, ::Int)`. It reads a column of a matrix in a loop through a
   view. Where you have a method for one of Julia's functions that can get such a view, or a `getindex` for such a
-  matrix, it copies the column in each pass instead, which takes memory.
+  matrix, it copies the column in each pass instead, which takes memory. In a kernel with a `scan`, or with a line that is
+  one bare call, a method of any loaded package counts as yours there if it is for a view alone.
 - **Limit:** a method of yours for one of Julia's functions, such as one for `Vector{Float64}`, is looked for in most steps
   of your kernel, in the calls that the gradient writes in place of them, and in what reads, writes and sizes the
   arrays above. It is not looked for in the rest of the gradient's own work, nor, or not wholly, in these steps of
@@ -207,6 +209,8 @@
 
   There your method can run where your kernel does not run it, or the other way round, and the value or the slope can
   then be wrong without an error.
+- **Limit:** a `reshape` or a `vec` can take the header of an array in each call, in the kernel and in its gradient, also with
+  `prepare_nonallocating`. With Julia 1.12 that is 48 and 32 bytes, whatever the size of the array.
 - A method of yours for a function that only Julia's own code calls inside of a `sum`, a `maximum`,
   a `minimum`, a dot, a loop over a `zip` or an `enumerate`, or one of these over an axis, such as
   `Base._mapreduce(::typeof(half), …)` for `sum(half, q)`, is refused in most places where the call
@@ -267,7 +271,8 @@
 - `maximum` and `minimum` of an array and with `dims = 1` or `2`, also with a function,
   and `cumsum` of a vector and with `dims`. The slope of an extremum goes to its entry.
   Of several equal ones it is the first for `maximum` and the last for `minimum`, as with
-  Enzyme. Of no entries, `maximum(abs, x)` and `maximum(abs2, x)` are 0, as in Julia; the
+  Enzyme. Of `0.0` and `-0.0` it is the one that Julia gives, `0.0` for `maximum` and `-0.0` for
+  `minimum`; Enzyme on Julia 1.12 can take the other one. Of no entries, `maximum(abs, x)` and `maximum(abs2, x)` are 0, as in Julia; the
   others throw the error that Julia throws.
 - A loop or a `scan` may run over `eachcol(A)` or `eachrow(A)`, also where the gradient
   flows through `A`, also beside other sequences in one `scan`, read `eachrow(A)[k]`, and
@@ -440,6 +445,12 @@
   `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))`, is refused for now, with a message that says it writes into an
   array. Taken are `sum(normal(m, s).logpdf.(y))` in a function, the weighted sum in the kernel itself, and
   `sum(w .* row.(y, m, s))` with a function for one row, `row(y, m, s) = normal(m, s).logpdf(y)`.
+- If you compare with Enzyme on Julia 1.12: the registered version (0.13.233) can give a wrong gradient there without an error for
+  `maximum(c)` over the columns `c` of a matrix beside another term with `c`, as in `dot(c, a) + maximum(c)`, also without a kernel,
+  and can crash (snag `registered-enzym-b182d925`). Enzyme's `dogfood` line does not in the cases tried, and on Julia 1.10 both are right.
+  The gradient of this package is right on both.
+- On Julia 1.12 and later `only(x)` of a number that the gradient flows through is refused, since Julia puts the number into a
+  tuple there. Write `x` instead.
 - On Julia 1.10 and 1.11 a call with dots, and a `sum(f, x)`, can be refused in a session in
   which `f` had a result of unknown type before and was changed since. A new session takes it.
 - A loop can call a function that has a loop itself. If a gradient computes a power

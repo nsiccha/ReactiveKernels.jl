@@ -80,7 +80,8 @@ Where a factor is infinite, the result may be `NaN` where Julia's own method lea
 out: `dot(x, A, y)` is computed as `dot(x, A * y)`, and Julia skips the columns of `A` for
 which `y` is 0. The slope in such an entry of `y` is then that of the product, not 0.
 A solve with `cholesky(Diagonal(d))` divides each entry of the right side by that of `d`;
-where one of them is infinite, Julia's own method gives `NaN` for the others.
+where one of them is infinite, Julia's own method gives `NaN` for the others on some
+versions.
 
 A loop whose number of passes depends on `active`, a `while` loop, `break`, a vector
 that gets longer from pass to pass, as in `x = [x; y[t]]`, a scan's `history`, a loop or

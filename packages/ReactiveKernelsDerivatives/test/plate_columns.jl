@@ -236,7 +236,14 @@ end
             continue
         end
         @test value ≈ f(args...) && all(isfinite, slope)
-        like_enzyme((slope,), (theirs(args...)[2],), (difference(f, args, 1),); known = 1e-6)
+        # On Julia 1.12.7 the registered Enzyme 0.13.233 puts the slope of `maximum(c)` over a column `c` into another row where a second term reads `c`, as in
+        # `dot(c, a) + maximum(c)`, also in plain Julia without a kernel. Here it gives -1.63 where the difference is -0.477, and then Julia crashes:
+        # snag `registered-enzym-b182d925`. Enzyme's `dogfood` line has it right in the cases tried.
+        if name === :by_entries && VERSION >= v"1.12-"
+            @test close_to(slope, difference(f, args, 1); tolerance = 1e-6)
+        else
+            like_enzyme((slope,), (theirs(args...)[2],), (difference(f, args, 1),); known = 1e-6)
+        end
         reusing(args...); reusing(args...)
         # The whole cell of `law_of_entries` is one statement, so all of it stands in the branch
         # for a matrix without columns. The core makes the header of `vec` anew there, and no

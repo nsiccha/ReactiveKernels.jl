@@ -130,8 +130,8 @@ const ROWS = Any[
 # Julia leaves out the columns of `X` for which `Y` is 0, and we do not: `NaN` where one holds `Inf`. The slope
 # that Julia's form has in that entry of `Y`, 0, is not that of the product. The description of the package says so.
 const LEFT_OUT = :(dot(q, X, Y)) => with([1.0 Inf; 2 3; 4 5], [1.0, 0.0]; q = Q[1:1])
-# Julia solves with the factor of a diagonal as with a full triangle, and 0 times `Inf` makes the other entries `NaN`.
-# We divide each entry. The description of the package says so.
+# Some versions of Julia solve with the factor of a diagonal as with a full triangle, and 0 times `Inf` makes the other entries `NaN`.
+# We divide each entry, as the other versions do. The description of the package says so.
 const DIVIDED = :(cholesky(Diagonal(X)) \ q) => with([2.0, 0.5, 3.0]; q = Q[3:3])
 # What the package refuses. Julia takes all but the first two, for which it throws as well, and a row that comes off
 # this list is a gain. Those with complex numbers are here so that `x'` is compared once a gradient flows through them.
@@ -235,8 +235,10 @@ end
     # 2 stands for `NaN`. Julia 1.10.14 gives that too, other versions up to 1.13.2 do not.
     @test ours[1] == 2 >= theirs
     (; theirs, ours) = only(PlainJulia.both(PlainJulia.DIVIDED...))
-    # Three entries with the weights 1, 2 and 3: `NaN` in each, and `Inf, 2.0, 2 / 3`.
-    @test theirs == 2 * (1 + 2 + 3) && ours[1] ≈ atan(Inf) + 2 * atan(2.0) + 3 * atan(2 / 3)
+    # Three entries with the weights 1, 2 and 3: `Inf, 2.0, 2 / 3`. Julia gives either that or `NaN` in each, and it changes
+    # between patch versions: 1.13.3 divides, 1.13.4 does not.
+    @test ours[1] ≈ atan(Inf) + 2 * atan(2.0) + 3 * atan(2 / 3)
+    @test theirs == 2 * (1 + 2 + 3) || theirs ≈ ours[1]
     # A `Diagonal` is factored by its diagonal alone, without a full matrix.
     full_matrix(kernel) = occursin(r"\b(dense|checked_symmetric)\b", string(code_expr(gradient_kernel(kernel; active = :q))))
     @test full_matrix.((PlainJulia.factor_of_data, PlainJulia.factor_followed, PlainJulia.factor_of_matrix)) == (false, false, true)

@@ -26,7 +26,9 @@ function row!(name, source, refusal = nothing)
         lp::Float64 = $source
     end
     @eval $plain(q, y, n) = $source
-    push!(ROWS, (; name, kernel = getfield(@__MODULE__, kernel), plain = getfield(@__MODULE__, plain), refusal))
+    # From Julia 1.12 on a function does not see a name that it has just defined.
+    of_now(name) = Base.invokelatest(getfield, @__MODULE__, name)
+    push!(ROWS, (; name, kernel = of_now(kernel), plain = of_now(plain), refusal))
 end
 "A sum over the passes of `head`."
 over(head, term) = :(begin s = 0.0; $(Expr(:for, head, :(s += $term))); s end)

@@ -79,10 +79,11 @@ end
     args = points_with(4, 3)
     reusing = prepare_nonallocating(gradient_kernel(kernel; active = (:A, :x, :y)), args...)
     reusing(args...); reusing(args...)
-    if name === :shapes && VERSION < v"1.11"
-        # Julia 1.10 makes an array header for each `reshape` and `vec`, also in the
-        # density. Six of them, and no numbers.
-        @test allocated(reusing, args) <= 6 * 96
+    if name === :shapes
+        # Julia makes an array header for each `reshape` and `vec`, also in the density. At most six of them, and no
+        # numbers. On 1.12.7 it is 48 bytes for a `reshape` and 32 for a `vec`: 208 for the three and the two here, and
+        # 128 for the two and the one in the density alone.
+        @test allocated(reusing, args) <= 6 * (VERSION < v"1.11" ? 96 : 48)
     else
         @test allocated(reusing, args) == 0
     end
@@ -796,8 +797,13 @@ end
         @test ours(Extremes.last_smallest, :x, x) == enzyme(Extremes.last_smallest, :x, x) == [i == last(at) ? 2 : 0 for i in 1:n]
     end
     for x in ([-0.0, 0.0, -1.0], [0.0, -0.0, -1.0], [0.0, -0.0, 1.0], [-0.0, 0.0, 1.0])
-        @test ours(Extremes.first_largest, :x, x) == enzyme(Extremes.first_largest, :x, x) == [isequal(e, maximum(x)) ? 2 : 0 for e in x]
-        @test ours(Extremes.last_smallest, :x, x) == enzyme(Extremes.last_smallest, :x, x) == [isequal(e, minimum(x)) ? 2 : 0 for e in x]
+        largest, smallest = [isequal(e, maximum(x)) ? 2 : 0 for e in x], [isequal(e, minimum(x)) ? 2 : 0 for e in x]
+        @test ours(Extremes.first_largest, :x, x) == largest
+        @test ours(Extremes.last_smallest, :x, x) == smallest
+        # On Julia 1.12 Enzyme gives the slope to the other of the two zeros.
+        VERSION < v"1.12-" || continue
+        @test enzyme(Extremes.first_largest, :x, x) == largest
+        @test enzyme(Extremes.last_smallest, :x, x) == smallest
     end
     A = [1.0 3 3 0; 2 2 1 2; 0 0.5 0.25 0.5; 3 1 0 0; 3 0 1 2]
     # By hand, with the first of the largest and the last of the smallest entries.

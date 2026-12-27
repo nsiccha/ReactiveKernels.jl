@@ -64,7 +64,8 @@ end
 function behind(line)
     ex = Meta.parse(line)
     plain = Core.eval(BehindLoops, :((q, y) -> $(deepcopy(ex))))
-    Core.eval(BehindLoops, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), plain
+    # From Julia 1.12 on a function that was made in the same statement cannot be called there otherwise.
+    Core.eval(BehindLoops, :(@kernel $(gensym(:line))(q::Vector{Float64}, y::Vector{Float64}) = begin; lp::Float64 = $ex; end)), (q, y) -> Base.invokelatest(plain, q, y)
 end
 bytes_behind(f::F, q, y) where {F} = (f(q, y); f(q, y); @allocated f(q, y))
 function check_behind((kernel, plain), inputs)
