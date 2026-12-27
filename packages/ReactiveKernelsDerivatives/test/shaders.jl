@@ -9,7 +9,7 @@ checks those of its other kernels, so the printer's next step breaks no row here
 """
 function shader_unless(isknown, kernel, args...)
     try
-        ReactiveKernelsWGSL.wgsl_source(kernel, args...)
+        ReactiveKernelsWGSL.wgsl_source(kernel, args...)::ReactiveKernelsWGSL.WGSLSource
     catch refusal
         isknown(refusal) || rethrow()
         nothing

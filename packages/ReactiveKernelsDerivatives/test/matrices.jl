@@ -119,7 +119,7 @@ matrix_of(n) = Float64[(i == j) * (2.5 + i / n) + sin(i + 2j) / n for i in 1:n, 
 points_of(n) = (matrix_of(n), Float64[cos(i) for i in 1:n], Float64[1 / 2 + sin(i) for i in 1:n])
 
 include("differences.jl")
-include("shaders.jl")
+isdefined(@__MODULE__, :shader_unless) || include("shaders.jl")
 const M64, M32 = Matrix{Float64}, Matrix{Float32}
 
 # A program with buffers can add a sum up in a loop that the core joins, in the loop's own order and without rounding each
