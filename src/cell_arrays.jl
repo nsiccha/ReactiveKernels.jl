@@ -458,8 +458,7 @@ function _spread_expr(@nospecialize(T), x)
     changed || return nothing
     :(Base.Broadcast.Broadcasted($x.style, $f, ($(items...),), $x.axes))
 end
-@generated _spreads_operands(bc) = _spread_matrix(bc) && _spread_expr(bc, :bc) !== nothing
-@inline @generated _spread_operands(bc) = _spread_expr(bc, :bc)
+# ReactiveKernels.jl installs both generated callers after stable_rewrites.jl.
 @inline _spread_operand(bc, other = bc) =
     _cell_broadcast_composable(bc) ? _native_broadcast_materialize(bc) : other
 

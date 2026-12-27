@@ -110,14 +110,18 @@ function _source_callable(f, source, mod, n, inputs, known)
     (params === nothing || _grows(source)) && return _without_plans(f)
     names = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), inputs)
     code, captured = _functions_in_place(source, _source_captures(_source_record(f)), known)
-    something(_in_arena(f, code, names, mod, captured, known), Some(_without_plans(f)))
+    something(_in_arena(f, code, names, mod, captured, known, _holding_types(names, inputs)), Some(_without_plans(f)))
 end
+# Those of `names` that stand for a value of the graph that is a type, as `T` for the one of
+# `T = eltype(x)`.
+_holding_types(names, inputs) = Symbol[name for (name, input) in zip(names, inputs) if valtype(input) <: Type]
 # `source` as the code of a step: `f` itself where it needs no arena, or `nothing` where
-# only Julia itself can build that.
-function _in_arena(f, source, names, mod, captured, known)
+# only Julia itself can build that. `held` are the arguments that are types.
+function _in_arena(f, source, names, mod, captured, known, held)
     source, named, derivatives = _source_derivatives(source, names, captured, mod, known)
     captured = NamedTuple{Tuple(n for n in keys(captured) if !(n in named))}(captured)
-    names, types = (_ARENA, named..., names...), Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type})
+    types = (Tuple(n for n in keys(captured) if getfield(captured, n) isa Union{Module,Type})..., Tuple(n for n in names if n in held)...)
+    names = (_ARENA, named..., names...)
     function rewritten(source)
         around = _Surroundings(mod, known, source, (names..., keys(captured)...), types)
         code = _with_arena_locals(_joined_last(source), _declared_within(Dict{Symbol,Any}(), source, mod), around)
@@ -135,13 +139,13 @@ function _in_arena(f, source, names, mod, captured, known)
     _lifts(names, code, keys(captures)) ? _InArena(_helper_record(names, code, mod, captures), derivatives) : nothing
 end
 # A cell calls the condition and the arms of a branch each for itself.
-function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known) where {CI,TI,EI}
+function _in_arena(f::_KernelBranch{CI,TI,EI}, source, names, mod, captured, known, held) where {CI,TI,EI}
     parts = _kernel_branch_parts(source)
     parts === nothing && return nothing
-    call = _in_arena(f.call, source, names, mod, captured, known)
+    call = _in_arena(f.call, source, names, mod, captured, known, held)
     call === nothing && return nothing
     call isa _InArena || return _without_plans(f)
-    part(field, ex, I) = (own = getfield(f, field); ex isa Expr ? _in_arena(own, ex, names[collect(Int, I)], mod, captured, known) : _without_plans(own))
+    part(field, ex, I) = (own = getfield(f, field); ex isa Expr ? _in_arena(own, ex, names[collect(Int, I)], mod, captured, known, held) : _without_plans(own))
     condition, then_arm, else_arm = part(:condition, parts[1], CI), part(:then_arm, parts[2], TI), part(:else_arm, parts[3], EI)
     any(isnothing, (condition, then_arm, else_arm)) ? nothing : _PlainBranch(call, condition, then_arm, else_arm)
 end

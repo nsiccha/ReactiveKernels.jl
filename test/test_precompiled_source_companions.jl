@@ -93,11 +93,25 @@ using ReactiveKernels, Test
                                     stdout = stdout, stderr = stderr))
         @test setup_ok
         setup_ok || return
+        # Both matrix broadcast generators inspect the stable division helpers.
+        # Exercise the paths with and without a shared operand in both worlds.
+        matrix_probe = """
+            let A = [1.0 2.0 3.0; 4.0 5.0 6.0], u = [0.5, -0.5]
+                add = Base.Broadcast.broadcasted(+, A, u)
+                @test (@inferred ReactiveKernels._spreads_operands(add)) === false
+                @test (@inferred ReactiveKernels._native_broadcast_materialize(add)) == A .+ u
+                div = Base.Broadcast.broadcasted(ReactiveKernels._rk_div_by_of,
+                    A, ReactiveKernels._RwFn(exp), u)
+                @test (@inferred ReactiveKernels._spreads_operands(div)) === true
+                @test (@inferred ReactiveKernels._native_broadcast_materialize(div)) ≈ A ./ exp.(u)
+            end
+            """
         # Loading RK from source preserves the definition worlds of its
         # globals. A later-defined wrapper type must not be referenced by an
         # earlier source-call generator, even for an ordinary RK-owned cache.
         source_probe = """
             using Test, ReactiveKernels
+            $matrix_probe
             @kernel affine(x::Float64) = begin
                 y = 2 * x + 1
                 return y
@@ -137,6 +151,7 @@ using ReactiveKernels, Test
             stdout = stdout, stderr = stderr))
         probe = """
             using Test, ReactiveKernels, WarmSourceConsumer
+            $matrix_probe
             include($(repr(audit)))
             using .TypeStabilityAudit: findings, rk_or_generated
             const RK = ReactiveKernels

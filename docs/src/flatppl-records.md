@@ -155,3 +155,35 @@ package, register the provider in `__init__`. FlatPPL asks the providers before
 it reads any other source. JAX and C++ use the same providers, but prefer an
 `@traceable` source and do not call `translate_input`. Return `nothing` for
 argument types that the graph does not fit.
+
+## Fill a vector in a helper
+
+A helper can fill a fresh real vector one entry at a time. Here the first
+entry starts a recurrence. The text contains one scan even for a single entry.
+
+```@example flatpplrecords
+function smooth_series(x, a)
+    y = Vector{Float64}(undef, length(x))
+    y[1] = a * x[1]
+    for i in 2:length(x)
+        y[i] = y[i-1] * a + x[i]
+    end
+    y
+end
+@kernel smooth(x, a) = y = smooth_series(x, a)
+src = flatppl_source(smooth, (x=[0.1, 0.3, 0.5], a=0.8))
+print(src)
+```
+
+For a full loop over `1:n`, each arm must write `y[i]` exactly once.
+Independent entries translate like a comprehension. An inner loop over
+`1:m` can accumulate a real number in order. A guarded read of `y[i-j]`
+for inner index `j` uses a window of `m` entries. The guard must exclude
+positions before the first entry. The lengths must be positive. RK refuses
+unproved writes and reads, and general `while` loops.
+
+When an inner sum reads earlier entries, the text contains a scan
+inside a scan. Older FlatPPL compilers can confuse the two scans'
+arguments and report `record has no field` during StableHLO compilation.
+The [FlatPPL Rust scope fix](https://github.com/nsiccha/flatppl-rust/commit/30eea4520b2c41e042f8dc354e6c4a773cb4f4ba)
+keeps the two argument lists separate.

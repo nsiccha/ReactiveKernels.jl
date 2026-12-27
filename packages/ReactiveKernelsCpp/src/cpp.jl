@@ -2209,10 +2209,13 @@ function _cpp_return!(ctx, value)
     nothing
 end
 # Whether `ex` is a statement that only runs: it leaves the body or loop, or
-# assigns or lengthens a vector. `a && ex` then is `if a; ex; end`, not a Boolean.
+# assigns or lengthens a vector, or is a block that ends in such a statement, as a
+# `break` of nested loops is (`_nest_breaks`). `a && ex` then is `if a; ex; end`, not a
+# Boolean.
 _cpp_only_runs(ex) = _cpp_transparent_macro(ex) ? _cpp_only_runs(ex.args[end]) :
     ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :(+=), :(-=), :(*=), :(/=)) ||
-    _cpp_is_push(ex) || ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]))
+    _cpp_is_push(ex) || ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]) ||
+    ex.head === :block && !isempty(ex.args) && _cpp_only_runs(ex.args[end]))
 # Macros that change no value the translation computes: `@inbounds` and
 # `@boundscheck` decide only whether Julia checks indices, which the
 # translation always checks, and `@simd` lets Julia reorder a loop's
@@ -2476,6 +2479,7 @@ function _cpp_expr(ctx, ex; final = false)
             lifted = Emission.recorded_lambda(_cpp_refusal(ctx), ex.args[2:end])
             lifted === nothing && _cpp_error(ctx, "unrecognized source record constructor")
             lambda, captures, mod = lifted
+            lambda = Emission.written_generators(_cpp_refusal(ctx), lambda, mod)
             locals = Dict{Symbol,Any}(n => _cpp_expr(ctx, x) for (n, x) in pairs(captures))
             return _cpp_closure(_cpp_subcontext(ctx; mod, locals, captures = nothing), lambda)
         end
@@ -4448,6 +4452,8 @@ function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURC
         "has no generated body, and no recipe source reached it")
     params, body, captures = Emission.operation_body(_cpp_refusal(ctx), f, source)
     mod = _kernel_endpoint_source_module(f)
+    # A function built with `compile_helper` keeps no other source of its generators.
+    source isa Expr || (body = Emission.written_generators(_cpp_refusal(ctx), body, Emission.record_module(f)))
     body = _stable_spliced_body(body, params, captures, mod)
     _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(_zip(params, args)),
                 mod, captures, arguments = params)

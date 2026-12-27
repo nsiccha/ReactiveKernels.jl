@@ -16,7 +16,19 @@ class _RKZip:
 
 function _jax_function_call(ctx::_JaxContext, ::typeof(zip), args::Vector{_PyVal})
     ctx.host === nothing && return _jax_traceable_or_lowered(ctx, zip, args)
-    parts = [_host_iterable_value(ctx, a) for a in args]
+    # A saved zip must keep the array that later stores will use. Take
+    # ownership now if a store reaches the iterator, before it captures
+    # the old array. A read-only source needs no copy.
+    parts = map(args) do a
+        for change in ctx.host.missed
+            n = change.missed.written
+            haskey(ctx.locals, n) && ctx.locals[n].code == a.code && _host_is_numeric_array(a.T) || continue
+            any(((l, _),) -> l.kind === :other && l.whole === n, change.missed.steps) || continue
+            a = _host_own_together!(ctx, n)
+            break
+        end
+        _host_iterable_value(ctx, a)
+    end
     name = _jax_module_helper!(ctx.mod, "_RKZip", _HOST_ZIP)
     T = Base.Iterators.Zip{Tuple{(_jax_typeof(a) for a in args)...}}
     _PyVal(name * "(" * join(first.(parts), ", ") * ")", T, true)

@@ -82,7 +82,11 @@ end
     Q_dot::Matrix{Float64} = Q * (Fm .* M)
     C::Matrix{Float64} = transpose(Q) * Q_bar
     FC::Matrix{Float64} = Fm .* C
-    H::Matrix{Float64} = (FC + transpose(FC)) / 2
+    # The mean of `FC` and its transpose. Two entries near the largest number have a
+    # finite mean and no finite sum; they are halved first. Elsewhere the sum is
+    # halved, which keeps the last digit of entries near the smallest number.
+    D::Matrix{Float64} = FC + transpose(FC)
+    H::Matrix{Float64} = ifelse.(isfinite.(D), D ./ 2, FC ./ 2 .+ transpose(FC) ./ 2)
     S_bar::Matrix{Float64} = Q * H * transpose(Q)
     U::Matrix{Float64} = Matrix(UpperTriangular(S_bar))
     # Twice what stands above the diagonal and once what stands on it. The size is

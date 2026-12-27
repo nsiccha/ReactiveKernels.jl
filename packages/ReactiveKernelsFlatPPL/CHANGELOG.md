@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.23
+
+- **New** A helper can allocate a `Vector{Float64}` and write one entry per
+  iteration of a `for` loop. Independent entries use a map, a scalar
+  accumulation in an inner loop keeps its order, and a read of an earlier
+  entry uses a scan. The loop can start at two if the helper writes the first
+  entry beforehand. A rejected fill names the helper and the statement.
+- **Fixed** A helper called once per cell could ignore its argument and return
+  a whole vector that the translator treated as one number per cell. That call
+  is now refused.
+
+## 0.1.22
+
+- **New:** `x * a`, `a * x` and `x / a` of a whole real vector `x` and a number `a`
+  translate, as `x .* a` and `x ./ a` did, and so does a product with several numbers, as
+  `0.5 * x * a`. They stopped with `no recorded source for *`. A vector of integers or a matrix
+  times a number is still refused, and so is an integer input as divisor that is not positive.
+- **Fixed, wrong results.** A product or a sum of several numbers is computed from the left, as in
+  Julia, so integers that come first stay integers: `2 * n * x[1]` in an arm of a conditional gave
+  another value where `2n` overflows or is above 2^53. `0.1f0 * n * x[1]`, which Julia starts in
+  single precision, is refused. It was computed in double precision.
+- **Fixed, wrong results.** In a dotted call over a record, `g.(Ref(p), b)`, a function that returns
+  `p.w .* y` with a vector `p.w`, or a field alone, is refused. The text paired the entries of `p.w`
+  with those of `b` where there are equally many, or gave one number for all entries.
+- **Fixed:** in a plate's cell, an integer can stand beside a vector of the cell, as in
+  `sum(1 .- v .* v)` or `2 * v`. It stopped with `unaligned ragged inputs`; only `1.0 .- v .* v` worked.
+
 ## 0.1.21
 
 - **Fixed:** a scan in plate cell `i` can use `2:length(column[i])`
