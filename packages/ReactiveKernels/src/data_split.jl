@@ -33,7 +33,7 @@ Base.show(io::IO, s::DataSplit) =
     print(io, "DataSplit(prepared = (", join(s.prepared, ", "), "))")
 
 """
-    data_split(spec; data, have, want, types=nothing, keep=()) -> DataSplit
+    data_split(spec; data, have, want, types=nothing, keep=(), compact_rows=true) -> DataSplit
 
 Split the cut `have => want` of `spec` around its data inputs `data` (names
 from `have`), so that a program computes what depends on the data alone once
@@ -72,11 +72,16 @@ what crosses its C interface, and what its translation computes.
 set's values or sizes. `keep` names ports the data determine which `prepared`
 lists first whether or not they qualify, in the order given. `want` may list
 several ports; a value any of them needs is prepared.
+
+With `compact_rows=true`, an eligible data-only matrix read by a varying
+product is prepared on distinct inputs, with indices for restoring the
+requested rows. Request the matrix in `want` or `keep` to retain its full
+shape. Use `compact_rows=false` for the previous prepared field layout.
 """
 data_split(spec::KernelSpec; data, have = _KERNEL_DEFAULT_BOUNDARY, want = _KERNEL_DEFAULT_BOUNDARY,
-           types = nothing, keep = ()) =
+           types = nothing, keep = (), compact_rows::Bool = true) =
     Emission.in_latest_world(() -> _data_split(_NativeSplitJudge(), "data_split", spec, data, have, want,
-                                               types, keep), DataSplit)
+                                               types, keep, compact_rows), DataSplit)
 
 # What the Julia code of its producer says about one data-only value.
 struct _NativeSplitValue
@@ -400,7 +405,7 @@ function _sorted_partitions(spec::KernelSpec)
                getfield(spec, :want_names), nothing)
 end
 
-function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want, types, keep)
+function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want, types, keep, compact_rows = true)
     spec = _sorted_partitions(spec)
     g = getfield(spec, :graph)
     haves = _kernel_selected_values(spec, have, getfield(spec, :have_names), :have)
@@ -430,6 +435,15 @@ function _data_split(judge::Emission.SplitJudge, caller, spec, data, have, want,
         Emission.split_input!(judge, id, v.name, T)
     end
     bound = Set{ValueId}(canon_id(g, v.id) for v in inputs)
+    if compact_rows
+        selected = plan(g; have = haves, want = wants)
+        compact = _compact_row_plan(selected, inputs, types; keep = kept, split = true)
+        if compact !== selected
+            g = compact.graph
+            spec = KernelSpec(g, getfield(spec, :ports), getfield(spec, :port_order),
+                              getfield(spec, :have_names), getfield(spec, :want_names), nothing)
+        end
+    end
     bind!(found) = (union!(bound, found); _each(id -> Emission.split_bind!(judge, id), found))
     ids = ValueId[]
     if !isempty(kept)

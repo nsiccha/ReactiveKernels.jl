@@ -5,6 +5,8 @@ module DataSplitTests
 # prepares, or leaves, is one the judge must tell apart.
 using ReactiveKernels, LinearAlgebra, Test
 using ReactiveKernels: data_split, DataSplit
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
 
 tupled(x) = x isa Tuple ? x : (x,)
 inputs_of(spec) = [v.name for v in plan(spec).have]
@@ -40,18 +42,21 @@ const DN_TYPES = (; q = Vector{Float64}, x = Vector{Float64}, y = Vector{Float64
     split = data_split(dn_model; data = (:x, :y, :m), want = :lp, types = DN_TYPES)
     @test split isa DataSplit
     # `size(omega2, 2)`, `axes(omega2, 1)`, `n` and `width` are cheap: they stay.
-    @test split.prepared == [Symbol("f.omega2"), Symbol("f.PHI"), :total]
+    @test split.prepared == [Symbol("f.omega2"), :total, Symbol("f.PHI_index"), Symbol("f.PHI_compact")]
     @test inputs_of(split.varying) == [:q, :x, :y, :m, split.prepared...]
     @test inputs_of(split.data) == [:x, :y, :m]
-    @test split.types == merge(DN_TYPES, NamedTuple{Tuple(split.prepared)}((Matrix{Float64}, Matrix{Float64}, Float64)))
-    @test sprint(show, split) == "DataSplit(prepared = (f.omega2, f.PHI, total))"
+    @test split.types == merge(DN_TYPES, NamedTuple{Tuple(split.prepared)}((Matrix{Float64}, Float64, Vector{Int}, Matrix{Float64})))
+    @test sprint(show, split) == "DataSplit(prepared = (f.omega2, total, f.PHI_index, f.PHI_compact))"
+    x = [-1.0, 0.0, -0.0, 1.0, 0.0]
+    _, _, index, table = prepare(split.data)(x, ones(5), 3)
+    @test index == [1, 2, 3, 4, 2] && size(table) == (4, 3)
     for (x, y, m) in (([-1.0, 0.0, 1.0], [1.0, -0.5, 2.0], 2), (collect(range(-2.0, 0.5; length = 7)), ones(7), 4))
         q = collect(range(0.4, -0.3; length = m + 1))
         @test natively(split, (q, x, y, m), (x, y, m)) ≈ prepare(dn_model; want = :lp)(q, x, y, m) rtol = 1e-14
     end
     @test data_split(dn_model; data = (:x, :y, :m), want = :lp, types = Tuple(DN_TYPES)).prepared == split.prepared
     kept = data_split(dn_model; data = (:x, :y, :m), want = :lp, types = DN_TYPES, keep = (:width, :total))
-    @test kept.prepared[1:2] == [:width, :total] && length(kept.prepared) == 4
+    @test kept.prepared[1:2] == [:width, :total] && length(kept.prepared) == 5
 end
 
 # What borrows an input: a check returning it, in the statement or behind a call
@@ -251,6 +256,182 @@ end
     @test occursin("data_split: `data` names no input", message(; data = ()))
     @test occursin("data_split: `data` names `total`, which is not an input of this cut", message(; data = :total))
     @test occursin("data_split: `keep` names `scale`, which the data inputs do not determine", message(; data = :x, keep = :scale))
+end
+
+@kernel dn_powers(x::Vector{Float64}, m::Int) = begin
+    centre = sum(x) / length(x)
+    table = [(v - centre)^k for v in x, k in 1:m]
+    return table
+end
+@kernel dn_trend(x::Vector{Float64}, w::Vector{Float64}) = begin
+    design = dn_powers(x, 2)
+    result = design * w
+    return result
+end
+
+@testset "a typed call still checks and centres its original arguments" begin
+    s = data_split(dn_trend; data = :x, want = :result)
+    @test :design_compact in s.prepared
+    @test any(c -> c.f isa ReactiveKernels._AuthoredCallCheck, plan(s.data).checks)
+    x, w = [1.0, 3.0, 1.0], [2.0, 0.5]
+    @test natively(s, (x, w), (x,)) ≈ prepare(dn_trend)(x, w)
+    @test prepare(dn_trend; bound = (; x))(w) ≈ prepare(dn_trend)(x, w)
+end
+
+# Two rows can use the same group, and one row can occur in several groups.
+# The matrix is also available by its original name for an observation query.
+@kernel row_basis(x::Matrix{Float64}, m::Int, groups::Vector{Int},
+                  w::Vector{Float64}, weights::Matrix{Float64}) = begin
+    rows = plate(1:size(x, 1)) do i
+        values = plate(1:m) do j
+            factors = plate(1:size(x, 2)) do k
+                return cos(x[i, k] * j)
+            end
+            return prod(factors)
+        end
+        return values
+    end
+    basis = isempty(rows) ? zeros(0, m) : stack(rows; dims = 1)
+    shared = basis * w
+    selected = weights[groups, :]
+    grouped = vec(sum(basis .* selected; dims = 2))
+    inline = vec(sum(basis .* weights[groups, :]; dims = 2))
+    projected = shared .- sum(shared) / length(shared)
+    score = sum(abs2, shared) + sum(abs2, grouped)
+    return (shared, grouped)
+end
+
+@kernel positioned(x::Vector{Float64}, w::Vector{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        return [x[i] + i]
+    end
+    basis = stack(rows; dims = 1)
+    result = basis * w
+end
+
+@testset "one data table for shared and grouped predictions" begin
+    data, want = (:x, :m, :groups), (:shared, :grouped)
+    split = data_split(row_basis; data, want)
+    @test :basis_compact in split.prepared && !(:basis in split.prepared)
+    @test count(==(Matrix{Float64}), values(split.types)) == 1
+    make, predict = prepare(split.data), prepare(split.varying)
+    one = prepare(extract(split.varying; want = :grouped))
+    @test inputs_of(split.varying) == [:x, :m, :groups, :w, :weights, split.prepared...]
+    @test :basis_compact in inputs_of(extract(split.varying; want = :shared))
+    @test :basis_compact in [v.name for v in plan(split.data).want]
+    x = [0.1 0.3; 0.2 0.4; 0.1 0.3; 0.1 0.5; 0.2 0.4; 0.1 0.3]
+    for (a, m, g, ng) in ((x, 3, [1, 2, 1, 2, 1, 2], 7),       # sparse, one pair repeats
+                           (x[[1, 2, 1, 2], :], 4, [1, 1, 2, 2], 2),  # complete grid
+                           (x[1:2, :], 1, [1, 1], 1),           # unique
+                           (x[1:0, :], 2, Int[], 2))            # empty
+        w = collect(1.0:m)
+        weights = reshape(collect(1.0:(ng * m)), ng, m)
+        full = [prod(cos.(a[i, :] .* j)) for i in axes(a, 1), j in 1:m]
+        prepared = make(a, m, g)
+        fields = NamedTuple{Tuple(split.prepared)}(prepared)
+        @test fields.basis_compact[fields.basis_index, :] ≈ full
+        @test size(fields.basis_compact) == (size(unique(a; dims = 1), 1), m)
+        @test length(fields.grouped_rows) == length(unique(zip(fields.basis_index, g)))
+        @test fields.grouped_groups[fields.grouped_index] == g
+        expected = vec(sum(full .* weights[g, :]; dims = 2))
+        args = (a, m, g, w, weights, prepared...)
+        shared, grouped = predict(args...)
+        @test shared ≈ full * w && grouped ≈ expected
+        @test one(args...) ≈ expected
+        @test one(a, m, g, w, 2 .* weights, prepared...) ≈ 2 .* expected
+    end
+    g, m = [1, 2, 1, 2, 1, 2], 3
+    w, weights = [0.2, 0.4, -0.5], [0.1 0.2 0.3; -0.4 0.9 -0.8]
+    full = prepare(row_basis; want = :basis)(x, m, g, w, weights)
+    expected = vec(sum(full .* weights[g, :]; dims = 2))
+    bound = prepare(row_basis; want, bound = (; x, m, groups = g))
+    @test all(isapprox.(bound(w, weights), (full * w, expected)))
+    # A changing row input or a changing number of columns stays live.
+    @test !(:basis_compact in data_split(row_basis; data = (:m, :groups), want).prepared)
+    @test !(:basis_compact in data_split(row_basis; data = (:x, :groups), want).prepared)
+    @test :basis in data_split(row_basis; data, want, keep = :basis).prepared
+    @test :basis in data_split(row_basis; data, want = (:basis, :shared)).prepared
+    @test :basis in data_split(row_basis; data, want, compact_rows = false).prepared
+    more = data_split(row_basis; data, want = (:projected, :inline))
+    projected, inline = natively(more, (x, m, g, w, weights), (x, m, g))
+    @test projected ≈ full * w .- sum(full * w) / length(g)
+    @test inline ≈ expected
+    @test :basis_compact in more.prepared && !(:basis in more.prepared)
+    @test data_split(positioned; data = :x, want = :result).prepared == [:basis]
+    runwith(g, W) = predict(x, m, g, w, W, make(x, m, g)...)[2]
+    @test_throws BoundsError runwith(fill(3, length(g)), weights)
+    @test_throws DimensionMismatch runwith([1, 2], weights)
+    @test_throws DimensionMismatch runwith(g, weights[:, 1:2])
+    @test runwith([2], weights) ≈ full * weights[2, :]
+    @test runwith(g, weights[:, 1:1]) ≈ vec(sum(full .* weights[g, 1:1]; dims = 2))
+end
+
+# The child unpacks a single settings record and the caller unpacks the
+# varying weights. The type of each field matters on both sides of the cut.
+@kernel axis_table(x, settings) = begin
+    width, powers, origin = settings
+    m = length(powers)
+    rows = plate(1:size(x, 1)) do i
+        values = plate(1:m) do j
+            return ((x[i, 1] - origin[1]) / width[1])^powers[j]
+        end
+        return values
+    end
+    basis = isempty(rows) ? zeros(0, m) : stack(rows; dims = 1)
+end
+@kernel axis_terms(x::Vector{Float64},
+                   settings::@NamedTuple{width::Vector{Float64}, powers::Vector{Int}, origin::Vector{Float64}},
+                   groups::Vector{Int}, params::Tuple{Vector{Float64},Matrix{Float64}}) = begin
+    coefficients, by_group = params
+    design = axis_table(x, settings)
+    shared = design * coefficients
+    rows = by_group[groups, :]
+    grouped = vec(sum(design .* rows; dims = 2))
+    return (shared, grouped)
+end
+
+@testset "destructured row settings and weights in a composed kernel" begin
+    settings = (; width = [2.0], powers = [1, 2], origin = [-1.0])
+    params = ([2.0, 3.0], [1.0 2.0; 3.0 4.0])
+    split = data_split(axis_terms; data = (:x, :settings, :groups))
+    @test :design_compact in split.prepared && !(:design in split.prepared)
+    @test :grouped_index in split.prepared
+    make = prepare(split.data; type_stability = :error)
+    predict = prepare(split.varying; type_stability = :error)
+    for x in ([1.0, 3.0, 1.0], [1.0, 3.0, 5.0])
+        groups = [1, 2, 1]
+        prepared = make(x, settings, groups)
+        fields = NamedTuple{Tuple(split.prepared)}(prepared)
+        @test size(fields.design_compact) == (length(unique(x)), 2)
+        expected = prepare(axis_terms)(x, settings, groups, params)
+        @test predict(x, settings, groups, params, prepared...) == expected
+        bound = prepare(axis_terms; bound = (; x, settings, groups))
+        @test bound(params) == expected
+        @test any(a -> a isa Matrix && size(a) == size(fields.design_compact), bound.constants)
+    end
+end
+
+@testset "reverse through the shared and grouped products" begin
+    s = data_split(row_basis; data = (:x, :m, :groups), want = :score)
+    make, score = prepare(s.data), prepare(s.varying)
+    m, w = 3, [0.2, 0.4, -0.5]
+    x = [0.1 0.3; 0.2 0.4; 0.1 0.3; 0.2 0.4; 0.1 0.3]
+    full = [prod(cos.(x[i, :] .* j)) for i in axes(x, 1), j in 1:m]
+    # The last pair repeats, so both products must accumulate its derivative.
+    for (g, n) in (([1, 1, 2, 2, 1], 2), ([1, 1, 2, 3, 1], 3))
+        weights = reshape(collect(1.0:(n * m)), n, m)
+        args = (x, m, g, w, weights, make(x, m, g)...)
+        ad = prepare_ad(score, AutoEnzyme(; mode = Enzyme.Reverse), args...; active = (:w, :weights))
+        value, (dw, dweights) = ad_value_and_gradient(ad, args...)
+        a, b = full * w, vec(sum(full .* weights[g, :]; dims = 2))
+        @test value ≈ sum(abs2, a) + sum(abs2, b)
+        @test dw ≈ 2 .* (full' * a)
+        expected = zeros(n, m)
+        for i in eachindex(g)
+            expected[g[i], :] .+= 2 .* b[i] .* full[i, :]
+        end
+        @test dweights ≈ expected
+    end
 end
 
 end
