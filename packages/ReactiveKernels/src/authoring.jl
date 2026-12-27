@@ -648,14 +648,10 @@ function _kernel_provenance_key(recipe::Recipe)
             return _KernelProvenanceKey(_kernel_source_token(op),
                                         _kernel_provenance_captures(op))
         return (:kernel_lowered_call, call_identity, recipe.cost,
-                _kernel_output_types(recipe))
+                map(valtype, recipe.outputs))
     end
-    (:kernel_plain_op, op, recipe.cost, _kernel_output_types(recipe))
+    (:kernel_plain_op, op, recipe.cost, map(valtype, recipe.outputs))
 end
-# With the type that a recipe gives an input: the same call without a type is checked there,
-# not converted, so the two stay apart.
-_kernel_output_types(recipe::Recipe) = _any_of(_input_assignment, recipe.outputs) ?
-    (map(valtype, recipe.outputs), map(_input_assignment, recipe.outputs)) : map(valtype, recipe.outputs)
 
 # The key of one of the two identity recipes around a guarded call's private
 # boundary (`_kernel_add!`): `:entry` reads the child's result into the

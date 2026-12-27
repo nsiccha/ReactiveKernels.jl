@@ -102,6 +102,31 @@ end
     q = _part(u)
     kinds = (typeof(p), typeof(q))
 end
+# The same call for an input's recipe with a type and for a typed local, which both convert.
+const _mean_calls = Ref(0)
+_mean(eta) = (_mean_calls[] += 1; exp(eta))
+@kernel _mean_or_log(mu::Float64) = begin
+    log_mu::Float64 = log(mu)
+    @recipe mu::Float64 = _mean(log_mu)
+    logpdf(y::Float64)::Float64 = y * log_mu - mu
+end
+@kernel _by_mean_and_log(y::Float64, eta::Float64) = begin
+    mu::Float64 = _mean(eta)
+    a::Float64 = _mean_or_log(mu).logpdf(y)
+    b::Float64 = _mean_or_log(; log_mu = eta).logpdf(y)
+    both::Float64 = a + b
+end
+@kernel _calls_both(y::Float64, eta::Float64) = begin
+    total::Float64 = _by_mean_and_log(y, eta)
+end
+@kernel _local_mean(eta::Float64) = begin
+    mean::Float64 = _mean(eta)
+    s::Float64 = 3mean
+end
+@kernel _input_mean(mu::Float64, eta::Float64) = begin
+    @recipe mu::Float64 = _mean(eta)
+    t::Float64 = 2mu
+end
 # The input is declared and its recipe is not: the value is checked, as before.
 @kernel _untyped_recipe(u::Vector{Float64}, v::Vector{Float64}) = begin
     @recipe v = view(u, 2:3)
@@ -170,6 +195,21 @@ end
     end
     renamed = ReactiveKernels.rename(_reads_typed, :v => :part)
     @test prepare(renamed; have = (:u,), want = :kind)(u) === Vector{Float64}
+end
+
+@testset "a typed local and a typed recipe share an equal call" begin
+    calls(f, args...) = (_mean_calls[] = 0; f(args...); _mean_calls[])
+    both = prepare(_calls_both)
+    @test both(2.0, 0.5) ≈ 2 * (2.0 * 0.5 - exp(0.5))
+    @test calls(both, 2.0, 0.5) == 1
+    for kernel in (merge(_local_mean, _input_mean), merge(_input_mean, _local_mean))
+        cut(have, want) = prepare(kernel; have, want)
+        @test cut(:eta, (:s, :t))(0.5) == (3exp(0.5), 2exp(0.5))
+        @test calls(cut(:eta, (:s, :t)), 0.5) == 1
+        # One value under two names: either gives the other.
+        @test cut(:mean, :t)(2.0) === 4.0
+        @test cut(:mu, :s)(2.0) === 6.0
+    end
 end
 
 @testset "the order of the recipes does not matter" begin

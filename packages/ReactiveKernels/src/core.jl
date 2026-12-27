@@ -130,6 +130,7 @@ struct _AuthoredDeclaration
     role::Symbol
 end
 _converts(d::_AuthoredDeclaration) = d.role === :local || d.role === :assigned
+_converts(::Nothing) = false
 _input_assignment(v) = v.declaration !== nothing && v.declaration.role === :assigned
 
 """
@@ -3297,21 +3298,33 @@ Base.@nospecializeinfer function _keyed_positions(g::Graph, keyed::_KeyedRecipes
 end
 
 # The earlier recipe that computes what a recipe with `cse_key` over the
-# canonical inputs `canon_ins` and `arity` outputs would: the first in recipe
+# canonical inputs `canon_ins` and the outputs `outs` would: the first in recipe
 # order, among `positions` when a table names them and among all otherwise.
 Base.@nospecializeinfer function _cse_recipe(g::Graph, @nospecialize(cse_key),
-        canon_ins::Vector{ValueId}, arity::Int, positions::Union{Nothing,Vector{Int}})
+        canon_ins::Vector{ValueId}, @nospecialize(outs::Tuple),
+        positions::Union{Nothing,Vector{Int}})
     recipes = g.recipes
     for index in (positions === nothing ? eachindex(recipes) : positions)
         r = recipes[index]
         r.effectful && continue
         r.cse_key === nothing && continue
         isequal(r.cse_key, cse_key) || continue
-        length(r.outputs) == arity || continue
+        length(r.outputs) == nfields(outs) || continue
         _canonical_ids_equal(g, r.inputs, canon_ins) || continue
+        _assigned_alike(r.outputs, outs) || continue
         return r
     end
     nothing
+end
+# A recipe with a type converts what it gives an input. Without one the value is checked, so
+# the two stay apart. A typed local converts too and shares the call.
+Base.@nospecializeinfer function _assigned_alike(@nospecialize(a::Tuple), @nospecialize(b::Tuple))
+    for i in 1:nfields(a)
+        x, y = getfield(a, i)::Value, getfield(b, i)::Value
+        _input_assignment(x) && !_converts(y.declaration) && return false
+        _input_assignment(y) && !_converts(x.declaration) && return false
+    end
+    true
 end
 
 # A recipe's operands as the tuple it stores them in, from a value, a tuple or
@@ -3347,7 +3360,7 @@ Base.@nospecializeinfer function _add_recipe!(g::Graph,
         keyed === nothing && (keyed = _assembly_table(g))
         positions = keyed === nothing ? nothing : _keyed_positions(g, keyed, cse_key)
         r = keyed !== nothing && positions === nothing ? nothing :
-            _cse_recipe(g, cse_key, canon_ins, length(outs), positions)
+            _cse_recipe(g, cse_key, canon_ins, outs, positions)
         if r !== nothing
             alias_plan = _cse_alias_plan(g, outs, r.outputs, cse_key)
             _register_operands!(g, ins)

@@ -27,7 +27,8 @@ are recorded in the git history only.
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
   kernel used to refuse the value with a `MethodError`. A value for `W` from the caller, or
-  from a recipe without a type, is checked as before.
+  from a recipe without a type, is checked as before. Such a recipe shares an equal call with a
+  typed local, and no longer with a name without a type, which is not converted.
 - `prepare_nonallocating` keeps one buffer for the `Array` that a typed local or recipe makes of
   a view, a reshaped view, a transpose or a range where the assignment calls the function itself,
   as in `W::Matrix{Float64} = reshape(view(u, r), m, n)`. It used to make a new array at every call.
