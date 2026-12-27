@@ -551,6 +551,14 @@ foreach(on_the_host, (own_loop_in_a_local_function, argument_copied, argument_re
                       copies_in_a_loop, sums_of_a_growing_vector))
 # A new vector that is made from one that grew.
 @traceable copy_grown(x) = begin v = Float64[]; push!(v, x[1]); w = push!(copy(v), 3.0); append!(w, v); sum(w) + 10length(v) end
+@traceable grown_temporaries(x) = begin
+    v = Float64[]
+    push!(v, x[1])
+    w = push!(Float64.(v), 3.0)
+    u = push!(collect(v), 3.0)
+    t = push!(v[v .> 0], 2.0)
+    sum(w) + sum(u) + sum(t) + 10length(v)
+end
 @traceable result_grown(x) = begin v = Float64[]; push!(v, x[1]); w = push!(v .* 2, 3.0); u = append!(v + v, [3.0, 4.0]); sum(w) + 10sum(u) + length(v) end
 @traceable longest_kept(x) = begin
     best = Float64[]; push!(best, 0.0); for q in x; cand = push!(copy(best), q); if sum(cand) > sum(best); best = cand; end; end; sum(best) + length(best)
@@ -569,7 +577,7 @@ end
     b = $(foldr((i, r) -> Expr(:&&, :(has_large(x, $i - 40.0)), r), 1:16; init = :(has_large(x, 50.0))))
     (a ? 1.0 : 0.0) + (b ? 10.0 : 0.0) + x[1]
 end
-foreach(on_the_host, (copy_grown, result_grown, longest_kept, argument_or_new, one_of_many))
+foreach(on_the_host, (copy_grown, grown_temporaries, result_grown, longest_kept, argument_or_new, one_of_many))
 # `let v = v` is the vector around it, also where that one grew.
 @traceable grown_in_an_equal_let(x) = begin
     v = Float64[]; push!(v, x[1]); let v = v; push!(v, 2.0); append!(v, x); end

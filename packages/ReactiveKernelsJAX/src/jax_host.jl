@@ -2039,9 +2039,15 @@ function _host_grown_target!(ctx::_JaxContext, f, ex)
         push!(ctx.host.growing, s)
         return _host_listify!(ctx, s)
     end
-    ex isa Expr && ex.head in (:ref, :.) &&
-        _jax_error("`", f, "` onto `", ex, "`, an element of a collection, has no host ",
-                   "translation", _jax_where(ctx))
+    if ex isa Expr && ex.head in (:ref, :.)
+        # Float64.(v) and v[v .> 0] produce their own vectors. A field
+        # or an entry such as rows[1] can still name the caller's vector.
+        numbers(a) = _symbol_haskey(ctx.locals, a) && _host_is_numeric_array(ctx.locals[a].T)
+        fresh = ex.head === :ref ? !ctx.host.views && numbers(ex.args[1]) :
+                _jax_dotted_call(ex) && any(numbers, ex.args[2].args)
+        fresh || _jax_error("`", f, "` onto `", ex, "`, an element of a collection, has no host ",
+                            "translation", _jax_where(ctx))
+    end
     _jax_is_array(c.T) && _jax_rank(c.T) == 1 ||
         _jax_error("`", f, "` onto a `", c.T, "` has no host translation", _jax_where(ctx))
     name = _jax_fresh(ctx, :grown)
