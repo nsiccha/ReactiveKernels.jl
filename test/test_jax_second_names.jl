@@ -2397,6 +2397,11 @@ end
     by_sign = second_filled_by_sign(x)
     copied = second_filled_copy(x)
 end
+# The same calls on bound data, which `prepare_data` runs.
+@kernel jax_second_filled_bound(s::Float64, x::Vector{Float64}) = begin
+    all = s .* [second_filled(x), second_filled_whole(x), second_filled_through(x),
+                second_filled_by_sign(x), second_filled_copy(x)]
+end
 # The helper may return another array: which one the two names hold is not known.
 @traceable second_given_or_new(out, x) = x[1] > 0 ? out : zero(x)
 @kernel jax_second_given_or_new(x::Vector{Float64}) = begin
@@ -2409,11 +2414,13 @@ end
 end
 @testset "jax_source: a helper writes an array and returns it" begin
     @test second_filled([2.0, 3.0]) == 10.0
-    cases = [(; name = "$want, length $(length(x)), data=$data", kernel = jax_second_filled, have = (:x,), want, data,
-                args = (x,), grad = isempty(data))
-             for x in ([2.0, 3.0], [-1.0, 4.0, 8.0, 0.25])
-             for want in (:first, :whole, :through, :by_sign, :copied) for data in ((), (:x,))]
-    rk_jax_test_cases(cases)
+    xs = ([2.0, 3.0], [-1.0, 4.0, 8.0, 0.25])
+    traced = [(; name = "$want, length $(length(x))", kernel = jax_second_filled, have = (:x,), want, data = (),
+                 args = (x,), grad = true)
+              for x in xs for want in (:first, :whole, :through, :by_sign, :copied)]
+    bound = [(; name = "bound, length $(length(x))", kernel = jax_second_filled_bound, have = (:s, :x), want = :all,
+                data = (:x,), args = (1.5, x), grad = false) for x in xs]
+    rk_jax_test_cases([traced; bound])
     @test_throws JAXEmissionError jax_source(jax_second_given_or_new; want = :y)
 end
 
