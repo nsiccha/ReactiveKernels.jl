@@ -340,6 +340,61 @@ end
     end
 end
 
+# The call through f may have left its arguments sharing an array. Whether
+# the next call can change one of them depends on what x holds.
+@traceable second_keep(v, x) = v
+@traceable second_record_value(m, x) = m.v
+@traceable second_through(x, f, m) = f(m, x)
+@traceable second_weights(x, f, m) = begin
+    c = zeros(2)
+    c[1] = second_through(x, f, m)
+    c
+end
+@traceable second_set_first(x, c, at) = begin
+    z = x[at]
+    z[1] = c[1]
+    z
+end
+@traceable second_select(x, at, f, m) = begin
+    c = second_weights(x, f, m)
+    second_set_first(x, c, at)
+end
+@traceable second_update_mixed!(x, at) = begin
+    z = x[at]
+    z[1] = 4.0
+    x[at] .= 2.0
+    nothing
+end
+@kernel jax_second_selection(x::Vector{Float64}, at::Vector{Int}) = begin
+    selected = second_select(x, at, second_keep, 2.0)
+    total = sum(x) + sum(selected)
+    span = second_select(x, 1:2, second_record_value, (; v = 2.0, other = 2 .* x))
+    shared = let rows = [copy(x), copy(x)], other = rows
+        second_set_first(rows, [2.0], 1)
+        other[1]
+    end
+    mixed = let a = copy(x), b = a
+        second_update_mixed!(a, at)
+        b
+    end
+end
+@kernel jax_second_selection_bound(t::Float64, x::Vector{Float64}, at::Vector{Int}) = begin
+    s = t * sum(second_select(x, at, second_keep, 2.0))
+end
+@testset "jax_source: a helper writes into a selection or a shared row" begin
+    x, at = [1.0, 3.0], [2, 1]
+    kernel = jax_second_selection
+    @test prepare(kernel; want = :selected)(x, at) == [2.0, 1.0]
+    @test jax_source(kernel; want = (:selected, :span)) isa JAXSource
+    traced = [(; name = string(want), kernel, have = (:x, :at), want, data = (), args = (x, at), grad = false)
+              for want in (:selected, :span, :shared, :mixed)]
+    repeated = (; name = "repeated index", kernel, have = (:x, :at), want = :total, data = (),
+                  args = (x, [2, 1, 1]), grad = [3.0, 1.0])
+    bound = (; name = "prepare_data", kernel = jax_second_selection_bound, have = (:t, :x, :at), want = :s,
+               data = (:x, :at), args = (3.0, x, at), grad = 3.0)
+    rk_jax_test_cases([traced; repeated; bound])
+end
+
 # Each helper calls the previous two. The source grows by two calls per
 # level, even though following every path to the store grows much faster.
 @traceable second_chain_pair(x, y) = x + y
