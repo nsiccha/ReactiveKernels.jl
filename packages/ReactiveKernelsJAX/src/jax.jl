@@ -13996,6 +13996,20 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxClosure, args::Vector{_Py
 end
 
 function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types)
+    m = try
+        which(Tuple{_jax_callable_type(f), types...})
+    catch
+        nothing
+    end
+    # Julia 1.13 forwards even a positional call through pairs((;)). For
+    # Base's unary methods, pass the original capture so writes reach the
+    # caller's array. More specific methods still need their own bodies.
+    if f isa _JaxClosure && m !== nothing && m.module === Base &&
+            m.sig in (Tuple{Base.Fix1,Any}, Tuple{Base.Fix2,Any})
+        g, x = f.captures
+        y = only(args)
+        return _jax_call(ctx, _jax_function_of(g), f.F <: Base.Fix1 ? [x, y] : [y, x])
+    end
     infos = try
         _jax_lowered_code(f, types)
     catch
@@ -14025,11 +14039,6 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
     for st in ci.code
         st isa Core.ReturnNode ? (isdefined(st, :val) && count_uses(st.val)) :
         st isa Core.GotoIfNot ? count_uses(st.cond) : count_uses(st)
-    end
-    m = try
-        which(Tuple{_jax_callable_type(f), types...})
-    catch
-        nothing
     end
     # A Vararg method's last slot holds its trailing arguments as one tuple.
     # `splats` keeps them as values, so a splat of that slot (`g(args...)`,

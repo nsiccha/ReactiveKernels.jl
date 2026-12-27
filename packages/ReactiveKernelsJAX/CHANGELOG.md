@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.9
+
+- On Julia 1.13, `jax_source` again translates positional calls such as
+  `p = Base.Fix1(f, x)` followed by `p(y)`, and likewise for `Base.Fix2`.
+  It could stop at an empty keyword collection even when no keywords
+  were supplied.
+
 ## 0.1.8
 
 - `jax_source` now accepts a helper that writes into `z = x[at]` after
