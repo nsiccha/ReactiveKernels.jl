@@ -1,4 +1,5 @@
 module RuntimeDefinitionTests
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp, Test
 import Enzyme
 const RK = ReactiveKernels

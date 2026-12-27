@@ -7,7 +7,7 @@ the generated derivative rule's effect. The optional original artifact bundle
 also compares the reporter's emitted module on the identical data and point.
 The real two-site model was not supplied.
 
-Use a Julia environment containing this checkout's ReactiveKernels,
+Use a Julia environment containing this checkout's ReactiveKernels, ReactiveKernelsJAX,
 ReactiveKernelsDistributionKernels, and ReactiveKernelsPPL, and a Python with
 JAX and NumPy. Run under the host's normal compute budget:
 

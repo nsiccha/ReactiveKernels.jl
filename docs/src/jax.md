@@ -2,10 +2,14 @@
 
 Julia's `jax_source` emits a Python module that runs a supported graph boundary with JAX.
 
+Add `packages/ReactiveKernelsJAX` from the same revision as ReactiveKernels.
+Load it before calling `jax_source` or `jax_driver`. The core alone can read
+a `JAXSource` and report its inputs, runtime checks and Python requirements.
+
 ## Emitted function
 
 ```@example jax
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 
 @kernel quadratic(x::Float64, scale::Float64) = begin
     value::Float64 = scale * x^2

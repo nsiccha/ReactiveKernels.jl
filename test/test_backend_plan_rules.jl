@@ -10,7 +10,7 @@ module TestBackendPlanRules
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import ReactiveKernelsJS
 import ReactiveKernels as RK
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel scalar_local(n::Int64) = begin
     y::Float64 = n

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.394
+## 0.2.396
 
 - **Fixed:** a kernel reads a captured variable that hides another of the same
   name around it, as in `let a = c`, `for a in …` or `let a = 2a` inside a
@@ -41,6 +41,25 @@ are recorded in the git history only.
 - **Fixed:** the reverse rule of `rk_symmetric_eigvecs` takes the mean of two finite entries
   without overflowing when only their sum is too large, as for two numbers near 1e308. Where their
   sum is finite the order of operations is unchanged.
+
+## 0.2.395
+
+- **Breaking:** To call `jax_source` or `jax_driver`, add
+  `packages/ReactiveKernelsJAX` at the same revision and load it with
+  `using ReactiveKernelsJAX`. The requests, results and errors remain in
+  ReactiveKernels. Reading a result still needs only the core.
+- The procedure printer is now `ReactiveKernelsJAX.ProceduresJAX`. Packages
+  that add translations use the names documented by `?ReactiveKernelsJAX`,
+  such as `translate_call` and `elementwise`, in place of private core names.
+- FlatPPL and JAX share the core's graph copy for emission. Neither back
+  end loads the other.
+
+## 0.2.394
+
+- `Base.vect(a, b)` and `getindex(Float64, a, b)`, the calls that Julia makes of `[a, b]` and
+  `Float64[a, b]`, make their array in the item's storage, as those do. `wgsl_source` refused a
+  kernel with such a call, which generated code may write, and `prepare_nonallocating` of a
+  `Procedure` allocated there.
 
 ## 0.2.393
 

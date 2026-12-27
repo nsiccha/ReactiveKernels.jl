@@ -2075,11 +2075,7 @@ function _cpp_loop_signature(ex)
     (ex.head, ex.args[1], line === nothing ? nothing : body.args[line])
 end
 function _cpp_loop!(lower_once, ctx, ex)
-    # A comparison can precede the assignment whose result it reads on
-    # the next iteration. Discard such identities before lowering the body.
-    for code in _cpp_loop_roots(ctx, ex)
-        delete!(ctx.ownership.views.origins, code)
-    end
+    _cpp_carried_roots!(ctx, ex)
     loops = ctx.ownership.loops
     block(lowered) = (lowered isa Tuple ? last(lowered) : lowered).lines
     leaves = _cpp_leaves_loop(ex.args[2])
@@ -4464,8 +4460,31 @@ function _cpp_source_operation(ctx, op::_KernelSourceOp, args, source)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
     f isa _KernelBranch && Emission.translates_whole_branch(f, source) && (f = f.call)
     f isa _KernelSource || return _cpp_call(ctx, op.f, args)
-    _cpp_source_call(ctx, f, args, source)
+    written = _cpp_written_generators(_cpp_refusal(ctx), op, f, source)
+    written === nothing && return _cpp_source_call(ctx, f, args, source)
+    params, body, captures, mod = written
+    _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(_zip(params, args)), mod, captures, arguments = params)
 end
+
+# The formals, body, captures and module of a source operation whose generated
+# body holds a generator that its recipe source writes as one, or `nothing`.
+# A definition supplied as an expression (`KernelSpec(expr)`, `kernel_from_expr`)
+# is built without Julia's closure lowering, so every step has a generated body,
+# and `[2x for x in o]` is `collect(Base.Generator(record, o))` in it, the element
+# a source record of its own (`_constructor_lift`, kernel_constructors.jl). The
+# recipe source still reads `[2x for x in o]`, and is lowered as the same step of
+# a `@kernel` is, whose closure Julia owns (`_cpp_written_recipe`).
+function _cpp_written_generators(refuse, op::_KernelSourceOp, f::_KernelSource, source)
+    getfield(f, :companion) !== nothing && source isa Expr && _has_generator(source) || return nothing
+    params, body, _ = Emission.operation_body(refuse, f)
+    _cpp_calls_generator(body) || return nothing
+    spelled = Set{Symbol}()
+    _source_symbols!(spelled, source)
+    (Symbol[_spelled_parameter_name(p, spelled) for p in params], source, getfield(f, :captures),
+     _kernel_endpoint_source_module(op))
+end
+_cpp_calls_generator(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (ex.head === :call && ex.args[1] === GlobalRef(Base, :Generator) || any(_cpp_calls_generator, ex.args))
 
 # A prepared kernel called as a value is lowered from its plan. An execution
 # copy keeps the compiled body and discards the plan, so it has nothing to
@@ -4762,6 +4781,11 @@ end
 function _cpp_source_op_field_keys(ctx, op::_KernelSourceOp, source, j)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
     f isa _KernelSource && getfield(f, :companion) !== nothing || return nothing
+    written = _cpp_written_generators(_cpp_refusal(ctx), op, f, source)
+    if written !== nothing
+        names, body, captures, mod = written
+        return _cpp_body_field_keys(ctx, body, names, mod, captures, j)
+    end
     names, body, captures = Emission.operation_body(_cpp_refusal(ctx), f, source)
     mod = _kernel_endpoint_source_module(f)
     _cpp_body_field_keys(ctx, _stable_spliced_body(body, names, captures, mod), names, mod, captures, j)

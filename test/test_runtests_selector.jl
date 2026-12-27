@@ -10,6 +10,9 @@
     # A back end's file runs here if it is named, on every system.
     @test _select_test_files(["test_js_run"]) == ("test_js_run.jl",)
     @test "ReactiveKernelsJS" in _loads(joinpath("..", "packages", "ReactiveKernelsJS", "test", "test_js_run.jl"))
+    @test _select_test_files(["test_jax_source"]) == ("test_jax_source.jl",)
+    @test "ReactiveKernelsJAX" in _loads(joinpath("..", "packages", "ReactiveKernelsJAX", "test", "test_jax_source.jl"))
+    @test "ReactiveKernelsJAX" in _loads("test_alias_runtime_emission.jl")
     @test _select_test_files(["benchmark"]) ==
         ("test_package_boundary.jl", "test_ci_compiled_modules.jl",
          "test_handwritten_benchmarks.jl")

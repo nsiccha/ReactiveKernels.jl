@@ -5,7 +5,7 @@ named tuple or an immutable struct, and its fields may be such records in turn
 (RK 0.2.339).
 
 ```@example jaxrecords
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 
 struct Dose
     amount::Float64

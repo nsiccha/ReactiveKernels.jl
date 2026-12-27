@@ -6,7 +6,7 @@ module IdentityMatrixTests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, LinearAlgebra, Libdl
 import Eigen_jll
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
