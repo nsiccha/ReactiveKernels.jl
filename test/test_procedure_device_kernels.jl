@@ -1564,6 +1564,25 @@ end
     written = Float64(length(repr(x)))
     fields = Float64(nfields(2 .* x) + length(propertynames(x)))
 end
+# Local functions that ask for the type of an argument by a name that `where` binds.
+@kernel asks_by_where(x::Vector{Float64}) = begin
+    plain = begin
+        kind(v::T) where {T} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
+    above = begin
+        kind(v::T) where {T<:AbstractArray} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
+    below = begin
+        kind(v::T) where {T>:Vector{Float64}} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
+    between = begin
+        kind(v::T) where {Union{}<:T<:AbstractArray} = T === Vector{Float64} ? 1.0 : 2.0
+        kind(2 .* x)
+    end
+end
 # Functions that are only for Julia's own arrays.
 device_vector_only(v::Vector{Float64}) = sum(v)
 device_scaled_only(v::Vector{Float64}; by = 1.0) = sum(v) * by
@@ -1608,6 +1627,10 @@ end
     @test occursin("another one in Julia", shown(needs_arrays, :asked_bits))
     @test occursin("`device_scaled_only` takes no others", shown(calls_vectors_only, :keyword))
     @test shown(needs_none, :total) == "SingleMethod(plated)"
+    for want in asks_by_where.want_names
+        alone = prepare_nonallocating(plated_method(asks_by_where, (want,), (x,)))
+        @test alone(x) == alone(x) == prepare(asks_by_where; want)(x) == 1.0
+    end
     for want in asks_how_made.want_names
         p = plated_method(asks_how_made, (want,), (x, rows))
         alone, value = prepare_nonallocating(p), prepare(asks_how_made; want)(x, rows)

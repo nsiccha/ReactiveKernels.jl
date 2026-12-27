@@ -261,8 +261,10 @@ function _names_a_type(ex)
     named = _names_within(signature.args[1])
     any(signature.args[2:end]) do T
         bounded = Meta.isexpr(T, (:<:, :>:), 2)
-        name = bounded ? T.args[1] : T
-        name in mentioned || count(==(name), named) > 1 && !(bounded && T.args[2] in (:Number, :Real, :Integer, :AbstractFloat))
+        # `A <: T <: B` is a comparison.
+        name = bounded ? T.args[1] : Meta.isexpr(T, :comparison, 5) ? T.args[3] : T
+        name isa Symbol && (name in mentioned ||
+            count(==(name), named) > 1 && !(bounded && _symbol_in(T.args[2], (:Number, :Real, :Integer, :AbstractFloat))))
     end
 end
 # Whether code that stays as it is asks something that has another answer in a slot. The type of

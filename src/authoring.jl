@@ -7336,7 +7336,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # The value that a recipe assigns to `name`, annotated with `T` or not.
     function assigned_value(name, T)
         port = :($port_values_var[$(port_indices[name])])
-        T !== nothing && name in have_names ? :($(GlobalRef(@__MODULE__, :_kernel_typed_output!))($graph_var, $port)) : port
+        T !== nothing && _symbol_in(name, have_names) ? :($(GlobalRef(@__MODULE__, :_kernel_typed_output!))($graph_var, $port)) : port
     end
     recipe_statements = Any[]
     consumed_names = Set{Symbol}()
@@ -7367,7 +7367,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             cost = 1.0
             join_ref = _runtime_call(==, outputs[1][1] => authored_rhs, converted_argument)::Bool ?
                        GlobalRef(@__MODULE__, :_kernel_alias_argument!) :
-                       outputs[1][2] !== nothing && outputs[1][1] in have_names ?
+                       outputs[1][2] !== nothing && _symbol_in(outputs[1][1], have_names) ?
                        GlobalRef(@__MODULE__, :_kernel_alias_typed!) : alias_ref
             push!(recipe_statements, :($join_ref($graph_var,
                                      $port_values_var[$(port_indices[outputs[1][1]::Symbol])],

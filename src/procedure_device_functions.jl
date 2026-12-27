@@ -259,9 +259,14 @@ function _read_source!(found, ex, own, passed)
     foreach(a -> walk(a, within), ex.args)
 end
 # The names of a function's arguments, with its own and those that `where` binds.
-_parameters(a) = a isa Symbol ? Symbol[a] : !(a isa Expr) ? Symbol[] :
-    a.head in (:(::), :kw, :(=), :..., :(<:)) ? (length(a.args) < 2 && a.head === :(::) ? Symbol[] : _parameters(a.args[1])) :
-    a.head in (:tuple, :call, :parameters, :where, :block) ? reduce(append!, map(_parameters, a.args); init = Symbol[]) : Symbol[]
+_parameters(a) = _parameters!(Symbol[], a)
+function _parameters!(names, a)
+    a isa Symbol && return push!(names, a)
+    a isa Expr || return names
+    a.head in (:(::), :kw, :(=), :..., :(<:)) && !(length(a.args) < 2 && a.head === :(::)) && _parameters!(names, a.args[1])
+    a.head in (:tuple, :call, :parameters, :where, :block) && foreach(b -> _parameters!(names, b), a.args)
+    names
+end
 # The parts of an assignment's target that are no names, as `y[k]`.
 _places(target) = target isa Symbol ? () : Meta.isexpr(target, (:(::), :...)) ? _places(target.args[1]) :
     Meta.isexpr(target, (:tuple, :parameters)) ? reduce(append!, map(_places, target.args); init = Any[]) : (target,)
