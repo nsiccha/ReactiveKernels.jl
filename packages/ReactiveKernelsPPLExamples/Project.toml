@@ -26,6 +26,7 @@ PosteriorDB = "0.6, 0.7"
 ReactiveKernels = "0.1.674, 0.2"
 ReactiveKernelsCpp = "0.1.2"
 ReactiveKernelsDistributionKernels = "0.1"
+ReactiveKernelsJAX = "0.1.2"
 SciMLBase = "3.46"
 SciMLSensitivity = "7.119"
 SpecialFunctions = "2"
@@ -38,12 +39,13 @@ Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["DifferentiationInterface", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsCpp", "ReactiveKernelsJS", "Statistics", "Test"]
+test = ["DifferentiationInterface", "Enzyme", "Libdl", "MutatingFunctions", "Random", "ReactiveKernelsCpp", "ReactiveKernelsJAX", "ReactiveKernelsJS", "Statistics", "Test"]
 
 [sources]
 MutatingFunctions = {url = "https://github.com/nsiccha/MutatingFunctions.jl.git", rev = "03397c5280e7bd27169d1f6eb2119a702b7d9340"}

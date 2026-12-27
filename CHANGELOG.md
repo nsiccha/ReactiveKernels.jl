@@ -24,11 +24,15 @@ are recorded in the git history only.
 
 ## 0.2.395
 
-- `jax_source` translates a helper that writes an array it is given and returns the
-  whole array, also where it returns early or passes on what another helper returned:
-  after `v = fill!(out, x)` a later write through `v` or `out` is read through both. It
-  was refused, because the names might share an array. A helper that returns its
-  argument on one path and another array on the other is still refused.
+- **Breaking:** To call `jax_source` or `jax_driver`, add
+  `packages/ReactiveKernelsJAX` at the same revision and load it with
+  `using ReactiveKernelsJAX`. The requests, results and errors remain in
+  ReactiveKernels. Reading a result still needs only the core.
+- The procedure printer is now `ReactiveKernelsJAX.ProceduresJAX`. Packages
+  that add translations use the names documented by `?ReactiveKernelsJAX`,
+  such as `translate_call` and `elementwise`, in place of private core names.
+- FlatPPL and JAX share the core's graph copy for emission. Neither back
+  end loads the other.
 
 ## 0.2.394
 

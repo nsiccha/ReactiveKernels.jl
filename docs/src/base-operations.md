@@ -31,7 +31,7 @@ use their logical lengths, excluding padding. Ordinary backend AD differentiates
 the checked read.
 
 ```@example singleton_source
-using ReactiveKernels, ReactiveKernelsCpp
+using ReactiveKernels, ReactiveKernelsJAX, ReactiveKernelsCpp
 @kernel scalar_coordinate(u::Vector{Float64}) = only(u)
 f = prepare(scalar_coordinate)
 python_source = jax_source(scalar_coordinate);

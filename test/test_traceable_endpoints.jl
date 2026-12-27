@@ -3,7 +3,7 @@ using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Lib
 import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     lognormal, normal, standard_normal
-include(joinpath(@__DIR__, "jax_python.jl"))
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 # A `@traceable` method calls a kernel-object endpoint as an `@kernel` body
 # does: `lognormal(a, b).logpdf(x)` is the endpoint's math, evaluated where it

@@ -1,5 +1,5 @@
 using Documenter, DocumenterVitepress, ReactiveKernels
-using ReactiveKernelsDistributionKernels, ReactiveKernelsCpp, ReactiveKernelsFlatPPL, ReactiveKernelsJS, ReactiveKernelsWGSL
+using ReactiveKernelsDistributionKernels, ReactiveKernelsJAX, ReactiveKernelsCpp, ReactiveKernelsFlatPPL, ReactiveKernelsJS, ReactiveKernelsWGSL
 using AlgebraOfVega: write_vitepress_head
 using DocsFits: vitepress_theme_install
 
@@ -17,7 +17,7 @@ end
 makedocs(
     sitename = "ReactiveKernels.jl",
     repo = Documenter.Remotes.GitHub("nsiccha", "ReactiveKernels.jl"),
-    modules = [ReactiveKernels, ReactiveKernelsDistributionKernels, ReactiveKernelsCpp, ReactiveKernelsFlatPPL, ReactiveKernelsJS, ReactiveKernelsWGSL],
+    modules = [ReactiveKernels, ReactiveKernelsDistributionKernels, ReactiveKernelsJAX, ReactiveKernelsCpp, ReactiveKernelsFlatPPL, ReactiveKernelsJS, ReactiveKernelsWGSL],
     plugins = [Tutorials.BuildAssets()],
     format = DocumenterVitepress.MarkdownVitepress(
         repo = "github.com/nsiccha/ReactiveKernels.jl",

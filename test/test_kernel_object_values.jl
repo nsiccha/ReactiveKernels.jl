@@ -5,7 +5,7 @@ using ReactiveKernels: cpp_source
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: lognormal, gamma, weibull, normal
 import Distributions, Enzyme
 
-isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+isdefined(@__MODULE__, :rk_jax_available) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 # A distribution law passed to a function as a value (snag
 # `rkppl-keyword-di-acd8dcb2`, decision `1h2jmlk`): BayesianRegressionModels'

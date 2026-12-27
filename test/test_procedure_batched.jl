@@ -5,7 +5,7 @@ module ProcedureBatchedTests
 using ReactiveKernels
 using ReactiveKernels.Procedures
 using Test
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 const P = ReactiveKernels.Procedures
 const V, M = Vector{Float64}, Matrix{Float64}
