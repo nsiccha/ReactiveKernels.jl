@@ -172,7 +172,9 @@ function variants(line)
         own = Module(:Named)
         Core.eval(own, :(import ReactiveKernels: @kernel))
         f = isdefined(Base, name) ? getglobal(Base, name) : name === :dot ? getglobal(m, :dot) : continue
-        try Core.eval(own, :($name(xs...) = $other($f(xs...)))); Core.eval(own, :(using LinearAlgebra)); name === :sin || Core.eval(own, :(by_entry(x) = sin(x) * x)) catch; continue end
+        # `nameof(:)` is `Colon`, a type of Julia's, and `Colon(xs...) = …` alone adds a constructor to that from Julia 1.12 on, which stays.
+        try Core.eval(own, :(function $name end)); Core.eval(own, :($name(xs...) = $other($f(xs...)))); Core.eval(own, :(using LinearAlgebra)); name === :sin || Core.eval(own, :(by_entry(x) = sin(x) * x)) catch; continue end
+        late(getglobal, own, name) === f && error("this module has no `", name, "` of its own, but a method for Julia's")
         k, p = a_kernel(own, line)
         push!(rows, "own `$name`" => verdict(k, p))
     end
