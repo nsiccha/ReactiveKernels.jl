@@ -119,6 +119,12 @@ end
 @kernel _calls_both(y::Float64, eta::Float64) = begin
     total::Float64 = _by_mean_and_log(y, eta)
 end
+# The author says that the two are one, whatever the types say.
+@kernel _one_by_key(eta::Float64, p::Float64, q::Float64) = begin
+    @recipe (cse_key = :mean) p::Float64 = _mean(eta)
+    @recipe (cse_key = :mean) q = _mean(eta)
+    sum_pq::Float64 = p + q
+end
 @kernel _local_mean(eta::Float64) = begin
     mean::Float64 = _mean(eta)
     s::Float64 = 3mean
@@ -210,6 +216,10 @@ end
         @test cut(:mean, :t)(2.0) === 4.0
         @test cut(:mu, :s)(2.0) === 6.0
     end
+    by_key = prepare(_one_by_key; have = :eta, want = :sum_pq)
+    @test by_key(0.5) == 2exp(0.5)
+    @test calls(by_key, 0.5) == 1
+    @test prepare(_one_by_key; have = :p, want = :q)(3.0) === 3.0
 end
 
 @testset "the order of the recipes does not matter" begin
