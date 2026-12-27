@@ -1668,6 +1668,8 @@ using Test
 import ReactiveKernels as RK
 using ReactiveKernels: @kernel, plate
 
+include("flatppl_target.jl")
+
 @kernel literal(z, x, groups) = begin
     y = plate(z, groups) do u, g
         exp(u) .+ 0.0 .* x[g]
@@ -1740,7 +1742,13 @@ emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
     @test_throws "different cell layouts" emit(paired, (; x, groups, other=reverse(groups)))
     @test_throws "lazy branch" emit(guarded, (; x, groups, w=-1.0))
     @test_throws ArgumentError emit(weighted, (; d..., w=z))
-    @test_throws ArgumentError emit(weighted, (; d..., w=1))
+    # An integer that all cells share scales their entries as Julia does.
+    for w in (1, -2, 0), g in (groups, [[4,4,2],[6]])
+        inputs = (; z=z[1:length(g)], x, groups=g, w)
+        packed = (; inputs..., groups=RK.flatppl_segments(g))
+        @test evaluate(emit(weighted, inputs), packed) ≈ reduce(vcat, RK.prepare(weighted; want=:y)(values(inputs)...))
+        @test evaluate(emit(totals, inputs), packed) ≈ RK.prepare(totals; want=:y)(values(inputs)...)
+    end
     @test_throws ArgumentError emit(weighted, (; d..., z=[1.,2.]))
     @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],Int[],[1]]))
     @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],[7],[1]]))
