@@ -175,36 +175,9 @@ FlatPPL has no local names, so RK writes a Julia local at each use. In a long
 kernel it writes a repeated part once, as an argument of a further function
 named `<name>_shared<n>`.
 
-Helpers can start from `zero(eltype(x))`. A helper can also fill a fresh
-real vector one entry at a time. Here the first entry starts a recurrence.
-The text contains one scan even for a single entry.
-
-```@example flatppl
-function smooth_series(x, a)
-    y = Vector{Float64}(undef, length(x))
-    y[1] = a * x[1]
-    for i in 2:length(x)
-        y[i] = y[i-1] * a + x[i]
-    end
-    y
-end
-@kernel smooth(x, a) = y = smooth_series(x, a)
-src = flatppl_source(smooth, (x=[0.1, 0.3, 0.5], a=0.8))
-print(src)
-```
-
-For a full loop over `1:n`, each arm must write `y[i]` exactly once.
-Independent entries translate like a comprehension. An inner loop over
-`1:m` can accumulate a real number in order. A guarded read of `y[i-j]`
-for inner index `j` uses a window of `m` entries. The guard must exclude
-positions before the first entry. The lengths must be positive. RK refuses
-unproved writes and reads, and general `while` loops.
-
-When an inner sum reads earlier entries, the text contains a scan
-inside a scan. Older FlatPPL compilers can confuse the two scans'
-arguments and report `record has no field` during StableHLO compilation.
-The [FlatPPL Rust scope fix](https://github.com/nsiccha/flatppl-rust/commit/30eea4520b2c41e042f8dc354e6c4a773cb4f4ba)
-keeps the two argument lists separate.
+Helpers can start from `zero(eltype(x))` or
+[fill a fresh vector in a loop](flatppl-records.md#Fill-a-vector-in-a-helper).
+RK maps independent entries and scans for reads of earlier entries.
 
 A real sum over `1:n` with a real initializer retains its accumulation order.
 For weights `w`, use this moving sum with `h=length(past)` and
