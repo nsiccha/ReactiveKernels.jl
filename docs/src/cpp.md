@@ -113,8 +113,8 @@ Expose captured or bound numerical data as HAVE inputs.
 
 ## Supported source and errors
 
-Source recorded by `@kernel` and `@traceable` supports scalar math, unit-range
-`for` and `while` loops, lazy branches, numerical tuples, fresh vectors, copies,
+Source recorded by `@kernel` and `@traceable` supports scalar math,
+[integer-range](cpp-functions.md#Ranges-with-a-step) `for` and `while` loops, lazy branches, numerical tuples, fresh vectors, copies,
 reductions, plates and [scans](scan.md). Scans carry scalars or numerical tuples
 with numerical history; empty sequences execute no cell or step.
 Comparison chains (`lo<=x<=hi`) evaluate shared operands once and short-circuit.
@@ -168,10 +168,11 @@ C linkage cannot. Inactive checks remain inactive.
 `CppEmissionError` identifies unsupported source and its recipe. Both runtimes
 reject noncontiguous inputs, callables as inputs
 ([a function the source writes](cpp-functions.md) is translated), dynamic tuple indices,
-named-column history, constructing stepped ranges and writes to borrowed inputs.
-The exception runtime additionally rejects matrix/tuple inputs and outputs,
-multiple WANTs, owned aliases, locals holding both owned and borrowed arrays,
-array-valued tuple fields or scan carries, and Boolean scan history.
+named-column history and writes to borrowed inputs.
+The exception runtime additionally rejects matrix/tuple inputs, matrix results,
+multiple WANTs, locals holding both owned and borrowed arrays, array-valued
+scan carries, Boolean scan history and
+[sharing it cannot establish](cpp-shared-arrays.md).
 
 ## Portable status interface
 

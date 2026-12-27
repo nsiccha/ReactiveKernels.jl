@@ -30,6 +30,7 @@ of an array, such as `view(A, :, j) .= x`, is refused: write `A[:, j] .= x`. Fro
 share an array but need not (`b = flag ? A : C`), or no store spells the entry (a
 list that holds one array twice, `rows = [A, A]`), a later read of the other name is
 refused. So is one of an array that a local function (`f = w -> …`) wrote into.
+From 0.2.384 `v = fill!(out, x)` names `out` too.
 `rows[1] = y` puts another array into a list: a name that was read before, by
 `a = rows[1]` or `(a, b) = rows`, keeps the old one, also where a helper makes the
 store (from 0.2.350; before, `a` got the new values without an error). From

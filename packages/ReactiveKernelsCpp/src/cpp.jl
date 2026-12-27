@@ -3508,7 +3508,8 @@ function _cpp_call(ctx, f, args)
         value = only(args)
         # Text is empty when it holds no bytes, as Julia's `isempty` of a
         # string tests (`ncodeunits(s) == 0`).
-        value isa _CppValue && value.T <: AbstractString && return _CppValue("(" * value.code * ").empty()", Bool)
+        value isa _CppValue && (value.T <: AbstractString || value.T === _CppStepRange) &&
+            return _CppValue("(" * value.code * ").empty()", Bool)
         return _CppValue("(rk_cpp::length(" * _cpp_code(ctx, only(args)) * ") == 0)", Bool)
     elseif f === eachindex
         length(args) == 1 || _cpp_error(ctx, "multiple eachindex arguments are not translated yet")
@@ -5173,12 +5174,15 @@ template<class T> view<T> prefix(const std::vector<T>& a, int64_t n) {
     cpp_source(spec; have, want, types=nothing, name=:kernel, runtime=:exceptions, gradient=()) -> String
 
 Emit C++17 source for a supported RK plan. In the default exception runtime,
-one scalar or vector output is supported. Scalars are C ABI
+one scalar, vector or tuple output is supported. Scalars are C ABI
 arguments; each vector input becomes `const T* <name>_data, int64_t <name>_size`.
 The selected `name` has C linkage. A scalar WANT returns its scalar value. A
 vector WANT appends `T* rk_result_data, int64_t rk_result_capacity` and returns
 its length as `int64_t`; the caller owns that result storage. Passing a null
 result pointer and zero capacity queries the length without copying.
+A tuple of numbers, vectors and matrices returns through the records that
+`runtime=:portable` uses, described below:
+`void name(const name_inputs*, name_outputs*)`.
 Lengths remain runtime inputs. Index checks
 throw C++ exceptions, which an embedding wrapper must catch before crossing its
 foreign-function boundary. This emitter contains no AD implementation: compile

@@ -9,6 +9,7 @@ module CppViewWriteTests
 # Enzyme plugin and clang++-21 and opt-21 are found.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError, @traceable
+include("../../../test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 
@@ -922,16 +923,6 @@ const CASES = [
 kernel(name) = getglobal(CppViewWriteTests, name)
 const INPUTS = ([1.0, 2.0, 3.0], [-0.5, 4.0, 0.25], [2.0, -3.5, 1.5])
 
-# The flags of the sanitizers the compiler can build and run a program with.
-function sanitizers(compiler, dir)
-    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
-    write(joinpath(dir, "probe.cpp"), "int main() { return 0; }\n")
-    probe = joinpath(dir, "probe")
-    ok = success(pipeline(`$compiler $flags $probe.cpp -o $probe`; stderr = devnull)) &&
-        success(pipeline(`$probe`; stderr = devnull))
-    ok ? flags : String[]
-end
-
 @testset "C++ views and later writes to their parents: $runtime" for (column, runtime) in
                                                                       ((2, :exceptions), (3, :portable))
     translated = Symbol[]
@@ -978,7 +969,7 @@ end
         file, binary = joinpath(dir, "views.cpp"), joinpath(dir, "views")
         write(file, program)
         flags = runtime === :portable ? ["-fno-exceptions"] : String[]
-        run(`$compiler -std=c++17 -O1 $(sanitizers(compiler, dir)) $flags $file -o $binary`)
+        run(`$compiler -std=c++17 -O1 $(cpp_sanitizers(; compiler)) $flags $file -o $binary`)
         lines = split(chomp(read(addenv(`$binary`, "ASAN_OPTIONS" => "detect_leaks=0"), String)), '\n')
         @test length(lines) == length(INPUTS) * length(translated)
         results = Iterators.Stateful(lines)

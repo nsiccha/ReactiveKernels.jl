@@ -105,6 +105,18 @@ builds Julia's text. The portable runtime reports the status alone: it computes
 each element in order, so an element that fails reports its own error, and
 keeps no text. Keywords, as in `string(n; base = 2)`, are not translated.
 
+## Ranges with a step
+
+An integer range may have a step of either sign that is known only when the code
+runs: `for i in length(x):-1:1`, `x[n:-k:1]` and `sum(a:s:b)` translate for
+`Int64` ends and steps (ReactiveKernelsCpp 0.1.8+). A loop stays one loop however
+long the range is. A step of 0 is Julia's `ArgumentError`. `length` of a range
+with more than `typemax(Int64)` entries is an overflow error, where Julia's wraps.
+
+`promote_type` of types that follow from the inputs is known while translating,
+so `convert(promote_type(Float64, typeof(a)), a)` is a plain conversion. The
+operand of `typeof` is still evaluated once, with its effects and errors.
+
 ## Loops over tuples
 
 A `for` loop over a tuple, such as the tuple of columns a data check

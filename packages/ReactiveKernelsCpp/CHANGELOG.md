@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.8
+
+- **Added:** `cpp_source` translates integer ranges with a step, such as
+  `for i in length(x):-1:1` and `x[a:s:b]`, and `promote_type` of known types,
+  as in `convert(promote_type(Float64, typeof(a)), a)`, in both runtimes.
+- **Added:** in the exception runtime, a helper may write its array argument
+  and return it. Both names then hold one array, so a later write through
+  either is read through both. A tuple may hold arrays.
+- **Added:** in the exception runtime, one tuple or named tuple WANT returns
+  through input and output records:
+  `void name(const name_inputs*, name_outputs*)`. The records are those of
+  `runtime = :portable`; errors throw. Scalar and vector entries keep their
+  signatures.
+- **Fixed:** in the exception runtime, `a = b = zeros(n)` gives both names one
+  array. A write through `a` was not read through `b`.
+
 ## 0.1.7
 
 - `cpp_source` translates plates over `eachrow` and `eachcol` of matrices.

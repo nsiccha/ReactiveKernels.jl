@@ -43,6 +43,8 @@ struct step_range {
     bool operator!=(const iterator& other) const { return done != other.done; }
   };
   bool empty() const { return first != last && (step > 0) != (last > first); }
+  // Whether it has an entry `i`, also where its length does not fit int64_t.
+  bool has(int64_t i) const { return i >= 1 && static_cast<uint64_t>(i) - 1 <= steps && !empty(); }
   iterator begin() const { return {first, step, steps, empty()}; }
   iterator end() const { return {0, 0, 0, true}; }
 };
@@ -76,17 +78,16 @@ struct step_range {
   return static_cast<int64_t>(static_cast<uint64_t>(a.first) + static_cast<uint64_t>(i - 1) * static_cast<uint64_t>(a.step));
 }
 @INLINE@ int64_t @AT@(@CONTEXT@const step_range& a, int64_t i) {
-  const int64_t n = length(@PASS@a);
   @BOUNDS@
   return in_range_get(a, i);
 }
 @PORTABLE@}
 #endif
 """, (portable ? (
-        "@KIND@" => "PORTABLE", "@INLINE@" => "RK_CPP_ALWAYS_INLINE", "@CONTEXT@" => "context& ctx, ", "@PASS@" => "ctx, ",
+        "@KIND@" => "PORTABLE", "@INLINE@" => "RK_CPP_ALWAYS_INLINE", "@CONTEXT@" => "context& ctx, ",
         "@ZERO@" => "if (RK_CPP_UNLIKELY(ctx.error)) return {1, 1, 0, 0};\n  if (RK_CPP_UNLIKELY(b.step == 0)) { ctx.error = 1; return {1, 1, 0, 0}; }",
         "@SKIP@" => "if (RK_CPP_UNLIKELY(ctx.error)) return 0;", "@LONG@" => "{ ctx.error = 8; return 0; }", "@AT@" => "get",
-        "@BOUNDS@" => "if (RK_CPP_UNLIKELY(ctx.error)) return 0;\n  if (RK_CPP_UNLIKELY(i < 1 || i > n)) { ctx.error = 3; return 0; }",
+        "@BOUNDS@" => "if (RK_CPP_UNLIKELY(ctx.error)) return 0;\n  if (RK_CPP_UNLIKELY(!a.has(i))) { ctx.error = 3; return 0; }",
         "@PORTABLE@" => """
             // Every entry lies between the ends.
             RK_CPP_ALWAYS_INLINE index_interval index_span(const step_range& a) {
@@ -94,7 +95,7 @@ struct step_range {
             }
             RK_CPP_ALWAYS_INLINE int64_t broadcast_get(const step_range& a, int64_t i) { return a.first == a.last ? a.first : in_range_get(a, i); }
             """) : (
-        "@KIND@" => "EXCEPTIONS", "@INLINE@" => "inline", "@CONTEXT@" => "", "@PASS@" => "",
+        "@KIND@" => "EXCEPTIONS", "@INLINE@" => "inline", "@CONTEXT@" => "",
         "@ZERO@" => "if (b.step == 0) throw std::invalid_argument(\"RK range step is zero\");",
         "@SKIP@\n  " => "", "@LONG@" => "throw std::overflow_error(\"RK range length\");", "@AT@" => "at",
-        "@BOUNDS@" => "if (i < 1 || i > n) throw std::out_of_range(\"RK range index\");", "@PORTABLE@" => ""))...)
+        "@BOUNDS@" => "if (!a.has(i)) throw std::out_of_range(\"RK range index\");", "@PORTABLE@" => ""))...)

@@ -611,9 +611,9 @@ function _cpp_record_export(ctx, plan, input_types, names, input_end, result, na
     for (n, (field, layout)) in _zip(names, inputs.fields)
         T = layout.T
         if _cpp_abi_scalar(T)
-            _cpp_line!(child, "const $(layout.cname) $n = $source->$field;")
+            _cpp_line!(child, "[[maybe_unused]] const $(layout.cname) $n = $source->$field;")
         else
-            _cpp_vector_input!(child, n, eltype(T), "$source->$field.data", "$source->$field.length")
+            _cpp_vector_input!(child, n, eltype(T), "$source->$field.data", "$source->$field.length", "[[maybe_unused]] ")
         end
     end
     splice!(ctx.lines, 1:input_end, child.lines)
@@ -667,7 +667,7 @@ function _cpp_record_export(ctx, plan, input_types, names, input_end, result, na
      runtime = _cpp_abi_runtime(false) * _cpp_abi_overlap_helpers(inputs))
 end
 # An input vector of the exception runtime, borrowed as the view `name`.
-function _cpp_vector_input!(ctx, name, E, data, size)
+function _cpp_vector_input!(ctx, name, E, data, size, attribute = "")
     _cpp_guard!(ctx, "$size < 0 || ($size != 0 && $data == nullptr)", 1, "std::invalid_argument(\"RK input vector\")")
-    _cpp_line!(ctx, "rk_cpp::view<$(_cpp_type(E))> $name{$data, $size};")
+    _cpp_line!(ctx, attribute * "rk_cpp::view<$(_cpp_type(E))> $name{$data, $size};")
 end
