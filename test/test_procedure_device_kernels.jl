@@ -1691,10 +1691,10 @@ end
     # rest is refused, when the method is prepared or at its launch.
     on_a_card(k, want) = prepare_device(plated_method(k, (want,), (x, rows)), 2; storage = [Float64 => 60, Int => 60, Bool => 60], to = DeviceCard)
     launched(m) = (numbers = fill(-1, 2); out = zeros(2); launch!(m, numbers, (out,), ([x 2x], Shared(rows))); (numbers, out))
-    for (k, want) in ((asks_in_a_try, :asked), (needs_arrays, :asked), (needs_arrays, :compared), (needs_arrays, :asked_any))
+    for (k, want) in ((asks_in_a_try, :asked), (needs_arrays, :asked), (needs_arrays, :compared), (needs_arrays, :asked_any),
+                      (needs_arrays, :declared))
         @test launched(on_a_card(k, want)) == ([0, 0], [prepare(k; want)(y, rows) for y in (x, 2x)])
     end
-    @test_throws "something for a `Vector{Float64}`" launched(on_a_card(needs_arrays, :declared))
     @test_throws "another one in Julia" launched(on_a_card(needs_arrays, :asked_bits))
     @test_throws "something for a `Vector{Float64}`" launched(on_a_card(needs_arrays, :stored))
 end
