@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.21
+
+- **Fixed:** a scan in plate cell `i` can use `2:length(column[i])`
+  when the vectors in the shared column have the same length.
+  A scalar read such as `counts[i]` still cannot set the scan length.
+
 ## 0.1.20
 
 - **New:** in a plate built with `KernelSpec`, a comprehension over
