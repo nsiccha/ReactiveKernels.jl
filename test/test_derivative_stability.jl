@@ -165,8 +165,11 @@ end
 
 @testset "unstable: Julia's logging macros are exempt under each name of their file" begin
     # GPUCompiler 2.33 gives Base's files their installed path in debug info,
-    # where earlier versions kept `./logging.jl`.
-    installed = joinpath(normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base"), "logging.jl")
+    # where earlier versions kept `./logging.jl`. From Julia 1.13 on the file is
+    # `logging/logging.jl`, so its name is asked of Julia.
+    source = chopprefix(String(first(methods(Base.CoreLogging.logmsg_code)).file), "./")
+    installed = joinpath(normpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base"), source)
+    @test isfile(installed)
     finding(func, file) =
         (; kind = :dynamic_dispatch, callee = "jl_invoke", in_function = "f", sweep = :forward,
          frames = [Base.StackTraces.StackFrame(func, Symbol(file), 1)], in_loop = false,
@@ -174,7 +177,7 @@ end
     unstable(func, file) = length(ADDerivativeReport(nothing,
         [(; func = Nothing, mode = :reverse, note = "", findings = [finding(func, file)])]).unstable)
     macro_code = Symbol("macro expansion")
-    @test [unstable(macro_code, file) for file in ("logging.jl", "./logging.jl", installed)] ==
+    @test [unstable(macro_code, file) for file in (source, "./" * source, installed)] ==
         [0, 0, 0]
     # Neither a client's file of that name nor another function in Base's file.
     @test unstable(macro_code, "/pkg/src/logging.jl") == 1
