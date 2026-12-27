@@ -89,7 +89,7 @@ end
     jhc_grow!(grown, 4.0)
     s = copy(x)
     jhc_sort_then_fill!(s)
-    sum(buf) + 10 * sum(acc) + 20 * sum(grown) + 100 * s[1] + 1000 * s[end] + sum(x)
+    sum(buf) + 10 * sum(acc) + 20 * sum(grown) + 100 * s[1] + 1000 * s[end] + sum(x) + sum(jhc_fill_head!(x[1:2], 0.25))
 end
 @traceable function jhc_pairs(x)
     d = Float64[x[i] - x[j] for j in eachindex(x) for i in eachindex(x) if i != j]
@@ -264,7 +264,6 @@ end
     end
     s
 end
-@traceable jhc_write_slice(x) = sum(jhc_fill_head!(x[1:2], 1.0))
 @traceable jhc_bad_lambda(x) = jhc_apply_all(((a, b),) -> a + b, x)
 @traceable function jhc_shared_grow(x)
     w = zeros(length(x))
@@ -272,7 +271,7 @@ end
     push!(v, 1.0)
     length(w) * 1.0
 end
-for f in (:jhc_iterate_set, :jhc_write_slice, :jhc_bad_lambda, :jhc_shared_grow)
+for f in (:jhc_iterate_set, :jhc_bad_lambda, :jhc_shared_grow)
     @eval @kernel $(Symbol(f, :_kernel))(theta::Float64, x::Vector{Float64}) = begin
         s = $f(x)
         total = theta * s
@@ -281,7 +280,6 @@ for f in (:jhc_iterate_set, :jhc_write_slice, :jhc_bad_lambda, :jhc_shared_grow)
 end
 @testset "jax_source host prepare_data: refusals name the construct" begin
     for (spec, message) in ((jhc_iterate_set_kernel, "iterating a `Set"),
-                            (jhc_write_slice_kernel, "writes its argument"),
                             (jhc_bad_lambda_kernel, "destructures its arguments"),
                             (jhc_shared_grow_kernel, "names too"))
         # The host's reason is part of the module's comment or of the error

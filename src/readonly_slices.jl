@@ -144,7 +144,7 @@ function _reads_only!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int)
 end
 
 function _reads_only_frame!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int)
-    memo.worker && _worker_blas_read(sig, position) && return :reads
+    memo.worker && (_worker_blas_read(sig, position) || _worker_result_read(sig, position)) && return :reads
     typed = Base.code_typed_by_type(sig; optimize = true)
     length(typed) == 1 || return _readonly_refuse!(memo, sig, position, "no unique typed body")
     code = first(only(typed))

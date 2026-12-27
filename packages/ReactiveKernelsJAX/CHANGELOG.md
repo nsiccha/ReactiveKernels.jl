@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.3
+## 0.1.4
 
 - **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
   function is applied to a vector with no entries and has no value or slope at the number that
@@ -36,6 +36,14 @@
 - **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
   where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
   that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
+
+## 0.1.3
+
+- Re-export modules to pick up fixes for shared arrays in `prepare_data`.
+  The printer now preserves more writes and rejects some programs where
+  another name would still see an old value or length. Copying numeric
+  tuples into a new vector still allows the copy to be sorted.
+  See the [ReactiveKernels release notes](../../CHANGELOG.md) for examples.
 
 ## 0.1.2
 

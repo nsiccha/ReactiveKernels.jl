@@ -112,7 +112,7 @@ function _ad_separated_leaf!(lines, leaves, @nospecialize(T), value; views = tru
          for i in 1:fieldcount(T))...))
     T <: AbstractArray || return value
     leaf = Symbol(:leaf_, length(leaves) + 1)
-    shared = foldr((other, rest) -> :(Base.mightalias($leaf, $other) || $rest), leaves; init = false)
+    shared = foldr((other, rest) -> :(_shares_storage($leaf, $other) || $rest), leaves; init = false)
     push!(lines, :($leaf = $value), views && T <: SubArray ? :($leaf = copy($leaf)) :
         isempty(leaves) ? nothing : :($leaf = $shared ? _ad_leaf_copy($leaf) : $leaf))
     push!(leaves, leaf)

@@ -18,8 +18,9 @@
 # counts, whichever path a call takes.
 
 # Refuse a write of `statement` into one of `values`; `holder(name)` says whose
-# array it is.
-function _check_statement_writes(statement, mod, values, holder; counters = ())
+# array it is. Refuse a draw from a random generator too (`statement_draws.jl`):
+# `names` are those that stand for values, numbers included, not for functions.
+function _check_statement_writes(statement, mod, values, holder; counters = (), names = values)
     assignment, options = _kernel_recipe(statement)
     get(options, :effectful, false) === true && return nothing
     body = Meta.isexpr(assignment, :(=), 2) && !Meta.isexpr(assignment.args[1], (:ref, :., :call, :where)) ?
@@ -33,7 +34,7 @@ function _check_statement_writes(statement, mod, values, holder; counters = ())
             _calls_own_writer(body, mod) ? string(" A call `f!(a, …)` counts as a write into `a`. If yours writes into ",
                 "a later argument only, call it in a function whose name has no `!`.") : "")))
     end
-    nothing
+    _check_statement_draws(assignment, body, mod, names)
 end
 
 # Whether `ex` calls a function `f!` that is not one of Julia's own.
@@ -44,21 +45,40 @@ _is_julias(f) = f isa Function && Base.moduleroot(_parentmodule(f)) in (Base, Co
 # A declared integer takes one entry, just like a loop counter. It can select
 # an array to write into even when the integer itself cannot be written into.
 function _check_kernel_writes(statements, mod, declarations)
-    names, counters = Set{Symbol}(), Set{Symbol}()
+    arrays, counters = Set{Symbol}(), Set{Symbol}()
     for (name, annotation) in declarations
         T = _written_callee(mod, annotation)
-        _is_bits_type(T) || push!(names, name)
+        _is_bits_type(T) || push!(arrays, name)
         T isa Type && T <: Integer && push!(counters, name)
     end
     made = _made_names(statements, mod)
-    union!(names, made)
+    names = union(made, Set{Symbol}(name for (name, _) in declarations))
     for statement in statements
-        _kernel_is_line(statement) || _check_statement_writes(statement, mod, names, name ->
-            name in made ? "which another statement makes" : "an input of the kernel"; counters)
+        _kernel_is_line(statement) || _check_statement_writes(statement, mod, union(arrays, made), name ->
+            name in made ? "which another statement makes" : "an input of the kernel"; names, counters)
     end
 end
 
 _is_bits_type(T) = T isa Type && isbitstype(T)
+
+# The default values of the arguments. Each is computed at a call from the arguments
+# before it, so a write into one of those changes an input as well.
+function _check_default_arguments(signature, mod)
+    arrays, before = Set{Symbol}(), Set{Symbol}()
+    arguments = Any[]
+    keywords = Any[]
+    for argument in signature.args[2:end]
+        Meta.isexpr(argument, :parameters) ? append!(keywords, argument.args) : push!(arguments, argument)
+    end
+    for raw in [arguments; keywords]
+        argument = _kernel_signature_argument(raw)
+        argument.has_default && _check_statement_writes(
+            Expr(:(=), argument.name, argument.default_expr), mod, arrays, name -> "an argument of the kernel";
+            names = before)
+        push!(before, argument.name)
+        _is_bits_type(_written_callee(mod, argument.type_expr)) || push!(arrays, argument.name)
+    end
+end
 
 # The names that statements assign, and the arrays that their loops write.
 function _made_names(statements, mod)

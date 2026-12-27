@@ -19,6 +19,19 @@
 # values are lists of arrays; `prepare_data` pads the ones the JAX functions
 # take.
 
+# A loop whose body is being translated. `owned`: the names that its header reads of arrays
+# this frame may write (`:own`; `:deep`: their entries too, `:list`: a list, to grow), each with
+# the name `held` gives the loop's array where the body asks for it (`_host_own_code!`).
+# `names`: every array's name in the header, with the local it is. `wanted`: the locals that the
+# body had to copy first. `inner`: what the loops in the body wanted, for its next translation.
+struct _HostLoop
+    names::Dict{String,Symbol}
+    owned::Dict{String,Set{Symbol}}
+    held::Dict{String,String}
+    wanted::Set{Tuple{Symbol,Symbol}}
+    inner::IdDict{Any,Any}
+end
+
 # The host state of one frame (a recipe's source, a helper's body).
 mutable struct _HostState
     frame::Set{String}   # Python names of this frame's locals: rebinding them is safe
@@ -38,22 +51,112 @@ mutable struct _HostState
                          # place (`:own`, `:deep`) or to grow them (`:list`)
     shares::Set{Tuple{String,String}} # names that may hold one value (`y = x`),
                          # both orders: a list conversion of one would split them
-    enclosing::Set{String} # arrays an enclosing frame of this one allocated
+    enclosing::Set{String} # arrays that a frame around this one, or the caller
+                         # of this one, allocated and may write in place
     views::Bool          # inside `@view` or `@views`: a slice shares its array
     view::String         # the last view made of an array this frame allocated:
                          # a store through its name reaches that array
+    apart::Set{Tuple{String,String}} # a vector of arrays and the name of one that
+                         # Julia keeps in it, and of which NumPy put a copy there;
+                         # `(name, "")`: a vector that may be one NumPy array
     missed::Vector{_JaxAddedStore} # the names of an array that the source
                          # reads after it stored through another one
+    grown::Vector{_JaxAddedStore} # those of a vector that it reads after the vector
+                         # grew under another name (`_jax_grown_names`)
+    outside::Set{String} # in the function of a comprehension or do-block: the locals of
+                         # the frame around it, whose names Python cannot rebind there
+    spelled::Dict{Symbol,Any} # the names of `_host_named_arguments`: what each one stands for
     kept::Dict{String,Bool} # names that have held an argument's array, and whether this
                          # body writes it: every array bound to one is then its own
     unclear::Set{Symbol} # the names that an expression may have given an array of
                          # another name: NumPy may hold a copy of it (`_host_rebound`)
+    loops::Vector{_HostLoop} # the loops around the statement, from the outside in
+    replaced::Set{String} # parameters that get another array in a statement of the body itself,
+                         # and through which no store reaches the caller's
+    passed::Set{String}  # names that a loop around the statement stores into in its next pass:
+                         # a new array bound to one is copied (`_host_made`)
+    made::Set{Symbol}    # those of them that the assignment being translated gives a new array
+    viewed::Set{String}  # the code of each `view`, and the names that may be one: `+v` is the view itself
+    given::Dict{Symbol,Tuple{Symbol,String}} # what each of `spelled` has (`_host_given_kind`), and its code
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
-               Set{Tuple{String,String}}(), Set{String}(), false, "", _JaxAddedStore[], Dict{String,Bool}(),
-               Set{Symbol}())
+               Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
+               _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
+               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}())
+# What `h` knows, to go back to after a translation that is thrown away.
+_host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
+                                    for k in 1:fieldcount(_HostState)]
+_host_go_back!(h::_HostState, kept) = _each(k -> setfield!(h, k, kept[k]), eachindex(kept))
+# A message in a JAX function, `join(string(i) for i in xs)`, is made as on the host.
+_host_remember(::Nothing) = nothing
+_host_go_back!(::Nothing, ::Nothing) = nothing
+# Whether the Python expression `code` reads an array that this frame, one around
+# it or its caller writes in place.
+_host_reads_written(h::_HostState, code::AbstractString) =
+    any(m -> any(names -> m.match in names, (h.safe, h.deep, h.enclosing)) || any(l -> haskey(l.owned, m.match), h.loops),
+        eachmatch(r"[A-Za-z_][A-Za-z_0-9]*", code))
+# `name` was bound to `v`. It may be another name of an array written elsewhere or
+# through another name, or of an entry of a list of them, and a record, a tuple or a
+# list holds the arrays it is made of.
+function _host_note_holder!(h::_HostState, name::AbstractString, v::_PyVal)
+    outer = match(r"^([A-Za-z_][A-Za-z_0-9]*)(?:\[.*\])?$", v.code)
+    (outer !== nothing && outer[1] in h.enclosing || !_jax_is_scalar(v.T) &&
+        (!_host_is_numeric_array(v.T) || _host_may_share(v.code)) && _host_reads_written(h, v.code)) &&
+        push!(h.enclosing, name)
+    _host_note_rows!(h, name, v)
+    nothing
+end
+# Whether an array of numbers may be an array that `code` reads, or a view of it, as
+# `np.reshape(v, ...)`, `np.asarray(v)` and what a helper gives back can be.
+_host_may_share(code::AbstractString) = !_host_fresh(code) &&
+    (occursin(r"^[A-Za-z_][A-Za-z_0-9.]*\(", code) || occursin(" if ", code) || endswith(code, ".T"))
+_py_names(code::AbstractString) = (m.match for m in eachmatch(r"[A-Za-z_][A-Za-z_0-9]*", code))
+# `np.stack([r, s])` copies the rows of a Julia vector that holds `r` and `s` themselves,
+# also where a list is made of its entries. A view of a list reads the list itself, whatever
+# its positions are made of.
+_host_stacks(code::AbstractString) = occursin(r"\b(?:j?np\.stack|_rk_array_rows_np)\(", code) &&
+    !occursin(r"^_RKListView[A-Za-z_0-9]*\([A-Za-z_][A-Za-z_0-9]*, ", code)
+# The names in `code` of arrays that NumPy copies there: those it stacks, and a Python list
+# that is read as an array.
+_host_copied(h::_HostState, code::AbstractString) = _host_stacks(code) ? String[_py_names(code)...] :
+    String[m[1] for m in eachmatch(r"\bnp\.asarray\(([A-Za-z_][A-Za-z_0-9]*),", code) if m[1] in h.lists || m[1] in h.maybe]
+# `name` was bound to `v`. The copy of such an array holds copies as well. A Python list
+# holds the arrays it was given.
+function _host_note_rows!(h::_HostState, name::AbstractString, v::_PyVal)
+    (isempty(h.missed) || name == v.code) && return
+    # Another name of an array is apart from what that one is.
+    apart = Tuple{String,String}[(name, p[1] == v.code ? p[2] : p[1]) for p in h.apart if v.code in p]
+    if _host_rows(v.T)
+        copy = endswith(v.code, ".copy()") ? chopsuffix(v.code, ".copy()") : nothing
+        array = !startswith(v.code, "[") && !startswith(v.code, "list(") &&
+            !_host_row_list(h, copy === nothing ? v.code : copy)
+        array && push!(apart, (name, ""))
+        (_host_stacks(v.code) || copy !== nothing && array) &&
+            append!(apart, ((name, String(m)) for m in _py_names(v.code)))
+    elseif v.T isa Type && v.T <: AbstractDict && _host_stacks(v.code)
+        append!(apart, ((name, String(m)) for m in _py_names(v.code)))
+    end
+    _host_stacks(v.code) || append!(apart, ((name, m) for m in _host_copied(h, v.code)))
+    filter!(p -> !(name in p), h.apart)
+    union!(h.apart, apart)
+    nothing
+end
+# Whether the name `code` of a vector of arrays is known to be a Python list.
+# One of records, `np.stack([(a,), (b,)])`, is an array although it is read by row.
+_host_row_list(h::_HostState, code::AbstractString) =
+    (code in h.lists || code in h.frame) && !((code, "") in h.apart)
+_host_rows(@nospecialize(T)) = T isa Type && T <: AbstractArray && !_jax_is_scalar(_jax_eltype(T))
+# A frame inside the one of `h` (`nothing`: no host frame) knows the arrays that one
+# writes, so that what it slices from them is a copy (`_host_detached`).
+_host_inside!(host::_HostState, ::Nothing) = host
+_host_inside!(host::_HostState, h::_HostState) =
+    (union!(host.enclosing, h.safe, h.deep, h.enclosing); union!(host.apart, h.apart); host)
+# Which of the values `passed` to a function the caller writes in place. A function
+# called both ways is emitted once for each.
+_host_written_arguments(ctx, passed) =
+    Tuple(!_jax_is_scalar(a.T) && _host_reads_written(ctx.host, a.code) for a in passed)
 # `name` now holds what `from` holds (`nothing`: a value of its own).
 function _host_share!(h::_HostState, name::AbstractString, from)
     filter!(p -> p[1] != name && p[2] != name, h.shares)
@@ -64,16 +167,45 @@ function _host_share!(h::_HostState, name::AbstractString, from)
         push!(h.shares, (name, o), (o, name))
     end
 end
+# The vector that `ex` names, `code` here, is about to grow or shrink. Julia changes the one
+# vector, which every name, record or list of it has. The host has a list of its own for `ex`,
+# unless each of the names that lack the change (`_jax_grown_names`) is one of that list.
+function _host_grows!(ctx::_JaxContext, ex, code::AbstractString,
+                      lacking = filter(a -> _jax_grown_target(a) == ex, ctx.host.grown))
+    for a::_JaxAddedStore in lacking
+        any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
+        code in ctx.host.lists && _host_one_list(ctx, a) && continue
+        name = Symbol(_host_missing_name(a))
+        # The array that the caller gave: it gives a list then, as for `_host_listify!`.
+        if a.name === _jax_caller_name(name) && haskey(ctx.locals, a.name) && all(((l, _),) -> l.kind === :same, a.missed.steps)
+            given = ctx.locals[a.name].code
+            given in ctx.host.params && !(given in ctx.host.lists) && (_host_copying!(ctx.host, given, :list); continue)
+        end
+        _jax_error("changing the length of `", ex, "`, a vector that ", haskey(ctx.locals, name) ?
+                   string("`", name, "` has too") : "has another name", " and that is read there afterwards, has no host ",
+                   "translation: Julia changes the one vector of both, and the host has a copy of it there ",
+                   "(put a `copy` there)", _jax_where(ctx))
+    end
+end
+function _host_one_list(ctx::_JaxContext, a::_JaxAddedStore)
+    all(((l, _),) -> l.kind === :same && haskey(ctx.locals, l.part) && haskey(ctx.locals, l.whole), a.missed.steps) &&
+        all(_host_joined_names(ctx, a)) do (x, y)
+            p, q = ctx.locals[x].code, ctx.locals[y].code
+            p == q || (p, q) in ctx.host.shares
+        end
+end
 # A parameter about to be copied for an in-place write: Julia writes the
-# caller's value, so the caller owns this argument (`_host_function_call`).
-const _HOST_COPY_RANK = Dict(:own => 1, :deep => 2, :list => 3)
+# caller's value, so the caller owns this argument (`_host_function_call`). One that is
+# grown and whose elements are written needs both, `:deep_list`.
+_host_copy_kind(a::Symbol, b::Symbol) = a === b || b === :own ? a : a === :own ? b : :deep_list
 function _host_copying!(h::_HostState, code::AbstractString, kind::Symbol)
+    code in h.outside && _jax_error("a comprehension, generator or do-block changes `", code, "`, an array from outside it ",
+        "that `prepare_data` may not change (an input, for one), which has no host translation: change a `copy` made before it")
     # `w = v` is another name of the parameter's array.
     for p in (code, (b for (a, b) in h.shares if a == code)...)
-        p in h.params || continue
-        old = get(h.copied, p, :own)
-        h.copied[p] = _HOST_COPY_RANK[kind] >= _HOST_COPY_RANK[old] ? kind : old
+        p in h.params && (h.copied[p] = _host_copy_kind(get(h.copied, p, :own), kind))
     end
+    nothing
 end
 
 # A name that may hold a list: read as the array it stands for.
@@ -85,13 +217,14 @@ _host_listed(ctx::_JaxContext, code::AbstractString) =
 # after each, and may be one if it may be after either. With `owned`, it is
 # also its frame's allocation after both only if it is after each.
 _host_facts(h::_HostState) =
-    (copy(h.lists), copy(h.maybe), copy(h.safe), copy(h.deep), copy(h.shares))
+    (copy(h.lists), copy(h.maybe), copy(h.safe), copy(h.deep), copy(h.shares), copy(h.apart))
 function _host_join_facts!(h::_HostState, a, b; owned::Bool = false)
     lists = intersect(a[1], b[1])
     maybe = setdiff(union(a[1], b[1], a[2], b[2]), lists)
     empty!(h.lists); union!(h.lists, lists)
     empty!(h.maybe); union!(h.maybe, maybe)
     empty!(h.shares); union!(h.shares, a[5], b[5])
+    empty!(h.apart); union!(h.apart, a[6], b[6])
     owned || return
     empty!(h.safe); union!(h.safe, intersect(a[3], b[3]))
     empty!(h.deep); union!(h.deep, intersect(a[4], b[4]))
@@ -162,14 +295,14 @@ _host_dtype(@nospecialize(E)) = (E === Char ? "np.uint32" : E isa Type && E <: B
 _host_is_numeric_array(@nospecialize(T)) = _stored_array(T) && !_jax_ragged(T) &&
     eltype(T) isa Type && eltype(T) <: Number
 
-# A module-level helper's NumPy twin, `<name>_np`.
+# A module-level helper's NumPy twin, `<name>_np`, which calls itself by that name too.
 function _host_helper!(ctx::_JaxContext, name::AbstractString, text::AbstractString)
     host = name * "_np"
     key = (:helper, host)
     haskey(ctx.mod.helper_names, key) && return host
     ctx.mod.helper_names[key] = host
     push!(ctx.mod.used, host)
-    renamed = replace(text, Regex("\\bdef " * name * "\\(") => "def " * host * "(")
+    renamed = replace(text, Regex("\\b" * name * "\\(") => host * "(")
     push!(ctx.mod.helpers, _host_helper_text(ctx, rstrip(renamed)))
     host
 end
@@ -205,9 +338,34 @@ function _host_literal_rows(values, @nospecialize(T))
     any(isnothing, codes) ? nothing : _PyVal("[" * join(codes, ", ") * "]", Vector{T}, true)
 end
 # A local read as a value: a list is read as an array.
-_host_read(ctx::_JaxContext, v::_PyVal) = ctx.host !== nothing &&
-    (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) ?
-    _PyVal("np.asarray(" * v.code * ", dtype=" * _host_dtype(_jax_eltype(v.T)) * ")", v.T, true) : v
+function _host_read(ctx::_JaxContext, v::_PyVal)
+    ctx.host !== nothing && (v.code == "[]" || _host_listed(ctx, v.code)) && !_host_tuple_vector(v.T) || return v
+    E = _jax_eltype(v.T)
+    # NumPy makes one array of Python numbers of the entries of arrays, where it is asked for objects.
+    v.code != "[]" && E isa Type && E !== Union{} && E <: AbstractArray &&
+        return _PyVal(_jax_helper!(ctx, "_rk_array_rows", _HOST_ARRAY_ROWS) * "(" * v.code * ")", v.T, true)
+    _PyVal("np.asarray(" * v.code * ", dtype=" * _host_dtype(E) * ")", v.T, true)
+end
+const _HOST_ARRAY_ROWS = """
+def _rk_array_rows(rows):
+    rows = [r if isinstance(r, np.ndarray) else _rk_array_rows(r) if isinstance(r, list) and r and
+            isinstance(r[0], (np.ndarray, list)) else np.asarray(r) for r in rows]
+    if rows and all(r.shape == rows[0].shape for r in rows):
+        return np.stack(rows)
+    result = np.empty(len(rows), dtype=object)
+    for i, row in enumerate(rows):
+        result[i] = row
+    return result
+"""
+# The arguments of a call, with what an anonymous function among them captured read as values.
+function _host_read_captures(ctx::_JaxContext, a::_PyVal)
+    a.T isa _JaxCallable && a.T.f isa _JaxLambda || return a
+    f = a.T.f
+    captures = _PyVal[_jax_translation_only(c) ? _host_read_captures(ctx, c) : _host_read(ctx, c) for c in f.captures]
+    all(((c, d),) -> c === d, _zip(captures, f.captures)) && return a
+    _PyVal(a.code, _JaxCallable(_JaxLambda(f.params, f.param_types, f.body, f.source_module, f.capture_names, captures,
+                                           f.source_captures, f.write_error)), a.static)
+end
 # A local read in place (appended to, indexed, measured, iterated).
 _host_raw(ctx::_JaxContext, ex) = ex isa Symbol && haskey(ctx.locals, ex) ? ctx.locals[ex] :
     _jax_expr(ctx, ex)
@@ -217,6 +375,9 @@ _host_list(ctx::_JaxContext, @nospecialize(T)) = _PyVal("[]", T, true)
 function _host_name!(ctx::_JaxContext, s::Symbol)
     current = get(ctx.locals, s, nothing)
     current !== nothing && current.code in ctx.host.frame && return current.code
+    current !== nothing && current.code in ctx.host.outside &&
+        _jax_error("a comprehension, generator or do-block gives `", s, "`, a local from outside it, another value, ",
+                   "which has no host translation", _jax_where(ctx))
     name = _jax_fresh(ctx, s)
     push!(ctx.host.frame, name)
     name
@@ -242,21 +403,23 @@ function _host_fresh_elements(written::AbstractString)
 end
 # Julia's `A[r]`, `permutedims(A)`, `collect(A)` and `diag(A)` are arrays of
 # their own. NumPy's slices and transposes share the memory of `A`, and would
-# change with a later write to it. Only an array this frame or an enclosing one
-# allocated is written in place (`_host_own!`), so only `v` read from one of
-# those is copied.
+# change with a later write to it. Only an array this frame, one around it or its
+# caller allocated is written in place (`_host_own!`), so only `v` read from one
+# of those is copied.
 function _host_detached(ctx::_JaxContext, x::_PyVal, v::_PyVal)
     h = ctx.host
     h !== nothing && _host_is_numeric_array(v.T) && !_host_listed(ctx, x.code) || return v
-    any(m -> any(names -> m.match in names, (h.safe, h.deep, h.enclosing)),
-        eachmatch(r"[A-Za-z_][A-Za-z_0-9]*", x.code)) || return v
+    _host_reads_written(h, x.code) || return v
     endswith(v.code, ".copy()") && return v
     _PyVal(_py_atom(v.code) * ".copy()", v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 # The same of the slice `v = x[...]`. An index array gathers a new array already.
 function _host_slice(ctx::_JaxContext, x::_PyVal, v::_PyVal)
     ctx.host !== nothing && _host_is_numeric_array(x.T) || return v
-    ctx.host.views && return _host_view!(ctx, x, v)
+    if ctx.host.views
+        _host_is_numeric_array(v.T) && push!(ctx.host.viewed, v.code)
+        return _host_view!(ctx, x, v)
+    end
     occursin(':', v.code) || occursin("ravel(", v.code) ? _host_detached(ctx, x, v) : v
 end
 # And of `v = f.(x)`, where NumPy hands back `x` itself: `Float64.(x)` and
@@ -326,23 +489,788 @@ end
 # `_jax_complete_writes` finds them for the device. `live` are the names whose
 # arrays the caller reads.
 function _host_note_names!(ctx::_JaxContext, source, names; live = ())
-    completed = _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live,
+    _host_note_spelled!(ctx.host.spelled, source)
+    # NumPy gets a copy of an array that a record holds where it is written, so the caller lacks
+    # each store into one that it may read.
+    records = Symbol[n for n in live if haskey(ctx.locals, n) && _host_is_record(ctx.locals[n])]
+    completed = _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live, records,
         memo = _jax_written_arguments(ctx),
         followed = _jax_followed_stores!(ctx.mod))
     _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
+    # What the arguments of a call share, where the function reads one after a store through
+    # another (`_host_check_call!`).
+    _jax_each_shared(completed) do shared, call
+        for path in shared.paths
+            isempty(path) && continue
+            name = first(path).part
+            push!(ctx.host.missed, _JaxAddedStore(name, name, false, nothing,
+                _JaxMissed(call, name, Tuple{_JaxLink,Bool}[(l, true) for l in path], true, nothing), false, call))
+        end
+    end
+    append!(ctx.host.grown, _jax_grown_names(source, names, head -> _jax_call_callee(ctx, head), completed; live,
+                                             memo = _jax_written_arguments(ctx)))
+    # What a vector of arrays is that comes from outside, is not known here.
+    isempty(ctx.host.missed) || _each(values(ctx.locals)) do v
+        _host_rows(v.T) && !(v.code in ctx.host.lists) && push!(ctx.host.apart, (v.code, ""))
+    end
+end
+# The body of `f = w -> begin w = 2 .* w; ...; end` is written where `f(v)` is called, and its
+# `w` is `v` there. A new value of `w` is not one of `v`: an argument that the body gives a
+# value has a Python name of its own.
+function _host_rebound_arguments!(ctx::_JaxContext, f)
+    assigned, _, _ = _host_targets((f.body,))
+    for p in f.params
+        v = ctx.locals[p]
+        p in assigned && !_jax_translation_only(v) || continue
+        name = _jax_fresh(ctx, p)
+        _jax_emit!(ctx, name * " = " * v.code)
+        h = ctx.host
+        push!(h.frame, name)
+        _host_share!(h, name, v.code)
+        for names in (h.lists, h.maybe)
+            v.code in names && push!(names, name)
+        end
+        ctx.locals[p] = _PyVal(name, v.T, true)
+    end
+end
+# Those of the locals `names` that `ex` stores into, in a function that it calls too.
+function _host_written_names(ctx::_JaxContext, ex, names)
+    isempty(names) && return Set{Symbol}()
+    callee, memo = head -> _jax_call_callee(ctx, head), _jax_written_arguments(ctx)
+    _jax_written_names(ex, names, callee, memo, _jax_local_writers(ex, callee, memo))
+end
+# Whether an anonymous function stores into an argument, or changes its length. It becomes a
+# Python function then, whose caller owns the array (`_host_function_call`).
+function _host_writes_arguments(ctx::_JaxContext, f, args)
+    arrays = Set{Symbol}(p for (p, a) in _zip(f.params, args) if !_jax_translation_only(a) &&
+                         (_jax_is_array(a.T) || a.T isa Type && a.T <: Union{Tuple,NamedTuple}))
+    !isempty(arrays) && (!isdisjoint(_host_grown((f.body,)), arrays) || !isempty(_host_written_names(ctx, f.body, arrays)))
+end
+# Whether it stores into an array that it captured, through a function that it calls. That is an argument
+# of the Python function too.
+function _host_writes_captures(ctx::_JaxContext, f)
+    arrays = Set{Symbol}(n for (n, a) in _zip(f.capture_names, f.captures) if !_jax_translation_only(a) &&
+                         (_jax_is_array(a.T) || a.T isa Type && a.T <: Union{Tuple,NamedTuple}))
+    isempty(arrays) && return false
+    written = get!(ctx.mod.helper_names, (:written_captures, objectid(f.body), f.body, map(c -> c.T, f.captures))) do
+        union!(_host_written_names(ctx, f.body, arrays), intersect(_host_grown((f.body,)), arrays))
+    end
+    for (n, a) in _zip(f.capture_names, f.captures)
+        n in written || continue
+        haskey(ctx.locals, n) && ctx.locals[n].code == a.code ||
+            _jax_error("a function that is given to another one writes into `", n, "`, a local of the first: ",
+                       "give it the array as an argument", _jax_where(ctx))
+    end
+    !isempty(written)
+end
+# Python reads a value where its text stands. A call that writes is a statement of its own, before
+# the text, so what Julia reads before the call gets a name first: `v[1] + f(v)` is
+# `a = v[1]; a + f(v)`, and `f(v, v[1:2])` is `a = v[1:2]; f(v, a)`. For the call the host makes
+# `v` an array of its own, or a list, so what is written gets a name too, as in `f(2 .* v)`.
+# A function that is not seen here, `h(v)` for an argument `h`, may write.
+function _host_named_arguments(source, names, callee, memo)
+    source isa Expr || return source
+    assigned = _jax_named_values!(Dict{Symbol,Vector{Any}}(), source)
+    outer, renamed = _jax_renamed_callee(source, names, callee)
+    # A name that `source` gives a value is not the function of the module with that name.
+    callee = head -> head isa Symbol && haskey(assigned, head) && !(head in renamed) ? nothing : outer(head)
+    writers = _jax_local_writers(source, callee, memo)
+    symbols = _jax_all_symbols!(Set{Symbol}(names), source)
+    written_names(body, among) = _jax_written_names(body, among, callee, memo, writers)
+    bare(head) = head isa Symbol && _jax_dotted_operator(head) ? Symbol(String(head)[2:end]) : head
+    # The positions of the arguments that the function `head` writes into.
+    written_places = IdDict{Any,Vector{Int}}()
+    places(head) = get!(() -> places_of(head), written_places, head)
+    function places_of(head)
+        head isa Symbol && haskey(writers, head) && return writers[head]
+        Meta.isexpr(head, (:->, :function), 2) &&
+            return _jax_parameters_written(_jax_parameters(head.args[1]), head.args[2], callee, memo, writers)
+        f = callee(head)
+        f isa Union{_JaxLambda,_HostLocalFunction} && return findall(in(written_names(f.body, Set{Symbol}(f.params))), f.params)
+        f isa Function || return Int[]
+        sources = _jax_recorded_sources(f)
+        isempty(sources) ? Int[] : filter(k -> _jax_may_write(f, k, memo; perhaps = true), 1:maximum(s -> length(first(s)), sources))
+    end
+    # The local functions, and those of them that may write into an array around them, or call
+    # what may.
+    bodies, outer_writers = Dict{Symbol,Vector{Any}}(), Set{Symbol}()
+    _host_each_function((name, params, body) -> push!(get!(() -> Any[], bodies, name::Symbol), (params, body)), source)
+    # Whether what the function `head` does is not known here.
+    function unseen(head)
+        (Meta.isexpr(head, (:->, :function), 2) || Meta.isexpr(head, :curly) || head isa Symbol && haskey(bodies, head)) && return false
+        f = callee(head)
+        f isa Union{Base.ComposedFunction,Base.Fix1,Base.Fix2} || !(f isa Union{Function,Type,_JaxLambda})
+    end
+    calls_unseen(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+        (ex.head === :call && !_host_dot_call(ex) && unseen(ex.args[1]) || _host_dot_call(ex) && ex.head === :. && unseen(ex.args[1]) ||
+         any(calls_unseen, ex.args))
+    changing = IdDict{Any,Bool}()
+    function reaches_out(params, body)
+        own = union(_jax_binder_names!(Set{Symbol}(), params), keys(_jax_named_values!(Dict{Symbol,Vector{Any}}(), body)))
+        around = setdiff(_jax_all_symbols!(Set{Symbol}(), body), own)
+        !isdisjoint(around, outer_writers) || !isempty(around) && !isempty(written_names(body, around)) ||
+            calls_unseen(body) || _host_changes(body, callee, changing)
+    end
+    while true
+        found = [name for (name, list) in bodies if !(name in outer_writers) && any(((params, body),) -> reaches_out(params, body), list)]
+        isempty(found) && break
+        union!(outer_writers, found)
+    end
+    writing = IdDict{Any,Bool}()
+    writes(head) = get!(() -> writes_of(head), writing, head)
+    function writes_of(head)
+        head isa Symbol && (head in outer_writers || _host_named_writer(head)) && return true
+        head isa GlobalRef && _host_named_writer(head.name) && return true
+        isempty(places(head)) || return true
+        head isa Symbol && haskey(bodies, head) && return false
+        Meta.isexpr(head, (:->, :function), 2) && return reaches_out(head.args[1], head.args[2])
+        f = callee(head)
+        f isa Union{_JaxLambda,_HostLocalFunction} ? reaches_out(Expr(:tuple, f.params...), f.body) :
+            f isa Function && _host_function_changes(f, changing)
+    end
+    returned = _AnyTable()
+    keywords(ex) = Any[a for b in ex.args for a in (Meta.isexpr(b, :parameters) ? b.args : (b,))
+                       if a isa Symbol && b !== a || Meta.isexpr(a, :kw, 2)]
+    # Whether `f` may write into what it is given for the keyword `a`: one that is not seen may.
+    function keyword_written(head, a)
+        f = head isa Symbol && haskey(bodies, head) ? nothing : callee(head)
+        !(f isa Function) || _jax_may_write_keyword(f, a isa Symbol ? a : a.args[1], memo)
+    end
+    # Whether `head` may call a function that it is given and that is not known here.
+    function calls_given(head, args)
+        f = callee(head)
+        length(args) > 1 || !any(g -> g === f, _JAX_CALLING_FIRST) || return false
+        hidden(a) = (a isa Symbol && !haskey(bodies, a) || Meta.isexpr(a, :., 2)) && callee(a) === nothing
+        any(k -> k <= length(args) && hidden(args[k]), _jax_called_positions(returned, f))
+    end
+    known = IdDict{Any,Bool}()
+    # Whether `ex` may write into an array that has a name.
+    effects(ex) = ex isa Expr && get!(() -> effects_of(ex), known, ex)
+    function effects_of(ex)
+        ex.head in (:quote, :inert) && return false
+        ex.head in (:->, :function) && return length(ex.args) == 2 && reaches_out(ex.args[1], ex.args[2])
+        (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head) || _jax_dotted_store(ex)) &&
+            (Meta.isexpr(ex.args[1], :ref) || _jax_dotted_store(ex)) && return true
+        (ex.head === :call || _host_dot_call(ex)) && call_effects(ex) && return true
+        ex.head === :do && any(given_writer, ex.args[2:2]) && return true
+        any(effects, ex.args)
+    end
+    given_writer(a) = (a isa Symbol || Meta.isexpr(a, (:->, :function), 2)) && writes(a)
+    function call_effects(ex)
+        head = bare(ex.args[1])
+        args = ex.head === :. ? ex.args[2].args : ex.args[2:end]
+        head === :|> && length(args) == 2 && return effects(Expr(:call, args[2], args[1]))
+        writes(head) || any(given_writer, args) || unseen(head) || calls_given(head, args) ||
+            any(a -> keyword_written(head, a), keywords(Expr(:call, args...)))
+    end
+    # Whether `ex` gives the name `s` another value, or any name.
+    renames(ex) = (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], (:tuple, :(::))))
+    # The name of an element in a generator is one of its own.
+    parts(ex) = ex.head in (:generator, :filter) ? Any[k > 1 && Meta.isexpr(a, :(=), 2) ? a.args[2] : a for (k, a) in enumerate(ex.args)] :
+        _jax_tuple_items(ex)
+    given_names = IdDict{Any,Any}()    # Set{Symbol} for each `Expr`
+    function assigns(ex, s)
+        ex isa Expr || return false
+        haskey(given_names, ex) || (given_names[ex] = _jax_rebound_names(ex)::Set{Symbol})
+        s in given_names[ex]::Set{Symbol}
+    end
+    renaming = IdDict{Any,Bool}()
+    assigns_any(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) &&
+        get!(() -> renames(ex) || any(assigns_any, parts(ex)), renaming, ex)
+    # Whether a call in `ex` that is given the vector `s` may change its length: the host makes a
+    # list of it then, and the text `2 * v` means another thing. So may a local function that
+    # reads `s` around it, and one that is not seen.
+    grows(ex, s, seen = Set{Symbol}()) = (s in names || haskey(assigned, s)) &&
+        ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) &&
+        (ex.head === :call && !_host_dot_call(ex) && (any(a -> a === s, ex.args) && may_grow(ex.args[1]) || grows_around(ex, s, seen)) ||
+         any(a -> grows(a, s, seen), ex.args))
+    function grows_around(ex, s, seen)
+        head = ex.args[1]
+        inside(params, body) = !(s in _jax_binder_names!(Set{Symbol}(), params)) && _jax_reads_name(body, s) && grows(body, s, seen)
+        for a in ex.args
+            Meta.isexpr(a, (:->, :function), 2) && inside(a.args...) && return true
+            a isa Symbol && haskey(bodies, a) && !(a in seen) || continue
+            push!(seen, a)
+            any(((params, body),) -> inside(params, body) || grows_through(body, s, seen), bodies[a]) && return true
+        end
+        f = callee(head)
+        f isa Union{_JaxLambda,_HostLocalFunction} ? inside(Expr(:tuple, f.params...), f.body) : unseen(head) && !private(s)
+    end
+    # Whether no function that is not seen here can have the vector `s`: `source` makes it, and
+    # neither gives it to another function or value nor to another name.
+    privates = Dict{Symbol,Bool}()
+    private(s) = get!(privates, s) do
+        !(s in names) && all(v -> v !== nothing && new_array(v), assigned[s]) && !given_away(source, s, true)
+    end
+    new_array(v) = v isa Expr && (v.head in (:vect, :comprehension, :typed_comprehension) || _host_dot_call(v) ||
+        v.head === :ref && callee(v.args[1]) isa Type ||
+        v.head === :call && (Meta.isexpr(v.args[1], :curly) || callee(v.args[1]) isa Type || any(g -> g === callee(v.args[1]), _HOST_NEW_ARRAYS)))
+    # `read`: `ex` stands where a vector is only read, or where nothing takes its value.
+    function given_away(ex, s, read)
+        ex === s && return !read
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+        within(list, read) = any(a -> given_away(a, s, read), list)
+        args = ex.args
+        if ex.head in (:->, :function) || ex.head === :(=) && Meta.isexpr(args[1], (:call, :where))
+            # A vector that the function makes, or one around it.
+            inner = get(_jax_named_values!(Dict{Symbol,Vector{Any}}(), args[2]), s, ())
+            return length(inner) == length(assigned[s]) ? given_away(args[2], s, true) : _jax_reads_name(ex, s)
+        end
+        ex.head in (:block, :if, :elseif, :&&, :||) && return within(args[1:end-1], ex.head !== :if && ex.head !== :elseif || read) ||
+            !isempty(args) && given_away(last(args), s, read)
+        ex.head === :for && return within((a.args[2] for a in (Meta.isexpr(args[1], :block) ? args[1].args : args[1:1]) if a isa Expr), true) ||
+            given_away(args[2], s, true)
+        ex.head in (:while, :return, :ref) && return within(args, true)
+        (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head) || _jax_dotted_store(ex)) && length(args) == 2 &&
+            return given_away(args[1], s, true) || given_away(args[2], s, ex.head !== :(=))
+        ex.head in (:generator, :filter) && return given_away(args[1], s, ex.head === :filter) ||
+            within((Meta.isexpr(a, :(=), 2) ? a.args[2] : a for a in args[2:end]), true)
+        ex.head in (:kw, :macrocall) && return within(args[2:end], read)
+        ex.head === :parameters && return within(args, read)
+        _host_dot_call(ex) && return within(ex.head === :. ? args[2].args : args[2:end], true)
+        if ex.head === :call
+            f = callee(args[1])
+            any(g -> g === f, _HOST_READERS) && return within(args[2:end], true)
+            length(args) > 2 && any(g -> g === f, (+, -, *, /, ==, <, >, <=, >=)) && return within(args[2:end], true)
+            length(args) > 1 && any(g -> g === f, _HOST_LENGTH_CHANGES) && return given_away(args[2], s, read) || within(args[3:end], false)
+        end
+        within(args, false)
+    end
+    # `more(t) = add!(t)` for a local `add!` that changes the length of `s`.
+    grows_through(ex, s, seen) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+        (ex.head === :call && grows_around(ex, s, seen) || any(a -> grows_through(a, s, seen), ex.args))
+    growing = IdDict{Any,Bool}()
+    function may_grow(head, callee = callee, bodies = bodies)
+        head isa Symbol && haskey(bodies, head) && return _host_reached!(growing, bodies[head]) do
+            any(((_, body),) -> grows_within(body, callee, bodies), bodies[head])
+        end
+        Meta.isexpr(head, (:->, :function), 2) && return grows_within(head.args[2], callee, bodies)
+        f = callee(head)
+        any(g -> g === f, _HOST_LENGTH_CHANGES) && return true
+        f isa Union{_JaxLambda,_HostLocalFunction} && return grows_within(f.body, callee, bodies)
+        f isa Function || return !(f isa Type)
+        _host_reached!(growing, f) do
+            any(((_, body, mod, _, captures),) -> grows_within(body, _jax_source_callee(mod, captures), Dict{Symbol,Vector{Any}}()),
+                _jax_recorded_sources(f))
+        end
+    end
+    grows_within(ex, callee, bodies) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+        (ex.head === :call && !_host_dot_call(ex) && may_grow(ex.args[1], callee, bodies) ||
+         any(a -> grows_within(a, callee, bodies), ex.args))
+    # A generator computes its elements in the call that takes it, and `zip` hands them on.
+    lazy(a) = Meta.isexpr(a, (:generator, :flatten)) || Meta.isexpr(a, :call) && any(f -> f === callee(a.args[1]), (zip, enumerate, pairs))
+    made(a) = a isa Expr && !(a.head in (:->, :function, :quote, :inert, :$)) && !lazy(a) &&
+        !(Meta.isexpr(a, :call, 2) && a.args[1] === :Ref && a.args[2] isa Symbol)
+    # The blocks that this pass makes: names, and what they are for. Where one is an operand, its
+    # names come first in the block of the whole.
+    blocks = Base.IdSet{Any}()
+    block(bindings, ex) = (b = Expr(:block, bindings..., ex); push!(blocks, b); b)
+    # Takes the names of `a` out of it.
+    function opened!(bindings, a, inside = identity)
+        a in blocks || return a
+        _each(b -> push!(bindings, Expr(:(=), b.args[1], inside(b.args[2]))), a.args[1:end-1])
+        a.args[end]
+    end
+    range(a) = Meta.isexpr(a, :call) && _jax_colon_name(a.args[1])
+    seen_through(f, a) = _jax_through_views(f, a, callee)
+    bind!(bindings, a) = (push!(bindings, Expr(:(=), _jax_unused_name(symbols, _JAX_ARGUMENT_VALUE), a)); last(bindings).args[1])
+    # `ex` with names for those of its operands that `needed` or a later one asks for.
+    # `fused`: the operands of all the dotted calls in one loop.
+    function ordered(ex, needed = _ -> false; fused = false, kept = ())
+        operands, bindings, k = Any[], Any[], 0
+        _host_operands(a -> (push!(operands, a); a), ex; fused)
+        n = length(operands) - 1
+        whole = nothing
+        # An index outside the brackets has no `end`.
+        inside(a, at) = ex.head === :ref && at > 1 ? _jax_without_end(a, whole, at - 1, n) : a
+        function name(a, late, wanted, at)
+            a isa Symbol && return any(b -> assigns(b, a) || !(a in kept) && grows(b, a), late) ? bind!(bindings, a) : a
+            if lazy(a)
+                # The host has one text for the function `h` in `sum(h(q) for q in x; init = (h = g; 0.0))`.
+                f = findfirst(h -> any(b -> assigns(b, h), late) && _jax_reads_name(a, h), collect(keys(bodies)))
+                f === nothing || _jax_error("`", ex, "` calls `", collect(keys(bodies))[f], "`, which another argument gives another value: name that argument first")
+                return _jax_generator_sources(b -> seen_through(c -> name(c, late, wanted, at), b), a)
+            end
+            made(a) && wanted || return a
+            range(a) ? Expr(:call, a.args[1], Any[name(inside(b, at), late, wanted, at) for b in a.args[2:end]]...) : bind!(bindings, inside(a, at))
+        end
+        result = _host_operands(ex; fused) do a
+            k += 1
+            late = operands[k+1:end]
+            wanted = needed(a) || any(effects, late) || any(assigns_any, late)
+            b = name(opened!(bindings, a, b -> inside(b, k)), late, wanted, k)
+            k == 1 && (whole = b)
+            b
+        end
+        isempty(bindings) ? ex : block(bindings, result)
+    end
+    function call(ex)
+        f = ex.args[1]
+        positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
+        # `f(a, b...)`: which arguments those are is not known.
+        several = something(findfirst(a -> Meta.isexpr(a, :...), positional), length(positional) + 1)
+        value(a) = Meta.isexpr(a, :...) ? a.args[1] : Meta.isexpr(a, :kw, 2) ? a.args[2] : a
+        written = Any[value(a) for (k, a) in enumerate(positional) if k < several ? k in places(f) : any(>=(several), places(f))]
+        append!(written, Any[value(a) for a in keywords(ex) if keyword_written(f, a)])
+        read = _jax_all_symbols!(Set{Symbol}(), Expr(:block, written...))
+        given(a) = made(a) && (any(w -> w === a, written) || any(n -> _jax_reads_name(a, n), read))
+        some = false
+        isempty(written) || _host_operands(a -> (some |= given(a); a), ex)
+        needed(a) = some && (any(w -> w === a, written) || !isempty(_jax_all_symbols!(Set{Symbol}(), a)))
+        # `push!(v, h(x))` changes `v` after the call.
+        longer = !isempty(positional) && any(g -> g === callee(f), _HOST_LENGTH_CHANGES) ? positional[1:1] : ()
+        ordered(ex, needed; kept = Tuple(a for a in (written..., longer...) if a isa Symbol))
+    end
+    # Whether `ex` may put another value in place of `whole`, an entry `rows[1]` of a list, as
+    # `rows[1] = q` does, itself or in a function that has the list. Where that is not known, it may:
+    # the entry gets a name then. `direct`: the names of the list, `loose`: those of what may have
+    # the list in it, or be a view of it. A store through one of these may be into the list.
+    parameters = Set{Symbol}()
+    _each(list -> _each(((params, _),) -> _jax_binder_names!(parameters, params), list), values(bodies))
+    outermost = (; callee, bodies, assigned, own = union(Set{Symbol}(names), parameters))
+    function list_names(whole)
+        root, path = steps(whole, outermost)
+        direct = Set{Symbol}(root isa Symbol ? (root,) : ())
+        while !(root isa Symbol)
+            Meta.isexpr(root, (:., :ref)) || return nothing
+            root = root.args[1]
+        end
+        loose = Set{Symbol}(isempty(direct) ? (root,) : ())
+        (path, more_names!(direct, loose, source, path)..., root in names)
+    end
+    function replaces(ex, whole)
+        found = list_names(whole)
+        found === nothing && return effects(ex)
+        path, direct, loose, outside = found
+        replaced(ex, direct, loose, path, outermost, outside, Set{Any}())
+    end
+    # `rows` and `[1, 2]` of `rows[1][2]`, `nothing` for an index whose number is not known here.
+    fixed(i, place) = i isa Integer ? i : i isa Symbol && !(i in place.own) && length(get(place.assigned, i, ())) == 1 &&
+        only(place.assigned[i]) isa Integer ? only(place.assigned[i]) : nothing
+    function steps(ex, place = outermost)
+        path = Any[]
+        while Meta.isexpr(ex, :ref)
+            pushfirst!(path, length(ex.args) == 2 ? fixed(ex.args[2], place) : nothing)
+            ex = ex.args[1]
+        end
+        ex, path
+    end
+    # Whether the value `v` may have the list in it. `rows[1]` is an entry, and so is each `q` of `q in rows`.
+    function has_list(v, direct, loose, path)
+        again(a) = has_list(a, direct, loose, path)
+        v isa Symbol && return v in direct || v in loose
+        v isa Expr && !(v.head in (:quote, :inert, :->, :function)) || return false
+        v.head === :ref && return !(v.args[1] isa Symbol && v.args[1] in direct && length(path) < 2) && again(v.args[1])
+        v.head in (:generator, :filter) && return again(v.args[1])
+        v.head === :call && _any_of(g -> g === callee(v.args[1]), _HOST_READERS) &&
+            return _any_of(a -> a isa Expr ? again(a) : a in loose, v.args[2:end])
+        _any_of(again, v.head in (:call, :kw) ? v.args[2:end] : _jax_tuple_items(v))
+    end
+    entries_only(v, direct, path) = length(path) < 2 && (v isa Symbol ? v in direct :
+        Meta.isexpr(v, :call) && _any_of(g -> g === callee(v.args[1]), (zip, enumerate, pairs)) &&
+            _all_of(a -> a isa Symbol && !(a in direct) || entries_only(a, direct, path), v.args[2:end]))
+    function more_names!(direct, loose, body, path)
+        given = Tuple{Vector{Symbol},Any,Bool}[]
+        function collect!(ex)
+            ex isa Expr && !(ex.head in (:quote, :inert)) || return
+            over = ex.head in (:for, :generator, :filter)
+            for (k, a) in enumerate(ex.args)
+                iterated = over && (ex.head === :for ? k == 1 : k > 1)
+                for b in (iterated && Meta.isexpr(a, :block) ? a.args : (a,))
+                    if Meta.isexpr(b, :(=), 2) && !Meta.isexpr(b.args[1], (:ref, :call, :where)) && !(ex.head === :tuple)
+                        push!(given, (sort!(collect(_jax_binder_names!(Set{Symbol}(), b.args[1]))), b.args[2], iterated))
+                        iterated ? collect!(b.args[2]) : nothing
+                    end
+                    iterated && Meta.isexpr(b, :(=), 2) || collect!(b)
+                end
+            end
+        end
+        collect!(Expr(:block, body))
+        while true
+            n = length(direct) + length(loose)
+            for (list, v, iterated) in given
+                if !iterated && v isa Symbol && length(list) == 1 && (v in direct || only(list) in direct)
+                    push!(direct, v, only(list))
+                elseif !(iterated && entries_only(v, direct, path)) && has_list(v, direct, loose, path)
+                    union!(loose, list)
+                end
+            end
+            length(direct) + length(loose) == n && return direct, loose
+        end
+    end
+    # `place`: the functions and values that names have where `ex` stands. `outside`: the list came from
+    # the caller, whose functions may have it too.
+    function replaced(ex, direct, loose, path, place, outside, seen)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+        again(a) = replaced(a, direct, loose, path, place, outside, seen)
+        has(a) = has_list(a, direct, loose, path)
+        # The body of a function whose parameters `d` are the list and `l` may have it.
+        function within(params, body, d = (), l = ())
+            shadow = _jax_binder_names!(Set{Symbol}(), params)
+            D, L = more_names!(union(Set{Symbol}(d), setdiff(direct, shadow)), union(Set{Symbol}(l), setdiff(loose, shadow)), body, path)
+            key = (objectid(body), D, L)
+            key in seen && return false
+            push!(seen, key)
+            replaced(body, D, L, path, place, outside, seen)
+        end
+        ex.head in (:->, :function) && return length(ex.args) == 2 && within(ex.args[1], ex.args[2])
+        ex.head === :do && return again(Expr(:call, ex.args[1].args[1], ex.args[2], ex.args[1].args[2:end]...))
+        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head) || _jax_dotted_store(ex)) && length(ex.args) == 2
+            _any_of(t -> stored_above(t, has, direct, loose, path, _jax_dotted_store(ex), place), _jax_targets(ex.args[1])) && return true
+        elseif ex.head === :call || _host_dot_call(ex)
+            dotted = _host_dot_call(ex)
+            head, args = bare(ex.args[1]), ex.head === :. ? ex.args[2].args : ex.args[2:end]
+            given = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), args)
+            options = Tuple{Symbol,Any}[a isa Symbol ? (a, a) : (a.args[1], a.args[2]) for a in keywords(Expr(:call, args...))]
+            # Whether an argument is the list, or may have it: `f.(rows)` gives `f` the entries.
+            is_list(a) = !dotted && a isa Symbol && a in direct
+            may(a) = !is_list(a) && !(dotted && entries_only(a, direct, path)) && has(a)
+            any_list = _any_of(a -> is_list(a) || may(a), given) || _any_of(((_, a),) -> is_list(a) || may(a), options)
+            any_list && _any_of(a -> Meta.isexpr(a, :...), args) && effects(ex) && return true
+            # The parameters that are the list, and those that may have it, `nothing` where that is not known.
+            function named(params, test)
+                at = findall(test, given)
+                _all_of(k -> k <= length(params) && params[k] isa Symbol, at) || return nothing
+                Symbol[Symbol[params[k] for k in at]; Symbol[n for (n, a) in options if test(a)]]
+            end
+            function inside(params, body, names)
+                d, l = named(names, is_list), named(names, may)
+                d === nothing || l === nothing || within(params, body, d, l)
+            end
+            f, local_bodies = place.callee(head), place.bodies
+            functions = head isa Symbol && haskey(local_bodies, head) ? local_bodies[head] :
+                Meta.isexpr(head, (:->, :function), 2) ? [(head.args[1], head.args[2])] : ()
+            if !isempty(functions)
+                _any_of(((params, body),) -> inside(params, body, _jax_parameters(params)), functions) && return true
+            elseif f isa Union{_JaxLambda,_HostLocalFunction}
+                # Its body has the names of another place.
+                around = setdiff(_jax_all_symbols!(Set{Symbol}(), f.body), f.params)
+                outside && !isempty(written_names(f.body, around)) && return true
+                d, l = named(f.params, is_list), named(f.params, may)
+                any_list && (d === nothing || l === nothing || replaced_in(f, f isa _JaxLambda ? (f.params, f.body, f.source_module, nothing, f.source_captures) : (f.params, f.body, f.mod, nothing, nothing), d, l, path, seen)) && return true
+            elseif f isa Function && any_list && !_any_of(g -> g === f, _HOST_READERS) && !_any_of(g -> g === f, (push!, append!, sizehint!))
+                sources = collect(_jax_recorded_sources(f))
+                isempty(sources) && (writes(head) || _host_named_writer(nameof(f))) && return true
+                _any_of(sources) do s
+                    d, l = named(collect(Any, s[1]), is_list), named(collect(Any, s[1]), may)
+                    d === nothing || l === nothing || replaced_in(f, s, d, l, path, seen)
+                end && return true
+            elseif !(f isa Union{Function,Type})
+                (any_list || outside) && return true
+            end
+            # A function that the call is given may get the list from it.
+            any_list && calls_given(head, args) && return true
+            for a in Any[given; last.(options)]
+                if a isa Symbol && haskey(local_bodies, a) || Meta.isexpr(a, (:->, :function), 2)
+                    _any_of(a isa Symbol ? local_bodies[a] : [(a.args[1], a.args[2])]) do (params, body)
+                        within(params, body, (), any_list ? _jax_binder_names!(Set{Symbol}(), params) : ())
+                    end && return true
+                elseif any_list && a isa Symbol && !(a in direct) && !(a in loose) && place.callee(a) isa Function
+                    isempty(places(a)) || return true
+                end
+            end
+        end
+        _any_of(again, _jax_tuple_items(ex))
+    end
+    # In a recorded source of `f`, whose parameters `d` are the list and `l` may have it.
+    function replaced_in(f, (params, body, mod, _, captures), d, l, path, seen)
+        isempty(d) && isempty(l) && return false
+        D, L = more_names!(Set{Symbol}(d), Set{Symbol}(l), body, path)
+        key = (objectid(body), D, L)
+        key in seen && return false
+        push!(seen, key)
+        inside, own = Dict{Symbol,Vector{Any}}(), Set{Symbol}(n for n in params if n isa Symbol)
+        _host_each_function(body) do name, inner, b
+            push!(get!(() -> Any[], inside, name), (inner, b))
+            _jax_binder_names!(own, inner)
+        end
+        place = (; callee = _jax_source_callee(mod, captures), bodies = inside, own,
+                 assigned = _jax_named_values!(Dict{Symbol,Vector{Any}}(), body))
+        replaced(body, D, L, path, place, false, seen)
+    end
+    # Whether a store into `target` replaces what is at `path`. `rows[1] .= a` fills the row that is there.
+    function stored_above(target, has, direct, loose, path, dotted, place)
+        Meta.isexpr(target, (:ref, :.)) || return dotted && target isa Symbol && (target in direct || target in loose)
+        target.head === :. && return has(target.args[1])
+        root, own = steps(target, place)
+        root isa Symbol && !(root in direct) && return root in loose
+        root isa Symbol || return has(root)
+        n = length(own)
+        n <= length(path) && !(dotted && n == length(path) && last(own) !== nothing) &&
+            _all_of(k -> own[k] === nothing || path[k] === nothing || own[k] == path[k], 1:n)
+    end
+    # Whether `ex`, or a local function that it calls, puts an entry that is there into another
+    # place of the list, as in `rows[1], rows[2] = rows[2], rows[1]`. The store after it would
+    # be one into a copy of the entry.
+    function moves_entry(ex, whole)
+        found = list_names(whole)
+        found === nothing && return false
+        path, direct, loose = found
+        of_list(a) = Meta.isexpr(a, :ref) ? of_list(a.args[1]) : a isa Symbol && (a in direct || a in loose)
+        entries = Set{Symbol}()
+        taken(v) = v isa Symbol ? v in entries : v isa Expr && !(v.head in (:quote, :inert, :->, :function)) && !new_array(v) &&
+            (Meta.isexpr(v, :ref) && of_list(v) || _any_of(taken, v.head === :call ? v.args[2:end] : _jax_tuple_items(v)))
+        while true
+            n = length(entries)
+            _each(((name, list),) -> _any_of(taken, list) && push!(entries, name), assigned)
+            length(entries) == n && break
+        end
+        called = Set{Symbol}()
+        puts(a) = a isa Expr && !(a.head in (:quote, :inert, :->, :function)) &&
+            (Meta.isexpr(a, :(=), 2) && _any_of(t -> Meta.isexpr(t, :ref) && of_list(t), _jax_targets(a.args[1])) && taken(a.args[2]) ||
+             Meta.isexpr(a, :call) && a.args[1] isa Symbol && haskey(bodies, a.args[1]) && !(a.args[1] in called) &&
+             (push!(called, a.args[1]); _any_of(((_, body),) -> puts(body), bodies[a.args[1]])) ||
+             _any_of(puts, a.args))
+        puts(ex)
+    end
+    # What is written to: its indices are operands, and it is no value itself.
+    target(ex) = Meta.isexpr(ex, (:ref, :tuple, :., :(::))) ? with_args(ex, map(target, ex.args)) : walk(ex)
+    # Julia takes the right side of `v[i] = a` first, and the index of `v[i] += a` and `v[i] .= a`.
+    # It takes `rows[i]` before `a` in `rows[i][end] = a` too.
+    function store(ex)
+        left, value = ex.args
+        # `v .= (v = a; 1.0)` and `v[1:2] .= (v = a; 1.0)` store into the array that `v` was before.
+        root = first(steps(left))
+        if startswith(String(ex.head), '.') && root isa Symbol && assigns(value, root)
+            before = Any[]
+            kept = bind!(before, root)
+            under(a) = a === root ? kept : Expr(:ref, under(a.args[1]), a.args[2:end]...)
+            stored = store(Expr(ex.head, under(left), value))
+            return Expr(:block, before..., (Meta.isexpr(stored, :block) ? stored.args : Any[stored])...)
+        end
+        Meta.isexpr(left, :ref) || return ex
+        moving(a) = effects(a) || assigns_any(a)
+        moving(left) || moving(value) || return ex
+        # `rows[i][j] = a` has the index `i` before `j`.
+        levels, whole = Expr[], left
+        while Meta.isexpr(whole, :ref)
+            pushfirst!(levels, whole)
+            whole = whole.args[1]
+        end
+        bindings, head, plain = Any[], String(ex.head), ex.head === :(=)
+        updated = !plain && ex.head !== Symbol(".=")
+        early = plain && any(i -> _kernel_mentions(i, :end), left.args[2:end]) ? levels[1:end-1] : Expr[]
+        late = Any[i for level in levels for i in level.args[2:end]]
+        for (l, level) in enumerate(levels)
+            indices = level.args[2:end]
+            n = length(indices)
+            first_here = !plain || l <= length(early)
+            plain && l == length(early) + 1 && any(moving, late) && (made(value) || value isa Symbol) &&
+                (value = bind!(bindings, opened!(bindings, value)))
+            for k in 1:n
+                popfirst!(late)
+                after = first_here ? Any[late; value] : late
+                i = opened!(bindings, indices[k], b -> _jax_without_end(b, whole, k, n))
+                wanted = any(moving, after) || (updated || l <= length(early)) && effects(i)
+                # `v[i] += a` reads the name `i` once more for the store.
+                again = indices[k] isa Symbol && level === left && updated && !startswith(head, '.')
+                index(a) = wanted && made(a) || a isa Symbol && !again && any(b -> assigns(b, a), after) ? bind!(bindings, a) : a
+                wanted && (i = _jax_without_end(i, whole, k, n))
+                indices[k] = range(i) ? Expr(:call, i.args[1], map(index, i.args[2:end])...) : index(i)
+            end
+            whole = Expr(:ref, whole, indices...)
+            # `rows[1][2] += a` stores into the row that is there before `a`, which may put another one there.
+            (l == length(levels) - 1 && (!plain || !isempty(early)) || l == length(levels) && startswith(head, '.') && last(last(steps(whole))) !== nothing) &&
+                replaces(value, whole) && (moves_entry(value, whole) && _jax_error("`", ex, "` stores into an entry that its right side moves: compute the right side first");
+                                           whole = bind!(bindings, whole))
+        end
+        left = whole
+        if updated && moving(value)
+            # `v[1] += f(v)` reads `v[1]` before the call.
+            old = bind!(bindings, left)
+            value = Expr(:call, Symbol(head[1:prevind(head, end)]), old, value)
+            head = startswith(head, '.') ? ".=" : "="
+        end
+        isempty(bindings) ? ex : Expr(:block, bindings..., Expr(Symbol(head), left, value))
+    end
+    with_args(ex, args) = all(((a, b),) -> a === b, _zip(args, ex.args)) ? ex : Expr(ex.head, args...)
+    function walked(ex; fused = false)
+        operands, k = Any[], 0
+        _host_operands(a -> (push!(operands, a); a), ex; fused)
+        done = _vector(walk, Any, operands)
+        all(((a, b),) -> a === b, _zip(done, operands)) ? ex : _host_operands(_ -> done[k += 1], ex; fused)
+    end
+    finished = Base.IdSet{Any}()
+    function walk(ex)
+        ex isa Expr || return ex
+        (ex.head in (:quote, :inert) || ex in finished) && return ex
+        if ex.head === :do && length(ex.args) == 2 && Meta.isexpr(ex.args[1], :call)
+            # `f(a) do t; ...; end` is `f(t -> ..., a)`.
+            inner, given = ex.args[1], walk(ex.args[2])
+            push!(finished, given)
+            options = filter(a -> Meta.isexpr(a, :parameters), inner.args)
+            whole = walked(Expr(:call, inner.args[1], options..., given, filter(a -> !Meta.isexpr(a, :parameters), inner.args[2:end])...))
+            named = call(whole)
+            last_call = named === whole ? whole : last(named.args)
+            back = Expr(:do, Expr(:call, filter(a -> a !== given, last_call.args)...), given)
+            return named === whole ? back : block(named.args[1:end-1], back)
+        elseif ex.head === :call
+            head = walk(ex.args[1])
+            head === ex.args[1] || (ex = Expr(:call, head, ex.args[2:end]...))
+            _host_dot_call(ex) && return ordered(walked(ex; fused = true); fused = true)
+            ex = walked(ex)
+            # `v |> f` is `f(v)`.
+            ex.args[1] === :|> && length(ex.args) == 3 && !_symbol_in(ex.args[3], names) && effects(ex) &&
+                return call(Expr(:call, ex.args[3], ex.args[2]))
+            return call(ex)
+        elseif _host_dot_call(ex)
+            head = walk(ex.args[1])
+            return ordered(walked(head === ex.args[1] ? ex : Expr(:., head, ex.args[2]); fused = true); fused = true)
+        elseif ex.head in _HOST_OPERANDS
+            return ordered(walked(ex))
+        elseif ex.head in (:->, :function) || ex.head === :(=) && Meta.isexpr(ex.args[1], (:call, :where, :(::)))
+            # `f(w) = ...` is no call.
+            return with_args(ex, Any[k == 1 ? a : walk(a) for (k, a) in enumerate(ex.args)])
+        elseif (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head) || _jax_dotted_store(ex)) && length(ex.args) == 2
+            return store(with_args(ex, Any[target(ex.args[1]), walk(ex.args[2])]))
+        end
+        viewed = ex.head === :macrocall && _jax_macro_name(ex) === Symbol("@view")
+        with_args(ex, Any[viewed ? target(a) : walk(a) for a in ex.args])
+    end
+    walk(source)
+end
+const _HOST_LENGTH_CHANGES = (push!, append!, pushfirst!, prepend!, insert!, pop!, popfirst!, deleteat!, splice!, resize!, empty!,
+                              filter!, unique!, keepat!)
+const _HOST_OPERANDS = (:tuple, :vect, :ref, :vcat, :hcat, :typed_vcat, :typed_hcat, :hvcat, :string)
+# `ex` with what `f` gives for each operand, which it is called with in the order in which Julia
+# evaluates them: a keyword comes after the arguments. `fused`: with those of the dotted calls in it.
+function _host_operands(f, ex; fused = false)
+    keyword(a) = Meta.isexpr(a, ex.head === :tuple ? (:kw, :(=)) : :kw, 2)
+    function operand(a)
+        keyword(a) && return Expr(a.head, a.args[1], operand(a.args[2]))
+        # `(; a)` is `(; a = a)`, and `(; r.a)` is `(; a = r.a)`.
+        named(b, name) = (c = f(b); c === b ? b : Expr(:kw, name, c))
+        Meta.isexpr(a, :parameters) && return Expr(:parameters, Any[b isa Symbol ? named(b, b) :
+                                                                    Meta.isexpr(b, :., 2) && b.args[2] isa QuoteNode ? named(b, b.args[2].value) :
+                                                                    Meta.isexpr(b, :kw, 2) ? Expr(:kw, b.args[1], operand(b.args[2])) :
+                                                                    operand(b) for b in a.args]...)
+        Meta.isexpr(a, (:row, :...)) && return Expr(a.head, map(operand, a.args)...)
+        fused && _host_dot_call(a) ? _host_operands(f, a; fused) : f(a)
+    end
+    if ex.head === :. && fused
+        inner = _host_operands(f, Expr(:call, ex.args[1], ex.args[2].args...); fused)
+        return Expr(:., ex.args[1], Expr(:tuple, inner.args[2:end]...))
+    end
+    args = Any[ex.args...]
+    places = (ex.head === :call ? 2 : 1):length(args)
+    rank(a) = Meta.isexpr(a, :parameters) ? 2 : keyword(a) && ex.head === :call ? 1 : 0
+    for r in 0:2, k in places
+        rank(ex.args[k]) == r && (args[k] = operand(ex.args[k]))
+    end
+    Expr(ex.head, args...)
+end
+# `f.(a, b)` and `a .+ b`.
+_host_dot_call(ex) = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) ||
+    Meta.isexpr(ex, :call) && ex.args[1] isa Symbol && _jax_dotted_operator(ex.args[1])
+# Whether `body` may change something from outside it by a function of Julia without a recorded
+# source, as `get!(d, k, v)` and `pop!(v)` do, or by a function that does.
+function _host_changes(body, callee, memo)
+    values = _jax_named_values!(Dict{Symbol,Vector{Any}}(), body)
+    # What `body` makes is its own. Another call may return its argument. `around` are the names
+    # in `body` whose value may come from outside.
+    around, found = Set{Symbol}(), false
+    function outside(a)
+        a isa Symbol && return haskey(values, a) ? a in around : !(callee(a) isa Union{Function,Type,Module})
+        a isa Expr && !(a.head in (:quote, :inert, :->, :function)) || return false
+        a.head in (:ref, :.) && !isempty(a.args) && return outside(a.args[1])
+        a.head === :call && (Meta.isexpr(a.args[1], :curly) || callee(a.args[1]) isa Type ||
+                             any(g -> g === callee(a.args[1]), _HOST_NEW_ARRAYS)) && return false
+        any(outside, a.head === :call ? a.args[2:end] : a.args)
+    end
+    function find_around!()
+        found && return
+        found = true
+        while true
+            more = Symbol[n for (n, list) in values if !(n in around) && any(v -> v === nothing || outside(v), list)]
+            isempty(more) && return
+            union!(around, more)
+        end
+    end
+    function changes(ex)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+        if ex.head === :call && !_host_dot_call(ex)
+            head = ex.args[1]
+            f, name = callee(head), head isa Symbol ? head : head isa GlobalRef ? head.name :
+                Meta.isexpr(head, :., 2) && head.args[2] isa QuoteNode && head.args[2].value isa Symbol ? head.args[2].value : :other
+            changing = f isa Function && !isempty(_jax_recorded_sources(f)) ? _host_function_changes(f, memo) :
+                _host_named_writer(name) && (f === nothing || _jax_written_position(f) == 0)
+            changing && (find_around!(); any(outside, ex.args[2:end])) && return true
+        end
+        any(changes, ex.args)
+    end
+    changes(body)
+end
+# Functions of a vector that neither keep nor return it.
+const _HOST_READERS = (length, size, sum, prod, maximum, minimum, extrema, first, last, isempty, axes, eachindex, firstindex, lastindex,
+                       argmax, argmin, findmax, findmin, copy, deepcopy, similar, collect, sort, reverse, cumsum)
+const _HOST_NEW_ARRAYS = (copy, deepcopy, similar, zeros, ones, fill, trues, falses, collect)
+_host_function_changes(f, memo) = _host_reached!(memo, f) do
+    any(_jax_recorded_sources(f)) do (names, body, mod, _, captures, others)
+        around = _jax_source_callee(mod, captures)
+        _host_changes(body, head -> head isa Symbol && (head in names || head in others) ? nothing : around(head), memo)
+    end
+end
+# `!flag` writes nothing.
+_host_named_writer(name::Symbol) = name !== :! && endswith(String(name), '!')
+# `memo[key]`, or else what `f()` finds, which may ask for `key` again: that is not found then. A
+# function that was asked in between was told so too, so its `false` holds only where `key` is `false`.
+function _host_reached!(f, memo::IdDict{Any,Bool}, key)
+    haskey(memo, key) && return memo[key]
+    memo[key] = false
+    f() || return false
+    filter!(last, memo)
+    memo[key] = true
+end
+# Calls `f` with the name, the parameters and the body of each function that `ex` names.
+function _host_each_function(f, ex)
+    ex isa Expr || return
+    ex.head in (:quote, :inert) && return
+    if ex.head in (:(=), :function) && length(ex.args) == 2
+        left, right = ex.args
+        Meta.isexpr(left, :call) && left.args[1] isa Symbol ? f(left.args[1], Expr(:tuple, left.args[2:end]...), right) :
+            left isa Symbol && Meta.isexpr(right, (:->, :function), 2) && f(left, right.args[1], right.args[2])
+    end
+    _each(a -> _host_each_function(f, a), ex.args)
 end
 # `lhs = a` or `lhs = view(a, ...)`, one of whose names is read after a store
 # through the other: the frame owns `a` first, so that the store reaches both.
-function _host_own_shared!(ctx::_JaxContext, lhs, rhs)
-    returned = nothing
-    for a::_JaxAddedStore in ctx.host.missed, (l::_JaxLink, _) in a.missed.steps
-        l.part === lhs && l.whole !== lhs && haskey(ctx.locals, l.whole) || continue
-        call = l.kind === :returned && l.args[2] == objectid(rhs)
-        call || l.kind in (:same, :view, :flip) || continue
-        v = ctx.locals[l.whole]
-        (_jax_translation_only(v) || !_host_is_numeric_array(v.T) || _host_listed(ctx, v.code)) && continue
-        owned = _host_own!(ctx, l.whole; stores = false)
-        call && (returned = owned)
+function _host_own_shared!(ctx::_JaxContext, lhs, rhs = nothing)
+    h, returned = ctx.host, nothing
+    # `begin a = v; b = g!(u); f(a, b) end` is the call `f(v, g!(u))` (`_host_named_arguments`),
+    # and `a` is `v` in it.
+    rhs = _jax_last_value(rhs)
+    function outside(a, s)
+        haskey(ctx.locals, s) && return s
+        k = findfirst(((l, _),) -> l.part === s && l.kind === :same && haskey(ctx.locals, l.whole), a.missed.steps)
+        k === nothing ? s : first(a.missed.steps[k]).whole
+    end
+    for a::_JaxAddedStore in h.missed, (l::_JaxLink, _) in a.missed.steps
+        # `lhs = rows[1]`, given to a function together with `rows`, whose arrays it writes.
+        if a.call !== nothing && l.part === lhs && l.whole !== lhs && l.kind === :entry && haskey(ctx.locals, l.whole)
+            rows = ctx.locals[l.whole]
+            _jax_translation_only(rows) || !_host_rows(rows.T) || rows.code in h.params || _host_own_deep!(ctx, l.whole)
+            continue
+        end
+        # `lhs = f(v)` of a function that may give `v` back.
+        if l.kind === :returned
+            l.part === lhs && l.whole !== lhs && l.args[4] == objectid(rhs) || continue
+            s = outside(a, l.whole)
+            haskey(ctx.locals, s) || continue
+            v = ctx.locals[s]
+            _jax_translation_only(v) || !_host_is_numeric_array(v.T) || _host_listed(ctx, v.code) ||
+                (returned = _host_own_together!(ctx, s))
+            continue
+        end
+        # `lhs = (v, 1.0)` holds `v` itself.
+        s = l.part === lhs && l.whole !== lhs && l.kind in (:same, :view, :flip, :shape) ? l.whole :
+            l.whole === lhs && l.part !== lhs && l.kind === :field ? l.part : continue
+        s = outside(a, s)
+        haskey(ctx.locals, s) || continue
+        v = ctx.locals[s]
+        # NumPy copies a matrix that it reads as a vector.
+        l.kind === :shape && !_host_flat(ctx, s) && continue
+        _jax_translation_only(v) || !_host_is_numeric_array(v.T) || _host_listed(ctx, v.code) ||
+            _host_own_together!(ctx, s)
     end
     returned
 end
@@ -362,19 +1290,25 @@ end
 function _host_check_names!(ctx::_JaxContext, s::Symbol, owned::Bool)
     h = ctx.host
     for a::_JaxAddedStore in h.missed
-        a.missed.written === s || continue
-        name = String(first(split(String(a.name), ' ')))
+        a.missed.written === s && a.call === nothing || continue
+        name = _host_missing_name(a)
         haskey(ctx.locals, Symbol(name)) || continue
+        # `v` itself, which a function writes that it is given to.
+        a.name === s && isempty(a.missed.steps) && continue
         reader = get(ctx.locals, a.name, ctx.locals[Symbol(name)])
         _any_of(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
+        # A function reads the array it captured, by the name that has it here.
+        captured = isempty(a.missed.steps) ? nothing : first(last(a.missed.steps))
+        captured !== nothing && captured.kind === :captured && haskey(ctx.locals, captured.part) && owned &&
+            ctx.locals[captured.part].code in h.safe && !_host_apart(ctx, a) && continue
         if haskey(ctx.locals, a.name) && !(a.name === _jax_caller_name(name) && s in h.unclear)
-            owned && reader.code in h.safe && continue
-            if reader.code in h.params && !(reader.code in h.safe)
+            owned && reader.code in h.safe && !_host_apart(ctx, a) && continue
+            if reader.code in h.params && !(reader.code in h.safe) && !_host_is_record(reader)
                 _host_copying!(h, reader.code, :own)
                 continue
             end
         end
-        _jax_error("`", a.missed.site, "` writes into an array that `", name, "` shares, and `", name,
+        _jax_error("`", _host_shown(ctx, a.missed.site), "` writes into an array that `", name, "` shares, and `", name,
                    "` is read afterwards. NumPy keeps the two apart here, so this has no host translation",
                    _jax_where(ctx))
     end
@@ -389,7 +1323,7 @@ function _host_check_elements!(ctx::_JaxContext, s::Symbol)
         code = ctx.locals[a.name].code
         code in h.params || continue
         _any_of(((l, _),) -> _jax_link_apart(ctx, l, true), a.missed.steps) && continue
-        code in h.deep || (_host_copying!(h, code, :deep); continue)
+        code in h.deep || _host_is_record(ctx.locals[a.name]) || (_host_copying!(h, code, :deep); continue)
         a.name === _jax_caller_name(s) && _host_some_paths_error(ctx, s, a.missed.site)
         _jax_error("`", a.missed.site, "` writes into an array that the argument `", a.name, "` holds too. ",
                    "NumPy keeps the two apart here, so this has no host translation", _jax_where(ctx))
@@ -463,6 +1397,18 @@ function _host_rebound(names::Vector{Symbol}, inputs, body, callee, memo)
         union!(unclear, more)
     end
 end
+# Those of the arguments `names`, vectors and matrices of numbers, that a statement of `body` itself
+# gives a new array, `a = 2 .* a`, and through which no store of `body` reaches the caller's. `shared`
+# are the names that may get an array of another name (`_host_rebound`).
+function _host_replaced(names::Vector{Symbol}, inputs, body, callee, memo, shared)
+    statements = Meta.isexpr(body, :block) ? body.args : Any[body]
+    renames(ex, n) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+        (Meta.isexpr(ex, :(=), 2) && ex.args[1] === n && ex.args[2] isa Symbol || any(a -> renames(a, n), ex.args))
+    grown = _host_grown((body,))
+    found = Set{Symbol}(n for (n, a) in _zip(names, inputs) if !(n in shared || n in grown) && !_jax_translation_only(a) &&
+        _host_is_numeric_array(a.T) && any(s -> Meta.isexpr(s, :(=), 2) && s.args[1] === n, statements) && !renames(body, n))
+    isempty(found) ? found : setdiff!(found, _jax_written_names(body, found, callee, memo, _jax_local_writers(body, callee, memo)))
+end
 # A store is about to go through `s`, which has held an array of the caller. Where NumPy
 # may have a copy of what `s` got since, the store would not reach the other name of it.
 function _host_check_unclear!(ctx::_JaxContext, s::Symbol)
@@ -482,18 +1428,33 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     # loop or branch assigns has a Python name by now (`_host_prepare!`): both paths set it.
     _jax_known_truth(v) && !(haskey(ctx.locals, lhs) && ctx.locals[lhs].code in h.frame) &&
         (ctx.locals[lhs] = v; return)
+    haskey(h.spelled, lhs) && (v = _host_given_list(ctx, lhs, v))
     listed = v.code == "[]" || v.code in h.lists || _host_tuple_vector(v.T)
-    # A local a loop grows stays a list whatever it is bound to: a fresh one.
-    lhs in h.growing && !listed && _jax_is_array(v.T) &&
-        (v = _PyVal("list(" * v.code * ")", v.T, true); listed = true)
+    # A local a loop grows stays a list whatever it is bound to: a fresh one. It is apart
+    # from the array of another name.
+    source = nothing
+    if lhs in h.growing && !listed && _jax_is_array(v.T)
+        _host_fresh(v.code) || (source = v.code)
+        v = _PyVal("list(" * v.code * ")", v.T, true)
+        listed = true
+    end
+    given = nothing
+    if haskey(h.spelled, lhs)
+        kind = _host_given_kind(ctx, lhs, v)
+        if kind === :copy
+            kind, v = :outer, _PyVal(v.code * ".copy()", v.T, true)
+        end
+        given = (kind, String(v.code))
+    end
     name = _host_name!(ctx, lhs)
-    flipped = match(r"^jnp\.transpose\(([A-Za-z_][A-Za-z_0-9]*)\)$", v.code)
+    v.code in h.viewed ? push!(h.viewed, name) : h.depth == 0 && delete!(h.viewed, name)
+    flipped = match(r"^j?np\.transpose\(([A-Za-z_][A-Za-z_0-9]*)\)$", v.code)
     deep = _host_fresh_elements(v.code) || v.code in h.deep
     owned = deep || _host_fresh(v.code) || v.code in h.safe || !isempty(view) && v.code == view ||
         flipped !== nothing && flipped[1] in h.safe
     # A name of the caller's array takes only arrays that this frame may write, on every
     # path: a store after them is one into the caller's array where the name still has it.
-    if get(h.kept, name, false) && !owned && !(lhs in h.unclear) && _jax_is_array(v.T) &&
+    if (get(h.kept, name, false) && !(lhs in h.unclear) || lhs in h.made) && !owned && _jax_is_array(v.T) &&
             !(v.T isa Type && v.T <: AbstractRange)
         v = _PyVal(_py_atom(v.code) * ".copy()", v.T, true)
         owned = true
@@ -504,12 +1465,22 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     if name != v.code
         _jax_emit!(ctx, name * " = " * v.code)
         _host_share!(h, name, any(l -> l.code == v.code, values(ctx.locals)) ? v.code : nothing)
+        # What the name has from here on is not the caller's.
+        h.depth == 0 && name in h.replaced && delete!(h.params, name)
     end
     listed ? push!(h.lists, name) : delete!(h.lists, name)
     !listed && v.code in h.maybe ? push!(h.maybe, name) : delete!(h.maybe, name)
     deep ? push!(h.deep, name) : delete!(h.deep, name)
     owned ? push!(h.safe, name) : delete!(h.safe, name)
-    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0, _jax_symbols(v))
+    for (s, (kind, code)) in collect(h.given)
+        (kind === :list || kind === :listed) && s !== lhs && _host_mentions(code, name) && (h.given[s] = (:unknown, code))
+    end
+    given === nothing || (h.given[lhs] = given)
+    _host_note_holder!(h, name, v)
+    source === nothing || _each(m -> m == name || push!(h.apart, (name, String(m))), _py_names(source))
+    # `c = pi` is rounded where a call reads it, as `pi` is.
+    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0,
+                             _jax_is_constant(v) ? v.origin : _jax_symbols(v))
     nothing
 end
 
@@ -536,6 +1507,29 @@ function _host_ref_depth(lhs)
 end
 _host_ref_root(lhs) = (r = _host_ref_depth(lhs); last(r) >= 2 ? first(r) : nothing)
 
+# `copied`, the copy of `code` that this frame writes. A loop around the statement may run over
+# this very array, `for q in v; f!(v); end`: that one is this frame's own from before the loop,
+# and is written itself. The body may have given `v` another array, on some paths or in an
+# earlier pass, so Python asks.
+const _HOST_SAME_ARRAY = """
+def _rk_same_array(a, *held):
+    return any(a is b or isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and np.may_share_memory(a, b)
+               for b in held)
+"""
+function _host_own_code!(ctx::_JaxContext, name::AbstractString, code::AbstractString, kind::Symbol, copied::AbstractString)
+    held = String[]
+    for l in ctx.host.loops
+        name == code && haskey(l.names, code) || continue
+        if kind in get(l.owned, code, ())
+            push!(held, get!(() -> _jax_fresh(ctx, :looped), l.held, code))
+        else
+            push!(l.wanted, (l.names[code], kind))
+        end
+    end
+    isempty(held) && return copied
+    code * " if " * _jax_helper!(ctx, "_rk_same_array", _HOST_SAME_ARRAY) * "(" * code * ", " * join(held, ", ") * ") else " * copied
+end
+
 # Make local `s` an array this frame may write: a copy, unless it allocated it.
 # `stores`: a store through `s` follows.
 function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
@@ -544,10 +1538,13 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     stores && _host_check_unclear!(ctx, s)
     stores && _host_check_names!(ctx, s, owned)
     owned && return v
+    _host_is_record(v) && !(v.T <: AbstractArray) && _jax_error("a store into an array that the record `", _host_shown(ctx, s), "` holds, by a function ",
+        "that is given the record, has no host translation: give the function the array", _jax_where(ctx))
     _host_copying!(ctx.host, v.code, :own)
     name = _host_name!(ctx, s)
-    _jax_emit!(ctx, name * " = " * v.code * ".copy()")
+    _jax_emit!(ctx, name * " = " * _host_own_code!(ctx, name, v.code, :own, v.code * ".copy()"))
     _host_share!(ctx.host, name, nothing)
+    _host_note_rows!(ctx.host, name, v)
     v.code in ctx.host.lists && push!(ctx.host.lists, name)
     v.code in ctx.host.maybe && push!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
@@ -571,6 +1568,7 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
         length(lhs.args) == 2 || _jax_error("a dictionary key of several indices", _jax_where(ctx))
         key = _jax_expr(ctx, lhs.args[2])
         _jax_emit!(ctx, target.code * "[" * key.code * "] = " * v.code)
+        isempty(ctx.host.missed) || _each(m -> push!(ctx.host.apart, (target.code, m)), _host_copied(ctx.host, v.code))
         return
     end
     target = _host_own!(ctx, s)
@@ -578,6 +1576,9 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     startswith(indexed.code, target.code * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
     _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, target, v).code)
+    # An array of rows takes a copy of the row, a list the row itself.
+    isempty(ctx.host.missed) || !_host_rows(target.T) || _host_row_list(ctx.host, target.code) ||
+        _each(m -> push!(ctx.host.apart, (target.code, String(m))), _py_names(v.code))
     nothing
 end
 
@@ -634,17 +1635,233 @@ def _rk_deepcopy(x):
 function _host_own_deep!(ctx::_JaxContext, s::Symbol)
     v = ctx.locals[s]
     _host_check_unclear!(ctx, s)
-    v.code in ctx.host.deep && return v
-    _host_check_elements!(ctx, s)
+    owned = v.code in ctx.host.deep
+    owned || _host_check_elements!(ctx, s)
+    owned || !(v.code in ctx.host.params) || return _host_deep_copy!(ctx, s, v)
+    _host_check_rows!(ctx, s; owned)
+    owned ? v : _host_deep_copy!(ctx, s, v)
+end
+function _host_deep_copy!(ctx::_JaxContext, s::Symbol, v::_PyVal)
     _host_copying!(ctx.host, v.code, :deep)
     name = _host_name!(ctx, s)
-    _jax_emit!(ctx, name * " = " * _jax_helper!(ctx, "_rk_deepcopy", _HOST_DEEPCOPY) *
-                    "(" * v.code * ")")
+    _jax_emit!(ctx, name * " = " * _host_own_code!(ctx, name, v.code, :deep,
+        _jax_helper!(ctx, "_rk_deepcopy", _HOST_DEEPCOPY) * "(" * v.code * ")"))
+    _host_note_rows!(ctx.host, name, v)
     v.code in ctx.host.lists && push!(ctx.host.lists, name)
     v.code in ctx.host.maybe && push!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
     push!(ctx.host.deep, name)
+    # The copy is apart from every name that shared an array with `s`.
+    for a in ctx.host.missed, (x, y) in _host_joined_names(ctx, a)
+        (x === s) == (y === s) || push!(ctx.host.apart, (name, ctx.locals[x === s ? y : x].code))
+    end
     ctx.locals[s] = _PyVal(name, v.T, true)
+end
+# The local that lacks a store. "a before statement 2" is a name of the pass.
+_host_missing_name(a::_JaxAddedStore) =
+    startswith(String(a.name), _JAX_ARGUMENT_VALUE) ? String(a.name) : String(first(split(String(a.name), ' ')))
+# A function is about to be given local `s`, which it writes into: an array that is `owned`,
+# or else copied first. Another argument that Julia has share its memory has to share it in
+# NumPy too, which copies for `vec(M)` and for the view of a list.
+function _host_check_call!(ctx::_JaxContext, s::Symbol, owned::Bool)
+    h = ctx.host
+    v = ctx.locals[s]
+    # The caller owns a parameter once it is known to be written.
+    !owned && v.code in h.params && !(v.code in h.safe) && return
+    for a::_JaxAddedStore in h.missed
+        a.call === nothing && continue
+        links, names = _JaxLink[l for (l, _) in a.missed.steps], _host_arguments_joined(ctx, a, s)
+        # `rows = [r, r]`: a Python list has `r` twice, and a NumPy array two copies of it.
+        twice = isempty(names) && !_host_joins_arguments(a, s) && any(l -> l.whole === s, links)
+        twice && !any(l -> _jax_link_apart(ctx, l, true), links) && (!_host_row_list(h, v.code) || _host_apart(ctx, a)) &&
+            _jax_error("`", _host_shown(ctx, a.call), "` gives the function `", _host_shown(ctx, s), "`, which holds one array ",
+                       "twice, and the function writes into it. NumPy keeps the two apart here, so this has no host translation",
+                       _jax_where(ctx))
+        isempty(names) && continue
+        any(l -> _jax_link_apart(ctx, l, true), links) && continue
+        shared(n) = ctx.locals[n].code in h.safe || ctx.locals[n].code == v.code ||
+            any(l -> l.part === n && (l.kind in (:entry, :field) || l.kind === :shape && _host_flat(ctx, l.whole)) ||
+                     l.whole === n && l.kind === :field, links)
+        owned && all(shared, names) && !_host_apart(ctx, a) && continue
+        _jax_error("`", _host_shown(ctx, a.call), "` gives the function one array under two names, `",
+                   join((_host_shown(ctx, n) for n in names), "` and `"), "`, and the function writes into it. ",
+                   "NumPy keeps the two apart here, so this has no host translation: give it a copy of the array",
+                   _jax_where(ctx))
+    end
+end
+# Whether local `s` is a vector that `np.reshape` gives another shape in place.
+_host_flat(ctx::_JaxContext, s) = haskey(ctx.locals, s) && _host_is_numeric_array(ctx.locals[s].T) &&
+    _jax_rank(ctx.locals[s].T) == 1 && !_host_listed(ctx, ctx.locals[s].code)
+# Whether the record of a call is about `s` and another argument, not about an array that `s`
+# has twice.
+_host_joins_arguments(a::_JaxAddedStore, s::Symbol) =
+    count(((l, _),) -> s in (l.part, l.whole), a.missed.steps) == 1 &&
+    !any(((l, _),) -> endswith(String(l.part), " has twice"), a.missed.steps)
+# The arrays that lead from `s` to another argument of the call.
+function _host_arguments_joined(ctx::_JaxContext, a::_JaxAddedStore, s::Symbol)
+    array(n) = haskey(ctx.locals, n) && !_jax_translation_only(ctx.locals[n]) &&
+        (_jax_is_array(ctx.locals[n].T) || ctx.locals[n].T isa Type && ctx.locals[n].T <: Union{Tuple,NamedTuple})
+    names = Symbol[]
+    _each(((l, _),) -> _each(n -> array(n) && !(n in names) && push!(names, n), (l.part::Symbol, l.whole::Symbol)), a.missed.steps)
+    s in names && length(names) > 1 && _host_joins_arguments(a, s) ? names : Symbol[]
+end
+# `ex` as it was written: without the names of `_host_named_arguments`.
+_host_shown(ctx::_JaxContext, ex) = ex isa Symbol ? (haskey(ctx.host.spelled, ex) ? _host_shown(ctx, ctx.host.spelled[ex]) : ex) :
+    ex isa Expr && !isempty(ctx.host.spelled) ? Expr(ex.head, Any[_host_shown(ctx, a) for a in ex.args]...) : ex
+# What a function that writes into the argument `s` of a call, whose value is `v`, may do with it:
+# - `:new`, the array and its entries are new, or it is what a function gave: write into it, or a copy;
+# - `:list`, a list written out, `[a, b]`: it has the arrays themselves, so write into those;
+# - `:outer`, it is new and its entries may have other names: write into it, not into them;
+# - `:same`, it is the array of another name: write into that one;
+# - `:copy`, the same, and Julia makes a new one, `collect(a)`: write into a copy;
+# - `:unknown`, it may share the array of another name: do not write.
+# What it shares with the names around it is for the analysis of names to find, as far as that sees.
+function _host_given_kind(ctx::_JaxContext, s::Symbol, v::_PyVal)
+    h, ex, code = ctx.host, ctx.host.spelled[s], v.code
+    new(entries) = !(h.views && _jax_reads_entries(ex)) && _jax_new_array(ex, head -> _jax_call_callee(ctx, head), entries)
+    _any_of(((n, l),) -> n !== s && !_jax_translation_only(l) && l.code == code, collect(ctx.locals)) &&
+        return new(false) && _host_is_numeric_array(v.T) && !_host_listed(ctx, code) ? :copy : :same
+    occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) && return :new
+    _host_fresh(code) && _host_lists_arrays(h, code) && return :list
+    new(true) ? :new : _host_fresh(code) || new(false) ? :outer : :unknown
+end
+# A vector that grew is a Python list, which is read as an array. The argument `s` of a call that
+# is this vector in Julia, `f!(vec(v))`, is the list itself.
+function _host_given_list(ctx::_JaxContext, s::Symbol, v::_PyVal)
+    h = ctx.host::_HostState
+    startswith(v.code, "np.asarray(") && !_jax_new_array(h.spelled[s], head -> _jax_call_callee(ctx, head), false) || return v
+    for (n, l) in ctx.locals
+        n !== s && !_jax_translation_only(l) && l.code in h.lists && _host_read(ctx, l).code == v.code && return l
+    end
+    v
+end
+# Whether each entry of the list `code` is the array that Julia has there. NumPy's slice `a[0:2]`
+# is a view, where Julia has one only for `view` and `@views`, and its transpose, or an array of
+# another shape, may be a copy.
+function _host_lists_arrays(h::_HostState, code::AbstractString)
+    occursin(r"\.T\b|transpose\(|reshape\(|ravel\(|_rk_array_rows", code) && return false
+    slices = eachmatch(r"[A-Za-z_][A-Za-z0-9_]*\[[^\[\]]*:[^\[\]]*\](?!\.copy\(\))", code)
+    h.views || _all_of(m -> String(m.match) in h.viewed, collect(slices))
+end
+# What the host knows of each local, before a call that writes gets its arguments.
+function _host_locals_held(ctx::_JaxContext)
+    h, held = ctx.host::_HostState, Dict{Symbol,Tuple{String,Bool,Bool,Bool}}()
+    for (s, l) in ctx.locals
+        _jax_translation_only(l) || haskey(h.spelled, s) || (held[s] = (l.code, l.code in h.safe, l.code in h.deep, l.code in h.lists))
+    end
+    held
+end
+_host_mentions(code::AbstractString, name::AbstractString) =
+    _any_of(m -> m.match == name, collect(eachmatch(r"(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_]*", code)))
+# Local `t` gets an array that this frame may write, as with `_host_own!`. Julia has one array, so
+# what has it gets the copy too: the arguments of the call that are named already, also a list
+# written out, and with `all` every other name. `w = c ? v : u` may have it, so Python asks.
+function _host_own_together!(ctx::_JaxContext, t::Symbol; stores::Bool = false, all::Bool = false)
+    h, code = ctx.host::_HostState, ctx.locals[t].code::String
+    code in h.safe && return _host_own!(ctx, t; stores)
+    may_have(l) = !(l.code in h.safe) && !(l.code in h.params) && _host_is_numeric_array(l.T)
+    names = Symbol[n for (n, l) in ctx.locals if n !== t && !_jax_translation_only(l) && l.code != code &&
+                   ((l.code::String, code) in h.shares && (all || haskey(h.spelled, n)) || all && may_have(l))]
+    held = ""
+    if !isempty(names)
+        held = _jax_fresh(ctx, :held)
+        _jax_emit!(ctx, held * " = " * code)
+    end
+    own = _host_own!(ctx, t; stores)
+    for n in names
+        name = ctx.locals[n].code::String
+        occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", name) && !(name in h.outside) || continue
+        _jax_emit!(ctx, name * " = " * own.code * " if " * name * " is " * held * " else " * name)
+        haskey(h.spelled, n) || (push!(h.shares, (name, own.code), (own.code, name)); continue)
+        _host_share!(h, name, own.code)
+        push!(h.safe, name)
+    end
+    for (s, (kind, list)) in collect(h.given)
+        kind === :list && haskey(ctx.locals, s) && _host_mentions(list, code) && occursin(r"^\[[A-Za-z0-9_, \[\]]*\]$", list) || continue
+        _jax_emit!(ctx, ctx.locals[s].code * " = " * list)
+        h.given[s] = (:listed, list)
+    end
+    own
+end
+# An array that is copied for a call, so that the call may write into it, while another of the
+# arguments `args` has it already, and still the one from before the copy.
+function _host_check_held(ctx::_JaxContext, f, args::Vector{_PyVal}, before::Dict{Symbol,Tuple{String,Bool,Bool,Bool}})
+    h, after = ctx.host::_HostState, _host_locals_held(ctx)
+    moved = String[known[1] for (s, known) in before if haskey(after, s) && after[s] !== known]
+    isempty(moved) && return
+    for (s, (kind, code)) in h.given
+        haskey(ctx.locals, s) && kind !== :new && kind !== :listed || continue
+        l = ctx.locals[s]
+        l.code in h.safe || kind === :outer && _host_is_numeric_array(l.T) && continue
+        _any_of(a -> _host_mentions(a.code, l.code), args) && _any_of(m -> _host_mentions(code, m) && !((l.code, m) in h.shares), moved) &&
+            _jax_error("`", f, "` is given one array twice, once in `", _host_shown(ctx, s), "`, and writes into it. NumPy keeps the two ",
+                       "apart here, so this has no host translation: give it a copy of the array", _jax_where(ctx))
+    end
+end
+_host_given(h::_HostState, s::Symbol) = haskey(h.given, s) ? (h.given[s][1] === :listed ? :list : h.given[s][1]) : :new
+# The arrays that the list `code` has are about to be written: those of the caller are its own then.
+function _host_own_listed!(ctx::_JaxContext, code::AbstractString)
+    found = Set{String}(String(m[1]) for m in eachmatch(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)(?=[,\])])", code))
+    _each(l -> !_jax_translation_only(l) && l.code in found && !(l.code in ctx.host.safe) && _jax_is_array(l.T) &&
+        _host_copying!(ctx.host, l.code, :own), collect(values(ctx.locals)))
+end
+# `s` has the array of another local: make that one an array this frame may write, which `s` gets too.
+function _host_own_same!(ctx::_JaxContext, s::Symbol)
+    h = ctx.host::_HostState
+    code, other = ctx.locals[s].code::String, h.given[s][2]
+    for (t, l) in collect(ctx.locals)
+        (haskey(h.spelled, t) || _jax_translation_only(l) || l.code != other || !((code, other) in h.shares) || !_host_is_numeric_array(l.T)) && continue
+        _host_own_together!(ctx, t; all = true)
+        return ctx.locals[s].code::String in h.safe
+    end
+    false
+end
+# Whether `ex` reads `a[r]`, which `@views` makes a view.
+_jax_reads_entries(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) && (ex.head === :ref || _any_of(_jax_reads_entries, ex.args))
+function _host_note_spelled!(spelled, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return spelled
+    _jax_names_argument(ex) && (spelled[ex.args[1]] = ex.args[2])
+    _each(a -> _host_note_spelled!(spelled, a), ex.args)
+    spelled
+end
+
+# The pairs of locals that lead from the array a store wrote to the name that misses it.
+function _host_joined_names(ctx::_JaxContext, a::_JaxAddedStore)
+    a.call === nothing || return Tuple{Symbol,Symbol}[(l.part, l.whole) for (l, _) in a.missed.steps
+                                                      if haskey(ctx.locals, l.part) && haskey(ctx.locals, l.whole)]
+    names = Symbol[a.missed.written]
+    for (l, up) in a.missed.steps
+        push!(names, up ? l.whole : l.part)
+    end
+    filter!(n -> haskey(ctx.locals, n), names)
+    _zip(names[1:end-1], names[2:end])
+end
+_host_apart(ctx::_JaxContext, a::_JaxAddedStore) =
+    any(_host_joined_names(ctx, a)) do (x, y)
+        p, q = ctx.locals[x].code, ctx.locals[y].code
+        (p, q) in ctx.host.apart || (q, p) in ctx.host.apart
+    end
+
+# A store is about to go into an array that the collection `s` holds, `rows[1][1] = v`
+# after `rows = [r, r]`. The copy of `s` is apart from `r`, and has two copies of it.
+# One that is `owned` already shares what was put there since, unless NumPy copied it.
+# `s = nothing`: the end of a loop's body, whose next pass may store.
+function _host_check_rows!(ctx::_JaxContext, s; owned::Bool)
+    for a::_JaxAddedStore in ctx.host.missed
+        s === nothing || a.missed.written === s && a.missed.through || continue
+        owned && !_host_apart(ctx, a) && continue
+        # Two arguments of a call are for `_host_check_call!`.
+        a.call !== nothing && _host_joins_arguments(a, a.missed.written) && continue
+        # An argument is for `_host_check_elements!`.
+        s === nothing || owned || !haskey(ctx.locals, a.name) || !(ctx.locals[a.name].code in ctx.host.params) || continue
+        name = Symbol(_host_missing_name(a))
+        haskey(ctx.locals, name) || continue
+        any(((l, _),) -> _jax_link_apart(ctx, l, a.missed.through), a.missed.steps) && continue
+        _jax_error("`", _host_shown(ctx, a.missed.site), "` writes into an array that ",
+                   name === a.missed.written ? string("`", name, "` holds twice") : string("`", name, "` names too"),
+                   ", and `", name, "` is read afterwards. NumPy keeps the two apart here, so this has ",
+                   "no host translation", _jax_where(ctx))
+    end
 end
 
 # `A[i][j] = v`: an element of an array that a collection holds (a list of
@@ -682,16 +1899,29 @@ function _host_targets(exs)
             _each(t -> target!(t, names), _jax_target_parts(target))
         end
     end
-    walk(ex) = begin
+    # `inner`: the variables of the loops, `let`s and generators around `ex`.
+    walk(ex, inner) = begin
         ex isa Expr || return
         ex.head in (:quote, :inert, :->, :function) && return
         Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :call) && return
-        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
-            target!(ex.args[1], _jax_dotted_store(ex) ? written : assigned)
+        if ex.head in (:for, :let, :generator)
+            body, bindings = ex.head === :generator ? (ex.args[1], ex.args[2:end]) : (ex.args[2], ex.args[1:1])
+            length(bindings) == 1 && Meta.isexpr(only(bindings), (:block, :filter)) && (bindings = only(bindings).args)
+            for b in bindings
+                binds = Meta.isexpr(b, (:(=), :in), 2) && !Meta.isexpr(b.args[1], (:outer, :call))
+                walk(binds ? b.args[2] : b, inner)
+                binds && (inner = _jax_binder_names!(copy(inner), b.args[1]))
+            end
+            return walk(body, inner)
         end
-        _each(walk, ex.args)
+        if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 || _jax_dotted_store(ex)
+            kept = isempty(inner) ? nothing : (copy(assigned), copy(written), copy(nested))
+            target!(ex.args[1], _jax_dotted_store(ex) ? written : assigned)
+            kept === nothing || _each(((now, before),) -> setdiff!(now, setdiff(inner, before)), _zip((assigned, written, nested), kept))
+        end
+        _each(a -> walk(a, inner), ex.args)
     end
-    _each(walk, exs)
+    _each(ex -> walk(ex, Set{Symbol}()), exs)
     assigned, written, nested
 end
 
@@ -737,8 +1967,10 @@ function _host_listify!(ctx::_JaxContext, s::Symbol)
     end
     _host_copying!(ctx.host, v.code, :list)
     name = _host_name!(ctx, s)
-    _jax_emit!(ctx, name * " = list(" * v.code * ")")
+    _jax_emit!(ctx, name * " = " * _host_own_code!(ctx, name, v.code, :list, "list(" * v.code * ")"))
     _host_share!(h, name, nothing)
+    _host_note_rows!(h, name, v)
+    delete!(h.apart, (name, ""))
     push!(ctx.host.lists, name)
     delete!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
@@ -752,8 +1984,13 @@ end
 # list of its entries, which the call returns grown.
 function _host_grown_target!(ctx::_JaxContext, f, ex)
     s, c = _host_target(ctx, ex)
-    c.code in ctx.host.lists && return c
     c.T isa Type && c.T <: AbstractSet && return c
+    # `push!(f(), 2.0)` with `f = () -> v`: a function returns a list as an array.
+    read = match(r"^(?:np\.asarray|_rk_array_rows_np)\(([A-Za-z_][A-Za-z_0-9]*)(?:, [^()]*)?\)$", c.code)
+    s === nothing && read !== nothing && _host_listed(ctx, read[1]) &&
+        _jax_error("`", f, "` onto `", ex, "`, a vector that another name has too, has no host translation: use that name", _jax_where(ctx))
+    _host_grows!(ctx, ex, c.code)
+    c.code in ctx.host.lists && return c
     if s !== nothing
         push!(ctx.host.growing, s)
         return _host_listify!(ctx, s)
@@ -801,6 +2038,8 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
         if haskey(ctx.locals, s)
             v = ctx.locals[s]
             _jax_translation_only(v) && continue
+            # `c = pi` and another number in a later pass: one text reads both.
+            _jax_is_constant(v) && (v = ctx.locals[s] = _PyVal(v.code, v.T, v.static, "", "", 0, _JaxSometimesIrrational()))
             if s in nested
                 _host_own_deep!(ctx, s)
             elseif s in written && !(v.T isa Type && v.T <: AbstractDict)
@@ -812,7 +2051,8 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
                 v.code in ctx.host.maybe && push!(ctx.host.maybe, name)
                 # The frame's name holds the value the outer one did.
                 _host_share!(ctx.host, name, v.code)
-                ctx.locals[s] = _PyVal(name, v.T, true)
+                _host_note_rows!(ctx.host, name, v)
+                ctx.locals[s] = _jax_is_constant(v) ? _PyVal(name, v.T, true, "", "", 0, v.origin) : _PyVal(name, v.T, true)
             end
         elseif conditional && s in assigned
             name = _jax_fresh(ctx, s)
@@ -825,10 +2065,17 @@ end
 # The locals of `before`, as a body left them.
 _host_outer_locals(ctx::_JaxContext, before) =
     Dict{Symbol,_PyVal}(s => get(ctx.locals, s, v) for (s, v) in before)
-# Those a loop's body leaves: one it declares `local` was another variable there.
-function _host_loop_locals(ctx::_JaxContext, before, body)
+# Those a loop's body leaves: one it declares `local`, or that a header `i = 1:n` in `specs`
+# gives its values, was another variable there.
+function _host_loop_locals(ctx::_JaxContext, before, body, specs = ())
     after, own = _host_outer_locals(ctx, before), _jax_declared_locals!(Set{Symbol}(), body)
+    _each(spec -> Meta.isexpr(spec.args[1], :outer) || _jax_binder_names!(own, spec.args[1]), specs)
     _each(n -> haskey(before, n) && (after[n] = before[n]), own)
+    # `c = pi` before the loop or in it, which may take no step.
+    for (n, v) in before
+        v.origin === after[n].origin || (sometimes = _jax_sometimes(v, after[n])) === nothing ||
+            (after[n] = _jax_with_origin(after[n], sometimes))
+    end
     after
 end
 
@@ -856,20 +2103,22 @@ function _host_arm!(ctx::_JaxContext, build, result::AbstractString)
     ctx.scope.indent += 1
     ctx.host.depth += 1
     n = length(ctx.scope.lines)
-    T = try
+    v = try
         v = build()
         !isempty(result) && _jax_translation_only(v) &&
             _jax_error("returning a callable or type from a conditional has no host translation",
                        _jax_where(ctx))
         isempty(result) || v.T === Union{} || _jax_emit!(ctx, result * " = " * v.code)
-        v.T
+        v
     finally
         length(ctx.scope.lines) == n && _jax_emit!(ctx, "pass")
         ctx.scope.indent -= 1
         ctx.host.depth -= 1
     end
-    T
+    v
 end
+# What two arms leave under the name `code`.
+_host_joined(code, a::_PyVal, b::_PyVal) = _PyVal(code, _host_join(a.T, b.T), true, "", "", 0, _jax_sometimes(a, b))
 
 _host_join(A, B) = A === B ? A : A === Union{} ? B : B === Union{} ? A :
     promote_type(_jax_typeof_T(A), _jax_typeof_T(B))
@@ -879,7 +2128,11 @@ _jax_typeof_T(@nospecialize(T)) = T isa Type ? T : Any
 function _host_if(ctx::_JaxContext, ex, value::Bool)
     condition = _jax_expr(ctx, ex.args[1])
     condition.code in ("True", "False") && return _host_decided_if(ctx, ex, condition, value)
-    _host_prepare!(ctx, ex.args[2:end]; conditional = true)
+    lists = copy(ctx.host.lists)
+    _, made = _host_capture(() -> _host_prepare!(ctx, ex.args[2:end]; conditional = true), ctx)
+    # `if sum(2 .* v) > 1; push!(v, x); end`: the condition reads `v` before it is a list.
+    issubset(ctx.host.lists, lists) || (condition = _jax_bind!(ctx, :condition, condition))
+    append!(ctx.scope.lines, made)
     before = copy(ctx.locals)
     values = Set(keys(ctx.scope.values))
     result = value ? _jax_fresh(ctx, :value) : ""
@@ -887,24 +2140,24 @@ function _host_if(ctx::_JaxContext, ex, value::Bool)
         () -> (_jax_effect(ctx, body); _PyVal("None", Nothing, true))
     facts = _host_facts(ctx.host)
     _jax_emit!(ctx, "if " * condition.code * ":")
-    T1 = _host_arm!(ctx, arm(ex.args[2]), result)
+    taken = _host_arm!(ctx, arm(ex.args[2]), result)
     after_then = copy(ctx.locals)
     facts_then = _host_facts(ctx.host)
     _host_restore!(ctx, before, values)
     _host_join_facts!(ctx.host, facts, facts; owned = true)
-    T2 = Nothing
+    other = _PyVal("None", Nothing, true)
     if length(ex.args) >= 3 || value
         _jax_emit!(ctx, "else:")
-        T2 = length(ex.args) >= 3 ? _host_arm!(ctx, arm(ex.args[3]), result) :
+        other = length(ex.args) >= 3 ? _host_arm!(ctx, arm(ex.args[3]), result) :
             _host_arm!(ctx, () -> _PyVal("None", Nothing, true), result)
     end
     after_else = copy(ctx.locals)
     _host_join_facts!(ctx.host, facts_then, _host_facts(ctx.host); owned = true)
     _host_restore!(ctx, before, values)
     for (s, v) in before
-        ctx.locals[s] = _PyVal(v.code, _host_join(after_then[s].T, after_else[s].T), true)
+        ctx.locals[s] = _host_joined(v.code, after_then[s], after_else[s])
     end
-    value ? _PyVal(result, _host_join(T1, T2), true) : _PyVal("None", Nothing, true)
+    value ? _host_joined(result, taken, other) : _PyVal("None", Nothing, true)
 end
 # An `if` whose condition is decided while emitting (`eltype(x) <: Integer`,
 # `length(t) > 0` of a tuple) takes its arm alone, in line: Julia never runs
@@ -938,37 +2191,58 @@ function _host_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else
     values = Set(keys(ctx.scope.values))
     result = _jax_fresh(ctx, :value)
     _jax_emit!(ctx, "if " * condition.code * ":")
-    T1 = _host_arm!(ctx, then_build, result)
+    taken = _host_arm!(ctx, then_build, result)
     _host_restore!(ctx, before, values)
     _jax_emit!(ctx, "else:")
-    T2 = _host_arm!(ctx, else_build, result)
+    other = _host_arm!(ctx, else_build, result)
     _host_restore!(ctx, before, values)
-    _PyVal(result, _host_join(T1, T2), true)
+    _host_joined(result, taken, other)
 end
 
+# Whether `ex` ends a loop around it, or a pass of one. What it did before is seen afterwards.
+_host_leaves_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :->, :function, :for, :while)) &&
+    (ex.head in (:break, :continue) || any(_host_leaves_loop, ex.args))
 # `a && b`, `a || b`: the right side runs only when Julia's does.
 function _host_short_circuit(ctx::_JaxContext, ex, is_or::Bool)
-    a = _jax_expr(ctx, ex.args[1])
+    # Its statements run on one path only, as those of an `if` do. Such a right side is
+    # remembered: a chain of `||` would take twice the time for each term.
+    stating = get!(() -> Base.IdSet{Any}(), ctx.mod.helper_names, :right_sides_with_statements)
+    branch() = _host_if(ctx, Expr(:if, ex.args[1], (is_or ? (true, ex.args[2]) : (ex.args[2], false))...), true)
+    ex.args[2] in stating && return branch()
+    locals, known, values = copy(ctx.locals), _host_remember(ctx.host), copy(ctx.scope.values)
+    a, before = _host_capture(() -> _jax_expr(ctx, ex.args[1]), ctx)
     # A left side decided while emitting is the value, or runs the right side
     # alone.
-    a.code == (is_or ? "True" : "False") && return a
-    a.code == (is_or ? "False" : "True") && return _jax_expr(ctx, ex.args[2])
-    facts = _host_facts(ctx.host)
+    if a.code in ("True", "False")
+        append!(ctx.scope.lines, before)
+        return a.code == (is_or ? "True" : "False") ? a : _jax_expr(ctx, ex.args[2])
+    end
+    left = copy(ctx.locals), _host_remember(ctx.host)
     b, lines = _host_capture(() -> _jax_expr(ctx, ex.args[2]), ctx)
-    # What it knows of its names after them holds only where the right side ran.
-    _host_join_facts!(ctx.host, facts, b.T === Union{} ? facts : _host_facts(ctx.host); owned = true)
+    if !isempty(lines) && (b.T !== Union{} || _host_leaves_loop(ex.args[2]))
+        empty!(ctx.locals); merge!(ctx.locals, locals)
+        empty!(ctx.scope.values); merge!(ctx.scope.values, values)
+        _host_go_back!(ctx.host, known)
+        push!(stating, ex.args[2])
+        return branch()
+    end
+    append!(ctx.scope.lines, before)
     _jax_translation_only(b) &&
         _jax_error("returning a callable or type from a conditional has no host translation",
                    _jax_where(ctx))
-    isempty(lines) && b.T !== Union{} &&
-        return _PyVal(_py_infix(is_or ? "or" : "and", [a.code, b.code]), _host_join(Bool, b.T), true)
+    b.T === Union{} || return _PyVal(_py_infix(is_or ? "or" : "and", [a.code, b.code]), _host_join(Bool, b.T), true)
     name = _jax_fresh(ctx, :condition)
     _jax_emit!(ctx, name * " = " * a.code)
     _jax_emit!(ctx, (is_or ? "if not " : "if ") * name * ":")
     _host_emit_lines!(ctx, lines, 1)
-    b.T === Union{} || _jax_emit!(ctx, "    " * name * " = " * b.code)
-    isempty(lines) && b.T === Union{} && _jax_emit!(ctx, "    pass")
-    _PyVal(name, b.T === Union{} ? Bool : _host_join(Bool, b.T), true)
+    isempty(lines) && _jax_emit!(ctx, "    pass")
+    # `a && return b`: what follows runs only where `b` did not. A parameter that `b` had to
+    # copy, and what it returned, stay noted.
+    copied, returns = ctx.host.copied, ctx.host.returns
+    empty!(ctx.locals); merge!(ctx.locals, left[1])
+    _host_go_back!(ctx.host, left[2])
+    ctx.host.copied, ctx.host.returns = copied, returns
+    _PyVal(name, Bool, true)
 end
 
 # A domain check: raises when the program runs on values that fail it.
@@ -980,21 +2254,30 @@ end
 
 function _host_let(ctx::_JaxContext, ex)
     bindings, body = ex.args
-    before = copy(ctx.locals)
+    before, growing = copy(ctx.locals), copy(ctx.host.growing)
     shadowed = Set{Symbol}()
     for binding in (bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings])
         binding isa LineNumberNode && continue
         binding isa Symbol && continue
         binding isa Expr && binding.head === :(=) && binding.args[1] isa Symbol ||
             _jax_error("the let binding `", binding, "` has no host translation", _jax_where(ctx))
-        s = binding.args[1]
-        v = _jax_expr(ctx, binding.args[2])
-        # A let binding is a new local, whatever an outer one is called.
+        s, given = binding.args
+        # A name gives the list itself, as in `w = v`: one that grows is not read as an array.
+        v = given isa Symbol && haskey(ctx.locals, given) ? ctx.locals[given] : _jax_expr(ctx, given)
+        # A let binding is a new local, whatever an outer one is called. `let v = v` is one array with that one.
+        outer = Symbol(s, " outside the `let`")
+        while haskey(ctx.locals, outer)
+            outer = Symbol(outer, "'")
+        end
+        haskey(ctx.locals, s) && (ctx.locals[outer] = ctx.locals[s])
         delete!(ctx.locals, s)
         push!(shadowed, s)
+        # One that grows elsewhere is another vector.
+        delete!(ctx.host.growing, s)
         _host_bind!(ctx, s, v)
     end
     result = _jax_bind!(ctx, :let_value, _jax_expr(ctx, body))
+    _each(s -> s in growing ? push!(ctx.host.growing, s) : delete!(ctx.host.growing, s), sort!(collect(shadowed)))
     for (s, v) in before
         ctx.locals[s] = s in shadowed ? v : get(ctx.locals, s, v)
     end
@@ -1013,7 +2296,8 @@ function _host_iteration!(ctx::_JaxContext, spec)
         _jax_error("the iteration `", spec, "` has no host translation", _jax_where(ctx))
     lhs, iter = spec.args
     iterable, E = _host_iterable(ctx, iter)
-    targets = _host_targets!(ctx, lhs, E)
+    written = ctx.host !== nothing && _host_reads_written(ctx.host, iterable)
+    targets = _host_targets!(ctx, lhs, E; written)
     "for " * targets * " in " * iterable
 end
 
@@ -1032,6 +2316,9 @@ function _host_iterable(ctx::_JaxContext, iter)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
             stop = "(" * hi.code * ") + (1 if " * step.code * " > 0 else -1)"
             return "range(" * lo.code * ", " * stop * ", " * step.code * ")", Int
+        elseif f === vec && length(args) == 1
+            # The entries of the matrix itself, also those that the loop stores before it gets there.
+            return _host_iterable(ctx, args[1])
         elseif f === eachindex && length(args) > 1
             n = _jax_eachindex_length(ctx, _vector(a -> _host_raw(ctx, a), _PyVal, args))
             return "range(1, " * _jax_plus_one(n) * ")", Int
@@ -1119,19 +2406,21 @@ function _jax_python_value(ctx::_JaxContext, v::_PyVal)
     v
 end
 
-# Bind a loop's target (`i`, `(i, v)`) to fresh locals of element type `E`.
-function _host_targets!(ctx::_JaxContext, lhs, @nospecialize(E))
+# Bind a loop's target (`i`, `(i, v)`) to fresh locals of element type `E`. `written`:
+# the loop runs over what a store of this frame can change, as `for r in rows`.
+function _host_targets!(ctx::_JaxContext, lhs, @nospecialize(E); written::Bool)
     if lhs isa Symbol
         name = _jax_fresh(ctx, lhs)
         ctx.host === nothing || push!(ctx.host.frame, name)
         ctx.locals[lhs] = _PyVal(name, E, true)
+        written && !_jax_is_scalar(E) && push!(ctx.host.enclosing, name)
         return name
     end
     lhs isa Expr && lhs.head === :tuple ||
         _jax_error("the loop target `", lhs, "` has no host translation", _jax_where(ctx))
     parts = map(enumerate(lhs.args)) do (k, t)
         Ek = E isa Type && E <: Tuple && k <= fieldcount(E) ? fieldtype(E, k) : Any
-        _host_targets!(ctx, t, Ek)
+        _host_targets!(ctx, t, Ek; written)
     end
     "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
 end
@@ -1148,31 +2437,151 @@ function _host_body!(ctx::_JaxContext, body)
         ctx.host.depth -= 1
     end
 end
+# The names that a loop's `body` stores into: the next pass stores into what they get in this one.
+# So it does into what `v` gets where the body has `w = v` for such a name `w`.
+function _host_passed!(ctx::_JaxContext, body)
+    held(s) = haskey(ctx.locals, s) && !_jax_translation_only(ctx.locals[s]) && ctx.locals[s].T !== Union{} &&
+        _host_is_numeric_array(ctx.locals[s].T) && ctx.locals[s].code in ctx.host.safe
+    names = filter!(held, first(_host_targets((body,))))
+    found, given = _host_written_names(ctx, body, names), _host_given_names!(Tuple{Symbol,Symbol}[], body)
+    for _ in names
+        _each(((s, from),) -> s in found && from in names && push!(found, from), given)
+    end
+    _each(s -> push!(ctx.host.passed, ctx.locals[s].code), found)
+end
+# Each `s = from` of two names in `ex`, also in `a, s = b, from`.
+function _host_given_names!(given, ex)
+    ex isa Expr || return given
+    ex.head in (:quote, :inert, :->, :function) && return given
+    if ex.head === :(=)
+        to, from = ex.args
+        together = Meta.isexpr(to, :tuple) && Meta.isexpr(from, :tuple) && length(to.args) == length(from.args)
+        _each(((a, b),) -> a isa Symbol && b isa Symbol && push!(given, (a, b)), together ? _zip(to.args, from.args) : ((to, from),))
+    end
+    _each(a -> _host_given_names!(given, a), ex.args)
+    given
+end
+# Those of `passed` that `lhs = rhs` gives a new array, such as `v` in `v[1] = 0.0; v = x[1:4]`. In
+# NumPy that is a part of `x`, so `_host_bind!` copies it. `v = w` gives the array of `w`, which the
+# store has to reach, and so may `v = f(w)`: what is not seen to be new is none of them.
+function _host_made(ctx::_JaxContext, lhs, rhs)
+    made, h = Set{Symbol}(), ctx.host
+    isempty(h.passed) && return made
+    named(s) = s isa Symbol && haskey(ctx.locals, s) && !_jax_translation_only(ctx.locals[s]) && ctx.locals[s].code in h.passed
+    callee = head -> _jax_call_callee(ctx, head)
+    known(a::Symbol) = haskey(ctx.locals, a) && !_jax_translation_only(ctx.locals[a]) && ctx.locals[a].T !== Union{} &&
+        _host_is_numeric_array(ctx.locals[a].T)
+    known(a) = _host_gives_new(ctx, callee(a.args[1]), 0)
+    # A slice in `@views` is none, but that of a function called there is.
+    new(a) = h.views ? Meta.isexpr(a, :call) && known(a) : _jax_new_array(a, callee, false, known)
+    if !Meta.isexpr(lhs, :tuple)
+        named(lhs) && new(rhs) && push!(made, lhs)
+    elseif Meta.isexpr(rhs, :tuple)
+        length(lhs.args) == length(rhs.args) && _each(((s, a),) -> named(s) && new(a) && push!(made, s), _zip(lhs.args, rhs.args))
+    elseif Meta.isexpr(rhs, :call)
+        f = callee(rhs.args[1])
+        _each(((k, s),) -> named(s) && _host_gives_new(ctx, f, k) && push!(made, s), enumerate(lhs.args))
+    end
+    made
+end
+# Whether what the function `f` returns, or entry `k` of the tuple that it returns, is seen to be a
+# new array: `part(x) = x[1:4]`.
+function _host_gives_new(ctx::_JaxContext, f, k::Int)
+    f isa Function || return false
+    key = (:gives_new, objectid(f), f, k)
+    haskey(ctx.mod.helper_names, key) && return ctx.mod.helper_names[key]::Bool
+    # One that calls itself is not seen.
+    ctx.mod.helper_names[key] = false
+    sources = _jax_recorded_sources(f)
+    ctx.mod.helper_names[key] = !isempty(sources) && _all_of(sources) do (names, body, mod, _, captures, others)
+        around, own = _jax_source_callee(mod, captures), _jax_rebound_names!(union!(_symbol_set(names), _symbol_set(others)), body)
+        # A function that the body defines has no name outside it.
+        _jax_defines_function(body) && return false
+        callee(head) = _symbol_in(head, own) ? nothing : around(head)
+        known(a) = a isa Expr && _host_gives_new(ctx, callee(a.args[1]), 0)
+        values = _jax_returned_values!(Any[], body)
+        !isempty(values) && _all_of(values) do value
+            k == 0 && return _jax_new_array(value, callee, false, known)
+            Meta.isexpr(value, :tuple) && k <= length(value.args) || return false
+            _all_of(a -> !Meta.isexpr(a, (:parameters, :...)), value.args) && _jax_new_array(value.args[k], callee, false, known)
+        end
+    end
+end
+_jax_defines_function(ex) = ex isa Expr && (ex.head === :function || ex.head === :(=) && Meta.isexpr(ex.args[1], (:call, :where)) ||
+    ex.head === :(=) && Meta.isexpr(ex.args[2], :->) || _any_of(_jax_defines_function, ex.args))
 function _host_loop_body!(ctx::_JaxContext, body)
     _jax_hide_body_locals!(ctx, body)
     _host_body!(ctx, body)
+    _host_check_rows!(ctx, nothing; owned = true)
 end
 
+# The arrays that the header of a loop reads and that its body writes into through a function,
+# `for q in v; f!(v); end`, are this frame's own before the loop, which then runs over what is
+# written. `wanted` are more of them, those that an earlier translation of the body copied.
+function _host_loop!(ctx::_JaxContext, specs, body, wanted, inner)
+    h, read = ctx.host, Set{Symbol}()
+    _each(spec -> spec isa Expr && length(spec.args) == 2 && _jax_all_symbols!(read, spec.args[2]), specs)
+    filter!(s -> haskey(ctx.locals, s) && !_jax_translation_only(ctx.locals[s]) && _jax_is_array(ctx.locals[s].T), read)
+    # A list made of `s` holds its arrays, so those are copied after it.
+    for s in sort!(collect(read))
+        (s, :list) in wanted && _host_listify!(ctx, s)
+        (s, :deep) in wanted && _host_own_deep!(ctx, s)
+        (s, :own) in wanted && _host_own!(ctx, s)
+    end
+    numbers = filter(s -> _host_is_numeric_array(ctx.locals[s].T), read)
+    for s in sort!(collect(_host_written_names(ctx, body, numbers)))
+        s in numbers && _host_own!(ctx, s)
+    end
+    names = Dict{String,Symbol}(ctx.locals[s].code => s for s in sort!(collect(read)))
+    kinds(code) = Set{Symbol}(k for (k, held) in ((:own, h.safe), (:deep, h.deep), (:list, h.lists)) if code in held)
+    _HostLoop(names, Dict{String,Set{Symbol}}(c => kinds(c) for c in keys(names) if c in h.safe), Dict{String,String}(),
+              Set{Tuple{Symbol,Symbol}}(), inner)
+end
 function _host_for(ctx::_JaxContext, ex)
+    known = isempty(ctx.host.loops) ? nothing : get(last(ctx.host.loops).inner, ex, nothing)
+    known === nothing ? _host_for(ctx, ex, Set{Tuple{Symbol,Symbol}}(), IdDict{Any,Any}()) : _host_for(ctx, ex, known...)
+end
+function _host_for(ctx::_JaxContext, ex, wanted::Set{Tuple{Symbol,Symbol}}, inner)
     binding, body = ex.args
     specs = binding isa Expr && binding.head === :block ?
         Any[a for a in binding.args if !(a isa LineNumberNode)] : Any[binding]
     _host_prepare!(ctx, Any[body])
-    before = copy(ctx.locals)
+    start = copy(ctx.locals), _host_remember(ctx.host), copy(ctx.scope.values), length(ctx.scope.lines)
+    loop = _host_loop!(ctx, specs, body, wanted, inner)::_HostLoop
+    before, first_line = copy(ctx.locals), length(ctx.scope.lines) + 1
     facts = _host_facts(ctx.host)
-    indent = ctx.scope.indent
+    indent, copied = ctx.scope.indent, copy(ctx.host.passed)
+    _host_passed!(ctx, body)
     try
         for spec in specs
             _jax_emit!(ctx, _host_iteration!(ctx, spec) * ":")
             ctx.scope.indent += 1
         end
+        push!(ctx.host.loops, loop)
         _host_loop_body!(ctx, body)
     finally
-        ctx.scope.indent = indent
+        filter!(l -> l !== loop, ctx.host.loops)
+        ctx.scope.indent, ctx.host.passed = indent, copied
     end
+    tried, wanted = wanted, union(wanted, loop.wanted)
+    isempty(ctx.host.loops) || (last(ctx.host.loops).inner[ex] = (wanted, inner))
+    # What the header reads was not this frame's own, although the body writes into it.
+    if !isempty(loop.wanted)
+        issubset(loop.wanted, tried) &&
+            _jax_error("the loop over `", first(first(loop.wanted)), "`, which its body writes into, has no host translation",
+                       _jax_where(ctx))
+        locals, known, values, lines = start
+        empty!(ctx.locals); merge!(ctx.locals, locals)
+        _host_go_back!(ctx.host, known)
+        empty!(ctx.scope.values); merge!(ctx.scope.values, values)
+        resize!(ctx.scope.lines, lines)
+        return _host_for(ctx, ex, wanted, inner)
+    end
+    _each(((code, held),) -> insert!(ctx.scope.lines, first_line, "    "^indent * held * " = " * code),
+          sort!(collect(loop.held); rev = true))
     # The outer locals keep their names; the body's own end with it. The
     # loop runs its body any number of times, none included.
-    after = _host_loop_locals(ctx, before, body)
+    after = _host_loop_locals(ctx, before, body, specs)
     empty!(ctx.locals); merge!(ctx.locals, after)
     _host_join_facts!(ctx.host, facts, _host_facts(ctx.host); owned = true)
     _PyVal("None", Nothing, true)
@@ -1192,12 +2601,14 @@ function _host_while(ctx::_JaxContext, ex)
         _jax_emit!(ctx, "    if not (" * condition.code * "):")
         _jax_emit!(ctx, "        break")
     end
-    facts = _host_facts(ctx.host)
+    facts, copied = _host_facts(ctx.host), copy(ctx.host.passed)
+    _host_passed!(ctx, Expr(:block, condition_ex, body))
     ctx.scope.indent += 1
     try
         _host_loop_body!(ctx, body)
     finally
         ctx.scope.indent -= 1
+        ctx.host.passed = copied
     end
     after = _host_loop_locals(ctx, before, body)
     empty!(ctx.locals); merge!(ctx.locals, after)
@@ -1207,6 +2618,20 @@ end
 
 # --- comprehensions, generators, do-blocks -------------------------------------------
 
+# The state of a Python function inside this frame, whose own names are `names`.
+function _host_nested_state(ctx::_JaxContext, names)
+    # The lists and arrays of the frame around it stay what they are here.
+    h, host = ctx.host, _HostState(Set{String}(names); in_function = true)
+    union!(host.lists, h.lists); union!(host.maybe, h.maybe)
+    _host_inside!(host, h)
+    host.views = h.views
+    host.missed, host.grown = h.missed, h.grown
+    union!(host.viewed, h.viewed)
+    # It stores into an array of that frame as the frame itself does.
+    union!(host.safe, h.safe); union!(host.deep, h.deep)
+    union!(host.outside, h.outside, (l.code for l in values(ctx.locals) if !_jax_translation_only(l)))
+    host
+end
 # A nested function over `params` (Julia names, of `types`) whose body `build`
 # translates, in a frame of its own. Returns its name and its value's type.
 function _host_nested_function!(ctx::_JaxContext, hint, params::Vector{Symbol}, types, build)
@@ -1216,15 +2641,7 @@ function _host_nested_function!(ctx::_JaxContext, hint, params::Vector{Symbol}, 
     inner.indent = outer.indent + 1
     names = [_jax_identifier(inner.used, p) for p in params]
     saved = (copy(ctx.locals), ctx.host)
-    if saved[2] !== nothing
-        # The lists and arrays of the frame around it stay what they are here.
-        h, host = saved[2], _HostState(Set{String}(names); in_function = true)
-        union!(host.lists, h.lists); union!(host.maybe, h.maybe)
-        union!(host.enclosing, h.safe, h.deep, h.enclosing)
-        host.views = h.views
-        host.missed = h.missed
-        ctx.host = host
-    end
+    ctx.host === nothing || (ctx.host = _host_nested_state(ctx, names))
     ctx.scope = inner
     v = try
         for (p, n, T) in _zip(params, names, types)
@@ -1337,14 +2754,30 @@ _host_target_symbols(lhs) = lhs isa Symbol ? Symbol[lhs] :
 # `ex` over the generator targets `bound`: an expression when it needs no
 # statements, else a call of a nested function of the targets.
 _host_inline_or_function(ctx::_JaxContext, hint, bound::Vector{Symbol}, ex) =
-    _host_inline_or_function(() -> _jax_expr(ctx, ex), ctx, hint, bound)
-function _host_inline_or_function(build, ctx::_JaxContext, hint, bound::Vector{Symbol})
+    _host_inline_or_function(() -> _jax_expr(ctx, ex), ctx, hint, bound, ex)
+# `build` translates it: `ex`, or a call that has no expression of its own.
+function _host_inline_or_function(build, ctx::_JaxContext, hint, bound::Vector{Symbol}, ex = nothing)
+    locals, known = copy(ctx.locals), _host_remember(ctx.host)
     v, lines = _host_capture(build, ctx)
     _jax_python_value(ctx, v)
     isempty(lines) && return v.code, v.T
+    empty!(ctx.locals); merge!(ctx.locals, locals)
+    _host_go_back!(ctx.host, known)
+    # What it changes belongs to this frame first: Python calls the function for each element.
+    _, written, nested = _host_targets((ex,))
+    grown = _host_grown((ex,))
+    arrays = Set{Symbol}(s for (s, l) in ctx.locals if !(s in bound) && !_jax_translation_only(l) && _host_is_numeric_array(l.T))
+    union!(written, _host_written_names(ctx, ex, arrays))
+    for s in sort!(collect(union(written, grown)))
+        !(s in bound) && haskey(ctx.locals, s) && _jax_is_array(ctx.locals[s].T) || continue
+        s in grown ? _host_listify!(ctx, s) : s in nested ? _host_own_deep!(ctx, s) : _host_own!(ctx, s)
+    end
     names = [ctx.locals[s].code for s in bound]
     types = Any[ctx.locals[s].T for s in bound]
-    fname, T = _host_nested_function!(ctx, hint, bound, types, build)
+    fname, T = _host_nested_function!(ctx, hint, bound, types, () -> begin
+        _each(s -> s in bound || delete!(ctx.locals, s), _jax_declared_locals!(Set{Symbol}(), ex))
+        build()
+    end)
     fname * "(" * join(names, ", ") * ")", T
 end
 
@@ -1527,6 +2960,7 @@ function _host_filter(ctx::_JaxContext, f, positional)
     s, c = f === filter! ? _host_target(ctx, positional[2]) : (nothing, _host_raw(ctx, positional[2]))
     _jax_is_array(c.T) && _jax_rank(c.T) == 1 ||
         _jax_error("`", f, "` of a `", c.T, "` has no host translation", _jax_where(ctx))
+    f === filter! && (s === nothing ? _host_temporary!(ctx, f, positional[2]) : _host_grows!(ctx, positional[2], c.code))
     s === nothing || (c = _host_listify!(ctx, s))
     x, fs, vs = gensym(:x), gensym(:keep), gensym(:values)
     saved = copy(ctx.locals)
@@ -1545,6 +2979,9 @@ end
 
 # --- calls ----------------------------------------------------------------------------
 
+# `k => v` as the tuple `(k, v)`, where a block ends in it too.
+_host_pair(ex) = Meta.isexpr(ex, :call, 3) && ex.args[1] === :(=>) ? Expr(:tuple, ex.args[2:end]...) :
+    Meta.isexpr(ex, :block) && !isempty(ex.args) ? Expr(:block, ex.args[1:end-1]..., _host_pair(last(ex.args))) : ex
 # Calls that read a collection in place; `nothing` for any other.
 function _host_call(ctx::_JaxContext, f, positional, kwargs)
     if f in (sort, sort!, sortperm) && length(positional) == 1 && first.(kwargs) == [:by]
@@ -1554,10 +2991,7 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
     if length(positional) == 1 && (f === collect || f isa Type && (f <: AbstractDict || f <: AbstractSet))
         ex = only(positional)
         if ex isa Expr && ex.head === :generator
-            body = ex.args[1]
-            if f isa Type && f <: AbstractDict && body isa Expr && body.head === :call && body.args[1] === :(=>)
-                ex = Expr(:generator, Expr(:tuple, body.args[2:end]...), ex.args[2:end]...)
-            end
+            f isa Type && f <: AbstractDict && (ex = Expr(:generator, _host_pair(ex.args[1]), ex.args[2:end]...))
             element, clauses, E, _ = _host_generator(ctx, ex)
             v = _host_collected("[" * element * " " * clauses * "]", E)
             return f === collect ? v : _host_construct(ctx, f, [v])
@@ -1593,6 +3027,8 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
                  ".update(" * _host_set_keys(ctx, v) * ")") :
                 (f === push! ? ".append(" : ".extend(") * v.code * ")"
             _jax_emit!(ctx, _py_atom(c.code) * code)
+            isempty(ctx.host.missed) || !_host_rows(c.T) ||
+                _each(m -> push!(ctx.host.apart, (c.code, m)), _host_copied(ctx.host, v.code))
         end
         return c
     end
@@ -2046,6 +3482,24 @@ function _host_target(ctx::_JaxContext, ex)
     nothing, v
 end
 
+# `f`, which rewrites its argument in place, is given `ex`, which is no local. Its value is
+# rewritten, so it has to be a new array, and not one that `rows[1]`, `st.v` or a view shares.
+function _host_temporary!(ctx::_JaxContext, f, ex)
+    if Meta.isexpr(ex, :ref) && !ctx.host.views
+        # `v[r]` of numbers is a copy.
+        whole, _ = _host_capture(() -> _host_raw(ctx, ex.args[1]), ctx)
+        _host_is_numeric_array(whole.T) && return
+    end
+    value = gensym(:rewritten)
+    names = Symbol[s for (s, l) in ctx.locals if !_jax_translation_only(l) && !_jax_is_scalar(l.T)]
+    made = ctx.host.views ? Expr(:macrocall, Symbol("@views"), nothing, ex) : ex
+    source = Expr(:block, Expr(:(=), value, made), Expr(:(=), Expr(:ref, value, 1), 0), names...)
+    shared = Symbol[]
+    _jax_each_added(a -> (push!(shared, a.name); nothing),
+        _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live = names, memo = _jax_written_arguments(ctx)))
+    isempty(shared) || _jax_error("`", f, "` of `", ex, "`, which shares its array with `", first(split(String(first(shared)), ' ')),
+        "`, has no host translation: give it a name, or store the changed copy back", _jax_where(ctx))
+end
 # `sort!(v)`, `unique!(v)`: Julia rewrites `v` and returns it. A vector this
 # source builds with `push!` (a list) is rewritten in place and stays a list,
 # so every name for it sees the result and it may grow on. An array is
@@ -2056,12 +3510,16 @@ function _host_rewrite!(ctx::_JaxContext, f, ex)
     s, c = _host_target(ctx, ex)
     E = _host_ordered_eltype(ctx, f, c.T)
     if E <: Tuple
+        s === nothing ? _host_temporary!(ctx, f, ex) : f === unique! && _host_grows!(ctx, ex, c.code)
         value = _host_tuple_order(ctx, f === sort! ? :sort : :unique, c)
         return _host_rewrite_value!(ctx, s, c, value)
     end
     helper = _host_order_helper!(ctx, f === sort! ? :sort : :unique)
+    s === nothing && _host_temporary!(ctx, f, ex)
     s === nothing && return _PyVal(helper * "(" * _host_read(ctx, c).code * ")", Vector{E}, true)
+    f === unique! && _host_grows!(ctx, ex, c.code)
     if c.code in ctx.host.lists
+        f === sort! && _host_check_names!(ctx, s, true)
         _jax_emit!(ctx, c.code * "[:] = " * helper * "(" * _host_read(ctx, c).code * ").tolist()")
         return c
     end
@@ -2150,6 +3608,12 @@ def _rk_spread(*columns):
     n = lengths.pop() if lengths else 1
     return zip(*(c if len(c) == n else [c[0]] * n for c in columns))
 """
+# Whether the argument `v` is a function that may write into what it is given.
+function _host_given_writer(ctx::_JaxContext, v::_PyVal)
+    v.T isa _JaxCallable || _jax_dataless(v) && v.T <: Function || return false
+    f, memo = _jax_function_of(v), _jax_written_arguments(ctx)
+    f isa _JaxLambda ? !isempty(_jax_lambda_writes(f, memo)) : f isa Function && _jax_writes_arguments(f, memo)
+end
 # Julia's `-rows`, `2rows` and `rows / 2` are such broadcasts.
 _host_scales_rows(ctx::_JaxContext, args) = ctx.host !== nothing && count(a -> _jax_ragged(a.T), args) == 1 &&
     all(a -> _jax_ragged(a.T) || a.T isa Type && a.T <: Number, args)
@@ -2157,27 +3621,47 @@ function _host_row_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal})
     ctx.host !== nothing && any(a -> _jax_ragged(a.T), args) || return nothing
     before = copy(ctx.locals)
     columns, bound, operands = _PyVal[], Symbol[], Union{Symbol,_PyVal}[]
+    # A function or type, as in `sum.(abs2, rows)`, has no Python value.
+    named(v) = _jax_translation_only(v) || _jax_dataless(v)
     for a in args
         if a.T isa Type && a.T <: AbstractVector
-            push!(columns, a); push!(bound, gensym(:entry)); push!(operands, last(bound))
+            # The names that `_jax_dotted_elements` gives them.
+            push!(columns, a); push!(bound, Symbol("element ", length(columns))); push!(operands, last(bound))
             continue
         end
         whole = a.T isa _JaxAggregate && a.T.T <: Ref ? only(a.T.fields) : a
-        # A function or type, as in `sum.(abs2, rows)`, has no Python value.
-        named = _jax_translation_only(whole) || _jax_dataless(whole)
-        whole !== a || named || a.T isa Type && a.T <: Union{Number,AbstractString} ||
+        whole !== a || named(whole) || a.T isa Type && a.T <: Union{Number,AbstractString} ||
             _jax_error("broadcasting `", f, "` over a vector of arrays and a `", _jax_argument_type(a),
                        "` has no host translation", _jax_where(ctx))
         # Every row reads it.
-        push!(operands, named || _jax_atom(whole) ? whole : _jax_bind!(ctx, :operand, whole))
+        push!(operands, named(whole) || _jax_atom(whole) ? whole : _jax_bind!(ctx, :operand, whole))
     end
     try
         for (s, c) in _zip(bound, columns)
             ctx.locals[s] = _PyVal(_jax_fresh(ctx, :entry), eltype(c.T), true)
         end
         names = [ctx.locals[s].code for s in bound]
+        owned = Bool[c.code in ctx.host.deep || _host_fresh_elements(c.code) for c in columns]
         element, E = _host_inline_or_function(ctx, :element, bound) do
-            _jax_call(ctx, f, _PyVal[o isa Symbol ? ctx.locals[o] : o for o in operands])
+            # The function writes into an entry of a list whose arrays this frame may write.
+            entry(s) = ctx.locals[s].code
+            _each(((s, own),) -> own && push!(ctx.host.safe, entry(s)), _zip(bound, owned))
+            v = _jax_call(ctx, f, _PyVal[o isa Symbol ? ctx.locals[o] : o for o in operands])
+            # It gets a copy of any other. In a function's own source the analysis of names says
+            # whether that matters (`_host_note_names!`). It sees no lowered code or recipe, and no
+            # store of a function that is an argument, `f!.(rows)` in `each(f!, rows)` or `rows .|> f!`.
+            given = !(f isa Function && Base.issingletontype(typeof(f))) || any(o -> o isa _PyVal && named(o), operands) ||
+                any(v -> v.T isa _JaxCallable && v.T.f === f || v.T === typeof(f), values(before))
+            seen = !given && ctx.host.in_function && isempty(_JAX_LOWERING_STACK)
+            writes(s) = given || isempty(_jax_recorded_sources(f)) ||
+                _jax_may_write(f, findfirst(==(s), operands), _jax_written_arguments(ctx); perhaps = true)
+            # `sum.(f!, groups)` writes into the arrays that the entries hold.
+            within = any(o -> o isa _PyVal && _host_given_writer(ctx, o), operands)
+            seen || any(((s, own),) -> !own && (entry(s) in ctx.host.safe && writes(s) || within && _jax_ragged(ctx.locals[s].T)),
+                        _zip(bound, owned)) &&
+                _jax_error("broadcasting `", nameof_or(f), "`, which writes into the arrays of a vector, has no host ",
+                           "translation: call it for each array in a loop", _jax_where(ctx))
+            v
         end
         entries = length(columns) == 1 ? only(columns).code :
             _jax_helper!(ctx, "_rk_spread", _HOST_SPREAD) * "(" * _jax_args(columns) * ")"
@@ -2459,7 +3943,7 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T)
     _PyVal(name, T, true, "", "", 0, _jax_symbols(v))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxCallable)
-    T.f isa _HostLocalFunction && !isempty(T.f.captures) &&
+    T.f isa _HostLocalFunction && !isempty(T.f.captures) && !T.f.given &&
         _jax_error("a local named function with captures, passed to another helper, ",
                    "has no host translation")
     if T.f isa _JaxClosure
@@ -2507,12 +3991,13 @@ end
 # is translated once, and again with the parameters it had to copy owned.
 function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, mod::Module,
                              args::Vector{_PyVal}, inputs::Vector{_PyVal} = args;
-                             kw = Pair{Symbol,_PyVal}[])
+                             kw = Pair{Symbol,_PyVal}[], source_captures = nothing)
     formals, body, mod, captures = _jax_function_source(names, body, mod)
     names = formals::Vector{Symbol}
+    unread, args = args, _PyVal[_host_read_captures(ctx, a) for a in args]
+    inputs = inputs === unread ? args : _PyVal[_host_read_captures(ctx, a) for a in inputs]
     types = Any[_jax_argument_type(a) for a in args]
-    key = (:host_traceable, objectid(f), Tuple(names),
-           _tuple(_host_input_key(a) for a in inputs))
+    inputs === args && length(names) == length(args) && ((names, inputs) = _host_given_functions(ctx, names, args, body)::Tuple{Vector{Symbol},Vector{_PyVal}})
     frame() = begin
         scope = _JaxScope()
         params, passed = String[], _PyVal[]
@@ -2521,48 +4006,82 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         scope, params, passed, locals
     end
     _, params, passed, _ = frame()
-    name = get(ctx.mod.helper_names, key, nothing)
+    written = _host_written_arguments(ctx, passed)
+    # The Python name of the local that each one is, the first one that is the same local, and
+    # whether that is a list: 1 where it is passed as an array made of the list, 2 as it is.
+    locals_given = Any[_host_given_local(ctx, a) for a in passed]
+    # `u = v` for a list is that list.
+    for k in eachindex(locals_given)
+        j = locals_given[k] === nothing ? nothing :
+            findfirst(g -> g !== nothing && (g, locals_given[k]) in ctx.host.shares && _host_listed(ctx, g), locals_given[1:k-1])
+        j === nothing || (locals_given[k] = locals_given[j])
+    end
+    same = Tuple(g === nothing ? k : findfirst(==(g), locals_given) for (k, g) in enumerate(locals_given))
+    listed = Tuple(g === nothing || !_host_listed(ctx, g) ? 0 : _host_listed(ctx, a.code) ? 2 : 1 for (g, a) in _zip(locals_given, passed))
+    captures === nothing && (captures = source_captures)
+    viewed = _tuple(a.code in ctx.host.viewed for a in passed)
+    key = (:host_traceable, objectid(f), Tuple(names),
+           _tuple(_host_input_key(a) for a in inputs), written, same, listed, viewed)
+    # One that writes no argument is the same for all of these but a list that is given as it is.
+    plain = (:host_traceable_plain, key[2], key[3], key[4], key[5], map(==(2), listed), viewed)
+    name = get(ctx.mod.helper_names, key, get(ctx.mod.helper_names, plain, nothing))
     if name === nothing
-        callee(head) = head isa Symbol && head in names ? nothing :
+        callee(head) = head isa Symbol && head in (names::Vector{Symbol}) ? nothing :
             captures isa NamedTuple && head isa Symbol && haskey(captures, head) ? getfield(captures, head) :
             _jax_static_callee(mod, head, ())
         body = _jax_current_functions(_local_functions_filled(_jax_without_loop_marks(body)), names, callee, _jax_written_arguments(ctx); host = true)
+        body = _host_named_arguments(body, names, callee, _jax_written_arguments(ctx))
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", nameof_or(f), "_np"))
         rebound, unclear = _host_rebound(names, inputs, body, callee, _jax_written_arguments(ctx))
+        replaced = _host_replaced(names, inputs, body, callee, _jax_written_arguments(ctx), union(rebound, unclear))
         if !isempty(rebound)
-            body = Expr(:block, (Expr(:(=), n, _jax_caller_name(n)) for n in names if n in rebound)..., body)
+            body = Expr(:block, Any[Expr(:(=), n, _jax_caller_name(n)) for n in names::Vector{Symbol} if n in rebound]..., body)
         end
-        arguments = Symbol[n in rebound ? _jax_caller_name(n) : n for n in names]
+        arguments = Symbol[n in rebound ? _jax_caller_name(n) : n for n in names::Vector{Symbol}]
         owned = Dict{String,Symbol}()
         scope, inner, v = nothing, nothing, nothing
-        for pass in 1:4
-            scope, _, _, locals = frame()
-            _each(n -> locals[_jax_caller_name(n)] = pop!(locals, n), rebound)
+        for pass in 1:6
+            made = frame()
+            scope, locals = made[1], made[4]::Dict{Symbol,_PyVal}
+            for n in rebound
+                locals[_jax_caller_name(n)] = pop!(locals, n)
+            end
             inner = _JaxContext(ctx.mod, scope, ctx.recipe, mod, locals, captures; caller = ctx)
             h = inner.host = _HostState(Set{String}(params); in_function = true)
             union!(h.params, params)
+            for n in names::Vector{Symbol}
+                n in replaced && push!(h.replaced, locals[n].code)
+            end
+            union!(h.enclosing, params[collect(Bool, written)])
+            union!(h.viewed, params[collect(Bool, viewed)])
             for (s, p) in locals
                 kind = get(owned, p.code, nothing)
+                # A caller's list may come for a vector of numbers it writes, and for a capture.
+                k = findfirst(==(p.code), params)
+                k !== nothing && listed[k] > (kind === nothing ? 1 : 0) && !_symbol_in(kind, (:list, :deep_list)) &&
+                    _host_is_numeric_array(p.T) && _jax_rank(p.T) == 1 && push!(h.maybe, p.code)
                 kind === nothing && continue
                 push!(h.safe, p.code)
-                kind === :deep && push!(h.deep, p.code)
-                kind === :list && (push!(h.lists, p.code); push!(h.growing, s))
-                kind === :list && _each(n -> s === _jax_caller_name(n) && push!(h.growing, n), rebound)
-                # A caller's list may come for a vector of numbers it writes.
-                kind === :own && _host_is_numeric_array(p.T) && _jax_rank(p.T) == 1 &&
-                    push!(h.maybe, p.code)
+                _symbol_in(kind, (:deep, :deep_list)) && push!(h.deep, p.code)
+                _symbol_in(kind, (:list, :deep_list)) || continue
+                push!(h.lists, p.code); push!(h.growing, s)
+                _each(n -> s === _jax_caller_name(n) && push!(h.growing, n), rebound)
             end
             _host_note_names!(inner, body, arguments; live = arguments)
             union!(h.unclear, unclear)
             # A list it ends with (`unique!(sort!(v))`) leaves as an array.
             v = _host_read(inner, _jax_expr(inner, body))
-            _all_of(((p, k),) -> haskey(owned, p) && _HOST_COPY_RANK[owned[p]::Symbol] >= _HOST_COPY_RANK[k::Symbol],
-                h.copied) && break
-            pass == 4 && _jax_error("the helper `", f, "` writes its arguments in ways that have ",
-                                    "no host translation", _jax_where(ctx))
+            settled = copy(owned)
             for (p, k) in h.copied
-                _HOST_COPY_RANK[k::Symbol] >= _HOST_COPY_RANK[get(owned, p, :own)::Symbol] && (owned[p] = k)
+                owned[p] = _host_copy_kind(get(owned, p, k)::Symbol, k::Symbol)
             end
+            # Two parameters for one array of the caller are one array here, too.
+            for (k, j) in enumerate(same), (p, q) in ((params[j], params[k]), (params[k], params[j]))
+                haskey(owned, p) && (owned[q] = _host_copy_kind(get(owned, q, owned[p]), owned[p]))
+            end
+            owned == settled && break
+            pass == 6 && _jax_error("the helper `", f, "` writes its arguments in ways that have ",
+                                    "no host translation", _jax_where(ctx))
         end
         _jax_translation_only(v) &&
             _jax_error("returning a callable or type from the host helper `", f,
@@ -2586,18 +4105,57 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         _all_of(value -> _jax_symbols(value) == symbols, returned) || (symbols = nothing)
         ctx.mod.helper_names[(:host_traceable_symbols, name)] = symbols
         ctx.mod.helper_names[(:host_traceable_owned, name)] = owned
+        isempty(owned) && (ctx.mod.helper_names[plain] = name)
+        # The key has the address of `f`, which nothing else may get.
+        ctx.mod.helper_names[(:host_traceable_function, name)] = f
     end
     T = ctx.mod.helper_names[(:host_traceable_type, name)]
     owned = ctx.mod.helper_names[(:host_traceable_owned, name)]::Dict{String,Symbol}
+    given, before = passed, _host_locals_held(ctx)
     passed = [haskey(owned, p) ? _host_mutable_argument!(ctx, f, a, owned[p]) : a
               for (p, a) in _zip(params, passed)]
+    isempty(owned) || _host_check_held(ctx, f, given, before)
     symbols = ctx.mod.helper_names[(:host_traceable_symbols, name)]
     _jax_bind!(ctx, :value, _PyVal(name * "(" * _jax_args(passed) * ")", T, true,
                                  "", "", 0, symbols))
 end
 
+# The Python name of the local whose value `v` is, also of a list that is read as an array.
+function _host_given_local(ctx::_JaxContext, v::_PyVal)
+    _jax_translation_only(v) || !_jax_is_array(v.T) && return nothing
+    for l in values(ctx.locals)
+        _jax_translation_only(l) && continue
+        (l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code) && return l.code
+    end
+    nothing
+end
+# A local function among the arguments that reads locals around it, `g(t) = push!(out, t)`:
+# those are given too, under their names, unless the function has another use for a name.
+function _host_given_functions(ctx::_JaxContext, names::Vector{Symbol}, args::Vector{_PyVal}, body)
+    any(a -> a.T isa _JaxCallable && a.T.f isa _HostLocalFunction && !isempty(a.T.f.captures), args) || return names, args
+    names, args, k = copy(names), copy(args), 0
+    symbols, bound = _jax_all_symbols!(Set{Symbol}(), body), keys(_jax_named_values!(Dict{Symbol,Vector{Any}}(), body))
+    # Whether `s` is that local in the function, too.
+    given(s) = haskey(ctx.locals, s) && (s in names ? !(s in bound) &&
+        args[findfirst(==(s), names)].code in (ctx.locals[s].code, _host_read(ctx, ctx.locals[s]).code) : !(s in symbols))
+    while (k += 1) <= length(args)
+        g = args[k].T isa _JaxCallable ? args[k].T.f : nothing
+        g isa _HostLocalFunction && !isempty(g.captures) || continue
+        all_given = all(given, g.captures)
+        for s::Symbol in (all_given ? g.captures : ())
+            s in names || (push!(names, s); push!(args, ctx.locals[s]))
+        end
+        args[k] = _PyVal(args[k].code, _JaxCallable(_HostLocalFunction(g.name, g.params, g.body, g.captures, g.mod, all_given)), args[k].static)
+    end
+    names, args
+end
+
+# Whether `v` is a record, or a vector of records: the arrays in it are not the host's to write.
+_host_is_record(v::_PyVal) = !_jax_translation_only(v) && v.T isa Type && v.T !== Union{} && _host_is_record(v.T)
+_host_is_record(@nospecialize(T::Type)) = T <: AbstractArray ? isconcretetype(eltype(T)) && _host_is_record(eltype(T)) :
+    isstructtype(T) && !(T <: Union{AbstractDict,AbstractSet,Number,AbstractString,Nothing,Function,Type})
 # The caller's side of a helper that writes argument `v` in place (`kind`:
-# `:own` by index, `:deep` its elements by index, `:list` grown): a local is
+# `:own` by index, `:deep` its elements by index, `:list` grown, `:deep_list` both): a local is
 # made the caller's own (a list, to grow) and passed itself, so the write
 # reaches it as Julia's does; a fresh value is passed as it is, and a named
 # one (a module constant, a value bound for the call) as a copy.
@@ -2606,16 +4164,35 @@ function _host_mutable_argument!(ctx::_JaxContext, f, v::_PyVal, kind::Symbol)
         _jax_translation_only(l) && continue
         l.code == v.code || _host_listed(ctx, l.code) && _host_read(ctx, l).code == v.code ||
             continue
-        kind === :list ? _host_listify!(ctx, s) : kind === :deep ? _host_own_deep!(ctx, s) :
-            _host_own!(ctx, s)
+        given, deep = _host_given(ctx.host, s), kind in (:deep, :deep_list)
+        if given === :list && deep
+            _host_own_listed!(ctx, ctx.host.given[s][2])
+            _host_check_call!(ctx, s, true)
+            return kind === :deep ? l : _PyVal("list(" * l.code * ")", l.T, true)
+        end
+        given === :new || l.code in (deep ? ctx.host.deep : ctx.host.safe) || (given === :list || given === :outer) && !deep ||
+            given === :same && kind === :own && _host_own_same!(ctx, s) ||
+            _jax_error("the helper `", f, "` writes its argument `", _host_shown(ctx, s), "` in place, and it is not known here ",
+                       "whether that is a new array (Julia writes the caller's value, which the expression may or may not share): ",
+                       "give the array a name, or take a `copy`", _jax_where(ctx))
+        _host_check_call!(ctx, s, l.code in ctx.host.safe && (!(kind in (:list, :deep_list)) || l.code in ctx.host.lists) &&
+                                  (!(kind in (:deep, :deep_list)) || l.code in ctx.host.deep))
+        if kind in (:list, :deep_list)
+            _host_grows!(ctx, s, l.code)
+            # For the analysis a call that grows its argument is a store into it.
+            _host_grows!(ctx, s, l.code, filter(a -> a.missed.written === s && _jax_growth_reaches(a), ctx.host.missed))
+            _host_listify!(ctx, s)
+        end
+        kind in (:deep, :deep_list) && _host_own_deep!(ctx, s)
+        kind === :own && _host_own_together!(ctx, s; stores = true)
         return ctx.locals[s]
     end
     if _host_fresh(v.code)
-        return kind === :list ? _PyVal("list(" * v.code * ")", v.T, true) : v
+        return kind in (:list, :deep_list) ? _PyVal("list(" * v.code * ")", v.T, true) : v
     elseif occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", v.code)
-        code = kind === :list ? "list(" * v.code * ")" : kind === :deep ?
-            _jax_helper!(ctx, "_rk_deepcopy", _HOST_DEEPCOPY) * "(" * v.code * ")" :
-            v.code * ".copy()"
+        code = kind === :list ? "list(" * v.code * ")" : kind === :own ? v.code * ".copy()" :
+            _jax_helper!(ctx, "_rk_deepcopy", _HOST_DEEPCOPY) * "(" * v.code * ")"
+        kind === :deep_list && (code = "list(" * code * ")")
         return _PyVal(code, v.T, true)
     end
     _jax_error("the helper `", f, "` writes its argument `", v.code, "` in place; its host ",
