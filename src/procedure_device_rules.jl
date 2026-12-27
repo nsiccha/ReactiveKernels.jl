@@ -74,6 +74,9 @@ function _looked_at(rule::_MathRule, known::IdDict{Any,Any})
         (; julias = false, marked = Any[], taken)
     end
 end
+# A rule that the kernel took from the code around it, as a derivative kernel can be, is a
+# value that the code reads.
+_slot_form(rule::_MathRule, known) = (own = _traced(rule, known); own === nothing ? nothing : _InArena(own))
 function _takes_storage(k::PreparedKernel, form::_DeviceKernel)
     ast = _device_ast(k)
     !isempty(_array_locals!(Dict{Symbol,Any}(), ast)) || _makes_arrays(ast) || _calls_fill(ast, nothing) || _calls_one_of(ast) ||

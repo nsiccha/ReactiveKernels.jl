@@ -27,7 +27,8 @@ are recorded in the git history only.
 - `wgsl_source` and the device form of a method (`prepare_device`) accept a
   call of a rule from `derivative_rule` or `scalar_derivative_rule` for its
   value, by itself, inside an expression and in a `plate`, a `scan` or a
-  `@traceable` function. The value is computed by the code of the rule's
+  `@traceable` function. The rule can also be one that the kernel took from
+  the code around it, or has through `bindings`. The value is computed by the code of the rule's
   primal, whose arrays now stand in the item's storage. A gradient in a slot
   still takes the derivative that the rule gives.
 - On a device, a comprehension in a kernel can read an array that the kernel

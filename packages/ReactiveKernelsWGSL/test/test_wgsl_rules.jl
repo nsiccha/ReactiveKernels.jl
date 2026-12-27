@@ -24,16 +24,16 @@ const wgsl_decay = derivative_rule(wgsl_decay_graph; primal = :y,
     end
 end
 # Single operations, whose code the rule keeps without its text.
-@kernel wgsl_scaled_graph(x::Vector{Float64}, a::Float64, ybar::Vector{Float64}) = begin
+@kernel wgsl_rule_scaled_graph(x::Vector{Float64}, a::Float64, ybar::Vector{Float64}) = begin
     n = zeros(length(x))
     y::Vector{Float64} = a .* x .+ n
     xbar::Vector{Float64} = a .* ybar
     abar::Float64 = sum(ybar .* x)
     return y, xbar, abar
 end
-const wgsl_scaled = derivative_rule(wgsl_scaled_graph; primal = :y, covector = :ybar,
-    cotangents = (x = :xbar, a = :abar), name = :wgsl_scaled)
-wgsl_scaled_plain(x, a) = a .* x
+const wgsl_rule_scaled = derivative_rule(wgsl_rule_scaled_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :xbar, a = :abar), name = :wgsl_rule_scaled)
+wgsl_rule_scaled_plain(x, a) = a .* x
 # Code that Julia compiles as a closure of its own.
 @kernel wgsl_listed_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
     y::Vector{Float64} = [a * v + sum(v * w for w in x) for v in x]
@@ -58,8 +58,8 @@ const wgsl_powers = scalar_derivative_rule(@kernel(wgsl_powers_graph(x::Float64)
 end); primal = :z, partials = (x = :dx,), name = :wgsl_powers)
 wgsl_powers_plain(x) = 1 + x + x^2
 # A rule that calls others, with a scan and an input that its value does not read.
-@kernel wgsl_nested_graph(x::Vector{Float64}, a::Float64, unread::Float64, dx::Vector{Float64}, da::Float64) = begin
-    u::Vector{Float64} = wgsl_scaled(x, a)
+@kernel wgsl_rule_nested_graph(x::Vector{Float64}, a::Float64, unread::Float64, dx::Vector{Float64}, da::Float64) = begin
+    u::Vector{Float64} = wgsl_rule_scaled(x, a)
     s::Vector{Float64} = scan(u, Ref(a); init = 0.0) do carry, v, a
         next = a * carry + wgsl_powers(v)
         (next, next)
@@ -68,9 +68,9 @@ wgsl_powers_plain(x) = 1 + x + x^2
     dy::Vector{Float64} = da .+ dx
     return y, dy
 end
-const wgsl_nested = derivative_rule(wgsl_nested_graph; primal = :y,
-    directions = (x = :dx, a = :da, unread = nothing), tangent = :dy, name = :wgsl_nested)
-wgsl_nested_plain(x, a) = accumulate((c, v) -> a * c + wgsl_powers_plain(a * v), x; init = 0.0) .+ a
+const wgsl_rule_nested = derivative_rule(wgsl_rule_nested_graph; primal = :y,
+    directions = (x = :dx, a = :da, unread = nothing), tangent = :dy, name = :wgsl_rule_nested)
+wgsl_rule_nested_plain(x, a) = accumulate((c, v) -> a * c + wgsl_powers_plain(a * v), x; init = 0.0) .+ a
 
 wgsl_lines(source) = count('\n', source.shader)
 # One item for each tuple of inputs, against `expected(inputs...)`.
@@ -125,18 +125,18 @@ end
 @traceable function wgsl_repeated(x, a)
     out = zeros(length(x))
     for k in 1:3
-        out = out .+ wgsl_scaled(x, a * k)
+        out = out .+ wgsl_rule_scaled(x, a * k)
     end
     out
 end
 @kernel wgsl_rule_step(x, a) = begin
-    y = wgsl_scaled(x, a)
+    y = wgsl_rule_scaled(x, a)
 end
 @kernel wgsl_rule_expression(x, a) = begin
-    y = 2 .* wgsl_scaled(x, a) .+ a
+    y = 2 .* wgsl_rule_scaled(x, a) .+ a
 end
 @kernel wgsl_rule_arm(x, a) = begin
-    y = a > 0 ? wgsl_scaled(x, a) : x .+ 1.0
+    y = a > 0 ? wgsl_rule_scaled(x, a) : x .+ 1.0
 end
 @kernel wgsl_rule_function(x, a) = begin
     y = wgsl_repeated(x, a)
@@ -147,22 +147,52 @@ end
 @kernel wgsl_rule_entries(x, a) = begin
     y = wgsl_product.(x, a) .+ map(wgsl_powers, x)
 end
-@kernel wgsl_rule_nested(x, a) = begin
-    y = wgsl_nested(x, a, 1.0)
+@kernel wgsl_rule_in_rule(x, a) = begin
+    y = wgsl_rule_nested(x, a, 1.0)
 end
 @testset "$name" for (name, kernel, expected) in (
-        ("single operations", wgsl_rule_step, wgsl_scaled_plain),
-        ("inside an expression", wgsl_rule_expression, (x, a) -> 2 .* wgsl_scaled_plain(x, a) .+ a),
-        ("in an arm", wgsl_rule_arm, (x, a) -> a > 0 ? wgsl_scaled_plain(x, a) : x .+ 1),
-        ("in a function's loop", wgsl_rule_function, (x, a) -> 6 .* wgsl_scaled_plain(x, a)),
+        ("single operations", wgsl_rule_step, wgsl_rule_scaled_plain),
+        ("inside an expression", wgsl_rule_expression, (x, a) -> 2 .* wgsl_rule_scaled_plain(x, a) .+ a),
+        ("in an arm", wgsl_rule_arm, (x, a) -> a > 0 ? wgsl_rule_scaled_plain(x, a) : x .+ 1),
+        ("in a function's loop", wgsl_rule_function, (x, a) -> 6 .* wgsl_rule_scaled_plain(x, a)),
         ("comprehensions", wgsl_rule_listed, wgsl_listed_plain),
         ("numbers, entry by entry", wgsl_rule_entries, (x, a) -> x .* exp(a) .+ wgsl_powers_plain.(x)),
-        ("a rule in a rule", wgsl_rule_nested, wgsl_nested_plain))
+        ("a rule in a rule", wgsl_rule_in_rule, wgsl_rule_nested_plain))
     x, a = [1.0, -2.0, 0.5], 0.5
     source = wgsl_source(kernel, x, a)
     @test prepare(kernel)(x, a) ≈ expected(x, a)
     @test wgsl_source(kernel, repeat(x, 50), a).shader == source.shader
     wgsl_same_values(source, (:x, :a), [(x, a), (x .- 1, -a)], expected)
+end
+
+# A rule that a kernel took from the code around it, and one that it has under a name of its
+# own. The sum of a rule with a plate stands in the cells of another.
+const wgsl_celled = derivative_rule(@kernel(wgsl_celled_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
+    y::Vector{Float64} = plate(x, Ref(a)) do v, a
+        a * v
+    end
+    dy::Vector{Float64} = da .* x .+ a .* dx
+    return y, dy
+end); primal = :y, directions = (x = :dx, a = :da), tangent = :dy, name = :wgsl_celled)
+wgsl_holding(rule) = @kernel(k(x, a) = begin
+    cells = plate(x, Ref(x)) do v, all
+        sum(rule(all, v))
+    end
+    y = a > 0 ? 2 .* rule(x, a) .+ cells : rule(rule(x, a), 2.0)
+end)
+@testset "a rule that is a value of the kernel" begin
+    expected(x, a) = a > 0 ? 2 .* a .* x .+ x .* sum(x) : 2 .* a .* x
+    x, a = [1.0, -2.0, 0.5], 0.5
+    for rule in (wgsl_celled, wgsl_rule_scaled)
+        kernel = wgsl_holding(rule)
+        @test prepare(kernel)(x, a) ≈ expected(x, a)
+        # The example takes the arm that makes the most arrays: its storage is what an item gets.
+        source = wgsl_source(kernel, x, -a)
+        @test wgsl_source(kernel, repeat(x, 50), -a).shader == source.shader
+        wgsl_same_values(source, (:x, :a), [(x, a), (x .- 1, -a)], expected)
+        named = KernelSpec(:(k(x, a) = begin; y = f(x, a); end); mod = @__MODULE__, bindings = (; f = rule))
+        wgsl_same_values(wgsl_source(named, x, a), (:x, :a), [(x, a), (x .- 1, -a)], wgsl_rule_scaled_plain)
+    end
 end
 
 # As for a kernel: an array in an item's storage is an `AbstractVector` and no
@@ -232,7 +262,7 @@ end
         end, @__MODULE__)
     end
     x, a = [1.0, -2.0, 0.5], 0.5
-    for (kernel, expected) in ((wgsl_supplied_step, wgsl_scaled_plain), (wgsl_supplied_expression, (x, a) -> 2 .* a .* x),
+    for (kernel, expected) in ((wgsl_supplied_step, wgsl_rule_scaled_plain), (wgsl_supplied_expression, (x, a) -> 2 .* a .* x),
                                (wgsl_supplied_plate, (x, a) -> a .* x .* sum(x)))
         empty!(asked)
         source = wgsl_source(kernel, x, a)

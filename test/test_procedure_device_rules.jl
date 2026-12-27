@@ -120,6 +120,12 @@ const holding_plainly = let table = [2.0, 3.0]
         y = [v * table[1] for v in x]
     end)
 end
+# A rule that the kernel took from the code around it.
+const holding_rules = let first_rule = with_table, second_rule = cells
+    @kernel(holding_rules_graph(x::Vector{Float64}) = begin
+        y = 2 .* first(first_rule(x)) .+ second_rule(x, 3.0)
+    end)
+end
 @testset "the value of a rule in a slot" begin
     check(of_kernel(steps, (V, Float64), (:direct, :looped, :inside, :entries)), (X, A),
         (x, a) -> (a .* x, a .* x, 3 * a * sum(x), x .^ 2))
@@ -128,6 +134,7 @@ end
         (x, a) -> (a > 0 ? a .* x : x .+ 1, x .* sum(x) .+ x .^ 2))
     check(of_kernel(holding, (V,), (:y, :s, :inside)), (X,), x -> (2 .* x .+ 3, 2 * sum(x), 2 * sum(x) + 3 * length(x)))
     check(of_kernel(holding_plainly, (V,), (:y,)), (X,), x -> (2 .* x,))
+    check(of_kernel(holding_rules, (V,), (:y,)), (X,), x -> (7 .* x .+ 6,))
     matrices = reshape(collect(1.0:12.0), 2, 3, 2)
     @kernel product(A::Matrix{Float64}, x::Vector{Float64}) = begin
         y = applied(A, x)
@@ -176,10 +183,16 @@ end
     end
     lp::Float64 = sum(terms)
 end
+const of_held = let rule = cells
+    @kernel(of_held_graph(q::Vector{Float64}) = begin
+        lp::Float64 = sum(2 .* rule(q, 0.5))
+    end)
+end
 @testset "a gradient in a slot takes the derivative of the rule" begin
     slope = External(:slope; inputs = (V,), outputs = (Float64, V))
     p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), slope, :q)])
     for (kernel, expected) in ((of_scaled, q -> (sum(q) / 2, fill(1.5, 3))), (of_cells, q -> (sum(q), fill(3.0, 3))),
+                               (of_held, q -> (sum(q), fill(3.0, 3))),
                                (of_square, q -> (sum(abs2, q), 6 .* q)), (of_stored, q -> (sum(abs2, q), 6 .* q)))
         q = X[:, 1]
         value, g = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(kernel))))(q)
