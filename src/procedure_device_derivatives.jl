@@ -53,7 +53,7 @@ function _slot_derivative(g::ADValueAndGradientKernel)
     # Its key is an argument here, and the rows of each label are found once, with bound data.
     any(r -> r.op isa _PartitionTable, plan(kernel.spec).recipes) && return _JuliaDerivative(g)
     # One that asks for the type of an array is `OnJulias`.
-    density = _device_binding(kernel)
+    density = _device_binding(kernel, _for_a_derivative())
     density isa _DeviceKernel && !_calls_derivative(density) || return _JuliaDerivative(g)
     _SlotGradient{_ad_kernel_active(g),map(n -> findfirst(==(n), names), active),g.inputs}(ProceduresDevice.DeviceGradient(density))
 end
@@ -62,8 +62,8 @@ _plain_reverse(backend) = false
 _plain_reverse(backend::DifferentiationInterface.AutoEnzyme{M,A}) where {M,A} =
     backend.mode in (nothing, EnzymeCore.Reverse, EnzymeCore.ReverseWithPrimal) && A <: Union{Nothing,EnzymeCore.Const}
 # Inside a kernel only one that calls a derivative is `OnJulias` (`_slot_form`).
-_calls_derivative(x) = ProceduresDevice._first_within(
-    y -> y isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative,ProceduresDevice.OnJulias} ? true : nothing, x) !== nothing
+_calls_derivative(x) = x isa Union{ProceduresDevice.DeviceGradient,_JuliaDerivative,ProceduresDevice.OnJulias} || _calls_derivative(ProceduresDevice.within(x))
+_calls_derivative(xs::Union{Tuple,NamedTuple}) = any(_calls_derivative, xs)
 _device_binding(g::ADDerivativeKernel) = _slot_derivative(g)
 _arena_callable(g::ADDerivativeKernel, recipe, known) = _slot_derivative(g)
 const _WholeKernel = Union{_DeviceKernel,_OwnResults,ProceduresDevice.OnJulias}
@@ -132,7 +132,7 @@ _form_in(op::_KernelSourceOp, n, known) = n === nothing ? nothing : get!(() -> _
 @inline _of_all_slots(arena, f::Union{_SlotGradient,_JuliaDerivative,_WholeKernel,_InArena,_KernelSignatureCallable}) = _with_arena(arena, f)
 
 ProceduresDevice.within(k::_DeviceKernel) = (k.constants, k.callables)
-ProceduresDevice.within(f::_InArena) = f.derivatives
+ProceduresDevice.within(f::_InArena) = (f.derivatives..., f.f)
 ProceduresDevice.within(k::_OwnResults) = (k.kernel,)
 ProceduresDevice.within(b::_PlainBranch) = (b.call, b.condition, b.then_arm, b.else_arm)
 ProceduresDevice.within(child::_KernelSignatureCallable) = (child.target,)
@@ -145,7 +145,7 @@ _with_moved(move, f) = f
 _with_moved(move, x::Union{Tuple,NamedTuple}) = map(y -> _with_moved(move, y), x)
 _with_moved(move, x::AbstractArray) = move(x)
 _with_moved(move, k::_WholeKernel) = move(k)
-_with_moved(move, f::_InArena) = _InArena(f.f, _with_moved(move, f.derivatives))
+_with_moved(move, f::_InArena) = _InArena(_with_moved(move, f.f), _with_moved(move, f.derivatives))
 _with_moved(move, b::_PlainBranch) = _PlainBranch(_with_moved(move, ProceduresDevice.within(b))...)
 _with_moved(move, child::_KernelSignatureCallable) = _KernelSignatureCallable(_with_moved(move, child.target), child.signature)
 _with_moved(move, g::_SlotGradient{A,I,K}) where {A,I,K} = _SlotGradient{A,I,K}(move(g.gradient))

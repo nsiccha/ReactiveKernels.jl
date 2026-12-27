@@ -1087,6 +1087,27 @@ function _rule_call_allocations(f, ts, q)
     @allocated f(ts, q)
 end
 
+# A comprehension is a closure of Julia's. Only the plan has its text, so the primal cut
+# that has one keeps it, as for a plate. A cut of other operations needs none.
+@testset "a derivative rule whose value is a comprehension" begin
+    @kernel listed_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
+        y::Vector{Float64} = [a * v^2 for v in x]
+        dy::Vector{Float64} = da .* x .^ 2 .+ 2 .* a .* x .* dx
+        return y, dy
+    end
+    listed = derivative_rule(listed_graph; primal = :y, directions = (x = :dx, a = :da),
+        tangent = :dy, name = :listed)
+    x, a = [1.0, -2.0, 0.5], 0.5
+    @test @inferred(listed(x, a)) == a .* x .^ 2
+    @test forward_cut(listed, x, a, one.(x), 2.0) == (a .* x .^ 2, 2 .* x .^ 2 .+ 2 .* a .* x)
+    @test only(listed.primal_ops) isa ReactiveKernels._RuleRegion
+    @test any(r -> r.op isa ReactiveKernels._KernelSourceOp, only(listed.primal_ops).plan.recipes)
+    @test _rule_execution_isbits(listed)
+    # Its call is that of the prepared kernel.
+    compiled = prepare(listed_graph; have = (:x, :a), want = :y)
+    @test _rule_call_allocations(listed, x, a) <= _rule_call_allocations(compiled, x, a)
+end
+
 @testset "vector derivative rule: plates and scans in the graph" begin
     decay = _DRR.decay_primitive
     recurrence = derivative_rule(_DRR.recurrence_rule; primal = :y, covector = :y_bar,

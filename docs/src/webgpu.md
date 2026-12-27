@@ -97,7 +97,7 @@ The shader is made from the code that Julia's compiler leaves for one item, once
 
 Loops, branches, comprehensions, plates, scans, broadcasts, nested reductions and running sums translate, also with tuples and records in an array. So do products of matrices and vectors, `LowerTriangular` and `UpperTriangular` included, `sort`, `sortperm`, `median` and `quantile`, `stack(f(x) for x in xs)`, and a function chosen by a number, as in `(sin, cos)[k](x)`.
 
-[A function of your own](webgpu-populations.md#Functions-of-your-own) can make arrays if it is marked `@traceable`.
+[A function of your own](webgpu-populations.md#Functions-of-your-own) can make arrays if it is marked `@traceable`. A [derivative rule](manual-derivative-rules.md) needs no mark: called for its value, it runs the code of its primal.
 
 `wgsl_source` stops at the first refusal. `wgsl_refusals` takes the same inputs and lists every step of the kernel that is refused:
 

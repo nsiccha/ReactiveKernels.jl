@@ -253,7 +253,7 @@ for f in (:hcat, :_native_hcat)
 end
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
-    ProceduresDevice._ranges_only(bc) && ProceduresDevice._holds(arena, Base.promote_op(ProceduresDevice._entry, typeof(bc), typeof(ProceduresDevice._shape(arena, bc)))) ?
+    ProceduresDevice._ranges_only(bc) && ProceduresDevice._holds(arena, Core.Compiler.return_type(ProceduresDevice._entry, Tuple{typeof(bc),typeof(ProceduresDevice._shape(arena, bc))})) ?
         ProceduresDevice._stored(arena, bc) : _native_broadcast_materialize(bc)
 @inline ProceduresDevice.made(::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) = _native_broadcast_materialize(bc)
@@ -543,7 +543,7 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    density = _device_binding(given)
+    density = _device_binding(given, _for_a_derivative())
     # Both would keep their derivatives in the same storage.
     _calls_derivative(density isa ProceduresDevice.OnJulias ? _DeviceKernel(kernel) : density) && throw(Procedures.ProcedureError(
         "a kernel whose gradient is taken inside a method takes a derivative itself; a `DeviceGradient` takes first derivatives only"))

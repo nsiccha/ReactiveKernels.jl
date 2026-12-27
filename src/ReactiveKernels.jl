@@ -193,6 +193,7 @@ include("procedure_device_cells.jl")
 include("procedure_device_julias.jl")
 include("procedure_device_functions.jl")
 include("procedure_device_derivatives.jl")
+include("procedure_device_rules.jl")
 include("procedure_partition.jl")
 include("procedure_jax_source.jl")
 

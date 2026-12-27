@@ -10,13 +10,14 @@
 struct _TracedMethod{S,N,F,C}
     code::F
 end
-# `A` are the signatures of all methods of the function.
-struct _TracedFunction{F,A,M<:Tuple}
-    f::F
+# `A` are the signatures of all methods of the function `F`, and `f` is that function as
+# plain data.
+struct _TracedFunction{F,A,M<:Tuple,G}
+    f::G
     methods::M
 end
 ProceduresDevice._has_code(::Type{<:_TracedFunction}) = true
-_TracedFunction(f, methods, signatures) = _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods)}(f, methods)
+_TracedFunction(f, methods, signatures) = (plain = _without_plans(f); _TracedFunction{typeof(f),Tuple{signatures...},typeof(methods),typeof(plain)}(plain, methods))
 
 # What the code that `_with_arena_locals` goes through may call: the module that gives its
 # names their values, the functions looked at before, and those that this code calls. It
@@ -379,16 +380,21 @@ function _device_source_callee(c, calls, externals)
             _device_source_call!(known, seen, typeof(f), types)
         end
     else
-        k = f isa KernelCallee ? _device_prepared(f) : f
-        native = _native_generated_function(_compile_as_written(_device_ast(k)))
-        GC.@preserve native for types in calls
-            signature = Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
-                (typeof(native), typeof(k.constants), typeof(k.callables), types...))
-            _device_source_calls!(known, seen, signature)
-        end
+        _device_source_kernel!(known, seen, f isa KernelCallee ? _device_prepared(f) : f, calls)
     end
     _device_binding(f, known)
 end
+function _device_source_kernel!(known, seen, k::PreparedKernel, calls)
+    # The type of a call names a derivative rule, but not the plan of its loops.
+    foreach(f -> f isa _MathRule && (_rules_by_type(known)[typeof(f)] = f), k.callables)
+    native = _native_generated_function(_compile_as_written(_device_ast(k)))
+    GC.@preserve native for types in calls
+        signature = Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
+            (typeof(native), typeof(k.constants), typeof(k.callables), types...))
+        _device_source_calls!(known, seen, signature)
+    end
+end
+_rules_by_type(known) = get!(() -> IdDict{Any,Any}(), known, _rules_by_type)
 
 # Read the calls before Julia inlines them. In particular a loop body is
 # visible even when the example input is empty. Follow only code that the
@@ -402,7 +408,18 @@ function _device_source_calls!(known, seen, signature; supplied = false)
         ex = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
         Meta.isexpr(ex, :call) || continue
         inferred(x) = Core.Compiler.widenconst(_pr_ir_value(code, x))
-        F = inferred(first(ex.args))
+        callee = _pr_ir_value(code, first(ex.args))
+        F = Core.Compiler.widenconst(callee)
+        if F isa DataType && F <: _MathRule
+            rule = callee isa Core.Const ? callee.val : get(_rules_by_type(known), F, nothing)
+            types = Any[inferred(x) for x in @view ex.args[2:end]]
+            known_types = all(T -> T isa Type && isconcretetype(T), types)
+            if rule !== nothing && known_types && !(Tuple{F,types...} in seen)
+                push!(seen, Tuple{F,types...})
+                _device_source_kernel!(known, seen, _rule_kernel(rule, known), (types,))
+            end
+            continue
+        end
         F isa DataType && F <: Function && (F <: _KernelSource || !_ours_or_julias(parentmodule(F))) || continue
         makes = supplied && inferred(Core.SSAValue(i)) <: Array
         _device_source_call!(known, seen, F, Any[inferred(x) for x in @view ex.args[2:end]], makes)
