@@ -3318,9 +3318,13 @@ Base.@nospecializeinfer function _cse_recipe(g::Graph, @nospecialize(cse_key),
 end
 # Whether an author wrote `cse_key`, which says that the recipes are one, or the assembly
 # named the call by it (`_kernel_provenance_key`, `_call_boundary_key`).
-Base.@nospecializeinfer _authored_key(@nospecialize(key)) = !(key isa _KernelProvenanceKey ||
-    key isa Tuple && nfields(key) > 0 && getfield(key, 1) in
-        (:kernel_lowered_call, :kernel_plain_op, :authored_call_boundary))
+Base.@nospecializeinfer function _authored_key(@nospecialize(key))
+    key isa _KernelProvenanceKey && return false
+    key isa Tuple && nfields(key) > 0 || return true
+    # `===`: another package may define `==` for a `Symbol`.
+    kind = getfield(key, 1)
+    !(kind === :kernel_lowered_call || kind === :kernel_plain_op || kind === :authored_call_boundary)
+end
 # A recipe with a type converts what it gives an input. Without one the value is checked, so
 # the two stay apart. A typed local converts too and shares the call.
 Base.@nospecializeinfer function _assigned_alike(@nospecialize(a::Tuple), @nospecialize(b::Tuple))

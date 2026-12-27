@@ -657,6 +657,10 @@ _only_julias(signature) = any(Base.unwrap_unionall(signature).parameters[2:end])
     _has_julias(T)
 end
 
+# Whether a call of one of Julia's functions reaches none of its marked methods, as `size(A, 1)`
+# of a matrix beside `@traceable Base.size(x::Own)`. It is a plain call, as without that one.
+_reaches_julias(F, M, reached) = _ours_or_julias(_module_of(F.instance)) && !any(m -> m.parameters[1] == reached, fieldtypes(M))
+
 # In place of `f(arguments...)`. The name may be another function's where the code runs.
 @inline _call_traced(arena, t::_TracedFunction{F}, f::F, arguments...) where {F} = t(arena, arguments...)
 @inline _call_traced(arena, t, f, arguments...) = ProceduresDevice.called(arena, f, arguments...)
@@ -706,7 +710,7 @@ _cannot_take(@nospecialize(F), arguments, why = ": mark it `@traceable`, without
     k = findfirst(m -> m.parameters[1] == S && m.parameters[4] in (nothing, called), fieldtypes(M))
     k === nothing || return :(getfield(t.methods, $k))
     reached = _signature_called(fieldtypes(A), Tuple{F,arguments...})
-    (reached == S || reached !== nothing && isempty(fieldtypes(M))) && return nothing
+    (reached == S || reached !== nothing && (isempty(fieldtypes(M)) || _reaches_julias(F, M, reached))) && return nothing
     S === nothing ? nothing : _cannot_take(F, arguments)
 end
 # In place of `f(arguments...)` with something that needs Julia's own arrays: a plain call,
