@@ -86,6 +86,36 @@ end
     end
     out
 end
+# What an inner loop runs over assigns an outer loop's variable, and so does the body.
+# The body of each pass begins with what the range left.
+@program assigned_by_a_range begin
+    out = zeros(3)
+    for i in 1:3, j in (i = 4 - i; 1:2)
+        out[i] += i * j * x[1]
+        i = 1
+    end
+    out
+end
+# The innermost range runs anew for each `j`, and begins with the `i` it left before.
+@program assigned_by_two_ranges begin
+    out = zeros(3)
+    for i in 1:2, j in (i += 1; 1:3), k in (i = i % 3 + 1; 1:2)
+        if i + j + k > 7
+            break
+        end
+        out[i] += j * k * x[2]
+        i = 1
+    end
+    out
+end
+@program taken_apart_by_a_range begin
+    out = zeros(3)
+    for (i, v) in enumerate(x), j in (v = 2.0 * v; 1:2)
+        v += j
+        out[i] += v
+    end
+    out
+end
 # Another variable of the same name around the loop keeps its value.
 @program outer_name begin
     i = 2
@@ -191,6 +221,14 @@ end
     out[i] += 100.0
     out
 end
+@traceable function known_range()
+    out = zeros(3)
+    for i in 1:3, j in (i = 4 - i; 1:2)
+        out[i] += i * j
+        i = 1
+    end
+    out
+end
 @traceable function known_local()
     t = 2.0
     out = zeros(3)
@@ -203,6 +241,11 @@ end
 end
 @kernel prepared_nest(x::Float64) = begin
     c = known_nest()
+    value = x * (c[1] + 10.0 * c[2] + 1000.0 * c[3])
+    return value
+end
+@kernel prepared_range(x::Float64) = begin
+    c = known_range()
     value = x * (c[1] + 10.0 * c[2] + 1000.0 * c[3])
     return value
 end
@@ -253,13 +296,45 @@ end
     @test rewritten(loop; last = true) === loop
 end
 
+# The ranges of inner loops and the body assign the variable of an outer loop. An emitter
+# rewrites the loops it gets until nothing changes.
+@testset "loop variables that a range and the body assign" begin
+    function rewritten(ex, last)
+        ex isa Expr || return ex
+        new = ReactiveKernels._nested_loop_iterations(ex; last)
+        new === ex || return rewritten(new, last)
+        Expr(ex.head, Any[rewritten(a, last) for a in ex.args]...)
+    end
+    ranges = (:(v = v + 1.0; 1:2), :(1:(v = v + 1.0; 2)), :([v, (v = v * 2.0; v)]))
+    bodies = (:(v += 1.0; s += v * u), :(s += v; v = v * 2.0; v > 5.0 && break; s += v * u),
+              :(v > 3.0 && continue; u += 1; v += u; s += v * u),
+              :(s += sum((v = v + 1.0; v * q) for q in 1:2) * u))
+    loops = Any[]
+    for body in bodies, range in ranges
+        push!(loops, :(for v in x, u in $range; $body; end),
+              :(for v in x, w in 1:2, u in $range; $body; s += w; end),
+              :(for v in x, w in $range, u in 1:2; $body; s += w; end),
+              :(for v in x, w in $range, u in $range; $body; s += w; end),
+              :(for (w, v) in enumerate(x), u in $range; $body; s += w; end))
+    end
+    @testset "$loop" for loop in loops
+        new = Any[rewritten(loop, last) for last in (false, true)]
+        written, renamed... = (@eval(x -> (s = 0.0; $l; s)) for l in (loop, new...))
+        value = Base.invokelatest(written, [1.0, 2.0, -0.5])
+        @test all(f -> Base.invokelatest(f, [1.0, 2.0, -0.5]) == value, renamed)
+    end
+    # A range that only reads the variable needs no second name for it.
+    @test !occursin("left_", string(rewritten(:(for v in x, u in 1:v; v += u; end), true)))
+end
+
 @testset "assigned loop variables in JAX" begin
     if rk_jax_available()
         @testset "$name" for (name, kernel) in PROGRAMS
             source = jax_source(kernel; want = :out)
             @test rk_jax_evaluate(source, "kernel", (X,)).value == prepare(kernel; want = :out)(X)
         end
-        @testset "before the kernel runs: $name" for (name, kernel) in (:nest => prepared_nest, :local => prepared_local)
+        @testset "before the kernel runs: $name" for (name, kernel) in (:nest => prepared_nest, :range => prepared_range,
+                                                                      :local => prepared_local)
             source = jax_source(kernel; data = NamedTuple(), functions = (value = :value,))
             @test rk_jax_evaluate(source, :value, (0.5,); prepare = true).value == prepare(kernel; want = :value)(0.5)
         end

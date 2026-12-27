@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.398
+
+- **Fixed:** in the C++ and JAX of nested loops, a body that assigns an outer loop's variable
+  begins with what an inner loop's range assigned to it, as in
+  `for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end`. It began with what the
+  loop had bound, which gave a wrong value.
+
 ## 0.2.397
 
 - **Fixed:** a `for` loop's variable counts as assigned also where a generator or a
