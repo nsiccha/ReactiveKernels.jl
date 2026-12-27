@@ -331,7 +331,10 @@ end
                                 [statement(fr) for fr in f.frames if statement(fr) !== nothing])))
              for f in in_body]
     @test "mu" in named
-    @test allunique(named)
+    # One finding for each place in a statement that allocates. An array is one
+    # allocation, from Julia 1.11 on two, its memory and its header.
+    @test allunique([(name, f.callee, f.bytes, f.frames) for (name, f) in zip(named, in_body)])
+    VERSION < v"1.11" && @test allunique(named)
     # A statement frame is not Julia's own code.
     @test !any(f -> any(frame -> statement(frame) !== nothing &&
                                  ReactiveKernels._julia_own_frame(frame), f.frames), in_body)
