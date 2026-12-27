@@ -4118,7 +4118,7 @@ struct _ReplicatedADKernel{B,BT,AT,K,IN}
     inputs::IN
 end
 
-@inline function (k::_ReplicatedADKernel{B})(args...) where {B}
+@inline function (k::_ReplicatedADKernel{B})(args::Vararg{Any,N}) where {B,N}
     length(args) == length(k.inputs) || throw(MethodError(k, args))
     _replica_ad_call(k, args, getfield(args, first(B)))
 end
@@ -4190,12 +4190,12 @@ function _replica_ad_call(
 end
 
 function ad_value_and_gradient(
-        k::_ReplicatedADKernel{B,BT,AT}, args...) where {B,BT,AT}
+        k::_ReplicatedADKernel{B,BT,AT}, args::Vararg{Any,N}) where {B,BT,AT,N}
     _replica_ad_call(k, args, getfield(args, first(B)))
 end
 
 function ad_gradient(
-        k::_ReplicatedADKernel{B}, args...) where {B}
+        k::_ReplicatedADKernel{B}, args::Vararg{Any,N}) where {B,N}
     last(_replica_ad_call(k, args, getfield(args, first(B))))
 end
 
@@ -4352,7 +4352,7 @@ function _ad_prepared_arguments(
     point, contexts
 end
 
-function ad_gradient(prepared::PreparedADKernel, args...; kwargs...)
+function ad_gradient(prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient = DifferentiationInterface.gradient(
@@ -4371,7 +4371,7 @@ it preserves DifferentiationInterface's returned cotangent structure, including
 `NamedTuple` active inputs supported by the backend.
 """
 function ad_value_and_gradient(
-        prepared::PreparedADKernel, args...; kwargs...)
+        prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_prepared_value_and_gradient(prepared, point, contexts)
@@ -4831,8 +4831,8 @@ tangent has the WANT's structure: over several WANT ports, a tuple with one
 tangent per port. `tangents` must hold as many directions as the preparation
 exemplar.
 """
-function ad_pushforward(prepared::PreparedADPushforward, tangents, args...;
-                        kwargs...)
+function ad_pushforward(prepared::PreparedADPushforward, tangents, args::Vararg{Any,N};
+                        kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     last(_ad_prepared_value_and_pushforward(
@@ -4879,7 +4879,7 @@ Evaluate the prepared WANT and one Jacobian-vector product per input tangent
 together. Returns `(value, output_tangents)`; see [`ad_pushforward`](@ref).
 """
 function ad_value_and_pushforward(
-        prepared::PreparedADPushforward, tangents, args...; kwargs...)
+        prepared::PreparedADPushforward, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_prepared_value_and_pushforward(
@@ -4953,7 +4953,7 @@ Evaluate one Hessian-vector product of the prepared scalar WANT per input
 tangent in `tangents`, returning a tuple of results in the same order.
 `tangents` must hold as many directions as the preparation exemplar.
 """
-function ad_hvp(prepared::PreparedADHVP, tangents, args...; kwargs...)
+function ad_hvp(prepared::PreparedADHVP, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_restore_tangents(point, _ad_hvps(
@@ -4967,8 +4967,8 @@ end
 Evaluate the Hessian-vector products of [`ad_hvp`](@ref) into caller-owned
 `results`, a tuple holding one destination array per direction.
 """
-function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args...;
-                 kwargs...)
+function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args::Vararg{Any,N};
+                 kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_hvps!(prepared.call, results, prepared.preparation, prepared.backend,
@@ -4984,8 +4984,8 @@ reverse-over-forward backend (`SecondOrder(reverse, forward)`) the gradient
 takes one sweep of the reverse backend and each Hessian-vector product one
 sweep of the Hessian-vector backend.
 """
-function ad_gradient_and_hvp(prepared::PreparedADHVP, tangents, args...;
-                             kwargs...)
+function ad_gradient_and_hvp(prepared::PreparedADHVP, tangents, args::Vararg{Any,N};
+                             kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient, results = _ad_gradient_and_hvp(
@@ -5002,7 +5002,7 @@ In-place form of [`ad_gradient_and_hvp`](@ref): writes the gradient into
 destination array per direction. Returns `(gradient, results)`.
 """
 function ad_gradient_and_hvp!(prepared::PreparedADHVP, gradient,
-                              results::Tuple, tangents, args...; kwargs...)
+                              results::Tuple, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_gradient_and_hvp!(
@@ -5110,7 +5110,7 @@ scalar WANT per input tangent `v` in `tangents`, returning a tuple of results
 in the same order, each shaped like the active point. `tangents` must hold as
 many directions as the preparation exemplar.
 """
-function ad_third(prepared::PreparedADThird, tangents, args...; kwargs...)
+function ad_third(prepared::PreparedADThird, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_restore_tangents(point, map(
@@ -5124,8 +5124,8 @@ end
 Evaluate the third-order directional derivatives of [`ad_third`](@ref) into
 caller-owned `results`, a tuple holding one destination array per direction.
 """
-function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args...;
-                   kwargs...)
+function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args::Vararg{Any,N};
+                   kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_third_results!(prepared, results, point,
@@ -5142,8 +5142,8 @@ gradient takes one sweep of the outermost backend, each Hessian-vector product
 one sweep of the Hessian-vector backend, and each third-order derivative one
 sweep as in [`ad_third`](@ref).
 """
-function ad_gradient_hvp_and_third(prepared::PreparedADThird, tangents, args...;
-                                   kwargs...)
+function ad_gradient_hvp_and_third(prepared::PreparedADThird, tangents, args::Vararg{Any,N};
+                                   kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient, hvps, thirds = _ad_gradient_hvp_and_third(
@@ -5177,7 +5177,7 @@ Returns `(gradient, hvps, thirds)`.
 """
 function ad_gradient_hvp_and_third!(prepared::PreparedADThird, gradient,
                                     hvps::Tuple, thirds::Tuple, tangents,
-                                    args...; kwargs...)
+                                    args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     directions = _ad_prepared_tangents(point, tangents)
@@ -5244,7 +5244,7 @@ thread-safe; use one per concurrent caller.
 end
 
 function ad_value_and_gradient!(
-        prepared::PreparedADKernel, gradient, args...; kwargs...)
+        prepared::PreparedADKernel, gradient, args::Vararg{Any,N}; kwargs...) where {N}
     storage = prepared.storage === nothing ? nothing : prepared.storage.point
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs), storage)
@@ -5269,7 +5269,7 @@ primal sweep as `value`. No separate primal call runs. Each call stores fresh
 retained values; a previously returned `retained` is not modified.
 """
 function ad_value_gradient_and_retained!(
-        prepared::PreparedADKernel, gradient, args...; kwargs...)
+        prepared::PreparedADKernel, gradient, args::Vararg{Any,N}; kwargs...) where {N}
     _ad_retained_box(prepared)
     value, gradient = ad_value_and_gradient!(
         prepared, gradient, args...; kwargs...)
@@ -5284,7 +5284,7 @@ returns `(value, gradient, retained)` from one reverse pass, preserving the
 structured gradient as [`ad_value_and_gradient`](@ref) does.
 """
 function ad_value_gradient_and_retained(
-        prepared::PreparedADKernel, args...; kwargs...)
+        prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     _ad_retained_box(prepared)
     value, gradient = ad_value_and_gradient(prepared, args...; kwargs...)
     value, gradient, _ad_retained_values(prepared)
