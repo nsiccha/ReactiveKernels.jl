@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6
+
+- `wgsl_source` accepts a `plate` whose cells evaluate `evalpoly(x, c)` with
+  a shared coefficient vector `c`. Both precision modes keep the loop over
+  coefficients, so the same shader works for different polynomial degrees.
+
 ## 0.1.5
 
 - `wgsl_source` accepts a function that hands on keywords of several types, such as

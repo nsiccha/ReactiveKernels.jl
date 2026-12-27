@@ -140,6 +140,11 @@ const _Real32 = Union{Float32,Float64}
     end
     ComplexF64(p * s, q * s)
 end
+# The native plate runs several Horner chains together in a non-inlined
+# function. Keep the ordinary cell loop in a shader, so each cell runs
+# Base.evalpoly's loop over the shared coefficients.
+@on_gpu @inline _plate_evalpoly_ready(::Type, ::Type, ::Type, output_axes) = false
+
 # A device takes a number below the smallest normal one for 0, where Julia keeps some
 # of its digits. The check of a summed plate's sum of squares rests on those digits
 # (`_plate_square_sum_usable` in `summed_plate_factors.jl`), so here it asks for more.
