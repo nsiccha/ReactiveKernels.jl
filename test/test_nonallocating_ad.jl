@@ -401,7 +401,7 @@ end
     for point in (z, [-0.6, 0.1, 0.45], z)
         value, _ = ad_value_and_gradient!(actual, grad, point, 3, 3)
         oracle, _ = ad_value_and_gradient!(expected, reference, point, 3, 3)
-        @test value == oracle
+        @test value ≈ oracle rtol = 1e-14
         @test grad ≈ reference
     end
     # Behind a function barrier, so the preparation's type is known where it

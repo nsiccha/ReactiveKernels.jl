@@ -4875,6 +4875,51 @@ end
     end
 end
 
+@kernel sized_steps(y, column) = begin
+    out = plate(eachindex(y), y) do i, v
+        path = scan(2:length(column[i]); init=0.0) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@kernel sized_prefix(y, column) = begin
+    out = plate(eachindex(y), y) do i, v
+        n = length(vcat(0.0, column[i]))
+        path = scan(1:(n - 1); init=0.0) do carry, j
+            next = carry + v[j]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@kernel counted_steps(y, counts) = begin
+    out = plate(eachindex(y), y) do i, v
+        path = scan(2:counts[i]; init=0.0) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "A range can use the size of a shared vector selected by a scan cell" begin
+    for (k, extra) in ((sized_steps, 1), (sized_prefix, 0))
+        data(n, m) = (; y=[collect(1.0:m) .+ i for i in 1:n], column=[zeros(m + extra) for _ in 1:n])
+        text = check(k, data(3, 1)).text
+        @test count("scan(", text) == 1
+        for (n, m) in ((1, 3), (2, 2), (5, 7))
+            @test check(k, data(n, m)).text == text
+        end
+    end
+    y = [[0.1, 0.2], [0.3, 0.4]]
+    # Equal counts in one binding do not prove a common size for the compiler.
+    @test_throws "a range whose ends" emit(counted_steps, (; y, counts=[3, 3]))
+    @test_throws "equal nonempty" emit(sized_steps, (; y, column=[zeros(2), zeros(3)]))
+    @test_throws "empty scan" emit(sized_steps, (; y, column=[zeros(1), zeros(1)]))
+    @test_throws "index outside" emit(sized_steps, (; y, column=[zeros(4), zeros(4)]))
+end
+
 @kernel flags(r::V, d::Matrix{Float64}) = begin
     rows = 1:size(d, 1)
     same = rows .== transpose(rows)

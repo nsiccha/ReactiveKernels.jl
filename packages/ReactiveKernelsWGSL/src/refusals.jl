@@ -87,7 +87,7 @@ function refusal(p::Procedure, inputs::Tuple)
         given = [_step_value(u, ports, string(n), typeof(x), :inputs) for (n, x) in zip(p.inputs, inputs)]
         made = [_step_value(u, ports, string(n), types[n], :results) for n in p.outputs]
         buffers, _ = _storage_values(p, u)
-        item_text(simplify!(_item_code(p, u, buffers, given, made, NamedTuple())))
+        item_text(simplify!(_item_code(p, u, buffers, given, made, _device_source_callees(p, NamedTuple()))))
         nothing
     catch e
         refusal_message(e)

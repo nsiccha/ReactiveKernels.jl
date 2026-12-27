@@ -862,11 +862,74 @@ end
     end
     @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_joined_cells, x, 3; want = (:cells, :joined))
 end
+@kernel wgsl_grouped_rows(x::Vector{Float64}, rows::Vector{Vector{Vector{Int64}}}, k::Int64) = begin
+    y = plate(eachindex(rows[k])) do i
+        cell::Float64 = x[rows[k][i][1]]
+    end
+end
+@kernel wgsl_blocks(z::Vector{Float64}, blocks::Vector{UnitRange{Int64}}, k::Int64) = begin
+    y::Vector{Float64} = 2.0 .* z[blocks[k]]
+end
+@kernel wgsl_deep(rows::Vector{Vector{Vector{Vector{Float64}}}}, k::Int) = begin
+    y = k == 0 ? 0.0 : rows[k][1][1][1]
+end
+@testset "wgsl_source: nested input lists and ranges" begin
+    x = collect(1.0:6.0)
+    rows, blocks = [[[1, 2], [3]], [[4]]], [1:2, 3:6]
+    nested = wgsl_source(wgsl_grouped_rows, x, rows, 1; shared = (:rows, :k))
+    ranges = wgsl_source(wgsl_blocks, x, blocks, 2; shared = (:blocks, :k))
+    # More groups, empty groups and different lengths have the same shader.
+    more = [[Int[]], Vector{Int}[], [[6], [2, 3]], rows...]
+    @test wgsl_source(wgsl_grouped_rows, x, more, 3; shared = (:rows, :k)).shader == nested.shader
+    @test wgsl_source(wgsl_blocks, x, [2:1, 1:6, 4:5], 3; shared = (:blocks, :k)).shader == ranges.shader
+    deep = [[[[1.25]]], [[[0.5]]]]
+    guarded = wgsl_source(wgsl_deep, empty(deep), 0; shared = (:rows,), pairs = true)
+    @test guarded.shader == wgsl_source(wgsl_deep, deep, 2; shared = (:rows,), pairs = true).shader
+    for (spec, data, k) in ((wgsl_grouped_rows, more, 3), (wgsl_blocks, blocks, 2))
+        @test isempty(wgsl_refusals(spec, x, data, k))
+        report = wgsl_precision(spec, (x, data, k))
+        @test isempty(report.failures) && only(report.results).absolute == 0
+    end
+    if rk_wgsl_available(nested)
+        xs = (x, reverse(x))
+        given = vcat(xs...)
+        @test_throws "\"sizes\" lacks \"y\"" rk_wgsl_evaluate(nested, (; x = given, rows = [[[1], [3, 4]], [[4]]], k = 1), 2)
+        for (r, k) in ((rows, 1), (more, 3), (more, 2))
+            got = rk_wgsl_evaluate(nested, (; x = given, rows = r, k), 2; sizes = "{ y: [$(length(r[k]))] }")
+            @test all(iszero, got["failures"])
+            @test got["y"] == vcat([prepare(wgsl_grouped_rows)(v, r, k) for v in xs]...)
+        end
+        # A different number of rows before the second item. An empty first row
+        # fails only the item that reads it.
+        own = wgsl_source(wgsl_grouped_rows, x, rows, 1)
+        got = rk_wgsl_evaluate(own, (; x = given, rows = [rows, more], k = [1, 3]), 2; sizes = "{ y: [2] }")
+        @test all(iszero, got["failures"])
+        @test got["y"] == [1, 3, 1, 5]
+        got = rk_wgsl_evaluate(own, (; x = given, rows = [more, rows], k = [1, 2]), 2; sizes = "{ y: [1] }")
+        @test iszero.(got["failures"]) == [false, true]
+        @test last(got["y"]) == 3
+        got = rk_wgsl_evaluate(guarded, (; rows = empty(deep), k = [0, 1]), 2)
+        @test iszero.(got["failures"]) == [true, false]
+        got = rk_wgsl_evaluate(guarded, (; rows = deep, k = [0, 2]), 2)
+        @test all(iszero, got["failures"]) && got["y"] == [0, 0.5]
+        for (b, k) in ((blocks, 2), ([2:3, 4:3], 1), ([2:3, 4:3], 2))
+            fields = (; start = first.(b), stop = last.(b))
+            got = rk_wgsl_evaluate(ranges, (; z = given, blocks = fields, k), 2; sizes = "{ y: [$(length(b[k]))] }")
+            @test all(iszero, got["failures"])
+            @test got["y"] == vcat([prepare(wgsl_blocks)(v, b, k) for v in xs]...)
+        end
+        per_item = wgsl_source(wgsl_blocks, x, blocks, 2)
+        fields = (; start = [1, 3, 2, 2], stop = [2, 6, 5, 3])
+        got = rk_wgsl_evaluate(per_item, (; z = given, blocks = fields, k = [2, 1]), 2)
+        @test all(iszero, got["failures"])
+        @test got["y"] == vcat(2 .* x[3:6], 2 .* reverse(x)[2:5])
+    end
+end
 @kernel wgsl_other_input(x::Float64, r) = begin
     y = 2x
 end
 @testset "wgsl_source: an input of another type is named" begin
-    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1 => "a"])
+    for other in (["a"], "a", Dict(1 => 2), [[[Int8(1)]]], [ones(2, 2)], Int8[1], [1 => "a"])
         for shared in ((), (:r,))
             @test_throws "the input `r` is a `$(typeof(other))`" wgsl_source(wgsl_other_input, 1.0, other; shared)
         end
@@ -1318,6 +1381,48 @@ end
         # Arrays that do not fit fail the item.
         source = wgsl_source(wgsl_together, a, b, m, 0.5; want = :three)
         @test !iszero(only(rk_wgsl_evaluate(source, (; a, b = b[1:2], m = vec(m), k = [0.5]), 1; sizes = "{ three: [3] }")["failures"]))
+    end
+end
+
+# Sums over the cells of a plate that read arrays of different types: a `plate`, a loop
+# whose check of the indices goes over these arrays, and one with a factor for all cells,
+# which the lowering takes out of the sum.
+@kernel wgsl_gathered(q::Vector{Float32}, group::Vector{Int}, x::Vector{Float32}) = begin
+    cells = plate(group, x) do g, xi
+        q[g] * xi
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel wgsl_gathered_loop(q::Vector{Float32}, group::Vector{Int}, x::Vector{Float32}) = begin
+    @plate for i in eachindex(x)
+        cells[i] = q[group[i]] * x[i]
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel wgsl_one_factor(q::Vector{Float32}, x::Vector{Float32}) = begin
+    @plate for i in eachindex(x)
+        cells[i] = q[1] * x[i]
+    end
+    lp::Float32 = sum(cells)
+end
+@testset "wgsl_source: a summed plate over arrays of 32 bits" begin
+    q, group, x = Float32[0.5, -2], [1, 2, 1, 2], Float32[1, 2, 3, 0.25]
+    for kernel in (wgsl_gathered, wgsl_gathered_loop, wgsl_one_factor)
+        gathers = kernel !== wgsl_one_factor
+        of(n, m = n) = gathers ? (; q, group = group[1:n], x = x[1:m]) : (; q, x = x[1:m])
+        source, native = wgsl_source(kernel, of(4)...), prepare(kernel)
+        if gathers
+            @test_throws DimensionMismatch native(of(3, 4)...)
+            @test_throws DimensionMismatch native(of(4, 3)...)
+        end
+        rk_wgsl_available(source) || continue
+        for n in (4, 1, 0)
+            got = rk_wgsl_evaluate(source, of(n), 1)
+            @test iszero(only(got["failures"])) && only(got["lp"]) ≈ native(of(n)...)
+        end
+        # Arrays that do not fit fail the item.
+        gathers && @test !iszero(only(rk_wgsl_evaluate(source, of(3, 4), 1)["failures"]))
+        gathers && @test !iszero(only(rk_wgsl_evaluate(source, of(4, 3), 1)["failures"]))
     end
 end
 

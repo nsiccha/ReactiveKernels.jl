@@ -69,6 +69,14 @@ end
     return total
 end
 
+# One history vector, each step summing over all entries before its own.
+@kernel renewal(q, w, seed) = begin
+    p = scan(eachindex(w); init = 0.0, history = seed) do carry, t, earlier
+        (carry, q[1] * sum(earlier[s] * w[t + 1 - s] for s in 1:t))
+    end
+    return sum(abs2, p)
+end
+
 function reference(x)
     a, b = 1.0, 0.0
     for j in eachindex(x)
@@ -85,6 +93,13 @@ function labelled_reference(x, w)
         total += last + last * last
     end
     total
+end
+function renewal_reference(q, w)
+    p = [1.0]
+    for t in eachindex(w)
+        push!(p, q[1] * sum(p[s] * w[t + 1 - s] for s in 1:t))
+    end
+    sum(abs2, p)
 end
 function dreference(f, x; h = 1e-6)
     map(eachindex(x)) do i
@@ -208,5 +223,45 @@ end
     # more, in the value and in the gradient.
     @test value_bytes[1] == value_bytes[2]
     @test gradient_bytes[1] == gradient_bytes[2]
+end
+
+# Bound data reaches the differentiated program as one `Const` named tuple beside
+# the program's own buffers. On Julia 1.10 an Enzyme `dogfood` with the check
+# `const_storage_error` but without `constant_record_neighbours` takes the
+# history's buffer for part of that tuple and raises `EnzymeRuntimeActivityError`.
+# Registered Enzyme (0.13.233) raises it there with another message, "Constant
+# memory is stored (or returned) to a differentiable variable". Its rejection is
+# pinned broken; on the dogfood line, a rejection fails.
+const REGISTERED_REJECTS = VERSION < v"1.11-" && !isdefined(Enzyme, :require_dogfood_repairs)
+function renewal_gradient_or_rejected(run, q)
+    try
+        prep = prepare_ad(run, BACKEND, q; active = :q)
+        ad_value_and_gradient(prep, q)
+        prep
+    catch err
+        REGISTERED_REJECTS && err isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
+        nothing
+    end
+end
+@testset "a history scan over bound data has its gradient" begin
+    for n in (1, 5, 40)
+        w = [0.5 * 0.8^k for k in 1:n]
+        run = prepare_nonallocating(renewal; bound = (; w, seed = [1.0]))
+        points = ([0.2], [0.9])
+        for q in points
+            @test run(q) ≈ renewal_reference(q, w)
+        end
+        @test bytes(run, [0.2]) == 0
+        prep = renewal_gradient_or_rejected(run, [0.2])
+        @test prep !== nothing broken = REGISTERED_REJECTS
+        prep === nothing && continue
+        g = zeros(1)
+        for q in points
+            value, _ = ad_value_and_gradient!(prep, g, q)
+            @test value ≈ renewal_reference(q, w)
+            @test isapprox(g, dreference(p -> renewal_reference(p, w), q); rtol = 1e-6)
+        end
+        @test bytes(gradient!, prep, g, [0.2]) == 0
+    end
 end
 end

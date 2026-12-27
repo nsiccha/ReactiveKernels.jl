@@ -1708,6 +1708,38 @@ _cell_packed_data(m) = (; u = [0.3; [0.1 * ((k * 7) % 5 - 2) for k in 1:10]; 0.7
     end
 end
 
+# A matrix assembled from the rows a plate computes, its sizes the lengths of data.
+@kernel _cell_stacked_rows(a::Vector{Float64}, b::Vector{Float64}, w::Vector{Float64},
+                           columns, labels) = begin
+    rows = plate(a) do ai
+        ai .* b
+    end
+    k = length(columns)
+    n = length(labels)
+    c = ReactiveKernels._stack_rows(rows, k, n)
+    level = c[:, 1] .+ c[:, 2]
+    dens = plate(level, w) do l, wi
+        -(wi - l)^2 / 2
+    end
+end
+@testset "plate_cell: a matrix assembled from rows keeps its row form" begin
+    have = (:a, :b, :w, :columns, :labels)
+    b = [1.0, -2.0, 0.5]
+    function cell(m)
+        a, w = [0.1 * i for i in 1:m], [sin(i / 3) for i in 1:m]
+        k = prepare(plate_cell(_cell_stacked_rows, :dens; index = :i, locality = :error);
+            have = (have..., :i), want = :dens_cell, bound = (; columns = b, labels = 1:m))
+        a, w, k
+    end
+    a, w, k = cell(9)
+    @test all(e.status !== :whole for e in partition_locality(k))
+    full = prepare(_cell_stacked_rows; have, want = :dens)
+    @test [k(a, b, w, i) for i in 1:9] ≈ full(a, b, w, b, 1:9)
+    @test full(a, b, w, b, 1:9) ≈ [-(w[i] - a[i] * (b[1] + b[2]))^2 / 2 for i in 1:9]
+    allocated(m) = ((a, w, k) = cell(m); k(a, b, w, 2); @allocated k(a, b, w, 2))
+    @test allocated(10) == allocated(10_000)
+end
+
 @testset "plate types: an operand inferred as bottom has no axes to type" begin
     # The cell of an empty plate, whose element access can only throw.
     @test ReactiveKernels._plate_array_type(Float64, Val(()), Vector{Float64}, Union{}) === Any

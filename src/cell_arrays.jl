@@ -321,8 +321,7 @@ function _cell_broadcast_tree_eltype(@nospecialize(T), world::UInt, findings::Ve
         known !== nothing && return known
         Base.isdispatchelem(F) && all(Base.isdispatchelem, argtypes) || return nothing
         sig = Tuple{F, argtypes...}
-        found = _plate_condition_effects(sig, world; allow_type = true)
-        push!(findings, found)
+        found = _plate_condition_effects(sig, world; findings, allow_type = true)
         found === nothing && return nothing
         Core.Compiler.is_foldable(found.effects) && found.nothrow || return nothing
         rt = found.return_type
@@ -337,7 +336,7 @@ function _cell_broadcast_composable_generator(world::UInt, source, self, bc)
     findings = Any[]
     composable = bc isa DataType && bc <: Base.Broadcast.Broadcasted &&
         _cell_broadcast_tree_eltype(bc, world, findings) !== nothing
-    _plate_effects_answer(world, source, (:bc,), findings, composable)
+    _plate_effects_answer(source, (:bc,), findings, composable)
 end
 # ReactiveKernels.jl installs the generated method after the stable helpers.
 

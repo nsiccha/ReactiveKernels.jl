@@ -42,7 +42,8 @@ A list of vectors in an [`Arena`](@ref) or in arrays that all slots read.
 `entries` has the entries of all vectors one after the other, and `ends[g]` says
 how many the first `g` vectors have together. The list is the `dims` vectors after
 the first `before` ones of these, so one pair of arrays can hold a list for every
-slot. `list[k]` is a [`Row`](@ref), or an [`Unstored`](@ref) array of `Unstored` ones.
+slot. `list[k]` is a [`Row`](@ref), an [`Unstored`](@ref) array of `Unstored` ones,
+or another `ArrayList` for a nested input.
 """
 struct ArrayList{V<:AbstractVector,E,P,A<:Arena} <: AbstractVector{V}
     arena::A
@@ -55,6 +56,9 @@ end
     V = typeof(_row(entries, 0, 0))
     ArrayList{V,E,P,typeof(entries.arena)}(entries.arena, entries, ends, before, (n,))
 end
+# A row of a nested list is a slice of the next list. Its ends are still
+# positions in the complete buffer, including the rows of earlier slots.
+@inline _row(l::ArrayList, before::Int, n::Int) = typeof(l)(l.arena, l.entries, l.ends, l.before + before, (n,))
 Base.size(l::ArrayList) = l.dims
 Base.IndexStyle(::Type{<:ArrayList}) = IndexLinear()
 @inline _arena(l::ArrayList) = l.arena
@@ -138,14 +142,15 @@ end
 
 # --- lists as inputs --------------------------------------------------------------------
 
-# Vectors of numbers in ordinary memory.
+# Lists in ordinary memory.
 const HeapLists{T} = AbstractVector{<:AbstractVector{T}}
+const NestedLists = Vector{<:Vector{<:Vector}}
 
 """
     FlatLists(lists)
 
-Vectors of different lengths as two vectors, `entries` and `ends`, which a device
-can hold. [`Shared`](@ref) makes it of a `Vector{Vector{T}}`.
+[`Shared`](@ref) packs vectors of different lengths into `entries` and `ends`,
+which a device can hold. For nested vectors, `entries` is another `FlatLists`.
 """
 struct FlatLists{T,E<:AbstractVector{T},P<:AbstractVector{Int}} <: AbstractVector{AbstractVector{T}}
     entries::E
@@ -153,7 +158,10 @@ struct FlatLists{T,E<:AbstractVector{T},P<:AbstractVector{Int}} <: AbstractVecto
 end
 # `reduce(vcat, lists)` with `init` copies what it has for every list.
 _end_to_end(::Type{T}, lists) where {T} = isempty(lists) ? T[] : convert(Vector{T}, reduce(vcat, lists))
-FlatLists(lists::HeapLists{T}) where {T<:Number} = FlatLists(_end_to_end(T, lists), cumsum(Int[length(x) for x in lists]))
+function FlatLists(lists::Union{HeapLists{<:Number},NestedLists})
+    entries = _end_to_end(eltype(eltype(lists)), lists)
+    FlatLists(lists isa NestedLists ? FlatLists(entries) : entries, cumsum(Int[length(x) for x in lists]))
+end
 Base.size(l::FlatLists) = size(l.ends)
 Base.getindex(l::FlatLists, k::Int) = view(l.entries, (k == 1 ? 0 : l.ends[k-1])+1:l.ends[k])
 

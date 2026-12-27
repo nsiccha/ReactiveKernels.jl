@@ -56,6 +56,10 @@ The page gives a list as an array of arrays: `rows: [[1, 2, 4], [3]]` among the 
 
 Without it, `rows` has one list for each item, `[[[1, 2, 4], [3]], [[2], [4, 3, 1]]]` for two items, and their lengths may differ. Positions count from 1, as in the kernel.
 
+An input can group these lists again. For `rows::Vector{Vector{Vector{Int}}}` shared by all items, give `rows: [[[1, 2], [3]], [[4]]]`. Then `rows[1]` in Julia has two vectors and `rows[2]` has one. Each level can have empty lists. Without `shared`, give one such array per item.
+
+For `blocks::Vector{UnitRange{Int}}`, give the first and last positions of each range. The shared input `[1:2, 3:6]` is `blocks: { start: [1, 3], stop: [2, 6] }`. An empty range such as `4:3` has start 4 and stop 3. Without `shared`, concatenate each field across items in item order. If a change of endpoints changes the length of a result such as `y = x[blocks[k]]`, give the new length in `sizes`.
+
 - **`sizes`:** give the sizes of the results when the lengths are not those of the example. All items have results of one size, and an item whose result has another size fails.
 - **`storage`:** longer lists than in the example can need more memory, and then `failures` is -1. Make the example as long as the longest list, or give `run` the numbers that one item may hold at a time: `storage: { Float64: 200, Int64: 50 }`.
 - **A list as a result** is refused, because the shader needs the size of a result before it runs. Return the list joined, `reduce(vcat, parts)`. This copies nothing within the item: the vectors stand one after the other already.
@@ -76,7 +80,7 @@ wgsl_source(by_plate, [0.3, 0.1, 0.2, 0.4], [[1, 2, 4], [3]], [0.1, 0.2];
             want = :joined, shared = (:rows,)) isa WGSLSource
 ```
 
-The cells of a list are vectors of numbers. A list of lists, or of tuples that hold a vector, is refused when a kernel makes one.
+A list that a kernel makes must have a vector of numbers in each cell. Only inputs can nest lists.
 
 ## Plates, scans and records
 
