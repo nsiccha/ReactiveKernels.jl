@@ -366,6 +366,51 @@ end
     @test runwith(g, weights[:, 1:1]) ≈ vec(sum(full .* weights[g, 1:1]; dims = 2))
 end
 
+# The child unpacks a single settings record and the caller unpacks the
+# varying weights. The type of each field matters on both sides of the cut.
+@kernel axis_table(x, settings) = begin
+    width, powers, origin = settings
+    m = length(powers)
+    rows = plate(1:size(x, 1)) do i
+        values = plate(1:m) do j
+            return ((x[i, 1] - origin[1]) / width[1])^powers[j]
+        end
+        return values
+    end
+    basis = isempty(rows) ? zeros(0, m) : stack(rows; dims = 1)
+end
+@kernel axis_terms(x::Vector{Float64},
+                   settings::@NamedTuple{width::Vector{Float64}, powers::Vector{Int}, origin::Vector{Float64}},
+                   groups::Vector{Int}, params::Tuple{Vector{Float64},Matrix{Float64}}) = begin
+    coefficients, by_group = params
+    design = axis_table(x, settings)
+    shared = design * coefficients
+    rows = by_group[groups, :]
+    grouped = vec(sum(design .* rows; dims = 2))
+    return (shared, grouped)
+end
+
+@testset "destructured row settings and weights in a composed kernel" begin
+    settings = (; width = [2.0], powers = [1, 2], origin = [-1.0])
+    params = ([2.0, 3.0], [1.0 2.0; 3.0 4.0])
+    split = data_split(axis_terms; data = (:x, :settings, :groups))
+    @test :design_compact in split.prepared && !(:design in split.prepared)
+    @test :grouped_index in split.prepared
+    make = prepare(split.data; type_stability = :error)
+    predict = prepare(split.varying; type_stability = :error)
+    for x in ([1.0, 3.0, 1.0], [1.0, 3.0, 5.0])
+        groups = [1, 2, 1]
+        prepared = make(x, settings, groups)
+        fields = NamedTuple{Tuple(split.prepared)}(prepared)
+        @test size(fields.design_compact) == (length(unique(x)), 2)
+        expected = prepare(axis_terms)(x, settings, groups, params)
+        @test predict(x, settings, groups, params, prepared...) == expected
+        bound = prepare(axis_terms; bound = (; x, settings, groups))
+        @test bound(params) == expected
+        @test any(a -> a isa Matrix && size(a) == size(fields.design_compact), bound.constants)
+    end
+end
+
 @testset "reverse through the shared and grouped products" begin
     s = data_split(row_basis; data = (:x, :m, :groups), want = :score)
     make, score = prepare(s.data), prepare(s.varying)

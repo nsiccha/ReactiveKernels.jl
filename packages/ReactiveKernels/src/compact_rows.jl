@@ -316,6 +316,25 @@ function _compact_product!(g, r, slot, grouped, table, index)
     Recipe(r.id, (values, index), r.outputs, getindex, 1.0, nothing, false)
 end
 
+# The shape walk follows single-output recipes. Seed it with the fields of
+# destructured tuples too: a row's settings or a product's weights can come
+# from a single record, even inside a composed kernel. Match the data split's
+# positional destructuring and the plan's first producer for each value.
+function _row_shape_context(p, types)
+    cid(v) = canon_id(p.graph, v.id)
+    ctx = _bound_shape_context(p, Dict(cid(v) => get(types, v.name, valtype(v)) for v in p.have))
+    for r in p.recipes
+        length(r.outputs) > 1 || continue
+        args = Any[_bound_shape_type(ctx, v) for v in r.inputs]
+        all(_concrete_value_type, args) || continue
+        for (v, T) in zip(r.outputs, _split_native_types(r, args))
+            get(p.producer, cid(v), nothing) === r || continue
+            get!(ctx.types, cid(v), _bound_shape_narrow(valtype(v), T))
+        end
+    end
+    ctx
+end
+
 function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[], split = false)
     (isempty(bound) || any(r -> r.effectful, p.recipes)) && return p
     any(r -> r.op isa _AuthoredPlateOp || Meta.isexpr(r.source, :comprehension), p.recipes) || return p
@@ -325,7 +344,7 @@ function _compact_row_plan(p::Plan, bound, types = NamedTuple(); keep = Value[],
     isempty(residual) && return p
     cells = _cell_read_values(p)
     held = union(Set(cid(v) for v in p.want), Set(cid(v) for v in keep), cells)
-    ctx = _bound_shape_context(p, Dict(cid(v) => get(types, v.name, valtype(v)) for v in p.have))
+    ctx = _row_shape_context(p, types)
     sums = _gathered_sum_plan(p)
     g = nothing
     tables = Dict{ValueId,Tuple{Value,Value}}()

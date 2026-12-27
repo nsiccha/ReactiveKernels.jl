@@ -48,12 +48,14 @@ function _plan_value_types(recipe_types, p::Plan, argument_types)
 end
 
 # The per-output types of a recipe whose operation returns `T`: a multi-output
-# operation returns a tuple.
-_recipe_output_types(recipe::Recipe, @nospecialize(T)) =
-    _ntuple(length(recipe.outputs)) do index
-        length(recipe.outputs) == 1 ? T :
-            T isa DataType && T <: Tuple ? fieldtype(T, index) : Any
-    end
+# operation can destructure a tuple or a named tuple in field order.
+function _recipe_output_types(recipe::Recipe, @nospecialize(T))
+    n = length(recipe.outputs)
+    n == 1 && return (T,)
+    positional = T isa DataType && (T <: Tuple ||
+        (T <: NamedTuple && isconcretetype(T) && fieldcount(T) >= n))
+    _ntuple(i -> positional ? fieldtype(T, i) : Any, n)
+end
 
 # The step operand types of a scan without `history` from its argument types
 # `(init, operand...)`: the carry seed, one element of each iterated sequence,
