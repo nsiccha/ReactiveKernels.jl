@@ -491,6 +491,16 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) wher
     end
 end
 
+# `ex`, a generator's element or its condition, with a local of its own for each
+# variable of `iterators` that it assigns. The variable is an argument of Julia's
+# closure: what `ex` assigns it reaches neither the sequence, nor the next step,
+# nor the other of the two.
+function _cpp_own_variables(ex, iterators)
+    names = [x.args[1] for x in iterators if Meta.isexpr(x, :(=), 2) && x.args[1] isa Symbol &&
+             _cpp_rebinds(ex, x.args[1])]
+    isempty(names) ? ex : Expr(:let, Expr(:block, (Expr(:(=), name, name) for name in names)...), ex)
+end
+
 # `sum(f(i, j) for i in a, j in b if p; init)`. Julia evaluates every sequence
 # once, before any index exists, and runs the first index fastest: the last
 # iterator is the outermost loop. The condition is tested in the innermost one.
@@ -500,6 +510,7 @@ function _cpp_generator_sum(ctx, generator, initial)
     if length(iterators) == 1 && Meta.isexpr(only(iterators), :filter)
         condition, iterators = only(iterators).args[1], only(iterators).args[2:end]
     end
+    element, condition = (_cpp_own_variables(ex, iterators) for ex in (element, condition))
     child = _cpp_subcontext(ctx)
     several = length(iterators) > 1
     assigning = Expr(:block, condition, element)
@@ -535,11 +546,10 @@ function _cpp_generator_sum(ctx, generator, initial)
         proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
         push!(loops, (index, sequence, symbol, proof))
     end
-    predicate = _cpp_subcontext(child)
-    body = _cpp_subcontext(child)
-    test, value = _cpp_repeated_once(ctx, sequences) do
-        (condition === nothing ? nothing : _cpp_boolean(predicate, _cpp_expr(predicate, condition)),
-         _cpp_value(body, _cpp_expr(body, element)))
+    predicate, test, body, value = _cpp_generator_body!(ctx, child, sequences) do
+        local predicate, body = _cpp_subcontext(child), _cpp_subcontext(child)
+        (predicate, condition === nothing ? nothing : _cpp_boolean(predicate, _cpp_expr(predicate, condition)),
+         body, _cpp_value(body, _cpp_expr(body, element)))
     end
     _cpp_check_loop_copies(child, copied)
     T = Base.promote_op(Base.add_sum, initial === nothing ? value.T : initial.T, value.T)
@@ -611,6 +621,7 @@ function _cpp_comprehension(ctx, generator, T)
         "a comprehension of the form `", generator, "` is not translated yet")
     generator = _cpp_destructured_generator(generator)
     iterators = generator.args[2:end]
+    generator = Expr(:generator, _cpp_own_variables(generator.args[1], iterators), iterators...)
     several = length(iterators) > 1
     length(iterators) in 1:3 || _cpp_error(ctx,
         "a comprehension over more than three iterators is not translated yet")
@@ -629,21 +640,24 @@ function _cpp_comprehension(ctx, generator, T)
     # The element expression assigns the enclosing function's locals, as a
     # loop's body does.
     roots = _cpp_carried_roots!(child, generator.args[1])
-    body = _cpp_subcontext(child)
-    _cpp_shadow_locals!(body, generator.args[1])
+    start = _cpp_subcontext(child)
+    _cpp_shadow_locals!(start, generator.args[1])
     elements = String[]
     for (iterator, sequence) in _zip(iterators, sequences)
         element = _cpp_name!(ctx, iterator.args[1])
         push!(elements, element)
-        delete!(body.declarations, iterator.args[1])
-        variable = _cpp_declare_local!(body, iterator.args[1], _CppValue(element, eltype(sequence.T)))
+        delete!(start.declarations, iterator.args[1])
+        variable = _cpp_declare_local!(start, iterator.args[1], _CppValue(element, eltype(sequence.T)))
         # A read `x[i]` over a range that lies in `x` compares no bound, as in a
         # `for` loop.
-        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], variable,
+        length(iterators) == 1 && _cpp_bounds_loop!(start, child, iterator.args[1], variable,
                                                     sequence.T, sequence.code, generator.args[1])
     end
-    proof = length(body.bounds) > length(child.bounds) ? last(body.bounds) : nothing
-    value = _cpp_repeated_once(() -> _cpp_value(body, _cpp_expr(body, generator.args[1])), ctx, sequences)
+    proof = length(start.bounds) > length(child.bounds) ? last(start.bounds) : nothing
+    body, value = _cpp_generator_body!(ctx, start, sequences) do
+        local body = _cpp_subcontext(start)
+        body, _cpp_value(body, _cpp_expr(body, generator.args[1]))
+    end
     _cpp_check_loop_copies(child, copied)
     _cpp_is_bottom(value) && _cpp_error(ctx,
         "a comprehension whose element expression never returns is not translated yet")
@@ -773,8 +787,11 @@ function _cpp_comprehension_levels!(ctx, levels, ex)
     iterator = only(clauses)
     Meta.isexpr(iterator, :(=), 2) && iterator.args[1] isa Symbol ||
         _cpp_error(ctx, "a destructured comprehension iterator is not translated yet")
-    push!(levels, (iterator, condition))
-    nested ? _cpp_comprehension_levels!(ctx, levels, generator.args[1]) : generator.args[1]
+    push!(levels, (iterator, _cpp_own_variables(condition, clauses)))
+    nested && return _cpp_comprehension_levels!(ctx, levels, generator.args[1])
+    # Each element has every clause's variable of its own. A filter has its own
+    # clause's only: what it assigns an earlier clause's, the next step reads.
+    _cpp_own_variables(generator.args[1], Any[level[1] for level in levels])
 end
 
 # `Tuple(f(q) for q in t)` over a tuple `t` whose length its type gives: a
@@ -799,22 +816,25 @@ function _cpp_tuple_generator(ctx, generator)
         _cpp_error(ctx, "`Tuple` of a generator over a ", _cpp_operand_type(sequence), " is not translated ",
                    "yet; over a tuple, whose length its type gives, it is")
     end
+    element = _cpp_own_variables(generator.args[1], generator.args[2:2])
     values = _CppValue[]
     for entry in entries
         body = _cpp_subcontext(ctx)
-        _cpp_shadow_locals!(body, generator.args[1])
+        _cpp_shadow_locals!(body, element)
         for table in (body.declarations, body.unbound, body.pending)
             delete!(table, name)
         end
         _cpp_declare_local!(body, name, entry)
-        value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
+        mark = length(ctx.ownership.changes)
+        value = _cpp_value(body, _cpp_expr(body, element))
+        _cpp_settle_owned!(ctx, mark)
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         _cpp_has_array(value.T) && _cpp_error(ctx, "`Tuple` of a generator whose elements hold arrays ",
             "(", value.T, ") is not translated yet; of numbers and records of numbers it is")
         append!(ctx.lines, body.lines)
-        element = _cpp_name!(ctx, :tuple_element)
-        _cpp_line!(ctx, "auto " * element * " = " * value.code * ";")
-        push!(values, _CppValue(element, value.T, value.owned))
+        slot = _cpp_name!(ctx, :tuple_element)
+        _cpp_line!(ctx, "auto " * slot * " = " * value.code * ";")
+        push!(values, _CppValue(slot, value.T, value.owned))
     end
     _cpp_tuple(values)
 end

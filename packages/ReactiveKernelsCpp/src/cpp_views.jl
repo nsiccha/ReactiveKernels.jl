@@ -705,6 +705,23 @@ function _cpp_repeated_once(lower, ctx, sequences = ())
     _each(sequence -> _cpp_check_iterated(ctx, sequence, mark), sequences)
     lowered
 end
+# The body of a generator sum or a comprehension, which `lower` lowers into
+# subcontexts of `head`. As in a loop (`_cpp_loop!`), a local of the function
+# around it that a step may leave holding an input is borrowed at the head of every
+# step and after the last one, so no statement writes what an earlier step may have
+# made an input. The body is lowered again from there, until no more locals are.
+function _cpp_generator_body!(lower, ctx, head, sequences)
+    entered = length(ctx.ownership.changes)
+    while true
+        mark, entry = length(ctx.ownership.changes), _cpp_views_mark(ctx)
+        lowered = _cpp_repeated_once(lower, ctx, sequences)
+        if !_cpp_settle_owned!(head, mark)
+            _cpp_settle_owned!(ctx, entered)
+            return lowered
+        end
+        _cpp_restore_views!(ctx, entry)
+    end
+end
 _cpp_repeated_error(ctx, views) = _cpp_is_portable(ctx) || any(view -> view isa _CppTakenView && view.copied, views) ?
     _cpp_error(ctx, "a loop reads a view and writes its parent or its positions, and this translation holds a copy ",
         "of that view's entries, which misses the write; take the view where the loop reads it, or copy it ",

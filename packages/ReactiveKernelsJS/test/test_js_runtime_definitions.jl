@@ -109,18 +109,57 @@ const BINDINGS = (; scale = 3.0, weights = [2.0, 5.0], recorded = abs2, shift = 
     test_values(KernelSpec(definition(name, body); mod = Home, bindings = BINDINGS))
 end
 
-# A bound vector is data, which the module holds as a constant: its length adds no code.
-@testset "a bound vector of any length gives one source: $name" for (name, body) in [
-        :iterated => :([a * x for x in weights]),
-        :indexed => :([weights[i] * a for i in 1:length(weights)]),
-        :mapped => :(map(x -> a * x, weights)),
-        :captured => :([a * sum(weights .* x) for x in w])]
-    texts = map((0, 3, 300)) do n
-        kernel = KernelSpec(definition(name, body); mod = Home, bindings = (; weights = Float64[i / 4 for i in 1:n]))
-        test_values(kernel)
-        join(filter(line -> !startswith(line, r"const _rk_(bound|const)_"), split(string(source(kernel)), '\n')), '\n')
+# A constant of the module of a `@kernel` and a bound vector are data, which the exported
+# module holds: every function that reads their entries has a translation, and their length
+# adds no code.
+const DATA_FORMS = [
+    # Comprehensions and `map`.
+    :iterated => :([a * x for x in weights]),
+    :indexed => :([weights[i] * a for i in 1:length(weights)]),
+    :mapped => :(map(x -> a * x, weights)),
+    :captured => :([a * sum(weights .* x) for x in w]),
+    :selected => :([a * x for x in weights if x > a]),
+    # Reductions of a generator. Julia raises an error for some without entries.
+    :summed => :(sum(a * x for x in weights)),
+    :started => :(sum(2x for x in weights; init = 0.5)),
+    :kept => :(sum(x for x in weights if x > 0.3)),
+    :largest => :(maximum(a * x for x in weights)),
+    :integers => :(sum(k * a for k in counts; init = 0.0)),
+    :nested => :([sum(x * v for x in weights; init = 0.0) for v in w]),
+    :vectors => :(sum(sum(r) for r in rows; init = 0.0)),
+    # Reductions with a function.
+    :sum_of => :(sum(x -> a * x, weights)),
+    :squares => :(sum(abs2, weights)),
+    :minimum_of => :(minimum(x -> a * x, weights)),
+    :lengths => :(sum(length, rows)),
+    # Counts, searches and selections.
+    :count_of => :(count(x -> x > a, weights)),
+    :flags => :(count(flags)),
+    :any_of => :(any(x -> x > a, weights)),
+    :all_of => :(all(>(0.3), weights)),
+    :last_of => :(something(findlast(x -> x > a, weights), 0)),
+    :first_flag => :(something(findfirst(flags), 0)),
+    :filtered => :(filter(x -> x > a, weights)),
+    :position => :(argmax(weights)),
+    :none => :(isempty(x for x in weights if x > a))]
+vectors(n) = (; weights = Float64[isodd(i) ? i / 4 : -i / 8 for i in 1:n], counts = collect(1:n),
+              flags = Bool[i % 3 == 0 for i in 1:n], rows = [Float64[i, i / 2] for i in 1:n])
+# The module of a `@kernel` whose constants are vectors of `n` entries.
+const CONSTANTS = map((0, 3, 300)) do n
+    home = Module(Symbol(:Constants, n))
+    Core.eval(home, :(using ReactiveKernels))
+    foreach(((k, v),) -> Core.eval(home, :(const $k = $v)), pairs(vectors(n)))
+    home
+end
+without_data(code) = filter(line -> !isempty(line) && !startswith(line, r"const _rk_(bound|const)_"), split(string(code), '\n'))
+
+@testset "a constant or bound vector of any length gives one source: $name" for (name, body) in DATA_FORMS
+    def = definition(name, body)
+    for kernels in (map(n -> KernelSpec(def; mod = Home, bindings = vectors(n)), (0, 3, 300)),
+                    map(home -> Core.eval(home, :(@kernel $def)), CONSTANTS))
+        foreach(test_values, kernels)
+        @test allequal(map(without_data ∘ source, kernels))
     end
-    @test all(==(first(texts)), texts)
 end
 
 @testset "kernel_from_expr, over another step and in a plate" begin
