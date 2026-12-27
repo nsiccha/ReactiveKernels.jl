@@ -46,10 +46,13 @@ _cpp_makes_array(ctx, code) = _cpp_is_new_array(ctx, code) || _cpp_computes_arra
 function _cpp_note_object!(ctx, name, reference, codes, block)
     _cpp_is_portable(ctx) && return nothing
     objects = ctx.ownership.views.objects
-    if !reference || isempty(codes) || block !== nothing && _cpp_makes_array(ctx, first(codes))
+    if !reference || isempty(codes) || block !== nothing && _cpp_makes_array(ctx, first(codes)) &&
+            !_cpp_is_lvalue(ctx, first(codes))
         delete!(objects, name)
     else
-        objects[name] = block !== nothing && length(codes) == 1 ? _cpp_object(ctx, only(codes)) : nothing
+        object = objects[name] = block !== nothing && length(codes) == 1 ? _cpp_object(ctx, only(codes)) : nothing
+        # A name refers to this storage from here on (`_cpp_ends_in_tuple`).
+        object === nothing || delete!(ctx.ownership.temporaries, _cpp_object_root(object))
     end
     nothing
 end
@@ -68,6 +71,29 @@ end
 _cpp_reference(ctx, T) = _stored_array(T) || _cpp_is_table(T) || !_cpp_is_portable(ctx) && _cpp_holds_array(T) ?
     "auto&& " : "auto "
 
+# What else holds an array that later code reads, beside the name `name`: each
+# as its description and its C++ expression. The other names of the scope, and
+# what no name reaches here: a name that an inner scope declares anew, which the
+# code after that scope reads, and an earlier value of a tuple being built.
+const _CPP_HIDDEN_KEY = gensym(:cpp_hidden_holders)
+function _cpp_holders(ctx, name)
+    holders = Tuple{String,String}[("`$(_cpp_authored_name(other))`", v.code) for (other, v) in ctx.locals
+                                   if other !== name && _cpp_lasting_name(other) && _cpp_is_holder(v)]
+    append!(holders, get(ctx.locals, _CPP_HIDDEN_KEY, ()))
+end
+_cpp_is_holder(v) = v isa _CppValue && v.T isa Type && _cpp_holds_array(v.T)
+# Keeps `value` among the holders of `ctx` and of the scopes in it.
+function _cpp_hide!(ctx, description, value)
+    _cpp_is_portable(ctx) || !_cpp_is_holder(value) ||
+        (ctx.locals[_CPP_HIDDEN_KEY] = Tuple{String,String}[get(ctx.locals, _CPP_HIDDEN_KEY, ())...; (description, value.code)])
+    nothing
+end
+# Removes the name `name`, which the scope of `ctx` declares anew.
+function _cpp_shadow!(ctx, name)
+    _cpp_hide!(ctx, "the outer `$(_cpp_authored_name(name))`", get(ctx.locals, name, nothing))
+    delete!(ctx.locals, name)
+end
+
 # Checks the assignment of `value` to `name` against the other names of either
 # array. Returns the local where it already holds `value`, as in
 # `out = fill!(out, x)`, or `nothing` where the assignment is still to be made.
@@ -82,14 +108,13 @@ function _cpp_check_aliases(ctx, name, value)
         _cpp_is_local_name(ctx, value.code) || _cpp_field_parts(value.code) !== nothing || _cpp_line!(ctx, value.code * ";")
         return old
     end
-    for (other, v) in ctx.locals
-        other !== name && v isa _CppValue && v.T isa Type && _cpp_holds_array(v.T) && _cpp_lasting_name(other) || continue
-        object = _cpp_object(ctx, v.code)
+    for (other, code) in _cpp_holders(ctx, name)
+        object = _cpp_object(ctx, code)
         _cpp_overlaps(object, source) && _cpp_error(ctx, "owned-array alias assignment `", _cpp_authored_name(name),
-            "` is not translated yet: `", _cpp_authored_name(other), "` holds the same array, and the exception ",
+            "` is not translated yet: ", other, " holds the same array, and the exception ",
             "runtime shares an array only with a name that is new there. Use a new name, or `runtime = :portable`")
         _cpp_overlaps(object, held) && _cpp_error(ctx, "assigning `", _cpp_authored_name(name),
-            "` another array while `", _cpp_authored_name(other), "` holds its first one is not translated yet by ",
+            "` another array while ", other, " holds its first one is not translated yet by ",
             "the exception runtime. Give the new array another name, or use `runtime = :portable`")
     end
     nothing
@@ -185,12 +210,19 @@ function _cpp_array_copies(ctx, value)
     _cpp_is_cube(T) && push!(ctx.features, :matrix, :cube)
     "rk_cpp::copy($(value.code))"
 end
-# The place in the order of declarations where the innermost body begins whose
-# value a statement may be.
+# The place in the order of declarations where the body begins whose value ends
+# the locals declared since: that of a function (`called`), and a block or an
+# arm that is the value of one (`final`). Any other block or arm opens no scope
+# for the names it assigns, which the statements after it may read.
 const _CPP_BODY_ORDER_KEY = gensym(:cpp_body_order)
+function _cpp_begin_body!(ctx, called, final)
+    _cpp_is_portable(ctx) && return nothing
+    called ? (ctx.locals[_CPP_BODY_ORDER_KEY] = ctx.ownership.views.count) :
+        final || delete!(ctx.locals, _CPP_BODY_ORDER_KEY)
+    nothing
+end
 # Whether a tuple that names the array `value` as `x` is the last to read it.
-# `final` tells that the tuple is the value of the body, which ends the locals
-# declared in it.
+# `final` tells that the tuple is the value of the body around it.
 function _cpp_ends_in_tuple(ctx, x, value, final)
     _cpp_is_portable(ctx) && return false
     all_owned = !_cpp_owned_differs(value.T, value.owned, _cpp_all_owned(value.T))
@@ -202,9 +234,6 @@ function _cpp_ends_in_tuple(ctx, x, value, final)
     made = get(ctx.ownership.views.made, _cpp_object_root(object), 0)
     final && made > get(ctx.locals, _CPP_BODY_ORDER_KEY, typemax(Int)) && return true
     x isa Symbol && object == value.code && _cpp_reads_last(_cpp_last_read_names(ctx), x, value.T) &&
-        !any(ctx.locals) do (other, v)
-            other !== x && v isa _CppValue && v.T isa Type && _cpp_holds_array(v.T) && _cpp_lasting_name(other) &&
-                _cpp_overlaps(_cpp_object(ctx, v.code), object)
-        end
+        !any(holder -> _cpp_overlaps(_cpp_object(ctx, last(holder)), object), _cpp_holders(ctx, x))
 end
 _cpp_all_owned(T) = _cpp_common_owned(T, [true])

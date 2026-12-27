@@ -299,10 +299,9 @@ const BODIES = (halved, from_input, updated, old_entry, old_view, old_named_view
 @kernel k_kept_slice(x::V) = begin r = kept_slice(x) end
 const KERNELS = merge(NamedTuple(Symbol(:k_, nameof(f)) => getglobal(@__MODULE__, Symbol(:k_, nameof(f))) for f in BODIES),
                       (; k_scan_shared, k_scan_dotted, k_scan_buffer, k_scan_carry))
-# The default runtime has no second name for an array, no array of arrays and no
-# array as a scan's carry.
-const PORTABLE_ONLY = (:k_swapped, :k_held_views, :k_listed_views, :k_second_name, :k_value_of_store, :k_new_each_pass,
-                       :k_scan_carry)
+# The default runtime shares an array only with a name that is new there, and has
+# no array of arrays and no array as a scan's carry.
+const PORTABLE_ONLY = (:k_swapped, :k_held_views, :k_listed_views, :k_value_of_store, :k_new_each_pass, :k_scan_carry)
 kernels(runtime) = runtime === :portable ? KERNELS : Base.structdiff(KERNELS, NamedTuple{PORTABLE_ONLY})
 const INPUTS = (V(), [3.0], [1.0, -2.0], [0.5, 2.0, -1.0, 4.0, 0.25])
 

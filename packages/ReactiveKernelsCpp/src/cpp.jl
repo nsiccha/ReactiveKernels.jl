@@ -454,7 +454,7 @@ end
 # only on its path, which keeps its call as the value's code.
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
                      captures = ctx.captures, arguments = Symbol[], completed = nothing,
-                     lazy = false)
+                     lazy = false, final = false)
     if locals !== nothing
         locals = copy(locals)
         for name in arguments
@@ -496,6 +496,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     end
     mark = length(ctx.ownership.changes)
     levels = length(_cpp_branch_locals(ctx))
+    _cpp_begin_body!(child, locals !== nothing, final)
     value = _cpp_body!(child, body; result = true, completed, functions = !lazy)
     _cpp_settle_owned!(ctx, mark)
     if _cpp_unstored(value)
@@ -1724,7 +1725,7 @@ function _cpp_shadow_locals!(ctx, body; keep = Set{Symbol}())
     if body.head === :local
         for declaration in body.args, name in _cpp_local_names(declaration)
             name in keep && continue
-            delete!(ctx.locals, name)
+            _cpp_shadow!(ctx, name)
             delete!(ctx.declarations, name)
             delete!(ctx.unbound, name)
             delete!(ctx.pending, name)
@@ -2158,7 +2159,6 @@ end
 # (`_cpp_unstored`) on its one path returns it.
 function _cpp_body!(ctx, body; result = false, completed = nothing, functions = false)
     body = _cpp_unwrapped(body)
-    result && !_cpp_is_portable(ctx) && (ctx.locals[_CPP_BODY_ORDER_KEY] = ctx.ownership.views.count)
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
         Any[_cpp_unwrapped(x) for x in body.args if !(x isa LineNumberNode)] : Any[body]
@@ -2253,7 +2253,7 @@ function _cpp_let_scope(ctx, bindings, body)
         end
         for name in _cpp_local_names(binding)
             push!(bound, name)
-            delete!(child.locals, name)
+            _cpp_shadow!(child, name)
             delete!(child.declarations, name)
             delete!(child.pending, name)
             haskey(declared.declarations, name) &&
@@ -2383,7 +2383,7 @@ function _cpp_statement!(ctx, ex)
                 local child = _cpp_subcontext(ctx)
                 delete!(child.locals, _CPP_TUPLE_BREAK)
                 _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
-                delete!(child.locals, iterator.args[1])
+                _cpp_shadow!(child, iterator.args[1])
                 delete!(child.declarations, iterator.args[1])
                 delete!(child.pending, iterator.args[1])
                 _cpp_collect_declarations!(child, ex.args[2])
@@ -2656,28 +2656,31 @@ function _cpp_expr(ctx, ex; final = false)
                 # Julia introduces a fresh nested scope for each authored
                 # header binding; later local declarations belong to the last.
                 inner = Expr(:let, Expr(:block, bindings[2:end]...), ex.args[2])
-                return _cpp_expr(ctx, Expr(:let, first(bindings), inner))
+                return _cpp_expr(ctx, Expr(:let, first(bindings), inner); final)
             end
             order = ctx.ownership.views.count
             child, bottom = _cpp_let_scope(ctx, bindings, ex.args[2])
             bottom === nothing || return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
             mark = length(ctx.ownership.changes)
+            _cpp_begin_body!(child, false, final)
             value = _cpp_body!(child, ex.args[2]; result = true, functions = true)
             _cpp_settle_owned!(ctx, mark)
             if _cpp_unstored(value)
                 append!(ctx.lines, child.lines)
                 return value
             end
+            alias = _cpp_returned_alias!(ctx, child.lines, Any[child.returns...; value], order; what = "a `let`")
+            alias === nothing || return alias
             value = _CppValue(_cpp_wrap_array(ctx, child.lines, value.T, value.owned, [value.code], order),
                               value.T, value.owned)
             return value.T === Nothing ? _cpp_effects!(ctx, value) : value
         end
-        return _cpp_lambda(ctx, ex)
+        return _cpp_lambda(ctx, ex; final)
     elseif ex.head in (:if, :elseif)
         length(ex.args) == 3 || _cpp_error(ctx, "an if used as a value must have an else arm")
         condition = _cpp_expr(ctx, _cpp_condition_source(ex.args[1]))
         taken = _cpp_static_condition(condition)
-        taken === nothing || return _cpp_static_arm(ctx, taken ? ex.args[2] : ex.args[3])
+        taken === nothing || return _cpp_static_arm(ctx, taken ? ex.args[2] : ex.args[3]; final)
         condition = _cpp_boolean(ctx, condition)
         slots = _cpp_branch_open!(ctx, (ex.args[2], ex.args[3]))
         completing = Dict{Symbol,Any}[]
@@ -2685,8 +2688,8 @@ function _cpp_expr(ctx, ex; final = false)
             _cpp_branch_epilogue!(child, slots)
             push!(completing, child.locals)
         end
-        left = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[2]; completed, lazy = true), ctx, ex.args[1], ex.args[2], true)
-        right = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[3]; completed, lazy = true), ctx, ex.args[1], ex.args[3], false)
+        left = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[2]; completed, lazy = true, final), ctx, ex.args[1], ex.args[2], true)
+        right = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[3]; completed, lazy = true, final), ctx, ex.args[1], ex.args[3], false)
         _cpp_branch_close!(ctx, slots, completing)
         value = _cpp_conditional(ctx, condition, left, right)
         # Arms that return `nothing` run for their effects (`_cpp_lambda`).
@@ -2779,6 +2782,7 @@ function _cpp_expr(ctx, ex; final = false)
         names = Symbol[]
         alone = true
         ends = Bool[]
+        hidden = get(ctx.locals, _CPP_HIDDEN_KEY, Tuple{String,String}[])
         for x in elements
             if named
                 field = _literal_field(x)
@@ -2800,7 +2804,9 @@ function _cpp_expr(ctx, ex; final = false)
             alone &= !_cpp_has_array(value.T) || _cpp_lazy_range(value.T) || _cpp_holds_alone(ctx, value)
             _cpp_pass_storage!(ctx, value.code, name, false)
             push!(values, _CppValue(name, value.T, value.owned))
+            _cpp_hide!(ctx, "an earlier value of the same tuple", last(values))
         end
+        _cpp_is_portable(ctx) || (ctx.locals[_CPP_HIDDEN_KEY] = hidden)
         tuple = _cpp_held_tuple!(ctx, values, i -> ends[i])
         alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T) && push!(ctx.ownership.fresh, tuple.code)
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
@@ -2934,14 +2940,14 @@ end
 # The arm a conditional used as a value takes when its condition is known
 # while translating: the arm alone, and the locals it assigns are defined
 # after the conditional as when every completing arm assigns them.
-function _cpp_static_arm(ctx, arm)
+function _cpp_static_arm(ctx, arm; final = false)
     slots = _cpp_branch_open!(ctx, (arm,))
     completing = Dict{Symbol,Any}[]
     completed = isempty(slots) ? nothing : function (child)
         _cpp_branch_epilogue!(child, slots)
         push!(completing, child.locals)
     end
-    value = _cpp_lambda(ctx, arm; completed)
+    value = _cpp_lambda(ctx, arm; completed, final)
     _cpp_branch_close!(ctx, slots, completing)
     value
 end
@@ -3058,8 +3064,12 @@ function _cpp_tuple_fold(ctx, f, a::_CppValue)
 end
 function _cpp_held_record(ctx, value::_CppValue)
     _cpp_names_storage(value.code) && return value
+    # The exception runtime's record holds its arrays: a copy would not see a
+    # write. Another arm's local names storage too, and so may a conditional.
+    shared = !_cpp_is_portable(ctx) && _cpp_holds_array(value.T) && _cpp_is_lvalue(ctx, value.code)
+    shared && !haskey(ctx.ownership.views.objects, value.code) && return value
     name = _cpp_name!(ctx, :record)
-    _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+    _cpp_line!(ctx, (shared ? "auto& " : "auto ") * name * " = " * value.code * ";")
     _cpp_pass_storage!(ctx, value.code, name, false)
     _CppValue(name, value.T, value.owned, value.literal)
 end

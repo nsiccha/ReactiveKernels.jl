@@ -339,12 +339,97 @@ end
     t[1][1] = 50.0
     t[2][1]
 end
+# An array is read after what looks like its end: a later statement reads a name that
+# an arm assigned, a tuple's holder keeps it, or an inner scope hides its other name.
+@traceable function read_after_its_arm(x)
+    t = if x[1] > 0
+        y = x .+ 1
+        (y, 1.0)
+    else
+        y = x .* 2
+        (y, 2.0)
+    end
+    sum(y) + t[2] + 10 * t[1][1]
+end
+@traceable function write_second!(t)
+    t[2][1] = 9.0
+    t
+end
+@traceable function tuple_returned_and_kept(x)
+    t = (1.0, copy(x))
+    u = (write_second!(t), 2.0)
+    sum(t[2]) + u[2]
+end
+@traceable function new_array_named_and_packed(x)
+    v = fill_plus_one!(zeros(length(x)), x)
+    t = (fill_plus_one!(v, x), 1.0)
+    sum(v) + t[2]
+end
+@traceable function tuple_of_an_arm_written(x)
+    if x[1] > 0
+        t = (1.0, copy(x))
+        t[2][1] = 50.0
+        r = t[2][1]
+    else
+        r = 0.0
+    end
+    r
+end
+@traceable function given_by_a_let(x)
+    out = zeros(length(x))
+    v = let k = 1
+        out[k] = 5.0
+        out
+    end
+    v[1] = 7.0
+    out[1]
+end
+for f in (:read_after_its_arm, :tuple_returned_and_kept, :new_array_named_and_packed, :tuple_of_an_arm_written,
+          :given_by_a_let)
+    @eval @program SHARED $f
+end
+@traceable function name_hidden_by_a_loop(x)
+    out = copy(x)
+    v = same(out)
+    for v in 1:2
+        out = x .* 2
+    end
+    v[1]
+end
+@traceable function name_hidden_by_a_let(x)
+    out = copy(x)
+    v = same(out)
+    let v = 3.0
+        out = x .* v
+    end
+    v[1]
+end
+@traceable function name_hidden_by_a_local(x)
+    out = copy(x)
+    v = same(out)
+    for i in 1:2
+        local v = 1.0 * i
+        out = x .* v
+    end
+    v[1]
+end
 const REFUSALS = (perhaps_shared = "from one arm of a conditional", first_name_assigned = "while `v` holds its first one",
     second_name_assigned = "while `out` holds its first one", shared_in_an_arm = "only with a name that is new there",
     chosen_by_a_conditional = "from one arm of a conditional", tuple_read_after_a_write = "which misses the write",
-    tuple_write_beside_a_name = "writing an array of a tuple", tuple_write_one_of_two = "writing an array of a tuple")
+    tuple_write_beside_a_name = "writing an array of a tuple", tuple_write_one_of_two = "writing an array of a tuple",
+    name_hidden_by_a_loop = "while the outer `v` holds its first one", name_hidden_by_a_let = "while the outer `v` holds",
+    name_hidden_by_a_local = "while the outer `v` holds its first one")
 for f in keys(REFUSALS)
     @eval @program PORTABLE $f
+end
+# `t` holds the first array of `y`. The portable runtime gives it the second one (snag `cpp-source-reads-c1dc1205`).
+@traceable function rebound_beside_its_tuple(x)
+    y = x .+ 1
+    t = (y, (y = x .* 3; 1.0))
+    t[1][1]
+end
+@kernel rebound_beside_its_tuple_kernel(x::V) = begin
+    result = rebound_beside_its_tuple(x)
 end
 
 const INPUTS = [[2.0, 3.0], [-1.0, 4.0, 8.0, 0.25], [9.0]]
@@ -355,6 +440,8 @@ const INPUTS = [[2.0, 3.0], [-1.0, 4.0, 8.0, 0.25], [9.0]]
     for (name, spec) in PORTABLE
         @test_throws REFUSALS[name] cpp_source(spec; want = :result, runtime = :exceptions)
     end
+    @test_throws "while an earlier value of the same tuple holds" cpp_source(rebound_beside_its_tuple_kernel;
+        want = :result, runtime = :exceptions)
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for the compiled checks"
         return

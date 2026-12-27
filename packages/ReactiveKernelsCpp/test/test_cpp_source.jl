@@ -108,12 +108,12 @@ end
         cpp_source(lazy; want = :y, name = :cpp_lazy),
         cpp_source(halved; want = :y, name = :cpp_halved),
         cpp_source(bool_storage; want = :total, name = :cpp_bool_storage),
+        cpp_source(owned_alias; want = :y, name = :cpp_owned_alias),
     ]
     @test occursin("rk_x_size", sources[1])
     @test occursin("for (", sources[1])
     @test occursin("for (int64_t", sources[3])
     @test occursin("while", cpp_source(halved; want = :y))
-    @test_throws CppEmissionError cpp_source(owned_alias; want = :y)
     @test_throws CppEmissionError cpp_source(borrowed_write; want = :y)
 
     compiler = Sys.which("c++")
@@ -144,6 +144,8 @@ end
                 @test ccall(halfptr, Cdouble, (Cdouble,), 8.0) == 1.0
                 boolptr = Libdl.dlsym(handle, :cpp_bool_storage)
                 @test ccall(boolptr, Int64, (Int64,), 3) == 1
+                # A write through the second name of an array is read through the first.
+                @test ccall(Libdl.dlsym(handle, :cpp_owned_alias), Cdouble, (Int64,), 3) == prepare(owned_alias)(3) == 2.0
                 native = prepare(recurrence; want = :total)
                 native_history = prepare(history; want = :total)
                 native_plate = prepare(plated; want = :total)

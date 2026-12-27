@@ -14,7 +14,7 @@ using ReactiveKernels: cpp_source, cpp_entry, CppEmissionError
 # Every kernel takes a vector `x`, a number `n` and integers `k`, and gives a
 # vector of numbers.
 const BOTH = Pair{Symbol,Any}[]
-const PORTABLE = Pair{Symbol,Any}[]  # the exception runtime refuses a tuple holding an array
+const PORTABLE = Pair{Symbol,Any}[]  # the exception runtime refuses to write an array of a tuple that shares it
 const REFUSED = Pair{Symbol,Any}[]
 macro form(list, name, body)
     esc(quote
@@ -52,7 +52,8 @@ end
 @form BOTH reductions [sum(abs2, (1.0 * n, 2.0)), prod(abs, (-1.0 * n, 2.0)), sum((); init = 1.0 * n),
                        prod((); init = 3.0), sum(abs2, (x[1],); init = 1.0), sum(v -> 2.0 * v, (1.0 * n, 3.0))]
 
-# A tuple of arrays: the portable runtime holds its elements as handles.
+# A tuple of arrays: the portable runtime holds its elements as handles, the
+# exception runtime as copies that are only read.
 @traceable vlengths(args::Vararg{Any,N}) where {N} = sum(length, args; init = 0)
 @traceable function vtotal(args::Vararg{Any,N}) where {N}
     s = 0.0
@@ -63,8 +64,8 @@ end
     end
     s
 end
-@form PORTABLE array_lengths [1.0 * vlengths(x, k, x), 1.0 * vlengths()]
-@form PORTABLE array_loop [vtotal(x, k), vtotal(x), vtotal()]
+@form BOTH array_lengths [1.0 * vlengths(x, k, x), 1.0 * vlengths()]
+@form BOTH array_loop [vtotal(x, k), vtotal(x), vtotal()]
 
 # Bruno's `_vs_combine_times` without its zero fix-up: the arguments merged
 # in sorted order between two buffers, then their adjacent duplicates dropped.
@@ -101,7 +102,7 @@ end
     unique_adjacent(view(sorted, 1:n))
 end
 @form PORTABLE combined combine_sorted(x, 1.0 .* k, [2.0, -1.0, 2.0])
-@form PORTABLE combined_one combine_sorted(x)
+@form BOTH combined_one combine_sorted(x)
 
 # `issorted` in Julia's order (NaN last, -0.0 before 0.0), of a vector or a
 # view; `sizehint!` returns its vector, and a new one stays new to `push!`.
@@ -195,10 +196,6 @@ end
     @testset "refused: $name ($runtime)" for (name, spec) in REFUSED, runtime in (:portable, :exceptions)
         @test_throws CppEmissionError cpp_source(spec; want = :result, name, runtime)
     end
-    @testset "a tuple of arrays in the exception runtime" begin
-        err = try cpp_source(array_lengths; want = :result, name = :array_lengths, runtime = :exceptions) catch e; e end
-        @test err isa CppEmissionError && occursin("tuples containing arrays", sprint(showerror, err))
-    end
 
     # The trailing arguments are a structural tuple, the length of the call;
     # loops over the data stay runtime loops of a size the data sets.
@@ -214,6 +211,8 @@ end
         return
     end
 
+    # Its loop over three arrays swaps two names of arrays before it writes one.
+    @test_throws "writing an array of a tuple" cpp_source(combined; want = :result, name = :combined, runtime = :exceptions)
     @testset "values and errors ($runtime)" for (runtime, forms) in ((:portable, [BOTH; PORTABLE]), (:exceptions, BOTH))
         portable = runtime === :portable
         sources = [cpp_source(spec; want = :result, name, runtime) for (name, spec) in forms]
