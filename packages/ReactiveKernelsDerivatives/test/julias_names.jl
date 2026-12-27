@@ -263,6 +263,86 @@ end
     @test verdict(kernel, plain) === :right
     @test beside_methods(() -> verdict(kernel, plain), m, f, () -> define_inside(m, f, (Float64,), body)) === v
 end
+# A loop keeps the arrays of its passes in the columns of a matrix, and the gradient reads such a column through a `view`. The kernel has a `Vector`
+# there, so a method of the author's for a view does not run in it.
+const IN_LOOPS = ("(x = copy(q); for t in 1:3; x = x .* sin.(x) .+ q; end; sum(x))",
+    "(y = [1.1, 0.4, 0.6]; x = copy(q); for t in 1:2; x = x .* sin.(x) .+ y .^ 2; end; sum(x))",
+    "(A = q * q'; s = 0.0; for j in 1:3; s += sum(sin.(A[:, j])); end; s)", "(x = copy(q); s = 0.0; for t in 1:3; x = x .^ 2 .* q; s += dot(x, q); end; s)")
+const A_VIEW = :(SubArray{Float64,1})
+const SEVENS = :(Base.broadcasted(identity, [7.0, 7.0, 7.0]))
+const FOR_A_VIEW = [
+    ("sum", sum, :(Base.sum(x::$A_VIEW) = 7.0)), ("mapreduce", mapreduce, :(Base.mapreduce(f, op, x::$A_VIEW; dims = :, kw...) = 7.0)),
+    ("getindex", getindex, :(Base.getindex(x::$A_VIEW, i::Int) = 7.0)), ("length", length, :(Base.length(x::$A_VIEW) = 1)),
+    ("dot", dot, :(LinearAlgebra.dot(x::$A_VIEW, y::Vector{Float64}) = 7.0)), ("dot with it behind", dot, :(LinearAlgebra.dot(x::Vector{Float64}, y::$A_VIEW) = 7.0)),
+    ("a type left open", sum, :(Base.sum(x::SubArray{T}) where {T<:Real} = 7.0)), ("behind an open one", dot, :(LinearAlgebra.dot(x, y::$A_VIEW) = 7.0)), ("the style of the dots", Base.BroadcastStyle, :(Base.BroadcastStyle(::Type{<:$A_VIEW}) = Base.Broadcast.ArrayConflict()))]
+# Beside most of these Julia compiles much of its own code anew, which takes up to a minute: one line for each of them.
+const BESIDE_ONE_LINE = [
+    (IN_LOOPS[1], "among several", sum, :(Base.sum(xs::Union{$A_VIEW,Tuple{}}...) = 7.0)),
+    ("(X = q * q'; s = 0.0; for t in 1:2; X = X .* 0.5 .+ q * q'; s += dot(X, X); end; s)", "dot of a matrix", dot, :(LinearAlgebra.dot(x::SubArray{Float64,2}, y::AbstractMatrix{Float64}) = 7.0)),
+    (IN_LOOPS[1], "the dots of `sin`", Base.broadcasted, :(Base.broadcasted(::typeof(sin), x::$A_VIEW) = $SEVENS)), (IN_LOOPS[1], "the dots of `cos`", Base.broadcasted, :(Base.broadcasted(::typeof(cos), x::$A_VIEW) = $SEVENS)),
+    (IN_LOOPS[2], "the dots of `abs2`", Base.broadcasted, :(Base.broadcasted(::typeof(abs2), x::$A_VIEW) = $SEVENS)),
+    (IN_LOOPS[1], "the dots of `*` with it behind", Base.broadcasted, :(Base.broadcasted(::typeof(*), y::Union{Vector{Float64},Number,Base.Broadcast.Broadcasted}, x::$A_VIEW) = $SEVENS))]
+@testset "a method for a view does not run where the kernel has a column of its own, $what: $line" for (line, what, f, method) in [vec([(line, row...) for line in IN_LOOPS, row in FOR_A_VIEW]); BESIDE_ONE_LINE]
+    m = a_module()
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    @test beside_methods(() -> verdict(kernel, plain), m, f, () -> Core.eval(m, method)) === :right
+end
+@testset "a column is read through a view where no method can get it: $line" for line in IN_LOOPS
+    m = a_module()
+    kernel, _ = a_kernel(m, line)
+    has_a_view() = occursin(r"\bview\(", string(late(code_expr, gradient_of(kernel))))
+    @test has_a_view()
+    Core.eval(m, :(struct Mine; a::Float64; end))
+    # For any array, but beside an object of the author's: asked about with the kernel's own arrays.
+    @test beside_methods(has_a_view, m, *, () -> Core.eval(m, :(Base.:*(a::Mine, x::AbstractVector{Float64}) = a.a .* x)))
+    @test !beside_methods(has_a_view, m, sum, () -> Core.eval(m, :(Base.sum(x::$A_VIEW) = 7.0)))
+end
+# The kernel has none of the arrays below: a loop's vectors or matrices side by side, and the slopes of single entries. Without the refusal the first
+# `setindex!` gave 11.63 for 3.46 and the slopes [-4.48, 17.02, -13.81] for [1.34, 5.41, -0.81], the `getindex` of one entry the slopes [38.96, 42.48, 17.60]
+# for [2.81, 5.81, -3.55], and in `READS_A_PART`, with a matrix `A` as the input, 7.3 for 0.3 as the slope of each entry.
+const CARRIES_MATRICES = "(X = q * q'; for t in 1:2; X = X .* 0.5 .+ q * q'; end; X[1, 2] * X[2, 3])"
+const READS_A_PART = ("(A = q * q'; s = 0.0; for j in 1:2; s += dot(view(A, :, j), [0.3, 0.6, 0.9]); end; s)", "(A = q * q'; dot(view(A, :, 1), [0.3, 0.6, 0.9]))")
+const ONE_ENTRY = :(Base.getindex(A::Matrix{Float64}, i::Int, j::Int) = 7.0)
+const FOR_THE_GRADIENTS_OWN = [
+    ("(x = copy(q); for t in 1:3; x = x .* sin.(x) .+ q; end; dot(x, q))", setindex!, :(Base.setindex!(A::Matrix{Float64}, x::Vector{Float64}, ::Colon, j::Int) = (foreach(i -> A[i, j] = 2 * x[i], eachindex(x)); A))),
+    (IN_LOOPS[1], getindex, :(Base.getindex(A::Matrix{Float64}, ::Colon, j::Int) = fill(7.0, size(A, 1)))),
+    # This loop carries a number, and the gradient keeps the vectors that its passes make.
+    ("(s = 0.5; for t in 1:3; s = sum(sin.(q .* s)); end; s)", getindex, :(Base.getindex(A::Matrix{Float64}, ::Colon, j::Int) = fill(7.0, size(A, 1)))),
+    (IN_LOOPS[1], getindex, ONE_ENTRY), (IN_LOOPS[1], size, :(Base.size(A::Matrix{Float64}, d::Int) = 1)),
+    (CARRIES_MATRICES, setindex!, :(Base.setindex!(A::Array{Float64,3}, X::Matrix{Float64}, ::Colon, ::Colon, k::Int) = (foreach(i -> A[i, 1, k] = 7.0, axes(X, 1)); A))),
+    (CARRIES_MATRICES, getindex, :(Base.getindex(A::SubArray{Float64,2,Array{Float64,3}}, k::Int) = 7.0)),
+    [(line, getindex, ONE_ENTRY) for line in READS_A_PART]...,
+    (READS_A_PART[1], setindex!, :(Base.setindex!(A::Matrix{Float64}, v::Float64, i::Int, j::Int) = (unsafe_store!(pointer(A), 2v, i + (j - 1) * size(A, 1)); A)))]
+@testset "a method for an array that only the gradient has is refused, $f: $line" for (line, f, method) in FOR_THE_GRADIENTS_OWN
+    m = a_module()
+    kernel, plain = a_kernel(m, line)
+    @test verdict(kernel, plain) === :right
+    # Not one for whole numbers.
+    @test beside_methods(() -> verdict(kernel, plain), m, getindex, () -> Core.eval(m, :(Base.getindex(A::Matrix{Int8}, ::Colon, j::Int) = Int8[]))) === :right
+    beside_methods(m, f, () -> Core.eval(m, method)) do
+        @test verdict(kernel, plain) === :refused
+        @test_throws Regex(string("you have a method for `", nameof(f), "`.* makes such an array for itself"), "s") gradient_of(kernel)
+    end
+end
+# With `Float32`: Julia itself does not get by with another `getindex` for a `Vector{Float64}`. Without the refusal the
+# slope of the first line was 164.01 for 3.04 beside this one: the gradient reads there the numbers that it has kept of each pass.
+# Such a method makes Julia compile most of its own code anew, so each of the three places has one line.
+const GETS_SEVEN = :(Base.getindex(x::Vector{Float32}, i::Int) = 7f0)
+@testset "the same for a `Vector{Float32}`, $f: $line" for (T, x, line, f, method) in ((:Float32, 0.3f0, "(s = 0.5f0; for t in 1:3; s = s * sin(s) + q; end; s)", getindex, GETS_SEVEN),
+        (:(Vector{Float32}), Float32[0.3, 0.6, 0.9], "dot(view(q, 1:2), Float32[2, 3])", getindex, GETS_SEVEN),
+        (:(Vector{Float32}), Float32[0.3, 0.6, 0.9], "(s = 0f0; for j in 1:2; s += dot(view(q, j:j+1), Float32[2, 3]); end; s)", setindex!,
+            :(Base.setindex!(x::Vector{Float32}, v::Float32, i::Int) = (unsafe_store!(pointer(x), 2v, i); x))))
+    m = a_module()
+    kernel, plain = Core.eval(m, Meta.parse("@kernel row(q::$T) = begin; lp::Float32 = $line; end")), Core.eval(m, Meta.parse("q -> $line"))
+    value, slope = late(late(prepare, gradient_of(kernel)), copy(x))
+    # The line is asked for its slopes with twice the digits.
+    exact = Float64.(x)
+    along(by) = late(plain, x isa Number ? exact + by : exact .+ by)
+    @test value ≈ late(plain, copy(x))
+    @test sum(slope) ≈ (along(1e-5) - along(-1e-5)) / 2e-5 rtol = 1e-5
+    @test_throws "you have a method for `$(nameof(f))` of a `Vector{Float32}`" beside_methods(() -> gradient_of(kernel), m, f, () -> Core.eval(m, method))
+end
 # Beside a method for the first, each of the others gives something else in Julia. All of them have a rule for their slope.
 const RUNS_ANOTHER = [cosh => ("sech(q[1])",), sinh => ("csch(q[1])",), tanh => ("coth(q[1])",), acosh => ("asech(q[1])",), asinh => ("acsch(q[1])",), atanh => ("acoth(q[1] + 1)",),
     asin => ("acsc(q[1] + 1)", "asind(q[1])", "acscd(q[1] + 1)"), acos => ("asec(q[1] + 1)", "acosd(q[1])", "asecd(q[1] + 1)"), atan => ("acot(q[1])", "atand(q[1])", "acotd(q[1])"),

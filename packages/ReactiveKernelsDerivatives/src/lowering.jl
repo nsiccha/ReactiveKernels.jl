@@ -351,8 +351,11 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         x isa Parts && is_active(b, x) && return sum_over_parts!(b, g, gref, x)
         !is_active(b, x) && !is_array(T) && !is_number(T) && return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
         # Julia calls `f` for each entry, also of a range whose `f.(x)` is a range.
-        x = only(entries_of_ranges!(b, g, Any[x], Type[T]))
-        return write_instead!(b, sum, for_a_sum!(b, apply!(b, g, gref, Any[x], true)))
+        entries = apply!(b, g, gref, entries_of_ranges!(b, g, Any[x], Type[T]), true)
+        # `abs2.(S)` of a `Symmetric` is a `Matrix`, for which the author can have a `mapreduce` that Julia's `sum(abs2, S)` does not run. Over data that call stays.
+        !is_active(b, x) && (own_fold(b, sum, typeof(identity), entries) !== nothing || has_an_own_way(b, sum, typeof(identity), Any[atom_type(b, entries)])) &&
+            return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
+        return write_instead!(b, sum, for_a_sum!(b, entries))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)

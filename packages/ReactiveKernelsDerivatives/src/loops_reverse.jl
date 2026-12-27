@@ -69,6 +69,7 @@ function shadow_name!(b::Builder, shadows::Shadows, x::Symbol)
     T <: Union{StridedArray,SubArray{<:Number,<:Any,<:Array}} || is_structured(T) || refuse("a loop that reads entries of a ", T)
     name = shadows.names[x] = fresh!(b, string(x, "_bar"))
     b.types[name] = is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}
+    refuse_own_entries(b, b.types[name], FOR_SLOPES)
     shaped_like!(b, name, x)
     # Its columns too are written before they are read.
     is_columns(b, x) && (b.definitions[name] = b.definitions[x])

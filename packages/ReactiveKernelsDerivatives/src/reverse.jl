@@ -31,6 +31,7 @@ function give_entry!(w::Sweep, x, c, index::Vector{Any})
     T = atom_type(w.b, x)
     column = is_array(T) && length(index) == ndims(T) ? column_of(w.b, x) : nothing
     column === nothing || return give_entry!(w, column[1], c, Any[index; column[2]])
+    is_array(T) && refuse_own_entries(w.b, is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}, FOR_SLOPES)
     if is_shadowed(w, x)
         one = all(i -> atom_type(w.b, i) <: Integer, index)
         push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))

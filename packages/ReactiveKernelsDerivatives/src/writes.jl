@@ -710,6 +710,23 @@ function refuse_an_own_method(b::Builder, f, types)
     runs_an_own_method(b, f, types) || return
     refuse("the gradient writes this as a call of `", nameof(f), "`, for which you have a method. Julia need not run that here")
 end
+"""
+Refuse a gradient that makes an array of the type `T` for itself, `made_for` something, where the author has a method for one of
+`calls`, which it runs on that array. The kernel has no such array, or does not make that call.
+"""
+refuse_own_calls(b::Builder, T, calls, made_for) = for (f, types) in calls
+    runs_an_own_method(b, f, Any[T; types]) || continue
+    refuse("you have a method for `", nameof(f), "` of a `", T, "`. The gradient makes such an array for itself, ", made_for, ", and would run your method, which the kernel does not do there")
+end
+"The same for what reads, writes and counts the single entries of such an array."
+function refuse_own_entries(b::Builder, T, made_for)
+    E, n = eltype(T), ndims(T)
+    refuse_own_calls(b, T, ((getindex, Any[Int]), (setindex!, Any[E, Int]), (length, Any[]), (size, Any[]), (size, Any[Int]), (axes, Any[])), made_for)
+    n == 1 || refuse_own_calls(b, T, ((getindex, Any[Int for _ in 1:n]), (setindex!, Any[E; [Int for _ in 1:n]])), made_for)
+    # `add_at!` writes into a view of one of the matrices.
+    n == 3 && refuse_own_entries(b, Base.promote_op(view, T, Colon, Colon, Int), made_for)
+end
+const FOR_SLOPES = "for the slopes of the entries that are read"
 # With these the package works out what it writes, and its functions what they give: `0.5` would stand as `0` with an `isinteger` that is always true.
 const OF_THE_WRITER = Any[abs, inv, one, oneunit, zero, float, isnan, isinf, isfinite, isinteger, iszero, isone, max, min, ==, !=, <, <=, >, >=, ifelse, +, -, *, /]
 # Julia's functions of numbers call these, some of the above and each other (`functions_with_rules`): `cosh` runs `exp`, `sech` runs `cosh`, and
@@ -817,6 +834,9 @@ end
 function write_instead!(b::Builder, f, args...)
     any(a -> never(b, a), args) && refuse("an operand of `", nameof(f), "` always throws")
     refuse_an_own_method(b, f, Any[atom_type(b, a) for a in args])
+    # `call!` takes a `sum` of data for one that the author wrote.
+    f in (sum, maximum, minimum) && length(args) == 1 && refuse_an_own_fold(b, f, typeof(identity), only(args))
+    f in ADDING_UP && length(args) == 1 && refuse_an_own_way(b, f, typeof(identity), Any[atom_type(b, only(args))])
     write_asked!(b, f, args...)
 end
 """

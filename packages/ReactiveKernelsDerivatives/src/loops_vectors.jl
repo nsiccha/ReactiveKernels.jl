@@ -11,7 +11,22 @@ knows that name.
 """
 columns(T, n, count) = zeros(T, n, count)
 columns(T, n, m, count) = zeros(T, n, m, count)
-write!(b::Builder, f::typeof(columns), args...; kw...) = call!(b, f, GlobalRef(Base, :zeros), Any[args...]; kw...)
+function write!(b::Builder, f::typeof(columns), args...; kw...)
+    name = call!(b, f, GlobalRef(Base, :zeros), Any[args...]; kw...)
+    refuse_own_columns(b, b.types[name])
+    name
+end
+"""
+Refuse a loop that would keep its vectors, or its matrices, in the array type `T`, where the author has a method for what reads or
+writes one of them there. The kernel has no such array and does not run that method.
+"""
+function refuse_own_columns(b::Builder, T)
+    E, n = eltype(T), ndims(T)
+    place = Any[(Colon for _ in 2:n)...; Int]
+    keeps = string("for a loop or a scan with ", n == 2 ? "vectors" : "matrices", ", whose passes it keeps side by side there")
+    refuse_own_calls(b, T, ((getindex, place), (setindex!, Any[AbstractArray{E,n - 1}; place])), keeps)
+    refuse_own_entries(b, T, keeps)
+end
 
 const ALL_ROWS = GlobalRef(Base, :(:))
 is_columns(b::Builder, m) = m isa Symbol && (d = get(b.definitions, m, nothing); d isa Statement && d.f === columns)
@@ -223,9 +238,15 @@ function handed(x::Expr)
     adds = f isa GlobalRef && f.mod === @__MODULE__() && f.name in (:add_in_order!, :add_all!, :add_at!)
     reduce(vcat, map(handed, adds ? x.args[2:2] : x.args[2:end]); init = Symbol[])
 end
+or_a_view(T) = T <: Array ? Union{T,SubArray{eltype(T),ndims(T)}} : T
+# `own_way_for` asks about the functions of `Base`, and this about one of a library, such as `dot`.
+gets_no_own_view(b::Builder, s::Statement) = may_be_julias(Core.Typeof(s.f)) || !runs_an_own_method(b, s.f, Any[or_a_view(atom_type(b, a)) for a in s.args])
 """
 Read a column of a matrix through a `view` where no other name gets hold of it and nothing
 writes into it from then on: a copy would cost as much as the step that reads it.
+
+The steps were checked for methods of the author's with the copy, which the kernel has too. Where a method can
+get the view, the copy stays.
 """
 function read_in_place!(b::Builder, steps, results)
     stored = stored_arrays(steps)
@@ -235,7 +256,7 @@ function read_in_place!(b::Builder, steps, results)
     also!(list) = union!(handed_on, Symbol[a for a in list if a isa Symbol])
     each_step(steps) do s
         if s isa Statement
-            s.dotted || only_reads(s.f) && does_as_named(b, s) || also!(s.f in (with_one_size, with_rows_of, with_columns_of) ? s.args[1:1] : s.args)
+            s.dotted || only_reads(s.f) && does_as_named(b, s) && gets_no_own_view(b, s) || also!(s.f in (with_one_size, with_rows_of, with_columns_of) ? s.args[1:1] : s.args)
         elseif s isa Written
             union!(handed_on, handed(s.expression))
         elseif s isa Loop
@@ -256,7 +277,8 @@ function read_in_place!(b::Builder, steps, results)
                 steps[k] = Statement(s.name, abs2, GlobalRef(Base, :abs2), s.args[1:1], true)
             end
             s isa Statement && s.f === getindex && any(a -> atom_type(b, a) === Colon, s.args) && rests(s.args[1]) && !(s.name in handed_on) &&
-                !runs_an_own_method(b, view, Any[atom_type(b, a) for a in s.args]) && (steps[k] = Statement(s.name, view, GlobalRef(Base, :view), s.args, false))
+                !runs_an_own_method(b, view, Any[atom_type(b, a) for a in s.args]) && own_way_for(b, Base.promote_op(view, (atom_type(b, a) for a in s.args)...), b.types[s.name]) === nothing &&
+                (steps[k] = Statement(s.name, view, GlobalRef(Base, :view), s.args, false))
             s isa Loop && views!(s.body.steps, true)
             s isa Choice && (views!(s.yes.steps, inside); views!(s.no.steps, inside))
         end

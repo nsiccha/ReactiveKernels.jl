@@ -190,6 +190,20 @@
   `copyto!` or dots of your own for it, as for a number type or an array type of yours. `x .+= v` with
   a `+` of yours follows that. No step takes the slope of Julia's `+` or `*` where yours runs, as in
   `sum((q[1], v))`. A method of yours for a `Broadcasted{<:Any,<:Any,typeof(f)}` was not seen.
+- The gradient makes arrays for itself that your kernel does not have: for the slopes of single entries, for the
+  numbers that the passes of a loop make, and, in a loop or a scan with vectors or matrices, one array with those
+  of all passes. It is refused where you have a method for `getindex`, `setindex!`, `length`, `size` or `axes` that such
+  an array would come to, as `Base.getindex(::Matrix{Float64}, ::Int, ::Int)`. It reads a column of such a matrix through a
+  view, and where you have a method for one of Julia's functions that can get such a view, it copies the column in
+  each pass instead, which takes memory.
+- **Limit:** a method of yours for one of Julia's functions, such as one for `Vector{Float64}`, is looked for in the steps
+  of your kernel, in the calls that the gradient writes in place of them, and in what reads, writes and sizes the
+  arrays above. It is not looked for in the rest of the gradient's own work, nor where the gradient writes one of
+  these calls over data in another form: `cholesky(K)` as that of `Symmetric(K)`, `logdet(cholesky(Diagonal(d)))` as a sum
+  of logarithms, `sum(S; dims = 1)` of a symmetric matrix or a triangle as that of a plain matrix, `view(K, :, 1)[2]` as
+  `K[2, 1]`, `zero(y)` and `similar(y)` as `zeros`, `y[rows]` in a loop as one entry after the other, and `Matrix{Float64}(S)`.
+  There your method can still run where your kernel does not run it, or the other way round, and the value or the slope can
+  then be wrong without an error.
 - A method of yours for a function that only Julia's own code calls inside of a `sum`, a `maximum`,
   a `minimum`, a dot, a loop over a `zip` or an `enumerate`, or one of these over an axis, such as
   `Base._mapreduce(::typeof(half), …)` for `sum(half, q)`, is refused in most places where the call
@@ -419,6 +433,10 @@
 - Such a function can also be called in the cell of a plate, take keyword arguments
   (`f(x; by = s)`), and make a law itself, as in `normal(; m, s).logpdf(x)`. Keyword
   arguments of Julia's own functions and with a dot are refused by name.
+- On Julia 1.12 and later a function that multiplies the log densities of all rows by an array,
+  `weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))`, is refused for now, with a message that says it writes into an
+  array. Taken are `sum(normal(m, s).logpdf.(y))` in a function, the weighted sum in the kernel itself, and
+  `sum(w .* row.(y, m, s))` with a function for one row, `row(y, m, s) = normal(m, s).logpdf(y)`.
 - On Julia 1.10 and 1.11 a call with dots, and a `sum(f, x)`, can be refused in a session in
   which `f` had a result of unknown type before and was changed since. A new session takes it.
 - A loop can call a function that has a loop itself. If a gradient computes a power

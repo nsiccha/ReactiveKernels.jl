@@ -252,6 +252,29 @@ function way_among(ways, f, g, types, inner)
     end
     nothing
 end
+"""
+A method of the author's for one of Julia's functions that can get a `V`, which the gradient has where the kernel has a `T`, or
+`nothing`. Whichever function it is for: the steps were asked about with a `T`, and Julia's own code hands a `V` on to others.
+"""
+function own_way_for(b::Builder, V, T)
+    known, own = answers(b), own_roots(b)
+    is_open(P) = P === Any || P isa TypeVar && P.ub === Any || P isa Core.TypeofVararg && (!isdefined(P, :T) || is_open(P.T))
+    # What a method says of an argument. In `f(::Type{P})` it is `P`, and what is left open in `P{T} where {T}` can be anything.
+    said(P) = (U = Base.unwrap_unionall(P); U isa DataType && U <: Type && !isempty(U.parameters) ? first(U.parameters) : P)
+    widest(N) = !Base.has_free_typevars(N) ? N : (U = Base.unwrap_unionall(N); U isa DataType ? U.name.wrapper : Any)
+    meets(N, X) = N !== Any && typeintersect(widest(N), X) !== Union{}
+    get!(known.of_a_call, (own_way_for, V, T)) do
+        for (root, m) in task_local_storage(:own_ways).methods
+            called, given... = Base.unwrap_unionall(m.sig).parameters
+            root in own && any(F -> F isa DataType && may_be_julias(F), called_types(called)) || continue
+            named = mapreduce(P -> named_in(said(P)), vcat, given; init = Any[])
+            # One for an object of the author's and any array, such as `*(::Mine, ::AbstractVector)`, was asked about with the `T`.
+            theirs = any(is_read, named)
+            (any(N -> meets(N, V) && !(theirs && meets(N, T)), named) || !theirs && any(is_open, given)) && is_in_use(m) && return OwnWay(nothing, m, false)
+        end
+        nothing
+    end
+end
 name_of(way::OwnWay) = way.f === nothing ? string(name_of_type(Base.unwrap_unionall(way.method.sig).parameters[1])) : string(nameof(way.f))
 "Refuse `f(g, xs...)`, as `own_way` has it, where Julia may run a method of the author's."
 function refuse_an_own_way(b::Builder, f, g, types)
