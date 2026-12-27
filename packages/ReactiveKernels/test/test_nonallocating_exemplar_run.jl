@@ -43,6 +43,13 @@ end
 @kernel branches(x::Vector{Float64}, y::Vector{Float64}, flag::Float64) = begin
     total::Float64 = flag > 0 ? sum(abs2.(counted(y) .* x[1])) : sum(shifted(y, x[2]))
 end
+# Distinct broadcast functions make the two sizing loops identifiable.
+leftcell(v, s) = v + s
+rightcell(v, s) = tanh(v - s)
+@kernel choices(x::Vector{Float64}, y::Vector{Float64}, flag::Float64) = begin
+    v = flag > 0 ? leftcell.(y, x[1]) : rightcell.(y, x[2])
+    total::Float64 = sum(abs2.(v)) + sum(v)
+end
 @kernel logarithms(x::Vector{Float64}, y::Vector{Float64}) = begin
     a = x[1] .* y
     b = log.(a)
@@ -94,19 +101,45 @@ er_differs(a::ER_EXT._NestedPlateCache, b::ER_EXT._NestedPlateCache, at = "") =
                                          (b.result, b.tables, b.shapes), at * " plate") : (at, a, b)
 er_slots(k) = getfield(k, :caches)
 
-# Whether native code exists for a method of `f` on a step that names `op`.
-function er_compiled(f, op)
+# The specializations of `f` with native code. Inference alone also leaves
+# entries in `Base.specializations`.
+function er_native(f)
+    found = Set{Core.MethodInstance}()
     for m in methods(f), mi in Base.specializations(m)
         mi === nothing && continue
-        occursin(string(nameof(op)), string(mi.specTypes)) && isdefined(mi, :cache) || continue
+        isdefined(mi, :cache) || continue
         code = mi.cache
         while true
-            code.invoke == C_NULL || return true
+            if code.invoke != C_NULL
+                push!(found, mi)
+                break
+            end
             isdefined(code, :next) || break
             code = code.next
         end
     end
-    false
+    found
+end
+er_compiled(f, op) = any(mi -> occursin(string(nameof(op)), string(mi.specTypes)), er_native(f))
+
+# Run before the other tests so no earlier run has compiled this renewal.
+@testset "renewing at another plate length reuses the sizing code" begin
+    have = (:x, :y)
+    args = (ER_X, ER_Y)
+    k = ER_RK._ad_na_ordered(er_prepare(ER.scalar_cells, have, args))
+    # Preparation asks for a record. A renewal uses the same body without it.
+    ER_RK._ad_exemplar_run!(k, args, ER_RK._PRPlateRecord())
+    sizing = ER_RK._ADExemplarRun
+    before = er_native(sizing.run)
+    steps = er_native(sizing.fresh!)
+    @test !isempty(before)
+    longer = (ER_X, repeat(ER_Y, 3))
+    ER_RK._ad_exemplar_run!(k, longer)
+    @test er_native(sizing.run) == before
+    @test er_native(sizing.fresh!) == steps
+    called = ER_RK._ad_na_ordered(er_prepare(ER.scalar_cells, have, longer))
+    called(longer...)
+    @test er_differs(er_slots(k), er_slots(called)) === nothing
 end
 
 @testset "an exemplar run leaves what a first call leaves, inputs $have" for
@@ -130,6 +163,21 @@ end
     @test ER.EVALUATED[] == 0
     ER_RK._ad_exemplar_run!(ER_RK._ad_na_ordered(k), (ER_X, ER_Y, 1.0))
     @test ER.EVALUATED[] == 1
+end
+
+@testset "only a reached arm compiles its sizing loop" begin
+    args = (ER_X, ER_Y, 1.0)
+    k = ER_RK._ad_na_ordered(er_prepare(ER.choices, (:x, :y, :flag), args))
+    fresh! = ER_RK._ADExemplarRun.fresh!
+    ER_RK._ad_exemplar_run!(k, args)
+    @test er_compiled(fresh!, ER.leftcell)
+    @test !er_compiled(fresh!, ER.rightcell)
+    ER_RK._ad_exemplar_run!(k, (ER_X, ER_Y, -1.0))
+    @test er_compiled(fresh!, ER.rightcell)
+    called = ER_RK._ad_na_ordered(er_prepare(ER.choices, (:x, :y, :flag), args))
+    called(args...)
+    called(ER_X, ER_Y, -1.0)
+    @test er_differs(er_slots(k), er_slots(called)) === nothing
 end
 
 @testset "a filled slot takes a new result" begin
