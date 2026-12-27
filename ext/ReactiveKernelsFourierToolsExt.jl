@@ -46,20 +46,4 @@ function RK._czt_plan_type(types)
     Core.Compiler.return_type(FT.CZTVectorPlan, Tuple{types[1:5]...,F,I})
 end
 
-# The same functions in `jax_source`.
-function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(isapprox), args::Vector{RK._PyVal})
-    length(args) == 2 && all(a -> a.T isa Type && a.T <: AbstractFloat, args) ||
-        return RK._jax_traceable_or_lowered(ctx, isapprox, args)
-    R = promote_type((a.T for a in args)...)
-    RK._jax_call(ctx, RK._czt_isapprox, [args; RK._jax_literal(sqrt(eps(R)))])
-end
-RK._jax_function_call(ctx::RK._JaxContext, ::typeof(FT._czt_backend_plans), args::Vector{RK._PyVal}) =
-    RK._jax_record_value([RK._jax_literal(nothing), RK._jax_literal(nothing)], Tuple{Nothing,Nothing})
-RK._jax_function_call(ctx::RK._JaxContext, ::typeof(FT._czt_fft), args::Vector{RK._PyVal}) =
-    RK._jax_function_call(ctx, AbstractFFTs.fft, args[1:1])
-RK._jax_function_call(ctx::RK._JaxContext, ::typeof(FT._czt_ifft), args::Vector{RK._PyVal}) =
-    RK._jax_function_call(ctx, AbstractFFTs.ifft, args[1:1])
-RK._jax_call_positional(ctx::RK._JaxContext, ::Type{FT.CZTVectorPlan}, args::Vector{RK._PyVal}) =
-    RK._jax_record_value(args, RK._czt_plan_type(Any[a.T for a in args]))
-
 end

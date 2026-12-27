@@ -140,7 +140,7 @@ end
     end
 end
 
-include(joinpath(@__DIR__, "../../../test/jax_python.jl"))
+include(joinpath(@__DIR__, "../../ReactiveKernelsJAX/test/jax_python.jl"))
 
 @testset "NB2 real count plates in JAX" begin
     source = jax_source(total_density; want = :total)

@@ -4,7 +4,7 @@ module JAXPlatePartitionTests
 using ReactiveKernels, ReactiveKernelsCpp, Test
 import Enzyme
 using DifferentiationInterface: AutoEnzyme
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 include("plate_partition_cases.jl")
 
 const SLOPE = ad_value_and_gradient_kernel(both, AutoEnzyme(); active = :q, want = :total)

@@ -1,18 +1,19 @@
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsPPL, Random
 using Test     # `jax_python.jl` records what it skips
 length(ARGS) == 1 || error("usage: emit.jl OUTPUT_DIRECTORY")
 const OUTPUT = abspath(only(ARGS))
 mkpath(OUTPUT)
-isdefined(@__MODULE__, :rk_jax_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
+isdefined(@__MODULE__, :rk_jax_evaluate) || include(joinpath(pkgdir(ReactiveKernels), "packages", "ReactiveKernelsJAX", "test", "jax_python.jl"))
 const RK = ReactiveKernels
 const BASELINE = Ref(false)
 const SOURCES = Dict{String,String}()
 # Diagnostic baseline: ordinary AD of the exact same value-only recurrence.
 # This dispatch exists only in this benchmark process.
-function RK._jax_call_positional(ctx::RK._JaxContext,
-        rule::typeof(RK._rk_beta_inc_cf), args::Vector{RK._PyVal})
-    BASELINE[] ? RK._jax_traceable_call(ctx, RK._beta_cf_value, args) :
-                 RK._jax_scalar_rule(ctx, rule, args)
+function ReactiveKernelsJAX.translate_positional(ctx::ReactiveKernelsJAX.Context,
+        rule::typeof(RK._rk_beta_inc_cf), args::Vector{ReactiveKernelsJAX.Operand})
+    BASELINE[] ? ReactiveKernelsJAX._jax_traceable_call(ctx, RK._beta_cf_value, args) :
+                 ReactiveKernelsJAX._jax_scalar_rule(ctx, rule, args)
 end
 const TOY = @rkppl begin
     mu ~ Normal(0, prior_scale)

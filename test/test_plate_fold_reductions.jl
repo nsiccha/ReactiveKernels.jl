@@ -5,7 +5,7 @@ using LinearAlgebra: dot
 using Statistics: mean
 using LogExpFunctions: logsumexp
 const RK = ReactiveKernels
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 include("prepared_structure.jl")
 const summation = sum
 const plus = +

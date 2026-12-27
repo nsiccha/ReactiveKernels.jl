@@ -1,10 +1,10 @@
 # Consumer reproduction for snag export-an-explic-afc96e70. Run in an
 # environment containing this RK checkout, its nested RKPPL, BRM and Enzyme,
 # with RK_JAX_PYTHON pointing to Python/JAX.
-# The permanent compiler regression is test/test_jax_flat_provenance.jl.
+# The permanent compiler regression is packages/ReactiveKernelsJAX/test/test_jax_flat_provenance.jl.
 using BayesianRegressionModels, ReactiveKernels, ReactiveKernelsPPL
 using Enzyme, Test
-include(joinpath(@__DIR__, "..", "test", "jax_python.jl"))
+include(joinpath(@__DIR__, "..", "packages", "ReactiveKernelsJAX", "test", "jax_python.jl"))
 
 bare(d) = @brm d begin
     mu ~ 1 + x

@@ -5,7 +5,7 @@
 0.2.308 and later). This module runs on a released JAX:
 
 ```@example requirements
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 
 @kernel scaled_square(s::Float64, x::Vector{Float64}) = begin
     lp = -0.5 * s * sum(abs2, x)

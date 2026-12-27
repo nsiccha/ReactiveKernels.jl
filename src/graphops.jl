@@ -1,5 +1,9 @@
 # Graph composition and preparation caching (gist §13, §17).
 
+# A copy for emission passes that replace recipes. Producer lists stay read-only.
+_emission_graph_copy(g::Graph) = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
+                                       g.version, nothing, copy(g.checks))
+
 # Composition joins equivalence classes, not directed alias dictionaries:
 # two valid fragments can choose opposite representatives of the same class.
 # Compress paths iteratively while joining so those choices cannot create a

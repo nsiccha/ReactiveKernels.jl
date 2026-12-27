@@ -15,7 +15,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 import SpecialFunctions, Enzyme
 include("cpp_test_helpers.jl")
 
-isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+isdefined(@__MODULE__, :rk_jax_available) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 # log(besselix(nu, x)) and its x-derivative `nu/x + I_(nu+1)(x)/I_nu(x) - 1`,
 # independently, by the power series in 512-bit arithmetic (DLMF 10.25.2).

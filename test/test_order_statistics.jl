@@ -7,7 +7,7 @@ using ReactiveKernels, ReactiveKernelsCpp
 using Libdl
 using Statistics
 using Test
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel ordered(x::Vector{Float64}) = begin
     y = x .* 2.0

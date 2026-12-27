@@ -1,5 +1,5 @@
 using ReactiveKernels, Test
-isdefined(@__MODULE__, :rk_jax_evaluate) || include("jax_python.jl")
+isdefined(@__MODULE__, :rk_jax_evaluate) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 module GammaIncompleteRuleTests
 

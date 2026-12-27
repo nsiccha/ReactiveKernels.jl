@@ -1,7 +1,7 @@
 # What the tests that run printed procedures in JAX share: the Python to run,
 # the case functions in Python, Julia values as Python text, and one run of a
 # module. Include this file after `procedure_cases.jl` in a test module that
-# has `using ReactiveKernels.Procedures` and `using ReactiveKernels.ProceduresJAX`.
+# has `using ReactiveKernels.Procedures` and `using ReactiveKernelsJAX.ProceduresJAX`.
 #
 # `RK_JAX_PYTHON` names a Python with `jax` installed (a path, or a command on
 # `PATH`).

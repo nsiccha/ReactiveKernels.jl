@@ -7,7 +7,7 @@
 This descent asks for a slope before its loop and in it. `cut_at` makes a method that returns the arguments of the call and is entered again with its results.
 
 ```@example drivers
-using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernelsJS
+using ReactiveKernels, ReactiveKernels.Procedures, ReactiveKernelsJS, ReactiveKernelsJAX
 
 @kernel moved(x::Vector{Float64}, v::Vector{Float64}, h::Float64) = begin
     y = x .+ h .* v

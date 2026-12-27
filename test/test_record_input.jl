@@ -9,7 +9,7 @@ module RecordInputTests
 # a hand-written kernel would make. The compiled C++ check needs a C++17
 # compiler, the JAX check `RK_JAX_PYTHON` (`jax_python.jl`).
 using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Test, Libdl
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel ri_model(q::Vector{Float64}, scale::Float64, weights::Vector{Float64}, n::Int64) = begin
     lp = begin

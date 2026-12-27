@@ -67,7 +67,7 @@ function _pass_position(p::Procedures.Procedure, s::Procedures.Repeat, facts)
         all(t -> t.index === s.index, steps) && continue
         # What `jax.vmap` can write: one slice of an array for each pass.
         adds = any(t -> t isa Procedures.ReplaceSlice && t.add, steps)
-        ProceduresJAX._after_replacing((parts...) -> _in_order("a pass ", parts...), n, s.body, ProceduresJAX.NOT_YET, adds)
+        Procedures._after_replacing((parts...) -> _in_order("a pass ", parts...), n, s.body, Procedures.NOT_YET, adds)
         all(t -> t isa Procedures.ReplaceSlice && t.add, steps) && continue
         at = unique(t.index for t in steps)
         length(at) == 1 || _in_order("a pass touches `", n, "` at `", at[1], "` and at `", at[2], "`")

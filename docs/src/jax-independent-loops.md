@@ -7,7 +7,7 @@ A `for` loop that only fills its own entries of new arrays becomes one
 this holds for a loop over an array's length as well as for a padded row's:
 
 ```@example independent_loops
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 
 @traceable function noisy(seed, x)
     m, n = size(x)
