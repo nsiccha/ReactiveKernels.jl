@@ -270,13 +270,13 @@
     kernel does not. So it is with a method written for `Core.kwcall` itself, for `sum` or `logsumexp` of such a view. Both
     are missed on Julia 1.10, and seen on 1.12;
   - your method for a function that a library calls by itself: `mul!`, for arrays or for views of them, over data in
-    `A * A[:, j:j]`, and in `S * A[:, j]` with a matrix `S` of whole numbers, a `Symmetric` or, on Julia 1.12, a triangle; or
+    `A * A[:, j:j]`, and in `S * A[:, j]` with a matrix `S` of whole numbers, a `Symmetric` or a triangle; or
     `LogExpFunctions._logsumexp` for a view in the calls above.
 
   The value and the slope can then be wrong without an error. So can the slope outside of a loop, where it flows through
   `sum(B; dims = 1)` or `logsumexp(B; dims = 1)` beside a method that you wrote for `Core.kwcall` itself and a matrix: the
-  value is that of your method, and the slope is not. This was tried on Julia 1.10 and 1.12. The package has not been tried on
-  1.11 with such methods; the search there leaves out the same ones as on 1.10.
+  value is that of your method, and the slope is not. In a loop the value can be wrong too. This was tried on Julia 1.10 and
+  1.12. The package has not been tried on 1.11 with such methods; the search there leaves out the same ones as on 1.10.
 - A call that always throws, such as one that says in its message which sizes do not fit, is not
   asked whether it writes, unless a `try` stands in the code around it.
 - The kernel of a gradient takes exactly the input types its gradient was written
