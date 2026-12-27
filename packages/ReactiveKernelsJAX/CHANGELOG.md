@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.11
+## 0.1.12
 
 - **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
   function is applied to a vector with no entries and has no value or slope at the number that
@@ -36,6 +36,13 @@
 - **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
   where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
   that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
+
+## 0.1.11
+
+- On Julia 1.13, `jax_source` again translates positional calls such as
+  `p = Base.Fix1(f, x)` followed by `p(y)`, and likewise for `Base.Fix2`.
+  It could stop at an empty keyword collection even when no keywords
+  were supplied.
 
 ## 0.1.10
 

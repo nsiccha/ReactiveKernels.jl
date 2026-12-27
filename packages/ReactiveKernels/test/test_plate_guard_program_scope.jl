@@ -47,6 +47,33 @@ nodes(x::Expr) = 1 + sum(nodes, x.args; init=0)
 nodes(x::RK._PlateProgram) = nodes(x.ast)
 nodes(x) = 1
 
+@kernel view_sum(xs, ys, zs, offset) = begin
+    cells = plate(xs, ys, zs) do x, y, z
+        checked_square(offset + x + y + z)
+    end
+    return sum(cells)
+end
+
+@testset "a checked sum of matrix views has a concrete type" begin
+    k = prepare(view_sum)
+    column = typeof(view(zeros(0, 1), :, 1))
+    @test (@inferred RK._plate_guard_argument_type(column)) === Float64
+    @test isempty(RK._code_findings(k, (column, column, column, Float64)))
+
+    offset = 0.5
+    for n in (0, 3, 65)
+        m = reshape(collect(1.0:3n), n, 3)
+        x, y, z = eachcol(m)
+        expected = offset .+ x .+ y .+ z
+        @test k(x, y, z, offset) == sum(abs2, expected)
+        gradient, value = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k),
+            Enzyme.Active, Enzyme.Const(x), Enzyme.Const(y), Enzyme.Const(z),
+            Enzyme.Active(offset))
+        @test value == sum(abs2, expected)
+        @test gradient[4] == 2 * sum(expected)
+    end
+end
+
 @testset "mutually exclusive plate programs own their preparation" begin
     k = prepare(two_sums)
     parts = programs!(RK._PlateProgram[], code_expr(k))

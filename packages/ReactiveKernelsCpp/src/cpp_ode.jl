@@ -40,13 +40,20 @@ function _cpp_feature_runtime(ctx)
     ode = :ode in ctx.features ?
         _cpp_ode_notice() * (_cpp_is_portable(ctx) ? _cpp_portable_ode_runtime() : _cpp_ode_runtime()) : ""
     # Only the portable runtime translates the Eigen calls (`_cpp_linalg!`).
+    # Eigen may put a dynamically sized panel of up to 128 KiB on a
+    # 64 KiB WebAssembly stack. Set the limit before either Eigen include.
+    eigen = :linalg in ctx.features || :matvec in ctx.features ? raw"""
+#if defined(__wasm__) && !defined(EIGEN_STACK_ALLOCATION_LIMIT)
+#define EIGEN_STACK_ALLOCATION_LIMIT 0
+#endif
+""" : ""
     linalg = :linalg in ctx.features ? _cpp_eigen_notice() * _cpp_linalg_runtime() : ""
     matvec = :matvec in ctx.features ? _cpp_matvec_runtime() : ""
     complex = (:complex in ctx.features || :fft in ctx.features) ? _cpp_complex_runtime() : ""
     fft = :fft in ctx.features ? _cpp_fft_runtime(_cpp_is_portable(ctx)) : ""
     cumulative = :cumulative in ctx.features ? _cpp_cumulative_runtime(_cpp_is_portable(ctx)) : ""
     step_range = :step_range in ctx.features ? _cpp_step_range_runtime(_cpp_is_portable(ctx)) : ""
-    step_range * matrix * cube * failure * ode * linalg * matvec * complex * fft * cumulative
+    step_range * matrix * cube * failure * ode * eigen * linalg * matvec * complex * fft * cumulative
 end
 
 # Retained by the maintainer C exporter as well as in emitted C++.

@@ -55,10 +55,10 @@ end
     @test split isa CppDataSplit
     # `size(omega2, 2)` and `axes(omega2, 1)` are a scalar and a range: the
     # varying kernel computes them, from `omega2`.
-    @test split.prepared == [Symbol("f.omega2"), Symbol("f.PHI"), :total]
+    @test split.prepared == [Symbol("f.omega2"), :total, Symbol("f.PHI_index"), Symbol("f.PHI_compact")]
     @test inputs_of(split.varying) == [:q, :x, :y, :m, split.prepared...]
     @test inputs_of(split.data) == [:x, :y, :m]
-    @test split.types[Symbol("f.PHI")] == Matrix{Float64} && split.types.total == Float64
+    @test split.types[Symbol("f.PHI_compact")] == Matrix{Float64} && split.types.total == Float64
     @test split.types.q == Vector{Float64}
     left = recipe_outputs(split.varying)
     @test Symbol("f.d") in left && :shift in left && :literal in left
@@ -67,7 +67,7 @@ end
         q = ds_q(m)
         @test natively(split, (q, x, y, m), (x, y, m)) ≈ prepare(ds_model; want = :lp)(q, x, y, m) rtol = 1e-14
     end
-    @test occursin("prepared = (f.omega2, f.PHI, total)", sprint(show, split))
+    @test occursin("prepared = (f.omega2, total, f.PHI_index, f.PHI_compact)", sprint(show, split))
 end
 
 @testset "the split follows from the program and its types" begin
@@ -269,7 +269,8 @@ end
     entries = [cpp_entry(split.data; types = split.types, name = :ds_data),
                cpp_entry(split.varying; types = split.types, name = :ds_lp)]
     header = join(cpp_header.(entries), "\n")
-    @test occursin("rk_f_PHI;", header) && occursin("rk_f_omega2;", header) && occursin("double rk_total;", header)
+    @test occursin("rk_f_PHI_compact;", header) && occursin("rk_f_PHI_index;", header)
+    @test occursin("rk_f_omega2;", header) && occursin("double rk_total;", header)
     r = cpp_r_bindings(entries)
     @test occursin("SEXP rk_r_ds_data(SEXP inputs)", r) && occursin("SEXP rk_r_ds_lp(SEXP inputs)", r)
     wasm = cpp_wasm_bindings(entries)
@@ -412,6 +413,59 @@ function ds_enclosing(child)
     end
 end
 
+# The same two compiled programs handle repeated keys, new extents, a complete
+# grid of pairs and a sparse subset. Size the output buffers from the native split.
+@kernel ds_rows(x::Vector{Float64}, m::Int, g::Vector{Int},
+                w::Vector{Float64}, W::Matrix{Float64}) = begin
+    rows = plate(1:length(x)) do i
+        values = plate(1:m) do j
+            return cos(x[i] * j)
+        end
+        return values
+    end
+    D = isempty(rows) ? zeros(0, m) : stack(rows; dims = 1)
+    shared = D * w
+    weights = W[g, :]
+    grouped = vec(sum(D .* weights; dims = 2))
+    return (shared, grouped)
+end
+const DsIndex = Tuple{Ptr{Int64},Int64}
+const DsIndexOut = Tuple{Ptr{Int64},Int64,Int64}
+const DsRowsData = Tuple{DsVector,Int64,DsIndex}
+const DsRowsPrepared = Tuple{DsIndexOut,DsMatrixOut,DsIndexOut,DsIndexOut,DsIndexOut}
+const DsRowsVarying = Tuple{DsVector,Int64,DsIndex,DsVector,DsMatrix,DsIndex,DsMatrix,DsIndex,DsIndex,DsIndex}
+const DsPredictions = NTuple{2,Tuple{Ptr{Float64},Int64,Int64}}
+function ds_predictions(handle, split, x, m, g, ng)
+    n = length(x)
+    w, W = collect(1.0:m), reshape(collect(1.0:(ng * m)), ng, m)
+    prepared = prepare(split.data)(x, m, g)
+    actual = map(similar, prepared)
+    index(a) = (pointer(a), length(a))
+    output(a) = (pointer(a), length(a), 0)
+    output(a::Matrix) = DsMatrixOut(a)
+    results = (similar(x), similar(x))
+    GC.@preserve x g w W actual results begin
+        args = (DsVector(x), m, index(g))
+        out = Ref(map(output, actual))
+        f = Libdl.dlsym(handle, :row_data)
+        @test ccall(f, Cint, (Ref{DsRowsData}, Ref{DsRowsPrepared}), args, out) == 0
+        @test out[][2].rows == length(unique(x)) && out[][2].cols == m
+        @test last(out[][1]) == n && last(out[][5]) == n
+        @test all(actual .≈ prepared)
+        rows, table, a, b, pairs = actual
+        inputs = (args..., DsVector(w), DsMatrix(W), index(rows), DsMatrix(table), index(a), index(b), index(pairs))
+        pred = Libdl.dlsym(handle, :row_varying)
+        status = ccall(pred, Cint, (Ref{DsRowsVarying}, Ref{DsPredictions}), inputs, Ref(map(output, results)))
+        if any(>(ng), g)
+            @test status == 3
+        else
+            @test status == 0
+            full = [cos(v * j) for v in x, j in 1:m]
+            @test results[1] ≈ full * w && results[2] ≈ vec(sum(full .* W[g, :]; dims = 2))
+        end
+    end
+end
+
 @testset "the compiled entries" begin
     # Select the child's inputs before composing it. The original interface
     # (including the unused typed training column) remains available.
@@ -424,23 +478,35 @@ end
     entry = cpp_entry(outer; name = :ds_scaled)
     @test [i.port for i in entry.inputs] == [:u, :x]
     @test !occursin("rk_y", cpp_header(entry))
-    split = ds_split()
+    # Exercise callers with a fixed, pre-compaction C record layout too.
+    split = ds_split(; compact_rows = false)
+    @test split.prepared == [Symbol("f.omega2"), Symbol("f.PHI"), :total]
     factor = cpp_data_split(ds_factor; data = :x, want = :lp)
     include_eigen = ["-isystem", joinpath(Eigen_jll.artifact_dir, "include", "eigen3")]
     source(; kwargs...) = join(cpp_source(getfield(s, half); types = s.types, name, runtime = :portable,
                                           (half === :varying ? kwargs : (;))...)
         for (s, half, name) in ((split, :data, :ds_data), (split, :varying, :ds_lp),
                                 (factor, :data, :ds_factor_data), (factor, :varying, :ds_factor_lp)))
+    rows = cpp_data_split(ds_rows; data = (:x, :m, :g), want = (:shared, :grouped))
+    @test rows.prepared == [:D_index, :D_compact, :grouped_rows, :grouped_groups, :grouped_index]
+    entries = [cpp_entry(rows.data; types = rows.types, name = :row_data),
+               cpp_entry(rows.varying; types = rows.types, name = :row_varying)]
+    @test occursin("D_compact", string(cpp_wasm_bindings(entries)))
     compiler = Sys.which("c++")
     if compiler === nothing
         @test_skip "a C++17 compiler is needed to call the entries"
     else
         mktempdir() do dir
             file, library = joinpath(dir, "split.cpp"), joinpath(dir, "split." * Libdl.dlext)
-            write(file, source(), entry.source)
+            write(file, source(), entry.source, entries[1].source, entries[2].source)
             run(`$compiler -std=c++17 -O1 -fPIC -fno-exceptions -shared $include_eigen $file -o $library`)
             handle = Libdl.dlopen(library)
             try
+                ds_predictions(handle, rows, [1., 2., 1., 2., 1.], 3, [1, 1, 2, 2, 1], 2)
+                ds_predictions(handle, rows, [0., -0., 0., 2.], 4, [1, 1, 1, 3], 8)
+                ds_predictions(handle, rows, [1., 2., 3.], 1, [1, 1, 1], 1)
+                ds_predictions(handle, rows, Float64[], 2, Int[], 2)
+                ds_predictions(handle, rows, [1., 1.], 2, [1, 3], 2)
                 scaled = Libdl.dlsym(handle, :ds_scaled)
                 for x in (Float64[], [1.0, 2.0, 3.0])
                     result = Ref{Float64}()

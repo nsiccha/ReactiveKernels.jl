@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.406
+## 0.2.408
 
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
@@ -83,7 +83,23 @@ are recorded in the git history only.
 - Another package's `similar` for its own element type no longer makes Julia discard compiled code of
   sums over plates and of methods, which it then compiled again.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
-  ReactiveKernelsJAX, under 0.1.11.
+  ReactiveKernelsJAX, under 0.1.12.
+
+## 0.2.407
+
+- `data_split` and native preparation with bound inputs can compute a
+  matrix on distinct data rows and restore observation order after a
+  varying product. Grouped sums share repeated row and group pairs.
+  **Breaking:** Prepared fields for these products change. Use
+  `compact_rows = false` on the split to retain the previous layout, or
+  name the full matrix in `keep` or `want` to retain that matrix.
+
+## 0.2.406
+
+- On Julia 1.10, combining three matrix views in a `plate` could cause
+  type-stability warnings when preparing a gradient. The check for a
+  cell's argument types now uses the views' index types at compile time,
+  so Julia can infer the result without a run-time call to `_promote_op`.
 
 ## 0.2.405
 
