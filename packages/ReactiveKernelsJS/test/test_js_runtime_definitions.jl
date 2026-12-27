@@ -109,6 +109,20 @@ const BINDINGS = (; scale = 3.0, weights = [2.0, 5.0], recorded = abs2, shift = 
     test_values(KernelSpec(definition(name, body); mod = Home, bindings = BINDINGS))
 end
 
+# A bound vector is data, which the module holds as a constant: its length adds no code.
+@testset "a bound vector of any length gives one source: $name" for (name, body) in [
+        :iterated => :([a * x for x in weights]),
+        :indexed => :([weights[i] * a for i in 1:length(weights)]),
+        :mapped => :(map(x -> a * x, weights)),
+        :captured => :([a * sum(weights .* x) for x in w])]
+    texts = map((0, 3, 300)) do n
+        kernel = KernelSpec(definition(name, body); mod = Home, bindings = (; weights = Float64[i / 4 for i in 1:n]))
+        test_values(kernel)
+        join(filter(line -> !startswith(line, r"const _rk_(bound|const)_"), split(string(source(kernel)), '\n')), '\n')
+    end
+    @test all(==(first(texts)), texts)
+end
+
 @testset "kernel_from_expr, over another step and in a plate" begin
     test_values(kernel_from_expr(:(chained(o::Vector{Int}, w::Vector{Float64}, a::Float64) = begin
         z = a .* w
