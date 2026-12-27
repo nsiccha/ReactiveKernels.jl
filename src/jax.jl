@@ -1709,6 +1709,19 @@ function _jax_assign!(ctx::_JaxContext, lhs, rhs)
     name = lhs isa Expr && lhs.head === :(::) ? lhs.args[1] : lhs
     shared = nothing
     if ctx.host !== nothing
+        outer, made = ctx.host.made, _host_made(ctx, name, rhs)
+        ctx.host.made = made
+        try
+            return _jax_assign_value!(ctx, lhs, name, rhs)
+        finally
+            ctx.host.made = outer
+        end
+    end
+    _jax_assign_value!(ctx, lhs, name, rhs)
+end
+function _jax_assign_value!(ctx::_JaxContext, lhs, name, rhs)
+    shared = nothing
+    if ctx.host !== nothing
         Meta.isexpr(name, :tuple) ? _each(n -> _host_own_shared!(ctx, n, rhs), name.args) : (shared = _host_own_shared!(ctx, name, rhs))
     end
     # On the host `y = x` of a local names the same value, as Julia's does, so
@@ -1723,15 +1736,14 @@ function _jax_assign!(ctx::_JaxContext, lhs, rhs)
     end
     v = _jax_with_target(() -> _jax_expr(ctx, rhs), ctx, rhs, name)
     shared === nothing || _host_returned_array!(ctx, v, shared)
-    ctx.host !== nothing && name isa Symbol && (v = _host_next_pass(ctx, name, rhs, v))
     _jax_destructure!(ctx, lhs, v)
     v
 end
 # Whether `lhs = rhs` gives each of several names a value of its own, and reads none of them.
 _jax_names_beside(lhs, rhs) = Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple) && length(lhs.args) == length(rhs.args) &&
-    all(n -> n isa Symbol, lhs.args) && allunique(lhs.args) && any(a -> a isa Symbol, rhs.args) &&
-    !any(a -> Meta.isexpr(a, (:parameters, :(=), :kw, :...)), rhs.args) &&
-    isdisjoint(lhs.args, _jax_all_symbols!(Set{Symbol}(), rhs))
+    _all_of(n -> n isa Symbol, lhs.args) && allunique(Symbol[n::Symbol for n in lhs.args]) && _any_of(a -> a isa Symbol, rhs.args) &&
+    !_any_of(a -> Meta.isexpr(a, (:parameters, :(=), :kw, :...)), rhs.args) &&
+    isdisjoint(Symbol[n::Symbol for n in lhs.args], _jax_all_symbols!(Set{Symbol}(), rhs))
 
 # The Python index of the entries that `A[...] = v` writes, from the read
 # `indexed` of the same entries. One index into a matrix counts through its
@@ -8697,7 +8709,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     if f === log && length(args) == 2
         # `log(b, x)` is `log(x) / log(b)`, which NumPy would write into `x`. Julia promotes both numbers first.
         E = _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
-        logs = map(reverse(args)) do a
+        logs = _vector(_PyVal, reverse(args)) do a
             S = _jax_eltype(a.T)
             # A `Float32` literal is a Python number, which NumPy takes for a `Float64`.
             literal = E !== Float64 && a.static && !_jax_is_array(a.T) && _jax_constant_real(a.code) !== nothing
@@ -8716,11 +8728,14 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         op = _JAX_INFIX[f]
         length(args) == 1 && f === (-) &&
             return _jax_elementwise_result(f, args, _py_negate(args[1].code))
-        # `+v` of an `Array` is a new one, which a store may go into. Of a view it is the view,
-        # whose type here is that of an array.
-        length(args) == 1 && f === (+) && return ctx.host !== nothing && args[1].T isa Type && args[1].T <: Array &&
-            !(args[1].code in ctx.host.viewed) ?
-            _PyVal(_py_atom(args[1].code) * ".copy()", args[1].T, true) : args[1]
+        if length(args) == 1 && f === (+)
+            ctx.host !== nothing && args[1].T isa Type && args[1].T !== Union{} && args[1].T <: Array || return args[1]
+            # Of an `Array` it is a new one, which a store may go into. Of a view, whose type here is
+            # that of an array, it is the view, and no store after it would reach the array.
+            args[1].code in ctx.host.viewed && _jax_error("`+` of a view is the view itself in Julia, which has no host ",
+                "translation: leave out the `+`, or take a `copy`", _jax_where(ctx))
+            return _PyVal(_py_atom(args[1].code) * ".copy()", args[1].T, true)
+        end
         length(args) >= 2 || return nothing
         f in ((+), (-)) && all(a -> _jax_is_array(a.T), args) &&
             return _jax_array_arithmetic(ctx, f, args)
@@ -12054,17 +12069,18 @@ end
 function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, referenced)
     excluded = referenced .| _jax_translation_only.(scalars)
     # `f.(Ref(v), 1:3)`: each call has the whole array, as the one before it left it.
-    # And with `f.(rows)` each call has a row, whose entries NumPy's `vectorize` would give one by one.
+    # And with `f.(rows)` or `rows .|> f` each call has a row, whose entries `jnp.vectorize` would give one by one.
     rows = Bool[!skipped && _jax_is_array(a.T) for (skipped, a) in _zip(excluded, scalars)]
-    if ctx.host === nothing && f isa _JaxLambda && (any(referenced) || any(rows))
-        written = _jax_written_names(f.body, Set{Symbol}(f.params), _jax_lambda_callee(f), _jax_written_arguments(ctx),
+    piped = f === (|>) && length(scalars) == 2 && scalars[2].T isa _JaxCallable ? scalars[2].T.f : f
+    if ctx.host === nothing && piped isa _JaxLambda && (any(referenced) || any(rows))
+        written = _jax_written_names(piped.body, Set{Symbol}(piped.params), _jax_lambda_callee(piped), _jax_written_arguments(ctx),
                                      Dict{Symbol,Vector{Int}}())
-        for (p, ref) in _zip(f.params, referenced)
+        for (p, ref) in _zip(piped.params, referenced)
             ref && p in written && _jax_error("a broadcast gives `", p, "` whole to each call of a local function (`Ref`), ",
                 "and the function writes into it. JAX emission has no translation of that: write into the array in a loop",
                 _jax_where(ctx))
         end
-        for (p, row) in _zip(f.params, rows)
+        for (p, row) in _zip(piped.params, rows)
             row && p in written && _jax_error("a broadcast calls a local function for each array in `", p, "`, and the function ",
                 "writes into it. JAX emission has no translation of that: define the function with `@traceable`, or use a loop",
                 _jax_where(ctx))

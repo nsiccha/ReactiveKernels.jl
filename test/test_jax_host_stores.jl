@@ -831,8 +831,29 @@ end
 end
 @traceable view_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = view(w, 1:4); end; w[4] end
 @traceable views_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); @views for i in 1:2; v[4] = 7.0; v = w[1:4]; end; w[4] end
+# A helper that returns its argument gives no new array, however it says so.
+@traceable sorted_argument(a) = sort!(a)
+@traceable called_with(f, a) = f(a)
+@traceable a_slice_and_one(a) = (a[1:4], 1)
+@traceable slice_after_another(a) = begin b = 2 .* a; a[1:3] end
+@traceable sorted_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = sorted_argument(w); end; w[4] end
+@traceable called_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = called_with(the_same, w); end; w[4] end
+@traceable piped_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = w |> the_same; end; w[4] end
+@traceable another_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[1] = 7.0; v = slice_after_another(w); end; w[1] end
+@traceable slice_of_a_function_in_views(x) = begin w = 3 .* x; v = zeros(4); @views for i in 1:2; v[4] = 7.0; v = first_four(w); end; w[4] end
+@traceable first_of_a_tuple(x) = begin w = 3 .* x; v = zeros(4); k = 0; for i in 1:2; v[4] = 7.0; v, k = a_slice_and_one(w); end; w[4] + k end
+@traceable beside_another_value(x) = begin v = zeros(4); k = 0; for i in 1:2; v[4] = 7.0; v, k = x[1:4], i; end; x[4] + k end
+@traceable two_buffers(x) = begin v = zeros(4); w = zeros(4); for i in 1:3; w[4] = 5.0; w = v; v = x[1:4]; end; x[4] + 10w[4] end
+@traceable written_in_the_condition(x) = begin v = zeros(4); k = 0; while first_as_nine!(v) > -99 && k < 2; k += 1; v = x[1:4]; end; x[1] end
+@traceable typed_slice(x) = begin v = zeros(4); for i in 1:2; v[4] = 0.0; v = x[1:4]::V; end; x[4] end
+@traceable slice_in_every_arm(x) = begin v = zeros(4); for i in 1:3; v[4] = 0.0; v = if i > 2; x[1:4]; elseif i > 1; x[1:4]; else; 2 .* x; end; end; x[4] end
+# A local that an `if` in the loop makes has no type before it.
+@traceable made_in_an_if(x) = begin s = 0.0; for q in x; if q > 1; u = 2q; else; u = q; end; s += u; end; s end
+@traceable made_after_a_test(x) = begin x[1] > 0 && (w = 3.0; w = w + 1); x[2] end
 foreach(on_the_host, (slice_for_the_next_pass, slice_for_a_helper, slice_of_a_function, array_of_a_function, slice_in_a_while, slice_in_one_branch,
-                      slice_or_another_name, moving_window,
+                      slice_or_another_name, moving_window, sorted_for_the_next_pass, called_for_the_next_pass, piped_for_the_next_pass,
+                      another_for_the_next_pass, slice_of_a_function_in_views, first_of_a_tuple, beside_another_value,
+                      two_buffers, written_in_the_condition, typed_slice, slice_in_every_arm, made_in_an_if, made_after_a_test,
                       column_for_the_next_pass, name_for_the_next_pass, row_for_the_next_pass, view_for_the_next_pass,
                       views_for_the_next_pass))
 
@@ -841,8 +862,7 @@ foreach(on_the_host, (slice_for_the_next_pass, slice_for_a_helper, slice_of_a_fu
 @traceable plus_in_a_helper(x) = begin v = 2 .* x; y = plus_of_an_argument(v); y + v[1] end
 @traceable plus_of_a_vector(x) = begin v = 2 .* x; w = +v; w[1] = 9.0; v[1] + 10w[1] end
 @traceable plus_of_a_matrix(x) = begin A = [x[i] * j for i in 1:4, j in 1:2]; B = +A; B[1, 1] = 9.0; A[1, 1] + 10B[1, 1] end
-@traceable plus_of_a_view(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = +(view(w, 1:4)); end; w[4] end
-foreach(on_the_host, (plus_in_a_helper, plus_of_a_vector, plus_of_a_matrix, plus_of_a_view))
+foreach(on_the_host, (plus_in_a_helper, plus_of_a_vector, plus_of_a_matrix))
 
 @testset "stores in prepare_data give Julia's results" begin
     rk_jax_test_cases(CASES)
@@ -1139,10 +1159,30 @@ end
 @traceable record_written_by_a_helper(x) = begin o = (; v = 2 .* x); into_a_record(o) + 10o.v[1] end
 @traceable tuple_written_by_a_helper(x) = begin o = (2 .* x, 1.0); into_an_entry(o) + 10o[1][1] end
 @traceable records_written_in_a_broadcast(x) = begin rs = [(m = 2 .* x, s = 1.0), (m = 3 .* x, s = 2.0)]; (r -> first_as_nine!(r.m)).(rs); rs[1].m[1] end
-# NumPy's `vectorize` gave the local function the numbers of a row, one by one.
+@traceable into_a_name_of_a_record(o) = begin p = o; first_as_nine!(p.v) end
+@traceable into_the_vector_of_a_record(o) = first_as_nine!(vec(o.v))
+@traceable into_a_view_of_a_record(o) = first_as_nine!(view(o.v, 1:2))
+@traceable into_one_of_two(o, c) = first_as_nine!(c > 0 ? o.v : o.w)
+@traceable named_record(x) = begin o = (; v = 2 .* x); into_a_name_of_a_record(o) + 10o.v[1] end
+@traceable vector_of_a_record(x) = begin o = (; v = 2 .* x); into_the_vector_of_a_record(o) + 10o.v[1] end
+@traceable view_of_a_record(x) = begin o = (; v = 2 .* x); into_a_view_of_a_record(o) + 10o.v[1] end
+@traceable either_of_a_record(x) = begin o = (; v = 2 .* x, w = 3 .* x); into_one_of_two(o, x[1]) + 10o.v[1] end
+# `jnp.vectorize` gave the local function the numbers of a row, one by one.
 @traceable rows_written_by_a_local_function(x) = begin rows = [2 .* x, 3 .* x]; f = q -> (q[1] = 9.0; q[2]); y = f.(rows); y[1] + 10y[2] end
+@traceable rows_piped_to_a_local_function(x) = begin rows = [2 .* x, 3 .* x]; f = q -> (q[1] = 9.0; q[2]); y = rows .|> f; y[1] + 10y[2] end
+# Some passes get the array of `w`, and some a new one.
+@traceable argument_or_slice(a, k) = begin k > 2 && return a; a[1:4] end
+@traceable either_for_the_next_pass(x) = begin w = 3 .* x; v = zeros(4); for i in 1:4; v[4] = 7.0; v = argument_or_slice(w, i); end; w[4] end
+# `+` of a view is the view itself.
+@traceable plus_of_a_view(x) = begin v = 2 .* x; w = +(view(v, 1:3)); w[1] = 9.0; v[1] + 10w[1] end
+@traceable plus_of_a_named_view(x) = begin v = 2 .* x; w = @view v[1:3]; u = +w; u[1] = 9.0; v[1] + 10u[1] end
+@traceable plus_in_a_loop(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = +(view(w, 1:4)); end; w[4] end
+@traceable plus_of_the_view(a) = +(view(a, 1:4))
+@traceable plus_that_a_helper_gives(x) = begin w = 3 .* x; v = zeros(4); for i in 1:2; v[4] = 7.0; v = plus_of_the_view(w); end; w[4] end
 @testset "$f: a store reaches the caller or is refused" for f in (maybe_the_same, through_an_entry, a_shared_row, looped_over_an_entry, read_beside_a_dotted_call,
-        record_written_by_a_helper, tuple_written_by_a_helper, records_written_in_a_broadcast, rows_written_by_a_local_function)
+        record_written_by_a_helper, tuple_written_by_a_helper, records_written_in_a_broadcast, named_record, vector_of_a_record,
+        view_of_a_record, either_of_a_record, rows_written_by_a_local_function, rows_piped_to_a_local_function,
+        either_for_the_next_pass, plus_of_a_view, plus_of_a_named_view, plus_in_a_loop, plus_that_a_helper_gives)
     k = @eval @kernel $(Symbol(:kernel_of_, f))(s::Float64, x::V) = begin
         q = $f(x)
         total = s * q

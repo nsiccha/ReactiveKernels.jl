@@ -125,9 +125,19 @@ are recorded in the git history only.
   `for i in 1:2; v[4] = 0.0; v = x[1:4]; end` the second pass stored into `x`, because a slice
   in NumPy shares the memory of its array. `v` gets a copy there now, as in Julia, also where a
   function returns the slice.
+- **Fixed, wrong results** of `jax_source`: after `w = view(v, 1:3); u = +w`, `u` is `w` itself
+  in Julia, and a store into `u` did not reach `v`. It does now, or the program is refused
+  with a `JAXEmissionError`: leave out the `+`, or write `copy(w)`. The store is still lost
+  where the source does not show that `w` is a view: where a condition chooses `w`, where it
+  comes out of a tuple, a record or a list, and where it is the argument of a function.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a function that is given a record
+  and writes into an array of it through another function, `f(o) = g!(o.v)`, left `o.v` of the
+  caller as it was. This is a `JAXEmissionError` now. Give the function the array itself.
 - **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
   into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
-  is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop.
+  is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop. So is
+  one that writes into each row, as `f.(rows)` or `rows .|> f`, which got the numbers of a row
+  one by one.
 - **Fixed, wrong results** of `jax_source` in `prepare_data` with comprehensions that store
   into an array around them, as `[begin c[1] += 1; c[1] * q end for q in x]`: each element had
   a copy of `c`. One that gives a variable around it another value, `n += 1`, is now a
