@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.398
+## 0.2.399
 
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
@@ -88,6 +88,16 @@ are recorded in the git history only.
   sums over plates and of methods, which it then compiled again.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.6.
+
+## 0.2.398
+
+- A `@traceable` function that a kernel has through `bindings`, as in
+  `KernelSpec(…; bindings = (; f = scaled))`, makes its arrays in the item's storage in every
+  call, as the same function does by its name in the module. `wgsl_source` refused a call with a
+  number, an expression or one argument twice, such as `f(x, a, 8.0)`, and
+  `prepare_nonallocating` allocated there. The same holds for a function whose source a provider
+  gives (`register_source_provider!`). A call stays as it was where the same expression gives the
+  function's name to something else, as in `sum(f(x, a, 8.0)) + sum(f -> 2f, x)`.
 
 ## 0.2.397
 

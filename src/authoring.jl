@@ -6626,8 +6626,8 @@ function _kernel_binders!(out::Vector{Symbol}, ex, deep::Bool, label::Bool = fal
     out
 end
 
-# `ex` with other names for some that it reads. Fields and keywords keep theirs: `(; k)` becomes `(; k = new)`.
-function _kernel_rename_reads(ex, names::Dict{Symbol,Symbol}, label::Bool = false)
+# `ex` with other names, or values, for some that it reads. Fields and keywords keep theirs: `(; k)` becomes `(; k = new)`.
+function _kernel_rename_reads(ex, names::Dict{Symbol}, label::Bool = false)
     ex isa Symbol && return get(names, ex, ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex

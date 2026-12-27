@@ -45,7 +45,7 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
         op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))
     end
     constants = _slot_constant(k.constants, known)
-    code, callables = _arena_code(k, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
+    code, callables = _arena_code(k, constants, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
     _DeviceKernel(code, constants, callables, lends, known[:asked])
 end
 # What Julia makes of a `Symmetric`, of a sparse matrix or of `x'` can be one again and no `Array`,
@@ -155,7 +155,12 @@ function _source_callable(f, source, mod, n, inputs, known)
     names = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), inputs)
     asks(_is_for_julias, Set{Symbol}(names))
     # What makes an array longer runs as in Julia, with the types that Julia has.
-    form = _grows(source) ? _answered(f, source, names, mod, captured, known) : _in_arena(f, source, names, mod, captured, known)
+    form = if _grows(source)
+        _answered(f, source, names, mod, captured, known)
+    else
+        code, values = _functions_in_place(source, captured, known)
+        _in_arena(f, code, names, mod, values, known)
+    end
     form === nothing && asks(_left_in(known), Set{Symbol}(names))
     # A function has no form of its own in code that stays as it is.
     (form === nothing || _grows(source)) && asks(_names_asking(known), Set{Symbol}(names))
@@ -482,8 +487,8 @@ end
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
 _device_ast(k) = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
-function _arena_code(k::PreparedKernel, callables, known, may_be_one)
-    ast = _device_gathered_sums(_device_ast(k))
+function _arena_code(k::PreparedKernel, constants, callables, known, may_be_one)
+    ast = _device_gathered_sums(_functions_in_place(_device_ast(k), constants))
     # The derivative kernels that the code names stand after the kernel's own callables.
     ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
     callables = (callables..., derivatives...)

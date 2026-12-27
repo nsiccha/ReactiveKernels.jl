@@ -297,6 +297,53 @@ _ours_or_julias(m::Module) = m === (@__MODULE__) || m === ProceduresDevice || Em
 
 # --- the functions that a kernel calls --------------------------------------------------
 
+# A function that a kernel has from around it, as with `bindings = (; f = scaled)`, is a
+# value that its code reads under a name of its own. In a slot the function itself stands
+# there, by its name in its module where it has one, so that the code is that of a kernel
+# which calls `scaled`. One that holds values stays a value, and so does one whose name
+# the code also gives to something else.
+_stands_for_itself(f) = f isa Function && Base.issingletontype(typeof(f))
+function _function_in_place(f)
+    mod, name = parentmodule(f), nameof(f)
+    value = _global_value(mod, name)
+    value !== nothing && something(value) === f && _global_isconst(mod, name) ? GlobalRef(mod, name) : f
+end
+# In the source of a step, with what is left of the values `captured`.
+function _functions_in_place(source, captured, known)
+    held = Dict{Symbol,Any}(name => _function_in_place(f) for (name, f) in pairs(captured)
+        if _stands_for_itself(f) && _form_in(f, nothing, known) === nothing)
+    isempty(held) && return source, captured
+    foreach(name -> delete!(held, name), _kernel_binders!(Symbol[], source, true))
+    _kernel_rename_reads(source, held), NamedTuple{Tuple(name for name in keys(captured) if !haskey(held, name))}(captured)
+end
+# In a kernel's own code, where a `let` gives such a value its name (`_inline_source_form`).
+function _functions_in_place(code, constants)
+    held, times = Dict{Symbol,Any}(), Dict{Symbol,Int}()
+    _found_in(code) do ex
+        ex.head === :let && for b in _bindings(ex.args[1])
+            f = _function_read(b, constants)
+            f === nothing || (held[b.args[1]] = _function_in_place(f); times[b.args[1]] = get(times, b.args[1], 0) + 1)
+        end
+        false
+    end
+    isempty(held) && return code
+    bound = _kernel_binders!(Symbol[], code, true)
+    filter!(((name, _),) -> count(==(name), bound) == times[name], held)
+    given(b) = Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol && haskey(held, b.args[1])
+    without(ex) = !(ex isa Expr) || ex.head in (:quote, :inert) ? ex :
+        ex.head === :let ? Expr(:let, Expr(:block, map(without, filter(!given, _bindings(ex.args[1])))...), without(ex.args[2])) :
+        Expr(ex.head, map(without, ex.args)...)
+    _kernel_rename_reads(without(code), held)
+end
+# The function that `name = getfield(__constants__[k], :f)` reads, or `nothing`.
+function _function_read(b, constants)
+    Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol && Meta.isexpr(b.args[2], :call, 3) || return nothing
+    slot = _constant_slot(b.args[2].args[2])
+    slot !== nothing && _inline_capture_read(b.args[2], slot) || return nothing
+    value = getfield(constants[slot], b.args[2].args[3].value)
+    _stands_for_itself(value) ? value : nothing
+end
+
 # The function that a call in this code names and that has code for the arena, or `nothing`.
 function _traced_call(ex, around::_Surroundings)
     Meta.isexpr(ex, :call) && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
