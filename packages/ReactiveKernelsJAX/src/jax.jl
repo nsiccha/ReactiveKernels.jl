@@ -2083,30 +2083,60 @@ function _jax_concatenation_literal(ctx::_JaxContext, f, ex)
 end
 _jax_expr(ctx::_JaxContext, ::Val{:vect}, ex) =
     _jax_function_call(ctx, Base.vect, _PyVal[_jax_expr(ctx, a) for a in ex.args])
+# A vector literal fixes the number of rows, not their widths. Stack at the
+# widest stored width and keep each logical length, even for an empty row.
+const _JAX_LITERAL_ROWS = """
+def _rk_literal_rows(rows, lengths):
+    width = max(r.shape[0] for r in rows)
+    sizes = [r.shape[0] if n is None else n for r, n in zip(rows, lengths)]
+    def extend(r):
+        # A masked log or sqrt of zero can still give a NaN derivative.
+        if r.shape[0] == width:
+            return r
+        if not r.shape[0]:
+            return jnp.ones(width, dtype=r.dtype)
+        return jnp.pad(r, (0, width - r.shape[0]), mode="edge")
+    return jnp.stack([extend(r) for r in rows]), (len(rows), jnp.asarray(sizes))
+"""
 function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vector{_PyVal})
     any(_jax_translation_only, values) &&
         _jax_error("storing a callable or type in an array has no JAX translation", _jax_where(ctx))
-    T = isempty(values) ? Float64 : promote_type((_jax_argument_type(v) for v in values)...)
+    T = isempty(values) ? Float64 : promote_type((_jax_authored_type(v) for v in values)...)
+    # [pi, 1f0] is a Float32 vector. Both stack implementations would use
+    # the Float64 storage of pi when inferring the common element type.
+    if T <: Irrational
+        _jax_error("an array of irrational constants has no matching element type", _jax_where(ctx))
+    elseif T <: Union{Float16,Float32} && any(_jax_is_constant, values)
+        values = _PyVal[_jax_as_float(ctx, v, T) for v in values]
+    end
     isempty(values) && ctx.host !== nothing && return _host_list(ctx, Vector{T})
     isempty(values) && return _PyVal("jnp.zeros((0,), dtype=" * _jax_dtype(T) * ")", Vector{T})
     rows = ctx.host === nothing ? nothing : _host_literal_rows(values, T)
     rows === nothing || return rows
-    v = _PyVal("jnp.stack([" * join((v.code for v in values), ", ") * "])", Vector{T})
-    if ctx.host === nothing && T <: AbstractVector{<:Number}
-        # A literal's rows remain vectors for Julia dispatch. Their logical
-        # lengths travel beside the stacked values, including inside a plate.
-        v = _jax_bind!(ctx, :literal_rows, v)
-        lengths = "jnp.asarray([" * join((isempty(a.extent) ? v.code * ".shape[1]" : a.extent
-                                          for a in values), ", ") * "])"
+    if ctx.host === nothing && T <: Union{AbstractVector{<:Number},Matrix{<:Number}}
+        # A matrix needs both sizes. Use the same column-major blocks as a
+        # plate whose matrix cells have different numbers of rows and columns.
+        layout = nothing
+        if T <: Matrix
+            layout = _JaxMatrixCells(3, true)
+            values = map(values) do a
+                _jax_packed_matrix(a) && return a
+                a = _jax_bind!(ctx, :matrix, a)
+                dim(k) = _jax_function_call(ctx, size, [a, _jax_literal(k)]).code
+                _jax_pack_matrix(ctx, a, dim(1), dim(2))
+            end
+        end
         # A surrounding plate must stack this two-level lengths tree along
         # with its values, rather than substitute batched inputs into it.
+        stack = _jax_helper!(ctx, "_rk_literal_rows", _JAX_LITERAL_ROWS)
+        name = _jax_fresh(ctx, :literal_rows)
         sizes = _jax_fresh(ctx, :literal_lengths)
-        _jax_emit!(ctx, sizes * " = (" * string(length(values)) * ", " * lengths * ")")
+        lengths = join((isempty(a.extent) ? "None" : a.extent for a in values), ", ")
+        _jax_emit!(ctx, name * ", " * sizes * " = " * stack * "([" * _jax_args(values) * "], [" * lengths * "])")
         count, row_lengths = _jax_length_pair(sizes)
-        # Unpadded vectors fill the rows they are stacked into.
-        all(a -> isempty(a.extent), values) && (ctx.scope.flat_positions[row_lengths] = _JAX_FULL_ROWS)
-        return _jax_group_value(v.code, v.T, count, row_lengths)
+        return _jax_group_value(name, Vector{T}, count, row_lengths, layout)
     end
+    v = _PyVal("jnp.stack([" * join((v.code for v in values), ", ") * "])", Vector{T})
     all(v -> _jax_is_scalar(v.T), values) ? _jax_row_shape(v, (length(values),)) : v
 end
 
@@ -2144,7 +2174,18 @@ function _jax_expr(ctx::_JaxContext, ::Val{:ref}, ex)
     if ctx.host === nothing && head isa Symbol
         x = _jax_read_reshaped_matrix(ctx, head, x)
     end
-    _host_slice(ctx, x, _jax_index(ctx, x, ex.args[2:end]))
+    v = _host_slice(ctx, x, _jax_index(ctx, x, ex.args[2:end]))
+    # A helper can return a fixed-length slice to a loop. The bounds
+    # check in _jax_index ensures that Python cannot silently shorten it.
+    if ctx.host === nothing && v.origin === nothing && isempty(v.extent) &&
+       v.T isa Type && v.T <: Vector{<:Number} && length(ex.args) == 2
+        i = ex.args[2]
+        if Meta.isexpr(i, :call, 3) && _jax_colon_name(i.args[1]) &&
+           i.args[2] isa Int && i.args[3] isa Int
+            return _jax_with_origin(v, (; slice_length = length(i.args[2]:i.args[3])))
+        end
+    end
+    v
 end
 
 # Indices that Julia requires to be 1 (past an array's rank, or of a
@@ -3936,12 +3977,21 @@ function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
             _jax_error("the keyword `", k, "` of `", f, "` over a generator", _jax_where(ctx))
         init = _jax_expr(ctx, v)
         # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
+        _jax_check_generator_init(ctx, init, E)
         _jax_float_type() === Float64 && init.T === Float64 && _jax_is_single(result) &&
             (result = _PyVal(reduce * "(jnp.asarray(" * operand * ", dtype=jnp.float64))", Float64))
         result = _PyVal(_py_infix(f === sum ? "+" : "*", [init.code, result.code]),
                         promote_type(_jax_typeof(init), R))
     end
     result
+end
+
+# The result of starting with pi is pi for no entries and a single
+# precision number after the first. Neither Python reduction preserves both.
+function _jax_check_generator_init(ctx, init, E)
+    _jax_is_constant(init) && E isa Type && E <: Union{Float16,Float32} &&
+        _jax_error("a generator of ", E, " with an irrational initial value has no fixed result type",
+                   _jax_where(ctx))
 end
 
 # Give NumPy and JAX the initial value even when there are no entries.
@@ -4946,10 +4996,18 @@ function _jax_widened_type(S::Type, T::Type)
     S <: Tuple && T <: Tuple && fieldcount(S) == fieldcount(T) || return S
     Tuple{(_jax_widened_type(s, t) for (s, t) in _zip(fieldtypes(S), fieldtypes(T)))...}
 end
+# A loop can carry a logical length in a fixed buffer. Two arrays with
+# different fixed storage sizes cannot be the same JAX loop variable.
+_jax_fixed_dims(v) = v.origin isa _JaxRowShape ? v.origin.dims :
+    v.origin isa NamedTuple && haskey(v.origin, :slice_length) ? (v.origin.slice_length,) : nothing
 # Raise where a step leaves a carried local a wider type than its `initial`.
 function _jax_carry_widens(ctx::_JaxContext, carried, initial)
     types = Dict{Symbol,Any}()
     for (n, v) in _zip(carried, initial)
+        before, after = _jax_fixed_dims(v), _jax_fixed_dims(ctx.locals[n])
+        before === nothing || after === nothing || before == after ||
+            _jax_error("loop variable `", n, "` changes shape from ", before, " to ", after,
+                       " but JAX requires a fixed shape", _jax_where(ctx))
         T = _jax_widened_type(v.T, ctx.locals[n].T)
         T === v.T || (types[n] = T)
     end
@@ -5204,7 +5262,7 @@ end
 # not known before translation. An anonymous function's body keeps its own,
 # as for `_jax_assigned_names!`, and a splatted call's positions are not its
 # expressions'.
-function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo)
+function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo, returned = _AnyTable())
     ex isa Expr || return names
     ex.head in (:quote, :inert, :->, :function) && return names
     if ex.head === :call && !any(a -> a isa Expr && a.head === :..., ex.args)
@@ -5215,7 +5273,7 @@ function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo)
         f = isempty(written) ? nothing : callee(ex.args[1])
         if f !== nothing
             for k in written
-                _jax_may_write(f, k, memo) && push!(names, positional[k])
+                _jax_may_write(f, k, memo; returned) && push!(names, positional[k])
             end
         end
     end
@@ -5225,7 +5283,7 @@ function _jax_argument_writes!(names::Set{Symbol}, ex, candidate, callee, memo)
                 _jax_may_write_keyword(callee(ex.args[1]), k, memo) && push!(names, a)
         end
     end
-    _each(a -> _jax_argument_writes!(names, a, candidate, callee, memo), ex.args)
+    _each(a -> _jax_argument_writes!(names, a, candidate, callee, memo, returned), ex.args)
     names
 end
 # The function a call's head names before translation: a local's singleton
@@ -5262,11 +5320,14 @@ _jax_written_position(f) = f === filter! ? 2 :
 # decided, `false` while deciding it (a recursive call adds no write).
 # Where only the types of a call can tell, as in `r = rows[k]; r .= 0`, the
 # answer is `perhaps`.
-function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = false)
+function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = false, returned = nothing)
     k == _jax_written_position(f) && return true
     key = (typeof(f), perhaps ? -k : k)
     haskey(memo, key) && return memo[key]
     memo[key] = false
+    # A caller's other callees can reach this same function. Their analysis
+    # needs the same summaries of its returned aliases and stores.
+    returned = returned === nothing ? _AnyTable() : _jax_function_facts(returned)
     written = any(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
@@ -5275,7 +5336,7 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = fa
         # of the parameter does not.
         given(head) = head isa Symbol && haskey(captures, head) ? getfield(captures, head) : _jax_static_callee(mod, head, ())
         body = _jax_parted_parameters(body, (formal,), given, memo)
-        completed = _jax_complete_writes(body, names, given; live = names, memo)
+        completed = _jax_complete_writes(body, names, given; live = names, memo, returned)
         completed === body || (body = perhaps ? completed : _jax_certain_stores(completed))
         rebound, inplace = Set{Symbol}(), Set{Symbol}()
         _jax_write_targets!(rebound, inplace, body)
@@ -5285,7 +5346,7 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool}; perhaps = fa
         shadowed = union(Set{Symbol}(names), rebound)
         callee(head) = head isa Symbol && haskey(captures, head) && !(head in shadowed) ?
             getfield(captures, head) : _jax_static_callee(mod, head, shadowed)
-        _symbol_in(formal, _jax_argument_writes!(Set{Symbol}(), body, s -> s === formal, callee, memo))
+        _symbol_in(formal, _jax_argument_writes!(Set{Symbol}(), body, s -> s === formal, callee, memo, returned))
     end
     memo[key] = written
 end
@@ -5303,6 +5364,15 @@ end
 # The arguments decided for the functions this module calls.
 _jax_written_arguments(ctx::_JaxContext) =
     get!(() -> Dict{Tuple{Any,Int},Bool}(), ctx.mod.helper_names, :written_arguments)
+
+# Expressions and local names belong to one translation frame. Facts
+# computed from recorded Julia functions belong to the whole module.
+function _jax_frame_facts(ctx::_JaxContext)
+    local_facts = _AnyTable()
+    local_facts[:functions] = get!(() -> _AnyTable(), ctx.mod.helper_names, :function_facts)
+    local_facts
+end
+_jax_function_facts(returned) = get(returned, :functions, returned)
 
 # Each recorded `@traceable` source of `f` (`_traceable_source`, and
 # `_traceable_keyword_source` for a method with keywords), whatever argument
@@ -7481,7 +7551,8 @@ function _jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
         args = _PyVal[_jax_static_scalar!(ctx, a) for a in args]
         kw = Pair{Symbol,_PyVal}[k => _jax_static_scalar!(ctx, v) for (k, v) in kw]
     end
-    _jax_note_nonnegative!(ctx, f, args, _jax_call_unnoted(ctx, f, args, kw))
+    result = _jax_note_nonnegative!(ctx, f, args, _jax_call_unnoted(ctx, f, args, kw))
+    f === ifelse && length(args) == 3 ? _jax_branch_constant(result, args[2], args[3]) : result
 end
 # A prepared integer scalar (`_JaxPreparedScalar`) stays traced through scalar
 # arithmetic, and an integer result keeps its keys. Any other use (a range, a
@@ -7526,6 +7597,12 @@ _jax_static_scalars!(ctx::_JaxContext, args::Vector{_PyVal}) =
         _PyVal[_jax_static_scalar!(ctx, a) for a in args] : args
 function _jax_call_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
     _jax_check_label_order(ctx, f, args)
+    # A generator passed as a value is a lazy Python iterator on the host.
+    # NumPy's reductions require an array. A generator written directly in
+    # the reduction goes through _jax_generator_reduce instead.
+    f in (sum, prod, maximum, minimum) && any(a -> a.T === Base.Generator, args) &&
+        _jax_error("reducing a generator passed as a value has no translation in `", f, "`",
+                   _jax_where(ctx))
     if any(_jax_record_operand, args)
         result = _jax_record_call(ctx, f, args, kw)
         result === nothing || return result
@@ -9823,10 +9900,10 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal
     length(args) == 2 && _jax_fixed_tuple_type(args[2]) !== nothing &&
         return _jax_tuple_fold(ctx, sum, _jax_function_of(args[1]), args[2], nothing)
     length(args) == 2 && _jax_is_array(args[2].T) || _jax_error("this `sum` call", _jax_where(ctx))
-    if _jax_ragged(args[2].T)
-        mapped = _jax_broadcast(ctx, _jax_function_of(args[1]), [args[2]])
-        return _PyVal("jnp.sum(" * _jax_masked(mapped, "0") * ")", _jax_reduced_type(sum, eltype(mapped.T)))
-    end
+    # A row function can itself return an array. Reduce its results along
+    # their outer axis, with the lengths of those results.
+    _jax_ragged(args[2].T) &&
+        return _jax_function_call(ctx, sum, [_jax_broadcast(ctx, _jax_function_of(args[1]), [args[2]])])
     masked = _jax_mapped_values(ctx, sum, args)
     _PyVal("jnp.sum(" * _jax_padded_reduced(ctx, sum, masked, "0") * ")", _jax_reduced_type(sum, eltype(masked.T)))
 end
@@ -11085,6 +11162,9 @@ for (f, name) in ((ones, "jnp.ones"), (zeros, "jnp.zeros"))
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(fill), args::Vector{_PyVal})
     x, dims = args[1], args[2:end]
+    _jax_is_constant(x) &&
+        _jax_error("`fill` of an irrational constant has no matching array element type",
+                   _jax_where(ctx))
     _jax_is_array(x.T) && return _jax_filled_rows(ctx, x, _jax_dimension_values(dims))
     E = _jax_eltype(x.T)
     padded = _jax_padded_dims(ctx, fill, dims)
@@ -11931,9 +12011,21 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
         T = _jax_type_of_value(args[1])
         T isa Type && T <: Integer && return _jax_function_call(ctx, f, args)
     end
+    # Beside a vector, (v,) repeats v whole, just as Ref(v) does. NumPy
+    # would expose v's own axes. Longer tuples need their own element axis.
+    for (i, a) in pairs(args)
+        T = _jax_fixed_tuple_type(a)
+        T !== nothing && T <: Tuple && _jax_holds_vectors(T) || continue
+        fieldcount(T) == 1 && fieldtype(T, 1) <: AbstractArray &&
+            any(x -> _jax_rank(x.T) == 1, args) ||
+            _jax_error("broadcasting over a tuple containing arrays needs a single array beside a vector",
+                       _jax_where(ctx))
+        args = copy(args)
+        args[i] = _jax_call_positional(ctx, Ref, [_jax_tuple_element(ctx, a, _jax_literal(1))])
+    end
     rows = _host_row_broadcast(ctx, f, args)
     rows === nothing || return rows
-    ctx.host === nothing && any(a -> _jax_record_rows(a.T), args) &&
+    ctx.host === nothing && any(a -> _jax_record_rows(a.T) || _jax_ragged(a.T), args) &&
         return _jax_broadcast_rows(ctx, f, args)
     single_row = _jax_only_adjoint_vectors(args)
     single_row && (args = _jax_row_matrices(args))
@@ -11995,11 +12087,12 @@ def _rk_repeated_rows(*vectors):
     return tuple(_rk_broadcast_cell_axis(v, shape) for v in vectors)
 """
 
-# A dotted call over a vector of records, `f.(rows, x)`: `f` of each row, as
-# `map` applies it. A record is no array that NumPy could broadcast.
+# A dotted call over a vector of records or arrays, `f.(rows, x)`: `f` of
+# each entry, as `map` applies it. Scalar vectorization would descend into
+# the entries and lose their individual lengths.
 function _jax_broadcast_rows(ctx::_JaxContext, f, args::Vector{_PyVal})
-    refused(a) = _jax_error("broadcasting `", nameof_or(f), "` over a vector of records and a `",
-        _jax_argument_type(a), "`: beside the records, only numbers, `Ref`s and vectors are translated",
+    refused(a) = _jax_error("broadcasting `", nameof_or(f), "` over rows and a `",
+        _jax_argument_type(a), "`: beside the rows, only numbers, `Ref`s and vectors are translated",
         _jax_where(ctx))
     args = _vector(a -> _jax_slots_rows(ctx, a), _PyVal, args)
     mapped = findall(a -> _jax_rank(a.T) == 1 && !_jax_adjoint_vector(a.T), args)
@@ -12014,11 +12107,13 @@ function _jax_broadcast_rows(ctx::_JaxContext, f, args::Vector{_PyVal})
             refused(a)
         end
     end
+    _jax_check_broadcast_writes(ctx, f, shared, [a.T isa _JaxAggregate && a.T.T <: Ref for a in args],
+                                [_jax_ragged(a.T) for a in args])
     vectors = args[mapped]
     # Vectors padded by one length have it in common.
     extents = _unique(_jax_entry_axis_extent(a) for a in vectors)
     repeating = length(vectors) > 1 && (length(extents) > 1 || isempty(only(extents)))
-    names = _vector(a -> _jax_record_rows(a.T) ? :row : :element, Symbol, vectors)
+    names = _vector(a -> _jax_record_rows(a.T) || _jax_ragged(a.T) ? :row : :element, Symbol, vectors)
     _jax_map_elements(ctx, names, vectors, :row_value; repeating) do elements
         shared[mapped] = elements
         _jax_call(ctx, f, shared)
@@ -12116,48 +12211,6 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
         return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                       _jax_broadcast_padded(meta, R))
     end
-    # A function of each vector of a padded vector of vectors (`Diagonal.(rows)`
-    # of a ragged plate's per-cell arguments) maps over the rows, each a padded
-    # vector of its length, as a plate maps its cells: Julia applies `f` to
-    # each row, not to each number.
-    if length(args) == 1 && ctx.host === nothing && _jax_ragged(only(args).T) &&
-       ndims(only(args).T) == 1 && eltype(only(args).T) <: AbstractVector{<:Number} &&
-       !isempty(only(args).extent)
-        x = only(args)
-        outer = ctx.scope
-        fname = _jax_fresh(ctx, :row_function)
-        inner = _JaxScope(outer)
-        inner.indent = outer.indent + 1
-        row = _jax_identifier(inner.used, :row)
-        n = _jax_identifier(inner.used, :row_length)
-        saved = copy(ctx.locals)
-        ctx.scope = inner
-        v = try
-            _jax_call(ctx, f, [_PyVal(row, eltype(x.T), false, n)])
-        finally
-            ctx.scope = outer
-            empty!(ctx.locals); merge!(ctx.locals, saved)
-        end
-        # A number per row (`sum.(rows)`), or an array without padding, fills
-        # its entry of the result: the results have no lengths, since the rows
-        # are not padded along their own axis. An array of the row's length
-        # keeps the rows' lengths; a vector of another padded length
-        # (`row[2:end]`) returns that length beside it, one per row.
-        padded = _jax_is_array(v.T) && !isempty(v.extent)
-        own = padded && v.extent != n && v.T <: AbstractVector{<:Number}
-        push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * row * ", " * n * "):")
-        append!(outer.lines, inner.lines)
-        push!(outer.lines, "    "^inner.indent * "return " * v.code * (own ? ", " * v.extent : ""))
-        mapped = _jax_mapper(ctx) * "(" * fname * ")(" * x.code * ", " * x.extent * ")"
-        # A matrix of the row's length (`Diagonal(row)`) is padded along the
-        # axes it records, both for a square one: a cell reads it at its
-        # row's size, as a matrix `map` returns.
-        layout = padded && v.T <: AbstractMatrix ? _jax_matrix_cells(v) : nothing
-        own || return _PyVal(mapped, Vector{v.T}, false, padded ? x.extent : "", "", 0, layout)
-        values, lengths = _jax_fresh(ctx, :rows), _jax_fresh(ctx, :row_lengths)
-        _jax_emit!(ctx, values * ", " * lengths * " = " * mapped)
-        return _PyVal(values, Vector{v.T}, false, lengths)
-    end
     # Any other scalar function: a module-level function translated once over
     # scalar arguments, vectorized over the operands.
     # A scalar helper with checks needs the enclosing row's activity. The
@@ -12175,11 +12228,9 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
            R == 0 ? "" : _jax_extent(meta), "", _jax_broadcast_padded(meta, R))
 end
 
-function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, referenced)
-    excluded = referenced .| _jax_translation_only.(scalars)
-    # `f.(Ref(v), 1:3)`: each call has the whole array, as the one before it left it.
-    # And with `f.(rows)` or `rows .|> f` each call has a row, whose entries `jnp.vectorize` would give one by one.
-    rows = Bool[!skipped && _jax_is_array(a.T) for (skipped, a) in _zip(excluded, scalars)]
+# `f.(Ref(v), 1:3)` gives each call the whole array as the previous call
+# left it. In `f.(rows)` or `rows .|> f` the rows can also share storage.
+function _jax_check_broadcast_writes(ctx, f, scalars, referenced, rows)
     piped = f === (|>) && length(scalars) == 2 && scalars[2].T isa _JaxCallable ? scalars[2].T.f : f
     if ctx.host === nothing && piped isa _JaxLambda && (any(referenced) || any(rows))
         written = _jax_written_names(piped.body, Set{Symbol}(piped.params), _jax_lambda_callee(piped), _jax_written_arguments(ctx),
@@ -12195,6 +12246,11 @@ function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, reference
                 _jax_where(ctx))
         end
     end
+end
+function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, referenced)
+    excluded = referenced .| _jax_translation_only.(scalars)
+    rows = Bool[!skipped && _jax_is_array(a.T) for (skipped, a) in _zip(excluded, scalars)]
+    _jax_check_broadcast_writes(ctx, f, scalars, referenced, rows)
     effects = _JAX_EFFECTS[]
     name, T = _jax_elementwise_function!(ctx, f, scalars, excluded)
     vectorize = ctx.host === nothing ? "jnp.vectorize(" * name * ")" :
@@ -13705,7 +13761,7 @@ _jax_contextual_type(T::_JaxCallable) =
 # the proof or retaining a name local to the helper's body.
 _jax_plain_function_result(v::_PyVal) = isempty(v.extent) && isempty(v.limit) &&
     (v.origin === nothing || _jax_symbols(v) !== nothing || _jax_row_metadata(v) ||
-     v.origin isa _JaxPreparedRecord)
+     _jax_fixed_dims(v) !== nothing || v.origin isa _JaxPreparedRecord)
 function _jax_function_result(ctx, v)
     _jax_plain_function_result(v) && return v.code, v, nothing
     parts = String[]
@@ -14806,7 +14862,7 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
     ctx.host === nothing && (source = _jax_complete_writes(source, names,
         head -> _jax_call_callee(ctx, head); live = given !== nothing ? live : function_body ? names : read_later,
         links, back, holders,
-        memo = _jax_written_arguments(ctx),
+        memo = _jax_written_arguments(ctx), returned = _jax_frame_facts(ctx),
         followed = _jax_followed_stores!(ctx.mod)))
     # A device source is a frame: its caller writebacks are recorded on it.
     frame = ctx.host === nothing ?

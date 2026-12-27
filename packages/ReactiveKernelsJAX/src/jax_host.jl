@@ -494,7 +494,7 @@ function _host_note_names!(ctx::_JaxContext, source, names; live = ())
     # each store into one that it may read.
     records = Symbol[n for n in live if haskey(ctx.locals, n) && _host_is_record(ctx.locals[n])]
     completed = _jax_complete_writes(source, names, head -> _jax_call_callee(ctx, head); live, records,
-        memo = _jax_written_arguments(ctx),
+        memo = _jax_written_arguments(ctx), returned = _jax_frame_facts(ctx),
         followed = _jax_followed_stores!(ctx.mod))
     _jax_each_added(a -> (push!(ctx.host.missed, a); nothing), completed)
     # What the arguments of a call share, where the function reads one after a store through
@@ -1479,8 +1479,7 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     _host_note_holder!(h, name, v)
     source === nothing || _each(m -> m == name || push!(h.apart, (name, String(m))), _py_names(source))
     # `c = pi` is rounded where a call reads it, as `pi` is.
-    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0,
-                             _jax_is_constant(v) ? v.origin : _jax_symbols(v))
+    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0, _host_value_origin(v))
     nothing
 end
 
@@ -2895,6 +2894,7 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     f === sum && R !== E && (element = "int(" * element * ")")
     # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
     starts = _symbol_dict(_PyVal, ((k, _jax_expr(ctx, v)::_PyVal) for (k, v) in kwargs if k === :init))
+    f in (sum, prod) && haskey(starts, :init) && _jax_check_generator_init(ctx, starts[:init], E)
     _jax_float_type() === Float64 && E === Float32 && _any_of(v -> v.T === Float64, values(starts)) &&
         (element = "np.float64(" * element * ")")
     entries = "[" * element * " " * clauses * "]"
@@ -3928,6 +3928,11 @@ end
 # Function identities and types belong to translation, not a Python argument
 # list. A closure or aggregate can also carry runtime values: pass those leaves
 # and rebuild its translation metadata using names in the helper's own scope.
+# The representation of pi is a Python number. Keep its Julia identity
+# across local names, tuple fields and calls, including the helper cache.
+_host_has_constant(a) = _jax_is_constant(a) ||
+    a.origin isa _JaxRecordLayout && any(_host_has_constant, a.origin.fields)
+_host_value_origin(a) = _host_has_constant(a) ? a.origin : _jax_symbols(a)
 function _host_function_input!(scope, params, passed, hint, v::_PyVal)
     _host_function_input!(scope, params, passed, hint, v, v.T)
 end
@@ -3940,7 +3945,7 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T)
     name = _jax_identifier(scope.used, hint)
     push!(params, name)
     push!(passed, v)
-    _PyVal(name, T, true, "", "", 0, _jax_symbols(v))
+    _PyVal(name, T, true, "", "", 0, _host_value_origin(v))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxCallable)
     T.f isa _HostLocalFunction && !isempty(T.f.captures) && !T.f.given &&
@@ -3971,7 +3976,9 @@ function _host_input_key(a::_PyVal)
                 Tuple(_host_input_key(c) for c in f.captures),
                 _jax_source_captures_key(f.source_captures))
     end
-    (a.T, _jax_symbols(a))
+    a.origin isa _JaxRecordLayout && _host_has_constant(a) &&
+        return (a.T, Tuple(_host_input_key(v) for v in a.origin.fields))
+    (a.T, _host_value_origin(a))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxAggregate)
     fields = _vector(((i, a),) -> _host_function_input!(scope, params, passed, Symbol(hint, :_, i), a),
@@ -3996,7 +4003,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
     names = formals::Vector{Symbol}
     unread, args = args, _PyVal[_host_read_captures(ctx, a) for a in args]
     inputs = inputs === unread ? args : _PyVal[_host_read_captures(ctx, a) for a in inputs]
-    types = Any[_jax_argument_type(a) for a in args]
+    types = Any[_jax_authored_type(a) for a in args]
     inputs === args && length(names) == length(args) && ((names, inputs) = _host_given_functions(ctx, names, args, body)::Tuple{Vector{Symbol},Vector{_PyVal}})
     frame() = begin
         scope = _JaxScope()
@@ -4094,7 +4101,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         inferred = if isempty(kw)
             _jax_return_type(f, types)
         else
-            KT = NamedTuple{Tuple(first.(kw)),Tuple{(_jax_argument_type(a) for (_, a) in kw)...}}
+            KT = NamedTuple{Tuple(first.(kw)),Tuple{(_jax_authored_type(a) for (_, a) in kw)...}}
             _jax_return_type(Core.kwcall, Any[KT, typeof(f), types...])
         end
         T = inferred isa Type && inferred !== Union{} && isconcretetype(inferred) ? inferred :

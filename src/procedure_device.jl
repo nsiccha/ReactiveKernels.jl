@@ -408,6 +408,73 @@ function _entry_names!(names, target, value)
     names
 end
 
+# The ordinary plan already joins a single-use gather and its row sum.
+# On device arrays, take only the final result from the slot's arena.
+@inline function _gathered_sum(axis::Val, ::_GatheredRowSum{First,Flatten},
+        x::ProceduresDevice._Square, table::ProceduresDevice._Square,
+        index::ProceduresDevice.DeviceVector{<:Base.BitInteger}) where {First,Flatten}
+    ProceduresDevice._indexed_sum(axis, Val(First), Flatten, x, table, index)
+end
+
+# Resolve only the plain argument bindings of an inlined recipe. A capture
+# or an expression in a binding must be evaluated where it stands.
+function _device_sum_operand(rhs)
+    _inline_statement_call(rhs) === nothing && return rhs
+    bindings = rhs.args[1].args
+    all(b -> b.args[1] isa Symbol && b.args[2] isa Symbol, bindings) || return rhs
+    _substitute_symbols(rhs.args[2], Dict(b.args[1] => b.args[2] for b in bindings))
+end
+
+_device_row_gather(e) = Meta.isexpr(e, :ref, 3) &&
+    (e.args[3] === :(:) || _cell_colon(e.args[3], nothing))
+
+# Column sums and a gather written inside the product reach the device
+# unfused. Match those in the actual prepared body, so passes the caller
+# applied to it are respected. Look through consecutive statements only:
+# no effects may intervene and no conversion or other use may be removed.
+function _device_gathered_sums(ast)
+    _found_in(_device_row_gather, ast) || return ast
+    body = ast.args[2]
+    statements = body.args
+    assigned = _cell_array_assignments(statements)
+    reads = _rw_reads!(Dict{Symbol,Int}(), body)
+    typed = Set(name for (name, decl) in _rw_declared!(Pair{Symbol,Any}[], body) if decl isa Expr)
+    function previous(name, at)
+        name isa Symbol || return name, at
+        get(assigned, name, 0) == at - 1 > 0 && get(reads, name, 0) == 1 &&
+            !(name in typed) || return nothing, at
+        _device_sum_operand(statements[at - 1].args[2]), at - 1
+    end
+    changed = copy(statements)
+    dropped = BitSet()
+    for (at, stmt) in enumerate(statements)
+        lhs = _assignment_symbol(stmt)
+        lhs === nothing && continue
+        read = _lane_sum(_cell_array_function, _device_sum_operand(stmt.args[2]))
+        read === nothing && continue
+        product, k = previous(read.operand, at)
+        sides = _lane_product(_cell_array_function, product)
+        sides === nothing && continue
+        a, b = sides
+        a === b && continue
+        for (rows, x, first) in ((a, b, true), (b, a, false))
+            x isa Symbol || continue
+            gather, from = previous(rows, k)
+            _device_row_gather(gather) || continue
+            table, index, _ = gather.args
+            table isa Symbol && index isa Symbol || continue
+            op = _GatheredRowSum{first,read.flatten}()
+            call = Expr(:call, GlobalRef(@__MODULE__, :_gathered_sum),
+                        QuoteNode(Val(read.axis)), QuoteNode(op), x, table, index)
+            changed[at] = Expr(:(=), lhs, call)
+            union!(dropped, from:at-1)
+            break
+        end
+    end
+    deleteat!(changed, dropped)
+    Expr(ast.head, ast.args[1], Expr(:block, changed...))
+end
+
 # The code of a kernel with the arena's arrays in the locals it declares as
 # `Array`s. The declaration goes, and what it did to an assigned value, the
 # conversion, stays (`_arena_local`). The code says that it is to be inlined: an
@@ -416,7 +483,7 @@ end
 # plate's loop stands where it is called, and not in a function of its own.
 _device_ast(k) = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
 function _arena_code(k::PreparedKernel, callables, known, may_be_one)
-    ast = _device_ast(k)
+    ast = _device_gathered_sums(_device_ast(k))
     # The derivative kernels that the code names stand after the kernel's own callables.
     ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
     callables = (callables..., derivatives...)
