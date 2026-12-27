@@ -1,7 +1,7 @@
 using LinearAlgebra
 using Test
 
-include(joinpath(@__DIR__, "..", "examples", "manual_derivative_rule.jl"))
+include(joinpath(@__DIR__, "..", "..", "..", "examples", "manual_derivative_rule.jl"))
 # `import` (not `using`): keep the example module's exports (`run`, `matvec`)
 # out of Main and qualify below, so the fixture is robust to suite order.
 import .ManualDerivativeRuleExample
@@ -39,8 +39,7 @@ import .ManualDerivativeRuleExample
         x_reverse = (6,),
     )
 
-    source = read(joinpath(@__DIR__, "..", "examples",
-                           "manual_derivative_rule.jl"), String)
+    source = read(joinpath(@__DIR__, "..", "..", "..", "examples", "manual_derivative_rule.jl"), String)
     graph_start = first(findfirst("@kernel matvec_rule(", source))
     graph_stop = first(findfirst(
         "# -- END DOCS: pure mathematical derivative rule --", source,

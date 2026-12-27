@@ -6,7 +6,9 @@ Install from a source checkout:
 
 ```sh
 git clone https://github.com/nsiccha/ReactiveKernels.jl.git
-cd ReactiveKernels.jl && julia --project=. deps/source_dependencies.jl
+cd ReactiveKernels.jl
+julia --project=packages/ReactiveKernels deps/source_dependencies.jl
+julia --project=packages/ReactiveKernels
 ```
 
 This example runs on the documentation landing page during every docs build:

@@ -38,7 +38,7 @@ function _run_pinned_mnist_logistic_ad()
             Pkg.PackageSpec(name = "Enzyme", version = v"0.13.199"),
         ])
         Pkg.develop([Pkg.PackageSpec[
-            Pkg.PackageSpec(path = root),
+            Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernels")),
             Pkg.PackageSpec(path = joinpath(
                 root, "packages", "ReactiveKernelsDistributionKernels")),
             Pkg.PackageSpec(path = joinpath(

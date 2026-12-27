@@ -12,7 +12,7 @@ module ValueAndGradientTests
 using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
 import ReactiveKernelsJS
 import Eigen_jll
-include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 include("cpp_test_helpers.jl")
 # A portable source with a matrix-vector product includes <Eigen/Core>
 # (`packages/ReactiveKernelsCpp/src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.
@@ -468,7 +468,7 @@ end
                 @test_skip "the exported-C check needs RK_CPP_CBE (llvm-cbe)"
             else
                 # The maintained exporter's plain C needs no Enzyme to compile.
-                export_py = joinpath(@__DIR__, "..", "benchmark", "cpp_export", "export.py")
+                export_py = joinpath(@__DIR__, "..", "..", "..", "benchmark", "cpp_export", "export.py")
                 out = joinpath(dir, "export")
                 run(`python3 $export_py $file $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe $export_flags`)
                 cc = something(Sys.which("clang-21"), Sys.which("cc"))

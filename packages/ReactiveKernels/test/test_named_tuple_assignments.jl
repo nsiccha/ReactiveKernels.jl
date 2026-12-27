@@ -2,7 +2,7 @@ module NamedTupleAssignments
 
 import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsCpp, Test
-include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 @testset "Assignments inside named tuples" begin
     for (expr, expected) in (

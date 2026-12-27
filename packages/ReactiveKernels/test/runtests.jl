@@ -1,9 +1,9 @@
 # Runs the core test files, or those its arguments choose (`run_files.jl`):
 #
-#     julia --project=<env> test/runtests.jl test_cholesky 'test_cpp_*'
+#     julia --project=<env> packages/ReactiveKernels/test/runtests.jl test_cholesky 'test_cpp_*'
 using Pkg
 include("run_files.jl")
-include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
+include(joinpath(@__DIR__, "..", "..", "..", "deps", "source_dependencies.jl"))
 
 const _MATRIX_CORE_TESTS = (
     "test_runtests_selector.jl",
@@ -333,7 +333,7 @@ const _MATRIX_ACCEPTANCE_TESTS = _MATRIX_ACCEPTANCE_RUNTIME_TESTS
 # packages of their own. ReactiveKernelsPPLExamples runs `test_cpp_ode.jl` with
 # the native solver to compare with. That run is on Linux with Julia
 # 1.10, so there this suite runs only those that an argument names.
-const _PACKAGE_TESTS = let packages = joinpath("..", "packages"), files = String[]
+const _PACKAGE_TESTS = let packages = joinpath("..", ".."), files = String[]
     for package in ("ReactiveKernelsCpp", "ReactiveKernelsJAX", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS", "ReactiveKernelsWGSL")
         directory = joinpath(packages, package, "test")
         append!(files, joinpath.(directory, filter(startswith("test_"), readdir(joinpath(@__DIR__, directory)))))
@@ -429,10 +429,10 @@ RunFiles.report("queued", _CHOSEN)
 # `Pkg.test` evaluates this file in a temporary test environment that holds the
 # root project's test packages. Add those of this repository and the pinned
 # sources that the chosen files load. Julia 1.10 ignores `[sources]` entries.
-# A direct `julia --project=. test/runtests.jl` keeps using the explicitly
+# A direct `julia --project=packages/ReactiveKernels packages/ReactiveKernels/test/runtests.jl` keeps using the explicitly
 # prepared `packages/` environment and must not mutate the root Project.toml.
 if !samefile(Base.active_project(), joinpath(@__DIR__, "..", "Project.toml"))
-    let packages = joinpath(@__DIR__, "..", "packages"),
+    let packages = joinpath(@__DIR__, "..", ".."),
         needed = union(Set{String}(), (_loads(relpath(c.path, @__DIR__)) for c in _CHOSEN)...)
 
         # What the packages found so far need themselves.

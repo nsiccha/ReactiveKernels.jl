@@ -26,7 +26,7 @@ function _run_pinned_comparison()
             Pkg.PackageSpec(name = "Distributions", version = v"0.25.131"),
         ])
         Pkg.develop([
-            Pkg.PackageSpec(path = root),
+            Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernels")),
             Pkg.PackageSpec(path = joinpath(
                 root, "packages", "ReactiveKernelsDistributionKernels")),
             Pkg.PackageSpec(path = joinpath(

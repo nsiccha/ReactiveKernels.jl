@@ -10,7 +10,7 @@ module CppArrayLoopTests
 using ReactiveKernels, ReactiveKernelsCpp, Test
 import Enzyme, Libdl
 using ReactiveKernels: cpp_library, cpp_library_tools, cpp_source
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 

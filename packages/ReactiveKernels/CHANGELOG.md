@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.404
+
+- **Breaking:** Install ReactiveKernels from `packages/ReactiveKernels` in
+  the same repository. Set `subdir = "packages/ReactiveKernels"` for Git
+  sources and develop that directory for local checkouts. Point Julia at
+  `--project=packages/ReactiveKernels` when working from the repository root.
+  An edit confined to a code generator now leaves the core package's source
+  tree unchanged, even when both packages advance to the same Git commit.
+  The core's tests need a checkout of the whole repository.
+
 ## 0.2.403
 
 - Julia 1.10 can now infer a constructor such as `M{1,2}(x, y)` when
@@ -603,7 +613,7 @@ are recorded in the git history only.
   endpoint called on an object's value, procedures that are interpreted, prepared or run
   on a device, and the modules of `js_source`. `cpp_source` copies an array that another
   statement computes, and any array in a plate. Elsewhere it still refuses a write into an
-  input. See [Inputs stay as they are](docs/src/inputs.md).
+  input. See [Inputs stay as they are](../../docs/src/inputs.md).
 - **Fixed, wrong results:** in a plate or scan, such a call on an array that all cells
   share, or on a copy written by hand, `bump(copy(xs), v)`, went on from what the cell
   before had left. Each cell now starts from the original values, including in
@@ -1390,7 +1400,7 @@ search through the whole repository, and results that differed from Julia's.
 - `DeviceGradient` takes vectors of a list and lists beside the parameters, and densities
   that make a list with a comprehension or a `plate`.
 - `ProceduresDevice.OnArrays` no longer writes to the vectors of an example list.
-- The guide has a page, [WebGPU on your device](docs/src/webgpu-timing.md),
+- The guide has a page, [WebGPU on your device](../../docs/src/webgpu-timing.md),
   with a button that times one kernel in the reader's browser: as a shader, and
   as WebAssembly on one core and on all of them. The documentation build
   compiles the WebAssembly, with the wasi-sdk that `docs/Artifacts.toml` pins.
@@ -1750,13 +1760,13 @@ search through the whole repository, and results that differed from Julia's.
 
   **What to change:** make the array and write into it in one statement, for
   example `s = begin buf = copy(w); buf[1] += item; sum(buf) end`.
-  [Core constraints](CONTRIBUTING.md) now states the rule and which package
+  [Core constraints](../../CONTRIBUTING.md) now states the rule and which package
   generates code that writes.
 
   A write is `a[i] = v`, `a.x = v`, `a .= v` or a call `f!(a, …)`, on any path
   through the statement. A call `f!(x, a)` of your own that only reads `x` is
   refused too where `x` is not declared as a number: put it into a function whose
-  name has no `!`. The guide's [first page](docs/src/index.md) names the writes that
+  name has no `!`. The guide's [first page](../../docs/src/index.md) names the writes that
   are not found, such as those of a function without `!` in its name.
 
 ## 0.2.304
@@ -2624,7 +2634,7 @@ search through the whole repository, and results that differed from Julia's.
   reverse sweep on Julia 1.10: an array header and its shadow. The same holds
   for `vec` of a matrix in such a dotted expression. `-`, `/`, `log`, `sqrt` and
   other elementary functions count, not only `+`, `*` and `exp`
-  ([guide](docs/src/nonallocating.md)).
+  ([guide](../../docs/src/nonallocating.md)).
 
 ## 0.2.261
 
@@ -2632,7 +2642,7 @@ search through the whole repository, and results that differed from Julia's.
   data: typed names and a list of steps (calls, assignments, slices, loops,
   branches), with all arithmetic in the kernels it calls. A form is checked
   when it is built, and `interpret` runs it step by step. The guide is
-  [Methods as structured forms](docs/src/procedures.md).
+  [Methods as structured forms](../../docs/src/procedures.md).
 - `KernelCallee(spec; have, want, bound)` makes a kernel something a step can
   call. `KernelSpec(procedure)` is a whole method as one kernel, also when it
   maps a kernel over a batch, so `prepare`, `jax_source`, `cpp_source`,
@@ -2683,7 +2693,7 @@ search through the whole repository, and results that differed from Julia's.
   cotangent, natively and in `jax_source`. A `derivative_rule` can call a
   prepared kernel, also one with bound values. An inactive input can be a
   kernel, in `jax_source` too where the calling kernel names it. The guide is
-  [Derivatives inside a kernel](docs/src/derivative-kernels.md).
+  [Derivatives inside a kernel](../../docs/src/derivative-kernels.md).
 - `jax_source` translates a call of a kernel prepared for named or nested
   results, `prepare(child; want = (; total = :a, parts = (:b, :c)))`.
 - `KernelSpec(definition; mod)` builds a comprehension that calls a kernel
@@ -2786,7 +2796,7 @@ search through the whole repository, and results that differed from Julia's.
   singular values and one stated sign, the same in native Julia, `jax_source`,
   the portable `cpp_source` runtime and WebAssembly. An infinite or NaN entry
   gives `ok = false` and NaN factors instead of an error
-  ([guide](docs/src/dense-linear-algebra.md#factors-with-stated-signs)).
+  ([guide](../../docs/src/dense-linear-algebra.md#factors-with-stated-signs)).
 - `rk_try_least_squares(A, b)` solves a least-squares problem from a QR
   factorization. `ok` is `false` where the solution is not determined, for
   example because a column depends on the earlier ones.
@@ -2836,7 +2846,7 @@ search through the whole repository, and results that differed from Julia's.
   sign, the same in native Julia, `jax_source`, the portable `cpp_source`
   runtime and WebAssembly. An infinite or NaN entry gives `ok = false` and NaN
   factors instead of an error
-  ([guide](docs/src/dense-linear-algebra.md#factors-with-stated-signs)).
+  ([guide](../../docs/src/dense-linear-algebra.md#factors-with-stated-signs)).
   Native Enzyme has no rule for either LAPACK routine and raises an error.
 - `qr` in `cpp_source` factors columns whose squares overflow or underflow, as
   native Julia does. Entries near `1e200` gave NaN there, and entries near
@@ -2887,7 +2897,7 @@ search through the whole repository, and results that differed from Julia's.
   inside such a loop are mapped too. Running totals, recurrences and other
   dependent loops keep their order, and the module still reports the first
   failed check in the loop's order. See
-  [Loops with independent steps](docs/src/jax-independent-loops.md).
+  [Loops with independent steps](../../docs/src/jax-independent-loops.md).
 - On a CPU, steps that contain a loop of their own run one after another, and
   only the inner loops are mapped. A mapped loop can need more memory than the
   loop did, because it holds the intermediate values of all steps at once.
@@ -3025,7 +3035,7 @@ search through the whole repository, and results that differed from Julia's.
   the native ones, a uniform is the native `Float64` cut to 24 significant
   bits, and a normal agrees to `Float32` rounding. `random_fold` returns a JAX
   typed key in such a module. See
-  [Random draws in 32 bits](docs/src/jax-random.md).
+  [Random draws in 32 bits](../../docs/src/jax-random.md).
 
 ## 0.2.242
 
@@ -3089,7 +3099,7 @@ search through the whole repository, and results that differed from Julia's.
   takes the branch. Wrap the program of one chain,
   `error, out = jax.vmap(checkify.checkify(step))(states)`, and call
   `error.throw()` after the compiled call. The default is unchanged. See
-  [JAX runtime checks](docs/src/jax-runtime-checks.md).
+  [JAX runtime checks](../../docs/src/jax-runtime-checks.md).
 
 ## 0.2.237
 
@@ -3743,7 +3753,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   `logbeta` and `beta`. 0.2.141 added this, but it only took effect on Julia
   1.10: newer versions copy the iteration state between two names, and the
   helper was still refused with "call to `indexed_iterate` … has no C++
-  translation". See [Functions and calls](docs/src/cpp-functions.md).
+  translation". See [Functions and calls](../../docs/src/cpp-functions.md).
 
 ## 0.2.161
 
@@ -3815,7 +3825,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   keys accept either an exact `Number` integer (`|x| <= 2^53`) or a 64-bit
   `BigInt`, and `js_run` encodes `BigInt` inputs and decodes `BigInt` outputs
   to `Int64`. Before, random draws raised `JSEmissionError`. See
-  [Random draws](docs/src/random.md).
+  [Random draws](../../docs/src/random.md).
 
 ## 0.2.155
 
@@ -3871,7 +3881,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   `cpp_source` raises a `CppEmissionError` that names the local or port;
   `copy(view(v, idx))` keeps the old entries. The exception runtime also refuses
   a view read after a loop or an arm assigned its parent's name another array,
-  as it has freed the first. See [C++ views](docs/src/cpp-views.md).
+  as it has freed the first. See [C++ views](../../docs/src/cpp-views.md).
 
 ## 0.2.151
 
@@ -3892,7 +3902,7 @@ The callback rejects a mismatched argument with a `MethodError`.
 - A nested function that assigns a variable of the scope around it, or reads
   one that is assigned again later or may have no value yet, still raises
   `ArgumentError`. The message now names the variable. See
-  [Helpers supplied at runtime](docs/src/graphs.md).
+  [Helpers supplied at runtime](../../docs/src/graphs.md).
 
 ## 0.2.150
 
@@ -3903,7 +3913,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   longer stops with ``call to `string` ... has no C++ translation``. The
   exception runtime's text is Julia's; the portable runtime reports the status
   alone, after computing each value in order. See
-  [C++ functions](docs/src/cpp-functions.md).
+  [C++ functions](../../docs/src/cpp-functions.md).
 
 ## 0.2.149
 
@@ -3911,14 +3921,14 @@ The callback rejects a mismatched argument with a `MethodError`.
   of a numerical vector, unit range, vector of text or categorical column, in
   both runtimes: every position where the entry, or `f` of it, is `true`, in
   order, as a vector of `Int64`s. It raised `CppEmissionError` before. See
-  [C++ summary operations](docs/src/cpp-summaries.md).
+  [C++ summary operations](../../docs/src/cpp-summaries.md).
 
 ## 0.2.148
 
 - `cpp_source` and `cpp_entry` translate `view(v, :)` of a vector in both C++
   runtimes, as `view(v, 1:length(v))`. A vector read as one row,
   `reshape(view(v, :), 1, length(v))`, translates too. Before, the `:` raised
-  `CppEmissionError`. See [C++ arrays](docs/src/cpp-arrays.md).
+  `CppEmissionError`. See [C++ arrays](../../docs/src/cpp-arrays.md).
 
 ## 0.2.147
 
@@ -3928,7 +3938,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   predicate gives `failure`'s status in `:portable` (1 for an `ArgumentError`,
   11 for a `ReactiveKernels.FactorizationFailure`) and throws its C++
   exception in `:exceptions`; a true one does nothing. Before, the call raised
-  `CppEmissionError`. See [C++ source](docs/src/cpp.md).
+  `CppEmissionError`. See [C++ source](../../docs/src/cpp.md).
 - The exception runtime builds an exception with a literal message where it
   throws it. A check whose exception is passed to it, or to a helper, allocates
   nothing when it passes.
@@ -3962,7 +3972,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   Clang refused the generated source, and a GCC build read such an endpoint as
   a negative number. A record that returns a unit range of `Int32`, `UInt32`
   or `UInt64` also compiles with Clang now. See
-  [Aggregate C records](docs/src/cpp-aggregate.md).
+  [Aggregate C records](../../docs/src/cpp-aggregate.md).
 
 ## 0.2.143
 
@@ -3972,7 +3982,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   with no error. An integer exponent still keeps the type of the base. A
   negative float to a NaN power is NaN, as in Julia, where the generated code
   reported a domain error. See
-  [C++ summary operations](docs/src/cpp-summaries.md).
+  [C++ summary operations](../../docs/src/cpp-summaries.md).
 
 ## 0.2.142
 
@@ -3993,7 +4003,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   larger operand keeps SpecialFunctions' own formula, so two large log-gammas
   never cancel. `similar` and `logbeta` raised `CppEmissionError` before
   (snag `cpp-source-simil-969733fe`). See
-  [C++ special functions](docs/src/cpp-special-functions.md).
+  [C++ special functions](../../docs/src/cpp-special-functions.md).
 - `cpp_source` translates a splat `f(xs...)` whose `xs` is a tuple or named
   tuple: its values are arguments in place, and `xs` is evaluated once. A
   splatted vector is still refused, because its length is data. `promote` of
@@ -4009,7 +4019,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   unless the base or its negation is one; a negative literal, as in `x^-2`,
   gives a float. Before, these raised `CppEmissionError`. A negative float to
   an odd integer power past 2^53 keeps its sign. See
-  [C++ summary operations](docs/src/cpp-summaries.md).
+  [C++ summary operations](../../docs/src/cpp-summaries.md).
 
 ## 0.2.139
 
@@ -4046,7 +4056,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   vector's fusion, 5 %, 4 % and 7 % less. Values, statuses and gradients are
   unchanged, bit for bit. A test now checks that a fused step vector reports
   Julia's first error where a later entry fails with another. See
-  [C++ vector chains](docs/src/cpp-vector-chains.md).
+  [C++ vector chains](../../docs/src/cpp-vector-chains.md).
 
 ## 0.2.135
 
@@ -4077,7 +4087,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   for bit. For the snag's simplex program, the gradient with a workspace takes
   5 %, 7 % and 8 % less time at K = 5, 20 and 50 (195.7, 538.8 and 1251.2
   instead of 206.8, 580.8 and 1362.4 ns), and the density 6 %, 9 % and 7 %
-  less. See [C++ vector chains](docs/src/cpp-vector-chains.md).
+  less. See [C++ vector chains](../../docs/src/cpp-vector-chains.md).
 
 ## 0.2.133
 
@@ -4209,7 +4219,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   takes 19 % less time (205 instead of 253 ns) and 18 % fewer instructions;
   for its ordered transform, 6 % less time. The exception runtime throws, so
   clang already treats its error paths as cold. See
-  [C++ vector chains](docs/src/cpp-vector-chains.md).
+  [C++ vector chains](../../docs/src/cpp-vector-chains.md).
 
 ## 0.2.125
 
@@ -4221,7 +4231,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   result's keeps an array of its own. Values and errors stay Julia's. For the
   snag's simplex transform at K = 5 this removes 2 % of the density's
   instructions and 2 % of the gradient's with a workspace, and 4 % and 3 %
-  without one. See [C++ vector chains](docs/src/cpp-vector-chains.md).
+  without one. See [C++ vector chains](../../docs/src/cpp-vector-chains.md).
 
 ## 0.2.124
 
@@ -4245,7 +4255,7 @@ The callback rejects a mismatched argument with a `MethodError`.
   function's recorded source, as a call in a source body already did. For the
   snag's simplex transform at K = 5 this removes 5 % of the density's
   instructions and 5 % of the gradient's. See
-  [C++ vector chains](docs/src/cpp-vector-chains.md).
+  [C++ vector chains](../../docs/src/cpp-vector-chains.md).
 
 ## 0.2.122
 
@@ -4458,7 +4468,7 @@ distinguish the exact constant from its nearest `Float32` or `Float64`.
   source to export a kernel to C++. Branches stay lazy. A helper with a loop
   or an exception handler still raises `CppEmissionError`, now naming the
   loop. Both backends take the same lowered code (`_lowered_control`). See
-  [plain helpers](docs/src/cpp-functions.md#Dispatch-tags-and-plain-helpers)
+  [plain helpers](../../docs/src/cpp-functions.md#Dispatch-tags-and-plain-helpers)
   (snag `rk-cpp-entry-rea-14fab8a5`).
 - A Vararg helper's trailing arguments read at a literal position
   (`args[2]`) are read as they are, without building their tuple. Where the
@@ -4577,7 +4587,7 @@ a `Vector{Vector{Int}}` the body built, and `Int128` arithmetic.
   longer stores error state for each entry: for the snag's ordered transform
   that removes 14 % to 27 % of the gradient's instructions (K = 5 to 50).
   Where one array alone spans a broadcast axis, both runtimes drop its test for
-  an extent of 1. See [C++ broadcasts](docs/src/cpp-broadcasts.md).
+  an extent of 1. See [C++ broadcasts](../../docs/src/cpp-broadcasts.md).
 
 ## 0.2.103
 
@@ -4718,7 +4728,7 @@ a `Vector{Vector{Int}}` the body built, and `Int128` arithmetic.
   written as its value. A floating-point `const` and a global that is not
   `const` stay refused: they remain runtime HAVE inputs.
 
-See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
+See [C++ tables, tuples and local helpers](../../docs/src/cpp-tables.md).
 
 ## 0.2.95
 
@@ -4875,7 +4885,7 @@ See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
   `minimum`, `any`, `all` and filtered comprehensions, also under
   `runtime_checks = :nan`. Checks of the filter itself and of the elements it
   keeps still raise. See
-  [JAX array operations and loops](docs/src/jax-array-loops.md).
+  [JAX array operations and loops](../../docs/src/jax-array-loops.md).
 
 ## 0.2.85
 
@@ -4888,7 +4898,7 @@ See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
   onto an input or a second name for a vector that still grows, raise
   `CppEmissionError`: a C++ array value holds its own length, so the second
   name would miss later entries. See
-  [C++ vectors that grow](docs/src/cpp-growth.md).
+  [C++ vectors that grow](../../docs/src/cpp-growth.md).
 
 ## 0.2.84
 
@@ -4938,8 +4948,8 @@ See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
     runtime.
 
   Each raised `CppEmissionError` before. `push!` still does, and its message
-  now names what to write instead. See [C++ arrays](docs/src/cpp-arrays.md)
-  and [Base operations](docs/src/base-operations.md).
+  now names what to write instead. See [C++ arrays](../../docs/src/cpp-arrays.md)
+  and [Base operations](../../docs/src/base-operations.md).
 
 ## 0.2.80
 
@@ -4956,7 +4966,7 @@ See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
   parent's storage, as in Julia: nothing is copied. An output, a tuple's
   element or the value of a conditional still needs a copy
   (`permutedims(x)`, `Matrix(transpose(M))`), which the error now says. See
-  [C++ linear algebra](docs/src/cpp-linear-algebra.md).
+  [C++ linear algebra](../../docs/src/cpp-linear-algebra.md).
 
 ## 0.2.79
 
@@ -4978,7 +4988,7 @@ See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
   took 9 ms instead of 94 ms, and eight of them under `vmap` 57 ms instead of
   1.1 s; compiling that gradient took 15 s instead of 8 s. A right-hand
   side the per-lane solve does not run (listed under
-  [JAX ODE solves](docs/src/jax-ode.md)), a module without
+  [JAX ODE solves](../../docs/src/jax-ode.md)), a module without
   `jax.experimental.pallas` and `RK_JAX_ODE_KERNEL=off` still use diffrax,
   which fails there. Float64 modules on CPU are unaffected.
 - `jax.jacrev(jax.grad(f))` through a per-lane solve gives the second
@@ -5590,7 +5600,7 @@ See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
   Calls that need individual rows still use the operator's own product.
   Direct products, including dense ones, use the original computation at
   zero scale so the ordinary reverse result agrees with statistics off.
-  See [Sparse matrices and lazy products](docs/src/bound-data.md#sparse-matrices-and-lazy-products).
+  See [Sparse matrices and lazy products](../../docs/src/bound-data.md#sparse-matrices-and-lazy-products).
 
 ## 0.2.31
 
@@ -5820,7 +5830,7 @@ See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
   (branch `dogfood`): the registered 0.5.1 plan overwrites its own result.
   Native Enzyme reverse also needs Enzyme's `dogfood` repairs
   `fftw_complex_transforms` and `complex_power_derivatives`. New guide:
-  [Uniform Fourier sums](docs/src/fourier-sums.md).
+  [Uniform Fourier sums](../../docs/src/fourier-sums.md).
 - `cpp_source(...; runtime=:portable)`: complex vectors and scalars, unit
   ranges and records holding them cross the C boundary. A complex array is two
   arrays, its real and its imaginary parts.

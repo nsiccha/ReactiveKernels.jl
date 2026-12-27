@@ -3,10 +3,9 @@
 
 Usage: tool_inventory.py RK_ROOT OUTPUT_TOML [--package NAME=SUBDIRECTORY ...]
 
-The inventory names the checkout's commit and, for the root package and each
-nested package (by default every `packages/*` with a Project.toml), its version
-and the SHA-256 of every tracked file below it, keyed by its path relative to
-that package's root. A generation step reads the inventory to check that the
+The inventory names the checkout's commit and each package's version, with
+SHA-256 digests of tracked files relative to the package. The core also records
+the export tools relative to the repository. A generation step checks that the
 emitting packages, `export.py` and `vendor.py` are the recorded bytes before
 and after it runs (`vendor.py --tool-inventory`).
 """
@@ -24,7 +23,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--package", action="append", default=[],
                         help="NAME=SUBDIRECTORY of a package to record; may be repeated "
-                             "(default: the root package and every nested packages/* one)")
+                             "(default: every one in packages/)")
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
 
@@ -40,7 +39,7 @@ def main():
         if any(len(p) != 2 for p in packages):
             raise SystemExit("--package takes NAME=SUBDIRECTORY")
     else:
-        packages = [(tomllib.loads((root / "Project.toml").read_text())["name"], "")]
+        packages = []
         for project in sorted(root.glob("packages/*/Project.toml")):
             if str(project.relative_to(root)) in files:
                 packages.append((tomllib.loads(project.read_text())["name"],
@@ -54,9 +53,12 @@ def main():
         lines += [f"\n[packages.{name}]", f'version = "{project["version"]}"',
                   f"\n[packages.{name}.files]"]
         for file in files:
-            if not file.startswith(prefix):
+            if file.startswith(prefix):
+                relative = file[len(prefix):]
+            elif name == "ReactiveKernels" and file.startswith("benchmark/cpp_export/"):
+                relative = file
+            else:
                 continue
-            relative = file[len(prefix):]
             # TOML literal strings keep the tracked path exactly.
             if "'" in relative or "\n" in relative:
                 raise SystemExit(f"unsupported tracked path: {relative!r}")

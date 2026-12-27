@@ -8,7 +8,7 @@ module CppGradientEntryTests
 # `digamma` uses Boost.Math).
 using ReactiveKernels, ReactiveKernelsCpp, SpecialFunctions, Test, Libdl
 import Eigen_jll
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel ge_model(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin
     lp = begin

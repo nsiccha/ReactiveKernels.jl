@@ -5,7 +5,7 @@ module CppPlatePartitionTests
 using ReactiveKernels, ReactiveKernelsCpp, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
-include("../../../test/plate_partition_cases.jl")
+include("../../ReactiveKernels/test/plate_partition_cases.jl")
 
 const TYPES = (; label = Int)
 const DATA = (:row, :y, :unit, :reading)

@@ -22,7 +22,7 @@ using ReactiveKernels: FactorizationFailure, NumericalFailure, ODESolveFailure,
     cpp_source, js_source, js_run
 using DifferentiationInterface: AutoEnzyme, gradient
 import Enzyme, Eigen_jll
-include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 const EIGEN_INCLUDE = let override = get(ENV, "RK_CPP_EIGEN_INCLUDE", "")
     isempty(override) ? joinpath(Eigen_jll.artifact_dir, "include", "eigen3") : override

@@ -4,7 +4,7 @@
 module JAXSeldomTests
 using ReactiveKernels, ReactiveKernelsCpp, ReactiveKernels.Procedures, LinearAlgebra, Test
 import ReactiveKernelsJS
-include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 # A factor made anew when the metric has changed, and one with no mark.
 @kernel refreshed(metric::Matrix{Float64}, kept::Matrix{Float64}, q::Vector{Float64}, changed::Bool) = begin

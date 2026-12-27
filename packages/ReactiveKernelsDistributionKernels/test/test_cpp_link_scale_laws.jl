@@ -5,7 +5,7 @@ using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     bernoulli, beta, beta_binomial, binomial, gamma, gumbel, negative_binomial, weibull
 import SpecialFunctions
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 # Densities that select a formula by a limit of `Float64` (the smallest
 # normal number, half the unit roundoff). `cpp_source` refuses a number it

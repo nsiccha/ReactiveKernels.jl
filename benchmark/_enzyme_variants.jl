@@ -268,7 +268,7 @@ function _set_compat!(path, project, compat, bounds, drop)
 end
 
 _root_enzyme_compat() =
-    TOML.parsefile(joinpath(@__DIR__, "..", "Project.toml"))["compat"]["Enzyme"]
+    TOML.parsefile(joinpath(@__DIR__, "..", "packages", "ReactiveKernels", "Project.toml"))["compat"]["Enzyme"]
 
 "Resolve at PRESERVE_DIRECT; record and fall back to Pkg's tiered resolve if that is unsatisfiable."
 function _resolve_with_fallback!(resolve, selection)

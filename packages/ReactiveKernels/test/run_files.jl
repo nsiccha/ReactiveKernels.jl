@@ -13,7 +13,7 @@
 # change that lands runs its files whole.
 #
 # Most of a file that only checks emitted text or small values is compile time.
-# While you work on one, `julia --compile=min -O0 … test/runtests.jl <file>`
+# While you work on one, `julia --compile=min -O0 … packages/ReactiveKernels/test/runtests.jl <file>`
 # interprets it instead, about twice as fast for `test_flatppl_source.jl`.
 module RunFiles
 using Test
@@ -153,9 +153,9 @@ function tested(result)
 end
 
 # One line per event of a file, for people and for the tools that follow a run:
-# `TEST_FILE passed test/test_cholesky.jl 12.3 s`. Written in one piece, since
+# `TEST_FILE passed packages/ReactiveKernels/test/test_cholesky.jl 12.3 s`. Written in one piece, since
 # several processes can share a log.
-const REPOSITORY = dirname(@__DIR__)
+const REPOSITORY = normpath(joinpath(@__DIR__, "..", "..", ".."))
 function report(event, c::Chosen, seconds = nothing)
     path = replace(relpath(c.path, REPOSITORY), '\\' => '/')
     time = seconds === nothing ? "" : string(" ", round(seconds; digits = 1), " s")

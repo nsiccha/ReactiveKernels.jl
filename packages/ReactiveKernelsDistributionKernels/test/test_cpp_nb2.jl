@@ -2,7 +2,7 @@ module CppNegativeBinomialTests
 
 using Test, Libdl, ReactiveKernels, ReactiveKernelsCpp
 import SpecialFunctions
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     negative_binomial2, dirichlet_multinomial_logdensity

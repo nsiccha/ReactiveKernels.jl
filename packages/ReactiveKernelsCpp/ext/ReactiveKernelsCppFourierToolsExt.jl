@@ -8,7 +8,7 @@ const RK = ReactiveKernels
 const FT = FourierTools
 
 # `isapprox` is the dependency's unit-circle
-# check with Julia's default tolerance (`RK._czt_isapprox`, `../../src/fourier.jl`).
+# check with Julia's default tolerance (`RK._czt_isapprox`, `../../ReactiveKernels/src/fourier.jl`).
 function ReactiveKernelsCpp._cpp_external_call(ctx, ::typeof(isapprox), args)
     length(args) == 2 && all(a -> a isa ReactiveKernelsCpp._CppValue && a.T <: AbstractFloat, args) || return nothing
     R = promote_type((a.T for a in args)...)

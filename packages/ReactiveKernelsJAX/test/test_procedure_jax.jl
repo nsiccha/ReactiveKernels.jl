@@ -12,8 +12,8 @@ using ReactiveKernels.Procedures
 using ReactiveKernelsJAX.ProceduresJAX
 using Test
 
-include(joinpath(@__DIR__, "..", "..", "..", "test", "procedure_cases.jl"))
-include(joinpath(@__DIR__, "..", "..", "..", "test", "procedure_jax_runs.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "procedure_cases.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "procedure_jax_runs.jl"))
 
 const NOT_ALLOWED = ErrorSite(:failure, "the value must be allowed")
 const NO_SLICE = ErrorSite(:argument, "a mapped kernel needs at least one slice")

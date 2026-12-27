@@ -1,7 +1,7 @@
 module CppStableRewritesTests
 # `cpp_source` computes a fragile composition in the stable form a prepared
-# program computes (`../../src/stable_rewrites.jl`), through the adapter every
-# source-reading target shares (`../../src/stable_recipes.jl`), and `simplify =
+# program computes (`../../ReactiveKernels/src/stable_rewrites.jl`), through the adapter every
+# source-reading target shares (`../../ReactiveKernels/src/stable_recipes.jl`), and `simplify =
 # false` keeps the literal arithmetic. The literal `log(exp(u))` is -Inf below
 # u = -745 and its reverse is NaN (snag `cpp-source-skips-2a29579b`). Values
 # are checked against native Julia in both runtimes; gradients, through static

@@ -8,7 +8,7 @@ using Pkg, TOML
 # active environment so later test processes can reuse its manifest. Each
 # revision has its own immutable directory. Only `url` + `rev` sources are
 # pins; a project's `path` sources name this repository's own packages.
-const RK_SOURCE_PROJECTS = (joinpath(@__DIR__, "..", "Project.toml"),
+const RK_SOURCE_PROJECTS = (joinpath(@__DIR__, "..", "packages", "ReactiveKernels", "Project.toml"),
     joinpath(@__DIR__, "..", "packages", "ReactiveKernelsPPLExamples", "Project.toml"))
 
 # ReactiveKernelsPPL lives in its own repository, nsiccha/ReactiveKernelsPPL.jl.
@@ -59,9 +59,9 @@ rk_ppl_dependency() =
     only(rk_source_dependencies(; projects = (RK_PACKAGES_PROJECT,), names = ("ReactiveKernelsPPL",)))
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    # The root project already has URL-based [sources]. Adding the exact URL
+    # The core package already has URL-based [sources]. Adding the exact URL
     # pins works on 1.10 too and avoids a path/URL conflict on newer Julia.
-    sources = TOML.parsefile(joinpath(@__DIR__, "..", "Project.toml"))["sources"]
+    sources = TOML.parsefile(joinpath(@__DIR__, "..", "packages", "ReactiveKernels", "Project.toml"))["sources"]
     Pkg.add([PackageSpec(; name, url=source["url"], rev=source["rev"])
              for (name, source) in sources])
 end

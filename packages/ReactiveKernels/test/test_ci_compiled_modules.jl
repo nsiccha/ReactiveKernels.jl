@@ -18,7 +18,7 @@ function _ci_workflow_sections(workflow)
 end
 
 @testset "CI uses ordinary compiled modules" begin
-    source = read(joinpath(@__DIR__, "..", ".github", "workflows", "test.yml"), String)
+    source = read(joinpath(@__DIR__, "..", "..", "..", ".github", "workflows", "test.yml"), String)
     sections = _ci_workflow_sections(source)
     @test sections !== nothing
     isnothing(sections) && return
@@ -77,8 +77,8 @@ end
     @test occursin("--compiled-modules=yes", smoke)
     # The pinned unregistered source dependencies are resolved into the
     # repository project before the fresh depot instantiates it.
-    sources = findfirst("--project=. deps/source_dependencies.jl", smoke)
-    instantiate = findfirst("--compiled-modules=yes --project=. -e 'using Pkg; Pkg.instantiate()", smoke)
+    sources = findfirst("--project=packages/ReactiveKernels deps/source_dependencies.jl", smoke)
+    instantiate = findfirst("--compiled-modules=yes --project=packages/ReactiveKernels -e 'using Pkg; Pkg.instantiate()", smoke)
     @test sources !== nothing && instantiate !== nothing &&
         last(sources) < first(instantiate)
     @test occursin("Pkg.precompile(; strict=true)", smoke)

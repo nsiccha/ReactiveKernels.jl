@@ -1,7 +1,7 @@
 # The tests that need the optional MutatingFunctions extension, in an
 # environment of their own that has it:
 #
-#     julia test/run_nonallocating_integration.jl [files, parts and options]
+#     julia packages/ReactiveKernels/test/run_nonallocating_integration.jl [files, parts and options]
 #
 # `run_files.jl` explains the arguments. If the active project already has
 # MutatingFunctions, the files run in it and nothing is installed. With `--here`
@@ -69,7 +69,7 @@ const FILES = [
     "test_scan_history_columns_nonallocating.jl",
     "test_reductions_along_dimension.jl",
     "test_reactive_nonallocating.jl",
-    "../packages/ReactiveKernelsBatchingExamples/test/test_batched_nonallocating.jl",
+    "../../ReactiveKernelsBatchingExamples/test/test_batched_nonallocating.jl",
     "test_joined_loops.jl",
     "test_plate_direct_reads_nonallocating.jl",
     "test_stable_rewrites_nonallocating.jl",
@@ -98,11 +98,11 @@ if HERE
 end
 
 using Pkg
-include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
+include(joinpath(@__DIR__, "..", "..", "..", "deps", "source_dependencies.jl"))
 
 const PACKAGES = ("DifferentiationInterface", "Enzyme", "BenchmarkTools", "StaticArrays", "SpecialFunctions")
 function install()
-    root = normpath(joinpath(@__DIR__, ".."))
+    root = normpath(joinpath(@__DIR__, "..", "..", ".."))
     # test_batched_nonallocating.jl exercises the reverse-mode gradient path, so
     # the integration environment also needs the AD and benchmarking stack.
     # test_nonallocating_throwing_exemplar.jl and
@@ -112,7 +112,7 @@ function install()
     Pkg.add(collect(PACKAGES))
     # MutatingFunctions comes from the PPL examples' source pin, the revision
     # every setup entrypoint uses.
-    Pkg.develop([PackageSpec(path = root); rk_source_dependencies()])
+    Pkg.develop([PackageSpec(path = joinpath(root, "packages", "ReactiveKernels")); rk_source_dependencies()])
     # test_nonallocating_mnist.jl runs the real MNIST example graph. Julia 1.10
     # ignores [sources], so the nested example packages are developed by path,
     # and ReactiveKernelsPPL from an exact checkout of the commit

@@ -9,9 +9,9 @@
         ("test_package_boundary.jl", "test_ci_compiled_modules.jl", "test_ad.jl")
     # A back end's file runs here if it is named, on every system.
     @test _select_test_files(["test_js_run"]) == ("test_js_run.jl",)
-    @test "ReactiveKernelsJS" in _loads(joinpath("..", "packages", "ReactiveKernelsJS", "test", "test_js_run.jl"))
+    @test "ReactiveKernelsJS" in _loads(joinpath("..", "..", "ReactiveKernelsJS", "test", "test_js_run.jl"))
     @test _select_test_files(["test_jax_source"]) == ("test_jax_source.jl",)
-    @test "ReactiveKernelsJAX" in _loads(joinpath("..", "packages", "ReactiveKernelsJAX", "test", "test_jax_source.jl"))
+    @test "ReactiveKernelsJAX" in _loads(joinpath("..", "..", "ReactiveKernelsJAX", "test", "test_jax_source.jl"))
     @test "ReactiveKernelsJAX" in _loads("test_alias_runtime_emission.jl")
     @test _select_test_files(["benchmark"]) ==
         ("test_package_boundary.jl", "test_ci_compiled_modules.jl",
@@ -49,8 +49,8 @@ test_files(directory) = [normpath(joinpath(directory, file)) for file in readdir
                          if startswith(file, "test_") && endswith(file, ".jl")]
 
 @testset "a runner reaches every test file" begin
-    packages = joinpath(@__DIR__, "..", "packages")
-    tests = filter(isdir, [joinpath(packages, name, "test") for name in readdir(packages)])
+    packages = joinpath(@__DIR__, "..", "..")
+    tests = filter(isdir, [joinpath(packages, name, "test") for name in readdir(packages) if name != "ReactiveKernels"])
     reached = Set{String}()
     for runner in [joinpath(@__DIR__, "runtests.jl"); joinpath(@__DIR__, "run_nonallocating_integration.jl");
                    joinpath.(tests, "runtests.jl")]

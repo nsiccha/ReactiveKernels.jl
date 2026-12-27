@@ -28,12 +28,12 @@ using ReactiveKernelsPPLExamples: EightSchoolsExample,
     GLMM1ModelExample, Bym2OffsetOnlyExample, BonesModelExample, MultiOccupancyExample
 using Test
 
-# Arguments choose files and parts of them, as `test/run_files.jl` explains:
+# Arguments choose files and parts of them, as `packages/ReactiveKernels/test/run_files.jl` explains:
 #     julia --project=packages packages/test.jl ReactiveKernelsPPLExamples test_lda_example.jl
-include(joinpath(@__DIR__, "..", "..", "..", "test", "run_files.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"))
 
 const FILES = [
-    "../../../test/test_native_ode.jl",
+    "../../ReactiveKernels/test/test_native_ode.jl",
     "../../ReactiveKernelsJAX/test/test_jax_ode.jl",
     "../../ReactiveKernelsJS/test/test_js_ode.jl",
     "../../ReactiveKernelsCpp/test/test_cpp_ode.jl",

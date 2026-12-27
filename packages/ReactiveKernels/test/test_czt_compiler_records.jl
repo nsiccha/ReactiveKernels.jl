@@ -1,6 +1,6 @@
 module CZTCompilerRecordTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
-include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 @traceable function complex_copy(x)
     y = zeros(eltype(x), length(x))

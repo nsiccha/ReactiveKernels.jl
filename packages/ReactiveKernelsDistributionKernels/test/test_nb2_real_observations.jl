@@ -5,7 +5,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: negative_bin
 using DifferentiationInterface: AutoEnzyme, gradient
 import Distributions as D
 import Enzyme, SpecialFunctions
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel scalar_density(observed::Float64, mu::Float64, phi::Float64) =
     negative_binomial2(mu, phi).logpdf(observed)

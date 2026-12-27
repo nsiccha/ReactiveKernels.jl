@@ -1,6 +1,6 @@
-# Arguments choose files and parts of them, as `test/run_files.jl` explains:
+# Arguments choose files and parts of them, as `packages/ReactiveKernels/test/run_files.jl` explains:
 #     julia --project=packages packages/test.jl ReactiveKernelsJS test_js_run.jl
-include(joinpath(@__DIR__, "..", "..", "..", "test", "run_files.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"))
 
 # `test_js_ode.jl` needs the ODE solvers: ReactiveKernelsPPLExamples runs it.
 const FILES = [

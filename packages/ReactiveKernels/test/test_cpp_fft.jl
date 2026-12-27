@@ -15,8 +15,8 @@ import AbstractFFTs
 using AbstractFFTs: rfft, irfft, brfft, fft, ifft, bfft
 include("cpp_test_helpers.jl")
 
-isdefined(@__MODULE__, :rk_jax_available) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
-isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "..", "packages", "ReactiveKernelsCpp", "test", "exported_c_symbols.jl"))
+isdefined(@__MODULE__, :rk_jax_available) || include("../../ReactiveKernelsJAX/test/jax_python.jl")
+isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "..", "..", "ReactiveKernelsCpp", "test", "exported_c_symbols.jl"))
 
 # EpiNow2's convolution with a symmetric kernel: O(n log n) through the
 # frequency domain, against the direct O(n^2) sum.
@@ -420,7 +420,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
                 # Its former akf[0]*0 padding read drew -Wmaybe-uninitialized
                 # in GCC 15's C build (snag cpp-fft-gcc-unin-cc0be62c).
                 write(unit, cpp_source(fft_loss; want = :loss, name = :fft_loss, runtime = :portable, gradient = :x))
-                export_py = joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export", "export.py")
+                export_py = joinpath(pkgdir(ReactiveKernels), "..", "..", "benchmark", "cpp_export", "export.py")
                 exported = success(pipeline(`$python $export_py $unit $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe`;
                                             stdout = log, stderr = log))
                 exported || print(read(log, String))

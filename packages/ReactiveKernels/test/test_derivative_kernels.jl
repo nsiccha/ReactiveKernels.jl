@@ -12,7 +12,7 @@ using ReactiveKernels, ReactiveKernelsCpp, DifferentiationInterface, Enzyme, Lin
 import ReactiveKernelsJS
 using ReactiveKernels.Procedures: Procedure, Call, Repeat, External, Mapped, interpret, output_types
 using ReactiveKernelsJAX.ProceduresJAX: jax_function, jax_prelude
-include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 include("cpp_test_helpers.jl")
 
 # The energy of a spring of stiffness `s` between the points `a` and `b`.

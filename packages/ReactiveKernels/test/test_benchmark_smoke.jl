@@ -10,7 +10,7 @@ using Test
 # benchmark runs: every script must PARSE, and every checked-in receipt must
 # validate.
 
-const _BENCH_DIR = joinpath(@__DIR__, "..", "benchmark")
+const _BENCH_DIR = joinpath(@__DIR__, "..", "..", "..", "benchmark")
 const _REPOSITORY_ROOT = normpath(joinpath(_BENCH_DIR, ".."))
 
 include(joinpath(_BENCH_DIR, "mnist_logistic_matrix_spec.jl"))

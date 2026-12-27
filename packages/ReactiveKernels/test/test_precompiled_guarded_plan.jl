@@ -153,8 +153,8 @@ end
             """)
         setup = """
             using Pkg
-            include($(repr(joinpath(root, "deps", "source_dependencies.jl"))))
-            # Julia 1.10 does not read the root package's [sources] table.
+            include($(repr(joinpath(root, "..", "..", "deps", "source_dependencies.jl"))))
+            # Julia 1.10 does not read the core package's [sources] table.
             Pkg.develop([PackageSpec[PackageSpec(path = path) for path in
                 $(repr((root, consumer)))]; rk_source_dependencies()])
             # The fresh process differentiates the image's planned body.

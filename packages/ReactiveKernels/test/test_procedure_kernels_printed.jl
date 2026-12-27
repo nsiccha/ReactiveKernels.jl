@@ -12,7 +12,7 @@ using DifferentiationInterface: AutoEnzyme
 import Enzyme
 using Test
 
-include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
+include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 const V, M, F = Vector{Float64}, Matrix{Float64}, Float64
 k(spec; options...) = KernelCallee(spec; options...)
