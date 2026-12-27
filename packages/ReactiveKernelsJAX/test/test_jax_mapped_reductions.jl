@@ -61,10 +61,27 @@ end
     total = sum(r -> x * sum(r), b)
 end
 @kernel over_first(x::Float64, b::Rows) = begin
-    total = sum(r -> sum(w * r[1] * x for w in (2.0, 3.0)), b)
+    total = sum(r -> sqrt(x * r[1]) + sum(x * p for p in r), b)
 end
 @kernel over_rows_from(x::Float64, b::Rows) = begin
     total = sum(r -> x * sum(r), b; init = x) + prod(r -> x * r[1], b; init = x)
+end
+# Julia compares or multiplies whole rows in these. The module has the numbers of all rows
+# in one array, whose largest entry or product is another value.
+@kernel row_product(x::Float64, b::Rows) = begin
+    total = prod(r -> x .* r, b; init = 2.0)
+end
+@kernel largest_row(x::Float64, b::Rows) = begin
+    total = x * sum(maximum(b))
+end
+@kernel smallest_row(x::Float64, b::Rows) = begin
+    total = x * sum(minimum(b))
+end
+@kernel rows_dot(x::Float64, b::Rows) = begin
+    total = x * dot(b, b)
+end
+@kernel rows_transposed(x::Float64, b::Rows) = begin
+    total = x * (b' * b)
 end
 
 @kernel counted(x::Float64, b::Rows) = begin
@@ -189,6 +206,12 @@ for kernel in (:over_rows, :over_first, :over_rows_from), (name, b) in (("full r
 end
 add(single, "single", (; v = Float32[1.1, 2.2]))
 
+@testset "jax_source refuses $f of whole rows" for (kernel, f) in (row_product => "prod", largest_row => "maximum", smallest_row => "minimum",
+                                                                      rows_dot => "dot", rows_transposed => "adjoint"),
+        layout in (:padded, :groups, :chains)
+    message = try jax_source(kernel; have = (:x, :b), want = :total, data = (:b,), plate_layout = layout) catch e; sprint(showerror, e) end
+    @test occursin("`$f` of whole rows", message)
+end
 @testset "jax_source: sum(f, x) and prod(f, x)" begin
     if rk_jax_available()
         jobs = [(; c..., layout) for c in CASES for layout in (:padded, :groups, :chains)]

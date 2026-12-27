@@ -36,6 +36,9 @@
 - **Fixed:** `sum(f, x)` and `prod(f, x)` over no entries raise an error in a `jax_source` module
   where they do in Julia, as `sum(f(a) for a in x)` already did. The module gave 0 or 1. For a sum
   that may have no entries, write `sum(f, x; init = 0.0)`. `sum(abs2, x)` is 0 in Julia and stays so.
+- **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
+  vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
+  modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
 
 ## 0.1.11
 

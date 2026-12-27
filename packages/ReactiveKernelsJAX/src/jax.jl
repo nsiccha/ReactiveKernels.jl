@@ -9843,6 +9843,7 @@ end
 for f in (adjoint, transpose)
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
         x = args[1]
+        _jax_ragged(x.T) && _jax_error("`", $f, "` of whole rows", _jax_where(ctx))
         ndims(x.T) == 1 && return _jax_result($f, args, x.code)
         v = _jax_result($f, args, "jnp.transpose(" * x.code * ")")
         m = ndims(x.T) == 2 ? _jax_padded_like(x) : 0
@@ -10185,6 +10186,8 @@ for (f, name, neutral) in ((prod, "jnp.prod", "1.0"), (maximum, "jnp.max", "-jnp
         end
         length(args) == 1 || _jax_error("this `", $f, "` call", _jax_where(ctx))
         x = args[1]
+        # Julia multiplies or compares whole rows here, not their numbers.
+        _jax_ragged(x.T) && _jax_error("`", $f, "` of whole rows", _jax_where(ctx))
         if $f === prod
             prepared = _jax_prepared_integer_reduction(ctx, prod, x)
             prepared === nothing || return prepared
@@ -10850,6 +10853,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(convert), args::Vector{_P
     _jax_traceable_or_lowered(ctx, convert, args)
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.dot), args::Vector{_PyVal})
+    any(a -> _jax_ragged(a.T), args) && _jax_error("`dot` of whole rows", _jax_where(ctx))
     # `dot(x, A, y)` is `dot(x, A * y)`, `x` conjugated as in two-argument
     # `dot`; the product takes the rule of `*` for `A`, a `Diagonal` included.
     # Julia sums over `x` first, which shows where flags leave out an infinite entry of it.
@@ -11797,7 +11801,8 @@ end
 # storage of the row itself repeats an entry: adding that one again could leave the domain
 # of a function that reads the sum.
 function _jax_function_call(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_PyVal})
-    length(args) == 1 && _jax_rank(args[1].T) == 1 || _jax_error("this `cumsum` call", _jax_where(ctx))
+    length(args) == 1 && _jax_rank(args[1].T) == 1 && !_jax_ragged(args[1].T) ||
+        _jax_error("this `cumsum` call", _jax_where(ctx))
     row = args[1]
     isempty(row.extent) && return _jax_result(cumsum, args, "jnp.cumsum(" * row.code * ")")
     row = _jax_bind!(ctx, :row, row)
