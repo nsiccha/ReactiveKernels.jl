@@ -664,9 +664,11 @@ end
 # 1.10 (snag `na-broadcast-act-38b42481`; upstream Enzyme behavior, see
 # `reactivekernels-use` §7t). So tainted materialize steps take this explicit
 # scalar loop over the instantiated `Broadcasted` instead (see `_ad_na_walk`).
-# Same-index element reads feed same-index writes, which is alias-safe by
-# construction with no unalias copy; the guard and the allocating fallback
-# mirror the extension's `apply!!` exactly.
+# Same-index element reads feed same-index writes, so the destination itself may
+# be an operand with no unalias copy. In a loop another operand can read the
+# destination's memory at other places, and then the result is a new array
+# (`_ad_na_shares_operand`); the guard and the allocating fallback mirror the
+# extension's `apply!!` exactly.
 @inline function _ad_na_materialize_loop!(
         slot::Base.RefValue, bc::Base.Broadcast.Broadcasted)
     cache = slot[]
@@ -674,7 +676,7 @@ end
     if cache isa AbstractArray &&
        Base.axes(cache) == Base.axes(instantiated) &&
        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
-       eltype(cache)
+       eltype(cache) && !_broadcast_reads_whole(cache, instantiated)
         # Index both sides with the `Broadcasted`'s own indices (the plate
         # loop's shape): a linear `Int` over `eachindex(cache)` is rejected
         # for N-D `Broadcasted` getindex on Julia 1.10, while the
@@ -690,11 +692,22 @@ end
         # check, so the values and the differentiated form are unchanged.
         # Several axes run nested loops (`_ad_na_fill!`).
         _ad_na_direct(cache, instantiated) && return _ad_na_direct_fill!(cache, instantiated)
-        return _ad_na_indexed_fill!(cache, instantiated)
+        _ad_na_shares_operand(cache, instantiated.args) ||
+            return _ad_na_indexed_fill!(cache, instantiated)
     end
     # Read-only slot (`_ad_na_cache_driver`): another shape's result is not kept.
     return Base.@noinline Base.Broadcast.materialize(bc)
 end
+
+# Whether an operand other than the destination itself shares its memory. In
+# `v = view(v, n:-1:1) .+ 1` inside a loop, `v` is the array that the pass before
+# filled, and the fill would read cells that it has already written.
+@inline _ad_na_shares_operand(cache, ::Tuple{}) = false
+@inline _ad_na_shares_operand(cache, args::Tuple) =
+    _ad_na_shares_operand(cache, first(args)) || _ad_na_shares_operand(cache, Base.tail(args))
+@inline _ad_na_shares_operand(cache, x::Base.Broadcast.Broadcasted) = _ad_na_shares_operand(cache, x.args)
+@inline _ad_na_shares_operand(cache, x::AbstractArray) = x !== cache && _shares_storage(cache, x)
+@inline _ad_na_shares_operand(cache, x) = false
 
 # Keep the linear loop in its caller. The loops for other indexing and the
 # allocating fallback above can each be compiled once per operand type,
@@ -1120,8 +1133,9 @@ Base.@nospecializeinfer function _ad_na_walk(@nospecialize(node), tainted::Set{S
             # `copyto!` override unaliases the shadowed destination against
             # every source, and the fresh-or-`Const` array phi trips static
             # activity analysis whenever a source array is `Const` (bound,
-            # folded, or inactive). The loop reads and writes the same index,
-            # so it is alias-safe without the unalias copy.
+            # folded, or inactive). The loop reads and writes the same index, and
+            # an operand that shares the destination's memory otherwise gets a
+            # new result (`_ad_na_shares_operand`).
             if ops[step] isa _MaterializeStep
                 return Expr(:call,
                             GlobalRef(@__MODULE__,

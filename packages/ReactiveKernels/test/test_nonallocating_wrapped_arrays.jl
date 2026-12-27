@@ -84,6 +84,101 @@ end
     @test x == [1.0, 2.0, 3.0] && m == [1.0 2.0; 3.0 4.0]
 end
 
+# The gradient has fill loops of its own (`_ad_na_materialize_loop!`). After `n` passes each
+# function here gives `x` in another order (`once` below, `n` times), plus `n`.
+@traceable function viewed(x, n)
+    v = copy(x)
+    for k in 1:n
+        v = view(v, length(v):-1:1) .+ 1.0
+    end
+    v
+end
+@traceable function gathered(x, n, p)
+    v = copy(x)
+    for k in 1:n
+        v = v[p] .+ 1.0
+    end
+    v
+end
+@traceable function transposed(x, n)
+    m = copy(x)
+    for k in 1:n
+        m = transpose(m) .+ 1.0
+    end
+    m
+end
+@traceable reads_all(i, v) = v[length(v) + 1 - i] + 1.0
+@traceable function captured(x, n, p)
+    v = copy(x)
+    for k in 1:n
+        v = reads_all.(p, Ref(v))
+    end
+    v
+end
+@traceable function gathered_rows(x, n, p)
+    m = copy(x)
+    for k in 1:n
+        m = m[p, :] .+ 1.0
+    end
+    m
+end
+@kernel turned_loss(x::Vector{Float64}, w::Vector{Float64}, n::Int, p::Vector{Int}) = begin
+    total::Float64 = sum(w .* turned(x, n))
+end
+@kernel viewed_loss(x::Vector{Float64}, w::Vector{Float64}, n::Int, p::Vector{Int}) = begin
+    total::Float64 = sum(w .* viewed(x, n))
+end
+@kernel gathered_loss(x::Vector{Float64}, w::Vector{Float64}, n::Int, p::Vector{Int}) = begin
+    total::Float64 = sum(w .* gathered(x, n, p))
+end
+@kernel captured_loss(x::Vector{Float64}, w::Vector{Float64}, n::Int, p::Vector{Int}) = begin
+    total::Float64 = sum(w .* captured(x, n, p))
+end
+@kernel rows_loss(x::Matrix{Float64}, w::Matrix{Float64}, n::Int, p::Vector{Int}) = begin
+    total::Float64 = sum(w .* gathered_rows(x, n, p))
+end
+@kernel transposed_loss(x::Matrix{Float64}, w::Matrix{Float64}, n::Int, p::Vector{Int}) = begin
+    total::Float64 = sum(w .* transposed(x, n))
+end
+# Where such a step makes its new array in one pass and fills the old one in another, registered
+# Enzyme 0.13.233 and 0.13.234 give a wrong value and gradient on Julia 1.12, also without
+# ReactiveKernels: they lose the pass that makes a new array. The repair on Enzyme's `dogfood`
+# line is `noinline_replaced_calls`.
+const WRONG_IN_ENZYME = VERSION.major == 1 && VERSION.minor == 12 && pkgversion(Enzyme) in (v"0.13.233", v"0.13.234") &&
+    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:noinline_replaced_calls))
+const WRONG_THERE = (turned_loss, viewed_loss, gathered_loss, transposed_loss)
+@testset "the gradient of a loop that reads its array in another order: $(name)" for (name, spec, p, once) in (
+        ("an array type of the user", turned_loss, [1, 2, 3], reverse), ("a view", viewed_loss, [1, 2, 3], reverse),
+        ("a gather", gathered_loss, [2, 3, 1], x -> x[[2, 3, 1]]), ("a whole array in each cell", captured_loss, [1, 2, 3], reverse),
+        ("rows of a matrix", rows_loss, [2, 1], x -> x[[2, 1], :]), ("a transpose", transposed_loss, [1, 2, 3], permutedims))
+    x, w = spec in (transposed_loss, rows_loss) ? ([1.0 2.0; 3.0 5.0], [0.5 -1.0; 2.0 0.25]) : ([1.0, 2.0, 3.5], [0.5, -1.0, 2.0])
+    after(x, n) = foldl((x, _) -> once(x), 1:n; init = x)
+    # What `x` gets back for `w`: the same way, three or two times round.
+    back(w, n) = after(w, spec === gathered_loss ? 2n : n)
+    program = prepare_nonallocating(prepare(spec; want = :total), x, w, 2, p)
+    for (active, slope) in ((:x, n -> back(w, n)), (:w, n -> after(x, n) .+ n))
+        ad, gradient = prepare_ad(program, REV, x, w, 2, p; active), zero(x)
+        for n in (2, 1, 3, 4, 2)
+            value, = ad_value_and_gradient!(ad, gradient, x, w, n, p)
+            known = WRONG_IN_ENZYME && active === :x && n > 1 && spec in WRONG_THERE
+            @test value ≈ sum(w .* (after(x, n) .+ n)) && gradient ≈ slope(n) broken = known
+        end
+    end
+end
+
+# The fill takes any broadcast, also one that reads the whole array through something that is
+# no array itself. The kernels above are right without that question, so it is asked directly.
+@testset "the gradient's fill and an array that a broadcast reads whole: $(name)" for (name, reads) in (
+        ("a `Ref`", v -> Base.broadcasted(reads_all, [1, 2, 3], Ref(v))),
+        ("a tuple", v -> Base.broadcasted(+, Base.broadcasted(getindex, (v,), [3, 2, 1]), 1.0)),
+        ("a closure", v -> Base.broadcasted(i -> reads_all(i, v), [1, 2, 3])))
+    v = [1.0, 2.0, 3.5]
+    @test ReactiveKernels._ad_na_materialize_loop!(Ref(v), reads(v)) == [4.5, 3.0, 2.0]
+    @test v == [1.0, 2.0, 3.5]
+    # An entry read where it is written needs no new array.
+    @test ReactiveKernels._ad_na_materialize_loop!(Ref(v), Base.broadcasted(+, v, 1.0)) === v == [2.0, 3.0, 4.5]
+end
+
 # Pure methods that return their argument, or the array that it stores.
 struct Identity <: AbstractMatrix{Float64}
     n::Int
