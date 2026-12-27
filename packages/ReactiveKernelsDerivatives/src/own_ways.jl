@@ -239,7 +239,7 @@ function own_way(b::Builder, f, g, types; inner = false, alone = false)
     isempty(known.ways) && return nothing
     way = get!(() -> way_among(known.ways, call...), known.of_a_call, call)
     way === nothing && return nothing
-    in_reach, of_lines = packages_in_reach(b, g, types), roots(code_around(b).modules)
+    in_reach, of_lines = packages_in_reach(b, f, g, types), roots(code_around(b).modules)
     in_reach === nothing && return way
     get!(() -> way_among(filter(way -> !lacks_an_object(way.method, of_lines, in_reach), known.ways), call...), known.of_a_call, (call..., of_lines, in_reach))
 end
@@ -378,17 +378,21 @@ function roots_named!(found, T, is_a_constant = false)
     is_known
 end
 """
-The packages of which Julia's code can get an object where it computes something of the author's function `g` for `xs` of the `types`: those that the
-kernel has something of so far, and that of `g`. `nothing` where that is not known: the call has something in it that is not Julia's, or that can
-be anything, or `g` gives such a thing for the entries. The kernel is not whole yet where this is asked, and no name in the call shows what
-`twice(x) = Num(2x)` gives. What another value of the kernel leaves open does not get into this call.
+The packages of which Julia's code can get an object where it computes `f(g, xs...)` for `xs` of the `types`: those that the kernel has something
+of so far, and that of `g`. `nothing` where that is not known: the call has something in it that is not Julia's, or that can be anything, or `g`
+gives such a thing for the entries. The kernel is not whole yet where this is asked, and no name in the call shows what `twice(x) = Num(2x)`
+gives. What another value of the kernel leaves open does not get into this call.
 """
-function packages_in_reach(b::Builder, g, types)
+function packages_in_reach(b::Builder, f, g, types)
     # Where the module of each line is known, no package counts only because it is loaded.
     (g === Function || issubset(own_roots(b), roots(code_around(b).modules))) && return nothing
-    given = Core.Compiler.return_type(Tuple{g,map(entries_under_a_dot, types)...})
+    # A dot takes a `zip` as one value, and a `sum` runs over its pairs.
+    entries = Any[f === broadcast ? entries_under_a_dot(T) : eltype(T) for T in types]
+    Union{} in entries && return nothing
+    # A tuple of a `Float64` and an `Int` names them, and has the entry type `Real`.
+    given = g === typeof(identity) ? Any[T <: Tuple ? T : E for (T, E) in zip(types, entries)] : Any[Core.Compiler.return_type(Tuple{g,entries...})]
     in_the_call, at_hand = Set{Module}(), Set{Module}()
-    given !== Union{} && all(T -> roots_named!(in_the_call, T), Any[types; given]) && all(by_convention, in_the_call) || return nothing
+    !(Union{} in given) && all(T -> roots_named!(in_the_call, T), Any[types; given]) && all(by_convention, in_the_call) || return nothing
     foreach(T -> roots_named!(at_hand, T), Set{Any}(Iterators.flatten((values(b.types), Iterators.map(Core.Typeof, values(b.bindings)), (g,)))))
     sort!(filter(!by_convention, collect(at_hand)); by = string)
 end

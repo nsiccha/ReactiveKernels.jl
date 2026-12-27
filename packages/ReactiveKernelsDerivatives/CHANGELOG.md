@@ -212,7 +212,9 @@
   methods of yours of which the first gives an object of your package inside of Julia's code, and the second takes it and the view.
 - In such a kernel the methods that loaded packages have for Julia's own functions count as yours in other calls too, such as
   a `sum`. Not so one that needs an object of a package, where neither the call nor your kernel has one: with StructArrays and
-  StaticArrays, which SciMLSensitivity loads, their method for `similar` does not count in a kernel of plain arrays.
+  StaticArrays, which SciMLSensitivity loads, their method for `similar` does not count in a kernel of plain arrays. That misses
+  two methods of a package of which the first takes the place of one of Julia's own and gives an object of the package, as one
+  for `zero(::Type{Float32})` could, and the second needs that object.
   - **Limit:** all of them count where an operand of the call, or what your function gives in it, is not of Julia's own types, or
     where its type is not known. The kernel can then be refused though no such method runs, with the message that `sum` may
     come to a method of yours for `similar`.

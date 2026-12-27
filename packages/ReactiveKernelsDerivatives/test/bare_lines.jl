@@ -342,6 +342,10 @@ end
     fit = normal(y, level, precision)
     lp::Float64 = fit - sum(cos, q) - sum(q .^ 2) / 2
 end
+times((a, b)) = a * b
+weighted((i, a)) = i * a
+@kernel over_a_zip(q::V, x::V) = begin; lp = sum(times, zip(x, q)); end
+@kernel over_an_enumerate(q::V) = begin; lp = sum(weighted, enumerate(q)); end
 @kernel holds_one(q::V, held::P.Theirs{Float64}) = begin; lp = sum(q); end
 @kernel holds_a_list(q::V, held::Vector{Tuple{Int,P.Theirs{Float64}}}) = begin; lp = sum(q); end
 # What is in here does not get into the `sum`.
@@ -355,6 +359,10 @@ twice(x) = P.Num(2x)
 at_times(x) = x > 0 ? P.Num(x) : x
 anything(x) = Base.inferencebarrier(x)
 ours(x) = 2x
+of_a_pair((a, b)) = P.Num(a * b)
+# Asked about the vector, this gives a number of Julia's.
+of_an_entry(x) = 1.0
+of_an_entry(x::Float64) = P.Num(x)
 @kernel maps_twice(q::V) = begin; a = map(twice, q); lp = sum(q); end
 @kernel maps_in_place(q::V) = begin; a = map(v -> twice(v), q); lp = sum(q); end
 end
@@ -377,7 +385,7 @@ const FOR_THEIR_ARRAY = similar => :(Base.similar(::Type{<:$(P.Theirs){T}}, n::T
 const FOR_THEIR_NUMBER = similar => :(Base.similar(x::Vector{Float64}, ::Type{<:$(P.Num)}, n::Dims{1}) = Vector{$(P.Num)}(undef, n))
 const PLAIN = (:plate_with_for => ([0.3], [1.0, 2.0]), :plate_with_do => ([0.3], [1.0, 2.0]), :with_a_scan => ([0.3, 0.8], [1.0 2.0; 0.5 0.1]), :sum_alone => ([0.3, 0.8],),
     :sum_over_an_axis => ([0.3, 0.8], [1.0 2.0; 0.5 0.1]), :calls_two_kernels => ([1.1, 0.4, -0.3], [0.5, 1.5], [0.2, 0.7], [2.0 0.3; 0.3 1.0]),
-    :holds_anything => ([0.3, 0.8], Any[1.0]))
+    :over_a_zip => ([0.3, 0.8], [0.5, 2.0]), :over_an_enumerate => ([0.3, 0.8],), :holds_anything => ([0.3, 0.8], Any[1.0]))
 of_plain() = Any[try Base.invokelatest(gradient, getglobal(BesideAPackage, name), args...) catch e; e isa GradientError ? sprint(showerror, e) : rethrow() end for (name, args) in PLAIN]
 @testset "a method that needs an object of a package does not make the gradient refuse a kernel without one" begin
     alone, by_an_extension = of_plain(), beside(of_plain, EXTENDS_IT, FOR_THEIR_ARRAY, FOR_THEIR_NUMBER)
@@ -402,20 +410,27 @@ end
 # `map(twice, x)` runs `similar(x, Num, dims)`. The kernel is not whole yet where this is asked, and nothing in it shows the `Num`.
 @testset "and where the function of the call gives one, or something that is not known" begin
     D, own, V = ReactiveKernelsDerivatives, BesideAPackage, Vector{Float64}
-    may_meet(f, g, T = V) = task_local_storage(D.AUTHORS, D.authors_of(Any[own, nothing])) do
-        D.own_way(D.Builder(own), f, g, Any[T]) !== nothing
+    may_meet(f, g, types...) = task_local_storage(D.AUTHORS, D.authors_of(Any[own, nothing])) do
+        D.own_way(D.Builder(own), f, g, Any[types...]) !== nothing
     end
+    pairs_of, counted = Base.Iterators.Zip{Tuple{V,V}}, Base.Iterators.Enumerate{V}
     plain = [typeof(identity), typeof(abs2), typeof(own.ours), Type{Float64}]
     gives_one = [typeof(own.twice), typeof(own.at_times), typeof(own.anything), Function, typeof(P.unchanged), Type{P.Num}]
     holds_one = [Vector{P.Num}, Vector{Real}, Vector{Any}, Vector{P.Theirs{Float64}}, Vector{Union{Float64,P.Num}}]
     asked = beside(EXTENDS_IT, FOR_THEIR_NUMBER, FOR_THEIR_ARRAY) do
-        [may_meet(f, g) for f in (map, sum), g in plain], [may_meet(f, g) for f in (map, sum), g in gives_one], [may_meet(sum, typeof(identity), T) for T in holds_one], map(why_not, (:maps_twice, :maps_in_place))
+        [may_meet(f, g, V) for f in (map, sum), g in plain], [may_meet(f, g, V) for f in (map, sum), g in gives_one], [may_meet(sum, typeof(identity), T) for T in holds_one], map(why_not, (:maps_twice, :maps_in_place)),
+            [may_meet(sum, typeof(own.times), pairs_of), may_meet(sum, typeof(own.weighted), counted), may_meet(sum, typeof(identity), Tuple{UInt8,Float64}), may_meet(copyto!, typeof(identity), V, V)],
+            [may_meet(sum, typeof(own.of_a_pair), pairs_of), may_meet(sum, typeof(own.of_a_pair), counted), may_meet(sum, typeof(own.of_an_entry), Union{V,Nothing}), may_meet(sum, typeof(identity), Vector{Union{}}),
+                may_meet(copyto!, typeof(identity), V, Vector{P.Num}), may_meet(sum, typeof(identity), Tuple{P.Num,Float64})]
     end
     @test !any(asked[1])
     @test asked[2] == trues(2, length(gives_one))
     @test all(asked[3])
     # The gradient takes neither of these two in any case.
     @test all(!=("taken"), asked[4])
+    # The function of a `sum` gets one pair of a `zip`, and not all of it.
+    @test !any(asked[5])
+    @test all(asked[6])
 end
 # One that gives an object of the package without having been given one is refused itself, and so is a style for the dots.
 @testset "a second method, for what a first one gives" begin
