@@ -50,7 +50,7 @@ function _display_dotted_operator(op, operands)
     dotted = _dotted_operator(op, operands)
     dotted === nothing && return nothing
     length(operands) == 2 || op === :+ || op === :* || return nothing
-    foldl((left, right) -> Expr(:call, dotted, left, right), operands)
+    _fold_left((left, right) -> Expr(:call, dotted, left, right), operands)
 end
 
 # The dotted operator that a dotted call of an operator can be written with:
@@ -161,7 +161,7 @@ function _display_applied_source(ex::Expr, dots::Bool)
     lambda isa Expr && lambda.head === :-> && lambda.args[1] isa Expr &&
         lambda.args[1].head === :tuple || return nothing
     params = lambda.args[1].args
-    length(params) == length(ex.args) - 1 && all(p -> p isa Symbol, params) ||
+    length(params) == length(ex.args) - 1 && _all_of(p -> p isa Symbol, params) ||
         return nothing
     body = lambda.args[2]
     body isa Expr && body.head === :block && length(body.args) == 1 &&

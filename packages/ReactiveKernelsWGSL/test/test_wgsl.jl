@@ -862,11 +862,74 @@ end
     end
     @test_throws "the result `cells` is a list of vectors" wgsl_source(wgsl_joined_cells, x, 3; want = (:cells, :joined))
 end
+@kernel wgsl_grouped_rows(x::Vector{Float64}, rows::Vector{Vector{Vector{Int64}}}, k::Int64) = begin
+    y = plate(eachindex(rows[k])) do i
+        cell::Float64 = x[rows[k][i][1]]
+    end
+end
+@kernel wgsl_blocks(z::Vector{Float64}, blocks::Vector{UnitRange{Int64}}, k::Int64) = begin
+    y::Vector{Float64} = 2.0 .* z[blocks[k]]
+end
+@kernel wgsl_deep(rows::Vector{Vector{Vector{Vector{Float64}}}}, k::Int) = begin
+    y = k == 0 ? 0.0 : rows[k][1][1][1]
+end
+@testset "wgsl_source: nested input lists and ranges" begin
+    x = collect(1.0:6.0)
+    rows, blocks = [[[1, 2], [3]], [[4]]], [1:2, 3:6]
+    nested = wgsl_source(wgsl_grouped_rows, x, rows, 1; shared = (:rows, :k))
+    ranges = wgsl_source(wgsl_blocks, x, blocks, 2; shared = (:blocks, :k))
+    # More groups, empty groups and different lengths have the same shader.
+    more = [[Int[]], Vector{Int}[], [[6], [2, 3]], rows...]
+    @test wgsl_source(wgsl_grouped_rows, x, more, 3; shared = (:rows, :k)).shader == nested.shader
+    @test wgsl_source(wgsl_blocks, x, [2:1, 1:6, 4:5], 3; shared = (:blocks, :k)).shader == ranges.shader
+    deep = [[[[1.25]]], [[[0.5]]]]
+    guarded = wgsl_source(wgsl_deep, empty(deep), 0; shared = (:rows,), pairs = true)
+    @test guarded.shader == wgsl_source(wgsl_deep, deep, 2; shared = (:rows,), pairs = true).shader
+    for (spec, data, k) in ((wgsl_grouped_rows, more, 3), (wgsl_blocks, blocks, 2))
+        @test isempty(wgsl_refusals(spec, x, data, k))
+        report = wgsl_precision(spec, (x, data, k))
+        @test isempty(report.failures) && only(report.results).absolute == 0
+    end
+    if rk_wgsl_available(nested)
+        xs = (x, reverse(x))
+        given = vcat(xs...)
+        @test_throws "\"sizes\" lacks \"y\"" rk_wgsl_evaluate(nested, (; x = given, rows = [[[1], [3, 4]], [[4]]], k = 1), 2)
+        for (r, k) in ((rows, 1), (more, 3), (more, 2))
+            got = rk_wgsl_evaluate(nested, (; x = given, rows = r, k), 2; sizes = "{ y: [$(length(r[k]))] }")
+            @test all(iszero, got["failures"])
+            @test got["y"] == vcat([prepare(wgsl_grouped_rows)(v, r, k) for v in xs]...)
+        end
+        # A different number of rows before the second item. An empty first row
+        # fails only the item that reads it.
+        own = wgsl_source(wgsl_grouped_rows, x, rows, 1)
+        got = rk_wgsl_evaluate(own, (; x = given, rows = [rows, more], k = [1, 3]), 2; sizes = "{ y: [2] }")
+        @test all(iszero, got["failures"])
+        @test got["y"] == [1, 3, 1, 5]
+        got = rk_wgsl_evaluate(own, (; x = given, rows = [more, rows], k = [1, 2]), 2; sizes = "{ y: [1] }")
+        @test iszero.(got["failures"]) == [false, true]
+        @test last(got["y"]) == 3
+        got = rk_wgsl_evaluate(guarded, (; rows = empty(deep), k = [0, 1]), 2)
+        @test iszero.(got["failures"]) == [true, false]
+        got = rk_wgsl_evaluate(guarded, (; rows = deep, k = [0, 2]), 2)
+        @test all(iszero, got["failures"]) && got["y"] == [0, 0.5]
+        for (b, k) in ((blocks, 2), ([2:3, 4:3], 1), ([2:3, 4:3], 2))
+            fields = (; start = first.(b), stop = last.(b))
+            got = rk_wgsl_evaluate(ranges, (; z = given, blocks = fields, k), 2; sizes = "{ y: [$(length(b[k]))] }")
+            @test all(iszero, got["failures"])
+            @test got["y"] == vcat([prepare(wgsl_blocks)(v, b, k) for v in xs]...)
+        end
+        per_item = wgsl_source(wgsl_blocks, x, blocks, 2)
+        fields = (; start = [1, 3, 2, 2], stop = [2, 6, 5, 3])
+        got = rk_wgsl_evaluate(per_item, (; z = given, blocks = fields, k = [2, 1]), 2)
+        @test all(iszero, got["failures"])
+        @test got["y"] == vcat(2 .* x[3:6], 2 .* reverse(x)[2:5])
+    end
+end
 @kernel wgsl_other_input(x::Float64, r) = begin
     y = 2x
 end
 @testset "wgsl_source: an input of another type is named" begin
-    for other in (["a"], "a", Dict(1 => 2), [[[1.0]]], [ones(2, 2)], Int8[1], [1 => "a"])
+    for other in (["a"], "a", Dict(1 => 2), [[[Int8(1)]]], [ones(2, 2)], Int8[1], [1 => "a"])
         for shared in ((), (:r,))
             @test_throws "the input `r` is a `$(typeof(other))`" wgsl_source(wgsl_other_input, 1.0, other; shared)
         end
@@ -1179,6 +1242,34 @@ end
     @test_throws "the method of `wgsl_only_vectors` for Vector{Float64} cannot take" wgsl_source(wgsl_calls_only_vectors, x)
 end
 
+# `[a, b]` and `Float64[a, b]` as the calls that Julia makes of them, which generated code
+# may write: in a kernel, in a plate and in a function. The shader is the same.
+@traceable wgsl_pair_listed(x) = [x[1], x[2]] .* Float64[x[2], 3]
+@traceable wgsl_pair_called(x) = Base.vect(x[1], x[2]) .* getindex(Float64, x[2], 3)
+@kernel wgsl_list_literals(x::Vector{Float64}) = begin
+    out = [x[1], 2]
+    typed = Float64[x[1], 2]
+    cells = plate(1:2) do i
+        [x[i]]
+    end
+    joined = reduce(vcat, cells)
+    made = wgsl_pair_listed(x)
+end
+@kernel wgsl_list_calls(x::Vector{Float64}) = begin
+    out = Base.vect(x[1], 2)
+    typed = getindex(Float64, x[1], 2)
+    cells = plate(1:2) do i
+        Base.vect(x[i])
+    end
+    joined = reduce(vcat, cells)
+    made = wgsl_pair_called(x)
+end
+@testset "wgsl_source: a list of numbers written as a call" begin
+    x, want = [1.5, -2.0, 0.5], (:out, :typed, :joined, :made)
+    @test prepare(wgsl_list_calls; want)(x) == prepare(wgsl_list_literals; want)(x)
+    @test wgsl_source(wgsl_list_calls, x; want).shader == wgsl_source(wgsl_list_literals, x; want).shader
+end
+
 # Julia's own reductions with one of an expression inside.
 @traceable wgsl_three(x) = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
 @traceable wgsl_inner(v) = sum([v, 2v])
@@ -1203,6 +1294,58 @@ end
         @test all(iszero, got["failures"])
         for (k, name) in enumerate(want)
             @test isapprox(got[string(name)], getindex.(natives, k); rtol = 2e-6)
+        end
+    end
+end
+
+# An array of numbers whose type the code asks for, `eltype(x)[]`, is one of `Float64[]`: the
+# shader is the same. So is the join of a plate's cells that generated code writes, where
+# only a run tells how many there are.
+@kernel wgsl_entries_named(x::Vector{Float64}) = begin
+    y = isempty(x) ? Float64[] : 2 .* x
+    pair = Float64[x[1], 2]
+end
+@kernel wgsl_entries_asked(x::Vector{Float64}) = begin
+    y = isempty(x) ? eltype(x)[] : 2 .* x
+    pair = eltype(x)[x[1], 2]
+end
+@kernel wgsl_flat_cells(cells) = begin
+    values = eltype(cells) <: Number ? cells : (isempty(cells) ? eltype(eltype(cells))[] : reduce(vcat, cells))
+    return values
+end
+@traceable wgsl_entries_where(x::AbstractVector{T}) where {T} = isempty(x) ? T[] : T[x[1], 2]
+@kernel wgsl_joined_cells(x::Vector{Float64}, n::Int) = begin
+    cells = plate(1:n) do i
+        x .* i
+    end
+    joined = wgsl_flat_cells(cells)
+    again = plate(1:n) do i
+        i > 1 ? cells[i] .+ 1 : eltype(x)[]
+    end
+    nested = wgsl_flat_cells(again)
+    made = wgsl_entries_where(x)
+end
+@kernel wgsl_lists_asked(x::Vector{Float64}) = begin
+    cells = plate(1:2) do i
+        x .* i
+    end
+    y = reduce(vcat, isempty(cells) ? eltype(cells)[] : cells)
+end
+@testset "wgsl_source: an array of a type that the code asks for" begin
+    x, want = [1.5, -2.0, 0.5], (:y, :pair)
+    @test wgsl_source(wgsl_entries_asked, x; want).shader == wgsl_source(wgsl_entries_named, x; want).shader
+    # An empty list of lists is one of Julia's own.
+    @test_throws "in a branch or a loop" wgsl_source(wgsl_lists_asked, x)
+    want = (:joined, :nested, :made)
+    source, kernel = wgsl_source(wgsl_joined_cells, x, 2; want), prepare(wgsl_joined_cells; want)
+    if rk_wgsl_available(source)
+        for n in (2, 1)
+            items = [x, [0.25, 3.0, -1.0]]
+            got = rk_wgsl_evaluate(source, (; x = reduce(vcat, items), n = [n, n]), 2; sizes = "{ joined: [$(3n)], nested: [$(3n - 3)], made: [2] }")
+            @test all(iszero, got["failures"])
+            for (k, name) in enumerate(want)
+                @test isapprox(get(got, string(name), Float64[]), reduce(vcat, [kernel(y, n)[k] for y in items]); rtol = 2e-6)
+            end
         end
     end
 end
@@ -1318,6 +1461,48 @@ end
         # Arrays that do not fit fail the item.
         source = wgsl_source(wgsl_together, a, b, m, 0.5; want = :three)
         @test !iszero(only(rk_wgsl_evaluate(source, (; a, b = b[1:2], m = vec(m), k = [0.5]), 1; sizes = "{ three: [3] }")["failures"]))
+    end
+end
+
+# Sums over the cells of a plate that read arrays of different types: a `plate`, a loop
+# whose check of the indices goes over these arrays, and one with a factor for all cells,
+# which the lowering takes out of the sum.
+@kernel wgsl_gathered(q::Vector{Float32}, group::Vector{Int}, x::Vector{Float32}) = begin
+    cells = plate(group, x) do g, xi
+        q[g] * xi
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel wgsl_gathered_loop(q::Vector{Float32}, group::Vector{Int}, x::Vector{Float32}) = begin
+    @plate for i in eachindex(x)
+        cells[i] = q[group[i]] * x[i]
+    end
+    lp::Float32 = sum(cells)
+end
+@kernel wgsl_one_factor(q::Vector{Float32}, x::Vector{Float32}) = begin
+    @plate for i in eachindex(x)
+        cells[i] = q[1] * x[i]
+    end
+    lp::Float32 = sum(cells)
+end
+@testset "wgsl_source: a summed plate over arrays of 32 bits" begin
+    q, group, x = Float32[0.5, -2], [1, 2, 1, 2], Float32[1, 2, 3, 0.25]
+    for kernel in (wgsl_gathered, wgsl_gathered_loop, wgsl_one_factor)
+        gathers = kernel !== wgsl_one_factor
+        of(n, m = n) = gathers ? (; q, group = group[1:n], x = x[1:m]) : (; q, x = x[1:m])
+        source, native = wgsl_source(kernel, of(4)...), prepare(kernel)
+        if gathers
+            @test_throws DimensionMismatch native(of(3, 4)...)
+            @test_throws DimensionMismatch native(of(4, 3)...)
+        end
+        rk_wgsl_available(source) || continue
+        for n in (4, 1, 0)
+            got = rk_wgsl_evaluate(source, of(n), 1)
+            @test iszero(only(got["failures"])) && only(got["lp"]) ≈ native(of(n)...)
+        end
+        # Arrays that do not fit fail the item.
+        gathers && @test !iszero(only(rk_wgsl_evaluate(source, of(3, 4), 1)["failures"]))
+        gathers && @test !iszero(only(rk_wgsl_evaluate(source, of(4, 3), 1)["failures"]))
     end
 end
 
@@ -1537,4 +1722,79 @@ end
     # A statement written with `@.` shows as dotted operators, not as the calls it is recorded as.
     dotted = only(r for r in wgsl_refusals(wgsl_dotted, x) if r.step == "out")
     @test occursin("exp.(x) .+ names[1]", dotted.source) && !occursin("(+)", dotted.source)
+end
+
+# Reductions along an axis whose running value is no number. `logsumexp` has a pair, the
+# largest entry so far and a sum beside it, which the storage holds in two arrays.
+using ReactiveKernels.LogExpFunctions: logsumexp
+@traceable wgsl_less(U) = U .- logsumexp(U; dims = 1)
+# A set of simplexes, one in each column, as ReactiveKernelsPPL makes them.
+@traceable function wgsl_log_simplexes(U)
+    j = 1:size(U, 1)
+    w = U ./ sqrt.(j .* (j .+ one(eltype(U))))
+    z = vcat(zeros(1, size(U, 2)), .-(cumsum(w; dims = 1) .+ j .* w))
+    z .- logsumexp(z; dims = 1)
+end
+@kernel wgsl_logsumexp(q::Float64, X::Matrix{Float64}) = begin
+    columns::Vector{Float64} = vec(logsumexp(X .* q; dims = 1))
+    rows::Vector{Float64} = vec(logsumexp(X .* q; dims = 2))
+    both::Float64 = sum(logsumexp(X .* q; dims = (1, 2)))
+    whole::Float64 = logsumexp(X .* q)
+    given::Float64 = sum(logsumexp(X; dims = 1))
+    part::Vector{Float64} = vec(logsumexp(view(X, 1:2, 2:3); dims = 1))
+    turned::Vector{Float64} = vec(logsumexp(X'; dims = 1))
+    less::Matrix{Float64} = wgsl_less(X)
+    simplexes::Matrix{Float64} = wgsl_log_simplexes(X)
+end
+@kernel wgsl_logsumexp32(q::Vector{Float32}, X::Matrix{Float32}) = begin
+    lp::Float32 = sum(logsumexp(X .* q[1]; dims = 1))
+end
+@testset "wgsl_source: logsumexp along an axis" begin
+    want = (:columns, :rows, :both, :whole, :given, :part, :turned, :less, :simplexes)
+    X = [1.0 2.0 -3.0; 3.0 4.0 0.5]
+    source = wgsl_source(wgsl_logsumexp, 0.3, X; want)
+    kernel = prepare(wgsl_logsumexp; want)
+    narrow = wgsl_source(wgsl_logsumexp32, Float32[0.3], Float32[1 2; 3 4])
+    @test !occursin("f64", source.shader) && !occursin("f64", narrow.shader)
+    if rk_wgsl_available(source)
+        # Entries whose exponential overflows 32 bits, and entries far below the largest.
+        given = [(0.3, X), (60.0, X), (1.0, [200.0 -200.0 0.0; 199.0 -500.0 0.0]), (-1.0, 2 .* X)]
+        native = [kernel(q, m) for (q, m) in given]
+        got = rk_wgsl_evaluate(source, (; q = first.(given), X = reduce(vcat, vec.(last.(given)))), length(given))
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, (vec(collect(Float64, v[k])) for v in native)); rtol = 2e-6)
+        end
+        got = rk_wgsl_evaluate(narrow, (; q = Float32[0.3], X = Float32[1, 3, 2, 4]), 1)
+        @test all(iszero, got["failures"])
+        @test isapprox(got["lp"], [prepare(wgsl_logsumexp32)(Float32[0.3], Float32[1 2; 3 4])]; rtol = 2e-6)
+    end
+end
+# `mapreduce` and `reduce` along an axis, and functions that hand on keywords of several types.
+wgsl_keywords(x; by = 1, shift = 0.0, pair = (0.0, 0.0)) = x * by + shift + pair[2]
+wgsl_hands_on(x; kw...) = wgsl_keywords(x; kw...)
+@kernel wgsl_reduced(X::Matrix{Float64}) = begin
+    squares::Vector{Float64} = vec(mapreduce(abs2, +, X; dims = 1))
+    tops::Vector{Float64} = vec(reduce(max, X; dims = 2, init = 0.75))
+    above::Vector{Int} = vec(count(>(0.5), X; dims = 1))
+    spans::Vector{Float64} = [high - low for (low, high) in vec(extrema(X; dims = 2))]
+    moments::Vector{Float64} = [b - a^2 for (a, b) in vec(mapreduce(x -> (x, x^2), (p, r) -> (p[1] + r[1], p[2] + r[2]), X; dims = 1, init = (0.0, 0.0)))]
+    # The order of the entries counts, and none takes two running values.
+    noted::Vector{Float64} = [a + n for (a, n) in vec(reduce((p, x) -> (p[1] / 2 + x, p[2] + 1), X; dims = (1, 2), init = (0.25, 0)))]
+    # Two axes with a number to start at, and without one.
+    both::Vector{Float64} = [sum(X; dims = (1, 2))[1], maximum(X; dims = (2, 1), init = 3.5)[1], reduce(max, X; dims = (1, 2))[1]]
+    handed::Float64 = wgsl_hands_on(X[1]; by = 2, shift = 0.5) + wgsl_hands_on(X[2]; by = 3, pair = (1.0, 2.0))
+end
+@testset "wgsl_source: mapreduce along an axis, and keywords handed on" begin
+    want = (:squares, :tops, :above, :spans, :moments, :noted, :both, :handed)
+    given = [[1.0 2.0 -3.0; 3.0 4.0 0.5], [0.1 0.2 0.3; -0.4 0.6 0.9]]
+    source = wgsl_source(wgsl_reduced, given[1]; want)
+    native = map(prepare(wgsl_reduced; want), given)
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; X = reduce(vcat, vec.(given))), length(given))
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test isapprox(got[string(name)], reduce(vcat, (vec(collect(Float64, v[k])) for v in native)); rtol = 2e-6)
+        end
+    end
 end

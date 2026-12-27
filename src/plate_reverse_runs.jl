@@ -94,12 +94,12 @@ function _pr_index_run_source(ast)
     source, runs
 end
 
-@inline _pr_run_overlap(a::AbstractArray, b::AbstractArray) = Base.mightalias(a, b)
+@inline _pr_run_overlap(a::AbstractArray, b::AbstractArray) = _shares_storage(a, b)
 @inline _pr_run_overlap(a, b) = false
 @inline _pr_run_shadow_overlap(a, b) = _pr_run_overlap(a, b)
 @inline function _pr_run_shadow_overlap(a::SubArray, b::SubArray)
     _pr_gather_value(typeof(a)) && _pr_gather_value(typeof(b)) ||
-        return Base.mightalias(a, b)
+        return _shares_storage(a, b)
     # The one-pass adapter gathers through disjoint slices of one tape. Base's
     # outer-view check sees the shared tape even when those slices are disjoint.
     # Writes stay in the parents; index arrays are read and must not overlap
@@ -140,7 +140,7 @@ function _pr_index_run_schedule(reverse, runs, prepared, shadow, params, batched
         cached = Dict(op => Symbol(cells, :_read_, i) for (i, op) in enumerate(spec.operands))
         affected = Symbol[]
         for op in spec.operands
-            p = prepared[op]
+            p = prepared[op]::Symbol
             haskey(shadow, p) && !(p in affected) && push!(affected, p)
         end
         sums = Dict(shadow[p] => Symbol(cells, :_sum_, i) for (i, p) in enumerate(affected))

@@ -1401,6 +1401,78 @@ default_with(v) = @kernel function default_captures(x::V, s::Float64 = bump(x, v
     return s, t
 end
 
+# An array made by its type is new, and what it is made with is only read: a size,
+# here of no known type, and an array of numbers.
+const MADE_BY_TYPE = (:(Vector{Float64}(undef, n)), :(Vector{eltype(x)}(undef, n)),
+    :(Base.Array{Float64,1}(undef, n)), :(Array{Float64}(undef, (n,)...)), :(Vector(undef, n)),
+    :(BitVector(undef, n)), :(first(Vector{Float64}.(undef, (n, n)))), :(Vector{Float64}(x)))
+const READ_BY_TYPE = map(enumerate(MADE_BY_TYPE)) do (k, made)
+    helper = Symbol(:made_by_type_, k)
+    @eval @traceable function $helper(x, n)
+        y = $made
+        for i in eachindex(x)
+            y[i] = 2.0 * x[i]
+        end
+        y[1:1] .= 0.0
+        sum(y)
+    end
+    string(made) => @eval @kernel $(Symbol(:reads_by_type_, k))(x::V, n) = s::Float64 = $helper(x, n)
+end
+# But not where the new array holds an array it was given, or is a view of it.
+struct Sharing{T} <: AbstractVector{T}
+    entries::Vector{T}
+end
+Base.size(s::Sharing) = size(s.entries)
+Base.getindex(s::Sharing, i::Int) = s.entries[i]
+Base.setindex!(s::Sharing, v, i::Int) = (s.entries[i] = v)
+@traceable clears_entry(rows, n) = (y = Vector{Vector{Float64}}(rows); y[1][1] = 0.0; sum(y[1]) + n)
+@traceable clears_stored(x, n) = (y = Vector{Vector{Float64}}(undef, n); y[1] = x; y[1][1] = 0.0; sum(x))
+@traceable clears_shared(x, n) = (y = Sharing{Float64}(x); y[1] = 0.0; sum(x) + n)
+@traceable clears_renamed(x, n) = (Vector = Sharing; y = Vector{Float64}(x); y[1] = 0.0; sum(x) + n)
+@kernel by_entry(rows::Vector{V}, n) = s::Float64 = clears_entry(rows, n)
+@kernel by_stored(x::V, n) = s::Float64 = clears_stored(x, n)
+@kernel by_shared(x::V, n) = s::Float64 = clears_shared(x, n)
+@kernel by_renamed(x::V, n) = s::Float64 = clears_renamed(x, n)
+# A constructor of the author's may keep the array that it is given: one for a type of the
+# author's, and one for a type of Julia's that takes an argument of a type of the author's.
+Sharing{T}(::UndefInitializer, entries::Vector{T}) where {T} = Sharing{T}(entries)
+Sharing(::UndefInitializer, entries::Vector{T}) where {T} = Sharing{T}(entries)
+struct Keep end
+struct Other end
+# Of which type its value is, only the function itself says.
+pick(f) = isbitstype(typeof(f)) ? Keep() : Other()
+@traceable bits_of(x, k) = BitVector(undef, x, k)
+# This one makes no array: `Array` and these two types have only the empty type in common, by
+# which Julia 1.10 finds it for `Vector{Float64}(x)` as well.
+abstract type Unrelated end
+(::Type{T})(x::AbstractVector) where {T<:Union{Unrelated,Keep}} = x
+Base.BitVector(::UndefInitializer, x::BitVector, ::Keep) = x
+Base.BitVector(::UndefInitializer, ::Keep, ::Keep; x) = x
+Base.Vector{Float64}(x::Vector{Float64}, ::Keep) = x
+Base.Vector(s::Sharing{Float64}) = s.entries
+Base.Vector{Float64}(s::Sharing{Float64}) = s.entries
+const KEPT_BY_ANOTHER = map(enumerate((
+    (:(Sharing{Float64}(undef, x)), :V), (:(Sharing{eltype(x)}(undef, x)), :V), (:(Sharing(undef, x)), :V), (:(Sharing{Float64}(undef, x)), :Any),
+    (:(BitVector(undef, x, Keep())), :BitVector), (:(BitVector(undef, x, Keep())), :Any), (:(BitVector(undef, (x, Keep())...)), :BitVector),
+    (:(BitVector(undef, Keep(), Keep(); x)), :BitVector), (:(Vector{Float64}(x, Keep())), :V), (:(Vector{eltype(x)}(x, Keep())), :V),
+    (:(Vector{Float64}(x, Keep())), :Any), (:(Vector(x)), :(Sharing{Float64})), (:(Vector{Float64}(x)), :(Sharing{Float64})),
+    (:(Vector(x)), :AbstractVector), (:(Vector{Float64}(x)), :(AbstractVector{Float64})),
+    (:(begin k = x[1] ? Keep() : identity; BitVector(undef, x, k) end), :BitVector),
+    (:(BitVector(undef, x, pick(t -> t))), :BitVector), (:(begin k = pick(t -> t); BitVector(undef, x, k) end), :BitVector),
+    # The same function is read first with a `k` whose type is known.
+    (:(begin k = Other(); length(x) > 9 && bits_of(x, k); k = pick(t -> t); bits_of(x, k) end), :BitVector),
+    (:(begin k = Other(); g() = BitVector(undef, x, k); length(x) > 9 && g(); k = pick(t -> t); g() end), :BitVector),
+    (:(Vector{Float64}(x)), :Any), (:(V(x)), :Any), (:(Vector{eltype(x)}(x)), :Any), (:(Vector{Float64}((x,)...)), :Any),
+    # Known to be wrong: `x` has no known type and `Vector` no parameters.
+    (:(Vector(x)), :Any)))) do (k, (made, T))
+    helper = Symbol(:kept_by_another_, k)
+    @eval @traceable $helper(x) = (y = $made; y[1] = 0; 1.0 * sum(x))
+    x = [3.0, 1.0]
+    (replace(string(Base.remove_linenums!(made), ", x::", T), r"\s+" => " "), T === :BitVector || Meta.isexpr(made, :call) && made.args[1] === :BitVector ? BitVector([1, 0, 1]) :
+         occursin("Keep", string(made)) || occursin("undef", string(made)) ? x : Sharing{Float64}(x),
+     @eval @kernel $(Symbol(:keeps_by_another_, k))(x::$T) = s::Float64 = $helper(x))
+end
+
 @testset "inputs stay as they are" begin
 
 @testset "however the call is written: $name" for (name, form) in FORMS
@@ -1962,6 +2034,21 @@ end
     # An array made for the one call that writes into it is that call's own.
     @test !occursin("_owned_copy", string(code_expr(prepare(made_for_one_call))))
     @test keeps(prepare(made_for_one_call), 13.0, x)
+end
+
+@testset "an array made by its type copies no size: $name" for (name, form) in FORMS
+    x = [0.5, 0.0, 0.5]
+    @testset "$made" for (made, k) in READ_BY_TYPE
+        @test !occursin("_owned_copy", string(code_expr(prepare(k))))
+        @test keeps(form(k), 1.0, x, 3)
+    end
+    @test keeps(form(by_entry), 3.0, [[3.0, 1.0], [4.0]], 2)
+    for k in (by_stored, by_shared, by_renamed)
+        @test keeps(form(k), k === by_stored ? 1.0 : 3.0, [3.0, 1.0], 2)
+    end
+    @testset "an author's constructor: $made" for (made, x, k) in KEPT_BY_ANOTHER
+        @test keeps(form(k), 1.0, deepcopy(x)) broken = made == "Vector(x), x::Any"
+    end
 end
 
 @kernel draws(rng::MersenneTwister, z::V) = begin

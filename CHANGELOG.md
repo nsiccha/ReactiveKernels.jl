@@ -22,6 +22,345 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.396
+
+- **Fixed, wrong results.** ReactiveKernels did not see that an array is stored in a
+  `Diagonal`, a `Symmetric`, a triangular matrix or an array type of your own, and filled the
+  array again while it was in use. Affected were plate cells that return such an array in a
+  batched or non-allocating kernel, a loop such as `v = Reversed(v) .+ 1` in a non-allocating
+  kernel, results of `reuse = true` handed back in such an array, gradients for two active
+  inputs that share memory, as `x` and `Diagonal(x)`, and pullbacks. A destination of
+  `prepare_into` that is part of such an input is now refused, as a plain one was.
+- **Fixed, changed inputs.** A non-allocating kernel or reactive state no longer keeps an
+  array of the caller as its buffer where the first result of a step is that array. A product
+  `A * x` can return `x` itself for a matrix type of a package.
+- **Fixed:** in a non-allocating kernel, `any(isnan, x; dims = 2)` and other calls of `any`
+  and `all` with a function and `dims` returned a `BitMatrix` at the first call and a
+  `Matrix{Bool}` later. It is a `Matrix{Bool}` at every call, as in Julia.
+- **Fixed, reactive states.** `freeze!`, `checkpoint`, `copy` and `copyto!` of a
+  `CompiledReactiveState` share no array that a state fills again. A non-allocating state
+  overwrote an array given to `freeze!` and the values of a checkpoint. `copy` shared arrays
+  inside tuples, records and vectors, and `copyto!` wrote into the array that the destination
+  was created with. The first `copyto!` into a state now makes arrays of its own, which later
+  ones fill, also in tuples and records. Vectors of arrays and other objects are copied anew
+  at every call. `copyto!` also gives the right values where a state was given arrays of the
+  destination, `set!(a, x, get!(b, y))`, also inside an object or a function. A value frozen
+  while it is a view, or a part of a vector of arrays, a `Dict` or another container, keeps
+  its numbers, and so does what is computed from it. `freeze!(state, a, value)` can keep
+  `value` itself, so do not write into it afterwards; an array of the state is copied. An
+  object that holds a kernel, such as a model with its data, is shared, as the kernel is.
+- **Fixed, wrong results** of `jax_source`. Export a module again to get this. In
+  `prepare_data`, `t = B[:, 1]` was a view in a closure or a child kernel, and where `B` was
+  reached through a record, a tuple or a loop's variable. So was `permutedims(B)` or
+  `collect(B)` in a helper. `t` then changed with a later store into `B`. It is a copy now, as
+  in Julia.
+- **Fixed, wrong results** of `jax_source` with vectors of arrays in `prepare_data`. After
+  `rows = [r, s]`, `rows[1] = r` or `push!(rows, r)`, a store through `rows[1][1] = v` did not
+  always reach `r`, nor one into `r` reach `rows`. The same held for rows from `append!`,
+  `vcat`, a comprehension or `fill(r, n)`, which has one array `n` times. Where the other name
+  is read afterwards and NumPy keeps the two apart, the statement runs in the JAX functions
+  instead, and `jax_source` refuses it with a `JAXEmissionError` where they cannot run it.
+- **Fixed, wrong results** of `jax_source` with vectors that grow in `prepare_data`. After
+  `w = rows[1]; push!(w, x)`, `rows` kept the shorter vector. So did a record, list or
+  dictionary that holds `v` after `push!(v, x)`, `append!`, `filter!` or `unique!`, also for
+  `q` in `for q in rows`, after `vcat([v], more)`, `map(i -> v, 1:n)` or
+  `Dict(zip(names, [v, w]))`, and where a helper or a local function grows `v`. This is now a
+  `JAXEmissionError` where the shorter vector is read afterwards. Grow the vector before you
+  put it into the list, or put it back: `d[k] = w` after `w = d[k]; push!(w, x)`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a store such as `v[1] = 0.0` did
+  not reach the array of the same data in `Dict(zip(names, [v, w]))`,
+  `collect(zip(names, [v, w]))`, `get!(d, k, v)`, `values(d)` or `g[1][1] = v`. Nor did
+  `sort!(v)` or `reverse!(v)`, a local function `set!(t) = (v[1] = t)`, or `f(rows)` with
+  `f = w -> for q in w; q .*= 2; end`. Where the other name is read afterwards, this is a
+  `JAXEmissionError` now. So is `sort!(v)` or `v[1] = 0.0` after `v`, built with `push!`, was
+  put into a list, a record or a dictionary.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with functions such as
+  `f = w -> begin w[1] = 0.0; sum(w) end`. What a call `f(v)` stores into `v`, or appends to
+  it, now reaches every name of `v`. After `w = copy(w)` in the function, `f(v)` leaves `v` as
+  it was. What a statement reads before the store has the numbers from before it, as in
+  `f(v, 2 .* v)`, `v[1] + f(v)`, `(v[1], f(v))`, `v[1:2] .+= f(v)` and `v[1] + g(f, v)`, where
+  `g` calls `f`. The same holds for functions that write into a keyword argument or into an
+  array around them, also through another function, for `get!` or `delete!` inside a function,
+  for a function that has the name of one in Julia, and for `k[1]` in `rows[k[1]][2] += f(k)`
+  and `rows[k[1]][end] = f(k)`.
+  A call that gives the function one array twice where NumPy has two, as `f(M, vec(M))` or
+  `f([r, r])`, is a `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: `max(a, b, c)`, `min` of three or
+  more values and `log(b, x)`, also with dots. NumPy wrote the result into the third argument,
+  or into `x`. In the JAX functions these calls raised an error. `log(2, x)` of `Float32`
+  numbers is `Float32` now, as in Julia, and so is `c * x` after `c = pi`
+  in the same function. Where a loop or a branch gives `c` another number, as in
+  `c = y > 0 ? pi : 2.0`, `c * x` of `Float32` numbers was computed as `Float64`. It is a
+  `JAXEmissionError` now, also in the JAX functions: write `c = Float32(pi)`.
+- **Fixed, wrong results** of `jax_source`: in `a < f(v) < b`, Julia calls `f` before it reads
+  `a`, and the module read `a` first. In the JAX functions, `sum(q for q in v; init = f(v))`
+  took `v` from before the call of `f`, and `v[i:3] .= (i = 2; 0.0)` the new `i`.
+  `v[2:3] .= (v = a; 0.0)` stored into the new `v`. It stores into the old one in
+  `prepare_data` now, and is a `JAXEmissionError` in the JAX functions.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with a local function that reads a
+  vector which grows later, as `f = t -> maximum(v .- t); push!(v, 1.0); f(2.0)`, and with
+  `push!(v, (v = a; 2.0))`. A local function that reads a vector of arrays, `rows[1] .* t`,
+  no longer fails in Python after `push!(rows, r)`.
+- **Fixed, wrong results** of `jax_source`: with `f = t -> g!(v) * t`, where the
+  `@traceable` function `g!` writes into `v`, the store did not reach the `v` around `f`. It
+  does now. Where `f` is given to another function, or called in a broadcast or `map` in the
+  JAX functions, this is a `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: after
+  `let v = v; push!(v, 1.0); end` the outer `v` stayed shorter, and after `sort!(v)` in such a
+  `let` unsorted. That is right now where `v` was built with `push!`. Of another vector `v`,
+  growing it so is a `JAXEmissionError`. Where a name that grew once gets the array of another
+  name, `push!(u, 1.0); u = w; u[2] = 7.0`, the store did not reach `w`. This is a
+  `JAXEmissionError` too, where `w` is read afterwards.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with a dotted call over a vector
+  of arrays (0.2.368): `f.(rows)` left `rows` as it was where `f` writes into its argument, and
+  after `y = identity.(rows)` or `y = view.(rows, Ref(1:2))` a store into `y[1]` did not reach
+  `rows[1]`. Where the other name is read afterwards and NumPy keeps the two apart, both are a
+  `JAXEmissionError` now. So is a call whose writing function is an argument or a local one, as
+  `rows .|> f` or `g.(f, rows)`, also where `rows` is not read again.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a loop such as
+  `for q in v; f!(v); end` ran over the numbers from before `f!` wrote into `v`, also after
+  `v = float(v)`, which is the same array, and `for q in vec(A)` over those from before a store
+  into `A`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: in a loop such as
+  `for i in 1:2; v[4] = 0.0; v = x[1:4]; end` the second pass stored into `x`, because a slice
+  in NumPy shares the memory of its array. `v` gets a copy there now, as in Julia, also where a
+  function returns the slice.
+- **Fixed, wrong results** of `jax_source`: after `w = view(v, 1:3); u = +w`, `u` is `w` itself
+  in Julia, and a store into `u` did not reach `v`. It does now, or the program is refused
+  with a `JAXEmissionError`: leave out the `+`, or write `copy(w)`. The store is still lost
+  where the source does not show that `w` is a view: where a condition chooses `w`, where it
+  comes out of a tuple, a record or a list, and where it is the argument of a function.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with calls that write into an
+  argument without a name: `f!(collect(v))` and `f!([v[1:3]])` changed `v`, and where `w = v`,
+  `f!(g(v))` of a function `g` that gives `v` back left `w` as it was. The first and the last
+  give Julia's numbers now, the list of slices is a `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: a function that is given a record
+  and writes into an array of it, `f(o) = g!(o.v)` or `w = o.v; w[1] = 0.0`, left `o.v` of the
+  caller as it was. This is a `JAXEmissionError` now, also where the caller does not read `o.v`
+  again. Give the function the array itself.
+- **Fixed, wrong results** of `jax_source`: after `o = R(v, 1.0)` for a struct `R`, a store into
+  `v` did not reach `o.v`, nor one into `o.v` reach `v`. This is a `JAXEmissionError` now.
+- **Fixed, wrong results** of `jax_source`: after `w = v |> vec` or another function that gives
+  back its argument, and after `w = parent(view(v, 1:2))`, a store into `w` did not reach `v`.
+  It does now, or the program is refused with a `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in the JAX functions: a local function that writes
+  into an array it is given whole by a broadcast, `f.(Ref(v), 1:3)`, left `v` as it was. This
+  is a `JAXEmissionError` now, as for a `@traceable` function. Write into `v` in a loop. So is
+  one that writes into each row, as `f.(rows)` or `rows .|> f`, which got the numbers of a row
+  one by one.
+- **Fixed, wrong results** of `jax_source` in `prepare_data` with comprehensions that store
+  into an array around them, as `[begin c[1] += 1; c[1] * q end for q in x]`: each element had
+  a copy of `c`. One that gives a variable around it another value, `n += 1`, is now a
+  `JAXEmissionError`.
+- **Fixed, wrong results** of `jax_source` in `prepare_data`: `sort!(rows[1])`,
+  `filter!(f, st.v)` and the same of a view changed nothing. They are a `JAXEmissionError`
+  now. Give the vector a name, or store the sorted copy back.
+- **Fixed:** `jax_source` accepts a store into `B` after a helper returned `B[:, 1]`, which it
+  refused as if that were a view.
+- **Breaking:** `@kernel` refuses a statement that draws from one of Julia's random
+  generators, as `e = randn()` or `rand(rng)`. All cells of a plate could get one number, and
+  so could all calls with bound data. Take a key as an input and use `random_normal(key, i)`,
+  `random_uniform(key, i)` or `random_index(key, i, n)` ([Random
+  draws](https://nsiccha.github.io/ReactiveKernels.jl/dev/random)). `randn(Xoshiro(seed), n)`,
+  with a generator made in the same statement from a seed, is accepted. A draw in a function
+  that a statement calls is not found.
+- **Breaking:** the refusal of writes into arrays that a statement did not make (0.2.305)
+  covers default arguments, as `s = sum(x .+= 1)`, and `inv` definitions.
+
+## 0.2.395
+
+- **Breaking:** To call `jax_source` or `jax_driver`, add
+  `packages/ReactiveKernelsJAX` at the same revision and load it with
+  `using ReactiveKernelsJAX`. The requests, results and errors remain in
+  ReactiveKernels. Reading a result still needs only the core.
+- The procedure printer is now `ReactiveKernelsJAX.ProceduresJAX`. Packages
+  that add translations use the names documented by `?ReactiveKernelsJAX`,
+  such as `translate_call` and `elementwise`, in place of private core names.
+- FlatPPL and JAX share the core's graph copy for emission. Neither back
+  end loads the other.
+
+## 0.2.394
+
+- `Base.vect(a, b)` and `getindex(Float64, a, b)`, the calls that Julia makes of `[a, b]` and
+  `Float64[a, b]`, make their array in the item's storage, as those do. `wgsl_source` refused a
+  kernel with such a call, which generated code may write, and `prepare_nonallocating` of a
+  `Procedure` allocated there.
+
+## 0.2.393
+
+- An array of numbers in brackets makes its entries in the item's storage also where the code
+  asks for their type, as in `eltype(x)[]`, `typeof(a)[a, b]` or `T[a, b]` with `T = eltype(x)`,
+  a `T` that `where` binds or a constant of the module. Only a type written by its name in Base,
+  as in `Float64[a, b]`, did so: `wgsl_source` refused the others, and `prepare_nonallocating`
+  of a `Procedure` allocated there. A variable that the same code also gives something other than
+  a type stays as it was.
+
+## 0.2.392
+
+- `mapreduce`, `reduce`, `count` and `extrema` take `dims` in a kernel for a device, one
+  axis or two, as `sum` does. So does `logsumexp` of LogExpFunctions, which is made of
+  them: `wgsl_source` ended in a `MethodError` for `logsumexp(U; dims = 1)` of a matrix,
+  and refused it for a view and for `U'`. The running value may be a tuple, as in
+  `mapreduce(x -> (x, x^2), (p, r) -> p .+ r, U; dims = 1, init = (0.0, 0.0))`.
+
+## 0.2.391
+
+- **Fixed, changed input:** a prepared kernel no longer writes into its input through an array
+  that a constructor of yours made and that keeps what it was given. Since 0.2.384 every array
+  made with `undef`, and every `Vector{T}(...)`, counted as new. If a `@traceable` function then
+  wrote into such an array, the input changed, with `prepare` and with `prepare_nonallocating`.
+  There are two cases:
+  - an array type of your own, as in `y = MyArray{Float64}(undef, x); y[1] = 0` with
+    `MyArray{T}(::UndefInitializer, x) where {T} = MyArray{T}(x)`;
+  - a constructor of your own for one of Julia's array types, as in
+    `y = BitVector(undef, x, Keep()); y[1] = false` with
+    `Base.BitVector(::UndefInitializer, x::BitVector, ::Keep) = x`.
+
+  The same goes for `Vector{Float64}(x)` with a constructor of yours. The input is then copied.
+  `Vector{Float64}(undef, n)` still copies no size where only Julia's own constructors can apply.
+- **Known limit, not fixed:** if you define `Base.Vector(a::MyArray) = a.data`, which returns the
+  array that `a` holds, a `@traceable` function that writes into `Vector(x)` still changes an
+  input `x` whose type is not declared. This is older than 0.2.384. Declare the input's type, as
+  in `x::MyArray`.
+
+## 0.2.390
+
+- On Julia 1.13, ReactiveKernels keeps the compiled code that `@kernel`,
+  `prepare` and `prepare_ad` run when CategoricalArrays, DataStructures or
+  Distributions is loaded, before or after it. The first gradient of a small
+  kernel with a plate takes 19 to 23 CPU seconds with these packages loaded, as
+  it does without them. Before, it took 40 to 44. Twelve small functions that
+  ask for Enzyme's list of repairs are still compiled again. Values, gradients
+  and generated code are unchanged. `test/test_preparation_invalidation.jl`
+  now passes on Julia 1.13 as well as on 1.10.
+
+## 0.2.389
+
+- `wgsl_source` and the device form of a method (`prepare_device`) accept a
+  call of a rule from `derivative_rule` or `scalar_derivative_rule` for its
+  value, by itself, inside an expression and in a `plate`, a `scan` or a
+  `@traceable` function. The rule can also be one that the kernel took from
+  the code around it, or has through `bindings`. The value is computed by the code of the rule's
+  primal, whose arrays now stand in the item's storage. A gradient in a slot
+  still takes the derivative that the rule gives.
+- On a device, a comprehension in a kernel can read an array that the kernel
+  took from the code around it.
+
+## 0.2.388
+
+- With ReactiveKernelsWGSL 0.1.3, `wgsl_source` asks the providers registered
+  with `register_source_provider!` for positional calls to named helpers.
+  A package can supply the loop that fills an array even when its macro
+  generates the helper and the caller cannot mark it `@traceable`.
+
+## 0.2.387
+
+- **Fixed, wrong type:** with `prepare_nonallocating`, `sum` and `prod` over a view of one
+  entry give the type that Julia gives. `sum(view(b, i:i))` read the entry and returned it as
+  it was: an `Int32` for a `Vector{Int32}`, where Julia and `prepare` give an `Int64`, and a
+  `Bool` under `sum`, where they give an `Int`. Floats, and `maximum` and `minimum` of any
+  type, are unchanged.
+- **Fixed, wrong type:** a regression in 32 bits keeps its type when its data are bound. With
+  32-bit data beside 32-bit parameters the kernel returned a `Float64` once the data were
+  bound, and a `Float32` without bound data or with `bound_statistics = false`. The statistics
+  of bound data compute a location's rows in `Float64` or wider. Such a kernel now keeps its
+  own rows, so its bound data no longer make it faster. 64-bit parameters beside 32-bit
+  data give `Float64` rows as written and use the statistics as before. So does a 64-bit
+  literal in the location, as in `a .+ b .* x .+ 0.5`, where the types of `a` and `b` are
+  declared. Where a declared type is left open (`a::Real`), the types are read when the
+  kernel is called, and the literal is not seen then: called with 32-bit numbers, such a
+  kernel computes its `Float64` rows itself. A live value that the kernel computes from
+  inputs without a declared type, right in front of the location, is not read then
+  either. Beside 32-bit numbers it keeps the rows also where it is a `Float64` itself;
+  beside nothing but indices the statistics apply as before, also where it has 32 bits.
+- **Faster:** `prepare_nonallocating` runs neighbouring elementwise statements over
+  matrices of one size, and the sums over them, as one loop, as it does for vectors
+  since 0.2.343. A density like `sum(abs2, (X .- a) .* b)` and its gradient now take
+  as long for a matrix as for a vector with the same entries. The density took two to
+  seven times as long before. The last digits of such a sum can change.
+- `@plate for` over arrays of different types at the loop index, as in
+  `r[i] = y[i] - effect[group[i]]`, is type stable. The check that each array has the
+  loop's indices ran over all arrays at once, so every call allocated 32 bytes,
+  `prepare(…; type_stability = :error)` refused the kernel, and `js_source` and
+  `wgsl_source` had no translation for it. The arrays are now checked one at a time. The
+  `DimensionMismatch` and its message are the same.
+- **No bytes per call:** `prepare_nonallocating` keeps the array that `vec`, `reshape` or
+  `dropdims` makes over a buffer of its own also in a branch that gives a value, where the
+  arm names that array or a dotted call in the arm reads it, as in
+  `t = if c; vec(sum(x; dims = 1)) .* y; else; z; end`. Each call made it anew there, 80
+  bytes on Julia 1.10. It is still made anew where it is itself the value of the arm
+  (`if c; vec(sum(x; dims = 1)); else; z; end`), and in the arms from an `elseif` on.
+- **No bytes per call:** `prepare_nonallocating` reuses the arrays of a statement whose
+  branch has an arm that never returns, as in
+  `(c, w) = if v < 5; (nothing, v); else; error("…"); end`. The arm that throws gave the
+  branch's value the type `Any`, so the names had no type that the body could be compiled
+  with, and a loop with such a check made its arrays anew in every call. The arm now adds
+  nothing to the type, for `throw`, `error` and a helper that always throws. A name that
+  the arm sets itself, `stop = pair; stop(v)`, is not taken for a function of the module
+  with that name.
+- **No bytes per call:** `prepare_nonallocating` runs a loop that fills an array over
+  reused buffers also where the loop has the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it. Such
+  a statement was called whole and made the array anew in every call, 8,128 bytes at 1,000
+  entries. The mark stays in the code. The promise of `@simd ivdep` is not handed on: all
+  passes share one reused buffer, so the compiler has to check memory itself.
+- `jax_source` takes a loop with that mark, such as a gradient of
+  ReactiveKernelsDerivatives. The module is that of the same loop without the mark. It was
+  refused as "the construct `loopinfo`".
+- `_lowered_source(f, types; loops = true)`, for packages that read the source of an ordinary
+  function, reads a `for` back as a `for`, also where one `for` holds several loops, as in
+  `for j in axes(X, 2), i in axes(X, 1)`, and where it is marked with `@simd`. Still refused
+  are `while`, and a `for` with `break`, `outer` or a `return` inside it. So is a loop that is
+  the only place to set a name that is read after it or in its next pass: set that name in
+  front of the loop. Without the keyword nothing changes: `cpp_source`, `jax_source` and
+  `flatppl_source` still refuse a helper whose loop has no recorded source.
+
+## 0.2.386
+
+- **Fixed, wrong results:** a prepared gradient runs the method that is defined now, as its
+  kernel does. On Julia 1.12 and later, since 0.2.373, it could keep a function's old method
+  after that function was redefined, without an error, and so could a gradient prepared
+  after the redefinition. This concerned kernels with a plate or a composed broadcast. For
+  example, after `location(m) = 2m` became `location(m) = 3m`, the kernel gave -210.2 and its
+  gradient call the old -74.6. Julia 1.10 was right in the reported case.
+- A plate or broadcast that was compiled before a function had a method for its values is
+  compiled again once it has one. It could keep the slower form chosen without that method.
+
+## 0.2.385
+
+- Device procedures can read nested vectors of numbers as packed lists.
+  An array of ranges keeps each range's endpoints, including those of an
+  empty range.
+
+## 0.2.384
+
+- **Fixed:** a `@traceable` function that makes an array by its type, as in
+  `Vector{Float64}(undef, n)`, no longer gets a copy of `n` where the type of `n` is not
+  known at preparation. Nor does `Vector{Float64}(x)` get a copy of an array `x` of numbers.
+  Since 0.2.366 such a copy could also take away the row form of the value: a matrix that
+  ReactiveKernelsPPL assembles from the rows of a plate was computed whole for every
+  partition, and `locality = :error` refused it.
+
+## 0.2.383
+
+- The compiled code of the JAX printer survives loading SparseArrays, StaticArrays,
+  CategoricalArrays, DataStructures, JSON or ReactiveKernelMethods, and a package
+  that compares its own type with a `Symbol`, as NLopt does. ReactiveKernelMethods
+  compiles its NUTS code in advance, where its preference `nuts_workload` is on. The
+  first JAX text of that sampler then takes 5.4 s instead of about 50 s with those
+  five packages loaded, and 1.5 s without them. ReactiveKernels itself compiles no
+  JAX text in advance, and the first one of a small kernel still takes 50 s. No
+  generated text changes.
+- The compiled code of the C++ printer also survives the methods that JSON and
+  DataStructures add to `lastindex`, `append!`, `resize!`, `keys` and
+  `IteratorSize`. In 0.2.287 it survived only those for `zip` and `foreach`.
+
+## 0.2.382
+
+- `writes_directly(write!)` tells whether a writer from `prepare_into` can
+  fill a matching dense array in one pass without an intermediate array or
+  a final copy. The query uses the prepared input types and runs no kernel.
+
 ## 0.2.381
 
 - **Fixed, wrong results:** the slope of `rk_symmetric_eigvals(A)` and `rk_symmetric_eigvecs(A)`

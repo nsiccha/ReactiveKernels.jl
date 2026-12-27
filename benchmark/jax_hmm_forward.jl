@@ -1,6 +1,7 @@
 # Emit the reported two-state HMM and native value/ordinary-AD references.
 # Use a consumer environment with RK, RKPPL, DistributionKernels, DI and
 # Enzyme; pass an output directory. Then run jax_hmm_forward.py on hmm_4.py.
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsPPL, DifferentiationInterface
 import Enzyme
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal_hmm_log_weights_logdensity

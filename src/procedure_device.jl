@@ -6,7 +6,7 @@
 @inline (check::_AuthoredInputCheck{T})(value::Union{Tuple,NamedTuple,ProceduresDevice.DeviceArray,ProceduresDevice.ArrayList}) where {T} =
     value isa T || _takes_device(T, typeof(value)) ? nothing : throw(MethodError(check, (value,)))
 _stands_for(@nospecialize(D)) = D <: ProceduresDevice.DeviceArray ? Array{eltype(D),ndims(D)} :
-    D <: ProceduresDevice.ArrayList ? Vector{Vector{eltype(eltype(D))}} :
+    D <: ProceduresDevice.ArrayList ? Vector{_stands_for(eltype(D))} :
     D <: Array && isconcretetype(eltype(D)) && !(eltype(D) <: Number) ? Array{_stands_for(eltype(D)),ndims(D)} :
     D <: Tuple && isconcretetype(D) ? Tuple{map(_stands_for, fieldtypes(D))...} :
     D <: NamedTuple && isconcretetype(D) ? NamedTuple{fieldnames(D),Tuple{map(_stands_for, fieldtypes(D))...}} : D
@@ -128,7 +128,7 @@ function _in_arena(f, source, names, mod, captured, known)
         code = _expanded(code.args[2], mod, (Symbol("@simd"),))
         loops > 0 && _lifts(names, code, keys(captures)) && return _InArena(_helper_record(names, code, mod, captures), derivatives)
     end
-    makes = !isempty(derivatives) || _makes_arrays(source) || _calls_fill(source, mod) || _calls_one_of(source)
+    makes = !isempty(derivatives) || _makes_arrays(source, _type_names(source, mod, types, (names..., keys(captured)...))) || _calls_fill(source, mod) || _calls_one_of(source)
     code, captures, calls = rewritten(_plain_macros(source))
     makes || calls || return _without_plans(f)
     _lifts(names, code, keys(captures)) ? _InArena(_helper_record(names, code, mod, captures), derivatives) : nothing
@@ -215,27 +215,55 @@ _sized_comprehension(ex) = ex isa Expr && ex.head in (:comprehension, :typed_com
     Meta.isexpr(ex.args[end], :generator) && all(s -> Meta.isexpr(s, :(=)), ex.args[end].args[2:end])
 _sized_stack(ex) = Meta.isexpr(ex, :call, 2) && _last_name(ex.args[1]) === :stack && Meta.isexpr(ex.args[2], :generator) &&
     all(s -> Meta.isexpr(s, :(=)), ex.args[2].args[2:end])
-_makes_arrays(ex) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex) !== nothing ||
-    ex isa Expr && !(ex.head in (:quote, :inert)) && any(_makes_arrays, ex.args)
+_makes_arrays(ex, types = ()) = _sized_comprehension(ex) || _sized_stack(ex) || _made_call(ex, types) !== nothing ||
+    ex isa Expr && !(ex.head in (:quote, :inert)) && any(a -> _makes_arrays(a, types), ex.args)
 
 # A call that may make an array out of numbers alone, as `(function, arguments...)`
 # for `ProceduresDevice.made`; `nothing` for any other expression. A name decides
 # only that `made` is asked: it gets the function the name has at that place.
-_may_make_array(name) = name in (:zeros, :ones, :fill, :vcat, :hcat, :hvcat, :_native_vcat, :_native_hcat, :_native_hvcat,
+_may_make_array(name) = name in (:zeros, :ones, :fill, :vect, :vcat, :hcat, :hvcat, :_native_vcat, :_native_hcat, :_native_hvcat,
     :_native_broadcast_materialize, :_plate_similar_output, :_scan_similar_output)
 function _made_call(ex)
     ex isa Expr && !any(a -> Meta.isexpr(a, (:parameters, :kw)), ex.args) || return nothing
     ex.head === :vect && return (GlobalRef(Base, :vect), ex.args...)
     ex.head === :ref && _names_number_type(ex.args[1]) && return (GlobalRef(Base, :getindex), ex.args...)
-    ex.head === :call && (_may_make_array(_last_name(ex.args[1])) || _makes_undefined(ex)) ? Tuple(ex.args) : nothing
+    ex.head === :call && (_may_make_array(_last_name(ex.args[1])) || _makes_undefined(ex) || _makes_typed(ex)) ? Tuple(ex.args) : nothing
 end
+# `getindex(Float64, a, b)`, the call that `Float64[a, b]` is.
+_makes_typed(ex) = length(ex.args) >= 2 && _last_name(ex.args[1]) === :getindex && _names_number_type(ex.args[2])
 # `Vector{Float64}(undef, n)`
 _makes_undefined(ex) = length(ex.args) >= 2 && Meta.isexpr(ex.args[1], :curly) &&
     _last_name(ex.args[1].args[1]) in (:Vector, :Matrix, :Array) && _last_name(ex.args[2]) === :undef
 _last_name(f) = f isa Symbol ? f : f isa GlobalRef ? f.name :
     Meta.isexpr(f, :., 2) && f.args[2] isa QuoteNode ? f.args[2].value : nothing
-_names_number_type(x) = (name = _last_name(x); name isa Symbol && isdefined(Base, name) &&
-    (T = getglobal(Base, name); T isa Type && T <: Number))
+# What may be a type of numbers before the brackets of `Float64[a, b]`: one by its name, also
+# by a name that its module gives it; the type of something, as in `eltype(x)[a, b]`; and a
+# variable of `types`, those that hold a type wherever the code has them (`_type_names`).
+_names_number_type(x, types = ()) = x isa Symbol && x in types || _gives_type(x, types) || _is_number_type(_value_named(x, nothing)) ||
+    (name = _last_name(x); name isa Symbol && isdefined(Base, name) && _is_number_type(getglobal(Base, name)))
+_is_number_type(@nospecialize(T)) = T isa Type && T <: Number
+_gives_type(x, types) = Meta.isexpr(x, :call) && length(x.args) >= 2 && (name = _last_name(x.args[1]);
+    name in (:eltype, :typeof, :promote_type, :promote_typeof, :promote_eltype) || name in (:float, :real, :widen) && _names_number_type(x.args[2], types))
+_made_call(ex, types) = Meta.isexpr(ex, :ref) && _names_number_type(ex.args[1], types) ? (GlobalRef(Base, :getindex), ex.args...) : _made_call(ex)
+# The names in `code` that stand for a type and nothing else: `given`, which `where` binds,
+# each variable that only ever gets one, as in `T = eltype(x)`, and the types of the module.
+# `arguments` are the variables that have a value before.
+function _type_names(code, mod, given = (), arguments = ())
+    types, others = Set{Symbol}(given), setdiff!(Set{Symbol}(arguments), given)
+    function walk(ex)
+        ex isa Expr && !(ex.head in (:quote, :inert)) || return
+        if ex.head === :(=) && ex.args[1] isa Symbol
+            push!(_names_number_type(ex.args[2], types) ? types : others, ex.args[1])
+        elseif ex.head === :ref && ex.args[1] isa Symbol
+            _is_number_type(_value_named(ex.args[1], mod)) && push!(types, ex.args[1])
+        else
+            union!(others, ex.head in (:->, :function) || _runs_later(ex) && ex.head === :(=) ? _parameters(ex.args[1]) : _assigned_by(ex))
+        end
+        foreach(walk, ex.args)
+    end
+    walk(code)
+    setdiff!(types, others)
+end
 # What `ProceduresDevice` does not know: how a kernel's own code joins numbers.
 const _DeviceColumn = Union{Number,ProceduresDevice.DeviceVector{<:Number}}
 for f in (:vcat, :_native_vcat)
@@ -253,7 +281,7 @@ for f in (:hcat, :_native_hcat)
 end
 @inline ProceduresDevice.made(arena::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
-    ProceduresDevice._ranges_only(bc) && ProceduresDevice._holds(arena, Base.promote_op(ProceduresDevice._entry, typeof(bc), typeof(ProceduresDevice._shape(arena, bc)))) ?
+    ProceduresDevice._ranges_only(bc) && ProceduresDevice._holds(arena, Core.Compiler.return_type(ProceduresDevice._entry, Tuple{typeof(bc),typeof(ProceduresDevice._shape(arena, bc))})) ?
         ProceduresDevice._stored(arena, bc) : _native_broadcast_materialize(bc)
 @inline ProceduresDevice.made(::ProceduresDevice.Arena, ::typeof(_native_broadcast_materialize),
                               bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) = _native_broadcast_materialize(bc)
@@ -307,19 +335,87 @@ function _entry_names!(names, target, value)
     names
 end
 
+# The ordinary plan already joins a single-use gather and its row sum.
+# On device arrays, take only the final result from the slot's arena.
+@inline function _gathered_sum(axis::Val, ::_GatheredRowSum{First,Flatten},
+        x::ProceduresDevice._Square, table::ProceduresDevice._Square,
+        index::ProceduresDevice.DeviceVector{<:Base.BitInteger}) where {First,Flatten}
+    ProceduresDevice._indexed_sum(axis, Val(First), Flatten, x, table, index)
+end
+
+# Resolve only the plain argument bindings of an inlined recipe. A capture
+# or an expression in a binding must be evaluated where it stands.
+function _device_sum_operand(rhs)
+    _inline_statement_call(rhs) === nothing && return rhs
+    bindings = rhs.args[1].args
+    all(b -> b.args[1] isa Symbol && b.args[2] isa Symbol, bindings) || return rhs
+    _substitute_symbols(rhs.args[2], Dict(b.args[1] => b.args[2] for b in bindings))
+end
+
+_device_row_gather(e) = Meta.isexpr(e, :ref, 3) &&
+    (e.args[3] === :(:) || _cell_colon(e.args[3], nothing))
+
+# Column sums and a gather written inside the product reach the device
+# unfused. Match those in the actual prepared body, so passes the caller
+# applied to it are respected. Look through consecutive statements only:
+# no effects may intervene and no conversion or other use may be removed.
+function _device_gathered_sums(ast)
+    _found_in(_device_row_gather, ast) || return ast
+    body = ast.args[2]
+    statements = body.args
+    assigned = _cell_array_assignments(statements)
+    reads = _rw_reads!(Dict{Symbol,Int}(), body)
+    typed = Set(name for (name, decl) in _rw_declared!(Pair{Symbol,Any}[], body) if decl isa Expr)
+    function previous(name, at)
+        name isa Symbol || return name, at
+        get(assigned, name, 0) == at - 1 > 0 && get(reads, name, 0) == 1 &&
+            !(name in typed) || return nothing, at
+        _device_sum_operand(statements[at - 1].args[2]), at - 1
+    end
+    changed = copy(statements)
+    dropped = BitSet()
+    for (at, stmt) in enumerate(statements)
+        lhs = _assignment_symbol(stmt)
+        lhs === nothing && continue
+        read = _lane_sum(_cell_array_function, _device_sum_operand(stmt.args[2]))
+        read === nothing && continue
+        product, k = previous(read.operand, at)
+        sides = _lane_product(_cell_array_function, product)
+        sides === nothing && continue
+        a, b = sides
+        a === b && continue
+        for (rows, x, first) in ((a, b, true), (b, a, false))
+            x isa Symbol || continue
+            gather, from = previous(rows, k)
+            _device_row_gather(gather) || continue
+            table, index, _ = gather.args
+            table isa Symbol && index isa Symbol || continue
+            op = _GatheredRowSum{first,read.flatten}()
+            call = Expr(:call, GlobalRef(@__MODULE__, :_gathered_sum),
+                        QuoteNode(Val(read.axis)), QuoteNode(op), x, table, index)
+            changed[at] = Expr(:(=), lhs, call)
+            union!(dropped, from:at-1)
+            break
+        end
+    end
+    deleteat!(changed, dropped)
+    Expr(ast.head, ast.args[1], Expr(:block, changed...))
+end
+
 # The code of a kernel with the arena's arrays in the locals it declares as
 # `Array`s. The declaration goes, and what it did to an assigned value, the
 # conversion, stays (`_arena_local`). The code says that it is to be inlined: an
 # `@inline` at its call does not reach it, and a call hands the arena over in
 # memory, which made a trajectory on a GPU six times slower. For the same reason a
 # plate's loop stands where it is called, and not in a function of its own.
+_device_ast(k) = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
 function _arena_code(k::PreparedKernel, callables, known, may_be_one)
-    ast = _inline_plate_programs(k.ast; expand = (node, call, declared) -> _inline_plate_program(call, declared))
+    ast = _device_gathered_sums(_device_ast(k))
     # The derivative kernels that the code names stand after the kernel's own callables.
     ast, derivatives = _with_derivatives(ast, nothing, n -> Expr(:ref, _CALLABLES_ARG, length(k.callables) + n), known)
     callables = (callables..., derivatives...)
     ast = _statements_joined(ast)
-    around = _Surroundings(known, length(callables))
+    around = _Surroundings(known, length(callables), _type_names(ast, nothing))
     code = _with_arena_locals(ast, _array_locals!(Dict{Symbol,Any}(), ast), around)
     callables = (callables..., around.called...)
     code = _cells_give_back(code, callables, may_be_one)
@@ -373,7 +469,7 @@ function _with_arena_locals(ex, types, around)
         return Expr(:call, GlobalRef(@__MODULE__, _gives_julias(ex.args[2:end], around) ? :_call_plainly : :_call_traced), _ARENA,
             _reads_traced(around, traced), ex.args[1], map(go, ex.args[2:end])...)
     _call_at(ex) && return Expr(:call, GlobalRef(ProceduresDevice, :called_at), _ARENA, map(go, Any[ex.args[1].args; ex.args[2:end]])...)
-    made = _made_call(ex)
+    made = _made_call(ex, around.named)
     made === nothing || return Expr(:call, GlobalRef(ProceduresDevice, :made), _ARENA, map(a -> _lifted(go(a), around), made)...)
     _runs_at_once(ex, around) && return Expr(:call, ex.args[1], map(a -> _runs(a, go, around), (Meta.isexpr(ex.args[end], :generator) ? _plain_clauses(ex) : ex).args[2:end])...)
     Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) && return Expr(:., _runs(ex.args[1], go, around), go(ex.args[2]))
@@ -508,14 +604,14 @@ ProceduresDevice._function_in(owned::_OwnedFunction) = owned.f
 
 # What stands for a callee inside a slot.
 _device_binding(f) = f
-_device_binding(f::Function) = something(_traced_function(f, IdDict{Any,Any}()), f)
-function _device_binding(k::PreparedKernel)
+_device_binding(f::Function, known = IdDict{Any,Any}()) = something(_traced_function(f, known), f)
+function _device_binding(k::PreparedKernel, known = IdDict{Any,Any}())
     any(c -> c isa Dict, k.constants) && throw(Procedures.ProcedureError(
         "the rows of a `plate_partition` are kept in a `Dict` by this prepared kernel, which a device cannot read; " *
         "give the kernel itself, as `KernelCallee(spec; bound)`"))
-    _in_arena_or_julia(k, known -> _DeviceKernel(k, known))
+    _in_arena_or_julia(k, found -> _DeviceKernel(k, found), known)
 end
-_device_binding(c::KernelCallee) = _in_arena_or_julia(c.prepared, known -> _DeviceKernel(_device_prepared(c), known))
+_device_binding(c::KernelCallee, known = IdDict{Any,Any}()) = _in_arena_or_julia(c.prepared, found -> _DeviceKernel(_device_prepared(c), found), known)
 _device_binding(spec::KernelSpec) = _device_binding(KernelCallee(spec))
 ProceduresDevice.device_callee(c::KernelCallee, externals) = _device_binding(c)
 # A kernel whose joined lists are copied, for a step that writes to its results.
@@ -542,7 +638,7 @@ function _device_gradient(given, kernel, data)
     have >= 1 && want == 1 || throw(Procedures.ProcedureError(
         "the gradient inside a method needs a kernel with an input left and one number wanted, not ",
         have, " inputs and ", want, " outputs"))
-    density = _device_binding(given)
+    density = _device_binding(given, _for_a_derivative())
     # Both would keep their derivatives in the same storage.
     _calls_derivative(density isa ProceduresDevice.OnJulias ? _DeviceKernel(kernel) : density) && throw(Procedures.ProcedureError(
         "a kernel whose gradient is taken inside a method takes a derivative itself; a `DeviceGradient` takes first derivatives only"))

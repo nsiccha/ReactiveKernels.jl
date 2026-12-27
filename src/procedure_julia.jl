@@ -51,10 +51,16 @@ more_than(::JuliaStatements, x, bound) = _call(:>, x, bound)
 at_most(::JuliaStatements, x, y) = _call(:<=, x, y)
 negated(::JuliaStatements, x) = _call(:!, x)
 successor(::JuliaStatements, x, @nospecialize(T)) = _call(:+, x, one(T))
-fits(::JuliaStatements, array, @nospecialize(T), value, dimension::Int) = ndims(T) == 2 ?
-    _call(:(==), _call(:length, value), _call(:size, array, 3 - dimension)) :
-    foldr((a, b) -> Expr(:&&, a, b), Any[_call(:(==), _call(:size, value, d), _call(:size, array, d < dimension ? d : d + 1))
-        for d in 1:ndims(T)-1])
+function fits(::JuliaStatements, array, @nospecialize(T), value, dimension::Int)
+    ndims(T) == 2 && return _call(:(==), _call(:length, value), _call(:size, array, 3 - dimension))
+    tests = Any[_call(:(==), _call(:size, value, d), _call(:size, array, d < dimension ? d : d + 1)) for d in 1:ndims(T)-1]
+    # A loop, not `foldr`: FillArrays extends the reduction behind it.
+    all_fit = pop!(tests)
+    while !isempty(tests)
+        all_fit = Expr(:&&, pop!(tests), all_fit)
+    end
+    all_fit
+end
 call_of(t::JuliaStatements, position::Int, ::Callee, arguments, number) = Expr(:call, t.callee(position), arguments...)
 # `array[…, position, …]` with every other axis whole.
 _julia_slice(array, position, dimension, rank) =

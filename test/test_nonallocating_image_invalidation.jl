@@ -1,4 +1,5 @@
 using Test
+include("image_invalidation.jl")
 
 # ReactiveKernels caches compiled code in its package image. Loading the
 # MutatingFunctions extension dropped 212 of those functions: it adds methods to
@@ -39,5 +40,13 @@ if VERSION < v"1.11-"
         out = read(`$(Base.julia_cmd()) --startup-file=no
                    --project=$(Base.active_project()) -e $script`, String)
         @test out == ""
+    end
+
+    # The extension's image holds the code that prepares a non-allocating
+    # kernel, which the package's own image lacks. Distributions brings
+    # DataStructures and FillArrays, whose methods dropped 354 of these
+    # functions (snag loading-distribu-b0c5a0fa).
+    @testset "other packages' methods drop no code from the extension's image" begin
+        test_image_keeps_code("using ReactiveKernels, MutatingFunctions\n" * _PROBE_TOOLS * _IMAGE_PROBE, 29)
     end
 end

@@ -35,6 +35,7 @@ import InteractiveUtils
 using PrecompileTools: @setup_workload, @compile_workload
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
+include("shared_storage.jl")
 include("core.jl")
 include("planner.jl")
 include("construction_iteration.jl")
@@ -68,6 +69,7 @@ include("graphops.jl")
 include("scan_history.jl")
 include("authored_loops.jl")
 include("statement_writes.jl")
+include("statement_draws.jl")
 include("authoring.jl")
 include("merge_definitions.jl")
 include("runtime_helpers.jl")
@@ -148,43 +150,6 @@ include("procedures.jl")
 include("data_split.jl")
 include("emission_results.jl")
 include("emission_requests.jl")
-include("jax.jl")
-include("jax_plate_cell.jl")
-include("jax_plate_partition.jl")
-include("jax_records.jl")
-include("jax_packed_matrices.jl")
-include("jax_matrix_products.jl")
-include("jax_empty_axes.jl")
-include("jax_checked_rules.jl")
-include("jax_bounds.jl")
-include("jax_shared_scalars.jl")
-include("jax_chain_scan.jl")
-include("jax_optional.jl")
-include("jax_masked_factors.jl")
-include("jax_polynomial.jl")
-include("jax_value_ports.jl")
-include("jax_derivative_rules.jl")
-include("jax_value_and_gradient.jl")
-include("jax_buffers.jl")
-include("jax_second_names.jl")
-include("jax_local_functions.jl")
-include("jax_regions.jl")
-include("jax_history.jl")
-include("jax_ranges.jl")
-include("jax_scan_rows.jl")
-include("jax_cell_verdicts.jl")
-include("jax_grouped_rowdot.jl")
-include("jax_host.jl")
-include("jax_host_collections.jl")
-include("jax_order.jl")
-include("jax_positions.jl")
-include("jax_lanes.jl")
-include("jax_layout.jl")
-include("jax_independent_maps.jl")
-include("jax_fft.jl")
-include("jax_ode.jl")
-include("jax_random.jl")
-include(joinpath("procedure_backends", "jax", "ProceduresJAX.jl"))
 include(joinpath("procedure_backends", "device", "ProceduresDevice.jl"))
 include("procedure_kernels.jl")
 include("procedure_together.jl")
@@ -193,8 +158,8 @@ include("procedure_device_cells.jl")
 include("procedure_device_julias.jl")
 include("procedure_device_functions.jl")
 include("procedure_device_derivatives.jl")
+include("procedure_device_rules.jl")
 include("procedure_partition.jl")
-include("procedure_jax_source.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, UnboundNameError, DerivativeAllocationError
@@ -203,7 +168,7 @@ export PartitionLocalityError, PartitionSeparabilityError, partition_locality, p
     partition_footprints, partition_footprints_kernel, partition_separability,
     partition_plan, partition_plan_kernel
 export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
-export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan
+export value, value!, add!, plan, prepare, prepare_into, writes_directly, prepare_nonallocating, plate, scan, @plate, @scan
 export partial_evaluation
 export prepare_ad, prepare_workers, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
     ad_value_and_gradient_kernel, ad_value_and_pushforward_kernel,

@@ -643,6 +643,10 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         !broadcast && f in (getindex, RK._readonly_gather) && length(args) == 3 || throw(NeedsWholeCell())
         return matrix_index(args...)
     end
+    if ctx.columns && ctx.row_scans && !broadcast && f === reshape &&
+       length(args) == 3 && is_real_cell_vector(first(args))
+        return reshape_rows!(ctx, args...)
+    end
     if ctx.columns && ctx.row_scans && (any(x -> x isa CellRows, args) ||
        any(is_real_cell_vector, args) && (broadcast ? any(x -> x isa MatrixTerm, args) :
                                         f === hcat || f === RK._native_hcat))
@@ -857,10 +861,15 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         lo >= 1 || unsupported("range must start at a positive index")
         hi >= lo || unsupported("empty scan or plate range")
         foreach(x -> check_size(ctx, x), args)
-        # FlatPPL fixes array sizes when it compiles, so the value of one cell
-        # cannot be one. The length of a vector of the cell can.
-        haskey(ctx, :cell) && any(x -> occursin(Regex("\\b$x\\b"), "$start $stop"), ctx.cell.scalars) &&
-            unsupported(CELL_RANGE)
+        # In length(column[i]) the cell index picks a vector, but all
+        # vectors have the same size. A scalar such as counts[i] can vary.
+        if haskey(ctx, :cell)
+            for endpoint in args
+                step_size(ctx, endpoint) && continue
+                any(x -> occursin(Regex("\\b$x\\b"), endpoint.code), ctx.cell.scalars) &&
+                    unsupported(CELL_RANGE)
+            end
+        end
         # A scalar broadcast argument is dynamic in the target. Build
         # a common range at the caller, where its size is still known.
         outer_stop = !haskey(ctx, :cell) || is_size(ctx, stop) ? nothing : outside_cell(ctx, stop)
@@ -1597,6 +1606,10 @@ function expr!(ctx, ex, env, mod, captures)
         singleton = singleton_call(ex, env, mod, captures)
         singleton === nothing || return singleton
         f = lower(first(ex.args))
+        if ctx.columns && f === collect && length(ex.args) == 2
+            result = collect_entries!(ctx, ex.args[2], lower)
+            result === nothing || return result
+        end
         if f === stack && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
             Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && (kw.args[2] === 1 || kw.args[2] === 2) ||
@@ -2333,7 +2346,7 @@ function expressible(plan)
     while true
         avoided = Set(r.id for r in plan.recipes if r.cost < last_resort && reads_own_outputs(plan, r))
         isempty(avoided) && return plan
-        graph = RK._jax_graph_copy(plan.graph)
+        graph = RK._emission_graph_copy(plan.graph)
         map!(graph.recipes, graph.recipes) do r
             r.id in avoided || return r
             RK.Recipe(r.id, r.inputs, r.outputs, r.op, last_resort, r.cse_key, r.effectful, r.source)

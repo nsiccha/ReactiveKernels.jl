@@ -569,7 +569,8 @@ function (builder::_RuntimeEndpointBuilder)(owner, children)
 end
 
 function _runtime_kernel_object(parts, mod, bindings)
-    name, inputs, signature, _, _, block = parts
+    name, inputs, signature, _, authored_signature, block = parts
+    _check_default_arguments(authored_signature, mod)
     (; spec_expr, endpoints, methods) =
         _kernel_object_parts(inputs, _kernel_source_functions(signature, mod), block, mod)
     for method in methods
@@ -805,7 +806,7 @@ end
 # Evaluate `parts` in order. A part that is a call gets its own instructions;
 # a read of a name that a later such part can assign takes its value first.
 function _build_parts!(flat, parts)
-    n = length(parts)
+    n = length(parts)::Int
     hoist = Bool[!_build_inline(p) for p in parts]
     stop = something(findlast(hoist), 0)
     after = [Set{Symbol}() for _ in 1:n]

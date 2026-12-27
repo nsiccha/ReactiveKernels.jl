@@ -88,7 +88,7 @@ _direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
 @inline _direct_operand(dest, ax, ::Union{Number,Ref}) = true
 @inline _direct_operand(dest, ax, ::AbstractArray{<:Any,0}) = true
 @inline _direct_operand(dest, ax, x::AbstractArray) =
-    axes(x) == ax && (x === dest || !Base.mightalias(dest, x))
+    axes(x) == ax && (x === dest || !_shares_storage(dest, x))
 @inline _direct_operand(dest, ax, x::Base.Broadcast.Broadcasted) =
     _direct_operands(dest, ax, x.args)
 @inline _direct_operand(dest, ax, x) = false
@@ -321,7 +321,16 @@ end
 # `any` and `all` over a broadcast read each entry where their loop needs it, so
 # a mask such as `x .> c` takes no array of its own. Called, the step builds the
 # mask and reduces it, as the source does.
-const _Truth = Union{typeof(any),typeof(all)}
+# `any(p, x; dims)` has no mask in the source. Its result has the type `T` that Julia
+# gives it, where that of a mask is a `BitArray`.
+struct _TruthOf{T,F}
+    f::F
+end
+_TruthOf{T}(f::F) where {T,F} = _TruthOf{T,F}(f)
+@inline (t::_TruthOf{T})(mask; dims) where {T} = convert(T, t.f(mask; dims))
+const _Truth = Union{typeof(any),typeof(all),_TruthOf}
+_decides(f) = f === any
+_decides(t::_TruthOf) = t.f === any
 @inline (op::_RowReduceStep{<:_Truth})(bc::Base.Broadcast.Broadcasted) =
     op.f(Base.Broadcast.materialize(bc); dims = op.dims)
 
@@ -335,7 +344,7 @@ const _Truth = Union{typeof(any),typeof(all)}
 # `any(entries; dims)` or `all(entries; dims)` into `out`, which has the reduced
 # axes. `entries` is an array or a broadcast that `Broadcast.preprocess` prepared.
 @inline function _fill_truth!(f::_Truth, out::AbstractArray{Bool}, entries, dims)
-    decided = f === any
+    decided = _decides(f)
     fill!(out, !decided)
     @inbounds for I in CartesianIndices(axes(entries))
         _entry_at(entries, I) === decided && (out[_lane_start(I, dims)] = decided)
@@ -601,7 +610,7 @@ struct _GatheredColumn{X}
     offset::Int
 end
 @inline _ad_na_column_operand(dest, ax, g::_GatheredRows) =
-    axes(g) == ax && !Base.mightalias(dest, g)
+    axes(g) == ax && !_shares_storage(dest, g)
 @inline _ad_na_column(g::_GatheredRows, J, sizes) =
     _GatheredColumn(g.x, g.rows, (J[1] - 1) * size(g.x, 1))
 Base.@propagate_inbounds _direct_at(c::_GatheredColumn, i) = c.x[c.offset + c.rows[i]]
@@ -985,10 +994,13 @@ struct _SweepStep end
 # Whether the cells of a broadcast read a whole array, as `f.(x, Ref(q))`, a list
 # of arrays or a function that captured one do, and that array is the destination
 # `cache`. Julia copies an operand that shares memory with the destination, but
-# does not look into these.
+# does not look into these, nor into an array type that hides what it stores
+# (`_hides_storage`), as the reversed vector of `v = Reversed(v) .+ 1` in a loop.
 _broadcast_holds_array(::Type{<:Base.Broadcast.Broadcasted{<:Any,<:Any,F,A}}) where {F,A} =
     _broadcast_holds_array(F) || !(A isa DataType) || any(_broadcast_holds_array, fieldtypes(A))
-_broadcast_holds_array(T) = T <: Union{AbstractArray,Base.RefValue} ? !isbitstype(eltype(T)) :
+_broadcast_holds_array(T) =
+    T <: AbstractArray ? !isbitstype(eltype(T)) || _hides_array(T) :
+    T <: Base.RefValue ? !isbitstype(eltype(T)) :
     !isbitstype(T) && !(T <: Type)
 @generated function _broadcast_reads_whole(cache, bc::Base.Broadcast.Broadcasted{S,X,F,A}) where {S,X,F,A}
     reads = Any[:(_broadcast_reads_whole(cache, bc.args[$i]))
@@ -1178,7 +1190,7 @@ Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospec
         for index in 1:nfields(argtypes)
             bottom |= getfield(argtypes, index) === Union{}
         end
-        bottom ? Union{} : Base._return_type(f, Core.apply_type(Tuple, argtypes...))
+        bottom ? Union{} : _preparation_return_type(f, Core.apply_type(Tuple, argtypes...))
     catch
         Any
     end
@@ -1514,13 +1526,14 @@ function _decompose_branch(ctx::_FusedDecomposition, node::Expr)
         push!(parts, d[1])
         # An arm that throws (an argument check's `else throw(...)`) returns
         # no value, so the branch has the other arms' type.
-        i == 1 || _nonalloc_throws(ctx, part) || push!(types, d[2])
+        i == 1 || d[2] === Any && _nonalloc_throws(ctx, part) || push!(types, d[2])
     end
     length(node.args) == 2 && push!(types, Nothing)
     (Expr(node.head, parts...), isempty(types) ? Any : Union{types...})
 end
 
-# Whether an arm's value is a call of `throw`, which never returns.
+# Whether an arm's value is a call that never returns, whatever its arguments are:
+# `throw`, `error`, or a helper that ends with one of them.
 function _nonalloc_throws(ctx::_FusedDecomposition, ex)
     lines = _nonalloc_straight_line(ex)
     lines === nothing && return false
@@ -1528,8 +1541,14 @@ function _nonalloc_throws(ctx::_FusedDecomposition, ex)
     final isa Expr && final.head === :call && !isempty(final.args) || return false
     callee = final.args[1]
     callee isa Symbol && haskey(ctx.argmap, callee) && return false
+    # A name that the arm itself sets hides the function of the module. Only a
+    # `Symbol` is looked up: a lookup of a value of unknown type among Symbols is
+    # compiled anew when a package defines `==` or `isequal` with a Symbol.
+    callee isa Symbol && callee in _nonalloc_mentions!(Set{Symbol}(), Expr(:block, lines[1]...)) && return false
     resolved = _nonalloc_resolve_function(ctx.mod, callee)
-    resolved !== nothing && first(resolved) === Core.throw
+    resolved === nothing && return false
+    any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), final.args) && return false
+    _inferred_return_type(first(resolved), ntuple(_ -> Any, length(final.args) - 1)) === Union{}
 end
 
 # One arm (or condition) of a branch as a block of its own statements and its
@@ -1754,7 +1773,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         dimsval === nothing && return nothing
         # A dimensional reduction retains singleton axes, including when
         # its operand already has just one entry.
-        decomposed = _decompose_arguments(ctx, positional[end:end])
+        decomposed = _decompose_arguments(ctx, Any[last(positional)])
         decomposed === nothing && return nothing
         args, types = decomposed
         length(types) == 1 && types[1] isa Type || return nothing
@@ -1771,7 +1790,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return _decompose_vcat_numbers(ctx, rawargs)
     if (f === Base.sum || f === Base.prod ||
         f === Base.minimum || f === Base.maximum) && length(rawargs) == 1
-        reduced = _decompose_singleton_reduction(ctx, rawargs[1])
+        reduced = _decompose_singleton_reduction(ctx, f, rawargs[1])
         reduced !== nothing && return reduced
     end
     product = length(rawargs) == 2 && _scale_operator(f)
@@ -2043,8 +2062,7 @@ function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
         tmp
     end)
     bound_arguments = length(ctx.stmts) - marks[1]
-    inner = _FusedDecomposition(mod, Dict{Symbol,Any}(_zip(names, bound)),
-                                Dict{Symbol,Any}(_zip(names, formal_types)),
+    inner = _FusedDecomposition(mod, _named_values(names, bound), _named_values(names, formal_types),
                                 ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
                                 ctx.cache_apply, ctx.guards, ctx.active)
     updated = _decompose_copy_update!(inner, statements, body, f, types, first(source),
@@ -2386,7 +2404,7 @@ function _update_call_type(f, types)
     count = prod(length, members; init = 1)
     1 < count <= 4 || return _static_type(f, types...)
     returned = Any[]
-    for signature in Iterators.product(members...)
+    for signature in _combinations(members)
         R = _inferred_return_type(f, Tuple(signature))
         R === Union{} || push!(returned, R)
     end
@@ -3031,6 +3049,7 @@ function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
         X = _static_type(Base.Broadcast.materialize, _static_type(Base.Broadcast.broadcasted,
             typeof(identity), fieldtype(fieldtype(B, :args), 1)))
         T = _static_type((p, x) -> f(p, x; dims), P, X)
+        reduction = _TruthOf{T}(f)
     elseif length(positional) == 1
         d = _decompose(ctx, only(positional), true)
         d === nothing && return nothing
@@ -3038,12 +3057,12 @@ function _decompose_truth(ctx::_FusedDecomposition, f, dims, positional)
         M = B isa DataType && B <: Base.Broadcast.Broadcasted ?
             _static_type(Base.Broadcast.materialize, B) : B
         M isa Type && M <: AbstractArray{Bool} || return nothing
-        T = _static_dims_type(f, dims, M)
+        T, reduction = _static_dims_type(f, dims, M), f
     else
         return nothing
     end
     T isa DataType && isconcretetype(T) && T <: Union{Array{Bool},BitArray} || return nothing
-    (_emit_step!(ctx, _RowReduceStep(f, dims), T, entries), T)
+    (_emit_step!(ctx, _RowReduceStep(reduction, dims), T, entries), T)
 end
 
 # `argmin`/`argmax(A; dims)`, and `findmin`/`findmax` as the entries of `A` at
@@ -3140,8 +3159,11 @@ end
 @inline _reduced_view(a, axes) = a
 
 # A scalar reduction (`sum`/`prod`/`minimum`/`maximum`) over a provably
-# single-element view is exactly that element — no summation algorithm runs, so
-# there is no rounding to preserve. Match `view(x, a:a, ...)` with every index
+# single-element view reads that element — no summation algorithm runs, so
+# there is no rounding to preserve. Under `sum` and `prod` the element goes
+# through `Base.reduce_first`, as in Julia: a small integer comes back as an
+# `Int` or `UInt`, and a `Bool` under `sum` as an `Int`. A float comes back as
+# it is, and then the read stays the plain one. Match `view(x, a:a, ...)` with every index
 # a syntactic `lo:lo` range over side-effect-free bounds (a Symbol or Number
 # used twice evaluates identically, and evaluates once in the rewritten form),
 # and only when the view call itself statically resolves to an array (so the
@@ -3150,7 +3172,7 @@ end
 # reduction decomposes normally. This is the packed-read spelling
 # `sum(view(unconstrained, i:i))` the query layer generates per scalar layout
 # entry, which otherwise boxes one view object per entry per call.
-function _decompose_singleton_reduction(ctx::_FusedDecomposition, raw)
+function _decompose_singleton_reduction(ctx::_FusedDecomposition, f, raw)
     raw isa Expr && raw.head === :call && length(raw.args) >= 3 || return nothing
     vcallee = raw.args[1]
     vcallee isa Symbol || return nothing
@@ -3195,7 +3217,11 @@ function _decompose_singleton_reduction(ctx::_FusedDecomposition, raw)
     tview isa DataType && tview <: AbstractArray || return nothing
     getexpr = Expr(:call, GlobalRef(Base, :getindex), dx[1], loexprs...)
     T = _static_type(Base.getindex, dx[2], lotypes...)
-    (getexpr, T)
+    op = f === Base.sum ? Base.add_sum : f === Base.prod ? Base.mul_prod : nothing
+    op === nothing && return (getexpr, T)
+    R = _static_type(Base.reduce_first, typeof(op), T)
+    R === T && isconcretetype(T) && return (getexpr, T)
+    (Expr(:call, GlobalRef(Base, :reduce_first), GlobalRef(Base, nameof(op)), getexpr), R)
 end
 
 function _decompose_broadcast(ctx::_FusedDecomposition, base::Symbol, rawargs,
@@ -5233,7 +5259,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
         if length(node.args) >= 3 && named(last(node.args)) &&
                 (fn === _plate_dependency_changed || fn === _plate_total_seed ||
                  fn === _plate_spans_axis || fn === _plate_rows_inside)
-            return sum(a -> _nonalloc_entry_reads(a, names), node.args[2:end-1]; init = 0)
+            return _sum_of(a -> _nonalloc_entry_reads(a, names)::Int, node.args[2:end-1])
         end
         callee = node.args[1]
         if Meta.isexpr(callee, :function, 2) && Meta.isexpr(callee.args[1], :tuple) &&
@@ -5246,7 +5272,7 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
             return reads
         end
     end
-    sum(a -> _nonalloc_entry_reads(a, names), node.args; init = 0)
+    _sum_of(a -> _nonalloc_entry_reads(a, names)::Int, node.args)
 end
 
 function _nonalloc_mentions!(names::Set{Symbol}, node)
@@ -5269,6 +5295,9 @@ struct _SweepLink
     T::DataType
     args::Vector{Any}
     name::Symbol
+    _SweepLink(step, kind, @nospecialize(T), args, name) =
+        new(_field(Int, step), _field(Symbol, kind), _field(DataType, T), _field(Vector{Any}, args),
+            _field(Symbol, name))
 end
 function _sweep_link(prog::_StepProgram, stmt)
     Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || return nothing
@@ -5853,7 +5882,7 @@ end
 
 # How often a broadcast tree reads a name as an operand.
 _nonalloc_broadcast_reads(ex, name) = _sweep_broadcasted(ex) ?
-    sum(a -> _nonalloc_broadcast_reads(a, name), @view(ex.args[3:end]); init = 0) :
+    _sum_of(a -> _nonalloc_broadcast_reads(a, name), ex.args[3:end]) :
     Int(ex === name)
 
 # Only an operand of these numeric readers can lose its dense array. `outer` is
@@ -6196,13 +6225,15 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         header === call ? replacement : header
     end
     for (i, st) in pairs(body.args)
-        if Meta.isexpr(st, :if) && !_has_plate_block(st)
-            for arm in st.args[2:end]
+        # A branch stands alone, or gives a name its value: `x = if c … else … end`.
+        branch = Meta.isexpr(st, :(=), 2) ? st.args[2] : st
+        if Meta.isexpr(branch, :if) && !_has_plate_block(branch)
+            for arm in branch.args[2:end]
                 Meta.isexpr(arm, :block) &&
                     _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts,
                                        declared, unsettled)
             end
-            continue
+            branch === st && continue
         elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
                 _nonalloc_step_loop(prog, st.args[2])
             _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts,
@@ -6354,7 +6385,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     body = Expr(:block)
     # The statement walker is shared across graph sizes; the executable tables
     # below still retain their exact tuple types.
-    recipe_list = collect(Recipe, recipes)
+    recipe_list = _append_items!(Recipe[], recipes)
     # The plan's values keep their planned types; the walker types every other
     # local by the statement that assigns it (`_nonalloc_statement!`).
     value_names = Set{Symbol}(keys(types))

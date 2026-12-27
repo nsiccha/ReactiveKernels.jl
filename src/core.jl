@@ -471,7 +471,7 @@ end
 function _kernel_source_call_expr(var"#C", var"#R", var"#N", var"#K", f, args)
     @nospecialize
     forwarded = [Expr(:call, GlobalRef(Core, :getfield), _SOURCE_ARGS, index)
-                 for index in 1:var"#K"]
+                 for index in 1:var"#K"::Int]
     if var"#N" === Nothing
         spliced = _companion_call_body(var"#R", forwarded)
         spliced === nothing || return spliced
@@ -608,7 +608,7 @@ end
 # this closure on its own.
 @inline @generated function _kernel_source_call(
         op::_KernelSourceOp, args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     value = gensym(:value)
     Expr(:block,
          Expr(:inline, true),
@@ -624,7 +624,7 @@ end
 # module call with a bound data vector failed reverse mode with
 # `EnzymeRuntimeActivityError` (snag `rkppl-module-cal-79cad594`).
 @inline @generated function (op::_KernelSourceOp)(args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     :(_kernel_source_call(op, $(forwarded...)))
 end
 # A deep copy of a plan copies its operations; the authoring module is a
@@ -1305,7 +1305,7 @@ end
 # Whether `_native_mul` with arguments of `types` is `*` itself: no method
 # above takes them, so the call is `_native_mul(args...) = *(args...)`.
 _native_mul_forwards(types) =
-    _unique_method(_native_mul, types) === which(_native_mul, Tuple{Vararg{Any}})
+    _unique_method(_native_mul, types) === _method_of(_native_mul, Tuple{Vararg{Any}})
 
 # Whether `op(::A, ::B)` reaches Base's product or quotient of an array and a
 # number (arraymath.jl): `a * x`, `x * a`, `x / a` or `a \ x`, each
@@ -1316,7 +1316,7 @@ function _scalar_array_method(op, A, B)
     op === Base.:* && kinds in ((Number, AbstractArray), (AbstractArray, Number)) ||
         op === Base.:/ && kinds == (AbstractArray, Number) ||
         op === Base.:\ && kinds == (Number, AbstractArray) || return false
-    _unique_method(op, (A, B)) === which(op, Tuple{kinds...})
+    _unique_method(op, (A, B)) === _method_of(op, Tuple{kinds...})
 end
 
 # What native source lowering puts in place of AbstractFFTs' functions
@@ -1801,13 +1801,16 @@ end
 # function: called with an untyped buffer, one is itself dispatched at run time
 # (Julia 1.10 to 1.13).
 _lane_may_reference(result, @nospecialize(buffer)) = true
-_lane_may_reference(value::Number, @nospecialize(buffer)) = !isbitstype(typeof(value))
+_lane_may_reference(value::Union{Number,Char}, @nospecialize(buffer)) = !isbitstype(typeof(value))
 function _lane_may_reference(result::AbstractArray, @nospecialize(buffer))
     buffer isa _LaneCalleeState && return _lane_state_may_reference(result, buffer)
     # A history's named columns (`_scan_history_columns`) share one slot.
     buffer isa NamedTuple &&
         return any(column -> _lane_may_reference(result, column), values(buffer))
     _lane_mightalias(result, buffer) && return true
+    # Such an array holds what its fields do. A mutable one can hold itself.
+    _hides_storage(typeof(result)) && return ismutabletype(typeof(result)) ||
+        _lane_fields_may_reference(result, buffer, Val(fieldcount(typeof(result))))
     _replicated_may_contain_array(eltype(result)) || return false
     for item in result
         _lane_may_reference(item, buffer) && return true
@@ -1820,7 +1823,7 @@ _lane_may_reference(result::Union{Tuple,NamedTuple}, @nospecialize(buffer)) =
 @inline _lane_fields_may_reference(result, @nospecialize(buffer), ::Val{0}) = false
 @inline _lane_fields_may_reference(result, @nospecialize(buffer), ::Val{N}) where {N} =
     _lane_fields_may_reference(result, buffer, Val(N - 1)) ||
-    _lane_may_reference(getfield(result, N), buffer)
+    isdefined(result, N) && _lane_may_reference(getfield(result, N), buffer)
 # `Base.mightalias` on the untyped buffer was found at run time on every check
 # (about 110 ns, 8 % of a borrowed population read, snag
 # lane-cell-take-e-45c66e49). A slot holds a dense `Array` (`_lane_reuse`),
@@ -1900,7 +1903,7 @@ end
     T = Base.Broadcast.combine_eltypes(ready.f, ready.args)
     isconcretetype(T) || return Base.materialize(ready)
     buffer = _lane_reuse(recycled, T, ax)
-    buffer === nothing && return _lane_keep!(recycled,
+    (buffer === nothing || _broadcast_reads_whole(buffer, ready)) && return _lane_keep!(recycled,
         _native_broadcast_copyto!(similar(ready, T), ready))
     copyto!(buffer, ready)
 end
@@ -2262,7 +2265,7 @@ end
 # arguments as one tuple): the table holds the branch itself, which the
 # generated body calls directly.
 @inline @generated function (branch::_KernelBranch)(args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     :(Base.@inline getfield(branch, :call)($(forwarded...)))
 end
 
@@ -2331,7 +2334,7 @@ Base.@nospecializeinfer _source_record(@nospecialize(split::_KernelSplit)) =
     _source_record(getfield(split, :call))
 # Forwarded positionally and inlined, as a source record's call forwards.
 @inline @generated function (split::_KernelSplit)(args::Vararg{Any,N}) where {N}
-    forwarded = [:(getfield(args, $index)) for index in 1:N]
+    forwarded = Any[:(getfield(args, $index)) for index in 1:N]
     :(Base.@inline split.call($(forwarded...)))
 end
 
@@ -2861,8 +2864,15 @@ end
 _program_check(@nospecialize(f)) = f isa _AuthoredCallCheck ? typeof(f)(()) : f
 # The checks an authored check makes, one for each argument, in argument order.
 _authored_argument_checks(check::_AuthoredInputCheck) = Any[check]
-_authored_argument_checks(::_AuthoredCallCheck{Types,Names}) where {Types,Names} =
-    Any[_AuthoredInputCheck{T,name}() for (T, name) in _zip(Types.parameters, Names)]
+# Compiled once: a call's check names its argument types and names in its type.
+Base.@nospecializeinfer function _authored_argument_checks(@nospecialize(check::_AuthoredCallCheck))
+    types, names = typeof(check).parameters
+    checks = Any[]
+    for k in 1:min(length(types.parameters), nfields(names))
+        push!(checks, _AuthoredInputCheck{types.parameters[k],getfield(names, k)}())
+    end
+    checks
+end
 @generated function (::_AuthoredCallCheck{Types,Names})(args::Vararg{Any,N}) where {Types,Names,N}
     checks = _authored_argument_checks(_AuthoredCallCheck{Types,Names}(()))
     Expr(:block, [:($(checks[i])(args[$i])) for i in 1:N]..., :(nothing))
@@ -3219,6 +3229,12 @@ end
 Register a recipe `(inputs...) --op--> (outputs...)`. `inputs`/`outputs` may be
 a single `Value` or a tuple of `Value`s. Referenced values are auto-registered.
 Returns the `Recipe`.
+
+`op` must be pure: it changes none of its arguments, keeps no state and draws no
+random numbers, and equal arguments give equal results. ReactiveKernels calls it
+where and as often as an output needs it, and shares its result. It does not check
+this, unlike [`@kernel`](@ref), which reads the statements it is given. An `op` that
+is not pure can give wrong numbers.
 """
 function add!(g::Graph; inputs, outputs, op,
               cost::Real = 1.0, cse_key = nothing, effectful::Bool = false,

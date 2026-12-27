@@ -137,3 +137,33 @@ prepare(drifted; want = :total)([1.0, 2.0, 3.0]), count("rk_cpp::copy(", source)
 The exception runtime frees the first array at that assignment, so there the
 loop reads a copy, made before it starts. A body that also writes entries of the
 array raises `CppEmissionError` in this runtime.
+
+The same holds for a generator sum or a comprehension whose body assigns a local
+of the function around it (ReactiveKernelsCpp 0.1.10 and later). In
+`sum((b = b .* 2.0; b[1]) for t in 1:3)` each step reads the `b` of the step
+before it, and the code after the sum reads the last one.
+`[(b = b .* 2.0; v) for v in b]` runs over the first `b`.
+
+## An operand that a later one changes
+
+Operands run in Julia's order (ReactiveKernelsCpp 0.1.8 and later). An array
+operand stays the array it was where a later operand of the same expression
+assigns its name another one, and shows the writes made into it:
+
+```@example views
+@traceable first_plus(a, b) = a[1] + b
+@traceable function reassigned(x)
+    a = x .* 2.0
+    first_plus(a, (a = zeros(length(x)); 1.0))
+end
+@kernel reassigning(x::Vector{Float64}) = begin
+    y = reassigned(x)
+end
+
+source = cpp_source(reassigning; want = :y, name = :reassigning)
+prepare(reassigning; want = :y)([1.0, 2.0, 3.0]), count("rk_cpp::copy(", source)
+```
+
+As in a loop, the exception runtime passes a copy, and raises `CppEmissionError`
+where a later operand also writes entries of that array. The portable runtime
+keeps the array itself.

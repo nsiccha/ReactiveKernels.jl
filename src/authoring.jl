@@ -552,7 +552,7 @@ function _kernel_arms_disagree(values, record_of)
         r = record_of(value)
         r === nothing || push!(records, r)
     end
-    records = unique(records)
+    records = _unique(records)
     length(records) > 1 || (length(records) == 1 && _any_of(_kernel_plain_tuple, values))
 end
 function _kernel_plain_results(ex)
@@ -3524,7 +3524,7 @@ function _kernel_property_call(ex, mod, ports, unread)
     results = spec === nothing ? nothing : _kernel_record_names(spec)
     results === nothing && return Any[_kernel_property_statement(ex)]
     names = Any[name(t) for t in targets]
-    missing_names = unique(Any[n for n in names if !_symbol_in(n, results)])
+    missing_names = _unique(Any[n for n in names if !_symbol_in(n, results)])
     isempty(missing_names) || throw(ArgumentError(string("@kernel: `", ex, "` reads `", join(missing_names, "`, `"),
         "`, but the kernel's results are `", join(results, "`, `"), "`")))
     positions = Int[findfirst(result -> result === n, results)::Int for n in names]
@@ -3595,7 +3595,7 @@ function _kernel_authored_plate_expr(rhs, mod,
             push!(arguments, generated)
         end
     end
-    length(unique(formals)) == length(formals) || throw(ArgumentError(
+    length(_unique(formals)) == length(formals) || throw(ArgumentError(
         "plate do-block argument names must be unique"))
 
     # A caller name the cell reads without threading it is a closure capture: the
@@ -3765,7 +3765,8 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
         # The arm is one statement as written, so it may write into its arrays:
         # it stays whole, for its parts would run in no fixed order.
         locals = Set{Symbol}(first(d) for d in _kernel_enclosing_declarations(arm.args, ()))
-        _any_of(s -> !isempty(_written_values(s, mod, union(names, locals))) || _writes_somewhere(s, mod), arm.args) &&
+        known = union!(_symbol_set(names), locals)
+        _any_of(s -> !isempty(_written_values(s, mod, known)) || _writes_somewhere(s, mod), arm.args) &&
             return nothing
         bind_arguments || _kernel_check_cell_statements(arm, names, "a plate cell branch", mod)
     end
@@ -3952,7 +3953,7 @@ function _kernel_authored_scan_expr(rhs, mod,
                   "scan do-block arguments must be bare names: (carry, x, shared...)"))
     length(formals) >= 2 || throw(ArgumentError(
         "scan do-block needs at least (carry, x): the threaded carry and the per-step element"))
-    length(unique(formals)) == length(formals) || throw(ArgumentError(
+    length(_unique(formals)) == length(formals) || throw(ArgumentError(
         "scan do-block argument names must be unique"))
 
     # Split the call into positional operands, the required `init =` carry seed
@@ -5107,7 +5108,7 @@ end
     TraceableSource(argument_names, body, mod::Module; keywords = ())
 
 The Julia source of one method, as a package that generates the method hands
-it to `jax_source` and `cpp_source` through [`register_source_provider!`](@ref):
+it to source emitters through [`register_source_provider!`](@ref):
 the method's formal names in order, its body, and the module whose globals the
 body reads.
 
@@ -5123,7 +5124,8 @@ translates an [`@traceable`](@ref) body: a `for` loop becomes
 `jax.lax.fori_loop`, an `if` becomes `jax.lax.cond`, `A[i] = v` becomes
 `A.at[i].set(v)`, and `prepare_data` runs the body as host Python with Python
 loops and branches. `cpp_source` likewise translates it as it translates an
-`@traceable` body.
+`@traceable` body. `wgsl_source` uses bodies without keyword formals for
+positional calls that it can translate like an `@traceable` call.
 
 The body is one expression whose value is the method's result. Body-level
 early returns become lazy conditional expressions; returns inside loops
@@ -5134,8 +5136,7 @@ the current carry and skips the rest of that iteration. `prepare_data`
 also supports `break`. Static parameters of the method (`where T`) are not bound: the body
 reads its arguments and the globals of `mod`.
 
-Native execution, `prepare` and the compiled paths never read the source: the
-method itself runs there.
+Native execution and `prepare` still use the method itself.
 """
 struct TraceableSource
     argument_names::Tuple{Vararg{Symbol}}
@@ -5179,8 +5180,8 @@ const _SOURCE_PROVIDERS_LOCK = ReentrantLock()
 """
     register_source_provider!(provider) -> provider
 
-Register `provider` to supply the Julia source of methods that `jax_source`
-and `cpp_source` have no other source for, so their loops and branches
+Register `provider` to supply the Julia source of methods that `jax_source`,
+`cpp_source` and `wgsl_source` have no other source for, so their loops and branches
 translate. For a method that a package generates, such as one a macro writes
 into its caller's module, the method's author cannot write
 [`@traceable`](@ref); the generating package supplies the source instead.
@@ -5190,25 +5191,31 @@ own and no `@traceable` method for the call, it calls
 `provider(f, argument_types)`, with `argument_types` the `Tuple` type of the
 call's argument types, in the JAX functions and in `prepare_data` alike.
 `cpp_source` asks the same way for a call with no C++ translation and no
-`@traceable` method. The
-provider returns `nothing` when it has no source for that call, or the
+`@traceable` method. `wgsl_source` asks for named positional calls with
+concrete inferred Julia argument types and no matching `@traceable` method.
+It uses a body without keyword formals for both storage measurement and the
+shader. `wgsl_precision` and `wgsl_refusals` use the same translation.
+The provider returns `nothing` when it has no source for that call, or the
 [`TraceableSource`](@ref) of the method that arguments of those types call
 natively, so the translation computes what native execution computes.
-A call with keyword arguments asks the same question, since Julia selects
+`jax_source` and `cpp_source` ask the same question for keyword calls, since Julia selects
 the method of a keyword call by its positional argument types alone; the
 source then declares the method's keyword formals (`keywords`), which bind the
 call's keywords and defaults. `jax_source` translates a keyword call whose
 source declares no keyword formals from lowered code; `cpp_source` refuses it.
+WGSL keeps its ordinary Julia translation for keyword calls and sources
+with keyword formals. Inside a supplied body it can also recognize a helper
+that forwards its arguments directly to `fill`, `zeros` or `ones` even when
+no provider supplies that helper.
 Providers are asked in the order they were registered, and the first source
 wins. A call that no provider answers is translated by `jax_source` from its
 lowered code, which must be straight-line; `cpp_source` refuses it with a
 `CppEmissionError`. An error the provider throws propagates out of
-`jax_source` and `cpp_source`.
+`jax_source`, `cpp_source` and `wgsl_source`.
 
 Register a provider once, from the `__init__` of the package extension that
 loads with ReactiveKernels; registering the same provider again changes
-nothing. A provider only hands over source: nothing is evaluated, and native
-execution is unchanged.
+nothing. Registration leaves native execution unchanged.
 """
 function register_source_provider!(provider)
     Base.@lock _SOURCE_PROVIDERS_LOCK begin
@@ -5407,8 +5414,9 @@ _destructures_properties(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 # The statements of `(; a, b) = x`, the last one its value.
 function _property_statements(ex)
     slot = gensym(:destructured)
-    Any[Expr(:(=), slot, _split_property_destructuring(ex.args[2]));
-        _property_reads(ex.args[1], slot); slot]
+    statements = Any[Expr(:(=), slot, _split_property_destructuring(ex.args[2]))]
+    _push_each!(statements, _property_reads(ex.args[1], slot))
+    push!(statements, slot)
 end
 # A binding whose target stays: only its value is rewritten.
 _split_binding_value(b) = Meta.isexpr(b, :(=), 2) ?
@@ -5845,8 +5853,9 @@ function _kernel_branch_parts(ex)
 end
 
 function _kernel_branch_unwrap(ex)
-    ex isa Expr && ex.head === :block || return ex
-    statements = [arg for arg in ex.args if !(arg isa LineNumberNode)]
+    ex isa Expr || return ex
+    ex.head === :block || return ex
+    statements = Any[arg for arg in ex.args if !(arg isa LineNumberNode)]
     length(statements) == 1 ? _kernel_branch_unwrap(only(statements)) : ex
 end
 
@@ -7724,17 +7733,20 @@ function _kernel_macro(ex, __module__)
     definition === nothing &&
         return esc(_kernel_expand(ex, Tuple{Symbol,Any}[], nothing, __module__;
                                   authored_order = true))
-    name, inputs, call_signature, _, _, block = definition
+    name, inputs, call_signature, _, signature, block = definition
     # Discriminator (V7): nested methods ⇒ object kernel; else a methodless body that
     # MUTATES a field of the FIRST positional subject, or a `!!` name, is a stateful
     # free method, which is rejected; else the stateless expansion.
-    _kernel_body_has_methods(block) &&
+    if _kernel_body_has_methods(block)
+        _check_default_arguments(signature, __module__)
         return _kernel_stateful_expand(name, inputs, call_signature, block, __module__)
+    end
     esc(Expr(:(=), name, _kernel_stateless_definition(ex, definition, __module__)))
 end
 
 function _kernel_stateless_definition(ex, definition, mod)
-    name, inputs, call_signature, positional_names, _, block = definition
+    name, inputs, call_signature, positional_names, signature, block = definition
+    _check_default_arguments(signature, mod)
     if _kernel_is_bangbang_name(name) ||
        (!isempty(positional_names) &&
         _kernel_body_mutates_subject(block, positional_names[1]))

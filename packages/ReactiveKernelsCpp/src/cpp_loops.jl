@@ -61,7 +61,7 @@ end
 # A vector (one the call owns, a `view` or a `range`) of numbers, which
 # `_cpp_in_range_read` reads.
 _cpp_in_range_vector(x) = x isa _CppValue && x.T <: AbstractVector && eltype(x.T) in _CPP_SCALAR_TYPES &&
-    (x.T <: AbstractUnitRange || !(x.T <: AbstractRange))
+    (_cpp_lazy_range(x.T) || !(x.T <: AbstractRange))
 # The entry of the vector `x` at `i`, which the loop the emitter
 # wrote around it keeps within `1:length(x)`, as Julia's own loops over an
 # array's axes assume (`@inbounds`); with `repeat`, an extent of 1 repeats its
@@ -76,8 +76,8 @@ end
 # one stored array spans it; the same array read twice spans it alone too.
 function _cpp_axis_indices(arrays, indices, spans = "")
     function axis(d, i)
-        spanning = unique(a -> a isa _CppValue ? a.code : objectid(a),
-                          filter(a -> _cpp_broadcast_rank(a) >= d, arrays))
+        spanning = _unique!(a -> a isa _CppValue ? a.code : objectid(a),
+                            filter(a -> _cpp_broadcast_rank(a) >= d, arrays))
         _CppAxisIndex(i, length(spanning) == 1 && only(spanning) isa _CppValue, spans)
     end
     Any[axis(d, i) for (d, i) in enumerate(indices)]
@@ -90,11 +90,13 @@ end
 function _cpp_spans_flag!(ctx, spans, arrays, n, cell, value)
     isempty(spans) && return nothing
     any(line -> occursin(spans, line), cell.lines) || occursin(spans, value.code) || return nothing
-    extents = unique("rk_cpp::length($(a.code)) == $n" for a in arrays if _cpp_in_range_vector(a))
+    extents = ("rk_cpp::length($code) == $n" for code in _cpp_span_codes(arrays))
     _cpp_line!(ctx, "const bool $spans = $(join(extents, " && "));")
 end
 _cpp_spans_name!(ctx, arrays, prefix) =
-    length(unique(a.code for a in arrays if _cpp_in_range_vector(a))) > 1 ? _cpp_name!(ctx, Symbol(prefix, :_spans)) : ""
+    length(_cpp_span_codes(arrays)) > 1 ? _cpp_name!(ctx, Symbol(prefix, :_spans)) : ""
+_cpp_span_codes(arrays) =
+    unique!(_push_each!(String[], ((a::_CppValue).code for a in arrays if _cpp_in_range_vector(a))))
 # The entry of the stored array `x` at the given positions.
 function _cpp_broadcast_read(x::_CppValue, positions)
     value = "rk_cpp::at($(x.code), " * join(positions, ", ") * ")"
@@ -500,22 +502,27 @@ function _cpp_generator_sum(ctx, generator, initial)
     end
     child = _cpp_subcontext(ctx)
     several = length(iterators) > 1
-    sequences = _CppValue[]
+    assigning = Expr(:block, condition, element)
+    sequences, copied = _CppValue[], _CppTakenView[]
     for iterator in iterators
         Meta.isexpr(iterator, :(=), 2) && iterator.args[1] isa Symbol ||
             _cpp_error(ctx, "a sum over a destructured index, `for (a, b) in x`, is not translated yet")
         sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
         # An inner loop runs over its sequence again, and a range's bounds
         # proof reads its ends, so both need a name.
-        ranged = _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
-        if several || ranged
+        ranged = _cpp_is_portable(child) && _cpp_bounds_range(sequence.T)
+        if ranged
             name = _cpp_name!(child, :sequence)
-            _cpp_line!(child, "const auto$(ranged ? "" : "&") $name = $(sequence.code);")
+            _cpp_line!(child, "const auto $name = $(sequence.code);")
             sequence = _CppValue(name, sequence.T, sequence.owned)
+        elseif several || _cpp_loses_array(child, sequence, assigning)
+            sequence = _cpp_generator_sequence!(child, sequence, assigning, copied, _cpp_name!(child, :sequence))
         end
         push!(sequences, sequence)
     end
     setup = splice!(child.lines, eachindex(child.lines))
+    # The body assigns the enclosing function's locals, as a loop's does.
+    roots = _cpp_carried_roots!(child, assigning)
     # Outermost first: the index, its sequence, its name in Julia and the proof
     # that an access at it stays in range.
     loops = Tuple{String,_CppValue,Symbol,Any}[]
@@ -523,8 +530,8 @@ function _cpp_generator_sum(ctx, generator, initial)
         symbol = iterator.args[1]
         index = _cpp_name!(child, symbol)
         parent = _cpp_subcontext(child)
-        child.locals[symbol] = _CppValue(index, eltype(sequence.T))
-        _cpp_bounds_loop!(child, parent, symbol, child.locals[symbol], sequence.T, sequence.code, element)
+        variable = _cpp_declare_local!(child, symbol, _CppValue(index, eltype(sequence.T)))
+        _cpp_bounds_loop!(child, parent, symbol, variable, sequence.T, sequence.code, element)
         proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
         push!(loops, (index, sequence, symbol, proof))
     end
@@ -534,6 +541,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         (condition === nothing ? nothing : _cpp_boolean(predicate, _cpp_expr(predicate, condition)),
          _cpp_value(body, _cpp_expr(body, element)))
     end
+    _cpp_check_loop_copies(child, copied)
     T = Base.promote_op(Base.add_sum, initial === nothing ? value.T : initial.T, value.T)
     name = _cpp_name!(ctx, :sum)
     init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
@@ -543,7 +551,10 @@ function _cpp_generator_sum(ctx, generator, initial)
     seeded = initial === nothing ? _cpp_name!(ctx, :seeded) : nothing
     seeded === nothing || _cpp_line!(child, "bool $seeded = false;")
     append!(child.lines, setup)
-    mark, head = nothing, 0
+    # What a step assigned to a root is freed once a later step replaces it, so
+    # the mark then precedes every step.
+    allocating = (predicate.lines, something(test, ""), body.lines, value.code)
+    mark, head = isempty(roots) ? nothing : _cpp_loop_mark!(child, allocating...), 0
     for (k, (index, sequence, symbol, proof)) in enumerate(loops)
         proof === nothing || append!(child.lines, proof.lines)
         head = length(child.lines)
@@ -553,7 +564,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         # loop reads from a list of it.
         code = _cpp_is_number(sequence) ? "std::initializer_list<$(_cpp_type(sequence.T))>{$(sequence.code)}" : sequence.code
         _cpp_line!(child, "for (" * _cpp_range_element(type, index, symbol, element, condition) * " : $code) {")
-        k == length(loops) && (mark = _cpp_loop_mark!(child, predicate.lines, something(test, ""), body.lines, value.code))
+        k == length(loops) && isempty(roots) && (mark = _cpp_loop_mark!(child, allocating...))
     end
     if test !== nothing
         append!(child.lines, predicate.lines)
@@ -571,7 +582,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         "$name += $term;")
     seeded === nothing || _cpp_line!(child, "}")
     test === nothing || _cpp_line!(child, "}")
-    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark, roots))
     _cpp_line!(child, "}")
     _cpp_bounds_version!(child, head, last(loops)[4], element)
     _each(_ -> _cpp_line!(child, "}"), 2:length(loops))
@@ -604,7 +615,7 @@ function _cpp_comprehension(ctx, generator, T)
     length(iterators) in 1:3 || _cpp_error(ctx,
         "a comprehension over more than three iterators is not translated yet")
     child = _cpp_subcontext(ctx)
-    sequences = _CppValue[]
+    sequences, copied = _CppValue[], _CppTakenView[]
     for iterator in iterators
         iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
             _cpp_error(ctx, "a destructured comprehension iterator is not translated yet")
@@ -613,10 +624,11 @@ function _cpp_comprehension(ctx, generator, T)
             " is not translated yet; one over a vector, a matrix or a unit range is")
         several && !(sequence.T <: AbstractVector) && _cpp_error(ctx, "a comprehension over ",
             length(iterators) == 2 ? "two" : "three", " iterators of which one is a matrix is not translated yet")
-        name = _cpp_name!(ctx, :sequence)
-        _cpp_line!(child, "const auto& $name = $(sequence.code);")
-        push!(sequences, _CppValue(name, sequence.T, sequence.owned))
+        push!(sequences, _cpp_generator_sequence!(child, sequence, generator.args[1], copied, _cpp_name!(ctx, :sequence)))
     end
+    # The element expression assigns the enclosing function's locals, as a
+    # loop's body does.
+    roots = _cpp_carried_roots!(child, generator.args[1])
     body = _cpp_subcontext(child)
     _cpp_shadow_locals!(body, generator.args[1])
     elements = String[]
@@ -624,14 +636,15 @@ function _cpp_comprehension(ctx, generator, T)
         element = _cpp_name!(ctx, iterator.args[1])
         push!(elements, element)
         delete!(body.declarations, iterator.args[1])
-        body.locals[iterator.args[1]] = _CppValue(element, eltype(sequence.T))
+        variable = _cpp_declare_local!(body, iterator.args[1], _CppValue(element, eltype(sequence.T)))
         # A read `x[i]` over a range that lies in `x` compares no bound, as in a
         # `for` loop.
-        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], body.locals[iterator.args[1]],
+        length(iterators) == 1 && _cpp_bounds_loop!(body, child, iterator.args[1], variable,
                                                     sequence.T, sequence.code, generator.args[1])
     end
     proof = length(body.bounds) > length(child.bounds) ? last(body.bounds) : nothing
     value = _cpp_repeated_once(() -> _cpp_value(body, _cpp_expr(body, generator.args[1])), ctx, sequences)
+    _cpp_check_loop_copies(child, copied)
     _cpp_is_bottom(value) && _cpp_error(ctx,
         "a comprehension whose element expression never returns is not translated yet")
     if T !== nothing && value.T !== T
@@ -652,8 +665,11 @@ function _cpp_comprehension(ctx, generator, T)
                "auto $out = rk_cpp::$(_cpp_filled!(ctx, rank))<$type>(" * join(dims, ", ") * ", $type{});")
     positions = String[_cpp_name!(ctx, :comprehension_position) for _ in sequences]
     # All sequences are held before the loops. A mark at the innermost cell
-    # frees its temporaries while keeping the result stored in the output.
-    marks = Any[]
+    # frees its temporaries while keeping the result stored in the output. As
+    # for a sum, the mark precedes the loops where a cell assigns a root, unless
+    # the output holds the cells' arrays.
+    carried = !isempty(roots) && !_cpp_has_array(E)
+    mark = carried ? _cpp_loop_mark!(child, body.lines, value.code) : nothing
     proof === nothing || append!(child.lines, proof.lines)
     head = length(child.lines)
     for k in reverse(eachindex(sequences))
@@ -674,16 +690,14 @@ function _cpp_comprehension(ctx, generator, T)
             _cpp_line!(child, "for ($element_declaration : $(sequence.code)) {")
             _cpp_line!(child, "++$position;")
         end
-        push!(marks, k == 1 ? _cpp_loop_mark!(child, body.lines, value.code) : nothing)
+        k == 1 && !carried && (mark = _cpp_loop_mark!(child, body.lines, value.code))
     end
     append!(child.lines, body.lines)
     held = _cpp_name!(ctx, :comprehension_value)
     _cpp_line!(child, "auto $held = $(value.code);")
     _cpp_store!(child, out, join(positions, ", "), held; in_range = filled)
-    for mark in reverse(marks)
-        mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
-        _cpp_line!(child, "}")
-    end
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held; roots]))
+    _each(_ -> _cpp_line!(child, "}"), sequences)
     _cpp_bounds_version!(child, head, proof, generator.args[1])
     _cpp_line!(child, "return $out;")
     built = _cpp_new_array(ctx, child.lines, Array{E,rank})
@@ -723,7 +737,8 @@ function _cpp_grown_comprehension(ctx, generator, T)
         for table in (probe.declarations, probe.unbound, probe.pending)
             delete!(table, iterator.args[1])
         end
-        probe.locals[iterator.args[1]] = _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T))
+        _cpp_declare_local!(probe, iterator.args[1],
+                            _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T)))
     end
     _cpp_shadow_locals!(probe, element)
     value = _cpp_value(probe, _cpp_expr(probe, element))
@@ -791,7 +806,7 @@ function _cpp_tuple_generator(ctx, generator)
         for table in (body.declarations, body.unbound, body.pending)
             delete!(table, name)
         end
-        body.locals[name] = entry
+        _cpp_declare_local!(body, name, entry)
         value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         _cpp_has_array(value.T) && _cpp_error(ctx, "`Tuple` of a generator whose elements hold arrays ",

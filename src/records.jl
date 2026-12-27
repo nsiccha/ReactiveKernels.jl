@@ -77,7 +77,7 @@ end
 # by name and must first ask which method a record selects. Any other function
 # already translates from its own source.
 _record_library_callee(f) = !(f isa Core.Builtin) &&
-    (f isa Function && Base.issingletontype(typeof(f)) ? _record_julia_module(parentmodule(f)) :
+    (f isa Function && Base.issingletontype(typeof(f)) ? _record_julia_module(_runtime_call(parentmodule, f)::Module) :
      f isa Type && Base.unwrap_unionall(f) isa DataType &&
         _record_julia_module(parentmodule(Base.unwrap_unionall(f))))
 # Julia's generic methods that read nothing of a record but its type, or only

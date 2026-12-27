@@ -1,5 +1,6 @@
 # Run in a consumer environment containing RK, RKPPL, BRM and StanBlocks.
 # See README.md for the source pin and invocation. No sampling is performed.
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsPPL, BayesianRegressionModels, StanBlocks
 
 const BRM = BayesianRegressionModels

@@ -18,8 +18,9 @@
 # counts, whichever path a call takes.
 
 # Refuse a write of `statement` into one of `values`; `holder(name)` says whose
-# array it is.
-function _check_statement_writes(statement, mod, values, holder; counters = ())
+# array it is. Refuse a draw from a random generator too (`statement_draws.jl`):
+# `names` are those that stand for values, numbers included, not for functions.
+function _check_statement_writes(statement, mod, values, holder; counters = (), names = values)
     assignment, options = _kernel_recipe(statement)
     get(options, :effectful, false) === true && return nothing
     body = Meta.isexpr(assignment, :(=), 2) && !Meta.isexpr(assignment.args[1], (:ref, :., :call, :where)) ?
@@ -33,7 +34,7 @@ function _check_statement_writes(statement, mod, values, holder; counters = ())
             _calls_own_writer(body, mod) ? string(" A call `f!(a, …)` counts as a write into `a`. If yours writes into ",
                 "a later argument only, call it in a function whose name has no `!`.") : "")))
     end
-    nothing
+    _check_statement_draws(assignment, body, mod, names)
 end
 
 # Whether `ex` calls a function `f!` that is not one of Julia's own.
@@ -44,21 +45,40 @@ _is_julias(f) = f isa Function && Base.moduleroot(_parentmodule(f)) in (Base, Co
 # A declared integer takes one entry, just like a loop counter. It can select
 # an array to write into even when the integer itself cannot be written into.
 function _check_kernel_writes(statements, mod, declarations)
-    names, counters = Set{Symbol}(), Set{Symbol}()
+    arrays, counters = Set{Symbol}(), Set{Symbol}()
     for (name, annotation) in declarations
         T = _written_callee(mod, annotation)
-        _is_bits_type(T) || push!(names, name)
+        _is_bits_type(T) || push!(arrays, name)
         T isa Type && T <: Integer && push!(counters, name)
     end
     made = _made_names(statements, mod)
-    union!(names, made)
+    names = union(made, Set{Symbol}(name for (name, _) in declarations))
     for statement in statements
-        _kernel_is_line(statement) || _check_statement_writes(statement, mod, names, name ->
-            name in made ? "which another statement makes" : "an input of the kernel"; counters)
+        _kernel_is_line(statement) || _check_statement_writes(statement, mod, union(arrays, made), name ->
+            name in made ? "which another statement makes" : "an input of the kernel"; names, counters)
     end
 end
 
 _is_bits_type(T) = T isa Type && isbitstype(T)
+
+# The default values of the arguments. Each is computed at a call from the arguments
+# before it, so a write into one of those changes an input as well.
+function _check_default_arguments(signature, mod)
+    arrays, before = Set{Symbol}(), Set{Symbol}()
+    arguments = Any[]
+    keywords = Any[]
+    for argument in signature.args[2:end]
+        Meta.isexpr(argument, :parameters) ? append!(keywords, argument.args) : push!(arguments, argument)
+    end
+    for raw in [arguments; keywords]
+        argument = _kernel_signature_argument(raw)
+        argument.has_default && _check_statement_writes(
+            Expr(:(=), argument.name, argument.default_expr), mod, arrays, name -> "an argument of the kernel";
+            names = before)
+        push!(before, argument.name)
+        _is_bits_type(_written_callee(mod, argument.type_expr)) || push!(arrays, argument.name)
+    end
+end
 
 # The names that statements assign, and the arrays that their loops write.
 function _made_names(statements, mod)
@@ -92,7 +112,8 @@ end
 # The names of `values` that `statement` writes into, on one of its paths, in the
 # order of the writes: through the name itself, a second name (`b = buf`) or a view.
 # `counters` are names known to take one entry when used as indices.
-function _written_values(statement, mod, values, counters = ())
+function _written_values(statement, mod, names, counters = ())
+    values = _symbol_set(names)
     found, scope = Symbol[], _StatementScope()
     union!(scope.counters, counters)
     _follow_writes!(found, statement, mod, values, scope)
@@ -113,11 +134,11 @@ _StatementScope() = _StatementScope(Dict{Symbol,Vector{Symbol}}(), Dict{Symbol,V
                             false, false, false, _StatementScope[])
 _inner_scope(s::_StatementScope; repeated = s.repeated, left = s.left) =
     _StatementScope(copy(s.arrays), copy(s.functions), copy(s.counters), s.dotted, s.views, repeated, left)
-_named_arrays(scope::_StatementScope, values, name) = get(() -> name in values ? Symbol[name] : Symbol[], scope.arrays, name)
+_named_arrays(scope::_StatementScope, values::Set{Symbol}, name) = get(() -> name in values ? Symbol[name] : Symbol[], scope.arrays, name)
 
 # After `parts` of which one has run, or `perhaps` none: a name stands for what any
 # of them left it.
-function _join_scopes!(scope::_StatementScope, values, parts::_StatementScope...; perhaps::Bool)
+function _join_scopes!(scope::_StatementScope, values::Set{Symbol}, parts::_StatementScope...; perhaps::Bool)
     isempty(parts) && return nothing
     before = copy(scope.arrays)
     changed = Set{Symbol}()
@@ -220,7 +241,11 @@ function _follow_writes!(found, ex, mod, values, scope::_StatementScope)
     elseif head in (:if, :elseif)
         follow(args[1])
         parts = [_inner_scope(scope) for _ in args[2:end]]
-        arrays = union(Symbol[], (follow(a, part) for (a, part) in _zip(args[2:end], parts))...)
+        # In a loop: for a splatted call, the type of the union is not known.
+        arrays = Symbol[]
+        for (a, part) in _zip(args[2:end], parts)
+            union!(arrays, follow(a, part))
+        end
         staying = [part for (a, part) in _zip(args[2:end], parts) if !_leaves(a)]
         _join_scopes!(scope, values, staying...; perhaps = length(args) == 2)
         return arrays
@@ -396,7 +421,11 @@ function _loop_variable!(found, target, range, mod, values, scope)
         end
     elseif Meta.isexpr(range, (:tuple, :vect))
         # Each of some arrays in turn.
-        assign!(target, union(Symbol[], (follow(a) for a in range.args)...))
+        arrays = Symbol[]
+        for a in range.args
+            union!(arrays, follow(a))
+        end
+        assign!(target, arrays)
     else
         # An entry of the range, or what it views (`eachcol(buf)`).
         assign!(target, follow(range))
@@ -576,12 +605,12 @@ function _follow_call!(found, call, block, mod, values, scope)
     f !== nothing && _any_of(g -> g === f, _VIEWING_FUNCTIONS) ? arrays[passed === nothing ? 1 : end] : Symbol[]
 end
 # What `callee` names outside the statement and its values, or `nothing`.
-_called_function(callee, mod, values, scope) =
+_called_function(callee, mod, values::Set{Symbol}, scope) =
     callee isa Symbol && (haskey(scope.arrays, callee) || callee in values) ? nothing : _written_callee(mod, callee)
 _positional_count(call) = _count_of(a -> !Meta.isexpr(a, (:kw, :parameters)), call.args) - 1
 # The positions that a function writes into which is passed as `a`, the first argument
 # of `call`, or `nothing` for another value.
-function _passed_function!(found, a, call, mod, values, scope)
+function _passed_function!(found, a, call, mod, values::Set{Symbol}, scope)
     _is_function_expression(a) && return _follow_function!(found, a, mod, values, scope,
         _entry_ranges(_called_function(call.args[1], mod, values, scope), call, a))
     a isa Symbol && haskey(scope.arrays, a) && return get(scope.functions, a, nothing)

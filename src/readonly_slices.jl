@@ -144,7 +144,7 @@ function _reads_only!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int)
 end
 
 function _reads_only_frame!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int)
-    memo.worker && _worker_blas_read(sig, position) && return :reads
+    memo.worker && (_worker_blas_read(sig, position) || _worker_result_read(sig, position)) && return :reads
     typed = Base.code_typed_by_type(sig; optimize = true)
     length(typed) == 1 || return _readonly_refuse!(memo, sig, position, "no unique typed body")
     code = first(only(typed))
@@ -592,8 +592,8 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_boun
         declared = _assigned_type(only(q.outputs))
         viewed <: declared || (_readonly_keeps_copy(q, "its declared type would convert a " *
             "view back to a copy"; declared, viewed); continue)
-        readers = [reader for reader in inner.recipes
-                   if _any_of(v -> canon_id(cell_graph, v.id) == slice, reader.inputs)]
+        readers = Recipe[reader for reader in inner.recipes
+                         if _any_of(v -> canon_id(cell_graph, v.id) == slice, reader.inputs)]
         isempty(readers) && continue
         refusal = nothing
         memo = _ReadOnlyMemo()

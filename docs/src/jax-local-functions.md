@@ -5,7 +5,7 @@ A `@traceable` function may define functions of its own, and so may a value of a
 `g(a, p) = …` and `function g(a, p) … end` with default arguments and keywords:
 
 ```@example jax-local-functions
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 
 @traceable function shifted(x)
     g(a, p = 2a; q = p + 1) = a * p + q

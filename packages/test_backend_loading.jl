@@ -9,6 +9,7 @@ using Test
 # that dropped.
 # The back ends whose files have moved out of the core.
 const BACK_ENDS = (
+    "ReactiveKernelsJAX" => :jax,
     "ReactiveKernelsCpp" => :cpp,
     "ReactiveKernelsFlatPPL" => :flatppl,
     "ReactiveKernelsJS" => :js,

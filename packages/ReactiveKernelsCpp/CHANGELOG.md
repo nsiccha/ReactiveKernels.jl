@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.1.11
+
+- **Added:** `cpp_source` translates integer ranges with a step, such as
+  `for i in length(x):-1:1` and `x[a:s:b]`, and `promote_type` of known types,
+  as in `convert(promote_type(Float64, typeof(a)), a)`, in both runtimes.
+- **Added:** in the exception runtime, a helper may write its array argument
+  and return it. Both names then hold one array, so a later write through
+  either is read through both. A tuple may hold arrays.
+- **Added:** in the exception runtime, one tuple or named tuple WANT returns
+  through input and output records:
+  `void name(const name_inputs*, name_outputs*)`. The records are those of
+  `runtime = :portable`; errors throw. Scalar and vector entries keep their
+  signatures.
+- **Fixed:** in the exception runtime, `a = b = zeros(n)` gives both names one
+  array. A write through `a` was not read through `b`.
+
+## 0.1.10
+
+- **Fixed:** a generator sum or comprehension whose body assigns an array of the
+  function around it, such as `sum((b = b .* 2.0; b[1]) for t in 1:3)`, keeps that
+  array for the next step and for the code after the loop. The portable runtime
+  freed it at the end of each step and then read it. It now frees the array that a
+  step replaces, so storage does not grow with the number of steps.
+- **Fixed:** such a body can also assign the name of the sequence it runs over, as in
+  `[(b = b .* 2.0; v * u) for v in b, u in 1:3]`. The loops run over the first value
+  of `b`, as in Julia. The exception runtime read freed storage there. It now runs
+  over a copy, and refuses with a `CppEmissionError` where the body also writes
+  entries of that array.
+- **Fixed:** the portable runtime refuses `===` in such a body where a later step can
+  change which array a name holds, as it does in a `for` loop. It decided the
+  comparison once for all steps, which gave a wrong value. The exception runtime
+  already refused these programs.
+
+## 0.1.9
+
+- **Fixed:** `cpp_source` translates comprehensions and generators in a kernel
+  built from an expression, `KernelSpec(expr; mod)` or `kernel_from_expr`. It
+  refused every one with "call to Base.Generator … has no C++ translation". The
+  C++ is the same as for the `@kernel` with that definition.
+
+## 0.1.8
+
+- **Fixed:** `cpp_source` keeps an operand's array where a later operand of the
+  same expression assigns its name another one. `f(a, (a = ones(n); 1.0))` passed
+  the new array to `f`; it passes the first one, as Julia does. This holds for
+  calls, dotted calls, tuples, indices, keywords and `.=`. The portable runtime
+  keeps the array itself. The exception runtime keeps a copy, and refuses with a
+  `CppEmissionError` where a later operand also writes into the array.
+- **Fixed:** `a[i] = x` evaluates `x` before `i`, and the keywords of a call run
+  in Julia's order. `a[i] = (i = 2; 9.0)` could store at the wrong position. A
+  dotted call reads a view at integer positions after a later operand's write
+  into its parent.
+
 ## 0.1.7
 
 - `cpp_source` translates plates over `eachrow` and `eachcol` of matrices.

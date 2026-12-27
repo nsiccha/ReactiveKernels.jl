@@ -1,7 +1,7 @@
 module JuliaSyntaxExports
 using ReactiveKernels, Test
 import ReactiveKernelsJS
-include("jax_python.jl")
+include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 # Julia-syntax sweep (0qvzfus). Compare the public return value, including
 # its axes, and check errors where Julia would raise them.

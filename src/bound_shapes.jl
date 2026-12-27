@@ -247,7 +247,7 @@ function _bound_shape_expr_type(x, names::Dict{Symbol,Value}, mod, ctx, depth = 
         _all_of(T -> T isa Type && T <: Integer, types[2:end]) &&
         return eltype(first(types))
     try
-        Base.promote_op(f, types...)
+        something(_inferred_recipe_type(f, types), Union{})
     catch err
         err isa InterruptException && rethrow()
         Any

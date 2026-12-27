@@ -288,11 +288,17 @@ struct Shared{A<:AbstractArray}
     Shared{A}(array::A) where {A<:AbstractArray} = new{A}(array)
 end
 Shared(array::AbstractArray) = Shared{typeof(array)}(array)
-Shared(lists::HeapLists{<:Number}) = (flat = lists isa FlatLists ? lists : FlatLists(lists); Shared{typeof(flat)}(flat))
+function Shared(lists::HeapLists{<:Number})
+    # A range is a record. Expanding it into entries would change its type
+    # and lose both endpoints of an empty range.
+    flat = lists isa FlatLists || eltype(lists) <: AbstractRange ? lists : FlatLists(lists)
+    Shared{typeof(flat)}(flat)
+end
+Shared(lists::NestedLists) = Shared(FlatLists(lists))
 @inline load(arena::Arena, s::Shared) = SharedArray(arena, s.array)
 @inline load(arena::Arena, s::Shared{<:FlatLists}) = _shared_list(arena, s.array, 0, length(s.array))
 @inline _shared_list(arena::Arena, l::FlatLists, before::Int, n::Int) =
-    ArrayList(SharedArray(arena, l.entries), SharedArray(arena, l.ends), before, n)
+    ArrayList(load(arena, Shared{typeof(l.entries)}(l.entries)), SharedArray(arena, l.ends), before, n)
 # A slot's own list is read where it is as well.
 @inline load(arena::Arena, s::Slot{<:SlotLists}) =
     _shared_list(arena, s.array.lists, _get(s.array.before, s.slot), _get(s.array.count, s.slot))
@@ -400,7 +406,15 @@ What a [`device_function`](@ref) calls, in order: a kernel as its generated
 code with its bound data as arrays all slots share, and a function as it is.
 """
 device_callees(p::Procedure; externals::NamedTuple = NamedTuple()) =
-    (written = _written_results(p); Tuple(_with_own_results(Procedures.by_value(device_callee(c, externals), Procedures.argument_types(p, c)), c in written) for c in callees(p)))
+    _device_callees((c, calls) -> device_callee(c, externals), p)
+function _device_callees(bind, p::Procedure)
+    written = _written_results(p)
+    function bound(c)
+        calls = Procedures.argument_types(p, c)
+        _with_own_results(Procedures.by_value(bind(c, calls), calls), c in written)
+    end
+    Tuple(bound(c) for c in callees(p))
+end
 # The callees whose results a step written with `in_place = true` may change. A kernel's
 # join of a list can be the list's own entries, so such a step gets a copy.
 function _written_results(p::Procedure)
@@ -511,7 +525,9 @@ Inputs for which the method fails give no measure: the failure is thrown.
 [`prepare_device`](@ref); what they take is not counted.
 """
 storage_needed(p::Procedure, inputs...; keep = (), externals::NamedTuple = NamedTuple()) =
-    storage_used(p, compiled(device_function(p)), OrOnJulias(device_callees(p; externals), p, externals), inputs, _kept_names(p, keep))
+    _storage_needed(p, inputs, device_callees(p; externals), externals, keep)
+_storage_needed(p, inputs, bound, externals, keep = ()) =
+    storage_used(p, compiled(device_function(p)), OrOnJulias(bound, p, externals), inputs, _kept_names(p, keep))
 _kept_names(p::Procedure, keep::NamedTuple) = _kept_names(p, keys(keep))
 function _kept_names(p::Procedure, keep)
     foreach(n -> n in p.inputs || n in p.outputs || throw(ProcedureError(
@@ -567,15 +583,19 @@ struct Seen
 end
 @inline _whole(x) = x
 @inline _whole(x::AbstractArray) = Whole(x)
+# Like a SlotLists input, a nested list is read directly from its packed buffers.
+@inline _whole(x::NestedLists) = Shared(x)
 @inline _whole(x::Several) = _entries((_, y) -> _whole(y), nothing, x)
 @inline _on_slot(x::Union{Whole,Nowhere,Seen}, slot) = x
-@inline load(arena::Arena, w::Whole) = store_all!(allocate(arena, eltype(w.array), size(w.array)), w.array)
-@inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} = _stored_list(arena, T, w.array)
+@inline _load_array(arena, x) = store_all!(allocate(arena, eltype(x), size(x)), x)
+@inline load(arena::Arena, w::Whole) = _load_array(arena, w.array)
+@inline load(arena::Arena, w::Whole{<:HeapLists{T}}) where {T<:Number} =
+    eltype(w.array) <: AbstractRange ? _load_array(arena, w.array) : _stored_list(arena, T, w.array)
 @inline deliver!(::Arena, ::Nowhere, value) = nothing
 deliver!(::Arena, s::Seen, value) = (s.values[s.name] = _ordinary(value); nothing)
 _ordinary(x::Number) = x
 _ordinary(x::AbstractArray) = Array(x)
-_ordinary(x::ArrayList) = [Array(row) for row in x]
+_ordinary(x::ArrayList) = _as_julias(x)
 _ordinary(x::Several) = map(_ordinary, x)
 
 """

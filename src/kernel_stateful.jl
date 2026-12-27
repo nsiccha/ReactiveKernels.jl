@@ -246,9 +246,9 @@ function _kernel_capture_child(name::Symbol, child::KernelSpec)
     # builds of one child, and with it these tuples' types.
     _ChildSnapshot(
         name,
-        Tuple(g.values[id] for id in sort!(collect(keys(g.values)))),
+        _tuple(g.values[id] for id in sort!(collect(keys(g.values)))),
         Tuple(g.recipes),
-        Tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
+        _tuple((id, Tuple(g.producers[id])) for id in sort!(collect(keys(g.producers)))),
         Tuple(k => v for (k, v) in g.aliases),
         Tuple(g.checks),
         Tuple(sort!(collect(g.definitions.assigned))),
@@ -965,6 +965,14 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
     for m in endpoints
         _kernel_check_endpoint_statements(m, endpoint_formals[m.name], residual_owner_names, mod)
     end
+    for (target, m) in inverses
+        statements, result = _kernel_endpoint_body_parts(m.body, :inv)
+        values = Set{Symbol}([last(_kernel_endpoint_formals(m))[1]; residual_owner_names])
+        for raw in [statements; result]
+            _check_statement_writes(raw, mod, values, name ->
+                string("which the inverse of endpoint `", target, "` receives"))
+        end
+    end
     endpoint_returns = _symbol_dict(Any, (m.name => _kernel_endpoint_return_type(m.signature) for m in endpoints))
     inverse_targets = Dict{Symbol,Tuple{Symbol,Any}}()
     for m in endpoints
@@ -1566,7 +1574,7 @@ every call for the same object, names and endpoint.
 """
 Base.@nospecializeinfer function _kernel_object_value_endpoint(@nospecialize(object),
         names::Tuple{Vararg{Symbol}}, endpoint::Symbol)
-    key = (object, names, endpoint)
+    key = _untyped((object, names, endpoint))
     spec = @lock _KERNEL_OBJECT_VALUE_ENDPOINTS_LOCK get(_KERNEL_OBJECT_VALUE_ENDPOINTS, key, nothing)
     spec === nothing || return spec::KernelSpec
     spec = _kernel_object_value_extract(object, names, endpoint)

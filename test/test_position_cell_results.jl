@@ -217,7 +217,13 @@ end
     catch error
         error
     end
-    @test scalar_error isa MethodError
+    # A `MethodError`, from Julia 1.13 on an `ArgumentError`.
+    base_error = try
+        reduce(vcat, Vector{Float64}[])
+    catch error
+        error
+    end
+    @test base_error isa Union{MethodError,ArgumentError} && scalar_error isa typeof(base_error)
     # A scheduled call with several jobs raises it from its tasks, inside a
     # CompositeException.
     raised(error) = error isa CompositeException ?

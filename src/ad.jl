@@ -757,11 +757,11 @@ end
 @inline _ad_na_column_operand(cache, ax, x::Base.Broadcast.Broadcasted) =
     _ad_na_column_operands(cache, ax, x.args)
 @inline _ad_na_column_operand(cache, ax, x::LinearAlgebra.AdjOrTransAbsVec) =
-    length(ax) == 2 && Base.axes(x, 2) == ax[2] && !Base.mightalias(cache, x)
+    length(ax) == 2 && Base.axes(x, 2) == ax[2] && !_shares_storage(cache, x)
 @inline _ad_na_column_operand(cache, ax, x::AbstractArray{<:Any,M}) where {M} =
     M <= length(ax) && IndexStyle(x) isa IndexLinear &&
     Base.axes(x) == ntuple(d -> ax[d], Val(M)) &&
-    (x === cache || !Base.mightalias(cache, x))
+    (x === cache || !_shares_storage(cache, x))
 @inline _ad_na_column_operand(cache, ax, x) = false
 
 # An operand's entries along one column: `x[offset + i]` is its entry at the
@@ -1834,8 +1834,11 @@ end
 # independent, so it is captured once as an appended constant), and compile
 # the resulting unbound program alongside its owned AD caches and tables.
 # Returns the rewritten statements too, which name the hidden operands.
-function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
-                        exemplars::Tuple)
+# Compiled once: for a kernel's own type this large function was compiled
+# again for every program, and what it calls does the work on the tables.
+Base.@nospecializeinfer function _ad_na_program(
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(active_selector),
+        @nospecialize(exemplars::Tuple))
     original = kernel
     expanded = kernel.f isa _SweptBody ? kernel.f.expanded : ()
     swept = kernel.f isa _SweptBody ? kernel.ast : nothing
@@ -1883,7 +1886,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     threw = seeded ? nothing : _ad_na_seed!(kernel, exemplars, record)
     recording === nothing || (recording.threw = threw)
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
-    length(ops) == length(caches) || throw(ArgumentError(
+    length(ops)::Int == length(caches)::Int || throw(ArgumentError(
         "AD preparation over a non-allocating kernel requires aligned " *
         "callables and cache tables; got $(length(ops)) callables and " *
         "$(length(caches)) caches"))
@@ -1927,11 +1930,12 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         # the cache table, so the backend owns and shadows it with them.
         slots = _PlateTapeSlot[]
         sites = _pr_marks()
+        steps = length(caches)::Int     # the closure's type must not name the table's
         function tape_slot(mark)
             slot = _PlateTapeSlot()
             push!(slots, slot)
             push!(sites.slots, mark.ordinal => slot)
-            Expr(:ref, _CACHES_ARG, length(caches) + length(slots))
+            Expr(:ref, _CACHES_ARG, steps + length(slots))
         end
         rewritten = first(_pr_inline_plate_programs(_extract_plate_programs(rewritten),
             (; constants = ad_constants, callables = ops),
@@ -2129,7 +2133,8 @@ end
 # unreached steps' buffer reuse is lost, and the warning names the error and
 # that cost. An interrupt is not the program's error: it is rethrown.
 # Returns what the program threw, as `Some(error)`, or `nothing`.
-function _ad_na_seed!(kernel::NonAllocatingKernel, exemplars::Tuple, record = nothing)
+Base.@nospecializeinfer function _ad_na_seed!(@nospecialize(kernel::NonAllocatingKernel),
+                                              @nospecialize(exemplars::Tuple), record = nothing)
     try
         _ad_exemplar_run!(kernel, exemplars, record)
         return nothing
@@ -2152,8 +2157,10 @@ function _ad_na_plate_region(node, call, declared)
     _plate_block(_inline_plate_program(call, declared), nothing, program.axes)
 end
 
-function _ad_kernel_call(kernel::NonAllocatingKernel, args::Tuple,
-                         ::Val{I}, splitting = nothing) where {I}
+# Compiled once, as the method for a `PreparedKernel` is.
+Base.@nospecializeinfer function _ad_kernel_call(
+        @nospecialize(kernel::NonAllocatingKernel), @nospecialize(args::Tuple),
+        ::Val{I}, @nospecialize(splitting = nothing)) where {I}
     f, ad_caches, ad_constants, ad_callables, stmts, program =
         _ad_na_program(kernel, I, args)
     driver = _ad_na_cache_driver(kernel.cache_apply)
@@ -2645,8 +2652,8 @@ const _AD_UNPACKED_OPERANDS = 16
 # always cross as themselves.
 function _ad_packed_ordinals(I, types::Tuple)
     indices = _ad_selector_indices(I)
-    inactive = [types[index] for index in eachindex(types) if !(index in indices)]
-    plain = Tuple(ordinal for (ordinal, T) in enumerate(inactive)
+    inactive = Any[types[index] for index in eachindex(types) if !(index in indices)]
+    plain = _tuple(ordinal for (ordinal, T) in enumerate(inactive)
                   if !(T <: DifferentiationInterface.Context))
     length(plain) > _AD_UNPACKED_OPERANDS ? plain : ()
 end
@@ -4511,7 +4518,7 @@ _ad_shares_memory(x::Base.RefValue, held, ids) =
 function _ad_shares_memory(x::AbstractArray, held, ids)
     held === () && return false
     _ad_holds_no_storage(eltype(x)) &&
-        return _ad_any_array(Base.mightalias, x, held)
+        return _ad_any_array(_shares_storage, x, held)
     # Comparing every row of a ragged seed with every cached row is quadratic.
     # Index the storage identities used by mightalias, including the outer array
     # and view parents. Refill the index as rows can change per call.
@@ -4532,6 +4539,7 @@ _ad_storage_match(ids, a) = any(id -> haskey(ids, id), Base.dataids(a))
 # capturing it (or a Set wrapper) on each visit to a nested cell's tables.
 function _ad_any_array(f::F, x, a::AbstractArray) where {F}
     f(x, a) && return true
+    _hides_storage(typeof(a)) && return _ad_any_field(f, x, a)
     _ad_holds_no_storage(eltype(a)) && return false
     # A scratch slot can be empty until its cell first runs. Later slots
     # can already hold arrays that overlap an input.
@@ -4540,6 +4548,9 @@ function _ad_any_array(f::F, x, a::AbstractArray) where {F}
     end
     false
 end
+# An array type that hides what it stores (`_hides_storage`) holds what its fields do.
+@generated _ad_any_field(f::F, x, a::A) where {F,A} =
+    _ad_fields_check(A, :a, _ad_held_leaf, _ad_inline_immutable)
 # Element `i` of `a`, read in place like a field.
 @generated _ad_any_element(f::F, x, a::A, i) where {F,A} = Expr(:block,
     :(element = a[i]),

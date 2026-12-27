@@ -42,15 +42,16 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _cell_row_plan, _CellProducer, _CellSelection, _CellSum, _check_arguments_known,
     _cholesky_lower, _CppEntryInput, _data_split, _each, _emit_ready_checks!, _entry_or,
     _entry_or_call, _EXECUTION_PLAN, _fourier_rule, _fourier_weight, _gamma_inc_pair, _gather_copy,
-    _gathered_sum_plan, _GatheredRowSum, _grouped_sum, _has_plate_cells, _hoist_plan_plates,
-    _HoistedPlateOp, _holds_label, _identity_array_eltype, _index_within, _input_check,
+    _gathered_sum_plan, _GatheredRowSum, _grouped_sum, _has_generator, _has_plate_cells,
+    _hoist_plan_plates, _HoistedPlateOp, _holds_label, _identity_array_eltype, _index_within,
+    _input_check,
     _join_first_cell_guards!, _kernel_assignment_head, _KERNEL_DEFAULT_BOUNDARY,
     _kernel_destructure_first, _kernel_endpoint_source_module, _kernel_literal_power,
     _kernel_mentions_any, _kernel_native_broadcasts, _kernel_object_parameter_names,
     _kernel_object_value_endpoint, _kernel_tuple_pack, _kernel_want_leaves, _KernelBranch,
     _KernelDestructureElement, _KernelObjectSkeleton, _KernelPreparedChild, _KernelRecord,
     _KernelReduction, _KernelSource, _KernelSourceOp, _KernelSplit, _label_level, _LABEL_ORDERINGS,
-    _label_struct, _literal_field, _local_functions_filled, _lowered_source,
+    _label_struct, _labeled_value, _literal_field, _local_functions_filled, _lowered_source,
     _matmul_builtin, _matmul_left_builtin,
     _matmul_right_builtin, _matvec_builtin, _matvec_outer_builtin, _matvec_transpose_builtin,
     _median_of_floats, _median_of_integers, _native_broadcast_materialize, _native_broadcasted,
@@ -64,13 +65,14 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _record_array, _record_entries, _record_library_callee, _record_method, _record_names,
     _record_struct, _RECORD_TRANSPARENT, _RecordField, _rk_logsumexp, _rounding_local,
     _rule_step_check, _rule_step_declared_type, _RuleRegion, _runtime_check, _rw_float, _rw_reads!,
-    _ScanHistory, _simplify, _source_first_cell_values, _source_plate_split, _split_input_type,
+    _ScanHistory, _simplify, _source_first_cell_values, _source_plate_split, _source_symbols!,
+    _spelled_parameter_name, _split_input_type,
     _split_native_types, _split_property_destructuring, _stable_droppable, _stable_generated_name,
     _stable_producer, _stable_rewrite, _stable_spliced_body, _stable_view, _stage_return,
     _stored_array, _tie_exact_logaddexp, _traceable_arguments, _traceable_keyword_source,
     _traceable_source, _translation_endless, _triangle_outer_builtin,
     _triangle_transpose_vector_builtin, _triangle_vector_builtin, _type_operation_type,
-    _TypeOperation, _zip
+    _TypeOperation, _zip, _any_of, _field, _push_each!, _runtime_call, _unique!
 
 export cpp_source, cpp_header, cpp_entry, cpp_data_split, cpp_r_bindings, cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppEntry, CppDataSplit, CppEmissionError, CppBuildError
 

@@ -3,7 +3,7 @@ module PlateInvariantHoistingTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme, DifferentiationInterface, MutatingFunctions
 import ReactiveKernelsJS
 
-isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+isdefined(@__MODULE__, :rk_jax_available) || include("../packages/ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel repeated(y::Vector{Float64}, t::Float64) = begin
     cells = plate(y) do yi
