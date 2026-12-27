@@ -347,4 +347,42 @@ end
     @test_throws MethodError prepare(calls_outer_of_two)(1.0, 1)
 end
 
+# The check of the call around it proves a check only in a plan that makes that other call.
+@kernel norm_given_mean(y::Real, mu::Float64) = begin; n = tripled(y); return n; end
+@kernel norm_given_log(y::Real, log_mu::Float64) = begin; a = plus_one(y); b = tripled(a); n = b - 3.0; return n; end
+@kernel law_with_norm(mu::Float64) = begin
+    logpdf(y::Real) = begin; n = norm_given_mean(y, mu); lp = y * mu - n; return lp; end
+end
+@kernel law_and_norm(y, mu, log_mu) = begin
+    lp = law_with_norm(mu).logpdf(y)
+    n = norm_given_mean(y, mu)
+    @recipe n = norm_given_log(y, log_mu)
+    return (lp, n)
+end
+@kernel around_law_and_norm(y, mu, log_mu) = begin; (lp, n) = law_and_norm(y, mu, log_mu); return (lp, n); end
+@kernel law_and_dear_norm(y, l) = begin
+    h = dear(l)
+    k = dear(h)
+    mu = dear(k)
+    lp = law_with_norm(mu).logpdf(y)
+    n = norm_given_mean(y, mu)
+    @recipe n = norm_given_log(y, y)
+    return (n, lp)
+end
+@kernel around_law_and_dear_norm(y, l) = begin; (n, lp) = law_and_dear_norm(y, l); return (n, lp); end
+
+@testset "a plan without the call around it takes the other call" begin
+    for kernel in (law_and_norm, around_law_and_norm)
+        @test prepare(kernel; want = :n, have = (:y, :log_mu))(2.0, 0.5) == 6.0
+        @test prepare(kernel; want = :n, have = (:y, :mu))(2.0, 0.5) == 6.0
+        @test_throws MethodError prepare(kernel; want = :n, have = (:y, :mu))(2.0, 1)
+        @test prepare(kernel)(2.0, 0.5, 0.1) == (-5.0, 6.0)
+        @test_throws MethodError prepare(kernel)(2.0, 1, 0.1)
+    end
+    for kernel in (law_and_dear_norm, around_law_and_dear_norm)
+        @test prepare(kernel; want = :n)(2.0, "x") == 6.0   # `dear("x")` would raise
+        @test prepare(kernel)(2.0, 0.5) == (6.0, 994.0)
+    end
+end
+
 end
