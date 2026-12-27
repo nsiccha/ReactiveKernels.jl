@@ -79,11 +79,19 @@ end
 # one module. The factor and the product each round in single precision.
 @traceable scale_by(c, v) = c * v
 @traceable scale_by_keyword(v; c = pi) = c * v
+@traceable scale_by_default(v, c = pi) = c * v
+@traceable by_default(x) = scale_by_default(x[2]) + scale_by_default(x[1], 2f0)
+@traceable by_count(x) = x[1] + count(q -> q > 0, x)
+@traceable by_integer(x) = begin v = [9, 2]; v[1] + x[1] end
+@traceable by_init(x) = begin
+    c = 2f0
+    sum(c * q for q in x; init = (c = 3.1; 1.0)) + c
+end
 @traceable by_argument(x) = scale_by(pi, x[1]) + scale_by(Float64(pi), x[1])
 @traceable by_keyword(x) = scale_by_keyword(x[1]; c = pi) + scale_by_keyword(x[1]; c = Float64(pi))
 @traceable by_field(x) = begin t = (pi, 1.0f0); t[1] * x[1] end
 @traceable by_vector(x) = begin v = [pi, 1.0f0]; v[1] * x[1] end
-for f in (:by_argument, :by_keyword, :by_field, :by_vector)
+for f in (:by_argument, :by_keyword, :by_field, :by_vector, :by_default, :by_count, :by_integer, :by_init)
     k = @eval @kernel $(Symbol(:mixed_, f))(a::Float64, x::Singles) = begin
         s = $f(x)
         total = a * s
@@ -180,8 +188,22 @@ end
 @traceable single_constant(x) = [pi][1] * x[1]
 @traceable starting_constant(x) = sum(q for q in x; init = pi)
 @traceable chosen_constant(x) = ifelse(x[1] > 0, pi, 1.0) * x[1]
+@traceable swapped_constant(x) = begin
+    a, b = pi, x[1]
+    for i in 1:2
+        a, b = b, a
+    end
+    a * b
+end
+@traceable carried_constant(x) = begin
+    t = (; c = pi, s = 0f0)
+    for i in 1:3
+        t = (; t.c, s = t.s + t.c * x[i])
+    end
+    t.s
+end
 @testset "irrational constants that lose their type" begin
-    for f in (:filled_constant, :single_constant, :starting_constant, :chosen_constant)
+    for f in (:filled_constant, :single_constant, :starting_constant, :chosen_constant, :swapped_constant)
         k = @eval @kernel $(Symbol(:mixed_, f))(a::Float64, x::Vector{Float32}) = begin
             s = $f(x)
             total = a * s
@@ -191,6 +213,14 @@ end
             @test_throws JAXEmissionError jax_source(k; have = (:a, :x), want = :total, data)
         end
     end
+    k = @kernel mixed_carried(a::Float64, x::Vector{Float32}) = begin
+        s = carried_constant(x)
+        total = a * s
+        return total
+    end
+    @test_throws JAXEmissionError jax_source(k; have = (:a, :x), want = :total)
+    rk_jax_test_cases([(; name = "pi in a record on the host", kernel = k, args = (0.7, MixedFloats.X),
+                        have = (:a, :x), data = (:x,), want = :total, grad = true)])
 end
 
 mixed_doubles = @kernel mixed_doubles(a::Float64, y::Vector{Float64}, n::Int) = begin

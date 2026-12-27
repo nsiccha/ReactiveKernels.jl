@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.6
+
+- **Fixed, wrong results and overwritten inputs.** Re-export modules that
+  write through a slice in a loop, pass a list such as `[y, z]` to a helper
+  that writes its rows, or write through an array returned by a callback.
+  In `prepare_data` a slice taken on one pass stays a copy when the next
+  pass writes it. A saved `zip` sees later changes to its arrays.
+- `prepare_data` converts numeric rows on insertion into a typed list.
+  On the device, replacing a row with a fixed slice of a different width
+  updates its length. Dotted pipes such as `x .|> abs .|> sqrt` apply both
+  functions. More operations with integers and `pi` keep Julia's `Float32`
+  precision.
+- Export raises `JAXEmissionError` when it cannot preserve a write, including
+  some writes through a tuple, a view under unary `+`, or a callback inside
+  a broadcast. Use the view directly to share storage or `copy` to separate
+  it. A loop can make the order of writes explicit.
+- Export reuses the analysis of writes in nested loops and callbacks.
+
 ## 0.1.5
 
 - **Fixed, wrong results.** Re-export modules that apply a function to a
