@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.11
+
+- Regenerate JavaScript for kernels that unpack a helper's named tuple
+  with `(a, b) = f(x)`. The kernel now reads the fields in declaration order.
+  Earlier modules read missing array entries and could return `NaN`.
+
 ## 0.1.10
 
 - `x = throw(e)` prints as a `throw` statement. Before, the module did not parse.
