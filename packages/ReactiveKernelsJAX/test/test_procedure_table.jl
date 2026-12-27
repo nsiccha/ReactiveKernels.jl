@@ -19,8 +19,8 @@ using ReactiveKernels.Procedures
 using ReactiveKernelsJAX.ProceduresJAX
 using Test
 
-include(joinpath(@__DIR__, "..", "..", "..", "test", "procedure_cases.jl"))
-include(joinpath(@__DIR__, "..", "..", "..", "test", "procedure_jax_runs.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "procedure_cases.jl"))
+include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "procedure_jax_runs.jl"))
 
 function julia_run(p)
     f = Core.eval(Module(:ProcedureTableScope), julia_function(p))

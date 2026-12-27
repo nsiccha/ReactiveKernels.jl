@@ -1,4 +1,4 @@
-# julia --startup-file=no --project=. benchmark/shared_cell_keys.jl
+# julia --startup-file=no --project=packages/ReactiveKernels benchmark/shared_cell_keys.jl
 # Isolate the lookup used by a data-only plate cell. Fresh equal arrays model
 # gathered inputs; repeated objects and distinct values are the controls.
 using ReactiveKernels

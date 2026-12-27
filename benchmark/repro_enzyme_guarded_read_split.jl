@@ -18,7 +18,7 @@
 # DifferentiationInterface evaluates in split mode: the pullback with seed 1.0
 # returned 0.0 for a parameter whose derivative is not zero, while
 # `prepare_ad` was right (snag `scalar-pullback-5e4ac6e0`). There the read sat
-# in a helper the kernel calls; `test/test_ad_guarded_read_pullback.jl` covers
+# in a helper the kernel calls; `packages/ReactiveKernels/test/test_ad_guarded_read_pullback.jl` covers
 # that case.
 #
 # Recorded on a Linux fleet host, Julia 1.10.12, 2026-12-17:

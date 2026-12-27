@@ -24,7 +24,7 @@ additional allocations. No scan fusion or arithmetic change is introduced.
 Run from the package environment:
 
 ```sh
-julia --startup-file=no --threads=4 --project=. benchmark/native_position_bounded_storage.jl
+julia --startup-file=no --threads=4 --project=packages/ReactiveKernels benchmark/native_position_bounded_storage.jl
 ```
 
 The accepted x86-64 Linux / Julia 1.10.12 / four-thread run passed **181 original

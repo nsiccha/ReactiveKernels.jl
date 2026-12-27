@@ -42,7 +42,7 @@ function _run_pinned_comparison()
             Pkg.PackageSpec(name = "JSON"),
         ])
         Pkg.develop([
-            Pkg.PackageSpec(path = root),
+            Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernels")),
             Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernelsDistributionKernels")),
             Pkg.PackageSpec(path = joinpath(root, "packages", "ReactiveKernelsPPLExamples")),
         ])

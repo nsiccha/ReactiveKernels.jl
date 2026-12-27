@@ -9,7 +9,7 @@ module CppSharedNamesTests
 # compiler has and is compared with the Julia function itself.
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError, cpp_library, cpp_library_tools
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 const SHARED = Pair{Symbol,Any}[]     # both runtimes translate it

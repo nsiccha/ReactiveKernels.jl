@@ -131,7 +131,7 @@ This file defines owned helpers, mappings and kernels. The loop in `triple` requ
 
 ```@example jax
 using ReactiveKernels, ReactiveKernelsJAX, Markdown # hide
-translation_file = joinpath(pkgdir(ReactiveKernels), "examples", "jax_translations.jl") # hide
+translation_file = joinpath(pkgdir(ReactiveKernels), "..", "..", "examples", "jax_translations.jl") # hide
 include(translation_file) # hide
 Markdown.parse("```julia\n" * read(translation_file, String) * "\n```") # hide
 ```
@@ -149,7 +149,7 @@ print(host_source)
 After `write("matrix_model.py", host_source)`, run `python examples/jax_translations.py matrix_model.py` with a Python that has JAX and SciPy. This consumer checks the result and gradient against SciPy and that preparation returns NumPy values:
 
 ```@example jax
-python_file = joinpath(pkgdir(ReactiveKernels), "examples", "jax_translations.py") # hide
+python_file = joinpath(pkgdir(ReactiveKernels), "..", "..", "examples", "jax_translations.py") # hide
 Markdown.parse("```python\n" * read(python_file, String) * "\n```") # hide
 ```
 

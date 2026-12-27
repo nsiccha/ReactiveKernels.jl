@@ -7,7 +7,7 @@ module CppUnaryOperatorTests
 # a vector geometry's one shape extent is `*(n)`.
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel integer_product(n::Int64) = *(n)
 @kernel floating_product(x::Float64) = *(x)
