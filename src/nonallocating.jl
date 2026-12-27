@@ -6157,8 +6157,10 @@ function _nonalloc_convert_declared!(prog, types, constants, body)
     assigned = Dict{Symbol,Int}()
     _index_run_visit(body) do ex
         for st in ex.args
-            Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol &&
-                (assigned[st.args[1]] = get(assigned, st.args[1], 0) + 1)
+            Meta.isexpr(st, :(=), 2) || continue
+            # Read once: a lookup by a name without a type is another package's to extend.
+            name = st.args[1]
+            name isa Symbol && (assigned[name] = get(assigned, name, 0) + 1)
         end
     end
     for (i, st) in pairs(body.args)
