@@ -457,6 +457,30 @@ _tangent_unit(n, i) = (e = zeros(n); e[i] = 1.0; e)
             prepared, (similar(q), similar(q)), (v,), q, s; data)
     end
 
+    # Each destination is the front of a longer array, so that a write past its
+    # end is seen and harms nothing.
+    @testset "destinations of another length are rejected before anything is written" begin
+        hvp = prepare_ad_hvp(tangent_density, second_order, (v, v), q, s;
+                             data, active = :q, want = :density)
+        third = prepare_ad_third(tangent_density, third_order, (v, v), q, s;
+                                 data, active = :q, want = :density)
+        calls = (
+            (2, (a, b) -> ad_hvp!(hvp, (a, b), (v, v), q, s; data)),
+            (3, (a, b, c) -> ad_gradient_and_hvp!(hvp, a, (b, c), (v, v), q, s; data)),
+            (2, (a, b) -> ad_third!(third, (a, b), (v, v), q, s; data)),
+            (5, (a, b, c, d, e) -> ad_gradient_hvp_and_third!(
+                third, a, (b, c), (d, e), (v, v), q, s; data)))
+        for (count, call) in calls, wrong in 1:count, n in (2, 4)
+            wholes = ntuple(_ -> fill(-7.0, 8), count)
+            GC.@preserve wholes begin
+                fronts = ntuple(i -> unsafe_wrap(Array, pointer(wholes[i]),
+                                                 i == wrong ? n : 3), count)
+                @test_throws DimensionMismatch call(fronts...)
+            end
+            @test all(whole -> all(==(-7.0), whole), wholes)
+        end
+    end
+
     @testset "third-order: batched directions, bound and low-level preparations" begin
         units = ntuple(i -> _tangent_unit(3, i), 3)
         batched = prepare_ad_third(tangent_density, third_order, units, q, s;
