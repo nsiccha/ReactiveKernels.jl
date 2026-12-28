@@ -29,6 +29,15 @@ are recorded in the git history only.
   kernel added up `f` of each entry instead, and an empty row threw. Such a sum is now called as it is
   written, so its cell makes the vector `y`. Any other sum keeps the array that all cells share. A
   method that is added after the kernel was prepared is not seen. `prepare` was right.
+- **`sum(f, dots)` in a plate cell makes no array with `prepare_nonallocating`.**
+  A cell like `sum(abs2, r .- m)` made an array for `r .- m` in every cell and
+  every call. It now writes the entries into one array that all cells share, as
+  `sum(abs2.(r .- m))` did before. The last digit of such a sum can change. This
+  holds for a named `f` and entries of type `Float64` or `Float32`. These still
+  make their array: a function written in place, `sum(x -> x > 0, r .- m)`, an
+  `f` for which the author wrote their own `sum` or `mapreduce`, a call with a
+  keyword, a sum inside a branch of the cell, and every cell with `prepare`. The
+  gradient of such a cell makes fewer arrays than before, not none.
 
 ## 0.2.418
 
