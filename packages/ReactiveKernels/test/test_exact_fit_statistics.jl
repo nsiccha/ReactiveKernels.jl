@@ -630,10 +630,11 @@ end
     end
 end
 
-# Not right yet (todo `13dded0`). An offset inside the first bracket of the mean, coefficients that meet the data exactly, and then one coefficient or
-# one response a step beside. Here a call adds up the rows, and the rows round the difference that is asked for. Core 0.2.416 used its kept fit and was
-# nearer in these calls. Each line has the exact density, the one of 0.2.416 and today's. A repair has to give the exact one,
-# and then these lines go.
+# Not right yet. An offset inside the first bracket of the mean; the responses are the mean at whole coefficients, rounded once, and then one coefficient
+# or one response is changed by one step. A call adds up the rows here, and the rows round away part of the difference that is asked for. Core 0.2.416
+# used its kept fit and was nearer in these calls. Each line has the exact density, the one of 0.2.416 and today's.
+# Why the kept fit is not used: at the offset 2^-70 the response less the offset is rounded (todo `13dded0`). At the offset 1/4 the fit leaves 1e-160,
+# whose square is below the range of `Float64`. At s = 1e-160 the square of the scale is no normal number.
 @kernel exact_offset_inside(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, o::V, g::Vector{Int}) = begin
     mu = (o .+ t[g] .* z) .+ (q[g] .+ r[g] .* x)
     cells = plate(y, mu, s) do y, m, s
