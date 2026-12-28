@@ -329,7 +329,10 @@ Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::I
                 args = _tuple(j == access.slot ? source : mapped[cid(v)]
                              for (j, v) in enumerate(r.inputs))
                 w = fresh()
-                f = compile(Expr(:->, Expr(:tuple, access.params...), access.native))
+                # `a[I...]` keeps its indexing form: `end` has no meaning in a call.
+                body = access.kind === :read ?
+                    Expr(:ref, access.native.args[2:end]...) : access.native
+                f = compile(Expr(:->, Expr(:tuple, access.params...), body))
                 add!(g; inputs=args, outputs=(w,), op=f)
                 if access.kind === :view
                     views[cid(only(r.outputs))] = w
@@ -354,9 +357,8 @@ Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::I
                 end
             for (slot, refs, ex) in gathers
                 w = fresh()
-                f = compile(Expr(:->, Expr(:tuple, (r_params(r)[j] for j in refs)...), ex))
                 add!(g; inputs=_tuple(j == slot ? views[cid(r.inputs[j])] : mapped[cid(r.inputs[j])]
-                                     for j in refs), outputs=(w,), op=f)
+                                     for j in refs), outputs=(w,), op=_footprint_gather_op(r, refs, ex))
                 push!(reads, w)
             end
             seen_access = true
@@ -450,18 +452,42 @@ function _footprint_packed_reads!(body, ops, recipes, r, g, names)
     reads
 end
 
-r_params(r::Recipe) = _cell_native(r)[2]
+# The values the recipe's source closed over, such as functions passed to
+# `kernel_from_expr(...; bindings)`. Their names hide the module's own.
+Base.@nospecializeinfer function _footprint_captures(r::Recipe)
+    record = _source_record(getfield(r.op, :f))
+    record === nothing ? NamedTuple() : _source_captures(record)
+end
+
+# One gather of `_footprint_inner_gathers` as an operation over the inputs
+# `refs`. It calls the functions that the recipe captured, as the recipe does:
+# they stay values of the operation, never part of its code.
+function _footprint_gather_op(r::Recipe, refs, gather)
+    _, params, mod = _cell_source(r; inspect_captures = true)
+    source = Expr(:->, Expr(:tuple, params[refs]...), gather)
+    captures = _footprint_captures(r)
+    used = _tuple(name for name in keys(captures) if _footprint_mentions(gather, name))
+    isempty(used) ? compile(source) :
+        _kernel_compiled_source(NamedTuple{used}(captures), source, mod)
+end
 
 # A direct scalar expression's index program can also request a producer's
 # numerical rows. Unlike footprint-only view traversal, this needs the body
 # to accept a sparse window: constructing an inner view may read more of that
 # window than the final consumer does. Keep such bodies on the ordinary path.
+#
+# JAX, C++ and the device form run no index program: a value with one has no
+# rows there. While they plan (`_target_cell_rewrites`), a body that calls
+# captured functions gets none and reads the array whole.
+const _CELL_CAPTURED_PROGRAMS = :reactivekernels_cell_captured_programs
 function _cell_capture_index_program(inner::Plan, root::Int)
     length(inner.recipes) == 1 || return nothing
     r = only(inner.recipes)
     cid(v) = canon_id(inner.graph, v.id)
     slot = findfirst(v -> cid(v) == cid(inner.have[root]), r.inputs)
     slot === nothing && return nothing
+    isempty(_footprint_captures(r)) ||
+        get(task_local_storage(), _CELL_CAPTURED_PROGRAMS, true)::Bool || return nothing
     _footprint_inner_gathers(r, [slot], [slot]) === nothing && return nothing
     _footprint_capture_program(inner, root)
 end
@@ -493,14 +519,18 @@ function _footprint_inner_gathers(r::Recipe, mapped_slots, dependent_slots)
     length(r.outputs) == 1 && !r.effectful || return nothing
     # Read the authored generator before native fold lowering introduces its
     # accumulator and loop. The numerical recipe itself is left unchanged.
-    analyzed = _cell_source(r)
+    analyzed = _cell_source(r; inspect_captures = true)
     analyzed === nothing && return nothing
     native, params, mod = analyzed
     mod isa Module || return nothing
+    # A captured name is bound when the kernel is built, so it cannot depend on
+    # a mapped input. It hides the module's binding, like a parameter: a captured
+    # `sum`, `getindex` or `length` is not taken for Base's.
+    local_names = union!(Set{Symbol}(params), keys(_footprint_captures(r)))
     sources = Dict{Symbol,Int}(params[j] => j for j in mapped_slots)
     dependent = Set{Symbol}(params[j] for j in dependent_slots)
     found = Tuple{Int,Vector{Int},Any}[]
-    function walk(ex, clauses = Any[], bound = Set{Symbol}(params))
+    function walk(ex, clauses = Any[], bound = local_names)
         ex isa Symbol && return !haskey(sources, ex)
         ex isa Expr || return true
         if Meta.isexpr(ex, :call) && !isempty(ex.args) &&
@@ -536,9 +566,10 @@ function _footprint_inner_gathers(r::Recipe, mapped_slots, dependent_slots)
         end
         if source isa Symbol && haskey(sources, source)
             others = setdiff(dependent, (source,))
-            all(i -> _footprint_index_free(i, Set([source]), params, mod) &&
+            all(i -> _footprint_index_free(i, Set([source]), bound, mod) &&
                      _cell_free_of(i, others), indices) || return false
-            gather = Expr(:call, GlobalRef(Base, :getindex), source, indices...)
+            # The indexing form, as an index may hold `end`.
+            gather = Expr(:ref, source, indices...)
             names = Dict(q => q for q in bound)
             gather = _inline_qualify(gather, mod, names)
             qualified_clauses = Any[_inline_qualify(c, mod, names) for c in clauses]
