@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7
+
+- **Fixed:** beside the gradient, the value of `sum(f, x)` over no entries was 0 for every `f`. For most functions, such as `exp` or one of yours,
+  Julia throws there, as it does not know which type `f` gives, and so does the kernel. The gradient now throws the same error, also in JavaScript.
+  For `abs`, `abs2` and `identity` Julia's sum is 0, and nothing changes there. Where you want 0 for no entries, write `sum(f.(x))` or
+  `sum(f, x; init = 0.0)`.
+
 ## 0.1.5
 
 - **Fixed:** value and slope were wrong without an error where a kernel calls a function that goes by the type of a matrix, and the gradient

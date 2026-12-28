@@ -356,13 +356,24 @@ function lower_call!(b::Builder, s::Scope, head, args, dotted::Bool)
         # `abs2.(S)` of a `Symmetric` is a `Matrix`, for which the author can have a `mapreduce` that Julia's `sum(abs2, S)` does not run. Over data that call stays.
         !is_active(b, x) && (own_fold(b, sum, typeof(identity), entries) !== nothing || has_an_own_way(b, sum, typeof(identity), Any[atom_type(b, entries)])) &&
             return apply!(b, sum, ref, Any[lower!(b, s, args[1]), x], false)
-        return write_instead!(b, sum, for_a_sum!(b, entries))
+        return if_it_has_entries!(b, g, x, write_instead!(b, sum, for_a_sum!(b, entries)))
     end
     in_a_sum = f === sum && !dotted && length(args) == 1 && dotted_for_this(s, args[1])
     in_a_sum && args[1] isa Expr && (b.as_a_loop = nothing)
     atoms = Any[lower!(b, s, a) for a in args]
     in_a_sum && (atoms[1] = for_a_sum!(b, atoms[1]))
     apply!(b, f, ref, atoms, dotted)
+end
+
+"""
+`total`, which is `sum(g, x)` as the sum of an array, once `x` is known to have an entry. Of an array without one `sum(g.(x))` is 0,
+and Julia's `sum(g, x)` throws, but for a `g` such as `abs2`, of which Julia knows what it gives there. That is 0 too.
+"""
+function if_it_has_entries!(b::Builder, g, x, total)
+    T = atom_type(b, x)
+    is_array(T) && Base.promote_op(Base.mapreduce_empty, Core.Typeof(g), typeof(Base.add_sum), Type{eltype(T)}) === Union{} || return total
+    n = apply!(b, length, GlobalRef(Base, :length), Any[x], false)
+    n isa Integer && n > 0 ? total : checked!(b, total, write!(b, has_entries, n; base = :check))
 end
 
 # A call that changes what it is given. The steps say what each value is, not when.
