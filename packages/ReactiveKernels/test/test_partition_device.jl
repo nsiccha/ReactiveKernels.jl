@@ -114,7 +114,10 @@ near(k, j) = mod1(k + j, 4)
         values = plate(rows) do r
             sum(u[near(r, j)] for j in 1:2; init = 0.0)
         end
-        terms = plate(p -> exp(values[p]), picks)
+        terms = plate(picks) do p
+            exp(values[p])
+        end
+        return terms
     end); mod = @__MODULE__, bindings = (; near))
     cell = KernelCallee(plate_cell(kernel, :terms; index = :t); have = (:u, :t), want = :terms_cell,
                         bound = (; rows = [1, 2, 3], picks = [2, 1, 3]))
