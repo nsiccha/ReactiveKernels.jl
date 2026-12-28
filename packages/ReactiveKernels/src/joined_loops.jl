@@ -559,7 +559,7 @@ function _joined_early_sums(ctx::_JoinedContext, statements, definitions)
     moved
 end
 _joined_replace(ex, by) = ex isa Symbol ? get(by, ex, ex) :
-    ex isa Expr ? Expr(ex.head, map(a -> _joined_replace(a, by), ex.args)...) : ex
+    ex isa Expr ? Expr(ex.head, _vector(a -> _joined_replace(a, by), Any, ex.args)...) : ex
 
 # Order the statements at `range`, all pure but the last, into levels: what
 # needs no loop, the first loops, what needs their results, the next loops.
