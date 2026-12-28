@@ -7222,6 +7222,62 @@ tick(x) = 2
 end
 @kernel seeded(x::V) = y = initialized(x)
 
+# Generated helpers can check a shared dimension and pass names and
+# extents along for the error message. The check precedes the first read.
+function check_axis(x, axis, n, names)
+    size(x, axis) == n || throw(DimensionMismatch(string(names)))
+    nothing
+end
+@traceable function paired(x, w)
+    n = size(x, 1)
+    check_axis(w, 1, n, ((:x, 1, size(x, 1)), (:w, 1, size(w, 1))))
+    v = private_storage((n,))
+    v[1] = x[1] + w[1]
+    for i in 2:n
+        v[i] = v[i-1] * w[i] + x[i]
+    end
+    v
+end
+@kernel paired_values(x::V, w::V) = y = paired(x, w)
+
+function positive(a)
+    a > 0.0 || throw(DomainError(a))
+    nothing
+end
+@traceable function checked_copy(f, x)
+    f(x[1])
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i]
+    end
+    v
+end
+@kernel copy_values(f, x::V) = y = checked_copy(f, x)
+
+@testset "A helper checks a shared dimension before filling a vector" begin
+    function reference(x, w)
+        v = [x[1] + w[1]]
+        for i in 2:length(x)
+            push!(v, last(v) * w[i] + x[i])
+        end
+        v
+    end
+    texts = map((1, 2, 9)) do n
+        check(paired_values, reference, (; x=sin.(1.0:n), w=cos.(1.0:n))).text
+    end
+    @test allequal(texts)
+    @test count("scan(", first(texts)) == 1
+    # Even a longer w would make every read valid, but Julia still throws.
+    for m in (1, 3)
+        d = (; x=[0.1, 0.3], w=ones(m))
+        @test_throws DimensionMismatch paired(d.x, d.w)
+        @test_throws "a check fails for these inputs" emit(paired_values, d)
+    end
+    x = [0.2, 0.4]
+    @test_throws "a check that throws reads a value" emit(copy_values, (; f=positive, x))
+    @test_throws "unexpected statement" emit(copy_values, (; f=log, x))
+end
+
 @testset "A helper fills a private vector" begin
     function ratio(a, n)
         parts = [i <= a ? exp(a - i) : log(i - a) for i in 1:n]
@@ -7318,6 +7374,15 @@ const gain = 8.0
     end
     v
 end
+@traceable function early_check(x)
+    check_axis(x, 1, n, :x)
+    n = length(x)
+    v = Vector{Float64}(undef, n)
+    for i in 1:n
+        v[i] = x[i]
+    end
+    v
+end
 @traceable function uninitialized_arm(x)
     v = Vector{Float64}(undef, length(x))
     for i in eachindex(v)
@@ -7371,6 +7436,7 @@ end
 @kernel different_length(x::V, n::Int) = y = unequal(x, n)
 @testset "A refused fill identifies the function and statement" begin
     x = [0.2, 0.4]
+    @test_throws "early read" emit(filling, (; f=early_check, x))
     for f in (missing_entry, twice_written, shifted, self_read, unguarded, unfinished,
               early_read, uninitialized_arm, shadowed_range, array_in_entry, local_range)
         @test_throws Regex("$f.*for i") emit(filling, (; f, x))

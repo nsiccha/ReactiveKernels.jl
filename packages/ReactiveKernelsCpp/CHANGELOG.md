@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.17
+
+- `cpp_data_split` prepares eligible data matrices on distinct rows
+  before shared or grouped products. Regenerate both entries and bindings
+  together when adopting the new layout.
+  **Breaking:** Prepared fields for these products change. Use
+  `compact_rows = false` on the split to retain the previous layout, or
+  name the full matrix in `keep` or `want` to retain that matrix.
+
+- On WebAssembly, Eigen uses heap storage for dynamically sized work
+  buffers by default. Dense products could exceed the default stack.
+
 ## 0.1.16
 
 - Regenerate R bindings to reject factors on ordinary numeric and Boolean

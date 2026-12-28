@@ -62,6 +62,44 @@ prepared = prepare(split.data)(x, y)
 prepare(split.varying)(q, x, y, prepared...) ≈ prepare(model; want = :lp)(q, x, y)
 ```
 
+## Repeated rows
+
+From ReactiveKernels 0.2.407 and ReactiveKernelsCpp 0.1.17, both splits
+prepare eligible rows once per distinct input. In the example above, the
+centre still uses **all** observations. The powers use just the distinct
+values of `x`. The varying kernel multiplies that smaller matrix by `q`
+and then gathers one prediction per observation.
+
+```@example cppdatasplit
+x = [2.0, 0.5, 2.0]
+prepared = prepare(split.data)(x, y)
+fields = NamedTuple{Tuple(split.prepared)}(prepared)
+prediction = extract(split.varying; want = :mu)
+mu = prepare(prediction)(q, x, y, prepared...)
+full = prepare(model; want = :f)(q, x, y)
+@assert mu ≈ full * q
+(size(fields.f_compact), fields.f_index, size(full))
+```
+
+The same split accepts a new data set with all distinct values. The index
+then adds storage without saving rows. The comparison preserves signed
+zeros and NaN payloads. Compaction also applies to a matrix built by
+`stack(rows; dims = 1)` when a plate uses the position only to read data
+rows, including inside nested plates. A row that depends on the position
+itself or on a varying input stays as written.
+
+For `vec(sum(f .* weights[groups, :]; dims = 2))` with fixed group indices,
+the split prepares distinct pairs of row and group. The varying kernel
+uses a matrix product for a complete grid and otherwise computes the
+requested dot products. The result still has one entry per observation.
+
+Call the split **before** `plan` or `extract` on its two kernels. Planning
+the original kernel alone does not declare which inputs stay fixed.
+Include `f` in `want` or `keep` for the full matrix. When updating a caller
+that relies on a particular list of prepared fields, regenerate both
+entries and their bindings together or pass `compact_rows = false` for
+the earlier layout.
+
 ## What is prepared
 
 A value is prepared when the varying kernel reads it, it depends on a data

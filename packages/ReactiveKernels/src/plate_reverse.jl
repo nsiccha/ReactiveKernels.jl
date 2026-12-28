@@ -4296,22 +4296,15 @@ Base.@nospecializeinfer @noinline function _pr_note_plate!(
     nothing
 end
 
-# `node` with a note of its operands before each plate program call, for a run
-# whose driver keeps them (`_ADExemplarRun.Driver`). `calls` collects each
-# call's operand expressions.
-function _pr_noting_plates!(calls::Vector{Vector{Any}}, node)
-    node isa Expr || return node
-    node.head === :quote && return node
-    call = node.head === :(=) ? node.args[2] : node
-    if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
-        push!(calls, call.args[2:end])
-        visits = Expr(:call, GlobalRef(Core, :getfield), _CACHE_APPLY_ARG, QuoteNode(:visits))
-        note = Expr(:call, GlobalRef(@__MODULE__, :_pr_note_plate!), visits, length(calls),
-                    call.args[2:end]...)
-        return Expr(:block,
-            Expr(:||, Expr(:call, GlobalRef(Core, :(===)), visits, nothing), note), node)
-    end
-    Expr(node.head, Any[_pr_noting_plates!(calls, arg) for arg in node.args]...)
+# Note this plate program's operands just before its call, for a sizing run
+# whose driver keeps them (`_ADExemplarRun.Driver`).
+function _pr_noting_plate!(calls::Vector{Vector{Any}}, node::Expr, call::Expr)
+    operands = call.args[2:end]
+    push!(calls, operands)
+    visits = Expr(:call, GlobalRef(Core, :getfield), _CACHE_APPLY_ARG, QuoteNode(:visits))
+    note = Expr(:call, GlobalRef(@__MODULE__, :_pr_note_plate!), visits, length(calls),
+                operands...)
+    Expr(:block, Expr(:||, Expr(:call, GlobalRef(Core, :(===)), visits, nothing), note), node)
 end
 
 function _pr_program_calls!(found::Vector{Any}, node)

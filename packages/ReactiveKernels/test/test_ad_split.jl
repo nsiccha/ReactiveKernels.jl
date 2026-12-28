@@ -220,14 +220,47 @@ end
     end
 end
 
-# Reading the size infers a copy of the body twice. Nothing but the copy holds
-# its source, so a collection in between once left a large program whole.
+# A body large enough to group needs two reads of a copy. Nothing but the copy
+# holds its source, so a collection in between once left a large program whole.
 @generated collecting(x) = (GC.gc(); :(x + 1))
-@testset "a collection while the size is read changes nothing" begin
+@testset "split sizes survive collection and only grouping needs locals" begin
     ast = Expr(:->, Expr(:tuple, :b), Expr(:block, :(u = $collecting(b)), :(return u)))
-    read = RK._ad_split_profile(ast, RK._ad_split_statements(ast), Any[Float64])
+    statements = RK._ad_split_statements(ast)
+    profile_for(T, threshold) =
+        RK._ad_split_profile(ast, statements, Any[T], threshold, Base.get_world_counter())
+    read = profile_for(Float64, 0)
     @test read.code[1] > 0
     @test read.locals[:u] == Any[Float64]
+    @test read.total == sum(read.code)
+    small = profile_for(Float64, read.total + 1)
+    @test small.locals === nothing
+    @test small.code === read.code
+    boundary = profile_for(Float64, read.total)
+    @test boundary.code === read.code
+    @test boundary.locals == read.locals
+    other = profile_for(Int, 0)
+    @test other.code !== read.code
+    @test other.locals[:u] == Any[Int]
+end
+
+module SplitWorld
+using ReactiveKernels, Test
+const RK = ReactiveKernels
+
+# The argument types, body and thresholds stay the same. A new method changes
+# the inlined code, invalidating both the counts and the memoized decision.
+@inline step(x::Real) = x + 1
+const body = RK._compile_as_written(Expr(:->, Expr(:tuple, :x),
+    Expr(:block, :(u = $step(x)), :(return u))))
+const memo = RK._ExternalizedBodies()
+measure(cache) = RK._ad_cached_split!(cache, body, (1.0,), [1], (typemax(Int), 1))
+const before = measure(memo)
+@inline step(x::Float64) = (x * x - x) * (x + 3.0) + x
+@testset "split counts and decisions follow method changes" begin
+    after = measure(memo)
+    @test after.statements > before.statements
+    @test after.statements == measure(nothing).statements
+end
 end
 
 # The grouping on its own: which statements may move, and where a piece ends.

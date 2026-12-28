@@ -125,16 +125,17 @@ statements in pieces when its inlined code has `min_code` statements. `active`
 holds the positions of the arguments the derivative is taken in.
 """
 Base.@nospecializeinfer function _ad_split_body(@nospecialize(f), types::Vector{Any},
-                                                active, min_code::Int, piece_code::Int)
+                                                active, min_code::Int, piece_code::Int,
+                                                world::UInt = Base.get_world_counter())
     _native_generated_function(f) isa
         RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return _ad_unsplit(f, :unsupported_body)
     all(isconcretetype, types) || return _ad_unsplit(f, :nonconcrete_arguments)
     ast = _program_expression(_native_generated_function(f))
     statements = _ad_split_statements(ast)
     statements === nothing && return _ad_unsplit(f, :unsupported_body)
-    profile = _ad_split_profile(ast, statements, types)
-    n = sum(profile.code)
-    n >= min_code || return _ad_unsplit(f, :below_threshold, n)
+    profile = _ad_split_profile(ast, statements, types, min_code, world)
+    n = profile.total
+    profile.locals === nothing && return _ad_unsplit(f, :below_threshold, n)
     names = Set{Symbol}(_program_parameter(ast.args[1].args[i]) for i in active)
     split = _ad_split(ast, statements, profile, names, piece_code)
     split === nothing && return _ADSplitBody(f, :fallback, :too_few_groups, n, 0)
@@ -154,13 +155,27 @@ end
 Base.@nospecializeinfer function _ad_cached_split!(memo, @nospecialize(f),
                                                    @nospecialize(arguments::Tuple), active, sizes)
     types = Any[Core.Typeof(getfield(arguments, i)) for i in 1:nfields(arguments)]
-    memo === nothing && return _ad_split_body(f, types, active, sizes...)
-    key = (typeof(f), types, sizes)
-    @lock memo.lock begin
-        haskey(memo.split, key) && return memo.split[key]
+    world = Base.get_world_counter()
+    if memo === nothing || ccall(:jl_generating_output, Cint, ()) != 0
+        return _ad_split_body(f, types, active, sizes..., world)
     end
-    body = _ad_split_body(f, types, active, sizes...)
-    @lock memo.lock get!(Returns{Any}(body), memo.split, key)
+    key = (typeof(f), types, sizes)
+    # A new method can change both inlining and which locals may cross a cut.
+    # Replace the previous world's decision rather than accumulating worlds.
+    @lock memo.lock begin
+        hit = get(memo.split, key, nothing)
+        hit isa Tuple{UInt,_ADSplitBody} && first(hit) == world && return last(hit)
+    end
+    body = _ad_split_body(f, types, active, sizes..., world)
+    @lock memo.lock begin
+        # Another task may have finished while we were inferring.
+        hit = get(memo.split, key, nothing)
+        if hit isa Tuple{UInt,_ADSplitBody} && first(hit) >= world
+            return first(hit) == world ? last(hit) : body
+        end
+        memo.split[key] = (world, body)
+        body
+    end
 end
 
 # The same for a body whose bound values cross as hidden operands `values`:
@@ -197,12 +212,60 @@ end
 
 const _AD_SPLIT_MARK = "split:"
 
-# For each statement, the number of statements Julia's inlining makes of it;
-# and the inferred type of each local. The body is inferred once more with a
-# scope of its own around each statement (`_source_scope`), which its inlined
-# code names.
+function _ad_split_typed(@nospecialize(tt), world::UInt, optimize::Bool)
+    ci = first(only(_code_typed_by_type(tt; world, optimize, debuginfo = :source)))
+    ci isa Core.CodeInfo || error(
+        "ReactiveKernels could not read the size of a program to differentiate: " *
+        "Julia inferred no code for a copy of it (got $(typeof(ci)), optimize=$optimize). " *
+        "This is a ReactiveKernels defect.")
+    ci
+end
+
+# Independent preparations can have different step-program memos but the same
+# marked body and argument types. Keep just its read-only statement counts.
+# Neither the inferred code nor the local constants belong in this table.
+const _AD_SPLIT_COUNTS = IdDict{Any,Any}()
+const _AD_SPLIT_COUNTS_WORLD = Ref{UInt}(0)
+const _AD_SPLIT_COUNTS_LOCK = ReentrantLock()
+const _AD_SPLIT_COUNTS_LIMIT = 128
+
+function _ad_split_counts(@nospecialize(tt), world::UInt, count::Int)
+    retained = ccall(:jl_generating_output, Cint, ()) == 0
+    if retained
+        hit = @lock _AD_SPLIT_COUNTS_LOCK begin
+            _AD_SPLIT_COUNTS_WORLD[] == world ? get(_AD_SPLIT_COUNTS, tt, nothing) : nothing
+        end
+        hit === nothing || return hit::Vector{Int}
+    end
+    inlined = _ad_split_typed(tt, world, true)
+    prefix = string(_SOURCE_MARKER_PREFIX, _AD_SPLIT_MARK)
+    code = zeros(Int, count)
+    for i in eachindex(inlined.code)
+        for frame in Iterators.reverse(_code_frames(inlined, i))
+            scope = String(frame.file)
+            startswith(scope, prefix) || continue
+            code[parse(Int, SubString(scope, ncodeunits(prefix) + 1))] += 1
+            break
+        end
+    end
+    if retained
+        @lock _AD_SPLIT_COUNTS_LOCK begin
+            _AD_SPLIT_COUNTS_WORLD[] > world && return code
+            if _AD_SPLIT_COUNTS_WORLD[] != world || length(_AD_SPLIT_COUNTS) >= _AD_SPLIT_COUNTS_LIMIT
+                empty!(_AD_SPLIT_COUNTS)
+                _AD_SPLIT_COUNTS_WORLD[] = world
+            end
+            _AD_SPLIT_COUNTS[tt] = code
+        end
+    end
+    code
+end
+
+# Count each statement's share of the inlined code by marking it with its own
+# source scope. Only grouping needs the locals from before inlining.
 Base.@nospecializeinfer function _ad_split_profile(ast::Expr, statements::Vector{Any},
-                                                   types::Vector{Any})
+                                                   types::Vector{Any}, min_code::Int,
+                                                   world::UInt)
     marked = Any[]
     for (i, s) in enumerate(statements)
         if s isa Expr && s.head === :return
@@ -220,33 +283,23 @@ Base.@nospecializeinfer function _ad_split_profile(ast::Expr, statements::Vector
         startswith(String(name), "#") &&
             (spelled[name] = Symbol("rk_split_local_", length(spelled) + 1))
     end
-    original = Dict{Symbol,Symbol}(new => old for (old, new) in spelled)
     probe = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _substitute_symbols(body, spelled))
     tt = Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
                              (typeof(probe), types...))
-    typed(optimize) = first(only(Base.code_typed_by_type(tt; optimize, debuginfo = :source)))
     # Only `probe` itself keeps its source: once it is collected, its type has
     # no code to infer.
-    inferred, inlined = GC.@preserve probe (typed(false), typed(true))
-    inferred isa Core.CodeInfo && inlined isa Core.CodeInfo || error(
-        "ReactiveKernels could not read the size of a program to differentiate: " *
-        "Julia inferred no code for a copy of it (got $(typeof(inferred)) and " *
-        "$(typeof(inlined))). This is a ReactiveKernels defect.")
-    prefix = string(_SOURCE_MARKER_PREFIX, _AD_SPLIT_MARK)
-    code = zeros(Int, length(statements))
-    for i in eachindex(inlined.code)
-        for frame in Iterators.reverse(_code_frames(inlined, i))
-            scope = String(frame.file)
-            startswith(scope, prefix) || continue
-            code[parse(Int, SubString(scope, ncodeunits(prefix) + 1))] += 1
-            break
-        end
+    GC.@preserve probe begin
+        code = _ad_split_counts(tt, world, length(statements))
+        total = sum(code)
+        inferred = total < min_code ? nothing : _ad_split_typed(tt, world, false)
     end
+    inferred === nothing && return (; code, total, locals = nothing)
+    original = Dict{Symbol,Symbol}(new => old for (old, new) in spelled)
     locals = Dict{Symbol,Vector{Any}}()
     for (name, T) in _zip(inferred.slotnames, inferred.slottypes)
         push!(get!(Vector{Any}, locals, get(original, name, name)), T)
     end
-    (; code, locals)
+    (; code, total, locals)
 end
 
 # Whether a local of these inferred types can be a piece's result. A type

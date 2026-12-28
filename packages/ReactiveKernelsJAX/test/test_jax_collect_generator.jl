@@ -142,6 +142,42 @@ end
     total = sum([sum(w * v for w in u) for v in x])
     return total
 end
+@kernel self(x::Vector{Float64}) = begin
+    values = (v -> sum(w * v for w in x)).(x)
+    total = sum(values)
+    return total
+end
+@kernel plain(x::Vector{Float64}) = begin
+    values = (v -> v + 1.0).(x)
+    return values
+end
+@kernel dotted(x::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum((v -> sum(w * v for w in u)).(x))
+    return total
+end
+@kernel pair(x::Vector{Float64}, y::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum(((v, t) -> sum(w * v for w in u) + t).(2 .* x, y))
+    return total
+end
+@traceable inner(v, u) = sum(w * v for w in u)
+@kernel reused(x::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum(inner.(x, Ref(u))) + sum(inner.(2 .* x, Ref(u)))
+    return total
+end
+# With no captured argument the two calls share a module-level scalar function.
+@traceable emptysum(v) = sum(w * v for w in Float64[])
+@kernel twice(x::Vector{Float64}) = begin
+    total = sum(emptysum.(x)) + sum(emptysum.(2 .* x))
+    return total
+end
+@kernel reduced(x::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum(v -> sum(w * v for w in u), x)
+    return total
+end
+@kernel initialized(x::Vector{Float64}, u::Vector{Float64}) = begin
+    total = sum(v -> (sum(w * v for w in u)::Float64), x; init = 3.0)
+    return total
+end
 end
 
 @testset "jax_source: map over an empty vector: $name" for name in (:numbers, :several, :block, :arrays, :comprehension)
@@ -156,6 +192,37 @@ end
         @test_throws Exception native([1.0], Float64[])
         @test_throws "reducing over an empty collection" rk_jax_evaluate(src, "kernel", ([1.0], Float64[]))
     end
+end
+
+@testset "only a nonempty broadcast calls its function" begin
+    none = Float64[]
+    cases = NamedTuple[]
+    # With no entries there are no differences to take. Check the empty gradient directly.
+    gradient(x) = isempty(x) ? Float64[] : true
+    plain = jax_source(EmptyMaps.plain; have = (:x,), want = :values)
+    @test !occursin("0 not in ", plain.text)
+    for x in (none, [1.0, 2.0]), want in (:values, :total)
+        push!(cases, (; name = "$want over $x", kernel = EmptyMaps.self, args = (x,),
+                      have = (:x,), data = (), want, grad = want === :total ? gradient(x) : false))
+    end
+    for x in (none, [1.0])
+        push!(cases, (; name = "twice over $x", kernel = EmptyMaps.twice, args = (x,),
+                      have = (:x,), data = (), want = :total, grad = gradient(x)))
+    end
+    for name in (:dotted, :reused, :reduced, :initialized)
+        kernel = getfield(EmptyMaps, name)
+        for (x, u) in ((none, none), (none, [2.0]), ([1.0], none), ([0.5, -2.0], [1.0, 3.0]))
+            push!(cases, (; name = "$name over $x with $u", kernel, args = (x, u),
+                          have = (:x, :u), data = (), want = :total, grad = gradient(x)))
+        end
+    end
+    # Either singleton can repeat zero times, but incompatible lengths must still fail.
+    for (x, y, u) in ((none, none, none), ([1.0], none, none), (none, [1.0], none),
+                      (none, [1.0, 2.0], [2.0]), ([1.0], [2.0], none), ([1.0], [2.0, 3.0], [4.0]))
+        push!(cases, (; name = "pair over $x and $y with $u", kernel = EmptyMaps.pair,
+                      args = (x, y, u), have = (:x, :y, :u), data = (), want = :total, grad = gradient(x)))
+    end
+    rk_jax_test_cases(cases)
 end
 
 @testset "jax_source: a helper gathers members of mixed length in a plate cell" begin
