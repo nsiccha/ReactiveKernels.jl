@@ -5438,11 +5438,12 @@ _exact_equal(leaf::F, x::QuoteNode, y::QuoteNode) where {F} = _exact_equal(leaf,
 _exact_equal(leaf::F, x, y) where {F} = leaf(x, y)
 
 # Whether two sources are written the same. `1` and `1.0` are two numbers: a call may have
-# a method for each. An array that a source holds itself is the same as a copy of it.
+# a method for each. A value that a source holds itself is the same as a copy of it: arrays
+# and tuples by their entries, any other of one type by `isequal`.
 _same_code(x, y) = _exact_equal(_same_or_copy, x, y)
 _same_or_copy(x, y) = x === y || typeof(x) === typeof(y) && isequal(x, y)
-_same_or_copy(x::Array, y::Array) = x === y || typeof(x) === typeof(y) && size(x) == size(y) &&
-    all(i -> _same_or_copy(x[i], y[i]), eachindex(x, y))
+_same_or_copy(x::T, y::T) where {T<:Union{Array,Tuple,NamedTuple}} =
+    x === y || keys(x) == keys(y) && all(k -> _same_code(x[k], y[k]), keys(x))
 
 _has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocall, ex.args))
 

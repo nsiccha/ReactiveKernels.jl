@@ -240,13 +240,24 @@ typed(u, ::Float64) = 2u
     end
     text = message(() -> merge(plain_int, plain_float))
     @test occursin("`y` is `typed(x, 1)` in the first kernel and `typed(x, 1.0)` in the second", text)
+    # Also inside a value that the source holds itself.
+    held(n) = @eval @kernel $(gensym(:held))(x::Float64) = begin
+        y::Float64 = typed(x, only(only($((Any[n],)))))
+    end
+    of_int, of_float, of_float_again = held(1), held(1.0), held(1.0)
+    held_value(k) = Base.invokelatest(value, k, :y, 3.0)
+    @test held_value(of_int) == 3.0 && held_value(of_float) == 6.0
+    @test_throws ArgumentError merge(of_int, of_float)
+    @test held_value(merge(of_float, of_float_again)) == 6.0
     same = RK._kernel_same_source
-    for (a, b) in ((1, 1.0), (0.5, 0.5f0), (true, 1), (0.0, -0.0), (Any[1], Any[1.0]), ([1], [1.0]))
+    for (a, b) in ((1, 1.0), (0.5, 0.5f0), (true, 1), (0.0, -0.0), (Any[1], Any[1.0]), ([1], [1.0]),
+                   ((Any[1],), (Any[1.0],)), ((; n = Any[1]), (; n = Any[1.0])), (Any[(1, 2)], Any[(1, 2.0)]),
+                   (Any[QuoteNode(1)], Any[QuoteNode(1.0)]), ([1 2], [1; 2;;]))
         @test same(:(y = f(x, $a)), :(y = f(x, $a))) && !same(:(y = f(x, $a)), :(y = f(x, $b)))
         @test same(a, a) && !same(a, b)
     end
     # What a source holds itself is the same as a copy of it.
-    for a in ([1.0, NaN], Any[1, "a"], big"1.5", (1, [2.0]))
+    for a in ([1.0, NaN], Any[1, "a"], big"1.5", (1, [2.0]), (; n = Any[1], m = [1 2; 3 4]), Any[(1, Any[:x])], Dict(:a => [1]))
         @test same(:(y = f(x, $a)), :(y = f(x, $(deepcopy(a)))))
     end
 end
