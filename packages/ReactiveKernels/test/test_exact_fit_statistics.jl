@@ -363,6 +363,21 @@ end
     end
     total::Float64 = sum(cells)
 end
+# Whole numbers as coefficients: their products are exact in `Int`, and the offset makes the mean `Float64`.
+@kernel exact_whole(q::Vector{Int}, s::Float64, y::V, X::Matrix{Int}, o::V) = begin
+    mu = (X * q) .+ o
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel exact_whole_levels(q::Vector{Int}, r::Vector{Int}, s::Float64, y::V, x::Vector{Int}, o::V, g::Vector{Int}) = begin
+    mu = (q[g] .+ r[g] .* x) .+ o
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
 @kernel exact_design(q::V, s::Float64, y::V, X) = begin
     mu = X * q
     cells = plate(y, mu, s) do y, m, s
@@ -521,6 +536,19 @@ end
         live = ([1.0, 0.75, -1.0], fill(0.25, 11))
         @test error_of(f(live..., 1e-30), reference(exact, y, 1e-30)) <= 1e-11
         @test error_of(rows(live..., 1e-30), reference(exact, y, 1e-30)) > 1e-4
+        # `2^53 + 1` is no `Float64`: less a centre of `2^53` it would be 0.
+        t, k = 2^53, mod1.(1:N, 2)
+        y2 = Float64.(t .* (k .- 1))
+        f = prepare(exact_whole; bound = (; y = y2, X = [k ones(Int, N)], o = zeros(N)))
+        @test RK._ls_proven(only(kept_fits(f)))
+        for (q, left) in (([t, -t], 0), ([t + 1, -t], big.(k)))
+            @test error_of(f(q, 1.0), reference(i -> big(y2[i]) + (left isa Vector ? left[i] : 0), y2, 1.0)) <= 1e-11
+        end
+        k = mod1.(cld.(1:N, 4), 2)
+        y2 = Float64.(t .* (k .- 1))
+        f = prepare(exact_whole_levels; bound = (; y = y2, x = k, o = zeros(N), g = g4))
+        @test RK._ls_proven(only(kept_fits(f)))
+        @test error_of(f(fill(-t, 11), fill(t + 1, 11), 1.0), reference(i -> big(y2[i]) + k[i], y2, 1.0)) <= 1e-11
         # Rows that a group keeps, because its columns are not independent.
         f = prepare(exact_slopes; bound = (; y = ones(N), x = ones(N), g = g4))
         fit = only(kept_fits(f))

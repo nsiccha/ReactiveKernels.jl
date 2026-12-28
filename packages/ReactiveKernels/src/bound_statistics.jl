@@ -830,13 +830,18 @@ end
         $norm
     end
 end
+# Whether `Float64` holds a live value: its distance from the centre is formed in it.
+_ls_held(x::Number) = _ls_float64_holds(typeof(x)) ||
+    x isa Base.BitInteger && -Int64(2)^53 <= x <= Int64(2)^53
+_ls_held(x::AbstractArray) = _ls_float64_holds(eltype(x)) || all(_ls_held, x)
+_ls_held(x) = false
 @generated function _ls_distance_seen(x::_LSLocation{S}) where {S}
-    _ls_mixed(S) || return true
+    _ls_mixed(S) || return :(all(_ls_held, x.live))
     gathered, shared = _ls_mixed_sources(first(S),
         Expr(:tuple, (_ls_live_expr(l) for (_, l, _) in _ls_terms(S))...))
     quote
         live = x.live
-        _ls_distance_seen(x.stats, $gathered, $shared)
+        all(_ls_held, live) && _ls_distance_seen(x.stats, $gathered, $shared)
     end
 end
 _ls_check_product(X::AbstractMatrix, v::AbstractVector) = size(X, 2) == length(v) ||
