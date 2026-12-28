@@ -11,6 +11,8 @@
 # lowering keeps only line nodes of the method's own file.) The whole body runs
 # in a scope `rk:(other statements)`, so code between statements (loop control,
 # branch conditions, calls whose result is not assigned) has a name too.
+# A plate loop compiled as a function of its own names the values its cells
+# compute, and its call names the array it fills (`_shared_names`).
 # Julia keeps scopes through inlining, so the frames of a sample in a plate
 # loop, a cell kernel or an inlined record name the statement the sample ran.
 # Enzyme keeps the debug locations of the instructions it differentiates, so
@@ -80,10 +82,12 @@ function _scoped_statement(args, index::Int)
 end
 
 # The name a scope shows for an assigned local: generated numbering and the
-# leading `#`s of a generated name dropped.
+# leading `#`s of a generated name dropped. The array a plate loop fills shows
+# none in the loop (`_shared_names`): the statement that calls the loop names it.
+const _UNSCOPED_RESULT = "(result)"
 function _source_marker_label(name::Symbol)
     text = lstrip(replace(String(name), r"#\d+" => ""), '#')
-    isempty(text) ? nothing : String(text)
+    isempty(text) || text == _UNSCOPED_RESULT ? nothing : String(text)
 end
 
 # Heads of statements that assign: `=` and Julia's updating forms.
@@ -106,10 +110,13 @@ function _source_marker_name(lhs)
 end
 
 # The scope name of a block statement, or `nothing` for a statement that
-# assigns nothing (it runs in the enclosing scope).
+# assigns nothing (it runs in the enclosing scope). A call of a plate loop that
+# fills an array assigns that array.
 function _statement_marker_name(statement)
     statement isa Expr || return nothing
     head = statement.head
+    head === :call && first(statement.args) isa _PlateCall &&
+        return _plate_call_label(first(statement.args), @view statement.args[2:end])
     head in (:local, :global) && length(statement.args) == 1 &&
         return _statement_marker_name(statement.args[1])
     head in _SOURCE_MARKER_ASSIGNMENTS && length(statement.args) == 2 &&
@@ -148,8 +155,11 @@ function _insert_source_markers(ex::Expr, value::Bool = true)
         return Expr(head, head === :for ? ex.args[1] : mark(ex.args[1]),
                     _insert_source_markers(ex.args[2], false))
     elseif head in (:if, :elseif) && length(ex.args) in (2, 3)
+        # An arm can be the statement itself, such as a guarded plate loop's call.
+        bare(arm) = !value && !Meta.isexpr(arm, :block) && _statement_marker_name(arm) !== nothing
         return Expr(head, mark(ex.args[1]),
-                    Any[_insert_source_markers(arm, value) for arm in ex.args[2:end]]...)
+                    Any[_insert_source_markers(bare(arm) ? Expr(:block, arm) : arm, value)
+                        for arm in ex.args[2:end]]...)
     elseif head in (:function, :->) && length(ex.args) == 2
         return Expr(head, ex.args[1], mark(ex.args[2]))
     elseif head === :macrocall
