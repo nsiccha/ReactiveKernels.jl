@@ -5743,7 +5743,8 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     home = parentmodule(T)
     names = _kernel_mentioned_names!(Set{Symbol}(), source)
     key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
-        _canonical_embedded(_canonical_locals(_canonical_globals(source)))))
+        _canonical_embedded(_canonical_locals(_canonical_globals(source),
+                                              _kernel_free_generated(source, names)))))
     entry = _image_shared_closure(key, home, names)
     if entry === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
@@ -5764,6 +5765,16 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     (S isa DataType && _runtime_call(==, fieldnames(S), fieldnames(T))::Bool && _runtime_call(==, fieldtypes(S), fieldtypes(T))::Bool) ||
         return f
     _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
+end
+
+# The generated names of `source` that are none of its own variables, each with itself. A macro
+# may give the author's function such a name, and then it says which function the closure calls.
+# A name may be bound only later, so its module does not tell; where a macro call hides what the
+# source assigns, all of them count.
+function _kernel_free_generated(source::Expr, names::Set{Symbol})
+    own = _inline_bound_names!(Set{Symbol}(), source, Set{Symbol}(), false)
+    Dict{Symbol,Symbol}(name => name for name in names
+                        if _lowering_gensym(name) && (own === nothing || !(name in own)))
 end
 
 # Whether `names` denote the same values in both modules. `names` holds every

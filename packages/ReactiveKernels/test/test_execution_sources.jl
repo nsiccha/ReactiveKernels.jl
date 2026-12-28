@@ -420,6 +420,59 @@ end
     end
 end
 
+# A macro gives the author's function a generated name. Two kernels whose texts differ only in it
+# are two computations, and a closure that Julia lowers takes the type of an earlier one with the
+# same text: the second kernel called the function of the first, without an error.
+@testset "a function with a generated name is the one the kernel calls" begin
+    fresh() = (mod = Module(gensym(:Generated)); Core.eval(mod, :(using ReactiveKernels)); mod)
+    function kernel(mod, body, factor; later = false, T = Vector{Float64})
+        f, k = gensym(:scaled), gensym(:k)
+        define() = Core.eval(mod, :(@noinline $f(x::$T) = $factor * x[1]))
+        later || define()
+        Core.eval(mod, :(@kernel $k(x::$T) = begin; q::Float64 = $(body(f)); end))
+        later && define()
+        spec = Base.invokelatest(getglobal, mod, k)
+        Base.invokelatest(Base.invokelatest(prepare, spec), T([1.0]))
+    end
+    attempt(f) = :(try; $f(x); catch; -1.0; end)
+    inner(f) = :(begin; h(z) = $f(z) + 0.0; h(x); end)
+    # The macro call hides what the text assigns.
+    checked(f) = :(begin; h(z) = $f(z) + 0.0; @assert true; h(x); end)
+    for body in (attempt, inner, checked), together in (true, false), later in (false, true)
+        mod = fresh()
+        @test [kernel(together ? mod : fresh(), body, c; later) for c in (2.0, 3.0)] == [2.0, 3.0]
+    end
+    mod = fresh()
+    @test kernel(mod, inner, 2.0) == 2.0
+    @test kernel(mod, inner, 3.0; T = Vector{Float32}) == 3.0
+
+    # In a scan's step, beside a function that writes.
+    scanned = map((1.0, 10.0)) do factor
+        changes, reads, k = gensym(:changes), gensym(:reads), gensym(:k)
+        Core.eval(mod, :(@traceable $changes(x::Vector{Float64}) = (x[1] += 1; $factor * x[1])))
+        Core.eval(mod, :(@traceable $reads(x::Vector{Float64}) = 1000 * $factor * x[1]))
+        Core.eval(mod, :(@kernel $k(x::Vector{Float64}, y::Vector{Float64}) = begin
+            q::Vector{Float64} = scan(y, Ref(x), Ref(y); init = 0.0) do c, yi, x, y
+                n = $changes(x) * yi + $reads(x) + sum(v -> v * yi, y)
+                (n, n)
+            end
+        end))
+        spec = Base.invokelatest(getglobal, mod, k)
+        only(Base.invokelatest(Base.invokelatest(prepare, spec), [1.0], [1.0]))
+    end
+    @test scanned == (2003.0, 20021.0)
+
+    # Generated names of the text's own variables still give one type for every build.
+    types = map(1:2) do _
+        k, h, z = gensym(:k), gensym(:h), gensym(:z)
+        Core.eval(mod, :(@kernel $k(x::Vector{Float64}) = begin
+            q::Float64 = begin; $h($z) = $z[1] + 1.0; $h(x); end
+        end))
+        typeof(Base.invokelatest(prepare, Base.invokelatest(getglobal, mod, k)))
+    end
+    @test types[1] === types[2]
+end
+
 @testset "branch metadata preserves host branch behavior" begin
     call(x, scale) = scale > 0 ? x * log(scale) : -x
     branch = RK._KernelBranch(Val((2,)), Val((1, 2)), Val((1,)), call,

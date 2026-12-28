@@ -11931,12 +11931,12 @@ end
 # hygiene is preserved; quoted data and every other symbol are untouched. A
 # name derived from a gensym carries its counter too (a bound lazy-arm lane,
 # `lane_then_##plate_argument#245`), so a `##` anywhere marks one. This can
-# also number a generated port whose original name has no counter.
+# also number a generated port whose original name has no counter. A name that
+# `names` already holds takes the one it has there.
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
-function _canonical_locals(ast::Expr)
-    names = Dict{Symbol,Symbol}()
+function _canonical_locals(ast::Expr, names::Dict{Symbol,Symbol} = Dict{Symbol,Symbol}())
     function canonical(s::Symbol)
         get!(names, s) do
             Symbol(replace(String(s), r"#\d+" => ""), '#', length(names) + 1)
