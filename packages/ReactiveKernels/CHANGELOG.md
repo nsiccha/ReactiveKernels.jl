@@ -56,6 +56,17 @@ are recorded in the git history only.
   `PlanningError`, and the call throws where computing the argument throws. A kernel that calls such
   a kernel took that way without its check. A kernel that has the two ways itself threw before as
   well. Give the missing argument, or call the kernel of the other way.
+- **Fixed: a program was used again for bound data of another type, and could be wrong for it.**
+  Preparation decides from the types of the bound data, and a later binding of other types took the
+  same program. With `w = [1, 2]` bound after `w = [1.0, 2.0]`, a cell with
+  `eltype(w) <: Integer ? t * s : t - s` still took the arm for floating-point numbers. An output
+  declared `Vector{Int}` held 2.5, `dot(w, cells)` with complex `w` lost its conjugation, and a
+  called kernel's argument check could be left out. None of these threw an error.
+- **Changed with it: a bound program is kept per type of the data it reads.** The first binding of
+  a type prepares the program once more; `test_authored_plate.jl` had `1:4` and `[0.25, 3.0]` share
+  one. Nothing changes at a call, for data of a type seen before, or for a `Vector` of another
+  length. A tuple's length and a static array's size are part of their types. A cache keeps one
+  program per type and evicts none; `prepare(k; bound = …)` keeps them with the kernel's graph.
 
 ## 0.2.409
 

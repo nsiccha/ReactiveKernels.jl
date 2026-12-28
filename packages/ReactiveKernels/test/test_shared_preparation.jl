@@ -129,8 +129,8 @@ end
     @test length(cache) == 2
 
     # A binding of differently TYPED data on the same ports reuses the entry
-    # (no re-planning, same prefix kernel) and, since the inner-plate pass
-    # leaves this plate alone, the same compiled residual.
+    # (no re-planning, same prefix kernel). Its residual is lowered once for the
+    # type, here to the same compiled body.
     fill!(C.calls, 0)
     k5 = prepare!(cache, C.explicit; bound = (; data = [2, 3]))
     @test C.calls == [1, 0, 0]
@@ -452,7 +452,7 @@ end
     @test only(values(programs)) === program
     @test k1(q) == 2 * sum([1.0, 4.0, 9.0] .* q)
     @test k2(q) == 2 * sum([9.0, 4.0, 1.0] .* q)
-    # Element types do not split the entry; the kept program serves them too.
+    # Element types do not split the entry; the kept prefix program serves them too.
     k3 = bind(F.scaled, Float32[1, 1, 2])
     @test only(values(programs)) === program
     @test k3(q) ≈ 2 * sum([1.0, 1.0, 4.0] .* q)
