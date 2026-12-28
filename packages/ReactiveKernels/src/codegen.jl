@@ -1194,7 +1194,7 @@ function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry
         push!(step_input_types, Expr(:call, eltype_ref, callargs[i]))
     end
     for i in shared_positions
-        push!(step_input_types, Expr(:call, typeof_ref, callargs[i]))
+        push!(step_input_types, _scan_shared_type(callargs[i]))
     end
     carry_type, output_type = _authored_scan_step_types(step, step_input_types,
                                                         offset; type_offset)
@@ -1810,7 +1810,7 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
     typeof_ref, eltype_ref = GlobalRef(Base, :typeof), GlobalRef(Base, :eltype)
     input_types = Any[:($typeof_ref($(callargs[1])))]
     append!(input_types, Any[:($eltype_ref($(callargs[i]))) for i in iterated_positions])
-    append!(input_types, Any[:($typeof_ref($(callargs[i]))) for i in shared_positions])
+    append!(input_types, Any[_scan_shared_type(callargs[i]) for i in shared_positions])
     push!(input_types, :($typeof_ref($earlier)))
     carry_type = something(first(_authored_scan_step_types(step, input_types, offset)), Any)
     typing = Expr(:block)
@@ -6653,6 +6653,12 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         bound, total_seed, contract_types)
 end
 
+# The type of a shared value of a plate or a scan, in code: `Type{Float64}` for `Float64`, by
+# which Julia types the cells and the steps that build an array of it.
+_shared_type(arg, holds_type::Bool) =
+    Expr(:call, holds_type ? GlobalRef(Core, :Typeof) : GlobalRef(Base, :typeof), arg)
+_plate_shared_type(arg, value) = _shared_type(arg, valtype(value) <: Type)
+_scan_shared_type(arg) = _shared_type(arg, arg isa Symbol && arg in get(task_local_storage(), _TYPE_NAMES, ()))
 # Append a cell kernel's operations to the table and build the type expression
 # of every cell value from the argument types.
 Base.@nospecializeinfer function _plate_cell_types!(
@@ -6686,10 +6692,10 @@ Base.@nospecializeinfer function _plate_cell_types!(
         cid = canon_id(inner.graph, input.id)
         plate_type_exprs[cid] =
             (position in atomic || valtype(callvalues[position]) <: Number) ?
-                Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
+                _plate_shared_type(callargs[position], callvalues[position]) :
                 Expr(:call, GlobalRef(Base, :eltype), raw_arguments[position])
         actual_type_exprs[cid] = position in atomic || raw_arguments[position] === nothing ?
-            Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
+            _plate_shared_type(callargs[position], callvalues[position]) :
             Expr(:call, GlobalRef(@__MODULE__, :_plate_guard_argument_type),
                 Expr(:call, GlobalRef(Core, :typeof), raw_arguments[position]))
         if input_type_hints !== nothing
@@ -9206,6 +9212,30 @@ function _plate_inferred_values(g::Graph, values, scalar_types; rank_types = not
     result
 end
 
+# `values`, the arguments of a plate in the plan `p`, with `Type` for the shared ones, at
+# `atomic`, whose source gives a type, as `T` with `T = eltype(x)` or `T = float(eltype(x))`.
+# `typeof(T)` is `DataType`, which leaves a cell with `T[v, 2.0]` untyped, where the same loop
+# in Julia has a type (`_shared_type`). `have_types` are the types of a cell's inputs.
+function _plate_type_values(p::Plan, values, atomic, have_types)
+    g = p.graph
+    Any[position in atomic && valtype(v) === Any && _holds_type(p, canon_id(g, v.id), have_types) ?
+        Value{Type}(v.id, v.name, v.declaration) : v for (position, v) in enumerate(values)]
+end
+function _holds_type(p::Plan, id::ValueId, have_types)
+    g = p.graph
+    have = findfirst(v -> canon_id(g, v.id) == id, p.have)
+    have === nothing || return valtype(p.have[have]) <: Type ||
+        have_types !== nothing && get(have_types, id, Any) <: Type
+    k = findfirst(r -> length(r.outputs) == 1 && canon_id(g, only(r.outputs).id) == id, p.recipes)
+    k === nothing && return false
+    r = p.recipes[k]
+    _names_number_type(r.source) && return true
+    # A call such as `float(S)` gives a type where `S` is one. Other sources end the search.
+    _names_number_type(r.source, Symbol[v.name for v in r.inputs]) || return false
+    _names_number_type(r.source, Symbol[v.name for v in r.inputs
+        if _holds_type(p, canon_id(g, v.id), have_types)])
+end
+
 # The plate lanes a non-allocating program collects (`plate_lanes` of
 # `_lower_with_ops`): each lane's slot name with the array type of its value,
 # shared by every nested lowering, and the value types of the plan the current
@@ -9296,8 +9326,10 @@ function _lower_with_ops(p::Plan; exemplar_types = nothing,
         task_local_storage(_CELL_TABLES, cell_tables) do
             task_local_storage(_CELL_SLOTS, cell_slots) do
                 task_local_storage(_PLATE_LANES, plate_lanes) do
-                    Base.inferencebarrier(_lower_with_ops_collecting)(p; exemplar_types = types,
-                        kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
+                    task_local_storage(_TYPE_NAMES, Symbol[]) do
+                        Base.inferencebarrier(_lower_with_ops_collecting)(p; exemplar_types = types,
+                            kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
+                    end
                 end
             end
         end
@@ -9317,6 +9349,9 @@ end
 const _CELL_SLOTS = :ReactiveKernels_cell_slots
 const _CELL_TABLES = :ReactiveKernels_cell_tables
 const _PLATE_LANES = :ReactiveKernels_plate_lanes
+# The names of the values that hold a type and that a program's plates and scans share
+# (`_scan_shared_type`).
+const _TYPE_NAMES = :ReactiveKernels_type_names
 const _INDEXED_INVARIANT_DEPTH = :ReactiveKernels_indexed_invariant_depth
 
 # Whether a plate keeps per-cell tables (`_lane_cell_take!`): a plate of a
@@ -9466,6 +9501,14 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
         end
     end
     nm(v) = names[canon_id(g, v.id)]
+    type_names = get(task_local_storage(), _TYPE_NAMES, Symbol[])::Vector{Symbol}
+    for r in p.recipes
+        r.op isa Union{_AuthoredScanOp,_AuthoredPlateOp} || continue
+        for position in typeof(r.op).parameters[2]
+            id = canon_id(g, r.inputs[position].id)
+            _holds_type(p, id, cell_have_types) && push!(type_names, names[id])
+        end
+    end
     argexprs = Any[_CONSTANTS_ARG, _CALLABLES_ARG]
     for v in p.have
         push!(argexprs, :($(nm(v))::$(valtype(v))))
@@ -9660,6 +9703,7 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             contract_types === nothing ||
                 (callvalues = _plate_inferred_values(g, callvalues, Dict{ValueId,Any}();
                     rank_types = contract_value_types))
+            callvalues = _plate_type_values(p, callvalues, typeof(r.op).parameters[2], cell_have_types)
             length(r.outputs) == 1 || throw(ArgumentError(
                 "an authored plate recipe must have exactly one pointwise output"))
             pointwise = only(r.outputs)
