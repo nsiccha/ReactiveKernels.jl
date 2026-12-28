@@ -181,9 +181,10 @@ effective have/want/pass signature has been prepared before under the same
 With a non-empty `bound` (one `Value => data` pair or an iterable of them, as
 for `prepare`), the returned kernel is the same residual kernel `prepare(g;
 have, want, passes, bound)` builds, over the remaining HAVE ports. The cache
-keeps everything that does not depend on the bound values — the plan, the
-prepared prefix and the compiled residual — so repeating the call with new
-data for the same ports runs only the prefix on that data. A residual whose
+keeps the plan and the prepared prefix for the same ports, and the compiled
+residual per type of the values it reads, so repeating the call with new data
+of the same types runs only the prefix on that data, but for the two kinds of
+kernels that [`PreparationCache`](@ref) names. A residual whose
 inner authored plates cache bound-only cell values shares its compiled body
 across bindings with the same caching decisions. A plate split by a
 data-bound branch shares it across bindings whose rows take the same arms,
