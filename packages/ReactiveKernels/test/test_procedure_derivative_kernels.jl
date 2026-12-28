@@ -299,6 +299,35 @@ const SLOPES = (; first = slope, second = ad_value_and_gradient_kernel(number_de
     same_as_julia(p, (Q, Shared(DATA)), (zeros(3), zeros(3)))
 end
 
+# A child without a derivative, prepared for the arm of a density: its arrays stand in the
+# storage of the item, where the derivative finds them.
+@kernel child_levels(q::V, a::Float64) = begin
+    y = scan(q, Ref(a); init = 0.0) do carry, v, a
+        n = a * carry + v
+        (n, n)
+    end
+end
+@kernel levels_density(q::V, data::V) = begin
+    terms = plate(data, Ref(q)) do d, q
+        d > 1.0 ? d * sum(abs2, child_levels(q, d)) : d * q[1]
+    end
+    lp = -sum(terms) / 2
+end
+const levels_slope = ad_value_and_gradient_kernel(levels_density, AutoEnzyme(); active = :q, want = :lp)
+@testset "a density that calls a child kernel in an arm" begin
+    @kernel target(q::V, data::V) = begin
+        value, gradient = levels_slope(q, data)
+    end
+    p = method(target, [:q => V, :data => V], (:value, :gradient))
+    m = same_as_julia(p, (Q, Shared(DATA)), (zeros(3), zeros(2, 3)); named = false)
+    @test !occursin("Julia's own arrays", sprint(show, m))
+    # By hand, for q = (a, b): -(0.5a + 1.5(a^2 + (1.5a + b)^2)) / 2.
+    a, b = Q[:, 1]
+    value, gradient = prepare_nonallocating(p)(Q[:, 1], DATA)
+    @test value ≈ -(0.5a + 1.5 * (a^2 + (1.5a + b)^2)) / 2
+    @test gradient ≈ -[0.5 + 1.5 * (2a + 3 * (1.5a + b)), 3 * (1.5a + b)] ./ 2
+end
+
 # The code calls such a branch whole, or its condition and then one of its arms.
 # A call with keywords, defaults or a splat keeps its form in an arm or a loop, and the child
 # binds them when it runs.

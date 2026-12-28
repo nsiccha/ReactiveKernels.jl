@@ -108,7 +108,9 @@ triangular(::Type{T}, q, a, b, x) where {T} = agrees((q, x) -> T(q) * x, q, x; e
     # Entry by entry, written through, and shapes that do not fit.
     @test agrees(a -> (r = reshape(view(a, 2:3, :), 3, 2); r[2, 1] + r[5] + reshape(a', :)[4] + reshape(view(a, :, 2), 4)[3]), a)
     @test agrees(a -> (own = copy(a); reshape(view(own, 2:3, :), 3, 2)[2, 2] = 7.0; view(own', 2:3, :)[1, 4] = 5.0; own), a)
+    @test agrees(a -> (own = copy(a); r = reshape(own, 3, :); r[2, 2] = 7.0; vec(r)[1] = 5.0; own .+ reshape(r, size(own))), a)
     @test_throws DimensionMismatch status_of(a -> reshape(view(a, 2:3, :), 5), a)
+    @test_throws DimensionMismatch status_of(a -> reshape(copy(a), 5), a)
     # A whole-number matrix with one of floats, and the conjugates of an adjoint.
     @test agrees((a, k) -> a * k, a, [1 2; 3 4; 5 6]; exact = false) && agrees((k, x) -> LowerTriangular(k) * x, [1 2 3; 3 4 5; 5 6 7], x; exact = false)
     numbers = zeros(Int, 16)

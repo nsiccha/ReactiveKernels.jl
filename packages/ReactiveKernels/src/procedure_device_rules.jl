@@ -141,11 +141,8 @@ _with_moved(move, f::_KernelSource) = _KernelSource(_with_moved(move, _source_ca
 ProceduresDevice.moved(to, f::Union{_TracedFunction,_MathRule}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 # One rule in another, or in a function that a rule calls, is no recursion: as in
 # `_source_callable_type(::Type{<:Union{_TracedFunction,_BoundToArena}})`.
-_source_callable_type(::Type{<:Union{_RuleInArena,_DeviceKernel}}) = true
+_source_callable_type(::Type{<:_RuleInArena}) = true
 if hasfield(Method, :recursion_relation)
-    for method in (which(Tuple{_RuleInArena,ProceduresDevice.Arena,Vararg{Any}}), which(Tuple{_BoundToArena{<:_WholeKernel},Vararg{Any}}),
-            which(Tuple{typeof(ProceduresDevice.called),ProceduresDevice.Arena,_DeviceKernel,Vararg{Any}}))
-        method.recursion_relation = _source_call_recursion_well_founded
-    end
+    which(Tuple{_RuleInArena,ProceduresDevice.Arena,Vararg{Any}}).recursion_relation = _source_call_recursion_well_founded
 end
 @inline _type_arguments(rule, ::_TracedMethod{S,K,<:_RuleInArena,nothing}, arguments::Vararg{Any,N}) where {S,K,N} = ()

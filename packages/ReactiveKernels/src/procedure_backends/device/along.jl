@@ -211,7 +211,6 @@ Base.@propagate_inbounds Base.getindex(p::Positions{N,1}, i::Int) where {N} = in
     status(_arena(p)) == 0 || (dims = map(_ -> 0, dims))
     Positions(_reshaped(places, dims), p.dims, p.axis)
 end
-@inline _reshaped(a::ArenaArray{T}, dims::Dims) where {T} = ArenaArray{T}(a.arena, a.before, dims)
 Broadcast.BroadcastStyle(::Type{<:Positions}) = ArenaStyle()
 
 # The entry at a position, and the entries at several.

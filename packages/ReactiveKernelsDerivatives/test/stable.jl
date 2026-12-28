@@ -377,7 +377,7 @@ of(name, T) = getglobal(Stable, Symbol(name, T === Float64 ? "" : "32"))
 slope_of(name, T; simplify = true) = prepare(gradient_kernel(of(name, T); active = :q); simplify)
 exactly(f, T, x) = setprecision(() -> T(f(big(x))), BigFloat, 4000)
 sigmoid(x) = 1 / (1 + exp(-x))
-bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...))
+stable_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...))
 
 @testset "$name far out, $T" for (name, _, value, slope, where_) in Stable.FORMS, T in (Float64, Float32)
     points = T.(Stable.POINTS[T, where_])
@@ -397,7 +397,7 @@ bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...
         @test isequal(g(T[NaN]), (T(NaN), T[NaN])) || name in (:odds, :log_exp, :log_over_exp)
     end
     fixed = prepare_nonallocating(gradient_kernel(of(string(name, "_dotted_named"), T); active = :q), points)
-    @test bytes(fixed, points) == 0 && last(fixed(points)) == last(ways[4](points))
+    @test stable_bytes(fixed, points) == 0 && last(fixed(points)) == last(ways[4](points))
 end
 
 @testset "the value is the kernel's own, and Enzyme's slopes are the same, $T" for T in (Float64, Float32)
@@ -419,7 +419,7 @@ end
         there = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)(q, data...)
         @test isapprox(got, last(there); rtol = 100eps(T))
         fixed = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, data...)
-        @test bytes(fixed, q, data...) == 0 && last(fixed(q, data...)) ≈ got
+        @test stable_bytes(fixed, q, data...) == 0 && last(fixed(q, data...)) ≈ got
     end
     for seen in (true, false), x in far
         value, got = slope_of(:in_arms, T)(T[x], seen)
@@ -446,7 +446,7 @@ end
         shares = exp.(big.(x)) ./ sum(exp.(big.(x)))
         @test value ≈ T(log(sum(exp.(big.(x))))) && slopes ≈ T.(shares)
         fixed = prepare_nonallocating(gradient_kernel(of(name, T); active = :q), x, zero(x))
-        @test bytes(fixed, x, zero(x)) == 0
+        @test stable_bytes(fixed, x, zero(x)) == 0
     end
     @test slope_of(:sum_of_exps, T)(T[], T[]) == (-Inf, T[])
 end
@@ -478,7 +478,7 @@ end
     @test g(:summed_before, T[0], T[]) == (0, [0]) && g(:summed_before, T[4], T[1, 3]) == (22, [2])
     @test g(:gathered_twice, T[2, 1], T[1, 3], [2, 1, 2]) == (7 * 3 + 19 * 5, [7 + 2 * 2 * 19, 7 + 2 * 19])
     fixed = prepare_nonallocating(gradient_kernel(of(:gathered_twice, T); active = :q), T[2, 1], T[1, 3], [2, 1, 2])
-    @test bytes(fixed, T[2, 1], T[1, 3], [2, 1, 2]) == 0
+    @test stable_bytes(fixed, T[2, 1], T[1, 3], [2, 1, 2]) == 0
     A = T[1 2; 3 4]
     @test g(:unit_overwritten, T[2], A) == (sum(abs2, A + [2 5; 0 2]), [2 * (3 + 6)])
     for name in (:as_vector, :as_matrix, :beside_vector, :beside_matrix, :filled_between, :matrix_function)
@@ -597,7 +597,7 @@ end
         @test first(prepare(g)([a], [m])) ≈ only(prepare(kernel)([a], [m])) rtol = 1e-14
     end
     fixed = prepare_nonallocating(g, [1e12], [3])
-    @test bytes(fixed, [1e12], [3]) == 0
+    @test stable_bytes(fixed, [1e12], [3]) == 0
     @test last(fixed([1e12], [3])) ≈ [sign * 3e-12] rtol = 1e-11
 end
 @testset "loggamma(a + m) - loggamma(a), where the cells of a plate share a" begin

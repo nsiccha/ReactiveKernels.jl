@@ -379,3 +379,48 @@ end
     @test method.file === :none
     @test method.line == 0
 end
+
+# A plate asks inference for the type of its cell. A cell that calls a child kernel with a
+# plate asks again within that question, and the first kernel to do so had cells of an
+# abstract type. Each kernel here is new, so the first one compiled is the first to ask.
+module NestedCellQuestionFixtures
+using ReactiveKernels
+
+@kernel stepped(x, a) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        next = carry + a * v
+        (next, next)
+    end
+end
+@kernel shifted_cells(x, a) = begin
+    y = plate(x, Ref(a)) do v, a
+        a * v + 1.0
+    end
+end
+for name in (:first_asked, :second_asked, :first_bound)
+    @eval @kernel $name(x, as) = begin
+        y = plate(as, Ref(x)) do a, x
+            a > 1.0 ? sum(stepped(x, a)) : sum(shifted_cells(x, a))
+        end
+    end
+end
+expected(x, as) = [a > 1.0 ? a * sum(cumsum(x)) : a * sum(x) + length(x) for a in as]
+end
+
+@testset "a cell that calls a kernel with a plate has its type at the first compile: $name" for name in (:first_asked, :second_asked)
+    fixtures = NestedCellQuestionFixtures
+    kernel = prepare(getfield(fixtures, name))
+    @test Base.return_types(kernel, (Vector{Float64}, Vector{Float64})) == [Vector{Float64}]
+    for (x, as) in (([1.0, 2.0, 3.0], [0.5, 2.0]), (Float64[], [0.5, 2.0]), ([1.0, -2.0], Float64[]))
+        @test kernel(x, as) ≈ fixtures.expected(x, as)
+    end
+end
+@testset "and so has one prepared with bound data" begin
+    fixtures = NestedCellQuestionFixtures
+    x = [1.0, 2.0, 3.0]
+    kernel = prepare(fixtures.first_bound; bound = (; x))
+    @test Base.return_types(kernel, (Vector{Float64},)) == [Vector{Float64}]
+    for as in ([0.5, 2.0], Float64[])
+        @test kernel(as) ≈ fixtures.expected(x, as)
+    end
+end

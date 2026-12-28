@@ -45,7 +45,7 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
         op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))
     end
     constants = _slot_constant(k.constants, known)
-    code, callables = _arena_code(k, constants, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
+    code, callables = _arena_code(k, constants, callables, known, constants === k.constants ? Returns(false) : f -> !(f isa Function))
     _DeviceKernel(code, constants, callables, lends, known[:asked])
 end
 # What Julia makes of a `Symmetric`, of a sparse matrix or of `x'` can be one again and no `Array`,

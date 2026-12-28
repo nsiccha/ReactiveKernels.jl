@@ -795,6 +795,124 @@ end
     end
 end
 
+# A child kernel with a scan or a plate, or with several results, that an arm, a loop, a
+# function or a comprehension calls: it is prepared for that place, and is a part of the shader.
+@kernel wgsl_steps(x, a) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        n = carry + a * v
+        (n, n)
+    end
+end
+@kernel wgsl_cells(x, a) = begin
+    y = plate(x, Ref(a)) do v, a
+        a * v + 1.0
+    end
+end
+@kernel wgsl_two(a) = begin
+    double = 2a
+    square = a * a
+end
+@kernel wgsl_steps_or_none(x, a) = begin
+    y::Vector{Float64} = a > 1.0 ? wgsl_steps(x, a) : a .* x
+end
+@kernel wgsl_plated_steps(x, as) = begin
+    u = plate(as, Ref(x)) do a, x
+        wgsl_steps_or_none(x, a)
+    end
+    y = reduce(vcat, u)
+end
+@kernel wgsl_children(x, as) = begin
+    either = plate(as, Ref(x)) do a, x
+        a > 1.0 ? sum(wgsl_steps(x, a)) : sum(wgsl_cells(x, a))
+    end
+    looped = begin
+        total = 0.0
+        for a in as
+            total += sum(wgsl_steps_or_none(x, a))
+        end
+        total
+    end
+    mapped = map(a -> sum(wgsl_steps(x, a)), as)
+    listed = [sum(wgsl_steps_or_none(x, a)) + (a > 1.0 ? wgsl_two(a).square : 0.0) for a in as]
+    # A choice that is no whole statement, and one that an arm calls.
+    doubled = 2 .* (as[1] > 1.0 ? wgsl_steps(x, as[1]) : wgsl_cells(x, as[1]))
+    given = wgsl_cells(as[1] > 1.0 ? wgsl_steps(x, as[1]) : wgsl_cells(x, as[1]), as[2])
+    deeper = as[1] > 1.0 ? wgsl_steps_or_none(x, as[2]) : wgsl_cells(x, 2.0)
+end
+@testset "wgsl_source: a child kernel in an arm, a loop, a function or a comprehension" begin
+    x = [1.0, 2.0, 3.0]
+    @test prepare(wgsl_plated_steps)(x, [0.5, 1.5]) == [0.5, 1.0, 1.5, 1.5, 4.5, 9.0]
+    source = wgsl_source(wgsl_plated_steps, x, [0.5, 1.5]; shared = (:x,))
+    items = [[0.5, 1.5], [2.0, 0.25], [1.25, 3.0]]
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x, as = reduce(hcat, items)), 3)
+        @test all(iszero, got["failures"])
+        @test got["y"] ≈ reduce(vcat, (prepare(wgsl_plated_steps)(x, as) for as in items)) rtol = 1e-6
+    end
+    want = (:either, :looped, :mapped, :listed, :doubled, :given, :deeper)
+    source = wgsl_source(wgsl_children, x, items[3]; shared = (:x,), want)
+    # Longer data give the same code.
+    @test wgsl_source(wgsl_children, repeat(x, 20), repeat(items[3], 20); shared = (:x,), want).shader == source.shader
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; x, as = reduce(hcat, items)), 3)
+        native = [prepare(wgsl_children; want)(x, as) for as in items]
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(want)
+            @test got[string(name)] ≈ reduce(vcat, (v[k] for v in native)) rtol = 1e-6
+        end
+    end
+end
+
+# A child kernel with neither, in an arm, that calls a kernel itself. The arm that is not
+# taken does not run: an index outside the table is no failure of the item then.
+@kernel wgsl_child_rows(table, index::AbstractVector{Int64}) = begin
+    rows = table[index, :]
+    return rows
+end
+@kernel wgsl_child_row_sums(x, table, index) = begin
+    rows = wgsl_child_rows(table, index)
+    y = vec(sum(x .* rows; dims = 2))
+end
+@kernel wgsl_row_sums_or_none(use, x, table, index) = begin
+    y = use ? wgsl_child_row_sums(x, table, index) : vec(sum(x; dims = 2))
+end
+@testset "wgsl_source: a child kernel in an arm that is not taken does not run" begin
+    x = [1.0 2.0; 3.0 4.0; 5.0 6.0; 7.0 8.0]
+    tables = [[1.0 0.5; 2.0 0.25], [3.0 1.0; 4.0 2.0], [0.5 0.5; 1.5 1.0]]
+    indices = [[1, 2, 2, 1], [1, 99, 2, 1], [2, 2, 1, 1]]
+    source = wgsl_source(wgsl_row_sums_or_none, true, x, tables[1], indices[1]; shared = (:x,))
+    @test wgsl_source(wgsl_row_sums_or_none, true, repeat(x, 20), tables[1], repeat(indices[1], 20);
+                      shared = (:x,)).shader == source.shader
+    if rk_wgsl_available(source)
+        given = (; x, table = reduce(vcat, vec.(tables)), index = reduce(vcat, indices))
+        use = [true, false, true]
+        got = rk_wgsl_evaluate(source, (; use, given...), 3)
+        @test all(iszero, got["failures"])
+        @test got["y"] ≈ reduce(vcat, prepare(wgsl_row_sums_or_none).(use, Ref(x), tables, indices)) rtol = 1e-6
+        taken = rk_wgsl_evaluate(source, (; use = [true, true, true], given...), 3)
+        @test iszero.(taken["failures"]) == [true, false, true]
+    end
+end
+
+# Arms that give a vector, one of them by `vec`, and a matrix, one of them by `reshape`.
+@kernel wgsl_reshaped_arms(use, x) = begin
+    y = use ? 2 .* x[:, 1] : vec(sum(x; dims = 2))
+    z = use ? reshape(3 .* x, 2, :) : x' .+ 1
+end
+@testset "wgsl_source: an array and a reshaped one in the arms of a choice" begin
+    x = [1.0 2.0; 3.0 4.0; 5.0 6.0; 7.0 8.0]
+    source = wgsl_source(wgsl_reshaped_arms, true, x; shared = (:x,), want = (:y, :z))
+    @test wgsl_source(wgsl_reshaped_arms, true, repeat(x, 20); shared = (:x,), want = (:y, :z)).shader == source.shader
+    if rk_wgsl_available(source)
+        got = rk_wgsl_evaluate(source, (; use = [true, false], x), 2)
+        native = prepare(wgsl_reshaped_arms; want = (:y, :z)).([true, false], Ref(x))
+        @test all(iszero, got["failures"])
+        for (k, name) in enumerate(("y", "z"))
+            @test got[name] ≈ reduce(vcat, (vec(v[k]) for v in native)) rtol = 1e-6
+        end
+    end
+end
+
 @testset "wgsl_source: lists of vectors" begin
     x, items = [0.3, 0.1, 0.2, 0.4], 3
     xs = [x .+ i for i in 1:items]

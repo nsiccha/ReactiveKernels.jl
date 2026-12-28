@@ -13687,6 +13687,26 @@ function _prepared_call_recursion_well_founded(
     return inner !== outer && !_type_mentions(inner, outer)
 end
 
+# The callable that a question for the type of a plate's cell is about (`_promote_op`).
+_asked_about(@nospecialize(sig)) = (question = Base.unwrap_unionall(sig);
+    question isa DataType && length(question.parameters) > 1 ? question.parameters[2] : nothing)
+# The package's own callables: what the types of this module hold, and a prepared program.
+_is_own_callable(@nospecialize(T)) = T isa DataType && (T.name.module === (@__MODULE__) || _prepared_callee_type(T))
+
+# The `recursion_relation` of `_promote_op`. A cell that calls a child kernel with a plate
+# asks for the type of that plate's cell within the question for its own. Limited, the first
+# such kernel of a process had cells of an abstract type, and a later one those of its own.
+# As for the calls themselves, a question about the package's own callables ends unless the
+# inner one is the outer one or its type contains it. About any other function Julia decides:
+# one that calls itself with ever larger types has no end.
+function _cell_question_well_founded(
+        @nospecialize(method), @nospecialize(callee),
+        @nospecialize(sig), @nospecialize(parent_sig))
+    inner, outer = _asked_about(sig), _asked_about(parent_sig)
+    _is_own_callable(inner) && _is_own_callable(outer) || return false
+    return inner !== outer && !_type_mentions(inner, outer)
+end
+
 # The `generated_callfunc` methods in `mod`: the one
 # `RuntimeGeneratedFunctions.init(mod)` defines for the generated functions
 # cached there, and in ReactiveKernels also its `_PrecompileWarmFunction`
@@ -13713,6 +13733,7 @@ function _mark_prepared_call_recursion!()
                    which(Tuple{_ArrayFunction,Any,Any,Vararg{Any}}))
         method.recursion_relation = _prepared_call_recursion_well_founded
     end
+    which(Tuple{typeof(_promote_op),Any,Vararg{Type}}).recursion_relation = _cell_question_well_founded
     _mark_generated_callfunc_recursion!(@__MODULE__)
     return nothing
 end
