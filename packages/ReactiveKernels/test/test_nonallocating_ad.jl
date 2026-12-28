@@ -2356,9 +2356,11 @@ end
 # The differentiated program's broadcast loop reads operands of the
 # destination's shape at its own linear index (`_ad_na_direct_fill!`), and a
 # row extruded along a matrix once per column (`_ad_na_column_fill!`); any
-# other extrusion, a strided view and an operand sharing the destination's
-# memory keep the general loop. Each fills the slot's buffer with Base's
-# broadcast's values.
+# other extrusion and a strided view keep the general loop. Each fills the
+# slot's buffer with Base's broadcast's values. The destination may itself be an
+# operand. Another operand that shares its memory could be read after the loop
+# has written there, so the result is then a new array and the buffer keeps its
+# values (`_ad_na_shares_operand`).
 @testset "the differentiated broadcast loops read operands as Base's broadcast does" begin
     A = [0.1 * sin(i + 3j) for i in 1:5, j in 1:4]
     B = [cos(i * j) for i in 1:5, j in 1:4]
@@ -2369,11 +2371,18 @@ end
     lazy(f, args...) = Base.Broadcast.broadcasted(f, args...)
     for bc in (lazy(*, A, lazy(exp, B)), lazy(+, lazy(*, A, v'), Ref(2.0)),
                lazy(-, lazy(*, c, transpose(v)), B), lazy(*, A, reshape(v, 1, 4)),
-               lazy(*, A, view(repeat(B, 2), 1:2:9, :)), lazy(+, buffer, v'),
-               lazy(*, A, view(buffer, :, :)))
+               lazy(*, A, view(repeat(B, 2), 1:2:9, :)), lazy(+, buffer, v'))
         expected = copy(bc)
         @test ReactiveKernels._ad_na_materialize_loop!(slot, bc) === buffer
         @test buffer == expected
+    end
+    for shared in (view(buffer, :, :), view(buffer, 5:-1:1, :))
+        bc = lazy(*, A, shared)
+        expected, before = copy(bc), copy(buffer)
+        result = ReactiveKernels._ad_na_materialize_loop!(slot, bc)
+        @test result == expected
+        @test !Base.mightalias(result, buffer)
+        @test slot[] === buffer && buffer == before
     end
     Y = [0.1 * (i + 2j - k) for i in 1:3, j in 1:4, k in 1:2]
     cube = zeros(3, 4, 2)
