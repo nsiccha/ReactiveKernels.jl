@@ -19,8 +19,9 @@ const FILE_CHOOSING_PACKAGES = ("ReactiveKernelsJAX", "ReactiveKernelsCpp", "Rea
     "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
 
 # No arguments test every package. Package names restrict the run to those
-# packages and `--exclude=<name>` removes one. After the name of one package that
-# can choose files, `test_*` arguments, `--shard=i/n` and `--stop` go to it.
+# packages, without the checks of all packages at the end, and `--exclude=<name>`
+# removes one. After the name of one package that can choose files, `test_*`
+# arguments, `--shard=i/n` and `--stop` go to it.
 # ReactiveKernelsPPL is tested in its own repository, nsiccha/ReactiveKernelsPPL.jl.
 function selection(args)
     for_files(arg) = occursin(r"^(test_|\*|--shard=|--stop$)", arg)
@@ -34,15 +35,15 @@ function selection(args)
         error("$(join(test_args, " ")) needs the name of one package: $(join(FILE_CHOOSING_PACKAGES, ", ", " or "))")
     packages = [package for package in (isempty(named) ? EXAMPLE_PACKAGES : named)
                 if package ∉ excluded]
-    (; packages, test_args)
+    (; packages, test_args, all_checks = isempty(named))
 end
 
 @testset "Example packages" begin
-    (; packages, test_args) = selection(ARGS)
+    (; packages, test_args, all_checks) = selection(ARGS)
     @testset "$package" for package in packages
         Pkg.test(package; coverage = false, test_args)
     end
     # Load all extension triggers only after the package subprocesses finish.
-    isempty(ARGS) && include("test_backend_loading.jl")
-    isempty(ARGS) && include("test_piracies.jl")
+    all_checks && include("test_backend_loading.jl")
+    all_checks && include("test_piracies.jl")
 end

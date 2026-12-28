@@ -70,6 +70,12 @@ end
         @test text !== nothing && occursin(
             "if: \${{ !inputs.part || inputs.part == 'all' || inputs.part == 'rest' }}\n", text.match)
     end
+    # The example packages take two jobs, which together leave none out. The one that names
+    # no package also runs the checks of all packages.
+    examples = match(r"(?ms)^  example-packages:\n.*?(?=^  all-tests:)", workflow)
+    @test examples !== nothing && occursin(
+        "        packages: [ReactiveKernelsDerivatives, --exclude=ReactiveKernelsDerivatives]\n", examples.match) &&
+        occursin("packages/test.jl \${{ matrix.packages }}\n", examples.match)
     # Every part of a day tests the same commit, and none cancels another.
     @test count("ref: \${{ inputs.commit }}\n", workflow) == count("uses: actions/checkout@", workflow)
     @test occursin("  group: \${{ github.workflow }}-\${{ github.ref }}-\${{ inputs.part }}\n", workflow)
