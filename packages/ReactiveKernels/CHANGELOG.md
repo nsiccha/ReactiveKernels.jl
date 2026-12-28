@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.425
+
+- **Fixed:** the text of `string(code_expr(kernel))` is Julia syntax again for a kernel that
+  writes `x'`. The program had `'` on a generated name, which Julia prints as `var"#x#op1"'`
+  and does not read back: the text gave a `ParseError`, or, as for `x' .+ y'`, another program
+  without an error. The program now calls `Base.adjoint`, which `'` stands for, and computes
+  what it did.
+- **Fixed, wrong value, without an error:** in a module that defines a `'` of its own, a kernel
+  prepared with `prepare` called Base's `adjoint` for `x'` instead of the module's function.
+
 ## 0.2.424
 
 - `prepare_nonallocating`, and the samplers and gradients prepared through it,
