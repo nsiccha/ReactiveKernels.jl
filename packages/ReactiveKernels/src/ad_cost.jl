@@ -11,6 +11,8 @@
 # lowering keeps only line nodes of the method's own file.) The whole body runs
 # in a scope `rk:(other statements)`, so code between statements (loop control,
 # branch conditions, calls whose result is not assigned) has a name too.
+# A plate loop compiled as a function of its own names the values its cells
+# compute, and its call names the array it fills (`_shared_names`).
 # Julia keeps scopes through inlining, so the frames of a sample in a plate
 # loop, a cell kernel or an inlined record name the statement the sample ran.
 # Enzyme keeps the debug locations of the instructions it differentiates, so
