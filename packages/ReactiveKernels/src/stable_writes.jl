@@ -67,11 +67,10 @@ mutable struct _RwNotes
     patterns::Vector{Tuple{Expr,Symbol}}  # `(a, b) = t` and `a::T = t`
     held::Vector{Expr}           # dotted calls that are not computed where they stand
     jumps::Bool                  # `@goto`: the order of the statements says nothing
-    params::Vector{Symbol}       # of the body
 end
-_RwNotes(params::Vector{Symbol}) = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
+_RwNotes() = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
     Dict{Symbol,Vector{_RwShared}}(), _RwWrite[], Expr[], Tuple{Int,Expr}[], Tuple{Int,Vector{Int}}[],
-    Tuple{Expr,Symbol}[], Expr[], false, params)
+    Tuple{Expr,Symbol}[], Expr[], false)
 
 const _RW_UPDATES = Tuple(Symbol(op, "=") for op in
     ("+", "-", "*", "/", "//", "\\", "^", "÷", "%", "&", "|", "⊻", "<<", ">>", ">>>"))
@@ -107,8 +106,9 @@ end
 
 _rw_jumps(ex::Expr) = ex.head === :symbolicgoto || ex.head === :macrocall && _called_name(ex.args[1]) === Symbol("@goto")
 
-# A function `f!`, but for the lowering's own that take and give back buffers
-# through a slot: those write no array that the body names.
+# A function `f!`, but for the lowering's own that take and give back buffers.
+# Where the lowering puts a call of these, the first argument is a slot, a table
+# of buffers or the place of an output, and no array that the body names.
 _rw_writer(f) = _is_writing_name(f) && !(_symbol_in(_called_name(f), _RW_SLOT_FUNCTIONS) && _rw_own(f))
 # `fill!`, `Base.fill!`, the function itself, and the name in `getfield(Base, :fill!)`.
 _rw_names_writer(x) = x isa QuoteNode ? x.value isa Symbol && _is_writing_name(x.value) :
@@ -187,7 +187,8 @@ _rw_known(n::_RwNotes, f) = f isa Symbol && f in n.bound ? nothing : _rw_resolve
 
 # Whether the value of `ex` is an array that no name reaches yet, and which. A
 # dotted call over what has no dimension gives the entry: `identity.(Ref(x))` is `x`,
-# and so is the `copy` of such a call that is not computed yet. The names that must
+# and so is the `copy` of such a call that is not computed yet, while its `deepcopy`
+# is another such call. The names that must
 # be arrays for that reason are put into `copied`.
 function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
     ex isa Number && return _RW_NEW_ARRAY
@@ -201,7 +202,9 @@ function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
         end
         f = _rw_known(n, ex.args[1])
         f === nothing && return _RW_GIVEN
-        return f === copy && !(length(ex.args) == 2 && _rw_copies_array(n, ex.args[2], copied)) ? _RW_GIVEN : _rw_makes(f)
+        (f === copy || f === deepcopy) && !(length(ex.args) == 2 && _rw_copies_array(n, ex.args[2], copied)) &&
+            return _RW_GIVEN
+        return _rw_makes(f)
     elseif _symbol_in(ex.head, (:vect, :comprehension, :typed_comprehension))
         return _RW_NEW_ARRAY
     elseif ex.head === :ref
@@ -217,19 +220,21 @@ function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
 end
 function _rw_copies_array(n::_RwNotes, ex, copied::Vector{Symbol})
     ex isa Symbol && return (push!(copied, ex); true)
-    Meta.isexpr(ex, :ref) && return _rw_slices(ex)
+    Meta.isexpr(ex, :ref) && return _rw_slices(ex) && _rw_copies_array(n, ex.args[1], copied)
     f = Meta.isexpr(ex, :call) ? _rw_known(n, ex.args[1]) : nothing
     f !== nothing && _rw_gives_array(f) || _rw_new(n, ex, copied) != _RW_GIVEN
 end
 # `x[2:3]` and `x[:, 1]`, an array whatever the entries of `x` are.
 _rw_slices(ex) =
     _any_of(i -> i === :(:) || Meta.isexpr(i, :call) && _called_name(i.args[1]) === :(:), @view ex.args[2:end])
-# Whether `name` is an array wherever the body gives it a value.
+# Whether `name` is an array wherever the body gives it a value. What a parameter
+# holds is not known: another statement can give it a dotted call that is not
+# computed yet.
 function _rw_is_array(n::_RwNotes, name::Symbol, seen::Vector{Symbol} = Symbol[])
     name in seen && return true
     push!(seen, name)
     made = get(n.made, name, _RwMade[])
-    isempty(made) && return name in n.params || _rw_resolve(name, @__MODULE__) isa AbstractArray
+    isempty(made) && return _rw_known(n, name) isa AbstractArray
     _all_of(m -> m.kind != _RW_GIVEN && _all_of(c -> _rw_is_array(n, c, seen), m.copied), made)
 end
 # The type that `x` names (`Vector` for `Vector{T}`), or `nothing`.
@@ -567,7 +572,7 @@ names that a function of the body may assign at any time, and into
 """
 function _rw_find_writes!(writes, body, params::Vector{Symbol})
     _rw_may_write(body) || return
-    n = _RwNotes(params)
+    n = _RwNotes()
     union!(n.bound, params, keys(_rw_count!(Dict{Symbol,Int}(), body)))
     _rw_note!(n, body, _RW_HELD)
     put(ex, name) = (push!(get!(() -> Symbol[], writes.found, ex)::Vector{Symbol}, name); nothing)

@@ -388,6 +388,9 @@ const WRITTEN_BETWEEN = [
         :(b = Base.broadcasted(identity, Ref(x))), :(y = copy(b)), :(y[1] = 3.0), FIN),
     "b = c = broadcasted(identity, Ref(x)); y = q[1] > 9 ? zeros(2) : copy(b)" => _block(PRE,
         :(c = Base.broadcasted(identity, Ref(x))), :(b = c), :(y = q[1] > 9 ? zeros(2) : copy(b)), :(y[1] = 3.0), FIN),
+    "d = deepcopy(broadcasted(identity, Ref(2 .* q))); x = copy(d); y = copy(d)" => _block(
+        :(d = deepcopy(Base.broadcasted(identity, Ref(2 .* q)))), :(x = copy(d)), :(e = exp.(x)), :(y = copy(d)),
+        :(y[1] = 3.0), FIN),
     "a later pass of a loop copies a broadcasted" => _block(PRE, :(b = zeros(2)),
         :(for i in 1:2; y = copy(b); y[1] = 3.0; b = Base.broadcasted(identity, Ref(x)); end), FIN),
     # The default of a parameter is computed by the call.
@@ -491,7 +494,6 @@ const NOTHING_BETWEEN = [
     "written before the definition" => _block(:(x = 2 .* q), :(y = x), :(y[1] = 3.0), :(e = exp.(x)), FIN),
     "a second name that only reads" => _block(PRE, :(y = x), :(z = zeros(2)), :(z[1] = y[1]), FIN),
     "another array written" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0), FIN),
-    "a copy of a parameter written" => _block(PRE, :(y = copy(q)), :(y[1] = 3.0), FIN),
     "a copy of a copy and of a view written" => _block(PRE, :(z = copy(x)), :(y = copy(z)), :(y[1] = 3.0),
         :(w = copy(view(x, 1:2))), :(w[1] = 3.0), :(v = copy(x[1:2])), :(v[1] = 3.0), FIN),
     "a function with a default that only reads" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0),
@@ -581,6 +583,16 @@ end
     @test _joined(rewritten((), :(z = $(Expr(:call, GlobalRef(Base, :sum), inner))), :z))
     @test _joined(rewritten((), :(z = $(Expr(:call, GlobalRef(RK, :_cell_array_broadcast), inner))), :z))
     @test _joined(rewritten((), :(z = $(Expr(:call, GlobalRef(Base.Broadcast, :materialize), inner))), :z))
+end
+
+@testset "a parameter that holds a dotted call that is not computed yet" begin
+    # Another statement gave `d` its value: both copies are the array that `d` holds.
+    body = _block(:(x = copy(d)), :(e = exp.(x)), :(y = copy(d)), :(y[1] = 3.0), FIN)
+    given(q) = Base.broadcasted(identity, Ref(2 .* q))
+    lazy = RK._stable_lazy(RK._stable_view(deepcopy(body), [:d], @__MODULE__))
+    rewritten = RK._stable_rewrites(Expr(:->, Expr(:tuple, :d), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy)), ())
+    @test Base.invokelatest(Core.eval(@__MODULE__, rewritten), given(Q)) ≈ -1.0 rtol = 1e-14
+    @test Base.invokelatest(Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, :d), body)), given(Q)) ≈ -1.0 rtol = 1e-14
 end
 
 @testset "a parameter that is named as a function of Julia" begin
