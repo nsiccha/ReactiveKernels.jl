@@ -152,6 +152,22 @@ function _ls_meets_row(b::Float64, terms)
     end
     iszero(rest)
 end
+# `b - Σ x * (hi + lo)` over the triples `terms` of finite numbers, as a pair, and
+# its error. In exact fractions, so only for a fit that `η` alone keeps from the
+# limit: its residual is near the last digits of the terms. Such a fit is right
+# only where its columns and response are the author's own numbers (`given`): one
+# rounding of theirs is as large as that residual.
+function _ls_exact_residual(b::Float64, terms)
+    rest = Rational{BigInt}(b)
+    for (x, hi, lo) in terms
+        rest -= Rational{BigInt}(x) * (Rational{BigInt}(hi) + Rational{BigInt}(lo))
+    end
+    rh = Float64(rest)
+    rl = isfinite(rh) ? Float64(rest - Rational{BigInt}(rh)) : 0.0
+    (rh, rl), 2.0^-104 * abs(rh) + 2.0^-1070
+end
+_ls_not_given() = false
+
 # The coefficients to try as an exact fit: the centre rounded, and 0 for one that
 # no row can tell from 0 (refinement leaves about 1e-60 there).
 _ls_candidate(x, column, largest) =
@@ -177,8 +193,9 @@ of their inverse squared scales) and the weighted mean response
 `rowhi[j] + rowlo[j]`. `first_group` and `last_group` bound every index value
 read, of blocks and rows (`last_group < first_group` when none is). `rss0` is
 the minimum residual sum of squares over every block and row, `rows` the bound
-row count. `exact` says that the solution meets every row of the author's own
-numbers in exact arithmetic (`_ls_proven`).
+row count. A finite `reach` says that the solution meets every row of the author's
+own numbers in exact arithmetic (`_ls_proven`), and that the magnitudes of no row's
+coefficients sum to more than it (`_ls_reach`).
 """
 struct _LSStatistics
     k::Int
@@ -199,7 +216,7 @@ struct _LSStatistics
     rss0::Float64
     rows::Int
     usable::Bool
-    exact::Bool
+    reach::Float64
 end
 
 # Statistics without kept rows: one dense block (`groups` empty) or factored
@@ -219,7 +236,7 @@ function _LSStatistics(k::Int, blocks::Int, factor::Array{Float64,3}, perm::Matr
     read = isempty(rowgroups) ? groups : vcat(groups, rowgroups)
     first_group, last_group = isempty(read) ? (1, 0) : extrema(read)
     _LSStatistics(k, blocks, factor, perm, hi, lo, groups, consecutive, first_group,
-                  last_group, rowgroups, rowcoef, rowweight, rowhi, rowlo, rss0, rows, usable, false)
+                  last_group, rowgroups, rowcoef, rowweight, rowhi, rowlo, rss0, rows, usable, Inf)
 end
 
 function _ls_unusable(k::Int, blocks::Int, groups::Vector{Int}, rows::Int)
@@ -290,10 +307,11 @@ end
 # factor stored is triangular in the columns' own order: `R_p * P'`, the
 # pivoted factor with its columns put back, is factored once more,
 # `R_p * P' = Q₀ * R₀`, so `‖R₀ * d‖ = ‖R_p * (P' * d)‖` for every `d` and the
-# evaluation reads no pivot.
+# evaluation reads no pivot. `exact_rows` computes the residual without rounding
+# (`_ls_exact_residual`).
 function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Float64},
                     lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales;
-                    original_order::Bool = false, min_rcond = 0.0)
+                    original_order::Bool = false, min_rcond = 0.0, exact_rows::Bool = false)
     n, k = size(A)
     design = scales === nothing ? A : A ./ scales
     response = scales === nothing ? b : b ./ scales
@@ -324,14 +342,16 @@ function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Floa
         lo[j, :] .= 0.0
         return (0.0, 0.0, 0.0, 0.0)
     end
+    exact_rows && !(all(isfinite, θh) && all(isfinite, θl)) && return nothing
     hi[j, :] .= θh
     lo[j, :] .= θl
     # Σ (rh + rl)², compensated.
     sh, sl = 0.0, 0.0
     left, η2 = Vector{Float64}(undef, n), _LS_SMALLEST_SQUARE
     for i in 1:n
-        rh, rl = _ls_residual(A, b, θh, θl, i)
-        η = _ls_residual_error(k, _ls_row_size(A, b, θh, i))
+        (rh, rl), η = exact_rows ?
+            _ls_exact_residual(b[i], ((A[i, c], θh[c], θl[c]) for c in 1:k)) :
+            (_ls_residual(A, b, θh, θl, i), _ls_residual_error(k, _ls_row_size(A, b, θh, i)))
         if scales !== nothing
             rh, rl, η = rh / scales[i], rl / scales[i], η / scales[i]
         end
@@ -355,16 +375,20 @@ Statistics of one block over every row: `A` is the bound design (one column
 per live scalar or vector entry, in the order the evaluation reads them), `b`
 the bound response.
 """
-function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Real}, scales = nothing)
+function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Real}, scales = nothing;
+                              given = _ls_not_given, limit::Bool = true)
     n, k = size(A)
     length(b) == n || throw(DimensionMismatch(
         "least-squares statistics: $(n) design rows, $(length(b)) responses"))
-    _ls_dense_fit(Matrix{Float64}(A), Vector{Float64}(b), scales, 0.0)
+    _ls_dense_fit(Matrix{Float64}(A), Vector{Float64}(b), scales, 0.0; given, limit)
 end
 
 # Accept an owned matrix so a design assembled from products does not need
-# another n × k copy before the QR.
-function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rcond)
+# another n × k copy before the QR. `given()` says whether `Af` and `bf` are the
+# author's own numbers; `limit = false` leaves the limit to a caller that
+# measures the fit against other rows (`_ls_mixed_settled`).
+function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rcond;
+                       given = _ls_not_given, limit::Bool = true, exact_rows::Bool = false)
     n, k = size(Af)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k &&
         _ls_finite(Af) && _ls_finite(bf)
@@ -373,11 +397,15 @@ function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rco
     perm = Matrix{Int}(undef, 1, k)
     hi = zeros(1, k)
     lo = zeros(1, k)
-    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond)
+    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond, exact_rows)
     result isa Tuple || return _ls_unusable(k, 1, Int[], n)
     sh, sl, e2, η2 = result
-    _ls_centred(() -> _ls_nearest(factor[1, :, :], lo[1, perm[1, :]]), e2, η2, sh + sl) ||
-        return _ls_unusable(k, 1, Int[], n)
+    nearest() = _ls_nearest(factor[1, :, :], lo[1, perm[1, :]])
+    if limit && !_ls_centred(nearest, e2, η2, sh + sl)
+        !exact_rows && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
+            return _ls_unusable(k, 1, Int[], n)
+        return _ls_dense_fit(Af, bf, scales, min_rcond; exact_rows = true)
+    end
     _LSStatistics(k, 1, factor, perm, hi, lo, Int[], sh + sl, n, true)
 end
 
@@ -457,7 +485,7 @@ a coefficient is computed from bound data by more than a product
 function _ls_statistics_grouped(index::AbstractVector{<:Integer},
                                 columns::Tuple{Vararg{AbstractVector{<:Real}}},
                                 b::AbstractVector{<:Real}, scales = nothing,
-                                derived::Bool = false)
+                                derived::Bool = false; given = _ls_not_given)
     n = length(b)
     k = length(columns)
     length(index) == n && all(c -> length(c) == n, columns) || throw(DimensionMismatch(
@@ -470,13 +498,14 @@ function _ls_statistics_grouped(index::AbstractVector{<:Integer},
     block_order = issorted(labels) ? eachindex(labels) : sortperm(labels)
     row_order = isempty(partition.order) ? Base.OneTo(n) : partition.order
     _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b, scales,
-                            derived)
+                            derived; given)
 end
 
 # The block loop specializes on both orderings. Contiguous groups use a
 # range of physical rows, and shuffled groups use a view of their permutation.
 function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b,
-                                 scales, derived::Bool)
+                                 scales, derived::Bool; given = _ls_not_given,
+                                 exact_rows::Bool = false)
     n, k = length(b), length(columns)
     groups = Int[labels[g] for g in block_order]
     blocks = length(groups)
@@ -500,7 +529,7 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
         end
         bj = Float64[b[i] for i in rows]
         sj = scales === nothing ? nothing : view(scales, rows)
-        result = _ls_block!(factor, perm, hi, lo, j, A, bj, sj; original_order = true)
+        result = _ls_block!(factor, perm, hi, lo, j, A, bj, sj; original_order = true, exact_rows)
         if result === :deficient
             # This group keeps its own rows; the other blocks keep their factors.
             result = _ls_distinct_rows!(rowgroups, rowcoef, rowweight, rowhi, rowlo,
@@ -517,9 +546,13 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
     keep = findall(factored)
     # Each block has coefficients of its own, so the squares of their least
     # distances add.
-    _ls_centred(e2, η2, sh + sl) do
-        norm(Float64[_ls_nearest(factor[j, :, :], lo[j, perm[j, :]]) for j in keep])
-    end || return _ls_unusable(k, blocks, groups, n)
+    nearest() = norm(Float64[_ls_nearest(factor[j, :, :], lo[j, perm[j, :]]) for j in keep])
+    if !_ls_centred(nearest, e2, η2, sh + sl)
+        !exact_rows && isempty(rowgroups) && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
+            return _ls_unusable(k, blocks, groups, n)
+        return _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b,
+                                       scales, derived; exact_rows = true)
+    end
     coef = isempty(rowcoef) ? zeros(0, k) : permutedims(reduce(hcat, rowcoef))
     _LSStatistics(k, length(keep), factor[keep, :, :], perm[keep, :], hi[keep, :], lo[keep, :],
         groups[keep], rowgroups, coef, rowweight, rowhi, rowlo, sh + sl, n, true)
@@ -835,14 +868,40 @@ _ls_held(x::Number) = _ls_float64_holds(typeof(x)) ||
     x isa Base.BitInteger && -Int64(2)^53 <= x <= Int64(2)^53
 _ls_held(x::AbstractArray) = _ls_float64_holds(eltype(x)) || all(_ls_held, x)
 _ls_held(x) = false
-@generated function _ls_distance_seen(x::_LSLocation{S}) where {S}
-    _ls_mixed(S) || return :(all(_ls_held, x.live))
-    gathered, shared = _ls_mixed_sources(first(S),
-        Expr(:tuple, (_ls_live_expr(l) for (_, l, _) in _ls_terms(S))...))
+# The largest change of a coefficient from the centre of a proven fit, `Inf` where
+# it is not computed without a loss.
+@generated function _ls_farthest(x::_LSLocation{S}) where {S}
+    grouped, _, terms, _ = S
+    sources = Expr(:tuple, (_ls_live_expr(l) for (_, l, _) in terms)...)
+    farthest = if _ls_mixed(S)
+        gathered, shared = _ls_mixed_sources(grouped, sources)
+        :(_ls_farthest_mixed(x.stats, $gathered, $shared))
+    elseif _ls_grouped(S)
+        :(_ls_farthest_grouped(x.stats, $sources))
+    else
+        :(_ls_farthest_dense(x.stats, $sources))
+    end
     quote
         live = x.live
-        all(_ls_held, live) && _ls_distance_seen(x.stats, $gathered, $shared)
+        all(_ls_held, live) ? $farthest : Inf
     end
+end
+function _ls_farthest_dense(s::_LSStatistics, sources::Tuple)
+    D = 0.0
+    for c in 1:s.k
+        D = max(D, abs(_ls_dense_entry(sources, c) - s.hi[1, c]))
+    end
+    D
+end
+function _ls_farthest_grouped(s::_LSStatistics, sources::Tuple)
+    D = 0.0
+    for j in eachindex(s.groups)
+        values = _ls_group_entries(sources, s.groups[j])
+        for c in 1:s.k
+            D = max(D, abs(_ls_tuple_entry(values, c) - s.hi[j, c]))
+        end
+    end
+    D
 end
 _ls_check_product(X::AbstractMatrix, v::AbstractVector) = size(X, 2) == length(v) ||
     throw(DimensionMismatch("matrix has $(size(X, 2)) columns, vector has length $(length(v))"))
@@ -1075,10 +1134,11 @@ function _ls_bind_product(X, response, n)
     end
     # Probing and applying an operator can round differently. Limit the
     # amplification of those differences in the fitted coefficients.
-    fit = _ls_dense_fit(A, b, nothing, 1e-3)
+    given() = _ls_probes_exact(X)
+    fit = _ls_dense_fit(A, b, nothing, 1e-3; given)
     isfinite(fit.rss0) && all(isfinite, fit.hi) && all(isfinite, fit.lo) ||
         return _ls_unusable_fit(_LSStatistics, n)
-    _ls_probes_exact(X) && _ls_meets_columns(fit) ? _ls_with_proof(fit) : fit
+    _ls_meets_columns(fit) && given() ? _ls_with_proof(fit, _ls_reach((A,))) : fit
 end
 # Whether the product of `X` with a unit vector is that column of `X`, unrounded.
 # An operator's own product can round, so its columns are not the author's numbers.
@@ -1108,12 +1168,16 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
 # rows where its columns and response are the author's numbers. Those can have
 # been rounded: `x .- m`, `y .- offset`, an `Int` above 2^53. Rows that a group
 # keeps are read in rounded arithmetic and prove nothing.
-_ls_proven(s::_LSStatistics) = s.exact
+_ls_proven(s) = isfinite(_ls_reach(s))
+_ls_reach(s::_LSStatistics) = s.reach
 _ls_meets_columns(s::_LSStatistics) = s.usable && iszero(s.rss0) && all(iszero, s.lo) &&
     isempty(s.rowgroups)
-_ls_with_proof(s::_LSStatistics) = _LSStatistics(s.k, s.blocks, s.factor, s.perm, s.hi, s.lo,
+_ls_with_proof(s::_LSStatistics, reach) = _LSStatistics(s.k, s.blocks, s.factor, s.perm, s.hi, s.lo,
     s.groups, s.consecutive, s.first_group, s.last_group, s.rowgroups, s.rowcoef, s.rowweight,
-    s.rowhi, s.rowlo, s.rss0, s.rows, s.usable, true)
+    s.rowhi, s.rowlo, s.rss0, s.rows, s.usable, reach)
+# Twice the sum of the columns' largest magnitudes: above what any row's
+# magnitudes sum to, whatever the sum here rounds.
+_ls_reach(columns::Tuple) = 2 * sum(column -> size(column, 2) * Float64(maximum(abs, column)), columns)
 
 # The author's numbers as exact fractions; `nothing` for one that is none.
 const _LS_FRACTION = Union{Base.IEEEFloat,BigFloat,Bool,Base.BitInteger,BigInt,
@@ -1173,6 +1237,27 @@ end
     end
 end
 
+# Whether the columns and the response of a fit are the author's own numbers.
+struct _LSGiven{S,R,D<:Tuple,C<:Tuple}
+    response::R
+    data::D
+    b::Vector{Float64}
+    columns::C
+end
+_LSGiven{S}(response::R, data::D, b, columns::C) where {S,R,D,C} =
+    _LSGiven{S,R,D,C}(response, data, b, columns)
+@generated function (x::_LSGiven{S})() where {S}
+    _, _, terms, offsets = S
+    checks = Any[:(_ls_column_exact(Val($(QuoteNode(c))), data, $(m == 0 ? nothing : :(data[$m])),
+                                    x.columns[$k])) for (k, (c, _, m)) in enumerate(terms)]
+    quote
+        data = x.data
+        _ls_response_exact(Val($(QuoteNode(offsets))), x.response, data, x.b) || return false
+        $((:($check || return false) for check in checks)...)
+        true
+    end
+end
+
 # Generated from `S`, so each data read is concretely typed.
 @generated function _ls_bind(::Val{S}, response, data::Tuple, scales = nothing) where {S}
     grouped, index, terms, offsets = S
@@ -1209,21 +1294,16 @@ end
         shared = Symbol[v for (i, v) in enumerate(columns) if i ∉ grouped]
         quote
             _ls_index_data(data[$index], n) || return $unusable
-            _ls_statistics_mixed(data[$index], $gathered, _ls_columns(n, $(shared...)), b, scales)
+            _ls_statistics_mixed(data[$index], $gathered, _ls_columns(n, $(shared...)), b, scales; given)
         end
     elseif _ls_grouped(S)
         quote
             _ls_index_data(data[$index], n) || return $unusable
             _ls_statistics_grouped(data[$index], ($(columns...),), b, scales,
-                $(!_all_of(term -> _ls_product_coefficient(first(term)), terms)))
+                $(!_all_of(term -> _ls_product_coefficient(first(term)), terms)); given)
         end
     else
-        :(_ls_statistics_dense(_ls_columns(n, $(columns...)), b, scales))
-    end
-    proof = Any[:(_ls_response_exact(Val($(QuoteNode(offsets))), response, data, b) || return fit)]
-    for ((c, _, m), column) in _zip(terms, columns)
-        X = m == 0 ? nothing : :(data[$m])
-        push!(proof, :(_ls_column_exact(Val($(QuoteNode(c))), data, $X, $column) || return fit))
+        :(_ls_statistics_dense(_ls_columns(n, $(columns...)), b, scales; given))
     end
     quote
         n = response isa AbstractVector ? length(response) : 0
@@ -1232,10 +1312,11 @@ end
         $(designs...)
         b = Vector{Float64}(response)
         $(body...)
+        columns = ($(columns...),)
+        given = _LSGiven{$(QuoteNode(S))}(response, data, b, columns)
         fit = $result
-        scales === nothing && _ls_meets_columns(fit) || return fit
-        $(proof...)
-        _ls_with_proof(fit)
+        scales === nothing && _ls_meets_columns(fit) && given() ?
+            _ls_with_proof(fit, _ls_reach(columns)) : fit
     end
 end
 
@@ -2535,18 +2616,20 @@ _ls_row_loop(ex::Expr) = ex.head === :for ?
 # Whether a call may use its kept sum. A sum of 0, or one too small for its
 # squares to be right, says nothing by itself. It counts where
 # - binding proved that the coefficients of the centre meet every row of the
-#   author's numbers (`_ls_proven`), so the call's sum is that of a triangle with
-#   independent columns times its distance from the centre, and is small only
-#   where that distance is;
-# - the call has not lost a part of that distance (`_ls_distance_seen`);
-# - the factor is no larger than this limit. What such a sum adds to the density
-#   is then far below its rounding, and a derivative of the factor has room.
+#   author's numbers (`_ls_proven`), so what a row leaves in a call is the sum of
+#   its coefficients times the call's changes from the centre: at most
+#   `reach * D`, with `D` the largest of those changes (`_ls_farthest`);
+# - that is at most 2^-320, and the factor at most 2^512. A row then adds less
+#   than 2^-128 to the density, and what the kept sum adds is as small: its
+#   triangles multiply the same changes.
 # The rows as written can be farther from the exact value: `X * q` with the
 # columns `[z 1 x]` adds `(z + 1) - x`, which loses a small `z`.
 const _LS_PROVEN_FACTOR = 2.0^512
+const _LS_PROVEN_ROW = 2.0^-320
 @inline _ls_sum_usable(x, partial::T, count, term::T, factor::T) where {T<:AbstractFloat} =
     _plate_square_sum_usable(partial, count, term, factor) ||
-    _ls_proven(x.stats) && isfinite(partial) && abs(factor) <= _LS_PROVEN_FACTOR && _ls_distance_seen(x)
+    _ls_proven(x.stats) && isfinite(partial) && abs(factor) <= _LS_PROVEN_FACTOR &&
+        _ls_reach(x.stats) * _ls_farthest(x) <= _LS_PROVEN_ROW
 @inline _ls_sum_usable(x, partial, count, term, factor) = false
 
 # A region (`_ls_region_program`) whose statistics' arm can refuse its sum in a

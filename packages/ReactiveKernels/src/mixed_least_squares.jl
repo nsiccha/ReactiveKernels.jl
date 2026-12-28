@@ -57,7 +57,7 @@ end
 end
 
 # `kappa[g]` with `column[i] == kappa[g] * local_column[i]` exactly on every
-# row of every group `g` (the product checked without rounding), or `nothing`.
+# row of every group `g` (`_ls_meets_row`), or `nothing`.
 # A row whose local entry is zero needs a zero entry. Row `i` is in group
 # `rowgroup[i] - first_block + 1` (`_ls_statistics_mixed`).
 function _ls_group_multiples(rowgroup::AbstractVector{<:Integer}, first_block::Int, ng::Int,
@@ -75,8 +75,7 @@ function _ls_group_multiples(rowgroup::AbstractVector{<:Integer}, first_block::I
             kappa[g] = x / l
             known[g] = true
         end
-        ph, pl = _ls_two_prod(kappa[g], l)
-        ph == x && iszero(pl) && isfinite(kappa[g]) || return nothing
+        isfinite(l) && isfinite(kappa[g]) && _ls_meets_row(x, ((l, kappa[g]),)) || return nothing
     end
     kappa
 end
@@ -95,9 +94,9 @@ function _ls_embed_dense(s::_LSStatistics, kept::Vector{Int}, k::Int)
     _LSStatistics(k, 1, factor, perm, hi, lo, Int[], s.rss0, s.rows, s.usable)
 end
 
-_ls_statistics_mixed(index, local_columns, shared_design, response, scales) =
+_ls_statistics_mixed(index, local_columns, shared_design, response, scales; given = _ls_not_given) =
     _ls_mixed_settled(_ls_mixed_fit(index, local_columns, shared_design, response, scales),
-                      index, local_columns, shared_design, response, scales)
+                      index, local_columns, shared_design, response, scales, given)
 
 function _ls_mixed_fit(index, local_column, shared_design, response, scales)
     n, k = size(shared_design)
@@ -186,7 +185,8 @@ function _ls_mixed_fit(index, local_column, shared_design, response, scales)
         end
     end
     kr = length(kept)
-    fitted = _ls_statistics_dense(view(residual, :, 1:kr), view(residual, :, kr+1), scales)
+    fitted = _ls_statistics_dense(view(residual, :, 1:kr), view(residual, :, kr+1), scales;
+                                  limit = false)
     fitted.usable || return _ls_mixed_unusable(n)
     # A shared column in the span of the grouped ones is a null direction
     # even if projecting it left a tiny, apparently full-rank residual.
@@ -351,7 +351,8 @@ function _ls_mixed_fit(index, columns::Tuple, X, b, scales)
             end
         end
     end
-    shared = _ls_statistics_dense(view(residual, :, 1:k), view(residual, :, k+1), scales)
+    shared = _ls_statistics_dense(view(residual, :, 1:k), view(residual, :, k+1), scales;
+                                  limit = false)
     shared.usable || return unusable()
     # A shared column already spanned by the local columns can leave a
     # full-rank residual at roundoff size. Use the original design's scale.
@@ -383,7 +384,7 @@ end
 # iterative refinement for overdetermined least squares problems", 2007), and
 # measured again. Data that no correction brings within the limit, and that no
 # `Float64` coefficients meet exactly, keep their rows.
-function _ls_mixed_settled(fit, index, local_columns, X, b, scales)
+function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
     fit.usable || return fit
     # `_ls_mixed_measure!` divides products by these. One that is too small
     # would not show what such a product lost below the range of `Float64`.
@@ -397,7 +398,8 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales)
     kept = true
     for pass in 0:_LS_REFINEMENTS
         rss0, size2, e2, η2 = _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α)
-        if _ls_centred(() -> _ls_mixed_nearest(fit, β), e2, η2, rss0)
+        nearest() = _ls_mixed_nearest(fit, β)
+        if _ls_centred(nearest, e2, η2, rss0)
             # The fit's own sum is that of the projected rows. Far from an exact
             # fit it is the same number to rounding, and the fit stays as it is.
             same = abs(fit.shared.rss0 - rss0) <= _LS_CENTRE_TOLERANCE * rss0
@@ -413,10 +415,16 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales)
             all(meets, eachindex(b)) &&
                 return _ls_mixed_with(fit, tuple.(θβ, 0.0), tuple.(θα, 0.0), 0.0)
         end
+        if _ls_centred(nearest, e2, 0.0, rss0) && given()
+            rss0, _, e2, η2 = _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α;
+                                                 exact_rows = true)
+            _ls_centred(nearest, e2, η2, rss0) && return _ls_mixed_with(fit, β, α, rss0)
+        end
         pass == _LS_REFINEMENTS && break
         step = _ls_mixed_fit(index, local_columns, X, left, scales)
         step.usable || break
         dβ, dα = _ls_mixed_centre(step)
+        all(d -> all(isfinite, d), dβ) && all(d -> all(isfinite, d), dα) || break
         β = map((x, d) -> _ls_dd_add(x..., d...), β, dβ)
         α = map((x, d) -> _ls_dd_add(x..., d...), α, dα)
         kept = false
@@ -452,7 +460,8 @@ _ls_shared_pivots(fit) = [fit.shared.factor[1, a, a] for a in eachindex(_ls_mixe
 # `e` comes from the products of the columns with the residual, summed as pairs:
 # with `A' * r = R' * q`, `‖q‖` is the norm of `r` in the span of `A`. The fit's
 # triangles and projections give `R` in two steps, the groups' and the shared.
-function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α)
+# `exact_rows` computes the residual without rounding (`_ls_exact_residual`).
+function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α; exact_rows::Bool = false)
     own = fill((0.0, 0.0), size(α))
     shared = fill((0.0, 0.0), length(β))
     rss0, size2, η2 = (0.0, 0.0), 0.0, _LS_SMALLEST_SQUARE
@@ -465,10 +474,16 @@ function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α)
         for a in eachindex(columns)
             r, size = _ls_less_product(r, size, Float64(columns[a][i]), α[j, a])
         end
+        η = _ls_residual_error(length(β) + length(columns), size)
+        if exact_rows
+            r, η = _ls_exact_residual(Float64(b[i]), Iterators.flatten((
+                ((Float64(X[i, c]), β[c]...) for c in eachindex(β)),
+                ((Float64(columns[a][i]), α[j, a]...) for a in eachindex(columns)))))
+        end
         left[i] = sum(r)
         rss0 = _ls_plus_product(rss0, left[i] / w, (left[i] / w, 0.0))
         size2 += (size / w)^2
-        η2 += (_ls_residual_error(length(β) + length(columns), size) / w)^2
+        η2 += (η / w)^2
         for a in eachindex(columns)
             own[j, a] = _ls_plus_product(own[j, a], Float64(columns[a][i]) / w, r ./ w)
         end
@@ -557,34 +572,43 @@ end
 
 # The proof of an exact fit (`_ls_with_proof`) is kept with the shared statistics.
 const _LSMixedFit = Union{_LSMixedStatistics,_LSMixedBlockStatistics}
-_ls_proven(s::_LSMixedFit) = s.shared.exact
+_ls_reach(s::_LSMixedFit) = s.shared.reach
 _ls_meets_columns(s::_LSMixedStatistics) = s.usable && _ls_meets_columns(s.shared) && all(iszero, s.lo)
 _ls_meets_columns(s::_LSMixedBlockStatistics) = s.usable && _ls_meets_columns(s.shared) &&
     all(iszero, s.grouped.lo) && isempty(s.grouped.rowgroups)
-_ls_with_proof(s::_LSMixedStatistics) = _LSMixedStatistics(_ls_with_proof(s.shared), s.groups,
+_ls_with_proof(s::_LSMixedStatistics, reach) = _LSMixedStatistics(_ls_with_proof(s.shared, reach), s.groups,
     s.min_group, s.max_group, s.consecutive, s.norms, s.cross, s.folded, s.projected, s.hi, s.lo,
     s.rows, s.usable)
-_ls_with_proof(s::_LSMixedBlockStatistics) =
-    _LSMixedBlockStatistics(s.grouped, _ls_with_proof(s.shared), s.cross, s.rows, s.usable)
+_ls_with_proof(s::_LSMixedBlockStatistics, reach) =
+    _LSMixedBlockStatistics(s.grouped, _ls_with_proof(s.shared, reach), s.cross, s.rows, s.usable)
 
-# Whether the distance of a call from the centre went into its sum without a
-# loss that the sum does not show. Each coefficient less its centre has a small
-# error of its own size only. A folded column is added to the group's coefficient
-# before that, and the two can cancel: `(r + 1) - 1` is 0 for a small `r`. So with
-# folded columns every group's coefficient has to be free of rounding (`TwoProd`,
-# `TwoSum`).
-_ls_distance_seen(s::_LSMixedBlockStatistics, local_sources, shared::Tuple) = true
-function _ls_distance_seen(s::_LSMixedStatistics, local_source, shared::Tuple)
-    isempty(s.folded) && return true
+# `_ls_farthest` for the shared coefficients and each group's own. A folded column
+# has the centre 0 and is a part of the group's coefficient, which the two can
+# leave small: `(r + 1) - 1`. So that sum has to be free of rounding (`TwoProd`,
+# `TwoSum`). What a tiny product lost is below the range of `Float64` and not seen.
+function _ls_farthest_mixed(s::_LSMixedStatistics, local_source, shared::Tuple)
+    D = 0.0
+    for c in s.projected
+        D = max(D, abs(_ls_dense_entry(shared, c) - s.shared.hi[1, c]))
+    end
     for g in eachindex(s.groups)
         location = local_source[s.groups[g]]
         for c in s.folded
             coefficient = _ls_dense_entry(shared, c)
-            location isa Float64 && coefficient isa Float64 || return false
+            location isa Float64 && coefficient isa Float64 || return Inf
             product, lost = _ls_two_prod(s.cross[g, c], coefficient)
             location, rest = _ls_two_sum(location, product)
-            iszero(lost) && iszero(rest) || return false
+            iszero(lost) && iszero(rest) && (abs(product) > 2.0^-900 ||
+                iszero(coefficient) || iszero(s.cross[g, c])) || return Inf
         end
+        D = max(D, abs(location - s.hi[g]))
     end
-    true
+    D
+end
+function _ls_farthest_mixed(s::_LSMixedBlockStatistics, local_sources::Tuple, shared::Tuple)
+    D = _ls_farthest_grouped(s.grouped, local_sources)
+    for c in 1:s.shared.k
+        D = max(D, abs(_ls_dense_entry(shared, c) - s.shared.hi[1, c]))
+    end
+    D
 end

@@ -363,6 +363,14 @@ end
     end
     total::Float64 = sum(cells)
 end
+@kernel exact_multiples(q::V, r::V, s::Float64, y::V, X::M, l::V, g::Vector{Int}) = begin
+    eta::V = X * q
+    mu = eta .+ r[g] .* l
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
 # Whole numbers as coefficients: their products are exact in `Int`, and the offset makes the mean `Float64`.
 @kernel exact_whole(q::Vector{Int}, s::Float64, y::V, X::Matrix{Int}, o::V) = begin
     mu = (X * q) .+ o
@@ -438,6 +446,23 @@ end
             loses || @test error_of(f(live..., s), reference(exact, y, s)) <= 1e-11
         end
         kernel === exact_branch && @test f(live..., -1.0) == -Inf
+        # Responses rounded once, a quarter higher: `tiny + 1/4` is 1/4. What a row leaves is then
+        # near the last digits of its terms, and only its exact value shows that the fit is right.
+        higher(x) = [x[1], x[2] + 0.25, x[3]]
+        up(x) = (x = copy(x); x[end] = nextfloat(x[end]); x)
+        quarter = length(live) == 1 ? (higher(live[1]),) : (live[1], live[2] .+ 0.25, live[3])
+        rounded = Float64.(big.(tiny) .+ (1.25 .- x5))
+        bound = (; y = rounded, data...)
+        f = prepare(kernel; bound)
+        rows = prepare(kernel; bound, bound_statistics = false)
+        fit = only(kept_fits(f))
+        @test fit.usable && !RK._ls_proven(fit)
+        beside = length(live) == 1 ? (up(quarter[1]),) : (quarter[1], quarter[2], nextfloat.(quarter[3]))
+        for (at, slope) in ((quarter, -big(1)), (beside, big(nextfloat(-1.0)))), s in (0.7, 2.0^-60, 1e-30)
+            right = reference(i -> big(tiny[i]) + 5//4 + slope * big(x5[i]), rounded, s)
+            @test error_of(f(at..., s), right) <= 1e-11
+            at === quarter && s < 1e-10 && @test error_of(rows(at..., s), right) > 1e-4
+        end
     end
     # Beside the centre the squares can be too small for `Float64`: one step, signed zeros,
     # a square below the range, one in its subnormal part and one inside it.
@@ -513,6 +538,12 @@ end
         for (k, y, q) in ((f, meet, -0.5), (h, far, -1.0), (again, meet, -0.5), (f, meet, -0.5), (h, far, -1.0))
             @test error_of(k(fill(q, 11), s), reference(i -> big(q) + 1, y, s)) <= 1e-11
         end
+        # `y - o` rounds away what the rows leave: such a fit is not measured again.
+        rounded, o = Float64.(big.(tiny) .+ (1.25 .- x5)), fill(2.0^-70, N)
+        f = prepare(exact_offset; bound = (; y = rounded, grouped..., o))
+        rows = prepare(exact_offset; bound = (; y = rounded, grouped..., o), bound_statistics = false)
+        @test !only(kept_fits(f)).usable
+        @test f(o11, 1.25 .* o11, -o11, 1e-30) == rows(o11, 1.25 .* o11, -o11, 1e-30)
         # An operator's own products can round.
         f = prepare(exact_design; bound = (; y, X = ExactOperator(X3)))
         fit = only(kept_fits(f))
@@ -536,6 +567,11 @@ end
         live = ([1.0, 0.75, -1.0], fill(0.25, 11))
         @test error_of(f(live..., 1e-30), reference(exact, y, 1e-30)) <= 1e-11
         @test error_of(rows(live..., 1e-30), reference(exact, y, 1e-30)) > 1e-4
+        # `h / 1.25` rounds to `h`, and `h * 1.25` to `h`: no multiple of the group's own column.
+        h, l = nextfloat(0.0), fill(1.25, N)
+        f = prepare(exact_multiples; bound = (; y = zeros(N), X = [fill(h, N) x5], l, g = g4))
+        at = ([2.0^1023, 0.0], fill(-2.0^-51, 11))
+        @test error_of(f(at..., 2.0^-53), reference(i -> big(h) * big(2.0)^1023 - big(2.0^-51) * 5 // 4, zeros(N), 2.0^-53)) <= 1e-11
         # `2^53 + 1` is no `Float64`: less a centre of `2^53` it would be 0.
         t, k = 2^53, mod1.(1:N, 2)
         y2 = Float64.(t .* (k .- 1))
