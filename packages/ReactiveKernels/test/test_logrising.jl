@@ -202,4 +202,20 @@ end
     @test !ReactiveKernels._logrising_stirling_domain(Inf, -1.0)
 end
 
+@testset "a shape that is a whole number" begin
+    # A product of the factors, or `a + m`, does not fit into the shape's own type.
+    for (a, m) in ((1000, 20), (1000, 32), (12, 30), (100000, 33), (Int8(100), Int8(30)), (Int16(200), Int16(32700)),
+            (Int16(30000), Int16(5000)), (Int32(2_000_000_000), Int32(200_000_000)), (UInt32(10), 20),
+            (UInt64(1000), -3), (3000//1, -5//2), (3000//1, 5), (true, 3))
+        value, slope, in_count = @inferred both_cut(a, m)
+        @test (value, slope, in_count) === both_cut(Float64(a), m)
+        expected, expected_slope = reference(a, m)
+        @test (@inferred rising(a, m)) === value
+        @test value ≈ expected rtol = 2e-13
+        @test slope ≈ expected_slope rtol = 2e-12
+        @test in_count ≈ Float64(SpecialFunctions.digamma(big(a) + big(m))) rtol = 2e-13
+    end
+    @test ReactiveKernels._logrising_value(big(1000), 32) isa BigFloat
+end
+
 end

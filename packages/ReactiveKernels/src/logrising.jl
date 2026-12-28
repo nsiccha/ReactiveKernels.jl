@@ -218,7 +218,10 @@ end
 
 # The product reads `count`, zero off its domain, so an evaluation of both
 # arms (a vectorized backend's select) multiplies no factor out of range.
-@_record_source @inline function _logrising_value(a, m)
+# A shape that is a whole number becomes a float first: a product of its factors,
+# or `a + m` in a narrow type, does not fit into the shape's own type.
+@_record_source @inline function _logrising_value(shape, m)
+    a = float(shape)
     product = _logrising_multiply_domain(a, m)
     count = product ? m : zero(m)
     rising = first(_logrising_product(a, count, false))
@@ -229,7 +232,8 @@ end
 
 # Keep the gamma partial outside the primal's reachable call graph. Backends
 # that emit only values need not translate an unused digamma calculation.
-@_record_source @inline function _logrising_joint(a, m)
+@_record_source @inline function _logrising_joint(shape, m)
+    a = float(shape)
     product = _logrising_multiply_domain(a, m)
     count = product ? m : zero(m)
     rising = _logrising_product(a, count, true)
@@ -238,8 +242,8 @@ end
             _logrising_stirling(a, m, true) : _logrising_gamma_difference(a, m)))
 end
 
-# Shapes retain their arithmetic type (including Float32's shorter product
-# chunks), while counts may be integral or real. Only the published values
+# Shapes that are floats retain their arithmetic type (including Float32's shorter
+# product chunks), while counts may be integral or real. Only the published values
 # and partials convert to Float64; input declarations must not reject counts.
 @kernel _rk_logrising_graph(a::Real, m::Real) = begin
     y::Float64 = _logrising_value(a, m)
