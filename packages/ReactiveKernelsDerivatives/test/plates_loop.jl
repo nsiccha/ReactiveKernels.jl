@@ -436,6 +436,46 @@ end
     end
     lp::Float64 = sum(cells)
 end
+# Every array of the loop has an entry for each row, and one check in front of it says so.
+@kernel own_entries(q::V, y::V) = begin
+    cells = plate(q, y) do qi, yi
+        yi > 0 ? log(yi) * qi : qi^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel three_arrays(q::V, y::V, s::V) = begin
+    m::V = q .* 2.0
+    cells = plate(m, y, s) do mi, yi, si
+        si > 0 ? -((yi - mi) / si)^2 / 2 - log(si) : 0.0
+    end
+    lp::Float64 = sum(cells)
+end
+# In these a row has a check of its own: a slope or an entry at a position that is looked up, also of an
+# array that has a slope at the row's position, an entry of an array beside the rows, and one of a matrix.
+@kernel looked_up(q::V, y::V, g::Vector{Int}) = begin
+    cells = plate(y, g) do yi, gi
+        yi > 0 ? log(yi) * q[gi] : q[gi]^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel both_ways(q::V, y::V, g::Vector{Int}) = begin
+    cells = plate(q, y, g) do qi, yi, gi
+        yi > 0 ? log(yi) * qi : q[gi]^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel beside_the_rows(q::V, y::V, w::V) = begin
+    cells = plate(eachindex(y), y) do i, yi
+        yi > 0 ? w[i] * q[1] * yi : q[2]^2 * yi
+    end
+    lp::Float64 = sum(cells)
+end
+@kernel of_a_matrix(q::V, y::V, X::M) = begin
+    cells = plate(eachindex(y), y) do i, yi
+        yi > 0 ? X[i, 1] * q[1] * yi : q[2]^2 * X[i, 2]
+    end
+    lp::Float64 = sum(cells)
+end
 # These throw where the kernel does.
 @kernel unread_check(q::V, y::V) = begin
     cells = plate(y) do yi
@@ -690,6 +730,52 @@ end # module
     # One array for the gradient, however many groups there are, and none for the cells.
     source = join((string(r.source) for r in plan(gradient(L.ragged)).recipes), "\n")
     @test count("zeros(", source) == 1
+end
+# A loop of which every array has an entry for each row asks for that once, in front, and runs
+# several rows at a time. Any other loop keeps the check in its rows, and runs them one by one.
+const AT_ONCE = (own_entries = n -> (toy(n, 0.4), toy(n, 0.7)), three_arrays = n -> (toy(n, 0.4), toy(n, 0.7), 0.5 .+ toy(n, 0.1) .^ 2))
+const ONE_BY_ONE = (looked_up = n -> (toy(3, 0.4), toy(n, 0.7), [mod1(i, 3) for i in 1:n]),
+    both_ways = n -> (toy(n, 0.4), toy(n, 0.7), [mod1(i, min(n, 3)) for i in 1:n]),
+    beside_the_rows = n -> (toy(2, 0.3), toy(n, 0.7), toy(n, 0.2)), of_a_matrix = n -> (toy(2, 0.3), toy(n, 0.7), [toy(n, 0.2) toy(n, 0.9)]))
+@testset "rows at once: $name" for (name, args_of) in pairs(merge(AT_ONCE, ONE_BY_ONE))
+    kernel, at_once = getglobal(LoopedPlates, name), haskey(AT_ONCE, name)
+    text = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
+    names(call) = Set(m[1] for m in eachmatch(call, text))
+    @test all(occursin(call, text) == at_once for call in ("passes_of(", "entry_at(", "add_entry!(", "simdloop"))
+    # Without a check are only entries of arrays that the one in front has asked, and it asks the slopes too.
+    unasked, in_front = names(r"(?:entry_at|add_entry!|set_entry!)\((\w+), "), join(m[1] for m in eachmatch(r"for \w+ = 1:(.*)", text))
+    @test all(x -> occursin(", $x)", in_front), unasked) && any(contains("_bar"), unasked) == at_once
+    # JAX sees which array a call changes by the name that takes what it hands back.
+    @test names(r"add_entry!\((\w+), ") == names(r"(\w+) = \S*add_entry!\(")
+    for n in (1, 7, 1000)
+        check(kernel, args_of(n)...; name = "$name, $n rows")
+    end
+end
+# An array too short or too long is an error in front of the first row, as it is in the kernel. The kernel
+# stretches one of a single entry over all rows, which the gradient refuses with the same error.
+@testset "rows at once, other lengths: $name" for (name, args_of) in pairs(AT_ONCE)
+    kernel, args = getglobal(LoopedPlates, name), args_of(7)
+    failure(f, args) = try f(args...); "" catch e; string(typeof(e), ": ", sprint(showerror, e)) end
+    plain, fixed = prepare(gradient(kernel)), prepare_nonallocating(gradient(kernel), args...)
+    for k in eachindex(args), n in (0, 1, 6, 8, 700)
+        others = Base.setindex(args, args_of(n)[k], k)
+        @test n == 1 || startswith(failure(prepare(kernel; want = :lp), others), "DimensionMismatch")
+        @test failure(plain, others) == failure(fixed, others) == "DimensionMismatch: DimensionMismatch: the sequences have different lengths"
+        @test fixed(args...)[2] ≈ plain(args...)[2]
+    end
+end
+# The array of slopes is made as long as the rows are. Were it not, the check in front would say so
+# before the first write: here the source makes it by one entry too short, and too long.
+@testset "rows at once, another number of slopes: $more" for more in (-1, 1)
+    source = only(r.source for r in plan(gradient(LoopedPlates.own_entries)).recipes if occursin("passes_of(", string(r.source)))
+    made(x) = x
+    made(x::Expr) = Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Base, :length) && length(x.args) == 2 && x.args[2] === :q ? Expr(:call, +, x, more) : Expr(x.head, map(made, x.args)...)
+    zeroed(x) = x
+    zeroed(x::Expr) = Meta.isexpr(x, :call) && x.args[1] == GlobalRef(Base, :zeros) ? made(x) : Expr(x.head, map(zeroed, x.args)...)
+    run(body) = Base.invokelatest(Core.eval(ReactiveKernelsDerivatives, Expr(:->, :((q, y)), body)), toy(7, 0.4), toy(7, 0.7))
+    @test string(zeroed(source)) != string(source)
+    @test last(run(source)) ≈ last(prepare(gradient(LoopedPlates.own_entries))(toy(7, 0.4), toy(7, 0.7)))
+    @test_throws DimensionMismatch run(zeroed(source))
 end
 @testset "`exp` of a number, $T" for (T, kernel, points) in (
         (Float64, LoopedPlates.exponentials, [709.0, 709.78, 710.0, -708.5, -740.0, -745.0, -746.0, Inf, -Inf, NaN, 0.0, -0.0]),
