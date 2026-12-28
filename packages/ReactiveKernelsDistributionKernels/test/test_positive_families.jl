@@ -44,6 +44,21 @@ end
     @test shapes(0.0, 1.0, 2.0) == log(2.0)
     @test linked(0.0, 0.0, 2.0) == linked(1.0, 0.0, 2.0) == 0.0
     @test shapes(0.0, -1.0, 2.0) === shapes(1.0, 1.0, NaN) === -Inf
+    # Infinite log odds leave a shape of zero and NaN ones no shape.
+    @testset "log odds $logit_mu" for logit_mu in (Inf, -Inf, NaN), precision in (1e-310, 1.0, 2.0), x in points
+        @test linked(x, logit_mu, precision) === -Inf
+    end
+    # Finite log odds leave two positive shapes, also where one rounds to zero.
+    for (logit_mu, near, far) in ((1000.0, 1.0, 0.0), (-1000.0, 0.0, 1.0))
+        @test linked(near, logit_mu, 2.0) === linked(near, logit_mu, 1.0) === Inf
+        @test linked(far, logit_mu, 2.0) === -Inf
+        @test linked(far, logit_mu, 1.0) ≈ linked(0.25, logit_mu, 1.0) + (logit_mu > 0 ? log1p(-0.25) : log(0.25)) rtol = 1e-12
+    end
+    from_mean = prepare(S.beta.logpdf; have = (:x, :mu, :precision), want = :logpdf)
+    for x in (0.0, 0.25, 1.0)
+        @test from_mean(x, 0.0, 2.0) === from_mean(x, 1.0, 2.0) === from_mean(x, NaN, 2.0) === -Inf
+        @test from_mean(x, 0.5, 2.0) == 0.0
+    end
 end
 
 @testset "owned families: densities, probability tails and ordinary Reverse" begin

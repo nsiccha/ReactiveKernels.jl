@@ -1357,9 +1357,11 @@ ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
 # regularized incomplete beta I_x(a, b); `quantile` its inverse.
 @kernel _beta_linked_logpdf(x::Float64, logit_mu::Float64, precision::Float64) = begin
     inside::Bool = 0 <= x && x <= 1
-    log_x::Float64 = inside && x > 0 ? log(x) : 0.0
-    log1m_x::Float64 = inside && x < 1 ? log1p(-x) : 0.0
-    value::Float64 = if inside && precision > 0
+    log_x::Float64 = 0 < x && x < 1 ? log(x) : 0.0
+    log1m_x::Float64 = 0 < x && x < 1 ? log1p(-x) : 0.0
+    # Infinite log odds leave a shape of zero, and NaN log odds no shape. Finite
+    # ones leave two positive shapes, also where one is too small for a Float64.
+    value::Float64 = if inside && precision > 0 && -Inf < logit_mu && logit_mu < Inf
         shapes = _beta_logit_shapes(logit_mu, precision)
         linked_a = shapes[1]
         linked_b = shapes[2]
@@ -1372,15 +1374,17 @@ ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
         else
             -logbeta(linked_a, linked_b)
         end
-        # At an end the power is infinite or zero, and 1 where its shape is one.
-        # Its logarithm is taken there, so no other observation meets log(0).
-        # An equality as the condition would let the compiler read x as the
-        # constant 1 in that arm, and the slope by x would be lost.
-        power = x > 0 ? (linked_a - 1) * log_x :
-            (linked_a == 1 ? 0.0 : (linked_a - 1) * log(x))
-        complement_power = x < 1 ? (linked_b - 1) * log1m_x :
-            (linked_b == 1 ? 0.0 : (linked_b - 1) * log1p(-x))
-        power + complement_power + normalization
+        if 0 < x && x < 1
+            (linked_a - 1) * log_x + (linked_b - 1) * log1m_x + normalization
+        else
+            # At an end one power is infinite or zero, and 1 where its shape is
+            # one. The logarithms are taken here, so no other x meets log(0).
+            # With the equality `x == 1` as the condition, Enzyme's slope by x had
+            # no part from this arm.
+            power = x <= 0 && linked_a == 1 ? 0.0 : (linked_a - 1) * log(x)
+            complement_power = x >= 1 && linked_b == 1 ? 0.0 : (linked_b - 1) * log1p(-x)
+            power + complement_power + normalization
+        end
     else
         -Inf
     end
@@ -1423,10 +1427,11 @@ import LogExpFunctions
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
         # An end is in the support: `0 * log(0)` is 0 where its shape is one.
-        # `x <= 0` and not `x == 0`: see `_beta_linked_logpdf`.
+        # No equality on x is a condition: see `_beta_linked_logpdf`.
         @recipe value::Float64 = a > 0 && b > 0 && 0 <= x && x <= 1 ?
-            (x <= 0 && a == 1 ? 0.0 : a_minus_one * log(x)) +
-            (x >= 1 && b == 1 ? 0.0 : b_minus_one * log1p(-x)) - logbeta(a, b) : -Inf
+            (0 < x && x < 1 ? a_minus_one * log(x) + b_minus_one * log1p(-x) :
+             (x <= 0 && a == 1 ? 0.0 : a_minus_one * log(x)) +
+             (x >= 1 && b == 1 ? 0.0 : b_minus_one * log1p(-x))) - logbeta(a, b) : -Inf
         value
     end
     cdf(x::Float64)::Float64 =

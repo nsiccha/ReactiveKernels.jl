@@ -7,6 +7,10 @@
   there: finite where the shape on that side is 1, so `beta(1, b)` has
   `log(b)` at 0, and `Inf` where that shape is below 1. The density at every
   other `x` is what it was.
+- **Fixed:** `beta(; logit_mu = NaN, precision).logpdf(x)` was `NaN` inside the
+  interval. It is `-Inf`, as for shapes that are `NaN`.
+- **Changed:** with an infinite shape the density at 0 and 1 was `-Inf`, and
+  `NaN` everywhere between. It is `NaN` at the ends too, as in Distributions.
 
 ## 0.1.56
 

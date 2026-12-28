@@ -77,6 +77,7 @@ const FILES = [
     "test_cpp_cdfs.jl",
     "test_cpp_link_scale_laws.jl",
     "test_beta_binomial_jax.jl",
+    "test_beta_ends_exported.jl",
 ]
 
 let options = RunFiles.options(ARGS), chosen = RunFiles.shard(RunFiles.choose(ARGS, FILES; dir = @__DIR__), options.shard)
