@@ -1175,8 +1175,8 @@ end
     total::Float32 = sum(cells)
 end
 @testset "wgsl_source: a power beside another part, with a factor that the rows share" begin
-    # In the second the squares of `y` are below the smallest normal number of 32 bits, and in the third above the
-    # largest. The last has a row of zero, which is no reason to compute each row by itself.
+    # In the second the first square of `y` is below the smallest normal number of 32 bits, and in the third both are
+    # above the largest. The last has a row of zero, which is no reason to compute each row by itself.
     for (y, x, b, c) in (([0.3, -1.2], [0.5, 0.1], 0.7, 1.3), ([1.0e-19, 1.6e-19], [0.5, 0.0], 1.0e-19, 1.3),
                          ([1.0e20, 2.0e20], [1.0, 1.0], 1.0e20, 0.5), ([0.0, -1.2], [0.5, 0.1], 0.7, 1.3)),
             (kernel, T, pairs) in ((wgsl_power_beside, Float64, false), (wgsl_power_beside, Float64, true), (wgsl_power_beside_32, Float32, false))
