@@ -35,7 +35,7 @@ are recorded in the git history only.
 - A cell in which a square stands beside the entry is still taken apart if it would otherwise divide
   or call a function for what all cells share, as in the LogNormal density
   `-0.5 * ((log_y - m) / b)^2 - log(b) - log_y`. With an `m` for each row its code is
-  what it was. With one `m` for all rows it takes as long as before, and its last digit can change.
+  what it was. With one `m` for all rows the generated code changes, and the last digit can change.
 
 ## 0.2.410
 
