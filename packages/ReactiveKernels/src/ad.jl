@@ -2055,13 +2055,17 @@ end
 # An exemplar run: one evaluation of a non-allocating kernel for what its steps
 # leave in their slots. Preparation and a table renewal (`_ad_renew_table!`)
 # read the types, shapes and folded values from there. No later call enters this
-# code, so it is compiled for little compile time, not for speed:
+# code, so it is made for little compile time, not for speed:
 #
-# - At a lower optimization level. Julia takes the level from the module that
-#   defines the compiled code, which is this one because the kernel's body is
-#   inlined into `run`. The kernel itself is compiled as usual when it is called.
-# - Without the code that refills an existing buffer. The kernel's own driver
-#   compiles that beside the first evaluation of every step (`cache_apply`).
+# - The interpreter runs the kernel's body (`_once_program`).
+# - The body holds only the steps that fill a slot or that one of those reads
+#   (`_ad_slot_statements!`). The kernel's value is not asked for: the sums of a
+#   log density, say, run and compile no code here.
+# - `fresh!` compiles each step without the code that refills an existing buffer,
+#   which the kernel's own driver compiles beside the first evaluation
+#   (`cache_apply`), and at a lower optimization level. Julia takes the level from
+#   the module that defines the compiled code. The kernel itself is compiled as
+#   usual when it is called.
 #
 # Every step stores a new result in its slot, whatever the slot held. A plate
 # keeps the kernel's own driver: its slot holds the storage its cells run in,
@@ -2091,6 +2095,17 @@ end
     slot[] = op($(_operand_fields(args)...))
 end
 
+# A step of an interpreted body. One method, compiled once, enters `fresh!`,
+# which is compiled when the step is reached: the arm of a choice the exemplar
+# does not take compiles nothing.
+Base.@nospecializeinfer @noinline step!(
+        @nospecialize(driver::Driver), @nospecialize(slot::Base.RefValue),
+        @nospecialize(op), @nospecialize(args...)) =
+    op isa _AuthoredPlateOp ? getfield(driver, :cache_apply)(slot, op, args...) :
+    fresh!(slot, op, args)
+
+# The rest is for a compiled body.
+#
 # Compiling both arms of a choice otherwise compiles the array loops of
 # fresh! even for steps the exemplar never reaches. Let inference see the
 # result type, but share the call site so fresh! compiles on first use.
@@ -2110,48 +2125,111 @@ end
 
 # Instrument the sizing body in one pass. Keep the kernel's own function
 # when no call changes, and leave the shared program and its guards intact.
+# `enter` names the method of `_ADExemplarRun` that a step calls instead of the
+# driver: `:step!` in an interpreted body, but not in its loops, which are
+# compiled, and `:branch!` in a choice of compiled code.
 Base.@nospecializeinfer function _ad_exemplar_expr!(
-        calls::Vector{Vector{Any}}, @nospecialize(node), conditional::Bool = false)
+        calls::Vector{Vector{Any}}, @nospecialize(node), enter::Union{Nothing,Symbol})
     node isa Expr && node.head !== :quote || return node
     call = node.head === :(=) ? node.args[2] : node
     if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
         return _pr_noting_plate!(calls, node, call)
     end
+    enter === :step! && node.head in (:for, :while) && (enter = nothing)
     choice = node.head === :if || node.head === :elseif ||
              node.head === :&& || node.head === :||
     args = node.args
     for (i, arg) in enumerate(node.args)
-        changed = _ad_exemplar_expr!(calls, arg, conditional || (choice && i > 1))
+        changed = _ad_exemplar_expr!(calls, arg, choice && i > 1 ? something(enter, :branch!) : enter)
         changed === arg && continue
         args === node.args && (args = copy(args))
         args[i] = changed
     end
-    if conditional && node.head === :call && first(args) === _CACHE_APPLY_ARG
-        return Expr(:call, GlobalRef(_ADExemplarRun, :branch!), args...)
+    if enter !== nothing && node.head === :call && first(args) === _CACHE_APPLY_ARG
+        return Expr(:call, GlobalRef(_ADExemplarRun, enter), args...)
     end
     args === node.args ? node : Expr(node.head, args...)
 end
 
-# The body every exemplar run of a kernel evaluates: the kernel's own, with a
-# note of its operands before each plate call where a run asks for them. The
-# runs that do not ask, a table renewal's among them, evaluate the same body,
-# so that preparation compiles it for them. The kernel's plates are compiled
-# as the kernel compiles them, and shared with it.
+# The statements of `node` a sizing run needs, or `nothing`: those that reach a
+# slot or may store into an array, those that assign a name such a statement
+# reads, and those that assign none, such as a check of the arguments. `read`
+# collects the names read by the statements after `node`, and `slots` holds the
+# names of the slots. A name a statement assigns may be assigned before it as
+# well, so it stays in `read`.
+_ad_slot_statements!(read::Set{Symbol}, node, slots::Set{Symbol}) = nothing
+function _ad_slot_statements!(read::Set{Symbol}, node::Expr, slots::Set{Symbol})
+    if node.head === :block
+        kept = Any[]
+        for arg in Iterators.reverse(node.args)
+            statement = _ad_slot_statements!(read, arg, slots)
+            statement === nothing || push!(kept, statement)
+        end
+        return isempty(kept) ? nothing : Expr(:block, reverse!(kept)...)
+    end
+    if node.head in (:if, :elseif) && !_ad_fills(node.args[1], slots)
+        arms = Any[_ad_slot_statements!(read, arm, slots) for arm in node.args[2:end]]
+        all(isnothing, arms) && return nothing
+        _program_each_symbol(name -> push!(read, name), node.args[1])
+        return Expr(node.head, node.args[1], Any[something(arm, Expr(:block)) for arm in arms]...)
+    end
+    if node.head in (:return, :(=)) && !_ad_fills(node, slots)
+        node.head === :return && return nothing
+        isdisjoint(_program_bound!(Set{Symbol}(), node), read) && return nothing
+    end
+    _program_each_symbol(name -> push!(read, name), node; declarations = false)
+    node
+end
+
+# Whether `node` reaches one of `slots` or may store into an array, in a plate
+# as well.
+_ad_fills(node, slots::Set{Symbol}) =
+    _nonalloc_has_store(node) || _ad_reaches_slot(node, slots)
+_ad_reaches_slot(node, slots::Set{Symbol}) = false
+_ad_reaches_slot(name::Symbol, slots::Set{Symbol}) = name in slots
+_ad_reaches_slot(program::_PlateProgram, slots::Set{Symbol}) =
+    _ad_fills(program.ast.args[2], slots)
+_ad_reaches_slot(node::Expr, slots::Set{Symbol}) =
+    node.head !== :quote && any(arg -> _ad_reaches_slot(arg, slots), node.args)
+
+# `ast` without the statements only its value needs.
+function _ad_sizing_program(ast::Expr)
+    ast = _loops_apart(ast)
+    slots = Set{Symbol}((_CACHES_ARG, _CACHE_APPLY_ARG))
+    for statement in ast.args[2].args      # the lanes
+        Meta.isexpr(statement, :(=), 2) && _cache_slot(statement.args[2]) !== nothing &&
+            _program_bound_target!(slots, statement.args[1])
+    end
+    body = _ad_slot_statements!(Set{Symbol}(), ast.args[2], slots)
+    Expr(ast.head, ast.args[1], something(body, Expr(:block)))
+end
+
+# The body every exemplar run of a kernel evaluates: the kernel's own steps for
+# its slots, with a note of its operands before each plate call where a run asks
+# for them. The runs that do not ask, a table renewal's among them, evaluate the
+# same body. The kernel's plates are compiled as the kernel compiles them, and
+# shared with it. A kernel whose code a package image keeps (`_compiles_here`),
+# or whose body holds a loop that cannot leave it, has it compiled (`compiled`).
 struct _ADExemplarBody
     f::Any
     calls::Vector{Vector{Any}}   # the operand expressions of each plate call
+    compiled::Bool
 end
 Base.@nospecializeinfer function _ad_exemplar_body(@nospecialize(kernel::NonAllocatingKernel))
     ast = getfield(kernel, :ast)::Expr
     programs = _ad_na_programs(ast)
     @lock programs.lock begin
         programs.exemplar === nothing || return programs.exemplar::_ADExemplarBody
-        f, calls = getfield(kernel, :f), Vector{Any}[]
-        if f isa RuntimeGeneratedFunction
-            body = _ad_exemplar_expr!(calls, ast)
+        f, calls, once = getfield(kernel, :f), Vector{Any}[], nothing
+        if _compiles_here(f)
+            body = _ad_sizing_program(_ad_exemplar_expr!(calls, ast, :step!))
+            once = _once_program(_nonallocating_body(body))
+        end
+        if once === nothing && f isa RuntimeGeneratedFunction
+            body = _ad_exemplar_expr!(empty!(calls), ast, nothing)
             body === ast || (f = compile(_nonallocating_body(body)))
         end
-        programs.exemplar = _ADExemplarBody(f, calls)
+        programs.exemplar = _ADExemplarBody(something(once, f), calls, once === nothing)
     end
 end
 
@@ -2168,7 +2246,7 @@ Base.@nospecializeinfer function _ad_exemplar_run!(
     entries = (getfield(kernel, :constants), getfield(kernel, :callables),
                getfield(kernel, :caches), driver)
     tables = _kernel_new_instance(_NonallocTables{map(typeof, entries)...}, entries)
-    _ADExemplarRun.run(body.f, tables, args)
+    body.compiled ? _ADExemplarRun.run(body.f, tables, args) : _run_once(body.f, tables, args...)
     nothing
 end
 
@@ -2181,7 +2259,8 @@ end
 # reach holds a result of the exemplars, and a step that threw stored nothing.
 # Values and gradients are therefore those of a full seeding; only the
 # unreached steps' buffer reuse is lost, and the warning names the error and
-# that cost. An interrupt is not the program's error: it is rethrown.
+# that cost. What only the value needs is not evaluated, so a throw there costs
+# nothing and does not warn. An interrupt is not the program's error: it is rethrown.
 # Returns what the program threw, as `Some(error)`, or `nothing`.
 Base.@nospecializeinfer function _ad_na_seed!(@nospecialize(kernel::NonAllocatingKernel),
                                               @nospecialize(exemplars::Tuple), record = nothing)
@@ -4117,11 +4196,12 @@ hidden `DifferentiationInterface.Constant` contexts, as for a dataflow kernel,
 so the differentiated callable carries no bound data and ordinary reverse-mode
 `AutoEnzyme` needs no function annotation.
 
-The seeding call evaluates the program at the exemplar arguments, so their
-values decide which operations the gradient gives a reusable buffer: those
-that call reaches, which excludes a branch it does not take. The exemplar
+The seeding call evaluates the program's operations with a buffer, and what
+those read, at the exemplar arguments. Their values therefore decide which
+operations the gradient gives a reusable buffer: those that call reaches, which
+excludes a branch it does not take. The exemplar
 must allow evaluation when retaining outputs, to establish their types.
-Otherwise, if the program throws there
+Otherwise, if one of these operations throws there
 (an ODE that does not integrate at the exemplar, a domain error), preparation
 warns, naming the error, and continues: the operations that call did not
 reach allocate on every gradient call, as an untaken branch's do, and values

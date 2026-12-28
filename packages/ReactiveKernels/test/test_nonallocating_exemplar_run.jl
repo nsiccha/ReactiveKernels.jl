@@ -3,9 +3,10 @@ import Enzyme
 
 # `prepare_ad` evaluates a non-allocating kernel once at its exemplars and reads
 # the types, sizes and folded values its steps leave in their slots
-# (`_ad_exemplar_run!`). That evaluation is compiled apart from the kernel's own
-# calls. It has to leave exactly what a first call leaves, and it must not
-# compile a step's refill of an existing buffer, which only a later call needs.
+# (`_ad_exemplar_run!`). The interpreter runs the steps that fill a slot, and
+# what it calls is compiled apart from the kernel's own calls. The run has to
+# leave exactly what a first call leaves, and it must not compile a step's refill
+# of an existing buffer, which only a later call needs.
 module ExemplarRunFixture
 using ReactiveKernels, LinearAlgebra
 shifted(x, s) = x .+ s
@@ -55,6 +56,24 @@ end
     b = log.(a)
     total::Float64 = sum(b .* a)
 end
+# A loop whose steps fill slots, and one that only the value needs.
+@kernel scanned(x::Vector{Float64}, y::Vector{Float64}) = begin
+    m = x[1] .* y
+    e = scan(m; init = 0.0) do last, mi
+        next = 0.4 * last + tanh(mi)
+        (next, next)
+    end
+    r = e .- m
+    total::Float64 = sum(abs2.(r)) + sum(e)
+end
+# The last step's result has no slot, and no step with one reads it.
+@kernel valued(x::Vector{Float64}, y::Vector{Float64}) = begin
+    v = x[1] .* y
+    s::Float64 = sum(v)
+    total::Float64 = valued_cost(s) + s
+end
+const VALUED = Ref(0)
+valued_cost(s) = (VALUED[] += 1; s < 0 ? throw(DomainError(s)) : sqrt(s))
 # Read by the last testset alone, so no other call compiles its step.
 only_here(x, s) = x + s
 @kernel once(x::Vector{Float64}, y::Vector{Float64}) = begin
@@ -75,7 +94,9 @@ const ER_CASES = (
     (ER.scalar_cells, (:x, :y), (ER_X, ER_Y)),
     (ER.array_cells, (:x, :rows), (ER_X, ER_ROWS)),
     (ER.branches, (:x, :y, :flag), (ER_X, ER_Y, 1.0)),
-    (ER.branches, (:x, :y, :flag), (ER_X, ER_Y, -1.0)))
+    (ER.branches, (:x, :y, :flag), (ER_X, ER_Y, -1.0)),
+    (ER.scanned, (:x, :y), (ER_X, ER_Y)),
+    (ER.valued, (:x, :y), (ER_X, abs.(ER_Y))))
 
 er_prepare(kernel, have, args) =
     prepare_nonallocating(prepare(kernel; have, want = :total), args...)
@@ -127,19 +148,40 @@ er_compiled(f, op) = any(mi -> occursin(string(nameof(op)), string(mi.specTypes)
     have = (:x, :y)
     args = (ER_X, ER_Y)
     k = ER_RK._ad_na_ordered(er_prepare(ER.scalar_cells, have, args))
+    sizing = ER_RK._ADExemplarRun
+    before = er_native(sizing.run)      # what package images hold
     # Preparation asks for a record. A renewal uses the same body without it.
     ER_RK._ad_exemplar_run!(k, args, ER_RK._PRPlateRecord())
-    sizing = ER_RK._ADExemplarRun
-    before = er_native(sizing.run)
+    body = ER_RK._ad_exemplar_body(k)
+    @test !body.compiled
     steps = er_native(sizing.fresh!)
-    @test !isempty(before)
+    @test !isempty(steps)
     longer = (ER_X, repeat(ER_Y, 3))
     ER_RK._ad_exemplar_run!(k, longer)
+    @test ER_RK._ad_exemplar_body(k) === body
     @test er_native(sizing.run) == before
     @test er_native(sizing.fresh!) == steps
     called = ER_RK._ad_na_ordered(er_prepare(ER.scalar_cells, have, longer))
     called(longer...)
     @test er_differs(er_slots(k), er_slots(called)) === nothing
+end
+
+@testset "a sizing run does not compute what only the value needs" begin
+    y = abs.(ER_Y) .+ 0.1
+    k = ER_RK._ad_na_ordered(er_prepare(ER.valued, (:x, :y), (ER_X, y)))
+    ER.VALUED[] = 0
+    ER_RK._ad_exemplar_run!(k, (ER_X, y))
+    @test ER.VALUED[] == 0
+    # So a value that throws there leaves no step without its buffer, and
+    # preparation has nothing to warn of. (At `:all` it also checks the
+    # derivative, which evaluates the value.)
+    ad = @test_logs min_level = Base.CoreLogging.Warn prepare_ad(k,
+        AutoEnzyme(mode = Enzyme.Reverse), -ER_X, y; active = :x, type_stability_level = :rk)
+    value, g = ad_value_and_gradient(ad, ER_X, y)
+    s = ER_X[1] * sum(y)
+    @test value ≈ sqrt(s) + s
+    @test g ≈ [sum(y) * (1 / (2sqrt(s)) + 1), 0.0]
+    @test_throws DomainError ad_value_and_gradient(ad, -ER_X, y)
 end
 
 @testset "an exemplar run leaves what a first call leaves, inputs $have" for
@@ -223,6 +265,7 @@ end
     @test value ≈ sum(abs2, v) + ER_X[2] * sum(v)
     @test g ≈ [2 * sum(v) + ER_X[2] * length(v), sum(v)]
     @test er_compiled(ER_RK._ADExemplarRun.fresh!, ER.only_here)
+    @test !ER_RK._ad_exemplar_body(ER_RK._ad_na_ordered(k)).compiled
     @test !er_compiled(ER_EXT._cache_apply!, ER.only_here)
     # A call of the kernel itself compiles the step it runs from then on.
     @test k(ER_X, ER_Y) ≈ value

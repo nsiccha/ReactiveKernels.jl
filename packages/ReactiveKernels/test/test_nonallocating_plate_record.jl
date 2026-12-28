@@ -179,7 +179,7 @@ end
     @test isempty(visits[1])
 end
 
-# A renewal evaluates the body preparation compiled, and notes nothing.
+# A renewal evaluates the body preparation made, and notes nothing.
 @testset "one body for every exemplar run" begin
     _, build, args, active = first(PRC_CASES)
     k = build()
@@ -199,9 +199,20 @@ end
     end
 end
 
-# A program that throws at the exemplar warns as it did when a second run
-# found that: once for each build, and once that its plates stay inline.
+# A step with a buffer that throws at the exemplar warns once for each build, and
+# once that the plates stay inline. A throw in what only the value needs is no
+# part of the sizing run: every step has its buffer, and the plates their rules.
+prc_limited(x, limit) = sum(x) > limit ? throw(DomainError(limit, "over the limit")) : x .+ 0.1
 @kernel prc_throwing(x::Vector{Float64}, limit::Float64) = begin
+    y = prc_limited(x, limit)
+    q = plate(y) do t
+        cell::Float64 = t * exp(0.2 + t) - exp(0.2 - t)
+        cell
+    end
+    total::Float64 = sum(q) + sum(y)
+    return total
+end
+@kernel prc_throwing_value(x::Vector{Float64}, limit::Float64) = begin
     q = plate(x) do t
         cell::Float64 = t * exp(0.2 + t) - exp(0.2 - t)
         cell
@@ -210,15 +221,26 @@ end
     total::Float64 = s > limit ? throw(DomainError(s, "over the limit")) : s
     return total
 end
-@testset "an exemplar that throws" begin
+@testset "an exemplar that throws, $name" for (name, kernel, warnings) in
+        (("in a step", prc_throwing, (2, 1)), ("in the value", prc_throwing_value, (0, 0)))
     x = prc_x(300)
-    k = prepare_nonallocating(prepare(prc_throwing), x, 1e6)
+    k = prepare_nonallocating(prepare(kernel), x, 1e6)
+    @test_throws DomainError k(x, -1e6)
     logger = Test.TestLogger()
     _, sites = Base.CoreLogging.with_logger(logger) do
         with_plate_reverse(() -> prc_sites(k, (x, -1e6), :x, true), true)
     end
-    @test sites === nothing
+    @test (sites === nothing) == (kernel === prc_throwing)
     counted(text) = count(r -> occursin(text, string(r.message)), logger.logs)
-    @test counted("Non-allocating AD preparation evaluates the program once") == 2
-    @test counted("native plate-rule check threw") == 1
+    @test (counted("Non-allocating AD preparation evaluates the program once"),
+           counted("native plate-rule check threw")) == warnings
+    ad, plain = map((-1e6, 1e6)) do limit
+        Base.CoreLogging.with_logger(Test.TestLogger()) do
+            with_plate_reverse(() -> prepare_ad(k, PRC_BACKEND, x, limit; active = :x), limit < 0)
+        end
+    end
+    (value, g), (expected, h) = ad_value_and_gradient(ad, x, 1e6), ad_value_and_gradient(plain, x, 1e6)
+    @test value ≈ expected ≈ k(x, 1e6)
+    @test g ≈ h rtol = 1e-10
+    @test_throws DomainError ad_value_and_gradient(ad, x, -1e6)
 end

@@ -11701,11 +11701,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
                   vector_tails::Bool = true)
     _has_inline_plate_programs(ast) &&
         (ast = _inline_plate_programs(ast; expand = _inline_native_plate_program))
-    vector_tails && (ast = _vector_tails(ast))
-    ast = _compile_plate_programs(_lift_comprehensions(ast), context, native_context;
-                                  vector_tails)
-    ast = _distinguish_module_generations(
-        _canonical_embedded(_canonical_locals(_canonical_globals(ast))))
+    ast = _compilable(ast, context, native_context; vector_tails)
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
     # information only, so the compiled code is unchanged.
     ast = _single_loop_iterations(_source_markers(ast))
@@ -11720,10 +11716,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     # generator defined in an older dependency cannot read new global bindings.
     # Julia's macro hygiene resolves globals in `context` while preserving
     # lexical scopes, rather than guessing which symbols in the body are free names.
-    qualified = _single_loop_iterations(macroexpand(context, Expr(:macrocall,
-        native_context, LineNumberNode(0), _split_slurping(ast))))
-    # Hygiene renames every local through the global `gensym` counter again.
-    qualified = _canonical_locals(_native_parameter_names(ast, qualified))
+    qualified = _qualified_program(ast, context, native_context)
     native = Base.invokelatest(RuntimeGeneratedFunction, cache_module, cache_module, qualified)
     # The call needs only the callable's type. A retained body is a mutable
     # `Expr` in every prepared callable, and wherever the generated call is not
@@ -11739,6 +11732,25 @@ end
 
 macro _native_context(ast)
     ast
+end
+
+# `ast` as `_compile` hands it to `RuntimeGeneratedFunctions`: its plate programs
+# compiled, and its names and embedded values in their canonical form.
+function _compilable(ast::Expr, context::Module, native_context::GlobalRef;
+                     vector_tails::Bool = true)
+    vector_tails && (ast = _vector_tails(ast))
+    ast = _compile_plate_programs(_lift_comprehensions(ast), context, native_context;
+                                  vector_tails)
+    _distinguish_module_generations(
+        _canonical_embedded(_canonical_locals(_canonical_globals(ast))))
+end
+
+# `ast` with its globals resolved in `context`, for a cache in another module.
+function _qualified_program(ast::Expr, context::Module, native_context::GlobalRef)
+    qualified = _single_loop_iterations(macroexpand(context, Expr(:macrocall,
+        native_context, LineNumberNode(0), _split_slurping(ast))))
+    # Hygiene renames every local through the global `gensym` counter again.
+    _canonical_locals(_native_parameter_names(ast, qualified))
 end
 
 # From Julia 1.12 on, macro hygiene returns the iteration of every `for` loop
