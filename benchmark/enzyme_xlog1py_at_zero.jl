@@ -1,0 +1,26 @@
+# Plain-Enzyme reproducer; no ReactiveKernels dependency.
+# Reverse mode gives 0 for the slope of `xlog1py(x, y) = x * log1p(y)` by `x` at
+# `x = 0`, where `log1p(y)` is right. `xlogy` is right, since Enzyme's extension
+# for LogExpFunctions has a rule for it and none for `xlog1py`: Enzyme then
+# differentiates the branch that returns a constant zero.
+# So the slope of a Beta log density by its second shape is wrong where that
+# shape is 1, at every point of the interval.
+# Julia 1.10.12, Enzyme 0.13.234 (dogfood 450d6d986), LogExpFunctions 1.0.6.
+# Reported as Enzyme/snags/xlog1py-slope-ze-8903df1b.
+# Run in an environment with Enzyme and LogExpFunctions:
+#     julia --project=<environment> benchmark/enzyme_xlog1py_at_zero.jl
+
+using Enzyme, LogExpFunctions
+
+let wrong = 0
+    for (f, slope, y) in ((xlogy, log, 0.25), (xlog1py, log1p, -0.25), (xlog1py, log1p, 0.5)),
+        x in (0.0, 1e-3)
+
+        got = Enzyme.autodiff(Reverse, f, Active, Active(x), Active(y))[1][1]
+        ok = isapprox(got, slope(y); rtol = 1e-12)
+        wrong += !ok
+        println("XLOG1PY ", f, "(", x, ", ", y, ") by x: ", got, ", right ", slope(y),
+                ok ? "" : "  WRONG")
+    end
+    println("XLOG1PY ", wrong, " of 6 wrong")
+end
