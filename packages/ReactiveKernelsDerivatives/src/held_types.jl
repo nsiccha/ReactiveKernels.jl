@@ -38,8 +38,11 @@ has_a_rule(b::Builder, f, args, dotted::Bool) = f isa Function && !any(a -> a is
     !any(names_what_asks, Any[atom_type(b, a) for a in args]) && has_reverse(b, f, args, Any[atom_type(b, a) for a in args], dotted)
 const ASKS_FOR_A_TYPE = Any[typeof, isa, ===, typeassert, isdefined, nfields, applicable, hasproperty, propertynames, string, repr, summary, show, print, sizeof]
 const READS_WHAT_IS_STORED = Any[parent, getproperty, getfield]
-"Whether the type `T` names a function that can go by a type: one that is not Julia's, or one of these, as in `map(parent, xs)`."
-names_what_asks(T) = any(X -> is_read(X) || any(g -> X === Core.Typeof(g), Iterators.flatten((ASKS_FOR_A_TYPE, READS_WHAT_IS_STORED))), named_in(T, Any[], true))
+"""
+Whether the type `T` names a function that can go by a type: one that is not Julia's, or one of these, as in `map(parent, xs)`. An array of a type that is
+not Julia's counts too, as it can have its own `sum`. Those of StaticArrays give the same numbers under each of their types.
+"""
+names_what_asks(T) = any(X -> is_read(X) && (X <: Function || !is_static_arrays(Base.moduleroot(home_of(X)))) || any(g -> X === Core.Typeof(g), Iterators.flatten((ASKS_FOR_A_TYPE, READS_WHAT_IS_STORED))), named_in(T, Any[], true))
 
 """
 The type that Julia has in the kernel for the value `a`, a `Union` where it can have one of several, or `Any` where that is not known. The type that the
