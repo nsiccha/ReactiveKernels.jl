@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.419
+
+- **Changed, faster:** one cell of a plate (`plate_cell`) that reads arrays at the rows of its group searched each row among
+  all of them, so its time grew with the square of the group. For a normal density over a group of 10,000 rows, one cell took
+  about 60 times as long as the same lines in plain Julia. It now takes between 1.3 and 1.7 times as long. Rows that
+  neither increase nor lie close together, such as 10,000 random ones out of 400,000, take about 11 times as long. Values,
+  slopes and the errors for a row that does not exist are the same as before.
+
 ## 0.2.418
 
 - **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written

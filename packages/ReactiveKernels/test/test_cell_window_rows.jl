@@ -72,6 +72,83 @@ end
     @test_throws BoundsError empty[[1]]
 end
 
+# Increasing rows, one block, another order, repeated rows, and rows far apart:
+# more of them than are searched one by one (`_CELL_SCANNED_ROWS`).
+const ROW_ORDERS = (collect(3:2:101), collect(11:60), [collect(60:-1:36); collect(1:25)],
+    [mod(7k, 31) + 1 for k in 1:50], [mod(7919k, 100_003) + 1 for k in 1:50])
+scanned(rows, asked) = Int[findfirst(==(row), rows) for row in asked]
+
+@testset "the positions of a cell's rows are those that a scan finds" begin
+    for all_rows in ROW_ORDERS, n in (1, 2, 16, 17, 50)
+        rows = all_rows[1:n]
+        for asked in (rows, reverse(rows), rows[[n, 1, n]], Int[], (rows[n],), view(rows, 1:n))
+            @test ReactiveKernels._cell_row_positions(rows, asked, identity, false) == scanned(rows, asked)
+            @test ReactiveKernels._cell_row_positions(rows, asked, identity, false, 4) == scanned(rows, asked) .+ 4
+        end
+        for missing_row in (typemin(Int), 0, 200_000, typemax(Int))
+            err = @test_throws BoundsError ReactiveKernels._cell_row_positions(rows, [rows[1], missing_row], identity, false)
+            @test err.value.a == rows && err.value.i == missing_row
+        end
+        @test ReactiveKernels._cell_union_rows(rows) == unique(rows)
+        @test ReactiveKernels._cell_union_rows(rows, copy(rows), rows) == unique(rows)
+        @test ReactiveKernels._cell_union_rows(rows, reverse(rows)) == unique([rows; reverse(rows)])
+        @test ReactiveKernels._cell_union_rows(rows, 7) == unique([rows; 7])
+    end
+    # The rows asked for that exist, in a new vector.
+    asked = [2, 5, 9]
+    @test ReactiveKernels._cell_capture_rows((Base.OneTo(9),), asked) == asked
+    @test ReactiveKernels._cell_capture_rows((Base.OneTo(9),), asked) !== asked
+    @test ReactiveKernels._cell_capture_rows((Base.OneTo(8),), [9, 0, 2, -1, 2]) == [2, 2]
+end
+
+@testset "a window over many rows in any order: values and slopes" begin
+    for all_rows in ROW_ORDERS
+        rows = unique(all_rows)
+        data = [sin(1.0k) for k in eachindex(rows)]
+        w = Window(data, rows, (Base.OneTo(200_000),), false)
+        asked = [rows; rows[1]; rows[end:-3:1]]
+        @test w[asked] == data[scanned(rows, asked)]
+        @test_throws BoundsError w[[rows[1], 200_000]]
+        gradient = zero(data)
+        Enzyme.autodiff(Enzyme.Reverse, gathered_objective, Enzyme.Active,
+            Enzyme.Duplicated(data, gradient), Enzyme.Const(rows),
+            Enzyme.Const(asked), Enzyme.Const(false))
+        @test gradient ≈ 2 .* data .* [count(==(row), asked) for row in rows]
+    end
+end
+
+@kernel grouped_rows(groups::Vector{Vector{Int}}, y::Vector{Float64}, t::Vector{Float64}, a::Float64, b::Float64) = begin
+    mu = exp.(a .+ b .* t)
+    sd = 0.1 .+ 0.2 .* mu
+    ll = plate(groups) do r
+        sum(-0.5 .* ((y[r] .- mu[r]) ./ sd[r]) .^ 2 .- log.(sd[r]))
+    end
+    return ll
+end
+function one_group(r, y, t, a, b)
+    total = 0.0
+    for k in r
+        mu = exp(a + b * t[k]); sd = 0.1 + 0.2 * mu
+        total += -0.5 * ((y[k] - mu) / sd)^2 - log(sd)
+    end
+    total
+end
+
+@testset "one cell of a plate over a group of many rows in any order" begin
+    y = [cos(0.3k) for k in 1:100_003]; t = [mod(k, 17) / 17 for k in 1:100_003]
+    cell = prepare(plate_cell(grouped_rows, :ll; index = :i); want = :ll_cell)
+    slopes(f, args...) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active, map(Enzyme.Const, args[1:end-2])...,
+        map(Enzyme.Active, args[end-1:end])...)[1][end-1:end]
+    for rows in ROW_ORDERS
+        groups = [Int[], rows]
+        of_cell(groups, y, t, a, b) = cell(groups, y, t, a, b, 2)
+        @test cell(groups, y, t, 0.1, 0.2, 2) ≈ one_group(rows, y, t, 0.1, 0.2) rtol = 1e-13
+        @test collect(slopes(of_cell, groups, y, t, 0.1, 0.2)) ≈ collect(slopes(one_group, rows, y, t, 0.1, 0.2)) rtol = 1e-12
+        @test cell(groups, y, t, 0.1, 0.2, 1) == 0.0
+        @test_throws BoundsError cell([Int[], [rows; 100_004]], y, t, 0.1, 0.2, 2)
+    end
+end
+
 @testset "repeated read-only cell rows do not allocate row copies" begin
     data = reshape(collect(0.1:0.1:1.2), 3, 4)
     w = Window(data, [2, 5, 9], (Base.OneTo(10), axes(data, 2)), true)
