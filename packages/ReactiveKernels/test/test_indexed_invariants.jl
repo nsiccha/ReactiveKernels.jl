@@ -442,7 +442,7 @@ function filled_entries(k, args...)
     value, FILLED[]
 end
 
-@testset "a table covers the column that is read, and only where its entries are read often enough" begin
+@testset "a table covers the column that is read, and is made from a number of possible reads on" begin
     events_of(m, n = 3) = [Bool[isodd((i + j) ÷ 2) for j in 1:n] for i in 1:m]
     plain(events, p) = sum((e[j] ? log(p[j, 2]) : log1p(-p[j, 2]) for e in events for j in eachindex(e)); init = 0.0)
     slopes(events, p) = (d = zero(p); for e in events, j in eachindex(e); d[j, 2] += e[j] ? 1 / p[j, 2] : -1 / (1 - p[j, 2]); end; d)

@@ -26,9 +26,9 @@ are recorded in the git history only.
 
 - **Faster:** nested plates that take `log(p[j, 3])`, or another costly function of an array's entry, again
   and again fill a table of it first. For a written column such as the 3 the table held every column. It
-  now holds that column alone. It is also made only where its entries are read often enough to pay for it:
-  about 10 times for a logarithm, 5 for `exp` and 4 for a softplus. With 1,000 columns and 200 rows of
-  flags a density took 96 microseconds and takes 3.4, and with 2 rows it took 95 and takes 0.04.
+  now holds that column alone, so a call no longer takes longer for columns that it does not read. Where
+  the sizes of the loops are known before they run, the program also counts the reads that are possible,
+  and makes the table from about 10 for each entry on for a logarithm, 5 for `exp` and 4 for a softplus.
 
 ## 0.2.418
 
