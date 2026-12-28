@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.6
+
+- **Fixed, wrong gradient without an error:** a method of yours that puts the bits of a number into a floating-point number was not
+  seen where Julia's own code calls it, and its slope counted as 0. With `Base.Float64(w::Wrapped) = Float64(reinterpret(Int32, w.x))`
+  this was so for `round(Int, sum(Float64, ws))`, `Float64.(ws)`, `mapreduce(w -> Float64(w), +, ws)`, `count`, `foldl` and
+  comprehensions, and where Julia converts such an object on its way into an array. Such a kernel is refused now, with the name of
+  your function, as it was where that function calls the method itself. A method that computes with the number is taken as before.
+  Where Julia does not know which type is constructed, each method that you have for such an object counts.
+  Still not found, with a gradient of 0, is such a method where Julia cannot work out which function its own code calls there.
+  Asking takes longer: for a set of 130 small functions 1.6 s in place of 1.3 s on Julia 1.10, and 2.3 s in place of 1.6 s on 1.12.
+
 ## 0.1.5
 
 - **Fixed:** value and slope were wrong without an error where a kernel calls a function that goes by the type of a matrix, and the gradient
