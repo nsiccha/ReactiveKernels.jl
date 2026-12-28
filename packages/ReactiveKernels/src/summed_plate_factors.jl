@@ -215,7 +215,7 @@ function _spf_add(x::_SPFTerm, y::_SPFTerm, orig, ctx)
     met = x.a === nothing && y.a === nothing ? 0 : max(x.met, y.met, entry)
     _spf_isshared(x) && return _SPFTerm(_spf_add(x.a, y.a), y.c, y.t, orig, entry, met)
     _spf_isshared(y) && return _SPFTerm(_spf_add(x.a, y.a), x.c, x.t, orig, entry, met)
-    x.c == y.c && return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig, entry, met)
+    _same_source(x.c, y.c) && return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig, entry, met)
     x.c === nothing && y.c == -1 &&
         return _SPFTerm(_spf_add(x.a, y.a), nothing, _spf_call(:-, x.t, y.t), orig, entry, met)
     # Two parts with different factors have no one factor to take out: each
