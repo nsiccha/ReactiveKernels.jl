@@ -72,6 +72,11 @@ are recorded in the git history only.
   a static array's size are part of their types. Where the bound values also choose how a plate is
   split or rewritten, each choice has a program per type, where it had one program. Nothing is
   evicted from a cache; `prepare(k; bound = …)` keeps the programs with the kernel's graph.
+- **Fixed: a bound sum of squared residuals over `a[idx]` could stop with an `UndefVarError`.** It
+  happened where one cache prepared the kernel twice: first with an `idx` whose equal entries stand
+  together in long runs, then with one where they do not and which has too few rows for
+  least-squares statistics, such as a level per row. The second kernel used the first one's loop
+  over runs and had none. It reads its rows one by one now.
 - **Fixed: a cell of a product with a bound sparse matrix computed with the first matrix.**
   `plate_cell` of a plate that reads `L * w` with a sparse `L` keeps the stored rows of `L` in its
   program. Binding another `L` to the same cell gave the numbers of the first, without an error, in

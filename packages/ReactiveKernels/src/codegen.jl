@@ -10190,7 +10190,13 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     # A factored sum of squared residuals over bound data reads its frozen
     # least-squares statistics (bound_statistics.jl).
     inline_embedded && native_passes && (body = _lower_bound_statistics_native(body, runtime_ops))
-    inline_embedded && native_passes && (body = _lower_index_runs_native(body, runtime_ops))
+    if inline_embedded && native_passes && any(op -> op === _readonly_gather_runs, runtime_ops)
+        keyed = Set{Symbol}()
+        for r in p.recipes
+            r.op === _readonly_gather_runs && push!(keyed, nm(r.inputs[3]))
+        end
+        body = _lower_index_runs_native(body, runtime_ops, keyed)
+    end
     # A partition with a plan port reads its integer bookkeeping from the
     # port's value, computed once per label; in plan mode the body computes
     # and returns that bookkeeping instead (`_partition_plan_lowering`,
