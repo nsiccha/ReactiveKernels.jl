@@ -22,6 +22,72 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.424
+
+- **Breaking, and fixed:** a kernel that calls another kernel and reads two or more of its results
+  checks the declared types of that kernel's inputs, as a call of which one result is read did.
+  With `@kernel two(bank::Vector{Float64}) = …`, the calls `two(z).b`, `s = two(z)` and
+  `(; kind, b) = two(z)` took a `z` of any type: `two` computed with it, and could write into the
+  caller's array where an author's `copy` hands back its argument. They throw a `MethodError` now.
+  A caller that hands over another type converts it, or the called kernel declares the type it
+  takes, such as `AbstractVector{Float64}`.
+- **With `bound` inputs too.** The check runs where one result is computed at preparation and
+  another at the call, and where every argument that the called kernel reads is bound and one that
+  it does not read is not. A bound argument of a wrong type is refused before the called kernel
+  computes with it, so the caller's array is not written, but for the case in a plate below.
+- **In a plate's cell too.** A call in a cell whose kernel does not read one of its arguments
+  dropped the check of all of them. An empty plate makes no cell call; the enclosing kernel still
+  checks its declared inputs. One case stays unchecked: the rows are bound, and another argument of
+  the call is neither bound nor declared. There a cell that writes into what `copy` hands back can
+  still change the bound array while the kernel is prepared.
+- **One check per call:** a plate asks once per call for the types of an array that a step of the
+  kernel makes, such as `v = 2 .* w` or `v = x[index]`, whether it holds the rows or is shared by
+  the cells. It checked such an argument of a call in every cell, and lost the vector loop with it.
+  A sum over such a plate runs the vector loop again.
+- **Breaking:** in a cell, a called kernel that declares a `SubArray` refuses the part `v = x[index]`
+  that a step chose, as a call outside a plate does: it is a copy. Write `view(x, index)` for a view.
+  Where a declared view is given an array, the message says so.
+- **An argument that only a check reads is computed.** A plan that dropped such a check can cost
+  more now, by what computes that argument. Not so for an argument that the cells of a plate
+  share, where its concrete type follows from the declared types of the kernel's inputs and
+  satisfies the called kernel's declaration: that is decided when the kernel is prepared.
+- **Breaking:** where a kernel has two ways to a value (`@recipe n = other(y, z)`) and the way that
+  costs less calls a kernel whose argument cannot be computed from what is given, `prepare` throws a
+  `PlanningError`, and the call throws where computing the argument throws. A kernel that calls such
+  a kernel took that way without its check. A kernel that has the two ways itself threw before as
+  well. Give the missing argument, or call the kernel of the other way.
+- **Fixed: a program was used again for bound data of another type, and could be wrong for it.**
+  Preparation decides from the types of the bound data, and a later binding of other types took the
+  same program. With `w = [1, 2]` bound after `w = [1.0, 2.0]`, a cell with
+  `eltype(w) <: Integer ? t * s : t - s` still took the arm for floating-point numbers. A sum over
+  an output declared `Vector{Int}` used 2.5 where the conversion throws, `dot(w, cells)` with
+  complex `w` lost its conjugation, and a called kernel's argument check could be left out. None of
+  these threw an error.
+- **Changed with it: a bound program is kept per type of the values it reads.** The first binding
+  of a type prepares the program once more; `test_authored_plate.jl` had `1:4` and `[0.25, 3.0]`
+  share one. That costs time once per new type, for kernels that shared one program before. A
+  kernel with a plate that caches a column had a program per type already. Two structs from which
+  the kernel first computes values of the same types still share one. Nothing changes at a call,
+  for data of a type seen before, or for a `Vector` of another length. A tuple's length and a
+  static array's size are part of their types. Where the bound values also choose how a plate is
+  split or rewritten, each choice has a program per type, where it had one program. Nothing is
+  evicted from a cache; `prepare(k; bound = …)` keeps the programs with the kernel's graph.
+- **Fixed: a kernel prepared again with other bound data could sum over none of its rows, without
+  an error.** It needs a bound sum of squared differences whose mean reads a parameter through a
+  bound index, `ReactiveKernels._readonly_gather(a, idx)`, the form that ReactiveKernelsPPL writes
+  for an index. The kernel is prepared first with an `idx` whose equal entries stand together in
+  long runs, then with one where they do not and which has too few rows for least-squares
+  statistics, such as a level per row. The second kernel kept the first one's loop over runs and
+  had none. With cells `s + (y - mu)^2` it returned 16.0 for 1479.9584; other kernels stopped with
+  an `UndefVarError`. A plain `prepare(k; bound = …)` keeps its programs too, so no cache of one's
+  own was needed. Such a kernel reads its rows one by one now. By the source, this was possible
+  since 0.1.586.
+- **Fixed: a cell of a product with a bound sparse matrix computed with the first matrix.**
+  `plate_cell` of a plate that reads `L * w` with a sparse `L` keeps the stored rows of `L` in its
+  program. Binding another `L` to the same cell gave the numbers of the first, without an error, in
+  the ordinary kernel; the non-allocating one was right. Such a cell is now prepared at each
+  binding, which takes longer than taking a kept program.
+
 ## 0.2.423
 
 - **Fixed, wrong value:** two calls that differ only in the type of a written number, such as `g(x, 1)`
