@@ -25,8 +25,8 @@ are recorded in the git history only.
 ## 0.2.419
 
 - **Fixed, wrong value:** the ODE solves `rk_ode_rk45_tol` and `rk_ode_bdf_tol` returned `NaN` at
-  an output where the right-hand side is not finite, and at the output before it, also where the
-  solution is an ordinary number. With `(t^2 - 1) / (t - 1)`, which is 0/0 at `t = 1` only, outputs
+  an output where the right-hand side is not finite, also where the solution is an ordinary
+  number. The output before it was `NaN` too, and the one after it if that was the last. With `(t^2 - 1) / (t - 1)`, which is 0/0 at `t = 1` only, outputs
   at 0.5, 1 and 2 were all `NaN`. An output is now the state that the solver saved. That also takes
   two calls of the right-hand side less for each output. Not repaired: while Enzyme
   differentiates, the outputs are computed as before, so the gradient of such a solve can still
