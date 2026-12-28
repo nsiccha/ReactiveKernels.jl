@@ -28,7 +28,7 @@ module All80Registry
 
 using ReactiveKernelsPPLExamples
 
-F(d, k) = Float64.(d[k]); Iv(d, k) = Int.(d[k]); Bv(d, k) = Bool.(d[k]); Is(d, k) = Int(d[k])
+F(d, k) = Float64.(d[k]); Iv(d, k) = Int.(d[k]); Bv(d, k) = Array{Bool}(d[k]); Is(d, k) = Int(d[k])
 
 # arK lag design (mirrors ARKExample._ark_lag): ylag[i,k]=y[K+i-k], yt[i]=y[K+i].
 function _ark_lag(y, K)
@@ -320,7 +320,7 @@ _election88_bind(d) = (;
     age = Iv(d, "age"), edu = Iv(d, "edu"), age_edu = Iv(d, "age_edu"),
     state = Iv(d, "state"), region_full = Iv(d, "region_full"),
     black = F(d, "black"), female = F(d, "female"), v_prev_full = F(d, "v_prev_full"),
-    y = Bool.(round.(Int, d["y"])),
+    y = Vector{Bool}(round.(Int, d["y"])),
     n_age = Is(d, "n_age"), n_edu = Is(d, "n_edu"), n_age_edu = Is(d, "n_age_edu"),
     n_state = Is(d, "n_state"), n_region_full = Is(d, "n_region_full"))
 

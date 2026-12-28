@@ -22,13 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.419
+## 0.2.420
 
 - **Faster:** nested plates that take `log(p[j, 3])`, or another costly function of an array's entry, again
   and again fill a table of it first. For a written column such as the 3 the table held every column. It
   now holds that column alone, so a call no longer takes longer for columns that it does not read. Where
   the sizes of the loops are known before they run, the program also counts the reads that are possible,
   and makes the table from about 10 for each entry on for a logarithm, 5 for `exp` and 4 for a softplus.
+
+## 0.2.419
+
+- **Fixed, wrong value without an error:** where the start and the output times of an ODE solve
+  (`rk_ode_rk45_tol`, `rk_ode_bdf_tol`) were both 32-bit numbers, the last output could belong to
+  a later time. For `u' = -0.7u` from `0.1f0` with outputs at `[0.3f0, 0.7f0, 1.9f0]` it was 8 %
+  too small. The other outputs of such solves can change in their last digits.
+- **Fixed, wrong value:** these solves returned `NaN` at an output where the right-hand side is not
+  finite, also where the solution is an ordinary number. The output before it was `NaN` too, and
+  the one after it if that was the last. With `(t^2 - 1) / (t - 1)`, which is 0/0 at `t = 1` only,
+  outputs at 0.5, 1 and 2 were all `NaN`. An output is now the state that the solver saved. That
+  also takes two calls of the right-hand side less for each output. Not repaired: while Enzyme
+  differentiates, the outputs are computed as before, so the gradient of such a solve can still
+  be `NaN`. C++, JAX and JavaScript have solvers of their own.
 
 ## 0.2.418
 
