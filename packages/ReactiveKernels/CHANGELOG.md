@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.410
+## 0.2.411
 
 - **Breaking, and fixed:** a kernel that calls another kernel and reads two or more of its results
   checks the declared types of that kernel's inputs, as a call of which one result is read did.
@@ -77,6 +77,18 @@ are recorded in the git history only.
   program. Binding another `L` to the same cell gave the numbers of the first, without an error, in
   the ordinary kernel; the non-allocating one was right. Such a cell is now prepared at each
   binding, which took 2.5 ms where it took 0.1 to 0.2.
+
+## 0.2.410
+
+- On Julia 1.11 and later, a prepared pullback of a non-allocating kernel no
+  longer copies its seed and its arguments on every call when ragged data has
+  an empty row. The copies grew with the data: 20 kB per call for 700 numbers.
+  The numbers were right. A step and a state of a stateful kernel whose arrays
+  stand in containers no longer copy for the same reason.
+- `ad_gradient`, `ad_value_and_gradient` and its forms, `ad_pushforward`,
+  `ad_value_and_pushforward`, `ad_accumulate!` and `ad_accumulator_storage`
+  know the types of their arguments where Julia does not inline the call.
+  They were compiled for arguments of any type there, and allocated.
 
 ## 0.2.409
 

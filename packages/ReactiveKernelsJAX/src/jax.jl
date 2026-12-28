@@ -13411,8 +13411,8 @@ function _jax_written_parameters(f, names, arguments, frame::_JaxFrame, given = 
         # A store through another argument can refresh a tuple field
         # for a read here. The caller already propagates that store
         # from the written argument, so the tuple needs no writeback.
-        given === nothing || k in given.shared.written || formal in given.shared.stored || continue
-        if formal in frame.written && a.T isa Type && a.T <: Union{Tuple,NamedTuple}
+        given === nothing || k in given.shared.written || _symbol_in(formal, given.shared.stored) || continue
+        if _symbol_in(formal, frame.written) && a.T isa Type && a.T <: Union{Tuple,NamedTuple}
             _jax_error("the helper `", f, "` writes an array in its tuple argument `", formal,
                        "`, but cannot return the changed tuple to the caller. Pass the array itself")
         end

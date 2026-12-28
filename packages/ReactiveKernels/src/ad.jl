@@ -4167,7 +4167,7 @@ struct _ReplicatedADKernel{B,BT,AT,K,IN}
     inputs::IN
 end
 
-@inline function (k::_ReplicatedADKernel{B})(args...) where {B}
+@inline function (k::_ReplicatedADKernel{B})(args::Vararg{Any,N}) where {B,N}
     length(args) == length(k.inputs) || throw(MethodError(k, args))
     _replica_ad_call(k, args, getfield(args, first(B)))
 end
@@ -4239,12 +4239,12 @@ function _replica_ad_call(
 end
 
 function ad_value_and_gradient(
-        k::_ReplicatedADKernel{B,BT,AT}, args...) where {B,BT,AT}
+        k::_ReplicatedADKernel{B,BT,AT}, args::Vararg{Any,N}) where {B,BT,AT,N}
     _replica_ad_call(k, args, getfield(args, first(B)))
 end
 
 function ad_gradient(
-        k::_ReplicatedADKernel{B}, args...) where {B}
+        k::_ReplicatedADKernel{B}, args::Vararg{Any,N}) where {B,N}
     last(_replica_ad_call(k, args, getfield(args, first(B))))
 end
 
@@ -4401,7 +4401,7 @@ function _ad_prepared_arguments(
     point, contexts
 end
 
-function ad_gradient(prepared::PreparedADKernel, args...; kwargs...)
+function ad_gradient(prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient = DifferentiationInterface.gradient(
@@ -4420,7 +4420,7 @@ it preserves DifferentiationInterface's returned cotangent structure, including
 `NamedTuple` active inputs supported by the backend.
 """
 function ad_value_and_gradient(
-        prepared::PreparedADKernel, args...; kwargs...)
+        prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_prepared_value_and_gradient(prepared, point, contexts)
@@ -4569,7 +4569,7 @@ function _ad_shares_memory(x::AbstractArray, held, ids)
     _ad_holds_no_storage(eltype(x)) &&
         return _ad_any_array(_shares_storage, x, held)
     # Comparing every row of a ragged seed with every cached row is quadratic.
-    # Index the storage identities used by mightalias, including the outer array
+    # Index the arrays' identities (`_storage_identities`), including the outer array
     # and view parents. Refill the index as rows can change per call.
     ids = ids === nothing ? Dict{UInt,Nothing}() : empty!(ids)
     _ad_any_array(_ad_record_storage!, ids, x)
@@ -4577,12 +4577,12 @@ function _ad_shares_memory(x::AbstractArray, held, ids)
 end
 
 function _ad_record_storage!(ids, a)
-    for id in Base.dataids(a)
+    for id in _storage_identities(a)
         ids[id] = nothing
     end
     false
 end
-_ad_storage_match(ids, a) = any(id -> haskey(ids, id), Base.dataids(a))
+_ad_storage_match(ids, a) = any(id -> haskey(ids, id), _storage_identities(a))
 
 # Pass the array or dictionary separately. Julia 1.10 boxed a closure
 # capturing it (or a Set wrapper) on each visit to a nested cell's tables.
@@ -4880,8 +4880,8 @@ tangent has the WANT's structure: over several WANT ports, a tuple with one
 tangent per port. `tangents` must hold as many directions as the preparation
 exemplar.
 """
-function ad_pushforward(prepared::PreparedADPushforward, tangents, args...;
-                        kwargs...)
+function ad_pushforward(prepared::PreparedADPushforward, tangents, args::Vararg{Any,N};
+                        kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     last(_ad_prepared_value_and_pushforward(
@@ -4928,7 +4928,7 @@ Evaluate the prepared WANT and one Jacobian-vector product per input tangent
 together. Returns `(value, output_tangents)`; see [`ad_pushforward`](@ref).
 """
 function ad_value_and_pushforward(
-        prepared::PreparedADPushforward, tangents, args...; kwargs...)
+        prepared::PreparedADPushforward, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_prepared_value_and_pushforward(
@@ -5293,7 +5293,7 @@ thread-safe; use one per concurrent caller.
 end
 
 function ad_value_and_gradient!(
-        prepared::PreparedADKernel, gradient, args...; kwargs...)
+        prepared::PreparedADKernel, gradient, args::Vararg{Any,N}; kwargs...) where {N}
     storage = prepared.storage === nothing ? nothing : prepared.storage.point
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs), storage)
@@ -5318,7 +5318,7 @@ primal sweep as `value`. No separate primal call runs. Each call stores fresh
 retained values; a previously returned `retained` is not modified.
 """
 function ad_value_gradient_and_retained!(
-        prepared::PreparedADKernel, gradient, args...; kwargs...)
+        prepared::PreparedADKernel, gradient, args::Vararg{Any,N}; kwargs...) where {N}
     _ad_retained_box(prepared)
     value, gradient = ad_value_and_gradient!(
         prepared, gradient, args...; kwargs...)
@@ -5333,7 +5333,7 @@ returns `(value, gradient, retained)` from one reverse pass, preserving the
 structured gradient as [`ad_value_and_gradient`](@ref) does.
 """
 function ad_value_gradient_and_retained(
-        prepared::PreparedADKernel, args...; kwargs...)
+        prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     _ad_retained_box(prepared)
     value, gradient = ad_value_and_gradient(prepared, args...; kwargs...)
     value, gradient, _ad_retained_values(prepared)

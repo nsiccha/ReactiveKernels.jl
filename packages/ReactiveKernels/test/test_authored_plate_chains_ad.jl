@@ -154,7 +154,10 @@ end
     for active in (:xs, :c, (:xs, :c))
         v, g = ad_value_and_gradient(prepare_ad(kernel, backend, xs, c; active), xs, c)
         v0, g0 = ad_value_and_gradient(prepare_ad(control, backend, xs, c; active), xs, c)
-        @test v == v0
+        # The two programs add the squares up in separately compiled loops, and
+        # `@simd` leaves the order of the additions to the compiler. Compiled for a
+        # processor without AVX-512, the sums differ in the last digit.
+        @test v ≈ v0 rtol = 1e-14
         @test all(map((a, b) -> isapprox(a, b; rtol = 1e-12), g isa Tuple ? g : (g,),
                       g0 isa Tuple ? g0 : (g0,)))
     end
@@ -286,7 +289,8 @@ end
     for active in (:ts, :w, :s, (:w, :s))
         v, g = ad_value_and_gradient(prepare_ad(kernel, backend, ts, w, s; active), ts, w, s)
         v0, g0 = ad_value_and_gradient(prepare_ad(control, backend, ts, w, s; active), ts, w, s)
-        @test v == v0
+        # As above, the order of the additions is the compiler's.
+        @test v ≈ v0 rtol = 1e-14
         @test all(map((a, b) -> isapprox(a, b; rtol = 1e-12), g isa Tuple ? g : (g,),
                       g0 isa Tuple ? g0 : (g0,)))
     end
