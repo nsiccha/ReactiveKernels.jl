@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.57
+
+- **Fixed, wrong results:** `beta(a, b).logpdf(x)` was `-Inf` at `x = 0` and at
+  `x = 1` for all shapes. It is now the density of `Distributions.Beta(a, b)`
+  there: finite where the shape on that side is 1, so `beta(1, b)` has
+  `log(b)` at 0, and `Inf` where that shape is below 1. The density at every
+  other `x` is what it was.
+
 ## 0.1.56
 
 - The log densities of `beta`, `beta_binomial`, `dirichlet` and

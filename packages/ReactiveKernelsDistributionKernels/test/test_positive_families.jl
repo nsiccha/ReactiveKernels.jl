@@ -26,6 +26,26 @@ function difference(f, args, i)
     (f(plus...) - f(minus...)) / (2h)
 end
 
+# The ends of [0, 1] are in the support. A density there is finite where the
+# shape on that side is one, infinite below one and zero above it.
+@testset "beta density at and next to the ends of its interval" begin
+    shapes = prepare(S.beta.logpdf; have = (:x, :a, :b), want = :logpdf)
+    linked = prepare(S.beta.logpdf; have = (:x, :logit_mu, :precision), want = :logpdf)
+    points = (0.0, -0.0, 1.0, nextfloat(0.0), prevfloat(1.0), 0.25,
+              -nextfloat(0.0), nextfloat(1.0), -0.1, 1.1, -Inf, Inf)
+    for a in (0.5, 1.0, 2.0), b in (0.5, 1.0, 2.0), x in points
+        logit_mu, precision = log(a) - log(b), a + b
+        @test shapes(x, a, b) ≈ D.logpdf(D.Beta(a, b), x)
+        # The log odds state shapes that can be one rounding away from (a, b),
+        # and the density at an end depends on whether a shape is one.
+        linked_a, linked_b = S._beta_logit_shapes(logit_mu, precision)
+        @test linked(x, logit_mu, precision) ≈ D.logpdf(D.Beta(linked_a, linked_b), x)
+    end
+    @test shapes(0.0, 1.0, 2.0) == log(2.0)
+    @test linked(0.0, 0.0, 2.0) == linked(1.0, 0.0, 2.0) == 0.0
+    @test shapes(0.0, -1.0, 2.0) === shapes(1.0, 1.0, NaN) === -Inf
+end
+
 @testset "owned families: densities, probability tails and ordinary Reverse" begin
     for (object, constructor, haves, params) in cases
         @testset "$constructor $endpoint" for endpoint in (:logpdf, :cdf, :ccdf, :logcdf, :logccdf)

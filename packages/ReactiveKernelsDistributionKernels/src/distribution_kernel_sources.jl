@@ -1356,9 +1356,9 @@ ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
 # Continuous unit-interval family with two positive shapes. `cdf` is the
 # regularized incomplete beta I_x(a, b); `quantile` its inverse.
 @kernel _beta_linked_logpdf(x::Float64, logit_mu::Float64, precision::Float64) = begin
-    inside::Bool = 0 < x && x < 1
-    log_x::Float64 = inside ? log(x) : 0.0
-    log1m_x::Float64 = inside ? log1p(-x) : 0.0
+    inside::Bool = 0 <= x && x <= 1
+    log_x::Float64 = inside && x > 0 ? log(x) : 0.0
+    log1m_x::Float64 = inside && x < 1 ? log1p(-x) : 0.0
     value::Float64 = if inside && precision > 0
         shapes = _beta_logit_shapes(logit_mu, precision)
         linked_a = shapes[1]
@@ -1372,7 +1372,13 @@ ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
         else
             -logbeta(linked_a, linked_b)
         end
-        (linked_a - 1) * log_x + (linked_b - 1) * log1m_x + normalization
+        # At an end the power is infinite or zero, and 1 where its shape is one.
+        # Its logarithm is taken there, so no other observation meets log(0).
+        power = x == 0 ? (linked_a == 1 ? 0.0 : (linked_a - 1) * log(x)) :
+            (linked_a - 1) * log_x
+        complement_power = x == 1 ? (linked_b == 1 ? 0.0 : (linked_b - 1) * log1p(-x)) :
+            (linked_b - 1) * log1m_x
+        power + complement_power + normalization
     else
         -Inf
     end
@@ -1414,8 +1420,10 @@ import LogExpFunctions
         a_minus_one::Float64 = a - 1
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
-        @recipe value::Float64 = a > 0 && b > 0 && 0 < x && x < 1 ?
-            a_minus_one * log(x) + b_minus_one * log1p(-x) - logbeta(a, b) : -Inf
+        # An end is in the support: `0 * log(0)` is 0 where its shape is one.
+        @recipe value::Float64 = a > 0 && b > 0 && 0 <= x && x <= 1 ?
+            (x == 0 && a == 1 ? 0.0 : a_minus_one * log(x)) +
+            (x == 1 && b == 1 ? 0.0 : b_minus_one * log1p(-x)) - logbeta(a, b) : -Inf
         value
     end
     cdf(x::Float64)::Float64 =
