@@ -5784,33 +5784,34 @@ function _kernel_told_names(source::Expr, home::Module, numbered::Dict{Symbol,Sy
 end
 
 # Adds to `own` every name that `ex` binds in any of its scopes, also inside of a macro call, and to
-# `labels` the names that it gives to keywords and fields.
+# `labels` the names that it gives to keywords, fields and globals.
 function _kernel_source_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex)
     ex isa Expr || return nothing
-    head = ex.head
+    head, args = ex.head, ex.args
     head in (:quote, :inert) && return nothing
     first_value = 1
-    if _kernel_assignment_head(head) || head in (:->, :function)
-        # `(a; b = 1) -> a` has a block for its parameters.
-        target = ex.args[1]
-        for part in (Meta.isexpr(target, :block) ? target.args : Any[target])
-            _kernel_function_parameters!(own, part)
-        end
-        # The keywords of a signature are variables.
-        _kernel_source_binds!(own, Set{Symbol}(), target)
+    if head in (:->, :function) && !isempty(args) ||
+            _kernel_assignment_head(head) && !startswith(String(head), '.')
+        _kernel_target_binds!(own, labels, args[1], head in (:->, :function))
         first_value = 2
     elseif head === :where
-        _kernel_function_parameters!(own, ex)
-    elseif head === :local || head === :let
-        declared = head === :let ? ex.args[1] : ex
-        for part in (Meta.isexpr(declared, (:block, :local)) ? declared.args : Any[declared])
-            _kernel_bound_names!(own, part)
+        return _kernel_target_binds!(own, labels, ex, false)
+    elseif head === :local
+        return foreach(arg -> _kernel_target_binds!(own, labels, arg, false), args)
+    elseif head === :global
+        return foreach(arg -> _kernel_target_binds!(labels, labels, arg, false), args)
+    elseif head === :let
+        declared = args[1]
+        for arg in (Meta.isexpr(declared, :block) ? declared.args : Any[declared])
+            _kernel_target_binds!(own, labels, arg, false)
         end
-    elseif head === :try
-        length(ex.args) > 1 && _kernel_bound_names!(own, ex.args[2])
+        first_value = 2
+    elseif head === :try && length(args) > 1 && args[2] isa Symbol
+        push!(own, args[2])
     end
-    for arg in ex.args[first_value:end]
-        if head in (:tuple, :parameters, :call) && Meta.isexpr(arg, (:(=), :kw), 2) && arg.args[1] isa Symbol
+    for arg in args[first_value:end]
+        # `(a = 1,)` and `f(x; a = 1)`; in `f((a = 1))` a variable is assigned.
+        if (Meta.isexpr(arg, :kw, 2) || head === :tuple && Meta.isexpr(arg, :(=), 2)) && arg.args[1] isa Symbol
             push!(labels, arg.args[1])
             _kernel_source_binds!(own, labels, arg.args[2])
         elseif head === :parameters && arg isa Symbol
@@ -5819,6 +5820,41 @@ function _kernel_source_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex)
             _kernel_source_binds!(own, labels, arg)
         end
     end
+    nothing
+end
+
+# The same for what stands before an `=` or is a function's signature, whose parameters are a
+# `list`: there `(a; b)` takes a keyword, and elsewhere `(; b)` reads the field `b`.
+function _kernel_target_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex, list::Bool)
+    ex isa Symbol && (push!(own, ex); return nothing)
+    ex isa Expr || return nothing
+    head, args = ex.head, ex.args
+    values = 1:0
+    if head in (:tuple, :parameters, :block, :call)
+        for arg in args
+            head === :tuple && !list && Meta.isexpr(arg, :parameters) &&
+                _kernel_target_binds!(labels, labels, arg, false)
+            _kernel_target_binds!(own, labels, arg, false)
+        end
+    elseif head === :where
+        _kernel_target_binds!(own, labels, args[1], list)
+        for arg in args[2:end]
+            # `T`, `T <: A` or `A <: T <: B`
+            name = Meta.isexpr(arg, (:<:, :>:)) ? arg.args[1] : Meta.isexpr(arg, :comparison) ? arg.args[3] : arg
+            name isa Symbol && push!(own, name)
+        end
+        values = 2:length(args)
+    elseif head in (:(::), :kw, :(=), :..., :outer) && !(head === :(::) && length(args) == 1)
+        _kernel_target_binds!(own, labels, args[1], list)
+        values = 2:length(args)
+    elseif head === :macrocall
+        # `f(@nospecialize(x)) = x`
+        foreach(arg -> _kernel_target_binds!(own, labels, arg, false), args[2:end])
+    else
+        # `x[i] = v`, `x.a = v` and `::T` bind nothing.
+        _kernel_source_binds!(own, labels, ex)
+    end
+    foreach(i -> _kernel_source_binds!(own, labels, args[i]), values)
     nothing
 end
 

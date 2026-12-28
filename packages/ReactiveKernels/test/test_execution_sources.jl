@@ -479,11 +479,21 @@ end
         Base.invokelatest(Base.invokelatest(prepare, Base.invokelatest(getglobal, mod, k)), [1.0])
     end == names
 
+    # So does a generated field.
+    @test map(names) do a
+        fields, k = gensym(:fields), gensym(:k)
+        Core.eval(mod, :(const $fields = NamedTuple{$(Tuple(names))}((1.0, 2.0))))
+        Core.eval(mod, :(@kernel $k(x::Vector{Float64}, given) = begin; q::Float64 = (h(z) = ((; $a) = z; $a + 0.0); h(given)); end))
+        spec = Base.invokelatest(getglobal, mod, k)
+        Base.invokelatest(Base.invokelatest(prepare, spec), [1.0], Base.invokelatest(getglobal, mod, fields))
+    end == [1.0, 2.0]
+
     # Generated names of the text's own variables still give one type for every build.
     for body in ((h, z) -> :(begin; $h($z) = $z[1] + 1.0; $h(x); end),
                  (h, z) -> :(begin; function $h($z)::Float64; $z[1] + 1.0; end; $h(x); end),
                  (h, z) -> :(begin; $h = (y; $z = 1.0) -> y[1] + $z; $h(x); end),
-                 (h, z) -> :(begin; $h($z) = @inbounds $z[1] + 1.0; $h(x); end))
+                 (h, z) -> :(begin; $h($z) = @inbounds $z[1] + 1.0; $h(x); end),
+                 (h, z) -> :(begin; $h(y) = y + 1.0; ($z = x[1]) > 0 ? $h($z) : 0.0; end))
         types = map(1:2) do _
             k = gensym(:k)
             Core.eval(mod, :(@kernel $k(x::Vector{Float64}) = begin; q::Float64 = $(body(gensym(:h), gensym(:z))); end))
