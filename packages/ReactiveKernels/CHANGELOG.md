@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.409
+
+- Fixed a wrong result in `data_split` and preparation with bound inputs.
+  When a row calls a method that may write into an argument, shared
+  products and grouped sums keep every row. This includes `@traceable`
+  methods added to Julia functions such as `sum`.
+- Compact tables retain declared conversions on a plate's rows and on
+  the stacked matrix, so a product uses the same precision as it does
+  with all rows present.
+
 ## 0.2.408
 
 - **Fixed:** `wgsl_source` accepts more calls of a child kernel that has a `scan` or a
