@@ -37,7 +37,7 @@ import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _Kernel
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
     _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
-    _symbol_haskey, _tuple, _vector
+    _symbol_dict, _symbol_haskey, _tuple, _vector, _zip
 
 export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
     desugar_do, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
@@ -355,10 +355,10 @@ function _written_generator(refuse, f, sequence, mod, taken)
     (element === missing || kept === missing) && return nothing
     names = element !== nothing ? first(element) : kept !== nothing ? first(kept) : Symbol[_untaken!(taken, Symbol("#entry"))]
     length(names) == length(sequences) || return nothing
-    clauses = Any[Expr(:(=), n, _written(refuse, s, mod, taken)) for (n, s) in zip(names, sequences)]
+    clauses = Any[Expr(:(=), n, _written(refuse, s, mod, taken)) for (n, s) in _zip(names, sequences)]
     if kept !== nothing
         length(first(kept)) == length(names) || return nothing
-        condition = _rw_substitute(last(kept), Dict{Symbol,Any}(zip(first(kept), names)))
+        condition = _rw_substitute(last(kept), _symbol_dict(Any, _zip(first(kept), names)))
         clauses = Any[Expr(:filter, condition, clauses...)]
     end
     Expr(:generator, element === nothing ? only(names) : last(element), clauses...)
@@ -375,7 +375,7 @@ function _written_element(refuse, f, mod, taken)
     lambda, captures, home = lifted
     home === mod || return missing
     params, body = Symbol[lambda.args[1].args...], _single_statement(lambda.args[2])
-    names = Dict{Symbol,Any}(pairs(captures))
+    names = _symbol_dict(Any, pairs(captures))
     # A module or type travels as `Val(T)`, which a `let` reads (`_helper_scope`).
     if Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block) && all(b -> _reads_constant(b, names), body.args[1].args)
         for b in body.args[1].args

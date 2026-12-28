@@ -1779,7 +1779,7 @@ end
     @test source isa WGSLSource
     if rk_wgsl_available(source)
         xs = [x 2 .* x]
-        @test rk_wgsl_evaluate(source, (; x = vec(xs)), 2)[string(want)] ≈ map(prepare(wgsl_applicable; want), eachcol(xs) .|> collect)
+        @test rk_wgsl_evaluate(source, (; x = vec(xs)), 2)[string(want)] ≈ map(v -> prepare(wgsl_applicable; want)(collect(v)), eachcol(xs)) rtol = 1e-6
     end
 end
 wgsl_hides(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[1][1])

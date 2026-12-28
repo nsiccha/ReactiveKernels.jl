@@ -2540,7 +2540,14 @@ _jax_stored_at(returned, f, k, memo) = get!(returned, (f, :stored_at, k)) do
     # `w[1] = a; w[2] = b; ...`: many places are any.
     length(steps) > 8 && (steps = _unique(Any[at === nothing ? nothing :
         Any[step isa Vector ? Any[_JAX_STORED_ENTRY for _ in step] : step for step in at] for at in steps]))
-    _jax_replacing_first(steps), !isempty(found) && _all_of(last, found)
+    # Read here and not by `_all_of`: this function reaches itself through `_jax_stores_made`,
+    # and inference then knows a set it passes on as a `Set` alone, whose `iterate`
+    # DataStructures extends.
+    shares = !isempty(found)
+    for (_, entry) in found
+        shares &= entry::Bool
+    end
+    _jax_replacing_first(steps), shares
 end
 # `z = x[at]; z[1] = v` writes into `x` only if `z` shares an entry of `x`.
 # Keep that link for the caller's type check, as for a store into a field.
@@ -4610,18 +4617,18 @@ function _jax_names_assignment!(w::_JaxNamesPass, ex)
     dotted && lhs isa Symbol && _jax_check_target!(ex, lhs, dotted, collect(_jax_rebound_names(rhs)))
     if lhs isa Symbol && !dotted
         ex.head === :(=) || _jax_names_value!(w, lhs)
-        if lhs in w.live && Meta.isexpr(rhs, :call) && Meta.isexpr(rhs.args[1], :.) &&
-                any(==(lhs), rhs.args[2:end])
+        if _symbol_in(lhs, w.live) && Meta.isexpr(rhs, :call) && Meta.isexpr(rhs.args[1], :.) &&
+                any(a -> a === lhs, rhs.args[2:end])
             written = Set{Symbol}()
             _jax_write_targets!(Set{Symbol}(), written, w.source)
-            lhs in written && _jax_error("`", ex, "` may return the caller's array through a function field. ",
+            _symbol_in(lhs, written) && _jax_error("`", ex, "` may return the caller's array through a function field. ",
                 "A later write may change that array. Pass the function as a separate argument")
         end
         if Meta.isexpr(rhs, :call, 2) && w.callee(rhs.args[1]) === (+) && _jax_plus_view(w, rhs.args[2])
             written = Set{Symbol}()
             _jax_write_targets!(Set{Symbol}(), written, w.source)
             _each(t -> _jax_write_targets!(Set{Symbol}(), written, first(t)), w.inside)
-            lhs in written && _jax_error("`", ex, "` may give `", lhs, "` a view. Unary `+` keeps a view ",
+            _symbol_in(lhs, written) && _jax_error("`", ex, "` may give `", lhs, "` a view. Unary `+` keeps a view ",
                 "but copies an array, so a write through this name has no single translation. Use the view directly or take a copy")
         end
         links = ex.head === :(=) ? _jax_names_links(w, _JAX_NEW_NAME, rhs) : _JaxLink[]
@@ -4839,8 +4846,8 @@ function _jax_plus_view(w, a)
     _jax_names_view(w, a) && return true
     links = a isa Symbol ? filter(l -> l.part === a, w.state.links) : _jax_names_links(w, _JAX_NEW_NAME, a)
     _jax_perhaps_view(w, links) && return true
-    _any_of(t -> first(t) in w.state.views, _jax_names_reached(w, _jax_names_links(w, _JAX_NEW_NAME, a))) && return true
-    _any_of(links) do l
+    _any_of(t -> _symbol_in(first(t), w.state.views), _jax_names_reached(w, _jax_names_links(w, _JAX_NEW_NAME, a))) && return true
+    _any_of(links) do l::_JaxLink
         l.kind in (:entry, :field) && any(o -> o.whole === l.whole && o.part in w.state.views, w.state.links)
     end
 end

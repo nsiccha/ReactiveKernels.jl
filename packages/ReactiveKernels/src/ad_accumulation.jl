@@ -123,7 +123,7 @@ Allocate zero derivative storage for the active boundary of a
 [`PreparedADAccumulator`](@ref) at `args`. Do this once per accumulation pass,
 or reuse and zero the storage between passes, not between individual terms.
 """
-function ad_accumulator_storage(q::PreparedADAccumulator, args...; kwargs...)
+function ad_accumulator_storage(q::PreparedADAccumulator, args::Vararg{Any,N}; kwargs...) where {N}
     point, _ = _ad_prepared_arguments(q.prepared, args, NamedTuple(kwargs))
     _ad_zero_cotangent(point)
 end
@@ -140,7 +140,7 @@ follows the `directional` selector's structure, not the full active boundary.
 `weight` and the direction are held fixed in the enclosing reverse pass.
 """
 function ad_accumulate!(q::PreparedADAccumulator{P,F,I}, destination, direction,
-        weight::Real, args...; kwargs...) where {P,F,I}
+        weight::Real, args::Vararg{Any,N}; kwargs...) where {P,F,I,N}
     point, contexts = _ad_prepared_arguments(q.prepared, args, NamedTuple(kwargs))
     typeof(destination) === typeof(point) && _ad_tangent_matches(point, destination) ||
         throw(DimensionMismatch("accumulator storage must match the active point's types and shapes"))
