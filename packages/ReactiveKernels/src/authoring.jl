@@ -5464,6 +5464,16 @@ _exact_equal(x::Expr, y::Expr) = x.head === y.head &&
 _exact_equal(x::QuoteNode, y::QuoteNode) = _exact_equal(x.value, y.value)
 _exact_equal(x, y) = x === y
 
+# Each of `sources` once, compared exactly, or by `same`.
+_exact_unique(sources::Vector) = _exact_unique(_exact_equal, sources)
+function _exact_unique(same::F, sources::Vector{T}) where {F,T}
+    kept = T[]
+    for x in sources
+        _any_of(y -> same(x, y), kept) || push!(kept, x)
+    end
+    kept
+end
+
 _has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocall, ex.args))
 
 # `(; a, b) = x` binds `a = x.a` and `b = x.b`, evaluating `x` once, and its
