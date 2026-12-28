@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.418
+
+- **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
+  number for the same call. With `g(z, ::Int) = z` and `g(z, ::Float64) = 2z`, the sum of
+  `g(y, 1) * g(y, 1.0) - log(b)` over `[1.0, 3.0]` was 8.61 at `b = 2` where Julia gives 18.61. It now
+  has Julia's value. Kernels with bound data were right.
+- **Fixed, wrong value at the ends of the range:** a summed plate computes a factor that all cells
+  share once, and uses it only while it is a normal number. A product on the way to it could lose its
+  digits without notice: the sum of `y / b / b * c` was 0.375 where Julia gives 0.333, at
+  `y = b = 3 * 2.0^535` and `c = 2.0^535`. Now each step is checked, and the plate's own loop runs
+  where one is no normal number.
+
 ## 0.2.417
 
 - **Faster first use of large models.** A program that is evaluated once is no
