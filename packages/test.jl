@@ -16,7 +16,7 @@ const EXAMPLE_PACKAGES = (
 
 # These choose files with `packages/ReactiveKernels/test/run_files.jl`.
 const FILE_CHOOSING_PACKAGES = ("ReactiveKernelsJAX", "ReactiveKernelsCpp", "ReactiveKernelsFlatPPL", "ReactiveKernelsJS",
-    "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
+    "ReactiveKernelsWGSL", "ReactiveKernelsDistributionKernels", "ReactiveKernelsPPLExamples")
 
 # No arguments test every package. Package names restrict the run to those
 # packages and `--exclude=<name>` removes one. After the name of one package that
