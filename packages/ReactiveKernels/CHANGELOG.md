@@ -29,6 +29,7 @@ are recorded in the git history only.
   With `@kernel two(bank::Vector{Float64}) = …`, the calls `two(z).b`, `s = two(z)` and
   `(; kind, b) = two(z)` took a `z` of any type: `two` computed with it, and could write into the
   caller's array where an author's `copy` hands back its argument. They throw a `MethodError` now.
+  With `bound` inputs too, where one result is computed at preparation and another at the call.
   A caller that hands over another type converts it, or the called kernel declares the type it
   takes, such as `AbstractVector{Float64}`.
 

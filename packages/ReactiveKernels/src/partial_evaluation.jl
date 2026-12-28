@@ -299,14 +299,20 @@ function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
     # arguments cross the boundary as the residual's own reads do.
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     reads = _SelectionReads(g, residual, p.want)
-    for c in p.checks
+    # The plan of the residual selects the checks of its calls among the graph's
+    # (`_plan_checks`). The one check that runs for a call with several results
+    # may stand at a result that the prefix computes, while the residual computes
+    # another one and checks the call there.
+    calls = _running_checks(g, InputCheck[c for c in g.checks
+        if c.f isa _AuthoredCallCheck && _check_reads(g, c, have_ids, reads)])
+    for c in Iterators.flatten((Iterators.filter(c -> !(c.f isa _AuthoredCallCheck), p.checks), calls))
         # Explicit boundary types are checked by the prefix (or by the
         # binding API), and remaining HAVE values are checked by the residual
         # itself. Rechecking a frozen input must not retain it solely for its
         # type, especially on a staged reverse tape. Invocation guards and
         # shape checks may still need values across this boundary.
         c.f isa _AuthoredInputCheck && continue
-        _check_reads(g, c, have_ids, reads) || continue
+        c.f isa _AuthoredCallCheck || _check_reads(g, c, have_ids, reads) || continue
         for a in c.args
             a isa Value && consider(a)
         end

@@ -205,6 +205,16 @@ end
     (; lo, hi) = _input_check_spare(x, s)
     r = lo + hi
 end
+# Each result reads one of the two arguments.
+@kernel _input_check_halves(a::Float64, b::Float64) = begin
+    u = a + 1.0
+    v = b + 2.0
+end
+@kernel _input_check_bound(x, z) = begin; (; u, v) = _input_check_halves(x, z); r = u + v; end
+@kernel _input_check_bound_turned(x, z) = begin; (; v, u) = _input_check_halves(x, z); r = v + u; end
+@kernel _input_check_bound_fields(x, z) = begin
+    r = _input_check_halves(x, z).u + _input_check_halves(x, z).v
+end
 # These had their check.
 @kernel _input_check_reads_one(z) = begin; (; kind, b) = _input_check_two(z); r = b; end
 @kernel _input_check_single(z) = begin; r = _input_check_one(z); end
@@ -267,6 +277,24 @@ end
     @test checks(_input_check_record) == 1
     @test checks(_input_check_triple) == 1
     @test checks(_input_check_single) == 1
+
+    # A bound argument divides the plan: one result may be computed when it is
+    # bound and the other at the call, which checks both arguments then.
+    refuses(f) = try
+        f()
+        false
+    catch e
+        e isa MethodError && e.f isa RK._AuthoredInputCheck
+    end
+    for spec in (_input_check_bound, _input_check_bound_turned, _input_check_bound_fields)
+        run_all(x, z) = (() -> prepare(spec; want = :r)(x, z),
+            () -> prepare(spec; want = :r, bound = (; x))(z),
+            () -> prepare(spec; want = :r, bound = (; z))(x),
+            () -> prepare(spec; want = :r, bound = (; x, z))())
+        @test map(f -> f(), run_all(1.0, 2.0)) == (6.0, 6.0, 6.0, 6.0)
+        @test map(refuses, run_all(1, 2.0)) == (true, true, true, true)
+        @test map(refuses, run_all(1.0, 2)) == (true, true, true, true)
+    end
 
     # Results the caller hands in bypass the call and its check.
     supplied = prepare(_input_check_both; have = (:kind, :b), want = :r)

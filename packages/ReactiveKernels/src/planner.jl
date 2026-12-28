@@ -105,9 +105,9 @@ function _call_check_proven(g::Graph, selected, at::Int, bodies, runs)
     end
 end
 # The `selected` checks without the call checks proven in `g`. They are decided
-# one after another, since a check that is left out proves no other: a call with
-# several results has a check for each, which all have the same body, so each
-# would be proven by the next one. The first of them runs.
+# one after another, and a check already left out proves no further check: a call
+# with several results has a check for each, which all have the same body, so each
+# would be proven by another one and none would run. The first of them runs.
 function _running_checks(g::Graph, selected)
     bodies = _call_check_bodies(g, selected)
     runs = fill(true, length(selected))
