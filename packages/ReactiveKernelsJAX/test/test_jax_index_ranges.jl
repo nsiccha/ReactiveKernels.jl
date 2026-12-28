@@ -138,6 +138,21 @@ case("cells by index", cells_by_index, (0.5, Y, MU); have = (:phi, :y, :x), grad
 case("cells by index, a shorter vector beside", cells_by_index, (0.5, Y, MU[1:3]); have = (:phi, :y, :x))
 case("ragged rows by index", rows_by_index, (0.5, [Y, Float64[], [1.0]]); have = (:phi, :rows), data = (:rows,), grad = true)
 
+# In `w[getindex(q, end - 1)]` the `end` is that of `w`, in whose brackets it stands.
+@kernel ends_of_the_outer_array(w::V, q::I, rows::I) = begin
+    called = w[getindex(q, end - 1)] + 10.0 * w[q[end - 1]]
+    viewed = sum(view(w, view(q, 1:3))) + w[sum(view(q, 1:end-4))]
+    both = w[getindex(q, end - q[end - 6])] + w[getindex(q, getindex(q, end - 1))]
+    matrix = reshape(w, 2, 3)[getindex(q, end), getindex(q, begin + 1)]
+    cells = plate(rows) do r
+        r * w[getindex(q, end - r)] + sum(w[getindex(q, end - r - j)] for j in 1:2; init = 0.0)
+    end
+    total = called + 100.0 * viewed + 1000.0 * both + 1.0e4 * matrix + 1.0e5 * sum(cells)
+    return total
+end
+case("ends_of_the_outer_array", ends_of_the_outer_array,
+     ([0.1, 0.2, 0.3, 0.4, 0.5, 0.6], [1, 2, 3, 4, 5, 6, 1, 1], [1, 2, 3]); have = (:w, :q, :rows), grad = true)
+
 @testset "indices of a range give Julia's results" begin
     rk_jax_test_cases(CASES)
 end

@@ -7223,7 +7223,8 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex, tracked = 0)
     # Indexing spelled as a call reads its index expressions as indexing does.
     if _jax_is_indexing(f) && length(positional) >= 2 && isempty(kwargs)
         x = _jax_expr(ctx, positional[1])
-        read() = _jax_row_alias(f, [x], _host_slice(ctx, x, _jax_index(ctx, x, positional[2:end])))
+        indices = _jax_outer_ends(ctx, positional[2:end])
+        read() = _jax_row_alias(f, [x], _host_slice(ctx, x, _jax_index(ctx, x, indices)))
         v = ctx.host !== nothing && f === view ? _host_with_views(read, ctx) : read()
         return f === view ? _jax_record_view!(ctx, ex, v) : v
     end
@@ -7662,6 +7663,21 @@ function _jax_local_callable(ctx::_JaxContext, name::Symbol)
 end
 
 _jax_is_indexing(f) = f === getindex || f === view || f === Base.maybeview
+# The indices of a call that reads `w`: an `end` or `begin` in `v[getindex(w, end - 1)]`
+# is that of `v`, whose brackets it stands in. It gets a name of its own here, as
+# `_jax_index_expr` gives `end` to the array it indexes. The enclosing index
+# restores the locals.
+function _jax_outer_ends(ctx::_JaxContext, indices)
+    for bound in (:end, :begin)
+        haskey(ctx.locals, bound) && any(i -> _jax_mentions(i, bound), indices) || continue
+        name = gensym(bound)
+        ctx.locals[name] = ctx.locals[bound]
+        indices = Any[_jax_outer_end(i, bound, name) for i in indices]
+    end
+    indices
+end
+_jax_outer_end(ex, bound::Symbol, name::Symbol) = ex === bound ? name :
+    ex isa Expr && ex.head !== :ref ? Expr(ex.head, Any[_jax_outer_end(a, bound, name) for a in ex.args]...) : ex
 
 _jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}) = _jax_any_call(ctx, f, args, Pair{Symbol,_PyVal}[])
 # A call of an `f` that inference cannot know. An extension gives its function a
