@@ -236,19 +236,26 @@ function tells_apart(A, B, seen = Set{Any}(); halves::Bool = false)
     all(c -> c isa Core.CodeInfo && c.ssavaluetypes isa Vector, codes) && length(codes[1].code) == length(codes[2].code) || return true
     # A generated function can write other code for another type. The core has one for each line of a kernel, which writes the same.
     Base.hasgenerator(a.method) && codes[1].code != codes[2].code && return true
-    any(((x, y),) -> x === nothing || y === nothing || tells_apart(x, y, seen; halves), zip(map(calls_in, codes)...))
+    any(((x, y),) -> x === nothing || y === nothing || tells_apart(x, y, seen; halves),
+        zip(map(code -> calls_in(code, is_an_authors(a.method.module)), codes)...))
 end
-"Whether a value can be one of two or more arrays, as after a branch that takes one of them."
-is_one_of_several(T) = T isa Union && count(X -> X <: AbstractArray, Base.uniontypes(T)) > 1
+"""
+Whether a value can be one of several arrays, as after a branch that takes one of them, and one of these is of a type that the gradient can hold as another. An
+`Array` and what only looks into one stay what they are, and so does a row. Of `-(A')` it has a `Matrix`, where Julia has an `Adjoint`.
+"""
+is_one_of_several(T) = T isa Union && (arrays = filter(X -> X <: AbstractArray, Base.uniontypes(T)); length(arrays) > 1 && !all(is_plain, arrays))
+is_plain(T) = T <: Array || T <: Union{SubArray,Base.ReshapedArray,Adjoint{<:Any,<:AbstractVector},Transpose{<:Any,<:AbstractVector}} && is_plain(fieldtype(T, :parent))
 """
 The state of an iteration is a number for a `Matrix` and a tuple for a `LowerTriangular`. A loop, and `(x, rest...) = A`, only hand it back, and in their code
-stands Julia's function itself. A call that an author wrote names it through the module, and stands under this name in what `calls_in` gives.
+stands Julia's function itself. A call that an author wrote names it through the module, and stands under this name in what `calls_in` gives. Julia's own code,
+such as that of a sum with an `if`, hands it back too.
 """
 function a_state_by_hand end
+is_an_authors(m::Module) = !by_convention(m) && !is_known_package(Base.moduleroot(m))
 const TAKES_THE_REST = Any[Base.rest, Base.split_rest]
 const HANDS_OUT_A_STATE = Any[iterate, Base.indexed_iterate, TAKES_THE_REST...]
 "The signatures of the calls in the code of one function, statement by statement: `Tuple{}` for a statement without one, and `nothing` for one that cannot be followed."
-function calls_in(code::Core.CodeInfo)
+function calls_in(code::Core.CodeInfo, authors::Bool)
     type_of, value_of = types_and_values(code)
     # Julia notes no type for the mark of a bounds check.
     is_mark(a) = Meta.isexpr(a isa Core.SSAValue ? code.code[a.id] : a, :boundscheck)
@@ -261,7 +268,7 @@ function calls_in(code::Core.CodeInfo)
         Meta.isexpr(s, (:foreigncall, :cfunction)) && return call(Any[Nothing; map(type_of, s.args[6:end])])
         Meta.isexpr(s, :call) || return Tuple{}
         types = Any[is_mark(a) ? Bool : type_of(a) for a in s.args]
-        written = !(s.args[1] isa GlobalRef && s.args[1].mod === Base)
+        written = authors && !(s.args[1] isa GlobalRef && s.args[1].mod === Base)
         written && any(g -> g === value_of(s.args[1]), HANDS_OUT_A_STATE) && return call(Any[typeof(a_state_by_hand); types])
         value_of(s.args[1]) === Core._apply_iterate || return call(types)
         # `f(xs...)`, where it is known what stands in `xs`.

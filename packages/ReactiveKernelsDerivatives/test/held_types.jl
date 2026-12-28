@@ -31,6 +31,8 @@ const OWN = quote
     rest_at(D) = 1.0 * length(Base.rest(D, 2)); the_rest(D) = ((x, r...) = D; x + 2.0 * sum(r)); entries(D) = (s = 0.0; for x in D; s += x; end; s); numbered(D) = (s = 0.0; for (i, x) in enumerate(D); s += i * x; end; s)
     by_keys(D) = (s = 0.0; for i in keys(D); s += i[1] * D[i]; end; s); by_pairs(D) = (s = 0.0; for (i, x) in pairs(D); s += i[1] * x; end; s)
     one_of(n, D, E, F) = kind(n > 1 ? D : n > 0 ? E : F); alike(A) = 2.0; one_alike(n, D, E, F) = alike(n > 1 ? D : n > 0 ? E : F)
+    with_if(D) = sum(x for x in D if x > 0.4); list_with_if(D) = sum([2.0 * x for x in D if x > 0.4]); zip_with_if(D, E) = sum(x * y for (x, y) in zip(D, E) if x > 0.4); filtered(D) = (s = 0.0; for x in Iterators.filter(x -> x > 0.4, D); s += x; end; s)
+    place(v::Vector{Float64}) = 1.0; place(v) = 2.0; either_vector(n, y, D) = place(n > 1 ? y[1:2] : view(y, 1:2)) * D[1, 1]
     struct Either; A::Union{M,T}; end; in_a_field(D) = kind(Either(D).A)
     half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
     @generated same_code(A) = :(size(A, 1) * 1.0); @generated generated(A) = A <: T ? :(1.0) : :(2.0); caught(A) = (r = 0.0; try; r = 1.0 * kind(A); error("x"); catch; end; r)
@@ -169,8 +171,9 @@ end
     for line in ("state($D) * q[1]", "state_of_base($D) * q[1]", "(state_field($D) == 2 ? 2.0 : 1.0) * q[1]", "state_type($D) * q[1]", "rest_at($D) * q[1]", "length(Base.rest($D, 2)) * q[1]", "one_of(2, $three) * q[1]", "in_a_field($D) * q[1]")
         @test (line, contains(said(m, line), "can go by the type of what it gets, and Julia has a ")) == (line, true)
     end
-    # A loop only hands the state back.
-    for line in ("entries($D) * q[1]", "numbered($D) * q[1]", "the_rest($D) * q[1]", "state(collect($D)) * q[1]", "rest_at(collect($D)) * q[1]", "length(Base.rest(collect($D), 2)) * q[1]", "one_alike(2, $three) * q[1]")
+    # A loop only hands the state back, and so does Julia's code for a sum with an `if`. A vector and a view of one stay what they are.
+    for line in ("entries($D) * q[1]", "numbered($D) * q[1]", "the_rest($D) * q[1]", "state(collect($D)) * q[1]", "rest_at(collect($D)) * q[1]", "length(Base.rest(collect($D), 2)) * q[1]", "one_alike(2, $three) * q[1]",
+            "with_if($D) * q[1]", "list_with_if($D) * q[1]", "zip_with_if($D, K) * q[1]", "filtered($D) * q[1]", "either_vector(2, y, $D) * q[1]", "either_vector(1, y, $D) * q[1]")
         @test (line, verdict(a_kernel(m, "($THERE; $line)")...)) == (line, :right)
     end
 end
