@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.419
+
+- **Fixed: a division by the exponential of a matrix.** `exp(A)` of a square
+  matrix is the matrix exponential. In a dotted division a kernel took the
+  exponential of each entry of `A` instead, without an error: `X ./ exp(A)`, a
+  sum of it, and `X ./ (1.0 * exp(A))`. The same held for `inv.(1.0 * exp(A))`.
+  All of them now give Julia's result, in `prepare` and in
+  `prepare_nonallocating`. Divisions by the exponential of a number keep their
+  values. `simplify = false` was right before. `log.(exp(A))` and its relatives
+  are right since 0.2.343.
+
 ## 0.2.418
 
 - **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written

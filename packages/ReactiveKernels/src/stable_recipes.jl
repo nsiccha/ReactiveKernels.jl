@@ -61,7 +61,7 @@ end
 
 function _stable_body(view, params, definitions = Dict{Symbol,Any}())
     ast = Expr(:->, Expr(:tuple, params...), Expr(:block, _stable_lazy(view)))
-    rewritten = _stable_rewrites(ast, (), definitions; parts = false)
+    rewritten = _stable_rewrites(ast, (), definitions; parts = false, asks = true)
     rewritten === ast && return nothing
     body = rewritten.args[2]
     body = length(body.args) == 1 ? only(body.args) : body

@@ -284,6 +284,12 @@ function _joined_operand!(vectors, reads, ctx::_JoinedContext, ex)
     if call !== nothing
         f, operands = call
         f in _JOINED_ARITHMETIC || f === Base.literal_pow && _joined_power(ctx, ex) || return false
+        # A division by `exp(x)`: of a matrix `x`, that is the matrix exponential, which
+        # no entry of `x` gives.
+        if (f === _rk_div_by_half_of || f === _rk_div_by_unit_half_of) && length(operands) > 1
+            X = ctx.type_of(ex.args[end - 1])
+            X isa Type && X <: _JoinedNumber || return false
+        end
         for k in 3:length(ex.args)
             if !(k in operands)
                 # `_rw_shared` computes with these before the loop.

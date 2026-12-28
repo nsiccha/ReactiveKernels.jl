@@ -3,6 +3,7 @@ module StableOneNumberTests
 # form is computed once for all entries, as Julia computes the number once.
 # Around the exponential of a matrix, the call reads the matrix function.
 using ReactiveKernels, LogExpFunctions, MutatingFunctions, LinearAlgebra, Test
+import ReactiveKernels as RK
 
 @kernel son_mix(t::Float64, a::Vector{Float64}, b::Vector{Float64}) = begin
     p = logistic(t)
@@ -53,6 +54,60 @@ end
     return Y
 end
 
+# A division by it: in place, by a name, of an expression, in sums that share a loop,
+# and in a loop.
+@kernel son_matrix_divisions(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    E = exp(A)
+    named = B ./ E
+    placed = 2.0 ./ exp(-B)
+    computed = B ./ exp(0.5 .* A)
+    around = log.(E ./ exp(0.1 .* B))
+    total = sum(B ./ exp(A))
+    squares = sum(abs2, named) + sum(named)
+    looped::Float64 = begin
+        s = exp(A)
+        t = 0.0
+        for i in 1:2
+            t += sum(B ./ s)
+        end
+        t
+    end
+    return (named, placed, computed, around, total, squares, looped)
+end
+plain_matrix_divisions(A, B) = (B ./ exp(A), 2.0 ./ exp(-B), B ./ exp(0.5 .* A), log.(exp(A) ./ exp(0.1 .* B)),
+                                sum(B ./ exp(A)), sum(abs2, B ./ exp(A)) + sum(B ./ exp(A)), 2 * sum(B ./ exp(A)))
+# With a unit beside it, on either side and with a dot or without.
+@kernel son_matrix_units(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    a = B ./ (1.0 * exp(A))
+    b = B ./ (exp(A) * 1.0)
+    c = B ./ (1.0 .* exp(A))
+    d = B ./ (exp(A) .* 1.0)
+    e = inv.(1.0 * exp(A))
+    f = inv.(exp(A) .* 1.0)
+    total = sum(B ./ (1.0 * exp(A)))
+    return (a, b, c, d, e, f, total)
+end
+plain_matrix_units(A, B) = (Q = B ./ exp(A); (Q, Q, Q, Q, inv.(exp(A)), inv.(exp(A)), sum(Q)))
+# The same around one number keeps the form that does not overflow.
+@kernel son_number_units(s::Float64, x::Vector{Float64}) = begin
+    a = x ./ (1.0 * exp(s))
+    b = x ./ (exp(s) * 1.0)
+    c = x ./ (1.0 .* exp(s))
+    d = x ./ (exp(s) .* 1.0)
+    e = inv.(1.0 * exp(s))
+    f = inv.(exp(s) .* 1.0)
+    return (a, b, c, d, e, f)
+end
+# A matrix function whose value multiplies in its own way, and only from the left.
+struct SonRows
+    m::Matrix{Float64}
+end
+Base.exp(r::SonRows) = SonRows(exp(r.m))
+Base.:*(r::SonRows, c::Float64) = 2c .* r.m
+@kernel son_own_unit(r::SonRows, B::Matrix{Float64}) = begin
+    y = B ./ (exp(r) * 1.0)
+    return y
+end
 # A logarithm around the matrix function, and around both kinds at once.
 @kernel son_matrix_logs(A::Matrix{Float64}, B::Matrix{Float64}) = begin
     a = log.(1 .+ exp(A))
@@ -111,6 +166,25 @@ end
     @test prepare(son_matrix_power)(A) ≈ exp(A) .^ -1 rtol = 1e-14
     # The entries of `exp(A)` are positive, and those of `exp(B)` below 1.
     A, B = [-1.0 0.2; 0.3 -2.0], [-1.0 0.2; 0.3 -2.0]
+    for (kernel, plain) in ((son_matrix_divisions, plain_matrix_divisions), (son_matrix_units, plain_matrix_units))
+        for k in (prepare(kernel), prepare_nonallocating(kernel, A, B))
+            for (have, want) in zip(k(A, B), plain(A, B))
+                @test have ≈ want rtol = 1e-13
+            end
+        end
+    end
+    @test prepare(son_own_unit)(SonRows(A), B) ≈ B ./ (2 .* exp(A)) rtol = 1e-13
+    # `exp(-800)` is 0, and the quotient is a number again.
+    tiny = 1e-300
+    for k in (prepare(son_number_units), prepare_nonallocating(son_number_units, -800.0, [tiny]))
+        a, b, c, d, e, f = k(-800.0, [tiny])
+        for quotient in (a, b, c, d)
+            @test only(quotient) ≈ exp(800 + log(tiny)) rtol = 1e-12
+        end
+        a, b, c, d, e, f = k(-700.0, [tiny])
+        @test only(e) ≈ exp(700) rtol = 1e-12
+        @test only(f) ≈ exp(700) rtol = 1e-12
+    end
     for k in (prepare(son_matrix_logs), prepare_nonallocating(son_matrix_logs, A, B))
         for (have, want) in zip(k(A, B), plain_matrix_logs(A, B))
             @test have ≈ want rtol = 1e-13
@@ -118,5 +192,31 @@ end
     end
     # One number beside a vector keeps the form that does not overflow.
     @test prepare(son_log_add)(900.0, [900.0, 0.0]) ≈ [900 + log(2), 900.0]
+end
+
+# The program that a source-reading backend translates (`jax_source`) runs in Julia too.
+function son_translated(body, names...)
+    ex = Meta.parse(body)
+    lazy = RK._stable_lazy(RK._stable_view(ex, Symbol[names...], @__MODULE__))
+    program = Expr(:->, Expr(:tuple, names...), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
+    stable = RK._stable_rewrites(program, (); parts = false, asks = true)
+    @test stable != program
+    f = Core.eval(@__MODULE__, stable)
+    (args...) -> Base.invokelatest(f, args...)
+end
+@testset "the program for a printer: $body" for body in (
+        "B ./ exp(A)", "begin; E = exp(A); B ./ E; end", "B ./ (1.0 * exp(A))", "B ./ (exp(A) .* 1.0)",
+        "inv.(exp(A))", "inv.(1.0 .* exp(A))", "log.(exp(A))", "log.(1.0 .* exp(A))", "log1p.(exp(A))",
+        "log.(1 .+ exp(A))", "log.(exp(A) .+ exp.(B))", "exp(A) .- 1", "1 .- exp(A)", "sqrt.(exp(A))", "exp(A) .^ -1")
+    A, B = [0.1 0.2; 0.3 -0.1], [1.0 2.0; 3.0 4.0]
+    as_written = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, :A, :B), Meta.parse(body)))
+    @test son_translated(body, :A, :B)(A, B) ≈ Base.invokelatest(as_written, A, B) rtol = 1e-13
+end
+@testset "the program for a printer, of one number: $body" for (body, value) in (
+        "x ./ exp(s)" => s -> exp(log(1e-300) - s), "x ./ (1.0 .* exp(s))" => s -> exp(log(1e-300) - s),
+        "x .* log.(exp(s))" => s -> 1e-300 * s, "begin; q = 1 .- logistic(s); x .* log.(q); end" => s -> 1e-300 * loglogistic(-s))
+    for s in (-800.0, 800.0)
+        @test only(son_translated(body, :s, :x)(s, [1e-300])) ≈ value(s) rtol = 1e-11
+    end
 end
 end
