@@ -95,12 +95,12 @@ _LaneKernel{N}(f::F, constants::C, callables::O) where {N,F,C,O} =
 # concretely typed table.
 Base.@nospecializeinfer function _native_table(ast::Expr, @nospecialize(ops::Tuple))
     reads = _callable_reads(ast.args[2])
-    reads === nothing && return ops
+    reads === nothing && return _shared_operands(ast, ops)
     entries = Vector{Any}(undef, length(ops))
     for i in eachindex(entries)
         entries[i] = i in reads ? getfield(ops, i) : nothing
     end
-    (entries...,)
+    _shared_operands(ast, (entries...,))
 end
 
 # The lane kernel of a plan with one WANT that a destination form produces,

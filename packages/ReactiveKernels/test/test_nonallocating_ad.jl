@@ -1093,6 +1093,32 @@ naad_wide_bundle(n, w) = NamedTuple{(:w, (Symbol(:f, i) for i in 2:n)...)}(
     out
 end
 
+# Before a step fills its array again it compares the array's address with those of
+# the named tuple's arrays. Where that check is not inlined, an Enzyme without the
+# repair makes a zero-filled copy of the last of them on every gradient call. The
+# gradient is right. This needs only Enzyme
+# (`benchmark/repro_enzyme_const_compared_address.jl`, Enzyme snag
+# `const-array-comp-692ff5bf`), so the control below asks that Enzyme.
+@noinline naad_apart(c, data) = pointer(c) != pointer(data[1])
+@noinline naad_reused(c, data) = naad_apart(c, data) ? c : zero(c)
+function naad_compared_address(x, contexts::Vararg{Any,N}) where {N}
+    data, buffers = contexts
+    y = naad_reused(buffers[1], data)
+    for i in eachindex(x)
+        y[i] = data[1][i] + x[i]
+    end
+    sum(abs2, y)
+end
+function naad_compared_address_bytes()
+    x, dx, data = ones(12), zeros(12), (ones(12),)
+    buffers, shadows = (zeros(12),), (zeros(12),)
+    gradient!(dx, x, data, buffers, shadows) = (Enzyme.autodiff(Enzyme.Reverse,
+        naad_compared_address, Enzyme.Active, Enzyme.Duplicated(x, dx), Enzyme.Const(data),
+        Enzyme.Duplicated(buffers, shadows)); nothing)
+    gradient!(dx, x, data, buffers, shadows)
+    @allocated gradient!(dx, x, data, buffers, shadows)
+end
+
 @testset "reverse through owned arrays over a named tuple of $n fields" for n in (32, 33, 75)
     fill_step = @kernel naad_wide_fill(x::Vector{Float64}, D) = begin
         y = naad_bundle_shift(D, x)
@@ -1128,7 +1154,8 @@ end
             @test value ≈ sum(abs2, w .+ point)
             @test grad ≈ 2 .* (w .+ point)
         end
-        @test warm_bytes(prep, grad, x, D) == 0
+        bytes = warm_bytes(prep, grad, x, D)
+        @test bytes == 0 broken = bytes > 0 && naad_compared_address_bytes() > 0
     end
     # A previous result passed back in the first or the last of the fields is
     # never the buffer the next result is written to.
@@ -2391,9 +2418,11 @@ end
 # The differentiated program's broadcast loop reads operands of the
 # destination's shape at its own linear index (`_ad_na_direct_fill!`), and a
 # row extruded along a matrix once per column (`_ad_na_column_fill!`); any
-# other extrusion, a strided view and an operand sharing the destination's
-# memory keep the general loop. Each fills the slot's buffer with Base's
-# broadcast's values.
+# other extrusion and a strided view keep the general loop. Each fills the
+# slot's buffer with Base's broadcast's values. The destination may itself be an
+# operand. Another operand that shares its memory could be read after the loop
+# has written there, so the result is then a new array and the buffer keeps its
+# values (`_ad_na_shares_operand`).
 @testset "the differentiated broadcast loops read operands as Base's broadcast does" begin
     A = [0.1 * sin(i + 3j) for i in 1:5, j in 1:4]
     B = [cos(i * j) for i in 1:5, j in 1:4]
@@ -2404,11 +2433,18 @@ end
     lazy(f, args...) = Base.Broadcast.broadcasted(f, args...)
     for bc in (lazy(*, A, lazy(exp, B)), lazy(+, lazy(*, A, v'), Ref(2.0)),
                lazy(-, lazy(*, c, transpose(v)), B), lazy(*, A, reshape(v, 1, 4)),
-               lazy(*, A, view(repeat(B, 2), 1:2:9, :)), lazy(+, buffer, v'),
-               lazy(*, A, view(buffer, :, :)))
+               lazy(*, A, view(repeat(B, 2), 1:2:9, :)), lazy(+, buffer, v'))
         expected = copy(bc)
         @test ReactiveKernels._ad_na_materialize_loop!(slot, bc) === buffer
         @test buffer == expected
+    end
+    for shared in (view(buffer, :, :), view(buffer, 5:-1:1, :))
+        bc = lazy(*, A, shared)
+        expected, before = copy(bc), copy(buffer)
+        result = ReactiveKernels._ad_na_materialize_loop!(slot, bc)
+        @test result == expected
+        @test !Base.mightalias(result, buffer)
+        @test slot[] === buffer && buffer == before
     end
     Y = [0.1 * (i + 2j - k) for i in 1:3, j in 1:4, k in 1:2]
     cube = zeros(3, 4, 2)

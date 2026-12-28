@@ -8828,7 +8828,7 @@ _inline_native_plate_program(node, call, declared) =
 function _compile_plate_programs(ast, context::Module, native_context::GlobalRef;
                                  vector_tails::Bool = true)
     ast isa _PlateProgram &&
-        return _PlateCall(_compile(ast.ast, context, native_context; vector_tails))
+        return _PlateCall(_compile(_shared_plate_ast(ast), context, native_context; vector_tails))
     ast isa Expr || return ast
     ast.head === :quote && return ast
     Expr(ast.head, Any[_compile_plate_programs(arg, context, native_context; vector_tails)
@@ -10188,7 +10188,8 @@ end
 # (`_slot_type_expr`), so a position the kernel's own body left empty (a
 # recipe whose source runs in that body) is filled again from its recipe
 # (`_recipe_table_entry`); the enclosing lowering keeps it only where its body
-# references it.
+# references it. So is an operation named by position (`_shared_source`), whose
+# recipe holds the one with the authored names.
 Base.@nospecializeinfer function _table_ops(@nospecialize(constants::Tuple),
                                             @nospecialize(callables::Tuple),
                                             @nospecialize(recipes::Tuple))
@@ -10197,7 +10198,7 @@ Base.@nospecializeinfer function _table_ops(@nospecialize(constants::Tuple),
         recipe = getfield(recipes, k)
         op = getfield(callables, k)
         ops[k] = recipe.op isa _BoundConstant ? _BoundConstant(getfield(constants, k)) :
-            op === nothing ? _recipe_table_entry(recipe) : op
+            op === nothing || _is_shared_source(op) ? _recipe_table_entry(recipe) : op
     end
     ops
 end

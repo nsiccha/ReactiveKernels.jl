@@ -208,6 +208,7 @@ const _MATRIX_CORE_TESTS = (
     "test_weighted_declaration_proof.jl",
     "test_weighted_runtime_types.jl",
     "test_plate_program_markers.jl",
+    "test_shared_plate_programs.jl",
     "test_ad_split.jl",
     "test_ad_preparation_compiles.jl",
     "test_type_stability_declarations.jl",

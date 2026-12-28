@@ -34,6 +34,7 @@ const FILES = [
     "test_nonallocating_scalar_products.jl",
     "test_nonallocating_readonly_cells.jl",
     "test_nonallocating_plate_lanes.jl",
+    "test_nonallocating_shared_plate_programs.jl",
     "test_nonallocating_gathered_row_sums.jl",
     "test_nonallocating_single_element.jl",
     "test_nonallocating_vec.jl",

@@ -128,6 +128,7 @@ _without_plans(b::_KernelBranch) = _PlainBranch(map(part -> _without_plans(getfi
 _without_plans(b::_KernelBranchCall{CI,TI,EI,Names}) where {CI,TI,EI,Names} = _KernelBranchCall(Val(CI), Val(TI), Val(EI), Val(Names),
     map(part -> _without_plans(getfield(b, part)), (:condition, :then_arm, :else_arm))...)
 function _arena_callable(f, recipe, known)
+    f = _authored_entry(f, recipe)
     own = _traced_function(f, known)
     own === nothing || return _InArena(own)
     answer = _answer_to(f)
