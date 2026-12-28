@@ -1,5 +1,5 @@
 module IndexedInvariantTests
-using ReactiveKernels, Test, Enzyme, DifferentiationInterface
+using ReactiveKernels, Test, Enzyme, DifferentiationInterface, MutatingFunctions
 import LogExpFunctions
 using LogExpFunctions: log1pexp
 
@@ -414,6 +414,84 @@ end
     @test k32(events, p32) ≈ reference(Float64.(p32), events, true)
 
     @test ReactiveKernels._indexed_data_safe((:tag, "label", 1:2:9, range(0.0, 1.0; length=4), p_view))
+end
+
+@kernel one_column_choices(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+# The number of table entries that a call fills, counted on the program itself:
+# each table is made by a call of `_indexed_map` with the part it covers.
+const FILLED = Ref(0)
+count_map(formula, array) = (FILLED[] += length(array); ReactiveKernels._indexed_map(formula, array))
+function filled_entries(k, args...)
+    replaced(x) = x == GlobalRef(ReactiveKernels, :_indexed_map) ? count_map :
+        x isa Expr ? Expr(x.head, map(replaced, x.args)...) :
+        x isa ReactiveKernels._PlateProgram ?
+            ReactiveKernels._PlateProgram(replaced(x.ast), x.axes, x.always_inline) : x
+    f = ReactiveKernels._compile(replaced(k.ast), ReactiveKernels,
+        GlobalRef(ReactiveKernels, Symbol("@_native_context")))
+    FILLED[] = 0
+    value = f(k.constants, k.callables, args...)
+    value, FILLED[]
+end
+
+@testset "a table covers the column that is read, and only where its entries are read often enough" begin
+    events_of(m, n = 3) = [Bool[isodd((i + j) ÷ 2) for j in 1:n] for i in 1:m]
+    plain(events, p) = sum((e[j] ? log(p[j, 2]) : log1p(-p[j, 2]) for e in events for j in eachindex(e)); init = 0.0)
+    slopes(events, p) = (d = zero(p); for e in events, j in eachindex(e); d[j, 2] += e[j] ? 1 / p[j, 2] : -1 / (1 - p[j, 2]); end; d)
+    wide = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:3, k in 1:50]
+    k = prepare(one_column_choices)
+    @test table_depths!(Int[], code_expr(k)) == [0, 0]
+    # Two tables of three entries, or none: 10 reads of an entry for each table.
+    for (m, entries) in ((0, 0), (1, 0), (2, 0), (19, 0), (20, 6), (400, 6))
+        value, filled = filled_entries(k, events_of(m), wide)
+        @test value ≈ plain(events_of(m), wide)
+        @test filled == entries
+    end
+    # Reads are counted event by event, whatever each event's length is.
+    ragged = [Bool[], Bool[true], Bool[true, false, true], Bool[false, false]]
+    @test filled_entries(k, ragged, wide) == (k(ragged, wide), 0)
+    @test filled_entries(k, repeat(ragged, 10), wide)[2] == 6
+    # Every column is read here, so a table covers them all.
+    all_columns = prepare(indexed_log_choices)
+    @test filled_entries(all_columns, events_of(37), wide)[2] == 2length(wide)
+    @test filled_entries(all_columns, events_of(5), wide)[2] == 0
+
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for reader in (k, prepare_nonallocating(one_column_choices)), m in (0, 1, 2, 40)
+        events = events_of(m)
+        for p in (wide, wide[:, 1:2])
+            @test reader(events, p) ≈ plain(events, p)
+        end
+        gradient = zero(wide)
+        Enzyme.autodiff(Reverse, Const(reader), Active, Const(events), Duplicated(wide, gradient))
+        @test gradient ≈ slopes(events, wide)
+    end
+    for reader in (k, prepare_nonallocating(one_column_choices)), m in (2, 40)
+        # An entry that no cell reads is not looked at.
+        elsewhere = copy(wide); elsewhere[1, 3] = -1.0
+        @test reader(events_of(m), elsewhere) ≈ plain(events_of(m), wide)
+        # One that is read raises as in Julia, and only in the arm that is taken.
+        invalid = copy(wide); invalid[1, 2] = -1.0
+        @test_throws DomainError reader(fill(Bool[true], m), invalid)
+        @test reader(fill(Bool[false], m), invalid) ≈ m * log(2)
+        # The column that is read does not exist: an error if a cell reads it.
+        @test reader(fill(Bool[], m), wide[:, 1:1]) == 0
+        @test_throws BoundsError reader(events_of(m), wide[:, 1:1])
+        @test_throws BoundsError reader(events_of(m, 4), wide)
+    end
+    # One program keeps its tables' storage from call to call: its size changes.
+    kept = prepare_nonallocating(one_column_choices)
+    for (m, n) in ((40, 3), (60, 2), (25, 3), (2, 3), (80, 1))
+        @test kept(events_of(m, n), wide[1:n, :]) ≈ plain(events_of(m, n), wide)
+    end
 end
 
 end

@@ -99,6 +99,18 @@ end
     :(length(array.arguments) == $(length(Bound)) && $checks)
 end
 
+# The part of an array that a gather with written positions can read, as `:, 3:3`
+# of `p[j, 3]`. It keeps the array's number of axes, so its table has the type
+# the whole array's would have, and a written position is 1 in it. A composed
+# array stays whole: its columns keep their own safety rules.
+_indexed_part(array, positions...) = array
+_indexed_part(array::Union{Array,SubArray}, positions...) = view(array, positions...)
+_indexed_part_exists(array, positions...) = true
+_indexed_part_exists(array::Union{Array,SubArray}, positions...) =
+    length(positions) == ndims(array) && checkbounds(Bool, array, positions...)
+_indexed_position(array, position) = position
+_indexed_position(array::Union{Array,SubArray}, position) = 1
+
 function _indexed_map(formula, array)
     result = Array{eltype(array)}(undef, size(array))
     @inbounds for i in eachindex(result, array)
@@ -327,6 +339,101 @@ function _indexed_coordinate_varies(x, outer, inner, definitions, inside,
                                         copy(seen)), x.args)
 end
 
+# The functions a loop's extent is computed with: queries of a shape, and the
+# read of the outer cell's own value whose shape is asked for.
+const _INDEXED_SHAPE_CALLS = (axes, eachindex, length, size, tuple, CartesianIndices,
+    Base.OneTo, Base.broadcastable, Base.Broadcast.preprocess,
+    Base.Broadcast._broadcast_getindex, _plate_read, _plate_require_axes,
+    _plate_broadcast_shape, _plate_cells, _plate_simd_cells)
+
+# `x` written with the names bound before the loop and its variable `outer`, or
+# `nothing` where anything but a query of a shape computes it.
+function _indexed_shape(x, outer, definitions, available, seen=())
+    if x isa Symbol
+        (x === outer || x in available) && return x
+        x in seen && return nothing
+        haskey(definitions, x) || return nothing
+        return _indexed_shape(definitions[x], outer, definitions, available, (seen..., x))
+    end
+    x isa Expr || return x isa Union{Number,QuoteNode,GlobalRef,Nothing} ? x : nothing
+    if x.head === :block
+        # A read marked in bounds holds its value in a local name.
+        name = _indexed_alias(x)
+        for statement in x.args
+            Meta.isexpr(statement, :local, 1) && (statement = only(statement.args))
+            Meta.isexpr(statement, :(=), 2) && first(statement.args) === name &&
+                return _indexed_shape(last(statement.args), outer, definitions, available, seen)
+        end
+        return name === nothing ? nothing : _indexed_shape(name, outer, definitions, available, seen)
+    end
+    call = x.head === :call
+    call || x.head === :tuple || return nothing
+    call && !any(f -> f === _cell_array_function(first(x.args)), _INDEXED_SHAPE_CALLS) &&
+        return nothing
+    arguments = Any[]
+    for a in x.args[(call ? 2 : 1):end]
+        shape = _indexed_shape(a, outer, definitions, available, seen)
+        shape === nothing && a !== nothing && return nothing
+        push!(arguments, shape)
+    end
+    call ? Expr(:call, first(x.args), arguments...) : Expr(:tuple, arguments...)
+end
+
+# How often one cell of `loop` runs `statement`: the product of the lengths of
+# the inner loops around it, or `nothing` where one is not known beforehand.
+function _indexed_reads(loop, statement, definitions, available)
+    nest = Any[]
+    function visit(x)
+        x === statement && return true
+        x isa Expr && !(x.head in (:quote, :inert)) || return false
+        inner = x.head === :for
+        inner && push!(nest, Meta.isexpr(first(x.args), :(=), 2) ? last(first(x.args).args) : nothing)
+        any(visit, x.args) && return true
+        inner && pop!(nest)
+        false
+    end
+    any(visit, loop.args[2].args) || return nothing
+    reads = 1
+    for iteration in nest
+        # `@simd` splits its range: the whole of it is its argument. The macro
+        # writes the function as `Base.simd_outer_range`.
+        Meta.isexpr(iteration, :call, 2) && Meta.isexpr(first(iteration.args), :., 2) &&
+            last(first(iteration.args).args) == QuoteNode(:simd_outer_range) &&
+            (iteration = last(iteration.args))
+        shape = _indexed_shape(iteration, loop.args[1].args[1], definitions, available)
+        shape === nothing && return nothing
+        extent = Expr(:call, GlobalRef(Base, :length), shape)
+        reads = reads === 1 ? extent : Expr(:call, GlobalRef(Base, :*), reads, extent)
+    end
+    reads
+end
+
+# From how many reads of each entry on the table of a formula pays. An entry is
+# evaluated twice, by the test and by the filling, and a read of the table is not
+# free: measured on x86-64, 8 to 12 reads for a logarithm, 4 to 7 for `exp`, 3 to
+# 4 for a softplus. In a composed formula the function that costs most decides.
+_indexed_break_even(formula) = formula === :input ? 10 :
+    min(first(formula) in (:rk_log1pexp, :rk_log1pexp_nonpositive, :log1pexp) ? 4 :
+        first(formula) === :exp ? 5 : 10, _indexed_break_even(last(formula)))
+
+# Whether the cells read a table's entries often enough to pay for it. The count
+# stops once it suffices, so for a table that pays it looks at a part of the
+# cells only.
+function _indexed_enough(loop, reads, entries, break_even)
+    reads === nothing && return true
+    seen, needed = gensym(:indexed_reads), gensym(:indexed_needed)
+    outer, domain = loop.args[1].args
+    enough = Expr(:call, GlobalRef(Base, :>=), seen, needed)
+    Expr(:let, Expr(:block, Expr(:(=), seen, 0),
+            Expr(:(=), needed, Expr(:call, GlobalRef(Base, :*), break_even,
+                Expr(:call, GlobalRef(Base, :length), entries)))),
+        Expr(:block,
+            Expr(:for, Expr(:(=), outer, domain), Expr(:block,
+                Expr(:(=), seen, Expr(:call, GlobalRef(Base, :+), seen, reads)),
+                Expr(:if, enough, Expr(:break)))),
+            enough))
+end
+
 function _indexed_loop(loop, available, definitions, statements, recipes, data_guard,
                        lanes)
     loop.head === :for && length(loop.args) == 2 || return nothing
@@ -359,19 +466,29 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
     transformed = IdDict{Any,Any}()
     gathers = Dict{Symbol,Any}()
     caches = Dict{Any,Symbol}()
+    parts = Dict{Any,Any}()
     prefix = Expr(:block)
     tests = Any[]
     function cached_read(argument, gather, root, formula)
         keys = get!(gathers, argument) do
             (gather, Any[gensym(:indexed_coordinate) for _ in gather.args[2:end]])
         end
-        table = get!(caches, _untyped((root, formula))) do
+        # The written positions of the gather: its table holds nothing else.
+        written = Any[i isa Int ? i : nothing for i in gather.args[2:end]]
+        fixed = _any_of(!isnothing, written)
+        positions = Any[i === nothing ? GlobalRef(Base, :(:)) : :($i:$i) for i in written]
+        part = fixed ? Expr(:call, GlobalRef(@__MODULE__, :_indexed_part), root, positions...) : root
+        used = get!(() -> (; part, fixed, root, positions, formulas = Set{Any}(), arguments = Symbol[]),
+                    parts, _untyped((root, written)))
+        push!(used.formulas, formula)
+        argument in used.arguments || push!(used.arguments, argument)
+        table = get!(caches, _untyped((root, written, formula))) do
             table = gensym(:indexed_invariant)
             tag = Expr(:call, GlobalRef(Base, :Val), QuoteNode(formula))
             flags = Expr(:call, GlobalRef(Base, :Val),
                 QuoteNode(_indexed_flags(root, definitions, recipes)))
-            push!(tests, Expr(:call, GlobalRef(@__MODULE__, :_indexed_safe), tag, root, flags))
-            build = Expr(:call, GlobalRef(@__MODULE__, :_indexed_map), tag, root)
+            push!(tests, Expr(:call, GlobalRef(@__MODULE__, :_indexed_safe), tag, part, flags))
+            build = Expr(:call, GlobalRef(@__MODULE__, :_indexed_map), tag, part)
             if lanes !== nothing
                 # The program binds this name to a lane slot it owns, typed
                 # from the root's static type.
@@ -384,7 +501,9 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
         end
         # The original scalar gather proves the corresponding table access
         # is valid. Bind its coordinates once; retain that read and its checks.
-        _inbounds_value(Expr(:ref, table, last(keys)...))
+        _inbounds_value(Expr(:ref, table, (i === nothing ? key :
+            Expr(:call, GlobalRef(@__MODULE__, :_indexed_position), root, i)
+            for (i, key) in _zip(written, last(keys)))...))
     end
     _index_run_visit(loop.args[2]) do statement
         statement.head === :(=) && length(statement.args) == 2 && statement.args[1] isa Symbol || return
@@ -462,7 +581,19 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
     end
     rewritten = _index_run_replace(x -> get(replacements, x, x), loop)
     push!(prefix.args, rewritten)
-    guard = foldl((a,b) -> Expr(:&&, a,b), tests)
+    # The reads are counted before an entry is tested, so a table that does not
+    # pay costs no more than its count.
+    before = Any[]
+    for used in values(parts)
+        used.fixed && push!(before,
+            Expr(:call, GlobalRef(@__MODULE__, :_indexed_part_exists), used.root, used.positions...))
+        counts = Any[_indexed_reads(loop, statements[a], definitions, available) for a in used.arguments]
+        reads = _any_of(isnothing, counts) ? nothing :
+            foldl((a, b) -> Expr(:call, GlobalRef(Base, :+), a, b), counts)
+        enough = _indexed_enough(loop, reads, used.part, sum(_indexed_break_even, used.formulas))
+        enough === true || push!(before, enough)
+    end
+    guard = foldl((a,b) -> Expr(:&&, a,b), Any[before; tests])
     # At least two outer iterations can reuse a table. The loop and storage
     # sizes remain runtime values; no input length enters emitted syntax.
     domain = loop.args[1].args[2]
