@@ -1161,6 +1161,50 @@ const ASKS_OF = map(k -> Ref{Any}(KernelCallee(k).prepared), (; list = asks_for_
 @kernel keyword_by_a_function(q::V, data::V) = begin; out = keyword_in_a_function(q, data); end
 const SCALED_BY = Ref{Any}(KernelCallee(scaled_by_another).prepared)
 @kernel keyword_by_a_reference(q::V, data::V) = begin; out::Float64 = SCALED_BY[](q, data); end
+# The same question outside of a method: every call of a prepared kernel asks whether it was
+# given an array of one. What the type of an input says about that costs nothing.
+const WithMissing = Vector{Union{Missing,Float64}}
+struct PerhapsWeighted
+    y::V
+    w::Union{Nothing,V}
+end
+mutable struct LinkedPart
+    a::V
+    next::Union{LinkedPart,Nothing}
+end
+struct WithFunction
+    a::V
+    f::Function
+end
+@noinline total_of(x::WithMissing) = sum(skipmissing(x))::Float64
+@noinline total_of(x::PerhapsWeighted) = (w = x.w; w === nothing ? sum(x.y) : sum(x.y .* w))::Float64
+@noinline total_of(x::Union{LinkedPart,WithFunction}) = x.a[1]
+@noinline total_of(x::Vector{Any}) = x[1]::Float64
+@noinline total_of(x::Dict{Symbol,Any}) = x[:a]::Float64
+@kernel asks_outside(x, y::V) = begin; out::Float64 = total_of(x) * (y isa Vector{Float64} ? y[1] : -1.0); end
+@kernel asks_nothing(x, y::V) = begin; out::Float64 = total_of(x) * y[1]; end
+@testset "a question of a kernel that no method calls" begin
+    y = [2.0, 3.0]
+    said = (WithMissing([1.0, missing, 2.0]), PerhapsWeighted(y, nothing), PerhapsWeighted(y, y), LinkedPart(y, LinkedPart(y, nothing)))
+    not_said = (WithFunction(y, sin), Any[1.0, y, "a"], Dict{Symbol,Any}(:a => 1.0, :b => y))
+    @test all(x -> ReactiveKernels._holds_none(typeof(x)), said)
+    @test !any(x -> ReactiveKernels._holds_none(typeof(x)), not_said)
+    for x in (said..., not_said...), kernel in (asks_outside, asks_nothing)
+        k = prepare(kernel; want = :out, type_stability = :error, exemplars = (x, y))
+        @test k(x, y) == 2 * total_of(x)
+    end
+    # One entry of many is missing, and none is looked at for the question.
+    many = WithMissing(ones(10_000))
+    many[3] = missing
+    bytes(k) = (k(many, y); @allocated k(many, y))
+    @test bytes(prepare(asks_outside; want = :out, exemplars = (many, y))) < 1_000
+    # A derivative does not go into the search.
+    @kernel of_a_function(a::Float64, x::WithFunction) = begin
+        lp = x.a isa Vector ? -sum(abs2, a .- x.a) / 2 : -1.0
+    end
+    g = ad_value_and_gradient_kernel(of_a_function, AutoEnzyme(); active = :a, want = :lp)
+    @test all(g(1.0, WithFunction(y, sin)) .≈ (-2.5, 3.0))
+end
 @testset "a type that something holds, in a question" begin
     in_question(name) = method(getfield(@__MODULE__, name), [:q => V, :data => V], :out; types = (; out = Float64))
     @testset "$name" for name in (:holds_two, :holds_ports, :holds_a_test, :holds_a_port, :holds_a_bound, :holds_in_a_tuple, :holds_in_a_constant, :holds_in_a_module, :holds_one_of_two,

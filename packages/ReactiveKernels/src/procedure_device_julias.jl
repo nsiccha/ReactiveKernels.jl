@@ -368,20 +368,47 @@ ProceduresDevice.on_julias(k::KernelSpec) = ProceduresDevice.on_julias(KernelCal
 # The type of an array of the arena is among the parameters of what holds one.
 _in_storage(@nospecialize(T)) = ProceduresDevice._names_ours(T)
 @generated _from_storage(::Type{A}) where {A<:Tuple} = any(_in_storage, fieldtypes(A))
+# Whether the type `T` says that a value of it holds no array but those that its parameters
+# name: a small union, as `Union{Missing,Float64}`, says so, and a type that comes back to
+# itself. One type that does not say so ends the search, so that `seen` needs no answers.
+function _holds_none(@nospecialize(T), seen = Base.IdSet{Any}())
+    T <: ProceduresDevice._HoldsNone && return true
+    T isa Union && return _holds_none(T.a, seen) && _holds_none(T.b, seen)
+    isconcretetype(T) || return false
+    T in seen && return true
+    push!(seen, T)
+    ProceduresDevice._on_heap(T) && return _holds_none(eltype(T), seen)
+    !isstructtype(T) || all(f -> _holds_none(fieldtype(T, f), seen), ProceduresDevice._fields_of_a_call(T))
+end
 # A prepared kernel that the code reaches through a value has no form in the slot. One that asks for a type
 # (`PreparedKernel.asks`) needs Julia's own arrays, where the types of its arguments name one of the arena.
-# A list of `Any` does not say in its type what it holds.
-_is_said(@nospecialize(T), around = ()) = isconcretetype(T) && (isbitstype(T) || T <: Union{Symbol,AbstractString,Module,Type} || T in around ||
-    (T <: Array ? _is_said(eltype(T), around) : isstructtype(T) && all(F -> _is_said(F, (around..., T)), fieldtypes(T))))
-@generated _can_hold_ours(::Type{A}) where {A} = _in_storage(A) || !_is_said(A)
+# A list of `Any` does not say in its type what it holds, so its entries are looked at.
+@generated _can_hold_ours(::Type{A}) where {A} = _in_storage(A) || !_holds_none(A)
 @inline _asks_given(k, arguments) = _can_hold_ours(typeof(arguments)) && k.asks && _given_ours(arguments) && _asks_in_storage()
-@inline _given_ours(arguments) = _can_hold_ours(typeof(arguments)) && (_from_storage(typeof(arguments)) || _holds_ours(arguments, Base.IdSet{Any}()))
-function _holds_ours(x, seen)
-    _in_storage(typeof(x)) && return true
-    _is_said(typeof(x)) && return false
-    ismutable(x) && (x in seen || (push!(seen, x); false)) && return false
-    x isa Array ? any(k -> isassigned(x, k) && _holds_ours(x[k], seen), eachindex(x)) : any(k -> isdefined(x, k) && _holds_ours(getfield(x, k), seen), 1:nfields(x))
+@inline _given_ours(arguments) = _can_hold_ours(typeof(arguments)) && (_from_storage(typeof(arguments)) || _holds_ours(arguments))
+# Looks at the values one after the other, as `_holds_one_of_a_slot` does. What it finds, only a
+# run can tell, and none of it is the program's: it is no finding of the type-stability check,
+# and it has no derivative.
+@noinline function _holds_ours(arguments)::Bool
+    seen, open, k = Set{Ptr{Cvoid}}(), Any[arguments], 0
+    later(@nospecialize(x)) = (x isa Number || x isa ProceduresDevice._HoldsNone || push!(open, x); nothing)
+    while k < length(open)
+        x = open[k += 1]
+        _in_storage(typeof(x)) && return true
+        _can_hold_ours(typeof(x)) || continue
+        address = ProceduresDevice._address(x)
+        address in seen && continue
+        push!(seen, address)
+        if ProceduresDevice._on_heap(typeof(x))
+            foreach(i -> isassigned(x, i) && later(x[i]), eachindex(x))
+        else
+            foreach(f -> isdefined(x, f) && later(getfield(x, f)), ProceduresDevice._fields_of_a_call(typeof(x)))
+        end
+    end
+    false
 end
+_code_boundary_calls(::Type{typeof(_holds_ours)}, ci, statement) = ()
+EnzymeCore.EnzymeRules.inactive(::typeof(_holds_ours), args...) = nothing
 _asks_in_storage() = ProceduresDevice._needs_julias("a kernel that the code reaches through a value or a function asks for a type")
 # A keyword takes what stands for its declared type (`_takes_device`) where another argument is
 # of the arena too. Every other call is checked as in Julia, so that the type of a value that
