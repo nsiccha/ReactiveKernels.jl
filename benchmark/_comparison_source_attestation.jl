@@ -22,7 +22,7 @@ const EIGHT_SCHOOLS_MODEL_SOURCE_CURRENT_DELTA =
 const MNIST_COMPARATOR_SOURCE_CURRENT_DELTA =
     "additive two-model native/bound/nonallocating matrix; published Turing/manual AD baselines unchanged; documentation markers plus terminal definition-only include guard"
 const MNIST_MODEL_SOURCE_CURRENT_DELTA =
-    "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe, and W as an AbstractMatrix, since the packed producer hands on a reshaped view."
+    "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe. The packed W is made from a copied slice, since W is declared a Matrix and a reshaped view is none."
 const SUM_TO_ZERO_MODEL_SOURCE_CURRENT_DELTA =
     "The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
 const EIGHT_SCHOOLS_RECORDED_TO_CURRENT_MODEL_SOURCE_DELTA =
@@ -308,43 +308,21 @@ function eight_schools_model_source_matches_recorded_current(current, recorded)
 end
 
 # The two MNIST kernels have identical packed/structured coefficient edges. The
-# published source declared `W::Matrix{Float64}` when a declared input was not
-# checked yet, so it ran on the same reshaped view. Both are undone once in the
-# text of each kernel, so a line elsewhere in the file does not count for it.
+# published source reshaped a view for `W::Matrix{Float64}`, when a declared
+# input was not checked yet.
 function _mnist_before_recipes(current)
-    text = _normalized_text(current)
-    for name in ("MNIST_LOGISTIC_SOURCE", "MNIST_LOGISTIC_OPTIMIZED_SOURCE")
-        opening = "\nconst $name = raw\"\"\"\n"
-        parts = split(text, opening)
-        length(parts) == 2 || return nothing
-        before, rest = parts
-        closing = findfirst("\n\"\"\"\n", rest)
-        closing === nothing && return nothing
-        kernel = _mnist_kernel_before_recipes(rest[1:first(closing)])
-        kernel === nothing && return nothing
-        text = before * opening * kernel * rest[(first(closing) + 1):end]
-    end
-    text
-end
-function _mnist_kernel_before_recipes(kernel)
-    signature = "\n" * """
-    @kernel model(unconstrained::Vector{Float64},
-                  W::AbstractMatrix{Float64}, b::Vector{Float64},
-    """
-    recipes = "\n" * """
-        @recipe W::AbstractMatrix{Float64} =
-            reshape(view(unconstrained, 1:(nonreference * feature_count)),
+    block = """
+        @recipe W::Matrix{Float64} =
+            reshape(unconstrained[1:(nonreference * feature_count)],
                     nonreference, feature_count)
         @recipe b::Vector{Float64} =
             unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
         @recipe unconstrained::Vector{Float64} = vcat(vec(W), b)
     """
-    for block in (signature, recipes)
-        published = replace(block, "@recipe " => "", "W::AbstractMatrix" => "W::Matrix")
-        kernel = _replace_exactly(kernel, block, published, 1)
-        kernel === nothing && return nothing
-    end
-    kernel
+    published = replace(block, "@recipe " => "",
+        "unconstrained[1:(nonreference * feature_count)]" =>
+            "view(unconstrained, 1:(nonreference * feature_count))")
+    _replace_exactly(_normalized_text(current), block, published, 2)
 end
 
 function mnist_model_source_preserves_published_authority(current, published)
