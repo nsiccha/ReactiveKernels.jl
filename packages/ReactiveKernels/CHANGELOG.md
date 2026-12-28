@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.440
+
+- **Fixed:** `partition_footprint` and `partition_footprints` left out entries of a
+  matrix that a value depends on. Where a plate is computed whole, as when a
+  `cumsum` reads it, and bound data name the rows it reads, `sum(X[r, :])` and
+  `X[r, 2]` listed entries of the first column only. They now list the whole rows
+  `r`, as other cells do. A caller that recomputes only when a listed entry
+  changes could keep an old value. Values and gradients were right.
+
 ## 0.2.439
 
 - **The warning about a cell of several number types says what to write.** For
