@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.413
+## 0.2.410
 
 - **Fixed:** a gradient written into the caller's array could overwrite other memory.
   `ad_value_and_gradient!`, `ad_value_and_pullback!`, `ad_hvp!`, `ad_gradient_and_hvp!`,
