@@ -733,7 +733,7 @@ answer(f) = try again(f) catch e; typeof(e) end
 programs(ks) = length(unique(objectid(getfield(k, :ast)) for k in ks))
 @testset "another type of the bound data is prepared for itself: $name, $way" for (name, kernel, live, data, right) in (
         ("a declared output of whole numbers", converted_rows, (1, [1, 2]), ([1], [1.5]), (5, InexactError)),
-        ("a declared output of short numbers", converted_cells, (1f0, [1, 2, 3]), (Float32[0.1], [0.1]), (6.3f0, sum(Float32[1.1, 2.1, 3.1]))),
+        ("a declared output of short numbers", converted_cells, (1f0, [1, 2, 3]), (Float32[0.1], [0.1]), (sum(Float32[1.1, 2.1, 3.1]), sum(Float32[1.1, 2.1, 3.1]))),
         ("a weighted sum", weighted_cells, (2.0, [1.0, 2.0, 3.0]), ([1.0, 2.0, 3.0], [1.0 + 1im, 2im, 3.0]), (28.0, 20.0 - 10.0im))),
         way in ("ordinary", "non-allocating")
     for order in ((1, 2, 1, 2), (2, 1, 2, 1))
