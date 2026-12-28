@@ -50,9 +50,9 @@ end
 
 @inline _over(f, op, a, ::Colon, init) = _reduce(f, op, a, init)
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, ::Nothing) where {T} =
-    Core.Compiler.return_type(f, Tuple{T}) === Union{} ? _reduce_nothing(f, a) : _along(f, op, a, axis, _of_no_lane(f, op, T))
+    _has_no_value(f, T) ? _reduce_nothing(f, a) : _along(f, op, a, axis, _of_no_lane(f, op, T))
 @inline _over(f, op, a::DeviceArray{T}, axis::Int, init::Number) where {T} =
-    Core.Compiler.return_type(f, Tuple{T}) === Union{} ? _reduce_nothing(f, a) :
+    _has_no_value(f, T) ? _reduce_nothing(f, a) :
     _along(f, op, a, axis, convert(Base.promote_op(op, typeof(init), Core.Compiler.return_type(f, Tuple{T})), init))
 # A running value that is no number has the type of `init`, as in Base. `logsumexp(a; dims = 1)`
 # has a pair, the largest entry so far and a sum beside it.

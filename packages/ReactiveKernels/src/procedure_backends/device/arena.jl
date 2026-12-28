@@ -562,7 +562,11 @@ end
 @inline _in_memory(::typeof(identity), ::_Multiplying, a::_Flipped{<:Real}) = parent(a)
 @inline _reduce(f, op, a, init) = _fold(f, op, a, init, 1)
 @inline _reduce(f, op::Union{_Adding,_Multiplying}, a::Union{DeviceArray,Wrapped}, ::Nothing) =
-    Core.Compiler.return_type(f, Tuple{eltype(a)}) === Union{} ? _reduce_nothing(f, a) : _fold(f, op, a, _of_none(f, op, eltype(a)), 1)
+    _has_no_value(f, eltype(a)) ? _reduce_nothing(f, a) : _fold(f, op, a, _of_none(f, op, eltype(a)), 1)
+# Asked with the type written out, for Julia to answer it when it compiles the call. Written as
+# a plain call in the methods that reduce, the question of a sum within the function of another
+# sum counts as a recursion for Julia, and stays a call that a run makes.
+@inline @generated _has_no_value(f, ::Type{T}) where {T} = :(Core.Compiler.return_type(f, $(Tuple{T})) === Union{})
 # With a function that never returns, as one with a question that only Julia's own arrays answer.
 @inline _reduce_nothing(f, a) = (length(a) == 0 || f(_first(a)); _needs_julias("a reduction calls a function that has no value for an array of an item's storage"))
 @inline function _reduce(f, op, a::Union{DeviceArray,Wrapped}, ::Nothing)
