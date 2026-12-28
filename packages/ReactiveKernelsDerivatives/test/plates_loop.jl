@@ -758,10 +758,10 @@ end
 # A loop of which every array has an entry for each row asks for that once, in front, and runs
 # several rows at a time. Any other loop keeps the check in its rows, and runs them one by one.
 const AT_ONCE = (own_entries = n -> (toy(n, 0.4), toy(n, 0.7)), three_arrays = n -> (toy(n, 0.4), toy(n, 0.7), 0.5 .+ toy(n, 0.1) .^ 2))
-const ONE_BY_ONE = (looked_up = n -> (toy(3, 0.4), toy(n, 0.7), [mod1(i, 3) for i in 1:n]),
+const ROW_BY_ROW = (looked_up = n -> (toy(3, 0.4), toy(n, 0.7), [mod1(i, 3) for i in 1:n]),
     both_ways = n -> (toy(n, 0.4), toy(n, 0.7), [mod1(i, min(n, 3)) for i in 1:n]),
     beside_the_rows = n -> (toy(2, 0.3), toy(n, 0.7), toy(n, 0.2)), of_a_matrix = n -> (toy(2, 0.3), toy(n, 0.7), [toy(n, 0.2) toy(n, 0.9)]))
-@testset "rows at once: $name" for (name, args_of) in pairs(merge(AT_ONCE, ONE_BY_ONE))
+@testset "rows at once: $name" for (name, args_of) in pairs(merge(AT_ONCE, ROW_BY_ROW))
     kernel, at_once = getglobal(LoopedPlates, name), haskey(AT_ONCE, name)
     text = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
     names(call) = Set(m[1] for m in eachmatch(call, text))
