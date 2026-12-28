@@ -1032,8 +1032,11 @@ end
     exact = prepare(gradient_kernel(NormalColumns.upper; active = (:A, :m)))(args...)
     @test all(close_to(a, b; tolerance = 1e-5) for (a, b) in zip(Tuple(ours)[2:3], Tuple(exact)[2:3]))
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
-    # WebGPU does not take this one yet: it has no `add_inverse!` for its arrays.
-    source = shader_unless(e -> e isa MethodError && e.f === ReactiveKernelsDerivatives.add_inverse!, g, map(x -> Float32.(x), args)...)
+    # WebGPU does not take this one yet: an item has no storage for the factorization, and
+    # `add_inverse!` no method for its arrays.
+    numbers = map(x -> Float32.(x), args)
+    needs_factor() = any(r -> occursin("`Cholesky{Float32, Matrix{Float32}}`, for which an item has no storage", string(r)), ReactiveKernelsWGSL.wgsl_refusals(g, numbers...))
+    source = shader_unless(e -> e isa ReactiveKernelsWGSL.WGSLEmissionError && occursin("no method", e.message) && needs_factor(), g, numbers...)
     @test source === nothing || occursin("@compute", source.shader)
 end
 @testset "a normal density over no columns, with an infinite weight" begin

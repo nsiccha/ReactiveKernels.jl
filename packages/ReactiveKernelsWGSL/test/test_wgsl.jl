@@ -1763,6 +1763,25 @@ end
         @test rk_wgsl_evaluate(source, (; x), length(x))["y"] ≈ prepare(wgsl_named).(x)
     end
 end
+wgsl_only_vectors(x::Vector) = 1.0
+@kernel wgsl_applicable(x::Vector{Float64}) = begin
+    in_sum::Float64 = sum(v -> applicable(sin, v) ? v : 2v, x)
+    number::Float64 = applicable(sin, x[1]) ? x[1] : 0.0
+    no_method::Float64 = applicable(sin, "a") ? x[1] : 0.0
+    array::Float64 = applicable(sum, x) ? sum(x) : 0.0
+    made::Float64 = applicable(wgsl_only_vectors, 2 .* x) ? 1.0 : 2.0
+    two::Float64 = applicable(+, x, x[1]) ? 1.0 : 2.0
+end
+@testset "wgsl_source: a question for a method: $want" for want in (:in_sum, :number, :no_method, :array, :made, :two)
+    # The answer is certain when the code is compiled, for numbers as for arrays.
+    x = [0.3, 0.1, 0.25]
+    source = wgsl_source(wgsl_applicable, x; want)
+    @test source isa WGSLSource
+    if rk_wgsl_available(source)
+        xs = [x 2 .* x]
+        @test rk_wgsl_evaluate(source, (; x = vec(xs)), 2)[string(want)] ≈ map(prepare(wgsl_applicable; want), eachcol(xs) .|> collect)
+    end
+end
 wgsl_hides(r) = (l = Vector{Vector{Float64}}(undef, 1); l[1] = r; r[1] = 7.0; l[1][1])
 @kernel wgsl_needs_arrays(x::Vector{Float64}) = begin
     r = 2 .* x
