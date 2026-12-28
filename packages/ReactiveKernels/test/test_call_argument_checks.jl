@@ -514,6 +514,7 @@ refuses(f, T) = try
 catch e
     e isa MethodError && e.f isa ReactiveKernels._AuthoredInputCheck && typeof(only(e.args)) === T
 end
+told(f) = try f(); "" catch e; sprint(showerror, e) end
 const W, W32, KS, KS32 = [1.5, 2.5], Float32[1.5, 2.5], [0.5, 1.5, 2.5], Float32[0.5, 1.5]
 @testset "one question per call for an array that a step makes: $name" for (name, kernel, value, w, ks, T) in (
         ("an argument only the check reads", made_shared, 9.0, W32, KS, Vector{Float32}),
@@ -538,10 +539,12 @@ end
     @test without_cell_checks(copied, x, index, KS)
     @test !without_cell_checks(viewed, x, index, KS)
     @test refuses(() -> viewed(x, index, KS), V)
+    @test occursin("Write `view(x, index)` for a view.", told(() -> viewed(x, index, KS)))
     # An element that is a view itself is one, and no copy.
     columns = collect(eachcol([1.0 2.0; 3.0 4.0]))
     @test viewed(columns, 2, KS) == 30.5
     @test refuses(() -> copied(columns, 2, KS), eltype(columns))
+    @test !occursin("view(x, index)", told(() -> copied(columns, 2, KS)))
     @test !without_cell_checks(copied, columns, 2, KS)
 end
 

@@ -46,6 +46,7 @@ are recorded in the git history only.
   2,000 rows takes 34 ns where it took 772 ns.
 - **Breaking:** in a cell, a called kernel that declares a `SubArray` refuses the part `v = x[index]`
   that a step chose, as a call outside a plate does: it is a copy. Write `view(x, index)` for a view.
+  Where a declared view is given an array, the message says so.
 - **An argument that only a check reads is computed.** A plan that dropped such a check can cost
   more now, by what computes that argument.
 - **Breaking:** where a kernel has two ways to a value (`@recipe n = other(y, z)`) and the way that
