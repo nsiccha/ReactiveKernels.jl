@@ -2894,7 +2894,12 @@ end
     reverse = prepare_ad(prepare_nonallocating(NaadLiteralPower.TOP; have = (:x, :w),
                                                want = :total),
                          NA_AD_BACKEND, args...; active = (:x, :w))
-    @test ad_value_and_gradient(reverse, args...) == ad_value_and_gradient(reference, args...)
+    # A slope in `x` adds three terms of different size, and the order in which each of
+    # the two programs adds them is the compiler's: the last digit can differ.
+    value, slopes = ad_value_and_gradient(reverse, args...)
+    reference_value, reference_slopes = ad_value_and_gradient(reference, args...)
+    @test value == reference_value
+    @test all(isapprox.(slopes, reference_slopes; rtol = 1e-14))
     have = (:w, :xs, :g0)
     ordinary = prepare(NaadLiteralPower.SCAN; have, want = :total)
     nonallocating = prepare_nonallocating(NaadLiteralPower.SCAN; have, want = :total)
