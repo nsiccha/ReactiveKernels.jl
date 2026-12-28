@@ -429,7 +429,7 @@ end
 end
 @testset "a cell of two number types is told to use `zero(xi)`" begin
 values_level() do
-    advice = r"The cell value of `q` is not concretely typed.*It can return `(Float64|Int64)` or `(Float64|Int64)`.*incorrect gradient.*write `zero\(xi\)`"
+    advice = r"The cell value of `q` is not concretely typed.*It can return (`Float64` or `Int64`|`Int64` or `Float64`),.*incorrect gradient.*write `zero\(xi\)`"
     @test_logs (:warn, advice) prepare(cell_or_zero)
     @test_logs min_level = Base.CoreLogging.Warn prepare(cell_or_its_zero)
     # An input without a type: its example tells. Whole numbers have one type here.
