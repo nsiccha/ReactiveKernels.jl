@@ -189,6 +189,48 @@ end
     end
 end
 
+# Groups 13 and 26 have level 0 and a row with `x = 0`: that row has only zeros.
+@testset "a row of zeros, 4340 rows in 31 groups" begin
+    g = mod1.(1:4340, 31)
+    x = Float64.(mod.(7 .* (1:4340), 101))
+    levels = mod.(5 .* (1:31), 13) ./ 8
+    slopes = reverse(levels)
+    y = levels[g] .+ slopes[g] .* x
+    @test any(i -> iszero(levels[g[i]]) && iszero(x[i]), 1:4340)
+    fit = RK._ls_statistics_grouped(g, (ones(4340), x), y)
+    @test fit.usable && fit.rss0 == 0
+    @test RK._ls_rss_grouped(fit, (levels, slopes)) == 0
+end
+
+# One row in five leaves a residual whose square is no `Float64`. The value hardly
+# shows it, but the slopes do.
+@testset "a residual too small to square, terms near 2^$(power)" for power in (0, -450)
+    t = 2.0^power
+    r = 2.0^-55
+    X = repeat([1.0 0 0 0; 0 1 0 0; 0 0 1 0; 0 0 0 1; 1 r -r -1], 88)
+    y = t .* repeat([1.0, 1.0, 1.0, 1.0, r^2], 88)
+    @test !RK._ls_statistics_dense(X, y).usable
+end
+
+@testset "a matrix and groups, terms near 2^$(power), columns near 2^$(columns)" for (power, columns) in ((0, 0), (-500, 0), (0, -600))
+    g = mod1.(1:440, 11)
+    x = Float64.(mod.(7 .* (1:440), 101))
+    z = Float64.(mod.(3 .* (1:440), 17))
+    levels = mod.(5 .* (1:11), 13) ./ 8
+    y = 2.0^power .* (0.5 .* x .+ 0.125 .* z .+ levels[g])
+    moved = copy(y)
+    moved[77] = nextfloat(moved[77])
+    X = 2.0^columns .* [x z]
+    fit(b) = RK._ls_statistics_mixed(g, ones(440), X, b, nothing)
+    if power == columns == 0
+        @test fit(y).usable
+        @test fit(moved).usable
+    else
+        @test !fit(moved).usable
+    end
+    @test !fit(y).usable || fit(y).shared.rss0 == 0
+end
+
 # The low part of this centre is so small that its square is no `Float64`.
 @testset "a column of large numbers, 2^$(power)" for power in (0, 485)
     u = Float64.(mod.(7 .* (1:44), 101))

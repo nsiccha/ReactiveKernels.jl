@@ -104,13 +104,18 @@ const _LS_REFINEMENTS = 3
 # (`_ls_meets_row`); otherwise the binding keeps its rows. The limit is on the
 # sum of squares. It says nothing about the rounding of a call.
 const _LS_CENTRE_TOLERANCE = 2.0^-40
-# `nearest()` is a bound of `L²`, computed only where the residual is too small.
+# The squares of a small residual and of its errors can fall below the range of
+# `Float64`. A fit that is not proven exact therefore starts its `η²` at this,
+# far above what all of its rows can lose there, so that nothing counts as 0
+# only because its square is too small.
+const _LS_SMALLEST_SQUARE = floatmin(Float64)
+# `nearest()` is a bound of `L`, computed only where the residual is too small.
 function _ls_centred(nearest, e2, η2, rss0)
     e, η = sqrt(e2), sqrt(η2)
     e + 4η <= _LS_CENTRE_TOLERANCE * sqrt(rss0) ||
-        2e + 4η <= _LS_CENTRE_TOLERANCE * sqrt(nearest())
+        2e + 4η <= _LS_CENTRE_TOLERANCE * nearest()
 end
-# A bound of `L²`, for a triangle `R` and the low parts of the centre in its
+# A bound of `L`, for a triangle `R` and the low parts of the centre in its
 # order. `hi` is the `Float64` nearest to `hi + lo`, so a `Float64` coefficient
 # misses entry `j` of the centre by at least `|lo[j]|`. With `u = R * x`, entry
 # `j` of `x` is `⟨R' \ eⱼ, u⟩`, so `‖u‖ ≥ |lo[j]| / ‖R' \ eⱼ‖` (Cauchy-Schwarz).
@@ -121,13 +126,14 @@ function _ls_nearest(R, lo)
         unit = [i == j ? 1.0 : 0.0 for i in eachindex(lo)]
         L = max(L, abs(lo[j]) / norm(UpperTriangular(R)' \ unit))
     end
-    L^2
+    L
 end
 # The error of a residual of `k` products summed as pairs (`_ls_dd_add`). With
 # `u = 2^-53` and `size` the sum of the terms' magnitudes, one step rounds its
 # low parts by at most `7u² * size` and its product's by `3u²` of the product:
-# `(7k + 3)u² * size` in all, below `(k + 1) * 2^-103 * size`.
-_ls_residual_error(k, size) = (k + 1) * 2.0^-103 * size
+# `(7k + 3)u² * size` in all, below `(k + 1) * 2^-103 * size`. What a step
+# loses below the range of `Float64` is a few times `2^-1074`.
+_ls_residual_error(k, size) = (k + 1) * (2.0^-103 * size + 2.0^-1070)
 
 # Whether `b == Σ x * θ` exactly over the pairs `terms`, for finite numbers.
 # Sums and products whose error terms are all zero are exact (`TwoSum` and
@@ -241,13 +247,14 @@ end
 
 # The `Float64` coefficients that meet every row exactly, or `nothing`. Data
 # with a residual leave at the first row that `(hi, lo)` does not meet to
-# rounding.
+# rounding. A row of zeros has no size of its own to round by, so the largest
+# response counts too.
 function _ls_exact_solution(A, b, hi, lo)
-    for i in eachindex(b)
-        abs(first(_ls_residual(A, b, hi, lo, i))) <= eps(Float64) * _ls_row_size(A, b, hi, i) ||
-            return nothing
-    end
     largest = maximum(abs, b)
+    for i in eachindex(b)
+        abs(first(_ls_residual(A, b, hi, lo, i))) <=
+            eps(Float64) * max(largest, _ls_row_size(A, b, hi, i)) || return nothing
+    end
     θ = Float64[_ls_candidate(hi[c], view(A, :, c), largest) for c in eachindex(hi)]
     meets(i) = _ls_meets_row(b[i], ((A[i, c], θ[c]) for c in eachindex(θ)))
     all(meets, eachindex(b)) ? θ : nothing
@@ -319,7 +326,7 @@ function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Floa
     lo[j, :] .= θl
     # Σ (rh + rl)², compensated.
     sh, sl = 0.0, 0.0
-    left, η2 = Vector{Float64}(undef, n), 0.0
+    left, η2 = Vector{Float64}(undef, n), _LS_SMALLEST_SQUARE
     for i in 1:n
         rh, rl = _ls_residual(A, b, θh, θl, i)
         η = _ls_residual_error(k, _ls_row_size(A, b, θh, i))
@@ -411,6 +418,7 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
         equal = all(i -> b[i] == b[first(rows)], rows)
         mh, ml = equal ? (b[first(rows)], 0.0) : _ls_ratio(th, tl, wh, wl)
         isfinite(mh) && isfinite(ml) || return nothing
+        equal || (η2 += _LS_SMALLEST_SQUARE)
         for i in rows
             rh, rl = _ls_dd_add(b[i], 0.0, -mh, -ml)
             if scales !== nothing
@@ -505,9 +513,10 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
         η2 += bη2
     end
     keep = findall(factored)
-    # Each block has coefficients of its own, so their least distances add.
+    # Each block has coefficients of its own, so the squares of their least
+    # distances add.
     _ls_centred(e2, η2, sh + sl) do
-        sum(j -> _ls_nearest(factor[j, :, :], lo[j, perm[j, :]]), keep; init = 0.0)
+        norm(Float64[_ls_nearest(factor[j, :, :], lo[j, perm[j, :]]) for j in keep])
     end || return _ls_unusable(k, blocks, groups, n)
     coef = isempty(rowcoef) ? zeros(0, k) : permutedims(reduce(hcat, rowcoef))
     _LSStatistics(k, length(keep), factor[keep, :, :], perm[keep, :], hi[keep, :], lo[keep, :],

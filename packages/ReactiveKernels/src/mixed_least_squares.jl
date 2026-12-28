@@ -385,6 +385,10 @@ end
 # `Float64` coefficients meet exactly, keep their rows.
 function _ls_mixed_settled(fit, index, local_columns, X, b, scales)
     fit.usable || return fit
+    # `_ls_mixed_measure!` divides products by these. One that is too small
+    # would not show what such a product lost below the range of `Float64`.
+    all(x -> iszero(x) || abs(x) >= sqrt(_LS_SMALLEST_SQUARE), _ls_mixed_pivots(fit)) ||
+        return _ls_unusable_fit(typeof(fit), length(b))
     columns = local_columns isa Tuple ? local_columns : (local_columns,)
     slots = Dict(g => j for (j, g) in enumerate(_ls_mixed_groups(fit)))
     slot = Int[slots[g] for g in index]
@@ -437,6 +441,12 @@ end
 _ls_mixed_projected(fit::_LSMixedStatistics) = fit.projected
 _ls_mixed_projected(fit::_LSMixedBlockStatistics) = Base.OneTo(fit.shared.k)
 
+_ls_mixed_pivots(fit::_LSMixedStatistics) = [fit.norms; _ls_shared_pivots(fit)]
+_ls_mixed_pivots(fit::_LSMixedBlockStatistics) = [
+    vec([fit.grouped.factor[j, a, a] for j in axes(fit.grouped.factor, 1), a in 1:fit.grouped.k]);
+    _ls_shared_pivots(fit)]
+_ls_shared_pivots(fit) = [fit.shared.factor[1, a, a] for a in eachindex(_ls_mixed_projected(fit))]
+
 # What each original row leaves at a centre, into `left`; its sum of squares and
 # that of the rows' sizes; and the squares of `e` and `η` (`_LS_CENTRE_TOLERANCE`).
 # `e` comes from the products of the columns with the residual, summed as pairs:
@@ -445,7 +455,7 @@ _ls_mixed_projected(fit::_LSMixedBlockStatistics) = Base.OneTo(fit.shared.k)
 function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α)
     own = fill((0.0, 0.0), size(α))
     shared = fill((0.0, 0.0), length(β))
-    rss0, size2, η2 = (0.0, 0.0), 0.0, 0.0
+    rss0, size2, η2 = (0.0, 0.0), 0.0, _LS_SMALLEST_SQUARE
     for i in eachindex(left)
         j, w = slot[i], scales === nothing ? 1.0 : Float64(scales[i])
         r, size = (Float64(b[i]), 0.0), abs(Float64(b[i]))
