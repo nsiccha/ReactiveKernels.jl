@@ -41,9 +41,23 @@ _field_hides_array(@nospecialize(F)) =
 @inline _same_array(a::A, b::A) where {A<:Array} = a === b
 @inline _same_array(a, b) = false
 
+# The identities by which arrays inside containers are compared: `Base.dataids`. From
+# Julia 1.11 on, that is the same for all empty arrays of a type which never had an
+# entry, because they stand on one empty memory. Such an array counts by itself: it
+# shares nothing with another one, but the same array in two places can grow. An empty
+# memory itself, as in an empty `Dict`, cannot.
+@inline _storage_identities(a::AbstractArray) = Base.dataids(a)
+@static if isdefined(Core, :Memory)
+    @inline _storage_identities(a::Array) =
+        isempty(a.ref.mem) ? (objectid(a),) : Base.dataids(a)
+    @inline _storage_identities(a::BitArray) =
+        isempty(a.chunks.ref.mem) ? (objectid(a),) : Base.dataids(a)
+    @inline _storage_identities(a::Memory) = isempty(a) ? () : Base.dataids(a)
+end
+
 # Whether two values share memory in any array inside them. Two that both hold arrays
-# in containers are compared by the identities of all their arrays (`Base.dataids`), so
-# two disjoint views of one array count as sharing.
+# in containers are compared by the identities of all their arrays
+# (`_storage_identities`), so two disjoint views of one array count as sharing.
 @inline function _any_storage_shared(a::A, b::B) where {A,B}
     (isbitstype(A) || isbitstype(B)) && return false
     # What can hold itself, as a vector of anything, is searched with a note of what was seen.
@@ -61,7 +75,7 @@ function _storage_ids!(ids::Set{UInt}, @nospecialize(value), seen)
         value in seen && return ids
         push!(seen, value)
     end
-    value isa AbstractArray && union!(ids, Base.dataids(value))
+    value isa AbstractArray && union!(ids, _storage_identities(value))
     if value isa _ElementStorage
         isbitstype(eltype(value)) && return ids
         for i in eachindex(value)

@@ -80,6 +80,8 @@ end
         @test f == [a .* row for row in rows]
         @test h == [a .* row .+ row for row in rows]
     end
+    # One row is empty. All empty arrays share one empty memory from Julia 1.11 on,
+    # which is no reason to copy the inputs.
     @test disjoint_bytes(p, dx, seed, x, rows) == 0
 
     # A fresh outer array can still borrow one of the preparation's rows.

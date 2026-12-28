@@ -47,6 +47,22 @@ Base.getindex(l::Loose, i::Int) = l.data[i]
     empty = Float64[]
     @test RK._shares_storage(empty, empty) && RK._shares_storage(empty, Diagonal(empty))
     @test !RK._keeps_result(identity, empty, (empty,)) && RK._keeps_result(copy, Float64[], (empty,))
+    # Beside each other in containers, two empty arrays share nothing, and one does with itself.
+    ids = Dict{UInt,Nothing}()
+    for make in (() -> Float64[], () -> zeros(0, 3), () -> falses(0), () -> Vector{Float64}[], () -> Dict{Int,Vector{Float64}}())
+        one, other = make(), make()
+        @test !RK._any_storage_shared([one], [other]) && RK._keeps_result(identity, [one], ([other],))
+        @test one isa Dict || RK._any_storage_shared([one], [one]) && RK._ad_shares_memory([one], [one], ids)
+        @test one isa Dict || !RK._ad_shares_memory([one], [other], ids)
+    end
+    @test !RK._ad_shares_memory([[1.0], Float64[]], ([[1.0], Float64[]], [Float64[]]), ids)
+    if isdefined(Core, :Memory)
+        # An array that was emptied keeps its memory, and a reshape can still read it.
+        entries = [1.0, 2.0]
+        reshaped = reshape(entries, 1, 2)
+        empty!(entries)
+        @test RK._ad_shares_memory([reshaped], [entries], ids) && RK._any_storage_shared([entries], [reshaped])
+    end
     # Arrays in the containers of Julia, among them the `Memory` of a `Dict`.
     for hold in (v -> Dict(:a => v), v -> Any[1, v], v -> Ref(v), v -> [[v]], v -> Dict(1 => (; v)), v -> (1, [v]))
         @test RK._any_storage_shared(x, hold(x)) && RK._any_storage_shared(hold(x), x)

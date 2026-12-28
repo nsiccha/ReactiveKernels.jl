@@ -4570,7 +4570,7 @@ function _ad_shares_memory(x::AbstractArray, held, ids)
     _ad_holds_no_storage(eltype(x)) &&
         return _ad_any_array(_shares_storage, x, held)
     # Comparing every row of a ragged seed with every cached row is quadratic.
-    # Index the storage identities used by mightalias, including the outer array
+    # Index the arrays' identities (`_storage_identities`), including the outer array
     # and view parents. Refill the index as rows can change per call.
     ids = ids === nothing ? Dict{UInt,Nothing}() : empty!(ids)
     _ad_any_array(_ad_record_storage!, ids, x)
@@ -4578,12 +4578,12 @@ function _ad_shares_memory(x::AbstractArray, held, ids)
 end
 
 function _ad_record_storage!(ids, a)
-    for id in Base.dataids(a)
+    for id in _storage_identities(a)
         ids[id] = nothing
     end
     false
 end
-_ad_storage_match(ids, a) = any(id -> haskey(ids, id), Base.dataids(a))
+_ad_storage_match(ids, a) = any(id -> haskey(ids, id), _storage_identities(a))
 
 # Pass the array or dictionary separately. Julia 1.10 boxed a closure
 # capturing it (or a Set wrapper) on each visit to a nested cell's tables.
