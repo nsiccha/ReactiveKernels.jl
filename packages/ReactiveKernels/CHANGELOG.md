@@ -29,7 +29,8 @@ are recorded in the git history only.
   `sum(w[j] * v[coord(a, r, j)] for j in slots(a, r); init = 0.0)`, reads only
   those entries of `v`. It read every entry, and so did `partition_footprint`
   and a cell prepared with `locality = :error`. The bound function is called
-  also where the module has another one of its name.
+  also where the module has another one of its name. `jax_source` and
+  `cpp_source` export such a cell as before: there it reads all of `v`.
 - **Fixed:** a cell that indexes with `end` or `begin` inside a larger
   expression, such as `exp(v[end - r])`, could throw
   "UndefVarError: `end` not defined".

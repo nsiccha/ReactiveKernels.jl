@@ -160,7 +160,7 @@ _loop_refusal(parts...) = throw(Procedures.ProcedureError(string("plate_partitio
 # rows is computed in the pass that reads it, any other value once before it.
 function _partition_loops(p::Plan)
     any(r -> r.op isa _AuthoredPlateCellOp && r.op.rows, p.recipes) || return p
-    q, cells = _lowering_cell_rewrites(p, Tuple(Any[valtype(v) for v in p.have]); folds = false, pushdowns = true, outline = true)
+    q, cells = _target_cell_rewrites(p, Any[valtype(v) for v in p.have])
     g = Graph(copy(q.graph.values), copy(q.graph.recipes), copy(q.graph.producers), copy(q.graph.aliases),
               q.graph.version, nothing, copy(q.graph.checks))
     cid(v) = canon_id(g, v.id)

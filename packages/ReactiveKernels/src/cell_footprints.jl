@@ -475,12 +475,19 @@ end
 # numerical rows. Unlike footprint-only view traversal, this needs the body
 # to accept a sparse window: constructing an inner view may read more of that
 # window than the final consumer does. Keep such bodies on the ordinary path.
+#
+# JAX, C++ and the device form run no index program: a value with one has no
+# rows there. While they plan (`_target_cell_rewrites`), a body that calls
+# captured functions gets none and reads the array whole.
+const _CELL_CAPTURED_PROGRAMS = :reactivekernels_cell_captured_programs
 function _cell_capture_index_program(inner::Plan, root::Int)
     length(inner.recipes) == 1 || return nothing
     r = only(inner.recipes)
     cid(v) = canon_id(inner.graph, v.id)
     slot = findfirst(v -> cid(v) == cid(inner.have[root]), r.inputs)
     slot === nothing && return nothing
+    isempty(_footprint_captures(r)) ||
+        get(task_local_storage(), _CELL_CAPTURED_PROGRAMS, true)::Bool || return nothing
     _footprint_inner_gathers(r, [slot], [slot]) === nothing && return nothing
     _footprint_capture_program(inner, root)
 end
