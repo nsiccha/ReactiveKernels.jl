@@ -174,9 +174,9 @@ end
 _ls_not_given() = false
 
 # The coefficients to try as an exact fit: the centre rounded, and 0 for one that
-# no row can tell from 0 (refinement leaves about 1e-60 there).
-_ls_candidate(x, column, largest) =
-    abs(x) * maximum(abs, column) <= eps(Float64) * largest ? 0.0 : x
+# no row can tell from 0 (refinement leaves about 1e-60 there). `entry` and
+# `largest` are the largest magnitudes of its column and of the response.
+_ls_candidate(x, entry, largest) = abs(x) * entry <= eps(Float64) * largest ? 0.0 : x
 
 """
     _LSStatistics
@@ -279,7 +279,7 @@ function _ls_exact_solution(A, b, hi, lo)
         abs(first(_ls_residual(A, b, hi, lo, i))) <=
             eps(Float64) * max(largest, _ls_row_size(A, b, hi, i)) || return nothing
     end
-    θ = Float64[_ls_candidate(hi[c], view(A, :, c), largest) for c in eachindex(hi)]
+    θ = Float64[_ls_candidate(hi[c], maximum(abs, view(A, :, c)), largest) for c in eachindex(hi)]
     meets(i) = _ls_meets_row(b[i], ((A[i, c], θ[c]) for c in eachindex(θ)))
     all(meets, eachindex(b)) ? θ : nothing
 end

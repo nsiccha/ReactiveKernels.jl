@@ -572,6 +572,14 @@ end
         f = prepare(exact_multiples; bound = (; y = zeros(N), X = [fill(h, N) x5], l, g = g4))
         at = ([2.0^1023, 0.0], fill(-2.0^-51, 11))
         @test error_of(f(at..., 2.0^-53), reference(i -> big(h) * big(2.0)^1023 - big(2.0^-51) * 5 // 4, zeros(N), 2.0^-53)) <= 1e-11
+        # A number that is none, after finite ones of its group: no fit, and no error.
+        for (what, bad) in Iterators.product((:X, :y, :l), (NaN, Inf))
+            data = (; y = copy(y), X = [ones(N) x5], l = ones(N), g = g4)
+            getfield(data, what)[N - 3] = bad
+            f = prepare(exact_multiples; bound = data)
+            @test !any(fit -> fit.usable, kept_fits(f))
+            @test !isfinite(f([1.0, 2.0], o11, 1.0))
+        end
         # `2^53 + 1` is no `Float64`: less a centre of `2^53` it would be 0.
         t, k = 2^53, mod1.(1:N, 2)
         y2 = Float64.(t .* (k .- 1))

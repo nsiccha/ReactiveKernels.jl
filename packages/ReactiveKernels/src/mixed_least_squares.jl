@@ -75,7 +75,7 @@ function _ls_group_multiples(rowgroup::AbstractVector{<:Integer}, first_block::I
             kappa[g] = x / l
             known[g] = true
         end
-        isfinite(l) && isfinite(kappa[g]) && _ls_meets_row(x, ((l, kappa[g]),)) || return nothing
+        isfinite(l) && isfinite(x) && isfinite(kappa[g]) && _ls_meets_row(x, ((l, kappa[g]),)) || return nothing
     end
     kappa
 end
@@ -407,8 +407,10 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
         end
         if rss0 <= eps(Float64) * size2
             largest = maximum(abs, b)
-            θβ = [_ls_candidate(first(β[c]), view(X, :, c), largest) for c in eachindex(β)]
-            θα = [_ls_candidate(first(α[j, a]), columns[a], largest) for j in axes(α, 1), a in axes(α, 2)]
+            θβ = [_ls_candidate(first(β[c]), maximum(abs, view(X, :, c)), largest) for c in eachindex(β)]
+            # Once for all groups: a scan for each would grow with rows times groups.
+            entries = [maximum(abs, column) for column in columns]
+            θα = [_ls_candidate(first(α[j, a]), entries[a], largest) for j in axes(α, 1), a in axes(α, 2)]
             meets(i) = _ls_meets_row(Float64(b[i]), Iterators.flatten((
                 ((Float64(X[i, c]), θβ[c]) for c in eachindex(θβ)),
                 ((Float64(columns[a][i]), θα[slot[i], a]) for a in eachindex(columns)))))
