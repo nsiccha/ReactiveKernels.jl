@@ -70,17 +70,21 @@ const REFUSED = ["outer(begin y[1] > 0 || error(\"no\"); C.L end)", "outer(begin
     "of_a_tuple((LowerTriangular(K) .* 2.0, 1.0)) * q[1]", "of_named((l = C.L,))", "of_named((l = LowerTriangular(K) .* 2.0,)) * q[1]", "of_named((l = LowerTriangular(A) .* 2.0,))",
     "by_named((l = LowerTriangular(K) .* 2.0,)) * q[1]", "of_pair(:l => C.L)", "of_pair(:l => LowerTriangular(A) .* 2.0)", "kind_kw(; l = LowerTriangular(A) .* 2.0)", "kind_kw(; l = C.L)",
     # A name that is declared as something wider gets what is there, and one of another matrix does not change it.
-    "(S::AbstractMatrix = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S = LowerTriangular(A) .* 2.0; R::M = S; of_matrix(S) + sum(R))"]
+    "(S::AbstractMatrix = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S = LowerTriangular(A) .* 2.0; R::M = S; of_matrix(S) + sum(R))",
+    # Julia hands back the array itself where that is a plain matrix already, and converts where it is a triangle. Which one it is shows only in the run.
+    "(S::M = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S::M = LowerTriangular(A) .+ 1.0; of_matrix(S))", "(S::M = q[1] > 0 ? LowerTriangular(A) .* 2.0 : A; of_matrix(S))"]
 # These are refused too, by what is known of them already: whether `parent` only reads what it gets, and what a call may hand out.
 const REFUSED_BEFORE = ["sum(first(map(parent, (Symmetric(K) + q[1] * I,))))", "sum(parent(LowerTriangular(LowerTriangular(K) * q[1])))", "spread(C.L) * q[1]", "hides(C.L) * q[1]"]
 const STAYS_RIGHT = [
     # A value behind a check is the value itself.
     "(D = begin y[1] > 0 || throw(DomainError(y[1])); cholesky(S) end; logdet(D.L))", "sum(begin y[1] > 0 || error(\"no\"); C.L end)", "of_matrix(begin y[1] > 0 || error(\"no\"); A end)",
-    "(R::M = begin y[1] > 0 || error(\"no\"); LowerTriangular(A) .* 2.0 end; of_matrix(R))", "(R = begin y[1] > 0 || error(\"no\"); (a = A, b = C.L) end; of_matrix(R.a) + sum(R.b))",
+    "(R::M = begin y[1] > 0 || error(\"no\"); Symmetric(A) + q[1] * I end; of_matrix(R))", "(R = begin y[1] > 0 || error(\"no\"); (a = A, b = C.L) end; of_matrix(R.a) + sum(R.b))",
     "(s = 0.0; for j in 1:3; R = begin y[j] > 0 || error(\"no\"); A .* z[j] end; s += of_matrix(R); end; s)",
     "(R = begin y[1] > 0 || error(\"no\"); A .* 2.0 end; of_matrix(R) + sum(R))",
-    # The name is a plain matrix, whichever arm runs.
-    "(S::M = q[1] > 0 ? LowerTriangular(A) .* 2.0 : A; of_matrix(S))", "(S::M = LowerTriangular(A) .* 2.0; R = S; of_matrix(R .* 2.0))",
+    "(S::M = q[1] > 0 ? C.L : A; sum(S))", "(S::M = C.L; R = S; of_matrix(R .* 2.0))",
+    # One array under two names shows a write in both. A converted one is another array.
+    "(x = LowerTriangular(A) .+ q[1]; w::M = x; x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .+ q[1]; w::M = x; w[1, 1] = 5.0; sum(x))", "(w::M = LowerTriangular(A) .+ q[1]; w[1, 1] = 5.0; sum(w))",
+    "(x = exp.(LowerTriangular(A)); w::M = x; x[1, 1] = 5.0; sum(w) + sum(x))", "(x = A .* 2.0; w::M = x; x[1, 1] = 5.0; sum(w))",
     "one_method(C.L)", "one_method(LowerTriangular(A) .* 2.0)", "by_a_wide_isa(C.L)", "any_tuple((C.L, 1.0))", "size_in_a_closure(C.L) * q[1]", "with_keyword(C.L; by = 2.0)", "rows(C.L) * q[1]",
     "checked(C.L)", "sum(square, C.L)", "by_generator(C.L) * q[1]", "same_code(C.L) * q[1]", "size(C.L, 1) * q[1]", "(eltype(C.L) === Float64 ? 1.0 : 2.0) * q[1]", "tr(C.L)", "logdet(C.L)", "maximum(C.L)", "sum(abs2, C.L)", "kind(LowerTriangular(A)) * q[1]",
     "(v = q; w = 0.0; for t in 1:2; w += of_vector(v); v = v .* 2.0; end; w)",
@@ -92,9 +96,9 @@ const STAYS_RIGHT = [
     "sum_kw(; l = q)", "sum_kw(; l = A)", "sum_kw(; l = LowerTriangular(A))", "sum_kw(; l = LowerTriangular(A) .* 2.0)", "sum_kw(; l = C.L)", "sum_kw(; l = LowerTriangular(K) .* 2.0) * q[1]", "sum_or(; l = C.L)", "sum_or(; l = LowerTriangular(A) .* 2.0)", "two_kw(; l = A, r = q[2])",
     # The unit matrix has a rule of its own. A name that is declared as a plain matrix holds one, also where Julia has to convert for that.
     "of_matrix(Matrix{Float64}(I, 3, 3)) * q[1]", "of_matrix(exp.(A) + q[2] .* Matrix{Float64}(I, 3, 3))", "(S::M = exp.(A) + q[2] .* Matrix{Float64}(I, 3, 3); of_matrix(S))",
-    "of_matrix(A .+ Matrix(q[2] * I, 3, 3))", "of_matrix(A + Matrix(1.0I, 3, 3))", "(S::M = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S::Matrix = LowerTriangular(A) .* 2.0; of_matrix(S))",
-    "(S::M = C.L; of_matrix(S))", "(S::M = Symmetric(A) + q[1] * I; of_matrix(S))", "(S::M = LowerTriangular(A) .+ 1.0; of_matrix(S))",
-    "(S = LowerTriangular(A) .* 2.0; R::M = S; sum(S) + of_matrix(R))",
+    "of_matrix(A .+ Matrix(q[2] * I, 3, 3))", "of_matrix(A + Matrix(1.0I, 3, 3))", "(S::Matrix = C.L; of_matrix(S))", "of_matrix(Matrix(LowerTriangular(A) .* 2.0))", "(S::M = Matrix(LowerTriangular(A) .+ 1.0); of_matrix(S))",
+    "(S::M = C.L; of_matrix(S))", "(S::M = Symmetric(A) + q[1] * I; of_matrix(S))",
+    "(S = LowerTriangular(A) .* 2.0; R::M = S; sum(S) + squares(R))", "(S = C.L; R::M = S; sum(S) + of_matrix(R))",
     "sum(leaky.(q))", "of_vector(leaky.(q))", "of_vector(leaky.(view(q, 1:2)))", "sum(leaky.(LowerTriangular(A) .* 2.0))", "of_vector(vec(leaky.(A)))"]
 @testset "other ways to go by a type" begin
     m = a_module(); Core.eval(m, OWN)
@@ -123,7 +127,7 @@ end
             "cells = plate(y) do yi\n M = L * 2.0\n ASKS(M) * yi\nend\nlp::Float64 = sum(cells) * q[1]" => "kind",
             "cells = plate(y) do yi\n inner = plate(z) do zi\n  ASKS(L) * yi * zi\n end\n sum(inner)\nend\nlp::Float64 = sum(cells) * q[1]" => "kind",
             # A function with a `while` is called for each cell.
-            "cells = plate(y) do yi\n ASKS_by_turns(L, yi) * q[1]\nend\nlp::Float64 = sum(cells)" => "kind")
+            "cells = plate(y) do yi\n t = ASKS_by_turns(L, yi)\n t * q[1]\nend\nlp::Float64 = sum(cells)" => "kind")
         @test (body, contains(refusal(replace(body, "ASKS" => asks)), "can go by the type of what it gets, and Julia has a ")) == (body, true)
         @test (body, refusal(replace(body, "ASKS" => "rows"))) == (body, "")
     end
