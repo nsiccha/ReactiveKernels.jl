@@ -3982,11 +3982,12 @@ function _pr_sum_leaves(@nospecialize(T), ex)
     nothing
 end
 
-# A type guard reads the row type of storage only, and `Any` for a lazy value,
-# so a plate over a lazy sum runs the arm with its authored checks, which takes
-# no rule. Every entry of a sum `_pr_sum_leaves` takes apart is converted to its
-# element type `Float64`: the guards of an AD program prepared under the
-# `"vector"` setting read that type (`_pr_lazy_sum_guards`).
+# A type guard reads the row type of storage and of the arrays the compiler keeps
+# unevaluated, and `Any` for a view of such an array, so a plate over a view of a
+# lazy sum runs the arm with its authored checks, which takes no rule. Every
+# entry of a sum `_pr_sum_leaves` takes apart is converted to its element type
+# `Float64`: the guards of an AD program prepared under the `"vector"` setting
+# read that type (`_pr_lazy_sum_guards`).
 @generated _pr_guard_argument_type(::Type{T}, atomic...) where {T} =
     isempty(atomic) && _pr_sum_leaves(T, :x) !== nothing ? Float64 :
     :(_plate_guard_argument_type(T, atomic...))
