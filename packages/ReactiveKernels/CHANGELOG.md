@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.424
+
+- `prepare_nonallocating`, and the samplers and gradients prepared through it,
+  no longer warns that a plate over concretely typed arrays is not type stable
+  when its cells index arrays ahead of work the rows share, as in
+
+  ```julia
+  loc = mu[s] .+ field[j]
+  m = 1.0 * loc
+  ls = log(sigma)
+  ```
+
+  The program runs the first cell's reads once ahead of its loop. It typed
+  `mu[s]` there as `Any`, so `.+` over two numbers kept an untyped
+  (`Ref{Any}`) cache slot, which the type-stability check reported at
+  `_cache_apply_as!`. The numbers are now added directly, without a slot.
+  Values and gradients are unchanged: the program already checked the slot's
+  content against the type of the result.
+
 ## 0.2.423
 
 - **Fixed, wrong value:** two calls that differ only in the type of a written number, such as `g(x, 1)`
