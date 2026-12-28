@@ -33,6 +33,29 @@ end
         exp(si * q[1]) * yi
     end) + sum(abs2, q)
 end
+# The kernel has an `MVector` for the cells, and the gradient a `SizedVector`. For Julia's functions that is the same.
+@kernel cells_beside_each_other(q::V, y::V, s::S2) = begin
+    a = plate(s, y) do si, yi
+        exp(si * q[1]) * yi
+    end
+    lp = maximum(a) + sum(abs2, a) * q[2] + a[2] + size(a, 1) * q[1] + dot(a, y) + sum(a .* y) * q[1] + lastindex(a) * q[2]
+end
+const MVector = parentmodule(SVector).MVector
+goes_by_the_type(a) = a isa MVector ? sum(a) : 2.0 * sum(a)
+@kernel asked_in_a_plate(q::V, y::V, s::S2) = begin
+    lp = goes_by_the_type(plate(s, y) do si, yi
+        exp(si * q[1]) * yi
+    end) + sum(abs2, q)
+end
+# These see the array itself: 16 bytes and 8, and one that can be written into beside one that only holds such an array.
+for (name, line) in (:size_of_the_cells => :(sizeof(a) * q[1]), :mutable_cells => :((ismutable(a) ? 1.0 : 2.0) * q[1]))
+    @eval @kernel $name(q::V, y::V, s::S2) = begin
+        a = plate(s, y) do si, yi
+            exp(si * q[1]) * yi
+        end
+        lp = $line + sum(abs2, q)
+    end
+end
 # Their own way to run the dots is given the vector here.
 for (name, a) in (:in_a_ref => :(weighted.(s, Ref(y))), :in_a_tuple => :(weighted.(s, (y,))))
     @eval @kernel $name(q::V, y::V, s::S2) = begin
@@ -191,6 +214,11 @@ end
     kernel, T = OwnBits.CASES[:plate_reads]
     against_differences(kernel, [0.3, 0.8], [1.5, 2.5], Base.invokelatest(T, 1.0, 2.0))
     against_differences(Static.in_a_plate, [0.3, 0.8], [1.5, 2.5], S2(0.7, -1.2))
+    against_differences(Static.cells_beside_each_other, [0.3, 0.8], [1.5, 2.5], S2(0.7, -1.2))
+    # The slope goes through the function, so that it is opened, and the question inside is named.
+    @test_throws "`isa` can go by the type of what it gets, and it is not known here which type Julia has" gradient_kernel(Static.asked_in_a_plate; active = :q)
+    @test_throws "`sizeof` can go by the type of what it gets" gradient_kernel(Static.size_of_the_cells; active = :q)
+    @test_throws "`ismutable` can go by the type of what it gets" gradient_kernel(Static.mutable_cells; active = :q)
     @test_throws "is run by the methods for `Mine`" gradient_kernel(first(OwnBits.CASES[:plate_own_style]); active = :q)
     @test_throws "is run by a method for `broadcasted` that is not Julia's" gradient_kernel(first(OwnBits.CASES[:plate_own_product]); active = :q)
     for (name, given) in (:plate_own_array => identity, :plate_own_rows => y -> [y, y])

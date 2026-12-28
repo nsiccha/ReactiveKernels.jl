@@ -37,7 +37,8 @@ using Test
     include("writes_among_operands.jl")
     include("bare_lines.jl")
     include("set_in_an_expression.jl")
-    # The last two: they add methods to functions of Julia's and take them back, which Julia 1.10 does not wholly forget.
+    # The last three: they add methods to functions of Julia's or of a package's and take them back, which Julia 1.10 does not wholly forget.
+    include("held_types.jl")
     include("inside_julia.jl")
     include("julias_names.jl")
 end

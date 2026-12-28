@@ -39,6 +39,8 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     length(over) == 1 && is_array(atom_type(b, only(over))) && shaped_like!(b, name, only(over))
     inputs = Any[whole!(b, a) for a in inputs]
     push!(b.steps, Written(name, Expr(:call, bound!(b, string("plate_of_", name), kernel), inputs...), false))
+    made_as_a_whole!(b, r, inputs, name)
+    push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     true
 end
 
@@ -196,6 +198,7 @@ function if_there_is_a_cell!(b::Builder, cell, values, recipes, like::Symbol)
         T = atom_type(b, a)
         name = fresh!(b, a isa Symbol ? a : :shared)
         b.types[name] = T
+        keep_maker!(b, name, a)
         is_active(b, a) && push!(b.active, name)
         push!(instead, without_entries!(none, T, like, columns))
         push!(given, a)
@@ -322,6 +325,7 @@ function whole_in_cells!(b::Builder, r::Recipe, inputs)
     name = fresh!(b, only_name(r))
     b.types[name] = Base.promote_op(with_dots, Core.Typeof(r.op), types...)
     push!(b.steps, Written(name, Expr(:., op, Expr(:tuple, args...)), true))
+    push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     Any[one_per_cell!(b, name, inputs)]
 end
 
