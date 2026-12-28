@@ -22,6 +22,11 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.422
+
+- The check of each row's power in a summed `plate` can be printed as a WebGPU
+  shader. See ReactiveKernelsWGSL 0.1.7. Native results are the same.
+
 ## 0.2.421
 
 - **Fixed: a slope was `NaN` with the generated reverse pass of a plate.** This
