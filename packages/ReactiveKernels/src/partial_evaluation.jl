@@ -4074,12 +4074,15 @@ _bound_residual_plan(entry::_BoundEntry, ::Nothing, @nospecialize(hoisted)) =
 # (`_drop_unread_plate_operands!`), such as a bound vector whose entries the
 # inner-plate pass cached per cell. Such a constant has no slot to rebind, and
 # the template key, which fixes the plan up to its constants, drops it for
-# every binding. `nothing` when the constants table still holds an unread
-# constant's value, which rebinding could not replace.
-function _read_bound_constants(@nospecialize(kernel::PreparedKernel),
+# every binding. `nothing` when rebinding could not replace all that `table` holds
+# of this binding's data: an unread constant's value, or one that a lowering step
+# derived from the data (`_derives_constant`).
+_read_bound_constants(@nospecialize(kernel::PreparedKernel), constants::Vector{Recipe}) =
+    _read_bound_constants(getfield(kernel, :lowered_recipes), getfield(kernel, :constants),
+                          constants)
+function _read_bound_constants(@nospecialize(recipes::Tuple), @nospecialize(table::Tuple),
                                constants::Vector{Recipe})
-    recipes = getfield(kernel, :lowered_recipes)
-    table = getfield(kernel, :constants)
+    _derives_constant(recipes, constants) && return nothing
     read = Int[]
     for (j, c) in enumerate(constants)
         if _any_of(x -> x === c, recipes)
@@ -4091,6 +4094,21 @@ function _read_bound_constants(@nospecialize(kernel::PreparedKernel),
     end
     read
 end
+
+# Whether a program holds a constant that is not one of its plan's `constants`. A
+# lowering step can derive one from bound data, as `_cell_sparse_products` does with
+# the stored rows of a bound sparse factor. It has no slot that a later binding fills,
+# so that binding would compute with the data of the first. Two constants are the same
+# for all data: an index or a dimension written in the kernel, which is its recipe's
+# source, and the one-row axis of a cell (`_cell_scalar_plates`).
+_derives_constant(@nospecialize(recipes::Tuple), constants::Vector{Recipe}) =
+    _any_of(recipes) do r
+        r.op isa _BoundConstant || return false
+        value = r.op.value
+        value isa Int && value === r.source && return false
+        value === 1:1 && r.source === nothing && return false
+        !_any_of(c -> c === r, constants)
+    end
 
 # A template key whose bindings take the non-allocating program, chosen by a
 # selecting caller (`_NonallocatingSelection`) before its ordinary program was
@@ -4229,15 +4247,8 @@ end
 function _nonalloc_template(@nospecialize(kernel::NonAllocatingKernel),
                             @nospecialize(recipes::Tuple), constants::Vector{Recipe})
     table = getfield(kernel, :constants)
-    read = Int[]
-    for (j, c) in enumerate(constants)
-        if any(x -> x === c, recipes)
-            push!(read, j)
-        else
-            value = c.op.value
-            any(x -> x === value, table) && return nothing
-        end
-    end
+    read = _read_bound_constants(recipes, table, constants)
+    read === nothing && return nothing
     used = constants[read]
     lowered = _rebind_table(recipes, used)
     lowered === nothing && return nothing

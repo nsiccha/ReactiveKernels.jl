@@ -80,13 +80,15 @@ which arm of a branch a cell takes and whether a declared output converts its
 cells. A later binding of a type seen before reuses its residual. The length
 of a `Vector` is no part of its type and does not matter; the length of a
 tuple and the size of a static array are. A lazy branch on a hoisted constant
-stays a per-call branch and follows each binding's value. A residual whose
-plates are split by the bound values themselves is lowered at every binding.
-The caller owns the cache, which grows with the distinct boundaries and the
-distinct types bound through it; nothing is evicted. It retains no bound values. Rebinding is not specialized on the graph's kernel
-types, so a graph's first rebinding in a process compiles nothing once any
-graph has rebound. Lookups and first-time preparations hold the cache's lock,
-so one cache may serve concurrent tasks.
+stays a per-call branch and follows each binding's value. Two kinds of residual
+are lowered at every binding: one whose plates are split by the bound values
+themselves, and one that holds something that lowering made from the bound
+data, as the stored rows of a sparse matrix that a cell reads. The caller owns
+the cache, which grows with the distinct boundaries and the distinct types
+bound through it; nothing is evicted. It retains no bound values. Rebinding is
+not specialized on the graph's kernel types, so a graph's first rebinding in a
+process compiles nothing once any graph has rebound. Lookups and first-time
+preparations hold the cache's lock, so one cache may serve concurrent tasks.
 
 Plain `prepare(g; …, bound)` and `prepare(spec; …, bound)` reuse the same
 bound entries through a cache the graph itself holds (see
