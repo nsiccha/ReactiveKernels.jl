@@ -12571,7 +12571,7 @@ struct PreparedKernel{F,C,O,IN,OUT,RR,S}
     # this preparation, including an explicit opt-out.
     simplify::Bool
     # Whether the kernel's code asks for a type. Read where a call gives it an array of a
-    # method's storage (`_asks_given`).
+    # method's storage (`_given_ours`).
     asks::Bool
 end
 
@@ -13634,7 +13634,8 @@ end
         args::Vararg{Any,N}) where {F,C,O,IN,OUT,RR,S,N}
     N == fieldcount(IN) || throw(MethodError(k, args))
     S === Nothing || args isa S || _prepared_argument_types_error(k, S, args)
-    _asks_given(k, args)
+    # The field first: where a type is known only at run time, all else is a call of its own.
+    k.asks && _given_ours(args) && _asks_in_storage()
     _prepared_call(k, args, Val(N))
 end
 

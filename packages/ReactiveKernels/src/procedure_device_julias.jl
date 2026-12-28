@@ -384,18 +384,16 @@ end
 # (`PreparedKernel.asks`) needs Julia's own arrays, where the types of its arguments name one of the arena.
 # A list of `Any` does not say in its type what it holds, so its entries are looked at.
 @generated _can_hold_ours(::Type{A}) where {A} = _in_storage(A) || !_holds_none(A)
-@inline _asks_given(k, arguments) = _can_hold_ours(typeof(arguments)) && k.asks && _given_ours(arguments) && _asks_in_storage()
 @inline _given_ours(arguments) = _can_hold_ours(typeof(arguments)) && (_from_storage(typeof(arguments)) || _holds_ours(arguments))
 # Looks at the values one after the other, as `_holds_one_of_a_slot` does. What it finds, only a
 # run can tell, and none of it is the program's: it is no finding of the type-stability check,
 # and it has no derivative.
 @noinline function _holds_ours(arguments)::Bool
     seen, open, k = Set{Ptr{Cvoid}}(), Any[arguments], 0
-    later(@nospecialize(x)) = (x isa Number || x isa ProceduresDevice._HoldsNone || push!(open, x); nothing)
+    later(@nospecialize(x)) = (x isa Number || x isa ProceduresDevice._HoldsNone || _can_hold_ours(typeof(x)) && push!(open, x); nothing)
     while k < length(open)
         x = open[k += 1]
         _in_storage(typeof(x)) && return true
-        _can_hold_ours(typeof(x)) || continue
         address = ProceduresDevice._address(x)
         address in seen && continue
         push!(seen, address)
