@@ -2864,6 +2864,8 @@ function _cpp_expr(ctx, ex; final = false)
         _cpp_statement!(ctx, ex)
         return _CppValue("", Nothing)
     elseif ex.head === :.
+        call = Emission.dotted_keywords(_cpp_refusal(ctx), ex)
+        call === nothing || return _cpp_dotted_keywords(ctx, call)
         object = _cpp_expr(ctx, ex.args[1])
         field = ex.args[2] isa QuoteNode ? ex.args[2].value : ex.args[2]
         object isa Module && return _cpp_lookup(_cpp_subcontext(ctx; mod = object, locals = Dict{Symbol,Any}()), field)

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.12
+## 0.1.13
 
 - `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
@@ -50,6 +50,15 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.12
+
+- `jax_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
+  Julia, only `x` broadcasts, and `v` is computed once and goes whole to every
+  call, also when it is an array. Earlier versions stopped with
+  "the construct `parameters` has no JAX translation yet". A splat beside a
+  keyword in a dotted call raises `JAXEmissionError`.
+  Needs ReactiveKernels 0.2.426.
 
 ## 0.1.11
 

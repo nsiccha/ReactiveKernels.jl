@@ -9323,6 +9323,10 @@ end
 # a package image that prepared a program held no compiled lowering and every
 # process inferred and compiled it again at its first preparation. Behind the
 # barrier each lowering is inferred on its own, and an image keeps its code.
+# `_lower_with_ops_collecting` calls itself behind the same barrier. Every call
+# has the same compiled body, so one direct call puts a version without code
+# beside the compiled one, and Julia 1.10 enables only the former when it loads
+# the image (`test_image_lowering.jl`).
 # The exemplar types cross it as one vector: a tuple's type holds its length,
 # so every number of HAVE values would compile the whole lowering again.
 function _lower_with_ops(p::Plan; exemplar_types = nothing,
@@ -9471,12 +9475,12 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                          plate_programs::Bool = false)
     # The footprint variant (`partition_footprint`, plate_partition.jl): the
     # body records every read of a HAVE port and returns them instead of the
-    # wanted values.
+    # wanted values. For the barriers here and below see `_lower_with_ops`.
     footprint && return task_local_storage(
             _FOOTPRINT, _FootprintRecords(footprint_selection, footprint_per_output)) do
-        _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
-                                   plate_element_types, type_hints, exemplar_types, inline_sources,
-                                   shares, cell_have_types, contract_have_types)
+        Base.inferencebarrier(_lower_with_ops_collecting)(p; inline_embedded, native_passes, declare,
+            recycle, pushdowns, outline, plate_element_types, type_hints, exemplar_types, inline_sources,
+            shares, cell_have_types, contract_have_types)::Tuple{Expr,Tuple,Tuple,Tuple}
     end
     # Only the lowering the footprint was asked for records reads and returns
     # them: a lowering nested in it (a plate body, an embedded kernel) runs
@@ -9484,9 +9488,9 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     recording = get(task_local_storage(), _FOOTPRINT, nothing)
     if recording !== nothing
         recording.active && return task_local_storage(_FOOTPRINT, nothing) do
-            _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
-                                       plate_element_types, type_hints, exemplar_types, inline_sources,
-                                       shares, cell_have_types, contract_have_types)
+            Base.inferencebarrier(_lower_with_ops_collecting)(p; inline_embedded, native_passes, declare,
+                recycle, pushdowns, outline, plate_element_types, type_hints, exemplar_types, inline_sources,
+                shares, cell_have_types, contract_have_types)::Tuple{Expr,Tuple,Tuple,Tuple}
         end
         recording.active = true
     end
