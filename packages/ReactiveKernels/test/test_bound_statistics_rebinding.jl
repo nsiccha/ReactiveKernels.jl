@@ -77,9 +77,11 @@ end
     for idx in (ROWS.runs[1], ROWS[name][1])
         y = collect(1.0:length(idx))
         k = prepare!(cache, offset; bound = (; idx = T.(idx), y))
-        # Each cell is 1 + i^2, so 16 rows make 1512.
-        @test k(zeros(40), 1.0) == sum(i -> 1 + i^2, eachindex(idx))
-        @test prepare_nonallocating(k, zeros(40), 1.0)(zeros(40), 1.0) == sum(i -> 1 + i^2, eachindex(idx))
+        # Each cell is 1 + i^2, so 16 rows make 1512. Taken from the statistics of
+        # the runs the sum rounds: Julia 1.12 gives 1512.0000000000002.
+        total = sum(i -> 1 + i^2, eachindex(idx))
+        @test k(zeros(40), 1.0) ≈ total rtol = 1e-12
+        @test prepare_nonallocating(k, zeros(40), 1.0)(zeros(40), 1.0) ≈ total rtol = 1e-12
     end
 end
 
