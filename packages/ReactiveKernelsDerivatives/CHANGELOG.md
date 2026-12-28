@@ -12,7 +12,7 @@
   A matrix inside of a tuple, a named tuple or a pair, or given by keyword, is looked at too. A name that is declared with a type has that one, as
   in `S::Matrix{Float64} = cholesky(K).L`, where Julia converts.
   This refuses some gradients that were right: Julia leaves open whether `LowerTriangular(A) .+ 1.0` is a triangle or a matrix, so a function
-  that tells the two apart is refused there, also under a name that is declared as a `Matrix{Float64}`. `Matrix(LowerTriangular(A) .+ 1.0)` is taken.
+  that tells the two apart is refused there, also under a name that is declared as a `Matrix{Float64}`. `collect(LowerTriangular(A) .+ 1.0)` is taken.
   Not asked are functions that have a rule here, such as `logsumexp`: a method of yours for one of these and for such a type is still not seen.
 - **Fixed:** value and slope were wrong without an error after `x = LowerTriangular(A) .* 2.0` and `w::M = x`, with `const M = Matrix{Float64}`, where an entry
   of `x` or of `w` is written: Julia makes a copy for `w`, and the gradient had one array. For `LowerTriangular(A) .+ 1.0` Julia makes none, and which

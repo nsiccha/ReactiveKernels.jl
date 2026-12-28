@@ -52,7 +52,8 @@ const HELD_AS_IN_JULIA = ["C.U", "transpose(C.U)", "cholesky(Symmetric(S, :L)).L
 @testset "a function with a method for the type that Julia has, and one for others" begin
     for line in HELD_IN_ANOTHER_WAY
         m = a_module_for(line)
-        @test (line, contains(said(m, "own($line)"), r"^`own` can go by the type of what it gets, and Julia has a .* where the gradient has a ")) == (line, true)
+        @test (line, contains(said(m, "own($line)"), r"^`own` can go by the type of what it gets, and Julia has a .* where the gradient has a .* Where a plain matrix is meant, write `collect\(…\)` around it$")) == (line, true)
+        @test (line, verdict(a_kernel(m, "($THERE; own(collect($line)))")...)) == (line, :right)
         @test (line, verdict(a_kernel(m, "($THERE; one($line))")...)) == (line, :right)
     end
     for line in HELD_AS_IN_JULIA
@@ -74,15 +75,16 @@ const REFUSED = ["outer(begin y[1] > 0 || error(\"no\"); C.L end)", "outer(begin
     "(S::AbstractMatrix = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S = LowerTriangular(A) .* 2.0; R::M = S; of_matrix(S) + sum(R))",
     # Julia hands back the array itself where that is a plain matrix already, and converts where it is a triangle. Which one it is shows only in the run.
     "(S::M = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S::M = LowerTriangular(A) .+ 1.0; of_matrix(S))", "(S::M = q[1] > 0 ? LowerTriangular(A) .* 2.0 : A; of_matrix(S))"]
-# These are refused too, by what is known of them already: whether `parent` only reads what it gets, and what a call may hand out.
-const REFUSED_BEFORE = ["sum(first(map(parent, (Symmetric(K) + q[1] * I,))))", "sum(parent(LowerTriangular(LowerTriangular(K) * q[1])))", "spread(C.L) * q[1]", "hides(C.L) * q[1]"]
+# These are refused too, by what is known of them already: whether `parent` only reads what it gets, what a call may hand out, and that a function writes into
+# what it is given.
+const REFUSED_BEFORE = ["(x = LowerTriangular(A) .* 2.0; declared_inside(x) + sum(x))", "sum(first(map(parent, (Symmetric(K) + q[1] * I,))))", "sum(parent(LowerTriangular(LowerTriangular(K) * q[1])))", "spread(C.L) * q[1]", "hides(C.L) * q[1]"]
 const STAYS_RIGHT = [
     # A value behind a check is the value itself.
     "(D = begin y[1] > 0 || throw(DomainError(y[1])); cholesky(S) end; logdet(D.L))", "sum(begin y[1] > 0 || error(\"no\"); C.L end)", "of_matrix(begin y[1] > 0 || error(\"no\"); A end)",
     "(R::M = begin y[1] > 0 || error(\"no\"); Symmetric(A) + q[1] * I end; of_matrix(R))", "(R = begin y[1] > 0 || error(\"no\"); (a = A, b = C.L) end; of_matrix(R.a) + sum(R.b))",
     "(s = 0.0; for j in 1:3; R = begin y[j] > 0 || error(\"no\"); A .* z[j] end; s += of_matrix(R); end; s)",
     "(R = begin y[1] > 0 || error(\"no\"); A .* 2.0 end; of_matrix(R) + sum(R))",
-    "(S::M = q[1] > 0 ? C.L : A; sum(S))", "(S::M = C.L; R = S; of_matrix(R .* 2.0))",
+    "(S::M = q[1] > 0 ? C.L : cholesky(2.0 * S).L; sum(S))", "(S::M = C.L; R = S; of_matrix(R .* 2.0))",
     # One array under two names shows a write in both. A converted one is another array.
     "(w::M = LowerTriangular(A) .+ q[1]; w[1, 1] = 5.0; sum(w))", "(w::M = LowerTriangular(A) .* 2.0; for i in 1:3; w[i, i] = q[i]; end; sum(w))", "(x = A .* 2.0; w::M = x; x[1, 1] = 5.0; sum(w))",
     "(x = A .* 2.0; w::M = x; w[1, 1] = 5.0; sum(x))", "(x = Symmetric(A) + q[1] * I; w::M = x; w[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .* 2.0; w::M = x; sum(w) + sum(x))",
@@ -98,21 +100,14 @@ const STAYS_RIGHT = [
     "sum_kw(; l = q)", "sum_kw(; l = A)", "sum_kw(; l = LowerTriangular(A))", "sum_kw(; l = LowerTriangular(A) .* 2.0)", "sum_kw(; l = C.L)", "sum_kw(; l = LowerTriangular(K) .* 2.0) * q[1]", "sum_or(; l = C.L)", "sum_or(; l = LowerTriangular(A) .* 2.0)", "two_kw(; l = A, r = q[2])",
     # The unit matrix has a rule of its own. A name that is declared as a plain matrix holds one, also where Julia has to convert for that.
     "of_matrix(Matrix{Float64}(I, 3, 3)) * q[1]", "of_matrix(exp.(A) + q[2] .* Matrix{Float64}(I, 3, 3))", "(S::M = exp.(A) + q[2] .* Matrix{Float64}(I, 3, 3); of_matrix(S))",
-    "of_matrix(A .+ Matrix(q[2] * I, 3, 3))", "of_matrix(A + Matrix(1.0I, 3, 3))", "(S::Matrix = C.L; of_matrix(S))", "of_matrix(Matrix(LowerTriangular(A) .* 2.0))", "(S::M = Matrix(LowerTriangular(A) .+ 1.0); of_matrix(S))",
+    "of_matrix(A .+ Matrix(q[2] * I, 3, 3))", "of_matrix(A + Matrix(1.0I, 3, 3))", "(S::Matrix = C.L; of_matrix(S))", "of_matrix(collect(LowerTriangular(A) .* 2.0))", "(S::M = collect(LowerTriangular(A) .+ 1.0); of_matrix(S))",
     "(S::M = C.L; of_matrix(S))", "(S::M = Symmetric(A) + q[1] * I; of_matrix(S))",
     "(S = LowerTriangular(A) .* 2.0; R::M = S; sum(S) + squares(R))", "(S = C.L; R::M = S; sum(S) + of_matrix(R))",
     "sum(leaky.(q))", "of_vector(leaky.(q))", "of_vector(leaky.(view(q, 1:2)))", "sum(leaky.(LowerTriangular(A) .* 2.0))", "of_vector(vec(leaky.(A)))"]
-# The way out that the refusal names.
-@testset "a plain matrix is taken where the refusal says so: $line" for (line, plain) in ("outer(C.L)" => "outer(Matrix(C.L))", "outer(LowerTriangular(A) .* 2.0)" => "outer(Matrix(LowerTriangular(A) .* 2.0))",
-        "(S::M = LowerTriangular(A) .+ 1.0; outer(S))" => "(S::M = Matrix(LowerTriangular(A) .+ 1.0); outer(S))", "outer(Symmetric(A) + q[1] * I)" => "outer(Matrix(Symmetric(A) + q[1] * I))")
-    m = a_module(); Core.eval(m, OWN)
-    @test endswith(said(m, line), "Where a plain matrix is meant, write `Matrix(…)` around it")
-    @test verdict(a_kernel(m, "($THERE; $plain)")...) == :right
-end
 # Julia makes a copy for the name with the type where the array is a triangle, and none where it is a matrix. For these it knows only one or the other.
 @testset "a write into one of two names: $line" for line in ("(x = LowerTriangular(A) .* 2.0; w::M = x; x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .* 2.0; w::M = x; w[1, 1] = 5.0; sum(x))",
         "(x = LowerTriangular(A) .+ q[1]; w::M = x; x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .+ q[1]; w::M = x; w[1, 1] = 5.0; sum(x))", "(x = LowerTriangular(A) .* 2.0; w::M = x; for i in 1:3; x[i, i] = 5.0; end; sum(w))",
-        "(x = LowerTriangular(A) .* 2.0; declared_inside(x) + sum(x))", "(x = LowerTriangular(A) .* 2.0; w = handed_back(x); x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .* 2.0; w::M = x; x .= 1.0; sum(w))")
+        "(x = LowerTriangular(A) .* 2.0; w = handed_back(x); x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .* 2.0; w::M = x; x .= 1.0; sum(w))")
     m = a_module(); Core.eval(m, OWN)
     @test startswith(said(m, line), r"`lp`: .*a write into `") && (contains(said(m, line), "which another value may share") || endswith(said(m, line), "Where two arrays are meant, write `copy(…)` for one of them"))
 end
