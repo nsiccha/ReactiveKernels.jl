@@ -37,6 +37,10 @@ are recorded in the git history only.
   A block that is written with `begin` had this already. Ten passes that call three kernels allocated
   26 kB at every call and now allocate nothing after the first. A `let` that assigns a name from outside
   it, in the middle of an expression (`x + let; x = 2.0; x end`), allocates as before.
+- `prepare_nonallocating` keeps the arrays of a loop also where the loop writes with `x .= …`, `x .+= …`
+  or `x[:, k] .= …`, and runs the broadcast into `x` itself. One such line made every array of every
+  pass anew: ten passes of `s = 0.5 .* r; r .= s .+ 1.0` over 50 entries allocated 5 kB at every call
+  and now allocate nothing after the first.
 
 ## 0.2.419
 

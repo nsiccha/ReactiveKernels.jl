@@ -227,6 +227,8 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
             return _body_destructure!(out, b, lhs.args, rhs, scope)
         end
         return _body_store!(out, b, st.head, lhs, rhs, scope)
+    elseif _write_dotted(st.head) && length(st.args) == 2
+        return _body_dotted_store!(out, b, st.head, st.args[1], st.args[2], scope)
     elseif st.head === :if || st.head === :elseif
         return _body_branch!((arm, ex) -> _body_statement!(arm, b, ex, scope), out, b, st, scope)
     elseif (st.head === :&& || st.head === :||) && length(st.args) == 2
@@ -379,6 +381,24 @@ function _body_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, lhs, rhs
     end
     push!(out, Expr(head, Expr(:ref, array, (_body_value(b, i, scope) for i in indices)...),
                     _body_value(b, rhs, scope)))
+    true
+end
+
+# `x .= value`, `x[:, k] .= value` or `x .+= value`. As in Julia, the last is
+# `x .= x .+ value`, with a view of the entries on both sides where `x` has an index.
+function _body_dotted_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, lhs, rhs,
+                             scope::Dict{Symbol,Any})
+    indexed = Meta.isexpr(lhs, :ref) && length(lhs.args) >= 2
+    named = indexed ? lhs.args[1] : lhs
+    array = named isa Symbol ? _symbol_get(scope, named, nothing) : nothing
+    array isa Symbol || return false
+    indices = indexed ? _kernel_ref_indices(named, lhs.args[2:end]) : ()
+    head === :.= || (rhs = Expr(:call, Symbol(chop(String(head))),
+        indexed ? Expr(:call, GlobalRef(Base, :view), named, indices...) : named, rhs))
+    value = _body_operand!(out, b, rhs, scope)
+    value === nothing && return false
+    push!(out, Expr(:.=, indexed ? Expr(:ref, array, (_body_value(b, i, scope) for i in indices)...) :
+                         array, value))
     true
 end
 
@@ -644,6 +664,7 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         push!(out, Expr(:while, something(condition), body))
         return true
     end
+    ex.head === :.= && return _body_emit_dotted!(out, ex.args[1], ex.args[2], env, inbounds)
     lhs, rhs = ex.args
     if Meta.isexpr(lhs, :ref)
         A = _symbol_get(env, lhs.args[1], Any)
@@ -677,13 +698,36 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
     true
 end
 
+# `x .= value` runs the broadcast into `x` itself, as Julia does: it makes no array
+# for the value. An array of numbers alone, whose entries hold no other array.
+function _body_emit_dotted!(out::Vector{Any}, lhs, rhs::Expr, env, inbounds::Bool)
+    A = _symbol_get(env, Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs, Any)
+    A isa DataType && A <: StridedArray && isbitstype(eltype(A)) || return false
+    if Meta.isexpr(lhs, :ref)
+        indices = Any[]
+        for i in lhs.args[2:end]
+            I = _update_expr_type(i, env)
+            I <: Integer || I === Colon || I isa DataType && I <: AbstractUnitRange{Int} || return false
+            index = _body_emit_value!(out, i, env, inbounds)
+            index === nothing && return false
+            push!(indices, something(index))
+        end
+        lhs = Expr(:ref, lhs.args[1], indices...)
+    end
+    value = _body_emit_value!(out, rhs, env, inbounds, true)
+    value === nothing && return false
+    push!(out, Expr(:.=, lhs, something(value)))
+    true
+end
+
 _body_block_value(T) = T isa DataType && T <: StridedArray && isbitstype(eltype(T))
 
 # The expression of a value, as `Some`, after the statements it needs: the
 # update grammar's translation for a number computed from numbers, and
 # otherwise what the expression grammar makes of it. An expression outside
-# that grammar keeps its plain translation, whose arrays are fresh.
-function _body_emit_value!(out::Vector{Any}, ex::Expr, env, inbounds::Bool)
+# that grammar keeps its plain translation, whose arrays are fresh. `lazy` leaves a
+# dotted call to the store that reads it (`_body_emit_dotted!`).
+function _body_emit_value!(out::Vector{Any}, ex::Expr, env, inbounds::Bool, lazy::Bool = false)
     translated, value = ex.args
     translated isa Symbol && return Some(translated)
     translated !== nothing && _update_bits_type(_update_expr_type(ex, env)) &&
@@ -692,7 +736,7 @@ function _body_emit_value!(out::Vector{Any}, ex::Expr, env, inbounds::Bool)
     ctx = _body_context(value, env, outer.active)
     ctx === nothing && return nothing
     marks = (length(ctx.ops), length(ctx.caches))
-    d = _decompose(ctx, value.node, false)
+    d = _decompose(ctx, value.node, lazy)
     if d === nothing
         resize!(ctx.ops, marks[1])
         resize!(ctx.caches, marks[2])
@@ -1073,6 +1117,8 @@ function _body_flow!(held::_BodyHeld, flow::_BodyFlow, ex)
         end
         if head === :body_step
             _body_step_reads!(flow, held, ex)
+        elseif head === :.=
+            _body_flow_dotted!(held, flow, ex.args[1])
         elseif head in _BODY_STORES
             _body_flow_store!(held, flow, ex)
         elseif head === :call
@@ -1122,6 +1168,13 @@ function _body_flow_store!(held::_BodyHeld, flow::_BodyFlow, ex::Expr)
         held[name] = union(get(held, name, _BODY_NOTHING), steps)
         union!(get!(Set{Int}, flow.origins, name), steps)
     end
+end
+
+# `x .= v` and `x[:, k] .= v` store into the arrays `x` may be.
+function _body_flow_dotted!(held::_BodyHeld, flow::_BodyFlow, lhs)
+    array = Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs
+    _BODY_INPUT in _body_reached(array, held, flow.env) && (flow.stores_input[] = true)
+    nothing
 end
 
 # Whether step `j` can write its buffer where it stands. It cannot in a loop while
