@@ -42,17 +42,37 @@ end
     # Core runs with every Julia version on Linux and the current one elsewhere.
     @test occursin("os: [ubuntu-latest, windows-latest, macOS-latest]", package_matrix)
     @test occursin("julia-version: ['lts', '1', 'pre']", package_matrix)
-    pairs_of(text) = [(String(m[1]), String(m[2]), m[3] === nothing ? nothing : String(m[3]))
-        for m in eachmatch(r"\{ os: (\S+), julia-version: '(\w+)'(?:, test-shard: (\S+))? \}", text)]
-    excluded, included = split(split(package_matrix, "exclude:")[2], "include:")
-    @test pairs_of(excluded) == [(os, version, nothing)
-        for os in ("windows-latest", "macOS-latest") for version in ("lts", "pre")]
-    @test pairs_of(included) == [("ubuntu-latest", "lts", shard)
-        for shard in ("acceptance-runtime", "acceptance-benchmarks")]
-    # The parts hold every core file: a missing one would hide its share of them.
-    parts = [parse.(Int, (m[1], m[2])) for m in eachmatch(r"(?m)^ +- core --shard=(\d+)/(\d+)$", package_matrix)]
+    excluded = split(split(package_matrix, "exclude:")[2], "steps:")[1]
+    @test [(String(m[1]), String(m[2])) for m in eachmatch(r"\{ os: (\S+), julia-version: '(\w+)' \}", excluded)] ==
+        [(os, version) for os in ("windows-latest", "macOS-latest") for version in ("lts", "pre")]
+    # The acceptance suites run once, with LTS on Linux.
+    @test [(String(m[1]), String(m[2])) for m in eachmatch(r"\{ julia-version: '(\w+)', test-shard: (\S+) \}", excluded)] ==
+        [(version, shard) for version in ("1", "pre") for shard in ("acceptance-runtime", "acceptance-benchmarks")]
+    @test count("- {", excluded) == 8 && !occursin("include:", package_matrix)
+    # All shards hold every core file: a missing one would hide its share of them.
+    shards = match(r"(?s)test-shard: >-\n +\$\{\{ fromJSON\((.*?)\) \}\}\n", package_matrix)
+    @test shards !== nothing
+    isnothing(shards) && return
+    rest, one, all_shards = split(shards[1], "||")
+    parts = [parse.(Int, (m[1], m[2])) for m in eachmatch(r"\"core --shard=(\d+)/(\d+)\"", all_shards)]
     @test length(parts) > 1
     @test parts == [(part, length(parts)) for part in eachindex(parts)]
+    # The KB starts each option of `part` but `all`: one for each core shard, and one for
+    # everything else. What no part runs would not be tested at night.
+    options = match(r"(?m)^        options: \[(.*)\]$", workflow)
+    @test options !== nothing && strip.(split(options[1], ','), Ref([' ', '\''])) ==
+        ["all"; string.(eachindex(parts)); "rest"]
+    @test occursin("format('[\"core --shard={0}/$(length(parts))\"]', inputs.part)", one)
+    acceptance = "\"acceptance-runtime\", \"acceptance-benchmarks\""
+    @test occursin("inputs.part == 'rest' && '[$acceptance]'", rest) && occursin(acceptance, all_shards)
+    for job in ("compiled-module-smoke", "nonallocating-integration", "example-packages")
+        text = match(Regex("(?ms)^  $job:\\n.*?(?=^    steps:)"), workflow)
+        @test text !== nothing && occursin(
+            "if: \${{ !inputs.part || inputs.part == 'all' || inputs.part == 'rest' }}\n", text.match)
+    end
+    # Every part of a day tests the same commit, and none cancels another.
+    @test count("ref: \${{ inputs.commit }}\n", workflow) == count("uses: actions/checkout@", workflow)
+    @test occursin("  group: \${{ github.workflow }}-\${{ github.ref }}-\${{ inputs.part }}\n", workflow)
     # setup-julia refuses x64 on the arm64 runners of macOS.
     @test !occursin(r"(?m)^ +arch:", package_matrix)
     # The parts of one Julia version and system share a cache.
@@ -92,7 +112,8 @@ end
     isnothing(section) && return
     gate = section.match
     @test occursin(r"(?m)^    name: all tests$", gate)
-    @test occursin(r"(?m)^    if: always\(\)$", gate)
+    # A part skips the jobs of the others. On a pull request `inputs.part` is empty.
+    @test occursin("\n    if: always() && (!inputs.part || inputs.part == 'all')\n", gate)
     needs = match(r"(?m)^    needs: \[([^\]]+)\]$", gate)
     @test needs !== nothing &&
         Set(strip.(split(needs[1], ','))) == setdiff(Set(jobs), ["all-tests"])
