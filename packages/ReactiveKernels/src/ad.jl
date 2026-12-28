@@ -4114,8 +4114,7 @@ are never exposed to the backend, and primal calls keep using them
 independently of the prepared object. Bound values, and the steps that read
 only bound values (computed once during preparation), reach the backend as
 hidden `DifferentiationInterface.Constant` contexts, as for a dataflow kernel,
-so the differentiated callable carries no bound data and ordinary reverse-mode
-`AutoEnzyme` needs no function annotation.
+so the differentiated callable carries no bound data.
 
 The seeding call evaluates the program at the exemplar arguments, so their
 values decide which operations the gradient gives a reusable buffer: those

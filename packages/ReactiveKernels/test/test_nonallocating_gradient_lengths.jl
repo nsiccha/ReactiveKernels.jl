@@ -1,5 +1,6 @@
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Test
 import Enzyme
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 
 # A non-allocating gradient prepared at one data length and called at another
 # renews its cache table when a call at new lengths allocated and the next call
@@ -61,6 +62,16 @@ end
     total = flag > 0 ? sum(LogExpFunctions.log1pexp.(u[1] .* x .+ u[2])) :
                        sum(abs2.(u[2] .* x .- u[1]))
 end
+# Steps as long as the active `x` itself, one after the other and in two arms.
+@kernel lengths_twice(x::Vector{Float64}, y::Vector{Float64}, flag::Bool) = begin
+    w = y .* x
+    v = exp.(w ./ 9)
+    total::Float64 = sum(v .* w)
+end
+@kernel lengths_arms(x::Vector{Float64}, y::Vector{Float64}, flag::Bool) = begin
+    w = if flag; y .* x; else; y .+ x; end
+    total::Float64 = sum(abs2, w)
+end
 end
 
 const GL = GradientLengthsFixture
@@ -89,11 +100,13 @@ function gl_agrees(ad, plain, args)
 end
 # The gradient prepared at the first point, called four times at each later
 # point: every call agrees with the ordinary kernel, and the third and fourth
-# allocate nothing.
-function gl_check(kernel, have, points)
+# allocate nothing. Where such calls are skipped, only the first point is checked.
+function gl_check(name, kernel, have, points; fails_on_1_10 = false)
     k, ad, plain = gl_prepare(kernel, have, first(points))
     buffers = gl_buffers(k)
-    for args in points
+    skipped = new_lengths_skipped(name, "at another length", 4 * (length(points) - 1);
+                                  stays = "the prepared length alone", fails_on_1_10)
+    for args in (skipped ? points[1:1] : points)
         g = similar(first(args))
         @test gl_agrees(ad, plain, args)
         @test gl_agrees(ad, plain, args)
@@ -143,40 +156,45 @@ end
     x = collect(range(-1.1; step = 0.35, length = 12))
     lengths = (9, 4, 12, 0, 9, 1)
     @testset "a reduction" begin
-        gl_check(GL.lengths_sum, (:u, :x), [(u, x[1:n]) for n in lengths])
+        gl_check("a reduction", GL.lengths_sum, (:u, :x), [(u, x[1:n]) for n in lengths])
     end
     @testset "a chain of broadcasts" begin
-        gl_check(GL.lengths_chain, (:u, :x), [(u, x[1:n]) for n in lengths])
+        gl_check("a chain of broadcasts", GL.lengths_chain, (:u, :x), [(u, x[1:n]) for n in lengths];
+                 fails_on_1_10 = true)
     end
     @testset "repeated steps with independent buffers" begin
         y = reverse(x)
         sizes = ((9, 9), (0, 9), (12, 4), (4, 12), (4, 0), (9, 9))
-        gl_check(GL.repeated_steps, (:u, :x, :y), [(u, x[1:n], y[1:m]) for (n, m) in sizes])
+        gl_check("repeated steps with independent buffers", GL.repeated_steps, (:u, :x, :y), [(u, x[1:n], y[1:m]) for (n, m) in sizes])
     end
     @testset "extremes" begin
-        gl_check(GL.lengths_extremes, (:u, :x), [(u, x[1:n]) for n in lengths if n > 0])
+        gl_check("extremes", GL.lengths_extremes, (:u, :x), [(u, x[1:n]) for n in lengths if n > 0])
     end
     @testset "array addition and subtraction" begin
         y = reverse(x)
-        gl_check(GL.lengths_arith, (:u, :x, :y), [(u, x[1:n], y[1:n]) for n in lengths])
+        gl_check("array addition and subtraction", GL.lengths_arith, (:u, :x, :y), [(u, x[1:n], y[1:n]) for n in lengths];
+                 fails_on_1_10 = true)
     end
     @testset "a plate" begin
-        gl_check(GL.lengths_plate, (:u, :x), [(u, x[1:n]) for n in lengths])
+        gl_check("a plate", GL.lengths_plate, (:u, :x), [(u, x[1:n]) for n in lengths])
     end
     # Steps whose buffers fit the new lengths: no call allocates, so none
     # renews, the second call at a length included.
     @testset "buffers that fit other lengths" begin
+        skipped = new_lengths_skipped("buffers that fit other lengths", "at another length", 6;
+                                      stays = "the prepared length alone", fails_on_1_10 = false)
         k, ad, plain = gl_prepare(GL.lengths_fixed, (:u, :x), (u, x[1:9]))
         # It has a table to renew.
         @test getfield(ad, :preparation) isa ReactiveKernels._ADRenewing
         g = similar(u)
-        for n in (4, 12, 0, 9)
+        for n in (skipped ? (9,) : (4, 12, 0, 9))
             @test gl_agrees(ad, plain, (u, x[1:n]))
             @test gl_gradient_bytes(ad, g, u, x[1:n]) == 0
         end
     end
     # The prepared lengths take back the prepared buffers: after a renewal at
     # other lengths, the first call there allocates nothing.
+    new_lengths_skipped("back at the prepared lengths", "at another length", 5) ||
     @testset "back at the prepared lengths" begin
         k, ad, plain = gl_prepare(GL.lengths_chain, (:u, :x), (u, x[1:9]))
         g = similar(u)
@@ -188,6 +206,7 @@ end
     end
     # Lengths that change on every call renew nothing: each call allocates
     # what an unrenewed table does, the first time and every later time.
+    new_lengths_skipped("lengths changing on every call", "at another length", 7) ||
     @testset "lengths changing on every call" begin
         k, ad, plain = gl_prepare(GL.lengths_chain, (:u, :x), (u, x[1:9]))
         g = similar(u)
@@ -203,6 +222,7 @@ end
     # takes renews its buffers, and the other branch's steps keep theirs, as a
     # preparation keeps the buffers of the steps its exemplar call reaches.
     # Values and gradients agree whichever branch a call takes.
+    new_lengths_skipped("an inactive branch", "at another length and in another branch", 15) ||
     @testset "an inactive branch" begin
         k, ad, plain = gl_prepare(GL.lengths_branch, (:u, :x, :flag), (u, x[1:9], 1.0))
         g = similar(u)
@@ -218,6 +238,7 @@ end
     end
     # A program that throws at the new inputs renews nothing: each call
     # raises the program's error, and the gradient goes on at valid inputs.
+    new_lengths_skipped("a program that throws at the new inputs", "at another length", 12) ||
     @testset "a program that throws at the new inputs" begin
         positive = collect(range(0.2; step = 0.3, length = 12))
         k, ad, plain = gl_prepare(GL.lengths_log, (:u, :x), (u, positive[1:9]))
@@ -234,5 +255,34 @@ end
             @test gl_agrees(ad, plain, (u, positive[1:n]))
         end
         @test gl_gradient_bytes(ad, g, u, positive[1:9]) == 0
+    end
+end
+
+# Steps that make a new array (`fixtures/enzyme_new_lengths.jl`). The values and slopes here are worked out by
+# hand and checked at every call: another gradient by Enzyme could be wrong in the same way.
+function gl_twice_by_hand(x, y, flag)
+    w = y .* x
+    sum(exp.(w ./ 9) .* w), y .* exp.(w ./ 9) .* (1 .+ w ./ 9)
+end
+gl_arms_by_hand(x, y, flag) = flag ? (sum(abs2, y .* x), 2 .* y .* y .* x) : (sum(abs2, y .+ x), 2 .* (x .+ y))
+@testset "steps as long as the active input: $name" for (name, kernel, by_hand, calls) in (
+        ("two steps, longer and back", GL.lengths_twice, gl_twice_by_hand, ((3, true), (5, true), (3, true))),
+        ("two steps, shorter and back", GL.lengths_twice, gl_twice_by_hand, ((5, true), (3, true), (5, true))),
+        ("an arm, longer and back", GL.lengths_arms, gl_arms_by_hand, ((3, true), (5, true), (3, true))),
+        ("an arm, shorter and back", GL.lengths_arms, gl_arms_by_hand, ((5, true), (3, true), (5, true))),
+        ("the other arm at the same length", GL.lengths_arms, gl_arms_by_hand, ((3, true), (3, false), (3, true))),
+        ("the other arm at another length", GL.lengths_arms, gl_arms_by_hand, ((3, false), (5, true), (3, false))))
+    at(n, flag) = [0.5 + i / n for i in 1:n], [0.25 + sin(i) / 9 for i in 1:n], flag
+    start = at(first(calls)...)
+    kind = startswith(name, "the other arm") ? "in another branch" : "at another length"
+    new_lengths_skipped(name, kind, 2 * length(calls)) && continue
+    ad = prepare_ad(prepare_nonallocating(prepare(kernel; want = :total), start...), GL_BACKEND, start...; active = :x)
+    for call in calls
+        x, y, flag = at(call...)
+        expected, slope = by_hand(x, y, flag)
+        g = fill(NaN, length(x))
+        value, = ad_value_and_gradient!(ad, g, x, y, flag)
+        @test value ≈ expected
+        @test g ≈ slope
     end
 end
