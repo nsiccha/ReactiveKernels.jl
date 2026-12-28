@@ -36,20 +36,27 @@ end
     return quotient
 end
 @testset "jax_source: a dotted call around a matrix exponential" begin
-    for want in (:quotient, :named, :unit, :logarithm)
-        source = string(jax_source(jax_dotted_exp; have = (:A, :B), want))
-        @test occursin("expm(", source)
-    end
-    @test !occursin("expm(", string(jax_source(jax_entry_exp; have = (:A, :B), want = :quotient)))
     A, B = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
-    # What Python gives is compared with `prepare`, and that with Julia.
-    for (want, value) in (:quotient => B ./ exp(A), :named => B ./ exp(A), :unit => B ./ exp(A), :logarithm => log.(exp(A)))
-        @test prepare(jax_dotted_exp; want)(A, B) ≈ value rtol = 1e-12
+    cases = [("a quotient by exp(A)", jax_dotted_exp, :quotient, B ./ exp(A)),
+             ("a quotient by a name for exp(A)", jax_dotted_exp, :named, B ./ exp(A)),
+             ("a quotient by 1.0 * exp(A)", jax_dotted_exp, :unit, B ./ exp(A)),
+             ("the logarithm of exp(A)", jax_dotted_exp, :logarithm, log.(exp(A))),
+             ("a quotient by exp.(A)", jax_entry_exp, :quotient, B ./ exp.(A))]
+    sources = [jax_source(kernel; have = (:A, :B), want) for (_, kernel, want, _) in cases]
+    @testset "$name" for ((name, kernel, want, value), source) in zip(cases, sources)
+        @test occursin("expm(", string(source)) == (kernel === jax_dotted_exp)
+        @test prepare(kernel; want)(A, B) ≈ value rtol = 1e-12
     end
-    @test prepare(jax_entry_exp)(A, B) ≈ B ./ exp.(A) rtol = 1e-12
-    rk_jax_test_cases([(; name = "$want", kernel, args = (A, B), have = (:A, :B), data = (), want, grad = false)
-                       for (kernel, wants) in (jax_dotted_exp => (:quotient, :named, :unit, :logarithm), jax_entry_exp => (:quotient,))
-                       for want in wants])
+    if rk_jax_available()
+        got = rk_jax_evaluate_cases([(; src, args = (A, B), grad = false, prepare = false) for src in sources])
+        @testset "$name, in Python" for ((name, _, _, value), g) in zip(cases, got)
+            haskey(g, :error) && println("Python, ", name, ": ", g.error)
+            # Python prints a matrix as the list of its rows.
+            @test haskey(g, :value) && isapprox(g.value, collect(eachrow(value)); rtol = 1e-12)
+        end
+    else
+        @test_skip false
+    end
 end
 
 @testset "jax_source: matrix exponential in a batched branch" begin
