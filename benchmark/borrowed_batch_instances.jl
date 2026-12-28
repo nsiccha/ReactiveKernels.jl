@@ -1,5 +1,5 @@
 # Small generic lifecycle probe, independent of any application benchmark.
-# Run: julia --startup-file=no --project=. benchmark/borrowed_batch_instances.jl
+# Run: julia --startup-file=no --project=packages/ReactiveKernels benchmark/borrowed_batch_instances.jl
 using ReactiveKernels
 
 @kernel instance_curve(position, data; amount=1.0) = begin

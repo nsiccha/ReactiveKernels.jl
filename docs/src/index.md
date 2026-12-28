@@ -6,7 +6,9 @@ Install from a source checkout; this shell command resolves its pinned dependenc
 
 ```sh
 git clone https://github.com/nsiccha/ReactiveKernels.jl.git
-cd ReactiveKernels.jl && julia --project=. deps/source_dependencies.jl
+cd ReactiveKernels.jl
+julia --project=packages/ReactiveKernels deps/source_dependencies.jl
+julia --project=packages/ReactiveKernels
 ```
 
 The prepared function evaluates the affine transformation at the supplied input, scale and offset:
@@ -34,8 +36,9 @@ A kernel computes a value once and shares it, and it runs a statement only where
 the output needs it. A statement that changed another statement's array would
 give a number that depends on that choice. `@kernel` therefore refuses a
 statement that writes into an array it did not make: another statement's, an
-input of the kernel, or one that a scan step or a plate cell receives. Make the
-array and write into it in one statement:
+input of the kernel, or one that a scan step or a plate cell receives. The same
+holds for a default argument and for an `inv` definition. Make the array and
+write into it in one statement:
 
 ```@example start
 @kernel raised(w) = begin
@@ -57,13 +60,18 @@ write, since `rows[k]` could also be a fresh slice.
 A write is `a[i] = v`, `a.x = v`, `a .= v`, an update such as `+=` of an entry,
 or a call `f!(a, …)`, on any path through the statement. The check reads the
 statement and does not run it. It misses some writes: above all those of a
-function whose name does not end in `!`, those into a later argument, as in
-`rand!(rng, a)`, and those through a wrapper or container it does not know. A
+function whose name does not end in `!`, those of a function `f!` of yours into
+a later argument, and those through a wrapper or container it does not know. A
 prepared native kernel [gives such a call a copy](inputs.md) where the function is
 `@traceable` or named with a `!`. Any other function that writes into its argument
 can still give a wrong number. The check also refuses some correct statements,
 above all a call `f!(x, a)` that only reads `x`. Put that call into a function
 whose name has no `!`.
+
+A draw from one of Julia's random generators, such as `randn()`, is refused for
+the same reason: all cells of a plate, or all calls with bound data, could get
+the same number. Use a key and a counter instead ([random draws](random.md)). The
+check does not find a draw in a function that the statement calls.
 
 [Bound regression](bound-regression.md) uses one graph for preparation,
 prediction and residual evaluation.

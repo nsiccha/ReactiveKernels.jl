@@ -11,7 +11,7 @@ module CppRuleAdapterTests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source, derivative_rule, CppEmissionError
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 # y = s * sum(w .* x .^ 2), with `w` data-only. Reverse: x̄ = 2 s ȳ w .* x, s̄ = ȳ sum(w .* x .^ 2).
 @kernel adapter_wss_graph(x::Vector{Float64}, w::Vector{Float64}, s::Float64, ybar::Float64) = begin

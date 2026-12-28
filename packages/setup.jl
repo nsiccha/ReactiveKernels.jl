@@ -1,9 +1,8 @@
 using Pkg
 include(joinpath(@__DIR__, "..", "deps", "source_dependencies.jl"))
 
-const REPOSITORY_ROOT = normpath(joinpath(@__DIR__, ".."))
 const LOCAL_PACKAGE_PATHS = (
-    REPOSITORY_ROOT,
+    joinpath(@__DIR__, "ReactiveKernels"),
     joinpath(@__DIR__, "ReactiveKernelsJAX"),
     joinpath(@__DIR__, "ReactiveKernelsCpp"),
     joinpath(@__DIR__, "ReactiveKernelsJS"),

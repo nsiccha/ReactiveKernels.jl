@@ -1,0 +1,275 @@
+# `log(1 + exp(x))`: its value and slope far out in both directions, for both
+# number types, and its loop.
+
+using ReactiveKernels, ReactiveKernelsDerivatives, ReactiveKernelsJS, MutatingFunctions, Test
+import ReactiveKernelsWGSL
+using DifferentiationInterface: AutoEnzyme
+import Enzyme
+isdefined(@__MODULE__, :difference) || include("differences.jl")
+
+module Softplus
+using ReactiveKernels
+using LogExpFunctions: log1pexp, logaddexp, loglogistic, log1mlogistic
+for T in (Float64, Float32)
+    V = Vector{T}
+    named(name) = Symbol(name, T === Float64 ? "" : "32")
+    @eval begin
+        @kernel $(named(:as_written))(q::$V, y::$V) = begin
+            lp::$T = sum(y .* q .- log1p.(exp.(q)))
+        end
+        @kernel $(named(:with_log))(q::$V, y::$V) = begin
+            lp::$T = sum(y .* q .- log.(1 .+ exp.(q)))
+        end
+        @kernel $(named(:one_number))(q::$V, y::$V) = begin
+            lp::$T = y[1] * q[1] - log1p(exp(q[1])) - log(exp(q[1]) + 1)
+        end
+        @kernel $(named(:just_one))(q::$V) = begin
+            lp::$T = log1pexp(q[1])
+        end
+        @kernel $(named(:by_name))(q::$V, y::$V) = begin
+            lp::$T = sum(y .* q .- log1pexp.(q))
+        end
+        @kernel $(named(:two_ways))(q::$V, y::$V) = begin
+            lp::$T = sum(logaddexp.(q .* 2, y))
+        end
+        @kernel $(named(:one_beside_many))(q::$V, y::$V) = begin
+            lp::$T = sum(logaddexp.(q[1], y))
+        end
+        @kernel $(named(:log_odds))(q::$V, y::$V) = begin
+            lp::$T = sum(y .* loglogistic.(q)) + sum((1 .- y) .* log1mlogistic.(q))
+        end
+        # The steps of `logaddexp`, written by the author too, before it and after it.
+        @kernel $(named(:apart_before))(q::$V, y::$V) = begin
+            apart = ifelse.(q .== y, $(zero(T)), q .- y)
+            rest = log1pexp.(.-abs.(apart))
+            lp::$T = 3 * sum(apart) + sum(rest) + sum(logaddexp.(q, y))
+        end
+        @kernel $(named(:apart_after))(q::$V, y::$V) = begin
+            both = logaddexp.(q, y)
+            apart = ifelse.(q .== y, $(zero(T)), q .- y)
+            rest = log1pexp.(.-abs.(apart))
+            lp::$T = sum(both) + 3 * sum(apart) + sum(rest)
+        end
+        # The 1 has 64 bits, whatever `q` has, and so has the density.
+        @kernel $(named(:wide_one))(q::$V, y::$V) = begin
+            lp = sum(y .* q .- log.(1.0 .+ exp.(q)))
+        end
+        # Two numbers: by themselves, and in a loop where each pass reads the last one's.
+        @kernel $(named(:one_pair))(q::$V, y::$V) = begin
+            lp::$T = logaddexp(q[1], q[2]) + y[1] * q[1]
+        end
+        @kernel $(named(:one_by_one))(q::$V, y::$V) = begin
+            lp::$T = let total = 2 * q[1]
+                for k in 1:length(y)
+                    total = logaddexp(total, y[k] * q[2]) - q[1] / 4
+                end
+                total
+            end
+        end
+        @kernel $(named(:no_dot))(q::$V, y::$V) = begin
+            lp::$T = sum(logaddexp(q, y))
+        end
+        @kernel $(named(:no_dot_one))(q::$V, y::$V) = begin
+            lp::$T = sum(log1pexp(q)) + y[1]
+        end
+        # Data that the gradient does not flow through, in whole numbers.
+        @kernel $(named(:whole_numbers))(q::$V, k::Vector{Int}, m::Vector{Int}) = begin
+            lp = sum(q .* logaddexp.(k, m))
+        end
+        # The exponential is needed besides.
+        @kernel $(named(:exp_too))(q::$V, y::$V) = begin
+            e = exp.(q)
+            lp::$T = sum(y .* e) - sum(log1p.(e))
+        end
+    end
+end
+end
+
+const SLOPE = ReactiveKernelsDerivatives.softplus_slope
+@testset "the slope of log(1 + exp(x)): $T" for T in (Float64, Float32)
+    for x in T[-745, -710, -100, -88, -37, -1, -0.0, 0, 1e-3, 1, 34, 88, 100, 710, 1e300, -Inf, Inf, T(-1e-30)]
+        exact = T(1 / (1 + exp(-big(x))))
+        @test SLOPE(x) isa T && abs(SLOPE(x) - exact) <= 2 * eps(exact)
+    end
+    @test isnan(SLOPE(T(NaN)))
+end
+
+@testset "log(1 + exp(x)) in a gradient: $name, $T" for T in (Float64, Float32),
+        name in (:as_written, :with_log, :one_number, :by_name)
+    kernel = getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32"))
+    generated = gradient_kernel(kernel; active = :q)
+    g = prepare(generated)
+    enzyme = ad_value_and_gradient_kernel(kernel, AutoEnzyme(); active = :q, want = :lp)
+    density = prepare(extract(kernel; want = :lp))
+    whole = name !== :one_number
+    far = T === Float64 ? 745 : 100
+    for q in (T[0.3, -1.2, 4.0], T[-0.0], T[far, -far, 0], T[710, -710])
+        y = T.(1:length(q)) ./ 2
+        value, slopes = g(q, y)
+        s = T.(1 ./ (1 .+ exp.(-big.(q))))
+        expected = whole ? y .- s : [y[1] - 2s[1]; zeros(T, length(q) - 1)]
+        @test value isa T && slopes isa Vector{T}
+        @test slopes ≈ expected && isfinite(value)
+        theirs, their_slopes = enzyme(q, y)
+        @test value ≈ first(density(q, y))
+        @test value ≈ theirs
+        like_enzyme((slopes,), (their_slopes,), (expected,); tolerance = sqrt(eps(T)))
+    end
+    whole && @test g(T[], T[]) == (0, T[])
+    @test isequal(last(g(T[NaN], T[1])), T[NaN])
+    # Nothing is allocated, and the loop of the density stands by itself.
+    q, y = T.(randn(100)), T.(rand(100))
+    fixed = prepare_nonallocating(generated, q, y)
+    fixed(q, y)
+    bytes(f, q, y) = @allocated f(q, y)
+    @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
+    @test last(fixed(q, y)) ≈ last(g(q, y))
+end
+
+@testset "what is written for log(1 + exp(x)), $T" for T in (Float64, Float32)
+    of(name) = gradient_kernel(getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32")); active = :q)
+    text(g) = join((string(r.source) for r in g.graph.recipes), "\n")
+    q, y = T[0.3, -1.2], T[0.5, 1]
+    # Its loop is its own, and the exponential is written out in the loop.
+    @test occursin(r"^(\w+ = )?log1pexp\.\(q\)$"m, text(of(:by_name)))
+    @test occursin("_native_exp.(q)", text(of(:exp_too)))
+    # One number has no loop, and its value and its slope share the exponential.
+    @test length(collect(eachmatch(r"\b(_native_)?exp\(", text(of(:one_number))))) == 1
+    wide = getglobal(Softplus, T === Float64 ? :wide_one : :wide_one32)
+    value, slopes = prepare(of(:wide_one))(q, y)
+    @test value isa Float64
+    @test value ≈ only(prepare(extract(wide; want = (:lp,)))(q, y)) rtol = 4eps()
+    @test slopes isa Vector{T} && slopes ≈ y .- 1 ./ (1 .+ exp.(-q))
+    for name in (:apart_before, :apart_after)
+        value, slopes = prepare(of(name))(q, y)
+        d = q .- y
+        @test slopes ≈ 3 .- sign.(d) ./ (1 .+ exp.(abs.(d))) .+ 1 ./ (1 .+ exp.(-d))
+        @test value ≈ 3 * sum(d) + sum(log1p.(exp.(.-abs.(d)))) + sum(Softplus.logaddexp.(q, y))
+    end
+    k, m = [1, 5, 2], [1, 2, 700]
+    value, slopes = prepare(of(:whole_numbers))(T[1, 2, 3], k, m)
+    @test slopes isa Vector{T} && slopes ≈ T.(Softplus.logaddexp.(k, m)) && value ≈ sum(T[1, 2, 3] .* Softplus.logaddexp.(k, m))
+end
+
+@testset "log(1 + exp(x)) in JavaScript, and beside its exponential" begin
+    q, y = [0.3, -1.2, 710.0, -745.0], [0.5, 1.0, 0.25, 0.75]
+    generated = gradient_kernel(Softplus.as_written; active = :q)
+    value, slopes = only(ReactiveKernels.js_run(ReactiveKernels.js_source(generated; name = :f), :f, [(q, y)])).value
+    expected = prepare(generated)(q, y)
+    @test value ≈ first(expected) && slopes ≈ last(expected)
+    q = q[1:2]
+    value, slopes = prepare(gradient_kernel(Softplus.exp_too; active = :q))(q, y[1:2])
+    @test slopes ≈ y[1:2] .* exp.(q) .- 1 ./ (1 .+ exp.(-q))
+end
+
+@testset "logaddexp and its relatives, $T" for T in (Float64, Float32)
+    of(name) = prepare(gradient_kernel(getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32")); active = :q))
+    share(a, b) = T(1 / (1 + exp(big(b) - big(a))))
+    far = T === Float64 ? 400 : 60
+    for (q, y) in ((T[0.5, -1, 2], T[1, 1, 1]), (T[far, -far, 0], T[0, 0, 0]), (T[0.25], T[-3]), (T[], T[]))
+        value, slopes = of(:two_ways)(q, y)
+        @test value isa T && value ≈ T(sum(Softplus.logaddexp.(big.(2q), big.(y)); init = big(0.0)))
+        @test slopes ≈ T[2 * share(2a, b) for (a, b) in zip(q, y)]
+        isempty(q) && continue
+        value, slopes = of(:one_beside_many)(q, y)
+        @test value ≈ sum(Softplus.logaddexp.(q[1], y)) && slopes ≈ [sum(share.(q[1], y)); zeros(T, length(q) - 1)]
+        value, slopes = of(:log_odds)(q, y)
+        @test value ≈ sum(y .* Softplus.loglogistic.(q) .+ (1 .- y) .* Softplus.log1mlogistic.(q))
+        @test slopes ≈ y .- T.(1 ./ (1 .+ exp.(-big.(q))))
+    end
+    # As `logaddexp` has it, and each of two equal ones gets a half.
+    g = of(:two_ways)
+    @test g(T[Inf, -Inf, 1], T[1, 1, Inf]) == (Inf, [2, 0, 0])
+    @test g(T[-Inf], T[-Inf]) == (-Inf, [1]) && g(T[Inf], T[Inf]) == (Inf, [1]) && last(g(T[1], T[2])) == [1]
+    @test all(isnan, (first(g(T[NaN], T[1])), only(last(g(T[NaN], T[1])))))
+    # An array of `Bool` would allocate from 256 entries on.
+    q, y = T.(randn(1000)), T.(randn(1000))
+    for name in (:two_ways, :one_beside_many, :log_odds)
+        fixed = prepare_nonallocating(gradient_kernel(getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32")); active = :q), q, y)
+        bytes(f, q, y) = @allocated f(q, y)
+        @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0
+        @test last(fixed(q, y)) ≈ last(of(name)(q, y))
+    end
+end
+
+@testset "logaddexp of two numbers, $T" for T in (Float64, Float32)
+    spec(name) = getglobal(Softplus, Symbol(name, T === Float64 ? "" : "32"))
+    pair = prepare(gradient_kernel(spec(:one_pair); active = :q))
+    share(a, b) = T(1 / (1 + exp(big(b) - big(a))))
+    # The value is the one that `logaddexp` gives, to the last bit.
+    for (a, b) in ((0.5, -1), (-1, 0.5), (3, 3), (0, -0.0), (40, 1), (1, 40), (-700, -701), (1e-3, 90), (2, 2.0001))
+        value, slopes = pair(T[a, b], T[0.25])
+        @test value === Softplus.logaddexp(T(a), T(b)) + T(0.25) * T(a)
+        @test slopes ≈ [share(T(a), T(b)) + T(0.25), share(T(b), T(a))]
+    end
+    for (a, b) in ((Inf, 1), (1, Inf), (-Inf, 1), (Inf, Inf), (-Inf, -Inf), (Inf, -Inf))
+        value, slopes = pair(T[a, b], T[0])
+        @test isequal(value, Softplus.logaddexp(T(a), T(b)) + 0 * T(a))
+        @test slopes == (a == b ? [0.5, 0.5] : a > b ? [1, 0] : [0, 1])
+    end
+    @test all(isnan, [first(pair(T[NaN, 1], T[1])); last(pair(T[NaN, 1], T[1]))])
+    # Julia has no such call either, and the refusal names what the author wrote.
+    for (name, called) in (:no_dot => "logaddexp", :no_dot_one => "log1pexp")
+        refusal = try gradient_kernel(spec(name); active = :q) catch e; e end
+        @test refusal isa GradientError && occursin("`$called` cannot be called with", sprint(showerror, refusal))
+    end
+    # The value and both slopes read one exponential.
+    @test count(r"\b(_native_)?exp\(", join((string(r.source) for r in gradient_kernel(spec(:one_pair); active = :q).graph.recipes), "\n")) == 1
+
+    loop = gradient_kernel(spec(:one_by_one); active = :q)
+    enzyme = ad_value_and_gradient_kernel(Softplus.one_by_one, AutoEnzyme(); active = :q, want = :lp)
+    bytes(f, q, y) = @allocated f(q, y)
+    for (q, y) in ((T[0.3, 0.7], T[0.5, 1, -2]), (T[0.3, 0.7], T[]), (T[0.3, -90], T[1, 1]), (T[0.3, 0.7], T.(randn(1000))))
+        value, slopes = prepare(loop)(q, y)
+        there = enzyme(Float64.(q), Float64.(y))
+        # In 32 bits a long loop loses digits on both ways.
+        rtol = T === Float64 ? 1e-10 : 1e-3
+        # The loop once more in more digits, and the difference of its values.
+        by_hand(a, b) = foldl((total, yk) -> (x = yk * b; max(total, x) + log1p(exp(-abs(total - x))) - a / 4), big.(y); init = 2a)
+        a, b, h = big(q[1]), big(q[2]), big"1e-20"
+        exact = [by_hand(a + h, b) - by_hand(a - h, b), by_hand(a, b + h) - by_hand(a, b - h)] ./ 2h
+        @test isapprox(value, by_hand(a, b); rtol) && isapprox(slopes, exact; rtol, atol = rtol / 100)
+        @test isapprox(value, first(there); rtol)
+        like_enzyme((slopes,), (last(there),), (Float64.(exact),); tolerance = rtol)
+        fixed = prepare_nonallocating(loop, q, y)
+        @test (bytes(fixed, q, y); bytes(fixed, q, y)) == 0 && isapprox(last(fixed(q, y)), slopes)
+        # JavaScript takes numbers of 64 bits only.
+        T === Float64 && length(y) < 1000 && for g in (loop, gradient_kernel(spec(:one_pair); active = :q))
+            isempty(y) && g !== loop && continue
+            there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [(q, y)])).value
+            here = prepare(g)(q, y)
+            @test first(there) ≈ first(here) && last(there) ≈ last(here)
+        end
+    end
+end
+
+# Beside its slope the value is not the core's `log1pexp` bit for bit: both use one exponential.
+@testset "how far `log1pexp` of a number is off beside its slope, $T" for (T, name) in ((Float64, :just_one), (Float32, :just_one32))
+    ours = prepare(gradient_kernel(getglobal(Softplus, name); active = :q))
+    # The last two: next to the largest number whose exponential is finite, and to the smallest that has one.
+    for x in T[range(-80, 80; length = 2001); range(-1, 1; length = 1001); T === Float64 ? [700, -745] : [88, -100]]
+        value, slope = ours([x])
+        exact, exact_slope = setprecision(() -> (log1p(exp(big(x))), inv(1 + exp(-big(x)))), 256)
+        @test abs(value - exact) <= 2 * eps(T(exact)) && abs(only(slope) - exact_slope) <= 2 * eps(T(exact_slope))
+        @test abs(value - Softplus.log1pexp(x)) <= 3 * eps(value)
+    end
+end
+
+# A shader computes with 32 bits.
+isdefined(@__MODULE__, :rk_wgsl_evaluate) || include(joinpath(pkgdir(ReactiveKernelsWGSL), "test", "wgsl_chrome.jl"))
+@testset "logaddexp of two numbers in WebGPU: $name" for name in (:one_pair32, :one_by_one32)
+    g = gradient_kernel(getglobal(Softplus, name); active = :q)
+    y = Float32[0.5, 1, -2]
+    source = wgsl_source(g, Float32[0.3, -1.2], y)
+    if rk_wgsl_available(source)
+        for q in (Float32[0.3, -1.2], Float32[-1.2, 0.3], Float32[2, 2], Float32[60, 1])
+            got = rk_wgsl_evaluate(source, (; q, y), 1)
+            value, slopes = prepare(g)(q, y)
+            @test all(iszero, got["failures"])
+            @test isapprox(only(got["lp"]), value; rtol = 1e-4) && isapprox(got["q_bar"], slopes; rtol = 1e-4)
+        end
+    else
+        @warn "no Chrome with WebGPU: the shader was printed and did not run"
+        @test_broken false
+    end
+end

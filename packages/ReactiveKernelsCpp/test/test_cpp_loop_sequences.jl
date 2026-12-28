@@ -10,6 +10,7 @@ module CppLoopSequenceTests
 
 using ReactiveKernels, ReactiveKernelsCpp, Test
 using ReactiveKernels: cpp_source, CppEmissionError
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 
@@ -265,18 +266,6 @@ function printed(f, source, flags)
         end
     end
 end
-# The flags of the sanitizers the compiler can build and run a program with.
-function sanitizers()
-    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
-    mktempdir() do dir
-        file, probe = joinpath(dir, "probe.cpp"), joinpath(dir, "probe")
-        write(file, "int main() { return 0; }\n")
-        ok = success(pipeline(`$(Sys.which("c++")) $flags $file -o $probe`; stderr = devnull)) &&
-            success(pipeline(`$probe`; stderr = devnull))
-        ok ? flags : String[]
-    end
-end
-
 @testset "C++ loops over arrays their body changes" begin
     # The sources Julia runs, on literal values.
     @test zip_write([0.0, 10.0, 20.0]) == zip_entry([0.0, 10.0, 20.0]) == enumerate_write([0.0, 10.0, 20.0]) == 3.0
@@ -284,7 +273,7 @@ end
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for the compiled checks"
     else
-        flags = sanitizers()
+        flags = cpp_sanitizers()
         @testset "$runtime" for runtime in (:exceptions, :portable)
             kernels = runtime === :portable ? merge(KERNELS, (; k_assigned_written)) : KERNELS
             printed(program(kernels, runtime), flags) do run

@@ -34,7 +34,7 @@ An array needs a length that JAX knows while it traces. `static = :n` names an
 integer input that is fixed then:
 
 ```@example lengths
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 @kernel padded(x::Vector{Float64}, n::Int) = begin
     y = vcat(x, zeros(n - length(x)))
 end
@@ -50,7 +50,7 @@ value for it is refused with its name.
 Since 0.2.361, both `n` and `lag` here can vary at runtime.
 
 ```@example lagged
-using ReactiveKernels
+using ReactiveKernels, ReactiveKernelsJAX
 @kernel pairsum(x::Vector{Float64}, n::Int, lag::Int) = begin
     total = sum(x[i] * x[i + lag] for i in 1:n-lag; init = 0.0)
 end

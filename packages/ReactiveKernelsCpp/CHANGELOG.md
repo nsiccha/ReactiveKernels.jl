@@ -1,5 +1,133 @@
 # Changelog
 
+## 0.1.17
+
+- `cpp_data_split` prepares eligible data matrices on distinct rows
+  before shared or grouped products. Regenerate both entries and bindings
+  together when adopting the new layout.
+  **Breaking:** Prepared fields for these products change. Use
+  `compact_rows = false` on the split to retain the previous layout, or
+  name the full matrix in `keep` or `want` to retain that matrix.
+
+- On WebAssembly, Eigen uses heap storage for dynamically sized work
+  buffers by default. Dense products could exceed the default stack.
+
+## 0.1.16
+
+- Regenerate R bindings to reject factors on ordinary numeric and Boolean
+  inputs. Earlier bindings silently read the integer codes. Pass
+  `as.integer(f)` to use codes explicitly. Categorical inputs still read labels.
+
+## 0.1.15
+
+- **Fixed:** Portable C++ can return an array's block to the workspace
+  after its last reader, even when several steps read it in one plate
+  cell. A chain of vector updates can now reuse blocks within the cell.
+  Regenerate the C++ source to get this change.
+
+## 0.1.14
+
+- **Added:** `cpp_source` translates generators and comprehensions in a function
+  built with `compile_helper`, such as `sum(2v for v in x)` and `[v * s for v in x]`,
+  also typed, filtered, nested or over several ranges. It refused them all. Requires
+  ReactiveKernels 0.2.402.
+
+## 0.1.13
+
+- **Fixed:** in nested loops, a body that assigns an outer loop's variable begins with what an
+  inner loop's range assigned to it, as in
+  `for v in x, u in (v = v + 1.0; 1:2); v += 1.0; s += v * u; end`. Both runtimes gave a wrong
+  value. This needs ReactiveKernels 0.2.400.
+- **Added:** `a && break` and `a || break` leave nested loops such as `for i in 1:n, j in 1:m`,
+  and `a && (x = y; break)` is a statement in any loop. They were refused with
+  "non-Boolean control operand is not translated yet".
+
+## 0.1.12
+
+- **Fixed:** a generator sum, a comprehension or `Tuple(… for q in t)` whose body assigns
+  an input to an array's name, as in `sum((b[1] += t; b = x; b[1]) for t in 1:3)`, is
+  refused with a `CppEmissionError` where a later step, or the code after it, writes
+  entries of `b`. In Julia those writes go into `x`. The exception runtime gave a wrong
+  value, and for the `Tuple` form the portable runtime did too. A body that only reads
+  `b` translates as before.
+- **Fixed:** the body or the filter of a generator sum or comprehension can assign its
+  own variable, as in `sum((v = v * 2.0; v) for v in x)` and
+  `[(b = b .* 2.0; b[1]) for b in bs]`. The C++ did not compile. As in Julia, the
+  sequence and the next step keep their own value.
+- **Fixed:** in a comprehension with a filter or nested `for` clauses, each element has the
+  clauses' variables of its own. `[(v = v + 1.0; v * u) for v in x for u in 1:2]` changed
+  `v` for the elements after it, and in `[(v = v * 2.0; v) for v in x if (v = v + 1.0; v > 2.0)]`
+  the element read the filter's `v`. Both runtimes gave a wrong value.
+- **Fixed:** a generator in the body of a `for` loop can assign the loop's variable, as in
+  `for v in x; s += sum((v = v + 1.0; v * u) for u in 1:2); end`. The C++ did not compile.
+  This needs ReactiveKernels 0.2.397.
+
+## 0.1.11
+
+- **Added:** `cpp_source` translates integer ranges with a step, such as
+  `for i in length(x):-1:1` and `x[a:s:b]`, and `promote_type` of known types,
+  as in `convert(promote_type(Float64, typeof(a)), a)`, in both runtimes.
+- **Added:** in the exception runtime, a helper may write its array argument
+  and return it. Both names then hold one array, so a later write through
+  either is read through both. A tuple may hold arrays.
+- **Added:** in the exception runtime, one tuple or named tuple WANT returns
+  through input and output records:
+  `void name(const name_inputs*, name_outputs*)`. The records are those of
+  `runtime = :portable`; errors throw. Scalar and vector entries keep their
+  signatures.
+- **Fixed:** in the exception runtime, `a = b = zeros(n)` gives both names one
+  array. A write through `a` was not read through `b`.
+
+## 0.1.10
+
+- **Fixed:** a generator sum or comprehension whose body assigns an array of the
+  function around it, such as `sum((b = b .* 2.0; b[1]) for t in 1:3)`, keeps that
+  array for the next step and for the code after the loop. The portable runtime
+  freed it at the end of each step and then read it. It now frees the array that a
+  step replaces, so storage does not grow with the number of steps.
+- **Fixed:** such a body can also assign the name of the sequence it runs over, as in
+  `[(b = b .* 2.0; v * u) for v in b, u in 1:3]`. The loops run over the first value
+  of `b`, as in Julia. The exception runtime read freed storage there. It now runs
+  over a copy, and refuses with a `CppEmissionError` where the body also writes
+  entries of that array.
+- **Fixed:** the portable runtime refuses `===` in such a body where a later step can
+  change which array a name holds, as it does in a `for` loop. It decided the
+  comparison once for all steps, which gave a wrong value. The exception runtime
+  already refused these programs.
+
+## 0.1.9
+
+- **Fixed:** `cpp_source` translates comprehensions and generators in a kernel
+  built from an expression, `KernelSpec(expr; mod)` or `kernel_from_expr`. It
+  refused every one with "call to Base.Generator … has no C++ translation". The
+  C++ is the same as for the `@kernel` with that definition.
+
+## 0.1.8
+
+- **Fixed:** `cpp_source` keeps an operand's array where a later operand of the
+  same expression assigns its name another one. `f(a, (a = ones(n); 1.0))` passed
+  the new array to `f`; it passes the first one, as Julia does. This holds for
+  calls, dotted calls, tuples, indices, keywords and `.=`. The portable runtime
+  keeps the array itself. The exception runtime keeps a copy, and refuses with a
+  `CppEmissionError` where a later operand also writes into the array.
+- **Fixed:** `a[i] = x` evaluates `x` before `i`, and the keywords of a call run
+  in Julia's order. `a[i] = (i = 2; 9.0)` could store at the wrong position. A
+  dotted call reads a view at integer positions after a later operand's write
+  into its parent.
+
+## 0.1.7
+
+- `cpp_source` translates plates over `eachrow` and `eachcol` of matrices.
+  Cells can read the vectors directly or pass them to a `@traceable`
+  helper. For example, `plate(eachrow(Y), eachrow(M))` pairs observations
+  with rows of a computed matrix. Both dimensions can change between calls.
+
+## 0.1.6
+
+- `cpp_source` translates `===` and `!==` of arrays when it can trace their
+  identity, including an alias or a copy of an input. It still refuses to
+  compare two separate input arrays whose Julia identity the ABI cannot tell.
+
 ## 0.1.5
 
 - `cpp_source` now gives a function that writes into another statement's

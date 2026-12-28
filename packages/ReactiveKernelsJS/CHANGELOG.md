@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.1.11
+
+- Regenerate JavaScript for kernels that unpack a helper's named tuple
+  with `(a, b) = f(x)`. The kernel now reads the fields in declaration order.
+  Earlier modules read missing array entries and could return `NaN`.
+
+## 0.1.10
+
+- `x = throw(e)` prints as a `throw` statement. Before, the module did not parse.
+- A branch that gives a tuple in one arm and throws in the other prints. Before,
+  `js_source` stopped with an `ArgumentError` about the empty type.
+- `zeros(T, n)` and `ones(T, n)` print for `T` `Int` and `Bool`, not only `Float64`.
+- A matrix column or row read through `view` can stand under a dot, as in
+  `view(m, :, k) .+ 1`, and be stored into another matrix's column or row. A
+  broadcast reads it from a copy taken before its loop. Both were refused.
+- A part of a vector, `view(x, 2:n)`, can stand under a dot too, as in
+  `view(x, 2:n) .+ 1`, and be asked `isempty`. Both were refused.
+
+## 0.1.9
+
+- **Added:** `js_source` translates every function that reads the entries of a vector
+  also for a constant of the kernel's module and for a bound vector: `sum`, `maximum`
+  and `minimum` of a generator or with a function, `count`, `any`, `all`, `findfirst`,
+  `findlast`, `filter`, `argmax`, `findmax`, `isempty` and filtered comprehensions, such
+  as `sum(a * x for x in WEIGHTS)`. It refused them for such vectors. The module holds
+  the entries, and their number adds no code.
+
+## 0.1.8
+
+- **Fixed:** in a kernel built from an expression, `KernelSpec(expr; mod)` or
+  `kernel_from_expr`, `js_source` translates a comprehension, a generator or a
+  function argument that reads another value of its step, such as
+  `[a * x for x in w]` and `map(x -> a * x, w)`. It refused each one with
+  "`ReactiveKernels._KernelSource` … has no JavaScript translation".
+
+## 0.1.7
+
+- With `using Statistics`, `js_source` translates `quantile(x, p)` for a
+  `Vector{Float64}` sample and a `Float64` probability or vector of probabilities.
+  The default type-7 interpolation reads one sorted copy for all probabilities,
+  in request order. `sort(x)` also translates on its own.
+
+## 0.1.6
+
+- `js_source` translates `!==` of arrays. `js_run` now preserves shared input
+  arrays within a call, including repeated rows of a nested vector.
+- `===` and `!==` of `Float64` values compare the sign and payload of NaNs
+  when the JavaScript engine preserves those bits. `isequal` still treats all
+  NaNs as equal.
+
 ## 0.1.5
 
 - **Fixed, wrong results:** a function that writes into its argument, such as a

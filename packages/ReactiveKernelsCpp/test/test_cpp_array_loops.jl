@@ -10,6 +10,7 @@ module CppArrayLoopTests
 using ReactiveKernels, ReactiveKernelsCpp, Test
 import Enzyme, Libdl
 using ReactiveKernels: cpp_library, cpp_library_tools, cpp_source
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 const V = Vector{Float64}
 
@@ -298,10 +299,9 @@ const BODIES = (halved, from_input, updated, old_entry, old_view, old_named_view
 @kernel k_kept_slice(x::V) = begin r = kept_slice(x) end
 const KERNELS = merge(NamedTuple(Symbol(:k_, nameof(f)) => getglobal(@__MODULE__, Symbol(:k_, nameof(f))) for f in BODIES),
                       (; k_scan_shared, k_scan_dotted, k_scan_buffer, k_scan_carry))
-# The default runtime has no second name for an array, no array of arrays and no
-# array as a scan's carry.
-const PORTABLE_ONLY = (:k_swapped, :k_held_views, :k_listed_views, :k_second_name, :k_value_of_store, :k_new_each_pass,
-                       :k_scan_carry)
+# The default runtime shares an array only with a name that is new there, and has
+# no array of arrays and no array as a scan's carry.
+const PORTABLE_ONLY = (:k_swapped, :k_held_views, :k_listed_views, :k_value_of_store, :k_new_each_pass, :k_scan_carry)
 kernels(runtime) = runtime === :portable ? KERNELS : Base.structdiff(KERNELS, NamedTuple{PORTABLE_ONLY})
 const INPUTS = (V(), [3.0], [1.0, -2.0], [0.5, 2.0, -1.0, 4.0, 0.25])
 
@@ -321,14 +321,6 @@ function program(sources, names, runtime)
     println(io, "}")
     String(take!(io))
 end
-function sanitizers(dir)
-    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
-    file, probe = joinpath(dir, "probe.cpp"), joinpath(dir, "probe")
-    write(file, "int main() { return 0; }\n")
-    ok = success(pipeline(`$(Sys.which("c++")) $flags $file -o $probe`; stderr = devnull)) &&
-        success(pipeline(`$probe`; stderr = devnull))
-    ok ? flags : String[]
-end
 # What native Julia gives, or `nothing` where it throws.
 native(k, x) = try prepare(k; want = :r)(x) catch; nothing end
 
@@ -344,7 +336,7 @@ native(k, x) = try prepare(k; want = :r)(x) catch; nothing end
         @test_skip "a C++17 compiler is needed for the compiled checks"
     else
         mktempdir() do dir
-            flags = sanitizers(dir)
+            flags = cpp_sanitizers()
             @testset "$runtime" for runtime in (:exceptions, :portable)
                 file, binary = joinpath(dir, "$runtime.cpp"), joinpath(dir, "$runtime")
                 write(file, program(sources[runtime], keys(kernels(runtime)), runtime))

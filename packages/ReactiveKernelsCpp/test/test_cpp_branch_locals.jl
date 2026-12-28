@@ -13,7 +13,7 @@ module CppBranchLocalTests
 # after a conditional or loop through which some path may have made it so.
 
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl, Enzyme
-include("../../../test/cpp_test_helpers.jl")
+include("../../ReactiveKernels/test/cpp_test_helpers.jl")
 
 @kernel both_arms(x::Float64, flag::Bool) = begin
     result = begin

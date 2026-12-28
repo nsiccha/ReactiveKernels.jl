@@ -121,7 +121,7 @@ def host_paths(value):
 
 
 def reactivekernels_identity(inventory_path):
-    version = tomllib.loads((RK_ROOT / "Project.toml").read_text())["version"]
+    version = tomllib.loads((RK_ROOT / "packages" / "ReactiveKernels" / "Project.toml").read_text())["version"]
     tools = {name: file_sha(HERE / name) for name in ("export.py", "vendor.py")}
     identity = {"version": version, "tools": tools}
     if inventory_path is not None:

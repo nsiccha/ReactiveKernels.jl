@@ -1,0 +1,146 @@
+# AbstractFFTs' one-dimensional transforms in `cpp_source` (`packages/ReactiveKernelsCpp/src/cpp_fft.jl`,
+# through the vendored pocketfft header), and their generated native and C++
+# derivatives.
+#
+# Derivatives. Each transform is linear, so its tangent is the same transform
+# of the direction and its cotangent another transform of the covector. Each
+# is authored once below as a `derivative_rule` graph (CONTRIBUTING.md,
+# "Derivative authority"), and `cpp_source` translates a transform as a call
+# of its rule, whose C++ adapter static Enzyme calls instead of
+# differentiating pocketfft's own code (`packages/ReactiveKernelsCpp/src/cpp_rules.jl`). The graphs call
+# the transforms as `_plain_<kind>`, AbstractFFTs' own natively and
+# `_cpp_fft` in C++, so the rule's cuts compute the transforms themselves.
+#
+# A complex covector is ∂L/∂re + i ∂L/∂im, Enzyme's convention:
+#
+# - `fft` and `bfft` are each other's adjoint; `ifft`'s is `fft` over n. A
+#   real input's cotangent is the real part.
+# - `rfft(x)` is the first n ÷ 2 + 1 rows of `fft`; its adjoint is `brfft` of
+#   the covector with every frequency but the zero one and, for an even n, the
+#   last halved (`_fourier_weight`): `brfft` counts those twice, as a
+#   frequency and its conjugate.
+# - `brfft(X, d)` reads the real part of those edge frequencies and counts
+#   the others twice; its adjoint is `rfft` of the covector with the other
+#   frequencies doubled. `irfft(X, d)` divides by d, and so does its adjoint.
+#
+# Native source lowering selects these owned callables for dense vectors of
+# Float32/Float64 or their complex counterparts. The generic Enzyme adapter
+# runs the same graph cuts as C++; no rule is attached to AbstractFFTs.
+module ReactiveKernelsAbstractFFTsExt
+
+using ReactiveKernels
+using ReactiveKernels: _fourier_weight
+using ReactiveKernels: _plain_rfft, _plain_irfft, _plain_brfft, _plain_fft, _plain_ifft, _plain_bfft
+import AbstractFFTs
+
+const _KINDS = ((AbstractFFTs.rfft, :rfft), (AbstractFFTs.irfft, :irfft), (AbstractFFTs.brfft, :brfft),
+                (AbstractFFTs.fft, :fft), (AbstractFFTs.ifft, :ifft), (AbstractFFTs.bfft, :bfft))
+
+for (f, kind) in _KINDS
+    plain = Symbol(:_plain_, kind)
+    @eval ReactiveKernels.$plain(args...) = $f(args...)
+end
+
+@kernel fourier_rfft_graph(x::Vector, x_dot::Vector, X_bar::Vector) = begin
+    X = _plain_rfft(x)
+    X_dot = _plain_rfft(x_dot)
+    n = length(x)
+    x_bar = _plain_brfft(_fourier_weight(X_bar, n, 1.0, 0.5), n)
+end
+@kernel fourier_brfft_graph(X::Vector, d::Integer, X_dot::Vector, x_bar::Vector) = begin
+    x = _plain_brfft(X, d)
+    x_dot = _plain_brfft(X_dot, d)
+    X_bar = _fourier_weight(_plain_rfft(x_bar), d, 1.0, 2.0)
+end
+@kernel fourier_irfft_graph(X::Vector, d::Integer, X_dot::Vector, x_bar::Vector) = begin
+    x = _plain_irfft(X, d)
+    x_dot = _plain_irfft(X_dot, d)
+    X_bar = _fourier_weight(_plain_rfft(x_bar), d, 1 / d, 2 / d)
+end
+const fourier_rfft = derivative_rule(fourier_rfft_graph; primal = :X,
+    directions = (x = :x_dot,), tangent = :X_dot,
+    covector = :X_bar, cotangents = (x = :x_bar,), name = :fourier_rfft)
+const fourier_brfft = derivative_rule(fourier_brfft_graph; primal = :x,
+    directions = (X = :X_dot, d = nothing), tangent = :x_dot,
+    covector = :x_bar, cotangents = (X = :X_bar, d = nothing), name = :fourier_brfft)
+const fourier_irfft = derivative_rule(fourier_irfft_graph; primal = :x,
+    directions = (X = :X_dot, d = nothing), tangent = :x_dot,
+    covector = :x_bar, cotangents = (X = :X_bar, d = nothing), name = :fourier_irfft)
+
+# The complex transforms, of a complex and of a real input.
+@kernel fourier_fft_graph(z::Vector, z_dot::Vector, Z_bar::Vector) = begin
+    Z = _plain_fft(z)
+    Z_dot = _plain_fft(z_dot)
+    z_bar = _plain_bfft(Z_bar)
+end
+@kernel fourier_bfft_graph(z::Vector, z_dot::Vector, Z_bar::Vector) = begin
+    Z = _plain_bfft(z)
+    Z_dot = _plain_bfft(z_dot)
+    z_bar = _plain_fft(Z_bar)
+end
+@kernel fourier_ifft_graph(z::Vector, z_dot::Vector, Z_bar::Vector) = begin
+    Z = _plain_ifft(z)
+    Z_dot = _plain_ifft(z_dot)
+    z_bar = _plain_fft(Z_bar) ./ length(Z_bar)
+end
+@kernel fourier_fft_real_graph(x::Vector, x_dot::Vector, Z_bar::Vector) = begin
+    Z = _plain_fft(x)
+    Z_dot = _plain_fft(x_dot)
+    x_bar = real.(_plain_bfft(Z_bar))
+end
+@kernel fourier_bfft_real_graph(x::Vector, x_dot::Vector, Z_bar::Vector) = begin
+    Z = _plain_bfft(x)
+    Z_dot = _plain_bfft(x_dot)
+    x_bar = real.(_plain_fft(Z_bar))
+end
+@kernel fourier_ifft_real_graph(x::Vector, x_dot::Vector, Z_bar::Vector) = begin
+    Z = _plain_ifft(x)
+    Z_dot = _plain_ifft(x_dot)
+    x_bar = real.(_plain_fft(Z_bar) ./ length(Z_bar))
+end
+for (name, graph, input) in ((:fourier_fft, fourier_fft_graph, :z), (:fourier_bfft, fourier_bfft_graph, :z),
+                             (:fourier_ifft, fourier_ifft_graph, :z),
+                             (:fourier_fft_real, fourier_fft_real_graph, :x),
+                             (:fourier_bfft_real, fourier_bfft_real_graph, :x),
+                             (:fourier_ifft_real, fourier_ifft_real_graph, :x))
+    @eval const $name = derivative_rule($graph; primal = :Z,
+        directions = ($input = $(QuoteNode(Symbol(input, :_dot))),), tangent = :Z_dot,
+        covector = :Z_bar, cotangents = ($input = $(QuoteNode(Symbol(input, :_bar))),),
+        name = $(QuoteNode(name)))
+end
+
+function ReactiveKernels._fourier_rule(kind::Symbol, real_input::Bool)
+    kind === :rfft ? fourier_rfft :
+    kind === :irfft ? fourier_irfft :
+    kind === :brfft ? fourier_brfft :
+    kind === :fft ? (real_input ? fourier_fft_real : fourier_fft) :
+    kind === :bfft ? (real_input ? fourier_bfft_real : fourier_bfft) :
+    (real_input ? fourier_ifft_real : fourier_ifft)
+end
+
+# Like the owned matrix exponential, select the primitive only at resolved
+# calls in kernel/traceable source. Other array types and explicit dimensions
+# retain AbstractFFTs dispatch. The plain calls inside the graphs above are
+# deliberately distinct, so their primal and adjoint never recurse.
+for (f, kind) in _KINDS
+    native = Symbol(:_native_, kind)
+    rule = Symbol(:fourier_, kind)
+    @eval begin
+        @inline ReactiveKernels.$native(args::Vararg{Any,N}) where {N} = $f(args...)
+        ReactiveKernels._native_function_replacement(::typeof($f)) =
+            GlobalRef(ReactiveKernels, $(QuoteNode(native)))
+    end
+    if kind === :rfft
+        @eval @inline ReactiveKernels.$native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $rule(x)
+    elseif kind in (:irfft, :brfft)
+        @eval @inline ReactiveKernels.$native(x::Vector{Complex{T}}, d::Integer) where {T<:Union{Float32,Float64}} = $rule(x, d)
+    else
+        real_rule = Symbol(rule, :_real)
+        @eval begin
+            @inline ReactiveKernels.$native(x::Vector{Complex{T}}) where {T<:Union{Float32,Float64}} = $rule(x)
+            @inline ReactiveKernels.$native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $real_rule(x)
+        end
+    end
+end
+
+end

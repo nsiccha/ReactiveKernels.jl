@@ -18,6 +18,13 @@ _js_ismatrix(v) = _js_ismatrix_type(_js_type(v))
 _js_iscolon(v) = v isa _JsVal && v.static && v.value isa Colon
 _js_static_int(v) = v isa _JsVal && v.static && v.value isa Integer ? Int(v.value) : nothing
 
+# Julia's isless puts -0.0 before 0.0 and every NaN last. A new Array
+# preserves the input, including when the caller supplied a Float64Array.
+function _js_function_call(ir::_JsIR, ::typeof(sort), args, T)
+    length(args) == 1 && _js_type(only(args)) === Vector{Float64} || return nothing
+    _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_sort), args, T; pure = false)
+end
+
 # `fill!` converts once, including for an empty destination, and returns the
 # same buffer. JavaScript's array/typed-array fill retains aliases and takes
 # its extent from the destination at run time.
@@ -287,8 +294,9 @@ end
 # where it is used. Julia checks its position where the view is made. An element
 # read and its length read the matrix; a function of the whole slice
 # (`extrema`, `sum`, `minimum`, `collect`, …) reads a copy of it taken there, so
-# it sees the matrix as it is when it is read, as the view does. A write
-# through a slice is not translated.
+# it sees the matrix as it is when it is read, as the view does, and so does a
+# store of the slice into another matrix's column or row. A write through a
+# slice is not translated.
 _js_isslice(v) = v isa _JsStruct && v.T === view && length(v.fields) == 3
 const _JS_SLICE_READERS = (sum, prod, maximum, minimum, extrema, count, any, all, isempty, collect, copy,
                            argmin, argmax, findmin, findmax, findfirst, findlast, filter)
@@ -337,7 +345,7 @@ function _js_slice_call(ir, f, args, T)
             return _JsTuple(Any[len()], Tuple{Int64})
         end
     end
-    f in _JS_SLICE_READERS || return nothing
+    f in _JS_SLICE_READERS || f === setindex! && !_js_isslice(s) || return nothing
     _js_call!(ir, f, Any[_js_isslice(a) ? _js_slice_copy(ir, a) : a for a in args], T)
 end
 

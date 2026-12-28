@@ -190,7 +190,7 @@ end
 @_record_source _cpp_mapped(f, x) = [f(v) for v in x]
 # Statistics' `median(x)` and `quantile(x, p; alpha, beta)` of a vector or a matrix
 # of numbers (`ReactiveKernelsStatisticsExt`): the recorded sources of
-# `../../src/order_statistics.jl`.
+# `../../ReactiveKernels/src/order_statistics.jl`.
 function _cpp_ordered_values(ctx, f, x)
     x = _cpp_value(ctx, x isa _CppBroadcast ? _cpp_materialize(ctx, x) : x)
     x.T <: AbstractMatrix && _stored_array(x.T) && (x = _cpp_value(ctx, _cpp_call(ctx, vec, Any[x])))
@@ -445,6 +445,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_call(ctx, _cpp_concatenated, Any[rows, eltype(eltype(rows.T))])
     elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))
+    elseif f === step && length(args) == 1 && args[1] isa _CppValue && args[1].T === _CppStepRange
+        return _cpp_step_range_field(ctx, args[1], "step")
     elseif f in (first, last) && length(args) == 2 && _cpp_indexed(args[1])
         return _cpp_end_entries(ctx, f, _cpp_value.(Ref(ctx), args)...)
     elseif f === push!
@@ -588,6 +590,7 @@ end
 # empty. A unit range holds its ends, so an empty one has both, as in Julia:
 # `last(3:1)` is 2.
 function _cpp_end_entry(ctx, f, x)
+    x.T === _CppStepRange && return _cpp_step_range_field(ctx, x, f === first ? "first" : "last")
     if x.T <: AbstractUnitRange
         r = _cpp_name!(ctx, :range_operand)
         _cpp_line!(ctx, "const rk_cpp::range $r = $(x.code);")
@@ -619,7 +622,7 @@ function _cpp_array_copy(ctx, A, x)
         "`", A, "` of a ", x.T, " is not translated yet; of a numerical vector, matrix or unit range it is")
     N = ndims(x.T)
     Array{eltype(x.T),N} <: A &&
-        return _cpp_call(ctx, x.T <: AbstractUnitRange ? _cpp_collect : copy, Any[x])
+        return _cpp_call(ctx, _cpp_lazy_range(x.T) ? _cpp_collect : copy, Any[x])
     E = eltype(A)
     E in _CPP_SCALAR_TYPES && Array{E,N} <: A || _cpp_error(ctx, "`", A, "` of a ", x.T, " is not translated; ",
         "an array type of the operand's dimensions, with a numerical element type or none, is")
@@ -1164,6 +1167,7 @@ function _cpp_egal(ctx, a, b)
     end
     S === Nothing && return _cpp_static_bool(true)
     S === String && return _cpp_call(ctx, ==, Any[a, b])
+    S <: Array && return _cpp_array_egal(ctx, a, b)
     S in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`===` of two ", S,
         " values compares their identity, which is not translated yet; of numbers it is")
     get!(ctx.helpers.cache, :egal_runtime) do
@@ -1172,6 +1176,28 @@ function _cpp_egal(ctx, a, b)
     end
     _CppValue("rk_cpp::egal($(a.code), $(b.code))", Bool)
 end
+
+# Equal data pointers cannot establish Julia identity. Different empty
+# arrays can both have null data, and reshape can share storage. Decide
+# only when we can trace the two values to the same binding or to distinct
+# allocations. Even a statically decided comparison evaluates both operands.
+function _cpp_array_egal(ctx, a, b)
+    left, right = _cpp_array_origin(ctx, a.code), _cpp_array_origin(ctx, b.code)
+    same = if a.code == b.code && _cpp_is_local_name(ctx, a.code)
+        true
+    elseif _cpp_is_new_array(ctx, a.code) || _cpp_is_new_array(ctx, b.code)
+        false
+    elseif left !== nothing && right !== nothing && (left == right || left.fresh || right.fresh)
+        left == right
+    else
+        _cpp_error(ctx, "`===` of two ", a.T, " values needs their Julia object identity, ",
+                   "which their C++ storage alone cannot determine")
+    end
+    _cpp_line!(ctx, "static_cast<void>($(a.code));")
+    _cpp_line!(ctx, "static_cast<void>($(b.code));")
+    _cpp_static_bool(same)
+end
+
 _cpp_egal_runtime() = raw"""
 #ifndef REACTIVEKERNELS_CPP_EGAL_HPP
 #define REACTIVEKERNELS_CPP_EGAL_HPP
@@ -1481,12 +1507,13 @@ function _cpp_broadcast_assign!(ctx, ex)
     if head != ".="
         rhs = Expr(:call, Symbol(head[1:end-1]), lhs, rhs)
     end
-    destination = element === nothing ? _cpp_value(ctx, _cpp_expr(ctx, lhs)) : element
+    destination = element === nothing ? _cpp_keep!(ctx, _cpp_value(ctx, _cpp_expr(ctx, lhs)),
+        _cpp_operand_order(Any[lhs, rhs]), 1; read = true, written = true) : element
     _cpp_is_bottom(destination) && return _cpp_bottom!(ctx, destination)
     cube = element === nothing && _cpp_is_cube(destination.T)
     cube || destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
         _cpp_error(ctx, "`.=` into a ", destination.T, " is not translated yet; into a vector or matrix it is")
-    destination.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+    destination.owned || _cpp_refuse_write(ctx, destination)
     _cpp_wrapper_write!(ctx, destination)
     if !_cpp_is_local_name(ctx, destination.code)
         name = _cpp_name!(ctx, :broadcast_destination)
@@ -1624,10 +1651,11 @@ function _cpp_indexed_broadcast_assign!(ctx, ex)
     head = String(ex.head)
     lhs, rhs = ex.args
     array = _cpp_element_target(ctx, lhs.args[1])
-    array === nothing && (array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1])))
+    array === nothing && (array = _cpp_keep!(ctx, _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1])),
+        _cpp_operand_order(Any[lhs.args; rhs]), 1; read = true, written = true))
     _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
     array.T <: AbstractArray || _cpp_error(ctx, "`", ex, "` into a ", array.T, " is not translated yet")
-    array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+    array.owned || _cpp_refuse_write(ctx, array)
     _cpp_element_needs_alias(eltype(array.T)) && _cpp_error(ctx,
         "replacing an array element that contains arrays needs storage-escape tracking; not translated yet")
     _cpp_wrapper_write!(ctx, array)

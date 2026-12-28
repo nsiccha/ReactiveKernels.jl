@@ -20,11 +20,11 @@ using ReactiveKernels.ProceduresDevice: Arena, THREW
 # What ties the printer to the core: beside the declared `Emission` and the device
 # form, every core name its files read.
 using ReactiveKernels: Emission, KernelCallee, KernelSpec, Plan, Procedures, ProceduresDevice, Random123, Recipe,
-    Value, ValueId, _display_text, canon_id, extract, plan, prepare
-# The draws (`words.jl`) and the check of a summed plate (`storage.jl`, `pairs.jl`),
+    Value, ValueId, _device_source_callees, _display_text, canon_id, extract, plan, prepare
+# The draws (`words.jl`) and plate checks (`storage.jl`, `pairs.jl`),
 # which have methods of their own in a shader.
 import ReactiveKernels: random_fold, random_uniform, _random_signed_uniform, _random_index_candidate, _random_unit,
-    _plate_square_sum_usable
+    _plate_evalpoly_ready, _plate_square_sum_usable
 
 export wgsl_source, wgsl_precision, wgsl_refusals, WGSLEmissionError, WGSLSource, WGSLPrecision, WGSLRefusal, WGSLRefusals
 

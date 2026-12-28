@@ -7,7 +7,7 @@ package defines, read its fields, pass it to helpers and apply it.
 instead of entries, so `PHI * b` costs what your own product costs.
 
 ```@example exportedstructs
-using ReactiveKernels, ReactiveKernelsCpp
+using ReactiveKernels, ReactiveKernelsJAX, ReactiveKernelsCpp
 
 struct RowScaled <: AbstractMatrix{Float64}
     scale::Float64

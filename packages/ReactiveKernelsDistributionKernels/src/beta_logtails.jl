@@ -76,9 +76,15 @@ ReactiveKernels.@_record_source function _student_log1p(nu, z)
 end
 
 # The same value at `l = log|z|` (`ReactiveKernels._rk_log_abs_form`):
-# `log1p(z^2 / nu)` is `log1pexp(2l - log(nu))`. A positive parameter's
-# half-Student or half-Cauchy prior at `exp(u)` reads `u` with no exponential
-# formed: finite where `exp(u)` overflows, and without the logarithms of `z`.
+# `log1p(z^2 / nu)` is `log1pexp(2l - log(nu))`. Where the rewrites meet this
+# function called at `exp(u)`, or at `(exp(u) - c) / s` with `c == 0`, they read
+# `u` with no exponential formed: finite where `exp(u)` overflows, and without
+# the logarithms of `z`. Whether a law's own `logpdf(exp(u))` is such a call
+# depends on its form. `standard_student_t(nu).logpdf(exp(u))` and a plate over
+# `student_t(nu, location, scale).logpdf(exp(u))` are (the core's
+# `test_stable_rewrites.jl`). `student_t(nu, 0.0, s).logpdf(exp(u))` alone is
+# not: it is finite up to where `exp(u)` itself overflows (measured on
+# ReactiveKernels 0.2.343). The Cauchy law does not call this function.
 # A negative `nu` raises `DomainError` in `log`.
 ReactiveKernels.@_record_source function _student_log1p_at_log_abs(l, nu)
     result = zero(nu + l)

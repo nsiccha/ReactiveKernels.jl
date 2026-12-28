@@ -14,6 +14,22 @@ const js_run = ReactiveKernels.js_run
     return y
 end
 
+@kernel identities(a, b) = begin
+    same = a === b
+    different = a !== b
+    equal = isequal(a, b)
+end
+@kernel row_identity(rows, target, weight) = begin
+    matches = plate(rows, Ref(target), Ref(weight)) do row, reference, w
+        row !== reference ? 0 : w
+    end
+    total = sum(matches)
+end
+@kernel literal_identity(x::Float64) = begin
+    positive = x === NaN
+    negative = x === -NaN
+end
+
 # Hand-written modules for the runner's own contract, beside the emitted ones.
 const ECHO = """
 export class JuliaError extends Error {
@@ -75,11 +91,83 @@ export function spin(x) { for (;;) {} }
         end
 
         @testset "numbers cross exactly, nonfinite ones and -0.0 included" begin
-            x = [NaN, Inf, -Inf, -0.0, 0.1, 1e-310, prevfloat(1.0), 2.0^53]
+            x = [NaN, Inf, -Inf, -0.0, 0.1, 1e-310, prevfloat(1.0), 2.0^53,
+                 -NaN, reinterpret(Float64, 0x7ff8000000000001)]
             o = only(js_run(ECHO, :echo, [(x,)]))
-            @test isequal(o.value, x) && signbit(o.value[4])
+            @test reinterpret(UInt64, o.value) == reinterpret(UInt64, x)
             @test only(js_run(ECHO, :kind, [(x,)]; vectors = :array)).value == [0.0]
             @test only(js_run(ECHO, :kind, [(x,)]; vectors = :float64array)).value == [1.0]
+        end
+
+        @testset "identity, copies and shared rows" begin
+            p = plan(identities; have = (:a, :b), want = (:same, :different, :equal))
+            native = prepare(p)
+            for a in (Float64[], [1.0, 2.0], zeros(0, 3), [1.0 2.0; 3.0 4.0])
+                source = ReactiveKernels.js_source(p; types = (typeof(a), typeof(a)))
+                cases = [(a, a), (a, copy(a))]
+                for vectors in (:array, :float64array)
+                    for (c, o) in zip(cases, js_run(source, :kernel, cases; vectors))
+                        @test o.error === nothing && !o.inputs_mutated
+                        @test o.value === native(c...)
+                    end
+                end
+            end
+            rows = plan(row_identity; have = (:rows, :target, :weight), want = :total)
+            V = Vector{Float64}
+            source = ReactiveKernels.js_source(rows; types = (Vector{V}, V, Int))
+            a = [1.0]
+            cases = [(V[], a, 1), ([a, copy(a), Float64[], a], a, 2), (fill(a, 129), a, -1)]
+            reference = prepare(rows)
+            for vectors in (:array, :float64array)
+                for (c, o) in zip(cases, js_run(source, :kernel, cases; vectors))
+                    @test o.error === nothing && !o.inputs_mutated
+                    @test o.value === reference(c...)
+                end
+            end
+            @test occursin("for (", source)
+            bodies = String[]
+            # Keep the weight dynamic and both arms populated. Preparation
+            # can otherwise fold a bound arm or remove an empty one.
+            for n in (1, 2, 3, 129)
+                labels = [isodd(i) ? a : copy(a) for i in 1:2n]
+                bound = prepare(row_identity; have = (:rows, :target, :weight),
+                                want = :total, bound = (; rows = labels, target = a))
+                module_text = ReactiveKernels.js_source(bound; types = (; weight = Int))
+                o = only(js_run(module_text, :kernel, [(2,)]))
+                @test o.error === nothing && o.value === bound(2) === 2n
+                @test occursin("for (", module_text)
+                # Repeated rows get an extra multiplicity factor from n = 2.
+                n > 1 && push!(bodies, replace(module_text, r"(?m)^const _rk_bound_.*\n\n" => ""))
+            end
+            @test all(==(first(bodies)), bodies)
+        end
+
+        @testset "Float64 identity compares all bits, isequal groups NaNs" begin
+            p = plan(identities; have = (:a, :b), want = (:same, :different, :equal))
+            native = prepare(p)
+            source = ReactiveKernels.js_source(p; types = (Float64, Float64))
+            values = [NaN, -NaN, reinterpret(Float64, 0x7ff8000000000001),
+                      reinterpret(Float64, 0x7ff8000100000000), -0.0, 0.0, 1.0, Inf]
+            cases = [(x, y) for x in values for y in values]
+            for (c, o) in zip(cases, js_run(source, :kernel, cases))
+                @test o.error === nothing
+                @test o.value === native(c...)
+            end
+            # Optimizing engines can merge the two NaN literals after warmup.
+            # Call the module directly to check the optimized comparison too.
+            literals = ReactiveKernels.js_source(literal_identity; have = (:x,),
+                want = (:positive, :negative), types = (Float64,))
+            mktempdir() do dir
+                path = joinpath(dir, "literals.mjs")
+                write(path, literals, raw"""
+                const input = new Float64Array([NaN, -NaN]);
+                for (let i = 0; i < 1000000; ++i) {
+                  const [pos, neg] = kernel(input[i & 1]);
+                  if (pos !== !(i & 1) || neg !== !!(i & 1)) throw Error("NaN sign at " + i);
+                }
+                """)
+                run(`$(ReactiveKernelsJS.default_node()) $path`)
+            end
         end
 
         @testset "errors thrown by a call are its outcome" begin

@@ -1,0 +1,207 @@
+module SharedStorageTests
+# An array can be stored in a `Diagonal`, a `Symmetric` or an array type of the user.
+# `Base.mightalias` does not find it there, for some of them on every Julia release.
+# RK then took a buffer for free that a result still held.
+using ReactiveKernels, DifferentiationInterface, LinearAlgebra, Test
+import Enzyme
+const RK = ReactiveKernels
+const REV = AutoEnzyme(; mode = Enzyme.Reverse)
+
+# An array type without a `Base.dataids` method, which Julia does not ask for.
+struct Reversed{T,V<:AbstractVector{T}} <: AbstractVector{T}
+    data::V
+end
+Base.size(r::Reversed) = size(r.data)
+Base.getindex(r::Reversed, i::Int) = r.data[length(r.data) + 1 - i]
+mutable struct Held{T} <: AbstractVector{T}
+    data::Vector{T}
+    label::String
+end
+Base.size(h::Held) = size(h.data)
+Base.getindex(h::Held, i::Int) = h.data[i]
+struct Loose <: AbstractVector{Float64}
+    data::Any
+end
+Base.size(l::Loose) = size(l.data)
+Base.getindex(l::Loose, i::Int) = l.data[i]
+
+@testset "arrays inside array types" begin
+    x, m = collect(1.0:6.0), rand(3, 3)
+    wrap = (Diagonal, Reversed, v -> Held(v, "x"), Loose, v -> Reversed(view(v, 2:3)),
+            v -> view(Reversed(v), 1:2), v -> transpose(Reversed(v)), v -> Reversed(Reversed(v)),
+            v -> reshape(Reversed(v), 2, 3), v -> PermutedDimsArray(reshape(v, 2, 3), (2, 1)))
+    for f in wrap
+        @test RK._shares_storage(x, f(x)) && RK._shares_storage(f(x), x)
+        @test RK._shares_storage(f(x), Diagonal(x)) && RK._shares_storage(Reversed(x), f(x))
+        @test !RK._shares_storage(x, f(copy(x))) && !RK._shares_storage(f(copy(x)), f(x))
+    end
+    for f in (Symmetric, Hermitian, LowerTriangular, UnitUpperTriangular, m -> Symmetric(transpose(m)), m -> Diagonal(view(m, :, 1)))
+        @test RK._shares_storage(m, f(m)) && RK._shares_storage(f(m), m)
+        @test !RK._shares_storage(m, f(copy(m)))
+    end
+    # Julia compares the indices of two views, and so does RK, also inside a type.
+    @test RK._shares_storage(view(x, 1:3), view(x, 3:6))
+    @test !RK._shares_storage(view(x, 1:3), view(x, 4:6))
+    @test !RK._shares_storage(view(x, 1:3), Reversed(view(x, 4:6)))
+    # An empty array can grow. From Julia 1.11 on, `Base.mightalias` says no even of itself.
+    empty = Float64[]
+    @test RK._shares_storage(empty, empty) && RK._shares_storage(empty, Diagonal(empty))
+    @test !RK._keeps_result(identity, empty, (empty,)) && RK._keeps_result(copy, Float64[], (empty,))
+    # Beside each other in containers, two empty arrays share nothing, and one does with
+    # itself, also through a view, a transpose or a reshape of it.
+    ids = Dict{UInt,Nothing}()
+    for make in (() -> Float64[], () -> zeros(0, 3), () -> falses(0), () -> falses(0, 3), () -> Vector{Float64}[])
+        one, other = make(), make()
+        @test RK._any_storage_shared([one], [one]) && RK._ad_shares_memory([one], [one], ids)
+        @test !RK._any_storage_shared([one], [other]) && !RK._ad_shares_memory([one], [other], ids)
+        # An empty matrix cannot grow, and its `vec` is an array of its own.
+        one isa Matrix && continue
+        for f in (a -> view(a, :), vec, a -> reshape(view(a, :), 1, :), a -> transpose(vec(a)))
+            @test RK._any_storage_shared([f(one)], [one]) && RK._any_storage_shared([one], [f(one)])
+            @test RK._ad_shares_memory([f(one)], [one], ids) && RK._ad_shares_memory([one], [f(one)], ids)
+            @test RK._ad_shares_memory([f(one)], [f(one)], ids)
+            @test !RK._ad_shares_memory([f(one)], [other], ids) && !RK._ad_shares_memory([f(one)], [f(other)], ids)
+        end
+    end
+    # A view shares its indices too, and a `BitArray` its bits with a reshape.
+    indices, bits = [1, 2], trues(2, 2)
+    @test RK._ad_shares_memory([view(x, indices)], [indices], ids) && !RK._ad_shares_memory([view(x, indices)], [copy(indices)], ids)
+    @test RK._ad_shares_memory([vec(bits)], [bits], ids) && !RK._ad_shares_memory([vec(bits)], [copy(bits)], ids)
+    # An empty `Dict` or `Set` can grow, and is then shared by all who hold it.
+    for held in (Dict{Int,Float64}(), Dict{Int,Vector{Float64}}(), Set{Int}(), Base.IdSet{Any}())
+        @test RK._any_storage_shared([held], [held]) && RK._any_storage_shared((; held), Any[held])
+    end
+    @test !RK._ad_shares_memory([[1.0], Float64[]], ([[1.0], Float64[]], [Float64[]]), ids)
+    if isdefined(Core, :Memory)
+        # An array that was emptied keeps its memory, and a reshape can still read it.
+        entries = [1.0, 2.0]
+        reshaped = reshape(entries, 1, 2)
+        empty!(entries)
+        @test RK._ad_shares_memory([reshaped], [entries], ids) && RK._any_storage_shared([entries], [reshaped])
+    end
+    # Arrays in the containers of Julia, among them the `Memory` of a `Dict`.
+    for hold in (v -> Dict(:a => v), v -> Any[1, v], v -> Ref(v), v -> [[v]], v -> Dict(1 => (; v)), v -> (1, [v]))
+        @test RK._any_storage_shared(x, hold(x)) && RK._any_storage_shared(hold(x), x)
+        @test RK._any_storage_shared(hold(x), [x]) && RK._any_storage_shared([Diagonal(x)], hold(x))
+        @test !RK._any_storage_shared(x, hold(copy(x))) && !RK._any_storage_shared(hold(x), hold(copy(x)))
+        @test !RK._keeps_result(identity, x, (hold(x),)) && RK._keeps_result(identity, x, (hold(copy(x)),))
+    end
+    if isdefined(Base, :Memory)
+        slots = getfield(Base, :Memory){Vector{Float64}}(undef, 2)
+        slots[2] = x
+        @test RK._any_storage_shared(x, slots) && RK._any_storage_shared([x], slots) && !RK._any_storage_shared([copy(x)], slots)
+        @test !RK._keeps_result(identity, x, (slots,))
+    end
+    # The types that Julia names correctly take its test alone, and no memory.
+    for A in (Vector{Float64}, Matrix{Int}, BitVector, UnitRange{Int}, typeof(view(x, 1:3)), typeof(view(m, :, 1)),
+              typeof(transpose(m)), typeof(reshape(view(x, 1:4), 2, 2)), Vector{Vector{Float64}})
+        @test !RK._hides_storage(A)
+    end
+    bytes(a, b) = @allocated RK._shares_storage(a, b)
+    for b in (m, Diagonal(x), Reversed(x), Symmetric(m))
+        bytes(x, b)
+        @test bytes(x, b) == 0
+    end
+end
+
+totals(cells) = [sum(c) for c in cells]
+@kernel diagonal_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Diagonal(scaled)
+    end
+    entries = totals(cells)
+end
+@kernel symmetric_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Symmetric(scaled)
+    end
+    entries = totals(cells)
+end
+@kernel reversed_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Reversed(scaled)
+    end
+    entries = totals(cells)
+end
+@kernel lazy_cells(position, data) = begin
+    cells = plate(data) do item
+        scaled = position .* item
+        Held(scaled, "cell")
+    end
+    entries = totals(cells)
+end
+
+@testset "cells of a batched kernel: $(name)" for (name, spec, data) in (
+        ("Diagonal", diagonal_cells, [[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]]),
+        ("Symmetric", symmetric_cells, [[1.0 2.0; 2.0 3.0], [10.0 20.0; 20.0 30.0]]),
+        ("a type of the user", reversed_cells, [[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]]),
+        ("a mutable type", lazy_cells, [[1.0, 2.0], [10.0, 20.0]]))
+    positions = [1.0, 2.0, 5.0]
+    expected = [p * sum(item) for item in data, p in positions]
+    @test vectorize(spec; batched = :position)(positions, data) == expected
+    reader = copy(vectorize(spec; batched = :position, reuse = true))
+    @test all(_ -> reader(positions, data) == expected, 1:3)
+end
+
+@kernel scaled_total(position, shared) = begin
+    scaled = position .* shared
+    out = sum(scaled)
+    return out
+end
+@testset "a result handed back inside $(wrap)" for wrap in (identity, Diagonal, Reversed)
+    positions = [1.0, 2.0, 3.0]
+    reader = copy(vectorize(scaled_total; batched = :position, reuse = true))
+    borrowed = reader(positions, wrap([1.0, 1.0, 1.0]))
+    before = copy(borrowed)
+    @test reader(positions, wrap(borrowed)) == positions .* sum(before)
+    @test borrowed == before
+end
+
+@kernel shifted(x, offset) = begin
+    y = x .+ offset
+end
+@kernel times(A, x) = begin
+    y = A * x
+end
+@testset "a destination inside an input or bound data" begin
+    x = [1.0, 10.0, 100.0]
+    for wrap in (identity, Reversed, v -> Held(v, "offset"), Loose)
+        d = [2.0, 3.0, 5.0]
+        @test_throws "overlaps an input" prepare_into(shifted)(d, x, wrap(d))
+        @test_throws "overlaps an input" prepare_into(shifted; bound = (; offset = wrap(d)))(d, x)
+        @test d == [2.0, 3.0, 5.0]
+        @test prepare_into(shifted)(zeros(3), x, wrap(d)) == x .+ wrap([2.0, 3.0, 5.0])
+    end
+    d = [2.0, 3.0, 5.0]
+    @test_throws "overlaps an input" prepare_into(times)(d, Diagonal(d), x)
+    # Two parts of one array do not overlap.
+    v = collect(1.0:6.0)
+    @test prepare_into(shifted)(view(v, 4:6), x, Reversed(view(v, 1:3))) == [4.0, 12.0, 101.0]
+end
+
+@kernel weighted(x::AbstractVector{Float64}, D::AbstractMatrix{Float64}) = begin
+    total::Float64 = sum(D * x)
+    return total
+end
+@kernel weighted_record(r) = begin
+    total = sum(r.b * r.a)
+    return total
+end
+@testset "two active inputs that share memory" begin
+    # total = sum(D[i, i] * x[i]) has the partial derivatives D[i, i] and x[i].
+    x = [1.0, 2.0, 5.0]
+    for D in (Diagonal(x), Diagonal(copy(x)))
+        dx, dD = values(ad_gradient(weighted, REV, x, D; active = (:x, :D), want = :total))
+        @test dx == x && diag(dD) == x
+        p = prepare_ad(weighted, REV, copy(x), Diagonal(copy(x)); active = (:x, :D), want = :total)
+        dx, dD = values(last(ad_value_and_gradient(p, x, D)))
+        @test dx == x && diag(dD) == x
+        da, db = values(ad_gradient(weighted_record, REV, (; a = x, b = D); active = :r, want = :total))
+        @test da == x && diag(db) == x
+    end
+    @test x == [1.0, 2.0, 5.0]
+end
+end

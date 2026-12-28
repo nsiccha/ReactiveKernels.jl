@@ -1,7 +1,15 @@
+# Share the compiled programs across test modules. The file runner keeps this
+# module when selecting just one of the test sets below.
+module FlatPPLValues
+include("flatppl_target.jl")
+end
+
 module FlatPPLSourceTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
 using ReactiveKernels: @kernel, plate, scan
 
 @kernel indexed(x, i) = value = x[i]
@@ -54,14 +62,16 @@ end
     src = RK.flatppl_source(indexed, data)
     @test src.dims == (3,)
     @test src.inputs == [:x, :i]
+    @test evaluate(src, data) == data.x[data.i]
     @test src.text == "kernel(port1, port2) = port1[port2]"
     @test string(src) == src.text
     @test isempty(src.constants)
     @test src((i="bound.i", x="point.x")) == "kernel(point.x, bound.i)"
     @test RK.flatppl_source(RK.plan(indexed), data).text == src.text
     reversed = RK.flatppl_source(indexed, Dict(pairs(data)); have=(:i, :x), want=:value)
-    @test reversed.text == "kernel(port1, port2) = port2[port1]"
+    @test reversed.inputs == [:i, :x]
     @test reversed(Dict(:x=>"point.x", :i=>"bound.i")) == "kernel(bound.i, point.x)"
+    @test evaluate(reversed, data) == data.x[data.i]
     @test_throws "expected one output" RK.flatppl_source(indexed, data; want=(:x, :value))
     @test RK.flatppl_source(indexed, (x=data.x, i=1); want=:value).dims == ()
     @test_throws "missing input" RK.flatppl_source(indexed, (; x=data.x))
@@ -110,6 +120,7 @@ end
           (values=[0.25, 0.75, 0.0, -0.3], starts=[1, 0, 2, 1], ends=[2, 3, 4])
     emit(values) = RK.flatppl_source(totals, (x=values,))
     src = emit(groups)
+    @test evaluate(src, (x=RK.flatppl_segments(groups),)) == [1.0, 0.0, -0.3]
     @test src.dims == (3,)
     @test count("scan(", src.text) == 1
     @test occursin("ifelse(data.starts[i] == 0, state, 0.0)", src.text)
@@ -152,13 +163,17 @@ RK.input_check!(same_width, :x, check_width, :x, :width)
     end
     # Native evaluation skips an invalid read. So must the emitted gather.
     @test RK.prepare(guarded)(x, 0, 0.7) == 0.7
-    @test occursin("port1[ifelse(", RK.flatppl_source(guarded, (; x, i=0, fallback=0.7)).text)
+    d = (; x, i=0, fallback=0.7)
+    src = RK.flatppl_source(guarded, d)
+    @test evaluate(src, d) == 0.7
+    @test occursin("port1[ifelse(", src.text)
     @test_throws "empty input" RK.flatppl_source(indexed, (x=Float64[], i=1))
 end
 
 end
 
 module FlatPPLMoreTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -227,6 +242,7 @@ end
     @test src.text == emit(cell_link, x).text
     @test endswith(emit(dotted_link, 0.5).text, "kernel_helper1(port1)")
     @test RK.prepare(dotted_link)(x) == [0.0, 0.5, 1.0]
+    @test evaluate(src, (; x)) == [0.0, 0.5, 1.0]
     for n in (1, 3, 5001)
         rebound = emit(dotted_link, zeros(n))
         @test rebound.dims == (n,)
@@ -237,7 +253,7 @@ end
     @test shifted.dims == (3,)
     @test_throws "unequal vector lengths" RK.flatppl_source(shifted_link, (; x, a=zeros(2)))
     # Returning nothing leaves the Int method to the ordinary source reader.
-    @test emit(dotted_link, [1, 2]).text == "kernel(port1) = port1"
+    @test evaluate(emit(dotted_link, [1, 2]), (x=[1, 2],)) == [1, 2]
 end
 
 @testset "Structural tuples, whole-array helpers and matrix products" begin
@@ -248,7 +264,7 @@ end
     @test occursin("port1 .+ (port2 .* (port3 .* port3))", pair(x).text)
     @test_throws "tuple index must be a literal" RK.flatppl_source(choose, (a=0.25, b=-0.2, position=1))
     @test_throws "index outside tuple" RK.flatppl_source(third, (a=0.25, b=-0.2))
-    @test RK.flatppl_source(whole_column, (; x)).text == "kernel(port1) = port1"
+    @test evaluate(RK.flatppl_source(whole_column, (; x)), (; x)) == x
     @test occursin("(-arg1)", RK.flatppl_source(elementwise, (; x)).text)
     @test endswith(RK.flatppl_source(view_reader, (; x)).text, "[2]")
     @test endswith(RK.flatppl_source(copy_reader, (; x)).text, "[1]")
@@ -256,6 +272,7 @@ end
     src = RK.flatppl_source(project, data)
     @test src.dims == (3,)
     @test src.text == "kernel(port1, port2) = (port1 * port2)"
+    @test evaluate(src, data) ≈ data.X * data.b
     @test src.text == RK.flatppl_source(project, (X=ones(23,5), b=ones(5))).text
     @test src.text == RK.flatppl_source(same_name, data).text
     @test_throws "incompatible matrix" RK.flatppl_source(project, (X=data.X, b=x))
@@ -269,12 +286,13 @@ end
     @test RK.flatppl_source(stride, (; x, offset=4, step=-1, i=3)).dims == ()
     @test_throws "index outside" RK.flatppl_source(stride, (; x, offset=4, step=-1, i=4))
     @test_throws OverflowError RK.flatppl_source(stride, (; x, offset=2, step=typemax(Int), i=2))
-    @test RK.flatppl_source(number, (x=2.0,)).text == "kernel(port1) = port1"
+    @test evaluate(RK.flatppl_source(number, (x=2.0,)), (x=2.0,)) == 2.0
     @test_throws "scalar_required" RK.flatppl_source(number, (; x))
 end
 end
 
 module FlatPPLRegionTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -337,6 +355,7 @@ end
     xs = [-1.0, 0.0, 4.0]
     @test RK.prepare(guarded)(xs) == [-1.0, 0.0, 2.0]
     root = RK.flatppl_source(guarded, (x=xs,))
+    @test evaluate(root, (x=xs,)) == [-1.0, 0.0, 2.0]
     @test occursin("sqrt.(ifelse.(", root.text)
     @test root.text == RK.flatppl_source(guarded, (x=ones(31),)).text
 end
@@ -358,6 +377,8 @@ end
     groups = [[0.2,0.4], Float64[], [-0.1]]
     src = RK.flatppl_source(group_sum, (; groups))
     @test RK.prepare(group_sum)(groups) ≈ [0.2, 0.0, 0.01]
+    packed = (groups=RK.flatppl_segments(groups),)
+    @test evaluate(src, packed) ≈ [0.2, 0.0, 0.01]
     @test src.dims == (3,)
     @test src.text == RK.flatppl_source(group_sum, (groups=[Float64[]],)).text
     @test count("scan(", src.text) == 1
@@ -367,6 +388,7 @@ end
     @test outside.dims == (3,)
     @test occursin("ifelse(data.starts[i] == 2, 0.0, data.values[i])", outside.text)
     @test RK.prepare(unsafe)(groups)[2] == 0.0
+    @test evaluate(outside, packed)[2] == 0.0
     @test RK.flatppl_source(two, (; groups, other=groups)).dims == (3,)
     # Julia cannot broadcast cells of two and three entries either.
     other = [[0.1,0.2,0.3], Float64[], [0.5]]
@@ -377,6 +399,7 @@ end
 end
 
 module FlatPPLRowTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -403,6 +426,7 @@ end
         (tau=ones(5,3), group=mod1.(1:23,5))).text
     @test RK.flatppl_source(direct, (; tau, group)).text == "kernel(port1, port2) = port1[port2, :]"
     @test RK.prepare(take_rows)(tau, group) == [tau[r, :] for r in group]
+    @test evaluate(src, (; tau, group)) == tau[group, :]
     @test RK.flatppl_source(single, (; tau, r=2)).dims == (4,)
     @test_throws "row index outside" RK.flatppl_source(single, (; tau, r=0))
     @test_throws "row index outside" RK.flatppl_source(take_rows, (; tau, group=[1,3]))
@@ -411,6 +435,7 @@ end
 end
 
 module FlatPPLReshapeTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -458,11 +483,14 @@ pick(x::Base.ReshapedArray) = vec(x)[2]
     @test src.dims == (2,3)
     @test src.text == "kernel(port1, port2, port3) = colstack(splitblocks(port1, port2))"
     @test RK.prepare(matrix)(x, 2, 3) == [1 3 5; 2 4 6]
+    @test evaluate(src, data) == [1 3 5; 2 4 6]
     @test endswith(RK.flatppl_source(dispatch, data).text, "[1]")
     @test endswith(RK.flatppl_source(dispatch_view, data).text, "[2]")
     @test RK.prepare(dispatch_view)(x, 2, 3) == 2.0
+    @test evaluate(RK.flatppl_source(dispatch_view, data), data) == 2.0
     @test RK.flatppl_source(pointwise, data; want=:squares).dims == (2,3)
     @test RK.prepare(pointwise; want=:squares)(x, 2, 3) == [1 9 25; 4 16 36]
+    @test evaluate(RK.flatppl_source(pointwise, data; want=:squares), data) == [1 9 25; 4 16 36]
     @test RK.flatppl_source(pointwise, data; want=:total).text ==
           "kernel(port1, port2, port3) = sum((port1 .* port1))"
     @test_throws "unequal matrix plate axes" RK.flatppl_source(mismatched, data)
@@ -483,6 +511,7 @@ pick(x::Base.ReshapedArray) = vec(x)[2]
         mat = RK.flatppl_source(packed, args)
         @test mat.dims == (m,k)
         @test RK.prepare(packed)(u, offset, m, k) == reshape(u[offset+1:offset+m*k], m, k)
+        @test evaluate(mat, args) == reshape(u[offset+1:offset+m*k], m, k)
         @test RK.flatppl_source(product, (; args..., b=ones(k))).dims == (m,)
         push!(sources, mat.text)
     end
@@ -493,6 +522,7 @@ end
 end
 
 module FlatPPLPackedScaleTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -517,6 +547,7 @@ end
     @test occursin("zeros(port3)", src.text)
     @test occursin("(2 + port2)", src.text)
     @test RK.prepare(crossed; want=:y)(x, p, n) == reshape(x[6:9], 4, 1)
+    @test evaluate(src, (; x, p, n)) == reshape(x[6:9], 4, 1)
     @test src.text == RK.flatppl_source(crossed, (x=sin.(1:26), p=1, n=22); want=:y).text
     @test occursin("zeros(port2)", RK.flatppl_source(firstblock, (; x, n)).text)
     @test occursin("zeros(port3)", RK.flatppl_source(direct, (; x, p, n)).text)
@@ -550,6 +581,7 @@ end
             tau = [-0.23]
             src = RK.flatppl_source(spec, (; x, p, m, k, tau); want=:y)
             @test src.dims == (m,k)
+            @test evaluate(src, (; x, p, m, k, tau)) == reshape(x[p+1:p+m*k], m, k) .* tau[1]
             @test RK.prepare(spec; want=:y)(x, p, m, k, tau) ==
                   reshape(x[p+1:p+m*k], m, k) .* tau[1]
             push!(definitions, src.text)
@@ -566,6 +598,7 @@ end
 end
 
 module FlatPPLMatrixInputTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -601,18 +634,20 @@ end
         src = RK.flatppl_source(cut, (; z, tau))
         @test src.dims == (m,k)
         @test src.text == "kernel(port1, port2) = (port1 .* port2[1])"
-        @test RK.flatppl_source(flipped, (; z, tau)).text ==
-              "kernel(port1, port2) = (port2[1] .* port1)"
+        @test evaluate(RK.flatppl_source(flipped, (; z, tau)), (; z, tau)) == tau[1] .* z
         @test RK.prepare(cut)(z, tau) == z .* tau[1]
+        @test evaluate(src, (; z, tau)) == z .* tau[1]
         data = (; z, obs)
         @test RK.flatppl_source(residual, data; want=:costs).dims == (m,k)
         @test RK.prepare(residual; want=:costs)(z, obs) == (z .- obs).^2
+        @test evaluate(RK.flatppl_source(residual, data; want=:costs), data) == (z .- obs).^2
         score = RK.flatppl_source(residual, data; want=:score)
         @test score.dims == ()
-        @test score.text == "kernel(port1, port2) = (-sum(((port1 .- port2) .* (port1 .- port2))))"
+        @test evaluate(score, data) ≈ -sum(abs2, z .- obs)
         pair = RK.flatppl_source(mixed, (; z, x=vec(obs), m, k); want=:costs)
         @test pair.dims == (m,k)
         @test occursin("port1 .- colstack(splitblocks(port2, port3))", pair.text)
+        @test evaluate(pair, (; z, x=vec(obs), m, k)) == (z .- obs).^2
         push!(programs, pair.text)
         @test RK.flatppl_source(vector_scale, (; z, tau)).dims == (m,k)
         # The plate broadcasts its operands. Refuse only what Julia refuses.
@@ -623,7 +658,10 @@ end
             if fits
                 expected = (z .- other).^2
                 @test native(z, other) == expected
-                @test RK.flatppl_source(residual, (; z, obs=other); want=:costs).dims == size(expected)
+                args = (; z, obs=other)
+                costs = RK.flatppl_source(residual, args; want=:costs)
+                @test costs.dims == size(expected)
+                @test evaluate(costs, args) == expected
             else
                 @test_throws DimensionMismatch native(z, other)
                 @test_throws "unequal matrix plate axes" RK.flatppl_source(
@@ -638,6 +676,7 @@ end
 end
 
 module FlatPPLBoundInputTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -670,7 +709,7 @@ pick(x::SubArray) = x[2]
     @test RK.prepare(p)(labels, idx, effects) == [0.7,0.2,0.7]
     src = RK.flatppl_source(p, data)
     @test src.inputs == [:idx, :effects]
-    @test src.text == "kernel(port1, port2) = port2[port1]"
+    @test evaluate(src, data) == [0.7, 0.2, 0.7]
     @test src((idx="data.index", effects="point.values")) == "kernel(data.index, point.values)"
     @test RK.flatppl_source(lookup, data; want=:effects).inputs == [:effects]
     @test_throws "unsupported" RK.flatppl_source(lookup, data; want=:labels)
@@ -681,6 +720,7 @@ pick(x::SubArray) = x[2]
     constant = RK.flatppl_source(fixed, (; labels))
     @test isempty(constant.inputs)
     @test constant.text == "kernel = bound.kernel_c1"
+    @test evaluate(constant, (;)) == 0.25
     @test constant((;)) == "kernel"
     @test_throws MethodError RK.flatppl_source(fixed, (labels=idx,))
 end
@@ -691,16 +731,21 @@ end
     @test src.text == "kernel(port1, port2) = port1[:, port2]"
     @test src.dims == (3,)
     @test RK.prepare(bycolumn)(z, 2) == z[:,2]
+    @test evaluate(src, (; z, k=2)) == z[:,2]
     @test endswith(RK.flatppl_source(view_dispatch, (; z, k=1)).text, "[2]")
     @test RK.prepare(view_dispatch)(z, 1) == 3.0
     @test endswith(RK.flatppl_source(copy_dispatch, (; z, k=1)).text, "[1]")
     @test RK.prepare(copy_dispatch)(z, 1) == 1.0
+    d = (; z, k=1)
+    @test evaluate(RK.flatppl_source(view_dispatch, d), d) == 3.0
+    @test evaluate(RK.flatppl_source(copy_dispatch, d), d) == 1.0
     for spec in (indexed_column, called_column)
         column = RK.flatppl_source(spec, (; z, k=2))
         @test column.text == src.text
         @test column.dims == (3,)
         result = RK.prepare(spec)(z, 2)
         @test result == z[:,2]
+        @test evaluate(column, (; z, k=2)) == result
         @test result isa Vector{Float64} && !Base.mightalias(result, z)
         @test_throws "column index outside" RK.flatppl_source(spec, (; z, k=0))
         @test_throws "column index outside" RK.flatppl_source(spec, (; z, k=3))
@@ -726,11 +771,14 @@ end
     @test src.text == RK.flatppl_source(guarded, (x=1000.0,)).text
     @test isnan(RK.prepare(guarded)(1000.0))
     @test RK.prepare(guarded)(-2.0) == exp(-2.0)
+    @test isnan(evaluate(src, (x=1000.0,)))
+    @test evaluate(src, (x=-2.0,)) == exp(-2.0)
 end
 
 end
 
 module FlatPPLScopedTests
+using ..FlatPPLValues: evaluate
 
 import ReactiveKernels as RK
 import ReactiveKernelsFlatPPL
@@ -801,14 +849,14 @@ end
 
 @testset "Inlined calls keep their local names and argument checks" begin
     src = RK.flatppl_source(twice, (m=0.25, center=0.75))
-    @test src.text == "kernel(port1, port2) = (((tanh(port1) - port2) * (tanh(port1) - port2)) + ((port1 - port2) * (port1 - port2)))"
     @test RK.prepare(twice)(0.25, 0.75) ≈ (tanh(0.25) - 0.75)^2 + 0.25
+    @test evaluate(src, (m=0.25, center=0.75)) ≈ (tanh(0.25) - 0.75)^2 + 0.25
     for n in (1, 23)
         xs = sin.(1:n)
         centers = cos.(1:n)
         program = RK.flatppl_source(distances, (; xs, centers))
-        @test program.text == "kernel(port1, port2) = sum(((port1 .- port2) .* (port1 .- port2)))"
         @test RK.prepare(distances)(xs, centers) ≈ sum(abs2, xs .- centers)
+        @test evaluate(program, (; xs, centers)) ≈ sum(abs2, xs .- centers)
         @test_throws "authored argument x" RK.flatppl_source(distances, (xs=ones(Int,n), centers=centers))
     end
     data = (x=0.25, m=0.25, s=0.75)
@@ -817,9 +865,11 @@ end
     @test occursin("log(port3)", guarded.text)
     @test RK.flatppl_source(score, (x=1.0, m=0.2, s=2.0)).text == guarded.text
     @test RK.prepare(score)(values(data)...) ≈ -0.5 * log(2π) - log(0.75)
+    @test evaluate(guarded, data) ≈ -0.5 * log(2π) - log(0.75)
     @test RK.prepare(deferred)(-1.0, -1.0) == 0.0
     src = RK.flatppl_source(deferred, (x=-1.0, y=-1.0))
     @test occursin("log(ifelse(", src.text)
+    @test evaluate(src, (x=-1.0, y=-1.0)) == 0.0
     @test src.text == RK.flatppl_source(deferred, (x=2.0, y=-1.0)).text
 end
 
@@ -840,6 +890,7 @@ end
         @test src.text == "kernel(port1, port2, port3, port4) = (port1[port2, :] .* port3[port4, :])"
         @test src.dims == (len, k)
         @test RK.prepare(pair_rows)(A, ga, B, gb) == [A[i,:] .* B[j,:] for (i,j) in zip(ga,gb)]
+        @test evaluate(src, data) == A[ga, :] .* B[gb, :]
         @test_throws "row index outside" RK.flatppl_source(pair_rows, (; data..., gb=fill(n+1,len)))
         @test_throws "row index outside" RK.flatppl_source(pair_rows, (; data..., ga=zeros(Int,len)))
         @test_throws "unequal selected row axes" RK.flatppl_source(pair_rows, (; data..., B=ones(n,k+1)))
@@ -865,15 +916,18 @@ end
         data = (; A, ga, B, gb, width, nrows, j)
         matrix = RK.flatppl_source(assembled, data; want=:M)
         @test matrix.dims == (nrows, width)
+        @test evaluate(matrix, data) == A[ga, :] .* B[gb, :]
         @test endswith(matrix.text, "= (port1[port2, :] .* port3[port4, :])")
         src = RK.flatppl_source(assembled, data; want=:col)
         @test src.dims == (nrows,)
-        @test src.text == "kernel(port1, port2, port3, port4, port5, port6, port7) = (port1[port2, :] .* port3[port4, :])[:, port7]"
+        @test endswith(src.text, "[:, port7]")
         @test RK.prepare(assembled; want=:col)(values(data)...) == A[ga,j] .* B[gb,j]
+        @test evaluate(src, data) == A[ga,j] .* B[gb,j]
         copied = RK.flatppl_source(assembled, data; want=:copied)
         @test copied.text == src.text
         @test copied.dims == (nrows,)
         @test RK.prepare(assembled; want=:copied)(values(data)...) == A[ga,j] .* B[gb,j]
+        @test evaluate(copied, data) == A[ga,j] .* B[gb,j]
         @test_throws "column index outside" RK.flatppl_source(
             assembled, (; data..., j=width+1); want=:copied)
         emit(d) = RK.flatppl_source(assembled, d; want=:col)
@@ -889,6 +943,7 @@ end
 end
 
 module FlatPPLCellTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -903,12 +958,12 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(ranges), args) =
 ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(block), args) =
     ReactiveKernelsFlatPPL._FlatPPL.cell_vector(args...)
 
-@kernel cells(z, offsets, dims, pick, ord, g, t, y, s) = begin
+@kernel cells(z, offsets, dims, pick, g, t, y, s) = begin
     blocks = ranges(offsets)
     views = plate(pick) do j
         block(view(z, blocks[j]), dims[j])
     end
-    means = plate(ord, views) do i, u
+    means = plate(collect(eachindex(t)), views) do i, u
         u[vec(g)[i]] .+ vec(t)[i]
     end
     sums = plate(means, y, s) do m, w, scale
@@ -943,6 +998,7 @@ end
     @test endswith(src.text, "(port2[port3 .+ 1] .- port2[port3])")
     @test src.dims == (4,)
     @test RK.prepare(widths; want=:y)(values(d)...) == [3,0,2,3]
+    @test evaluate(src, d) == [3,0,2,3]
     @test RK.flatppl_source(widths, (; d..., pick=[1]); want=:y).text == src.text
 end
 
@@ -954,29 +1010,30 @@ end
           (values=[0, 4, 0, 0], starts=[2, 1, 0, 2], ends=[1, 3, 4], cells=[1, 2, 2, 3])
 
     data = (; z=collect(1.0:5.0), offsets=[0, 2, 5], dims=[(2,), (3,)],
-            pick=[2, 1], ord=[1, 2], g=[[3, 1, 3], [2]], t=[[0.5, 0.1, 0.2], [0.3]],
+            pick=[2, 1], g=[[3, 1, 3], [2]], t=[[0.5, 0.1, 0.2], [0.3]],
             y=[[1.0, 2.0, 3.0], [1.0]], s=[1.0, 2.0])
     emit(d) = RK.flatppl_source(cells, d; want=:total)
     mu = RK.flatppl_source(cells, data; want=:means)
     @test mu.dims == (4,)
-    @test endswith(mu.text, "(port1[port2[port4[port6.cells]] .+ port6.values] .+ port7.values)")
+    @test endswith(mu.text, "(port1[port2[port4[port5.cells]] .+ port5.values] .+ port6.values)")
     src = emit(data)
     @test src.dims == ()
     @test count("scan(", src.text) == 1
-    @test occursin("port9[port6.cells]", src.text)
+    @test occursin("port8[port5.cells]", src.text)
     @test isempty(src.constants)
     expected = (5.5-1.0)^2 + (3.1-2.0)^2 + (5.2-3.0)^2 + ((2.3-1.0)/2.0)^2
     @test RK.prepare(RK.plan(cells; want=:total))(values(data)...) ≈ expected
+    parts = map(RK.flatppl_segments, (; data.g, data.t, data.y))
+    @test evaluate(src, (; data..., parts...)) ≈ expected
 
     for n in (1, 17)
         g = [fill(1, i) for i in 1:n]
-        ord = collect(1:n)
-        repeated = (; data..., g, ord, pick=ones(Int, n), s=ones(n),
-                    t=[zeros(i) for i in ord], y=[ones(i) for i in ord])
+        repeated = (; data..., g, pick=ones(Int, n), s=ones(n),
+                    t=[zeros(i) for i in 1:n], y=[ones(i) for i in 1:n])
         @test emit(repeated).text == src.text
         other = RK.flatppl_source(cells, repeated; want=:means)
         @test other.text == mu.text
-        @test other.dims == (sum(ord),)
+        @test other.dims == (sum(1:n),)
     end
 
     # The third local element of the first block would spill into the
@@ -991,7 +1048,6 @@ end
     @test_throws "packed block length" emit((; data..., offsets=[0, 2, 4]))
     @test_throws "outside block table" emit((; data..., pick=[3, 1]))
     @test_throws "block shape mismatch" emit((; data..., dims=[(3,), (2,)]))
-    @test_throws "needs cell order" emit((; data..., ord=[2, 1]))
     @test_throws "unaligned ragged inputs" emit((; data..., t=[ones(2), ones(2)]))
     @test_throws "unaligned ragged inputs" emit((; data..., y=[ones(2), ones(2)]))
     @test_throws "unequal vector lengths" emit((; data..., s=[1.0]))
@@ -1003,7 +1059,6 @@ end
 end
 
 import SpecialFunctions, LogExpFunctions, LinearAlgebra
-include("flatppl_target.jl")
 
 @kernel passed(z::Vector{Float64}, sigma::Real, t::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
     means = plate(z, t) do a, ti
@@ -1150,6 +1205,7 @@ end
 end
 
 module FlatPPLPredictorTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -1176,6 +1232,7 @@ end
     args = (; a=0.25, b=2.0, labels=["first"])
     p = RK.plan(derived; want=:y)
     @test RK.prepare(p)(args.a, args.b, args.labels) == exp(args.a)
+    @test evaluate(RK.flatppl_source(p, args), args) == exp(args.a)
     @test RK.flatppl_source(p, args).inputs == [:a]
     @test_throws "requires Float64" RK.flatppl_source(p, (; args..., a=[0.25]))
     @test_throws "requires Float64" RK.flatppl_source(p, (; args..., b=2))
@@ -1224,6 +1281,7 @@ shift(x) = Base.literal_pow(other, x, Val(2))
         @test occursin("arg2 * arg2", f.text)
         @test isempty(f.constants)
         @test RK.prepare(spec; want=:y)(0.75,-0.25) == 0.78125
+        @test evaluate(f, (mu=0.75, sigma=-0.25)) == 0.78125
     end
     @test_throws ArgumentError RK.flatppl_source(shifted, (a=0.25,); want=:y)
     @test_throws ArgumentError RK.flatppl_source(cubed, (a=0.25,); want=:y)
@@ -1232,8 +1290,10 @@ shift(x) = Base.literal_pow(other, x, Val(2))
     f = RK.flatppl_source(eager, args; want=:z)
     @test f.text == RK.flatppl_source(eager, (; args..., flag=false); want=:z).text
     @test endswith(f.text, "ifelse(port1, port2, port3)")
+    @test evaluate(f, args) == -1.0
     guarded = RK.flatppl_source(deferred, (; args..., flag=false); want=:z)
     @test endswith(guarded.text, "ifelse(port1, log(ifelse(port1, port2, 1.0)), port3)")
+    @test evaluate(guarded, (; args..., flag=false)) == 0.4
 end
 
 ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i=1:length(offsets)-1]
@@ -1283,6 +1343,7 @@ end
     @test endswith(f.text, "port1[port2[port4] .+ 1]")
     @test scale((; s..., pick=[2,2])).text == f.text
     @test RK.prepare(scales; want=:y)(s.s, s.offsets, s.dims, [2,2], t) == [2.0,2.0]
+    @test evaluate(f, (; s..., pick=[2,2])) == [2.0, 2.0]
     @test_throws "scalar block length" scale((; s..., offsets=[0,2,2]))
     @test_throws "scalar block length" scale((; s..., offsets=[0,0,2]))
     @test_throws "outside block table" scale((; s..., dims=[()]))
@@ -1293,16 +1354,19 @@ end
     @test pred.dims == (5,)
     @test occursin("port1[port3[port7[port9.cells]] .+ port9.values]", pred.text)
     @test occursin("exp.(port2[port4[port8[port9.cells]] .+ port9.values])", pred.text)
-    @test RK.prepare(product; want=:y)(values(m)...) ==
-        [m.a[2 .+ m.g[1]] .* exp.(m.b[m.g[1]]) .+ t[1],
-         m.a[m.g[2]] .* exp.(m.b[4 .+ m.g[2]]) .+ t[2]]
+    expected = [m.a[2 .+ m.g[1]] .* exp.(m.b[m.g[1]]) .+ t[1],
+                m.a[m.g[2]] .* exp.(m.b[4 .+ m.g[2]]) .+ t[2]]
+    @test RK.prepare(product; want=:y)(values(m)...) == expected
+    inputs = (; m..., g=RK.flatppl_segments(m.g), t=RK.flatppl_segments(t))
+    @test evaluate(pred, inputs) == reduce(vcat, expected)
     @test_throws "unequal local block widths" emit((; m..., ib=[2,1]))
     @test_throws "outside local block" emit((; m..., g=[m.g[1],[1,3]]))
     select(rows) = RK.flatppl_source(selected, (; m..., rows); want=:y)
     @test select([1,2]).dims == pred.dims
-    @test_throws "needs cell order" select([2,1])
-    @test_throws "needs cell order" select([1,1])
-    @test_throws "needs cell order" select([1])
+    @test select([2,1]).dims == pred.dims
+    @test select([2,1]).text == select([1,2]).text
+    @test_throws "take each of them once" select([1,1])
+    @test_throws "take each of them once" select([1])
     for k in (3,17)
         @test scale((; s..., pick=fill(2,k), t=fill(t[1],k))).text == f.text
         other = (; m..., ia=fill(2,k), ib=fill(1,k),
@@ -1315,6 +1379,7 @@ end
 end
 
 module FlatPPLDimensionTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -1323,6 +1388,7 @@ using ReactiveKernels: @kernel
 @kernel scaled(a, b, M) = y = a * (b * sqrt(2pi)) ^ (size(M, 2) / 2)
 @kernel greek(a, b, M) = y = a * (b * sqrt(2π)) ^ (size(M, 2) / 2)
 @kernel extent(M, d) = y = size(M, d)
+@kernel trailing(M) = y = size(M, 2) + 10 * size(M, 3)
 @kernel power(x, y) = z = x^y
 @kernel first_value(a, b) = y = ifelse(true, a, b)
 @kernel second_value(a, b) = y = ifelse(false, a, b)
@@ -1352,6 +1418,7 @@ end
         for x in ([4], [2, 1, 2], [1.0, 3.0], ones(5, 2))
             @test f(x, 0.25) == size(x, 1) + 0.25
             src = RK.flatppl_source(k, (; x, offset=0.25); want=:y)
+            @test evaluate(src, (; x, offset=0.25)) == size(x, 1) + 0.25
             @test src.text == "kernel(port1, port2) = (sizeof(port1)[1] + port2)"
         end
     end
@@ -1364,6 +1431,7 @@ end
         @test f(x, idx) == exp.(x[idx])
         src = RK.flatppl_source(k, (; x, idx); want=:y)
         @test src.dims == (length(idx),)
+        @test evaluate(src, (; x, idx)) == exp.(x[idx])
         @test src.text == "kernel(port1, port2) = exp.(port1[port2])"
     end
     @test_throws "index outside" RK.flatppl_source(k, (; x=[0.1], idx=[2]); want=:y)
@@ -1378,7 +1446,12 @@ end
         for d in (0, 2, 1.0, [1])
             @test_throws "vector dimension" RK.flatppl_source(extent, (; M, d); want=:y)
         end
+        # The source can name such an axis: its length is one for every binding.
+        @test RK.flatppl_source(trailing, (; M); want=:y).text == "kernel(port1) = (1 + (10 * 1))"
+        @test RK.prepare(trailing; want=:y)(M) == 11
+        @test evaluate(RK.flatppl_source(trailing, (; M); want=:y), (; M)) == 11
     end
+    @test RK.flatppl_source(trailing, (; M=ones(2, 4)); want=:y).text == "kernel(port1) = (sizeof(port1)[2] + (10 * 1))"
 end
 
 @testset "Matrix axes remain in the exponent" begin
@@ -1394,10 +1467,12 @@ end
         M = ones(m,n)
         @test source(scaled, (; args..., M)).text == s.text
         @test f(args.a, args.b, M) == args.a * (args.b * sqrt(2π)) ^ (n / 2)
+        @test evaluate(s, (; args..., M)) == args.a * (args.b * sqrt(2π)) ^ (n / 2)
         for d in (1, 2)
             result = source(extent, (; M, d))
             @test endswith(result.text, "sizeof(port1)[port2]")
             @test result.dims == ()
+            @test evaluate(result, (; M, d)) == size(M, d)
         end
     end
     for d in (0, -1, 3, 1.0, [1])
@@ -1412,6 +1487,7 @@ end
     @test isempty(local_pi.constants)
     @test endswith(local_pi.text, "(port1 * sqrt((2 * port2)))")
     @test RK.prepare(local_factor; want=:y)(0.3, 3.0) == 0.3 * sqrt(6.0)
+    @test evaluate(local_pi, (a=0.3, pi=3.0)) == 0.3 * sqrt(6.0)
     @test endswith(RK.flatppl_source(power, (; x=1.2, y=0.5); want=:z).text,
                    "(port1 ^ port2)")
 end
@@ -1422,12 +1498,14 @@ end
         @test isempty(val.constants)
         @test endswith(val.text, "ifelse($flag, port1, port2)")
         @test RK.prepare(spec; want=:y)(0.1,0.8) == (flag ? 0.1 : 0.8)
+        @test evaluate(val, (a=0.1, b=0.8)) == (flag ? 0.1 : 0.8)
     end
 end
 
 end
 
 module FlatPPLBroadcastSquareTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -1457,6 +1535,7 @@ emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:predict)
     @test endswith(s.text, "(port1 .* port1)")
     @test endswith(emit(squares, (; x=-0.5)).text, "(port1 * port1)")
     @test RK.prepare(squares; want=:y)(x) == x .* x
+    @test evaluate(s, (; x)) == x .* x
     data = (; se=x, sigma=[0.0, -0.5, 0.25])
     f = emit(scale, data)
     @test f.inputs == [:se, :sigma]
@@ -1471,6 +1550,7 @@ emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:predict)
         @test current.text == f.text
         @test current.dims == (n,)
         @test native(se, sigma) == sqrt.(se .^ 2 .+ sigma .^ 2)
+        @test evaluate(current, (; se, sigma)) == sqrt.(se .^ 2 .+ sigma .^ 2)
     end
     # The multiplication is valid only for a real square with Base.^.
     @test_throws ArgumentError emit(different, (; x))
@@ -1487,10 +1567,12 @@ end
         @test f.text == "predict(port1) = port1"
         @test f.dims == size(x)
         @test isequal(RK.prepare(spec; want=:y)(x), x)
+        @test isequal(evaluate(f, (; x)), x)
     end
     # An integer converts to a real. Deferred calls must stay guarded.
     @test emit(as_float, (; x=1)).text == "predict(port1) = (1.0 * port1)"
     @test RK.prepare(as_float; want=:y)(1) === 1.0
+    @test evaluate(emit(as_float, (; x=1)), (; x=1)) === 1.0
     tails = emit(guarded, (; x=-1000.0))
     @test count("exp(ifelse(", tails.text) == 2
     @test tails.text == emit(guarded, (; x=1000.0)).text
@@ -1499,6 +1581,7 @@ end
 end
 
 module FlatPPLRowSumTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -1562,6 +1645,7 @@ emit(spec, data) = RK.flatppl_source(spec, data; want=:y, name=:predict)
         @test endswith(src.text, spec === counts ?
             "ifelse.($port.starts[$port.ends] .== 2, 0, $widths)" : widths)
         @test RK.prepare(spec; want=:y)(values(data)...) == [3,1,2]
+        @test evaluate(src, (; data..., groups=RK.flatppl_segments(groups))) == [3,1,2]
         @test emit(spec, (; data..., groups=fill([1,1], 500))).text == src.text
     end
     @test_throws "outside shared vector" emit(gathered_counts, (; z, groups=[[3]]))
@@ -1574,6 +1658,7 @@ emit(spec, data) = RK.flatppl_source(spec, data; want=:y, name=:predict)
         @test src.dims == (5,)
         @test occursin("ifelse.(port1.starts[port1.ends] .== 2, 0,", src.text)
         @test RK.prepare(spec; want=:y)(reals) == [0,1,2,0,0]
+        @test evaluate(src, (groups=packed,)) == [0,1,2,0,0]
         @test emit(spec, (groups=[Float64[]],)).text == src.text
         @test emit(spec, (groups=[ones(501)],)).text == src.text
     end
@@ -1586,6 +1671,8 @@ end
     @test occursin("colstack(splitblocks(", m.text)
     @test RK.prepare(sums)(A) == reshape([3.0,2.0,4.0], 3, 1)
     @test RK.prepare(rows)(A) == [3.0,2.0,4.0]
+    @test evaluate(m, (; A)) == sum(A; dims=2)
+    @test evaluate(v, (; A)) == vec(sum(A; dims=2))
     @test occursin("((port2 * port2) .* (port1 * ones(sizeof(port1)[2])))",
                    emit(scaled, (; A, rho=.3)).text)
     for (n,k) in ((1,1), (4,1), (1,9), (17,5), (7,901))
@@ -1595,7 +1682,14 @@ end
         @test emit(rows, data).text == v.text
         @test emit(rows, data).dims == (n,)
     end
-    @test_throws ArgumentError emit(cols, (; A))
+    # The sums of the columns are one row.
+    c = emit(cols, (; A))
+    @test c.dims == size(RK.prepare(cols)(A)) == (1, 2)
+    @test evaluate(c, (; A)) == sum(A; dims=1)
+    for (n,k) in ((1,1), (4,1), (1,9), (17,5))
+        @test emit(cols, (A=ones(n,k),)).text == c.text
+        @test emit(cols, (A=ones(n,k),)).dims == (1,k)
+    end
     @test_throws ArgumentError emit(other_axis, (; A, d=2))
     @test_throws ArgumentError emit(with_init, (; A))
     @test_throws ArgumentError emit(rows, (A=ones(4),))
@@ -1605,18 +1699,22 @@ end
 @testset "Real addition in argument order" begin
     data = (; a=1e16, b=-1e16, c=1.0, d=2.0)
     @test RK.prepare(several)(values(data)...) == 3.0
+    @test evaluate(emit(several, data), data) == 3.0
     @test endswith(emit(several, data).text, "(((port1 + port2) + port3) + port4)")
     for n in (1, 12, 901)
         a,b,c = ones(n), zeros(n), fill(2.0, n)
         x = emit(together, (; a,b,c,d=.75))
         @test endswith(x.text, "(((port1 .+ port2) .+ port3) .+ port4)")
         @test x.dims == (n,)
+        @test evaluate(x, (; a,b,c,d=.75)) == fill(3.75, n)
         @test endswith(emit(add_cells, (; a,b,c)).text, "((port1 .+ port2) .+ port3)")
     end
     @test_throws "unequal vector lengths" emit(together, (a=ones(2), b=1., c=ones(3), d=.2))
     # Each addition promotes an integer beside a real, as in Julia.
     @test emit(several, (; data..., c=1)).text == emit(several, data).text
     @test RK.prepare(several)(1e16, -1e16, 1, 2.0) === 3.0
+    mixed = (; data..., c=1)
+    @test evaluate(emit(several, mixed), mixed) === 3.0
 end
 
 @testset "Cells gather from a shared real vector" begin
@@ -1624,8 +1722,6 @@ end
     groups = [[2,4],[1],[3,5,6]]
     src = emit(picked, (; z,groups))
     @test src.text == "predict(port1, port2) = port1[port2.values]"
-    @test emit(by_order, (; z,groups,ord=[1,2,3])).text ==
-          "predict(port1, port2, port3) = port1[port2.values]"
     sums = emit(totals, (; z,groups))
     @test count("scan(", sums.text) == 1
     @test occursin("values = port1[port2.values]", sums.text)
@@ -1636,11 +1732,20 @@ end
         @test emit(totals, d).text == sums.text
         @test emit(totals, d).dims == (length(g),)
         @test RK.prepare(totals)(z,g) ≈ [sum(z[idx]) for idx in g]
+        packed = (; z, groups=RK.flatppl_segments(g))
+        @test evaluate(src, packed) == z[reduce(vcat, g)]
+        @test evaluate(sums, packed) ≈ [sum(z[idx]) for idx in g]
     end
     for g in ([[1],[0,2]], [[7],[1]], [[1],Int[]])
         @test_throws ArgumentError emit(picked, (; z,groups=g))
     end
-    @test_throws "ragged gather needs cell order" emit(by_order, (; z,groups,ord=[2,1,3]))
+    # One text for every order, also for the one that changes nothing.
+    ordered = emit(by_order, (; z,groups,ord=[2,1,3]))
+    @test ordered.dims == (6,)
+    for ord in ([3,1,2], [1,2,3])
+        @test emit(by_order, (; z,groups,ord)).text == ordered.text
+    end
+    @test_throws "take each of them once" emit(by_order, (; z,groups,ord=[2,1,1]))
     @test_throws ArgumentError emit(picked, (; z=1.0, groups))
     @test_throws ArgumentError emit(picked, (; z=[1,2,3,4,5,6], groups))
 end
@@ -1652,6 +1757,8 @@ module FlatPPLCellBroadcastTests
 using Test
 import ReactiveKernels as RK
 using ReactiveKernels: @kernel, plate
+
+using ..FlatPPLValues: evaluate
 
 @kernel literal(z, x, groups) = begin
     y = plate(z, groups) do u, g
@@ -1714,18 +1821,28 @@ emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
         f = emit(weighted, inputs)
         @test f.text == flat.text
         @test f.dims == (sum(length, g),)
-        @test emit(totals, inputs).text == summed.text
-        @test emit(totals, inputs).dims == (length(g),)
+        total = emit(totals, inputs)
+        @test total.text == summed.text
+        @test total.dims == (length(g),)
         @test emit(alternate, (; inputs..., w=a)).text == rev.text
         expected = [exp(a[i]) .+ 0.25 .* x[g[i]] for i in eachindex(g)]
         @test RK.prepare(weighted; want=:y)(values(inputs)...) == expected
         @test RK.prepare(totals; want=:y)(values(inputs)...) ≈ sum.(expected)
+        packed = (; inputs..., groups=RK.flatppl_segments(g))
+        @test evaluate(f, packed) ≈ reduce(vcat, expected)
+        @test evaluate(total, packed) ≈ sum.(expected)
     end
     @test_throws "unaligned ragged inputs" emit(unaligned, (; x, groups, v=[zeros(1),zeros(2),zeros(3)]))
     @test_throws "different cell layouts" emit(paired, (; x, groups, other=reverse(groups)))
     @test_throws "lazy branch" emit(guarded, (; x, groups, w=-1.0))
     @test_throws ArgumentError emit(weighted, (; d..., w=z))
-    @test_throws ArgumentError emit(weighted, (; d..., w=1))
+    # An integer that all cells share scales their entries as Julia does.
+    for w in (1, -2, 0), g in (groups, [[4,4,2],[6]])
+        inputs = (; z=z[1:length(g)], x, groups=g, w)
+        packed = (; inputs..., groups=RK.flatppl_segments(g))
+        @test evaluate(emit(weighted, inputs), packed) ≈ reduce(vcat, RK.prepare(weighted; want=:y)(values(inputs)...))
+        @test evaluate(emit(totals, inputs), packed) ≈ RK.prepare(totals; want=:y)(values(inputs)...)
+    end
     @test_throws ArgumentError emit(weighted, (; d..., z=[1.,2.]))
     @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],Int[],[1]]))
     @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],[7],[1]]))
@@ -1734,6 +1851,7 @@ end
 end
 
 module FlatPPLIndexedColumnTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -1773,12 +1891,14 @@ emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
     @test endswith(f.text, "(port1 .* port2[1])[:, 1][port3]")
     @test f.dims == (6,)
     @test RK.prepare(scaled; want=:y)(values(args)...) == A[rows,1] .* 0.7
+    @test evaluate(f, args) == A[rows,1] .* 0.7
     @test emit(scaled, (; args..., rows=repeat(rows,100))).text == f.text
     for spec in (chosen, explicit, byrow)
         src = emit(spec, (; A, rows, k=2))
         @test endswith(src.text, "port1[:, port3][port2]")
         @test src.dims == (6,)
         @test RK.prepare(spec; want=:y)(A,rows,2) == A[rows,2]
+        @test evaluate(src, (; A, rows, k=2)) == A[rows,2]
         @test emit(spec, (; A=ones(7,3), rows=[7], k=1)).text == src.text
         for bad in ([0,1],[4,2])
             @test_throws "index outside" emit(spec, (; A, rows=bad, k=1))
@@ -1800,6 +1920,7 @@ end
         @test endswith(src.text, "port1[port2, :][port3]")
         @test src.dims == size(k)
         @test RK.prepare(spec; want=:y)(A, 2, k) == A[2,k]
+        @test evaluate(src, (; A, rows=2, k)) == A[2,k]
         for g in ([1], repeat(k, 100))
             other = emit(spec, (A=ones(3,5), rows=1, k=g))
             @test other.text == src.text
@@ -1815,22 +1936,24 @@ end
     d = (x=vec(A), m=2, n=3, g=k)
     @test endswith(emit(packed_row, d).text, "colstack(splitblocks(port1, port2))[2, :][port4]")
     @test RK.prepare(packed_row)(values(d)...) == A[2,k]
+    @test evaluate(emit(packed_row, d), d) == A[2,k]
 end
 
 @testset "Unary plus on a mapped real preserves each value" begin
     for x in ([-0.0], [-0.5, 0.4], ones(501))
         src = emit(endpoint, (; x))
-        @test src.text == "predict(port1) = port1"
         @test src.dims == size(x)
         @test isequal(RK.prepare(endpoint; want=:y)(x), x)
+        @test isequal(evaluate(src, (; x)), x)
     end
-    @test emit(unary, (x=2.0,)).text == "predict(port1) = port1"
+    @test evaluate(emit(unary, (x=2.0,)), (x=2.0,)) == 2.0
     @test_throws ArgumentError emit(unary, (x=true,))
 end
 
 end
 
 module FlatPPLVectorLiteralTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -1876,6 +1999,7 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:f)
             @test src.constants == typed.constants
             expected = [1.0; 0.5 .* sqrt.(d.phi .* d.r ./ [d.v1, d.v2])]
             @test RK.prepare(spec; want=:y)(values(d)...) == expected
+            @test evaluate(src, d) == expected
         end
         @test_throws "index outside" emit(spec, (; args..., phi=[1.0]))
     end
@@ -1900,6 +2024,7 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:f)
     @test rows.text == "f_cell1(arg1) = [arg1, arg1]\nf(port1) = joinblocks(broadcast(f_cell1, port1))"
     @test rows.dims == (4,)
     @test reduce(vcat, RK.prepare(perrow; want=:y)([1.0,2.0])) == [1.0,1.0,2.0,2.0]
+    @test evaluate(rows, (z=[1.0,2.0],)) == [1.0,1.0,2.0,2.0]
 end
 
 @testset "A cumulative sum keeps the operand's axis" begin
@@ -1909,11 +2034,13 @@ end
         @test src.text == "f(port1) = cumsum(port1)"
         @test src.dims == size(x)
         @test RK.prepare(prefix)(x) == cumsum(x)
+        @test evaluate(src, (; x)) == cumsum(x)
         g = [length(x)+1,1,2,2]
         cut = emit(selected_prefix, (; x, g))
         @test endswith(cut.text, "cumsum(cat([bound.f_c1], port1))[port2]")
         @test cut.dims == size(g)
         @test RK.prepare(selected_prefix)(x, g) == cumsum([0.0; x])[g]
+        @test evaluate(cut, (; x, g)) == cumsum([0.0; x])[g]
         @test_throws "index outside" emit(selected_prefix, (; x, g=[length(x)+2]))
     end
 end
@@ -1921,6 +2048,7 @@ end
 end
 
 module FlatPPLScanRecordTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2014,6 +2142,7 @@ emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:path)
             push!(expected, g)
         end
         @test prepare_g(x, phi) ≈ expected
+        @test evaluate(path, (; z=x, phi)) ≈ expected
     end
     @test_throws ArgumentError emit(trajectory, (; z=z[1:2], phi=0.4))
 
@@ -2026,13 +2155,19 @@ emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:path)
     @test occursin("cat([port3], scan(", seeded.text)
     @test endswith(seeded.text, ".v2)")
     @test seeded.dims == (length(z) + 1,)
-    @test RK.prepare(projected; want=:y)(values(args)...) ≈
-          [args.b; args.b .- cumsum(args.a .+ cumsum(z))]
+    expected = [args.b; args.b .- cumsum(args.a .+ cumsum(z))]
+    @test RK.prepare(projected; want=:y)(values(args)...) ≈ expected
+    @test evaluate(seeded, args) ≈ expected
     @test endswith(emit(scalar, args).text, ".v2")
-    @test_throws "not a carried value" emit(different, args)
+    # An output that the carry does not hold becomes one more field of it.
+    apart = emit(different, args)
+    @test endswith(apart.text, ".value")
+    expected = cumsum(args.a .+ cumsum(z)) .* -1 .- args.b .+ args.a .+ cumsum(z)
+    @test RK.prepare(different; want=:y)(values(args)...) ≈ expected
+    @test evaluate(apart, args) ≈ expected
     @test_throws "changed scan fields" emit(renamed, args)
-    @test_throws "real scalar fields" emit(scalar, (; args..., b=1))
-    @test_throws "real scalar fields" emit(scalar, (; args..., a=[1.0]))
+    @test_throws "fields that are real numbers" emit(scalar, (; args..., b=1))
+    @test_throws ArgumentError emit(scalar, (; args..., a=[1.0]))
     @test_throws "empty input" emit(scalar, (; args..., z=Float64[]))
     @test endswith(emit(single, (; z, a=0.4)).text, "scan(path_step1, port2, port1)")
 end
@@ -2040,6 +2175,7 @@ end
 end
 
 module FlatPPLBranchTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2124,6 +2260,9 @@ emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
     @test d(0.0, 0.5) == -log(0.5)
     @test d(2.0, 0.5) == -log(0.5) - 4.0
     src = emit(density, (x=-1.0, s=0.5))
+    for x in (-1.0, 0.0, 2.0)
+        @test evaluate(src, (; x, s=0.5)) == d(x, 0.5)
+    end
     @test isempty(src.constants) # Infinity is a target value, never a JSON field.
     @test occursin("ifelse(((port1 <= 0) && !(0 <= port1)), (-inf),", src.text)
     @test occursin(" / ifelse(", src.text)
@@ -2133,6 +2272,8 @@ emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
     @test u(0.0, 1.0, -1.0) == -Inf
     @test u(0.0, 0.0, 1.0) == 0.0
     bounded = emit(uniform, (x=0.0, a=1.0, b=-1.0))
+    @test evaluate(bounded, (x=0.0, a=1.0, b=-1.0)) == -Inf
+    @test evaluate(bounded, (x=0.0, a=0.0, b=1.0)) == 0.0
     @test occursin("log(ifelse(", bounded.text)
     @test bounded.text == emit(uniform, (x=0.0, a=0.0, b=1.0)).text
 
@@ -2140,6 +2281,7 @@ emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
     @test RK.prepare(nested; want=:y)(xs, 0.0) == [-Inf, -Inf, 0.0, log(4.0)]
     cells = emit(nested, (x=xs, s=0.0))
     @test cells.dims == (4,)
+    @test evaluate(cells, (x=xs, s=0.0)) == [-Inf, -Inf, 0.0, log(4.0)]
     @test count("log.(ifelse.(", cells.text) == 2
     @test occursin(".&&", cells.text)
     @test occursin("./ ifelse.(", cells.text)
@@ -2149,11 +2291,14 @@ emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
         @test other.dims == size(data)
     end
     @test RK.prepare(shortcircuit)(-1.0, 0.5) == 0.5
+    args = (x=-1.0, s=0.5)
+    @test evaluate(emit(shortcircuit, args), args) == 0.5
     @test occursin("log(ifelse(", emit(shortcircuit, (x=-1.0, s=0.5)).text)
     # Both slopes are 1 at the join. Keep the false
     # arm's derivative even where its protected log input equals 1.
     @test RK.prepare(joined)(1.0) == 0.0
     tie = emit(joined, (x=1.0,))
+    @test evaluate(tie, (x=1.0,)) == 0.0
     @test occursin("(port1 <= bound.kernel_c1) && !(bound.kernel_c1 <= port1)", tie.text)
     @test tie.text == emit(joined, (x=-2.0,)).text
 end
@@ -2161,12 +2306,16 @@ end
 @testset "Arithmetic cannot make an invalid read or an effect safe" begin
     # CONTRIBUTING.md, Lazy branches. FlatPPL ifelse evaluates both operands.
     @test RK.prepare(invalid_read)([2.0], 0) == -Inf
+    read = (x=[2.0], i=0)
+    @test evaluate(emit(invalid_read, read), read) == -Inf
     @test_throws BoundsError RK.prepare(invalid_read)([2.0], 2)
     @test_throws "not proven inside 1:1" emit(invalid_read, (x=[2.0], i=2))
     @test RK.prepare(invalid_call)(false, 0.5) == 0.5
     # The bound flag settles whether the arm that throws would run, like a
     # bound index above. A real cannot, because the target has no exceptions.
     @test emit(invalid_call, (flag=false, x=0.5)).text == "kernel(port1, port2) = port2"
+    args = (flag=false, x=0.5)
+    @test evaluate(emit(invalid_call, args), args) == 0.5
     @test_throws "a check fails for these inputs" emit(invalid_call, (flag=true, x=0.5))
     @test_throws "FlatPPL has no exceptions" emit(failing_call, (; x=-0.5))
     @test_throws "lazy branch: unsupported call" emit(other_call, (flag=false, x=0.5))
@@ -2179,6 +2328,8 @@ end
     @test RK.prepare(observations; want=:y)(xs, ms, -1.0) == fill(-Inf, 3)
     src = emit(observations, (x=xs, m=ms, s=0.7))
     @test src.dims == (3,)
+    @test evaluate(src, (x=xs, m=ms, s=0.7)) ≈ normal.(xs, ms, 0.7)
+    @test evaluate(src, (x=xs, m=ms, s=-1.0)) == fill(-Inf, 3)
     # The logarithm and the division belong to the arm. Neither may see
     # the invalid scale that the guard excludes.
     @test !occursin("log(port3)", src.text)
@@ -2201,6 +2352,9 @@ end
     @test k(-2.0, 0.3, 0.5) == -Inf
     @test k(-2.0, 0.3, 0.0) ≈ normal(-2.0, 0.3, 1.0)
     nested = emit(two_kernels, (x=2.0, m=0.3, s=0.5))
+    for (x, s) in ((2.0, 0.5), (-2.0, 0.5), (-2.0, 0.0))
+        @test evaluate(nested, (; x, m=0.3, s)) ≈ k(x, 0.3, s)
+    end
     # Each logarithm of x reads the outer and the inner guard.
     @test !occursin("log(port1)", nested.text)
     # Julia rejects an integer when the arm runs. The target cannot throw
@@ -2228,11 +2382,14 @@ end
     # RK cannot protect log inside text that a package supplies.
     @test_throws "lazy branch: package translation" emit(translated_arm, (; x=-1.0))
     @test RK.prepare(literals; want=:y).((2.0, 0.5, -1.0)) == (5.0, 0.875, -1.0)
-    text = emit(literals, (; x=0.5)).text
+    lit = emit(literals, (; x=0.5))
+    @test map(x -> evaluate(lit, (; x)), (2.0, 0.5, -1.0)) == (5.0, 0.875, -1.0)
+    text = lit.text
     @test all(occursin(text), ("ifelse(", ", 2.0, ", "(1.0 - ", ", 4.0, "))
     # The bound on a log scale in the distribution kernels.
     @test RK.prepare(bounded; want=:y).((800.0, 2.0, -1.0)) == (1.0, 2 / log(floatmax()), 0.0)
     text = emit(bounded, (; x=2.0))
+    @test map(x -> evaluate(text, (; x)), (800.0, 2.0, -1.0)) == (1.0, 2 / log(floatmax()), 0.0)
     @test last.(text.constants) == [floatmax(), floatmax(), 0.0]
     @test !occursin("(port1, log", text.text)
     # A nested call takes its operand and the condition as arguments, so
@@ -2246,6 +2403,8 @@ end
         "kernel_sign1(x) = ifelse((x <= 0) && !(0 <= x), -1.0, " *
         "ifelse((0 <= x) && !(x <= 0), 1.0, x * 0.0))\n" *
         "kernel(port1) = kernel_sign1.(port1)"
+        xs = [-2.0, -0.0, 0.0, 0.5, NaN]
+        @test isequal(evaluate(emit(signs, (x=xs,)), (x=xs,)), sign.(xs))
     @test endswith(emit(signed, (; x=-2.0)).text, "port1, 1.0)))")
     # An integer input stays an integer beside a real, as outside of an arm.
     @test occursin("port2, 1) * ifelse(", emit(integer_arm, (x=0.5, k=2)).text)
@@ -2254,13 +2413,9 @@ end
 
 @testset "Locals of an arm stay inside it" begin
     F = ReactiveKernelsFlatPPL._FlatPPL
-    ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
-             active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
-             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}(),
-             literals=false, columns=false)
     x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
-    function read_arm(ex; context=ctx())
-        F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
+    function read_arm(ex)
+        F.expr!(F.Context(; name="k"), ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
     end
     zero_or(body) = Expr(:if, :(s > 0), body, 0.0)
     spelled = read_arm(zero_or(:(log(s) + x)))
@@ -2308,6 +2463,7 @@ end
 end
 
 module FlatPPLGuardedReadTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2371,6 +2527,8 @@ const outside = "is not proven inside"
     guard = "((0 <= port2) && !(port2 <= 0))"
     @test occursin("port1[ifelse($guard, port2, 1)]", read.text)
     @test native(scalar_read, (; x, i=0, fallback=0.7)) == 0.7
+    @test evaluate(read, (; x, i=0, fallback=0.7)) == 0.7
+    @test evaluate(read, (; x, i=2, fallback=0.7)) == log(2.0)
     # Neither the selected arm nor the length changes the source.
     for (n, i) in ((2, 0), (2, -5), (1, 0), (500, 499))
         @test emit(scalar_read, (; x=ones(n), i, fallback=0.7)).text == read.text
@@ -2381,8 +2539,12 @@ const outside = "is not proven inside"
     @test native(real_guard, (; x, a=-0.5, i=0)) == -0.5
     @test_throws outside emit(real_guard, (; x, a=-0.5, i=0))
     @test emit(real_guard, (; x, a=-0.5, i=1)).dims == ()
+    safe = (; x, a=-0.5, i=1)
+    @test evaluate(emit(real_guard, safe), safe) == -0.5
     # A second index is read under the same condition as the first.
     @test native(through, (; x, idx=[2, 9], i=1)) == 4.0
+    valid = (; x, idx=[2, 9], i=1)
+    @test evaluate(emit(through, valid), valid) == 4.0
     @test emit(through, (; x, idx=[2, 9], i=1)).text == emit(through, (; x, idx=[9], i=0)).text
     @test_throws outside emit(through, (; x, idx=[2, 9], i=2))
     @test emit(second_or_first, (; x)).text == emit(second_or_first, (; x=[1.0])).text
@@ -2397,6 +2559,7 @@ end
     end
     d = (x=[1.0, 2.0, 3.0], b=[0.5, 0.6], g=[0, 2, 7])
     @test native(by_group, d) == [1.0, 1.2, 3.0]
+    @test evaluate(emit(by_group, d), d) == [1.0, 1.2, 3.0]
     @test emit(by_group, d).text == emit(by_group, (x=[1.0], b=[0.5], g=[1])).text
     @test_throws outside emit(nested_read, d)
     @test emit(nested_read, (; d..., g=[0, 2, -7])).dims == (3,)
@@ -2404,10 +2567,14 @@ end
     # The column is shared by all cells, and is read only if one selects it.
     @test occursin("ifelse(lany(", emit(by_row, (; M, r=[0, 2], c=2)).text)
     @test native(by_row, (; M, r=[0, 0], c=7)) == [0.0, 0.0]
+    absent = (; M, r=[0, 0], c=7)
+    @test evaluate(emit(by_row, absent), absent) == [0.0, 0.0]
     @test emit(by_row, (; M, r=[0, 0], c=7)).text == emit(by_row, (; M, r=[0, 2], c=2)).text
     @test_throws outside emit(by_row, (; M, r=[0, 3], c=2))
     @test_throws outside emit(by_row, (; M, r=[0, 2], c=3))
     @test native(long_format, (R=[1.0, 2.0, 3.0, 4.0], P=2)) == [3.0, 1.0, 1.0, 3.0]
+    long = (R=[1.0, 2.0, 3.0, 4.0], P=2)
+    @test evaluate(emit(long_format, long), long) == [3.0, 1.0, 1.0, 3.0]
     @test emit(long_format, (R=ones(4), P=2)).text == emit(long_format, (R=ones(15), P=3)).text
     @test_throws outside emit(long_format, (R=ones(5), P=2))
 end
@@ -2417,12 +2584,15 @@ end
     @test_throws BoundsError native(chase, (xs=[1, 2, 3], next=[2, 9]))
     @test_throws "unverified index" emit(chase, (xs=[1, 2, 3], next=[2, 9]))
     @test native(count_up, (; xs=[7, 7, 7])) == [2, 3, 4]
+    d = (; xs=[7, 7, 7])
+    @test evaluate(emit(count_up, d), d) == [2, 3, 4]
     @test occursin("= (state + 1)", emit(count_up, (; xs=[7, 7, 7])).text)
 end
 
 end
 
 module FlatPPLPatchHistoryTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2532,6 +2702,7 @@ native(k, inputs) = RK.prepare(k; want=:y)(values(inputs)...)
         other = data(size...)
         @test native(coupled, other) ≈ coupled_loop(values(other)...)
         b = emit(coupled, other)
+        @test evaluate(b, other) ≈ coupled_loop(values(other)...)
         @test (b.text, b.constants) == (a.text, a.constants)
         @test b.dims == (size[1] * size[2],)
     end
@@ -2545,6 +2716,7 @@ end
     x, past = [1.0, 1.2, 0.8, 1.1], [0.5]
     @test native(guarded_lag, (; x, past, k=2)) == [0.5, 1.0, 1.2, 0.8, 1.1 * 1.2]
     lag = emit(guarded_lag, (; x, past, k=2))
+    @test evaluate(lag, (; x, past, k=2)) == [0.5, 1.0, 1.2, 0.8, 1.1 * 1.2]
     @test lag.text == emit(guarded_lag, (; x=ones(9), past=ones(3), k=5)).text
     @test occursin("state.mem[ifelse(", lag.text)
     # A lag of zero reads the output of this very step.
@@ -2561,6 +2733,7 @@ end
     end
     @test native(alternating, d) ≈ [x[3, 1], x[3, 2], x[4, 1], x[4, 2]]
     a = emit(alternating, d)
+    @test evaluate(a, d) ≈ [x[3, 1], x[3, 2], x[4, 1], x[4, 2]]
     @test a.dims == (4,)
     @test a.text == emit(alternating, (w=[1.0], R=ones(9), past=ones(2, 3))).text
     # A slice may start at an input, but an input is not the prefix length.
@@ -2571,12 +2744,14 @@ end
     d = (pool=[3.0, -1.0, 2.0], past=[1.0 2.0; 1.5 2.5], g=[2, 1, 1])
     @test native(left_of_pool, d) ≈ [3 - log(2) - log(2.5), 0, 2 - log(1.5)]
     a = emit(left_of_pool, d)
+    @test evaluate(a, d) ≈ [3 - log(2) - log(2.5), 0, 2 - log(1.5)]
     @test occursin("log(ifelse(data.active, data.", a.text)
     @test a.text == emit(left_of_pool, (pool=ones(2), past=ones(3, 4), g=[4, 1])).text
     # A real condition can select every cell, an integer one is known.
     @test_throws "not proven inside" emit(left_of_pool, (; d..., g=[2, 3, 1]))
     b = (x=[1.0, 2.0, 3.0], n=2, first=[2, 0, 1])
     @test native(block_sum, b) ≈ [log(6), 0, log(2)]
+    @test evaluate(emit(block_sum, b), b) ≈ [log(6), 0, log(2)]
     @test emit(block_sum, b).text == emit(block_sum, (x=ones(9), n=4, first=[-7, 6])).text
     @test_throws "not proven inside" emit(block_sum, (; b..., first=[3, 0, 1]))
 end
@@ -2584,9 +2759,11 @@ end
 @testset "Index predicates, row order and sizes" begin
     d = (x=[1.0, Inf, 2.0, 3.0], i=[1, 3, 2, -1])
     @test native(parity, d) == [1.0, 0.0, -2.0, 3.0]
+    @test evaluate(emit(parity, d), d) == [1.0, 0.0, -2.0, 3.0]
     @test occursin("mod.(", emit(parity, d).text)
     M = [1.0 2.0 3.0; 4.0 5.0 6.0]
     @test native(row_major, (; M)) == 1.0:6.0
+    @test evaluate(emit(row_major, (; M)), (; M)) == 1.0:6.0
     @test emit(row_major, (; M)).dims == (6,)
     # A quotient of two sizes has no sign to correct and keeps a fixed shape.
     @test endswith(emit(by_size, (; x=ones(6), M)).text, "port1[div(lengthof(port1), sizeof(port2)[2])]")
@@ -2595,6 +2772,7 @@ end
 end
 
 module FlatPPLFunctionInputTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2660,17 +2838,20 @@ native(k, inputs) = RK.prepare(k; want=:y)(values(inputs)...)
 
 @testset "A function input is translated where the kernel calls it" begin
     a = emit(direct, (x=1.5, f=double))
+    @test evaluate(a, (x=1.5,)) == 3.0
     @test a.inputs == [:x]
     @test a((; x="point.x")) == "kernel(point.x)"
     @test !occursin("port2", a.text)
     @test last.(a.constants) == [2.0]
     # The text belongs to the function. A function of Julia needs no body.
     @test emit(direct, (x=1.5, f=exp)).text == "kernel(port1) = exp(port1)"
-    @test emit(direct, (x=1.5, f=x -> x * x)).text != a.text
+    square = (x=1.5, f=x -> x * x)
+    @test evaluate(emit(direct, square), square) == 2.25
     @test emit(typed, (x=1.5, f=double)).text == a.text
     @test emit(dotted, (x=[1.0, 2.0], f=double)).dims == (2,)
     # The call selects a method by the argument types, as in Julia.
-    @test emit(direct, (x=[1.5, 2.0], f=v -> sum(v))).text == "kernel(port1) = sum(port1)"
+    reduction = (x=[1.5, 2.0], f=v -> sum(v))
+    @test evaluate(emit(direct, reduction), reduction) == 3.5
     @test isempty(emit(only_function, (; f=double)).inputs)
     @test count("kernel_helper", emit(passed_on, (x=1.5, f=double)).text) == 4
     helper = RK.compile_helper(:(shift(x) = x + offset); mod=@__MODULE__, bindings=(; offset=0.5))
@@ -2685,6 +2866,7 @@ end
     for (k, d, expected) in cases
         @test native(k, d) ≈ expected atol=1e-15
         source = emit(k, d)
+        @test evaluate(source, d) ≈ expected atol=1e-15
         @test source.dims == (length(expected),)
         @test source.inputs == collect(filter(!=(:f), keys(d)))
     end
@@ -2694,7 +2876,9 @@ end
     a = emit(ruled, d)
     @test a.inputs == [:w, :x, :past]
     @test a.text == emit(ruled, (; w=ones(4), x=ones(9), past=[1.0], infect=saturate)).text
-    @test a.text != emit(ruled, (; d..., infect=(p, total, t) -> p)).text
+    @test evaluate(a, d) ≈ native(ruled, d)
+    pressure = (; d..., infect=(p, total, t) -> p)
+    @test evaluate(emit(ruled, pressure), pressure) ≈ native(ruled, pressure)
 end
 
 @testset "A function without a translation is refused by name" begin
@@ -2706,6 +2890,7 @@ end
 end
 
 module FlatPPLScalarPromotionTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2729,12 +2914,18 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:scale)
     @test isempty(s.constants)
     @test endswith(s.text, "(0.01 * port1)")
     @test emit(scale, (; n=23)).text == s.text
+    @test evaluate(s, (; n=4)) == 0.04
     for (k, expr) in ((left, "(port1 * port2)"), (right, "(port2 * port1)"),
                       (add, "(port1 + port2)"), (add_right, "(port2 + port1)"))
-        @test endswith(emit(k, (; n=-5, w=0.25)).text, expr)
+        d = (; n=-5, w=0.25)
+        src = emit(k, d)
+        @test endswith(src.text, expr)
+        @test evaluate(src, d) == RK.prepare(k; want=:y)(d.n, d.w)
     end
     x = [1.0, 2.0]
     @test endswith(emit(gather, (; n=2, x, w=0.5)).text, "((port3 * port1) + port2[port1])")
+    d = (; n=2, x, w=0.5)
+    @test evaluate(emit(gather, d), d) == 3.0
     @test_throws "index outside" emit(gather, (; n=3, x, w=0.5))
     @test_throws ArgumentError emit(bad_index, (; n=1, x, w=1.0))
     @test_throws OverflowError emit(left, (; n=typemax(Int), w=2))
@@ -2744,6 +2935,7 @@ end
 end
 
 module FlatPPLPlateScanTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2858,6 +3050,7 @@ end
             path
         end
         @test f(values(data)...) ≈ expected
+        @test evaluate(out, data) ≈ reduce(vcat, expected)
     end
     data = example(2, 3)
     # An unused tail or overlapping starts invalidate the shape proof.
@@ -2869,7 +3062,7 @@ end
     @test_throws "index outside" emit(packed, (; data..., ids=[1,3]))
     @test_throws "unequal vector lengths" emit(packed, (; data..., seeds=[1.0]))
     @test_throws "empty scan" emit(packed, (; data..., steps=1))
-    @test_throws "real scalar fields" emit(packed, (; data..., totals=[1,2]))
+    @test_throws "fields that are real numbers" emit(packed, (; data..., totals=[1,2]))
 
     ab = (; a=[1.0,2.0], b=[0.1,-0.1], z=[0.1,0.3])
     @test emit(with_history, (; z=ab.z, previous=ab.a)).dims == (4,)
@@ -2877,19 +3070,24 @@ end
     @test seeded.dims == (2,)
     @test occursin("cat([seed.v2], path.v2)", seeded.text)
     @test count("scan(", seeded.text) == 1
-    @test RK.prepare(totals; want=:y)(values(ab)...) ≈
-        [b + sum(b .+ cumsum(a .+ cumsum(ab.z))) for (a,b) in zip(ab.a,ab.b)]
+    expected = [b + sum(b .+ cumsum(a .+ cumsum(ab.z))) for (a,b) in zip(ab.a,ab.b)]
+    @test RK.prepare(totals; want=:y)(values(ab)...) ≈ expected
+    @test evaluate(seeded, ab) ≈ expected
     single = emit(scalar, (; seed=ab.a, z=ab.z))
     @test single.dims == (4,)
     @test count("scan(", single.text) == 1
-    @test RK.prepare(scalar; want=:y)(ab.a, ab.z) ≈ [a .+ cumsum(ab.z) for a in ab.a]
+    paths = [a .+ cumsum(ab.z) for a in ab.a]
+    @test RK.prepare(scalar; want=:y)(ab.a, ab.z) ≈ paths
+    @test evaluate(single, (; seed=ab.a, z=ab.z)) ≈ reduce(vcat, paths)
 
     data = (; ids=[2,1], seed=ab.a, z=ab.z, exposure=[[1.,2.],[3.,4.]])
     weighted_src = emit(weighted, data)
     @test weighted_src.dims == (4,)
     @test occursin("splitblocks(port4.values", weighted_src.text)
-    @test RK.prepare(weighted; want=:y)(values(data)...) ≈
-        [data.exposure[i] .* (a .+ cumsum(ab.z)) for (i,a) in zip(data.ids,ab.a)]
+    weighted_paths = [data.exposure[i] .* path for (i,path) in zip(data.ids,paths)]
+    @test RK.prepare(weighted; want=:y)(values(data)...) ≈ weighted_paths
+    inputs = (; data..., exposure=RK.flatppl_segments(data.exposure))
+    @test evaluate(weighted_src, inputs) ≈ reduce(vcat, weighted_paths)
     for exposure in ([[1.0], [1.0,2.0]], [Float64[], Float64[]])
         @test_throws "equal nonempty" emit(weighted, (; data..., exposure))
     end
@@ -2901,6 +3099,7 @@ end
     @test occursin("xs[lengthof(xs)]", ends.text)
     @test count("scan(", ends.text) == 1
     @test RK.prepare(endpoints; want=:y)(values(args)...) ≈ [3.4, 3.4]
+    @test evaluate(ends, (; args..., groups=RK.flatppl_segments(args.groups))) ≈ [3.4, 3.4]
     @test_throws "equal nonempty" emit(endpoints, (; args..., groups=[[1],[2,1]]))
     @test_throws "index outside" emit(endpoints, (; args..., groups=[[0,1],[2,1]]))
 end
@@ -2908,6 +3107,7 @@ end
 end
 
 module FlatPPLHistoryTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -2961,6 +3161,7 @@ emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
     d = (; w=[0.1,0.2,0.3,0.4], x=[1.0,1.3,1.2,0.9], past=[1.3,2.4])
     a = emit(weighted, d)
     @test RK.prepare(weighted; want=:y)(values(d)...) ≈ [0.5, 1.196, 1.75152, 1.3719168]
+    @test evaluate(a, d) ≈ [0.5, 1.196, 1.75152, 1.3719168]
     @test a.dims == (4,)
     @test unique(last.(a.constants)) == [0.0,5.0]
     @test occursin("(arg1 <= bound.history_c1) && !(bound.history_c1 <= arg1)", a.text)
@@ -2973,6 +3174,7 @@ emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
     end
     lag(k) = (; x=d.x, past=d.past, lag=k)
     @test RK.prepare(lagged; want=:y)(values(lag(2))...) ≈ [1.3,2.4,2.3,3.7,3.5,4.6]
+    @test evaluate(emit(lagged, lag(2)), lag(2)) ≈ [1.3,2.4,2.3,3.7,3.5,4.6]
     @test emit(lagged, lag(2)).dims == (6,)
     @test emit(lagged, lag(1)).text == emit(lagged, lag(2)).text
     # A lag k must satisfy 1 <= k <= h for every read to be initialized.
@@ -2985,6 +3187,8 @@ emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
     # Index t+1 is the first seed's successor. With one seed it is the output
     # that this step computes.
     @test RK.prepare(guarded; want=:y)(d.x, d.past) == [1.3, 2.4, 2.4, 2.4, 2.4, 2.4]
+    args = (; d.x, d.past)
+    @test evaluate(emit(guarded, args), args) == [1.3, 2.4, 2.4, 2.4, 2.4, 2.4]
     @test emit(guarded, (; d.x, d.past)).dims == (6,)
     @test_throws "strictly earlier" emit(guarded, (; d.x, past=[1.3]))
     @test_throws "empty input" emit(weighted, merge(d, (; past=Float64[])))
@@ -2994,6 +3198,7 @@ end
 end
 
 module FlatPPLFoldTests
+using ..FlatPPLValues: evaluate, target
 
 using Test
 import ReactiveKernels as RK
@@ -3057,20 +3262,40 @@ emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:f)
     src = emit(quotient, (a=7,b=3))
     @test occursin("mod(a, b)", src.text)
     @test emit(quotient, (a=-7,b=3)).text == emit(quotient, (a=7,b=-3)).text == src.text
-    @test emit(quotients, (a=[-7,7],b=[3,-3])).dims == (2,)
+    divide = target(src)
+    for a in (-7, -6, 0, 6, 7), b in (-3, 3)
+        @test divide((; a, b)) === div(a, b)
+    end
+    pairs = (a=[-7, 7, -6, 6], b=[3, -3, -3, 3])
+    vector = emit(quotients, pairs)
+    @test vector.dims == size(pairs.a)
+    @test evaluate(vector, pairs) == div.(pairs.a, pairs.b)
     @test_throws "zero" emit(quotient, (a=7,b=0))
     @test_throws "zero" emit(quotients, (a=[1,2],b=[1,0]))
     @test_throws "overflow" emit(quotient, (a=typemin(Int),b=-1))
     @test_throws "two Int" emit(quotient, (a=2.0,b=1))
     @test_throws "two Int" emit(quotient, (a=2,b=1.0))
     @test_throws "two Int" emit(quotient, (a=true,b=1))
-    @test endswith(emit(shorter,(a=2,b=-3)).text, "min(port1, port2)")
-    @test occursin("atan2(a - b, -1.0)", emit(shorter,(a=1.3,b=-0.2)).text)
-    tied = emit(pairwise_min, (a=[-0.0,2.0],b=[0.0,2.0]))
-    @test tied.dims == (2,)
-    @test tied.text == emit(pairwise_min,(a=[1.0],b=[2.0])).text
+    int = (a=2, b=-3)
+    @test evaluate(emit(shorter, int), int) === -3
+    # A direct target min would have Julia's values in the test evaluator
+    # but the wrong derivative on ties in FlatPPL.
+    real_min = emit(shorter, (a=1.3, b=-0.2))
+    @test occursin("atan2(a - b, -1.0)", real_min.text)
+    minimum_of_pair = target(real_min)
+    for a in (-1.0, -0.0, 0.0, 2.0, NaN), b in (-1.0, -0.0, 0.0, 2.0, NaN)
+        @test isequal(minimum_of_pair((; a, b)), min(a, b))
+    end
+    ties = (a=[-0.0, 0.0, 2.0, NaN, 1.0], b=[0.0, -0.0, 2.0, 1.0, NaN])
+    tied = emit(pairwise_min, ties)
+    @test tied.dims == size(ties.a)
+    @test isequal(evaluate(tied, ties), min.(ties.a, ties.b))
+    @test tied.text == emit(pairwise_min, (a=[1.0], b=[2.0])).text
     @test_throws "min requires" emit(shorter,(a=2,b=0.5))
-    @test emit(position, (x=[0.1,0.2],a=-7,b=-3)).dims == ()
+    pos = (x=[0.1, 0.2], a=-7, b=-3)
+    index = emit(position, pos)
+    @test index.dims == ()
+    @test evaluate(index, pos) == 0.2
     @test_throws "index outside" emit(position, (x=[0.1,0.2],a=-7,b=3))
     @test_throws "index outside" emit(overrun, (x=[1.0,2.0],n=3))
 end
@@ -3092,6 +3317,9 @@ end
     b = emit(groups, (x=[0.5,1.5],h=5))
     @test a.text == b.text
     @test b.dims == (10,)
+    @test evaluate(emit(filtered, small), small) == [0.5, 1.125]
+    short = (; small.w, small.x)
+    @test evaluate(emit(recent, short), short) == [0.25, 1.0]
     @test RK.prepare(filtered; want=:y)(small.w,small.x,small.past) == [0.5,1.125]
     @test RK.prepare(recent; want=:y)(small.w,small.x) == [0.25,1.0]
     @test_throws "lag sum extent" emit(wrong_width, (;small.w,small.x,m=4))
@@ -3102,6 +3330,7 @@ end
 end
 
 module FlatPPLArrayOperationTests
+using ..FlatPPLValues: evaluate
 
 using Test
 import ReactiveKernels as RK
@@ -3265,18 +3494,19 @@ program(src) = last(split(src.text, "\n"))
     @test scaled.text == "kernel(port1, port2) = (colstack([port1]) .* port2)"
     @test scaled.dims == (2,3)
     @test native(scales, :y; s, M) == s .* M
+    @test evaluate(scaled, (; s, M)) == s .* M
     @test program(source(scales, :row; M, b)) ==
           "kernel(port1, port2) = (port1 ./ colstack(splitblocks(port2, 1)))"
     @test native(scales, :row; M, b) == M ./ permutedims(b)
+    @test evaluate(source(scales, :row; M, b), (; M, b)) == M ./ permutedims(b)
     outer = source(scales, :outer; s, b)
     @test outer.dims == size(native(scales, :outer; s, b)) == (2,3)
     @test native(scales, :outer; s, b) == s .+ permutedims(b)
+    @test evaluate(outer, (; s, b)) == s .+ permutedims(b)
     @test program(source(scales, :curved; s, M)) ==
           "kernel(port1, port2) = (exp.(port2) .^ colstack([port1]))"
-    @test source(helper, :y; s, M).text ==
-          "kernel_helper1(arg1, arg2) = (arg1 * exp(arg2))\n" *
-          "kernel(port1, port2) = kernel_helper1.(port2, colstack([port1]))"
     @test native(helper, :y; s, M) == shifted.(M, s)
+    @test evaluate(source(helper, :y; s, M), (; s, M)) == shifted.(M, s)
     # The text does not depend on the sizes bound here.
     @test scaled.text == source(scales, :y; s=ones(7), M=ones(7,2)).text
     @test_throws DimensionMismatch native(scales, :y; s=ones(3), M)
@@ -3289,6 +3519,7 @@ end
     @test program(y) == "kernel(port1, port2, port3) = (port1 * colstack(splitblocks(port2, 2)))"
     @test y.dims == (3,3)
     @test native(product, :y; X, b, k=3) == X * reshape(b, 2, 3)
+    @test evaluate(y, (; X, b, k=3)) == X * reshape(b, 2, 3)
     @test source(product, :v; X, b, k=3).dims == (3,)
     @test_throws "incompatible matrix dimensions" source(product, :y; X=ones(3,4), b, k=3)
     flat = source(scales, :flat; s=[0.5, 2.0], M)
@@ -3297,6 +3528,7 @@ end
           "kernel(port1, port2) = kernel_vec((colstack([port1]) .* port2))"
     @test flat.dims == (6,)
     @test native(scales, :flat; s=[0.5, 2.0], M) == vec([0.5, 2.0] .* M)
+    @test evaluate(flat, (; s=[0.5, 2.0], M)) == vec([0.5, 2.0] .* M)
     @test program(source(scales, :whole; M)) == "kernel(port1) = kernel_vec(port1)"
 end
 
@@ -3305,11 +3537,13 @@ end
     @test source(design, :y; x, b).text == "kernel(port1, port2) = (colstack(splitblocks(" *
           "cat(ones(lengthof(port1)), port1), lengthof(ones(lengthof(port1))))) * port2)"
     @test native(design, :y; x, b) == [ones(2) x] * b
+    @test evaluate(source(design, :y; x, b), (; x, b)) == [ones(2) x] * b
     for (want, expected) in (:both => [x M], :last => [M x], :single => reshape(x, 2, 1),
                              :scaled => 2 .* [x x])
         inputs = want in (:both, :last) ? (; x, M) : (; x)
         @test source(design, want; inputs...).dims == size(expected)
         @test native(design, want; inputs...) == expected
+        @test evaluate(source(design, want; inputs...), inputs) == expected
     end
     @test_throws DimensionMismatch native(design, :both; x=ones(3), M)
     @test_throws "unequal hcat row counts" source(design, :both; x=ones(3), M)
@@ -3319,6 +3553,7 @@ end
     x = [0.1, 0.5, 0.9]
     K = source(covariance, :K; x, rho=0.8)
     @test K.dims == (3,3)
+    @test evaluate(K, (; x, rho=0.8)) ≈ native(covariance, :K; x, rho=0.8)
     @test native(covariance, :K; x, rho=0.8) ==
           [exp(-(a - b)^2 / (2 * 0.8^2)) + (a == b ? 1.0e-6 : 0.0) for a in x, b in x]
     @test K.text == source(covariance, :K; x=[0.4], rho=0.8).text
@@ -3329,6 +3564,7 @@ end
           "colstack([port1]), colstack(splitblocks(port1, 1)))"
     @test left.dims == size(native(covariance, :left; x)) == (3,3)
     @test native(covariance, :total; x) ≈ 3 * sum(abs2, x)
+    @test evaluate(source(covariance, :total; x), (; x)) ≈ 3 * sum(abs2, x)
     six = collect(1.0:6.0)
     @test program(source(tall, :y; x=six, k=2)) ==
           "kernel(port1, port2) = colstack(splitblocks(port1, div(lengthof(port1), port2)))"
@@ -3344,11 +3580,14 @@ end
     @test program(y) == "kernel(port1, port2) = (port1 .^ port2.values[kernel_lanes(port2.starts)])"
     @test y.dims == (6,)
     @test native(power, :y; r, x=FULL) == [r .^ v for v in FULL]
+    @test evaluate(y, (; r, x=RK.flatppl_segments(FULL))) == r .^ reduce(vcat, FULL)
     total = source(power, :total; r, x=HOLES)
     @test total.dims == (5,)
     @test total.text == source(power, :total; r, x=FULL).text
     @test occursin("ifelse(data.starts[i] == 2, 0.0, data.values[i])", total.text)
     @test native(power, :total; r, x=HOLES) ≈ [sum(r .^ v; init=0.0) for v in HOLES]
+    holes = RK.flatppl_segments(HOLES)
+    @test evaluate(total, (; r, x=holes)) ≈ [sum(r .^ v; init=0.0) for v in HOLES]
     # The runtime's cummax can change its value when it differentiates.
     @test !occursin("cummax", total.text)
     d, z = [1.0, 2.0, -0.5], [0.1, -0.4, 0.3]
@@ -3356,7 +3595,9 @@ end
     @test program(c) == "kernel(port1, port2, port3) = (port1[kernel_cells(port3.starts)] .* " *
           "exp.(((-exp.(port2))[kernel_cells(port3.starts)] .* " *
           "port3.values[kernel_lanes(port3.starts)])))"
-    @test native(decay, :y; dose=d, z, t=FULL) == [d[i] .* exp.(-exp(z[i]) .* FULL[i]) for i in 1:3]
+    expected = [d[i] .* exp.(-exp(z[i]) .* FULL[i]) for i in 1:3]
+    @test native(decay, :y; dose=d, z, t=FULL) == expected
+    @test evaluate(c, (; dose=d, z, t=RK.flatppl_segments(FULL))) ≈ reduce(vcat, expected)
     # A flat result has no entry for an empty cell. The number of the
     # others does not follow from the shape of the input.
     @test_throws "cannot leave out an empty cell" source(power, :y; r, x=HOLES)
@@ -3377,7 +3618,10 @@ end
     r, z = 0.7, [0.1, -0.4, 0.3]
     lead = source(joined, :lead; r, x=FULL)
     @test lead.dims == (9,)
-    @test native(joined, :lead; r, x=FULL) == [[r; r .* v] for v in FULL]
+    expected = [[r; r .* v] for v in FULL]
+    @test native(joined, :lead; r, x=FULL) == expected
+    packed = RK.flatppl_segments(FULL)
+    @test evaluate(lead, (; r, x=packed)) == reduce(vcat, expected)
     @test occursin("kernel(port1, port2) = cat([port1], (port1 .* ", lead.text)
     @test count("scan(", lead.text) == 2
     for x in ([[0.3]], [fill(0.5, 300), [0.1]], fill([0.2, 0.4], 301))
@@ -3387,12 +3631,14 @@ end
     every = source(joined, :every; r, z, x=FULL, w=OTHER)
     expected = [[r; z[i]; FULL[i] .* OTHER[i]; z[i] * r; OTHER[i]] for i in 1:3]
     @test native(joined, :every; r, z, x=FULL, w=OTHER) == expected
+    @test evaluate(every, (; r, z, x=packed, w=RK.flatppl_segments(OTHER))) == reduce(vcat, expected)
     @test every.dims == (sum(length, expected),)
     @test source(joined, :pair; x=FULL, w=OTHER).dims == (12,)
     @test source(joined, :nested; z=abs.(z), x=FULL).dims == (15,)
     @test source(joined, :total; r, x=FULL).dims == (3,)
     @test source(joined, :width; r, x=FULL).dims == (3,)
     @test native(joined, :width; r, x=FULL) == length.(FULL) .+ 1
+    @test evaluate(source(joined, :width; r, x=FULL), (; r, x=packed)) == length.(FULL) .+ 1
     @test_throws "concatenation with an empty cell" source(joined, :lead; r, x=HOLES)
 end
 
@@ -3401,14 +3647,15 @@ end
     y = source(classes, :y; g, a, b)
     @test y.dims == (4,)
     @test occursin("ifelse.(((port1 .<= 2) .&& (2 .<= port1)), port2, ", y.text)
+    @test evaluate(y, (; g, a, b)) ≈ native(classes, :y; g, a, b)
     @test native(classes, :y; g, a, b) ≈
           [(0.0, a[i], b[i])[g[i]] - log(1 + exp(a[i]) + exp(b[i])) for i in 1:4]
-    # Julia returns NaN if either argument is NaN, orders -0.0 below 0.0
-    # and takes the first argument at a tie.
-    @test source(larger_of, :high; a, b).text ==
-          "kernel_max(a, b) = ifelse((a <= b) || (b <= a), " *
-          "ifelse(atan2(a - b, -1.0) < 0.0, b, a), a - b)\n" *
-          "kernel(port1, port2) = kernel_max.(port1, port2)"
+    # Compare both signs of zero and NaN in either position.
+    hi = source(larger_of, :high; a, b)
+    @test occursin("atan2(a - b, -1.0)", hi.text)
+    @test evaluate(hi, (; a, b)) == max.(a, b)
+    zeros_and_nan = (a=[0.0, -0.0, -0.0, NaN, 1.0], b=[-0.0, 0.0, -0.0, 1.0, NaN])
+    @test isequal(evaluate(hi, zeros_and_nan), max.(zeros_and_nan.a, zeros_and_nan.b))
     @test source(larger_of, :high; a=g, b=[2, 2, 1, 4]).text ==
           "kernel(port1, port2) = max.(port1, port2)"
     @test startswith(program(source(larger_of, :either; a, b)), "kernel(port1, port2) = ifelse.(")
@@ -3416,6 +3663,7 @@ end
     @test start.text == "kernel_step1(state, item) = (state + item)\n" *
           "kernel(port1) = scan(kernel_step1, bound.kernel_c1, port1)"
     @test start.constants == ["kernel_c1" => 0.0]
+    @test evaluate(start, (x=a,)) ≈ cumsum(a)
     # Unrolling the loop would put a cell's length into the text.
     @test native(looped, :y; x=FULL) ≈ sum.(FULL)
     @test_throws "a for loop. Write a recurrence as a scan" source(looped, :y; x=FULL)
@@ -3425,15 +3673,19 @@ end
     low = source(clipped, :low; A=M, c=0.2)
     @test low.dims == (2, 3)
     @test native(clipped, :low; A=M, c=0.2) == min.(M, 0.2)
+    @test evaluate(low, (; A=M, c=0.2)) == min.(M, 0.2)
     # The diagonal divides by zero unless the guard protects it.
     r = [0.5, -1.0, 2.0]
     K = source(clipped, :K; r)
     @test K.dims == (3, 3)
     @test K.text == source(clipped, :K; r=ones(5)).text
+    @test evaluate(K, (; r)) ≈ native(clipped, :K; r)
     @test native(clipped, :K; r) ≈
           [a == b ? 1 + exp(a) : max(exp(a) / (a - b), b) for a in r, b in r]
     @test source(clipped, :total; x=HOLES, c=0.9).dims == (5,)
     @test native(clipped, :total; x=HOLES, c=0.9) ≈ [sum(min.(v, 0.9)) for v in HOLES]
+    total = source(clipped, :total; x=HOLES, c=0.9)
+    @test evaluate(total, (x=RK.flatppl_segments(HOLES), c=0.9)) ≈ [sum(min.(v, 0.9)) for v in HOLES]
 end
 
 end
@@ -3455,7 +3707,7 @@ using ReactiveKernels: @kernel, @traceable, plate, scan, scalar_derivative_rule
 emit = RK.flatppl_source
 native(k, d; want=RK._KERNEL_DEFAULT_BOUNDARY) = RK.prepare(k; want)(d...)
 
-include("flatppl_target.jl")
+using ..FlatPPLValues: evaluate, target
 
 @kernel lgamma_graph(x::Float64) = begin
     y::Float64 = SpecialFunctions.loggamma(x)
@@ -3479,6 +3731,14 @@ const lbeta = scalar_derivative_rule(lbeta_graph; primal=:y, partials=(a=:da, b=
 end
 @kernel beta_term(x::Float64, a::Float64, b::Float64) =
     y = 0 < x < 1 ? (a - 1) * log(x) + (b - 1) * log1p(-x) - lbeta(a, b) : -Inf
+@kernel log_normal(x::Vector{Float64}) = begin
+    y = plate(x) do a
+        a < floatmin(Float64) ? a : log(a)
+    end
+end
+@kernel lower_limit(x::Float64) = y = x + floatmin(typeof(x))
+@kernel default_limits(x::Float64) = y = x < floatmin() ? floatmax() : floatmin(x)
+@kernel single_limit(x::Float64) = y = x + floatmin(Float32)
 @kernel cauchy_term(z::Float64) = y = -log(π) - log1p(z^2) + log(2) - z / π
 @kernel softplus_terms(x::Vector{Float64}, seen::AbstractVector{Bool}) = begin
     y = plate(x, seen) do v, s
@@ -3501,8 +3761,9 @@ end
     # Both forms of log beta, on either side of the change at 10.
     for (a, b) in ((2.0, 0.5), (0.5, 40.0), (40.0, 0.5), (12.0, 12.0), (1e3, 2e8))
         t = (; x=0.4, a, b)
-        @test evaluate(emit(beta_term, t), t) ≈ native(beta_term, t) rtol=1e-13
-        @test evaluate(emit(beta_term, t), (; t..., x=1.5)) == -Inf
+        density = target(emit(beta_term, t))
+        @test density(t) ≈ native(beta_term, t) rtol=1e-13
+        @test density((; t..., x=1.5)) == -Inf
     end
     # Julia throws for a negative shape. Like log, the target answers NaN.
     t = (; x=0.4, a=-0.5, b=2.0)
@@ -3513,6 +3774,37 @@ end
     y = emit(softplus_terms, s; want=:y)
     @test evaluate(y, s) ≈ native(softplus_terms, s; want=:y)
     @test y.text == emit(softplus_terms, (; s..., seen=BitVector(s.seen)); want=:y).text
+end
+
+@testset "Floating-point limits do not depend on the input value" begin
+    lo = floatmin(Float64)
+    d = (; x=[-1.0, 0.0, prevfloat(lo), lo, nextfloat(lo), 0.5])
+    src = emit(log_normal, d)
+    @test last.(src.constants) == [lo]
+    @test evaluate(src, d) == native(log_normal, d)
+    @test src.text == emit(log_normal, (; x=ones(500))).text
+    for k in (lower_limit, default_limits, single_limit)
+        f = target(emit(k, (; x=1.0)))
+        for x in (0.0, lo)
+            @test f((; x)) == native(k, (; x))
+        end
+    end
+end
+
+@testset "Linked beta shapes on both sides of the smallest normal number" begin
+    for (k, obs) in ((Laws.beta.logpdf, (; x=0.4)),
+                     (Laws.beta_binomial.logpdf, (; observed=2, n=5)))
+        d = (; obs..., logit_mu=0.0, precision=2.0)
+        have = keys(d)
+        src = emit(k, d; have, want=:logpdf)
+        f = target(src)
+        ref = RK.prepare(k; have, want=:logpdf)
+        for logit_mu in (-800.0, -720.0, -1.5, 0.0, 720.0, 800.0)
+            e = (; d..., logit_mu)
+            @test isfinite(f(e))
+            @test f(e) ≈ ref(e...) rtol=1e-12
+        end
+    end
 end
 
 @testset "A count can select each form of a rule" begin
@@ -3619,6 +3911,37 @@ end
     @test src.inputs == [:x]
     @test src.text == emit(by_type, (; x)).text
     @test_throws "no source for pick" emit(by_input, (; x, kind=Val(:none)))
+end
+
+module FirstScope end
+module SecondScope end
+struct Scope{Owner,Flag} end
+@traceable apply_in(::Scope{FirstScope,false}, x) = exp.(x)
+@traceable apply_in(::Scope{SecondScope,false}, x) = 2.0 .* x
+@traceable scoped_read(x, i) = apply_in(Scope{FirstScope,false}(), x[i])
+@kernel selected(x::Vector{Float64}, i::Vector{Int}) = y = scoped_read(x, i)
+@kernel other_scope(x::Vector{Float64}, i::Vector{Int}) = y = apply_in(Scope{SecondScope,false}(), x[i])
+
+@testset "A module in a singleton selects the helper at translation time" begin
+    small = (x=[0.1, -0.5], i=[2, 1, 2])
+    large = (x=[-0.8, 0.4, 0.5, 0.7], i=[3, 1, 2, 4, 1])
+    for k in (selected, other_scope)
+        src = emit(k, small)
+        @test src.inputs == [:x, :i]
+        @test src.text == emit(k, large).text
+        for d in (small, large)
+            @test evaluate(src, d) ≈ native(k, d)
+        end
+    end
+    # A source provider may splice the module directly or quote it. A local
+    # with the same spelling shadows only the name, never the module object.
+    F = ReactiveKernelsFlatPPL._FlatPPL
+    env = Dict(:FirstScope => 1)
+    for owner in (FirstScope, QuoteNode(FirstScope))
+        call = Expr(:call, Expr(:curly, :Scope, owner, false))
+        @test F.singleton_call(call, env, @__MODULE__, (;)).value === Scope{FirstScope,false}()
+    end
+    @test F.singleton_call(:(Scope{FirstScope,false}()), env, @__MODULE__, (;)) === nothing
 end
 
 @kernel over_tuple(a::Float64, b::Float64, m::Vector{Float64}) = begin
@@ -3834,8 +4157,9 @@ end
         @test evaluate(src, e) ≈ native(arm_sum, e)
     end
     @test src.text == emit(arm_sum, (; d..., x=ones(400))).text
+    selected = target(emit(either, d))
     for e in (d, (; d..., s=-1.0))
-        @test evaluate(emit(either, d), e) ≈ native(either, e)
+        @test selected(e) ≈ native(either, e)
     end
     # The target would repeat the scalar arm along the vector.
     @test_throws "arms with different shapes" emit(one_shape, d)
@@ -3987,6 +4311,7 @@ end
     @test cells.dims == (3,)
     @test cells.text == emit(filled_cells, (; c..., rows=[[1], [2, 3]])).text
     @test native(filled_cells, c) ≈ 0.7 .* [2.5, -1.0, 4.5]
+    @test evaluate(cells, (; c..., rows=RK.flatppl_segments(c.rows))) ≈ 0.7 .* [2.5, -1.0, 4.5]
     e = (s=0.7, y=d.y, rows=[[1, 2, 3], [3, 1, 2]])
     series = emit(cell_series, e)
     @test series.dims == (2,)
@@ -4101,9 +4426,16 @@ const log1mexp = ReactiveKernelsFlatPPL._FlatPPL.LogExpFunctions.log1mexp
     c = b ./ (b .+ 1.0) .+ b
     d = c .* c .- c ./ (c .+ 2.0)
     e = d ./ (d .* d .+ 1.0) .+ d
-    return sum(e .* e .- e) / sum(e)
+    return e
 end
-@kernel shared_uses(x::Vector{Float64}, s::Float64) = out = nested_uses(x, s)
+@kernel shared_uses(x::Vector{Float64}, s::Float64) = begin
+    e = nested_uses(x, s)
+    out = sum(e .* e .- e) / sum(e)
+end
+@kernel extra_use(x::Vector{Float64}, s::Float64) = begin
+    e = nested_uses(x, s)
+    out = sum(e .* e .- e .+ e) / sum(e)
+end
 @traceable function counted(x)
     s = 0.0
     for v in x
@@ -4129,7 +4461,10 @@ end
     # A local that many operations read is written once.
     d = (x=[0.5, -1.0], s=0.3)
     src = emit(shared_uses, d)
-    @test length(src.text) < 3000
+    extra = emit(extra_use, d)
+    @test evaluate(extra, d) ≈ native(extra_use, d)
+    # One more use adds at most the parentheses, operator and local name.
+    @test 0 < length(extra.text) - length(src.text) <= length("( .+ shared1)")
     @test occursin("kernel_shared1(", src.text)
     @test evaluate(src, d) ≈ native(shared_uses, d)
     @test src.text == emit(shared_uses, (; d..., x=ones(50))).text
@@ -4314,8 +4649,8 @@ end
     text(k, d) = emit(k, d; want=:out)
     flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
     given(x) = x isa Vector{Vector{Float64}} ? RK.flatppl_segments(x) : x
-    function check(k, d)
-        src, julia = text(k, d), flat(native(k, d; want=:out))
+    function check(k, d, kernel=RK.prepare(k; want=:out))
+        src, julia = text(k, d), flat(kernel(d...))
         result = flat(evaluate(src, map(given, d)))
         @test src.dims == size(julia)
         @test size(result) == size(julia)
@@ -4325,16 +4660,20 @@ end
     distances(n, m) = reduce(vcat, [vec(float(i) .* abs.((1:m) .- (1:m)'))' for i in 1:n])
     y(n, m) = sin.((1:n) .+ 2 .* (1:m)')
     # One text serves every number of cells and every size of the matrices.
-    first_text, reported = check(built_blocks, (D=distances(2, 3), Y=y(2, 3), len=1.0))
+    blocks = RK.prepare(built_blocks; want=:out)
+    first_text, reported = check(built_blocks, (D=distances(2, 3), Y=y(2, 3), len=1.0), blocks)
     @test all(isfinite, reported)
-    for (n, m) in ((1, 3), (7, 3), (2, 5), (1, 1))
-        src, _ = check(built_blocks, (D=distances(n, m), Y=y(n, m), len=0.7))
+    for (n, m) in ((1, 3), (7, 3), (2, 5))
+        src, _ = check(built_blocks, (D=distances(n, m), Y=y(n, m), len=0.7), blocks)
         @test src.text == first_text.text
     end
+    # A kernel prepared after them for one cell of one entry.
+    src, _ = check(built_blocks, (D=distances(1, 1), Y=y(1, 1), len=0.7))
+    @test src.text == first_text.text
     # A matrix without a factor fails its own cell only.
     D = distances(3, 3)
     D[2, :] .= 0
-    _, values = check(built_blocks, (D, Y=y(3, 3), len=1.0))
+    _, values = check(built_blocks, (D, Y=y(3, 3), len=1.0), blocks)
     @test isfinite.(values) == [true, false, true]
 
     check(cell_sums, (; D=y(4, 6)))
@@ -4715,7 +5054,7 @@ import ReactiveKernelsFlatPPL
 import SpecialFunctions, LogExpFunctions, LinearAlgebra
 using ReactiveKernels: @kernel, plate, scan
 
-include("flatppl_target.jl")
+using ..FlatPPLValues: evaluate
 
 const V = Vector{Float64}
 emit(k, d) = RK.flatppl_source(k, d; want=:out)
@@ -4728,6 +5067,105 @@ function check(k, d)
     @test src.dims == size(julia)
     @test flat(evaluate(src, map(given, d))) ≈ julia
     src
+end
+
+@kernel indexed_steps(y, positions, weights, scale) = begin
+    out = plate(eachindex(y), y) do i, v
+        selected = weights[positions[i]] .* scale[1]
+        path = scan(1:length(v); init=0.0) do carry, j
+            next = carry + selected[1] * v[j]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "A scan cell indexes a shared column of integer vectors" begin
+    weights, scale = [0.6, 1.2], [0.5]
+    d = (; y=[[0.3, -0.5], [0.2, 0.1], [0.4, 0.7]], positions=[[1], [2], [1]], weights, scale)
+    text = check(indexed_steps, d).text
+    @test count("scan(", text) == 1
+    for (y, positions) in (([[0.4]], [[2]]), ([[0.3, 0.5], [0.2, -0.4]], [[2, 1], [1, 2]]),
+                           ([[0.1, 0.3, 0.4], [0.5, 0.8, 0.2]], [[1, 2, 1], [2, 2, 1]]))
+        @test check(indexed_steps, (; y, positions, weights, scale)).text == text
+    end
+    # Even an unused entry of the gather must be in bounds.
+    for bad in (0, 3)
+        @test_throws "index outside" emit(indexed_steps, (; d..., positions=[[1, 2], [2, bad], [1, 1]]))
+    end
+    for positions in ([[1], [1, 2], [2]], [Int[], Int[], Int[]])
+        @test_throws "equal nonempty cell lengths" emit(indexed_steps, (; d..., positions))
+    end
+end
+
+@kernel linear_steps(y, positions, weights) = begin
+    out = plate(eachindex(y), y) do i, v
+        selected = weights[vec(positions)[i]]
+        path = scan(selected; init=0.0) do carry, w
+            next = carry + w * v[1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "vec keeps one vector of integer positions per scan cell" begin
+    weights = [0.6, 1.2]
+    d = (; y=[[1.0], [2.0], [3.0]], positions=[[2, 1], [1, 1], [1, 2]], weights)
+    text = check(linear_steps, d).text
+    @test count("scan(", text) == 1
+    for (y, positions) in (([[0.4]], [[2]]), ([[0.3, 0.5], [0.2, -0.4]], [[1, 2, 1], [2, 2, 1]]))
+        @test check(linear_steps, (; y, positions, weights)).text == text
+    end
+    for bad in (0, 3)
+        @test_throws "index outside" emit(linear_steps, (; d..., positions=[[1], [bad], [1]]))
+    end
+    for positions in ([[1], [1, 2], [2]], [Int[], Int[], Int[]])
+        @test_throws "equal nonempty cell lengths" emit(linear_steps, (; d..., positions))
+    end
+end
+
+@kernel sized_steps(y, column) = begin
+    out = plate(eachindex(y), y) do i, v
+        path = scan(2:length(column[i]); init=0.0) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@kernel sized_prefix(y, column) = begin
+    out = plate(eachindex(y), y) do i, v
+        n = length(vcat(0.0, column[i]))
+        path = scan(1:(n - 1); init=0.0) do carry, j
+            next = carry + v[j]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@kernel counted_steps(y, counts) = begin
+    out = plate(eachindex(y), y) do i, v
+        path = scan(2:counts[i]; init=0.0) do carry, j
+            next = carry + v[j - 1]
+            (next, next)
+        end
+        sum(path)
+    end
+end
+@testset "A range can use the size of a shared vector selected by a scan cell" begin
+    for (k, extra) in ((sized_steps, 1), (sized_prefix, 0))
+        data(n, m) = (; y=[collect(1.0:m) .+ i for i in 1:n], column=[zeros(m + extra) for _ in 1:n])
+        text = check(k, data(3, 1)).text
+        @test count("scan(", text) == 1
+        for (n, m) in ((1, 3), (2, 2), (5, 7))
+            @test check(k, data(n, m)).text == text
+        end
+    end
+    y = [[0.1, 0.2], [0.3, 0.4]]
+    # Equal counts in one binding do not prove a common size for the compiler.
+    @test_throws "a range whose ends" emit(counted_steps, (; y, counts=[3, 3]))
+    @test_throws "equal nonempty" emit(sized_steps, (; y, column=[zeros(2), zeros(3)]))
+    @test_throws "empty scan" emit(sized_steps, (; y, column=[zeros(1), zeros(1)]))
+    @test_throws "index outside" emit(sized_steps, (; y, column=[zeros(4), zeros(4)]))
 end
 
 @kernel flags(r::V, d::Matrix{Float64}) = begin
@@ -4821,6 +5259,39 @@ end
         end
         sum(s)
     end
+end
+
+# Whole blocks, and an operation on them, in another order.
+@kernel ordered_blocks(z, offsets, dims, pick, s::V, i::Vector{Int}) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    scaled = plate(views, s) do v, scale
+        v .* scale .+ 1.0
+    end
+    a = views[i]
+    b = scaled[i]
+    out = plate(a, b) do u, v
+        sum(u .* v)
+    end
+end
+
+@testset "Whole blocks in another order" begin
+    data(lengths, pick, i) = (z=sin.(1.0:sum(lengths)), offsets=[0; cumsum(lengths)],
+                              dims=[(n,) for n in lengths], pick, s=collect(0.5 .* (1.0:length(pick))), i)
+    checked(d) = (src = emit(ordered_blocks, d); julia = native(ordered_blocks, d);
+                  @test src.dims == size(julia);
+                  @test evaluate(src, (; d..., dims=first.(d.dims))) ≈ julia; src)
+    src = checked(data([3, 3], [1, 2], [2, 1]))
+    # Blocks of one length can repeat, in the selection and in the order.
+    for (pick, i) in (([1, 2], [1, 2]), ([2, 2, 1], [3, 1, 1]), ([2, 1], [2]))
+        @test checked(data([3, 3], pick, i)).text == src.text
+    end
+    # Blocks of different lengths are each taken once.
+    @test checked(data([2, 4, 1], [2, 3, 1], [3, 1, 2])).text == src.text
+    @test_throws ArgumentError emit(ordered_blocks, data([2, 4], [1, 2], [2, 2]))
+    @test_throws "outside the cells" emit(ordered_blocks, data([3, 3], [1, 2], [3, 1]))
 end
 
 @testset "A cell uses its own block of a packed vector" begin
@@ -4970,12 +5441,12 @@ end
     for other in ([[0.7, 0.1], Float64[]], [Float64[], [0.7, 0.1], Float64[], [0.3]])
         @test check(scaled_by_first, (; a=0.5, y=other)).text == src.text
     end
+    src = check(steps_of, (; a=0.5, y))
+    @test check(steps_of, (; a=0.5, y=[[0.3, -0.5], [0.1, 0.4], [0.7, 0.1]])).text == src.text
     # These cells are functions of their vectors, which need one length.
-    for k in (steps_of, centred)
-        src = check(k, (; a=0.5, y=[[0.3, -0.5, 0.2], [0.1, 0.4, 0.6]]))
-        @test check(k, (; a=0.5, y=[[0.3, -0.5], [0.1, 0.4], [0.7, 0.1]])).text == src.text
-        @test_throws "equal nonempty" emit(k, (; a=0.5, y))
-    end
+    src = check(centred, (; a=0.5, y=[[0.3, -0.5, 0.2], [0.1, 0.4, 0.6]]))
+    @test check(centred, (; a=0.5, y=[[0.3, -0.5], [0.1, 0.4], [0.7, 0.1]])).text == src.text
+    @test_throws "equal nonempty" emit(centred, (; a=0.5, y))
     src = check(by_position, (; a=0.5, y, at=[[3, 1, 1], [2, 2]]))
     @test check(by_position, (; a=0.5, y=[[0.7, 0.1]], at=[[1, 2]])).text == src.text
     # An index vector alone, which can be longer than the vector it reads.
@@ -5039,6 +5510,1938 @@ end
     end
     @test_throws "equal nonempty" emit(nested_reads, (; a=0.5, y=[sin.(1.0:5), cos.(1.0:4)]))
     @test_throws "shared inner plate operand" emit(integer_lengths, (; a=0.5, n=[[2, 1, 3], [1, 2]]))
+end
+end
+
+module OneContext
+using Test
+import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel cells(a, z) = begin
+    y = plate(a) do u
+        scan(z; init=u) do s, x
+            h = s + x
+            (h, h)
+        end
+    end
+end
+@kernel lags(z, w) = begin
+    n = length(w)
+    y = scan(z, eachindex(z); init=0.0, history=w) do s, x, t, earlier
+        h = earlier[n + t - 1] + x
+        (s + h, h)
+    end
+end
+
+# The emitter compiles once, not again for a plate's cell or a history scan:
+# every method that passes the context on takes the same type. When the whole
+# file runs, this covers what the other modules emit too.
+@testset "The emitter is compiled for one type of context" begin
+    F = ReactiveKernelsFlatPPL._FlatPPL
+    RK.flatppl_source(cells, (a=[1.0, 2.0], z=[0.5, 0.25]))
+    RK.flatppl_source(lags, (z=[0.5, 0.25], w=[1.0, 2.0]))
+    # The methods that are compiled for each type of context.
+    compiled = Dict{Any,Set{String}}()
+    for name in names(F; all=true)
+        isdefined(F, name) && getfield(F, name) isa Function || continue
+        for m in methods(getfield(F, name)), mi in Base.specializations(m)
+            i = findfirst(==(:ctx), Base.method_argnames(m))
+            (i === nothing || mi === nothing) && continue
+            T = Base.unwrap_unionall(mi.specTypes).parameters[i]
+            # A call compiles its method for the concrete types it passes. An
+            # abstract type here is a caller's inference, which Julia 1.10 keeps.
+            isconcretetype(T) && push!(get!(Set{String}, compiled, T), "$name:$(m.line)")
+        end
+    end
+    @test haskey(compiled, F.Context)
+    # `gather` also works without a context.
+    @test isempty(filter(((T, _),) -> !(T in (F.Context, Nothing)), compiled))
+end
+end
+
+module FlatPPLComprehensionTests
+
+using Test
+import ReactiveKernels as RK, ReactiveKernelsFlatPPL as F
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: plate
+using ..FlatPPLValues: evaluate
+
+# A runtime definition records the function and captures of the generator.
+const scaled = RK.KernelSpec(:(function scale(values, y, weights, n)
+    out = plate(eachindex(y)) do i
+        selected = [values[j] * i for j in 1:n]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__)
+
+const ordered = RK.KernelSpec(:(function select(values, y, weights, order)
+    out = plate(eachindex(y)) do i
+        selected = [values[j][i] for j in order]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__)
+
+# An application can choose which element to read, including the first
+# element for a singleton. Select the index before reading the vector.
+at(x::Float64, i) = x
+at(x::Vector{Float64}, i) = x[length(x) == 1 ? 1 : i]
+function F.translate_call(ctx, ::typeof(at), args)
+    x, i = args
+    x isa F.Operand && x.element === Float64 && return x
+    n = F.call(ctx, length, (x,))
+    one = F.input_operand("1", 1)
+    j = F.call(ctx, ifelse, (F.call(ctx, ==, (n, one)), one, i))
+    F.call(ctx, getindex, (x, j))
+end
+const gathered = RK.KernelSpec(:(function gather(values, y, weights, n)
+    out = plate(eachindex(y)) do i
+        selected = [read_one(values[j], i) for j in 1:n]
+        sum(weights .* selected)
+    end
+end); mod=@__MODULE__, bindings=(; read_one=at))
+
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+function check(k, d)
+    src = emit(k, d)
+    native = RK.prepare(k; want=:out)(values(d)...)
+    data = d.values isa Vector{Float64} ? d : (; d..., values=RK.flatppl_segments(d.values))
+    @test src.dims == size(native)
+    @test evaluate(src, data) ≈ native
+    src.text
+end
+
+@testset "A comprehension reads the outer cell and each shared vector in order" begin
+    d = (; values=[1.0, -0.5], y=zeros(3), weights=[0.3, 0.8], n=2)
+    s = check(scaled, d)
+    @test check(scaled, (; values=[0.8], y=zeros(1), weights=[1.0], n=1)) == s
+    check(gathered, d)
+    a, b = [0.2, 0.5, 0.7], [-0.5]
+    text = check(gathered, (; d..., values=[a, b]))
+    for xs in ([b, a], [a, reverse(a)], [a, [a; 2.0]], [b, [1.0]])
+        @test check(gathered, (; d..., values=xs)) == text
+    end
+    more = (; values=[b, a, reverse(a)], y=zeros(2), weights=[0.8, 0.3, -0.1], n=3)
+    @test check(gathered, more) == text
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, a[1:2]]))
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, Float64[]]))
+    @test_throws "index outside" emit(gathered, (; d..., values=[a, b], n=3))
+    @test_throws ArgumentError emit(gathered, (; d..., values=[a, b], weights=ones(3)))
+end
+
+@testset "The member order can repeat a vector and omit another" begin
+    data = (; values=[[1.0, 3.0], [4.0], [7.0, 9.0, -2.0]], y=zeros(2),
+              weights=[0.1, 0.2, 0.4], order=[3, 1, 3])
+    text = check(ordered, data)
+    @test check(ordered, (; data..., order=[1, 1, 1])) == text
+    @test_throws "index outside" emit(ordered, (; data..., order=[1, 2, 3]))
+end
+
+end
+
+# Series of different lengths: steps through each of them, and whole series in
+# another order or joined with others.
+module FlatPPLSeriesTests
+
+using Test
+import ReactiveKernels as RK
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: @kernel, plate
+
+using ..FlatPPLValues: evaluate
+
+const V = Vector{Float64}
+const VI = Vector{Int}
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+const PREPARED = IdDict{Any,Any}()
+native(k, d) = get!(() -> RK.prepare(k; want=:out), PREPARED, k)(values(d)...)
+given(x) = x isa Union{Vector{V},Vector{VI}} ? RK.flatppl_segments(x) : x
+flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+# The written text has Julia's value, in the order of the series.
+function check(k, d)
+    src, julia = emit(k, d), flat(native(k, d))
+    @test src.dims == size(julia)
+    @test flat(evaluate(src, map(given, d))) ≈ julia
+    src
+end
+# Series with these lengths, whose entries all differ.
+series(lengths...) = [sin.((1.0:n) .+ 10i) for (i, n) in enumerate(lengths)]
+counts(lengths...) = [mod.((1:n) .* (i + 1), 5) for (i, n) in enumerate(lengths)]
+
+@kernel steps(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(1:length(v)) do t
+            -0.5 * (v[t] - a)^2
+        end
+        sum(s)
+    end
+end
+@kernel each_step(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(eachindex(v)) do t
+            v[t] * exp(a * t)
+        end
+        sum(s)
+    end
+end
+# A step reads its own series, another one, and a number of the group.
+@kernel two_series(b::V, y::Vector{V}, z::Vector{V}) = begin
+    out = plate(b, y, z) do m, v, w
+        c = w .* m
+        s = plate(1:length(v)) do t
+            before = t > 1 ? c[t-1] : m
+            v[t] * before
+        end
+        sum(s)
+    end
+end
+@kernel regression(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(2:length(v)) do t
+            (v[t] - a * v[t-1])^2
+        end
+        sum(s)
+    end
+end
+# The entries themselves, joined.
+@kernel residuals(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        plate(2:length(v)) do t
+            v[t] - a * v[t-1] * t
+        end
+    end
+end
+@kernel count_steps(a::Float64, n::Vector{VI}, y::Vector{V}) = begin
+    out = plate(n, y) do k, v
+        s = plate(1:length(k), k) do t, c
+            c * exp(a * v[t])
+        end
+        sum(s)
+    end
+end
+@kernel each_count(a::Float64, n::Vector{VI}) = begin
+    out = plate(n) do k
+        s = plate(k) do c
+            c * a
+        end
+        sum(s)
+    end
+end
+# Operations that need the positions, or the steps, as one array.
+@kernel weighted_positions(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        at = 1:length(v)
+        sum(v .* at) * a
+    end
+end
+@kernel centred_steps(a::Float64, y::Vector{V}) = begin
+    out = plate(y) do v
+        s = plate(1:length(v)) do t
+            a * (v[t] - sum(v))
+        end
+        sum(s)
+    end
+end
+
+@testset "An inner plate steps through series of different lengths" begin
+    for k in (steps, each_step)
+        src = check(k, (; a=0.5, y=series(2, 3)))
+        # As many series as steps, one series, and series without a step.
+        for y in (series(2, 2), series(3), series(1, 1, 1), series(0, 2, 0, 1), series(4, 1, 3))
+            @test check(k, (; a=0.5, y)).text == src.text
+        end
+    end
+    @test occursin("scan(", emit(steps, (; a=0.5, y=series(2, 3))).text)
+    src = check(two_series, (; b=[0.5, -1.0], y=series(2, 3), z=reverse.(series(2, 3))))
+    for lengths in ((2, 2), (1, 4, 2), (3, 0, 1))
+        y = series(lengths...)
+        @test check(two_series, (; b=cos.(1.0:length(y)), y, z=map(v -> v .+ 1, y))).text == src.text
+    end
+    # The third step reads the second entry of the other series.
+    @test check(two_series, (; b=[0.5, 1.0], y=series(2, 3), z=series(1, 2))).text == src.text
+    @test_throws ArgumentError emit(two_series, (; b=[0.5, 1.0], y=series(2, 3), z=series(1, 1)))
+    for k in (regression, residuals)
+        src = check(k, (; a=0.5, y=series(2, 3)))
+        for y in (series(2, 2), series(5), series(4, 2, 3))
+            @test check(k, (; a=0.5, y)).text == src.text
+        end
+        # The positions come from a scan over all steps, which runs once.
+        @test count("_later(", src.text) == 2
+        # The number of steps does not follow from array sizes then.
+        @test_throws "2:length(v) that is empty" emit(k, (; a=0.5, y=series(1, 3)))
+        @test_throws "2:length(v) that is empty" emit(k, (; a=0.5, y=series(0, 3)))
+    end
+    # Two series of one length at this binding can differ at the next.
+    @test emit(count_steps, (; a=0.5, n=counts(1, 2), y=series(3, 2))).text ==
+          emit(count_steps, (; a=0.5, n=counts(1, 2), y=series(1, 2))).text
+    src = check(count_steps, (; a=0.5, n=counts(2, 3), y=series(2, 3)))
+    @test check(count_steps, (; a=0.5, n=counts(1, 0, 4), y=series(1, 0, 4))).text == src.text
+    @test check(count_steps, (; a=0.5, n=counts(1, 2), y=series(3, 2))).text == src.text
+    @test_throws "outside a vector of the outer cell" emit(count_steps, (; a=0.5, n=counts(2, 3), y=series(3, 2)))
+    src = check(each_count, (; a=0.5, n=counts(2, 3)))
+    @test check(each_count, (; a=0.5, n=counts(0, 1, 4))).text == src.text
+    # FlatPPL has no array without entries.
+    for (k, d) in ((steps, (; a=0.5, y=series(0, 0))), (each_count, (; a=0.5, n=counts(0, 0))),
+                   (two_series, (; b=[0.5, 1.0], y=series(0, 0), z=series(0, 0))),
+                   (count_steps, (; a=0.5, n=counts(0, 0), y=series(0, 0))))
+        @test_throws "column of empty cells" emit(k, d)
+    end
+    # These cells are functions of their series, which need one length.
+    for k in (weighted_positions, centred_steps)
+        src = check(k, (; a=0.5, y=series(3, 3)))
+        @test check(k, (; a=0.5, y=series(2, 2, 2))).text == src.text
+        @test_throws ArgumentError emit(k, (; a=0.5, y=series(2, 3)))
+    end
+end
+
+@kernel reordered(a::Float64, y::Vector{V}, i::VI) = begin
+    c = plate(y) do v
+        v .* a
+    end
+    d = c[i]
+    out = plate(d) do v
+        sum(v .* v)
+    end
+end
+@kernel reordered_data(b::V, y::Vector{V}, i::VI) = begin
+    d = y[i]
+    out = plate(d, b) do v, m
+        sum(log.(v .+ m))
+    end
+end
+@kernel reordered_entries(a::Float64, y::Vector{V}, i::VI) = begin
+    c = plate(y) do v
+        v .* a
+    end
+    out = c[i]
+end
+# The plate iterates the order.
+@kernel by_order(b::V, y::Vector{V}, n::Vector{VI}, i::VI) = begin
+    c = plate(y) do v
+        2.0 .* v
+    end
+    out = plate(b, i) do m, j
+        sum(n[j] .* log.(y[j] .+ m)) + sum(c[j])
+    end
+end
+@kernel lengths_by_order(n::Vector{VI}, i::VI) = begin
+    out = plate(i) do j
+        length(n[j]) * 1.0
+    end
+end
+# Two orders one after the other, and then steps through the series.
+@kernel ordered_twice(a::Float64, y::Vector{V}, i::VI) = begin
+    c = plate(y) do v
+        v .* a
+    end
+    d = c[i]
+    e = d[i]
+    out = plate(e) do v
+        s = plate(2:length(v)) do t
+            v[t] - v[t-1]
+        end
+        sum(s)
+    end
+end
+
+@testset "Whole series in another order" begin
+    ns(y) = [mod.(1:length(v), 3) for v in y]
+    for k in (reordered, reordered_data, reordered_entries, by_order, ordered_twice)
+        inputs(y, i) = (; a=0.5, b=collect(1.5 .+ (1.0:length(y))), y, n=ns(y), i)
+        data(y, i) = NamedTuple{Tuple(k.have_names)}(inputs(y, i))
+        src = check(k, data(series(2, 3), [2, 1]))
+        for (y, i) in ((series(2, 2), [2, 1]), (series(2, 4, 3), [3, 1, 2]), (series(2, 4, 3), [1, 3, 2]))
+            @test check(k, data(y, i)).text == src.text
+        end
+        # The scan that orders the entries runs once for each order.
+        @test 2 <= count("_ordered(", src.text) <= 3
+        # The order that changes nothing is one of them.
+        @test check(k, data(series(2, 3), [1, 2])).text == src.text
+        for i in ([1, 1], [2, 2])
+            @test_throws "take each of them once" emit(k, data(series(2, 3), i))
+        end
+        @test_throws ArgumentError emit(k, data(series(2, 3), [0, 1]))
+        @test_throws ArgumentError emit(k, data(series(2, 3), [3, 1]))
+    end
+    # A series without entries keeps its place in the order.
+    for k in (reordered, reordered_data, by_order)
+        inputs(y, i) = (; a=0.5, b=collect(1.5 .+ (1.0:length(y))), y, n=ns(y), i)
+        data(y, i) = NamedTuple{Tuple(k.have_names)}(inputs(y, i))
+        src = emit(k, data(series(2, 3), [2, 1]))
+        for (y, i) in ((series(0, 3), [2, 1]), (series(2, 0, 1), [2, 3, 1]), (series(0, 0, 2, 0), [4, 3, 2, 1]))
+            @test check(k, data(y, i)).text == src.text
+        end
+    end
+    src = check(lengths_by_order, (; n=counts(2, 0, 3), i=[3, 1, 2]))
+    @test check(lengths_by_order, (; n=counts(1, 2), i=[2, 1])).text == src.text
+    @test_throws "take each of them once" emit(reordered, (; a=0.5, y=series(2, 3), i=[2]))
+    @test_throws "take each of them once" emit(reordered, (; a=0.5, y=series(2, 3), i=[2, 1, 2]))
+end
+
+@kernel joined(a::V, y::Vector{V}) = begin
+    c = plate(y) do v
+        v .* a[1]
+    end
+    d = plate(y) do v
+        v .* a[2]
+    end
+    e = vcat(c, d)
+    out = plate(e) do v
+        sum(v .* v)
+    end
+end
+# Data beside computed series, with a number for each of all series.
+@kernel joined_data(a::Float64, b::V, y::Vector{V}, z::Vector{V}) = begin
+    c = plate(z) do v
+        exp.(v .* a)
+    end
+    e = vcat(y, c, z)
+    out = plate(e, b) do v, m
+        sum(log.(v .+ m))
+    end
+end
+@kernel joined_entries(a::Float64, y::Vector{V}, z::Vector{V}) = begin
+    c = plate(z) do v
+        v .* a
+    end
+    out = vcat(y, c)
+end
+@kernel joined_counts(b::V, n::Vector{VI}, m::Vector{VI}) = begin
+    e = vcat(n, m)
+    out = plate(e, b) do k, x
+        sum(k .* x) + length(k)
+    end
+end
+# Joined series with an entry of their own, then in another order.
+@kernel joined_then_ordered(b::V, y::Vector{V}, z::Vector{V}, i::VI) = begin
+    c = plate(y, b) do v, m
+        vcat(m, v)
+    end
+    d = plate(z, b) do v, m
+        vcat(v .* m, m)
+    end
+    e = vcat(c, d)
+    f = e[i]
+    out = plate(f) do v
+        s = plate(1:length(v)) do t
+            v[t] * t
+        end
+        sum(s)
+    end
+end
+@kernel joined_singletons(a::V, y::Vector{V}) = begin
+    c = vcat.(a)
+    d = plate(y) do v
+        v .+ 0.4
+    end
+    e = vcat(c, d)
+    out = plate(e) do v
+        sum(v)
+    end
+end
+@kernel joined_pairs(a::V, y::Vector{V}, i::VI) = begin
+    c = vcat.(a, 1 .- a)
+    e = vcat(y, c)
+    f = e[i]
+    out = plate(f) do v
+        sum(v .* v)
+    end
+end
+@kernel joined_rows(a::V, b::V) = begin
+    c = vcat.(a, 1 .- a)
+    d = vcat.(b)
+    out = vcat(c, d)
+end
+@kernel joined_with_numbers(b::V, y::Vector{V}) = begin
+    e = vcat(y, [b])
+    out = plate(e) do v
+        sum(v)
+    end
+end
+
+@testset "Series of several columns joined" begin
+    src = check(joined, (; a=[0.1, 0.7], y=series(2, 3)))
+    for y in (series(2, 2), series(4), series(0, 3, 1), series(2, 0))
+        @test check(joined, (; a=[0.1, 0.7], y)).text == src.text
+    end
+    src = check(joined_data, (; a=0.3, b=collect(2.0 .+ (1.0:5)), y=series(3), z=series(2, 1)))
+    @test check(joined_data, (; a=0.3, b=collect(2.0 .+ (1.0:7)), y=series(0, 2, 1), z=series(1, 0))).text == src.text
+    src = check(joined_entries, (; a=0.3, y=series(3, 1), z=series(2)))
+    @test check(joined_entries, (; a=0.3, y=series(1), z=series(2, 2, 4))).text == src.text
+    src = check(joined_counts, (; b=[0.5, 1.5, -1.0], n=counts(2, 1), m=counts(3)))
+    @test check(joined_counts, (; b=[0.5, 1.5, -1.0], n=counts(0), m=counts(3, 0))).text == src.text
+    src = check(joined_then_ordered, (; b=[0.5, 1.5], y=series(2, 3), z=series(1, 4), i=[3, 1, 4, 2]))
+    @test check(joined_then_ordered, (; b=[0.5], y=series(2), z=series(2), i=[2, 1])).text == src.text
+    @test_throws ArgumentError emit(joined_with_numbers, (; b=[0.5], y=series(2)))
+end
+
+@testset "Join computed rows to other columns" begin
+    data = (; a=[0.1, 0.2], y=[[1.0, 2.0, 3.0], [4.0]])
+    src = check(joined_singletons, data)
+    @test native(joined_singletons, data) ≈ [0.1, 0.2, 7.2, 4.4]
+    @test check(joined_singletons, (; a=[0.6], y=series(0, 2, 4))).text == src.text
+    src = check(joined_pairs, (; data..., i=[3, 1, 4, 2]))
+    @test check(joined_pairs, (; a=[0.6], y=series(2, 0), i=[2, 3, 1])).text == src.text
+    src = check(joined_rows, (; a=[0.1, 0.2], b=[0.5]))
+    @test check(joined_rows, (; a=[0.6], b=[0.4, 0.3, 0.7])).text == src.text
+end
+
+end
+
+module FlatPPLSlopes
+import LogExpFunctions
+using LogExpFunctions: logsumexp
+
+# A number with a slope. FlatPPL's reverse mode multiplies the derivative of an
+# arm that is not selected by zero, which leaves NaN if that derivative is not
+# finite. Here ifelse does the same.
+struct Slope <: Real
+    value::Float64
+    slope::Float64
+end
+Slope(x::Real) = Slope(x, 0.0)
+Slope(x::Slope) = x
+Base.promote_rule(::Type{Slope}, ::Type{<:Real}) = Slope
+Base.convert(::Type{Slope}, x::Real) = Slope(x)
+Base.:+(a::Slope, b::Slope) = Slope(a.value + b.value, a.slope + b.slope)
+Base.:-(a::Slope, b::Slope) = Slope(a.value - b.value, a.slope - b.slope)
+Base.:*(a::Slope, b::Slope) = Slope(a.value * b.value, a.slope * b.value + a.value * b.slope)
+Base.:/(a::Slope, b::Slope) = Slope(a.value / b.value, (a.slope - a.value / b.value * b.slope) / b.value)
+Base.:-(a::Slope) = Slope(-a.value, -a.slope)
+Base.exp(a::Slope) = Slope(exp(a.value), exp(a.value) * a.slope)
+Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
+Base.:<(a::Slope, b::Slope) = a.value < b.value
+Base.:<=(a::Slope, b::Slope) = a.value <= b.value
+Base.isfinite(a::Slope) = isfinite(a.value)
+Base.ifelse(c::Bool, a::Slope, b::Slope) = Slope(ifelse(c, a.value, b.value), c * a.slope + !c * b.slope)
+Base.ifelse(c::Bool, a::Slope, b::Real) = ifelse(c, a, Slope(b))
+Base.ifelse(c::Bool, a::Real, b::Slope) = ifelse(c, Slope(a), b)
+function LogExpFunctions.logsumexp(x::AbstractVector{Slope})
+    values = [a.value for a in x]
+    total = logsumexp(values)
+    share = isfinite(total) ? exp.(values .- total) : zero(values)
+    Slope(total, sum(share .* [a.slope for a in x]))
+end
+end
+
+module FlatPPLVectorScanTests
+
+using Test
+import ReactiveKernels as RK
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
+using ReactiveKernels: @kernel, plate, scan
+using LogExpFunctions: logsumexp
+using ..FlatPPLSlopes: Slope
+
+using ..FlatPPLValues: evaluate, target
+
+const V = Vector{Float64}
+const M = Matrix{Float64}
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+const PREPARED = IdDict{Any,Any}()
+native(k, d) = get!(() -> RK.prepare(k; want=:out), PREPARED, k)(values(d)...)
+function check(k, d)
+    src, julia = emit(k, d), native(k, d)
+    @test src.dims == size(julia)
+    @test evaluate(src, d) ≈ julia
+    src
+end
+# The text of a kernel serves every size.
+function same_text(k, first, others...)
+    src = check(k, first)
+    for d in others
+        @test check(k, d).text == src.text
+    end
+    src
+end
+
+# The library's laws of a hidden Markov model.
+@kernel law(E::M, A::M, p::V) = begin
+    out = Laws.hmm_logdensity(E, A, p)
+end
+@kernel log_law(E::M, A::M, p::V) = begin
+    out = Laws.hmm_log_weights_logdensity(E, log.(A), log.(p))
+end
+
+@kernel paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
+@kernel flat_paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        m = length(v)
+        k = length(p)
+        w = plate(1:(m * k)) do j
+            t = (j - 1) % m + 1
+            q = (j - 1) ÷ m + 1
+            -0.5 * (v[t] - mu[q])^2
+        end
+        E = reshape(w, m, k)
+        Laws.hmm_logdensity(E, A, p)
+    end
+end
+@kernel logpaths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        E = -0.5 .* (v .- transpose(mu)) .^ 2
+        Laws.hmm_log_weights_logdensity(E, A, p)
+    end
+end
+@kernel two_paths(y::Vector{V}, mu::V, A::M, p::V) = begin
+    out = plate(y) do v
+        a = -0.5 .* abs2.(v .- mu[1])
+        b = -0.5 .* abs2.(v .- mu[2])
+        Laws.hmm_logdensity(hcat(a, b), A, p)
+    end
+end
+function groups(lengths, k, zero, in_logs)
+    y = [sin.(1.0:n) .+ i / 5 for (i, n) in enumerate(lengths)]
+    mu = collect(1:k) ./ k
+    A = [1.0 + i + j^2 for i in 1:k, j in 1:k]
+    zero && k > 1 && (A[1, 2] = 0.0)
+    A ./= sum(A; dims=2)
+    p = fill(1.0 / k, k)
+    in_logs ? (; y, mu, A=log.(A), p=log.(p)) : (; y, mu, A, p)
+end
+@testset "A hidden Markov law starts afresh for each series" begin
+    for k in (paths, flat_paths, logpaths, two_paths)
+        texts = String[]
+        for (lens, states) in (([1], 1), ([2, 2, 2], 2), ([3, 1, 2], 3), ([1, 4], 2)), zero in (false, true)
+            k === two_paths && states != 2 && continue
+            d = groups(lens, states, zero, k === logpaths)
+            src = emit(k, d)
+            result = evaluate(src, (; d..., y=RK.flatppl_segments(d.y)))
+            @test src.dims == (length(lens),)
+            @test result ≈ native(k, d)
+            push!(texts, src.text)
+        end
+        @test allequal(texts)
+    end
+    d = groups([4, 8], 2, false, false)
+    src = emit(flat_paths, d)
+    @test evaluate(src, (; d..., y=RK.flatppl_segments(d.y))) ≈ native(paths, d)
+    @test src.text == emit(flat_paths, groups([1, 3, 2], 3, false, false)).text
+    @test_throws ArgumentError emit(flat_paths, (; d..., mu=[0.0]))
+    @test_throws ArgumentError emit(flat_paths, (; d..., y=[Float64[], [1.0]]))
+    d = groups([2, 3], 2, false, false)
+    @test_throws ArgumentError emit(paths, (; d..., A=ones(3, 2)))
+    @test_throws ArgumentError emit(paths, (; d..., mu=[1., 2., 3.]))
+    @test_throws ArgumentError emit(paths, (; d..., y=[Float64[], [1.0]]))
+end
+
+# The recursion as a model writes it: the first entry starts it, and a step
+# returns the weights of the states and their sum.
+@kernel own_law(y::V, mu::V, logA::M, logp::V) = begin
+    first_weights = logp .- 0.5 .* (y[1] .- mu) .^ 2
+    n = length(y)
+    totals = scan(y[2:n]; init=first_weights) do weights, x
+        moved = vec(logsumexp(weights .+ logA; dims=1))
+        next = moved .- 0.5 .* (x .- mu) .^ 2
+        (next, logsumexp(next))
+    end
+    out = totals[n - 1]
+end
+# Each step reads a row, whose third entry scales the moves.
+@kernel by_rows(rows::M, logA::M, logp::V) = begin
+    totals = scan(eachrow(rows); init=logp) do weights, row
+        next = vec(logsumexp(weights .+ row[3] .* logA; dims=1)) .+ row[1] .* logp .- row[2]
+        (next, logsumexp(next))
+    end
+    out = sum(totals)
+end
+# A row holds the moves and the emissions of its step, one half each.
+@kernel by_halves(rows::M, logp::V) = begin
+    totals = scan(eachrow(rows); init=logp) do weights, row
+        k = length(row) ÷ 2
+        next = logsumexp(weights .+ row[1:k]) .+ row[(k + 1):(2 * k)]
+        (next, logsumexp(next))
+    end
+    out = totals
+end
+@kernel by_columns(columns::M, start::V) = begin
+    out = scan(eachcol(columns); init=start) do s, column
+        next = 0.5 .* s .+ column
+        (next, sum(next .^ 2))
+    end
+end
+@kernel into_rows(m::M) = begin
+    out = vec(logsumexp(m; dims=2)) .+ vec(sum(m; dims=2))
+end
+@kernel into_columns(m::M) = begin
+    out = vec(logsumexp(m; dims=1)) .+ vec(sum(m; dims=1))
+end
+
+# Without vec both are matrices with one row or one column.
+@kernel one_row(m::M) = out = sum(m; dims=1)
+@kernel one_column(m::M) = out = sum(m; dims=2)
+@kernel one_log_row(m::M) = out = logsumexp(m; dims=1)
+@kernel one_log_column(m::M) = out = logsumexp(m; dims=2)
+@kernel weighted_rows(m::M, w::V) = out = sum((sum(m; dims=1) * w) .^ 2)
+
+@testset "A scan that carries one number per state" begin
+    emissions(T, K) = [-3abs(sin(1.7t + 2.3k)) for t in 1:T, k in 1:K]
+    moves(K) = (r = [abs(sin(3i + j)) + 0.05 for i in 1:K, j in 1:K]; r ./ sum(r; dims=2))
+    inputs(T, K) = (; E=emissions(T, K), A=moves(K), p=fill(1 / K, K))
+    for k in (law, log_law)
+        src = same_text(k, inputs(5, 2), inputs(1, 1), inputs(3, 1), inputs(1, 2), inputs(4, 3), inputs(9, 4))
+        # One scan over the steps, and none over the states.
+        @test count("scan(", src.text) == 1
+        # A helper such as _log_max_float() cannot be a FlatPPL function.
+        @test !occursin(r"\w+\(\)", src.text)
+        # No path enters the first state.
+        d = inputs(4, 3)
+        d.A[:, 1] .= 0
+        @test check(k, d).text == src.text
+        @test_throws ArgumentError emit(k, merge(d, (; p=[0.5, 0.5])))
+        # Weights that do not depend on the state entered are not repeated.
+        @test_throws ArgumentError emit(k, merge(d, (; A=fill(0.5, 3, 1))))
+    end
+    series(n, K) = (; y=sin.(1.0:n), mu=collect(0.1:0.6:0.6K), logA=log.(moves(K)), logp=fill(-log(K), K))
+    @test count("scan(", same_text(own_law, series(5, 2), series(2, 2), series(4, 3), series(3, 1)).text) == 1
+    rows(n, K) = (; rows=[sin(i + 2.0j) for i in 1:n, j in 1:3], logA=log.(moves(K)), logp=fill(-log(K), K))
+    same_text(by_rows, rows(4, 2), rows(1, 2), rows(3, 3))
+    halves(n, K) = (; rows=[sin(i + 2.0j) for i in 1:n, j in 1:2K], logp=fill(-log(K), K))
+    same_text(by_halves, halves(4, 2), halves(2, 1), halves(3, 3))
+    columns(n, K) = (; columns=[sin(i + 2.0j) for i in 1:K, j in 1:n], start=collect(1.0:K))
+    same_text(by_columns, columns(4, 2), columns(1, 3), columns(3, 1))
+    for k in (into_rows, into_columns, one_row, one_column, one_log_row, one_log_column)
+        same_text(k, (; m=emissions(4, 2)), (; m=emissions(2, 3)), (; m=emissions(1, 1)))
+    end
+    weighted(n, K) = (; m=emissions(n, K), w=collect(0.5:K))
+    same_text(weighted_rows, weighted(4, 2), weighted(2, 3), weighted(1, 1))
+end
+
+@testset "The derivative of a hidden Markov law at weights that are zero" begin
+    # The law without logarithms, for weights that stay within Float64's range.
+    function plain(E, A, p)
+        weights = p .* exp.(E[1, :])
+        for t in 2:size(E, 1)
+            weights = vec(sum(weights .* A; dims=1)) .* exp.(E[t, :])
+        end
+        log(sum(weights))
+    end
+    E = [-1.2 -0.4 -2.0; -0.3 -1.9 -0.8; -2.2 -0.6 -1.1; -0.9 -0.7 -0.2]
+    forward_only, never_entered = [0.6 0.4 0.0; 0.0 0.5 0.5; 0.0 0.0 1.0], [0.0 0.4 0.6; 0.0 0.5 0.5; 0.0 0.9 0.1]
+    for A in (forward_only, never_entered), p in ([1.0, 0.0, 0.0], [0.2, 0.3, 0.5])
+        d = (; E, A, p)
+        text = target(emit(law, d))
+        along(name, direction) = map(keys(d)) do k
+            k === name ? Slope.(d[k], direction) : Slope.(d[k])
+        end
+        # The slope along each entry, zeros included, and along a common factor.
+        for name in keys(d), entry in [collect(eachindex(d[name])); 0]
+            direction = entry == 0 ? d[name] : [i == entry ? 1.0 : 0.0 for i in reshape(eachindex(d[name]), size(d[name]))]
+            x = along(name, direction)
+            ours, expected = text(NamedTuple{keys(d)}(x)), plain(x...)
+            @test ours.value ≈ expected.value
+            @test ours.slope ≈ expected.slope atol=1e-12
+        end
+    end
+    # The weights of the states lie more than exp(745) apart, so some leave
+    # Float64's range. The expected slope is a difference in 4096-bit numbers.
+    far = [0.0 -800.0 -5.0; -900.0 0.0 -3.0; 0.0 -1.0 -760.0; -2.0 -2.0 -2.0]
+    moves = [0.0 0.5 0.5; 0.3 0.0 0.7; 1.0 0.0 0.0]
+    almost_lost = [0.0 0.0; -900.0 0.0; 0.0 -700.0; 0.0 -700.0; 0.0 -1.0]
+    # A single zero initial or transition weight has slope exp(701) or exp(709).
+    # Two zero transitions into one state each have slope exp(710)/2.
+    # With unequal starts their slopes can be exp(709) and 1, even if the
+    # smaller share on its own would round to zero on the target.
+    identity_moves = [1.0 0.0; 0.0 1.0]
+    into_first = [1.0 0.0 0.0; 1.0 0.0 0.0; 1.0 0.0 0.0]
+    for d in ((; E=far, A=moves, p=[1.0, 0.0, 0.0]), (; E=far, A=moves, p=[1.0, 1e-300, 1.0]),
+            (; E=[-701.0 0.0], A=identity_moves, p=[1.0, 0.0]),
+            (; E=[0.0 -Inf; -709.0 0.0], A=identity_moves, p=[1.0, 0.0]),
+            (; E=[0.0 0.0 -Inf; -710.0 -Inf 0.0], A=into_first, p=[0.5, 0.5, 0.0]),
+            (; E=[0.0 -709.0 -Inf; -709.0 -Inf 0.0], A=into_first, p=[0.5, 0.5, 0.0]),
+            (; E=almost_lost, A=[1.0 0.0; 0.001 0.999], p=[0.5, 0.5]))
+        text = target(emit(law, d))
+        setprecision(BigFloat, 4096) do
+            exact = map(x -> big.(x), d)
+            value, by = plain(exact...), big(10.0)^-600
+            for name in keys(d), entry in eachindex(d[name])
+                here = reshape(eachindex(d[name]) .== entry, size(d[name]))
+                moved = merge(exact, NamedTuple{(name,)}((exact[name] .+ by .* here,)))
+                ours = text(map(k -> Slope.(d[k], k === name ? 1.0 .* here : 0.0), NamedTuple{keys(d)}(keys(d))))
+                @test ours.value ≈ Float64(value)
+                @test ours.slope ≈ Float64((plain(moved...) - value) / by) atol=1e-12 rtol=1e-12
+            end
+        end
+    end
+    # Even a slope that overflows must leave the log density intact.
+    d = (; E=[-2000.0 0.0], A=identity_moves, p=[1.0, 0.0])
+    @test target(emit(law, d))(d) == -2000.0
+end
+
+# A carry with fields. The output is one of them, or a value of its own.
+@kernel level_and_states(x::V, start::V, a::Float64) = begin
+    out = scan(x; init=(; states=start, level=a)) do s, v
+        states = 0.5 .* s.states .+ v
+        level = s.level + sum(states)
+        ((; states, level), level)
+    end
+end
+@kernel own_output(x::V, start::V, a::Float64) = begin
+    out = scan(x; init=(; states=start, level=a)) do s, v
+        states = 0.5 .* s.states .+ v
+        ((; states, level=s.level * a), sum(states) - s.level)
+    end
+end
+@kernel number_and_output(x::V, a::Float64) = begin
+    out = scan(x; init=a) do s, v
+        (0.5 * s + v, s * v)
+    end
+end
+@kernel state_per_step(x::V, start::V) = begin
+    states = scan(x; init=start) do s, v
+        next = s .+ v
+        (next, next)
+    end
+    out = sum(states[1])
+end
+@kernel shrinking(x::V, start::V) = begin
+    out = scan(x; init=start) do s, v
+        ([v, v], sum(s))
+    end
+end
+@kernel with_start(x::V, start::V) = begin
+    out = scan(x; init=start, include_init=true) do s, v
+        next = s .+ v
+        (next, sum(next))
+    end
+end
+
+@testset "A scan's carry and its output" begin
+    d(n, K) = (; x=sin.(1.0:n), start=collect(1.0:K), a=0.7)
+    for k in (level_and_states, own_output)
+        same_text(k, d(4, 2), d(1, 2), d(3, 1))
+    end
+    same_text(number_and_output, (; x=sin.(1.0:4), a=0.7), (; x=[0.3], a=-0.2))
+    @test_throws "distinct carry and output" emit(state_per_step, (; x=[0.1, 0.2], start=[1.0, 2.0]))
+    @test_throws "length of its carry" emit(shrinking, (; x=[0.1, 0.2], start=[1.0, 2.0, 3.0]))
+    @test_throws "include_init" emit(with_start, (; x=[0.1, 0.2], start=[1.0, 2.0]))
+end
+
+# One way to compute a value reads the scan's own outputs, which FlatPPL cannot
+# do. The other costs more. Julia takes the first, and the text the second.
+@kernel two_ways(x::V) = begin
+    n = length(x)
+    path = scan(1:n; init=0.0, history=0.0) do s, t, earlier
+        v = t == 1 ? x[1] : earlier[t-1] + x[t]
+        (v, v)
+    end
+    @recipe out = path[n]
+    @recipe (cost = 100) out = sum(x)
+end
+@kernel only_way(x::V) = begin
+    n = length(x)
+    path = scan(1:n; init=0.0, history=0.0) do s, t, earlier
+        v = t == 1 ? x[1] : earlier[t-1] + x[t]
+        (v, v)
+    end
+    out = path[n]
+end
+
+@testset "A graph with another way to compute a value" begin
+    @test any(r -> RK.recipe_kind(r) === :scan, RK.plan(two_ways; want=:out).recipes)
+    @test check(two_ways, (; x=[0.1, 0.2, 0.4])).text == "kernel(port1) = sum(port1)"
+    @test_throws "history=" emit(only_way, (; x=[0.1, 0.2, 0.4]))
+end
+
+end
+
+module FlatPPLProductTests
+
+using Test
+import ReactiveKernels as RK
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: @kernel, plate, scan
+
+using ..FlatPPLValues: evaluate
+
+const V = Vector{Float64}
+const VI = Vector{Int}
+emit(k, d) = RK.flatppl_source(k, d; want=:out)
+given(x) = x isa Vector{V} ? RK.flatppl_segments(x) : x
+flat(x) = x isa AbstractVector{<:AbstractVector} ? reduce(vcat, x) : x
+# One text for all inputs, with Julia's value for each.
+function check(k, inputs...)
+    prepared = RK.prepare(k; want=:out)
+    texts = map(inputs) do d
+        src, julia = emit(k, d), flat(prepared(values(d)...))
+        @test src.dims == size(julia)
+        @test flat(evaluate(src, map(given, d))) ≈ julia
+        src.text
+    end
+    @test allequal(texts)
+    first(texts)
+end
+
+@kernel product(x::V) = begin
+    out = prod(x)
+end
+@kernel squares(x::V, s::Float64) = begin
+    out = s * prod(abs2, x)
+end
+@kernel guarded(x::V, a::Float64) = begin
+    out = a > 0.0 ? prod(x) : a
+end
+@kernel matrix(m::Matrix{Float64}, x::V) = begin
+    out = prod(m) + prod(m .* x)
+end
+@kernel rows(m::Matrix{Float64}) = begin
+    out = plate(eachrow(m)) do v
+        prod(v)
+    end
+end
+@testset "Products of real numbers" begin
+    @test check(product, (; x=[0.7, -1.3, 0.4]), (; x=[0.0, 2.0]), (; x=[3.0])) == "kernel(port1) = prod(port1)"
+    check(squares, (; x=[0.7, -1.3], s=0.5), (; x=[2.0], s=0.5))
+    check(guarded, (; x=[0.7, -1.3], a=0.4), (; x=[0.7, -1.3], a=-0.4))
+    check(matrix, (; m=[0.5 2.0 0.3; 1.0 -0.7 0.9], x=[1.5, 0.5]))
+    check(rows, (; m=[0.5 2.0; 1.0 -0.7; 3.0 0.1]))
+end
+
+@kernel basis(modes::VI, s::Float64) = begin
+    B = prod(modes)
+    out = sum(s .* sqrt.(1:B))
+end
+@kernel one_more(modes::VI, x::Float64) = begin
+    w = plate(1:(prod(modes) + 1)) do i
+        x * i
+    end
+    out = sum(w) / prod(modes)
+end
+@kernel table(modes::VI, x::V) = begin
+    w = reshape(x[1:prod(modes)], modes[1], :)
+    out = sum(vec(sum(w; dims=1)) .^ 2)
+end
+@kernel cells(modes::VI, x::V, z::V) = begin
+    out = plate(z) do a
+        sum(a .* x[1:prod(modes)]) + sum(x[2:(prod(modes) + 1)])
+    end
+end
+@kernel part(modes::VI, x::V) = begin
+    out = x[1] * prod(modes[2:3]) + prod(modes .+ 1) + x[prod(modes[2:3])]
+end
+@testset "A product of integers is a size" begin
+    text = check(basis, (; modes=[2, 3], s=0.6), (; modes=[4], s=0.6), (; modes=[2, 2, 2], s=0.6))
+    @test occursin("zeros(prod(port1))", text)
+    check(one_more, (; modes=[2, 3], x=0.3), (; modes=[2, 2], x=0.3))
+    check(table, (; modes=[2, 1, 3], x=collect(1.0:7)), (; modes=[2, 2], x=collect(1.0:4)))
+    x = [0.3, 0.4, 0.5, 0.7, 0.9]
+    check(cells, (; modes=[1, 2], x, z=[1.0, 2.0]), (; modes=[2, 2], x, z=[1.0, 2.0, 3.0]))
+    check(part, (; modes=[7, 1, 2], x=[0.4, 0.7]), (; modes=[7, 2, 2], x=[0.4, 0.7, 0.1, 0.2]))
+end
+
+@kernel axis_strides(modes::VI) = begin
+    out = plate(1:length(modes)) do j
+        prod(modes[1:j-1])
+    end
+end
+@kernel frequencies(modes::VI, width::V) = begin
+    rows = plate(1:prod(modes)) do b
+        row = plate(1:length(modes)) do j
+            mode = div(b - 1, prod(modes[1:j-1])) % modes[j] + 1
+            (mode * pi / (2 * width[j]))^2
+        end
+        row
+    end
+    out = stack(rows; dims=1)
+end
+@kernel given_strides(modes::VI, width::V, stride::VI) = begin
+    rows = plate(1:prod(modes)) do b
+        row = plate(1:length(modes)) do j
+            mode = div(b - 1, stride[j]) % modes[j] + 1
+            (mode * pi / (2 * width[j]))^2
+        end
+        row
+    end
+    out = isempty(rows) ? zeros(0, length(modes)) : stack(rows; dims=1)
+end
+@kernel remainders(a::VI, b::VI) = out = rem.(a, b)
+
+@testset "Products before each axis and the remainder of an integer quotient" begin
+    inputs = ((; modes=[4]), (; modes=[2, 3]), (; modes=[2, 1, 3]))
+    text = check(axis_strides, inputs..., (; modes=[-2, 0, 3]))
+    @test count("scan(", text) == 1
+    @test evaluate(emit(axis_strides, inputs[2]), inputs[2]) == [1, 2]
+    @test_throws OverflowError emit(axis_strides, (; modes=[typemax(Int), 2, 1]))
+    # The last entry never occurs in a prefix.
+    check(axis_strides, (; modes=[typemax(Int), 2]))
+    data = map(inputs) do d
+        (; d.modes, width=collect(1.0:length(d.modes)) .+ 0.5)
+    end
+    @test count("scan(", check(frequencies, data...)) == 1
+    check(given_strides, map(d -> (; d..., stride=[prod(d.modes[1:j-1]) for j in eachindex(d.modes)]), data)...)
+    check(remainders, (; a=[-7, 7, -7, 7, 0], b=[3, -3, -3, 3, 2]), (; a=[6], b=[-3]))
+    @test_throws "zero" emit(remainders, (; a=[1, 2], b=[1, 0]))
+    @test_throws "empty scan or plate range" emit(frequencies, (; modes=[2, 0], width=[0.7, 0.8]))
+end
+
+@kernel stacked_columns(z) = begin
+    pieces = plate(axes(z, 2)) do b
+        2.0 .* z[:, b]
+    end
+    out = stack(pieces; dims=2)
+end
+@kernel stacked_rows(z) = begin
+    pieces = plate(axes(z, 2)) do b
+        2.0 .* z[:, b]
+    end
+    out = stack(pieces; dims=1)
+end
+@kernel column_totals(z) = begin
+    out = plate(axes(z, 2)) do b
+        sum(2.0 .* z[:, b])
+    end
+end
+@kernel column_products(A, z, indices) = begin
+    pieces = plate(indices) do b
+        A * z[:, b]
+    end
+    out = stack(pieces; dims=2)
+end
+@kernel invalid_stack(a) = out = stack(vcat.(a); dims=3)
+
+@testset "Stack a plate of vectors as rows or columns" begin
+    z = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    inputs = ((; z), (; z=permutedims(z)), (; z=z[:, 1:1]), (; z=z[1:1, :]))
+    @test occursin("colstack(", check(stacked_columns, inputs...))
+    @test occursin("rowstack(", check(stacked_rows, inputs...))
+    check(column_totals, inputs...)
+    @test evaluate(emit(stacked_columns, (; z)), (; z)) == 2 .* z
+    @test evaluate(emit(stacked_rows, (; z)), (; z)) == 2 .* transpose(z)
+    @test evaluate(emit(column_totals, (; z)), (; z)) == [10, 14, 18]
+
+    A = [1.0 2.0; 0.0 -0.5]
+    d = (; A, z, indices=[3, 1, 3])
+    check(column_products, d, (; A=permutedims(z), z, indices=[2, 1]))
+    @test evaluate(emit(column_products, d), d) == A * z[:, d.indices]
+    @test_throws "column index outside" emit(column_products, (; A, z, indices=[2, 4]))
+    @test_throws "dims=1 or dims=2" emit(invalid_stack, (; a=[1.0, 2.0]))
+end
+
+@kernel prefix_steps(m::Int, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:m])
+        (y, y)
+    end
+end
+@kernel longer_steps(m::Int, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:(m + 1)])
+        (y, y)
+    end
+end
+@kernel product_steps(n::VI, x::V, z::V) = begin
+    out = scan(z; init=0.0) do c, a
+        y = c * a + sum(x[1:prod(n)])
+        (y, y)
+    end
+end
+@kernel varying_steps(ns::VI, x::V) = begin
+    out = scan(ns; init=0.0) do c, n
+        y = c + sum(x[1:n])
+        (y, y)
+    end
+end
+@testset "A range shared by all scan steps" begin
+    x, z = [0.3, 0.4, 0.5, 0.9], [1.0, 2.0, 0.4]
+    for k in (prefix_steps, longer_steps, product_steps)
+        d(m) = k === product_steps ? (; n=m == 2 ? [1, 3] : [m], x, z) : (; m, x, z)
+        text = check(k, d(1), d(2), (; d(3)..., z=[0.6]))
+        @test count("scan(", text) == 1
+        @test occursin("ctx.range", text)
+        @test !occursin("zeros(ctx.", text)
+        @test_throws "index outside" emit(k, d(5))
+    end
+    for ns in ([2, 2], [1, 2])
+        @test_throws "range size" emit(varying_steps, (; ns, x))
+    end
+end
+
+@kernel part_size(modes::VI, x::V) = begin
+    out = sum(x[1:prod(modes[1:2])])
+end
+@kernel part_zeros(modes::VI, x::V) = begin
+    out = sum(x[1] .+ zeros(prod(modes .+ 1)))
+end
+@kernel part_rows(modes::VI, x::V) = begin
+    w = reshape(x, prod(modes[1:2]), modes[3])
+    out = sum(vec(sum(w; dims=2)) .^ 2)
+end
+@kernel entries(modes::VI, x::V) = begin
+    out = sum(x[1:(modes[1] * modes[2])])
+end
+@kernel cell_size(modes::VI, x::V) = begin
+    out = plate(1:2) do i
+        sum(x[1:prod(modes .* i)])
+    end
+end
+@testset "FlatPPL does not fix every product when it compiles" begin
+    d = (; modes=[2, 1, 3], x=collect(1.0:6))
+    for k in (part_size, part_zeros, part_rows)
+        @test_throws "an array size from the product of computed integers" emit(k, d)
+    end
+    check(entries, d)
+    @test_throws "prod of integers that a cell computes" emit(cell_size, (; modes=[2, 1], x=collect(1.0:9)))
+end
+
+# `modes .* t` has one entry per mode. The scan has as many steps as there are modes.
+@kernel positions(modes::VI, x::V) = begin
+    path = scan(1:2; init=0.0) do total, t
+        y = total + sum(x[modes .* t])
+        (y, y)
+    end
+    out = sum(path)
+end
+@kernel step_product(modes::VI, x::V) = begin
+    path = scan(1:2; init=0.0) do total, t
+        y = total + x[prod(modes .* t)]
+        (y, y)
+    end
+    out = sum(path)
+end
+
+# The interval of the position is wider than x. Only the values of the cells prove it,
+# through a sum, a minimum and a condition that are formed in several steps.
+@kernel by_steps(x, n, k, s) = begin
+    out = plate(1:length(x)) do i
+        g = div(i - 1, n) + 1
+        t = i - (g - 1) * n
+        a = x[1 + (t - 1) + (g - 1) * n - s]
+        b = x[min(i + 1, length(x), k * n)]
+        0 < t && t + g > 2 && i > 1 ? a * x[i - 1] - b : a - b
+    end
+end
+@testset "A position formed in several steps" begin
+    d = (x=[1.5, -0.5, 2.0, 0.25, 3.0, -1.0], n=3, k=2, s=0)
+    check(by_steps, d, (x=collect(1.0:8), n=2, k=4, s=0))
+    @test_throws "index outside" emit(by_steps, (; d..., s=1))
+end
+
+@testset "Entries of a vector are not values of the steps" begin
+    check(positions, (; modes=[2, 1], x=collect(1.0:4)))
+    @test_throws BoundsError RK.prepare(positions; want=:out)([2, 1], collect(1.0:3))
+    @test_throws "index outside" emit(positions, (; modes=[2, 1], x=collect(1.0:3)))
+    # The products are 2 and 8, not 2 * 1 times 1 * 2.
+    @test_throws "prod of integers that the inputs do not fix" emit(step_product, (; modes=[2, 1], x=collect(1.0:4)))
+end
+
+@kernel cell_products(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        prod(v .* a) + prod(v)
+    end
+end
+@kernel cell_product(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        a * prod(v)
+    end
+end
+@testset "A product per cell" begin
+    y = [[0.3, -0.5], [0.2, 0.1, 0.4]]
+    check(cell_products, (; y, a=1.5), (; y=[[0.3], [0.2, 0.0, 0.4], [2.0, 1.5]], a=1.5))
+    # The product of an empty cell is one.
+    check(cell_product, (; y, a=1.5), (; y=[[0.3], V(), [0.2, 0.1], V()], a=1.5))
+end
+
+@kernel differences(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        d = v[2:n] .- v[1:(n - 1)]
+        sum(d .* d .* a)
+    end
+end
+@kernel three(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        c = v .* a
+        sum(c[3:n] .* v[2:(n - 1)] .* c[1:(n - 2)])
+    end
+end
+@kernel each_difference(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        (v[2:n] .- v[1:(n - 1)]) .* a
+    end
+end
+@kernel two_vectors(y::Vector{V}, z::Vector{V}, a::Float64) = begin
+    out = plate(y, z) do v, u
+        n = length(v)
+        sum(v[2:n] .* exp.(a .* u[2:n])) + prod(u[1:(n - 1)])
+    end
+end
+@kernel shared_vector(y::Vector{V}, s::V) = begin
+    out = plate(y) do v
+        n = length(v)
+        sum(v .* s[1:n]) + sum(v[1:(n - 1)] .* s[2:n])
+    end
+end
+@kernel logs(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        sum(log.(v[1:length(v)] .* a))
+    end
+end
+@kernel stepped(y::Vector{V}, a::Float64) = begin
+    out = plate(y) do v
+        n = length(v)
+        d = v[2:n] .- v[1:(n - 1)]
+        s = plate(1:(n - 1)) do t
+            d[t] * v[t] * a * t
+        end
+        sum(s)
+    end
+end
+@testset "Ranges of a cell's own vector" begin
+    y = [[0.3, 0.5, 0.9, 1.1], [0.2, 0.1, 0.4], [1.3, 0.7, 0.2]]
+    short, same = [[0.3, 0.5], [0.2, 0.1, 0.4]], [[0.3, 0.5, 0.8], [0.2, 0.1, 0.4]]
+    for k in (differences, each_difference, stepped)
+        check(k, (; y, a=0.6), (; y=short, a=0.6), (; y=same, a=0.6))
+    end
+    check(three, (; y, a=0.6), (; y=same, a=0.6))
+    check(two_vectors, (; y, z=reverse.(y), a=0.6), (; y=short, z=reverse.(short), a=0.6))
+    s = [0.6, 1.2, 0.3, 0.9]
+    check(shared_vector, (; y, s), (; y=short, s=s[1:3]))
+    # Only a range without an entry in some cell is refused.
+    check(logs, (; y, a=0.6), (; y=[[0.3], V(), [0.2, 0.1], V()], a=0.6))
+    single = [[0.3], [0.2, 0.1]]
+    @test_throws "a range 2:length(v) that is empty in a cell" emit(differences, (; y=single, a=0.6))
+    @test_throws "a range 1:(length(v) - 1) that is empty in a cell" emit(shared_vector, (; y=single, s))
+    @test_throws "a range that ends outside a vector" emit(two_vectors, (; y=short, z=reverse(short), a=0.6))
+    @test_throws "a range that ends outside a vector" emit(shared_vector, (; y, s=s[1:3]))
+end
+
+@kernel until(y::Vector{V}, n::VI) = begin
+    out = plate(y, n) do v, m
+        sum(v[1:m])
+    end
+end
+@kernel until_each(y::Vector{V}, n::VI) = begin
+    out = plate(y, n) do v, m
+        s = plate(eachindex(v)) do t
+            t <= m ? log(v[t]) : 0.0
+        end
+        sum(s)
+    end
+end
+@testset "A range that ends at a number of the cell" begin
+    y, same = [[0.3, 0.5], [0.2, 0.1, 0.4]], [[0.3, 0.5, 0.8], [0.2, 0.1, 0.4]]
+    for d in ((; y, n=[1, 2]), (; y=same, n=[2, 2]))
+        @test_throws "a range whose ends are values of each cell" emit(until, d)
+    end
+    # The message names this form.
+    check(until_each, (; y, n=[1, 2]), (; y=same, n=[2, 2]), (; y=[[0.3], V(), [0.2, 0.1]], n=[1, 0, 1]))
+end
+
+end
+
+module FlatPPLElementwiseHelperTests
+# Ordinary helpers of any number of arguments. They compare the sizes of their
+# containers in a closure, then call a scalar function for every entry with a
+# tag and a scope that all calls share.
+
+using Test
+import ReactiveKernels as RK
+import ReactiveKernelsFlatPPL
+import SpecialFunctions, LogExpFunctions, LinearAlgebra
+using ReactiveKernels: @kernel, @traceable, plate
+using ..FlatPPLSlopes: Slope
+
+using ..FlatPPLValues: evaluate
+
+const V = Vector{Float64}
+const M = Matrix{Float64}
+emit(k, d) = RK.flatppl_source(k, d; want=:y)
+native(k, d) = RK.prepare(k; want=:y)(values(d)...)
+
+module Scalars
+grow(x, y) = exp(x) * y
+affine(a, x, b) = a * x - b
+log_or_zero(x) = x > 0 ? log(x) : 0.0
+end
+struct Scope{Owner} end
+const SCALARS = Scope{Scalars}()
+check_sizes(x, y) = size(x) == size(y) ||
+    throw(DimensionMismatch("the sizes $(size(x)) and $(size(y)) differ"))
+matching(tag, first, x) = first
+matching(tag, ::Nothing, x::AbstractArray) = x
+matching(::Val{name}, first::AbstractArray, x::AbstractArray) where {name} = (check_named(name, first, x); first)
+check_named(name, x, y) = check_sizes(x, y)
+callee(::Scope{Owner}, ::Val{name}) where {Owner,name} = getglobal(Owner, name)
+result_of(scope, f, args::Tuple, y) = y
+function scalar_call(tag::Val, scope, args::Vararg{Any,N}) where {N}
+    f = callee(scope, tag)
+    result_of(scope, f, args, f(args...))
+end
+function elementwise(tag::Val, scope, args::Vararg{Any,N}) where {N}
+    Base.afoldl((first, x) -> matching(tag, first, x), nothing, args...)
+    scalar_call.(Ref(tag), Ref(scope), args...)
+end
+gather_exp(x, idx) = elementwise(Val(:exp), Scope{Base}(), x[idx])
+grow(x, y) = elementwise(Val(:grow), SCALARS, x, y)
+affine(a, x, b) = elementwise(Val(:affine), SCALARS, a, x, b)
+gather_affine(a, x, b, i, j) = affine(a, x[i], b[j])
+
+# The value, and the slope along every entry of a real input, are those of the
+# Julia helper itself.
+along(x, entry) = Slope.(x, LinearIndices(x) .== entry)
+along(x::Float64, entry) = Slope(x, 1.0)
+pack(x) = x isa Vector{<:Vector} ? RK.flatppl_segments(x) : x
+function check(k, f, d)
+    src, julia = emit(k, d), f(values(d)...)
+    @test src.dims == size(julia)
+    @test evaluate(src, map(pack, d)) ≈ native(k, d) ≈ julia
+    for (name, x) in pairs(d), entry in eachindex(x)
+        eltype(x) === Float64 || continue
+        moved = merge(d, NamedTuple{(name,)}((along(x, entry),)))
+        ours, expected = evaluate(src, map(pack, moved)), f(values(moved)...)
+        @test getfield.(ours, :value) ≈ getfield.(expected, :value)
+        @test getfield.(ours, :slope) ≈ getfield.(expected, :slope)
+    end
+    src
+end
+
+@kernel gathered(x::V, idx::Vector{Int}) = y = gather_exp(x, idx)
+@kernel grown(x, z) = y = grow(x, z)
+@kernel combined(a, x, b) = y = affine(a, x, b)
+@kernel gathered_affine(a::Float64, x::V, b::V, i::Vector{Int}, j::Vector{Int}) = y = gather_affine(a, x, b, i, j)
+
+@testset "A helper compares sizes in a closure and shares a tag" begin
+    small = (x=[0.1, -0.5], idx=[2, 1, 2])
+    src = check(gathered, gather_exp, small)
+    # The check has no text of its own.
+    @test src.text == "kernel_helper1(arg1) = exp(arg1)\nkernel(port1, port2) = kernel_helper1.(port1[port2])"
+    @test src.inputs == [:x, :idx]
+    for d in ((x=small.x, idx=[1, 1, 1]), (x=[0.3], idx=[1]), (x=[-0.8, 0.4, 0.5, 0.7], idx=[3, 1, 2, 4, 1]),
+              (x=sin.(1.0:40), idx=mod1.(7 .* (1:90), 40)))
+        @test check(gathered, gather_exp, d).text == src.text
+    end
+    x, z, m = [0.2, -0.3, 0.9], [0.7, 0.4, -1.1], [0.1 0.2 0.3; 0.4 -0.5 0.6]
+    pairs_text = check(grown, grow, (; x, z)).text
+    @test check(grown, grow, (; x=sin.(1.0:50), z=cos.(1.0:50))).text == pairs_text
+    for d in ((; x, z=0.7), (; x=0.2, z), (; x=0.2, z=0.7), (; x=[0.2], z=[0.7]), (; x=m, z=0.7), (; x=0.2, z=m),
+              (; x=m, z=2.0 .* m))
+        check(grown, grow, d)
+    end
+    for a in (0.3, x), b in (0.5, z), c in (0.7, x .* z)
+        check(combined, affine, (; a, x=b, b=c))
+    end
+    d = (; a=0.3, x, b=z, i=[3, 3, 1, 2], j=[1, 2, 2, 1])
+    src = check(gathered_affine, gather_affine, d)
+    @test check(gathered_affine, gather_affine, (; d..., i=[1, 2], j=[3, 3])).text == src.text
+    @test check(gathered_affine, gather_affine, (; d..., i=repeat(d.i, 30), j=repeat(d.j, 30))).text == src.text
+end
+
+@testset "The size check of a helper is never dropped" begin
+    m = ones(2, 2)
+    for d in ((x=[1.0, 2.0], z=[3.0]), (x=[1.0], z=[2.0, 3.0]), (x=m, z=[1.0, 2.0]), (x=m, z=ones(2, 3)))
+        @test_throws DimensionMismatch native(grown, d)
+        @test_throws "a check fails for these inputs" emit(grown, d)
+    end
+    @test_throws "a check fails for these inputs" emit(combined, (a=0.3, x=[1.0, 2.0], b=[1.0]))
+    d = (a=0.3, x=[1.0, 2.0], b=[1.0, 2.0], i=[1, 2, 1], j=[1, 2])
+    @test_throws DimensionMismatch native(gathered_affine, d)
+    @test_throws "a check fails for these inputs" emit(gathered_affine, d)
+end
+
+# A check that a closure makes of the values, which FlatPPL cannot express.
+function positive(args...)
+    foreach_argument(x -> sum(x) > 0 || throw(DomainError(x)), args...)
+    args[1]
+end
+foreach_argument(f, x) = f(x)
+@kernel checked_values(x::V) = y = positive(x)
+
+# Functions that capture numbers and constants, called with and without a dot.
+scaled(a, x) = (v -> a * v).(x)
+total(a, x) = sum(v -> exp(a * v), x)
+applied(a, x) = (v -> a * sum(v))(x)
+within(a, x) = (v -> (u -> a * u - v)(v)).(x)
+times(::Val{K}, x) where {K} = (v -> K * v).(x)
+thrice(a, x) = a .* times(Val(3), x)
+shared_number(a, x) = Scalars.grow.(Ref(a), x)
+all_shared(a, x) = scalar_call.(Ref(Val(:grow)), Ref(SCALARS), Ref(a), 0.5) .* x
+apply_tag(::Val{f}, args...) where {f} = f(args...)
+@traceable function by_function(tag, args...)
+    Base.afoldl((first, x) -> matching(:tag, first, x), nothing, args...)
+    apply_tag.(Ref(tag), args...)
+end
+matching(tag::Symbol, first::AbstractArray, x::AbstractArray) = (check_sizes(first, x); first)
+exp_scaled(a, x) = a .* by_function(Val(exp), x)
+
+@testset "A helper calls the functions that it defines" begin
+    @kernel scaled_k(a::Float64, x::V) = y = scaled(a, x)
+    @kernel total_k(a::Float64, x::V) = y = total(a, x)
+    @kernel applied_k(a::Float64, x::V) = y = applied(a, x)
+    @kernel within_k(a::Float64, x::V) = y = within(a, x)
+    @kernel thrice_k(a::Float64, x::V) = y = thrice(a, x)
+    @kernel number_k(a::Float64, x::V) = y = shared_number(a, x)
+    @kernel shared_k(a::Float64, x::V) = y = all_shared(a, x)
+    @kernel function_k(a::Float64, x::V) = y = exp_scaled(a, x)
+    for (k, f) in ((scaled_k, scaled), (total_k, total), (applied_k, applied), (within_k, within),
+                   (thrice_k, thrice), (number_k, shared_number), (shared_k, all_shared), (function_k, exp_scaled))
+        text = check(k, f, (; a=0.3, x=[0.2, -0.7])).text
+        @test check(k, f, (; a=-1.2, x=sin.(1.0:30))).text == text
+    end
+end
+
+@kernel by_row(m::M, idx::Vector{Int}, s::V) = begin
+    y = plate(eachrow(m), s) do r, c
+        sum(grow(r[idx], c)) + sum(gather_exp(r, idx))
+    end
+end
+@kernel in_arm(x::V, z::V, flag::Bool) = y = flag ? sum(grow(x, z)) : z[1]
+@kernel guarded(x::V, flag::Bool) = y = flag ? sum(elementwise(Val(:log_or_zero), SCALARS, x)) : 0.0
+
+halves(a, x) = a > 0 ? sum(v -> log(a) * v, x) + sum((v -> v / a).(x)) : a
+@kernel closure_in_arm(a::Float64, x::V) = y = halves(a, x)
+
+@testset "Such a helper in a plate and in an arm" begin
+    d = (; m=[0.1 0.2 0.3; 0.4 -0.5 0.6], idx=[2, 3, 2, 1], s=[0.7, -0.2])
+    src = emit(by_row, d)
+    @test evaluate(src, d) ≈ native(by_row, d)
+    d = (; m=sin.(reshape(1.0:20, 5, 4)), idx=[4, 1], s=[0.7, -0.2, 0.1, 0.4, 0.5])
+    @test emit(by_row, d).text == src.text
+    @test evaluate(src, d) ≈ native(by_row, d)
+    for flag in (true, false)
+        d = (; x=[0.2, 0.3], z=[0.7, -0.4], flag)
+        @test evaluate(emit(in_arm, d), d) ≈ native(in_arm, d)
+        d = (; x=[2.0, -1.0, 0.0], flag)
+        src = emit(guarded, d)
+        @test evaluate(src, d) ≈ native(guarded, d)
+    end
+    @test_throws "a check fails for these inputs" emit(in_arm, (; x=[0.2, 0.3], z=[0.7], flag=true))
+    for a in (0.7, -0.7)
+        d = (; a, x=[2.0, 0.5])
+        @test evaluate(emit(closure_in_arm, d), d) ≈ native(closure_in_arm, d)
+    end
+end
+
+weighted(w, x) = (v -> sum(w) * v).(x)
+shared_array(w, x) = ((q, v) -> sum(q) * v).(Ref(w), x)
+over_map(w, x) = map(v -> v * w[1], x)
+over_iterator(w, x) = [v * w[1] for v in x]
+reassigned(w, x) = (a = w[1]; f = v -> a * v; a = 2.0; f.(x))
+escaping(w, x) = maker(w[1]).(x)
+maker(a) = v -> a * v
+passed_ref(w, x) = sum(Ref(w)) .* x
+unread(w, x) = elementwise(Val(:absent), SCALARS, x)
+struct Point
+    a::Float64
+end
+@eval built(w, x) = $(Expr(:new, Point, :(w[1]))).a .* x
+
+@testset "What a helper cannot do with a function or a Ref" begin
+    refused(k) = emit(k, (; w=[0.3, 0.4], x=[1.0, 2.0]))
+    shares = "Only a number or a constant can be shared"
+    @kernel weighted_k(w::V, x::V) = y = weighted(w, x)
+    @kernel array_k(w::V, x::V) = y = shared_array(w, x)
+    @kernel map_k(w::V, x::V) = y = over_map(w, x)
+    @kernel iterator_k(w::V, x::V) = y = over_iterator(w, x)
+    @kernel reassigned_k(w::V, x::V) = y = reassigned(w, x)
+    @kernel escaping_k(w::V, x::V) = y = escaping(w, x)
+    @kernel ref_k(w::V, x::V) = y = passed_ref(w, x)
+    @kernel unread_k(w::V, x::V) = y = unread(w, x)
+    @kernel built_k(w::V, x::V) = y = built(w, x)
+    @kernel result_k(w::V, x::V) = y = Ref(x)
+    for (k, message) in ((weighted_k, shares), (array_k, shares), (map_k, "as an argument of map"),
+                         (iterator_k, "as an argument of Base.Generator"), (reassigned_k, "Core.Box"),
+                         (escaping_k, "a helper that returns the closure"),
+                         (ref_k, "Only a dotted call takes a Ref"), (built_k, "field by field"),
+                         (unread_k, "absent"), (result_k, "expected one numeric result"))
+        @test_throws message refused(k)
+    end
+    @test_throws "FlatPPL has no exceptions" emit(checked_values, (; x=[0.3, 0.4]))
+end
+
+@kernel vector_negative(x::V) = y = -x
+half_down(x) = 0.5 .* -x
+gathered_down(x, i) = -x[i]
+squares_down(v) = sum(-v .* v) + sum(-v)
+@kernel halved_down(x::V) = y = half_down(x)
+@kernel gathered_negative(x::V, i::Vector{Int}) = y = gathered_down(x, i)
+@kernel rows_down(m::M) = begin
+    y = plate(eachrow(m)) do r
+        squares_down(r)
+    end
+end
+@kernel ragged_down(x::V, cells::Vector{Vector{Int}}) = begin
+    y = plate(cells) do i
+        v = x[i]
+        sum(-v .* v) + sum(-v)
+    end
+end
+@kernel log_down(x::V, flag::Bool) = y = flag ? sum(-log.(x)) + sum(-x) : x[1]
+
+@testset "Unary minus negates a whole real vector" begin
+    same(k, f, ds...) = @test allequal(check(k, f, d).text for d in ds)
+    lengths = ((; x=[0.4, -1.3, 0.0]), (; x=[2.5]), (; x=sin.(1.0:60)))
+    @test emit(vector_negative, first(lengths)).text == "kernel(port1) = (-port1)"
+    same(vector_negative, -, lengths...)
+    same(halved_down, half_down, lengths...)
+    same(gathered_negative, gathered_down, (; x=[0.4, -1.3], i=[2, 2, 1]), (; x=sin.(1.0:9), i=mod1.(1:40, 9)))
+    # Zero, infinity and NaN are the ones of Julia.
+    d = (; x=[0.0, -0.0, Inf, -Inf, NaN])
+    @test isequal(evaluate(emit(vector_negative, d), d), native(vector_negative, d))
+    same(rows_down, m -> map(squares_down, eachrow(m)), (; m=[0.1 0.2; 0.4 -0.5]), (; m=sin.(reshape(1.0:21, 7, 3))))
+    same(ragged_down, (x, cells) -> [squares_down(x[i]) for i in cells],
+         (; x=[0.1, 0.2, 0.7], cells=[[1, 3], [2]]), (; x=sin.(1.0:30), cells=[collect(1:5), [2, 2], collect(3:30)]))
+    for d in ((; x=[0.4, 1.3], flag=true), (; x=[-0.4, 1.3], flag=false))
+        check(log_down, (x, flag) -> flag ? sum(-log.(x)) + sum(-x) : x[1], d)
+    end
+    @kernel negative_counts(i::Vector{Int}) = y = -i
+    @kernel negative_matrix(m::M) = y = -m
+    @test_throws "no recorded source for -" emit(negative_counts, (; i=[1, 2]))
+    @test_throws "no recorded source for -" emit(negative_matrix, (; m=ones(2, 2)))
+end
+
+@kernel vector_times(x::V, a::Float64) = y = x * a
+@kernel times_vector(x::V, a::Float64) = y = a * x
+@kernel vector_over(x::V, a::Float64) = y = x / a
+@kernel vector_twice(x::V) = y = 2 * x
+@kernel vector_times_count(x::V, n::Int) = y = x * n
+@kernel vector_over_count(x::V, n::Int) = y = x / n
+@kernel scaled_twice(x::V, a::Float64) = y = 0.5 * x * a / 3
+scaled_total(v, a) = sum(v * a) + sum(a * v) + sum(v / a)
+standardized(v, a, b) = (v .- a) / b
+@kernel standardized_vector(x::V, a::Float64, b::Float64) = y = standardized(x, a, b)
+@kernel rows_scaled(m::M, a::Float64) = begin
+    y = plate(eachrow(m)) do r
+        scaled_total(r, a)
+    end
+end
+@kernel cells_scaled(x::V, cells::Vector{Vector{Int}}, b::V) = begin
+    y = plate(cells, b) do i, a
+        v = x[i]
+        sum(v * a) + sum(a * v) + sum(v / a)
+    end
+end
+@kernel shared_scaled(x::V, b::V) = begin
+    y = plate(b) do a
+        sum(x .* a)
+    end
+end
+@kernel shared_times(x::V, b::V) = begin
+    y = plate(b) do a
+        sum(x * a)
+    end
+end
+@kernel integers_first(x::V, n::Int) = y = 2 * n * x
+@kernel integers_first_in_arm(x::V, n::Int) = y = x[1] > 0 ? 2 * n * x : x
+@kernel integers_first_scalar(x::V, n::Int) = y = x[1] > 0 ? 2 * n * x[1] : x[1]
+@kernel single_first(x::V, n::Int) = y = 0.1f0 * n * x
+@kernel single_first_scalar(x::V, n::Int) = y = 0.1f0 * n * x[1]
+@kernel single_twice(x::V, n::Int) = y = 1f30 * 1f30 * x
+struct Scaled
+    w::V
+    s::Float64
+end
+whole_times(p, y) = p.w * y
+whole_dotted(p, y) = p.w .* y
+whole_vector(p, y) = p.w
+whole_number(p, y) = p.s
+whole_sum(p, y) = sum(p.w) * y + p.s
+@kernel record_times(p::Scaled, b::V) = y = whole_times.(Ref(p), b)
+@kernel record_dotted(p::Scaled, b::V) = y = whole_dotted.(Ref(p), b)
+@kernel record_vector(p::Scaled, b::V) = y = whole_vector.(Ref(p), b)
+@kernel record_number(p::Scaled, b::V) = y = whole_number.(Ref(p), b)
+@kernel record_sum(p::Scaled, b::V) = y = whole_sum.(Ref(p), b)
+@kernel over_in_arm(x::V, a::Float64, flag::Bool) = y = flag ? sum(x / a) + sum(log.(x) * a) : x[1] + a
+@kernel integer_beside(cells::Vector{V}, n::Int) = begin
+    y = plate(cells) do v
+        sum(1 .- v .* v) + sum(2 * v) + sum(v ./ n) + sum(n .- v)
+    end
+end
+@kernel integer_each(x::V, cells::Vector{Vector{Int}}, ns::Vector{Int}) = begin
+    y = plate(cells, ns) do i, n
+        v = x[i]
+        sum(1 .- v .* v) + sum(n .- v) + sum(v * n) + sum(v / 2)
+    end
+end
+@kernel cells_unaligned(cells::Vector{V}, others::Vector{V}) = begin
+    y = plate(cells, others) do v, w
+        sum(1 .- v .* w)
+    end
+end
+
+@testset "A whole real vector times or over a number" begin
+    same(k, f, ds...) = @test allequal(check(k, f, d).text for d in ds)
+    lengths(rest...) = map(x -> merge((; x), rest...), ([0.4, -1.3, 0.0], [2.5], sin.(1.0:60)))
+    # The call is the dotted one.
+    for (k, f) in ((vector_times, (x, a) -> x * a), (times_vector, (x, a) -> a * x), (vector_over, (x, a) -> x / a),
+                   (scaled_twice, (x, a) -> 0.5 * x * a / 3))
+        same(k, f, lengths((; a=-1.7))...)
+    end
+    same(vector_twice, x -> 2 * x, lengths((;))...)
+    same(vector_times_count, (x, n) -> x * n, lengths((; n=3))...)
+    same(vector_over_count, (x, n) -> x / n, lengths((; n=3))...)
+    same(standardized_vector, standardized, lengths((; a=0.3, b=1.9))...)
+    # Zero, infinity and NaN are the ones of Julia.
+    for k in (vector_times, times_vector, vector_over), a in (0.0, -2.0, Inf)
+        d = (; x=[0.0, -0.0, Inf, -Inf, NaN], a)
+        @test isequal(evaluate(emit(k, d), d), native(k, d))
+    end
+    same(rows_scaled, (m, a) -> map(r -> scaled_total(r, a), eachrow(m)),
+         (; m=[0.1 0.2; 0.4 -0.5], a=1.7), (; m=sin.(reshape(1.0:21, 7, 3)), a=1.7))
+    same(cells_scaled, (x, cells, b) -> [scaled_total(x[i], a) for (i, a) in zip(cells, b)],
+         (; x=[0.1, 0.2, 0.7], cells=[[1, 3], [2]], b=[0.4, -1.1]),
+         (; x=sin.(1.0:30), cells=[collect(1:5), [2, 2], collect(3:30)], b=[0.4, -1.1, 2.0]))
+    # A vector that all cells share, with as many entries as there are cells and with more.
+    for d in ((; x=[0.4, -1.3], b=[0.7, 2.0]), (; x=[0.4, -1.3, 0.2], b=[0.7, 2.0]))
+        dotted = try emit(shared_scaled, d) catch e; e end
+        if dotted isa Exception
+            @test_throws typeof(dotted) emit(shared_times, d)
+        else
+            check(shared_times, (x, b) -> [sum(x * a) for a in b], d)
+        end
+    end
+    # An integer beside the vector of a cell, with cells of one length, of several and of none.
+    beside(v, n) = sum(1 .- v .* v) + sum(2 * v) + sum(v ./ n) + sum(n .- v)
+    each_cell(cells, n) = [beside(v, n) for v in cells]
+    same(integer_beside, each_cell, (; cells=[[0.2], [0.6, 0.8]], n=3), (; cells=[[0.2, -0.1, 0.4], [0.7], sin.(1.0:9)], n=2))
+    check(integer_beside, each_cell, (; cells=[[0.2, 0.3], [0.6, 0.8]], n=3))
+    check(integer_beside, each_cell, (; cells=[[0.2], Float64[], [0.6, 0.8]], n=3))
+    each(x, cells, ns) = [(v = x[i]; sum(1 .- v .* v) + sum(n .- v) + sum(v * n) + sum(v / 2)) for (i, n) in zip(cells, ns)]
+    for cells in ([[1, 3], [2, 2]], [[1, 3], [2]], [[1, 2, 3], [2], [3]])
+        check(integer_each, each, (; x=[0.1, -0.2, 0.7], cells, ns=[3, -1, 2][1:length(cells)]))
+    end
+    @test_throws ArgumentError emit(cells_unaligned, (; cells=[[0.2, 0.3], [0.6, 0.8]], others=[[0.2], [0.6, 0.8]]))
+    # The arm that is not taken leaves no NaN in a slope.
+    for d in ((; x=[0.4, 1.3], a=0.7, flag=true), (; x=[-0.4, 1.3], a=0.0, flag=false))
+        check(over_in_arm, (x, a, flag) -> flag ? sum(x / a) + sum(log.(x) * a) : x[1] + a, d)
+    end
+    # An integer that divides has to be positive, in the dotted call too.
+    @test_throws ArgumentError emit(vector_over_count, (; x=[1.0, 2.0], n=-2))
+    # Julia multiplies from the left. Integers come first as integers, which do not become reals
+    # where they overflow, and single precision is not translated.
+    for k in (integers_first, integers_first_in_arm, integers_first_scalar), n in (3, -5, 0)
+        d = (; x=[1.0, 2.0], n)
+        @test evaluate(emit(k, d), d) == native(k, d)
+    end
+    for k in (integers_first, integers_first_in_arm, integers_first_scalar)
+        @test_throws OverflowError emit(k, (; x=[1.0, 2.0], n=2^62))
+    end
+    for k in (single_first, single_first_scalar, single_twice)
+        @test_throws "arithmetic on the Float32" emit(k, (; x=[1.0, 2.0], n=3))
+    end
+    # A dotted call over a record: its vector is whole in each cell, also where it has as many
+    # entries as there are cells.
+    for b in ([0.7, -0.2], [0.7, -0.2, 3.0]), k in (record_times, record_dotted, record_vector, record_number)
+        @test_throws ArgumentError emit(k, (; p=Scaled([0.4, 1.3], 0.7), b))
+    end
+    let d = (; p=Scaled([0.4, 1.3], 0.7), b=[0.7, -0.2])
+        @test evaluate(emit(record_sum, d), d) ≈ native(record_sum, d)
+    end
+    # What Julia refuses, or takes as another product, stays refused.
+    @kernel vector_product(x::V, z::V) = y = x * z
+    @kernel counts_times(i::Vector{Int}, a::Float64) = y = i * a
+    @kernel matrix_times(m::M, a::Float64) = y = m * a
+    @test_throws ArgumentError emit(vector_product, (; x=[1.0, 2.0], z=[1.0, 2.0]))
+    @test_throws ArgumentError emit(counts_times, (; i=[1, 2], a=2.0))
+    @test_throws ArgumentError emit(matrix_times, (; m=ones(2, 2), a=2.0))
+end
+
+# Private buffers. The plain functions exercise the lowered Julia reader,
+# and the recorded one keeps the same control flow as a source provider.
+function proportions(a, n)
+    v = Vector{Float64}(undef, n)
+    for i in 1:n
+        if i <= a
+            v[i] = exp(a - i)
+        else
+            v[i] = log(i - a)
+        end
+    end
+    v / sum(v)
+end
+@kernel normalized(a::Float64, n::Int) = y = proportions(a, n)
+
+function weighted_sum_at_each_index(x, w)
+    v = Array{Float64}(undef, length(x))
+    for i in eachindex(x)
+        s = 0.0
+        for j in 1:length(w)
+            k = i - j + 1
+            s = s + (k >= 1 ? w[j] * x[k] : 0.0)
+        end
+        v[i] = s
+    end
+    v
+end
+@kernel filtered(x::V, w::V) = y = weighted_sum_at_each_index(x, w)
+
+private_storage(dims) = Array{Float64}(undef, dims)
+function storage_source(f, types)
+    f === private_storage && types === Tuple{Tuple{Int}} || return nothing
+    RK.TraceableSource((:dims,), :(Array{Float64}(undef, dims)), @__MODULE__)
+end
+RK.register_source_provider!(storage_source)
+
+@traceable function previous_values(x, w, a, n)
+    m = size(x, 1)
+    r = length(w)
+    v = private_storage((m,))
+    for i in 1:m
+        if i <= n
+            v[i] = a * i
+        else
+            s = 0.0
+            for j in 1:r
+                previous = i - j >= 1 ? v[i - j] : 0.0
+                s = s + w[j] * previous
+            end
+            v[i] = exp(x[i] - s) * s
+        end
+    end
+    v
+end
+@kernel previous(x::V, w::V, a::Float64, n::Int) = y = previous_values(x, w, a, n)
+
+function successive(x, a)
+    v = Vector{Float64}(undef, length(x))
+    v[1] = a * x[1]
+    for i in 2:length(x)
+        v[i] = v[i-1] * a + x[i]
+    end
+    v
+end
+@kernel successive_values(x::V, a::Float64) = y = successive(x, a)
+
+tick(x) = 2
+@traceable function initialized(x)
+    v = Vector{Float64}(undef, length(x))
+    v[1] = tick(x)
+    for tick in 2:length(x)
+        v[tick] = v[tick-1] + x[tick]
+    end
+    v
+end
+@kernel seeded(x::V) = y = initialized(x)
+
+# Generated helpers can check a shared dimension and pass names and
+# extents along for the error message. The check precedes the first read.
+function check_axis(x, axis, n, names)
+    size(x, axis) == n || throw(DimensionMismatch(string(names)))
+    nothing
+end
+@traceable function paired(x, w)
+    n = size(x, 1)
+    check_axis(w, 1, n, ((:x, 1, size(x, 1)), (:w, 1, size(w, 1))))
+    v = private_storage((n,))
+    v[1] = x[1] + w[1]
+    for i in 2:n
+        v[i] = v[i-1] * w[i] + x[i]
+    end
+    v
+end
+@kernel paired_values(x::V, w::V) = y = paired(x, w)
+
+function positive(a)
+    a > 0.0 || throw(DomainError(a))
+    nothing
+end
+@traceable function checked_copy(f, x)
+    f(x[1])
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i]
+    end
+    v
+end
+@kernel copy_values(f, x::V) = y = checked_copy(f, x)
+
+@testset "A helper checks a shared dimension before filling a vector" begin
+    function reference(x, w)
+        v = [x[1] + w[1]]
+        for i in 2:length(x)
+            push!(v, last(v) * w[i] + x[i])
+        end
+        v
+    end
+    texts = map((1, 2, 9)) do n
+        check(paired_values, reference, (; x=sin.(1.0:n), w=cos.(1.0:n))).text
+    end
+    @test allequal(texts)
+    @test count("scan(", first(texts)) == 1
+    # Even a longer w would make every read valid, but Julia still throws.
+    for m in (1, 3)
+        d = (; x=[0.1, 0.3], w=ones(m))
+        @test_throws DimensionMismatch paired(d.x, d.w)
+        @test_throws "a check fails for these inputs" emit(paired_values, d)
+    end
+    x = [0.2, 0.4]
+    @test_throws "a check that throws reads a value" emit(copy_values, (; f=positive, x))
+    @test_throws "unexpected statement" emit(copy_values, (; f=log, x))
+end
+
+@testset "A helper fills a private vector" begin
+    function ratio(a, n)
+        parts = [i <= a ? exp(a - i) : log(i - a) for i in 1:n]
+        parts / sum(parts)
+    end
+    convolution(x, w) = [sum(w[j] * x[i-j+1] for j in 1:min(i,length(w))) for i in eachindex(x)]
+    function feedback(x, w, a, n)
+        v = Vector{promote_type(eltype(x), eltype(w), typeof(a))}()
+        for i in eachindex(x)
+            s = sum((w[j] * v[i-j] for j in 1:min(i-1,length(w))); init=0.0)
+            push!(v, i <= n ? a * i : exp(x[i] - s) * s)
+        end
+        v
+    end
+    function lag_one(x, a)
+        y = [a * x[1]]
+        for i in 2:length(x)
+            push!(y, last(y) * a + x[i])
+        end
+        y
+    end
+    # Inactive log arguments can be negative, and the lag window can be
+    # longer than the whole series. Neither may affect values or slopes.
+    texts = map(((1, 1, 1), (2, 4, 1), (5, 2, 0), (7, 3, 2))) do (m, r, n)
+        x, w = sin.(1.0:m), cos.(1.0:r) .* 0.2
+        a = 0.7
+        map(s -> s.text, (
+            check(normalized, ratio, (; a=1.5, n=m)),
+            check(filtered, convolution, (; x, w)),
+            check(previous, feedback, (; x, w, a, n)),
+            check(successive_values, lag_one, (; x, a))))
+    end
+    @test allequal(texts)
+    @test count.("scan(", first(texts)) == (0, 1, 2, 1)
+    x = [0.2, 0.4]
+    @test evaluate(emit(seeded, (; x)), (; x)) ≈ initialized(x)
+end
+
+# CONTRIBUTING.md, Pure kernels and generated writes, Lazy branches.
+# A shape coincidence or a path not taken at this binding proves neither
+# full initialization nor absence of a second write.
+function missing_entry(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        if x[i] > 0.0
+            v[i] = x[i]
+        end
+    end
+    v
+end
+function twice_written(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i]
+        v[i] = 0.0
+    end
+    v
+end
+function shifted(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i + 1] = x[i]
+    end
+    v
+end
+function self_read(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i] + v[i]
+    end
+    v
+end
+function unguarded(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = v[i-1] + x[i]
+    end
+    v
+end
+function unfinished(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = x[i] / length(v)
+    end
+    v
+end
+const gain = 8.0
+@traceable function early_read(x)
+    a = gain
+    gain = 2.0
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = a * x[i]
+    end
+    v
+end
+@traceable function early_check(x)
+    check_axis(x, 1, n, :x)
+    n = length(x)
+    v = Vector{Float64}(undef, n)
+    for i in 1:n
+        v[i] = x[i]
+    end
+    v
+end
+@traceable function uninitialized_arm(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(v)
+        if i > 1
+            gain = 2.0
+            v[i] = gain
+        else
+            v[i] = gain
+        end
+    end
+    v
+end
+const buf = 1.0
+@traceable function shadowed_range(x)
+    buf = Vector{Float64}(undef, length(x))
+    for i in 1:(ndims(buf) == 0 ? length(x) : 1)
+        buf[i] = x[i]
+    end
+    buf
+end
+function unequal(x, n)
+    v = Vector{Float64}(undef, n)
+    for i in 1:length(x)
+        v[i] = x[i]
+    end
+    v
+end
+whole_result(i) = fill(9.0, 2)
+function array_in_entry(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        v[i] = ndims(whole_result(i)) * x[i]
+    end
+    v
+end
+full_count(x) = length(x)
+first_only(x) = 1
+@traceable function local_range(x)
+    v = Vector{Float64}(undef, length(x))
+    for i in eachindex(x)
+        full_count = first_only
+        s = 0.0
+        for j in 1:full_count(x)
+            s = s + x[j]
+        end
+        v[i] = s
+    end
+    v
+end
+@kernel filling(f, x::V) = y = f(x)
+@kernel different_length(x::V, n::Int) = y = unequal(x, n)
+@testset "A refused fill identifies the function and statement" begin
+    x = [0.2, 0.4]
+    @test_throws "early read" emit(filling, (; f=early_check, x))
+    for f in (missing_entry, twice_written, shifted, self_read, unguarded, unfinished,
+              early_read, uninitialized_arm, shadowed_range, array_in_entry, local_range)
+        @test_throws Regex("$f.*for i") emit(filling, (; f, x))
+    end
+    @test_throws r"unequal.*for i" emit(different_length, (; x, n=length(x)))
 end
 
 end

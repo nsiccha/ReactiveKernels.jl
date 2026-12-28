@@ -89,6 +89,45 @@ end
         typeof(e)
     end
     shapes = (-3.0, -2.5, -1.5, -1.0, -0.5, -0.0, 0.0, NaN)
+    # logbeta and loggamma can be finite at negative shapes, or throw.
+    # Check each shape separately, including the laws with constant density
+    # on valid parameters (zero trials or a one-dimensional factor).
+    beta = prepare(S.beta.logpdf; have=(:a,:b,:x), want=:logpdf)
+    counts = prepare(S.beta_binomial.logpdf; have=(:n,:alpha,:beta,:observed), want=:logpdf)
+    simplex = prepare(S.dirichlet.logpdf; have=(:alpha,:x), want=:logpdf)
+    corr = prepare(S.lkj_corr_cholesky.logpdf; have=(:eta,:L), want=:logpdf)
+    x3 = [0.2, 0.5, 0.3]
+    L = [1.0 0.0; 0.6 0.8]
+    @test beta(1.5, 3.0, 0.5) ≈ D.logpdf(D.Beta(1.5, 3.0), 0.5)
+    @test counts(4, 1.5, 3.0, 2) ≈ D.logpdf(D.BetaBinomial(4, 1.5, 3.0), 2)
+    @test simplex([1.5, 3.0, 2.0], x3) ≈ D.logpdf(D.Dirichlet([1.5, 3.0, 2.0]), x3)
+    # Positive entries keep their logarithm even below floatmin. For two
+    # dimensions, the normalizer's shape is eta itself, however small.
+    tiny = nextfloat(0.0)
+    @test simplex([2.0, 1.0], [tiny, 1.0]) ≈ log(2.0) + log(tiny)
+    @test corr(1e-20, [1.0 0.0; 0.0 1.0]) ≈ -SpecialFunctions.logbeta(0.5, 1e-20)
+    @test corr(1.0, L) ≈ -log(2.0)
+    @test corr(1.0, [1.0;;]) == 0.0
+    for shape in shapes
+        for (a, b) in ((shape, 3.0), (3.0, shape))
+            @test outcome(beta, a, b, 0.5) === -Inf
+            @test outcome(counts, 4, a, b, 2) === -Inf
+            @test outcome(counts, 0, a, b, 0) === -Inf
+            @test outcome(simplex, [a, b, 2.0], x3) === -Inf
+        end
+        @test outcome(corr, shape, [1.0;;]) === -Inf
+        @test outcome(corr, shape, L) === -Inf
+    end
+    @test Enzyme.autodiff(Enzyme.Reverse, beta, Enzyme.Active,
+        Enzyme.Active(-1.5), Enzyme.Active(3.0), Enzyme.Active(0.5))[1] == (0.0, 0.0, 0.0)
+    @test Enzyme.autodiff(Enzyme.Reverse, counts, Enzyme.Active, Enzyme.Const(4),
+        Enzyme.Active(-1.5), Enzyme.Active(3.0), Enzyme.Const(2))[1][2:3] == (0.0, 0.0)
+    da = zeros(3)
+    Enzyme.autodiff(Enzyme.Reverse, simplex, Enzyme.Active,
+        Enzyme.Duplicated([-1.5, 3.0, 2.0], da), Enzyme.Const(x3))
+    @test all(iszero, da)
+    @test Enzyme.autodiff(Enzyme.Reverse, corr, Enzyme.Active,
+        Enzyme.Active(-1.5), Enzyme.Const(L))[1][1] == 0.0
     points = (-1.0, 0.0, 0.5, 1.0, 2.0, Inf)
     density = prepare(S.chi.logpdf; have=(:nu,:x), want=:logpdf)
     squared = prepare(S.chi_squared.logpdf; have=(:nu,:x), want=:logpdf)

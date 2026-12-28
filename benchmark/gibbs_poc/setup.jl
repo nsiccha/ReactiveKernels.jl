@@ -5,6 +5,6 @@ repo = dirname(dirname(@__DIR__))            # benchmark/gibbs_poc -> repo root
 include(joinpath(repo, "deps", "source_dependencies.jl"))
 Pkg.activate(@__DIR__)
 Pkg.add(["Distributions", "StableRNGs"])
-Pkg.develop([Pkg.PackageSpec(path = repo); rk_source_dependencies()])
+Pkg.develop([Pkg.PackageSpec(path = joinpath(repo, "packages", "ReactiveKernels")); rk_source_dependencies()])
 Pkg.precompile()
 println("gibbs_poc env ready at ", @__DIR__)

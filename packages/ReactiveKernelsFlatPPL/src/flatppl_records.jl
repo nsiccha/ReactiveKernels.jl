@@ -196,9 +196,11 @@ end
 function group_broadcast!(ctx, f, args)
     all(x -> is_group(x) || x isa Static || x isa Term && !x.mapped && x.element !== Vector{Float64}, args) &&
         takes_values(f) || unsupported("broadcast of $f with a record beside these operands")
-    axis(x for x in args if x isa Term)
+    n = axis(x for x in args if x isa Term)
     y = helper!(ctx, f, map(x -> x isa Term ? mapped(x, true) : x, args))
     y isa Term || unsupported("broadcast of $f, which does not return a number")
+    # A field that no entry changes is one number here, or one vector, and not one for each entry.
+    n === nothing || y.mapped || unsupported("broadcast of $f, whose value is the same for all entries")
     mapped(y, false)
 end
 read_index(ctx, x::Group, i) = call!(ctx, getindex, (x, i))

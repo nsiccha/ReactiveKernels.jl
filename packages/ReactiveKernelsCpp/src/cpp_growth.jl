@@ -78,7 +78,7 @@ function _cpp_check_grown_alias(ctx, target, source, value)
     target isa Expr && target.head === :ref && return
     (value isa Type || value isa _CppBroadcast) && return
     if value isa _CppValue
-        _cpp_has_array(value.T) && !(value.T <: AbstractUnitRange) || return
+        _cpp_has_array(value.T) && !_cpp_lazy_range(value.T) || return
         _cpp_new_storage(ctx, value) && return
     end
     for name in ctx.growing
@@ -91,7 +91,7 @@ end
 # Julia's loop over a vector also visits the entries its body appends.
 function _cpp_check_grown_loop(ctx, ex, iterable)
     isempty(ctx.growing) && return
-    iterable isa _CppValue && (iterable.T <: AbstractUnitRange || _cpp_new_storage(ctx, iterable)) && return
+    iterable isa _CppValue && (_cpp_lazy_range(iterable.T) || _cpp_new_storage(ctx, iterable)) && return
     pushed = intersect!(_cpp_pushed_names!(Set{Symbol}(), ex.args[2]), ctx.growing)
     _cpp_mentions(ex.args[1], pushed) && _cpp_error(ctx, "a loop over a vector that its body lengthens with ",
         "`push!` is not translated; loop over `copy(x)` or over the positions")
@@ -107,6 +107,9 @@ function _cpp_push!(ctx, ex)
         _cpp_error(ctx, "`push!` takes the entries to append, each written in the call")
     name isa Symbol && name in ctx.growing || _cpp_error(ctx, _CPP_PUSH_TARGET)
     haskey(ctx.locals, name) || _cpp_error(ctx, "`push!` lengthens `", _cpp_authored_name(name), "` before it is assigned")
+    any(x -> _cpp_rebinds(x, name), ex.args) && _cpp_error(ctx, "`push!` lengthens `", _cpp_authored_name(name),
+        "`, and one of its entries assigns that name another array, which is not translated; ",
+        "give the new array another name")
     vector = _cpp_value(ctx, ctx.locals[name])
     if _cpp_is_table(vector.T) && vector.T <: Set
         for x in ex.args[3:end]
@@ -150,7 +153,7 @@ const _CPP_PUSH_TARGET = "`push!` is translated as a statement of its own, onto 
 # The value of a body's last expression or of a `return`: there, `push!` may
 # give the vector it lengthened.
 function _cpp_result_expr(ctx, ex)
-    _cpp_is_push(ex) || return _cpp_expr(ctx, ex)
+    _cpp_is_push(ex) || return _cpp_expr(ctx, ex; final = true)
     value = _cpp_push!(ctx, ex)
     value === nothing ? _cpp_expr(ctx, ex) : value
 end

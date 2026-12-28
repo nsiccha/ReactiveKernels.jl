@@ -21,7 +21,7 @@ function _cpp_zip(ctx, args)
     for a in args
         a isa _CppZip && (push!(parts, a); continue)
         v = _cpp_value(ctx, a)
-        (_cpp_is_vector(v) || v.T <: AbstractUnitRange) && _cpp_zip_part(eltype(v.T)) ||
+        (_cpp_is_vector(v) || _cpp_lazy_range(v.T)) && _cpp_zip_part(eltype(v.T)) ||
             _cpp_error(ctx, "`zip` of a ", v.T, " is not translated yet; of vectors of numbers or tuples ",
                        "and of unit ranges it is")
         push!(parts, _cpp_held_part(ctx, v))
@@ -69,8 +69,8 @@ end
 function _cpp_enumerate_value(ctx, x)
     if !(x isa _CppZip)
         x = _cpp_value(ctx, x)
-        _cpp_is_vector(x) || x.T <: AbstractUnitRange || _cpp_error(ctx, "`enumerate` of a ", x.T,
-            " is not translated yet; of a vector or a unit range it is")
+        _cpp_is_vector(x) || _cpp_lazy_range(x.T) || _cpp_error(ctx, "`enumerate` of a ", x.T,
+            " is not translated yet; of a vector or an integer range it is")
         x = _cpp_held_part(ctx, x)
     end
     _CppZip([_CppValue("rk_cpp::range{1, $(_cpp_zip_length(x))}", UnitRange{Int64}), x])
@@ -299,7 +299,7 @@ function _cpp_scope_locals(ex, outer)
     names = Set{Symbol}(explicit)
     body === nothing && return names
     union!(names, _cpp_declared_locals!(Symbol[], body))
-    union!(names, setdiff(_cpp_assigned_names!(Symbol[], body), outer))
+    union!(names, filter(n -> !(n in outer), _cpp_assigned_names!(Symbol[], body)))
 end
 # The names a body declares `local` in its own scope.
 function _cpp_declared_locals!(names, ex)
@@ -336,7 +336,7 @@ function _cpp_inlined(ex, rest, depth, outer)
     name, params, body = named
     names = Set{Symbol}(_cpp_param_name.(params))
     bound = _cpp_bound_names!(Set{Symbol}(), body)
-    isempty(intersect(setdiff(bound, names), outer)) || return nothing
+    _any_of(n -> !(n in names) && n in outer, bound) && return nothing
     union!(bound, names)
     free = setdiff!(Set{Symbol}(Emission.symbols_read!(Symbol[], body, copy(names))), bound)
     changed = any(n -> n in free && (n in _cpp_pushed_names!(Set{Symbol}(), body) || _cpp_changes_table(body, n)),
@@ -350,7 +350,7 @@ end
 
 # `binders` are the locals the scopes between the function's body and `ex`
 # make, innermost last; `outer` all locals around `ex`.
-function _cpp_inline_walk(ex, helpers, binders, statement, outer)
+function _cpp_inline_walk(ex, helpers, binders::Vector{Symbol}, statement, outer)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
     if ex.head === :block
         helpers = copy(helpers)
@@ -394,7 +394,7 @@ function _cpp_inline_walk(ex, helpers, binders, statement, outer)
     end
     Expr(ex.head, (_cpp_inline_walk(x, helpers, binders, false, outer) for x in ex.args)...)
 end
-function _cpp_inline_call(ex, helpers, binders, statement, outer)
+function _cpp_inline_call(ex, helpers, binders::Vector{Symbol}, statement, outer)
     name = ex.args[1]
     f = helpers[name]
     args = ex.args[2:end]

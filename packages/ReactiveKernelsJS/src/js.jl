@@ -219,6 +219,18 @@ function _js_number(x::Integer)
 end
 _js_string_literal(s) = "\"" * escape_string(String(s)) * "\""
 
+# A Number literal loses a NaN's payload, and an optimizer can merge NaN
+# and -NaN. Load the original bits from module storage at the point of use.
+function _js_nan(mod, x)
+    bits = reinterpret(UInt64, Float64(x))
+    name, _ = get!(mod.helpers, (:nan, bits)) do
+        name = _js_module_name!(mod, "_rk_", "nan")
+        push!(mod.defs, "const $name = new Float64Array(new BigUint64Array([$(bits)n]).buffer);")
+        (name, bits)
+    end
+    _js_rt(name * "[0]", typeof(x); ref = true)
+end
+
 # The runtime code of a value known while translating.
 function _js_runtime(mod::_JsModule, v::_JsVal)
     v.static || return v
@@ -226,6 +238,7 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
     if x isa Bool
         return _js_rt(x ? "true" : "false", Bool; ref = true)
     elseif x isa Union{Float64,Float32,Int64,Int32,UInt8,UInt32}
+        isnan(x) && return _js_nan(mod, x)
         code = _js_number(x)
         return _js_rt(code, typeof(x); prec = startswith(code, "-") ? _JS_UNARY : _JS_ATOM, ref = true)
     elseif x === nothing
@@ -308,6 +321,17 @@ end
 
 # Each helper: (definition, helpers it uses). Emitted only when used.
 const _JS_RUNTIME = Dict{Symbol,Tuple{String,Vector{Symbol}}}(
+    :_rk_egal => (raw"""
+const _rk_floats = new Float64Array(2);
+const _rk_words = new Uint32Array(_rk_floats.buffer);
+function _rk_egal(x, y) {
+  if (!Object.is(x, y)) return false;
+  if (x === x) return true;
+  // Only two NaNs reach here. Compare both words, in either byte order.
+  _rk_floats[0] = x;
+  _rk_floats[1] = y;
+  return _rk_words[0] === _rk_words[2] && _rk_words[1] === _rk_words[3];
+}""", Symbol[]),
     :JuliaError => ("""
 export class JuliaError extends Error {
   constructor(type, message, value) {
@@ -347,6 +371,15 @@ function _rk_at(x, i) {
   if (x[k] === undefined) throw new JuliaError("UndefRefError", "access to undefined reference");
   return x[k];
 }""", [:JuliaError]),
+    :_rk_sort => ("""
+function _rk_sort(x) {
+  return Array.from(x).sort((a, b) => {
+    if (a === 0 && b === 0) return Object.is(b, -0) - Object.is(a, -0);
+    if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1;
+    if (Number.isNaN(b)) return -1;
+    return a - b;
+  });
+}""", Symbol[]),
     :_rk_first_places => ("""
 function _rk_first_places(x) {
   const found = new Map();
@@ -1459,7 +1492,13 @@ _js_isclosure(v) = v isa _JsStruct && v.T isa Type && v.T <: Function
 
 function _js_assign_slot!(ir::_JsIR, n, v)
     name = ir.slot_names[n]
-    if isempty(name) && v isa _JsComposite
+    if v isa _JsVal && !v.static && !v.ref && v.T === Union{}
+        # `x = throw(e)` assigns nothing, and JavaScript's `throw` is a statement.
+        _js_flush!(ir)
+        _js_line!(ir.fn, v.code * ";")
+        # A local that another arm assigns too keeps what that arm gives it.
+        isempty(name) && (ir.slots[n] = v)
+    elseif isempty(name) && v isa _JsComposite
         if !_js_settled(ir, v, ir.multiblock)
             _js_flush!(ir)
             v = _js_settle!(ir, v, ir.ci.slotnames[n]; everywhere = ir.multiblock)
@@ -1985,13 +2024,6 @@ function _js_ir(fn::_JsFn, ci::Core.CodeInfo, nargs::Int, sparams::Core.SimpleVe
 end
 
 # Declare the locals assigned more than once (or in a loop) at the top.
-function _js_static_slot(ir::_JsIR, n)
-    t = ir.ci.slottypes isa Vector ? ir.ci.slottypes[n] : Any
-    t isa Core.Const && return true
-    T = Core.Compiler.widenconst(t)
-    Base.issingletontype(T) || !(T <: Union{Number,Bool,Nothing,String,Vector,Tuple,NamedTuple,UnitRange})
-end
-
 function _js_declare_slots!(ir::_JsIR)
     for n in 1:min(ir.nargs, length(ir.slots))
         v = ir.slots[n]
@@ -2167,7 +2199,7 @@ function _js_check_bigint_and_params!(ir::_JsIR, f, args::Vector{Any})
         length(args) >= 2 && _js_isbigint(args[2]) && refuse(f)
         foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args)
         return nothing
-    elseif f in (Base.vect, vcat, _native_vcat, copy, push!, ==, !=, ===, <, <=, >, >=,
+    elseif f in (Base.vect, vcat, _native_vcat, copy, push!, ==, !=, ===, !==, <, <=, >, >=,
                  iszero, ifelse, Core.ifelse, string, LazyString, Float64, float, something) ||
            (f isa Type && f <: Exception) ||
            (f === convert && length(args) == 2 && args[1] isa _JsVal && args[1].static && args[1].value === Float64) ||
@@ -2552,9 +2584,22 @@ _js_numbers_first!(ir::_JsIR, v::_JsBroadcast) =
 _js_numbers_first!(ir::_JsIR, v) =
     v isa _JsVal && !v.static && v.T isa Type && v.T <: Number ? _js_simple!(ir, v, "s") : v
 
+# A broadcast reads a matrix slice, `view(m, :, k) .+ 1`, and a part of a vector,
+# `view(x, 2:n) .+ 1`, from a copy taken before its loop, as the functions of a
+# whole slice do (`_js_slice_copy`).
+_js_slices_first!(ir::_JsIR, v::_JsBroadcast) =
+    _JsBroadcast(v.f, Any[_js_slices_first!(ir, a) for a in v.args], v.T)
+_js_slices_first!(ir::_JsIR, v) = _js_isslice(v) ? _js_slice_copy(ir, v) : _js_vector_view(v) ? _js_view_copy(ir, v) : v
+function _js_view_copy(ir, v)
+    x, r = v.fields
+    start = "(" * _js_range_start(r) * " - 1)"
+    _js_rt(_js_runtime(ir.fn.mod, x).code * ".slice(" * start * ", " * start * " + " * _js_range_length(r) * ")",
+           Vector{eltype(_js_type(x))}; pure = false, bigint = _js_isbigint(x))
+end
+
 function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     mod = ir.fn.mod
-    bc = _js_bcvalues(mod, bc)
+    bc = _js_slices_first!(ir, _js_bcvalues(mod, bc))
     dest === nothing && _js_bc2d(bc) && return _js_materialize2!(ir, bc, T)
     leaves = _js_leaves!(Any[], bc)
     for l in leaves
@@ -2682,6 +2727,11 @@ function _js_function_call(ir::_JsIR, ::typeof(_kernel_destructure_element), arg
     i = args[2].value
     1 <= i <= fieldcount(S) || _js_error(ir.fn.mod, "destructuring element ", i, " of a `", S, "`")
     _js_function_call(ir, Core.getfield, Any[args[1], args[2]], T)
+end
+
+function _js_function_call(ir::_JsIR, ::typeof(!==), args, T)
+    same = _js_function_call(ir, ===, args, T)
+    same === nothing ? nothing : _js_not(ir.fn.mod, same)
 end
 
 function _js_function_call(ir::_JsIR, f::Function, args, T)
@@ -2987,6 +3037,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
                       _js_range_stop(r) * ")", T)
     elseif f === length && length(args) == 1 && args[1] isa _JsStruct && args[1].T === view
         return _js_call!(ir, length, Any[args[1].fields[2]], Int64)
+    elseif f === isempty && length(args) == 1 && _js_vector_view(args[1])
+        return _js_call!(ir, isempty, Any[args[1].fields[2]], Bool)
     elseif f === getindex && length(args) == 2 && args[1] isa _JsStruct && args[1].T === view && _js_isint(args[2])
         x, r = args[1].fields
         i = _js_simple!(ir, args[2], "i")
@@ -3121,9 +3173,9 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         _js_flush!(ir)
         return _js_materialize!(ir, args[2], T; dest = _js_simple!(ir, args[1], "dest"))
     elseif f in (zeros, ones) && length(args) in (1, 2) && _js_isint(args[end]) &&
-           (length(args) == 1 || (args[1] isa _JsVal && args[1].static && args[1].value === Float64))
-        return _js_rt("new Array(" * _js_runtime(mod, args[end]).code * ").fill(" *
-                      (f === zeros ? "0" : "1") * ")", T; pure = false)
+           (length(args) == 1 || (args[1] isa _JsVal && args[1].static && args[1].value in (Float64, Int64, Bool)))
+        entry = T === Vector{Bool} ? string(f === ones) : f === zeros ? "0" : "1"
+        return _js_rt("new Array(" * _js_runtime(mod, args[end]).code * ").fill(" * entry * ")", T; pure = false)
     elseif f === fill && length(args) == 2 && _js_isnumber(args[1]) && _js_isint(args[2])
         return _js_rt("new Array(" * _js_runtime(mod, args[2]).code * ").fill(" *
                       _js_runtime(mod, args[1]).code * ")", T; pure = false, bigint = _js_isbigint(args[1]))
@@ -3324,7 +3376,7 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
                 return _js_rt(_js_code(mod, a, _JS_ADD) * " > " * string(only(a.T.parameters)), Bool; prec = _JS_EQ)
             return _js_rt(_js_code(mod, a, _JS_EQ) * " === null", Bool; prec = _JS_EQ)
         end
-        all(_js_isfloat, args) && return _js_fcall(ir, "Object.is", args, Bool)
+        all(_js_isfloat, args) && return _js_fcall(ir, _js_use!(mod, :_rk_egal), args, Bool)
         all(a -> _js_isint(a) || _js_isbool(a), args) &&
             return _js_infix(ir, (_js_isbigint(a) || _js_isbigint(b)) ? "==" : "===", _JS_EQ, a, b, Bool)
         all(a -> _js_type(a) <: Array && (_js_isvector(a) || _js_ismatrix(a)), args) &&
@@ -3751,7 +3803,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                 item = if result isa _JsTuple
                     _js_settle!(kir, result.items[k], v.name)
                 elseif RT <: Union{Tuple,NamedTuple}
-                    _js_rt(_js_code(mod, result, _JS_ATOM) * "[" * string(k - 1) * "]", fieldtype(RT, k))
+                    _js_function_call(kir, Core.getfield, Any[result, _js_static(k)], fieldtype(RT, k))
                 else
                     # `(a, b) = v` of a vector: entry `k`, as Julia binds it
                     # through `indexed_iterate` and a plate cell reads it
@@ -4259,6 +4311,9 @@ matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
 converts every element into fresh storage, even for matching element types;
 conversion to `Bool` accepts only zero or one and otherwise throws `InexactError`;
 `first`/`last` of supported vectors, including nested vectors and records;
+`sort(x)` for a `Vector{Float64}` and, with Statistics loaded, the sample
+quantiles `quantile(x, p)` for a `Float64` probability or a vector of them
+(one sorted copy of `x` for all requested probabilities);
 ranges, comprehensions and `map` over vectors, including a vector of tuples or
 named tuples that a recipe builds (`[k(d) for d in dose]` with a prepared
 kernel `k` whose WANT is `(; a, b)`), read, indexed, iterated and projected

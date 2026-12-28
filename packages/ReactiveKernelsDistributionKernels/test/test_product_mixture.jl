@@ -6,6 +6,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
 using Distributions: Bernoulli, Binomial, MixtureModel, logpdf, product_distribution
 import DifferentiationInterface as DI
 import Enzyme
+@isdefined(product_mixture_logit_reference) || include("product_mixture_reference.jl")
 
 @testset "one component governs each whole observed vector" begin
     weights = [0.4, 0.6]
@@ -50,20 +51,9 @@ import Enzyme
     @test grad[1, 1] ≈ expected rtol=2e-6
 end
 
-# Independent 512-bit reference for the logit-scale laws: each cell is the
-# exact Bernoulli or Binomial log mass at logit `l`, and the outer fold is a
-# log-sum-exp over weighted component sums. The coefficient is spelled
-# `Base.binomial`: `runtests.jl` imports DK's `binomial` kernel object.
-function product_mixture_logit_reference(cell, observed, args, weights)
-    setprecision(BigFloat, 512) do
-        scores = [log(big(weights[k])) +
-            sum(cell(observed[i], map(a -> a[i, k], args)...)
-                for i in eachindex(observed); init = big(0.0))
-            for k in eachindex(weights)]
-        top = maximum(scores)
-        top == -Inf ? top : top + log(sum(exp(s - top) for s in scores))
-    end
-end
+# The exact Bernoulli or Binomial log mass at logit `l`, for the 512-bit
+# reference. The coefficient is spelled `Base.binomial`: `runtests.jl` imports
+# DK's `binomial` kernel object.
 bernoulli_logit_reference_cell(y, l) = y ? -log1p(exp(-big(l))) : -log1p(exp(big(l)))
 binomial_logit_reference_cell(y, n, l) = log(Base.binomial(big(n), big(y))) +
     (y == 0 ? big(0.0) : y * -log1p(exp(-big(l)))) +
@@ -141,7 +131,6 @@ binomial_logit_reference_cell(y, n, l) = log(Base.binomial(big(n), big(y))) +
     end
 end
 
-law_allocated(k::K, args::Vararg{Any,N}) where {K,N} = @allocated k(args...)
 
 @testset "whole-event laws keep no per-component vector" begin
     prepared = prepare(bernoulli_product_mixture_logdensity)

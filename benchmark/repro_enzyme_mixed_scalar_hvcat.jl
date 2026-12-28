@@ -10,7 +10,7 @@
 # `hvcat` for layouts it rejects fails the same way.  Scalar-only and
 # array-only literals differentiate.  Julia 1.10 differentiates every case.
 # ReactiveKernels' native kernel bodies build these literals in
-# `_native_hvcat` (`src/core.jl`) without calling Base's methods, so `@kernel`
+# `_native_hvcat` (`packages/ReactiveKernels/src/core.jl`) without calling Base's methods, so `@kernel`
 # bodies differentiate on both versions (snag `native-bracket-f-09be44ed`);
 # the limitation stays with opaque helpers a kernel calls.  Recorded on
 # a Linux fleet host, 2026-10-07, Enzyme 0.13.210.

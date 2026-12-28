@@ -403,7 +403,10 @@ using LogExpFunctions: log1pexp
 end
 
 @kernel standard_cauchy() = begin
-    logpdf(z::Float64)::Float64 = -log(π) - log1p(z^2)
+    # `log1p(z^2)` as written wherever `z^2` is finite. Where the square
+    # overflows (from about `|z|` = 1.3e154) the density is still finite, and
+    # `log1p(z^2)` is `2log|z|` to the last bit.
+    logpdf(z::Float64)::Float64 = -log(π) - (z^2 < Inf ? log1p(z^2) : 2 * log(abs(z)))
     cdf(z::Float64)::Float64 = 0.5 + atan(z) / π
     ccdf(z::Float64)::Float64 = 0.5 - atan(z) / π
     logcdf(z::Float64)::Float64 =
@@ -1411,7 +1414,7 @@ import LogExpFunctions
         a_minus_one::Float64 = a - 1
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
-        @recipe value::Float64 = 0 < x && x < 1 ?
+        @recipe value::Float64 = a > 0 && b > 0 && 0 < x && x < 1 ?
             a_minus_one * log(x) + b_minus_one * log1p(-x) - logbeta(a, b) : -Inf
         value
     end
@@ -1701,9 +1704,8 @@ end
 # trials the two log-gammas. The difference of the two logbeta calls instead
 # cancels once the precision α + β is large: both are about -(α + β) times
 # the binary entropy of the mean, so at α + β = 1e20 it returns 0 and the
-# law stops depending on its mean. Nonpositive or NaN shapes keep the logbeta
-# form, as before. The shapes derived from a mean logit take the same three
-# factorials. Where one of them is below the smallest normal number the
+# law stops depending on its mean. Shapes derived from a mean logit use
+# the same three factorials. Below the smallest normal shape the
 # density shifts both by one first and keeps two logbeta calls: one of their
 # arguments is then of order one, and the difference keeps its digits.
 # With no trials every rising factorial is empty and the density is 0 on its
@@ -1737,15 +1739,11 @@ import LogExpFunctions
     logpdf(observed::Int)::Float64 = begin
         coefficient::Float64 = 0 <= observed <= n ?
             loggamma(n + 1.0) - loggamma(observed + 1.0) - loggamma(n - observed + 1.0) : 0.0
-        probability::Float64 = if 0 <= observed <= n
-            if (alpha > 0) & (beta > 0)
-                if n == 0
-                    ifelse(isfinite(alpha + beta), 0.0, NaN)
-                else
-                    logrising(alpha, observed) + logrising(beta, n - observed) - logrising(alpha + beta, n)
-                end
+        probability::Float64 = if 0 <= observed <= n && alpha > 0 && beta > 0
+            if n == 0
+                ifelse(isfinite(alpha + beta), 0.0, NaN)
             else
-                logbeta(observed + alpha, n - observed + beta) - logbeta(alpha, beta)
+                logrising(alpha, observed) + logrising(beta, n - observed) - logrising(alpha + beta, n)
             end
         else
             -Inf
@@ -1823,19 +1821,18 @@ end
 # not a scalar plate: the observation is a single point on the probability
 # simplex. `logpdf` normalizes with the log multivariate Beta,
 # B(alpha) = Σ loggamma(αᵢ) − loggamma(Σ αᵢ). Only `logpdf` is exposed (a
-# vector-valued family has no scalar cdf/quantile). The `max` keeps `log`
-# straight-line; the domain guard returns -Inf without control flow.
+# vector-valued family has no scalar cdf/quantile). Guard the normalizer
+# separately so it can still be prepared once for a fixed concentration.
 const DIRICHLET_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
 @kernel dirichlet(alpha::Vector{Float64}) = begin
-    log_normalizer::Float64 = loggamma(sum(alpha)) - sum(loggamma, alpha)
+    positive_shapes::Bool = minimum(alpha) > 0
+    log_normalizer::Float64 = positive_shapes ? loggamma(sum(alpha)) - sum(loggamma, alpha) : -Inf
 
     logpdf(x::Vector{Float64})::Float64 = begin
-        valid::Bool = minimum(x) > 0
-        value::Float64 =
-            log_normalizer +
-            sum((alpha .- 1) .* log.(max.(x, floatmin(Float64))))
-        ifelse(valid, value, -Inf)
+        valid::Bool = positive_shapes && minimum(x) > 0
+        value::Float64 = valid ? log_normalizer + sum((alpha .- 1) .* log.(x)) : -Inf
+        value
     end
 end
 """
@@ -1863,18 +1860,18 @@ using LinearAlgebra: diag
 @kernel lkj_corr_cholesky(eta::Float64) = begin
     logpdf(L::Matrix{Float64})::Float64 = begin
         Kf::Float64 = size(L, 1)
-        kernel_term::Float64 =
-            sum(((Kf + 2 * (eta - 1)) .- collect(1:size(L, 1))) .* log.(diag(L)))
-        # Both sides of the choice below are computed: `alpha` stays positive.
-        alpha::Float64 = eta + 0.5 * max(Kf, 2.0) - 1
-        loginvconst::Float64 =
+        kernel_term::Float64 = eta > 0 ?
+            sum(((Kf + 2 * (eta - 1)) .- collect(1:size(L, 1))) .* log.(diag(L))) : 0.0
+        # At a valid shape, keep `alpha` positive even for a 1x1 factor.
+        alpha::Float64 = eta + 0.5 * (max(Kf, 2.0) - 2)
+        loginvconst::Float64 = eta > 0 ?
             (2 * eta + Kf - 3) * log(2.0) +
             (log(π) / 4) * (Kf * (Kf - 1) - 2) +
             logbeta(alpha, alpha) -
             (Kf - 2) * loggamma(eta + 0.5 * (Kf - 1)) +
-            sum(loggamma.(eta .+ 0.5 .* collect(0:(size(L, 1) - 3))); init = 0.0)
+            sum(loggamma.(eta .+ 0.5 .* collect(0:(size(L, 1) - 3))); init = 0.0) : Inf
         # A 1x1 factor is the constant 1, with density 1.
-        ifelse(Kf > 1, kernel_term - loginvconst, 0.0)
+        eta > 0 ? ifelse(Kf > 1, kernel_term - loginvconst, 0.0) : -Inf
     end
 end
 """
@@ -2282,7 +2279,7 @@ const gamma = _OTHER_DISTRIBUTION_BINDINGS[11]
     beta(a, b)
 
 Beta law of `x` in `[0, 1]` with shapes `a > 0` and `b > 0`: the same law as
-`Distributions.Beta(a, b)`.
+`Distributions.Beta(a, b)`. For nonpositive or NaN shapes, `logpdf` returns `-Inf`.
 
 Named bindings: supply `precision`, the sum of the shapes, with the mean `mu` or its log odds `logit_mu`.
 
@@ -2328,7 +2325,8 @@ const negative_binomial2 = _OTHER_DISTRIBUTION_BINDINGS[14]
 
 Beta-binomial law of a count in `0:n`: binomial over `n` trials with a success
 probability drawn from a beta law with shapes `alpha` and `beta`. The same law
-as `Distributions.BetaBinomial(n, alpha, beta)`.
+as `Distributions.BetaBinomial(n, alpha, beta)`. For nonpositive or NaN shapes,
+`logpdf` returns `-Inf`.
 
 Named bindings: use `precision`, the sum of the shapes, with the mean `mu` or its log odds `logit_mu` for the given trial count.
 
@@ -2354,7 +2352,8 @@ const inverse_gamma = _OTHER_DISTRIBUTION_BINDINGS[16]
     dirichlet(alpha)
 
 Dirichlet law of a probability vector `x` with concentrations `alpha`: the
-same law as `Distributions.Dirichlet(alpha)`.
+same law as `Distributions.Dirichlet(alpha)`. If any concentration is
+nonpositive or NaN, `logpdf` returns `-Inf`.
 
 Endpoints: `logpdf(x)`.
 """
@@ -2366,7 +2365,8 @@ const dirichlet = _OTHER_DISTRIBUTION_BINDINGS[17]
 LKJ law with shape `eta > 0` of the lower Cholesky factor `L` of a correlation
 matrix, Stan's `lkj_corr_cholesky(eta)`; `eta = 1` is uniform over
 correlation matrices. For a `K × K` factor it is the same law as
-`Distributions.LKJCholesky(K, eta, 'L')`.
+`Distributions.LKJCholesky(K, eta, 'L')`. For nonpositive or NaN `eta`,
+`logpdf` returns `-Inf`.
 
 Endpoints: `logpdf(L)`.
 """
@@ -2704,12 +2704,36 @@ ReactiveKernels.@_record_source _hmm_checked_transition(log_transition, K, T) =
     return forward
 end
 
+# The same recursion with one scan step for each step of the series. The carry
+# holds the log weight with which the paths so far enter each state. A step
+# allocates that vector, so the scan's cost keeps it out of every plan that can
+# use a history. FlatPPL has no history of a scan's own outputs, and its scan
+# carries a vector as it is: `flatppl_source` plans this recipe.
+ReactiveKernels.@_record_source _hmm_moves(log_transition, t) =
+    ndims(log_transition) == 3 ?
+    log_transition[:, :, min(t, size(log_transition, 3))] : log_transition
+@kernel _hmm_log_weights_by_step(log_emissions, log_transition,
+        log_initial) = begin
+    K = length(log_initial)
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, K)
+    checked_transition = _hmm_checked_transition(log_transition, K, T)
+    @recipe (cost = 100) totals = scan(1:T; init = log_initial) do entering, t
+        weights = entering .+ checked_emissions[t, :]
+        moved = logsumexp(weights .+ _hmm_moves(checked_transition, t); dims = 1)
+        (vec(moved), logsumexp(weights))
+    end
+    return T == 0 ? 0.0 : totals[T]
+end
+
 @kernel hmm_log_weights_logdensity(log_emissions, log_transition,
         log_initial) = begin
     K = length(log_initial)
     T = size(log_emissions, 1)
     forward = _hmm_log_weights_forward(log_emissions, log_transition, log_initial)
-    return T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
+    @recipe logpdf = T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
+    @recipe logpdf = _hmm_log_weights_by_step(log_emissions, log_transition, log_initial)
+    return logpdf
 end
 
 # The probability laws' forward pass weighs each step in probability space.
@@ -2891,6 +2915,69 @@ ReactiveKernels.@_record_source @inline _hmm_pair_lost(total, a, from_a, b, from
     return sum(steps)
 end
 
+# The probability law with one scan step per step of the series, the twin of
+# `_hmm_log_weights_by_step`. For each state the carry holds the log weight with
+# which the paths so far enter it.
+#
+# The logarithm of a weight that is zero has no derivative. The paths that use
+# such a weight are therefore carried apart, as a weight that is zero but has
+# their derivative. It is relative to exp(scale), with a scale for each state,
+# the log weight of these paths with one in place of the zero.
+ReactiveKernels.@_record_source @inline _hmm_log_weight(weight) =
+    weight == 0 ? oftype(float(weight), -Inf) : log(weight)
+ReactiveKernels.@_record_source @inline _hmm_shift(total) =
+    isfinite(total) ? total : zero(total)
+ReactiveKernels.@_record_source @inline _hmm_if_zero(weight, zero_weight, other) =
+    weight == 0 ? zero_weight : other
+ReactiveKernels.@_record_source @inline _hmm_apart_start(weight, count, other) =
+    weight == 0 ? weight * count : other
+# A share can underflow even when its product with the incoming derivative
+# is near one. Apply its square root twice, in both directions.
+ReactiveKernels.@_record_source @inline function _hmm_apart_route(apart, route, scale)
+    # An absent route can have a finite destination scale. Its log weight
+    # is -Inf, whose product with the zero tangent of 0.5 would give NaN.
+    root = isfinite(route) && isfinite(scale) ? exp((route - scale) * 0.5) : 0.0
+    return (apart * root) * root
+end
+# Even when the derivative overflows, the contribution to the value is zero.
+# Two finite factors then give zero in the forward pass and Inf in reverse.
+ReactiveKernels.@_record_source @inline function _hmm_apart_weight(apart, gap)
+    overflow = gap > _log_max_float()
+    factor = overflow ? floatmax(Float64) : exp(gap)
+    return (apart * factor) * (overflow ? 2.0 : 1.0)
+end
+@kernel _hmm_by_step(log_emissions, transition, initial) = begin
+    K = length(initial)
+    T = size(log_emissions, 1)
+    checked_emissions = _hmm_checked_emissions(log_emissions, K)
+    checked_transition = _hmm_checked_transition(transition, K, T)
+    log_transition = _hmm_log_weight.(checked_transition)
+    weight = float.(initial)
+    # Several zero weights can lead to the same state. Their derivatives can
+    # sum to more than floatmax even if each fits. Carry their mean, counting
+    # all input weights, and undo the division at each zero weight in reverse.
+    count = float(K + K * K)
+    log_count = log(count)
+    @recipe (cost = 100) totals = scan(1:T; init = (; log_entering = _hmm_log_weight.(weight),
+            apart = _hmm_apart_start.(weight, count, 0.0),
+            scale = _hmm_if_zero.(weight, 0.0, -Inf))) do carry, t
+        emissions = checked_emissions[t, :]
+        weights = carry.log_entering .+ emissions
+        scales = carry.scale .+ emissions
+        total = logsumexp(weights)
+        moves = _hmm_moves(checked_transition, t)
+        log_moves = _hmm_moves(log_transition, t)
+        routes = _hmm_if_zero.(moves, weights, scales .+ log_moves)
+        scale = logsumexp(routes; dims = 1)
+        apart = sum(_hmm_apart_route.(_hmm_apart_start.(moves, count, carry.apart),
+                                      routes, scale); dims = 1)
+        ((; log_entering = vec(logsumexp(weights .+ log_moves; dims = 1)),
+            apart = vec(apart), scale = vec(scale)),
+            total + sum(_hmm_apart_weight.(carry.apart, scales .- _hmm_shift(total) .- log_count)))
+    end
+    return T == 0 ? 0.0 : totals[T]
+end
+
 @kernel hmm_logdensity(log_emissions, transition, initial) = begin
     K = length(initial)
     T = size(log_emissions, 1)
@@ -2899,7 +2986,7 @@ end
     # data, and only the selected scans run. The two-state pass is NaN where
     # the log-space law has to answer; one state always takes that law.
     weighed = K == 2 ? _hmm_pair_logdensity(log_emissions, transition, initial) : NaN
-    return if K > 2
+    @recipe logpdf = if K > 2
         forward = _hmm_forward(log_emissions, transition, log_initial)
         T == 0 ? 0.0 : _hmm_total(forward.alpha, (T - 1) * K, K)
     elseif isfinite(weighed)
@@ -2907,6 +2994,9 @@ end
     else
         hmm_log_weights_logdensity(log_emissions, log.(transition), log_initial)
     end
+    # One program for every number of states, at a higher cost.
+    @recipe logpdf = _hmm_by_step(log_emissions, transition, initial)
+    return logpdf
 end
 
 # The state path's posterior. Each law sums the weights of every state path;

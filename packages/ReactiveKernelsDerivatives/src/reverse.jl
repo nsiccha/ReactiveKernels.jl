@@ -10,16 +10,36 @@ struct Sweep
     whole::Dict{Symbol,Vector{Any}}
     # Cotangents of single entries, each with the entries' index.
     entries::Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}
+    # What it knows of the statement with loops it stands in (`loops_reverse.jl`).
+    inside::Any
 end
-Sweep(b::Builder) = Sweep(b, Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}())
+Sweep(b::Builder, inside = nothing) =
+    Sweep(b, Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Tuple{Any,Vector{Any}}}}(), inside)
 
 give!(w::Sweep, x, ::Nothing) = nothing
 function give!(w::Sweep, x, c)
+    column = is_active(w.b, x) ? column_of(w.b, x) : nothing
+    column === nothing || return give_entry!(w, column[1], c, column_index(w.b, x, column[2]))
+    is_active(w.b, x) && w.inside !== nothing && x in w.inside.shadows.written && return give_written!(w, x, c)
     is_active(w.b, x) && push!(get!(Vector{Any}, w.whole, x), c)
     nothing
 end
-give_entry!(w::Sweep, x, c, index::Vector{Any}) =
-    (is_active(w.b, x) && push!(get!(Vector{Tuple{Any,Vector{Any}}}, w.entries, x), (c, index)); nothing)
+function give_entry!(w::Sweep, x, c, index::Vector{Any})
+    is_active(w.b, x) || return
+    w.inside !== nothing && is_update(c) && return update_now!(w, x, c, index)
+    # Entries of a vector that a loop carries are entries of the matrix that all of them are in. A factorization has no axes.
+    T = atom_type(w.b, x)
+    column = is_array(T) && length(index) == ndims(T) ? column_of(w.b, x) : nothing
+    column === nothing || return give_entry!(w, column[1], c, Any[index; column[2]])
+    is_array(T) && refuse_own_entries(w.b, is_structured(T) ? total_type(T) : Array{eltype(T),ndims(T)}, FOR_SLOPES)
+    if is_shadowed(w, x)
+        one = all(i -> atom_type(w.b, i) <: Integer, index)
+        push!(w.b.steps, one ? Store(shadow!(w, x), c, index, true) : StoreAll(shadow!(w, x), c, index))
+        return
+    end
+    push!(get!(Vector{Tuple{Any,Vector{Any}}}, w.entries, x), (c, index))
+    nothing
+end
 
 # --- numbers and products, with what is known left out --------------------------------
 
@@ -48,6 +68,14 @@ function negative!(b::Builder, T::Type, c)
     minus, x = unsigned(b, c)
     minus ? x : over_entries!(b, -, c)
 end
+# Two values with fewer bits than the derivative, such as data of 32 bits beside a
+# parameter of 64, would be multiplied or added up in the fewer bits, and what is larger
+# than those hold would be infinite. `x` gets the bits of `T` before it meets `y`.
+function with_bits!(b::Builder, T::Type, x, y = x)
+    S = promote_type(eltype(atom_type(b, x)), eltype(atom_type(b, y)))
+    S <: AbstractFloat && S !== T && promote_type(S, T) === T || return x
+    x isa Number ? T(x) : over_entries!(b, *, one(T), x)
+end
 times!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) * Float64(p))
 function times!(b::Builder, T::Type, c, p)
     p = floating!(b, T, p)
@@ -56,30 +84,91 @@ function times!(b::Builder, T::Type, c, p)
     p isa Number && p == -1 && return negative!(b, T, c)
     c isa Number && c == -1 && return negative!(b, T, p)
     (minus, c), (other, p) = unsigned(b, c), unsigned(b, p)
-    product = over_entries!(b, *, c, p)
+    c, count = entries_behind(b, c, p)
+    product = undone(b, T, c, p)
+    product === nothing && (product = over_entries!(b, *, with_bits!(b, T, c, p), p))
+    count === nothing || (product = counted!(b, T, product, count))
     minus == other ? product : negative!(b, T, product)
 end
+# `(x / y) * y` is `x`, also where `y` is 0 or infinite and the product is `NaN`.
+# Where the value of the density is `NaN` too, its derivative can then be finite.
+function undone(b::Builder, T::Type, c, p)
+    x = without(b, T, c, p)
+    x === nothing ? without(b, T, p, c) : x
+end
+# Whether `s` is `x * y` or `x / y`, entry by entry. The number `x' * y` has no factor `y`.
+by_entries(b::Builder, s) = s isa Statement && s.f in (*, /) && length(s.args) == 2 &&
+    (s.dotted || all(a -> is_number(atom_type(b, a)), s.args))
+# `x * y` where `x` is a quotient by `y`, or a product or a quotient of one: `((c / y) * z) * y`
+# is `c * z`. `nothing` where it is none.
+function without(b::Builder, T::Type, x, y)
+    s = made_by(b, x)
+    by_entries(b, s) || return nothing
+    one, two = s.args
+    is_y(a) = a isa Number && y isa Number ? a == y : a === y
+    if s.f === (/)
+        is_y(two) && return floating!(b, T, one)
+        # `one / (z * y)`, a product of the density: what is left is `one / z`.
+        product = two isa Symbol ? get(b.definitions, two, nothing) : nothing
+        if by_entries(b, product) && product.f === (*)
+            k = findfirst(is_y, product.args)
+            k === nothing || return over!(b, T, one, product.args[3-k])
+        end
+    end
+    rest = without(b, T, one, y)
+    rest === nothing || return s.f === (/) ? over!(b, T, rest, two) : times!(b, T, rest, two)
+    s.f === (*) || return nothing
+    rest = without(b, T, two, y)
+    rest === nothing ? nothing : times!(b, T, one, rest)
+end
+# `ifelse.(condition, x, y)` of the reverse with a side that is the number 0, as
+# `(condition, x, y)`. What it is multiplied by goes to the other side alone: a
+# derivative that is infinite where it is not chosen does not make `0 * Inf`.
+function selected(b::Builder, c)
+    s = made_by(b, c)
+    s !== nothing && s.f === ifelse && any(is_zero, s.args[2:3]) ? Tuple(s.args) : nothing
+end
+is_zero(x) = x isa Number && iszero(x)
+function select!(b::Builder, T::Type, condition, x, y)
+    # Both sides have one type. The 0 beside a name has that of the name's entries.
+    x isa Number && (x = number_type(b, T, y)(x))
+    y isa Number && (y = number_type(b, T, x)(y))
+    x isa Number && y isa Number && x === y ? x : over_entries!(b, ifelse, condition, x, y)
+end
+number_type(b::Builder, T::Type, x) = x isa Symbol && eltype(b.types[x]) <: AbstractFloat ? eltype(b.types[x]) : T
+
 plus!(b::Builder, T::Type, c::Number, p::Number) = literal(T, Float64(c) + Float64(p))
 function plus!(b::Builder, T::Type, c, p)
+    # The two sides of one `ifelse` meet again.
+    one, two = selected(b, c), selected(b, p)
+    if one !== nothing && two !== nothing && one[1] === two[1]
+        alike(x, y) = number_type(b, T, x) === number_type(b, T, y)
+        is_zero(one[3]) && is_zero(two[2]) && alike(one[2], two[3]) && return select!(b, T, one[1], one[2], two[3])
+        is_zero(one[2]) && is_zero(two[3]) && alike(two[2], one[3]) && return select!(b, T, one[1], two[2], one[3])
+    end
     (minus, x), (other, y) = unsigned(b, c), unsigned(b, p)
+    x = with_bits!(b, T, x, y)
     other ? (minus ? negative!(b, T, over_entries!(b, +, x, y)) : over_entries!(b, -, x, y)) :
         minus ? over_entries!(b, -, y, x) : over_entries!(b, +, x, y)
 end
 over!(b::Builder, T::Type, c::Number, y::Number) = literal(T, T(c) / T(y))
 function over!(b::Builder, T::Type, c, y)
     minus, x = unsigned(b, c)
-    quotient = over_entries!(b, /, x, floating!(b, T, y))
+    x, count = entries_behind(b, x, y)
+    y = floating!(b, T, y)
+    quotient = call!(b, /, ByReciprocal(), Any[with_bits!(b, T, x, y), y]; dotted = true)
+    count === nothing || (quotient = counted!(b, T, quotient, count))
     minus ? negative!(b, T, quotient) : quotient
 end
 
 "The sum of the array `c`. Signs and numbers move out of it, and a product needs no array."
 function summed!(b::Builder, T::Type, c)
     s = made_by(b, c)
-    s === nothing && return write!(b, sum, c)
+    s === nothing && return write!(b, sum, with_bits!(b, T, c))
     s.f === (-) && length(s.args) == 1 && return negative!(b, T, summed!(b, T, only(s.args)))
     s.f === (/) && is_number(atom_type(b, s.args[2])) && return over!(b, T, summed!(b, T, s.args[1]), s.args[2])
     s.f === (*) && length(s.args) == 2 && return summed_product!(b, T, s.args...)
-    write!(b, sum, c)
+    write!(b, sum, with_bits!(b, T, c))
 end
 function summed_product!(b::Builder, T::Type, x, y)
     # A number stays with whole numbers, which it makes floating-point ones: a sum
@@ -98,7 +187,14 @@ function summed_product!(b::Builder, T::Type, x, y)
             leaves(n, rest) && return times!(b, T, summed_product!(b, T, rest, other), n)
         end
     end
-    all(a -> atom_type(b, a) <: AbstractVector{T}, (x, y)) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, x, y))
+    # The density often has the sum of the squares already.
+    squares = x === y ? something(found(b, abs2, Any[x], true), found(b, ^, Any[x, 2], true), Some(nothing)) : nothing
+    squares === nothing || is_a_square(b, x) || (squares = nothing)
+    total = squares === nothing ? nothing : found(b, sum, Any[squares], false)
+    # The density's own sum may have fewer bits than the derivative.
+    total !== nothing && b.types[total] === T && return total
+    types = Any[atom_type(b, x), atom_type(b, y)]
+    all(S -> S <: AbstractVector{T}, types) && !runs_an_own_method(b, dot, types) ? write!(b, dot, x, y) : write!(b, sum, over_entries!(b, *, with_bits!(b, T, x, y), y))
 end
 
 """
@@ -110,24 +206,28 @@ as `z`, that an operand of the kernel has too.
 struct Rule
     call::String
     names::Dict{Symbol,Any}
+    # The step's own value among `names`, if the step is `x / y` or `inv(y)`.
+    quotient::Union{Nothing,Symbol}
 end
 unknown(rule::Rule, x) = refuse("the derivative of ", rule.call, ", as it is written with `", x, "`")
 
 function rule_of(s::Statement)
-    rule = Rule(show_call(s.ref, s.dotted), Dict{Symbol,Any}())
+    names = Dict{Symbol,Any}()
     stand_in(x) = x
-    stand_in(x::Symbol) = (name = Symbol("#", length(rule.names) + 1); rule.names[name] = x; name)
-    rule, scalar_partials(s.f, stand_in(s.name), Any[stand_in(a) for a in s.args])
+    stand_in(x::Symbol) = (name = Symbol("#", length(names) + 1); names[name] = x; name)
+    result = stand_in(s.name)
+    Rule(show_call(s.ref, s.dotted), names, s.f in (/, inv) ? result : nothing), scalar_partials(s.f, result, Any[stand_in(a) for a in s.args])
 end
 
 # A function in an expression of the table: named there, a name of Base, or the
 # function itself.
-table_name(::Rule, x::GlobalRef) = x
 function table_name(rule::Rule, x::Function)
     mod, name = parentmodule(x), nameof(x)
     isdefined(mod, name) && getglobal(mod, name) === x || unknown(rule, x)
-    GlobalRef(mod, name)
+    table_name(rule, GlobalRef(mod, name))
 end
+# `logistic` branches, which keeps a loop from running several entries at a time.
+table_name(::Rule, x::GlobalRef) = named(x) === logistic ? GlobalRef(@__MODULE__, :softplus_slope) : x
 table_name(rule::Rule, x::Symbol) = isdefined(Base, x) ? GlobalRef(Base, x) : unknown(rule, x)
 table_name(rule::Rule, x) = unknown(rule, x)
 named(ref::GlobalRef) = getglobal(ref.mod, ref.name)
@@ -142,7 +242,7 @@ end
 function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
     ex.head === :let && return partial!(b, T, ex.args[2], rule)
     if ex.head === :block
-        steps, rule = filter(a -> !(a isa LineNumberNode), ex.args), Rule(rule.call, copy(rule.names))
+        steps, rule = filter(a -> !(a isa LineNumberNode), ex.args), Rule(rule.call, copy(rule.names), rule.quotient)
         for step in steps[1:end-1]
             Meta.isexpr(step, :(=), 2) && step.args[1] isa Symbol || unknown(rule, step)
             rule.names[step.args[1]] = partial!(b, T, step.args[2], rule)
@@ -160,12 +260,35 @@ function partial!(b::Builder, T::Type, ex::Expr, rule::Rule)
     ref = table_name(rule, ex.args[1])
     args = Any[partial!(b, T, a, rule) for a in ex.args[2:end]]
     named(ref) === ifelse && (args[2:3] = [a isa Number ? T(a) : a for a in args[2:3]])
+    # The square of a number of 32 bits, as in the slope of `atan(x, y)`.
+    any(a -> eltype(atom_type(b, a)) === T, args) || (args[1] = with_bits!(b, T, args[1]))
     named(ref) === (/) ? over!(b, T, args...) : call!(b, named(ref), ref, args; dotted = true)
+end
+
+# Whether `p` is the step's own value `x / y` or `-(x / y)`: the table has the slope of a
+# quotient with the quotient by name. What is known of that name may be another step, as
+# where only a part of the quotient is read.
+function is_quotient(p, rule::Rule)
+    x = Meta.isexpr(p, :call, 2) && named(table_name(rule, p.args[1])) === (-) ? p.args[2] : p
+    x isa Symbol && x === rule.quotient
 end
 
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
 function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     p isa Number && iszero(p) && return nothing
+    choice = selected(b, c)
+    if choice !== nothing
+        condition, x, y = choice
+        side = scaled!(b, T, is_zero(y) ? x : y, p, rule)
+        return side === nothing ? nothing :
+            is_zero(y) ? select!(b, T, condition, side, y) : select!(b, T, condition, x, side)
+    end
+    if Meta.isexpr(p, :call) && p.args[1] === unless_zero
+        # Around the product, as `c` can be infinite there. Later factors meet it as a number.
+        side = scaled!(b, T, c, p.args[2], rule)
+        return side === nothing ? nothing :
+            over_entries!(b, unless_zero, side isa Number ? T(side) : side, partial!(b, T, p.args[3], rule))
+    end
     while Meta.isexpr(p, :let, 2)
         p = p.args[2]
     end
@@ -173,6 +296,10 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
         f = named(table_name(rule, p.args[1]))
         f === inv && return over!(b, T, c, partial!(b, T, p.args[2], rule))
         f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3], rule))
+        # `x / y` has the slope `-(x / y) / y` in `y`, a quotient of a quotient. It can be 0
+        # where its product with `c` is not. `c / y` is the slope in `x` already.
+        f === (/) && !is_one(c) && is_quotient(p.args[2], rule) &&
+            return times!(b, T, over!(b, T, c, partial!(b, T, p.args[3], rule)), partial!(b, T, p.args[2], rule))
         # `(c / 2) * (2 * x)`, as in the reverse of `x^2 / 2`, is `c * x`.
         half = made_by(b, c)
         f === (*) && length(p.args) == 3 && p.args[2] isa Number && half !== nothing && half.f === (/) &&
@@ -187,45 +314,158 @@ end
 "The cotangent `c` of the array `x` as an array."
 function filled!(b::Builder, x, c)
     is_array(atom_type(b, x)) && is_number(atom_type(b, c)) || return c
-    over_entries!(b, of_kind, x, c)
+    is_structured(atom_type(b, x)) ? write!(b, all_entries, x, c) : over_entries!(b, of_kind, x, c)
+end
+
+same_place(one, other) = isequal(map(atom_key, one), map(atom_key, other))
+
+# Whether a part is a call that adds to the whole array, and not a number for one place.
+is_update(c) = false
+
+# Parts for one place, such as `q[2]` read twice, are added up before they go there.
+function by_place(b::Builder, T::Type, entries)
+    places = Tuple{Any,Vector{Any}}[]
+    for (c, index) in entries
+        k = is_update(c) ? nothing : findfirst(((d, other),) -> !is_update(d) && same_place(other, index), places)
+        k === nothing ? push!(places, (c, index)) : (places[k] = (plus!(b, T, places[k][1], c), index))
+    end
+    places
+end
+
+# An expression for an array of the kind of `x` with the entries of `c` that no
+# other step holds. Arithmetic is written once more, and runs once if nothing
+# else reads `c`.
+function computed_anew(b::Builder, x::Symbol, c)
+    s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
+    s isa Statement && s.dotted && is_cheap(s.f) && b.types[c] == b.types[x] ?
+        spelled(b, s, Any[spelled(b, a) for a in s.args]) :
+        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, c))
 end
 
 # What has reached `x`, or `nothing`.
 function total!(w::Sweep, x::Symbol)
     b = w.b
     whole = get(w.whole, x, Any[])
+    if w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+        x in w.inside.shadows.handed_on && refuse("the gradient of `", x, "` handed back twice")
+        push!(w.inside.shadows.handed_on, x)
+        whole = Any[w.inside.shadows.names[x]; whole]
+    end
     sum_ = isempty(whole) ? nothing : foldl((a, c) -> plus!(b, eltype(b.types[x]), a, c), whole)
     entries = get(w.entries, x, nothing)
     entries === nothing && return sum_
     # One new array of the kind of `x`, then each entry's part added to it, in
     # one expression.
-    new = sum_ === nothing ? Expr(:., GlobalRef(Base, :zero), Expr(:tuple, x)) :
-        Expr(:., GlobalRef(@__MODULE__, :of_kind), Expr(:tuple, x, sum_))
-    for (c, index) in entries
-        new = Expr(:call, GlobalRef(@__MODULE__, :add_at!), new, c, index...)
+    entries = copy(entries)
+    new = start_of_total(b, x, sum_, entries)
+    for (c, index) in by_place(b, eltype(b.types[x]), entries)
+        new = added(new, c, index)
     end
     name = fresh!(b, string(x, "_bar"))
-    b.types[name] = b.types[x]
-    b.parent[name] = size_name(b, x)
+    b.types[name] = total_type(b.types[x])
+    shaped_like!(b, name, x)
     push!(b.steps, Written(name, new, true))
     name
 end
 
+has_cotangent(w::Sweep, x) = haskey(w.whole, x) || haskey(w.entries, x) ||
+    w.inside !== nothing && w.inside.depth == 0 && haskey(w.inside.shadows.names, x)
+
 "Run `steps` backwards. The cotangents of their results are in `w` already."
 function backwards!(w::Sweep, steps)
+    # What gives the value of a rule is the rule's own step, of whatever kind.
+    known = Set{Symbol}(s.name for s in steps if s isa KnownStep)
     for s in Iterators.reverse(steps)
+        any(in(known), results_of(s)) && continue
+        before = length(w.b.steps)
         if s isa Choice
-            any(n -> haskey(w.whole, n) || haskey(w.entries, n), s.names) && hand_back!(w, s)
+            any(n -> has_cotangent(w, n), s.names) && hand_back!(w, s)
+        elseif s isa KnownStep
+            hand_back!(w, s)
         elseif s isa Statement && s.name in w.b.active
+            hand_back_unfactored!(w, s) && continue
+            hand_back_parts!(w, s) && continue
             c = total!(w, s.name)
             c === nothing || hand_back!(w, s, c)
+        elseif s isa Union{Region,Loop,Store}
+            hand_back!(w, s)
         end
+        # (A loop looks at what its passes read itself.)
+        w.inside !== nothing && s isa Union{Statement,Choice,KnownStep} && check_reads(w, s, before)
     end
 end
 
+# Where only parts of an elementwise matrix are read, as `A[:, j]` of `A = f.(X, q)`, its operands
+# get theirs from `f.(X[:, j], q)`, and no matrix of zeros is made. With many parts, one matrix that
+# collects them all is less code.
+const MOST_PARTS = 8
+function hand_back_parts!(w::Sweep, s::Statement)
+    b = w.b
+    w.inside === nothing && is_elementwise_matrix(b, s) && !haskey(w.whole, s.name) && haskey(w.entries, s.name) &&
+        all(((c, index),) -> !is_update(c) && length(index) == 2, w.entries[s.name]) || return false
+    places = by_place(b, eltype(b.types[s.name]), w.entries[s.name])
+    length(places) <= MOST_PARTS || return false
+    for (c, index) in places
+        part, args = part_of!(b, s.name, index), Any[part_of!(b, a, index) for a in s.args]
+        moving = unique((a, x) for (a, x) in zip(s.args, args) if is_active(b, a))
+        foreach(((_, x),) -> push!(b.active, x), moving)
+        # A sweep of its own: a part may also be a step that the author wrote.
+        own = Sweep(b)
+        hand_back!(own, Statement(part, s.f, s.ref, args, is_array(atom_type(b, part))), c)
+        for (a, x) in moving
+            is_number(atom_type(b, a)) && (foreach(p -> give!(w, a, p), get(own.whole, x, ())); continue)
+            share = total!(own, x)
+            share === nothing || give_entry!(w, a, share, index)
+        end
+    end
+    keep_stored!(b, s)
+    true
+end
+# Where parts are all that is read of the array `s` makes, it is written as `stored(...)`.
+function keep_stored!(b::Builder, s)
+    reads, parts = Dict{Symbol,Int}(), 0
+    for step in b.steps
+        count_names!(reads, step)
+        parts += step isa Statement && step.f === getindex && !step.dotted && first(step.args) === s.name
+    end
+    reads[s.name] == parts || return
+    made = fresh!(b, s.name)
+    b.types[made] = b.types[s.name]
+    b.definitions[made] = Statement(made, s.f, s.ref, s.args, s.dotted)
+    push!(b.own, made)
+    at = findfirst(step -> step === s, b.steps)
+    splice!(b.steps, at:at, Any[b.definitions[made],
+        Statement(s.name, stored, GlobalRef(@__MODULE__, :stored), Any[made], false)])
+    nothing
+end
+# A dot over numbers and matrices that are known to have one size: Julia repeats a matrix of one row.
+is_elementwise_matrix(b::Builder, s) = s isa Statement && s.dotted && b.types[s.name] <: Matrix &&
+    all(a -> is_number(atom_type(b, a)) || a isa Symbol && b.types[a] <: Matrix, s.args) &&
+    allequal(size_name(b, a) for a in s.args if a isa Symbol && b.types[a] <: Matrix)
+
+# `a[index...]`. For an elementwise `a` it is computed from the same parts of the operands, so that
+# nobody has to store `a`, unless it is read already or costs more to compute than to store. Only
+# a call that gives the same again is made twice: not `rand`, and not one whose array was written to.
+function part_of!(b::Builder, a, index)
+    is_number(atom_type(b, a)) && return a
+    s = get(b.definitions, a, nothing)
+    is_elementwise_matrix(b, s) && s.f in ALWAYS_THE_SAME && found(b, getindex, Any[a, index...], false) === nothing &&
+        (is_cheap(s.f) || any(i -> atom_type(b, i) <: Integer, index)) || return write!(b, getindex, a, index...)
+    args = Any[part_of!(b, x, index) for x in s.args]
+    arrays = filter(x -> is_array(atom_type(b, x)), args)
+    part = call!(b, s.f, s.ref, args; dotted = !isempty(arrays))
+    isempty(arrays) || size_name(b, part) !== part || size_name(b, first(arrays)) === part || shaped_like!(b, part, first(arrays))
+    part
+end
+
 function hand_back!(w::Sweep, s::Statement, c)
+    # What such an array holds at first does not move.
+    any(f -> f === s.f, (zeros, ones, similar, columns)) && return
+    s.f === fill && return give!(w, s.args[1], summed!(w.b, eltype(w.b.types[s.name]), filled!(w.b, s.name, c)))
     types = Type[atom_type(w.b, a) for a in s.args]
-    s.dotted || all(T -> is_number(T) || T <: Type, types) ? entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
+    # `Matrix(s * I, n, n)` makes an array of numbers alone.
+    s.dotted || !is_array(w.b.types[s.name]) && all(T -> is_number(T) || T <: Type, types) ?
+        entry_rule!(w, s, c) : array_rule!(w, s.f, s, c)
     nothing
 end
 
@@ -236,15 +476,18 @@ function entry_rule!(w::Sweep, s::Statement, c)
     T = eltype(b.types[s.name])
     if s.f === ifelse
         condition, x, y = s.args
-        c isa Number && (c = T(c))
-        nought = c isa Number ? zero(c) : over_entries!(b, zero, c)
-        is_active(b, x) && hand_entries!(w, s, x, over_entries!(b, ifelse, condition, c, nought))
-        is_active(b, y) && hand_entries!(w, s, y, over_entries!(b, ifelse, condition, nought, c))
+        is_active(b, x) && hand_entries!(w, s, x, select!(b, T, condition, c, 0))
+        is_active(b, y) && hand_entries!(w, s, y, select!(b, T, condition, 0, c))
         return
     end
+    # `in_each.(like, value)` has the entries of `value`; of `like` it has only the size.
+    # So has `of_kind.(like, value)`, which is what `x .= value` makes of one number.
+    s.f in (in_each, of_kind) && return hand_entries!(w, s, s.args[2], c)
     # `Float64(x)` and its kind keep the value.
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
-    rule, partials = rule_of(s)
+    kept = s.f === convert ? s.args[2] : s.f in (after, identity) ? s.args[1] : nothing
+    kept === nothing || return is_active(b, kept) ? hand_entries!(w, s, kept, c) : nothing
+    rule, partials = rule_of(with_its_exponent(b, s))
     partials === nothing && refuse("no derivative is known for ", rule.call)
     for (x, p) in zip(s.args, partials)
         is_active(b, x) || continue
@@ -253,15 +496,84 @@ function entry_rule!(w::Sweep, s::Statement, c)
     end
 end
 
-# A number that an elementwise step read for every entry collects all of them.
-hand_entries!(w::Sweep, s::Statement, x, ::Nothing) = nothing
-function hand_entries!(w::Sweep, s::Statement, x, c)
+# A number that the elementwise step `s` read for every entry collects all of them.
+# What has no gradient, such as a number written in the source, collects nothing.
+hand_entries!(w::Sweep, s, x, ::Nothing) = nothing
+function hand_entries!(w::Sweep, s, x, c)
     b = w.b
+    is_active(b, x) || return
+    is_array(b.types[s.name]) && (c = over_axes!(w, s, x, c))
+    atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
-        c = is_array(atom_type(b, c)) ? summed!(b, eltype(b.types[x]), c) :
-            times!(b, eltype(b.types[x]), c, write!(b, length, size_name(b, s.name)))
+        T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))
+        c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, count)
+        c = counted!(b, T, c, count)
     end
     give!(w, x, c)
+end
+
+# `c`, which comes from `count` entries, as a number that is 0 when there are none.
+function counted!(b::Builder, T::Type, c, count)
+    zero_without_entries(b, c, count) && return c
+    minus, c = unsigned(b, c)
+    c = write!(b, unless_empty, c isa Number ? T(c) : c, count)
+    minus ? negative!(b, T, c) : c
+end
+
+# What comes from no entries is 0, whatever it meets later; any other 0 is an ordinary
+# number. The number `c` meets the number `p` here, which can be infinite: `(c, count)`,
+# with the check for no entries taken off `c`, as it belongs around what the two give.
+# `count` is `nothing` where `c` does not come from entries alone.
+function entries_behind(b::Builder, c, p)
+    p isa Symbol && is_number(b.types[p]) && is_number(atom_type(b, c)) || return c, nothing
+    s = made_by(b, c)
+    s !== nothing && s.f === unless_empty ? Tuple(s.args) : (c, counted_by(b, c))
+end
+
+# The number of entries that `c` is a sum over, times numbers in the source.
+function counted_by(b::Builder, c)
+    s = c isa Symbol ? get(b.definitions, c, nothing) : nothing
+    s isa Statement && !s.dotted || return nothing
+    is_sum(s) && return write!(b, length, rows(b, last(s.args)))
+    s.f === unless_empty && return s.args[2]
+    s.f === (-) && length(s.args) == 1 && return counted_by(b, only(s.args))
+    s.f === unless_zero && return counted_by(b, first(s.args))
+    s.f in (*, /) && length(s.args) == 2 || return nothing
+    known(x) = x isa Number && isfinite(x) && !iszero(x)
+    x, y = s.args
+    known(y) ? counted_by(b, x) : s.f === (*) && known(x) ? counted_by(b, y) : nothing
+end
+
+# What `count` is the length of; another number, such as `size(A, 1)`, stands for itself.
+function rows_counted(b::Builder, count)
+    s = get(b.definitions, count, nothing)
+    s isa Statement && s.f === length ? rows(b, only(s.args)) : count
+end
+# Whether it is by itself: a sum over these entries, or their number, times numbers in
+# the source. A factor that can be infinite makes it `NaN`, and so does a division by 0.
+zero_without_entries(b::Builder, c::Number, count) = iszero(c)
+function zero_without_entries(b::Builder, c, count)
+    c === count && return true
+    s = get(b.definitions, c, nothing)
+    s isa Statement && !s.dotted || return false
+    is_sum(s) && return rows(b, last(s.args)) === rows_counted(b, count)
+    s.f === unless_empty && return rows_counted(b, s.args[2]) === rows_counted(b, count)
+    s.f === (-) && length(s.args) == 1 && return zero_without_entries(b, only(s.args), count)
+    s.f === unless_zero && return zero_without_entries(b, first(s.args), count)
+    s.f in (*, /) && length(s.args) == 2 || return false
+    known(x) = x isa Number && isfinite(x) && !iszero(x)
+    x, y = s.args
+    known(y) && zero_without_entries(b, x, count) || s.f === (*) && known(x) && zero_without_entries(b, y, count)
+end
+# The array that gives `x` its size. The elementwise steps of the reverse run over
+# arrays of one size, so any operand of theirs will do.
+function rows(b::Builder, x)
+    x isa Symbol || return x
+    x = size_name(b, x)
+    s = get(b.definitions, x, nothing)
+    s isa Statement && s.dotted && !(x in b.own) || return x
+    k = findfirst(a -> a isa Symbol && is_array(b.types[a]), s.args)
+    k === nothing ? x : rows(b, s.args[k])
 end
 
 # --- calls that take whole arrays ----------------------------------------------------------
@@ -277,7 +589,7 @@ array_rule!(w::Sweep, ::typeof(with_one_size), s::Statement, c) = give!(w, s.arg
 
 function array_rule!(w::Sweep, ::typeof(dot), s::Statement, c)
     x, y = s.args
-    all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || refuse("`dot` of anything but two vectors")
+    all(a -> atom_type(w.b, a) <: AbstractVector, s.args) || all(a -> atom_type(w.b, a) <: AbstractMatrix, s.args) || refuse("`dot` of ", join((atom_type(w.b, a) for a in s.args), " and "))
     T = w.b.types[s.name]
     x === y && return give!(w, x, times!(w.b, T, times!(w.b, T, c, 2), x))
     is_active(w.b, x) && give!(w, x, times!(w.b, T, c, y))
@@ -287,17 +599,19 @@ end
 function array_rule!(w::Sweep, ::typeof(*), s::Statement, c)
     b = w.b
     A, x = s.args
+    atom_type(b, A) <: AbstractVector && return give_outer_factors!(w, s, c)
     atom_type(b, A) <: AbstractMatrix && atom_type(b, x) <: AbstractVecOrMat ||
         return invoke(array_rule!, Tuple{Sweep,Any,Statement,Any}, w, *, s, c)
-    c = filled!(b, s.name, c)
+    c = with_bits!(b, eltype(b.types[s.name]), filled!(b, s.name, c))
     is_active(b, x) && give!(w, x, atom_type(b, x) <: AbstractVector ?
         write!(b, transposed_times, A, c) : write!(b, *, write!(b, transpose, A), c))
+    is_structured(atom_type(b, A)) && return give_outer!(w, A, 1, c, x)
     is_active(b, A) && give!(w, A, atom_type(b, x) <: AbstractVector ?
         over_entries!(b, *, c, write!(b, transpose, x)) : write!(b, *, c, write!(b, transpose, x)))
 end
 
 function array_rule!(w::Sweep, ::Union{typeof(adjoint),typeof(transpose)}, s::Statement, c)
-    atom_type(w.b, s.args[1]) <: AbstractMatrix || refuse("a row vector outside a product with a vector")
+    atom_type(w.b, s.args[1]) <: AbstractMatrix || return give_row!(w, s.name, c)
     give!(w, s.args[1], is_number(atom_type(w.b, c)) ? c : write!(w.b, transpose, c))
 end
 
@@ -310,9 +624,11 @@ function array_rule!(w::Sweep, ::Union{typeof(getindex),typeof(view)}, s::Statem
     if types == [Colon]
         atom_type(b, x) <: AbstractVector || refuse("`x[:]` of a matrix")
         give!(w, x, c)
-    elseif length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
+    elseif is_columns(b, x) && length(types) == 3 || length(types) == ndims(atom_type(b, x)) <= 2 && all(single, types) ||
             length(types) == 1 && atom_type(b, x) <: AbstractVector &&
-            types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool
+            types[1] <: AbstractVector{<:Integer} && eltype(types[1]) !== Bool ||
+            length(types) == 2 && atom_type(b, x) <: Matrix &&
+            all(T -> single(T) || T === Colon || T <: AbstractVector{<:Integer} && eltype(T) !== Bool, types)
         give_entry!(w, x, c, index)
     else
         refuse("a read of ", atom_type(b, x), " at ", join(types, ", "))
@@ -325,38 +641,9 @@ function array_rule!(w::Sweep, ::typeof(Base.vect), s::Statement, c)
     end
 end
 
-# --- branches ---------------------------------------------------------------------------------
-
-# The branch taken on the way forward is taken on the way back: it runs again and
-# then backwards, and gives the cotangents of what it read from outside.
-function hand_back!(w::Sweep, s::Choice)
-    b = w.b
-    c = total!(w, only(s.names))
-    arms = map((s.yes, s.no)) do block
-        inside = nested(b)
-        append!(inside.steps, block.steps)
-        arm = Sweep(inside)
-        result = only(block.results)
-        give!(arm, result, c)
-        backwards!(arm, block.steps)
-        made = Set{Symbol}(n for step in block.steps for n in results_of(step))
-        arm, made
-    end
-    reached = sort!(unique(Symbol[x for (arm, made) in arms for d in (arm.whole, arm.entries)
-                                  for x in keys(d) if !(x in made)]))
-    isempty(reached) && return
-    blocks = map(arms, (s.yes, s.no)) do (arm, _), block
-        Block(arm.b.steps, Any[sized!(arm.b, of_type!(arm.b, x, total!(arm, x)), block.sizes) for x in reached])
-    end
-    names = Symbol[fresh!(b, string(x, "_bar")) for x in reached]
-    for (x, n) in zip(reached, names)
-        b.types[n] = b.types[x]
-        is_array(b.types[x]) && (b.parent[n] = size_name(b, x))
-    end
-    push!(b.steps, Choice(names, s.condition, blocks...))
-    foreach((x, n) -> give!(w, x, n), reached, names)
-end
-
 "The cotangent `c` of `x` with the type and the size of `x`."
-of_type!(b::Builder, x::Symbol, ::Nothing) = over_entries!(b, zero, x)
-of_type!(b::Builder, x::Symbol, c) = atom_type(b, c) == b.types[x] ? c : over_entries!(b, of_kind, x, c)
+function of_type!(b::Builder, x::Symbol, c)
+    is_structured(b.types[x]) && refuse("a gradient that has to be a ", b.types[x],
+        ", as that of an input")
+    c === nothing ? over_entries!(b, zero, x) : atom_type(b, c) == b.types[x] ? c : over_entries!(b, of_kind, x, c)
+end

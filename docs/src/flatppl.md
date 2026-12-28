@@ -45,6 +45,8 @@ For eager `ifelse(flag, x, y)`, use a Boolean literal or bind a scalar
 `Bool` as `booleans`. A `Vector{Bool}` or `BitVector` supplies one flag per cell.
 An input such as `Val(:exp)`, whose type has one value, selects a method
 during translation and does not appear in `src.inputs`.
+The same applies to a tag constructed in a recorded helper. For example,
+in `Scope{MyModule, false}()` both the module and the flag select the method.
 Pass the actual index data so the emitter can check one-based bounds.
 For real draws, types and shapes suffice. Emit again for each binding.
 The same function handles different row counts.
@@ -61,6 +63,7 @@ Supply a nonempty `Matrix{Float64}`, nested by row in JSON. RK retains
 products `X * b` with a `Vector{Float64}` and `X * B` with a matrix.
 Use `sum(A; dims=2)` with a literal axis for a
 one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
+`dims=1` sums the columns, and `logsumexp` takes the same axes.
 
 Read vector lengths with `length(v)` or `size(v, 1)` and matrix dimensions
 with `size(A, d)` for `d` equal to 1 or 2. Generated helpers can embed
@@ -121,6 +124,8 @@ A plate can [form a matrix in each cell](flatppl-cells.md#Form-a-matrix-in-each-
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `ReactiveKernelsFlatPPL.translate_call`.
+Helpers can also [define functions](flatppl-records.md#Helpers-that-check-sizes-or-define-functions).
+
 For `Float64`, `float(x)` preserves the value. Square scalars with `x^2`
 and vectors with `x .^ 2`.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
@@ -128,7 +133,10 @@ one vector and a scalar. The derivative is undefined at simultaneous zeros.
 
 Build a `Float64` vector with `[a, sqrt(b)]`, `Float64[a, sqrt(b)]` or
 `Base.vect(a, sqrt(b))`. Use `vcat(intercept, slopes)` to combine scalars
-and vectors and `cumsum(x)` for cumulative sums. `copy(x)` has the values of `x`,
+and vectors and `cumsum(x)` for cumulative sums. `prod(x)` multiplies the entries of
+a vector or matrix. For a vector `n` of integers it can be a size, as in `1:prod(n)`.
+FlatPPL needs a whole input for that, so write the product of some entries as
+`n[1] * n[2]`. `copy(x)` has the values of `x`,
 and a helper that receives it is selected as in Julia: the copy of a view is a
 `Vector`. Include all `src.constants`
 in `bound`, including real captures from `compile_helper`.
@@ -142,18 +150,22 @@ Combining `Int` and `Float64` with `+`, `-`, `*` or `Int / Float64` yields a rea
 Real sums and products keep their order. `min` and `max` take operands
 of one type, `Int` or `Float64`. On equal reals `min` selects the second
 argument and `max` the first, with negative zero below positive zero.
-If `n` is an array size, `min(1, n)` is written as 1 and `max(1, n)` as `n`,
-because no array is empty. The FlatPPL compiler does not accept any other `min`
-or `max` as an array size, such as the end of `x[1:min(2, n)]`.
+Array sizes are positive, so `min(1, n)` becomes 1 and `max(1, n)` becomes `n`
+for a size `n`. Other `min` or `max` sizes, as in `x[1:min(2, n)]`, fail to compile.
 `ifelse(class == 2, a, b)` selects by an integer class in a plate.
-Use `div(a,b)` on two `Int` operands.
-It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible
-zero divisors and integer overflow.
+Integer division truncates toward zero. A nonzero remainder takes the
+dividend’s sign. For example, `div(-7,3) == -2` and `-7 % 3 == -1`.
+RK checks for zero divisors and overflow.
+
+For a shared integer vector `n = [2, 3, 4]`, `prod(n[1:j-1])`
+over `1:length(n)` gives `[1, 2, 6]`.
+Stack equal-length real vectors from a plate with `stack(v; dims=1)`
+for rows or `stack(v; dims=2)` for columns.
 
 `fill(s, length(y))` repeats one scalar and takes its length from the inputs.
-`sum(f, x)` sums `f.(x)`. A helper can keep whole vectors in a tuple.
+`sum(f, x)` sums `f.(x)`, and `prod(f, x)` multiplies them. A helper can keep whole vectors in a tuple.
 
-A plate over `eachrow(m)` or `eachcol(m)` has one vector per cell. Matrices and
+A plate can read `m[:, b]` over `axes(m, 2)` or iterate `eachrow(m)` or `eachcol(m)`. Matrices and
 vectors take `transpose`, `adjoint` and `permutedims`. A matrix combines with
 integers as in `1 .- m`, and `i .== transpose(i)` marks its diagonal. An index
 vector can be reshaped to a row, which gives a plate over `eachindex(x)` and
@@ -163,9 +175,9 @@ FlatPPL has no local names, so RK writes a Julia local at each use. In a long
 kernel it writes a repeated part once, as an argument of a further function
 named `<name>_shared<n>`.
 
-Helpers can start from `zero(eltype(x))`. RK refuses `for` and `while` loops,
-whose bodies it would have to repeat in the text. Write a recurrence as a
-scan and an accumulation as a sum.
+Helpers can start from `zero(eltype(x))` or
+[fill a fresh vector in a loop](flatppl-records.md#Fill-a-vector-in-a-helper).
+RK maps independent entries and scans for reads of earlier entries.
 
 A real sum over `1:n` with a real initializer retains its accumulation order.
 For weights `w`, use this moving sum with `h=length(past)` and
@@ -190,7 +202,8 @@ Scans zip equal-length sequences. Start at two for `x[t - 1]`.
 Return the updated scalar. With multiple `Float64` fields, keep seed
 names and output one updated field or a named tuple of them.
 After `((u=h, v=g), (height=h, total=g))`,
-select `row.total` in a plate.
+select `row.total` in a plate. A scan outside a plate can also output another
+number and [carry a vector](flatppl-branches.md#Carry-a-vector-through-a-scan).
 
 Standalone scans accept a nonempty `Float64` prefix, scalar carry and one
 real output. Read `earlier[h+t-k]` for `1 ≤ k ≤ h`, or weight available

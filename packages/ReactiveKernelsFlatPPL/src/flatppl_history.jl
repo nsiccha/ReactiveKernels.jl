@@ -179,7 +179,7 @@ end
 # the separate function of a call inside an arm, it keeps its text.
 bind!(::Nothing, x) = x
 function bind!(ctx, x)
-    locals = get(ctx, :locals, nothing)
+    locals = ctx.locals
     locals !== nothing && x isa Term && x.n === nothing && !atomic(x) && !literal(x) || return x
     y = know!(ctx, rename(x, "local$(length(locals)+1)"), known(ctx, x))
     push!(locals, y => x)
@@ -291,17 +291,23 @@ function history_scan!(ctx, op, step, args)
     isempty(windows) || (mem = "cat($(join([mem; first.(windows)], ", ")))")
     # Retain the full prefix for direct reads.
     length(windows) == 1 && !h.whole && !h.direct && (mem = "$mem[$(last(only(windows)))]")
+    xs = args[first(iterated)]
+    code = window_scan!(ctx, mem, columns, "indicesof($xs)", seed, state, value)
+    path = Term("cat($prefix, $code)", Float64, prefix.n + n)
+    ctx.trajectories[path] = (prefix, Term(code, Float64, n))
+    path
+end
+
+# The newest value goes in slot one. In a helper that fills a fresh
+# vector the prefix is empty and the first step computes the first entry.
+function window_scan!(ctx, mem, columns, series, seed, state, value)
     name = "$(ctx.name)_step$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$(name)_push(mem, c, y) = " *
           "record(mem = cat([y], mem)[indicesof(mem)], carry = c, value = y)")
     push!(ctx.definitions, "$name(state, t, data) = $(name)_push(state.mem, $state, $value)")
-    xs = args[first(iterated)]
     initial = "record(mem = $mem, carry = $seed, value = 0.0)"
     data = "record($(join(columns, ", ")))"
-    code = "scan($name, $initial, indicesof($xs), $data).value"
-    path = Term("cat($prefix, $code)", Float64, prefix.n + n)
-    ctx.trajectories[path] = (prefix, Term(code, Float64, n))
-    path
+    "scan($name, $initial, $series, $data).value"
 end
 
 function history_tail(ctx, x, start)

@@ -9,6 +9,7 @@ using Test
 # that dropped.
 # The back ends whose files have moved out of the core.
 const BACK_ENDS = (
+    "ReactiveKernelsJAX" => :jax,
     "ReactiveKernelsCpp" => :cpp,
     "ReactiveKernelsFlatPPL" => :flatppl,
     "ReactiveKernelsJS" => :js,
@@ -34,7 +35,7 @@ guards(xs) = count(guard, xs)
 guards(Any[1, 2])
 owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && Base.moduleroot(mi.def.module) in (RK, Main)
 # A dropped caller is followed by its depth in the log; the callee whose method
-# table changed is not (`test/test_image_invalidation.jl`).
+# table changed is not (`packages/ReactiveKernels/test/test_image_invalidation.jl`).
 dropped(log) = unique(log[i] for i in 1:length(log)-1 if log[i+1] isa Integer && owned(log[i]))
 function logged(expression)
     log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)

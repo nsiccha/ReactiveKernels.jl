@@ -60,12 +60,14 @@ _cpp_unlift(x::_CppTransposed, bound) =
 # takes over a temporary's, and refuses one the source may still write, as
 # `b = a` does. One name keeps one transposed array, as it keeps one function.
 function _cpp_bind_transposed!(ctx, name, x::_CppTransposed)
-    T = _cpp_transposed_type(x)
+    parent = _cpp_bind_parent!(ctx, name, _cpp_transposed_type(x), _cpp_transposed_parent(x))
+    ctx.locals[name] = _cpp_transposed_of(x, parent)
+end
+function _cpp_bind_parent!(ctx, name, T, array)
     haskey(ctx.locals, name) && _cpp_error(ctx, "local `", name, "` is assigned a ", T,
-        " after another value; C++ emission translates a local that keeps one transposed array")
+        " after another value; C++ emission translates a local that keeps one array wrapper")
     S = get(ctx.declarations, name, Any)
     T <: S || _cpp_error(ctx, "local `", name, "` is declared ", S, " and assigned a ", T)
-    array = _cpp_transposed_parent(x)
     _cpp_end_expiry!(ctx, array)
     _cpp_is_portable(ctx) || array.owned !== true || array.code in ctx.ownership.temporaries ||
         !_cpp_is_local_name(ctx, array.code) || _cpp_error(ctx, "`", name, "` names a ", T,
@@ -74,7 +76,7 @@ function _cpp_bind_transposed!(ctx, name, x::_CppTransposed)
     delete!(ctx.pending, name)
     code = _cpp_name!(ctx, name)
     _cpp_line!(ctx, "auto $code [[maybe_unused]] = $(array.code);")
-    ctx.locals[name] = _cpp_transposed_of(x, _CppValue(code, array.T, array.owned))
+    _CppValue(code, array.T, array.owned)
 end
 
 # A fresh dense matrix of the entries: `permutedims` of the parent.

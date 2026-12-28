@@ -1,8 +1,12 @@
-# ReactiveKernels example packages
+# ReactiveKernels packages
 
-The examples are ordinary nested Julia packages in this monorepo. Core
-`ReactiveKernels` never depends on them; the root documentation environment is
-the one integration sink and still builds one Documenter/VitePress site.
+The core lives in `packages/ReactiveKernels`. When installing it from Git,
+specify that subdirectory. Add any code generators from the same commit.
+Each package has its own source tree so an edit to one generator leaves
+the core's tree unchanged.
+
+The example packages depend on the core. The repository builds one
+Documenter/VitePress site.
 
 ```text
 ReactiveKernels
@@ -31,10 +35,11 @@ semantics. Compatibility examples are isolated from current authoring examples.
 `ReactiveKernelsJAX`, `ReactiveKernelsCpp`, `ReactiveKernelsJS`,
 `ReactiveKernelsWGSL` (WebGPU) and `ReactiveKernelsFlatPPL` each name one
 language ReactiveKernels writes code for. All but the WebGPU one declare what a
-package uses to add a translation of its own. The files of the JAX generator are
-still in the core and move next; the declared names stay. A package that adds translations does so in an
-extension that loads with the back end, so that a change to a printer does not
-rebuild the package.
+package uses to add a translation of its own. Add the back end at the same revision as
+the core and load it before asking for code. For example, `using ReactiveKernels,
+ReactiveKernelsJAX` makes `jax_source` available. A package can put translations
+in an extension that loads with the back end so an edit to the printer leaves
+the rest of that package compiled.
 
 ## ReactiveKernelsDerivatives
 
@@ -75,6 +80,11 @@ ReactiveKernels, its extensions and the local packages. Run just the
 piracy check with `julia --project=packages packages/test_piracies.jl`.
 Passing package names or `--exclude=<name>` to `packages/test.jl` skips the
 repository-wide check and restricts the package tests to the selection.
+After the name of `ReactiveKernelsFlatPPL`, `ReactiveKernelsJS`,
+`ReactiveKernelsDistributionKernels` or `ReactiveKernelsPPLExamples`, test files choose what runs, for example
+`packages/test.jl ReactiveKernelsPPLExamples test_lda_example.jl`.
+See `packages/ReactiveKernels/test/run_files.jl` for the forms accepted by
+`runtests.jl` and `run_nonallocating_integration.jl` in that directory.
 A package failure still lets the other packages and the piracy check run.
 The runner reports all failures at the end.
 
@@ -92,8 +102,8 @@ the Julia process running the test.
 The checked-in `[sources]` entries become useful automatically on newer Julia
 versions; `setup.jl` remains the Julia-1.10-compatible source of local path
 development. CI runs the same path development explicitly rather than assuming
-that root `Pkg.test()` recurses into nested packages. `setup.jl` also pins
-the OutputSignatures numerical metadata API from the root `Project.toml` through
+that `Pkg.test()` for the core runs other packages' tests. `setup.jl` also pins
+the OutputSignatures numerical metadata API from `packages/ReactiveKernels/Project.toml` through
 `deps/source_dependencies.jl`, in the same batched resolve as the local packages.
 The exact source checkouts persist in `.rk-deps` beside the active environment.
 This prevents a nested-package setup from resolving an older metadata interface.

@@ -5,6 +5,7 @@
 # benchmark points, and the parameter layout to `inputs.json`.
 #
 #     julia --project=ENV benchmark/jax_censored_lanes/emit.jl OUT [ROWS] [CENSORED]
+import ReactiveKernelsJAX
 using ReactiveKernels, ReactiveKernelsPPL, Random
 import Enzyme
 using DifferentiationInterface: AutoEnzyme, gradient
@@ -36,7 +37,7 @@ plan = MODEL(; data...) | (; y)
 built = build_kernel(plan)
 
 write(joinpath(out, "partitioned.py"), string(jax_source(built, plan)))
-@eval ReactiveKernels _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId}) = nothing
+@eval ReactiveKernelsJAX _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId}) = nothing
 write(joinpath(out, "whole.py"), string(jax_source(built, plan)))
 
 query = prepare_query(built, plan, :sampler)
