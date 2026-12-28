@@ -1,6 +1,7 @@
 # A program that is called once is interpreted (`_call_once`, run_once.jl): the
 # value and the errors of an ordinary call, and no code compiled for the body.
-# What the body calls is compiled as always, and so is each of its loops.
+# The operations the body calls are compiled as always. A loop is a function of
+# its own, interpreted for few cells and compiled for many.
 module RunOnceTests
 using ReactiveKernels, Test
 const RK = ReactiveKernels
