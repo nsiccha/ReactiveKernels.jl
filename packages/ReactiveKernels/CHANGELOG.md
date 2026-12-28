@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.421
+
+- **Fixed: a slope was `NaN` with the generated reverse pass of a plate.** This
+  concerns `with_plate_reverse(f, true)` alone, which is off by default. A plate
+  that reads `z[g]` and also has a shared active number, such as a scale, summed
+  `z[j]` times its cotangent over all groups. A group that no row reads has the
+  cotangent zero, and an infinite or `NaN` value of it made the shared number's
+  slope `NaN`. Such a group now adds nothing, as in Enzyme's own reverse pass.
+  Where `z` is differentiated too, a group that rows do read, with a cotangent
+  of exactly zero, adds nothing either. That is the true slope wherever the
+  plate's value is finite, and Enzyme's own reverse pass gives `NaN` there. With
+  the shared number alone differentiated, each cell forms its own product, and
+  the slope stays `NaN` in both.
+
 ## 0.2.420
 
 - **Fixed, wrong value: the log density of a regression with bound data at a tiny scale,** where the
