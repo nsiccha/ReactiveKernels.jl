@@ -12,7 +12,9 @@
 # - What joins: a step that materializes a broadcast of plain arithmetic
 #   (`_JOINED_ARITHMETIC`) over vectors of floats, and `sum` and `dot` of
 #   vectors. An `exp` or a function of the author keeps its own loop: one call
-#   that does not vectorize would slow all the others down.
+#   that does not vectorize would slow all the others down. The undotted `x + y`,
+#   `x - y` and `-x` of arrays join as their dotted forms do, but repeat nothing:
+#   arrays of two sizes throw, as in Base.
 # - Matrices join as vectors do, entry by entry in storage order, but not beside
 #   a vector: that spreads over the columns. `dot` of matrices keeps its own
 #   loop, as it asks for equal lengths only. So does what a row sweep may take
@@ -72,8 +74,12 @@ end
 @inline _joined_factor(half, c) = half / c * half
 @inline _joined_normal(x::Base.IEEEFloat) = floatmin(x) <= abs(x) <= floatmax(x)
 
-# The entry of a `dot`.
+# The entry of a `dot`, and those of the undotted `x + y`, `x - y` and `-x`.
 @inline _joined_product(x, y) = x * y
+@inline _joined_plus(xs...) = +(xs...)
+@inline _joined_minus(xs...) = -(xs...)
+# These repeat nothing: their operands have one size.
+_joined_exact(f) = f === _joined_product || f === _joined_plus || f === _joined_minus
 
 @inline _joined_at(x::Number, i) = x
 @inline _joined_at(x::Ref, i) = x[]
@@ -181,7 +187,7 @@ function _joined_lengths_source(steps, sums, operand, rows, axis)
     count(::Type{_JoinedOperand{K}}) where {K} = :(_joined_count($(operand(K)), $axis))
     count(::Type{_JoinedEntry{K}}) where {K} = rows(K)
     count(::Type{_JoinedCall{f,Args}}) where {f,Args} =
-        foldl((n, m) -> :(_joined_common($(f === _joined_product), $n, $m)), map(count, fieldtypes(Args)))
+        foldl((n, m) -> :(_joined_common($(_joined_exact(f)), $n, $m)), map(count, fieldtypes(Args)))
     [:($(rows(k)) = $(count(E))) for (k, E) in enumerate((steps..., sums...))]
 end
 # The length of step `K` along `axis`. `xs` has the loop's vectors or matrices, and
@@ -202,7 +208,7 @@ end
 @inline _joined_count(x, axis) = 1
 @inline _joined_count(x::AbstractVector, axis) = length(x)
 @inline _joined_count(x::AbstractMatrix, axis) = size(x, axis)
-# A `dot` repeats nothing (`exact`).
+# A `dot` repeats nothing, nor does an undotted sum (`exact`).
 @inline _joined_common(exact::Bool, n::Int, m::Int) =
     n == m || !exact && m == 1 ? n : !exact && n == 1 ? m : _joined_mismatch(n, m)
 @noinline _joined_mismatch(n, m) =
@@ -215,7 +221,8 @@ end
 # --- which statements join ---------------------------------------------------
 
 const _JOINED_ARITHMETIC = Set{Any}(Any[+, -, *, /, abs, abs2, inv, min, max, muladd, ifelse,
-    _joined_product, <, <=, >, >=, ==, !=, !, &, |, zero, one, identity, isnan,
+    _joined_product, _joined_plus, _joined_minus, <, <=, >, >=, ==, !=, !, &, |,
+    zero, one, identity, isnan,
     _rk_div_by_half_of, _rk_div_by_unit_half_of])
 const _JoinedNumber = Union{Base.IEEEFloat,Base.BitInteger,Bool}
 const _JoinedVector = Union{Vector{<:_JoinedNumber},
@@ -310,21 +317,32 @@ function _joined_operand!(vectors, reads, ctx::_JoinedContext, ex)
     T <: _JoinedNumber || Base.issingletontype(T) || T <: _RwFn
 end
 
+# Whether a step with operation `op` may join, and what it computes from `args`
+# as an elementwise expression, or `nothing`.
+_joined_op(op) = op isa _MaterializeStep || op === (+) || op === (-)
+function _joined_value(ctx::_JoinedContext, op, args)
+    op isa _MaterializeStep && return length(args) == 1 ? only(args) : nothing
+    # `A + λ * I` is no elementwise sum.
+    all(a -> (T = ctx.type_of(a); T isa DataType && T <: _JoinedArray), args) || return nothing
+    Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
+         GlobalRef(@__MODULE__, op === (+) ? :_joined_plus : :_joined_minus), args...)
+end
 function _joined_step(ctx::_JoinedContext, statement)
     Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol || return nothing
-    name, value = statement.args
-    j = _nonalloc_step_index(value, length(ctx.prog.ops))
-    j !== nothing && ctx.prog.ops[j] isa _MaterializeStep && length(value.args) == 4 &&
-        ctx.prog.caches[j] isa Base.RefValue || return nothing
+    name, call = statement.args
+    j = _nonalloc_step_index(call, length(ctx.prog.ops))
+    j !== nothing && _joined_op(ctx.prog.ops[j]) && ctx.prog.caches[j] isa Base.RefValue || return nothing
+    value = _joined_value(ctx, ctx.prog.ops[j], @view call.args[4:end])
+    value === nothing && return nothing
     A = _nonalloc_slot_value(eltype(ctx.prog.caches[j]))
     A isa DataType && A <: Union{Vector{<:Base.IEEEFloat},Matrix{<:Base.IEEEFloat}} && isconcretetype(A) &&
         !_symbol_in(name, ctx.apart) || return nothing
     # A number among its operands may come from a call that writes.
-    _joined_writes(ctx, value.args[4]) && return nothing
+    _joined_writes(ctx, value) && return nothing
     vectors, reads = Symbol[], Set{Symbol}()
-    _joined_operand!(vectors, reads, ctx, value.args[4]) && !isempty(vectors) &&
+    _joined_operand!(vectors, reads, ctx, value) && !isempty(vectors) &&
         all(v -> ctx.axes[v] == ndims(A), vectors) || return nothing
-    _JoinedNode(name, value.args[4], statement, A, eltype(A), unique!(vectors), reads)
+    _JoinedNode(name, value, statement, A, eltype(A), unique!(vectors), reads)
 end
 
 # The sums in `ex` become nodes of their own, read by a new name. Only sums that
@@ -430,7 +448,7 @@ loop, or `body` itself when nothing joins.
 """
 function _nonalloc_joined_loops!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
                                  constants, body::Expr)
-    any(op -> op isa _MaterializeStep, prog.ops) || return body
+    any(_joined_op, prog.ops) || return body
     definitions = _nonalloc_table_definitions(body)
     ctx = _joined_context(prog, types, recipes, constants, body, definitions)
     _joined_private!(ctx, body.args, definitions)
@@ -642,10 +660,11 @@ function _joined_segment!(statements, ctx::_JoinedContext, all_, range, definiti
     true
 end
 
-# One loop's statements: its buffers, the loop, and the names of its results.
+# One loop's statements: its buffers, the loop, and the names of its results. A
+# writer (`_into_joined`) gives the `destination` of the one stored array.
 function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNode}, stored;
                         destination = nothing)
-    if length(group) == 1
+    if length(group) == 1 && destination === nothing
         node = only(group)
         push!(statements, node.array === nothing ? Expr(:(=), node.name, node.statement) : node.statement)
         return
@@ -663,7 +682,9 @@ function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNo
     types(nodes) = Tuple{(_joined_type!(operands, statements, ctx, node.value, place) for node in nodes)...}
     loop = _JoinedLoop{types(steps),Tuple{(node.T for node in steps)...},
                        types(sums),Tuple{(node.T for node in sums)...}}()
-    push!(statements, Expr(:(=), rows, Expr(:call, here(:_joined_length), vectors...)))
+    entries = Expr(:call, here(:_joined_length), vectors...)
+    destination === nothing || (entries = Expr(:call, here(:_into_rows), destination, entries))
+    push!(statements, Expr(:(=), rows, entries))
     sized = _vector(x -> _symbol_in(x, vectors) ? x : nothing, Any, operands)
     arrays = _vector(Any, enumerate(steps)) do (k, node)
         node.name in stored || return nothing
@@ -673,7 +694,7 @@ function _joined_group!(statements, ctx::_JoinedContext, group::Vector{_JoinedNo
             # A writer supplies the only stored array. Check even when one
             # of the sources expands from a singleton before any inbounds store.
             push!(statements, Expr(:call, here(:_into_check_axes), destination,
-                                   Expr(:call, GlobalRef(Base, :OneTo), only(lengths))))
+                                   Expr(:call, GlobalRef(Base, :CartesianIndices), Expr(:tuple, lengths...))))
             return destination
         end
         j = _step!(ctx.prog, _CollectStep{node.T,D}(), _nonalloc_slot(node.array))

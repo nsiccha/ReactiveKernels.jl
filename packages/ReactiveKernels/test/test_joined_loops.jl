@@ -3,7 +3,7 @@
 using ReactiveKernels, MutatingFunctions, Test
 import Enzyme
 using DifferentiationInterface: AutoEnzyme
-using LinearAlgebra: dot
+using LinearAlgebra: dot, I
 include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
 
 @kernel joined_density(q::Vector{Float64}, y::Vector{Float64}) = begin
@@ -143,6 +143,26 @@ end
     z = y .* q[1]
     lp::Float64 = sum(exp.(z)) + sum(z)
 end
+# Undotted sums of arrays, which repeat nothing.
+@kernel joined_undotted(a::Vector{Float64}, b::Vector{Float64}, h::Float64) = begin
+    z = a + h * b
+    w = -(z - b) + a + b
+    lp::Float64 = sum(abs2, w) + sum(z)
+end
+@kernel joined_undotted_stored(a::Vector{Float64}, b::Vector{Float64}, h::Float64) = begin
+    z = a - h * b
+    y::Vector{Float64} = z + b
+end
+@kernel joined_undotted_matrix(a::Matrix{Float64}, b::Matrix{Float64}, h::Float64) = begin
+    z = a + h * b
+    w = -(z - b) + a + b
+    lp::Float64 = sum(abs2, w) + sum(z)
+end
+# `h * I` is no array of entries.
+@kernel joined_undotted_diagonal(a::Matrix{Float64}, h::Float64) = begin
+    z = a + h * I
+    lp::Float64 = sum(abs2, z) + sum(z .* 2)
+end
 
 joined_loops(k) = count("_joined_run", string(code_expr(k)))
 close_to(a::Number, b::Number) = isequal(a, b) || isapprox(a, b; rtol = 8 * eps(typeof(b)) * 32)
@@ -197,6 +217,35 @@ end
     @test k(a, b) ≈ dot(2a, b) + 2sum(a)
     @test_throws DimensionMismatch k(a, [1.0])
     @test_throws DimensionMismatch k([1.0], a)
+end
+
+@testset "joined loops: undotted sums" begin
+    h = 0.75
+    for (kernel, shapes) in ((joined_undotted, ((1500,), (1,), (0,))), (joined_undotted_stored, ((1500,), (1,), (0,))),
+                             (joined_undotted_matrix, ((40, 50), (1, 1), (3, 0)))), shape in shapes
+        a = reshape([sin(3i) for i in 1:prod(shape)], shape)
+        b = reshape([cos(2i) for i in 1:prod(shape)], shape)
+        k, reference = prepare_nonallocating(kernel, a, b, h), prepare(kernel)
+        @test joined_loops(k) == 1
+        @test close_to(k(a, b, h), reference(a, b, h))
+        @test warm_bytes(prepare_nonallocating(kernel, a, b, h), a, b, h) == 0
+    end
+    a = [1.0, 2.0, 3.0]
+    for kernel in (joined_undotted, joined_undotted_stored)
+        k = prepare_nonallocating(kernel, a, a, h)
+        for (x, y) in ((a, a[1:2]), (a, [1.0]), ([1.0], a), (Float64[], [1.0]))
+            @test_throws DimensionMismatch k(x, y, h)
+        end
+        @test close_to(k(a, 2a, h), prepare(kernel)(a, 2a, h))
+    end
+    A = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    k = prepare_nonallocating(joined_undotted_matrix, A, A, h)
+    for B in (permutedims(A), A[1:1, :], A[:, 1:1], ones(1, 1))
+        @test_throws DimensionMismatch k(A, B, h)
+    end
+    S = [1.0 2.0; 3.0 4.0]
+    k = prepare_nonallocating(joined_undotted_diagonal, S, h)
+    @test close_to(k(S, h), prepare(joined_undotted_diagonal)(S, h))
 end
 
 @testset "joined loops: sums that stay where they are" begin
@@ -545,6 +594,10 @@ end
         check(joined_matrix, (q, wavy_matrix(rows, columns)); active = :q, at = 1)
     end
     check(joined_matrix, (q, wavy_matrix(5, 4)); active = :X, at = 2)
+    for (active, at) in ((:a, 1), (:b, 2))
+        check(joined_undotted, (cos.(1.0:9.0), sin.(1.0:9.0), 0.75); active, at)
+        check(joined_undotted_matrix, (wavy_matrix(3, 4), wavy_matrix(3, 4) .+ 1, 0.75); active, at)
+    end
     # A row and a column that repeat.
     a, b = wavy_matrix(3, 4), wavy_matrix(3, 4) .+ 1
     for c in (wavy_matrix(1, 4), wavy_matrix(3, 1)), (active, at) in ((:a, 1), (:c, 3))
