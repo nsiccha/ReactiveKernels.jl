@@ -2065,7 +2065,7 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
         return counts
     elseif ex.head === :(=) && ex.args[1] isa Symbol
         _rw_count_name!(counts, writes, ex.args[1], 1)
-    elseif (_symbol_in(ex.head, _RW_UPDATES) || _symbol_in(ex.head, _RW_DOTTED_UPDATES)) && ex.args[1] isa Symbol
+    elseif (_write_updating(ex.head) || _symbol_in(ex.head, _RW_DOTTED_UPDATES)) && ex.args[1] isa Symbol
         _rw_count_name!(counts, writes, ex.args[1], 2)
     end
     # A name whose value is written in place (`x[i] = v`, `x .= v`, a mutating
@@ -2112,7 +2112,7 @@ end
 function _rw_closure_assigned!(counts::Dict{Symbol,Int}, ex, writes)
     ex isa Expr || return counts
     ex.head in (:quote, :inert) && return counts
-    if ex.head === :(=) || _symbol_in(ex.head, _RW_UPDATES)
+    if ex.head === :(=) || _write_updating(ex.head)
         foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_binds!(Symbol[], ex.args[1]))
     end
     foreach(a -> _rw_closure_assigned!(counts, a, writes), ex.args)

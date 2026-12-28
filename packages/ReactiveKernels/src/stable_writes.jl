@@ -73,9 +73,8 @@ _RwNotes(params::Vector{Symbol}) = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{In
     Dict{Symbol,Vector{_RwShared}}(), _RwWrite[], Expr[], Tuple{Int,Expr}[], Tuple{Int,Vector{Int}}[],
     Tuple{Expr,Symbol}[], Expr[], false, params)
 
-const _RW_UPDATES = Tuple(Symbol(op, "=") for op in
-    ("+", "-", "*", "/", "//", "\\", "^", "÷", "%", "&", "|", "⊻", "<<", ">>", ">>>"))
-const _RW_DOTTED_UPDATES = (:(.=), (Symbol(".", op) for op in _RW_UPDATES)...)
+# `x .= v` and `x .+= v`, beside the updates of `owned_inputs.jl` (`_write_updating`).
+const _RW_DOTTED_UPDATES = (:(.=), (Symbol(".", op) for op in _WRITE_UPDATING)...)
 
 # `f(x) = …` and `f(x)::T where S = …`, a function in the short form.
 function _rw_short_function(ex)
@@ -99,7 +98,7 @@ function _rw_may_write(ex)
     if ex.head === :(=)
         left = ex.args[1]
         left isa Symbol || return true
-    elseif _symbol_in(ex.head, _RW_DOTTED_UPDATES) || _symbol_in(ex.head, _RW_UPDATES) && !(ex.args[1] isa Symbol)
+    elseif _symbol_in(ex.head, _RW_DOTTED_UPDATES) || _write_updating(ex.head) && !(ex.args[1] isa Symbol)
         return true
     end
     _any_of(a -> _rw_may_write(a) || _rw_names_writer(a), ex.args)
@@ -306,7 +305,7 @@ function _rw_note!(n::_RwNotes, ex, held::Int)
         slice = Meta.isexpr(left, :ref) && left.args[1] isa Symbol && _rw_slices(left)
         _rw_note!(n, left, held)
         _rw_write!(n, left isa Symbol ? left : slice ? left.args[1] : nothing, ex)
-    elseif _symbol_in(head, _RW_UPDATES)
+    elseif _write_updating(head)
         _rw_note!(n, ex.args[2], _RW_HELD)
         _rw_note_left!(n, ex, ex.args[1], _RW_GIVEN)
     elseif head === :local || head === :global
@@ -610,7 +609,7 @@ function _rw_written_names(found::IdDict{Expr,Any}, ex::Expr)
     names === nothing || return names::Vector{Symbol}
     place(left) = Meta.isexpr(left, (:ref, :.)) ||
         Meta.isexpr(left, (:tuple, :parameters, :(::), :...)) && _any_of(place, left.args)
-    (ex.head === :(=) || _symbol_in(ex.head, _RW_UPDATES)) && place(ex.args[1]) ||
+    (ex.head === :(=) || _write_updating(ex.head)) && place(ex.args[1]) ||
         _symbol_in(ex.head, _RW_DOTTED_UPDATES) || ex.head === :call && _rw_writer(ex.args[1]) ?
         _RW_EVERY : _RW_NONE
 end
@@ -632,7 +631,7 @@ function _rw_rebinds(found::IdDict{Expr,Any}, name::Symbol, ex)
         own = _any_of(b -> Meta.isexpr(b, :(=), 2) && name in _rw_binds!(Symbol[], b.args[1]), bindings)
         return !own && _rw_rebinds(found, name, ex.args[2])
     end
-    (ex.head === :(=) || _symbol_in(ex.head, _RW_UPDATES)) && name in _rw_binds!(Symbol[], ex.args[1]) && return true
+    (ex.head === :(=) || _write_updating(ex.head)) && name in _rw_binds!(Symbol[], ex.args[1]) && return true
     name in _rw_written_names(found, ex) || haskey(_rw_mutated!(Dict{Symbol,Int}(), ex, nothing), name) ||
         _any_of(a -> _rw_rebinds(found, name, a), ex.args)
 end
