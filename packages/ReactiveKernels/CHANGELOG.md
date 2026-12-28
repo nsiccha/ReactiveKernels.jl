@@ -34,6 +34,9 @@ are recorded in the git history only.
 
 ## 0.2.411
 
+**Broken, do not use. Use 0.2.412.** Some uses of `plate_cell` fail, as 0.2.412
+says above.
+
 - **Fixed:** a plate cell that calls a function passed in the `bindings` of
   `kernel_from_expr` to find its indices, as `coord` and `slots` in
   `sum(w[j] * v[coord(a, r, j)] for j in slots(a, r); init = 0.0)`, reads only
