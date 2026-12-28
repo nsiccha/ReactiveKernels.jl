@@ -30,10 +30,13 @@ are recorded in the git history only.
   array after the write. For `q = [0.5, -1]` it returned 1.0 where Julia gives -1.0. The same held for a write
   through `view`, `vec`, `reshape` or `identity`, through an entry of a list or a field, for `x[1] += 2`,
   for `map!(f, y, x)` and others that write another argument than the first, for a write or an assignment by a
-  function defined in the body, for `(a, b) = (b, a)`, and for a name that a `let` binds and its body
-  changes. Each now has Julia's value.
+  function defined in the body, for `(a, b) = (b, a)`, for `x ^= 2` of a number, and for a name that a
+  `let` binds and its body changes. It held as well where a call gave the array itself: `identity.(Ref(x))`,
+  or a `sort` or `vcat` that a package defines so for its own array type. Each now has Julia's value.
   `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
   After such a write, and in a loop that holds one, the value is computed as written.
+  A write by a function without `!` in its name is still not seen: such a function
+  [must not write](../../docs/src/inputs.md) into its arguments.
 
 ## 0.2.413
 

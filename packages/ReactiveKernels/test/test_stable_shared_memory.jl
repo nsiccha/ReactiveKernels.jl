@@ -194,6 +194,29 @@ pick(t) = t[1]
 same(x) = x
 step_of(a, b) = a + b
 nothing_of(a) = 0.0
+# An operator that gives its operand back, and an array type with methods of its
+# own: a sorted vector is its own `sort`, `reverse`, `collect` and `vcat`.
+struct Same end
+Base.:*(::Same, x::Vector{Float64}) = x
+struct Sorted <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(x::Sorted) = size(x.data)
+Base.getindex(x::Sorted, i::Int) = x.data[i]
+Base.setindex!(x::Sorted, v, i::Int) = (x.data[i] = v)
+Base.sort(x::Sorted) = x
+Base.reverse(x::Sorted) = x
+Base.collect(x::Sorted) = x.data
+Base.vcat(x::Sorted) = x
+# An array whose entries are views of its memory.
+struct Rows <: AbstractVector{SubArray{Float64,1,Matrix{Float64},Tuple{Int,Base.Slice{Base.OneTo{Int}}},true}}
+    data::Matrix{Float64}
+end
+Base.size(x::Rows) = (size(x.data, 1),)
+Base.getindex(x::Rows, i::Int) = view(x.data, i, :)
+Base.setindex!(x::Rows, v, i::Int) = (x.data[i, :] .= v)
+Base.similar(x::Rows) = Rows(zeros(size(x.data)))
+rows_of(q) = Rows([q'; q'])
 
 # The statements as one block.
 _block(statements...) = Base.remove_linenums!(Expr(:block,
@@ -292,6 +315,92 @@ const WRITTEN_BETWEEN = [
     # What holds the array.
     "ys = fill(x, 2); e of ys[1]" => _block(:(x = 2 .* q), :(ys = fill(x, 2)), :(v = ys[1]), :(e = exp.(v)),
         :(x[1] = 3.0), FIN),
+    # A dotted call over what has no dimension gives the entry itself.
+    "y = identity.(Ref(x))" => _block(PRE, :(y = identity.(Ref(x))), :(y[1] = 3.0), FIN),
+    "r = Ref(x); y = identity.(r)" => _block(PRE, :(r = Ref(x)), :(y = identity.(r)), :(y[1] = 3.0), FIN),
+    "y = materialize(broadcasted(identity, Ref(x)))" => _block(PRE,
+        :(y = Base.materialize(Base.broadcasted(identity, Ref(x)))), :(y[1] = 3.0), FIN),
+    "y = getindex.(Ref(xs), 1)" => _block(LISTS, :(y = getindex.(Ref(xs), 1)), :(y[1] = 3.0), FIN),
+    "y = ifelse.(true, Ref(x), Ref(q))" => _block(PRE, :(y = ifelse.(true, Ref(x), Ref(q))), :(y[1] = 3.0), FIN),
+    "y = (+).(Ref(x))" => _block(PRE, :(y = (+).(Ref(x))), :(y[1] = 3.0), FIN),
+    "y = +x" => _block(PRE, :(y = +x), :(y[1] = 3.0), FIN),
+    "y = o .* Ref(x), an operator that gives its operand back" => _block(PRE, :(o = Same()),
+        :(y = Ref(o) .* Ref(x)), :(y[1] = 3.0), FIN),
+    "y = o * x; x[1] = 3, e of y" => _block(:(x = 2 .* q), :(o = Same()), :(y = o * x), :(e = exp.(y)),
+        :(x[1] = 3.0), FIN),
+    "y = map(i -> x, 1)" => _block(PRE, :(y = map(i -> x, 1)), :(y[1] = 3.0), FIN),
+    "y = broadcast(identity, Ref(x))" => _block(PRE, :(y = broadcast(identity, Ref(x))), :(y[1] = 3.0), FIN),
+    # Methods that an author gave to a type of their own.
+    "y = sort(x) of a sorted vector" => _block(:(x = Sorted(2 .* q)), :(y = sort(x)), :(e = exp.(x)),
+        :(y[1] = 3.0), FIN),
+    "y = reverse(x), x written" => _block(:(x = copy(Sorted(2 .* q))), :(y = reverse(x)), :(e = exp.(y)),
+        :(x[1] = 3.0), FIN),
+    "y = collect(x)" => _block(:(x = Sorted(2 .* q)), :(y = collect(x)), :(e = exp.(x)), :(y[1] = 3.0), FIN),
+    "y = vcat(x)" => _block(:(x = Sorted(2 .* q)), :(y = vcat(x)), :(e = exp.(x)), :(y[1] = 3.0), FIN),
+    "y = [x;]" => _block(:(x = Sorted(2 .* q)), :(y = [x;]), :(e = exp.(x)), :(y[1] = 3.0), FIN),
+    # Entries that are views.
+    "v = x[1] of rows; x[1] = q" => _block(:(r = rows_of(2 .* q)), :(x = similar(r)), :(x[1] = 2 .* q),
+        :(v = x[1]), :(e = exp.(v)), :(x[1] = q), FIN),
+    "v = first(x) of rows; x[1] = q" => _block(:(r = rows_of(2 .* q)), :(x = similar(r)), :(x[1] = 2 .* q),
+        :(v = first(x)), :(e = exp.(v)), :(x[1] = q), FIN),
+    "for v in x of rows" => _block(:(r = rows_of(2 .* q)), :(x = similar(r)), :(x[1] = 2 .* q), :(t = 0.0),
+        :(for v in x; e = exp.(v); x[1] = q; t += sum(log.(e)); end), :(t)),
+    "ys = identity.(x) of rows" => _block(:(r = rows_of(2 .* q)), :(x = similar(r)), :(x[1] = 2 .* q),
+        :(ys = identity.(x)), :(v = ys[1]), :(e = exp.(v)), :(x[1] = q), FIN),
+    # The package's own gather gives a view.
+    "y = _lane_gathered(x, 1:2); x[1] = 3" => _block(:(x = zeros(2)), :(x .= 2 .* q),
+        :(y = $(GlobalRef(RK, :_lane_gathered))(x, 1:2)), :(e = exp.(y)), :(x[1] = 3.0), FIN),
+    "y = first.(Ref((x,)))" => _block(PRE, :(y = first.(Ref((x,)))), :(y[1] = 3.0), FIN),
+    # What a `try` was to do may not have been done.
+    "y = zeros(2) that a try never reached; catch y[1] = 3" => _block(PRE, :(y = x),
+        :(try; error("caught"); y = zeros(2); catch; y[1] = 3.0; end), FIN),
+    "y = zeros(2) that a try never reached; y[1] = 3 after it" => _block(PRE, :(y = x),
+        :(try; error("caught"); y = zeros(2); catch; end), :(y[1] = 3.0), FIN),
+    "finally y[1] = 3" => _block(PRE, :(y = x),
+        :(try; try; error("caught"); y = zeros(2); finally; y[1] = 3.0; end; catch; end), FIN),
+    # Nor what stands behind a comparison that is already false.
+    "0 > 1 > (y = zeros(2))[1]" => _block(PRE, :(y = x), :(0 > 1 > (y = zeros(2))[1]), :(y[1] = 3.0), FIN),
+    "0 > 1 && 1 > (y = zeros(2))[1]" => _block(PRE, :(y = x), :(0 > 1 && 1 > (y = zeros(2))[1]), :(y[1] = 3.0),
+        FIN),
+    # A function of the package that writes its first argument.
+    "y = x; ReactiveKernels._scheduled_store!(y, [3.0], 1:1)" => _block(PRE, :(y = x),
+        :(ReactiveKernels._scheduled_store!(y, [3.0], 1:1)), FIN),
+    # An update of a number, by any operator.
+    "x ^= 2" => _block(:(x = q[1]), :(e = exp(x)), :(x ^= 2), :(log(e))),
+    "x = exp(q[1]); x ÷= 1.0" => _block(:(x = exp(q[1])), :(x ÷= 1.0), :(log(x))),
+    "foreach(i -> (x ^= 2), 1:1)" => _block(:(x = q[1]), :(e = exp(x)), :(foreach(i -> (x ^= 2), 1:1)), :(log(e))),
+    # A jump over the statement that makes the array.
+    "@goto over y = zeros(2)" => _block(PRE, :(y = x), :(if q[1] > 0; @goto on; end), :(y = zeros(2)),
+        :(@label on), :(y[1] = 3.0), FIN),
+    "try; error; catch; finally y[1] = 3" => _block(PRE, :(y = x),
+        :(try; error("caught"); y = zeros(2); catch; nothing; finally; y[1] = 3.0; end), FIN),
+    # A function that writes, named with its module or by a symbol.
+    "f = Base.fill!; f(x, 3.0)" => _block(PRE, :(f = Base.fill!), :(f(x, 3.0)), FIN),
+    "Base.fill!.((x,), 3.0)" => _block(PRE, :(Base.fill!.((x,), 3.0)), FIN),
+    "foreach(Base.reverse!, [x])" => _block(PRE, :(foreach(Base.reverse!, [x])), :(sum(log.(e) .* [1.0, 2.0]))),
+    "map(Base.reverse!, [x])" => _block(PRE, :(map(Base.reverse!, [x])), :(sum(log.(e) .* [1.0, 2.0]))),
+    "getfield(Base, :fill!)(x, 3.0)" => _block(PRE, :(getfield(Base, :fill!)(x, 3.0)), FIN),
+    "the function fill! itself, as a value" => _block(PRE, :(f = $(fill!)), :(f(x, 3.0)), FIN),
+    # The copy of a dotted call that is not computed yet gives what the call gives.
+    "y = copy(broadcasted(identity, Ref(x)))" => _block(PRE,
+        :(y = copy(Base.broadcasted(identity, Ref(x)))), :(y[1] = 3.0), FIN),
+    "b = broadcasted(identity, Ref(x)); y = copy(b)" => _block(PRE,
+        :(b = Base.broadcasted(identity, Ref(x))), :(y = copy(b)), :(y[1] = 3.0), FIN),
+    "b = c = broadcasted(identity, Ref(x)); y = q[1] > 9 ? zeros(2) : copy(b)" => _block(PRE,
+        :(c = Base.broadcasted(identity, Ref(x))), :(b = c), :(y = q[1] > 9 ? zeros(2) : copy(b)), :(y[1] = 3.0), FIN),
+    "a later pass of a loop copies a broadcasted" => _block(PRE, :(b = zeros(2)),
+        :(for i in 1:2; y = copy(b); y[1] = 3.0; b = Base.broadcasted(identity, Ref(x)); end), FIN),
+    # The default of a parameter is computed by the call.
+    "f(t = (y[1] = 3.0)) = t" => _block(:(x = 2 .* q), :(y = x), :(f(t = (y[1] = 3.0)) = t), :(e = exp.(x)),
+        :(f()), FIN),
+    "function f(; t = (y[1] = 3.0))" => _block(:(x = 2 .* q), :(y = x),
+        :(function f(; t = (y[1] = 3.0)); t; end), :(e = exp.(x)), :(f()), FIN),
+    "f = function (t = (y[1] = 3.0))" => _block(:(x = 2 .* q), :(y = x),
+        :(f = function (t = (y[1] = 3.0)); t; end), :(e = exp.(x)), :(f()), FIN),
+    "f(t = (x = 3.0)) = t, a number" => _block(:(x = q[1]), :(f(t = (x = 3.0)) = t), :(e = exp(x)), :(f()),
+        :(log(e))),
+    "f() = ((x, z) = (3.0, 1.0)), a number" => _block(:(x = q[1]), :(f() = ((x, z) = (3.0, 1.0); nothing)),
+        :(e = exp(x)), :(f()), :(log(e) + x)),
     # Functions that write two arrays.
     "rotate!(z, x, 0.0, 1.0)" => _block(PRE, :(z = q .+ 1), :(rotate!(z, x, 0.0, 1.0)), FIN),
     "reflect!(z, x, 0.0, 1.0)" => _block(PRE, :(z = q .+ 1), :(reflect!(z, x, 0.0, 1.0)), FIN),
@@ -382,6 +491,12 @@ const NOTHING_BETWEEN = [
     "written before the definition" => _block(:(x = 2 .* q), :(y = x), :(y[1] = 3.0), :(e = exp.(x)), FIN),
     "a second name that only reads" => _block(PRE, :(y = x), :(z = zeros(2)), :(z[1] = y[1]), FIN),
     "another array written" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0), FIN),
+    "a copy of a parameter written" => _block(PRE, :(y = copy(q)), :(y[1] = 3.0), FIN),
+    "a copy of a copy and of a view written" => _block(PRE, :(z = copy(x)), :(y = copy(z)), :(y[1] = 3.0),
+        :(w = copy(view(x, 1:2))), :(w[1] = 3.0), :(v = copy(x[1:2])), :(v[1] = 3.0), FIN),
+    "a function with a default that only reads" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0),
+        :(g(t = 1.0) = t + 1.0), :(sum(log.(e)) + 0 * g())),
+    "a slice of another array written" => _block(PRE, :(z = zeros(3)), :(z[2:3] .= 3.0), FIN),
     "a copy written" => _block(PRE, :(y = copy(x)), :(y[1] = 3.0), FIN),
     "the result of a dotted call written" => _block(PRE, :(p = abs.(x)), :(p[1] = 3.0), FIN),
     "map! into another array" => _block(PRE, :(y = similar(x)), :(map!(y, x) do a; 2a; end), FIN),

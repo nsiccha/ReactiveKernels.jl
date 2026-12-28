@@ -1074,7 +1074,7 @@ function _rw_set!(scope, name::Symbol, value)
     value isa _RwAbsent ? delete!(scope.defs, name) : (scope.defs[name] = value)
 end
 
-function _rw_define!(scope, name, value)
+function _rw_define!(scope, name::Symbol, value)
     # A name that a function of the body assigns can change with any call.
     unsteady = scope.writes.unsteady
     isempty(unsteady) || !(name in unsteady || _rw_reads_any(unsteady, value isa _RwRounding ? value.rhs : value)) ||
@@ -2065,7 +2065,7 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
         return counts
     elseif ex.head === :(=) && ex.args[1] isa Symbol
         _rw_count_name!(counts, writes, ex.args[1], 1)
-    elseif ex.head in (:(+=), :(-=), :(*=), :(/=), :(.=)) && ex.args[1] isa Symbol
+    elseif (_symbol_in(ex.head, _RW_UPDATES) || _symbol_in(ex.head, _RW_DOTTED_UPDATES)) && ex.args[1] isa Symbol
         _rw_count_name!(counts, writes, ex.args[1], 2)
     end
     # A name whose value is written in place (`x[i] = v`, `x .= v`, a mutating
@@ -2112,8 +2112,8 @@ end
 function _rw_closure_assigned!(counts::Dict{Symbol,Int}, ex, writes)
     ex isa Expr || return counts
     ex.head in (:quote, :inert) && return counts
-    if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && ex.args[1] isa Symbol
-        _rw_count_name!(counts, writes, ex.args[1], 2)
+    if ex.head === :(=) || _symbol_in(ex.head, _RW_UPDATES)
+        foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_binds!(Symbol[], ex.args[1]))
     end
     foreach(a -> _rw_closure_assigned!(counts, a, writes), ex.args)
     counts
