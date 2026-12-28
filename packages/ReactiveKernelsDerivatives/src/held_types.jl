@@ -30,19 +30,27 @@ end
 "The core says which type a plate, a scan or a statement that is called whole gives."
 made_as_a_whole!(b::Builder, r::Recipe, inputs, value) = (keep_maker!(b, value, MadeBy(r, Any[inputs...], false)); value)
 # The steps in a kernel and in a law are each asked about. A function of Julia's gives the same numbers for a matrix under two types, apart from these.
-goes_by_types(b::Builder, f, args, dotted::Bool) = any(g -> g === f, ASKS_FOR_A_TYPE) || any(g -> g === f, READS_WHAT_IS_STORED) ||
+goes_by_types(b::Builder, f, args, dotted::Bool) = any(g -> g === f, SEES_A_TYPE) ||
+    f === eachindex && !all(a -> atom_type(b, a) <: AbstractVector, args) ||
     !(is_law(f) || kernel_plan(f) !== nothing || f isa OwnedRule) &&
     any(names_what_asks, Any[Core.Typeof(f); Any[atom_type(b, a) for a in args if !(a isa LawMethod)]]) && !has_a_rule(b, f, args, dotted)
 "Whether there is a rule for this call of a function that is not Julia's, such as `logsumexp`. It gives the same numbers for an array of any type."
 has_a_rule(b::Builder, f, args, dotted::Bool) = f isa Function && !any(a -> a isa LawMethod, args) &&
     !any(names_what_asks, Any[atom_type(b, a) for a in args]) && has_reverse(b, f, args, Any[atom_type(b, a) for a in args], dotted)
-const ASKS_FOR_A_TYPE = Any[typeof, isa, ===, typeassert, isdefined, nfields, applicable, hasproperty, propertynames, string, repr, summary, show, print, sizeof]
+const ASKS_FOR_A_TYPE = Any[typeof, isa, ===, typeassert, isdefined, nfields, applicable, hasproperty, propertynames, string, repr, summary, show, print, sizeof,
+    # They see how a matrix is stored: a `LowerTriangular` cannot be written into itself, and it does not store what is above its diagonal.
+    ismutable, isimmutable, Base.summarysize, Base.isstored, strides, stride, IndexStyle,
+    # These give other numbers, or the same in another order or with another sign.
+    (getglobal(LinearAlgebra, name) for name in (:cond, :svd, :nullspace, :eigen, :eigvals, :eigvecs, :schur))...]
 const READS_WHAT_IS_STORED = Any[parent, getproperty, getfield]
+# `eachindex` counts a `Matrix` from 1 on, and a `LowerTriangular` by row and column. It is asked beside these, and not for a vector: each one counts from 1 on.
+const SEES_A_TYPE = Any[ASKS_FOR_A_TYPE; READS_WHAT_IS_STORED]
 """
 Whether the type `T` names a function that can go by a type: one that is not Julia's, or one of these, as in `map(parent, xs)`. An array of a type that is
-not Julia's counts too, as it can have its own `sum`. Those of StaticArrays give the same numbers under each of their types.
+not Julia's counts too, as it can have its own `sum`. For those of StaticArrays Julia's functions give the same numbers under each of their types, apart
+from the ones named here, which are asked whatever they get.
 """
-names_what_asks(T) = any(X -> is_read(X) && (X <: Function || !is_static_arrays(Base.moduleroot(home_of(X)))) || any(g -> X === Core.Typeof(g), Iterators.flatten((ASKS_FOR_A_TYPE, READS_WHAT_IS_STORED))), named_in(T, Any[], true))
+names_what_asks(T) = any(X -> is_read(X) && (X <: Function || !is_static_arrays(Base.moduleroot(home_of(X)))) || any(g -> X === Core.Typeof(g), Iterators.flatten((SEES_A_TYPE, (eachindex,)))), named_in(T, Any[], true))
 
 """
 The type that Julia has in the kernel for the value `a`, a `Union` where it can have one of several, or `Any` where that is not known. The type that the
@@ -211,6 +219,7 @@ function tells_apart(A, B, seen = Set{Any}(); halves::Bool = false)
     a === nothing || b === nothing ? (return true) : nothing
     if by_convention(a.method.module) && by_convention(b.method.module)
         A != B && any(g -> g === f, ASKS_FOR_A_TYPE) && return true
+        A != B && f === eachindex && return Core.Compiler.return_type(A) != Core.Compiler.return_type(B)
         # `eltype(T)` and the like can go by a type that they are handed.
         any(((S, T),) -> S != T && (S <: Type || T <: Type), zip(fieldtypes(A), fieldtypes(B))) || names_what_asks(B) || return false
     end

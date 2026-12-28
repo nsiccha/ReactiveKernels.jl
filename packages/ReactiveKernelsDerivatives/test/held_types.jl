@@ -26,6 +26,7 @@ const OWN = quote
     by_constructor(A) = sum(typeof(A)([1.0 2.0; 3.0 4.0])); by_nfields(A) = nfields(A); by_isdefined(A) = isdefined(A, :uplo) ? 1.0 : 2.0
     kind_by_turns(L, y) = (n = 0; while n < kind(L); n += 1; end; n * y); rows_by_turns(L, y) = (n = 0; while n < size(L, 1); n += 1; end; n * y)
     declared_inside(x) = (w::M = x; w[1, 1] = 5.0; sum(w)); handed_back(x) = (w::M = x; w)
+    count_by_index(x) = (s = 0.0; for i in eachindex(x); s += x[i]; end; s)
     half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
     @generated same_code(A) = :(size(A, 1) * 1.0); @generated generated(A) = A <: T ? :(1.0) : :(2.0); caught(A) = (r = 0.0; try; r = 1.0 * kind(A); error("x"); catch; end; r)
 end
@@ -125,6 +126,33 @@ end
     # Under one type, but Julia stores other numbers in the half that does not count.
     @test contains(said(m, "(peek(LowerTriangular(K) * q[1]) ? 1.0 : 2.0) * q[1]"), r"^`peek` can read what a `.*LowerTriangular\{Float64, Matrix\{Float64\}\}` stores in the half that does not count")
     @test verdict(a_kernel(m, "($THERE; (peek(LowerTriangular(A)) ? 1.0 : 2.0) * q[1])")...) === :right
+end
+
+# Functions of Julia's that see how a matrix is stored, or that count its entries: a `Matrix` from 1 on, and a triangle by row and column.
+const SEES_HOW_IT_IS_STORED = ["(ismutable(X) ? 1.0 : 2.0) * q[1]", "(isimmutable(X) ? 1.0 : 2.0) * q[1]", "(Base.isstored(X, 1, 2) ? 1.0 : 2.0) * q[1]", "(first(eachindex(X)) == 1 ? 1.0 : 2.0) * q[1]",
+    "(first(eachindex(X)) isa Int ? 1.0 : 2.0) * q[1]", "length(size(X[eachindex(X)])) * q[1]"]
+@testset "a function of Julia's that sees how a matrix is stored: $X" for X in ("LowerTriangular(K) .* 2.0", "Diagonal(y) .* 2.0", "Symmetric(K) + q[1] * I")
+    m = a_module(); Core.eval(m, OWN)
+    for line in SEES_HOW_IT_IS_STORED
+        line = replace(line, "X" => "D")
+        @test (line, contains(said(m, "(D = $X; $line)"), "can go by the type of what it gets, and Julia has a ")) == (line, true)
+        @test (line, verdict(a_kernel(m, "($THERE; D = collect($X); $line)")...)) == (line, :right)
+    end
+end
+@testset "what counts the entries of a matrix" begin
+    m = a_module(); Core.eval(m, OWN)
+    # A loop that only reads the entries is refused with the rest. Julia estimates this number for a triangle, and computes it for a matrix.
+    for line in ("(D = LowerTriangular(K) .* 2.0; s = 0.0; for i in eachindex(D); s += D[i]; end; s * q[1])", "count_by_index(LowerTriangular(K) .* 2.0) * q[1]",
+            "(s = 0.0; D = LowerTriangular(K) .* 2.0; for i in eachindex(D); s += i[1] * D[i]; end; s * q[1])", "cond(LowerTriangular(K) .* 2.0, 1) * q[1]", "svd(LowerTriangular(K) .* 2.0).U[1, 1] * q[1]")
+        @test (line, contains(said(m, line), "can go by the type of what it gets, and Julia has a ")) == (line, true)
+    end
+    # Every vector counts from 1 on, and `keys` counts each matrix by row and column.
+    for line in ("(D = collect(LowerTriangular(K) .* 2.0); s = 0.0; for i in eachindex(D); s += D[i]; end; s * q[1])", "count_by_index(collect(LowerTriangular(K) .* 2.0)) * q[1]", "cond(collect(LowerTriangular(K) .* 2.0), 1) * q[1]",
+            "svd(collect(LowerTriangular(K) .* 2.0)).U[1, 1] * q[1]", "svdvals(LowerTriangular(K) .* 2.0)[1] * q[1]",
+            "(D = LowerTriangular(K) .* 2.0; v = D[:, 1]; s = 0.0; for i in eachindex(v); s += v[i]; end; s * q[1])", "count_by_index(view(LowerTriangular(K) .* 2.0, :, 1)) * q[1]", "(s = 0.0; for i in eachindex(q); s += q[i]; end; s)",
+            "(first(keys(LowerTriangular(K) .* 2.0)) == 1 ? 1.0 : 2.0) * q[1]")
+        @test (line, verdict(a_kernel(m, "($THERE; $line)")...)) == (line, :right)
+    end
 end
 
 # In the cell of a plate, in the step of a scan, and in a plate over data, which the gradient calls as a whole.

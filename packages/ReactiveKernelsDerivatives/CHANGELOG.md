@@ -9,6 +9,10 @@
   happened where such a function asks with `isa`, `typeof` or a `where`, also further inside, over data alone, and with Julia's `parent`, which
   reads what a `Symmetric` stores. This was so in 0.1.3 and 0.1.4. Such a gradient is refused now, and the function and both types are named.
   Where it is not known which type Julia has, the gradient is refused too. A function that does the same for both types is taken as before.
+  So are the functions of Julia's that see how a matrix is stored: `ismutable`, `sizeof`, `IndexStyle`, `Base.isstored` and the like, those that give
+  other numbers for a triangle or a `Symmetric`, such as `cond(L, 1)` and the signs in `svd(S).U`, and `eachindex`, which counts a `Matrix` from 1 on
+  and a triangle by row and column. With that one a loop such as `for i in eachindex(LowerTriangular(A) .* 2.0)` is refused, though it was right
+  where it only reads the entries at `i`. With `collect(…)` around the matrix it is taken, and so is a loop over `eachindex` of a vector.
   A matrix inside of a tuple, a named tuple or a pair, or given by keyword, is looked at too. A name that is declared with a type has that one, as
   in `S::Matrix{Float64} = cholesky(K).L`, where Julia converts.
   This refuses some gradients that were right: Julia leaves open whether `LowerTriangular(A) .+ 1.0` is a triangle or a matrix, so a function
