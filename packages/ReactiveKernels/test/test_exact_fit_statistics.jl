@@ -504,6 +504,23 @@ end
         @test fit.usable && iszero(fit.rss0) && !RK._ls_proven(fit)
         rows = prepare(exact_design; bound = (; y, X = ExactOperator(X3)), bound_statistics = false)
         @test f([1.0, 1.0, -1.0], 1e-30) == rows([1.0, 1.0, -1.0], 1e-30)
+        # A column of the matrix that is a multiple of the group's own is added to the group's
+        # coefficient first. Here `2^-60 + 1 - 1` is 0 there, and the rows as written keep 2^-60.
+        levels, folds = fill(2.0^-60, 11), [ones(N) fill(2.0, N) x5]
+        f = prepare(exact_mixed; bound = (; y = zeros(N), X = folds, g = g4))
+        fit = only(kept_fits(f))
+        @test !isempty(fit.folded) && RK._ls_proven(fit)
+        @test RK._ls_rss_mixed(fit, levels, ([1.0, -0.5, 0.0],)) == 0
+        for s in (2.0^-60, 1e-30)
+            @test error_of(f([1.0, -0.5, 0.0], levels, s), reference(i -> big(2.0^-60), zeros(N), s)) <= 1e-11
+        end
+        # Without a loss the 0 counts, and the rows as written lose `tiny`.
+        f = prepare(exact_mixed; bound = (; y, X = X3, g = g4))
+        rows = prepare(exact_mixed; bound = (; y, X = X3, g = g4), bound_statistics = false)
+        @test only(kept_fits(f)).folded == [2]
+        live = ([1.0, 0.75, -1.0], fill(0.25, 11))
+        @test error_of(f(live..., 1e-30), reference(exact, y, 1e-30)) <= 1e-11
+        @test error_of(rows(live..., 1e-30), reference(exact, y, 1e-30)) > 1e-4
         # Rows that a group keeps, because its columns are not independent.
         f = prepare(exact_slopes; bound = (; y = ones(N), x = ones(N), g = g4))
         fit = only(kept_fits(f))

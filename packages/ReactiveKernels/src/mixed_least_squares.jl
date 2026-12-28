@@ -566,3 +566,25 @@ _ls_with_proof(s::_LSMixedStatistics) = _LSMixedStatistics(_ls_with_proof(s.shar
     s.rows, s.usable)
 _ls_with_proof(s::_LSMixedBlockStatistics) =
     _LSMixedBlockStatistics(s.grouped, _ls_with_proof(s.shared), s.cross, s.rows, s.usable)
+
+# Whether the distance of a call from the centre went into its sum without a
+# loss that the sum does not show. Each coefficient less its centre has a small
+# error of its own size only. A folded column is added to the group's coefficient
+# before that, and the two can cancel: `(r + 1) - 1` is 0 for a small `r`. So with
+# folded columns every group's coefficient has to be free of rounding (`TwoProd`,
+# `TwoSum`).
+_ls_distance_seen(s::_LSMixedBlockStatistics, local_sources, shared::Tuple) = true
+function _ls_distance_seen(s::_LSMixedStatistics, local_source, shared::Tuple)
+    isempty(s.folded) && return true
+    for g in eachindex(s.groups)
+        location = local_source[s.groups[g]]
+        for c in s.folded
+            coefficient = _ls_dense_entry(shared, c)
+            location isa Float64 && coefficient isa Float64 || return false
+            product, lost = _ls_two_prod(s.cross[g, c], coefficient)
+            location, rest = _ls_two_sum(location, product)
+            iszero(lost) && iszero(rest) || return false
+        end
+    end
+    true
+end

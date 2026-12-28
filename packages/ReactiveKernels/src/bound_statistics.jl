@@ -804,6 +804,12 @@ Base.IndexStyle(::Type{<:_LSLocation}) = IndexLinear()
     end
 end
 
+# The live values of a mixed location's gathered terms, and those of the others.
+function _ls_mixed_sources(grouped, sources::Expr)
+    gathered = Any[sources.args[j] for j in grouped]
+    (length(grouped) == 1 ? only(gathered) : Expr(:tuple, gathered...),
+     Expr(:tuple, (v for (j, v) in enumerate(sources.args) if j ∉ grouped)...))
+end
 # The residual sum of squares of the plate's response against the location.
 @generated function _ls_rss(x::_LSLocation{S}) where {S}
     grouped, _, terms, _ = S
@@ -811,9 +817,7 @@ end
     # `X * v` requires `v` to be a vector with one entry per column of `X`.
     checks = Any[:(_ls_check_product(data[$m], live[$l])) for (_, l, m) in terms if m != 0]
     norm = if _ls_mixed(S)
-        local_sources = Any[sources.args[j] for j in grouped]
-        gathered = length(grouped) == 1 ? only(local_sources) : Expr(:tuple, local_sources...)
-        shared = Expr(:tuple, (v for (j, v) in enumerate(sources.args) if j ∉ grouped)...)
+        gathered, shared = _ls_mixed_sources(grouped, sources)
         :(_ls_rss_mixed(x.stats, $gathered, $shared))
     elseif _ls_grouped(S)
         :(_ls_rss_grouped(x.stats, $sources))
@@ -824,6 +828,15 @@ end
         data, live = x.data, x.live
         $(checks...)
         $norm
+    end
+end
+@generated function _ls_distance_seen(x::_LSLocation{S}) where {S}
+    _ls_mixed(S) || return true
+    gathered, shared = _ls_mixed_sources(first(S),
+        Expr(:tuple, (_ls_live_expr(l) for (_, l, _) in _ls_terms(S))...))
+    quote
+        live = x.live
+        _ls_distance_seen(x.stats, $gathered, $shared)
     end
 end
 _ls_check_product(X::AbstractMatrix, v::AbstractVector) = size(X, 2) == length(v) ||
@@ -2515,16 +2528,20 @@ _ls_row_loop(ex::Expr) = ex.head === :for ?
     _index_run_simd_plate(ex) !== nothing
 
 # Whether a call may use its kept sum. A sum of 0, or one too small for its
-# squares to be right, says nothing by itself. It counts where binding proved
-# that the coefficients of the centre meet every row of the author's numbers
-# (`_ls_proven`) and the factor is no larger than this limit. All that such a sum
-# can stand for is then below `count * 2^-509`, and a derivative of the factor has
-# room to be finite. The rows as written can be farther from the exact value:
-# `X * q` with the columns `[z 1 x]` adds `(z + 1) - x`, which loses a small `z`.
+# squares to be right, says nothing by itself. It counts where
+# - binding proved that the coefficients of the centre meet every row of the
+#   author's numbers (`_ls_proven`), so the call's sum is that of a triangle with
+#   independent columns times its distance from the centre, and is small only
+#   where that distance is;
+# - the call has not lost a part of that distance (`_ls_distance_seen`);
+# - the factor is no larger than this limit. What such a sum adds to the density
+#   is then far below its rounding, and a derivative of the factor has room.
+# The rows as written can be farther from the exact value: `X * q` with the
+# columns `[z 1 x]` adds `(z + 1) - x`, which loses a small `z`.
 const _LS_PROVEN_FACTOR = 2.0^512
 @inline _ls_sum_usable(x, partial::T, count, term::T, factor::T) where {T<:AbstractFloat} =
     _plate_square_sum_usable(partial, count, term, factor) ||
-    _ls_proven(x.stats) && isfinite(partial) && abs(factor) <= _LS_PROVEN_FACTOR
+    _ls_proven(x.stats) && isfinite(partial) && abs(factor) <= _LS_PROVEN_FACTOR && _ls_distance_seen(x)
 @inline _ls_sum_usable(x, partial, count, term, factor) = false
 
 # A region (`_ls_region_program`) whose statistics' arm can refuse its sum in a
