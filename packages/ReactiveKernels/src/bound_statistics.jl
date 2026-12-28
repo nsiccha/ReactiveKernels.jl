@@ -1031,11 +1031,6 @@ const _LS_PRODUCT_WORKSPACE = 128 * 1024^2
         all(x -> x isa Float64 && isfinite(x) && !iszero(x), shared)
 end
 
-@inline function _ls_product_rows(x::_LSLocation{_LS_DIRECT_PRODUCT})
-    X = only(x.data)
-    _native_mul_operand(X) ? x : X * only(x.live)
-end
-
 function _ls_bind_product(X, response, n)
     X isa AbstractMatrix{Float64} && response isa AbstractVector{Float64} &&
         size(X, 1) == n && firstindex(X, 1) == firstindex(X, 2) == 1 &&
@@ -1151,10 +1146,12 @@ end
 #     plate(..., y, ..., loc, ...)                             # was mu
 #
 # Runtime regions (`_ls_class_residual`) retain both arms. When `stats.usable`,
-# the arm omits `mu` and its exclusive producers, so the plate reads `loc` row
-# by row only where its own loop runs; the lowering sums squared residuals
-# from `stats` (`_lower_bound_statistics_native`). Otherwise the plate reads
-# its authored `mu`. Numerical eligibility never changes the program's type.
+# the arm omits `mu` and its exclusive producers, and the lowering sums squared
+# residuals from `stats` (`_lower_bound_statistics_native`). Otherwise, and
+# where a call cannot use that sum (`_ls_refusable`), the plate reads its
+# authored `mu`: no program adds up rows formed from the fit's terms, whose
+# order of addition is not the author's. Numerical eligibility never changes
+# the program's type.
 
 # A recipe's parameter names and authored source, its called names resolved:
 # a source operation's in its module, and a bare call's (`log(scale)`, whose
@@ -2133,7 +2130,8 @@ _ls_region_exemplar_types(g::Graph, region::_LSRegion, types::AbstractDict) =
 
 function _ls_region_program(fast::Plan, literal::Plan, statistics,
                             guarded::Vector{Value} = Value[];
-                            recycle = Pair{ValueId,Symbol}[], value_ids = nothing, kwargs...)
+                            recycle = Pair{ValueId,Symbol}[], value_ids = nothing,
+                            native_passes::Bool = true, kwargs...)
     # The containing plan runs the checks. Remove them at target lowering,
     # after plate fusion or storage preparation may have rebuilt either plan.
     # A region is compiler structure, not another checked call boundary.
@@ -2143,9 +2141,9 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
     fast_ids = value_ids === nothing ? nothing : Dict{Symbol,ValueId}()
     literal_ids = value_ids === nothing ? nothing : Dict{Symbol,ValueId}()
     fast_ast, fast_constants, fast_ops, fast_recipes =
-        _lower_with_ops(fast; recycle, value_ids = fast_ids, kwargs...)
+        _lower_with_ops(fast; recycle, value_ids = fast_ids, native_passes = false, kwargs...)
     literal_ast, literal_constants, literal_ops, literal_recipes =
-        _lower_with_ops(literal; recycle, value_ids = literal_ids, kwargs...)
+        _lower_with_ops(literal; recycle, value_ids = literal_ids, native_passes = false, kwargs...)
     g = literal.graph
     names = _varnames(literal)
     args = Any[names[canon_id(g, v.id)] for v in literal.have]
@@ -2235,8 +2233,13 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
             _ls_arm_block(_embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
                 source_ids = literal_ids, value_ids))),
             Expr(:return, result)))
-    ast, (fast_constants..., literal_constants...), (fast_ops..., literal_ops...),
-        (fast_recipes..., literal_recipes...)
+    constants, ops = (fast_constants..., literal_constants...), (fast_ops..., literal_ops...)
+    recipes = (fast_recipes..., literal_recipes...)
+    # Over both arms: the statistics' arm can leave for the row arm
+    # (`_ls_refusable`). A containing body runs the passes after embedding.
+    native_passes && (ast = Expr(:function, ast.args[1], _lower_body_native(ast.args[2],
+        _table_ops(constants, ops, recipes), Any[recipes...], ast.args[1].args)))
+    ast, constants, ops, recipes
 end
 
 # Guard the coefficients and any shared inputs of the plate that consumes
@@ -2264,9 +2267,9 @@ end
 # usable `_LSLocation` sums `(y - loc)^2` in its factored loop. That loop
 # becomes one call, `partial = _plate_total_add(partial, _ls_rss(loc))`: the
 # statistics answer the sum without visiting a row. The rest of the factored
-# block (its finiteness checks, `count * a + c * partial`) and the plate's own
-# loop still run where the factored total is not kept. A product-only design
-# supplies that loop with the authored vector.
+# block (its finiteness checks, `count * a + c * partial`) stays. Where it does
+# not keep the factored total, the program leaves the statistics' arm for the
+# arm with the authored rows (`_ls_refusable`).
 
 _ls_location_callee(f, ops) = (slot = _callable_slot(f);
     slot !== nothing && slot <= length(ops) && ops[slot] isa _LSLocationCall)
@@ -2360,57 +2363,87 @@ _ls_factored_blocks(f, body::Expr) = _index_run_visit(body) do ex
     found === nothing || f(found[1], found[2], found[3])
 end
 
-# Resolve a location only inside the selected row loop's branch. This covers
-# checked cells as well as a failed factor guard or a discarded total. Read
-# through the same raw plate argument as the collapsed residual, rebuilding
-# the broadcast projection only when that is how the loop reads its rows.
-function _ls_product_loop(ex, products, root, wraps)
-    isempty(products) && return ex
-    if ex.head === :for
-        binding = ex.args[1]
-        Meta.isexpr(binding, :(=), 2) &&
-            _index_run_call(binding.args[2], GlobalRef(@__MODULE__, :_plate_cells), 1) || return ex
-    else
-        _index_run_simd_plate(ex) === nothing && return ex
+# Whether `ex` reads a cell of one of the `locations`. A plate asks for the types
+# of its cells in functions of their own, outside its loops, that never run
+# (`_plate_moves_no_whole`): `functions = false` leaves those out.
+function _ls_reads_rows(ex, locations, root; functions::Bool = true)
+    ex isa Expr || return false
+    ex.head in (:quote, :inert) && return false
+    !functions && ex.head in (:function, :->) && return false
+    _index_run_read(ex) && ex.args[2] isa Symbol && root(ex.args[2]) in locations && return true
+    any(a -> _ls_reads_rows(a, locations, root; functions), ex.args)
+end
+_ls_row_loop(ex::Expr) = ex.head === :for ?
+    Meta.isexpr(ex.args[1], :(=), 2) &&
+        _index_run_call(ex.args[1].args[2], GlobalRef(@__MODULE__, :_plate_cells), 1) :
+    _index_run_simd_plate(ex) !== nothing
+
+# A region (`_ls_region_program`) whose statistics' arm can refuse its sum in a
+# call: a factor of the sum is no normal number, the sum is 0 or below the range
+# of a square, or the total is not finite. The plate then ran its own loop over
+# rows formed from the fit's terms, which adds in another order than the author.
+# With data met exactly, `t * z + (q + r * x)` lost a small `t * z` as
+# `(t * z + q) + r * x`. Such a loop sets a flag instead, and the row arm, which
+# computes the authored location, answers the call:
+#
+#     refused = false
+#     if eligible; <up to the plate>; else; refused = true; end
+#     if !refused; <up to the next plate>; end        # overlapping regions
+#     if refused; <row arm>; else; <the rest>; end
+#
+# Nothing that follows a refused plate runs before the row arm does. The row arm
+# computes again what the region holds in front of the plate; the recipes of a
+# stateless plan are pure.
+function _ls_refusable(ex::Expr, locations, root)
+    eligible, statistics, rows = ex.args
+    own = nothing
+    _index_run_visit(statistics) do s
+        own === nothing && s.head === :(=) && s.args[1] isa Symbol && s.args[1] in locations &&
+            (own = s.args[1])
     end
-    prefix = Any[]
-    rename = Dict{Symbol,Symbol}()
-    _index_run_visit(ex) do read
-        _index_run_read(read) || return
-        arg = read.args[2]
-        # A separate guard keeps arg typed for the later lookups on Julia 1.10.
-        arg isa Symbol || return
-        root(arg) in products && !haskey(rename, arg) || return
-        source, raw = get(wraps, arg, (arg, true))
-        rows = Expr(:call, GlobalRef(@__MODULE__, :_ls_product_rows), raw ? arg : source)
-        value = raw ? rows : Expr(:call, GlobalRef(Base.Broadcast, :preprocess), nothing, rows)
-        rename[arg] = gensym(:product_rows)
-        push!(prefix, Expr(:(=), rename[arg], value))
+    own === nothing && return ex
+    refused = Symbol(own, "#refused")
+    refuse = Expr(:(=), refused, true)
+    steps = Vector{Any}[Any[]]
+    for statement in statistics.args
+        kept = _index_run_replace(statement, (:quote, :inert, :function, :->)) do s
+            # The factored block with its loop: the checks after it read what
+            # the loop assigns.
+            (_ls_factored_block(s) !== nothing || _ls_row_loop(s)) &&
+                _ls_reads_rows(s, locations, root) ? refuse : s
+        end
+        # Nothing in this arm reads a row in another way than a loop.
+        _ls_reads_rows(kept, locations, root; functions = false) &&
+            error("internal: a kept least-squares fit reads a row outside a loop")
+        push!(last(steps), kept)
+        kept === statement || push!(steps, Any[])
     end
-    isempty(prefix) ? ex : Expr(:block, prefix..., _substitute_symbols(ex, rename))
+    length(steps) == 1 && return ex
+    unless(statements) = Expr(:if, Expr(:call, GlobalRef(Base, :!), refused), Expr(:block, statements...))
+    _ls_region_block(Any[Expr(:(=), refused, false),
+        Expr(:if, eligible, Expr(:block, first(steps)...), Expr(:block, refuse)),
+        (unless(statements) for statements in steps[2:end-1])...,
+        Expr(:if, refused, rows, Expr(:block, last(steps)...))])
 end
 
 function _lower_bound_statistics_native(body::Expr, ops)
     any(op -> op isa _LSLocationCall, ops) || return body
     # Each location's response.
     responses = Dict{Symbol,Any}()
-    products = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
         lhs, rhs = ex.args
         rhs isa Expr && rhs.head === :call && _ls_location_callee(rhs.args[1], ops) &&
             length(rhs.args) >= 3 || return
         responses[lhs] = rhs.args[3]
-        ops[_callable_slot(rhs.args[1])] isa _LSLocationCall{_LS_DIRECT_PRODUCT} &&
-            push!(products, lhs)
     end
     isempty(responses) && return body
     roots = _ls_roots(body)
     root(x) = get(roots, x, x)
     wraps = _ls_wraps(body)
-    _index_run_replace(body) do ex
+    body = _index_run_replace(body) do ex
         found = _ls_factored_block(ex)
-        found === nothing && return _ls_product_loop(ex, products, root, wraps)
+        found === nothing && return ex
         partial, index, cellbody, block, at = found
         pair = _ls_factored_pair(cellbody, index, partial, root)
         pair === nothing && return ex
@@ -2431,6 +2464,14 @@ function _lower_bound_statistics_native(body::Expr, ops)
             Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term)))
         Expr(:if, ex.args[1], Expr(:block, args...))
     end
+    locations = keys(responses)
+    body = _index_run_replace(body) do ex
+        ex.head === :if && length(ex.args) == 3 && _is_ls_arm_block(ex.args[3]) ?
+            _ls_refusable(ex, locations, root) : ex
+    end
+    _ls_reads_rows(body, locations, root; functions = false) &&
+        error("internal: a loop over the rows of a kept least-squares fit is left")
+    body
 end
 
 # The roots of the arrays a factored cell body sums the squared difference of,

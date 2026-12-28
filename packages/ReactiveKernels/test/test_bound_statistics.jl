@@ -218,6 +218,12 @@ _reads_usable(x::QuoteNode) = x.value === :usable
 _reads_usable(x::Expr) = any(_reads_usable, x.args)
 function _statistics_arms(ex)
     ex isa Expr || return Tuple{Any,Any}[]
+    # A statistics arm that can leave for the row arm in a call: its steps, and the rows
+    # in front of what follows them (`_ls_refusable`).
+    if RK._is_ls_region_block(ex)
+        _, rows, rest = last(ex.args).args
+        return [(Expr(:block, ex.args[2:end-1]..., rest), rows)]
+    end
     Meta.isexpr(ex, :if, 3) && _reads_usable(ex.args[1]) &&
         return [(ex.args[2], ex.args[3])]
     reduce(vcat, (_statistics_arms(a) for a in ex.args); init = Tuple{Any,Any}[])
@@ -259,6 +265,9 @@ dense_data(n, k; shift = 0.0) = (X = [ones(n) randn(RNG, n, k - 1) .+ 2],
         @test length(arms) == 1
         @test occursin("_ls_rss", string(only(arms)[1]))
         @test !occursin("_ls_rss", string(only(arms)[2]))
+        # Rows are added up in the other arm only, as they are written.
+        @test !occursin("simd_index", string(only(arms)[1]))
+        @test occursin("simd_index", string(only(arms)[2]))
         for sigma in (0.7, 3.0, 1e-3)
             v, g = _value_gradient(k, live..., sigma)
             vl, gl = _value_gradient(literal, live..., sigma)
@@ -267,8 +276,7 @@ dense_data(n, k; shift = 0.0) = (X = [ones(n) randn(RNG, n, k - 1) .+ 2],
                 @test _agree(a, b; rtol = 1e-10)
             end
         end
-        # Where the factored total is not kept, the plate's own loop decides,
-        # reading the location row by row.
+        # Where the factored total is not kept, the rows as written decide.
         for sigma in (0.0, 1e-160, Inf)
             v, vl = k(live..., sigma), literal(live..., sigma)
             @test isequal(v, vl) || isapprox(v, vl; rtol = 1e-12)

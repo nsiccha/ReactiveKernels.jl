@@ -36,7 +36,11 @@ are recorded in the git history only.
   - A fit with a matrix and groups is corrected from the original rows where its residual is small
     beside the terms, for example for responses around 1e8. Its values can then change in the last
     digits.
-  - Binding such a fit takes one more pass over the rows. The program of a call is unchanged.
+  - A call that cannot use the kept sum now adds up the rows as the kernel writes them. That is the case
+    where the sum is exactly 0, and at scales whose square is no normal number. Before, it added up
+    rows formed from the fit's terms, and their order of addition differs: `(t + a) + b` for
+    `t + (a + b)` can lose a small `t`.
+  - Binding such a fit takes one more pass over the rows.
 
 ## 0.2.417
 

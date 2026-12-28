@@ -290,4 +290,95 @@ const backend = AutoEnzyme(; mode = Enzyme.Reverse)
         @test all(abs(slopes[c] - terms[c][1]) <= 1e-12 * terms[c][2] for c in eachindex(q))
     end
 end
+
+# Data met exactly give a kept sum of exactly 0, which a call does not use: it can also be a
+# sum below the range of a square. Such a call adds up the rows as the kernel writes them. In
+# `t * z + (q + r * x)` the brackets carry the value: `(2^-60 + 1) - 1` is 0. Before, the call
+# added up rows formed from the fit's terms, in their order.
+@kernel exact_brackets(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
+    mu = t[g] .* z .+ (q[g] .+ r[g] .* x)
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+# Both means in front of both plates: one region, whose second plate must not run after the
+# first one is refused.
+@kernel exact_two(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
+    mu = t[g] .* z .+ (q[g] .+ r[g] .* x)
+    nu = q[g] .+ r[g] .* x
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    others = plate(x, nu, s) do y, m, s
+        normal(m, 1.0 + s).logpdf(y)
+    end
+    total::Float64 = sum(cells) + sum(others)
+end
+@kernel exact_branch(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
+    mu = t[g] .* z .+ (q[g] .+ r[g] .* x)
+    cells = plate(y, mu) do y, m
+        s > 0.0 ? normal(m, s).logpdf(y) : -Inf
+    end
+    total::Float64 = sum(cells)
+end
+@kernel exact_shared_brackets(t::V, q::V, r::V, s::Float64, y::V, x::V, X::M, g::Vector{Int}) = begin
+    eta::V = X * t
+    mu = eta .+ (q[g] .+ r[g] .* x)
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+collapsed(k) = occursin("_ls_rss", string(code_expr(k)))
+@testset "a kept sum of 0 gives the call to the rows as written" begin
+    g4 = mod1.(1:N, 4)
+    x5 = Float64.(mod1.(cld.(1:N, 4), 5))
+    tiny = 2.0^-60 .* (x5 .== 1) .+ (x5 .== 2)
+    y = tiny .+ (1 .- x5)
+    ones4, one1 = ones(4), ones(1)
+    exact(i, t = one1[1], q = ones4, r = -ones4) =
+        big(t) * tiny[i] + big(q[g4[i]]) + big(r[g4[i]]) * x5[i]
+    fit = RK._ls_statistics_grouped(g4, (tiny, ones(N), x5), y)
+    @test fit.usable && fit.blocks == 4 && isempty(fit.rowgroups)
+    @test RK._ls_rss_grouped(fit, (ones4, ones4, -ones4)) == 0
+    scales = (0.7, 2.0^-60, 1e-30, 1e-160)
+    @testset "$(name)" for (name, kernel, t, data, other) in (
+            ("one plate", exact_brackets, ones4, (; z = tiny), false),
+            ("two plates", exact_two, ones4, (; z = tiny), true),
+            ("a branch all rows share", exact_branch, ones4, (; z = tiny), false),
+            ("a matrix beside the groups", exact_shared_brackets, one1, (; X = reshape(tiny, :, 1)), false))
+        bound = (; y, x = x5, data..., g = g4)
+        f = prepare(kernel; bound)
+        rows = prepare(kernel; bound, bound_statistics = false)
+        @test collapsed(f)
+        for s in scales
+            right = reference(exact, y, s) + (other ? reference(i -> 1 - big(x5[i]), x5, 1.0 + s) : 0.0)
+            value = f(t, ones4, -ones4, s)
+            @test error_of(value, right) <= 1e-11
+            @test value ≈ rows(t, ones4, -ones4, s) rtol = 1e-12
+        end
+        kernel === exact_branch && @test f(t, ones4, -ones4, -1.0) == -Inf
+    end
+    @testset "slopes, $(name)" for (name, kernel) in (("one plate", exact_brackets), ("a branch", exact_branch))
+        f = prepare(kernel; bound = (; y, x = x5, z = tiny, g = g4))
+        for s in (0.7, 2.0^-60, 1e-30), step in (0.0, eps())
+            q = [1.0, 1.0 + step, 1.0, 1.0]
+            live = (copy(ones4), q, -ones4)
+            shadows = map(zero, live)
+            result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
+                map(Enzyme.Duplicated, live, shadows)..., Enzyme.Active(s))
+            @test error_of(result[2], reference(i -> exact(i, 1.0, q), y, s)) <= 1e-11
+            setprecision(BigFloat, 1200) do
+                rest = [big(y[i]) - exact(i, 1.0, q) for i in 1:N]
+                for (slopes, column) in zip(shadows, (tiny, ones(N), x5)), j in 1:4
+                    right = sum(rest[i] * column[i] for i in 1:N if g4[i] == j) / big(s)^2
+                    @test abs(slopes[j] - right) <= 1e-11 * abs(right)
+                end
+                right = sum(abs2, rest) / big(s)^3 - N / big(s)
+                @test abs(result[1][4] - right) <= 1e-11 * abs(right)
+            end
+        end
+    end
+end
 end
