@@ -41,7 +41,7 @@ using ReactiveKernels: ADDerivativeKernel, ADValueAndGradientKernel, canon_id, D
     _AuthoredPlateOp, _AuthoredScanOp, _besselix_nonnegative, _BoundConstant, _CATEGORICAL_ARRAYS,
     _cell_row_plan, _CellProducer, _CellSelection, _CellSum, _check_arguments_known,
     _cholesky_lower, _CppEntryInput, _data_split, _each, _emit_ready_checks!, _entry_or,
-    _entry_or_call, _EXECUTION_PLAN, _fourier_rule, _fourier_weight, _gamma_inc_pair, _gather_copy,
+    _entry_or_call, _EXECUTION_PLAN, _export_type, _fourier_rule, _fourier_weight, _gamma_inc_pair, _gather_copy,
     _DistinctRows, _RowDots, _row_dots, _gathered_sum_plan, _GatheredRowSum, _grouped_sum, _has_generator, _has_plate_cells,
     _hoist_plan_plates, _HoistedPlateOp, _holds_label, _identity_array_eltype, _index_within,
     _input_check,

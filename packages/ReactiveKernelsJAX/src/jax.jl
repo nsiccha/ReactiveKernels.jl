@@ -16715,7 +16715,9 @@ text as written: backslashes and quotes are escaped in the Python source.
 
 `types` gives each HAVE value's Julia type, as a `NamedTuple` by port name or
 a tuple in HAVE order; by default the ports' declared types are used, and
-they must be concrete. Value ranks follow from these types, so the module is
+they must be concrete. Of an abstract array type, the element type and the
+number of dimensions are enough: `AbstractVector{Float64}` is taken as
+`Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`. Value ranks follow from these types, so the module is
 generic in array sizes: one module serves every size of the same program.
 A tuple HAVE is passed as a Python tuple. A named-tuple HAVE is passed as a
 `dict` by field name, `{"scale": 0.7, "w": w}` in any order, or as a tuple in
@@ -17370,7 +17372,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
     for (k, v) in enumerate(p1.have)
         have_types[v.name] = data isa NamedTuple && haskey(data, v.name) ? typeof(data[v.name]) :
             types isa NamedTuple && haskey(types, v.name) ? types[v.name] :
-            types isa Tuple && k <= length(types) ? types[k] : valtype(v)
+            types isa Tuple && k <= length(types) ? types[k] : _export_type(v)
     end
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
                                layout = mod.layout, cell_reasons = mod.cell_reasons,

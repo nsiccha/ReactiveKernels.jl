@@ -94,6 +94,9 @@ are recorded in the git history only.
 - Loading DataStructures no longer makes Julia discard compiled code of the preparation with bound
   data and of gradients, which it then compiled again. This was so since repeated data rows are
   prepared once.
+- `cpp_source`, `js_source` and `jax_source` take an input declared `AbstractVector{Float64}` as
+  `Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, without `types`. This needs
+  ReactiveKernelsCpp 0.1.18 and ReactiveKernelsJAX 0.1.12; `js_source` does it with this version.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.12.
 

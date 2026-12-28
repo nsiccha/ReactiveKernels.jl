@@ -20,7 +20,7 @@ source = jax_source(quadratic; have=(:x, :scale), want=:value)
 print(source)
 ```
 
-Annotations or `types` supply port ranks. Input order follows the selected boundary.
+Annotations or `types` supply port ranks. An input declared `AbstractVector{Float64}` is taken as `Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, unless `types` says otherwise. Input order follows the selected boundary.
 
 After the generated first line, `doc` adds a description verbatim, including backslashes and quotes. Pass a string, or `@doc(NAME)` for the docstring of a `const NAME = …`. For probabilistic models, `jax_source(built, bound; doc)` places it before the generated `Data:` and `Model documentation:` lists.
 

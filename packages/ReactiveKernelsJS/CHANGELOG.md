@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.12
+
+- `js_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
+  `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
+  A kernel can so take views in Julia, and its export needs no `types`. Where the element type
+  or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
+
 ## 0.1.11
 
 - Regenerate JavaScript for kernels that unpack a helper's named tuple

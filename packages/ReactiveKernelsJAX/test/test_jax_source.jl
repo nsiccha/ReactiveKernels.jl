@@ -3407,3 +3407,23 @@ end
         JAX_PROVIDER_MODE[] = :off
     end
 end
+
+# Declared for any storage, so that a view fits too; the exported program takes a dense array.
+@kernel open_storage(w::AbstractVector{Float64}, X::AbstractMatrix{Float64}) = begin
+    value = sum(X * w) + w[1]
+    return value
+end
+@kernel open_number(x::Real) = begin value = 2 * x end
+@kernel open_elements(x::AbstractVector) = begin value = sum(x) end
+@kernel open_real_elements(x::AbstractVector{Real}) = begin value = sum(x) end
+const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
+
+@testset "an input declared for any storage is taken as a dense array" begin
+    text(kernel; options...) = string(jax_source(kernel; options...))
+    @test text(open_storage) == text(open_storage; types = DENSE_STORAGE)
+    @test text(open_storage; prepare = :prepare_data, data = (; X = [1.0 2.0; 3.0 4.0])) ==
+        text(open_storage; prepare = :prepare_data, data = (; X = [1.0 2.0; 3.0 4.0]), types = DENSE_STORAGE)
+    for (kernel, type) in ((open_number, "Real"), (open_elements, "AbstractVector"), (open_real_elements, "AbstractVector{Real}"))
+        @test_throws "the HAVE value `x` has type `$type`; pass a concrete type with `types`" jax_source(kernel)
+    end
+end

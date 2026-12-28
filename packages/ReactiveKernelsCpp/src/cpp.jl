@@ -5327,6 +5327,12 @@ throw C++ exceptions, which an embedding wrapper must catch before crossing its
 foreign-function boundary. This emitter contains no AD implementation: compile
 its numerical function with the target's ordinary Enzyme integration.
 
+`types` gives the inputs' types, by name or in HAVE order, where the kernel does
+not declare them. An input declared `AbstractVector{Float64}` is taken as
+`Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, unless
+`types` says otherwise. Any other abstract type, such as `Real` or a bare
+`AbstractVector`, is refused.
+
 This initial coverage includes captured numerical source, recorded `@traceable`
 helpers, methods whose source a provider registered with
 [`register_source_provider!`](@ref ReactiveKernels.register_source_provider!) supplies, loops, lazy branches, scalar
@@ -5464,8 +5470,8 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     ctx.locals[_CPP_MODE_KEY] = runtime
     push!(ctx.taken, "rk_context")
     union!(ctx.taken, _cpp_rule_slot.(_CPP_RULE_SCALAR))
-    input_types = types === nothing ? Any[valtype(v) for v in p.have] :
-        types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
+    input_types = types === nothing ? Any[_export_type(v) for v in p.have] :
+        types isa NamedTuple ? Any[get(types, v.name, _export_type(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
     # A call that writes into an array of another statement gets a copy, as in
     # Julia. A write into an input is refused where it is translated.

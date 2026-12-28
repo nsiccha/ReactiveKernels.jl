@@ -2,6 +2,10 @@
 
 ## 0.1.12
 
+- `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
+  `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
+  A kernel can so take views in Julia, and its export needs no `types`. Where the element type
+  or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
 - **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
   function is applied to a vector with no entries and has no value or slope at the number that
   fills its storage. This affected `map(p -> sqrt(x * p), y)` and `[x * log(p) for p in y]` where a

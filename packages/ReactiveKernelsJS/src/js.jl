@@ -4271,7 +4271,9 @@ one named `ODESolveFailure`, `FactorizationFailure` or
 `DistributionParameterFailure`, with the message
 Julia's `showerror` prints: a log-density caller may answer `-Inf` for it,
 as for a point outside the model's support.
-`types` gives each HAVE value's type, by name, where its port has none.
+`types` gives each HAVE value's type, by name, where its port has none. An input
+declared `AbstractVector{Float64}` is taken as `Vector{Float64}`, and
+`AbstractMatrix{Float64}` as `Matrix{Float64}`, unless `types` says otherwise.
 
 Generated locals are numbered within each JavaScript function, so Julia's
 process-wide gensym counter does not change their names on repeated exports.
