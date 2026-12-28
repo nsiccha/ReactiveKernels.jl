@@ -8,7 +8,7 @@
 # expression is taken out: a call that does more than cheap arithmetic, and no arm of a
 # branch.
 #
-# Three things are different from a plain expression:
+# Four things are different from a plain expression:
 # - A loop may have no pass, and a statement ahead may throw. The parts are speculative
 #   (`_partial_speculate_bound`): one that throws on the bound values stays in the block,
 #   which throws if it gets there.
@@ -16,6 +16,7 @@
 #   a part that the block may write into (`_written_arguments`) stays where it is.
 # - A name can be assigned again. It stands for data from its assignment to the next one,
 #   if the block never writes into its value.
+# - The caller may write into what the block gives, so that is no part and no view of one.
 #
 # A block whose scopes Julia lowers itself (`_kernel_source_native_scope`: one with a macro as
 # `@inbounds`, a generator, a local function or a `try`) stays as it is.
@@ -298,12 +299,41 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
         end
         length(refused) + length(fixed) > known && continue
         source = _with_values(x, source)
+        # The caller may write into what the block gives. Where that may be a part or a view of
+        # one, the block gives a copy of an array of numbers, and no part of anything else.
+        given = Int[findfirst(==(n), x.names)::Int - count
+                    for n in _shared_names(source, x.names, _part_types(r, x), mod, captures, memo)]
+        filter!(>(0), given)
+        if !isempty(given)
+            if _numeric_array(_promote_op(r.op, map(valtype, r.inputs)...))
+                source = _with_own_value(source)
+            else
+                foreach(k -> push!(refused, _untyped(x.nodes[k].key)), given)
+                continue
+            end
+        end
         read = _kernel_collect_symbols!(Set{Symbol}(), source)
         positions = Int[i for i in eachindex(x.names) if x.names[i] in read]
         op = _partial_source_op(kernel_sourceop_token(r.op), :_blocked, x.names[positions], source, mod;
             form = kernel_sourceop_form(r.op), captures)
         return op === nothing ? nothing : (; x.nodes, op, source, positions)
     end
+end
+# `source` with a copy of its value.
+function _with_own_value(source)
+    Meta.isexpr(source, (:block, :let)) || return _owned_argument(source)
+    k = something(findlast(a -> !(a isa LineNumberNode), source.args), 0)
+    Expr(source.head, source.args[1:k-1]..., _with_own_value(source.args[k]))
+end
+# The types of the inputs and parts, by inference: an entry of an array of numbers shares
+# nothing with it, where one of an unknown value may.
+function _part_types(r::Recipe, x::_BlockParts)
+    types = Any[valtype(v) for v in r.inputs]
+    for node in x.nodes
+        T = _promote_op(node.native, types[node.inputs]...)
+        push!(types, T === Union{} ? Any : T)
+    end
+    types
 end
 # The inputs, parts and named values that `source` may write into.
 function _written_data(x::_BlockParts, source)

@@ -2010,6 +2010,34 @@ function _written_arguments(value, names, mod, captures, memo)
     end::Tuple{_StoreReader,_Storage})
     _written_names(w, names, types)
 end
+# The names whose storage the value of `value` may be or hold.
+_shared_names(value, names, types::Vector{Any}, mod, captures, memo) = _names_in(last(_read_loosely(memo.loose, memo) do loose
+    reader = _store_reader(mod, captures, _symbol_dict(_Storage,
+        (n, _parameter_storage(n, _parameter_type(T))) for (n, T) in _zip(names, types)), memo)
+    loose && _loosen!(reader)
+    reader, _used_anywhere!(reader, _read_stores!(reader, value))
+end::Tuple{_StoreReader,_Storage}), names)
+_names_in(s::_Storage, names) = Symbol[n for n in names if _any_of(k -> (n, k) in s.own || (n, k) in s.held, 0:1)]
+# The same for a recipe: the positions of its inputs.
+function _shared_positions(r::Recipe, memo)
+    all(v -> _holds_no_array(valtype(v)), r.outputs) && return Int[]
+    f = _direct_function(r)
+    if f === nothing
+        r.op isa _KernelSourceOp && r.source isa Union{Expr,Symbol} || return collect(eachindex(r.inputs))
+        names = _recipe_source_names(r)
+        length(names) == length(r.inputs) || return collect(eachindex(r.inputs))
+        found = _shared_names(r.source, names, Any[valtype(v) for v in r.inputs],
+            _kernel_endpoint_source_module(r.op), _operation_captures(r.op), memo)
+    else
+        names = Symbol[Symbol("#", k) for k in eachindex(r.inputs)]
+        found = _names_in(last(_read_loosely(memo.loose, memo) do loose
+            reader = _store_reader(@__MODULE__, (;), _symbol_dict(_Storage, (n, _parameter_storage(n, Any)) for n in names), memo)
+            loose && _loosen!(reader)
+            reader, _read_known_call!(reader, f, _read_arguments!(reader, Any[n for n in names]), _name_of_call(r), _NO_PLACES)
+        end::Tuple{_StoreReader,_Storage}), names)
+    end
+    Int[k for (k, n) in enumerate(names) if n in found]
+end
 # Read as a call in a source is, with the functions among the arguments.
 function _written_positions(@nospecialize(f), types::Vector{Any}, memo, name = nothing)
     names = Symbol[Symbol("#", k) for k in eachindex(types)]

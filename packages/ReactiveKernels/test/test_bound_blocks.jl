@@ -66,6 +66,11 @@ constants(kernel) = Any[r.op.value for r in kernel.plan.recipes if r.op isa Reac
 const Q = [1.0, 2.0]
 const S2 = [2.0 0.3; 0.3 1.5]
 
+# The block gives a copy of the value itself, of a view of it, or in an arm.
+@block_case bb_gives [Array, Float64] let r = sum(q), A = exp.(S); for i in 1:n; r += sum(A); end; A end
+@block_case bb_gives_view [Array, Float64] let r = sum(q), A = exp.(S); for i in 1:n; r += sum(A); end; vec(A) end
+@block_case bb_gives_arm [Array, Float64] let r = sum(q), A = exp.(S), B = S .+ 1; for i in 1:n; r += sum(A); end; r > 0 ? A : B end
+
 @testset "blocks give Julia's values" begin
     @testset "$(case.name)" for case in CASES
         S, q = copy(S2), copy(Q)
@@ -87,6 +92,15 @@ end
     # Without `S` bound, each pass has its own.
     prepare(bb_loop)(Q, S2, 5)
     @test COUNTED[] == 5
+end
+
+@testset "what a call gives is the caller's" begin
+    for case in (bb_gives, bb_gives_view, bb_gives_arm)
+        kernel = prepare(case; bound = (; S = copy(S2)))
+        before = copy(kernel(Q, 3))
+        kernel(Q, 3) .= NaN
+        @test kernel(Q, 3) == before
+    end
 end
 
 @testset "a value that Julia cannot compute" begin
