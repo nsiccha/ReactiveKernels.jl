@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.410
+
+- **Fixed:** a plate cell that calls a function passed in the `bindings` of
+  `kernel_from_expr` to find its indices, as `coord` and `slots` in
+  `sum(w[j] * v[coord(a, r, j)] for j in slots(a, r); init = 0.0)`, reads only
+  those entries of `v`. It read every entry, and so did `partition_footprint`
+  and a cell prepared with `locality = :error`. The bound function is called
+  also where the module has another one of its name.
+- **Fixed:** a cell that indexes with `end` or `begin` inside a larger
+  expression, such as `exp(v[end - r])`, could throw
+  "UndefVarError: `end` not defined".
+
 ## 0.2.409
 
 - Fixed a wrong result in `data_split` and preparation with bound inputs.
