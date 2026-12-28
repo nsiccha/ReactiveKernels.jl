@@ -12,6 +12,8 @@
   This refuses some gradients that were right: Julia leaves open whether `LowerTriangular(A) .+ 1.0` is a triangle or a matrix, so a function
   that tells the two apart is refused there.
   Not asked are functions that have a rule here, such as `logsumexp`: a method of yours for one of these and for such a type is still not seen.
+  Not seen either is a named tuple or a pair with a matrix whose type Julia leaves open, as in `f((l = LowerTriangular(A) .* 2.0,))`, where `f`
+  has a method for exactly the type of that named tuple or pair. Value and slope are wrong without an error there, as before.
 - `parent(x)` and `x.data` of a triangle or a `Symmetric` that a product or a sum gives are refused where a slope goes through them. Julia stores
   other numbers in the half that is not read, and not the same ones in every version.
 
