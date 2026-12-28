@@ -48,9 +48,9 @@ are recorded in the git history only.
   that a step chose, as a call outside a plate does: it is a copy. Write `view(x, index)` for a view.
   Where a declared view is given an array, the message says so.
 - **An argument that only a check reads is computed.** A plan that dropped such a check can cost
-  more now, by what computes that argument. In a plate's cell this holds only where the
-  argument's type does not follow from the declared types of the kernel's inputs: where it does,
-  the check is decided when the kernel is prepared.
+  more now, by what computes that argument. Not so for an argument that the cells of a plate
+  share, where its concrete type follows from the declared types of the kernel's inputs and
+  satisfies the called kernel's declaration: that is decided when the kernel is prepared.
 - **Breaking:** where a kernel has two ways to a value (`@recipe n = other(y, z)`) and the way that
   costs less calls a kernel whose argument cannot be computed from what is given, `prepare` throws a
   `PlanningError`, and the call throws where computing the argument throws. A kernel that calls such
