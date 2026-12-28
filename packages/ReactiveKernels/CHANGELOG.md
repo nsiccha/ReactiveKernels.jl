@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.419
+
+- **Faster, and with a known type:** a law built from values inside a function or a plate cell, as in
+  `score(y, m, s) = normal(m, s).logpdf(y)` or `sum(normal(m, s).logpdf.(column))`. Julia did not know
+  the type of `normal(m, s).logpdf`, so every call was dispatched at run time: about 2.3 µs and 672
+  bytes for one value, now 18 ns and none (Julia 1.10). A plate over such cells kept them in an array.
+  The core no longer warns there.
+
 ## 0.2.418
 
 - **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
