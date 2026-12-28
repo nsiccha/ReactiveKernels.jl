@@ -147,7 +147,7 @@ function Emission.split_type(s::_CppDataScan, id)
 end
 
 """
-    cpp_data_split(spec; data, have, want, types=nothing, keep=()) -> DataSplit
+    cpp_data_split(spec; data, have, want, types=nothing, keep=(), compact_rows=true) -> DataSplit
 
 Split the cut `have => want` of `spec` around its data inputs `data` (names
 from `have`), so that a compiled program computes what depends on the data
@@ -187,10 +187,129 @@ data determine which `prepared` lists first whether or not they qualify, in
 the order given: an authored definition a caller wants to read, or a value
 another cut of `split.varying` takes. `want` may list several ports; a value
 any of them needs is prepared.
+
+With `compact_rows=true`, an eligible data-only matrix read by a varying
+product is prepared on distinct inputs, with indices for restoring the
+requested rows. Request the matrix in `want` or `keep` to retain its full
+shape. Use `compact_rows=false` for the previous prepared field layout.
 """
 cpp_data_split
 
 Emission.emission(::CppTarget, ::typeof(cpp_data_split), spec::KernelSpec; data, have = _KERNEL_DEFAULT_BOUNDARY,
-               want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, keep = ()) =
+               want = _KERNEL_DEFAULT_BOUNDARY, types = nothing, keep = (), compact_rows::Bool = true) =
     Emission.in_latest_world(() -> _data_split(_CppDataScan(), "cpp_data_split", spec, data, have, want,
-                                               types, keep), DataSplit)
+                                               types, keep, compact_rows), DataSplit)
+
+# Compare numeric entries by representation. A numerical equality test
+# would merge -0.0 with 0.0, or two NaNs whose payloads the cell can see.
+function _cpp_row_compare(key, matrix)
+    col = matrix ? ", column" : ""
+    body = """
+        const auto x = rk_cpp::at($key, first$col);
+        const auto y = rk_cpp::at($key, second$col);
+        const int cmp = std::memcmp(&x, &y, sizeof(x));
+        if (cmp != 0) return cmp;"""
+    header = matrix ? "for (int64_t column = 1; column <= rk_cpp::size($key, int64_t(2)); ++column) " : ""
+    header * "{\n" * body * "\n}"
+end
+
+# A stable index sort needs linear scratch space in both runtimes, including
+# WebAssembly. Map each position to the first of its run, then number these
+# representatives in observation order (the native _bound_row_groups order).
+function _cpp_call(ctx, ::_DistinctRows{Kind}, args) where {Kind}
+    child = _cpp_subcontext(ctx)
+    arrays = [_cpp_value(ctx, a) for a in args]
+    inputs = [_cpp_name!(ctx, :row_key) for a in arrays]
+    emit(line) = _cpp_line!(child, line)
+    for (x, a) in zip(inputs, arrays)
+        emit("const auto& $x = $(a.code);")
+    end
+    domain = first(inputs)
+    emit("const int64_t n = rk_cpp::length($domain);")
+    pairs = Kind === :pairs
+    if pairs
+        group = inputs[2]
+        emit("const int64_t m = rk_cpp::length($group);")
+        emit("if (m != n) {")
+        emit("  auto ids = rk_cpp::filled<int64_t>(n == 1 ? m : n, 0);")
+        emit("  for (int64_t i = 1; i <= rk_cpp::length(ids); ++i) {")
+        _cpp_store!(child, "ids", "i", "i")
+        emit("  }")
+        emit("  return std::make_tuple(rk_cpp::copy($domain), rk_cpp::copy($group), ids);")
+        emit("}")
+    end
+    emit("auto order = rk_cpp::filled<int64_t>(n, 0);")
+    emit("auto ids = rk_cpp::filled<int64_t>(n, 0);")
+    emit("for (int64_t i = 1; i <= n; ++i) {")
+    _cpp_store!(child, "order", "i", "i")
+    emit("}")
+    indices = Kind === :indices
+    keys = indices ? (2:length(inputs)) : eachindex(inputs)
+    if indices
+        # An invalid domain keeps the original order; only the authored
+        # cells decide which accesses are required.
+        emit("bool valid = true;")
+        emit("for (int64_t i = 1; i <= n; ++i) {")
+        emit("  const auto pos = rk_cpp::at($domain, i);")
+        for j in keys
+            extent = arrays[j].T <: AbstractMatrix ? "rk_cpp::size($(inputs[j]), int64_t(1))" :
+                "rk_cpp::length($(inputs[j]))"
+            emit("  if (pos < 1 || pos > $extent) valid = false;")
+        end
+        emit("}")
+    end
+    # The comparator has its own return type. Its accesses are within the
+    # validated domain and do not leave the enclosing function.
+    compare = join((_cpp_row_compare(inputs[j], arrays[j].T <: AbstractMatrix) for j in keys), "\n")
+    positions = indices ? """
+        if (!valid) return i < j ? -1 : (i > j ? 1 : 0);
+        const auto first = rk_cpp::at($domain, i), second = rk_cpp::at($domain, j);""" :
+        "const auto first = i, second = j;"
+    push!(child.lines, """
+    const auto compare = [&](int64_t i, int64_t j) {
+        $positions
+        $compare
+        return 0;
+    };
+    if (n > 1) std::sort(order.begin(), order.end(), [&](int64_t i, int64_t j) {
+        const int cmp = compare(i, j);
+        return cmp < 0 || (cmp == 0 && i < j);
+    });""")
+    emit("int64_t count = 0, leader = 0;")
+    emit("for (int64_t i = 1; i <= n; ++i) {")
+    emit("  const int64_t row = rk_cpp::at(order, i);")
+    emit("  if (!leader || compare(leader, row)) { leader = row; ++count; }")
+    _cpp_store!(child, "ids", "row", "leader")
+    emit("}")
+    kept = pairs ? (1, 2) : (1,)
+    outputs = _CppValue[]
+    for j in kept
+        T = eltype(arrays[j].T)
+        type = _cpp_array_element(ctx, T)
+        emit("auto selected$j = rk_cpp::filled<$type>(count, $type{});")
+        push!(outputs, _CppValue("selected$j", Vector{T}, true))
+    end
+    emit("count = 0;")
+    emit("for (int64_t i = 1; i <= n; ++i) {")
+    emit("  const int64_t row = rk_cpp::at(ids, i);")
+    emit("  if (row == i) {")
+    emit("    ++count;")
+    for j in kept
+        _cpp_store!(child, "selected$j", "count", "rk_cpp::at($(inputs[j]), i)")
+    end
+    emit("  }")
+    _cpp_store!(child, "ids", "i", "row == i ? count : rk_cpp::at(ids, row)")
+    emit("}")
+    result = _cpp_tuple(push!(outputs, _CppValue("ids", Vector{Int64}, true)))
+    emit("return $(result.code);")
+    _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
+end
+
+function _cpp_call(ctx, ::_RowDots, args)
+    a, w, rows, groups = (_cpp_value(ctx, x) for x in args)
+    for (matrix, index) in ((w, groups), (a, rows))
+        _cpp_check_positions!(ctx, index.code, "rk_cpp::size($(matrix.code), int64_t(1))")
+    end
+    initial = _cpp_literal(ctx, zero(promote_type(eltype(a.T), eltype(w.T))))
+    _cpp_call(ctx, _row_dots, Any[a, w, rows, groups, initial])
+end

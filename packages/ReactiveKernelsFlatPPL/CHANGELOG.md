@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.24
+
+- **Fixed** A helper that checks two vector lengths before filling a fresh
+  vector can now translate. This includes the check that StanBlocks generates
+  for two `vector[n]` arguments. Different lengths still stop translation.
+
 ## 0.1.23
 
 - **New** A helper can allocate a `Vector{Float64}` and write one entry per
