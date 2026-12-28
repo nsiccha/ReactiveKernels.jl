@@ -63,7 +63,9 @@ function _shared_plate_ast(program::_PlateProgram)
     if Meta.isexpr(body, :block) && !isempty(body.args) && last(body.args) === nothing
         scoped = _scoped_names!(Set{Symbol}(), _insert_source_markers(body))
         filled = filter(in(scoped), Symbol[_program_parameter(p) for p in signature.args])
-        length(filled) == 1 && (result = only(filled))
+        # A table or an entry of one (`_program_slot_arguments`) names no value.
+        length(filled) == 1 && !(only(filled) in _SHARED_NAMES_KEPT) &&
+            !startswith(String(only(filled)), "##plate_cache#") && (result = only(filled))
     end
     _shared_names(program.ast; result)
 end
