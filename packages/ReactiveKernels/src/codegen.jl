@@ -3056,11 +3056,8 @@ function _plate_without_unread_operands(g::Graph, r::Recipe; value_types = nothi
            r.cost, nothing, r.effectful, r.source)
 end
 
-function _value_type_proves(value_types, id::ValueId, @nospecialize(T))
-    value_types === nothing && return false
-    inferred = get(value_types(), id, Any)
-    inferred isa Type && inferred !== Union{} && isconcretetype(inferred) && inferred <: T
-end
+_value_type_proves(value_types, id::ValueId, @nospecialize(T)) =
+    value_types !== nothing && _check_type_proven(get(value_types(), id, Any), T)
 
 # `g`, where the check of a call asks nothing of the arguments in `dropped`,
 # canonical ids. A check of such arguments alone keeps them: a plan without them
