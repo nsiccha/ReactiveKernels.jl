@@ -45,10 +45,16 @@ end
     @test linked(0.0, 0.0, 2.0) == linked(1.0, 0.0, 2.0) == 0.0
     @test shapes(0.0, -1.0, 2.0) === shapes(1.0, 1.0, NaN) === -Inf
     # Infinite log odds leave a shape of zero and NaN ones no shape.
-    @testset "log odds $logit_mu" for logit_mu in (Inf, -Inf, NaN), precision in (1e-310, 1.0, 2.0), x in points
+    @testset "log odds $logit_mu" for logit_mu in (Inf, -Inf, NaN), precision in (1e-310, 1.0, 2.0, Inf), x in points
         @test linked(x, logit_mu, precision) === -Inf
     end
+    # An infinite shape leaves NaN at the ends as it does between them.
+    @testset "shapes $a and $b" for (a, b) in ((Inf, 1.0), (1.0, Inf), (Inf, Inf), (Inf, 2.0), (2.0, Inf)), x in (0.0, 0.25, 1.0)
+        @test isequal(shapes(x, a, b), D.logpdf(D.Beta(a, b), x))
+    end
     # Finite log odds leave two positive shapes, also where one rounds to zero.
+    # The other shape rounds to the precision, so a precision of 1 makes it
+    # exactly one here and the density at its end finite.
     for (logit_mu, near, far) in ((1000.0, 1.0, 0.0), (-1000.0, 0.0, 1.0))
         @test linked(near, logit_mu, 2.0) === linked(near, logit_mu, 1.0) === Inf
         @test linked(far, logit_mu, 2.0) === -Inf

@@ -5,10 +5,11 @@
 - **Fixed, wrong results:** `beta(a, b).logpdf(x)` was `-Inf` at `x = 0` and at
   `x = 1` for all shapes. It is now the density of `Distributions.Beta(a, b)`
   there: finite where the shape on that side is 1, so `beta(1, b)` has
-  `log(b)` at 0, and `Inf` where that shape is below 1. The density at every
-  other `x` is what it was.
-- **Fixed:** `beta(; logit_mu = NaN, precision).logpdf(x)` was `NaN` inside the
-  interval. It is `-Inf`, as for shapes that are `NaN`.
+  `log(b)` at 0, and `Inf` where that shape is below 1. With finite parameters
+  in the law's domain, the density at every other `x` is what it was.
+- **Fixed:** `beta(; logit_mu, precision).logpdf(x)` was `NaN` inside the
+  interval for `logit_mu = NaN`, and for infinite log odds with infinite
+  precision. It is `-Inf`, as for shapes that are `NaN`.
 - **Changed:** with an infinite shape the density at 0 and 1 was `-Inf`, and
   `NaN` everywhere between. It is `NaN` at the ends too, as in Distributions.
 
