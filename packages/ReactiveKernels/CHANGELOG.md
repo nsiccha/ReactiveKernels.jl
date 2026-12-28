@@ -40,10 +40,13 @@ are recorded in the git history only.
   still returns), in an arm of a branch, and in a block with a macro as `@inbounds`, a generator, a
   local function or a `try`.
 - With bound data, `prepare` computes also what each step of a `scan` computes from that data alone
-  once, as `cholesky(Symmetric(S))` in `scan(1:n; init = q) do r, i … end`. It was computed again at
-  every call. A step that throws for the bound data still throws only when a call reaches a step. What
-  a step itself gives is computed at every call, so that the arrays that a call returns are the
-  caller's own. A step that holds a `plate`, a `scan` or a kernel is as before.
+  once, as `cholesky(Symmetric(S))` in `scan(1:n; init = q) do r, i … end` or `sum(exp.(S))` in
+  `tanh(r + q[1] * sum(exp.(S)))`. It was computed again at every call. In the cell of a `plate`, where
+  a scan computed it again in every cell, what is the same in every cell is computed once, and what
+  reads the cell's own bound data once for each cell. A step that throws for the bound data still
+  throws only when a call reaches a step. What a step itself gives is computed at every call, so that
+  the arrays that a call returns are the caller's own. A step that holds a `plate`, a `scan` or a kernel
+  is as before.
 - `prepare_nonallocating` keeps the arrays of a loop also where they are made in a `let … end` block or
   by a kernel that the loop calls, and in a method (`KernelSpec(procedure)`) that repeats a call of one.
   A block that is written with `begin` had this already. Ten passes that call three kernels allocated

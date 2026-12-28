@@ -191,7 +191,7 @@ measured(f, args...) = @allocated f(args...)
     @test kernel(2 .* Q, 3) ≈ plain(2 .* Q, S2, 3)
     free = prepare_nonallocating(bb_mean)
     @test free(Q, S2, 3) == kernel(Q, 3)
-    @test measured(kernel, Q, 3) < measured(free, Q, S2, 3)
+    @test measured(kernel, Q, 3) == 0
     cache = PreparationCache()
     for S in (S2, 2 .* S2, [1.0 0.0; 0.5 3.0])
         @test prepare!(cache, bb_mean; bound = (; S))(Q, 3) == plain(Q, S, 3)

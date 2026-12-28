@@ -27,7 +27,7 @@ _has_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 
 # The names that `ex` assigns, in any scope of it. `fixed` are those with a declared type,
 # which converts the value.
-function _assigned_names!(names::Set{Symbol}, fixed::Set{Symbol}, ex)
+function _assigned_in_block!(names::Set{Symbol}, fixed::Set{Symbol}, ex)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return names
     head, args = ex.head, ex.args
     if (head === :(=) || _write_updating(head)) && length(args) == 2
@@ -37,12 +37,12 @@ function _assigned_names!(names::Set{Symbol}, fixed::Set{Symbol}, ex)
     elseif head === :(::) && length(args) == 2 && args[1] isa Symbol
         push!(fixed, args[1])
     end
-    foreach(a -> _assigned_names!(names, fixed, a), args)
+    foreach(a -> _assigned_in_block!(names, fixed, a), args)
     names
 end
-_assigned_names(ex) = _assigned_names!(Set{Symbol}(), Set{Symbol}(), ex)
+_assigned_names(ex) = _assigned_in_block!(Set{Symbol}(), Set{Symbol}(), ex)
 # What leaves an expression, or changes a name, where it is evaluated.
-_leaves(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :local, :global) || _any_of(_leaves, ex.args))
+_tied_to_block(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :local, :global) || _any_of(_tied_to_block, ex.args))
 
 # The parts of recipe `r`. `data` maps a name that stands for data alone to the input or part
 # that holds its value, or to an expression of those that is no part by itself, as `S * 2.0`:
@@ -71,7 +71,7 @@ end
 # Whether `ex` computes a value from data alone, which one evaluation can give for all.
 function _reads_data(x::_BlockParts, ex, data)
     Meta.isexpr(ex, (:call, :ref, :., Symbol("'"))) || return false
-    _leaves(ex) && return false
+    _tied_to_block(ex) && return false
     reads = false
     for n in _kernel_collect_symbols!(Set{Symbol}(), ex)
         n in x.ports || n in x.assigned || continue
@@ -282,7 +282,7 @@ function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
     captures, memo = _source_captures(record), _StoreMemo()
     memo.loose = _any_of(v -> _may_hide_function(valtype(v), 2), r.inputs)
     fixed = Set{Symbol}()
-    assigned = _assigned_names!(Set{Symbol}(), fixed, whole)
+    assigned = _assigned_in_block!(Set{Symbol}(), fixed, whole)
     count, refused = length(names), Set{Any}(refused)
     while true
         x = _BlockParts(r, mod, captures, memo, Set{Symbol}(names), assigned, fixed, refused, copy(names), Any[],
