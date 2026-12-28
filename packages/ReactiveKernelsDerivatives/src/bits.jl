@@ -5,7 +5,7 @@
 const READS_BITS = Set{Any}(Any[reinterpret, Core.bitcast, Base.significand, Base.exponent, Base.frexp])
 # Julia's own code differs between versions. It is read only on those on which the cases
 # in `test/calls.jl` have passed: 1.10 in every run of the tests, the others by hand on
-# this file alone, last on 1.11.9, 1.12.7 and 1.13.2. Run them there after a change.
+# this file alone, last on 1.11.9, 1.12.7 and 1.13.5. Run them there after a change.
 # Elsewhere every answer but that for a shape is that bits may be handed out.
 const CHECKED_VERSIONS = ((1, 10), (1, 11), (1, 12), (1, 13))
 const CAN_READ_CODE = (VERSION.major, VERSION.minor) in CHECKED_VERSIONS && isempty(VERSION.prerelease)
@@ -240,7 +240,13 @@ The types in `T`, itself among them, whose values can be functions that are not 
 those that `T` names, and those of the fields of the author's own types.
 """
 held_in(T) = filter(of_the_author, named_in(T, Any[], true))
-of_the_author_inside(T) = !isempty(held_in(T))
+"""
+Whether `T` names a type of the author's, also inside of a type that is itself the value, as
+`Tuple{Mine}` is in `convert(Tuple{Mine}, xs)`: Julia's code makes a `Mine` there.
+"""
+of_the_author_inside(T) = any(named_in(T, Any[], true)) do N
+    of_the_author(N) || N isa DataType && N <: Type && any(of_the_author_inside, N.parameters)
+end
 """
 Every type that `T` names, itself among them. A tuple, an array, a `ComposedFunction` or
 a closure names in its type what it holds.

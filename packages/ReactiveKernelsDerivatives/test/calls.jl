@@ -232,6 +232,21 @@ by_julia(::Type{W}) where {W} = (; sum = x -> round(Int, sum(Float64, map(W, x))
     nested_dots = x -> round(Int, sum(abs.(Float64.(map(W, x)) .+ 1))), comprehension = x -> round(Int, sum([Float64(w) for w in map(W, x)])),
     generator = x -> round(Int, sum(Float64(w) for w in map(W, x))), conversion = x -> (v = zeros(1); v[1] = W(x[1]); round(Int, v[1])))
 by_the_other(x) = Int(sum(Int64.(map(Either, x))))
+# Converted into by Julia's code, which gets the type as a value, also inside of another type.
+struct Stored
+    v::Float64
+end
+Base.convert(::Type{Stored}, a::Float32) = Stored(Float64(reinterpret(Int32, a)))
+struct Kept
+    v::Float64
+end
+Base.convert(::Type{Kept}, a::Float32) = Kept(Float64(a))
+const CONVERTED = (x -> round(Int, only(convert(Tuple{Stored}, (x[1],))).v), x -> round(Int, convert(@NamedTuple{a::Stored}, (; a = x[1])).a.v),
+    x -> round(Int, convert(Pair{Int,Stored}, 1 => x[1]).second.v), x -> round(Int, Ref{Stored}(x[1])[].v), x -> round(Int, Stored[x[1], x[2]][1].v),
+    x -> round(Int, convert(Union{Nothing,Stored}, x[1]).v), x -> round(Int, convert(Vector{Stored}, x)[1].v))
+const CONVERTED_WITHOUT_BITS = (x -> round(Int, only(convert(Tuple{Kept}, (x[1],))).v), x -> round(Int, convert(@NamedTuple{a::Kept}, (; a = x[1])).a.v),
+    x -> round(Int, convert(Pair{Int,Kept}, 1 => x[1]).second.v), x -> round(Int, Ref{Kept}(x[1])[].v), x -> round(Int, Kept[x[1], x[2]][1].v),
+    x -> round(Int, convert(Union{Nothing,Kept}, x[1]).v))
 # Here Julia's code makes the object too, by a function of the author's whose type does not name `Wrapped`.
 const MADE_BY_JULIA = (x -> round(Int, sum(Float64, (Wrapped(v) for v in x))), x -> round(Int, sum(Float64, Iterators.map(v -> Wrapped(v), x))),
     x -> round(Int, sum(Float64 ∘ (v -> Wrapped(v)), x)), x -> round(Int, sum(Float64.((v -> Wrapped(v)).(x)))), x -> round(Int, sum(Float64.(Wrapped.(x)))),
@@ -383,8 +398,8 @@ end
     end
     # A method of the author's that only Julia's code calls, with a trail that ends in a floating-point number.
     @test asked(Whole.through_julia, Vector{Float32}) && asked(Whole.by_the_other, Vector{Float32})
-    @test all(f -> asked(f, Vector{Float32}), Whole.MADE_BY_JULIA)
-    @test all(f -> asked(f, Vector{Float32}) == closed, Whole.MADE_WITHOUT_BITS)
+    @test all(f -> asked(f, Vector{Float32}), (Whole.MADE_BY_JULIA..., Whole.CONVERTED...))
+    @test all(f -> asked(f, Vector{Float32}) == closed, (Whole.MADE_WITHOUT_BITS..., Whole.CONVERTED_WITHOUT_BITS...))
     @testset "$name" for name in keys(Whole.by_julia(Whole.Wrapped))
         @test asked(Whole.by_julia(Whole.Wrapped)[name], Vector{Float32})
         # `Either` has another method that hands out bits, which none of these calls. From Julia 1.12 on the
