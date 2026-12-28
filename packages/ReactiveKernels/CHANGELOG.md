@@ -29,7 +29,8 @@ are recorded in the git history only.
   `Vector` of vectors of named tuples. Values and gradients were right. The warning came from the
   table in which RK's check for shared memory notes what it has seen; it no longer counts as a fault.
 - **No allocation for a vector of numeric rows** in that check, nor in the one `prepare_into` makes of
-  its destination: it makes the table only for data that nests deeper or can contain itself.
+  its destination: it makes the table only for data that nests deeper, holds mutable objects or can
+  contain itself.
 
 ## 0.2.418
 

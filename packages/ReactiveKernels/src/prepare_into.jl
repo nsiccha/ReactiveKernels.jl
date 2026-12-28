@@ -533,9 +533,10 @@ function _into_seen(value, seen)
     value in seen && return nothing
     push!(seen, value)
 end
-# Whether its type bounds the walk over a `T`: it goes through no array entry by entry,
-# and `T` cannot hold itself. A second walk over such an object costs no more than to
-# look it up, so the rows of a `Vector{Vector{Float64}}` need no table.
+# Whether its type bounds the walk over a `T`: it goes through no array entry by entry
+# and meets no mutable object that it would note, and `T` cannot hold itself. A second
+# walk over such an object costs no more than to look it up, so the rows of a
+# `Vector{Vector{Float64}}` need no table.
 function _walk_bounded(@nospecialize(T), inside)
     T isa Union && return _walk_bounded(T.a, inside) && _walk_bounded(T.b, inside)
     T <: Union{Module,Type,Symbol,String} && return true
@@ -543,6 +544,7 @@ function _walk_bounded(@nospecialize(T), inside)
     T isa DataType && isconcretetype(T) || return false
     isbitstype(T) && return true
     T <: _ElementStorage && return isbitstype(eltype(T))
+    ismutabletype(T) && return all(isbitstype, fieldtypes(T))
     # A type whose parameters grow with each field has no end.
     (T in inside || length(inside) > 100) && return false
     push!(inside, T)
@@ -569,8 +571,13 @@ end
     noted = _into_seen(value, seen)
     noted !== nothing && _into_entries_alias(dst, value, noted)
 end
-@inline _into_entries_alias(dst, value, seen) =
-    any(i -> isassigned(value, i) && _into_aliases(dst, value[i], seen), eachindex(value))
+# A loop: Julia infers `any` over a walk that calls itself as `Union{Missing,Bool}`.
+function _into_entries_alias(dst, value, seen)
+    for i in eachindex(value)
+        isassigned(value, i) && _into_aliases(dst, value[i], seen) && return true
+    end
+    false
+end
 
 @generated function _into_fields_alias(dst, value::T, seen) where {T}
     (isbitstype(T) || !isstructtype(T)) && return false
@@ -578,7 +585,6 @@ end
               for i in 1:fieldcount(T)]
     any_field = foldr((a, b) -> :($a || $b), checks; init = false)
     ismutabletype(T) && !all(isbitstype, fieldtypes(T)) || return any_field
-    seen === Nothing && _walk_bounded(T, Base.IdSet{Any}()) && return any_field
     quote
         seen = _into_seen(value, seen)
         seen !== nothing && $any_field

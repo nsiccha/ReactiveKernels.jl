@@ -213,10 +213,11 @@ struct Compared
 end
 RK._into_storage_overlap(c::Compared, ::AbstractArray) = (c.n[] += 1; false)
 @testset "the search in nested data" begin
-    @test all(RK._type_bounds_walk, (Vector{Float64}, Vector{Record}, Base.RefValue{Vector{Float64}},
+    @test all(RK._type_bounds_walk, (Vector{Float64}, Vector{Record}, Base.RefValue{Float64},
         Tuple{Vector{Float64},Vector{Float64},String}, Union{Nothing,Vector{Int}}))
     @test !any(RK._type_bounds_walk, (Vector{Vector{Float64}}, Labelled, Subject, Tree, SparseTree,
-        Link, Any, Vector{Any}, Function, Base.RefValue{Any}, Tuple{Vector{Float64},Link}))
+        Link, Any, Vector{Any}, Function, Base.RefValue{Any}, Base.RefValue{Vector{Float64}},
+        Tuple{Vector{Float64},Link}))
 
     d = [1.0, 2.0]
     rows = ([[3.0], d], (; a = [[3.0]], b = [[4.0], d]), [(; row = [3.0]), (; row = d)])
@@ -230,6 +231,9 @@ RK._into_storage_overlap(c::Compared, ::AbstractArray) = (c.n[] += 1; false)
     for value in (rows..., [[Record((0.1, 0.0))], Record[]])
         @test walk_bytes(d, deepcopy(value)) == 0
     end
+    # Mutable entries are noted in one table, not in one each.
+    boxes(n) = [Ref([Float64(i)]) for i in 1:n]
+    @test walk_bytes(d, boxes(8)) == walk_bytes(d, boxes(1))
     # An entry that was never set holds no array.
     partial = Vector{Vector{Float64}}(undef, 3)
     @test !walk(d, partial)
