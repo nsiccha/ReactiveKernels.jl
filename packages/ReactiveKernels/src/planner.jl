@@ -280,23 +280,41 @@ function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, w
     missing_ids
 end
 
+# The recipes that each recipe reads a value of, by recipe id.
+function _recipe_predecessors(g::Graph, recipes, producer)
+    predecessors = Dict(r.id => Set{Int}() for r in recipes)
+    for r in recipes, input in r.inputs
+        p = get(producer, canon_id(g, input.id), nothing)
+        p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
+    end
+    predecessors
+end
+# `ids` and every recipe that one of them follows.
+function _all_before(ids, predecessors)
+    before, open = Set{Int}(), collect(Int, ids)
+    while !isempty(open)
+        id = pop!(open)
+        id in before && continue
+        push!(before, id)
+        append!(open, get(predecessors, id, ()))
+    end
+    before
+end
+
 # Extra edges order each inlined call's full argument evaluation before its
 # body, including a formal the child does not read. Ordinary InputChecks keep
 # their existing schedule and selection rules.
 function _authored_call_order(g::Graph, recipes, checks, producer)
     calls = [c for c in checks if c.f isa _AuthoredCallCheck]
     isempty(calls) && return recipes
-    predecessors = Dict(r.id => Set{Int}() for r in recipes)
+    predecessors = _recipe_predecessors(g, recipes, producer)
     writers = Dict{ValueId,Vector{Int}}()
     for r in recipes
-        for input in r.inputs
-            p = get(producer, canon_id(g, input.id), nothing)
-            p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
-        end
         for output in r.outputs
             push!(get!(Vector{Int}, writers, canon_id(g, output.id)), r.id)
         end
     end
+    edges = Tuple{Set{Int},Set{Int}}[]
     for c in calls
         argument_producers = Set{Int}()
         for a in c.args
@@ -308,14 +326,28 @@ function _authored_call_order(g::Graph, recipes, checks, producer)
         for value in c.f.body
             union!(body_recipes, get(writers, canon_id(g, value.id), ()))
         end
+        push!(edges, (argument_producers, body_recipes))
         for rid in body_recipes, argument in argument_producers
             rid == argument || push!(predecessors[rid], argument)
         end
     end
     # Priority is the existing plan position, not the recipe id: argument
     # edges refine this order without rearranging otherwise-ready recipes.
-    order, _ = _availability_order(eachindex(recipes), Set{Int}(),
-        i -> predecessors[recipes[i].id], i -> (recipes[i].id,))
+    ordered(needs) = first(_availability_order(eachindex(recipes), Set{Int}(),
+        i -> needs[recipes[i].id], i -> (recipes[i].id,)))
+    order = ordered(predecessors)
+    if length(order) < length(recipes)
+        # Two calls can each compute again what the other is given, and share it
+        # with the code that makes the arguments. Such a value precedes the call.
+        needs = _recipe_predecessors(g, recipes, producer)
+        for (arguments, body) in edges
+            before = _all_before(arguments, needs)
+            for rid in body
+                rid in before || union!(needs[rid], arguments)
+            end
+        end
+        order = ordered(needs)
+    end
     length(order) == length(recipes) ||
         throw(PlanningError("authored call argument dependencies are cyclic"))
     Recipe[recipes[i] for i in order]

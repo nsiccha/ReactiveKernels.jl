@@ -302,9 +302,10 @@ function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
     # The plan of the residual selects the checks of its calls among the graph's
     # (`_plan_checks`). The one check that runs for a call with several results
     # may stand at a result that the prefix computes, while the residual computes
-    # another one and checks the call there.
-    calls = _running_checks(g, InputCheck[c for c in g.checks
-        if c.f isa _AuthoredCallCheck && _check_reads(g, c, have_ids, reads)])
+    # another one and checks the call there. So every call check that the residual
+    # may select gets its arguments, but one that the declarations prove.
+    calls = InputCheck[c for c in g.checks if c.f isa _AuthoredCallCheck &&
+        _check_reads(g, c, have_ids, reads) && !_call_check_proven(g, InputCheck[c], 1, Dict(), (true,))]
     for c in Iterators.flatten((Iterators.filter(c -> !(c.f isa _AuthoredCallCheck), p.checks), calls))
         # Explicit boundary types are checked by the prefix (or by the
         # binding API), and remaining HAVE values are checked by the residual
@@ -3454,7 +3455,7 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
         reverse!(strict)
         values = try
             _partial_prefix_values(operands,
-                _prepare_plan(_partial_subplan(p, b.bound, operands, strict))(data...))
+                _prepare_plan(_partial_bound_plan(p, b, operands, strict))(data...))
         catch err
             err isa InterruptException && rethrow()
             return nothing
@@ -3506,6 +3507,35 @@ function _partial_alias_representatives(p::Plan, bound::Set{ValueId})
     Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates))
 end
 
+# A call whose results are all computed from bound inputs, while one of its
+# arguments is given later, is checked with that argument: neither half of the
+# plan alone holds every argument of its check. Its results stay in the prefix.
+# The `identity` that marks the call (`checked_call`, `_kernel_add!`) stands in
+# the residual as well, whose plan then selects the check.
+function _partial_call_marks!(p::Plan, prefix::Vector{Recipe}, residual::Vector{Recipe},
+                              prefix_owned::Set{ValueId})
+    g = p.graph
+    have_ids = Set(canon_id(g, v.id) for v in p.have)
+    alternatives = _authored_call_alternatives(g)
+    for c in p.checks
+        c.f isa _AuthoredCallCheck || continue
+        mark = canon_id(g, c.input)
+        mark in prefix_owned || continue
+        all(a -> !(a isa Value) || canon_id(g, a.id) in prefix_owned, c.args) && continue
+        reads = _SelectionReads(g, residual, p.want)
+        running = InputCheck[d for d in g.checks
+            if d.f isa _AuthoredCallCheck && _check_reads(g, d, have_ids, reads, alternatives)]
+        c in running && continue
+        push!(running, c)
+        _call_check_proven(g, running, length(running), _call_check_bodies(g, running),
+                           fill(true, length(running))) && continue
+        at = findfirst(r -> r.op === identity && canon_id(g, only(r.outputs).id) == mark, prefix)
+        at === nothing && continue
+        pushfirst!(residual, prefix[at])
+        delete!(prefix_owned, mark)
+    end
+end
+
 function _partial_boundary(p::Plan, bound_values::Vector{Value})
     g = p.graph
     have_ids = Set(canon_id(g, v.id) for v in p.have)
@@ -3520,6 +3550,7 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value})
     end
     remaining = Value[v for v in p.have if !(canon_id(g, v.id) in bound_ids)]
     prefix, residual, prefix_owned = _partial_split(p, bound_ids)
+    _partial_call_marks!(p, prefix, residual, prefix_owned)
     constants = _partial_constants(p, prefix_owned, residual)
     kept = _shared_kept_values(p)
     one_object = Set{ValueId}()
@@ -3546,7 +3577,31 @@ end
 
 # The prefix plan: bound ports in, hoisted constants out.
 _partial_prefix_plan(p::Plan, b::_PartialBoundary) =
-    _partial_subplan(p, b.bound, b.constants, b.prefix)
+    _partial_bound_plan(p, b, b.constants, b.prefix)
+
+# The plan of `recipes`, some of the prefix's. The check of a call that is also
+# given a live argument runs in the residual. What the call computes from bound
+# arguments alone is computed here, so these are checked here, before it.
+function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, recipes::Vector{Recipe})
+    plan = _partial_subplan(p, b.bound, want, recipes)
+    g = p.graph
+    bound_ids = Set(canon_id(g, v.id) for v in b.bound)
+    made(v) = haskey(plan.producer, canon_id(g, v.id))
+    checks = copy(plan.checks)
+    for c in p.checks
+        types = _call_check_types(c)
+        (types === nothing || c in plan.checks || !any(made, c.f.body)) && continue
+        given = [k for (k, a) in enumerate(c.args) if a isa Value &&
+            (canon_id(g, a.id) in bound_ids || made(a)) && !_kernel_source_proves(g, a, types[k])]
+        isempty(given) && continue
+        names = typeof(c.f).parameters[2]
+        f = _AuthoredCallCheck{Core.apply_type(Tuple, types[given]...), Tuple(names[k] for k in given)}(c.f.body)
+        push!(checks, InputCheck(c.input, f, Tuple(c.args[k] for k in given)))
+    end
+    length(checks) == length(plan.checks) && return plan
+    Plan(g, plan.have, plan.want, _authored_call_order(g, plan.recipes, checks, plan.producer),
+         plan.producer, plan.cost, plan.candidates, checks)
+end
 
 # Prepare and run the prefix once for one binding's values; `()` when nothing
 # the residual reads is bind-time.
