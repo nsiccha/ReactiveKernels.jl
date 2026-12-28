@@ -6453,6 +6453,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     program(stmts) = _extract_plate_programs(Expr(:function,
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG,
              _CACHE_APPLY_ARG, ports...), _nonalloc_broadcast_constants(stmts)))
-    (program(swept), constants, Tuple(prog.ops), Tuple(prog.caches), recipes,
+    native = program(swept)
+    (native, constants, _shared_operands(native, Tuple(prog.ops)), Tuple(prog.caches), recipes,
      swept === body ? nothing : (; ast = program(body), steps, expanded))
 end
