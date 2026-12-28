@@ -24,6 +24,12 @@ are recorded in the git history only.
 
 ## 0.2.419
 
+- `update_in_place(procedure)` writes an array in place also where the method keeps an earlier value
+  of it by an assignment, as `previous = x` before a loop that writes `x`, or gives it one back, as
+  `x = previous`. The assignment then copies the array. Before, such an assignment made every write
+  copy the whole array, in the whole method: ten sweeps over 10,000 entries took 0.9 s and 8 GB, and
+  now take 0.2 ms. An array that is assigned more often than it is written keeps its copy per
+  write, and `slice_copies` names it.
 - **Fixed:** a plate or scan that builds an array of a shared type, as `sum(T[v, 2.0])` with
   `T = eltype(x)`, is type stable, as the same loop in Julia is. `prepare` used to warn of it, a call
   allocated more than it had to, `wgsl_source` refused it (in the loop of a derivative rule only since
