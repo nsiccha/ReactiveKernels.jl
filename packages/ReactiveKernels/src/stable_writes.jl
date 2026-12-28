@@ -67,10 +67,11 @@ mutable struct _RwNotes
     patterns::Vector{Tuple{Expr,Symbol}}  # `(a, b) = t` and `a::T = t`
     held::Vector{Expr}           # dotted calls that are not computed where they stand
     jumps::Bool                  # `@goto`: the order of the statements says nothing
+    params::Vector{Symbol}       # of the body
 end
-_RwNotes() = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
+_RwNotes(params::Vector{Symbol}) = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
     Dict{Symbol,Vector{_RwShared}}(), _RwWrite[], Expr[], Tuple{Int,Expr}[], Tuple{Int,Vector{Int}}[],
-    Tuple{Expr,Symbol}[], Expr[], false)
+    Tuple{Expr,Symbol}[], Expr[], false, params)
 
 const _RW_UPDATES = Tuple(Symbol(op, "=") for op in
     ("+", "-", "*", "/", "//", "\\", "^", "÷", "%", "&", "|", "⊻", "<<", ">>", ">>>"))
@@ -227,15 +228,14 @@ end
 # `x[2:3]` and `x[:, 1]`, an array whatever the entries of `x` are.
 _rw_slices(ex) =
     _any_of(i -> i === :(:) || Meta.isexpr(i, :call) && _called_name(i.args[1]) === :(:), @view ex.args[2:end])
-# Whether `name` is an array wherever the body gives it a value. What a parameter
-# holds is not known: another statement can give it a dotted call that is not
-# computed yet.
+# Whether `name` holds an array whenever it is read. What a parameter holds at
+# first is not known, whatever the body assigns to it later: another statement
+# can give it a dotted call that is not computed yet.
 function _rw_is_array(n::_RwNotes, name::Symbol, seen::Vector{Symbol} = Symbol[])
     name in seen && return true
     push!(seen, name)
     made = get(n.made, name, _RwMade[])
-    isempty(made) && return _rw_known(n, name) isa AbstractArray
-    _all_of(m -> m.kind != _RW_GIVEN && _all_of(c -> _rw_is_array(n, c, seen), m.copied), made)
+    !isempty(made) && !(name in n.params) && _all_of(m -> m.kind != _RW_GIVEN && _all_of(c -> _rw_is_array(n, c, seen), m.copied), made)
 end
 # The type that `x` names (`Vector` for `Vector{T}`), or `nothing`.
 function _rw_named_type(n::_RwNotes, x)
@@ -572,7 +572,7 @@ names that a function of the body may assign at any time, and into
 """
 function _rw_find_writes!(writes, body, params::Vector{Symbol})
     _rw_may_write(body) || return
-    n = _RwNotes()
+    n = _RwNotes(params)
     union!(n.bound, params, keys(_rw_count!(Dict{Symbol,Int}(), body)))
     _rw_note!(n, body, _RW_HELD)
     put(ex, name) = (push!(get!(() -> Symbol[], writes.found, ex)::Vector{Symbol}, name); nothing)

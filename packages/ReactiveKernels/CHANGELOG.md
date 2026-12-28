@@ -34,7 +34,9 @@ are recorded in the git history only.
   `let` binds and its body changes. It held as well where a call gave the array itself: `identity.(Ref(x))`,
   or a `sort` or `vcat` that a package defines so for its own array type. Each now has Julia's value.
   `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
-  After such a write, and in a loop that holds one, the value is computed as written.
+  After such a write, and in a loop that holds one, the value is computed as written. That can cost a finite
+  number: with `a = q[1] - 800; e = exp(a); y = copy(q); y[1] = 3`, `log(e)` was `a` and is `-Inf` now, as in
+  Julia. The same with `y = zeros(2)` stays `a`: that array is surely new, and `copy(q)` of an input is not.
   A write by a function without `!` in its name is still not seen: such a function
   [must not write](../../docs/src/inputs.md) into its arguments.
 

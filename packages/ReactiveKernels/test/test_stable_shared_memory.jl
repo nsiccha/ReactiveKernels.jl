@@ -587,12 +587,21 @@ end
 
 @testset "a parameter that holds a dotted call that is not computed yet" begin
     # Another statement gave `d` its value: both copies are the array that `d` holds.
-    body = _block(:(x = copy(d)), :(e = exp.(x)), :(y = copy(d)), :(y[1] = 3.0), FIN)
+    copies = [:(x = copy(d)), :(e = exp.(x)), :(y = copy(d)), :(y[1] = 3.0)]
     given(q) = Base.broadcasted(identity, Ref(2 .* q))
-    lazy = RK._stable_lazy(RK._stable_view(deepcopy(body), [:d], @__MODULE__))
-    rewritten = RK._stable_rewrites(Expr(:->, Expr(:tuple, :d), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy)), ())
-    @test Base.invokelatest(Core.eval(@__MODULE__, rewritten), given(Q)) ≈ -1.0 rtol = 1e-14
-    @test Base.invokelatest(Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, :d), body)), given(Q)) ≈ -1.0 rtol = 1e-14
+    for (name, body) in (
+            "both copies" => _block(copies, FIN),
+            "an arm that does not run assigns the name" => _block(:(if length(d) > 1; d = zeros(2); end), copies, FIN),
+            "the name is assigned later" => _block(copies, :(d = zeros(2)), :(sum(log.(e)) + sum(d))),
+            "a `let` before has a name like it" => _block(:(let d = zeros(2); d[1] = 0.0; end), copies, FIN))
+        @testset "$name" begin
+            lazy = RK._stable_lazy(RK._stable_view(deepcopy(body), [:d], @__MODULE__))
+            rewritten = RK._stable_rewrites(Expr(:->, Expr(:tuple, :d), lazy), ())
+            for program in (rewritten, Expr(:->, Expr(:tuple, :d), body))
+                @test Base.invokelatest(Core.eval(@__MODULE__, program), given(Q)) ≈ -1.0 rtol = 1e-14
+            end
+        end
+    end
 end
 
 @testset "a parameter that is named as a function of Julia" begin
