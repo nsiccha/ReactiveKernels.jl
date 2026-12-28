@@ -12,8 +12,7 @@
   `DimensionMismatch`, as Julia throws one. Rows of ragged data count by their own lengths.
   `A[:, 2] = 1.0`, for which Julia throws an `ArgumentError`, is refused; `A[:, 2] .= 1.0` works.
 - `jax_source` modules take the stores Julia takes: a vector into several columns (`A[:, 1:2] = x`),
-  a matrix into a row, a column or a vector, `A[mask] = x`, and `A[1:n, 1] = y[1:n]` of a ragged row
-  `y`. JAX stopped with an error about shapes.
+  a matrix into a row, a column or a vector, and `A[mask] = x`. JAX stopped with an error about shapes.
 - **Fixed:** a `jax_source` module gave a `NaN` gradient, without an error, or stopped, where a
   function is applied to a vector with no entries and has no value or slope at the number that
   fills its storage. This affected `map(p -> sqrt(x * p), y)` and `[x * log(p) for p in y]` where a
