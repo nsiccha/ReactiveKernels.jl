@@ -173,15 +173,20 @@ function versions()
     union!(found, (v.specTypes for m in methods(task_local_storage) for v in Base.specializations(m)))
 end
 
+# `versions` reads the method tables of Julia 1.10, as `test_symbol_invalidation.jl` does.
+const COUNTED = VERSION < v"1.11-"
+
 @testset "a further kernel compiles nothing of the printer" begin
     @testset "$form" for (form, translate) in FORMS
         text = translate(:first).text
         translate(:second)
-        before = versions()
-        # The list sees the printer: the two kernels before went through this function.
-        @test any(v -> v <: Tuple{typeof(ReactiveKernelsJAX._jax_emit!),Vararg}, before)
+        before = COUNTED ? versions() : Set{Any}()
         further = translate(:third).text
-        @test setdiff(versions(), before) == Set{Any}()
+        if COUNTED
+            # The list sees the printer: the two kernels before went through this function.
+            @test any(v -> v <: Tuple{typeof(ReactiveKernelsJAX._jax_emit!),Vararg}, before)
+            @test setdiff(versions(), before) == Set{Any}()
+        end
         @test replace(further, "third" => "first") == replace(text, "third" => "first")
     end
 end
