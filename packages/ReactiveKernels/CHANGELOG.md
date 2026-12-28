@@ -82,6 +82,9 @@ are recorded in the git history only.
   refused that method. The values were right.
 - Another package's `similar` for its own element type no longer makes Julia discard compiled code of
   sums over plates and of methods, which it then compiled again.
+- Loading DataStructures no longer makes Julia discard compiled code of the preparation with bound
+  data and of gradients, which it then compiled again. This was so since repeated data rows are
+  prepared once.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.12.
 
