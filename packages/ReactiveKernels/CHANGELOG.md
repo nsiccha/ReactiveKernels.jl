@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.415
+
+- **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
+  number for the same call. With `g(z, ::Int) = z` and `g(z, ::Float64) = 2z`, the sum of
+  `g(y, 1) * g(y, 1.0) - log(b)` over `[1.0, 3.0]` was 8.61 at `b = 2` where Julia gives 18.61. It now
+  has Julia's value. Kernels with bound data were right.
+
 ## 0.2.414
 
 - **Fixed:** a gradient written into the caller's array could overwrite other memory.

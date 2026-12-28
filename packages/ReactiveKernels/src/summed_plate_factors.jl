@@ -215,7 +215,7 @@ function _spf_add(x::_SPFTerm, y::_SPFTerm, orig, ctx)
     met = x.a === nothing && y.a === nothing ? 0 : max(x.met, y.met, entry)
     _spf_isshared(x) && return _SPFTerm(_spf_add(x.a, y.a), y.c, y.t, orig, entry, met)
     _spf_isshared(y) && return _SPFTerm(_spf_add(x.a, y.a), x.c, x.t, orig, entry, met)
-    _same_source(x.c, y.c) && return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig, entry, met)
+    _exact_equal(x.c, y.c) && return _SPFTerm(_spf_add(x.a, y.a), x.c, _spf_call(:+, x.t, y.t), orig, entry, met)
     x.c === nothing && y.c == -1 &&
         return _SPFTerm(_spf_add(x.a, y.a), nothing, _spf_call(:-, x.t, y.t), orig, entry, met)
     # Two parts with different factors have no one factor to take out: each
@@ -233,12 +233,7 @@ end
 # finite. A literal factor stays as written.
 function _spf_folded!(ctx::_SPFCtx, c)
     _spf_reads_value(c) || return c
-    # A factor is an expression or a name. A name is found by identity: the
-    # closure knows the type of the factor it holds, and `==` between an
-    # untyped entry and a Symbol is a call that a method for any new type
-    # invalidates (construction_iteration.jl).
-    k = c isa Symbol ? findfirst(p -> first(p) === c, ctx.factors) :
-        findfirst(p -> first(p) == c, ctx.factors)
+    k = findfirst(p -> _exact_equal(first(p), c), ctx.factors)
     k === nothing || return last(ctx.factors[k])
     name = Symbol(ctx.prefix, "_factor_", length(ctx.factors) + 1)
     push!(ctx.factors, c => name)
@@ -509,13 +504,13 @@ Base.@nospecializeinfer function _spf_branch_args!(
         # and the factored loop reads the recipe's source, so the arguments
         # come from the other parts; one read only inside such an arm leaves
         # its position unassigned, and the statement is then read as written.
-        field !== :condition && !(Meta.isexpr(x, :call) && x.args[1] == callee) && continue
+        field !== :condition && !(Meta.isexpr(x, :call) && _exact_equal(x.args[1], callee)) && continue
         Meta.isexpr(x, :call) && length(x.args) == length(indices) + 1 &&
-            x.args[1] == callee || return false
+            _exact_equal(x.args[1], callee) || return false
         for (i, a) in _zip(indices, @view x.args[2:end])
             p = positions[i]
             if isassigned(args, p)
-                args[p] == a || return false
+                _exact_equal(args[p], a) || return false
             else
                 args[p] = a
             end
@@ -613,7 +608,7 @@ function _spf_read!(call::Expr, env, ctx::_SPFCtx)
         a isa Symbol && !(a in ctx.percell) && !haskey(env, a) && continue
         throw(_SPFAbort())
     end
-    k = findfirst(r -> first(r) == call, ctx.reads)
+    k = findfirst(r -> _exact_equal(first(r), call), ctx.reads)
     k === nothing || return last(ctx.reads[k])
     name = Symbol(ctx.prefix, "_read_", length(ctx.reads) + 1)
     push!(ctx.reads, call => name)
@@ -644,7 +639,7 @@ function _spf_product_term(f, terms::Vector{_SPFTerm}, ctx::_SPFCtx)
     shared = Any[terms[i].orig for i in positions]
     push!(ctx.atoms, Expr(:call, condition, shared...) => true)
     call = Expr(:call, part, shared...)
-    k = findfirst(p -> first(p) == call, ctx.parts)
+    k = findfirst(p -> _exact_equal(first(p), call), ctx.parts)
     name = k === nothing ? Symbol(ctx.prefix, "_part_", length(ctx.parts) + 1) : last(ctx.parts[k])
     k === nothing && push!(ctx.parts, call => name)
     term = _spf_times(name, x, _spf_call(:*, x.orig, name))
@@ -782,7 +777,7 @@ function _spf_note_moved!(ctx::_SPFCtx, term::_SPFTerm, terms::Vector{_SPFTerm})
 end
 # The calls in a per-cell part that no operand's part holds already.
 function _spf_formed!(out::Vector{Any}, t, terms::Vector{_SPFTerm})
-    Meta.isexpr(t, :call) && !_any_of(x -> x.t == t, terms) || return out
+    Meta.isexpr(t, :call) && !_any_of(x -> _exact_equal(x.t, t), terms) || return out
     push!(out, t)
     foreach(a -> _spf_formed!(out, a, terms), @view t.args[2:end])
     out
@@ -825,7 +820,7 @@ function _spf_question(ctx::_SPFCtx, value, result::_SPFTerm, kept)
         push!(before, name => rhs)
     end
     append!(before, kept)
-    map((unique(operations), unique(leaving))) do asked
+    map((_exact_unique(operations), _exact_unique(leaving))) do asked
         needed = Set{Symbol}()
         foreach(x -> _spf_names!(needed, x), asked)
         body = Any[Expr(:tuple, asked...)]
@@ -885,8 +880,7 @@ function _spf_common_factors(fx::Vector{Any}, fy::Vector{Any})
     rem_x = Any[]
     used = falses(length(fy))
     for a in fx
-        j = a isa Symbol ? findfirst(i -> !used[i] && fy[i] === a, eachindex(fy)) :
-            findfirst(i -> !used[i] && fy[i] == a, eachindex(fy))
+        j = findfirst(i -> !used[i] && _exact_equal(fy[i], a), eachindex(fy))
         if j === nothing
             push!(rem_x, a)
         else
@@ -902,7 +896,7 @@ end
 # `-0.5 * z * z`, `(-0.5 * z) * z`, `(-z) * z`, etc.) as a square.
 function _spf_square_product(terms::Vector{_SPFTerm}, cells::Vector{Int}, orig)
     x, y = terms[cells[1]], terms[cells[2]]
-    same_base = x.t isa Symbol ? x.t === y.t : x.t == y.t
+    same_base = _exact_equal(x.t, y.t)
     x.a === nothing && y.a === nothing && same_base || return nothing
     fx, fy = Any[], Any[]
     neg = xor(_spf_mul_factors!(fx, x.c), _spf_mul_factors!(fy, y.c))
@@ -1016,7 +1010,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     isempty(ctx.atoms) && !_spf_reads_value(a) && !_spf_reads_value(c) && return nothing
     # The statements the per-cell part and the cells' own conditions read, in
     # their order.
-    held = unique(ctx.held)
+    held = _exact_unique(ctx.held)
     needed = union!(_spf_names!(Set{Symbol}(), t), unused)
     foreach(condition -> _spf_names!(needed, condition), held)
     # Julia runs every statement of a cell, and a statement may throw. One that
@@ -1052,7 +1046,9 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
                      Expr(:local, Expr(:(=), Symbol(name, :_value), call)),
                      Expr(:inbounds, :pop), Symbol(name, :_value)))
                 for (call, name) in ctx.reads if name in needed]
-    (; accumulator, a, c, t, atoms = unique(ctx.atoms), held, prefix = ctx.prefix,
+    # A condition of the cells and the answer it needs.
+    atoms = _exact_unique((p, q) -> last(p) === last(q) && _exact_equal(first(p), first(q)), ctx.atoms)
+    (; accumulator, a, c, t, atoms, held, prefix = ctx.prefix,
        question,
        parts = Any[Expr(:(=), name, call) for (call, name) in ctx.parts],
        factors,
@@ -1097,7 +1093,7 @@ function _spf_square_base(ex)
     elseif f === Base.literal_pow && length(ex.args) == 4 &&
             _rw_resolve(ex.args[2], @__MODULE__) === Base.:^ && _spf_val_int(ex.args[4]) === 2
         return ex.args[3]
-    elseif (f === Base.:* || f === _native_mul) && length(ex.args) == 3 && ex.args[2] == ex.args[3]
+    elseif (f === Base.:* || f === _native_mul) && length(ex.args) == 3 && _exact_equal(ex.args[2], ex.args[3])
         return ex.args[2]
     end
     nothing
@@ -1251,7 +1247,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
         t, c = _spf_scale(c, t), nothing
     end
     square = _spf_square_base(t) !== nothing
-    checks = runtime && !square ? unique(_spf_power_checks!(Any[], t, factor)) : Any[]
+    checks = runtime && !square ? _exact_unique(_spf_power_checks!(Any[], t, factor)) : Any[]
     # Whether a cell selected a shared value by its own condition
     # (`_spf_cell_selection`): each cell evaluates the condition, and the
     # factored total is kept only when none did. The flag is a `UInt8`: LLVM

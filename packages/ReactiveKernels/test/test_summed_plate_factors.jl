@@ -1702,4 +1702,30 @@ end
     end
 end
 
+# `==` takes `1` for `1.0` in two pieces of source, and `g` does not.
+g_type(z, ::Union{Int,Bool,Float32}) = z
+g_type(z, ::Float64) = 2z
+const TYPED_FORMS = ((:two_powers, :((yi^2 / b) * (yi^2.0 / b))), (:two_zeros, :((copysign(yi, 0.0) / b) * (copysign(yi, -0.0) / b))), (:one_call_twice, :((g_type(yi, 1.0) / b) * (g_type(yi, 1.0) / b))), (:beside_a_scale, :((g_type(yi, 1) / b) * (g_type(yi, 1.0) / b))), (:beside_a_term, :(g_type(yi, 1) * g_type(yi, 1.0) - log(b))), (:times_a_number, :(b * (g_type(yi, 1) * g_type(yi, 1.0)))),
+    (:a_bool, :((g_type(yi, true) / b) * (g_type(yi, 1.0) / b))), (:a_float32, :((g_type(yi, 0.5f0) / b) * (g_type(yi, 0.5) / b))), (:two_factors, :(yi * g_type(b, 1) + yi * yi * g_type(b, 1.0))),
+    (:two_guards, :(g_type(yi, 1) > 5 ? -Inf : g_type(yi, 1.0) > 5 ? -Inf : yi / b)), (:two_shared_guards, :(g_type(b, 1) > 3 ? -Inf : g_type(b, 1.0) > 3 ? 7.0 : yi / b)))
+for (name, cell) in TYPED_FORMS
+    @eval $(Symbol(:typed_cell_, name))(yi, b) = $cell
+    @eval @kernel $(Symbol(:typed_, name))(y::Vector{Float64}, b::Float64) = begin
+        rows = plate(y) do yi
+            $cell
+        end
+        total::Float64 = sum(rows)
+        return total
+    end
+end
+@testset "two calls that differ in the type of a literal: $name" for (name, _) in TYPED_FORMS
+    cell, spec, y = getglobal(@__MODULE__, Symbol(:typed_cell_, name)), getglobal(@__MODULE__, Symbol(:typed_, name)), [1.0, 3.0]
+    for b in (0.7, 2.0)
+        @test prepare(spec)(y, b) ≈ sum(cell.(y, b)) rtol = 1e-15
+        @test prepare(spec; bound = (; y))(b) ≈ sum(cell.(y, b)) rtol = 1e-15
+    end
+    # Two calls that are the same are still one square.
+    name in (:one_call_twice, :beside_a_term, :two_shared_guards) && @test _factored(prepare(spec))
+end
+
 end
