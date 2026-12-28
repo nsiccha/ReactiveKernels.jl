@@ -2958,7 +2958,7 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     changed = false
     for (index, r) in enumerate(recipes)
         r === nothing && continue
-        trimmed = _plate_without_unread_operands(r)
+        trimmed = _plate_without_unread_operands(g, r)
         trimmed === nothing && continue
         recipes[index] = trimmed
         changed = true
@@ -2990,9 +2990,9 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputChe
     true
 end
 
-# Plate (or cell) recipe `r` without the shared operands its cell does
+# Plate (or cell) recipe `r` of `g` without the shared operands its cell does
 # not read, or `nothing` when it reads them all.
-function _plate_without_unread_operands(r::Recipe)
+function _plate_without_unread_operands(g::Graph, r::Recipe)
     cell = r.op isa _AuthoredPlateCellLike
     op = cell ? r.op.plate : r.op
     op isa _AuthoredPlateLike || return nothing
@@ -3005,12 +3005,32 @@ function _plate_without_unread_operands(r::Recipe)
         push!(read, canon_id(ig, v.id))
     end
     atomic = _plate_atomic(op)
+    inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
+    # So do the cell's checks: without one of its arguments a check would leave
+    # the cell, with what it asks of the others (todo `1wsebma`). An operand
+    # whose type `g` proves passes: no check has to read it.
+    operands = Dict{ValueId,Value}()
+    for position in atomic
+        cid = canon_id(ig, inner.have[position::Int].id)
+        cid in read || (operands[cid] = inputs[position::Int])
+    end
+    isempty(operands) && return nothing
+    passes(a, T) = a isa Value && (operand = get(operands, canon_id(ig, a.id), nothing);
+                                   operand !== nothing && _kernel_source_proves(g, operand, T))
+    for c in inner.checks
+        types = _authored_check(c.f) ? _plate_check_signature(c.f) : ()
+        for (i, a) in enumerate(c.args)
+            a isa Value && !(length(types) == length(c.args) && passes(a, types[i])) &&
+                push!(read, canon_id(ig, a.id))
+        end
+    end
     unread = Set{Int}()
     for position in atomic
         canon_id(ig, inner.have[position::Int].id) in read || push!(unread, position::Int)
     end
     isempty(unread) && return nothing
-    inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
+    ig = _graph_without_check_arguments(ig, Set{ValueId}(
+        cid for cid in keys(operands) if !(cid in read)))
     kept = Int[]
     for position in 1:length(inputs)::Int
         position in unread || push!(kept, position)
@@ -3021,7 +3041,7 @@ function _plate_without_unread_operands(r::Recipe)
         push!(checks, _moved_positions(moved, group))
     end
     draft = _AuthoredPlateDraft{_moved_positions(moved, atomic)}(
-        _partial_subplan(inner, inner.have[kept], inner.want, collect(inner.recipes)),
+        _partial_subplan(ig, inner.have[kept], inner.want, collect(inner.recipes)),
         body.lowered_recipes, Tuple(checks))
     cell || return Recipe(r.id, _slice(inputs, kept), r.outputs, draft, r.cost, nothing,
                           r.effectful, r.source)
@@ -3029,6 +3049,29 @@ function _plate_without_unread_operands(r::Recipe)
            _AuthoredPlateCellDraft(draft, r.op.locality, r.op.rows, r.op.partitioned,
                                    r.op.plan, r.op.plan_constant),
            r.cost, nothing, r.effectful, r.source)
+end
+
+# `g`, where the check of a call asks nothing of the arguments in `dropped`,
+# canonical ids. A check of such arguments alone keeps them: a plan without them
+# leaves it out.
+function _graph_without_check_arguments(g::Graph, dropped::Set{ValueId})
+    checks = copy(g.checks)
+    changed = false
+    for (index, c) in enumerate(checks)
+        types = _call_check_types(c)
+        types === nothing && continue
+        kept = Int[i for (i, a) in enumerate(c.args)
+                   if !(a isa Value && canon_id(g, a.id) in dropped)]
+        (isempty(kept) || length(kept) == length(c.args)) && continue
+        names = typeof(c.f).parameters[2]::Tuple
+        f = _AuthoredCallCheck{Core.apply_type(Tuple, Any[types[i] for i in kept]...),
+                               Tuple(Any[names[i] for i in kept])}(c.f.body)
+        checks[index] = InputCheck(c.input, f, Tuple(Any[c.args[i] for i in kept]))
+        changed = true
+    end
+    changed || return g
+    Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
+          g.version, nothing, checks)
 end
 
 # Whether a plate several cells read (`consumers`, cell recipes) is left for the

@@ -125,17 +125,16 @@ end
 
 @testset "a cell checks a call's arguments beside one that nothing reads" begin
     for kernel in (cells_beside, cells_after)
-        # A cell gives up the argument that nothing reads, and the check of both with it:
-        # the sum of two `Int`s overflows.
-        @test_broken raises_method_error(() -> prepare(kernel)(u, [2^62, 1]))
-        @test_broken raises_method_error(() -> prepare(kernel; bound = (; u))([2^62, 1]))
+        # An unchecked call gives a wrong number: the sum of two `Int`s overflows.
+        @test_throws MethodError prepare(kernel)(u, [2^62, 1])
+        @test_throws MethodError prepare(kernel; bound = (; u))([2^62, 1])
         @test prepare(kernel)(u, [1.5, 2.0]) == [3.0, 4.0]
         # An empty plate calls nothing.
         @test isempty(prepare(kernel)(u, Int[]))
     end
     # The declared type of `u` proves its part of the check. The rest reads bound data alone.
     for kernel in (cells_beside, cells_after)
-        @test_broken raises_method_error(() -> prepare(kernel; bound = (; ks = [2^62, 1]))(u))
+        @test_throws MethodError prepare(kernel; bound = (; ks = [2^62, 1]))(u)
         @test prepare(kernel; bound = (; ks = [1.5, 2.0]))(u) == [3.0, 4.0]
     end
     # Where the check still reads an open argument and preparation computes the cells, it does
@@ -143,7 +142,7 @@ end
     @test_broken raises_method_error(() -> prepare(cells_open; bound = (; ks = [2^62, 1]))(u))
     # The argument that nothing reads is checked itself.
     for kernel in (cells_view, cells_summed)
-        @test_broken raises_method_error(() -> prepare(kernel)(u, [1.5, 2.0]))
+        @test_throws MethodError prepare(kernel)(u, [1.5, 2.0])
     end
 end
 
@@ -163,12 +162,59 @@ end
         k = prepare(kernel)
         made[] = 0
         @test k(u, [1.5, 2.0]) == [3.0, 4.0]
-        # Without its check, the argument that nothing reads is not computed.
-        runs == 0 ? (@test made[] == 0) : (@test_broken made[] == runs)
+        @test made[] == runs
         # The other argument is still checked.
-        @test_broken raises_method_error(() -> k(u, [2^62, 1]))
+        @test_throws MethodError k(u, [2^62, 1])
     end
-    @test_broken raises_method_error(() -> prepare(cells_made_untyped)(1:4, [1.5]))
+    @test_throws MethodError prepare(cells_made_untyped)(1:4, [1.5])
+end
+
+# An array whose `copy` is the array itself. A cell that takes one for a `Vector` writes into
+# the caller's array.
+struct NoCopy <: AbstractVector{Float64}
+    x::V
+end
+Base.size(a::NoCopy) = size(a.x)
+Base.getindex(a::NoCopy, i::Int) = a.x[i]
+Base.setindex!(a::NoCopy, value, i::Int) = (a.x[i] = value)
+Base.copy(a::NoCopy) = a
+@kernel sum_beside_copy(u::V, a::V) = begin
+    r = begin
+        c = copy(a)
+        c[1] = 7.0
+        sum(a)
+    end
+end
+@kernel sums_beside(u::V, xs) = begin
+    out = plate(xs, Ref(u)) do a, u; sum_beside_copy(u, a); end
+end
+@kernel sums_beside_open(u, xs) = begin
+    out = plate(xs, Ref(u)) do a, u; sum_beside_copy(u, a); end
+end
+refused(f) = try
+    f()
+    false
+catch e
+    e isa MethodError && e.f isa ReactiveKernels._AuthoredInputCheck
+end
+
+@testset "a cell checks an array before it writes into its copy" begin
+    ways(k, w, xs) = (() -> prepare(k)(w, xs), () -> prepare(k; bound = (; u = w))(xs),
+                      () -> prepare(k; bound = (; xs))(w), () -> prepare(k; bound = (; u = w, xs))())
+    w = [1.0]
+    for kernel in (sums_beside, sums_beside_open), way in 1:4
+        @test ways(kernel, w, [[2.0], [3.0]])[way]() == [2.0, 3.0]
+        @test isempty(ways(kernel, w, NoCopy[])[way]())
+        xs = [NoCopy([2.0])]
+        if kernel === sums_beside_open && way == 3
+            # The check still reads `u`, and preparation computes the cells (todo `0gyg370`).
+            @test_broken refused(ways(kernel, w, xs)[way])
+            @test_broken xs[1].x == [2.0]
+        else
+            @test refused(ways(kernel, w, xs)[way])
+            @test xs[1].x == [2.0]
+        end
+    end
 end
 
 # A law of a mean or of its logarithm, and one around it that calls it either way. Each call
