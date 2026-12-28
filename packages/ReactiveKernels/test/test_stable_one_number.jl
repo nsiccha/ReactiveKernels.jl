@@ -194,29 +194,86 @@ end
     @test prepare(son_log_add)(900.0, [900.0, 0.0]) ≈ [900 + log(2), 900.0]
 end
 
-# The program that a source-reading backend translates (`jax_source`) runs in Julia too.
-function son_translated(body, names...)
-    ex = Meta.parse(body)
-    lazy = RK._stable_lazy(RK._stable_view(ex, Symbol[names...], @__MODULE__))
-    program = Expr(:->, Expr(:tuple, names...), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
-    stable = RK._stable_rewrites(program, (); parts = false, asks = true)
-    @test stable != program
-    f = Core.eval(@__MODULE__, stable)
-    (args...) -> Base.invokelatest(f, args...)
+@kernel son_matrix_products(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    quotient = B ./ exp(A * B)
+    both = log.(exp(A * B) .+ exp.(B))
+    inverse = inv.(1.0 .* exp(A * B))
+    total = sum(B ./ exp(A * B))
+    return quotient, both, inverse, total
 end
-@testset "the program for a printer: $body" for body in (
-        "B ./ exp(A)", "begin; E = exp(A); B ./ E; end", "B ./ (1.0 * exp(A))", "B ./ (exp(A) .* 1.0)",
-        "inv.(exp(A))", "inv.(1.0 .* exp(A))", "log.(exp(A))", "log.(1.0 .* exp(A))", "log1p.(exp(A))",
-        "log.(1 .+ exp(A))", "log.(exp(A) .+ exp.(B))", "exp(A) .- 1", "1 .- exp(A)", "sqrt.(exp(A))", "exp(A) .^ -1")
+@testset "a matrix product in the exponential" begin
     A, B = [0.1 0.2; 0.3 -0.1], [1.0 2.0; 3.0 4.0]
-    as_written = Core.eval(@__MODULE__, Expr(:->, Expr(:tuple, :A, :B), Meta.parse(body)))
-    @test son_translated(body, :A, :B)(A, B) ≈ Base.invokelatest(as_written, A, B) rtol = 1e-13
+    e = exp(A * B)
+    for k in (prepare(son_matrix_products), prepare_nonallocating(son_matrix_products, A, B))
+        for (have, want) in zip(k(A, B), (B ./ e, log.(e .+ exp.(B)), inv.(e), sum(B ./ e)))
+            @test have ≈ want rtol = 1e-13
+        end
+    end
 end
-@testset "the program for a printer, of one number: $body" for (body, value) in (
+# The program that a source-reading backend translates (`jax_source`) runs in Julia too:
+# with the types of its inputs, and where the backend does not know them. `js_source`
+# reads the native program (`parts = true`), but not the methods of its broadcasts.
+const SON_TYPES = Dict{Symbol,Any}(:A => Matrix{Float64}, :B => Matrix{Float64}, :s => Float64, :x => Vector{Float64},
+                                   :q => Vector{Float64}, :p => @NamedTuple{s::Float64})
+function son_program(body, names)
+    lazy = RK._stable_lazy(RK._stable_view(Meta.parse(body), names, @__MODULE__))
+    Expr(:->, Expr(:tuple, names...), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
+end
+son_run(program, args...) = Base.invokelatest(Core.eval(@__MODULE__, program), args...)
+son_stable(program; options...) = RK._stable_rewrites(program, (); options...)
+son_forms(program) = (son_stable(program),
+                      (son_stable(program; parts, asks) for parts in (true, false)
+                       for asks in (copy(SON_TYPES), Dict{Symbol,Any}()))...)
+son_log_square(p, z) = -p * log1p(z^2)
+son_log_square_at(l, p) = -p * log1pexp(2l)
+RK._rk_log_abs_form(::typeof(son_log_square)) = son_log_square_at
+RK._rk_log_abs_prepare(::typeof(son_log_square), ok, shift, p) = (; ok, shift, p)
+RK._rk_log_abs_apply(::typeof(son_log_square), part, x) = son_log_square_at(x + part.shift, part.p)
+@testset "a matrix, in the native program and a printer's: $body" for body in (
+        "B ./ exp(A)", "begin; E = exp(A); B ./ E; end", "B ./ exp(A * B)", "B ./ (1.0 * exp(A))", "B ./ (exp(A) .* 1.0)",
+        "inv.(exp(A))", "inv.(1.0 .* exp(A))", "log.(exp(A))", "log.(1.0 .* exp(A))", "log1p.(exp(A))",
+        "log.(1 .+ exp(A))", "log.(exp(A) .+ exp.(B))", "log.(exp(A * B) .+ exp.(B))", "exp(A) .- 1", "1 .- exp(A)",
+        "sqrt.(exp(A))", "exp(A) .^ -1", "son_log_square.(0.3, exp(A * B))")
+    A, B = [0.1 0.2; 0.3 -0.1], [1.0 2.0; 3.0 4.0]
+    program = son_program(body, [:A, :B])
+    for stable in son_forms(program)
+        @test stable != program
+        @test son_run(stable, A, B) ≈ son_run(program, A, B) rtol = 1e-13
+    end
+end
+# The operand of `exp` is computed once, and a name that the body binds again does
+# not keep the type of the input.
+@testset "one evaluation, and a name bound again: $body" for body in (
+        "begin; t = 0.0; y = B ./ exp(begin; t = t + 1.0; end); (y, t); end",
+        "begin; t = 0.0; y = B ./ exp(begin; t = t + 1.0; A * t; end); (y, t); end",
+        "begin; t = 0.0; y = inv.(1.0 .* exp(begin; t = t + 1.0; A * t; end)); (y, t); end",
+        "begin; t = 0.0; y = log.(exp(begin; t = t + 1.0; A * t; end) .+ exp.(B)); (y, t); end",
+        "begin; t = 0.0; y = son_log_square.(0.3, exp(begin; t = t + 1.0; A * t; end)); (y, t); end",
+        "begin; s = A; (B ./ exp(s), 1.0); end", "(let s = A; B ./ exp(s); end, 1.0)",
+        "begin; A = s; (B ./ exp(A), 1.0); end", "(let A = s; B ./ exp(A); end, 1.0)",
+        "begin; w = s; for i in 1:2; w = w * A; end; (B ./ exp(w), 1.0); end")
+    A, B = [0.1 0.2; 0.3 -0.1], [1.0 2.0; 3.0 4.0]
+    program = son_program(body, [:A, :B, :s])
+    y, t = son_run(program, A, B, 0.7)
+    for stable in son_forms(program)
+        value, count = son_run(stable, A, B, 0.7)
+        @test value ≈ y rtol = 1e-13
+        @test count == t
+    end
+end
+# Of a number, the program for a printer is the one without the question about
+# matrices, and the stable form holds where `exp(s)` is out of range.
+@testset "a number, in the native program and a printer's: $body" for (body, value) in (
         "x ./ exp(s)" => s -> exp(log(1e-300) - s), "x ./ (1.0 .* exp(s))" => s -> exp(log(1e-300) - s),
+        "x ./ exp(2s + 1)" => s -> exp(log(1e-300) - (2s + 1)), "x ./ exp(q[1])" => s -> exp(log(1e-300) - s),
+        "x ./ exp(p.s)" => s -> exp(log(1e-300) - s), "begin; w = 2s; x ./ exp(w + 1.0); end" => s -> exp(log(1e-300) - (2s + 1)),
         "x .* log.(exp(s))" => s -> 1e-300 * s, "begin; q = 1 .- logistic(s); x .* log.(q); end" => s -> 1e-300 * loglogistic(-s))
-    for s in (-800.0, 800.0)
-        @test only(son_translated(body, :s, :x)(s, [1e-300])) ≈ value(s) rtol = 1e-11
+    program = son_program(body, [:s, :x, :q, :p])
+    @test son_stable(program; parts = false, asks = copy(SON_TYPES)) == son_stable(program; parts = false)
+    body == "x ./ exp(s)" && @test son_stable(program; asks = copy(SON_TYPES)) == son_stable(program)
+    for s in (-800.0, -400.5, 800.0), stable in son_forms(program)
+        value(s) < Inf || continue
+        @test only(son_run(stable, s, [1e-300], [s, 1.0], (; s))) ≈ value(s) rtol = 1e-11
     end
 end
 end

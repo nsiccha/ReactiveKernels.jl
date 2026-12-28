@@ -546,7 +546,8 @@ struct _RwContext
                                 # `local` declarations, before rewriting; those that
                                 # can round their value (`rounding`), the names
                                 # defined as such a local so far (`rounded`), and
-                                # whether the program asks for matrices (`asks`)
+                                # whether the program asks for matrices, or the types
+                                # of its names (`asks`)
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
@@ -1116,7 +1117,7 @@ _rw_emit(ctx::_RwContext, outer::_RwView, helper::Symbol, args...) = outer.broad
 function _rw_emit_of(ctx::_RwContext, outer::_RwView, inner::_RwView, helper::Symbol,
                      before, x, after; f = _rw_ref(inner.f), g = _rw_callable_ref(outer.f), authored = after)
     ctx.parts && outer.broadcast && !inner.broadcast && g !== nothing ||
-        return _rw_emit(ctx, outer, helper, before..., _rw_term(ctx, outer, (inner, x); f)..., after...)
+        return _rw_emit_terms(ctx, outer, helper, before, ((inner.broadcast, f, x),), after)
     Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
          Expr(:call, GlobalRef(@__MODULE__, :_rw_once), _rw_helper(helper), g,
               Expr(:tuple, before...), f, _rw_fresh(ctx, x), Expr(:tuple, after...),
@@ -1131,7 +1132,7 @@ end
 # through the helper with `identity` for `f`.
 function _rw_emit_around(ctx::_RwContext, outer::_RwView, dotted::Bool, helper::Symbol, before, f, x)
     ctx.parts && outer.broadcast && !dotted ||
-        return _rw_emit(ctx, outer, helper, before..., _rw_term(ctx, outer, dotted, f, x)...)
+        return _rw_emit_terms(ctx, outer, helper, before, ((dotted, f, x),), ())
     Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
          Expr(:call, GlobalRef(@__MODULE__, :_rw_once_around), _rw_helper(helper),
               Expr(:tuple, before...), f, _rw_fresh(ctx, x)))
@@ -1144,14 +1145,39 @@ _rw_emit_around(ctx::_RwContext, outer::_RwView, helper::Symbol, before, (inner,
 # The function and the operand of a helper that reads `f(x)`, which are
 # `(identity, f(x))` for a matrix function: of one of two terms (`exp(s) .+ exp.(x)`),
 # and of every undotted `f(x)` in a program that a source-reading backend translates.
-# Such a backend translates the method that the type of `x` selects.
+# Native preparation asks by the type of `x`, which it computes once (`_rw_twice`).
+# Such a backend knows the types of the program's names (`ctx.program.asks`). A name
+# whose type it does not know is asked about by a helper, whose method it selects. So
+# is a sum or product of names, their entries and fields, which is written twice then.
+# Any other operand is read as authored.
 function _rw_term(ctx::_RwContext, outer::_RwView, dotted::Bool, f, x)
-    ctx.program.asks && outer.broadcast && !dotted || return (f, x)
-    parts = ctx.parts ? (:_rw_term_function, :_rw_term_operand) : (:_rk_term_function, :_rk_term_operand)
-    map(part -> Expr(:call, _rw_helper(part), f, _rw_fresh(ctx, x)), parts)
+    asks = ctx.program.asks
+    asks !== false && outer.broadcast && !dotted || return (f, x)
+    ctx.parts && return _rw_asked(:_rw_term_function, :_rw_term_operand, f, _rw_twice(ctx, x))
+    number = asks isa Dict{Symbol,Any} ? _rw_number(x, asks) : nothing
+    number === true && return (f, x)
+    number === nothing && (_rw_site_operand(x) || _rw_plain_arithmetic(x)) ||
+        return (GlobalRef(Base, :identity), Expr(:call, f, _rw_fresh(ctx, x)))
+    _rw_asked(:_rk_term_function, :_rk_term_operand, f, (_rw_fresh(ctx, x), _rw_fresh(ctx, x)))
 end
-_rw_term(ctx::_RwContext, outer::_RwView, hit::Tuple; f = _rw_ref(hit[1].f)) =
-    _rw_term(ctx, outer, hit[1].broadcast, f, hit[2])
+_rw_asked(g::Symbol, h::Symbol, f, (x, again)) =
+    (Expr(:call, _rw_helper(g), f, x), Expr(:call, _rw_helper(h), f, again))
+# `x` as the first and as a later operand of one call: a local of its own holds a value
+# that is computed.
+function _rw_twice(ctx::_RwContext, x)
+    _rw_site_operand(x) && return (_rw_fresh(ctx, x), _rw_fresh(ctx, x))
+    name = Symbol("#stable_term#", ctx.reads[] += 1)
+    (Expr(:block, Expr(:local, Expr(:(=), name, x)), name), name)
+end
+function _rw_plain_arithmetic(x)
+    x isa Union{Number,Symbol} && return true
+    x isa Expr && length(x.args) >= 2 || return false
+    x.head === :. && return _rw_plain_arithmetic(x.args[1]) && x.args[2] isa QuoteNode
+    x.head === :ref && return _all_of(_rw_plain_arithmetic, x.args)
+    x.head === :call || return false
+    f = _rw_resolve(x.args[1], @__MODULE__)
+    (f === (+) || f === (-) || f === (*)) && _all_of(_rw_plain_arithmetic, x.args[2:end])
+end
 @inline _rw_term_function(f, x::Number) = _RwFn(f)
 @inline _rw_term_function(f, x) = _RwFn(identity)
 @inline _rw_term_operand(f, x::Number) = x
@@ -1160,6 +1186,101 @@ _rw_term(ctx::_RwContext, outer::_RwView, hit::Tuple; f = _rw_ref(hit[1].f)) =
 @_record_source @inline _rk_term_function(f, x::Number) = f
 @_record_source @inline _rk_term_operand(f, x) = f(x)
 @_record_source @inline _rk_term_operand(f, x::Number) = x
+# The rewritten call of a helper that reads such terms, each given as `(dotted, f, x)`,
+# between the operands `before` and `after`.
+function _rw_emit_terms(ctx::_RwContext, outer::_RwView, helper::Symbol, before, terms, after)
+    operands = Any[before...]
+    for (dotted, f, x) in terms
+        append!(operands, _rw_term(ctx, outer, dotted, f, x))
+    end
+    _rw_emit(ctx, outer, helper, operands..., after...)
+end
+_rw_term_of((inner, x)) = (inner.broadcast, _rw_ref(inner.f), x)
+
+# Whether `x` is a number by the types of the names it reads, or `nothing` where
+# they do not tell.
+function _rw_number(x, types::Dict{Symbol,Any})
+    T = _rw_type(x, types)
+    T === nothing ? nothing : T <: Number ? true : typeintersect(T, Number) === Union{} ? false : nothing
+end
+# The type of `x`, or `nothing` where it is not known.
+function _rw_type(x, types::Dict{Symbol,Any})
+    x isa Symbol && return _rw_known(get(types, x, nothing))
+    x isa QuoteNode && return Core.Typeof(x.value)
+    x isa GlobalRef &&
+        return isdefined(x.mod, x.name) && isconst(x.mod, x.name) ? Core.Typeof(getfield(x.mod, x.name)) : nothing
+    x isa Expr || return Core.Typeof(x)
+    if x.head === :(=) && length(x.args) == 2 || x.head === :block && !isempty(x.args)
+        return _rw_type(last(x.args), types)
+    elseif x.head === :for
+        # What a loop's variable takes from `x` (`_rw_plain_writes!`).
+        T = _rw_type(only(x.args), types)
+        return T === nothing ? nothing : _rw_known(eltype(T))
+    elseif x.head === :call
+        f, operands = _rw_resolve(x.args[1], @__MODULE__), x.args[2:end]
+    elseif x.head === :ref
+        f, operands = getindex, x.args
+    elseif x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode
+        T, name = _rw_type(x.args[1], types), x.args[2].value
+        return T !== nothing && isconcretetype(T) && name isa Symbol && hasfield(T, name) ? _rw_known(fieldtype(T, name)) : nothing
+    else
+        return nothing
+    end
+    f isa Union{Function,Type} || return nothing
+    inputs = Any[_rw_type(a, types) for a in operands]
+    _any_of(T -> T === nothing, inputs) ? nothing : _rw_known(_inferred_recipe_type(f, inputs))
+end
+_rw_known(T) = T isa Type && T !== Union{} ? T : nothing
+# The types of the names that `body` reads and assigns: `types` holds its inputs'.
+# A name of its own has the type of everything it is assigned, and a loop's variable
+# that of the entries. One that a closure or a destructuring binds, or that is written
+# in place, has none.
+function _rw_name_types(body, types::Dict{Symbol,Any})
+    counts, writes = _rw_count!(Dict{Symbol,Int}(), body), Pair{Symbol,Any}[]
+    _rw_plain_writes!(writes, body)
+    plain = Dict{Symbol,Int}()
+    for (name, value) in writes
+        # `_rw_count!` counts a loop's variable twice.
+        plain[name] = get(plain, name, 0) + (Meta.isexpr(value, :for) ? 2 : 1)
+    end
+    open = Set{Symbol}(name for (name, n) in plain if n == counts[name])
+    known = copy(types)
+    foreach(name -> name in open || delete!(known, name), keys(counts))
+    # Each name first has the type of an assignment whose operands are known, then
+    # that of all of them. A name that any of them leaves unknown is unknown.
+    for _ in 1:length(writes), (name, value) in writes
+        name in open && !haskey(known, name) || continue
+        T = _rw_type(value, known)
+        T === nothing || (known[name] = T)
+    end
+    changed = true
+    while changed
+        changed = false
+        for (name, value) in writes
+            name in open && haskey(known, name) || continue
+            T = _rw_type(value, known)
+            T !== nothing && T <: known[name] && continue
+            delete!(known, name)
+            delete!(open, name)
+            changed = true
+        end
+    end
+    known
+end
+function _rw_plain_writes!(writes, ex)
+    ex isa Expr && !(ex.head in _RW_OPAQUE) && !(ex.head in _RW_CLOSURES) || return writes
+    if ex.head === :for
+        spec = ex.args[1]
+        for s in (Meta.isexpr(spec, :block) ? spec.args : Any[spec])
+            Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol && push!(writes, s.args[1] => Expr(:for, s.args[2]))
+        end
+        return _rw_plain_writes!(writes, ex.args[2])
+    end
+    ex.head === :(=) && ex.args[1] isa Symbol && push!(writes, ex.args[1] => ex.args[2])
+    foreach(a -> _rw_plain_writes!(writes, a), ex.args)
+    writes
+end
+
 # A function operand (`_rw_ref`) of a dotted helper call as an immutable `_RwFn`.
 _rw_dotted_operand(a) = a isa GlobalRef && _rw_resolve(a, @__MODULE__) isa Function ?
     Expr(:call, GlobalRef(@__MODULE__, :_RwFn), a) : a
@@ -1241,8 +1362,7 @@ function _rw_rule_log(outer::_RwView, ctx, env)
         hq = _rw_unary(q, ctx, env, outer, _rw_is_exp)
         if hp !== nothing && hq !== nothing && _rw_movable(hp[2], def, ctx, env) &&
            _rw_movable(hq[2], def, ctx, env)
-            return _rw_emit(ctx, outer, :_rk_log_add_of, _rw_term(ctx, outer, hp)...,
-                            _rw_term(ctx, outer, hq)...)
+            return _rw_emit_terms(ctx, outer, :_rk_log_add_of, (), (_rw_term_of(hp), _rw_term_of(hq)), ())
         end
         # log(1 + exp(x)), log(1 + y)
         c, y = _rw_one(p) ? (p, q) : _rw_one(q) ? (q, p) : (nothing, nothing)
@@ -1444,17 +1564,37 @@ end
 # one more operand of the broadcast, computed once. The operands are written in
 # that part again where that repeats no work; the value of any other exponent
 # (`exp(q[2])`, `exp(dot(a, b))`) goes to `_rw_shared`, which reads it twice.
+# A backend with broadcasts of its own reads no method of `_native_broadcasted` for a
+# matrix `x`: where its types (`asks`) do not make `x` a number, the operands ask, as
+# those of `_rw_term` do.
 function _rw_shared_emit(ctx::_RwContext, env, outer::_RwView, helper::Symbol, part::Symbol, operands...)
     x = last(operands)
-    _rw_site_operand(x) || _rw_movable_arithmetic(x, ctx, env) ||
+    inline = _rw_site_operand(x) || _rw_movable_arithmetic(x, ctx, env)
+    types = ctx.program.asks
+    number = types isa Dict{Symbol,Any} && inline && _rw_number(x, types) === true
+    number && helper === :_rk_div_by_unit_half_of && (part = :_rk_unit_half_scale)
+    if types isa Dict{Symbol,Any} && !number
+        f, (first, again) = operands[end - 1], _rw_twice(ctx, x)
+        terms = _rw_asked(:_rw_term_function, :_rw_term_operand, f, (first, again))
+        once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn), Expr(:call, _rw_helper(part), operands[1:end - 1]..., again))
+        return _rw_emit(ctx, outer, helper, outer.args[1], operands[1:end - 2]..., terms..., once)
+    end
+    inline ||
         return Expr(:call, GlobalRef(@__MODULE__, :_rw_shared), _rw_helper(helper), _rw_helper(part),
                     _rw_fresh(ctx, outer.args[1]), operands...)
     once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn),
                 Expr(:call, _rw_helper(part), map(a -> _rw_fresh(ctx, a), operands)...))
     _rw_emit(ctx, outer, helper, outer.args[1], operands..., once)
 end
-@inline _rw_shared(helper, part, y, operands...) =
-    _native_broadcasted(helper, y, map(_rw_shared_operand, operands)..., _RwFn(part(operands...)))
+@inline _rw_shared(helper, part, y, f, x::Number) =
+    _native_broadcasted(helper, y, _rw_shared_operand(f), x, _RwFn(part(f, x)))
+@inline _rw_shared(helper, part, y, c, f, x::Number) =
+    _native_broadcasted(helper, y, c, _rw_shared_operand(f), x, _RwFn(part(c, f, x)))
+@inline _rw_shared(helper, part, y, f, x) = _native_broadcasted(/, y, f(x))
+@inline _rw_shared(helper, part, y, c, f, x) = _native_broadcasted(/, y, _rw_unit_left(c, f(x)))
+@inline _rw_shared(helper, product::_RwUnitProduct, y, c, f, x) = _native_broadcasted(/, y, product(c, f(x)))
+@inline _rw_shared(helper, product::_RwUnitProduct, y, c, f, x::Number) =
+    _native_broadcasted(helper, y, c, _rw_shared_operand(f), x, _RwFn(product(c, f, x)))
 # Of a square matrix `x`, `y ./ exp(x)` reads the entries of the matrix exponential,
 # which no entry of `x` gives: the division stays as written. In a dotted call
 # these two helpers stand only for a division by an undotted `f(x)`, alone or in
@@ -1510,7 +1650,7 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     ctx.parts && outer.broadcast && !hit[1].broadcast && return _rw_shared_emit(
         ctx, env, outer, :_rk_div_by_half_of, :_rk_half_scale, f, x)
     outer.broadcast &&
-        return _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], _rw_term(ctx, outer, hit)...)
+        return _rw_emit_terms(ctx, outer, :_rk_div_by_of, (outer.args[1],), (_rw_term_of(hit),), ())
     # Before the nearest plate's cells, as for a unit-scaled reciprocal above.
     scale = outer.broadcast ? nothing :
         lazy === nothing ? (ctx.parts ?
@@ -1927,14 +2067,14 @@ function _rw_log_abs_emit(ctx::_RwContext, env, outer::_RwView, helper::Symbol,
             return nothing
         once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn),
                     Expr(:call, _rw_helper(part), operands...))
-        return _rw_emit(ctx, outer, helper, fref, _rw_term(ctx, outer, hit)..., mid..., once, params...)
+        return _rw_emit_terms(ctx, outer, helper, (fref,), (_rw_term_of(hit),), (mid..., once, params...))
     elseif ctx.parts
         name = _rw_loop_part(ctx, env, part, operands)
         name === nothing ||
             return _rw_emit(ctx, outer, helper, fref, eref, x, mid..., name, params...)
     end
     isempty(ctx.loops) || return nothing
-    _rw_emit(ctx, outer, Symbol(helper, 1), fref, _rw_term(ctx, outer, hit)..., mid..., params...)
+    _rw_emit_terms(ctx, outer, Symbol(helper, 1), (fref,), (_rw_term_of(hit),), (mid..., params...))
 end
 
 # `f(args..., z)` with `f` a kernel of a log-magnitude (`_rk_log_abs_form`) and
@@ -2708,13 +2848,15 @@ rewritten only where its call runs once, through its declared one-call form
 (`jax_source`, which translates that form and not the parameter part's
 `NamedTuple`). `exp(A)` of a square matrix is the matrix exponential, also in
 a dotted call, as `x ./ exp(A)`. With `asks = true` the program asks by the type
-of `A`; without it every undotted `f(x)` in a dotted call has to be of a number
-(the gradient package gives no definition where it is not). Returns `ast`
-itself when nothing applies.
+of `A` when it runs. For a source-reading backend, `asks` holds the types of the
+parameters that are known, and the program relies on no method that the backend
+replaces by its own. With `asks = false` every undotted `f(x)`
+in a dotted call has to be of a number (the gradient package gives no definition
+where it is not). Returns `ast` itself when nothing applies.
 """
 Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recipes::Tuple),
                           definitions::Dict{Symbol,Any} = Dict{Symbol,Any}();
-                          hoisted::Bool = false, parts::Bool = true, asks::Bool = parts,
+                          hoisted::Bool = false, parts::Bool = true, asks::Union{Bool,Dict{Symbol,Any}} = parts,
                           vectorize_cells::Bool = false)
     ast.head in (:function, :->) && length(ast.args) == 2 &&
         ast.args[1] isa Expr && ast.args[1].head === :tuple || return ast
@@ -2727,6 +2869,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
     declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2])
+    asks isa Dict{Symbol,Any} && (asks = _rw_name_types(ast.args[2], asks))
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,

@@ -599,4 +599,28 @@ end
     end
 end
 
+# JavaScript has no matrix exponential. A dotted call around `exp(A)` reads its entries,
+# not the exponential of each entry of `A`, so the kernel is refused by name.
+@kernel js_dotted_exp(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    e = exp(A)
+    quotient = B ./ exp(A)
+    named = B ./ e
+    unit = B ./ (exp(A) .* 1.0)
+    total = sum(B ./ exp(A))
+    logarithm = log.(exp(A))
+    entries = B ./ exp.(A)
+    return quotient, named, unit, total, logarithm, entries
+end
+@testset "a dotted call around a matrix exponential" begin
+    for want in (:quotient, :named, :unit, :total, :logarithm)
+        e = try
+            ReactiveKernels.js_source(js_dotted_exp; have = (:A, :B), want)
+        catch err
+            err
+        end
+        @test e isa ReactiveKernels.JSEmissionError && occursin("exp", e.message)
+    end
+    @test ReactiveKernels.js_source(js_dotted_exp; have = (:A, :B), want = :entries) isa Any
+end
+
 end

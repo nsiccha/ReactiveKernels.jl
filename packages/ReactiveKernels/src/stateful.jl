@@ -334,15 +334,18 @@ function _stable_recipe_op(r::Recipe, producers = ())
     form = _stable_statement(r, params, 1)
     form === nothing && return r.op
     recipes, definitions = Recipe[r], Dict{Symbol,Any}()
+    types = Dict{Symbol,Any}(name => valtype(v) for (name, v) in zip(params, r.inputs))
     for (position, producer) in producers
         operands = Any[Symbol("#reactive_input#", length(params) + i) for i in eachindex(producer.inputs)]
         append!(params, operands)
+        foreach((name, v) -> types[name] = valtype(v), operands, producer.inputs)
         push!(recipes, producer)
         definition = _stable_statement(producer, operands, length(recipes))
         definition === nothing || (definitions[params[position]] = definition)
     end
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, params...), Expr(:block, form))
-    rewritten = _stable_rewrites(ast, Tuple(recipes), definitions)
+    # `js_source` reads this program, with broadcasts of its own.
+    rewritten = _stable_rewrites(ast, Tuple(recipes), definitions; asks = types)
     rewritten === ast && return r.op
     constants, callables = _lowering_tables(Any[q.op for q in recipes])
     _StableRecipeOp(compile(rewritten), constants, _native_table(rewritten, callables))

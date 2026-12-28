@@ -20,6 +20,42 @@ end
     return total
 end
 
+# A dotted call around `exp(A)` reads the entries of the matrix exponential, and one
+# around `exp.(A)` the exponential of each entry.
+@kernel jax_dotted_exp(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    e = exp(A)
+    quotient = B ./ exp(A)
+    named = B ./ e
+    unit = B ./ (1.0 * exp(A))
+    logarithm = log.(exp(A))
+    both = (; quotient, named, unit, logarithm)
+    return both
+end
+@kernel jax_entry_exp(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    quotient = B ./ exp.(A)
+    return quotient
+end
+@testset "jax_source: a dotted call around a matrix exponential" begin
+    for want in (:quotient, :named, :unit, :logarithm)
+        source = string(jax_source(jax_dotted_exp; have = (:A, :B), want))
+        @test occursin("expm(", source)
+    end
+    @test !occursin("expm(", string(jax_source(jax_entry_exp; have = (:A, :B), want = :quotient)))
+    if rk_jax_available()
+        A, B = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
+        mktempdir() do dir
+            write(joinpath(dir, "dotted.py"), string(jax_source(jax_dotted_exp; have = (:A, :B), want = :quotient)))
+            script = "import sys; sys.path.insert(0, sys.argv[1]); import dotted, numpy as np; " *
+                "A = np.array([[0.1, 0.2], [0.3, 0.4]]); B = np.array([[1.0, 2.0], [3.0, 4.0]]); " *
+                "np.testing.assert_allclose(np.asarray(dotted.kernel(A, B)).ravel(order='F'), " *
+                "np.array(sys.argv[2].split(','), dtype=float), rtol=1e-12)"
+            @test rk_jax_passes(`-c $script $dir $(join(vec(B ./ exp(A)), ','))`)
+        end
+    else
+        @test_skip false
+    end
+end
+
 @testset "jax_source: matrix exponential in a batched branch" begin
     builtin = jax_source(jax_builtin_exp; have = (:A, :enabled), want = :total)
     mapped = jax_source(jax_divided_difference; have = (:ds, :A, :B), want = :total)
