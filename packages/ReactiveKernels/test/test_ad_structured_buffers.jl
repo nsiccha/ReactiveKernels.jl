@@ -137,6 +137,26 @@ end
     @test_throws ArgumentError ad_value_and_gradient!(p,(zero(x),0.),x,2.)
 end
 
+# The backend writes one array directly. The destination here is the front of a
+# longer array, so that a write past its end is seen and harms nothing.
+@testset "one array of another length is rejected before anything is written" begin
+    backend=AutoEnzyme(mode=Enzyme.Reverse)
+    x=[1.,2.,3.];z=[4.,5.,6.];a=2.
+    gradient=prepare_ad(structured_buffer_objective,backend,x,z,a;active=:x,want=:total)
+    pullback=prepare_ad_pullback(structured_buffer_objective,backend,1.,x,z,a;
+        active=:x,want=:total)
+    calls=(d->ad_value_and_gradient!(gradient,d,x,z,a),
+           d->ad_value_and_pullback!(pullback,d,1.,x,z,a))
+    for call in calls, n in (0,2,4)
+        whole=fill(-7.,8)
+        GC.@preserve whole begin
+            @test_throws DimensionMismatch call(unsafe_wrap(Array,pointer(whole),n))
+        end
+        @test all(==(-7.),whole)
+        @test last(call(zeros(3)))==2a .* x
+    end
+end
+
 @testset "copied cotangents reject a mismatched destination before writing" begin
     backend=AutoEnzyme(mode=Enzyme.Reverse)
     x=[1.,2.,3.];z=[4.,5.,6.];a=2.

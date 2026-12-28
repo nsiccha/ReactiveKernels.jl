@@ -4724,7 +4724,8 @@ _ad_prepared_value_and_pullback(
 Evaluate the selected WANT and reverse pullback while writing the active-input
 cotangent into caller-owned `cotangent` storage. Returns `(value, cotangent)`.
 For a scalar active selector, the destination must satisfy the differentiation
-backend's in-place pullback contract. For a tuple selector, supply a matching
+backend's in-place pullback contract, and an array of another length than the
+active array raises before anything is written. For a tuple selector, supply a matching
 tuple of mutable arrays or `Ref` destinations; the structured cotangent is
 copied into them after the one reverse pass. A tuple of another length, a named
 tuple with other keys, an array of another length or an unsupported destination
@@ -4762,9 +4763,11 @@ function _ad_prepared_value_and_pullback!(
     value, cotangent
 end
 
-_ad_prepared_value_and_pullback!(prepared, cotangent, seed, point, contexts) =
+function _ad_prepared_value_and_pullback!(prepared, cotangent, seed, point, contexts)
+    _ad_check_direct_destination(cotangent, point)
     _ad_prepared_value_and_pullback_into!(
         prepared.call, prepared, cotangent, seed, point, contexts)
+end
 
 function _ad_prepared_value_and_pullback_into!(
         call, prepared, cotangent, seed, point, contexts)
@@ -5015,12 +5018,14 @@ end
     ad_hvp!(prepared, results, tangents, args...; kwargs...) -> results
 
 Evaluate the Hessian-vector products of [`ad_hvp`](@ref) into caller-owned
-`results`, a tuple holding one destination array per direction.
+`results`, a tuple holding one destination array per direction. A destination
+of another length than the active array raises before anything is written.
 """
 function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args...;
                  kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations(results, point)
     _ad_hvps!(prepared.call, results, prepared.preparation, prepared.backend,
               point, _ad_prepared_tangents(point, tangents), contexts)
 end
@@ -5049,12 +5054,14 @@ end
 
 In-place form of [`ad_gradient_and_hvp`](@ref): writes the gradient into
 `gradient` and the Hessian-vector products into `results`, a tuple holding one
-destination array per direction. Returns `(gradient, results)`.
+destination array per direction. Returns `(gradient, results)`. A destination
+of another length than the active array raises before anything is written.
 """
 function ad_gradient_and_hvp!(prepared::PreparedADHVP, gradient,
                               results::Tuple, tangents, args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations((gradient, results...), point)
     _ad_gradient_and_hvp!(
         prepared.call, gradient, results, prepared.preparation,
         prepared.backend, point, _ad_prepared_tangents(point, tangents),
@@ -5172,12 +5179,15 @@ end
     ad_third!(prepared, results, tangents, args...; kwargs...) -> results
 
 Evaluate the third-order directional derivatives of [`ad_third`](@ref) into
-caller-owned `results`, a tuple holding one destination array per direction.
+caller-owned `results`, a tuple holding one destination array per direction. A
+destination of another length than the active array raises before anything is
+written.
 """
 function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args...;
                    kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations(results, point)
     _ad_third_results!(prepared, results, point,
                        _ad_prepared_tangents(point, tangents), contexts)
 end
@@ -5223,13 +5233,15 @@ end
 In-place form of [`ad_gradient_hvp_and_third`](@ref): writes the gradient into
 `gradient`, and the Hessian-vector products and third-order derivatives into
 `hvps` and `thirds`, tuples holding one destination array per direction.
-Returns `(gradient, hvps, thirds)`.
+Returns `(gradient, hvps, thirds)`. A destination of another length than the
+active array raises before anything is written.
 """
 function ad_gradient_hvp_and_third!(prepared::PreparedADThird, gradient,
                                     hvps::Tuple, thirds::Tuple, tangents,
                                     args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations((gradient, hvps..., thirds...), point)
     directions = _ad_prepared_tangents(point, tangents)
     DifferentiationInterface.gradient!(
         prepared.call, gradient, prepared.preparation.gradient,
@@ -5261,7 +5273,8 @@ owned by the preparation and reused by mutating calls.
 
 Returns the `(value, gradient)` pair from
 `DifferentiationInterface.value_and_gradient!`. The destination must be valid
-for the active argument's gradient and is mutated in place. Like
+for the active argument's gradient and is mutated in place. An array of another
+length than the active array raises before anything is written. Like
 [`ad_gradient`](@ref), this prepared object and its DI preparation are not
 thread-safe; use one per concurrent caller.
 """
@@ -5302,6 +5315,7 @@ function ad_value_and_gradient!(
 end
 
 function _ad_prepared_value_and_gradient!(prepared, gradient, point, contexts)
+    _ad_check_direct_destination(gradient, point)
     result = DifferentiationInterface.value_and_gradient!(
         prepared.call, gradient, _ad_preparation(prepared.preparation), prepared.backend,
         point, contexts...)
@@ -5371,9 +5385,12 @@ function _ad_copy_cotangent!(destination, source)
 end
 
 _ad_check_cotangent_destination(destination::AbstractArray, source) =
-    length(destination) == length(source) ? nothing : throw(DimensionMismatch(
-        "gradient destination has $(length(destination)) elements; " *
-        "its cotangent has $(length(source))"))
+    length(destination) == length(source) ? nothing :
+        _ad_destination_mismatch(length(destination), length(source))
+# Apart from the comparison, whose caller would otherwise pay 1.5 ns per call
+# for the message.
+@noinline _ad_destination_mismatch(got, expected) = throw(DimensionMismatch(
+    "gradient destination has $got elements; its cotangent has $expected"))
 _ad_check_cotangent_destination(::Base.RefValue, source) = nothing
 function _ad_check_cotangent_destination(destination::Tuple, source::Tuple)
     length(destination) == length(source) || throw(DimensionMismatch(
@@ -5393,6 +5410,16 @@ _ad_check_cotangent_destination(destination, source) = throw(ArgumentError(
     "or tuple destinations; got $(typeof(destination)) for a " *
     "$(typeof(source)) cotangent. Use ad_value_and_gradient for an " *
     "out-of-place structured gradient."))
+
+# A destination that the backend writes into directly. Enzyme takes it as the
+# shadow of the active input and does not compare the lengths: a shorter one is
+# written past its end, without an error.
+_ad_check_direct_destination(destination::AbstractArray, point::AbstractArray) =
+    _ad_check_cotangent_destination(destination, point)
+_ad_check_direct_destination(destination, point) = nothing
+_ad_check_direct_destinations(destinations::Tuple, point) =
+    foreach(destination -> _ad_check_direct_destination(destination, point),
+            destinations)
 
 # Unchecked writes; `_ad_copy_cotangent!` has validated the structure.
 _ad_write_cotangent!(destination::AbstractArray, source) = copyto!(destination, source)

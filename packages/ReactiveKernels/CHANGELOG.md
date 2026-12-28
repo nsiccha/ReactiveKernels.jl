@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.413
+
+- **Fixed:** a gradient written into the caller's array could overwrite other memory.
+  `ad_value_and_gradient!`, `ad_value_and_pullback!`, `ad_hvp!`, `ad_gradient_and_hvp!`,
+  `ad_third!` and `ad_gradient_hvp_and_third!` with one active array did not compare the
+  length of a destination with that of the array. With Enzyme a shorter destination was
+  written past its end without an error, and in a longer one the entries behind the
+  gradient were set to zero.
+- **Breaking:** a destination of another length now throws a `DimensionMismatch` before
+  anything is written, as it already did with several active inputs. Pass an array with
+  one entry for each entry of the active array, such as `similar(x)`.
+
 ## 0.2.409
 
 - Fixed a wrong result in `data_split` and preparation with bound inputs.
