@@ -9,11 +9,11 @@
 # factor is computed once, checked, and multiplied by the sum, and the loop as written
 # runs where a check fails.
 #
-# On Julia 1.12.7 registered Enzyme 0.13.234 (EnzymeCore 0.8.31) gets 17 of the 22 slopes wrong.
-# The `dogfood` line with its declared libEnzyme build gets all of them right, there (`4bd0df98`,
-# build `3b3f43a9`) and on Julia 1.10.12 (build `f534cd91`). Not known is which instruction loses
+# Registered Enzyme 0.13.234 (EnzymeCore 0.8.31) gets 17 of the 22 slopes wrong on Julia 1.12.7, and 16 on 1.10.12.
+# The `dogfood` line with its declared libEnzyme build gets all of them right, on 1.12.7 (`4bd0df98`,
+# build `3b3f43a9`) and on 1.10.12 (`450d6d98`, build `f534cd91`). Not known is which instruction loses
 # them, and which part of that line repairs it. A possible cause is `fast` on the derivative's arithmetic:
-# it allows another order of the products, and `y * y` overflows where `y / s * y / s` does not. Another
+# it allows another order of the products, and `y * y` overflows where `(y / s) * (y / s)` does not. Another
 # is the zero adjoint of the part that a check discards, times an infinite number.
 #
 # Run with an environment containing Enzyme; the exit code is 1 if a slope is wrong:
