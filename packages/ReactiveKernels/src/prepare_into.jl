@@ -526,11 +526,34 @@ end
 _into_aliases(dst, value::Union{Module,Type,Symbol,String}, seen) = false
 _into_aliases(dst, k::PreparedKernel, seen) = _into_aliases(dst, (k.constants, k.callables), seen)
 
+# What the walk has seen, in a table that it allocates: an object that can hold itself
+# would have no end, and one that many entries share would be searched for each of them.
 function _into_seen(value, seen)
     seen === nothing && (seen = Base.IdSet{Any}())
     value in seen && return nothing
     push!(seen, value)
 end
+# Whether its type bounds the walk over a `T`: it goes through no array entry by entry,
+# and `T` cannot hold itself. A second walk over such an object costs no more than to
+# look it up, so the rows of a `Vector{Vector{Float64}}` need no table.
+function _walk_bounded(@nospecialize(T), inside)
+    T isa Union && return _walk_bounded(T.a, inside) && _walk_bounded(T.b, inside)
+    T <: Union{Module,Type,Symbol,String} && return true
+    # A field of an abstract type may hold anything.
+    T isa DataType && isconcretetype(T) || return false
+    isbitstype(T) && return true
+    T <: _ElementStorage && return isbitstype(eltype(T))
+    # A type whose parameters grow with each field has no end.
+    (T in inside || length(inside) > 100) && return false
+    push!(inside, T)
+    for F in fieldtypes(T)
+        _walk_bounded(F, inside) || return false
+    end
+    delete!(inside, T)
+    true
+end
+# The answer depends on the type alone, so it is a constant where a caller compiles.
+@generated _type_bounds_walk(::Type{T}) where {T} = _walk_bounded(T, Base.IdSet{Any}())
 
 @inline function _into_aliases(dst, value::AbstractArray, seen)
     # An array type that hides what it stores holds what its fields do.
@@ -541,10 +564,13 @@ end
     # A lazy array's getindex can compute or throw, even in an arm the kernel
     # never takes. Inspect its stored operands without evaluating its elements.
     value isa _ElementStorage || return _into_fields_alias(dst, value, seen)
-    seen = _into_seen(value, seen)
-    seen === nothing && return false
-    any(i -> isassigned(value, i) && _into_aliases(dst, value[i], seen), eachindex(value))
+    seen === nothing && _type_bounds_walk(eltype(value)) &&
+        return _into_entries_alias(dst, value, nothing)
+    noted = _into_seen(value, seen)
+    noted !== nothing && _into_entries_alias(dst, value, noted)
 end
+@inline _into_entries_alias(dst, value, seen) =
+    any(i -> isassigned(value, i) && _into_aliases(dst, value[i], seen), eachindex(value))
 
 @generated function _into_fields_alias(dst, value::T, seen) where {T}
     (isbitstype(T) || !isstructtype(T)) && return false
@@ -552,6 +578,7 @@ end
               for i in 1:fieldcount(T)]
     any_field = foldr((a, b) -> :($a || $b), checks; init = false)
     ismutabletype(T) && !all(isbitstype, fieldtypes(T)) || return any_field
+    seen === Nothing && _walk_bounded(T, Base.IdSet{Any}()) && return any_field
     quote
         seen = _into_seen(value, seen)
         seen !== nothing && $any_field

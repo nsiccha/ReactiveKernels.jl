@@ -784,3 +784,54 @@ end
     @test keywords(q, x, I) ===
         sum([sum(abs2, pl_calibrated(q, r)[i]; init = 0.0) for (r, i) in zip(x, I)])
 end
+
+# A plate may fill the rows it returned last, unless an operand holds one of them. The
+# operand's rows are records here, or lie two arrays deep.
+const ScanStep = @NamedTuple{h::Float64, density::Float64}
+@kernel scaled_records(mu::Vector{Float64}, x::Vector{Vector{Float64}},
+                       steps::Vector{Vector{ScanStep}}) = begin
+    rows = plate(mu, x, steps) do m, row, s
+        m .+ row .* s[1].h
+    end
+    total = sum(plate(r -> sum(abs2, r), rows))
+end
+@kernel shifted_groups(mu::Vector{Float64}, groups::Vector{Vector{Vector{Float64}}}) = begin
+    rows = plate(mu, groups) do m, g
+        m .+ g[1]
+    end
+end
+row_bytes(k, args...) = (k(args...); k(args...); @allocated k(args...))
+# Whether a plate of `k` checks its operands before it fills its rows.
+checks_rows(k) = any(getfield(k, :caches)) do slot
+    slot isa Ref && hasproperty(slot[], :spans) && slot[].spans !== nothing
+end
+@testset "returned rows and nested operands" begin
+    mu, x = [0.5, -1.0, 2.0], [[0.1i * j for j in 1:4] for i in 1:3]
+    steps = [[ScanStep((0.3i, 0.0)), ScanStep((9.0, 0.0))] for i in 1:3]
+    expected = [m .+ row .* s[1].h for (m, row, s) in zip(mu, x, steps)]
+    k = prepare_nonallocating(scaled_records, mu, x, steps; want = :rows, type_stability = :error)
+    @test checks_rows(k)
+    @test k(mu, x, steps) == expected
+    @test row_bytes(k, mu, x, steps) == 0
+
+    total = prepare_nonallocating(scaled_records, mu, x, steps; want = :total, type_stability = :error)
+    @test total(mu, x, steps) ≈ sum(sum(abs2, r) for r in expected)
+    ad = prepare_ad(total, AutoEnzyme(; mode = Enzyme.Reverse), mu, x, steps; active = :mu,
+                    type_stability = :error)
+    g = similar(mu)
+    @test first(ad_value_and_gradient!(ad, g, mu, x, steps)) ≈ total(mu, x, steps)
+    @test g ≈ [2sum(r) for r in expected]
+
+    groups = [[[0.1i * j for j in 1:4], [9.0]] for i in 1:3]
+    shifted(groups) = [m .+ g[1] for (m, g) in zip(mu, groups)]
+    k = prepare_nonallocating(shifted_groups, mu, groups; want = :rows, type_stability = :error)
+    @test checks_rows(k)
+    rows = k(mu, groups)
+    @test rows == shifted(groups) && k(mu, groups) === rows
+    # The last result comes back inside an operand, in another cell's place.
+    again = [[rows[i], [9.0]] for i in (2, 3, 1)]
+    kept = deepcopy(again)
+    next = k(mu, again)
+    @test next == shifted(kept) && again == kept
+    @test !any(Base.mightalias(n, g[1]) for n in next, g in again)
+end

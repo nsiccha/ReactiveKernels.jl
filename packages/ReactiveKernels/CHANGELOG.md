@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.419
+
+- **Fixed, false warning:** `prepare_nonallocating` could warn that `_reuse_rows` is not type stable,
+  and that a gradient might be wrong, for a plate that returns rows and reads nested data, such as a
+  `Vector` of vectors of named tuples. Values and gradients were right. The warning came from the
+  table in which RK's check for shared memory notes what it has seen; it no longer counts as a fault.
+- **No allocation for a vector of numeric rows** in that check, nor in the one `prepare_into` makes of
+  its destination: it makes the table only for data that nests deeper or can contain itself.
+
 ## 0.2.418
 
 - **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
