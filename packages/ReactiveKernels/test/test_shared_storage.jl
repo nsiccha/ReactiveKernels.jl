@@ -54,6 +54,8 @@ Base.getindex(l::Loose, i::Int) = l.data[i]
         one, other = make(), make()
         @test RK._any_storage_shared([one], [one]) && RK._ad_shares_memory([one], [one], ids)
         @test !RK._any_storage_shared([one], [other]) && !RK._ad_shares_memory([one], [other], ids)
+        # An empty matrix cannot grow, and its `vec` is an array of its own.
+        one isa Matrix && continue
         for f in (a -> view(a, :), vec, a -> reshape(view(a, :), 1, :), a -> transpose(vec(a)))
             @test RK._any_storage_shared([f(one)], [one]) && RK._any_storage_shared([one], [f(one)])
             @test RK._ad_shares_memory([f(one)], [one], ids) && RK._ad_shares_memory([one], [f(one)], ids)

@@ -69,7 +69,7 @@ end
             (ad_value_and_gradient, (batch, vector...)),
             (ad_value_and_gradient!, (batch, zeros(3), vector...)),
             (ad_accumulator_storage, (accumulator, vector...)),
-            (ad_accumulate!, (accumulator, zeros(3), nothing, 0.5, vector...)),
+            (ad_accumulate!, (accumulator, ad_accumulator_storage(accumulator, vector...), nothing, 0.5, vector...)),
             (ad_pullback, (pullback, 1.0, scalar...)),
             (ad_value_and_pullback, (pullback, 1.0, scalar...)),
             (ad_pushforward, (pushforward, (1.0,), scalar...)),
