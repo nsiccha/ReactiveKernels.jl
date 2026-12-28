@@ -215,6 +215,44 @@ end
 @kernel _input_check_bound_fields(x, z) = begin
     r = _input_check_halves(x, z).u + _input_check_halves(x, z).v
 end
+# What a call computes from a bound argument alone runs at preparation.
+input_check_float(::Float64) = 2.0
+input_check_float(::Int) = error("the called body ran")
+@kernel _input_check_body(a::Float64, b::Float64) = begin
+    u = input_check_float(a)
+    v = b + 2.0
+end
+@kernel _input_check_body_turned(a::Float64, b::Float64) = begin
+    v = b + 2.0
+    u = input_check_float(a)
+end
+@kernel _input_check_body_one(a::Float64, b::Float64) = begin
+    u = input_check_float(a)
+    r = u + b
+    return r
+end
+@kernel _input_check_body_array(a::InputCheckVector, b::Float64) = begin
+    u = begin
+        c = copy(a)
+        c[1] = 7.0
+        sum(c)
+    end
+    v = b + 2.0
+end
+@kernel _input_check_runs(x, z) = begin; (; u, v) = _input_check_body(x, z); r = u + v; end
+@kernel _input_check_runs_turned(x, z) = begin; (; u, v) = _input_check_body_turned(x, z); r = u + v; end
+@kernel _input_check_runs_one(x, z) = begin; r = _input_check_body_one(x, z); end
+@kernel _input_check_runs_array(x, z) = begin; (; u, v) = _input_check_body_array(x, z); r = u + v; end
+# Neither result reads `c`.
+@kernel _input_check_third(a::Float64, b::Float64, c::Float64) = begin
+    u = a + 1.0
+    v = b + 2.0
+end
+@kernel _input_check_third_one(a::Float64, b::Float64, c::Float64) = begin
+    r = a + b
+end
+@kernel _input_check_thirds(x, y, z) = begin; (; u, v) = _input_check_third(x, y, z); r = u + v; end
+@kernel _input_check_thirds_one(x, y, z) = begin; r = _input_check_third_one(x, y, z); end
 # These had their check.
 @kernel _input_check_reads_one(z) = begin; (; kind, b) = _input_check_two(z); r = b; end
 @kernel _input_check_single(z) = begin; r = _input_check_one(z); end
@@ -295,6 +333,30 @@ end
         @test map(refuses, run_all(1, 2.0)) == (true, true, true, true)
         @test map(refuses, run_all(1.0, 2)) == (true, true, true, true)
     end
+
+    # Preparation refuses the bound argument before the called body reads it.
+    for (spec, right, wrong, expected) in ((_input_check_runs, 1.0, 1, 6.0), (_input_check_runs_turned, 1.0, 1, 6.0),
+            (_input_check_runs_one, 1.0, 1, 4.0),
+            (_input_check_runs_array, [1.0, 2.0], InputCheckWrapped([1.0, 2.0]), 13.0))
+        call = prepare(spec; want = :r, bound = (; x = right))
+        @test call(2.0) == expected
+        @test refuses(() -> call(2))
+        @test refuses(() -> prepare(spec; want = :r, bound = (; x = wrong)))
+        right isa Vector && @test right == [1.0, 2.0] && wrong.x == [1.0, 2.0]
+    end
+
+    # Three arguments, each bound or live, one of them of another type.
+    tried = 0
+    for (spec, expected) in ((_input_check_thirds, 6.0), (_input_check_thirds_one, 3.0)), wrong in (nothing, :x, :y, :z), bits in 0:7
+        given = map(k -> k === wrong ? 1 : (x = 1.0, y = 2.0, z = 3.0)[k], (x = :x, y = :y, z = :z))
+        bound = Tuple(k for (i, k) in enumerate((:x, :y, :z)) if isodd(bits >> (i - 1)))
+        live = Tuple(given[k] for k in (:x, :y, :z) if !(k in bound))
+        run() = isempty(bound) ? prepare(spec; want = :r)(live...) :
+            prepare(spec; want = :r, bound = NamedTuple{bound}(given))(live...)
+        @test wrong === nothing ? run() == expected : refuses(run)
+        tried += 1
+    end
+    @test tried == 64
 
     # Results the caller hands in bypass the call and its check.
     supplied = prepare(_input_check_both; have = (:kind, :b), want = :r)

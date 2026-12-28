@@ -29,9 +29,19 @@ are recorded in the git history only.
   With `@kernel two(bank::Vector{Float64}) = …`, the calls `two(z).b`, `s = two(z)` and
   `(; kind, b) = two(z)` took a `z` of any type: `two` computed with it, and could write into the
   caller's array where an author's `copy` hands back its argument. They throw a `MethodError` now.
-  With `bound` inputs too, where one result is computed at preparation and another at the call.
   A caller that hands over another type converts it, or the called kernel declares the type it
   takes, such as `AbstractVector{Float64}`.
+- **With `bound` inputs too.** The check runs where one result is computed at preparation and
+  another at the call, and where every argument that the called kernel reads is bound and one that
+  it does not read is not. A bound argument of a wrong type is refused before the called kernel
+  computes with it, so the caller's array is not written.
+- **An argument that only a check reads is computed.** A plan that dropped such a check can cost
+  more now, by what computes that argument.
+- **Breaking:** where a kernel has two ways to a value (`@recipe n = other(y, z)`) and the way that
+  costs less calls a kernel whose argument cannot be computed from what is given, `prepare` throws a
+  `PlanningError`, and the call throws where computing the argument throws. A kernel that calls such
+  a kernel took that way without its check. A kernel that has the two ways itself threw before as
+  well. Give the missing argument, or call the kernel of the other way.
 
 ## 0.2.409
 
