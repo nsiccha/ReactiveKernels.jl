@@ -39,8 +39,8 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     # or the kernel around, can ask.
     known[:told] = get(known, :told, false) || known[:asks] || _found_at(_names_asking(known, 1), k) !== nothing
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
-    lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
     # A step that writes into what it is given calls its operation on copies, as a constant.
+    lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(something(_called_on_copies(r), r).source), k.lowered_recipes)
     for r in k.lowered_recipes
         op = _called_on_copies(r)
         op === nothing || (known[(op, nothing)] = _arena_callable(op.f, _before_copies(r, op), known))

@@ -1234,6 +1234,38 @@ end
 end
 const D = ReactiveKernels.ProceduresDevice
 struct PlainBuffer <: AbstractVector{Float64} end
+@traceable adds_first(x, y) = (x[1] += y[1]; x[1])
+@traceable joined_vectors(vectors) = reduce(vcat, vectors)
+@kernel joins_on_copies(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined::Vector{Float64} = begin
+        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        reduce(vcat, cells)
+    end
+end
+@kernel joins_on_copies_in_let(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined::Vector{Float64} = let s = adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        reduce(vcat, cells)
+    end
+end
+@kernel joins_by_function(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined::Vector{Float64} = begin
+        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        joined_vectors(cells)
+    end
+end
+@kernel joined_by_child(cells::Vector{Vector{Float64}}, q::Vector{Float64}) = begin
+    joined::Vector{Float64} = begin
+        adds_first(q, q) + sum([k * q[1] for k in 1:2])
+        reduce(vcat, cells)
+    end
+end
+@kernel joins_through_child(q::Vector{Float64}) = begin
+    cells::Vector{Vector{Float64}} = [q .* k for k in 1:2]
+    joined = joined_by_child(cells, q)
+end
 @testset "lists of vectors" begin
     method(k, want, inputs) = Procedure(:lists; inputs = [n => typeof(a) for (n, a) in zip(k.have_names, inputs)], outputs = want,
         body = [Call(length(want) == 1 ? only(want) : want, KernelCallee(k; want), Tuple(k.have_names))])
@@ -1292,6 +1324,13 @@ struct PlainBuffer <: AbstractVector{Float64} end
             Call(:first, KernelCallee(first_of; want = :y), (:joined,)), ReplaceSlice(:joined, :joined, :i, :v; dimension = 1, in_place = true)])
     @test prepare_nonallocating(p)(x, 2, 9.0) == interpret(p, x, 2, 9.0)
     @test prepare_nonallocating(p)(x, 2, 9.0).cells[1][1] != 9.0
+    # The same where the step that joins also writes, and so runs on copies.
+    for joins in (joins_on_copies, joins_on_copies_in_let, joins_by_function, joins_through_child)
+        p = Procedure(:in_place; inputs = [:x => Vector{Float64}, :v => Float64], outputs = (:cells, :joined), types = (; i = Int64),
+            body = [Literal(:i, 1), Call((:cells, :joined), KernelCallee(joins; want = (:cells, :joined)), (:x,)), ReplaceSlice(:joined, :joined, :i, :v; dimension = 1, in_place = true)])
+        got = prepare_nonallocating(p)(x, 9.0)
+        @test got == interpret(p, x, 9.0) && got.joined[1] == 9.0 && got.cells[1] == x
+    end
     # An open call keeps vectors of its own, not those of the example.
     example = [[1.0, 2.0], [3.0]]
     p = Procedure(:open; inputs = [:w => Vector{Vector{Float64}}], outputs = (:y,), body = [Call(:y, External(:f; inputs = (Vector{Vector{Float64}},), outputs = (Float64,)), (:w,))])
