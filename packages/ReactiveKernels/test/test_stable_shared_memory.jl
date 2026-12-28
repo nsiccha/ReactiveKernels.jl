@@ -5,13 +5,15 @@
 # statement: it was not seen, and the kernel returned the sum over the
 # overwritten array, without an error
 # (todo `ReactiveKernels:derivative-transform/todos/2026-12-25T10-51-01-590-01o3xog`).
-# `src/stable_writes.jl` finds the writes that another name may see; each of them
-# drops every definition made before it.
+# `src/stable_writes.jl` finds the writes that another name may see. After one, a
+# definition made before it is read only where it and all it reads are numbers,
+# which no write into an array changes.
 # The same holds for a write through an entry of a list, through a field, by a
 # function that writes its second argument (`map!`), and by a function of the
 # body that runs later than it stands.
 #
-# The oracle for every value is the same statements run by Julia as written.
+# The oracle is the same statements run by Julia as written. Only where `exp` leaves
+# the range of the numbers is it the exact value of a form that must be kept.
 module StableSharedMemoryTest
 
 using ReactiveKernels
@@ -689,6 +691,32 @@ const ONLY_JULIA = [
             @test isequal(run(_rewritten(deepcopy(body)), q), run(:(q -> $(deepcopy(body))), q))
         end
     end
+end
+
+# `prepare_nonallocating` hands a reduction the vector of a step as a view, and beside
+# it the step's own dotted call, the same `Expr`, which only gives the axes. As one
+# that is computed later the call would lose its form in the step too.
+@testset "the pass: the view that a reduction reads at once" begin
+    lazy(f, operands...) = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), GlobalRef(Base, f), operands...)
+    step(k, operand) = Expr(:call, RK._CACHE_APPLY_ARG, Expr(:ref, :__caches__, k), Expr(:ref, RK._CALLABLES_ARG, k), operand)
+    logarithm = lazy(:log, :t)
+    ast = RK._stable_rewrites(Expr(:->, Expr(:tuple, RK._CALLABLES_ARG, :__caches__, :x, :y), Expr(:block,
+        :(t = $(step(1, lazy(:exp, :x)))), :(z = $(step(2, logarithm))),
+        :(s = $(Expr(:call, GlobalRef(Base, :sum), Expr(:call, GlobalRef(RK, :_reduced_broadcast_view), :z, logarithm)))),
+        :(y[1] = 3.0), :s)), (RK._MaterializeStep(), RK._MaterializeStep()))
+    # No test on types: the form is not one of numbers alone.
+    @test count("_rk_log_of", string(ast)) == 2 && !occursin("Number", string(ast))
+    q = [-400.0, 1.0]
+    julia(b) = Base.invokelatest(Core.eval(@__MODULE__, :(q -> $(deepcopy(b)))), copy(q))
+    pass(b) = Base.invokelatest(Core.eval(@__MODULE__, _rewritten(deepcopy(b))), copy(q))
+    # `v` is the array that is written.
+    kept = _block(:(x = 2 .* q), :(v = $(Expr(:call, GlobalRef(RK, :_reduced_broadcast_view), :x, :(Base.broadcasted(+, x, 1.0))))),
+        :(e = exp.(v)), :(x[1] = 3.0), FIN)
+    @test julia(kept) == pass(kept) == -Inf
+    # A dotted call in the place of the vector is not computed there. No lowering writes this.
+    lazy = _block(PRE, :(p = last($(Expr(:call, GlobalRef(RK, :_reduced_broadcast_view), :(Base.broadcasted(log, e)),
+        :(Base.broadcasted(identity, q)))).args)), :(y = x), :(y[1] = 3.0), :(sum(p)))
+    @test julia(lazy) ≈ pass(lazy) ≈ exp(2)
 end
 
 # The lowering fills arrays that it makes itself, between a definition and the

@@ -515,11 +515,11 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, written::Expr = ex)
         most = f === nothing ? _RW_HELD : _rw_holds(f)
         # The functions that compute a dotted call where it stands; others of the
         # package can hold it.
-        computes = most != _RW_HELD || callee === _CACHE_APPLY_ARG || f === _lane_broadcast ||
-            # What a reduction around it reads at once.
-            f === _reduced_broadcast_view && held != _RW_HELD
-        for a in arguments
-            if computes && _rw_dotted_node(n, a)
+        computes = most != _RW_HELD || callee === _CACHE_APPLY_ARG || f === _lane_broadcast
+        # The view reads the axes of the dotted call behind its array at once, and nothing else of it.
+        gives_axes = f === _reduced_broadcast_view && length(arguments) == 2
+        for (i, a) in enumerate(arguments)
+            if (computes || gives_axes && i == 2) && _rw_dotted_node(n, a)
                 _rw_note_applied!(n, a, min(held, _RW_ENTRY_HELD))
             elseif f === _lane_gathered || f === _cell_array_gather
                 # A view of the array, which a dotted call around it reads at once.
