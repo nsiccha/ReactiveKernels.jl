@@ -113,7 +113,7 @@ function _row_reads!(keys, p::Plan, pos, outer, types)
         slot = only(slots)
         if r.op isa _AuthoredPlateOp
             inner = plate_body(r)
-            atomic = _plate_atomic(r.op)
+            atomic = _plate_atomic(r.op)::Tuple{Vararg{Int}}
             slot in atomic && length(inner.have) == length(r.inputs) || return false
             inside = Dict{ValueId,Value}()
             for i in atomic
@@ -201,7 +201,7 @@ function _row_producer(p, r, types)
     plate === nothing && return nothing
     plate.op isa _AuthoredPlateOp && !plate.effectful && length(plate.outputs) == 1 || return nothing
     inner = plate_body(plate)
-    atomic = _plate_atomic(plate.op)
+    atomic = _plate_atomic(plate.op)::Tuple{Vararg{Int}}
     slots = [i for i in eachindex(plate.inputs) if !(i in atomic)]
     length(slots) == 1 && length(inner.have) == length(plate.inputs) || return nothing
     slot = only(slots)
