@@ -1916,8 +1916,9 @@ end
 # Σ over the operand's storage of value × buffer: for a gathered operand
 # (`view(z, g)`, prepared as broadcast extrusion) its parent's length, not the
 # cells'. The buffer is a view of the same index vector (the Enzyme extension
-# builds it from the operand's own indices). An entry that no cell reads has no
-# cotangent, and adds nothing even where its value is not finite (`_pr_scaled`).
+# builds it from the operand's own indices). An entry whose cotangent is zero, as
+# that of an entry no cell reads, adds nothing even where its value is not finite
+# (`_pr_scaled`).
 @inline _pr_gather_dot(A::Base.Broadcast.Extruded, buffer) = _pr_gather_dot(A.x, buffer)
 function _pr_gather_dot(x::AbstractVector, buffer::SubArray)
     # A buffer in cell order (a plain vector's, or a `:cells` tape's) is indexed

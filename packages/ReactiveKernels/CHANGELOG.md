@@ -30,6 +30,8 @@ are recorded in the git history only.
   `z[j]` times its cotangent over all groups. A group that no row reads has the
   cotangent zero, and an infinite or `NaN` value of it made the shared number's
   slope `NaN`. Such a group now adds nothing, as in Enzyme's own reverse pass.
+  A group that rows do read, with a cotangent of exactly zero, adds nothing
+  either. That is the true slope wherever the plate's value is finite.
 
 ## 0.2.418
 

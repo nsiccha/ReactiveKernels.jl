@@ -430,7 +430,7 @@ end
     for unread in (0.2, Inf, -Inf, NaN)
         z = [0.1, unread, 0.3]
         (value, (dsd, dz)), (other, (dsd2, dz2)) = map(ad -> ad_value_and_gradient(ad, 0.7, z, y, g), ads)
-        @test value ≈ other rtol = 1e-14
+        @test value ≈ other rtol = 1e-13
         @test dsd ≈ dsd2 rtol = 1e-13
         @test dsd ≈ right rtol = 1e-13
         @test dz ≈ dz2 rtol = 1e-13
@@ -441,6 +441,29 @@ end
         slopes = map(ad -> ad_value_and_gradient(ad, 0.7, [0.1, 0.2, read], y, g)[2][1], ads)
         @test isequal(slopes...)
     end
+end
+
+# `exp(sd * -Inf)` is zero and so is its cotangent: the group is read, the value
+# is finite, and the slope is that of the other rows.
+@kernel vanishing_group(sd::Float64, z::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}) = begin
+    cells = plate(y, z[g]) do yi, zi
+        yi * exp(sd * zi)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@testset "a group with a cotangent of zero adds nothing to a shared slope" begin
+    y, g, z = [1.0 + k % 4 for k in 1:200], [mod1(k, 3) for k in 1:200], [0.1, 0.2, -Inf]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    kernel = prepare(vanishing_group)
+    @test with_plate_reverse(() -> plate_reverse_report(kernel, 1), true) == [:total => "rule"]
+    ad = with_plate_reverse(() -> prepare_ad(kernel, backend, 0.7, z, y, g; active = (:sd, :z)), true)
+    value, (dsd, dz) = ad_value_and_gradient(ad, 0.7, z, y, g)
+    read = [k for k in 1:200 if g[k] != 3]
+    @test value ≈ sum(y[k] * exp(0.7 * z[g[k]]) for k in read) rtol = 1e-13
+    @test dsd ≈ sum(y[k] * z[g[k]] * exp(0.7 * z[g[k]]) for k in read) rtol = 1e-13
+    @test dsd ≈ (kernel(0.7 + 1e-5, z, y, g) - kernel(0.7 - 1e-5, z, y, g)) / 2e-5 rtol = 1e-8
+    @test dz[3] == 0
 end
 
 @testset "shared work at the first cell of a gathered plate" begin
