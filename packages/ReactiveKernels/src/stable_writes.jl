@@ -295,6 +295,11 @@ _rw_share!(n::_RwNotes, name::Symbol, held::Int) = held == _RW_NOT_HELD ? nothin
 _rw_write!(n::_RwNotes, name, ex::Expr, copied = nothing) =
     (push!(n.writes, _RwWrite(name, ex, n.at += 1, copy(n.path), copied)); nothing)
 
+# The name whose array `ex` writes, or `nothing`. Julia reads the name before what
+# stands beside it: `y[(y = zeros(2); 1)] = 3` writes the array that `y` was.
+_rw_target(ex::Expr, target) =
+    target isa Symbol && !haskey(_rw_closure_assigned!(Dict{Symbol,Int}(), ex, nothing), target) ? target : nothing
+
 # Runs `f` inside a branch, a loop, a `let` or a function of its own.
 function _rw_inside(f, n::_RwNotes, again::Bool, closure::Bool = false)
     id = n.ids += 1
@@ -351,7 +356,7 @@ function _rw_note!(n::_RwNotes, ex, held::Int)
         # `x[2:3] .= v` writes `x`; `xs[1] .= v` can write the array that `xs` holds there.
         slice = Meta.isexpr(left, :ref) && left.args[1] isa Symbol && _rw_slices(left)
         _rw_note!(n, left, held)
-        _rw_write!(n, left isa Symbol ? left : slice ? left.args[1] : nothing, ex)
+        _rw_write!(n, _rw_target(ex, left isa Symbol ? left : slice ? left.args[1] : nothing), ex)
     elseif _write_updating(head)
         _rw_note!(n, ex.args[2], _RW_HELD)
         _rw_note_left!(n, ex, ex.args[1], _RW_GIVEN)
@@ -433,7 +438,7 @@ function _rw_note_left!(n::_RwNotes, ex::Expr, left, kind::Int, copied::Vector{S
     elseif Meta.isexpr(left, :ref)
         foreach(a -> _rw_note!(n, a, _RW_NOT_HELD), @view left.args[2:end])
         left.args[1] isa Symbol || _rw_note!(n, left.args[1], _RW_NOT_HELD)
-        _rw_write!(n, left.args[1] isa Symbol ? left.args[1] : nothing, ex)
+        _rw_write!(n, _rw_target(ex, left.args[1]), ex)
     elseif Meta.isexpr(left, :(::)) && left.args[1] isa Symbol
         _rw_made!(n, left.args[1], kind, copied)
     elseif Meta.isexpr(left, (:tuple, :parameters))
@@ -474,7 +479,7 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, written::Expr = ex)
             _rw_note!(n, a, written_here && (a isa Symbol || base !== a) ? _RW_NOT_HELD : _RW_HELD)
         end
         fresh = base isa Expr && _rw_new(n, base, copied) != _RW_GIVEN
-        _rw_write!(n, base isa Symbol ? base : nothing, written, fresh ? copied : nothing)
+        _rw_write!(n, _rw_target(ex, base), written, fresh ? copied : nothing)
         base isa Symbol && _rw_share!(n, base, held)
         return
     end
