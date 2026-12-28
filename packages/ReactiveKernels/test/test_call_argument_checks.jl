@@ -447,4 +447,105 @@ end
     end
 end
 
+
+# The compiler keeps the array of an ordinary step (`2 .* w`, `x[index]`) unevaluated where
+# only cells and checks read it. The plate asks once per call whether the types are the
+# declared ones, and then runs the loop without the check of each cell.
+@kernel made_shared(w, ks) = begin
+    v = 2 .* w
+    out = plate(ks, Ref(v)) do s, v; twice_beside(v, s); end
+    r = sum(out)
+end
+@kernel first_plus(u::V, s::Float64) = begin
+    return u[1] + s
+end
+@kernel made_shared_read(w, ks) = begin
+    v = 2 .* w
+    out = plate(ks, Ref(v)) do s, v; first_plus(v, s); end
+    r = sum(out)
+end
+@kernel made_rows(w, ks) = begin
+    v = 2 .* ks
+    out = plate(v, Ref(w)) do s, w; twice_beside(w, s); end
+    r = sum(out)
+end
+@kernel made_rows_read(w, ks) = begin
+    v = 2 .* ks
+    out = plate(v, Ref(w)) do s, w; first_plus(w, s); end
+    r = sum(out)
+end
+@kernel made_rows_inside(w, ks) = begin
+    v = 2 .* ks
+    out = plate(v, Ref(w)) do s, w
+        y = s + 1.0
+        twice_beside(w, y)
+    end
+    r = sum(out)
+end
+@kernel view_plus(u::SubArray, s::Float64) = begin
+    return u[1] + s
+end
+@kernel chosen(x, index, ks) = begin
+    v = x[index]
+    squares = plate(v) do e; e * e; end
+    out = plate(ks, Ref(v)) do s, v; first_plus(v, s); end
+    r = sum(out) + sum(squares)
+end
+@kernel chosen_as_view(x, index, ks) = begin
+    v = x[index]
+    squares = plate(v) do e; e * e; end
+    out = plate(ks, Ref(v)) do s, v; view_plus(v, s); end
+    r = sum(out) + sum(squares)
+end
+# What the prepared `f` answers for `args` where its plate asks for the types: whether the
+# loop without the cells' checks runs. The test itself is evaluated, as it stands in the code.
+function without_cell_checks(f, args...)
+    signature, body = code_expr(f).args
+    asks(ex) = Meta.isexpr(ex, :if, 3) && ReactiveKernels._pr_type_guard(ex.args[1])
+    at = only(findall(asks, body.args))
+    # The loops of earlier plates are left out: no type depends on them.
+    before = filter(ex -> !Meta.isexpr(ex, :if), body.args[1:at-1])
+    question = Expr(:function, signature, Expr(:block, before..., body.args[at].args[1]))
+    Base.invokelatest(Core.eval(ReactiveKernels, question), f.constants, f.callables, args...)
+end
+refuses(f, T) = try
+    f()
+    false
+catch e
+    e isa MethodError && e.f isa ReactiveKernels._AuthoredInputCheck && typeof(only(e.args)) === T
+end
+told(f) = try f(); "" catch e; sprint(showerror, e) end
+const W, W32, KS, KS32 = [1.5, 2.5], Float32[1.5, 2.5], [0.5, 1.5, 2.5], Float32[0.5, 1.5]
+@testset "one question per call for an array that a step makes: $name" for (name, kernel, value, w, ks, T) in (
+        ("an argument only the check reads", made_shared, 9.0, W32, KS, Vector{Float32}),
+        ("an argument the cell reads", made_shared_read, 13.5, W32, KS, Vector{Float32}),
+        ("the rows", made_rows, 18.0, W, KS32, Float32), ("the rows, and an argument the cell reads", made_rows_read, 13.5, W, KS32, Float32),
+        ("a value of the rows", made_rows_inside, 24.0, W32, KS, Vector{Float32}))
+    f = prepare(kernel; want = :r)
+    @test f(W, KS) == value
+    @test without_cell_checks(f, W, KS)
+    # Another type is refused by the first cell, and by none if there is no row.
+    @test !without_cell_checks(f, w, ks)
+    @test refuses(() -> f(w, ks), T)
+    @test f(w, empty(ks)) == 0.0
+    @test without_cell_checks(f, W, Float64[])
+end
+# A chosen part `x[index]` can stand for a view, but its type is the copy's.
+@testset "one question per call for a part that is chosen" begin
+    copied, viewed = prepare(chosen; want = :r), prepare(chosen_as_view; want = :r)
+    @test occursin("_cell_array_gathered", string(code_expr(copied)))
+    x, index = [1.0, 2.0, 3.0], [1, 3]
+    @test copied(x, index, KS) == 17.5
+    @test without_cell_checks(copied, x, index, KS)
+    @test !without_cell_checks(viewed, x, index, KS)
+    @test refuses(() -> viewed(x, index, KS), V)
+    @test occursin("Write `view(x, index)` for a view.", told(() -> viewed(x, index, KS)))
+    # An element that is a view itself is one, and no copy.
+    columns = collect(eachcol([1.0 2.0; 3.0 4.0]))
+    @test viewed(columns, 2, KS) == 30.5
+    @test refuses(() -> copied(columns, 2, KS), eltype(columns))
+    @test !occursin("view(x, index)", told(() -> copied(columns, 2, KS)))
+    @test !without_cell_checks(copied, columns, 2, KS)
+end
+
 end
