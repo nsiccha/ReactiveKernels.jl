@@ -352,9 +352,13 @@ mutable struct _StoreMemo
     # (`_ReadFunction`, `_Unknown`). From then on a type may be another when the kernel runs:
     # `isbitstype(typeof(f))` differs. Only `_made_by_another` asks for this.
     guessed::Bool
+    # A row rewrite must also see @traceable methods added to Julia's functions.
+    include_extensions::Bool
 end
-_StoreMemo() = _StoreMemo(IdDict{Any,Any}(), IdDict{Any,Any}(), 0, Any[], false, IdDict{Any,Any}(),
-                          IdDict{Any,Any}(), nothing, IdDict{Any,Any}(), IdDict{Any,Any}(), false, false, false)
+_StoreMemo(; include_extensions = false) =
+    _StoreMemo(IdDict{Any,Any}(), IdDict{Any,Any}(), 0, Any[], false, IdDict{Any,Any}(),
+               IdDict{Any,Any}(), nothing, IdDict{Any,Any}(), IdDict{Any,Any}(),
+               false, false, false, include_extensions)
 
 # One reading of a function the source defines: the call, by its arguments and the
 # names in sight, and what it gives. `value`, `after` and `tried` are what is known
@@ -1681,9 +1685,9 @@ end
 # Every definition of `f` that `@traceable` saw, as `(parameters, body, module,
 # captures)`, looked up once: also one whose signature the sources above do not
 # describe, with a default, a keyword or an argument that is taken apart. None for
-# Julia's own functions.
+# Julia's own functions unless the caller asks for their extensions.
 function _known_sources(@nospecialize(f), memo)
-    _julia_function(f) && return Any[]
+    !memo.include_extensions && _julia_function(f) && return Any[]
     get!(() -> _in_latest_world(_found_sources, f), memo.sources, f)::Vector{Any}
 end
 function _found_sources(f)

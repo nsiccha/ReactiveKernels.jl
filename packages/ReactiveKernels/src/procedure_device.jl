@@ -26,7 +26,7 @@ function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
     constants = _slot_constant(k.constants, known)
-    code, callables = _arena_code(k, constants, callables, known, _calls_derivative(constants) ? f -> !(f isa Function) : Returns(false))
+    code, callables = _arena_code(k, constants, callables, known, constants === k.constants ? Returns(false) : f -> !(f isa Function))
     _DeviceKernel(code, constants, callables, lends)
 end
 _joins_a_list(ex) = _is_join(ex) || ex isa Expr && any(_joins_a_list, ex.args)

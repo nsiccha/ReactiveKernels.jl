@@ -248,12 +248,26 @@ const of_held = let rule = cells
         lp::Float64 = sum(2 .* rule(q, 0.5))
     end)
 end
+# A child kernel with a scan that calls a rule with storage of its own, in an arm of a cell.
+@kernel squares(x::Vector{Float64}, a::Float64) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        next = carry + a * square_stored(v)
+        (next, next)
+    end
+end
+@kernel of_child(q::Vector{Float64}) = begin
+    terms = plate(q, Ref(q)) do v, q
+        v > 0.9 ? last(squares(q, 2.0)) : square(v)
+    end
+    lp::Float64 = sum(terms)
+end
 @testset "a gradient in a slot takes the derivative of the rule" begin
     slope = External(:slope; inputs = (V,), outputs = (Float64, V))
     p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), slope, :q)])
     for (kernel, expected) in ((of_scaled, q -> (sum(q) / 2, fill(1.5, 3))), (of_cells, q -> (sum(q), fill(3.0, 3))),
                                (of_held, q -> (sum(q), fill(3.0, 3))), (of_chosen, q -> (sum(q), fill(3.0, 3))),
-                               (of_square, q -> (sum(abs2, q), 6 .* q)), (of_stored, q -> (sum(abs2, q), 6 .* q)))
+                               (of_square, q -> (sum(abs2, q), 6 .* q)), (of_stored, q -> (sum(abs2, q), 6 .* q)),
+                               (of_child, q -> (4 * sum(abs2, q) + q[2]^2, 24 .* q .+ [0.0, 6 * q[2], 0.0])))
         q = X[:, 1]
         value, g = prepare_nonallocating(p; externals = (; slope = DeviceGradient(KernelCallee(kernel))))(q)
         @test value ≈ expected(q)[1] && g ≈ expected(q)[2]

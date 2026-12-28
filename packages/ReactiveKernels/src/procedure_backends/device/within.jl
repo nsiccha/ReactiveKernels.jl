@@ -29,8 +29,12 @@ const _NoView = Union{Base.ReshapedArray{<:Any,<:Any,<:DeviceArray}, PermutedDim
 @inline Base.reshape(a::Base.ReshapedArray{<:Any,<:Any,<:DeviceArray}, dims::Dims) = reshape(parent(a), dims)
 @inline function Base.reshape(a::DeviceArray{T,N}, dims::Dims{M}) where {T,N,M}
     _entries(dims) == length(a) || _other_length(length(a), dims)
-    M == N == 1 ? (a isa Within ? a.array : a) : Base.ReshapedArray(a, dims, ())
+    M == N == 1 ? (a isa Within ? a.array : a) : _reshaped(a, dims)
 end
+@inline _reshaped(a::DeviceArray, dims::Dims) = Base.ReshapedArray(a, dims, ())
+# `reshape` of an `Array` is an `Array`. So is one of an array in the arena: two arms that
+# give a vector, one of them by `vec`, give the same type.
+@inline _reshaped(a::ArenaArray{T}, dims::Dims) where {T} = ArenaArray{T}(a.arena, a.before, dims)
 # A device cannot put a message together. This one is put together where it is printed.
 @noinline _other_length(n, dims) = throw(DimensionMismatch(LazyString("an array of ", n, " entries cannot have the size ", dims)))
 # `a[indices]`. Base throws where the new array has another size, with a message a device
