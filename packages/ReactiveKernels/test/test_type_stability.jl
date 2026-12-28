@@ -408,6 +408,40 @@ values_level() do
     @test_logs (:warn, r"`next` in the body of `path` is not concretely typed.*uninferred_curve\(x, a\)") prepare(U.step_arm)
 end end
 
+# A cell with several number types: the warning says what to write.
+@kernel cell_or_zero(x::Vector{Float64}) = begin
+    q = plate(x) do xi
+        xi > 0 ? xi : 0
+    end
+    total = sum(q)
+end
+@kernel cell_or_its_zero(x::Vector{Float64}) = begin
+    q = plate(x) do xi
+        xi > 0 ? xi : zero(xi)
+    end
+    total = sum(q)
+end
+@kernel cell_or_zero_untyped(x, s) = begin
+    q = plate(x) do xi
+        xi > 0 ? xi : 0
+    end
+    total = s * sum(q)
+end
+@testset "a cell of two number types is told to use `zero(xi)`" begin
+values_level() do
+    advice = r"The cell value of `q` is not concretely typed.*It can return `(Float64|Int64)` or `(Float64|Int64)`.*incorrect gradient.*write `zero\(xi\)`"
+    @test_logs (:warn, advice) prepare(cell_or_zero)
+    @test_logs min_level = Base.CoreLogging.Warn prepare(cell_or_its_zero)
+    # An input without a type: its example tells. Whole numbers have one type here.
+    untyped = @test_logs min_level = Base.CoreLogging.Warn prepare(cell_or_zero_untyped)
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    @test_logs (:warn, advice) prepare_ad(untyped, backend, [0.5, -1.0], 1.5; active = :s)
+    @test_logs min_level = Base.CoreLogging.Warn prepare_ad(untyped, backend, [1, -1], 1.5; active = :s)
+    # A function whose result has no known type keeps its own advice.
+    @test ReactiveKernels._several_number_types(Union{Float32,Float64,Int8})
+    @test !any(ReactiveKernels._several_number_types, (Any, Real, Float64, Union{Missing,Float64}, Union{Float64,Vector{Float64}}))
+end end
+
 # `type_stability = :error` refuses the program instead of warning (snag
 # `type-stability-c-7eeae56d`, user decision
 # `ReactiveKernels:snag.type-stability-c-7eeae56d/decisions/2026-10-27T20-42-40-959-1jkb0is`).

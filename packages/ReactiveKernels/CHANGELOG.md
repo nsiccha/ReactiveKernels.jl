@@ -22,6 +22,11 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Unreleased
+
+- **The warning about a cell of several number types says what to write.** For
+  `xi > 0 ? xi : 0` it now names both types and advises `zero(xi)` for the `0`.
+
 ## 0.2.418
 
 - **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
