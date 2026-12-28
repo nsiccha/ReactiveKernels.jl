@@ -62,13 +62,18 @@ function _shared_plate_ast(program::_PlateProgram)
     result = nothing
     if Meta.isexpr(body, :block) && !isempty(body.args) && last(body.args) === nothing
         scoped = _scoped_names!(Set{Symbol}(), _insert_source_markers(body))
-        filled = filter(in(scoped), Symbol[_program_parameter(p) for p in signature.args])
-        # A table or an entry of one (`_program_slot_arguments`) names no value.
-        length(filled) == 1 && !(only(filled) in _SHARED_NAMES_KEPT) &&
-            !startswith(String(only(filled)), "##plate_cache#") && (result = only(filled))
+        filled = Symbol[]
+        for parameter in (signature::Expr).args
+            name = _program_parameter(parameter)
+            name isa Symbol && name in scoped && push!(filled, name)
+        end
+        length(filled) == 1 && _names_value(only(filled)) && (result = only(filled))
     end
     _shared_names(program.ast; result)
 end
+# A table or an entry of one (`_program_slot_arguments`) names no value.
+_names_value(name::Symbol) =
+    !(name in _SHARED_NAMES_KEPT) && !startswith(String(name), "##plate_cache#")
 
 # The scope name of a statement that calls a compiled plate loop for what it
 # stores: the name of the array the loop fills, or `nothing`.
