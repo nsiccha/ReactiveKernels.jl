@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.412
+## 0.2.413
 
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
@@ -88,7 +88,26 @@ are recorded in the git history only.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.12.
 
+## 0.2.412
+
+- **Fixed:** takes back both changes of 0.2.411, which broke `plate_cell` for
+  cells that worked in 0.2.410:
+  - A cell that reads another plate's value stopped with
+    "type #f has no field f" or "type _AuthoredPlateOp has no field f" where
+    that plate's body is only one call of a function, or only an inner plate,
+    that takes something of the whole plate, as `f(a, t)` with `t` from `Ref(s)`.
+  - For cells that call a function passed in the `bindings` of
+    `kernel_from_expr`, some with `locality = :error` were refused, some failed
+    when called or in the device form, and some read a whole array where they had
+    read one entry.
+
+  Such a function used to find indices makes the cell read the whole array again,
+  as in 0.2.410, and `exp(v[end - r])` in a cell can again throw
+  "UndefVarError: `end` not defined".
+
 ## 0.2.411
+
+**Broken, do not use. Use 0.2.412**, which takes back both changes.
 
 - **Fixed:** a plate cell that calls a function passed in the `bindings` of
   `kernel_from_expr` to find its indices, as `coord` and `slots` in
