@@ -180,7 +180,7 @@ function _stable_producer(scope, p::Plan, v::Value)
         return link === nothing ? nothing : _stable_producer(scope, link[1], link[2])
     end
     r isa Recipe && length(r.outputs) == 1 || return nothing
-    r.op isa _KernelSourceOp && !(r.op.f isa _KernelSource) && return nothing
+    r.op isa _KernelSourceOp && !(getfield(r.op, :f) isa _KernelSource) && return nothing
     # A value that is another under a new name (`mu::AbstractVector = m`) is
     # defined as that value is.
     _stable_renames(r) && return _stable_producer(scope, p, only(r.inputs))

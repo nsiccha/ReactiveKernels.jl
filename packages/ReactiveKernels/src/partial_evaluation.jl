@@ -1500,10 +1500,11 @@ end
 # even when their authored graphs prove the element and allocation types.
 # Use the same graph walk as native lowering's type check for these prefix
 # nodes.
-_partial_prefix_type(op, types) = something(_inferred_recipe_type(op, types), Union{})
+Base.@nospecializeinfer _partial_prefix_type(@nospecialize(op), types) = something(_inferred_recipe_type(op, types), Union{})
 _partial_prefix_type(op::_GuardedOp{N}, types) where {N} =
     _partial_prefix_type(getfield(op, :f), types[1:N])
-function _partial_prefix_type(op::Union{_AuthoredPlateOp,_AuthoredScanOp,PreparedKernel}, types)
+Base.@nospecializeinfer function _partial_prefix_type(
+        @nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp,PreparedKernel}), types)
     T = _checked_recipe_type!(_UninferredValue[], op, types, Symbol[])
     T === nothing ? Any : T
 end

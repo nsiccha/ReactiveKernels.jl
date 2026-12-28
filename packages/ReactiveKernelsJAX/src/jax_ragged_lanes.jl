@@ -8,10 +8,10 @@ _jax_lane_row_type(T) = T isa Type && T <: AbstractVector &&
 _jax_lane_scalar_row_type(T) = T isa Type && T <: AbstractVector{<:Real}
 _jax_lane_entry_type(T) = _jax_lane_row_type(T) ? eltype(eltype(T)) : eltype(T)
 
-function _jax_ragged_sum_ports(body, op, port_of)
-    length(body.recipes) == 2 && isempty(op.axis_checks) || return nothing
+Base.@nospecializeinfer function _jax_ragged_sum_ports(body, @nospecialize(op), port_of)
+    length(body.recipes) == 2 && isempty(getfield(op, :axis_checks)) || return nothing
     inner, total = body.recipes
-    inner.op isa _AuthoredPlateOp && isempty(inner.op.axis_checks) &&
+    inner.op isa _AuthoredPlateOp && isempty(getfield(inner.op, :axis_checks)) &&
         length(inner.outputs) == 1 && length(total.outputs) == 1 &&
         !inner.effectful && !total.effectful && length(total.inputs) == 1 || return nothing
     total.op === sum || (_plain_sum_recipe(total) && _kernel_operation_identity(total) === sum) ||
@@ -22,7 +22,7 @@ function _jax_ragged_sum_ports(body, op, port_of)
     ports = [get(port_of, id(v), 0) for v in inner.inputs]
     # An operand that contributes a broadcast axis must appear at both levels.
     sort(unique(ports)) == collect(1:length(body.have)) || return nothing
-    inner_body = inner.op.kernel.plan
+    inner_body = _jax_body(inner.op)
     length(inner_body.have) == length(ports) && length(inner_body.want) == 1 || return nothing
     ports
 end
@@ -30,8 +30,8 @@ end
 # A scalar has no broadcast axis. A scalar column captured by the inner
 # plate still maps over the outer rows; each row supplies its scalar value.
 # Other inner captures remain shared and emission checks they are scalars.
-function _jax_ragged_atomic(op, ports, types)
-    inner = first(op.kernel.plan.recipes).op
+Base.@nospecializeinfer function _jax_ragged_atomic(@nospecialize(op), ports, types)
+    inner = first(_jax_body(op).recipes).op
     union(Int[typeof(op).parameters[2]...],
           (ports[i] for i in typeof(inner).parameters[2]
            if !_jax_lane_scalar_row_type(types[ports[i]])))
@@ -48,7 +48,7 @@ function _jax_lane_sources!(points, sources, body, ports, data, descend)
         r.op isa _KernelSourceOp && _has_source(r) || continue
         push!(sources, r.source)
         _jax_lane_points!(points, r, body.graph, ports, data, made)
-        branch = r.op.f
+        branch = getfield(r.op, :f)
         descend && branch isa _KernelBranch || continue
         names = _recipe_source_names(r)
         for arm in (branch.then_spec, branch.else_spec)
@@ -334,7 +334,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
                               v.T isa Type && v.T <: Real && isempty(v.extent)
         supported || return whole()
     end
-    inner = first(op.plate.kernel.plan.recipes)
+    inner = first(_jax_body(op.plate).recipes)
     ports = op.nested.ports
     types = [mapped[i] ? _jax_lane_entry_type(base[i].T) : base[i].T for i in ports]
     links = [mapped[i] ? nothing : (p, op.recipe.inputs[i]) for i in ports]
@@ -363,7 +363,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     for pattern in op.patterns
         decisions = IdDict{Any,Bool}(op.nodes[c] => b for (c, b) in pattern)
         cell, wants = _jax_with_lane_decisions(decisions) do
-            _jax_plan_function!(ctx, :lane_cell, inner.op.kernel.plan, types; links, active_cells = true)
+            _jax_plan_function!(ctx, :lane_cell, _jax_body(inner.op), types; links, active_cells = true)
         end
         v = only(wants)
         if !(v.T isa Type && v.T <: Union{Float32,Float64}) || !isempty(v.extent)

@@ -2877,7 +2877,7 @@ end
     checks = _authored_argument_checks(_AuthoredCallCheck{Types,Names}(()))
     Expr(:block, [:($(checks[i])(args[$i])) for i in 1:N]..., :(nothing))
 end
-_authored_check(f) = f isa Union{_AuthoredInputCheck,_AuthoredCallCheck}
+Base.@nospecializeinfer _authored_check(@nospecialize(f)) = f isa Union{_AuthoredInputCheck,_AuthoredCallCheck}
 
 # What a recipe's assignment does to its output, for every lowering of a plan:
 # native code, the plan rewrites and each source target. `x::T = expr` in a

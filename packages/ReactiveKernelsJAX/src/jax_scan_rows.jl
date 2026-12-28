@@ -72,7 +72,7 @@ end
 # at the same point in the subject program, including preceding checks.
 function _jax_record_plate_call(ctx, p, recipe, E, inputs, mapped, cell, args)
     ctx.mod.layout === :padded && _jax_numeric_tuple(E) && count(mapped) == 1 || return nothing
-    (recipe.effectful || _any_of(r -> r.effectful, recipe.op.kernel.plan.recipes)) && return nothing
+    (recipe.effectful || _any_of(r -> r.effectful, _jax_body(recipe.op).recipes)) && return nothing
     i = findfirst(mapped)
     v = inputs[i]
     plan = get(ctx.mod.helper_names, (:record_axis, ctx.scope, v.code, v.extent), nothing)

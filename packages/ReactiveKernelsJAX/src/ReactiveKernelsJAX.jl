@@ -90,7 +90,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _nested_loop_iterations, _one_part_cell_form, _only_indexed, _parentmodule, _partial_constants,
     _partial_prefix_type, _partial_prefix_values, _partial_source_op, _partial_split,
     _partial_split_parts, _partial_subplan, _partition_lanes_op, _partition_order,
-    _plain_sum_recipe, _plate_array_fold, _plate_atomic, _plate_batching_positions,
+    _plain_sum_recipe, _plate_array_fold, _plate_batching_positions,
     _plate_batching_reduce, _plate_dependencies, _plate_repeated_logsumexp, _pointwise_cell_form,
     _prepare_plan, _provided_source, _push_each!, _random_index_candidate, _random_signed_uniform,
     _readonly_gather, _recipe_line, _recipe_source_names, _record_array, _record_entries,

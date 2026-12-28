@@ -18,7 +18,7 @@ _jax_dispatch_types(args) =
 # A categorical label (`_label_struct`) orders by its array's levels, which
 # the module does not hold, so a call that orders labels (`_LABEL_ORDERINGS`,
 # records.jl) is refused.
-function _jax_check_label_order(ctx::_JaxContext, f, args::Vector{_PyVal})
+Base.@nospecializeinfer function _jax_check_label_order(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal})
     typeof(f) in _LABEL_ORDERINGS || any(a -> _jax_argument_type(a) in _LABEL_ORDERINGS, args) ||
         return nothing
     k = findfirst(a -> _holds_label(_jax_argument_type(a)), args)

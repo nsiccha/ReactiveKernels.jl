@@ -344,7 +344,7 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     keys = _vector(i -> padded ? _jax_padded_row_key(ctx, args[i]) : _jax_chain_key(ctx, args[i]),
                    Union{Nothing,String}, each)
     _any_of(isnothing, keys) && return nothing
-    isempty(recipe.op.axis_checks) || return nothing
+    isempty(getfield(recipe.op, :axis_checks)) || return nothing
     types = Any[i in each ? eltype(eltype(x.T)) : mapped[i] ? eltype(x.T) : _jax_unref(x.T)
                 for (i, x) in enumerate(args)]
     extents = Bool[!(i in each) && !isempty(x.extent) for (i, x) in enumerate(args)]
@@ -353,12 +353,12 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     group_rows = Bool[extents[i] && (mapped[i] ? _jax_nested_rows(x.T) : _jax_group_rows(x))
                       for (i, x) in enumerate(args)]
     cell, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, recipe, :cell),
-                                               recipe.op.kernel.plan, types; extents, group_rows)
+                                               _jax_body(recipe.op), types; extents, group_rows)
     # One vmap can reorder authored effects from different rows. A runtime
     # check keeps the compact form: a padded plate's ordinary traversal is a
     # `jax.vmap` too, where `_rk_check` tests every cell at once, so both
     # forms run the cell's checks in program order, each over all entries.
-    padded && (recipe.effectful || _any_of(r -> r.effectful, recipe.op.kernel.plan.recipes)) &&
+    padded && (recipe.effectful || _any_of(r -> r.effectful, _jax_body(recipe.op).recipes)) &&
         return nothing
     E = _jax_typeof(only(wants))
     E <: Number || _jax_number_fields(E) || return nothing
@@ -397,8 +397,8 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     end
     dtypes = _jax_chain_dtypes(E)
     vector_read = _jax_requested_layout() === :rounds && !recipe.effectful &&
-                  !_any_of(r -> r.effectful, recipe.op.kernel.plan.recipes) &&
-                  _jax_chain_lookup_cell(recipe.op.kernel.plan, types, each)
+                  !_any_of(r -> r.effectful, _jax_body(recipe.op).recipes) &&
+                  _jax_chain_lookup_cell(_jax_body(recipe.op), types, each)
     options = vector_read ? ", vector_read=True" : ""
     call = "_rk_map_rows(" * join((cell, _jax_chain_tuple(columns), _jax_chain_tuple(axes), layout, dtypes,
                                    _jax_chain_bool(sum_rows), _jax_chain_tuple(domains)), ", ") * options * ")"
@@ -594,7 +594,7 @@ function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
         ctx.mod.layout === :padded || return nothing
         _jax_is_nested_sum(body) || return _jax_row_statements(ctx, p, recipe, body, inputs, mapped)
     end
-    isempty(body.checks) && isempty(recipe.op.axis_checks) || return nothing
+    isempty(body.checks) && isempty(getfield(recipe.op, :axis_checks)) || return nothing
     pos = findfirst(r -> r.op isa _AuthoredScanOp, body.recipes)
     if pos === nothing && (isempty(body.recipes) || !(first(body.recipes).op isa _AuthoredPlateOp))
         return nothing
@@ -652,7 +652,7 @@ end
 # The numbers come from plates of their own, over the same arguments. What is left is an
 # inner plate and its sum, whose cells need no padding. `nothing` for any other cell.
 function _jax_row_statements(ctx, p, recipe, body, inputs, mapped)
-    length(body.recipes) > 2 && isempty(body.checks) && isempty(recipe.op.axis_checks) &&
+    length(body.recipes) > 2 && isempty(body.checks) && isempty(getfield(recipe.op, :axis_checks)) &&
         !recipe.effectful && !any(r -> r.effectful, body.recipes) || return nothing
     leading, rest = body.recipes[1:end-2], body.recipes[end-1:end]
     _jax_is_nested_sum(_partial_subplan(body, body.have, body.want, rest)) || return nothing
@@ -693,7 +693,7 @@ function _jax_row_statements(ctx, p, recipe, body, inputs, mapped)
         # only they read can go.
         kept = [i for i in eachindex(have) if id(have[i]) in read]
         r = plate(_partial_subplan(body, have[kept], body.want, rest), values[kept], axes[kept], recipe.outputs)
-        _jax_compact_plate(ctx, p, r, r.op.kernel.plan, args[kept], axes[kept])
+        _jax_compact_plate(ctx, p, r, _jax_body(r.op), args[kept], axes[kept])
     catch e
         e isa JAXEmissionError || rethrow()
         nothing
@@ -795,9 +795,9 @@ function _jax_chain_scan_body(ctx, p, recipe, body, inputs, mapped, pos, guards)
     event_inputs = (; columns = [_PyVal("_rk_flat_values(" * normalized * "[" * string(i - 1) * "])",
                                         eltype(v.T)) for (i, v) in enumerate(columns)],
                     tables = [(inputs[i], mapped[i]) for i in shared_ports], tags = tags_out,
-                    pure = !scan.effectful && !_any_of(r -> r.effectful, op.kernel.plan.recipes),
+                    pure = !scan.effectful && !_any_of(r -> r.effectful, _jax_body(op).recipes),
                     checked = Ref(false), values = String[])
-    step, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, scan, :step), op.kernel.plan,
+    step, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, scan, :step), _jax_body(op),
                                                types; extents, event_inputs)
     E = _jax_typeof(wants[2])
     dtypes = _jax_chain_dtypes(E)

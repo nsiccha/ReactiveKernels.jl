@@ -8,6 +8,7 @@ haskey(ENV, "RK_JAX_PLATE_GROUPS") &&
 # ReactiveKernelsPPLExamples runs `test_jax_ode.jl` with the native solvers.
 const FILES = [
     "test_jax_package.jl",
+    "test_jax_compiles_once.jl",
     "test_jax_array_lists.jl",
     "test_jax_dotted_stores.jl",
     "test_jax_source.jl",
