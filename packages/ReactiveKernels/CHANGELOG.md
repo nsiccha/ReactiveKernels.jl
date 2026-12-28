@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.414
+## 0.2.415
 
 - **Fixed:** a kernel could call a function of another kernel, without an error.
   Of two kernels whose texts differ only in the generated name of a function
@@ -99,6 +99,18 @@ are recorded in the git history only.
   ReactiveKernelsCpp 0.1.18 and ReactiveKernelsJAX 0.1.12; `js_source` does it with this version.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.12.
+
+## 0.2.414
+
+- **Fixed:** a gradient written into the caller's array could overwrite other memory.
+  `ad_value_and_gradient!`, `ad_value_and_pullback!`, `ad_hvp!`, `ad_gradient_and_hvp!`,
+  `ad_third!` and `ad_gradient_hvp_and_third!` with one active array did not compare the
+  length of a destination with that of the array. With Enzyme a shorter destination was
+  written past its end without an error, and in a longer one the entries behind the
+  gradient were set to zero.
+- **Breaking:** a destination of another length now throws a `DimensionMismatch` before
+  anything is written, as it already did with several active inputs. Pass an array with
+  one entry for each entry of the active array, such as `similar(x)`.
 
 ## 0.2.413
 

@@ -3421,8 +3421,9 @@ const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
 @testset "an input declared for any storage is taken as a dense array" begin
     text(kernel; options...) = string(jax_source(kernel; options...))
     @test text(open_storage) == text(open_storage; types = DENSE_STORAGE)
-    @test text(open_storage; prepare = :prepare_data, data = (; X = [1.0 2.0; 3.0 4.0])) ==
-        text(open_storage; prepare = :prepare_data, data = (; X = [1.0 2.0; 3.0 4.0]), types = DENSE_STORAGE)
+    # Also where the inputs outside of `data` go into functions of their own.
+    data, functions = (; X = [1.0 2.0; 3.0 4.0]), (value = :value,)
+    @test text(open_storage; data, functions) == text(open_storage; data, functions, types = (; w = Vector{Float64}))
     for (kernel, type) in ((open_number, "Real"), (open_elements, "AbstractVector"), (open_real_elements, "AbstractVector{Real}"))
         @test_throws "the HAVE value `x` has type `$type`; pass a concrete type with `types`" jax_source(kernel)
     end
