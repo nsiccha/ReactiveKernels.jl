@@ -9,6 +9,7 @@ include("run_files.jl")
 @testset "stable rewrites with MutatingFunctions loaded" begin
     RunFiles.load(@__MODULE__, only(RunFiles.choose(
         ["test_stable_rewrites.jl:log(exp(u)) across statements",
-         "test_stable_rewrites.jl:plate outputs and inline predictors"],
+         "test_stable_rewrites.jl:plate outputs and inline predictors",
+         "test_stable_rewrites.jl:a block that ends by assigning a name"],
         ["test_stable_rewrites.jl"]; dir = @__DIR__)))
 end
