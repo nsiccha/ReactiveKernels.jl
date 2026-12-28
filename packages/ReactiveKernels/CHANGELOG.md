@@ -37,6 +37,8 @@ are recorded in the git history only.
 - **Undotted sums join.** `x + y`, `x - y` and `-x` of vectors or matrices run in
   one loop with the elementwise steps beside them, in `prepare_into` and in
   `prepare_nonallocating`. Arrays of two sizes still throw `DimensionMismatch`.
+  A total of such a step adds in the order of the loop, as that of a dotted step
+  does, so its last digit can change.
 
 ## 0.2.417
 
