@@ -10,6 +10,8 @@ const _ODE_ENTRIES = (
 _ode_decay(t, u, k) = -k .* u
 _ode_time_rhs(t, u, k) = (-k * t) .* u
 _ode_bad_rhs(t, u) = [u[1], u[1]]
+# This is t + c, and 0/0 at t = c only.
+_ode_gap(t, u, c) = [(t^2 - c^2) / (t - c)]
 # Blows up at t = 1 / (k * y0): no method integrates past it.
 _ode_blowup(t, u, k) = k .* u .^ 2
 _ode_blowup_loss(solve, p, ts) = sum(solve(_ode_blowup, [1.0], 0.0, ts,
@@ -144,6 +146,34 @@ end
                 1e-9, 1e-11, 10000, 1.0, (rates = [0.7, 1000.0], order = [1, 2]))
             @test stiff[:, 1] ≈ exp.(-0.7 .* stiff_times) rtol=2e-7
             @test stiff[:, 2] ≈ exp.(-1000.0 .* stiff_times) atol=3e-10
+        end
+    end
+    @testset "the right-hand side is not finite at output $k" for k in 1:4
+        ts = [0.5, 1.0, 1.5, 2.0]
+        out = solve(_ode_gap, [0.0], 0.0, ts, 1e-9, 1e-9, 10000, ts[k])
+        @test out[:, 1] ≈ ts .^ 2 ./ 2 .+ ts[k] .* ts rtol=2e-7
+    end
+    @testset "an output that falls on the start" begin
+        # On the solver's own scale the first time is zero.
+        out = solve(_ode_decay, [1.4], 0.0, [5e-324, 5.0, 10.0], 1e-9, 1e-9, 10000, 0.7)
+        @test out[1, 1] == 1.4
+        @test out[2:3, 1] ≈ 1.4 .* exp.(-0.7 .* [5.0, 10.0]) rtol=2e-6
+    end
+    @testset "a start of $S and times of $T" for S in (Float32, Float64), T in (Float32, Float64)
+        # Scaled in 32 bits, the last time of the first case lies above 1.
+        t0, ts = S(0.1), T[0.3, 0.7, 1.9]
+        out = solve(_ode_decay, [1.4], t0, ts, 1e-9, 1e-9, 10000, 0.7)
+        @test out[:, 1] ≈ 1.4 .* exp.(-0.7 .* (Float64.(ts) .- Float64(t0))) rtol=2e-8
+    end
+    if alg isa DP5
+        @testset "more outputs take no more calls of the right-hand side" begin
+            calls = map((3, 23)) do n
+                count = Ref(0)
+                solve((t, u) -> (count[] += 1; [cos(t)]), [0.0], 0.0,
+                    collect(range(0.1, 2.0; length = n)), 1e-9, 1e-9, 10000)
+                count[]
+            end
+            @test calls[1] == calls[2]
         end
     end
     @testset "ordinary Reverse, including all times" begin
