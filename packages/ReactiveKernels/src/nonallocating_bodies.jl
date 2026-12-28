@@ -110,6 +110,16 @@ function _body_declared!(names::Set{Symbol}, ex)
     names
 end
 
+# The names a `let` binds before its body runs.
+function _body_let_names!(names::Set{Symbol}, ex::Expr)
+    for binding in _body_let_bindings(ex)
+        _lhs_names!(names, Meta.isexpr(binding, :(=), 2) ? binding.args[1] : binding)
+    end
+    names
+end
+_body_let_bindings(ex::Expr) = Meta.isexpr(ex.args[1], :block) ?
+    filter(a -> !(a isa LineNumberNode), ex.args[1].args) : Any[ex.args[1]]
+
 # The scope of a body, with the names that are its own: those it declares
 # `local`, and those it assigns that no enclosing scope has. In a loop they are
 # new in every iteration, as in Julia.
@@ -206,6 +216,8 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
         return all(st.args) do a
             a isa Symbol || Meta.isexpr(a, :(=), 2) && _body_statement!(out, b, a, scope)
         end
+    elseif st.head === :let && length(st.args) == 2
+        return _body_let!(out, b, nothing, st, scope)
     elseif st.head in _BODY_STORES && length(st.args) == 2
         lhs, rhs = st.args
         if lhs isa Symbol
@@ -244,7 +256,8 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
         variable = spec.args[1]
         outer = _body_loop_variables!(copy(scope), variable)
         outer === nothing && return false
-        range = _body_value(b, spec.args[2], scope)
+        range = _body_operand!(out, b, spec.args[2], scope)
+        range === nothing && return false
         statements = Any[]
         index = variable isa Symbol ? outer[variable] : gensym(:entry)
         variable isa Symbol || _body_loop_fields!(statements, index, variable.args, outer)
@@ -264,8 +277,7 @@ function _body_statement!(out::Vector{Any}, b::_BodyLowering, st, scope::Dict{Sy
         push!(out, Expr(:body_inbounds, statements...))
         return true
     elseif st.head === :call
-        push!(out, Expr(:(=), gensym(:statement), _body_value(b, st, scope)))
-        return true
+        return _body_assign!(out, b, gensym(:statement), st, scope)
     end
     false
 end
@@ -281,7 +293,9 @@ _body_operator(head::Symbol) = GlobalRef(Base, head === :(+=) ? :+ : head === :(
 function _body_branch!(arm!, out::Vector{Any}, b::_BodyLowering, ex::Expr, scope::Dict{Symbol,Any})
     lines = _nonalloc_straight_line(ex.args[1])
     lines !== nothing && isempty(lines[1]) || return false
-    branch = Expr(:if, _body_value(b, lines[2], scope))
+    condition = _body_operand!(out, b, lines[2], scope)
+    condition === nothing && return false
+    branch = Expr(:if, condition)
     for arm in ex.args[2:end]
         statements = Any[]
         arm!(statements, arm) || return false
@@ -303,8 +317,18 @@ function _body_assign!(out::Vector{Any}, b::_BodyLowering, name, rhs, scope::Dic
         # `a = b = value`
         _body_statement!(out, b, rhs, scope) || return false
         return _body_assign!(out, b, name, rhs.args[1], scope)
+    elseif _body_operation(rhs)
+        return _body_operation!(out, b, name, rhs, scope)
     end
-    value = _body_value(b, rhs, scope)
+    if Meta.isexpr(rhs, :let, 2)
+        value = _body_value(b, rhs, scope)
+        # As a conditional: a block of plain scalar math stays the expression it is.
+        value.args[1] === nothing || !isempty(value.args[2].calls) ||
+            return (push!(out, Expr(:(=), name, value)); true)
+        return _body_let!(out, b, name, rhs, scope)
+    end
+    value = _body_operand!(out, b, rhs, scope)
+    value === nothing && return false
     if (Meta.isexpr(rhs, :if, 3) || Meta.isexpr(rhs, :elseif, 3)) &&
        (value.args[1] === nothing || !isempty(value.args[2].calls))
         return _body_branch!((arm, ex) -> _body_assign!(arm, b, name, ex, scope), out, b, rhs, scope)
@@ -343,9 +367,201 @@ function _body_store!(out::Vector{Any}, b::_BodyLowering, head::Symbol, lhs, rhs
     array = _symbol_get(scope, lhs.args[1], nothing)
     array isa Symbol || return false
     indices = _kernel_ref_indices(lhs.args[1], lhs.args[2:end])
+    if _body_has_inline(rhs)
+        # `x[i] += v` reads `x[i]` before it computes `v`.
+        head === :(=) || return _body_store!(out, b, :(=), lhs,
+                                             Expr(:call, _body_operator(head), lhs, rhs), scope)
+        value = gensym(:value)
+        _body_assign!(out, b, value, rhs, scope) || return false
+        scope = copy(scope)
+        scope[value] = value
+        rhs = value
+    end
     push!(out, Expr(head, Expr(:ref, array, (_body_value(b, i, scope) for i in indices)...),
                     _body_value(b, rhs, scope)))
     true
+end
+
+# --- blocks and calls that run in place ----------------------------------------
+
+# The statements of `let a = x; …; value end`, with a name of its own for each name
+# it binds or makes: `name = value` at its end, or no value where `name` is `nothing`.
+# What it assigns of the scope around it, it assigns there, as in Julia.
+function _body_let!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, scope::Dict{Symbol,Any})
+    inner, formals = scope, Set{Symbol}()
+    for binding in _body_let_bindings(ex)
+        if Meta.isexpr(binding, :(=), 2)
+            binding, value = binding.args
+            binding isa Symbol || return false
+            own = gensym(binding)
+            _body_assign!(out, b, own, value, inner) || return false
+            push!(formals, binding)
+        else
+            binding isa Symbol || return false
+            own = gensym(binding)
+        end
+        # The value before it was read by the names so far.
+        inner = copy(inner)
+        inner[binding] = own
+    end
+    body = ex.args[2]
+    if name === nothing
+        statements = Meta.isexpr(body, :block) ? body.args : Any[body]
+        return _body_own_statements!(out, b, body, statements, inner, formals) !== nothing
+    end
+    lines = _nonalloc_straight_line(body)
+    lines === nothing && return false
+    inner = _body_own_statements!(out, b, body, lines[1], inner, formals)
+    inner !== nothing && _body_assign!(out, b, name, lines[2], inner)
+end
+
+# Translate `statements` of `body`, whose own scope starts with the names `formals`
+# bound. The scope at their end, or `nothing`. A name declared with a type
+# (`local x::Float64`) converts what it is assigned.
+function _body_own_statements!(out::Vector{Any}, b::_BodyLowering, body, statements,
+                               scope::Dict{Symbol,Any}, formals::Set{Symbol})
+    declared = _body_declared!(Set{Symbol}(), body)
+    isdisjoint(declared, formals) || return nothing
+    types = Dict{Symbol,Any}()
+    for st in statements, a in (Meta.isexpr(st, :local) ? st.args : ())
+        Meta.isexpr(a, :(::), 2) && a.args[1] isa Symbol && a.args[2] isa Type &&
+            (types[a.args[1]] = a.args[2])
+    end
+    scope, own = _body_inner_scope(scope, body)
+    if !isempty(types)
+        # Only names that direct statements assign, each to one value: what the
+        # recipes of a kernel called here are.
+        body = Expr(:block, statements...)
+        assigned = _body_assigned_anywhere!(Set{Symbol}(), Expr(:block,
+            (st for st in statements if !(Meta.isexpr(st, :(=), 2)))...))
+        isdisjoint(keys(types), assigned) || return nothing
+        statements = Any[]
+        for st in body.args
+            Meta.isexpr(st, :local) && (st = Expr(:local, (Meta.isexpr(a, :(::), 2) ?
+                a.args[1] : a for a in st.args)...))
+            push!(statements, st)
+            Meta.isexpr(st, :(=), 2) || continue
+            names = filter(n -> haskey(types, n), collect(_lhs_names!(Set{Symbol}(), st.args[1])))
+            for n in names
+                push!(statements, Expr(:(=), n, Expr(:call, GlobalRef(Base, :convert), types[n], n)))
+            end
+        end
+    end
+    _body_statements!(out, b, statements, scope, union!(own, formals), copy(formals))
+end
+
+# Whether `ex` calls an operation of a kernel by its value, as the recipes of a
+# kernel called in a loop or a branch stand in the source around the call.
+_body_operation(ex) = Meta.isexpr(ex, :call) && ex.args[1] isa QuoteNode &&
+    ex.args[1].value isa _KernelSourceOp
+
+# `name = operation(arguments…)`: the statements of the operation's own source, over
+# its arguments, with the names of the module it was written in.
+function _body_operation!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, scope::Dict{Symbol,Any})
+    records = _operation_records(ex.args[1].value, length(ex.args) - 1)
+    isempty(records) && return false
+    parameters, source, mod, captures = only(records)
+    allunique(parameters) || return false
+    inner = Dict{Symbol,Any}()
+    for (key, value) in pairs(captures)
+        inner[key] = value isa Type || isbits(value) && !(value isa Nothing) ? value : nothing
+    end
+    formals = Set{Symbol}(parameters)
+    assigned = _body_assigned_anywhere!(Set{Symbol}(), source)
+    for (parameter, argument) in zip(parameters, @view ex.args[2:end])
+        operand = argument isa Symbol ? _symbol_get(scope, argument, nothing) : argument
+        operand === nothing && return false
+        if operand isa Expr || parameter in assigned
+            own = gensym(parameter)
+            _body_assign!(out, b, own, argument, scope) || return false
+            operand = own
+        end
+        inner[parameter] = operand
+    end
+    ctx = b.ctx
+    own = _BodyLowering(_FusedDecomposition(mod, ctx.argmap, ctx.argtypes, ctx.stmts, ctx.ops,
+        ctx.caches, ctx.offset, ctx.cache_apply, ctx.guards, ctx.active), b.guards)
+    lines = _nonalloc_straight_line(source)
+    lines === nothing && return false
+    inner = _body_own_statements!(out, own, source, lines[1], inner, formals)
+    inner !== nothing && _body_assign!(out, own, name, lines[2], inner)
+end
+
+# The value of `ex` (`_body_value`), after the statements of the blocks and operations
+# in it, or `nothing`.
+function _body_operand!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol,Any})
+    value = _body_value(b, ex, scope)
+    _body_has_inline(ex) && (value.args[1] === nothing || !isempty(value.args[2].calls)) ||
+        return value
+    taken = copy(scope)
+    ex = _body_take_inline!(out, b, ex, taken)
+    ex === nothing ? nothing : _body_value(b, something(ex), taken)
+end
+
+# Whether `ex` has a `let` or an operation (`_body_operation`) in a place that
+# `_body_take_inline!` reaches.
+_body_has_inline(ex) = ex isa Expr && (ex.head === :let || _body_operation(ex) ||
+    (ex.head in _BODY_STRICT ? any(_body_has_inline, ex.args) :
+     ex.head === :ref && _body_has_inline(ex.args[1])))
+const _BODY_STRICT = (:call, :., :tuple, :vect, :..., Symbol("'"))
+
+# `ex` with a name in the place of each `let` and operation in it, whose statements
+# go to `out`. Julia evaluates operands from left to right, so one before a `let` gets
+# a name too, unless the `let` cannot change its value. `nothing` where the order
+# would differ.
+function _body_take_inline!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol,Any})
+    _body_has_inline(ex) || return Some(ex)
+    if ex.head === :let || _body_operation(ex)
+        _body_rebinds(ex, scope, Set{Symbol}()) && return nothing
+        return _body_taken!(out, b, ex, scope)
+    end
+    args = copy(ex.args)
+    last_inline = ex.head === :ref ? 1 : findlast(_body_has_inline, args)::Int
+    for k in 1:last_inline
+        # A callee is a constant.
+        k == 1 && ex.head in (:call, :.) && (_body_has_inline(args[k]) ? (return nothing) : continue)
+        taken = (_body_has_inline(args[k]) ? _body_take_inline! : _body_hold!)(out, b, args[k], scope)
+        taken === nothing && return nothing
+        args[k] = something(taken)
+    end
+    Some(Expr(ex.head, args...))
+end
+function _body_taken!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol,Any})
+    name = gensym(:taken)
+    _body_assign!(out, b, name, ex, scope) || return nothing
+    scope[name] = name
+    Some(name)
+end
+# An operand whose value is fixed here, before the statements of a later one. Julia
+# reads the arrays of a dotted call when it runs the loop, after its operands.
+function _body_hold!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol,Any})
+    ex isa Expr && ex.head !== :quote || return Some(ex)
+    dotted = ex.head === :. && Meta.isexpr(ex.args[2], :tuple) ||
+        ex.head === :call && ex.args[1] isa Symbol && _nonalloc_undotted(ex.args[1]) !== nothing
+    dotted || ex.head in (:tuple, :...) || return ex.head in (:parameters, :kw) ? Some(ex) :
+        _body_taken!(out, b, ex, scope)
+    args = copy(ex.args)
+    for k in (dotted ? 2 : 1):length(args)
+        held = _body_hold!(out, b, args[k], scope)
+        held === nothing && return nothing
+        args[k] = something(held)
+    end
+    Some(Expr(ex.head, args...))
+end
+
+# Whether `ex` assigns a name of the scope around it, which an operand before it may
+# have read. `hidden` are the names that `ex` has bound itself.
+function _body_rebinds(ex, scope::Dict{Symbol,Any}, hidden::Set{Symbol})
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    if ex.head === :let
+        hidden = _body_declared!(_body_let_names!(copy(hidden), ex), ex.args[2])
+        return any(a -> _body_rebinds(Meta.isexpr(a, :(=), 2) ? a.args[2] : a, scope, hidden),
+                   _body_let_bindings(ex)) || _body_rebinds(ex.args[2], scope, hidden)
+    elseif ex.head in _BODY_STORES && length(ex.args) == 2
+        any(n -> haskey(scope, n) && !(n in hidden), _lhs_names!(Set{Symbol}(), ex.args[1])) &&
+            return true
+    end
+    any(a -> _body_rebinds(a, scope, hidden), ex.args)
 end
 
 # --- types -------------------------------------------------------------------

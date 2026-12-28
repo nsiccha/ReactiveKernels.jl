@@ -3662,7 +3662,7 @@ function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
                               _lane_source_arguments(params, input_types),
                               Any[], Any[], Any[], length(prog.ops),
                               prog.cache_apply)
-    d = Meta.isexpr(r.source, :block) ?
+    d = Meta.isexpr(r.source, (:block, :let)) ?
         _decompose_fused_update!(ctx, r.source, op, input_types, params) :
         _decompose(ctx, r.source, false)
     d === nothing && return nothing

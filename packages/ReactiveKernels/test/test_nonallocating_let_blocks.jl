@@ -1,0 +1,231 @@
+# A `let` block, and a kernel called in a loop, whose statements are spliced in as one:
+# `prepare_nonallocating` runs them over the buffers of the loop around them.
+using ReactiveKernels, DifferentiationInterface, MutatingFunctions, Test
+import Enzyme
+using ReactiveKernels.Procedures: Call, Procedure, Repeat
+
+@kernel lb_half(q::Vector{Float64}) = begin
+    z = 0.5 .* q
+    y = z .+ 0.1
+end
+@kernel lb_scaled(q::Vector{Float64}, s::Float64) = begin
+    z::Vector{Float64} = tanh.(q)
+    y = z .* (z .+ s)
+end
+@kernel lb_total(q::Vector{Float64}, s::Float64) = begin
+    y::Float64 = s * sum(tanh.(q))
+end
+@kernel lb_same(q::Vector{Float64}) = begin
+    y = q
+end
+@kernel lb_filled(q::Vector{Float64}) = begin
+    y = begin
+        r = copy(q)
+        for i in 2:length(r)
+            r[i] = 0.5 * r[i-1] + r[i]
+        end
+        r
+    end
+end
+lb_half_julia(q) = 0.5 .* q .+ 0.1
+lb_scaled_julia(q, s) = tanh.(q) .* (tanh.(q) .+ s)
+lb_total_julia(q, s) = s * sum(tanh.(q))
+lb_filled_julia(q) = (r = copy(q); for i in 2:length(r); r[i] = 0.5 * r[i-1] + r[i]; end; r)
+
+# A block as the whole statement, with a name of the kernel bound again.
+@kernel lb_block(q::Vector{Float64}, n::Int) = begin
+    out = let q = 2 .* q, t = 0.0
+        for i in 1:n
+            q = let p = q .+ t
+                t += p[1]
+                p .* 0.5
+            end
+        end
+        q .+ t
+    end
+end
+lb_block_julia(q, n) = (q = 2 .* q; t = 0.0; for i in 1:n; p = q .+ t; t += p[1]; q = p .* 0.5; end; q .+ t)
+# Kernels called in a loop: assigned, added up and stored.
+@kernel lb_calls(q::Vector{Float64}, n::Int) = begin
+    out = begin
+        r = copy(q)
+        t = 0.0
+        for i in 1:n
+            r = lb_scaled(lb_half(r), t)
+            t += 0.5 * lb_total(r, 2.0)
+            r[1] = lb_total(r, 0.1) + i
+        end
+        r .+ t
+    end
+end
+function lb_calls_julia(q, n)
+    r, t = copy(q), 0.0
+    for i in 1:n
+        r = lb_scaled_julia(lb_half_julia(r), t)
+        t += 0.5 * lb_total_julia(r, 2.0)
+        r[1] = lb_total_julia(r, 0.1) + i
+    end
+    r .+ t
+end
+# The array of an earlier pass is still read, by its own name and through a kernel
+# that hands its input back.
+@kernel lb_earlier(q::Vector{Float64}, n::Int) = begin
+    out = begin
+        r = copy(q)
+        kept = q
+        for i in 1:n
+            i == 2 && (kept = lb_same(r))
+            r = lb_filled(r)
+        end
+        kept .+ r
+    end
+end
+function lb_earlier_julia(q, n)
+    r, kept = copy(q), q
+    for i in 1:n
+        i == 2 && (kept = r)
+        r = lb_filled_julia(r)
+    end
+    kept .+ r
+end
+# Rows of another length in every pass, and a block inside an operand. What stands
+# before the block is read before the block writes.
+@kernel lb_rows(q::Vector{Float64}, n::Int) = begin
+    out = begin
+        out = zeros(n)
+        for i in 1:n
+            m = mod(i, length(q)) + 1
+            out[i] = lb_total(q[1:m], 1.0)
+            out[i] += out[1] + let
+                out[1] = out[1] / 2
+                lb_total(q, out[1])
+            end
+        end
+        out
+    end
+end
+function lb_rows_julia(q, n)
+    out = zeros(n)
+    for i in 1:n
+        m = mod(i, length(q)) + 1
+        out[i] = lb_total_julia(q[1:m], 1.0)
+        here, first = out[i], out[1]
+        out[1] = out[1] / 2
+        out[i] = here + (first + lb_total_julia(q, out[1]))
+    end
+    out
+end
+# A name that a block hides has its own value again after it.
+@kernel lb_hidden(q::Vector{Float64}, n::Int) = begin
+    out = begin
+        r = copy(q)
+        for i in 1:n
+            let r = 2 .* r, i = 3
+                r[1] = i
+            end
+            r = r .+ i
+        end
+        r
+    end
+end
+lb_hidden_julia(q, n) = q .+ sum(1:n)
+# Kernels in a condition and in the range of a loop.
+@kernel lb_asked(q::Vector{Float64}, n::Int) = begin
+    out = begin
+        r = copy(q)
+        for i in 1:n
+            if lb_total(r, 1.0) > 0.5
+                r = lb_half(r)
+            elseif lb_total(r .+ i, 1.0) > 0.4
+                r = r .+ lb_same(q)[1]
+            end
+            for j in 1:round(Int, abs(lb_total(r, 1.0)))
+                r[1] += j
+            end
+        end
+        r
+    end
+end
+function lb_asked_julia(q, n)
+    r = copy(q)
+    for i in 1:n
+        if lb_total_julia(r, 1.0) > 0.5
+            r = lb_half_julia(r)
+        elseif lb_total_julia(r .+ i, 1.0) > 0.4
+            r = r .+ q[1]
+        end
+        for j in 1:round(Int, abs(lb_total_julia(r, 1.0)))
+            r[1] += j
+        end
+    end
+    r
+end
+const lb_method = KernelSpec(Procedure(:lb_method; inputs = [:q => Vector{Float64}, :n => Int], outputs = :q,
+    body = [Repeat(:n, [Call(:q, KernelCallee(lb_filled), (:q,)), Call(:q, KernelCallee(lb_half), (:q,))])]))
+lb_method_julia(q, n) = (for _ in 1:n; q = lb_half_julia(lb_filled_julia(q)); end; q)
+
+lb_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); f(args...); @allocated f(args...))
+const LB_Q = [0.4, -0.3, 0.8, 0.1, -0.6]
+
+@testset "blocks and kernels in a loop" begin
+    for (k, julia) in ((lb_block, lb_block_julia), (lb_calls, lb_calls_julia), (lb_earlier, lb_earlier_julia),
+                       (lb_rows, lb_rows_julia), (lb_hidden, lb_hidden_julia), (lb_asked, lb_asked_julia),
+                       (lb_method, lb_method_julia))
+        plain, kept = prepare(k), prepare_nonallocating(k)
+        for q in (LB_Q, 2 .* LB_Q, LB_Q), n in (5, 0, 1, 5)
+            given = copy(q)
+            want = julia(q, n)
+            @test kept(given, n) ≈ want rtol = 1e-13
+            @test plain(q, n) ≈ want rtol = 1e-13
+            @test given == q
+        end
+        # The result given back as the input of the next call.
+        k === lb_rows && continue
+        q, want = copy(LB_Q), copy(LB_Q)
+        for _ in 1:4
+            q, want = kept(q, 5), julia(want, 5)
+            @test q ≈ want rtol = 1e-13
+        end
+    end
+    # At least 100 arrays are made by the program that keeps none.
+    for k in (lb_block, lb_calls, lb_rows, lb_hidden, lb_asked, lb_method)
+        @test lb_bytes(prepare(k), LB_Q, 50) > 100 * sizeof(LB_Q)
+        @test lb_bytes(prepare_nonallocating(k), LB_Q, 50) <= 64
+    end
+end
+
+@kernel lb_energy(q::Vector{Float64}, n::Int) = begin
+    energy = begin
+        r = copy(q)
+        t = 0.0
+        for i in 1:n
+            r = lb_scaled(lb_half(r), t)
+            t += 0.5 * lb_total(r, 2.0)
+        end
+        sum(abs2, r) + t
+    end
+end
+function lb_energy_julia(q, n)
+    r, t = copy(q), 0.0
+    for i in 1:n
+        r = lb_scaled_julia(lb_half_julia(r), t)
+        t += 0.5 * lb_total_julia(r, 2.0)
+    end
+    sum(abs2, r) + t
+end
+
+@testset "a gradient through kernels in a loop" begin
+    prepared = prepare_ad(prepare_nonallocating(lb_energy), AutoEnzyme(), LB_Q, 4; active = :q)
+    for q in (LB_Q, 0.5 .* LB_Q), n in (4, 1, 6)
+        value, gradient = ad_value_and_gradient(prepared, q, n)
+        @test value ≈ lb_energy_julia(q, n) rtol = 1e-13
+        differences = map(eachindex(q)) do i
+            h = 1e-5
+            up, down = copy(q), copy(q)
+            up[i] += h
+            down[i] -= h
+            (lb_energy_julia(up, n) - lb_energy_julia(down, n)) / 2h
+        end
+        @test gradient ≈ differences rtol = 1e-6
+    end
+end

@@ -32,6 +32,11 @@ are recorded in the git history only.
   loop where the loop may write into its value, where it throws for the bound data (a loop without a pass
   still returns), in an arm of a branch, and in a block with a macro as `@inbounds`, a generator, a
   local function or a `try`.
+- `prepare_nonallocating` keeps the arrays of a loop also where they are made in a `let … end` block or
+  by a kernel that the loop calls, and in a method (`KernelSpec(procedure)`) that repeats a call of one.
+  A block that is written with `begin` had this already. Ten passes that call three kernels allocated
+  26 kB at every call and now allocate nothing after the first. A `let` that assigns a name from outside
+  it, in the middle of an expression (`x + let; x = 2.0; x end`), allocates as before.
 
 ## 0.2.419
 
