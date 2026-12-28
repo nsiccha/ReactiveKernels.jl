@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.413
+## 0.2.414
 
 - **Fixed:** a kernel could call a function of another kernel, without an error.
   Of two kernels whose texts differ only in the generated name of a function
@@ -96,6 +96,21 @@ are recorded in the git history only.
   prepared once.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.12.
+
+## 0.2.413
+
+- **Fixed, lost digits:** a cell of a summed plate in which an entry of the data and a number that
+  all cells share stand in one sum, such as `x - s`, is left as written. The sum was taken as
+  `sum(x) - n * s`, the difference of two large numbers. With 1,000 times in seconds since 1970
+  the sum of `0.001 * (x - s)` had seven right digits, and with 10 times in nanoseconds it was 0.0
+  where Julia gives 1.792. It now has Julia's value, for data passed at the call and for bound data.
+  This costs time, with bound data too. For 1,000 rows, `b * (x - s)` takes 34 ns after 19, and
+  185 after 117 with the slopes. A cell that divides by a shared number divides in every row again:
+  `x - (s + y / b)` takes 99 ns after 32, and 300 after 181 with the slopes.
+- A cell in which a square stands beside the entry is still taken apart if it would otherwise divide
+  or call a function for what all cells share, as in the LogNormal density
+  `-0.5 * ((log_y - m) / b)^2 - log(b) - log_y`. With an `m` for each row its code is
+  what it was. With one `m` for all rows the generated code changes, and the last digit can change.
 
 ## 0.2.412
 

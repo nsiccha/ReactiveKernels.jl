@@ -22,8 +22,10 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # Leave hosted runners available to other packages.
-      max-parallel: 20
+      # Leave hosted runners available to other packages. At night the KB starts this
+      # workflow (workflow_dispatch) and takes at most 8 of the account's 40 jobs, so
+      # that tests before a landing find runners. Pull requests take up to 20.
+      max-parallel: ${{ github.event_name == 'workflow_dispatch' && 8 || 20 }}
       matrix:
         # Test all three Julia versions on Linux and stable on every system.
         # Running LTS and prerelease on Windows and macOS adds 48 more jobs.
