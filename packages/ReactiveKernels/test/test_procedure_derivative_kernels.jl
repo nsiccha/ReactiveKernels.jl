@@ -1504,4 +1504,43 @@ end
     @test Core.eval(user, :(outputs = 1)) == 1
 end
 
+# A child that asks for nothing itself and is bound to data that are no `Array`. The kernel around asks for the
+# type of its result, which is a `Symmetric` or a `Diagonal` in Julia.
+const BOUND_DATA = (; symmetric = LinearAlgebra.Symmetric([2.0 1.0; 1.0 3.0]), diagonal = LinearAlgebra.Diagonal([2.0, 3.0]), plain = [2.0 1.0; 1.0 3.0])
+@kernel half_square(x::Vector{Float64}) = begin
+    lp = sum(abs2, x) / 2
+end
+const half_square_slope = ad_value_and_gradient_kernel(half_square, AutoEnzyme(); active = :x, want = :lp)
+of_data(data, s) = KernelSpec(:(of_data(x::Vector{Float64}) = begin
+    M = x[1] * data
+    s = $s
+end); mod = @__MODULE__, bindings = (; data))
+for kind in keys(BOUND_DATA), (child, s) in ((:child, :(sum(x))), (:slope, :(first(half_square_slope(x)))))
+    held, around = Symbol(child, :_of_, kind), Symbol(:asks_, child, :_of_, kind)
+    @eval const $held = of_data(BOUND_DATA.$kind, $(QuoteNode(s)))
+    @eval @kernel $around(x::Vector{Float64}) = begin
+        in_loop::Float64 = begin
+            total = 0.0
+            for i in 1:2
+                p = $held(x)
+                total += p.M isa Matrix ? p.s : -p.s
+            end
+            total
+        end
+        in_function::Float64 = sum(map(i -> (p = $held(x); p.M isa Matrix ? i * p.s : -i * p.s), 1:2))
+        in_arm::Float64 = x[1] > 0.0 ? ($held(x).M isa Matrix ? 1.0 : -1.0) : 0.0
+    end
+end
+@testset "a kernel that asks for the type of what a child of bound data gives: $kind, $child" for kind in keys(BOUND_DATA), child in (:child, :slope)
+    k, x = getfield(@__MODULE__, Symbol(:asks_, child, :_of_, kind)), [1.0, 2.0]
+    for want in (:in_loop, :in_function, :in_arm)
+        value = prepare(k; want)(x)
+        @test sign(value) == (kind === :plain ? 1.0 : -1.0)
+        p = Procedure(:evaluate; inputs = [:x => V], outputs = (:out,), types = (; out = Float64), body = [Call(:out, KernelCallee(k; want), (:x,))])
+        alone = prepare_nonallocating(p)
+        @test (want, alone(x)) == (want, value)
+        kind === :plain && @test (want, string(alone)) == (want, "SingleMethod(evaluate)")
+    end
+end
+
 end

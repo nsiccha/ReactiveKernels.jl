@@ -84,7 +84,9 @@ function _looked_at(rule::_MathRule, known::IdDict{Any,Any})
     haskey(known, _MathRule) && return (; julias = false, marked = Any[], taken = nothing)
     get!(known, rule) do
         kernel = _rule_kernel(rule, known)
-        form = _in_arena_or_julia(kernel, found -> _DeviceKernel(kernel, found), rule, _known_within(known))
+        within = _known_within(known)
+        form = _in_arena_or_julia(kernel, found -> _DeviceKernel(kernel, found), rule, within)
+        _leave_special!(known, within)
         n, code = length(kernel.inputs), _RuleInArena(form)
         signature = Tuple{typeof(rule),ntuple(_ -> Any, n)...}
         taken = form isa _DeviceKernel && !_asks_for_types(kernel) && !_takes_storage(kernel, form) ? nothing :

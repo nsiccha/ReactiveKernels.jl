@@ -128,19 +128,25 @@ _slot_form(child::_KernelPreparedChild, known) = _kernel_form(child.kernel, true
 _slot_form(k::PreparedKernel, known) = _kernel_form(k, false, known)
 # What a child finds out for its own code starts with this from the kernel around it: the
 # sources of the functions, also those that a provider gave, the kernels of the rules, and
-# whether it stands in the density of a gradient. What it asks is its own.
+# whether it stands in the density of a gradient. What it asks is its own, but it knows that
+# a kernel around it asks: the answer can come from what the child is bound to.
 function _known_within(around)
-    known = IdDict{Any,Any}(:told => get(around, :told, false))
+    known = IdDict{Any,Any}(:told => get(around, :told, false), :asked => get(around, :asked, false))
     for key in (_traceable_source, _traceable_keyword_source, _rule_kernel, _rules_by_type, _MathRule)
         haskey(around, key) && (known[key] = around[key])
     end
     known
 end
+# Where the kernel around asks, it runs with Julia's own arrays if a child holds data such as a
+# `Symmetric`. The child alone would hand its results over as arrays of the slot.
+_leave_special!(around, known) =
+    _leave!(around, get(around, :asked, false) && _left(known) === _OF_SPECIAL_DATA ? _OF_SPECIAL_DATA : nothing)
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
 function _kernel_form(k::PreparedKernel, called, around)
     known = _known_within(around)
     form = _DeviceKernel(k, known)
+    _leave_special!(around, known)
     _calls_derivative(form) && return _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known)
     if !_asks_for_types(k)
         _leave!(around, _left(known))
