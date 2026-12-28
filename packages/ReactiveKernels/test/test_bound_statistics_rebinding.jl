@@ -1,7 +1,7 @@
 # A kept program of a bound least-squares sum takes data whose equal index
 # entries stand together in runs, and data where they do not, in either order.
 # Where the statistics of the later data are refused, its rows are read one by
-# one. Up to 0.2.412 the program kept from runs then looped over none of them.
+# one. Before, the program kept from runs then looped over none of them.
 module BoundStatisticsRebindingTests
 using ReactiveKernels, MutatingFunctions, Test
 import Enzyme

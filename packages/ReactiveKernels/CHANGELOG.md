@@ -72,11 +72,16 @@ are recorded in the git history only.
   a static array's size are part of their types. Where the bound values also choose how a plate is
   split or rewritten, each choice has a program per type, where it had one program. Nothing is
   evicted from a cache; `prepare(k; bound = …)` keeps the programs with the kernel's graph.
-- **Fixed: a bound sum of squared residuals over `a[idx]` could stop with an `UndefVarError`.** It
-  happened where one cache prepared the kernel twice: first with an `idx` whose equal entries stand
-  together in long runs, then with one where they do not and which has too few rows for
-  least-squares statistics, such as a level per row. The second kernel used the first one's loop
-  over runs and had none. It reads its rows one by one now.
+- **Fixed: a kernel prepared again with other bound data could sum over none of its rows, without
+  an error.** It needs a bound sum of squared differences whose mean reads a parameter through a
+  bound index, `ReactiveKernels._readonly_gather(a, idx)`, the form that ReactiveKernelsPPL writes
+  for an index. The kernel is prepared first with an `idx` whose equal entries stand together in
+  long runs, then with one where they do not and which has too few rows for least-squares
+  statistics, such as a level per row. The second kernel kept the first one's loop over runs and
+  had none. With cells `s + (y - mu)^2` it returned 16.0 for 1479.9584; other kernels stopped with
+  an `UndefVarError`. A plain `prepare(k; bound = …)` keeps its programs too, so no cache of one's
+  own was needed. Such a kernel reads its rows one by one now. By the source, this was possible
+  since 0.1.586.
 - **Fixed: a cell of a product with a bound sparse matrix computed with the first matrix.**
   `plate_cell` of a plate that reads `L * w` with a sparse `L` keeps the stored rows of `L` in its
   program. Binding another `L` to the same cell gave the numbers of the first, without an error, in
