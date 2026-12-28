@@ -436,6 +436,42 @@ end
 bound_query(kernel, bound) = prepare(plate_cell(kernel, :terms; index = :t, locality = :error);
     have = (:u, :a, :picks, :t), want = :terms_cell, bound)
 
+# A producer's body may also be one call of a function, or one inner plate.
+called(a, t) = a * t
+@kernel plain_call(x::Vector{Float64}, s::Float64, picks::Vector{Int}) = begin
+    values = plate(x, Ref(s)) do a, t
+        called(a, t)
+    end
+    entries = plate(picks) do p
+        exp(values[p])
+    end
+end
+@kernel inner_plate(x::Vector{Float64}, s::Float64, picks::Vector{Int}) = begin
+    scaled = s .* x
+    values = plate(x) do a
+        plate(scaled) do b
+            a * b
+        end
+    end
+    entries = plate(picks) do p
+        sum(values[p])
+    end
+end
+@testset "reads through a producer of one call or one inner plate" begin
+    x, s, picks = [0.1, 0.2, 0.3], 2.0, [2, 3, 1]
+    for (kernel, value, reads) in ((plain_call, i -> exp(2x[i]), i -> [i]),
+                                   (inner_plate, i -> x[i] * 2sum(x), i -> :whole)),
+        locality in (:ignore, :error)
+
+        spec = plate_cell(kernel, :entries; index = :row, name = :selected, locality)
+        cell = prepare(spec; have = (:x, :s, :picks, :row), want = :selected, bound = (; picks))
+        for row in 1:3
+            @test cell(x, s, row) ≈ value(picks[row])
+            @test partition_footprint(cell, x, s, row).x == reads(picks[row])
+        end
+    end
+end
+
 @testset "generator reads through bound helpers" begin
     u = collect(0.1:0.1:1.0)
     a, picks = [[3, 1, 3], Int[], [2, 4]], [3, 1, 3, 2]

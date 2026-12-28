@@ -486,9 +486,11 @@ function _cell_capture_index_program(inner::Plan, root::Int)
     cid(v) = canon_id(inner.graph, v.id)
     slot = findfirst(v -> cid(v) == cid(inner.have[root]), r.inputs)
     slot === nothing && return nothing
+    # This also declines a body that is one plain call or one inner plate, which
+    # has no source closure for `_footprint_captures` to look into.
+    _footprint_inner_gathers(r, [slot], [slot]) === nothing && return nothing
     isempty(_footprint_captures(r)) ||
         get(task_local_storage(), _CELL_CAPTURED_PROGRAMS, true)::Bool || return nothing
-    _footprint_inner_gathers(r, [slot], [slot]) === nothing && return nothing
     _footprint_capture_program(inner, root)
 end
 

@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.412
+
+- **Fixed:** with 0.2.411, `plate_cell` failed where the cell reads another
+  plate's value and that plate's body is only one call of a function, or only an
+  inner plate, that takes something of the whole plate: `f(a, t)` with `t` from
+  `Ref(s)`, or `f(a, v)` with an array `v` from outside. `prepare`,
+  `jax_source` and `cpp_source` stopped with "type #f has no field f" or
+  "type _AuthoredPlateOp has no field f" (a `FieldError` on Julia 1.12).
+  They work again as in 0.2.410.
+
 ## 0.2.411
 
 - **Fixed:** a plate cell that calls a function passed in the `bindings` of
