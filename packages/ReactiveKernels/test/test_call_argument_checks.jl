@@ -730,6 +730,7 @@ end
     r = dot(w, out)
 end
 answer(f) = try again(f) catch e; typeof(e) end
+programs(ks) = length(unique(objectid(getfield(k, :ast)) for k in ks))
 @testset "another type of the bound data is prepared for itself: $name, $way" for (name, kernel, live, data, right) in (
         ("a declared output of whole numbers", converted_rows, (1, [1, 2]), ([1], [1.5]), (5, InexactError)),
         ("a declared output of short numbers", converted_cells, (1f0, [1, 2, 3]), (Float32[0.1], [0.1]), (6.3f0, sum(Float32[1.1, 2.1, 3.1]))),
@@ -769,6 +770,34 @@ end
     @test length(entry.selected) == 2 && isempty(entry.templates)
 end
 
+# A `Vector{Any}` has one type for any entries. A check asks the entries at the call. An
+# arm that preparation picks for each entry is part of the plan, which has its own program.
+@testset "entries of another type in a container of type Any: $way" for (way, ready) in WAYS
+    anys(xs...) = (; w = Any[xs...])
+    cache = PreparationCache()
+    arms = [ready(cache, arm_of_rows, bound) for bound in (anys(1.0, 2.0), anys(1, 2), anys(1.0, 2.0))]
+    @test [again(f, LIVE...) for f in arms] == [4.0, 10.0, 4.0]
+    @test arms[3].ast === arms[1].ast !== arms[2].ast
+    cache = PreparationCache()
+    checked = [ready(cache, again_rows, bound) for bound in (anys(1.0, 2.0), anys(1f0, 2f0), anys(1.0, 2.0))]
+    @test again(checked[1], LIVE...) == again(checked[3], LIVE...) == 7.0
+    @test refuses(() -> again(checked[2], LIVE...), Float32)
+end
+
+# A procedure and its device form call a kernel that was prepared when the callee was
+# made, in the kernel's own cache if the bound inputs stand last.
+@kernel converted_last(s::Int, ks::Vector{Int}, w) = begin
+    out::Vector{Int} = plate(w, Ref(s)) do x, s; x + s; end
+    r = sum(out) + sum(ks)
+end
+@testset "a procedure calls a kernel with bound data of another type" begin
+    callees = [ReactiveKernels.KernelCallee(converted_last; want = :r, bound = (; w))
+               for w in ([1], [1.5], [2])]
+    @test all(c -> c.spec === converted_last, callees)
+    @test [answer(() -> c.prepared(1, [1, 2])) for c in callees] == [5, InexactError, 6]
+    @test programs([callees[1].prepared, callees[3].prepared]) == 1
+end
+
 # Two types keep two programs, and neither is prepared twice. The length of a vector
 # alone does not count, that of a tuple does.
 @kernel declared_sum(w::AbstractVector, s::Float64, ks::V) = begin
@@ -778,13 +807,13 @@ end
     out = plate(ks, Ref(w)) do t, w; t * w[1]; end
     r = sum(out) + s
 end
-programs(ks) = length(unique(objectid(getfield(k, :ast)) for k in ks))
 @testset "a program is kept per type of the bound data: $name" for (name, kernel, bounds, n) in (
         ("a vector's length", declared_sum, ([1.0], [1.0, 2.0], [1.0, 2.0, 3.0]), 1),
         ("a vector's length, in a plate", again_only, ([1.0], [1.0, 2.0]), 1),
         ("two types by turns", arm_of_shared, ([1.0], [1], [1.0, 2.0], [1, 2], [3.0], [3]), 2),
         ("three types", declared_sum, ([1.0], Float32[1, 2], 1:3, [2.0], Float32[2], 1:2), 3),
-        ("a tuple's length", over_a_tuple, ((1.0,), (1.0, 2.0), (3.0,)), 2))
+        ("a tuple's length", over_a_tuple, ((1.0,), (1.0, 2.0), (3.0,)), 2),
+        ("many lengths of a tuple", over_a_tuple, Tuple(ntuple(float, n) for _ in 1:2 for n in 1:12), 12))
     cache = PreparationCache()
     ready = [prepare!(cache, kernel; want = :r, bound = (; w)) for w in bounds]
     @test programs(ready) == n

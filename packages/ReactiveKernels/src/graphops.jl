@@ -61,9 +61,9 @@ end
 
 A cache of prepared kernels keyed by graph identity+version and the ordered,
 canonicalized have/want signature plus pass identities (gist §17). Cache lookup
-happens only in `prepare!` and in a positional call of a `KernelSpec` (which
-keeps its kernel in the graph's own cache), never inside a prepared kernel; a
-graph mutation bumps its version and so cannot return a stale kernel.
+happens only in `prepare!` and, in the graph's own cache, in a positional call
+of a `KernelSpec` and in `prepare(…; bound = …)`, never inside a prepared
+kernel; a graph mutation bumps its version and so cannot return a stale kernel.
 
 A bound preparation (`prepare!(cache, …; bound = …)`) is cached one level
 deeper: the planned boundary, the compiled data-only prefix and the compiled
@@ -72,12 +72,14 @@ PORT set, so every later binding of new values of the same types to the same
 ports pays only the prefix's execution (the bound-data mathematics) and a
 fresh constant table. The boundary and the prefix are keyed on the PORTS, not
 on the bound values or their types, so data of any type reuses them. The
-residual is kept per type of the values it reads: the first binding of
-differently typed data (a different plan struct, an `Int` vector for a
-`Float64` one) lowers the residual once more, since preparation decides from
+residual is kept per type of the values it reads. Those are what the prefix
+hands on and what lowering adds, not always the data as given: two plan structs
+share a residual if the prefix makes values of the same types from both. The
+first binding that gives it other types, such as an `Int` vector for a
+`Float64` one, lowers the residual once more, since preparation decides from
 those types, for example, whether a called kernel's argument check can fail,
 which arm of a branch a cell takes and whether a declared output converts its
-cells. A later binding of a type seen before reuses its residual. The length
+cells. A later binding of types seen before reuses its residual. The length
 of a `Vector` is no part of its type and does not matter; the length of a
 tuple and the size of a static array are. A lazy branch on a hoisted constant
 stays a per-call branch and follows each binding's value. Two kinds of residual
