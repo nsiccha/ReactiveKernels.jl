@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.21
+
+- `cpp_source` exports a plate cell that finds the entries it reads of another
+  plate's array with a function of the module, as `values[coord(a, r, j)]`. It
+  refused with "no translation for the rows of". The code computes the whole
+  array, as it does where `coord` is passed in `bindings`. Requires
+  ReactiveKernels 0.2.441.
+
 ## 0.1.20
 
 - **Fixed, wrong value, without an error:** `cpp_source` of a `plate_cell` or

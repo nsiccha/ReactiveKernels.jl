@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.18
+
+- **Fixed, wrong values:** an `end` in a `getindex` or `view` call that stands in
+  another array's brackets, as in `w[getindex(q, end - 1)]`, was taken as the last
+  index of `q`. In Julia it is that of `w`. The module returned another entry or
+  raised a bounds error. `w[q[end - 1]]` was right. Export such modules again.
+- `jax_source` exports a plate cell that finds the entries it reads of another
+  plate's array with a function of the module, as `values[coord(a, r, j)]`. It
+  refused with "no JAX row translation for pointwise". The module computes the
+  whole array, as it does where `coord` is passed in `bindings`. Requires
+  ReactiveKernels 0.2.441.
+
 ## 0.1.17
 
 - Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls

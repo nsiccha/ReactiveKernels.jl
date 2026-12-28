@@ -520,6 +520,7 @@ end
 # to accept a sparse window: constructing an inner view may read more of that
 # window than the final consumer does. Keep such bodies on the ordinary path.
 function _cell_capture_index_program(inner::Plan, root::Int; captured::Bool = false)
+    _cell_index_programs() === :none && return nothing
     length(inner.recipes) == 1 || return nothing
     r = only(inner.recipes)
     cid(v) = canon_id(inner.graph, v.id)

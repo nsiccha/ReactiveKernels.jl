@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.441
+
+- The plan that JAX and C++ export a plate cell from holds no index program, so
+  `jax_source` and `cpp_source` export a cell that finds its entries with a function
+  of the module. ReactiveKernelsJAX 0.1.18 and ReactiveKernelsCpp 0.1.21 need it.
+
 ## 0.2.440
 
 - **Fixed:** `partition_footprint` and `partition_footprints` left out entries of a
