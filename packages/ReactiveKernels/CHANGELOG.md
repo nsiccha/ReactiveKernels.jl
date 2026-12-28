@@ -65,14 +65,17 @@ are recorded in the git history only.
   these threw an error.
 - **Changed with it: a bound program is kept per type of the values it reads.** The first binding of
   a type prepares the program once more; `test_authored_plate.jl` had `1:4` and `[0.25, 3.0]` share
-  one. Nothing changes at a call, for data of a type seen before, or for a `Vector` of another
-  length. A tuple's length and a static array's size are part of their types. A cache keeps one
-  program per type and evicts none; `prepare(k; bound = …)` keeps them with the kernel's graph.
+  one. Measured, that took 0.2 to 2 ms, once per new type, for kernels that shared one program
+  before. A kernel with a plate that caches a column had a program per type already. Two structs
+  from which the kernel first computes values of the same types still share one. Nothing changes at
+  a call, for data of a type seen before, or for a `Vector` of another length. A tuple's length and
+  a static array's size are part of their types. A cache keeps one program per type and evicts none;
+  `prepare(k; bound = …)` keeps them with the kernel's graph.
 - **Fixed: a cell of a product with a bound sparse matrix computed with the first matrix.**
   `plate_cell` of a plate that reads `L * w` with a sparse `L` keeps the stored rows of `L` in its
   program. Binding another `L` to the same cell gave the numbers of the first, without an error, in
   the ordinary kernel; the non-allocating one was right. Such a cell is now prepared at each
-  binding.
+  binding, which took 2.5 ms where it took 0.1 to 0.2.
 
 ## 0.2.409
 

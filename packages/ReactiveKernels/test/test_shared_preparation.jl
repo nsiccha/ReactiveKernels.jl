@@ -1107,8 +1107,9 @@ end
         @test Tuple(v.name for v in inputs(k2)) == (:x, :y)
         @test k2(2, 5) == 21
         @test k1(2, 5) == 13
-        # The sum of these offsets is an `Int`: another type, so another program, here with
-        # the same compiled body. In either order the types of the first share its program.
+        # `sum(offsets) - 3 * sum(weights)` is an `Int` with these weights, a `Float64` with the
+        # first: another type, so another program, here with the same compiled body. In either
+        # order the types of the first share its program.
         @test k2.f === k1.f && k2.ast !== k1.ast
         k3 = bind((; offsets = 2:6, weights = [1.0]))
         @test k3(2, 5) == 39
