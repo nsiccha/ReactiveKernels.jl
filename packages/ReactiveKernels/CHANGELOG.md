@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.419
+
+- **Fixed, wrong value:** the ODE solves `rk_ode_rk45_tol` and `rk_ode_bdf_tol` returned `NaN` at
+  an output where the right-hand side is not finite, and at the output before it, also where the
+  solution is an ordinary number. With `(t^2 - 1) / (t - 1)`, which is 0/0 at `t = 1` only, outputs
+  at 0.5, 1 and 2 were all `NaN`. An output is now the state that the solver saved. That also takes
+  two calls of the right-hand side less for each output. Not repaired: while Enzyme
+  differentiates, the outputs are computed as before, so the gradient of such a solve can still
+  be `NaN`. C++, JAX and JavaScript have solvers of their own.
+- **Fixed, wrong value:** where the start and the output times of such a solve were both 32-bit
+  numbers, the last output could belong to a later time. For `u' = -0.7u` from `0.1f0` with
+  outputs at `[0.3f0, 0.7f0, 1.9f0]` it was 8 % too small, without an error. The other outputs
+  of such solves can change in their last digits.
+
 ## 0.2.418
 
 - **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
