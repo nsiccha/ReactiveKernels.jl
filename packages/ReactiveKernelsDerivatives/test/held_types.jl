@@ -40,6 +40,10 @@ const OWN = quote
     asks_a_box(D) = (E = D; D[1, 1] > 1.0e9 && (E = E .+ 1.0); sum(x -> E isa M ? x : 2.0 * x, D)); asks_a_ref(D) = (r = Ref{Any}(D); sum(x -> r[] isa M ? x : 2.0 * x, D)); asks_a_list(D) = (l = Any[D]; sum(x -> l[1] isa M ? x : 2.0 * x, D)); asks_each(D) = mapreduce(kind, +, [D, D])
     turned_kind(A::Matrix{Float64}) = 1; turned_kind(A::Adjoint) = 2; turned_kind(A::Transpose) = 3; turned_of(n, D, E, F) = turned_kind(n > 1 ? D : n > 0 ? E : F)
     mapped(D) = sum(map(x -> x * x, D)); kept(D) = sum(filter(x -> x > 0.4, D)); found(D) = length(findall(x -> x > 0.4, D)); dotted(D) = sum(square.(D))
+    picked(n, D) = (g = n > 1 ? square : half; sum(g, D)); picked_op(n, D) = mapreduce(square, n > 1 ? (+) : max, D); picked_vector(n, D, y) = sum(square, n > 1 ? D : y); picked_matrix(n, D, K) = sum(square, n > 1 ? D : K)
+    picked_closure(n, D) = (a = D[1, 1]; g = n > 1 ? (x -> a * x) : (x -> x + a); sum(g, D)); struct Scaled <: Function; f::Function; end; (s::Scaled)(x) = 2.0 * s.f(x); by_scaled(D) = sum(Scaled(sin), D)
+    struct OneOfTwo <: Function; f::Union{typeof(sin),typeof(cos)}; end; (s::OneOfTwo)(x) = 2.0 * s.f(x); by_one_of_two(D) = sum(OneOfTwo(sin), D)
+    struct Weighted <: Function; a::Float64; w::Vector{Float64}; end; (s::Weighted)(x) = s.a * s.w[1] * x; by_weighted(D) = sum(Weighted(2.0, [3.0]), D)
     squares_of(D) = sum(square, D); halves_of(D) = sum(half, D); largest_half(D) = maximum(half, D); squares_along(D) = sum(sum(square, D; dims = 1))
     struct Either; A::Union{M,T}; end; in_a_field(D) = kind(Either(D).A)
     half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
@@ -196,7 +200,7 @@ end
 @testset "a sum with a function of the author's" begin
     m = a_module(); Core.eval(m, OWN); D = "LowerTriangular(K) .* 2.0"
     # Julia has another method of `sum(f, A)` for a triangle than for a `Matrix`. The function gets the same numbers from both.
-    for D in (D, "UpperTriangular(K) .* 2.0", "Diagonal(y) .* 2.0", "Symmetric(P) + 1.5 * I"), f in (:sum_of, :sum_do, :sum_along, :sum_from, :scaled_sum, :folded, :reduced, :largest, :smallest, :by_a_vector)
+    for D in (D, "UpperTriangular(K) .* 2.0", "Diagonal(y) .* 2.0", "Symmetric(P) + 1.5 * I"), f in (:sum_of, :sum_do, :sum_along, :sum_from, :scaled_sum, :folded, :reduced, :largest, :smallest, :by_a_vector, :by_weighted)
         @test (f, D, verdict(a_kernel(m, "($THERE; $f($D) * q[1])")...)) == (f, D, :right)
     end
     # The same where the slope goes through the matrix. A function without a name is not followed there, over a plain matrix neither.
@@ -210,6 +214,17 @@ end
     # The check of what a function writes into comes first for these two.
     for f in (:asks_a_box, :asks_a_ref)
         @test (f, verdict(a_kernel(m, "($THERE; $f($D) * q[1])")...)) == (f, :refused)
+    end
+    # A function, an `op` or an array that a branch picks has no settled type, and `OneOfTwo` does not tell which function it holds. These are refused though right.
+    slope = "LowerTriangular(A) .* 2.0"
+    for (f, D, more) in ((:picked, slope, ""), (:picked_op, D, ""), (:picked_vector, D, ", y"), (:picked_vector, slope, ", y"), (:picked_matrix, D, ", K"), (:picked_matrix, slope, ", K")), n in (2, 0)
+        @test (f, n, D, contains(said(m, "$f($n, $D$more) * q[1]"), "`$f` can go by the type of what it gets, and Julia has a ")) == (f, n, D, true)
+        @test (f, n, D, verdict(a_kernel(m, "($THERE; $f($n, collect($D)$more) * q[1])")...)) == (f, n, D, :right)
+    end
+    @test contains(said(m, "by_one_of_two($D) * q[1]"), "`by_one_of_two` can go by the type of what it gets, and Julia has a ")
+    @test verdict(a_kernel(m, "($THERE; by_one_of_two(collect($D)) * q[1])")...) == :right
+    for line in ("picked(2, $D) * q[1]", "picked_closure(2, $D) * q[1]", "picked_op(2, $slope) * q[1]", "by_scaled($D) * q[1]")
+        @test (line, verdict(a_kernel(m, "($THERE; $line)")...)) == (line, :refused)
     end
     # The function that adds gets `init` as it is. Only the array itself can be of either type.
     f, op, L, M = typeof(abs2), typeof(+), LowerTriangular{Float64,Matrix{Float64}}, Matrix{Float64}

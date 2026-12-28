@@ -258,11 +258,12 @@ const HANDS_OUT_A_STATE = Any[iterate, Base.indexed_iterate, TAKES_THE_REST...]
 """
 Whether `f` and `op` of `Base._mapreduce_dim(f, op, init, A, dims)` get the same numbers for an `A` of either type. `sum(f, A)`, `maximum(f, A)`, `reduce` and the
 like end in that. It hands each entry to them and nothing else of `A`, by one method for a triangle and by another for a `Matrix`. `init` goes to `op` as it is.
+A type that is not settled, as of a function that a branch picks, is not looked into.
 """
-gets_the_same_entries(As, Bs) = length(As) == length(Bs) == 5 && all(k -> As[k] == Bs[k] && holds_only_numbers(As[k]), (1, 2, 3, 5)) &&
+gets_the_same_entries(As, Bs) = length(As) == length(Bs) == 5 && all(isconcretetype, (As..., Bs...)) && all(k -> As[k] == Bs[k] && holds_only_numbers(As[k]), (1, 2, 3, 5)) &&
     As[4] <: AbstractArray && Bs[4] <: AbstractArray && eltype(As[4]) === eltype(Bs[4]) && isbitstype(eltype(As[4])) && ndims(As[4]) == ndims(Bs[4])
 "Whether a function, or what else stands beside the array, can hold no matrix under a type that differs: only numbers, plain arrays of these, and such functions."
-holds_only_numbers(T) = isbitstype(T) || T <: Array && isbitstype(eltype(T)) || T <: Function && all(holds_only_numbers, fieldtypes(T))
+holds_only_numbers(T) = isconcretetype(T) && (isbitstype(T) || T <: Array && isbitstype(eltype(T)) || T <: Function && all(holds_only_numbers, fieldtypes(T)))
 "The signatures of the calls in the code of one function, statement by statement: `Tuple{}` for a statement without one, and `nothing` for one that cannot be followed."
 function calls_in(code::Core.CodeInfo, authors::Bool)
     type_of, value_of = types_and_values(code)
