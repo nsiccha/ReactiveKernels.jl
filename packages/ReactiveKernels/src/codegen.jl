@@ -5487,8 +5487,11 @@ function _plate_runtime_guard(inner::Plan, types)
         length(required) == length(check.args) || return false
         for (a, D) in zip(check.args, required)
             T = a isa Value ? get(types, canon_id(inner.graph, a.id), Any) : typeof(a)
+            # An array the compiler keeps unevaluated passes as the array it
+            # stands for, as in the check itself (`_cell_array_check_passes`).
+            authored = Expr(:call, GlobalRef(@__MODULE__, :_cell_array_authored_type), T)
             test = Expr(:&&, Expr(:call, GlobalRef(Base, :isconcretetype), T),
-                Expr(:call, GlobalRef(Core, :(<:)), T, D))
+                Expr(:call, GlobalRef(Core, :(<:)), authored, D))
             condition = condition === true ? test : Expr(:&&, condition, test)
         end
     end
@@ -6705,8 +6708,11 @@ Base.@nospecializeinfer function _plate_cell_types!(
                 Expr(:call, GlobalRef(Base, :eltype), raw_arguments[position])
         actual_type_exprs[cid] = position in atomic || raw_arguments[position] === nothing ?
             Expr(:call, GlobalRef(Base, :typeof), callargs[position]) :
+            # Rows the compiler keeps unevaluated have the type of the array
+            # they stand for: each of their reads returns its element type.
             Expr(:call, GlobalRef(@__MODULE__, :_plate_guard_argument_type),
-                Expr(:call, GlobalRef(Core, :typeof), raw_arguments[position]))
+                Expr(:call, GlobalRef(@__MODULE__, :_cell_array_authored_type),
+                    Expr(:call, GlobalRef(Core, :typeof), raw_arguments[position])))
         if input_type_hints !== nothing
             hint = Expr(:call, GlobalRef(@__MODULE__, :_plate_argument_type),
                         input_type_hints[position], position in atomic)
