@@ -129,7 +129,7 @@ end
         @test_throws MethodError prepare(kernel)(u, [2^62, 1])
         @test_throws MethodError prepare(kernel; bound = (; u))([2^62, 1])
         @test prepare(kernel)(u, [1.5, 2.0]) == [3.0, 4.0]
-        # An empty plate calls nothing.
+        # An empty plate makes no cell call.
         @test isempty(prepare(kernel)(u, Int[]))
     end
     # The declared type of `u` proves its part of the check. The rest reads bound data alone.
@@ -215,6 +215,9 @@ end
             @test xs[1].x == [2.0]
         end
     end
+    # An empty plate makes no cell call. The enclosing kernel still checks its declared inputs.
+    @test refused(() -> prepare(sums_beside)([1], NoCopy[]))
+    @test isempty(prepare(sums_beside_open)([1], NoCopy[]))
 end
 
 # A law of a mean or of its logarithm, and one around it that calls it either way. Each call

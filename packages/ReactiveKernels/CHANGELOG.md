@@ -34,10 +34,12 @@ are recorded in the git history only.
 - **With `bound` inputs too.** The check runs where one result is computed at preparation and
   another at the call, and where every argument that the called kernel reads is bound and one that
   it does not read is not. A bound argument of a wrong type is refused before the called kernel
-  computes with it, so the caller's array is not written.
+  computes with it, so the caller's array is not written, but for the case in a plate below.
 - **In a plate's cell too.** A call in a cell whose kernel does not read one of its arguments
-  dropped the check of all of them. An empty plate checks nothing, as before. Where the rows are
-  bound and another argument of the call is neither bound nor declared, the check is still left out.
+  dropped the check of all of them. An empty plate makes no cell call; the enclosing kernel still
+  checks its declared inputs. One case stays unchecked: the rows are bound, and another argument of
+  the call is neither bound nor declared. There a cell that writes into what `copy` hands back can
+  still change the bound array while the kernel is prepared.
 - **An argument that only a check reads is computed.** A plan that dropped such a check can cost
   more now, by what computes that argument.
 - **Breaking:** where a kernel has two ways to a value (`@recipe n = other(y, z)`) and the way that
