@@ -159,6 +159,13 @@ or `evalpoly(::Float64, ::Tuple)`. Julia can run it inside another function, and
 that function where your kernel does not name it. Many such kernels are refused, but not all: the
 value or the slope can then be wrong without an error.
 
+The gradient has some matrices under another type than Julia, such as `cholesky(S).L`, `Diagonal(q) .* 2`
+and `q[1] * Symmetric(A)`. A function that has no rule can go by the type: by a method for
+`LowerTriangular{Float64,Matrix{Float64}}` beside one for `AbstractMatrix`, by `isa` or `typeof`, or by
+`parent`. The gradient is refused where the function can tell the two types apart, or reads the half of
+a triangle that does not count, and also where its code does not show that. A function that has one
+method for all matrices and does not ask is taken.
+
 `gradient_kernel` of a gradient does not find a method that you have for a function of Julia's, such
 as a `+` for a type of yours, where the kernel gets it from another package than the one its lines are
 written in. That second gradient can be wrong without an error.
@@ -196,6 +203,7 @@ function backwards(spec::KernelSpec, p, result::Symbol, wrt, types::NamedTuple, 
         n = names[name] = fresh!(b, name)
         n === name || refuse("the input name `", name, "`")
         b.types[n] = T
+        keep_maker!(b, n, T)
         values[canon_id(p.graph, v.id)] = n
         # The reverse is right for this type only: a function can have other methods
         # for others, and whole numbers wrap around.
@@ -212,6 +220,7 @@ function backwards(spec::KernelSpec, p, result::Symbol, wrt, types::NamedTuple, 
     # Whoever asks for the gradient alone gets the check of the sizes too.
     total = sized!(b, total, b.sizes)
     check_types_behind!(b)
+    refuse_other_methods!(b)
     b.forward = false
     w = Sweep(b)
     # One is written as a number, so it takes part in no product.
@@ -312,11 +321,11 @@ function recipe!(b::Builder, p, values, r::Recipe)
             only_into_its_own(b, inputs, @view b.steps[length(before.steps)+1:end])
             taken
         elseif recipe_kind(r) === :scan && flows
-            Any[scan!(b, r, inputs)]
+            Any[made_as_a_whole!(b, r, inputs, scan!(b, r, inputs))]
         elseif recipe_kind(r) === :plate
             outside, b.in_cells = b.in_cells, true
             try
-                Any[plate!(b, r, inputs)]
+                Any[made_as_a_whole!(b, r, inputs, plate!(b, r, inputs))]
             finally
                 b.in_cells = outside
             end
@@ -366,11 +375,12 @@ end
 
 # Where a recipe starts, and how to leave nothing of it. The steps before it are kept as
 # they are, not only counted: `for_a_sum!` can take some of them away.
-mark(b::Builder) = (; steps = copy(b.steps), sizes = copy(b.sizes), parent = copy(b.parent))
+mark(b::Builder) = (; steps = copy(b.steps), sizes = copy(b.sizes), parent = copy(b.parent), asked = length(b.held.asked))
 function take_back!(b::Builder, before)
     copy!(b.steps, before.steps)
     copy!(b.sizes, before.sizes)
     copy!(b.parent, before.parent)
+    resize!(b.held.asked, before.asked)
     forget!(b.calls)
 end
 
@@ -418,6 +428,8 @@ function called_whole!(b::Builder, r::Recipe, inputs)
     b.types[name] = T
     push!(b.steps, Written(name, Expr(:call, op, inputs...), false))
     made_by!(b, last(b.steps))
+    made_as_a_whole!(b, r, inputs, name)
+    push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     one_for_each_name!(b, r, name)
 end
 only_name(r::Recipe) = first(r.outputs).name

@@ -39,6 +39,8 @@ function kept_plate!(b::Builder, spec::KernelSpec, p, values, r::Recipe)
     length(over) == 1 && is_array(atom_type(b, only(over))) && shaped_like!(b, name, only(over))
     inputs = Any[whole!(b, a) for a in inputs]
     push!(b.steps, Written(name, Expr(:call, bound!(b, string("plate_of_", name), kernel), inputs...), false))
+    made_as_a_whole!(b, r, inputs, name)
+    push!(b.held.asked, GivenTo(r, GlobalRef(b.mod, only_name(r)), inputs, false))
     true
 end
 

@@ -1,0 +1,128 @@
+# The gradient holds some matrices under another type than Julia does, such as `cholesky(S).L` as the transpose of the other triangle. A function of the author's
+# can go by the type: with a method for each, with `isa` or `typeof`, by a `where`, or further inside. Such a line gave value and slope of the other method.
+# It is refused now. A function that does the same for both types is taken.
+module HeldTypes
+using Test, LinearAlgebra
+using ReactiveKernels, ReactiveKernelsDerivatives
+using ReactiveKernelsDerivatives: GradientError
+include("verdicts.jl")
+
+const OWN = quote
+    const T = LowerTriangular{Float64,Matrix{Float64}}
+    kind(L::T) = 1; kind(L::AbstractMatrix) = 2; outer(A) = kind(A) * sum(A)
+    by_parameter(L::LowerTriangular{E,M}) where {E,M} = M === Matrix{Float64} ? sum(L) : 2.0 * sum(L)
+    by_isa(L) = L isa T ? sum(L) : 2.0 * sum(L); by_typeof(L) = typeof(L) === T ? sum(L) : 2.0 * sum(L); by_a_wide_isa(L) = L isa AbstractMatrix ? sum(L) : 2.0 * sum(L)
+    of_a_tuple(t::Tuple{T,Float64}) = sum(t[1]); of_a_tuple(t::Tuple) = 2.0 * sum(t[1]); any_tuple(t) = sum(t[1]) * t[2]
+    in_a_closure(A) = sum(i -> kind(A), 1:2); size_in_a_closure(A) = sum(i -> size(A, 1), 1:2)
+    many(Ls::T...) = 10; many(Ls::AbstractMatrix...) = 20; spread(A) = many([A, A]...); hides(A) = (r = Ref{Any}(A); kind(r[]))
+    both(A, B) = kind(B) * sum(A); has_data(A) = hasproperty(A, :data) ? 1 : 2; rows(A, w = nothing) = w === nothing ? size(A, 1) : w
+    one_method(x) = sum(x .* 2.0) + x[2, 1]; square(x) = x * x; by_generator(A) = sum(size(A, 1) * i for i in 1:3)
+    checked(A) = size(A, 1) == size(A, 2) ? sum(A) : throw(DimensionMismatch("not $(size(A))")); with_keyword(x; by = 1.0) = by * sum(x); peek(A) = A.data[1, 2] > 0.1
+    of_vector(v::Vector{Float64}) = sum(v); of_vector(v::AbstractVector) = 2.0 * sum(v)
+    by_constructor(A) = sum(typeof(A)([1.0 2.0; 3.0 4.0])); by_nfields(A) = nfields(A); by_isdefined(A) = isdefined(A, :uplo) ? 1.0 : 2.0
+    half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
+    @generated same_code(A) = :(size(A, 1) * 1.0); @generated generated(A) = A <: T ? :(1.0) : :(2.0); caught(A) = (r = 0.0; try; r = 1.0 * kind(A); error("x"); catch; end; r)
+end
+const THERE = "y = [1.1, 0.4, 0.6]; z = [0.3, 0.9, 0.7]; K = y * z' + 1.0 * I; P = y * y' + 2.0 * I; S = q * q' + P; A = K .* q[1]; C = cholesky(S)"
+"A module with the author's functions, and `own` with one method for exactly the type that Julia has for the value of `line`, and one for every other."
+function a_module_for(line)
+    m = a_module(); Core.eval(m, OWN)
+    T = typeof(late(Core.eval(m, Meta.parse("q -> ($THERE; $line)")), copy(AT)))
+    Core.eval(m, quote own(x::$T) = sum(x); own(x) = 2.0 * sum(x); one(x) = sum(x) end)
+    m
+end
+said(m, line) = (kernel = first(a_kernel(m, "($THERE; $line)")); try gradient_of(kernel); "" catch e; e isa GradientError ? e.message : rethrow() end)
+
+# The gradient has these under another type than Julia.
+const HELD_IN_ANOTHER_WAY = ["C.L", "cholesky(Symmetric(S)).L", "C.L'", "LowerTriangular(A) .* 2.0", "UpperTriangular(A) .* 2.0", "LowerTriangular(K) .* 2.0", "LowerTriangular(A) + q[1] * I",
+    "LowerTriangular(A) - Diagonal(q)", "-LowerTriangular(A)", "abs.(LowerTriangular(A))", "Hermitian(A, :L)", "q[1] * Symmetric(A)", "Symmetric(A) / 2.0", "Symmetric(K) + q[1] * I",
+    "Symmetric(A) + Diagonal(q)", "Diagonal(q) .* 2.0", "Diagonal(y) .* 2.0", "Diagonal(q) + q[1] * I", "sqrt.(Diagonal(q))", "(C.L, 1.0)[1]", "(; l = C.L, r = 2.0).l",
+    "(q[1] > 0 ? C.L : cholesky(2.0 * S).L)",
+    # Julia does not know beforehand whether this is a triangle or a matrix. A function that tells the two apart is refused, also where it was right.
+    "LowerTriangular(A) .+ 1.0"]
+# And these under the same.
+const HELD_AS_IN_JULIA = ["C.U", "transpose(C.U)", "cholesky(Symmetric(S, :L)).L", "LowerTriangular(A)", "LowerTriangular(A) * q[1]", "Symmetric(A)", "Symmetric(A) .* 2.0", "Diagonal(q)", "Diagonal(q) * 2.0",
+    "Diagonal(q) + A", "S[:, 2]", "view(S, :, 2)", "q'", "(1:3) .* q[1]", "[q; y]", "S * q", "(v = q; for t in 1:2; v = v .* 2.0; end; v)", "(v = view(q, 1:3); for t in 1:2; v = v .* 2.0; end; v)"]
+@testset "a function with a method for the type that Julia has, and one for others" begin
+    for line in HELD_IN_ANOTHER_WAY
+        m = a_module_for(line)
+        @test (line, contains(said(m, "own($line)"), r"^`own` can go by the type of what it gets, and Julia has a .* where the gradient has a ")) == (line, true)
+        @test (line, verdict(a_kernel(m, "($THERE; one($line))")...)) == (line, :right)
+    end
+    for line in HELD_AS_IN_JULIA
+        m = a_module_for(line)
+        @test (line, verdict(a_kernel(m, "($THERE; own($line))")...)) == (line, :right)
+    end
+end
+
+const REFUSED = ["kind(C.L) * q[1]", "outer(C.L)", "by_parameter(C.L)", "by_isa(C.L)", "by_typeof(C.L)", "of_a_tuple((C.L, 1.0))", "in_a_closure(C.L) * q[1]", "kind(LowerTriangular(K) .* 2.0) * q[1]",
+    "spread(LowerTriangular(K) .* 2.0) * q[1]", "hides(LowerTriangular(K) .* 2.0) * q[1]", "both(C.L, LowerTriangular(K) .* 2.0)", "has_data(LowerTriangular(A) .* 2.0) * q[1]", "sum(outer, (C.L, C.L))",
+    "(C.L isa T ? 1.0 : 2.0) * q[1]", "(typeof(C.L) === T ? 1.0 : 2.0) * q[1]", "sum(parent(q[1] * Symmetric(K)))", "sum(parent(Symmetric(K) + q[1] * I))", "sum(parent(LowerTriangular(K) .* 2.0)) * q[1]",
+    "minimum(parent(Diagonal(q) .* 2.0))", "by_constructor(LowerTriangular(K) .* 2.0) * q[1]", "by_nfields(Symmetric(K) + q[1] * I) * q[1]", "by_isdefined(Symmetric(K) + q[1] * I) * q[1]",
+    "generated(LowerTriangular(K) .* 2.0) * q[1]", "caught(LowerTriangular(K) .* 2.0) * q[1]"]
+# These are refused too, by what is known of them already: whether `parent` only reads what it gets, and what a call may hand out.
+const REFUSED_BEFORE = ["sum(first(map(parent, (Symmetric(K) + q[1] * I,))))", "sum(parent(LowerTriangular(LowerTriangular(K) * q[1])))", "spread(C.L) * q[1]", "hides(C.L) * q[1]"]
+const STAYS_RIGHT = ["one_method(C.L)", "one_method(LowerTriangular(A) .* 2.0)", "by_a_wide_isa(C.L)", "any_tuple((C.L, 1.0))", "size_in_a_closure(C.L) * q[1]", "with_keyword(C.L; by = 2.0)", "rows(C.L) * q[1]",
+    "checked(C.L)", "sum(square, C.L)", "by_generator(C.L) * q[1]", "same_code(C.L) * q[1]", "size(C.L, 1) * q[1]", "(eltype(C.L) === Float64 ? 1.0 : 2.0) * q[1]", "tr(C.L)", "logdet(C.L)", "maximum(C.L)", "sum(abs2, C.L)", "kind(LowerTriangular(A)) * q[1]",
+    "(v = q; w = 0.0; for t in 1:2; w += of_vector(v); v = v .* 2.0; end; w)",
+    # What a sum over an axis and a write into a whole vector give is known too, also in a loop.
+    "of_vector(vec(sum(A; dims = 1)))", "of_vector(vec(sum(exp, A; dims = 1)))", "(v = q; for t in 1:2; v = vec(sum(v .+ K; dims = 1)) .- q; end; of_vector(v))",
+    "(v = q .* 1.0; w = zeros(3); for t in 1:2; for j in 1:3; w[j] = of_vector(v .+ K[:, j]); end; v .= w; end; of_vector(v))",
+    # A function under dots gets numbers. What it gives makes a vector, also where it has a branch.
+    "sum(leaky.(q))", "of_vector(leaky.(q))", "of_vector(leaky.(view(q, 1:2)))", "sum(leaky.(LowerTriangular(A) .* 2.0))", "of_vector(vec(leaky.(A)))"]
+@testset "other ways to go by a type" begin
+    m = a_module(); Core.eval(m, OWN)
+    for line in REFUSED
+        @test (line, contains(said(m, line), "can go by the type of what it gets, and Julia has a ")) == (line, true)
+    end
+    for line in REFUSED_BEFORE
+        @test (line, said(m, line) != "") == (line, true)
+    end
+    for line in STAYS_RIGHT
+        @test (line, verdict(a_kernel(m, "($THERE; $line)")...)) == (line, :right)
+    end
+    # Under one type, but Julia stores other numbers in the half that does not count.
+    @test contains(said(m, "(peek(LowerTriangular(K) * q[1]) ? 1.0 : 2.0) * q[1]"), r"^`peek` can read what a `.*LowerTriangular\{Float64, Matrix\{Float64\}\}` stores in the half that does not count")
+    @test verdict(a_kernel(m, "($THERE; (peek(LowerTriangular(A)) ? 1.0 : 2.0) * q[1])")...) === :right
+end
+
+# In the cell of a plate, in the step of a scan, and in a plate over data, which the gradient calls as a whole.
+@testset "in a plate and in a scan" begin
+    m = a_module(); Core.eval(m, OWN)
+    kernel(body) = Core.eval(m, Meta.parse("@kernel row(q::Vector{Float64}) = begin\n$(replace(THERE, "; " => "\n"))\nL = LowerTriangular(K) .* 2.0\n$body\nend"))
+    refusal(body) = try gradient_of(kernel(body)); "" catch e; e isa GradientError ? e.message : rethrow() end
+    for (body, asks) in ("cells = plate(y) do yi\n ASKS(L) * yi * q[1]\nend\nlp::Float64 = sum(cells)" => "kind", "cells = plate(y) do yi\n ASKS(L) * yi\nend\nlp::Float64 = sum(cells) * q[1]" => "kind",
+            "x = scan(y; init = 0.0) do s, yt\n t = s + ASKS(L) * yt * q[1]\n (t, t)\nend\nlp::Float64 = sum(x)" => "kind",
+            "x = scan(y; init = 0.0) do s, yt\n t = s + ASKS(L) * yt\n (t, t)\nend\nlp::Float64 = sum(x) * q[1]" => "kind",
+            "cells = plate(y) do yi\n M = L * 2.0\n ASKS(M) * yi\nend\nlp::Float64 = sum(cells) * q[1]" => "kind",
+            "cells = plate(y) do yi\n inner = plate(z) do zi\n  ASKS(L) * yi * zi\n end\n sum(inner)\nend\nlp::Float64 = sum(cells) * q[1]" => "kind")
+        @test (body, contains(refusal(replace(body, "ASKS" => asks)), "can go by the type of what it gets, and Julia has a ")) == (body, true)
+        @test (body, refusal(replace(body, "ASKS" => "rows"))) == (body, "")
+    end
+    # A plate gives a plain vector, also over a part of one.
+    @test refusal("w = view(q, 1:2)\ncells = plate(w) do x\n x * 2.0\nend\nlp::Float64 = of_vector(cells)") == ""
+end
+
+# A function that has a rule here is not asked. A method of the author's for it and for the type that Julia has is not seen then: Julia runs that, and the
+# gradient has the function itself. Where the gradient has the type of Julia's, the method is seen.
+@testset "a method of the author's for `logsumexp`" begin
+    m = a_module()
+    Core.eval(m, :(using ReactiveKernels.LogExpFunctions: LogExpFunctions, logsumexp))
+    lines = ["($THERE; logsumexp(C.L))", "($THERE; logsumexp(LowerTriangular(A)))"]
+    @test map(line -> verdict(a_kernel(m, line)...), lines) == [:right, :right]
+    Core.eval(m, :(LogExpFunctions.logsumexp(L::LowerTriangular{Float64,Matrix{Float64}}) = 2.0 * sum(L)))
+    try
+        @test_broken verdict(a_kernel(m, lines[1])...) in (:right, :refused)
+        @test verdict(a_kernel(m, lines[2])...) in (:right, :refused)
+    finally
+        Base.delete_method(which(Core.eval(m, :logsumexp), Tuple{LowerTriangular{Float64,Matrix{Float64}}}))
+    end
+end
+
+# A call on one side alone. Julia 1.12 ends with a signal where it is asked for the method of no call at all.
+@testset "a call that only one of the two makes" begin
+    call = Tuple{typeof(sum),Matrix{Float64}}
+    @test ReactiveKernelsDerivatives.tells_apart(Tuple{}, call) && ReactiveKernelsDerivatives.tells_apart(call, Tuple{})
+    @test !ReactiveKernelsDerivatives.tells_apart(Tuple{}, Tuple{})
+end
+end

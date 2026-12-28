@@ -154,6 +154,7 @@ function region_of!(fill, b::Builder, bases)
     for (base, a) in zip(bases, results)
         name = fresh!(b, base)
         b.types[name] = atom_type(b, a)
+        keep_maker!(b, name, a)
         is_active(b, a) && push!(b.active, name)
         push!(names, name)
     end
@@ -203,7 +204,7 @@ variables!(names, x::Symbol) = push!(names, x)
 variables!(names, x::Expr) = (foreach(a -> variables!(names, a), x.args); names)
 
 # What a second attempt at a loop's body must not find of the first.
-tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent, b.axes, b.bindings)
+tables(b::Builder) = (b.types, b.active, b.definitions, b.own, b.used, b.parent, b.axes, b.bindings, b.held.makers, b.held.types, b.held.asked)
 snapshot(b::Builder) = (map(copy, tables(b)), length(b.steps))
 function restore!(b::Builder, (saved, steps))
     for (now, before) in zip(tables(b), saved)

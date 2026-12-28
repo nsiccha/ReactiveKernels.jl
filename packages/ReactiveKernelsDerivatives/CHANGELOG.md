@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.5
+
+- **Fixed:** value and slope were wrong without an error where a kernel calls a function that goes by the type of a matrix, and the gradient
+  holds that matrix under another type than Julia does. It has `cholesky(S).L` as the transpose of the other triangle, and
+  `LowerTriangular(A) .* 2`, `Diagonal(q) .* 2`, `q[1] * Symmetric(A)` and the like as a plain `Matrix`. So for a function of yours with a method
+  for `LowerTriangular{Float64,Matrix{Float64}}` and one for `AbstractMatrix` it ran the second one, where the kernel runs the first. The same
+  happened where such a function asks with `isa`, `typeof` or a `where`, also further inside, over data alone, and with Julia's `parent`, which
+  reads what a `Symmetric` stores. This was so in 0.1.3 and 0.1.4. Such a gradient is refused now, and the function and both types are named.
+  Where it is not known which type Julia has, the gradient is refused too. A function that does the same for both types is taken as before.
+  This refuses some gradients that were right: Julia leaves open whether `LowerTriangular(A) .+ 1.0` is a triangle or a matrix, so a function
+  that tells the two apart is refused there.
+  Not asked are functions that have a rule here, such as `logsumexp`: a method of yours for one of these and for such a type is still not seen.
+- `parent(x)` and `x.data` of a triangle or a `Symmetric` that a product or a sum gives are refused where a slope goes through them. Julia stores
+  other numbers in the half that is not read, and not the same ones in every version.
+
 ## 0.1.4
 
 - **Fixed:** a line that is one call and sets several names, `(a, b) = f(q)`, gave `a` the whole tuple where `b` was neither read nor asked

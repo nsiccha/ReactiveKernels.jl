@@ -285,18 +285,28 @@ core's code around them.
 """
 function why_it_writes(r::Recipe, types, around = NOWHERE)
     recipe_kind(r) === :plate || return why_it_writes(Tuple{Core.Typeof(called_function(r.op)),types...}, around)
-    (; cell, shared) = plate_parts(r)
-    id(v) = canon_id(cell.graph, v.id)
-    known = Dict{Any,Any}(id(v) => k in shared || !(T <: Union{AbstractArray,Tuple,Ref}) ? T : eltype(T)
-        for (k, (v, T)) in enumerate(zip(cell.have, types)))
-    for q in cell.recipes
-        inputs = Type[get(known, id(v), valtype(v)) for v in q.inputs]
-        for v in q.outputs
-            known[id(v)] = isconcretetype(valtype(v)) || length(q.outputs) > 1 ? valtype(v) : result_type(q, inputs)
-        end
+    for (q, inputs) in recipes_of_a_cell(r, types)
         why = why_it_writes(q, inputs, around)
         why === nothing || return why
     end
     nothing
+end
+"The recipes of the cell of the plate `r`, each with the types of its inputs, where the plate gets operands of these types."
+function recipes_of_a_cell(r::Recipe, types)
+    (; cell, shared) = plate_parts(r)
+    first(recipes_inside(cell, Any[k in shared || !(T <: Union{AbstractArray,Tuple,Ref}) ? T : eltype(T) for (k, T) in enumerate(types)]))
+end
+"The recipes of `p`, each with the types of its inputs, where the inputs of `p` have the types `types`, and the type of each value."
+function recipes_inside(p::Plan, types)
+    id(v) = canon_id(p.graph, v.id)
+    known = Dict{Any,Any}(id(v) => T for (v, T) in zip(p.have, types))
+    recipes = map(p.recipes) do q
+        inputs = Type[get(known, id(v), valtype(v)) for v in q.inputs]
+        for v in q.outputs
+            known[id(v)] = isconcretetype(valtype(v)) || length(q.outputs) > 1 ? valtype(v) : result_type(q, inputs)
+        end
+        q, inputs
+    end
+    recipes, known
 end
 writes_into_operands(r::Recipe, types) = why_it_writes(r, types) !== nothing

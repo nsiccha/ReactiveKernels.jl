@@ -13,8 +13,9 @@ const PAIR = [:first, :second]
 "The tuple `p` with other values for its parts."
 like(p::Parts, atoms) = Parts(atoms, p.names)
 
-function atom_type(b::Builder, p::Parts)
-    T = Tuple{(atom_type(b, a) for a in p.atoms)...}
+atom_type(b::Builder, p::Parts) = type_of_parts(a -> atom_type(b, a), p)
+function type_of_parts(type_of, p::Parts)
+    T = Tuple{(type_of(a) for a in p.atoms)...}
     p.names === nothing ? T : p.names === PAIR ? Pair{fieldtypes(T)...} : NamedTuple{Tuple(p.names),T}
 end
 is_active(b::Builder, p::Parts) = any(a -> is_active(b, a), p.atoms)

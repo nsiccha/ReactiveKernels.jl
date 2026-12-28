@@ -136,6 +136,7 @@ function choice!(b::Builder, s::Scope, condition, yes, no; value::Bool = true)
         T = types[1] === Union{} ? types[2] : types[1]
         name = fresh!(b, base)
         b.types[name] = T
+        foreach(a -> never(b, a) || keep_maker!(b, name, a), atoms)
         loses_slope(T, atoms) && refuse("a branch that gives a ", T)
         b.forward && any(a -> is_active(b, a), atoms) && push!(b.active, name)
         note_axes!(b, name, atoms)

@@ -45,6 +45,19 @@ pure(s::Choice) = all(pure, s.yes.steps) && all(pure, s.no.steps)
 found_again(s::Statement) = !any(f -> f === s.f, (copy, zeros, ones, fill, similar, columns))
 
 """
+What is known of the values under Julia's own types: what gives each in the kernel, the type that follows from it as far as somebody has asked, and the
+calls that can go by a type.
+"""
+struct HeldTypes
+    makers::Dict{Symbol,Vector{Any}}
+    types::Dict{Symbol,Any}
+    asked::Vector{Any}
+    # The values whose type is being found out, and whether it was asked for on the way.
+    open::Dict{Symbol,Bool}
+end
+HeldTypes() = HeldTypes(Dict{Symbol,Vector{Any}}(), Dict{Symbol,Any}(), Any[], Dict{Symbol,Bool}())
+
+"""
     Builder
 
 Where steps are written. `types` holds the type of every name, `active` the
@@ -64,6 +77,7 @@ mutable struct Builder
     const definitions::Dict{Symbol,Any}
     const own::Set{Symbol}
     const used::Set{Symbol}
+    const held::HeldTypes
     const calls::Calls
     const axes::Dict{Symbol,Symbol}
     const parent::Dict{Symbol,Symbol}
@@ -81,12 +95,12 @@ mutable struct Builder
     # Set in an arm of a branch, which holds no loop (`only_computes`).
     in_an_arm::Bool
 end
-Builder(fields::Vararg{Any,15}) = Builder(fields..., nothing, false)
+Builder(fields::Vararg{Any,16}) = Builder(fields..., nothing, false)
 Builder(mod::Module) = Builder(mod, Dict{Symbol,Type}(), Set{Symbol}(), Dict{Symbol,Any}(),
-    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
+    Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}(), HeldTypes(), Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, false, false)
 # A block of a branch. What it finds out about sizes holds only inside it.
 nested(b::Builder, steps = Any[], parent = copy(b.parent)) =
-    Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used,
+    Builder(b.mod, b.types, b.active, b.bindings, b.definitions, b.own, b.used, b.held,
         Calls(), b.axes, parent, Tuple{Symbol,Symbol}[], steps, b.forward, b.apart, b.in_cells, nothing, b.in_an_arm)
 
 function fresh!(b::Builder, base)

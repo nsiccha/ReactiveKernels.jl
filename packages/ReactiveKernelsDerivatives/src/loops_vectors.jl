@@ -135,12 +135,15 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
         x === like || (inner.parent[x] = like)
         x
     end
+    made = Any[]
     finals = loop!(b, passes, bases[numbers], seeds[numbers]) do inner, k, inside
         values = Vector{Any}(undef, length(seeds))
         values[numbers] = inside
         foreach((m, j) -> values[j] = column!(inner, m, k, j), rooms, of)
         after = write!(inner, +, k, 1; base = :next)
         next = body(inner, k, values)
+        made = copy(next)
+        foreach(j -> (keep_maker!(inner, values[j], seeds[j]); keep_maker!(inner, values[j], made[j])), of)
         # Asked before the first column is written: that changes what a name is made of.
         gets_longer = Bool[longer(inner, next[j], size_name(inner, values[j])) for j in of]
         for (m, j, T, more) in zip(rooms, of, kinds, gets_longer)
@@ -162,7 +165,11 @@ function loop_with_vectors!(body, b::Builder, passes, bases, seeds)
     end
     values = Vector{Any}(undef, length(seeds))
     values[numbers] = finals
-    foreach((m, j) -> values[j] = column!(b, m, count, j), rooms, of)
+    for (m, j) in zip(rooms, of)
+        values[j] = column!(b, m, count, j)
+        makes_a_pass(b, passes) || keep_maker!(b, values[j], seeds[j])
+        keep_maker!(b, values[j], made[j])
+    end
     values
 end
 
@@ -472,6 +479,8 @@ function lower_fill!(b::Builder, s::Scope, ex::Expr)
         root = size_name(b, array)
         value === root || (b.parent[value] = root)
     end
+    # Julia writes into the array that is there, which keeps its type.
+    keep_maker!(b, value, array)
     s.names[target] = value
 end
 """
