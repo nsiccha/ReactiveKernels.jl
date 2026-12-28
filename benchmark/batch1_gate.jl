@@ -146,7 +146,7 @@ _want("mixture") && gate("normal_5-normal_mixture_k";
 _want("dogs") && gate("dogs-dogs_nonhierarchical";
     graph = PE.DogsNonhierarchicalExample.build_dogs_nonhierarchical_graph(),
     have = (:unconstrained, :y),
-    bind = d -> (y = Bool.(d["y"]),),
+    bind = d -> (y = Matrix{Bool}(d["y"]),),
     scale = 0.3,
     boundary_point = dim -> vcat(-1.0, 0.5, log(0.5), log(0.4), 0.2, zeros(dim - 5)))
 
@@ -155,7 +155,7 @@ _want("logistic") && gate("ovarian-logistic_regression_rhs";
     graph = PE.LogisticRegressionRHSExample.build_logistic_regression_rhs_graph(),
     have = (:unconstrained, :x, :y, :scale_icept, :scale_global, :nu_global,
             :nu_local, :slab_scale, :slab_df),
-    bind = d -> (x = _mat(d["x"]), y = Bool.(d["y"]),
+    bind = d -> (x = _mat(d["x"]), y = Vector{Bool}(d["y"]),
                  scale_icept = Float64(d["scale_icept"]), scale_global = Float64(d["scale_global"]),
                  nu_global = Float64(d["nu_global"]), nu_local = Float64(d["nu_local"]),
                  slab_scale = Float64(d["slab_scale"]), slab_df = Float64(d["slab_df"])),
