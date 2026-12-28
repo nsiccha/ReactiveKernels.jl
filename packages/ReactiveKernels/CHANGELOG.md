@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.410
+
+- **Breaking, and fixed:** a kernel that calls another kernel and reads two or more of its results
+  checks the declared types of that kernel's inputs, as a call of which one result is read did.
+  With `@kernel two(bank::Vector{Float64}) = …`, the calls `two(z).b`, `s = two(z)` and
+  `(; kind, b) = two(z)` took a `z` of any type: `two` computed with it, and could write into the
+  caller's array where an author's `copy` hands back its argument. They throw a `MethodError` now.
+  A caller that hands over another type converts it, or the called kernel declares the type it
+  takes, such as `AbstractVector{Float64}`.
+
 ## 0.2.409
 
 - Fixed a wrong result in `data_split` and preparation with bound inputs.

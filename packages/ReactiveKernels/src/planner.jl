@@ -59,8 +59,7 @@ function _plan_checks(g::Graph, have, recipes, producer, want = ())
     selected = InputCheck[c for c in g.checks
                           if _check_reads(g, c, have_ids, reads, alternatives) &&
                              all(available, c.args)]
-    bodies = _call_check_bodies(g, selected)
-    checks = InputCheck[c for c in selected if !_call_check_proven(g, c, selected, bodies)]
+    checks = _running_checks(g, selected)
     declarations = isempty(have) ? _NO_AUTHORED_DECLARATION_INDEX : _authored_declarations(g)
     for v in have, declaration in _authored_boundary_declarations(declarations, g, v)
         push!(checks, InputCheck(v.id, _AuthoredInputCheck{declaration.type,v.name}(), (v,)))
@@ -84,16 +83,18 @@ end
 # where a plan takes or produces it (above), and a typed local converts where
 # it is assigned. A call spliced where its actuals had no declaration yet (an
 # endpoint's own graph, whose owner names and locals the owner declares) keeps
-# its check only in a graph where that proof is still missing.
-function _call_check_proven(g::Graph, c::InputCheck, selected = InputCheck[],
-                            bodies = _call_check_bodies(g, selected))
+# its check only in a graph where that proof is still missing. `runs` says which
+# of the `selected` checks run; this is the one at `at`.
+function _call_check_proven(g::Graph, selected, at::Int, bodies, runs)
+    c = selected[at]
     types = _call_check_types(c)
     types === nothing && return false
     anchor = canon_id(g, c.input)
-    # A selected check of a call whose body holds this call's boundary checks
-    # its own arguments before that body runs.
-    asserted(a::Value, T) = any(get(bodies, anchor, ())) do o
-        o === c && return false
+    # A selected check that runs, of a call whose body holds this call's
+    # boundary, checks its own arguments before that body does.
+    asserted(a::Value, T) = any(get(bodies, anchor, ())) do k
+        k != at && runs[k] || return false
+        o = selected[k]
         otypes = _call_check_types(o)
         any(zip(o.args, otypes)) do (b, U)
             b isa Value && canon_id(g, b.id) == canon_id(g, a.id) && U <: T
@@ -103,16 +104,28 @@ function _call_check_proven(g::Graph, c::InputCheck, selected = InputCheck[],
         a isa Value && (_kernel_source_proves(g, a, T) || asserted(a, T))
     end
 end
-# The selected call checks whose body holds each value, by canonical id: a
-# check asks for those of its own boundary, once for each argument.
+# The `selected` checks without the call checks proven in `g`. They are decided
+# one after another, since a check that is left out proves no other: a call with
+# several results has a check for each, which all have the same body, so each
+# would be proven by the next one. The first of them runs.
+function _running_checks(g::Graph, selected)
+    bodies = _call_check_bodies(g, selected)
+    runs = fill(true, length(selected))
+    for k in reverse(eachindex(selected))
+        runs[k] = !_call_check_proven(g, selected, k, bodies, runs)
+    end
+    selected[runs]
+end
+# The positions of the selected call checks whose body holds each value, by
+# canonical id: a check asks for those of its own boundary, once for each argument.
 function _call_check_bodies(g::Graph, selected)
-    bodies = Dict{ValueId,Vector{InputCheck}}()
-    for o in selected
+    bodies = Dict{ValueId,Vector{Int}}()
+    for (k, o) in enumerate(selected)
         _call_check_types(o) === nothing && continue
         for v in o.f.body
-            holders = get!(Vector{InputCheck}, bodies, canon_id(g, v.id))
-            isempty(holders) || last(holders) !== o || continue
-            push!(holders, o)
+            holders = get!(Vector{Int}, bodies, canon_id(g, v.id))
+            isempty(holders) || last(holders) != k || continue
+            push!(holders, k)
         end
     end
     bodies
@@ -257,9 +270,7 @@ function _check_arguments(g::Graph, have_ids::Set{ValueId}, recipes, producer, w
     reads = _SelectionReads(g, recipes, want)
     live = InputCheck[c for c in g.checks if (c.f isa _AuthoredCallCheck) == authored &&
                       _check_reads(g, c, have_ids, reads, alternatives)]
-    bodies = authored ? _call_check_bodies(g, live) : nothing
-    for c in live
-        authored && _call_check_proven(g, c, live, bodies) && continue
+    for c in (authored ? _running_checks(g, live) : live)
         for a in c.args
             a isa Value || continue
             cid = canon_id(g, a.id)
