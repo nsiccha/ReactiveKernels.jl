@@ -95,6 +95,23 @@ writes_first!(add_entry!, set_entry!)
 is_asked_in_front(loop::Expr) = loop.head === :for &&
     any_part(x -> x.head === :call && x.args[1] == GlobalRef(@__MODULE__, :passes_of), loop.args[1])
 
+"""
+`x`, a part of a source whose own parts are done, as an author would write it, where a gradient has one of the
+four functions above or the marker of `@simd`. These say how fast its loop runs, and each entry is read
+and written with a check again. So the gradient of a gradient is taken as that of any other loop.
+"""
+function in_plain_words(x::Expr)
+    x == SIMD && return nothing
+    if Meta.isexpr(x, :(=), 2) && Meta.isexpr(x.args[2], :call, 4) && x.args[2].args[2] === x.args[1]
+        f, array, k, value = x.args[2].args
+        f == GlobalRef(@__MODULE__, :add_entry!) && return Expr(:(+=), Expr(:ref, array, k), value)
+        f == GlobalRef(@__MODULE__, :set_entry!) && return Expr(:(=), Expr(:ref, array, k), value)
+    end
+    Meta.isexpr(x, :call, 3) || return x
+    f, a, k = x.args
+    f == GlobalRef(@__MODULE__, :entry_at) ? Expr(:ref, a, k) : f == GlobalRef(@__MODULE__, :passes_of) ? a : x
+end
+
 # Each condition doubles the loop, so that only the first two come out.
 function sides_apart(loop::Expr, conditions = 2)
     c = conditions == 0 ? nothing : first_shared(loop, assigned_in!(Set{Symbol}(), loop))
