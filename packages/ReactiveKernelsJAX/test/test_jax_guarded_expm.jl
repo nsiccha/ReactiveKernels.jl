@@ -41,19 +41,10 @@ end
         @test occursin("expm(", source)
     end
     @test !occursin("expm(", string(jax_source(jax_entry_exp; have = (:A, :B), want = :quotient)))
-    if rk_jax_available()
-        A, B = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
-        mktempdir() do dir
-            write(joinpath(dir, "dotted.py"), string(jax_source(jax_dotted_exp; have = (:A, :B), want = :quotient)))
-            script = "import sys; sys.path.insert(0, sys.argv[1]); import dotted, numpy as np; " *
-                "A = np.array([[0.1, 0.2], [0.3, 0.4]]); B = np.array([[1.0, 2.0], [3.0, 4.0]]); " *
-                "np.testing.assert_allclose(np.asarray(dotted.kernel(A, B)).ravel(order='F'), " *
-                "np.array(sys.argv[2].split(','), dtype=float), rtol=1e-12)"
-            @test rk_jax_passes(`-c $script $dir $(join(vec(B ./ exp(A)), ','))`)
-        end
-    else
-        @test_skip false
-    end
+    A, B = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
+    rk_jax_test_cases([(; name = "$want", kernel, args = (A, B), have = (:A, :B), data = (), want, grad = false)
+                       for (kernel, wants) in (jax_dotted_exp => (:quotient, :named, :unit, :logarithm), jax_entry_exp => (:quotient,))
+                       for want in wants])
 end
 
 @testset "jax_source: matrix exponential in a batched branch" begin

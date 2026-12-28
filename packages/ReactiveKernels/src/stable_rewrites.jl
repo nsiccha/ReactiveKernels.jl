@@ -1154,7 +1154,7 @@ function _rw_term(ctx::_RwContext, outer::_RwView, dotted::Bool, f, x)
     asks = ctx.program.asks
     asks !== false && outer.broadcast && !dotted || return (f, x)
     ctx.parts && return _rw_asked(:_rw_term_function, :_rw_term_operand, f, _rw_twice(ctx, x))
-    number = asks isa Dict{Symbol,Any} ? _rw_number(x, asks) : nothing
+    number = asks isa _RwTypes ? _rw_number(x, asks) : nothing
     number === true && return (f, x)
     number === nothing && (_rw_site_operand(x) || _rw_plain_arithmetic(x)) ||
         return (GlobalRef(Base, :identity), Expr(:call, f, _rw_fresh(ctx, x)))
@@ -1197,87 +1197,115 @@ function _rw_emit_terms(ctx::_RwContext, outer::_RwView, helper::Symbol, before,
 end
 _rw_term_of((inner, x)) = (inner.broadcast, _rw_ref(inner.f), x)
 
+# The types of a program's names, for a backend that knows those of its inputs. They
+# are worked out when a rewrite first asks (`_rw_name_types`).
+mutable struct _RwTypes
+    const body::Any
+    const inputs::Dict{Symbol,Any}
+    names::Union{Nothing,Dict{Symbol,Any}}
+end
+# An entry of what a loop runs over.
+struct _RwEntry
+    range::Any
+end
 # Whether `x` is a number by the types of the names it reads, or `nothing` where
 # they do not tell.
-function _rw_number(x, types::Dict{Symbol,Any})
-    T = _rw_type(x, types)
+function _rw_number(x, asks::_RwTypes)
+    asks.names === nothing && (asks.names = _rw_name_types(asks.body, asks.inputs))
+    T = _rw_type(x, asks.names)
     T === nothing ? nothing : T <: Number ? true : typeintersect(T, Number) === Union{} ? false : nothing
 end
 # The type of `x`, or `nothing` where it is not known.
 function _rw_type(x, types::Dict{Symbol,Any})
-    x isa Symbol && return _rw_known(get(types, x, nothing))
+    x isa Symbol && return get(types, x, nothing)
     x isa QuoteNode && return Core.Typeof(x.value)
     x isa GlobalRef &&
         return isdefined(x.mod, x.name) && isconst(x.mod, x.name) ? Core.Typeof(getfield(x.mod, x.name)) : nothing
+    if x isa _RwEntry
+        T = _rw_type(x.range, types)
+        return T === nothing ? nothing : _rw_known(eltype(T))
+    end
     x isa Expr || return Core.Typeof(x)
     if x.head === :(=) && length(x.args) == 2 || x.head === :block && !isempty(x.args)
         return _rw_type(last(x.args), types)
-    elseif x.head === :for
-        # What a loop's variable takes from `x` (`_rw_plain_writes!`).
-        T = _rw_type(only(x.args), types)
-        return T === nothing ? nothing : _rw_known(eltype(T))
     elseif x.head === :call
-        f, operands = _rw_resolve(x.args[1], @__MODULE__), x.args[2:end]
+        # A name of the program is a value, not a function of the core's module.
+        x.args[1] isa Symbol && haskey(types, x.args[1]) && return nothing
+        f, inputs = _rw_resolve(x.args[1], @__MODULE__), Any[_rw_type(a, types) for a in x.args[2:end]]
     elseif x.head === :ref
-        f, operands = getindex, x.args
-    elseif x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode
-        T, name = _rw_type(x.args[1], types), x.args[2].value
-        return T !== nothing && isconcretetype(T) && name isa Symbol && hasfield(T, name) ? _rw_known(fieldtype(T, name)) : nothing
+        f, inputs = getindex, Any[_rw_type(a, types) for a in x.args]
+    elseif x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+        f, inputs = _rw_property, Any[_rw_type(x.args[1], types), Val{x.args[2].value}]
     else
         return nothing
     end
-    f isa Union{Function,Type} || return nothing
-    inputs = Any[_rw_type(a, types) for a in operands]
-    _any_of(T -> T === nothing, inputs) ? nothing : _rw_known(_inferred_recipe_type(f, inputs))
+    f isa Union{Function,Type} && !_any_of(T -> T === nothing, inputs) || return nothing
+    _rw_known(_inferred_recipe_type(f, inputs))
 end
 _rw_known(T) = T isa Type && T !== Union{} ? T : nothing
-# The types of the names that `body` reads and assigns: `types` holds its inputs'.
-# A name of its own has the type of everything it is assigned, and a loop's variable
-# that of the entries. One that a closure or a destructuring binds, or that is written
-# in place, has none.
-function _rw_name_types(body, types::Dict{Symbol,Any})
-    counts, writes = _rw_count!(Dict{Symbol,Int}(), body), Pair{Symbol,Any}[]
-    _rw_plain_writes!(writes, body)
-    plain = Dict{Symbol,Int}()
-    for (name, value) in writes
-        # `_rw_count!` counts a loop's variable twice.
-        plain[name] = get(plain, name, 0) + (Meta.isexpr(value, :for) ? 2 : 1)
+# `x.name`, which a type can define otherwise than its fields.
+_rw_property(x, ::Val{name}) where {name} = getproperty(x, name)
+# The types of the names of `body`, whose inputs have those in `inputs`; `nothing` is
+# an unknown one. A name that `body` assigns has the type of all its assignments, and
+# a loop's variable that of the entries. One that is bound in any other way, as by a
+# tuple, an update or a closure, is unknown. Each assignment is looked at once, when all
+# its operands have a type or are unknown. A name whose assignments do not agree becomes
+# unknown, and with it every name that was assigned from it.
+function _rw_name_types(body, inputs::Dict{Symbol,Any})
+    types = Dict{Symbol,Any}(name => _rw_known(T) for (name, T) in inputs)
+    writes = _rw_plain_writes!(Pair{Symbol,Any}[], body)
+    others = Dict{Symbol,Int}()
+    foreach(name -> others[name] = get(others, name, 0) + 1, _kernel_binders!(Symbol[], body, true))
+    foreach(((name, _),) -> others[name] = get(others, name, 0) - 1, writes)
+    foreach(((name, n),) -> n == 0 || (types[name] = nothing), others)
+    reads = [collect(Symbol, keys(_rw_reads!(Dict{Symbol,Int}(), value isa _RwEntry ? value.range : value)))
+             for (_, value) in writes]
+    readers = Dict{Symbol,Vector{Int}}()
+    for (k, names) in enumerate(reads), name in names
+        haskey(others, name) && push!(get!(() -> Int[], readers, name), k)
     end
-    open = Set{Symbol}(name for (name, n) in plain if n == counts[name])
-    known = copy(types)
-    foreach(name -> name in open || delete!(known, name), keys(counts))
-    # Each name first has the type of an assignment whose operands are known, then
-    # that of all of them. A name that any of them leaves unknown is unknown.
-    for _ in 1:length(writes), (name, value) in writes
-        name in open && !haskey(known, name) || continue
-        T = _rw_type(value, known)
-        T === nothing || (known[name] = T)
-    end
-    changed = true
-    while changed
-        changed = false
-        for (name, value) in writes
-            name in open && haskey(known, name) || continue
-            T = _rw_type(value, known)
-            T !== nothing && T <: known[name] && continue
-            delete!(known, name)
-            delete!(open, name)
-            changed = true
+    waits = [count(read -> haskey(others, read) && !haskey(types, read), names) for names in reads]
+    pending = [k for k in length(writes):-1:1 if waits[k] == 0]
+    while !isempty(pending)
+        name, value = writes[pop!(pending)]
+        get(types, name, Any) === nothing && continue
+        T = _rw_type(value, types)
+        if !haskey(types, name)
+            types[name] = T
+            for k in get(readers, name, Int[])
+                (waits[k] -= 1) == 0 && push!(pending, k)
+            end
+        elseif T === nothing || !(T <: types[name])
+            dropped = Symbol[name]
+            while !isempty(dropped)
+                name = pop!(dropped)
+                types[name] === nothing && continue
+                types[name] = nothing
+                for k in get(readers, name, Int[])
+                    haskey(types, writes[k][1]) && push!(dropped, writes[k][1])
+                end
+            end
         end
     end
-    known
+    foreach(name -> get!(types, name, nothing), keys(others))
+    types
 end
-function _rw_plain_writes!(writes, ex)
+# The assignments `name = value` of `ex`, and its loops' variables. As in
+# `_kernel_binders!`, `label`: `ex` stands in a tuple, `(name = value,)`.
+function _rw_plain_writes!(writes, ex, label::Bool = false)
     ex isa Expr && !(ex.head in _RW_OPAQUE) && !(ex.head in _RW_CLOSURES) || return writes
     if ex.head === :for
         spec = ex.args[1]
         for s in (Meta.isexpr(spec, :block) ? spec.args : Any[spec])
-            Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol && push!(writes, s.args[1] => Expr(:for, s.args[2]))
+            Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol && push!(writes, s.args[1] => _RwEntry(s.args[2]))
         end
         return _rw_plain_writes!(writes, ex.args[2])
+    elseif ex.head === :local
+        # `local x::T` converts what `x` is assigned, so `x` is unknown, as `x::T` is.
+        foreach(a -> Meta.isexpr(a, :(::)) && a.args[1] isa Symbol && push!(writes, a.args[1] => a), ex.args)
     end
-    ex.head === :(=) && ex.args[1] isa Symbol && push!(writes, ex.args[1] => ex.args[2])
-    foreach(a -> _rw_plain_writes!(writes, a), ex.args)
+    ex.head === :(=) && !label && ex.args[1] isa Symbol && push!(writes, ex.args[1] => ex.args[2])
+    foreach(a -> _rw_plain_writes!(writes, a, ex.head in (:tuple, :parameters)), ex.args)
     writes
 end
 
@@ -1561,25 +1589,27 @@ end
 @inline _rw_unit_inverse(::_RwUnitProduct{Left}, c, f, x::Number) where {Left} = _rk_inv_of(f, x, c, Left)
 @inline _rw_unit_inverse(product, c, f, x) = _native_broadcasted(inv, product(c, f(x)))
 # A dotted division by one number's exponential, with what its entries share as
-# one more operand of the broadcast, computed once. The operands are written in
-# that part again where that repeats no work; the value of any other exponent
-# (`exp(q[2])`, `exp(dot(a, b))`) goes to `_rw_shared`, which reads it twice.
+# one more operand of the broadcast, computed once. An exponent that is a name, an
+# entry or a literal is written in that part again. The value of a computed one
+# (`exp(2s + 1)`, which can be a matrix, or `exp(dot(a, b))`) goes to `_rw_shared`,
+# which reads it twice. For a backend, a sum or product of known numbers is written
+# in that part again too, as it repeats no work.
 # A backend with broadcasts of its own reads no method of `_native_broadcasted` for a
 # matrix `x`: where its types (`asks`) do not make `x` a number, the operands ask, as
 # those of `_rw_term` do.
 function _rw_shared_emit(ctx::_RwContext, env, outer::_RwView, helper::Symbol, part::Symbol, operands...)
     x = last(operands)
-    inline = _rw_site_operand(x) || _rw_movable_arithmetic(x, ctx, env)
     types = ctx.program.asks
-    number = types isa Dict{Symbol,Any} && inline && _rw_number(x, types) === true
+    number = types isa _RwTypes && (_rw_site_operand(x) || _rw_movable_arithmetic(x, ctx, env)) &&
+             _rw_number(x, types) === true
     number && helper === :_rk_div_by_unit_half_of && (part = :_rk_unit_half_scale)
-    if types isa Dict{Symbol,Any} && !number
+    if types isa _RwTypes && !number
         f, (first, again) = operands[end - 1], _rw_twice(ctx, x)
         terms = _rw_asked(:_rw_term_function, :_rw_term_operand, f, (first, again))
         once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn), Expr(:call, _rw_helper(part), operands[1:end - 1]..., again))
         return _rw_emit(ctx, outer, helper, outer.args[1], operands[1:end - 2]..., terms..., once)
     end
-    inline ||
+    number || _rw_site_operand(x) ||
         return Expr(:call, GlobalRef(@__MODULE__, :_rw_shared), _rw_helper(helper), _rw_helper(part),
                     _rw_fresh(ctx, outer.args[1]), operands...)
     once = Expr(:call, GlobalRef(@__MODULE__, :_RwFn),
@@ -2422,7 +2452,9 @@ end
 # in its own scope.
 _rw_first_cell_program(x, ::_RwContext) = x
 function _rw_first_cell_program(program::_PlateProgram, ctx::_RwContext)
-    ast = _stable_rewrites(program.ast, ctx.recipes; ctx.hoisted, ctx.parts, ctx.program.asks, ctx.vectorize_cells)
+    # Its parameters are its own, so no type is known.
+    asks = ctx.program.asks isa Bool ? ctx.program.asks : Dict{Symbol,Any}()
+    ast = _stable_rewrites(program.ast, ctx.recipes; ctx.hoisted, ctx.parts, asks, ctx.vectorize_cells)
     ast === program.ast ? program : _PlateProgram(ast, program.axes, program.always_inline)
 end
 
@@ -2869,7 +2901,14 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
     declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2])
-    asks isa Dict{Symbol,Any} && (asks = _rw_name_types(ast.args[2], asks))
+    if asks isa Dict{Symbol,Any}
+        # A parameter without a type is unknown, also where the body assigns it.
+        inputs = copy(asks)
+        for arg in ast.args[1].args, name in _kernel_assignment_names!(Set{Symbol}(), arg)
+            get!(inputs, name, nothing)
+        end
+        asks = _RwTypes(ast.args[2], inputs, nothing)
+    end
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,

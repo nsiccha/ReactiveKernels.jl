@@ -620,7 +620,7 @@ end
         end
         @test e isa ReactiveKernels.JSEmissionError && occursin("exp", e.message)
     end
-    @test ReactiveKernels.js_source(js_dotted_exp; have = (:A, :B), want = :entries) isa Any
+    @test occursin("Math.exp(", string(ReactiveKernels.js_source(js_dotted_exp; have = (:A, :B), want = :entries)))
 end
 
 end

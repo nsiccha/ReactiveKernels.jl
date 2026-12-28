@@ -251,7 +251,16 @@ end
         "begin; t = 0.0; y = son_log_square.(0.3, exp(begin; t = t + 1.0; A * t; end)); (y, t); end",
         "begin; s = A; (B ./ exp(s), 1.0); end", "(let s = A; B ./ exp(s); end, 1.0)",
         "begin; A = s; (B ./ exp(A), 1.0); end", "(let A = s; B ./ exp(A); end, 1.0)",
-        "begin; w = s; for i in 1:2; w = w * A; end; (B ./ exp(w), 1.0); end")
+        "begin; w = s; for i in 1:2; w = w * A; end; (B ./ exp(w), 1.0); end",
+        "begin; (s, r) = (A, 1.0); (B ./ exp(s), r); end", "begin; w = 1.0; (w, r) = (A, 1.0); (B ./ exp(w), r); end",
+        "begin; (s, r) = (A, 1.0); p = (s = 0.5,); (B ./ exp(s), r + p.s); end",
+        "begin; w = 0.5; (w, r) = (A, 1.0); p = (; w = 0.5); (B ./ exp(w), r + p.w); end",
+        "begin; if s < 0; A = 1.0; end; (B ./ exp(A), 1.0); end", "begin; y = B ./ exp(A); A = 1.0; (y, A); end",
+        "begin; local w::Any; w = s; w = A; (B ./ exp(w), 1.0); end",
+        "(let (; s) = (; s = A); B ./ exp(s); end, 1.0)", "begin; y = B; for s in (A,); y = B ./ exp(s); end; (y, 1.0); end",
+        "(map(s -> B ./ exp(s), [A])[1], 1.0)", "([B ./ exp(s) for s in [A]][1], 1.0)",
+        "begin; w = something((for i in 1:2; i; end), s); (B ./ exp(w), 1.0); end",
+        "begin; w = s; v = w; w = A; (B ./ exp(v), B ./ exp(w), 1.0)[2:3]; end")
     A, B = [0.1 0.2; 0.3 -0.1], [1.0 2.0; 3.0 4.0]
     program = son_program(body, [:A, :B, :s])
     y, t = son_run(program, A, B, 0.7)
@@ -259,6 +268,36 @@ end
         value, count = son_run(stable, A, B, 0.7)
         @test value ≈ y rtol = 1e-13
         @test count == t
+    end
+end
+# A type can give a property that is not its field, and a product of two matrices runs
+# once. (Where a printer does not know the types, it asks by writing the product again.)
+struct SonScaled
+    s::Float64
+end
+Base.getproperty(p::SonScaled, name::Symbol) = getfield(p, name) .* [1.0 0.5; 0.0 1.0]
+struct SonFactor
+    entries::Matrix{Float64}
+end
+const SON_PRODUCTS = Ref(0)
+Base.:*(a::SonFactor, b::SonFactor) = (SON_PRODUCTS[] += 1; a.entries * b.entries)
+@testset "a property, and a product that runs once" begin
+    B, p = [1.0 2.0; 3.0 4.0], SonScaled(0.3)
+    types = Dict{Symbol,Any}(:B => Matrix{Float64}, :p => SonScaled, :P => SonFactor, :Q => SonFactor)
+    program = son_program("B ./ exp(p.s)", [:B, :p])
+    for parts in (true, false)
+        @test son_run(son_stable(program; parts, asks = copy(types)), B, p) ≈ B ./ exp(p.s) rtol = 1e-13
+    end
+    P, Q = SonFactor([0.1 0.2; 0.3 -0.1]), SonFactor(B)
+    for body in ("B ./ exp(P * Q)", "B ./ (2.0 * exp(P * Q))", "inv.(2.0 .* exp(P * Q))", "log.(exp(P * Q) .+ exp.(B))")
+        program = son_program(body, [:B, :P, :Q])
+        want = son_run(program, B, P, Q)
+        for stable in (son_stable(program), son_stable(program; asks = copy(types)),
+                       son_stable(program; parts = false, asks = copy(types)))
+            SON_PRODUCTS[] = 0
+            @test son_run(stable, B, P, Q) ≈ want rtol = 1e-13
+            @test SON_PRODUCTS[] == 1
+        end
     end
 end
 # Of a number, the program for a printer is the one without the question about
