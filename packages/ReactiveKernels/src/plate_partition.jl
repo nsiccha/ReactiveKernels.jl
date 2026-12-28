@@ -934,6 +934,9 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
         producers[cidof(o)] = r
     end
     groups = recording.per_output ? _footprint_groups(p) : nothing
+    # Inline literal positions are freshly allocated by the analysis. Reuse
+    # the same literal in repeated reads, including those forwarded by views.
+    literals = groups === nothing ? nothing : Dict{Vector{Int},Vector{Int}}()
     # Emitted plate cells record reads without a group; `partition_footprints`
     # lowers the values that depend on one separately.
     groups === nothing || isempty(recording.records) ||
@@ -1041,7 +1044,8 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
                             record(group, cid, :literal, indices)
                         end
                         isempty(inline.positions) && continue
-                        constant = inline.positions
+                        constant = literals === nothing ? inline.positions :
+                            get!(literals, inline.positions, inline.positions)
                     end
                 end
                 if constant !== nothing && cid == selected_cid
@@ -1053,7 +1057,8 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
             end
         end
     end
-    groups === nothing || return _footprint_outputs_return(p, groups, reads, names, cidof)
+    groups === nothing || return _footprint_outputs_return(p, groups, reads, names, cidof,
+                                                          recipes, ops)
     entries = Any[]
     for port in p.have
         selection === nothing || port.name === first(selection) || continue
@@ -1066,22 +1071,40 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
     Expr(:call, GlobalRef(@__MODULE__, :_footprint_collect), Expr(:tuple, entries...))
 end
 
-# The same per wanted value. Each group's reads are one call each, of a few
-# argument types whatever the size of the program: a tuple of every group's
-# reads would be a type that grows with it. The sets are combined at run time.
-function _footprint_outputs_return(p::Plan, groups, reads, names, cidof)
+# Which groups take each read, and which groups each group needs. These lists
+# are fixed at preparation. Keep them in the constants table so more names for
+# the same reads do not add calls to the compiled body.
+struct _FootprintLayout
+    count::Int
+    targets::Vector{Vector{Int}}
+    needs::Vector{Vector{Int}}
+end
+
+function _footprint_outputs_return(p::Plan, groups, reads, names, cidof, recipes, ops)
     sets = Symbol("##footprint_sets") # no program value; the same for every binding
     calls = Any[]
+    layout = _FootprintLayout(length(p.want), Vector{Int}[], [Int[] for _ in 1:groups.count])
     filled = falses(groups.count)
     call!(f, args...) = push!(calls, Expr(:call, GlobalRef(@__MODULE__, f), sets, args...))
     for (k, port) in enumerate(p.have)
         cid = cidof(port)
         haskey(reads, cid) || continue
+        # Compare the entire entry, including guards, view indices and bound
+        # slots. Equal positions at one point do not imply equal reads.
+        indices = Dict{_ExactSource,Int}()
         for (group, entries) in sort!(collect(reads[cid]); by = first)
             filled[group] = true
             whole = any(entry -> first(entry) === :whole, entries)
             for (kind, expr) in (whole ? ((:whole, nothing),) : entries)
-                call!(:_footprint_read!, group, k, names[cid], _footprint_entry(kind, expr))
+                entry = _footprint_entry(kind, expr)
+                index = get!(indices, _ExactSource(entry)) do
+                    push!(layout.targets, Int[])
+                    j = length(layout.targets)
+                    call!(:_footprint_read!, j, k, names[cid], entry)
+                    j
+                end
+                targets = layout.targets[index]
+                (isempty(targets) || last(targets) != group) && push!(targets, group)
             end
         end
     end
@@ -1090,13 +1113,18 @@ function _footprint_outputs_return(p::Plan, groups, reads, names, cidof)
     for (group, needed) in Iterators.reverse(groups.needs)
         filled[needed] || continue
         filled[group] = true
-        call!(:_footprint_need!, group, needed)
+        push!(layout.needs[group], needed)
     end
+    op = _BoundConstant(layout)
+    id = minimum(r -> r.id, recipes; init = 0) - 1
+    push!(recipes, Recipe(id, (), (Value(:footprint_layout, _FootprintLayout),), op,
+                          0.0, nothing, false))
+    push!(ops, op)
     ports = QuoteNode(Tuple(port.name for port in p.have))
-    call!(:_footprint_outputs, Expr(:call, Expr(:curly, GlobalRef(Base, :Val), ports)),
-          length(p.want))
-    Expr(:let, Expr(:(=), sets, Expr(:call, GlobalRef(@__MODULE__, :_FootprintSets), groups.count)),
-         Expr(:block, calls...))
+    call!(:_footprint_outputs, Expr(:call, Expr(:curly, GlobalRef(Base, :Val), ports)))
+    init = Expr(:call, GlobalRef(@__MODULE__, :_FootprintSets),
+                Expr(:ref, _CONSTANTS_ARG, length(ops)))
+    Expr(:let, Expr(:(=), sets, init), Expr(:block, calls...))
 end
 
 # The constant positions a recipe computed whole reads of its input `s`, when
@@ -1412,19 +1440,22 @@ end
 @inline _cell_partition_positions(q::Integer) = Int[q]
 
 # The reads of a per-output footprint's groups while its body runs: each group's
-# own as runs `(port, first, last)` of linear positions, and the groups it
-# needs. Runs keep a block of parameters or a data range one element, and a
-# whole read is the run of every position, which absorbs any other of its port.
+# own as runs `(port, first, last)` of linear positions. Only the layout is
+# shared across calls. A block of parameters or a data range takes one run.
+# A whole read spans every position and absorbs any other read of its port.
 struct _FootprintSets
     runs::Vector{Vector{Tuple{Int,Int,Int}}}
-    needs::Vector{Vector{Int}}
+    layout::_FootprintLayout
 end
-_FootprintSets(count::Int) = _FootprintSets(
-    [Tuple{Int,Int,Int}[] for _ in 1:count], [Int[] for _ in 1:count])
+_FootprintSets(layout::_FootprintLayout) = _FootprintSets(
+    [Tuple{Int,Int,Int}[] for _ in layout.needs], layout)
 const _FOOTPRINT_WHOLE_RUN = (typemin(Int), typemax(Int))
 
-@noinline function _footprint_read!(sets::_FootprintSets, group::Int, k::Int, port, entry)
-    _footprint_runs!(sets.runs[group], k, _footprint_positions(port, (entry,)))
+@noinline function _footprint_read!(sets::_FootprintSets, index::Int, k::Int, port, entry)
+    positions = _footprint_positions(port, (entry,))
+    for group in sets.layout.targets[index]
+        _footprint_runs!(sets.runs[group], k, positions)
+    end
 end
 _footprint_runs!(runs, k::Int, ::Symbol) = (push!(runs, (k, _FOOTPRINT_WHOLE_RUN...)); nothing)
 function _footprint_runs!(runs, k::Int, positions::Vector{Int}) # sorted and unique
@@ -1436,8 +1467,6 @@ function _footprint_runs!(runs, k::Int, positions::Vector{Int}) # sorted and uni
         end
     end
 end
-@noinline _footprint_need!(sets::_FootprintSets, group::Int, needed::Int) =
-    (push!(sets.needs[group], needed); nothing)
 
 # Sorted runs without overlap or adjacency, in place.
 function _footprint_merge_runs!(runs)
@@ -1458,8 +1487,9 @@ end
 
 # One named tuple per wanted value: the first `count` groups, each with the
 # reads of every group it needs, directly or through another.
-@noinline function _footprint_outputs(sets::_FootprintSets, ::Val{ports}, count::Int) where {ports}
-    (; runs, needs) = sets
+@noinline function _footprint_outputs(sets::_FootprintSets, ::Val{ports}) where {ports}
+    runs = sets.runs
+    (; needs, count) = sets.layout
     readers = zeros(Int, length(runs))
     foreach(needed -> foreach(d -> readers[d] += 1, needed), needs)
     for group in reverse(eachindex(runs))
@@ -1540,15 +1570,28 @@ const _FOOTPRINT_KERNELS = _FootprintKernels()
 const _FOOTPRINTS_KERNELS = _FootprintKernels()
 const _FOOTPRINT_LOCK = ReentrantLock()
 
-function _kept_footprint_kernel(prepare, kept::_FootprintKernels, kernel::PreparedKernel, args)
-    lock(_FOOTPRINT_LOCK) do
-        typed = get!(() -> prepare(kernel, nothing), kept.typed, kernel)
+# The cache uses the kernel as an identity key. Capturing it in lock and
+# get! closures compiled the lookup anew for each generated program, even
+# on a hit. Keep the key out of their types and specialize the call itself.
+Base.@nospecializeinfer function _kept_footprint_kernel(
+        prepare, kept::_FootprintKernels, @nospecialize(kernel::PreparedKernel), args)
+    @lock _FOOTPRINT_LOCK begin
+        typed = get(kept.typed, kernel, nothing)
+        if typed === nothing
+            typed = prepare(kernel, nothing)
+            kept.typed[kernel] = typed
+        end
         signature = _exact_signature(typed)
-        signature === Nothing || args isa signature ||
-            length(args) != fieldcount(signature) || return get!(
-            () -> prepare(kernel, map(typeof, args)),
-            get!(() -> Dict{Any,Any}(), kept.retyped, kernel), typeof(args))
-        typed
+        if signature === Nothing || args isa signature || length(args) != fieldcount(signature)
+            return typed
+        end
+        variants = get!(() -> Dict{Any,Any}(), kept.retyped, kernel)
+        variant = get(variants, typeof(args), nothing)
+        if variant === nothing
+            variant = prepare(kernel, map(typeof, args))
+            variants[typeof(args)] = variant
+        end
+        variant
     end
 end
 
