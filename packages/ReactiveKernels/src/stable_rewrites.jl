@@ -559,8 +559,12 @@ _rw_plain_loop(assigned, ctx, scope) =
     _RwLoop(_rw_steady(assigned, ctx, scope),
             Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], nothing, true)
 # The names that hold the same value in every pass of a loop that writes `assigned`.
-_rw_steady(assigned, ctx, scope) = _symbol_in(_RW_EVERY_ARRAY, assigned) ? Set{Symbol}() :
-    setdiff!(setdiff!(union(ctx.params, keys(scope.defs)), assigned), scope.writes.unsteady)
+function _rw_steady(assigned, ctx, scope)
+    since = _rw_since(scope.writes, assigned)
+    since == 0 && return Set{Symbol}()
+    names = setdiff!(setdiff!(union(ctx.params, keys(scope.defs)), assigned), scope.writes.unsteady)
+    since == typemax(Int) ? names : filter!(name -> _rw_made_before(scope.writes, name, since), names)
+end
 # The plate around a branch arm entered from `loops`: the innermost loop if it
 # is a plate, or the plate around the arm it is.
 _rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist ? l : l.plate)
@@ -1022,11 +1026,14 @@ struct _RwWrites
     found::IdDict{Expr,Any}     # what each write in place writes (`_rw_find_writes!`)
     unsteady::Set{Symbol}       # the names that a function of the body assigns
     held::IdDict{Expr,Any}      # the dotted calls that are computed later than they stand
+    since::Dict{Symbol,Int}     # for the writes that reach the arrays made since a place, that place
+    made::Dict{Symbol,Int}      # where each name got its last value, if there are such writes
 end
-_RwWrites() = _RwWrites(Symbol[], IdDict{Expr,Any}(), IdDict{Expr,Any}(), Set{Symbol}(), IdDict{Expr,Any}())
+_RwWrites() = _RwWrites(Symbol[], IdDict{Expr,Any}(), IdDict{Expr,Any}(), Set{Symbol}(), IdDict{Expr,Any}(),
+                        Dict{Symbol,Int}(), Dict{Symbol,Int}())
 # A list of its own for one expression of the same body.
 _rw_apart(writes::_RwWrites) =
-    _RwWrites(Symbol[], IdDict{Expr,Any}(), writes.found, writes.unsteady, writes.held)
+    _RwWrites(Symbol[], IdDict{Expr,Any}(), writes.found, writes.unsteady, writes.held, writes.since, writes.made)
 function _rw_assigned(writes::_RwWrites, ex)
     ex isa Expr || return ()
     range = get(writes.ranges, ex, nothing)::Union{Nothing,UnitRange{Int}}
@@ -1108,18 +1115,19 @@ function _rw_invalidate!(scope, name)
 end
 
 function _rw_drop_stale!(scope, ctx, assigned)
-    _symbol_in(_RW_EVERY_ARRAY, assigned) && return _rw_drop_definitions!(scope)
-    isempty(scope.readers) && return
+    since = _rw_since(scope.writes, assigned)
+    since == typemax(Int) || _rw_drop_definitions!(scope, since)
+    (since == 0 || isempty(scope.readers)) && return
     for name in assigned
         get(ctx.counts, name, 0) >= 2 && _rw_invalidate!(scope, name)
     end
 end
 
-# The names stay readable, and none is read through its definition. The index of
-# a plate has none.
-function _rw_drop_definitions!(scope)
+# The names stay readable, and none that got its value since that place is read
+# through its definition. The index of a plate has none.
+function _rw_drop_definitions!(scope, since::Int = 0)
     for (name, value) in scope.defs
-        value === nothing || value isa _RwOuter || _rw_set!(scope, name, _RwOuter())
+        value === nothing || value isa _RwOuter || _rw_made_before(scope.writes, name, since) || _rw_set!(scope, name, _RwOuter())
     end
 end
 
@@ -2161,7 +2169,8 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
             _rw_define!(scope, name, value)
             value isa _RwRounding && push!(ctx.program.rounded::Set{Symbol}, name)
         end
-        _symbol_in(_RW_EVERY_ARRAY, _rw_assigned(scope.writes, ex.args[1])) && _rw_drop_definitions!(scope)
+        since = _rw_since(scope.writes, _rw_assigned(scope.writes, ex.args[1]))
+        since == typemax(Int) || _rw_drop_definitions!(scope, since)
         body = _rw_expr(ex.args[2], ctx, scope)
         _rw_restore!(scope, mark)
         return Expr(:let, bindings, body)

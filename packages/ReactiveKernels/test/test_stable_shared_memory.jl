@@ -218,6 +218,18 @@ Base.setindex!(x::Rows, v, i::Int) = (x.data[i, :] .= v)
 Base.similar(x::Rows) = Rows(zeros(size(x.data)))
 rows_of(q) = Rows([q'; q'])
 
+# Functions as a generated gradient calls them. Each writes one argument alone, gives it
+# back and says so of all its methods: `add!` and `hold!` the first, `add_to_second!` the
+# second. `fill_and_take!` says nothing, and gives back the argument that it does not write.
+add!(out, x) = (out .+= x; out)
+hold!(out, x) = (out[1] = x; out)
+add_to_second!(x, out) = (out .+= x; out)
+fill_and_take!(out, x) = (out .= 3.0; x)
+for (f, parameters) in ((add!, (:out, Expr(:..., :read))), (hold!, (:out, Expr(:..., :read))),
+                        (add_to_second!, (:first, :out, Expr(:..., :read))))
+    @eval RK._traceable_form(::Type{$(typeof(f))}, ::Val{:writes}) = ($parameters, :(out[1] = read; out), $(@__MODULE__))
+end
+
 # The statements as one block.
 _block(statements...) = Base.remove_linenums!(Expr(:block,
     Iterators.flatten(s isa Vector ? s : Any[s] for s in statements)...))
@@ -485,6 +497,44 @@ const WRITTEN_BETWEEN = [
     "(sort! ∘ vec)(x)" => _block(PRE, :((sort! ∘ vec)(x)), :(sum(log.(e) .* [1.0, 2.0]))),
     "Base.Fix2(fill!, 3.0)(x)" => _block(PRE, :(Base.Fix2(fill!, 3.0)(x)), FIN),
     "foreach(reverse!, [x])" => _block(PRE, :(foreach(reverse!, [x])), :(sum(log.(e) .* [1.0, 2.0]))),
+    # A function that writes one argument and gives it back.
+    "add!(x, 1)" => _block(PRE, :(add!(x, 1.0)), FIN),
+    "add!(add!(x, 1), 1)" => _block(PRE, :(add!(add!(x, 1.0), 1.0)), FIN),
+    "add!(same(x), 1)" => _block(PRE, :(add!(same(x), 1.0)), FIN),
+    "add!(begin x end, 1)" => _block(PRE, :(add!(begin x end, 1.0)), FIN),
+    "y = x; add!(y, 1)" => _block(PRE, :(y = x), :(add!(y, 1.0)), FIN),
+    "y = add!(x, 0); y[1] = 3" => _block(PRE, :(y = add!(x, 0.0)), :(y[1] = 3.0), FIN),
+    "y = add!(add!(x, 0), 0); y[1] = 3" => _block(PRE, :(y = add!(add!(x, 0.0), 0.0)), :(y[1] = 3.0), FIN),
+    "add!(zeros(2), add!(x, 1))" => _block(PRE, :(add!(zeros(2), add!(x, 1.0))), FIN),
+    "add!(zeros(2), (x[1] = 3; 1))" => _block(PRE, :(add!(zeros(2), (x[1] = 3.0; 1.0))), FIN),
+    "add!(zeros(2), 1), and log.(e) after a write in the same call" => _block(PRE,
+        :(sum(add!(add!(zero.(q), (y = x; y[1] = 3.0; 0.0)), log.(e))))),
+    "add_to_second!(zero.(q), x)" => _block(PRE, :(add_to_second!(1.0 .+ zero.(q), x)), FIN),
+    "y = add_to_second!(zeros(2), x); y[1] = 3" => _block(PRE, :(y = add_to_second!(zeros(2), x)), :(y[1] = 3.0), FIN),
+    "y = fill_and_take!(zeros(2), x); y[1] = 3" => _block(PRE, :(y = fill_and_take!(zeros(2), x)), :(y[1] = 3.0), FIN),
+    "add! = fill_and_take!; y = add!(zeros(2), x)" => _block(PRE, :(add! = fill_and_take!),
+        :(y = add!(zeros(2), x)), :(y[1] = 3.0), FIN),
+    "y = add!((zero = same; zero.([x])), 0); y[1][1] = 3" => _block(PRE, :(zero = same), :(y = zero.([x])),
+        :(y[1][1] = 3.0), FIN),
+    # A write into a new array with a second name ends the definitions made since.
+    "c = zeros(2, 2); y = view(c, :, 1); e = exp.(y); c[1, 1] = 3" => _block(:(c = zeros(2, 2)),
+        :(y = view(c, :, 1)), :(e = exp.(y)), :(c[1, 1] = 3.0), FIN),
+    "xs[1] = c; c[1] = 3, where e = exp.(xs[1]) is made before c" => _block(:(xs = [2 .* q, q .+ 1.0]),
+        :(e = exp.(xs[1])), :(c = zeros(2)), :(xs[1] = c), :(c[1] = 3.0), FIN),
+    "the same through a second name of the list" => _block(:(xs = [2 .* q, q .+ 1.0]), :(ys = xs),
+        :(e = exp.(xs[1])), :(c = zeros(2)), :(ys[1] = c), :(c[1] = 3.0), FIN),
+    "the array of the last pass, held by a second name" => _block(:(y = 2 .* q), :(t = 0.0),
+        :(for i in 1:2; e = exp.(y); c = zeros(2); z = y; y = c; z[1] = 3.0; t += sum(log.(e)); end), :(t)),
+    "the same, written by its own name in the next pass" => _block(:(c = 2 .* q), :(t = 0.0),
+        :(for i in 1:2; y = c; e = exp.(y); c[1] = 3.0; c = zeros(2); t += sum(log.(e)); end), :(t)),
+    "the parameter gets a view of c" => _block(:(c = zeros(2)), :(q = view(c, 1:2)), :(e = exp.(q)), :(t = 0.0),
+        :(for i in 1:2; t += sum(log.(e)); c[1] += 1.0; end), :(t)),
+    "one branch makes c new" => _block(PRE, :(c = zeros(2)), :(if q[1] > 0; c = x; end), :(c[1] = 3.0), FIN),
+    # It may hold afterwards what it was given.
+    "ys = hold!([zeros(2)], x); ys[1][1] = 3" => _block(PRE, :(ys = hold!([zeros(2)], x)), :(ys[1][1] = 3.0), FIN),
+    "y = hold!(Any[0], x)[1]; y[1] = 3" => _block(PRE, :(y = hold!(Any[0.0], x)[1]), :(y[1] = 3.0), FIN),
+    "ys = Any[0]; hold!(ys, x); y = ys[1]" => _block(PRE, :(ys = Any[0.0]), :(hold!(ys, x)), :(y = ys[1]),
+        :(y[1] = 3.0), FIN),
 ]
 
 # Nothing between the two writes what the exponential read: the rewrite stays.
@@ -513,6 +563,19 @@ const NOTHING_BETWEEN = [
         FIN),
     "a function in the short form that only reads" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0),
         :(g(t) = t + 1.0), :(sum(log.(e)) + 0 * g(1.0))),
+    # What was made before an array reads nothing of it, whatever names the array has.
+    "an array made later, written beside a view of it" => _block(PRE, :(c = zeros(2, 2)), :(y = view(c, :, 1)),
+        :(c[1, 1] = 3.0), :(sum(log.(e)) + 0 * y[1])),
+    "a loop that writes one column and reads the last" => _block(PRE, :(c = zeros(2, 3)), :(t = 0.0),
+        :(for i in 1:2; y = view(c, :, i); c[:, i + 1] = y .+ i; t += sum(log.(e)) + 0 * y[1]; end), :(t)),
+    "an array that each pass of a loop makes" => _block(PRE, :(t = 0.0),
+        :(for i in 1:2; c = zeros(2); y = c; c[1] = i; t += sum(log.(e)) + 0 * y[1]; end), :(t)),
+    # A generated gradient collects its result so: into an array that it makes in the call.
+    "a new array written by a function that gives it back" => _block(PRE, :(y = add!(zero.(q), x)), FIN),
+    "the same twice, and its result written" => _block(PRE, :(y = add!(add!(zero.(q), x), 1.0)), :(y[1] = 3.0), FIN),
+    "read by the outer of two such calls" => _block(PRE, :(sum(add!(add!(zero.(q), 0.0), log.(e))))),
+    "an array of a name written by both" => _block(PRE, :(z = zeros(2)), :(y = add!(add!(z, x), 1.0)), FIN),
+    "a new array as the second argument" => _block(PRE, :(add_to_second!(1.0, zero.(q))), FIN),
 ]
 
 @testset "the pass: a write between the two" begin
@@ -562,6 +625,39 @@ end
             t += out[1] + log(e)
         end), :(t))
     @test _value(_rewritten(deepcopy(body))) == 4 * -799.5
+    # A scan makes its output ahead of its branches, and each branch takes that one or
+    # makes its own.
+    output = :($(ref(:_scan_similar_output))(q, Float64))
+    ahead(last) = _block(:(a = q[1] - 800.0), :(e = exp(a)), :(spare = !isempty(q) ? $output : nothing),
+        :(out = spare === nothing ? $output : $last), :(for i in 1:2; out[i] = a; end), :(sum(out) + log(e)))
+    @test _value(:(q -> $(ahead(:spare)))) == -Inf
+    @test _value(_rewritten(ahead(:spare))) == 3 * -799.5
+    # The other branch gives an array that has another name: the write into `out` is one into `x`.
+    body = _block(:(x = 2 .* q), :(e = exp.(x)), :(spare = !isempty(q) ? $output : nothing),
+        :(out = spare === nothing ? $output : x), :(out[1] = 3.0), FIN)
+    @test _value(_rewritten(deepcopy(body))) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+    # A name that is given a value twice, and one whose first branch is no output of the lowering.
+    body = _block(:(x = 2 .* q), :(e = exp.(x)), :(spare = !isempty(q) ? $output : nothing), :(spare = x),
+        :(out = spare === nothing ? $output : spare), :(out[1] = 3.0), FIN)
+    @test _value(_rewritten(deepcopy(body))) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+    body = _block(:(x = 2 .* q), :(e = exp.(x)), :(spare = !isempty(q) ? x : nothing),
+        :(out = spare === nothing ? $output : spare), :(out[1] = 3.0), FIN)
+    @test _value(_rewritten(deepcopy(body))) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+end
+
+# The scale is `exp(-800)` and the residuals are 0: as written, the division is `0 / 0`.
+@kernel scan_then_scale(q::Vector{Float64}, y::Vector{Float64}) = begin
+    noise = exp(q[1])
+    x = scan(q[2:end]; init = 0.0) do before, z
+        now = 0.5 * before + z
+        (now, now)
+    end
+    lp::Float64 = -sum(((y .- x) ./ noise) .^ 2) / 2 - length(y) * q[1]
+end
+@testset "the output of a scan keeps the rewrite of a scale" begin
+    for prepared in PREPARERS
+        @test prepared(scan_then_scale)([-800.0, 0.0, 0.0], zeros(2)) == 1600.0
+    end
 end
 
 # The non-allocating lowering writes its lazy broadcasts with Base's

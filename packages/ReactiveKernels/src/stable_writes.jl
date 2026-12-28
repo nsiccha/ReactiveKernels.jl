@@ -13,9 +13,11 @@
 #
 # Which arrays share memory is not decided here. A write is harmless if its
 # array is alone: made new on every way to the write, and handed to nothing that
-# can give it a second name before the write. Any other write drops every
-# definition made before it (`_rw_drop_stale!`): each value is then computed as
-# written, and definitions made after the write are read as before.
+# can give it a second name before the write. A write into an array that was made
+# new and has a second name drops the definitions made since: an earlier one reads
+# memory that was there before the array. Any other write drops every definition
+# made before it (`_rw_drop_stale!`). Each value is then computed as written, and
+# definitions made after the write are read as before.
 #
 # A function of the body (`() -> (x[1] = 3)`) runs where it is called. If it
 # writes an array of the body, every statement from there on may be the call. A
@@ -45,6 +47,9 @@ struct _RwWrite
     ex::Expr
     at::Int
     path::Vector{Int}
+    # Of an expression that makes the array written, which no name reaches: the
+    # names that must be arrays for that (`_rw_new`).
+    copied::Union{Nothing,Vector{Symbol}}
 end
 
 # What a walk over a body in the order of its statements finds. `path` holds the
@@ -68,10 +73,11 @@ mutable struct _RwNotes
     held::Vector{Expr}           # dotted calls that are not computed where they stand
     jumps::Bool                  # `@goto`: the order of the statements says nothing
     params::Vector{Symbol}       # of the body
+    spare::Set{Symbol}           # outputs that a scan makes ahead of its branches (`_rw_spare`)
 end
 _RwNotes(params::Vector{Symbol}) = _RwNotes(0, 0, Int[], Dict{Int,Int}(), Set{Int}(), Set{Symbol}(), Dict{Symbol,Vector{_RwMade}}(),
     Dict{Symbol,Vector{_RwShared}}(), _RwWrite[], Expr[], Tuple{Int,Expr}[], Tuple{Int,Vector{Int}}[],
-    Tuple{Expr,Symbol}[], Expr[], false, params)
+    Tuple{Expr,Symbol}[], Expr[], false, params, Set{Symbol}())
 
 # `x .= v` and `x .+= v`, beside the updates of `owned_inputs.jl` (`_write_updating`).
 const _RW_DOTTED_UPDATES = (:(.=), (Symbol(".", op) for op in _WRITE_UPDATING)...)
@@ -125,6 +131,25 @@ end
 _rw_writes_two(f) = _any_of(g -> g === f, (LinearAlgebra.rotate!, LinearAlgebra.reflect!, LinearAlgebra.eigen!,
     LinearAlgebra.eigvals!, LinearAlgebra.schur!, LinearAlgebra.svd!, LinearAlgebra.svdvals!))
 
+# Which argument the call `ex` of `f` writes alone and gives back, among the
+# positional ones, or 0. Only a function that says so of all its methods counts
+# (`_traceable_form` with `Val{:writes}`), and `_call_effect` reads what it says.
+function _rw_gives_back(f, ex::Expr)
+    f isa Function && length(ex.args) > 1 && !_any_of(a -> Meta.isexpr(a, (:kw, :parameters, :...)), @view ex.args[2:end]) &&
+        !isempty(_seen_methods(_traceable_form, Tuple{Type{typeof(f)},Val{:writes}})) || return 0
+    effect = _call_effect(f, Any[Any for _ in 2:length(ex.args)], 0, (), _StoreMemo())
+    only_(places) = !isempty(places) && _all_of(p -> p === (first(first(places)), 0), places)
+    !effect.loose && isempty(effect.maybe) && only_(effect.written) && only_(effect.own) &&
+        first(effect.written) === first(effect.own) ? first(first(effect.own)) : 0
+end
+# What `ex` is an array of, seen through such calls: `y` or `zeros(2)` in
+# `add!(add!(y, a), b)` and `add!(zeros(2), a)`.
+function _rw_given_back(n, ex)
+    Meta.isexpr(ex, :call) && _rw_writer(ex.args[1]) || return ex
+    k = _rw_gives_back(_rw_known(n, ex.args[1]), ex)
+    k == 0 ? ex : _rw_given_back(n, ex.args[k + 1])
+end
+
 # The functions that make an array each time they are called: an `Array`, one of
 # the type that they are given, or the lowering's own output. No other function
 # is one, `sort` and `vcat` neither: an author's method can give its argument back.
@@ -146,7 +171,7 @@ function _rw_holds(f)
     _RW_HELD
 end
 # A function of numbers. Its result is never the array that it was given.
-_rw_of_numbers(f) = _rw_is_exp(f) || _rw_logistic(f) || _any_of(g -> g === f, (exp2, exp10, expm1, log, log2, log10,
+_rw_of_numbers(f) = _rw_is_exp(f) || _rw_logistic(f) || _any_of(g -> g === f, (zero, one, exp2, exp10, expm1, log, log2, log10,
     log1p, sqrt, cbrt, abs, abs2, sin, cos, tan, sinh, cosh, tanh, inv, LogExpFunctions.logit, LogExpFunctions.log1pexp,
     LogExpFunctions.log1mexp, LogExpFunctions.loglogistic, LogExpFunctions.log1mlogistic))
 # Whether `f` of `operands` makes a value of its own. `+x` is `x`, and so may be
@@ -200,6 +225,8 @@ function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
             T = _rw_named_type(n, ex.args[1])
             return T === nothing ? _RW_GIVEN : T <: Array ? _RW_NEW_ARRAY : _RW_NEW
         end
+        base = _rw_given_back(n, ex)
+        base === ex || return _rw_new(n, base, copied)
         f = _rw_known(n, ex.args[1])
         f === nothing && return _RW_GIVEN
         (f === copy || f === deepcopy) && !(length(ex.args) == 2 && _rw_copies_array(n, ex.args[2], copied)) &&
@@ -212,11 +239,29 @@ function _rw_new(n::_RwNotes, ex, copied::Vector{Symbol})
         T = _rw_named_type(n, ex.args[1])
         return T !== nothing && (T <: Number || T <: Array) ? _RW_NEW_ARRAY : _RW_GIVEN
     elseif _symbol_in(ex.head, (:if, :elseif)) && length(ex.args) == 3
+        _rw_takes_spare(n, ex) && return _RW_OUTPUT
         return min(_rw_new(n, ex.args[2], copied), _rw_new(n, ex.args[3], copied))
     elseif ex.head === :block && !isempty(ex.args)
         return _rw_new(n, last(ex.args), copied)
     end
     _RW_GIVEN
+end
+# A scan makes its output ahead of its branches where it knows the type, and each
+# branch takes that one or makes its own (`_lower_authored_scan_native!`):
+#
+#     spare = concrete ? _scan_similar_output(…) : nothing
+#     x = spare === nothing ? _scan_similar_output(…) : spare
+#
+# `spare` is a name of the lowering that nothing else reads, so `x` has no second
+# name by it. A body cannot say this of a name of its own: only the lowering
+# calls the functions that make its outputs.
+_rw_nothing(x) = x === nothing || x === :nothing || x isa GlobalRef && x.name === :nothing
+_rw_spare(n::_RwNotes, ex) = Meta.isexpr(ex, :if, 3) && _rw_nothing(ex.args[3]) && _rw_new(n, ex.args[2], Symbol[]) == _RW_OUTPUT
+function _rw_takes_spare(n::_RwNotes, ex::Expr)
+    test, name = ex.args[1], ex.args[3]
+    name isa Symbol && name in n.spare && length(n.made[name]) == 1 && Meta.isexpr(test, :call, 3) &&
+        _called_name(test.args[1]) === :(===) && test.args[2] === name && _rw_nothing(test.args[3]) &&
+        _rw_new(n, ex.args[2], Symbol[]) == _RW_OUTPUT
 end
 function _rw_copies_array(n::_RwNotes, ex, copied::Vector{Symbol})
     ex isa Symbol && return (push!(copied, ex); true)
@@ -247,7 +292,8 @@ _rw_made!(n::_RwNotes, name::Symbol, kind::Int, copied::Vector{Symbol} = Symbol[
     push!(get!(Vector{_RwMade}, n.made, name), _RwMade(n.at += 1, copy(n.path), kind, copied)); nothing)
 _rw_share!(n::_RwNotes, name::Symbol, held::Int) = held == _RW_NOT_HELD ? nothing :
     (push!(get!(Vector{_RwShared}, n.shared, name), _RwShared(n.at += 1, copy(n.path), held)); nothing)
-_rw_write!(n::_RwNotes, name, ex::Expr) = (push!(n.writes, _RwWrite(name, ex, n.at += 1, copy(n.path))); nothing)
+_rw_write!(n::_RwNotes, name, ex::Expr, copied = nothing) =
+    (push!(n.writes, _RwWrite(name, ex, n.at += 1, copy(n.path), copied)); nothing)
 
 # Runs `f` inside a branch, a loop, a `let` or a function of its own.
 function _rw_inside(f, n::_RwNotes, again::Bool, closure::Bool = false)
@@ -297,6 +343,7 @@ function _rw_note!(n::_RwNotes, ex, held::Int)
         _rw_note!(n, ex.args[2], _RW_HELD)
         copied = Symbol[]
         _rw_note_left!(n, ex, ex.args[1], _rw_new(n, ex.args[2], copied), copied)
+        ex.args[1] isa Symbol && _rw_spare(n, ex.args[2]) && push!(n.spare, ex.args[1])
         foreach(name -> _rw_share!(n, name, held), _rw_binds!(Symbol[], ex.args[1]))
     elseif _symbol_in(head, _RW_DOTTED_UPDATES)
         _rw_note!(n, ex.args[2], _RW_ENTRY_HELD)
@@ -416,13 +463,19 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, written::Expr = ex)
                                          _rw_known(n, first(positional)) isa Function)
         k = known && !(length(positional) > 1 && _rw_writes_two(f)) ?
             _written_argument(f, ex, length(positional), after) :
-            startswith(String(_called_name(callee)::Symbol), "_") && _rw_own(callee) ? 1 : 0
+            startswith(String(_called_name(callee)::Symbol), "_") && _rw_own(callee) ? 1 : _rw_gives_back(f, ex)
         target = 1 <= k <= length(positional) ? positional[k] : nothing
-        foreach(a -> _rw_note!(n, a, _RW_HELD), arguments)
         # A result is the array written, which has its second name after the write.
-        target isa Symbol && pop!(n.shared[target])
-        _rw_write!(n, target isa Symbol ? target : nothing, written)
-        target isa Symbol && _rw_share!(n, target, held)
+        base, copied = _rw_given_back(n, target), Symbol[]
+        seen = false    # `f!(y, y)` holds `y` by its second argument
+        for a in arguments
+            written_here = !seen && a === target
+            seen |= written_here
+            _rw_note!(n, a, written_here && (a isa Symbol || base !== a) ? _RW_NOT_HELD : _RW_HELD)
+        end
+        fresh = base isa Expr && _rw_new(n, base, copied) != _RW_GIVEN
+        _rw_write!(n, base isa Symbol ? base : nothing, written, fresh ? copied : nothing)
+        base isa Symbol && _rw_share!(n, base, held)
         return
     end
     callee isa Expr && _rw_note!(n, callee, _RW_NOT_HELD)
@@ -519,17 +572,22 @@ end
 _rw_between(n::_RwNotes, origin::_RwMade, w::_RwWrite, at::Int, path::Vector{Int}) = origin.at < at < w.at ||
     _any_of(id -> haskey(n.starts, id) && (id in w.path ? !(id in origin.path) : id in n.closures), path)
 
-# The array that a write reaches if no other name reaches it, or `nothing`.
-function _rw_alone(n::_RwNotes, w::_RwWrite)
+# Where the array that a write reaches was made new, or `nothing`. An array that
+# its name got later is as new.
+function _rw_made_new(n::_RwNotes, w::_RwWrite)
     w.name === nothing && return nothing
     origin = _rw_origin(n, w)
     origin === nothing && return nothing
-    # An entry of an `Array`, or a part of it that is read, is no view of it.
-    shares(s) = (s.held == _RW_HELD || origin.kind == _RW_NEW) && _rw_between(n, origin, w, s.at, s.path)
     given(m) = (m.kind == _RW_GIVEN || !_all_of(name -> _rw_is_array(n, name), m.copied)) && _rw_between(n, origin, w, m.at, m.path)
-    _any_of(shares, get(n.shared, w.name, _RwShared[])) || _any_of(given, get(n.made, w.name, _RwMade[])) ||
+    _any_of(given, get(n.made, w.name, _RwMade[])) ||
         # The array of a function's own call; one made outside is written whenever it is called.
         _any_of(id -> id in n.closures && !(id in origin.path), w.path) ? nothing : origin
+end
+
+# Whether a second name may reach the array made at `origin` when it is written.
+# An entry of an `Array`, or a part of it that is read, is no view of it.
+_rw_shared(n::_RwNotes, origin::_RwMade, w::_RwWrite) = _any_of(get(n.shared, w.name, _RwShared[])) do s
+    (s.held == _RW_HELD || origin.kind == _RW_NEW) && _rw_between(n, origin, w, s.at, s.path)
 end
 
 # Where the outermost loop or function around `path` starts, or `at` outside any.
@@ -578,13 +636,30 @@ function _rw_find_writes!(writes, body, params::Vector{Symbol})
     from = n.jumps ? 0 : typemax(Int)
     later = n.jumps || !isempty(n.unknown)
     for w in n.writes
+        if w.copied !== nothing && _all_of(name -> _rw_is_array(n, name), w.copied)
+            # Nothing else reaches the array, before the write or during it.
+            get!(() -> Symbol[], writes.found, w.ex)
+            continue
+        end
         w.name === nothing || put(w.ex, w.name)
-        origin = _rw_alone(n, w)
+        origin = _rw_made_new(n, w)
+        shared = origin === nothing || _rw_shared(n, origin, w)
         # The lowering fills its own outputs before anything reads them.
-        later |= origin === nothing || origin.kind != _RW_OUTPUT
-        origin === nothing || continue
+        later |= shared || origin.kind != _RW_OUTPUT
+        shared || continue
+        if _any_of(id -> id in n.closures, w.path)
+            from = min(from, _rw_start(n, w.at, w.path))
+        elseif origin !== nothing && !n.jumps
+            since = Symbol("#every array since ", origin.at, '#')
+            writes.since[since] = origin.at
+            put(w.ex, since)
+            continue
+        end
         put(w.ex, _RW_EVERY_ARRAY)
-        _any_of(id -> id in n.closures, w.path) && (from = min(from, _rw_start(n, w.at, w.path)))
+    end
+    if !isempty(writes.since)
+        foreach(name -> writes.made[name] = 0, params)
+        foreach(((name, made),) -> writes.made[name] = maximum(m -> m.at, made), n.made)
     end
     for (at, path) in n.unknown
         from = min(from, _rw_start(n, at, path))
@@ -614,6 +689,15 @@ function _rw_written_names(found::IdDict{Expr,Any}, ex::Expr)
         _RW_EVERY : _RW_NONE
 end
 const _RW_EVERY, _RW_NONE = [_RW_EVERY_ARRAY], Symbol[]
+
+# The place in the body since which the definitions may read an array that is among
+# the `assigned` ones: 0 for all of them, `typemax(Int)` for none.
+function _rw_since(writes, assigned)
+    _symbol_in(_RW_EVERY_ARRAY, assigned) && return 0
+    isempty(writes.since) ? typemax(Int) : minimum(name -> get(writes.since, name, typemax(Int)), assigned; init = typemax(Int))
+end
+# Whether `name` got its last value before that place.
+_rw_made_before(writes, name::Symbol, since::Int) = since == typemax(Int) || since > 0 && get(writes.made, name, since) < since
 
 # Whether `ex` holds a write that another name may see.
 _rw_writes_every(found::IdDict{Expr,Any}, ex) = ex isa Expr && !(ex.head in _RW_OPAQUE) &&
