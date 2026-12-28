@@ -10,7 +10,7 @@
   Where Julia does not know which type is constructed, each method that you have for such an object counts.
   The same goes for a conversion into a type of yours, also inside of another: `convert(Tuple{Mine}, xs)`, `Ref{Mine}(x)`.
   Still not found, with a gradient of 0, is such a method where Julia cannot work out which function its own code calls there.
-  `gradient_kernel` takes longer for a kernel that calls functions of yours, as more code is read.
+  `gradient_kernel` can take longer for a kernel that calls functions of yours, as more code is read.
 
 ## 0.1.5
 
