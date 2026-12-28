@@ -27,8 +27,8 @@ are recorded in the git history only.
 - **Fixed: `loggamma(a + m) - loggamma(a)` lost its digits at a large `a`.** The
   difference of two large numbers replaced the increment for a count `m` that is
   no whole number and above 32, and for every count below zero. At `a = 1e6` the
-  result was off in the 12th digit, and at `a = 1e16` it was wrong: 1408 where
-  1492.08 is right for `m = 40.5`, and 0 where -18.42 is right for `m = -0.5`.
+  result was off in the 11th or 12th digit, and at `a = 1e16` it was wrong: 1408
+  where 1492.08 is right for `m = 40.5`, and 0 where -18.42 is right for `m = -0.5`.
   From `a = 256` on, these counts now go through the same series as a whole
   count. A count below zero does so while `a + m` is at least 256 and at least
   half of `a`. A difference written with a minus, `loggamma(a) - loggamma(a - k)`,
