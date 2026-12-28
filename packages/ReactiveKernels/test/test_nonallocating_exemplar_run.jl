@@ -184,6 +184,27 @@ end
     @test_throws DomainError ad_value_and_gradient(ad, -ER_X, y)
 end
 
+@testset "a sizing run ends where the kernel returns early" begin
+    slot, apply = ER_RK._CACHES_ARG, ER_RK._CACHE_APPLY_ARG
+    ast = :(function ($slot, $apply, x)
+        lane = $slot[1]
+        if x < 0
+            return sqrt(x)
+        end
+        y = $apply(lane, abs, x)
+        z = sqrt(y)
+        return z
+    end)
+    sizing = Core.eval(ER, ER_RK._ad_sizing_program(ast))
+    steps = Any[]
+    note(lane, op, args...) = (push!(steps, args); op(args...))
+    # The value asked for at the end is not computed, nor the one returned early.
+    Base.invokelatest(sizing, Any[Ref{Any}()], note, 4.0)
+    @test steps == [(4.0,)]
+    Base.invokelatest(sizing, Any[Ref{Any}()], note, -4.0)
+    @test steps == [(4.0,)]
+end
+
 @testset "an exemplar run leaves what a first call leaves, inputs $have" for
         (kernel, have, args) in ER_CASES
     called = ER_RK._ad_na_ordered(er_prepare(kernel, have, args))

@@ -146,6 +146,19 @@ end
     @test Base.invokelatest(plates[1], [1.0, 2.0, 3.0]) === 5.0
     @test Base.invokelatest(plates[2], [1.0, 2.0]) === 3.0
     @test Base.invokelatest(plates[2], nothing) === 0.0
+    # A range whose length is no `Int`.
+    total = RK._once_plate(RK._PlateProgram(
+        :(function (n) s = 0; for i in 1:n; s += 1; end; return s; end)))
+    for n in (3, UInt(3), big(3), Int128(3))
+        @test Base.invokelatest(total, n) === 3
+    end
+    # What an author's function gives a loop to run over is computed once.
+    asked = Ref(0)
+    given = x -> (asked[] += 1; x)
+    drawn = RK._once_plate(RK._PlateProgram(
+        :(function (x) s = 0.0; for v in $given(x); s += v; end; return s; end)))
+    @test Base.invokelatest(drawn, [1.0, 2.0]) === 3.0
+    @test asked[] == 1
     # A loop in a loop, or over what the function computes, is compiled.
     @test RK._loop_operations(:(function (x) for i in x, j in x; f(i, j); end end)) === nothing
     @test RK._loop_operations(:(function (x) for i in x; for j in x; f(i, j); end; end end)) === nothing

@@ -116,7 +116,7 @@ end
 const _ONCE_OPERATIONS = 20_000
 Base.@nospecializeinfer (plate::_OncePlate)(@nospecialize(operands...)) =
     plate.operations !== nothing &&
-        _run_once(plate.operations, operands...)::Int <= _ONCE_OPERATIONS ?
+        _run_once(plate.operations, operands...) <= _ONCE_OPERATIONS ?
     _run_once(plate.interpreted, operands...) : plate.compiled(operands...)
 
 function _once_plate(program::_PlateProgram)
@@ -129,7 +129,8 @@ end
 
 # A function of the operands of `ast` that counts the calls its loops make, or
 # `nothing` where the operands do not tell: a loop holds another, runs over
-# something `ast` computes, or runs under a condition.
+# something `ast` computes, or runs under a condition. The count evaluates what
+# a loop runs over once more, so that may only read indices (`_reads_indices`).
 function _loop_operations(ast::Expr)
     loops = Expr[]
     _single_loops!(loops, ast.args[2]) || return nothing
@@ -137,11 +138,28 @@ function _loop_operations(ast::Expr)
     counts = Any[]
     for loop in loops
         domain = loop.args[1].args[2]
+        _reads_indices(domain) || return nothing
         any(in(locals), _program_symbols!(Symbol[], Set{Symbol}(), domain)) && return nothing
         push!(counts, Expr(:call, GlobalRef(Base, :*), 1 + _calls(loop.args[2]),
                            Expr(:call, GlobalRef(@__MODULE__, :_loop_length), domain)))
     end
     Expr(:function, ast.args[1], Expr(:block, Expr(:call, GlobalRef(Base, :+), 0, counts...)))
+end
+# Whether evaluating `node` only reads the indices of operands: it calls nothing
+# of the author's, which may have an effect or take long.
+const _INDEX_FUNCTIONS = (:, eachindex, axes, size, length, first, last, min, max, +, -,
+                          Base.OneTo, CartesianIndices, LinearIndices)
+_reads_indices(node) = true
+_reads_indices(node::Expr) = node.head === :call ?
+    _reads_indices_call(first(node.args)) && all(_reads_indices, @view node.args[2:end]) :
+    node.head in (:tuple, :ref) && all(_reads_indices, node.args)
+function _reads_indices_call(@nospecialize(f))
+    f isa Symbol && (f = GlobalRef(@__MODULE__, f))
+    if f isa GlobalRef
+        isdefined(f.mod, f.name) || return false
+        f = getglobal(f.mod, f.name)
+    end
+    f in _INDEX_FUNCTIONS || f isa Function && parentmodule(f) === @__MODULE__
 end
 # An iterator that does not know its length counts as a long one.
 _loop_length(domain) = Base.IteratorSize(domain) isa Union{Base.HasLength,Base.HasShape} ?

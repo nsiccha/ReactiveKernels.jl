@@ -2155,8 +2155,9 @@ end
 # slot or may store into an array, those that assign a name such a statement
 # reads, and those that assign none, such as a check of the arguments. `read`
 # collects the names read by the statements after `node`, and `slots` holds the
-# names of the slots. A name a statement assigns may be assigned before it as
-# well, so it stays in `read`.
+# names of the slots. A `return` stays, without its value, since one before the
+# end keeps the statements after it from running. A name a statement assigns may
+# be assigned before it as well, so it stays in `read`.
 _ad_slot_statements!(read::Set{Symbol}, node, slots::Set{Symbol}) = nothing
 function _ad_slot_statements!(read::Set{Symbol}, node::Expr, slots::Set{Symbol})
     if node.head === :block
@@ -2174,7 +2175,7 @@ function _ad_slot_statements!(read::Set{Symbol}, node::Expr, slots::Set{Symbol})
         return Expr(node.head, node.args[1], Any[something(arm, Expr(:block)) for arm in arms]...)
     end
     if node.head in (:return, :(=)) && !_ad_fills(node, slots)
-        node.head === :return && return nothing
+        node.head === :return && return Expr(:return, nothing)
         isdisjoint(_program_bound!(Set{Symbol}(), node), read) && return nothing
     end
     _program_each_symbol(name -> push!(read, name), node; declarations = false)
