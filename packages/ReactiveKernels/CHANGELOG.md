@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.426
+
+- `ReactiveKernels.Emission` exports `dotted_keywords(refuse, ex)` for code
+  generators. It splits a dotted call with keywords, `f.(x; k = v)`, into the
+  arguments that broadcast and the keyword values that go whole to every call.
+  ReactiveKernelsCpp 0.1.18 and ReactiveKernelsJAX 0.1.12 use it. Native
+  kernels already ran these calls and do not change.
+
 ## 0.2.425
 
 - **Fixed:** the text of `string(code_expr(kernel))` is Julia syntax again for a kernel that
