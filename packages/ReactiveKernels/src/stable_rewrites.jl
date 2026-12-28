@@ -1203,7 +1203,9 @@ mutable struct _RwTypes
     const body::Any
     const inputs::Dict{Symbol,Any}
     names::Union{Nothing,Dict{Symbol,Any}}
+    const made::Vector{Pair{Symbol,Any}}    # names given to operands since (`_rw_name!`)
 end
+_RwTypes(body, inputs) = _RwTypes(body, inputs, nothing, Pair{Symbol,Any}[])
 # An entry of what a loop runs over.
 struct _RwEntry
     range::Any
@@ -1212,6 +1214,8 @@ end
 # they do not tell.
 function _rw_number(x, asks::_RwTypes)
     asks.names === nothing && (asks.names = _rw_name_types(asks.body, asks.inputs))
+    foreach(((name, value),) -> asks.names[name] = _rw_type(value, asks.names), asks.made)
+    empty!(asks.made)
     T = _rw_type(x, asks.names)
     T === nothing ? nothing : T <: Number ? true : typeintersect(T, Number) === Union{} ? false : nothing
 end
@@ -2678,6 +2682,7 @@ function _rw_name!(group::_RwNamed, value, ctx::_RwContext)
     name = Symbol("#stable_operand#", length(ctx.named) + 1, "#", length(group.names) + 1)
     push!(group.names, name)
     push!(group.statements, Expr(:(=), name, value))
+    ctx.program.asks isa _RwTypes && push!(ctx.program.asks.made, name => value)
     ctx.counts[name] = 1
     name
 end
@@ -2907,7 +2912,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         for arg in ast.args[1].args, name in _kernel_assignment_names!(Set{Symbol}(), arg)
             get!(inputs, name, nothing)
         end
-        asks = _RwTypes(ast.args[2], inputs, nothing)
+        asks = _RwTypes(ast.args[2], inputs)
     end
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
                declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks)

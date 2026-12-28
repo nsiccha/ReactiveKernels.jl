@@ -306,6 +306,8 @@ end
         "x ./ exp(s)" => s -> exp(log(1e-300) - s), "x ./ (1.0 .* exp(s))" => s -> exp(log(1e-300) - s),
         "x ./ exp(2s + 1)" => s -> exp(log(1e-300) - (2s + 1)), "x ./ exp(q[1])" => s -> exp(log(1e-300) - s),
         "x ./ exp(p.s)" => s -> exp(log(1e-300) - s), "begin; w = 2s; x ./ exp(w + 1.0); end" => s -> exp(log(1e-300) - (2s + 1)),
+        "begin; E = exp(-s); x ./ E; end" => s -> exp(log(1e-300) + s),
+        "begin; w = 2s; E = 1.0 .* exp(w + 1.0); x ./ E; end" => s -> exp(log(1e-300) - (2s + 1)),
         "x .* log.(exp(s))" => s -> 1e-300 * s, "begin; q = 1 .- logistic(s); x .* log.(q); end" => s -> 1e-300 * loglogistic(-s))
     program = son_program(body, [:s, :x, :q, :p])
     @test son_stable(program; parts = false, asks = copy(SON_TYPES)) == son_stable(program; parts = false)
