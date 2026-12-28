@@ -26,8 +26,9 @@ are recorded in the git history only.
 
 - **Fixed: a sum over a plate could wrap around** where the cells are small whole numbers and their
   type is not known before the call, for example because a cell calls a function whose result Julia
-  cannot infer. The total started as the first cell, so three `Int8` cells 100, 50 and 100 gave `-6`.
-  It starts as an `Int` now, as `sum` of such numbers does, and gives 250.
+  cannot infer. Three `Int8` cells 100, 50 and 100 gave `-6`; they give 250 now. Such a plate keeps
+  its cells and Julia's `sum` adds them, which takes an array of the cells per call. A plate whose
+  cell type Julia knows is computed as before; declaring the cell's type avoids the array.
 - **A sum over cells of two number types works** where the two have no common zero, such as `Float32`
   in one arm and `Float64` in the other. It threw a `MethodError`. An empty plate of such cells still
   does, as `sum(Union{Float32,Float64}[])` does.
