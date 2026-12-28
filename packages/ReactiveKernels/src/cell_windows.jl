@@ -431,9 +431,9 @@ struct _CellElement{T} <: Ref{T}
     value::T
 end
 Base.getindex(x::_CellElement) = x.value
-# A number and `missing` stay as they are: a dotted call takes them as one
-# element already.
-@inline _cell_scalar_element(x::Union{Number,Missing}) = x
+# What a dotted call takes as one element already stays as it is.
+const _CELL_ONE_ELEMENT = Union{Number,Missing,Nothing,AbstractString,Symbol,AbstractChar}
+@inline _cell_scalar_element(x::_CELL_ONE_ELEMENT) = x
 @inline _cell_scalar_element(x) = _CellElement(x)
 
 """
@@ -4231,13 +4231,13 @@ function _cell_scalar_eligible(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cel
         type_of(f.operand) <: AbstractVector || return false
     end
     # A dotted call would run over an array that a gather, a column or a product
-    # inside it gives at the row, so those must give numbers. A broadcast operand
-    # may be any element (`_CellElement`), and so may a gather that is the whole
-    # expression, whose element is held (`_cell_scalar_hold`).
+    # inside it gives at the row, so those must hold elements it takes as one. A
+    # broadcast operand may be any element (`_CellElement`), and so may a gather
+    # that is the whole expression, whose element is held (`_cell_scalar_hold`).
     dotted = f.kind === :pointwise && f.literal !== :gather
     for (j, role) in enumerate(f.roles)
         dotted && role in (:column, :factor_leaf, :gather, :linear_gather) &&
-            !(type_of(j) <: AbstractArray{<:Number}) && return false
+            !(type_of(j) <: AbstractArray{<:_CELL_ONE_ELEMENT}) && return false
         if role in (:leaf, :index)
             type_of(j) <: Union{Number,AbstractVector} || return false
         elseif role === :column
@@ -4818,7 +4818,7 @@ function _cell_scalar_window!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cell
                 Expr(:call, _cell_ref(:_cell_scalar_value), _cell_take!(e, icid, reads[j])) :
                 _cell_scalar_operand!(e, icid, U, :_cell_scalar_operand)
             T = get(d.types, icid, Any)
-            f.kind === :pointwise && !(T <: Union{Number,AbstractArray{<:Number}}) &&
+            f.kind === :pointwise && !(T <: Union{Number,AbstractArray{<:_CELL_ONE_ELEMENT}}) &&
                 (operand = Expr(:call, _cell_ref(:_cell_scalar_element), operand))
             push!(args, operand)
         elseif role === :column

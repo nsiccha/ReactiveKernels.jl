@@ -289,6 +289,30 @@ end
     end
 end
 
+# Elements that a dotted call takes as one without help, `missing` and strings,
+# keep the gather inside the call at one row, without an array of that row.
+@kernel _cell_single_elements(x::Vector{Float64}, a::Vector{Union{Missing,Float64}},
+                              names::Vector{String}, y::Vector{Float64}, g::Vector{Int}) = begin
+    filled = coalesce.(a[g], x)
+    named = ifelse.(names[g] .== "b", x, 2 .* x)
+    dens = plate(filled, named, y) do f, n, yi
+        f * n - yi
+    end
+    total = sum(dens)
+    return total
+end
+
+@testset "plate_cell: a gather of missing values or strings inside a dotted call" begin
+    x, y, g = [0.3, -0.2, 0.5, 0.1], [0.2, -0.4, 0.1, 0.6], [3, 1, 4, 2]
+    a, names = [0.4, missing, 0.7, -0.3], ["b", "a", "b", "c"]
+    have = (:x, :a, :names, :y, :g, :i)
+    k = prepare(plate_cell(_cell_single_elements, :dens; index = :i); have, want = :dens_cell)
+    @test [k(x, a, names, y, g, i) for i in 1:4] ≈
+        coalesce.(a[g], x) .* ifelse.(names[g] .== "b", x, 2 .* x) .- y
+    k(x, a, names, y, g, 1)
+    @test (@allocated k(x, a, names, y, g, 1)) <= 32
+end
+
 @testset "plate_cell: Cartesian and linear positions, extruded arguments" begin
     M = reshape(collect(1.0:12.0), 3, 4)
     v = [10.0 20.0 30.0 40.0]
