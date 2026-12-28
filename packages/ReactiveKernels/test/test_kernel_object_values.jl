@@ -115,6 +115,7 @@ end
     law = Distributions.Normal(0.5, 2.0)
     @test @inferred(law_in_a_function(0.5, 2.0, 1.0)) ≈ Distributions.logpdf(law, 1.0)
     @test @inferred(law_with_dots(0.5, 2.0, x)) ≈ sum(Distributions.logpdf.(law, x))
+    @test law_with_dots(0.5, 2.0, Float64[]) === 0.0
     @test @inferred(law_many_times(0.5, 2.0, x)) ≈ sum(Distributions.logpdf.(law, x))
     @test iszero(law_bytes(0.5, 2.0, x)) || iszero(law_bytes(0.5, 2.0, x))
     f = @test_logs min_level = Base.CoreLogging.Warn prepare(extract(law_of_columns; want = :lp))

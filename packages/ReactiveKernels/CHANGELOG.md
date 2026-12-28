@@ -26,9 +26,9 @@ are recorded in the git history only.
 
 - **Faster, and with a known type:** a law built from values inside a function or a plate cell, as in
   `score(y, m, s) = normal(m, s).logpdf(y)` or `sum(normal(m, s).logpdf.(column))`. Julia did not know
-  the type of `normal(m, s).logpdf`, so every call was dispatched at run time: about 2.3 µs and 672
-  bytes for one value, now 18 ns and none (Julia 1.10). A plate over such cells kept them in an array.
-  The core no longer warns there.
+  the type of `normal(m, s).logpdf`, so every call was dispatched at run time and allocated, a plate
+  over such cells kept them in an array, and a sum over no observations threw, as in
+  `sum(normal(m, s).logpdf.(y))` for an empty `y`. It is 0 now. The core no longer warns there.
 
 ## 0.2.418
 
