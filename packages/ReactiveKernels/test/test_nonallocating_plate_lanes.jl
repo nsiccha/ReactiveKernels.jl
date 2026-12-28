@@ -793,7 +793,9 @@ const ScanStep = @NamedTuple{h::Float64, density::Float64}
     rows = plate(mu, x, steps) do m, row, s
         m .+ row .* s[1].h
     end
-    total = sum(plate(r -> sum(abs2, r), rows))
+    total = sum(plate(rows) do r
+        sum(abs2, r)
+    end)
 end
 @kernel shifted_groups(mu::Vector{Float64}, groups::Vector{Vector{Vector{Float64}}}) = begin
     rows = plate(mu, groups) do m, g
