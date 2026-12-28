@@ -629,4 +629,163 @@ end
         @test !RK._ls_response_exact(Val(((:data, 1),)), a, (b,), a .- b)
     end
 end
+
+# Not right yet. An offset inside the first bracket of the mean; the responses are the mean at whole coefficients, rounded once, and then one coefficient
+# or one response is changed by one step. A call adds up the rows here, and the rows round away part of the difference that is asked for. Core 0.2.416
+# used its kept fit and was nearer in these calls. Each line has the exact density, the one of 0.2.416 and today's.
+# Why the kept fit is not used: nine calls have s = 1e-160, whose square is subnormal and whose inverse square overflows. In four of the other six,
+# removing the offset 2^-70 rounds the response (todo `13dded0`). In the last two, removing 1/4 is exact, but the fit leaves a residual of order 1e-160,
+# whose square is below the normal range that the check of the fit needs.
+@kernel exact_offset_inside(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, o::V, g::Vector{Int}) = begin
+    mu = (o .+ t[g] .* z) .+ (q[g] .+ r[g] .* x)
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+@testset "not right yet: as near as the rows, 0.2.416 was nearer" begin
+    groups, column = mod1.(1:N, 4), Float64.(mod1.(cld.(1:N, 4), 5))
+    factors = (; tiny_and_1 = 2.0^-60 .* (column .== 1) .+ (column .== 2), tiny = 2.0^-60 .* (column .== 1),
+        smaller_and_1 = 1e-160 .* (column .== 1) .+ (column .== 2), plain = Float64.(mod.(3 .* cld.(1:N, 4), 17)))
+    ones_, less = fill(1.0, 4), fill(-1.0, 4)
+    beside = [1.0, 1.0, 1.0, nextfloat(1.0)]
+    mean(t, q, r, z, o) = (o .+ t[groups] .* z) .+ (q[groups] .+ r[groups] .* column)
+    @testset "$(factor), offset $(offset), $(change), s = $(s)" for (factor, offset, change, s, right, before, now) in (
+        # right to 1e-11 on 0.2.416
+        (:smaller_and_1, 0.25, :slope, 2.0^-60, -9894425.247387828, -9894425.247387826, -18184729.247387826),
+        (:smaller_and_1, 0.25, :slope, 1e-30, -7.457200744667376e30, -7.457200744667374e30, -1.3694132276570999e31),
+        # wrong on 0.2.416 too
+        (:tiny_and_1, 0.0, :slope, 1e-160, -7.457200744667377e290, -1.3692046855553077e291, -1.3694132276571003e291),
+        (:tiny_and_1, 2.0^-70, :slope, 1e-160, -7.457225571202772e290, -1.3692046855553077e291, -1.3694128138862452e291),
+        (:tiny, 0.0, :slope, 1e-160, -7.457200744667377e290, -1.3692046855553077e291, -1.3694132276571003e291),
+        (:tiny, 2.0^-70, :slope, 1e-160, -7.457229708974456e290, -1.3692046855553077e291, -1.3694132276571003e291),
+        (:smaller_and_1, 2.0^-70, :response, 1e-160, -9.860723708913956e288, -9.860761315262647e288, -9.86076131841949e288),
+        (:smaller_and_1, 2.0^-70, :slope, 2.0^-60, -9894458.247513713, -9894425.247387826, -18184723.747429788),
+        (:smaller_and_1, 2.0^-70, :slope, 1e-30, -7.457225571202771e30, -7.457200744667374e30, -1.3694128138862452e31),
+        (:smaller_and_1, 2.0^-70, :factor, 2.0^-60, -703001.2475137125, -703001.2473878275, -702995.7474297892),
+        (:smaller_and_1, 2.0^-70, :factor, 1e-30, -5.423418724341509e29, -5.423418723394455e29, -5.423377346308991e29),
+        (:plain, 0.0, :factor, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
+        (:plain, 0.25, :factor, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
+        (:plain, 2.0^-70, :response, 1e-160, -3.94429700444789e289, -3.944304526105059e289, -3.9443045261624555e289),
+        (:plain, 2.0^-70, :factor, 1e-160, -2.351053639715603e292, -2.7195979707494376e292, -2.721077064258084e292),
+    )
+        z, o = factors[factor], fill(offset, N)
+        y = setprecision(() -> Float64.(mean(big.(ones_), big.(ones_), big.(less), big.(z), big.(o))), BigFloat, 1200)
+        change === :response && (y[77] = nextfloat(y[77]))
+        live = (change === :factor ? beside : ones_, ones_, change === :slope ? [-1.0, -1.0, -1.0, nextfloat(-1.0)] : less)
+        exact = setprecision(BigFloat, 1200) do
+            left = big.(y) .- mean(map(v -> big.(v), live)..., big.(z), big.(o))
+            Float64(-sum(abs2, left) / big(s)^2 / 2 - N * (log(big(s)) + log(2 * big(pi)) / 2))
+        end
+        @test exact ≈ right rtol = 1e-15
+        bound = (; y, x = column, z, o, g = groups)
+        value, rows = (prepare(exact_offset_inside; bound, bound_statistics)(live..., s) for bound_statistics in (true, false))
+        @test value ≈ now rtol = 1e-12
+        @test value ≈ rows rtol = 1e-12
+        @test abs(before - right) < abs(now - right)      # what the landing of the first repair says about this line
+    end
+end
+
+# The worst call of each kind of model and each scale among the 87 of 3,920 values that the repair makes worse (GitHub's run 52357569630, whose output
+# lists all of them). The set above has those with the offset inside the first bracket. The numbers are the exact density, the one of core 0.2.418 and
+# today's, which is the one of the rows as written.
+const PINNED = Dict{Any,Any}()
+macro pinned(name, arguments, mean)
+    kernel = Symbol(:pinned_, name)
+    esc(quote
+        @kernel $kernel($(arguments.args...), s::Float64, y::V, x::V, z::V, X::Matrix{Float64}, o::V, g::Vector{Int}) = begin
+            mu = $mean
+            cells = plate(y, mu, s) do y, m, s
+                normal(m, s).logpdf(y)
+            end
+            total::Float64 = sum(cells)
+        end
+        PINNED[$(QuoteNode(name))] = ($kernel, ($((a.args[1] for a in arguments.args)...), x, z, X, o, g) -> $mean)
+    end)
+end
+@pinned lossy (t::V, q::V, r::V) q[g] .+ (r[g] .* x .+ t[g] .* z)
+@pinned brackets (t::V, q::V, r::V) t[g] .* z .+ (q[g] .+ r[g] .* x)
+@pinned matrix_slopes (v::V, q::V, r::V) X * v .+ q[g] .+ r[g] .* x
+@pinned matrix_brackets (v::V, q::V, r::V) X * v .+ (q[g] .+ r[g] .* x)
+@pinned shared_brackets (c::Float64, q::V, r::V) c .* z .+ (q[g] .+ r[g] .* x)
+@pinned shared_left (c::Float64, q::V, r::V) (q[g] .+ r[g] .* x) .+ c .* z
+@pinned shared_from_left (c::Float64, q::V, r::V) (c .* z .+ q[g]) .+ r[g] .* x
+@pinned offset (t::V, q::V, r::V) (t[g] .* z .+ (q[g] .+ r[g] .* x)) .+ o
+@pinned offset_from_left (t::V, q::V, r::V) ((t[g] .* z .+ q[g]) .+ r[g] .* x) .+ o
+@pinned offset_matrix (v::V,) X * v .+ o
+@kernel pinned_guarded(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, X::Matrix{Float64}, o::V, g::Vector{Int}) = begin
+    mu = t[g] .* z .+ (q[g] .+ r[g] .* x)
+    cells = plate(y, mu) do yi, mi
+        if s > 0.0
+            normal(mi, s).logpdf(yi)
+        else
+            -Inf
+        end
+    end
+    total::Float64 = sum(cells)
+end
+PINNED[:guarded] = (pinned_guarded, PINNED[:brackets][2])
+@testset "not right yet: the worst of each kind of model and scale" begin
+    groups, column = mod1.(1:N, 4), Float64.(mod1.(cld.(1:N, 4), 5))
+    factors = (; tiny_and_1 = 2.0^-60 .* (column .== 1) .+ (column .== 2), tiny = 2.0^-60 .* (column .== 1),
+        smaller_and_1 = 1e-160 .* (column .== 1) .+ (column .== 2), plain = Float64.(mod.(3 .* cld.(1:N, 4), 17)))
+    up(v::Float64) = nextfloat(v)
+    up(v) = [v[1:end-1]; nextfloat(v[end])]
+    @testset "$(kind), $(factor), offset $(offset), $(change), s = $(s)" for (kind, factor, offset, change, s, right, before, now) in (
+        # right to 1e-11 on 0.2.418
+        (:lossy, :tiny, 0.0, :none, 2.0^-60, 17894.7526121725, 17894.752612172448, 17850.7526121725),
+        (:lossy, :tiny, 0.0, :none, 1e-30, 29989.79027291135, 29989.790272911236, -3.310192091915561e25),
+        (:lossy, :tiny_and_1, 0.0, :none, 1e-160, 161697.65759217076, 161697.65759217084, -3.310192091915561e285),
+        (:matrix_brackets, :tiny, 0.0, :last, 2.0^-60, -9894425.247387828, -9894425.24738783, -18184729.247387826),
+        (:matrix_brackets, :tiny, 0.0, :last, 1e-30, -7.457200744667376e30, -7.457200744667377e30, -1.3694132276570999e31),
+        (:matrix_slopes, :tiny, 0.0, :last, 2.0^-60, -9894425.247387828, -9894425.24738783, -18181957.247387826),
+        (:matrix_slopes, :tiny, 0.0, :last, 1e-30, -7.457200744667376e30, -7.457200744667377e30, -1.3692046855553092e31),
+        (:offset, :smaller_and_1, 0.25, :last, 2.0^-60, -9894425.247387828, -9894425.247387826, -18184729.247387826),
+        (:offset, :smaller_and_1, 0.25, :last, 1e-30, -7.457200744667376e30, -7.457200744667374e30, -1.3694132276570999e31),
+        (:offset_from_left, :smaller_and_1, 0.25, :first, 2.0^-60, -703001.2473878275, -703001.2473878275, 17894.752612172506),
+        (:offset_from_left, :smaller_and_1, 0.25, :first, 1e-30, -5.4234187233944555e29, -5.423418723394455e29, 29989.790272911323),
+        (:offset_matrix, :smaller_and_1, 0.25, :last, 2.0^-60, -39631385.24738783, -39631385.247387834, -72792601.24738783),
+        (:offset_matrix, :smaller_and_1, 0.25, :last, 1e-30, -2.9828802978669504e31, -2.982880297866951e31, -5.4776529106283995e31),
+        (:shared_brackets, :tiny, 0.0, :last, 2.0^-60, -9894425.247387828, -9894425.24738783, -18184729.247387826),
+        (:shared_brackets, :tiny, 0.0, :last, 1e-30, -7.457200744667376e30, -7.457200744667377e30, -1.3694132276570999e31),
+        (:shared_from_left, :tiny, 0.0, :last, 2.0^-60, -9894425.247387828, -9894425.24738783, -18181957.247387826),
+        (:shared_from_left, :tiny, 0.0, :last, 1e-30, -7.457200744667376e30, -7.457200744667377e30, -1.3692046855553092e31),
+        (:shared_left, :tiny, 0.0, :last, 2.0^-60, -9894425.247387828, -9894425.24738783, -18184729.247387826),
+        (:shared_left, :tiny, 0.0, :last, 1e-30, -7.457200744667376e30, -7.457200744667377e30, -1.3694132276570999e31),
+        # wrong on 0.2.418 too
+        (:brackets, :plain, 0.0, :first, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
+        (:guarded, :plain, 0.0, :first, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
+        (:matrix_brackets, :plain, 0.0, :first, 1e-160, -9.404208066365987e292, -1.0878391882997741e293, -1.088430833978691e293),
+        (:matrix_slopes, :tiny, 0.0, :first, 1e-30, 29989.790271279297, 29989.790270549838, -3.310192091915561e25),
+        (:offset, :smaller_and_1, 2.0^-70, :last, 2.0^-60, -9894458.247513713, -9894425.247387826, -18184729.247387826),
+        (:offset, :smaller_and_1, 2.0^-70, :last, 1e-30, -7.457225571202771e30, -7.457200744667374e30, -1.3694132276570999e31),
+        (:offset, :plain, 0.0, :first, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
+        (:offset_from_left, :smaller_and_1, 2.0^-70, :first, 2.0^-60, -703001.2475137125, -703001.2473878275, 17894.752612172506),
+        (:offset_from_left, :tiny_and_1, 2.0^-70, :none, 1e-30, -9.47053554129284e19, 29989.79027291135, -3.310192091915561e25),
+        (:offset_matrix, :smaller_and_1, 2.0^-70, :last, 2.0^-60, -39631517.24751371, -39631385.247387834, -72792601.24738783),
+        (:offset_matrix, :tiny_and_1, 2.0^-70, :none, 1e-30, -9.47053554129284e19, 29989.79027291135, -3.310192091915561e25),
+        (:shared_brackets, :plain, 0.0, :first, 1e-160, -9.404208066365987e292, -1.0878391882997741e293, -1.088430833978691e293),
+        (:shared_from_left, :tiny, 0.0, :first, 1e-30, 29989.790271279297, 29989.790270549838, -3.310192091915561e25),
+    )
+        z, o = factors[factor], fill(offset, N)
+        kernel, mean = PINNED[kind]
+        one_matrix = kind === :offset_matrix
+        X = one_matrix ? [z ones(N) column] : reshape(z, :, 1)
+        first_one = startswith(string(kind), "shared") ? 1.0 : startswith(string(kind), "matrix") ? [1.0] : fill(1.0, 4)
+        centre = one_matrix ? ([1.0, 1.0, -1.0],) : (first_one, fill(1.0, 4), fill(-1.0, 4))
+        in_big(live) = mean(map(v -> big.(v), live)..., big.(column), big.(z), big.(X), big.(o), groups)
+        y = setprecision(() -> Float64.(in_big(centre)), BigFloat, 1200)
+        change === :response && (y[77] = nextfloat(y[77]))
+        live = change === :last ? (centre[1:end-1]..., up(centre[end])) : change === :first ? (up(centre[1]), centre[2:end]...) : centre
+        exact = setprecision(BigFloat, 1200) do
+            Float64(-sum(abs2, big.(y) .- in_big(live)) / big(s)^2 / 2 - N * (log(big(s)) + log(2 * big(pi)) / 2))
+        end
+        @test exact ≈ right rtol = 1e-15
+        bound = (; y, x = column, z, X, o, g = groups)
+        value, rows = (prepare(kernel; bound, bound_statistics)(live..., s) for bound_statistics in (true, false))
+        @test value ≈ now rtol = 1e-12
+        @test value ≈ rows rtol = 1e-12
+        @test abs(before - right) < abs(now - right)
+    end
+end
 end

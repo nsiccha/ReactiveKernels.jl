@@ -407,8 +407,10 @@ end
         if all(i -> typemin(Int) <= i <= typemax(Int), idx)
             # The established machine-Int binding is the statistics reference.
             ref = RK._ls_statistics_grouped(Int.(idx), (ones(length(y)),), y)
-            @test all(name -> isequal(getfield(s, name), getfield(ref, name)),
+            @test all(name -> name === :reach || isequal(getfield(s, name), getfield(ref, name)),
                       fieldnames(typeof(s)))
+            # Binding adds the proof that a fit meets every row: with no rows it does.
+            @test ref.reach == Inf && s.reach == (isempty(idx) ? 0.0 : Inf)
         else
             @test !s.usable # the statistic cannot represent this level
         end
