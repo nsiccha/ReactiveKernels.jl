@@ -14,6 +14,8 @@
   state that `iterate(L)` gives in a function of yours, and `eachindex`, which counts a `Matrix` from 1 on and a triangle by row and column. With that
   one a loop such as `for i in eachindex(LowerTriangular(A) .* 2.0)` is refused, though it was right where it only reads the entries at `i`. With
   `collect(…)` around the matrix it is taken, and so is a loop over `eachindex` of one vector.
+  A function that gets each entry, as in `sum(x -> x^2, D)`, `maximum(f, D)`, `reduce` and `mapreduce` with `D = LowerTriangular(A) .* 2.0`, is taken in
+  a function of yours too. `map(f, D)`, `f.(D)`, `filter(f, D)` and `findall(f, D)` are refused there, though they were right. `collect(D)` helps here too.
   A matrix inside of a tuple, a named tuple or a pair, or given by keyword, is looked at too. A name that is declared with a type has that one, as
   in `S::Matrix{Float64} = cholesky(K).L`, where Julia converts.
   This refuses some gradients that were right: Julia leaves open whether `LowerTriangular(A) .+ 1.0` is a triangle or a matrix, so a function

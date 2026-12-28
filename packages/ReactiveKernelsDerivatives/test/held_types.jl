@@ -32,7 +32,15 @@ const OWN = quote
     by_keys(D) = (s = 0.0; for i in keys(D); s += i[1] * D[i]; end; s); by_pairs(D) = (s = 0.0; for (i, x) in pairs(D); s += i[1] * x; end; s)
     one_of(n, D, E, F) = kind(n > 1 ? D : n > 0 ? E : F); alike(A) = 2.0; one_alike(n, D, E, F) = alike(n > 1 ? D : n > 0 ? E : F)
     with_if(D) = sum(x for x in D if x > 0.4); list_with_if(D) = sum([2.0 * x for x in D if x > 0.4]); zip_with_if(D, E) = sum(x * y for (x, y) in zip(D, E) if x > 0.4); filtered(D) = (s = 0.0; for x in Iterators.filter(x -> x > 0.4, D); s += x; end; s)
-    place(v::Vector{Float64}) = 1.0; place(v) = 2.0; either_vector(n, y, D) = place(n > 1 ? y[1:2] : view(y, 1:2)) * D[1, 1]
+    place(v::Vector{Float64}) = 1.0; place(v) = 2.0; either_vector(n, y, D) = place(n > 1 ? y[1:2] : view(y, 1:2)) * D[1, 1]; turned(A::Matrix{Float64}) = 1.0; turned(A) = 2.0; or_turned(n, A, D) = turned(n > 1 ? A : A') * D[1, 1]
+    by_hand(D) = (t = 0.0; n = iterate(D); while n !== nothing; (x, s) = n; t += x; n = iterate(D, s); end; t); over_either(n, y, D) = (w = n > 1 ? y[1:2] : view(y, 1:2); s = 0.0; for x in w; s += x; end; s + D[1, 1])
+    sum_of(D) = sum(x -> x * x, D); sum_do(D) = sum(D) do x; x > 0.4 ? x : 0.5 * x end; sum_along(D) = sum(sum(x -> x * x, D; dims = 1)); sum_from(D) = sum(half, D; init = 1.0); scaled_sum(D) = (a = D[1, 1]; sum(x -> a * x, D))
+    folded(D) = mapreduce(x -> x * x, +, D); reduced(D) = reduce((a, b) -> a + b, D); largest(D) = maximum(x -> 2.0 * x, D); smallest(D) = minimum(x -> x - 1.0, D); by_a_vector(D) = (w = [2.0, 3.0]; sum(x -> w[1] * x, D))
+    asks_outside(D) = sum(x -> D isa M ? x : 2.0 * x, D); asks_to_add(D) = mapreduce(x -> x, (a, b) -> a + b * kind(D), D); asks_style(D) = sum(x -> IndexStyle(D) isa IndexLinear ? x : 2.0 * x, D); asks_a_column(D) = sum(c -> parent(c) isa M ? 1.0 : 2.0, eachcol(D))
+    asks_a_box(D) = (E = D; D[1, 1] > 1.0e9 && (E = E .+ 1.0); sum(x -> E isa M ? x : 2.0 * x, D)); asks_a_ref(D) = (r = Ref{Any}(D); sum(x -> r[] isa M ? x : 2.0 * x, D)); asks_a_list(D) = (l = Any[D]; sum(x -> l[1] isa M ? x : 2.0 * x, D)); asks_each(D) = mapreduce(kind, +, [D, D])
+    turned_kind(A::Matrix{Float64}) = 1; turned_kind(A::Adjoint) = 2; turned_kind(A::Transpose) = 3; turned_of(n, D, E, F) = turned_kind(n > 1 ? D : n > 0 ? E : F)
+    mapped(D) = sum(map(x -> x * x, D)); kept(D) = sum(filter(x -> x > 0.4, D)); found(D) = length(findall(x -> x > 0.4, D)); dotted(D) = sum(square.(D))
+    squares_of(D) = sum(square, D); halves_of(D) = sum(half, D); largest_half(D) = maximum(half, D); squares_along(D) = sum(sum(square, D; dims = 1))
     struct Either; A::Union{M,T}; end; in_a_field(D) = kind(Either(D).A)
     half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
     @generated same_code(A) = :(size(A, 1) * 1.0); @generated generated(A) = A <: T ? :(1.0) : :(2.0); caught(A) = (r = 0.0; try; r = 1.0 * kind(A); error("x"); catch; end; r)
@@ -168,13 +176,52 @@ end
     m = a_module(); Core.eval(m, OWN)
     # The state is a number for a `Matrix`, and a tuple for a triangle. Of the three matrices Julia has two as triangles, and the gradient the last one.
     D, three = "LowerTriangular(K) .* 2.0", "LowerTriangular(K) .* 2.0, K, LowerTriangular(K)"
-    for line in ("state($D) * q[1]", "state_of_base($D) * q[1]", "(state_field($D) == 2 ? 2.0 : 1.0) * q[1]", "state_type($D) * q[1]", "rest_at($D) * q[1]", "length(Base.rest($D, 2)) * q[1]", "one_of(2, $three) * q[1]", "in_a_field($D) * q[1]")
+    for line in ("state($D) * q[1]", "state_of_base($D) * q[1]", "(state_field($D) == 2 ? 2.0 : 1.0) * q[1]", "state_type($D) * q[1]", "rest_at($D) * q[1]", "length(Base.rest($D, 2)) * q[1]", "one_of(2, $three) * q[1]", "in_a_field($D) * q[1]",
+            "turned_of(2, -(A'), K, K') * q[1]", "turned_of(2, -transpose(A), K, transpose(K)) * q[1]")
         @test (line, contains(said(m, line), "can go by the type of what it gets, and Julia has a ")) == (line, true)
+    end
+    # Refused though right: a loop that the author writes with `iterate`, one over a vector that a branch picks, and a matrix or its adjoint. The way out that
+    # is named works.
+    for line in ("by_hand(X) * q[1]", "over_either(1, y, X) * q[1]", "over_either(2, y, X) * q[1]", "or_turned(1, K, X) * q[1]", "or_turned(2, K, X) * q[1]")
+        @test (line, contains(said(m, replace(line, "X" => D)), "Where a plain matrix is meant, write `collect(…)` around it")) == (line, true)
+        @test (line, verdict(a_kernel(m, "($THERE; $(replace(line, "X" => "collect($D)")))")...)) == (line, :right)
     end
     # A loop only hands the state back, and so does Julia's code for a sum with an `if`. A vector and a view of one stay what they are.
     for line in ("entries($D) * q[1]", "numbered($D) * q[1]", "the_rest($D) * q[1]", "state(collect($D)) * q[1]", "rest_at(collect($D)) * q[1]", "length(Base.rest(collect($D), 2)) * q[1]", "one_alike(2, $three) * q[1]",
             "with_if($D) * q[1]", "list_with_if($D) * q[1]", "zip_with_if($D, K) * q[1]", "filtered($D) * q[1]", "either_vector(2, y, $D) * q[1]", "either_vector(1, y, $D) * q[1]")
         @test (line, verdict(a_kernel(m, "($THERE; $line)")...)) == (line, :right)
+    end
+end
+
+@testset "a sum with a function of the author's" begin
+    m = a_module(); Core.eval(m, OWN); D = "LowerTriangular(K) .* 2.0"
+    # Julia has another method of `sum(f, A)` for a triangle than for a `Matrix`. The function gets the same numbers from both.
+    for D in (D, "UpperTriangular(K) .* 2.0", "Diagonal(y) .* 2.0", "Symmetric(P) + 1.5 * I"), f in (:sum_of, :sum_do, :sum_along, :sum_from, :scaled_sum, :folded, :reduced, :largest, :smallest, :by_a_vector)
+        @test (f, D, verdict(a_kernel(m, "($THERE; $f($D) * q[1])")...)) == (f, D, :right)
+    end
+    # The same where the slope goes through the matrix. A function without a name is not followed there, over a plain matrix neither.
+    for D in ("LowerTriangular(A) .* 2.0", "Symmetric(P) + q[1] * I", "cholesky(S).L"), f in (:squares_of, :halves_of, :largest_half, :squares_along)
+        @test (f, D, verdict(a_kernel(m, "($THERE; $f($D) * q[1])")...)) == (f, D, :right)
+    end
+    # It can hold the matrix itself, or get a column of it, and ask for that type.
+    for f in (:asks_outside, :asks_to_add, :asks_style, :asks_a_column, :asks_a_list, :asks_each)
+        @test (f, contains(said(m, "$f($D) * q[1]"), "`$f` can go by the type of what it gets, and Julia has a ")) == (f, true)
+    end
+    # The check of what a function writes into comes first for these two.
+    for f in (:asks_a_box, :asks_a_ref)
+        @test (f, verdict(a_kernel(m, "($THERE; $f($D) * q[1])")...)) == (f, :refused)
+    end
+    # The function that adds gets `init` as it is. Only the array itself can be of either type.
+    f, op, L, M = typeof(abs2), typeof(+), LowerTriangular{Float64,Matrix{Float64}}, Matrix{Float64}
+    alike(As, Bs) = ReactiveKernelsDerivatives.gets_the_same_entries(As, Bs)
+    @test alike((f, op, Float64, M, Colon), (f, op, Float64, L, Colon))
+    @test !alike((f, op, M, Vector{Float64}, Colon), (f, op, L, Vector{Float64}, Colon))
+    @test !alike((Base.Fix1{typeof(+),Base.RefValue{Any}}, op, Float64, M, Colon), (Base.Fix1{typeof(+),Base.RefValue{Any}}, op, Float64, L, Colon))
+    @test !alike((f, op, Float64, Vector{M}, Colon), (f, op, Float64, Vector{L}, Colon))
+    # Refused though right. The way out that is named works.
+    for f in (:mapped, :kept, :found, :dotted)
+        @test (f, contains(said(m, "$f($D) * q[1]"), "Where a plain matrix is meant, write `collect(…)` around it")) == (f, true)
+        @test (f, verdict(a_kernel(m, "($THERE; $f(collect($D)) * q[1])")...)) == (f, :right)
     end
 end
 

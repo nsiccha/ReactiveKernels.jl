@@ -215,7 +215,8 @@ end
     against_differences(kernel, [0.3, 0.8], [1.5, 2.5], Base.invokelatest(T, 1.0, 2.0))
     against_differences(Static.in_a_plate, [0.3, 0.8], [1.5, 2.5], S2(0.7, -1.2))
     against_differences(Static.cells_beside_each_other, [0.3, 0.8], [1.5, 2.5], S2(0.7, -1.2))
-    @test_throws "`goes_by_the_type` can go by the type of what it gets" gradient_kernel(Static.asked_in_a_plate; active = :q)
+    # The slope goes through the function, so that it is opened, and the question inside is named.
+    @test_throws "`isa` can go by the type of what it gets, and it is not known here which type Julia has" gradient_kernel(Static.asked_in_a_plate; active = :q)
     @test_throws "`sizeof` can go by the type of what it gets" gradient_kernel(Static.size_of_the_cells; active = :q)
     @test_throws "`ismutable` can go by the type of what it gets" gradient_kernel(Static.mutable_cells; active = :q)
     @test_throws "is run by the methods for `Mine`" gradient_kernel(first(OwnBits.CASES[:plate_own_style]); active = :q)
