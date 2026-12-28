@@ -590,6 +590,18 @@ end
         fit = only(kept_fits(f))
         @test !isempty(fit.rowgroups) && iszero(fit.rss0) && !RK._ls_proven(fit)
     end
+    @testset "a residual as in threefold precision" begin
+        parts = Float64[]
+        for i in 1:200
+            terms = [(sin(i * c), exp2(3c) * cos(i + c), eps() * sin(i - c)) for c in 1:1+i%6]
+            near = Float64(sum(big(x) * (big(hi) + big(lo)) for (x, hi, lo) in terms))
+            exact = setprecision(BigFloat, 2400) do
+                big(near) - sum(big(x) * (big(hi) + big(lo)) for (x, hi, lo) in terms)
+            end
+            rest, η = RK._ls_threefold_residual!(parts, near, terms)
+            @test abs(rest - exact) <= η <= 2.0^-50 * abs(rest) + 2.0^-130
+        end
+    end
     @testset "what counts as the stored number" begin
         exact_column(tree, data, column, X = nothing) = RK._ls_column_exact(Val(tree), data, X, column)
         a, b = [1.0, 3.0], [2.0^-60, 0.5]

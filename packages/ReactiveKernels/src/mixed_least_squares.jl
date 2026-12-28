@@ -417,7 +417,7 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
         end
         if _ls_centred(nearest, e2, 0.0, rss0) && given()
             rss0, _, e2, η2 = _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α;
-                                                 exact_rows = true)
+                                                 threefold = true)
             _ls_centred(nearest, e2, η2, rss0) && return _ls_mixed_with(fit, β, α, rss0)
         end
         pass == _LS_REFINEMENTS && break
@@ -460,11 +460,11 @@ _ls_shared_pivots(fit) = [fit.shared.factor[1, a, a] for a in eachindex(_ls_mixe
 # `e` comes from the products of the columns with the residual, summed as pairs:
 # with `A' * r = R' * q`, `‖q‖` is the norm of `r` in the span of `A`. The fit's
 # triangles and projections give `R` in two steps, the groups' and the shared.
-# `exact_rows` computes the residual without rounding (`_ls_exact_residual`).
-function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α; exact_rows::Bool = false)
+# `threefold` measures the residuals a second time (`_ls_threefold_residual!`).
+function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α; threefold::Bool = false)
     own = fill((0.0, 0.0), size(α))
     shared = fill((0.0, 0.0), length(β))
-    rss0, size2, η2 = (0.0, 0.0), 0.0, _LS_SMALLEST_SQUARE
+    rss0, size2, η2, parts = (0.0, 0.0), 0.0, _LS_SMALLEST_SQUARE, Float64[]
     for i in eachindex(left)
         j, w = slot[i], scales === nothing ? 1.0 : Float64(scales[i])
         r, size = (Float64(b[i]), 0.0), abs(Float64(b[i]))
@@ -475,10 +475,11 @@ function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α; exac
             r, size = _ls_less_product(r, size, Float64(columns[a][i]), α[j, a])
         end
         η = _ls_residual_error(length(β) + length(columns), size)
-        if exact_rows
-            r, η = _ls_exact_residual(Float64(b[i]), Iterators.flatten((
+        if threefold
+            rest, η = _ls_threefold_residual!(parts, Float64(b[i]), Iterators.flatten((
                 ((Float64(X[i, c]), β[c]...) for c in eachindex(β)),
                 ((Float64(columns[a][i]), α[j, a]...) for a in eachindex(columns)))))
+            r = (rest, 0.0)
         end
         left[i] = sum(r)
         rss0 = _ls_plus_product(rss0, left[i] / w, (left[i] / w, 0.0))

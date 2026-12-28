@@ -39,8 +39,8 @@ are recorded in the git history only.
   - A kept sum of exactly 0 counts where binding has proven it: some coefficients meet every row of the
     data exactly, offsets and computed columns included. The rows themselves can round there. For `X * q`
     with `X = [z ones(n) x]`, a tiny `z` is lost in `(z + 1) - x`.
-  - Where a fit leaves only the last digits of its terms, binding computes that rest in exact fractions
-    before it gives the fit up. That needs data that enter the fit unrounded.
+  - Where a fit leaves only the last digits of its terms, binding computes that rest as in threefold
+    precision before it gives the fit up. That needs data that enter the fit unrounded.
   - Any other call that cannot use its kept sum now adds up the rows as the kernel writes them, for
     example at scales whose square is no normal number. Before, a kernel with `X * q`, groups or both
     added up rows formed from the fit's terms, and their order of addition differs: `(t + a) + b` for

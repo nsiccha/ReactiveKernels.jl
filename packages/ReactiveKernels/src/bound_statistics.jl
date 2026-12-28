@@ -152,19 +152,24 @@ function _ls_meets_row(b::Float64, terms)
     end
     iszero(rest)
 end
-# `b - Σ x * (hi + lo)` over the triples `terms` of finite numbers, as a pair, and
-# its error. In exact fractions, so only for a fit that `η` alone keeps from the
-# limit: its residual is near the last digits of the terms. Such a fit is right
-# only where its columns and response are the author's own numbers (`given`): one
-# rounding of theirs is as large as that residual.
-function _ls_exact_residual(b::Float64, terms)
-    rest = Rational{BigInt}(b)
+# `b - Σ x * (hi + lo)` over the triples `terms`, and a bound of its error: the
+# products as pairs, summed as in threefold precision (Ogita, Rump and Oishi, as
+# above: Algorithm 4.8 with `K = 3`, Proposition 4.10). About ten times the work of
+# a residual in pairs, so only for a fit that `η` alone keeps from the limit: one
+# that leaves only the last digits of its terms. Such a fit is right only where its
+# columns and response are the author's own numbers (`given`): one rounding of
+# theirs is as large as what it leaves. `p` is a buffer.
+function _ls_threefold_residual!(p::Vector{Float64}, b::Float64, terms)
+    push!(empty!(p), b)
     for (x, hi, lo) in terms
-        rest -= Rational{BigInt}(x) * (Rational{BigInt}(hi) + Rational{BigInt}(lo))
+        push!(p, _ls_two_prod(x, -hi)..., _ls_two_prod(x, -lo)...)
     end
-    rh = Float64(rest)
-    rl = isfinite(rh) ? Float64(rest - Rational{BigInt}(rh)) : 0.0
-    (rh, rl), 2.0^-104 * abs(rh) + 2.0^-1070
+    n, size = length(p), sum(abs, p)
+    for _ in 1:2, i in 2:n
+        p[i], p[i-1] = _ls_two_sum(p[i], p[i-1])
+    end
+    rest = foldl(+, p)
+    rest, 2.0^-52 * abs(rest) + 2 * (2.0^-52 * (2n - 2))^3 * size + n * 2.0^-1070
 end
 _ls_not_given() = false
 
@@ -307,11 +312,11 @@ end
 # factor stored is triangular in the columns' own order: `R_p * P'`, the
 # pivoted factor with its columns put back, is factored once more,
 # `R_p * P' = Q₀ * R₀`, so `‖R₀ * d‖ = ‖R_p * (P' * d)‖` for every `d` and the
-# evaluation reads no pivot. `exact_rows` computes the residual without rounding
-# (`_ls_exact_residual`).
+# evaluation reads no pivot. `threefold` measures the residual a second time
+# (`_ls_threefold_residual!`).
 function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Float64},
                     lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales;
-                    original_order::Bool = false, min_rcond = 0.0, exact_rows::Bool = false)
+                    original_order::Bool = false, min_rcond = 0.0, threefold::Bool = false)
     n, k = size(A)
     design = scales === nothing ? A : A ./ scales
     response = scales === nothing ? b : b ./ scales
@@ -342,16 +347,19 @@ function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Floa
         lo[j, :] .= 0.0
         return (0.0, 0.0, 0.0, 0.0)
     end
-    exact_rows && !(all(isfinite, θh) && all(isfinite, θl)) && return nothing
     hi[j, :] .= θh
     lo[j, :] .= θl
     # Σ (rh + rl)², compensated.
     sh, sl = 0.0, 0.0
-    left, η2 = Vector{Float64}(undef, n), _LS_SMALLEST_SQUARE
+    left, η2, parts = Vector{Float64}(undef, n), _LS_SMALLEST_SQUARE, Float64[]
     for i in 1:n
-        (rh, rl), η = exact_rows ?
-            _ls_exact_residual(b[i], ((A[i, c], θh[c], θl[c]) for c in 1:k)) :
-            (_ls_residual(A, b, θh, θl, i), _ls_residual_error(k, _ls_row_size(A, b, θh, i)))
+        if threefold
+            rh, η = _ls_threefold_residual!(parts, b[i], ((A[i, c], θh[c], θl[c]) for c in 1:k))
+            rl = 0.0
+        else
+            rh, rl = _ls_residual(A, b, θh, θl, i)
+            η = _ls_residual_error(k, _ls_row_size(A, b, θh, i))
+        end
         if scales !== nothing
             rh, rl, η = rh / scales[i], rl / scales[i], η / scales[i]
         end
@@ -388,7 +396,7 @@ end
 # author's own numbers; `limit = false` leaves the limit to a caller that
 # measures the fit against other rows (`_ls_mixed_settled`).
 function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rcond;
-                       given = _ls_not_given, limit::Bool = true, exact_rows::Bool = false)
+                       given = _ls_not_given, limit::Bool = true, threefold::Bool = false)
     n, k = size(Af)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k &&
         _ls_finite(Af) && _ls_finite(bf)
@@ -397,14 +405,14 @@ function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rco
     perm = Matrix{Int}(undef, 1, k)
     hi = zeros(1, k)
     lo = zeros(1, k)
-    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond, exact_rows)
+    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond, threefold)
     result isa Tuple || return _ls_unusable(k, 1, Int[], n)
     sh, sl, e2, η2 = result
     nearest() = _ls_nearest(factor[1, :, :], lo[1, perm[1, :]])
     if limit && !_ls_centred(nearest, e2, η2, sh + sl)
-        !exact_rows && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
+        !threefold && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
             return _ls_unusable(k, 1, Int[], n)
-        return _ls_dense_fit(Af, bf, scales, min_rcond; exact_rows = true)
+        return _ls_dense_fit(Af, bf, scales, min_rcond; threefold = true)
     end
     _LSStatistics(k, 1, factor, perm, hi, lo, Int[], sh + sl, n, true)
 end
@@ -505,7 +513,7 @@ end
 # range of physical rows, and shuffled groups use a view of their permutation.
 function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b,
                                  scales, derived::Bool; given = _ls_not_given,
-                                 exact_rows::Bool = false)
+                                 threefold::Bool = false)
     n, k = length(b), length(columns)
     groups = Int[labels[g] for g in block_order]
     blocks = length(groups)
@@ -529,7 +537,7 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
         end
         bj = Float64[b[i] for i in rows]
         sj = scales === nothing ? nothing : view(scales, rows)
-        result = _ls_block!(factor, perm, hi, lo, j, A, bj, sj; original_order = true, exact_rows)
+        result = _ls_block!(factor, perm, hi, lo, j, A, bj, sj; original_order = true, threefold)
         if result === :deficient
             # This group keeps its own rows; the other blocks keep their factors.
             result = _ls_distinct_rows!(rowgroups, rowcoef, rowweight, rowhi, rowlo,
@@ -548,10 +556,10 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
     # distances add.
     nearest() = norm(Float64[_ls_nearest(factor[j, :, :], lo[j, perm[j, :]]) for j in keep])
     if !_ls_centred(nearest, e2, η2, sh + sl)
-        !exact_rows && isempty(rowgroups) && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
+        !threefold && isempty(rowgroups) && _ls_centred(nearest, e2, 0.0, sh + sl) && given() ||
             return _ls_unusable(k, blocks, groups, n)
         return _ls_bind_grouped_blocks(partition, labels, block_order, row_order, columns, b,
-                                       scales, derived; exact_rows = true)
+                                       scales, derived; threefold = true)
     end
     coef = isempty(rowcoef) ? zeros(0, k) : permutedims(reduce(hcat, rowcoef))
     _LSStatistics(k, length(keep), factor[keep, :, :], perm[keep, :], hi[keep, :], lo[keep, :],
