@@ -1298,6 +1298,20 @@ end
         sum(log.(e))
     end
 end
+# The arm took the value of the step before its last one, without an error.
+@kernel block_ends_unread_after_a_read_step(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        a = q[1]
+        z = 5.0
+        y = if a > 0
+            z = a + 1.0
+            t = a
+        else
+            t2 = -a
+        end
+        log(exp(y)) + z
+    end
+end
 
 @testset "a block that ends by assigning a name nothing reads keeps its value" begin
     for (name, kernel, at, value) in (
@@ -1305,7 +1319,9 @@ end
             ("after another step", block_ends_unread_after_a_step, [0.5, -1.0], 1.0),
             ("the name is read later", block_ends_read_later, [0.5, -1.0], -2.0),
             ("the arm of a conditional", block_ends_unread_in_an_arm, [0.5, -1.0], -1.0),
-            ("the other arm", block_ends_unread_in_an_arm, [-0.5, -1.0], 3.0))
+            ("the other arm", block_ends_unread_in_an_arm, [-0.5, -1.0], 3.0),
+            ("after a step that is read later", block_ends_unread_after_a_read_step, [0.5, -1.0], 2.0),
+            ("the arm beside it", block_ends_unread_after_a_read_step, [-0.5, -1.0], 5.5))
         @testset "$name" begin
             for prepared in map(p -> p(kernel), _STABLE_REWRITE_PREPARERS)
                 @test prepared(at) ≈ value

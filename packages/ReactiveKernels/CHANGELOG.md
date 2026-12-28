@@ -24,11 +24,15 @@ are recorded in the git history only.
 
 ## 0.2.414
 
-- **Fixed:** a block inside a kernel's statement that ends by assigning a name gives the value of that
-  assignment. `y = begin t = x end; e = exp.(y); sum(log.(e))` stopped with
-  `MethodError: no method matching exp(::Nothing)`, because the assignment to `t`, which nothing else
-  reads, was removed. The same held for the branches of an `if`. With `simplify = false`, or where
-  `t` is read later, the value was right.
+- **Fixed, wrong value:** a block inside a kernel's statement that ends by assigning a name gives the
+  value of that assignment. Where nothing else read the name, the assignment was removed and its value
+  with it.
+  - An arm of an `if` could then give the value of the step before, without an error. With
+    `y = if a > 0; z = a + 1.0; t = a; else …` and `z` read later, `y` was `a + 1.0` where Julia gives `a`.
+  - `y = begin t = x end; e = exp.(y); sum(log.(e))` stopped with
+    `MethodError: no method matching exp(::Nothing)`.
+
+  With `simplify = false`, or where `t` is read later, the value was right.
 
 ## 0.2.413
 
