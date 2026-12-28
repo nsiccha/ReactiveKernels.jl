@@ -42,6 +42,11 @@ end
     end
     @test !occursin("expm(", string(jax_source(jax_entry_exp; have = (:A, :B), want = :quotient)))
     A, B = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
+    # What Python gives is compared with `prepare`, and that with Julia.
+    for (want, value) in (:quotient => B ./ exp(A), :named => B ./ exp(A), :unit => B ./ exp(A), :logarithm => log.(exp(A)))
+        @test prepare(jax_dotted_exp; want)(A, B) ≈ value rtol = 1e-12
+    end
+    @test prepare(jax_entry_exp)(A, B) ≈ B ./ exp.(A) rtol = 1e-12
     rk_jax_test_cases([(; name = "$want", kernel, args = (A, B), have = (:A, :B), data = (), want, grad = false)
                        for (kernel, wants) in (jax_dotted_exp => (:quotient, :named, :unit, :logarithm), jax_entry_exp => (:quotient,))
                        for want in wants])
