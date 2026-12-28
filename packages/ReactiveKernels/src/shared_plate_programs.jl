@@ -225,3 +225,9 @@ Base.@nospecializeinfer _is_shared_source(@nospecialize(f::_KernelSplitApply)) =
     _is_shared_source(getfield(getfield(f, :split), :call))
 Base.@nospecializeinfer _is_shared_source(@nospecialize(f::_KernelBranchCall)) =
     (names = (typeof(f)::DataType).parameters[4]; !isempty(names) && first(names) === _shared_argument_name(1))
+
+# An entry of a kernel's callables table as its recipe holds it: a reader that
+# pairs an operation with the recipe's source needs the authored names, which an
+# operation named by position lacks.
+Base.@nospecializeinfer _authored_entry(@nospecialize(op), @nospecialize(recipe)) =
+    _is_shared_source(op) ? _recipe_table_entry(recipe) : op
