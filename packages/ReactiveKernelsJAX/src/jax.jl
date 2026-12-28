@@ -2144,6 +2144,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         _jax_error("a literal of records needs columns for its fields, which JAX cannot stack as one array",
                    _jax_where(ctx))
     if ctx.host === nothing && T <: Union{AbstractVector{<:Number},Matrix{<:Number}}
+        values = _jax_joined_integers(ctx, values)
         # A matrix needs both sizes. Use the same column-major blocks as a
         # plate whose matrix cells have different numbers of rows and columns.
         layout = nothing
@@ -2167,6 +2168,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         count, row_lengths = _jax_length_pair(sizes)
         return _jax_group_value(name, Vector{T}, count, row_lengths, layout)
     end
+    values = _jax_joined_integers(ctx, values)
     v = _PyVal("jnp.stack([" * join((v.code for v in values), ", ") * "])", Vector{T})
     all(v -> _jax_is_scalar(v.T), values) ? _jax_row_shape(v, (length(values),)) : v
 end
@@ -7829,9 +7831,11 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_Py
         # of length one, the entries themselves.
         occursin(r"^[0-9]+$", d.code) ||
             _jax_error("`cumsum` of a transposed vector over a computed `dims`", _jax_where(ctx))
+        x = _jax_summed_integers(ctx, x)
         d.code == "2" || return _PyVal(x.code, x.T, x.static)
         return _PyVal(np * "cumsum(" * x.code * ")", x.T)
     end
+    x = _jax_summed_integers(ctx, x)
     _PyVal(np * "cumsum(" * x.code * ", axis=" * _py_infix("-", [d.code, "1"]) * ")",
            _jax_reduced_array_type(sum, x.T))
 end
@@ -9080,6 +9084,26 @@ function _jax_as_integer(ctx::_JaxContext, a::_PyVal, @nospecialize(W))
         "jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(W) * ")"
     end
     _PyVal(code, T, a.static, a.extent, a.limit, a.padded, a.origin, a.field_extents)
+end
+# The parts of an array, `[n, 300]` or `vcat(x, 300)`: Julia converts each to the one
+# type of the array's entries.
+function _jax_joined_integers(ctx::_JaxContext, args::Vector{_PyVal})
+    _jax_mixed_integers(args) || return args
+    W = promote_type((_jax_eltype(a.T) for a in args)...)
+    _jax_fixed_integer(W) || return args
+    map(args) do a
+        E = _jax_eltype(a.T)
+        _jax_fixed_integer(E) && E !== W || return a
+        a = _jax_as_integer(ctx, a, W)
+        # NumPy makes an `Int64` of each Python integer that it joins.
+        W === UInt64 && occursin(r"^[0-9]+$", a.code) ? _PyVal("np.uint64(" * a.code * ")", a.T, a.static) : a
+    end
+end
+# `cumsum` adds narrow integers as `Int` or `UInt`, as `sum` does. Of the two, only
+# JAX's `sum` does too.
+function _jax_summed_integers(ctx::_JaxContext, x::_PyVal)
+    E = _jax_eltype(x.T)
+    _jax_narrow_integer(E) ? _jax_as_integer(ctx, x, E <: Unsigned ? UInt : Int) : x
 end
 # The operations that promote their operands and then compute in that type.
 const _JAX_PROMOTING_OPERATIONS = ((+), (-), (*), (&), (|), xor, min, max)
@@ -10392,6 +10416,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(hvcat), args::Vector{_PyV
     widths = parse.(Int, split(m.captures[1], ", "))
     allequal(widths) && sum(widths) == length(xs) ||
         _jax_error("`hvcat` with rows of unequal widths", _jax_where(ctx))
+    xs = _jax_joined_integers(ctx, xs)
     rows = [xs[sum(widths[1:i-1]; init = 0)+1:sum(widths[1:i])] for i in eachindex(widths)]
     np = ctx.host === nothing ? "jnp." : "np."
     code = np * "array([" * join(("[" * join((x.code for x in r), ", ") * "]" for r in rows), ", ") * "])"
@@ -11085,7 +11110,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVa
         # Each argument is read for its entries and its stored length.
         args = [isempty(a.extent) ? a : _jax_bind!(ctx, :row, a) for a in args]
     end
-    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")" for a in args]
+    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")"
+                   for a in _jax_joined_integers(ctx, args)]
     joined = "jnp.concatenate([" * join(parts, ", ") * "])"
     isempty(padded) && return _jax_result(vcat, args, joined)
     counts = String[!isempty(a.extent) ? a.extent :
@@ -11536,7 +11562,7 @@ end
 # matrix of one row.
 function _jax_function_call(ctx::_JaxContext, ::typeof(hcat), args::Vector{_PyVal})
     any(a -> !isempty(a.extent), args) && return _jax_padded_hcat(ctx, args)
-    args = _jax_row_matrices(args)
+    args = _jax_joined_integers(ctx, _jax_row_matrices(args))
     _PyVal(_jax_hcat_code(ctx, args), Matrix{_jax_hcat_eltype(args)})
 end
 _jax_hcat_eltype(args) = promote_type((_jax_eltype(a.T) for a in args)...)
@@ -11578,7 +11604,7 @@ function _jax_padded_hcat(ctx::_JaxContext, args::Vector{_PyVal})
                 _PyVal("_rk_vcat_tail(" * a.code * ")", a.T, a.static, a.extent, a.limit, a.padded)
                 for a in args]
     end
-    args = _jax_row_matrices(args)
+    args = _jax_joined_integers(ctx, _jax_row_matrices(args))
     E = _jax_hcat_eltype(args)
     axes = map(args) do a
         isempty(a.extent) && return 0
@@ -11921,7 +11947,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
 end
 _jax_function_call(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_PyVal}) =
     length(args) == 1 && _jax_rank(args[1].T) == 1 ?
-    _jax_result(cumsum, args, "jnp.cumsum(" * args[1].code * ")") :
+    _jax_result(cumsum, args, "jnp.cumsum(" * _jax_summed_integers(ctx, args[1]).code * ")") :
     _jax_error("this `cumsum` call", _jax_where(ctx))
 # `diff(x)` of a vector: the differences of neighbouring entries. A padded
 # row's differences are padded too, with one valid entry fewer (none for an

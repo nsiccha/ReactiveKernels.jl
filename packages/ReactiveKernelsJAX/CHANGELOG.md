@@ -7,7 +7,11 @@
   type, such an input now has the value and the type that Julia gives. `1 - n` of
   the `UInt8` 200 was 57 instead of -199, and `n + 1` and `2 * n` of an `Int32`
   wrapped, all without an error. The fix covers arithmetic, bit operations,
-  comparisons, `min`, `max`, `div`, `rem`, `mod` and powers, also over arrays.
+  comparisons, `min`, `max`, `ifelse`, `div`, `rem`, `mod` and powers, also over
+  arrays, and vectors and matrices joined of such integers (`[n, 300]`,
+  `vcat(x, 300)`).
+- **Fixed:** `cumsum` of a vector of integers narrower than 64 bits adds them as
+  `Int` or `UInt`, as in Julia, where it wrapped.
 - **Fixed:** `n / 2`, `log(n)` and `sqrt(n)` of an integer input of 32 bits or
   fewer are computed in `Float64`, as in Julia. JAX computed them in `Float32`.
 - **Fixed:** an index of 8 or 16 bits into an array longer than its type can count

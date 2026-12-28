@@ -93,6 +93,13 @@ end
 @kernel dotted_helper(x::Vector{Int32}) = scaled.(x, 2)
 @kernel summed(x::Vector{Int32}) = sum(2v for v in x)
 @kernel comprehended(x::Vector{UInt8}) = [v + 100 for v in x]
+@kernel written(n::UInt8) = [n, 300, -1]
+@kernel written_unsigned(n::UInt64) = [n, 3]
+@kernel appended(x::Vector{UInt8}) = vcat(x, 300)
+@kernel appended_signs(x::Vector{UInt8}, y::Vector{Int8}) = vcat(x, y)
+@kernel columns(x::Vector{UInt64}, y::Vector{Int64}) = hcat(x, y)
+@kernel cumulative(x::Vector{Int32}) = cumsum(x)
+@kernel cumulative_bytes(x::Vector{UInt8}) = cumsum(x)
 # --- sizes, indices and loops
 @kernel plus_length(n::UInt8, x::Vector{Float64}) = n + length(x)
 @kernel below_length(n::UInt8, x::Vector{Float64}) = n < length(x)
@@ -147,6 +154,10 @@ const CASES = (
     (:dotted_unsigned, dotted_unsigned, [(UInt64[1, 2, typemax(UInt64)], [2, -1, -1])]),
     (:dotted_logarithm, dotted_logarithm, [(Int32[LARGE, 5],)]), (:dotted_helper, dotted_helper, [(WORDS,)]),
     (:summed, summed, [(WORDS,)]), (:comprehended, comprehended, [(BYTES,)]),
+    (:written, written, [(UInt8(200),)]), (:written_unsigned, written_unsigned, [(UInt64(2)^60 + 1,)]),
+    (:appended, appended, [(BYTES,)]), (:appended_signs, appended_signs, [(BYTES, Int8[100, -1])]),
+    (:columns, columns, [(UInt64[2^60 + 1, 3], [300, -1])]),
+    (:cumulative, cumulative, [(Int32[LARGE, LARGE],)]), (:cumulative_bytes, cumulative_bytes, [(BYTES,)]),
     (:plus_length, plus_length, [(UInt8(200), LONG)]), (:below_length, below_length, [(UInt8(200), LONG)]),
     (:read_at, read_at, [(UInt8(200), LONG)]), (:read_after, read_after, [(UInt8(200), LONG)]),
     (:read_or, read_or, [(Int8(100), LONG), (Int8(-3), LONG)]),
@@ -176,7 +187,9 @@ number(x::Integer) = string(BigInt(x))
 number(x::AbstractFloat) = repr(Float64(x))
 dtype(T) = T === Bool ? "np.bool_" : "np." * lowercase(string(T))
 typed(x::Number) = dtype(typeof(x)) * "(" * number(x) * ")"
-typed(x::AbstractVector) = "np.asarray([" * join(number.(x), ", ") * "], dtype=" * dtype(eltype(x)) * ")"
+listed(x::AbstractVector) = "[" * join(number.(x), ", ") * "]"
+listed(x::AbstractMatrix) = "[" * join(listed.(eachrow(x)), ", ") * "]"
+typed(x::AbstractArray) = "np.asarray(" * listed(x) * ", dtype=" * dtype(eltype(x)) * ")"
 
 @testset "jax_source computes with integers of two types as Julia does" begin
     mktempdir() do dir
