@@ -3591,7 +3591,7 @@ function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, 
     for c in p.checks
         types = _call_check_types(c)
         (types === nothing || c in plan.checks || !any(made, c.f.body)) && continue
-        given = [k for (k, a) in enumerate(c.args) if a isa Value &&
+        given = Int[k for (k, a) in enumerate(c.args) if a isa Value &&
             (canon_id(g, a.id) in bound_ids || made(a)) && !_kernel_source_proves(g, a, types[k])]
         isempty(given) && continue
         names = typeof(c.f).parameters[2]

@@ -282,7 +282,8 @@ end
 
 # The recipes that each recipe reads a value of, by recipe id.
 function _recipe_predecessors(g::Graph, recipes, producer)
-    predecessors = Dict(r.id => Set{Int}() for r in recipes)
+    # Typed: a call on entries of unknown type loses its compiled code when another package adds a method.
+    predecessors = Dict{Int,Set{Int}}(r.id => Set{Int}() for r in recipes)
     for r in recipes, input in r.inputs
         p = get(producer, canon_id(g, input.id), nothing)
         p === nothing || p.id == r.id || push!(predecessors[r.id], p.id)
