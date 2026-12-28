@@ -14134,11 +14134,12 @@ hoisted values are baked in as constants. With `bound = ()` (the default)
 behavior is unchanged. `passes` apply to the residual (per-call) kernel.
 
 Preparing a `Graph` (or an authored `KernelSpec`) with a non-empty `bound`
-reuses everything that does not depend on the bound values — the plan, the
-compiled data-only prefix and the compiled residual — from earlier bindings of
-the same graph version, HAVE/WANT boundary, bound port set and passes, exactly
-as [`prepare!`](@ref) does with a [`PreparationCache`](@ref). A binding of new
-values then costs the prefix's execution, not a fresh planning, lowering and
+reuses the plan and the compiled data-only prefix from earlier bindings of the
+same graph version, HAVE/WANT boundary, bound port set and passes, and the
+compiled residual of an earlier binding that gave it values of the same types,
+exactly as [`prepare!`](@ref) does with a [`PreparationCache`](@ref), which also
+names the residuals that are lowered at every binding. Otherwise a binding of
+new values costs the prefix's execution, not a fresh planning, lowering and
 compilation. The graph holds these entries, so they live as long as the graph,
 a mutation of the graph starts afresh, and they keep no bound values. Passes
 that are not singletons (closures) are not retained: such a binding is
