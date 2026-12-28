@@ -350,8 +350,9 @@ end
 # their own (`_scan_split_shared`), which a call runs once; here preparation runs them,
 # once for the data. They are speculative, as those of a block: a scan without a step
 # evaluates none of them, so one that throws on the bound values goes back into the step.
-# Their refusal keys join `speculative`.
-function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculative)
+# Their refusal keys join `speculative`. In the cell of a plate, `readable` gets the
+# recipes made here, and what reads the cell's own data runs once for each cell.
+function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculative, readable = nothing)
     any(r -> r.op isa _AuthoredScanOp, p.recipes) || return p
     g = p.graph
     dataonly = copy(bound)
@@ -381,14 +382,17 @@ function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculativ
                           q.cost, nothing, false, q.source)
             next_id[] -= 1
             push!(recipes, part)
+            readable === nothing || (readable[part.id] = part)
             speculative[part.id] = step.keys[q.id]
             available[cid(output)] = value
         end
         moved = (available[cid(v)] for v in step.frontier)
         # The `history` vector stays last.
         n = length(r.inputs) - _scan_has_history(r.op)
-        push!(recipes, Recipe(r.id, (r.inputs[1:n]..., moved..., r.inputs[n+1:end]...), r.outputs,
-                              step.op, r.cost, nothing, r.effectful, r.source))
+        scan = Recipe(r.id, (r.inputs[1:n]..., moved..., r.inputs[n+1:end]...), r.outputs,
+                      step.op, r.cost, nothing, r.effectful, r.source)
+        push!(recipes, scan)
+        readable === nothing || (readable[scan.id] = scan)
     end
     copied === nothing && return p
     template = Plan(copied, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)

@@ -1816,6 +1816,8 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
                                                     refused)
     merge!(speculative, nested_speculative, literal_nodes)
+    # What the step of a scan in the cell computes from bound data.
+    inner = _partial_scan_recipes(inner, bound, refused, speculative, readable)
     have_ids = Set(canon_id(inner.graph, v.id) for v in inner.have)
     retry_speculation = false
     recomputed = Set{Int}()
