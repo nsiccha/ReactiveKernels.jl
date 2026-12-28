@@ -32,7 +32,8 @@ end
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
     known[:asks] = _asks_for_types(k)
     # Whether an answer that depends on the kind of an array can come from what the kernel is bound to.
-    known[:asked] = get(known, :asked, false) || _found_at((ex, value) -> _asks_left(ex, value) || _names_asking(known)(ex, value), k) !== nothing
+    known[:asked] = get(known, :asked, false) || _found_at((ex, value) -> _asks_left(ex, value) || _tells_kind(ex, value) ||
+        _names_asking(known)(ex, value) || _names_telling_kind(known)(ex, value), k) !== nothing
     known[:asked] && _holds_special(k.constants) && _leave!(known, _OF_SPECIAL_DATA)
     # Whether an answer to a type can come from what the kernel makes: also a function that it calls,
     # or the kernel around, can ask.

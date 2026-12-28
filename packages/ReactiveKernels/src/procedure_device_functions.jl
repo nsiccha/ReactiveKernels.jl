@@ -587,10 +587,10 @@ _asking_method(m, level) = (asks = _AsksFor{level == 1}(); _TracedMethod{m.signa
 _own_level(m, body = _native_body(m)) = _method_left(m, body, _type_variables!(Any[], m.signature)) || any(((g, _),) -> _takes_both(g), m.read.uses) ? 2 : Int(_method_asks(m, body))
 # Whether a function has a method for an `Array` and another one that takes it too, which a plain
 # call with an array of the arena reaches in place of the first.
-function _takes_both(@nospecialize(f))
+function _takes_both(@nospecialize(f), has = _has_julias)
     f isa Function && !_ours_or_julias(_module_of(f)) || return false
     signatures = Any[m.sig for m in methods(f)]
-    any(S -> _only_julias(S) && any(O -> !_only_julias(O) && typeintersect(S, O) !== Union{}, signatures), signatures)
+    any(S -> _only_julias(S, has) && any(O -> !_only_julias(O, has) && typeintersect(S, O) !== Union{}, signatures), signatures)
 end
 _level(m, known) = maximum(g -> _level_of(g, known), _called_by(m); init = _own_level(m))
 _called_by(m) = Any[g for (g, _) in m.read.uses if g isa Function && !_ours_or_julias(_module_of(g))]
@@ -605,6 +605,17 @@ end
 _names_asking(known, level = 2) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) && _asks_by_name(ex isa Function ? ex : value(ex), known, level)
 _asks_by_name(x::Union{Tuple,NamedTuple}, known, level) = any(f -> _asks_by_name(f, known, level), x)
 _asks_by_name(@nospecialize(f), known, level) = f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f)) && _level_of(f, known) >= level
+# Whether this names a marked function that tells another kind of array from an `Array`, or that
+# calls one that does: a question only beside data of such a kind.
+_names_telling_kind(known) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) && _tells_kind_by_name(ex isa Function ? ex : value(ex), known)
+function _tells_kind_by_name(@nospecialize(f), known)
+    f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f)) || return false
+    get!(get!(() -> IdDict{Any,Bool}(), known, _tells_kind_by_name), f) do
+        any(push!(_reached(f, known, _all_methods), f)) do g
+            _takes_both(g, _has_kind) || any(m -> _found_in_code(_tells_kind, _native_body(m), m.mod, Set{Symbol}((m.names..., m.given...))) !== nothing, _all_methods(g, known))
+        end
+    end
+end
 # The mention of such a function that code for the arena has left as it was, as in `f(; x = q)` and
 # `g(f, q)`: there it runs as in Julia, on what the slot has.
 _still_asks(code, mod, own, captures, known) = _found_in_code(_names_asking(known), _without_traced(code), mod, own, captures)
@@ -662,9 +673,7 @@ _holds_question(ex) = _found_in(ex) do e
 end
 # Whether an argument is declared as an `Array`, which no array of the arena is, or as a
 # type that holds some.
-_only_julias(signature) = any(Base.unwrap_unionall(signature).parameters[2:end]) do T
-    _has_julias(T)
-end
+_only_julias(signature, has = _has_julias) = any(has, Base.unwrap_unionall(signature).parameters[2:end])
 
 # In place of `f(arguments...)`. The name may be another function's where the code runs.
 @inline _call_traced(arena, t::_TracedFunction{F}, f::F, arguments...) where {F} = t(arena, arguments...)

@@ -7,10 +7,14 @@
 
 # A type that takes an `Array` and no array of the arena, also `DenseVector`, or that holds
 # one, as a tuple. What a broadcast of tests gives is a `BitArray` in Julia.
-_has_julias(@nospecialize(T)) = T isa TypeVar ? _has_julias(T.ub) : Base.isvarargtype(T) ? _has_julias(Base.unwrapva(T)) :
+_has_julias(@nospecialize(T)) = _has_an_array(U -> U <: Union{DenseArray,BitArray}, T)
+# One of another kind of array, as `Symmetric` or `SparseMatrixCSC`, or that holds one. Where the
+# data are such, what Julia makes of them can be one.
+_has_kind(@nospecialize(T)) = _has_an_array(U -> U <: AbstractArray && !(U <: Union{DenseArray,BitArray}) && U.name !== Base.typename(AbstractArray), T)
+_has_an_array(is, @nospecialize(T)) = T isa TypeVar ? _has_an_array(is, T.ub) : Base.isvarargtype(T) ? _has_an_array(is, Base.unwrapva(T)) :
     T isa Type && T !== Union{} && any(Base.uniontypes(Base.unwrap_unionall(T))) do U
         U = Base.unwrap_unionall(U)
-        U isa DataType && (U <: Union{DenseArray,BitArray} || any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_julias(P), U.parameters))
+        U isa DataType && (is(U) || any(P -> (P isa Union{Type,TypeVar} || Base.isvarargtype(P)) && _has_an_array(is, P), U.parameters))
     end
 
 # What a name in a kernel's code stands for, as its module `mod` has it, or `nothing`.
@@ -217,9 +221,9 @@ const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 # Whether this compares the type of an array: it names a type of Julia's arrays, also within
 # another as in `Tuple{Vector{Float64},Int}`, or compares the types of two values, as
 # `typeof(x) == typeof(y)`.
-function _compares_types(ex, value)
+function _compares_types(ex, value, has = _has_julias)
     ex isa Expr || return ex isa Union{Function,QuoteNode} && _default_asks(ex isa QuoteNode ? ex.value : ex)
-    names_julias(a) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(names_julias, a.args))
+    names_julias(a) = _names_julias(a, value, has)
     type_of_a_name(a) = Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol && value(a.args[1]) === typeof
     dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
     test = ex.head === :call || dotted ? value(ex.args[1]) : nothing
@@ -228,10 +232,12 @@ function _compares_types(ex, value)
     any(names_julias, parts) || count(type_of_a_name, parts) + (test === isa && first(parts) isa Symbol) > 1
 end
 # A function within the code that is for an `Array`: Julia calls it by the type of its argument.
-_is_for_julias(ex, value) = (Meta.isexpr(ex, :->, 2) || _defines(ex)) && _declares_julias(ex.args[1], value)
-_declares_julias(a, value) = a isa Expr && (a.head === :where ? _declares_julias(a.args[1], value) || any(T -> Meta.isexpr(T, :<:, 2) && _names_julias(T.args[2], value), a.args[2:end]) :
-    a.head === :(::) ? _names_julias(a.args[end], value) || _declares_julias(a.args[1], value) : a.head in (:kw, :...) ? _declares_julias(a.args[1], value) :
-    a.head in (:call, :tuple, :parameters) && any(b -> _declares_julias(b, value), a.args))
+_is_for_julias(ex, value, has = _has_julias) = (Meta.isexpr(ex, :->, 2) || _defines(ex)) && _declares_julias(ex.args[1], value, has)
+_declares_julias(a, value, has) = a isa Expr && (a.head === :where ? _declares_julias(a.args[1], value, has) || any(T -> Meta.isexpr(T, :<:, 2) && _names_julias(T.args[2], value, has), a.args[2:end]) :
+    a.head === :(::) ? _names_julias(a.args[end], value, has) || _declares_julias(a.args[1], value, has) : a.head in (:kw, :...) ? _declares_julias(a.args[1], value, has) :
+    a.head in (:call, :tuple, :parameters) && any(b -> _declares_julias(b, value, has), a.args))
+# Whether this tells another kind of array, as a `Symmetric`, from an `Array` (`_has_kind`).
+_tells_kind(ex, value) = _compares_types(ex, value, _has_kind) || _is_for_julias(ex, value, _has_kind)
 # Whether `ex` defines a function by its name, as `f(x) = …` and `f(x)::T = …`, and `y::T = …` does not.
 _defines(ex) = Meta.isexpr(ex, (:function, :(=)), 2) && _is_signature(ex.args[1])
 _is_signature(a) = Meta.isexpr(a, (:(::), :where)) ? _is_signature(a.args[1]) : Meta.isexpr(a, :call)
@@ -245,7 +251,7 @@ function _defined_in!(names, ex)
     end
     names
 end
-_names_julias(a, value) = (T = value(a); T isa Type ? _has_julias(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(b -> _names_julias(b, value), a.args))
+_names_julias(a, value, has = _has_julias) = (T = value(a); T isa Type ? has(T) : a isa Expr && a.head in (:curly, :where, :<:) && any(b -> _names_julias(b, value, has), a.args))
 # Whether this is a function that tells a type, by its name or as a value, or takes an error.
 _tells_a_type(ex, value) = _catches(ex) || !Meta.isexpr(ex, (:call, :block)) && _answer_to(ex isa Function ? ex : value(ex)) !== nothing || _names_a_type(ex) || _gives_a_type(ex, value)
 # An unread function that gets the type of an array can compare that of another argument with it.

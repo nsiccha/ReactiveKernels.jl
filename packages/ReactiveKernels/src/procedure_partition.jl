@@ -243,7 +243,7 @@ _note_rows!(known, n) = nothing
 _note_rows!(known, b::_BlockOf) = _note_rows!(known, b.array)
 function _note_rows!(known, m::_MadeAtRow)
     if m.f isa PreparedKernel
-        own = IdDict{Any,Any}()
+        own = IdDict{Any,Any}(:asked => get(known, :asked, false))
         _DeviceKernel(m.f, own)
         _leave!(known, _found_at(_calls_unread, m.f) === nothing ? _left(own) : something(_compares(m.f), Some(_left(own))))
     end

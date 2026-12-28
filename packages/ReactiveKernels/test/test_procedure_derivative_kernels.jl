@@ -1504,9 +1504,13 @@ end
     @test Core.eval(user, :(outputs = 1)) == 1
 end
 
-# A child that asks for nothing itself and is bound to data that are no `Array`. The kernel around asks for the
-# type of its result, which is a `Symmetric` or a `Diagonal` in Julia.
+# A child that asks for nothing itself and is bound to data that are no `Array`. The kernel around
+# asks for the type of its result, which is a `Symmetric` or a `Diagonal` in Julia, by the type of an
+# `Array`, by another kind of array and by a marked function.
 const BOUND_DATA = (; symmetric = LinearAlgebra.Symmetric([2.0 1.0; 1.0 3.0]), diagonal = LinearAlgebra.Diagonal([2.0, 3.0]), plain = [2.0 1.0; 1.0 3.0])
+const OwnKind = Union{LinearAlgebra.Symmetric,LinearAlgebra.Diagonal}
+@traceable of_own_kind(x) = x isa OwnKind ? 1.0 : 0.0
+@traceable own_kind(x) = 2 * of_own_kind(x)
 @kernel half_square(x::Vector{Float64}) = begin
     lp = sum(abs2, x) / 2
 end
@@ -1516,8 +1520,13 @@ of_data(data, s) = KernelSpec(:(of_data(x::Vector{Float64}) = begin
     s = $s
 end); mod = @__MODULE__, bindings = (; data))
 for kind in keys(BOUND_DATA), (child, s) in ((:child, :(sum(x))), (:slope, :(first(half_square_slope(x)))))
-    held, around = Symbol(child, :_of_, kind), Symbol(:asks_, child, :_of_, kind)
+    held, between, around = Symbol(child, :_of_, kind), Symbol(child, :_between_, kind), Symbol(:asks_, child, :_of_, kind)
     @eval const $held = of_data(BOUND_DATA.$kind, $(QuoteNode(s)))
+    @eval @kernel $between(x::Vector{Float64}, k::Int) = begin
+        p = $held(x)
+        M = p.M
+        s = k * p.s
+    end
     @eval @kernel $around(x::Vector{Float64}) = begin
         in_loop::Float64 = begin
             total = 0.0
@@ -1529,18 +1538,37 @@ for kind in keys(BOUND_DATA), (child, s) in ((:child, :(sum(x))), (:slope, :(fir
         end
         in_function::Float64 = sum(map(i -> (p = $held(x); p.M isa Matrix ? i * p.s : -i * p.s), 1:2))
         in_arm::Float64 = x[1] > 0.0 ? ($held(x).M isa Matrix ? 1.0 : -1.0) : 0.0
+        of_a_grandchild::Float64 = sum(map(i -> (p = $between(x, i); p.M isa Matrix ? p.s : -p.s), 1:2))
+        by_its_kind::Float64 = sum(map(i -> (p = $held(x); p.M isa OwnKind ? -i * p.s : i * p.s), 1:2))
+        by_its_name::Float64 = sum(map(i -> (p = $held(x); (1.0 - own_kind(p.M)) * i * p.s), 1:2))
     end
 end
 @testset "a kernel that asks for the type of what a child of bound data gives: $kind, $child" for kind in keys(BOUND_DATA), child in (:child, :slope)
     k, x = getfield(@__MODULE__, Symbol(:asks_, child, :_of_, kind)), [1.0, 2.0]
-    for want in (:in_loop, :in_function, :in_arm)
+    for want in (:in_loop, :in_function, :in_arm, :of_a_grandchild, :by_its_kind, :by_its_name)
         value = prepare(k; want)(x)
-        @test sign(value) == (kind === :plain ? 1.0 : -1.0)
+        @test (want, sign(value)) == (want, kind === :plain ? 1.0 : -1.0)
         p = Procedure(:evaluate; inputs = [:x => V], outputs = (:out,), types = (; out = Float64), body = [Call(:out, KernelCallee(k; want), (:x,))])
         alone = prepare_nonallocating(p)
         @test (want, alone(x)) == (want, value)
         kind === :plain && @test (want, string(alone)) == (want, "SingleMethod(evaluate)")
     end
+end
+# A child with a gradient that runs with Julia's own arrays, because it asks something itself. Its
+# `Symmetric` stays one for the kernel around.
+@traceable said_by_keyword(; x) = x isa Vector ? 1.0 : 2.0
+@kernel slope_and_question(x::Vector{Float64}) = begin
+    M = LinearAlgebra.Symmetric(x * x')
+    s = said_by_keyword(; x) * first(half_square_slope(x))
+end
+@kernel asks_beside_a_question(x::Vector{Float64}) = begin
+    out::Float64 = sum(map(i -> (p = slope_and_question(x); p.M isa Matrix ? i * p.s : -i * p.s), 1:2))
+end
+@testset "a kernel that asks for the type of what a child with a question gives" begin
+    x = [1.0, 2.0]
+    p = Procedure(:evaluate; inputs = [:x => V], outputs = (:out,), types = (; out = Float64), body = [Call(:out, KernelCallee(asks_beside_a_question; want = :out), (:x,))])
+    @test prepare(asks_beside_a_question)(x) == -7.5
+    @test prepare_nonallocating(p)(x) == -7.5
 end
 
 end

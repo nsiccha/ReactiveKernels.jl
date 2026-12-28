@@ -137,17 +137,18 @@ function _known_within(around)
     end
     known
 end
-# Where the kernel around asks, it runs with Julia's own arrays if a child holds data such as a
-# `Symmetric`. The child alone would hand its results over as arrays of the slot.
-_leave_special!(around, known) =
-    _leave!(around, get(around, :asked, false) && _left(known) === _OF_SPECIAL_DATA ? _OF_SPECIAL_DATA : nothing)
+# A child that runs with Julia's own arrays hands its results over as arrays of the slot, also a
+# `Symmetric`. Where the kernel around asks for a type, that one runs with Julia's arrays as well.
+function _with_julias!(around, form)
+    get(around, :asked, false) && form isa ProceduresDevice.OnJulias && _leave!(around, form.why)
+    form
+end
 # One that asks for the type of an array gets Julia's own. The code around may write into
 # the entries of a list that another gives back.
 function _kernel_form(k::PreparedKernel, called, around)
     known = _known_within(around)
     form = _DeviceKernel(k, known)
-    _leave_special!(around, known)
-    _calls_derivative(form) && return _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known)
+    _calls_derivative(form) && return _with_julias!(around, _in_arena_or_julia(k, _ -> ProceduresDevice._with_own_results(form, true), k, known))
     if !_asks_for_types(k)
         _leave!(around, _left(known))
         return called && _left(known) === nothing ? ProceduresDevice._with_own_results(form, true) : nothing
