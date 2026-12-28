@@ -24,6 +24,12 @@ are recorded in the git history only.
 
 ## 0.2.419
 
+- **Fixed:** a plate or scan that builds an array of a shared type, as `sum(T[v, 2.0])` with
+  `T = eltype(x)`, is type stable, as the same loop in Julia is. `prepare` used to warn of it, a call
+  allocated more than it had to, `wgsl_source` refused it (in the loop of a derivative rule only since
+  0.2.416), and `sum` of such a scan stopped with `no method matching zero(::Type{Any})` for an
+  empty sequence. It holds where the type comes from `eltype`, `promote_type`, `float` and the like,
+  is a type's name, or is an input declared as `T::Type`.
 - **Fixed:** a kernel could call a function of another kernel, without an error.
   Of two kernels whose texts differ only in the generated name of a function
   (`gensym`, as macros make them), the second called the function of the first

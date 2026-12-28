@@ -159,6 +159,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_fold_lift.jl",
     "test_plate_fold_reductions.jl",
     "test_first_cell_totals.jl",
+    "test_shared_types.jl",
     "test_plate_closures.jl",
     "test_plate_cell_destructuring.jl",
     "test_nested_records.jl",
