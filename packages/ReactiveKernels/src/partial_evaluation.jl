@@ -951,13 +951,14 @@ end
 
 `inner` with each recipe whose top-level branch condition reads a live value,
 and one of whose arms holds a data-only split node, rebuilt to read those
-nodes from recipes of their own (see above). `speculative` maps each such
+nodes from recipes of their own (see above). With `blocks`, the same for a recipe
+that is a block and computes something from bound data alone (`_partial_block_recipe`). `speculative` maps each such
 node recipe's id to its key `(recipe id, arm path, node)`; nodes whose key is
 in `refused` are not split out. Returns `inner` itself when nothing changes.
 """
 function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
                                     readable, refused; bound_guards::Bool = false,
-                                    selected_arms::Bool = false)
+                                    selected_arms::Bool = false, blocks::Bool = false)
     speculative = Dict{Int,Any}()
     if selected_arms && !any(inner.recipes) do r
             r.op isa _KernelSourceOp && r.op.f isa _KernelSplit && r.op.f.literals !== nothing
@@ -982,7 +983,8 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
         elseif selected_arms
             _partial_selected_literals(r, reads, refused)
         else
-            _partial_speculate_recipe(r, reads, refused; bound_guards)
+            branch = _partial_speculate_recipe(r, reads, refused; bound_guards)
+            branch === nothing && blocks ? _partial_block_recipe(r, reads, refused) : branch
         end
         if rebuilt === nothing
             push!(recipes, r)
@@ -1012,7 +1014,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(values, value)
         end
         available = (r.inputs..., values...)
-        inputs = selected_arms ? map(i -> available[i], rebuilt.positions) : available
+        inputs = hasproperty(rebuilt, :positions) ? Tuple(available[i] for i in rebuilt.positions) : available
         root = Recipe(r.id, inputs, r.outputs, rebuilt.op, r.cost,
                       nothing, false, rebuilt.source)
         push!(recipes, root)
@@ -3304,6 +3306,12 @@ after the plate partitions its lanes. The parts apply the authored operations
 to the same operands in the same order, so values are unchanged; nothing is
 algebraically simplified or reassociated.
 
+A statement that is a block, as `let … end` with a loop or the one that a method
+becomes (`KernelSpec(procedure)`), is split in the same way at top level:
+`cholesky(S)` with a bound `S` is computed once per binding and not in every pass
+of the loop. An expression that throws stays in the block, which may not get
+there, and so does one whose value the block could write into.
+
 The cell of a `plate_cell` or `plate_partition` is specialized as its plate is:
 its data-only values are computed at every position once per binding, and the
 cell reads its own. It visits only its own positions, so an exception at any
@@ -3406,7 +3414,7 @@ end
 function _partial_speculate_bound(p::Plan, bound_values::Vector{Value}, refused)
     isempty(bound_values) && return p, Dict{Int,Any}()
     bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
-    _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused)
+    _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused; blocks = true)
 end
 
 # The refusal keys of the speculative nodes (`_partial_speculate_bound`) whose

@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.420
+
+- With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
+  a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
+  (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in
+  every pass and at every call: 100 passes with a bound 100×100 matrix took 3.0 ms and now take
+  0.3 ms, as with the matrix bound in the `KernelCallee` and as in plain Julia. Work stays in the
+  loop where the loop may write into its value, where it throws for the bound data (a loop without a pass
+  still returns), in an arm of a branch, and in a block with a macro as `@inbounds`, a generator, a
+  local function or a `try`.
+
 ## 0.2.419
 
 - `update_in_place(procedure)` writes an array in place also where the method keeps an earlier value
