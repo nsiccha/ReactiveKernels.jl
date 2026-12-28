@@ -171,7 +171,7 @@ function _row_generator(r, ex, params, types)
     (; op = _DistinctRows{:values}(), args = (x,), slot, producer = r, stack = nothing)
 end
 
-function _row_producer(p, r, types)
+function _row_producer(p::Plan, r::Recipe, types)
     length(r.outputs) == 1 && !r.effectful || return nothing
     source = _cell_source(r; branches = true)
     source === nothing && return nothing
@@ -200,14 +200,17 @@ function _row_producer(p, r, types)
     plate = get(p.producer, canon_id(p.graph, rows.id), nothing)
     plate === nothing && return nothing
     plate.op isa _AuthoredPlateOp && !plate.effectful && length(plate.outputs) == 1 || return nothing
-    inner = plate_body(plate)
+    inner = plate_body(plate)::Plan
     atomic = _plate_atomic(plate.op)::Tuple{Vararg{Int}}
     slots = [i for i in eachindex(plate.inputs) if !(i in atomic)]
     length(slots) == 1 && length(inner.have) == length(plate.inputs) || return nothing
     slot = only(slots)
     domain = plate.inputs[slot]
     _bound_shape_type(types, domain) <: Union{UnitRange{Int},Base.OneTo{Int},Vector{Int}} || return nothing
-    outer = Dict(canon_id(inner.graph, inner.have[i].id) => plate.inputs[i] for i in atomic)
+    outer = Dict{ValueId,Value}()
+    for i in atomic
+        outer[canon_id(inner.graph, inner.have[i].id)] = plate.inputs[i]
+    end
     keys = Value[]
     _row_reads!(keys, inner, canon_id(inner.graph, inner.have[slot].id), outer, types) || return nothing
     isempty(keys) && return nothing
@@ -265,7 +268,7 @@ end
 # Its argument checks belong to that invocation, even after the caller
 # stops reading the full matrix. Retain them on the new table with the
 # original arguments. Do not look through conversions or move live checks.
-function _row_definition(p, id, fixed, held, data, ctx)
+function _row_definition(p::Plan, id::ValueId, fixed::Set{ValueId}, held::Set{ValueId}, data::Set{ValueId}, ctx)
     checks = InputCheck[]
     while !(id in fixed || id in held)
         r = get(p.producer, id, nothing)

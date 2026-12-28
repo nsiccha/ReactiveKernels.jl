@@ -1511,6 +1511,8 @@ const BOUND_DATA = (; symmetric = LinearAlgebra.Symmetric([2.0 1.0; 1.0 3.0]), d
 const OwnKind = Union{LinearAlgebra.Symmetric,LinearAlgebra.Diagonal}
 @traceable of_own_kind(x) = x isa OwnKind ? 1.0 : 0.0
 @traceable own_kind(x) = 2 * of_own_kind(x)
+const KINDS = (own_kind,)
+@kernel kind_by_default(M; kind = M isa OwnKind ? 2.0 : 0.0) = begin; out = 1.0 * kind; end
 @kernel half_square(x::Vector{Float64}) = begin
     lp = sum(abs2, x) / 2
 end
@@ -1523,9 +1525,8 @@ for kind in keys(BOUND_DATA), (child, s) in ((:child, :(sum(x))), (:slope, :(fir
     held, between, around = Symbol(child, :_of_, kind), Symbol(child, :_between_, kind), Symbol(:asks_, child, :_of_, kind)
     @eval const $held = of_data(BOUND_DATA.$kind, $(QuoteNode(s)))
     @eval @kernel $between(x::Vector{Float64}, k::Int) = begin
-        p = $held(x)
-        M = p.M
-        s = k * p.s
+        M = k > 0 ? $held(x).M : 2 * $held(x).M
+        s = k > 0 ? k * $held(x).s : 0.0
     end
     @eval @kernel $around(x::Vector{Float64}) = begin
         in_loop::Float64 = begin
@@ -1540,12 +1541,14 @@ for kind in keys(BOUND_DATA), (child, s) in ((:child, :(sum(x))), (:slope, :(fir
         in_arm::Float64 = x[1] > 0.0 ? ($held(x).M isa Matrix ? 1.0 : -1.0) : 0.0
         of_a_grandchild::Float64 = sum(map(i -> (p = $between(x, i); p.M isa Matrix ? p.s : -p.s), 1:2))
         by_its_kind::Float64 = sum(map(i -> (p = $held(x); p.M isa OwnKind ? -i * p.s : i * p.s), 1:2))
-        by_its_name::Float64 = sum(map(i -> (p = $held(x); (1.0 - own_kind(p.M)) * i * p.s), 1:2))
+        by_a_name::Float64 = sum(map(i -> (p = $held(x); (1.0 - own_kind(p.M)) * i * p.s), 1:2))
+        by_a_tuple::Float64 = sum(map(i -> (p = $held(x); (1.0 - KINDS[1](p.M)) * i * p.s), 1:2))
+        by_a_default::Float64 = sum(map(i -> (p = $held(x); (1.0 - kind_by_default(p.M)) * i * p.s), 1:2))
     end
 end
 @testset "a kernel that asks for the type of what a child of bound data gives: $kind, $child" for kind in keys(BOUND_DATA), child in (:child, :slope)
     k, x = getfield(@__MODULE__, Symbol(:asks_, child, :_of_, kind)), [1.0, 2.0]
-    for want in (:in_loop, :in_function, :in_arm, :of_a_grandchild, :by_its_kind, :by_its_name)
+    for want in (:in_loop, :in_function, :in_arm, :of_a_grandchild, :by_its_kind, :by_a_name, :by_a_tuple, :by_a_default)
         value = prepare(k; want)(x)
         @test (want, sign(value)) == (want, kind === :plain ? 1.0 : -1.0)
         p = Procedure(:evaluate; inputs = [:x => V], outputs = (:out,), types = (; out = Float64), body = [Call(:out, KernelCallee(k; want), (:x,))])

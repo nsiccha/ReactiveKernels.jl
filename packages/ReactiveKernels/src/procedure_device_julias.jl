@@ -9,8 +9,9 @@
 # one, as a tuple. What a broadcast of tests gives is a `BitArray` in Julia.
 _has_julias(@nospecialize(T)) = _has_an_array(U -> U <: Union{DenseArray,BitArray}, T)
 # One of another kind of array, as `Symmetric` or `SparseMatrixCSC`, or that holds one. Where the
-# data are such, what Julia makes of them can be one.
-_has_kind(@nospecialize(T)) = _has_an_array(U -> U <: AbstractArray && !(U <: Union{DenseArray,BitArray}) && U.name !== Base.typename(AbstractArray), T)
+# data are such, what Julia makes of them can be one. A range and a view are the same in a slot.
+_has_kind(@nospecialize(T)) = _has_an_array(U -> U <: AbstractArray && U.name !== Base.typename(AbstractArray) &&
+    !(U <: Union{DenseArray,BitArray,AbstractRange,SubArray,Base.ReshapedArray,PermutedDimsArray}), T)
 _has_an_array(is, @nospecialize(T)) = T isa TypeVar ? _has_an_array(is, T.ub) : Base.isvarargtype(T) ? _has_an_array(is, Base.unwrapva(T)) :
     T isa Type && T !== Union{} && any(Base.uniontypes(Base.unwrap_unionall(T))) do U
         U = Base.unwrap_unionall(U)
@@ -222,7 +223,7 @@ const _TYPE_TESTS = (isa, ==, ===, !=, !==, <:, >:)
 # another as in `Tuple{Vector{Float64},Int}`, or compares the types of two values, as
 # `typeof(x) == typeof(y)`.
 function _compares_types(ex, value, has = _has_julias)
-    ex isa Expr || return ex isa Union{Function,QuoteNode} && _default_asks(ex isa QuoteNode ? ex.value : ex)
+    ex isa Expr || return ex isa Union{Function,QuoteNode} && _default_asks(ex isa QuoteNode ? ex.value : ex, nothing, has)
     names_julias(a) = _names_julias(a, value, has)
     type_of_a_name(a) = Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol && value(a.args[1]) === typeof
     dotted = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
@@ -297,11 +298,11 @@ end
 # The default of an argument, as in `k(x; T = typeof(x))`, is a function without a source, which
 # runs on what the call was given. What Julia made of it says what it calls.
 _is_a_default(@nospecialize(f)) = f isa Function && startswith(String(nameof(f)), "#") && !_ours_or_julias(_module_of(f))
-function _default_asks(@nospecialize(f), known = nothing)
+function _default_asks(@nospecialize(f), known = nothing, has = _has_julias)
     _is_a_default(f) || return false
     named = _named_in_default(f)
     _any_of(x -> _is_firm(x) || x === sizeof || known !== nothing && _asks_by_name(x, known, 2), named) ||
-        _any_of(x -> _any_of(g -> g === x, (isa, eltype, Base.valtype, Base.keytype)), named) && _any_of(x -> x isa Type && _has_julias(x), named)
+        _any_of(x -> _any_of(g -> g === x, (isa, eltype, Base.valtype, Base.keytype)), named) && _any_of(x -> x isa Type && has(x), named)
 end
 function _named_in_default(@nospecialize(f))
     named = Any[]

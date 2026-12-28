@@ -608,6 +608,7 @@ _asks_by_name(@nospecialize(f), known, level) = f isa Function && !(f isa _Fill)
 # Whether this names a marked function that tells another kind of array from an `Array`, or that
 # calls one that does: a question only beside data of such a kind.
 _names_telling_kind(known) = (ex, value) -> !Meta.isexpr(ex, (:call, :block)) && _tells_kind_by_name(ex isa Function ? ex : value(ex), known)
+_tells_kind_by_name(x::Union{Tuple,NamedTuple}, known) = any(f -> _tells_kind_by_name(f, known), x)
 function _tells_kind_by_name(@nospecialize(f), known)
     f isa Function && !(f isa _Fill) && !_ours_or_julias(_module_of(f)) || return false
     get!(get!(() -> IdDict{Any,Bool}(), known, _tells_kind_by_name), f) do
