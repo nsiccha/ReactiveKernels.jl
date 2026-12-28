@@ -235,10 +235,16 @@ end
 # Julia's `DimensionMismatch` for unequal shapes. `_PlateFirstCell{T}` holds
 # the place of a concrete `T`, and an empty plate's total is then Julia's sum
 # of no `T` values, `zero(T)`, which fails exactly as `sum(T[])` does.
+# Where the cells' type is not known before the call, adding them one by one
+# need not give their `sum`, which widens small integers, starts with the first
+# two cells and splits more than 1,024 of them into halves. That matters for cells
+# of several types. So `_PlateCells` keeps the cells, and Julia's `sum` adds them
+# after the loop. It costs an array of the cells, on a path without concrete
+# types; a declared cell type avoids it.
 # A non-numeric abstract `T` (usually `Any`, which Julia's inference can produce
 # for a cell that calls a nested prepared kernel; see `_declare_typed_output!`)
-# says nothing about the cells, so `_PlateTotalSeed` holds the place instead.
-# An empty plate still needs a zero without any cell: that seed carries the
+# says nothing about the cells, not even for an empty plate, which still needs
+# a zero without any cell: its `_PlateCells` carries the
 # fallback element type `F` (the axis marker's element type, or a scan
 # consumer's output type), whose zero the total then takes, and a non-numeric
 # `F` asks for the cell type to be declared. The fallback is passed as the
@@ -246,27 +252,45 @@ end
 # non-concrete `T`: an unconditional `eltype(marker)` in the lowered code is a
 # runtime call under native Enzyme when the marker is not an array (Julia 1.12
 # fails to compile it).
-struct _PlateTotalSeed{F} end
 struct _PlateFirstCell{T} end
+struct _PlateCells{T,F}
+    cells::Vector{T}
+end
 
 @inline _plate_fallback_eltype(::Type{F}) where {F} = F
 @inline _plate_fallback_eltype(marker) = eltype(marker)
 
-@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} = Base.reduce_empty(Base.add_sum, T)
+@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} =
+    _sum_starts_at_zero(T) ? Base.reduce_empty(Base.add_sum, T) : _PlateCells{T,T}(T[])
 @inline _plate_total_seed(::Type{T}, fallback) where {T} = isconcretetype(T) ?
-    _PlateFirstCell{T}() : _PlateTotalSeed{_plate_fallback_eltype(fallback)}()
+    _PlateFirstCell{T}() : _PlateCells{T,_plate_fallback_eltype(fallback)}(T[])
+
+# Whether additions to a zero give the `sum` of cells of the number type `T`. A
+# union has such a zero where all its types are small signed or all small unsigned
+# integers, which `sum` widens alike, and where it has `Int` and types that an
+# `Int` 0 leaves as they are, such as `Float64`. `Bool` or the small signed
+# integers may be with them, not both: `true + Int8(1)` is an `Int8`.
+@inline _sum_starts_at_zero(::Type{T}) where {T} = T <: Number && (isconcretetype(T) ||
+    T <: Union{Int8,Int16,Int32} || T <: Union{UInt8,UInt16,UInt32} ||
+    T isa Union && Int <: T && (_int_zero_is_neutral(T, Bool) ||
+                                _int_zero_is_neutral(T, Union{Int8,Int16,Int32})))
+@inline _int_zero_is_neutral(@nospecialize(T), @nospecialize(Small)) =
+    T isa Union ? _int_zero_is_neutral(T.a, Small) && _int_zero_is_neutral(T.b, Small) :
+    T === Int || T <: Small || isconcretetype(T) && promote_type(Int, T) === T
 
 @inline _plate_total_add(total, cell) = total + cell
-@inline _plate_total_add(::Union{_PlateTotalSeed,_PlateFirstCell}, cell) = cell
+@inline _plate_total_add(::_PlateFirstCell, cell) = cell
+@inline _plate_total_add(total::_PlateCells, cell) = (push!(total.cells, cell); total)
 
 @inline _plate_total_value(total) = total
-@inline _plate_total_value(::_PlateTotalSeed{F}) where {F} = _plate_empty_total(F)
 @inline _plate_total_value(::_PlateFirstCell{T}) where {T} = zero(T)
+@inline _plate_total_value(total::_PlateCells{T,F}) where {T,F} =
+    isempty(total.cells) ? _plate_empty_total(F) : sum(total.cells)
 
 # The partial total of one index run (`index_runs.jl`) starts as the plate
 # total does: at the numeric total's zero, or from the run's first cell.
 @inline _plate_run_seed(total) = zero(total)
-@inline _plate_run_seed(total::Union{_PlateTotalSeed,_PlateFirstCell}) = total
+@inline _plate_run_seed(total::_PlateFirstCell) = total
 @inline _plate_run_seed(total::AbstractArray) = _PlateFirstCell{typeof(total)}()
 
 _plate_empty_total(::Type{F}) where {F<:Number} = zero(F)
@@ -1392,8 +1416,9 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
             push!(block.args, :($plate_eltype = $cell_type))
         end
         # Without the peel the total starts at its zero, as the empty arm's
-        # does; a cell type that is not a number may have none.
-        push!(unpeeled_conditions, :($plate_eltype <: $(Number)))
+        # does; any other needs the peel.
+        push!(unpeeled_conditions,
+              :($(GlobalRef(@__MODULE__, :_sum_starts_at_zero))($plate_eltype)))
         if pointwise_lhs !== nothing
             buffer_type = something(pointwise_type, plate_eltype)
             allocation = :($(GlobalRef(@__MODULE__, :_scan_similar_output))($xs, $buffer_type))
@@ -1411,7 +1436,10 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
             $(GlobalRef(@__MODULE__, :_plate_total_add))($total_seed, $cell_output)))
         push!(empty_output.args, :($total_lhs =
             $(GlobalRef(@__MODULE__, :_plate_total_value))($total_seed)))
-        push!(loop_output.args, :($total_lhs = $total_lhs + $cell_output))
+        push!(loop_output.args, :($total_lhs =
+            $(GlobalRef(@__MODULE__, :_plate_total_add))($total_lhs, $cell_output)))
+        push!(final_output.args, :($total_lhs =
+            $(GlobalRef(@__MODULE__, :_plate_total_value))($total_lhs)))
     end
     terminal_init = Expr(:block)
     if terminals !== nothing
@@ -7294,8 +7322,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     accumulator = total_lhs === nothing ? nothing : gensym(:plate_total)
     if accumulator !== nothing
         # `zero(T)` for the inferred concrete `T` — never a `zero(Int)` seed
-        # against `Float64` cells. Without a concrete or numeric `T`, the first
-        # cell starts the total, and only an empty plate falls back to
+        # against `Float64` cells. Without such a `T` the total keeps its cells
+        # for Julia's `sum`, and only an empty plate falls back to
         # `zero(eltype(marker))`.
         seed = Expr(:call, GlobalRef(@__MODULE__, :_plate_total_seed),
                     plate_eltype, marker)
