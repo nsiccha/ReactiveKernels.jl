@@ -38,7 +38,8 @@
 # its narrowed array, `_rw_drop_stale!`), and sums, differences and products
 # of those and of gathers from them (an inline linear predictor such as
 # `a .+ g[pos]`, computed again there). A write in place that another name for
-# the array may see ends every definition made before it (`stable_writes.jl`).
+# the array may see ends every definition made before it but those of numbers
+# (`stable_writes.jl`).
 # A matched composition becomes a call of one of the `_rk_*_of` helpers below,
 # whose methods decide by dispatch: the stable form for `Real` operands, the
 # literal composition for every other type (a matrix exponential, a custom
@@ -1052,11 +1053,12 @@ struct _RwScope
     defs::Dict{Symbol,Any}
     readers::Dict{Symbol,_RwReaders}
     saved::Vector{Tuple{Symbol,Any}}
+    before_write::Base.RefValue{Bool}   # whether `defs` has ever held a `_RwBeforeWrite`
     # nothing undoes a push, a list undoes its removal.
     edges::Vector{Tuple{Symbol,Union{Nothing,_RwReaders}}}
 end
 _RwScope() = _RwScope(_RwWrites(), Dict{Symbol,Any}(), Dict{Symbol,_RwReaders}(),
-                      Tuple{Symbol,Any}[], Tuple{Symbol,Union{Nothing,_RwReaders}}[])
+                      Tuple{Symbol,Any}[], Ref(false), Tuple{Symbol,Union{Nothing,_RwReaders}}[])
 
 _rw_mark(scope) = (length(scope.saved), length(scope.edges))
 function _rw_restore!(scope, (bindings, edges))
@@ -1110,24 +1112,27 @@ function _rw_invalidate!(scope, name)
     list === nothing && return
     push!(scope.edges, (name, list))
     for (reader, value) in list
-        get(scope.defs, reader, _RwAbsent()) === value && _rw_set!(scope, reader, _RwOuter())
+        now = get(scope.defs, reader, _RwAbsent())
+        (now isa _RwBeforeWrite ? now.value : now) === value && _rw_set!(scope, reader, _RwOuter())
     end
 end
 
 function _rw_drop_stale!(scope, ctx, assigned)
     since = _rw_since(scope.writes, assigned)
     since == typemax(Int) || _rw_drop_definitions!(scope, since)
-    (since == 0 || isempty(scope.readers)) && return
+    isempty(scope.readers) && return
     for name in assigned
         get(ctx.counts, name, 0) >= 2 && _rw_invalidate!(scope, name)
     end
 end
 
-# The names stay readable, and none that got its value since that place is read
-# through its definition. The index of a plate has none.
-function _rw_drop_definitions!(scope, since::Int = 0)
+# The names stay readable, and one that got its value since that place is read
+# through its definition only where that is of numbers. The index of a plate has none.
+function _rw_drop_definitions!(scope, since::Int = 0; numbers::Bool = true)
+    scope.before_write[] |= numbers
     for (name, value) in scope.defs
-        value === nothing || value isa _RwOuter || _rw_made_before(scope.writes, name, since) || _rw_set!(scope, name, _RwOuter())
+        value === nothing || value isa _RwOuter || numbers && value isa _RwBeforeWrite ||
+            _rw_made_before(scope.writes, name, since) || _rw_set!(scope, name, numbers ? _RwBeforeWrite(value) : _RwOuter())
     end
 end
 
@@ -2214,7 +2219,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
         empty!(ctx.loops)
         push!(ctx.loops, _rw_barrier())
         mark = _rw_mark(scope)
-        _rw_drop_definitions!(scope)
+        _rw_drop_definitions!(scope; numbers = false)
         result = Expr(:(=), ex.args[1], _rw_expr(ex.args[2], ctx, scope))
         _rw_restore!(scope, mark)
         empty!(ctx.loops)
@@ -2240,20 +2245,22 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
     Expr(head, Any[_rw_expr(a, ctx, scope) for a in ex.args]...)
 end
 function _rw_call_expr(ex::Expr, ctx::_RwContext, scope::_RwScope)
+    arms = _rw_number_arms(ex, ctx, scope)
     env = scope.defs
     arm = _rw_arm_view(ctx, ex.args[1], Any[ex.args[2:end]...], env)
-    rewritten = arm !== nothing ? _rw_resolve_view_rule(arm, ctx, env) :
-                _callable_slot(ex.args[1]) === nothing ? _rw_rules(ex, ctx, env) :
-                _rw_table_rules(ex, ctx, env)
+    rewritten = _rw_applied_rule(ex, arm, ctx, env)
     if rewritten !== nothing
-        rewritten.head === :call || return _rw_expr(rewritten, ctx, scope)
+        rewritten.head === :call || return _rw_with_arms(arms, _rw_expr(rewritten, ctx, scope))
         ex = rewritten
     elseif arm === nothing
         unrounded = _rw_unrounded(ex, ctx, scope)
-        unrounded === nothing || return unrounded
+        unrounded === nothing || return _rw_with_arms(arms, unrounded)
     end
-    return Expr(ex.head, ex.args[1], Any[_rw_expr(a, ctx, scope) for a in ex.args[2:end]]...)
+    _rw_with_arms(arms, Expr(ex.head, ex.args[1], Any[_rw_expr(a, ctx, scope) for a in ex.args[2:end]]...))
 end
+_rw_applied_rule(ex::Expr, arm, ctx::_RwContext, env) =
+    arm !== nothing ? _rw_resolve_view_rule(arm, ctx, env) :
+    _callable_slot(ex.args[1]) === nothing ? _rw_rules(ex, ctx, env) : _rw_table_rules(ex, ctx, env)
 
 # An inlined source binds its parameters to names (`let x = v; log(x) end`): a
 # parameter bound to a local that can round stands for that local.
@@ -2276,8 +2283,7 @@ function _rw_unrounded(ex::Expr, ctx::_RwContext, scope::_RwScope)
     for (name, d) in held
         env[name] = d.rhs
     end
-    rewritten = _callable_slot(ex.args[1]) === nothing ? _rw_rules(ex, ctx, env) :
-        _rw_table_rules(ex, ctx, env)
+    rewritten = _rw_applied_rule(ex, nothing, ctx, env)
     for (name, d) in held
         env[name] = d
     end
@@ -2300,6 +2306,132 @@ function _rw_rounding_operands!(locals, ex, env, seen::Set{Symbol})
         foreach(a -> _rw_rounding_operands!(locals, a, env, seen), ex.args)
     end
     locals
+end
+
+# The forms of the call `ex` that rest on definitions made before a write which
+# another name may see (`_RwBeforeWrite`), each with the test that these are of
+# numbers. As above, the tests are on types, so one form is left when the program
+# is compiled. The first is the form that all of the definitions give. Others leave
+# out one that it needs, which may be of an array: `log(exp(a) + sum(x))`.
+function _rw_number_arms(ex::Expr, ctx::_RwContext, scope::_RwScope)
+    env = scope.defs
+    arms = Tuple{Any,Any}[]
+    scope.before_write[] || return arms
+    names = _rw_before_write!(Symbol[], ex, env, Set{Symbol}())
+    _any_of(name -> env[name] isa _RwBeforeWrite, names) || return arms
+    tests = Dict{Symbol,Vector{Any}}()
+    filter!(name -> (test = _rw_number_tests(name, ctx, env)) !== nothing && (tests[name] = test; true), names)
+    # Nothing in an arm moves before the loop around it (as in `_rw_expr`).
+    loops = copy(ctx.loops)
+    empty!(ctx.loops)
+    isempty(loops) || push!(ctx.loops, _rw_barrier())
+    count = ctx.reads[]
+    function form(few)
+        ctx.reads[] = count
+        held = Any[env[name] for name in few]
+        foreach(name -> env[name] = _rw_before(env[name]), few)
+        arm = _rw_arm_view(ctx, ex.args[1], Any[ex.args[2:end]...], env)
+        result = _rw_applied_rule(ex, arm, ctx, env)
+        foreach((name, d) -> env[name] = d, few, held)
+        result
+    end
+    written = form(Symbol[])
+    # Of `from`, the definitions that its form needs, or `nothing` for the call as written.
+    function needed(from)
+        whole = form(from)
+        (whole === nothing || whole == written) && return nothing
+        few, size = from, length(from)
+        while size > 0
+            for part in collect(Iterators.partition(few, size))
+                less = setdiff(few, part)
+                form(less) == whole && (few = less)
+            end
+            size = size == 1 ? 0 : cld(size, 2)
+        end
+        few
+    end
+    sets = Vector{Symbol}[]
+    best = needed(names)
+    best === nothing || push!(sets, best)
+    for name in (best === nothing ? names : best)
+        few = needed(filter(!=(name), names))
+        few === nothing || few in sets || push!(sets, few)
+    end
+    for few in sets
+        rewritten = form(few)
+        test = foldr((a, b) -> Expr(:&&, a, b), unique!(reduce(vcat, [tests[name] for name in few])))
+        push!(arms, (test, _rw_expr(rewritten, ctx, scope)))
+    end
+    empty!(ctx.loops)
+    append!(ctx.loops, loops)
+    arms
+end
+_rw_with_arms(arms, written) = foldr(((test, form), other) -> Expr(:if, test, form, other), arms; init = written)
+_rw_before(d::_RwBeforeWrite) = _rw_before(d.value)
+_rw_before(d) = d isa _RwRounding ? d.rhs : d
+# The names of such definitions that `ex` reads, itself or through a definition,
+# and of the typed locals among them (`_RwRounding`), which take a test as well.
+function _rw_before_write!(names, ex, env, seen::Set{Symbol})
+    if ex isa Symbol
+        ex in seen && return names
+        push!(seen, ex)
+        d = get(env, ex, nothing)
+        d isa Union{_RwBeforeWrite,_RwRounding} && push!(names, ex)
+        _rw_before_write!(names, _rw_before(d), env, seen)
+    elseif ex isa Expr && !(ex.head in _RW_OPAQUE)
+        foreach(a -> _rw_before_write!(names, a, env, seen), ex.args)
+    end
+    names
+end
+# What says that `name` and all that its definition reads are numbers, and that a
+# typed local left its value as it was (`_RwRounding`), or `nothing` where that
+# cannot be asked.
+function _rw_number_tests(name::Symbol, ctx, env)
+    d = env[name]
+    of(x, T) = Expr(:call, GlobalRef(Core, :(<:)), Expr(:call, GlobalRef(Core, :typeof), x), T)
+    names = Symbol[name]
+    d isa _RwRounding && return Any[of(d.raw, d.type)]
+    _rw_reads_names!(names, _rw_before(d), Symbol[], ctx, env) || return nothing
+    tests = Any[of(x, GlobalRef(Core, :Number)) for x in unique!(names)]
+    d.value isa _RwRounding && push!(tests, of(d.value.raw, d.value.type))
+    tests
+end
+# Puts the names of the body that `x` reads into `names`, but for those that it
+# binds itself, and gives `false` for what is no call of known functions.
+function _rw_reads_names!(names, x, bound::Vector{Symbol}, ctx, env)
+    (x isa Number || x isa LineNumberNode) && return true
+    if x isa Symbol
+        x in bound && return true
+        haskey(env, x) || x in ctx.params || return _rw_resolve(x, @__MODULE__) isa Number
+        push!(names, x)
+        return true
+    end
+    x isa GlobalRef && return _rw_resolve(x, @__MODULE__) isa Number
+    x isa Expr || return false
+    if x.head === :let && length(x.args) == 2
+        bindings = Meta.isexpr(x.args[1], :block) ? x.args[1].args : Any[x.args[1]]
+        inside = copy(bound)
+        return _all_of(b -> _rw_binds_read!(names, b, inside, ctx, env), bindings) &&
+            _rw_reads_names!(names, x.args[2], inside, ctx, env)
+    elseif x.head === :block
+        inside = copy(bound)
+        return _all_of(a -> Meta.isexpr(a, :(=)) ? _rw_binds_read!(names, a, inside, ctx, env) :
+            _rw_reads_names!(names, a, inside, ctx, env), x.args)
+    end
+    x.head === :call || return false
+    f, operands = x.args[1], @view x.args[2:end]
+    if _rw_is_broadcasted(_rw_resolve(f, @__MODULE__)) && !isempty(operands)
+        f, operands = operands[1], @view operands[2:end]
+    end
+    local_name = f isa Symbol && (f in bound || haskey(env, f) || f in ctx.params || haskey(ctx.counts, f))
+    !local_name && (_callable_slot(f) !== nothing || _rw_resolve(f, @__MODULE__) !== nothing) &&
+        _all_of(a -> _rw_reads_names!(names, a, bound, ctx, env), operands)
+end
+function _rw_binds_read!(names, b, bound::Vector{Symbol}, ctx, env)
+    b isa LineNumberNode && return true
+    Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol && _rw_reads_names!(names, b.args[2], bound, ctx, env) || return false
+    push!(bound, b.args[1])
+    true
 end
 
 # The programs of a call ahead of a plate's loop (`_plate_first_cell_call`)

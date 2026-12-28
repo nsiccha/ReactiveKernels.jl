@@ -392,7 +392,7 @@ writes_first!(add_at!, add_if!, add_all!, column_dots!)
 Tell the core that these functions of the package write no argument and give a number: neither an
 argument nor an array that a name reaches. An array of such numbers is new. Without the record the
 core takes `of_kind.(x, c)` for one that may have a second name, and a write into it ends the stable
-forms of all that was computed before. It is a promise of every method, as above.
+forms of all arrays that were computed before. It is a promise of every method, as above.
 """
 gives_number!(functions...) = foreach(f -> record_what_is_written(f, (:like, Expr(:..., :read)), 0), functions)
 gives_number!(of_kind)

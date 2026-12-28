@@ -2,9 +2,9 @@
 
 ## 0.1.6
 
-- For ReactiveKernels 0.2.414, which no longer uses a value's protected form after a write that another name may see: the package now
-  tells it that `of_kind` gives a number. A gradient that adds slopes into an array it has just made of such numbers so keeps its protected
-  division by a scale. Without that a slope could be `NaN` at a scale such as `exp(-800)`. Nothing changes with an older ReactiveKernels.
+- For the version of ReactiveKernels that no longer uses the protected form of an array after a write that another name may see: the
+  package now tells the core that `of_kind` gives a number. So a gradient that adds slopes into an array it has just made of such numbers
+  keeps its protected division by an array of scales, `a ./ exp.(log_sigma)`. Without that a slope could be `NaN` at `exp(-800)`.
 
 ## 0.1.4
 

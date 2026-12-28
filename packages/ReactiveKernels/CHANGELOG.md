@@ -34,13 +34,14 @@ are recorded in the git history only.
   `let` binds and its body changes. It held as well where a call gave the array itself: `identity.(Ref(x))`,
   or a `sort` or `vcat` that a package defines so for its own array type. Each now has Julia's value.
   `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
-  After such a write, and in a loop that holds one, a value is computed as written, unless it was made before
-  the array that is written, as most values are that the loops of a generated gradient read. Where it is
-  computed as written, that can cost a finite number: with `a = q[1] - 800; e = exp(a); y = copy(q); y[1] = 3`,
-  `log(e)` was `a` and is `-Inf` now, as in Julia. The same with `y = zeros(2)` stays `a`: that array is surely
-  new, and `copy(q)` of an input is not.
-  Update ReactiveKernelsDerivatives to 0.1.6 with this version. With an older one some generated gradients
-  lose their protected division by a scale, and a slope can be `NaN` at a scale such as `exp(-800)`.
+  After such a write a form that reads only numbers is still used: with `a = q[1] - 800; e = exp(a); y = f(q);
+  y[1] = 3`, `log(e)` is `a` whatever `f` does. A form that reads an array is not, unless the array that is
+  written is surely new, such as `zeros(2)`, or was made later. This can cost a finite number: with
+  `x = 2 .* q; e = exp.(x); y = f(x); y[1] = 3` and an `f` that copies, `log.(e)` was `x` and is `-Inf` now
+  where `exp` gives 0, as in Julia. Whether `f` copies or gives `x` itself back is not known before the run.
+  Update ReactiveKernelsDerivatives too: its next version tells this one of a function that gives numbers.
+  With an older one, a generated gradient that divides by an array of scales can lose the protected division,
+  and a slope can be `NaN` at a scale such as `exp(-800)`.
   A write by a function without `!` in its name is still not seen: such a function
   [must not write](../../docs/src/inputs.md) into its arguments.
 

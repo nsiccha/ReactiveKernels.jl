@@ -78,6 +78,12 @@ end
     r = a ./ exp(log_sigma)
     lp::Float64 = -sum(abs2, r) / 2 - length(a) * log_sigma - sum(abs2, y .- a[group]) / 2
 end
+@kernel grouped_scales(q::Vector{Float64}, group::Vector{Int}, y::Vector{Float64}) = begin
+    a = view(q, 1:2)
+    log_sigma = view(q, 3:4)
+    r = a ./ exp.(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - sum(log_sigma) - sum(abs2, y .- a[group]) / 2
+end
 const FORMS = [
     # Its name, the call of one number, the value, the slope, and where they are looked at.
     (:log1p_not, x -> :(log1p(-logistic($x))), x -> -log(1 + exp(x)), x -> -1 / (1 + exp(-x)), :far),
@@ -477,6 +483,10 @@ end
         value, slopes = k(gradient)([0.0, 0.0, -800.0], [1, 2, 1], [1.0, 2.0, 3.0])
         @test value ≈ 1600 - 14 / 2
         @test slopes ≈ [4.0, 2.0, -2.0]
+        gradient = gradient_kernel(Stable.grouped_scales; active = :q)
+        value, slopes = k(gradient)([0.0, 0.0, -800.0, -800.0], [1, 2, 1], [1.0, 2.0, 3.0])
+        @test value ≈ 1600 - 14 / 2
+        @test slopes ≈ [4.0, 2.0, -1.0, -1.0]
     end
 end
 

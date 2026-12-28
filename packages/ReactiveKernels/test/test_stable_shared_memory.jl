@@ -226,7 +226,7 @@ add!(out, x) = (out .+= x; out)
 hold!(out, x) = (out[1] = x; out)
 add_to_second!(x, out) = (out .+= x; out)
 fill_and_take!(out, x) = (out .= 3.0; x)
-number_like(like, value) = convert(typeof(like), value)
+number_like(like::T, value) where {T<:Number} = convert(T, value)::T
 first_given(x, y) = x
 for (f, parameters) in ((add!, (:out, Expr(:..., :read))), (hold!, (:out, Expr(:..., :read))),
                         (add_to_second!, (:first, :out, Expr(:..., :read))))
@@ -632,6 +632,63 @@ end
         :(for i in 2:3; m = step_of(mu[i - 1], phi); mu[i] = m; end), :(log(phi) + 0 * mu[3]))
     @test _value(:(q -> $(deepcopy(body)))) == -Inf
     @test _value(_rewritten(deepcopy(body))) == -799.5
+end
+
+# No write into an array changes a number, so a form that reads only numbers stays
+# after a write that another name may see. The program asks the types which it is.
+given(x) = x
+pick(x, c) = c > 0 ? copy(x) : x
+const NUMBERS = [
+    "after a write into what a function gives" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0),
+        :(log(e))), [-800.0, 1.0], -800.0),
+    "after a write into a copy of a parameter" => (_block(:(a = q[1]), :(e = exp(a)), :(y = copy(q)), :(y[1] = 3.0),
+        :(log(e))), [-800.0, 1.0], -800.0),
+    "a division of an array" => (_block(:(a = q[1]), :(s = exp(a)), :(x = 0.0 .* q), :(y = given(q)), :(y[1] = 3.0),
+        :(sum(x ./ s))), [-800.0, 1.0], 0.0),
+    "through two definitions" => (_block(:(a = q[1]), :(e = exp(a)), :(c = 1.0 + e), :(y = given(q)), :(y[1] = 3.0),
+        :(log(c))), [800.0, 1.0], 800.0),
+    "through three, whose operands are entries" => (_block(:(a = q[1]), :(b = q[2]), :(e = exp(a)), :(h = exp(b)), :(c = e + h),
+        :(y = given(q)), :(y[1] = 3.0), :(log(c))), [800.0, 799.0], 800 + log1p(exp(-1))),
+    "through one made after the write" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0), :(c = 1.0 + e),
+        :(log(c))), [800.0, 1.0], 800.0),
+    "in a loop that writes" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(t = 0.0),
+        :(for i in 1:2; y[i] = 3.0; t += log(e); end), :(t)), [-800.0, 1.0], -1600.0),
+    "a typed local that rounds nothing" => (_block(:(local c::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0f0),
+        :(c = 1.0f0 + e), :(log(c))), Float32[100, 1], 100.0f0),
+]
+const ONLY_JULIA = [
+    "a typed local that rounds" => (_block(:(local c::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0),
+        :(c = 1.0 + e), :(log(c))), [20.123456789, 1.0]),
+    "one made before the write" => (_block(:(local e::$(Float32)), :(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0),
+        :(log(e))), [-20.123456789, 1.0]),
+    # An array may be written through the other name, and the data decide it.
+    "an array that a function gives back" => (_block(PRE, :(y = pick.(Ref(x), q[1])), :(y[1] = 3.0), FIN), [-0.5, 1.0]),
+    "an array that it copies" => (_block(PRE, :(y = pick.(Ref(x), q[1])), :(y[1] = 3.0), FIN), [0.5, -400.0]),
+    "an entry of the array written" => (_block(:(x = 2 .* q), :(e = exp(x[1])), :(y = given(x)), :(y[1] = 3.0), :(log(e))), [0.5, 1.0]),
+    # The name of a number that gets another value.
+    "a number assigned again" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0), :(a = 7.0), :(log(e) + a)), [0.5, 1.0]),
+    "a number that a function assigns" => (_block(:(a = q[1]), :(e = exp(a)), :(g() = (a = 7.0)), :(y = given(q)), :(y[1] = 3.0),
+        :(g()), :(log(e))), [0.5, 1.0]),
+    "a parameter of the same name" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0), :(g(a) = log(e) + a),
+        :(g(7.0))), [0.5, 1.0]),
+    "a `let` of the same name" => (_block(:(a = q[1]), :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0),
+        :(let a = 7.0; log(e) + a; end)), [0.5, 1.0]),
+    "a jump back over an assignment" => (_block(:(t = 0.0), :(e = 1.0), :(i = 0), :(@label again), :(i += 1), :(t += log(e)), :(a = q[i]),
+        :(e = exp(a)), :(y = given(q)), :(y[1] = 3.0), :(i < 2 && @goto again), :(t + log(e))), [0.5, 1.0]),
+]
+@testset "the pass: a form of numbers stays after a write that another name may see" begin
+    run(ex, q) = Base.invokelatest(Core.eval(@__MODULE__, ex), copy(q))
+    for (name, (body, q, value)) in NUMBERS
+        @testset "$name" begin
+            @test !(run(:(q -> $(deepcopy(body))), q) ≈ value)
+            @test run(_rewritten(deepcopy(body)), q) ≈ value
+        end
+    end
+    for (name, (body, q)) in ONLY_JULIA
+        @testset "$name" begin
+            @test isequal(run(_rewritten(deepcopy(body)), q), run(:(q -> $(deepcopy(body))), q))
+        end
+    end
 end
 
 # The lowering fills arrays that it makes itself, between a definition and the

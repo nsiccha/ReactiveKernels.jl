@@ -17,7 +17,9 @@
 # new and has a second name drops the definitions made since: an earlier one reads
 # memory that was there before the array. Any other write drops every definition
 # made before it (`_rw_drop_stale!`). Each value is then computed as written, and
-# definitions made after the write are read as before.
+# definitions made after the write are read as before. A definition of numbers is
+# not lost: no write into an array changes one, and the types say which definitions
+# are of numbers (`_rw_number_arms`).
 #
 # A function of the body (`() -> (x[1] = 3)`) runs where it is called. If it
 # writes an array of the body, every statement from there on may be the call. A
@@ -50,6 +52,13 @@ struct _RwWrite
     # Of an expression that makes the array written, which no name reaches: the
     # names that must be arrays for that (`_rw_new`).
     copied::Union{Nothing,Vector{Symbol}}
+end
+
+# A definition made before a write that another name may see. No write into an
+# array changes a number, so it still holds where its name and all that it reads
+# are numbers, which the types say once they are known (`_rw_number_arms`).
+struct _RwBeforeWrite
+    value::Any
 end
 
 # What a walk over a body in the order of its statements finds. `path` holds the
@@ -506,7 +515,9 @@ function _rw_note_call!(n::_RwNotes, ex::Expr, held::Int, written::Expr = ex)
         most = f === nothing ? _RW_HELD : _rw_holds(f)
         # The functions that compute a dotted call where it stands; others of the
         # package can hold it.
-        computes = most != _RW_HELD || callee === _CACHE_APPLY_ARG || f === _lane_broadcast
+        computes = most != _RW_HELD || callee === _CACHE_APPLY_ARG || f === _lane_broadcast ||
+            # What a reduction around it reads at once.
+            f === _reduced_broadcast_view && held != _RW_HELD
         for a in arguments
             if computes && _rw_dotted_node(n, a)
                 _rw_note_applied!(n, a, min(held, _RW_ENTRY_HELD))
@@ -652,6 +663,8 @@ function _rw_find_writes!(writes, body, params::Vector{Symbol})
     put(ex, name) = (push!(get!(() -> Symbol[], writes.found, ex)::Vector{Symbol}, name); nothing)
     from = n.jumps ? 0 : typemax(Int)
     later = n.jumps || !isempty(n.unknown)
+    # A jump can give any name another value.
+    n.jumps && union!(writes.unsteady, n.bound)
     for w in n.writes
         if w.copied !== nothing && _all_of(name -> _rw_is_array(n, name), w.copied)
             # Nothing else reaches the array, before the write or during it.
