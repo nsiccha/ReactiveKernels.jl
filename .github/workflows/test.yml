@@ -4,7 +4,7 @@ on:
     inputs:
       part:
         # Once a day the KB starts each part but `all`, where agents' tests leave runners
-        # free. Together the parts run every job once, at most 6 jobs in each.
+        # free. Together the parts run every job once, at most 7 jobs in each.
         description: The part to test, a core shard or the rest
         type: choice
         default: all
@@ -163,6 +163,11 @@ jobs:
   example-packages:
     if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'rest' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # In one job they take longer than the six hours after which GitHub stops it.
+        packages: [ReactiveKernelsDerivatives, --exclude=ReactiveKernelsDerivatives]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -178,7 +183,7 @@ jobs:
       - name: Resolve nested example packages
         run: julia --startup-file=no --project=packages packages/setup.jl
       - name: Test nested example packages
-        run: julia --startup-file=no --project=packages packages/test.jl
+        run: julia --startup-file=no --project=packages packages/test.jl ${{ matrix.packages }}
 
   # Branch protection requires this name. Keep it independent of the matrix
   # and run even after a failure, since a skipped check can allow a merge.
