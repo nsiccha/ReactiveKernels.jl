@@ -206,6 +206,51 @@ end
     @test value(merge(computed, aliased), :y, 0.5) == exp(0.5)
 end
 
+# A call may have a method for each type, so `1` and `1.0` are two definitions (row 14mbrtt).
+typed(u, ::Int) = u
+typed(u, ::Float64) = 2u
+@testset "definitions that differ in the type of a written number are two" begin
+    @kernel by_int(x::Float64, xs::Vector{Float64}) = begin
+        y::Float64 = exp(x) + 1
+        s = plate(xs) do u
+            typed(u, 1) * x
+        end
+    end
+    @kernel by_float(x::Float64, xs::Vector{Float64}) = begin
+        s = plate(xs) do u
+            typed(u, 1.0) * x
+        end
+    end
+    @kernel by_float_again(x::Float64, xs::Vector{Float64}) = begin
+        s = plate(xs) do u
+            typed(u, 1.0) * x
+        end
+    end
+    args = (0.5, [1.0, 2.0])
+    @test value(by_int, :s, args...) == [0.5, 1.0] && value(by_float, :s, args...) == [1.0, 2.0]
+    @test_throws ArgumentError merge(by_int, by_float)
+    @test_throws ArgumentError merge(by_float, by_int)
+    @test value(merge(by_float, by_float_again), :s, args...) == [1.0, 2.0]
+    @test value(merge(by_int, by_float; replace = (:s,)), (:y, :s), args...) == (exp(0.5) + 1, [1.0, 2.0])
+    @kernel plain_int(x::Float64) = begin
+        y::Float64 = typed(x, 1)
+    end
+    @kernel plain_float(x::Float64) = begin
+        y::Float64 = typed(x, 1.0)
+    end
+    text = message(() -> merge(plain_int, plain_float))
+    @test occursin("`y` is `typed(x, 1)` in the first kernel and `typed(x, 1.0)` in the second", text)
+    same = RK._kernel_same_source
+    for (a, b) in ((1, 1.0), (0.5, 0.5f0), (true, 1), (0.0, -0.0), (Any[1], Any[1.0]), ([1], [1.0]))
+        @test same(:(y = f(x, $a)), :(y = f(x, $a))) && !same(:(y = f(x, $a)), :(y = f(x, $b)))
+        @test same(a, a) && !same(a, b)
+    end
+    # What a source holds itself is the same as a copy of it.
+    for a in ([1.0, NaN], Any[1, "a"], big"1.5", (1, [2.0]))
+        @test same(:(y = f(x, $a)), :(y = f(x, $(deepcopy(a)))))
+    end
+end
+
 @testset "a dotted call of an operator and the dotted operator are one spelling" begin
     same = RK._kernel_same_source
     @test same(:(y = (+).(a, (*).(b, c))), :(y = a .+ b .* c))

@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.415
+
+- **Fixed, wrong value:** two calls that differ only in the type of a written number, such as `g(x, 1)`
+  and `g(x, 1.0)`, are no longer taken for the same call. `g` may have a method for each.
+  - `ReactiveKernels.@additive_endpoints`: where two recipes of the total had such fixed terms, the
+    live part of one could be added to the fixed term of the other. In an example the two
+    parts added up to 0.644 for a score of 2.144. Such recipes now have no fixed term in common.
+  - `merge` and `compose` kept the definition of one kernel and ignored the other without a message,
+    so the result depended on their order.
+- **Breaking:** `merge` and `compose` now refuse two definitions of a name that differ in the type of a
+  written number, also where both give the same value, as `x + 1` and `x + 1.0` do for a
+  `Float64`. Write the number the same way in both, or name the later definition with `replace = (:y,)`.
+
 ## 0.2.414
 
 - **Fixed:** a gradient written into the caller's array could overwrite other memory.
