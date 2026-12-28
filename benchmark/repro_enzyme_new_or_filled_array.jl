@@ -1,0 +1,81 @@
+# Standalone CPU reproducer: only Enzyme is required.
+#
+# A step fills a stored array, or makes a new one where the stored array has
+# another length. The call that makes the new one is marked `@noinline`, and
+# Enzyme replaces the `materialize` in it by a function of its own (see
+# `repro_enzyme_callsite_noinline_rewrite.jl`, the same cause on Julia 1.13).
+# The program is ordinary Julia. With registered Enzyme its gradient is
+# - on Julia 1.12 (0.13.234): wrong without an error where the stored arrays
+#   are empty. Where a longer array is needed than the stored one, the numbers
+#   can be right and the next garbage collection can still end the process with
+#   a segmentation fault;
+# - on Julia 1.10 (0.13.233): an `EnzymeRuntimeActivityError`.
+# Enzyme's `dogfood` line gives every row right on Julia 1.12 (`94ead067`,
+# `noinline_replaced_calls`).
+#
+# ReactiveKernels reaches this in `_ad_na_materialize_loop!`: a prepared
+# gradient is called with arrays of another length, or takes the arm of a
+# branch that did not run before (`test_nonallocating_gradient_lengths.jl`,
+# "steps as long as the active input"; snag `registered-enzym-f927f683`).
+#
+# Each row runs in a process of its own, since a row can end its process:
+#   julia --project=<environment with Enzyme> repro_enzyme_new_or_filled_array.jl
+using Enzyme
+
+lazy(f, args...) = Base.broadcasted(f, args...)
+@inline function fill_or_make(slot, bc)
+    stored, ready = slot[], Base.Broadcast.instantiate(bc)
+    axes(stored) == axes(ready) || return Base.@noinline Base.Broadcast.materialize(bc)
+    for i in eachindex(stored)
+        stored[i] = ready[i]
+    end
+    return stored
+end
+function one_step(x, y, slots)
+    w = fill_or_make(slots[1], lazy(*, y, x))
+    total = 0.0
+    for v in w
+        total += v^2
+    end
+    total
+end
+function two_steps(x, y, slots)
+    w = fill_or_make(slots[1], lazy(*, y, x))
+    v = fill_or_make(slots[2], lazy(+, w, 1.0))
+    total = 0.0
+    for i in eachindex(v, w)
+        total += v[i] * w[i]
+    end
+    total
+end
+by_hand(::typeof(one_step), x, y) = (sum(abs2, y .* x), 2 .* y .* y .* x)
+by_hand(::typeof(two_steps), x, y) = (w = y .* x; (sum((w .+ 1) .* w), y .* (2 .* w .+ 1)))
+
+function row(f, stored, n)
+    x, y = [0.5 + i / n for i in 1:n], [0.25 + sin(i) / 9 for i in 1:n]
+    slots() = (Ref(zeros(stored)), Ref(zeros(stored)))
+    slope = zeros(n)
+    outcome = try
+        _, value = autodiff(ReverseWithPrimal, Const(f), Active, Duplicated(x, slope), Const(y),
+                            Duplicated(slots(), slots()))
+        right, expected = by_hand(f, x, y)
+        value ≈ right && slope ≈ expected ? "right" :
+            "WRONG: value $value for $right, gradient $slope for $expected"
+    catch err
+        "ERROR: " * first(eachsplit(sprint(showerror, err), '\n'))
+    end
+    println(rpad("$f, stored $stored, needed $n", 32), outcome)
+    flush(stdout)
+    GC.gc()   # Can end the process if the call damaged memory. That it passes shows nothing.
+end
+
+const ROWS = [(f, sizes...) for f in (one_step, two_steps) for sizes in ((3, 3), (3, 5), (5, 3), (0, 3))]
+if isempty(ARGS)
+    println("Julia ", VERSION, ", Enzyme ", pkgversion(Enzyme), " at ", pkgdir(Enzyme))
+    for k in eachindex(ROWS)
+        run = Base.run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(@__FILE__) $k`))
+        success(run) || println("row $k ended its process: ", run)
+    end
+else
+    row(ROWS[parse(Int, only(ARGS))]...)
+end

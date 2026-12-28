@@ -211,7 +211,7 @@ function _row_producer(p, r, types)
     keys = Value[]
     _row_reads!(keys, inner, canon_id(inner.graph, inner.have[slot].id), outer, types) || return nothing
     isempty(keys) && return nothing
-    unique!(keys)
+    _unique!(identity, keys)
     (; op = _DistinctRows{:indices}(), args = (domain, keys...), slot, producer = plate,
        stack = (r, findfirst(==(rows), r.inputs)))
 end

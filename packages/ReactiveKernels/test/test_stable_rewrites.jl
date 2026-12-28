@@ -1251,4 +1251,100 @@ end
     @test Base.invokelatest(eval(rewritten), 1.0, 3) ≈ 3 * (exp(-2.0) + student_log1p(3.0, exp(1.5)))
 end
 
+# A block's value is that of its last statement. The pass takes away an
+# assignment whose name nothing reads; where that assignment ends a block whose
+# value is read, its right side stays in its place (todo
+# `2026-12-25T16-34-55-822-0q4awde`: `exp(::Nothing)` instead of a number).
+@kernel block_ends_unread(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        y2 = begin
+            y3 = x
+        end
+        e = exp.(y2)
+        sum(log.(e))
+    end
+end
+@kernel block_ends_unread_after_a_step(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        y2 = begin
+            z = x .+ 1.0
+            y3 = z
+        end
+        e = exp.(y2)
+        sum(log.(e))
+    end
+end
+@kernel block_ends_read_later(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        y2 = begin
+            y3 = x
+        end
+        e = exp.(y2)
+        sum(log.(e)) + sum(y3)
+    end
+end
+@kernel block_ends_unread_in_an_arm(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        y2 = if q[1] > 0
+            y3 = x
+        else
+            y4 = -x
+        end
+        e = exp.(y2)
+        sum(log.(e))
+    end
+end
+# The arm took the value of the step before its last one, without an error.
+@kernel block_ends_unread_after_a_read_step(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        a = q[1]
+        z = 5.0
+        y = if a > 0
+            z = a + 1.0
+            t = a
+        else
+            t2 = -a
+        end
+        log(exp(y)) + z
+    end
+end
+
+@testset "a block that ends by assigning a name nothing reads keeps its value" begin
+    for (name, kernel, at, value) in (
+            ("the block's only statement", block_ends_unread, [0.5, -1.0], -1.0),
+            ("after another step", block_ends_unread_after_a_step, [0.5, -1.0], 1.0),
+            ("the name is read later", block_ends_read_later, [0.5, -1.0], -2.0),
+            ("the arm of a conditional", block_ends_unread_in_an_arm, [0.5, -1.0], -1.0),
+            ("the other arm", block_ends_unread_in_an_arm, [-0.5, -1.0], 3.0),
+            ("after a step that is read later", block_ends_unread_after_a_read_step, [0.5, -1.0], 2.0),
+            ("the arm beside it", block_ends_unread_after_a_read_step, [-0.5, -1.0], 5.5))
+        @testset "$name" begin
+            for prepared in map(p -> p(kernel), _STABLE_REWRITE_PREPARERS)
+                @test prepared(at) ≈ value
+            end
+            @test prepare(kernel; simplify = false)(at) ≈ value
+        end
+    end
+    # The pass itself: the right side stays where the block's value is read, and
+    # goes with its statement where it is not.
+    plain(body) = Base.remove_linenums!(body)
+    function dropped(body)
+        ctx = RK._RwContext((), RK._rw_count!(Dict{Symbol,Int}(), body), Set{Symbol}(), Ref(0), false,
+                            RK._RwLoop[], true, false, Any[], nothing)
+        while RK._rw_drop_dead!(body, ctx, RK._rw_reads!(Dict{Symbol,Int}(), body))
+        end
+        plain(body)
+    end
+    @test dropped(:(begin y = begin t = x end; exp(y) end)) == plain(:(begin y = begin x end; exp(y) end))
+    @test dropped(:(begin a = z; t = x end)) == plain(:(begin x end))
+    @test dropped(:(begin y = if c; t = x else u = z end; exp(y) end)) ==
+          plain(:(begin y = if c; x else z end; exp(y) end))
+    @test dropped(:(begin begin t = x end; exp(x) end)) == plain(:(begin begin end; exp(x) end))
+    @test dropped(:(begin if c; t = x end; exp(x) end)) == plain(:(begin if c; end; exp(x) end))
+end
+
 end # module

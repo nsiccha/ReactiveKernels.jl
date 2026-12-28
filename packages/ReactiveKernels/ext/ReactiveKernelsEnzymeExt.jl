@@ -1070,7 +1070,7 @@ function _forward_batch_value_gradient!(prepared::_NativeForwardBatchAD{1},
 end
 
 function ReactiveKernels.ad_value_and_gradient!(prepared::_NativeForwardBatchAD{K},
-        gradient, args...; kwargs...) where {K}
+        gradient, args::Vararg{Any,N}; kwargs...) where {K,N}
     point, contexts = ReactiveKernels._ad_prepared_arguments(
         prepared.reverse, args, NamedTuple(kwargs))
     if point isa Vector{Float64} && length(point) == K &&
@@ -1083,7 +1083,7 @@ function ReactiveKernels.ad_value_and_gradient!(prepared::_NativeForwardBatchAD{
 end
 
 function ReactiveKernels.ad_value_and_gradient(prepared::_NativeForwardBatchAD,
-        args...; kwargs...)
+        args::Vararg{Any,N}; kwargs...) where {N}
     point, _ = ReactiveKernels._ad_prepared_arguments(
         prepared.reverse, args, NamedTuple(kwargs))
     point isa AbstractVector || return ReactiveKernels.ad_value_and_gradient(
@@ -1092,16 +1092,17 @@ function ReactiveKernels.ad_value_and_gradient(prepared::_NativeForwardBatchAD,
                                             kwargs...)
 end
 
-ReactiveKernels.ad_gradient(prepared::_NativeForwardBatchAD, args...; kwargs...) =
+ReactiveKernels.ad_gradient(prepared::_NativeForwardBatchAD, args::Vararg{Any,N};
+        kwargs...) where {N} =
     last(ReactiveKernels.ad_value_and_gradient(prepared, args...; kwargs...))
 
 ReactiveKernels.ad_value_gradient_and_retained!(prepared::_NativeForwardBatchAD,
-        gradient, args...; kwargs...) =
+        gradient, args::Vararg{Any,N}; kwargs...) where {N} =
     ReactiveKernels.ad_value_gradient_and_retained!(prepared.reverse,
         gradient, args...; kwargs...)
 
 ReactiveKernels.ad_value_gradient_and_retained(prepared::_NativeForwardBatchAD,
-        args...; kwargs...) =
+        args::Vararg{Any,N}; kwargs...) where {N} =
     ReactiveKernels.ad_value_gradient_and_retained(prepared.reverse,
         args...; kwargs...)
 

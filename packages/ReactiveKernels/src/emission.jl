@@ -11,8 +11,9 @@ plan, its recipes and operations); those are not declared.
 - The code of an operation: [`operation_body`](@ref), [`recorded_lambda`](@ref),
   [`written_generators`](@ref), [`translates_whole_branch`](@ref),
   [`captured_values`](@ref), [`record_module`](@ref).
-- Reading expressions: [`desugar_do`](@ref), [`without_line_numbers`](@ref),
-  [`splice_static_parameters`](@ref), [`binder_names!`](@ref), [`symbols_read!`](@ref).
+- Reading expressions: [`desugar_do`](@ref), [`dotted_keywords`](@ref),
+  [`without_line_numbers`](@ref), [`splice_static_parameters`](@ref),
+  [`binder_names!`](@ref), [`symbols_read!`](@ref).
 - Running a translation: [`in_latest_world`](@ref), [`is_internal_function`](@ref),
   [`is_internal_module`](@ref).
 - Asked of a target by the stable rewrites: [`translated_value`](@ref),
@@ -37,10 +38,10 @@ import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _Kernel
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
     _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
-    _symbol_haskey, _tuple, _vector
+    _symbol_dict, _symbol_haskey, _tuple, _vector, _zip
 
 export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
-    desugar_do, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
+    desugar_do, dotted_keywords, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
     in_latest_world, is_internal_function, is_internal_module,
     translated_value, enclosing_value, translated_type,
     SplitJudge, split_input!, split_read!, split_prepares, split_bind!, split_type,
@@ -355,10 +356,10 @@ function _written_generator(refuse, f, sequence, mod, taken)
     (element === missing || kept === missing) && return nothing
     names = element !== nothing ? first(element) : kept !== nothing ? first(kept) : Symbol[_untaken!(taken, Symbol("#entry"))]
     length(names) == length(sequences) || return nothing
-    clauses = Any[Expr(:(=), n, _written(refuse, s, mod, taken)) for (n, s) in zip(names, sequences)]
+    clauses = Any[Expr(:(=), n, _written(refuse, s, mod, taken)) for (n, s) in _zip(names, sequences)]
     if kept !== nothing
         length(first(kept)) == length(names) || return nothing
-        condition = _rw_substitute(last(kept), Dict{Symbol,Any}(zip(first(kept), names)))
+        condition = _rw_substitute(last(kept), _symbol_dict(Any, _zip(first(kept), names)))
         clauses = Any[Expr(:filter, condition, clauses...)]
     end
     Expr(:generator, element === nothing ? only(names) : last(element), clauses...)
@@ -375,7 +376,7 @@ function _written_element(refuse, f, mod, taken)
     lambda, captures, home = lifted
     home === mod || return missing
     params, body = Symbol[lambda.args[1].args...], _single_statement(lambda.args[2])
-    names = Dict{Symbol,Any}(pairs(captures))
+    names = _symbol_dict(Any, pairs(captures))
     # A module or type travels as `Val(T)`, which a `let` reads (`_helper_scope`).
     if Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block) && all(b -> _reads_constant(b, names), body.args[1].args)
         for b in body.args[1].args
@@ -451,6 +452,60 @@ function desugar_do(call::Expr, lambda::Expr)
     callee, rest = call.args[1], Any[call.args[2:end]...]
     kw = !isempty(rest) && Meta.isexpr(rest[1], :parameters) ? Any[popfirst!(rest)] : Any[]
     Expr(:call, callee, kw..., lambda, rest...)
+end
+
+"""
+    dotted_keywords(refuse, ex) -> Union{Nothing,NamedTuple}
+
+The dotted call `f.(args...; k = v)` in the parts Julia runs it in, and
+`nothing` for any other expression. Only the positional arguments broadcast;
+a keyword's value goes whole to every call. The parts are
+
+- `operands`: the positional arguments;
+- `keywords`: `name => value` for each keyword's value but a literal, computed
+  once and bound to `name`, which `ex` does not contain;
+- `order`: the positions in `[operands; keywords]` in the order Julia computes
+  them. An argument that is a name is read last, so after a keyword's value
+  that assigns the name;
+- `lambda`: `(e1, e2) -> f(e1, e2; k = name)`, to broadcast over `operands`
+  where the names of `keywords` are bound. A literal stands in it as written.
+
+A splat has no number of arguments that the expression shows:
+`refuse(parts...)` raises the target's error for one.
+"""
+function dotted_keywords(refuse, ex)
+    Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) || return nothing
+    arguments = ex.args[2].args
+    named(a) = Meta.isexpr(a, (:kw, :(=)), 2)
+    any(a -> named(a) || Meta.isexpr(a, :parameters), arguments) || return nothing
+    taken = all_symbols!(Set{Symbol}(), ex)
+    operands = Any[a for a in arguments if !named(a) && !Meta.isexpr(a, :parameters)]
+    # Julia evaluates the keywords before the `;` first.
+    given = Any[a for a in arguments if named(a)]
+    for a in arguments
+        Meta.isexpr(a, :parameters) && append!(given, a.args)
+    end
+    keywords, passed = Pair{Symbol,Any}[], Any[]
+    for a in given
+        # `(; k)` is `(; k = k)`.
+        key, value = a isa Symbol ? (a, a) : named(a) ? (a.args[1], a.args[2]) :
+            refuse("the keyword argument `", a, "` of the dotted call `", ex, "` is not translated yet")
+        if value isa Union{Symbol,Expr}
+            name = _untaken!(taken, key)
+            push!(keywords, name => value)
+            value = name
+        end
+        push!(passed, Expr(:kw, key, value))
+    end
+    any(a -> Meta.isexpr(a, :...), operands) &&
+        refuse("a splat beside a keyword in the dotted call `", ex, "` is not translated yet")
+    n = length(operands)
+    order = Int[Int[j for j in 1:n if !(operands[j] isa Symbol)]; n .+ (1:length(keywords));
+                Int[j for j in 1:n if operands[j] isa Symbol]]
+    elements = Symbol[_untaken!(taken, :element) for _ in operands]
+    lambda = Expr(:->, Expr(:tuple, elements...),
+                  Expr(:call, ex.args[1], Expr(:parameters, passed...), elements...))
+    (; operands, keywords, order, lambda)
 end
 
 """

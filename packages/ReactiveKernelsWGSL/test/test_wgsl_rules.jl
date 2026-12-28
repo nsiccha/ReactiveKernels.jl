@@ -216,8 +216,8 @@ end
     abar::Float64 = sum(x .* ybar)
     return y, dy, xbar, abar
 end
-const wgsl_chosen = derivative_rule(wgsl_chosen_graph; primal = :y, directions = (x = :dx, a = :da), tangent = :dy,
-    covector = :ybar, cotangents = (x = :xbar, a = :abar), name = :wgsl_chosen)
+const wgsl_chosen_rule = derivative_rule(wgsl_chosen_graph; primal = :y, directions = (x = :dx, a = :da), tangent = :dy,
+    covector = :ybar, cotangents = (x = :xbar, a = :abar), name = :wgsl_chosen_rule)
 @kernel wgsl_chosen_deeper_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
     y::Vector{Float64} = wgsl_one_of(x, a)
     dy::Vector{Float64} = a .* dx .+ da .* x
@@ -226,14 +226,14 @@ end
 const wgsl_chosen_deeper = derivative_rule(wgsl_chosen_deeper_graph; primal = :y,
     directions = (x = :dx, a = :da), tangent = :dy, name = :wgsl_chosen_deeper)
 @kernel wgsl_chosen_step(x, a) = begin
-    y = wgsl_chosen(x, a)
+    y = wgsl_chosen_rule(x, a)
 end
 @kernel wgsl_chosen_behind(x, a) = begin
     y = wgsl_chosen_deeper(x, a)
 end
 @kernel wgsl_chosen_cells(x, a) = begin
     cells = plate([0.0, 1.0, 4.0], Ref(x), Ref(a)) do s, all, a
-        wgsl_chosen(all, s * a)
+        wgsl_chosen_rule(all, s * a)
     end
     y = reduce(vcat, cells)
 end
@@ -372,8 +372,8 @@ end
     dy::Vector{Float64} = a .* dx .+ da .* x
     return y, dy
 end
-const wgsl_supplied = derivative_rule(wgsl_supplied_graph; primal = :y,
-    directions = (x = :dx, a = :da), tangent = :dy, name = :wgsl_supplied)
+const wgsl_supplied_rule = derivative_rule(wgsl_supplied_graph; primal = :y,
+    directions = (x = :dx, a = :da), tangent = :dy, name = :wgsl_supplied_rule)
 @kernel wgsl_supplied_cells_graph(x::Vector{Float64}, a::Float64, dx::Vector{Float64}, da::Float64) = begin
     y::Vector{Float64} = plate(x, Ref(x), Ref(a)) do v, all, a
         sum(wgsl_filled(all, a * v))
@@ -384,10 +384,10 @@ end
 const wgsl_supplied_cells = derivative_rule(wgsl_supplied_cells_graph; primal = :y,
     directions = (x = :dx, a = :da), tangent = :dy, name = :wgsl_supplied_cells)
 @kernel wgsl_supplied_step(x, a) = begin
-    y = wgsl_supplied(x, a)
+    y = wgsl_supplied_rule(x, a)
 end
 @kernel wgsl_supplied_expression(x, a) = begin
-    y = 2 .* wgsl_supplied(x, a)
+    y = 2 .* wgsl_supplied_rule(x, a)
 end
 @kernel wgsl_supplied_plate(x, a) = begin
     y = wgsl_supplied_cells(x, a)

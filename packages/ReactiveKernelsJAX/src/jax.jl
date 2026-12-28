@@ -3129,6 +3129,8 @@ function _jax_expr(ctx::_JaxContext, ::Val{:.}, ex)
         return _jax_property(ctx, x, field)
     end
     if length(ex.args) == 2 && ex.args[2] isa Expr && ex.args[2].head === :tuple
+        call = Emission.dotted_keywords((parts...) -> _jax_error(parts..., _jax_where(ctx)), ex)
+        call === nothing || return _jax_dotted_keywords(ctx, call)
         callee = ex.args[1]
         f = if callee isa Symbol && _jax_has_local(ctx, callee)
             _jax_local_callable(ctx, callee)
@@ -3150,6 +3152,28 @@ function _jax_expr(ctx::_JaxContext, ::Val{:.}, ex)
         return _jax_broadcast(ctx, f, args)
     end
     _jax_error("the construct `", ex, "` has no JAX translation", _jax_where(ctx))
+end
+
+# `f.(args...; k = v)`: a function of the elements that captures the keywords'
+# values (`Emission.dotted_keywords`), broadcast over the arguments alone.
+function _jax_dotted_keywords(ctx::_JaxContext, call)
+    n = length(call.operands)
+    computed = map(call.order) do j
+        j <= n && return _jax_expr(ctx, call.operands[j])
+        name, value = call.keywords[j-n]
+        _jax_bind!(ctx, name, _jax_expr(ctx, value))
+    end
+    values = _PyVal[computed[j] for j in invperm(call.order)]
+    outer = copy(ctx.locals)
+    f = try
+        for ((name, _), v) in _zip(call.keywords, values[n+1:end])
+            ctx.locals[name] = v
+        end
+        _jax_callable(_jax_lambda_expr(ctx, call.lambda))
+    finally
+        empty!(ctx.locals); merge!(ctx.locals, outer)
+    end
+    _jax_broadcast(ctx, f, values[1:n])
 end
 
 function _jax_expr(ctx::_JaxContext, ::Val{Symbol("'")}, ex)
@@ -13411,8 +13435,8 @@ function _jax_written_parameters(f, names, arguments, frame::_JaxFrame, given = 
         # A store through another argument can refresh a tuple field
         # for a read here. The caller already propagates that store
         # from the written argument, so the tuple needs no writeback.
-        given === nothing || k in given.shared.written || formal in given.shared.stored || continue
-        if formal in frame.written && a.T isa Type && a.T <: Union{Tuple,NamedTuple}
+        given === nothing || k in given.shared.written || _symbol_in(formal, given.shared.stored) || continue
+        if _symbol_in(formal, frame.written) && a.T isa Type && a.T <: Union{Tuple,NamedTuple}
             _jax_error("the helper `", f, "` writes an array in its tuple argument `", formal,
                        "`, but cannot return the changed tuple to the caller. Pass the array itself")
         end

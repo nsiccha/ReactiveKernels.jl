@@ -1558,6 +1558,20 @@ function _footprint_selected(port::AbstractVector, records::Tuple, selection::_F
     unique!(sort!(positions))
 end
 
+# A footprint kernel and whether it was called. Most kernels are asked for their
+# footprint once, so the first call does not compile it (`_call_once`). One that
+# is called again is compiled.
+mutable struct _KeptFootprint
+    const kernel::PreparedKernel
+    called::Bool
+end
+_KeptFootprint(kernel::PreparedKernel) = _KeptFootprint(kernel, false)
+function _footprint_call(kept::_KeptFootprint, args)
+    kept.called && return Base.invokelatest(kept.kernel, args...)
+    kept.called = true
+    Base.invokelatest(_call_once, kept.kernel, args...)
+end
+
 # The footprint kernels `partition_footprint` and `partition_footprints` keep:
 # each kernel's own, and per kernel prepared from exemplars those of other
 # argument types, by the arguments' types.
@@ -1578,17 +1592,17 @@ Base.@nospecializeinfer function _kept_footprint_kernel(
     @lock _FOOTPRINT_LOCK begin
         typed = get(kept.typed, kernel, nothing)
         if typed === nothing
-            typed = prepare(kernel, nothing)
+            typed = _KeptFootprint(prepare(kernel, nothing))
             kept.typed[kernel] = typed
         end
-        signature = _exact_signature(typed)
+        signature = _exact_signature(typed.kernel)
         if signature === Nothing || args isa signature || length(args) != fieldcount(signature)
             return typed
         end
         variants = get!(() -> Dict{Any,Any}(), kept.retyped, kernel)
         variant = get(variants, typeof(args), nothing)
         if variant === nothing
-            variant = prepare(kernel, map(typeof, args))
+            variant = _KeptFootprint(prepare(kernel, map(typeof, args)))
             variants[typeof(args)] = variant
         end
         variant
@@ -1643,7 +1657,7 @@ function partition_footprint(kernel::PreparedKernel, args...)
     footprint = _kept_footprint_kernel(_FOOTPRINT_KERNELS, kernel, args) do kernel, argument_types
         _partition_footprint_kernel(kernel, nothing; argument_types)
     end
-    Base.invokelatest(footprint, args...)
+    _footprint_call(footprint, args)
 end
 
 """
@@ -1711,7 +1725,7 @@ function partition_footprints(kernel::PreparedKernel, args...)
     footprints = _kept_footprint_kernel(_FOOTPRINTS_KERNELS, kernel, args) do kernel, argument_types
         _partition_footprints_kernel(kernel; argument_types)
     end
-    Base.invokelatest(footprints, args...)
+    _footprint_call(footprints, args)
 end
 
 """

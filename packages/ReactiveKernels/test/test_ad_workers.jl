@@ -86,6 +86,16 @@ end
     @test workers[1].kernel(x) ≈ sum(abs2, saved * x)
     bytes(workers[1], g, x)
     @test bytes(workers[1], g, x) == (0, 0)
+    # The destination is the front of a longer array, so that a write past its
+    # end is seen and harms nothing.
+    for prepared in (p, workers[1].prepared), n in (6, 9)
+        whole = fill(-7.0, 16)
+        GC.@preserve whole begin
+            @test_throws DimensionMismatch ad_value_and_gradient!(
+                prepared, unsafe_wrap(Array, pointer(whole), n), x)
+        end
+        @test all(==(-7.0), whole)
+    end
 end
 
 @testset "bound view, independent renewal and return to the original shape" begin

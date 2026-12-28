@@ -359,6 +359,17 @@ end
         @test kernel([-0.1, 0.6, 0.5], alpha) == -Inf
         @test occursin("@kernel dirichlet", DIRICHLET_KERNEL_SOURCE)
         @test !occursin("Distributions", string(code_expr(kernel)))
+        # A column of a matrix is a view, handed over by itself or by a plate.
+        columns = [0.2 0.6; 0.5 0.3; 0.3 0.1]
+        expected = [logpdf(reference, columns[:, j]) for j in 1:2]
+        @test [kernel(column, alpha) for column in eachcol(columns)] ≈ expected
+        @test kernel(view([-0.1 0.2; 0.6 0.5; 0.5 0.3], :, 1), alpha) == -Inf
+        over_columns = prepare(@kernel column_priors(P::Matrix{Float64}, a::Vector{Float64}) = begin
+            pointwise = plate(eachcol(P)) do p
+                dirichlet(a).logpdf(p)
+            end
+        end; have = (:P, :a), want = :pointwise, type_stability = :error)
+        @test over_columns(columns, alpha) ≈ expected
     end
 end
 

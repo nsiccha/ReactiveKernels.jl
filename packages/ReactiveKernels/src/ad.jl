@@ -2055,13 +2055,17 @@ end
 # An exemplar run: one evaluation of a non-allocating kernel for what its steps
 # leave in their slots. Preparation and a table renewal (`_ad_renew_table!`)
 # read the types, shapes and folded values from there. No later call enters this
-# code, so it is compiled for little compile time, not for speed:
+# code, so it is made for little compile time, not for speed:
 #
-# - At a lower optimization level. Julia takes the level from the module that
-#   defines the compiled code, which is this one because the kernel's body is
-#   inlined into `run`. The kernel itself is compiled as usual when it is called.
-# - Without the code that refills an existing buffer. The kernel's own driver
-#   compiles that beside the first evaluation of every step (`cache_apply`).
+# - The interpreter runs the kernel's body (`_once_program`).
+# - The body holds only the steps that fill a slot or that one of those reads
+#   (`_ad_slot_statements!`). The kernel's value is not asked for: the sums of a
+#   log density, say, run and compile no code here.
+# - `fresh!` compiles each step without the code that refills an existing buffer,
+#   which the kernel's own driver compiles beside the first evaluation
+#   (`cache_apply`), and at a lower optimization level. Julia takes the level from
+#   the module that defines the compiled code. The kernel itself is compiled as
+#   usual when it is called.
 #
 # Every step stores a new result in its slot, whatever the slot held. A plate
 # keeps the kernel's own driver: its slot holds the storage its cells run in,
@@ -2091,6 +2095,17 @@ end
     slot[] = op($(_operand_fields(args)...))
 end
 
+# A step of an interpreted body. One method, compiled once, enters `fresh!`,
+# which is compiled when the step is reached: the arm of a choice the exemplar
+# does not take compiles nothing.
+Base.@nospecializeinfer @noinline step!(
+        @nospecialize(driver::Driver), @nospecialize(slot::Base.RefValue),
+        @nospecialize(op), @nospecialize(args...)) =
+    op isa _AuthoredPlateOp ? getfield(driver, :cache_apply)(slot, op, args...) :
+    fresh!(slot, op, args)
+
+# The rest is for a compiled body.
+#
 # Compiling both arms of a choice otherwise compiles the array loops of
 # fresh! even for steps the exemplar never reaches. Let inference see the
 # result type, but share the call site so fresh! compiles on first use.
@@ -2110,48 +2125,114 @@ end
 
 # Instrument the sizing body in one pass. Keep the kernel's own function
 # when no call changes, and leave the shared program and its guards intact.
+# `enter` names the method of `_ADExemplarRun` that a step calls instead of the
+# driver: `:step!` in an interpreted body, but not in its loops, which are
+# compiled, and `:branch!` in a choice of compiled code.
 Base.@nospecializeinfer function _ad_exemplar_expr!(
-        calls::Vector{Vector{Any}}, @nospecialize(node), conditional::Bool = false)
-    node isa Expr && node.head !== :quote || return node
+        calls::Vector{Vector{Any}}, @nospecialize(node), enter::Union{Nothing,Symbol})
+    # Two statements: see "An `Expr` is rebuilt" in construction_iteration.jl.
+    node isa Expr || return node
+    node.head === :quote && return node
     call = node.head === :(=) ? node.args[2] : node
     if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
         return _pr_noting_plate!(calls, node, call)
     end
+    enter === :step! && node.head in (:for, :while) && (enter = nothing)
     choice = node.head === :if || node.head === :elseif ||
              node.head === :&& || node.head === :||
     args = node.args
     for (i, arg) in enumerate(node.args)
-        changed = _ad_exemplar_expr!(calls, arg, conditional || (choice && i > 1))
+        changed = _ad_exemplar_expr!(calls, arg, choice && i > 1 ? something(enter, :branch!) : enter)
         changed === arg && continue
         args === node.args && (args = copy(args))
         args[i] = changed
     end
-    if conditional && node.head === :call && first(args) === _CACHE_APPLY_ARG
-        return Expr(:call, GlobalRef(_ADExemplarRun, :branch!), args...)
+    if enter !== nothing && node.head === :call && first(args) === _CACHE_APPLY_ARG
+        return Expr(:call, GlobalRef(_ADExemplarRun, enter), args...)
     end
     args === node.args ? node : Expr(node.head, args...)
 end
 
-# The body every exemplar run of a kernel evaluates: the kernel's own, with a
-# note of its operands before each plate call where a run asks for them. The
-# runs that do not ask, a table renewal's among them, evaluate the same body,
-# so that preparation compiles it for them. The kernel's plates are compiled
-# as the kernel compiles them, and shared with it.
+# The statements of `node` a sizing run needs, or `nothing`: those that reach a
+# slot or may store into an array, those that assign a name such a statement
+# reads, and those that assign none, such as a check of the arguments. `read`
+# collects the names read by the statements after `node`, and `slots` holds the
+# names of the slots. A `return` stays, without its value, since one before the
+# end keeps the statements after it from running. A name a statement assigns may
+# be assigned before it as well, so it stays in `read`.
+_ad_slot_statements!(read::Set{Symbol}, node, slots::Set{Symbol}) = nothing
+function _ad_slot_statements!(read::Set{Symbol}, node::Expr, slots::Set{Symbol})
+    if node.head === :block
+        kept = Any[]
+        for arg in Iterators.reverse(node.args)
+            statement = _ad_slot_statements!(read, arg, slots)
+            statement === nothing || push!(kept, statement)
+        end
+        return isempty(kept) ? nothing : Expr(:block, reverse!(kept)...)
+    end
+    if node.head in (:if, :elseif) && !_ad_fills(node.args[1], slots)
+        arms = Any[_ad_slot_statements!(read, arm, slots) for arm in node.args[2:end]]
+        all(isnothing, arms) && return nothing
+        _program_each_symbol(name -> push!(read, name), node.args[1])
+        return Expr(node.head, node.args[1], Any[something(arm, Expr(:block)) for arm in arms]...)
+    end
+    if node.head in (:return, :(=)) && !_ad_fills(node, slots)
+        node.head === :return && return Expr(:return, nothing)
+        isdisjoint(_program_bound!(Set{Symbol}(), node), read) && return nothing
+    end
+    _program_each_symbol(name -> push!(read, name), node; declarations = false)
+    node
+end
+
+# Whether `node` reaches one of `slots` or may store into an array, in a plate
+# as well.
+_ad_fills(node, slots::Set{Symbol}) =
+    _nonalloc_has_store(node) || _ad_reaches_slot(node, slots)
+_ad_reaches_slot(node, slots::Set{Symbol}) = false
+_ad_reaches_slot(name::Symbol, slots::Set{Symbol}) = name in slots
+_ad_reaches_slot(program::_PlateProgram, slots::Set{Symbol}) =
+    _ad_fills(program.ast.args[2], slots)
+_ad_reaches_slot(node::Expr, slots::Set{Symbol}) =
+    node.head !== :quote && any(arg -> _ad_reaches_slot(arg, slots), node.args)
+
+# `ast` without the statements only its value needs.
+function _ad_sizing_program(ast::Expr)
+    ast = _loops_apart(ast)
+    slots = Set{Symbol}((_CACHES_ARG, _CACHE_APPLY_ARG))
+    for statement in ast.args[2].args      # the lanes
+        Meta.isexpr(statement, :(=), 2) && _cache_slot(statement.args[2]) !== nothing &&
+            _program_bound_target!(slots, statement.args[1])
+    end
+    body = _ad_slot_statements!(Set{Symbol}(), ast.args[2], slots)
+    Expr(ast.head, ast.args[1], something(body, Expr(:block)))
+end
+
+# The body every exemplar run of a kernel evaluates: the kernel's own steps for
+# its slots, with a note of its operands before each plate call where a run asks
+# for them. The runs that do not ask, a table renewal's among them, evaluate the
+# same body. The kernel's plates are compiled as the kernel compiles them, and
+# shared with it. A kernel whose code a package image keeps (`_compiles_here`),
+# or whose body holds a loop that cannot leave it, has it compiled (`compiled`).
 struct _ADExemplarBody
     f::Any
     calls::Vector{Vector{Any}}   # the operand expressions of each plate call
+    compiled::Bool
 end
 Base.@nospecializeinfer function _ad_exemplar_body(@nospecialize(kernel::NonAllocatingKernel))
     ast = getfield(kernel, :ast)::Expr
     programs = _ad_na_programs(ast)
     @lock programs.lock begin
         programs.exemplar === nothing || return programs.exemplar::_ADExemplarBody
-        f, calls = getfield(kernel, :f), Vector{Any}[]
-        if f isa RuntimeGeneratedFunction
-            body = _ad_exemplar_expr!(calls, ast)
+        f, calls, once = getfield(kernel, :f), Vector{Any}[], nothing
+        if _compiles_here(f)
+            body = _ad_sizing_program(_ad_exemplar_expr!(calls, ast, :step!))
+            once = _once_program(_nonallocating_body(body))
+        end
+        if once === nothing && f isa RuntimeGeneratedFunction
+            body = _ad_exemplar_expr!(empty!(calls), ast, nothing)
             body === ast || (f = compile(_nonallocating_body(body)))
         end
-        programs.exemplar = _ADExemplarBody(f, calls)
+        programs.exemplar = _ADExemplarBody(something(once, f), calls, once === nothing)
     end
 end
 
@@ -2168,7 +2249,7 @@ Base.@nospecializeinfer function _ad_exemplar_run!(
     entries = (getfield(kernel, :constants), getfield(kernel, :callables),
                getfield(kernel, :caches), driver)
     tables = _kernel_new_instance(_NonallocTables{map(typeof, entries)...}, entries)
-    _ADExemplarRun.run(body.f, tables, args)
+    body.compiled ? _ADExemplarRun.run(body.f, tables, args) : _run_once(body.f, tables, args...)
     nothing
 end
 
@@ -2181,7 +2262,8 @@ end
 # reach holds a result of the exemplars, and a step that threw stored nothing.
 # Values and gradients are therefore those of a full seeding; only the
 # unreached steps' buffer reuse is lost, and the warning names the error and
-# that cost. An interrupt is not the program's error: it is rethrown.
+# that cost. What only the value needs is not evaluated, so a throw there costs
+# nothing and does not warn. An interrupt is not the program's error: it is rethrown.
 # Returns what the program threw, as `Some(error)`, or `nothing`.
 Base.@nospecializeinfer function _ad_na_seed!(@nospecialize(kernel::NonAllocatingKernel),
                                               @nospecialize(exemplars::Tuple), record = nothing)
@@ -4117,11 +4199,12 @@ hidden `DifferentiationInterface.Constant` contexts, as for a dataflow kernel,
 so the differentiated callable carries no bound data and ordinary reverse-mode
 `AutoEnzyme` needs no function annotation.
 
-The seeding call evaluates the program at the exemplar arguments, so their
-values decide which operations the gradient gives a reusable buffer: those
-that call reaches, which excludes a branch it does not take. The exemplar
+The seeding call evaluates the program's operations with a buffer, and what
+those read, at the exemplar arguments. Their values therefore decide which
+operations the gradient gives a reusable buffer: those that call reaches, which
+excludes a branch it does not take. The exemplar
 must allow evaluation when retaining outputs, to establish their types.
-Otherwise, if the program throws there
+Otherwise, if one of these operations throws there
 (an ODE that does not integrate at the exemplar, a domain error), preparation
 warns, naming the error, and continues: the operations that call did not
 reach allocate on every gradient call, as an untaken branch's do, and values
@@ -4168,7 +4251,7 @@ struct _ReplicatedADKernel{B,BT,AT,K,IN}
     inputs::IN
 end
 
-@inline function (k::_ReplicatedADKernel{B})(args...) where {B}
+@inline function (k::_ReplicatedADKernel{B})(args::Vararg{Any,N}) where {B,N}
     length(args) == length(k.inputs) || throw(MethodError(k, args))
     _replica_ad_call(k, args, getfield(args, first(B)))
 end
@@ -4240,12 +4323,12 @@ function _replica_ad_call(
 end
 
 function ad_value_and_gradient(
-        k::_ReplicatedADKernel{B,BT,AT}, args...) where {B,BT,AT}
+        k::_ReplicatedADKernel{B,BT,AT}, args::Vararg{Any,N}) where {B,BT,AT,N}
     _replica_ad_call(k, args, getfield(args, first(B)))
 end
 
 function ad_gradient(
-        k::_ReplicatedADKernel{B}, args...) where {B}
+        k::_ReplicatedADKernel{B}, args::Vararg{Any,N}) where {B,N}
     last(_replica_ad_call(k, args, getfield(args, first(B))))
 end
 
@@ -4402,7 +4485,7 @@ function _ad_prepared_arguments(
     point, contexts
 end
 
-function ad_gradient(prepared::PreparedADKernel, args...; kwargs...)
+function ad_gradient(prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient = DifferentiationInterface.gradient(
@@ -4421,7 +4504,7 @@ it preserves DifferentiationInterface's returned cotangent structure, including
 `NamedTuple` active inputs supported by the backend.
 """
 function ad_value_and_gradient(
-        prepared::PreparedADKernel, args...; kwargs...)
+        prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_prepared_value_and_gradient(prepared, point, contexts)
@@ -4570,7 +4653,7 @@ function _ad_shares_memory(x::AbstractArray, held, ids)
     _ad_holds_no_storage(eltype(x)) &&
         return _ad_any_array(_shares_storage, x, held)
     # Comparing every row of a ragged seed with every cached row is quadratic.
-    # Index the storage identities used by mightalias, including the outer array
+    # Index the arrays' identities (`_storage_identities`), including the outer array
     # and view parents. Refill the index as rows can change per call.
     ids = ids === nothing ? Dict{UInt,Nothing}() : empty!(ids)
     _ad_any_array(_ad_record_storage!, ids, x)
@@ -4578,12 +4661,12 @@ function _ad_shares_memory(x::AbstractArray, held, ids)
 end
 
 function _ad_record_storage!(ids, a)
-    for id in Base.dataids(a)
+    for id in _storage_identities(a)
         ids[id] = nothing
     end
     false
 end
-_ad_storage_match(ids, a) = any(id -> haskey(ids, id), Base.dataids(a))
+_ad_storage_match(ids, a) = any(id -> haskey(ids, id), _storage_identities(a))
 
 # Pass the array or dictionary separately. Julia 1.10 boxed a closure
 # capturing it (or a Set wrapper) on each visit to a nested cell's tables.
@@ -4724,7 +4807,8 @@ _ad_prepared_value_and_pullback(
 Evaluate the selected WANT and reverse pullback while writing the active-input
 cotangent into caller-owned `cotangent` storage. Returns `(value, cotangent)`.
 For a scalar active selector, the destination must satisfy the differentiation
-backend's in-place pullback contract. For a tuple selector, supply a matching
+backend's in-place pullback contract, and an array of another length than the
+active array raises before anything is written. For a tuple selector, supply a matching
 tuple of mutable arrays or `Ref` destinations; the structured cotangent is
 copied into them after the one reverse pass. A tuple of another length, a named
 tuple with other keys, an array of another length or an unsupported destination
@@ -4762,9 +4846,11 @@ function _ad_prepared_value_and_pullback!(
     value, cotangent
 end
 
-_ad_prepared_value_and_pullback!(prepared, cotangent, seed, point, contexts) =
+function _ad_prepared_value_and_pullback!(prepared, cotangent, seed, point, contexts)
+    _ad_check_direct_destination(cotangent, point)
     _ad_prepared_value_and_pullback_into!(
         prepared.call, prepared, cotangent, seed, point, contexts)
+end
 
 function _ad_prepared_value_and_pullback_into!(
         call, prepared, cotangent, seed, point, contexts)
@@ -4881,8 +4967,8 @@ tangent has the WANT's structure: over several WANT ports, a tuple with one
 tangent per port. `tangents` must hold as many directions as the preparation
 exemplar.
 """
-function ad_pushforward(prepared::PreparedADPushforward, tangents, args...;
-                        kwargs...)
+function ad_pushforward(prepared::PreparedADPushforward, tangents, args::Vararg{Any,N};
+                        kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     last(_ad_prepared_value_and_pushforward(
@@ -4929,7 +5015,7 @@ Evaluate the prepared WANT and one Jacobian-vector product per input tangent
 together. Returns `(value, output_tangents)`; see [`ad_pushforward`](@ref).
 """
 function ad_value_and_pushforward(
-        prepared::PreparedADPushforward, tangents, args...; kwargs...)
+        prepared::PreparedADPushforward, tangents, args::Vararg{Any,N}; kwargs...) where {N}
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     _ad_prepared_value_and_pushforward(
@@ -5015,12 +5101,14 @@ end
     ad_hvp!(prepared, results, tangents, args...; kwargs...) -> results
 
 Evaluate the Hessian-vector products of [`ad_hvp`](@ref) into caller-owned
-`results`, a tuple holding one destination array per direction.
+`results`, a tuple holding one destination array per direction. A destination
+of another length than the active array raises before anything is written.
 """
 function ad_hvp!(prepared::PreparedADHVP, results::Tuple, tangents, args...;
                  kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations(results, point)
     _ad_hvps!(prepared.call, results, prepared.preparation, prepared.backend,
               point, _ad_prepared_tangents(point, tangents), contexts)
 end
@@ -5049,12 +5137,14 @@ end
 
 In-place form of [`ad_gradient_and_hvp`](@ref): writes the gradient into
 `gradient` and the Hessian-vector products into `results`, a tuple holding one
-destination array per direction. Returns `(gradient, results)`.
+destination array per direction. Returns `(gradient, results)`. A destination
+of another length than the active array raises before anything is written.
 """
 function ad_gradient_and_hvp!(prepared::PreparedADHVP, gradient,
                               results::Tuple, tangents, args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations((gradient, results...), point)
     _ad_gradient_and_hvp!(
         prepared.call, gradient, results, prepared.preparation,
         prepared.backend, point, _ad_prepared_tangents(point, tangents),
@@ -5172,12 +5262,15 @@ end
     ad_third!(prepared, results, tangents, args...; kwargs...) -> results
 
 Evaluate the third-order directional derivatives of [`ad_third`](@ref) into
-caller-owned `results`, a tuple holding one destination array per direction.
+caller-owned `results`, a tuple holding one destination array per direction. A
+destination of another length than the active array raises before anything is
+written.
 """
 function ad_third!(prepared::PreparedADThird, results::Tuple, tangents, args...;
                    kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations(results, point)
     _ad_third_results!(prepared, results, point,
                        _ad_prepared_tangents(point, tangents), contexts)
 end
@@ -5223,13 +5316,15 @@ end
 In-place form of [`ad_gradient_hvp_and_third`](@ref): writes the gradient into
 `gradient`, and the Hessian-vector products and third-order derivatives into
 `hvps` and `thirds`, tuples holding one destination array per direction.
-Returns `(gradient, hvps, thirds)`.
+Returns `(gradient, hvps, thirds)`. A destination of another length than the
+active array raises before anything is written.
 """
 function ad_gradient_hvp_and_third!(prepared::PreparedADThird, gradient,
                                     hvps::Tuple, thirds::Tuple, tangents,
                                     args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
+    _ad_check_direct_destinations((gradient, hvps..., thirds...), point)
     directions = _ad_prepared_tangents(point, tangents)
     DifferentiationInterface.gradient!(
         prepared.call, gradient, prepared.preparation.gradient,
@@ -5261,7 +5356,8 @@ owned by the preparation and reused by mutating calls.
 
 Returns the `(value, gradient)` pair from
 `DifferentiationInterface.value_and_gradient!`. The destination must be valid
-for the active argument's gradient and is mutated in place. Like
+for the active argument's gradient and is mutated in place. An array of another
+length than the active array raises before anything is written. Like
 [`ad_gradient`](@ref), this prepared object and its DI preparation are not
 thread-safe; use one per concurrent caller.
 """
@@ -5294,7 +5390,7 @@ thread-safe; use one per concurrent caller.
 end
 
 function ad_value_and_gradient!(
-        prepared::PreparedADKernel, gradient, args...; kwargs...)
+        prepared::PreparedADKernel, gradient, args::Vararg{Any,N}; kwargs...) where {N}
     storage = prepared.storage === nothing ? nothing : prepared.storage.point
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs), storage)
@@ -5302,6 +5398,7 @@ function ad_value_and_gradient!(
 end
 
 function _ad_prepared_value_and_gradient!(prepared, gradient, point, contexts)
+    _ad_check_direct_destination(gradient, point)
     result = DifferentiationInterface.value_and_gradient!(
         prepared.call, gradient, _ad_preparation(prepared.preparation), prepared.backend,
         point, contexts...)
@@ -5319,7 +5416,7 @@ primal sweep as `value`. No separate primal call runs. Each call stores fresh
 retained values; a previously returned `retained` is not modified.
 """
 function ad_value_gradient_and_retained!(
-        prepared::PreparedADKernel, gradient, args...; kwargs...)
+        prepared::PreparedADKernel, gradient, args::Vararg{Any,N}; kwargs...) where {N}
     _ad_retained_box(prepared)
     value, gradient = ad_value_and_gradient!(
         prepared, gradient, args...; kwargs...)
@@ -5334,7 +5431,7 @@ returns `(value, gradient, retained)` from one reverse pass, preserving the
 structured gradient as [`ad_value_and_gradient`](@ref) does.
 """
 function ad_value_gradient_and_retained(
-        prepared::PreparedADKernel, args...; kwargs...)
+        prepared::PreparedADKernel, args::Vararg{Any,N}; kwargs...) where {N}
     _ad_retained_box(prepared)
     value, gradient = ad_value_and_gradient(prepared, args...; kwargs...)
     value, gradient, _ad_retained_values(prepared)
@@ -5371,9 +5468,12 @@ function _ad_copy_cotangent!(destination, source)
 end
 
 _ad_check_cotangent_destination(destination::AbstractArray, source) =
-    length(destination) == length(source) ? nothing : throw(DimensionMismatch(
-        "gradient destination has $(length(destination)) elements; " *
-        "its cotangent has $(length(source))"))
+    length(destination) == length(source) ? nothing :
+        _ad_destination_mismatch(length(destination), length(source))
+# Apart from the comparison, whose caller would otherwise pay 1.5 ns per call
+# for the message.
+@noinline _ad_destination_mismatch(got, expected) = throw(DimensionMismatch(
+    "gradient destination has $got elements; its cotangent has $expected"))
 _ad_check_cotangent_destination(::Base.RefValue, source) = nothing
 function _ad_check_cotangent_destination(destination::Tuple, source::Tuple)
     length(destination) == length(source) || throw(DimensionMismatch(
@@ -5393,6 +5493,16 @@ _ad_check_cotangent_destination(destination, source) = throw(ArgumentError(
     "or tuple destinations; got $(typeof(destination)) for a " *
     "$(typeof(source)) cotangent. Use ad_value_and_gradient for an " *
     "out-of-place structured gradient."))
+
+# A destination that the backend writes into directly. Enzyme takes it as the
+# shadow of the active input and does not compare the lengths: a shorter one is
+# written past its end, without an error.
+_ad_check_direct_destination(destination::AbstractArray, point::AbstractArray) =
+    _ad_check_cotangent_destination(destination, point)
+_ad_check_direct_destination(destination, point) = nothing
+_ad_check_direct_destinations(destinations::Tuple, point) =
+    foreach(destination -> _ad_check_direct_destination(destination, point),
+            destinations)
 
 # Unchecked writes; `_ad_copy_cotangent!` has validated the structure.
 _ad_write_cotangent!(destination::AbstractArray, source) = copyto!(destination, source)

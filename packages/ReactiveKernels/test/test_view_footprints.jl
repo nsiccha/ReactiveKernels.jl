@@ -424,6 +424,115 @@ reference(kind, u, d, t) = begin
     -sum(abs2, fill(0.1, length(d.picks[t])) .- m; init = 0.0) / 2
 end
 
+# A producer's body may also be one call of a function, or one inner plate.
+called(a, t) = a * t
+@kernel plain_call(x::Vector{Float64}, s::Float64, picks::Vector{Int}) = begin
+    values = plate(x, Ref(s)) do a, t
+        called(a, t)
+    end
+    entries = plate(picks) do p
+        exp(values[p])
+    end
+end
+@kernel inner_plate(x::Vector{Float64}, s::Float64, picks::Vector{Int}) = begin
+    scaled = s .* x
+    values = plate(x) do a
+        plate(scaled) do b
+            a * b
+        end
+    end
+    entries = plate(picks) do p
+        sum(values[p])
+    end
+end
+@testset "reads through a producer of one call or one inner plate" begin
+    x, s, picks = [0.1, 0.2, 0.3], 2.0, [2, 3, 1]
+    for (kernel, value, reads) in ((plain_call, i -> exp(2x[i]), i -> [i]),
+                                   (inner_plate, i -> x[i] * 2sum(x), i -> :whole)),
+        locality in (:ignore, :error)
+
+        spec = plate_cell(kernel, :entries; index = :row, name = :selected, locality)
+        cell = prepare(spec; have = (:x, :s, :picks, :row), want = :selected, bound = (; picks))
+        for row in 1:3
+            @test cell(x, s, row) ≈ value(picks[row])
+            @test partition_footprint(cell, x, s, row).x == reads(picks[row])
+        end
+    end
+end
+
+# Cells that call functions passed in `bindings`. 0.2.411 refused them, failed
+# in a call, or read more of the arrays that hold their indices.
+near(k, j) = mod1(k + j, 4)
+nearest(z) = clamp(round(Int, z), 1, 4)
+passed(source) = kernel_from_expr(source; mod = @__MODULE__, bindings = (; near, nearest))
+passed_cell(source, have; bound, locality = :error) = prepare(
+    plate_cell(passed(source), :terms; index = :t, locality); have = (have..., keys(bound)..., :t), want = :terms_cell, bound)
+@testset "cells that call passed functions" begin
+    u, rows, picks = [0.1, 0.2, 0.3, 0.4], [1, 2, 3], [2, 1, 3]
+    # An array read only to find an index is read, and computed, at the cell's row.
+    found = passed_cell(:(found(u::Vector{Float64}, w::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        values = plate(rows) do r
+            u[near(w[r], 1)] + u[near(w[r], 2)]
+        end
+        terms = plate(picks) do p
+            exp(values[p])
+        end
+        return terms
+    end), (:u, :w); bound = (; rows, picks))
+    @test found(u, [1, 2, 3], 1) ≈ exp(u[3] + u[4])
+    @test partition_footprint(found, u, [1, 2, 3], 1).w == [2]
+    made = passed_cell(:(made(z::Vector{Float64}, table::Vector{Float64}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        x = plate(z) do a
+            sqrt(a)
+        end
+        values = plate(rows) do r
+            2 * table[nearest(x[r])]
+        end
+        terms = plate(picks) do p
+            exp(values[p])
+        end
+        return terms
+    end), (:z,); bound = (; table = u, rows, picks))
+    @test made([1.0, 4.0, -9.0], 1) ≈ exp(2u[2])
+    @test partition_footprint(made, [1.0, 4.0, -9.0], 1).z == [2]
+    # An array without a row form, which the cell reads whole.
+    summed = passed_cell(:(summed(u::Vector{Float64}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        field = cumsum(u)
+        values = plate(rows) do r
+            sum(field[near(r, j)] for j in 1:2; init = 0.0)
+        end
+        terms = plate(picks) do p
+            exp(values[p])
+        end
+        return terms
+    end), (:u,); bound = (; rows, picks))
+    @test summed(u, 1) ≈ exp(sum(cumsum(u)[3:4]))
+    # A producer over a matrix.
+    grid = passed_cell(:(grid(u::Vector{Float64}, R::Matrix{Int}, picks::Vector{Int}) = begin
+        v = 2 .* u
+        values = plate(R) do r
+            v[near(r, 1)] + 1.0
+        end
+        terms = plate(picks) do p
+            exp(values[p, 2])
+        end
+        return terms
+    end), (:u, :R); bound = (; picks), locality = :ignore)
+    @test grid(u, [1 2; 2 3; 3 1], 1) ≈ exp(2u[4] + 1)
+    # `end` of an outer index inside a generator.
+    ending = passed_cell(:(ending(w::Vector{Float64}, q::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        v = q .+ 0
+        values = plate(rows) do r
+            sum(w[sum(v[near(k, j)] for k in 1:(end - 2); init = 0)] for j in 1:2; init = 0.0)
+        end
+        terms = plate(picks) do p
+            exp(values[p])
+        end
+        return terms
+    end), (:w, :q); bound = (; rows, picks), locality = :ignore)
+    @test ending(u, [1, 0, 1, 1], 1) ≈ exp(u[1] + u[2])
+end
+
 @testset "cell footprints follow reads through views" begin
     for (kind, k) in ((:selected, selected), (:coupled, coupled), (:weighted, weighted)),
             d in cases()

@@ -7,7 +7,7 @@
   read and write without a check of their own. The loop stays as it was where a row reads or writes at a position that it looks up, as in
   `effect[group[i]]`, where it reads a matrix, or where it reads a vector that is not among those the plate runs over. Arrays of different lengths
   give the same error as before. The rows may be added up in another order, so that value and slopes can differ in their last digits.
-  For such a gradient `cpp_source` needs ReactiveKernelsCpp 0.1.18. An earlier one refuses it with "source construct `loopinfo` is not translated yet".
+  For such a gradient `cpp_source` needs ReactiveKernelsCpp 0.1.19. An earlier one refuses it with "source construct `loopinfo` is not translated yet".
 - With `prepare_nonallocating`, the gradient of a loop made one or two vectors anew in each call where the loop starts from a vector and a number that
   both have a slope, as in `gamma = v .+ sum(w)`. It makes none now. Value and slopes keep their digits.
 

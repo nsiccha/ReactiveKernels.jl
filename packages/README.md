@@ -78,8 +78,9 @@ julia --startup-file=no --project=docs docs/make.jl
 compiled code of the core (`test_backend_loading.jl`), then checks for type piracy in
 ReactiveKernels, its extensions and the local packages. Run just the
 piracy check with `julia --project=packages packages/test_piracies.jl`.
-Passing package names or `--exclude=<name>` to `packages/test.jl` skips the
-repository-wide check and restricts the package tests to the selection.
+Passing package names to `packages/test.jl` restricts the package tests to them and
+skips the two checks after them. `--exclude=<name>` leaves out one package and keeps
+the checks.
 After the name of `ReactiveKernelsFlatPPL`, `ReactiveKernelsJS`,
 `ReactiveKernelsDistributionKernels` or `ReactiveKernelsPPLExamples`, test files choose what runs, for example
 `packages/test.jl ReactiveKernelsPPLExamples test_lda_example.jl`.

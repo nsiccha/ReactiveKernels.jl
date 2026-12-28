@@ -22,6 +22,238 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.426
+
+- `ReactiveKernels.Emission` exports `dotted_keywords(refuse, ex)` for code
+  generators. It splits a dotted call with keywords, `f.(x; k = v)`, into the
+  arguments that broadcast and the keyword values that go whole to every call.
+  ReactiveKernelsCpp 0.1.18 and ReactiveKernelsJAX 0.1.12 use it. Native
+  kernels already ran these calls and do not change.
+
+## 0.2.425
+
+- **Fixed:** the text of `string(code_expr(kernel))` is Julia syntax again for a kernel that
+  writes `x'`. The program had `'` on a generated name, which Julia prints as `var"#x#op1"'`
+  and does not read back: the text gave a `ParseError`, or, as for `x' .+ y'`, another program
+  without an error. The program now calls `Base.adjoint`, which `'` stands for, and computes
+  what it did.
+- **Fixed, wrong value, without an error:** in a module that defines a `'` of its own, a kernel
+  prepared with `prepare` called Base's `adjoint` for `x'` instead of the module's function.
+
+## 0.2.424
+
+- `prepare_nonallocating`, and the samplers and gradients prepared through it,
+  no longer warns that a plate over concretely typed arrays is not type stable
+  when its cells index arrays ahead of work the rows share, as in
+
+  ```julia
+  loc = mu[s] .+ field[j]
+  m = 1.0 * loc
+  ls = log(sigma)
+  ```
+
+  The program runs the first cell's reads once ahead of its loop. It typed
+  `mu[s]` there as `Any`, so `.+` over two numbers kept an untyped
+  (`Ref{Any}`) cache slot, which the type-stability check reported at
+  `_cache_apply_as!`. The numbers are now added directly, without a slot.
+  Values and gradients are unchanged: the program already checked the slot's
+  content against the type of the result.
+
+## 0.2.423
+
+- **Fixed, wrong value:** two calls that differ only in the type of a written number, such as `g(x, 1)`
+  and `g(x, 1.0)`, are no longer taken for the same call. `g` may have a method for each.
+  - `ReactiveKernels.@additive_endpoints`: where two recipes of the total had such fixed terms, the
+    live part of one could be added to the fixed term of the other. In an example the two
+    parts added up to 0.644 for a score of 2.144. Such recipes now have no fixed term in common.
+  - `merge` and `compose` kept the definition of one kernel and ignored the other without a message,
+    so the result depended on their order.
+- **Breaking:** `merge` and `compose` now refuse two definitions of a name that differ in the type of a
+  written number, also where both give the same value, as `x + 1` and `x + 1.0` do for a
+  `Float64`. Write the number the same way in both, or name the later definition with `replace = (:y,)`.
+
+## 0.2.422
+
+- The check of each row's power in a summed `plate` can be printed as a WebGPU
+  shader. See ReactiveKernelsWGSL 0.1.7. Native results are the same.
+
+## 0.2.421
+
+- **Fixed: a slope was `NaN` with the generated reverse pass of a plate.** This
+  concerns `with_plate_reverse(f, true)` alone, which is off by default. A plate
+  that reads `z[g]` and also has a shared active number, such as a scale, summed
+  `z[j]` times its cotangent over all groups. A group that no row reads has the
+  cotangent zero, and an infinite or `NaN` value of it made the shared number's
+  slope `NaN`. Such a group now adds nothing, as in Enzyme's own reverse pass.
+  Where `z` is differentiated too, a group that rows do read, with a cotangent
+  of exactly zero, adds nothing either. That is the true slope wherever the
+  plate's value is finite, and Enzyme's own reverse pass gives `NaN` there. With
+  the shared number alone differentiated, each cell forms its own product, and
+  the slope stays `NaN` in both.
+
+## 0.2.420
+
+- **Fixed, wrong value: the log density of a regression with bound data at a tiny scale,** where the
+  coefficients meet the data exactly. With bound data the core keeps a least-squares fit in place of
+  the rows. Its best coefficients were right to about 32 digits only, and dividing by the square of a
+  tiny scale made that visible, without an error. With 434 rows, four coefficients and `s = 1e-60`, the
+  log density was 59,054.15 where 59,560.50 is right. Kernels with `X * beta .+ alpha[g]` were wrong
+  from about `s = 1e-12`, there also for data met up to rounding.
+  - Binding now keeps coefficients that meet every row exactly as they are, and tests that in exact
+    arithmetic. Any other fit has to be close enough to the best one for every scale; if it is not, the
+    binding goes over its rows.
+  - A fit with a matrix and groups is corrected from the original rows where its residual is small
+    beside the terms, for example for responses around 1e8. Its values can then change in the last
+    digits.
+  - A kept sum of exactly 0 counts where binding has proven it: some coefficients meet every row of the
+    data exactly, offsets and computed columns included. The rows themselves can round there. For `X * q`
+    with `X = [z ones(n) x]`, a tiny `z` is lost in `(z + 1) - x`.
+  - Where a fit leaves only the last digits of its terms, binding computes that rest as in threefold
+    precision before it gives the fit up. That needs data that enter the fit unrounded.
+  - Any other call that cannot use its kept sum now adds up the rows as the kernel writes them, for
+    example at scales whose square is no normal number. Before, a kernel with `X * q`, groups or both
+    added up rows formed from the fit's terms, and their order of addition differs: `(t + a) + b` for
+    `t + (a + b)`. With several plates over such means, each decides by itself.
+    Sums with weights per row that a call changes keep their own check, which this does not touch.
+  - Binding such a fit takes one more pass over the rows.
+
+## 0.2.419
+
+- **Fixed, wrong value without an error:** where the start and the output times of an ODE solve
+  (`rk_ode_rk45_tol`, `rk_ode_bdf_tol`) were both 32-bit numbers, the last output could belong to
+  a later time. For `u' = -0.7u` from `0.1f0` with outputs at `[0.3f0, 0.7f0, 1.9f0]` it was 8 %
+  too small. The other outputs of such solves can change in their last digits.
+- **Fixed, wrong value:** these solves returned `NaN` at an output where the right-hand side is not
+  finite, also where the solution is an ordinary number. The output before it was `NaN` too, and
+  the one after it if that was the last. With `(t^2 - 1) / (t - 1)`, which is 0/0 at `t = 1` only,
+  outputs at 0.5, 1 and 2 were all `NaN`. An output is now the state that the solver saved. That
+  also takes two calls of the right-hand side less for each output. Not repaired: while Enzyme
+  differentiates, the outputs are computed as before, so the gradient of such a solve can still
+  be `NaN`. C++, JAX and JavaScript have solvers of their own.
+
+## 0.2.418
+
+- **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
+  number for the same call. With `g(z, ::Int) = z` and `g(z, ::Float64) = 2z`, the sum of
+  `g(y, 1) * g(y, 1.0) - log(b)` over `[1.0, 3.0]` was 8.61 at `b = 2` where Julia gives 18.61. It now
+  has Julia's value. Kernels with bound data were right.
+- **Fixed, wrong value at the ends of the range:** a summed plate computes a factor that all cells
+  share once, and uses it only while it is a normal number. A product on the way to it could lose its
+  digits without notice: the sum of `y / b / b * c` was 0.375 where Julia gives 0.333, at
+  `y = b = 3 * 2.0^535` and `c = 2.0^535`. Now each step is checked, and the plate's own loop runs
+  where one is no normal number.
+
+## 0.2.417
+
+- **Faster first use of large models.** A program that is evaluated once is no
+  longer compiled as one function: Julia's interpreter runs its steps, and only
+  the operations and long loops it calls are compiled. This applies to the
+  evaluation at the exemplar with which `prepare_ad` over a
+  `NonAllocatingKernel` sizes its buffers, and to the first call of
+  `partition_footprint` or `partition_footprints` for a kernel (the second call
+  compiles the footprint kernel, as the first did before). For a model with 835
+  parameters, the sizing evaluation took 1.1 s instead of 7.7 s. Kernels whose
+  code a package image holds keep using that code.
+- That evaluation at the exemplar now computes only the operations that have a
+  buffer and what they read, not the kernel's value. If the program throws only
+  in the rest, such as the sum of a log density, `prepare_ad` no longer warns
+  that operations allocate on every gradient call, because none does for that
+  reason. Values and gradients are unchanged.
+
+## 0.2.416
+
+- **Fixed: a sum over a plate could wrap around** where the cells are small whole numbers and their
+  type is not known before the call, for example because a cell calls a function whose result Julia
+  cannot infer. Three `Int8` cells 100, 50 and 100 gave `-6`; they give 250 now. Such a plate keeps
+  its cells and Julia's `sum` adds them, which takes an array of the cells per call. A plate whose
+  cell type Julia knows is computed as before; declaring the cell's type avoids the array.
+- **A sum over cells of two number types works** where the two have no common zero, such as `Float32`
+  in one arm and `Float64` in the other. It threw a `MethodError`. An empty plate of such cells still
+  does, as `sum(Union{Float32,Float64}[])` does.
+
+## 0.2.415
+
+- **Fixed, wrong value:** a block inside a kernel's statement that ends by assigning a name gives the
+  value of that assignment. Where nothing else read the name, the assignment was removed and its value
+  with it.
+  - An arm of an `if` could then give the value of the step before, without an error. With
+    `y = if a > 0; z = a + 1.0; t = a; else …` and `z` read later, `y` was `a + 1.0` where Julia gives `a`.
+  - `y = begin t = x end; e = exp.(y); sum(log.(e))` stopped with
+    `MethodError: no method matching exp(::Nothing)`.
+
+  With `simplify = false`, or where `t` is read later, the value was right.
+
+## 0.2.414
+
+- **Fixed:** a gradient written into the caller's array could overwrite other memory.
+  `ad_value_and_gradient!`, `ad_value_and_pullback!`, `ad_hvp!`, `ad_gradient_and_hvp!`,
+  `ad_third!` and `ad_gradient_hvp_and_third!` with one active array did not compare the
+  length of a destination with that of the array. With Enzyme a shorter destination was
+  written past its end without an error, and in a longer one the entries behind the
+  gradient were set to zero.
+- **Breaking:** a destination of another length now throws a `DimensionMismatch` before
+  anything is written, as it already did with several active inputs. Pass an array with
+  one entry for each entry of the active array, such as `similar(x)`.
+
+## 0.2.413
+
+- **Fixed, lost digits:** a cell of a summed plate in which an entry of the data and a number that
+  all cells share stand in one sum, such as `x - s`, is left as written. The sum was taken as
+  `sum(x) - n * s`, the difference of two large numbers. With 1,000 times in seconds since 1970
+  the sum of `0.001 * (x - s)` had seven right digits, and with 10 times in nanoseconds it was 0.0
+  where Julia gives 1.792. It now has Julia's value, for data passed at the call and for bound data.
+  This costs time, with bound data too. For 1,000 rows, `b * (x - s)` takes 34 ns after 19, and
+  185 after 117 with the slopes. A cell that divides by a shared number divides in every row again:
+  `x - (s + y / b)` takes 99 ns after 32, and 300 after 181 with the slopes.
+- A cell in which a square stands beside the entry is still taken apart if it would otherwise divide
+  or call a function for what all cells share, as in the LogNormal density
+  `-0.5 * ((log_y - m) / b)^2 - log(b) - log_y`. With an `m` for each row its code is
+  what it was. With one `m` for all rows the generated code changes, and the last digit can change.
+
+## 0.2.412
+
+- **Fixed:** takes back both changes of 0.2.411, which broke `plate_cell` for
+  cells that worked in 0.2.410:
+  - A cell that reads another plate's value stopped with
+    "type #f has no field f" or "type _AuthoredPlateOp has no field f" where
+    that plate's body is only one call of a function, or only an inner plate,
+    that takes something of the whole plate, as `f(a, t)` with `t` from `Ref(s)`.
+  - For cells that call a function passed in the `bindings` of
+    `kernel_from_expr`, some with `locality = :error` were refused, some failed
+    when called or in the device form, and some read a whole array where they had
+    read one entry.
+
+  Such a function used to find indices makes the cell read the whole array again,
+  as in 0.2.410, and `exp(v[end - r])` in a cell can again throw
+  "UndefVarError: `end` not defined".
+
+## 0.2.411
+
+**Broken, do not use. Use 0.2.412**, which takes back both changes.
+
+- **Fixed:** a plate cell that calls a function passed in the `bindings` of
+  `kernel_from_expr` to find its indices, as `coord` and `slots` in
+  `sum(w[j] * v[coord(a, r, j)] for j in slots(a, r); init = 0.0)`, reads only
+  those entries of `v`. It read every entry, and so did `partition_footprint`
+  and a cell prepared with `locality = :error`. The bound function is called
+  also where the module has another one of its name. `jax_source` and
+  `cpp_source` export such a cell as before: there it reads all of `v`.
+- **Fixed:** a cell that indexes with `end` or `begin` inside a larger
+  expression, such as `exp(v[end - r])`, could throw
+  "UndefVarError: `end` not defined".
+
+## 0.2.410
+
+- On Julia 1.11 and later, a prepared pullback of a non-allocating kernel no
+  longer copies its seed and its arguments on every call when ragged data has
+  an empty row. The copies grew with the data: 20 kB per call for 700 numbers.
+  The numbers were right. A step and a state of a stateful kernel whose arrays
+  stand in containers no longer copy for the same reason.
+- `ad_gradient`, `ad_value_and_gradient` and its forms, `ad_pushforward`,
+  `ad_value_and_pushforward`, `ad_accumulate!` and `ad_accumulator_storage`
+  know the types of their arguments where Julia does not inline the call.
+  They were compiled for arguments of any type there, and allocated.
+
 ## 0.2.409
 
 - Fixed a wrong result in `data_split` and preparation with bound inputs.

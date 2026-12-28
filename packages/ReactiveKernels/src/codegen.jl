@@ -235,10 +235,16 @@ end
 # Julia's `DimensionMismatch` for unequal shapes. `_PlateFirstCell{T}` holds
 # the place of a concrete `T`, and an empty plate's total is then Julia's sum
 # of no `T` values, `zero(T)`, which fails exactly as `sum(T[])` does.
+# Where the cells' type is not known before the call, adding them one by one
+# need not give their `sum`, which widens small integers, starts with the first
+# two cells and splits more than 1,024 of them into halves. That matters for cells
+# of several types. So `_PlateCells` keeps the cells, and Julia's `sum` adds them
+# after the loop. It costs an array of the cells, on a path without concrete
+# types; a declared cell type avoids it.
 # A non-numeric abstract `T` (usually `Any`, which Julia's inference can produce
 # for a cell that calls a nested prepared kernel; see `_declare_typed_output!`)
-# says nothing about the cells, so `_PlateTotalSeed` holds the place instead.
-# An empty plate still needs a zero without any cell: that seed carries the
+# says nothing about the cells, not even for an empty plate, which still needs
+# a zero without any cell: its `_PlateCells` carries the
 # fallback element type `F` (the axis marker's element type, or a scan
 # consumer's output type), whose zero the total then takes, and a non-numeric
 # `F` asks for the cell type to be declared. The fallback is passed as the
@@ -246,27 +252,45 @@ end
 # non-concrete `T`: an unconditional `eltype(marker)` in the lowered code is a
 # runtime call under native Enzyme when the marker is not an array (Julia 1.12
 # fails to compile it).
-struct _PlateTotalSeed{F} end
 struct _PlateFirstCell{T} end
+struct _PlateCells{T,F}
+    cells::Vector{T}
+end
 
 @inline _plate_fallback_eltype(::Type{F}) where {F} = F
 @inline _plate_fallback_eltype(marker) = eltype(marker)
 
-@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} = Base.reduce_empty(Base.add_sum, T)
+@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} =
+    _sum_starts_at_zero(T) ? Base.reduce_empty(Base.add_sum, T) : _PlateCells{T,T}(T[])
 @inline _plate_total_seed(::Type{T}, fallback) where {T} = isconcretetype(T) ?
-    _PlateFirstCell{T}() : _PlateTotalSeed{_plate_fallback_eltype(fallback)}()
+    _PlateFirstCell{T}() : _PlateCells{T,_plate_fallback_eltype(fallback)}(T[])
+
+# Whether additions to a zero give the `sum` of cells of the number type `T`. A
+# union has such a zero where all its types are small signed or all small unsigned
+# integers, which `sum` widens alike, and where it has `Int` and types that an
+# `Int` 0 leaves as they are, such as `Float64`. `Bool` or the small signed
+# integers may be with them, not both: `true + Int8(1)` is an `Int8`.
+@inline _sum_starts_at_zero(::Type{T}) where {T} = T <: Number && (isconcretetype(T) ||
+    T <: Union{Int8,Int16,Int32} || T <: Union{UInt8,UInt16,UInt32} ||
+    T isa Union && Int <: T && (_int_zero_is_neutral(T, Bool) ||
+                                _int_zero_is_neutral(T, Union{Int8,Int16,Int32})))
+@inline _int_zero_is_neutral(@nospecialize(T), @nospecialize(Small)) =
+    T isa Union ? _int_zero_is_neutral(T.a, Small) && _int_zero_is_neutral(T.b, Small) :
+    T === Int || T <: Small || isconcretetype(T) && promote_type(Int, T) === T
 
 @inline _plate_total_add(total, cell) = total + cell
-@inline _plate_total_add(::Union{_PlateTotalSeed,_PlateFirstCell}, cell) = cell
+@inline _plate_total_add(::_PlateFirstCell, cell) = cell
+@inline _plate_total_add(total::_PlateCells, cell) = (push!(total.cells, cell); total)
 
 @inline _plate_total_value(total) = total
-@inline _plate_total_value(::_PlateTotalSeed{F}) where {F} = _plate_empty_total(F)
 @inline _plate_total_value(::_PlateFirstCell{T}) where {T} = zero(T)
+@inline _plate_total_value(total::_PlateCells{T,F}) where {T,F} =
+    isempty(total.cells) ? _plate_empty_total(F) : sum(total.cells)
 
 # The partial total of one index run (`index_runs.jl`) starts as the plate
 # total does: at the numeric total's zero, or from the run's first cell.
 @inline _plate_run_seed(total) = zero(total)
-@inline _plate_run_seed(total::Union{_PlateTotalSeed,_PlateFirstCell}) = total
+@inline _plate_run_seed(total::_PlateFirstCell) = total
 @inline _plate_run_seed(total::AbstractArray) = _PlateFirstCell{typeof(total)}()
 
 _plate_empty_total(::Type{F}) where {F<:Number} = zero(F)
@@ -1392,8 +1416,9 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
             push!(block.args, :($plate_eltype = $cell_type))
         end
         # Without the peel the total starts at its zero, as the empty arm's
-        # does; a cell type that is not a number may have none.
-        push!(unpeeled_conditions, :($plate_eltype <: $(Number)))
+        # does; any other needs the peel.
+        push!(unpeeled_conditions,
+              :($(GlobalRef(@__MODULE__, :_sum_starts_at_zero))($plate_eltype)))
         if pointwise_lhs !== nothing
             buffer_type = something(pointwise_type, plate_eltype)
             allocation = :($(GlobalRef(@__MODULE__, :_scan_similar_output))($xs, $buffer_type))
@@ -1411,7 +1436,10 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
             $(GlobalRef(@__MODULE__, :_plate_total_add))($total_seed, $cell_output)))
         push!(empty_output.args, :($total_lhs =
             $(GlobalRef(@__MODULE__, :_plate_total_value))($total_seed)))
-        push!(loop_output.args, :($total_lhs = $total_lhs + $cell_output))
+        push!(loop_output.args, :($total_lhs =
+            $(GlobalRef(@__MODULE__, :_plate_total_add))($total_lhs, $cell_output)))
+        push!(final_output.args, :($total_lhs =
+            $(GlobalRef(@__MODULE__, :_plate_total_value))($total_lhs)))
     end
     terminal_init = Expr(:block)
     if terminals !== nothing
@@ -7294,8 +7322,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     accumulator = total_lhs === nothing ? nothing : gensym(:plate_total)
     if accumulator !== nothing
         # `zero(T)` for the inferred concrete `T` — never a `zero(Int)` seed
-        # against `Float64` cells. Without a concrete or numeric `T`, the first
-        # cell starts the total, and only an empty plate falls back to
+        # against `Float64` cells. Without such a `T` the total keeps its cells
+        # for Julia's `sum`, and only an empty plate falls back to
         # `zero(eltype(marker))`.
         seed = Expr(:call, GlobalRef(@__MODULE__, :_plate_total_seed),
                     plate_eltype, marker)
@@ -8607,6 +8635,12 @@ const _LS_ARM_MARK = LineNumberNode(0, Symbol("#least-squares-arm"))
 _ls_arm_block(statements) = Expr(:block, _LS_ARM_MARK, statements...)
 _is_ls_arm_block(node) = node isa Expr && node.head === :block &&
     !isempty(node.args) && first(node.args) == _LS_ARM_MARK
+# A region whose statistics' arm can leave for its row arm (`_ls_refusable`): the
+# row arm stands behind the statistics' arm, first in the last statement's `if`.
+const _LS_REGION_MARK = LineNumberNode(0, Symbol("#least-squares-region"))
+_ls_region_block(statements) = Expr(:block, _LS_REGION_MARK, statements...)
+_is_ls_region_block(node) = node isa Expr && node.head === :block &&
+    !isempty(node.args) && first(node.args) == _LS_REGION_MARK
 
 # `ast` with each marked plate block (`_PlateBlock`) a call of its own
 # `_PlateProgram`, or its statements inline where it rebinds a name the rest of
@@ -8708,6 +8742,11 @@ _program_plate_count(node) = 0
 function _program_plate_count(node::Expr)
     node.head === :quote && return 0
     _is_plate_block(node) && return 1
+    if _is_ls_region_block(node)
+        _, rows, rest = last(node.args).args
+        return max(_program_plate_count(rows), _program_plate_count(rest) +
+            sum(_program_plate_count, node.args[2:end-1]; init = 0))
+    end
     if node.head in (:if, :elseif)
         return _program_plate_count(node.args[1]) +
             maximum(_program_plate_count, node.args[2:end]; init = 0)
@@ -8828,7 +8867,7 @@ _inline_native_plate_program(node, call, declared) =
 function _compile_plate_programs(ast, context::Module, native_context::GlobalRef;
                                  vector_tails::Bool = true)
     ast isa _PlateProgram &&
-        return _PlateCall(_compile(ast.ast, context, native_context; vector_tails))
+        return _PlateCall(_compile(_shared_plate_ast(ast), context, native_context; vector_tails))
     ast isa Expr || return ast
     ast.head === :quote && return ast
     Expr(ast.head, Any[_compile_plate_programs(arg, context, native_context; vector_tails)
@@ -9254,6 +9293,10 @@ end
 # a package image that prepared a program held no compiled lowering and every
 # process inferred and compiled it again at its first preparation. Behind the
 # barrier each lowering is inferred on its own, and an image keeps its code.
+# `_lower_with_ops_collecting` calls itself behind the same barrier. Every call
+# has the same compiled body, so one direct call puts a version without code
+# beside the compiled one, and Julia 1.10 enables only the former when it loads
+# the image (`test_image_lowering.jl`).
 # The exemplar types cross it as one vector: a tuple's type holds its length,
 # so every number of HAVE values would compile the whole lowering again.
 function _lower_with_ops(p::Plan; exemplar_types = nothing,
@@ -9397,12 +9440,12 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
                          plate_programs::Bool = false)
     # The footprint variant (`partition_footprint`, plate_partition.jl): the
     # body records every read of a HAVE port and returns them instead of the
-    # wanted values.
+    # wanted values. For the barriers here and below see `_lower_with_ops`.
     footprint && return task_local_storage(
             _FOOTPRINT, _FootprintRecords(footprint_selection, footprint_per_output)) do
-        _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
-                                   plate_element_types, type_hints, exemplar_types, inline_sources,
-                                   shares, cell_have_types, contract_have_types)
+        Base.inferencebarrier(_lower_with_ops_collecting)(p; inline_embedded, native_passes, declare,
+            recycle, pushdowns, outline, plate_element_types, type_hints, exemplar_types, inline_sources,
+            shares, cell_have_types, contract_have_types)::Tuple{Expr,Tuple,Tuple,Tuple}
     end
     # Only the lowering the footprint was asked for records reads and returns
     # them: a lowering nested in it (a plate body, an embedded kernel) runs
@@ -9410,9 +9453,9 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     recording = get(task_local_storage(), _FOOTPRINT, nothing)
     if recording !== nothing
         recording.active && return task_local_storage(_FOOTPRINT, nothing) do
-            _lower_with_ops_collecting(p; inline_embedded, native_passes, declare, recycle, pushdowns, outline,
-                                       plate_element_types, type_hints, exemplar_types, inline_sources,
-                                       shares, cell_have_types, contract_have_types)
+            Base.inferencebarrier(_lower_with_ops_collecting)(p; inline_embedded, native_passes, declare,
+                recycle, pushdowns, outline, plate_element_types, type_hints, exemplar_types, inline_sources,
+                shares, cell_have_types, contract_have_types)::Tuple{Expr,Tuple,Tuple,Tuple}
         end
         recording.active = true
     end
@@ -10119,16 +10162,8 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             guards = Dict(id => region_guards[owner] for (id, owner) in regions),
             recipes = runtime_recipes, ops = runtime_ops))
     push!(body.args, Expr(:return, retval))
-    # Compose before index runs duplicate a cell body into grouped/flat arms;
-    # otherwise those mutually exclusive definitions appear to escape here.
-    inline_embedded && native_passes && (body = _lower_cell_arrays_native(body, runtime_recipes))
-    # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
-    # before index runs group the cells that remain.
-    inline_embedded && native_passes && (body = _lower_summed_plate_factors_native(body, runtime_ops, runtime_recipes, argexprs))
-    # A factored sum of squared residuals over bound data reads its frozen
-    # least-squares statistics (bound_statistics.jl).
-    inline_embedded && native_passes && (body = _lower_bound_statistics_native(body, runtime_ops))
-    inline_embedded && native_passes && (body = _lower_index_runs_native(body, runtime_ops))
+    inline_embedded && native_passes &&
+        (body = _lower_body_native(body, runtime_ops, runtime_recipes, argexprs))
     # A partition with a plan port reads its integer bookkeeping from the
     # port's value, computed once per label; in plan mode the body computes
     # and returns that bookkeeping instead (`_partition_plan_lowering`,
@@ -10143,6 +10178,21 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     ast = Expr(:function, Expr(:tuple, argexprs...), body)
     constants, callables = _lowering_tables(runtime_ops)
     ast, constants, callables, Tuple(runtime_recipes)
+end
+
+# The passes over a lowered body with its embedded kernels and regions, once and
+# in this order. `arguments` are the names the body's function takes.
+function _lower_body_native(body::Expr, ops, recipes, arguments)
+    # Compose before index runs duplicate a cell body into grouped/flat arms;
+    # otherwise those mutually exclusive definitions appear to escape here.
+    body = _lower_cell_arrays_native(body, recipes)
+    # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
+    # before index runs group the cells that remain.
+    body = _lower_summed_plate_factors_native(body, ops, recipes, arguments)
+    # A factored sum of squared residuals over bound data reads its frozen
+    # least-squares statistics (bound_statistics.jl).
+    body = _lower_bound_statistics_native(body, ops)
+    _lower_index_runs_native(body, ops)
 end
 
 # The two tables of a lowering over the operations it collected, one entry per
@@ -10188,7 +10238,8 @@ end
 # (`_slot_type_expr`), so a position the kernel's own body left empty (a
 # recipe whose source runs in that body) is filled again from its recipe
 # (`_recipe_table_entry`); the enclosing lowering keeps it only where its body
-# references it.
+# references it. So is an operation named by position (`_shared_source`), whose
+# recipe holds the one with the authored names.
 Base.@nospecializeinfer function _table_ops(@nospecialize(constants::Tuple),
                                             @nospecialize(callables::Tuple),
                                             @nospecialize(recipes::Tuple))
@@ -10197,7 +10248,7 @@ Base.@nospecializeinfer function _table_ops(@nospecialize(constants::Tuple),
         recipe = getfield(recipes, k)
         op = getfield(callables, k)
         ops[k] = recipe.op isa _BoundConstant ? _BoundConstant(getfield(constants, k)) :
-            op === nothing ? _recipe_table_entry(recipe) : op
+            op === nothing || _is_shared_source(op) ? _recipe_table_entry(recipe) : op
     end
     ops
 end
@@ -11701,11 +11752,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
                   vector_tails::Bool = true)
     _has_inline_plate_programs(ast) &&
         (ast = _inline_plate_programs(ast; expand = _inline_native_plate_program))
-    vector_tails && (ast = _vector_tails(ast))
-    ast = _compile_plate_programs(_lift_comprehensions(ast), context, native_context;
-                                  vector_tails)
-    ast = _distinguish_module_generations(
-        _canonical_embedded(_canonical_locals(_canonical_globals(ast))))
+    ast = _compilable(ast, context, native_context; vector_tails)
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
     # information only, so the compiled code is unchanged.
     ast = _single_loop_iterations(_source_markers(ast))
@@ -11720,10 +11767,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef;
     # generator defined in an older dependency cannot read new global bindings.
     # Julia's macro hygiene resolves globals in `context` while preserving
     # lexical scopes, rather than guessing which symbols in the body are free names.
-    qualified = _single_loop_iterations(macroexpand(context, Expr(:macrocall,
-        native_context, LineNumberNode(0), _split_slurping(ast))))
-    # Hygiene renames every local through the global `gensym` counter again.
-    qualified = _canonical_locals(_native_parameter_names(ast, qualified))
+    qualified = _qualified_program(ast, context, native_context)
     native = Base.invokelatest(RuntimeGeneratedFunction, cache_module, cache_module, qualified)
     # The call needs only the callable's type. A retained body is a mutable
     # `Expr` in every prepared callable, and wherever the generated call is not
@@ -11739,6 +11783,25 @@ end
 
 macro _native_context(ast)
     ast
+end
+
+# `ast` as `_compile` hands it to `RuntimeGeneratedFunctions`: its plate programs
+# compiled, and its names and embedded values in their canonical form.
+function _compilable(ast::Expr, context::Module, native_context::GlobalRef;
+                     vector_tails::Bool = true)
+    vector_tails && (ast = _vector_tails(ast))
+    ast = _compile_plate_programs(_lift_comprehensions(ast), context, native_context;
+                                  vector_tails)
+    _distinguish_module_generations(
+        _canonical_embedded(_canonical_locals(_canonical_globals(ast))))
+end
+
+# `ast` with its globals resolved in `context`, for a cache in another module.
+function _qualified_program(ast::Expr, context::Module, native_context::GlobalRef)
+    qualified = _single_loop_iterations(macroexpand(context, Expr(:macrocall,
+        native_context, LineNumberNode(0), _split_slurping(ast))))
+    # Hygiene renames every local through the global `gensym` counter again.
+    _canonical_locals(_native_parameter_names(ast, qualified))
 end
 
 # From Julia 1.12 on, macro hygiene returns the iteration of every `for` loop

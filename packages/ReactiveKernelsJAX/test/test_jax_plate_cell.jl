@@ -119,4 +119,20 @@ select(spec) = plate_cell(spec, :entries; index = :row, name = :selected, locali
         @test_skip "RK_JAX_PYTHON not set"
     end
 end
+
+# A producer's body may also be one call of a function.
+called(a, t) = a * t
+@testset "JAX cells read through a producer of one call" begin
+    kernel = kernel_from_expr(:(plain_call(x::Vector{Float64}, s::Float64, picks::Vector{Int}) = begin
+        values = plate(x, Ref(s)) do a, t
+            called(a, t)
+        end
+        entries = plate(picks) do p
+            exp(values[p])
+        end
+        return entries
+    end); mod = @__MODULE__)
+    spec = plate_cell(kernel, :entries; index = :row, name = :selected)
+    @test occursin("exp", string(jax_source(spec; have = (:x, :s, :picks, :row), want = :selected, types = (; row = Int))))
+end
 end

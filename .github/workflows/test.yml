@@ -1,6 +1,18 @@
 name: Run tests
 on:
   workflow_dispatch:
+    inputs:
+      part:
+        # Once a day the KB starts each part but `all`, where agents' tests leave runners
+        # free. Together the parts run every job once, at most 7 jobs in each.
+        description: The part to test, a core shard or the rest
+        type: choice
+        default: all
+        options: [all, '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', rest]
+      commit:
+        description: The commit to test; empty for the tip of the branch
+        type: string
+        default: ''
   pull_request:
     # `synchronize` fires on new commits pushed to a PR (unlike `edited`, which
     # only fires on title/body edits), so a pushed fix re-runs the suite.
@@ -9,7 +21,8 @@ permissions:
   actions: write       # let julia-actions/cache evict its own caches
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # With the part, because GitHub cancels a run that waits for another of its group.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.part }}
   # Branch runs finish; only PR runs give way to a newer push. Cancelling on
   # main stopped every run before the ~100-minute example-packages job ended.
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
@@ -22,47 +35,51 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # Leave hosted runners available to other packages.
-      max-parallel: 20
+      # Leave hosted runners available to other packages: a run of everything by hand
+      # takes at most 8 of the account's 40 jobs, and a pull request 20. For a part the
+      # KB counts the free runners itself.
+      max-parallel: ${{ inputs.part == 'all' && 8 || 20 }}
       matrix:
         # Test all three Julia versions on Linux and stable on every system.
         # Running LTS and prerelease on Windows and macOS adds 48 more jobs.
         os: [ubuntu-latest, windows-latest, macOS-latest]
         julia-version: ['lts', '1', 'pre']
-        # A single core job can exceed the hosted runner's six-hour limit.
-        test-shard:
-          - core --shard=1/12
-          - core --shard=2/12
-          - core --shard=3/12
-          - core --shard=4/12
-          - core --shard=5/12
-          - core --shard=6/12
-          - core --shard=7/12
-          - core --shard=8/12
-          - core --shard=9/12
-          - core --shard=10/12
-          - core --shard=11/12
-          - core --shard=12/12
+        # A single core job can exceed the hosted runner's six-hour limit. `inputs.part`
+        # is empty on a pull request, which runs all of them.
+        test-shard: >-
+          ${{ fromJSON(
+            inputs.part == 'rest' && '["acceptance-runtime", "acceptance-benchmarks"]' ||
+            inputs.part && inputs.part != 'all' && format('["core --shard={0}/12"]', inputs.part) ||
+            '[
+            "core --shard=1/12", "core --shard=2/12", "core --shard=3/12", "core --shard=4/12",
+            "core --shard=5/12", "core --shard=6/12", "core --shard=7/12", "core --shard=8/12",
+            "core --shard=9/12", "core --shard=10/12", "core --shard=11/12", "core --shard=12/12",
+            "acceptance-runtime", "acceptance-benchmarks"
+            ]') }}
         exclude:
           - { os: windows-latest, julia-version: 'lts' }
           - { os: windows-latest, julia-version: 'pre' }
           - { os: macOS-latest, julia-version: 'lts' }
           - { os: macOS-latest, julia-version: 'pre' }
-        include:
-          # Acceptance asserts platform-independent semantics once. Repeating
-          # these runtime/benchmark suites on every supported Julia/OS cell
+          # Acceptance asserts platform-independent semantics once, on LTS and Linux.
+          # Repeating these runtime/benchmark suites on every supported Julia/OS cell
           # spent runners proving the same contract.
-          - { os: ubuntu-latest, julia-version: 'lts', test-shard: acceptance-runtime }
-          - { os: ubuntu-latest, julia-version: 'lts', test-shard: acceptance-benchmarks }
+          - { julia-version: '1', test-shard: acceptance-runtime }
+          - { julia-version: '1', test-shard: acceptance-benchmarks }
+          - { julia-version: 'pre', test-shard: acceptance-runtime }
+          - { julia-version: 'pre', test-shard: acceptance-benchmarks }
     steps:
       - uses: actions/checkout@v7
         if: matrix.test-shard != 'acceptance-runtime'
+        with:
+          ref: ${{ inputs.commit }}
       # Benchmark source-attestation tests compare current source with exact
       # historical receipt pins.  Give only that shard the required history;
       # the other matrix cells retain the ordinary shallow checkout.
       - uses: actions/checkout@v7
         if: matrix.test-shard == 'acceptance-runtime'
         with:
+          ref: ${{ inputs.commit }}
           fetch-depth: 0
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
@@ -101,6 +118,7 @@ jobs:
 
   compiled-module-smoke:
     name: compiled-module precompile/load (${{ matrix.julia-version }})
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'rest' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -109,6 +127,8 @@ jobs:
         julia-version: ['1', 'pre']
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
       - uses: julia-actions/setup-julia@v3
@@ -125,9 +145,12 @@ jobs:
           julia --startup-file=no --compiled-modules=yes --project=packages/ReactiveKernels -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(; strict=true); using ReactiveKernels'
 
   nonallocating-integration:
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'rest' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
       - uses: julia-actions/setup-julia@v3
@@ -138,9 +161,17 @@ jobs:
         run: julia --startup-file=no packages/ReactiveKernels/test/run_nonallocating_integration.jl
 
   example-packages:
+    if: ${{ !inputs.part || inputs.part == 'all' || inputs.part == 'rest' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # In one job they take longer than the six hours after which GitHub stops it.
+        packages: [ReactiveKernelsDerivatives, --exclude=ReactiveKernelsDerivatives]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
       - name: Configure git for source dependencies
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
       - uses: julia-actions/setup-julia@v3
@@ -152,14 +183,15 @@ jobs:
       - name: Resolve nested example packages
         run: julia --startup-file=no --project=packages packages/setup.jl
       - name: Test nested example packages
-        run: julia --startup-file=no --project=packages packages/test.jl
+        run: julia --startup-file=no --project=packages packages/test.jl ${{ matrix.packages }}
 
   # Branch protection requires this name. Keep it independent of the matrix
   # and run even after a failure, since a skipped check can allow a merge.
+  # A part skips the jobs of the others, so this check is not for it.
   all-tests:
     name: all tests
     needs: [test, compiled-module-smoke, nonallocating-integration, example-packages]
-    if: always()
+    if: always() && (!inputs.part || inputs.part == 'all')
     runs-on: ubuntu-latest
     permissions: {}
     steps:

@@ -5429,11 +5429,31 @@ end
 _exact_hash(x::QuoteNode, h::UInt) = _exact_hash(x.value, hash(QuoteNode, h))
 _exact_hash(x, h::UInt) = hash(objectid(x), h)
 
-_exact_equal(x::Expr, y::Expr) = x.head === y.head &&
+_exact_equal(x, y) = _exact_equal(===, x, y)
+# The same with `leaf` for what stands in the tree.
+_exact_equal(leaf::F, x::Expr, y::Expr) where {F} = x.head === y.head &&
     length(x.args) == length(y.args) &&
-    all(i -> _exact_equal(x.args[i], y.args[i]), eachindex(x.args))
-_exact_equal(x::QuoteNode, y::QuoteNode) = _exact_equal(x.value, y.value)
-_exact_equal(x, y) = x === y
+    all(i -> _exact_equal(leaf, x.args[i], y.args[i]), eachindex(x.args))
+_exact_equal(leaf::F, x::QuoteNode, y::QuoteNode) where {F} = _exact_equal(leaf, x.value, y.value)
+_exact_equal(leaf::F, x, y) where {F} = leaf(x, y)
+
+# Whether two sources are written the same. `1` and `1.0` are two numbers: a call may have
+# a method for each. A value that a source holds itself is the same as a copy of it: arrays
+# and tuples by their entries, any other of one type by `isequal`.
+_same_code(x, y) = _exact_equal(_same_or_copy, x, y)
+_same_or_copy(x, y) = x === y || typeof(x) === typeof(y) && isequal(x, y)
+_same_or_copy(x::T, y::T) where {T<:Union{Array,Tuple,NamedTuple}} =
+    x === y || keys(x) == keys(y) && all(k -> _same_code(x[k], y[k]), keys(x))
+
+# Each of `sources` once, compared exactly, or by `same`.
+_exact_unique(sources::Vector) = _exact_unique(_exact_equal, sources)
+function _exact_unique(same::F, sources::Vector{T}) where {F,T}
+    kept = T[]
+    for x in sources
+        _any_of(y -> same(x, y), kept) || push!(kept, x)
+    end
+    kept
+end
 
 _has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocall, ex.args))
 
@@ -8785,7 +8805,8 @@ A name has one computation. If both kernels assign it and compute it
 differently, `merge` throws an `ArgumentError` that names it: the merged kernel
 would use one of the two and ignore the other. Equal computations are fine, and
 so is one that a kernel declares with `@recipe` as another way to compute the
-same value.
+same value. `x + 1` and `x + 1.0` are two computations, because a function may
+have a method for each type.
 
 `replace = (:y, ...)` names values that `fragment` computes anew. The merged
 kernel computes them as `fragment` does, and everything in `base` that reads

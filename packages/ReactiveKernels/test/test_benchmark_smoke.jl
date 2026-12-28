@@ -257,9 +257,21 @@ using .ComparisonSourceAttestation
         root, mnist_pin["current"]["git_blob"])
     mnist_current = read(joinpath(root, mnist_pin["path"]), String)
     for edit in ("@recipe W::" => "W::", "vcat(vec(W), b)" => "vcat(b, vec(W))",
+                 "unconstrained[1:(nonreference * feature_count)]" =>
+                     "view(unconstrained, 1:(nonreference * feature_count))",
                  "    feature_count::" => "    @recipe feature_count::")
         changed = replace(mnist_current, edit; count = 1)
         @test changed != mnist_current
+        @test !mnist_model_source_preserves_published_authority(changed, mnist_published)
+        @test !mnist_model_source_matches_recorded_current(changed, mnist_recorded)
+    end
+    # What the optimized kernel says is not made up for by a comment.
+    let line = "        reshape(unconstrained[1:(nonreference * feature_count)],\n"
+        at = findlast(line, mnist_current)
+        changed = mnist_current[1:(first(at) - 1)] *
+            "        reshape(view(unconstrained, 1:(nonreference * feature_count)),\n" *
+            mnist_current[(last(at) + 1):end] * "#" * line
+        @test count(line, changed) == 2
         @test !mnist_model_source_preserves_published_authority(changed, mnist_published)
         @test !mnist_model_source_matches_recorded_current(changed, mnist_recorded)
     end

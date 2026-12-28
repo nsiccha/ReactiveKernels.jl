@@ -119,7 +119,7 @@ Preparation checks the program's type stability. With native Enzyme and the defa
 - Runtime dispatch, runtime differentiation and boxed values trigger a warning once per process or a refusal with `type_stability = :error`.
 - `ad_allocations` covers Julia heap allocations and native allocations such as Enzyme's tape, which `@allocated` misses. The default `:ignore` lists them. Use `:warn` for warnings or `:error` for refusal.
 
-`ad_derivative_report(ad, q, data, scale)` returns findings with source lines. In generated code, look for a `macro expansion` at `rk:<value>:1` for the statement assigning that value, as in `ad_cost_profile`, or `rk:(other statements):1` between statements.
+`ad_derivative_report(ad, q, data, scale)` returns findings with source lines. In generated code, look for a `macro expansion` at `rk:<value>:1` for the statement assigning that value, as in `ad_cost_profile`, or `rk:(other statements):1` between statements. The array a plate fills is named at its loop's call.
 
 For a separately differentiated function such as `copyto!`, the source lines identify a unique call site. With the dogfood repair `derivative_report_call_sites`, findings with multiple callers list each site's source lines in `call_sites`. Warnings and refusals print them all. `Enzyme.call_chains(finding)` gives one complete chain per path.
 

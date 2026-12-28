@@ -91,6 +91,13 @@ for case in PPL_SOURCE_CASES
         get(_KERNELS_PER_EXAMPLE_FILE, case[2], 0) + 1
 end
 
+# `program` with each read of its constant `from` as one of its constant `to`.
+_reading_another_constant(program, from, to) = program
+_reading_another_constant(program::Expr, from, to) =
+    program == :(__constants__[$from]) ? :(__constants__[$to]) :
+    Expr(program.head,
+        Any[_reading_another_constant(arg, from, to) for arg in program.args]...)
+
 @testset "PPL examples evaluate their source authority" begin
     for (_, example_name, owner, source_name, evaluator_name) in
         PPL_SOURCE_CASES
@@ -116,7 +123,15 @@ end
             artifact.kernel, Tuple(artifact.inputs)...,
         )
         @test artifact.output == observed
-        @test code_expr(artifact.kernel) === code_expr(artifact.kernel)
+        # Two calls show the same program. It need not be the same object: on a
+        # CPU with wide vectors `code_expr` builds it anew where a plate sums a
+        # vector softplus.
+        program = code_expr(artifact.kernel)
+        @test string(program) == string(code_expr(artifact.kernel))
+        # The comparison sees another program: here the number of persons, the
+        # first constant, is read from the place of the number of items.
+        example_name == "irt_2pl.jl" &&
+            @test string(program) != string(_reading_another_constant(program, 1, 2))
     end
 end
 
