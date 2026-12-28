@@ -1030,7 +1030,8 @@ const LEFT_FORMS = (
         total = sum(rows)
         return total
     end
-    spec = getglobal(@__MODULE__, full)
+    # `full` is newer than the world this loop runs in, as in `whole_kernel`.
+    spec = Base.invokelatest(getglobal, @__MODULE__, full)
     k, own = Base.invokelatest(prepare, spec), Base.invokelatest(prepare, spec; simplify = false)
     f = @eval (xi, s, b) -> $cell
     @test !_factored(k)
