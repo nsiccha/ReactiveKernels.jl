@@ -11746,20 +11746,33 @@ struct _ModuleGenerations
     generations::Tuple
 end
 
-# Each path's module objects in the order they were first named. Their indices
-# are their generations, so a collected module keeps its slot.
-const _MODULE_GENERATIONS = Dict{Tuple{Vararg{Symbol}},Vector{WeakRef}}()
-const _MODULE_GENERATIONS_LOCK = ReentrantLock()
+# Each path's module objects, the last one named first. A collected module
+# keeps its generation. A law's endpoint is compiled in a generated function's
+# generator, so this table has no lock (`_EntryChain`).
+struct _ModuleGeneration
+    path::Tuple{Vararg{Symbol}}
+    ref::WeakRef
+    generation::Int
+end
+const _MODULE_GENERATIONS = _entry_chains(_ModuleGeneration, 256)
 
 function _module_generation(m::Module)
     path = fullname(m)
-    @lock _MODULE_GENERATIONS_LOCK begin
-        named = get!(() -> WeakRef[], _MODULE_GENERATIONS, path)
-        for (index, ref) in pairs(named)
-            ref.value === m && return index - 1
+    chain = _MODULE_GENERATIONS[hash(path) % length(_MODULE_GENERATIONS) + 1]
+    first = @atomic :acquire chain.first
+    while true
+        generation = 0
+        link = first
+        while link !== nothing
+            named = link.entry
+            if named.path == path
+                named.ref.value === m && return named.generation
+                generation = max(generation, named.generation + 1)
+            end
+            link = link.next
         end
-        push!(named, WeakRef(m))
-        length(named) - 1
+        first, added = _add_entry!(chain, first, _ModuleGeneration(path, WeakRef(m), generation))
+        added && return generation
     end
 end
 

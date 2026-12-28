@@ -1243,8 +1243,7 @@ const _OBJECT_FULL_SPECS_LOCK = ReentrantLock()
 const _OBJECT_FULL_SPECS_LIMIT = 256
 
 Base.@nospecializeinfer function _kernel_object_full_spec(@nospecialize(object))
-    (ccall(:jl_generating_output, Cint, ()) == 0 && !ccall(:jl_is_in_pure_context, Bool, ())) ||
-        return _kernel_object_built_full_spec(object)
+    _keeps_results() || return _kernel_object_built_full_spec(object)
     world = _task_world()
     kept = @lock _OBJECT_FULL_SPECS_LOCK get(_OBJECT_FULL_SPECS, object, nothing)
     kept !== nothing && first(kept) == world &&

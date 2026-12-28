@@ -1569,7 +1569,7 @@ end
 
 # Whether `f` is Julia's own: of Base, Core or a standard library.
 function _julia_function(@nospecialize(f))
-    mod = Base.moduleroot(_parentmodule(f))
+    mod = _module_root(_parentmodule(f))
     mod === Base || mod === Core || nameof(mod) in
         (:LinearAlgebra, :Random, :Statistics, :SparseArrays, :SuiteSparse)
 end
@@ -1811,7 +1811,7 @@ Base.@nospecializeinfer function _type_may_store(@nospecialize(T), memo, depth::
     T isa DataType && isconcretetype(T) && !(T <: Union{Number,AbstractString,AbstractArray,Symbol,Module,Type}) ||
         return false
     _plain_function(T) && return _function_may_store(T.instance, memo)
-    depth < 4 && !startswith(String(nameof(Base.moduleroot(parentmodule(T)))), "ReactiveKernels") &&
+    depth < 4 && !startswith(String(nameof(_module_root(parentmodule(T)))), "ReactiveKernels") &&
         _any_of(F -> _type_may_store(F, memo, depth + 1), fieldtypes(T))
 end
 
@@ -1836,7 +1836,7 @@ function _holds_writer(@nospecialize(v), memo, left::Base.RefValue{Int}, depth::
     v isa Function && _function_may_store(v, memo) && return true
     T = typeof(v)
     depth < 4 && _may_hide_function(T, 2) &&
-        !startswith(String(nameof(Base.moduleroot(parentmodule(T)))), "ReactiveKernels") || return false
+        !startswith(String(nameof(_module_root(parentmodule(T)))), "ReactiveKernels") || return false
     holds(@nospecialize(part)) = (left[] -= 1) < 0 || _holds_writer(part, memo, left, depth + 1)
     v isa Array && return _any_of(k -> isassigned(v, k) && holds(v[k]), 1:length(v))
     # Not `values(v)`, which other packages extend for their dictionaries.
