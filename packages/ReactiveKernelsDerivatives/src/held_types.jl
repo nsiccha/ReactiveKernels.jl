@@ -83,13 +83,17 @@ end
 """
 The `value` for a name that is declared as a `T`, which the gradient holds as one already. Where Julia has it under another type it converts, as in
 `S::Matrix{Float64} = cholesky(K).L`. So the name gets a value of its own, with the type that this gives. Where Julia can have a `T` already, as for
-`LowerTriangular(A) .+ 1.0`, it can hand back the array itself: a write into it shows under both names, so there is one value for both.
+`LowerTriangular(A) .+ 1.0`, it can hand back the array itself: a write into it shows under both names, so there is one value for both. Whether it does shows
+only in the run, so a write into an array with two names is refused then (`lower_store!`).
 """
 as_declared_in_julia!(b::Builder, value, T) = value
 function as_declared_in_julia!(b::Builder, value::Symbol, T::Type)
     b.forward && T <: Array && b.types[value] <: T || return value
     J = julias_type(b, value)
-    J === Any || any(N -> N <: T, Base.uniontypes(J)) ? (return value) : nothing
+    if J === Any || any(N -> N <: T, Base.uniontypes(J))
+        J <: T || push!(b.held.perhaps_copied, value)
+        return value
+    end
     made = copied!(b, value)
     keep_maker!(b, made, MadeBy(convert, Any[T, value], false))
     made

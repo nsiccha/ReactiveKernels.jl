@@ -25,6 +25,7 @@ const OWN = quote
     of_vector(v::Vector{Float64}) = sum(v); of_vector(v::AbstractVector) = 2.0 * sum(v)
     by_constructor(A) = sum(typeof(A)([1.0 2.0; 3.0 4.0])); by_nfields(A) = nfields(A); by_isdefined(A) = isdefined(A, :uplo) ? 1.0 : 2.0
     kind_by_turns(L, y) = (n = 0; while n < kind(L); n += 1; end; n * y); rows_by_turns(L, y) = (n = 0; while n < size(L, 1); n += 1; end; n * y)
+    declared_inside(x) = (w::M = x; w[1, 1] = 5.0; sum(w)); handed_back(x) = (w::M = x; w)
     half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
     @generated same_code(A) = :(size(A, 1) * 1.0); @generated generated(A) = A <: T ? :(1.0) : :(2.0); caught(A) = (r = 0.0; try; r = 1.0 * kind(A); error("x"); catch; end; r)
 end
@@ -83,8 +84,9 @@ const STAYS_RIGHT = [
     "(R = begin y[1] > 0 || error(\"no\"); A .* 2.0 end; of_matrix(R) + sum(R))",
     "(S::M = q[1] > 0 ? C.L : A; sum(S))", "(S::M = C.L; R = S; of_matrix(R .* 2.0))",
     # One array under two names shows a write in both. A converted one is another array.
-    "(x = LowerTriangular(A) .+ q[1]; w::M = x; x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .+ q[1]; w::M = x; w[1, 1] = 5.0; sum(x))", "(w::M = LowerTriangular(A) .+ q[1]; w[1, 1] = 5.0; sum(w))",
-    "(x = exp.(LowerTriangular(A)); w::M = x; x[1, 1] = 5.0; sum(w) + sum(x))", "(x = A .* 2.0; w::M = x; x[1, 1] = 5.0; sum(w))",
+    "(w::M = LowerTriangular(A) .+ q[1]; w[1, 1] = 5.0; sum(w))", "(w::M = LowerTriangular(A) .* 2.0; for i in 1:3; w[i, i] = q[i]; end; sum(w))", "(x = A .* 2.0; w::M = x; x[1, 1] = 5.0; sum(w))",
+    "(x = A .* 2.0; w::M = x; w[1, 1] = 5.0; sum(x))", "(x = Symmetric(A) + q[1] * I; w::M = x; w[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .* 2.0; w::M = x; sum(w) + sum(x))",
+    "(x = LowerTriangular(A) .* 2.0; w::M = copy(x); x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .+ q[1]; w::M = copy(x); w[1, 1] = 5.0; sum(x))",
     "one_method(C.L)", "one_method(LowerTriangular(A) .* 2.0)", "by_a_wide_isa(C.L)", "any_tuple((C.L, 1.0))", "size_in_a_closure(C.L) * q[1]", "with_keyword(C.L; by = 2.0)", "rows(C.L) * q[1]",
     "checked(C.L)", "sum(square, C.L)", "by_generator(C.L) * q[1]", "same_code(C.L) * q[1]", "size(C.L, 1) * q[1]", "(eltype(C.L) === Float64 ? 1.0 : 2.0) * q[1]", "tr(C.L)", "logdet(C.L)", "maximum(C.L)", "sum(abs2, C.L)", "kind(LowerTriangular(A)) * q[1]",
     "(v = q; w = 0.0; for t in 1:2; w += of_vector(v); v = v .* 2.0; end; w)",
@@ -106,6 +108,13 @@ const STAYS_RIGHT = [
     m = a_module(); Core.eval(m, OWN)
     @test endswith(said(m, line), "Where a plain matrix is meant, write `Matrix(…)` around it")
     @test verdict(a_kernel(m, "($THERE; $plain)")...) == :right
+end
+# Julia makes a copy for the name with the type where the array is a triangle, and none where it is a matrix. For these it knows only one or the other.
+@testset "a write into one of two names: $line" for line in ("(x = LowerTriangular(A) .* 2.0; w::M = x; x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .* 2.0; w::M = x; w[1, 1] = 5.0; sum(x))",
+        "(x = LowerTriangular(A) .+ q[1]; w::M = x; x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .+ q[1]; w::M = x; w[1, 1] = 5.0; sum(x))", "(x = LowerTriangular(A) .* 2.0; w::M = x; for i in 1:3; x[i, i] = 5.0; end; sum(w))",
+        "(x = LowerTriangular(A) .* 2.0; declared_inside(x) + sum(x))", "(x = LowerTriangular(A) .* 2.0; w = handed_back(x); x[1, 1] = 5.0; sum(w))", "(x = LowerTriangular(A) .* 2.0; w::M = x; x .= 1.0; sum(w))")
+    m = a_module(); Core.eval(m, OWN)
+    @test startswith(said(m, line), r"`lp`: .*a write into `") && (contains(said(m, line), "which another value may share") || endswith(said(m, line), "Where two arrays are meant, write `copy(…)` for one of them"))
 end
 @testset "other ways to go by a type" begin
     m = a_module(); Core.eval(m, OWN)

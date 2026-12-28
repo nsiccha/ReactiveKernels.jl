@@ -54,8 +54,10 @@ struct HeldTypes
     asked::Vector{Any}
     # The values whose type is being found out, and whether it was asked for on the way.
     open::Dict{Symbol,Bool}
+    # The arrays under a name that is declared with a type, where it is not known whether Julia has made a copy for that name.
+    perhaps_copied::Set{Symbol}
 end
-HeldTypes() = HeldTypes(Dict{Symbol,Vector{Any}}(), Dict{Symbol,Any}(), Any[], Dict{Symbol,Bool}())
+HeldTypes() = HeldTypes(Dict{Symbol,Vector{Any}}(), Dict{Symbol,Any}(), Any[], Dict{Symbol,Bool}(), Set{Symbol}())
 
 """
     Builder

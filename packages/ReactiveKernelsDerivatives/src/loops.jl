@@ -863,6 +863,8 @@ function lower_store!(b::Builder, s::Scope, target, source; type = Any)
     end
     array = lower!(b, s, target.args[1])
     own_array(b, target.args[1], array)
+    array in b.held.perhaps_copied && has_one_name(b, s, target.args[1], array, "which has a second name, and Julia may have made a copy where one was declared " *
+        "with a type. Where two arrays are meant, write `copy(…)` for one of them")
     T, E = type_in(b, s, type), eltype(b.types[array])
     T isa Type && !(E <: T) && refuse("the write `", target, "::", type, " = …`, where the array has entries of the type ", E)
     n = length(target.args) - 1

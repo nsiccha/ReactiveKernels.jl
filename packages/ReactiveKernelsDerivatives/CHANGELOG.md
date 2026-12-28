@@ -14,6 +14,10 @@
   This refuses some gradients that were right: Julia leaves open whether `LowerTriangular(A) .+ 1.0` is a triangle or a matrix, so a function
   that tells the two apart is refused there, also under a name that is declared as a `Matrix{Float64}`. `Matrix(LowerTriangular(A) .+ 1.0)` is taken.
   Not asked are functions that have a rule here, such as `logsumexp`: a method of yours for one of these and for such a type is still not seen.
+- **Fixed:** value and slope were wrong without an error after `x = LowerTriangular(A) .* 2.0` and `w::M = x`, with `const M = Matrix{Float64}`, where an entry
+  of `x` or of `w` is written: Julia makes a copy for `w`, and the gradient had one array. For `LowerTriangular(A) .+ 1.0` Julia makes none, and which
+  one it is shows only in the run. So the write is refused where such an array has two names; `w::M = copy(x)` is taken. An array with one name is
+  written into as before.
 - `parent(x)` and `x.data` of a triangle or a `Symmetric` that a product or a sum gives are refused where a slope goes through them. Julia stores
   other numbers in the half that is not read, and not the same ones in every version.
 

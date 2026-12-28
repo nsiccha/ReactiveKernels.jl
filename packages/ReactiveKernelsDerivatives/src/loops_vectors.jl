@@ -690,10 +690,9 @@ function not_shared(b::Builder, s::Scope, name::Symbol, array)
     shows_nowhere(b, name, array)
     has_one_name(b, s, name, array)
 end
-function has_one_name(b::Builder, s::Scope, name::Symbol, array)
+function has_one_name(b::Builder, s::Scope, name, array, why = "which another value may share")
     mine = memory(b, array)
-    count(part -> !isdisjoint(memory(b, part), mine), Iterators.flatten(map(pieces, held(s)))) == 1 ||
-        refuse("a write into `", name, "`, which another value may share")
+    count(part -> !isdisjoint(memory(b, part), mine), Iterators.flatten(map(pieces, held(s)))) == 1 || refuse("a write into `", name, "`, ", why)
 end
 "The values that the names have here, those that a `let` hides included."
 held(s::Scope) = Any[collect(values(s.names)); s.hidden]
