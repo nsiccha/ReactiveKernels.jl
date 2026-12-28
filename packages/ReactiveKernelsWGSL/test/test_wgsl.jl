@@ -1160,6 +1160,38 @@ end
     end
     @test prepare(wgsl_square_sum; want = :total)([1.0e-19, 1.6e-19], 1.0e-19) ≈ 3.56
 end
+# With another part beside the power, Julia looks at the bits of each row's power, which are 64. A shader
+# has those of 32 bits (`_plate_key` in `storage.jl`), and it was refused for the largest number of 64 bits.
+@kernel wgsl_power_beside(y::Vector{Float64}, x::Vector{Float64}, b::Float64, c::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        ((yi / b)^2 - xi) * c
+    end
+    total::Float64 = sum(cells)
+end
+@kernel wgsl_power_beside_32(y::Vector{Float32}, x::Vector{Float32}, b::Float32, c::Float32) = begin
+    cells = plate(y, x) do yi, xi
+        ((yi / b)^2 - xi) * c
+    end
+    total::Float32 = sum(cells)
+end
+@testset "wgsl_source: a power beside another part, with a factor that the rows share" begin
+    # In the second the squares of `y` are below the smallest normal number of 32 bits, and in the third above the
+    # largest. The last has a row of zero, which is no reason to compute each row by itself.
+    for (y, x, b, c) in (([0.3, -1.2], [0.5, 0.1], 0.7, 1.3), ([1.0e-19, 1.6e-19], [0.5, 0.0], 1.0e-19, 1.3),
+                         ([1.0e20, 2.0e20], [1.0, 1.0], 1.0e20, 0.5), ([0.0, -1.2], [0.5, 0.1], 0.7, 1.3)),
+            (kernel, T, pairs) in ((wgsl_power_beside, Float64, false), (wgsl_power_beside, Float64, true), (wgsl_power_beside_32, Float32, false))
+        given = (; y = T.(y), x = T.(x), b = T(b), c = T(c))
+        right = sum((big(yi) / big(b))^2 * big(c) - big(xi) * big(c) for (yi, xi) in zip(y, x))
+        source = wgsl_source(kernel, given...; pairs)
+        @test !occursin("18446744073709551615", source.shader)
+        if rk_wgsl_available(source)
+            got = rk_wgsl_evaluate(source, (; given.y, given.x, b = [given.b], c = [given.c]), 1)
+            @test all(iszero, got["failures"])
+            @test isapprox(only(got["total"]), right; rtol = 1e-5)
+        end
+        @test isapprox(prepare(kernel)(given...), right; rtol = 4 * eps(T))
+    end
+end
 # Julia's `inv` of a complex number takes a short way from 7.67e-20 on, with the smallest
 # normal number of 32 bits, and squares the larger part there. The square of 8e-20 is below
 # that number. A device has Julia's long way alone: with the first part the larger one, with

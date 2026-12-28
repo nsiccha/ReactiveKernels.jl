@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7
+
+- `wgsl_source` accepts a summed `plate` with a power beside another part and a factor
+  that all rows share, such as the sum of `((y / b)^2 - x) * c`. It was refused with "the
+  number 18446744073709551615, which a 32-bit number of WGSL cannot hold". Requires
+  ReactiveKernels 0.2.418.
+
 ## 0.1.6
 
 - `wgsl_source` accepts a `plate` whose cells evaluate `evalpoly(x, c)` with
