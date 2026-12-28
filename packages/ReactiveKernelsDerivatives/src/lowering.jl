@@ -262,7 +262,7 @@ function type_in(b::Builder, s::Scope, x::Expr)
 end
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
-    T isa Type && atom_type(b, value) <: T && return value
+    T isa Type && atom_type(b, value) <: T && return as_declared_in_julia!(b, value, T)
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
     T isa Type && is_a_copy(b, value, T) && return copied!(b, value)

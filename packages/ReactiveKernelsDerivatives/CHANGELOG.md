@@ -9,11 +9,11 @@
   happened where such a function asks with `isa`, `typeof` or a `where`, also further inside, over data alone, and with Julia's `parent`, which
   reads what a `Symmetric` stores. This was so in 0.1.3 and 0.1.4. Such a gradient is refused now, and the function and both types are named.
   Where it is not known which type Julia has, the gradient is refused too. A function that does the same for both types is taken as before.
+  A matrix inside of a tuple, a named tuple or a pair, or given by keyword, is looked at too. A name that is declared with a type has that one, as
+  in `S::Matrix{Float64} = LowerTriangular(A) .* 2.0`, where Julia converts.
   This refuses some gradients that were right: Julia leaves open whether `LowerTriangular(A) .+ 1.0` is a triangle or a matrix, so a function
   that tells the two apart is refused there.
   Not asked are functions that have a rule here, such as `logsumexp`: a method of yours for one of these and for such a type is still not seen.
-  Not seen either is a named tuple or a pair with a matrix whose type Julia leaves open, as in `f((l = LowerTriangular(A) .* 2.0,))`, where `f`
-  has a method for exactly the type of that named tuple or pair. Value and slope are wrong without an error there, as before.
 - `parent(x)` and `x.data` of a triangle or a `Symmetric` that a product or a sum gives are refused where a slope goes through them. Julia stores
   other numbers in the half that is not read, and not the same ones in every version.
 

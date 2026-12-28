@@ -389,7 +389,9 @@ function typed_matrix!(b::Builder, s::Scope, head::Expr, args)
         any(a -> is_active(b, a), atoms) && refuse("`", M, "` runs a method of yours here, which the gradient does not take")
         return apply!(b, M, reference!(b, M), atoms, false)
     end
-    matrix_call!(b, M, atoms)
+    made = matrix_call!(b, M, atoms)
+    keep_maker!(b, made, MadeBy(M, atoms, false))
+    made
 end
 named_constant(s::Scope, x) = x
 named_constant(s::Scope, x::Expr) = nothing

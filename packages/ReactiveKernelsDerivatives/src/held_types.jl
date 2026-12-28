@@ -46,7 +46,20 @@ The type that Julia has in the kernel for the value `a`, a `Union` where it can 
 gradient has is not put in its place there. What a number can be besides is up to `may_be!`.
 """
 julias_type(b::Builder, a) = atom_type(b, a)
-julias_type(b::Builder, p::Parts) = type_of_parts(a -> julias_type(b, a), p)
+julias_type(b::Builder, p::Parts) = each_type_of_parts(a -> julias_type(b, a), p)
+"""
+The type of the parts `p`, where `type_of` gives the one that Julia has for a part. The type of a named tuple or of a pair names those of its parts, so with a
+part `M` that can have two types `(a = M,)` is one named tuple or another. It is `Any` where a part is not known, and where there are more than 16.
+"""
+function each_type_of_parts(type_of, p::Parts)
+    types = Any[type_of(a) for a in p.atoms]
+    Union{} in types && return Union{}
+    p.names === nothing && return Tuple{types...}
+    each = Any[Base.uniontypes(T) for T in types]
+    Any in types || prod(length, each; init = 1) > 16 ? Any : one_of(Ts -> type_of_parts(identity, Parts(Any[Ts...], p.names)), Iterators.product(each...))
+end
+"The `Union` of what `f` gives for each of the `xs`."
+one_of(f, xs) = foldl((T, x) -> Union{T,f(x)}, xs; init = Union{})
 function julias_type(b::Builder, a::Symbol)
     (; types, open) = b.held
     own = b.types[a]
@@ -67,10 +80,23 @@ function julias_type(b::Builder, a::Symbol)
     copy!(types, known)
     types[a] = Any
 end
+"""
+The `value` for a name that is declared as a `T`, which the gradient holds as one already. Where Julia has it under another type it converts, as in
+`S::Matrix{Float64} = LowerTriangular(A) .* 2.0`. So the name gets a value of its own, with the type that this gives.
+"""
+as_declared_in_julia!(b::Builder, value, T) = value
+function as_declared_in_julia!(b::Builder, value::Symbol, T::Type)
+    b.forward && T <: Array && b.types[value] <: T || return value
+    J = julias_type(b, value)
+    J === Any || J <: T ? (return value) : nothing
+    made = copied!(b, value)
+    keep_maker!(b, made, MadeBy(convert, Any[T, value], false))
+    made
+end
 function makers_of(b::Builder, a::Symbol)
     makers = get(Vector{Any}, b.held.makers, a)
-    # `vec(v)` can hand back `v` itself, which says nothing of `v`.
-    any(m -> !(m isa MadeBy && a in m.args), makers) && return makers
+    # `vec(v)` can hand back `v` itself, which says nothing of `v`. So does `(l = v,).l`, as a function with a keyword reads it.
+    any(m -> !(m isa MadeBy && a in reduce(vcat, map(leaves, m.args); init = Any[])), makers) && return makers
     # What a rule writes on its way no function of the author's gets. This is a call that the kernel makes without a name for the function, as `[a, b]`.
     s = get(b.definitions, a, nothing)
     s isa Statement && Base.moduleroot(home_of(Core.Typeof(s.f))) !== (@__MODULE__) ? Any[MadeBy(s.f, s.args, s.dotted); makers] : Any[Any]
@@ -83,10 +109,9 @@ function type_given(b::Builder, m::MadeBy, own)
     # A value that a loop makes of itself, on the first way round.
     any(==(Union{}), types) && return Union{}
     if m.f isa Recipe
-        all(isconcretetype, types) || return Any
-        # The core makes a plain array for the cells, and says so for some of Julia's arrays. A package can have its own arrays for that.
-        recipe_kind(m.f) === :plate && own <: Array && all(T -> by_convention(home_of(T)), types) && return own
-        return type_if_known(result_type(m.f, types))
+        each = Any[Base.uniontypes(T) for T in types]
+        prod(length, each; init = 1) <= 16 && all(Ts -> all(isconcretetype, Ts), each) || return Any
+        return one_of(Ts -> type_as_a_whole(m.f, Any[Ts...], own), Iterators.product(each...))
     end
     f, over = by_julia(m.f, m.args, types)
     k = f in (getproperty, getfield, getindex) && length(m.args) == 2 && !m.dotted ? last(m.args) : nothing
@@ -103,6 +128,10 @@ struct Gives{T} end
 "`x.data`, or `x[2]` of a tuple, with the name or the number `k` that stands in the text. The type follows from that."
 struct ReadBy{k} end
 (::ReadBy{k})(f, x) where {k} = f(x, k)
+function type_as_a_whole(r::Recipe, types, own)
+    # The core makes a plain array for the cells, and says so for some of Julia's arrays. A package can have its own arrays for that.
+    recipe_kind(r) === :plate && own <: Array && all(T -> by_convention(home_of(T)), types) ? own : type_if_known(result_type(r, types))
+end
 type_if_known(R) = is_known(R) ? R : Any
 is_known(R) = R isa Union ? is_known(R.a) && is_known(R.b) : R !== Union{} && (isconcretetype(R) || Base.isdispatchtuple(Tuple{R}))
 
@@ -229,6 +258,8 @@ function flows_on(f, As, Bs)
         S, T = of(As[2]), of(Bs[2])
         return S !== nothing && T !== nothing && (As[1] <: S) == (Bs[1] <: T) && all(isconcretetype, (As[1], Bs[1]))
     end
+    # Julia asks so for the keywords that a function is given. A named tuple has each of its parts from the start.
+    f === isdefined && return all(T -> T <: NamedTuple, (As[1], Bs[1])) && fieldnames(As[1]) == fieldnames(Bs[1])
     # `x === nothing` is asked of what `iterate` gives. Whether that can be `nothing` has to be the same.
     k = f === (===) ? findfirst(k -> As[k] === Bs[k] === Nothing, 1:2) : nothing
     k === nothing || return (Nothing <: As[3-k]) == (Nothing <: Bs[3-k])

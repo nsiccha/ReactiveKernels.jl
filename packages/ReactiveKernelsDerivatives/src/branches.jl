@@ -18,6 +18,8 @@ function checked!(b::Builder, value, check)
     check === nothing || never(b, value) ? value : never(b, check) || value === nothing ? check : begin
         name = write!(b, after, value, check; base = value isa Symbol ? value : :v)
         value isa Symbol && is_array(b.types[value]) && shaped_like!(b, name, value)
+        # It is the value itself, under the type that Julia has for it.
+        keep_maker!(b, name, value)
         name
     end
 end

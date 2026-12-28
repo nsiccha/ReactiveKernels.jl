@@ -8,7 +8,7 @@ using ReactiveKernelsDerivatives: GradientError
 include("verdicts.jl")
 
 const OWN = quote
-    const T = LowerTriangular{Float64,Matrix{Float64}}
+    const T = LowerTriangular{Float64,Matrix{Float64}}; const M = Matrix{Float64}
     kind(L::T) = 1; kind(L::AbstractMatrix) = 2; outer(A) = kind(A) * sum(A)
     by_parameter(L::LowerTriangular{E,M}) where {E,M} = M === Matrix{Float64} ? sum(L) : 2.0 * sum(L)
     by_isa(L) = L isa T ? sum(L) : 2.0 * sum(L); by_typeof(L) = typeof(L) === T ? sum(L) : 2.0 * sum(L); by_a_wide_isa(L) = L isa AbstractMatrix ? sum(L) : 2.0 * sum(L)
@@ -18,8 +18,13 @@ const OWN = quote
     both(A, B) = kind(B) * sum(A); has_data(A) = hasproperty(A, :data) ? 1 : 2; rows(A, w = nothing) = w === nothing ? size(A, 1) : w
     one_method(x) = sum(x .* 2.0) + x[2, 1]; square(x) = x * x; by_generator(A) = sum(size(A, 1) * i for i in 1:3)
     checked(A) = size(A, 1) == size(A, 2) ? sum(A) : throw(DimensionMismatch("not $(size(A))")); with_keyword(x; by = 1.0) = by * sum(x); peek(A) = A.data[1, 2] > 0.1
+    of_named(t::NamedTuple{(:l,),Tuple{T}}) = sum(t.l); of_named(t::NamedTuple) = 2.0 * sum(t.l); by_named(t) = t isa NamedTuple{(:l,),Tuple{T}} ? sum(t.l) : 2.0 * sum(t.l)
+    of_pair(p::Pair{Symbol,T}) = sum(p.second); of_pair(p::Pair) = 2.0 * sum(p.second); any_named(t) = sum(t.l); any_pair(p) = sum(p.second)
+    sum_kw(; l) = sum(l); sum_or(; l = 1.0) = sum(l); two_kw(; l, r) = sum(l) * r; kind_kw(; l) = kind(l) * sum(l)
+    of_matrix(A::Matrix{Float64}) = sum(A); of_matrix(A::AbstractMatrix) = 2.0 * sum(A); squares(A) = sum(abs2, A)
     of_vector(v::Vector{Float64}) = sum(v); of_vector(v::AbstractVector) = 2.0 * sum(v)
     by_constructor(A) = sum(typeof(A)([1.0 2.0; 3.0 4.0])); by_nfields(A) = nfields(A); by_isdefined(A) = isdefined(A, :uplo) ? 1.0 : 2.0
+    kind_by_turns(L, y) = (n = 0; while n < kind(L); n += 1; end; n * y); rows_by_turns(L, y) = (n = 0; while n < size(L, 1); n += 1; end; n * y)
     half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
     @generated same_code(A) = :(size(A, 1) * 1.0); @generated generated(A) = A <: T ? :(1.0) : :(2.0); caught(A) = (r = 0.0; try; r = 1.0 * kind(A); error("x"); catch; end; r)
 end
@@ -55,20 +60,41 @@ const HELD_AS_IN_JULIA = ["C.U", "transpose(C.U)", "cholesky(Symmetric(S, :L)).L
     end
 end
 
-const REFUSED = ["kind(C.L) * q[1]", "outer(C.L)", "by_parameter(C.L)", "by_isa(C.L)", "by_typeof(C.L)", "of_a_tuple((C.L, 1.0))", "in_a_closure(C.L) * q[1]", "kind(LowerTriangular(K) .* 2.0) * q[1]",
+const REFUSED = ["outer(begin y[1] > 0 || error(\"no\"); C.L end)", "outer(begin y[1] > 0 || error(\"no\"); LowerTriangular(A) .* 2.0 end)", "(R = begin y[1] > 0 || error(\"no\"); Symmetric(A) + q[1] * I end; of_matrix(R))",
+    "kind(C.L) * q[1]", "outer(C.L)", "by_parameter(C.L)", "by_isa(C.L)", "by_typeof(C.L)", "of_a_tuple((C.L, 1.0))", "in_a_closure(C.L) * q[1]", "kind(LowerTriangular(K) .* 2.0) * q[1]",
     "spread(LowerTriangular(K) .* 2.0) * q[1]", "hides(LowerTriangular(K) .* 2.0) * q[1]", "both(C.L, LowerTriangular(K) .* 2.0)", "has_data(LowerTriangular(A) .* 2.0) * q[1]", "sum(outer, (C.L, C.L))",
     "(C.L isa T ? 1.0 : 2.0) * q[1]", "(typeof(C.L) === T ? 1.0 : 2.0) * q[1]", "sum(parent(q[1] * Symmetric(K)))", "sum(parent(Symmetric(K) + q[1] * I))", "sum(parent(LowerTriangular(K) .* 2.0)) * q[1]",
-    "minimum(parent(Diagonal(q) .* 2.0))", "by_constructor(LowerTriangular(K) .* 2.0) * q[1]", "by_nfields(Symmetric(K) + q[1] * I) * q[1]", "by_isdefined(Symmetric(K) + q[1] * I) * q[1]",
-    "generated(LowerTriangular(K) .* 2.0) * q[1]", "caught(LowerTriangular(K) .* 2.0) * q[1]"]
+    "minimum(parent(Diagonal(q) .* 2.0))", "by_constructor(LowerTriangular(K) .* 2.0) * q[1]", "by_nfields(Symmetric(K) + q[1] * I) * q[1]", "by_isdefined(Symmetric(K) + q[1] * I) * q[1]", "(isdefined(Symmetric(K) + q[1] * I, :uplo) ? 1.0 : 2.0) * q[1]",
+    "generated(LowerTriangular(K) .* 2.0) * q[1]", "caught(LowerTriangular(K) .* 2.0) * q[1]",
+    # The type of a named tuple or of a pair names those of its parts, and keywords come in one.
+    "of_a_tuple((LowerTriangular(K) .* 2.0, 1.0)) * q[1]", "of_named((l = C.L,))", "of_named((l = LowerTriangular(K) .* 2.0,)) * q[1]", "of_named((l = LowerTriangular(A) .* 2.0,))",
+    "by_named((l = LowerTriangular(K) .* 2.0,)) * q[1]", "of_pair(:l => C.L)", "of_pair(:l => LowerTriangular(A) .* 2.0)", "kind_kw(; l = LowerTriangular(A) .* 2.0)", "kind_kw(; l = C.L)",
+    # A name that is declared as something wider gets what is there, and one of another matrix does not change it.
+    "(S::AbstractMatrix = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S = LowerTriangular(A) .* 2.0; R::M = S; of_matrix(S) + sum(R))"]
 # These are refused too, by what is known of them already: whether `parent` only reads what it gets, and what a call may hand out.
 const REFUSED_BEFORE = ["sum(first(map(parent, (Symmetric(K) + q[1] * I,))))", "sum(parent(LowerTriangular(LowerTriangular(K) * q[1])))", "spread(C.L) * q[1]", "hides(C.L) * q[1]"]
-const STAYS_RIGHT = ["one_method(C.L)", "one_method(LowerTriangular(A) .* 2.0)", "by_a_wide_isa(C.L)", "any_tuple((C.L, 1.0))", "size_in_a_closure(C.L) * q[1]", "with_keyword(C.L; by = 2.0)", "rows(C.L) * q[1]",
+const STAYS_RIGHT = [
+    # A value behind a check is the value itself.
+    "(D = begin y[1] > 0 || throw(DomainError(y[1])); cholesky(S) end; logdet(D.L))", "sum(begin y[1] > 0 || error(\"no\"); C.L end)", "of_matrix(begin y[1] > 0 || error(\"no\"); A end)",
+    "(R::M = begin y[1] > 0 || error(\"no\"); LowerTriangular(A) .* 2.0 end; of_matrix(R))", "(R = begin y[1] > 0 || error(\"no\"); (a = A, b = C.L) end; of_matrix(R.a) + sum(R.b))",
+    "(s = 0.0; for j in 1:3; R = begin y[j] > 0 || error(\"no\"); A .* z[j] end; s += of_matrix(R); end; s)",
+    "(R = begin y[1] > 0 || error(\"no\"); A .* 2.0 end; of_matrix(R) + sum(R))",
+    # The name is a plain matrix, whichever arm runs.
+    "(S::M = q[1] > 0 ? LowerTriangular(A) .* 2.0 : A; of_matrix(S))", "(S::M = LowerTriangular(A) .* 2.0; R = S; of_matrix(R .* 2.0))",
+    "one_method(C.L)", "one_method(LowerTriangular(A) .* 2.0)", "by_a_wide_isa(C.L)", "any_tuple((C.L, 1.0))", "size_in_a_closure(C.L) * q[1]", "with_keyword(C.L; by = 2.0)", "rows(C.L) * q[1]",
     "checked(C.L)", "sum(square, C.L)", "by_generator(C.L) * q[1]", "same_code(C.L) * q[1]", "size(C.L, 1) * q[1]", "(eltype(C.L) === Float64 ? 1.0 : 2.0) * q[1]", "tr(C.L)", "logdet(C.L)", "maximum(C.L)", "sum(abs2, C.L)", "kind(LowerTriangular(A)) * q[1]",
     "(v = q; w = 0.0; for t in 1:2; w += of_vector(v); v = v .* 2.0; end; w)",
     # What a sum over an axis and a write into a whole vector give is known too, also in a loop.
     "of_vector(vec(sum(A; dims = 1)))", "of_vector(vec(sum(exp, A; dims = 1)))", "(v = q; for t in 1:2; v = vec(sum(v .+ K; dims = 1)) .- q; end; of_vector(v))",
     "(v = q .* 1.0; w = zeros(3); for t in 1:2; for j in 1:3; w[j] = of_vector(v .+ K[:, j]); end; v .= w; end; of_vector(v))",
     # A function under dots gets numbers. What it gives makes a vector, also where it has a branch.
+    "any_named((l = LowerTriangular(A) .* 2.0,))", "any_pair(:l => LowerTriangular(A) .* 2.0)",
+    "sum_kw(; l = q)", "sum_kw(; l = A)", "sum_kw(; l = LowerTriangular(A))", "sum_kw(; l = LowerTriangular(A) .* 2.0)", "sum_kw(; l = C.L)", "sum_kw(; l = LowerTriangular(K) .* 2.0) * q[1]", "sum_or(; l = C.L)", "sum_or(; l = LowerTriangular(A) .* 2.0)", "two_kw(; l = A, r = q[2])",
+    # The unit matrix has a rule of its own. A name that is declared as a plain matrix holds one, also where Julia has to convert for that.
+    "of_matrix(Matrix{Float64}(I, 3, 3)) * q[1]", "of_matrix(exp.(A) + q[2] .* Matrix{Float64}(I, 3, 3))", "(S::M = exp.(A) + q[2] .* Matrix{Float64}(I, 3, 3); of_matrix(S))",
+    "of_matrix(A .+ Matrix(q[2] * I, 3, 3))", "of_matrix(A + Matrix(1.0I, 3, 3))", "(S::M = LowerTriangular(A) .* 2.0; of_matrix(S))", "(S::Matrix = LowerTriangular(A) .* 2.0; of_matrix(S))",
+    "(S::M = C.L; of_matrix(S))", "(S::M = Symmetric(A) + q[1] * I; of_matrix(S))", "(S::M = LowerTriangular(A) .+ 1.0; of_matrix(S))",
+    "(S = LowerTriangular(A) .* 2.0; R::M = S; sum(S) + of_matrix(R))",
     "sum(leaky.(q))", "of_vector(leaky.(q))", "of_vector(leaky.(view(q, 1:2)))", "sum(leaky.(LowerTriangular(A) .* 2.0))", "of_vector(vec(leaky.(A)))"]
 @testset "other ways to go by a type" begin
     m = a_module(); Core.eval(m, OWN)
@@ -95,10 +121,14 @@ end
             "x = scan(y; init = 0.0) do s, yt\n t = s + ASKS(L) * yt * q[1]\n (t, t)\nend\nlp::Float64 = sum(x)" => "kind",
             "x = scan(y; init = 0.0) do s, yt\n t = s + ASKS(L) * yt\n (t, t)\nend\nlp::Float64 = sum(x) * q[1]" => "kind",
             "cells = plate(y) do yi\n M = L * 2.0\n ASKS(M) * yi\nend\nlp::Float64 = sum(cells) * q[1]" => "kind",
-            "cells = plate(y) do yi\n inner = plate(z) do zi\n  ASKS(L) * yi * zi\n end\n sum(inner)\nend\nlp::Float64 = sum(cells) * q[1]" => "kind")
+            "cells = plate(y) do yi\n inner = plate(z) do zi\n  ASKS(L) * yi * zi\n end\n sum(inner)\nend\nlp::Float64 = sum(cells) * q[1]" => "kind",
+            # A function with a `while` is called for each cell.
+            "cells = plate(y) do yi\n ASKS_by_turns(L, yi) * q[1]\nend\nlp::Float64 = sum(cells)" => "kind")
         @test (body, contains(refusal(replace(body, "ASKS" => asks)), "can go by the type of what it gets, and Julia has a ")) == (body, true)
         @test (body, refusal(replace(body, "ASKS" => "rows"))) == (body, "")
     end
+    # What all cells share and one of them makes.
+    @test refusal("cells = plate(y) do yi\n w = z .* 2.0\n of_vector(w) * yi * q[1]\nend\nlp::Float64 = sum(cells)") == ""
     # A plate gives a plain vector, also over a part of one.
     @test refusal("w = view(q, 1:2)\ncells = plate(w) do x\n x * 2.0\nend\nlp::Float64 = of_vector(cells)") == ""
 end
@@ -116,6 +146,16 @@ end
         @test verdict(a_kernel(m, lines[2])...) in (:right, :refused)
     finally
         Base.delete_method(which(Core.eval(m, :logsumexp), Tuple{LowerTriangular{Float64,Matrix{Float64}}}))
+    end
+end
+
+# A sum over a dotted call is tried as a loop. An array that is a constant of the module cannot be read in one, and then the steps from before that try are put
+# back. So are the calls that were asked about.
+@testset "a call before a loop that is not taken" begin
+    m = a_module()
+    Core.eval(m, :(const given = [1.1, 0.4, -0.6]; chosen(a, b) = b > 0 ? b^2 : -b))
+    for line in ("sum(chosen.(given, q[1]))", "s = chosen(1.0, q[2]); s * sum(chosen.(given, q[1])) + sum(chosen.(given, s))")
+        @test (line, verdict(a_kernel(m, "($line)")...)) == (line, :right)
     end
 end
 

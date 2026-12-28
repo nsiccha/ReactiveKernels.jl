@@ -368,19 +368,19 @@ function recipe!(b::Builder, p, values, r::Recipe)
     length(results) == length(r.outputs) || error("the gradient has ", length(results), " values for the names `", join((v.name for v in r.outputs), ", "), "`")
     for (v, a) in zip(r.outputs, results)
         T = valtype(v)
-        isconcretetype(T) && atom_type(b, a) !== T && (a = with_type!(b, a, T))
+        isconcretetype(T) && (a isa Symbol || atom_type(b, a) !== T) && (a = with_type!(b, a, T))
         values[canon_id(p.graph, v.id)] = a
     end
 end
 
 # Where a recipe starts, and how to leave nothing of it. The steps before it are kept as
 # they are, not only counted: `for_a_sum!` can take some of them away.
-mark(b::Builder) = (; steps = copy(b.steps), sizes = copy(b.sizes), parent = copy(b.parent), asked = length(b.held.asked))
+mark(b::Builder) = (; steps = copy(b.steps), sizes = copy(b.sizes), parent = copy(b.parent), asked = copy(b.held.asked))
 function take_back!(b::Builder, before)
     copy!(b.steps, before.steps)
     copy!(b.sizes, before.sizes)
     copy!(b.parent, before.parent)
-    resize!(b.held.asked, before.asked)
+    copy!(b.held.asked, before.asked)
     forget!(b.calls)
 end
 
