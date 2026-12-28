@@ -218,6 +218,8 @@ end
     expected = [[3, 4, 5], [4]]
     @test [row.u for row in partition_footprints(q, u, 3, 8, 3)] == expected
     @test [row.u for row in partition_footprints(q, view(u, 1:9), 3, 8, 3)] == expected
+    @test [row.u for row in partition_footprints(q, view(u, 1:9), 5, 8, 2)] == [[5, 6], [6]]
+    @test [row.u for row in partition_footprints(q, u, 3, 8, 3)] == expected
     @test_throws Exception Base.invokelatest(partition_footprints_kernel(q), view(u, 1:9), 3, 8, 3)
 end
 
@@ -244,6 +246,53 @@ end
         nodes(code_expr(partition_footprints_kernel(q)))
     end
     @test sizes[3] - sizes[2] == 2 * (sizes[2] - sizes[1])
+end
+
+function repeated_outputs(n)
+    body = quote
+        left = u[1]
+        right = u[2]
+        chosen = flag ? left : right
+        block = view(u, lo:hi)
+        alias = block
+    end
+    want = Symbol[:block, :alias]
+    terms = (:(exp(u[1])), :(block .+ left), :(block[2]), :(chosen - left))
+    for i in 1:n
+        name = Symbol(:term, i)
+        push!(body.args, :($name = $(terms[mod1(i, 4)])))
+        push!(want, name)
+    end
+    push!(body.args, Expr(:return, Expr(:tuple, want...)))
+    signature = :(wide(u::Vector{Float64}, lo::Int, hi::Int, flag::Bool))
+    spec = kernel_from_expr(Expr(:(=), signature, body); mod = @__MODULE__)
+    prepare(spec; have = (:u, :lo, :hi, :flag), want = Tuple(want))
+end
+
+@testset "repeated outputs share read calculations and keep separate results" begin
+    sizes = map((8, 128)) do n
+        q = repeated_outputs(n)
+        fp = partition_footprints_kernel(q)
+        for (lo, hi, flag) in ((3, 5, true), (5, 9, false))
+            u = collect(1.0:10)
+            rows = partition_footprints(q, u, lo, hi, flag)
+            block = collect(lo:hi)
+            expected = ([1], [1; block], [lo + 1], [1, 2])
+            @test length(rows) == n + 2
+            @test rows[1].u == rows[2].u == block
+            @test rows[1].u !== rows[2].u
+            @test rows[3].u !== rows[7].u
+            @test all(rows[i + 2].u == expected[mod1(i, 4)] for i in 1:n)
+            @test all(rows[i + 2].flag == (i % 4 == 0 ? :whole : Int[]) for i in 1:n)
+            @test all(eachindex(rows)) do j
+                uses_view = j <= 2 || mod1(j - 2, 4) in (2, 3)
+                rows[j].lo == rows[j].hi == (uses_view ? :whole : Int[])
+            end
+            @test Base.invokelatest(fp, u, lo, hi, flag) == rows
+        end
+        nodes(code_expr(fp))
+    end
+    @test first(sizes) == last(sizes)
 end
 
 @testset "groups of recipes" begin
