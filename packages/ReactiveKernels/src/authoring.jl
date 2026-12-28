@@ -5742,9 +5742,10 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     T isa DataType || return f
     home = parentmodule(T)
     names = _kernel_mentioned_names!(Set{Symbol}(), source)
-    key = (:closure, RuntimeGeneratedFunctions.expr_to_id(
-        _canonical_embedded(_canonical_locals(_canonical_globals(source),
-                                              _kernel_free_generated(source, names)))))
+    numbered = Dict{Symbol,Symbol}()
+    canonical = _canonical_locals(_canonical_globals(source), numbered)
+    key = (:closure, RuntimeGeneratedFunctions.expr_to_id(_canonical_embedded(
+        Expr(:block, canonical, _kernel_told_names(source, home, numbered)...))))
     entry = _image_shared_closure(key, home, names)
     if entry === nothing
         entry = @lock _SHARED_CLOSURES_LOCK begin
@@ -5767,14 +5768,58 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
 end
 
-# The generated names of `source` that are none of its own variables, each with itself. A macro
-# may give the author's function such a name, and then it says which function the closure calls.
-# A name may be bound only later, so its module does not tell; where a macro call hides what the
-# source assigns, all of them count.
-function _kernel_free_generated(source::Expr, names::Set{Symbol})
-    own = _inline_bound_names!(Set{Symbol}(), source, Set{Symbol}(), false)
-    Dict{Symbol,Symbol}(name => name for name in names
-                        if _lowering_gensym(name) && (own === nothing || !(name in own)))
+# The generated names of `source` that say what it computes, each with its number: a macro may give
+# the author's function such a name, or a keyword. The others are names of the source's own
+# variables. A name that both stands for a variable and is read from `home`, as in `let f = f`,
+# is told by its binding.
+function _kernel_told_names(source::Expr, home::Module, numbered::Dict{Symbol,Symbol})
+    own, labels = Set{Symbol}(), Set{Symbol}()
+    _kernel_source_binds!(own, labels, source)
+    told = Tuple{String,Symbol}[]
+    for (name, number) in numbered
+        name in own && !(name in labels) && _global_value(home, name) === nothing && continue
+        push!(told, (String(number), name))
+    end
+    Any[Expr(:(=), Symbol(number), name) for (number, name) in sort!(told)]
+end
+
+# Adds to `own` every name that `ex` binds in any of its scopes, also inside of a macro call, and to
+# `labels` the names that it gives to keywords and fields.
+function _kernel_source_binds!(own::Set{Symbol}, labels::Set{Symbol}, ex)
+    ex isa Expr || return nothing
+    head = ex.head
+    head in (:quote, :inert) && return nothing
+    first_value = 1
+    if _kernel_assignment_head(head) || head in (:->, :function)
+        # `(a; b = 1) -> a` has a block for its parameters.
+        target = ex.args[1]
+        for part in (Meta.isexpr(target, :block) ? target.args : Any[target])
+            _kernel_function_parameters!(own, part)
+        end
+        # The keywords of a signature are variables.
+        _kernel_source_binds!(own, Set{Symbol}(), target)
+        first_value = 2
+    elseif head === :where
+        _kernel_function_parameters!(own, ex)
+    elseif head === :local || head === :let
+        declared = head === :let ? ex.args[1] : ex
+        for part in (Meta.isexpr(declared, (:block, :local)) ? declared.args : Any[declared])
+            _kernel_bound_names!(own, part)
+        end
+    elseif head === :try
+        length(ex.args) > 1 && _kernel_bound_names!(own, ex.args[2])
+    end
+    for arg in ex.args[first_value:end]
+        if head in (:tuple, :parameters, :call) && Meta.isexpr(arg, (:(=), :kw), 2) && arg.args[1] isa Symbol
+            push!(labels, arg.args[1])
+            _kernel_source_binds!(own, labels, arg.args[2])
+        elseif head === :parameters && arg isa Symbol
+            push!(labels, arg)
+        else
+            _kernel_source_binds!(own, labels, arg)
+        end
+    end
+    nothing
 end
 
 # Whether `names` denote the same values in both modules. `names` holds every

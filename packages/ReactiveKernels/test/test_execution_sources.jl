@@ -442,6 +442,14 @@ end
         mod = fresh()
         @test [kernel(together ? mod : fresh(), body, c; later) for c in (2.0, 3.0)] == [2.0, 3.0]
     end
+    # The name of the function is also one of the text's own variables.
+    renamed(f) = :(let $f = $f; h(z) = $f(z) + 0.0; h(x); end)
+    argument(f) = :(begin; h($f) = $f + 0.0; h($f(x)); end)
+    default(f) = :(begin; h(z; $f = $f) = $f(z) + 0.0; h(x); end)
+    for body in (renamed, argument, default)
+        mod = fresh()
+        @test [kernel(mod, body, c) for c in (2.0, 3.0)] == [2.0, 3.0]
+    end
     mod = fresh()
     @test kernel(mod, inner, 2.0) == 2.0
     @test kernel(mod, inner, 3.0; T = Vector{Float32}) == 3.0
@@ -462,15 +470,27 @@ end
     end
     @test scanned == (2003.0, 20021.0)
 
+    # A generated keyword reaches the function that is called.
+    Core.eval(mod, :(keyword(; given...) = first(keys(given))))
+    names = [gensym(:a), gensym(:a)]
+    @test map(names) do a
+        k = gensym(:k)
+        Core.eval(mod, :(@kernel $k(x::Vector{Float64}) = begin; q::Symbol = (h($a) = $a; h(x); keyword(; $a = x[1])); end))
+        Base.invokelatest(Base.invokelatest(prepare, Base.invokelatest(getglobal, mod, k)), [1.0])
+    end == names
+
     # Generated names of the text's own variables still give one type for every build.
-    types = map(1:2) do _
-        k, h, z = gensym(:k), gensym(:h), gensym(:z)
-        Core.eval(mod, :(@kernel $k(x::Vector{Float64}) = begin
-            q::Float64 = begin; $h($z) = $z[1] + 1.0; $h(x); end
-        end))
-        typeof(Base.invokelatest(prepare, Base.invokelatest(getglobal, mod, k)))
+    for body in ((h, z) -> :(begin; $h($z) = $z[1] + 1.0; $h(x); end),
+                 (h, z) -> :(begin; function $h($z)::Float64; $z[1] + 1.0; end; $h(x); end),
+                 (h, z) -> :(begin; $h = (y; $z = 1.0) -> y[1] + $z; $h(x); end),
+                 (h, z) -> :(begin; $h($z) = @inbounds $z[1] + 1.0; $h(x); end))
+        types = map(1:2) do _
+            k = gensym(:k)
+            Core.eval(mod, :(@kernel $k(x::Vector{Float64}) = begin; q::Float64 = $(body(gensym(:h), gensym(:z))); end))
+            typeof(Base.invokelatest(prepare, Base.invokelatest(getglobal, mod, k)))
+        end
+        @test types[1] === types[2]
     end
-    @test types[1] === types[2]
 end
 
 @testset "branch metadata preserves host branch behavior" begin

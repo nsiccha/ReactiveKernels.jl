@@ -28,8 +28,8 @@ are recorded in the git history only.
   Of two kernels whose texts differ only in the generated name of a function
   (`gensym`, as macros make them), the second called the function of the first
   where a statement or a scan's step holds a local function, a `try` or a
-  closure. With other argument types it threw a `MethodError`. Names written by
-  hand were not affected.
+  closure. With other argument types it threw a `MethodError`. The same held for
+  a generated keyword in such a statement.
 - **Fixed:** a recipe with a declared type, `@recipe W::Matrix{Float64} = reshape(view(u, r), m, n)`,
   converts its value where `W` is an input of the kernel too, as any typed assignment does. The
   kernel used to refuse the value with a `MethodError`. A value for `W` from the caller, or

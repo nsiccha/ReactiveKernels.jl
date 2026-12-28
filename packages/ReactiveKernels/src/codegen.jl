@@ -11931,8 +11931,8 @@ end
 # hygiene is preserved; quoted data and every other symbol are untouched. A
 # name derived from a gensym carries its counter too (a bound lazy-arm lane,
 # `lane_then_##plate_argument#245`), so a `##` anywhere marks one. This can
-# also number a generated port whose original name has no counter. A name that
-# `names` already holds takes the one it has there.
+# also number a generated port whose original name has no counter. `names` gets
+# the new name of each.
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
