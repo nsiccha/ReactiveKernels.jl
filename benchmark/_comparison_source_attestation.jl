@@ -309,13 +309,29 @@ end
 
 # The two MNIST kernels have identical packed/structured coefficient edges. The
 # published source declared `W::Matrix{Float64}` when a declared input was not
-# checked yet, so it ran on the same reshaped view.
+# checked yet, so it ran on the same reshaped view. Both are undone once in the
+# text of each kernel, so a line elsewhere in the file does not count for it.
 function _mnist_before_recipes(current)
-    current = _replace_exactly(_normalized_text(current),
-        "              W::AbstractMatrix{Float64}, b::Vector{Float64},\n",
-        "              W::Matrix{Float64}, b::Vector{Float64},\n", 2)
-    current === nothing && return nothing
-    block = """
+    text = _normalized_text(current)
+    for name in ("MNIST_LOGISTIC_SOURCE", "MNIST_LOGISTIC_OPTIMIZED_SOURCE")
+        opening = "\nconst $name = raw\"\"\"\n"
+        parts = split(text, opening)
+        length(parts) == 2 || return nothing
+        before, rest = parts
+        closing = findfirst("\n\"\"\"\n", rest)
+        closing === nothing && return nothing
+        kernel = _mnist_kernel_before_recipes(rest[1:first(closing)])
+        kernel === nothing && return nothing
+        text = before * opening * kernel * rest[(first(closing) + 1):end]
+    end
+    text
+end
+function _mnist_kernel_before_recipes(kernel)
+    signature = "\n" * """
+    @kernel model(unconstrained::Vector{Float64},
+                  W::AbstractMatrix{Float64}, b::Vector{Float64},
+    """
+    recipes = "\n" * """
         @recipe W::AbstractMatrix{Float64} =
             reshape(view(unconstrained, 1:(nonreference * feature_count)),
                     nonreference, feature_count)
@@ -323,8 +339,12 @@ function _mnist_before_recipes(current)
             unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
         @recipe unconstrained::Vector{Float64} = vcat(vec(W), b)
     """
-    published = replace(block, "@recipe " => "", "W::AbstractMatrix" => "W::Matrix")
-    _replace_exactly(current, block, published, 2)
+    for block in (signature, recipes)
+        published = replace(block, "@recipe " => "", "W::AbstractMatrix" => "W::Matrix")
+        kernel = _replace_exactly(kernel, block, published, 1)
+        kernel === nothing && return nothing
+    end
+    kernel
 end
 
 function mnist_model_source_preserves_published_authority(current, published)

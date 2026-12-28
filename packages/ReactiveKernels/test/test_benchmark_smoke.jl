@@ -264,6 +264,16 @@ using .ComparisonSourceAttestation
         @test !mnist_model_source_preserves_published_authority(changed, mnist_published)
         @test !mnist_model_source_matches_recorded_current(changed, mnist_recorded)
     end
+    # What the optimized kernel declares is not made up for by a comment.
+    for line in ("              W::AbstractMatrix{Float64}, b::Vector{Float64},\n",
+                 "    @recipe W::AbstractMatrix{Float64} =\n")
+        at = findlast(line, mnist_current)
+        changed = mnist_current[1:(first(at) - 1)] * replace(line, "AbstractMatrix" => "Matrix") *
+            mnist_current[(last(at) + 1):end] * "#" * line
+        @test count(line, changed) == 2
+        @test !mnist_model_source_preserves_published_authority(changed, mnist_published)
+        @test !mnist_model_source_matches_recorded_current(changed, mnist_recorded)
+    end
     @test !mnist_model_source_preserves_published_authority(replace(
         mnist_current,
         "normal(0.0, 1.0).logpdf(coefficient)" =>
