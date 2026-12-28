@@ -37,11 +37,9 @@ native = prepare(exported_recurrence; want=:total)
 
 Input annotations supply concrete types. For untyped ports, pass
 `types=(; x=Vector{Float64}, decay=Float64)`, or a tuple of types in HAVE order.
-An input declared `x::AbstractVector{Float64}`, so that Julia callers can pass a
-view, is exported as `Vector{Float64}` unless `types` says otherwise, and
-`AbstractMatrix{Float64}` as `Matrix{Float64}`. This holds for JavaScript and JAX
-too. Where the element type or the number of dimensions is open, as in `Real` or
-a bare `AbstractVector`, `types` has to name it.
+An input declared `AbstractVector{Float64}` is exported as `Vector{Float64}`
+unless `types` says otherwise, and `AbstractMatrix{Float64}` as `Matrix{Float64}`.
+A wider type, such as `Real`, has to be named in `types`.
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
 function name and must be a valid C identifier.
 
