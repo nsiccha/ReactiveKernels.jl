@@ -371,14 +371,18 @@ _in_storage(@nospecialize(T)) = ProceduresDevice._names_ours(T)
 # Whether the type `T` says that a value of it holds no array but those that its parameters
 # name: a small union, as `Union{Missing,Float64}`, says so, and a type that comes back to
 # itself. One type that does not say so ends the search, so that `seen` needs no answers.
-function _holds_none(@nospecialize(T), seen = Base.IdSet{Any}())
+# Of `struct Grown{T}; next::Union{Nothing,Grown{Vector{T}}}; end` every field names another type,
+# without end: 50 types deep the answer is that `T` does not say so. How many types are side by
+# side, as those of the functions of a large kernel, has no limit.
+function _holds_none(@nospecialize(T), seen = Base.IdSet{Any}(), deep = 0)
     T <: ProceduresDevice._HoldsNone && return true
-    T isa Union && return _holds_none(T.a, seen) && _holds_none(T.b, seen)
+    T isa Union && return _holds_none(T.a, seen, deep) && _holds_none(T.b, seen, deep)
     isconcretetype(T) || return false
     T in seen && return true
+    deep < 50 || return false
     push!(seen, T)
-    ProceduresDevice._on_heap(T) && return _holds_none(eltype(T), seen)
-    !isstructtype(T) || all(f -> _holds_none(fieldtype(T, f), seen), ProceduresDevice._fields_of_a_call(T))
+    ProceduresDevice._on_heap(T) && return _holds_none(eltype(T), seen, deep + 1)
+    !isstructtype(T) || all(f -> _holds_none(fieldtype(T, f), seen, deep + 1), ProceduresDevice._fields_of_a_call(T))
 end
 # A prepared kernel that the code reaches through a value has no form in the slot. One that asks for a type
 # (`PreparedKernel.asks`) needs Julia's own arrays, where the types of its arguments name one of the arena.

@@ -1179,11 +1179,17 @@ end
 @noinline total_of(x::WithMissing) = sum(skipmissing(x))::Float64
 @noinline total_of(x::PerhapsWeighted) = (w = x.w; w === nothing ? sum(x.y) : sum(x.y .* w))::Float64
 @noinline total_of(x::Union{LinkedPart,WithFunction}) = x.a[1]
+# Each of its fields `next` names a larger type of the same name.
+struct GrownPart{T}
+    a::T
+    next::Union{Nothing,GrownPart{Vector{T}}}
+end
+@noinline total_of(x::GrownPart{V}) = x.a[1]
 @noinline total_of(x::Vector{Any}) = x[1]::Float64
 @noinline total_of(x::Dict{Symbol,Any}) = x[:a]::Float64
 # Of declared types: the check of type stability goes through the calls only where it knows them.
 const OUTSIDE = Dict{Any,Any}()
-for (k, T) in enumerate((WithMissing, PerhapsWeighted, LinkedPart, WithFunction, Vector{Any}, Dict{Symbol,Any})), asks in (true, false)
+for (k, T) in enumerate((WithMissing, PerhapsWeighted, LinkedPart, WithFunction, GrownPart{V}, Vector{Any}, Dict{Symbol,Any})), asks in (true, false)
     name = Symbol(:outside_, k, asks ? :_asks : :_asks_nothing)
     factor = asks ? :(y isa Vector{Float64} ? y[1] : -1.0) : :(y[1])
     @eval @kernel $name(x::$T, y::V) = begin; out::Float64 = total_of(x) * $factor; end
@@ -1192,9 +1198,11 @@ end
 @testset "a question of a kernel that no method calls" begin
     y = [2.0, 3.0]
     said = (WithMissing([1.0, missing, 2.0]), PerhapsWeighted(y, nothing), PerhapsWeighted(y, y), LinkedPart(y, LinkedPart(y, nothing)))
-    not_said = (WithFunction(y, sin), Any[1.0, y, "a"], Dict{Symbol,Any}(:a => 1.0, :b => y))
+    not_said = (WithFunction(y, sin), GrownPart(y, GrownPart([y], nothing)), Any[1.0, y, "a"], Dict{Symbol,Any}(:a => 1.0, :b => y))
     @test all(x -> ReactiveKernels._holds_none(typeof(x)), said)
     @test !any(x -> ReactiveKernels._holds_none(typeof(x)), not_said)
+    # Many types side by side are no reason to look at the values.
+    @test ReactiveKernels._holds_none(Tuple{(Tuple{Val{k},V} for k in 1:200)...})
     for x in (said..., not_said...), asks in (true, false)
         # A list of `Any` as an input is itself a finding of the check.
         k = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
