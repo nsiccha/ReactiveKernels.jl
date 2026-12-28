@@ -32,12 +32,17 @@ function _cell_index_literal(r::Recipe, given)
     Recipe(r.id, (), r.outputs, op, r.cost, nothing, false, literal)
 end
 
+# The cell rewrites of `p` for a target, which runs no index program
+# (`_cell_capture_index_program`).
+_target_cell_rewrites(p::Plan, types) = task_local_storage(_CELL_CAPTURED_PROGRAMS, false) do
+    _lowering_cell_rewrites(p, Tuple(types); folds = false, pushdowns = true, outline = true)
+end
+
 # An entry requesting the whole plate may share the same graph, so rewrite each
 # entry before looking for shareable recipes. `refuse(parts...)` raises the
 # target's emission error.
 function _cell_row_plan(refuse, p::Plan, types)
-    q, cells = _lowering_cell_rewrites(p, Tuple(types); folds = false, pushdowns = true,
-                                       outline = true)
+    q, cells = _target_cell_rewrites(p, types)
     given = filter(r -> r.op isa _BoundConstant, p.recipes)
     recipes = map(q.recipes) do r
         literal = _cell_index_literal(r, given)
