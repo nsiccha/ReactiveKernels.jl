@@ -44,16 +44,23 @@ _field_hides_array(@nospecialize(F)) =
 # The identities by which arrays inside containers are compared: `Base.dataids`. From
 # Julia 1.11 on, that is the same for all empty arrays of a type which never had an
 # entry, because they stand on one empty memory. Such an array counts by itself: it
-# shares nothing with another one, but the same array in two places can grow. An empty
-# memory itself, as in an empty `Dict`, cannot.
-@inline _storage_identities(a::AbstractArray) = Base.dataids(a)
+# shares nothing with another one, but the same array in two places can grow. A view or
+# a transpose counts as the array it reads, and a `BitArray` as the vector of its bits,
+# which a reshape shares. An empty `Dict` holds such memories, not arrays, and takes new
+# ones when it grows: two of them count as sharing, which costs a copy.
+@inline _storage_identities(a) = Base.dataids(a)
 @static if isdefined(Core, :Memory)
     @inline _storage_identities(a::Array) =
         isempty(a.ref.mem) ? (objectid(a),) : Base.dataids(a)
-    @inline _storage_identities(a::BitArray) =
-        isempty(a.chunks.ref.mem) ? (objectid(a),) : Base.dataids(a)
-    @inline _storage_identities(a::Memory) = isempty(a) ? () : Base.dataids(a)
 end
+@inline _storage_identities(a::BitArray) = _storage_identities(a.chunks)
+@inline _storage_identities(a::Union{Base.ReshapedArray,Base.ReinterpretArray,Adjoint,Transpose}) =
+    _storage_identities(parent(a))
+@inline _storage_identities(a::SubArray) =
+    (_storage_identities(parent(a))..., _index_identities(a.indices...)...)
+@inline _index_identities() = ()
+@inline _index_identities(index, rest...) =
+    (_storage_identities(index)..., _index_identities(rest...)...)
 
 # Whether two values share memory in any array inside them. Two that both hold arrays
 # in containers are compared by the identities of all their arrays

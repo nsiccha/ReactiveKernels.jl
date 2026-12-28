@@ -154,7 +154,11 @@ function test_reactive_ownership(make)
             (Dict{Symbol,Vector{Float64}}, () -> Dict(:loc => [1.0, 2.0]), d -> d[:loc], d -> d[:loc][1] = 100.0),
             (Dict{Symbol,Vector{Float64}}, () -> Dict(:loc => [1.0, 2.0]), d -> [d[:loc]], d -> d[:loc][1] = 100.0),
             (Base.RefValue{Vector{Float64}}, () -> Ref([1.0, 2.0]), r -> r[], r -> r[][1] = 100.0),
-            (Base.RefValue{Vector{Float64}}, () -> Ref([1.0, 2.0]), r -> (r[],), r -> r[][1] = 100.0))
+            (Base.RefValue{Vector{Float64}}, () -> Ref([1.0, 2.0]), r -> (r[],), r -> r[][1] = 100.0),
+            # Empty at first: from Julia 1.11 on, it takes new memory when it grows.
+            (Dict{Symbol,Float64}, () -> Dict{Symbol,Float64}(), d -> (; table = d), d -> d[:loc] = 100.0),
+            (Set{Int}, () -> Set{Int}(), s -> (; table = s), s -> push!(s, 100)),
+            (Vector{Float64}, () -> Float64[], v -> (; table = v), v -> push!(v, 100.0)))
         g = Graph()
         whole, some = value!(g, :whole, T), value!(g, :some, Any)
         add!(g, whole => some, part)
