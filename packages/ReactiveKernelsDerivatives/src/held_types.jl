@@ -162,7 +162,7 @@ function refuse_other_methods!(b::Builder)
         each = Iterators.product(map(Base.uniontypes, julias)...)
         readable && f !== typeof && length(each) <= 16 && !any(some -> can_differ(f, ours, some), each) && continue
         refuse(show_call(asked.ref, dotted), " can go by the type of what it gets, and Julia has a ", join(string.("`", Base.uniontypes(julias[k]), "`"), " or a "),
-            " where the gradient has a `", ours[k], "`")
+            " where the gradient has a `", ours[k], "`", !dotted && ours[k] <: AbstractMatrix ? ". Where a plain matrix is meant, write `Matrix(…)` around it" : "")
     end
 end
 "Whether `f` can do something else for operands of the types `Bs` than for those of the types `As`. Of a plate and a scan the calls inside are asked."

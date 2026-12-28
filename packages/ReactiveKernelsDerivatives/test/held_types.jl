@@ -100,6 +100,13 @@ const STAYS_RIGHT = [
     "(S::M = C.L; of_matrix(S))", "(S::M = Symmetric(A) + q[1] * I; of_matrix(S))",
     "(S = LowerTriangular(A) .* 2.0; R::M = S; sum(S) + squares(R))", "(S = C.L; R::M = S; sum(S) + of_matrix(R))",
     "sum(leaky.(q))", "of_vector(leaky.(q))", "of_vector(leaky.(view(q, 1:2)))", "sum(leaky.(LowerTriangular(A) .* 2.0))", "of_vector(vec(leaky.(A)))"]
+# The way out that the refusal names.
+@testset "a plain matrix is taken where the refusal says so: $line" for (line, plain) in ("outer(C.L)" => "outer(Matrix(C.L))", "outer(LowerTriangular(A) .* 2.0)" => "outer(Matrix(LowerTriangular(A) .* 2.0))",
+        "(S::M = LowerTriangular(A) .+ 1.0; outer(S))" => "(S::M = Matrix(LowerTriangular(A) .+ 1.0); outer(S))", "outer(Symmetric(A) + q[1] * I)" => "outer(Matrix(Symmetric(A) + q[1] * I))")
+    m = a_module(); Core.eval(m, OWN)
+    @test endswith(said(m, line), "Where a plain matrix is meant, write `Matrix(…)` around it")
+    @test verdict(a_kernel(m, "($THERE; $plain)")...) == :right
+end
 @testset "other ways to go by a type" begin
     m = a_module(); Core.eval(m, OWN)
     for line in REFUSED
