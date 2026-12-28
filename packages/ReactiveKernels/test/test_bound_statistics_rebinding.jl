@@ -45,7 +45,7 @@ function keyed_gradient(idx, y)
 end
 function check(kernel, idx, y, total)
     @test kernel(A) ≈ total rtol = 1e-12
-    ad = prepare_ad(kernel, AutoEnzyme(; mode = Enzyme.Reverse), A; active = :a, native_forward_batch = false)
+    ad = prepare_ad(kernel, AutoEnzyme(; mode = Enzyme.Reverse), A; active = :a)
     g = zero(A)
     value, _ = ad_value_and_gradient!(ad, g, A)
     @test value ≈ total rtol = 1e-12
