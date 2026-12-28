@@ -629,4 +629,58 @@ end
         @test !RK._ls_response_exact(Val(((:data, 1),)), a, (b,), a .- b)
     end
 end
+
+# Not right yet (todo `13dded0`). An offset inside the first bracket of the mean, coefficients that meet the data exactly, and then one coefficient or
+# one response a step beside. Here a call adds up the rows, and the rows round the difference that is asked for. Core 0.2.416 used its kept fit and was
+# nearer in these calls. Each line has the exact density, the one of 0.2.416 and today's. A repair has to give the exact one,
+# and then these lines go.
+@kernel exact_offset_inside(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, o::V, g::Vector{Int}) = begin
+    mu = (o .+ t[g] .* z) .+ (q[g] .+ r[g] .* x)
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+@testset "not right yet: as near as the rows, 0.2.416 was nearer" begin
+    groups, column = mod1.(1:N, 4), Float64.(mod1.(cld.(1:N, 4), 5))
+    factors = (; tiny_and_1 = 2.0^-60 .* (column .== 1) .+ (column .== 2), tiny = 2.0^-60 .* (column .== 1),
+        smaller_and_1 = 1e-160 .* (column .== 1) .+ (column .== 2), plain = Float64.(mod.(3 .* cld.(1:N, 4), 17)))
+    ones_, less = fill(1.0, 4), fill(-1.0, 4)
+    beside = [1.0, 1.0, 1.0, nextfloat(1.0)]
+    mean(t, q, r, z, o) = (o .+ t[groups] .* z) .+ (q[groups] .+ r[groups] .* column)
+    @testset "$(factor), offset $(offset), $(change), s = $(s)" for (factor, offset, change, s, right, before, now) in (
+        # right to 1e-11 on 0.2.416
+        (:smaller_and_1, 0.25, :slope, 2.0^-60, -9894425.247387828, -9894425.247387826, -18184729.247387826),
+        (:smaller_and_1, 0.25, :slope, 1e-30, -7.457200744667376e30, -7.457200744667374e30, -1.3694132276570999e31),
+        # wrong on 0.2.416 too
+        (:tiny_and_1, 0.0, :slope, 1e-160, -7.457200744667377e290, -1.3692046855553077e291, -1.3694132276571003e291),
+        (:tiny_and_1, 2.0^-70, :slope, 1e-160, -7.457225571202772e290, -1.3692046855553077e291, -1.3694128138862452e291),
+        (:tiny, 0.0, :slope, 1e-160, -7.457200744667377e290, -1.3692046855553077e291, -1.3694132276571003e291),
+        (:tiny, 2.0^-70, :slope, 1e-160, -7.457229708974456e290, -1.3692046855553077e291, -1.3694132276571003e291),
+        (:smaller_and_1, 2.0^-70, :response, 1e-160, -9.860723708913956e288, -9.860761315262647e288, -9.86076131841949e288),
+        (:smaller_and_1, 2.0^-70, :slope, 2.0^-60, -9894458.247513713, -9894425.247387826, -18184723.747429788),
+        (:smaller_and_1, 2.0^-70, :slope, 1e-30, -7.457225571202771e30, -7.457200744667374e30, -1.3694128138862452e31),
+        (:smaller_and_1, 2.0^-70, :factor, 2.0^-60, -703001.2475137125, -703001.2473878275, -702995.7474297892),
+        (:smaller_and_1, 2.0^-70, :factor, 1e-30, -5.423418724341509e29, -5.423418723394455e29, -5.423377346308991e29),
+        (:plain, 0.0, :factor, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
+        (:plain, 0.25, :factor, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
+        (:plain, 2.0^-70, :response, 1e-160, -3.94429700444789e289, -3.944304526105059e289, -3.9443045261624555e289),
+        (:plain, 2.0^-70, :factor, 1e-160, -2.351053639715603e292, -2.7195979707494376e292, -2.721077064258084e292),
+    )
+        z, o = factors[factor], fill(offset, N)
+        y = setprecision(() -> Float64.(mean(big.(ones_), big.(ones_), big.(less), big.(z), big.(o))), BigFloat, 1200)
+        change === :response && (y[77] = nextfloat(y[77]))
+        live = (change === :factor ? beside : ones_, ones_, change === :slope ? [-1.0, -1.0, -1.0, nextfloat(-1.0)] : less)
+        exact = setprecision(BigFloat, 1200) do
+            left = big.(y) .- mean(map(v -> big.(v), live)..., big.(z), big.(o))
+            Float64(-sum(abs2, left) / big(s)^2 / 2 - N * (log(big(s)) + log(2 * big(pi)) / 2))
+        end
+        @test exact ≈ right rtol = 1e-15
+        bound = (; y, x = column, z, o, g = groups)
+        value, rows = (prepare(exact_offset_inside; bound, bound_statistics)(live..., s) for bound_statistics in (true, false))
+        @test value ≈ now rtol = 1e-12
+        @test value ≈ rows rtol = 1e-12
+        @test abs(before - right) < abs(now - right)      # what the landing of the first repair says about this line
+    end
+end
 end
