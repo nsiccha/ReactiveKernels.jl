@@ -444,7 +444,9 @@ end
 end
 
 # `exp(sd * -Inf)` is zero and so is its cotangent: the group is read, the value
-# is finite, and the slope is that of the other rows.
+# is finite, and the slope is that of the other rows. Enzyme's own reverse gives
+# `NaN` for `sd` here, so the slope is compared with the sum over the other rows
+# and with a central difference. With `sd` alone active both reverses give `NaN`.
 @kernel vanishing_group(sd::Float64, z::Vector{Float64}, y::Vector{Float64}, g::Vector{Int}) = begin
     cells = plate(y, z[g]) do yi, zi
         yi * exp(sd * zi)
