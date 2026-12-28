@@ -4,8 +4,9 @@ module JAXIntegerWidthsTests
 # `jax_source` writes a literal or a size, takes the type of the value beside it, so
 # the module gave 57, silently (snag jax-integer-lite-b886fab3). Each module here runs
 # in JAX, jitted and not, on inputs of their declared types. Values and types are
-# those of the native kernel.
+# those of the native kernel, and where it throws an `InexactError` so does the module.
 
+using LinearAlgebra: dot
 using ReactiveKernels, Test
 include("jax_python.jl")
 
@@ -49,8 +50,11 @@ end
 @kernel flipped(n::UInt8) = xor(n, -1)
 @kernel largest(n::UInt8) = max(n, -1)
 @kernel smallest(n::UInt8) = min(n, 300)
+@kernel largest_signs(n::UInt64, k::Int64) = max(n, k)
 @kernel clamped(n::UInt8) = clamp(n, 0, 300)
 @kernel either(c::Bool, n::UInt8) = ifelse(c, n, 300) + 1
+@kernel either_signs(c::Bool, n::UInt32, k::Int32) = ifelse(c, n, k) + 1
+@kernel arms(n::UInt32, k::Int32) = (n > 3 ? n : k) + 1
 @kernel same_type(n::UInt8, m::UInt8) = n * m
 @kernel declared(n::UInt8) = begin
     y::Int64 = 1 - n
@@ -100,6 +104,10 @@ end
 @kernel columns(x::Vector{UInt64}, y::Vector{Int64}) = hcat(x, y)
 @kernel cumulative(x::Vector{Int32}) = cumsum(x)
 @kernel cumulative_bytes(x::Vector{UInt8}) = cumsum(x)
+@kernel summed_from(x::Vector{UInt8}) = sum(x; init = -600)
+@kernel member(n::UInt64) = n in (2^60, 5)
+@kernel paired(x::Vector{UInt64}, y::Vector{Int64}) = dot(x, y)
+@kernel multiplied(a::Matrix{UInt64}, y::Vector{Int64}) = a * y
 # --- sizes, indices and loops
 @kernel plus_length(n::UInt8, x::Vector{Float64}) = n + length(x)
 @kernel below_length(n::UInt8, x::Vector{Float64}) = n < length(x)
@@ -130,8 +138,11 @@ const CASES = (
     (:unsigned_plus_negative, unsigned_plus_negative, [(UInt64(1),), (UInt64(2)^63 + 9,)]),
     (:masked, masked, [(Int8(-1),)]), (:flipped, flipped, [(UInt8(3),)]),
     (:largest, largest, [(UInt8(200),)]), (:smallest, smallest, [(UInt8(200),)]),
+    (:largest_signs, largest_signs, [(UInt64(2)^60 + 1, 7), (UInt64(3), -7)]),
     (:clamped, clamped, [(UInt8(200),)]), (:same_type, same_type, [(UInt8(200), UInt8(3))]),
     (:declared, declared, [(UInt8(200),)]), (:either, either, [(true, UInt8(200)), (false, UInt8(200))]),
+    (:arms, arms, [(UInt32(7), Int32(-7)), (UInt32(2), Int32(-7))]),
+    (:either_signs, either_signs, [(true, UInt32(7), Int32(-7)), (false, UInt32(7), Int32(-7))]),
     (:less, less, [(UInt8(200),)]), (:greater, greater, [(UInt8(200),)]),
     (:equal, equal, [(UInt8(200),)]), (:fits, fits, [(UInt8(200),), (UInt8(3),)]),
     (:signed_less, signed_less, [(Int32(-1), typemax(UInt32)), (Int32(3), UInt32(2))]),
@@ -155,8 +166,11 @@ const CASES = (
     (:dotted_logarithm, dotted_logarithm, [(Int32[LARGE, 5],)]), (:dotted_helper, dotted_helper, [(WORDS,)]),
     (:summed, summed, [(WORDS,)]), (:comprehended, comprehended, [(BYTES,)]),
     (:written, written, [(UInt8(200),)]), (:written_unsigned, written_unsigned, [(UInt64(2)^60 + 1,)]),
-    (:appended, appended, [(BYTES,)]), (:appended_signs, appended_signs, [(BYTES, Int8[100, -1])]),
-    (:columns, columns, [(UInt64[2^60 + 1, 3], [300, -1])]),
+    (:appended, appended, [(BYTES,)]), (:appended_signs, appended_signs, [(BYTES, Int8[100, 1]), (BYTES, Int8[100, -1])]),
+    (:columns, columns, [(UInt64[2^60 + 1, 3], [300, 1]), (UInt64[2^60 + 1, 3], [300, -1])]),
+    (:summed_from, summed_from, [(BYTES,)]), (:member, member, [(UInt64(2)^60 + 1,), (UInt64(5),)]),
+    (:paired, paired, [(UInt64[2^60 + 1, 3], [1, -1])]),
+    (:multiplied, multiplied, [(UInt64[2^60+1 6; 5 6], [3, -1])]),
     (:cumulative, cumulative, [(Int32[LARGE, LARGE],)]), (:cumulative_bytes, cumulative_bytes, [(BYTES,)]),
     (:plus_length, plus_length, [(UInt8(200), LONG)]), (:below_length, below_length, [(UInt8(200), LONG)]),
     (:read_at, read_at, [(UInt8(200), LONG)]), (:read_after, read_after, [(UInt8(200), LONG)]),
@@ -191,6 +205,10 @@ listed(x::AbstractVector) = "[" * join(number.(x), ", ") * "]"
 listed(x::AbstractMatrix) = "[" * join(listed.(eachrow(x)), ", ") * "]"
 typed(x::AbstractArray) = "np.asarray(" * listed(x) * ", dtype=" * dtype(eltype(x)) * ")"
 
+# Julia converts the entries of an array with `convert`, which throws where `%` wraps.
+typed(::InexactError) = "None"
+answer(native, args) = try native(args...) catch e; e isa InexactError ? e : rethrow() end
+
 @testset "jax_source computes with integers of two types as Julia does" begin
     mktempdir() do dir
         open(joinpath(dir, "cases.py"), "w") do io
@@ -199,7 +217,7 @@ typed(x::AbstractArray) = "np.asarray(" * listed(x) * ", dtype=" * dtype(eltype(
                 write(joinpath(dir, "w_$name.py"), jax_source(k; want = name))
                 native = prepare(k; want = name)
                 for args in cases
-                    println(io, "    (\"w_", name, "\", (", join(typed.(args), ", "), ",), ", typed(native(args...)), "),")
+                    println(io, "    (\"w_", name, "\", (", join(typed.(args), ", "), ",), ", typed(answer(native, args)), "),")
                 end
             end
             println(io, "]\nDATA = dict(", join(("$name=" * typed(v) for (name, v) in pairs(PREPARED)), ", "), ")")
@@ -229,7 +247,12 @@ def check(label, call, want):
     try:
         got = np.asarray(call())
     except Exception as e:
+        if want is None and "InexactError" in str(e):
+            return
         failures.append((label, type(e).__name__, str(e).splitlines()[:1], want))
+        return
+    if want is None:
+        failures.append((label, got, "no InexactError"))
         return
     same = np.allclose(got, want, rtol=1e-15, atol=0) if want.dtype.kind == "f" else np.array_equal(got, want)
     if got.dtype != want.dtype or got.shape != want.shape or not same:

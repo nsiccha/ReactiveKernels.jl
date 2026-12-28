@@ -8,8 +8,10 @@
   the `UInt8` 200 was 57 instead of -199, and `n + 1` and `2 * n` of an `Int32`
   wrapped, all without an error. The fix covers arithmetic, bit operations,
   comparisons, `min`, `max`, `ifelse`, `div`, `rem`, `mod` and powers, also over
-  arrays, and vectors and matrices joined of such integers (`[n, 300]`,
-  `vcat(x, 300)`).
+  arrays, dot and matrix products, `sum(x; init)`, `n in (3, 300)`, the arms of a
+  branch, and vectors and matrices joined of such integers (`[n, 300]`,
+  `vcat(x, 300)`). Where Julia throws an `InexactError`, as `vcat` of a `UInt8` and
+  a negative `Int8` does, so does the module.
 - **Fixed:** `cumsum` of a vector of integers narrower than 64 bits adds them as
   `Int` or `UInt`, as in Julia, where it wrapped.
 - **Fixed:** `n / 2`, `log(n)` and `sqrt(n)` of an integer input of 32 bits or

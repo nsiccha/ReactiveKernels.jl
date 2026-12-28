@@ -7029,8 +7029,13 @@ function _jax_branch_type(@nospecialize(A), @nospecialize(B))
     A <: Tuple && B <: Tuple && isconcretetype(A) && isconcretetype(B) &&
         fieldcount(A) == fieldcount(B) &&
         return Tuple{(_jax_branch_type(fieldtype(A, k), fieldtype(B, k)) for k in 1:fieldcount(A))...}
-    promote_type(A, B)
+    _jax_fixed_integer(A) && _jax_fixed_integer(B) ? _jax_either_integer(A, B) : promote_type(A, B)
 end
+# Julia gives one of two integers in its own type. One JAX type must hold both, which
+# their promotion need not: `UInt32` holds no negative `Int32`. No type holds each
+# `UInt64` and each negative integer.
+_jax_either_integer(A, B) =
+    (A <: Signed) == (B <: Signed) || UInt64 in (A, B) ? promote_type(A, B) : Int64
 
 # An arm's value `v` as the branch's type `T`. JAX requires both arms of a
 # `jax.lax.cond` to return one structure of one dtype, where Julia's arms may
@@ -7748,8 +7753,16 @@ function _jax_call_keywords(ctx::_JaxContext,
     length(args) in (1, 2) && _jax_fixed_tuple_type(args[end]) !== nothing &&
         return _jax_tuple_fold(ctx, f, length(args) == 2 ? _jax_function_of(args[1]) : nothing,
                                args[end], last(only(kw)))
-    reduced = _jax_call_positional(ctx, f, _jax_entries_beside_init(ctx, args, last(only(kw))))
-    _jax_call(ctx, f === sum ? (+) : (*), [last(only(kw)), reduced])
+    init = last(only(kw))
+    entries = _jax_entries_beside_init(ctx, args, init)
+    reduced = _jax_call_positional(ctx, f, entries)
+    E = length(entries) == 1 ? _jax_eltype(only(entries).T) : Any
+    if _jax_fixed_integer(E) && _jax_fixed_integer(init.T)
+        # From an `Int`, Julia adds up `UInt8` entries as `Int`s, not as the `UInt`s of `sum(x)`.
+        W = _jax_return_type(f === sum ? Base.add_sum : Base.mul_prod, Any[init.T, E])
+        _jax_fixed_integer(W) && (reduced = _jax_as_integer(ctx, reduced, W); init = _jax_as_integer(ctx, init, W))
+    end
+    _jax_call(ctx, f === sum ? (+) : (*), [init, reduced])
 end
 # Julia combines the entries with `init` one by one, so from a `Float64` it adds up `Float32`
 # entries as `Float64`s: they are converted before the reduction, not its result after it.
@@ -9085,6 +9098,18 @@ function _jax_as_integer(ctx::_JaxContext, a::_PyVal, @nospecialize(W))
     end
     _PyVal(code, T, a.static, a.extent, a.limit, a.padded, a.origin, a.field_extents)
 end
+# The integers `a` as `convert` makes `W`s of them: where `a % W` wraps, it throws.
+function _jax_converted_integer(ctx::_JaxContext, a::_PyVal, @nospecialize(W))
+    E = _jax_eltype(a.T)
+    typemin(W) <= typemin(E) && typemax(E) <= typemax(W) && return _jax_as_integer(ctx, a, W)
+    if _jax_int_literal(a)
+        typemin(W) <= parse(Int128, a.code) <= typemax(W) ||
+            _jax_call(ctx, _runtime_check, [_PyVal("False", Bool, true),
+                _PyVal(repr("InexactError: inexact conversion to " * string(W)), InexactError)])
+        return _jax_as_integer(ctx, a, W)
+    end
+    _jax_declared_conversion(ctx, a.T <: AbstractArray ? Array{W,ndims(a.T)} : W, a)
+end
 # The parts of an array, `[n, 300]` or `vcat(x, 300)`: Julia converts each to the one
 # type of the array's entries.
 function _jax_joined_integers(ctx::_JaxContext, args::Vector{_PyVal})
@@ -9094,7 +9119,7 @@ function _jax_joined_integers(ctx::_JaxContext, args::Vector{_PyVal})
     map(args) do a
         E = _jax_eltype(a.T)
         _jax_fixed_integer(E) && E !== W || return a
-        a = _jax_as_integer(ctx, a, W)
+        a = _jax_converted_integer(ctx, a, W)
         # NumPy makes an `Int64` of each Python integer that it joins.
         W === UInt64 && occursin(r"^[0-9]+$", a.code) ? _PyVal("np.uint64(" * a.code * ")", a.T, a.static) : a
     end
@@ -9108,14 +9133,19 @@ end
 # The operations that promote their operands and then compute in that type.
 const _JAX_PROMOTING_OPERATIONS = ((+), (-), (*), (&), (|), xor, min, max)
 function _jax_integer_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
-    # `ifelse(c, n, 300)` is one array entry, whichever value it takes.
-    f === ifelse && length(args) == 3 && return _PyVal[args[1]; _jax_common_integers(ctx, args[2:3])]
-    f in _JAX_PROMOTING_OPERATIONS ? _jax_common_integers(ctx, args) : args
+    if f === ifelse && length(args) == 3 && _jax_mixed_integers(args[2:3])
+        A, B = _jax_eltype(args[2].T), _jax_eltype(args[3].T)
+        W = _jax_either_integer(A, B)
+        return W === UInt64 ? args : _PyVal[args[1]; _vector(a -> _jax_as_integer(ctx, a, W), _PyVal, args[2:3])]
+    end
+    f in _JAX_PROMOTING_OPERATIONS || return args
+    # `min` and `max` convert their operands with `convert`, arithmetic with `%`.
+    _jax_common_integers(ctx, args, f === min || f === max ? _jax_converted_integer : _jax_as_integer)
 end
-function _jax_common_integers(ctx::_JaxContext, args::Vector{_PyVal})
+function _jax_common_integers(ctx::_JaxContext, args::Vector{_PyVal}, converted = _jax_as_integer)
     length(args) == 2 && _jax_mixed_integers(args) || return args
     W = promote_type((_jax_eltype(a.T) for a in args)...)
-    _vector(a -> _jax_as_integer(ctx, a, W), _PyVal, args)
+    _vector(a -> converted(ctx, a, W), _PyVal, args)
 end
 # `f(a, b, c)` as `f(f(a, b), c)`.
 function _jax_folded_operation(ctx::_JaxContext, f, args::Vector{_PyVal})
@@ -9615,16 +9645,17 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
                     _PyVal[_PyVal(a.code, Vector{eltype(a.T)}, a.static, a.extent, a.limit, a.padded), b])
             end
             _jax_equal_lengths_check!(ctx, "*", a, b)
-            a, b = _jax_integer_factors(args)
+            a, b = _jax_common_integers(ctx, _jax_integer_factors(args))
             return _jax_result(*, args, "jnp.dot(" * _jax_masked(a, "0") * ", " *
                                         _jax_masked(b, "0") * ")")
         end
         if ndims(a.T) == 1 && _jax_adjoint_vector(b.T)
+            all(v -> isempty(v.extent), args) && ((a, b) = _jax_common_integers(ctx, args))
             v = _jax_result(*, args, _jax_outer_code(ctx, a, b))
             # Padded as `a .* b` is: `a` along the rows, `b` along the columns.
             return _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
         end
-        a, b = args = _jax_integer_factors(args)
+        a, b = args = _jax_common_integers(ctx, _jax_integer_factors(args))
         (!isempty(a.extent) || !isempty(b.extent)) && return _jax_padded_matmul(ctx, args)
         # Julia's vector times a matrix (of one row) is the vector as a
         # one-column matrix times it, the outer product; NumPy's `@` would
@@ -10403,6 +10434,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(in), args::Vector{_PyVal}
     _jax_known(ctx, x) && _jax_known(ctx, t) &&
         return _PyVal("(" * x.code * " in " * t.code * ")", Bool, x.static && t.static)
     ctx.host === nothing || _jax_error("`in` of host values that are not known", _jax_where(ctx))
+    # JAX compares a `UInt64` with signed integers as floats.
+    types = Any[x.T, fieldtypes(t.T)...]
+    UInt64 in types && _any_of(T -> _jax_fixed_integer(T) && T <: Signed, types) &&
+        return foldl((a, b) -> _jax_call(ctx, |, [a, b]),
+            [_jax_call(ctx, ==, [x, _jax_call(ctx, getindex, [t, _jax_literal(i)])]) for i in 1:fieldcount(t.T)])
     _PyVal("jnp.isin(" * x.code * ", jnp.asarray(" * t.code * "))", Bool)
 end
 
@@ -11033,7 +11069,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.dot), args:
             _jax_bool_dot(ctx, _PyVal(linear(flags), flags.T, flags.static), _PyVal(linear(x), x.T, x.static)))
     end
     args = _jax_integer_factors(args)
-    _jax_result(LinearAlgebra.dot, args, "jnp.vdot(" * join(linear.(args), ", ") * ")")
+    factors = _jax_common_integers(ctx, _PyVal[_PyVal(linear(a), a.T, a.static) for a in args])
+    _jax_result(LinearAlgebra.dot, args, "jnp.vdot(" * join((a.code for a in factors), ", ") * ")")
 end
 # `sizehint!(x, n)` only reserves room: Julia returns `x` itself.
 function _jax_function_call(ctx::_JaxContext, ::typeof(sizehint!), args::Vector{_PyVal})
