@@ -2,13 +2,14 @@ module CppAggregateTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 include("fixtures/cpp_aggregate_kernels.jl")
 
-@kernel mixed_ownership(x::Vector{Float64}) = begin
+# A fresh entry does not make its sibling, the input, one to write into.
+const MIXED_OWNERSHIP = :(@kernel mixed_ownership(x::Vector{Float64}) = begin
     result = begin
         pair = (copy(x), x)
         pair[2][1] = 0.0
         pair[1]
     end
-end
+end)
 
 @testset "Portable aggregate C ABI" begin
     sources = aggregate_fixture_sources()
@@ -17,9 +18,16 @@ end
     @test occursin("for (", sources[1])
     @test occursin("const agg_transition_inputs*", cpp_header(sources[1]))
     @test cpp_header(aggregate_swap; want = :result, name = :agg_swap, runtime = :portable) == cpp_header(sources[2])
-    # A fresh field cannot grant writes to its borrowed sibling: the portable
-    # boundary promises to leave caller inputs untouched during evaluation.
-    @test_throws CppEmissionError cpp_source(mixed_ownership; want = :result, runtime = :portable)
+    # The portable boundary promises to leave caller inputs untouched during evaluation:
+    # `@kernel` refuses the write, so there is no kernel to translate.
+    refusal = try
+        Core.eval(@__MODULE__, MIXED_OWNERSHIP)
+        "accepted"
+    catch e
+        e = e isa LoadError ? e.error : e
+        e isa ArgumentError ? e.msg : rethrow()
+    end
+    @test occursin("writes into `x`, an input of the kernel", refusal)
 
     native = prepare(aggregate_transition; want = (:result, :score))
     for n in (0, 1, 7, 32), active in (false, true)
