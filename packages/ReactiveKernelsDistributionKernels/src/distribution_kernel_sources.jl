@@ -1374,10 +1374,12 @@ ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
         end
         # At an end the power is infinite or zero, and 1 where its shape is one.
         # Its logarithm is taken there, so no other observation meets log(0).
-        power = x == 0 ? (linked_a == 1 ? 0.0 : (linked_a - 1) * log(x)) :
-            (linked_a - 1) * log_x
-        complement_power = x == 1 ? (linked_b == 1 ? 0.0 : (linked_b - 1) * log1p(-x)) :
-            (linked_b - 1) * log1m_x
+        # An equality as the condition would let the compiler read x as the
+        # constant 1 in that arm, and the slope by x would be lost.
+        power = x > 0 ? (linked_a - 1) * log_x :
+            (linked_a == 1 ? 0.0 : (linked_a - 1) * log(x))
+        complement_power = x < 1 ? (linked_b - 1) * log1m_x :
+            (linked_b == 1 ? 0.0 : (linked_b - 1) * log1p(-x))
         power + complement_power + normalization
     else
         -Inf
@@ -1421,9 +1423,10 @@ import LogExpFunctions
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
         # An end is in the support: `0 * log(0)` is 0 where its shape is one.
+        # `x <= 0` and not `x == 0`: see `_beta_linked_logpdf`.
         @recipe value::Float64 = a > 0 && b > 0 && 0 <= x && x <= 1 ?
-            (x == 0 && a == 1 ? 0.0 : a_minus_one * log(x)) +
-            (x == 1 && b == 1 ? 0.0 : b_minus_one * log1p(-x)) - logbeta(a, b) : -Inf
+            (x <= 0 && a == 1 ? 0.0 : a_minus_one * log(x)) +
+            (x >= 1 && b == 1 ? 0.0 : b_minus_one * log1p(-x)) - logbeta(a, b) : -Inf
         value
     end
     cdf(x::Float64)::Float64 =
