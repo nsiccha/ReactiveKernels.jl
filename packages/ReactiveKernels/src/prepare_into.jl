@@ -274,7 +274,7 @@ _into_total(ctx, value) =
 
 # Inference takes `Val(2)` for a `Val` of any number: name the one value.
 _into_literal_powers(ex) = ex isa Expr ? _nonalloc_constant_operand(ex) ? QuoteNode(Val(ex.args[2])) :
-    Expr(ex.head, map(_into_literal_powers, ex.args)...) : ex
+    Expr(ex.head, _vector(_into_literal_powers, Any, ex.args)...) : ex
 
 # Matrix entries are numbered in storage order. The columns of a view need not
 # follow each other in memory: -1 then selects the loop over rows and columns.
@@ -378,7 +378,7 @@ function _into_lowering(k, direct, types, cache_apply)
     push!(ctx.stmts, Expr(:return, result))
     buffered = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         _CACHES_ARG, _CACHE_APPLY_ARG, ports...),
-        Expr(:block, map(_nonalloc_broadcast_constants, ctx.stmts)...))
+        Expr(:block, _vector(_nonalloc_broadcast_constants, Any, ctx.stmts)...))
     kernel = NonAllocatingKernel{S}(compile(_nonallocating_body(buffered)), k.constants,
         Tuple(ctx.ops), Tuple(ctx.caches), cache_apply, k.inputs, k.outputs, k.plan, buffered)
     _IntoScratch{S,typeof(kernel)}(kernel, false)
