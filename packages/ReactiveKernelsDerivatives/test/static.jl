@@ -38,7 +38,7 @@ end
     a = plate(s, y) do si, yi
         exp(si * q[1]) * yi
     end
-    lp = maximum(a) + sum(abs2, a) * q[2] + a[2] + length(a) * q[1]
+    lp = maximum(a) + sum(abs2, a) * q[2] + a[2] + size(a, 1) * q[1] + dot(a, y) + sum(a .* y) * q[1] + lastindex(a) * q[2]
 end
 const MVector = parentmodule(SVector).MVector
 goes_by_the_type(a) = a isa MVector ? sum(a) : 2.0 * sum(a)

@@ -30,8 +30,9 @@ end
 "The core says which type a plate, a scan or a statement that is called whole gives."
 made_as_a_whole!(b::Builder, r::Recipe, inputs, value) = (keep_maker!(b, value, MadeBy(r, Any[inputs...], false)); value)
 # The steps in a kernel and in a law are each asked about. A function of Julia's gives the same numbers for a matrix under two types, apart from these.
-goes_by_types(b::Builder, f, args, dotted::Bool) = any(g -> g === f, SEES_A_TYPE) ||
-    f === eachindex && !all(a -> atom_type(b, a) <: AbstractVector, args) ||
+# One vector counts its entries from 1 on whatever it is. Two together go by how both are stored.
+goes_by_types(b::Builder, f, args, dotted::Bool) = f === eachindex ? !(length(args) == 1 && atom_type(b, only(args)) <: AbstractVector) :
+    any(g -> g === f, SEES_A_TYPE) || any(g -> g === f, TAKES_THE_REST) ||
     !(is_law(f) || kernel_plan(f) !== nothing || f isa OwnedRule) &&
     any(names_what_asks, Any[Core.Typeof(f); Any[atom_type(b, a) for a in args if !(a isa LawMethod)]]) && !has_a_rule(b, f, args, dotted)
 "Whether there is a rule for this call of a function that is not Julia's, such as `logsumexp`. It gives the same numbers for an array of any type."
@@ -41,9 +42,9 @@ const ASKS_FOR_A_TYPE = Any[typeof, isa, ===, typeassert, isdefined, nfields, ap
     # They see how a matrix is stored: a `LowerTriangular` cannot be written into itself, and it does not store what is above its diagonal.
     ismutable, isimmutable, Base.summarysize, Base.isstored, strides, stride, IndexStyle,
     # These give other numbers, or the same in another order or with another sign.
-    (getglobal(LinearAlgebra, name) for name in (:cond, :svd, :nullspace, :eigen, :eigvals, :eigvecs, :schur))...]
+    (getglobal(LinearAlgebra, name) for name in (:cond, :svd, :nullspace, :eigen, :eigvals, :eigvecs, :schur, :hessenberg, :bunchkaufman, :factorize))...]
 const READS_WHAT_IS_STORED = Any[parent, getproperty, getfield]
-# `eachindex` counts a `Matrix` from 1 on, and a `LowerTriangular` by row and column. It is asked beside these, and not for a vector: each one counts from 1 on.
+# `eachindex` counts a `Matrix` from 1 on, and a `LowerTriangular` by row and column. It is asked beside these.
 const SEES_A_TYPE = Any[ASKS_FOR_A_TYPE; READS_WHAT_IS_STORED]
 """
 Whether the type `T` names a function that can go by a type: one that is not Julia's, or one of these, as in `map(parent, xs)`. An array of a type that is
@@ -181,7 +182,7 @@ function refuse_other_methods!(b::Builder)
     end
 end
 "Whether `f` can do something else for operands of the types `Bs` than for those of the types `As`. Of a plate and a scan the calls inside are asked."
-can_differ(f, As, Bs; halves::Bool = false) = tells_apart(Tuple{Core.Typeof(f),As...}, Tuple{Core.Typeof(f),Bs...}; halves)
+can_differ(f, As, Bs; halves::Bool = false) = any(g -> g === f, TAKES_THE_REST) && Any[As...] != Any[Bs...] || tells_apart(Tuple{Core.Typeof(f),As...}, Tuple{Core.Typeof(f),Bs...}; halves)
 function can_differ(r::Recipe, As, Bs; halves::Bool = false)
     recipe_kind(r) in (:plate, :scan) || return can_differ(r.op, As, Bs; halves)
     inside = recipe_kind(r) === :plate ? recipes_of_a_cell : recipes_of_a_step
@@ -198,28 +199,32 @@ end
 Whether the call `B` can do something else than the call `A`, two signatures of one function. The code of both is read side by side, down to the first call that
 differs. A function of Julia's gives the same numbers for a matrix under two types, and is read only where it is handed a function that is not Julia's.
 A call that cannot be followed counts as one that differs. With `halves`, a read of what a triangle stores counts too, also of one type on both sides.
+Two equal types are the same thing, but for one that says `Matrix` or `LowerTriangular`: either side can hold the other of the two.
 """
 function tells_apart(A, B, seen = Set{Any}(); halves::Bool = false)
     # These give a type, as `typeof` does. What reads that is asked on its own.
     fieldcount(A) > 0 && (signature_function(A) === Core.Compiler.return_type || fieldtype(A, 1) in (Type{UnionAll}, Type{TypeVar})) && return false
     known = all(is_known, fieldtypes(A)) && all(is_known, fieldtypes(B))
-    A == B && known && !(halves && any(T -> has_a_half(T), fieldtypes(A))) && return false
+    same = A == B && !any(is_one_of_several, fieldtypes(A))
+    same && known && !(halves && any(T -> has_a_half(T), fieldtypes(A))) && return false
     (A, B) in seen && return false
     push!(seen, (A, B))
     # A call on one side alone. Julia 1.12 crashes where it is asked for the method of that.
     known && length(seen) <= 1000 && fieldcount(A) > 0 && fieldcount(B) > 0 || return true
     f, As, Bs = signature_function(A), fieldtypes(A)[2:end], fieldtypes(B)[2:end]
     if any(g -> g === f, READS_WHAT_IS_STORED)
-        A == B || return is_other_storage(first(As), first(Bs))
+        same || return A == B || is_other_storage(first(As), first(Bs))
         return halves && first(As) <: HalfRead
     end
-    A == B && f isa Core.Builtin && return false
+    f === a_state_by_hand && return !same
+    same && f isa Core.Builtin && return false
     f isa Core.Builtin && return !flows_on(f, As, Bs)
     a, b = Base._which(A; raise = false), Base._which(B; raise = false)
     a === nothing || b === nothing ? (return true) : nothing
     if by_convention(a.method.module) && by_convention(b.method.module)
-        A != B && any(g -> g === f, ASKS_FOR_A_TYPE) && return true
-        A != B && f === eachindex && return Core.Compiler.return_type(A) != Core.Compiler.return_type(B)
+        same || any(g -> g === f, ASKS_FOR_A_TYPE) && return true
+        # The same only where one type is known for both: two that can each be either are not.
+        same || f === eachindex && return !(isconcretetype(Core.Compiler.return_type(A)) && Core.Compiler.return_type(A) == Core.Compiler.return_type(B))
         # `eltype(T)` and the like can go by a type that they are handed.
         any(((S, T),) -> S != T && (S <: Type || T <: Type), zip(fieldtypes(A), fieldtypes(B))) || names_what_asks(B) || return false
     end
@@ -233,6 +238,15 @@ function tells_apart(A, B, seen = Set{Any}(); halves::Bool = false)
     Base.hasgenerator(a.method) && codes[1].code != codes[2].code && return true
     any(((x, y),) -> x === nothing || y === nothing || tells_apart(x, y, seen; halves), zip(map(calls_in, codes)...))
 end
+"Whether a value can be one of two or more arrays, as after a branch that takes one of them."
+is_one_of_several(T) = T isa Union && count(X -> X <: AbstractArray, Base.uniontypes(T)) > 1
+"""
+The state of an iteration is a number for a `Matrix` and a tuple for a `LowerTriangular`. A loop, and `(x, rest...) = A`, only hand it back, and in their code
+stands Julia's function itself. A call that an author wrote names it through the module, and stands under this name in what `calls_in` gives.
+"""
+function a_state_by_hand end
+const TAKES_THE_REST = Any[Base.rest, Base.split_rest]
+const HANDS_OUT_A_STATE = Any[iterate, Base.indexed_iterate, TAKES_THE_REST...]
 "The signatures of the calls in the code of one function, statement by statement: `Tuple{}` for a statement without one, and `nothing` for one that cannot be followed."
 function calls_in(code::Core.CodeInfo)
     type_of, value_of = types_and_values(code)
@@ -247,6 +261,8 @@ function calls_in(code::Core.CodeInfo)
         Meta.isexpr(s, (:foreigncall, :cfunction)) && return call(Any[Nothing; map(type_of, s.args[6:end])])
         Meta.isexpr(s, :call) || return Tuple{}
         types = Any[is_mark(a) ? Bool : type_of(a) for a in s.args]
+        written = !(s.args[1] isa GlobalRef && s.args[1].mod === Base)
+        written && any(g -> g === value_of(s.args[1]), HANDS_OUT_A_STATE) && return call(Any[typeof(a_state_by_hand); types])
         value_of(s.args[1]) === Core._apply_iterate || return call(types)
         # `f(xs...)`, where it is known what stands in `xs`.
         all(T -> T <: Tuple && isconcretetype(T), types[4:end]) ? call(Any[types[3]; Any[T for each in types[4:end] for T in fieldtypes(each)]]) : nothing

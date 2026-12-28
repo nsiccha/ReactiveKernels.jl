@@ -26,7 +26,12 @@ const OWN = quote
     by_constructor(A) = sum(typeof(A)([1.0 2.0; 3.0 4.0])); by_nfields(A) = nfields(A); by_isdefined(A) = isdefined(A, :uplo) ? 1.0 : 2.0
     kind_by_turns(L, y) = (n = 0; while n < kind(L); n += 1; end; n * y); rows_by_turns(L, y) = (n = 0; while n < size(L, 1); n += 1; end; n * y)
     declared_inside(x) = (w::M = x; w[1, 1] = 5.0; sum(w)); handed_back(x) = (w::M = x; w)
-    count_by_index(x) = (s = 0.0; for i in eachindex(x); s += x[i]; end; s)
+    count_by_index(x) = (s = 0.0; for i in eachindex(x); s += x[i]; end; s); count_both(v, w) = (s = 0.0; for i in eachindex(v, w); s += v[i] * w[i]; end; s)
+    state(D) = ((x, s) = iterate(D); s == 2 ? 2.0 : 1.0); state_of_base(D) = Base.iterate(D)[2] == 2 ? 2.0 : 1.0; state_field(D) = getfield(iterate(D), 2); state_type(D) = iterate(D)[2] isa Int ? 2.0 : 1.0
+    rest_at(D) = 1.0 * length(Base.rest(D, 2)); the_rest(D) = ((x, r...) = D; x + 2.0 * sum(r)); entries(D) = (s = 0.0; for x in D; s += x; end; s); numbered(D) = (s = 0.0; for (i, x) in enumerate(D); s += i * x; end; s)
+    by_keys(D) = (s = 0.0; for i in keys(D); s += i[1] * D[i]; end; s); by_pairs(D) = (s = 0.0; for (i, x) in pairs(D); s += i[1] * x; end; s)
+    one_of(n, D, E, F) = kind(n > 1 ? D : n > 0 ? E : F); alike(A) = 2.0; one_alike(n, D, E, F) = alike(n > 1 ? D : n > 0 ? E : F)
+    struct Either; A::Union{M,T}; end; in_a_field(D) = kind(Either(D).A)
     half(x) = 0.5 * x; leaky(x) = (y = x > 0.5 ? x : 0.1 * x; half(y))
     @generated same_code(A) = :(size(A, 1) * 1.0); @generated generated(A) = A <: T ? :(1.0) : :(2.0); caught(A) = (r = 0.0; try; r = 1.0 * kind(A); error("x"); catch; end; r)
 end
@@ -143,14 +148,29 @@ end
     m = a_module(); Core.eval(m, OWN)
     # A loop that only reads the entries is refused with the rest. Julia estimates this number for a triangle, and computes it for a matrix.
     for line in ("(D = LowerTriangular(K) .* 2.0; s = 0.0; for i in eachindex(D); s += D[i]; end; s * q[1])", "count_by_index(LowerTriangular(K) .* 2.0) * q[1]",
-            "(s = 0.0; D = LowerTriangular(K) .* 2.0; for i in eachindex(D); s += i[1] * D[i]; end; s * q[1])", "cond(LowerTriangular(K) .* 2.0, 1) * q[1]", "svd(LowerTriangular(K) .* 2.0).U[1, 1] * q[1]")
+            "(s = 0.0; D = LowerTriangular(K) .* 2.0; for i in eachindex(D); s += i[1] * D[i]; end; s * q[1])", "cond(LowerTriangular(K) .* 2.0, 1) * q[1]", "svd(LowerTriangular(K) .* 2.0).U[1, 1] * q[1]",
+            # Two vectors are counted by how both are stored.
+            "(v = view(LowerTriangular(K) .* 2.0, :, 1); (first(eachindex(v, y)) isa Int ? 1.0 : 2.0) * q[1])", "count_both(view(LowerTriangular(K) .* 2.0, :, 1), y) * q[1]")
         @test (line, contains(said(m, line), "can go by the type of what it gets, and Julia has a ")) == (line, true)
     end
     # Every vector counts from 1 on, and `keys` counts each matrix by row and column.
     for line in ("(D = collect(LowerTriangular(K) .* 2.0); s = 0.0; for i in eachindex(D); s += D[i]; end; s * q[1])", "count_by_index(collect(LowerTriangular(K) .* 2.0)) * q[1]", "cond(collect(LowerTriangular(K) .* 2.0), 1) * q[1]",
             "svd(collect(LowerTriangular(K) .* 2.0)).U[1, 1] * q[1]", "svdvals(LowerTriangular(K) .* 2.0)[1] * q[1]",
             "(D = LowerTriangular(K) .* 2.0; v = D[:, 1]; s = 0.0; for i in eachindex(v); s += v[i]; end; s * q[1])", "count_by_index(view(LowerTriangular(K) .* 2.0, :, 1)) * q[1]", "(s = 0.0; for i in eachindex(q); s += q[i]; end; s)",
-            "(first(keys(LowerTriangular(K) .* 2.0)) == 1 ? 1.0 : 2.0) * q[1]")
+            "count_both(collect(view(LowerTriangular(K) .* 2.0, :, 1)), y) * q[1]", "(first(keys(LowerTriangular(K) .* 2.0)) == 1 ? 1.0 : 2.0) * q[1]", "by_keys(LowerTriangular(K) .* 2.0) * q[1]",
+            "by_pairs(LowerTriangular(K) .* 2.0) * q[1]", "(first(first(pairs(LowerTriangular(K) .* 2.0))) == CartesianIndex(1, 1) ? 1.0 : 2.0) * q[1]")
+        @test (line, verdict(a_kernel(m, "($THERE; $line)")...)) == (line, :right)
+    end
+end
+@testset "the state of an iteration, and one of several matrices" begin
+    m = a_module(); Core.eval(m, OWN)
+    # The state is a number for a `Matrix`, and a tuple for a triangle. Of the three matrices Julia has two as triangles, and the gradient the last one.
+    D, three = "LowerTriangular(K) .* 2.0", "LowerTriangular(K) .* 2.0, K, LowerTriangular(K)"
+    for line in ("state($D) * q[1]", "state_of_base($D) * q[1]", "(state_field($D) == 2 ? 2.0 : 1.0) * q[1]", "state_type($D) * q[1]", "rest_at($D) * q[1]", "length(Base.rest($D, 2)) * q[1]", "one_of(2, $three) * q[1]", "in_a_field($D) * q[1]")
+        @test (line, contains(said(m, line), "can go by the type of what it gets, and Julia has a ")) == (line, true)
+    end
+    # A loop only hands the state back.
+    for line in ("entries($D) * q[1]", "numbered($D) * q[1]", "the_rest($D) * q[1]", "state(collect($D)) * q[1]", "rest_at(collect($D)) * q[1]", "length(Base.rest(collect($D), 2)) * q[1]", "one_alike(2, $three) * q[1]")
         @test (line, verdict(a_kernel(m, "($THERE; $line)")...)) == (line, :right)
     end
 end
