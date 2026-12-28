@@ -147,8 +147,8 @@ function _loop_operations(ast::Expr)
 end
 # Whether evaluating `node` only reads the indices of operands: it calls nothing
 # of the author's, which may have an effect or take long.
-const _INDEX_FUNCTIONS = (:, eachindex, axes, size, length, first, last, min, max, +, -,
-                          Base.OneTo, CartesianIndices, LinearIndices)
+const _INDEX_FUNCTIONS = Any[:, eachindex, axes, size, length, first, last, min, max, +, -,
+                             Base.OneTo, CartesianIndices, LinearIndices]
 _reads_indices(node) = true
 _reads_indices(node::Expr) = node.head === :call ?
     _reads_indices_call(first(node.args)) && all(_reads_indices, @view node.args[2:end]) :
@@ -159,7 +159,7 @@ function _reads_indices_call(@nospecialize(f))
         isdefined(f.mod, f.name) || return false
         f = getglobal(f.mod, f.name)
     end
-    f in _INDEX_FUNCTIONS || f isa Function && parentmodule(f) === @__MODULE__
+    _identical_in(f, _INDEX_FUNCTIONS) || f isa Function && _parentmodule(f) === @__MODULE__
 end
 # An iterator that does not know its length counts as a long one.
 _loop_length(domain) = Base.IteratorSize(domain) isa Union{Base.HasLength,Base.HasShape} ?
@@ -178,7 +178,9 @@ end
 # `node` with each call of a `_PlateProgram` one of its `_OncePlate`. The program
 # of a comprehension's element is no callee: it runs per element, compiled.
 function _once_plates(node)
-    node isa Expr && node.head !== :quote || return node
+    # Two statements: see "An `Expr` is rebuilt" in construction_iteration.jl.
+    node isa Expr || return node
+    node.head === :quote && return node
     args = Any[_once_plates(arg) for arg in node.args]
     node.head === :call && first(args) isa _PlateProgram && (args[1] = _once_plate(first(args)))
     Expr(node.head, args...)

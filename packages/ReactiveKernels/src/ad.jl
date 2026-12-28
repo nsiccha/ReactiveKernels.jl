@@ -2130,7 +2130,9 @@ end
 # compiled, and `:branch!` in a choice of compiled code.
 Base.@nospecializeinfer function _ad_exemplar_expr!(
         calls::Vector{Vector{Any}}, @nospecialize(node), enter::Union{Nothing,Symbol})
-    node isa Expr && node.head !== :quote || return node
+    # Two statements: see "An `Expr` is rebuilt" in construction_iteration.jl.
+    node isa Expr || return node
+    node.head === :quote && return node
     call = node.head === :(=) ? node.args[2] : node
     if call isa Expr && call.head === :call && first(call.args) isa _PlateProgram
         return _pr_noting_plate!(calls, node, call)
