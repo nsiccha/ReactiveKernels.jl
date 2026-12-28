@@ -1426,7 +1426,8 @@ data_of(p::AbstractVector) = data_of(p[1])
 data_of(p::Vector{Any}) = p[1]::V
 data_of(p::Dict) = p[:y]
 data_of(p::Problem) = p.y
-data_of(p::Loose) = first(p.held)::V
+# With the type of the tuple: on Julia 1.10 Enzyme refuses `first` of one it does not know, in ordinary Julia too.
+data_of(p::Loose) = (p.held::Tuple{V,Float64})[1]
 @kernel of_any(a::Float64, p) = begin
     lp = -sum(abs2, a .- data_of(p)) / 2 + 3a
 end
