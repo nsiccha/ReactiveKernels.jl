@@ -249,7 +249,8 @@ wgsl_chosen_plain(x, a) = a > 1 ? a .* x : a > 0 ? a .* cumsum(x) : x
     @test wgsl_source(kernel, repeat(x, 50), 0.5).shader == source.shader
     wgsl_same_values(source, (:x, :a), [(x, 0.5), (x .- 1, 2.0), (2 .* x, -1.0)], expected)
 end
-# A choice inside an expression is refused with the reason that a kernel gets.
+# A choice inside an expression, in a kernel and in the value of a rule. Each item takes the
+# arm of its own number.
 @kernel wgsl_choice_inside(x, a) = begin
     y = 2 .* (a > 1.0 ? wgsl_summed(x, a) : x .+ a)
 end
@@ -263,9 +264,14 @@ const wgsl_choice_inside_rule = derivative_rule(wgsl_choice_inside_graph; primal
 @kernel wgsl_choice_inside_step(x, a) = begin
     y = wgsl_choice_inside_rule(x, a)
 end
-@testset "a rule with a choice inside an expression" begin
-    reasons = map(k -> try wgsl_source(k, [1.0, 2.0], 0.5); "" catch e; e end, (wgsl_choice_inside, wgsl_choice_inside_step))
-    @test all(e -> e isa WGSLEmissionError, reasons)
+wgsl_choice_plain(x, a) = 2 .* (a > 1 ? a .* cumsum(x) : x .+ a)
+@testset "a rule with a choice inside an expression: $name" for (name, kernel) in (("a kernel", wgsl_choice_inside), ("a rule", wgsl_choice_inside_step))
+    x = [1.0, -2.0, 0.5]
+    source = wgsl_source(kernel, x, 2.0)
+    @test isempty(wgsl_refusals(kernel, x, 2.0))
+    @test all(a -> prepare(kernel)(x, a) ≈ wgsl_choice_plain(x, a), (2.0, 0.5, -1.0))
+    @test wgsl_source(kernel, repeat(x, 50), 2.0).shader == source.shader
+    wgsl_same_values(source, (:x, :a), [(x, 0.5), (x .- 1, 2.0), (2 .* x, -1.0)], wgsl_choice_plain)
 end
 
 # As for a kernel: an array in an item's storage is an `AbstractVector` and no

@@ -79,6 +79,8 @@ end
 # In the density of a gradient a rule stays as it is, so that Enzyme takes the derivative that
 # its graph gives, and not that of the code of its value.
 _for_a_derivative() = IdDict{Any,Any}(_MathRule => true)
+# So it does in a child kernel of that density, which has forms of its own (`_kernel_form`).
+_for_a_child(known) = haskey(known, _MathRule) ? _for_a_derivative() : IdDict{Any,Any}()
 # A rule that makes no array runs in a slot as it is.
 function _looked_at(rule::_MathRule, known::IdDict{Any,Any})
     haskey(known, _MathRule) && return (; julias = false, marked = Any[], taken = nothing)
@@ -139,11 +141,8 @@ _with_moved(move, f::_KernelSource) = _KernelSource(_with_moved(move, _source_ca
 ProceduresDevice.moved(to, f::Union{_TracedFunction,_MathRule}) = _with_moved(x -> ProceduresDevice.moved(to, x), f)
 # One rule in another, or in a function that a rule calls, is no recursion: as in
 # `_source_callable_type(::Type{<:Union{_TracedFunction,_BoundToArena}})`.
-_source_callable_type(::Type{<:Union{_RuleInArena,_DeviceKernel}}) = true
+_source_callable_type(::Type{<:_RuleInArena}) = true
 if hasfield(Method, :recursion_relation)
-    for method in (which(Tuple{_RuleInArena,ProceduresDevice.Arena,Vararg{Any}}), which(Tuple{_BoundToArena{<:_WholeKernel},Vararg{Any}}),
-            which(Tuple{typeof(ProceduresDevice.called),ProceduresDevice.Arena,_DeviceKernel,Vararg{Any}}))
-        method.recursion_relation = _source_call_recursion_well_founded
-    end
+    which(Tuple{_RuleInArena,ProceduresDevice.Arena,Vararg{Any}}).recursion_relation = _source_call_recursion_well_founded
 end
 @inline _type_arguments(rule, ::_TracedMethod{S,K,<:_RuleInArena,nothing}, arguments::Vararg{Any,N}) where {S,K,N} = ()

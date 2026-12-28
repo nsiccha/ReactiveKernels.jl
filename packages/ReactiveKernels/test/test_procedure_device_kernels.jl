@@ -1604,6 +1604,61 @@ end
     end
 end
 
+# A child kernel that asks for nothing, prepared for an arm, a loop, a function or a
+# comprehension: its arrays stand in the item's storage, and the next pass takes it again.
+@kernel child_steps(x::Vector{Float64}, a::Float64) = begin
+    y = scan(x, Ref(a); init = 0.0) do carry, v, a
+        n = carry + a * v
+        (n, n)
+    end
+end
+@kernel child_joins(x::Vector{Float64}, a::Float64) = begin
+    out = reduce(vcat, plate(x, Ref(x), Ref(a)) do v, x, a
+        (a * v) .* x
+    end)
+end
+@kernel steps_or_none(x::Vector{Float64}, a::Float64) = begin
+    y::Vector{Float64} = a > 1.0 ? child_steps(x, a) : a .* x
+end
+@kernel storing_children(x::Vector{Float64}, as::Vector{Float64}) = begin
+    in_arm = plate(as, Ref(x)) do a, x
+        a > 1.0 ? sum(child_steps(x, a)) : sum(child_joins(x, a))
+    end
+    in_loop = begin
+        total = 0.0
+        for a in as
+            total += sum(steps_or_none(x, a)) + maximum(child_joins(x, a))
+        end
+        total
+    end
+    in_function = map(a -> sum(steps_or_none(x, a)), as)
+    in_list = [sum(child_steps(x, a)) + sum(steps_or_none(x, a)) for a in as]
+end
+@testset "a child kernel in a branch, a loop or a function that makes arrays: $want" for want in (:in_arm, :in_loop, :in_function, :in_list)
+    T = want === :in_loop ? Float64 : V
+    p = Procedure(:evaluate; inputs = [:x => V, :as => V], outputs = (:y,), types = (; y = T),
+        body = [Call(:y, KernelCallee(storing_children; want), (:x, :as))])
+    native, x, as = prepare(storing_children; want), [1.0, 2.0, 3.0], [0.5 1.5; 2.0 0.75]
+    alone = prepare_nonallocating(p)
+    for a in eachcol(as)
+        @test alone(x, a[:]) == native(x, a[:])
+        bytes_of(alone, (x, a[:]))
+        @test bytes_of(alone, (x, a[:])) == 0
+    end
+    y = want === :in_loop ? zeros(2) : zeros(2, 2)
+    expected = want === :in_loop ? [native(x, a[:]) for a in eachcol(as)] : reduce(hcat, [native(x, a[:]) for a in eachcol(as)])
+    storage = mergewith(max, (Dict{Type,Int}(storage_needed(p, x, a[:])) for a in eachcol(as))...)
+    m, numbers = prepare_device(p, 2; storage), fill(-1, 2)
+    for launch in (() -> launch!(m, numbers, (y,), (Shared(x), as)), () -> launch!(KernelAbstractions.CPU(), m, numbers, (y,), (Shared(x), as)))
+        fill!(numbers, -1), fill!(y, NaN)
+        launch()
+        @test numbers == [0, 0] && y ≈ expected
+    end
+    # A loop needs the storage of one pass, however many there are: only `as` is longer.
+    floats(n) = Dict{Type,Int}(storage_needed(p, x, fill(2.0, n)))[Float64]
+    @test want !== :in_loop || floats(20) - floats(2) == 18
+end
+
 # Arrays that a function with a source makes: with a loop after `zeros`, in a comprehension,
 # by broadcasting, in a function it calls, and as its result. Some have a declared type, a
 # type of the call, any number of arguments, or the name of another function in the kernel.

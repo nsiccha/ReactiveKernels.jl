@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.408
+
+- **Fixed:** `wgsl_source` accepts more calls of a child kernel that has a `scan` or a
+  `plate`, or several results: in a branch of a plate cell, in a loop, in a function such as
+  that of `map`, in a comprehension, and in a choice between two kernels inside an expression.
+  Each threw a `WGSLEmissionError`, mostly "the function
+  `ReactiveKernels._KernelPreparedChild{…}` stays a call". The child's code is now a part of
+  the shader, and only the branch that is taken runs.
+- With `prepare_nonallocating` and `prepare_device` the arrays of such a child take the storage
+  of the item. In a loop, a function or a comprehension each call allocated them.
+- **Fixed:** the first kernel of a process with a plate whose cell calls a child kernel with a
+  plate has cells of a concrete type, as a later one had. Its result was a `Vector` of no
+  known element type, which `wgsl_source` also refused.
+- **Fixed:** `wgsl_source` accepts a choice between two arrays one of which is reshaped, such
+  as `use ? 2 .* x[:, 1] : vec(sum(x; dims = 2))`. `reshape` and `vec` of an array in the
+  storage of an item give such an array again, as those of an `Array` give an `Array`.
+
 ## 0.2.407
 
 - `data_split` and native preparation with bound inputs can compute a
