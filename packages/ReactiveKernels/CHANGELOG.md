@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## Next
+## 0.2.414
 
 - **Fixed: a sum over a plate could wrap around** where the cells are small whole numbers and their
   type is not known before the call, for example because a cell calls a function whose result Julia
