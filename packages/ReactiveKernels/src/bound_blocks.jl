@@ -341,3 +341,127 @@ function _written_data(x::_BlockParts, source)
     names = Symbol[x.names; sort!(collect(keys(x.values)))]
     _written_arguments(source, names, x.mod, x.captures, x.memo)
 end
+
+# --- the step of a scan ---------------------------------------------------------
+
+# A scan's step as the recipes of the plan around it see it: `p` with what each step
+# computes from bound data alone in recipes of its own ahead of the scan, which reads
+# their values as shared operands. The step already has its shared work in recipes of
+# their own (`_scan_split_shared`), which a call runs once; here preparation runs them,
+# once for the data. They are speculative, as those of a block: a scan without a step
+# evaluates none of them, so one that throws on the bound values goes back into the step.
+# Their refusal keys join `speculative`.
+function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculative)
+    any(r -> r.op isa _AuthoredScanOp, p.recipes) || return p
+    g = p.graph
+    dataonly = copy(bound)
+    recipes = Recipe[]
+    copied = nothing
+    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
+    for r in p.recipes
+        if all(v -> canon_id(g, v.id) in dataonly, r.inputs)
+            foreach(v -> push!(dataonly, canon_id(g, v.id)), r.outputs)
+            push!(recipes, r)
+            continue
+        end
+        step = r.op isa _AuthoredScanOp ? _partial_scan_step(g, r, dataonly, refused) : nothing
+        if step === nothing
+            push!(recipes, r)
+            continue
+        end
+        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
+            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        cid(v) = canon_id(step.inner.graph, v.id)
+        available = _dict_from(Dict{ValueId,Value},
+            (cid(v) => input for (v, input) in zip(step.inner.have, r.inputs)))
+        for q in step.selected
+            output = only(q.outputs)
+            value = value!(copied, Symbol(first(r.outputs).name, :_step_, output.name), Any)
+            part = Recipe(next_id[], Tuple(available[cid(v)] for v in q.inputs), (value,), q.op,
+                          q.cost, nothing, false, q.source)
+            next_id[] -= 1
+            push!(recipes, part)
+            speculative[part.id] = step.keys[q.id]
+            available[cid(output)] = value
+        end
+        moved = (available[cid(v)] for v in step.frontier)
+        # The `history` vector stays last.
+        n = length(r.inputs) - _scan_has_history(r.op)
+        push!(recipes, Recipe(r.id, (r.inputs[1:n]..., moved..., r.inputs[n+1:end]...), r.outputs,
+                              step.op, r.cost, nothing, r.effectful, r.source))
+    end
+    copied === nothing && return p
+    template = Plan(copied, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+    _partial_subplan(template, p.have, p.want, recipes)
+end
+
+# Those of `values` whose storage a WANT of `p` may be or hold, through `recipes`.
+function _given_values(p::Plan, values, recipes)
+    cid(v) = canon_id(p.graph, v.id)
+    from = _dict_from(Dict{ValueId,Set{ValueId}}, (cid(v) => Set{ValueId}((cid(v),)) for v in values))
+    memo = _StoreMemo()
+    for r in recipes
+        any(v -> haskey(from, cid(v)), r.inputs) || continue
+        found = Set{ValueId}()
+        for k in _shared_positions(r, memo)
+            union!(found, get(from, cid(r.inputs[k]), ()))
+        end
+        isempty(found) || foreach(v -> from[cid(v)] = found, r.outputs)
+    end
+    given = Set{ValueId}()
+    foreach(v -> union!(given, get(from, cid(v), ())), p.want)
+    given
+end
+
+# The step of the scan `r` without its work on bound data: the recipes to run before it
+# (`selected`) with their refusal keys, the values it reads of them (`frontier`) and the
+# scan over what is left (`op`). `nothing` where a step has no such work, and for a step
+# with a plate, a scan or an embedded kernel, whose lowered body would not pair with
+# recipes that are taken apart.
+function _partial_scan_step(g, r::Recipe, dataonly, refused)
+    op = r.op
+    step = op.kernel.plan::Plan
+    length(step.have) == length(r.inputs) || return nothing
+    any(q -> q.op isa _LoweredOnlyOp || _embedded_kernel(q.op) !== nothing, step.recipes) &&
+        return nothing
+    data = Set{ValueId}(canon_id(step.graph, step.have[i].id) for i in _scan_shared_parameters(op)
+                        if canon_id(g, r.inputs[i].id) in dataonly)
+    isempty(data) && return nothing
+    # What the step returns, it computes.
+    wants = Set{ValueId}(canon_id(step.graph, v.id) for v in step.want)
+    kept(q) = q.effectful || length(q.outputs) != 1 || (:scan_recipe, r.id, q.id) in refused ||
+        canon_id(step.graph, only(q.outputs).id) in wants
+    readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
+                                          _zip(step.recipes, op.kernel.lowered_recipes)))
+    excluded = Set{Int}(q.id for q in step.recipes if q.effectful || length(q.outputs) != 1)
+    inner = _partial_split_recipes(step, data, excluded, readable)
+    node_key = (:scan_node, r.id)
+    nodes = Set{Any}(last(key) for key in refused if key isa Tuple && length(key) == 3 && key[1:2] == node_key)
+    inner, speculative = _partial_speculate_recipes(inner, data, excluded, readable, nodes; blocks = true)
+    union!(excluded, (q.id for q in inner.recipes if kept(q)))
+    prefix, residual, owned = _partial_split(inner, data, excluded)
+    frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
+                      _partial_constants(inner, owned, residual))
+    # A value whose storage the step's output may hold stays in the step.
+    while !isempty(frontier)
+        given = _given_values(inner, frontier, residual)
+        isempty(given) && break
+        for q in prefix
+            canon_id(inner.graph, only(q.outputs).id) in given && push!(excluded, q.id)
+        end
+        prefix, residual, owned = _partial_split(inner, data, excluded)
+        frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
+                          _partial_constants(inner, owned, residual))
+    end
+    isempty(frontier) && return nothing
+    selected = _partial_frontier_prefix(inner, prefix, frontier)
+    n, history = length(step.have), _scan_has_history(op)
+    have = vcat(inner.have[1:n-history], frontier, inner.have[n-history+1:end])
+    kernel = _position_cell_kernel(_partial_subplan(inner, have, inner.want, residual), readable)
+    K, A, I, H = typeof(op).parameters
+    atomic = (filter(<=(n - history), A)..., (n - history .+ eachindex(frontier))...,
+              (n + length(frontier) for _ in 1:history)...)
+    keys = Dict{Int,Any}(q.id => haskey(speculative, q.id) ? (node_key..., speculative[q.id]) :
+                                 (:scan_recipe, r.id, q.id) for q in selected)
+    (; inner, selected, frontier, keys, op = _AuthoredScanOp{typeof(kernel),atomic,I,H}(kernel))
+end

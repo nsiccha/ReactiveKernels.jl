@@ -39,6 +39,11 @@ are recorded in the git history only.
   loop where the loop may write into its value, where it throws for the bound data (a loop without a pass
   still returns), in an arm of a branch, and in a block with a macro as `@inbounds`, a generator, a
   local function or a `try`.
+- With bound data, `prepare` computes also what each step of a `scan` computes from that data alone
+  once, as `cholesky(Symmetric(S))` in `scan(1:n; init = q) do r, i … end`. It was computed again at
+  every call. A step that throws for the bound data still throws only when a call reaches a step. What
+  a step itself gives is computed at every call, so that the arrays that a call returns are the
+  caller's own. A step that holds a `plate`, a `scan` or a kernel is as before.
 - `prepare_nonallocating` keeps the arrays of a loop also where they are made in a `let … end` block or
   by a kernel that the loop calls, and in a method (`KernelSpec(procedure)`) that repeats a call of one.
   A block that is written with `begin` had this already. Ten passes that call three kernels allocated

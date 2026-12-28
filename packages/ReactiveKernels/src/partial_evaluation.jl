@@ -3416,7 +3416,8 @@ end
 function _partial_speculate_bound(p::Plan, bound_values::Vector{Value}, refused)
     isempty(bound_values) && return p, Dict{Int,Any}()
     bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
-    _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused; blocks = true)
+    p, speculative = _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused; blocks = true)
+    _partial_scan_recipes(p, bound, refused, speculative), speculative
 end
 
 # The refusal keys of the speculative nodes (`_partial_speculate_bound`) whose
