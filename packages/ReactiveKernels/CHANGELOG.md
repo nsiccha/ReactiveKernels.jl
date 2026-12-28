@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.420
+
+- **Fixed, wrong value: the log density of a regression with bound data at a tiny scale,** where the
+  coefficients meet the data exactly. With bound data the core keeps a least-squares fit in place of
+  the rows. Its best coefficients were right to about 32 digits only, and dividing by the square of a
+  tiny scale made that visible, without an error. With 434 rows, four coefficients and `s = 1e-60`, the
+  log density was 59,054.15 where 59,560.50 is right. Kernels with `X * beta .+ alpha[g]` were wrong
+  from about `s = 1e-12`, there also for data met up to rounding.
+  - Binding now keeps coefficients that meet every row exactly as they are, and tests that in exact
+    arithmetic. Any other fit has to be close enough to the best one for every scale; if it is not, the
+    binding goes over its rows.
+  - A fit with a matrix and groups is corrected from the original rows where its residual is small
+    beside the terms, for example for responses around 1e8. Its values can then change in the last
+    digits.
+  - A kept sum of exactly 0 counts where binding has proven it: some coefficients meet every row of the
+    data exactly, offsets and computed columns included. The rows themselves can round there. For `X * q`
+    with `X = [z ones(n) x]`, a tiny `z` is lost in `(z + 1) - x`.
+  - Where a fit leaves only the last digits of its terms, binding computes that rest as in threefold
+    precision before it gives the fit up. That needs data that enter the fit unrounded.
+  - Any other call that cannot use its kept sum now adds up the rows as the kernel writes them, for
+    example at scales whose square is no normal number. Before, a kernel with `X * q`, groups or both
+    added up rows formed from the fit's terms, and their order of addition differs: `(t + a) + b` for
+    `t + (a + b)`. With several plates over such means, each decides by itself.
+    Sums with weights per row that a call changes keep their own check, which this does not touch.
+  - Binding such a fit takes one more pass over the rows.
+
 ## 0.2.419
 
 - **Fixed, wrong value without an error:** where the start and the output times of an ODE solve
