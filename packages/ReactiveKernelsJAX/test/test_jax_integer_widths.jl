@@ -50,6 +50,7 @@ end
 @kernel largest(n::UInt8) = max(n, -1)
 @kernel smallest(n::UInt8) = min(n, 300)
 @kernel clamped(n::UInt8) = clamp(n, 0, 300)
+@kernel either(c::Bool, n::UInt8) = ifelse(c, n, 300) + 1
 @kernel same_type(n::UInt8, m::UInt8) = n * m
 @kernel declared(n::UInt8) = begin
     y::Int64 = 1 - n
@@ -123,7 +124,7 @@ const CASES = (
     (:masked, masked, [(Int8(-1),)]), (:flipped, flipped, [(UInt8(3),)]),
     (:largest, largest, [(UInt8(200),)]), (:smallest, smallest, [(UInt8(200),)]),
     (:clamped, clamped, [(UInt8(200),)]), (:same_type, same_type, [(UInt8(200), UInt8(3))]),
-    (:declared, declared, [(UInt8(200),)]),
+    (:declared, declared, [(UInt8(200),)]), (:either, either, [(true, UInt8(200)), (false, UInt8(200))]),
     (:less, less, [(UInt8(200),)]), (:greater, greater, [(UInt8(200),)]),
     (:equal, equal, [(UInt8(200),)]), (:fits, fits, [(UInt8(200),), (UInt8(3),)]),
     (:signed_less, signed_less, [(Int32(-1), typemax(UInt32)), (Int32(3), UInt32(2))]),
@@ -200,6 +201,8 @@ import importlib, sys, warnings
 import jax, numpy as np
 
 warnings.simplefilter("error")
+# NumPy reports that `n * m` of two of its scalars wraps, as Julia's does.
+warnings.filterwarnings("ignore", "overflow encountered in scalar", RuntimeWarning)
 sys.path.insert(0, sys.argv[1])
 
 # A module of 32-bit numbers, before another one turns 64 bits on.

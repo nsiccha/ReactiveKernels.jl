@@ -9084,7 +9084,12 @@ end
 # The operations that promote their operands and then compute in that type.
 const _JAX_PROMOTING_OPERATIONS = ((+), (-), (*), (&), (|), xor, min, max)
 function _jax_integer_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
-    f in _JAX_PROMOTING_OPERATIONS && length(args) == 2 && _jax_mixed_integers(args) || return args
+    # `ifelse(c, n, 300)` is one array entry, whichever value it takes.
+    f === ifelse && length(args) == 3 && return _PyVal[args[1]; _jax_common_integers(ctx, args[2:3])]
+    f in _JAX_PROMOTING_OPERATIONS ? _jax_common_integers(ctx, args) : args
+end
+function _jax_common_integers(ctx::_JaxContext, args::Vector{_PyVal})
+    length(args) == 2 && _jax_mixed_integers(args) || return args
     W = promote_type((_jax_eltype(a.T) for a in args)...)
     _vector(a -> _jax_as_integer(ctx, a, W), _PyVal, args)
 end
@@ -9105,7 +9110,7 @@ function _jax_integer_comparison(ctx::_JaxContext, f, args::Vector{_PyVal})
     E = _vector(a -> _jax_eltype(a.T), Any, args)
     all(_jax_fixed_integer, E) && E[1] !== E[2] || return nothing
     fits(k) = _jax_int_literal(args[k]) && (T = E[3 - k]; typemin(T) <= parse(Int128, args[k].code) <= typemax(T))
-    fits(1) || fits(2) || all(a -> a.static, args) && return nothing
+    (fits(1) || fits(2) || all(a -> a.static, args)) && return nothing
     compared(values) = _py_infix(_JAX_INFIX[f], _jax_operand_codes(values))
     if !(UInt64 in E) || all(T -> T <: Unsigned, E)
         W = UInt64 in E ? UInt64 : Int64
