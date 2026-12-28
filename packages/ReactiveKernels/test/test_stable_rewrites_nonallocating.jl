@@ -11,4 +11,8 @@ include("run_files.jl")
         ["test_stable_rewrites.jl:log(exp(u)) across statements",
          "test_stable_rewrites.jl:plate outputs and inline predictors"],
         ["test_stable_rewrites.jl"]; dir = @__DIR__)))
+    # A write that another name for the array may see, between a value and its reader.
+    RunFiles.load(@__MODULE__, only(RunFiles.choose(
+        ["test_stable_shared_memory.jl:a write through a second name"],
+        ["test_stable_shared_memory.jl"]; dir = @__DIR__)))
 end

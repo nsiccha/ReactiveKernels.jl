@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.414
+
+- **Fixed, wrong value:** a kernel could return a wrong number, without an error, when a statement
+  wrote an array in place between a value and a later use of that value.
+  With `x = 2 .* q; e = exp.(x); y = x; y[1] = 3`, the kernel read `sum(log.(e))` as `sum(x)`, of the
+  array after the write. For `q = [0.5, -1]` it returned 1.0 where Julia gives -1.0. The same held for a write
+  through `view`, `vec`, `reshape` or `identity`, through an entry of a list or a field, for `x[1] += 2`,
+  for `map!(f, y, x)` and others that write another argument than the first, for a write or an assignment by a
+  function defined in the body, for `(a, b) = (b, a)`, and for a name that a `let` binds and its body
+  changes. Each now has Julia's value.
+  `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
+  After such a write, and in a loop that holds one, the value is computed as written.
+
 ## 0.2.413
 
 - **Fixed, lost digits:** a cell of a summed plate in which an entry of the data and a number that

@@ -1,0 +1,574 @@
+# A write in place through a second name for an array. The stable rewrites
+# (`src/stable_rewrites.jl`) read `log.(e)` with `e = exp.(x)` as `x`, which
+# holds only while no statement between the two has written `x`. A write
+# through another name for the same memory (`y = x; y[1] = 3`) is such a
+# statement: it was not seen, and the kernel returned the sum over the
+# overwritten array, without an error
+# (todo `ReactiveKernels:derivative-transform/todos/2026-12-25T10-51-01-590-01o3xog`).
+# `src/stable_writes.jl` finds the writes that another name may see; each of them
+# drops every definition made before it.
+# The same holds for a write through an entry of a list, through a field, by a
+# function that writes its second argument (`map!`), and by a function of the
+# body that runs later than it stands.
+#
+# The oracle for every value is the same statements run by Julia as written.
+module StableSharedMemoryTest
+
+using ReactiveKernels
+using ReactiveKernels: LogExpFunctions
+using LinearAlgebra
+using Test
+
+const RK = ReactiveKernels
+const logistic = LogExpFunctions.logistic
+
+# The calls of `exp` in a prepared program, plain, in RK's own form or dotted.
+_is_exp(x) = (x isa Symbol || x isa GlobalRef || Meta.isexpr(x, :.)) && RK._rw_is_exp(RK._rw_resolve(x, @__MODULE__))
+_exp_calls(x) = 0
+function _exp_calls(ex::Expr)
+    ex.head in (:quote, :inert) && return 0
+    called = ex.head === :call && (_is_exp(ex.args[1]) ||
+        length(ex.args) > 1 && RK._rw_is_broadcasted(RK._rw_resolve(ex.args[1], @__MODULE__)) && _is_exp(ex.args[2]))
+    called + sum(_exp_calls, ex.args; init = 0)
+end
+
+# --- kernels: each spelling against the same statements run by Julia -----------
+
+# `x = [1.0, -2.0]` at the test point, so the sum of `log.(exp.(x))` is -1.0
+# whatever is written into `x` afterwards.
+const Q = [0.5, -1.0]
+
+# What stands between `e = exp.(x)` and `sum(log.(e))`, one write each.
+const SPELLINGS = [
+    :second_name => [:(y = x), :(y[1] = 3.0)],
+    :of_identity => [:(y = identity(x)), :(y[1] = 3.0)],
+    :of_an_assertion => [:(y = x::Vector{Float64}), :(y[1] = 3.0)],
+    :of_vec => [:(y = vec(x)), :(y[1] = 3.0)],
+    :of_reshape => [:(y = reshape(x, 2, 1)), :(y[1, 1] = 3.0)],
+    :of_view => [:(y = view(x, 1:1)), :(y[1] = 3.0)],
+    :view_written => [:(view(x, 1:1)[1] = 3.0)],
+    :vec_written => [:(vec(x) .= 3.0)],
+    :entry_updated => [:(x[1] += 2.0)],
+    :whole_updated => [:(x .+= 5.0)],
+    :second_name_updated => [:(y = x), :(y .*= 4.0)],
+    :of_a_list => [:(xs = [x, q]), :(xs[1][1] = 3.0)],
+    :of_a_field => [:(held = (; a = x)), :(held.a[1] = 3.0)],
+    :of_map => [:(y = x), :(map!(abs, y, y))],
+    :in_a_branch => [:(y = x), :(if q[1] > 0; y[1] = 3.0; end)],
+]
+# The statements in the kernel's block, in the body of a loop, and in a helper.
+for (name, between) in SPELLINGS
+    block = :(x = 2 .* q; e = exp.(x); $(between...); sum(log.(e)))
+    loop = :(t = 0.0; for i in 1:2; x = i .* q; e = exp.(x); $(between...); t += sum(log.(e)); end; t)
+    in_block, in_loop, in_helper, helper = (Symbol(name, end_) for end_ in (:_block, :_loop, :_helper, :_statements))
+    @eval begin
+        $helper(q) = $(Expr(:let, Expr(:block), deepcopy(block)))
+        $(Symbol(name, :_steps))(q) = $(Expr(:let, Expr(:block), deepcopy(loop)))
+        @kernel $in_block(q::Vector{Float64}) = begin lp::Float64 = $(deepcopy(block)) end
+        @kernel $in_loop(q::Vector{Float64}) = begin lp::Float64 = $(deepcopy(loop)) end
+        @kernel $in_helper(q::Vector{Float64}) = begin lp::Float64 = $helper(q) end
+    end
+end
+
+@kernel shared_in_a_loop(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        t = 0.0
+        for i in 1:2
+            t += sum(log.(e))
+            y = x
+            y[i] = 3.0
+        end
+        t
+    end
+end
+@kernel shared_logistic(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        p = logistic.(x)
+        y = x
+        y[1] = 3.0
+        sum(log.(p))
+    end
+end
+
+# A helper whose source stands in a file, which a preparation can read.
+function overwritten_in_a_helper(q)
+    x = 2 .* q
+    e = exp.(x)
+    y = x
+    y[1] = 3.0
+    sum(log.(e))
+end
+@kernel shared_in_a_helper(q::Vector{Float64}) = begin
+    lp::Float64 = overwritten_in_a_helper(q)
+end
+
+# The non-allocating program is tested where its extension is loaded
+# (test_stable_rewrites_nonallocating.jl).
+const PREPARERS = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) === nothing ?
+    (prepare,) : (prepare, prepare_nonallocating)
+
+@testset "a write through a second name: the value Julia gives" begin
+    for (name, _) in SPELLINGS, (place, julia) in ((:_block, :_statements), (:_loop, :_steps), (:_helper, :_statements))
+        @testset "$name$place" begin
+            kernel, value = getfield(@__MODULE__, Symbol(name, place)), getfield(@__MODULE__, Symbol(name, julia))(copy(Q))
+            # Julia's sum over the array as it was: -1 for `2 .* Q`, and -1/2 more for `1 .* Q`.
+            @test value ≈ (place === :_loop ? -1.5 : -1.0)
+            for prepared in PREPARERS
+                @test prepared(kernel)(copy(Q)) ≈ value rtol = 1e-14
+            end
+        end
+    end
+    @test prepare(second_name_block; simplify = false)(copy(Q)) ≈ -1.0 rtol = 1e-14
+    for prepared in PREPARERS
+        @test prepared(shared_in_a_loop)(copy(Q)) ≈ -2.0 rtol = 1e-14
+        @test prepared(shared_in_a_helper)(copy(Q)) ≈ -1.0 rtol = 1e-14
+        @test prepared(shared_logistic)(copy(Q)) ≈ log(logistic(1.0)) + log(logistic(-2.0)) rtol = 1e-14
+    end
+end
+
+# --- what the rewrite keeps ----------------------------------------------------
+
+@kernel nothing_written(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        sum(log.(e))
+    end
+end
+@kernel another_array_written(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        z = zeros(2)
+        z[1] = 3.0
+        sum(log.(e)) + z[2]
+    end
+end
+@kernel a_copy_written(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        y = copy(x)
+        y[1] = 3.0
+        sum(log.(e)) + y[2]
+    end
+end
+@kernel written_before(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        y = x
+        y[1] = 3.0
+        e = exp.(x)
+        sum(log.(e))
+    end
+end
+
+@testset "the rewrite stays where no write lies between" begin
+    for (name, kernel, value) in ((:nothing_written, nothing_written, -1.0),
+                                  (:another_array_written, another_array_written, -1.0),
+                                  (:a_copy_written, a_copy_written, -3.0), (:written_before, written_before, 1.0))
+        @testset "$name" begin
+            k = prepare(kernel)
+            @test k(copy(Q)) ≈ value rtol = 1e-14
+            @test prepare(kernel; simplify = false)(copy(Q)) ≈ value rtol = 1e-14
+            # `log.(exp.(x))` is read as `x`: no exponential is left.
+            @test _exp_calls(code_expr(k)) == 0
+        end
+    end
+    # With the write between, the exponential is computed.
+    @test _exp_calls(code_expr(prepare(second_name_block))) > 0
+end
+
+# --- the pass itself: each body against the same statements run by Julia -------
+
+struct Holder
+    f::Vector{Float64}
+end
+mutable struct Cell
+    f::Vector{Float64}
+end
+pick(t) = t[1]
+same(x) = x
+step_of(a, b) = a + b
+nothing_of(a) = 0.0
+
+# The statements as one block.
+_block(statements...) = Base.remove_linenums!(Expr(:block,
+    Iterators.flatten(s isa Vector ? s : Any[s] for s in statements)...))
+
+# `body` over `q` as the rewrites give it back, built as `_stable_body` builds it.
+function _rewritten(body)
+    lazy = RK._stable_lazy(RK._stable_view(body, [:q], @__MODULE__))
+    ast = Expr(:->, Expr(:tuple, :q), Meta.isexpr(lazy, :block) ? lazy : Expr(:block, lazy))
+    RK._stable_rewrites(ast, ())
+end
+_value(ast) = Base.invokelatest(Core.eval(@__MODULE__, ast), copy(Q))
+# Whether a rewrite of a logarithm stands in `ast`.
+_joined(ast) = occursin("_rk_log_of", string(ast))
+
+const PRE = [:(x = 2 .* q), :(e = exp.(x))]
+const LISTS = [:(xs = [2 .* q, q .+ 1.0]), :(v = xs[1]), :(e = exp.(v))]
+const FIN = :(sum(log.(e)))
+
+# A statement between `e = exp.(x)` and `sum(log.(e))` writes the array the
+# exponential read. Julia gives the sum over the array as it was.
+const WRITTEN_BETWEEN = [
+    # Another name for the array.
+    "y = x" => _block(PRE, :(y = x), :(y[1] = 3.0), FIN),
+    "y = same(x)" => _block(PRE, :(y = same(x)), :(y[1] = 3.0), FIN),
+    "y = begin x end" => _block(PRE, :(y = begin x end), :(y[1] = 3.0), FIN),
+    "y = max(x, x)" => _block(PRE, :(y = max(x, x)), :(y[1] = 3.0), FIN),
+    "y = x; y .= 0.5" => _block(PRE, :(y = x), :(y .= 0.5), FIN),
+    # An entry of a list, a tuple, a field.
+    "w = xs[1]" => _block(LISTS, :(w = xs[1]), :(w[1] = 3.0), FIN),
+    "y = view(xs[1], 1:1)" => _block(LISTS, :(y = view(xs[1], 1:1)), :(y[1] = 3.0), FIN),
+    "view(xs[1], 1:1) .= 3" => _block(LISTS, :(view(xs[1], 1:1) .= 3.0), FIN),
+    "y = first(xs)" => _block(LISTS, :(y = first(xs)), :(y[1] = 3.0), FIN),
+    "a list of lists" => _block(:(xss = [[2 .* q, q .+ 1.0]]), :(u = xss[1]), :(v = u[1]),
+        :(e = exp.(v)), :(w = xss[1][1]), :(w[1] = 3.0), FIN),
+    "push!(xs, x); xs[1][1] = 3" => _block(PRE, :(xs = Vector{Float64}[]), :(push!(xs, x)),
+        :(xs[1][1] = 3.0), FIN),
+    "xs[1] = x; xs[1][1] = 3" => _block(PRE, :(xs = [q .+ 0.0, q .+ 0.0]), :(xs[1] = x),
+        :(xs[1][1] = 3.0), FIN),
+    "ys = copy(xs); ys[1][1] = 3" => _block(LISTS, :(ys = copy(xs)), :(ys[1][1] = 3.0), FIN),
+    "ys = xs[1:1]; ys[1][1] = 3" => _block(LISTS, :(ys = xs[1:1]), :(ys[1][1] = 3.0), FIN),
+    "ys = identity.([x]); ys[1][1] = 3" => _block(PRE, :(ys = identity.([x])), :(ys[1][1] = 3.0), FIN),
+    "t = copy([x, q]); e = exp.(t[1]); x[1] = 3" => _block(:(x = 2 .* q), :(t = copy([x, q])),
+        :(e = exp.(t[1])), :(x[1] = 3.0), FIN),
+    "s = Holder(x); s.f[1] = 3" => _block(PRE, :(s = Holder(x)), :(s.f[1] = 3.0), FIN),
+    "s = Cell(q); s.f = x; s.f[1] = 3" => _block(PRE, :(s = Cell(q)), :(s.f = x), :(s.f[1] = 3.0), FIN),
+    "t = (; a = x); t.a[1] = 3" => _block(PRE, :(t = (; a = x)), :(t.a[1] = 3.0), FIN),
+    "t = (; a = x); t.a .= 0" => _block(PRE, :(t = (; a = x)), :(t.a .= 0.0), FIN),
+    "t = (; a = x); y = t.a" => _block(PRE, :(t = (; a = x)), :(y = t.a), :(y[1] = 3.0), FIN),
+    "t = (x, q); y = first(t)" => _block(PRE, :(t = (x, q)), :(y = first(t)), :(y[1] = 3.0), FIN),
+    "t = (x, q); pick(t)[1] = 3" => _block(PRE, :(t = (x, q)), :(pick(t)[1] = 3.0), FIN),
+    "t = (x, q); (a, b) = t" => _block(PRE, :(t = (x, q)), :((a, b) = t), :(a[1] = 3.0), FIN),
+    "for a in (x, q)" => _block(PRE, :(for a in (x, q); a[1] = 3.0; end), FIN),
+    # A function that writes another argument than its first.
+    "y = x; map!(abs, y, y)" => _block(PRE, :(y = x), :(map!(abs, y, y)), FIN),
+    "map!(abs, x, x)" => _block(PRE, :(map!(abs, x, x)), FIN),
+    "map!(x, x) do a" => _block(PRE, :(map!(x, x) do a; abs(a); end), FIN),
+    "broadcast!(abs, x, x)" => _block(PRE, :(broadcast!(abs, x, x)), FIN),
+    "lmul!(2.0, x)" => _block(PRE, :(lmul!(2.0, x)), FIN),
+    "axpy!(1.0, q, x)" => _block(PRE, :(axpy!(1.0, q, x)), FIN),
+    "ldiv!(D, x)" => _block(PRE, :(ldiv!(Diagonal([2.0, 4.0]), x)), FIN),
+    "fill!.((x,), 0.0)" => _block(PRE, :(fill!.((x,), 0.0)), FIN),
+    "foreach(a -> fill!(a, 0.25), (x,))" => _block(PRE, :(foreach(a -> fill!(a, 0.25), (x,))), FIN),
+    # A place written in another form.
+    "x[1]::Float64 = 3" => _block(PRE, :(x[1]::Float64 = 3.0), FIN),
+    "(x[1], n) = (3.0, 2)" => _block(PRE, :((x[1], n) = (3.0, 2)), FIN),
+    # A function of the body, which runs where it is called.
+    "foreach(i -> (x[i] = 3), 1:2)" => _block(PRE, :(foreach(i -> (x[i] = 3.0), 1:2)), FIN),
+    "foreach(1:2) do i" => _block(PRE, :(foreach(1:2) do i; x[i] = 3.0; end), FIN),
+    "[x[i] = 3 for i in 1:2]" => _block(PRE, :([x[i] = 3.0 for i in 1:2]), FIN),
+    "[a[1] = 3 for a in (x,) if true]" => _block(PRE, :([a[1] = 3.0 for a in (x,) if true]), FIN),
+    "reset = () -> (x[1] = 3), called later" => _block(:(x = 2 .* q),
+        :(reset = () -> (x[1] = 3.0; nothing)), :(e = exp.(x)), :(reset()), FIN),
+    "h = a -> (a[1] = 3); h(x)" => _block(:(h = a -> (a[1] = 3.0; nothing)), PRE, :(h(x)), FIN),
+    "function set!(a) … end; set!(x)" => _block(:(function set!(a); a[1] = 3.0; nothing; end), PRE,
+        :(set!(x)), FIN),
+    "w = x inside a function" => _block(PRE, :(foreach(1:1) do i; w = x; w[i] = 3.0; end), FIN),
+    "row = i -> view(x, i:i); r = row(1)" => _block(PRE, :(row = i -> view(x, i:i)), :(r = row(1)),
+        :(r[1] = 3.0), FIN),
+    # A `let`.
+    "let e = exp.(x); d = e; d[1] = 5" => _block(:(x = 2 .* q),
+        :(let e = exp.(x); d = e; d[1] = 5.0; sum(log.(e)) end)),
+    "let e = exp.(x); e[1] = 5" => _block(:(x = 2 .* q), :(let e = exp.(x); e[1] = 5.0; sum(log.(e)) end)),
+    "let x = 2 .* q, e = exp.(x); x[1] = 3" => _block(
+        :(let x = 2 .* q, e = exp.(x); x[1] = 3.0; sum(log.(e)) end)),
+    "let e = exp.(x); e = 2 .* e" => _block(:(x = 2 .* q), :(let e = exp.(x); e = 2 .* e; sum(log.(e)) end)),
+    "let e = exp.(x), z = (y[1] = 3)" => _block(:(x = 2 .* q), :(y = x),
+        :(let e = exp.(x), z = (y[1] = 3.0); sum(log.(e)) + z end)),
+    # An array made under the same name in a scope of its own is another array.
+    "let x = zeros(2); x[1] = 1; end; x[1] = 3, e of y" => _block(:(x = 2 .* q), :(y = x), :(e = exp.(y)),
+        :(let x = zeros(2); x[1] = 1.0; end), :(x[1] = 3.0), FIN),
+    "(x -> …)(zeros(2)); x[1] = 3, e of y" => _block(:(x = 2 .* q), :(y = x), :(e = exp.(y)),
+        :((function (z); x = zeros(2); x[1] = z; nothing; end)(1.0)), :(x[1] = 3.0), FIN),
+    "t = (x = zeros(2),); x[1] = 3, e of y" => _block(:(x = 2 .* q), :(y = x), :(e = exp.(y)),
+        :(t = (x = zeros(2),)), :(x[1] = 3.0), FIN),
+    # What holds the array.
+    "ys = fill(x, 2); e of ys[1]" => _block(:(x = 2 .* q), :(ys = fill(x, 2)), :(v = ys[1]), :(e = exp.(v)),
+        :(x[1] = 3.0), FIN),
+    # Functions that write two arrays.
+    "rotate!(z, x, 0.0, 1.0)" => _block(PRE, :(z = q .+ 1), :(rotate!(z, x, 0.0, 1.0)), FIN),
+    "reflect!(z, x, 0.0, 1.0)" => _block(PRE, :(z = q .+ 1), :(reflect!(z, x, 0.0, 1.0)), FIN),
+    # A write by a function that the statement passes on, read in the same statement.
+    "step_of(sum(foreach(…)), sum(log.(e)))" => _block(PRE,
+        :(step_of((foreach(reverse!, [x]); 0.0), sum(log.(e) .* [1.0, 2.0])))),
+    "step_of(nothing_of(fill!.((x,), 3.0)), sum(log.(e)))" => _block(PRE,
+        :(step_of(nothing_of(fill!.((x,), 3.0)), sum(log.(e))))),
+    "step_of(nothing_of(foreach(reverse!, [x])), …)" => _block(PRE,
+        :(step_of(nothing_of(foreach(reverse!, [x])), sum(log.(e) .* [1.0, 2.0])))),
+    # A number that a function of the body assigns.
+    "s = 3 inside a function called later" => _block(:(s = 2 * q[1]),
+        :(set = () -> (s = 3.0; nothing)), :(e = exp(s)), :(set()), :(log(e))),
+    # An assignment inside an assignment gives both names the same array.
+    "x = y = 2 .* q; y[1] = 3" => _block(:(x = y = 2 .* q), :(e = exp.(x)), :(y[1] = 3.0), FIN),
+    "x = (y = 2 .* q); x[1] = 3, e of y" => _block(:(x = (y = 2 .* q)), :(e = exp.(y)), :(x[1] = 3.0), FIN),
+    "x = begin y = 2 .* q end; y[1] = 3" => _block(:(x = begin y = 2 .* q end), :(e = exp.(x)),
+        :(y[1] = 3.0), FIN),
+    "x = y = z = 2 .* q; z[1] = 3" => _block(:(x = y = z = 2 .* q), :(e = exp.(x)), :(z[1] = 3.0), FIN),
+    "a = b = zeros(2); b .+= 1" => _block(:(a = b = zeros(2)), :(a .+= q), :(e = exp.(a)), :(b .+= 1.0), FIN),
+    # A parameter of a function of the body under another name.
+    "f(a) = (b = a; b[1] = 3); f(x)" => _block(PRE, :(f(a) = (b = a; b[1] = 3.0; nothing)), :(f(x)), FIN),
+    "f(a) = (b = view(a, 1:1); b .= 3); f(x)" => _block(PRE,
+        :(f(a) = (b = view(a, 1:1); b .= 3.0; nothing)), :(f(x)), FIN),
+    "f(as) = for r in as; r[1] = 3; end" => _block(PRE, :(f(as) = for r in as; r[1] = 3.0; end),
+        :(f((x, q .+ 1))), FIN),
+    "foreach([x]) do a; b = a; b[1] = 3; end" => _block(PRE, :(foreach([x]) do a; b = a; b[1] = 3.0; end), FIN),
+    "f = a -> (b = a; b[1] = 3); f(x)" => _block(PRE, :(f = a -> (b = a; b[1] = 3.0; nothing)), :(f(x)), FIN),
+    "function f(a); b = vec(a); b[1] = 3; end" => _block(PRE,
+        :(function f(a); b = vec(a); b[1] = 3.0; nothing; end), :(f(x)), FIN),
+    # A parameter that a function of the body stores outside itself.
+    "f(a) = push!(ys, a); f(x); ys[1][1] = 3" => _block(PRE, :(ys = Vector{Float64}[]),
+        :(f(a) = (push!(ys, a); nothing)), :(f(x)), :(ys[1][1] = 3.0), FIN),
+    "f(a) = (ys[1] = a); f(x); ys[1][1] = 3" => _block(PRE, :(ys = [q .+ 1]),
+        :(f(a) = (ys[1] = a; nothing)), :(f(x)), :(ys[1][1] = 3.0), FIN),
+    "f(a) = (z = a); f(x); z[1] = 3" => _block(PRE, :(z = q .+ 1), :(f(a) = (z = a; nothing)), :(f(x)),
+        :(z[1] = 3.0), FIN),
+    "foreach(a -> push!(ys, a), [x]); ys[1][1] = 3" => _block(PRE, :(ys = Vector{Float64}[]),
+        :(foreach(a -> push!(ys, a), [x])), :(ys[1][1] = 3.0), FIN),
+    "foreach(a -> (c.f = a), (x,)); c.f[1] = 3" => _block(PRE, :(c = Cell(q .+ 1)),
+        :(foreach(a -> (c.f = a), (x,))), :(c.f[1] = 3.0), FIN),
+    "f(a) = a; y = f(x); y[1] = 3" => _block(PRE, :(f(a) = a), :(y = f(x)), :(y[1] = 3.0), FIN),
+    # A pattern on the left assigns its names.
+    "(x, z) = (z, x)" => _block(PRE, :(z = q .+ 1), :((x, z) = (z, x)), FIN),
+    "(x, z) = (z, x) in a function of the body" => _block(PRE, :(z = q .+ 1),
+        :(f() = ((x, z) = (z, x); nothing)), :(f()), FIN),
+    "(x, w) = (3 .* q, 1.0)" => _block(PRE, :((x, w) = (3 .* q, 1.0)), FIN),
+    "(; x) = (; x = 3 .* q)" => _block(PRE, :((; x) = (; x = 3 .* q)), FIN),
+    "x::Vector{Float64} = …, assigned again" => _block(:(x::Vector{Float64} = 2 .* q), :(e = exp.(x)),
+        :(x = 3 .* q), FIN),
+    "(s, t) = (t, s + t) of numbers" => _block(:(s = q[1]), :(t = q[2]), :(e = exp(s)),
+        :((s, t) = (t, s + t)), :(log(e) * 1.0)),
+    "(s, t) = (t, s) in a loop" => _block(:(s = q[1]), :(t = 1.0), :(r = 0.0),
+        :(for i in 1:2; e = exp(s); (s, t) = (t, s); r += log(e); end), :(r)),
+    # A function of the body in the short form runs where it is called, as the others do.
+    "g(t) = log(e) + t; s = 2.0; g(1.0)" => _block(:(s = q[1]), :(e = exp(s)), :(g(t) = log(e) + t),
+        :(s = 2.0), :(g(1.0))),
+    "g(s) = log(e) + s, a parameter with the operand's name" => _block(:(s = q[1]), :(e = exp(s)),
+        :(g(s) = log(e) + s), :(g(1.0))),
+    "g(t) = sum(log.(e)) + t; x[1] = 3; g(1.0)" => _block(PRE, :(g(t) = sum(log.(e)) + t), :(x[1] = 3.0),
+        :(g(1.0))),
+    "g(t) = sum(log.(e)) + t; y = x; y[1] = 3; g(1.0)" => _block(PRE, :(y = x),
+        :(g(t) = sum(log.(e)) + t), :(y[1] = 3.0), :(g(1.0))),
+    "g(x) = sum(log.(e)) + sum(x)" => _block(PRE, :(g(x) = sum(log.(e)) + sum(x)), :(g([1.0, 1.0]))),
+    "a generator summed later; x[1] = 3" => _block(PRE, :(g = (log(e[i]) for i in 1:2)), :(x[1] = 3.0),
+        :(sum(g))),
+    # A lazy broadcast that the author holds reads its operand where it is materialized.
+    "g = Base.broadcasted(log, e); x[1] = 3" => _block(PRE, :(g = Base.broadcasted(log, e)), :(x[1] = 3.0),
+        :(sum(Base.materialize(g)))),
+    "t = (Base.broadcasted(log, e), 1); x[1] = 3" => _block(PRE, :(t = (Base.broadcasted(log, e), 1)),
+        :(x[1] = 3.0), :(sum(Base.materialize(t[1])))),
+    # A name of the body that also names a function here.
+    "similar = same; y = similar(x); y[1] = 3" => _block(PRE, :(similar = same), :(y = similar(x)),
+        :(y[1] = 3.0), FIN),
+    "copy = same; y = copy.([x]); y[1][1] = 3" => _block(PRE, :(copy = same), :(y = copy.([x])),
+        :(y[1][1] = 3.0), FIN),
+    # A function that writes, called through a value.
+    "g = sort!; g(x)" => _block(PRE, :(g = sort!), :(g(x)), :(sum(log.(e) .* [1.0, 2.0]))),
+    "(sort! ∘ vec)(x)" => _block(PRE, :((sort! ∘ vec)(x)), :(sum(log.(e) .* [1.0, 2.0]))),
+    "Base.Fix2(fill!, 3.0)(x)" => _block(PRE, :(Base.Fix2(fill!, 3.0)(x)), FIN),
+    "foreach(reverse!, [x])" => _block(PRE, :(foreach(reverse!, [x])), :(sum(log.(e) .* [1.0, 2.0]))),
+]
+
+# Nothing between the two writes what the exponential read: the rewrite stays.
+const NOTHING_BETWEEN = [
+    "a let inside gives its own name another value" => _block(:(x = 2 .* q),
+        :(let e = exp.(x); z = (let e = 2.0; e = 3.0; e end); sum(log.(e)) + 0 * z end)),
+    "written before the definition" => _block(:(x = 2 .* q), :(y = x), :(y[1] = 3.0), :(e = exp.(x)), FIN),
+    "a second name that only reads" => _block(PRE, :(y = x), :(z = zeros(2)), :(z[1] = y[1]), FIN),
+    "another array written" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0), FIN),
+    "a copy written" => _block(PRE, :(y = copy(x)), :(y[1] = 3.0), FIN),
+    "the result of a dotted call written" => _block(PRE, :(p = abs.(x)), :(p[1] = 3.0), FIN),
+    "map! into another array" => _block(PRE, :(y = similar(x)), :(map!(y, x) do a; 2a; end), FIN),
+    "a function that only reads" => _block(PRE, :(n = sum(map(i -> x[i], 1:2))),
+        :(sum(log.(e)) + 0 * n)),
+    "a function assigns another number" => _block(:(s = 2 * q[1]), :(t = s),
+        :(set = () -> (s = 3.0; nothing)), :(e = exp(t)), :(set()), :(log(e))),
+    "the result of map over numbers written" => _block(PRE, :(p = map(abs, x)), :(p[1] = 3.0), FIN),
+    "a lazy broadcast materialized where it stands" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0),
+        :(sum(Base.materialize(Base.broadcasted(log, e))))),
+    "a pattern assigns other names" => _block(PRE, :((a, b) = (1.0, 2.0)), :(z = zeros(2)), :(z[1] = a + b),
+        FIN),
+    "a function in the short form that only reads" => _block(PRE, :(z = zeros(2)), :(z[1] = 3.0),
+        :(g(t) = t + 1.0), :(sum(log.(e)) + 0 * g(1.0))),
+]
+
+@testset "the pass: a write between the two" begin
+    for (name, body) in WRITTEN_BETWEEN
+        @testset "$name" begin
+            @test _value(_rewritten(deepcopy(body))) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+        end
+    end
+end
+
+@testset "the pass: the rewrite stays where nothing is written between" begin
+    for (name, body) in NOTHING_BETWEEN
+        @testset "$name" begin
+            rewritten = _rewritten(deepcopy(body))
+            @test _joined(rewritten)
+            @test _value(rewritten) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+        end
+    end
+    # A loop that stores each step in an array it reads: the number `phi` is
+    # no memory of that array, and `log(phi)` stays `u`, where the plain
+    # logarithm of the underflowed exponential is `-Inf`.
+    body = _block(:(u = q[1] - 800.0), :(phi = exp(u)), :(mu = zeros(3)), :(mu[1] = 1.0),
+        :(for i in 2:3; m = step_of(mu[i - 1], phi); mu[i] = m; end), :(log(phi) + 0 * mu[3]))
+    @test _value(:(q -> $(deepcopy(body)))) == -Inf
+    @test _value(_rewritten(deepcopy(body))) == -799.5
+end
+
+# The lowering fills arrays that it makes itself, between a definition and the
+# statement that reads it. Such a write is no write into what `a` was made from.
+# `exp(a)` underflows, so the plain logarithm is `-Inf` and the stable form is `a`.
+@testset "the lowering's own outputs and buffers keep the rewrite" begin
+    ref(name) = GlobalRef(RK, name)
+    for made in (:($(ref(:_scan_similar_output))(q, Float64)),
+                 :($(ref(:_lane_acquire))(nothing, Float64, axes(q), similar, q)),
+                 :($(ref(:_plate_similar_output))(q, Float64, axes(q))))
+        for fill in (:(out[1] = out[2] = a), :(for i in 1:2; out[i] = a; end))
+            body = _block(:(a = q[1] - 800.0), :(e = exp(a)), :(out = $made), fill, :(sum(out) + log(e)))
+            @test _value(:(q -> $(deepcopy(body)))) == -Inf
+            @test _value(_rewritten(deepcopy(body))) == 3 * -799.5
+        end
+    end
+    # A second loop after the first, and an output made in every pass of a loop.
+    body = _block(:(a = q[1] - 800.0), :(e = exp(a)), :(t = 0.0),
+        :(for k in 1:2
+            out = $(ref(:_scan_similar_output))(q, Float64)
+            for i in 1:2; out[i] = a; end
+            t += out[1] + log(e)
+        end), :(t))
+    @test _value(_rewritten(deepcopy(body))) == 4 * -799.5
+end
+
+# The non-allocating lowering writes its lazy broadcasts with Base's
+# `broadcasted`, as an author would, and hands each to a step of its own or to
+# a function of the package (`src/nonallocating.jl`). Those read it where they
+# stand, as a reduction does, so the rewrites still reach it. A lazy broadcast
+# that a body with writes in place holds under a name is left as written (`WRITTEN_BETWEEN`).
+@testset "a lazy broadcast that a step, a function of the package or a reduction reads on the spot" begin
+    lazy(f, operands...) = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), GlobalRef(Base, f), operands...)
+    step(k, operand) = Expr(:call, RK._CACHE_APPLY_ARG, Expr(:ref, :__caches__, k),
+                            Expr(:ref, RK._CALLABLES_ARG, k), operand)
+    rewritten(recipes, statements...) = RK._stable_rewrites(
+        Expr(:->, Expr(:tuple, RK._CALLABLES_ARG, :__caches__, :x, :y), Expr(:block, statements...)), recipes)
+    one = RK._MaterializeStep()
+    inner = lazy(:log, lazy(:exp, :x))
+    @test _joined(rewritten((one,), :(z = $(step(1, inner))), :z))
+    @test _joined(rewritten((one, one), :(t = $(step(1, lazy(:exp, :x)))), :(z = $(step(2, lazy(:log, :t)))), :z))
+    @test _joined(rewritten((one,), :(z = $(step(1, lazy(:-, :y, inner)))), :z))
+    @test _joined(rewritten((), :(z = $(Expr(:call, GlobalRef(Base, :sum), inner))), :z))
+    @test _joined(rewritten((), :(z = $(Expr(:call, GlobalRef(RK, :_cell_array_broadcast), inner))), :z))
+    @test _joined(rewritten((), :(z = $(Expr(:call, GlobalRef(Base.Broadcast, :materialize), inner))), :z))
+end
+
+@testset "a parameter that is named as a function of Julia" begin
+    # `similar` is what the caller passes: here it gives the array itself.
+    body = _block(:(x = 2 .* q), :(y = similar(x)), :(e = exp.(x)), :(y[1] = 3.0), FIN)
+    lazy = RK._stable_lazy(RK._stable_view(body, [:q, :similar], @__MODULE__))
+    rewritten = RK._stable_rewrites(Expr(:->, Expr(:tuple, :q, :similar), lazy), ())
+    @test Base.invokelatest(Core.eval(@__MODULE__, rewritten), copy(Q), same) ≈ -1.0 rtol = 1e-14
+end
+
+# --- the same through a prepared kernel ----------------------------------------
+
+@kernel shared_through_an_entry(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        xs = [2 .* q, q .+ 1.0]
+        v = xs[1]
+        e = exp.(v)
+        w = xs[1]
+        w[1] = 3.0
+        sum(log.(e))
+    end
+end
+@kernel shared_through_a_field(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        t = (; a = x)
+        t.a[1] = 3.0
+        sum(log.(e))
+    end
+end
+@kernel written_by_map(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        y = x
+        map!(abs, y, y)
+        sum(log.(e))
+    end
+end
+@kernel written_in_a_let(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        let e = exp.(x)
+            d = e
+            d[1] = 5.0
+            sum(log.(e))
+        end
+    end
+end
+
+@kernel swapped_by_a_pattern(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        z = q .+ 1.0
+        (x, z) = (z, x)
+        z[1] = 3.0
+        sum(log.(e)) + sum(x)
+    end
+end
+@kernel assigned_twice_at_once(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = y = 2 .* q
+        e = exp.(x)
+        y[1] = 3.0
+        sum(log.(e))
+    end
+end
+@kernel read_by_a_short_function(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        g(t) = sum(log.(e)) + t
+        x[1] = 3.0
+        g(1.0)
+    end
+end
+@kernel written_through_a_renamed_parameter(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        f = a -> (b = a; b[1] = 3.0; nothing)
+        f(x)
+        sum(log.(e))
+    end
+end
+
+@testset "a write through an entry, a field, `map!` and a `let`: the value Julia gives" begin
+    # `Q` is [0.5, -1.0]: `sum(log.(exp.(2 .* Q)))` is -1, and 4 with `x[1] = 3` read instead.
+    for (name, kernel, value) in (
+            (:shared_through_an_entry, shared_through_an_entry, -1.0),
+            (:shared_through_a_field, shared_through_a_field, -1.0),
+            (:written_by_map, written_by_map, -1.0), (:written_in_a_let, written_in_a_let, log(5.0) - 2.0),
+            (:swapped_by_a_pattern, swapped_by_a_pattern, -1.0 + 1.5),
+            (:assigned_twice_at_once, assigned_twice_at_once, -1.0),
+            (:read_by_a_short_function, read_by_a_short_function, 0.0),
+            (:written_through_a_renamed_parameter, written_through_a_renamed_parameter, -1.0))
+        @testset "$name" begin
+            @test prepare(kernel)(copy(Q)) ≈ value rtol = 1e-14
+            @test prepare(kernel; simplify = false)(copy(Q)) ≈ value rtol = 1e-14
+        end
+    end
+end
+
+end # module
