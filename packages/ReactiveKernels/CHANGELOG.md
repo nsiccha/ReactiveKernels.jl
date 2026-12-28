@@ -40,10 +40,10 @@ are recorded in the git history only.
   checks its declared inputs. One case stays unchecked: the rows are bound, and another argument of
   the call is neither bound nor declared. There a cell that writes into what `copy` hands back can
   still change the bound array while the kernel is prepared.
-- **Faster:** a plate asks once per call for the types of an array that a step of the kernel makes,
-  such as `v = 2 .* w` or `v = x[index]`, whether it holds the rows or is shared by the cells. It
-  checked such an argument of a call in every cell, and lost the vector loop with it: a sum over
-  2,000 rows takes 34 ns where it took 772 ns.
+- **One check per call:** a plate asks once per call for the types of an array that a step of the
+  kernel makes, such as `v = 2 .* w` or `v = x[index]`, whether it holds the rows or is shared by
+  the cells. It checked such an argument of a call in every cell, and lost the vector loop with it.
+  A sum over such a plate runs the vector loop again.
 - **Breaking:** in a cell, a called kernel that declares a `SubArray` refuses the part `v = x[index]`
   that a step chose, as a call outside a plate does: it is a copy. Write `view(x, index)` for a view.
   Where a declared view is given an array, the message says so.
@@ -63,13 +63,13 @@ are recorded in the git history only.
   an output declared `Vector{Int}` used 2.5 where the conversion throws, `dot(w, cells)` with
   complex `w` lost its conjugation, and a called kernel's argument check could be left out. None of
   these threw an error.
-- **Changed with it: a bound program is kept per type of the values it reads.** The first binding of
-  a type prepares the program once more; `test_authored_plate.jl` had `1:4` and `[0.25, 3.0]` share
-  one. Measured, that took 0.2 to 2 ms, once per new type, for kernels that shared one program
-  before. A kernel with a plate that caches a column had a program per type already. Two structs
-  from which the kernel first computes values of the same types still share one. Nothing changes at
-  a call, for data of a type seen before, or for a `Vector` of another length. A tuple's length and
-  a static array's size are part of their types. Where the bound values also choose how a plate is
+- **Changed with it: a bound program is kept per type of the values it reads.** The first binding
+  of a type prepares the program once more; `test_authored_plate.jl` had `1:4` and `[0.25, 3.0]`
+  share one. That costs time once per new type, for kernels that shared one program before. A
+  kernel with a plate that caches a column had a program per type already. Two structs from which
+  the kernel first computes values of the same types still share one. Nothing changes at a call,
+  for data of a type seen before, or for a `Vector` of another length. A tuple's length and a
+  static array's size are part of their types. Where the bound values also choose how a plate is
   split or rewritten, each choice has a program per type, where it had one program. Nothing is
   evicted from a cache; `prepare(k; bound = …)` keeps the programs with the kernel's graph.
 - **Fixed: a kernel prepared again with other bound data could sum over none of its rows, without
@@ -86,7 +86,7 @@ are recorded in the git history only.
   `plate_cell` of a plate that reads `L * w` with a sparse `L` keeps the stored rows of `L` in its
   program. Binding another `L` to the same cell gave the numbers of the first, without an error, in
   the ordinary kernel; the non-allocating one was right. Such a cell is now prepared at each
-  binding, which took 2.5 ms where it took 0.1 to 0.2.
+  binding, which takes longer than taking a kept program.
 
 ## 0.2.410
 
