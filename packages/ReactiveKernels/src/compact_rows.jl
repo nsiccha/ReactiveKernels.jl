@@ -138,9 +138,7 @@ function _row_reads!(keys, p::Plan, pos, outer, types)
                 v === nothing && return false
                 T = _bound_shape_type(types, v)
                 _row_array(T) && (T <: Vector || length(x.args) == 3) || return false
-                # Once each. Julia's `unique!` for these would tie the preparation to every
-                # package with an `iterate` of its own (`test_preparation_invalidation`).
-                _any_of(k -> k === v, keys) || push!(keys, v)
+                push!(keys, v)
                 return length(x.args) == 2 || valid(x.args[3])
             end
             x.head in _CELL_PLAIN_HEADS || x.head === :block || return false
@@ -216,6 +214,7 @@ function _row_producer(p::Plan, r::Recipe, types)
     keys = Value[]
     _row_reads!(keys, inner, canon_id(inner.graph, inner.have[slot].id), outer, types) || return nothing
     isempty(keys) && return nothing
+    _unique!(identity, keys)
     (; op = _DistinctRows{:indices}(), args = (domain, keys...), slot, producer = plate,
        stack = (r, findfirst(==(rows), r.inputs)))
 end
