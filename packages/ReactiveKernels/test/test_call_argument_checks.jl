@@ -4,6 +4,8 @@
 module CallArgumentCheckTests
 
 using ReactiveKernels, Test
+using LinearAlgebra: dot
+using MutatingFunctions: MutatingFunctions
 
 const V = Vector{Float64}
 
@@ -578,6 +580,245 @@ end
     @test refuses(() -> copied(columns, 2, KS), eltype(columns))
     @test !occursin("view(x, index)", told(() -> copied(columns, 2, KS)))
     @test !without_cell_checks(copied, columns, 2, KS)
+end
+
+# A program is used again for data bound later (`prepare!` with one cache, and `prepare`
+# with the kernel's own). Data of another type are refused as by a program of their own,
+# in every order, whatever was bound before.
+turned(w, s) = s > 0 ? w : reverse(w)
+@kernel read_beside(u::V, s::Float64) = begin
+    return u[1] * s + 1.0
+end
+@kernel again_open(w, s::Float64, ks) = begin
+    v = turned(w, s)
+    out = plate(ks, Ref(v)) do t, v; twice_beside(v, t); end
+    r = sum(out) + sum(v)
+end
+@kernel again_only(w, s::Float64, ks::V) = begin
+    v = turned(w, s)
+    out = plate(ks, Ref(v)) do t, v; twice_beside(v, t); end
+    r = sum(out) + s
+end
+@kernel again_given(w, s::Float64, ks::V) = begin
+    out = plate(ks, Ref(w)) do t, w; twice_beside(w, t); end
+    r = sum(out) + s
+end
+@kernel again_read(w, s::Float64, ks::V) = begin
+    v = turned(w, s)
+    out = plate(ks, Ref(v)) do t, v; read_beside(v, t); end
+    r = sum(out) + s
+end
+@kernel again_rows(w, s::Float64, ks::V) = begin
+    v = turned(w, s)
+    out = plate(v, Ref(ks)) do t, ks; read_beside(ks, t); end
+    r = sum(out) + s
+end
+@kernel again_nested(w, s::Float64, ks::V) = begin
+    v = turned(w, s)
+    out = plate(ks, Ref(v), Ref(ks)) do t, v, ks
+        u = reverse(v)
+        q = plate(ks, Ref(u)) do e, u; twice_beside(u, e); end
+        sum(q) + t
+    end
+    r = sum(out) + s
+end
+@kernel again_in_an_arm(w, s::Float64, ks::V) = begin
+    v = turned(w, s)
+    r = if s > 0
+        out = plate(ks, Ref(v)) do t, v; read_beside(v, t); end
+        sum(out) + s
+    else
+        s
+    end
+end
+@kernel again_one(w, s::Float64, ks) = begin
+    v = turned(w, s)
+    a = twice_beside(v, s)
+    r = a + sum(v) + sum(ks)
+end
+@kernel two_beside(u::V, s::Float64) = begin
+    a = s + s
+    b = s + 1.0
+end
+@kernel again_two(w, s::Float64, ks) = begin
+    v = turned(w, s)
+    (a, b) = two_beside(v, s)
+    r = a + b + sum(v) + sum(ks)
+end
+@kernel again_flag(flag, s::Float64, ks::V) = begin
+    w = flag ? [1.0, 2.0] : Float32[1, 2]
+    v = turned(w, s)
+    out = plate(ks, Ref(v)) do t, v; twice_beside(v, t); end
+    r = sum(out) + s
+end
+# How a second preparation reaches the program of the first.
+again(f, args...) = Base.invokelatest(f, args...)
+const LIVE = (2.0, [1.0, 2.0])
+const WAYS = (
+    ("ordinary", (cache, k, bound) -> prepare!(cache, k; want = :r, bound)),
+    ("non-allocating", (cache, k, bound) -> prepare_nonallocating(prepare!(cache, k; want = :r, bound), LIVE...)),
+    ("without exemplars", (cache, k, bound) -> prepare_nonallocating(prepare!(cache, k; want = :r, bound))))
+@testset "data of another type are checked in a kept program: $name, $way" for (name, kernel, first, other, value, T) in (
+        ("an array that only the check reads", again_only, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 8.0, Vector{Float32}),
+        ("and that is read outside the plate", again_open, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 9.0, Vector{Float32}),
+        ("the bound array itself", again_given, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 8.0, Vector{Float32}),
+        ("an array the cell reads", again_read, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 7.0, Vector{Float32}),
+        ("the rows", again_rows, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 7.0, Float32),
+        ("a plate in a plate", again_nested, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 17.0, Vector{Float32}),
+        ("a plate in an arm", again_in_an_arm, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 7.0, Vector{Float32}),
+        ("a call with one result", again_one, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 10.0, Vector{Float32}),
+        ("a call with two results", again_two, (; w = [1.0, 2.0]), (; w = Float32[1, 2]), 13.0, Vector{Float32}),
+        ("an array made from a bound flag", again_flag, (; flag = true), (; flag = false), 8.0, Vector{Float32})),
+        (way, ready) in WAYS
+    for order in ((first, other, first, other), (other, first, other, first))
+        cache = PreparationCache()
+        for bound in order
+            f = ready(cache, kernel, bound)
+            if bound === first
+                @test again(f, LIVE...) == value
+            else
+                @test refuses(() -> again(f, LIVE...), T)
+            end
+        end
+    end
+end
+
+# Preparation decides more than checks from the types of the bound data. The arm that a
+# cell takes for the type of an array is picked for the data at hand.
+@kernel arm_of_shared(w, s::Float64, ks::V) = begin
+    out = plate(ks, Ref(w)) do t, w; eltype(w) <: Integer ? t * s : t - s; end
+    r = sum(out)
+end
+@kernel arm_of_rows(w, s::Float64, ks::V) = begin
+    out = plate(w, Ref(s)) do x, s; x isa Integer ? s + x : s - x; end
+    r = sum(out) + sum(ks)
+end
+@kernel arm_in_a_plate(w, s::Float64, ks::V) = begin
+    out = plate(ks, Ref(w), Ref(ks), Ref(s)) do t, w, ks, s
+        q = plate(ks, Ref(w), Ref(s)) do e, w, s; eltype(w) <: Integer ? e * s : e - s; end
+        sum(q) + t
+    end
+    r = sum(out)
+end
+@kernel arm_alone(w, s::Float64, ks::V) = begin
+    r = (eltype(w) <: Integer ? s + sum(w) : s - sum(w)) + sum(ks)
+end
+@testset "an arm is picked for the type of the data bound last: $name, $way" for (name, kernel, floats, ints) in (
+        ("a shared array", arm_of_shared, -1.0, 6.0), ("the rows", arm_of_rows, 4.0, 10.0),
+        ("a plate in a plate", arm_in_a_plate, 1.0, 15.0), ("outside a plate", arm_alone, 2.0, 8.0)),
+        (way, ready) in (WAYS..., ("the kernel's own cache", (_, k, bound) ->
+            prepare(k; want = :r, bound, exemplars = LIVE)))
+    F, I = (; w = [1.0, 2.0]), (; w = [1, 2])
+    for order in ((F, I, F, I), (I, F, I, F))
+        cache = PreparationCache()
+        @test [again(ready(cache, kernel, bound), LIVE...) for bound in order] ==
+            [bound === F ? floats : ints for bound in order]
+    end
+end
+
+# So does whether a declared output converts its cells, and how a weighted sum adds.
+@kernel converted_rows(w, s::Int, ks::Vector{Int}) = begin
+    out::Vector{Int} = plate(w, Ref(s)) do x, s; x + s; end
+    r = sum(out) + sum(ks)
+end
+@kernel converted_cells(w, s::Float32, ks::Vector{Int}) = begin
+    out::Vector{Float32} = plate(ks, Ref(w), Ref(s)) do t, w, s; w[1] * s + t; end
+    r = sum(out)
+end
+@kernel weighted_cells(w, s::Float64, ks::V) = begin
+    out = plate(ks, Ref(s)) do t, s; t * s; end
+    r = dot(w, out)
+end
+answer(f) = try again(f) catch e; typeof(e) end
+programs(ks) = length(unique(objectid(getfield(k, :ast)) for k in ks))
+@testset "another type of the bound data is prepared for itself: $name, $way" for (name, kernel, live, data, right) in (
+        ("a declared output of whole numbers", converted_rows, (1, [1, 2]), ([1], [1.5]), (5, InexactError)),
+        ("a declared output of short numbers", converted_cells, (1f0, [1, 2, 3]), (Float32[0.1], [0.1]), (6.3f0, sum(Float32[1.1, 2.1, 3.1]))),
+        ("a weighted sum", weighted_cells, (2.0, [1.0, 2.0, 3.0]), ([1.0, 2.0, 3.0], [1.0 + 1im, 2im, 3.0]), (28.0, 20.0 - 10.0im))),
+        way in ("ordinary", "non-allocating")
+    for order in ((1, 2, 1, 2), (2, 1, 2, 1))
+        cache = PreparationCache()
+        for i in order
+            f = prepare!(cache, kernel; want = :r, bound = (; w = data[i]))
+            way == "ordinary" || (f = again(prepare_nonallocating, f, live...))
+            @test answer(() -> f(live...)) === right[i]
+        end
+    end
+end
+
+# A selecting caller prepares the non-allocating program and never the ordinary one.
+@kernel check_selected(w, s::Float64, ks::V) = begin
+    v = turned(w, s)
+    out = plate(ks, Ref(v)) do t, v; twice_beside(v, t); end
+    r = sum(out) + s
+end
+@kernel arm_selected(w, s::Float64, ks::V) = begin
+    out = plate(ks, Ref(w)) do t, w; eltype(w) <: Integer ? t * s : t - s; end
+    r = sum(out)
+end
+@testset "a non-allocating program alone is kept per type as well: $name" for (name, kernel, bounds, right) in (
+        ("a check", check_selected, ([1.0, 2.0], Float32[1, 2]), (8.0, MethodError)),
+        ("an arm", arm_selected, ([1.0, 2.0], [1, 2]), (-1.0, 6.0)))
+    select = ReactiveKernels._NonallocatingSelection(Returns(true))
+    for i in (1, 2, 1, 2)
+        f = prepare(kernel; have = (:w, :s, :ks), want = :r, bound = (; w = bounds[i]), exemplars = LIVE,
+                    _nonallocating = select)
+        @test f isa ReactiveKernels.NonAllocatingKernel
+        @test answer(() -> f(LIVE...)) === right[i]
+    end
+    entry = only(values(ReactiveKernels._graph_preparations(kernel.graph).bound))
+    @test length(entry.selected) == 2 && isempty(entry.templates)
+end
+
+# A `Vector{Any}` has one type for any entries. A check asks the entries at the call. An
+# arm that preparation picks for each entry is part of the plan, which has its own program.
+@testset "entries of another type in a container of type Any: $way" for (way, ready) in WAYS
+    anys(xs...) = (; w = Any[xs...])
+    cache = PreparationCache()
+    arms = [ready(cache, arm_of_rows, bound) for bound in (anys(1.0, 2.0), anys(1, 2), anys(1.0, 2.0))]
+    @test [again(f, LIVE...) for f in arms] == [4.0, 10.0, 4.0]
+    @test arms[3].ast === arms[1].ast !== arms[2].ast
+    cache = PreparationCache()
+    checked = [ready(cache, again_rows, bound) for bound in (anys(1.0, 2.0), anys(1f0, 2f0), anys(1.0, 2.0))]
+    @test again(checked[1], LIVE...) == again(checked[3], LIVE...) == 7.0
+    @test refuses(() -> again(checked[2], LIVE...), Float32)
+end
+
+# A procedure and its device form call a kernel that was prepared when the callee was
+# made, in the kernel's own cache if the bound inputs stand last.
+@kernel converted_last(s::Int, ks::Vector{Int}, w) = begin
+    out::Vector{Int} = plate(w, Ref(s)) do x, s; x + s; end
+    r = sum(out) + sum(ks)
+end
+@testset "a procedure calls a kernel with bound data of another type" begin
+    callees = [ReactiveKernels.KernelCallee(converted_last; want = :r, bound = (; w))
+               for w in ([1], [1.5], [2])]
+    @test all(c -> c.spec === converted_last, callees)
+    @test [answer(() -> c.prepared(1, [1, 2])) for c in callees] == [5, InexactError, 6]
+    @test programs([callees[1].prepared, callees[3].prepared]) == 1
+end
+
+# Two types keep two programs, and neither is prepared twice. The length of a vector
+# alone does not count, that of a tuple does.
+@kernel declared_sum(w::AbstractVector, s::Float64, ks::V) = begin
+    r = s + sum(w) + sum(ks)
+end
+@kernel over_a_tuple(w, s::Float64, ks::V) = begin
+    out = plate(ks, Ref(w)) do t, w; t * w[1]; end
+    r = sum(out) + s
+end
+@testset "a program is kept per type of the bound data: $name" for (name, kernel, bounds, n) in (
+        ("a vector's length", declared_sum, ([1.0], [1.0, 2.0], [1.0, 2.0, 3.0]), 1),
+        ("a vector's length, in a plate", again_only, ([1.0], [1.0, 2.0]), 1),
+        ("two types by turns", arm_of_shared, ([1.0], [1], [1.0, 2.0], [1, 2], [3.0], [3]), 2),
+        ("three types", declared_sum, ([1.0], Float32[1, 2], 1:3, [2.0], Float32[2], 1:2), 3),
+        ("a tuple's length", over_a_tuple, ((1.0,), (1.0, 2.0), (3.0,)), 2),
+        ("many lengths of a tuple", over_a_tuple, Tuple(ntuple(float, n) for _ in 1:2 for n in 1:12), 12))
+    cache = PreparationCache()
+    ready = [prepare!(cache, kernel; want = :r, bound = (; w)) for w in bounds]
+    @test programs(ready) == n
+    @test length(only(values(cache.bound)).templates) == n
+    @test programs([again(prepare_nonallocating, f, LIVE...) for f in ready]) == n
 end
 
 end

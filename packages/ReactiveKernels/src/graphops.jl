@@ -61,33 +61,36 @@ end
 
 A cache of prepared kernels keyed by graph identity+version and the ordered,
 canonicalized have/want signature plus pass identities (gist §17). Cache lookup
-happens only in `prepare!` and in a positional call of a `KernelSpec` (which
-keeps its kernel in the graph's own cache), never inside a prepared kernel; a
-graph mutation bumps its version and so cannot return a stale kernel.
+happens only in `prepare!` and, in the graph's own cache, in a positional call
+of a `KernelSpec` and in `prepare(…; bound = …)`, never inside a prepared
+kernel; a graph mutation bumps its version and so cannot return a stale kernel.
 
 A bound preparation (`prepare!(cache, …; bound = …)`) is cached one level
 deeper: the planned boundary, the compiled data-only prefix and the compiled
 residual body are kept per graph version, have/want/pass signature and bound
-PORT set, so every later binding of new values to the same ports pays only
-the prefix's execution (the bound-data mathematics) and a fresh constant
-table. The entry is keyed on the PORTS, not on the bound values or their
-types: a later binding of differently typed data on the same ports (a
-different plan struct, an `Int` vector for a `Float64` one) reuses the entry
-and its compiled bodies, which are generic over those types and specialize
-per concrete type on first use like any other Julia call; a lazy branch on a
-hoisted constant stays a per-call branch and follows each binding's value.
-An authored plate that reads a bound argument lowers for that argument's
-class — scalar, vector, rank-N array or tuple — as if its port declared it, so
-its residual is kept per class: a bound `1:n` and a bound `Vector` domain share
-one, a bound scalar operand has another. Element types and extents do not
-affect that class. When a singleton function feeds a selected cell through
-a binding, the residual also depends on the types of its bound inputs, since
-the cell can inline a particular helper method. The caller owns the cache,
-which grows with the distinct boundaries and residuals prepared through it.
-It retains no bound values. Rebinding is not specialized on the graph's kernel
-types, so a graph's first rebinding in a process compiles nothing once any
-graph has rebound. Lookups and first-time preparations hold the cache's lock,
-so one cache may serve concurrent tasks.
+PORT set, so every later binding of new values of the same types to the same
+ports pays only the prefix's execution (the bound-data mathematics) and a
+fresh constant table. The boundary and the prefix are keyed on the PORTS, not
+on the bound values or their types, so data of any type reuses them. The
+residual is kept per type of the values it reads. Those are what the prefix
+hands on and what lowering adds, not always the data as given: two plan structs
+share a residual if the prefix makes values of the same types from both. The
+first binding that gives it other types, such as an `Int` vector for a
+`Float64` one, lowers the residual once more, since preparation decides from
+those types, for example, whether a called kernel's argument check can fail,
+which arm of a branch a cell takes and whether a declared output converts its
+cells. A later binding of types seen before reuses its residual. The length
+of a `Vector` is no part of its type and does not matter; the length of a
+tuple and the size of a static array are. A lazy branch on a hoisted constant
+stays a per-call branch and follows each binding's value. Two kinds of residual
+are lowered at every binding: one whose plates are split by the bound values
+themselves, and one that holds something that lowering made from the bound
+data, as the stored rows of a sparse matrix that a cell reads. The caller owns
+the cache, which grows with the distinct boundaries and the distinct types
+bound through it; nothing is evicted. It retains no bound values. Rebinding is
+not specialized on the graph's kernel types, so a graph's first rebinding in a
+process compiles nothing once any graph has rebound. Lookups and first-time
+preparations hold the cache's lock, so one cache may serve concurrent tasks.
 
 Plain `prepare(g; …, bound)` and `prepare(spec; …, bound)` reuse the same
 bound entries through a cache the graph itself holds (see
@@ -549,13 +552,13 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # residual. A single selected arm contributes its rewrite to the signature.
     signature === nothing &&
         return prepare(specialized; passes = passes, exemplars, _nonallocating = nonallocating)
-    # Bindings with the same plate classes, finite loop schedules and plate
+    # Bindings with the same plate classes, types, finite loop schedules and plate
     # rewrites share a compiled residual. Extents, index patterns and cached
     # cell values stay runtime constants.
     run_classes = _bound_index_run_classes(entry.index_run_slots, entry.boundary.constants,
                                           specialized, hoisted)
-    cell_signature = _bound_cell_signature(entry.cell_slots, hoisted)
-    template_key = _ShapeKey((classes, run_classes, cell_signature, signature))
+    template_key = _ShapeKey((classes, typeof(hoisted), _added_types(specialized), run_classes,
+                              signature))
     # A caller selecting the non-allocating program (`_NonallocatingSelection`)
     # takes it where an earlier caller with its selector chose it for this key
     # (`_NonallocatingChoice`), and the ordinary template wherever one is built.
@@ -640,7 +643,7 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                    (_bound_build, (_BoundEntry, Any, Any, Any, Any, _BoundVectorizations, Any)),
                    (_partial_residual, (Plan, _PartialBoundary, Any)),
                    (_partial_plate_classes, (_PartialBoundary, Any)),
-                   (_bound_cell_signature, (Vector{Int}, Any)),
+                   (_added_types, (Any,)),
                    (_partial_narrow_plate_inputs, (Plan, _PartialBoundary, Tuple)),
                    (_partial_inner_plates, (Plan, Dict{ValueId,Any}, _PlateRewrites, Set{ValueId})),
                    (_plate_exclusions, (_PlateRewrites, Int, Plan)),
