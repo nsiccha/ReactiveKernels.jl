@@ -20,6 +20,7 @@ LogExpFunctions = "0.3.6, 1.0.2"
 MutatingFunctions = "0.1.10"
 ReactiveKernels = "0.2.387"
 SpecialFunctions = "2"
+StaticArrays = "1"
 julia = "1.10"
 
 [extras]
@@ -33,7 +34,8 @@ ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
 ReactiveKernelsJS = "3b2df419-72fe-4a56-9440-54492fa0891f"
 ReactiveKernelsWGSL = "ebcbc221-fc8e-4a23-af16-b327e8475fd7"
 SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["DifferentiationInterface", "Enzyme", "LogExpFunctions", "MutatingFunctions", "ReactiveKernelsCpp", "ReactiveKernelsDistributionKernels", "ReactiveKernelsJAX", "ReactiveKernelsJS", "ReactiveKernelsWGSL", "SpecialFunctions", "Test"]
+test = ["DifferentiationInterface", "Enzyme", "LogExpFunctions", "MutatingFunctions", "ReactiveKernelsCpp", "ReactiveKernelsDistributionKernels", "ReactiveKernelsJAX", "ReactiveKernelsJS", "ReactiveKernelsWGSL", "SpecialFunctions", "StaticArrays", "Test"]
