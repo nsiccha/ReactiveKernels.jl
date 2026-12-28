@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.419
+
+- **Fixed: a slope was `NaN` with the generated reverse pass of a plate.** This
+  concerns `with_plate_reverse(f, true)` alone, which is off by default. A plate
+  that reads `z[g]` and also has a shared active number, such as a scale, summed
+  `z[j]` times its cotangent over all groups. A group that no row reads has the
+  cotangent zero, and an infinite or `NaN` value of it made the shared number's
+  slope `NaN`. Such a group now adds nothing, as in Enzyme's own reverse pass.
+
 ## 0.2.418
 
 - **Fixed, wrong value:** a summed plate took two calls that differ only in the type of a written
