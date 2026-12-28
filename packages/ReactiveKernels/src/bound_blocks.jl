@@ -82,14 +82,15 @@ function _reads_data(x::_BlockParts, ex, data)
 end
 # Whether `ex` calls a function that is not Julia's own. What it does with its result is not
 # known: one without allocations writes over it at its next call, one may give a generator.
-function _calls_others(x::_BlockParts, ex)
+_calls_others(x::_BlockParts, ex) = _calls_others(x.mod, x.captures, ex)
+function _calls_others(mod::Module, captures, ex)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return false
     callee = Meta.isexpr(ex, :call) || _cell_dotted_call(ex) ? ex.args[1] : nothing
     if callee !== nothing && !(callee isa Symbol && startswith(String(callee), "."))
-        f = callee isa Symbol && haskey(x.captures, callee) ? getfield(x.captures, callee) : _named_callee(x.mod, callee)
+        f = callee isa Symbol && haskey(captures, callee) ? getfield(captures, callee) : _named_callee(mod, callee)
         f isa Type || f isa Function && _julia_function(f) || return true
     end
-    _any_of(a -> _calls_others(x, a), ex.args)
+    _any_of(a -> _calls_others(mod, captures, a), ex.args)
 end
 # The value to keep of such a call: a copy of its own.
 _kept_value(x) = _owned_copy(_no_generator(x))

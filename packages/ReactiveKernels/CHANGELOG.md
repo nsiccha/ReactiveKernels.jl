@@ -24,6 +24,13 @@ are recorded in the git history only.
 
 ## 0.2.420
 
+- A kernel that calls a function which writes over its last result, as every program of
+  `prepare_nonallocating` does, gives what the same Julia code gives. Where such a call read shared
+  values in a `plate` or `scan`, or bound data, its array was kept for later cells, steps or calls
+  without a copy, and the next call of the function wrote over it: wrong numbers from the second cell
+  or step on, or at every call with bound data, without an error. The kept array is now a copy, made
+  once and not in every pass, and `prepare_nonallocating` reuses it. Nothing changes for a kernel that
+  calls Julia's own functions alone.
 - With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
   a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
   (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in

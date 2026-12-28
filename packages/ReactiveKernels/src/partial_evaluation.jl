@@ -98,14 +98,15 @@ _PrefixPrograms() = _PrefixPrograms(ReentrantLock(), Dict{Any,Any}())
 # conversion. The extra HAVE port lives in a private graph, so even a cached
 # program receives a fresh binding at each invocation.
 function _prefix_plan(p, have, outputs, recipes, speculative)
-    speculative === nothing && return _partial_subplan(p, have, outputs, recipes)
+    speculative === nothing &&
+        return _partial_subplan(p, have, outputs, Recipe[_kept_recipe(r) for r in recipes])
     g = p.graph
     private = Graph(copy(g.values), g.recipes, g.producers, g.aliases, g.version,
                     nothing, g.checks)
     context = value!(private, :binding_cache, _BindingContext)
     wrapped = map(recipes) do r
-        _binding_candidate(r, speculative) || return r
-        Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(r.op),
+        _binding_candidate(r, speculative) || return _kept_recipe(r)
+        Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(_kept_operation(r)),
                r.cost, nothing, false)
     end
     _partial_subplan(private, Value[context; have], outputs, wrapped)
@@ -2124,11 +2125,12 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         for selected in analysis.selected
             current = selected.id
             r = _unguarded_recipe(selected)
+            operation = _kept_operation(r)
             args = Tuple(_input_list(v -> arguments[canon_id(inner.graph, v.id)], r.inputs))
             share = context !== nothing && _binding_candidate(r, analysis.speculative)
             batch = Base.Broadcast.instantiate(share ?
-                Base.broadcasted(_BindingCall(r.op), Ref(context), args...) :
-                Base.broadcasted(r.op, args...))
+                Base.broadcasted(_BindingCall(operation), Ref(context), args...) :
+                Base.broadcasted(operation, args...))
             cid = canon_id(inner.graph, only(r.outputs).id)
             if !empty_domain && !isempty(guarded) &&
                     _untyped(get(analysis.speculative, current, nothing)) in guarded
@@ -3548,7 +3550,7 @@ end
 
 # The prefix plan: bound ports in, hoisted constants out.
 _partial_prefix_plan(p::Plan, b::_PartialBoundary) =
-    _partial_subplan(p, b.bound, b.constants, b.prefix)
+    _partial_subplan(p, b.bound, b.constants, Recipe[_kept_recipe(r) for r in b.prefix])
 
 # Prepare and run the prefix once for one binding's values; `()` when nothing
 # the residual reads is bind-time.
