@@ -294,6 +294,14 @@ function taken_axis(args)
     name === :dims && axis isa Int && axis in (1, 2) ? (axis, rest) : nothing
 end
 
+"The call `f(x; dims = axis)` or `f(g, x; dims = axis)` as the author wrote it, for the type that Julia has for it."
+struct OverAnAxis{axis,F,G}
+    f::F
+    g::G
+end
+OverAnAxis{axis}(f::F, g::G) where {axis,F,G} = OverAnAxis{axis,F,G}(f, g)
+(over::OverAnAxis{axis})(x) where {axis} = over.g === nothing ? over.f(x; dims = axis) : over.f(over.g, x; dims = axis)
+
 "`sum(x; dims)`, `sum(f, x; dims)` or `logsumexp(x; dims)` of a matrix, or `nothing`."
 function over_one_axis!(b::Builder, s::Scope, head, args)
     taken = taken_axis(args)
@@ -304,6 +312,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     if f in (sum, maximum, minimum) && length(rest) == 2
         g, gref = callee(b, s, rest[1])
         x = lower!(b, s, rest[2])
+        of = x
         refuse_an_own_sum(b, f, Any[Core.Typeof(g), atom_type(b, x)])
         refuse_an_own_sum(b, mapreduce, Any[Core.Typeof(g), typeof(reduces_with(f)), atom_type(b, x)])
         refuse_an_own_way(b, f, Core.Typeof(g), Any[atom_type(b, x)])
@@ -311,6 +320,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
         any(T -> runs_an_own_reduction(b, f, T), added_up(b, x)) && refuse_an_own_reduction(f, atom_type(b, x))
     elseif haskey(OVER_AN_AXIS, f) && length(rest) == 1
         x = lower!(b, s, only(rest))
+        of = x
         # Of data, these below are the author's calls as they stand, and run their method.
         if is_active(b, x)
             refuse_an_own_sum(b, f, Any[atom_type(b, x)])
@@ -320,7 +330,8 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
     else
         return nothing
     end
-    f === cumsum && axis == 1 && atom_type(b, x) <: AbstractVector && return write!(b, cumsum, x)
+    whole_call(value) = (keep_maker!(b, value, MadeBy(OverAnAxis{axis}(f, g), Any[of], false)); value)
+    f === cumsum && axis == 1 && atom_type(b, x) <: AbstractVector && return whole_call(write!(b, cumsum, x))
     atom_type(b, x) <: AbstractMatrix || refuse("`", nameof(f), "` over an axis of a ", atom_type(b, x))
     f === cumsum && !has_running_sums(atom_type(b, x), axis) &&
         refuse("`cumsum` with `dims = ", axis, "` of a ", atom_type(b, x), ", for which Julia has none")
@@ -330,7 +341,7 @@ function over_one_axis!(b::Builder, s::Scope, head, args)
         own && is_active(b, x) && refuse_an_own_reduction(f, total_type(atom_type(b, x)))
         own || (x = write!(b, dense, x))
     end
-    write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x)
+    whole_call(write!(b, OVER_AN_AXIS[largest_of(f, g)][axis], x))
 end
 # The types that the author's array `x` has where it is added up: its own, and that of the plain matrix the gradient makes of it.
 added_up(b::Builder, x) = unique(Any[atom_type(b, x), total_type(atom_type(b, x))])

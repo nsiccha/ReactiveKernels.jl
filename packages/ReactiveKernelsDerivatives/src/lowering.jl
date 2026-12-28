@@ -226,6 +226,7 @@ function asserted!(b::Builder, s::Scope, x, type)
     if !(T isa Type) || X <: T
         # A number that a loop starts as an `Int` is one here in its first pass.
         T isa Type && !(Real <: T) && note_types!(b, typeof, Any[value], false)
+        b.forward && T isa Type && push!(b.held.asked, GivenTo(typeassert, GlobalRef(Core, :typeassert), Any[value, QuoteNode(T)], false))
         return value
     end
     # An arm that does not run throws nothing.
@@ -261,7 +262,7 @@ function type_in(b::Builder, s::Scope, x::Expr)
 end
 function converted!(b::Builder, value, type)
     T = type isa GlobalRef ? getglobal(type.mod, type.name) : type
-    T isa Type && atom_type(b, value) <: T && return value
+    T isa Type && atom_type(b, value) <: T && return as_declared_in_julia!(b, value, T)
     value isa Parts && T isa Type && isconcretetype(T) && return with_type!(b, value, T)
     type isa Union{GlobalRef,Symbol} || refuse("a conversion to `", type, "`")
     T isa Type && is_a_copy(b, value, T) && return copied!(b, value)
@@ -413,12 +414,23 @@ function opened_or_nothing!(b::Builder, f, ref, args)
     end
 end
 
+"The value of a call whose own code has been taken apart."
+struct Opened
+    value::Any
+end
+result_of(value) = value isa Opened ? value.value : value
+"Write the call `f(args...)` of the kernel, or `f.(args...)`, and return its value."
+function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
+    f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
+    written = written!(b, f, ref, args, dotted; in_the_text)
+    keep_types!(b, f, ref, args, dotted, result_of(written), written isa Opened)
+    result_of(written)
+end
 # `*`, `+`, `-` and `/` of arrays that work entry by entry are written that way,
 # and a product of several factors two at a time. A product that ends in a matrix
 # times a vector starts there, as Julia's does: `A * B * x` is two products with
 # a vector instead of one of two matrices.
-function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
-    f === native_mul && return apply!(b, *, GlobalRef(Base, :*), args, dotted)
+function written!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text::Bool = false)
     # The exponent has a name in the code, as in `x^n`, and Julia calls `^` there.
     if !in_the_text && is_literal(f, args)
         refuse_an_own_power(b, f, :^, args[1], args[2], dotted)
@@ -452,7 +464,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
         # its steps, which have the types of their values and are each asked on their own.
         value = why !== SURELY_WRITES && !dotted && is_read(Core.Typeof(f)) ? opened_or_nothing!(b, f, ref, args) : nothing
         value === nothing && refuse(show_call(ref, dotted), why)
-        return value
+        return Opened(value)
     end
     if dotted
         refuse_what_dots_run_over(b, ref, args)
@@ -482,7 +494,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
             e isa GradientError || rethrow()
             refuse_inside(e, own, ": ")
         end
-        value === nothing || return value
+        value === nothing || return Opened(value)
         is_discrete(Base.promote_op(f, types...)) && return call!(b, f, ref, args; dotted)
         refuse(own, ": its types are not known")
     end
@@ -525,7 +537,7 @@ function apply!(b::Builder, f, ref, args::Vector{Any}, dotted::Bool; in_the_text
     step = !dotted ? nothing : f === (+) ? plus_unit_matrix!(b, args) : f === (*) ? dotted_unit!(b, args) : nothing
     step === nothing || return step
     result = opened!(b, f, ref, args, dotted)
-    result === nothing ? call!(b, f, ref, args; dotted) : result
+    result === nothing ? call!(b, f, ref, args; dotted) : Opened(result)
 end
 
 """
@@ -598,6 +610,11 @@ function lower_read!(b::Builder, s::Scope, args)
     index === nothing && (index = lower_indices!(b, s, args[1], array, args[2:end]))
     why = why_an_index_writes(b, Any[array; index])
     why === nothing || refuse("an index", why)
+    value = read_written!(b, array, index)
+    keep_maker!(b, value, MadeBy(getindex, Any[array; index], false))
+    value
+end
+function read_written!(b::Builder, array, index)
     just_written = written_there(b, array, index)
     just_written === nothing || return just_written
     # An entry of a vector that a loop carries is one of the matrix that all of them are in.

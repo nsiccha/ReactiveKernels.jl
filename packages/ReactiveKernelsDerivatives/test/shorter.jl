@@ -662,6 +662,26 @@ end
     end
 end
 
+# Adding several numbers at a time needs loops without bounds checks. `Pkg.test` forces the checks, and then a sum is added one number after
+# the other, a long one in blocks of 1,024, which loses more last digits. There ours may be off by as much as a plain loop over the same numbers.
+const ONE_BY_ONE = Base.JLOptions().check_bounds == 1
+function added_one_by_one(q, x, y)
+    slopes = zeros(2)
+    for i in eachindex(x, y)
+        d = y[i] - q[1] - q[2] * x[i]
+        slopes[1] += d
+        slopes[2] += d * x[i]
+    end
+    slopes
+end
+function added_one_by_one(f, q)
+    total = 0.0
+    for v in q
+        total += f(v)
+    end
+    total
+end
+
 @testset "the last digits of such a slope" begin
     # In units of `eps` of the sum of the absolute terms. With 30,000 sets of 100 random rows:
     # mean 0.43 and 99 % of the sets below 1.33, 0.43 and 1.35 with BLAS's `dot` as before, 0.40
@@ -688,19 +708,20 @@ end
         x, y = [any_number(i, k) for i in 1:n], [any_number(i, k + sets) for i in 1:n]
         terms = big.(y) .- big(q[1]) .- big(q[2]) .* big.(x)
         exact, scale = [sum(terms), sum(terms .* x)], [sum(abs, terms), sum(abs, terms .* x)]
-        map(h -> Float64(maximum(abs.(last(h(q, x, y)) .- exact) ./ scale)) / eps(), (f, theirs))
+        map(h -> Float64(maximum(abs.(h(q, x, y) .- exact) ./ scale)) / eps(), (last ∘ f, last ∘ theirs, added_one_by_one))
     end
-    ours, others = first.(errors), last.(errors)
+    ours, others, plain = (getindex.(errors, i) for i in 1:3)
     mark(e) = sort(e)[ceil(Int, 0.99 * sets)]
-    @test sum(ours) / sets <= sum(others) / sets + 0.1
-    @test mark(ours) <= 1.4
+    @test sum(ours) / sets <= sum(ONE_BY_ONE ? plain : others) / sets + 0.1
+    @test mark(ours) <= (ONE_BY_ONE ? mark(plain) + 0.1 : 1.4)
     # Enzyme's mark is printed and not compared. It moves with the processor and with the versions of Julia and Enzyme, and ours does
     # not follow. For these sets, which are fixed, ours and Enzyme's: 1.001 and 1.728 on `znver5` with Julia 1.10.12, 1.001 and 1.026
     # on `znver5` with 1.12.7, 0.997 and 0.746 on `icelake-server` with 1.12.7 (all Enzyme 0.13.233), 0.997 and 0.790 on
     # `icelake-client`, 1.001 and 0.854 on `znver5`, which Julia 1.10.14 calls `generic` (both 1.10.14 and `dogfood` 0.13.228).
     # Whether ours can add as Enzyme does there: todo `0bnlnnz`.
     println("last digits of a slope, 99 % of ", sets, " sets are below: ", round(mark(ours); digits = 4), " eps, Enzyme's ", round(mark(others); digits = 4),
-            " eps (", Sys.CPU_NAME, ", Julia ", VERSION, ", Enzyme ", pkgversion(Enzyme), ")")
+            " eps, one number after the other ", round(mark(plain); digits = 4), " eps (", Sys.CPU_NAME, ", Julia ", VERSION, ", Enzyme ", pkgversion(Enzyme),
+            ONE_BY_ONE ? ", bounds checks forced)" : ")")
 end
 
 @testset "the last digits of a value that is a bare sum" begin
@@ -717,7 +738,9 @@ end
             q = [5.1 + 5sin(0.7i * k + k) for i in 1:n]
             (value, slopes), own, exact = f(q), kernel(q), sum(big, sqrt.(q))
             @test abs(value - own) <= limit * eps() * own
-            @test abs(value - exact) <= max(limit, 3) * eps() * exact
+            known = max(limit, 3) * eps() * exact
+            ONE_BY_ONE && (known = max(known, abs(added_one_by_one(sqrt, q) - exact)))
+            @test abs(value - exact) <= known
             @test isapprox(slopes, 0.5 ./ sqrt.(q); rtol = 1e-15)
         end
     end

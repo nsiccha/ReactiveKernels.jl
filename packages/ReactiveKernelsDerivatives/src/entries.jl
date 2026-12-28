@@ -17,7 +17,7 @@ function each_entry!(body, b::Builder, ref, args, entries)
         refuse(show_call(ref, true), " runs over something that is neither a number nor an array")
     args = Any[named_array!(b, a) for a in args]
     cell = Builder(b.mod, b.types, copy(b.active), b.bindings, Dict{Symbol,Any}(), Set{Symbol}(),
-        b.used, Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart, b.in_cells)
+        b.used, b.held, Calls(), Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}(), Tuple{Symbol,Symbol}[], Any[], true, b.apart, b.in_cells)
     meaning = Dict{Symbol,Any}()
     operands = Any[]
     for (a, T) in zip(args, entries)

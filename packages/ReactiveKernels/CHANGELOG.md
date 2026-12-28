@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.416
+## 0.2.418
 
 - **Fixed:** a kernel could call a function of another kernel, without an error.
   Of two kernels whose texts differ only in the generated name of a function
@@ -99,6 +99,34 @@ are recorded in the git history only.
   ReactiveKernelsCpp 0.1.18 and ReactiveKernelsJAX 0.1.12; `js_source` does it with this version.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.12.
+
+## 0.2.417
+
+- **Faster first use of large models.** A program that is evaluated once is no
+  longer compiled as one function: Julia's interpreter runs its steps, and only
+  the operations and long loops it calls are compiled. This applies to the
+  evaluation at the exemplar with which `prepare_ad` over a
+  `NonAllocatingKernel` sizes its buffers, and to the first call of
+  `partition_footprint` or `partition_footprints` for a kernel (the second call
+  compiles the footprint kernel, as the first did before). For a model with 835
+  parameters, the sizing evaluation took 1.1 s instead of 7.7 s. Kernels whose
+  code a package image holds keep using that code.
+- That evaluation at the exemplar now computes only the operations that have a
+  buffer and what they read, not the kernel's value. If the program throws only
+  in the rest, such as the sum of a log density, `prepare_ad` no longer warns
+  that operations allocate on every gradient call, because none does for that
+  reason. Values and gradients are unchanged.
+
+## 0.2.416
+
+- **Fixed: a sum over a plate could wrap around** where the cells are small whole numbers and their
+  type is not known before the call, for example because a cell calls a function whose result Julia
+  cannot infer. Three `Int8` cells 100, 50 and 100 gave `-6`; they give 250 now. Such a plate keeps
+  its cells and Julia's `sum` adds them, which takes an array of the cells per call. A plate whose
+  cell type Julia knows is computed as before; declaring the cell's type avoids the array.
+- **A sum over cells of two number types works** where the two have no common zero, such as `Float32`
+  in one arm and `Float64` in the other. It threw a `MethodError`. An empty plate of such cells still
+  does, as `sum(Union{Float32,Float64}[])` does.
 
 ## 0.2.415
 

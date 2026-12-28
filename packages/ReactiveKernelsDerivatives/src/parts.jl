@@ -13,8 +13,9 @@ const PAIR = [:first, :second]
 "The tuple `p` with other values for its parts."
 like(p::Parts, atoms) = Parts(atoms, p.names)
 
-function atom_type(b::Builder, p::Parts)
-    T = Tuple{(atom_type(b, a) for a in p.atoms)...}
+atom_type(b::Builder, p::Parts) = type_of_parts(a -> atom_type(b, a), p)
+function type_of_parts(type_of, p::Parts)
+    T = Tuple{(type_of(a) for a in p.atoms)...}
     p.names === nothing ? T : p.names === PAIR ? Pair{fieldtypes(T)...} : NamedTuple{Tuple(p.names),T}
 end
 is_active(b::Builder, p::Parts) = any(a -> is_active(b, a), p.atoms)
@@ -193,5 +194,5 @@ function with_type!(b::Builder, p::Parts, T::Type)
         p.names !== nothing && p.names !== PAIR && fieldnames(T) == Tuple(p.names)) || refuse("a ", atom_type(b, p), " as a ", T)
     like(p, Any[with_type!(b, a, fieldtype(T, k)) for (k, a) in enumerate(p.atoms)])
 end
-with_type!(b::Builder, a, T::Type) = atom_type(b, a) === T ? a : is_a_copy(b, a, T) ? copied!(b, a) :
+with_type!(b::Builder, a, T::Type) = atom_type(b, a) === T ? as_declared_in_julia!(b, a, T) : is_a_copy(b, a, T) ? copied!(b, a) :
     write!(b, convert, is_number(T) ? GlobalRef(parentmodule(T), nameof(T)) : bound!(b, :declared_type, T), a)
