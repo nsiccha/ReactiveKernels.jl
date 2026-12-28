@@ -1058,6 +1058,32 @@ naad_wide_bundle(n, w) = NamedTuple{(:w, (Symbol(:f, i) for i in 2:n)...)}(
     out
 end
 
+# Before a step fills its array again it compares the array's address with those of
+# the named tuple's arrays. Where that check is not inlined, an Enzyme without the
+# repair makes a zero-filled copy of the last of them on every gradient call. The
+# gradient is right. This needs only Enzyme
+# (`benchmark/repro_enzyme_const_compared_address.jl`, Enzyme snag
+# `const-array-comp-692ff5bf`), so the control below asks that Enzyme.
+@noinline naad_apart(c, data) = pointer(c) != pointer(data[1])
+@noinline naad_reused(c, data) = naad_apart(c, data) ? c : zero(c)
+function naad_compared_address(x, contexts::Vararg{Any,N}) where {N}
+    data, buffers = contexts
+    y = naad_reused(buffers[1], data)
+    for i in eachindex(x)
+        y[i] = data[1][i] + x[i]
+    end
+    sum(abs2, y)
+end
+function naad_compared_address_bytes()
+    x, dx, data = ones(12), zeros(12), (ones(12),)
+    buffers, shadows = (zeros(12),), (zeros(12),)
+    gradient!(dx, x, data, buffers, shadows) = (Enzyme.autodiff(Enzyme.Reverse,
+        naad_compared_address, Enzyme.Active, Enzyme.Duplicated(x, dx), Enzyme.Const(data),
+        Enzyme.Duplicated(buffers, shadows)); nothing)
+    gradient!(dx, x, data, buffers, shadows)
+    @allocated gradient!(dx, x, data, buffers, shadows)
+end
+
 @testset "reverse through owned arrays over a named tuple of $n fields" for n in (32, 33, 75)
     fill_step = @kernel naad_wide_fill(x::Vector{Float64}, D) = begin
         y = naad_bundle_shift(D, x)
@@ -1093,7 +1119,8 @@ end
             @test value ≈ sum(abs2, w .+ point)
             @test grad ≈ 2 .* (w .+ point)
         end
-        @test warm_bytes(prep, grad, x, D) == 0
+        bytes = warm_bytes(prep, grad, x, D)
+        @test bytes == 0 broken = bytes > 0 && naad_compared_address_bytes() > 0
     end
     # A previous result passed back in the first or the last of the fields is
     # never the buffer the next result is written to.
