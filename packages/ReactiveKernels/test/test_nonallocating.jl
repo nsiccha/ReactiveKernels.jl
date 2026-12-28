@@ -638,7 +638,9 @@ end
         # Julia's `-A` is the elementwise negation of `A`
         # (`broadcast_preserving_zero_d(-, A)`): of a vector, a matrix and a
         # product it reuses one buffer, as a recipe of its own and inside a
-        # composed one. A view's negation is Julia's call.
+        # composed one. A view's negation is Julia's call. The sum of floats joins
+        # the negation's loop, which adds in another order than `sum`.
+        same(a, b) = b isa Int ? a == b : a ≈ b
         steady(k, args...) = (k(args...); k(args...); @allocated k(args...))
         product = @kernel negated_product(X::Matrix{Float64}, b::Vector{Float64}) = begin
             mu::Vector{Float64} = -(X * b)
@@ -663,8 +665,8 @@ end
                 (integers, (:x,), (collect(1:8),), (collect(1:200),)))
             ordinary = prepare(spec; have, want = :total)
             k = prepare_nonallocating(spec; have, want = :total)
-            @test k(small...) == ordinary(small...)
-            @test k(large...) == ordinary(large...)
+            @test same(k(small...), ordinary(small...))
+            @test same(k(large...), ordinary(large...))
             @test steady(k, small...) == steady(k, large...) <= 16
             @test steady(ordinary, large...) > 1000
         end
