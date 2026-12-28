@@ -530,6 +530,38 @@ const W, W32, KS, KS32 = [1.5, 2.5], Float32[1.5, 2.5], [0.5, 1.5, 2.5], Float32
     @test f(w, empty(ks)) == 0.0
     @test without_cell_checks(f, W, Float64[])
 end
+# Where the type of an argument that only the check reads follows from the declared inputs,
+# the check is decided at preparation and nothing computes that argument.
+const doublings = Ref(0)
+doubled(w) = (doublings[] += 1; 2 .* w)
+doubled32(w) = (doublings[] += 1; Float32.(2 .* w))
+@kernel made_by_author(w::V, ks) = begin
+    v = doubled(w)
+    out = plate(ks, Ref(v)) do s, v; twice_beside(v, s); end
+    r = sum(out)
+end
+@kernel made_open(w, ks) = begin
+    v = doubled(w)
+    out = plate(ks, Ref(v)) do s, v; twice_beside(v, s); end
+    r = sum(out)
+end
+@kernel made_of_32_bits(w::V, ks) = begin
+    v = doubled32(w)
+    out = plate(ks, Ref(v)) do s, v; twice_beside(v, s); end
+    r = sum(out)
+end
+calls_of(f, args...) = (doublings[] = 0; value = f(args...); (value, doublings[]))
+@testset "an argument whose type is known at preparation is not computed for its check" begin
+    f = prepare(made_by_author; want = :r)
+    @test calls_of(f, W, KS) == (9.0, 0)
+    # The check still asks for the type of the rows,
+    @test refuses(() -> f(W, KS32), Float32)
+    @test f(W, Float32[]) == 0.0
+    # and an argument of an unknown or another type is computed, once per call.
+    @test calls_of(prepare(made_open; want = :r), W, KS) == (9.0, 1)
+    @test refuses(() -> prepare(made_open; want = :r)(W32, KS), Vector{Float32})
+    @test refuses(() -> prepare(made_of_32_bits; want = :r)(W, KS), Vector{Float32})
+end
 # A chosen part `x[index]` can stand for a view, but its type is the copy's.
 @testset "one question per call for a part that is chosen" begin
     copied, viewed = prepare(chosen; want = :r), prepare(chosen_as_view; want = :r)

@@ -2954,11 +2954,14 @@ end
 # that value is computed, so its arguments stay with the recipe computing it.
 # A check whose argument left the plan would leave the plan's checks with it
 # (`_plan_checks`): a bound size read only by `input_check!` (todo `0r7gp8k`).
-function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[])
+# `value_types()`: the types of the plan's values (`_plate_contract_value_types`),
+# asked for only where a check alone reads an operand.
+function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[];
+                                      value_types = nothing)
     changed = false
     for (index, r) in enumerate(recipes)
         r === nothing && continue
-        trimmed = _plate_without_unread_operands(g, r)
+        trimmed = _plate_without_unread_operands(g, r; value_types)
         trimmed === nothing && continue
         recipes[index] = trimmed
         changed = true
@@ -2992,7 +2995,7 @@ end
 
 # Plate (or cell) recipe `r` of `g` without the shared operands its cell does
 # not read, or `nothing` when it reads them all.
-function _plate_without_unread_operands(g::Graph, r::Recipe)
+function _plate_without_unread_operands(g::Graph, r::Recipe; value_types = nothing)
     cell = r.op isa _AuthoredPlateCellLike
     op = cell ? r.op.plate : r.op
     op isa _AuthoredPlateLike || return nothing
@@ -3008,7 +3011,8 @@ function _plate_without_unread_operands(g::Graph, r::Recipe)
     inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
     # So do the cell's checks: without one of its arguments a check would leave
     # the cell, with what it asks of the others (todo `1wsebma`). An operand
-    # whose type `g` proves passes: no check has to read it.
+    # whose type `g` proves, or whose inferred type is the declared one, passes:
+    # no check has to read it.
     operands = Dict{ValueId,Value}()
     for position in atomic
         cid = canon_id(ig, inner.have[position::Int].id)
@@ -3016,7 +3020,8 @@ function _plate_without_unread_operands(g::Graph, r::Recipe)
     end
     isempty(operands) && return nothing
     passes(a, T) = a isa Value && (operand = get(operands, canon_id(ig, a.id), nothing);
-                                   operand !== nothing && _kernel_source_proves(g, operand, T))
+                                   operand !== nothing && (_kernel_source_proves(g, operand, T) ||
+                                       _value_type_proves(value_types, canon_id(g, operand.id), T)))
     for c in inner.checks
         types = _authored_check(c.f) ? _plate_check_signature(c.f) : ()
         for (i, a) in enumerate(c.args)
@@ -3049,6 +3054,12 @@ function _plate_without_unread_operands(g::Graph, r::Recipe)
            _AuthoredPlateCellDraft(draft, r.op.locality, r.op.rows, r.op.partitioned,
                                    r.op.plan, r.op.plan_constant),
            r.cost, nothing, r.effectful, r.source)
+end
+
+function _value_type_proves(value_types, id::ValueId, @nospecialize(T))
+    value_types === nothing && return false
+    inferred = get(value_types(), id, Any)
+    inferred isa Type && inferred !== Union{} && isconcretetype(inferred) && inferred <: T
 end
 
 # `g`, where the check of a call asks nothing of the arguments in `dropped`,
@@ -3205,7 +3216,12 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
         end
         changed |= progressed
     end
-    changed |= _drop_unread_plate_operands!(p.graph, recipes, p.want, p.checks)
+    # Not the types a check enforces (`checked`): no check may rest on another here.
+    given_types = Ref{Any}(nothing)
+    changed |= _drop_unread_plate_operands!(p.graph, recipes, p.want, p.checks; value_types = () -> begin
+        given_types[] === nothing && (given_types[] = _plate_contract_value_types(p; have_types))
+        given_types[]
+    end)
     changed || return p
     selected = Recipe[_built_plate_recipe(r) for r in recipes if r !== nothing]
     producer = _producers(p.graph, selected)
