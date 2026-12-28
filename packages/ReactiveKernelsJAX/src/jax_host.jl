@@ -1531,7 +1531,7 @@ function _host_own_code!(ctx::_JaxContext, name::AbstractString, code::AbstractS
     # (a loop over [f(y)] or a, b = [f(y), z]). Copying q in that case
     # would separate the two names just before the store.
     if kind === :own
-        for a in ctx.host.missed
+        for a in ctx.host.missed::Vector{_JaxAddedStore}
             _host_vector_argument(ctx, a) || continue
             link = first(first(a.missed.steps))
             ctx.locals[link.whole].code == code || continue
@@ -1550,7 +1550,7 @@ function _host_own_code!(ctx::_JaxContext, name::AbstractString, code::AbstractS
     isempty(held) && return copied
     code * " if " * _jax_helper!(ctx, "_rk_same_array", _HOST_SAME_ARRAY) * "(" * code * ", " * join(held, ", ") * ") else " * copied
 end
-function _host_vector_argument(ctx, a)
+function _host_vector_argument(ctx, a::_JaxAddedStore)
     isempty(a.missed.steps) && return false
     l, up = first(a.missed.steps)
     up && l.kind === :shape && _host_flat(ctx, l.whole) && _host_flat(ctx, a.name) &&
@@ -2608,7 +2608,7 @@ function _host_loop!(ctx::_JaxContext, specs, body, wanted, inner)
         (s, :own) in wanted && _host_own!(ctx, s)
     end
     numbers = filter(s -> _host_is_numeric_array(ctx.locals[s].T), read)
-    for a in h.missed
+    for a in h.missed::Vector{_JaxAddedStore}
         a.name in numbers && any(((l, _),) -> l.kind === :entry, a.missed.steps) &&
             first(first(a.missed.steps)).kind === :shape && _host_own_together!(ctx, a.name)
     end
@@ -2782,8 +2782,8 @@ def _rk_product(*iterables):
         end
         element, E = _host_inline_or_function(ctx, :element, bound, body)
         if Meta.isexpr(body, :call) && _symbol_haskey(ctx.locals, body.args[1]) &&
-                _host_given_writer(ctx, ctx.locals[body.args[1]]) &&
-                any(a -> _symbol_in(a, bound) && _jax_is_array(ctx.locals[a].T), body.args[2:end])
+                _host_given_writer(ctx, ctx.locals[body.args[1]::Symbol]) &&
+                any(a -> _symbol_in(a, bound) && _jax_is_array(ctx.locals[a::Symbol].T), body.args[2:end])
             _jax_error("`", body, "` may change the array it receives in a generator. ",
                        "The generator passes a copy of that array to the callback", _jax_where(ctx))
         end
@@ -2992,7 +2992,7 @@ function _host_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
         # statements. Bind init before translating the generator body.
         spec = Meta.isexpr(gen, :generator, 2) ? gen.args[2] : nothing
         Meta.isexpr(spec, :(=), 2) && _symbol_haskey(ctx.locals, spec.args[2]) &&
-            !(spec.args[2] in rebound) ||
+            !_symbol_in(spec.args[2], rebound) ||
             _jax_error("`init` reassigns a name the generator uses. Compute the initial value before the reduction",
                        _jax_where(ctx))
         starts = initial()
