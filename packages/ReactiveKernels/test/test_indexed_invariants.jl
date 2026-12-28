@@ -494,4 +494,82 @@ end
     end
 end
 
+# A `CartesianIndex` names several axes or none, so the 2 is not the second axis's.
+@kernel cartesian_reads(events::Vector{Vector{Bool}}, p::Array{Float64,3}, ij::Vector{CartesianIndex{2}},
+                        ks::Vector{CartesianIndex{0}}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[ij[j], 2, ks[j]]
+            event[j] ? log(value) : 0.0
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+@kernel cartesian_reads_kept(events::Vector{Vector{Bool}}, p::Matrix{Float64}, ij::Vector{CartesianIndex{2}}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[ij[j], 1]
+            event[j] ? log(value) + value : 0.0
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+# The inner plate combines three arguments. In the second kernel it is in an arm,
+# which is a program of its own: a row that is not used is not looked at.
+@kernel weighted_column(events::Vector{Vector{Bool}}, weights::Vector{Vector{Float64}}, p::Matrix{Float64}) = begin
+    event_terms = plate(events, weights) do event, weight
+        cells = plate(event, weight, eachindex(event)) do e, w, j
+            value = p[j, 2]
+            e ? w * log(value) : 0.0
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+@kernel used_rows(use::Vector{Bool}, events::Vector{Vector{Bool}}, weights::Vector{Vector{Float64}}, p::Matrix{Float64}) = begin
+    event_terms = plate(use, events, weights) do u, event, weight
+        u ? sum(plate(event, weight, eachindex(event)) do e, w, j
+            value = p[j, 2]
+            e ? w * log(value) : 0.0
+        end) : 0.0
+    end
+    total = sum(event_terms)
+end
+
+@testset "a table of a part is read only where every index names one axis" begin
+    p = reshape(collect(1.0:8.0), 2, 2, 2)
+    events, ij, ks = fill(Bool[true], 100), [CartesianIndex(2, 1)], [CartesianIndex()]
+    k = prepare(cartesian_reads)
+    for reader in (k, prepare_nonallocating(cartesian_reads))
+        @test reader(events, p, ij, ks) ≈ 100log(6.0)
+    end
+    @test filled_entries(k, events, p, ij, ks)[2] == 4
+    q = [1.0 3.0; 2.0 4.0]
+    kept = prepare(cartesian_reads_kept)
+    for reader in (kept, prepare_nonallocating(cartesian_reads_kept)), i in CartesianIndices(q)
+        @test reader(events, q, [i]) ≈ 100(log(q[i]) + q[i])
+    end
+    @test filled_entries(kept, events, q, [CartesianIndex(1, 2)])[2] == 2
+end
+
+@testset "the count of a table's reads leaves a cell's errors to the cell" begin
+    p = [0.1 0.4; 0.2 0.5; 0.3 0.6]
+    event, weight = Bool[true, false, true], [1.0, 2.0, 3.0]
+    one = log(0.4) + 3log(0.6)
+    k = prepare(weighted_column)
+    @test filled_entries(k, fill(event, 5), fill(weight, 5), p) == (k(fill(event, 5), fill(weight, 5), p), 0)
+    @test filled_entries(k, fill(event, 40), fill(weight, 40), p)[2] == 3
+    for reader in (k, prepare_nonallocating(weighted_column))
+        @test reader(fill(event, 40), fill(weight, 40), p) ≈ 40one
+        @test_throws DimensionMismatch reader(fill(event, 2), [weight, [1.0, 2.0]], p)
+    end
+    for reader in (prepare(used_rows), prepare_nonallocating(used_rows)), m in (2, 40)
+        weights = [[weight]; fill([1.0, 2.0], m - 1)]
+        @test reader([true; falses(m - 1)], fill(event, m), weights, p) ≈ one
+        @test_throws DimensionMismatch reader(fill(true, m), fill(event, m), weights, p)
+    end
+end
+
 end

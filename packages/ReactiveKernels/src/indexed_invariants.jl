@@ -110,6 +110,12 @@ _indexed_part_exists(array::Union{Array,SubArray}, positions...) =
     length(positions) == ndims(array) && checkbounds(Bool, array, positions...)
 _indexed_position(array, position) = position
 _indexed_position(array::Union{Array,SubArray}, position) = 1
+# Whether a gather's place in the array is its place in that part. A written
+# position names the axis it stands at only if every other index names one axis
+# too: a `CartesianIndex` can name several, or none.
+_indexed_in_part(array, indices...) = _indexed_scalar_indices(indices...)
+_indexed_in_part(array::Union{Array,SubArray}, indices...) =
+    all(i -> i isa Base.BitInteger, indices)
 
 function _indexed_map(formula, array)
     result = Array{eltype(array)}(undef, size(array))
@@ -346,6 +352,12 @@ const _INDEXED_SHAPE_CALLS = (axes, eachindex, length, size, tuple, CartesianInd
     Base.Broadcast._broadcast_getindex, _plate_read, _plate_require_axes,
     _plate_broadcast_shape, _plate_cells, _plate_simd_cells)
 
+# A shape with as many cells as the largest of `shapes`, for a plate that combines
+# them. The plate has more only where two arguments are longest along different
+# axes. Shapes that do not fit raise in their own cell, not in the count.
+@inline _indexed_combined_shape(shapes::Tuple) =
+    (Base.OneTo(maximum(shape -> prod(map(length, shape)), shapes; init = 0)),)
+
 # `x` written with the names bound before the loop and its variable `outer`, or
 # `nothing` where anything but a query of a shape computes it.
 function _indexed_shape(x, outer, definitions, available, seen=())
@@ -376,7 +388,10 @@ function _indexed_shape(x, outer, definitions, available, seen=())
         shape === nothing && a !== nothing && return nothing
         push!(arguments, shape)
     end
-    call ? Expr(:call, first(x.args), arguments...) : Expr(:tuple, arguments...)
+    call || return Expr(:tuple, arguments...)
+    f = _cell_array_function(first(x.args)) === _plate_broadcast_shape ?
+        GlobalRef(@__MODULE__, :_indexed_combined_shape) : first(x.args)
+    Expr(:call, f, arguments...)
 end
 
 # How often one cell of `loop` runs `statement`: the product of the lengths of
@@ -471,7 +486,7 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
     tests = Any[]
     function cached_read(argument, gather, root, formula)
         keys = get!(gathers, argument) do
-            (gather, Any[gensym(:indexed_coordinate) for _ in gather.args[2:end]])
+            (gather, Any[gensym(:indexed_coordinate) for _ in gather.args[2:end]], root)
         end
         # The written positions of the gather: its table holds nothing else.
         written = Any[i isa Int ? i : nothing for i in gather.args[2:end]]
@@ -500,10 +515,11 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
             table
         end
         # The original scalar gather proves the corresponding table access
-        # is valid. Bind its coordinates once; retain that read and its checks.
+        # is valid, in a table of a part together with `_indexed_in_part`.
+        # Bind its coordinates once; retain that read and its checks.
         _inbounds_value(Expr(:ref, table, (i === nothing ? key :
             Expr(:call, GlobalRef(@__MODULE__, :_indexed_position), root, i)
-            for (i, key) in _zip(written, last(keys)))...))
+            for (i, key) in _zip(written, keys[2]))...))
     end
     _index_run_visit(loop.args[2]) do statement
         statement.head === :(=) && length(statement.args) == 2 && statement.args[1] isa Symbol || return
@@ -549,7 +565,7 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
         transformed[statement] = rewritten
     end
     isempty(replacements) && return nothing
-    for (argument, (gather, keys)) in gathers
+    for (argument, (gather, keys, root)) in gathers
         original = statements[argument]
         bindings = Any[Expr(:(=), key, index) for (key, index) in _zip(keys, gather.args[2:end])]
         function still_read(ex)
@@ -560,22 +576,29 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
             ex isa Expr && !(ex.head in (:quote, :inert)) && any(still_read, ex.args)
         end
         read = Expr(:(=), argument, Expr(:ref, gather.args[1], keys...))
-        if !still_read(loop.args[2])
-            scalar = Expr(:call, GlobalRef(@__MODULE__, :_indexed_scalar_indices), keys...)
-            check = Expr(:call, GlobalRef(Base, :checkbounds), gather.args[1], keys...)
-            push!(bindings, Expr(:if, scalar, check, read))
+        partial = _any_of(i -> i isa Int, gather.args[2:end])
+        scalar = partial ? Expr(:call, GlobalRef(@__MODULE__, :_indexed_in_part), root, keys...) :
+            Expr(:call, GlobalRef(@__MODULE__, :_indexed_scalar_indices), keys...)
+        reads_on = still_read(loop.args[2])
+        if reads_on
+            push!(bindings, read)
+        else
             # All value uses became table reads. On the proven scalar path,
             # retain the original bounds check but avoid loading it again.
+            check = Expr(:call, GlobalRef(Base, :checkbounds), gather.args[1], keys...)
+            push!(bindings, Expr(:if, scalar, check, read))
+        end
+        # A value that is still read proves its gather scalar by its own type.
+        if partial || !reads_on
             for (statement, rewritten) in transformed
                 replacement = replacements[statement]
                 guard = replacement.args[2].args[1]
                 replacement.args[2].args[1] = _index_run_replace(guard) do ex
                     ex.head === :call && length(ex.args) == 3 &&
-                        ex.args[1] == GlobalRef(Core, :isa) && ex.args[2] === argument ? scalar : ex
+                        ex.args[1] == GlobalRef(Core, :isa) && ex.args[2] === argument || return ex
+                    reads_on ? Expr(:&&, scalar, ex) : scalar
                 end
             end
-        else
-            push!(bindings, read)
         end
         replacements[original] = Expr(:block, bindings...)
     end
