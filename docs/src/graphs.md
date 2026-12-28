@@ -68,10 +68,12 @@ operator `..` remains an ordinary call when the caller defines it.
 ## The sum of a plate
 
 Where only the sum of a plate is needed, native preparation computes once what
-all rows share. The sum of `-0.5 * ((y - m) / s)^2 - log(s)` over `n` rows is
-computed as `-0.5 * inv(s)^2 * sum((y - m)^2) - n * log(s)`. A sum of an input's
-entry and a shared number, such as `y - m`, stays in the row, because it is
-exact where the two are close to each other.
+all rows share. With an entry of `y` and of `mu` for each row, the sum of
+`-0.5 * ((y - mu) / s)^2 - log(s)` over `n` rows is computed as
+`-0.5 * inv(s)^2 * sum((y - mu)^2) - n * log(s)`. A sum of an input's entry and a
+number that all rows share, such as `y - m`, stays in the row together with the
+operations around it, because the subtraction is exact where the two are close
+to each other.
 
 A shared number beside a product leaves the row, and where the two nearly cancel
 in every row, the total loses digits that a loop over the rows keeps. For
