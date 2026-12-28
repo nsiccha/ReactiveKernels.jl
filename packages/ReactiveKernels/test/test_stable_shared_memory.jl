@@ -221,14 +221,19 @@ rows_of(q) = Rows([q'; q'])
 # Functions as a generated gradient calls them. Each writes one argument alone, gives it
 # back and says so of all its methods: `add!` and `hold!` the first, `add_to_second!` the
 # second. `fill_and_take!` says nothing, and gives back the argument that it does not write.
+# `number_like` says that it gives a number, and `kept_with` that its result holds an argument.
 add!(out, x) = (out .+= x; out)
 hold!(out, x) = (out[1] = x; out)
 add_to_second!(x, out) = (out .+= x; out)
 fill_and_take!(out, x) = (out .= 3.0; x)
+number_like(like, value) = convert(typeof(like), value)
+kept_with(x, y) = (x, y)
 for (f, parameters) in ((add!, (:out, Expr(:..., :read))), (hold!, (:out, Expr(:..., :read))),
                         (add_to_second!, (:first, :out, Expr(:..., :read))))
     @eval RK._traceable_form(::Type{$(typeof(f))}, ::Val{:writes}) = ($parameters, :(out[1] = read; out), $(@__MODULE__))
 end
+RK._traceable_form(::Type{typeof(number_like)}, ::Val{:writes}) = ((:like, :value), 0, @__MODULE__)
+RK._traceable_form(::Type{typeof(kept_with)}, ::Val{:writes}) = ((:x, :y), :((x, y)), @__MODULE__)
 
 # The statements as one block.
 _block(statements...) = Base.remove_linenums!(Expr(:block,
@@ -548,6 +553,11 @@ const WRITTEN_BETWEEN = [
     "add!(y, (y = zeros(2); 1))" => _block(PRE, :(y = x), :(add!(y, (y = zeros(2); 1.0))), FIN),
     "add!(add!(y, 1), (y = zeros(2); z = y; 1))" => _block(PRE, :(y = x),
         :(add!(add!(y, 1.0), (y = zeros(2); z = y; 1.0))), FIN),
+    "y = add!.(Ref(x), 0); y[1] = 3" => _block(PRE, :(y = add!.(Ref(x), 0.0)), :(y[1] = 3.0), FIN),
+    "y = kept_with.(Ref(x), 1); z = y[1]; z[1] = 3" => _block(PRE, :(y = kept_with.(Ref(x), 1.0)), :(z = y[1]),
+        :(z[1] = 3.0), FIN),
+    "number_like = kept_with; z = first(number_like.(Ref(x), 1)); z[1] = 3" => _block(PRE, :(number_like = kept_with),
+        :(z = first(number_like.(Ref(x), 1.0))), :(z[1] = 3.0), FIN),
     "add!(add!(y, (y = zeros(2); z = y; 1)), 1)" => _block(PRE, :(y = x),
         :(add!(add!(y, (y = zeros(2); z = y; 1.0)), 1.0)), FIN),
     # It may hold afterwards what it was given.
@@ -595,6 +605,8 @@ const NOTHING_BETWEEN = [
     "the same twice, and its result written" => _block(PRE, :(y = add!(add!(zero.(q), x), 1.0)), :(y[1] = 3.0), FIN),
     "read by the outer of two such calls" => _block(PRE, :(sum(add!(add!(zero.(q), 0.0), log.(e))))),
     "an array of a name written by both" => _block(PRE, :(z = zeros(2)), :(y = add!(add!(z, x), 1.0)), FIN),
+    "an array of the numbers that a function says it gives" => _block(PRE, :(y = add!(number_like.(q, 0.0), x)), FIN),
+    "the same with a name" => _block(PRE, :(y = number_like.(q, 0.0)), :(y[1] = 3.0), FIN),
     "a new array as the second argument" => _block(PRE, :(add_to_second!(1.0, zero.(q))), FIN),
 ]
 

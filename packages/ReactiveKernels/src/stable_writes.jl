@@ -131,13 +131,24 @@ end
 _rw_writes_two(f) = _any_of(g -> g === f, (LinearAlgebra.rotate!, LinearAlgebra.reflect!, LinearAlgebra.eigen!,
     LinearAlgebra.eigvals!, LinearAlgebra.schur!, LinearAlgebra.svd!, LinearAlgebra.svdvals!))
 
+# What a function that says it of all its methods (`_traceable_form` with
+# `Val{:writes}`) does with `operands`: `_call_effect` reads what it says. No other
+# function has an answer, and no call with keywords or a splat.
+function _rw_said(f, operands)
+    f isa Function && !isempty(operands) && !_any_of(a -> Meta.isexpr(a, (:kw, :parameters, :...)), operands) &&
+        !isempty(_seen_methods(_traceable_form, Tuple{Type{typeof(f)},Val{:writes}})) || return nothing
+    _call_effect(f, Any[Any for _ in operands], 0, (), _StoreMemo())
+end
+# Whether it writes no argument, and gives none back nor holds one in its result.
+function _rw_gives_own(f, operands)
+    effect = _rw_said(f, operands)
+    effect !== nothing && !effect.loose && isempty(effect.maybe) && _all_of(isempty, (effect.written, effect.own, effect.held))
+end
 # Which argument the call `ex` of `f` writes alone and gives back, among the
-# positional ones, or 0. Only a function that says so of all its methods counts
-# (`_traceable_form` with `Val{:writes}`), and `_call_effect` reads what it says.
+# positional ones, or 0.
 function _rw_gives_back(f, ex::Expr)
-    f isa Function && length(ex.args) > 1 && !_any_of(a -> Meta.isexpr(a, (:kw, :parameters, :...)), @view ex.args[2:end]) &&
-        !isempty(_seen_methods(_traceable_form, Tuple{Type{typeof(f)},Val{:writes}})) || return 0
-    effect = _call_effect(f, Any[Any for _ in 2:length(ex.args)], 0, (), _StoreMemo())
+    effect = _rw_said(f, @view ex.args[2:end])
+    effect === nothing && return 0
     only_(places) = !isempty(places) && _all_of(p -> p === (first(first(places)), 0), places)
     !effect.loose && isempty(effect.maybe) && only_(effect.written) && only_(effect.own) &&
         first(effect.written) === first(effect.own) ? first(first(effect.own)) : 0
@@ -177,7 +188,8 @@ _rw_of_numbers(f) = _rw_is_exp(f) || _rw_logistic(f) || _any_of(g -> g === f, (z
 # Whether `f` of `operands` makes a value of its own. `+x` is `x`, and so may be
 # `o * x` for an operator `o` of the author's, but not `2 * x`.
 _rw_new_value(f, operands) = f !== nothing && (_rw_of_numbers(f) || f === (-) && length(operands) == 1 ||
-    _any_of(g -> g === f, (+, -, *, /, \, ^)) && length(operands) == 2 && _any_of(a -> a isa Number, operands))
+    _any_of(g -> g === f, (+, -, *, /, \, ^)) && length(operands) == 2 && _any_of(a -> a isa Number, operands) ||
+    _rw_gives_own(f, operands))
 
 _rw_is_dotted(ex) = Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple) || _rw_dotted_operator(ex) !== nothing
 function _rw_dotted_operator(ex)

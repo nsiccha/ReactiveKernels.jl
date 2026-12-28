@@ -39,6 +39,8 @@ are recorded in the git history only.
   computed as written, that can cost a finite number: with `a = q[1] - 800; e = exp(a); y = copy(q); y[1] = 3`,
   `log(e)` was `a` and is `-Inf` now, as in Julia. The same with `y = zeros(2)` stays `a`: that array is surely
   new, and `copy(q)` of an input is not.
+  Update ReactiveKernelsDerivatives to 0.1.6 with this version. With an older one some generated gradients
+  lose their protected division by a scale, and a slope can be `NaN` at a scale such as `exp(-800)`.
   A write by a function without `!` in its name is still not seen: such a function
   [must not write](../../docs/src/inputs.md) into its arguments.
 

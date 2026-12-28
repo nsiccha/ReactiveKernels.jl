@@ -385,6 +385,14 @@ that writes into another argument would change an input of the kernel without an
 writes_first!(functions...) = foreach(f -> record_what_is_written(f, (:out, Expr(:..., :read))), functions)
 "The same for functions that write into their second argument alone."
 writes_second!(functions...) = foreach(f -> record_what_is_written(f, (:first, :out, Expr(:..., :read))), functions)
-record_what_is_written(f, names) =
-    @eval RK._traceable_form(::Type{$(typeof(f))}, ::Val{:writes}) = ($names, :(out[1] = read; out), $(@__MODULE__))
+record_what_is_written(f, names, body = :(out[1] = read; out)) =
+    @eval RK._traceable_form(::Type{$(typeof(f))}, ::Val{:writes}) = ($names, $(QuoteNode(body)), $(@__MODULE__))
 writes_first!(add_at!, add_if!, add_all!, column_dots!)
+"""
+Tell the core that these functions of the package write no argument and give a number: neither an
+argument nor an array that a name reaches. An array of such numbers is new. Without the record the
+core takes `of_kind.(x, c)` for one that may have a second name, and a write into it ends the stable
+forms of all that was computed before. It is a promise of every method, as above.
+"""
+gives_number!(functions...) = foreach(f -> record_what_is_written(f, (:like, Expr(:..., :read)), 0), functions)
+gives_number!(of_kind)

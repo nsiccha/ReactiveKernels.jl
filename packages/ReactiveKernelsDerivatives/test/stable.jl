@@ -71,6 +71,13 @@ end
     r = (y .- X * beta) ./ exp(log_sigma)
     lp::Float64 = -sum(abs2, r) / 2 - length(y) * log_sigma - sum(abs2, beta) / 2
 end
+# `a` is a view that gets a slope of its own and others by index: the gradient adds the others into `of_kind.(a, …)`.
+@kernel grouped_residuals(q::Vector{Float64}, group::Vector{Int}, y::Vector{Float64}) = begin
+    a = view(q, 1:length(q)-1)
+    log_sigma = q[end]
+    r = a ./ exp(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - length(a) * log_sigma - sum(abs2, y .- a[group]) / 2
+end
 const FORMS = [
     # Its name, the call of one number, the value, the slope, and where they are looked at.
     (:log1p_not, x -> :(log1p(-logistic($x))), x -> -log(1 + exp(x)), x -> -1 / (1 + exp(-x)), :far),
@@ -466,6 +473,10 @@ end
         value, slopes = k(gradient_kernel(Stable.scaled_residuals; active = :q))([beta; -800.0], X, X * beta)
         @test value ≈ 2400 - 1.25 / 2
         @test slopes ≈ [-0.5, 1.0, -3.0]
+        gradient = gradient_kernel(Stable.grouped_residuals; active = :q)
+        value, slopes = k(gradient)([0.0, 0.0, -800.0], [1, 2, 1], [1.0, 2.0, 3.0])
+        @test value ≈ 1600 - 14 / 2
+        @test slopes ≈ [4.0, 2.0, -2.0]
     end
 end
 
