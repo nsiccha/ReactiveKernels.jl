@@ -1964,11 +1964,42 @@ end
 function _jax_positional_values(ctx::_JaxContext, args)
     values = _PyVal[]
     for a in args
-        a isa Expr && a.head === :... && length(a.args) == 1 ?
-            append!(values, _jax_splat_elements(ctx, _jax_expr(ctx, a.args[1]))) :
-            push!(values, _jax_expr(ctx, a))
+        append!(values, _jax_argument_values(ctx, a))
     end
     values
+end
+_jax_argument_values(ctx::_JaxContext, a) = Meta.isexpr(a, :..., 1) ?
+    _jax_splat_elements(ctx, _jax_expr(ctx, a.args[1])) : _PyVal[_jax_expr(ctx, a)]
+# The positional and the keyword values of a call, computed in Julia's order. With a keyword
+# that is: the arguments and the keywords before the `;` as they are written, the keywords
+# after it, and last each argument that only reads a name, as `x`, `x.a` or `x...` do. So
+# `f(x; by = (x = 2.0; 1.0))` passes 2.0. `keywords` has those after the `;` first.
+function _jax_call_values(ctx::_JaxContext, arguments, positional, keywords)
+    isempty(keywords) && return _jax_positional_values(ctx, positional), Pair{Symbol,_PyVal}[]
+    reads(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && reads(a.args[1]) ||
+        Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
+    given = Dict{Int,Vector{_PyVal}}()
+    named = Dict{Int,_PyVal}()
+    written = Any[a for a in arguments if !Meta.isexpr(a, :parameters)]
+    after = length(keywords) - count(a -> Meta.isexpr(a, :kw), written)
+    place, key = 0, after
+    for a in written
+        if Meta.isexpr(a, :kw)
+            key += 1
+            reads(a.args[2]) || (named[key] = _jax_expr(ctx, a.args[2]))
+        else
+            place += 1
+            reads(a) || (given[place] = _jax_argument_values(ctx, a))
+        end
+    end
+    for k in Int[after+1:length(keywords); 1:after]
+        haskey(named, k) || (named[k] = _jax_expr(ctx, last(keywords[k])))
+    end
+    values = _PyVal[]
+    for (k, a) in enumerate(positional)
+        append!(values, haskey(given, k) ? given[k] : _jax_argument_values(ctx, a))
+    end
+    values, Pair{Symbol,_PyVal}[first(keywords[k]) => named[k] for k in eachindex(keywords)]
 end
 # The elements a splat passes: the fields of a tuple or named tuple, whose
 # count is its type's (a record's fields, a helper's result over a tuple of
@@ -7223,11 +7254,10 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex, tracked = 0)
         f === _native_broadcasted && length(positional) >= 3 && _jax_static_callee(ctx.source_module,
             positional[1], keys(ctx.locals)) === (*) ? _jax_flagged_factors(ctx, positional[2:end], true) : nothing
     flagged === nothing || return f === (*) ? _jax_call(ctx, f, flagged) : _jax_broadcast(ctx, *, flagged)
-    values = _jax_positional_values(ctx, positional)
+    values, kw = _jax_call_values(ctx, args, positional, kwargs)
     isempty(kwargs) && _kernel_literal_power(head, positional) &&
         return _jax_call(ctx, Base.literal_pow,
                          _jax_literal_power_operands(ctx, f, values[1], positional[2]))
-    kw = Pair{Symbol,_PyVal}[k => _jax_expr(ctx, v) for (k, v) in kwargs]
     result = _jax_with_call_arguments(ctx, f, positional, ex) do
         if tracked != 0
             pair = _jax_traceable_call(ctx, f, values, kw; tracked)
