@@ -33,9 +33,10 @@ end
 arranged(b::Builder, l::Loop, loop::Expr) = any_order(b, l) ? sides_apart(asked_in_front(b, l, loop)) : loop
 
 """
-`loop` with one check in front that all of its arrays have an entry for each pass, and none in
-the passes, so that Julia runs several at a time. This takes all of the following, and `loop`
-stays as it is where one does not show in its text:
+`loop`, which writes into arrays, with one check in front that all of its arrays have an entry
+for each pass, and none in the passes, so that Julia runs several at a time. This takes all of
+the following, and `loop` stays as it is where one does not show in its text, or where it only
+reads, as Julia does so then without this:
 
   - Each array is a plain vector that is read and written at the loop's own position alone. At a
     position that is looked up, two passes may write one entry.
@@ -51,7 +52,7 @@ function asked_in_front(b::Builder, l::Loop, loop::Expr)
     entry(x) = Meta.isexpr(x, :ref, 2) && x.args[2] === k ? x.args[1] :
         Meta.isexpr(x, :call, 3) && x.args[1] == getindex_here && x.args[3] === k ? x.args[2] : nothing
     is_an_array(x) = x isa Symbol && is_array(get(b.types, x, Any))
-    asked, shown = Symbol[], true
+    asked, shown, writes = Symbol[], true, false
     ask(x, all_there) = x isa Symbol && has_positions_from_one(get(b.types, x, Any)) && all_there ? (x in asked || push!(asked, x)) : (shown = false)
     helper(name, args...) = Expr(:call, GlobalRef(@__MODULE__, name), args...)
     # An array by its name alone may be read anywhere, and one that is made here has another length.
@@ -59,7 +60,7 @@ function asked_in_front(b::Builder, l::Loop, loop::Expr)
     function unasked(x::Expr)
         x.head in (:quote, :inert) && return x
         if x.head in setting && Meta.isexpr(x.args[1], :ref)
-            array = entry(x.args[1])
+            array, writes = entry(x.args[1]), true
             ask(array, made_for_each_pass(b, l, array))
             return Expr(:(=), array, helper(x.head === :(=) ? :set_entry! : :add_entry!, array, k, unasked(x.args[2])))
         end
@@ -69,7 +70,7 @@ function asked_in_front(b::Builder, l::Loop, loop::Expr)
         helper(:entry_at, array, k)
     end
     body, (counter, range) = unasked(body), loop.args[1].args
-    shown && !isempty(asked) || return loop
+    shown && writes || return loop
     passes = foldl((n, x) -> helper(:passes_of, n, x), asked; init = last(range.args))
     Expr(:for, Expr(:(=), counter, Expr(:call, range.args[1:end-1]..., passes)), body)
 end

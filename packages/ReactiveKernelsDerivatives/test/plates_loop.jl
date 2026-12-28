@@ -722,10 +722,10 @@ end # module
     @test_throws DimensionMismatch call(L.matrix_reads, X, X, [1, 2], [1])
     @test_throws BoundsError call(L.matrix_reads, X, X, [4], [1])
     @test_throws "a plate whose cells give a Vector{Float64}" gradient(L.cells_of_cells)
-    # One loop for each side of a branch that all cells share. A loop that only adds up
-    # may do so in any order; one that writes into an array would allocate it then.
+    # One loop for each side of a branch that all cells share. A loop that only adds up may do so in
+    # any order, and needs no check in front for that; one that writes at a fixed entry goes row by row.
     printed(kernel) = join((string(r.source) for r in plan(gradient(kernel)).recipes), "\n")
-    @test count("for ", printed(L.one_log_scale)) == 2 == count("simdloop", printed(L.one_log_scale))
+    @test count("for ", printed(L.one_log_scale)) == 2 == count("simdloop", printed(L.one_log_scale)) && !occursin("passes_of(", printed(L.one_log_scale))
     @test count("for ", printed(L.lazy)) == 1 && !occursin("simdloop", printed(L.lazy))
     # One array for the gradient, however many groups there are, and none for the cells.
     source = join((string(r.source) for r in plan(gradient(L.ragged)).recipes), "\n")
