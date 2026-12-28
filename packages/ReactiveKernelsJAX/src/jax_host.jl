@@ -1593,6 +1593,13 @@ function _host_held(ctx::_JaxContext, target::_PyVal, v::_PyVal)
     _jax_is_scalar(v.T) ? _PyVal(_host_convert(ctx, v.code, S, E), E, true) : _jax_stored(ctx, E, v)
 end
 
+# The entries `indexed` of `target`, whose code is `name`, take `v`, which has as many.
+function _host_store!(ctx::_JaxContext, target::_PyVal, name::AbstractString, lhs, indexed::_PyVal, v::_PyVal)
+    position, stored = _jax_assigned(ctx, target, indexed.code[ncodeunits(name)+1:end], lhs, indexed,
+                                     _host_held(ctx, target, v))
+    _jax_emit!(ctx, name * position * " = " * stored.code)
+end
+
 # `A[i] = v`, `d[k] = v`: written in place.
 function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     s = lhs.args[1]::Symbol
@@ -1608,7 +1615,7 @@ function _host_write!(ctx::_JaxContext, lhs::Expr, v::_PyVal)
     indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
     startswith(indexed.code, target.code * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
-    _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, target, v).code)
+    _host_store!(ctx, target, target.code, lhs, indexed, v)
     # An array of rows takes a copy of the row, a list the row itself.
     isempty(ctx.host.missed) || !_host_rows(target.T) || _host_row_list(ctx.host, target.code) ||
         _each(m -> push!(ctx.host.apart, (target.code, String(m))), _py_names(v.code))
@@ -1911,8 +1918,7 @@ function _host_nested_write!(ctx::_JaxContext, lhs::Expr, root::Symbol, v::_PyVa
     indexed = _jax_index(ctx, inner, lhs.args[2:end])
     startswith(indexed.code, _py_atom(inner.code) * "[") ||
         _jax_error("the indexed write `", lhs, "` has no host translation", _jax_where(ctx))
-    _jax_emit!(ctx, indexed.code * " = " * _host_held(ctx, inner, v).code)
-    nothing
+    _host_store!(ctx, inner, _py_atom(inner.code), lhs, indexed, v)
 end
 
 # The locals `exs` assign, the arrays they write by index or whole

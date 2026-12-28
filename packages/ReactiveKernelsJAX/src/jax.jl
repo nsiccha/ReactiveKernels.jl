@@ -1601,7 +1601,7 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
         entries = _jax_expr(ctx, lhs)
         _jax_is_scalar(entries.T) && _jax_dotted_entry_error(ctx, ex)
         v = _jax_broadcast_stored(ctx, entries, v, ex)
-        _jax_destructure!(ctx, lhs, v)
+        _jax_destructure!(ctx, lhs, v; dotted = true)
         return _jax_expr(ctx, lhs)
     end
     if !(lhs isa Symbol)
@@ -1795,7 +1795,7 @@ function _jax_declared_value(ctx::_JaxContext, type, v::_PyVal)
     _jax_declared_conversion(ctx, T, v)
 end
 
-function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
+function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal; dotted::Bool = false)
     Meta.isexpr(lhs, :(::), 2) &&
         return _jax_destructure!(ctx, lhs.args[1], _jax_declared_value(ctx, lhs.args[2], v))
     ctx.host === nothing || lhs isa Expr && lhs.head === :tuple ||
@@ -1864,6 +1864,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
             row, rows = stored.code, _py_atom(target.code)
             stored = _PyVal(_jax_rank(v.T) == 1 ? "jnp.reshape(" * row * ", " * rows * ".shape[1:])" :
                 "jnp.concatenate((" * _py_atom(row) * "[None], " * rows * "[:0]))[0]", stored.T)
+        elseif !dense && !dotted
+            position, stored = _jax_assigned(ctx, target, position, lhs, indexed, stored)
         end
         update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
         _jax_emit!(ctx, name * " = " * _jax_empty_axis_write(ctx, target, indexed, update))
@@ -2783,7 +2785,11 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
     stand_in = !target && k == 1 && !(kept == 1 && !vector_read && !matrix_read)
     _jax_array_bounds!(ctx, x, parts, values, access;
                        empty_rows = stand_in ? source * ".shape[0] == 0" : nothing)
-    target && return _PyVal(code, T)
+    if target
+        k === nothing || isempty(values[k].extent) || return _PyVal(code, T, false, values[k].extent, "",
+            1 << sum(v -> v === nothing ? 1 : _jax_rank(v.T), values[1:k-1]; init = 0))
+        return _PyVal(code, T)
+    end
     k === nothing && return _PyVal(code, T)
     extent = values[k].extent
     kept == 1 && !vector_read && !matrix_read && return _PyVal(code, T, false, extent)
