@@ -281,7 +281,8 @@ const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
         have = runtime === :portable ? (; kernel = open_storage, types = DENSE_STORAGE) :
             (; kernel = open_vector, types = (; w = Vector{Float64}))
         @test cpp_source(have.kernel; runtime) == cpp_source(have.kernel; have.types, runtime)
-        @test cpp_source(have.kernel; runtime, types = (; w = Vector{Float32})) != cpp_source(have.kernel; runtime)
+        # What the caller names counts, also where the kernel does not take it.
+        @test_throws "its C++ operand represents Vector{Float32}" cpp_source(have.kernel; runtime, types = (; w = Vector{Float32}))
         for kernel in (open_number, open_elements, open_real_elements)
             @test_throws CppEmissionError cpp_source(kernel; runtime)
         end

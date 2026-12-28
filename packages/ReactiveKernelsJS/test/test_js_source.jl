@@ -1041,8 +1041,8 @@ const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
 
     @test js_source(open_storage) == js_source(open_storage; types = DENSE_STORAGE)
     @test js_source(open_storage) == js_source(open_storage; types = (; w = Vector{Float64}))
-    # What the caller names counts, also where the exporter cannot take it.
-    @test js_source(open_storage; types = (; w = Vector{Float32})) != js_source(open_storage)
+    # What the caller names counts, also where the kernel or the exporter does not take it.
+    @test_throws "the input `w` has type `Vector{Float32}`" js_source(open_storage; types = (; w = Vector{Float32}))
     for (kernel, type) in ((open_number, "Real"), (open_elements, "AbstractVector"), (open_real_elements, "AbstractVector{Real}"))
         @test_throws "the HAVE value `x` has type `$type`; pass a concrete type with `types`" js_source(kernel)
     end
