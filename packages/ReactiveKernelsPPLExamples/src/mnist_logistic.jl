@@ -49,7 +49,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     feature_count::Int = size(X, 2)
     nonreference::Int = num_classes - 1
     @recipe W::Matrix{Float64} =
-        reshape(view(unconstrained, 1:(nonreference * feature_count)),
+        reshape(unconstrained[1:(nonreference * feature_count)],
                 nonreference, feature_count)
     @recipe b::Vector{Float64} =
         unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
@@ -180,7 +180,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     feature_count::Int = size(X, 2)
     nonreference::Int = num_classes - 1
     @recipe W::Matrix{Float64} =
-        reshape(view(unconstrained, 1:(nonreference * feature_count)),
+        reshape(unconstrained[1:(nonreference * feature_count)],
                 nonreference, feature_count)
     @recipe b::Vector{Float64} =
         unconstrained[(nonreference * feature_count + 1):length(unconstrained)]

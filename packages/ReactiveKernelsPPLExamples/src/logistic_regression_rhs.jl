@@ -38,7 +38,7 @@ export LOGISTIC_RHS_SOURCE, evaluate_logistic_regression_rhs_source
 # `prostate-logistic_regression_rhs` (d = 5966) by binding its data.
 let d = _posteriordb_data("ovarian-logistic_regression_rhs")
     global const LOGISTIC_RHS_X = Float64.(d["x"])
-    global const LOGISTIC_RHS_Y = Bool.(d["y"])
+    global const LOGISTIC_RHS_Y = Vector{Bool}(d["y"])
     global const LOGISTIC_RHS_HYPER = (
         scale_icept = Float64(d["scale_icept"]),
         scale_global = Float64(d["scale_global"]),
