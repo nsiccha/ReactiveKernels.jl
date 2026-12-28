@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.417
+
+- **Faster first use of large models.** A program that is evaluated once is no
+  longer compiled as one function: Julia's interpreter runs its steps, and only
+  the operations and long loops it calls are compiled. This applies to the
+  evaluation at the exemplar with which `prepare_ad` over a
+  `NonAllocatingKernel` sizes its buffers, and to the first call of
+  `partition_footprint` or `partition_footprints` for a kernel (the second call
+  compiles the footprint kernel, as the first did before). For a model with 835
+  parameters, the sizing evaluation took 1.1 s instead of 7.7 s. Kernels whose
+  code a package image holds keep using that code.
+- That evaluation at the exemplar now computes only the operations that have a
+  buffer and what they read, not the kernel's value. If the program throws only
+  in the rest, such as the sum of a log density, `prepare_ad` no longer warns
+  that operations allocate on every gradient call, because none does for that
+  reason. Values and gradients are unchanged.
+
 ## 0.2.416
 
 - **Fixed: a sum over a plate could wrap around** where the cells are small whole numbers and their

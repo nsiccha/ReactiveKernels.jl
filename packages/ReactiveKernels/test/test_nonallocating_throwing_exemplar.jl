@@ -5,7 +5,8 @@
 # exemplar is a type/shape exemplar: preparation warns, naming the error, and
 # the operations its seeding call did not reach allocate on every gradient,
 # as an untaken branch's do. Values and gradients equal the ordinary
-# preparation's at every point where the program evaluates. `warm = true`,
+# preparation's at every point where the program evaluates. A throw in what only
+# the value needs reaches every such operation, so it does not warn. `warm = true`,
 # which evaluates the gradient at the exemplar, likewise keeps its
 # preparation. Runs through `test/run_nonallocating_integration.jl`, whose
 # environment pins the unregistered MutatingFunctions.
@@ -143,9 +144,9 @@ end
 end
 
 # The reporter's shape: a plate whose cells throw at `u0 = zeros`. At
-# `logk = 0` the cells with `t > 1` throw (`log1p` of a value below -1), so the
-# seeding call fills the first cells and throws in a later one; at
-# `logk = -3` every cell evaluates.
+# `logk = 0` the cells with `t > 1` throw (`log1p` of a value below -1); at
+# `logk = -3` every cell evaluates. The cells are summed as they are computed, so
+# none has a buffer, and the seeding call leaves out the sum.
 te_cell(k, t) = log1p(-k * t)
 
 _te_plate = @rkppl begin
@@ -169,8 +170,11 @@ end
                         nonallocating = false)
     @test_throws DomainError q(u0)
     for warm in (false, true)
-        qna = @test_logs (:warn, TE_SEED_WARNING) match_mode = :any prepare_sampler(
-            built, plan, u0; backend = TE_BACKEND, warm)
+        logger = Test.TestLogger()
+        qna = Base.CoreLogging.with_logger(logger) do
+            prepare_sampler(built, plan, u0; backend = TE_BACKEND, warm)
+        end
+        @test !any(r -> occursin(TE_SEED_WARNING, string(r.message)), logger.logs)
         @test qna.kernel isa NonAllocatingKernel
         for u in points
             g, gna = zeros(n), zeros(n)
