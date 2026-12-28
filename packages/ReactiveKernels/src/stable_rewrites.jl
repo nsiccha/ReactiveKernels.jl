@@ -2576,7 +2576,10 @@ end
 # Removes, in the blocks the walk rebuilt, the statements of pure inner calls
 # whose names nothing reads. Opaque nodes and closures are the input's own
 # objects (`_rw_expr` returns them unchanged), so they are never entered.
-function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int})
+# `used` says whether the value of `ex` is read: the value of a block is that of
+# its last statement, so an assignment that goes from the end of a block whose
+# value is read leaves its right side (`y = begin t = x end`).
+function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool = true)
     ex isa Expr || return false
     (ex.head in _RW_OPAQUE || ex.head in _RW_CLOSURES) && return false
     changed = false
@@ -2597,21 +2600,43 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int})
             changed = true
         end
     end
+    last = 0
     if ex.head === :block
+        for i in eachindex(ex.args)
+            ex.args[i] isa LineNumberNode || (last = i)
+        end
         keep = Any[]
-        for st in ex.args
+        kept_last = 0
+        for i in eachindex(ex.args)
+            st = ex.args[i]
             a = st isa Expr && st.head === :(=) ? _rw_assignment(st) : nothing
             if a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 && _symbol_get(reads, a[1], 0) == 0 &&
                _rw_pure(a[2], ctx)
                 changed = true
+                if used && i == last
+                    push!(keep, a[2])
+                    kept_last = length(keep)
+                end
                 continue
             end
             push!(keep, st)
+            i == last && (kept_last = length(keep))
         end
         changed && (ex.args = keep)
+        last = kept_last
     end
-    for a in ex.args
-        _rw_drop_dead!(a, ctx, reads) && (changed = true)
+    for i in eachindex(ex.args)
+        # What is read of a statement: the last one of a block whose value is read,
+        # the arms of a conditional and the body of a `let` that are read themselves,
+        # and the condition of a loop. The bindings of a `let`, the ranges of a `for`
+        # and the body of a loop give no value.
+        head = ex.head
+        inner = head === :block ? used && i == last :
+                head === :if || head === :elseif ? i == 1 || used :
+                head === :let ? i == 2 && used :
+                head === :while ? i == 1 :
+                head === :for ? false : true
+        _rw_drop_dead!(ex.args[i], ctx, reads, inner) && (changed = true)
     end
     changed
 end

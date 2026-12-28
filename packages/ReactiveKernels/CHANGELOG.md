@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.414
+
+- **Fixed:** a block inside a kernel's statement that ends by assigning a name gives the value of that
+  assignment. `y = begin t = x end; e = exp.(y); sum(log.(e))` stopped with
+  `MethodError: no method matching exp(::Nothing)`, because the assignment to `t`, which nothing else
+  reads, was removed. The same held for the branches of an `if`. With `simplify = false`, or where
+  `t` is read later, the value was right.
+
 ## 0.2.413
 
 - **Fixed, lost digits:** a cell of a summed plate in which an entry of the data and a number that
