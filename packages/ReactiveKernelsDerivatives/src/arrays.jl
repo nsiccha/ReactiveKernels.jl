@@ -93,7 +93,7 @@ along(out, axis, i) = i
 # that something is.
 @inline unless_empty(total, count) = ifelse(count == 0, zero(total), total)
 
-# Before `sum(f, x)` with `n` entries. Of none Julia throws where it does not know what `f` gives. The text is Julia's, and on
+# Before `sum(f, x)` with `n` entries. Of none Julia throws where it has no rule for `f` (`Base.mapreduce_empty`). The text is Julia's, and on
 # Julia 1.12 so is the type. On 1.10 Julia has a `MethodError` here, which the printers for C++ and JAX do not take.
 @inline has_entries(n::Int) =
     n > 0 ? nothing : throw(ArgumentError("reducing over an empty collection is not allowed; consider supplying `init` to the reducer"))

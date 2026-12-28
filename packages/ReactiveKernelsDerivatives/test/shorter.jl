@@ -576,7 +576,7 @@ end
     end
 end
 
-# `sum(f, x)` over no entries. Julia throws, but where it knows what `f` gives.
+# `sum(f, x)` over no entries. Julia throws, but where it has a rule for `f`.
 module SumsOfNone
 using ReactiveKernels
 const V = Vector{Float64}
@@ -651,6 +651,8 @@ end
     g = prepare(gradient_kernel(SumsOfNone.of_32_bits; active = :q, want = :lp))
     @test_throws "reducing over an empty collection" g(Float32[], y)
     @test g(Float32[1, 2], y) == (1.5f0, Float32[0.5, 0.5])
+    # On every Julia. The kernel throws what Julia does: a `MethodError` on 1.10, an `ArgumentError` on 1.12.
+    @test_throws ArgumentError prepare(gradient_kernel(SumsOfNone.of_exp; active = :q, want = :lp))([0.3], none)
     # An arm that does not run throws nothing.
     @test prepare(gradient_kernel(SumsOfNone.in_an_arm; active = :q, want = :lp))([-0.3, 0.4], none) == (0.09, [-0.6, 0.0])
     # Of these Julia's sum is 0, and nothing is asked.

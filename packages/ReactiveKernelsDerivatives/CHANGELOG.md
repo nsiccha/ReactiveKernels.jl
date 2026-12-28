@@ -2,10 +2,10 @@
 
 ## 0.1.7
 
-- **Fixed:** beside the gradient, the value of `sum(f, x)` over no entries was 0 for every `f`. For most functions, such as `exp` or one of yours,
-  Julia throws there, as it does not know which type `f` gives, and so does the kernel. The gradient now throws the same error, also in JavaScript.
-  For `abs`, `abs2` and `identity` Julia's sum is 0, and nothing changes there. Where you want 0 for no entries, write `sum(f.(x))` or
-  `sum(f, x; init = 0.0)`.
+- **Fixed:** for an empty array, the gradient of a kernel that uses `sum(exp, x)` now reports an empty reduction instead of returning 0 beside the
+  gradient, as Julia and the kernel do. The same holds for a function of yours and for any other `f` without a rule for an empty sum. The gradient
+  throws an `ArgumentError`. Julia 1.10 throws a `MethodError` here, with the same text, and Julia 1.12 an `ArgumentError`. With `abs`, `abs2` or
+  `identity` the empty sum still gives 0. Where you want 0 for no entries, write `sum(f.(x))` or `sum(f, x; init = 0.0)`.
 
 ## 0.1.5
 

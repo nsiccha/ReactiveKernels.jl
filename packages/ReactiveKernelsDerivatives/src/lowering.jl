@@ -368,7 +368,7 @@ end
 
 """
 `total`, which is `sum(g, x)` as the sum of the array `added`, once that is known to have an entry. Of an array without one `sum(g.(x))` is 0,
-and Julia's `sum(g, x)` throws, but for a `g` such as `abs2`, of which Julia knows what it gives there. That is 0 too.
+and Julia's `sum(g, x)` throws, but for a `g` such as `abs2`, for which Julia has a rule. That gives 0 too.
 """
 function if_it_has_entries!(b::Builder, g, x, added, total)
     T = atom_type(b, x)
