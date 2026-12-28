@@ -147,11 +147,28 @@ case("ragged rows by index", rows_by_index, (0.5, [Y, Float64[], [1.0]]); have =
     cells = plate(rows) do r
         r * w[getindex(q, end - r)] + sum(w[getindex(q, end - r - j)] for j in 1:2; init = 0.0)
     end
-    total = called + 100.0 * viewed + 1000.0 * both + 1.0e4 * matrix + 1.0e5 * sum(cells)
+    # The indexed expression stands in the outer brackets, its own index does not.
+    indexed = w[getindex(q, end - 1:end)[1]] + 10.0 * w[getindex(q, 1:end)[end - 2]] +
+        100.0 * w[view(q, 1:end)[end - 3]] + 1000.0 * w[(q .* 0 .+ end)[1]]
+    four = (w[1], w[2], w[3], w[4])
+    tuples = four[getindex(q, end - 1)] + 10.0 * four[end - 1] + 100.0 * four[begin + 1] +
+        1000.0 * w[(3, 5, 1)[end - 1]]
+    total = called + 100.0 * viewed + 1000.0 * both + 1.0e4 * matrix + 1.0e5 * sum(cells) +
+        1.0e6 * indexed + 1.0e7 * tuples
     return total
 end
 case("ends_of_the_outer_array", ends_of_the_outer_array,
      ([0.1, 0.2, 0.3, 0.4, 0.5, 0.6], [1, 2, 3, 4, 5, 6, 1, 1], [1, 2, 3]); have = (:w, :q, :rows), grad = true)
+@kernel ends_of_ragged_rows(phi::Float64, rows::Rows, ix::Vector{I}) = begin
+    cells = plate(rows, ix, Ref(phi)) do x, i, phi
+        phi * x[getindex(i, end)] + 10.0 * x[getindex(i, end - 1:end)[1]]^2 * phi + 100.0 * x[i[end - 1]]
+    end
+    total = sum(cells)
+    return total
+end
+case("ends_of_ragged_rows", ends_of_ragged_rows,
+     (0.5, [[0.5, 1.5, 2.5, 3.5], [4.0, 5.0], [6.0, 7.0, 8.0]], [[1, 2, 3, 1, 1], [2, 1, 1], [1, 3, 2, 2, 1]]);
+     have = (:phi, :rows, :ix), data = (:rows, :ix), grad = true)
 
 @testset "indices of a range give Julia's results" begin
     rk_jax_test_cases(CASES)

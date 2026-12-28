@@ -2348,7 +2348,7 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     end
     if _jax_is_tuple(x.T)
         length(indices) == 1 || _jax_error("a tuple needs one integer index", _jax_where(ctx))
-        i = only(indices) === :end ? _jax_literal(fieldcount(x.T)) : _jax_expr(ctx, only(indices))
+        i = _jax_ended_expr(() -> _jax_literal(fieldcount(x.T)), ctx, only(indices))
         return _jax_tuple_element(ctx, x, i)
     end
     # A number indexed by ones is itself (`s[1, 1, 1]`, as Julia's).
@@ -3085,12 +3085,16 @@ function _jax_index_expr(ctx::_JaxContext, x::_PyVal, dim::Int, index)
     # A history access may already have resolved its index while checking
     # the storage layout. Reuse it without repeating any emitted effects.
     index isa _PyVal && return index
-    function last_index()
+    _jax_ended_expr(ctx, index) do
         _jax_refuse_listed(ctx, x)
         ctx.host === nothing && !isempty(x.extent) && _jax_is_array(x.T) &&
             (!_jax_ragged(x.T) || _jax_group_rows(x)) ? _jax_call(ctx, size, [x, _jax_literal(dim)]) :
             _PyVal(_jax_dim_code(ctx, x, dim), Int, true)
     end
+end
+# An index expression in which `end` is the value of `last_index()`.
+function _jax_ended_expr(last_index, ctx::_JaxContext, index)
+    index isa _PyVal && return index
     index === :end && return last_index()
     index === :begin && return _PyVal("1", Int)
     if index isa Expr && (_jax_mentions(index, :end) || _jax_mentions(index, :begin))
@@ -3121,8 +3125,10 @@ end
 _jax_dim_code(ctx::_JaxContext, x::_PyVal, dim::Int) = ctx.host === nothing ?
     (_jax_slots(x) ? _jax_slot_mask(x) : _py_atom(x.code)) * ".shape[" * string(dim - 1) * "]" :
     dim == 1 ? "len(" * x.code * ")" : "np.shape(" * x.code * ")[" * string(dim - 1) * "]"
-_jax_mentions(ex, s::Symbol) = ex === s ||
-    (ex isa Expr && !(ex.head === :ref) && any(a -> _jax_mentions(a, s), ex.args))
+# Whether an index expression reads the `end` (or `begin`) of the array it indexes. In
+# `w[f(end)[end - 1]]` the first is that of `w` and the second that of `f(end)`.
+_jax_mentions(ex, s::Symbol) = ex === s || (ex isa Expr && (ex.head === :ref ?
+    _jax_mentions(ex.args[1], s) : any(a -> _jax_mentions(a, s), ex.args)))
 
 function _jax_minus_one(i::_PyVal)
     m = match(r"^-?[0-9]+$", i.code)
@@ -7676,8 +7682,11 @@ function _jax_outer_ends(ctx::_JaxContext, indices)
     end
     indices
 end
-_jax_outer_end(ex, bound::Symbol, name::Symbol) = ex === bound ? name :
-    ex isa Expr && ex.head !== :ref ? Expr(ex.head, Any[_jax_outer_end(a, bound, name) for a in ex.args]...) : ex
+function _jax_outer_end(ex, bound::Symbol, name::Symbol)
+    ex isa Expr || return ex === bound ? name : ex
+    ex.head === :ref && return Expr(:ref, _jax_outer_end(ex.args[1], bound, name), ex.args[2:end]...)
+    Expr(ex.head, Any[_jax_outer_end(a, bound, name) for a in ex.args]...)
+end
 
 _jax_call(ctx::_JaxContext, f, args::Vector{_PyVal}) = _jax_any_call(ctx, f, args, Pair{Symbol,_PyVal}[])
 # A call of an `f` that inference cannot know. An extension gives its function a

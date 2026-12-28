@@ -5,12 +5,16 @@
 - **Fixed, wrong values:** an `end` in a `getindex` or `view` call that stands in
   another array's brackets, as in `w[getindex(q, end - 1)]`, was taken as the last
   index of `q`. In Julia it is that of `w`. The module returned another entry or
-  raised a bounds error. `w[q[end - 1]]` was right. Export such modules again.
+  raised a bounds error. `w[q[end - 1]]` was right. The same holds for a tuple `w`,
+  for which `w[end - 1]` was refused. Export such modules again.
 - `jax_source` exports a plate cell that finds the entries it reads of another
   plate's array with a function of the module, as `values[coord(a, r, j)]`. It
   refused with "no JAX row translation for pointwise". The module computes the
-  whole array, as it does where `coord` is passed in `bindings`. Requires
-  ReactiveKernels 0.2.441.
+  whole array, as it does where `coord` is passed in `bindings`, so entries that
+  the cell does not read count too: one that throws, such as the `log` of a negative
+  number, makes the module raise, and one with an infinite slope, such as the `sqrt`
+  of 0, makes the gradient `NaN` there. The native cell computes only the entries it
+  reads. Requires ReactiveKernels 0.2.441.
 
 ## 0.1.17
 
