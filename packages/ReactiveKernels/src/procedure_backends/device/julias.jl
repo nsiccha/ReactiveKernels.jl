@@ -268,7 +268,8 @@ end
 @inline julias_valtype(x) = _of_julias(valtype, x)
 @inline julias_keytype(x) = _of_julias(keytype, x)
 @inline julias_promote_typeof(xs...) = promote_type(map(julias_type, xs)...)
-@inline julias_applicable(f, xs::Vararg{Any,N}) where {N} = _gives_array(xs) ? hasmethod(f, Tuple{map(julias_Typeof, xs)...}) : applicable(f, xs...)
+# `hasmethod` itself is not answered at compile time for two arguments, from Julia 1.12 on.
+@inline julias_applicable(f, xs::Vararg{Any,N}) where {N} = _gives_array(xs) ? Core._hasmethod(f, Tuple{map(julias_Typeof, xs)...}) : applicable(f, xs...)
 # With types that an array of the arena has too, as `AbstractVector{Float64}`, the method is the same.
 @inline julias_invoke(f, T, xs...; keywords...) = _gives_array(xs) && !(xs isa T) ? _needs_julias("the code calls a method for the types that arrays have in Julia") : invoke(f, T, xs...; keywords...)
 @inline @generated function julias_ismutable(x)
