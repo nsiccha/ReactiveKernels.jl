@@ -549,15 +549,39 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
     (; direct, kids, body), fused
 end
 
+# Node `i` as an operation that can be split again around its own nested nodes, as the
+# expression around it can: `a * sum(exp.(S))` around `sum(exp.(S))`. Its parts are those
+# of `native`. The whole node alone where it holds none.
+Base.@nospecializeinfer function _nested_split(@nospecialize(native), nodes, ports, i::Int)
+    whole = getfield(native, :wholes)[i]
+    node = nodes[i]
+    isempty(node.kids) && return whole
+    inside = Int[]
+    collect!(k) = (foreach(collect!, nodes[k].kids); push!(inside, k))
+    foreach(collect!, node.kids)
+    names = ports[node.own]
+    # Preparation recomputes the nodes from the source, so they have to be these.
+    split = _kernel_split_nodes(node.expr, names)
+    split !== nothing && length(split.nodes) == length(inside) &&
+        all(k -> split.nodes[k].expr === nodes[inside[k]].expr, eachindex(inside)) &&
+        inside[split.root.kids] == node.kids || return whole
+    parts(@nospecialize(x)) = (; wholes = _tuple(Any[getfield(x, :wholes)[k] for k in inside]),
+                                 splits = _tuple(Any[getfield(x, :splits)[k] for k in inside]),
+                                 root = getfield(x, :splits)[i])
+    own, twins = parts(native), getfield(native, :ignored)
+    _KernelSplit(Val(_kernel_split_shape(names, split)), whole, own.wholes, own.splits, own.root,
+                 twins === nothing ? nothing : parts(twins))
+end
+
 # Replace recipe `r` by the recipes of its parts, appended to `recipes`, with
 # their readable recipes in `readable`. `dataonly[i]` is whether node `i`
-# reads bound data only.
+# reads bound data only. With `nested`, a part keeps its own nested nodes.
 #
 # Like `_partial_fuse_broadcasts`, this compiles once for every split: the
 # closures below read the split metadata through a `Ref{Any}` cell.
 Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
                               r::Recipe, @nospecialize(parts), dataonly::Vector{Bool}, fresh;
-                              gather_maps::Bool = false)
+                              gather_maps::Bool = false, nested::Bool = false)
     native, split = parts.native, parts.split
     source = Ref{Any}(native)
     nodes = split.nodes
@@ -594,7 +618,8 @@ Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, r
         twins = ignored[]
         part = if dataonly[i] || !holds[i]
             Recipe(fresh(), Tuple(r.inputs[p] for p in node.own), (value,),
-                   operation(Symbol(:_part, i), :fused, getfield(source[], :wholes)[i],
+                   operation(Symbol(:_part, i), :fused, nested ? _nested_split(source[], nodes, ports, i) :
+                                                        getfield(source[], :wholes)[i],
                              twins === nothing ? nothing : getfield(twins, :wholes)[i]),
                    r.cost, nothing, false, node.expr)
         else
@@ -631,12 +656,13 @@ end
 
 `inner` with each recipe that reads a live value but holds a split node whose
 arguments are all bound data (`bound`, or values computed from bound data
-alone) replaced by the recipes of its parts (`_partial_emit_split!`). Their
+alone) replaced by the recipes of its parts (`_partial_emit_split!`, which
+reads `nested`). Their
 readable recipes are added to `readable`, keyed by recipe id. New values live
 in a copy of the inner graph. Returns `inner` itself when nothing splits.
 """
 function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
-                                readable)
+                                readable; nested::Bool = false)
     g = inner.graph
     dataonly = copy(bound)
     recipes = Recipe[]
@@ -663,7 +689,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
         copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
             copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
         _partial_emit_split!(recipes, readable, copied, r, parts, nodedata, fresh;
-                             gather_maps = true)
+                             gather_maps = true, nested)
     end
     copied === nothing && return inner
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,

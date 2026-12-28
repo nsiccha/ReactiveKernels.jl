@@ -4159,7 +4159,9 @@ function _scan_split_shared(kernel, atomic, history::Bool)
     isempty(shared) && return kernel
     readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
                                           _zip(p.recipes, kernel.lowered_recipes)))
-    split = _partial_split_recipes(p, shared, Set{Int}(), readable)
+    # Of these parts, preparation with bound data runs what reads that data alone
+    # (`_partial_scan_step`), so they keep their own nested nodes.
+    split = _partial_split_recipes(p, shared, Set{Int}(), readable; nested = true)
     split === p && return kernel
     _position_cell_kernel(split, readable)
 end

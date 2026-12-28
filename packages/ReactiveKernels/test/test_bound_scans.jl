@@ -35,6 +35,10 @@ end
 # What the step itself gives is computed at every call: an array there is the caller's.
 @scan_case bs_output 0 1 (r, i) -> (d = logdet(factor(S)); (r .+ 1, d))
 @scan_case bs_indexed 0 0 (r, i) -> (e = exp.(S); s = r .+ e[mod1(i, 2), 1]; (s, s[2]))
+# Inside a part that a call runs once, as it reads `q` too.
+@scan_case bs_nested 1 0 (r, i) -> (s = tanh.(r .+ q[1] * logdet(factor(S))); (s, sum(s)))
+@scan_case bs_nested_twice 2 0 (r, i) -> (s = r ./ 2 .+ sum(q) * (q[2] + q[1] * logdet(factor(S))) .+ i * tr(factor(S).U); (s, sum(s)))
+@scan_case bs_nested_vector 1 0 (r, i) -> (s = 0.1 .* r .+ sum(q .* (factor(S) \ [1.0, 2.0])); (s, s[1] + i))
 @scan_case bs_step_only 0 0 (r, i) -> (s = r .* 0.5 .+ i; (s, sum(s)))
 
 const S1, S2 = [2.0 0.3; 0.3 1.5], [4.0 -0.2; -0.2 0.8]
