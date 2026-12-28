@@ -83,6 +83,74 @@ const _LS_MINIMUM_ROWS_PER_PARAMETER = 2
 # Refinement passes of θ̂ against its compensated residual.
 const _LS_REFINEMENTS = 3
 
+# --- whether a fit is close enough -------------------------------------------
+#
+# A caller divides the sum of squares by the square of a scale that binding
+# does not know, so an error too small to matter at an ordinary scale is a wrong
+# density at a small one (todo `0xr7nr0`). What has to be small is the error
+# relative to the sum itself.
+#
+# Let `c = hi + lo` be the kept centre, `r = b - A * c` its residual and
+# `d = A * (θ - c)` (rows divided by their scales). A call returns
+# `F = ‖r‖² + ‖d‖²`; the sum of squares at `θ` is `S = ‖r - d‖² = F - 2⟨r, d⟩`.
+# `d` lies in the span of the columns, so `|F - S| ≤ 2 e ‖d‖` with `e` the norm
+# of the part of `r` in that span, which is 0 at the least-squares solution.
+# Hence `|F - S| / F` is at most `e / ‖r‖` (`2‖r‖‖d‖ ≤ F`), and at most `2 e / L`
+# where every call has `‖d‖ ≥ L` (`_ls_nearest`): for every `θ`, and after a
+# division by any scale. `r` itself is computed, with an error of at most `η`
+# (`_ls_residual_error`): that moves `e` by at most `η` and `‖r‖²` by at most
+# `2‖r‖η + η²`, in all by `3η / ‖r‖` or `3η / L` of `F` and a square of it, for
+# which `4η` stands below. A fit has to meet this limit, or be exact
+# (`_ls_meets_row`); otherwise the binding keeps its rows. The limit is on the
+# sum of squares. It says nothing about the rounding of a call.
+const _LS_CENTRE_TOLERANCE = 2.0^-40
+# `nearest()` is a bound of `L²`, computed only where the residual is too small.
+function _ls_centred(nearest, e2, η2, rss0)
+    e, η = sqrt(e2), sqrt(η2)
+    e + 4η <= _LS_CENTRE_TOLERANCE * sqrt(rss0) ||
+        2e + 4η <= _LS_CENTRE_TOLERANCE * sqrt(nearest())
+end
+# A bound of `L²`, for a triangle `R` and the low parts of the centre in its
+# order. `hi` is the `Float64` nearest to `hi + lo`, so a `Float64` coefficient
+# misses entry `j` of the centre by at least `|lo[j]|`. With `u = R * x`, entry
+# `j` of `x` is `⟨R' \ eⱼ, u⟩`, so `‖u‖ ≥ |lo[j]| / ‖R' \ eⱼ‖` (Cauchy-Schwarz).
+function _ls_nearest(R, lo)
+    L = 0.0
+    for j in eachindex(lo)
+        iszero(lo[j]) && continue
+        unit = [i == j ? 1.0 : 0.0 for i in eachindex(lo)]
+        L = max(L, abs(lo[j]) / norm(UpperTriangular(R)' \ unit))
+    end
+    L^2
+end
+# The error of a residual of `k` products summed as pairs (`_ls_dd_add`). With
+# `u = 2^-53` and `size` the sum of the terms' magnitudes, one step rounds its
+# low parts by at most `7u² * size` and its product's by `3u²` of the product:
+# `(7k + 3)u² * size` in all, below `(k + 1) * 2^-103 * size`.
+_ls_residual_error(k, size) = (k + 1) * 2.0^-103 * size
+
+# Whether `b == Σ x * θ` exactly over the pairs `terms`, for finite numbers.
+# Sums and products whose error terms are all zero are exact (`TwoSum` and
+# `TwoProduct`: Ogita, Rump and Oishi, "Accurate Sum and Dot Product", SIAM J.
+# Sci. Comput. 26 (2005)); an error term below the range of `Float64` cannot be
+# read, so a tiny product does not count. What they leave open is decided in
+# exact fractions.
+function _ls_meets_row(b::Float64, terms)
+    rest = b
+    for (x, θ) in terms
+        p, ep = _ls_two_prod(x, θ)
+        rest, es = _ls_two_sum(rest, -p)
+        iszero(ep) && iszero(es) && (abs(p) > 2.0^-900 || iszero(x) || iszero(θ)) ||
+            return Rational{BigInt}(b) ==
+                sum(((x, θ),) -> Rational{BigInt}(x) * Rational{BigInt}(θ), terms)
+    end
+    iszero(rest)
+end
+# The coefficients to try as an exact fit: the centre rounded, and 0 for one that
+# no row can tell from 0 (refinement leaves about 1e-60 there).
+_ls_candidate(x, column, largest) =
+    abs(x) * maximum(abs, column) <= eps(Float64) * largest ? 0.0 : x
+
 """
     _LSStatistics
 
@@ -171,6 +239,27 @@ function _ls_refined_solution(F, A, b, response, scales)
     return θh, θl
 end
 
+# The `Float64` coefficients that meet every row exactly, or `nothing`. Data
+# with a residual leave at the first row that `(hi, lo)` does not meet to
+# rounding.
+function _ls_exact_solution(A, b, hi, lo)
+    for i in eachindex(b)
+        abs(first(_ls_residual(A, b, hi, lo, i))) <= eps(Float64) * _ls_row_size(A, b, hi, i) ||
+            return nothing
+    end
+    largest = maximum(abs, b)
+    θ = Float64[_ls_candidate(hi[c], view(A, :, c), largest) for c in eachindex(hi)]
+    meets(i) = _ls_meets_row(b[i], ((A[i, c], θ[c]) for c in eachindex(θ)))
+    all(meets, eachindex(b)) ? θ : nothing
+end
+function _ls_row_size(A, b, θ, i)
+    size = abs(b[i])
+    @inbounds for c in eachindex(θ)
+        size += abs(A[i, c] * θ[c])
+    end
+    size
+end
+
 function _ls_independent_factor(R, rows, min_rcond = 0.0)
     # Even a finite design can have a column norm larger than floatmax().
     # LAPACK's singular-value calculation needs a finite triangular factor.
@@ -185,7 +274,8 @@ function _ls_independent_factor(R, rows, min_rcond = 0.0)
 end
 
 # One block: fill block `j` from the rows of `A` and `b`; return its rss₀ as a
-# double-double (hi, lo) pair, `:deficient` when the factor cannot safely
+# double-double (hi, lo) pair and the squares of `e` and `η`
+# (`_LS_CENTRE_TOLERANCE`), `:deficient` when the factor cannot safely
 # represent independent parameter directions (`_ls_independent_factor`), or
 # `nothing` when a scaled entry is not finite. With `original_order`, the
 # factor stored is triangular in the columns' own order: `R_p * P'`, the
@@ -219,20 +309,32 @@ function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Floa
         perm[j, :] .= F.p
     end
     θh, θl = _ls_refined_solution(F, A, b, response, scales)
+    exact = _ls_exact_solution(A, b, θh, θl)
+    if exact !== nothing
+        hi[j, :] .= exact
+        lo[j, :] .= 0.0
+        return (0.0, 0.0, 0.0, 0.0)
+    end
     hi[j, :] .= θh
     lo[j, :] .= θl
     # Σ (rh + rl)², compensated.
     sh, sl = 0.0, 0.0
+    left, η2 = Vector{Float64}(undef, n), 0.0
     for i in 1:n
         rh, rl = _ls_residual(A, b, θh, θl, i)
+        η = _ls_residual_error(k, _ls_row_size(A, b, θh, i))
         if scales !== nothing
-            rh, rl = rh / scales[i], rl / scales[i]
+            rh, rl, η = rh / scales[i], rl / scales[i], η / scales[i]
         end
+        left[i] = rh + rl
+        η2 += η * η
         ph, pl = _ls_two_prod(rh, rh)
         pl += 2 * rh * rl
         sh, sl = _ls_dd_add(sh, sl, ph, pl)
     end
-    (sh, sl)
+    # The part of the residual in the span of the columns, by the same QR.
+    lmul!(F.Q', left)
+    (sh, sl, sum(abs2, view(left, 1:min(n, k))), η2)
 end
 
 _ls_finite(xs) = all(isfinite, xs)
@@ -264,7 +366,9 @@ function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rco
     lo = zeros(1, k)
     result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond)
     result isa Tuple || return _ls_unusable(k, 1, Int[], n)
-    sh, sl = result
+    sh, sl, e2, η2 = result
+    _ls_centred(() -> _ls_nearest(factor[1, :, :], lo[1, perm[1, :]]), e2, η2, sh + sl) ||
+        return _ls_unusable(k, 1, Int[], n)
     _LSStatistics(k, 1, factor, perm, hi, lo, Int[], sh + sl, n, true)
 end
 
@@ -291,7 +395,7 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
         end
         push!(members[j], i)
     end
-    sh, sl = 0.0, 0.0
+    sh, sl, η2 = 0.0, 0.0, 0.0
     for rows in members
         # Σ wᵢ⁻² and Σ wᵢ⁻² bᵢ, compensated.
         wh, wl, th, tl = 0.0, 0.0, 0.0, 0.0
@@ -303,7 +407,9 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
         end
         weight = wh + wl
         isfinite(weight) && weight > 0 || return nothing
-        mh, ml = length(rows) == 1 ? (b[only(rows)], 0.0) : _ls_ratio(th, tl, wh, wl)
+        # Equal responses are their own mean, without a rounding of the ratio.
+        equal = all(i -> b[i] == b[first(rows)], rows)
+        mh, ml = equal ? (b[first(rows)], 0.0) : _ls_ratio(th, tl, wh, wl)
         isfinite(mh) && isfinite(ml) || return nothing
         for i in rows
             rh, rl = _ls_dd_add(b[i], 0.0, -mh, -ml)
@@ -313,6 +419,10 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
             ph, pl = _ls_two_prod(rh, rh)
             pl += 2 * rh * rl
             sh, sl = _ls_dd_add(sh, sl, ph, pl)
+            # The mean is a ratio of two sums over the rows, right to a few
+            # `2^-104` for each of them.
+            equal || (η2 += _ls_residual_error(length(rows) + 1, 2 * abs(b[i]) + abs(mh))^2 /
+                (scales === nothing ? 1.0 : scales[i]^2))
         end
         push!(rowgroups, group)
         push!(rowcoef, A[first(rows), :])
@@ -321,7 +431,7 @@ function _ls_distinct_rows!(rowgroups::Vector{Int}, rowcoef::Vector{Vector{Float
         push!(rowlo, ml)
     end
     isfinite(sh) && isfinite(sl) || return nothing
-    (sh, sl)
+    (sh, sl, 0.0, η2)
 end
 
 """
@@ -369,7 +479,7 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
     lo = zeros(blocks, k)
     factored = falses(blocks)
     rowgroups, rowcoef, rowweight, rowhi, rowlo = Int[], Vector{Float64}[], Float64[], Float64[], Float64[]
-    sh, sl = 0.0, 0.0
+    sh, sl, e2, η2 = 0.0, 0.0, 0.0, 0.0
     for j in 1:blocks
         g = block_order[j]
         start = partition.starts[g]
@@ -389,10 +499,16 @@ function _ls_bind_grouped_blocks(partition, labels, block_order, row_order, colu
             factored[j] = true
         end
         result === nothing && return _ls_unusable(k, blocks, groups, n)
-        bh, bl = result
+        bh, bl, be2, bη2 = result
         sh, sl = _ls_dd_add(sh, sl, bh, bl)
+        e2 += be2
+        η2 += bη2
     end
     keep = findall(factored)
+    # Each block has coefficients of its own, so their least distances add.
+    _ls_centred(e2, η2, sh + sl) do
+        sum(j -> _ls_nearest(factor[j, :, :], lo[j, perm[j, :]]), keep; init = 0.0)
+    end || return _ls_unusable(k, blocks, groups, n)
     coef = isempty(rowcoef) ? zeros(0, k) : permutedims(reduce(hcat, rowcoef))
     _LSStatistics(k, length(keep), factor[keep, :, :], perm[keep, :], hi[keep, :], lo[keep, :],
         groups[keep], rowgroups, coef, rowweight, rowhi, rowlo, sh + sl, n, true)

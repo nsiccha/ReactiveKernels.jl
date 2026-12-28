@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.418
+
+- **Fixed, wrong value: the log density of a regression with bound data at a tiny scale,** where the
+  coefficients meet the data exactly. With bound data the core keeps a least-squares fit in place of
+  the rows. Its best coefficients were right to about 32 digits only, and dividing by the square of a
+  tiny scale made that visible, without an error. With 434 rows, four coefficients and `s = 1e-60`, the
+  log density was 59,054.15 where 59,560.50 is right. Kernels with `X * beta .+ alpha[g]` were wrong
+  from about `s = 1e-12`, there also for data met up to rounding.
+  - Binding now keeps coefficients that meet every row exactly as they are, and tests that in exact
+    arithmetic. Any other fit has to be close enough to the best one for every scale; if it is not, the
+    binding goes over its rows.
+  - A fit with a matrix and groups is corrected from the original rows where its residual is small
+    beside the terms, for example for responses around 1e8. Its values can then change in the last
+    digits.
+  - Binding such a fit takes one more pass over the rows. The program of a call is unchanged.
+
 ## 0.2.417
 
 - **Faster first use of large models.** A program that is evaluated once is no
