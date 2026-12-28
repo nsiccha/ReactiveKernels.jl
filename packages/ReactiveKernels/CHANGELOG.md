@@ -24,18 +24,24 @@ are recorded in the git history only.
 
 ## 0.2.412
 
-- **Fixed:** with 0.2.411, `plate_cell` failed where the cell reads another
-  plate's value and that plate's body is only one call of a function, or only an
-  inner plate, that takes something of the whole plate: `f(a, t)` with `t` from
-  `Ref(s)`, or `f(a, v)` with an array `v` from outside. `prepare`,
-  `jax_source` and `cpp_source` stopped with "type #f has no field f" or
-  "type _AuthoredPlateOp has no field f" (a `FieldError` on Julia 1.12).
-  They work again as in 0.2.410.
+- **Fixed:** takes back both changes of 0.2.411, which broke `plate_cell` for
+  cells that worked in 0.2.410:
+  - A cell that reads another plate's value stopped with
+    "type #f has no field f" or "type _AuthoredPlateOp has no field f" where
+    that plate's body is only one call of a function, or only an inner plate,
+    that takes something of the whole plate, as `f(a, t)` with `t` from `Ref(s)`.
+  - For cells that call a function passed in the `bindings` of
+    `kernel_from_expr`, some with `locality = :error` were refused, some failed
+    when called or in the device form, and some read a whole array where they had
+    read one entry.
+
+  Such a function used to find indices makes the cell read the whole array again,
+  as in 0.2.410, and `exp(v[end - r])` in a cell can again throw
+  "UndefVarError: `end` not defined".
 
 ## 0.2.411
 
-**Broken, do not use. Use 0.2.412.** Some uses of `plate_cell` fail, as 0.2.412
-says above.
+**Broken, do not use. Use 0.2.412**, which takes back both changes.
 
 - **Fixed:** a plate cell that calls a function passed in the `bindings` of
   `kernel_from_expr` to find its indices, as `coord` and `slots` in

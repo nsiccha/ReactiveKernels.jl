@@ -107,4 +107,23 @@ end
     end
     @test launch_bytes(m, numbers, (values_, slopes), (q, UNITS.scale, labels)) == 0
 end
+
+near(k, j) = mod1(k + j, 4)
+@testset "one cell calls a passed function" begin
+    kernel = kernel_from_expr(:(found(u::V, rows::Vector{Int}, picks::Vector{Int}) = begin
+        values = plate(rows) do r
+            sum(u[near(r, j)] for j in 1:2; init = 0.0)
+        end
+        terms = plate(p -> exp(values[p]), picks)
+    end); mod = @__MODULE__, bindings = (; near))
+    cell = KernelCallee(plate_cell(kernel, :terms; index = :t); have = (:u, :t), want = :terms_cell,
+                        bound = (; rows = [1, 2, 3], picks = [2, 1, 3]))
+    p = Procedure(:cells; inputs = [:u => V, :t => Int], outputs = :value, body = [Call(:value, cell, (:u, :t))])
+    u = [0.1, 0.2, 0.3, 0.4]
+    m = prepare_device(p, 2; storage = storage_needed(p, u, 1))
+    values_, numbers = zeros(2), fill(-1, 2)
+    launch!(m, numbers, (values_,), ([u u], [1, 2]))
+    @test numbers == [0, 0]
+    @test values_ ≈ exp.([u[3] + u[4], u[2] + u[3]])
+end
 end

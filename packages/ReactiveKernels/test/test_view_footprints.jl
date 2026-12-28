@@ -410,31 +410,19 @@ end
     @test (u, a, picks) == saved
 end
 
-# The same reads through functions passed as `bindings` of `kernel_from_expr`.
-# A binding hides the test module's function of its name.
-offset_coordinate(k) = (a, r, j) -> a[r][j] + k
-# Read every entry of the field, unlike Base's functions of the bound names.
-reading_length(x) = (sum(x); 4)
-first_only(terms; init) = isempty(terms) ? init : init + first(terms)
-const SUM_SQUARES =
-    :(sum(field[read_coordinate(a, r, j)]^2 for j in read_slots(a, r); init = 0.0))
-function bound_producer(bindings, cell = SUM_SQUARES; field = :(u[2:9]))
-    source = :(bound_producer(u::AbstractVector{Float64}, a::Vector{Vector{Int}},
-                              picks::Vector{Int}) = begin
-        rows = eachindex(a)
-        field = $field
-        values = plate(rows) do r
-            $cell
-        end
-        terms = plate(picks) do p
-            exp(values[p])
-        end
-        return terms
-    end)
-    kernel_from_expr(source; mod = @__MODULE__, bindings)
+function cases()
+    ((; ranges = [1:3, 4:5], picks = [[1], Int[]]),
+     (; ranges = [1:3, 4:5, 6:5], picks = [[3, 1], [2], Int[]]),
+     (; ranges = [1:4, 5:5], picks = [[2, 2, 4], [1]]))
 end
-bound_query(kernel, bound) = prepare(plate_cell(kernel, :terms; index = :t, locality = :error);
-    have = (:u, :a, :picks, :t), want = :terms_cell, bound)
+
+reference(kind, u, d, t) = begin
+    block = u[d.ranges[t]]
+    values = kind === :coupled ? cumsum(block) : block
+    m = values[d.picks[t]]
+    kind === :weighted && (m = 0.5 .* m .+ m .^ 2)
+    -sum(abs2, fill(0.1, length(d.picks[t])) .- m; init = 0.0) / 2
+end
 
 # A producer's body may also be one call of a function, or one inner plate.
 called(a, t) = a * t
@@ -472,107 +460,60 @@ end
     end
 end
 
-@testset "generator reads through bound helpers" begin
-    u = collect(0.1:0.1:1.0)
-    a, picks = [[3, 1, 3], Int[], [2, 4]], [3, 1, 3, 2]
-    saved = deepcopy((u, a, picks))
-    both = (; read_slots, read_coordinate)
-    # The last two have one type and hold different values.
-    for (bindings, offset, differentiate) in (((; read_slots), 0, false),
-            ((; read_coordinate), 0, false), (both, 0, true),
-            ((; read_slots, read_coordinate = offset_coordinate(1)), 1, false),
-            ((; read_slots, read_coordinate = offset_coordinate(4)), 4, true))
-        for field in (:(u[2:9]), :(view(u, 2:9)))
-            query = bound_query(bound_producer(bindings; field), (; a, picks))
-            ad = differentiate && field == :(u[2:9]) ?
-                prepare_ad(query, AutoEnzyme(; mode = Enzyme.Reverse), u, 1; active = :u) : nothing
-            for t in eachindex(picks)
-                positions = a[picks[t]] .+ (1 + offset)
-                expected = exp(sum(abs2, u[positions]; init = 0.0))
-                tracked = ReadVector(copy(u))
-                @test query(tracked, t) ≈ expected
-                reads = sort!(unique(positions))
-                @test sort!(unique(tracked.reads)) == reads
-                @test partition_footprint(query, u, t).u == reads
-                ad === nothing && continue
-                value, gradient = ad_value_and_gradient(ad, u, t)
-                expected_gradient = zeros(length(u))
-                for i in positions
-                    expected_gradient[i] += 2u[i] * expected
-                end
-                @test value ≈ expected
-                @test gradient ≈ expected_gradient
-            end
+# Cells that call functions passed in `bindings`. 0.2.411 refused them, failed
+# in a call, or read more of the arrays that hold their indices.
+near(k, j) = mod1(k + j, 4)
+nearest(z) = clamp(round(Int, z), 1, 4)
+passed(source) = kernel_from_expr(source; mod = @__MODULE__, bindings = (; near, nearest))
+passed_cell(source, have; bound, locality = :error) = prepare(
+    plate_cell(passed(source), :terms; index = :t, locality); have = (have..., :t), want = :terms_cell, bound)
+@testset "cells that call passed functions" begin
+    u, rows, picks = [0.1, 0.2, 0.3, 0.4], [1, 2, 3], [2, 1, 3]
+    # An array read only to find an index is read, and computed, at the cell's row.
+    found = passed_cell(:(found(u::Vector{Float64}, w::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        values = plate(rows) do r
+            u[near(w[r], 1)] + u[near(w[r], 2)]
         end
-    end
-    # Functions that only the bindings name, an index into bound data, and
-    # `end` and `begin` of the field itself.
-    @test !isdefined(@__MODULE__, :own_slots) && !isdefined(@__MODULE__, :own_coordinate)
-    for (bindings, cell, positions) in (
-            ((; own_slots = read_slots, own_coordinate = offset_coordinate(1)),
-             :(sum(field[own_coordinate(a, r, j)]^2 for j in own_slots(a, r); init = 0.0)), [4, 6]),
-            ((; table = a), :(sum(field[table[r][j]] for j in eachindex(table[r]); init = 0.0)), [3, 5]),
-            ((; scale = abs2), :(sum(scale(field[end - j]) for j in 1:r; init = 0.0)), [6, 7, 8]),
-            ((; scale = abs2), :(sum(scale(field[begin + j]) for j in 1:r; init = 0.0)), [3, 4, 5]),
-            ((; back = j -> j - 1), :(sum(field[back(end - j)] for j in 1:r; init = 0.0)), [5, 6, 7]),
-            ((;), :(sum(field[end - j]^2 for j in 1:r; init = 0.0)), [6, 7, 8]),
-            ((;), :(exp(field[end - r])), [6]))
-        kernel = bound_producer(bindings, cell)
-        query = bound_query(kernel, (; a, picks))
-        full = prepare(kernel; have = (:u, :a, :picks), want = :terms)
-        tracked = ReadVector(copy(u))
-        @test query(tracked, 1) == full(u, a, picks)[1]
-        @test sort!(unique(tracked.reads)) == positions
-        @test partition_footprint(query, u, 1).u == positions
-    end
-    # Reads that depend on `u`, are lazy or take the whole field stay whole.
-    # So do those of a bound function that has the name of one of Base's.
-    for (bindings, cell) in (
-            (both, :(sum((j > 0 ? field[read_coordinate(a, r, j)] : field[100])
-                         for j in read_slots(a, r); init = 0.0))),
-            ((; pick = x -> 2), :(sum(field[pick(field[1])] for j in a[r]; init = 0.0))),
-            ((; total = sum), :(sum(field[j] for j in a[r]; init = 0.0) + total(field))),
-            ((; length = reading_length), :(sum(field[length(field) - j] for j in 1:r; init = 0.0))),
-            ((; sum = first_only), :(sum(field[j]^2 for j in a[r]; init = 0.0))),
-            ((; getindex = (x, i) -> x[i] + x[1]), :(exp(getindex(field, r)))))
-        kernel = bound_producer(bindings, cell)
-        query = bound_query(kernel, (; a, picks))
-        full = prepare(kernel; have = (:u, :a, :picks), want = :terms)
-        @test query(u, 1) == full(u, a, [3])[1]
-        @test partition_footprint(query, u, 1).u == 2:9
-    end
-    # A read outside the field fails, as it does with the module's function.
-    outside = bound_query(bound_producer((; read_coordinate = offset_coordinate(6))), (; a, picks))
-    @test_throws BoundsError outside(u, 1)
-    @test (u, a, picks) == saved
-end
-
-@testset "a bound helper's program does not grow with the data" begin
-    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
-    u = collect(0.1:0.1:1.0)
-    kernel = bound_producer((; read_slots, read_coordinate = offset_coordinate(1)))
-    sizes = map((1, 200)) do n
-        query = bound_query(kernel, (; a = repeat([[3, 1, 3], [2, 4]], n), picks = [2n, 1]))
-        @test query(u, 1) ≈ exp(sum(abs2, u[[4, 6]]))
-        footprint = partition_footprint_kernel(query)
-        @test Base.invokelatest(footprint, u, 1).u == [4, 6]
-        (nodes(code_expr(query)), nodes(code_expr(footprint)))
-    end
-    @test first(sizes) == last(sizes)
-end
-
-function cases()
-    ((; ranges = [1:3, 4:5], picks = [[1], Int[]]),
-     (; ranges = [1:3, 4:5, 6:5], picks = [[3, 1], [2], Int[]]),
-     (; ranges = [1:4, 5:5], picks = [[2, 2, 4], [1]]))
-end
-
-reference(kind, u, d, t) = begin
-    block = u[d.ranges[t]]
-    values = kind === :coupled ? cumsum(block) : block
-    m = values[d.picks[t]]
-    kind === :weighted && (m = 0.5 .* m .+ m .^ 2)
-    -sum(abs2, fill(0.1, length(d.picks[t])) .- m; init = 0.0) / 2
+        terms = plate(p -> exp(values[p]), picks)
+    end), (:u, :w); bound = (; rows, picks))
+    @test found(u, [1, 2, 3], 1) ≈ exp(u[3] + u[4])
+    @test partition_footprint(found, u, [1, 2, 3], 1).w == [2]
+    made = passed_cell(:(made(z::Vector{Float64}, table::Vector{Float64}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        x = plate(sqrt, z)
+        values = plate(rows) do r
+            2 * table[nearest(x[r])]
+        end
+        terms = plate(p -> exp(values[p]), picks)
+    end), (:z,); bound = (; table = u, rows, picks))
+    @test made([1.0, 4.0, -9.0], 1) ≈ exp(2u[2])
+    @test partition_footprint(made, [1.0, 4.0, -9.0], 1).z == [2]
+    # An array without a row form, which the cell reads whole.
+    summed = passed_cell(:(summed(u::Vector{Float64}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        field = cumsum(u)
+        values = plate(rows) do r
+            sum(field[near(r, j)] for j in 1:2; init = 0.0)
+        end
+        terms = plate(p -> exp(values[p]), picks)
+    end), (:u,); bound = (; rows, picks))
+    @test summed(u, 1) ≈ exp(sum(cumsum(u)[3:4]))
+    # A producer over a matrix.
+    grid = passed_cell(:(grid(u::Vector{Float64}, R::Matrix{Int}, picks::Vector{Int}) = begin
+        v = 2 .* u
+        values = plate(R) do r
+            v[near(r, 1)] + 1.0
+        end
+        terms = plate(p -> exp(values[p, 2]), picks)
+    end), (:u,); bound = (; R = [1 2; 2 3; 3 1], picks), locality = :ignore)
+    @test grid(u, 1) ≈ exp(2u[4] + 1)
+    # `end` of an outer index inside a generator.
+    ending = passed_cell(:(ending(w::Vector{Float64}, q::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        v = q .+ 0
+        values = plate(rows) do r
+            sum(w[sum(v[near(k, j)] for k in 1:(end - 2); init = 0)] for j in 1:2; init = 0.0)
+        end
+        terms = plate(p -> exp(values[p]), picks)
+    end), (:w, :q); bound = (; rows, picks), locality = :ignore)
+    @test ending(u, [1, 0, 1, 1], 1) ≈ exp(u[2] + u[2])
 end
 
 @testset "cell footprints follow reads through views" begin
