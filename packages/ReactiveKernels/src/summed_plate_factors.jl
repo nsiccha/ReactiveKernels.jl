@@ -71,7 +71,9 @@
 # The runtime checks cover these cases:
 # - a shared factor that reads a value (`-0.5 * inv(scale)^2`) is computed once
 #   and used only while it is a normal number, so a scale below about 1e-154
-#   or above about 1e154 runs the plate's own loop;
+#   or above about 1e154 runs the plate's own loop. So must be each value multiplied
+#   into it and each product and power on the way: `c * (inv(b) * inv(b))` can be a
+#   normal number where `inv(b) * inv(b)` has lost its digits;
 # - such a factor multiplies a part the cell did not compute
 #   (`(x - location)^2` where the cell squared `z`), which can overflow where
 #   the cell does not (a residual above about 1e154), so the partial sum and
@@ -230,9 +232,9 @@ end
 # factored loop runs only while it is a normal number (`_spf_plate`): written
 # into the cell as an expression, an infinite `inv(scale)^2` met a zero
 # residual there and made the total NaN where every cell's own value is
-# finite. A literal factor stays as written.
+# finite. A literal, or its negative, stays as written.
 function _spf_folded!(ctx::_SPFCtx, c)
-    _spf_reads_value(c) || return c
+    _spf_formed_factor(c) || return c
     k = findfirst(p -> _exact_equal(first(p), c), ctx.factors)
     k === nothing || return last(ctx.factors[k])
     name = Symbol(ctx.prefix, "_factor_", length(ctx.factors) + 1)
@@ -1034,7 +1036,7 @@ function _spf_factor(cellbody::Expr, index::Symbol, ops, recipes = nothing)
     # The folded factors the per-cell part still reads.
     factors = Pair{Symbol,Any}[name => value for (value, name) in ctx.factors if name in needed]
     leaving = Any[a, c]
-    foreach(factor -> push!(leaving, last(factor)), factors)
+    foreach(factor -> _spf_reads_value(last(factor)) && push!(leaving, last(factor)), factors)
     read = copy(needed)
     foreach(ex -> _spf_names!(read, ex), leaving)
     foreach(part -> last(part) in read && push!(leaving, first(part)), ctx.parts)
@@ -1115,6 +1117,55 @@ function _spf_power_base(ex)
     end
     nothing
 end
+
+# The factor `c` step by step. `c * (inv(b) * inv(b))` can be a normal number where
+# `inv(b) * inv(b)` has lost digits, so each value multiplied into the factor and each product
+# and power on the way gets a name, which is checked as well (`_plate_step_usable`), also
+# where the author wrote only numbers. A sign and a size lose nothing. `made` holds
+# `step => its name` and `statements` what each name is, in order and each once; what is
+# returned computes `c` from the names.
+function _spf_factor_steps!(statements::Vector{Pair{Symbol,Any}}, made::Vector{Pair{Any,Symbol}}, c, prefix)
+    c isa Symbol || c isa Expr || return c
+    k = findfirst(m -> _exact_equal(first(m), c), made)
+    k === nothing || return last(made[k])
+    if c isa Symbol
+        push!(made, c => c)
+        push!(statements, c => c)
+        return c
+    end
+    value = c
+    if c.head === :call
+        f = _rw_resolve(c.args[1], @__MODULE__)
+        sign = (f === Base.:- || f === Base.abs) && length(c.args) == 2
+        operands = f === Base.:* || f === _native_mul ? (2:length(c.args)) : f === Base.literal_pow ? (3:3) :
+            f === Base.:^ || f === Base.abs2 || sign ? (2:2) : (1:0)
+        value = Expr(:call, Any[k in operands ? _spf_factor_steps!(statements, made, a, prefix) : a
+                                for (k, a) in enumerate(c.args)]...)
+        sign && return value
+    end
+    name = Symbol(prefix, "_step_", length(statements) + 1)
+    push!(statements, name => value)
+    push!(made, c => name)
+    name
+end
+# Statements that compute the factor `c` as `name` and clear `fast` unless it can be used. Each step
+# is checked before the next one reads it: what is computed and then discarded is
+# still differentiated, with a zero adjoint, and zero times an infinite step is NaN.
+function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
+    statements = Pair{Symbol,Any}[]
+    value = _spf_factor_steps!(statements, Pair{Any,Symbol}[], c, prefix)
+    # The last step is the factor.
+    !isempty(statements) && first(statements[end]) === value && (value = last(pop!(statements)))
+    usable(check, x) = Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, check), x))
+    admitted = Expr(:block, Expr(:(=), name, value), usable(:_plate_factor_usable, name))
+    for (step, computed) in reverse(statements)
+        admitted = Expr(:block, (step === computed ? () : (Expr(:(=), step, computed),))...,
+                        usable(:_plate_step_usable, step), Expr(:if, fast, admitted))
+    end
+    Expr(:if, fast, admitted)
+end
+# Whether the pass formed `c`, or it reads a value. A literal and its negative stay in the cell as they are.
+_spf_formed_factor(c) = _spf_reads_value(c) || c isa Expr && !(_spf_negated(c) && !(c.args[2] isa Expr))
 
 # A composed cell (for example a sum of powers) cannot use the single
 # square's error bound. Check each moved power instead. Integer min keeps
@@ -1244,6 +1295,10 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     # a plate with neither keeps its own loop.
     if !runtime && c !== nothing && c != -1
         isempty(atoms) && !_spf_reads_value(a) && return nothing
+        if _spf_formed_factor(c)
+            push!(factors, Symbol(prefix, "_literal") => c)
+            c = first(factors[end])
+        end
         t, c = _spf_scale(c, t), nothing
     end
     square = _spf_square_base(t) !== nothing
@@ -1276,12 +1331,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     # infinite partial poisoning the shared values' derivatives with NaN.
     combined = _spf_scale(runtime ? factor : c, partial)
     a === nothing || (combined = _spf_call(:+, _spf_call(:*, count, a), combined))
-    usable = runtime ? quote
-        if $fast
-            $factor = $c
-            $fast = $(GlobalRef(@__MODULE__, :_plate_factor_usable))($factor)
-        end
-    end : nothing
+    usable = runtime ? _spf_factor_admitted(fast, factor, c, factor) : nothing
     add = :($accumulator = $(GlobalRef(@__MODULE__, :_plate_total_add))($accumulator, $total))
     # The partial sum is checked before the factor multiplies it, and the
     # total before it is kept: every product on a path whose result is
@@ -1327,9 +1377,7 @@ function _spf_plate(ex::Expr, ops, recipes, visible)
     shared = isempty(parts) ? () : (Expr(:if, fast, Expr(:block, parts...)),)
     # A factor folded into the cell is admitted before the loop as the one
     # factor is: each is computed only while every earlier check held.
-    folded = Any[Expr(:if, fast, Expr(:block, Expr(:(=), name, value),
-                     Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, :_plate_factor_usable), name))))
-                 for (name, value) in factors]
+    folded = Any[_spf_factor_admitted(fast, name, value, name) for (name, value) in factors]
     Expr(:block,
          (runtime && square ? (Expr(:local, term),) : ())...,
          :($count = $(_spf_ref(:length))($(_spf_ref(:CartesianIndices))($axes))),
@@ -1346,6 +1394,9 @@ end
 # A factor whose type was unknown while the loop was generated can be an array
 # (`w' * x` with one row `w'` for all cells), which no sum of numbers takes out.
 @inline _plate_factor_usable(c) = c isa Number && isfinite(c)
+# A step on the way to a factor. An array is one only in a product that the cell has as written.
+@inline _plate_step_usable(c::AbstractFloat) = _plate_factor_usable(c)
+@inline _plate_step_usable(c) = !(c isa Number) || isfinite(c)
 
 # A block this pass produced: one of its statements binds the count. The name
 # carries a further suffix where the plate stands in a cell that was embedded in

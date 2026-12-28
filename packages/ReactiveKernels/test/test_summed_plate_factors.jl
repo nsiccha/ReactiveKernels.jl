@@ -965,6 +965,13 @@ for (name, cell) in (CLOSE_FORMS..., COSTLY_FORMS...)
         return total
     end
 end
+# Whether `total` is the sum of `cells` up to the rounding of `length(cells) - 1` additions, in any
+# order: `(n - 1)u / (1 - (n - 1)u)` times the sum of the sizes, with `u = 2^-53`. For 1,000 rows
+# of one sign that is 1.1e-13. Rows added one by one are off by up to 2.4e-14 here.
+function _summed(total, cells)
+    k = max(length(cells) - 1, 0) * 2.0^-53
+    abs(big(total) - sum(big, cells; init = big(0.0))) <= k / (1 - k) * sum(abs ∘ big, cells; init = big(0.0))
+end
 @testset "a sum of an entry and a shared number is left as written" begin
     slopes(k, x, m, s, b) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(x), Enzyme.Const(m), Enzyme.Active(s), Enzyme.Active(b))[1][3:4]
     bytes(k::K, x, m, s, b) where {K} = (k(x, m, s, b); @allocated k(x, m, s, b))
@@ -977,10 +984,9 @@ end
             m = x .- 0.5step
             @test k(x, m, s, b) === own(x, m, s, b)
             @test slopes(k, x, m, s, b) === slopes(own, x, m, s, b)
-            bound, exact = prepare(spec; bound = (; x, m))(s, b), Float64(sum(big(cell(xi, mi, s, b)) for (xi, mi) in zip(x, m); init = big(0.0)))
-            # Adding up 1,000 rows rounds by up to 6e-15 in the plate's own loop.
-            @test k(x, m, s, b) ≈ exact rtol = 1e-14
-            @test bound ≈ exact rtol = 1e-14
+            cells = [cell(xi, mi, s, b) for (xi, mi) in zip(x, m)]
+            @test _summed(k(x, m, s, b), cells)
+            @test _summed(prepare(spec; bound = (; x, m))(s, b), cells)
         end
         x, m = [0.5, 2.0, 3.0], [0.1, 0.4, 0.2]
         for (s, b) in ((Inf, 0.7), (NaN, 0.7), (0.0, 0.7), (-0.0, 1e-170), (0.5, Inf))
@@ -1700,6 +1706,67 @@ end
         @test both(spec, Float64[], q) == (0.0, 0.0)
         @test !_factored(prepare(spec))
     end
+end
+
+# The factor that leaves a summed plate, step by step: `inv(b) * inv(b)` can lose its digits, or all
+# of itself, where `c * (inv(b) * inv(b))` is a normal number.
+const STEP_FORMS = ((:over_twice, :(yi / b / b * c)), (:over_both, :(yi / b / c)), (:square_of_both, :((yi / b / c)^2)), (:square_times, :((yi / b / b)^2 * c)),
+    (:size_times, :(abs(yi / b / b) * c)), (:less_times, :(-(yi / b / b) * c)), (:beside_a_part, :(yi / b / b * c - xi^2 + inv(b))), (:times_twice, :(((yi * b) * b) * c)), (:over_square, :((yi / b)^2 * c)))
+# Both divisors are numbers that the author wrote, `3 * 2.0^535`; in the last two all numbers are.
+const BY_LITERALS = ((:literals, :(yi / 3.3741853459073973e161 / 3.3741853459073973e161 * c)), (:only_literals, :(yi^2 / 3.3741853459073973e161 / 3.3741853459073973e161 * 1.1247284486357991e161 + b)),
+    (:folded_literals, :(yi^2 / 3.3741853459073973e161 / 3.3741853459073973e161 * 1.1247284486357991e161 - xi^2 + b)))
+# Two calls that `==` takes for one, as `1 == 1.0`.
+step_of(b, ::Int) = b
+step_of(b, ::Float64) = 2b
+const STEP_CALLS = Ref(0)
+step_exp(z) = (STEP_CALLS[] += 1; exp(z))
+for (name, cell) in (STEP_FORMS..., BY_LITERALS..., (:shared_call, :((yi / step_exp(b))^2 * c)), (:two_calls, :(yi * step_of(b, 1) * step_of(b, 1.0))))
+    @eval $(Symbol(:step_cell_, name))(yi, xi, b, c) = $cell
+    @eval @kernel $(Symbol(:steps_, name))(y::Vector{Float64}, x::Vector{Float64}, b::Float64, c::Float64) = begin
+        rows = plate(y, x) do yi, xi
+            $cell
+        end
+        total::Float64 = sum(rows)
+        return total
+    end
+end
+@testset "every step of a shared factor is a normal number" begin
+    p(n) = 2.0^n
+    slopes(k, y, x, b, c) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(y), Enzyme.Const(x), Enzyme.Active(b), Enzyme.Active(c))[1][3:4]
+    same(u, v) = isequal(u, v) || isapprox(u, v; rtol = 1e-14)
+    @testset "$name" for (name, _) in (STEP_FORMS..., BY_LITERALS...)
+        cell, spec = getglobal(@__MODULE__, Symbol(:step_cell_, name)), getglobal(@__MODULE__, Symbol(:steps_, name))
+        k, own = prepare(spec), prepare(spec; simplify = false)
+        @test _factored(k)
+        for (y, b, c) in ((3p(535), 3p(535), p(535)), (3p(-535), 3p(-535), p(-535)), (p(-520), p(520), p(-520)), (p(500), 3p(535), p(70)), (3.0, 1.7e308, 1e-20), (3.0, 1e-20, 1.7e308), (0.3, 0.7, 1.3))
+            args = ([y], [0.25], b, c)
+            @test same(k(args...), own(args...))
+            @test same(prepare(spec; bound = (; y = [y], x = [0.25]))(b, c), own(args...))
+            # A step that is not finite, times the zero adjoint of what is discarded, was NaN. The last test of this set has the point left out.
+            written = slopes(own, args...)
+            all(isfinite, (own(args...), written...)) && !(name === :times_twice && c == 1.7e308) &&
+                @test all(isapprox.(slopes(k, args...), written; rtol = 1e-14))
+        end
+    end
+    @test prepare(steps_over_twice)([3p(535)], [0.0], 3p(535), p(535)) === prepare(steps_literals)([3p(535)], [0.0], 0.0, p(535)) === 1 / 3
+    for spec in (steps_only_literals, steps_folded_literals)
+        @test prepare(spec)([p(268)], [0.0], 0.0, 0.0) ≈ 2 / 9 rtol = 1e-15
+    end
+    @test prepare(steps_over_square)([p(500)], [0.0], 3p(535), p(70)) ≈ 1 / 9 rtol = 1e-15
+    # Every operation of the row is exact here, and `b * b` overflows.
+    @test prepare(steps_times_twice)([p(-520)], [0.0], p(520), p(-520)) === 1.0
+    @test slopes(prepare(steps_times_twice), [p(-520)], [0.0], p(520), p(-520)) === (p(-519), p(520))
+    @test all(isapprox.(slopes(prepare(steps_over_twice), [3p(535)], [0.0], 3p(535), p(535)), (-2 / 3 / 3p(535), 1 / 3 / p(535)); rtol = 1e-15))
+    @test prepare(steps_two_calls)([1.0], [0.0], 2.0, 1.0) === 8.0
+    # A shared call of the author's is evaluated once, whatever is checked.
+    k = prepare(steps_shared_call)
+    k([1.0, 2.0], [0.0, 0.0], 0.3, 1.3)
+    STEP_CALLS[] = 0
+    @test k([1.0, 2.0, 3.0], [0.0, 0.0, 0.0], 0.3, 1.3) ≈ 14 * exp(0.3)^-2 * 1.3
+    @test STEP_CALLS[] == 1
+    # The value and both slopes are in the range, and `sum(y) * c`, the adjoint of `b * b`, is not.
+    @test slopes(prepare(steps_times_twice; simplify = false), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
+    @test_broken slopes(prepare(steps_times_twice), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
 end
 
 # `==` takes `1` for `1.0` in two pieces of source, and `g` does not.
