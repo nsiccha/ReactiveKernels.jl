@@ -257,6 +257,7 @@ using .ComparisonSourceAttestation
         root, mnist_pin["current"]["git_blob"])
     mnist_current = read(joinpath(root, mnist_pin["path"]), String)
     for edit in ("@recipe W::" => "W::", "vcat(vec(W), b)" => "vcat(b, vec(W))",
+                 "W::AbstractMatrix{Float64}" => "W::Matrix{Float64}",
                  "    feature_count::" => "    @recipe feature_count::")
         changed = replace(mnist_current, edit; count = 1)
         @test changed != mnist_current

@@ -22,7 +22,7 @@ const EIGHT_SCHOOLS_MODEL_SOURCE_CURRENT_DELTA =
 const MNIST_COMPARATOR_SOURCE_CURRENT_DELTA =
     "additive two-model native/bound/nonallocating matrix; published Turing/manual AD baselines unchanged; documentation markers plus terminal definition-only include guard"
 const MNIST_MODEL_SOURCE_CURRENT_DELTA =
-    "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe."
+    "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe, and W as an AbstractMatrix, since the packed producer hands on a reshaped view."
 const SUM_TO_ZERO_MODEL_SOURCE_CURRENT_DELTA =
     "The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
 const EIGHT_SCHOOLS_RECORDED_TO_CURRENT_MODEL_SOURCE_DELTA =
@@ -307,17 +307,24 @@ function eight_schools_model_source_matches_recorded_current(current, recorded)
     transformed == recorded
 end
 
-# The two MNIST kernels have identical packed/structured coefficient edges.
+# The two MNIST kernels have identical packed/structured coefficient edges. The
+# published source declared `W::Matrix{Float64}` when a declared input was not
+# checked yet, so it ran on the same reshaped view.
 function _mnist_before_recipes(current)
+    current = _replace_exactly(_normalized_text(current),
+        "              W::AbstractMatrix{Float64}, b::Vector{Float64},\n",
+        "              W::Matrix{Float64}, b::Vector{Float64},\n", 2)
+    current === nothing && return nothing
     block = """
-        @recipe W::Matrix{Float64} =
+        @recipe W::AbstractMatrix{Float64} =
             reshape(view(unconstrained, 1:(nonreference * feature_count)),
                     nonreference, feature_count)
         @recipe b::Vector{Float64} =
             unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
         @recipe unconstrained::Vector{Float64} = vcat(vec(W), b)
     """
-    _replace_exactly(_normalized_text(current), block, replace(block, "@recipe " => ""), 2)
+    published = replace(block, "@recipe " => "", "W::AbstractMatrix" => "W::Matrix")
+    _replace_exactly(current, block, published, 2)
 end
 
 function mnist_model_source_preserves_published_authority(current, published)

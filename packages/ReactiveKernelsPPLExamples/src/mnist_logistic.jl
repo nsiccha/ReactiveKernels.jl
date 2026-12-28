@@ -40,7 +40,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     normal, categorical_logit
 
 @kernel model(unconstrained::Vector{Float64},
-              W::Matrix{Float64}, b::Vector{Float64},
+              W::AbstractMatrix{Float64}, b::Vector{Float64},
               X::Matrix{Float64}, y::Vector{Int}, num_classes::Int) = begin
     # Bidirectional packed <-> structured coefficients (two producers for the
     # same ports, matching the distribution objects' HAVE-authority policy). A
@@ -48,7 +48,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     # query starts from (W, b). Supplying both cuts both recipes.
     feature_count::Int = size(X, 2)
     nonreference::Int = num_classes - 1
-    @recipe W::Matrix{Float64} =
+    @recipe W::AbstractMatrix{Float64} =
         reshape(view(unconstrained, 1:(nonreference * feature_count)),
                 nonreference, feature_count)
     @recipe b::Vector{Float64} =
@@ -173,13 +173,13 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     normal, categorical_logit_ref
 
 @kernel model(unconstrained::Vector{Float64},
-              W::Matrix{Float64}, b::Vector{Float64},
+              W::AbstractMatrix{Float64}, b::Vector{Float64},
               X::Matrix{Float64}, y::Vector{Int}, num_classes::Int) = begin
     # Bidirectional packed <-> structured coefficients, exactly as in the
     # idiomatic MNIST model.
     feature_count::Int = size(X, 2)
     nonreference::Int = num_classes - 1
-    @recipe W::Matrix{Float64} =
+    @recipe W::AbstractMatrix{Float64} =
         reshape(view(unconstrained, 1:(nonreference * feature_count)),
                 nonreference, feature_count)
     @recipe b::Vector{Float64} =
