@@ -94,6 +94,20 @@ scanned(rows, asked) = Int[findfirst(==(row), rows) for row in asked]
         @test ReactiveKernels._cell_union_rows(rows, reverse(rows)) == unique([rows; reverse(rows)])
         @test ReactiveKernels._cell_union_rows(rows, 7) == unique([rows; 7])
     end
+    # Rows at both ends of `Int`, in a table and in sorted order.
+    for rows in (collect(typemax(Int):-1:typemax(Int)-16), collect(typemin(Int)+16:-1:typemin(Int)),
+                 [typemax(Int); collect(1:16); typemin(Int)])
+        asked = [rows[1], rows[end], rows[2]]
+        @test ReactiveKernels._cell_row_positions(rows, asked, identity, false) == [1, length(rows), 2]
+        @test_throws BoundsError ReactiveKernels._cell_row_positions(rows, [rows[1], 0], identity, false)
+        @test ReactiveKernels._cell_union_rows(rows, copy(rows)) == rows
+    end
+    # Of equal rows the first is found, close together and far apart.
+    for step in (1, 1_000)
+        rows = step .* [9; collect(16:-1:1); 9; 16]
+        @test ReactiveKernels._cell_row_positions(rows, step .* [9, 16, 1], identity, false) == [1, 2, 17]
+        @test ReactiveKernels._cell_union_rows(rows, copy(rows)) == unique(rows)
+    end
     # The rows asked for that exist, in a new vector.
     asked = [2, 5, 9]
     @test ReactiveKernels._cell_capture_rows((Base.OneTo(9),), asked) == asked

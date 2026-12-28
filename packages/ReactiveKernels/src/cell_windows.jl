@@ -209,7 +209,8 @@ end
     Int[_cell_ordered_position(rows, order, ordered, row, at) + offset for row in asked]
 end
 @inline function _cell_table_position(rows, low, table, row, at::F) where {F}
-    k = low <= row < low + length(table) ? @inbounds(table[row - low + 1]) : 0
+    # The last row, and not the one after it: that one is no `Int` where rows end at `typemax(Int)`.
+    k = low <= row <= low + (length(table) - 1) ? @inbounds(table[row - low + 1]) : 0
     k == 0 && throw(BoundsError(rows, at(row)))
     k
 end
@@ -225,7 +226,6 @@ end
 # constant positions and the active data meeting in one loop.
 @inline function _cell_local_rows(w::_CellWindow{<:Any,<:Any,<:Any,Nothing},
                                   I::AbstractVector{<:Integer}, at)
-    positions = Vector{Int}(undef, length(I))
     # A partition often holds one contiguous block. Decide that once for the
     # gather: repeating the span proof inside every row lookup also repeats
     # its control flow in the ordinary reverse pass.
@@ -233,6 +233,7 @@ end
         lo, hi = first(w.rows), last(w.rows)
         if hi - lo == length(w.rows) - 1
             offset = firstindex(w.data, 1) - lo
+            positions = Vector{Int}(undef, length(I))
             for (k, i) in enumerate(I)
                 lo <= i <= hi || throw(BoundsError(w.rows, at))
                 positions[k] = Int(i) + offset
@@ -242,6 +243,7 @@ end
     end
     w.rows isa Vector{Int} &&
         return _cell_row_positions(w.rows, I, Returns(at), w.sorted, firstindex(w.data, 1) - 1)
+    positions = Vector{Int}(undef, length(I))
     for (k, i) in enumerate(I)
         positions[k] = _cell_local_row(w, i, at)
     end
