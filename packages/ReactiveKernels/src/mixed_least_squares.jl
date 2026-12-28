@@ -554,3 +554,15 @@ function _ls_rss_mixed(s::_LSMixedBlockStatistics, sources::Tuple, shared::Tuple
     end
     total
 end
+
+# The proof of an exact fit (`_ls_with_proof`) is kept with the shared statistics.
+const _LSMixedFit = Union{_LSMixedStatistics,_LSMixedBlockStatistics}
+_ls_proven(s::_LSMixedFit) = s.shared.exact
+_ls_meets_columns(s::_LSMixedStatistics) = s.usable && _ls_meets_columns(s.shared) && all(iszero, s.lo)
+_ls_meets_columns(s::_LSMixedBlockStatistics) = s.usable && _ls_meets_columns(s.shared) &&
+    all(iszero, s.grouped.lo) && isempty(s.grouped.rowgroups)
+_ls_with_proof(s::_LSMixedStatistics) = _LSMixedStatistics(_ls_with_proof(s.shared), s.groups,
+    s.min_group, s.max_group, s.consecutive, s.norms, s.cross, s.folded, s.projected, s.hi, s.lo,
+    s.rows, s.usable)
+_ls_with_proof(s::_LSMixedBlockStatistics) =
+    _LSMixedBlockStatistics(s.grouped, _ls_with_proof(s.shared), s.cross, s.rows, s.usable)

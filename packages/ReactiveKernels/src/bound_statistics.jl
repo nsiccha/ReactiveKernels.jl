@@ -177,7 +177,8 @@ of their inverse squared scales) and the weighted mean response
 `rowhi[j] + rowlo[j]`. `first_group` and `last_group` bound every index value
 read, of blocks and rows (`last_group < first_group` when none is). `rss0` is
 the minimum residual sum of squares over every block and row, `rows` the bound
-row count.
+row count. `exact` says that the solution meets every row of the author's own
+numbers in exact arithmetic (`_ls_proven`).
 """
 struct _LSStatistics
     k::Int
@@ -198,6 +199,7 @@ struct _LSStatistics
     rss0::Float64
     rows::Int
     usable::Bool
+    exact::Bool
 end
 
 # Statistics without kept rows: one dense block (`groups` empty) or factored
@@ -217,7 +219,7 @@ function _LSStatistics(k::Int, blocks::Int, factor::Array{Float64,3}, perm::Matr
     read = isempty(rowgroups) ? groups : vcat(groups, rowgroups)
     first_group, last_group = isempty(read) ? (1, 0) : extrema(read)
     _LSStatistics(k, blocks, factor, perm, hi, lo, groups, consecutive, first_group,
-                  last_group, rowgroups, rowcoef, rowweight, rowhi, rowlo, rss0, rows, usable)
+                  last_group, rowgroups, rowcoef, rowweight, rowhi, rowlo, rss0, rows, usable, false)
 end
 
 function _ls_unusable(k::Int, blocks::Int, groups::Vector{Int}, rows::Int)
@@ -1056,9 +1058,13 @@ function _ls_bind_product(X, response, n)
     # Probing and applying an operator can round differently. Limit the
     # amplification of those differences in the fitted coefficients.
     fit = _ls_dense_fit(A, b, nothing, 1e-3)
-    isfinite(fit.rss0) && all(isfinite, fit.hi) && all(isfinite, fit.lo) ?
-        fit : _ls_unusable_fit(_LSStatistics, n)
+    isfinite(fit.rss0) && all(isfinite, fit.hi) && all(isfinite, fit.lo) ||
+        return _ls_unusable_fit(_LSStatistics, n)
+    _ls_probes_exact(X) && _ls_meets_columns(fit) ? _ls_with_proof(fit) : fit
 end
+# Whether the product of `X` with a unit vector is that column of `X`, unrounded.
+# An operator's own product can round, so its columns are not the author's numbers.
+_ls_probes_exact(X) = false
 
 _ls_index_data(x::AbstractVector{<:Integer}, n) =
     !(eltype(x) <: Bool) && length(x) == n && firstindex(x) == 1
@@ -1075,6 +1081,79 @@ _ls_product_coefficient(x::Tuple) = first(x) === :data ||
 _ls_has_live_product(tree) = false
 _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     any(_ls_has_live_product, Base.tail(tree))
+
+# --- data met exactly --------------------------------------------------------
+#
+# A usable fit with `rss0 == 0` whose solution has no low part met every row of
+# its columns in exact arithmetic (`_ls_exact_solution`, `_ls_mixed_settled`; any
+# other has a positive floor of its error, `_ls_centred`). It met the author's
+# rows where its columns and response are the author's numbers. Those can have
+# been rounded: `x .- m`, `y .- offset`, an `Int` above 2^53. Rows that a group
+# keeps are read in rounded arithmetic and prove nothing.
+_ls_proven(s::_LSStatistics) = s.exact
+_ls_meets_columns(s::_LSStatistics) = s.usable && iszero(s.rss0) && all(iszero, s.lo) &&
+    isempty(s.rowgroups)
+_ls_with_proof(s::_LSStatistics) = _LSStatistics(s.k, s.blocks, s.factor, s.perm, s.hi, s.lo,
+    s.groups, s.consecutive, s.first_group, s.last_group, s.rowgroups, s.rowcoef, s.rowweight,
+    s.rowhi, s.rowlo, s.rss0, s.rows, s.usable, true)
+
+# The author's numbers as exact fractions; `nothing` for one that is none.
+const _LS_FRACTION = Union{Base.IEEEFloat,BigFloat,Bool,Base.BitInteger,BigInt,
+                           Rational{<:Union{Base.BitInteger,BigInt}}}
+_ls_fraction(x::_LS_FRACTION) = isfinite(x) ? Rational{BigInt}(x) : nothing
+_ls_fraction(x) = nothing
+_ls_fraction(f, xs...) =
+    any(isnothing, xs) || f === (/) && iszero(last(xs)) ? nothing : f(xs...)
+_ls_fraction_expr(x::Real) = :(_ls_fraction($x))
+function _ls_fraction_expr(x::Tuple)
+    op, args = first(x), Base.tail(x)
+    op === :data && return :(_ls_fraction(_ls_at(data[$(only(args))], i)))
+    op === :live_product && (op = :*)
+    parts = Any[_ls_fraction_expr(arg) for arg in args]
+    op in (:+, :-, :*, :/) && !any(isnothing, parts) || return nothing      # a root
+    Expr(:call, :_ls_fraction, GlobalRef(Base, op), parts...)
+end
+# Numbers that `Float64` holds, whatever their values.
+_ls_float64_holds(T) = T <: Union{Base.IEEEFloat,Bool,Int8,Int16,Int32,UInt8,UInt16,UInt32}
+# Whether the type of the data alone shows that no entry of a column was rounded:
+# 1, bound data or the design, up to the sign.
+_ls_is_sign(c) = c isa Real && abs(c) == 1
+function _ls_unrounded(c, D, X)
+    X === Nothing || return _ls_is_sign(c) && _ls_float64_holds(eltype(X))
+    c isa Tuple || return _ls_is_sign(c)
+    first(c) === :data && return _ls_float64_holds(eltype(D.parameters[c[2]]))
+    first(c) === :* && length(c) == 3 && (_ls_is_sign(c[2]) && _ls_unrounded(c[3], D, X) ||
+                                          _ls_is_sign(c[3]) && _ls_unrounded(c[2], D, X))
+end
+# Whether each entry of `column` is the author's coefficient `C`, times the
+# entry of the design `X` where there is one.
+@generated function _ls_column_exact(::Val{C}, data, X, column) where {C}
+    _ls_unrounded(C, data, X) && return true
+    value = _ls_fraction_expr(C)
+    value === nothing && return false
+    X === Nothing || (value = :(_ls_fraction(*, $value, _ls_fraction(X[i, j]))))
+    quote
+        for j in axes(column, 2), i in axes(column, 1)
+            exact = $value
+            exact !== nothing && exact == _ls_fraction(column[i, j]) || return false
+        end
+        true
+    end
+end
+# Whether each entry of `b` is the author's response less its offsets.
+@generated function _ls_response_exact(::Val{offsets}, response, data, b) where {offsets}
+    isempty(offsets) && _ls_float64_holds(eltype(response)) && return true
+    parts = Any[_ls_fraction_expr(c) for c in offsets]
+    any(isnothing, parts) && return false
+    value = foldl((a, x) -> :(_ls_fraction(-, $a, $x)), parts; init = :(_ls_fraction(response[i])))
+    quote
+        for i in eachindex(b)
+            exact = $value
+            exact !== nothing && exact == _ls_fraction(b[i]) || return false
+        end
+        true
+    end
+end
 
 # Generated from `S`, so each data read is concretely typed.
 @generated function _ls_bind(::Val{S}, response, data::Tuple, scales = nothing) where {S}
@@ -1123,6 +1202,11 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     else
         :(_ls_statistics_dense(_ls_columns(n, $(columns...)), b, scales))
     end
+    proof = Any[:(_ls_response_exact(Val($(QuoteNode(offsets))), response, data, b) || return fit)]
+    for ((c, _, m), column) in _zip(terms, columns)
+        X = m == 0 ? nothing : :(data[$m])
+        push!(proof, :(_ls_column_exact(Val($(QuoteNode(c))), data, $X, $column) || return fit))
+    end
     quote
         n = response isa AbstractVector ? length(response) : 0
         response isa AbstractVector{<:Real} && firstindex(response) == 1 ||
@@ -1130,7 +1214,10 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
         $(designs...)
         b = Vector{Float64}(response)
         $(body...)
-        $result
+        fit = $result
+        scales === nothing && _ls_meets_columns(fit) || return fit
+        $(proof...)
+        _ls_with_proof(fit)
     end
 end
 
@@ -2077,11 +2164,48 @@ function _ls_class_residual(p::Plan, residual::Vector{Recipe})
     for region in regions
         append!(out, residual[start:first(region)-1])
         push!(out, _ls_region_recipe(p, residual, region, fresh))
-        fresh -= 1
+        fresh -= 1 + length(region)
         start = last(region) + 1
     end
     append!(out, residual[start:end])
     out
+end
+
+# `residual` with the parts of each plate of a region that reads a kept fit next
+# to each other: the recipes only its location needs, that location, the plate
+# and its total. And where those parts are, one range per plate. Regions overlap
+# where the locations of several plates are computed in front of the first plate.
+# Nothing else reads a part before the plate is done, so each can move there.
+function _ls_region_parts(p::Plan, residual::Vector{Recipe}, region::UnitRange{Int})
+    g = p.graph
+    parts = Dict{Int,Vector{Recipe}}()      # a plate's id => its parts
+    owner = Dict{Int,Int}()                 # a part's id => that plate's
+    for r in residual[region]
+        r.op isa _LSLocationCall || continue
+        output = canon_id(g, only(r.outputs).id)
+        plate = residual[findfirst(q -> q.op isa _AuthoredPlateOp &&
+            any(v -> canon_id(g, v.id) == output, q.inputs), residual)::Int]
+        total = _authored_plate_sum_recipe(p, plate)::Recipe
+        get!(parts, plate.id, Recipe[])
+        for id in (_ls_drop(r.op)..., r.id, plate.id, total.id)
+            owner[id] = plate.id
+        end
+    end
+    length(parts) > 1 || return residual, UnitRange{Int}[]
+    for r in residual[region]
+        haskey(owner, r.id) && push!(parts[owner[r.id]], r)
+    end
+    ordered, ranges = residual[1:first(region)-1], UnitRange{Int}[]
+    for r in residual[region]
+        at = get(owner, r.id, nothing)
+        if at === nothing
+            push!(ordered, r)
+        elseif at == r.id
+            push!(ranges, length(ordered)+1:length(ordered)+length(parts[at]))
+            append!(ordered, parts[at])
+        end
+    end
+    append!(ordered, residual[last(region)+1:end]), ranges
 end
 
 function _ls_region_recipe(p::Plan, residual::Vector{Recipe}, region::UnitRange{Int}, id::Int)
@@ -2090,8 +2214,20 @@ function _ls_region_recipe(p::Plan, residual::Vector{Recipe}, region::UnitRange{
     # One this region encloses is dropped: its plate keeps its rows in both arms.
     selected = Recipe[r for r in residual[region] if !(r.op isa _LSPendingStatistics)]
     locations = Recipe[r for r in selected if r.op isa _LSLocationCall]
-    fast = _ls_select_residual(g, selected, true)
     literal = _ls_select_residual(g, selected, false)
+    # With several plates each is a region of its own inside the statistics' arm:
+    # one that cannot use its sum in a call runs its own rows, and the others keep
+    # their sums. The literal arm keeps the author's order of evaluation.
+    ordered, parts = _ls_region_parts(p, residual, region)
+    fast = if isempty(parts)
+        _ls_select_residual(g, selected, true)
+    else
+        inner = Dict(first(part) => _ls_region_recipe(p, ordered, part, id - k)
+                     for (k, part) in enumerate(parts))
+        Recipe[get(inner, i, ordered[i]) for i in region
+               if !(ordered[i].op isa _LSPendingStatistics) &&
+                  (haskey(inner, i) || !any(part -> i in part, parts))]
+    end
     produced = _output_ids(g, selected)
     have = unique(v -> canon_id(g, v.id), Value[v for r in selected for v in r.inputs
                                                if !(canon_id(g, v.id) in produced)])
@@ -2378,24 +2514,40 @@ _ls_row_loop(ex::Expr) = ex.head === :for ?
         _index_run_call(ex.args[1].args[2], GlobalRef(@__MODULE__, :_plate_cells), 1) :
     _index_run_simd_plate(ex) !== nothing
 
+# Whether a call may use its kept sum. A sum of 0, or one too small for its
+# squares to be right, says nothing by itself. It counts where binding proved
+# that the coefficients of the centre meet every row of the author's numbers
+# (`_ls_proven`) and the factor is no larger than this limit. All that such a sum
+# can stand for is then below `count * 2^-509`, and a derivative of the factor has
+# room to be finite. The rows as written can be farther from the exact value:
+# `X * q` with the columns `[z 1 x]` adds `(z + 1) - x`, which loses a small `z`.
+const _LS_PROVEN_FACTOR = 2.0^512
+@inline _ls_sum_usable(x, partial::T, count, term::T, factor::T) where {T<:AbstractFloat} =
+    _plate_square_sum_usable(partial, count, term, factor) ||
+    _ls_proven(x.stats) && isfinite(partial) && abs(factor) <= _LS_PROVEN_FACTOR
+@inline _ls_sum_usable(x, partial, count, term, factor) = false
+
 # A region (`_ls_region_program`) whose statistics' arm can refuse its sum in a
 # call: a factor of the sum is no normal number, the sum is 0 or below the range
-# of a square, or the total is not finite. The plate then ran its own loop over
-# rows formed from the fit's terms, which adds in another order than the author.
-# With data met exactly, `t * z + (q + r * x)` lost a small `t * z` as
-# `(t * z + q) + r * x`. Such a loop sets a flag instead, and the row arm, which
-# computes the authored location, answers the call:
+# of a square (`_ls_sum_usable`), or the total is not finite. A loop over rows formed
+# from the fit's terms would add in another order than the author:
+# `t * z + (q + r * x)` loses a small `t * z` as `(t * z + q) + r * x`. Such a
+# loop sets a flag instead, and the row arm, which computes the authored
+# location, answers the call:
 #
 #     refused = false
 #     if eligible; <up to the plate>; else; refused = true; end
-#     if !refused; <up to the next plate>; end        # overlapping regions
+#     if !refused; <up to the next such loop>; end
 #     if refused; <row arm>; else; <the rest>; end
 #
 # Nothing that follows a refused plate runs before the row arm does. The row arm
 # computes again what the region holds in front of the plate; the recipes of a
-# stateless plan are pure.
+# stateless plan are pure. Of several plates in one region each is a region of its
+# own (`_ls_region_parts`), so one that refuses leaves the others their sums.
 function _ls_refusable(ex::Expr, locations, root)
     eligible, statistics, rows = ex.args
+    inner = _ls_refusable_regions(statistics, locations, root)
+    inner === statistics || return Expr(:if, eligible, inner, rows)
     own = nothing
     _index_run_visit(statistics) do s
         own === nothing && s.head === :(=) && s.args[1] isa Symbol && s.args[1] in locations &&
@@ -2424,6 +2576,11 @@ function _ls_refusable(ex::Expr, locations, root)
         Expr(:if, eligible, Expr(:block, first(steps)...), Expr(:block, refuse)),
         (unless(statements) for statements in steps[2:end-1])...,
         Expr(:if, refused, rows, Expr(:block, last(steps)...))])
+end
+
+_ls_refusable_regions(body, locations, root) = _index_run_replace(body) do ex
+    ex.head === :if && length(ex.args) == 3 && _is_ls_arm_block(ex.args[3]) ?
+        _ls_refusable(ex, locations, root) : ex
 end
 
 function _lower_bound_statistics_native(body::Expr, ops)
@@ -2462,13 +2619,16 @@ function _lower_bound_statistics_native(body::Expr, ops)
         args[at] = Expr(:block,
             Expr(:(=), term, Expr(:call, GlobalRef(@__MODULE__, :_ls_rss), operand)),
             Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term)))
+        for k in at+1:length(args)
+            args[k] = _index_run_replace(args[k]) do s
+                _index_run_call(s, GlobalRef(@__MODULE__, :_plate_square_sum_usable), 4) ?
+                    Expr(:call, GlobalRef(@__MODULE__, :_ls_sum_usable), operand, s.args[2:end]...) : s
+            end
+        end
         Expr(:if, ex.args[1], Expr(:block, args...))
     end
     locations = keys(responses)
-    body = _index_run_replace(body) do ex
-        ex.head === :if && length(ex.args) == 3 && _is_ls_arm_block(ex.args[3]) ?
-            _ls_refusable(ex, locations, root) : ex
-    end
+    body = _ls_refusable_regions(body, locations, root)
     _ls_reads_rows(body, locations, root; functions = false) &&
         error("internal: a loop over the rows of a kept least-squares fit is left")
     body

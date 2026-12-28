@@ -36,10 +36,13 @@ are recorded in the git history only.
   - A fit with a matrix and groups is corrected from the original rows where its residual is small
     beside the terms, for example for responses around 1e8. Its values can then change in the last
     digits.
-  - A call that cannot use the kept sum now adds up the rows as the kernel writes them. That is the case
-    where the sum is exactly 0, and at scales whose square is no normal number. Before, it added up
-    rows formed from the fit's terms, and their order of addition differs: `(t + a) + b` for
-    `t + (a + b)` can lose a small `t`.
+  - A kept sum of exactly 0 counts where binding has proven it: some coefficients meet every row of the
+    data exactly, offsets and computed columns included. The rows themselves can round there. For `X * q`
+    with `X = [z ones(n) x]`, a tiny `z` is lost in `(z + 1) - x`.
+  - Any other call that cannot use its kept sum now adds up the rows as the kernel writes them, for
+    example at scales whose square is no normal number. Before, a kernel with `X * q`, groups or both
+    added up rows formed from the fit's terms, and their order of addition differs: `(t + a) + b` for
+    `t + (a + b)`. With several plates over such means, each decides by itself.
   - Binding such a fit takes one more pass over the rows.
 
 ## 0.2.417

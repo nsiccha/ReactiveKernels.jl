@@ -5,10 +5,10 @@
 # is the density of the stored inputs in 1200 bits, not the authored rows:
 # beside an exact fit the rows' own rounding can be the larger error.
 module ExactFitStatisticsTests
-using ReactiveKernels, LinearAlgebra, Test
+using ReactiveKernels, LinearAlgebra, SparseArrays, Test
 using DifferentiationInterface: AutoEnzyme
-import Enzyme
-using ReactiveKernels: prepare, prepare_ad, ad_value_and_gradient!
+import Enzyme, MutatingFunctions
+using ReactiveKernels: prepare, prepare_ad, prepare_nonallocating, ad_value_and_gradient!
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const RK = ReactiveKernels
 const V, M = Vector{Float64}, Matrix{Float64}
@@ -291,10 +291,11 @@ const backend = AutoEnzyme(; mode = Enzyme.Reverse)
     end
 end
 
-# Data met exactly give a kept sum of exactly 0, which a call does not use: it can also be a
-# sum below the range of a square. Such a call adds up the rows as the kernel writes them. In
-# `t * z + (q + r * x)` the brackets carry the value: `(2^-60 + 1) - 1` is 0. Before, the call
-# added up rows formed from the fit's terms, in their order.
+# Data met exactly give a kept sum of exactly 0. A call uses it where binding proved that the
+# coefficients of the centre meet every row of the stored inputs. The authored rows can round
+# there: `(z + 1) - x` loses a `z` of 2^-60. Any other call that cannot use its sum adds up the
+# rows as the kernel writes them. It once added up rows formed from the fit's terms, in their
+# order, which loses that `z` where `z + (1 - x)` keeps it.
 @kernel exact_brackets(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
     mu = t[g] .* z .+ (q[g] .+ r[g] .* x)
     cells = plate(y, mu, s) do y, m, s
@@ -302,16 +303,34 @@ end
     end
     total::Float64 = sum(cells)
 end
-# Both means in front of both plates: one region, whose second plate must not run after the
-# first one is refused.
-@kernel exact_two(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
-    mu = t[g] .* z .+ (q[g] .+ r[g] .* x)
-    nu = q[g] .+ r[g] .* x
+@kernel exact_from_left(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
+    mu = (t[g] .* z .+ q[g]) .+ r[g] .* x
     cells = plate(y, mu, s) do y, m, s
         normal(m, s).logpdf(y)
     end
-    others = plate(x, nu, s) do y, m, s
-        normal(m, 1.0 + s).logpdf(y)
+    total::Float64 = sum(cells)
+end
+# Both means in front of both plates: one region.
+@kernel exact_two(t::V, q::V, r::V, s::Float64, u::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
+    mu = t[g] .* z .+ (q[g] .+ r[g] .* x)
+    nu = (q[g] .+ r[g] .* x) .+ t[g] .* z
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    others = plate(y, nu, u) do y, m, u
+        normal(m, u).logpdf(y)
+    end
+    total::Float64 = sum(cells) + sum(others)
+end
+# The rows of `nu` lose a small `z`, those of `mu` do not.
+@kernel exact_two_orders(t::V, q::V, r::V, s::Float64, u::Float64, y::V, x::V, z::V, g::Vector{Int}) = begin
+    mu = (q[g] .+ r[g] .* x) .+ t[g] .* z
+    nu = (t[g] .* z .+ q[g]) .+ r[g] .* x
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    others = plate(y, nu, u) do y, m, u
+        normal(m, u).logpdf(y)
     end
     total::Float64 = sum(cells) + sum(others)
 end
@@ -330,55 +349,183 @@ end
     end
     total::Float64 = sum(cells)
 end
-collapsed(k) = occursin("_ls_rss", string(code_expr(k)))
-@testset "a kept sum of 0 gives the call to the rows as written" begin
-    g4 = mod1.(1:N, 4)
+@kernel exact_offset(t::V, q::V, r::V, s::Float64, y::V, x::V, z::V, o::V, g::Vector{Int}) = begin
+    mu = ((t[g] .* z .+ q[g]) .+ r[g] .* x) .+ o
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel exact_level_offset(q::V, s::Float64, y::V, o::V, g::Vector{Int}) = begin
+    mu = q[g] .+ o
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel exact_design(q::V, s::Float64, y::V, X) = begin
+    mu = X * q
+    cells = plate(y, mu, s) do y, m, s
+        normal(m, s).logpdf(y)
+    end
+    total::Float64 = sum(cells)
+end
+# A design known by its products alone.
+struct ExactOperator <: AbstractMatrix{Float64}
+    X::M
+end
+Base.size(A::ExactOperator) = size(A.X)
+Base.getindex(::ExactOperator, ::Int, ::Int) = error("entrywise read of an operator")
+Base.:*(A::ExactOperator, v::V) = A.X * v
+LinearAlgebra.mul!(out::V, A::ExactOperator, v::V) = mul!(out, A.X, v)
+RK.bound_design_product!(out::V, A::ExactOperator, v::V) = mul!(out, A.X, v)
+
+kept_fits(k) = filter(c -> c isa Union{RK._LSStatistics,RK._LSMixedStatistics,RK._LSMixedBlockStatistics},
+                      collect(Any, k.constants))
+function value_and_slopes(k, live, scales...)
+    copies, shadows = map(copy, live), map(zero, live)
+    result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k), Enzyme.Active,
+        map(Enzyme.Duplicated, copies, shadows)..., map(Enzyme.Active, scales)...)
+    result[2], shadows, result[1][length(live)+1:end]
+end
+@testset "kept sums of 0, and rows as written" begin
+    labels = [7, 2, 11, 5]                  # neither sorted nor consecutive
+    g4 = labels[mod1.(1:N, 4)]
     x5 = Float64.(mod1.(cld.(1:N, 4), 5))
     tiny = 2.0^-60 .* (x5 .== 1) .+ (x5 .== 2)
     y = tiny .+ (1 .- x5)
-    ones4, one1 = ones(4), ones(1)
-    exact(i, t = one1[1], q = ones4, r = -ones4) =
-        big(t) * tiny[i] + big(q[g4[i]]) + big(r[g4[i]]) * x5[i]
-    fit = RK._ls_statistics_grouped(g4, (tiny, ones(N), x5), y)
-    @test fit.usable && fit.blocks == 4 && isempty(fit.rowgroups)
-    @test RK._ls_rss_grouped(fit, (ones4, ones4, -ones4)) == 0
-    scales = (0.7, 2.0^-60, 1e-30, 1e-160)
-    @testset "$(name)" for (name, kernel, t, data, other) in (
-            ("one plate", exact_brackets, ones4, (; z = tiny), false),
-            ("two plates", exact_two, ones4, (; z = tiny), true),
-            ("a branch all rows share", exact_branch, ones4, (; z = tiny), false),
-            ("a matrix beside the groups", exact_shared_brackets, one1, (; X = reshape(tiny, :, 1)), false))
-        bound = (; y, x = x5, data..., g = g4)
+    o11, o1 = ones(11), ones(1)
+    live, live4 = (o11, o11, -o11), [1.0, 1.0, -1.0, 0.0]
+    exact(i, q = o11) = big(tiny[i]) + big(q[g4[i]]) - big(x5[i])
+    grouped = (; x = x5, z = tiny, g = g4)
+    X3 = [tiny ones(N) x5]
+    # `loses`: the authored rows lose `tiny`, so only the kept sum is right.
+    @testset "$(name)" for (name, kernel, live, data, loses) in (
+            ("in brackets", exact_brackets, live, grouped, false),
+            ("from the left", exact_from_left, live, grouped, true),
+            ("a matrix", exact_matrix, ([1.0, 1.0, -1.0],), (; X = X3), true),
+            ("a sparse matrix", exact_design, ([1.0, 1.0, -1.0],), (; X = sparse(X3)), true),
+            ("a branch all rows share", exact_branch, live, grouped, false),
+            ("a matrix beside the groups", exact_shared_brackets, (o1, o11, -o11),
+                (; x = x5, X = reshape(tiny, :, 1), g = g4), false),
+            ("an offset", exact_offset, live, (; grouped..., o = zeros(N)), true))
+        bound = (; y, data...)
         f = prepare(kernel; bound)
         rows = prepare(kernel; bound, bound_statistics = false)
-        @test collapsed(f)
-        for s in scales
-            right = reference(exact, y, s) + (other ? reference(i -> 1 - big(x5[i]), x5, 1.0 + s) : 0.0)
-            value = f(t, ones4, -ones4, s)
-            @test error_of(value, right) <= 1e-11
-            @test value ≈ rows(t, ones4, -ones4, s) rtol = 1e-12
+        @test RK._ls_proven(only(kept_fits(f)))
+        for s in (0.7, 2.0^-60, 1e-30)
+            @test error_of(f(live..., s), reference(exact, y, s)) <= 1e-11
+            loses && s < 1e-10 && @test error_of(rows(live..., s), reference(exact, y, s)) > 1e-4
         end
-        kernel === exact_branch && @test f(t, ones4, -ones4, -1.0) == -Inf
+        # Above the limit of the factor, and where the factor is no `Float64`.
+        for s in (1e-100, 1e-160)
+            @test f(live..., s) ≈ rows(live..., s) rtol = 1e-12
+            loses || @test error_of(f(live..., s), reference(exact, y, s)) <= 1e-11
+        end
+        kernel === exact_branch && @test f(live..., -1.0) == -Inf
     end
-    @testset "slopes, $(name)" for (name, kernel) in (("one plate", exact_brackets), ("a branch", exact_branch))
-        f = prepare(kernel; bound = (; y, x = x5, z = tiny, g = g4))
+    # Beside the centre the squares can be too small for `Float64`: one step, signed zeros,
+    # a square below the range, one in its subnormal part and one inside it.
+    @testset "beside the centre" begin
+        X = [X3 Float64.(g4)]
+        f = prepare(exact_matrix; bound = (; y, X))
+        fit = only(kept_fits(f))
+        @test RK._ls_proven(fit) && fit.perm != [1 2 3 4]
+        for last in (0.0, -0.0, nextfloat(0.0), -nextfloat(0.0), 1e-170, 1e-157, 1e-155, 1e-140)
+            q = [1.0, 1.0, -1.0, last]
+            right = reference(i -> exact(i) + big(last) * g4[i], y, 1e-30)
+            value, (slopes,), (ds,) = value_and_slopes(f, (q,), 1e-30)
+            @test error_of(value, right) <= 1e-11
+            @test ds ≈ -N / 1e-30 rtol = 1e-11
+            # One step from 0 has a single digit, and so has its product with the triangle.
+            @test slopes[4] ≈ -Float64(sum(big(last) * g4[i]^2 for i in 1:N) / big(1e-30)^2) rtol =
+                abs(last) < floatmin() ? 1e-2 : 1e-11
+        end
+    end
+    @testset "two plates" begin
+        bound = (; y, grouped...)
+        f = prepare(exact_two; bound)
+        rows = prepare(exact_two; bound, bound_statistics = false)
+        for (s, u) in ((0.7, 0.7), (0.7, 1e-160), (1e-160, 0.7), (1e-160, 1e-160), (1e-30, 2.0^-60))
+            right = reference(exact, y, s) + reference(exact, y, u)
+            @test error_of(f(live..., s, u), right) <= 1e-11
+            @test error_of(rows(live..., s, u), right) <= 1e-11
+            value, slopes, (ds, du) = value_and_slopes(f, live, s, u)
+            @test error_of(value, right) <= 1e-11
+            @test all(iszero, Iterators.flatten(slopes))
+            @test ds ≈ -N / s rtol = 1e-11
+            @test du ≈ -N / u rtol = 1e-11
+        end
+        # A plate that runs its rows leaves the other one its sum, in either order.
+        f = prepare(exact_two_orders; bound)
+        rows = prepare(exact_two_orders; bound, bound_statistics = false)
+        for (s, u) in ((1e-30, 1e-30), (1e-160, 1e-30))
+            right = reference(exact, y, s) + reference(exact, y, u)
+            @test error_of(f(live..., s, u), right) <= 1e-11
+            @test error_of(rows(live..., s, u), right) > 1e-4
+        end
+        @test f(live..., 1e-30, 1e-160) ≈ rows(live..., 1e-30, 1e-160) rtol = 1e-12
+        h = prepare_nonallocating(f, live..., 0.7, 0.7)
+        @test h(live..., 1e-160, 1e-30) == f(live..., 1e-160, 1e-30)
+    end
+    @testset "slopes, $(name)" for (name, kernel, data) in (("in brackets", exact_brackets, (;)),
+            ("from the left", exact_from_left, (;)), ("an offset", exact_offset, (; o = zeros(N))))
+        f = prepare(kernel; bound = (; y, grouped..., data...))
         for s in (0.7, 2.0^-60, 1e-30), step in (0.0, eps())
-            q = [1.0, 1.0 + step, 1.0, 1.0]
-            live = (copy(ones4), q, -ones4)
-            shadows = map(zero, live)
-            result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f), Enzyme.Active,
-                map(Enzyme.Duplicated, live, shadows)..., Enzyme.Active(s))
-            @test error_of(result[2], reference(i -> exact(i, 1.0, q), y, s)) <= 1e-11
+            q = copy(o11); q[2] += step
+            value, slopes, (ds,) = value_and_slopes(f, (o11, q, -o11), s)
+            @test error_of(value, reference(i -> exact(i, q), y, s)) <= 1e-11
             setprecision(BigFloat, 1200) do
-                rest = [big(y[i]) - exact(i, 1.0, q) for i in 1:N]
-                for (slopes, column) in zip(shadows, (tiny, ones(N), x5)), j in 1:4
-                    right = sum(rest[i] * column[i] for i in 1:N if g4[i] == j) / big(s)^2
-                    @test abs(slopes[j] - right) <= 1e-11 * abs(right)
+                rest = [big(y[i]) - exact(i, q) for i in 1:N]
+                for (slope, column) in zip(slopes, (tiny, ones(N), x5)), j in 1:11
+                    right = sum((rest[i] * column[i] for i in 1:N if g4[i] == j); init = big(0.0)) / big(s)^2
+                    @test abs(slope[j] - right) <= 1e-11 * abs(right)
                 end
                 right = sum(abs2, rest) / big(s)^3 - N / big(s)
-                @test abs(result[1][4] - right) <= 1e-11 * abs(right)
+                @test abs(ds - right) <= 1e-11 * abs(right)
             end
         end
+    end
+    # A 0 without proof goes to the rows as written, also when the data change.
+    @testset "not proven" begin
+        # `y - o` rounds to -1, which `q = -1` meets exactly. The stored inputs leave 2^-63.
+        s, far, one_, meet = 2.0^-63, fill(2.0^-63, N), ones(N), fill(0.5, N)
+        cache = RK.PreparationCache()
+        kept(y) = RK.prepare!(cache, exact_level_offset; bound = (; y, o = one_, g = g4))
+        f, h, again = kept(meet), kept(far), kept(meet)
+        @test [RK._ls_proven(only(kept_fits(k))) for k in (f, h, again)] == [true, false, true]
+        @test iszero(only(kept_fits(h)).rss0)
+        for (k, y, q) in ((f, meet, -0.5), (h, far, -1.0), (again, meet, -0.5), (f, meet, -0.5), (h, far, -1.0))
+            @test error_of(k(fill(q, 11), s), reference(i -> big(q) + 1, y, s)) <= 1e-11
+        end
+        # An operator's own products can round.
+        f = prepare(exact_design; bound = (; y, X = ExactOperator(X3)))
+        fit = only(kept_fits(f))
+        @test fit.usable && iszero(fit.rss0) && !RK._ls_proven(fit)
+        rows = prepare(exact_design; bound = (; y, X = ExactOperator(X3)), bound_statistics = false)
+        @test f([1.0, 1.0, -1.0], 1e-30) == rows([1.0, 1.0, -1.0], 1e-30)
+        # Rows that a group keeps, because its columns are not independent.
+        f = prepare(exact_slopes; bound = (; y = ones(N), x = ones(N), g = g4))
+        fit = only(kept_fits(f))
+        @test !isempty(fit.rowgroups) && iszero(fit.rss0) && !RK._ls_proven(fit)
+    end
+    @testset "what counts as the stored number" begin
+        exact_column(tree, data, column, X = nothing) = RK._ls_column_exact(Val(tree), data, X, column)
+        a, b = [1.0, 3.0], [2.0^-60, 0.5]
+        @test exact_column((:data, 1), (a,), a) && exact_column((:*, (:data, 1), -1.0), (a,), -a)
+        @test exact_column((:data, 1), ([2^53 + 2, 1],), [2.0^53 + 2, 1.0])
+        @test !exact_column((:data, 1), ([2^53 + 1, 1],), [2.0^53, 1.0])
+        @test !exact_column((:data, 1), (big.(a) ./ 3,), a ./ 3) && exact_column((:data, 1), ([1//2, 3//4],), [0.5, 0.75])
+        @test !exact_column((:+, (:data, 1), (:data, 2)), (a, b), a .+ b)
+        @test exact_column((:+, (:data, 1), (:data, 2)), (a, [0.25, 0.5]), a .+ [0.25, 0.5])
+        @test exact_column((:/, 1.0, (:data, 1)), (4.0,), [0.25, 0.25])
+        @test !exact_column((:/, 1.0, (:data, 1)), (3.0,), [1/3, 1/3])
+        @test !exact_column((:sqrt, (:data, 1)), (4.0,), [2.0, 2.0])
+        @test exact_column((:data, 1), (a,), a .* [2.0 0.5; 1.0 4.0], [2.0 0.5; 1.0 4.0])
+        @test !exact_column((:data, 1), (a,), a .* fill(0.1, 2, 1), fill(0.1, 2, 1))
+        @test RK._ls_response_exact(Val(()), a, (), a) && !RK._ls_response_exact(Val(()), [2^53 + 1], (), [2.0^53])
+        @test RK._ls_response_exact(Val(((:data, 1),)), a, ([0.5, 1.0],), a .- [0.5, 1.0])
+        @test !RK._ls_response_exact(Val(((:data, 1),)), a, (b,), a .- b)
     end
 end
 end
