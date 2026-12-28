@@ -8641,6 +8641,12 @@ const _LS_ARM_MARK = LineNumberNode(0, Symbol("#least-squares-arm"))
 _ls_arm_block(statements) = Expr(:block, _LS_ARM_MARK, statements...)
 _is_ls_arm_block(node) = node isa Expr && node.head === :block &&
     !isempty(node.args) && first(node.args) == _LS_ARM_MARK
+# A region whose statistics' arm can leave for its row arm (`_ls_refusable`): the
+# row arm stands behind the statistics' arm, first in the last statement's `if`.
+const _LS_REGION_MARK = LineNumberNode(0, Symbol("#least-squares-region"))
+_ls_region_block(statements) = Expr(:block, _LS_REGION_MARK, statements...)
+_is_ls_region_block(node) = node isa Expr && node.head === :block &&
+    !isempty(node.args) && first(node.args) == _LS_REGION_MARK
 
 # `ast` with each marked plate block (`_PlateBlock`) a call of its own
 # `_PlateProgram`, or its statements inline where it rebinds a name the rest of
@@ -8742,6 +8748,11 @@ _program_plate_count(node) = 0
 function _program_plate_count(node::Expr)
     node.head === :quote && return 0
     _is_plate_block(node) && return 1
+    if _is_ls_region_block(node)
+        _, rows, rest = last(node.args).args
+        return max(_program_plate_count(rows), _program_plate_count(rest) +
+            sum(_program_plate_count, node.args[2:end-1]; init = 0))
+    end
     if node.head in (:if, :elseif)
         return _program_plate_count(node.args[1]) +
             maximum(_program_plate_count, node.args[2:end]; init = 0)
@@ -10191,16 +10202,8 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
             guards = Dict(id => region_guards[owner] for (id, owner) in regions),
             recipes = runtime_recipes, ops = runtime_ops))
     push!(body.args, Expr(:return, retval))
-    # Compose before index runs duplicate a cell body into grouped/flat arms;
-    # otherwise those mutually exclusive definitions appear to escape here.
-    inline_embedded && native_passes && (body = _lower_cell_arrays_native(body, runtime_recipes))
-    # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
-    # before index runs group the cells that remain.
-    inline_embedded && native_passes && (body = _lower_summed_plate_factors_native(body, runtime_ops, runtime_recipes, argexprs))
-    # A factored sum of squared residuals over bound data reads its frozen
-    # least-squares statistics (bound_statistics.jl).
-    inline_embedded && native_passes && (body = _lower_bound_statistics_native(body, runtime_ops))
-    inline_embedded && native_passes && (body = _lower_index_runs_native(body, runtime_ops))
+    inline_embedded && native_passes &&
+        (body = _lower_body_native(body, runtime_ops, runtime_recipes, argexprs))
     # A partition with a plan port reads its integer bookkeeping from the
     # port's value, computed once per label; in plan mode the body computes
     # and returns that bookkeeping instead (`_partition_plan_lowering`,
@@ -10215,6 +10218,21 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     ast = Expr(:function, Expr(:tuple, argexprs...), body)
     constants, callables = _lowering_tables(runtime_ops)
     ast, constants, callables, Tuple(runtime_recipes)
+end
+
+# The passes over a lowered body with its embedded kernels and regions, once and
+# in this order. `arguments` are the names the body's function takes.
+function _lower_body_native(body::Expr, ops, recipes, arguments)
+    # Compose before index runs duplicate a cell body into grouped/flat arms;
+    # otherwise those mutually exclusive definitions appear to escape here.
+    body = _lower_cell_arrays_native(body, recipes)
+    # Shared factors and terms leave a summed plate's sum (summed_plate_factors.jl)
+    # before index runs group the cells that remain.
+    body = _lower_summed_plate_factors_native(body, ops, recipes, arguments)
+    # A factored sum of squared residuals over bound data reads its frozen
+    # least-squares statistics (bound_statistics.jl).
+    body = _lower_bound_statistics_native(body, ops)
+    _lower_index_runs_native(body, ops)
 end
 
 # The two tables of a lowering over the operations it collected, one entry per

@@ -20,7 +20,7 @@ let d = _posteriordb_data("wells_data-wells_dae_model")
     global const WELLS_DAE_DIST = Float64.(d["dist"])
     global const WELLS_DAE_ARSENIC = Float64.(d["arsenic"])
     global const WELLS_DAE_EDUC = Float64.(d["educ"])
-    global const WELLS_DAE_SWITCHED = Bool.(d["switched"])
+    global const WELLS_DAE_SWITCHED = Vector{Bool}(d["switched"])
 end
 
 const WELLS_DAE_SOURCE = raw"""

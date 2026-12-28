@@ -285,7 +285,7 @@ function _kernel_one_spelling(ex::Expr)
 end
 
 _kernel_same_source(a, b) =
-    _kernel_one_spelling(_lane_strip_lines(a)) == _kernel_one_spelling(_lane_strip_lines(b))
+    _same_code(_kernel_one_spelling(_lane_strip_lines(a)), _kernel_one_spelling(_lane_strip_lines(b)))
 
 # Whether two recipes of one graph that structural CSE keeps apart are written
 # the same: equal source in one module, over equal captured values and equal
