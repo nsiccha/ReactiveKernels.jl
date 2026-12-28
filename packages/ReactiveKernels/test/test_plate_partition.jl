@@ -263,6 +263,58 @@ end
     @test_throws "holds 1 2 times" twice(d.u, d.X, d.ids, d.t, d.y, [1, 1, 2, 3, 4], 1)
 end
 
+# One array per subject, summed by a dotted call: at the subject's one row the
+# call takes that array as one element. Planning such a partition stopped with
+# `internal: a plate of one cell by construction has axes (Base.OneTo(3),)`
+# (snag `partition-of-sum-ace5f2b9`).
+@kernel _pp_summed_cells(u::AbstractVector{Float64}, t::AbstractVector{Vector{Float64}},
+                         y::AbstractVector{Float64}, subject::AbstractVector{Int}) = begin
+    a::Float64 = u[1]
+    z::AbstractVector{Float64} = view(u, 2:5)
+    eta = a .+ z
+    pred = plate(eta, t) do e, ti
+        e .* ti
+    end
+    loc = sum.(pred)
+    dens = plate(loc, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    total = sum(dens)
+    return total
+end
+
+@testset "plate_partition: a sum per array cell, one cell per label" begin
+    u, y, subject = [0.4, 0.2, -0.3, 0.5, 0.1], [0.2, -0.4, 0.1, 0.6], [2, 1, 4, 3]
+    have = (:u, :t, :y, :subject, :label)
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for t in ([ones(3), ones(2), ones(4), ones(1)], [ones(1), ones(2), ones(1), Float64[]])
+        bound = (; t, y, subject)
+        reference(u, s) = (i = findfirst(==(s), subject);
+            -(y[i] - (u[1] + u[1 + i]) * sum(t[i]))^2 / 2)
+        for single in (false, true)
+            k = prepare(plate_partition(_pp_summed_cells, :dens; by = :subject, index = :label, single);
+                have, want = :partition_total, bound)
+            @test [k(u, s) for s in 1:4] ≈ [reference(u, s) for s in 1:4]
+            spec = plate_partition(_pp_summed_cells, :dens; by = :subject, index = :label,
+                single, plan = :plan)
+            planner = partition_plan_kernel(spec; have = (have..., :plan),
+                want = :partition_total, bound)
+            planned = prepare(spec; have = (have..., :plan), want = :partition_total, bound,
+                exemplars = (u, 1, nothing))
+            for s in 1:4
+                plan = planner(u, s, nothing)
+                @test planned(u, s, plan) ≈ reference(u, s)
+                gradient = similar(u)
+                ad = prepare_ad(planned, backend, u, s, plan; active = :u)
+                value, _ = ad_value_and_gradient!(ad, gradient, u, s, plan)
+                @test value ≈ reference(u, s)
+                @test gradient ≈ [_pp_central(h -> reference(u .+ h .* (1:5 .== j), s), 0.0)
+                                  for j in 1:5] atol = 1e-8
+            end
+        end
+    end
+end
+
 # A per-subject authored plate (tuple cells) captured by the subject's
 # observation cell: at one row it runs its one cell, whose value is held in a
 # `_CellOne`, and its batched argument `log_k`, a number there, is read as one.

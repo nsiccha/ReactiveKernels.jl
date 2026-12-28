@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.434
+
+- **Fixed, error and wrong value:** a cell or partition query that reads one row of a dotted call over
+  array cells applied the call to each entry of that row's array instead of to the array. With
+  `pred = plate(x, t) do xi, ti; xi .* ti end` and `loc = sum.(pred)`, a plate over `loc` read at one
+  row stopped with `internal: a plate of one cell by construction has axes (Base.OneTo(3),)`, and one
+  that reads `loc[i]` used the first entry's value. The same happened for a gather inside the call
+  (`sum.(pred[g])`) and for one row of a `vcat` of such values. A partition with several rows per
+  label, and the whole plate, were right.
+
 ## 0.2.433
 
 - **Faster:** nested plates that take `log(p[j, 3])`, or another costly function of an array's entry, again
