@@ -124,9 +124,9 @@ register_source_provider!() do f, types
         y
     end, @__MODULE__)
 end
-wgsl_with(name, body) = KernelSpec(:(k(x::Vector{Float64}, a::Float64) = begin; $(wgsl_named(body, name)); end);
+wgsl_with(name, body) = KernelSpec(:(k(x::Vector{Float64}, a::Float64) = begin; $(wgsl_with_names(body, name)); end);
     mod = @__MODULE__, bindings = name === :f ? (; f = wgsl_scaled, g = wgsl_supplied) : (;))
-wgsl_named(ex, name) = ex isa Expr ? Expr(ex.head, map(a -> wgsl_named(a, name), ex.args)...) :
+wgsl_with_names(ex, name) = ex isa Expr ? Expr(ex.head, map(a -> wgsl_with_names(a, name), ex.args)...) :
     name === :f ? ex : ex === :f ? :wgsl_scaled : ex === :g ? :wgsl_supplied : ex
 @testset "wgsl_source: a function that the kernel binds, $(Base.remove_linenums!(copy(body)))" for body in (
         :(y = f(x, a, 8.0)), :(y = f(x, 2a, a)), :(y = f(x, a, a)), :(y = sum(f(x, a, 8.0))),
