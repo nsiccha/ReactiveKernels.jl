@@ -5,7 +5,7 @@
 #   no_loop      EnzymeNoDerivativeError, or EnzymeNoTypeError for the second x
 #   the others   IllegalTypeAnalysisException: Enzyme compilation failed due to
 #                illegal type analysis
-# The derivative is defined everywhere, and no case gives a wrong number. One
+# Both inputs stay away from the jump at 0.5. No case gives a wrong number. One
 # such value alone (`one_cell`) differentiates. A summed plate whose cells are
 # `Float32` in one arm and `Float64` in the other has this total; its value is
 # right, and its gradient stops here.
@@ -25,13 +25,25 @@ function loop(x, s)
     end
     Float64(total)
 end
+# The total starts from its first value.
+struct First end
+add(total, value) = total + value
+add(::First, value) = value
+function from_first(x, s)
+    total = First()
+    for a in x
+        total = add(total, cell(a, s))
+    end
+    Float64(total)
+end
 base_sum(x, s) = Float64(sum(Union{Float32,Float64}[cell(a, s) for a in x]))
 
 for m in (Enzyme, Enzyme.EnzymeCore)
     println(nameof(m), " ", pkgversion(m), " ", pkgdir(m))
 end
 println("Julia ", VERSION)
-for (f, cells) in ((one_cell, 1), (no_loop, 2), (loop, typemax(Int)), (base_sum, typemax(Int))),
+for (f, cells) in ((one_cell, 1), (no_loop, 2), (loop, typemax(Int)),
+                    (from_first, typemax(Int)), (base_sum, typemax(Int))),
         x in ([0.1, 0.7, 0.3], [0.7, 0.2])
     s = 1.5
     expected = [i > cells ? 0.0 : a > 0.5 ? s : 2a * s for (i, a) in enumerate(x)]
@@ -42,5 +54,5 @@ for (f, cells) in ((one_cell, 1), (no_loop, 2), (loop, typemax(Int)), (base_sum,
     catch err
         "STOPS " * first(split(sprint(showerror, err), '\n'))
     end
-    println(rpad(string(f), 9), " ", x, " ", result)
+    println(rpad(string(f), 10), " ", x, " ", result)
 end
