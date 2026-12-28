@@ -2541,6 +2541,21 @@ function _js_broadcasted(ir, f, args, T)
     fv isa _JsVal && fv.static || _js_error(ir.fn.mod, "a broadcast of a runtime function value")
     _JsBroadcast(fv.value, Any[args[2:end]...], T)
 end
+# `f.(x; k = v)` calls `f(entry; k = v)` for each entry: `v` is computed once, before the
+# entries, and passed whole. Julia makes a closure over `f` and the keywords, as here.
+struct _JsWithKeywords{F,K<:NamedTuple} <: Function
+    f::F
+    keywords::K
+end
+(c::_JsWithKeywords)(args...) = Core.kwcall(c.keywords, c.f, args...)
+function _js_broadcasted_with_keywords(ir, args, T)
+    keywords, f = args[1], args[3]
+    K = _js_type(keywords)
+    fieldcount(K) == 0 && return _js_broadcasted(ir, Base.Broadcast.broadcasted, args[3:end], T)
+    C = _JsWithKeywords{_js_argtype(f),K}
+    _js_flush!(ir)
+    _JsBroadcast(_js_settle!(ir, _JsStruct(C, Any[f, keywords], C), "k"), Any[args[4:end]...], T)
+end
 
 # An array known while translating (a `const` global), not a range.
 _js_static_array(x) = x isa AbstractArray && !(x isa AbstractRange)
@@ -3161,6 +3176,9 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_call!(ir, length, Any[args[1]], Int64)
     elseif f === Base.Broadcast.broadcasted || f === _native_broadcasted
         return _js_broadcasted(ir, f, args, T)
+    elseif f === Core.kwcall && length(args) >= 3 && args[2] isa _JsVal && args[2].static &&
+           args[2].value === Base.broadcasted_kwsyntax && isconcretetype(_js_type(args[1]))
+        return _js_broadcasted_with_keywords(ir, args, T)
     elseif f === Base.broadcast_preserving_zero_d && length(args) >= 2
         # Julia's method for a number and an array, `π * v`, `A * π` or `v / ℯ`,
         # is this broadcast; JavaScript has no zero-dimensional arrays to preserve.
