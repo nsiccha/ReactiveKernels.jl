@@ -232,9 +232,12 @@ end
 # cells' inferred element type `T` when that type is numeric. Any other cell
 # type starts from its first cell, as Julia's `sum` does: cells that hold
 # arrays (`zero(Vector{Float64})` has no method) add elementwise, with
-# Julia's `DimensionMismatch` for unequal shapes. `_PlateFirstCell{T}` holds
-# the place of a concrete `T`, and an empty plate's total is then Julia's sum
-# of no `T` values, `zero(T)`, which fails exactly as `sum(T[])` does.
+# Julia's `DimensionMismatch` for unequal shapes. So does a union that has no
+# zero, such as `Union{Float32,Float64}` (`_sum_has_zero`). `sum` widens the
+# first cell, an `Int8` to an `Int`; without that the total would wrap around.
+# `_PlateFirstCell{T}` holds the place of a concrete `T` or such a union, and an
+# empty plate's total is then Julia's sum of no `T` values, `zero(T)`, which
+# fails exactly as `sum(T[])` does.
 # A non-numeric abstract `T` (usually `Any`, which Julia's inference can produce
 # for a cell that calls a nested prepared kernel; see `_declare_typed_output!`)
 # says nothing about the cells, so `_PlateTotalSeed` holds the place instead.
@@ -252,12 +255,19 @@ struct _PlateFirstCell{T} end
 @inline _plate_fallback_eltype(::Type{F}) where {F} = F
 @inline _plate_fallback_eltype(marker) = eltype(marker)
 
-@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} = Base.reduce_empty(Base.add_sum, T)
+@inline _plate_total_seed(::Type{T}, fallback) where {T<:Number} =
+    _sum_has_zero(T) ? Base.reduce_empty(Base.add_sum, T) : _PlateFirstCell{T}()
 @inline _plate_total_seed(::Type{T}, fallback) where {T} = isconcretetype(T) ?
     _PlateFirstCell{T}() : _PlateTotalSeed{_plate_fallback_eltype(fallback)}()
 
+# Whether the number type `T` has a sum of no cells. A union has one where it can
+# hold the `Int` 0, or where `sum` widens all of its members to `Int` or to `UInt`.
+@inline _sum_has_zero(::Type{T}) where {T} = !(T isa Union) || Int <: T ||
+    T <: Union{Int8,Int16,Int32} || T <: Union{UInt8,UInt16,UInt32}
+
 @inline _plate_total_add(total, cell) = total + cell
-@inline _plate_total_add(::Union{_PlateTotalSeed,_PlateFirstCell}, cell) = cell
+@inline _plate_total_add(::Union{_PlateTotalSeed,_PlateFirstCell}, cell) =
+    Base.reduce_first(Base.add_sum, cell)
 
 @inline _plate_total_value(total) = total
 @inline _plate_total_value(::_PlateTotalSeed{F}) where {F} = _plate_empty_total(F)

@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## Next
+
+- **Fixed: a sum over a plate could wrap around** where the cells are small whole numbers and their
+  type is not known before the call, for example because a cell calls a function whose result Julia
+  cannot infer. The total started as the first cell, so three `Int8` cells 100, 50 and 100 gave `-6`.
+  It starts as an `Int` now, as `sum` of such numbers does, and gives 250.
+- **A sum over cells of two number types works** where the two have no common zero, such as `Float32`
+  in one arm and `Float64` in the other. It threw a `MethodError`. An empty plate of such cells still
+  does, as `sum(Union{Float32,Float64}[])` does.
+
 ## 0.2.412
 
 - **Fixed:** takes back both changes of 0.2.411, which broke `plate_cell` for
