@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.18
+
+- A Julia process that calls `jax_source` for many kernels now compiles the
+  printer once. Before, every further kernel compiled much of it again, which
+  took 0.6 to 0.8 s for a kernel of one operation and now takes a few hundredths
+  of a second. The first call still compiles the printer. The modules it
+  writes are unchanged.
+
 ## 0.1.17
 
 - Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls

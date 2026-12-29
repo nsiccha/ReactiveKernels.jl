@@ -17,8 +17,8 @@ struct _JaxDenseRows end
 _jax_slots(v::_PyVal) = v.origin isa _JaxSlotLayout
 _jax_carried_origin(v::_PyVal) = v.origin isa Union{_JaxSlotLayout,_JaxRowShape,_JaxRowView,_JaxDenseRows} ? v.origin : nothing
 _jax_row_metadata(v::_PyVal) = v.origin isa Union{_JaxRowShape,_JaxRowView}
-function _jax_row_alias(f, args, result)
-    f in (view, Base.maybeview, reshape, vec, dropdims, transpose, adjoint) &&
+Base.@nospecializeinfer function _jax_row_alias(@nospecialize(f), args, result)
+    _jax_one_of(f, (view, Base.maybeview, reshape, vec, dropdims, transpose, adjoint)) &&
         !isempty(args) && _jax_row_metadata(first(args)) && _jax_is_array(result.T) ?
         _jax_with_origin(result, _JaxRowView()) : result
 end
