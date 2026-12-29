@@ -369,7 +369,16 @@ _ls_magnitude(x) = Inf
 _ls_magnitude(x::Float64) = abs(x)
 _ls_magnitude(x::AbstractVector{Float64}) = maximum(abs, x; init=0.0)
 @inline _ls_magnitude(::Tuple{}) = 0.0
-@inline _ls_magnitude(xs::Tuple) = max(_ls_magnitude(first(xs)), _ls_magnitude(Base.tail(xs)))
+@inline function _ls_magnitude(xs::Tuple)
+    if _ls_long_scalars(xs)
+        m = 0.0
+        for i in length(xs):-1:1
+            m = max(abs(xs[i]), m)
+        end
+        return m
+    end
+    max(_ls_magnitude(first(xs)), _ls_magnitude(Base.tail(xs)))
+end
 # The ordinary plate handles extreme scales and nonfinite inputs. Bound the
 # norms before doing live arithmetic, so reverse never traverses a discarded
 # overflowing product. The k bound accounts for all entries in one block.
@@ -407,7 +416,7 @@ struct _LSWeightedTotal{S,ND}
 end
 @inline function (f::_LSWeightedTotal{S,ND})(w::_LSWeightedStatistics, sigma, response,
                                              args::Vararg{Any,N}) where {S,ND,N}
-    loc = _LSLocationCall(S, ND, N - ND, ())(w.fit, response, args...)
+    loc = _ls_location_from_args(_LSLocationCall(S, ND, N - ND, ()), w.fit, response, args)
     f.constant * w.fit.rows + f.logscale * (w.fit.rows * log(sigma) + w.logsum) +
         f.square * (_ls_rss(loc) / sigma / sigma)
 end

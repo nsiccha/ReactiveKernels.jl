@@ -10,10 +10,11 @@ plan, its recipes and operations); those are not declared.
 
 - The code of an operation: [`operation_body`](@ref), [`recorded_lambda`](@ref),
   [`written_generators`](@ref), [`translates_whole_branch`](@ref),
-  [`captured_values`](@ref), [`record_module`](@ref).
+  [`captured_values`](@ref), [`record_module`](@ref), [`has_recorded_source`](@ref).
+- Data represented by fields: [`is_record_type`](@ref).
 - Reading expressions: [`desugar_do`](@ref), [`dotted_keywords`](@ref),
-  [`without_line_numbers`](@ref), [`splice_static_parameters`](@ref),
-  [`binder_names!`](@ref), [`symbols_read!`](@ref).
+  [`written_comparisons`](@ref), [`without_line_numbers`](@ref),
+  [`splice_static_parameters`](@ref), [`binder_names!`](@ref), [`symbols_read!`](@ref).
 - Running a translation: [`in_latest_world`](@ref), [`is_internal_function`](@ref),
   [`is_internal_module`](@ref).
 - Asked of a target by the stable rewrites: [`translated_value`](@ref),
@@ -37,11 +38,12 @@ import ..ReactiveKernels
 import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
-    _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
+    _broadcast_operator_callee, _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
     _symbol_dict, _symbol_haskey, _tuple, _vector, _zip
 
 export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
-    desugar_do, dotted_keywords, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
+    is_record_type, has_recorded_source,
+    desugar_do, dotted_keywords, written_comparisons, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
     in_latest_world, is_internal_function, is_internal_module,
     translated_value, enclosing_value, translated_type,
     SplitJudge, split_input!, split_read!, split_prepares, split_bind!, split_type,
@@ -451,6 +453,98 @@ Base.@nospecializeinfer companion_module(@nospecialize(c::RuntimeGeneratedFuncti
                                           @nospecialize(f)) = parentmodule(typeof(c).parameters[3])
 Base.@nospecializeinfer companion_module(@nospecialize(c), @nospecialize(f)) = _kernel_endpoint_source_module(f)
 
+"""
+    is_record_type(T) -> Bool
+
+Whether source targets represent a Julia struct of type `T` by its fields.
+Apply this to each type of interest. For example, a vector of records gives
+`false` for the vector and `true` for its element type. An immutable custom
+array can itself be a record. Tuples, named tuples and numeric types have
+their own representations. This does not check support for individual fields
+or operations in a particular target.
+"""
+is_record_type(@nospecialize(T)) = ReactiveKernels._record_struct(T)
+
+"""
+    has_recorded_source(f, types; keywords = (;)) -> Union{Bool,Nothing}
+
+Does the method Julia selects for `f` have a matching recorded formula
+(`@traceable`)? Give positional argument types as a tuple, vector or tuple
+type and the **supplied** keyword names and types as a named tuple. Test
+`has_recorded_source(f, (Vector{Float64},); keywords = (scale = Int,)) === true`.
+Omitting keywords asks about ordinary positional dispatch, which can select a
+different method.
+
+`false` means the selected method has no matching record for that call.
+`nothing` means unknown, including missing or ambiguous dispatch, incomplete
+types, an outdated record or a wrapper that dispatches again with defaults.
+Only `true` identifies a matching source. The query uses the caller's world
+and reads the source tables without running the function, its defaults or
+external source providers. Query again after definitions change.
+
+This checks method selection and keyword names. It does not check keyword
+type assertions, prove that execution or translation will succeed, establish
+purity or give permission to write.
+"""
+function has_recorded_source(@nospecialize(f), types; keywords::NamedTuple = (;))
+    f isa Function && !(f isa Core.Builtin) || return nothing
+    arguments = Base.to_tuple_type(types)
+    Base.isdispatchtuple(arguments) || return nothing
+    args = arguments.parameters
+    supplied = !isempty(keywords)
+    if supplied
+        fields = Base.to_tuple_type(values(keywords))
+        Base.isdispatchtuple(fields) || return nothing
+        kwargs = NamedTuple{keys(keywords),fields}
+        signature = Tuple{typeof(Core.kwcall),kwargs,typeof(f),args...}
+    else
+        signature = Tuple{typeof(f),args...}
+    end
+    ReactiveKernels._in_generator() && return nothing
+    world = ReactiveKernels._task_world()
+    selected = Base._which(signature; world, raise = false)
+    selected === nothing && return nothing
+    # A method with keyword defaults can also supply a positional call.
+    # Each table sees only its own methods. Dispatch can be ambiguous in
+    # the table even when an unrecorded overload resolves the actual call.
+    answer = false
+    for registry in (ReactiveKernels._traceable_source, ReactiveKernels._traceable_keyword_source)
+        keyword = registry === ReactiveKernels._traceable_keyword_source
+        supplied && !keyword && continue
+        lookup = Tuple{typeof(registry),Type{typeof(f)},(Type{T} for T in args)...}
+        record = Base._which(lookup; world, raise = false)
+        record === nothing && return nothing
+        source = registry(typeof(f), args...)
+        source === nothing && continue
+        length(source) >= (keyword ? 9 : 6) || return nothing
+        selected.method.sig == source[supplied ? 8 : 4] || continue
+        # A replacement with the same signature leaves the old record in
+        # place. A fresh record of the other kind can still supersede it.
+        if selected.method.primary_world > record.method.primary_world
+            answer = nothing
+            continue
+        end
+        keyword || return true
+        isempty(source[9]) || return nothing
+        return _recorded_keywords(source[7], keywords)
+    end
+    answer
+end
+
+function _recorded_keywords(formals, keywords)
+    matched = 0
+    for formal in formals
+        Meta.isexpr(formal, :...) && return nothing
+        name = ReactiveKernels._source_keyword_name(formal)
+        if haskey(keywords, name)
+            matched += 1
+        elseif !Meta.isexpr(formal, :kw)
+            return false
+        end
+    end
+    matched == length(keywords)
+end
+
 # --- reading expressions ------------------------------------------------------
 
 """
@@ -517,6 +611,75 @@ function dotted_keywords(refuse, ex)
     lambda = Expr(:->, Expr(:tuple, elements...),
                   Expr(:call, ex.args[1], Expr(:parameters, passed...), elements...))
     (; operands, keywords, order, lambda)
+end
+
+"""
+    written_comparisons(ex) -> ex
+
+`ex` with each chain of comparisons that has a dotted one written out as Julia
+runs it: `a .< b .< c` is `(a .< b) .& (b .< c)`. Unlike `a < b < c`, it computes
+every operand. In a chain of both kinds, plain comparisons beside each other keep
+their `&&`: `a < b < c .< d` is `(a < b < c) .& (c .< d)`, and those after the last
+dotted one compute the next operand only where the one before holds. An operand
+that is computed and stands in two comparisons gets a name, so that it is computed
+once, and so does each one that Julia computes before it:
+
+    begin
+        m = f.(b)
+        (a .< m) .& (m .< c)
+    end
+
+The names do not stand in `ex`. Quoted code and the arguments of a macro stay as
+written, and so does `ex` itself where it has no such chain.
+
+`f() < g() < h() .< c` and longer ones of this kind read a value that was never
+set where the first comparison fails, in Julia 1.10 and 1.12. Here `&&` holds for
+them as for the others.
+"""
+function written_comparisons(ex)
+    has_dotted_chain(ex) || return ex
+    _written_comparisons(ex, all_symbols!(Set{Symbol}(), ex))
+end
+
+is_dotted_chain(ex) = Meta.isexpr(ex, :comparison) &&
+    any(op -> _broadcast_operator_callee(op) !== nothing, @view ex.args[2:2:end])
+has_dotted_chain(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :meta, :macrocall)) &&
+    (is_dotted_chain(ex) || any(has_dotted_chain, ex.args))
+
+function _written_comparisons(ex, taken)
+    has_dotted_chain(ex) || return ex
+    ex = Expr(ex.head, Any[_written_comparisons(a, taken) for a in ex.args]...)
+    is_dotted_chain(ex) ? _written_chain(ex.args[1:2:end], ex.args[2:2:end], taken) : ex
+end
+
+function _written_chain(operands, operators, taken)
+    dotted = Bool[_broadcast_operator_callee(op) !== nothing for op in operators]
+    computed = something(findlast(dotted)) + 1
+    # Julia computes an operand of two comparisons ahead of the first one's left side.
+    order = collect(1:computed)
+    if length(operators) > 2 && !dotted[1] && dotted[3] && operands[3] isa Expr
+        order[1:3] = operands[2] isa Expr ? [2, 3, 1] : [3, 1, 2]
+    elseif length(operators) > 1 && operands[2] isa Expr
+        order[1:2] = [2, 1]
+    end
+    named = something(findlast(j -> 1 < j <= length(operators) && operands[j] isa Expr, order), 0)
+    statements, operands = Any[], Any[operands...]
+    for j in @view order[1:named]
+        operands[j] isa Expr || continue
+        name = _untaken!(taken, :compared)
+        push!(statements, Expr(:(=), name, operands[j]))
+        operands[j] = name
+    end
+    # Each dotted comparison, and each run of plain ones, is an operand of `.&`.
+    parts, start = Any[], 1
+    for k in eachindex(operators)
+        k < length(operators) && !dotted[k] && !dotted[k+1] && continue
+        push!(parts, start == k ? Expr(:call, operators[k], operands[k], operands[k+1]) :
+            Expr(:comparison, operands[start], (x for j in start:k for x in (operators[j], operands[j+1]))...))
+        start = k + 1
+    end
+    value = foldl((a, b) -> Expr(:call, :.&, a, b), parts)
+    isempty(statements) ? value : Expr(:block, statements..., value)
 end
 
 """

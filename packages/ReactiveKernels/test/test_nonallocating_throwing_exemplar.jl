@@ -3,9 +3,9 @@
 # non-allocating preparation evaluates the density once at `u0`, failed with
 # the ODE adapter's "native DP5 failed: Unstable" at `u0 = zeros`). The
 # exemplar is a type/shape exemplar: preparation warns, naming the error, and
-# the operations its seeding call did not reach allocate on every gradient,
-# as an untaken branch's do. Values and gradients equal the ordinary
-# preparation's at every point where the program evaluates. A throw in what only
+# operations its seeding call did not reach can allocate on every gradient.
+# These examples do not require a replacement broadcast array in the
+# derivative. A throw in what only
 # the value needs reaches every such operation, so it does not warn. `warm = true`,
 # which evaluates the gradient at the exemplar, likewise keeps its
 # preparation. Runs through `test/run_nonallocating_integration.jl`, whose

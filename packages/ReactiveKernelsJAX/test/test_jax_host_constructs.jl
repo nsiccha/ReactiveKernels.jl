@@ -15,6 +15,16 @@ end
 @traceable jhc_first_positions(x) = sum(Int[findfirst(==(v), x) for v in x])
 @traceable jhc_positions_in(x, y) = sum(Int[findfirst(==(v), x) for v in y])
 @traceable jhc_as_floats(x) = sum(Float64[length(x) - i for i in eachindex(x)])
+# The element needs a nested function with its own local t. While translating
+# it, the enclosing branch has reserved a name for y but has no value for it.
+@traceable function jhc_shifted_squares(x)
+    if !isempty(x)
+        y = Float64[(t = v + 1; t * t) for v in x]
+    else
+        y = Float64[]
+    end
+    sum(y)
+end
 @traceable function jhc_grow(x)
     rv = [0.0]
     for v in x
@@ -138,7 +148,7 @@ end
 
 for f in (:jhc_span, :jhc_first_positions, :jhc_as_floats, :jhc_grow, :jhc_first_zero,
           :jhc_order, :jhc_distinct, :jhc_views, :jhc_mutations, :jhc_pairs, :jhc_branch_list,
-          :jhc_union_branch, :jhc_union_forms)
+          :jhc_union_branch, :jhc_union_forms, :jhc_shifted_squares)
     @eval @kernel $(Symbol(f, :_kernel))(theta::Float64, x::Vector{Float64}) = begin
         s = $f(x)
         total = theta * s
@@ -192,6 +202,8 @@ end
     @testset "typed comprehensions" begin
         jhc_parity(jhc_first_positions_kernel, [(JHC_X[1:6],), ([2.0, 2.0, 1.0],)])
         jhc_parity(jhc_as_floats_kernel, [xs, (Float64[],)])
+        squares = jhc_parity(jhc_shifted_squares_kernel, [([2.0, -3.0],), (Float64[],)])
+        @test haskey(squares.prepared, :s)
         src = jhc_parity(jhc_two_kernel, [(JHC_X, [0.0, 3.0]), ([1.0], Float64[])];
                          have = (:theta, :x, :y))
         # `Int[findfirst(...)]` of a value that is absent raises, as Julia's
