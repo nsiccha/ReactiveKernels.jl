@@ -73,7 +73,7 @@ function _constructor_lambda(params, body, visible, mod, constants::_Constructor
     # A returned callback needs the same module and type identities after
     # it has escaped its parent's call. Only rewrap the names it captures.
     expr.args[2] = _helper_scope(lifted, filter(in(outer), names))
-    code = compile(_kernel_hygienic_source(expr, names, params, mod))
+    code = _compile_as_written(_kernel_hygienic_source(expr, names, params, mod))
     values = Any[n in outer ? Expr(:call, GlobalRef(Base, :Val), n) : n for n in names]
     fields = Expr(:call, NamedTuple{names}, Expr(:tuple, values...))
     Expr(:call, GlobalRef(@__MODULE__, :_KernelSource), fields, QuoteNode(code), nothing)
@@ -98,6 +98,23 @@ function _constructor_generator(gen, visible, mod, constants::_ConstructorNames)
     term = gen.args[1]
     f = one && term === only(vars) ? GlobalRef(Base, :identity) : mapper(term)
     Expr(:call, GlobalRef(Base, :Generator), f, it)
+end
+
+# In `a[[end - i for i in 1:4]]` the element becomes a function outside the brackets
+# that give `end` its meaning. So `end` and `begin` in such a function are first
+# spelled as the calls they stand for, as Julia does, here `lastindex(a)`. That
+# function then reads `a`, which `_constructor_refusal` has to see as well. Beside a
+# splatted index, and for an array without a name, `end` stays and is an error.
+_constructor_moves_end(ex) = ex.args[1] isa Symbol && !_symbol_in(ex.args[1], (:begin, :end)) &&
+    _any_of(_constructor_end_in_function, _slice(ex.args, 2:length(ex.args))) &&
+    !_any_of(i -> Meta.isexpr(i, :...), ex.args)
+_constructor_end_in_function(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (ex.head in (:->, :do, :generator) ? _footprint_free_end(ex) :
+     _any_of(_constructor_end_in_function, ex.head === :ref ? _slice(ex.args, 1:1) : ex.args))
+function _constructor_spell_ends(ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    ex.head === :ref && _constructor_moves_end(ex) && return _footprint_spell_ends(ex)
+    Expr(ex.head, Any[_constructor_spell_ends(a) for a in ex.args]...)
 end
 
 function _constructor_lift(ex, visible, mod, constants::_ConstructorNames = ())
@@ -149,6 +166,8 @@ function _constructor_lift(ex, visible, mod, constants::_ConstructorNames = ())
         union!(locals, declared)
         constants = filter(!in(declared), constants)::_ConstructorNames
         return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod, constants))
+    elseif head === :ref && _constructor_moves_end(ex)
+        return _constructor_lift(_footprint_spell_ends(ex), visible, mod, constants)
     elseif head in _SCOPE_UPDATES
         # As Julia lowers it, so the operator is a name like any other.
         name, value = ex.args

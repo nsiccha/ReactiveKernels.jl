@@ -110,9 +110,12 @@ const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_g
     return value, partial
 end
 
-# `log(1 + exp(x))` of a `Float64` inside a vector loop. Its value agrees with
-# `rk_log1pexp(x)` to one unit in the last place, and a derivative cut returns
-# `rk_log1pexp`'s value and partial bit for bit.
+# `log(1 + exp(x))` of a `Float64` inside a vector loop. In a survey of 400,000
+# numbers its value was at most about 1.5 units in the last place from the exact
+# one. From `rk_log1pexp(x)` it usually differed by at most one unit, and by two
+# at 27 of four million numbers between 0 and 0.02 (`0.0013441836354236014`: one
+# is above the exact value, the other below) and at 283 of four million between
+# 0.02 and 1. A derivative cut returns `rk_log1pexp`'s value and partial bit for bit.
 const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
     primal=:value, partials=(x=:partial,), name=:_vector_softplus)
 
@@ -151,9 +154,13 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 
 # The vector loop's softplus of an argument that is never positive: the vector
 # softplus's value without its `abs` and `max` (the same bits there), and the
-# derivative cut of `rk_log1pexp_nonpositive`, bit for bit.
+# derivative cut of `rk_log1pexp_nonpositive`, bit for bit. A positive argument
+# gets `log1p(exp(x))` too. SLEEFPirates' `log1p` returns `Inf` above `1e307`,
+# where that is `x` as long as `exp(x)` is finite.
 @_record_source @inline _vector_softplus_nonpositive_value(x::Float64) =
-    _vector_log1p(_native_scalar_exp(x))
+    _vector_log1p_exp(x, _native_scalar_exp(x))
+@_record_source @inline _vector_log1p_exp(x::Float64, q::Float64) =
+    ifelse((x > 700.0) & (q < Inf), x, _vector_log1p(q))
 @kernel _vector_softplus_nonpositive_graph(x::Float64) = begin
     value::Float64 = _vector_softplus_nonpositive_value(x)
     q::Float64 = exp(x)
@@ -188,7 +195,7 @@ const _vector_softplus_joint = scalar_derivative_rule(_vector_softplus_joint_gra
 @kernel _vector_softplus_nonpositive_joint_graph(x::Float64) = begin
     value::Float64 = _vector_softplus_nonpositive_value(x)
     q::Float64 = _native_scalar_exp(x)
-    @recipe (value, partial::Float64) = (_vector_log1p(q), q / (1 + q))
+    @recipe (value, partial::Float64) = (_vector_log1p_exp(x, q), q / (1 + q))
     return value, partial
 end
 const _vector_softplus_nonpositive_joint = scalar_derivative_rule(
@@ -292,7 +299,7 @@ _vector_safe_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
     f === abs || f === abs2 || f === max || f === min || f === ifelse || f === muladd ||
     f === float || f === identity || f === Float64 ||
     f === (<) || f === (<=) || f === (>) || f === (>=) || f === (==) || f === (!=) ||
-    f === (!) || f === (&) || f === (|) || f === xor || f === isfinite ||
+    f === (!) || f === (&) || f === (|) || f === xor || f === isfinite || f === _rw_minus ||
     f === Base.CartesianIndex || f === Base.Broadcast._broadcast_getindex ||
     f === _plate_read || f === _plate_total_add || f === _cell_multiplicity_weighted ||
     f === rk_log1pexp || f === LogExpFunctions.log1pexp || f === rk_log1pexp_nonpositive ||
@@ -325,18 +332,33 @@ function _vector_safe_cell(ex, callable = Returns(nothing), safe_function = _vec
 end
 
 # Whether a broadcast of a softplus over operands of these types is vector
-# code once materialized: each operand is an array or a number, or a lazy
-# broadcast of `_vector_safe_function`s over such operands. A nonallocating
+# code once materialized: each operand is a number or an array of Julia's own
+# (`_julia_array`), or a lazy broadcast of `_vector_safe_function`s over such
+# operands. An array type of another package can have methods of its own for
+# each part of a broadcast (`broadcasted`, `similar`, `copyto!`), so a broadcast
+# that reads one runs as the source has it. The function a
+# dotted helper of the stable rewrites is given is an operand too (`_RwFn`),
+# and leaves the choice to the helper. A nonallocating
 # program's step reads its operands at its own index, its parameter views
 # included (`_materialize_direct!`).
 _vector_safe_broadcast(types) = all(_vector_safe_operand, types)
-_vector_safe_operand(T) = T isa Type && (T <: Union{Number,AbstractArray{<:Number}} ||
+_vector_safe_operand(T) = T isa Type && (T <: Union{_JoinedNumber,_RwFn} || _julia_array(T) ||
     T isa DataType && T <: Base.Broadcast.Broadcasted && length(T.parameters) == 4 &&
     _vector_safe_broadcast_function(T.parameters[3]) &&
     T.parameters[4] isa DataType && T.parameters[4] <: Tuple &&
     all(_vector_safe_operand, T.parameters[4].parameters))
+# Whether `T` is an array of Julia's own over Julia's own numbers.
+_julia_array(T) = isconcretetype(T) && (T <: Array{<:_JoinedNumber} ||
+    T <: Union{UnitRange{<:_JoinedNumber},Base.OneTo{<:_JoinedNumber},StepRange{<:_JoinedNumber,<:_JoinedNumber},
+               LinRange{<:_JoinedNumber,Int},
+               StepRangeLen{<:_JoinedNumber,<:Union{_JoinedNumber,Base.TwicePrecision},<:Union{_JoinedNumber,Base.TwicePrecision},Int}} ||
+    T <: Union{Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose} && _julia_array(fieldtype(T, :parent)) ||
+    T <: SubArray && _julia_array(fieldtype(T, :parent)) && all(_julia_index, fieldtype(T, :indices).parameters))
+_julia_index(I) = I <: Base.BitInteger || I <: Base.Slice{<:Base.OneTo} || _julia_array(I)
+# Only the outermost call gets its twin, so a softplus among the operands stays
+# the source's and keeps the loop scalar.
 _vector_safe_broadcast_function(F) = F isa DataType && isdefined(F, :instance) &&
-    _vector_safe_function(F.instance)
+    _vector_safe_function(F.instance) && !_any_of(row -> row[1] === F.instance, _vector_softplus_twins())
 
 # The function a callee expression names, when it is a global that is bound.
 function _vector_callee_value(callee)
