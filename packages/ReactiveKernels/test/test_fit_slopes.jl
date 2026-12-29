@@ -1,12 +1,14 @@
 # The sum of squares that a stored least-squares fit gives for a coefficient each on
 # its own: the value to the bit, and every slope that Enzyme takes of it beside exact
 # ones. Registered Enzyme can lose products of a loop over a triangle without an error
-# (`benchmark/repro_enzyme_triangle_of_known_length.jl`); this file has to notice it.
+# (`benchmark/repro_enzyme_triangle_of_known_length.jl`); this file has to notice it, so
+# the suite runs it without forced bounds checks, as a user's program runs.
 module FitSlopesTests
 using ReactiveKernels, Test
 import Enzyme
 using MutatingFunctions
 using DifferentiationInterface: AutoEnzyme
+using StaticArrays: SVector
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 const RK = ReactiveKernels
 
@@ -59,25 +61,46 @@ point(k) = ntuple(j -> 0.41 - 0.17j + 0.013j^2, k)
 # The same numbers with places of our own.
 placed(s, p) = RK._LSStatistics(s.k, 1, s.factor, reshape(collect(p), 1, s.k), s.hi, s.lo, Int[], s.rss0, s.rows, true)
 
-const COUNTS = (1:12..., RK._LS_WRITTEN_OUT, RK._LS_WRITTEN_OUT + 1, 20, 24)
-
-@testset "a fit's sum of squares, $k coefficients" for k in COUNTS
+# What Enzyme loses shows at single lengths, with right ones on both sides of them. So every
+# length up to `EVERY` is tested, for each way in which a kernel gives the coefficients:
+# numbers, a vector written out, a number beside one, a vector whose type has its length.
+const EVERY = 32
+written(s, θ) = RK._ls_rss_dense(s, ([θ...],))
+beside(s, θ) = RK._ls_rss_dense(s, (first(θ), [Base.tail(θ)...]))
+static(s, θ) = RK._ls_rss_dense(s, (SVector(θ),))
+# The fit's own order of the columns, others, and one in which places repeat.
+orders(s) = (k = s.k; unique([s.perm[1, :], collect(1:k), collect(k:-1:1), collect(circshift(1:k, 1)), mod1.(1:k, 2)]))
+@testset "each slope of a fit, $k coefficients" for k in 1:EVERY
     s, θ = fit(k), point(k)
     @test s.usable
-    @test Float64(exact(s, θ)[1]) ≈ apart(s, θ) rtol = 1e-12
     k in 3:12 && @test s.perm[1, :] != 1:k
-    places = unique([s.perm[1, :], collect(1:k), collect(k:-1:1), collect(circshift(1:k, 1)), mod1.(1:k, 2)])
-    @testset "places $p" for p in places
+    @test Float64(exact(s, θ)[1]) ≈ apart(s, θ) rtol = 1e-12
+    @testset "places $p" for p in orders(s)
         t = placed(s, p)
-        for x in (θ, Float32.(θ), ntuple(identity, k), ntuple(j -> isodd(j) ? θ[j] : j, k), big.(θ),
-                  ntuple(j -> Dual(θ[j], 0.3j - 1), k), ntuple(j -> isodd(j) ? θ[j] : Dual(θ[j], 0.5j), k))
-            @test apart(t, x) === walked(t, x) || x isa Tuple{Vararg{BigFloat}} && apart(t, x) == walked(t, x)
+        @testset "$f" for f in (k == 1 ? (apart, written, static) : (apart, written, static, beside))
+            @test f(t, θ) === walked(t, θ)
+            @test right(slopes(f, t, θ), t, θ)
         end
-        @test right(slopes(apart, t, θ), t, θ)
+        g = zeros(k)
+        Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const((s, q) -> RK._ls_rss_dense(s, (q,))), Enzyme.Active,
+            Enzyme.Const(t), Enzyme.Duplicated([θ...], g))
+        @test right(g, t, θ)
     end
     # Some coefficients at the fit itself: their distance is a rounding error or zero.
     at = ntuple(j -> isodd(j) ? s.hi[1, j] : θ[j], k)
     @test apart(s, at) === walked(s, at) && right(slopes(apart, s, at), s, at)
+end
+
+# The bits for other numbers too, below and above the largest triangle that is written out.
+@testset "the value to the bit, $k coefficients" for k in (1:12..., RK._LS_WRITTEN_OUT, RK._LS_WRITTEN_OUT + 1, 24)
+    s, θ = fit(k), point(k)
+    for p in orders(s)
+        t = placed(s, p)
+        for x in (Float32.(θ), ntuple(identity, k), ntuple(j -> isodd(j) ? θ[j] : j, k), big.(θ),
+                  ntuple(j -> Dual(θ[j], 0.3j - 1), k), ntuple(j -> isodd(j) ? θ[j] : Dual(θ[j], 0.5j), k))
+            @test apart(t, x) === walked(t, x) || x isa Tuple{Vararg{BigFloat}} && apart(t, x) == walked(t, x)
+        end
+    end
     @test_throws DimensionMismatch apart(s, (θ..., 1.0))
     k > 1 && @test_throws DimensionMismatch apart(s, Base.tail(θ))
 end
@@ -140,16 +163,19 @@ function kernel(k, sums, spelling)
     laws = join("    s$i::Float64 = q[$(k + i)]\n    p$i = plate(y$i, mu, s$i) do y, m, s; normal(m, s).logpdf(y); end\n" for i in 1:sums)
     Core.eval(@__MODULE__, Meta.parse(string(head, names, laws, "    total::Float64 = ", join(("sum(p$i)" for i in 1:sums), " + "), "\nend")))
 end
+# With them the size of what each slope adds up, by which it is judged.
 function rows(X, ys, q)
     k = size(X, 2)
-    value, g = big(0.0), zeros(BigFloat, length(q))
+    value, g, added = big(0.0), zeros(BigFloat, length(q)), zeros(length(q))
     for (i, y) in enumerate(ys)
         r, s = big.(y) .- big.(X) * big.(q[1:k]), big(q[k + i])
         value -= sum(abs2, r) / 2s^2 + length(y) * (log(s) + log(2big(pi)) / 2)
         g[1:k] .+= big.(X)' * r ./ s^2
         g[k + i] = sum(abs2, r) / s^3 - length(y) / s
+        added[1:k] .+= Float64.(abs.(X)' * abs.(r) ./ s^2)
+        added[k + i] = Float64(sum(x -> abs(x^2 / s^3 - 1 / s), r))
     end
-    value, g
+    value, g, added
 end
 
 @testset "slopes of $sums densities over one mean, $k coefficients, $spelling" for (k, sums, spelling) in
@@ -160,8 +186,7 @@ end
     q = [collect(point(k)); [0.6 + 0.35l for l in 1:sums]]
     bound = NamedTuple{(ntuple(j -> Symbol(:x, j), k)..., ntuple(i -> Symbol(:y, i), sums)...)}((collect.(eachcol(X))..., ys...))
     f = Base.invokelatest(kernel, k, sums, spelling)
-    value, g = rows(X, ys, q)
-    added = [[sum(abs, X[:, j]) * sum(maximum(abs, y) / q[k + i]^2 for (i, y) in enumerate(ys)) for j in 1:k]; fill(Float64(maximum(abs, g)), sums)]
+    value, g, added = rows(X, ys, q)
     for make in (() -> prepare(f; bound), () -> prepare_nonallocating(f, q; bound))
         p = Base.invokelatest(make)
         # Two densities over one mean take their rows. A change that gives them the fit changes this line.
@@ -205,10 +230,10 @@ end
     f = Base.invokelatest(gathered_kernel, local_terms, shared, groups)
     p = Base.invokelatest(() -> prepare(f; bound = NamedTuple{names}((g, xs..., zs..., y))))
     @test Base.invokelatest(from_fit, p, q)
-    value, right_slopes = rows(X, (y,), q)
+    value, right_slopes, added = rows(X, (y,), q)
     ad, h = prepare_ad(p, AutoEnzyme(; mode = Enzyme.Reverse), q; active = :q), fill(NaN, k + 1)
     v = first(Base.invokelatest(ad_value_and_gradient!, ad, h, q))
     @test v ≈ Float64(value) rtol = 1e-12
-    @test all(j -> isfinite(h[j]) && abs(h[j] - right_slopes[j]) <= 1e-11 * n * 10, eachindex(h))
+    @test all(j -> isfinite(h[j]) && abs(h[j] - right_slopes[j]) <= 1e-11 * added[j], eachindex(h))
 end
 end

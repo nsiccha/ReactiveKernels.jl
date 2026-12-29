@@ -18,12 +18,14 @@ On Julia 1.10, a gradient through a vector that grows with `push!` can be wrong 
 
 ## Loops over a triangle
 
-On Julia 1.12, a gradient through a double loop over a triangle, `for r in 1:k, c in r:k`, can be wrong without an error. It happened where the loop reads a tuple and the program compares the tuple's length with `k` first, so that the compiler knows how often the loops run. In `benchmark/repro_enzyme_triangle_of_known_length.jl`, which needs only Enzyme, exactly the products with `c >= r + 2` are then missing from the slopes. **Your own code can meet this too.**
+On Julia 1.12, a gradient through a double loop over a triangle, `for r in 1:k, c in r:k`, can be wrong without an error. We saw it where the loop reads a tuple and the program compares the tuple's length with `k` first, so that the compiler knows how often the loops run. **Your own code can have such a loop.** `benchmark/repro_enzyme_triangle_of_known_length.jl` shows it with Enzyme alone, for a sum over `r` of (a sum over `c`)²:
 
-- **At which length** depends on what stands in the loop. Of the lengths 1 to 10, the sum of `x[p[c]] - h[p[c]]` was wrong at 6, the same with weights at 5, and the form of our stored fit at 4. The other lengths were right, and so was each of 1 to 10 without the comparison, and with every number looked up once in front of the loops.
-- **Versions:** registered Enzyme 0.13.239 and 0.13.240 gave this on Julia 1.12.7. On Julia 1.10.12, 0.13.240 got every case right, and so did Enzyme's `dogfood` line at `450d6d98` with libEnzyme build `f534cd91`.
-- **In ReactiveKernels before 0.2.445,** a normal density with bound data and four coefficients as separate numbers met it, where its sum of squares came from the stored fit. With one density over 2,000 rows, one slope was off by 0.4 %.
-- **Since 0.2.445** that sum looks each coefficient up once, and `test_fit_slopes.jl` compares its slopes with exact ones. This does not repair Enzyme.
+- **What is wrong:** the value is right. The slopes miss exactly the contributions with `c >= r + 2`.
+- **At which length:** at single ones, with right ones on both sides. Of 1 to 10, the loop over `x[p[c]] - h[p[c]]` failed at 6, the same with weights at 5, and the form of our stored fit at 4.
+- **Versions:** registered Enzyme 0.13.239 and 0.13.240 on Julia 1.12.7. On Julia 1.10.12 everything was right, with 0.13.240 and with Enzyme's `dogfood` line at `450d6d98`.
+- **If your code has such a loop:** run that file with your versions, and compare each slope of your loop with exact ones at every length that you use, as `slopes` does there. For the form of our stored fit, two changes gave right slopes at every length from 1 to 10: no comparison of the length in front, or every number looked up once in front of the loops.
+
+In ReactiveKernels before 0.2.445, a normal density with bound data and four coefficients as separate numbers met this, where its sum of squares came from the stored fit. With one density over 2,000 rows, one slope was off by 0.4 %. Since 0.2.445 the fit looks separate coefficients up once and has no such loop for them. `test_fit_slopes.jl` compares each of its slopes with exact ones, at every number of coefficients up to 32. This does not repair Enzyme.
 
 ## Plate cells that find their indices with a passed function
 
