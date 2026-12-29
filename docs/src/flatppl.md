@@ -160,7 +160,8 @@ RK checks for zero divisors and overflow.
 For a shared integer vector `n = [2, 3, 4]`, `prod(n[1:j-1])`
 over `1:length(n)` gives `[1, 2, 6]`.
 Stack equal-length real vectors from a plate with `stack(v; dims=1)`
-for rows or `stack(v; dims=2)` for columns.
+for rows or `stack(v; dims=2)` for columns. A helper can take the whole
+plate and call `reduce(hcat, v)`. Each vector must have positive length.
 
 `fill(s, length(y))` repeats one scalar and takes its length from the inputs.
 `sum(f, x)` sums `f.(x)`, and `prod(f, x)` multiplies them. A helper can keep whole vectors in a tuple.
@@ -232,6 +233,7 @@ Both limits select `z`. Steps capture scalars or vectors. Each plate cell
 can have its own seed.
 
 ```@example flatppl
+as_columns(paths::AbstractVector{<:AbstractVector}) = reduce(hcat, paths)
 @kernel paths(starts, increments) = begin
     y = plate(starts) do a
         scan(increments; init=a) do s, x
@@ -239,15 +241,19 @@ can have its own seed.
             (h, h)
         end
     end
+    matrix = as_columns(y)
 end
 data = (starts=[1.0, 3.0], increments=[0.5, 1.0])
 paths_src = ReactiveKernels.flatppl_source(paths, data; want=:y)
 @assert paths_src.dims == (4,)
-print(paths_src)
+matrix_src = ReactiveKernels.flatppl_source(paths, data; want=:matrix)
+@assert matrix_src.dims == (2, 2)
+print(matrix_src)
 ```
 
 A later plate can select columns or call `last` per path.
-FlatPPL concatenates paths in cell order, here `[1.5, 2.5, 3.5, 4.5]`.
+Requesting `y` concatenates paths in cell order, here `[1.5, 2.5, 3.5, 4.5]`.
+Requesting `matrix` gives `[1.5 3.5; 2.5 4.5]`, one column per path.
 Companion `flatppl_segments` columns require equal nonempty cells.
 
 Typed calls check even unused arguments. Mapped columns supply elements.

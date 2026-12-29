@@ -397,8 +397,12 @@ function helper_source(f, types)
         # Lowered code has no expression for a body with an early return or an
         # `if` that assigns. An owner may have recorded such a body.
         source isa Union{String,Nothing} || return source
-        recorded = RK._traceable_source(typeof(f), types...)
-        if recorded !== nothing && !recorded[6]
+        # A broader recorded method must not replace the plain method Julia
+        # selected just because the latter has control flow we cannot read.
+        recorded = RK.Emission.has_recorded_source(f, types) === true ?
+            RK._traceable_source(typeof(f), types...) : nothing
+        # A recorded keyword method can also accept a positional call.
+        if recorded !== nothing && !recorded[6] && recorded[4] == which(f, Tuple{types...}).sig
             return (recorded[1], undotted(RK.Emission.splice_static_parameters(recorded[2], recorded[5])), recorded[3])
         end
         # A body that builds a closure has only its lowered code to read.
@@ -683,6 +687,9 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
     end
     (f === eachrow || f === eachcol) && !broadcast && return slices!(ctx, f, args)
     f === size && !broadcast && length(args) == 1 && return axis_lengths(ctx, only(args))
+    if !broadcast && f === reduce && length(args) == 2 && first(args) === hcat
+        return stack_plate_columns(ctx, last(args))
+    end
     if any(x -> x isa CellOperand, args)
         return cell_call!(ctx, f, args, broadcast)
     end
@@ -728,6 +735,9 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         !broadcast && length(args) == 2 && first(args) isa Tuple &&
             f in (getindex, RK._readonly_gather) && return gather(args...)
         !broadcast && takes_values(f) || unsupported("tuple operation $f")
+        return helper!(ctx, f, args)
+    end
+    if !broadcast && f !== RK._native_vcat && takes_columns(f, args)
         return helper!(ctx, f, args)
     end
     if any(x -> x isa SelectedRows, args)
@@ -1635,7 +1645,7 @@ function expr!(ctx, ex, env, mod, captures)
             x = lower(ex.args[3])
             x isa CellSeries && x.fields === nothing || unsupported("expected real vectors of one length")
             kw.args[2] === 1 && return MatrixTerm("rowstack($x)", x.n, x.width, Matrix{Float64}, nothing)
-            return MatrixTerm("colstack($x)", x.width, x.n, Matrix{Float64}, nothing)
+            return stack_plate_columns(ctx, x)
         end
         if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
@@ -1910,7 +1920,9 @@ struct CellSeries <: CellOperand
     n::Int
     width::Int
     fields::Union{Nothing,Tuple}
+    julia_type::Type
 end
+CellSeries(code, n, width, fields) = CellSeries(code, n, width, fields, Vector{Float64})
 
 # A dotted call such as vcat.(a) gives one real vector per row. When vcat
 # joins columns, give those rows the same boundaries as other equal blocks.
@@ -1941,7 +1953,7 @@ struct MatrixSlices <: CellOperand
 end
 const Series = Union{CellSeries,IndexSeries,MatrixSlices}
 Base.print(io::IO, x::Series) = print(io, x.code)
-rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields)
+rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields, x.julia_type)
 rename(x::IndexSeries, code) = IndexSeries(code, x.n, x.width, x.bounds)
 rename(x::MatrixSlices, code) = MatrixSlices(code, x.n, x.width, x.julia_type)
 
@@ -1970,14 +1982,53 @@ copied_entry(f, x) = unsupported("expected an array for $f")
 
 # A bound column of equal-length vectors can travel on the same axis
 # as the trajectories. Check original lengths before any empty-cell padding.
-function uniform_blocks(values, ends, lengths)
-    lengths !== nothing && allequal(lengths) && first(lengths) > 0 ||
-        unsupported("scan plate needs equal nonempty cell lengths")
+function uniform_blocks(values, ends, lengths; operation="scan plate")
+    lengths !== nothing && !isempty(lengths) && allequal(lengths) && first(lengths) > 0 ||
+        unsupported("$operation needs equal nonempty cell lengths")
     width = "div(lengthof($values), lengthof($ends))"
     "splitblocks($values, $width)", first(lengths)
 end
-uniform_blocks(x, lengths) = uniform_blocks("$x.values", "$x.ends", lengths)
-uniform_blocks(x::CellValues) = uniform_blocks(x.code, "$(x.layout.record).ends", x.layout.lengths)
+uniform_blocks(x, lengths; kw...) = uniform_blocks("$x.values", "$x.ends", lengths; kw...)
+uniform_blocks(x::CellValues; kw...) =
+    uniform_blocks(x.code, "$(x.layout.record).ends", x.layout.lengths; kw...)
+
+# A completed plate is one argument. Do not select a method for one of
+# its vectors, or pair a shared column with the scalars of an outer cell.
+vector_plate(x) = x isa Union{Term,CellSeries,CellValues,BlockColumn} && is_cell_column(x)
+vector_plate(x::SelectedRows) = !x.mapped
+takes_columns(f, args) = any(vector_plate, args) && takes_values(f) && !any(in_cell, args) &&
+    all(x -> !(x isa CellOperand) || vector_plate(x), args)
+
+plate_vector_type(x::CellSeries) = x.julia_type
+plate_vector_type(x::BlockViews) = Base.promote_op(view, x.source.julia_type, UnitRange{Int})
+plate_vector_type(::Union{CellValues,SelectedRows}) = Vector{Float64}
+plate_vector_type(x::BlockMap) = Vector{Base.promote_op(x.f, map(block_element, x.args)...)}
+block_element(x::Term) = x.element
+block_element(x::BlockColumn) = eltype(plate_vector_type(x))
+function argument_type(x::Union{CellSeries,CellValues,BlockColumn,SelectedRows})
+    vector_plate(x) || unsupported("expected a completed plate of real vectors")
+    T = plate_vector_type(x)
+    isconcretetype(T) && T <: AbstractVector{Float64} || unsupported("unknown plate vector type")
+    Vector{T}
+end
+
+# reduce(hcat, columns) always gives a matrix, even for one column. A
+# segmented column must have one positive width before it can be split:
+# the packed length alone includes padding for empty vectors.
+function stack_plate_columns(ctx, x)
+    vector_plate(x) || unsupported("reduce(hcat, ...) requires a completed plate of real vectors")
+    x isa SelectedRows && return MatrixTerm("transpose($x)", x.cols, x.rows, Matrix{Float64}, nothing)
+    operation = "reduce(hcat, ...)"
+    blocks, width = if x isa CellSeries
+        x, x.width
+    elseif x isa Term
+        uniform_blocks(x, get(ctx.lengths, x, nothing); operation)
+    else
+        values = x isa BlockColumn ? cell_values!(ctx, x, equal_layout(ctx, x)) : x
+        uniform_blocks(values; operation)
+    end
+    MatrixTerm("colstack($blocks)", width, x.n, Matrix{Float64}, nothing)
+end
 
 function read_index(ctx, x::Series, i)
     if i isa Term && i.element === Int && i.n === nothing && i.bounds !== nothing
@@ -1990,7 +2041,7 @@ function read_index(ctx, x::Series, i)
 end
 
 function series_arg(x::CellSeries, name)
-    x.fields === nothing && return Term(name, Float64, x.width)
+    x.fields === nothing && return Term(name, Float64, x.width, nothing, false, x.julia_type)
     positions = NamedTuple{x.fields}(ntuple(identity, length(x.fields)))
     ScanRows(name, positions, x.width, nothing)
 end
@@ -2115,7 +2166,8 @@ function whole_cells!(cell_value, ctx, args, shared)
     push!(ctx.definitions, "$name($formals) = $value")
     code = "broadcast($name, $(join(actual[kept], ", ")))"
     y.n === nothing && return Term(code, Float64, n)
-    CellSeries(code, n, y.n, y isa ScanRows ? keys(y.positions) : nothing)
+    y isa ScanRows && return CellSeries(code, n, y.n, keys(y.positions))
+    CellSeries(code, n, y.n, nothing, y.julia_type)
 end
 
 # A dotted call of small vectors, such as sum.(rows), or one that returns them,
@@ -2277,7 +2329,7 @@ end
 # Only Julia's authored-argument checks test a type alone. A mapped
 # column represents one scalar in this call, including at a plate of
 # length one. Package shape checks still require the original input.
-contract_type(x::Union{Term,MatrixTerm,DiscreteMatrix,Static}) = argument_type(x)
+contract_type(x::Union{Term,MatrixTerm,DiscreteMatrix,Static,CellSeries,BlockColumn,SelectedRows}) = argument_type(x)
 contract_type(x::Tuple) = Tuple{map(contract_type, x)...}
 contract_type(x::BlockRanges) = typeof(x.ranges)
 contract_type(x) = unsupported("unknown operand in an authored argument check")
@@ -2292,6 +2344,7 @@ function keeps_value(S, T)
     Array{eltype(S),ndims(S)} <: T || eltype(S) <: Integer && Array{Float64,ndims(S)} <: T
 end
 has_contract_type(x::Term) = x.mapped || isconcretetype(x.julia_type)
+has_contract_type(x::Union{CellSeries,CellValues,BlockColumn,SelectedRows}) = vector_plate(x)
 has_contract_type(::Union{MatrixTerm,DiscreteMatrix,BlockRanges,Static}) = true
 has_contract_type(x::Tuple) = all(has_contract_type, x)
 has_contract_type(x) = false

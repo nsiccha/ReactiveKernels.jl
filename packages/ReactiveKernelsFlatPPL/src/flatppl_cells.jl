@@ -726,6 +726,7 @@ function cell_call!(ctx, f, args, broadcast)
                 x.n == last(last(sel.blocks.ranges)) || unsupported("packed block length")
             return BlockViews(x, sel, sel.index.n, true)
         end
+        takes_columns(f, args) && return helper!(ctx, f, args)
     elseif any(x -> x isa BlockColumn, args) && all(is_block_operand, args)
         return block_map(f, args)
     elseif any(is_cell_vector, args)
