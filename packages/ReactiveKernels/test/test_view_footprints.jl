@@ -1094,6 +1094,45 @@ end
     @test partition_footprint(arm, u, c).u === :whole
 end
 
+# `a` is computed whole, since `cumsum` needs all of it, from rows of `X` that
+# bound data name.
+const ROW_BODIES = (:(sum(X[r, :])), :(X[r, 2] + 0.0), :(sum(X[next(r), :])),
+    :(X[r] + X[r, 2]), :(X[r] + 0.0), :(r > 2 ? sum(X[r, :]) : u[r]), :(sum(X[ix[r], :])),
+    :(sum(log.(X[r, :]))), :(X[r, end] + 0.0), :(u[r] * X[r, 3]), :(sum(Y[r, :, 2])))
+next_row(r) = mod1(r + 1, 4)
+@testset "a plate computed whole reads the rows its bound indices name" begin
+    X, u = reshape(collect(0.1:0.1:1.2), 4, 3), [0.13, 0.27, 0.31, 0.42]
+    live = (; u, X, Y = reshape(collect(0.1:0.1:2.4), 4, 3, 2))
+    fixed = (; ix = [2, 3, 1, 3], rows = [1, 3], picks = [2, 1])
+    for body in ROW_BODIES
+        k = kernel_from_expr(:(probe(u::Vector{Float64}, X::Matrix{Float64},
+                Y::Array{Float64,3}, ix::Vector{Int}, rows::Vector{Int},
+                picks::Vector{Int}) = begin
+            a = plate(rows) do r; $body end
+            s = cumsum(a)
+            terms = plate(picks) do p; s[p] * 1.5 end
+            return terms
+        end); mod = @__MODULE__, bindings = (; next = next_row))
+        cell = prepare(plate_cell(k, :terms; index = :t, locality = :ignore);
+            have = (:u, :X, :Y, :ix, :rows, :picks, :t), want = :terms_cell, bound = fixed)
+        value(; ports...) = Base.invokelatest(cell, merge(live, (; ports...))..., 1)
+        reads = Base.invokelatest(partition_footprint, cell, live..., 1)
+        base = value()
+        for name in keys(live)
+            source = live[name]
+            needed = filter(eachindex(source)) do i
+                changed = copy(source)
+                changed[i] += 1.0
+                value(; name => changed) != base
+            end
+            @test reads[name] === :whole || needed ⊆ vec(reads[name])
+        end
+        # Entries of `X` that no read names stay out.
+        body == :(X[r] + 0.0) && @test reads.X == [1, 3]
+        body == :(sum(X[r, :])) && @test reads.X == [1, 3, 5, 7, 9, 11]
+    end
+end
+
 @testset "footprints through typed and untyped views" begin
     u, c = collect(0.1:0.1:0.6), [1.0, 2.0]
     for (k, expected) in ((typed_copy, [2, 3, 4]), (untyped_view, [3]),

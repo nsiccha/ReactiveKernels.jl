@@ -359,3 +359,58 @@ end
     @test program(checks[1]) == program(checks[1])
     @test program(checks[1]) != program(checks[2])
 end
+
+@kernel _pc_scan_outputs(x::Vector{Float64}, rho::Float64) = begin
+    e = scan(x; init = 0.0) do last, xi
+        next = rho * last + xi
+        (next, next)
+    end
+    v1::Float64 = sum(e)
+    v2::Float64 = v1 + 1.0
+    v3::Float64 = v2 * 2.0
+    v4::Float64 = v3 - 3.0
+end
+
+@kernel _pc_cell_outputs(u::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64},
+                         xkey::Vector{Int}, ykey::Vector{Int}) = begin
+    left = log(u[1])
+    right = log(u[2])
+    a = plate(x, left) do xi, m
+        xi * m
+    end
+    b = plate(y, right) do yi, m
+        yi * m
+    end
+    v1::Float64 = u[1] + 1.0
+    v2::Float64 = v1 * 2.0
+    v3::Float64 = v2 - 3.0
+end
+
+@testset "a plan's outputs are read without a version for each number of them" begin
+    # A tuple of a plan's outputs has a type for every number of them, and a
+    # generator over it, or `any` of it, is compiled again for each.
+    versions() = sum(_pc_versions, (Set, Set{_PC.ValueId}, any, _PC._any_of))
+    function added_versions(read, p)
+        plans = Any[_PC.plan(p.graph; have = Tuple(p.have), want = Tuple(p.want)[1:n])
+                    for n in length(p.want):-1:1]
+        read(plans[1])
+        before = versions()
+        for q in plans[2:end]
+            read(q)
+        end
+        versions() - before
+    end
+    scan_of(p) = only(r for r in p.recipes if r.op isa _PC._AuthoredScanOp)
+    outputs = prepare(_pc_scan_outputs; want = (:v1, :v2, :v3, :v4))
+    @test outputs([1.0, 2.0], 0.5) == (3.5, 4.5, 9.0, 6.0)
+    @test added_versions(p -> _PC._authored_scan_strip_region(p, scan_of(p)), outputs.plan) == 0
+    @test added_versions(p -> _PC._authored_scan_column_projections(p, scan_of(p)), outputs.plan) == 0
+    cells = prepare(plate_partition(_pc_cell_outputs, (:a, :b); by = (a = :xkey, b = :ykey));
+                    want = (:partition_total, :v1, :v2, :v3))
+    @test cells([2.0, 4.0], [1.0, 3.0], [5.0], [1, 1], [2], 1) == (4.0 * log(2.0), 3.0, 6.0, 3.0)
+    @test count(r -> r.op isa _PC._AuthoredPlateCellOp, cells.plan.recipes) == 2
+    @test added_versions(_PC._cell_scalar_plates, cells.plan) == 0
+    @test added_versions(cells.plan) do p
+        _PC._cell_partition_regions(p, _PC._cell_pushdowns(p), Dict{Int,Vector{Int}}())
+    end == 0
+end

@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.441
+## 0.2.445
 
 - **Fixed: a whole-number exponent beside a 32-bit literal gives the `Float64` that Julia gives.** For a whole number `k`,
   `1f0 - exp(k)`, `exp(k) - 1f0`, `log(1f0 + exp(k))`, `log(1f0 - exp(k))`, `1f0 - logistic(k)`, `log(1f0 * exp(k))`,
@@ -32,7 +32,7 @@ are recorded in the git history only.
   gave `-Inf` for a large `f(x)` with `prepare_nonallocating`, as plain Julia does. It keeps its digits now, as with
   `prepare`. The same goes for `p = 1 ./ (1 .+ exp.(-f(x)))`. `f` is still called once.
 
-## 0.2.440
+## 0.2.444
 
 - **Fixed, wrong value: the logistic function written out, of a whole number.** `log(1 / (1 + exp(k)))` and
   `log1p(-(1 / (1 + exp(k))))` were wrong, without an error, for an unsigned `k` and for the smallest number of a
@@ -42,13 +42,58 @@ are recorded in the git history only.
   With 32-bit literals, as in `log(1f0 / (1f0 + exp(k)))`, the value is a `Float64` now, as in Julia. It was a `Float32`.
 - **The same form with dots keeps its digits.** `log.(1 ./ (1 .+ exp.(-x)))` and `log1p.(-(1 ./ (1 .+ exp.(-x))))` are
   now computed as the form of one number was before. For `x = [40.0]` the second gave `-Inf`, as plain Julia does, and
-  gives -40.0 now. Its generated slope was 3.5 % off at 34 and `-Inf` from 40 on, and is right now.
+  gives -40.0 now. Its generated slope was 3.5 % off at 34, `-Inf` at 40, 300 and 700, and `NaN` at 800. It is right
+  now.
   Where the program reads only the logarithms of a named `p = 1 ./ (1 .+ exp.(x))` of an array of built-in floats or
   integers, a native program does not compute `p`. It still throws for arrays whose lengths do not match.
   **Update ReactiveKernelsDerivatives with it:** beside this version an earlier one stops `gradient_kernel` with a
-  `GradientError` for a kernel that has this form.
+  `GradientError` for a kernel that has this form. **Update ReactiveKernelsJS too:** an earlier one refuses
+  `log1p.(-(1 ./ (1 .+ exp.(u))))` where it cannot tell before the run what `u` is, as after `u, v = f(x)`.
 - `log.(1 ./ (1 + exp(-A)))` with a matrix `A` throws an error, as Julia does, where a number is added to a matrix.
   It gave numbers before.
+
+## 0.2.443
+
+- **Faster, and with a known type:** a law built from values inside a function or a plate cell, as in
+  `score(y, m, s) = normal(m, s).logpdf(y)` or `sum(normal(m, s).logpdf.(column))`. Julia did not know
+  the type of `normal(m, s).logpdf`, so every call was dispatched at run time and allocated, a plate
+  over such cells kept them in an array, and a sum over no observations threw, as in
+  `sum(normal(m, s).logpdf.(y))` for an empty `y`. It is 0 now. The core no longer warns there.
+
+## 0.2.442
+
+- **`sum(f, dots)` in a plate cell makes no array with `prepare_nonallocating`.**
+  A cell like `sum(abs2, r .- m)` made an array for `r .- m` in every cell and
+  every call. It now writes the entries into one array that all cells share, as
+  `sum(abs2.(r .- m))` did before. The last digit of such a sum can change. This
+  holds for a named `f`, also one that the kernel takes as an argument (48 bytes a
+  call are left on Julia 1.12), and entries of type `Float64` or `Float32`. These still
+  make their array: a function written in place, `sum(x -> x > 0, r .- m)`, a
+  dotted expression with a written power, `sum(abs, (r .- m) .^ 2)`, an
+  `f` for which the author wrote their own `sum` or `mapreduce`, an `f` of no
+  known type when the kernel is prepared, such as a global that is not `const`,
+  a call with a keyword, a sum inside a branch of the cell, and every cell with
+  `prepare`. The gradient of such a cell makes fewer arrays than before, not
+  none. On Julia 1.12, under `--check-bounds=yes`, it takes up to about twice the
+  memory it took before.
+
+## 0.2.441
+
+- **Fixed: building models in several tasks at once could end the process** with
+  `attempt to switch to exited task`, or leave a call inferred as `Any`.
+  Julia asks a generated function for its code while it infers a call, and may not wait for a lock
+  there. The code for a compiled kernel body, and for an endpoint of an object such as `d.logpdf`,
+  each needed locks that another task could hold at that moment. They no longer wait for one.
+  No call changes for you, and results are the same.
+
+## 0.2.440
+
+- **Fixed:** `partition_footprint` and `partition_footprints` left out entries of a
+  matrix that a value depends on. Where a plate is computed whole, as when a
+  `cumsum` reads it, and bound data name the rows it reads, `sum(X[r, :])` and
+  `X[r, 2]` listed entries of the first column only. They now list the whole rows
+  `r`, as other cells do. A caller that recomputes only when a listed entry
+  changes could keep an old value. Values and gradients were right.
 
 ## 0.2.439
 

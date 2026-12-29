@@ -1433,15 +1433,15 @@ function _rw_emit_sigmoid(ctx::_RwContext, outer::_RwView, helper::Symbol, (f, c
 end
 
 # The exponent `u` of a dotted logistic behind an undotted minus, `-(1 ./ (1 .+ exp.(-u)))`,
-# or `nothing` for a tuple, which has no minus. A native program asks when it runs, and
-# throws as Julia does. A backend that knows the types of the program's names asks here,
-# and leaves the call as written where this one may be a tuple's.
+# or `nothing` for a tuple, which has no minus. Nothing asks where the types of the program's
+# names rule a tuple out. Otherwise a native program asks when it runs, and throws as Julia
+# does; C++ and JAX have the call as written.
 function _rw_undotted_minus(ctx::_RwContext, u)
-    ctx.parts && return Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
     asks = ctx.program.asks
-    asks isa _RwTypes || return u
-    T = _rw_type(u, asks)
-    T === nothing || typeintersect(T, _RwNoMinus) !== Union{} ? nothing : u
+    T = asks isa _RwTypes ? _rw_type(u, asks) : nothing
+    T !== nothing && typeintersect(T, _RwNoMinus) === Union{} && return u
+    ctx.parts && return Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
+    asks isa _RwTypes ? nothing : u
 end
 const _RwNoMinus = Union{Tuple,Broadcast.Broadcasted{<:Broadcast.Style{Tuple}}}
 @inline _rw_negatable(u) = u
