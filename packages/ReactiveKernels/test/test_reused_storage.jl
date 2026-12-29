@@ -54,6 +54,11 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_plate_log_steps plate(1:n) do i; p = 1 ./ (1 .+ exp.(.-f(q))); c = f(w .* i); sum(log.(p)) * i + sum(c); end
 @reuse_case rs_plate_log_outside begin u = f(q); plate(1:n) do i; p = logistic.(u); c = f(w .* i); sum(log.(p)) * i + sum(c); end; end
 @reuse_case rs_plate_log_given begin u = f(q); plate(1:n) do i; a = map(identity, (u,))[1]; p = logistic.(a); c = f(w .* i); sum(log.(p)) * i + sum(c); end; end
+# The same without a copy: a later statement, a later part of a step, an entry of a dotted call.
+@reuse_case rs_log_later begin u = f(q); e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
+@reuse_case rs_cell_log_later plate(1:n) do i; e = exp.(f(q .* i)); c = f(w .* i); sum(log.(e)) + sum(c); end
+@reuse_case rs_scan_log_later scan(1:n; init = 0.0) do r, i; e = exp.(f(q)); c = f(w .* i); t = r + sum(log.(e)) * i + sum(c); (t, t); end
+@reuse_case rs_plate_log_entry begin us = f.((q,)); plate(1:1) do i; u = first(us); p = logistic.(u); c = f(w .* i); sum(log.(p)) * i + sum(c); end; end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
 
 scanned(q, w, n, out) = (r = q; o = Float64[]; for i in 1:n; b = fresh(r .+ fresh(w)); r = b ./ sum(b); push!(o, out(r, i, o)); end; o)
@@ -78,6 +83,10 @@ const JULIA = Dict(
     "rs_plate_log_steps" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) * i + sum(fresh(w .* i)) for i in 1:n],
     "rs_plate_log_outside" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) * i + sum(fresh(w .* i)) for i in 1:n],
     "rs_plate_log_given" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) * i + sum(fresh(w .* i)) for i in 1:n],
+    "rs_log_later" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
+    "rs_cell_log_later" => (q, w, n) -> [sum(fresh(q .* i)) + sum(fresh(w .* i)) for i in 1:n],
+    "rs_scan_log_later" => (q, w, n) -> cumsum([sum(fresh(q)) * i + sum(fresh(w .* i)) for i in 1:n]),
+    "rs_plate_log_entry" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) + sum(fresh(w))],
     "rs_plate_cells" => (q, w, n) -> [share(fresh(q .+ fresh(w .* i))) for i in 1:n])
 const Q, Q2, W, W2 = [0.4, 0.3], [0.1, 0.9], [0.7, 0.4], [0.2, 1.3]
 agrees(x, y) = size(x) == size(y) && isapprox(x, y; rtol = 1e-12)
@@ -188,6 +197,10 @@ end
 @kernel rs_far_entries(w::V, x::V, at::Vector{Int}) = begin y = plate(x) do xi; v = w[at]; p = logistic.(v); xi * sum(log.(p)); end; end
 @kernel rs_far_outside(w::V, x::V) = begin v = cumsum(w); y = plate(x) do xi; p = logistic.(v); xi * sum(log.(p)); end; end
 @kernel rs_far_moved(w::V, x::V, b::Float64) = begin y = plate(x) do xi; p = logistic.(w .+ b); xi * sum(log.(p)) + sum(log1p.(.-p)); end; end
+@kernel rs_far_inner(w::V, x::V) = begin y = plate(x) do xi; p = logistic.(w); inner = plate(p) do pk; log(pk); end; xi * sum(inner); end; end
+shifted(x) = x .+ 0.0
+@kernel rs_far_called(w::V, x::V) = begin u = shifted(w); v = shifted(x); a = logistic.(u); b = logistic.(v); y = sum(log.(a)) + sum(log.(b)) end
+@kernel rs_far_cells(w::V, x::V) = begin a::V = shifted(w); b::V = shifted(x); y = plate(a, b) do ai, bi; p = logistic(ai); bi * log(p); end; end
 @testset "stable forms of shared arrays" for prep in (prepare, prepare_nonallocating)
     w, x = [-800.0, -1.0], [1.0, 2.0]
     at(v) = sum(v .- log1p.(exp.(v)))
@@ -197,6 +210,9 @@ end
     @test prep(rs_far_entries)(w, x, [2, 1]) ≈ at(w) .* x
     @test prep(rs_far_outside)(w, x) ≈ at(cumsum(w)) .* x
     @test prep(rs_far_moved)(w, x, 0.0) ≈ at(w) .* x .- log1p(exp(-1.0))
+    @test prep(rs_far_inner)(w, x) ≈ at(w) .* x
+    @test prep(rs_far_called)(w, x) ≈ at(w) + at(x)
+    @test prep(rs_far_cells)(w, x) ≈ [-800.0, -2log1p(exp(1.0))]
 end
 
 @kernel rs_top(q::V, w::V) = begin a = PROGRAM(w); s = q .+ a; b = PROGRAM(s); y = b[1] / sum(b) end
@@ -247,6 +263,16 @@ end
 end
 
 warm(f, args...) = (f(args...); f(args...); @allocated f(args...))
+# Julia's functions and `logistic` keep nothing, so these take no array that the cells do not ask for.
+@testset "no array for functions of numbers" begin
+    w, x = [-800.0, -1.0], [1.0, 2.0]
+    for (kernel, args) in ((rs_far, (w, x)), (rs_far_sums, (w, x)), (rs_far_product, (w, x, [1.0 0.0; 0.0 1.0])),
+                           (rs_far_moved, (w, x, 0.0)), (rs_far_entries, (w, x, [1, 2])))
+        @test !copies(prepare(kernel))
+        @test allocated_after(prepare_nonallocating(kernel), args...) == 0
+    end
+end
+allocated_after(p::P, args::Vararg{Any,N}) where {P,N} = (p(args...); p(args...); @allocated p(args...))
 @testset "`prepare_nonallocating` keeps the copy's array" begin
     @test warm(prepare_nonallocating(rs_scan_buffered), Q, W, 3) == 0
     @test warm(prepare_nonallocating(rs_scan_PROGRAM), Q, W, 3) == 0

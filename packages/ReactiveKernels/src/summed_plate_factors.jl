@@ -1166,9 +1166,17 @@ function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
     known(x) = Meta.isexpr(x, :call) && !isempty(_spf_step_operands(x::Expr))
     through(f, x::Expr) = (operands = _spf_step_operands(x);
         Expr(:call, Any[k in operands ? f(a) : a for (k, a) in enumerate(x.args)]...))
+    # The operand of an `inv` stays as it is where it can, so that `inv(s)` with `s = exp(u)` is still `exp(-u)`.
+    whole(a) = a isa Symbol && !(a in own) || a isa Expr && !known(a) ? a : using_(a)
+    function keeping(x::Expr)
+        _rw_resolve(x.args[1], @__MODULE__) === Base.inv || return through(using_, x)
+        a = whole(x.args[2])
+        Expr(:if, fast, Expr(:call, x.args[1], a), Expr(:call, GlobalRef(@__MODULE__, :_plate_unused), a))
+    end
     usable(check, x) = Expr(:(=), fast, Expr(:call, GlobalRef(@__MODULE__, check), x))
     safe(x) = Expr(:call, GlobalRef(@__MODULE__, :_plate_safe_operand), fast, x)
     calls, kept = Any[], Any[]
+    own = Set{Symbol}(step for (step, computed) in statements if known(computed))
     tried, used = Dict{Symbol,Symbol}(), Dict{Symbol,Symbol}()
     for (step, computed) in statements
         known(computed) ? (tried[step] = Symbol(step, "_tried")) :
@@ -1179,7 +1187,7 @@ function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
     end
     # A sign or a size has no name of its own and stands around the name of a step.
     trying(a) = a isa Symbol ? get(tried, a, a) : known(a) ? through(trying, a) : a
-    using_(a) = a isa Symbol ? used[a] : known(a) ? through(using_, a) : safe(a)
+    using_(a) = a isa Symbol ? used[a] : known(a) ? keeping(a) : safe(a)
     decided = if known(value)
         usable(:_plate_factor_usable, through(trying, value))
     else
@@ -1191,9 +1199,9 @@ function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
                        usable(:_plate_step_usable, trying(step)), Expr(:if, fast, decided))
     end
     for (step, computed) in statements
-        push!(kept, Expr(:(=), used[step], known(computed) ? through(using_, computed) : safe(step)))
+        push!(kept, Expr(:(=), used[step], known(computed) ? keeping(computed) : safe(step)))
     end
-    known(value) && push!(kept, Expr(:(=), name, through(using_, value)))
+    known(value) && push!(kept, Expr(:(=), name, keeping(value)))
     Expr(:if, fast, Expr(:block, calls..., decided, kept...))
 end
 # Whether the pass formed `c`, or it reads a value. A literal and its negative stay in the cell as they are.
@@ -1436,6 +1444,10 @@ end
 # A value that a factor is computed from: 1 where the factor is not used.
 @inline _plate_safe_operand(usable::Bool, x::AbstractFloat) = ifelse(usable, x, one(x))
 @inline _plate_safe_operand(usable::Bool, x) = x
+# What stands for `inv(x)` where it is not used. That is a branch and no choice of an operand: LLVM turns the
+# `inv` of a choice into a choice of `inv(x)`, whose slope is infinite where `x` is 0.
+@inline _plate_unused(x::Number) = inv(one(x))
+@inline _plate_unused(x) = x
 
 # A block this pass produced: one of its statements binds the count. The name
 # carries a further suffix where the plate stands in a cell that was embedded in
