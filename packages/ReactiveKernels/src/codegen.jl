@@ -1186,6 +1186,7 @@ function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry
     step_ast = strips !== nothing && !isempty(strips.hoisted) ?
         _scan_hoisted_rewrite(step.ast, strips, index) : step.ast
     moved = _authored_scan_invariant_locals(op, step_ast)
+    step_ast = _scan_moved_operands(op, step_ast, moved, given)
     prefix = Any[]
     append!(arguments, _scan_shared_arguments!(prefix, moved,
         Any[callargs[i] for i in shared_positions]))
@@ -1260,7 +1261,8 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
         name = s.args[1]
         operand = _rw_is_operand_name(name)
         (operand || _symbol_in(name, candidates)) && _symbol_get(bindings, name, 0) == 1 || continue
-        rhs = s.args[2]
+        # What an operand asks besides is answered there (`_scan_moved_operands`).
+        rhs = operand && _asks_beside(s.args[2]) ? s.args[2].args[2] : s.args[2]
         reads = setdiff(_kernel_loop_symbols!(Set{Symbol}(), rhs),
                         _local_symbols!(Set{Symbol}(), rhs))
         _any_of(r -> r in dynamic && !(r in allowed) && !haskey(operands, r), reads) && continue
@@ -1272,6 +1274,30 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
         union!(allowed, own)
     end
     moved
+end
+
+# The program `ast` of a step, where an operand moved ahead of the loop no longer asks for the type of the
+# carry or of an entry, which has no value there. The type that the kernel declares for it answers, as in
+# `_scan_kept_locals`, and else the operand is a copy.
+_asks_beside(ex) = Meta.isexpr(ex, :call) && ex.args[1] == GlobalRef(@__MODULE__, :_owned_copy_beside)
+function _scan_moved_operands(op::_AuthoredScanOp, ast::Expr, moved, given)
+    _any_of(_rw_is_operand_name, moved) || return ast
+    signature, body = ast.args
+    params = Symbol[_signature_name(p) for p in signature.args[3:end]]
+    there = union!(Set{Symbol}(moved), (params[i] for i in _scan_shared_parameters(op)))
+    types = _given_types(op, given)
+    data = Set{Symbol}()
+    types === nothing || foreach(((name, T),) -> T === Any || _may_call_others(T) || push!(data, name), _zip(params, types))
+    function answered(s)
+        Meta.isexpr(s, :(=), 2) && _symbol_in(s.args[1], moved) && _rw_is_operand_name(s.args[1]) &&
+            _asks_beside(s.args[2]) || return s
+        call = s.args[2]
+        asked = filter(a -> !_symbol_in(a, data), call.args[3:end])
+        value = isempty(asked) ? call.args[2] : _all_of(a -> _symbol_in(a, there), asked) ?
+            Expr(:call, call.args[1], call.args[2], asked...) : _owned_argument(call.args[2])
+        Expr(:(=), s.args[1], value)
+    end
+    Expr(ast.head, signature, Expr(body.head, Any[answered(s) for s in body.args]...))
 end
 
 # Of the locals `moved` ahead of a scan, those whose value the steps' own calls may write
@@ -1816,8 +1842,8 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
         Any[callargs[i] for i in shared_positions]))
     push!(arguments, earlier)
     step_body = _embedded_statements(
-        step.ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix,
-        kept = _scan_kept_locals(op, moved, given))
+        _scan_moved_operands(op, step.ast, moved, given), arguments, Expr(:tuple, carry, output), offset;
+        moved, prefix, kept = _scan_kept_locals(op, moved, given))
     module_ref(name) = GlobalRef(@__MODULE__, name)
     start = gensym(:scan_history_offset)
     record = Any[
