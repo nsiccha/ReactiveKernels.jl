@@ -10,6 +10,8 @@ With registered Enzyme, a derivative near the ends of the floating-point range c
 
 A program may fill a stored array when the lengths agree and make a new array otherwise. In `benchmark/repro_enzyme_new_or_filled_array.jl`, both examples gave wrong gradients without an error when the stored arrays were empty on Julia 1.12.7 with registered Enzyme 0.13.234. The two-step example also gave a wrong value. When a longer array was needed, both examples printed the right result before their processes ended with a segmentation fault. On Julia 1.10.12 with registered Enzyme 0.13.233, all six changes of length raised `EnzymeRuntimeActivityError`. We ran the file once on each version.
 
+We also saw the process stop when a gradient prepared with `prepare_nonallocating` for a matrix step `y = x ./ 2` was called with matrices of different sizes. That was on Julia 1.12.7 with registered Enzyme 0.13.234, in one run for each of two kernels.
+
 ## A `BoundsError` in a gradient
 
 In a separate run on Julia 1.12.7 with registered Enzyme 0.13.234, three of 30 cases stopped with a `BoundsError` while computing a gradient. All three were among the 12 cases using a prepared non-allocating kernel.
