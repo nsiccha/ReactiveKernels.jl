@@ -3343,7 +3343,9 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
     refused = Set{Any}()
     _with_row_groups() do
         while true
-            q, speculative = _partial_speculate_bound(split, bound_values, refused)
+            q, loop_terms = _partial_split_loops(split, bound_values, refused)
+            q, speculative = _partial_speculate_bound(q, bound_values, refused)
+            merge!(speculative, loop_terms)
             q = _partial_bound_statistics(q, bound_values)
             q = _partial_index_runs(q, bound_values)
             boundary = _partial_boundary(q, bound_values)
@@ -3985,8 +3987,8 @@ struct _BoundEntry
     # Per plate-class tuple and types of the hoisted values, the inner-plate pass's
     # plate rewrites.
     rewrites::Dict{_ShapeKey,_PlateRewrites}
-    # The refusal key of each speculative arm node in the prefix, by recipe id
-    # (`_partial_speculate_bound`).
+    # The refusal key of each speculative arm node (`_partial_speculate_bound`)
+    # and each term of a loop (`_partial_split_loops`) in the prefix, by recipe id.
     speculative::Dict{Int,Any}
     # Per template key, the non-allocating programs its bindings share, those
     # prepared from its ordinary kernels and those a selecting caller prepared
@@ -4002,7 +4004,8 @@ struct _BoundEntry
 end
 
 # The entry of a bound port set whose speculative arm nodes in `refused` stay
-# in their arms (`_partial_speculate_bound`).
+# in their arms (`_partial_speculate_bound`), and whose terms of loops in
+# their loops (`_partial_split_loops`).
 function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     # Keep a cell's single-use argument producer inside the cell before bound
     # specialization can split a guarded producer into materialized arms.
@@ -4010,7 +4013,9 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     p = _compact_row_plan(p, bound_values)
     p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     p = _partial_split_bound(_normalize_plate_folds(p), bound_values)
+    p, loop_terms = _partial_split_loops(p, bound_values, refused)
     p, speculative = _partial_speculate_bound(p, bound_values, refused)
+    merge!(speculative, loop_terms)
     p = _partial_bound_statistics(p, bound_values)
     p = _partial_index_runs(p, bound_values)
     boundary = _partial_boundary(p, bound_values)

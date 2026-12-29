@@ -1,0 +1,120 @@
+# A `for` loop over bound data in a kernel that reuses its arrays (`prepare_nonallocating`):
+# the numbers and the errors of the ordinary kernel, no memory in a call, and the slopes.
+# See test_bound_loops.jl for the step that takes the data's terms out of the loop.
+module NonallocatingBoundLoopTests
+using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Test
+import Enzyme
+
+const V = Vector{Float64}
+@kernel by_loop(y::V, m::Float64, s::Float64) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(y)
+            t += -((log(y[i]) - m) / s)^2 / 2 - log(y[i]) - log(s)
+        end
+        t
+    end
+end
+@kernel in_arms(y::V, m::Float64) = begin
+    lp::Float64 = if m > 0
+        t = 0.0
+        for i in eachindex(y)
+            t += y[i] > 1 ? m * log(y[i]) / sum(y) : m
+        end
+        t
+    else
+        m
+    end
+end
+# The loop reads an array that the kernel makes in each call, and one of the data.
+@kernel by_group(y::V, g::Vector{Int}, b::V) = begin
+    shifted = 2.0 .* b
+    lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(y)
+            t -= (log(y[i]) - shifted[g[i]])^2 / 2
+        end
+        t
+    end
+end
+# One call: its number with its type, or its error with what it names.
+function outcome(f, x...)
+    try
+        value = f(x...)
+        (:number, typeof(value), value)
+    catch err
+        (:error, typeof(err), err isa DomainError ? err.val : nothing)
+    end
+end
+bytes(f::F, x::Vararg{Any,N}) where {F,N} = @allocated f(x...)
+# The arrays that a kernel keeps beside the data themselves.
+kept(f, data...) = filter(c -> c isa AbstractArray && !any(d -> d === c, data), collect(Any, f.constants))
+const G = [1, 2, 1, 2]
+const CASES = (
+    ("a loop", by_loop, (;), ((0.3, 1.2), (-0.4, 0.7))),
+    ("a loop in an arm", in_arms, (;), ((0.7,), (-0.7,), (1.9,))),
+    ("a loop beside an array of the call", by_group, (; g = G), (([0.3, -0.2],), ([1.0, 0.5],))))
+
+@testset "$name: the ordinary kernel's numbers, without memory" for (name, kernel, data, points) in CASES
+    y = [0.5, 1.5, 2.5, 4.0]
+    f = prepare(kernel; want = :lp, bound = (; y, data...))
+    k = prepare_nonallocating(f, first(points)...)
+    # The loop can be a function of its own here, which `code_expr` does not print.
+    @test occursin("_loop_read(", string(code_expr(f)))
+    @test !isempty(kept(f, y, G)) && isequal(kept(k, y, G), kept(f, y, G))
+    for x in points
+        @test k(x...) === f(x...)
+        @test bytes(k, x...) == 0
+    end
+end
+const calls = Ref(0)
+counted_log(x) = (calls[] += 1; log(x))
+@kernel counted(y::V, m::Float64) = begin
+    lp::Float64 = begin
+        t = 0.0
+        for i in eachindex(y)
+            t += m * counted_log(y[i]) + counted_log(y[i])
+        end
+        t
+    end
+end
+@testset "the data's term is computed when the data are bound, and in no call" begin
+    y = [0.5, 1.5, 2.5]
+    calls[] = 0
+    f = prepare(counted; want = :lp, bound = (; y))
+    at_binding = calls[]
+    k = prepare_nonallocating(f, 0.7)
+    numbers = k(0.7), k(0.8)
+    @test at_binding == length(y) && calls[] == at_binding
+    @test numbers[1] ≈ 1.7 * sum(log, y) && numbers[2] ≈ 1.8 * sum(log, y)
+end
+@testset "$name: the ordinary kernel's errors" for (name, kernel, data, points) in CASES
+    f = prepare(kernel; want = :lp, bound = (; y = [0.5, 1.5, -2.5, 4.0], data...))
+    k = prepare_nonallocating(f, last(points)...)
+    for x in points
+        first_call = outcome(k, x...)
+        @test isequal(first_call, outcome(f, x...))
+        # The loop in an arm asks for `y[i] > 1` before it takes the logarithm.
+        kernel === in_arms ? (@test first_call[2] === Float64) : (@test first_call == (:error, DomainError, -2.5))
+    end
+    # Rows that the caller adds after `prepare`.
+    y = [0.5, 1.5, 2.5, 4.0]
+    k = prepare_nonallocating(prepare(kernel; want = :lp, bound = (; y, data...)), first(points)...)
+    push!(y, 3.0)
+    @test outcome(k, first(points)...) == (:error, DimensionMismatch, nothing)
+end
+@testset "slopes" begin
+    backend = AutoEnzyme(mode = Enzyme.Reverse)
+    y = [0.5, 1.5, 2.5, 4.0]
+    k = prepare_nonallocating(prepare(by_group; want = :lp, bound = (; y, g = G)), [0.3, -0.2])
+    ad = prepare_ad(k, backend, [0.3, -0.2]; active = :b, type_stability = :error)
+    slopes = zeros(2)
+    for b in ([0.3, -0.2], [1.0, 0.5])
+        value, _ = ad_value_and_gradient!(ad, slopes, b)
+        @test value === k(b)
+        @test slopes ≈ [2 * sum(log(y[i]) - 2b[j] for i in eachindex(y) if G[i] == j) for j in 1:2] rtol = 1e-13
+        gradient_bytes(ad::A, slopes, b) where {A} = @allocated ad_value_and_gradient!(ad, slopes, b)
+        @test gradient_bytes(ad, slopes, b) == 0
+    end
+end
+end
