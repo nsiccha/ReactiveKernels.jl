@@ -1,12 +1,19 @@
 # Changelog
 
-## 0.1.19
+## 0.1.20
 
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type
   or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
   `cpp_entry` and `cpp_data_split` do the same, and the split lists the type it took in `types`.
+
+## 0.1.19
+
+- `cpp_source` takes a loop with the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it, such
+  as a gradient of ReactiveKernelsDerivatives. It prints the loop as it does one under
+  `@simd` itself. It was refused as "source construct `loopinfo`".
 
 ## 0.1.18
 

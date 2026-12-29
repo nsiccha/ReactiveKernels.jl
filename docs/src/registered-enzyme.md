@@ -10,6 +10,10 @@ With registered Enzyme, a derivative near the ends of the floating-point range c
 
 A program may fill a stored array when the lengths agree and make a new array otherwise. In `benchmark/repro_enzyme_new_or_filled_array.jl`, both examples gave wrong gradients without an error when the stored arrays were empty on Julia 1.12.7 with registered Enzyme 0.13.234. The two-step example also gave a wrong value. When a longer array was needed, both examples printed the right result before their processes ended with a segmentation fault. On Julia 1.10.12 with registered Enzyme 0.13.233, all six changes of length raised `EnzymeRuntimeActivityError`. We ran the file once on each version.
 
+## Vectors that grow with `push!`
+
+On Julia 1.10, a gradient through a vector that grows with `push!` can be wrong without an error. The smallest case in `benchmark/repro_enzyme_vector_push.jl` is `s = [x[1]^2]; push!(s, x[2]^2); s[1] + 3s[2]`: the derivative in `x[1]` came out as 0, and `2x[1]` is right. On Julia 1.10, four of the six functions in that file gave wrong gradients with Enzyme 0.13.233, 0.13.238 and 0.13.239 (the first two on 1.10.14, the last on 1.10.12). On Julia 1.12.7 the same four were right with all three versions, but a function that keeps its numbers in a `Vector{Any}` stopped with an `IllegalTypeAnalysisException`. The one function whose vector has its length from the start was right in all six runs. No other registered version was run. The fault is in Enzyme: its `dogfood` line got all six right on both Julia versions, at `997c1cc0` with libEnzyme build `26c3539c` on 1.10.12 and at `450d6d98` with build `f534cd91` on 1.12.7.
+
 ## A `BoundsError` in a gradient
 
 In a separate run on Julia 1.12.7 with registered Enzyme 0.13.234, three of 30 cases stopped with a `BoundsError` while computing a gradient. All three were among the 12 cases using a prepared non-allocating kernel.

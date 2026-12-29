@@ -182,6 +182,90 @@ end
     @test prepare_into(shifted)(view(v, 4:6), x, Reversed(view(v, 1:3))) == [4.0, 12.0, 101.0]
 end
 
+# The search for the destination in nested data notes what it has seen, in a table, unless
+# the type of the entries bounds what it can find there.
+struct Tree
+    data::Vector{Float64}
+    kids::Vector{Tree}
+end
+struct SparseTree
+    data::Vector{Float64}
+    kids::Vector{Union{Nothing,SparseTree}}
+end
+mutable struct Link
+    data::Vector{Float64}
+    next::Union{Nothing,Link}
+end
+mutable struct Labelled
+    rows::Vector{Vector{Float64}}
+    label::String
+end
+struct Subject
+    table::Vector{Vector{Float64}}
+end
+const Record = @NamedTuple{h::Float64, density::Float64}
+walk(d, x) = RK._into_aliases(d, x)
+walk_bytes(d, x) = (walk(d, x); walk(d, x); @allocated walk(d, x))
+walk_findings(d, x) = RK._level_code_findings(:all, walk, (typeof(d), typeof(x)))
+# A destination that counts the arrays it is compared with.
+struct Compared
+    n::Base.RefValue{Int}
+end
+RK._into_storage_overlap(c::Compared, ::AbstractArray) = (c.n[] += 1; false)
+@testset "the search in nested data" begin
+    @test all(RK._type_bounds_walk, (Vector{Float64}, Vector{Record}, Base.RefValue{Float64},
+        Tuple{Vector{Float64},Vector{Float64},String}, Union{Nothing,Vector{Int}}))
+    @test !any(RK._type_bounds_walk, (Vector{Vector{Float64}}, Labelled, Subject, Tree, SparseTree,
+        Link, Any, Vector{Any}, Function, Base.RefValue{Any}, Base.RefValue{Vector{Float64}},
+        Tuple{Vector{Float64},Link}))
+
+    d = [1.0, 2.0]
+    rows = ([[3.0], d], (; a = [[3.0]], b = [[4.0], d]), [(; row = [3.0]), (; row = d)])
+    deeper = ([[[3.0]], [[4.0], d]], Labelled([[3.0], d], "a"),
+              [Labelled([[3.0]], "a"), Labelled([d], "b")], [Subject([[3.0]]), Subject([d])])
+    for value in (rows..., deeper...)
+        apart = deepcopy(value)
+        @test walk(d, value) && !walk(d, apart)
+        @test isempty(walk_findings(d, value))
+    end
+    for value in (rows..., [[Record((0.1, 0.0))], Record[]])
+        @test walk_bytes(d, deepcopy(value)) == 0
+    end
+    # Mutable entries are noted in one table, not in one each.
+    boxes(n) = [Ref([Float64(i)]) for i in 1:n]
+    @test walk_bytes(d, boxes(8)) == walk_bytes(d, boxes(1))
+    # An entry that was never set holds no array.
+    partial = Vector{Vector{Float64}}(undef, 3)
+    @test !walk(d, partial)
+    partial[3] = d
+    @test walk(d, partial)
+
+    # Five entries share a table of ten rows, which is searched once.
+    table = [[Float64(i)] for i in 1:10]
+    compared = Compared(Ref(0))
+    @test !walk(compared, [Subject(table) for _ in 1:5])
+    @test compared.n[] == 1 + 5 + 10
+
+    tree = Tree([3.0], [Tree([4.0], Tree[])])
+    push!(tree.kids[1].kids, tree)
+    sparse = SparseTree([3.0], [nothing])
+    push!(sparse.kids, sparse)
+    link = Link([3.0], Link([4.0], nothing))
+    link.next.next = link
+    anything = Any[[3.0], 1]
+    push!(anything, anything)
+    for (value, held) in ((tree, tree.kids[1].data), (sparse, sparse.data), (link, link.next.data),
+                          (anything, anything[1]))
+        @test !walk(d, value) && walk(held, value)
+    end
+    # These types are concrete, so the table of what was seen is no fault of theirs.
+    @test isempty(walk_findings(d, tree)) && isempty(walk_findings(d, sparse)) &&
+          isempty(walk_findings(d, link))
+    # What a caller leaves untyped is still reported.
+    @test any(f -> f.kind === :dynamic, walk_findings(d, anything))
+    @test any(f -> f.kind === :dynamic, walk_findings(d, Loose(d)))
+end
+
 @kernel weighted(x::AbstractVector{Float64}, D::AbstractMatrix{Float64}) = begin
     total::Float64 = sum(D * x)
     return total

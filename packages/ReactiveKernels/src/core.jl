@@ -120,6 +120,7 @@ function __init__()
     foreach(setting -> _clear_preference!(setting.preference), _PREPARATION_SETTINGS)
     # and its own `plate_reverse` preference (`plate_reverse.jl`).
     _clear_preference!(_PLATE_REVERSE_PREFERENCE)
+    Base.Experimental.register_error_hint(_declared_view_hint, MethodError)
     nothing
 end
 
@@ -2856,6 +2857,12 @@ Base.show(io::IO, ::_AuthoredInputCheck{T,Name}) where {T,Name} =
 @inline function (check::_AuthoredInputCheck{T})(value) where {T}
     value isa T || throw(MethodError(check, (value,)))
     nothing
+end
+# What the refusal of an array adds where a view is declared (`__init__`).
+function _declared_view_hint(io, e, argument_types, keywords)
+    e.f isa _AuthoredInputCheck{<:SubArray} && e.args isa Tuple{Array} || return
+    print(io, "\nThe argument is declared as a view, and a part `x[index]` is a copy. ",
+          "Write `view(x, index)` for a view.")
 end
 
 # A live inlined call checks every supplied argument before its body. `body`
