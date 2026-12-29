@@ -29,6 +29,7 @@ module ProceduresCpp
 
 using ReactiveKernels.Procedures
 import ..ReactiveKernels: _each, _zip
+import ..ReactiveKernelsCpp: _cpp_is_word
 import ReactiveKernels.Procedures: spelling, reserved_names, variable, temporary, literal, shifted, extent, within,
     at_least, more_than, at_most, negated, successor, fits, call_of, slice_of, copied, placeholder,
     block, assign!, assign_all!, check!, store!, branch!, counted!, forever!, leave_unless!, choose!
@@ -102,16 +103,6 @@ end
 
 # --- names --------------------------------------------------------------------------
 
-const KEYWORDS = Set{String}(split("""
-    alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class
-    compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype
-    default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline
-    int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register
-    reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch template
-    this thread_local throw true try typedef typeid typename typeof union unsigned using virtual void volatile wchar_t
-    while xor xor_eq
-    std int64_t int32_t uint64_t uint32_t
-    NULL NAN INFINITY HUGE_VAL EOF errno assert INT64_MIN INT64_MAX SIZE_MAX linux unix"""))
 # What the printed function itself names: temporaries, marks, the types of
 # the callees, and everything of the runtime.
 const OWN_NAMES = r"^(t[0-9]+|mark[0-9]+|F[0-9]+|rk_.*|RK_.*)$"
@@ -121,7 +112,7 @@ const OWN_NAMES = r"^(t[0-9]+|mark[0-9]+|F[0-9]+|rk_.*|RK_.*)$"
 function cpp_spelling(name::Symbol)
     text = replace(String(name), r"[^A-Za-z0-9_]" => c -> string("u", string(codepoint(only(c)); base = 16)))
     text = replace(text, r"__+" => "_")
-    free = occursin(r"^[A-Za-z]", text) && !(text in KEYWORDS) && !occursin(OWN_NAMES, text)
+    free = occursin(r"^[A-Za-z]", text) && !_cpp_is_word(text) && !occursin(OWN_NAMES, text)
     Symbol(free ? text : "v_" * lstrip(text, '_'))
 end
 spelling(::CppTarget, name::Symbol) = cpp_spelling(name)
@@ -324,7 +315,7 @@ A `ProcedureError` says what has no C++ form: a value of another type, a
 callee that is not an open call.
 """
 function cpp_function(p::Procedure; name::Union{Symbol,AbstractString} = cpp_spelling(p.name))
-    occursin(r"^[A-Za-z][A-Za-z0-9_]*$", String(name)) && !(String(name) in KEYWORDS) ||
+    occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", String(name)) && !_cpp_is_word(String(name)) ||
         throw(ProcedureError("`", name, "` is not a name for a C++ function"))
     types = Dict(v.name => cpp_type(v.type) for v in p.variables)
     t = CppTarget(p)
