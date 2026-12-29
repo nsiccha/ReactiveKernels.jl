@@ -585,14 +585,19 @@ end
     terms = slope(Shorter.log_of_quotients_by_entry, w, y, a)
     @test terms[1:3] == ((a ./ (w ./ y)) ./ y)[1:3]
     @test terms[4:6] == a[4:6] ./ w[4:6]
+    # Both steps are normal numbers in this one, and only the last division leaves the range.
+    @test slope(Shorter.log_of_quotients_by_entry, [1.0], [0.9913264050649684], [floatmax()]) == [floatmax()]
     # What is 0, infinite or `NaN` by right stays so.
     @test isequal(slope(Shorter.log_of_quotients_by_entry, [1.5, 0.0, Inf, NaN], [2.0, 2.0, 2.0, 2.0], [0.0, 3.0, 3.0, 3.0]), [0.0, Inf, 0.0, NaN])
     # Sums that were right because two errors cancelled: the last term was 0 in the first and tiny
     # on the way in the second, and is right now (todo `1ovqamw`).
-    w, y = 3.0, [3.0, 3.0, 3.0, 2.0^-1000]
-    @test_broken slope(Shorter.log_of_quotients, w, y, 2.0^-100 .* [u, u + 1, -2u + 2, -0.75]) * 2.0^100 == 0.75   # 0.5
-    y[4] = 2.0^-974
-    @test_broken slope(Shorter.log_of_quotients, w, y, 2.0^-100 .* [u, u + 1, -2u + 2, 2.25]) * 2.0^100 == 1.75    # 1.5
+    for (yn, an, term, right, known) in ((2.0^-1000, -0.75, -0.25, 0.75, 0.5), (2.0^-974, 2.25, 0.75, 1.75, 1.5))
+        y, a = [3.0, 3.0, 3.0, yn], 2.0^-100 .* [u, u + 1, -2u + 2, an]
+        @test slope(Shorter.log_of_quotients_by_entry, fill(3.0, 4), y, a)[4] * 2.0^100 == term
+        got = slope(Shorter.log_of_quotients, 3.0, y, a) * 2.0^100
+        @test got in (right, known)
+        @test_broken got == right
+    end
 end
 @testset "the slope beside a whole number, where the other number has 32 bits" begin
     g = prepare(gradient_kernel(Shorter.whole_and_short; active = :x))
