@@ -27,6 +27,42 @@ Emission.translated_type(::Scope, x) = typeof(x)
 struct OtherTarget <: Emission.Target end
 Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) = "header of $name"
 
+# The value of a chain, and the operands it computed in their order. Each operand is a
+# name, a call, or a call that gives the name before or after it another value first.
+module Chains
+Base.Experimental.@compiler_options compile=min optimize=0 infer=false
+const COMPUTED = Int[]
+computed(k, v) = (push!(COMPUTED, k); v)
+function run_chain(ex, values)
+    names = [Symbol(:x, k) for k in eachindex(values)]
+    f = @eval (() -> (let; $((:($n = $v) for (n, v) in zip(names, values))...); $ex; end))
+    empty!(COMPUTED)
+    value = Base.invokelatest(f)
+    value, copy(COMPUTED)
+end
+function chain(operators, kinds)
+    n = length(kinds)
+    operand(k) = kinds[k] === :name ? Symbol(:x, k) : kinds[k] === :call ? :(computed($k, $(Symbol(:x, k)))) :
+        :(($(Symbol(:x, mod1(kinds[k] === :before ? k - 1 : k + 1, n))) = 2; computed($k, $(Symbol(:x, k)))))
+    Expr(:comparison, operand(1), (x for k in 2:n for x in (operators[k-1], operand(k)))...)
+end
+end
+@testset "dotted chains are computed as Julia computes them" begin
+    for (n, kinds) in ((3, (:name, :call, :before, :after)), (4, (:name, :call)), (5, (:call,)))
+        differ = Any[]
+        for operators in Iterators.product(fill((:<, :.<), n - 1)...), ks in Iterators.product(fill(kinds, n)...)
+            :.< in operators || continue
+            # Julia reads a value that was never set where the first of these fails.
+            unset = operators in ((:<, :<, :<, :.<), (:<, :<, :.<, :.<))
+            for values in (unset ? (1:n,) : (1:n, n:-1:1, [1; n:-1:2]))
+                ex = Chains.chain(operators, ks)
+                Chains.run_chain(written_comparisons(ex), values) == Chains.run_chain(ex, values) || push!(differ, (ex, values))
+            end
+        end
+        @test isempty(differ)
+    end
+end
+
 @testset "Emission" begin
     @testset "expressions" begin
         call = :(map(xs; init = 0) do x
@@ -49,6 +85,12 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         @test all(ex -> dotted_keywords(refuse, ex) === nothing, (:x, :(f.(x)), :(f(x; k = 1)), :(x.k), :(x .+ 1)))
         @test_throws Refused dotted_keywords(refuse, :(f.(x; k...)))
         @test_throws Refused dotted_keywords(refuse, :(f.(x...; k = 1)))
+        # A dotted chain (snag `jax-and-cpp-sour-45e4ef5c`).
+        @test written_comparisons(:(w .* (0 .< w .<= b))) == :(w .* ((0 .< w) .& (w .<= b)))
+        @test written_comparisons(:(a < b < c .< d)) == :((a < b < c) .& (c .< d))
+        m = Symbol("compared#1")
+        @test written_comparisons(:(a .< f(b) .< c)) == Expr(:block, :($m = f(b)), :((a .< $m) .& ($m .< c)))
+        @test all(ex -> written_comparisons(ex) === ex, (:x, :(a < b < c), :(a .< b), :(@. a .< b .< c), :(:(a .< b .< c))))
         @test binder_names!(Set{Symbol}(), :((a, (; b, c::Int)))) == Set([:a, :b, :c])
         @test splice_static_parameters(:(exp(k * x)), (; k = 2)) == :(exp(2 * x))
         @test splice_static_parameters(:(k = 1; k), (; k = 2)) == :(k = 1; k)

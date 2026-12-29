@@ -261,7 +261,8 @@ struct _CppInlined
     depth::Int
 end
 _cpp_source_body(body) =
-    _cpp_inline_local_functions(_local_functions_filled(_split_property_destructuring(_kernel_native_broadcasts(body))))
+    _cpp_inline_local_functions(_local_functions_filled(_split_property_destructuring(
+        _kernel_native_broadcasts(Emission.written_comparisons(body)))))
 function _cpp_inline_local_functions(body)
     _cpp_defines_function(body) || return body
     outer = union!(Set{Symbol}(_cpp_assigned_names!(Symbol[], body)), _cpp_declared_locals!(Symbol[], body))

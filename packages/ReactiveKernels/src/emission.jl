@@ -12,8 +12,8 @@ plan, its recipes and operations); those are not declared.
   [`written_generators`](@ref), [`translates_whole_branch`](@ref),
   [`captured_values`](@ref), [`record_module`](@ref).
 - Reading expressions: [`desugar_do`](@ref), [`dotted_keywords`](@ref),
-  [`without_line_numbers`](@ref), [`splice_static_parameters`](@ref),
-  [`binder_names!`](@ref), [`symbols_read!`](@ref).
+  [`written_comparisons`](@ref), [`without_line_numbers`](@ref),
+  [`splice_static_parameters`](@ref), [`binder_names!`](@ref), [`symbols_read!`](@ref).
 - Running a translation: [`in_latest_world`](@ref), [`is_internal_function`](@ref),
   [`is_internal_module`](@ref).
 - Asked of a target by the stable rewrites: [`translated_value`](@ref),
@@ -37,11 +37,11 @@ import ..ReactiveKernels
 import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _KernelBranch, _NoKernelSource,
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
-    _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
+    _broadcast_operator_callee, _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
     _symbol_dict, _symbol_haskey, _tuple, _vector, _zip
 
 export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
-    desugar_do, dotted_keywords, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
+    desugar_do, dotted_keywords, written_comparisons, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
     in_latest_world, is_internal_function, is_internal_module,
     translated_value, enclosing_value, translated_type,
     SplitJudge, split_input!, split_read!, split_prepares, split_bind!, split_type,
@@ -517,6 +517,75 @@ function dotted_keywords(refuse, ex)
     lambda = Expr(:->, Expr(:tuple, elements...),
                   Expr(:call, ex.args[1], Expr(:parameters, passed...), elements...))
     (; operands, keywords, order, lambda)
+end
+
+"""
+    written_comparisons(ex) -> ex
+
+`ex` with each chain of comparisons that has a dotted one written out as Julia
+runs it: `a .< b .< c` is `(a .< b) .& (b .< c)`. Unlike `a < b < c`, it computes
+every operand. In a chain of both kinds, plain comparisons beside each other keep
+their `&&`: `a < b < c .< d` is `(a < b < c) .& (c .< d)`, and those after the last
+dotted one compute the next operand only where the one before holds. An operand
+that is computed and stands in two comparisons gets a name, so that it is computed
+once, and so does each one that Julia computes before it:
+
+    begin
+        m = f.(b)
+        (a .< m) .& (m .< c)
+    end
+
+The names do not stand in `ex`. Quoted code and the arguments of a macro stay as
+written, and so does `ex` itself where it has no such chain.
+
+`f() < g() < h() .< c` and longer ones of this kind read a value that was never
+set where the first comparison fails, in Julia 1.10 and 1.12. Here `&&` holds for
+them as for the others.
+"""
+function written_comparisons(ex)
+    has_dotted_chain(ex) || return ex
+    _written_comparisons(ex, all_symbols!(Set{Symbol}(), ex))
+end
+
+is_dotted_chain(ex) = Meta.isexpr(ex, :comparison) &&
+    any(op -> _broadcast_operator_callee(op) !== nothing, @view ex.args[2:2:end])
+has_dotted_chain(ex) = ex isa Expr && !(ex.head in (:quote, :inert, :meta, :macrocall)) &&
+    (is_dotted_chain(ex) || any(has_dotted_chain, ex.args))
+
+function _written_comparisons(ex, taken)
+    has_dotted_chain(ex) || return ex
+    ex = Expr(ex.head, Any[_written_comparisons(a, taken) for a in ex.args]...)
+    is_dotted_chain(ex) ? _written_chain(ex.args[1:2:end], ex.args[2:2:end], taken) : ex
+end
+
+function _written_chain(operands, operators, taken)
+    dotted = Bool[_broadcast_operator_callee(op) !== nothing for op in operators]
+    computed = something(findlast(dotted)) + 1
+    # Julia computes an operand of two comparisons ahead of the first one's left side.
+    order = collect(1:computed)
+    if length(operators) > 2 && !dotted[1] && dotted[3] && operands[3] isa Expr
+        order[1:3] = operands[2] isa Expr ? [2, 3, 1] : [3, 1, 2]
+    elseif length(operators) > 1 && operands[2] isa Expr
+        order[1:2] = [2, 1]
+    end
+    named = something(findlast(j -> 1 < j <= length(operators) && operands[j] isa Expr, order), 0)
+    statements, operands = Any[], Any[operands...]
+    for j in @view order[1:named]
+        operands[j] isa Expr || continue
+        name = _untaken!(taken, :compared)
+        push!(statements, Expr(:(=), name, operands[j]))
+        operands[j] = name
+    end
+    # Each dotted comparison, and each run of plain ones, is an operand of `.&`.
+    parts, start = Any[], 1
+    for k in eachindex(operators)
+        k < length(operators) && !dotted[k] && !dotted[k+1] && continue
+        push!(parts, start == k ? Expr(:call, operators[k], operands[k], operands[k+1]) :
+            Expr(:comparison, operands[start], (x for j in start:k for x in (operators[j], operands[j+1]))...))
+        start = k + 1
+    end
+    value = foldl((a, b) -> Expr(:call, :.&, a, b), parts)
+    isempty(statements) ? value : Expr(:block, statements..., value)
 end
 
 """

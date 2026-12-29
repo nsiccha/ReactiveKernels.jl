@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.12
+
+- `gradient_kernel` takes a dotted chain of comparisons, as in `sum(q .* (0.0 .< q .< b))`,
+  also with plain comparisons in it (`0.0 < b .< q`). It stopped with "a branch on a
+  BitVector". Needs ReactiveKernels 0.2.451.
+
 ## 0.1.11
 
 - **Fixed:** for an empty array, the gradient of a kernel that uses `sum(exp, x)` now reports an empty reduction instead of returning 0 beside the

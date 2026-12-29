@@ -1412,6 +1412,9 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
         rhs = condition(arm(ex.args[2], under(conjunction ? c : neg)))
         return mapped(predicate!(ctx, conjunction ? (&) : (|), (c, rhs)), true)
     elseif Meta.isexpr(ex, :comparison)
+        # A chain with a dot goes entry by entry.
+        written = RK.Emission.written_comparisons(ex)
+        written === ex || return child(RK._kernel_native_broadcasts(written))
         # Julia stops at the first comparison that fails, as && does.
         pairs = [Expr(:call, ex.args[i], ex.args[i-1], ex.args[i+1]) for i in 2:2:length(ex.args)-1]
         return child(foldr((a, b) -> Expr(:&&, a, b), pairs))

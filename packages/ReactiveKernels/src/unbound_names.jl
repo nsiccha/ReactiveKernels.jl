@@ -171,8 +171,7 @@ Base.@nospecializeinfer function _read_operation_names!(reads::_NameReads, @nosp
     record === nothing && return nothing
     native = _source_native(record)
     native === nothing || return _read_closure_names!(reads, native)
-    companion = _native_generated_function(getfield(record, :companion))
-    _read_names!(reads, RuntimeGeneratedFunctions.get_expression(companion), nothing)
+    _read_names!(reads, _stored_expression(getfield(record, :companion)), nothing)
 end
 
 # The plan of the kernel operation or value `x` runs, or `nothing`.

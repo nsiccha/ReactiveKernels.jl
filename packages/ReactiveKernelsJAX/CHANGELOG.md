@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.1.25
+
+- **Fixed wrong values in generated modules and `prepare_data`.** After
+  `x = c > 0 ? 1 : 2.0`, `typeof(x) <: Integer` now follows the branch that
+  chose `x`. An integer `ifelse` keeps that choice too, and loop variables
+  over `Int32(1):Int32(3)` have type `Int32`. Previously, tests and method
+  calls could silently use the promoted type, even on the first step of a
+  loop. Re-export affected modules and prepare the data again.
+- `jax_source` checks which Julia methods the possible types select. If
+  different user methods apply, or a type test cannot be decided, export
+  names the call or test in a `JAXEmissionError`. For example, a view
+  satisfies `isa AbstractVector` when its rank is one, but dense storage
+  alone cannot answer `isa Vector`.
+- A device branch can choose between vector literals of different lengths.
+  If a branch changes the element type of a carried array, export reports
+  the incompatible types. Both cases used to fail when JAX traced the branch.
+
+## 0.1.24
+
+- **Fixed, wrong values and gradients:** When Julia selected a more specific
+  method without `@traceable`, `jax_source` could use the body of a broader
+  `@traceable` method. This affected calls without explicit keywords, including
+  calls that use keyword defaults. Re-export affected modules and run
+  `prepare_data` again.
+
+## 0.1.23
+
+- `jax_source` translates `rk_try_largest_eigenvalue` from ReactiveKernels
+  0.2.452 using JAX's LOBPCG solver. The Julia product acts on each column
+  of a small block of vectors. Each chain gets its own estimate and flag.
+
+## 0.1.22
+
+- `jax_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
+  also with plain comparisons in it (`0.0 < b .< w`). It stopped with "`.<` is not
+  defined in module `Main`". Needs ReactiveKernels 0.2.451.
+
+## 0.1.21
+
+- **Fixed:** `jax_source` translates `div`, `fld` and `cld` of a float and an
+  integer, such as `div(7.0, 2)`, and `typeof(x) === typeof(y)`. It wrote
+  `if (<type> is <type>):`, and Python could not load the module.
+  A comparison that depends on the data, such as `typeof(x) === Float64`
+  after `x = c > 0 ? 1 : 2.0`, is refused by name. So is one in or after a
+  loop whose steps change the type of `x`, and one of two array types with the
+  same element type and number of dimensions, such as
+  `typeof(x) === Vector{Float64}`: `x` can be a view or a range in Julia.
+- In a program that compares types, `jax_source` also refuses a call for which
+  such an `x` selects one of several methods that a user or a package defines,
+  an array whose element type depends on the data, a scan whose steps change the
+  type of its carry, and a range whose entries are not `Int`s, such as
+  `Int32(1):Int32(3)`. When checking a call would require enumerating more
+  than 64 combinations of argument types, export stops with a diagnostic.
+- `jax_source` refuses a program in which a type or a function would reach the
+  module's text as such a placeholder. The message quotes the line.
+
 ## 0.1.20
 
 - **Fixed, wrong values:** an `end` in a `getindex` or `view` call that stands in

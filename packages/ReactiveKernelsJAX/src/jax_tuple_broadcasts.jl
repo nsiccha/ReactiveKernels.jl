@@ -57,6 +57,10 @@ function _jax_tuple_entries(ctx::_JaxContext, f, args::Vector{_PyVal}, counts)
     for (k, n) in enumerate(counts)
         n === nothing && continue
         fields = _jax_operand_fields(ctx, args[k], n)
+        # The vector has the promoted type of a field that a branch or a loop gives two types.
+        n != 1 && _jax_keeps_types(ctx) && _any_of(_jax_several_types, fields) &&
+            _jax_error("a broadcast of an array and a tuple with a field whose type depends on the data, ",
+                       "in a program that compares types", _jax_where(ctx))
         entries[k] = n != 1 ? _jax_fields_vector(ctx, _jax_alike_fields(ctx, f, args, k, fields)) :
             _jax_is_scalar(only(fields).T) || _jax_translation_only(only(fields)) ? only(fields) :
             _jax_call_positional(ctx, Ref, fields)

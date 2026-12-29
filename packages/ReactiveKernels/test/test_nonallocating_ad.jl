@@ -180,7 +180,10 @@ end
     for p in ([0.2 + 0.1 * cos(i) for i in 1:m], fill(0.3, m))
         gradient = similar(p)
         value, _ = ad_value_and_gradient!(reverse, gradient, p, A, W, r)
-        @test value == reference(p, A, W, r)
+        # Base's `sum` adds under `@simd`, which leaves the order to the compiler, and
+        # Enzyme compiles its own copy of that loop. On Julia 1.13 with bounds checks
+        # the plain sum is one unit off in the last digit and Enzyme's is exact.
+        @test value ≈ reference(p, A, W, r) rtol = 1e-14
         @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, x -> reference(x, A, W, r), p)[1]
         @test warm_bytes(reverse, gradient, p) == 0
     end

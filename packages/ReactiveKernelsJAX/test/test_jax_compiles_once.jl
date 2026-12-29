@@ -60,6 +60,20 @@ for i in (:first, :second, :third)
             $total = $helper($left) + $right
         end
     end
+    let (left, right, total) = ports(:compared, :left, :right, :total)
+        @eval @kernel $(Symbol(:compared_, i))($left::Float64, $right::Float64) = begin
+            $total = div($left, 2) * $right
+        end
+    end
+    let (left, right, total) = ports(:several, :left, :right, :total), helper = Symbol(:several_types_, i)
+        @eval @traceable function $helper(c, d)
+            x = c > 0 ? 1 : 2.0
+            typeof(d) === Float64 ? x + d : d
+        end
+        @eval @kernel $(Symbol(:several_, i))($left::Float64, $right::Float64) = begin
+            $total = $helper($left, $right)
+        end
+    end
     let (xs, scale, total) = ports(:store, :xs, :scale, :total), helper = Symbol(:store!_, i)
         @eval @traceable function $helper(out, x)
             for k in eachindex(x)
@@ -140,6 +154,8 @@ const FORMS = [
     "a kernel that calls another" => scalars(:child),
     "a kernel that calls a prepared one" => scalars(:prepared),
     "a kernel that calls a function of its own" => scalars(:own),
+    "a kernel that compares types" => scalars(:compared),
+    "one with a value of two types" => scalars(:several),
     "one that writes into its argument" => rows(:store),
     "one that takes a function" => scalars(:given),
     "one with a keyword" => scalars(:keyed),
