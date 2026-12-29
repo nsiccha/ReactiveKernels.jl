@@ -50,6 +50,48 @@ end
     end
     total::Float64 = a + b
 end
+# Loops that stand in an expression: a generator's `sum` over a range is one, and
+# so is every loop of a recipe, whose source stands in a `let`.
+@kernel with_sums(x::Vector{Float64}, w::Vector{Float64}, n::Int) = begin
+    alone::Float64 = sum(x[t] * w[n - t + 1] for t in 1:n)
+    inside::Float64 = 2.0 * exp(-sum(x[t] for t in 1:n)) + n
+    guarded::Float64 = sum(x[t]^2 for t in 1:n if x[t] > 0.5; init = 1.0)
+    nested::Float64 = sum(sum(x[i] * w[j] for j in 1:i) for i in 1:n)
+    named::Float64 = sum(x[n] for n in 1:n)          # the parameter's name
+    chosen::Float64 = n > 3 && sum(w[t] for t in 1:n) > 0 ? sum(abs(w[t]) for t in 1:n) : 0.0
+    parts = (n = sum(x[t] for t in 1:n), more = [sum(w[t] for t in 1:n), alone])
+    total::Float64 = alone + inside + guarded + nested + named + chosen + parts.n + sum(parts.more)
+end
+@kernel with_statements(x::Vector{Float64}, n::Int) = begin
+    narrow = begin
+        acc::Float32 = 0
+        for k in eachindex(x)
+            acc += x[k] / 3
+        end
+        acc
+    end
+    counted::Float64 = begin
+        i = 0
+        acc = 1.0
+        while i < n
+            i += 1
+            acc *= x[i]
+        end
+        acc + i
+    end
+    scoped::Float64 = let acc = 0.0, m = 2
+        last = 1.0
+        for i in 1:n
+            last *= 0.5
+            acc += m * x[i] * last
+        end
+        acc + last
+    end
+    total::Float64 = narrow + counted + scoped
+end
+@kernel with_end(x::Vector{Float64}) = begin
+    last::Float64 = x[sum(1 for t in 1:end)]
+end
 @kernel with_closure(x::Vector{Float64}, s::Float64) = begin
     v = map(t -> t > s ? t : s, x)
     total::Float64 = sum(v)
@@ -86,7 +128,13 @@ interpreted(k) = RK._once_program(k.ast) !== nothing
             ("every step's value", many_steps, Tuple(Symbol(:v, i) for i in 1:STEPS), (X,)),
             ("plates", with_plates, (:m, :q, :total), (X, Y, 0.7)),
             ("a scan", with_scan, (:e, :total), (X, 0.4)),
-            ("a choice", with_choice, (:v, :total), (X, true)))
+            ("a choice", with_choice, (:v, :total), (X, true)),
+            ("two loops", with_loops, (:a, :b, :total), (X,)),
+            ("generated sums", with_sums, (:alone, :inside, :guarded, :nested, :named, :chosen,
+                                           :parts, :total), (X, Y, 9)),
+            ("sums without a term", with_sums, (:guarded, :chosen), (X, Y, 0)),
+            ("typed and updated names", with_statements,
+             (:narrow, :counted, :scoped, :total), (X, 9)))
     k = prepare(kernel; want)
     @test interpreted(k)
     value = once(k, args...)
@@ -99,11 +147,8 @@ interpreted(k) = RK._once_program(k.ast) !== nothing
 end
 
 @testset "a loop is compiled as a function of its own" begin
-    # Two loops with a name of their own in common stay in the body.
-    for (kernel, args) in ((with_loops, (X,)), (with_closure, (X, 0.5)))
-        k = prepare(kernel; want = :total)
-        @test isequal(once(k, args...), k(args...))
-    end
+    k = prepare(with_closure; want = :total)
+    @test isequal(once(k, X, 0.5), k(X, 0.5))
     f, block, sym = :function, :block, Symbol
     loop(name) = :(for i in 1:n; t = i * x; $name = $name + t; end)
     apart(body, params...) = RK._loops_apart(Expr(f, Expr(:tuple, params...), body))
@@ -120,6 +165,44 @@ end
     @test left(apart(:(begin for i in 1:n; i > x && return i; end; return 0; end), :n, :x))
     @test left(apart(:(begin for i in 1:n; x = x + i; end; return x; end), :n, :x))
     @test RK._once_program(Expr(f, Expr(:tuple, :n), :(begin return map(i -> i + n, 1:n); end))) === nothing
+
+    # The program with its loops apart computes what the whole one does, errors
+    # included.
+    function agrees(body, params, args...)
+        ast = Expr(f, Expr(:tuple, params...), body)
+        attempt(call) = try call() catch err; typeof(err) end
+        @test !left(RK._loops_apart(ast))
+        value = attempt(() -> RK._run_once(RK._once_program(ast), args...))
+        @test isequal(value, attempt(() -> Base.invokelatest(RK.compile(ast), args...)))
+        value
+    end
+    # Two loops with names of their own in common, one that runs over a name of
+    # the body, and one whose name a later statement assigns.
+    @test agrees(:(begin a = 0; $(loop(:a)); b = 0; $(loop(:b)); return (a, b); end), (:n, :x), 3, 2) == (12, 12)
+    @test agrees(:(begin a = 0; for x in 1:x; a = a + x; end; return (a, x); end), (:x,), 3) == (6, 3)
+    @test agrees(:(begin a = 0; for i in 1:n; a = a + i; end; i = 5; return (a, i); end), (:n,), 3) == (6, 5)
+    # A loop is worth `nothing`.
+    @test agrees(:(begin s = 0; v = begin $(loop(:s)); end; return (v, s); end), (:n, :x), 3, 2) == (nothing, 12)
+    # A variable keeps its declared type in the loop.
+    halves(s) = :(begin $s; for i in 1:n; s += 0.5; end; return s; end)
+    @test agrees(halves(:(s::Float32 = 0)), (:n,), 3) === 1.5f0
+    for declared in (:(s::Int = 0), :(local s::Int = 0))
+        @test agrees(halves(declared), (:n,), 2) === InexactError
+    end
+    @test agrees(halves(:(local s = 0)), (:n,), 2) === 1.0
+    @test agrees(:(begin return let s::Int = 0; for i in 1:n; s += 0.5; end; s; end; end), (:n,), 2) === InexactError
+    # A `let` hides the names it binds and shares the others.
+    @test agrees(:(begin s = 1; r = 0
+        v = let s = s + 1, t = s; for i in 1:n; s = s + t; r = r + i; end; u = s; u; end
+        return (s, r, v); end), (:n,), 3) == (1, 6, 8)
+    # A loop that may not run.
+    @test agrees(:(begin return n > 2 && begin; s = 0; $(loop(:s)); s > 3; end; end), (:n, :x), 1, 2) === false
+    # A loop over a variable of the body stays, and so does one in an index that
+    # reads the index's `end`.
+    @test left(apart(:(begin i = 0; for outer i in 1:n; end; return i; end), :n))
+    k = prepare(with_end; want = :last)
+    @test !interpreted(k)
+    @test once(k, X) === X[end]
 end
 
 @testset "a loop is interpreted for few cells and compiled for many" begin
@@ -168,7 +251,10 @@ end
 @testset "the errors of an ordinary call" begin
     k = prepare(with_choice; want = :total)
     typed = prepare(with_choice; want = :total, exemplars = (X, true))
-    for (kernel, args) in ((k, (X,)), (k, (X, true, 1)), (k, (-X, true)), (typed, (Float32.(X), true)))
+    # Base has no value for a sum without a term.
+    empty = prepare(with_sums; want = :alone)
+    for (kernel, args) in ((k, (X,)), (k, (X, true, 1)), (k, (-X, true)), (typed, (Float32.(X), true)),
+                           (empty, (X, Y, 0)))
         expected = try Base.invokelatest(kernel, args...) catch err; err end
         @test expected isa Exception
         @test_throws typeof(expected) once(kernel, args...)
