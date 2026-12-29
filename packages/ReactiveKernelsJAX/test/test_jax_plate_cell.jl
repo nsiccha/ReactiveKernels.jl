@@ -158,15 +158,20 @@ end
     end
 end
 
-# Native cells read such an array only at the positions that the bound function
-# gives. JAX reads the whole array, whatever the index is.
-@testset "JAX cells find their indices with a bound function" begin
-    place(a, r, j) = a[2 * (r - 1) + j]
+# Native cells read such an array only at the positions that the function gives.
+# JAX reads the whole array, whatever the index is, and gives the same values.
+place(a, r, j) = a[2 * (r - 1) + j]
+@testset "JAX cells find their indices with a function" begin
+    have, want, types = (:x, :a, :rows, :picks, :row), :selected, (; row = Int)
+    x, a, rows, picks = [0.1, 0.2, 0.3, 0.4], [2, 3, 1, 2], [1, 2], [2, 1]
+    modules, expected = [], Any[]
     for cell in (:(sum(field[place(a, r, j)] for j in 1:2; init = 0.0)),
                  :(sum(field[end - place(a, r, j)] for j in 1:2; init = 0.0)),
                  :(sum(field[length(field) - place(a, r, j)] for j in 1:2; init = 0.0)),
-                 :(sum(sum(field[[place(a, r, j), 1]]) for j in 1:2; init = 0.0)))
-        source = :(bound_index(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+                 :(sum(sum(field[[place(a, r, j), 1]]) for j in 1:2; init = 0.0))),
+        bindings in ((;), (; place)), locality in (:ignore, :error)
+
+        source = :(found_index(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
             field = x[1:4]
             values = plate(rows) do r
                 $cell
@@ -176,13 +181,34 @@ end
             end
             return entries
         end)
-        kernel = kernel_from_expr(source; mod = @__MODULE__, bindings = (; place))
-        spec = plate_cell(kernel, :entries; index = :row, name = :selected)
-        have, want, types = (:x, :a, :rows, :picks, :row), :selected, (; row = Int)
-        x, a, rows, picks = [0.1, 0.2, 0.3, 0.4], [2, 3, 1, 2], [1, 2], [2, 1]
+        kernel = kernel_from_expr(source; mod = @__MODULE__, bindings)
+        spec = plate_cell(kernel, :entries; index = :row, name = :selected, locality)
         native = prepare(spec; have, want, bound = (; a, rows, picks))
         @test length(partition_footprint(native, x, 1).x) < 4
-        @test occursin("selected", string(jax_source(spec; have, want, types)))
+        push!(modules, jax_source(spec; have, want, types))
+        append!(expected, [native(x, row) for row in 1:2])
+    end
+    # An array without a row form is still refused by name, as in native preparation.
+    whole = kernel_from_expr(:(found_whole(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        field = cumsum(x)
+        values = plate(rows) do r
+            sum(field[place(a, r, j)] for j in 1:2; init = 0.0)
+        end
+        entries = plate(picks) do p
+            exp(values[p])
+        end
+        return entries
+    end); mod = @__MODULE__)
+    @test_throws PartitionLocalityError jax_source(
+        plate_cell(whole, :entries; index = :row, name = :selected, locality = :error); have, want, types)
+    if rk_jax_available()
+        mktempdir() do dir
+            foreach(k -> write(joinpath(dir, "cell$k.py"), modules[k]), eachindex(modules))
+            driver = joinpath(@__DIR__, "jax_cell_indices.py")
+            @test rk_jax_passes(`$driver $dir $(join(expected, ","))`)
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
     end
 end
 end

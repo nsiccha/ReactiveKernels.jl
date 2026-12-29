@@ -2381,7 +2381,7 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
     end
     if _jax_is_tuple(x.T)
         length(indices) == 1 || _jax_error("a tuple needs one integer index", _jax_where(ctx))
-        i = only(indices) === :end ? _jax_literal(fieldcount(x.T)) : _jax_expr(ctx, only(indices))
+        i = _jax_ended_expr(() -> _jax_literal(fieldcount(x.T)), ctx, only(indices))
         return _jax_tuple_element(ctx, x, i)
     end
     # A number indexed by ones is itself (`s[1, 1, 1]`, as Julia's).
@@ -3125,12 +3125,16 @@ function _jax_index_expr(ctx::_JaxContext, x::_PyVal, dim::Int, index)
     # A history access may already have resolved its index while checking
     # the storage layout. Reuse it without repeating any emitted effects.
     index isa _PyVal && return index
-    function last_index()
+    _jax_ended_expr(ctx, index) do
         _jax_refuse_listed(ctx, x)
         ctx.host === nothing && !isempty(x.extent) && _jax_is_array(x.T) &&
             (!_jax_ragged(x.T) || _jax_group_rows(x)) ? _jax_call(ctx, size, [x, _jax_literal(dim)]) :
             _PyVal(_jax_dim_code(ctx, x, dim), Int, true)
     end
+end
+# An index expression in which `end` is the value of `last_index()`.
+function _jax_ended_expr(last_index, ctx::_JaxContext, index)
+    index isa _PyVal && return index
     index === :end && return last_index()
     index === :begin && return _PyVal("1", Int)
     if index isa Expr && (_jax_mentions(index, :end) || _jax_mentions(index, :begin))
@@ -3161,8 +3165,10 @@ end
 _jax_dim_code(ctx::_JaxContext, x::_PyVal, dim::Int) = ctx.host === nothing ?
     (_jax_slots(x) ? _jax_slot_mask(x) : _py_atom(x.code)) * ".shape[" * string(dim - 1) * "]" :
     dim == 1 ? "len(" * x.code * ")" : "np.shape(" * x.code * ")[" * string(dim - 1) * "]"
-_jax_mentions(ex, s::Symbol) = ex === s ||
-    (ex isa Expr && !(ex.head === :ref) && any(a -> _jax_mentions(a, s), ex.args))
+# Whether an index expression reads the `end` (or `begin`) of the array it indexes. In
+# `w[f(end)[end - 1]]` the first is that of `w` and the second that of `f(end)`.
+_jax_mentions(ex, s::Symbol) = ex === s || (ex isa Expr && (ex.head === :ref ?
+    _jax_mentions(ex.args[1], s) : any(a -> _jax_mentions(a, s), ex.args)))
 
 function _jax_minus_one(i::_PyVal)
     m = match(r"^-?[0-9]+$", i.code)
@@ -7299,7 +7305,8 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex, tracked = 0)
     # Indexing spelled as a call reads its index expressions as indexing does.
     if _jax_is_indexing(f) && length(positional) >= 2 && isempty(kwargs)
         x = _jax_expr(ctx, positional[1])
-        read() = _jax_row_alias(f, [x], _host_slice(ctx, x, _jax_index(ctx, x, positional[2:end])))
+        indices = _jax_outer_ends(ctx, positional[2:end])
+        read() = _jax_row_alias(f, [x], _host_slice(ctx, x, _jax_index(ctx, x, indices)))
         v = ctx.host !== nothing && f === view ? _host_with_views(read, ctx) : read()
         return f === view ? _jax_record_view!(ctx, ex, v) : v
     end
@@ -7737,6 +7744,24 @@ function _jax_local_callable(ctx::_JaxContext, name::Symbol)
 end
 
 _jax_is_indexing(f) = f === getindex || f === view || f === Base.maybeview
+# The indices of a call that reads `w`: an `end` or `begin` in `v[getindex(w, end - 1)]`
+# is that of `v`, whose brackets it stands in. It gets a name of its own here, as
+# `_jax_index_expr` gives `end` to the array it indexes. The enclosing index
+# restores the locals.
+function _jax_outer_ends(ctx::_JaxContext, indices)
+    for bound in (:end, :begin)
+        haskey(ctx.locals, bound) && any(i -> _jax_mentions(i, bound), indices) || continue
+        name = gensym(bound)
+        ctx.locals[name] = ctx.locals[bound]
+        indices = Any[_jax_outer_end(i, bound, name) for i in indices]
+    end
+    indices
+end
+function _jax_outer_end(ex, bound::Symbol, name::Symbol)
+    ex isa Expr || return ex === bound ? name : ex
+    ex.head === :ref && return Expr(:ref, _jax_outer_end(ex.args[1], bound, name), ex.args[2:end]...)
+    Expr(ex.head, Any[_jax_outer_end(a, bound, name) for a in ex.args]...)
+end
 
 # What is called may be of a type of its own per program: a declared input's check
 # has the input's name in its type, a prepared kernel its whole body. The functions

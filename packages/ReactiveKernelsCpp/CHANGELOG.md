@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.23
+## 0.1.24
 
 - **Fixed:** in a call with a keyword, `cpp_source` computed some arguments in another order than Julia. Where
   one argument assigns a name that another reads, as in `f(p.a; by = (p = (; a = x); 1.0))`, the module
@@ -9,12 +9,22 @@
   So was a generator whose `init` assigns what it runs over: `sum((2a for a in v); init = (v = [x]; 1.0))`.
   The generator's input and `init` now follow Julia's argument order even when they use
   different names for the same array or the call puts `init` first.
-  Needs ReactiveKernels 0.2.445.
+  Needs ReactiveKernels 0.2.446.
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type
   or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
   `cpp_entry` and `cpp_data_split` do the same, and the split lists the type it took in `types`.
+
+## 0.1.23
+
+- `cpp_source` exports a plate cell that finds the entries it reads of another
+  plate's array with a function of the module, as `values[coord(a, r, j)]`. It
+  refused with "no translation for the rows of". The code computes the whole
+  array, as it does where `coord` is passed in `bindings`, so an entry that throws,
+  such as the `log` of a negative number, does so also where the cell does not read
+  it. The native cell computes only the entries it reads. Requires
+  ReactiveKernels 0.2.445.
 
 ## 0.1.22
 

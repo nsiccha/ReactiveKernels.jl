@@ -3747,16 +3747,20 @@ end
 #
 # Without: JAX, C++ and a procedure's loops, which run no index program; a
 # non-allocating kernel, since a program lists its positions in a new vector;
-# and the device form (`_device_prepared`), which sets `_CELL_CAPTURED_PROGRAMS`.
+# and the device form (`_device_prepared`).
 # That one is prepared again from its plan and its exemplars' types, which do not
 # hold the passes or the error policy of a preparation: a kernel prepared with
 # either plans without them from the start (`_prepare_plan`).
-const _CELL_CAPTURED_PROGRAMS = :reactivekernels_cell_captured_programs
-_cell_captured_enabled() = get(task_local_storage(), _CELL_CAPTURED_PROGRAMS, true)::Bool
+#
+# `_CELL_INDEX_PROGRAMS` names the bodies that get a program in the plans a task
+# makes: `:all`, `:plain` (those that call no captured function) or `:none`.
+const _CELL_INDEX_PROGRAMS = :reactivekernels_cell_index_programs
+_cell_index_programs() = get(task_local_storage(), _CELL_INDEX_PROGRAMS, :all)::Symbol
+_cell_captured_enabled() = _cell_index_programs() === :all
 # Whether prepared kernel `k` runs such a program; and `f()`, planned as `k` was.
 _cell_runs_captured(k::PreparedKernel) = _any_of(r -> r.op isa _KernelSource, k.lowered_recipes)
 _cell_planned_as(f, k::PreparedKernel) =
-    _cell_runs_captured(k) ? f() : task_local_storage(f, _CELL_CAPTURED_PROGRAMS, false)
+    _cell_runs_captured(k) ? f() : task_local_storage(f, _CELL_INDEX_PROGRAMS, :plain)
 function _cell_captured_rewrites(rewrites, p::Plan)
     plain = rewrites(nothing)
     last(plain) !== nothing &&

@@ -234,7 +234,7 @@ function _device_prepared(k::PreparedKernel)
     S = _exact_signature(k)
     types = S === Nothing ? nothing : Tuple(S.parameters)
     _with_simplify(k.simplify) do
-        task_local_storage(() -> _prepare_plan(k.plan; _exemplar_types = types), _CELL_CAPTURED_PROGRAMS, false)
+        task_local_storage(() -> _prepare_plan(k.plan; _exemplar_types = types), _CELL_INDEX_PROGRAMS, :plain)
     end
 end
 # A callee's: its own, or that of its loops.

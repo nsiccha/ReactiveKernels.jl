@@ -14644,9 +14644,9 @@ function _prepare_plan(p::Plan; passes = (), bound = (), on_error = nothing,
                        _exemplar_types = nothing)
     body() = _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating,
                                 _exemplar_types)
-    # See `_CELL_CAPTURED_PROGRAMS`.
+    # See `_CELL_INDEX_PROGRAMS`.
     planned() = isempty(passes) && on_error === nothing ? body() :
-        task_local_storage(body, _CELL_CAPTURED_PROGRAMS, false)
+        task_local_storage(body, _CELL_INDEX_PROGRAMS, :plain)
     on_error === nothing ? planned() : task_local_storage(planned, _INLINE_SOURCES_OFF, true)
 end
 
