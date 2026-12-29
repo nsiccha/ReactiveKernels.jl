@@ -94,6 +94,24 @@ end
         sum(log.(p))
     end
 end
+@kernel shared_logistic_complement(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        p = logistic.(x)
+        y = x
+        y[1] = 3.0
+        sum(log1p.(-p))
+    end
+end
+@kernel shared_softplus(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        e = exp.(x)
+        y = x
+        y[1] = 3.0
+        sum(log1p.(e))
+    end
+end
 # The logistic written out, and the minus of its exponent under a name.
 @kernel shared_written_logistic(q::Vector{Float64}) = begin
     lp::Float64 = begin
@@ -147,6 +165,8 @@ const PREPARERS = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) =
         @test prepared(shared_in_a_loop)(copy(Q)) ≈ -2.0 rtol = 1e-14
         @test prepared(shared_in_a_helper)(copy(Q)) ≈ -1.0 rtol = 1e-14
         @test prepared(shared_logistic)(copy(Q)) ≈ log(logistic(1.0)) + log(logistic(-2.0)) rtol = 1e-14
+        @test prepared(shared_logistic_complement)(copy(Q)) ≈ log(logistic(-1.0)) + log(logistic(2.0)) rtol = 1e-14
+        @test prepared(shared_softplus)(copy(Q)) ≈ log1p(exp(1.0)) + log1p(exp(-2.0)) rtol = 1e-14
         @test prepared(shared_written_logistic)(copy(Q)) ≈
             sum(log(logistic(x)) + log(logistic(-x)) for x in (1.0, -2.0)) rtol = 1e-14
         @test prepared(shared_minus_of_logistic)(copy(Q)) ≈ log(logistic(1.0)) + log(logistic(-2.0)) rtol = 1e-14

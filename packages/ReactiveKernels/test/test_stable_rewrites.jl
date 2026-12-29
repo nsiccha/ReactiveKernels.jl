@@ -1006,6 +1006,62 @@ end
     @test prepare(stable_dotted_sigmoid_complement; simplify = false)([40.0]) == -Inf
 end
 
+# The quotient under a name is not computed where only its logarithm is read.
+@kernel stable_dotted_sigmoid_unread(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(.-(2.0 .* x .+ 1.0)))
+    out = sum(log.(p))
+    return out
+end
+# What it throws stays: for arrays whose lengths do not match, or for entries that are matrices.
+@kernel stable_dotted_sigmoid_flag(x::Vector{Float64}, y::Vector{Float64}, flag::Bool) = begin
+    out::Float64 = begin
+        p = 1 ./ (1 .+ exp.(.-(2.0 .* x .+ y)))
+        flag ? sum(log.(p)) : 7.0
+    end
+    return out
+end
+@kernel stable_dotted_sigmoid_unread_block(z, x::Vector{Float64}) = begin
+    out::Float64 = begin
+        p = 1 ./ (1 .+ exp.(z))
+        sum(log.(exp.(x)))
+    end
+    return out
+end
+@kernel stable_dotted_sigmoid_two_arrays(x::Vector{Float64}, y::Vector{Float64}) = begin
+    out::Float64 = begin
+        t = 0.0
+        for i in 1:2
+            p = 1 ./ (1 .+ exp.(x .+ y))
+            i > 2 && (t += sum(log.(p)))
+            t += sum(log.(exp.(x)))
+        end
+        t
+    end
+    return out
+end
+@testset "the written logistic with dots, of which only the logarithm is read" begin
+    x = collect(range(-3.0, 3.0; length = 1000))
+    for p in _STABLE_REWRITE_PREPARERS
+        k = p === prepare ? p(stable_dotted_sigmoid_unread) : p(stable_dotted_sigmoid_unread, x)
+        value = k(x)
+        k(x)
+        @test _close(value, sum(_log_sigmoid, 2big.(x) .+ 1))
+        # One array, of the logarithms, or none.
+        @test @allocated(k(x)) < 1.5 * sizeof(x)
+    end
+    k = prepare(stable_dotted_sigmoid_two_arrays)
+    @test k([0.5, 1.0], [1.0, 2.0]) == 3.0
+    @test_throws DimensionMismatch k([0.5, 1.0], [1.0, 2.0, 3.0])
+    k = prepare(stable_dotted_sigmoid_flag)
+    @test k([0.5, 1.0], [1.0, 2.0], false) == 7.0
+    @test_throws DimensionMismatch k([0.5, 1.0], [1.0, 2.0, 3.0], false)
+    k = prepare(stable_dotted_sigmoid_unread_block)
+    @test k([0.5, 1.0], [0.5, 1.0]) == 1.5
+    A = [0.1 0.2; 0.3 0.4]
+    @test_throws MethodError k([A, A], [0.5, 1.0])
+    @test_throws MethodError k(Ref(A), [0.5, 1.0])
+end
+
 # The exponent has the type and the minus it is written with: `-UInt8(1)` is 255, and
 # `-typemin(Int64)` is `typemin(Int64)`.
 for T in (UInt8, UInt32, Int8, Int64, Bool)
@@ -1039,8 +1095,52 @@ _log1p_written(w) = w < -1000 ? Float64(w) : Float64(-log1p(exp(-big(w))))
     end
 end
 
+# `exp` of a whole number is a `Float64`, also beside a literal of 32 bits.
+for T in (UInt8, Int8, Bool)
+    @eval @kernel $(Symbol(:whole_sigmoid_beside_, T))(q::Vector{$T}) = begin
+        a = log(1.0f0 / (1.0f0 + exp(q[1])))
+        b = log1p(-(1.0f0 / (1 + exp(-q[1]))))
+        numbers = (a, b)
+        c = log.(1.0f0 ./ (1.0f0 .+ exp.(q)))
+        d = log1p.(-(1.0f0 ./ (1.0f0 .+ exp.(q))))
+        e = log.(1 ./ (1.0f0 .+ exp.(.-q)))
+        f = log.(1.0f0 ./ (1 .+ exp.(q)))
+        g = plate(q) do v
+            log(1.0f0 / (1.0f0 + exp(v)))
+        end
+        out = (numbers, c, d, e, f, g)
+        return out
+    end
+end
+
+@testset "the written logistic of a whole number beside a literal of 32 bits, $T" for T in (UInt8, Int8, Bool)
+    for k in map(p -> p(getfield(@__MODULE__, Symbol(:whole_sigmoid_beside_, T))), _STABLE_REWRITE_PREPARERS)
+        q = T[1, 0]
+        numbers, c, d, e, f, g = k(q)
+        @test numbers isa Tuple{Float64,Float64} && all(_close.(numbers, (_log_written(q[1]), _log1p_written(-q[1]))))
+        for (got, value) in ((c, _log_written.(q)), (d, _log1p_written.(q)), (e, _log_written.(.-q)),
+                             (f, _log_written.(q)), (g, _log_written.(q)))
+            @test got isa Vector{Float64} && all(_close.(got, value))
+        end
+    end
+end
+
 @kernel sigmoid_of_tuple(q::Tuple{Float64,Float64}) = begin
     out = log.(1 ./ (1 .+ exp.(q)))
+    return out
+end
+@kernel sigmoid_complement_of_tuple(q::Tuple{Float64,Float64}) = begin
+    out = log1p.(.-(1 ./ (1 .+ exp.(.-q))))
+    return out
+end
+# A tuple has no minus of its own.
+@kernel sigmoid_minus_of_tuple(q::Tuple{Float64,Float64}) = begin
+    out = log1p.(-(1 ./ (1 .+ exp.(q))))
+    return out
+end
+@kernel sigmoid_minus_of_named_tuple(q::Tuple{Float64,Float64}) = begin
+    s = 1 ./ (1 .+ exp.(2.0 .* q))
+    out = log1p.(-s)
     return out
 end
 @kernel sigmoid_of_ref(q::Base.RefValue{Float64}) = begin
@@ -1061,6 +1161,11 @@ end
     out = log.(1 ./ (1 .+ e))
     return out
 end
+@kernel sigmoid_of_minus_in_ref(q::Base.RefValue{Matrix{Float64}}) = begin
+    v = .-q
+    out = log.(1 ./ (1 .+ exp.(v)))
+    return out
+end
 # Julia adds no matrix to a number.
 @kernel sigmoid_of_matrix_sum(A::Matrix{Float64}) = begin
     out = log.(1 ./ (1 + exp(-A)))
@@ -1071,10 +1176,14 @@ end
     A = [0.1 0.2; 0.3 0.4]
     for p in _STABLE_REWRITE_PREPARERS
         @test all(_close.(p(sigmoid_of_tuple)((1.0, 40.0)), (_log_written(1), _log_written(40))))
+        @test all(_close.(p(sigmoid_complement_of_tuple)((1.0, 40.0)), (_log1p_written(-1), _log1p_written(-40))))
+        @test_throws MethodError p(sigmoid_minus_of_tuple)((1.0, 2.0))
+        @test_throws MethodError p(sigmoid_minus_of_named_tuple)((1.0, 2.0))
         @test _close(p(sigmoid_of_ref)(Ref(40.0)), _log_written(40))
         @test p(sigmoid_of_entries)(A) ≈ log.(1 ./ (1 .+ exp.(-A))) rtol = 1e-14
         @test p(sigmoid_of_matrix)(A) ≈ log.(1 ./ (1 .+ exp(-A))) rtol = 1e-14
         @test p(sigmoid_of_matrix_in_ref)(Ref(A)) ≈ log.(1 ./ (1 .+ exp(A))) rtol = 1e-14
+        @test p(sigmoid_of_minus_in_ref)(Ref(A)) ≈ log.(1 ./ (1 .+ exp.(-A))) rtol = 1e-14
         @test_throws MethodError p(sigmoid_of_matrix_sum)(A)
     end
 end

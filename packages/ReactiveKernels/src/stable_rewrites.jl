@@ -349,11 +349,12 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
     convert(_rw_float(c1, c2, u), LogExpFunctions.log1mlogistic(u))
 # The exponent is `-u` in the type of `u`: for a whole number it may wrap, as
 # `-UInt8(1)` does, and becomes a float only then. The pass writes `u = -w` for an
-# authored `exp(w)`, and `-(-w)` is `w` again in every such type.
+# authored `exp(w)`, and `-(-w)` is `w` again in every such type. The exponential is a
+# `Float64` then, also beside a literal `1f0`.
 @_record_source @inline _rk_log_sigmoid(c1::Real, c2::Real, ::_RwExp, u::Integer) =
-    convert(_rw_float(c1, c2, u), LogExpFunctions.loglogistic(-float(-u)))
+    convert(_rw_float(c1, c2, float(u)), LogExpFunctions.loglogistic(-float(-u)))
 @_record_source @inline _rk_log1m_sigmoid(c1::Real, c2::Real, ::_RwExp, u::Integer) =
-    convert(_rw_float(c1, c2, u), LogExpFunctions.log1mlogistic(-float(-u)))
+    convert(_rw_float(c1, c2, float(u)), LogExpFunctions.log1mlogistic(-float(-u)))
 
 # Total built-in real methods of stable helpers whose bodies call `log1pexp`,
 # `loglogistic`, `log1mlogistic`, `expm1`, or `_tie_exact_logaddexp`, which
@@ -394,7 +395,7 @@ _cell_known_total_return(::Type{<:Union{typeof(_rk_log_sigmoid),typeof(_rk_log1m
                          args::Vector{Any}) =
     length(args) == 4 && _cell_real_type(args[1]) && _cell_real_type(args[2]) &&
         args[3] <: _RwExp && _cell_real_type(args[4]) ?
-        float(promote_type(args[1], args[2], args[4])) : nothing
+        float(promote_type(args[1], args[2], float(args[4]))) : nothing
 
 # --- kernels of a log-magnitude --------------------------------------------------
 #
@@ -1258,13 +1259,16 @@ end
 # Whether `x` is a number by the types of the names it reads, or `nothing` where
 # they do not tell.
 function _rw_number(x, asks::_RwTypes)
-    asks.names === nothing && (asks.names = _rw_name_types(asks.body, asks.inputs))
-    foreach(((name, value),) -> asks.names[name] = _rw_type(value, asks.names), asks.made)
-    empty!(asks.made)
-    T = _rw_type(x, asks.names)
+    T = _rw_type(x, asks)
     T === nothing ? nothing : T <: Number ? true : typeintersect(T, Number) === Union{} ? false : nothing
 end
 # The type of `x`, or `nothing` where it is not known.
+function _rw_type(x, asks::_RwTypes)
+    asks.names === nothing && (asks.names = _rw_name_types(asks.body, asks.inputs))
+    foreach(((name, value),) -> asks.names[name] = _rw_type(value, asks.names), asks.made)
+    empty!(asks.made)
+    _rw_type(x, asks.names)
+end
 function _rw_type(x, types::Dict{Symbol,Any})
     x isa Symbol && return get(types, x, nothing)
     x isa QuoteNode && return Core.Typeof(x.value)
@@ -1397,9 +1401,11 @@ function _rw_sigmoid(a, ctx, env, outer)
     ev !== nothing && _rw_is_exp(ev.f) && length(ev.args) == 1 && ev.broadcast == dotted &&
         (!dotted || _rw_fused(e)) || return nothing
     # `exp(-u)`, inline or through a name's definition (`v = -u; exp(v)`), reads `u`.
+    # Not through `v = .-u; exp.(v)`: of a matrix in a `Ref`, `v` is the matrix.
     w = only(ev.args)
     neg, named = _rw_operand(w, ctx, env)
-    if neg !== nothing && neg.f === (-) && length(neg.args) == 1 && neg.broadcast == dotted
+    if neg !== nothing && neg.f === (-) && length(neg.args) == 1 && neg.broadcast == dotted &&
+       (!dotted || _rw_fused(w))
         u = only(neg.args)
         _rw_movable(u, def || named, ctx, env) && return (ev.f, inner.args[1], c2, u, dotted)
     end
@@ -1418,6 +1424,21 @@ function _rw_emit_sigmoid(ctx::_RwContext, outer::_RwView, helper::Symbol, (f, c
     Expr(:call, GlobalRef(@__MODULE__, :_native_broadcasted), GlobalRef(Base, :identity),
          _rw_emit(ctx, _RwView(outer.f, Any[], false), helper, c1, c2, _rw_ref(f), u))
 end
+
+# The exponent `u` of a dotted logistic behind an undotted minus, `-(1 ./ (1 .+ exp.(-u)))`,
+# or `nothing` for a tuple, which has no minus. A native program asks when it runs, and
+# throws as Julia does. A backend that knows the types of the program's names asks here,
+# and leaves the call as written where it does not know this one.
+function _rw_undotted_minus(ctx::_RwContext, u)
+    ctx.parts && return Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
+    asks = ctx.program.asks
+    asks isa _RwTypes || return u
+    T = _rw_type(u, asks)
+    T === nothing || T <: _RwNoMinus ? nothing : u
+end
+const _RwNoMinus = Union{Tuple,Broadcast.Broadcasted{<:Broadcast.Style{Tuple}}}
+@inline _rw_negatable(u) = u
+_rw_negatable(u::_RwNoMinus) = throw(MethodError(-, (Broadcast.materialize(u),)))
 
 # --- the rules -----------------------------------------------------------------
 
@@ -1521,7 +1542,9 @@ function _rw_rule_log1p(outer::_RwView, ctx, env)
     # log1p(-(1 / (1 + exp(-u))))
     s = _rw_sigmoid(b, ctx, env, outer)
     if s !== nothing && _rw_movable(s[4], def, ctx, env)
-        return _rw_emit_sigmoid(ctx, outer, :_rk_log1m_sigmoid, s)
+        f, c1, c2, u, dotted = s
+        dotted && !neg.broadcast && (u = _rw_undotted_minus(ctx, u))
+        u === nothing || return _rw_emit_sigmoid(ctx, outer, :_rk_log1m_sigmoid, (f, c1, c2, u, dotted))
     end
     # log1p(-logistic(x)), log1p(-exp(x))
     hit = _rw_unary(b, ctx, env, outer, _rw_exp_or_logistic)
@@ -3033,6 +3056,44 @@ function _rw_pure(rhs, ctx::_RwContext)
     end
     _rw_exp_or_logistic(f) && all(simple, rhs.args[2:end])
 end
+# What stands in place of `p = 1 ./ (1 .+ exp.(w))`, the logistic function written out with
+# dots, of names and literals, where nothing reads `p` any more. `_rw_unread` throws where
+# the statement does, for arrays whose lengths do not match or for entries that are
+# matrices. `nothing` for any other statement.
+function _rw_unread_sigmoid(rhs, ctx::_RwContext)
+    ctx.parts && rhs isa Expr || return nothing
+    if rhs.head === :let && length(rhs.args) == 2
+        inner = Meta.isexpr(rhs.args[2], :block) ? Any[s for s in rhs.args[2].args if !(s isa LineNumberNode)] : Any[rhs.args[2]]
+        length(inner) == 1 || return nothing
+        unread = _rw_unread_sigmoid(only(inner), ctx)
+        return unread === nothing ? nothing : Expr(:let, rhs.args[1], Expr(:block, unread))
+    end
+    rhs.head === :call || return nothing
+    f = _rw_materialize_step(rhs, ctx) ? nothing : _rw_resolve(rhs.args[1], @__MODULE__)
+    f === nothing || (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) && length(rhs.args) == 2 || return nothing
+    ex = last(rhs.args)
+    quotient = _rw_dotted_call(ex)
+    quotient !== nothing && quotient[1] === (/) && length(quotient[2]) == 2 && _rw_one(quotient[2][1]) || return nothing
+    sum = _rw_dotted_call(quotient[2][2])
+    sum !== nothing && sum[1] === (+) && _any_of(_rw_one, sum[2]) && _rw_dotted_arithmetic(quotient[2][2]) ?
+        Expr(:call, GlobalRef(@__MODULE__, :_rw_unread), ex) : nothing
+end
+function _rw_dotted_arithmetic(ex)
+    (ex isa Symbol || ex isa Number || _rw_read_parts(ex) !== nothing) && return true
+    called = _rw_dotted_call(ex)
+    called !== nothing && (called[1] === (+) || called[1] === (-) || called[1] === (*) || called[1] === _native_mul || _rw_is_exp(called[1])) &&
+        _all_of(_rw_dotted_arithmetic, called[2])
+end
+@inline _rw_unread(b) = (_rw_numbers(b) ? axes(b) : Broadcast.materialize(b); nothing)
+# Whether all entries are numbers, by the types. One operand at a time, for the compiler.
+@inline _rw_numbers(b::Broadcast.Broadcasted) = _rw_numbers_all(b.args...)
+@inline _rw_numbers(::Union{Real,Complex}) = true
+@inline _rw_numbers(::Union{AbstractArray{<:Union{Real,Complex}},Tuple{Vararg{Union{Real,Complex}}},Ref{<:Union{Real,Complex}}}) = true
+@inline _rw_numbers(_) = false
+@inline _rw_numbers_all() = true
+@inline _rw_numbers_all(a, others...) = _rw_numbers(a) && _rw_numbers_all(others...)
+# The function and the operands of a dotted call that is part of a broadcast, or `nothing`.
+_rw_dotted_call(ex) = _rw_fused(ex) && length(ex.args) >= 2 ? (_rw_resolve(ex.args[2], @__MODULE__), ex.args[3:end]) : nothing
 
 # Removes, in the blocks the walk rebuilt, the statements of pure inner calls
 # whose names nothing reads. Opaque nodes and closures are the input's own
@@ -3079,6 +3140,10 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool
                     kept_last = length(keep)
                 end
                 continue
+            end
+            if a !== nothing && !(used && i == last) && _symbol_get(ctx.counts, a[1], 0) == 1 && _symbol_get(reads, a[1], 0) == 0
+                unread = _rw_unread_sigmoid(a[2], ctx)
+                unread === nothing || (changed = true; st = unread)
             end
             push!(keep, st)
             i == last && (kept_last = length(keep))
