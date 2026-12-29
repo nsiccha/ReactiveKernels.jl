@@ -393,6 +393,97 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     end
 end
 
+# A dotted softplus that makes its own array, in every spelling, and the calls
+# that keep Base's loop beside it.
+@kernel dotted_softplus(x) = begin y = log1pexp.(x) end
+@kernel dotted_owned(x) = begin y = rk_log1pexp.(x) end
+@kernel dotted_log1p(x) = begin y = log1p.(exp.(x)) end
+@kernel dotted_log(x) = begin y = log.(1 .+ exp.(x)) end
+@kernel dotted_logistic(x) = begin y = log.(logistic.(x)) end
+@kernel dotted_complement(x) = begin y = log1p.(-logistic.(x)) end
+@kernel dotted_written(x) = begin y = log.(1 ./ (1 .+ exp.(-x))) end
+@kernel dotted_written_complement(x) = begin y = log1p.(-(1 ./ (1 .+ exp.(-x)))) end
+@kernel dotted_total(x) = begin s = sum(log.(logistic.(x))) end
+@kernel dotted_linear(x, a, b) = begin y = log1pexp.(a .+ b .* x) end
+@kernel dotted_beside_sine(x) = begin y = log1pexp.(1 .+ sin.(x)) end
+@kernel dotted_fused(x, w) = begin y = log1pexp.(x) .+ log.(w) end
+@kernel dotted_twice(x) = begin y = log1pexp.(1 .+ log1pexp.(x)) end
+@kernel dotted_exponential(x) = begin y = exp.(x) end
+
+@testset "a dotted softplus that makes its own array is a vector loop" begin
+    RKS = ReactiveKernels
+    wide = RKS._vector_doubles() >= RKS._VECTOR_SOFTPLUS_DOUBLES
+    point(i) = 3 * sin(i) * i
+    tails = [-800.0, -745.2, -40.0, -37.0, -5.0, -0.5, -0.0, 0.0, 0.3, 12.0, 34.0, 40.0, 710.0, 800.0, Inf, -Inf, NaN]
+    near(got, want) = axes(got) == axes(want) && typeof(got) == typeof(want) &&
+        all(isequal(a, b) || _ulps(a, b) <= 1 for (a, b) in zip(got, want))
+    spellings = ((dotted_softplus, log1pexp, "_vector_log1pexp"), (dotted_owned, rk_log1pexp, "_vector_rk_log1pexp"),
+                 (dotted_log1p, log1pexp, "_vector_log1p_of"), (dotted_log, log1pexp, "_vector_log_one_plus_of"),
+                 (dotted_logistic, loglogistic, "_vector_log_of"), (dotted_complement, log1mlogistic, "_vector_log1p_neg_of"),
+                 (dotted_written, loglogistic, "_vector_log_sigmoid"),
+                 (dotted_written_complement, log1mlogistic, "_vector_log1m_sigmoid"))
+    for (kernel, f, twin) in spellings
+        k = prepare(kernel)
+        @test occursin("_vector_materialize", string(code_expr(k))) == wide
+        @test occursin(twin * ",", string(code_expr(k))) == wide
+        for x in (tails, (point.(1:n) for n in (0, 1, 3, 4, 7, 8, 9, 513))..., view(repeat(tails, 2), 2:33),
+                  view(repeat(tails, 2), 1:3:34), reshape(point.(1:60), 20, 3), view(reshape(point.(1:60), 20, 3), 2:19, 1:2))
+            @test near(k(x), f.(x))
+            @test near(prepare_nonallocating(kernel, x)(x), f.(x))
+        end
+        # Over so few entries Base's loop is the faster one, so the digits are the source's.
+        @test k([0.3, -40.0, 12.5]) == f.([0.3, -40.0, 12.5])
+        # Another number type keeps the source's function.
+        for x in (Float32[-3, 0, 5, 40, 2], [-3, 0, 5, 40, 2], big.([-3.0, 0, 5, 40, 2]))
+            @test isequal(k(x), f.(x)) && typeof(k(x)) == typeof(f.(x))
+        end
+    end
+    # The sum of such an array, in both preparations.
+    let x = point.(1:513)
+        @test occursin("_vector_materialize", string(code_expr(prepare(dotted_total)))) == wide
+        @test occursin("_vector_lazy", string(code_expr(prepare_nonallocating(dotted_total, x)))) == wide
+        @test prepare(dotted_total)(x) ≈ sum(loglogistic, x) rtol = 1e-14
+        @test prepare_nonallocating(dotted_total, x)(x) ≈ sum(loglogistic, x) rtol = 1e-14
+    end
+
+    # Arithmetic of arrays of the result's own axes stays in the vector loop. An
+    # operand that is spread over the result, or a call that keeps the loop
+    # scalar, keeps the source's call, bit for bit.
+    linear = prepare(dotted_linear)
+    let x = point.(1:40), X = reshape(point.(1:40), 8, 5), column = point.(1:8)
+        @test near(linear(x, 0.5, -1.25), log1pexp.(0.5 .+ -1.25 .* x))
+        @test near(linear(x, reverse(x), 2.0), log1pexp.(reverse(x) .+ 2.0 .* x))
+        @test linear(X, column, 2.0) == log1pexp.(column .+ 2.0 .* X)
+        @test linear(x, [0.5], 1.0) == log1pexp.([0.5] .+ 1.0 .* x)
+        @test linear(column, column', 1.0) == log1pexp.(column' .+ 1.0 .* column)
+        @test prepare(dotted_beside_sine)(x) == log1pexp.(1 .+ sin.(x))
+        @test prepare(dotted_twice)(x) == prepare_nonallocating(dotted_twice, x)(x) == log1pexp.(1 .+ log1pexp.(x))
+        @test prepare(dotted_fused)(x, abs.(x) .+ 1) == log1pexp.(x) .+ log.(abs.(x) .+ 1)
+        @test_throws DimensionMismatch linear(x, column, 1.0)
+        @test_throws DimensionMismatch linear(x, Float64[], 1.0)
+    end
+    @test !occursin("_vector_", string(code_expr(prepare(dotted_fused))))
+    @test !occursin("_vector_", string(code_expr(prepare(dotted_exponential))))
+    @test linear(0.7, 0.5, -1.25) === log1pexp(0.5 + -1.25 * 0.7)
+
+    # The loop is vector code, and its type is known.
+    if wide
+        x = point.(1:64); lazy = Base.Broadcast.broadcasted(log1pexp, x)
+        io = IOBuffer()
+        code_llvm(io, RKS._materialize_direct!, Tuple{Vector{Float64},typeof(Base.Broadcast.instantiate(
+            Base.Broadcast.broadcasted(RKS._vector_log1pexp, x)))}; debuginfo = :none)
+        @test occursin(r"<\d+ x double>", String(take!(io)))
+        @test @inferred(RKS._vector_materialize(RKS._vector_log1pexp, lazy)) isa Vector{Float64}
+    end
+
+    # Enzyme applied to the prepared kernel runs the source's call: its slopes
+    # are those of the call as the source has it.
+    let x = point.(1:40), k = prepare(dotted_logistic)
+        slope(f) = (g = zero(x); Enzyme.autodiff(Enzyme.Reverse, f, Enzyme.Active, Enzyme.Duplicated(copy(x), g)); g)
+        @test slope(x -> sum(k(x))) ≈ logistic.(-x) rtol = 1e-12
+    end
+end
+
 # A Bernoulli-logit cell spelled with the softplus of `-|t|`, as a stable law
 # writes it: `log1pexp(t) = max(t, 0) + log1pexp(-|t|)`.
 @kernel nonpositive_cells(y::Vector{Float64}, x::Vector{Float64}, a::Float64) = begin

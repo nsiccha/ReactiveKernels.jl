@@ -292,7 +292,7 @@ _vector_safe_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
     f === abs || f === abs2 || f === max || f === min || f === ifelse || f === muladd ||
     f === float || f === identity || f === Float64 ||
     f === (<) || f === (<=) || f === (>) || f === (>=) || f === (==) || f === (!=) ||
-    f === (!) || f === (&) || f === (|) || f === xor || f === isfinite ||
+    f === (!) || f === (&) || f === (|) || f === xor || f === isfinite || f === _rw_minus ||
     f === Base.CartesianIndex || f === Base.Broadcast._broadcast_getindex ||
     f === _plate_read || f === _plate_total_add || f === _cell_multiplicity_weighted ||
     f === rk_log1pexp || f === LogExpFunctions.log1pexp || f === rk_log1pexp_nonpositive ||
@@ -326,17 +326,21 @@ end
 
 # Whether a broadcast of a softplus over operands of these types is vector
 # code once materialized: each operand is an array or a number, or a lazy
-# broadcast of `_vector_safe_function`s over such operands. A nonallocating
+# broadcast of `_vector_safe_function`s over such operands. The function a
+# dotted helper of the stable rewrites is given is an operand too (`_RwFn`),
+# and leaves the choice to the helper. A nonallocating
 # program's step reads its operands at its own index, its parameter views
 # included (`_materialize_direct!`).
 _vector_safe_broadcast(types) = all(_vector_safe_operand, types)
-_vector_safe_operand(T) = T isa Type && (T <: Union{Number,AbstractArray{<:Number}} ||
+_vector_safe_operand(T) = T isa Type && (T <: Union{Number,AbstractArray{<:Number},_RwFn} ||
     T isa DataType && T <: Base.Broadcast.Broadcasted && length(T.parameters) == 4 &&
     _vector_safe_broadcast_function(T.parameters[3]) &&
     T.parameters[4] isa DataType && T.parameters[4] <: Tuple &&
     all(_vector_safe_operand, T.parameters[4].parameters))
+# Only the outermost call gets its twin, so a softplus among the operands stays
+# the source's and keeps the loop scalar.
 _vector_safe_broadcast_function(F) = F isa DataType && isdefined(F, :instance) &&
-    _vector_safe_function(F.instance)
+    _vector_safe_function(F.instance) && !_any_of(row -> row[1] === F.instance, _vector_softplus_twins())
 
 # The function a callee expression names, when it is a global that is bound.
 function _vector_callee_value(callee)

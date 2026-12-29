@@ -1,0 +1,98 @@
+# ------------------------------------------ a dotted softplus as a vector loop
+#
+# `log1pexp.(x)`, and every other spelling of a softplus with dots, takes one
+# entry at a time in Base's broadcast loop: Base's `log1p` has branches. Where
+# such a call makes its array by itself, a prepared kernel computes it with the
+# vector softplus (shared_softplus.jl), as a summed plate's cells do and as a
+# program with reused arrays does: a gradient over 1000 entries took a fifth of
+# the instructions. The values agree with the source's to one unit in the
+# last place.
+#
+# `_vector_tails` puts `_vector_materialize` in place of the call, so it is in
+# the body `code_expr` shows and in no body that a derivative is taken of.
+# Enzyme applied to the prepared kernel itself runs the source's call
+# (`within_autodiff()`).
+
+# The twin of a softplus function, or of a helper the stable rewrites write for
+# one (`_rk_log_of.(logistic, x)`), called with dots on `arguments`; `nothing`
+# where it has none on this process's CPU.
+function _vector_dotted_twin(f, arguments)
+    twin = _vector_softplus_twin(f)
+    twin === nothing || return getglobal(@__MODULE__, twin)
+    _vector_doubles() < _VECTOR_SOFTPLUS_DOUBLES && return nothing
+    _vector_helper_twin(f, Any[_vector_dotted_callee(a) for a in arguments])
+end
+# A dotted helper call holds the function it is given in an `_RwFn`.
+_vector_dotted_callee(a) = Meta.isexpr(a, :call, 2) && _vector_log_callee(a.args[1]) === _RwFn ? a.args[2] : a
+# The step that fills a reused array reads its operands directly for them too.
+@inline _prefer_direct_function(::Union{map(typeof, _RK_VECTOR_HELPERS)...}) = true
+
+# The twin of the function that the lazy call `ex` applies, or `nothing`.
+function _vector_lazy_twin(ex)
+    Meta.isexpr(ex, :call) && length(ex.args) >= 3 && _rw_is_broadcasted(_vector_log_callee(ex.args[1])) ||
+        return nothing
+    f = _vector_log_callee(ex.args[2])
+    twin = f === nothing ? nothing : _vector_dotted_twin(f, @view ex.args[3:end])
+    twin === nothing && return nothing
+    # Read before the loop runs, as `_materialize_direct!` needs it.
+    _vector_folds()
+    GlobalRef(@__MODULE__, nameof(twin))
+end
+
+function _vector_broadcast(ex::Expr)
+    Meta.isexpr(ex, :call, 2) && ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize) ||
+        return nothing
+    twin = _vector_lazy_twin(ex.args[2])
+    twin === nothing ? nothing : Expr(:call, GlobalRef(@__MODULE__, :_vector_materialize), twin, ex.args[2])
+end
+
+# A program with reused arrays, with the same choice in each step that fills an
+# array with such a call. A softplus the source names has its twin already
+# (`_decompose_broadcast`); a helper is written into the finished steps.
+_vector_steps(ex, ops) = ex
+function _vector_steps(ex::Expr, ops)
+    ex.head in _RW_OPAQUE && return ex
+    args = Any[_vector_steps(a, ops) for a in ex.args]
+    step = length(ex.args) == 4 ? _nonalloc_step_index(ex, length(ops)) : nothing
+    if step !== nothing && ops[step] isa _MaterializeStep
+        twin = _vector_lazy_twin(ex.args[4])
+        twin === nothing || (args[4] = Expr(:call, GlobalRef(@__MODULE__, :_vector_lazy), twin, args[4]))
+    end
+    any(i -> args[i] !== ex.args[i], eachindex(args)) ? Expr(ex.head, args...) : ex
+end
+@inline _vector_lazy(twin, x) = x
+@inline _vector_lazy(twin, bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) =
+    _vector_safe_arguments(bc.args) ? Base.Broadcast.Broadcasted(bc.style, twin, bc.args, bc.axes) : bc
+
+# From how many entries on the vector loop is used. Over fewer, Base's loop was
+# the faster one: with a masked last step (`_vector_folds`, eight doubles) one
+# entry took 45 ns against 32 ns and four were level; without one (four
+# doubles) seven took 128 ns against 111 ns and eight 82 ns against 118 ns
+# (Julia 1.10.12).
+@inline _vector_least() = _VECTOR_FOLDS[] == 1 ? 4 : 8
+
+# The call's array: the vector loop where every operand is an array of the
+# result's own axes or a number, or arithmetic of these that leaves the loop
+# vector code (`_vector_safe_operand`), and the source's call anywhere else.
+@inline _vector_materialize(twin, x) = _native_broadcast_materialize(x)
+@inline _vector_materialize(twin, bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) =
+    _native_broadcast_materialize(bc)
+@inline function _vector_materialize(twin::F,
+        bc::Base.Broadcast.Broadcasted{<:Base.Broadcast.DefaultArrayStyle}) where {F}
+    bc.axes === nothing && _vector_safe_arguments(bc.args) && !EnzymeCore.within_autodiff() ||
+        return _native_broadcast_materialize(bc)
+    ready = Base.Broadcast.instantiate(Base.Broadcast.Broadcasted(bc.style, twin, bc.args, nothing))
+    _cell_broadcast_eltype(ready) === Float64 && length(ready) >= _vector_least() &&
+        _vector_reads(axes(ready), ready.args) ||
+        return _native_broadcast_materialize(bc)
+    _materialize_direct!(similar(ready, Float64), ready)
+end
+@inline @generated _vector_safe_arguments(args::Tuple) = _vector_safe_broadcast(args.parameters)
+
+# Whether each array is read at the result's own index.
+@inline _vector_reads(ax, ::Tuple{}) = true
+@inline _vector_reads(ax, args::Tuple) =
+    _vector_reads(ax, first(args)) && _vector_reads(ax, Base.tail(args))
+@inline _vector_reads(ax, ::Union{Number,Ref,AbstractArray{<:Any,0}}) = true
+@inline _vector_reads(ax, x::AbstractArray) = axes(x) == ax
+@inline _vector_reads(ax, bc::Base.Broadcast.Broadcasted) = _vector_reads(ax, bc.args)

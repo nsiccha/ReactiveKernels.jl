@@ -77,8 +77,9 @@ struct _MaterializeStep end
 _direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
     _prefer_direct(bc) && _direct_operands(dest, axes(dest), bc.args)
 @inline _prefer_direct(x::Base.Broadcast.Broadcasted) =
-    _vector_softplus_source(x.f) !== x.f || _prefer_direct_args(x.args)
+    _prefer_direct_function(x.f) || _prefer_direct_args(x.args)
 @inline _prefer_direct(x) = false
+@inline _prefer_direct_function(f) = _vector_softplus_source(f) !== f
 @inline _prefer_direct_args(::Tuple{}) = false
 @inline _prefer_direct_args(args::Tuple) =
     _prefer_direct(first(args)) || _prefer_direct_args(Base.tail(args))
@@ -6459,7 +6460,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     row_ports === nothing || (row_ports[] = _nonalloc_row_ports(prog.row_choices, ports))
     program(stmts) = _extract_plate_programs(Expr(:function,
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG,
-             _CACHE_APPLY_ARG, ports...), _nonalloc_broadcast_constants(stmts)))
+             _CACHE_APPLY_ARG, ports...), _nonalloc_broadcast_constants(_vector_steps(stmts, prog.ops))))
     native = program(swept)
     (native, constants, _shared_operands(native, Tuple(prog.ops)), Tuple(prog.caches), recipes,
      swept === body ? nothing : (; ast = program(body), steps, expanded))

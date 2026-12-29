@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.442
+
+- **Faster: `log1pexp.(x)`, `log.(logistic.(x))` and every other softplus written with dots,** where the call makes an
+  array of `Float64` by itself: as a value, inside `sum`, or in a generated gradient. `prepare` now computes several
+  entries at a time, as it does in a summed plate and as `prepare_nonallocating` did for `log1pexp.(x)`. The latter
+  does it for the written-out spellings too. For 1,000 entries `sum(log1p.(-(1 ./ (1 .+ exp.(-x)))))` needs about a
+  seventh of the instructions, and its generated gradient about a fifth. That form was slower in 0.2.441 than before.
+  **An entry can differ in its last digit** from Julia's own function, by one unit in the last place. Short arrays, up
+  to 3 or 7 entries by processor, keep Julia's loop in `prepare`. So do other number types, an operand that is spread
+  over the result, and processors with vectors of fewer than four numbers.
+
 ## 0.2.441
 
 - **Fixed, wrong value: the logistic function written out, of a whole number.** `log(1 / (1 + exp(k)))` and
