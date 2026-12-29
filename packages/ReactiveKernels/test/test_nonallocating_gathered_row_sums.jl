@@ -163,6 +163,27 @@ end
     @test all(cell(z, s, PHI, g, y, i) ≈ dens[i] for i in eachindex(dens))
 end
 
+# The indices come from a function passed in `bindings`. An index program would
+# list the cell's positions in a new vector (ReactiveKernels 0.2.411 did).
+@testset "a non-allocating cell that calls a passed function" begin
+    kernel = kernel_from_expr(:(found(u::Vector{Float64}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        v = 2 .* u
+        values = plate(rows) do r
+            sum(v[near(r, j)] for j in 1:2; init = 0.0)
+        end
+        terms = plate(picks) do p
+            exp(values[p])
+        end
+        return terms
+    end); mod = @__MODULE__, bindings = (; near = (r, j) -> mod1(r + j, 4)))
+    u = [0.1, 0.2, 0.3, 0.4]
+    cell = prepare_nonallocating(plate_cell(kernel, :terms; index = :t), u, 1;
+        have = (:u, :rows, :picks, :t), want = :terms_cell, bound = (; rows = [1, 2, 3], picks = [2, 1, 3]))
+    bytes(k, u, t) = (k(u, t); k(u, t); @allocated k(u, t))
+    @test [cell(u, t) for t in 1:3] ≈ exp.(2 .* [u[3] + u[4], u[2] + u[3], u[4] + u[1]])
+    @test bytes(cell, u, 1) == 0
+end
+
 @testset "the non-allocating program reuses the sum's buffer" begin
     small, wide = field_case(40, 4, 3), field_case(4000, 40, 30)
     for spec in (gathered_field, gathered_caller)

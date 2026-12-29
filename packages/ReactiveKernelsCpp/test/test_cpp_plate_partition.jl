@@ -314,4 +314,32 @@ end
         end
     end
 end
+
+# Native cells read such an array only at the positions that the bound function
+# gives. C++ reads the whole array, whatever the index is.
+@testset "C++ cells find their indices with a bound function" begin
+    place(a, r, j) = a[2 * (r - 1) + j]
+    for cell in (:(sum(field[place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[end - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[length(field) - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(sum(field[[place(a, r, j), 1]]) for j in 1:2; init = 0.0)))
+        source = :(bound_index(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+            field = x[1:4]
+            values = plate(rows) do r
+                $cell
+            end
+            entries = plate(picks) do p
+                exp(values[p])
+            end
+            return entries
+        end)
+        kernel = kernel_from_expr(source; mod = @__MODULE__, bindings = (; place))
+        spec = plate_cell(kernel, :entries; index = :row, name = :selected)
+        have, want, types = (:x, :a, :rows, :picks, :row), :selected, (; row = Int)
+        x, a, rows, picks = [0.1, 0.2, 0.3, 0.4], [2, 3, 1, 2], [1, 2], [2, 1]
+        native = prepare(spec; have, want, bound = (; a, rows, picks))
+        @test length(partition_footprint(native, x, 1).x) < 4
+        @test occursin("selected", string(cpp_source(spec; have, want, types, name = :selected)))
+    end
+end
 end
