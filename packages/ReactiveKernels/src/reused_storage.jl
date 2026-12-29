@@ -217,9 +217,14 @@ function _given_types(op::_AuthoredScanOp, inputs)
     atomic = typeof(op).parameters[2]
     length(inputs) == length(op.kernel.plan.have) || return nothing
     n = length(inputs) - _scan_has_history(op)
-    types = Any[valtype(v) for v in inputs]
-    Any[Any; [types[k] for k in 2:n if !(k in atomic)]; [types[k] for k in 2:n if k in atomic];
-        (_scan_has_history(op) ? Any[types[end]] : Any[])]
+    # Keep one element type throughout. Inferring it from a filtered list makes
+    # the compiled scan depend on other packages' methods of similar.
+    types = Any[Any]
+    for shared in (false, true), k in 2:n
+        (k in atomic) == shared && push!(types, valtype(inputs[k]))
+    end
+    _scan_has_history(op) && push!(types, valtype(inputs[end]))
+    types
 end
 # The statements of `x = value` with a copy of the value, for the emission of a loop. The copy
 # is a statement of its own, for which a program without allocations keeps an array. `keep` is
