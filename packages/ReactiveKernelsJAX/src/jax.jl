@@ -12615,13 +12615,15 @@ function _jax_isa_choice(x)
     end
     x.origin isa NamedTuple ? get(x.origin, :authored_choice, nothing) : nothing
 end
-# A concrete storage type (including one supplied in `types`) is no proof
-# that an AbstractVector argument was a Vector in Julia. Attach the
-# declaration to the value so aliases keep it and a rebinding loses it.
-function _jax_array_declaration(g, v, @nospecialize(T))
+# For an unannotated input the caller can supply its Julia type. An authored
+# AbstractVector still admits views, even with dense transport. Attach the
+# evidence to the value so aliases keep it and a rebinding loses it.
+function _jax_array_declaration(mod, g, v, @nospecialize(T))
     v isa Value && T isa Type && T <: Array{<:Number} || return nothing
-    any(d -> T <: d.type && d.type <: Array, _authored_boundary_declarations(g, v)) ?
-        (; known_array = true) : nothing
+    declarations = _authored_boundary_declarations(g, v)
+    known = isempty(declarations) ? get(mod.helper_names, (:given_array_type, v.id), nothing) === T :
+        any(d -> T <: d.type && d.type <: Array, declarations)
+    known ? (; known_array = true) : nothing
 end
 _jax_known_array(x) = x.origin isa _JaxRowShape || x.origin isa NamedTuple && haskey(x.origin, :known_array)
 # Dense storage alone cannot distinguish a Julia vector from a view or
@@ -17779,6 +17781,11 @@ function _jax_given_data(@nospecialize(data))
 end
 _jax_data_names(data::Dict{Symbol,Any}) = keys(data)
 _jax_data_names(data::Vector{Symbol}) = data
+function _jax_given_type(types, data, v, k, default)
+    data isa Dict{Symbol,Any} && haskey(data, v.name) && return typeof(data[v.name])
+    types isa Dict{Symbol,Any} && return get(types, v.name, default)
+    types isa Vector{Any} && k <= length(types) ? types[k] : default
+end
 const _JaxGivenDefinitions = Union{Nothing,Vector{Pair{Symbol,Any}}}
 
 # One `jax_source` call. The fields that keep what the caller gave are `Any`.
@@ -18285,6 +18292,13 @@ Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), c
                           rejecting = Symbol[], layout = :default, static_scalars = Set{String}(),
                           common_columns = nothing, keeps_types = false)
     mod = _JaxModule(layout)
+    # Record only original inputs, before preparation fills in inferred types
+    # and introduces new arguments for its intermediate results.
+    data = prepare === nothing ? nothing : prepare.data
+    for (k, v) in enumerate(first(plans).second[1].have)
+        T = _jax_given_type(types, data, v, k, nothing)
+        T isa Type && T <: Array{<:Number} && (mod.helper_names[(:given_array_type, v.id)] = T)
+    end
     common_columns === nothing || (mod.helper_names[:common_matrix_columns] = common_columns)
     keeps_types && (mod.helper_names[:keeps_types] = true)
     compared = _jax_type_checks().compared
@@ -18474,9 +18488,7 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
     # with missing values); the functions' inputs must be.
     have_types = Dict{Symbol,Any}()
     for (k, v) in enumerate(p1.have)
-        have_types[v.name] = data isa Dict{Symbol,Any} && haskey(data, v.name) ? typeof(data[v.name]) :
-            types isa Dict{Symbol,Any} ? get(types, v.name, valtype(v)) :
-            types isa Vector{Any} && k <= length(types) ? types[k] : valtype(v)
+        have_types[v.name] = _jax_given_type(types, data, v, k, valtype(v))
     end
     split = _jax_prepare_split(plans, ports, excluded; have_types, keep, cells, host_constants,
                                layout = mod.layout, cell_reasons = mod.cell_reasons,
@@ -18986,7 +18998,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         scalar && push!(mod.dynamic_scalars, key)
         fixed = !host && !keyed && v.name in _jax_static_inputs()
         static = host || fixed || keyed && T isa Type && T <: Integer && !scalar
-        declared = keyed ? nothing : _jax_array_declaration(p.graph, v, T)
+        declared = keyed ? nothing : _jax_array_declaration(mod, p.graph, v, T)
         cells = keyed ? get(mod.helper_names, (:matrix_cells, key), nothing) : nothing
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
