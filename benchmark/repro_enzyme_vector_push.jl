@@ -5,9 +5,10 @@
 # and the gradient is `[1.0, 6.0]`. The functions differ in how the vector gets
 # its entries.
 #
-# With registered Enzyme 0.13.233 and 0.13.238, the same with both:
-# - on Julia 1.10.14 the first four give wrong gradients without an error: what
-#   the vector held before a `push!` loses its slope;
+# With registered Enzyme 0.13.233, 0.13.238 and 0.13.239, the same with all three:
+# - on Julia 1.10 the first four give wrong gradients without an error (the first
+#   two versions on 1.10.14, the last on 1.10.12): what the vector held before a
+#   `push!` loses its slope;
 # - on Julia 1.12.7 those four are right, and `any_cells` stops with an
 #   `IllegalTypeAnalysisException`.
 # Enzyme's `dogfood` line gives all six right on both (`997c1cc0` on Julia
