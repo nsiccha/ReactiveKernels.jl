@@ -68,6 +68,7 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_log_copied begin us = copy([f(q)]); u = us[1]; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_log_of_ref begin u = f.(Ref(q)); e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_log_first_of_ref begin us = [f(q)]; u = first.(Ref(us)); e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
+@reuse_case rs_log_filled begin us = fill(f(q)); u = identity.(us); e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_log_copy_in_arm begin a = f(q); u = q[1] > 1 ? copy(a) : a; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_log_joined begin a = [f(q)]; us = vcat(a, a); u = us[2]; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
@@ -105,6 +106,7 @@ const JULIA = Dict(
     "rs_log_copied" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_log_of_ref" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_log_first_of_ref" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
+    "rs_log_filled" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_log_copy_in_arm" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_log_joined" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_plate_log_entry" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) + sum(fresh(w))],
@@ -305,9 +307,23 @@ end
 @kernel rs_steps_calling(w::V, x::V) = begin
     y = scan(x; init = 0.0) do r, xi; t = r + rs_far_scored(w, xi); (t, t); end
 end
+@kernel rs_steps_carrying(w::V, x::V) = begin
+    y = scan(x; init = (0.0, 1.0)) do s, xi
+        p = logistic.(w); t = first(s) + xi * sum(log.(p)) + maximum(w); ((t, maximum(s)), t)
+    end
+end
+# `f.(us)` is what `f` gives where `us` has no dimension, which its type can leave open.
+@kernel rs_far_open(us::Array{V}, w::V) = begin u = buffered.(us); e = exp.(u); c = buffered(w); y = sum(log.(e)) + sum(c) end
+@testset "a dotted call over an array without dimensions" begin
+    expected = sum(fresh(Q)) + sum(fresh(W))
+    @test prepare(rs_far_open)(fill(Q), W) ≈ expected
+    @test prepare_nonallocating(rs_far_open)(fill(Q), W) ≈ expected
+end
 @testset "a step of numbers computes shared work once" begin
     w = [-800.0, -1.0, 3.0]
-    for kernel in (rs_steps_far, rs_steps_calling), prepared in (prepare(kernel), prepare_nonallocating(kernel))
+    for kernel in (rs_steps_far, rs_steps_calling, rs_steps_carrying),
+        prepared in (prepare(kernel), prepare_nonallocating(kernel))
+
         @test prepared(w, [1.0, 2.0])[1] ≈ -798.361849039092
         grown = allocated_after(prepared, w, collect(1.0:200.0)) - allocated_after(prepared, w, collect(1.0:100.0))
         @test grown < 100 * (8 + 16)    # a number of the result, and less than one allocation, per step

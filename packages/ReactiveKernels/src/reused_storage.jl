@@ -110,6 +110,11 @@ end
 # `x`, an array of its own whose entries may be such arrays: a copy, or `x` itself where they are numbers.
 @inline _owned_entries(x) = _holds_no_arrays(x) ? x : _owned_copy(x)
 @generated _holds_no_arrays(x) = _holds_no_array(eltype(x))
+# `x`, what a dotted call gives: such an array of its own where one of `operands` has an axis, and else what
+# the function gave, as in `f.(Ref(y))`.
+@inline _owned_beside_axes(x, operands::Vararg{Any,N}) where {N} = _have_axis(operands...) ? _owned_entries(x) : _owned_copy(x)
+_has_axis(@nospecialize(T)) = T <: AbstractArray && typeintersect(T, AbstractArray{<:Any,0}) === Union{}
+@generated _have_axis(operands::Vararg{Any,N}) where {N} = _any_of(_has_axis, operands)
 
 # How a loop keeps the value of `r` for later cells or steps: `false` as it is, `true` as a copy, or
 # the positions of the inputs that decide it.
