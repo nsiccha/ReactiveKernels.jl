@@ -69,6 +69,7 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_plate_log_plate plate(1:n) do i; us = plate(1:1) do j; f(q .* i .* j); end; u = us[1]; e = exp.(u .* i); c = f(w .* i); sum(log.(e)) + sum(c); end
 @reuse_case rs_scan_generators begin gs = [(sum(f(w .* j)) for j in 1:2) for _ in 1:n]; scan(gs; init = 0.0) do s, v; c = f(q); a = sum(v); t = a + c[1] * (s + 1); (t, t); end; end
 @reuse_case rs_scan_log_generators begin gs = [(sum(f(w .* j)) for j in 1:2) for _ in 1:1]; c = f(q); scan(gs; init = 0.0) do s, v; p = logistic.(c); l = sum(log.(p)); a = sum(v); b = s < 9.0 ? sum(log.(p) .* (s + 2)) : 0.0; t = a + b + l; (t, t); end; end
+@reuse_case rs_scan_carried_generator begin k = (f(w .* j) for j in 1:2); scan(1:n; init = w) do s, i; u = first(k); b = u[1] * i; a = sum(map(sum, s)); (k, a + b); end; end
 @reuse_case rs_loop_log_list begin t = zeros(n); h = [q]; for i in 1:n; s = h[1]; e = exp.(s); u = f(w .* i); h[1] = u; t[i] = sum(log.(e)) + u[1]; end; t; end
 @reuse_case rs_loop_log_pushed begin t = zeros(n); h = V[]; push!(h, q); for i in 1:n; s = h[end]; e = exp.(s); push!(h, f(w .* i)); t[i] = sum(log.(e)) + h[end][1]; end; t; end
 @reuse_case rs_log_copied begin us = copy([f(q)]); u = us[1]; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
@@ -110,6 +111,7 @@ const JULIA = Dict(
     "rs_scan_generators" => (q, w, n) -> accumulate((s, _) -> sum(sum(fresh(w .* j)) for j in 1:2) + fresh(q)[1] * (s + 1), 1:n; init = 0.0),
     "rs_scan_log_generators" => (q, w, n) -> (l = log.(logistic.(fresh(q)));
         [sum(sum(fresh(w .* j)) for j in 1:2) + 3 * sum(l)]),
+    "rs_scan_carried_generator" => (q, w, n) -> [(i == 1 ? sum(w) : sum(sum(fresh(w .* j)) for j in 1:2)) + fresh(w)[1] * i for i in 1:n],
     "rs_loop_log_list" => (q, w, n) -> [sum(i == 1 ? q : fresh(w .* (i - 1))) + fresh(w .* i)[1] for i in 1:n],
     "rs_loop_log_pushed" => (q, w, n) -> [sum(i == 1 ? q : fresh(w .* (i - 1))) + fresh(w .* i)[1] for i in 1:n],
     "rs_log_copied" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
