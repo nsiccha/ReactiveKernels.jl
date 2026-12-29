@@ -779,9 +779,10 @@ function enclosing_value end
 """
     translated_type(scope, x)
 
-The Julia type of the target's translated value `x`.
+The Julia type of the target's translated value `x`, or `Any` where it is not
+known, as in a scope that only finds which values a recipe reads.
 """
-function translated_type end
+translated_type(scope, x) = Any
 
 # --- asked of a target by the data-versus-varying split -----------------------
 
