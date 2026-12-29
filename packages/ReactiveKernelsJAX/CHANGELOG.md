@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.26
+
+- Fixed a regression in 0.1.25 that could prevent export of a call on an
+  unannotated array input. For example, `types = (v = Vector{Float64},)` now
+  selects the vector method for `v` on device and in `prepare_data`.
+  An explicit `AbstractVector` declaration still permits a view. Inferring
+  dense storage alone cannot determine the Julia method.
+
 ## 0.1.25
 
 - **Fixed wrong values in generated modules and `prepare_data`.** After

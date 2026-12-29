@@ -6274,7 +6274,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     known = Dict{Symbol,_PyVal}()
     returned = Set{ValueId}(canon_id(p.graph, c.id) for c in split.constants)
     for (v, T, param, name) in _zip(params, raw_types, input_locals, param_names)
-        known[v.name::Symbol] = _PyVal(param, T, true, "", "", 0, _jax_array_declaration(p.graph, v, T))
+        known[v.name::Symbol] = _PyVal(param, T, true, "", "", 0, _jax_array_declaration(mod, p.graph, v, T))
         code = _host_input!(ctx, param, T, (name,))
         code == param || _jax_emit!(ctx, param * " = " * code)
         # A raw value that only the definitions read is no value of the program.
