@@ -1970,35 +1970,24 @@ function _jax_positional_values(ctx::_JaxContext, args)
 end
 _jax_argument_values(ctx::_JaxContext, a) = Meta.isexpr(a, :..., 1) ?
     _jax_splat_elements(ctx, _jax_expr(ctx, a.args[1])) : _PyVal[_jax_expr(ctx, a)]
-# The positional and the keyword values of a call, computed in Julia's order. With a keyword
-# that is: the arguments and the keywords before the `;` as they are written, the keywords
-# after it, and last each argument that only reads a name, as `x`, `x.a` or `x...` do. So
+# The positional and the keyword values of a call, computed in Julia's order (`Emission.call_order`):
 # `f(x; by = (x = 2.0; 1.0))` passes 2.0. `keywords` has those after the `;` first.
 function _jax_call_values(ctx::_JaxContext, arguments, positional, keywords)
     isempty(keywords) && return _jax_positional_values(ctx, positional), Pair{Symbol,_PyVal}[]
-    reads(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && reads(a.args[1]) ||
-        Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
-    given = Dict{Int,Vector{_PyVal}}()
-    named = Dict{Int,_PyVal}()
-    written = Any[a for a in arguments if !Meta.isexpr(a, :parameters)]
-    after = length(keywords) - count(a -> Meta.isexpr(a, :kw), written)
-    place, key = 0, after
-    for a in written
-        if Meta.isexpr(a, :kw)
-            key += 1
-            reads(a.args[2]) || (named[key] = _jax_expr(ctx, a.args[2]))
+    n, before = length(positional), count(a -> Meta.isexpr(a, :kw), arguments)
+    after = length(keywords) - before
+    given = Vector{Vector{_PyVal}}(undef, n)
+    named = Vector{_PyVal}(undef, length(keywords))
+    for place in Emission.call_order(arguments)
+        if place <= n
+            given[place] = _jax_argument_values(ctx, positional[place])
         else
-            place += 1
-            reads(a) || (given[place] = _jax_argument_values(ctx, a))
+            k = place - n <= before ? after + place - n : place - n - before
+            named[k] = _jax_expr(ctx, last(keywords[k]))
         end
     end
-    for k in Int[after+1:length(keywords); 1:after]
-        haskey(named, k) || (named[k] = _jax_expr(ctx, last(keywords[k])))
-    end
     values = _PyVal[]
-    for (k, a) in enumerate(positional)
-        append!(values, haskey(given, k) ? given[k] : _jax_argument_values(ctx, a))
-    end
+    _each(list -> append!(values, list), given)
     values, Pair{Symbol,_PyVal}[first(keywords[k]) => named[k] for k in eachindex(keywords)]
 end
 # The elements a splat passes: the fields of a tuple or named tuple, whose
