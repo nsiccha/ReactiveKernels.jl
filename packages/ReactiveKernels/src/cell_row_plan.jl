@@ -36,8 +36,14 @@ end
 # entry before looking for shareable recipes. `refuse(parts...)` raises the
 # target's emission error.
 function _cell_row_plan(refuse, p::Plan, types)
-    q, cells = _lowering_cell_rewrites(p, Tuple(types); folds = false, pushdowns = true,
-                                       outline = true)
+    rewrites() = _lowering_cell_rewrites(p, Tuple(types); folds = false, pushdowns = true,
+                                         outline = true)
+    q, cells = rewrites()
+    # A target runs no index program: a value whose body has one is planned again
+    # without, and reads the array whole. The first plan has judged `locality`, so
+    # `:error` refuses an array without a row form (`cumsum(x)`) as natively.
+    cells !== nothing && _any_of(id -> :program_gather in cells.forms[id].roles, cells.recipes) &&
+        ((q, cells) = task_local_storage(rewrites, _CELL_INDEX_PROGRAMS, :none))
     given = filter(r -> r.op isa _BoundConstant, p.recipes)
     recipes = map(q.recipes) do r
         literal = _cell_index_literal(r, given)

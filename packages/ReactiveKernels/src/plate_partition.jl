@@ -1002,15 +1002,16 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
                 record(group, cid, :gathered, packed[s])
                 continue
             end
-            if view !== nothing && s == view.slot && _footprint_indices_free(view) &&
-                    all(v -> get(names, cidof(v), nothing) in bound,
-                        (r.inputs..., only(r.outputs)))
+            native = view !== nothing && s == view.slot && _footprint_indices_free(view) ?
+                _footprint_qualified(view) : nothing
+            if native !== nothing && all(v -> get(names, cidof(v), nothing) in bound,
+                                         (r.inputs..., only(r.outputs)))
                 mapping = Dict{Symbol,Any}(view.params[j] => names[cidof(v)]
                                           for (j, v) in enumerate(r.inputs))
                 # The view itself, before its typed local converts it.
-                raw = _footprint_replace(view.native, mapping)
+                raw = _footprint_replace(native, mapping)
                 mapping[view.params[s]] = Expr(:call, GlobalRef(Base, :LinearIndices), names[cid])
-                indexmap = _footprint_replace(view.native, mapping)
+                indexmap = _footprint_replace(native, mapping)
                 out = cidof(only(r.outputs))
                 for reader in readers(out)
                     entries = entries_for(out, reader)

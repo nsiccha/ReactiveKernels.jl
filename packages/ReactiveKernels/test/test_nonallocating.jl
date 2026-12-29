@@ -951,11 +951,38 @@ end
         @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(tail)) == 1
         @test !any(op -> op isa ReactiveKernels._AccumulateStep, ops)
         @test !any(op -> op isa ReactiveKernels._ConcatenateStep{typeof(hcat)}, ops)
-        for U in ([0.3 * sin(i + 2j) for i in 1:6, j in 1:4],
-                  [0.2 * cos(i * j) for i in 1:3, j in 1:9])
-            @test k(U) == ordinary(U)
+        matrices = ([0.3 * sin(i + 2j) for i in 1:6, j in 1:4],
+                    [0.2 * cos(i * j) for i in 1:3, j in 1:9])
+        # Reused buffers can vectorize log1p.(-z) inside running_parts,
+        # whereas ordinary calls the Julia helper. The two large subtotals
+        # nearly cancel for the first input, so measure the error in units
+        # of the last place of the larger subtotal.
+        totals = map(matrices) do U
+            reference, unit = setprecision(BigFloat, 256) do
+                z = inv.(1 .+ exp.(-BigFloat.(U)))
+                # Each log in column j occurs in all later prefixes.
+                out = sum(log, z) + sum((size(U, 2) - j) * log1p(-z[i, j])
+                    for j in axes(U, 2), i in axes(U, 1))
+                head = sum(exp, z)
+                out + head, eps(Float64(max(abs(out), abs(head))))
+            end
+            map((k, ordinary)) do f
+                x = copy(U)
+                value = f(x)
+                @test isequal(x, U)
+                @test abs(value - reference) / unit <= 2
+                @test isequal(f(x), value)
+                @test isequal(x, U)
+                value
+            end
         end
-        @test kernel_allocations(k, [0.3 * sin(i + 2j) for i in 1:6, j in 1:4]) == 0
+        # Return to each size and require the same bits from each kernel.
+        for (U, pair) in zip(matrices, totals), (f, value) in zip((k, ordinary), pair)
+            x = copy(U)
+            @test isequal(f(x), value)
+            @test isequal(x, U)
+        end
+        @test kernel_allocations(k, first(matrices)) == 0
     end
 
     @testset "integer and range indices drop their scalar axes" begin

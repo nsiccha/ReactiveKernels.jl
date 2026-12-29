@@ -1041,13 +1041,18 @@ end
         cache::AbstractArray, ::ReactiveKernels._MaterializeStep,
         bc::Base.Broadcast.Broadcasted)
     instantiated = Base.Broadcast.instantiate(bc)
+    ReactiveKernels._vector_refused(instantiated) ?
+        _materialize_fixed!!(cache, ReactiveKernels._vector_source_call(instantiated)) :
+        _materialize_fixed!!(cache, instantiated)
+end
+@inline function _materialize_fixed!!(cache, instantiated)
     if Base.axes(cache) == Base.axes(instantiated) &&
        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
        eltype(cache) &&
-       !ReactiveKernels._broadcast_reads_whole(cache, bc)
-        ReactiveKernels._direct_broadcast(cache, instantiated) &&
-            return ReactiveKernels._materialize_direct!(cache, instantiated)
-        return Base.Broadcast.materialize!(cache, instantiated)
+       !ReactiveKernels._broadcast_reads_whole(cache, instantiated)
+        ReactiveKernels._direct_broadcast(cache, instantiated) ||
+            return Base.Broadcast.materialize!(cache, instantiated)
+        return ReactiveKernels._materialize_direct!(cache, instantiated)
     end
     Base.Broadcast.materialize(instantiated)
 end

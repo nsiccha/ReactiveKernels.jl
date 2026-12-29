@@ -111,7 +111,8 @@ function _source_callable(f, source, mod, n, inputs, known)
     params = _source_params(_source_record(f), n)
     (params === nothing || _grows(source)) && return _without_plans(f)
     names = _spelled_parameter_names(params, _source_symbols!(Set{Symbol}(), source), inputs)
-    code, captured = _functions_in_place(source, _source_captures(_source_record(f)), known)
+    # A comprehension in the brackets of an array is made before the array is read.
+    code, captured = _functions_in_place(_constructor_spell_ends(source), _source_captures(_source_record(f)), known)
     something(_in_arena(f, code, names, mod, captured, known, _holding_types(names, inputs)), Some(_without_plans(f)))
 end
 # Those of `names` that stand for a value of the graph that is a type, as `T` for the one of

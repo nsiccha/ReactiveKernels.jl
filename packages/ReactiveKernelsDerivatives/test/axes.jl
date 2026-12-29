@@ -817,8 +817,11 @@ end
     end
     @test ours(Extremes.along_both, :A, A) ≈ enzyme(Extremes.along_both, :A, A) ≈ true_one
     @test all(isnan, ours(Extremes.first_largest, :x, [1.0, NaN, 2.0]))
-    # Without rows there is nothing to find in any of them.
-    @test prepare(gradient_kernel(Extremes.of_each_row; active = :A))(zeros(0, 3)) == (0.0, zeros(0, 3))
+    # Without rows there is nothing to find in any of them, and Julia has no `sum(sin, x)` of no numbers.
+    of_each_row = prepare(gradient_kernel(Extremes.of_each_row; active = :A))
+    @test_throws "reducing over an empty collection" prepare(Extremes.of_each_row)(zeros(0, 3))
+    @test_throws "reducing over an empty collection" of_each_row(zeros(0, 3))
+    @test_throws ArgumentError of_each_row(zeros(0, 3))
     # Nothing is the largest of no entries: the error is the kernel's own.
     @test_throws Union{MethodError,ArgumentError} prepare(Extremes.first_largest)(Float64[])
     @test_throws Union{MethodError,ArgumentError} ours(Extremes.first_largest, :x, Float64[])
