@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.436
+
+- **Fixed, wrong value: a division by the exponential of a matrix.** `exp(A)` of a
+  square matrix is the matrix exponential. In a dotted division a kernel took the
+  exponential of each entry of `A` instead, without an error: `X ./ exp(A)`, a sum
+  of it, and `X ./ (1.0 * exp(A))`. The same held for `inv.(1.0 * exp(A))`. All of
+  them now give Julia's result, in `prepare` and in `prepare_nonallocating`.
+  `simplify = false` was right before. The generated gradient of `sum(X ./ exp(A))`
+  with respect to `X`, and Enzyme's with respect to `A`, were wrong in the same way.
+- **Fixed, wrong value: the same in `jax_source`, `cpp_source` and `js_source`.**
+  JAX now computes the matrix exponential, also in `log.(exp(A))` and its relatives.
+  C++ and JavaScript have none and refuse such a kernel.
+- **Fixed:** in `log.(exp(f(x)) .+ exp.(y))` a kernel evaluated `f(x)` twice.
+- Programs with the exponential of a number keep their values. One exception: a
+  program from `jax_source` where Julia cannot infer the type of the exponent has
+  the range of plain Julia now, and so can give `Inf`, `-Inf`, `NaN` or `0` where
+  `exp` is 0 or infinite.
+
 ## 0.2.435
 
 - **Changed, faster:** one cell of a plate (`plate_cell`) that reads arrays at the rows of its group searched each row among

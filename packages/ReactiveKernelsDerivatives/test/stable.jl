@@ -26,6 +26,9 @@ end
     cells = plate(m) do k; loggamma(k + a) - loggamma(a); end
     lp::Float64 = sum(cells)
 end
+# Of a matrix, `exp(u)` is the matrix exponential, and the dotted division reads its entries.
+@kernel by_matrix_exp(u::Matrix{Float64}, x::Matrix{Float64}) = begin lp::Float64 = sum(abs2, x ./ exp(u)) end
+@kernel by_named_matrix_exp(u::Matrix{Float64}, x::Matrix{Float64}) = begin e = exp(u); lp::Float64 = sum(abs2, x ./ e) end
 # A Student prior on many scales, with a gradient for its degrees of freedom, and with a
 # place that is an input.
 @kernel student_in_cells(q::Vector{Float64}, nu::Float64) = begin
@@ -489,6 +492,15 @@ end
     @test slopes isa Matrix{T} && isapprox(slopes, T.(exp.(big.(A)) ./ sum(exp.(big.(A))) .- sigmoid.(big.(A))); rtol = 8eps(T))
 end
 
+@testset "a division by a matrix exponential: $name" for name in (:by_matrix_exp, :by_named_matrix_exp)
+    u, x = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
+    g = gradient_kernel(getglobal(Stable, name); active = :x)
+    for prepared in (prepare(g), prepare_nonallocating(g))
+        value, slopes = prepared(u, x)
+        @test value ≈ sum(abs2, x ./ exp(u)) rtol = 1e-12
+        @test slopes ≈ 2 .* x ./ exp(u) .^ 2 rtol = 1e-12
+    end
+end
 @testset "a law of a probability close to 1, as the cell of a plate" begin
     q, far, seen = [0.1, -0.2, 0.3, 0.0, 0.5], [20.0, 34.0, 700.0, -34.0, 40.0], Bool[0, 0, 0, 1, 1]
     for simplify in (true, false)
