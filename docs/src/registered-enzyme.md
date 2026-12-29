@@ -16,6 +16,15 @@ We also saw the process stop when a gradient prepared with `prepare_nonallocatin
 
 On Julia 1.10, a gradient through a vector that grows with `push!` can be wrong without an error. The smallest case in `benchmark/repro_enzyme_vector_push.jl` is `s = [x[1]^2]; push!(s, x[2]^2); s[1] + 3s[2]`: the derivative in `x[1]` came out as 0, and `2x[1]` is right. On Julia 1.10, four of the six functions in that file gave wrong gradients with Enzyme 0.13.233, 0.13.238 and 0.13.239 (the first two on 1.10.14, the last on 1.10.12). On Julia 1.12.7 the same four were right with all three versions, but a function that keeps its numbers in a `Vector{Any}` stopped with an `IllegalTypeAnalysisException`. The one function whose vector has its length from the start was right in all six runs. No other registered version was run. The fault is in Enzyme: its `dogfood` line got all six right on both Julia versions, at `997c1cc0` with libEnzyme build `26c3539c` on 1.10.12 and at `450d6d98` with build `f534cd91` on 1.12.7.
 
+## Plate cells that find their indices with a passed function
+
+On Julia 1.10, the gradient of some plate cells throws with registered Enzyme 0.13.238 and 0.13.239. Their values are right, and no gradient came out wrong. Two errors occur:
+
+- `EnzymeRuntimeActivityError`, where all of this holds: the kernel makes the rows of the plate itself, the data is bound, the array is computed, as `u[2:9]` or `2 .* u`, and the cell sums over it with a generator whose indices come from a function passed in the `bindings` of `kernel_from_expr`. An example is `sum(field[at(a, r, j)]^2 for j in slots(a, r); init = 0.0)` with `rows = eachindex(a)`, `field = u[2:9]` and `at` or `slots` passed. These gradients were right before ReactiveKernels 0.2.438, which computes only the entries that such a cell reads. With functions of the module instead, this example threw before as well. It is right with `field = view(u, 2:9)`.
+- `AssertionError: Enzyme internal error addr13 load doesn't keep offset 0`, only where Julia runs with `--check-bounds=yes`, as `Pkg.test` runs it. With 0.2.438, 8 of 98 test runs stopped this way, five of the 49 cells in them, for example `sum(scale(v[a[r][j]]) for j in 1:2; init = 0.0)` with `scale` passed. Without the flag all eight were right, and with the code before 0.2.438 they were right with it too.
+
+Version 0.13.238 was run on Julia 1.10.12 and 1.10.14, the second error only on 1.10.14, and version 0.13.239 on 1.10.14. Julia 1.12 and later were not run. The fault is in Enzyme: its `dogfood` line got all of these gradients right on Julia 1.10.12, at `09ef422c` with libEnzyme build `1db67a44`.
+
 ## A `BoundsError` in a gradient
 
 In a separate run on Julia 1.12.7 with registered Enzyme 0.13.234, three of 30 cases stopped with a `BoundsError` while computing a gradient. All three were among the 12 cases using a prepared non-allocating kernel.

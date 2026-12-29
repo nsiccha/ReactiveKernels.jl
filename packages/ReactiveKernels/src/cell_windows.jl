@@ -283,6 +283,7 @@ end
 end
 @inline function Base.getindex(w::_CellWindow{<:Any,<:Any,<:Tuple},
                                I::AbstractVector{<:Integer})
+    eltype(I) === Bool && return _cell_window_select(w, I)
     cells = CartesianIndices(w.shape)
     positions = [CartesianIndex(_cell_local_row(w, first(Tuple(cells[q])), q),
                                 Base.tail(Tuple(cells[q]))...) for q in I]
@@ -291,6 +292,7 @@ end
 # A vector value with one-based axes: linear position `q` is row `q`.
 @inline function Base.getindex(w::_CellWindow{<:Any,<:Any,<:Tuple{Base.OneTo}},
                                I::AbstractVector{<:Integer})
+    eltype(I) === Bool && return _cell_window_select(w, I)
     _cell_reads_rows(w, I) && return w.data[:]
     w.data[_cell_local_rows(w, I, I)]
 end
@@ -321,8 +323,26 @@ end
     _lane_gathered(w.data, _cell_local_row(w, i, (i, j, rest...)), j, rest...)
 @inline function Base.getindex(w::_CellWindow, I::AbstractVector{<:Integer},
                                j::Union{Integer,Colon}, rest::Union{Integer,Colon}...)
+    eltype(I) === Bool && return _cell_window_select(w, I, j, rest...)
     _cell_reads_rows(w, I) && return w.data[:, j, rest...]
     w.data[_cell_local_rows(w, I, (I, j, rest...)), j, rest...]
+end
+
+# A read by any other index: a logical mask, a `CartesianIndex`, `:` along the
+# rows, a slice of a later axis. Base resolves it over the value's full axes, as
+# it does for the whole value, and each entry it selects is read at its row. The
+# positions are computed apart from the data, as in `_cell_local_rows`.
+# (`{<:Any,<:Any}` spells out that every method above is more specific: the
+# bound on the type of `rows` hides that from Julia 1.10 with `_CellWindow`.)
+@inline Base.getindex(w::_CellWindow{<:Any,<:Any}, I...) = _cell_window_select(w, I...)
+@inline function _cell_window_select(w::_CellWindow, I...)
+    w.shape isa Tuple || throw(MethodError(getindex, (w, I...)))
+    isempty(w.shape) && return w.data[I...]
+    local_cell(q) = CartesianIndex(_cell_local_row(w, first(Tuple(q)), I), Base.tail(Tuple(q))...)
+    selected = CartesianIndices(w.shape)[I...]
+    selected isa CartesianIndex && return w.data[local_cell(selected)]
+    positions = map(local_cell, selected)
+    w.data[positions]
 end
 
 # A read-only gather of a vector (`_readonly_gather`, core.jl, the view RKPPL
@@ -355,6 +375,7 @@ end
 @inline function _cell_gather_view(
         w::_CellWindow{<:AbstractVector,<:Any,<:Tuple{Base.OneTo},Nothing},
         I::AbstractVector{<:Integer})
+    eltype(I) === Bool && return w[I]
     positions = _cell_reads_rows(w, I) ? collect(1:length(I)) : _cell_local_rows(w, I, I)
     checkbounds(w.data, positions)
     Base.SubArray(w.data, (positions,))
@@ -786,6 +807,18 @@ end
         @inbounds rows[k - 1] < rows[k] || return unique!(sort(rows))
     end
     rows
+end
+
+# Whether a window's rows are found by bisection: a partition's, or those a
+# cell's index program lists in order. That program may list many rows, and a
+# scan of them for every entry read would take quadratic time.
+@inline _cell_window_sorted(row::Integer, sorted::Bool) = sorted
+@inline function _cell_window_sorted(rows::Vector{Int}, sorted::Bool)
+    sorted && return true
+    for k in 2:length(rows)
+        @inbounds rows[k - 1] < rows[k] || return false
+    end
+    true
 end
 
 # Rows `rows` of a value's window `data` computed at rows `union` (which hold
@@ -1816,7 +1849,12 @@ end
 # requests the rows that exist (`_cell_capture_rows`), so a read that never runs
 # raises nothing, and one that runs at a missing row still throws at the read.
 # `literal.conditional` lists those arguments.
-function _cell_plate_form(r::Recipe; gathers = nothing)
+#
+# A body that calls captured functions gets an index program only with
+# `captured(k, dependencies, roles)`, which says whether the one of argument `k`,
+# whose indices depend on the arguments `dependencies`, costs nothing that is
+# read at rows without it (`_cell_captured_rewrites`).
+function _cell_plate_form(r::Recipe; gathers = nothing, captured = nothing)
     op = r.op::_AuthoredPlateOp
     atomic = typeof(op).parameters[2]
     inner = op.kernel.plan
@@ -1861,10 +1899,12 @@ function _cell_plate_form(r::Recipe; gathers = nothing)
     dependencies = Dict{Int,Set{Int}}()
     for k in atomic
         roles[k] === :whole || continue
-        program = _cell_capture_index_program(inner, k)
+        program = _cell_capture_index_program(inner, k; captured = captured !== nothing)
         program === nothing && continue
+        used = _cell_index_dependencies(program)
+        captured === nothing || captured(k, used, roles) || continue
         programs[k] = program
-        dependencies[k] = _cell_index_dependencies(program)
+        dependencies[k] = used
     end
     # Index metadata must remain available before producer windows are built.
     # A capture used to find another capture's indices is therefore not pushed.
@@ -2610,11 +2650,13 @@ _cell_row_role(role) =
 # `blocked`, when given, collects the ids of the producers whose values a reader
 # asks for at rows but that have no row form, or a product's form that lacks the
 # shape the read needs because its right operand is an expression; `known` keeps
-# the forms of recipes already analyzed, by recipe.
+# the forms of recipes already analyzed, by recipe; `captured` as for
+# `_cell_outlined_pushdowns`.
 function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
                          blocked::Union{Nothing,Set{Int}} = nothing,
                          known::IdDict{Recipe,Any} = IdDict{Recipe,Any}(),
-                         argument_types = nothing)
+                         argument_types = nothing,
+                         captured::Union{Nothing,Set{ValueId}} = nothing)
     any(r -> r.op isa _AuthoredPlateCellOp, p.recipes) || return nothing
     g = p.graph
     cidof(v) = canon_id(g, v.id)
@@ -2640,6 +2682,19 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
     fixed = Set(cidof(v) for v in Iterators.flatten((p.have, p.want)))
     union!(fixed, views)
     forms = Dict{Int,_CellForm}()
+    # What an index program of a body with captured functions may read: `k` is an
+    # array made by a producer with a row form, and nothing that finds its
+    # indices is itself read at rows, since an index program reads that whole.
+    program_fits(r) = (k, dependencies, roles) ->
+        _footprint_captured_fits(r.op, r.inputs, k, static_type) &&
+        form(cidof(r.inputs[k])) !== nothing &&
+        _all_of(dependencies) do j
+            j == k && return true
+            made = get(producers, cidof(r.inputs[j]), Recipe[])
+            length(made) == 1 && only(made).op isa _BoundConstant && return true
+            j in typeof(r.op).parameters[2] ? roles[j] === :whole :
+                form(cidof(r.inputs[j])) === nothing
+        end
     function form(cid)
         candidates = get(producers, cid, Recipe[])
         (cid in fixed || length(candidates) != 1) && return nothing
@@ -2654,7 +2709,9 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
             (f = _cell_plate_form(r; gathers = (b, via) ->
                 _cell_index_type(r.op, static_type(r.inputs[b])) &&
                 (via == 0 || _cell_positions_type(static_type(r.inputs[via]))) &&
-                form(cidof(r.inputs[b])) === nothing))
+                form(cidof(r.inputs[b])) === nothing,
+                captured = captured !== nothing && !(cid in captured) &&
+                    _footprint_calls_captured(r.op) ? program_fits(r) : nothing))
         f === nothing || (forms[r.id] = f)
         f
     end
@@ -3234,7 +3291,7 @@ end
 # representation. Row-method consumers must already be pushed, so their
 # broadcast operands are read through the row method, never its whole call.
 function _cell_scalar_plates(p::Plan; argument_types = nothing,
-                             outlined::Set{Int} = Set{Int}())
+                             outlined::Set{Int} = Set{Int}(), captured = nothing)
     partitions = Set{Int}(r.id for r in p.recipes if r.op isa _AuthoredPlateCellOp && r.op.rows)
     isempty(partitions) && return p
     cid(v) = canon_id(p.graph, v.id)
@@ -3251,7 +3308,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     end
     complete = !isempty(tables) && issubset(tables, covered)
     complete && length(partitions) == 1 && return p
-    cells = _cell_pushdowns(p; argument_types, outlined)
+    cells = _cell_pushdowns(p; argument_types, outlined, captured)
     types = cells.types
     boundary = Set{ValueId}(cid(v) for v in (p.have..., p.want...))
     # Checks read scalar arguments at their authored call boundary. Keep those
@@ -3612,8 +3669,12 @@ above), and that plan's pushdowns (`_cell_pushdowns`; `nothing` when the plan
 has no cell). A recipe is outlined when a reader asks for its value at
 rows and it has no row form; the outline stays while the recipe is pushed, and
 is dropped for good otherwise. `p` itself when nothing is outlined.
+
+A plate whose body calls captured functions gets index programs only with
+`captured`, the values of such plates that get none (`_cell_captured_rewrites`).
 """
-function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
+function _cell_outlined_pushdowns(p::Plan; argument_types = nothing,
+                                  captured::Union{Nothing,Set{ValueId}} = nothing)
     _any_of(r -> r.op isa _AuthoredPlateCellOp, p.recipes) || return p, nothing
     if _any_of(r -> r.op isa _KernelSourceOp && r.op.f isa _KernelBranch, p.recipes)
         types = _cell_value_types(p; argument_types)
@@ -3627,7 +3688,7 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
         end
     end
     p, scalar_outlined = _cell_scalar_reads(p; argument_types)
-    p = _cell_scalar_plates(p; argument_types, outlined = scalar_outlined)
+    p = _cell_scalar_plates(p; argument_types, outlined = scalar_outlined, captured)
     p = _cell_sparse_products(p; argument_types, outlined = scalar_outlined)
     p = _cell_split_tuple_plates(p)
     p = _fuse_authored_plate_chains(p; cells_only = true)
@@ -3646,10 +3707,10 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
         # A `vec` of a vector's reshape, outlined or not, reads the vector.
         q = _cell_vec_reshapes(q; argument_types, outlined, known)
         blocked = Set{Int}()
-        cells = _cell_pushdowns(q; argument_types, outlined, blocked, known)
+        cells = _cell_pushdowns(q; argument_types, outlined, blocked, known, captured)
         cells === nothing && return q, cells
         expanded = _cell_expand_selected(q, blocked, cells.types)
-        expanded === q || return _cell_outlined_pushdowns(expanded; argument_types)
+        expanded === q || return _cell_outlined_pushdowns(expanded; argument_types, captured)
         lost = Int[id for id in keys(kept) if cells === nothing || !(id in cells.recipes)]
         if !isempty(lost)
             # A recipe whose outline left it without rows tries its next one.
@@ -3667,10 +3728,89 @@ function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
         new = Int[id for id in blocked if !haskey(kept, id) && !(id in refused) &&
                   !isempty(candidate(id))]
         isempty(new) && return _cell_compose_unpushed(q, cells) do composed
-            _cell_outlined_pushdowns(composed; argument_types)
+            _cell_outlined_pushdowns(composed; argument_types, captured)
         end
         foreach(id -> (attempt[id] = 1; kept[id] = first(candidates[id])), new)
     end
+end
+
+# The native cell rewrites of `p`, given `rewrites(captured) -> (plan, pushdowns)`.
+#
+# A plate body that calls functions its source closed over, as those passed in
+# `kernel_from_expr(...; bindings)`, can find the entries it reads with an index
+# program too. That program is an addition to the plan without any
+# (`captured = nothing`), so it is kept only where it takes nothing from that
+# plan: a value computed at rows stays there, no value is newly computed whole
+# where a reader asks for its rows (what `locality = :error` refuses), and the
+# array it indexes is in fact computed at its rows. The plates whose programs
+# cost one of these get none, and the rest are planned again.
+#
+# Without: JAX, C++ and a procedure's loops, which run no index program; a
+# non-allocating kernel, since a program lists its positions in a new vector;
+# and the device form (`_device_prepared`), which sets `_CELL_CAPTURED_PROGRAMS`.
+# That one is prepared again from its plan and its exemplars' types, which do not
+# hold the passes or the error policy of a preparation: a kernel prepared with
+# either plans without them from the start (`_prepare_plan`).
+const _CELL_CAPTURED_PROGRAMS = :reactivekernels_cell_captured_programs
+_cell_captured_enabled() = get(task_local_storage(), _CELL_CAPTURED_PROGRAMS, true)::Bool
+# Whether prepared kernel `k` runs such a program; and `f()`, planned as `k` was.
+_cell_runs_captured(k::PreparedKernel) = _any_of(r -> r.op isa _KernelSource, k.lowered_recipes)
+_cell_planned_as(f, k::PreparedKernel) =
+    _cell_runs_captured(k) ? f() : task_local_storage(f, _CELL_CAPTURED_PROGRAMS, false)
+function _cell_captured_rewrites(rewrites, p::Plan)
+    plain = rewrites(nothing)
+    last(plain) !== nothing &&
+        _any_of(r -> _footprint_calls_captured(r.op), first(plain).recipes) || return plain
+    whole = _cell_whole_names(plain...)
+    # Only values of `p` itself have the same id in every plan.
+    rows = Set{ValueId}(c for c in last(plain).pushed if haskey(p.graph.values, c))
+    declined = Set{ValueId}()
+    while true
+        planned = rewrites(declined)
+        last(planned) === nothing && return plain
+        lost = setdiff!(_cell_whole_names(planned...), whole)
+        union!(lost, (p.graph.values[c].name for c in rows if !(c in last(planned).pushed)))
+        used, costly = _cell_captured_programs(planned..., lost)
+        isempty(used) && return plain
+        isempty(costly) && return isempty(lost) ? planned : plain
+        # A plate that this plan made has no id to decline it by in the next.
+        _all_of(c -> haskey(p.graph.values, c) && !(c in declined), costly) || return plain
+        union!(declined, costly)
+    end
+end
+
+# The values a plan computes whole although a reader asks for their rows.
+_cell_whole_names(p::Plan, cells) =
+    Set{Symbol}(e.value for e in _cell_locality(p, cells) if e.status === :whole)
+
+# The plates computed at rows whose index program calls captured functions, by
+# value id, and those of them that read an array which is not computed at rows
+# or is made from a value named in `lost`.
+function _cell_captured_programs(p::Plan, cells, lost)
+    cid(v) = canon_id(p.graph, v.id)
+    used, costly = ValueId[], ValueId[]
+    for r in p.recipes
+        r.id in cells.recipes && _footprint_calls_captured(r.op) || continue
+        for (j, role) in enumerate(cells.forms[r.id].roles)
+            role === :program_gather || continue
+            array = cid(r.inputs[j])
+            push!(used, cid(only(r.outputs)))
+            array in cells.pushed &&
+                !_any_of(c -> p.graph.values[c].name in lost, _cell_upstream(p, array)) ||
+                push!(costly, last(used))
+        end
+    end
+    used, costly
+end
+
+# Value `cid` of `p` and every value it is computed from.
+function _cell_upstream(p::Plan, cid::ValueId)
+    found = Set{ValueId}((cid,))
+    for r in Iterators.reverse(p.recipes)
+        _any_of(v -> canon_id(p.graph, v.id) in found, r.outputs) || continue
+        foreach(v -> push!(found, canon_id(p.graph, v.id)), r.inputs)
+    end
+    found
 end
 
 # Whole work used exclusively by one partition sum can execute in that sum's
@@ -4039,6 +4179,12 @@ struct _CellEmitter
     # `_cell_capture_request!`, and the rows derived from it), whose values
     # are each computed at one row.
     one::Set{Symbol}
+    # The names bound to rows of a cell that an index program of a body with
+    # captured functions lists, or that follow from those: they may be many.
+    listed::Set{Symbol}
+    # Those among a cell's rows known to be sorted and unique: what such a
+    # program lists, and unions with it. They too are read by bisection.
+    ordered::Set{Symbol}
     # The values computed as one number at one row (`_cell_scalar_eligible`),
     # and the values some reader needs as an array of rows.
     scalar::Set{ValueId}
@@ -4057,7 +4203,7 @@ _CellEmitter(body, pushdowns, names, runtime_ops, runtime_recipes; sorted::Bool 
         Dict{ValueId,Symbol}(), Dict{ValueId,Symbol}(), Dict{Tuple{ValueId,Symbol},Symbol}(),
         Dict{ValueId,Vector{Symbol}}(), Dict{ValueId,Symbol}(),
         Dict{ValueId,Vector{Any}}(), Dict{ValueId,Symbol}(), sorted, constant, regions,
-        Set{Symbol}(), Set{ValueId}(), Set{ValueId}(), Dict{ValueId,Vector{Symbol}}(),
+        Set{Symbol}(), Set{Symbol}(), Set{Symbol}(), Set{ValueId}(), Set{ValueId}(), Dict{ValueId,Vector{Symbol}}(),
         Dict{Tuple{ValueId,Symbol},Vector{Any}}(), Dict{Tuple{ValueId,Symbol},Any}())
 
 # The member that owns value `cid` in a group with guarded members, else
@@ -4361,10 +4507,15 @@ function _cell_union!(e::_CellEmitter, cid::ValueId)
             return e.unions[cid]
         end
     end
-    e.unions[cid] = length(rows) == 1 ? only(rows) :
-        _cell_bind!(e, :cell_rows_union, Expr(:call,
-            _cell_ref(e.sorted ? :_cell_union_rows_sorted : :_cell_union_rows), rows...))
+    length(rows) == 1 && return e.unions[cid] = only(rows)
+    listed = _cell_rows_listed(e, cid)
+    e.unions[cid] = _cell_bind!(e, :cell_rows_union, Expr(:call,
+        _cell_ref(e.sorted || listed ? :_cell_union_rows_sorted : :_cell_union_rows), rows...))
+    listed && push!(e.ordered, e.unions[cid])
+    e.unions[cid]
 end
+_cell_rows_listed(e::_CellEmitter, cid::ValueId) = any(in(e.listed), e.requests[cid])
+_cell_union_sorted(e::_CellEmitter, cid::ValueId) = e.sorted || e.unions[cid] in e.ordered
 
 # Whether pushed matrix value `cid`, asked for at several `Int` rows, is held as
 # one row per request (`_cell_union!`'s instances): a reshape's row
@@ -4435,7 +4586,7 @@ function _cell_take!(e::_CellEmitter, cid::ValueId, row::Symbol)
     _cell_activate!(e, cid, row)
     e.unions[cid] === row && return e.data[cid]
     positions = _cell_bind!(e, :cell_positions,
-        Expr(:call, _cell_ref(:_cell_take_positions), e.unions[cid], row, e.sorted))
+        Expr(:call, _cell_ref(:_cell_take_positions), e.unions[cid], row, _cell_union_sorted(e, cid)))
     _cell_bind!(e, :cell_taken, Expr(:call, _cell_ref(:_cell_take_rows), e.data[cid], positions))
 end
 
@@ -4507,9 +4658,14 @@ function _cell_request_inputs!(e::_CellEmitter, cid::ValueId)
             input in d.pushed && _cell_request!(e, input, local_rows)
             local_rows
         end]
+        _cell_list_reads!(e, cid)
         return
     end
     reads = Vector{Any}(nothing, length(r.inputs))
+    # An index may ask for many listed rows in any order: they are sorted, as a
+    # partition's are, since each is looked up again.
+    listed = !e.sorted && _cell_rows_listed(e, cid)
+    canon(rows) = listed ? Expr(:call, _cell_ref(:_cell_canonical_rows), rows) : _cell_canon(e, rows)
     # Its readers have all asked for it by now (readers come first), so
     # whether it is one number at its row is decided here, and it asks for its
     # operands at that row as numbers too.
@@ -4548,7 +4704,13 @@ function _cell_request_inputs!(e::_CellEmitter, cid::ValueId)
             at = Expr(:call, _cell_ref(:_cell_partition_positions), gathered)
             icid in d.pushed && (at = Expr(:call, _cell_ref(:_cell_capture_rows),
                 _cell_shape!(e, icid), at))
-            reads[j] = _cell_bind!(e, :cell_row, _cell_canon(e, at))
+            # Only an ordinary native kernel runs a program of captured
+            # functions, so sorting its rows takes no storage from a kernel
+            # that must not allocate.
+            sorts = listed || !e.sorted && _footprint_calls_captured(r.op)
+            reads[j] = _cell_bind!(e, :cell_row, sorts ?
+                Expr(:call, _cell_ref(:_cell_canonical_rows), at) : _cell_canon(e, at))
+            sorts && (push!(e.listed, reads[j]); push!(e.ordered, reads[j]))
             icid in d.pushed && _cell_request!(e, icid, reads[j])
         elseif role in (:leaf, :index, :column) && icid in d.pushed
             reads[j] = _cell_request!(e, icid, _cell_bind_row!(e, U, _cell_canon(e,
@@ -4589,7 +4751,8 @@ function _cell_request_inputs!(e::_CellEmitter, cid::ValueId)
             # a plate's capture rows stay a vector of the in-bounds rows.
             one = scalar && !(r.op isa _AuthoredPlateOp)
             reads[j] = _cell_request!(e, icid, one ? _cell_bind_row!(e, U, _cell_canon(e, at)) :
-                _cell_bind!(e, :cell_row, _cell_canon(e, at)); scalar = one)
+                _cell_bind!(e, :cell_row, canon(at)); scalar = one)
+            listed && !one && push!(e.ordered, reads[j])
         elseif role === :factor_leaf
             # The rows of the product `A * w` this operand broadcasts: rows of `A`.
             reads[j] = _cell_bind_row!(e, U, _cell_canon(e, Expr(:call,
@@ -4600,8 +4763,9 @@ function _cell_request_inputs!(e::_CellEmitter, cid::ValueId)
             icid in d.pushed && _cell_request!(e, icid, U)
         elseif role === :sparse_operand
             # The columns the product's rows store are the operand's rows.
-            reads[j] = _cell_bind!(e, :cell_row, _cell_canon(e, Expr(:call,
+            reads[j] = _cell_bind!(e, :cell_row, canon(Expr(:call,
                 _cell_ref(:_cell_sparse_columns), e.names[canon_id(d.graph, r.inputs[1].id)], U)))
+            listed && push!(e.ordered, reads[j])
             icid in d.pushed && _cell_request!(e, icid, reads[j])
         elseif role === :row
             # A position map's argument at exactly its rows, never extruded.
@@ -4625,6 +4789,12 @@ function _cell_request_inputs!(e::_CellEmitter, cid::ValueId)
         end
     end
     e.reads[cid] = reads
+    _cell_list_reads!(e, cid)
+end
+# Where the rows of `cid` are listed (`_CellEmitter`), so are those of its inputs.
+function _cell_list_reads!(e::_CellEmitter, cid::ValueId)
+    _cell_rows_listed(e, cid) && union!(e.listed, Iterators.filter(x -> x isa Symbol, e.reads[cid]))
+    nothing
 end
 
 # The rows of an unpushed source: a lazy view of inputs (`_cell_lazy_view`)
@@ -4758,7 +4928,10 @@ function _cell_window!(e::_CellEmitter, cid::ValueId)
         elseif role in (:gather, :linear_gather, :program_gather) && icid in d.pushed
             shape = role === :gather ? nothing : _cell_shape!(e, icid)
             _cell_activate!(e, icid, reads[j])
-            window = Any[e.data[icid], e.unions[icid], shape, e.sorted]
+            known = _cell_union_sorted(e, icid)
+            sorted = known || role !== :program_gather ? known :
+                Expr(:call, _cell_ref(:_cell_window_sorted), e.unions[icid], false)
+            window = Any[e.data[icid], e.unions[icid], shape, sorted]
             # One index lane read directly: its entries' positions in the
             # window's rows are computed apart from the gather (once per label
             # with a plan), and the gather `v[I]` of that slice reads them.
@@ -4768,7 +4941,7 @@ function _cell_window!(e::_CellEmitter, cid::ValueId)
                 if !(index in d.pushed) && haskey(e.rows, (index, U))
                     slice = e.rows[(index, U)]
                     push!(window, slice, _cell_bind!(e, :cell_positions, Expr(:call,
-                        _cell_ref(:_cell_window_positions), e.unions[icid], slice, e.sorted,
+                        _cell_ref(:_cell_window_positions), e.unions[icid], slice, known,
                         shape === nothing ? nothing : shape)))
                 end
             end
@@ -4815,7 +4988,9 @@ function _cell_window!(e::_CellEmitter, cid::ValueId)
         else
             program = _footprint_recording() && role === :whole &&
                 r.op isa _AuthoredPlateOp ?
-                _footprint_capture_program(r.op.kernel.plan, j, (r.op, r.inputs, e)) : nothing
+                _footprint_capture_program(r.op.kernel.plan, j, (r.op, r.inputs, e);
+                    captured = _footprint_captured_fits(r.op, r.inputs, j,
+                        v -> get(d.types, canon_id(d.graph, v.id), valtype(v)))) : nothing
             if program === nothing
                 _footprint_record!(icid, :whole, nothing)
             else
@@ -4917,7 +5092,7 @@ function _cell_scalar_window!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cell
             _cell_activate!(e, icid, reads[j])
             push!(args, _cell_bind!(e, :cell_window, Expr(:call, _cell_ref(:_CellWindow),
                 e.data[icid], e.unions[icid], role === :gather ? nothing : _cell_shape!(e, icid),
-                e.sorted)))
+                _cell_union_sorted(e, icid))))
         elseif role in (:gather, :linear_gather)
             index = canon_id(d.graph, r.inputs[only(f.indices[j])].id)
             _footprint_record!(icid, role === :gather ? :gathered_rows : :gathered,
@@ -5036,4 +5211,4 @@ _cell_capture!(e::_CellEmitter, cid::ValueId, row = nothing) =
     (_cell_activate!(e, cid, row); _cell_capture_window!(e, cid))
 _cell_capture_window!(e::_CellEmitter, cid::ValueId) = _cell_bind!(e, :cell_capture,
     Expr(:call, _cell_ref(:_CellWindow), e.data[cid], e.unions[cid], _cell_shape!(e, cid),
-         e.sorted))
+         _cell_union_sorted(e, cid)))

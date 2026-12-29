@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.439
+## 0.2.441
 
 - A kernel that calls a function which writes over its last result, as every program of
   `prepare_nonallocating` does, gives what the same Julia code gives. Where such a call read shared
@@ -77,9 +77,6 @@ are recorded in the git history only.
   for a square from about `t = -709.1` down, for a cube from about `t = -355` down.
 - `Emission.call_order(arguments)` gives the order in which Julia computes the arguments of a call. With
   a keyword it reads last an argument that is only a name, as `k` in `f(k; by = (k = 2.0; 1.0))`.
-
-## 0.2.438
-
 - `update_in_place(procedure)` writes an array in place also where the method keeps an earlier value
   of it by an assignment, as `previous = x` before a loop that writes `x`, or gives it one back, as
   `x = previous`. The assignment then copies the array. Before, such an assignment made every write
@@ -167,6 +164,52 @@ are recorded in the git history only.
   ReactiveKernelsCpp 0.1.21, ReactiveKernelsJAX 0.1.18 and ReactiveKernelsJS 0.1.12.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.18.
+
+## 0.2.440
+
+- **Fixed:** `partition_footprint` and `partition_footprints` left out entries of a
+  matrix that a value depends on. Where a plate is computed whole, as when a
+  `cumsum` reads it, and bound data name the rows it reads, `sum(X[r, :])` and
+  `X[r, 2]` listed entries of the first column only. They now list the whole rows
+  `r`, as other cells do. A caller that recomputes only when a listed entry
+  changes could keep an old value. Values and gradients were right.
+
+## 0.2.439
+
+- **The warning about a cell of several number types says what to write.** For
+  `xi > 0 ? xi : 0` it now names both types and advises `zero(xi)` for the `0`.
+
+## 0.2.438
+
+- **Fixed, wrong values:** a plate cell read a logical mask that a function of the
+  module returns, such as `sum(v[keep(r)])` with an array `v` that the kernel
+  makes, as row numbers: `true` was row 1. It returned a wrong value and slope or
+  threw a `BoundsError`; the whole plate was right. The same cells threw a
+  `MethodError` for a `CartesianIndex`, `m[:, f(r)]` and `m[f(r), 1:2]`. This
+  dates from 0.1.82.
+- **Fixed:** a plate cell that calls a function passed in the `bindings` of
+  `kernel_from_expr` to find its indices, as `coord` and `slots` in
+  `sum(w[j] * v[coord(a, r, j)] for j in slots(a, r); init = 0.0)`, computes and
+  reads only those entries of `v`, an array that the kernel makes. It computed
+  all of `v`. This is the first change of 0.2.411 again, now only where the cell
+  loses nothing by it: `v` is still computed whole where a reader needs all of
+  it, where it has no row form (`cumsum(u)`), and where finding the indices would
+  take reading another array whole that the cell reads at its row. No cell is
+  newly refused with `locality = :error`. `jax_source`, `cpp_source`,
+  `prepare_nonallocating`, the device form and a kernel prepared with `passes` or
+  `on_error` compute all of `v`, as before. Listing the entries takes time: a cell
+  that reads nearly all of a long array is slower than before.
+  With registered Enzyme 0.13.238 and 0.13.239, the gradient of some of these cells
+  throws where it was right before (see "Faults of registered Enzyme" in the
+  documentation).
+- **Fixed:** `partition_footprint` lists the entries that such a cell reads of any
+  array, also of an argument, where it said `:whole`.
+- **Fixed:** a cell that indexes with `end` or `begin` inside a larger
+  expression, such as `exp(v[end - r])`, could throw
+  "UndefVarError: `end` not defined".
+- **Fixed:** `prepare_ad` with `type_stability = :error` refused a plate cell that
+  reads one array with indices of several kinds, as in `sum(v[ids(r)]) + v[next(r)]`
+  with functions `ids` and `next` of the module.
 
 ## 0.2.437
 

@@ -8427,7 +8427,9 @@ Base.@nospecializeinfer function _cell_lowering_setup!(body, @nospecialize(recip
                 end
             else
                 program = _footprint_capture_program(plate.kernel.plan, position,
-                                                     (plate, plate_values, windows))
+                    (plate, plate_values, windows);
+                    captured = _footprint_captured_fits(plate, plate_values, position,
+                        v -> get(d.types, canon_id(d.graph, v.id), valtype(v))))
                 if program === nothing
                     _footprint_record!(cid, :whole, nothing)
                 else
@@ -9557,19 +9559,16 @@ end
 # (`_cell_pushdowns`, cell_windows.jl), first outlining with `outline` the
 # inline subexpressions that block that (`_cell_outlined_pushdowns`); without,
 # a plate several cells read that fusion left for this lowering composed into
-# those cells (`_cell_compose_shared`).
+# those cells (`_cell_compose_shared`). `captured`: whether the target runs index
+# programs that call captured functions (`_cell_captured_rewrites`).
 # The lowering below, and the batching pre-pass (`_may_batch_plates`) that
 # decides from the same plan without lowering it.
 function _lowering_cell_rewrites(p::Plan, exemplar_types; folds::Bool, pushdowns::Bool,
-                                 outline::Bool)
+                                 outline::Bool, captured::Bool = false)
     folds && (p = _normalize_plate_folds(p))
     if pushdowns
-        pushdowns_of(q) = _cell_compose_unpushed(q, _cell_pushdowns(q;
-            argument_types = exemplar_types)) do composed
-            pushdowns_of(composed)
-        end
-        p, cells = outline ? _cell_outlined_pushdowns(p; argument_types = exemplar_types) :
-            pushdowns_of(p)
+        rewrites = _CellRewrites(p, exemplar_types, outline)
+        p, cells = captured ? _cell_captured_rewrites(rewrites, p) : rewrites(nothing)
         # A value a cell reads at rows but would compute whole is refused or
         # reported by name (`locality`, plate_partition.jl).
         cells === nothing || _cell_locality_check!(p, cells)
@@ -9577,6 +9576,20 @@ function _lowering_cell_rewrites(p::Plan, exemplar_types; folds::Bool, pushdowns
     end
     _any_of(r -> r.op isa _AuthoredPlateCellOp, p.recipes) && return _cell_compose_shared(p), nothing
     p, nothing
+end
+
+# The cell rewrites of a plan, given the plates to decline (`_cell_captured_rewrites`).
+struct _CellRewrites
+    plan::Plan
+    types::Any
+    outline::Bool
+end
+function (c::_CellRewrites)(captured)
+    c.outline && return _cell_outlined_pushdowns(c.plan; argument_types = c.types, captured)
+    cells = _cell_pushdowns(c.plan; argument_types = c.types, captured)
+    _cell_compose_unpushed(c.plan, cells) do composed
+        _CellRewrites(composed, c.types, false)(captured)
+    end
 end
 
 # The optional tables are declared and not specialized on: Julia otherwise
@@ -9636,7 +9649,8 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     # rebuild it over a copied graph, which carries no checks.
     input_checks = p.checks
     p, cells = _lowering_cell_rewrites(p, exemplar_types; folds = inline_embedded,
-        pushdowns = inline_embedded && pushdowns && type_hints === nothing, outline)
+        pushdowns = inline_embedded && pushdowns && type_hints === nothing, outline,
+        captured = outline && _cell_captured_enabled())
     g = p.graph
     contract_value_types = nothing
     unknown_values = nothing
@@ -14525,23 +14539,26 @@ _bound_prepare_nonallocating(args...; kwargs...) =
 # it prepares another (the data-only prefix of a bound preparation): its values
 # feed the checked program as bound data of their runtime types.
 function _prepare_plan(p::Plan; passes = (), bound = (), on_error = nothing,
-                       exemplars = nothing, _data_cache = nothing, _nonallocating = nothing)
-    on_error === nothing || return task_local_storage(_INLINE_SOURCES_OFF, true) do
-        _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating)
-    end
-    _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating)
+                       exemplars = nothing, _data_cache = nothing, _nonallocating = nothing,
+                       _exemplar_types = nothing)
+    body() = _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating,
+                                _exemplar_types)
+    # See `_CELL_CAPTURED_PROGRAMS`.
+    planned() = isempty(passes) && on_error === nothing ? body() :
+        task_local_storage(body, _CELL_CAPTURED_PROGRAMS, false)
+    on_error === nothing ? planned() : task_local_storage(planned, _INLINE_SOURCES_OFF, true)
 end
 
 function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing,
                             exemplars = nothing, _data_cache = nothing,
-                            _nonallocating = nothing)
+                            _nonallocating = nothing, _exemplar_types = nothing)
     p = _kernel_error_policy(_owned_inputs(p; bound = _bound_values(bound)), on_error)
     # The bound pre-pass uses the same exemplars to type the remaining HAVE ports.
     unbound = p
     p = _with_partial_exemplars(() -> _partial_apply(unbound, bound; _data_cache),
                                 exemplars)
     exemplar_types = if exemplars === nothing
-        nothing
+        _exemplar_types
     else
         exemplars isa Tuple || throw(ArgumentError(
             "prepare exemplars must be a tuple in positional HAVE order"))

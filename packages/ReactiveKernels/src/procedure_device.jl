@@ -30,6 +30,7 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
 end
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
+    k = _device_prepared(k)
     known[:asks] = _asks_for_types(k)
     # Whether an answer that depends on the kind of an array can come from what the kernel is bound to.
     known[:asked] = get(known, :asked, false) || _found_at((ex, value) -> _asks_left(ex, value) || _tells_kind(ex, value) ||

@@ -5,7 +5,7 @@
 - **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
   that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
   the keywords' values, and every other argument before them. The module does the same now.
-  Needs ReactiveKernels 0.2.439.
+  Needs ReactiveKernels 0.2.441.
 - **Fixed:** `prepare_data` computes two kinds of helpers again that it has refused since 0.1.6: one that grows a
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.

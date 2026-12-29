@@ -4,7 +4,7 @@
 
 - `js_source` translates a dotted call with keywords, `f.(x; k = v)`. As in Julia, only `x` broadcasts,
   and `v` is computed once and goes whole to every call, also when it is an array. It was refused.
-  Needs ReactiveKernels 0.2.439.
+  Needs ReactiveKernels 0.2.441.
 
 ## 0.1.12
 

@@ -147,24 +147,52 @@ end
 end
 
 near(k, j) = mod1(k + j, 4)
+# The storage of a slot is measured with one cell, and is enough for a cell that reads
+# more entries.
 @testset "one cell calls a passed function" begin
-    kernel = kernel_from_expr(:(found(u::V, rows::Vector{Int}, picks::Vector{Int}) = begin
+    u = [0.1, 0.2, 0.3, 0.4]
+    # The last one needs no passed function to find its entries.
+    for (made, scale, read) in ((:u, 1, :(v[near(r, j)])), (:(2 .* u), 2, :(v[near(r, j)])),
+                                (:(2 .* u), 2, :(same(v[mod1(r + j, 4)]))))
+        kernel = kernel_from_expr(:(found(u::V, rows::Vector{Int}, picks::Vector{Int}) = begin
+            v = $made
+            values = plate(rows) do r
+                sum($read for j in 1:r; init = 0.0)
+            end
+            terms = plate(picks) do p
+                exp(values[p])
+            end
+            return terms
+        end); mod = @__MODULE__, bindings = (; near, same = x -> x))
+        cell = KernelCallee(plate_cell(kernel, :terms; index = :t); have = (:u, :t), want = :terms_cell,
+                            bound = (; rows = [1, 2, 3], picks = [1, 3]))
+        p = Procedure(:cells; inputs = [:u => V, :t => Int], outputs = :value, body = [Call(:value, cell, (:u, :t))])
+        m = prepare_device(p, 2; storage = storage_needed(p, u, 1))
+        values_, numbers = zeros(2), fill(-1, 2)
+        launch!(m, numbers, (values_,), ([u u], [1, 2]))
+        @test numbers == [0, 0]
+        @test values_ ≈ exp.(scale .* [u[2], u[4] + u[1] + u[2]])
+    end
+    # Ports without a type, known from the values the kernel was prepared with.
+    kernel = kernel_from_expr(:(found(u, rows, picks) = begin
+        v = 2 .* u
         values = plate(rows) do r
-            sum(u[near(r, j)] for j in 1:2; init = 0.0)
+            sum(v[near(r, j)] for j in 1:2; init = 0.0)
         end
         terms = plate(picks) do p
             exp(values[p])
         end
         return terms
     end); mod = @__MODULE__, bindings = (; near))
-    cell = KernelCallee(plate_cell(kernel, :terms; index = :t); have = (:u, :t), want = :terms_cell,
-                        bound = (; rows = [1, 2, 3], picks = [2, 1, 3]))
+    spec = plate_cell(kernel, :terms; index = :t, locality = :error)
+    have, want, bound = (:u, :t), :terms_cell, (; rows = [1, 2, 3], picks = [1, 3])
+    cell = KernelCallee(spec; have, want, bound,
+                        prepared = prepare(spec; have = (:u, :rows, :picks, :t), want, bound, exemplars = (u, 1)))
     p = Procedure(:cells; inputs = [:u => V, :t => Int], outputs = :value, body = [Call(:value, cell, (:u, :t))])
-    u = [0.1, 0.2, 0.3, 0.4]
     m = prepare_device(p, 2; storage = storage_needed(p, u, 1))
     values_, numbers = zeros(2), fill(-1, 2)
     launch!(m, numbers, (values_,), ([u u], [1, 2]))
     @test numbers == [0, 0]
-    @test values_ ≈ exp.([u[3] + u[4], u[2] + u[3]])
+    @test values_ ≈ [cell.prepared(u, t) for t in 1:2]
 end
 end
