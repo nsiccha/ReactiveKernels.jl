@@ -48,7 +48,10 @@ function _asked_inputs(r::Recipe)
     r.source isa Expr || return r.source isa Symbol ? empty!(asked) : asked
     names = _recipe_source_names(r)
     given = _given_names(r.source, names)
-    filter!(i -> names[i] in given, asked)
+    # An operation that is a function of Julia has the names of that function's parameters, as `x` and
+    # `f` for the arm of a branch that starts with `w |> g`. A name that the source does not have says nothing.
+    read = _source_symbols!(Set{Symbol}(), r.source)
+    filter!(i -> names[i] in given || !(names[i] in read), asked)
 end
 # Those of `names`, which stand for values, that `ex` hands to a function or calls: all of them where
 # it hands on a local of its own, which can be any, as `h` in `let h = g; map(h, xs); end`.
@@ -64,26 +67,39 @@ _called_plan(@nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp})) = _call
 _called_plan(op::_AuthoredPlateCellOp) = _called_plan(op.plate)
 # Functions of Julia that call nothing they are given. A name that is missing here costs a
 # question that the compiler answers, never a wrong value.
-const _CALL_NOTHING = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(!=), :(===), :(!==), :<, :<=, :>, :>=, :(:),
-    :adjoint, :transpose, Symbol("'"), :getindex, :view, :size, :axes, :length, :eachindex, :reshape, :vec, :hcat, :vcat,
-    :hvcat, :dot, :min, :max, :muladd, :clamp, :ifelse, :zeros, :ones, :fill, :similar, :zero, :one, :float, :inv,
-    :exp, :log, :sqrt, :abs, :abs2, :sin, :cos, :tan, :tanh, :sinh, :cosh, :log1p, :expm1, :sign, :isfinite, :isnan)
+const _ARITHMETIC = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(!=), :<, :<=, :>, :>=, :min, :max, :muladd,
+    :clamp, :inv, :exp, :log, :sqrt, :abs, :abs2, :sin, :cos, :tan, :tanh, :sinh, :cosh, :log1p, :expm1, :sign,
+    :isfinite, :isnan)
+const _CALL_NOTHING = (_ARITHMETIC..., :(===), :(!==), :(:), :adjoint, :transpose, Symbol("'"), :getindex, :view, :size,
+    :axes, :length, :eachindex, :reshape, :vec, :hcat, :vcat, :hvcat, :dot, :ifelse, :zeros, :ones, :fill, :similar, :zero,
+    :one, :float)
 # The names that `ex` hands to a call of another function than those, and the names of values (`own`)
 # that it calls, whatever function of Julia has the same name. `sum(xs)` counts too: `xs` can be a
-# generator, which calls its function.
+# generator, which calls its function. The array of a dotted calculation is none: `sum(q .* a)`.
 function _handed_on!(names::Set{Symbol}, ex, own::Set{Symbol})
     ex isa Expr && !(ex.head in (:quote, :inert)) || return names
     if Meta.isexpr(ex, :call) || _cell_dotted_call(ex)
-        callee = _kernel_split_callee_name(ex.args[1])
-        callee isa Symbol && startswith(String(callee), ".") && (callee = Symbol(String(callee)[2:end]))
+        callee = _undotted_callee(ex)
         called = _symbol_in(callee, own)
         called && push!(names, callee)
-        !called && _symbol_in(callee, _CALL_NOTHING) || foreach(a -> _kernel_collect_symbols!(names, a),
-            ex.head === :call ? view(ex.args, 2:length(ex.args)) : (ex.args[2]::Expr).args)
+        reduces = !called && _symbol_in(callee, _REDUCTIONS)
+        !called && _symbol_in(callee, _CALL_NOTHING) ||
+            foreach(a -> reduces && _is_calculated_array(a, own) || _kernel_collect_symbols!(names, a),
+                ex.head === :call ? view(ex.args, 2:length(ex.args)) : (ex.args[2]::Expr).args)
     end
     foreach(a -> _handed_on!(names, a, own), ex.args)
     names
 end
+const _REDUCTIONS = (:sum, :prod, :maximum, :minimum, :extrema, :count, :any, :all)
+# `+` for `a .+ b` and `a + b`, `f` for `f.(x)` and `f(x)`.
+function _undotted_callee(ex::Expr)
+    callee = _kernel_split_callee_name(ex.args[1])
+    callee isa Symbol && startswith(String(callee), ".") ? Symbol(String(callee)[2:end]) : callee
+end
+_is_calculated_array(ex, own) = ex isa Expr && _is_dotted_call(ex) &&
+    (f = _undotted_callee(ex); !_symbol_in(f, own) && _symbol_in(f, _ARITHMETIC))
+_is_dotted_call(ex::Expr) = _cell_dotted_call(ex) || Meta.isexpr(ex, :call) &&
+    (f = _kernel_split_callee_name(ex.args[1]); f isa Symbol && startswith(String(f), "."))
 # `x`, computed from `operands`: a copy if one of them may be a function that writes over it at its
 # next call, by their types. For numbers, arrays of them and Julia's functions it is `x` itself, and
 # the compiler leaves nothing of the question.

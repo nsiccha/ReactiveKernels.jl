@@ -197,12 +197,15 @@ end
 # Julia's own functions give a new array at every call, and one call alone is not followed by
 # another: nothing is copied there.
 @kernel rs_cumulative(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = cumsum(w); b = cumsum(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_summed(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = buffered(w); sum(abs2, q .* i .- a) + maximum(exp.(a)); end end
 @kernel rs_single(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = buffered(w); sum(q .* i .+ a); end end
 @testset "no copy without need" begin
     copies(kernel) = occursin("_owned_copy(", string(code_expr(kernel)))
     @test !copies(prepare(rs_cumulative))
     @test !copies(prepare(rs_single))
+    @test !copies(prepare(rs_summed))
     @test copies(prepare(rs_plate_buffered))
+    @test prepare(rs_summed)(Q, W, 3) ≈ [sum(abs2, Q .* i .- fresh(W)) + maximum(exp.(fresh(W))) for i in 1:3] rtol = 1e-12
     @test prepare(rs_single)(Q, W, 3) ≈ [sum(Q .* i .+ fresh(W)) for i in 1:3] rtol = 1e-12
 end
 
