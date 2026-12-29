@@ -22,6 +22,45 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.428
+
+- A kernel that calls a function which writes over its last result, as every program of
+  `prepare_nonallocating` does, gives what the same Julia code gives. Where such a call read shared
+  values in a `plate` or `scan`, or bound data, its array was kept for later cells, steps or calls
+  without a copy, and the next call of the function wrote over it: wrong numbers from the second cell
+  or step on, or at every call with bound data, without an error. The kept array is now a copy, made
+  once and not in every pass, and `prepare_nonallocating` reuses it. Nothing changes for a kernel that
+  calls Julia's own functions alone.
+- With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
+  a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
+  (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in
+  every pass and at every call: 100 passes with a bound 100×100 matrix took 3.0 ms and now take
+  0.3 ms, as with the matrix bound in the `KernelCallee` and as in plain Julia. Work stays in the
+  loop where the loop may write into its value, where it throws for the bound data (a loop without a pass
+  still returns), in an arm of a branch, and in a block with a macro as `@inbounds`, a generator, a
+  local function or a `try`.
+- With bound data, `prepare` computes also what each step of a `scan` computes from that data alone
+  once, as `cholesky(Symmetric(S))` in `scan(1:n; init = q) do r, i … end` or `sum(exp.(S))` in
+  `tanh(r + q[1] * sum(exp.(S)))`. It was computed again at every call. In the cell of a `plate`, where
+  a scan computed it again in every cell, what is the same in every cell is computed once, and what
+  reads the cell's own bound data once for each cell. A step that throws for the bound data still
+  throws only when a call reaches a step. What a step itself gives is computed at every call, so that
+  the arrays that a call returns are the caller's own. A step that holds a `plate`, a `scan` or a kernel
+  is as before.
+- `prepare_nonallocating` keeps the arrays of a loop also where they are made in a `let … end` block or
+  by a kernel that the loop calls, and in a method (`KernelSpec(procedure)`) that repeats a call of one.
+  A block that is written with `begin` had this already. Ten passes that call three kernels allocated
+  26 kB at every call and now allocate nothing after the first. A `let` that assigns a name from outside
+  it, in the middle of an expression (`x + let; x = 2.0; x end`), allocates as before.
+- `prepare_nonallocating` keeps the arrays of a loop also where the loop writes with `x .= …`, `x .+= …`
+  or `x[:, k] .= …`, and runs the broadcast into `x` itself. One such line made every array of every
+  pass anew: ten passes of `s = 0.5 .* r; r .= s .+ 1.0` over 50 entries allocated 5 kB at every call
+  and now allocate nothing after the first.
+- **Fixed:** loading FillArrays, and with it Distributions, discarded 418 compiled functions of
+  `prepare_nonallocating`, which Julia then compiled again. No value was wrong.
+- `Emission.call_order(arguments)` gives the order in which Julia computes the arguments of a call. With
+  a keyword it reads last an argument that is only a name, as `k` in `f(k; by = (k = 2.0; 1.0))`.
+
 ## 0.2.427
 
 - `update_in_place(procedure)` writes an array in place also where the method keeps an earlier value

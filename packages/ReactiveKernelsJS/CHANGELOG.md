@@ -1,13 +1,17 @@
 # Changelog
 
+## 0.1.13
+
+- `js_source` translates a dotted call with keywords, `f.(x; k = v)`. As in Julia, only `x` broadcasts,
+  and `v` is computed once and goes whole to every call, also when it is an array. It was refused.
+  Needs ReactiveKernels 0.2.428.
+
 ## 0.1.12
 
 - `js_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type
   or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
-- `js_source` translates a dotted call with keywords, `f.(x; k = v)`. As in Julia, only `x` broadcasts,
-  and `v` is computed once and goes whole to every call, also when it is an array. It was refused.
 
 ## 0.1.11
 

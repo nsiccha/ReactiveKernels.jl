@@ -1,0 +1,121 @@
+module ReusedStorageTest
+
+# A function that keeps the storage of its result and writes over it at its next call, as
+# every program of `prepare_nonallocating` does. A kernel that calls it gives what the same
+# Julia code gives, also where a value is computed ahead of a loop or at preparation and is
+# read after later calls.
+
+using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
+
+const V = Vector{Float64}
+@kernel rs_scaled(x::V) = begin y = 2 .* x .+ 0.1 end
+const PROGRAM = prepare_nonallocating(rs_scaled)
+const BUFFER = zeros(2)
+buffered(x) = (BUFFER .= 2 .* x .+ 0.1; BUFFER)
+paired(x) = (b = buffered(x); (b, sum(b)))
+fresh(x) = 2 .* x .+ 0.1
+
+# Each case with a function as `f`: the kernel for the program and for the function with a
+# buffer, and Julia's code for the one that returns a new array.
+const CASES = NamedTuple[]
+macro reuse_case(name, body)
+    with(f) = (swap(ex) = ex === :f ? f : ex isa Expr ? Expr(ex.head, map(swap, ex.args)...) : ex; swap(body))
+    kernels = [Symbol(name, :_, f) for f in (:PROGRAM, :buffered)]
+    esc(quote
+        @kernel $(kernels[1])(q::Vector{Float64}, w::Vector{Float64}, n::Int) = begin y = $(with(:PROGRAM)) end
+        @kernel $(kernels[2])(q::Vector{Float64}, w::Vector{Float64}, n::Int) = begin y = $(with(:buffered)) end
+        push!(CASES, (; name = $(string(name)), kernels = ($(kernels...),)))
+    end)
+end
+share(b) = b[1] / sum(b)
+
+@reuse_case rs_scan scan(1:n; init = q) do r, i; a = f(w); s = r .+ a; b = f(s); c = b ./ sum(b); (c, c[1]); end
+@reuse_case rs_scan_one_statement scan(1:n; init = q) do r, i; b = f(r .+ f(w)); c = b ./ sum(b); (c, c[1]); end
+@reuse_case rs_scan_history scan(1:n; init = q, history = 0.0) do r, i, h; a = f(w); b = f(r .+ a); c = b ./ sum(b); (c, c[1] + (i > 1 ? h[i-1] : 0.0)); end
+@reuse_case rs_plate plate(1:n) do i; a = f(w); s = q .* i .+ a; b = f(s); b[1] / sum(b); end
+@reuse_case rs_plate_one_statement plate(1:n) do i; b = f(q .* i .+ f(w)); b[1] / sum(b); end
+@reuse_case rs_plate_two plate(1:n) do i; a = f(w); c = f(q); b = f(a .* i .+ c); b[1] / sum(b .+ a); end
+@reuse_case rs_plate_axes plate(1:n, (1:2)') do i, j; a = f(w .* i); b = f(q .* j .+ a); b[1] / sum(b); end
+@reuse_case rs_plate_nested plate(1:n) do i; a = f(w); inner = plate(1:2) do j; b = f(q .* j .+ a .* i); b[1] / sum(b); end; sum(inner); end
+@reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
+
+scanned(q, w, n, out) = (r = q; o = Float64[]; for i in 1:n; b = fresh(r .+ fresh(w)); r = b ./ sum(b); push!(o, out(r, i, o)); end; o)
+const JULIA = Dict(
+    "rs_scan" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1]),
+    "rs_scan_one_statement" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1]),
+    "rs_scan_history" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1] + (i > 1 ? o[i-1] : 0.0)),
+    "rs_plate" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
+    "rs_plate_one_statement" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
+    "rs_plate_two" => (q, w, n) -> [(b = fresh(fresh(w) .* i .+ fresh(q)); b[1] / sum(b .+ fresh(w))) for i in 1:n],
+    "rs_plate_axes" => (q, w, n) -> [share(fresh(q .* j .+ fresh(w .* i))) for i in 1:n, j in 1:2],
+    "rs_plate_nested" => (q, w, n) -> [sum(share(fresh(q .* j .+ fresh(w) .* i)) for j in 1:2) for i in 1:n],
+    "rs_plate_cells" => (q, w, n) -> [share(fresh(q .+ fresh(w .* i))) for i in 1:n])
+const Q, Q2, W, W2 = [0.4, 0.3], [0.1, 0.9], [0.7, 0.4], [0.2, 1.3]
+agrees(x, y) = size(x) == size(y) && isapprox(x, y; rtol = 1e-12)
+
+@testset "loops: $(case.name)" for case in CASES
+    julia = JULIA[case.name]
+    for (kernel, prepared) in zip(case.kernels, (prepare, prepare_nonallocating))
+        free, bound = prepared(kernel), prepared(kernel; bound = (; w = W))
+        for (q, n) in ((Q, 3), (Q2, 3), (Q, 1), (Q, 3))
+            @test agrees(free(q, W, n), julia(q, W, n))
+            @test agrees(bound(q, n), julia(q, W, n))
+        end
+        @test agrees(free(Q, W2, 3), julia(Q, W2, 3))
+    end
+end
+
+@kernel rs_top(q::V, w::V) = begin a = PROGRAM(w); s = q .+ a; b = PROGRAM(s); y = b[1] / sum(b) end
+@kernel rs_top_two(q::V, w::V, v::V) = begin a = buffered(w); c = buffered(v); y = sum(abs2, q .* a .- c) end
+@kernel rs_top_pair(q::V, w::V) = begin p = paired(w); s = q .+ p[1]; b = buffered(s); y = b[1] / p[2] end
+@testset "without a loop" begin
+    for prepared in (prepare, prepare_nonallocating)
+        one, two, pair = prepared(rs_top; bound = (; w = W)), prepared(rs_top_two; bound = (; w = W, v = W2)), prepared(rs_top_pair; bound = (; w = W))
+        for q in (Q, Q2, Q)
+            @test one(q) ≈ share(fresh(q .+ fresh(W))) rtol = 1e-12
+            @test two(q) ≈ sum(abs2, q .* fresh(W) .- fresh(W2)) rtol = 1e-12
+            @test pair(q) ≈ fresh(q .+ fresh(W))[1] / sum(fresh(W)) rtol = 1e-12
+        end
+    end
+    cache = PreparationCache()
+    for w in (W, W2, W), _ in 1:2
+        kernel = prepare!(cache, rs_top; bound = (; w))
+        buffered(Q)
+        @test kernel(Q) ≈ share(fresh(Q .+ fresh(w))) rtol = 1e-12
+    end
+end
+
+@kernel rs_energy(q::V, w::V, v::V, n::Int) = begin
+    z = plate(1:n) do i; a = buffered(w); c = buffered(v); sum(abs2, q .* a .* i .- c); end
+    y = sum(z)
+end
+@testset "gradient" begin
+    energy(q) = sum(sum(abs2, q .* fresh(W) .* i .- fresh(W2)) for i in 1:3)
+    slope(q) = sum(2 .* fresh(W) .* i .* (q .* fresh(W) .* i .- fresh(W2)) for i in 1:3)
+    bound = prepare_ad(prepare(rs_energy; bound = (; w = W, v = W2, n = 3)), AutoEnzyme(; mode = Enzyme.Reverse), Q; active = :q)
+    for q in (Q, Q2, Q)
+        value, gradient = ad_value_and_gradient(bound, q)
+        @test value ≈ energy(q) rtol = 1e-12
+        @test gradient ≈ slope(q) rtol = 1e-12
+    end
+end
+
+# Julia's own functions give a new array at every call, and one call alone is not followed by
+# another: nothing is copied there.
+@kernel rs_plain(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = cumsum(w); b = cumsum(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_single(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = buffered(w); sum(q .* i .+ a); end end
+@testset "no copy without need" begin
+    copies(kernel) = occursin("_owned_copy", string(code_expr(kernel)))
+    @test !copies(prepare(rs_plain))
+    @test !copies(prepare(rs_single))
+    @test copies(prepare(rs_plate_buffered))
+    @test prepare(rs_single)(Q, W, 3) ≈ [sum(Q .* i .+ fresh(W)) for i in 1:3] rtol = 1e-12
+end
+
+warm(f, args...) = (f(args...); f(args...); @allocated f(args...))
+@testset "`prepare_nonallocating` keeps the copy's array" begin
+    @test warm(prepare_nonallocating(rs_scan_buffered), Q, W, 3) == 0
+    @test warm(prepare_nonallocating(rs_scan_PROGRAM), Q, W, 3) == 0
+end
+
+end

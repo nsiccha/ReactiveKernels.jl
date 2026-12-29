@@ -98,14 +98,15 @@ _PrefixPrograms() = _PrefixPrograms(ReentrantLock(), Dict{Any,Any}())
 # conversion. The extra HAVE port lives in a private graph, so even a cached
 # program receives a fresh binding at each invocation.
 function _prefix_plan(p, have, outputs, recipes, speculative)
-    speculative === nothing && return _partial_subplan(p, have, outputs, recipes)
+    speculative === nothing &&
+        return _partial_subplan(p, have, outputs, Recipe[_kept_recipe(r) for r in recipes])
     g = p.graph
     private = Graph(copy(g.values), g.recipes, g.producers, g.aliases, g.version,
                     nothing, g.checks)
     context = value!(private, :binding_cache, _BindingContext)
-    wrapped = map(recipes) do r
-        _binding_candidate(r, speculative) || return r
-        Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(r.op),
+    wrapped = _vector(Recipe, recipes) do r
+        _binding_candidate(r, speculative) || return _kept_recipe(r)
+        Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(_kept_operation(r)),
                r.cost, nothing, false)
     end
     _partial_subplan(private, Value[context; have], outputs, wrapped)
@@ -548,15 +549,39 @@ Base.@nospecializeinfer function _partial_fuse_broadcasts(@nospecialize(part), @
     (; direct, kids, body), fused
 end
 
+# Node `i` as an operation that can be split again around its own nested nodes, as the
+# expression around it can: `a * sum(exp.(S))` around `sum(exp.(S))`. Its parts are those
+# of `native`. The whole node alone where it holds none.
+Base.@nospecializeinfer function _nested_split(@nospecialize(native), nodes, ports, i::Int)
+    whole = getfield(native, :wholes)[i]
+    node = nodes[i]
+    isempty(node.kids) && return whole
+    inside = Int[]
+    collect!(k) = (foreach(collect!, nodes[k].kids); push!(inside, k))
+    foreach(collect!, node.kids)
+    names = ports[node.own]
+    # Preparation recomputes the nodes from the source, so they have to be these.
+    split = _kernel_split_nodes(node.expr, names)
+    split !== nothing && length(split.nodes) == length(inside) &&
+        all(k -> split.nodes[k].expr === nodes[inside[k]].expr, eachindex(inside)) &&
+        inside[split.root.kids] == node.kids || return whole
+    parts(@nospecialize(x)) = (; wholes = _tuple(Any[getfield(x, :wholes)[k] for k in inside]),
+                                 splits = _tuple(Any[getfield(x, :splits)[k] for k in inside]),
+                                 root = getfield(x, :splits)[i])
+    own, twins = parts(native), getfield(native, :ignored)
+    _KernelSplit(Val(_kernel_split_shape(names, split)), whole, own.wholes, own.splits, own.root,
+                 twins === nothing ? nothing : parts(twins))
+end
+
 # Replace recipe `r` by the recipes of its parts, appended to `recipes`, with
 # their readable recipes in `readable`. `dataonly[i]` is whether node `i`
-# reads bound data only.
+# reads bound data only. With `nested`, a part keeps its own nested nodes.
 #
 # Like `_partial_fuse_broadcasts`, this compiles once for every split: the
 # closures below read the split metadata through a `Ref{Any}` cell.
 Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, readable, g::Graph,
                               r::Recipe, @nospecialize(parts), dataonly::Vector{Bool}, fresh;
-                              gather_maps::Bool = false)
+                              gather_maps::Bool = false, nested::Bool = false)
     native, split = parts.native, parts.split
     source = Ref{Any}(native)
     nodes = split.nodes
@@ -593,7 +618,8 @@ Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, r
         twins = ignored[]
         part = if dataonly[i] || !holds[i]
             Recipe(fresh(), Tuple(r.inputs[p] for p in node.own), (value,),
-                   operation(Symbol(:_part, i), :fused, getfield(source[], :wholes)[i],
+                   operation(Symbol(:_part, i), :fused, nested ? _nested_split(source[], nodes, ports, i) :
+                                                        getfield(source[], :wholes)[i],
                              twins === nothing ? nothing : getfield(twins, :wholes)[i]),
                    r.cost, nothing, false, node.expr)
         else
@@ -630,12 +656,13 @@ end
 
 `inner` with each recipe that reads a live value but holds a split node whose
 arguments are all bound data (`bound`, or values computed from bound data
-alone) replaced by the recipes of its parts (`_partial_emit_split!`). Their
+alone) replaced by the recipes of its parts (`_partial_emit_split!`, which
+reads `nested`). Their
 readable recipes are added to `readable`, keyed by recipe id. New values live
 in a copy of the inner graph. Returns `inner` itself when nothing splits.
 """
 function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
-                                readable)
+                                readable; nested::Bool = false)
     g = inner.graph
     dataonly = copy(bound)
     recipes = Recipe[]
@@ -662,7 +689,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
         copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
             copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
         _partial_emit_split!(recipes, readable, copied, r, parts, nodedata, fresh;
-                             gather_maps = true)
+                             gather_maps = true, nested)
     end
     copied === nothing && return inner
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,
@@ -951,13 +978,14 @@ end
 
 `inner` with each recipe whose top-level branch condition reads a live value,
 and one of whose arms holds a data-only split node, rebuilt to read those
-nodes from recipes of their own (see above). `speculative` maps each such
+nodes from recipes of their own (see above). With `blocks`, the same for a recipe
+that is a block and computes something from bound data alone (`_partial_block_recipe`). `speculative` maps each such
 node recipe's id to its key `(recipe id, arm path, node)`; nodes whose key is
 in `refused` are not split out. Returns `inner` itself when nothing changes.
 """
 function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
                                     readable, refused; bound_guards::Bool = false,
-                                    selected_arms::Bool = false)
+                                    selected_arms::Bool = false, blocks::Bool = false)
     speculative = Dict{Int,Any}()
     if selected_arms && !any(inner.recipes) do r
             r.op isa _KernelSourceOp && r.op.f isa _KernelSplit && r.op.f.literals !== nothing
@@ -982,7 +1010,8 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
         elseif selected_arms
             _partial_selected_literals(r, reads, refused)
         else
-            _partial_speculate_recipe(r, reads, refused; bound_guards)
+            branch = _partial_speculate_recipe(r, reads, refused; bound_guards)
+            branch === nothing && blocks ? _partial_block_recipe(r, reads, refused) : branch
         end
         if rebuilt === nothing
             push!(recipes, r)
@@ -1012,7 +1041,7 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(values, value)
         end
         available = (r.inputs..., values...)
-        inputs = selected_arms ? map(i -> available[i], rebuilt.positions) : available
+        inputs = hasproperty(rebuilt, :positions) ? Tuple(available[i] for i in rebuilt.positions) : available
         root = Recipe(r.id, inputs, r.outputs, rebuilt.op, r.cost,
                       nothing, false, rebuilt.source)
         push!(recipes, root)
@@ -1787,6 +1816,8 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
                                                     refused)
     merge!(speculative, nested_speculative, literal_nodes)
+    # What the step of a scan in the cell computes from bound data.
+    inner = _partial_scan_recipes(inner, bound, refused, speculative, readable)
     have_ids = Set(canon_id(inner.graph, v.id) for v in inner.have)
     retry_speculation = false
     recomputed = Set{Int}()
@@ -2122,11 +2153,12 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         for selected in analysis.selected
             current = selected.id
             r = _unguarded_recipe(selected)
+            operation = _kept_operation(r)
             args = Tuple(_input_list(v -> arguments[canon_id(inner.graph, v.id)], r.inputs))
             share = context !== nothing && _binding_candidate(r, analysis.speculative)
             batch = Base.Broadcast.instantiate(share ?
-                Base.broadcasted(_BindingCall(r.op), Ref(context), args...) :
-                Base.broadcasted(r.op, args...))
+                Base.broadcasted(_BindingCall(operation), Ref(context), args...) :
+                Base.broadcasted(operation, args...))
             cid = canon_id(inner.graph, only(r.outputs).id)
             if !empty_domain && !isempty(guarded) &&
                     _untyped(get(analysis.speculative, current, nothing)) in guarded
@@ -3304,6 +3336,12 @@ after the plate partitions its lanes. The parts apply the authored operations
 to the same operands in the same order, so values are unchanged; nothing is
 algebraically simplified or reassociated.
 
+A statement that is a block, as `let … end` with a loop or the one that a method
+becomes (`KernelSpec(procedure)`), is split in the same way at top level:
+`cholesky(S)` with a bound `S` is computed once per binding and not in every pass
+of the loop. An expression that throws stays in the block, which may not get
+there, and so does one whose value the block could write into.
+
 The cell of a `plate_cell` or `plate_partition` is specialized as its plate is:
 its data-only values are computed at every position once per binding, and the
 cell reads its own. It visits only its own positions, so an exception at any
@@ -3406,7 +3444,8 @@ end
 function _partial_speculate_bound(p::Plan, bound_values::Vector{Value}, refused)
     isempty(bound_values) && return p, Dict{Int,Any}()
     bound = Set{ValueId}(canon_id(p.graph, v.id) for v in bound_values)
-    _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused)
+    p, speculative = _partial_speculate_recipes(p, bound, Set{Int}(), Dict{Int,Any}(), refused; blocks = true)
+    _partial_scan_recipes(p, bound, refused, speculative), speculative
 end
 
 # The refusal keys of the speculative nodes (`_partial_speculate_bound`) whose
@@ -3540,7 +3579,7 @@ end
 
 # The prefix plan: bound ports in, hoisted constants out.
 _partial_prefix_plan(p::Plan, b::_PartialBoundary) =
-    _partial_subplan(p, b.bound, b.constants, b.prefix)
+    _partial_subplan(p, b.bound, b.constants, Recipe[_kept_recipe(r) for r in b.prefix])
 
 # Prepare and run the prefix once for one binding's values; `()` when nothing
 # the residual reads is bind-time.

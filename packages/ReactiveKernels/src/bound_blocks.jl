@@ -1,0 +1,472 @@
+# Work on bound data inside a statement that is a block.
+#
+# `y = let r = q; for _ in 1:n; r = step(r, S); end; r end` is one recipe, and so is a
+# whole method (`KernelSpec(::Procedure)`). With `S` bound, what the block computes from `S`
+# alone, as `cholesky(Symmetric(S))`, is the same in every pass of the loop and at every
+# call. Each such expression becomes a recipe of its own, which preparation runs once, and
+# the block reads its value. Only what `_partial_split_recipes` would take out of a plain
+# expression is taken out: a call that does more than cheap arithmetic, and no arm of a
+# branch.
+#
+# Four things are different from a plain expression:
+# - A loop may have no pass, and a statement ahead may throw. The parts are speculative
+#   (`_partial_speculate_bound`): one that throws on the bound values stays in the block,
+#   which throws if it gets there.
+# - The block may write into what it computes. One value now serves all passes and calls, so
+#   a part that the block may write into (`_written_arguments`) stays where it is.
+# - A name can be assigned again. It stands for data from its assignment to the next one,
+#   if the block never writes into its value.
+# - The caller may write into what the block gives, so that is no part and no view of one.
+#
+# A block whose scopes Julia lowers itself (`_kernel_source_native_scope`: one with a macro as
+# `@inbounds`, a generator, a local function or a `try`) stays as it is.
+
+_is_block(ex) = Meta.isexpr(ex, (:let, :block)) || _has_loop(ex)
+_has_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (ex.head in (:for, :while) || _any_of(_has_loop, ex.args))
+
+# The names that `ex` assigns, in any scope of it. `fixed` are those with a declared type,
+# which converts the value.
+function _assigned_in_block!(names::Set{Symbol}, fixed::Set{Symbol}, ex)
+    ex isa Expr || return names
+    head, args = ex.head, ex.args
+    head in (:quote, :inert) && return names
+    if (head === :(=) || _write_updating(head)) && length(args) == 2
+        _kernel_assignment_names!(names, args[1])
+    elseif head in (:local, :global)
+        foreach(a -> _kernel_assignment_names!(names, a), args)
+    elseif head === :(::) && length(args) == 2 && args[1] isa Symbol
+        push!(fixed, args[1])
+    end
+    foreach(a -> _assigned_in_block!(names, fixed, a), args)
+    names
+end
+_assigned_names(ex) = _assigned_in_block!(Set{Symbol}(), Set{Symbol}(), ex)
+# What leaves an expression, or changes a name, where it is evaluated.
+_tied_to_block(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :local, :global) || _any_of(_tied_to_block, ex.args))
+
+# The parts of recipe `r`. `data` maps a name that stands for data alone to the input or part
+# that holds its value, or to an expression of those that is no part by itself, as `S * 2.0`:
+# it becomes one when a part reads it.
+struct _BlockParts
+    recipe::Recipe
+    mod::Module
+    captures::Any
+    memo::_StoreMemo
+    # The inputs, the names assigned anywhere, and those that are never followed.
+    ports::Set{Symbol}
+    assigned::Set{Symbol}
+    fixed::Set{Symbol}
+    refused::Set{Any}
+    # The names of the inputs and then of the nodes; the node of each part's expression.
+    names::Vector{Symbol}
+    nodes::Vector{Any}
+    found::Dict{_ExactSource,Symbol}
+    # By a name of its own, the value of each assignment that a name stands for and that is
+    # no part, and the names that took a value. The check for writes reads the block with these
+    # names in place of the values.
+    values::Dict{Symbol,Any}
+    taken::Dict{Symbol,Set{Symbol}}
+end
+
+# Whether `ex` computes a value from data alone, which one evaluation can give for all.
+function _reads_data(x::_BlockParts, ex, data)
+    Meta.isexpr(ex, (:call, :ref, :., Symbol("'"))) || return false
+    _tied_to_block(ex) && return false
+    reads = false
+    for n in _kernel_collect_symbols!(Set{Symbol}(), ex)
+        n in x.ports || n in x.assigned || continue
+        haskey(data, n) || return false
+        reads = true
+    end
+    reads && !_may_store(ex, x.mod, x.captures, x.memo) &&
+        !_makes_generator(ex, x.mod, ())
+end
+# Whether `ex` calls a function that is not Julia's own. What it does with its result is not
+# known: one without allocations writes over it at its next call, one may give a generator.
+_calls_others(x::_BlockParts, ex) = _calls_others(x.mod, x.captures, ex)
+function _calls_others(mod::Module, captures, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    callee = Meta.isexpr(ex, :call) || _cell_dotted_call(ex) ? ex.args[1] : nothing
+    if callee !== nothing && !(callee isa Symbol && startswith(String(callee), "."))
+        f = callee isa Symbol && haskey(captures, callee) ? getfield(captures, callee) : _named_callee(mod, callee)
+        f isa Type || f isa Function && _julia_function(f) || return true
+    end
+    _any_of(a -> _calls_others(mod, captures, a), ex.args)
+end
+# The value to keep of such a call: a copy of its own.
+_kept_value(x) = _owned_copy(_no_generator(x))
+_no_generator(x) = x
+_no_generator(x::Random.AbstractRNG) = throw(ArgumentError("a random generator is made where it is used"))
+_no_generator(x::Union{Tuple,NamedTuple}) = (foreach(_no_generator, x); x)
+
+# `ex` in terms of inputs and parts, or `nothing` where a part that it needs is refused.
+function _with_data(x::_BlockParts, ex, data)
+    if ex isa Symbol
+        value = get(data, ex, ex)
+        return value isa Symbol ? value : _new_part!(x, value)
+    end
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return ex
+    args = copy(ex.args)
+    # The name of a keyword stays.
+    for k in (ex.head === :kw ? 2 : 1):length(args)
+        value = _with_data(x, args[k], data)
+        value === nothing && args[k] !== nothing && return nothing
+        args[k] = value
+    end
+    Expr(ex.head, args...)
+end
+# The name of the part that computes `source`, an expression of inputs and parts, or `nothing`
+# if it is refused.
+function _new_part!(x::_BlockParts, source)
+    exact = _ExactSource(source)
+    haskey(x.found, exact) && return x.found[exact]
+    key = _part_key(x, source)
+    _untyped(key) in x.refused && return nothing
+    read = _kernel_collect_symbols!(Set{Symbol}(), source)
+    inputs = Int[i for i in eachindex(x.names) if x.names[i] in read]
+    captures = NamedTuple{_tuple(n for n in keys(x.captures) if (n::Symbol) in read)}(x.captures)
+    body = _calls_others(x, source) ? Expr(:call, GlobalRef(@__MODULE__, :_kept_value), source) : source
+    op = _partial_source_op(kernel_sourceop_token(x.recipe.op), Symbol(:_block, length(x.nodes) + 1),
+        x.names[inputs], body, x.mod; captures)::_KernelSourceOp
+    push!(x.nodes, (; inputs, native = getfield(op, :f), source = body, key, guards = ()))
+    push!(x.names, _fresh_name(x, _kernel_split_placeholder, length(x.names) + 1))
+    x.found[exact] = last(x.names)
+end
+function _fresh_name(x::_BlockParts, spelled, k)
+    while spelled(k) in x.names || spelled(k) in x.assigned
+        k += 1
+    end
+    spelled(k)
+end
+# The same for the same expression of the inputs, however the parts are numbered.
+_part_key(x::_BlockParts, source) = (x.recipe.id, :block, _exact_hash(_numbered(x, source), zero(UInt)))
+function _numbered(x::_BlockParts, ex)
+    ex isa Expr && return Expr(ex.head, Any[_numbered(x, a) for a in ex.args]...)
+    k = ex isa Symbol ? something(findfirst(==(ex), x.names), 0) - length(x.recipe.inputs) : 0
+    k > 0 ? last(x.nodes[k].key) : ex
+end
+
+# Another view of its operand, which costs nothing to make. It stays: a generator that reads it
+# in an expression has no constant of such a type.
+const _LAZY_CALLS = (:adjoint, :transpose, :Symmetric, :Hermitian, :Diagonal, :LowerTriangular, :UpperTriangular,
+    :UnitLowerTriangular, :UnitUpperTriangular, :Bidiagonal, :Tridiagonal, :SymTridiagonal, :view, :reshape, :vec,
+    :eachcol, :eachrow, :eachslice, :reinterpret, :PermutedDimsArray, :enumerate, :zip, :eachindex, :axes, :pairs,
+    :keys, :values, :Ref, :CartesianIndices, :LinearIndices)
+_is_lazy(ex) = Meta.isexpr(ex, Symbol("'")) || Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ||
+    Meta.isexpr(ex, :call) && _symbol_in(something(_kernel_split_callee_name(ex.args[1]), :none), _LAZY_CALLS)
+
+# The name of the part that computes `ex`, or `nothing` where it is none.
+function _part_name!(x::_BlockParts, ex, data)
+    _reads_data(x, ex, data) && !_is_lazy(ex) || return nothing
+    _kernel_split_worthwhile(ex) || _kernel_split_matrix_work(ex) || return nothing
+    source = _with_data(x, ex, data)
+    source === nothing ? nothing : _new_part!(x, source)
+end
+
+# `ex` with its parts replaced by their names, in the positions that a call evaluates.
+function _take_parts!(x::_BlockParts, ex, data)
+    ex isa Expr || return ex
+    name = _part_name!(x, ex, data)
+    name === nothing || return name
+    children = _kernel_split_children(ex)
+    isempty(children) && return ex
+    taken = IdDict{Any,Any}(a => _take_parts!(x, a, data) for a in children if a isa Expr)
+    _with_children(ex, taken)
+end
+function _with_children(ex::Expr, taken)
+    put(a) = get(taken, a, a)
+    _cell_dotted_call(ex) && return Expr(:., ex.args[1], Expr(:tuple, _vector(put, Any, ex.args[2].args)...))
+    Expr(ex.head, Any[Meta.isexpr(a, (:(=), :kw), 2) && !haskey(taken, a) ? Expr(a.head, a.args[1], put(a.args[2])) : put(a)
+        for a in ex.args]...)
+end
+
+# The statement `ex` with its parts taken out. `data` is what the names stand for where `ex`
+# starts and, after it, where it ends.
+function _take_block_parts!(x::_BlockParts, ex, data)
+    ex isa Expr || return ex
+    head, args = ex.head, ex.args
+    if head === :block
+        return Expr(:block, Any[_take_statement_parts!(x, a, data, k == length(args)) for (k, a) in enumerate(args)]...)
+    elseif head === :(=) && length(args) == 2 && !Meta.isexpr(args[1], (:call, :where))
+        value = _is_statement(args[2]) ? _take_inner_parts!(x, args[2], data) : _take_parts!(x, args[2], data)
+        return Expr(:(=), args[1], _assign_data!(x, data, args[1], args[2], value))
+    elseif head === :let && length(args) == 2
+        inner = copy(data)
+        taken = Expr(:let, _take_block_parts!(x, args[1], inner), _take_block_parts!(x, args[2], inner))
+        _forget!(data, ex)
+        return taken
+    elseif head in (:for, :while) && length(args) == 2
+        # A pass starts with what the one before left.
+        _forget!(data, ex)
+        ranges = head === :while ? _take_inner_parts!(x, args[1], data) : _take_iterated_parts!(x, args[1], data)
+        return Expr(head, ranges, _take_inner_parts!(x, args[2], data))
+    elseif head in (:if, :elseif) && !isempty(args)
+        # An arm keeps its own work.
+        condition = _take_inner_parts!(x, args[1], data)
+        _forget!(data, ex)
+        return Expr(head, condition, args[2:end]...)
+    elseif head === :local
+        return Expr(:local, Any[Meta.isexpr(a, :(=), 2) ? _take_block_parts!(x, a, data) : a for a in args]...)
+    elseif (_write_updating(head) || _write_dotted(head)) && length(args) == 2
+        value = _take_parts!(x, args[2], data)
+        _forget!(data, ex)
+        return Expr(head, args[1], value)
+    end
+    _forget!(data, ex)
+    _take_parts!(x, ex, data)
+end
+# A call whose value nobody takes, such as a check, stays: its part would never be read.
+function _take_statement_parts!(x::_BlockParts, ex, data, last::Bool)
+    (last || _is_statement(ex)) && return _take_block_parts!(x, ex, data)
+    _forget!(data, ex)
+    ex
+end
+_is_statement(ex) = Meta.isexpr(ex, (:block, :(=), :let, :for, :while, :if, :local)) ||
+    ex isa Expr && (_write_updating(ex.head) || _write_dotted(ex.head))
+_forget!(data, ex) = foreach(n -> delete!(data, n), _assigned_names(ex))
+function _take_inner_parts!(x::_BlockParts, ex, data)
+    taken = _take_block_parts!(x, ex, copy(data))
+    _forget!(data, ex)
+    taken
+end
+function _take_iterated_parts!(x::_BlockParts, ex, data)
+    Meta.isexpr(ex, :block) && return Expr(:block, Any[_take_iterated_parts!(x, a, data) for a in ex.args]...)
+    Meta.isexpr(ex, :(=), 2) ? Expr(:(=), ex.args[1], _take_parts!(x, ex.args[2], data)) : ex
+end
+# Note what `lhs` stands for after `lhs = rhs`, whose parts are taken out in `value`.
+function _assign_data!(x::_BlockParts, data, lhs, rhs, value)
+    known = nothing
+    if lhs isa Symbol && !(lhs in x.fixed)
+        if value isa Symbol
+            is_part = something(findfirst(==(value), x.names), 0) > length(x.recipe.inputs)
+            known = is_part ? value : get(data, value, nothing)
+        elseif _reads_data(x, rhs, data)
+            known = _expression_of(rhs, data)
+        end
+        if known !== nothing
+            value isa Symbol || (value = _named_value!(x, value))
+            push!(get!(Set{Symbol}, x.taken, value), lhs)
+        end
+    end
+    foreach(n -> delete!(data, n), _kernel_assignment_names!(Set{Symbol}(), lhs))
+    known === nothing || (data[lhs] = known)
+    value
+end
+function _named_value!(x::_BlockParts, value)
+    name = _fresh_name(x, k -> Symbol("__rk_value_", k), length(x.values) + 1)
+    x.values[name] = value
+    name
+end
+_with_values(x::_BlockParts, ex) = ex isa Symbol ? get(x.values, ex, ex) :
+    ex isa Expr && !isempty(x.values) ? Expr(ex.head, Any[_with_values(x, a) for a in ex.args]...) : ex
+# `ex` in terms of inputs and parts, unless it grows long.
+function _expression_of(ex, data)
+    put(a) = a isa Symbol ? get(data, a, a) : a isa Expr && !(a.head in (:quote, :inert)) ?
+        Expr(a.head, a.args[1:(a.head === :kw)]..., _vector(put, Any, @view a.args[(a.head === :kw)+1:end])...) : a
+    whole = put(ex)
+    _expression_size(whole) <= 200 ? whole : nothing
+end
+_expression_size(ex) = ex isa Expr ? 1 + sum(_expression_size, ex.args; init = 0) : 1
+
+# Recipe `r`, a block, with its parts that read bound data alone as nodes of their own,
+# as `_partial_speculate_recipe` gives those of a branch, or `nothing`.
+function _partial_block_recipe(r::Recipe, reads::Vector{Bool}, refused)
+    r.op isa _KernelSourceOp && _is_block(r.source) && any(reads) || return nothing
+    record = getfield(r.op, :f)
+    record isa _KernelSource && _source_native(record) === nothing || return nothing
+    names = _recipe_source_names(r)
+    length(names) == length(r.inputs) && allunique(names) || return nothing
+    mod = _kernel_endpoint_source_module(r.op)
+    mod isa Module || return nothing
+    whole = _kernel_expand_dots(r.source, mod)
+    captures, memo = _source_captures(record), _StoreMemo()
+    memo.loose = _any_of(v -> _may_hide_function(valtype(v), 2), r.inputs)
+    fixed = Set{Symbol}()
+    assigned = _assigned_in_block!(Set{Symbol}(), fixed, whole)
+    count, refused = length(names), Set{Any}(refused)
+    while true
+        x = _BlockParts(r, mod, captures, memo, Set{Symbol}(names), assigned, fixed, refused, copy(names), Any[],
+            Dict{_ExactSource,Symbol}(), Dict{Symbol,Any}(), Dict{Symbol,Set{Symbol}}())
+        data = Dict{Symbol,Any}(n => n for (n, bound) in zip(names, reads) if bound && !(n in fixed))
+        source = _take_block_parts!(x, whole, data)
+        isempty(x.nodes) && return nothing
+        # The block writes into these: a part stays, and no name stands for the value.
+        known = length(refused) + length(fixed)
+        for n in _written_data(x, source)
+            k = something(findfirst(==(n), x.names), 0)
+            k > count ? push!(refused, _untyped(x.nodes[k-count].key)) : k > 0 && push!(fixed, n)
+            union!(fixed, get(x.taken, n, ()))
+        end
+        length(refused) + length(fixed) > known && continue
+        source = _with_values(x, source)
+        # The caller may write into what the block gives. Where that may be a part or a view of
+        # one, the block gives a copy of an array of numbers, and no part of anything else.
+        given = Int[findfirst(==(n), x.names)::Int - count
+                    for n in _shared_names(source, x.names, _part_types(r, x), mod, captures, memo)]
+        filter!(>(0), given)
+        if !isempty(given)
+            if _numeric_array(_promote_op(r.op, map(valtype, r.inputs)...))
+                source = _with_own_value(source)
+            else
+                foreach(k -> push!(refused, _untyped(x.nodes[k].key)), given)
+                continue
+            end
+        end
+        read = _kernel_collect_symbols!(Set{Symbol}(), source)
+        positions = Int[i for i in eachindex(x.names) if x.names[i] in read]
+        op = _partial_source_op(kernel_sourceop_token(r.op), :_blocked, x.names[positions], source, mod;
+            form = kernel_sourceop_form(r.op), captures)
+        return op === nothing ? nothing : (; x.nodes, op, source, positions)
+    end
+end
+# `source` with a copy of its value.
+function _with_own_value(source)
+    Meta.isexpr(source, (:block, :let)) || return _owned_argument(source)
+    k = something(findlast(a -> !(a isa LineNumberNode), source.args), 0)
+    Expr(source.head, source.args[1:k-1]..., _with_own_value(source.args[k]))
+end
+# The types of the inputs and parts, by inference: an entry of an array of numbers shares
+# nothing with it, where one of an unknown value may.
+function _part_types(r::Recipe, x::_BlockParts)
+    types = Any[valtype(v) for v in r.inputs]
+    for node in x.nodes
+        T = _promote_op(node.native, types[node.inputs]...)
+        push!(types, T === Union{} ? Any : T)
+    end
+    types
+end
+# The inputs, parts and named values that `source` may write into.
+function _written_data(x::_BlockParts, source)
+    _may_store(source, x.mod, x.captures, x.memo) || x.memo.loose || return Symbol[]
+    names = Symbol[x.names; sort!(collect(keys(x.values)))]
+    _written_arguments(source, names, x.mod, x.captures, x.memo)
+end
+
+# --- the step of a scan ---------------------------------------------------------
+
+# A scan's step as the recipes of the plan around it see it: `p` with what each step
+# computes from bound data alone in recipes of its own ahead of the scan, which reads
+# their values as shared operands. The step already has its shared work in recipes of
+# their own (`_scan_split_shared`), which a call runs once; here preparation runs them,
+# once for the data. They are speculative, as those of a block: a scan without a step
+# evaluates none of them, so one that throws on the bound values goes back into the step.
+# Their refusal keys join `speculative`. In the cell of a plate, `readable` gets the
+# recipes made here, and what reads the cell's own data runs once for each cell.
+function _partial_scan_recipes(p::Plan, bound::Set{ValueId}, refused, speculative, readable = nothing)
+    any(r -> r.op isa _AuthoredScanOp, p.recipes) || return p
+    g = p.graph
+    dataonly = copy(bound)
+    recipes = Recipe[]
+    copied = nothing
+    next_id = Ref(minimum((r.id for r in p.recipes); init = 0) - 1)
+    for r in p.recipes
+        if all(v -> canon_id(g, v.id) in dataonly, r.inputs)
+            foreach(v -> push!(dataonly, canon_id(g, v.id)), r.outputs)
+            push!(recipes, r)
+            continue
+        end
+        step = r.op isa _AuthoredScanOp ? _partial_scan_step(g, r, dataonly, refused) : nothing
+        if step === nothing
+            push!(recipes, r)
+            continue
+        end
+        copied === nothing && (copied = Graph(copy(g.values), copy(g.recipes),
+            copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
+        cid(v) = canon_id(step.inner.graph, v.id)
+        available = _dict_from(Dict{ValueId,Value},
+            (cid(v) => input for (v, input) in zip(step.inner.have, r.inputs)))
+        for q in step.selected
+            output = only(q.outputs)
+            value = value!(copied, Symbol(first(r.outputs).name, :_step_, output.name), Any)
+            part = Recipe(next_id[], Tuple(available[cid(v)] for v in q.inputs), (value,), q.op,
+                          q.cost, nothing, false, q.source)
+            next_id[] -= 1
+            push!(recipes, part)
+            readable === nothing || (readable[part.id] = part)
+            speculative[part.id] = step.keys[q.id]
+            available[cid(output)] = value
+        end
+        moved = (available[cid(v)] for v in step.frontier)
+        # The `history` vector stays last.
+        n = length(r.inputs) - _scan_has_history(r.op)
+        scan = Recipe(r.id, (r.inputs[1:n]..., moved..., r.inputs[n+1:end]...), r.outputs,
+                      step.op, r.cost, nothing, r.effectful, r.source)
+        push!(recipes, scan)
+        readable === nothing || (readable[scan.id] = scan)
+    end
+    copied === nothing && return p
+    template = Plan(copied, p.have, p.want, p.recipes, p.producer, p.cost, p.candidates)
+    _partial_subplan(template, p.have, p.want, recipes)
+end
+
+# Those of `values` whose storage a WANT of `p` may be or hold, through `recipes`.
+function _given_values(p::Plan, values, recipes)
+    cid(v) = canon_id(p.graph, v.id)
+    from = _dict_from(Dict{ValueId,Set{ValueId}}, (cid(v) => Set{ValueId}((cid(v),)) for v in values))
+    memo = _StoreMemo()
+    for r in recipes
+        any(v -> haskey(from, cid(v)), r.inputs) || continue
+        found = Set{ValueId}()
+        for k in _shared_positions(r, memo)
+            union!(found, get(from, cid(r.inputs[k]), ()))
+        end
+        isempty(found) || foreach(v -> from[cid(v)] = found, r.outputs)
+    end
+    given = Set{ValueId}()
+    foreach(v -> union!(given, get(from, cid(v), ())), p.want)
+    given
+end
+
+# The step of the scan `r` without its work on bound data: the recipes to run before it
+# (`selected`) with their refusal keys, the values it reads of them (`frontier`) and the
+# scan over what is left (`op`). `nothing` where a step has no such work, and for a step
+# with a plate, a scan or an embedded kernel, whose lowered body would not pair with
+# recipes that are taken apart.
+function _partial_scan_step(g, r::Recipe, dataonly, refused)
+    op = r.op
+    step = op.kernel.plan::Plan
+    length(step.have) == length(r.inputs) || return nothing
+    any(q -> q.op isa _LoweredOnlyOp || _embedded_kernel(q.op) !== nothing, step.recipes) &&
+        return nothing
+    data = Set{ValueId}(canon_id(step.graph, step.have[i].id) for i in _scan_shared_parameters(op)
+                        if canon_id(g, r.inputs[i].id) in dataonly)
+    isempty(data) && return nothing
+    # What the step returns, it computes.
+    wants = Set{ValueId}(canon_id(step.graph, v.id) for v in step.want)
+    kept(q) = q.effectful || length(q.outputs) != 1 || _untyped((:scan_recipe, r.id, q.id)) in refused ||
+        canon_id(step.graph, only(q.outputs).id) in wants
+    readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
+                                          _zip(step.recipes, op.kernel.lowered_recipes)))
+    excluded = Set{Int}(q.id for q in step.recipes if q.effectful || length(q.outputs) != 1)
+    inner = _partial_split_recipes(step, data, excluded, readable)
+    nodes = _runtime_call(Set, (key[3] for key in refused
+        if key isa Tuple && length(key) == 3 && key[1] === :scan_node && key[2] === r.id))::Set
+    inner, speculative = _partial_speculate_recipes(inner, data, excluded, readable, nodes; blocks = true)
+    union!(excluded, (q.id for q in inner.recipes if kept(q)))
+    prefix, residual, owned = _partial_split(inner, data, excluded)
+    frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
+                      _partial_constants(inner, owned, residual))
+    # A value whose storage the step's output may hold stays in the step.
+    while !isempty(frontier)
+        given = _given_values(inner, frontier, residual)
+        isempty(given) && break
+        for q in prefix
+            canon_id(inner.graph, only(q.outputs).id) in given && push!(excluded, q.id)
+        end
+        prefix, residual, owned = _partial_split(inner, data, excluded)
+        frontier = filter(v -> !(canon_id(inner.graph, v.id) in data),
+                          _partial_constants(inner, owned, residual))
+    end
+    isempty(frontier) && return nothing
+    selected = _partial_frontier_prefix(inner, prefix, frontier)
+    n, history = length(step.have), _scan_has_history(op)
+    have = vcat(inner.have[1:n-history], frontier, inner.have[n-history+1:end])
+    kernel = _position_cell_kernel(_partial_subplan(inner, have, inner.want, residual), readable)
+    K, A, I, H = typeof(op).parameters
+    atomic = (filter(<=(n - history), A)..., (n - history .+ eachindex(frontier))...,
+              (n + length(frontier) for _ in 1:history)...)
+    keys = Dict{Int,Any}(q.id => haskey(speculative, q.id) ? (:scan_node, r.id, speculative[q.id]) :
+                                 (:scan_recipe, r.id, q.id) for q in selected)
+    (; inner, selected, frontier, keys, op = _AuthoredScanOp{typeof(kernel),atomic,I,H}(kernel))
+end

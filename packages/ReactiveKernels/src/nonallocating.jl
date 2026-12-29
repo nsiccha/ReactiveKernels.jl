@@ -3662,7 +3662,7 @@ function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
                               _lane_source_arguments(params, input_types),
                               Any[], Any[], Any[], length(prog.ops),
                               prog.cache_apply)
-    d = Meta.isexpr(r.source, :block) ?
+    d = Meta.isexpr(r.source, (:block, :let)) ?
         _decompose_fused_update!(ctx, r.source, op, input_types, params) :
         _decompose(ctx, r.source, false)
     d === nothing && return nothing
@@ -4679,7 +4679,7 @@ end
 # values (`_authored_scan_invariant_locals`) and a first step of its own, fill
 # their arrays again at every call.
 _nonalloc_authored_call(rhs) = Meta.isexpr(rhs, :call) && rhs.args[1] isa GlobalRef &&
-    rhs.args[1].mod !== (@__MODULE__)
+    (rhs.args[1].mod !== (@__MODULE__) || _is_owned_copy(rhs))
 
 # The bare names an expression reads as values: not a keyword's name
 # (`dims` in `cumprod(x; dims = 2)`), nor indexing syntax (`end`, `begin`,

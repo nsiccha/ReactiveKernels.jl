@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.20
+
+- **Fixed:** in a call with a keyword, `cpp_source` computed some arguments in another order than Julia. Where
+  one argument assigns a name that another reads, as in `f(p.a; by = (p = (; a = x); 1.0))`, the module
+  gave wrong numbers without an error. This affected a field, a splat and a keyword before the `;`.
+  Needs ReactiveKernels 0.2.428.
+
 ## 0.1.19
 
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and

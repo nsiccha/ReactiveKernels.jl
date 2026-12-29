@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.14
+
+- **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
+  that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
+  the keywords' values, and every other argument before them. The module does the same now.
+  Needs ReactiveKernels 0.2.428.
+
 ## 0.1.13
 
 - `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
@@ -50,9 +57,6 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
-- **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
-  that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
-  the keywords' values, and every other argument before them. The module does the same now.
 
 ## 0.1.12
 

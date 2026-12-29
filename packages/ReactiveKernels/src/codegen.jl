@@ -906,7 +906,7 @@ _rewrite_parameter(item, names::Dict{Symbol,Any}, op_offset::Int) =
 # runs those once, before the embedded statements (`_authored_scan_step`).
 function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
                               source_ids = nothing, value_ids = nothing,
-                              moved = nothing, prefix = nothing)
+                              moved = nothing, prefix = nothing, kept = nothing)
     ast.head === :function || throw(ArgumentError(
         "nested preparation requires an RK-generated function expression"))
     signature, body = ast.args
@@ -961,10 +961,13 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
             "embedded RK kernel has an early return"))
     for statement in bodyargs[1:(return_index - 1)]
         statement isa LineNumberNode && continue
-        target = moved !== nothing && statement isa Expr && statement.head === :(=) &&
-            statement.args[1] isa Symbol && _symbol_in(statement.args[1], moved) ?
-            prefix : statements
-        push!(target, _rewrite_embedded(statement, names, op_offset))
+        if moved !== nothing && statement isa Expr && statement.head === :(=) &&
+                statement.args[1] isa Symbol && _symbol_in(statement.args[1], moved)
+            keep = kept !== nothing && _symbol_in(statement.args[1], kept)
+            append!(prefix, _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
+        else
+            push!(statements, _rewrite_embedded(statement, names, op_offset))
+        end
     end
     returned = _rewrite_embedded(
         bodyargs[return_index].args[1], names, op_offset)
@@ -1183,7 +1186,8 @@ function _authored_scan_step(op::_AuthoredScanOp, callargs, offset, index, carry
     append!(arguments, _scan_shared_arguments!(prefix, moved,
         Any[callargs[i] for i in shared_positions]))
     step_statements = _embedded_statements(
-        step_ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix)
+        step_ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix,
+        kept = _scan_kept_locals(op, moved))
     step_body = Expr(:block, elements..., step_statements...)
     # The step's static output type for an empty sequence: the step's argument
     # types are the carry seed, one element of each sequence and the shared
@@ -1257,6 +1261,20 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
         push!(allowed, name)
     end
     moved
+end
+
+# Of the locals `moved` ahead of a scan, those whose value the steps' own calls may write
+# over (`_reuses_storage`).
+function _scan_kept_locals(op::_AuthoredScanOp, moved)
+    isempty(moved) && return moved
+    sp = op.kernel.plan
+    names = _varnames(sp)
+    kept = Set{Symbol}()
+    for i in _reused_recipes(sp)
+        name = names[canon_id(sp.graph, only(sp.recipes[i].outputs).id)]
+        _symbol_in(name, moved) && push!(kept, name)
+    end
+    kept
 end
 
 # The positions of a scan step's shared parameters among its HAVE ports
@@ -1792,7 +1810,8 @@ function _lower_authored_scan_history_native!(body, op::_AuthoredScanOp, callarg
         Any[callargs[i] for i in shared_positions]))
     push!(arguments, earlier)
     step_body = _embedded_statements(
-        step.ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix)
+        step.ast, arguments, Expr(:tuple, carry, output), offset; moved, prefix,
+        kept = _scan_kept_locals(op, moved))
     module_ref(name) = GlobalRef(@__MODULE__, name)
     start = gensym(:scan_history_offset)
     record = Any[
@@ -7098,6 +7117,16 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         end
     end
     cells || append!(body.args, share_tables)
+    # What the plate computes once for several cells, a later cell reads after other
+    # calls: it is kept as a copy where one of those may write over it (`_reuses_storage`).
+    reused = _reused_recipes(inner)
+    function lower_kept!(block, recipe_index, args, out, operation, looped)
+        written = length(block.args)
+        lower_recipe!(block, recipe_index, args, out, operation, looped)
+        recipe_index in reused && length(block.args) > written &&
+            append!(block.args, _kept_statements(pop!(block.args), true, out))
+        block
+    end
     function lower_recipe!(block, recipe_index, args, out, operation, looped)
         # `getfield`, not `.`: the cell is `Any`, and a property read would
         # compile once per plate's record type.
@@ -7210,7 +7239,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             args = Any[_authored_plate_scalar_ref(
                 inner, locals, callargs, callvalues, prepared_arguments, atomic,
                 input, index, false) for input in recipe.inputs]
-            lower_recipe!(invariants, recipe_index, args, out,
+            lower_kept!(invariants, recipe_index, args, out,
                 Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), false)
         end
     end
@@ -7253,7 +7282,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         args = Any[_authored_plate_scalar_ref(
             inner, head_locals, callargs, callvalues, prepared_arguments, atomic,
             input, first_cell, !late) for input in recipe.inputs]
-        lower_recipe!(block, recipe_index, args,
+        (late ? lower_kept! : lower_recipe!)(block, recipe_index, args,
             head_locals[canon_id(inner.graph, only(recipe.outputs).id)],
             Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), !late)
     end
@@ -7403,7 +7432,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                         operation, args, recipe.inputs,
                         arm.names, arm.slots, shared, declarations)))
             else
-                lower_recipe!(assignments, recipe_index, args, out, operation, true)
+                once = late || !_authored_plate_unconditional_group(
+                    roots, root_positions, atomic, callvalues)
+                (once ? lower_kept! : lower_recipe!)(assignments, recipe_index, args, out,
+                    operation, true)
             end
         end
         isempty(assignments.args) && continue
