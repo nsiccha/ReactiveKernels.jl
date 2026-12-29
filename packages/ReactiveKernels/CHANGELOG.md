@@ -22,6 +22,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.458
+
+- **Fixed:** the generated reverse of a plate can now follow a scalar call to
+  `LogExpFunctions.log1pexp` or `LogExpFunctions.loglogistic` when Julia reads
+  the module in a separate step. On Julia 1.12 with bounds checks enabled,
+  `plate_reverse_report` could report a missing derivative for a temporary
+  name in a cell computing `log1p(exp(x))` or `log(logistic(x))`.
+
+## 0.2.457
+
+- **Breaking change for Enzyme derivatives of non-allocating kernels on Julia 1.12.**
+  When a broadcast needs a new array, Enzyme can
+  silently return the wrong value or derivative, or write past the buffer.
+  Forward and reverse calls now throw `ReactiveKernels.NewArrayGradientError`
+  at that step unless Enzyme reports the repair `noinline_replaced_calls`.
+  The stored array may be missing, have different axes or element type,
+  be read as a whole, or share storage with another operand. This includes
+  calls that previously returned correct results, even when the new result
+  is shorter. Preparing again with the current arguments
+  can help when the buffer size changed. A loop reading its own buffer in
+  a different order can still need a new array at the same size.
+  Ordinary kernel evaluation is unchanged.
+
 ## 0.2.456
 
 - **Fixed:** code generators no longer treat `Union{}` as an array with
