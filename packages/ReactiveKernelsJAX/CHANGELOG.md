@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.19
+
+- `jax_source` translates `maximum` and `minimum` with `init` over an array or
+  a tuple, `maximum(abs, v; init = 0.0)`, as it did over a generator. No
+  entries give `init`, also in a row of a ragged input, and the result has the
+  type Julia gives `init` and the entries together. Earlier versions stopped
+  with "keyword arguments init to `maximum` have no JAX translation".
+- **Fixed:** re-export modules that take `maximum` or `minimum` of signed integers
+  over a generator with an unsigned `init`. `maximum(n for n in [-1, 4]; init = UInt64(1))`
+  was 18446744073709551615 without an error. The module now throws an
+  `InexactError`, as Julia does, also for a negative `init` beside unsigned entries.
+
 ## 0.1.18
 
 - A Julia process that calls `jax_source` for many kernels now compiles the

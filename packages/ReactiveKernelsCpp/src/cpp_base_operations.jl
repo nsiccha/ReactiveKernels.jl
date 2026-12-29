@@ -61,6 +61,39 @@ end
     end
     return m
 end
+# `sum(f, x; init)` and `prod(f, x; init)`, the same fold. `init` arrives converted to the
+# result type, in which every step is then computed.
+@_record_source function _cpp_sum_init(f, x, init)
+    total = init
+    for i in 1:length(x)
+        total += f(x[i])
+    end
+    return total
+end
+@_record_source function _cpp_prod_init(f, x, init)
+    total = init
+    for i in 1:length(x)
+        total *= f(x[i])
+    end
+    return total
+end
+# A `Bool` `init` of a product of floats, which arrives as it is: Julia's `false * Inf` is
+# zero and `0.0 * Inf` is NaN. `none` is `init` as a float, the value of no entries.
+@_record_source function _cpp_prod_bool_init(f, x, init, none)
+    n = length(x)
+    total = none
+    if n > 0
+        total = init * f(x[1])
+        for i in 2:n
+            total *= f(x[i])
+        end
+    end
+    return total
+end
+# Of each reduction that `init` starts: the operation Julia folds with, whose result type
+# is the reduction's, and the one that computes a step in that type.
+const _CPP_FOLDS = Dict{Any,NTuple{2,Any}}(sum => (Base.add_sum, +), prod => (Base.mul_prod, *),
+                                           maximum => (max, max), minimum => (min, min))
 # `all(f, x)` and `any(f, x)`: `f` of each entry in order until one decides the
 # value, as Julia's short circuit; `true` and `false` for no entries. `f` must
 # return a Bool, as Julia requires.
@@ -1269,25 +1302,33 @@ function _cpp_similar(ctx, args)
     _cpp_undef_array(ctx, Array{E}, rest)
 end
 
-# `maximum(x; init)`, `maximum(f, x; init)` and `minimum`'s: a fold from
-# `init` (`_cpp_maximum_init`) in the type `max` or `min` of `init` and `f` of
-# an entry promote to. `nothing` for any other keyword call.
+# `maximum(x; init)`, `maximum(f, x; init)` and those of `minimum`, `sum` and `prod`: a
+# fold from `init` (`_cpp_maximum_init`) in the type its operation gives for `init` and
+# `f` of an entry. `nothing` for any other keyword call.
 function _cpp_init_reduction(ctx, f, args, kw)
-    f in (maximum, minimum) && length(args) in (1, 2) && length(kw) == 1 && first(only(kw)) === :init ||
+    haskey(_CPP_FOLDS, f) && length(args) in (1, 2) && length(kw) == 1 && first(only(kw)) === :init ||
         return nothing
     g, x = length(args) == 1 ? (identity, args[1]) : (args[1], args[2])
     g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
     x isa _CppTransposed && (x = _cpp_transposed_entries(ctx, x))
-    _cpp_reduced_collection(ctx, f, x) || return nothing
+    _cpp_reduced_collection(ctx, f, x; text = f in (sum, prod)) || return nothing
     init = _cpp_value(ctx, last(only(kw)))
     init.T <: Real || _cpp_error(ctx, "`", f, "(x; init)` with an `init` of type ", init.T,
                                  " is not translated yet; a real number is")
-    R = Base.promote_op(f === maximum ? max : min, init.T,
-                        Core.Compiler.return_type(g, Tuple{eltype(x.T)}))
+    # What a function written in the call returns is known once its body is translated.
+    if g isa _CppClosure
+        entry = gensym(:entry)
+        return _cpp_generator_reduction(ctx, f, g, Expr(:generator, entry, Expr(:(=), entry, x)), init)
+    end
+    R = Base.promote_op(first(_CPP_FOLDS[f]), init.T, Core.Compiler.return_type(g, Tuple{eltype(x.T)}))
     R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "(f, x; init)` with result type ", R,
                                          " is not translated yet")
-    init.T === R || (init = _cpp_value(ctx, _cpp_call(ctx, R, Any[init])))
-    _cpp_call(ctx, f === maximum ? _cpp_maximum_init : _cpp_minimum_init, Any[g, x, init])
+    start = init.T === R ? init : _cpp_value(ctx, _cpp_call(ctx, R, Any[init]))
+    f === prod && init.T === Bool && R <: AbstractFloat &&
+        return _cpp_call(ctx, _cpp_prod_bool_init, Any[g, x, init, start])
+    helper = f === sum ? _cpp_sum_init : f === prod ? _cpp_prod_init :
+             f === maximum ? _cpp_maximum_init : _cpp_minimum_init
+    _cpp_call(ctx, helper, Any[g, x, start])
 end
 
 # `sizehint!(v, n)` only reserves room: Julia returns `v` itself, and no value
@@ -1342,17 +1383,18 @@ end
 # or `Base.mul_prod`, each step in the type those give; the tuple's length and
 # element types are known while translating, so the fold is unrolled like a
 # loop over the tuple (`_cpp_tuple_loop!`), each step held in a local in that
-# order. A number is reduced as the tuple of itself. `nothing` for any other
+# order. `maximum` and `minimum` with `init` fold the same way, by `max` and `min`.
+# A number is reduced as the tuple of itself. `nothing` for any other
 # operand or for other keywords.
 function _cpp_tuple_reduction(ctx, f, args, kw)
-    f in (sum, prod) && length(args) in (1, 2) && all(((k, _),) -> k === :init, kw) && length(kw) <= 1 ||
-        return nothing
+    haskey(_CPP_FOLDS, f) && (f in (sum, prod) || !isempty(kw)) &&
+        length(args) in (1, 2) && all(((k, _),) -> k === :init, kw) && length(kw) <= 1 || return nothing
     t = _cpp_number_entries(last(args))
     t isa _CppValue && t.T <: Union{Tuple,NamedTuple} || return nothing
     g = length(args) == 1 ? identity : first(args)
     g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
     Base.isvatuple(t.T) && _cpp_error(ctx, "`", f, "` over a ", t.T, " of unknown length is not translated")
-    op = f === sum ? Base.add_sum : Base.mul_prod
+    op, combine = _CPP_FOLDS[f]
     acc = isempty(kw) ? nothing : _cpp_value(ctx, last(only(kw)))
     n = fieldcount(t.T)
     n == 0 && acc === nothing && _cpp_error(ctx, "`", f, "` of an empty tuple without `init` is not translated; ",
@@ -1378,7 +1420,7 @@ function _cpp_tuple_reduction(ctx, f, args, kw)
         v.T === R || (v = _cpp_value(ctx, _cpp_call(ctx, R, Any[v])))
         if acc !== nothing
             acc.T === R || (acc = _cpp_value(ctx, _cpp_call(ctx, R, Any[acc])))
-            v = _cpp_value(ctx, _cpp_call(ctx, f === sum ? (+) : (*), Any[acc, v]))
+            v = _cpp_value(ctx, _cpp_call(ctx, combine, Any[acc, v]))
         end
         step = _cpp_name!(ctx, :reduced)
         _cpp_line!(ctx, "const " * _cpp_type(R) * " " * step * " = " * v.code * ";")

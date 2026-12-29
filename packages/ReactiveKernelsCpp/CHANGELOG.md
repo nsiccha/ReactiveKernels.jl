@@ -1,11 +1,22 @@
 # Changelog
 
-## 0.1.22
+## 0.1.23
 
 - With `runtime = :portable`, `cpp_source` of `exp`, `log`, `sqrt`, `sin`, `cos`, `tan`,
   `tanh` or `atanh` of a whole matrix says that the call is not translated, and to write
   `exp.(x)` if each entry is meant. It ended in "no method matching
   AbstractFloat(::Type{Matrix{Float64}})". The default runtime takes no matrix as an input.
+
+## 0.1.22
+
+- `cpp_source` translates `sum` and `prod` with `init` over an array,
+  `sum(abs, v; init = 0.0)`, and `prod`, `maximum` and `minimum` over a
+  generator, `maximum(abs(x) for x in v; init = 0.0)`, with or without `init`.
+  `maximum` and `minimum` with `init` also take a tuple or a number. No
+  entries give `init`. Earlier versions stopped with `CppEmissionError`.
+- **Fixed:** emit C++ again that calls `sum` with a function beside a generator,
+  `sum(abs, (x for x in v))`. The function was left out without an error, so the
+  sum of -1 and 2 was 1 instead of 3.
 
 ## 0.1.21
 
