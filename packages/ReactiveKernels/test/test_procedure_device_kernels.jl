@@ -781,6 +781,32 @@ end
     @test results[6] ≈ [xs[3, s] + 2xs[2, s] for s in 1:3]
 end
 
+# The read of a joined column used to stay a call that a shader could not make.
+@kernel joined_scalars(a::Float64, b::Float64, j::Int) = begin
+    table = [a b]
+    total = table[1, j]
+end
+@kernel joined_ranges(n::Int, i::Int, j::Int) = begin
+    table = hcat(1:n, 3:(n + 2))
+    total = table[i, j]
+end
+@kernel joined_ones(n::Int, i::Int, j::Int) = begin
+    table = hcat(Base.OneTo(n), 3:(n + 2))
+    total = table[i, j]
+end
+@testset "a shader reads either column of joined numbers or ranges" begin
+    for (kernel, inputs, expected) in (
+            (joined_scalars, ((0.25, -0.5, 1), (0.25, -0.5, 2)), (0.25, -0.5)),
+            (joined_ranges, ((3, 2, 1), (3, 2, 2), (1024, 1024, 2)), (2, 4, 1026)),
+            (joined_ones, ((3, 2, 1), (3, 2, 2), (1024, 1024, 2)), (2, 4, 1026)))
+        f = prepare(kernel; want = :total)
+        @test map(args -> f(args...), inputs) == expected
+        shader = wgsl_source(kernel, first(inputs)...; want = :total).shader
+        @test occursin("@compute", shader)
+        @test wgsl_source(kernel, last(inputs)...; want = :total).shader == shader
+    end
+end
+
 @testset "a kernel with comprehensions, called by a kernel" begin
     x = [1.0 2.0; 0.5 1.5]
     for (kernel, inputs, types) in ((calls_reads, (x, [0.3, 0.7]), (V, Float64)),

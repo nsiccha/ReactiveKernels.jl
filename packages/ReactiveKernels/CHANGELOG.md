@@ -26,6 +26,9 @@ are recorded in the git history only.
 
 - **Faster:** a cell that reads a matrix joined from columns, such as `X = [x1 x2]` read as
   `X[i, 1] * b1 + X[i, 2] * b2`, no longer calls a function for each entry.
+  The last digits of a sum can change when the compiler adds terms in a different order.
+- A WebGPU shader can now read a column of joined numbers or integer ranges, as in
+  `table = hcat(1:n, 3:(n + 2))` followed by `table[i, j]`. The printer used to refuse the call.
 - **Breaking for gradients with released Enzyme:** where the column is chosen at run time, as in
   `X[i, columns[i]]`, and one of the joined columns is a constant of the derivative, released Enzyme
   can now refuse with an `EnzymeRuntimeActivityError`. In our tests it gave the right gradient when
