@@ -12,6 +12,11 @@ order. Runtime axes follow Julia's singleton expansion and empty-axis semantics;
 mismatches fail before element evaluation (status 1). Results are fresh;
 `Ref` shares whole arrays.
 
+In `f.(x; k = v)` only `x` broadcasts. As in Julia, `v` is computed once and
+goes whole to every call, also when it is an array (ReactiveKernelsCpp
+0.1.18 and later). A splat beside a keyword in a dotted call raises
+`CppEmissionError`.
+
 From 0.2.104 the portable loops of a broadcast compare no bound at each entry:
 operands read at the loop's index, and a vector result's entries, stay in
 range by construction once the axes are checked, as in Julia's own broadcast.

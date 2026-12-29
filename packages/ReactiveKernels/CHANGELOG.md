@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.424
+## 0.2.427
 
 - **Breaking, and fixed:** a kernel that calls another kernel and reads two or more of its results
   checks the declared types of that kernel's inputs, as a call of which one result is read did.
@@ -87,6 +87,43 @@ are recorded in the git history only.
   program. Binding another `L` to the same cell gave the numbers of the first, without an error, in
   the ordinary kernel; the non-allocating one was right. Such a cell is now prepared at each
   binding, which takes longer than taking a kept program.
+
+## 0.2.426
+
+- `ReactiveKernels.Emission` exports `dotted_keywords(refuse, ex)` for code
+  generators. It splits a dotted call with keywords, `f.(x; k = v)`, into the
+  arguments that broadcast and the keyword values that go whole to every call.
+  ReactiveKernelsCpp 0.1.18 and ReactiveKernelsJAX 0.1.12 use it. Native
+  kernels already ran these calls and do not change.
+
+## 0.2.425
+
+- **Fixed:** the text of `string(code_expr(kernel))` is Julia syntax again for a kernel that
+  writes `x'`. The program had `'` on a generated name, which Julia prints as `var"#x#op1"'`
+  and does not read back: the text gave a `ParseError`, or, as for `x' .+ y'`, another program
+  without an error. The program now calls `Base.adjoint`, which `'` stands for, and computes
+  what it did.
+- **Fixed, wrong value, without an error:** in a module that defines a `'` of its own, a kernel
+  prepared with `prepare` called Base's `adjoint` for `x'` instead of the module's function.
+
+## 0.2.424
+
+- `prepare_nonallocating`, and the samplers and gradients prepared through it,
+  no longer warns that a plate over concretely typed arrays is not type stable
+  when its cells index arrays ahead of work the rows share, as in
+
+  ```julia
+  loc = mu[s] .+ field[j]
+  m = 1.0 * loc
+  ls = log(sigma)
+  ```
+
+  The program runs the first cell's reads once ahead of its loop. It typed
+  `mu[s]` there as `Any`, so `.+` over two numbers kept an untyped
+  (`Ref{Any}`) cache slot, which the type-stability check reported at
+  `_cache_apply_as!`. The numbers are now added directly, without a slot.
+  Values and gradients are unchanged: the program already checked the slot's
+  content against the type of the result.
 
 ## 0.2.423
 

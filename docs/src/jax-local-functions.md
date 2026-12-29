@@ -36,3 +36,22 @@ was made, the module has the body of `f` at the place of the call. `JAXEmissionE
 the variable where that is not possible: another `c` hides the one `f` reads, the call that
 receives `f` writes the array it reads, or `f` is part of another value, as in
 `Base.Fix2(f, 2.0)`. Make the function where it is used instead.
+
+## Keywords in a dotted call
+
+In `f.(x; k = v)` only `x` broadcasts. As in Julia, `v` is computed once and goes whole to
+every call, also when it is an array (ReactiveKernelsJAX 0.1.12 and later). Here each entry
+of `x` is compared with the mean of all of `w`:
+
+```@example jax-local-functions
+@traceable centred(x; ref) = x - sum(ref) / length(ref)
+
+@kernel deviations(x::Vector{Float64}, w::Vector{Float64}) = begin
+    y = centred.(x; ref = w)
+end
+
+print(jax_source(deviations; have = (:x, :w), want = :y))
+```
+
+A splat beside a keyword, as in `f.(args...; k = v)` or `f.(x; options...)`, raises
+`JAXEmissionError`.
