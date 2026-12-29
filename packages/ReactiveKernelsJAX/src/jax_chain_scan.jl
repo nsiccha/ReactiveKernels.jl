@@ -15,7 +15,7 @@ function _jax_chain_entry(ctx, table, index)
     packed && (code = "tuple(" * code * ")")
     entry = _PyVal(code, elem)
     _jax_number_fields(elem) && (entry = _jax_bind_record_entry(ctx, entry))
-    at = _py_atom(index.code)
+    at = _py_atom(_jax_tested_index(ctx, index).code)
     valid = "((" * at * " >= 1) & (" * at * " <= " * _py_atom(table.extent) * "))"
     _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside subject row"))
     rows = ctx.scope.scan_rows
@@ -26,7 +26,8 @@ function _jax_chain_entry(ctx, table, index)
     end
     entry
 end
-_jax_prepared_aux_type(kind) = kind in (:row_layout, :row_positions, :map_rows, :padded_map_rows, :sign_groups, :row_groups, :partition_rows, :event_rounds, :subject_scan, :record_rows, :requested_rows, :matrix_table) ? Tuple : kind in (:scan_rows, :mask_positions, :rest_positions) ? Vector{Int} : Int
+_jax_prepared_aux_type(kind) = kind === :branch_choice ? Bool :
+    kind in (:row_layout, :row_positions, :map_rows, :padded_map_rows, :sign_groups, :row_groups, :partition_rows, :event_rounds, :subject_scan, :record_rows, :requested_rows, :matrix_table) ? Tuple : kind in (:scan_rows, :mask_positions, :rest_positions) ? Vector{Int} : Int
 function _jax_chain_dtypes(T)
     T <: Number && return _jax_dtype(T)
     _jax_number_fields(T) ? _jax_chain_tuple(_jax_dtype.(fieldtypes(T))) : nothing
@@ -90,11 +91,13 @@ function _jax_chain_broadcast(ctx, f, args; broadcast = true)
     scalar_fn = false
     mark, effects = length(ctx.scope.lines), _JAX_EFFECTS[]
     effects_mark = _jax_effects_mark()
-    expr = if f === (*) || f === (^)
+    # `x .^ 2` keeps the type of `x`.
+    mixed = _jax_mixed_integers(scalars) && !(f === (^) && _jax_int_literal(args[2]))
+    expr = if (f === (*) || f === (^)) && !mixed
         _PyVal(_py_infix(f === (*) ? "*" : "**", names), E)
     elseif f isa Type && f <: Number && length(args) == 1
         _PyVal("jnp.asarray(" * only(names) * ", dtype=" * _jax_dtype(f) * ")", E)
-    elseif haskey(_JAX_INFIX, f) || _jax_elementwise_name(ctx, f, scalars) !== nothing
+    elseif f === (*) || f === (^) || haskey(_JAX_INFIX, f) || _jax_elementwise_name(ctx, f, scalars) !== nothing
         _jax_scalar_or_elementwise(ctx, f, scalars)
     elseif (v = _jax_array_expression(ctx, f, scalars)) !== nothing
         v

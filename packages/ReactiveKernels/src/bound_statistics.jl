@@ -2479,9 +2479,10 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
     constants, ops = (fast_constants..., literal_constants...), (fast_ops..., literal_ops...)
     recipes = (fast_recipes..., literal_recipes...)
     # Over both arms: the statistics' arm can leave for the row arm
-    # (`_ls_refusable`). A containing body runs the passes after embedding.
+    # (`_ls_refusable`). A containing body runs the passes after embedding. No index
+    # schedule of the rows is in the key of a kept program, so the loop asks for it.
     native_passes && (ast = Expr(:function, ast.args[1], _lower_body_native(ast.args[2],
-        _table_ops(constants, ops, recipes), Any[recipes...], ast.args[1].args)))
+        _table_ops(constants, ops, recipes), Any[recipes...], ast.args[1].args, Set{Symbol}())))
     ast, constants, ops, recipes
 end
 

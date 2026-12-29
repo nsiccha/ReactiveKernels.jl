@@ -524,13 +524,37 @@ foreach(on_the_host, (lengths_in_an_index, factor_from_init, logs_of_a_base))
 @traceable constant_in_a_loop(x) = begin c = pi; t = 0.0; for i in 1:3; t += c * x[i]; c = c + 1.0; end; t end
 @traceable constant_in_a_branch(x) = begin c = 2.0; if x[1] > 0; c = pi; end; c * x[1] end
 @traceable constant_in_an_arm(x) = begin c = x[1] > 0 ? pi : 0.7f0; c * x[1] end
+@traceable constant_converted(x) = begin c = 2.0; if x[1] > 0; c = pi; end; Float64(c) * x[1] end
+@traceable constant_declared(x) = begin c::Float64 = 2.0; if x[1] > 0; c = pi; end; c * x[1] end
+@traceable constant_as_single(x) = begin c = 2.0; if x[1] > 0; c = pi; end; Float32(c) * x[1] end
+@traceable constant_in_two_branches(x) = begin c = 2.0; if x[1] > 0; if x[2] > 0; c = pi; end; end; c * x[1] end
+@traceable constant_in_a_new_local(x) = begin if x[1] > 0; c = pi; else; c = 2.0; end; c * x[1] end
+@traceable constant_in_a_tuple(x) = begin t = x[1] > 0 ? (pi, 1.0) : (2.0, 2.0); t[1] * x[1] + t[2] end
+@traceable constant_in_a_tuple_replaced(x) = begin t = (2.0, 2.0); if x[1] > 0; t = (pi, 1.0); end; t[1] * x[1] + t[2] end
+@traceable constant_in_a_branch_and_a_loop(x) = begin c = 2.0; if x[1] > 0; c = pi; end; t = 0.0; for i in 1:3; t += c * x[i]; end; t end
 @testset "Float32 in prepare_data" begin
     single = Float32[0.1, 1.3, -0.25, 2.7]
     @kernel constant_of_a_loop(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_loop(x) end
     @kernel constant_of_a_branch(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_branch(x) end
     @kernel constant_of_an_arm(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_an_arm(x) end
-    for k in (constant_of_a_loop, constant_of_a_branch, constant_of_an_arm), data in ((), (:x,))
+    @kernel constant_of_two_branches(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_two_branches(x) end
+    @kernel constant_of_a_new_local(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_new_local(x) end
+    @kernel constant_of_a_tuple(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_tuple(x) end
+    @kernel constant_of_a_tuple_replaced(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_tuple_replaced(x) end
+    @kernel constant_of_a_branch_and_a_loop(s::Float64, x::Vector{Float32}) = begin total = s * constant_in_a_branch_and_a_loop(x) end
+    @kernel converted_of_a_branch(s::Float64, x::Vector{Float32}) = begin total = s * constant_converted(x) end
+    @kernel declared_in_a_branch(s::Float64, x::Vector{Float32}) = begin total = s * constant_declared(x) end
+    @kernel converted_to_single(s::Float64, x::Vector{Float32}) = begin total = s * constant_as_single(x) end
+    @testset "$name, data $data" for (name, k) in pairs((; constant_of_a_loop, constant_of_a_branch, constant_of_an_arm, constant_of_two_branches,
+            constant_of_a_new_local, constant_of_a_tuple, constant_of_a_tuple_replaced, constant_of_a_branch_and_a_loop)), data in ((), (:x,))
         @test_throws JAXEmissionError jax_source(k; have = (:s, :x), want = :total, data)
+    end
+    # A conversion leaves one type in every branch.
+    @testset "$name, data $data" for (name, k) in pairs((; converted_of_a_branch, declared_in_a_branch, converted_to_single)), data in ((), (:x,))
+        src = jax_source(k; have = (:s, :x), want = :total, data)
+        rk_jax_available() && for x in (single, -single)
+            @test rk_jax_evaluate(src, "kernel", (1.0, x); prepare = !isempty(data)).value ≈ prepare(k; want = :total)(1.0, x) rtol = 1e-11
+        end
     end
     @testset "entry $k" for k in 1:4
         spec = @eval @kernel $(Symbol(:rounded_constant_, k))(s::Float64, x::Vector{Float32}) = begin r = rounded_constants(x); total = s * r[$k] end

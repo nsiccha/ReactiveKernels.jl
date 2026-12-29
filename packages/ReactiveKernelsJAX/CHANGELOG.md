@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.14
+## 0.1.16
 
 - **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
   that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
@@ -10,8 +10,12 @@
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.
 
-## 0.1.13
+## 0.1.15
 
+- **Fixed, wrong value since 0.1.13:** where a branch replaces a number by `pi` or `ℯ` and the result
+  meets a `Float32` number, as in `c = 2.0; if x[1] > 0; c = pi; end; c * x[1]`, the module computed in
+  `Float64`, and Julia in `Float32`. `jax_source` refuses this again and names the way out,
+  `c = Float32(pi)`. Kernels with `Float64` inputs alone are not affected.
 - `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type
@@ -60,6 +64,35 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.14
+
+- **Fixed:** re-export modules that compute with an integer input narrower than
+  `Int64`, or with a `UInt64`. Beside a literal, a size or an integer of another
+  type, such an input now has the value and the type that Julia gives. `1 - n` of
+  the `UInt8` 200 was 57 instead of -199, and `n + 1` and `2 * n` of an `Int32`
+  wrapped, all without an error. The fix covers arithmetic, bit operations,
+  comparisons, `min`, `max`, `ifelse`, `div`, `rem`, `mod` and powers, also over
+  arrays, dot and matrix products, `sum(x; init)`, `n in (3, 300)`, the arms of a
+  branch, and vectors and matrices joined of such integers (`[n, 300]`,
+  `vcat(x, 300)`). Where Julia throws an `InexactError`, as `vcat` of a `UInt8` and
+  a negative `Int8` does, so does the module.
+- **Fixed:** `cumsum` of a vector of integers narrower than 64 bits adds them as
+  `Int` or `UInt`, as in Julia, where it wrapped.
+- **Fixed:** `n / 2`, `log(n)` and `sqrt(n)` of an integer input of 32 bits or
+  fewer are computed in `Float64`, as in Julia. JAX computed them in `Float32`.
+- **Fixed:** an index of 8 or 16 bits into an array longer than its type can count
+  no longer fails its bounds check, and `for i in 1:n` runs all its rounds where
+  `n` is the largest value of its type. `for i in n:-1:1` accepts an unsigned `n`
+  of 32 bits or fewer.
+
+## 0.1.13
+
+- Regenerate JAX modules that test the type of a branch result with `isa`.
+  For `x = c > 0 ? 1 : 2.0`, `x isa Float64` used to be true even when
+  Julia chose the integer. The test now follows the selected arm. If the
+  possible types disagree and the choice is unavailable, `jax_source`
+  reports the undecidable `isa` instead of guessing.
 
 ## 0.1.12
 

@@ -185,6 +185,7 @@ const FILES = [
     "test_jax_row_matrices.jl",
     "test_jax_masks.jl",
     "test_jax_bool_arithmetic.jl",
+    "test_jax_integer_widths.jl",
     "test_jax_julia_results.jl",
     "test_jax_local_functions.jl",
     "test_jax_typed_locals.jl",

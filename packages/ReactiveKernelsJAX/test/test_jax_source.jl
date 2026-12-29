@@ -1958,7 +1958,7 @@ end
     @test occursin("jnp.where(", string(scaled))
     @test occursin(r"1\.0, jnp\.asarray\(s\w*, dtype=jnp\.float64\)\)", string(scaled))
     mixed = jax_source(jax_mixed_arms; have = (:x,), want = :t)
-    @test occursin("jnp.where(x > 0, jnp.asarray(2, dtype=jnp.float64), 0.5)", string(mixed))
+    @test occursin("condition = x > 0\n    s = jnp.where(condition, jnp.asarray(2, dtype=jnp.float64), 0.5)", string(mixed))
     carried = jax_source(jax_mixed_carried_kernel; have = (:x, :n), want = :t, data = (; n = 3))
     @test occursin("jax.lax.cond(", string(carried))
     if !rk_jax_available()

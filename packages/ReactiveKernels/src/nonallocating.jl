@@ -1401,6 +1401,9 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
         return (node, _nonalloc_constant_type(something(resolved)))
     end
     node isa Expr || return (node, _nonalloc_constant_type(node))
+    # The exponent of a literal power that is lowered already, `Val(2)`. Inferred
+    # from an `Int`, its type would lose the number (`_decompose_broadcast`).
+    _nonalloc_constant_operand(node) && return (node, Val{node.args[2]})
     if node.head === :vcat && !any(a -> Meta.isexpr(a, :row) || Meta.isexpr(a, :...), node.args)
         return _decompose_call(ctx, GlobalRef(@__MODULE__, :_native_vcat), node.args)
     end

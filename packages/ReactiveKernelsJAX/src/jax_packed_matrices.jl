@@ -665,7 +665,8 @@ function _jax_packed_rows(ctx, x::_PyVal, block::_PyVal, i::_PyVal)
     gather = _jax_is_array(i.T)
     i = gather ? _jax_bind!(ctx, :index, _jax_row_array(ctx, i)) : i
     index = _py_atom(i.code)
-    valid = "(" * index * " >= 1) & (" * index * " <= " * rows * ")"
+    at = _py_atom(_jax_tested_index(ctx, i).code)
+    valid = "(" * at * " >= 1) & (" * at * " <= " * rows * ")"
     if gather
         mask = isempty(i.extent) ? nothing : _jax_padded_mask(i)
         mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
@@ -730,7 +731,8 @@ function _jax_packed_index(ctx, x, indices; target = false)
         _jax_written_slice(index) && return _jax_index(ctx, block, indices)
         i = _jax_bind!(ctx, :index, _jax_bound_expr(ctx, block, 1, index))
         if i.T isa Type && i.T <: Integer && i.T !== Bool
-            valid = "(1 <= " * i.code * ") & (" * i.code * " <= " * block.extent * ")"
+            at = _jax_tested_index(ctx, i).code
+            valid = "(1 <= " * at * ") & (" * at * " <= " * block.extent * ")"
             return entry(_jax_minus_one(i), valid)
         end
         return _jax_index(ctx, block, [i])
@@ -752,7 +754,8 @@ function _jax_packed_index(ctx, x, indices; target = false)
     integer(j) && (integer(i) || _jax_is_colon(i) || gather) ||
         return storage_index("non-integer index into a packed matrix")
     rows, cols = _jax_length_pair(x.extent)
-    valid = "(1 <= " * j.code * ") & (" * j.code * " <= " * cols * ")"
+    column_at = _jax_tested_index(ctx, j).code
+    valid = "(1 <= " * column_at * ") & (" * column_at * " <= " * cols * ")"
     if _jax_is_colon(i) || gather
         # Julia checks the column even when it contains zero rows.
         ok = _jax_bind!(ctx, :valid_column, _PyVal(valid, Bool))
@@ -767,7 +770,8 @@ function _jax_packed_index(ctx, x, indices; target = false)
         # checks each authored row and is padded as `rows` is.
         return gather ? _jax_index(ctx, column, [i]) : column
     end
-    valid = "(1 <= " * i.code * ") & (" * i.code * " <= " * rows * ") & " * valid
+    row_at = _jax_tested_index(ctx, i).code
+    valid = "(1 <= " * row_at * ") & (" * row_at * " <= " * rows * ") & " * valid
     offset = _py_infix("*", [rows, _jax_minus_one(j)])
     entry(_py_infix("+", [_jax_minus_one(i), offset]), valid)
 end

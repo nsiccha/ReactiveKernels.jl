@@ -1,5 +1,6 @@
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Test
 import Enzyme
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 
 # A reduction (`sum`, `prod`, `maximum`, `minimum`) of a vector broadcast that
 # the non-allocating kernel materializes into a buffer it owns reads that
@@ -97,7 +98,10 @@ end
 # allocates nothing; the first one's primal allocates nothing at any length,
 # nor its gradient from the third call at a length on (`_ad_renew!`).
 # Returns the kernel prepared at the first point.
-function rb_check(kernel, have, points)
+#
+# The gradient prepared at the first point is skipped at the others where registered Enzyme gives
+# no evidence there (`fixtures/enzyme_new_lengths.jl`).
+function rb_check(name, kernel, have, points; calls = "at another length", fails_on_1_10 = false)
     ordinary = prepare(kernel; have, want = :total)
     plain = prepare_ad(ordinary, RB_BACKEND, first(points)...; active = :u)
     reused = prepare_nonallocating(ordinary, first(points)...)
@@ -106,12 +110,19 @@ function rb_check(kernel, have, points)
         k = prepare_nonallocating(ordinary, args...)
         ad = prepare_ad(k, RB_BACKEND, args...; active = :u)
         g = rb_agrees(k, ad, plain, ordinary, args)
-        rb_agrees(reused, reused_ad, plain, ordinary, args)
-        rb_agrees(reused, reused_ad, plain, ordinary, args)
+        skipped = args !== first(points) &&
+            new_lengths_skipped("$name at the sizes $(join(size.(args), ", "))", calls, 8;
+                                stays = "the value without a gradient", fails_on_1_10)
+        if skipped
+            @test rb_same(reused, reused(args...), ordinary(args...))
+        else
+            rb_agrees(reused, reused_ad, plain, ordinary, args)
+            rb_agrees(reused, reused_ad, plain, ordinary, args)
+        end
         @test rb_bytes(k, args...) == 0
         @test rb_gradient_bytes(ad, g, args...) == 0
         @test rb_bytes(reused, args...) == 0
-        @test rb_gradient_bytes(reused_ad, g, args...) == 0
+        skipped || @test rb_gradient_bytes(reused_ad, g, args...) == 0
         # The rule rewrites the program's text alone: every length takes it alike.
         @test rb_views(k) == rb_views(reused)
     end
@@ -122,15 +133,16 @@ end
     u = [0.7, -0.3, 0.4, -1.2, 2.5]
     x = collect(range(-1.1; step = 0.35, length = 9))
     @testset "sums and products" begin
-        k = rb_check(RB.reduced_whole, (:u, :x),
-                     ((u, x), ([-0.2, 0.9, 0.1, 0.3, -0.6], x[1:4]), (u, Float64[])))
+        k = rb_check("reduced_whole", RB.reduced_whole, (:u, :x),
+                     ((u, x), ([-0.2, 0.9, 0.1, 0.3, -0.6], x[1:4]), (u, Float64[]));
+                     fails_on_1_10 = true)
         # One sum of plain entries runs in a joined loop, and so does the call
         # that the other sum repeats (`joined_loops.jl`).
         @test rb_views(k) == 2
         @test count("_joined_run!", string(code_expr(k))) == 2
     end
     @testset "extremes, and their error over no entries" begin
-        k = rb_check(RB.reduced_extremes, (:u, :x), ((u, x), ([-0.4, 1.3], x[2:7])))
+        k = rb_check("reduced_extremes", RB.reduced_extremes, (:u, :x), ((u, x), ([-0.4, 1.3], x[2:7])))
         @test rb_views(k) == 2
         ordinary = prepare(RB.reduced_extremes; have = (:u, :x), want = :total)
         native_error = try
@@ -142,22 +154,23 @@ end
         @test_throws typeof(native_error) k(u, Float64[])
     end
     @testset "a view over named bounds, inline in the broadcast" begin
-        k = rb_check(RB.reduced_views, (:u, :x), ((u, x), ([0.3, -0.8, 1.1], x), (u[1:2], x)))
+        k = rb_check("reduced_views", RB.reduced_views, (:u, :x), ((u, x), ([0.3, -0.8, 1.1], x), (u[1:2], x)))
         @test rb_views(k) == 1
     end
     @testset "a broadcast of a call keeps its reduction" begin
-        k = rb_check(RB.reduced_inline, (:u, :x), ((u, x), (u, x[1:4]), (u, Float64[])))
+        k = rb_check("reduced_inline", RB.reduced_inline, (:u, :x), ((u, x), (u, x[1:4]), (u, Float64[])))
         @test rb_views(k) == 0
     end
     @testset "each arm of a lazy branch" begin
         positive = collect(range(0.5; step = 0.25, length = 6))
-        k = rb_check(RB.reduced_branch, (:u, :x, :flag),
-                     ((u, x, -1.0), (u, positive, 1.0), (u, x[1:3], -1.0), (u, Float64[], 1.0)))
+        k = rb_check("reduced_branch", RB.reduced_branch, (:u, :x, :flag),
+                     ((u, x, -1.0), (u, positive, 1.0), (u, x[1:3], -1.0), (u, Float64[], 1.0));
+                     calls = "at another length or in another branch", fails_on_1_10 = true)
         @test rb_views(k) == 2
     end
     @testset "a matrix broadcast keeps its reduction" begin
         A = reshape(collect(range(-1.0; step = 0.25, length = 12)), 3, 4)
-        k = rb_check(RB.reduced_matrix, (:u, :A), (([0.7, -0.3], A), ([0.1, 0.2], A[:, 1:2])))
+        k = rb_check("reduced_matrix", RB.reduced_matrix, (:u, :A), (([0.7, -0.3], A), ([0.1, 0.2], A[:, 1:2])))
         @test rb_views(k) == 0
     end
 end
