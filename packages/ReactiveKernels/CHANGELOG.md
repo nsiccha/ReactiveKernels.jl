@@ -25,9 +25,8 @@ are recorded in the git history only.
 ## 0.2.427
 
 - **Changed, faster:** one cell of a plate (`plate_cell`) that reads arrays at the rows of its group searched each row among
-  all of them, so its time grew with the square of the group. It now grows with the number of rows. Rows that neither increase
-  nor lie close together are sorted first, which takes longer. Values, slopes and the errors for a row that does not exist are
-  the same as before.
+  all of them, so its time grew with the square of the group. The search now uses a single pass or a table in the common cases,
+  with bisection or sorting for the others. Values, slopes and the errors for a row that does not exist are the same as before.
 
 ## 0.2.426
 
