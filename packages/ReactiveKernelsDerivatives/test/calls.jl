@@ -212,6 +212,62 @@ struct Wrapped
 end
 Base.Float64(w::Wrapped) = Float64(reinterpret(Int32, w.x))
 through_julia(x) = round(Int, sum(Float64, map(Wrapped, x)))
+# The same for one that computes with the number, and for one that hands out bits by another method only.
+struct Doubled
+    x::Float32
+end
+Base.Float64(w::Doubled) = 2 * Float64(w.x)
+struct Either
+    x::Float32
+end
+Base.Float64(w::Either) = Float64(w.x)
+Base.Int64(w::Either) = Int64(reinterpret(Int32, w.x))
+for W in (:Wrapped, :Doubled, :Either)
+    @eval Base.convert(::Type{Float64}, w::$W) = Float64(w)
+end
+# The ways in which Julia's code comes to the method, by itself or by a function of the author's.
+by_julia(::Type{W}) where {W} = (; sum = x -> round(Int, sum(Float64, map(W, x))), mapreduce = x -> round(Int, mapreduce(w -> Float64(w), +, map(W, x))),
+    foldl = x -> foldl((a, w) -> a + round(Int, Float64(w)), map(W, x); init = 0), count = x -> count(w -> Float64(w) > 1e9, map(W, x)),
+    any = x -> any(w -> Float64(w) > 1e9, map(W, x)) ? 1 : 2, dots = x -> round(Int, sum(Float64.(map(W, x)))),
+    nested_dots = x -> round(Int, sum(abs.(Float64.(map(W, x)) .+ 1))), comprehension = x -> round(Int, sum([Float64(w) for w in map(W, x)])),
+    generator = x -> round(Int, sum(Float64(w) for w in map(W, x))), conversion = x -> (v = zeros(1); v[1] = W(x[1]); round(Int, v[1])))
+by_the_other(x) = Int(sum(Int64.(map(Either, x))))
+# Converted into by Julia's code, which gets the type as a value, also inside of another type.
+struct Stored
+    v::Float64
+end
+Base.convert(::Type{Stored}, a::Float32) = Stored(Float64(reinterpret(Int32, a)))
+struct Kept
+    v::Float64
+end
+Base.convert(::Type{Kept}, a::Float32) = Kept(Float64(a))
+const CONVERTED = (x -> round(Int, only(convert(Tuple{Stored}, (x[1],))).v), x -> round(Int, convert(@NamedTuple{a::Stored}, (; a = x[1])).a.v),
+    x -> round(Int, convert(Pair{Int,Stored}, 1 => x[1]).second.v), x -> round(Int, Ref{Stored}(x[1])[].v), x -> round(Int, Stored[x[1], x[2]][1].v),
+    x -> round(Int, convert(Union{Nothing,Stored}, x[1]).v), x -> round(Int, convert(Vector{Stored}, x)[1].v))
+const CONVERTED_WITHOUT_BITS = (x -> round(Int, only(convert(Tuple{Kept}, (x[1],))).v), x -> round(Int, convert(@NamedTuple{a::Kept}, (; a = x[1])).a.v),
+    x -> round(Int, convert(Pair{Int,Kept}, 1 => x[1]).second.v), x -> round(Int, Ref{Kept}(x[1])[].v), x -> round(Int, Kept[x[1], x[2]][1].v),
+    x -> round(Int, convert(Union{Nothing,Kept}, x[1]).v))
+# Here Julia's code makes the object too, by a function of the author's whose type does not name `Wrapped`.
+const MADE_BY_JULIA = (x -> round(Int, sum(Float64, (Wrapped(v) for v in x))), x -> round(Int, sum(Float64, Iterators.map(v -> Wrapped(v), x))),
+    x -> round(Int, sum(Float64 ∘ (v -> Wrapped(v)), x)), x -> round(Int, sum(Float64.((v -> Wrapped(v)).(x)))), x -> round(Int, sum(Float64.(Wrapped.(x)))),
+    x -> round(Int, sum(Float64 ∘ Wrapped, x)), x -> round(Int, x[1] |> Wrapped |> Float64), x -> round(Int, sum(Float64, ntuple(i -> Wrapped(x[i]), 2))))
+const MADE_WITHOUT_BITS = (x -> round(Int, sum(Float64, (Doubled(v) for v in x))), x -> round(Int, sum(Float64 ∘ (v -> Doubled(v)), x)),
+    x -> round(Int, sum(Float64.(Doubled.(x)))), x -> round(Int, sum(Float64, (Either(v) for v in x))))
+# The parameters of a type, handed on one by one: the size of an array that stands in its type, as in StaticArrays, ...
+entries_of(::Type{T}) where {T} = tuple(T.parameters...)
+struct Sized{S,T} <: AbstractVector{T}
+    data::Vector{T}
+end
+Base.size(::Sized{S}) where {S} = entries_of(S)
+Base.getindex(a::Sized, i::Int) = a.data[i]
+sized(x) = Sized{Tuple{2},eltype(x)}(x)
+const BY_THE_SIZE = (x -> size(sized(x), 1), x -> length(sized(x)), x -> lastindex(sized(x)), x -> size(sized(x))[1])
+# ... and the type to read the bits as, or the function that reads them.
+as_float32s_bits(x) = Float64(reinterpret(Int32, x))
+run_on(f, xs...) = f(xs...)
+const BY_PARAMETERS = (x -> round(Int, Float64(reinterpret(Tuple{Int32}.parameters..., x[1]))),
+    x -> round(Int, Float64(run_on(Val{reinterpret}.parameters..., Int32, x[1]))),
+    x -> round(Int, run_on(Val{as_float32s_bits}.parameters..., x[1])))
 # A variable that Julia 1.10 knows more about where it is read than where it is made.
 from_a_loop(xs) = (last_one = nothing; for x in xs; last_one = x; end; last_one === nothing ? 0 : round(Int, typed(last_one)))
 struct Box{F}
@@ -355,9 +411,41 @@ end
             Whole.picked, Whole.binned, argmax, argmin, sortperm, Whole.HARMLESS...), T in (Float64, Float32)
         @test asked(f, Vector{T}) == closed
     end
-    # A known way to a wrong gradient: this hands out bits, and the answer today is that it does
-    # not. `sum` finds the method by itself, and the trail ends in the floating-point number.
-    closed || @test_broken asked(Whole.through_julia, Vector{Float32})
+    # A method of the author's that only Julia's code calls, with a trail that ends in a floating-point number.
+    @test asked(Whole.through_julia, Vector{Float32}) && asked(Whole.by_the_other, Vector{Float32})
+    @test all(f -> asked(f, Vector{Float32}), (Whole.MADE_BY_JULIA..., Whole.CONVERTED...))
+    @test all(f -> asked(f, Vector{Float32}) == closed, (Whole.MADE_WITHOUT_BITS..., Whole.CONVERTED_WITHOUT_BITS...))
+    for T in (Float32, Float64)
+        @test all(f -> asked(f, Vector{T}) == closed, Whole.BY_THE_SIZE)
+        @test asked(size, Whole.Sized{Tuple{2},T}, Int) == closed
+    end
+    @test all(f -> asked(f, Vector{Float32}), Whole.BY_PARAMETERS)
+    @testset "$name" for name in keys(Whole.by_julia(Whole.Wrapped))
+        @test asked(Whole.by_julia(Whole.Wrapped)[name], Vector{Float32})
+        # `Either` has another method that hands out bits, which none of these calls. From Julia 1.12 on the
+        # way of the bits is not known through a dot over such objects.
+        for W in (Whole.Doubled, Whole.Either)
+            f = Whole.by_julia(W)[name]
+            @test closed || !ReactiveKernelsDerivatives.author_reads_bits(Tuple{typeof(f),Vector{Float32}})
+            @test asked(f, Vector{Float32}) == (closed || VERSION >= v"1.12" && name in (:dots, :nested_dots))
+        end
+    end
+end
+# The slope of the refused ones was 0 without an error: in the first kernel `[3, 10.5]` for `[11.389, 12.597]`.
+module BitsByJulia
+using ReactiveKernels
+using ..Whole: Wrapped, Doubled, through_julia
+@kernel by_sum(q::Vector{Float32}) = begin lp::Float64 = 1e-6 * through_julia(q) + sum(abs2, q) end
+own(x) = round(Int, mapreduce(w -> Float64(w), +, map(Wrapped, x)))
+@kernel by_mapreduce(q::Vector{Float32}) = begin lp::Float64 = 1e-6 * own(q) + sum(abs2, q) end
+doubled(x) = round(Int, sum(Float64, map(Doubled, x)))
+@kernel without_bits(q::Vector{Float32}) = begin lp::Float64 = doubled(q) + sum(abs2, q) end
+end
+@testset "calls: refused where Julia's code calls a method that hands out bits" begin
+    @test_throws "`through_julia` may hand out the bits" gradient_kernel(BitsByJulia.by_sum; active = :q)
+    @test_throws "`own` may hand out the bits" gradient_kernel(BitsByJulia.by_mapreduce; active = :q)
+    ReactiveKernelsDerivatives.CAN_READ_CODE &&
+        @test prepare(gradient_kernel(BitsByJulia.without_bits; active = :q))(Float32[1.5, 5.25]) == (43.8125, Float32[3, 10.5])
 end
 
 module Writing

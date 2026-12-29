@@ -22,13 +22,50 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.438
+## 0.2.440
 
 - **Faster, and with a known type:** a law built from values inside a function or a plate cell, as in
   `score(y, m, s) = normal(m, s).logpdf(y)` or `sum(normal(m, s).logpdf.(column))`. Julia did not know
   the type of `normal(m, s).logpdf`, so every call was dispatched at run time and allocated, a plate
   over such cells kept them in an array, and a sum over no observations threw, as in
   `sum(normal(m, s).logpdf.(y))` for an empty `y`. It is 0 now. The core no longer warns there.
+
+## 0.2.439
+
+- **The warning about a cell of several number types says what to write.** For
+  `xi > 0 ? xi : 0` it now names both types and advises `zero(xi)` for the `0`.
+
+## 0.2.438
+
+- **Fixed, wrong values:** a plate cell read a logical mask that a function of the
+  module returns, such as `sum(v[keep(r)])` with an array `v` that the kernel
+  makes, as row numbers: `true` was row 1. It returned a wrong value and slope or
+  threw a `BoundsError`; the whole plate was right. The same cells threw a
+  `MethodError` for a `CartesianIndex`, `m[:, f(r)]` and `m[f(r), 1:2]`. This
+  dates from 0.1.82.
+- **Fixed:** a plate cell that calls a function passed in the `bindings` of
+  `kernel_from_expr` to find its indices, as `coord` and `slots` in
+  `sum(w[j] * v[coord(a, r, j)] for j in slots(a, r); init = 0.0)`, computes and
+  reads only those entries of `v`, an array that the kernel makes. It computed
+  all of `v`. This is the first change of 0.2.411 again, now only where the cell
+  loses nothing by it: `v` is still computed whole where a reader needs all of
+  it, where it has no row form (`cumsum(u)`), and where finding the indices would
+  take reading another array whole that the cell reads at its row. No cell is
+  newly refused with `locality = :error`. `jax_source`, `cpp_source`,
+  `prepare_nonallocating`, the device form and a kernel prepared with `passes` or
+  `on_error` compute all of `v`, as before. Listing the entries takes time: a cell
+  that reads nearly all of a long array is slower than before.
+  With registered Enzyme 0.13.238 and 0.13.239, the gradient of some of these cells
+  throws where it was right before (see "Faults of registered Enzyme" in the
+  documentation).
+- **Fixed:** `partition_footprint` lists the entries that such a cell reads of any
+  array, also of an argument, where it said `:whole`.
+- **Fixed:** a cell that indexes with `end` or `begin` inside a larger
+  expression, such as `exp(v[end - r])`, could throw
+  "UndefVarError: `end` not defined".
+- **Fixed:** `prepare_ad` with `type_stability = :error` refused a plate cell that
+  reads one array with indices of several kinds, as in `sum(v[ids(r)]) + v[next(r)]`
+  with functions `ids` and `next` of the module.
 
 ## 0.2.437
 

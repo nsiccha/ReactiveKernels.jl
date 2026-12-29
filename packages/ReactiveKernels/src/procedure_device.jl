@@ -23,6 +23,7 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
 end
 # `known` is what was found so far for the functions and children that its code calls.
 function _DeviceKernel(k::PreparedKernel, known = IdDict{Any,Any}())
+    k = _device_prepared(k)
     callables = map((f, recipe) -> _arena_callable(f, recipe, known), k.callables, k.lowered_recipes)
     lends = _joins_a_list(k.ast) || any(r -> _joins_a_list(r.source), k.lowered_recipes)
     constants = _slot_constant(k.constants, known)
