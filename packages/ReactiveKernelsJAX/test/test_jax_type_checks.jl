@@ -727,6 +727,23 @@ end
     r = a * q
 end
 
+# A dense module input can come from either declaration.
+@traceable by_alias(v) = begin w = v; w isa Vector ? array_kind(w) : 1.0 end
+@traceable rebound(v) = begin w = v; w = view(w, 1:2); array_kind(w) end
+for (name, T, body) in (
+    (:ask_vector, AbstractVector{Float64}, :(v isa Vector ? 2.0 : 1.0)),
+    (:ask_subtype, AbstractVector{Float64}, :(typeof(v) <: Vector ? 2.0 : 1.0)),
+    (:ask_method, AbstractVector{Float64}, :(array_kind(v))),
+    (:ask_alias, AbstractVector{Float64}, :(by_alias(v))),
+    (:ask_rebound, Vector{Float64}, :(rebound(v))),
+    (:known_alias, Vector{Float64}, :(by_alias(v))),
+    (:known_rank, AbstractVector{Float64}, :(v isa AbstractVector ? 2.0 : 1.0)))
+    @eval @kernel $name(c::Float64, v::$T) = begin
+        q = $body
+        r = c * q
+    end
+end
+
 # Each refused call must name the operation that could have changed the answer.
 const REFUSED = Dict(
     :view_target => "target of `isa`",
@@ -786,6 +803,22 @@ const REFUSED = Dict(
         for v in ([1.0, 2.0], [-4.0])
             slope = host ? sum(v) : 1.0
             push!(cases, (; name = :declared, src, args = (2.0, v), value = 2slope, slope, grad = true, prepare = host))
+        end
+    end
+    for host in (false, true)
+        data = host ? (:v,) : nothing
+        source(k) = jax_source(k; have = (:c, :v), data, want = :r, types = (v = Vector{Float64},))
+        for (k, message) in ((ask_vector, "`isa` cannot be decided"), (ask_subtype, "`<:` cannot be decided"),
+                             (ask_method, "which method of `array_kind`"), (ask_alias, "`isa` cannot be decided"),
+                             (ask_rebound, "which method of `array_kind`"))
+            @test_throws message source(k)
+        end
+        for k in (known_alias, known_rank)
+            src = source(k)
+            for v in ([1.0, 2.0], [-4.0, 3.0, 1.0])
+                push!(cases, (; name = :array_argument, src, args = (2.0, v), value = 4.0, slope = 2.0,
+                               grad = true, prepare = host))
+            end
         end
     end
     if rk_jax_available()

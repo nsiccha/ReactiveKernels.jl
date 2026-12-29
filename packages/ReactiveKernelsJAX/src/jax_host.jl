@@ -4133,7 +4133,7 @@ end
 # and rebuild its translation metadata using names in the helper's own scope.
 # The representation of pi is a Python number. Keep its Julia identity
 # across local names, tuple fields and calls, including the helper cache.
-_host_value_origin(a) = _jax_has_constant(a) ? a.origin : _jax_symbols(a)
+_host_value_origin(a) = _jax_has_constant(a) || _jax_known_array(a) ? a.origin : _jax_symbols(a)
 function _host_function_input!(scope, params, passed, hint, v::_PyVal)
     _host_function_input!(scope, params, passed, hint, v, v.T)
 end
@@ -6274,8 +6274,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     known = Dict{Symbol,_PyVal}()
     returned = Set{ValueId}(canon_id(p.graph, c.id) for c in split.constants)
     for (v, T, param, name) in _zip(params, raw_types, input_locals, param_names)
-        known[v.name::Symbol] = _PyVal(param, T, true)
-        T isa Type && T <: Array{<:Number} && (mod.helper_names[(:input_type, scope, param)] = T)
+        known[v.name::Symbol] = _PyVal(param, T, true, "", "", 0, _jax_array_declaration(p.graph, v, T))
         code = _host_input!(ctx, param, T, (name,))
         code == param || _jax_emit!(ctx, param * " = " * code)
         # A raw value that only the definitions read is no value of the program.

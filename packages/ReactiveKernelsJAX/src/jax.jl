@@ -7954,7 +7954,7 @@ Base.@nospecializeinfer function _jax_watch_dispatch!(ctx, @nospecialize(f), arg
         _jax_type_checks().compared += 1
     elseif !dotted && _any_of(v -> _jax_is_array(v.T), args)
         # A view and its dense representation can select different methods.
-        _jax_refuse_methods(ctx, f, (map(v -> _jax_isa_type(_jax_observed(ctx, v)), args),))
+        _jax_refuse_methods(ctx, f, (map(_jax_isa_type, args),))
     end
 end
 Base.@nospecializeinfer _jax_overloaded(@nospecialize(f), n) =
@@ -12603,7 +12603,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(eltype), args::Vector{_
     _jax_type_value(eltype(_jax_type_of(x)), map(eltype, types))
 end
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeof), args::Vector{_PyVal}) =
-    _jax_type_value(_jax_authored_type(only(args)), _jax_value_types(only(args)), _jax_observed(ctx, only(args)))
+    _jax_type_value(_jax_authored_type(only(args)), _jax_value_types(only(args)), only(args))
 # A tuple and its fields can share one predicate. Reconstruct the type on
 # either side without enumerating combinations of independent fields.
 function _jax_isa_choice(x)
@@ -12615,11 +12615,13 @@ function _jax_isa_choice(x)
     end
     x.origin isa NamedTuple ? get(x.origin, :authored_choice, nothing) : nothing
 end
-# An input declared as a concrete array has that type. Keep this fact at
-# its binding, so a slice derived from the input cannot inherit it.
-function _jax_observed(ctx, x)
-    _jax_is_array(x.T) && get(ctx.mod.helper_names, (:input_type, ctx.scope, x.code), nothing) === x.T &&
-        !_jax_authored_has_types(x) ? _jax_with_origin(x, (; known_array = true)) : x
+# A concrete storage type (including one supplied in `types`) is no proof
+# that an AbstractVector argument was a Vector in Julia. Attach the
+# declaration to the value so aliases keep it and a rebinding loses it.
+function _jax_array_declaration(g, v, @nospecialize(T))
+    v isa Value && T isa Type && T <: Array{<:Number} || return nothing
+    any(d -> T <: d.type && d.type <: Array, _authored_boundary_declarations(g, v)) ?
+        (; known_array = true) : nothing
 end
 _jax_known_array(x) = x.origin isa _JaxRowShape || x.origin isa NamedTuple && haskey(x.origin, :known_array)
 # Dense storage alone cannot distinguish a Julia vector from a view or
@@ -12656,7 +12658,7 @@ end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyVal})
     x, target = args
     _jax_test_target(ctx, target, "isa")
-    _jax_test_type(ctx, _jax_observed(ctx, x), _jax_type_of_value(target), "isa")
+    _jax_test_type(ctx, x, _jax_type_of_value(target), "isa")
 end
 function _jax_test_type(ctx::_JaxContext, x::_PyVal, @nospecialize(T), operation)
     S = _jax_isa_type(x)
@@ -14800,7 +14802,7 @@ Base.@nospecializeinfer function _jax_named_function!(ctx, @nospecialize(f), nam
 end
 
 _jax_contextual_value(v::_PyVal) =
-    (v.origin !== nothing && _jax_symbols(v) === nothing && !_jax_row_metadata(v) &&
+    (v.origin !== nothing && _jax_symbols(v) === nothing && !_jax_row_metadata(v) && !_jax_known_array(v) &&
      !(v.origin isa _JaxPreparedRecord)) ||
     _jax_contextual_type(v.T)
 Base.@nospecializeinfer _jax_contextual_type(@nospecialize(T)) = false
@@ -14812,7 +14814,7 @@ Base.@nospecializeinfer _jax_contextual_type(@nospecialize(T::_JaxCallable)) =
 # boundary too. Return their numerical leaves explicitly, rather than losing
 # the proof or retaining a name local to the helper's body.
 _jax_plain_function_result(v::_PyVal) = isempty(v.extent) && isempty(v.limit) &&
-    (v.origin === nothing || _jax_symbols(v) !== nothing || _jax_row_metadata(v) ||
+    (v.origin === nothing || _jax_symbols(v) !== nothing || _jax_row_metadata(v) || _jax_known_array(v) ||
      _jax_fixed_dims(v) !== nothing || v.origin isa _JaxPreparedRecord)
 function _jax_function_result(ctx, v)
     _jax_plain_function_result(v) && return v.code, v, nothing
@@ -18975,7 +18977,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         scalar && push!(mod.dynamic_scalars, key)
         fixed = !host && !keyed && v.name in _jax_static_inputs()
         static = host || fixed || keyed && T isa Type && T <: Integer && !scalar
-        !keyed && T isa Type && T <: Array{<:Number} && (mod.helper_names[(:input_type, scope, param)] = T)
+        declared = keyed ? nothing : _jax_array_declaration(p.graph, v, T)
         cells = keyed ? get(mod.helper_names, (:matrix_cells, key), nothing) : nothing
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
@@ -18985,7 +18987,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
         end
         if host
             # Host inputs are NumPy arrays; a ragged input is a list of them.
-            scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, true)
+            scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, true, "", "", 0, declared)
             if _jax_nested_rows(T)
                 _jax_emit!(ctx, param * " = " * _host_input!(ctx, param, T))
             elseif _jax_ragged(T)
@@ -19057,7 +19059,7 @@ Base.@nospecializeinfer function _jax_function!(mod::_JaxModule, fname, p::Plan,
             !host && keyed && _jax_is_tuple(T) && _jax_integer_leaves(T) ?
             _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) :
             _jax_nested_records(T) ? _jax_element_layout(eltype(T)) :
-            !host && keyed && _jax_listed_rows(T) ? _JaxListedRows() : nothing
+            !host && keyed && _jax_listed_rows(T) ? _JaxListedRows() : declared
         if keyed && haskey(mod.helper_names, (:prepared_branch, key))
             origin = mod.helper_names[(:prepared_branch, key)]
         end
