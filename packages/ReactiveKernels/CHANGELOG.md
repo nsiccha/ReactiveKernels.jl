@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.455
+## 0.2.456
 
 - **Breaking change for Enzyme derivatives of non-allocating kernels on Julia 1.12.**
   When a broadcast needs a new array, Enzyme can
@@ -36,6 +36,17 @@ are recorded in the git history only.
   can help when the buffer size changed. A loop reading its own buffer in
   a different order can still need a new array at the same size.
   Ordinary kernel evaluation is unchanged.
+
+## 0.2.455
+
+- Inspect a kernel without running it. `recipe_source` gives the stored
+  equation, input names, scope and captures. `call_bindings` matches written
+  arguments to inputs and exposes omitted defaults. `statement_writes`
+  reports the writes visible to the kernel's syntax check.
+- Translators can ask `Emission.is_record_type` which structs are represented
+  by fields and `Emission.has_recorded_source` whether Julia selects a method
+  with recorded source. Reading a keyword record no longer evaluates the
+  method's argument type expressions again.
 
 ## 0.2.454
 
