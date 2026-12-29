@@ -7,10 +7,11 @@
 # The program is ordinary Julia. With registered Enzyme the gradient of
 # `one_step` and `two_steps` is
 # - on Julia 1.12 (0.13.234): wrong without an error where the stored arrays
-#   are empty. Where a longer array is needed than the stored one, the numbers
-#   can be right and the next garbage collection can still end the process with
-#   a segmentation fault;
-# - on Julia 1.10 (0.13.233): an `EnzymeRuntimeActivityError`.
+#   are empty. With three entries stored and five needed, the numbers can be
+#   right and the next garbage collection can still end the process with a
+#   segmentation fault;
+# - on Julia 1.10.12 (0.13.233): all six changes of length raised an
+#   `EnzymeRuntimeActivityError`. Both calls at unchanged length were right.
 # Enzyme's `dogfood` line gives these eight rows right on Julia 1.12
 # (`94ead067`, `noinline_replaced_calls`).
 #
