@@ -160,7 +160,8 @@ function kernel(k, sums, spelling)
         spelling === :written ? string(numbers(1:k), "    X = hcat($xs)\n    b = [", join(("a$j" for j in 1:k), ", "), "]\n    mu = X * b\n") :
         spelling === :beside ? string(numbers(1:1), "    X = hcat(", join(("x$j" for j in 2:k), ", "), ")\n    b = q[2:$k]\n    mu = a1 .* x1 .+ X * b\n") :
         string(numbers(1:k), "    mu = ", join(("a$j .* x$j" for j in 1:k), " .+ "), "\n")
-    # The scales stand before the mean: a density whose scale is computed after it takes its rows.
+    # The scales stand before the mean: where the mean is a sum of columns, a density whose scale is
+    # computed after it takes its rows.
     scales = join("    s$i::Float64 = q[$(k + i)]\n" for i in 1:sums)
     laws = join("    p$i = plate(y$i, mu, s$i) do y, m, s; normal(m, s).logpdf(y); end\n" for i in 1:sums)
     Core.eval(@__MODULE__, Meta.parse(string(head, scales, names, laws, "    total::Float64 = ", join(("sum(p$i)" for i in 1:sums), " + "), "\nend")))

@@ -5,13 +5,15 @@
 # known exactly. The first three functions compare the length of the tuple with `k`
 # first, so the compiler knows how often the loops run and writes them out.
 #
-# With registered Enzyme 0.13.240:
+# With registered Enzyme 0.13.240 and 0.13.242:
 # - on Julia 1.12.7 the slopes are wrong without an error for 6 numbers in
 #   `differences`, for 5 in `weighted` and for 4 in `stored_fit`: exactly the products
 #   with `c >= r + 2` are missing. All other lengths from 1 to 10 are right, and so are
 #   `unchecked` and `looked_up_once`;
-# - on Julia 1.10.12 everything is right.
-# Enzyme's `dogfood` line gives everything right on Julia 1.10.12 (`450d6d98`).
+# - on Julia 1.12.7 with `--check-bounds=yes` everything is right (0.13.242). `Pkg.test`
+#   sets that flag, so a test that it runs does not find the fault;
+# - on Julia 1.10 everything is right (0.13.240 on 1.10.12, 0.13.242 on 1.10.14).
+# Enzyme's `dogfood` line gives everything right on Julia 1.10.12 and 1.12.7 (`450d6d98`).
 #
 #   julia --project=<environment with Enzyme> repro_enzyme_triangle_of_known_length.jl
 using Enzyme

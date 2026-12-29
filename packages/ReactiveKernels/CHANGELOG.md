@@ -27,9 +27,10 @@ are recorded in the git history only.
 - **Faster:** with bound data, a normal density whose coefficients are separate numbers, as in
   `mu = a .+ b .* x1 .+ c .* x2`, takes its sum of squares from a stored fit. That sum now looks each
   coefficient up once. Before, it did so again for every entry of a triangle, 36 times with 8
-  coefficients. The value keeps every bit. A sum with a vector among its coefficients keeps the old way.
+  coefficients. The value keeps every bit. A slope can change in its last digits. A sum with a vector among
+  its coefficients keeps the old way.
 - **Right with registered Enzyme on Julia 1.12:** the slopes of such a density with four coefficients
-  were wrong, without an error (seen with Enzyme 0.13.239 and 0.13.240). The fault is in Enzyme, and
+  were wrong, without an error (seen with Enzyme 0.13.239, 0.13.240 and 0.13.242). The fault is in Enzyme, and
   this change does not repair it: a loop of your own over a triangle can meet it too. See
   `docs/src/registered-enzyme.md`.
 
