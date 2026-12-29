@@ -94,6 +94,25 @@ end
         sum(log.(p))
     end
 end
+# The logistic written out, and the minus of its exponent under a name.
+@kernel shared_written_logistic(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        p = 1 ./ (1 .+ exp.(.-x))
+        y = x
+        y[1] = 3.0
+        sum(log.(p) .+ log1p.(.-p))
+    end
+end
+@kernel shared_minus_of_logistic(q::Vector{Float64}) = begin
+    lp::Float64 = begin
+        x = 2 .* q
+        v = .-x
+        y = x
+        y[1] = 3.0
+        sum(log.(1 ./ (1 .+ exp.(v))))
+    end
+end
 
 # A helper whose source stands in a file, which a preparation can read.
 function overwritten_in_a_helper(q)
@@ -128,6 +147,9 @@ const PREPARERS = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) =
         @test prepared(shared_in_a_loop)(copy(Q)) ≈ -2.0 rtol = 1e-14
         @test prepared(shared_in_a_helper)(copy(Q)) ≈ -1.0 rtol = 1e-14
         @test prepared(shared_logistic)(copy(Q)) ≈ log(logistic(1.0)) + log(logistic(-2.0)) rtol = 1e-14
+        @test prepared(shared_written_logistic)(copy(Q)) ≈
+            sum(log(logistic(x)) + log(logistic(-x)) for x in (1.0, -2.0)) rtol = 1e-14
+        @test prepared(shared_minus_of_logistic)(copy(Q)) ≈ log(logistic(1.0)) + log(logistic(-2.0)) rtol = 1e-14
     end
 end
 
