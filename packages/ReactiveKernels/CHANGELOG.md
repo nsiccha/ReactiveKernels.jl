@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.456
+## 0.2.457
 
 - The native sum in `plate(spec; have, want, batched)` now infers the cell type when the
   output has no annotation. For `y = 2x` it used to stop at `zero(Any)` even for a nonempty
@@ -182,9 +182,15 @@ are recorded in the git history only.
   Loading DataStructures can still make Julia recompile some expression rewrites.
 - `cpp_source`, `js_source` and `jax_source` take an input declared `AbstractVector{Float64}` as
   `Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`, without `types`. This needs
-  ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.27 and ReactiveKernelsJS 0.1.13.
+  ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.29 and ReactiveKernelsJS 0.1.13.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
-  ReactiveKernelsJAX, under 0.1.27.
+  ReactiveKernelsJAX, under 0.1.29.
+
+## 0.2.456
+
+- **Fixed:** code generators no longer treat `Union{}` as an array with
+  stored entries. In JAX data preparation this could stop export before a
+  branch assigned a local variable.
 
 ## 0.2.455
 

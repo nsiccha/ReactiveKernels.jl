@@ -2142,6 +2142,13 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
             _host_listify!(ctx, s)
     end
     assigned, written, nested = _host_targets(bodies)
+    if conditional && any(s -> !haskey(ctx.locals, s), assigned)
+        # Reserve new names only in the branch's own scope. A comprehension
+        # can write an existing local and introduce temporaries of its own.
+        scoped = Set{Symbol}()
+        _each(body -> _jax_scope_assigned!(scoped, body), bodies)
+        filter!(s -> haskey(ctx.locals, s) || s in scoped, assigned)
+    end
     for s in sort!(collect(union(assigned, written)))
         if haskey(ctx.locals, s)
             v = ctx.locals[s]

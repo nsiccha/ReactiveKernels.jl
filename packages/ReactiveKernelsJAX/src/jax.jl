@@ -4869,13 +4869,16 @@ end
 # An access in its empty-axis form (`_jax_empty_axis_select`) becomes a flag too,
 # and so do the checks of a branch that only checks (`_jax_lift_checks!`).
 # `reporting` names the module's helpers that do one of these.
-function _jax_gathered_checks(text::AbstractString, reporting::Set{String})
-    count(_PY_CHECK_CALL, text) > 1 || return text
+function _jax_gathered_checks(text::AbstractString, reporting::Set{String}, ordered)
+    several = count(_PY_CHECK_CALL, text) > 1
+    several || ordered && _jax_reports(text, reporting) && occursin(_PY_CHECK_TRANSFORM, text) || return text
     used = Set{String}(m.match for m in eachmatch(_PY_NAME, text))
-    lines = _jax_lift_checks!(String.(split(text, '\n')), reporting)
-    gathered = _jax_gather_block(lines, copy(reporting), used)
+    lines = String.(split(text, '\n'))
+    several && _jax_lift_checks!(lines, reporting)
+    gathered = _jax_gather_block(lines, copy(reporting), used, ordered)
     gathered == lines ? text : join(gathered, '\n')
 end
+const _PY_CHECK_TRANSFORM = r"\bjax\.(?:vmap|lax\.cond)\("
 # Puts the checks of a branch that does nothing else (a helper's
 # `n < 50 || throw(...)`) in the place of the branch: each of them holds where
 # the branch is not taken (`_jax_check_held`).
@@ -4909,7 +4912,7 @@ end
 const _PY_ARM = r"^( *)def (\w+)\(\):$"
 const _PY_CHECKING_BRANCH =
     r"^( *)(\w+) = jax\.lax\.cond\((.*), (?:lambda: None, (\w+)|(\w+), lambda: None)\)$"
-function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::Set{String})
+function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::Set{String}, ordered)
     first_line = findfirst(!isempty, lines)
     first_line === nothing && return lines
     margin = _py_indent(lines[first_line])
@@ -4981,9 +4984,16 @@ function _jax_gather_block(lines::Vector{String}, reporting::Set{String}, used::
             report!()
         end
         for (j, i) in enumerate(at)
-            push!(out, lines[i])
+            # A checked cell or branch returns the pass flag to its caller.
+            # Use the same reporting names that end the straight run above.
+            line = lines[i]
+            if ordered && reports && occursin(_PY_CHECK_TRANSFORM, line)
+                line = replace(line, _PY_QUOTED => identity, r"\bjax\.vmap\(" => "_rk_vmap(",
+                               r"\bjax\.lax\.cond\(" => "_rk_cond(")
+            end
+            push!(out, line)
             block = lines[i+1:(j == length(at) ? stop : at[j+1] - 1)]
-            isempty(block) || append!(out, _jax_gather_block(block, copy(reporting), used))
+            isempty(block) || append!(out, _jax_gather_block(block, copy(reporting), used, ordered))
         end
     end
     report!()
@@ -5082,17 +5092,32 @@ function _jax_reporting_names(helpers)
 end
 # Gathers the checks of the finished module. In the other modes of
 # `runtime_checks` a check reads nothing on the host.
-function _jax_gather_checks!(mod, bodies::Vector{String})
+function _jax_gather_checks!(mod, bodies::Vector{String}, functions)
     _jax_runtime_checks() === :raise && !_jax_checkified(mod) || return nothing
+    haskey(mod.helper_names, (:helper, "_rk_check")) || return nothing
     reporting = _jax_reporting_names(mod.helpers)
+    # One check site has only one possible message. Count before gathering,
+    # since a helper with several messages may itself run more than once.
+    code = Iterators.filter(!=(rstrip(_JAX_CHECK)), Iterators.flatten((mod.helpers, bodies)))
+    ordered = any(t -> occursin("jax.vmap(", t), code) &&
+        sum(t -> count(_PY_CHECK_CALL, t), code) > 1
     gathered = false
     for texts in (mod.helpers, bodies), i in eachindex(texts)
-        text = _jax_gathered_checks(texts[i], reporting)
+        texts[i] == rstrip(_JAX_CHECK) && continue
+        text = _jax_gathered_checks(texts[i], reporting, ordered)
         text == texts[i] && continue
         texts[i] = text
         gathered = true
     end
-    gathered && replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_GATHERED))
+    if ordered
+        for i in eachindex(bodies)
+            any(f -> f.data_symbols === nothing && startswith(bodies[i], "def " * f.name * "("), functions) &&
+                (bodies[i] = "@_rk_check_order\n" * bodies[i])
+        end
+        replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_ORDERED_CHECKS))
+    elseif gathered
+        replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_GATHERED))
+    end
     nothing
 end
 
@@ -6504,7 +6529,7 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
 """
 # `_rk_check` in a module where a function reports several checks at once
 # (`_jax_gather_checks!`).
-const _JAX_CHECK_GATHERED = """
+const _JAX_CHECK_MESSAGES = """
 def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: raises when the program runs on values
     # that fail the check. Tuples hold the checks of one run of code in their
@@ -6519,6 +6544,8 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
         import numpy as np
         if not np.all(v):
             raise ValueError(message[int(np.argmin(v))] if several else message)
+"""
+const _JAX_CHECK_GATHERED = _JAX_CHECK_MESSAGES * """
     # A plate checks all active lanes together. Re-entering checked
     # batches outer vmap axes too; an empty axis executes no checks.
     @jax.custom_batching.custom_vmap
@@ -6536,6 +6563,31 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
     # Indexed reads may batch this call: every lane shares its failure guard.
     checked_batch._rk_checks_all_lanes = True
     checked(valid)
+"""
+Base.include_dependency(joinpath(@__DIR__, "jax_check_order.py"))
+const _JAX_CHECK_ORDER_NAMES = ("_rk_wraps", "_rk_trace_state", "_RK_PASSED", "_rk_run_checks",
+    "_rk_passed", "_rk_record", "_rk_has_lanes", "_rk_has_lanes_batch", "_rk_check_order",
+    "_rk_vmap", "_rk_all_passed", "_rk_all_passed_batch", "_rk_cond")
+const _JAX_ORDERED_CHECKS = read(joinpath(@__DIR__, "jax_check_order.py"), String) *
+    "\n\n" * _JAX_CHECK_MESSAGES * """
+    @jax.custom_batching.custom_vmap
+    def checked(v, prior):
+        # JAX may schedule independent callbacks in either order. Only
+        # the first failing report may call the host.
+        report = jnp.logical_or(jnp.logical_not(prior), v)
+        jax.lax.cond(jnp.all(report), lambda: None, lambda: jax.debug.callback(check, report))
+        return jnp.logical_and(prior, jnp.all(v))
+    @checked.def_vmap
+    def checked_batch(axis_size, in_batched, v, prior):
+        if in_batched[1]:
+            prior = jnp.all(jax.lax.optimization_barrier(prior))
+        if not axis_size:
+            return prior, False
+        if in_batched[0]:
+            v = jnp.all(jax.lax.optimization_barrier(v), axis=0 if several else None)
+        return checked(v, prior), False
+    checked_batch._rk_checks_all_lanes = True
+    _rk_record(checked(valid, _rk_passed()))
 """
 function _jax_call_positional(ctx::_JaxContext, ::typeof(_runtime_check), args::Vector{_PyVal})
     valid, e = args
@@ -18566,7 +18618,7 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
                            function_docs, source_regions, rejecting, layout)
     append!(mod.regions, source_regions)
     union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"), _JAX_PROCESS_SHARED_NAMES,
-           _JAX_CHECKED_RULE_NAMES)
+           _JAX_CHECKED_RULE_NAMES, _JAX_CHECK_ORDER_NAMES)
     if _jax_runtime_checks() === :nan
         union!(mod.used, ("checked_value_and_grad", "raise_failed"))
         _jax_module_helper!(mod, "explain", _JAX_EXPLAIN)
@@ -18597,6 +18649,7 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
         cname = _jax_identifier(mod.used, key)
         push!(constant_lines, cname * " = " * _jax_py_literal(value))
     end
+    _jax_gather_checks!(mod, bodies, functions)
     if prepare === nothing
         ragged = [T for f in functions for (_, T) in f.inputs if _jax_ragged(T)]
         if layout === :chains && any(T -> !_jax_nested_rows(T), ragged)
@@ -18632,7 +18685,6 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
     _jax_checkified(mod) && _jax_checkify_helpers!(mod)
     _jax_runtime_checks() === :debug_check &&
         replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
-    _jax_gather_checks!(mod, bodies)
     _each(_jax_check_placeholders, mod.helpers)
     _each(_jax_check_placeholders, bodies)
     for block in [mod.helpers; bodies]

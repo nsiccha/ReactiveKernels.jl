@@ -1,11 +1,11 @@
 # Changelog
 
-## 0.1.27
+## 0.1.29
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
   a name that the same call read. In `f(k; by = (k = 2.0 * k; k))`, Julia passes the
   doubled value. In `f(2k; by = (k = 2.0 * k; k))`, it computes `2k` before the assignment.
-  The module now follows Julia's order. Requires ReactiveKernels 0.2.456.
+  The module now follows Julia's order. Requires ReactiveKernels 0.2.457.
 - **Fixed:** A reduction could use the wrong vector when `init` reassigned a name.
   With `v = [1, 2]`, `sum(init = (v = [2, 3]; 1), (a for a in v))` gives 6.
   Starting from the same `v`, `sum((a for a in v); init = (v = [2, 3]; 1))` gives 4.
@@ -67,6 +67,20 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.28
+
+- **Fixed:** `jax_source` can prepare a comprehension in an `if` branch
+  that introduces a local. It could stop with `Union{} does not have elements`
+  or mistake a temporary inside the comprehension for a write to an outer
+  variable. Requires ReactiveKernels 0.2.456.
+
+## 0.1.27
+
+- With the default `runtime_checks = :raise`, a compiled function and its
+  gradient report the first failed check across a map. Previously, a bounds
+  error inside a comprehension could hide an earlier domain error under
+  `jax.jit`. Re-export affected modules with `jax_source`.
 
 ## 0.1.26
 
