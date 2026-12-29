@@ -677,6 +677,103 @@ end
     end
 end
 
+# `sum(f, x)` over no entries. Julia throws, but where it has a rule for `f`.
+module SumsOfNone
+using ReactiveKernels
+const V = Vector{Float64}
+half(v) = v / 2
+@kernel of_exp(q::V, y::V) = begin
+    lp::Float64 = sum(exp, y .* q[1])
+end
+@kernel of_a_function(q::V, y::V) = begin
+    lp::Float64 = sum(half, q) * sum(y)
+end
+@kernel of_data(q::V, y::V) = begin
+    lp::Float64 = q[1] * sum(exp, y)
+end
+@kernel of_a_part(q::V, y::V) = begin
+    lp::Float64 = sum(half, view(q, 1:length(y))) + q[1]
+end
+@kernel of_32_bits(q::Vector{Float32}, y::V) = begin
+    lp::Float32 = sum(half, q)
+end
+@kernel of_a_matrix(q::V, y::V) = begin
+    lp::Float64 = sum(half, y .* q')
+end
+@kernel in_a_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for k in 1:2
+            s += sum(half, y .* q[k])
+        end
+        s
+    end
+end
+@kernel in_an_arm(q::V, y::V) = begin
+    lp = if q[1] > 0
+        sum(half, y .* q[2])
+    else
+        q[1]^2
+    end
+end
+const THROWS = (; of_exp, of_a_function, of_data, of_a_part, of_a_matrix, in_a_loop, in_an_arm)
+@kernel squares(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, y .* q[1])
+end
+@kernel distances(q::V, y::V) = begin
+    lp::Float64 = sum(abs, y .* q[1])
+end
+@kernel entries(q::V, y::V) = begin
+    lp::Float64 = sum(identity, y .* q[1])
+end
+@kernel dotted(q::V, y::V) = begin
+    lp::Float64 = sum(exp.(y .* q[1]))
+end
+@kernel from_zero(q::V, y::V) = begin
+    lp::Float64 = sum(exp, y .* q[1]; init = 0.0)
+end
+const ZERO = (; squares, distances, entries, dotted, from_zero)
+end
+@testset "a sum of `f` over no entries throws as in Julia" begin
+    none, y = Float64[], [0.5, 2.0]
+    @testset "$name" for (name, k) in pairs(SumsOfNone.THROWS)
+        q = [0.3, 0.4]
+        without = k === SumsOfNone.of_a_function ? (none, y) : (q, none)
+        g, plain = prepare(gradient_kernel(k; active = :q, want = :lp)), prepare(k)
+        # The same gradient without entries, with some, and without any again.
+        for _ in 1:2
+            @test_throws "reducing over an empty collection" plain(without...)
+            @test_throws "reducing over an empty collection" g(without...)
+            value, slopes = g(q, y)
+            @test value ≈ plain(q, y)
+            @test slopes ≈ difference(plain, (q, y), 1) rtol = 1e-6
+        end
+    end
+    g = prepare(gradient_kernel(SumsOfNone.of_32_bits; active = :q, want = :lp))
+    @test_throws "reducing over an empty collection" g(Float32[], y)
+    @test g(Float32[1, 2], y) == (1.5f0, Float32[0.5, 0.5])
+    # On every Julia. The kernel throws what Julia does: a `MethodError` on 1.10, an `ArgumentError` on 1.12.
+    @test_throws ArgumentError prepare(gradient_kernel(SumsOfNone.of_exp; active = :q, want = :lp))([0.3], none)
+    # An arm that does not run throws nothing.
+    @test prepare(gradient_kernel(SumsOfNone.in_an_arm; active = :q, want = :lp))([-0.3, 0.4], none) == (0.09, [-0.6, 0.0])
+    # Of these Julia's sum is 0, and nothing is asked.
+    @testset "$name" for (name, k) in pairs(SumsOfNone.ZERO)
+        g = gradient_kernel(k; active = :q, want = :lp)
+        @test !occursin("has_entries", source_of(g))
+        @test prepare(g)([0.3], none) == (prepare(k)([0.3], none), [0.0]) == (0.0, [0.0])
+    end
+end
+
+@testset "a sum of `f` over no entries, in JavaScript and in the form that runs on a GPU" begin
+    for k in (SumsOfNone.of_exp, SumsOfNone.of_data)
+        g = gradient_kernel(k; active = :q, want = :lp)
+        @test agree_elsewhere(g, [0.3], [0.5, 2.0])
+        ReactiveKernelsJS.default_node() === nothing && continue
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [([0.3], Float64[])]))
+        @test there.value === nothing && occursin("reducing over an empty collection", there.message)
+    end
+end
+
 @testset "a cotangent is a floating-point number, and the two sides of an ifelse have one type" begin
     slopes(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :q))(args...))
     @test slopes(Shorter.mean_distance, [0.3], [1.0, 2.0]) == [-1.0]
