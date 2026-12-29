@@ -643,6 +643,36 @@ end
     @test _value(_rewritten(deepcopy(body))) == -799.5
 end
 
+# The value of an assignment can go on to another name, `h`, in many ways, and then a write
+# into the array that `x` or `g` got is one into `h`.
+@testset "the pass: the value of an assignment given on" begin
+    line = LineNumberNode(1, :none)
+    typed(a) = Expr(:(=), Expr(:(::), a.args[1], :(Vector{Float64})), a.args[2])
+    inside(a) = Expr(:block, nothing, a)   # inside brackets Julia takes an assignment only in a block
+    ways = ("itself" => identity, "block" => a -> Expr(:block, a, line), "local" => a -> Expr(:local, a),
+        "local in a block" => a -> Expr(:block, Expr(:local, a)), "local of two" => a -> Expr(:local, :(other = 1.0), a),
+        "local typed" => a -> Expr(:local, typed(a)), "typed" => a -> Expr(:(::), a, :(Vector{Float64})), "assigned with a type" => typed,
+        "a third name" => a -> Expr(:(=), :third, a), "identity" => a -> :(identity($a)), "entry of a list" => a -> Expr(:ref, Expr(:vect, inside(a)), 1),
+        # `A` is `Vector{Float64}`, a name of the body: `A[x]` is a list that holds `x`.
+        "a type's list" => a -> Expr(:ref, Expr(:ref, :A, inside(a)), 1), "a type's list by getindex" => a -> :(getindex(A, $a)[1]),
+        "a list of the type of q" => a -> Expr(:ref, Expr(:ref, :(typeof(q)), inside(a)), 1),
+        "a Ref" => a -> :(Ref($a)[]), "&&" => a -> :(true && $a), "if" => a -> :(true ? $a : zeros(2)), "view" => a -> :(view($a, :)), "fill!" => a -> :(fill!($a, 0.25)),
+        "copy" => a -> :(copy($a)))
+    E, G = :(e = exp.(h)), :(g[1] = 3.0)
+    for (name, way) in ways, new in (:(zeros(2)), :(copy(q)), :(2 .* q)),
+        statements in ([:(h = $(way(:(x = $new)))), E, :(g = x)], [:(h = $(way(:(x = $new)))), :(g = x), E],
+                       [:(x = $new), :(h = $(way(:(g = x)))), E], [:(h = $(way(:(g = $new)))), E])
+        body = _block(:(A = Vector{Float64}), statements..., G, FIN)
+        @test _value(_rewritten(deepcopy(body))) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+    end
+    # A name given on in a list, by an update, and as the key of a dictionary.
+    for given in ((:(h = $list[1]) for list in (:(A[g]), :(getindex(A, g)), :(typeof(q)[g]), :(Vector{Float64}[g]), :([g]), :((g,))))...,
+                  :(h = (g += q)), :(h = (g .+= q)), [:(d = Dict{Any,Any}()), :(d[g] = 1.0), :(h = first(keys(d)))])
+        body = _block(:(A = Vector{Float64}), :(g = zeros(2)), given, E, G, FIN)
+        @test _value(_rewritten(deepcopy(body))) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+    end
+end
+
 # No write into an array changes a number, so a form that reads only numbers stays
 # after a write that another name may see. The program asks the types which it is.
 given(x) = x
