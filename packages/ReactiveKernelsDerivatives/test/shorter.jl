@@ -480,7 +480,7 @@ end
     slopes(kernel, args...; simplify = true) = last(prepare(gradient_kernel(kernel; active = :q); simplify)(args...))
     # The entries are far apart: each is compared by itself.
     close(got, right) = got isa Vector{Float64} && length(got) == length(right) && all(isapprox.(got, Float64.(right); rtol = 1e-13))
-    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], Float64[])
+    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], [-600.0], Float64[])
         @test close(slopes(Shorter.log_of_quotient, q; simplify), 1 ./ (1 .+ exp.(big.(q))))
         @test close(slopes(Shorter.log1p_of_quotient, q; simplify), -1 ./ (1 .+ exp.(-big.(q))))
     end

@@ -129,8 +129,10 @@ const MORE_FORMS = [
     # A Student prior on a scale, as such and divided by a scale of its own.
     (:student_of_exp, x -> :(_student_log1p(3.0, exp($x))), x -> log(1 + exp(2x) / 3), [712, 5000, 1, -40]),
     (:student_over, x -> :(_student_log1p(3.0, (exp($x) - 0.0) / 2.5)), x -> log(1 + exp(2x) / big(18.75)), [712, 5000, 1, -40]),
-    # The number is one call for the core, the dotted one is computed as it is written.
+    # With dots the exponent is `exp.(.-x)`; `written_out_dotted` has `exp.(-x)`.
     (:sigmoid, x -> :(log(1 / (1 + exp(-$x)))), x -> log(sigmoid(x)), [800, 1, -30, -700]),
+    (:sigmoid_complement, x -> :(log1p(-(1 / (1 + exp(-$x))))), x -> log(sigmoid(-x)), [800, 40, 34, 1, -30, -600]),
+    (:sigmoid_of_plus, x -> :(log1p(-(1 / (1 + exp($x))))), x -> log(sigmoid(x)), [600, 1, -34, -40, -800]),
 ]
 const POINTS = Dict((Float64, :far) => [5, 20, 34, 40, 700, 800, 0, -1, -40, -745, -800], (Float32, :far) => [5, 12, 16, 20, 80, 100, 0, -1, -40, -100],
     (Float64, :below) => [-1e-10, -1e-3, -1, -40, -745, -800], (Float32, :below) => [-1e-5, -1e-2, -1, -40, -100],

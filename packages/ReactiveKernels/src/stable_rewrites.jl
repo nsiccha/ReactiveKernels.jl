@@ -2834,6 +2834,8 @@ function _rw_hides_operand(ex, ctx::_RwContext)
             !(ex.args[2] isa Union{Number,Symbol}) && return true
     end
     _rw_dotted_inner(ex) && _rw_hides_call(ex.args[3]) && return true
+    exponent = _rw_written_exponent(ex)
+    exponent !== nothing && _any_of(_rw_makes_array, _rw_dotted_leaves(exponent)) && return true
     ex.head in (:call, :let, :block, :(=)) && any(a -> _rw_hides_operand(a, ctx), ex.args)
 end
 
@@ -2855,22 +2857,13 @@ end
 # named them: `v1 = X * b; p = logistic.(a .+ v1)`. A lazy dotted call
 # evaluates nothing but its operands, in order, so every operand that is an
 # expression, up to the last such call, is named in that order.
+# In `p = 1 ./ (1 .+ exp.(-x))` the array `-x` is named too: the two logarithms
+# `log.(p)` and `log1p.(.-p)` would each make it again.
 function _rw_lift_dotted!(group::_RwNamed, ex, ctx::_RwContext)
-    leaves = Any[]
-    function visit(x)
-        x isa Expr || return
-        f = x.head === :call && !isempty(x.args) ? _rw_resolve(x.args[1], @__MODULE__) : nothing
-        if _rw_is_broadcasted(f)
-            foreach(visit, x.args[3:end])
-        elseif _rw_wrapper(f) && length(x.args) >= 2
-            visit(last(x.args))
-        else
-            push!(leaves, x)
-        end
-        nothing
-    end
-    visit(ex)
-    last_call = findlast(_rw_hides_call, leaves)
+    leaves = _rw_dotted_leaves(ex)
+    written = Any[]
+    _rw_written_arrays!(written, ex)
+    last_call = findlast(x -> _rw_hides_call(x) || _any_of(w -> w === x, written), leaves)
     last_call === nothing && return nothing
     named = IdDict{Any,Symbol}()
     for leaf in leaves[1:last_call]
@@ -2879,6 +2872,48 @@ function _rw_lift_dotted!(group::_RwNamed, ex, ctx::_RwContext)
     replace_leaves(x) = haskey(named, x) ? named[x] :
         x isa Expr ? Expr(x.head, _runtime_map(replace_leaves, x.args)...) : x
     replace_leaves(ex)
+end
+
+# The operands of a dotted call and of those fused into it that are expressions, in order.
+_rw_dotted_leaves(ex) = _rw_dotted_leaves!(Any[], ex)
+function _rw_dotted_leaves!(leaves::Vector{Any}, x)
+    x isa Expr || return leaves
+    f = x.head === :call && !isempty(x.args) ? _rw_resolve(x.args[1], @__MODULE__) : nothing
+    if _rw_is_broadcasted(f)
+        foreach(a -> _rw_dotted_leaves!(leaves, a), x.args[3:end])
+    elseif _rw_wrapper(f) && length(x.args) >= 2
+        _rw_dotted_leaves!(leaves, last(x.args))
+    else
+        push!(leaves, x)
+    end
+    leaves
+end
+# Those of them that make an array in the exponent of a logistic function written out with dots.
+function _rw_written_arrays!(arrays::Vector{Any}, x)
+    Meta.isexpr(x, :call) || return
+    exponent = _rw_written_exponent(x)
+    if exponent !== nothing
+        for leaf in _rw_dotted_leaves(exponent)
+            _rw_makes_array(leaf) && push!(arrays, leaf)
+        end
+    end
+    foreach(a -> _rw_written_arrays!(arrays, a), x.args)
+end
+# An undotted call of a dotted call's operand, but for a read of a gathered row.
+function _rw_makes_array(x)
+    Meta.isexpr(x, :call) && length(x.args) >= 2 && _rw_read_parts(x) === nothing || return false
+    f = _rw_resolve(x.args[1], @__MODULE__)
+    !(f === _lane_gathered || f === _cell_array_gather)
+end
+# `w` of a dotted `1 ./ (1 .+ exp.(w))`, the logistic function of `-w` written out, or `nothing`.
+function _rw_written_exponent(ex)
+    quotient = _rw_dotted_call(ex)
+    quotient !== nothing && quotient[1] === (/) && length(quotient[2]) == 2 && _rw_one(quotient[2][1]) || return nothing
+    sum = _rw_dotted_call(quotient[2][2])
+    sum !== nothing && sum[1] === (+) && length(sum[2]) == 2 || return nothing
+    one, e = _rw_one(sum[2][1]) ? sum[2] : reverse(sum[2])
+    called = _rw_one(one) ? _rw_dotted_call(e) : nothing
+    called !== nothing && _rw_is_exp(called[1]) && length(called[2]) == 1 ? only(called[2]) : nothing
 end
 
 # The call an inlined source `let <param> = <arg>, … ; <call> end` makes, its
@@ -3078,13 +3113,8 @@ function _rw_unread_sigmoid(rhs, ctx::_RwContext)
         f = _rw_resolve(rhs.args[1], @__MODULE__)
         (f === _native_broadcast_materialize || f === Base.Broadcast.materialize) && length(rhs.args) == 2 || return nothing
     end
-    quotient = _rw_dotted_call(last(rhs.args))
-    quotient !== nothing && quotient[1] === (/) && length(quotient[2]) == 2 && _rw_one(quotient[2][1]) || return nothing
-    sum = _rw_dotted_call(quotient[2][2])
-    sum !== nothing && sum[1] === (+) && length(sum[2]) == 2 || return nothing
-    one, e = _rw_one(sum[2][1]) ? sum[2] : reverse(sum[2])
-    called = _rw_one(one) ? _rw_dotted_call(e) : nothing
-    called !== nothing && _rw_is_exp(called[1]) && length(called[2]) == 1 && _rw_dotted_arithmetic(only(called[2])) ?
+    exponent = _rw_written_exponent(last(rhs.args))
+    exponent !== nothing && _rw_dotted_arithmetic(exponent) ?
         Expr(:if, Expr(:call, GlobalRef(@__MODULE__, :_rw_only_sizes), last(rhs.args)), nothing, rhs) : nothing
 end
 function _rw_dotted_arithmetic(ex)

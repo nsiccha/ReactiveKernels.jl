@@ -1046,6 +1046,51 @@ end
     end
     return out
 end
+# Beside both logarithms the array in the exponent is made once, and the quotient not at all.
+@kernel stable_dotted_sigmoid_both(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(-x))
+    out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
+    return out
+end
+const _SIGMOID_CALLS = Ref(0)
+_counted_double(x) = (_SIGMOID_CALLS[] += 1; 2 .* x)
+@kernel stable_dotted_sigmoid_counted(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(-_counted_double(x)))
+    out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
+    return out
+end
+# Julia has no `-x` of a tuple, and has `.-x`.
+@kernel stable_dotted_sigmoid_minus(x) = begin
+    p = 1 ./ (1 .+ exp.(-x))
+    out = sum(log.(p))
+    return out
+end
+@kernel stable_dotted_sigmoid_dotted_minus(x) = begin
+    p = 1 ./ (1 .+ exp.(.-x))
+    out = sum(log.(p))
+    return out
+end
+@testset "the written logistic with dots, of which both logarithms are read" begin
+    x = collect(range(-50.0, 50.0; length = 1000))
+    exact(x) = sum(u -> _log_sigmoid(u) / 4 + 3 * _log_sigmoid(-u) / 4, big.(x))
+    for p in _STABLE_REWRITE_PREPARERS
+        k = p === prepare ? p(stable_dotted_sigmoid_both) : p(stable_dotted_sigmoid_both, x)
+        value = k(x)
+        k(x)
+        @test _close(value, exact(x))
+        # The array `-x` and the array of the sum, or none.
+        @test @allocated(k(x)) < 2.5 * sizeof(x)
+        k = p === prepare ? p(stable_dotted_sigmoid_counted) : p(stable_dotted_sigmoid_counted, x)
+        _SIGMOID_CALLS[] = 0
+        value = k(x)
+        @test _SIGMOID_CALLS[] == 1
+        # With reused arrays the value is Julia's `-Inf`, as with `logistic.` (todo `1xgc6di`).
+        @test _close(value, exact(2x)) broken = p !== prepare
+    end
+    @test_throws MethodError prepare(stable_dotted_sigmoid_minus)((0.5, 40.0))
+    @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
+    @test prepare(stable_dotted_sigmoid_minus)([0.5, 40.0]) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
+end
 @testset "the written logistic with dots, of which only the logarithm is read" begin
     x = collect(range(-3.0, 3.0; length = 1000))
     for p in _STABLE_REWRITE_PREPARERS
