@@ -35,7 +35,10 @@ are recorded in the git history only.
   JAX now computes the matrix exponential, also in `log.(exp(A))` and its relatives.
   C++ and JavaScript have none and refuse such a kernel.
 - **Fixed:** in `log.(exp(f(x)) .+ exp.(y))` a kernel evaluated `f(x)` twice.
-- Programs with the exponential of a number keep their values.
+- Programs with the exponential of a number keep their values. One exception: a
+  program from `jax_source` where Julia cannot infer the type of the exponent has
+  the range of plain Julia now, and so can give `Inf`, `-Inf`, `NaN` or `0` where
+  `exp` is 0 or infinite.
 
 ## 0.2.432
 
