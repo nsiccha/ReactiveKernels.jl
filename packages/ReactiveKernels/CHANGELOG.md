@@ -22,6 +22,75 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.437
+
+- **Fixed, wrong value:** a kernel could return a wrong number, without an error, when a statement
+  wrote an array in place between a value and a later use of that value.
+  With `x = 2 .* q; e = exp.(x); y = x; y[1] = 3`, the kernel read `sum(log.(e))` as `sum(x)`, of the
+  array after the write. For `q = [0.5, -1]` it returned 1.0 where Julia gives -1.0. The same held for a write
+  through `view`, `vec`, `reshape` or `identity`, through an entry of a list or a field, for `x[1] += 2`,
+  for `map!(f, y, x)` and others that write another argument than the first, for a write or an assignment by a
+  function defined in the body, for `(a, b) = (b, a)`, for `x ^= 2` of a number, and for a name that a
+  `let` binds and its body changes. It held as well where a call gave the array itself: `identity.(Ref(x))`,
+  or a `sort` or `vcat` that a package defines so for its own array type. Each now has Julia's value.
+  `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
+  After such a write a form that reads only numbers is still used: with `a = q[1] - 800; e = exp(a); y = f(q);
+  y[1] = 3`, `log(e)` is `a` whatever `f` does. A form that reads an array is not, nor one that reads a number
+  which an `if` statement assigns in its branches, unless the array that is
+  written is surely new, such as `zeros(2)`, or was made later. This can cost a finite number: with
+  `x = 2 .* q; e = exp.(x); y = f(x); y[1] = 3` and an `f` that copies, `log.(e)` was `x` and is `-Inf` now
+  where `exp` gives 0, as in Julia. Whether `f` copies or gives `x` itself back is not known before the run.
+  Update ReactiveKernelsDerivatives too: its next version tells this one of a function that gives numbers.
+  With an older one, a generated gradient that divides by an array of scales can lose the protected division,
+  and a slope can be `NaN` at a scale such as `exp(-800)`.
+  A write by a function without `!` in its name is still not seen: such a function
+  [must not write](../../docs/src/inputs.md) into its arguments.
+
+## 0.2.436
+
+- **Fixed, wrong value: a division by the exponential of a matrix.** `exp(A)` of a
+  square matrix is the matrix exponential. In a dotted division a kernel took the
+  exponential of each entry of `A` instead, without an error: `X ./ exp(A)`, a sum
+  of it, and `X ./ (1.0 * exp(A))`. The same held for `inv.(1.0 * exp(A))`. All of
+  them now give Julia's result, in `prepare` and in `prepare_nonallocating`.
+  `simplify = false` was right before. The generated gradient of `sum(X ./ exp(A))`
+  with respect to `X`, and Enzyme's with respect to `A`, were wrong in the same way.
+- **Fixed, wrong value: the same in `jax_source`, `cpp_source` and `js_source`.**
+  JAX now computes the matrix exponential, also in `log.(exp(A))` and its relatives.
+  C++ and JavaScript have none and refuse such a kernel.
+- **Fixed:** in `log.(exp(f(x)) .+ exp.(y))` a kernel evaluated `f(x)` twice.
+- Programs with the exponential of a number keep their values. One exception: a
+  program from `jax_source` where Julia cannot infer the type of the exponent has
+  the range of plain Julia now, and so can give `Inf`, `-Inf`, `NaN` or `0` where
+  `exp` is 0 or infinite.
+
+## 0.2.435
+
+- **Changed, faster:** one cell of a plate (`plate_cell`) that reads arrays at the rows of its group searched each row among
+  all of them, so its time grew with the square of the group. The search now uses a single pass or a table in the common cases,
+  with bisection or sorting for the others. Values, slopes and the errors for a row that does not exist are the same as before.
+
+## 0.2.434
+
+- **Fixed, error and wrong value:** a cell or partition query that reads one row of a dotted call over
+  array or tuple cells applied the call to each entry of that row's cell instead of to the cell. With
+  `pred = plate(x, t) do xi, ti; xi .* ti end` and `loc = sum.(pred)`, a plate over `loc` read at one
+  row stopped with `internal: a plate of one cell by construction has axes (Base.OneTo(3),)`, and one
+  that reads `loc[i]` used the first entry's value. The same happened for a gather inside the call
+  (`sum.(pred[g])`) and for one row of a `vcat` of such values. A partition with several rows per
+  label, and the whole plate, were right.
+- **Fixed, error and wrong value:** the loop over a label's rows in the device form of a partition
+  (`KernelCallee` in a `Procedure`) did the same for every label. ReactiveKernelsCpp 0.1.20 and
+  ReactiveKernelsJAX 0.1.15 fix it for the sources they write.
+
+## 0.2.433
+
+- **Faster:** nested plates that take `log(p[j, 3])`, or another costly function of an array's entry, again
+  and again fill a table of it first. For a written column such as the 3 the table held every column. It
+  now holds that column alone, so a call no longer takes longer for columns that it does not read. Where
+  the sizes of the loops are known before they run, the program also counts the reads that are possible,
+  and makes the table from about 10 for each entry on for a logarithm, 5 for `exp` and 4 for a softplus.
+
 ## 0.2.432
 
 - **More kernels write straight into the caller's array.** With

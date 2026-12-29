@@ -1,5 +1,5 @@
 module IndexedInvariantTests
-using ReactiveKernels, Test, Enzyme, DifferentiationInterface
+using ReactiveKernels, Test, Enzyme, DifferentiationInterface, MutatingFunctions
 import LogExpFunctions
 using LogExpFunctions: log1pexp
 
@@ -414,6 +414,162 @@ end
     @test k32(events, p32) ≈ reference(Float64.(p32), events, true)
 
     @test ReactiveKernels._indexed_data_safe((:tag, "label", 1:2:9, range(0.0, 1.0; length=4), p_view))
+end
+
+@kernel one_column_choices(events::Vector{Vector{Bool}}, p::Matrix{Float64}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[j, 2]
+            event[j] ? log(value) : log1p(-value)
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+# The number of table entries that a call fills, counted on the program itself:
+# each table is made by a call of `_indexed_map` with the part it covers.
+const FILLED = Ref(0)
+count_map(formula, array) = (FILLED[] += length(array); ReactiveKernels._indexed_map(formula, array))
+function filled_entries(k, args...)
+    replaced(x) = x == GlobalRef(ReactiveKernels, :_indexed_map) ? count_map :
+        x isa Expr ? Expr(x.head, map(replaced, x.args)...) :
+        x isa ReactiveKernels._PlateProgram ?
+            ReactiveKernels._PlateProgram(replaced(x.ast), x.axes, x.always_inline) : x
+    f = ReactiveKernels._compile(replaced(k.ast), ReactiveKernels,
+        GlobalRef(ReactiveKernels, Symbol("@_native_context")))
+    FILLED[] = 0
+    value = f(k.constants, k.callables, args...)
+    value, FILLED[]
+end
+
+@testset "a table covers the column that is read, and is made from a number of possible reads on" begin
+    events_of(m, n = 3) = [Bool[isodd((i + j) ÷ 2) for j in 1:n] for i in 1:m]
+    plain(events, p) = sum((e[j] ? log(p[j, 2]) : log1p(-p[j, 2]) for e in events for j in eachindex(e)); init = 0.0)
+    slopes(events, p) = (d = zero(p); for e in events, j in eachindex(e); d[j, 2] += e[j] ? 1 / p[j, 2] : -1 / (1 - p[j, 2]); end; d)
+    wide = [0.1 + 0.8 * abs(sin(j + 5k)) for j in 1:3, k in 1:50]
+    k = prepare(one_column_choices)
+    @test table_depths!(Int[], code_expr(k)) == [0, 0]
+    # Two tables of three entries, or none: 10 reads of an entry for each table.
+    for (m, entries) in ((0, 0), (1, 0), (2, 0), (19, 0), (20, 6), (400, 6))
+        value, filled = filled_entries(k, events_of(m), wide)
+        @test value ≈ plain(events_of(m), wide)
+        @test filled == entries
+    end
+    # Reads are counted event by event, whatever each event's length is.
+    ragged = [Bool[], Bool[true], Bool[true, false, true], Bool[false, false]]
+    @test filled_entries(k, ragged, wide) == (k(ragged, wide), 0)
+    @test filled_entries(k, repeat(ragged, 10), wide)[2] == 6
+    # Every column is read here, so a table covers them all.
+    all_columns = prepare(indexed_log_choices)
+    @test filled_entries(all_columns, events_of(37), wide)[2] == 2length(wide)
+    @test filled_entries(all_columns, events_of(5), wide)[2] == 0
+
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for reader in (k, prepare_nonallocating(one_column_choices)), m in (0, 1, 2, 40)
+        events = events_of(m)
+        for p in (wide, wide[:, 1:2])
+            @test reader(events, p) ≈ plain(events, p)
+        end
+        gradient = zero(wide)
+        Enzyme.autodiff(Reverse, Const(reader), Active, Const(events), Duplicated(wide, gradient))
+        @test gradient ≈ slopes(events, wide)
+    end
+    for reader in (k, prepare_nonallocating(one_column_choices)), m in (2, 40)
+        # An entry that no cell reads is not looked at.
+        elsewhere = copy(wide); elsewhere[1, 3] = -1.0
+        @test reader(events_of(m), elsewhere) ≈ plain(events_of(m), wide)
+        # One that is read raises as in Julia, and only in the arm that is taken.
+        invalid = copy(wide); invalid[1, 2] = -1.0
+        @test_throws DomainError reader(fill(Bool[true], m), invalid)
+        @test reader(fill(Bool[false], m), invalid) ≈ m * log(2)
+        # The column that is read does not exist: an error if a cell reads it.
+        @test reader(fill(Bool[], m), wide[:, 1:1]) == 0
+        @test_throws BoundsError reader(events_of(m), wide[:, 1:1])
+        @test_throws BoundsError reader(events_of(m, 4), wide)
+    end
+    # One program keeps its tables' storage from call to call: its size changes.
+    kept = prepare_nonallocating(one_column_choices)
+    for (m, n) in ((40, 3), (60, 2), (25, 3), (2, 3), (80, 1))
+        @test kept(events_of(m, n), wide[1:n, :]) ≈ plain(events_of(m, n), wide)
+    end
+end
+
+# A `CartesianIndex` names several axes or none, so the 2 is not the second axis's.
+@kernel cartesian_reads(events::Vector{Vector{Bool}}, p::Array{Float64,3}, ij::Vector{CartesianIndex{2}},
+                        ks::Vector{CartesianIndex{0}}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[ij[j], 2, ks[j]]
+            event[j] ? log(value) : 0.0
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+@kernel cartesian_reads_kept(events::Vector{Vector{Bool}}, p::Matrix{Float64}, ij::Vector{CartesianIndex{2}}) = begin
+    event_terms = plate(events) do event
+        cells = plate(eachindex(event)) do j
+            value = p[ij[j], 1]
+            event[j] ? log(value) + value : 0.0
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+# The inner plate combines three arguments. In the second kernel it is in an arm,
+# which is a program of its own: a row that is not used is not looked at.
+@kernel weighted_column(events::Vector{Vector{Bool}}, weights::Vector{Vector{Float64}}, p::Matrix{Float64}) = begin
+    event_terms = plate(events, weights) do event, weight
+        cells = plate(event, weight, eachindex(event)) do e, w, j
+            value = p[j, 2]
+            e ? w * log(value) : 0.0
+        end
+        sum(cells)
+    end
+    total = sum(event_terms)
+end
+@kernel used_rows(use::Vector{Bool}, events::Vector{Vector{Bool}}, weights::Vector{Vector{Float64}}, p::Matrix{Float64}) = begin
+    event_terms = plate(use, events, weights) do u, event, weight
+        u ? sum(plate(event, weight, eachindex(event)) do e, w, j
+            value = p[j, 2]
+            e ? w * log(value) : 0.0
+        end) : 0.0
+    end
+    total = sum(event_terms)
+end
+
+@testset "a table of a part is read only where every index names one axis" begin
+    p = reshape(collect(1.0:8.0), 2, 2, 2)
+    events, ij, ks = fill(Bool[true], 100), [CartesianIndex(2, 1)], [CartesianIndex()]
+    k = prepare(cartesian_reads)
+    for reader in (k, prepare_nonallocating(cartesian_reads))
+        @test reader(events, p, ij, ks) ≈ 100log(6.0)
+    end
+    @test filled_entries(k, events, p, ij, ks)[2] == 4
+    q = [1.0 3.0; 2.0 4.0]
+    kept = prepare(cartesian_reads_kept)
+    for reader in (kept, prepare_nonallocating(cartesian_reads_kept)), i in CartesianIndices(q)
+        @test reader(events, q, [i]) ≈ 100(log(q[i]) + q[i])
+    end
+    @test filled_entries(kept, events, q, [CartesianIndex(1, 2)])[2] == 2
+end
+
+@testset "the count of a table's reads leaves a cell's errors to the cell" begin
+    p = [0.1 0.4; 0.2 0.5; 0.3 0.6]
+    event, weight = Bool[true, false, true], [1.0, 2.0, 3.0]
+    one = log(0.4) + 3log(0.6)
+    k = prepare(weighted_column)
+    @test filled_entries(k, fill(event, 5), fill(weight, 5), p) == (k(fill(event, 5), fill(weight, 5), p), 0)
+    @test filled_entries(k, fill(event, 40), fill(weight, 40), p)[2] == 3
+    for reader in (k, prepare_nonallocating(weighted_column))
+        @test reader(fill(event, 40), fill(weight, 40), p) ≈ 40one
+        @test_throws DimensionMismatch reader(fill(event, 2), [weight, [1.0, 2.0]], p)
+    end
+    for reader in (prepare(used_rows), prepare_nonallocating(used_rows)), m in (2, 40)
+        weights = [[weight]; fill([1.0, 2.0], m - 1)]
+        @test reader([true; falses(m - 1)], fill(event, m), weights, p) ≈ one
+        @test_throws DimensionMismatch reader(fill(true, m), fill(event, m), weights, p)
+    end
 end
 
 end

@@ -96,11 +96,8 @@ function _jax_record_private_array!(ctx, name, constructor, f, values, padded)
             return
         end
         length(infos) == 1 || return
-        code = only(infos).code
-        length(code) == 2 || return
-        call, ret = code
-        ret isa Core.ReturnNode && isdefined(ret, :val) && ret.val === Core.SSAValue(1) &&
-            Meta.isexpr(call, :call) || return
+        call = _jax_lowered_step(only(infos))
+        Meta.isexpr(call, :call) || return
         callee = first(call.args)
         callee isa GlobalRef && isdefined(callee.mod, callee.name) && isconst(callee.mod, callee.name) || return
         operands = call.args[2:end]
