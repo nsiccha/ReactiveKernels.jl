@@ -23,10 +23,13 @@ isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_pyt
 @traceable jax_ko_array(x) = (v = [1.0, 2.0]; jax_ko_sum(v; by = (v = [x, 3x, 5.0]; 1.0)))
 @traceable jax_ko_written(x) = (v = [1.0, 2.0]; jax_ko_sum(v; by = (v[1] = x; 1.0)))
 @traceable jax_ko_written_copy(x) = (v = [1.0, 2.0]; jax_ko_sum(2 .* v; by = (v[1] = x; 1.0)))
+# A dotted call reads a field with the other arguments, and only a name last.
+@traceable jax_ko_dotted_name(x) = (v = [1.0, 2.0]; sum(jax_ko_shift.(v; by = (v = [x, 3x]; 1.0))))
+@traceable jax_ko_dotted_field(x) = (p = (; a = [x, 2.0]); sum(jax_ko_shift.(p.a; by = (p = (; a = [5.0, 3x]); 1.0))))
 
 const JAX_KO_FORMS = (:jax_ko_name, :jax_ko_expression, :jax_ko_no_keyword, :jax_ko_argument, :jax_ko_before, :jax_ko_keyword_name,
     :jax_ko_keyword_expression, :jax_ko_two_keywords, :jax_ko_both_sides, :jax_ko_field, :jax_ko_splat, :jax_ko_array, :jax_ko_written,
-    :jax_ko_written_copy)
+    :jax_ko_written_copy, :jax_ko_dotted_name, :jax_ko_dotted_field)
 for form in JAX_KO_FORMS
     # The second has the call in `prepare_data`.
     @eval begin
