@@ -1027,6 +1027,13 @@ end
     end
     return out
 end
+@kernel stable_dotted_sigmoid_unread_product(z, x::Vector{Float64}) = begin
+    out::Float64 = begin
+        p = 1 ./ (1 .+ exp.(2 .* z))
+        sum(log.(exp.(x)))
+    end
+    return out
+end
 @kernel stable_dotted_sigmoid_two_arrays(x::Vector{Float64}, y::Vector{Float64}) = begin
     out::Float64 = begin
         t = 0.0
@@ -1060,6 +1067,11 @@ end
     A = [0.1 0.2; 0.3 0.4]
     @test_throws MethodError k([A, A], [0.5, 1.0])
     @test_throws MethodError k(Ref(A), [0.5, 1.0])
+    # Numbers whose arithmetic can throw.
+    k = prepare(stable_dotted_sigmoid_unread_product)
+    @test k([1//1], [0.5, 1.0]) == 1.5
+    @test_throws OverflowError k([typemax(Int)//1], [0.5, 1.0])
+    @test_throws UndefRefError k(Vector{Real}(undef, 1), [0.5, 1.0])
 end
 
 # The exponent has the type and the minus it is written with: `-UInt8(1)` is 255, and
@@ -1132,6 +1144,28 @@ end
 @kernel sigmoid_complement_of_tuple(q::Tuple{Float64,Float64}) = begin
     out = log1p.(.-(1 ./ (1 .+ exp.(.-q))))
     return out
+end
+# `-(1//2)` of unsigned numbers throws, where the program writes it.
+@kernel sigmoid_of_rational(q::Vector{Rational{UInt8}}) = begin
+    out = log.(1f0 ./ (1f0 .+ exp.(q)))
+    return out
+end
+@kernel sigmoid_complement_of_rational(q::Vector{Rational{UInt8}}) = begin
+    out = log1p.(.-(1 ./ (1 .+ exp.(q))))
+    return out
+end
+@kernel sigmoid_of_minus_rational(q::Vector{Rational{UInt8}}) = begin
+    out = log.(1 ./ (1 .+ exp.(.-q)))
+    return out
+end
+@testset "the written logistic of a rational number" begin
+    q = Rational{UInt8}[1//2]
+    for p in _STABLE_REWRITE_PREPARERS
+        out = p(sigmoid_of_rational)(q)
+        @test out isa Vector{Float64} && _close(only(out), _log_written(0.5))
+        @test _close(only(p(sigmoid_complement_of_rational)(q)), _log1p_written(0.5))
+        @test_throws OverflowError p(sigmoid_of_minus_rational)(q)
+    end
 end
 # A tuple has no minus of its own.
 @kernel sigmoid_minus_of_tuple(q::Tuple{Float64,Float64}) = begin
