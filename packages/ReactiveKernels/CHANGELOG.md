@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.427
+
+- **Fixed, wrong value:** in a plate cell, `y = r .- a; sum(f, y)` passed over an author's own
+  `sum(::typeof(f), ::Vector{Float64})`, or their own `mapreduce`, with `prepare_nonallocating`. The
+  kernel added up `f` of each entry instead, and an empty row threw. Such a sum is now called as it is
+  written, so its cell makes the vector `y`. Any other sum keeps the array that all cells share. A
+  method that is added after the kernel was prepared is not seen. `prepare` was right.
+
 ## 0.2.426
 
 - `ReactiveKernels.Emission` exports `dotted_keywords(refuse, ex)` for code
