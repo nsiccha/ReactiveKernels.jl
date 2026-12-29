@@ -407,7 +407,7 @@ struct _LSWeightedTotal{S,ND}
 end
 @inline function (f::_LSWeightedTotal{S,ND})(w::_LSWeightedStatistics, sigma, response,
                                              args::Vararg{Any,N}) where {S,ND,N}
-    loc = _LSLocationCall(S, ND, N - ND, ())(w.fit, response, args...)
+    loc = _ls_location_from_args(_LSLocationCall(S, ND, N - ND, ()), w.fit, response, args)
     f.constant * w.fit.rows + f.logscale * (w.fit.rows * log(sigma) + w.logsum) +
         f.square * (_ls_rss(loc) / sigma / sigma)
 end

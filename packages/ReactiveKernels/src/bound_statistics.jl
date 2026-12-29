@@ -927,8 +927,12 @@ only that location, which the eligible arm drops (`_ls_class_residual`).
 """
 struct _LSLocationCall{S,ND,NL,DROP} end
 _LSLocationCall(S, ndata::Int, nlive::Int, drop::Tuple) = _LSLocationCall{S,ndata,nlive,drop}()
-@inline function (::_LSLocationCall{S,ND,NL})(stats, response,
-                                             args::Vararg{Any,N}) where {S,ND,NL,N}
+@inline (f::_LSLocationCall)(stats, response, args::Vararg{Any,N}) where {N} =
+    _ls_location_from_args(f, stats, response, args)
+# A weighted total already has the tuple. Splatting it into another call can
+# leave runtime dispatch even with only 31 data and 31 live arguments.
+@inline function _ls_location_from_args(::_LSLocationCall{S,ND,NL}, stats, response,
+                                        args::Tuple) where {S,ND,NL}
     data = ntuple(k -> args[k], Val(ND))
     live = ntuple(k -> args[ND + k], Val(NL))
     T = _ls_location_eltype(data, live)
@@ -937,8 +941,14 @@ end
 _ls_drop(::_LSLocationCall{S,ND,NL,DROP}) where {S,ND,NL,DROP} = DROP
 _ls_eltype(x::Number) = typeof(x)
 _ls_eltype(x::AbstractArray) = eltype(x)
-_ls_location_eltype(data, live) =
-    promote_type(Float64, map(_ls_eltype, data)..., map(_ls_eltype, live)...)
+# Tuple map uses Any from 32 arguments on, and a splat of two shorter
+# tuples can also lose the result type. Give Julia the same promotion call
+# with the arguments written out. Their number belongs to the formula.
+@inline @generated function _ls_location_eltype(data::Tuple, live::Tuple)
+    Expr(:call, :promote_type, :Float64,
+         (:(_ls_eltype(data[$i])) for i in 1:fieldcount(data))...,
+         (:(_ls_eltype(live[$i])) for i in 1:fieldcount(live))...)
+end
 
 # The type the plan gives a location's value before any call: always a vector,
 # with the entries `_ls_location_eltype` finds where the declared types of its

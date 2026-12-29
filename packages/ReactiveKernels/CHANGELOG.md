@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.446
+
+- Strict preparation of a regression with bound columns could fail when
+  constructing the fitted mean, even for 31 columns and 31 scalar coefficients.
+  The fit now keeps the argument types and the same arithmetic.
+
 ## 0.2.445
 
 - The plan that JAX and C++ export a plate cell from holds no index program, so

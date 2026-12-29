@@ -40,6 +40,7 @@ const _MATRIX_CORE_TESTS = (
     "test_nested_duplicate_cells.jl",
     "test_bound_statistics.jl",
     "test_bound_statistics_runtime.jl",
+    "test_bound_location_arguments.jl",
     "test_bound_statistics_narrow_rows.jl",
     "test_bound_statistics_rebinding.jl",
     "test_statistics_region_kept_arm.jl",
