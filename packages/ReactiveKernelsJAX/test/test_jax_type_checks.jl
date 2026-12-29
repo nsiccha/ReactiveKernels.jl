@@ -384,6 +384,22 @@ end
 @traceable constant_field(c, d) = begin t = (pi, c); typeof(t) === Tuple{Float64,Float64} ? c + d : c - d end
 @kernel of_constant(c::Float64, d::Float64) = begin r = constant_field(c, d) end
 end
+
+# Preserve the selected arm (CONTRIBUTING.md, Lazy branches). A promoted value
+# can lose Julia's type. If export can retain the distinction, check both arms
+# against Julia. Otherwise the diagnostic must identify what could not be decided.
+function jax_check_type_selection(k, message, inputs; have = (:c, :d), data = ())
+    try
+        isempty(data) ? jax_source(k; have, want = :r) : jax_source(k; have, data, want = :r)
+    catch e
+        e isa JAXEmissionError || rethrow()
+        @test occursin(message, sprint(showerror, e))
+        return
+    end
+    rk_jax_test_cases([(; name = "type selection at $args", kernel = k, args, have, data,
+                         want = :r, grad = false) for args in inputs])
+end
+
 @testset "jax_source: whether two types are the same" begin
     ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(),
         ReactiveKernelsJAX._JaxScope(), nothing, @__MODULE__,
@@ -433,7 +449,8 @@ end
     # float, can be a `Float64` or not: either answer would be wrong for some input.
     branches = ReactiveKernelsJAX.Operand("x", Float64, false, "", "", 0,
         (; authored_type_alternatives = (Int64, Float64), previous = nothing, authored_direct_branch = true))
-    # Bound the combinations before expanding a call or the fields of a tuple.
+    # Refuse an exhaustive probe that would exceed its budget. Taking the
+    # length of the full product already overflows Int64 at 64 binary choices.
     @test length(ReactiveKernelsJAX._jax_type_choices(ctx, fill(branches, 6))) == 64
     @test length(ReactiveKernelsJAX._jax_type_choices(ctx, fill(operand(Float64), 65))) == 1
     for n in (7, 64)
@@ -450,7 +467,8 @@ end
 
     K = JAXTypeIdentity
     for k in (K.of_branches, K.of_assigned, K.of_changed, K.of_field, K.of_tuple, K.of_steps)
-        @test_throws "cannot be decided while the program is translated" jax_source(k; have = (:c, :d), want = :r)
+        jax_check_type_selection(k, "cannot be decided while the program is translated",
+                                 ((7.0, 2.0), (-7.0, 2.0), (7.0, 0.5)))
     end
     # An input has the type that the module is written for.
     for (T, sum_of) in ((Float64, true), (Int64, false))
@@ -494,10 +512,10 @@ kind_of_zero(x::T, y) where {T} = kind(zero(T)) * y
     end
     return 2.0
 end
-# What the message has to say, and the programs that are refused so.
+# Each diagnostic identifies the type information at risk in its program.
 const DECIDED = "cannot be decided while the program is translated"
 const IN_LOOP = "a loop that asks for the type of `x`"
-const REFUSED = [
+const UNCERTAIN = [
     :in_loop => (IN_LOOP, :(begin x = 1; r = 0.0; for i in 1:3; r = r + (typeof(x) === Float64 ? c + d : c - d); x = x + 0.5; end; r end)),
     :in_loop_renamed => (DECIDED, :(begin x = 1; r = 0.0; for i in 1:3; y = x; r += same_type(y, 1.0) ? c + d : c - d; x += 0.5; end; r end)),
     :after_loop => (DECIDED, :(begin x = 1; for i in 1:Int(floor(abs(d))); x = x + 0.5; end; typeof(x) === Float64 ? c + d : c - d end)),
@@ -574,7 +592,7 @@ const TRANSLATED = [
     :chosen_signs => :(begin x = ifelse(c > 0, UInt32(1), Int32(-1)); typeof(x) === Int64 ? c + d : c - d end),
     :widened_range => :(begin r = 0.0; for i in Int32(1):3; r += typeof(i) === Int64 ? c * i : d; end; r end),
 ]
-for (name, body) in [[name => last(program) for (name, program) in REFUSED]; TRANSLATED]
+for (name, body) in [[name => last(program) for (name, program) in UNCERTAIN]; TRANSLATED]
     f = Symbol(:program_, name)
     @eval @traceable $f(c, d) = $body
     @eval @kernel $(Symbol(:device_, name))(c::Float64, d::Float64) = begin r = $f(c, d) end
@@ -599,16 +617,18 @@ end
 end
 @testset "jax_source: the types that a branch or a loop gives a value" begin
     kernel(side, name) = getglobal(JAXKeptTypes, Symbol(side, name))
-    for (name, (message, _)) in JAXKeptTypes.REFUSED
+    inputs = ((7.0, 2.0), (-7.0, 2.0), (0.5, -2.0))
+    branches = (inputs..., (7.0, 0.5), (-7.0, -6.0))
+    for (name, (message, _)) in JAXKeptTypes.UNCERTAIN
         @testset "$name" begin
-            @test_throws message jax_source(kernel(:device_, name); have = (:c, :d), want = :r)
-            @test_throws message jax_source(kernel(:host_, name); have = (:d, :c), want = :r, data = (:c,))
+            jax_check_type_selection(kernel(:device_, name), message, branches)
+            jax_check_type_selection(kernel(:host_, name), message, branches; have = (:d, :c), data = (:c,))
         end
     end
-    @test_throws "a scan whose steps change the type of its carry" jax_source(JAXKeptTypes.scanned; have = (:v,), want = :r)
-    @test_throws "a loop over a tuple whose entries have several types" jax_source(JAXKeptTypes.tuple_entries;
-        have = (:d, :c), want = :r, data = (:c,))
-    inputs = ((7.0, 2.0), (-7.0, 2.0), (0.5, -2.0))
+    jax_check_type_selection(JAXKeptTypes.scanned, "a scan whose steps change the type of its carry",
+                             (([2.0],), ([2.0, 3.0],)); have = (:v,))
+    jax_check_type_selection(JAXKeptTypes.tuple_entries, "a loop over a tuple whose entries have several types",
+                             inputs; have = (:d, :c), data = (:c,))
     names = first.(JAXKeptTypes.TRANSLATED)
     rk_jax_test_cases([[(; name = "$name at $args", kernel = kernel(:device_, name), args, have = (:c, :d), data = (),
                            want = :r, grad = false) for name in names for args in inputs];
