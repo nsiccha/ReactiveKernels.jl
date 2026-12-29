@@ -34,7 +34,7 @@ export TWOPL_LR_SOURCE, evaluate_2pl_latent_reg_irt_source
 let d = _posteriordb_data("fims_Aus_Jpn_irt-2pl_latent_reg_irt")
     global const TWOPL_LR_II = Int.(d["ii"])
     global const TWOPL_LR_JJ = Int.(d["jj"])
-    global const TWOPL_LR_Y = Bool.(d["y"])
+    global const TWOPL_LR_Y = Vector{Bool}(d["y"])
     global const TWOPL_LR_W = d["W"] isa AbstractMatrix ? Float64.(d["W"]) :
         Float64.(reduce(vcat, permutedims.(d["W"])))                        # J×K
     global const TWOPL_LR_I = Int(d["I"])

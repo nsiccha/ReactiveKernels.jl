@@ -355,7 +355,9 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
     # library's existing parameter sensitivity. Query-time arithmetic below
     # then exposes every observation time to ordinary Reverse as well.
     prob = ODEProblem{true,SciMLBase.FullSpecialize}(rhs, Float64.(y0), (0.0, 1.0), p)
-    times = (Float64.(ts) .- t0) ./ (last(ts) - t0)
+    # In 64 bits the last time is exactly 1, the end of the solve. Rounded in 32
+    # bits it could lie above, and the solver then steps past the end.
+    times = (Float64.(ts) .- Float64(t0)) ./ (Float64(last(ts)) - Float64(t0))
     # Forward sensitivities solve dual-number states, so the solver's error
     # test covers the sensitivities as well as the states, like CVODES with
     # sensitivity error control. Saving only the requested outputs keeps the
@@ -369,9 +371,18 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
         throw(ODESolveFailure(name, Symbol(sol.retcode), origin + last(sol.t) * span))
     saved_t, saved_u = sol.t, sol.u
     result = Matrix{Float64}(undef, length(ts), length(y0))
+    # Outside a derivative an output is the state that the solver saved for it.
+    # `_sample` reads the right-hand side at both ends of an interval and
+    # multiplies it by zero there, which is `NaN` where it is not finite. The
+    # solver saves no second state for an output that falls on the start; then
+    # the states after it stand one place earlier, and their times say so.
     for i in eachindex(ts)
-        s = (ts[i] - t0) / (last(ts) - t0)
-        u = _sample(saved_t, saved_u, s, rhs, p)
+        s = (Float64(ts[i]) - Float64(t0)) / (Float64(last(ts)) - Float64(t0))
+        u = if !EnzymeCore.within_autodiff() && i < length(saved_t) && saved_t[i + 1] == times[i]
+            saved_u[i + 1]
+        else
+            _sample(saved_t, saved_u, s, rhs, p)
+        end
         for j in eachindex(u)
             result[i, j] = u[j]
         end

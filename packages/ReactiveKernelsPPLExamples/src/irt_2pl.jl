@@ -31,7 +31,7 @@ export IRT_2PL_SOURCE, evaluate_irt_2pl_source
 # across the J person columns), so no external per-cell item/person index is
 # constructed — the item/person structure is carried by the array axes themselves.
 let d = _posteriordb_data("irt_2pl-irt_2pl")
-    global const IRT_2PL_Y = Bool.(d["y"])            # I×J response matrix
+    global const IRT_2PL_Y = Matrix{Bool}(d["y"])      # I×J response matrix
 end
 
 const IRT_2PL_SOURCE = raw"""

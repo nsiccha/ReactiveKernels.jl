@@ -33,7 +33,7 @@ export DOGS_NH_SOURCE, evaluate_dogs_nonhierarchical_source
 # prev_shock = y·C, prev_avoid = (1−y)·C, log p, and the per-dog scaling all live in
 # named graph nodes, so binding `y` hoists the whole data-only prefix.
 let d = _posteriordb_data("dogs-dogs_nonhierarchical")
-    global const DOGS_NH_Y = Bool.(d["y"])            # J×T
+    global const DOGS_NH_Y = Matrix{Bool}(d["y"])      # J×T
 end
 const DOGS_NH_J = size(DOGS_NH_Y, 1)                  # 30
 const DOGS_NH_T = size(DOGS_NH_Y, 2)                  # 25

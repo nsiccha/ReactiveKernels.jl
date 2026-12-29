@@ -400,6 +400,13 @@ end
     @test source(hit) == source(kept.spec) == original
     @test source(hit) !== source(kept.spec)
     @test Base.invokelatest(prepare(hit), [1.0, 3.0]) == [2.0, 4.0]
+
+    # A callee written with a number of another type is another source (row 0zsffqd).
+    chosen(n) = RK._replay_build(c, @__MODULE__, [(Expr(:call, :(choose($n)), :x), increment)])
+    for n in (1, 1.0, 1), again in (false, true)
+        spec = chosen(n)
+        @test c.whole.used == again && occursin("choose($n)", string(source(spec)))
+    end
 end
 
 @testset "a replay reuses what it kept when a source holds the child kernel" begin
@@ -457,6 +464,13 @@ end
     @test RK._build_memo_same(saved, RK._build_memo_key(memo, args))
     value!(a.graph, :added, Float64)
     @test !RK._build_memo_same(saved, RK._build_memo_key(memo, args))
+    # `1` and `1.0` are two keys, since a call may have a method for each (row 0zsffqd). The key is a
+    # copy, and an array in the source still matches it.
+    key(x) = RK._build_memo_key(memo, Any[x])
+    stored = [(k = key(:(f(x, $a))); RK._build_own_sources!(k); k) for a in (1, 1.0, [1.0])]
+    for (i, k) in enumerate(stored), (j, a) in enumerate((1, 1.0, [1.0]))
+        @test RK._build_memo_same(k, key(:(f(x, $a)))) == (i == j)
+    end
     # Any other copy of code copies the kernel in it.
     @test held(RK._deepcopy_code(args[1], IdDict())) !== a
 end
