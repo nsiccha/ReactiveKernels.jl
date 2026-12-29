@@ -294,7 +294,7 @@ end
 @kernel _cell_single_elements(x::Vector{Float64}, a::Vector{Union{Missing,Float64}},
                               names::Vector{String}, y::Vector{Float64}, g::Vector{Int}) = begin
     filled = coalesce.(a[g], x)
-    named = ifelse.(names[g] .== "b", x, 2 .* x)
+    named = length.(names[g]) .* x
     dens = plate(filled, named, y) do f, n, yi
         f * n - yi
     end
@@ -304,11 +304,11 @@ end
 
 @testset "plate_cell: a gather of missing values or strings inside a dotted call" begin
     x, y, g = [0.3, -0.2, 0.5, 0.1], [0.2, -0.4, 0.1, 0.6], [3, 1, 4, 2]
-    a, names = [0.4, missing, 0.7, -0.3], ["b", "a", "b", "c"]
+    a, names = [0.4, missing, 0.7, -0.3], ["b", "aa", "ccc", "dd"]
     have = (:x, :a, :names, :y, :g, :i)
     k = prepare(plate_cell(_cell_single_elements, :dens; index = :i); have, want = :dens_cell)
     @test [k(x, a, names, y, g, i) for i in 1:4] ≈
-        coalesce.(a[g], x) .* ifelse.(names[g] .== "b", x, 2 .* x) .- y
+        coalesce.(a[g], x) .* (length.(names[g]) .* x) .- y
     k(x, a, names, y, g, 1)
     @test (@allocated k(x, a, names, y, g, 1)) <= 32
 end

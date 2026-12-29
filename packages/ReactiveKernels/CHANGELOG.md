@@ -25,7 +25,7 @@ are recorded in the git history only.
 ## 0.2.434
 
 - **Fixed, error and wrong value:** a cell or partition query that reads one row of a dotted call over
-  array cells applied the call to each entry of that row's array instead of to the array. With
+  array or tuple cells applied the call to each entry of that row's cell instead of to the cell. With
   `pred = plate(x, t) do xi, ti; xi .* ti end` and `loc = sum.(pred)`, a plate over `loc` read at one
   row stopped with `internal: a plate of one cell by construction has axes (Base.OneTo(3),)`, and one
   that reads `loc[i]` used the first entry's value. The same happened for a gather inside the call

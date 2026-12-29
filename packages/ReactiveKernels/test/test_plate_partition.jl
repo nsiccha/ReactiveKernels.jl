@@ -297,12 +297,10 @@ end
             @test [k(u, s) for s in 1:4] ≈ [reference(u, s) for s in 1:4]
             spec = plate_partition(_pp_summed_cells, :dens; by = :subject, index = :label,
                 single, plan = :plan)
-            planner = partition_plan_kernel(spec; have = (have..., :plan),
-                want = :partition_total, bound)
             planned = prepare(spec; have = (have..., :plan), want = :partition_total, bound,
                 exemplars = (u, 1, nothing))
             for s in 1:4
-                plan = planner(u, s, nothing)
+                plan = partition_plan(planned, u, s, nothing)
                 @test planned(u, s, plan) ≈ reference(u, s)
                 gradient = similar(u)
                 ad = prepare_ad(planned, backend, u, s, plan; active = :u)
