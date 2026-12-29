@@ -673,10 +673,11 @@ end
         slot::Base.RefValue, bc::Base.Broadcast.Broadcasted)
     cache = slot[]
     instantiated = Base.Broadcast.instantiate(bc)
-    if cache isa AbstractArray &&
-       Base.axes(cache) == Base.axes(instantiated) &&
-       Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
-       eltype(cache) && !_broadcast_reads_whole(cache, instantiated)
+    same_axes = cache isa AbstractArray && Base.axes(cache) == Base.axes(instantiated)
+    same_type = same_axes &&
+        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) === eltype(cache)
+    reads_whole = same_type && _broadcast_reads_whole(cache, instantiated)
+    if same_type && !reads_whole
         # Index both sides with the `Broadcasted`'s own indices (the plate
         # loop's shape): a linear `Int` over `eachindex(cache)` is rejected
         # for N-D `Broadcasted` getindex on Julia 1.10, while the
@@ -695,9 +696,60 @@ end
         _ad_na_shares_operand(cache, instantiated.args) ||
             return _ad_na_indexed_fill!(cache, instantiated)
     end
-    # Read-only slot (`_ad_na_cache_driver`): another shape's result is not kept.
+    # Read-only slot (`_ad_na_cache_driver`). Stop only at the allocating
+    # arm. Even a numerically correct derivative has overwritten a Float32
+    # buffer with a Float64 product when the axes agreed.
+    if EnzymeCore.within_autodiff() && _AD_NEW_ARRAY_LOST[]
+        reason = !(cache isa AbstractArray) ? :absent : !same_axes ? :axes :
+                 !same_type ? :eltype : reads_whole ? :whole : :shared
+        _ad_refuse_new_array(cache, instantiated, reason)
+    end
     return Base.@noinline Base.Broadcast.materialize(bc)
 end
+
+# Set by the Enzyme extension at load time. An affected derivative can lose
+# the allocating arm above and fill the stored array even when it cannot
+# serve. See benchmark/repro_enzyme_new_or_filled_array.jl (Enzyme alone).
+const _AD_NEW_ARRAY_LOST = Ref(false)
+
+"""
+    ReactiveKernels.NewArrayGradientError(stored, needed, reason)
+
+On Julia 1.12 a broadcast in an Enzyme derivative needs a new array, and
+Enzyme does not report the repair `noinline_replaced_calls`. The stored
+size is `nothing` for an absent array (`:absent`). Otherwise the reason is
+different axes (`:axes`), a different element type (`:eltype`), a read
+of the whole array (`:whole`), or shared storage (`:shared`).
+"""
+struct NewArrayGradientError{S<:Union{Tuple,Nothing},N<:Tuple} <: Exception
+    stored::S
+    needed::N
+    reason::Symbol
+end
+function Base.showerror(io::IO, e::NewArrayGradientError)
+    print(io, "NewArrayGradientError: a broadcast in this derivative needs a new array of size ",
+          e.needed, ". ")
+    if e.stored === nothing
+        print(io, "The step has no stored array. ")
+    else
+        print(io, "The stored array has size ", e.stored, ". ")
+    end
+    if e.reason === :axes
+        print(io, "Its axes differ from the result's. ")
+    elseif e.reason === :eltype
+        print(io, "The result has a different element type from the stored array. ")
+    elseif e.reason === :whole
+        print(io, "An operand reads the stored array as a whole. ")
+    elseif e.reason === :shared
+        print(io, "Another operand shares the stored array's memory. ")
+    end
+    print(io, "On Julia 1.12 the loaded Enzyme does not report the repair ",
+          "`noinline_replaced_calls`. Without it the derivative can silently give a ",
+          "wrong result, overwrite a buffer or write past its end.")
+end
+@noinline _ad_refuse_new_array(cache, ready, reason) =
+    throw(NewArrayGradientError(cache isa AbstractArray ? size(cache) : nothing,
+                                length.(Base.axes(ready)), reason))
 
 # Whether an operand other than the destination itself shares its memory. In
 # `v = view(v, n:-1:1) .+ 1` inside a loop, `v` is the array that the pass before
@@ -2260,10 +2312,10 @@ end
 # leaves its steps, and `_ad_na_walk` already gives those their allocating
 # call, or a zero-capacity buffer the driver does not keep. Every step it did
 # reach holds a result of the exemplars, and a step that threw stored nothing.
-# Values and gradients are therefore those of a full seeding; only the
-# unreached steps' buffer reuse is lost, and the warning names the error and
-# that cost. What only the value needs is not evaluated, so a throw there costs
-# nothing and does not warn. An interrupt is not the program's error: it is rethrown.
+# Unreached steps may allocate on later calls. Where Enzyme can lose the
+# allocating broadcast, the derivative stops there instead. What only the
+# value needs is not evaluated, so a throw there does not warn.
+# An interrupt is not the program's error: it is rethrown.
 # Returns what the program threw, as `Some(error)`, or `nothing`.
 Base.@nospecializeinfer function _ad_na_seed!(@nospecialize(kernel::NonAllocatingKernel),
                                               @nospecialize(exemplars::Tuple), record = nothing)
@@ -2272,12 +2324,15 @@ Base.@nospecializeinfer function _ad_na_seed!(@nospecialize(kernel::NonAllocatin
         return nothing
     catch err
         err isa InterruptException && rethrow()
+        cost = _AD_NEW_ARRAY_LOST[] ?
+            "The loaded Enzyme does not report the repair `noinline_replaced_calls`. " *
+            "An Enzyme derivative stops with a `NewArrayGradientError` if a broadcast " *
+            "needs a new array instead of filling its buffer." :
+            "Operations that evaluation did not reach may allocate on each gradient call."
         @warn "Non-allocating AD preparation evaluates the program once at " *
               "the exemplar to give its operations reusable buffers, and the " *
-              "program threw there. The preparation continues: the operations " *
-              "that evaluation did not reach allocate on every gradient call, " *
-              "with unchanged values and gradients. Prepare at a point where " *
-              "the program evaluates for their buffers to be reused." exception = _ad_exemplar_exception(err, catch_backtrace())
+              "program threw there. The preparation continues. " * cost *
+              " Prepare at a point where the program evaluates for its buffers to be reused." exception = _ad_exemplar_exception(err, catch_backtrace())
         return Some{Any}(err)
     end
 end
@@ -4205,10 +4260,20 @@ excludes a branch it does not take. The exemplar
 must allow evaluation when retaining outputs, to establish their types.
 Otherwise, if one of these operations throws there
 (an ODE that does not integrate at the exemplar, a domain error), preparation
-warns, naming the error, and continues: the operations that call did not
-reach allocate on every gradient call, as an untaken branch's do, and values
-and gradients are unchanged. For every buffer to be reused, prepare at a point
-where the program evaluates. An `InterruptException` is rethrown.
+warns, naming the error, and continues. Operations that call did not reach
+may allocate on every gradient call, as an untaken branch's do. Prepare at
+a point where the program evaluates. An `InterruptException` is rethrown.
+
+On Julia 1.12, if Enzyme does not report the repair `noinline_replaced_calls`,
+an Enzyme derivative throws `ReactiveKernels.NewArrayGradientError` when a
+broadcast needs a new array. Its buffer may be missing, have different
+axes or a different element type, be read as a whole or share storage
+with another operand. Without the repair the derivative can silently give
+a wrong answer, overwrite a buffer or write past its end.
+This applies in both forward and reverse mode, even for a shorter
+result. It can also happen at unchanged lengths when the call takes a
+different branch or a loop reads the array it would fill. A refused call
+does not renew the buffers. The kernel itself can still make a new array.
 
 Result types must be stable across calls. A step whose result type changes
 after preparation fails loudly. A materialized plate or scan that fills a

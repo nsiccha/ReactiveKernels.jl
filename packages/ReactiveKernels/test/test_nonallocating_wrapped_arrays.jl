@@ -4,6 +4,7 @@ module NonallocatingWrappedArrayTests
 # can be an array of the caller. Neither is a buffer that a later step may fill.
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, LinearAlgebra, Test
 import Enzyme
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 const REV = AutoEnzyme(; mode = Enzyme.Reverse)
 
 struct Reversed{T,V<:AbstractVector{T}} <: AbstractVector{T}
@@ -144,9 +145,7 @@ end
 # Enzyme 0.13.233 and 0.13.234 give a wrong value and gradient on Julia 1.12, also without
 # ReactiveKernels: they lose the pass that makes a new array. The repair on Enzyme's `dogfood`
 # line is `noinline_replaced_calls`.
-const WRONG_IN_ENZYME = VERSION.major == 1 && VERSION.minor == 12 && pkgversion(Enzyme) in (v"0.13.233", v"0.13.234") &&
-    !(isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:noinline_replaced_calls))
-const WRONG_THERE = (turned_loss, viewed_loss, gathered_loss, transposed_loss)
+const REQUIRES_NEW_ARRAY = (turned_loss, viewed_loss, gathered_loss, transposed_loss)
 @testset "the gradient of a loop that reads its array in another order: $(name)" for (name, spec, p, once) in (
         ("an array type of the user", turned_loss, [1, 2, 3], reverse), ("a view", viewed_loss, [1, 2, 3], reverse),
         ("a gather", gathered_loss, [2, 3, 1], x -> x[[2, 3, 1]]), ("a whole array in each cell", captured_loss, [1, 2, 3], reverse),
@@ -156,12 +155,25 @@ const WRONG_THERE = (turned_loss, viewed_loss, gathered_loss, transposed_loss)
     # What `x` gets back for `w`: the same way, three or two times round.
     back(w, n) = after(w, spec === gathered_loss ? 2n : n)
     program = prepare_nonallocating(prepare(spec; want = :total), x, w, 2, p)
+    reason = spec in (turned_loss, gathered_loss) ? :whole : :shared
+    if (NEW_ARRAY_REFUSED || NEW_ARRAY_REPAIRED) && spec in REQUIRES_NEW_ARRAY
+        for n in (2, 3)
+            reference = (sum(w .* (after(x, n) .+ n)), back(w, n))
+            fresh = prepare_nonallocating(prepare(spec; want = :total), x, w, 2, p)
+            check_new_array_pushforward(fresh, :x, (x, w, 2, p), (x, w, n, p),
+                                        reference, size(x), size(x), reason)
+        end
+    end
     for (active, slope) in ((:x, n -> back(w, n)), (:w, n -> after(x, n) .+ n))
         ad, gradient = prepare_ad(program, REV, x, w, 2, p; active), zero(x)
         for n in (2, 1, 3, 4, 2)
-            value, = ad_value_and_gradient!(ad, gradient, x, w, n, p)
-            known = WRONG_IN_ENZYME && active === :x && n > 1 && spec in WRONG_THERE
-            @test value ≈ sum(w .* (after(x, n) .+ n)) && gradient ≈ slope(n) broken = known
+            if NEW_ARRAY_REFUSED && active === :x && n > 1 && spec in REQUIRES_NEW_ARRAY
+                check_new_array_refusal(() -> ad_value_and_gradient!(ad, gradient, x, w, n, p),
+                                        size(x), size(x), reason)
+            else
+                value, = ad_value_and_gradient!(ad, gradient, x, w, n, p)
+                @test value ≈ sum(w .* (after(x, n) .+ n)) && gradient ≈ slope(n)
+            end
         end
     end
 end

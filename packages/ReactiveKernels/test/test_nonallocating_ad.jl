@@ -10,6 +10,7 @@ import Enzyme
 using Test
 
 include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 
 # Ordinary reverse mode, with no function annotation: bound and folded values
 # reach the differentiated program as hidden `Constant` operands, so the
@@ -2372,7 +2373,9 @@ naad_fill_score(slot, u, x, f::F) where {F} =
         gradient() = (Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(naad_fill_score),
             Enzyme.Active, Enzyme.Duplicated(Ref(zeros(n)), Ref(zeros(n))),
             Enzyme.Duplicated([u0], du), Enzyme.Const(x), Enzyme.Const(f)); du[1])
-        if repaired || n == length(x)
+        if NEW_ARRAY_REFUSED && n != length(x)
+            @test_throws ReactiveKernels.NewArrayGradientError gradient()
+        elseif repaired || n == length(x)
             @test gradient() ≈ 2sum(f.(u0, x))
         else
             @test_broken gradient() ≈ 2sum(f.(u0, x))

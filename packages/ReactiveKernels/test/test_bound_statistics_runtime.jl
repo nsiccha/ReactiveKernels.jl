@@ -3,6 +3,7 @@
 module BoundStatisticsRuntimeTests
 using ReactiveKernels, Enzyme, DifferentiationInterface, MutatingFunctions, Test, LinearAlgebra
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+include(joinpath(@__DIR__, "fixtures", "enzyme_new_lengths.jl"))
 const RK = ReactiveKernels
 const backend = AutoEnzyme(; mode = Enzyme.Reverse)
 
@@ -305,15 +306,53 @@ end
         prepare_ad(k, backend, x, weights, valid; active = :x)
     end
     @test allequal(typeof.(prepared))
-    for ad in prepared, n in (0, 3, 7), valid in (false, true)
+    for (seeded, ad) in zip((false, true), prepared), n in (0, 3, 7), valid in (false, true)
         x = fill(valid ? 0.5 : -0.5, n)
         weights = collect(1.0:n)
         original = deepcopy((x, weights))
         g = similar(x)
-        value, _ = ad_value_and_gradient!(ad, g, x, weights, valid)
-        @test value ≈ (valid ? sum(weights .* log.(x)) : sum(abs2, x))
-        @test g ≈ (valid ? weights ./ x : 2 .* x)
+        # Only the log arm uses this buffer. Call four switches arms
+        # at length three. Call eight needs an empty result but still
+        # has the three entries from preparation.
+        stored = seeded ? 3 : 0
+        if NEW_ARRAY_REFUSED && valid && n != stored
+            err = check_new_array_refusal(() -> ad_value_and_gradient!(ad, g, x, weights, valid),
+                                          (stored,), (n,))
+            if n in (0, 3) && err isa RK.NewArrayGradientError
+                println("conditional_storage, seeded=$seeded, length=$n, ", sprint(showerror, err))
+            end
+        else
+            value, _ = ad_value_and_gradient!(ad, g, x, weights, valid)
+            @test value ≈ (valid ? sum(weights .* log.(x)) : sum(abs2, x))
+            @test g ≈ (valid ? weights ./ x : 2 .* x)
+        end
         @test (x, weights) == original
+    end
+end
+
+# These are independent first calls. The preceding test also exercises a
+# sequence in which an earlier call can affect the stored arrays.
+@testset "first call of the log arm, seeded=$seeded, length=$n" for (seeded, n) in
+        ((false, 3), (false, 7), (true, 0), (true, 7))
+    from = (fill(seeded ? 0.5 : -0.5, 3), [1.0, 2.0, 3.0], seeded)
+    k = prepare_nonallocating(prepare(conditional_storage), from...)
+    ad = prepare_ad(k, backend, from...; active = :x)
+    x, w = fill(0.5, n), collect(1.0:n)
+    g = fill(NaN, n)
+    if NEW_ARRAY_REFUSED
+        check_new_array_refusal(() -> ad_value_and_gradient!(ad, g, x, w, true),
+                                (seeded ? 3 : 0,), (n,))
+        ad = prepare_ad(k, backend, x, w, true; active = :x)
+    end
+    if NEW_ARRAY_REFUSED || NEW_ARRAY_REPAIRED
+        value, = ad_value_and_gradient!(ad, g, x, w, true)
+        @test value ≈ sum(w .* log.(x))
+        @test g ≈ w ./ x
+        # Preparing the successful reverse control above fills the log
+        # buffer in k. Start forward mode from its own original preparation.
+        fresh = prepare_nonallocating(prepare(conditional_storage), from...)
+        check_new_array_pushforward(fresh, :x, from, (x, w, true), (sum(w .* log.(x)), w ./ x),
+                                    (seeded ? 3 : 0,), (n,))
     end
 end
 
