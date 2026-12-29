@@ -1766,7 +1766,7 @@ end
     @test STEP_CALLS[] == 1
     # The value and both slopes are in the range, and `sum(y) * c`, the adjoint of `b * b`, is not.
     @test slopes(prepare(steps_times_twice; simplify = false), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
-    @test_broken slopes(prepare(steps_times_twice), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
+    @test slopes(prepare(steps_times_twice), [4.0], [0.0], p(-20), p(1022)) === (p(1005), p(-38))
 end
 
 # A power that overflows is not used. Its slope is infinite, and what is discarded has a zero adjoint.

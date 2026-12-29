@@ -1156,8 +1156,8 @@ end
 # Statements that compute the factor `c` as `name` and clear `fast` unless it can be used. What is
 # computed and then discarded is still differentiated, with a zero adjoint, and zero times an
 # infinite slope is NaN: the slope of `r^2` is `2r`, that of `inv(b)` is `inv(b)^2`. So the steps are
-# computed twice: once to decide, which nothing differentiates, and then from values that are 1 where
-# the factor cannot be used (`_plate_safe_operand`). A call of the author's is evaluated once.
+# computed twice: once to decide, which nothing differentiates (`_plate_tried`), and then from values that are 1
+# where the factor cannot be used (`_plate_safe_operand`). A call of the author's is evaluated once.
 function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
     statements = Pair{Symbol,Any}[]
     value = _spf_factor_steps!(statements, Pair{Any,Symbol}[], c, prefix)
@@ -1187,15 +1187,16 @@ function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
     end
     # A sign or a size has no name of its own and stands around the name of a step.
     trying(a) = a isa Symbol ? get(tried, a, a) : known(a) ? through(trying, a) : a
+    try_call(x) = Expr(:call, GlobalRef(@__MODULE__, :_plate_tried), through(trying, x).args...)
     using_(a) = a isa Symbol ? used[a] : known(a) ? keeping(a) : safe(a)
     decided = if known(value)
-        usable(:_plate_factor_usable, through(trying, value))
+        usable(:_plate_factor_usable, try_call(value))
     else
         push!(calls, Expr(:(=), name, value))
         usable(:_plate_factor_usable, name)
     end
     for (step, computed) in reverse(statements)
-        decided = Expr(:block, (known(computed) ? (Expr(:(=), tried[step], through(trying, computed)),) : ())...,
+        decided = Expr(:block, (known(computed) ? (Expr(:(=), tried[step], try_call(computed)),) : ())...,
                        usable(:_plate_step_usable, trying(step)), Expr(:if, fast, decided))
     end
     for (step, computed) in statements
@@ -1441,6 +1442,10 @@ end
 # A step on the way to a factor. An array is one only in a product that the cell has as written.
 @inline _plate_step_usable(c::AbstractFloat) = _plate_factor_usable(c)
 @inline _plate_step_usable(c) = !(c isa Number) || isfinite(c)
+# `f(args...)`, which decides whether a factor is used. Enzyme leaves it alone: as an ordinary call LLVM makes
+# one value of it and of the same call that is used, whose slope is then computed here too, where it is infinite.
+@inline _plate_tried(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+EnzymeCore.EnzymeRules.inactive(::typeof(_plate_tried), args...) = nothing
 # A value that a factor is computed from: 1 where the factor is not used.
 @inline _plate_safe_operand(usable::Bool, x::AbstractFloat) = ifelse(usable, x, one(x))
 @inline _plate_safe_operand(usable::Bool, x) = x
