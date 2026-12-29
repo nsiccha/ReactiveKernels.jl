@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.23
+
+- `cpp_source` exports a plate cell that finds the entries it reads of another
+  plate's array with a function of the module, as `values[coord(a, r, j)]`. It
+  refused with "no translation for the rows of". The code computes the whole
+  array, as it does where `coord` is passed in `bindings`, so an entry that throws,
+  such as the `log` of a negative number, does so also where the cell does not read
+  it. The native cell computes only the entries it reads. Requires
+  ReactiveKernels 0.2.445.
+
 ## 0.1.22
 
 - `cpp_source` translates `sum` and `prod` with `init` over an array,
