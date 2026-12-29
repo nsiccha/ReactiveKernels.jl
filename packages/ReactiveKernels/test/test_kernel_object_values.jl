@@ -3,9 +3,22 @@ module KernelObjectValuesTests
 using ReactiveKernels, ReactiveKernelsCpp, Test, Libdl
 using ReactiveKernels: cpp_source
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: lognormal, gamma, weibull, normal
-import Distributions, Enzyme
+import Distributions, Enzyme, MutatingFunctions
+using DifferentiationInterface: AutoEnzyme
 
 isdefined(@__MODULE__, :rk_jax_available) || include("../../ReactiveKernelsJAX/test/jax_python.jl")
+
+# A law built in a function, and in the cells of a plate over the columns of a matrix.
+law_in_a_function(a, b, x) = normal(a, b).logpdf(x)
+law_with_dots(a, b, x) = sum(normal(a, b).logpdf.(x))
+law_many_times(a, b, x) = (t = 0.0; for v in x; t += normal(a, b).logpdf(v); end; t)
+law_bytes(a, b, x) = @allocated law_many_times(a, b, x)
+@kernel law_of_columns(q::Vector{Float64}, X::Matrix{Float64}, y::Vector{Int}) = begin
+    A = X .* q[1]
+    lp::Float64 = sum(plate(eachcol(A), y) do column, k
+        sum(normal(q[2] * k, 1.5).logpdf.(column))
+    end)
+end
 
 # A distribution law passed to a function as a value (snag
 # `rkppl-keyword-di-acd8dcb2`, decision `1h2jmlk`): BayesianRegressionModels'
@@ -94,6 +107,29 @@ const CASES = (
 
     for (kernel, expected, params, _) in CASES, n in (1, 6)
         @test prepare(kernel; want = :total)(params..., n) ≈ expected(params..., n)
+    end
+end
+
+@testset "a law built from values has a known type" begin
+    x = [0.5, 1.0, 4.0]
+    law = Distributions.Normal(0.5, 2.0)
+    @test @inferred(law_in_a_function(0.5, 2.0, 1.0)) ≈ Distributions.logpdf(law, 1.0)
+    @test @inferred(law_with_dots(0.5, 2.0, x)) ≈ sum(Distributions.logpdf.(law, x))
+    @test law_with_dots(0.5, 2.0, Float64[]) === 0.0
+    @test @inferred(law_many_times(0.5, 2.0, x)) ≈ sum(Distributions.logpdf.(law, x))
+    @test iszero(law_bytes(0.5, 2.0, x)) || iszero(law_bytes(0.5, 2.0, x))
+    f = @test_logs min_level = Base.CoreLogging.Warn prepare(extract(law_of_columns; want = :lp))
+    g = ad_value_and_gradient_kernel(law_of_columns, AutoEnzyme(); active = :q, want = :lp)
+    q = [0.3, -0.4]
+    for (rows, columns) in ((5, 4), (3, 0), (2, 1), (70, 3))
+        X = Float64[sin(i + 2j) for i in 1:rows, j in 1:columns]
+        y = Int[1 + j % rows for j in 1:columns]
+        right(q) = sum(Float64[sum(Distributions.logpdf.(Distributions.Normal(q[2] * y[j], 1.5), q[1] .* X[:, j])) for j in 1:columns])
+        @test f(q, X, y) ≈ right(q)
+        value, slope = g(q, X, y)
+        h = 1e-5
+        @test value ≈ right(q)
+        @test slope ≈ [(right(q .+ h .* e) - right(q .- h .* e)) / 2h for e in ([1, 0], [0, 1])] rtol = 1e-7
     end
 end
 

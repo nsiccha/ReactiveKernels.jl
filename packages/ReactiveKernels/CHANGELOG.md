@@ -22,12 +22,46 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.441
+## 0.2.444
 
 - **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes
   Julia 1.12 and later print "Detected access to binding `….#_RuntimeGeneratedFunctions_cache` in a
   world prior to its definition world". A later Julia version would refuse that access. Values and
   prepared programs are the same.
+
+## 0.2.443
+
+- **Faster, and with a known type:** a law built from values inside a function or a plate cell, as in
+  `score(y, m, s) = normal(m, s).logpdf(y)` or `sum(normal(m, s).logpdf.(column))`. Julia did not know
+  the type of `normal(m, s).logpdf`, so every call was dispatched at run time and allocated, a plate
+  over such cells kept them in an array, and a sum over no observations threw, as in
+  `sum(normal(m, s).logpdf.(y))` for an empty `y`. It is 0 now. The core no longer warns there.
+
+## 0.2.442
+
+- **`sum(f, dots)` in a plate cell makes no array with `prepare_nonallocating`.**
+  A cell like `sum(abs2, r .- m)` made an array for `r .- m` in every cell and
+  every call. It now writes the entries into one array that all cells share, as
+  `sum(abs2.(r .- m))` did before. The last digit of such a sum can change. This
+  holds for a named `f`, also one that the kernel takes as an argument (48 bytes a
+  call are left on Julia 1.12), and entries of type `Float64` or `Float32`. These still
+  make their array: a function written in place, `sum(x -> x > 0, r .- m)`, a
+  dotted expression with a written power, `sum(abs, (r .- m) .^ 2)`, an
+  `f` for which the author wrote their own `sum` or `mapreduce`, an `f` of no
+  known type when the kernel is prepared, such as a global that is not `const`,
+  a call with a keyword, a sum inside a branch of the cell, and every cell with
+  `prepare`. The gradient of such a cell makes fewer arrays than before, not
+  none. On Julia 1.12, under `--check-bounds=yes`, it takes up to about twice the
+  memory it took before.
+
+## 0.2.441
+
+- **Fixed: building models in several tasks at once could end the process** with
+  `attempt to switch to exited task`, or leave a call inferred as `Any`.
+  Julia asks a generated function for its code while it infers a call, and may not wait for a lock
+  there. The code for a compiled kernel body, and for an endpoint of an object such as `d.logpdf`,
+  each needed locks that another task could hold at that moment. They no longer wait for one.
+  No call changes for you, and results are the same.
 
 ## 0.2.440
 

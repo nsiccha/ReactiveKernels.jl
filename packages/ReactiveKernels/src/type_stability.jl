@@ -334,7 +334,9 @@ const _CLEAN_VALUE_WALKS = Dict{UInt,Vector{Tuple{WeakRef,Set{Any}}}}()
 const _CLEAN_VALUE_WALKS_LOCK = ReentrantLock()
 const _CLEAN_VALUE_WALKS_ADDED = Ref(0)
 
+# A generator (`_in_generator`) may not wait for this table's lock and walks each time.
 Base.@nospecializeinfer function _clean_walk_key(@nospecialize(kernel), argument_types)
+    _in_generator() && return nothing, nothing
     program = hasfield(typeof(kernel), :ast) ? getfield(kernel, :ast) : nothing
     program isa Expr || return nothing, nothing
     program, (typeof(kernel), Tuple(argument_types), Base.get_world_counter())
@@ -575,7 +577,7 @@ _type_stability_preference_cache(::Val{:unbound_names}) = _TYPE_STABILITY_PREFER
 function _type_stability_preference(setting::Val{S}) where {S}
     _cached_preference(_type_stability_preference_cache(setting)) do
         choices = string.(_type_stability_choices(setting))
-        value = Preferences.load_preference(_PREFERENCE_UUID, string(S), first(choices))
+        value = _load_preference(string(S), first(choices))
         value in choices || throw(ArgumentError(
             "the ReactiveKernels preference `$S` must be one of " *
             "$(join(repr.(choices), ", ")); got $(repr(value))"))
@@ -624,7 +626,7 @@ _with_type_stability_setting(f, setting::Val, value) =
 
 # Julia's own modules: Base, Core and the standard libraries.
 function _julia_own_module(m::Module)
-    root = Base.moduleroot(m)
+    root = _module_root(m)
     (root === Base || root === Core) && return true
     path = pathof(root)
     path !== nothing && startswith(path, Sys.STDLIB)
@@ -666,7 +668,7 @@ function _rk_repository_package(id::Base.PkgId)
     uuid in _RK_PACKAGE_UUIDS ||
         any(package -> Base.uuid5(package, id.name) == uuid, _RK_PACKAGE_UUIDS)
 end
-_rk_repository_module(m::Module) = _rk_repository_package(Base.PkgId(Base.moduleroot(m)))
+_rk_repository_module(m::Module) = _rk_repository_package(Base.PkgId(_module_root(m)))
 
 # `_rk_repository_module` is RK's one test of "RK's own": the `:rk` audit
 # recurses into exactly these packages, and `jax_source` names their helpers
