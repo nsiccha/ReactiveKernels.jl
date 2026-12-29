@@ -47,7 +47,7 @@ are recorded in the git history only.
 - `ReactiveKernels.Emission` exports `written_comparisons(ex)` for code generators.
   It writes a chain that has a dotted comparison as Julia runs it: `a .< b .< c` is
   `(a .< b) .& (b .< c)`, with an operand in the middle computed once.
-  ReactiveKernelsCpp 0.1.21, ReactiveKernelsJAX 0.1.19, ReactiveKernelsDerivatives
+  ReactiveKernelsCpp 0.1.25, ReactiveKernelsJAX 0.1.22, ReactiveKernelsDerivatives
   0.1.12 and ReactiveKernelsFlatPPL 0.1.25 use it. Native kernels and `js_source`
   already ran these chains and do not change.
 
