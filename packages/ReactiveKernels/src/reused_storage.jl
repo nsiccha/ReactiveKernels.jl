@@ -164,13 +164,15 @@ _dotted_name(ex::Expr) = (f = _kernel_split_callee_name(ex.args[1]); f isa Symbo
 # unknown type, as `1:n` is, is taken to hold no functions.
 _given_types(@nospecialize(callvalues), @nospecialize(atomic)) =
     Any[(T = valtype(v); T === Any && !(k in atomic) ? Nothing : T) for (k, v) in enumerate(callvalues)]
-# The same for the step of a scan, whose inputs are the carry, the entries, what is shared and the history.
+# The same for the step of a scan, whose inputs are the carry, the entries, what is shared and the history. An
+# entry of unknown type can be a generator. The carry has the type of its start: a function that it holds later
+# comes from another input or from a call.
 function _given_types(op::_AuthoredScanOp, inputs)
     inputs === nothing && return nothing
     atomic = typeof(op).parameters[2]
     length(inputs) == length(op.kernel.plan.have) || return nothing
     n = length(inputs) - _scan_has_history(op)
-    types = _given_types(inputs, atomic)
+    types = Any[valtype(v) for v in inputs]
     Any[types[1]; [types[k] for k in 2:n if !(k in atomic)]; [types[k] for k in 2:n if k in atomic];
         (_scan_has_history(op) ? Any[types[end]] : Any[])]
 end

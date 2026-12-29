@@ -1277,8 +1277,8 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
 end
 
 # The program `ast` of a step, where an operand moved ahead of the loop no longer asks for the type of the
-# carry or of an entry, which has no value there. The type that the kernel declares for it answers, as in
-# `_scan_kept_locals`, and else the operand is a copy.
+# carry or of an entry, which has no value there. The type that the kernel declares for the entries answers, and
+# else the operand is a copy: a later carry can hold a function that the first one does not.
 _asks_beside(ex) = Meta.isexpr(ex, :call) && ex.args[1] == GlobalRef(@__MODULE__, :_owned_copy_beside)
 function _scan_moved_operands(op::_AuthoredScanOp, ast::Expr, moved, given)
     _any_of(_rw_is_operand_name, moved) || return ast
@@ -1287,7 +1287,9 @@ function _scan_moved_operands(op::_AuthoredScanOp, ast::Expr, moved, given)
     there = union!(Set{Symbol}(moved), (params[i] for i in _scan_shared_parameters(op)))
     types = _given_types(op, given)
     data = Set{Symbol}()
-    types === nothing || foreach(((name, T),) -> T === Any || _may_call_others(T) || push!(data, name), _zip(params, types))
+    types === nothing || foreach(2:length(params)) do k
+        types[k] === Any || _may_call_others(types[k]) || push!(data, params[k])
+    end
     function answered(s)
         Meta.isexpr(s, :(=), 2) && _symbol_in(s.args[1], moved) && _rw_is_operand_name(s.args[1]) &&
             _asks_beside(s.args[2]) || return s
