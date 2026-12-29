@@ -314,6 +314,33 @@ end
     @test something(RK._pr_known_value(:(Core.getfield(record, :other)), ctx)) === cos
 end
 
+@testset "a scalar softplus helper calls a function in a module" begin
+    # Exercise the scalar methods even on hosts that prepare a vector loop.
+    le = RK.LogExpFunctions
+    for (helper, operand, value, slope) in (
+            (:_rk_log1p_of, GlobalRef(Base, :exp), log1pexp, le.logistic),
+            (:_rk_log_of, GlobalRef(le, :logistic), le.loglogistic, x -> le.logistic(-x)))
+        expression = Expr(:call, GlobalRef(RK, helper), operand, :x)
+        sweep = RK._pr_scalar_reverse(expression, [:x], @__MODULE__; seed = :seed)
+        result = Expr(:tuple, sweep.result, sweep.bars[:x])
+        f = RK.compile(Expr(:function, Expr(:tuple, :x, :seed),
+            Expr(:block, sweep.forward..., sweep.reverse..., result)))
+        for x in (-7.5, 0.0, 3.0), seed in (1.0, -1.3)
+            v, dx = f(x, seed)
+            @test v ≈ value(x)
+            @test dx ≈ seed * slope(x)
+        end
+    end
+
+    ref = GlobalRef(RK, :LogExpFunctions)
+    ssa = Dict{Int,Any}(1 => ref, 2 => GlobalRef(Base, :exp))
+    member(x, field) = RK._pr_module_member(Expr(:call, GlobalRef(Base, :getproperty), x, field), ssa)
+    @test member(ref, QuoteNode(:log1pexp)) == GlobalRef(le, :log1pexp)
+    @test member(Core.SSAValue(1), QuoteNode(:log1pexp)) == GlobalRef(le, :log1pexp)
+    @test member(Core.SSAValue(2), QuoteNode(:log1pexp)) === nothing
+    @test member(Core.SSAValue(1), :field) === nothing
+end
+
 @testset "a stable helper expands into the method its literal operands select" begin
     # The copy of a plate whose cells compute their own reciprocal passes the
     # scale `nothing` (`_rw_versioned_loop`); the copy that reads it passes a

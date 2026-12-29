@@ -254,6 +254,19 @@ function _pr_flatten!(stmts::Vector{Any}, ex, ctx::_PRCtx)
     _pr_fail("unsupported expression `$(sprint(show, ex))`")
 end
 
+# Julia can lower M.f with M as a global reference or with a separate
+# statement that reads M. Follow that statement only for a module. An
+# object's getproperty is still a call, even if its field is a function.
+function _pr_module_member(call, ssa)
+    length(call.args) == 3 && call.args[1] == GlobalRef(Base, :getproperty) || return nothing
+    receiver, field = call.args[2], call.args[3]
+    field isa QuoteNode && field.value isa Symbol || return nothing
+    receiver isa Core.SSAValue && (receiver = ssa[receiver.id])
+    receiver isa GlobalRef && isdefined(receiver.mod, receiver.name) || return nothing
+    owner = getglobal(receiver.mod, receiver.name)
+    owner isa Module ? GlobalRef(owner, field.value) : nothing
+end
+
 # A stable-rewrite helper call (`_rk_log_of(_native_exp, u)`, emitted by
 # `src/stable_rewrites.jl`), or the twin a vector loop calls in its place
 # (`_vector_log_of`, `src/vector_cells.jl`), expanded into the body of the
@@ -312,13 +325,12 @@ function _pr_expand_stable_helper(f, argexprs, ctx::_PRCtx)
             push!(block, :($s = $(conv(st.args[2]))))
             slots[st.args[1].id] = s
             ssa[k] = s
-        elseif Meta.isexpr(st, :call, 3) && st.args[1] == GlobalRef(Base, :getproperty) &&
-               st.args[2] isa GlobalRef && st.args[3] isa QuoteNode &&
-               isdefined(st.args[2].mod, st.args[2].name) &&
-               getglobal(st.args[2].mod, st.args[2].name) isa Module
-            # `M.f`, a module member: the reference itself.
-            ssa[k] = GlobalRef(getglobal(st.args[2].mod, st.args[2].name), st.args[3].value)
         elseif Meta.isexpr(st, :call)
+            member = _pr_module_member(st, ssa)
+            if member !== nothing
+                ssa[k] = member
+                continue
+            end
             s = _pr_tmp!(ctx, :rw)
             push!(block, :($s = $(conv(st))))
             ssa[k] = s
