@@ -906,6 +906,9 @@ function _rw_view(ex, ctx::_RwContext, env)
                 inner !== nothing && inner.broadcast ? inner : nothing)
     f = _rw_resolve(callee, @__MODULE__)
     f === nothing && return nothing
+    # A copy holds the values of what it copies (`reused_storage.jl`).
+    (f === _owned_copy || f === _owned_copy_beside) && !isempty(args) &&
+        return _rw_view(_rw_named_value(args[1], env), ctx, env)
     # A materialized or lazy cell array of a broadcast holds its entries as
     # they are (`_cell_array_materialize` of a `Broadcasted` keeps each one).
     # The non-allocating step program materializes a dotted call that needs no

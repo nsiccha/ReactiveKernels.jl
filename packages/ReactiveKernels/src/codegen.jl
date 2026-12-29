@@ -903,7 +903,8 @@ _rewrite_parameter(item, names::Dict{Symbol,Any}, op_offset::Int) =
 
 # With `moved`, a set of the body's own locals, each top-level statement
 # assigning one of them goes to `prefix` instead, renamed alike: the caller
-# runs those once, before the embedded statements (`_authored_scan_step`).
+# runs those once, before the embedded statements (`_authored_scan_step`). `kept` are the
+# locals whose values are kept as copies (`_kept_locals`).
 function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
                               source_ids = nothing, value_ids = nothing,
                               moved = nothing, prefix = nothing, kept = nothing)
@@ -961,19 +962,16 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
             "embedded RK kernel has an early return"))
     for statement in bodyargs[1:(return_index - 1)]
         statement isa LineNumberNode && continue
-        if moved !== nothing && statement isa Expr && statement.head === :(=) &&
-                statement.args[1] isa Symbol && _symbol_in(statement.args[1], moved)
-            keep = kept === nothing ? false : _symbol_get(kept, statement.args[1], false)
-            if keep isa Vector{Any}
-                # An operand that the statement no longer spells is not asked: it gets the copy.
-                read = _kernel_collect_symbols!(Set{Symbol}(), statement.args[2])
-                keep = _all_of(a -> _symbol_in(a, read), keep) ?
-                    Any[_rewrite_embedded(a, names, op_offset) for a in keep] : true
-            end
-            append!(prefix, _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
-        else
-            push!(statements, _rewrite_embedded(statement, names, op_offset))
+        assigned = Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol ? statement.args[1] : nothing
+        keep = kept === nothing || assigned === nothing ? false : _symbol_get(kept, assigned, false)
+        if keep isa Vector{Any}
+            # An operand that the statement no longer spells is not asked: it gets the copy.
+            read = _kernel_collect_symbols!(Set{Symbol}(), statement.args[2])
+            keep = _all_of(a -> _symbol_in(a, read), keep) ?
+                Any[_rewrite_embedded(a, names, op_offset) for a in keep] : true
         end
+        append!(moved !== nothing && assigned !== nothing && _symbol_in(assigned, moved) ? prefix : statements,
+                _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
     end
     returned = _rewrite_embedded(
         bodyargs[return_index].args[1], names, op_offset)
@@ -1274,15 +1272,7 @@ end
 function _scan_kept_locals(op::_AuthoredScanOp, moved)
     isempty(moved) && return nothing
     sp = op.kernel.plan
-    names = _varnames(sp)
-    kept = Dict{Symbol,Union{Bool,Vector{Any}}}()
-    for (i, form) in _reused_recipes(sp)
-        r = sp.recipes[i]
-        name = names[canon_id(sp.graph, only(r.outputs).id)]
-        _symbol_in(name, moved) || continue
-        kept[name] = form isa Bool ? form : Any[names[canon_id(sp.graph, r.inputs[k].id)] for k in form]
-    end
-    kept
+    filter!(entry -> _symbol_in(first(entry), moved), _kept_locals(sp, eachindex(sp.recipes), sp))
 end
 
 # The positions of a scan step's shared parameters among its HAVE ports
@@ -5873,6 +5863,7 @@ Base.@nospecializeinfer function _plate_shared_invariants(
     # every copy of the cells reads it, and none declares it again
     # (`_lower_authored_plate_loop_native!`).
     declared = Set{Symbol}()
+    reused = _reused_recipes(inner)
     for (recipe_index, recipe) in enumerate(inner.recipes)
         output = only(recipe.outputs)
         cid = canon_id(g, output.id)
@@ -5886,9 +5877,11 @@ Base.@nospecializeinfer function _plate_shared_invariants(
             held[cid] = out
             recipe.op isa _BoundConstant ||
                 _declare_typed_output!(statements, output, out, declared)
+            written = length(statements.args)
             _lower_plate_recipe_native!(statements, recipe, args, out,
                 Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), nothing;
                 slot_inlines = _inline_sources_enabled())
+            _keep_last!(statements, written, get(reused, recipe_index, false), args, out)
         end
         cid == last && break
     end
@@ -6323,7 +6316,7 @@ Base.@nospecializeinfer function _plate_nested_native!(
             arguments = Any[_lane_argument(program, last(pair)) for pair in kept]
             append!(region_lanes.lanes, (lane for (_, lane) in lanes if first(lane) in arguments))
         end
-        push!(regions, (; region.indices, ast = program, offset = length(runtime_ops),
+        push!(regions, (; region.indices, kept = _kept_locals(inner, region.indices, q), ast = program, offset = length(runtime_ops),
                         inputs = q.have, outputs = q.want, slot_arguments = arguments,
                         slots = Symbol[slot for slot in arguments if slot isa Symbol]))
         append!(runtime_ops, _table_ops(region_constants, region_callables, region_recipes))
@@ -7229,10 +7222,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     function lower_kept!(block, recipe_index, args, out, operation, looped)
         written = length(block.args)
         lower_recipe!(block, recipe_index, args, out, operation, looped)
-        form = get(reused, recipe_index, false)
-        form !== false && length(block.args) > written && append!(block.args, _kept_statements(
-            pop!(block.args), form isa Bool ? form : Any[args[i] for i in form], out))
-        block
+        _keep_last!(block, written, get(reused, recipe_index, false), args, out)
     end
     function lower_recipe!(block, recipe_index, args, out, operation, looped)
         # `getfield`, not `.`: the cell is `Any`, and a property read would
@@ -7401,7 +7391,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             input, first_cell, false) for input in region.inputs]
         result = gensym(:plate_shared_region)
         append!(block.args, _embedded_statements(region.ast,
-            [args; region.slot_arguments], result, region.offset))
+            [args; region.slot_arguments], result, region.offset; region.kept))
         for (k, output) in enumerate(region.outputs)
             id = canon_id(inner.graph, output.id)
             bound !== nothing && haskey(bound, id) && continue

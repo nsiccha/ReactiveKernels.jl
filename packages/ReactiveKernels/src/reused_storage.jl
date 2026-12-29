@@ -46,10 +46,16 @@ function _asked_inputs(r::Recipe)
     p = _called_plan(r.op)
     p === nothing || return _any_of(_may_call_given, p.recipes) ? asked : empty!(asked)
     r.source isa Expr || return r.source isa Symbol ? empty!(asked) : asked
-    given = _handed_on!(Set{Symbol}(), r.source)
-    isempty(given) && return empty!(asked)
     names = _recipe_source_names(r)
+    given = _given_names(r.source, names)
     filter!(i -> names[i] in given, asked)
+end
+# Those of `names`, which stand for values, that `ex` hands to a function or calls: all of them where
+# it hands on a local of its own, which can be any, as `h` in `let h = g; map(h, xs); end`.
+function _given_names(ex, names::Vector{Symbol})
+    own = _local_symbols!(Set{Symbol}(), ex)
+    given = _handed_on!(Set{Symbol}(), ex, union(own, names))
+    _any_of(n -> n in given, setdiff(own, names)) ? Set{Symbol}(names) : intersect!(given, names)
 end
 _may_call_given(r::Recipe) = _calls_others(r) || !isempty(_asked_inputs(r))
 _called_plan(@nospecialize(op)) = nothing
@@ -60,22 +66,22 @@ _called_plan(op::_AuthoredPlateCellOp) = _called_plan(op.plate)
 # question that the compiler answers, never a wrong value.
 const _CALL_NOTHING = (:+, :-, :*, :/, :\, :^, ://, :%, :!, :&, :|, :(==), :(!=), :(===), :(!==), :<, :<=, :>, :>=, :(:),
     :adjoint, :transpose, Symbol("'"), :getindex, :view, :size, :axes, :length, :eachindex, :reshape, :vec, :hcat, :vcat,
-    :hvcat, :dot, :min, :max, :muladd, :clamp, :ifelse, :zeros, :ones, :fill, :copy, :similar, :zero, :one, :float, :inv,
+    :hvcat, :dot, :min, :max, :muladd, :clamp, :ifelse, :zeros, :ones, :fill, :similar, :zero, :one, :float, :inv,
     :exp, :log, :sqrt, :abs, :abs2, :sin, :cos, :tan, :tanh, :sinh, :cosh, :log1p, :expm1, :sign, :isfinite, :isnan)
-# These call their first of two arguments. The one that they are given alone holds numbers.
-const _REDUCE_ONE = (:sum, :prod, :maximum, :minimum, :any, :all, :count)
-# The names that `ex` hands to a call of another function than those.
-function _handed_on!(names::Set{Symbol}, ex)
+# The names that `ex` hands to a call of another function than those, and the names of values (`own`)
+# that it calls, whatever function of Julia has the same name. `sum(xs)` counts too: `xs` can be a
+# generator, which calls its function.
+function _handed_on!(names::Set{Symbol}, ex, own::Set{Symbol})
     ex isa Expr && !(ex.head in (:quote, :inert)) || return names
     if Meta.isexpr(ex, :call) || _cell_dotted_call(ex)
-        given = ex.head === :call ? view(ex.args, 2:length(ex.args)) : (ex.args[2]::Expr).args
         callee = _kernel_split_callee_name(ex.args[1])
         callee isa Symbol && startswith(String(callee), ".") && (callee = Symbol(String(callee)[2:end]))
-        alone = length(given) == 1 || length(given) == 2 && Meta.isexpr(first(given), :parameters)
-        harmless = _symbol_in(callee, _CALL_NOTHING) || alone && _symbol_in(callee, _REDUCE_ONE)
-        harmless || foreach(a -> _kernel_collect_symbols!(names, a), given)
+        called = _symbol_in(callee, own)
+        called && push!(names, callee)
+        !called && _symbol_in(callee, _CALL_NOTHING) || foreach(a -> _kernel_collect_symbols!(names, a),
+            ex.head === :call ? view(ex.args, 2:length(ex.args)) : (ex.args[2]::Expr).args)
     end
-    foreach(a -> _handed_on!(names, a), ex.args)
+    foreach(a -> _handed_on!(names, a, own), ex.args)
     names
 end
 # `x`, computed from `operands`: a copy if one of them may be a function that writes over it at its
@@ -121,6 +127,26 @@ function _kept_statements(statement, keep::Union{Bool,Vector{Any}}, out = nothin
     kept = keep === true ? _owned_argument(value) :
         Expr(:call, GlobalRef(@__MODULE__, :_owned_copy_beside), value, keep...)
     Any[Expr(:(=), value, statement.args[2]), Expr(:(=), statement.args[1], kept)]
+end
+# The same for the last statement of `block`, `out = value`, where `form` says how the value that a recipe
+# computes from `args` is kept and `block` had `written` statements before it.
+function _keep_last!(block::Expr, written::Int, form, args, out)
+    form === false || length(block.args) <= written || append!(block.args,
+        _kept_statements(pop!(block.args), form isa Bool ? form : Any[args[i] for i in form], out))
+    block
+end
+# The locals of the program of `q` that hold the values of the recipes `indices` of `p` and are kept as
+# copies, with `true` or the names of the operands that decide it.
+function _kept_locals(p::Plan, indices, q::Plan)
+    names = _varnames(q)
+    kept = Dict{Symbol,Union{Bool,Vector{Any}}}()
+    for (i, form) in _reused_recipes(p)
+        i in indices || continue
+        r = p.recipes[i]
+        kept[names[canon_id(q.graph, only(r.outputs).id)]] =
+            form isa Bool ? form : Any[names[canon_id(q.graph, r.inputs[k].id)] for k in form]
+    end
+    kept
 end
 # The operation of `r` with a copy of its value, for preparation, which only runs it.
 _kept_operation(r::Recipe) = (form = _kept_form(r);

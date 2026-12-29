@@ -5,7 +5,7 @@
 - **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
   that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
   the keywords' values, and every other argument before them. The module does the same now.
-  Needs ReactiveKernels 0.2.428.
+  Needs ReactiveKernels 0.2.435.
 - **Fixed:** `prepare_data` computes two kinds of helpers again that 0.1.6 to 0.1.13 refused: one that grows a
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.
@@ -15,7 +15,8 @@
 - **Fixed, wrong value since 0.1.13:** where a branch replaces a number by `pi` or `ℯ` and the result
   meets a `Float32` number, as in `c = 2.0; if x[1] > 0; c = pi; end; c * x[1]`, the module computed in
   `Float64`, and Julia in `Float32`. `jax_source` refuses this again and names the way out,
-  `c = Float32(pi)`. Kernels with `Float64` inputs alone are not affected.
+  `c = Float32(pi)`. No value of a kernel with `Float64` inputs alone was wrong. There, only
+  `fill(c, n)` of such a number is refused again: in Julia it is an array of the constant itself.
 - `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type

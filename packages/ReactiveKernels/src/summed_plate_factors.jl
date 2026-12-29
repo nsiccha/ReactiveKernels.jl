@@ -1175,8 +1175,9 @@ function _spf_factor_admitted(fast::Symbol, name::Symbol, c, prefix)
             step === computed || push!(calls, Expr(:(=), step, computed))
         used[step] = Symbol(step, "_used")
     end
-    trying(a) = a isa Symbol ? get(tried, a, a) : a
-    using_(a) = a isa Symbol ? used[a] : safe(a)
+    # A sign or a size has no name of its own and stands around the name of a step.
+    trying(a) = a isa Symbol ? get(tried, a, a) : known(a) ? through(trying, a) : a
+    using_(a) = a isa Symbol ? used[a] : known(a) ? through(using_, a) : safe(a)
     decided = if known(value)
         usable(:_plate_factor_usable, through(trying, value))
     else

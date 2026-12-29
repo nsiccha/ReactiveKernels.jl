@@ -32,8 +32,11 @@ are recorded in the git history only.
   of a branch, and for a function that is passed to another one, as in `map(f, (w,))` and `w |> f`,
   also where it is no `Function` but an object that can be called, as such a program is, and where
   the kernel is given it as an input or makes it.
-  The kept array is now a copy, made once and not in every pass, and `prepare_nonallocating` reuses it.
-  Nothing changes for a kernel that calls Julia's own functions alone.
+  The kept array is now a copy, made once and not in every pass. `prepare_nonallocating` reuses its
+  storage where the kernel calls the function itself. Where the function comes in as an input and is
+  passed on, as in `map(g, (w,))`, the copy is allocated at every call.
+  Nothing is copied where the kernel calls Julia's own functions with numbers, text and arrays of them. A
+  struct of a package counts as a function, since it can be one.
 - With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
   a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
   (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in

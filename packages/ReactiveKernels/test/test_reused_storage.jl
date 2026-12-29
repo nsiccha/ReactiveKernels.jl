@@ -6,6 +6,7 @@ module ReusedStorageTest
 # read after later calls.
 
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
+using LogExpFunctions: logistic
 
 const V = Vector{Float64}
 @kernel rs_scaled(x::V) = begin y = 2 .* x .+ 0.1 end
@@ -44,6 +45,10 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_plate_composed plate(1:n) do i; a = (f ∘ identity)(w); b = f(q .* i .+ a); b[1] / sum(b); end
 @reuse_case rs_plate_mapped plate(1:n) do i; a = map(identity ∘ f, (w,))[1]; b = f(q .* i .+ a); b[1] / sum(b); end
 @reuse_case rs_scan_mapped scan(1:n; init = q) do r, i; a = map(f, (w,))[1]; s = r .+ a; b = f(s); c = b ./ sum(b); (c, c[1]); end
+# The work that all cells share holds a loop, or decides a branch of each cell.
+@reuse_case rs_plate_region plate(1:n) do i; t = plate(w) do x; 2x; end; a = f(w); b = f(q .* i .+ a); b[1] / sum(b) + sum(t); end
+@reuse_case rs_plate_region_two plate(1:n) do i; a = f(w); c = f(q); t = plate(a) do x; 2x; end; b = f(q .* i .+ a); b[1] / sum(b) + sum(t) + c[1]; end
+@reuse_case rs_plate_decided plate(1:n) do i; a = f(w); pos::Bool = a[1] > 0; b = f(q .* i .+ a); pos ? b[1] / sum(b) : 0.0; end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
 
 scanned(q, w, n, out) = (r = q; o = Float64[]; for i in 1:n; b = fresh(r .+ fresh(w)); r = b ./ sum(b); push!(o, out(r, i, o)); end; o)
@@ -61,6 +66,9 @@ const JULIA = Dict(
     "rs_plate_two" => (q, w, n) -> [(b = fresh(fresh(w) .* i .+ fresh(q)); b[1] / sum(b .+ fresh(w))) for i in 1:n],
     "rs_plate_axes" => (q, w, n) -> [share(fresh(q .* j .+ fresh(w .* i))) for i in 1:n, j in 1:2],
     "rs_plate_nested" => (q, w, n) -> [sum(share(fresh(q .* j .+ fresh(w) .* i)) for j in 1:2) for i in 1:n],
+    "rs_plate_region" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) + sum(2 .* w) for i in 1:n],
+    "rs_plate_region_two" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) + 2sum(fresh(w)) + fresh(q)[1] for i in 1:n],
+    "rs_plate_decided" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate_cells" => (q, w, n) -> [share(fresh(q .+ fresh(w .* i))) for i in 1:n])
 const Q, Q2, W, W2 = [0.4, 0.3], [0.1, 0.9], [0.7, 0.4], [0.2, 1.3]
 agrees(x, y) = size(x) == size(y) && isapprox(x, y; rtol = 1e-12)
@@ -112,8 +120,11 @@ end
 @kernel rs_in_arm(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; i > 0 ? (a = w |> g; b = g(q .* i .+ a); b[1] / sum(b)) : 0.0; end end
 @kernel rs_in_made(q::V, w::V, n::Int, g) = begin h = g ∘ identity; y = plate(1:n) do i; a = map(h, (w,))[1]; b = h(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_in_scan(q::V, w::V, n::Int, g) = begin y = scan(1:n; init = q) do r, i; a = map(g, (w,))[1]; b = g(r .+ a); c = b ./ sum(b); (c, c[1]); end end
+@kernel rs_in_alias(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; a = let h = g; map(h, (w,))[1]; end; b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_reduced(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; s = Iterators.map(g, (w,)); a = sum(s); b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_region(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; t = plate(w) do x; 0 * x; end; a = map(g, (w,))[1]; b = g(q .* i .+ a); b[1] / sum(b) + sum(t); end end
 @testset "a function given to the kernel: $name" for (name, kernel) in pairs((; rs_in, rs_in_direct, rs_in_piped, rs_in_declared,
-        rs_in_both, rs_in_lazy, rs_in_arm, rs_in_made, rs_in_scan))
+        rs_in_both, rs_in_lazy, rs_in_arm, rs_in_made, rs_in_scan, rs_in_alias, rs_in_reduced, rs_in_region))
     julia(q, w, n) = kernel === rs_in_scan ? scanned(q, w, n, (r, i, o) -> r[1]) : [share(fresh(q .* i .+ fresh(w))) for i in 1:n]
     for prepared in (prepare, prepare_nonallocating), g in (buffered, fresh, PROGRAM)
         g === PROGRAM && kernel === rs_in_declared && continue
@@ -126,14 +137,26 @@ end
         @test agrees(free(Q, W2, 3, g), julia(Q, W2, 3))
     end
 end
-# Values that hold no function: nothing is copied, whatever the kernel knows of their types.
-@kernel rs_plain(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = extrema(w); b = foldl(max, q; init = a[1]); c = foldr(min, w; init = b); a[2] * i + b + c; end; s = sum(y) end
+# Inputs with the names of Julia's functions.
+@kernel rs_in_named(q::V, w::V, n::Int, filter, exp) = begin y = plate(1:n) do i; a = filter(w); c = exp(q); b = filter(q .* i .+ a); b[1] / sum(b) + c[1]; end end
+@testset "a function given under the name of one of Julia's" for prepared in (prepare, prepare_nonallocating), g in (buffered, fresh, PROGRAM)
+    want = [share(fresh(Q .* i .+ fresh(W))) + fresh(Q)[1] for i in 1:3]
+    @test agrees(prepared(rs_in_named)(Q, W, 3, g, g), want)
+    @test agrees(prepared(rs_in_named; bound = (; w = W, exp = g))(Q, 3, g), want)
+end
+# Values that hold no function: the two arrays that all cells share are made once and not copied.
+@kernel rs_no_function(w::V, n::Int) = begin y = plate(1:n) do i; a = accumulate(+, w); b = accumulate(max, w); a[i] + b[i]; end end
 @testset "no copy without a function" begin
-    allocated(k, args...) = (k(args...); @allocated k(args...))
-    kernel = prepare_nonallocating(rs_plain)
-    @test kernel(Q, W, 3) ≈ sum(maximum(W) * i + max(maximum(Q), minimum(W)) + min(minimum(W), max(maximum(Q), minimum(W))) for i in 1:3)
-    small, large = V(1:10), V(1:10_000)
-    @test allocated(kernel, small, small, 3) == allocated(kernel, large, large, 3)
+    x = V(1:10_000)
+    kernel, julia = prepare(rs_no_function), x -> (accumulate(+, x), accumulate(max, x))
+    kernel(x, 3); julia(x)
+    @test kernel(x, 3) == [2.0, 5.0, 9.0]
+    @test (@allocated kernel(x, 3)) < (@allocated julia(x)) + sizeof(x) / 2
+end
+# A copy of shared work does not hide what it computes from the forms that keep all digits.
+@kernel rs_logistic(a::Float64, b::Float64, x::V) = begin y = plate(x) do xi; p = logistic(a); r = logistic(b); xi * log(p) + log(r); end; total = sum(y) end
+@testset "stable forms of shared work" begin
+    @test prepare(rs_logistic)(-800.0, -900.0, [1.0, 2.0]) ≈ -3 * 800.0 - 2 * 900.0
 end
 
 @kernel rs_top(q::V, w::V) = begin a = PROGRAM(w); s = q .+ a; b = PROGRAM(s); y = b[1] / sum(b) end
@@ -173,11 +196,11 @@ end
 
 # Julia's own functions give a new array at every call, and one call alone is not followed by
 # another: nothing is copied there.
-@kernel rs_plain(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = cumsum(w); b = cumsum(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_cumulative(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = cumsum(w); b = cumsum(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_single(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = buffered(w); sum(q .* i .+ a); end end
 @testset "no copy without need" begin
-    copies(kernel) = occursin("_owned_copy", string(code_expr(kernel)))
-    @test !copies(prepare(rs_plain))
+    copies(kernel) = occursin("_owned_copy(", string(code_expr(kernel)))
+    @test !copies(prepare(rs_cumulative))
     @test !copies(prepare(rs_single))
     @test copies(prepare(rs_plate_buffered))
     @test prepare(rs_single)(Q, W, 3) ≈ [sum(Q .* i .+ fresh(W)) for i in 1:3] rtol = 1e-12

@@ -92,8 +92,7 @@ function _calls_others(x::_BlockParts, ex)
 end
 # The names of unknown type that `ex` hands to a function of Julia (`_asked_inputs`).
 function _asked_names(x::_BlockParts, ex)
-    given = _handed_on!(Set{Symbol}(), ex)
-    isempty(given) && return Symbol[]
+    given = _given_names(ex, x.names)
     n = length(x.recipe.inputs)
     Symbol[x.names[k] for k in eachindex(x.names)
         if x.names[k] in given && (k > n || valtype(x.recipe.inputs[k]) === Any)]
