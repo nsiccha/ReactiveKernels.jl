@@ -3623,7 +3623,8 @@ _partial_prefix_plan(p::Plan, b::_PartialBoundary) =
 # arguments alone is computed here, so these are checked here, before it.
 function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, recipes::Vector{Recipe})
     plan = _kept_subplan(p, b.bound, want, recipes)
-    g = p.graph
+    # A separate copy recipe can read an intermediate value private to this subplan.
+    g = plan.graph
     bound_ids = Set(canon_id(g, v.id) for v in b.bound)
     made(v) = haskey(plan.producer, canon_id(g, v.id))
     checks = copy(plan.checks)
