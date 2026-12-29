@@ -211,6 +211,7 @@ end
             end
         end
     end
-    # No byte more for more rows.
-    @test bytes[1] == bytes[2]
+    # No byte more for longer rows. Where every index is checked, as under
+    # `Pkg.test`, Enzyme keeps numbers for each entry, and more of them for longer rows.
+    Base.JLOptions().check_bounds == 1 || @test bytes[1] == bytes[2]
 end
