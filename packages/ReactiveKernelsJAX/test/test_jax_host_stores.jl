@@ -923,6 +923,21 @@ end
 end
 foreach(on_the_host, (saved_zip, growing_each_pass, converted_row, integer_rows, entry_of_a_list, entry_in_a_loop))
 
+# A vector that grows before it gets its second name, and again after that, is one list of both names.
+@traceable named_after_it_grew(x) = begin v = [0.0]; for q in x; q > 1 && push!(v, q); end; w = v; push!(v, 7.0); length(w) + 10sum(w) end
+@traceable named_in_each_pass(x) = begin
+    v = [0.0]; t = 0.0
+    for q in x; push!(v, q); w = v; push!(w, 1.0); t += length(v) + sum(w); end
+    t
+end
+# `collect` and `Dict` read an iterator at once: what they make is new, also where a function sorts it in place.
+@traceable sorted_pairs(a, b) = begin r = collect(zip(a, b)); sort!(r; by = last, rev = true); r[1][1] + 10r[end][1] end
+@traceable sorted_places(a, b) = begin r = collect(enumerate(zip(a, b))); sort!(r; by = p -> p[2][1]); r[1][1] + 10r[end][2][2] end
+@traceable collected_and_sorted(x) = begin u = 2 .* x; sorted_pairs(u, [3.0, 1.0, 2.0, 4.0]) + 100u[1] end
+@traceable collected_twice_and_sorted(x) = begin u = 2 .* x; sorted_places(u, x) + 100u[1] end
+@traceable replaced_in_a_dictionary(x) = begin u = 2 .* x; d = Dict(zip(1:4, u)); d[1] = 50.0; d[1] + d[2] + 100u[1] end
+foreach(on_the_host, (named_after_it_grew, named_in_each_pass, collected_and_sorted, collected_twice_and_sorted, replaced_in_a_dictionary))
+
 @testset "stores in prepare_data give Julia's results" begin
     rk_jax_test_cases(CASES)
 end
@@ -1006,6 +1021,14 @@ end
 @traceable repeated(x) = begin rows = repeat([copy(x)], 2); rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_replaced(x) = begin rows = fill(copy(x), 2); rows[1] = 2 .* x; rows[1][1] = 50.0; rows[2][1] end
 @traceable filled_and_grown(x) = begin rows = fill(copy(x), 2); push!(rows, 2 .* x); rows[1][1] = 50.0; rows[2][1] + rows[3][1] end
+# `float(v)` is `v` itself in Julia and a copy in NumPy: `w` of one pass has to grow in the next.
+@traceable converted_and_grown(x) = begin
+    v = [0.0]; t = 0.0
+    for i in 1:2; push!(v, x[i]); i > 1 && (t += length(w)); w = float(v); end
+    w = v
+    t + length(w)
+end
+@traceable collected_later_and_written(x) = begin rows = [copy(x), 2 .* x]; r = collect(zip(rows, x)); r[1][1][1] = 50.0; rows[1][1] end
 # The same where a comprehension, `map`, `vcat` or a dictionary has the vector that grows,
 @traceable grown_in_a_comprehension(x) = begin v = copy(x); rows = [(v, i) for i in 1:2]; push!(v, 1.0); sum(rows[1][1]) end
 @traceable grown_after_a_filter(x) = begin v = copy(x); rows = [q for q in [v, 2 .* x] if q[1] > 0]; push!(v, 1.0); sum(rows[1]) end
@@ -1149,7 +1172,7 @@ end
         joined_rows_written,
         pushed_row_written, grown_by_helper, grown_in_a_record, grown_in_a_tuple, list_in_a_record,
         list_in_rows, grown_in_a_nested_record, grown_after_push, grown_after_a_store,
-        grown_in_a_loop, grown_or_new, grown_by_another_name, list_in_a_record_written, filled,
+        grown_in_a_loop, grown_or_new, grown_by_another_name, converted_and_grown, collected_later_and_written, list_in_a_record_written, filled,
         repeated, filled_and_replaced, filled_and_grown,
         grown_in_a_comprehension, grown_after_a_filter, grown_after_map, grown_after_vcat, grown_after_append,
         grown_in_a_dictionary, entry_grown, chosen_entry_grown, field_grown, first_grown, entries_grown_in_a_loop,

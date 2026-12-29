@@ -4878,11 +4878,12 @@ end
 # What the links call `ex`, which this statement puts into something it makes: its
 # name, or one made up for an array it shares (`r.a`, `view(a, :, 1)`). `place`
 # is where in it: two copies, `[copy(a), copy(a)]`, are two arrays.
-function _jax_names_part!(w, ex, place = "")
+# With `read`, an iterator is read where it is made, as in `collect(zip(a, b))`.
+function _jax_names_part!(w, ex, place = ""; read = false)
     ex isa Symbol && return _jax_names_has(w, ex) ? ex : nothing
     outer = w.place
     w.place = (outer..., place)
-    links = _jax_names_links(w, _JAX_NEW_NAME, ex)
+    links = read && _jax_iterator(w, ex) ? _jax_held_links(w, _JAX_NEW_NAME, ex, true) : _jax_names_links(w, _JAX_NEW_NAME, ex)
     # Give separate evaluations of a slice separate names, even when they
     # read the same positions. Keep the links to the entries: a slice of a
     # list can still share its arrays. Views keep their original name.
@@ -4899,6 +4900,19 @@ function _jax_names_part!(w, ex, place = "")
     end
     _jax_names_view(w, ex) && push!(w.state.views, name)
     name
+end
+_jax_iterator(w, ex) = Meta.isexpr(ex, :call) && _any_of(f -> f === w.callee(ex.args[1]), (zip, enumerate, pairs))
+# The links to what the arguments of `ex` hold: `Dict(zip(names, [a, b]))` has `a` and `b`. A saved
+# iterator reads the arrays themselves when it is consumed, including numbers written after it was
+# made. One that is `read` at once has given a new collection its elements.
+function _jax_held_links(w, name, ex, read)
+    links = _JaxLink[]
+    for (k, b) in enumerate(ex.args[2:end])
+        Meta.isexpr(b, (:parameters, :kw, :...)) && continue
+        part = _jax_names_part!(w, Meta.isexpr(b, :generator) ? Expr(:comprehension, b) : b, (:held, k); read)
+        part === nothing || push!(links, _JaxLink(name, part, read ? :rows : :other, Any[], nothing, part, false))
+    end
+    links
 end
 # The arrays that `s` is a part of and that are part of no other.
 function _jax_names_wholes(w::_JaxNamesPass, s::Symbol, seen = Set{Symbol}())
@@ -5261,12 +5275,7 @@ function _jax_names_links(w::_JaxNamesPass, name::Symbol, ex)
             (f === getfield || f === getproperty) && length(rest) == 1 && (only(rest) isa Union{QuoteNode,Int}) ?
                 (return _jax_names_links(w, name, Expr(:., a, only(rest) isa Int ? QuoteNode(only(rest)) : only(rest)))) : nothing
         if f === zip || f === enumerate || f === pairs || f === collect && Meta.isexpr(a, :call) || f isa Type && f <: Union{AbstractDict,AbstractSet} && !(Meta.isexpr(a, :call) && a.args[1] === :(=>))
-            # What its arguments hold: `Dict(zip(names, [a, b]))` has `a` and `b`.
-            parts = [_jax_names_part!(w, Meta.isexpr(b, :generator) ? Expr(:comprehension, b) : b, (:held, k)) for (k, b) in enumerate(ex.args[2:end]) if !Meta.isexpr(b, (:parameters, :kw, :...))]
-            # A saved iterator reads the arrays themselves when it is
-            # consumed, including numbers written after it was made.
-            kind = f === zip || f === enumerate || f === pairs ? :other : :rows
-            return _JaxLink[_JaxLink(name, part, kind, Any[], nothing, part, false) for part in parts if part !== nothing]
+            return _jax_held_links(w, name, ex, !_jax_iterator(w, ex))
         elseif f isa Type && f <: AbstractDict
             return _jax_vector_links(w, name, Any[Expr(:vect, ex.args[2:end]...)])
         elseif f === Pair

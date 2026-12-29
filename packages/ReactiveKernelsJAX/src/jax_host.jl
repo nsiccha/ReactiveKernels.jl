@@ -78,13 +78,14 @@ mutable struct _HostState
     made::Set{Symbol}    # those of them that the assignment being translated gives a new array
     viewed::Set{String}  # the code of each `view`, and the names that may be one: `+v` is the view itself
     given::Dict{Symbol,Tuple{Symbol,String}} # what each of `spelled` has (`_host_given_kind`), and its code
+    bound::Set{Symbol}   # the names that the source only ever gives another name, `alias = v`
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
                _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
-               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}())
+               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}(), Set{Symbol}())
 # What `h` knows, to go back to after a translation that is thrown away.
 _host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
                                     for k in 1:fieldcount(_HostState)]
@@ -182,13 +183,16 @@ function _host_grows!(ctx::_JaxContext, ex, code::AbstractString,
             given in ctx.host.params && !(given in ctx.host.lists) && (_host_copying!(ctx.host, given, :list); continue)
         end
         _jax_error("changing the length of `", ex, "`, a vector that ", haskey(ctx.locals, name) ?
-                   string("`", name, "` has too") : "has another name", " and that is read there afterwards, has no host ",
+                   string("`", name, "` names too") : "has another name", " and that is read there afterwards, has no host ",
                    "translation: Julia changes the one vector of both, and the host has a copy of it there ",
                    "(put a `copy` there)", _jax_where(ctx))
     end
 end
+# Whether the names that `a` joins have one Python list. A name that the source only gives the list
+# further down, `alias = v`, gets this very list there.
 function _host_one_list(ctx::_JaxContext, a::_JaxAddedStore)
-    all(((l, _),) -> l.kind === :same && haskey(ctx.locals, l.part) && haskey(ctx.locals, l.whole), a.missed.steps) &&
+    known(n) = haskey(ctx.locals, n) || n in ctx.host.bound
+    all(((l, _),) -> l.kind === :same && known(l.part) && known(l.whole), a.missed.steps) &&
         all(_host_joined_names(ctx, a)) do (x, y)
             p, q = ctx.locals[x].code, ctx.locals[y].code
             p == q || (p, q) in ctx.host.shares
@@ -489,6 +493,9 @@ end
 # arrays the caller reads.
 function _host_note_names!(ctx::_JaxContext, source, names; live = ())
     _host_note_spelled!(ctx.host.spelled, source)
+    others = Set{Symbol}()
+    _host_note_bound!(ctx.host.bound, others, source)
+    setdiff!(ctx.host.bound, others)
     # NumPy gets a copy of an array that a record holds where it is written, so the caller lacks
     # each store into one that it may read.
     records = Symbol[n for n in live if haskey(ctx.locals, n) && _host_is_record(ctx.locals[n])]
@@ -1877,6 +1884,24 @@ function _host_note_spelled!(spelled, ex)
     _jax_names_argument(ex) && (spelled[ex.args[1]] = ex.args[2])
     _each(a -> _host_note_spelled!(spelled, a), ex.args)
     spelled
+end
+
+# The names that `ex` gives another name, `alias = v`, and the `others` that it gives anything else:
+# NumPy may copy what Julia shares, as in `alias = float(v)`.
+function _host_note_bound!(bound::Set{Symbol}, others::Set{Symbol}, @nospecialize(ex))
+    ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) || return
+    if ex.head === :for || ex.head === :generator
+        for a in (ex.head === :for ? ex.args[1:1] : ex.args[2:end]), s in (Meta.isexpr(a, :block) ? a.args : Any[a])
+            Meta.isexpr(s, :(=), 2) && _jax_write_target!(others, others, s.args[1])
+        end
+        return _host_note_bound!(bound, others, ex.args[ex.head === :for ? 2 : 1])
+    end
+    if ex.head === :(=) && length(ex.args) == 2 || haskey(_JAX_UPDATING, ex.head)
+        name, value = ex.args[1], ex.args[2]
+        ex.head === :(=) && name isa Symbol && value isa Symbol && return (push!(bound, name); nothing)
+        _jax_write_target!(others, others, name)
+    end
+    _each(a -> _host_note_bound!(bound, others, a), ex.args)
 end
 
 # The pairs of locals that lead from the array a store wrote to the name that misses it.
