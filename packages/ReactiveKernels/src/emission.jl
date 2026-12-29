@@ -38,7 +38,7 @@ import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _Kernel
     _PrecompileWarmFunction, _program_expression, _has_generator, _source_symbols!, _spelled_parameter_name,
     _embedded_originals, _helper_unpack_scope, _kernel_endpoint_source_module, _rw_count!, _rw_substitute,
     _julia_own_module, _rk_repository_module, _stable_generated_name, _source_record, _source_native, _each, _lowering_gensym,
-    _symbol_dict, _symbol_haskey, _tuple, _vector, _zip
+    _symbol_dict, _symbol_haskey, _tuple, _vector, _zip, _only_reads_a_name
 
 export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
     desugar_do, call_order, dotted_keywords, without_line_numbers, splice_static_parameters, binder_names!, symbols_read!,
@@ -502,8 +502,6 @@ function call_order(arguments)
     end
     isempty(named) && isempty(after) && key == positional ? collect(1:positional) : Int[computed; named; after; read]
 end
-_only_reads_a_name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && _only_reads_a_name(a.args[1]) ||
-    Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
 
 """
     dotted_keywords(refuse, ex) -> Union{Nothing,NamedTuple}
