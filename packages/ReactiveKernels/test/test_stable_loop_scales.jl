@@ -404,6 +404,124 @@ end
     end
 end
 
+# The scale divided behind several choices: a choice in an arm of another, and a
+# choice in a branch of the cell. The `log1p` keeps the division in the cell.
+@kernel nested_choice_divisor(u::Float64, m::Float64, x::Vector{Float64}) = begin
+    s = exp(u)
+    cells = plate(x) do xi
+        log1p(((xi - m) / (s == 0 ? (xi == m ? 1.0 : s) : s))^2)
+    end
+    total = sum(cells)
+    return total
+end
+@kernel nested_choice_unit_divisor(u::Float64, m::Float64, x::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    cells = plate(x) do xi
+        log1p(((xi - m) / (xi == m ? 1.0 : (xi == 9 ? 2.0 : s)))^2)
+    end
+    total = sum(cells)
+    return total
+end
+@kernel choice_in_branch_divisor(u::Float64, m::Float64, x::Vector{Float64}) = begin
+    s = exp(u)
+    cells = plate(x) do xi
+        xi > -0.5 ? (xi < 2 ? log1p(((xi - m) / (xi == m ? 1.0 : s))^2) : 0.25) : 0.5
+    end
+    total = sum(cells)
+    return total
+end
+@kernel choice_in_branch_unit_divisor(u::Float64, m::Float64, x::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    cells = plate(x) do xi
+        xi > -0.5 ? log1p(((xi - m) / (s == 0 ? (xi == m ? 1.0 : s) : s))^2) : 0.5
+    end
+    total = sum(cells)
+    return total
+end
+# The slope of a Normal law by its scale, with the law's guard written out in
+# each of its divisions.
+@kernel guarded_scale_slope(u::Float64, m::Float64, x::Vector{Float64}) = begin
+    s = exp(u)
+    cells = plate(x) do xi
+        s == 0 && xi == m ? 0.0 :
+            (xi - m) / (s == 0 ? (xi == m ? 1.0 : s) : s) / (s == 0 ? (xi == m ? 1.0 : s) : s) *
+            ((xi - m) / (s == 0 ? (xi == m ? 1.0 : s) : s))
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "a scale behind several choices is computed once" begin
+    m = 0.25
+    x = [-0.75, m, 0.5, 1.0, 3.0, 9.0]
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    gradient(kernel, u, x) =
+        ad_value_and_gradient(prepare_ad(kernel, backend, u, m, x; active = :u), u, m, x)[2]
+    agree(a, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-12)
+    for kernel in (nested_choice_divisor, nested_choice_unit_divisor, choice_in_branch_divisor,
+                   choice_in_branch_unit_divisor, guarded_scale_slope)
+        literal = prepare(kernel; simplify = false)
+        for k in (prepare(kernel), prepare_nonallocating(kernel, 0.3, m, x))
+            report = inventory(code_expr(k))
+            # Every division reads what is computed before the loop.
+            @test report.unscaled == 0
+            @test !isempty(report.scales) && all(==(0), report.scales)
+            for u in (-2.0, 0.3, 3.0), cells in (x, x[1:2], [m], Float64[])
+                @test agree(k(u, m, cells), literal(u, m, cells))
+                @test agree(gradient(k, u, cells), gradient(literal, u, cells))
+            end
+            # No scale, one whose reciprocal overflows, and a large one.
+            for u in (-800.0, -709.5, 300.0), cells in (x, [m, m], [-0.75])
+                @test agree(k(u, m, cells), literal(u, m, cells))
+            end
+            # Cells that divide by something else, or not at all, give the
+            # scale no slope, also where its reciprocal overflows.
+            kernel === guarded_scale_slope || for u in (-800.0, -709.5, 0.3)
+                @test gradient(k, u, [m, m]) == 0.0
+            end
+        end
+        # The data's length does not change the program (both have cells on
+        # either side of every branch).
+        shapes = [inventory(code_expr(prepare(kernel; bound = (; x = [0.1i - 1 for i in 1:n])))).heads for n in (40, 400)]
+        @test shapes[1] == shapes[2]
+    end
+end
+
+# What only an arm computes stays in it.
+const ARM_EXPONENTS = Ref(0)
+positive_exponent(u) = (ARM_EXPONENTS[] += 1; u > 0 ? u : throw(DomainError(u)))
+@kernel throwing_arm_divisor(u::Float64, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        xi > 0 ? log1p((xi / (xi == 1 ? 1.0 : exp(positive_exponent(u))))^2) : 0.5
+    end
+    total = sum(cells)
+    return total
+end
+# A number whose exponential throws.
+struct NoExponential <: Real end
+Base.exp(::NoExponential) = throw(DomainError("no exponential"))
+@kernel arm_exponential_divisor(u::Real, x::Vector{Float64}) = begin
+    cells = plate(x) do xi
+        xi > 0 ? xi / (xi == 1 ? 1.0 : exp(u)) : 0.5
+    end
+    return cells
+end
+
+@testset "what only an arm behind a choice computes stays there" begin
+    k = prepare(throwing_arm_divisor)
+    ARM_EXPONENTS[] = 0
+    @test k(-1.0, [-1.0, 1.0, 0.0]) ≈ 1 + log(2)
+    @test ARM_EXPONENTS[] == 0
+    @test_throws DomainError k(-1.0, [-1.0, 1.0, 2.0])
+    ARM_EXPONENTS[] = 0
+    @test k(0.5, [-1.0, 1.0, 2.0, 3.0]) ≈ 0.5 + log(2) + log1p((2exp(-0.5))^2) + log1p((3exp(-0.5))^2)
+    @test ARM_EXPONENTS[] == 2
+    k = prepare(arm_exponential_divisor)
+    @test k(NoExponential(), [-1.0, 1.0]) == [0.5, 1.0]
+    @test_throws Exception k(NoExponential(), [-1.0, 2.0])
+    @test k(0.5, [-1.0, 1.0, 2.0]) ≈ [0.5, 1.0, 2exp(-0.5)]
+end
+
 @testset "stable tails, per-cell coordinates and inactive arms" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     k = prepare(shared_divisor)

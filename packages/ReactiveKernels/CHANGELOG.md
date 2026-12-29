@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.428
+
+- **Faster cells that choose their scale.** Where the cells of a plate divide by
+  one number's exponential, `s = exp(t)`, the core computes `exp(-t)` once before
+  the cells. It did not where the division stood behind more than one choice, as
+  in `r / (s == 0 ? (y == m ? 1.0 : s) : s)`, or behind a choice in a branch of
+  the cell: there each cell computed its own exponential. Now it is computed once
+  behind any number of choices. What only an arm computes still runs only for the
+  cells that take the arm.
+
 ## 0.2.427
 
 - **Fixed, wrong value:** in a plate cell, `y = r .- a; sum(f, y)` passed over an author's own
