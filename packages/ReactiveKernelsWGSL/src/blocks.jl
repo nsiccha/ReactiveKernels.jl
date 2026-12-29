@@ -309,15 +309,20 @@ function _takes_julias(@nospecialize(f), types)
 end
 # With keyword arguments, the function comes second.
 _name_of_callee(@nospecialize(f), types) = f === Core.kwcall ? _callable_name(types[2]) : f isa Function ? nameof(f) : f
+# What to say of a call without a method: whether the function takes the same arguments with
+# Julia's own arrays, or not those either.
+function _why_no_method(@nospecialize(f), types)
+    name = string("`", _name_of_callee(f, types), "`")
+    given = join(map(_julia_type, f === Core.kwcall ? types[3:end] : types), ", ")
+    _takes_julias(f, types) ? _why_not_julias(string(name, " takes no others, and is called with arguments of the types ", given)) :
+        string(name, " has no method for arguments of the types ", given)
+end
 # The same where Julia has left the call of a function that always throws, such as `l[1] = x`.
 function _refuse_hidden(code::Core.CodeInfo, methods, depth = 3)
     _refuse_needed(code.code)
     for i in eachindex(code.code)
         lacking = _without_method(code, i)
-        lacking === nothing && continue
-        name = string("`", _name_of_callee(lacking...), "`")
-        _refuse_at(code, i, WGSLEmissionError(_takes_julias(lacking...) ? _why_not_julias(string(name, " takes no others")) :
-            string(name, " has no method for arguments of the types ", join(map(_julia_type, last(lacking)), ", "))))
+        lacking === nothing || _refuse_at(code, i, WGSLEmissionError(_why_no_method(lacking...)))
     end
     depth == 0 && return
     for st in code.code

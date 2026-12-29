@@ -188,11 +188,12 @@ function _storage_values(p, u)
     buffers, held
 end
 # The storage as a run on the processor finds it. A function that has no method for an array
-# of an item's storage, in whatever it is wrapped, is refused here.
+# of an item's storage, in whatever it is wrapped, is refused here. One that has a method and
+# throws a `MethodError` itself keeps it.
 _measured(run) = try run() catch e
     e isa MethodError && e.args isa Tuple && any(x -> ProceduresDevice._has_arena(typeof(x)), e.args) || rethrow()
     types = Any[Core.Typeof(x) for x in e.args]
-    _refuse_julias(string("`", _name_of_callee(e.f, types), "` has no method for arguments of the types ", join(map(_julia_type, types), ", "), " that hold one of an item's"))
+    hasmethod(e.f, Tuple{types...}) ? rethrow() : _refuse(_why_no_method(e.f, types))
 end
 # What needs Julia's own arrays, as the reading of a kernel or the types of a call show.
 _or_refuse(print) = try print() catch e; why = ProceduresDevice._why_julias(e); why === nothing ? rethrow() : _refuse_julias(why) end

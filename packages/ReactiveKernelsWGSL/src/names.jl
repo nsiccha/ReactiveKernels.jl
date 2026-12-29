@@ -64,8 +64,9 @@ function _function_of(origins)
     k = findlast(o -> any(f -> basename(o.file) == basename(f) && dirname(o.file) == dirname(f), _FUNCTION_FILES) && !(o.name in _NO_FUNCTIONS), origins)
     k === nothing ? nothing : (Symbol(origins[k].name), origins[k+1:end])
 end
-# Whether a file is ReactiveKernels' own, or that of the functions it generates.
-_is_ours(file) = startswith(file, joinpath(pkgdir(ReactiveKernels), "")) || startswith(file, joinpath(pkgdir(@__MODULE__), "src", "")) || occursin("RuntimeGeneratedFunctions", file)
+# Whether a file is ReactiveKernels' own, or of the package that runs the functions it
+# generates. A file beside the sources, such as a test or an example, is its author's.
+_is_ours(file) = any(m -> any(d -> startswith(file, joinpath(pkgdir(m), d, "")), ("src", "ext")), (ReactiveKernels, @__MODULE__, ReactiveKernels.RuntimeGeneratedFunctions))
 # Whether it is an author's: neither ours nor Julia's.
 _is_authors(file) = (isabspath(file) || startswith(file, "REPL[")) && !_is_ours(file) && !startswith(file, Sys.STDLIB)
 # Where the author wrote it: the innermost line of such a file.

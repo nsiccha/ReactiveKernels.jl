@@ -6,9 +6,10 @@
   what a shader cannot do. For `f(x) = besselk(2.0, x) / 2` it says "in `f`, which calls
   `besselk`". It named only a C function further inside.
 - `wgsl_source` throws a `WGSLEmissionError` that names the function and the types of its
-  arguments where a function has no method for an item's arrays. With a factorization
-  among the arguments, as in the gradient of a normal density over the columns of a
-  matrix, it ended in a `MethodError`. Requires ReactiveKernels 0.2.445.
+  arguments where a function has no method for an item's arrays, and says whether it has one
+  for Julia's own. With a factorization among the arguments, as in the gradient of a normal
+  density over the columns of a matrix, it ended in a `MethodError`. A `MethodError` that a
+  function throws itself stays one. Requires ReactiveKernels 0.2.445.
 
 ## 0.1.7
 
