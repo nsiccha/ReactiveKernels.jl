@@ -34,7 +34,9 @@ are recorded in the git history only.
   processor, keep Julia's digits. So an entry's last digit can depend on the length of the array. Other number types,
   an operand that is spread over the result and processors with vectors of fewer than four numbers keep Julia's too.
 - **Fixed, wrong value: an array type's own broadcast of a softplus, with `prepare_nonallocating`.** Where a package
-  defines `Base.broadcasted(::typeof(log1pexp), x::ItsArray)`, that method was not called.
+  defines `Base.broadcasted(::typeof(log1pexp), x::ItsArray)`, that method was not called. A softplus over an array
+  type that is not Julia's own now always runs as Julia runs it, also where that is slower than before: one entry at
+  a time.
 - **Fixed, wrong value: `rk_log1pexp_nonpositive(x)` for `x` between about 706.9 and 709.7** was `Inf` in a summed
   plate and with `prepare_nonallocating`. It is `x` there, as when it is called by itself.
 

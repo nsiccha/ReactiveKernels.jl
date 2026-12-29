@@ -95,9 +95,10 @@ end
 @inline _vector_source_call(bc) =
     Base.Broadcast.Broadcasted(bc.style, _vector_twin_source(bc.f)[2], bc.args, bc.axes)
 
-# The call's array: the vector loop where every operand is an array of the
-# result's own axes or a number, or arithmetic of these that leaves the loop
-# vector code (`_vector_safe_operand`), and the source's call anywhere else.
+# The call's array: the vector loop where every operand is a number or one of
+# Julia's own arrays with the result's axes, or arithmetic of these that leaves
+# the loop vector code (`_vector_safe_operand`), and the source's call anywhere
+# else.
 @inline _vector_materialize(twin, x) = _native_broadcast_materialize(x)
 @inline _vector_materialize(twin, bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) =
     _native_broadcast_materialize(bc)

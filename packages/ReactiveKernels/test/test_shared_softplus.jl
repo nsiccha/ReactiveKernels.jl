@@ -434,6 +434,14 @@ Base.size(i::OwnIndices) = (i.n,)
 Base.getindex(::OwnIndices, j::Int) = j
 const OwnView = SubArray{Float64,1,Vector{Float64},Tuple{OwnIndices}}
 Base.broadcasted(::typeof(log1pexp), x::OwnView) = Base.broadcasted(abs, x)
+# The result's array is of its own choice too.
+struct OwnResult <: AbstractVector{Float64}
+    data::Vector{Float64}
+end
+Base.size(x::OwnResult) = size(x.data)
+Base.getindex(x::OwnResult, i::Int) = x.data[i]
+Base.similar(bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1},A,typeof(log1pexp),Tuple{OwnResult}},
+             ::Type{Float64}) where {A} = view(Vector{Float64}(undef, length(bc)), :)
 Base.size(x::Union{OwnSoftplus,OwnOperand}) = size(x.data)
 Base.getindex(x::Union{OwnSoftplus,OwnOperand}, i::Int) = x.data[i]
 Base.broadcasted(::typeof(log1pexp), x::OwnSoftplus) = Base.broadcasted(abs, x.data)
@@ -500,9 +508,10 @@ Base.broadcasted(::typeof(log1pexp), x::OwnOperand) = Base.broadcasted(log1pexp,
 
     # An author's own broadcast of the function is asked, and answers.
     for own in (OwnSoftplus(point.(1:40)), OwnOperand(point.(1:40)), OwnScale(point.(1:40), 1.0),
-                view(point.(1:40), OwnIndices(40)))
+                view(point.(1:40), OwnIndices(40)), OwnResult(point.(1:40)), OwnResult([0.5]))
         want = log1pexp.(own)
         @test near(prepare(dotted_softplus)(own), want)
+        @test near(prepare(dotted_softplus; type_stability = :error)(own), want)
         @test near(prepare_nonallocating(dotted_softplus, own)(own), want)
     end
     @test prepare(dotted_softplus)(OwnSoftplus(fill(-2.0, 8))) == fill(2.0, 8)

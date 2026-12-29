@@ -329,18 +329,29 @@ function _vector_safe_cell(ex, callable = Returns(nothing), safe_function = _vec
 end
 
 # Whether a broadcast of a softplus over operands of these types is vector
-# code once materialized: each operand is an array or a number, or a lazy
-# broadcast of `_vector_safe_function`s over such operands. The function a
+# code once materialized: each operand is a number or an array of Julia's own
+# (`_julia_array`), or a lazy broadcast of `_vector_safe_function`s over such
+# operands. An array type of another package can have methods of its own for
+# each part of a broadcast (`broadcasted`, `similar`, `copyto!`), so a broadcast
+# that reads one runs as the source has it. The function a
 # dotted helper of the stable rewrites is given is an operand too (`_RwFn`),
 # and leaves the choice to the helper. A nonallocating
 # program's step reads its operands at its own index, its parameter views
 # included (`_materialize_direct!`).
 _vector_safe_broadcast(types) = all(_vector_safe_operand, types)
-_vector_safe_operand(T) = T isa Type && (T <: Union{Number,AbstractArray{<:Number},_RwFn} ||
+_vector_safe_operand(T) = T isa Type && (T <: Union{_JoinedNumber,_RwFn} || _julia_array(T) ||
     T isa DataType && T <: Base.Broadcast.Broadcasted && length(T.parameters) == 4 &&
     _vector_safe_broadcast_function(T.parameters[3]) &&
     T.parameters[4] isa DataType && T.parameters[4] <: Tuple &&
     all(_vector_safe_operand, T.parameters[4].parameters))
+# Whether `T` is an array of Julia's own over Julia's own numbers.
+_julia_array(T) = isconcretetype(T) && (T <: Array{<:_JoinedNumber} ||
+    T <: Union{UnitRange{<:_JoinedNumber},Base.OneTo{<:_JoinedNumber},StepRange{<:_JoinedNumber,<:_JoinedNumber},
+               LinRange{<:_JoinedNumber,Int},
+               StepRangeLen{<:_JoinedNumber,<:Union{_JoinedNumber,Base.TwicePrecision},<:Union{_JoinedNumber,Base.TwicePrecision},Int}} ||
+    T <: Union{Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose} && _julia_array(fieldtype(T, :parent)) ||
+    T <: SubArray && _julia_array(fieldtype(T, :parent)) && all(_julia_index, fieldtype(T, :indices).parameters))
+_julia_index(I) = I <: Base.BitInteger || I <: Base.Slice{<:Base.OneTo} || _julia_array(I)
 # Only the outermost call gets its twin, so a softplus among the operands stays
 # the source's and keeps the loop scalar.
 _vector_safe_broadcast_function(F) = F isa DataType && isdefined(F, :instance) &&
