@@ -23,6 +23,13 @@ end
 @kernel two_entries(q::V, y::V) = begin
     lp = -sum(abs2, y .- q[1]) / 2 - q[2]^2
 end
+# Plates that become one loop, whose cells add to a slope at the row's own position.
+@kernel own_entries(q::V, y::V) = begin
+    lp::Float64 = sum(plate(q, y) do qi, yi; yi > 0 ? log(yi) * qi : qi^2 * yi; end)
+end
+@kernel one_array(q::V, y::V) = begin
+    lp::Float64 = sum(plate(q) do qi; qi > 0 ? log(qi) : qi^2; end) * y[1]
+end
 @kernel one_size(q::V, y::V) = begin
     lp = -sum(abs2, y .- q) / 2
 end
@@ -45,10 +52,10 @@ end
 @kernel weighted_numbers(q::V, y::V, w::V) = begin
     lp::Float64 = w[1] * (y[1] / exp(q[1])) + w[2] * (y[2] / exp(q[2])) + w[3] * (y[3] / (w[2] * exp(q[3])))
 end
-# Their slopes are still wrong where a step in between is 0 or infinite.
 @kernel log1p_of_quotient(q::V) = begin
     lp::Float64 = sum(log1p.(-(1 ./ (1 .+ exp.(-q)))))
 end
+# Their slopes are still wrong where a step in between is 0 or infinite.
 @kernel log_of_three_logistic(q::V) = begin
     lp::Float64 = sum(log.(3 .* logistic.(q)))
 end
@@ -473,8 +480,9 @@ end
     slopes(kernel, args...; simplify = true) = last(prepare(gradient_kernel(kernel; active = :q); simplify)(args...))
     # The entries are far apart: each is compared by itself.
     close(got, right) = got isa Vector{Float64} && length(got) == length(right) && all(isapprox.(got, Float64.(right); rtol = 1e-13))
-    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], Float64[])
+    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], [-600.0], Float64[])
         @test close(slopes(Shorter.log_of_quotient, q; simplify), 1 ./ (1 .+ exp.(big.(q))))
+        @test close(slopes(Shorter.log1p_of_quotient, q; simplify), -1 ./ (1 .+ exp.(-big.(q))))
     end
     @test agrees(Shorter.log_of_quotient, [-3.0, 0.5, 2.0])
     y, w = [1e300, 1e-300, 2.0], [1.5, 3.0, 4.0]
@@ -502,8 +510,6 @@ end
 
 @testset "slopes that are still wrong far out" begin
     slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))
-    @test slope(Shorter.log1p_of_quotient, :q, [-300.0]) ≈ -exp(-300) rtol = 1e-13
-    @test_broken slope(Shorter.log1p_of_quotient, :q, [-600.0]) ≈ -exp(-600)      # 0
     @test slope(Shorter.log_of_three_logistic, :q, [-700.0]) ≈ 1 rtol = 1e-13
     @test_broken slope(Shorter.log_of_three_logistic, :q, [-720.0]) ≈ 1           # Inf
     @test slope(Shorter.log_of_weight, :w, [1.0], [700.0]) ≈ 1 rtol = 1e-13
@@ -1105,7 +1111,8 @@ end
     compiler = Sys.which("c++")
     q, y = [0.2, -0.3], [0.7, -0.2, 0.5]
     for (kernel, inputs, called) in ((Shorter.two_entries, (q, y), "add_at!"), (Shorter.one_size, ([0.1, 0.2, 0.4], y), "with_one_size"),
-        (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"))
+        (Shorter.in_an_arm, (q, y), "add_if!"), (Shorter.in_an_arm, (-q, y), "add_if!"), (Shorter.dotted_exp, (q, y), "_native_exp"),
+        (Shorter.own_entries, ([0.1, 0.2, 0.4], y), "add_entry!"), (Shorter.one_array, ([0.1, -0.2, 0.4], y), "add_entry!"))
         g = gradient_kernel(kernel; active = :q)
         @test occursin(called, source_of(g))
         cpp = ReactiveKernels.cpp_source(extract(g; want = :q_bar); runtime = :portable, name = :slope)
@@ -1137,6 +1144,19 @@ end
             prepared = prepare_ad(prepare(helpers_in_a_cell; want = :total), AutoEnzyme(; mode = Enzyme.Reverse), q, x; active = :q)
             @test last(ad_value_and_gradient(prepared, q, x)) ≈ slope rtol = 1e-7
         end
+    end
+end
+
+# JAX changes an array in a loop only where it sees which one a call changes.
+@testset "a plate as one loop in JAX: $name" for (name, q) in ((:own_entries, [0.1, 0.2, 0.4]), (:one_array, [0.1, -0.2, 0.4]))
+    g, y = gradient_kernel(getglobal(Shorter, name); active = :q), [0.7, -0.2, 0.5]
+    @test occursin("add_entry!", source_of(g))
+    jax, python = string(ReactiveKernels.jax_source(g; name = :slope)), Sys.which(get(ENV, "RK_JAX_PYTHON", ""))
+    python === nothing || mktempdir() do folder
+        file = joinpath(folder, "plate.py")
+        write(file, jax, "\nimport jax\njax.config.update('jax_enable_x64', True)\n",
+            "value, slopes = slope(jnp.array($q), jnp.array($y))\nprint(float(value), *slopes.tolist())\n")
+        @test parse.(Float64, split(read(`$python $file`, String))) ≈ reduce(vcat, prepare(g)(q, y))
     end
 end
 

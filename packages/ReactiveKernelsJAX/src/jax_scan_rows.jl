@@ -72,7 +72,7 @@ end
 # at the same point in the subject program, including preceding checks.
 function _jax_record_plate_call(ctx, p, recipe, E, inputs, mapped, cell, args)
     ctx.mod.layout === :padded && _jax_numeric_tuple(E) && count(mapped) == 1 || return nothing
-    (recipe.effectful || _any_of(r -> r.effectful, recipe.op.kernel.plan.recipes)) && return nothing
+    (recipe.effectful || _any_of(r -> r.effectful, _jax_body(recipe.op).recipes)) && return nothing
     i = findfirst(mapped)
     v = inputs[i]
     plan = get(ctx.mod.helper_names, (:record_axis, ctx.scope, v.code, v.extent), nothing)
@@ -184,6 +184,7 @@ _jax_scan_index_valid(index, limit) =
 const _JAX_SCAN_INDEX = raw"""
 def _rk_scan_index(table, index, requested, length):
     size = jax.tree.leaves(table)[0].shape[0]
+    index = jnp.asarray(index, dtype=int)
     valid = (index >= 1) & (index <= length) & (index <= size)
     return jnp.where(requested & valid, index - 1, size), jnp.all(~requested | valid)
 """
@@ -194,6 +195,7 @@ def _rk_scan_rows(table, index, requested, length):
     # its transpose drops their cotangents. No table row serves as padding.
     leaf = jax.tree_util.tree_leaves(table)[0]
     size = leaf.shape[0]
+    index = jnp.asarray(index, dtype=int)
     valid = (index >= 1) & (index <= length) & (index <= size)
     acceptable = jnp.all(~requested | valid)
     at = jnp.where(requested & valid, index - 1, size)
@@ -219,6 +221,7 @@ def _rk_scan_cell_rows(cell, args, mapped, columns, index, requested, length, ca
     if capacity >= width:
         return _rk_scan_rows(table, index, requested, length)
     size = columns[0].shape[0]
+    index = jnp.asarray(index, dtype=int)
     valid = (index >= 1) & (index <= length) & (index <= size)
     acceptable = jnp.all(~requested | valid)
     empty = jax.tree.map(lambda x: jnp.zeros_like(x, shape=(width,) + x.shape[1:]), table)

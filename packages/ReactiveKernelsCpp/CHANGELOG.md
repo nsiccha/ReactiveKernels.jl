@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.20
+
+- **Fixed, wrong value, without an error:** `cpp_source` of a `plate_cell` or
+  `plate_partition` that reads one row of a dotted call over array cells, such
+  as `loc = norm2.(cells)`, applied the call to each number of that row's cell
+  instead of to the cell. A cell that adds up `loc[i]` then got another number,
+  and one that uses it as a number raised `CppEmissionError`. Generate such
+  sources again. Needs ReactiveKernels 0.2.434.
+
+## 0.1.19
+
+- `cpp_source` takes a loop with the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it, such
+  as a gradient of ReactiveKernelsDerivatives. It prints the loop as it does one under
+  `@simd` itself. It was refused as "source construct `loopinfo`".
+
+## 0.1.18
+
+- `cpp_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
+  Julia, only `x` broadcasts, and `v` is computed once and goes whole to every
+  call, also when it is an array. Earlier versions stopped with
+  "a compile-time value `f` reached a numerical operand". A splat beside a
+  keyword in a dotted call raises `CppEmissionError`.
+  Needs ReactiveKernels 0.2.426.
+
 ## 0.1.17
 
 - `cpp_data_split` prepares eligible data matrices on distinct rows

@@ -8,8 +8,11 @@ haskey(ENV, "RK_JAX_PLATE_GROUPS") &&
 # ReactiveKernelsPPLExamples runs `test_jax_ode.jl` with the native solvers.
 const FILES = [
     "test_jax_package.jl",
+    "test_jax_compiles_once.jl",
     "test_jax_array_lists.jl",
     "test_jax_dotted_stores.jl",
+    "test_jax_dotted_keywords.jl",
+    "test_jax_tuple_broadcasts.jl",
     "test_jax_source.jl",
     "test_jax_packed_matrices.jl",
     "test_jax_padded_matrix_gathers.jl",
@@ -180,6 +183,7 @@ const FILES = [
     "test_jax_row_matrices.jl",
     "test_jax_masks.jl",
     "test_jax_bool_arithmetic.jl",
+    "test_jax_integer_widths.jl",
     "test_jax_julia_results.jl",
     "test_jax_local_functions.jl",
     "test_jax_typed_locals.jl",

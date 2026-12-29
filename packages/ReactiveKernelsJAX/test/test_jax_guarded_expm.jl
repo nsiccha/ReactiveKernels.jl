@@ -20,6 +20,45 @@ end
     return total
 end
 
+# A dotted call around `exp(A)` reads the entries of the matrix exponential, and one
+# around `exp.(A)` the exponential of each entry.
+@kernel jax_dotted_exp(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    e = exp(A)
+    quotient = B ./ exp(A)
+    named = B ./ e
+    unit = B ./ (1.0 * exp(A))
+    logarithm = log.(exp(A))
+    both = (; quotient, named, unit, logarithm)
+    return both
+end
+@kernel jax_entry_exp(A::Matrix{Float64}, B::Matrix{Float64}) = begin
+    quotient = B ./ exp.(A)
+    return quotient
+end
+@testset "jax_source: a dotted call around a matrix exponential" begin
+    A, B = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
+    cases = [("a quotient by exp(A)", jax_dotted_exp, :quotient, B ./ exp(A)),
+             ("a quotient by a name for exp(A)", jax_dotted_exp, :named, B ./ exp(A)),
+             ("a quotient by 1.0 * exp(A)", jax_dotted_exp, :unit, B ./ exp(A)),
+             ("the logarithm of exp(A)", jax_dotted_exp, :logarithm, log.(exp(A))),
+             ("a quotient by exp.(A)", jax_entry_exp, :quotient, B ./ exp.(A))]
+    sources = [jax_source(kernel; have = (:A, :B), want) for (_, kernel, want, _) in cases]
+    @testset "$name" for ((name, kernel, want, value), source) in zip(cases, sources)
+        @test occursin("expm(", string(source)) == (kernel === jax_dotted_exp)
+        @test prepare(kernel; want)(A, B) ≈ value rtol = 1e-12
+    end
+    if rk_jax_available()
+        got = rk_jax_evaluate_cases([(; src, args = (A, B), grad = false, prepare = false) for src in sources])
+        @testset "$name, in Python" for ((name, _, _, value), g) in zip(cases, got)
+            haskey(g, :error) && println("Python, ", name, ": ", g.error)
+            # Python prints a matrix as the list of its rows.
+            @test haskey(g, :value) && isapprox(g.value, collect(eachrow(value)); rtol = 1e-12)
+        end
+    else
+        @test_skip false
+    end
+end
+
 @testset "jax_source: matrix exponential in a batched branch" begin
     builtin = jax_source(jax_builtin_exp; have = (:A, :enabled), want = :total)
     mapped = jax_source(jax_divided_difference; have = (:ds, :A, :B), want = :total)

@@ -79,8 +79,8 @@ Base.@nospecializeinfer function _shared_call_op(@nospecialize(op))
     # The `on_error = :ignore` twin of a call (error_policy.jl).
     op isa _IgnoredThrowFunction && return _shared_call_op(getfield(op, :f))
     op isa Function || return false
-    root = Base.moduleroot(parentmodule(typeof(op)))
-    root === Base.moduleroot(@__MODULE__) && return _native_transform(op)
+    root = _module_root(parentmodule(typeof(op)))
+    root === _module_root(@__MODULE__) && return _native_transform(op)
     !(root === Base || root === Core)
 end
 

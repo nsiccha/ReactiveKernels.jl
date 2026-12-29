@@ -1489,7 +1489,8 @@ function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
     _host_note_holder!(h, name, v)
     source === nothing || _each(m -> m == name || push!(h.apart, (name, String(m))), _py_names(source))
     # `c = pi` is rounded where a call reads it, as `pi` is.
-    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0, _host_value_origin(v))
+    origin = _jax_authored_has_types(v) ? v.origin : _host_value_origin(v)
+    ctx.locals[lhs] = _PyVal(name, v.T, true, "", "", 0, origin)
     nothing
 end
 
@@ -2168,7 +2169,19 @@ function _host_arm!(ctx::_JaxContext, build, result::AbstractString)
     v
 end
 # What two arms leave under the name `code`.
-_host_joined(code, a::_PyVal, b::_PyVal) = _PyVal(code, _host_join(a.T, b.T), true, "", "", 0, _jax_sometimes(a, b))
+function _host_joined(code, a::_PyVal, b::_PyVal, condition)
+    a === b && a.code == code && _jax_authored_has_types(a) && return a
+    value = _PyVal(code, _host_join(a.T, b.T), true, "", "", 0, _jax_sometimes(a, b))
+    _jax_mixed_arms(a, b) ? _jax_authored_branch_types(value, a, b, condition) : value
+end
+
+# Either arm can reassign even a plain local that held the predicate. Keep
+# the value read by the if for a subsequent type test in prepare_data.
+function _host_branch_condition!(ctx, condition)
+    name = _jax_fresh(ctx, :condition)
+    _jax_emit!(ctx, name * " = " * condition.code)
+    _PyVal(name, Bool, true)
+end
 
 _host_join(A, B) = A === B ? A : A === Union{} ? B : B === Union{} ? A :
     promote_type(_jax_typeof_T(A), _jax_typeof_T(B))
@@ -2178,10 +2191,8 @@ _jax_typeof_T(@nospecialize(T)) = T isa Type ? T : Any
 function _host_if(ctx::_JaxContext, ex, value::Bool)
     condition = _jax_expr(ctx, ex.args[1])
     condition.code in ("True", "False") && return _host_decided_if(ctx, ex, condition, value)
-    lists = copy(ctx.host.lists)
+    condition = _host_branch_condition!(ctx, condition)
     _, made = _host_capture(() -> _host_prepare!(ctx, ex.args[2:end]; conditional = true), ctx)
-    # `if sum(2 .* v) > 1; push!(v, x); end`: the condition reads `v` before it is a list.
-    issubset(ctx.host.lists, lists) || (condition = _jax_bind!(ctx, :condition, condition))
     append!(ctx.scope.lines, made)
     before = copy(ctx.locals)
     values = Set(keys(ctx.scope.values))
@@ -2205,9 +2216,9 @@ function _host_if(ctx::_JaxContext, ex, value::Bool)
     _host_join_facts!(ctx.host, facts_then, _host_facts(ctx.host); owned = true)
     _host_restore!(ctx, before, values)
     for (s, v) in before
-        ctx.locals[s] = _host_joined(v.code, after_then[s], after_else[s])
+        ctx.locals[s] = _host_joined(v.code, after_then[s], after_else[s], condition)
     end
-    value ? _host_joined(result, taken, other) : _PyVal("None", Nothing, true)
+    value ? _host_joined(result, taken, other, condition) : _PyVal("None", Nothing, true)
 end
 # An `if` whose condition is decided while emitting (`eltype(x) <: Integer`,
 # `length(t) > 0` of a tuple) takes its arm alone, in line: Julia never runs
@@ -2237,6 +2248,7 @@ end
 function _host_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_build)
     condition.code in ("True", "False") &&
         return (condition.code == "True" ? then_build : else_build)()
+    condition = _host_branch_condition!(ctx, condition)
     before = copy(ctx.locals)
     values = Set(keys(ctx.scope.values))
     result = _jax_fresh(ctx, :value)
@@ -2246,7 +2258,7 @@ function _host_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else
     _jax_emit!(ctx, "else:")
     other = _host_arm!(ctx, else_build, result)
     _host_restore!(ctx, before, values)
-    _host_joined(result, taken, other)
+    _host_joined(result, taken, other, condition)
 end
 
 # Whether `ex` ends a loop around it, or a pass of one. What it did before is seen afterwards.
@@ -2362,13 +2374,13 @@ function _host_iterable(ctx::_JaxContext, iter)
             _each(v -> _jax_python_value(ctx, v), (lo, hi))
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
-            return "range(" * lo.code * ", " * _jax_plus_one(hi) * ")", Int
+            return "range(" * lo.code * ", " * _jax_plus_one(_jax_range_end(ctx, hi)) * ")", Int
         elseif f === Colon() && length(args) == 3
             lo, step, hi = _vector(a -> _jax_expr(ctx, a), _PyVal, args)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, step, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
-            stop = "(" * hi.code * ") + (1 if " * step.code * " > 0 else -1)"
+            stop = "(" * _jax_range_end(ctx, hi).code * ") + (1 if " * step.code * " > 0 else -1)"
             return "range(" * lo.code * ", " * stop * ", " * step.code * ")", Int
         elseif f === vec && length(args) == 1
             # The entries of the matrix itself, also those that the loop stores before it gets there.
@@ -3913,9 +3925,10 @@ end
 # A plate over vectors: the cell as a function, called on each element.
 # Uses the shared plate-invariant chokepoint (`plate_invariants.jl`) to evaluate
 # invariant recipes once inside a nonempty guard before the comprehension.
-function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}, inputs;
-                     split = nothing) where {K,A}
-    body = op.kernel.plan
+Base.@nospecializeinfer function _host_plate(ctx::_JaxContext, recipe::Recipe,
+                     @nospecialize(op::_AuthoredPlateOp), inputs; split = nothing)
+    A = _jax_atomic(op)
+    body = _jax_body(op)
     inputs = [i in A ? v : _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs)]
     inputs = [!(i in A) && _jax_numeric_tuple(v.T) ?
               _PyVal("np.stack(" * v.code * ")", Vector{eltype(v.T)}, true) : v
@@ -4015,9 +4028,10 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
 end
 
 # A scan: the step called on each element of the sequences in turn.
-function _host_scan(ctx::_JaxContext, recipe::Recipe, op::_AuthoredScanOp{K,A,I,H},
-                    inputs) where {K,A,I,H}
-    body = op.kernel.plan
+Base.@nospecializeinfer function _host_scan(ctx::_JaxContext, recipe::Recipe,
+                    @nospecialize(op::_AuthoredScanOp), inputs)
+    A, (I, _) = _jax_atomic(op), _jax_scan_form(op)
+    body = _jax_body(op)
     iterated = [i for i in 2:length(inputs) if !(i in A)]
     shared = [i for i in 2:length(inputs) if i in A]
     order = [1; iterated; shared]
@@ -4070,9 +4084,16 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T)
     name = _jax_identifier(scope.used, hint)
     push!(params, name)
     push!(passed, v)
-    _PyVal(name, T, true, "", "", 0, _host_value_origin(v))
+    function predicate(code)
+        param = _jax_identifier(scope.used, :condition)
+        push!(params, param)
+        push!(passed, _PyVal(code, Bool, true))
+        param
+    end
+    origin = _jax_authored_has_types(v) ? _jax_map_choice(v.origin, predicate) : _host_value_origin(v)
+    _PyVal(name, T, true, "", "", 0, origin)
 end
-function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxCallable)
+Base.@nospecializeinfer function _host_function_input!(scope, params, passed, hint, v::_PyVal, @nospecialize(T::_JaxCallable))
     T.f isa _HostLocalFunction && !isempty(T.f.captures) && !T.f.given &&
         _jax_error("a local named function with captures, passed to another helper, ",
                    "has no host translation")
@@ -4103,7 +4124,7 @@ function _host_input_key(a::_PyVal)
     end
     a.origin isa _JaxRecordLayout && _jax_has_constant(a) &&
         return (a.T, Tuple(_host_input_key(v) for v in a.origin.fields))
-    (a.T, _host_value_origin(a))
+    (a.T, _jax_authored_has_types(a) ? a.origin : _host_value_origin(a))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxAggregate)
     fields = _vector(((i, a),) -> _host_function_input!(scope, params, passed, Symbol(hint, :_, i), a),
@@ -4240,7 +4261,13 @@ function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body
                        "` has no host translation", _jax_where(ctx))
         lines = String["def " * name * "(" * join(params, ", ") * "):"]
         append!(lines, scope.lines)
-        v.T === Union{} || push!(lines, "    return " * v.code)
+        if _jax_authored_has_types(v) && isempty(inner.host.returns)
+            code, result, flat = _jax_function_result(inner, v)
+            ctx.mod.helper_names[(:host_branch_result, name)] = (result, flat)
+            push!(lines, "    return " * code)
+        else
+            v.T === Union{} || push!(lines, "    return " * v.code)
+        end
         push!(ctx.mod.helpers, _host_helper_text(ctx, join(lines, "\n")))
         ctx.mod.helper_names[key] = name
         inferred = if isempty(kw)
@@ -4268,8 +4295,10 @@ function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body
               for (p, a) in _zip(params, passed)]
     isempty(owned) || _host_check_held(ctx, f, given, before)
     symbols = ctx.mod.helper_names[(:host_traceable_symbols, name)]
-    _jax_bind!(ctx, :value, _PyVal(name * "(" * _jax_args(passed) * ")", T, true,
-                                 "", "", 0, symbols))
+    call = _jax_bind!(ctx, :value, _PyVal(name * "(" * _jax_args(passed) * ")", T, true,
+                                         "", "", 0, symbols))
+    branch = get(ctx.mod.helper_names, (:host_branch_result, name), nothing)
+    branch === nothing ? call : _jax_function_return!(ctx, branch..., call.code)
 end
 
 # The Python name of the local whose value `v` is, also of a list that is read as an array.
@@ -4985,7 +5014,7 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
     last_line = lines[end]
     prefix = "    return {"
     startswith(last_line, prefix) || error("prepare_data does not end in its dict")
-    for helper in ("StaticInt" => _JAX_STATIC_INT, (_JAX_PREPARED_BOUNDS[k] for (_, k, _) in bounds)...)
+    for helper in ("StaticInt" => _JAX_STATIC_INT, (_JAX_PREPARED_BOUNDS[k] for (_, k, _) in bounds if k !== :branch_choice)...)
         name, text = helper
         haskey(mod.helper_names, (:helper, name)) && continue
         mod.helper_names[(:helper, name)] = name
@@ -5003,6 +5032,10 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
         at = findfirst(entry -> all(k -> !(k in remaining), entry[3]), pending)
         at === nothing && error("circular prepared layout dependencies")
         name, kind, keys = popat!(pending, at)
+        if kind === :branch_choice
+            push!(out, "    " * result * "[\"" * name * "\"] = np.bool_(" * only(keys) * ")")
+            continue
+        end
         if kind in (:cell_verdict, :cell_index_bound)
             # The operands of the check read the prepared data as `P`.
             push!(out, "    " * result * "[\"" * name * "\"] = " * first(_JAX_PREPARED_BOUNDS[kind]) *
@@ -5237,7 +5270,7 @@ end
 function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::Set{Int}, mapped;
                          compact::Bool = false, complete_domain::Bool = false)
     op = r.op
-    body = op.kernel.plan
+    body = _jax_body(op)
     atomic_inputs = typeof(op).parameters[2]
     length(body.have) == length(r.inputs) || return nothing
     cg = body.graph
@@ -5324,7 +5357,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     shared = Tuple(k for (k, i) in enumerate(kept) if i in atomic_inputs)
     added = Tuple(length(kept) .+ shared_outputs)
     plate = Recipe(r.id, (_tuple(r.inputs[i] for i in kept)..., values...), r.outputs,
-                   _authored_plate_op(kernel, (shared..., added...), op.axis_checks),
+                   _authored_plate_op(kernel, (shared..., added...), getfield(op, :axis_checks)),
                    r.cost, r.cse_key, r.effectful, r.source)
     (; prefix, plate)
 end
@@ -5452,7 +5485,7 @@ function _jax_cell_data!(mod::_JaxModule, split, rp::Plan)
         inputs = plate.op isa _JaxLanePlate ? plate.op.recipe.inputs : plate.inputs
         op = plate.op isa _JaxLanePlate ? plate.op.plate : plate.op
         op isa _AuthoredPlateOp || continue
-        cell = op.kernel.plan
+        cell = _jax_body(op)
         length(cell.have) == length(inputs) || continue
         bound = Set{ValueId}(canon_id(cell.graph, cell.have[i].id) for i in eachindex(inputs)
                              if canon_id(rp.graph, inputs[i].id) in prepared)
@@ -5480,7 +5513,7 @@ function _jax_cell_failure(mod::_JaxModule, split, rp::Plan, e::JAXEmissionError
     # Fusing a gathered row sum can give the emitted cell a new plan. It
     # keeps the graph and recipe ids. Check the id and its data dependencies
     # in the plan that _jax_cell_split will actually split.
-    cell = plate_op.kernel.plan
+    cell = _jax_body(plate_op)
     emitted.graph === cell.graph || return nothing
     plate.op isa _JaxLanePlate && (plate = plate.op.recipe)
     length(cell.have) == length(plate.inputs) || return nothing
@@ -5643,13 +5676,13 @@ data alone (in an order that computes each after its inputs), the boundary
 values the functions read from them, and each function's residual plan over
 its remaining ports followed by those values.
 """
-function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); have_types, keep = (),
+function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); have_types, keep = Symbol[],
                             cells = Dict{Int,Set{Int}}(), host_constants = Set{Int}(),
                             layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}(),
                             helper_names = _AnyTable())
     g = _emission_graph_copy(first(plans).second[1].graph)
     split = Dict{Int,Any}()
-    plans = [fname => (_jax_split_statements(_jax_on_graph(p, g),
+    plans = _JaxPlanEntry[_jax_plan_entry(fname, _jax_split_statements(_jax_on_graph(p, g),
                            Set{ValueId}(canon_id(g, v.id) for v in p.have if _symbol_in(v.name, data_ports)), excluded,
                            Dict(canon_id(g, v.id) => have_types[v.name] for v in p.have), split), w)
              for (fname, (p, w)) in plans]
@@ -5658,7 +5691,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     seen_recipes = Set{Int}()
     constants = Value[]
     seen_values = Set{ValueId}()
-    boundaries = []
+    boundaries = Tuple{Symbol,Plan,Any,Any}[]
     # The plates whose cells `prepare_data` computes in part (`cells`), split
     # once for every function that has them.
     rewrites = Dict{Int,Any}()
@@ -5748,7 +5781,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             if complete_domain
                 # Follow the data-dependent cut inside the cell as well. A
                 # shared structural constant belongs to the compiled program.
-                body = r.op.kernel.plan
+                body = _jax_body(r.op)
                 bound = Set{ValueId}(canon_id(body.graph, port.id)
                     for (port, input) in _zip(body.have, r.inputs)
                     if canon_id(g, input.id) in dependent)
@@ -5764,7 +5797,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                     if parted !== whole
                         body = parted
                         r = Recipe(r.id, r.inputs, r.outputs,
-                                   _authored_plate_op((; plan = body), atomic, r.op.axis_checks),
+                                   _authored_plate_op((; plan = body), atomic, getfield(r.op, :axis_checks)),
                                    r.cost, r.cse_key, r.effectful, r.source)
                     end
                 end
@@ -5862,8 +5895,8 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     prefix = reverse!(kept)
     raw = Value[v for v in p1.have if _symbol_in(v.name, data_ports)]
     remaining = Value[v for v in p1.have if !_symbol_in(v.name, data_ports)]
-    residuals = Any[fname => (_partial_subplan(p, [remaining; constants], p.want, residual), w)
-                    for (fname, p, w, residual) in boundaries]
+    residuals = _JaxPlanEntry[_jax_plan_entry(fname, _partial_subplan(p, [remaining; constants], p.want, residual), w)
+                              for (fname, p, w, residual) in boundaries]
     left = Recipe[]
     for (_, (p, _)) in plans, r in p.recipes
         r.id in excluded && !any(x -> x.id == r.id, left) && push!(left, r)
@@ -6236,6 +6269,12 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         Any[T === nothing ? v.T : T for (v, T) in _zip(values, types)]
     entries = String[]
     for (constant, v, T, name) in _zip(split.constants, values, types, names)
+        # A device-side type test may read the host's decision. Like other
+        # auxiliary inputs the Bool crosses only if the device reads it.
+        if _jax_authored_has_types(v)
+            mod.helper_names[(:prepared_branch, name)] = _jax_map_choice(v.origin,
+                code -> _jax_prepared_bound!(ctx, :branch_choice, code); prepared = true)
+        end
         if _jax_translation_only(v)
             err = JAXEmissionError("returning a callable or reference from `prepare_data` has no host translation")
             producer = get(p.producer, canon_id(p.graph, constant.id), nothing)

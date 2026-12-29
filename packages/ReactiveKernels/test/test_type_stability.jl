@@ -342,8 +342,18 @@ const DERIVATIVE_GAPS =
 const derivative_unstable_warning = (:warn,
     r"the reverse-mode derivative native Enzyme compiles for the prepared program is not type stable")
 
+# Beside another thread a reverse gradient needs a repair that a registered Enzyme
+# cannot report, and the core says so once per process
+# (`test_threaded_reverse_repairs.jl`). Julia 1.12 starts with a second thread.
+asks_for_thread_repair(log) = log.level == Base.CoreLogging.Warn &&
+    log._module === Base.get_extension(ReactiveKernels, :ReactiveKernelsEnzymeExt) &&
+    occursin("concurrent_gc_safepoints", string(log.message))
+const MAY_ASK_FOR_THREAD_REPAIR = !isdefined(Enzyme, :require_dogfood_repairs) &&
+    Threads.nthreads(:default) + Threads.nthreads(:interactive) > 1
+
 @testset "prepared programs are concretely typed" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    asked = 0
     recurse = rk_or_generated(Corpus)
     for (name, spec, bound, args, active) in CASES
         @testset "$name" begin
@@ -352,11 +362,17 @@ const derivative_unstable_warning = (:warn,
                 @test any(op -> op isa ReactiveKernels._LaneAssemble, kernel.callables)
             @test report("$name (native body)",
                          findings(kernel, map(Core.Typeof, args); recurse))
-            prepared = name in DERIVATIVE_GAPS ?
+            prepared = if name in DERIVATIVE_GAPS
                 @test_logs(derivative_unstable_warning,
-                           prepare_ad(kernel, backend, args...; active)) :
-                @test_logs(min_level = Base.CoreLogging.Warn,
                            prepare_ad(kernel, backend, args...; active))
+            else
+                logs, ad = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+                    prepare_ad(kernel, backend, args...; active)
+                end
+                asked += count(asks_for_thread_repair, logs)
+                @test isempty(filter(!asks_for_thread_repair, logs))
+                ad
+            end
             @test report("$name (gradient call)",
                          ad_call_findings(prepared, args...; recurse))
             if DERIVATIVE_REPORT
@@ -366,6 +382,7 @@ const derivative_unstable_warning = (:warn,
             end
         end
     end
+    @test asked <= Int(MAY_ASK_FOR_THREAD_REPAIR)
 end
 
 uninferred_warning(name) = (:warn, Regex("`$name` is not concretely typed"))
@@ -406,6 +423,40 @@ values_level() do
 
     # A scan step's uninferred value is named with the scan that encloses it.
     @test_logs (:warn, r"`next` in the body of `path` is not concretely typed.*uninferred_curve\(x, a\)") prepare(U.step_arm)
+end end
+
+# A cell with several number types: the warning says what to write.
+@kernel cell_or_zero(x::Vector{Float64}) = begin
+    q = plate(x) do xi
+        xi > 0 ? xi : 0
+    end
+    total = sum(q)
+end
+@kernel cell_or_its_zero(x::Vector{Float64}) = begin
+    q = plate(x) do xi
+        xi > 0 ? xi : zero(xi)
+    end
+    total = sum(q)
+end
+@kernel cell_or_zero_untyped(x, s) = begin
+    q = plate(x) do xi
+        xi > 0 ? xi : 0
+    end
+    total = s * sum(q)
+end
+@testset "a cell of two number types is told to use `zero(xi)`" begin
+values_level() do
+    advice = r"The cell value of `q` is not concretely typed.*It can return (`Float64` or `Int64`|`Int64` or `Float64`),.*incorrect gradient.*write `zero\(xi\)`"
+    @test_logs (:warn, advice) prepare(cell_or_zero)
+    @test_logs min_level = Base.CoreLogging.Warn prepare(cell_or_its_zero)
+    # An input without a type: its example tells. Whole numbers have one type here.
+    untyped = @test_logs min_level = Base.CoreLogging.Warn prepare(cell_or_zero_untyped)
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    @test_logs (:warn, advice) prepare_ad(untyped, backend, [0.5, -1.0], 1.5; active = :s)
+    @test_logs min_level = Base.CoreLogging.Warn prepare_ad(untyped, backend, [1, -1], 1.5; active = :s)
+    # A function whose result has no known type keeps its own advice.
+    @test ReactiveKernels._several_number_types(Union{Float32,Float64,Int8})
+    @test !any(ReactiveKernels._several_number_types, (Any, Real, Float64, Union{Missing,Float64}, Union{Float64,Vector{Float64}}))
 end end
 
 # `type_stability = :error` refuses the program instead of warning (snag

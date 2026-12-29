@@ -100,10 +100,16 @@ function _cpp_cell_producer!(ctx, plan, recipe, op::_CellProducer, args)
     _pointwise_cell_form(form) || _cpp_error(ctx, "no translation for the rows of `", only(r.outputs).name,
         "`, a value of the form ", form.kind)
     n = _cpp_cell_length!(ctx, args[form.leaves])
+    at_row = Dict{Vector{Int},Recipe}()
     function read(ctx, i)
         entries = Any[j in form.leaves ? _cpp_cell_entry(ctx, a, i) : a for (j, a) in enumerate(args)]
         r.op isa _AuthoredPlateOp && return _cpp_plan_call(ctx, r.op.kernel.plan, entries)
-        _cpp_written_recipe(ctx, r, r.op, entries)
+        held = _held_operands(form) do j
+            T = _cpp_operand_type(entries[j])
+            form.roles[j] === :leaf ? T : eltype(T)
+        end
+        row = get!(() -> _row_recipe(r, form, held), at_row, held)
+        _cpp_written_recipe(ctx, row, row.op, entries)
     end
     _CppCellRows(T, n, read)
 end

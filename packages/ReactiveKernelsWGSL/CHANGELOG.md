@@ -8,7 +8,7 @@
 - `wgsl_source` throws a `WGSLEmissionError` that names the function and the types of its
   arguments where a function has no method for an item's arrays. With a factorization
   among the arguments, as in the gradient of a normal density over the columns of a
-  matrix, it ended in a `MethodError`. Requires ReactiveKernels 0.2.425.
+  matrix, it ended in a `MethodError`. Requires ReactiveKernels 0.2.445.
 
 ## 0.1.7
 
