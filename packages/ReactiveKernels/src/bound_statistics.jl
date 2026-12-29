@@ -587,16 +587,16 @@ end
 # ‖R_p * (θ[perm] - θ̂[perm])‖² of block `b`, `θ` read by `entry(c)`. Only the
 # statistics' own arrays are read in bounds: a live source keeps its bounds
 # check, so an index value beyond it raises as the row-wise gather does.
-@inline function _ls_block_norm(s::_LSStatistics, b::Int, entry::F) where {F}
+@inline _ls_block_norm(s::_LSStatistics, b::Int, entry::F) where {F} =
+    _ls_distance_norm(s, b, p -> (entry(p) - @inbounds(s.hi[b, p])) - @inbounds(s.lo[b, p]))
+# The same with the distance `θ[p] - θ̂[p]` given by `distance(p)`.
+@inline function _ls_distance_norm(s::_LSStatistics, b::Int, distance::F) where {F}
     k = s.k
     total = 0.0
     for r in 1:k
         u = 0.0
         for c in r:k
-            p = @inbounds s.perm[b, c]
-            x = entry(p)
-            d = (x - @inbounds(s.hi[b, p])) - @inbounds(s.lo[b, p])
-            u += @inbounds(s.factor[b, r, c]) * d
+            u += @inbounds(s.factor[b, r, c]) * distance(@inbounds s.perm[b, c])
         end
         total += u * u
     end
@@ -610,10 +610,47 @@ The residual sum of squares at `θ`, the concatenation of `sources` (numbers
 and vectors, in the order of the design's columns).
 """
 function _ls_rss_dense(s::_LSStatistics, sources::Tuple)
-    _ls_sources_length(sources) == s.k || throw(DimensionMismatch(
-        "least-squares statistics of $(s.k) parameters read $(_ls_sources_length(sources))"))
+    _ls_check_sources(s, sources)
     s.rss0 + _ls_block_norm(s, 1, j -> _ls_dense_entry(sources, j))
 end
+# Numbers only: how many there are is known to the compiler, and each is looked up
+# once. The operations and their order are those of `_ls_distance_norm`.
+function _ls_rss_dense(s::_LSStatistics, sources::Tuple{Vararg{Number}})
+    _ls_check_sources(s, sources)
+    s.rss0 + _ls_dense_norm(s, _ls_distances(s, sources))
+end
+@inline _ls_dense_norm(s::_LSStatistics, d::Tuple{T,Vararg{T}}) where {T} =
+    foldl((total, u) -> total + u * u, _ls_triangle(s, d); init = 0.0)
+# Distances of different types, as a dual number beside a `Float64`: which of them the
+# fit's order asks for is known only in the call, and indexing them there would box it.
+@inline _ls_dense_norm(s::_LSStatistics, d::Tuple) =
+    _ls_distance_norm(s, 1, p -> _ls_dense_entry(d, p))
+@inline _ls_check_sources(s::_LSStatistics, sources::Tuple) =
+    _ls_sources_length(sources) == s.k || throw(DimensionMismatch(
+        "least-squares statistics of $(s.k) parameters read $(_ls_sources_length(sources))"))
+
+# `θ - (hi + lo)` of a dense block of numbers, in the author's order.
+@inline _ls_distances(s::_LSStatistics, sources::Tuple{Vararg{Number,K}}) where {K} =
+    ntuple(j -> (sources[j] - @inbounds(s.hi[1, j])) - @inbounds(s.lo[1, j]), Val(K))
+# `R d[perm]`, one number for each row of the triangle. Up to `_LS_WRITTEN_OUT` columns
+# its k(k + 1)/2 products are written out, above that they are a loop.
+const _LS_WRITTEN_OUT = 16
+@inline function _ls_triangle(s::_LSStatistics, d::NTuple{K,Any}) where {K}
+    sorted = ntuple(c -> @inbounds(d[s.perm[1, c]]), Val(K))
+    K <= _LS_WRITTEN_OUT ? _ls_rows_written_out(s, sorted) : _ls_rows_looped(s, sorted)
+end
+@inline @generated function _ls_rows_written_out(s::_LSStatistics, d::NTuple{K,Any}) where {K}
+    row(r) = foldl((u, c) -> :($u + @inbounds(s.factor[1, $r, $c]) * d[$c]), r:K; init = 0.0)
+    Expr(:tuple, (row(r) for r in 1:K)...)
+end
+@inline _ls_rows_looped(s::_LSStatistics, d::NTuple{K,Any}) where {K} =
+    ntuple(Val(K)) do r
+        u = 0.0
+        for c in r:K
+            u += @inbounds(s.factor[1, r, c]) * d[c]
+        end
+        u
+    end
 
 """
     _ls_rss_grouped(s, sources)

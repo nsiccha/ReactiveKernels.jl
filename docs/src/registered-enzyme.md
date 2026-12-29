@@ -16,6 +16,15 @@ We also saw the process stop when a gradient prepared with `prepare_nonallocatin
 
 On Julia 1.10, a gradient through a vector that grows with `push!` can be wrong without an error. The smallest case in `benchmark/repro_enzyme_vector_push.jl` is `s = [x[1]^2]; push!(s, x[2]^2); s[1] + 3s[2]`: the derivative in `x[1]` came out as 0, and `2x[1]` is right. On Julia 1.10, four of the six functions in that file gave wrong gradients with Enzyme 0.13.233, 0.13.238 and 0.13.239 (the first two on 1.10.14, the last on 1.10.12). On Julia 1.12.7 the same four were right with all three versions, but a function that keeps its numbers in a `Vector{Any}` stopped with an `IllegalTypeAnalysisException`. The one function whose vector has its length from the start was right in all six runs. No other registered version was run. The fault is in Enzyme: its `dogfood` line got all six right on both Julia versions, at `997c1cc0` with libEnzyme build `26c3539c` on 1.10.12 and at `450d6d98` with build `f534cd91` on 1.12.7.
 
+## Loops over a triangle
+
+On Julia 1.12, a gradient through a double loop over a triangle, `for r in 1:k, c in r:k`, can be wrong without an error. It happened where the loop reads a tuple and the program compares the tuple's length with `k` first, so that the compiler knows how often the loops run. In `benchmark/repro_enzyme_triangle_of_known_length.jl`, which needs only Enzyme, exactly the products with `c >= r + 2` are then missing from the slopes. **Your own code can meet this too.**
+
+- **At which length** depends on what stands in the loop. Of the lengths 1 to 10, the sum of `x[p[c]] - h[p[c]]` was wrong at 6, the same with weights at 5, and the form of our stored fit at 4. The other lengths were right, and so was each of 1 to 10 without the comparison, and with every number looked up once in front of the loops.
+- **Versions:** registered Enzyme 0.13.239 and 0.13.240 gave this on Julia 1.12.7. On Julia 1.10.12, 0.13.240 got every case right, and so did Enzyme's `dogfood` line at `450d6d98` with libEnzyme build `f534cd91`.
+- **In ReactiveKernels before 0.2.445,** a normal density with bound data and four coefficients as separate numbers met it, where its sum of squares came from the stored fit. With one density over 2,000 rows, one slope was off by 0.4 %.
+- **Since 0.2.445** that sum looks each coefficient up once, and `test_fit_slopes.jl` compares its slopes with exact ones. This does not repair Enzyme.
+
 ## Plate cells that find their indices with a passed function
 
 On Julia 1.10, the gradient of some plate cells throws with registered Enzyme 0.13.238 and 0.13.239. Their values are right, and no gradient came out wrong. Two errors occur:
