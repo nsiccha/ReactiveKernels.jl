@@ -15,8 +15,8 @@ end
 struct _AskedOperation{F}
     f::F
 end
-(op::_AskedOperation)(args...) =
-    (x = op.f(args...); _any_of(a -> _is_other_function(a), args) ? _owned_copy(x) : x)
+@inline (op::_AskedOperation)(args::Vararg{Any,N}) where {N} =
+    _owned_copy_beside(op.f(args...), args...)
 
 # `f` makes its own array but its entries can be such arrays.
 struct _KeptEntries{F}
