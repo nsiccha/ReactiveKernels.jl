@@ -86,7 +86,7 @@ on the way to it, for one entry, is within a factor of `n` of the largest one.
 The reverse multiplies the slope of one step by that of the step before it, as Enzyme's does. The
 first can be infinite where the product is not. With `sigma = exp(t)`, the slope in `t` of the log
 density of `normal(mu, sigma)` is `Inf` once `sum(abs2, y .- mu) / sigma^3` is above the largest
-number. With a sum of squares of 200 that is so at `t = -235` and below, where the slope is 2.6e206.
+number. With a sum of squares of 200 this happens at `t = -235`, where the correct slope is about 2.6e206.
 
 Where a factor is infinite, the result may be `NaN` where Julia's own method leaves a zero
 out: `dot(x, A, y)` is computed as `dot(x, A * y)`, and Julia skips the columns of `A` for

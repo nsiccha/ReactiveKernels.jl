@@ -74,6 +74,18 @@ end
 @kernel log_of_quotients(w::Float64, y::V, a::V) = begin
     lp::Float64 = sum(a .* log.(w ./ y))
 end
+@kernel log_of_quotients_by_entry(w::V, y::V, a::V) = begin
+    lp::Float64 = sum(a .* log.(w ./ y))
+end
+@kernel log_of_quotients_in_cells(w::Float64, y::V, a::V) = begin
+    lp::Float64 = sum(plate(y, a) do yi, ai; ai * log(w / yi); end)
+end
+@kernel log_of_quotient_columns(w::V, y::Matrix{Float64}, a::Matrix{Float64}) = begin
+    lp::Float64 = sum(a .* log.(w ./ y))
+end
+@kernel whole_and_short(k::Vector{Int64}, x::Vector{Float32}) = begin
+    lp = sum(plate(k, x) do ki, xi; log(exp(ki) + exp(xi)); end)
+end
 @kernel log_of_exponentials(w::Float64, q::V, a::V) = begin
     lp::Float64 = sum(a .* log.(w ./ exp.(q)))
 end
@@ -552,6 +564,43 @@ end
     @test slopes(Shorter.log_of_quotients, :w, 4.0, [4.0, 4.0], -a) == -2.0^1022
     @test slopes(Shorter.log_of_quotients, :w, 4.0, Float64[], Float64[]) == 0
     @test slopes(Shorter.log_of_exponentials, :w, 1.5, zeros(2), a) ≈ 2 * (2.0^1023 / 1.5) rtol = 1e-15
+end
+@testset "the slope of a logarithm, where each step is an ordinary number" begin
+    # The weights nearly cancel, so the sum of the slopes shows how each of them is rounded. The right one is 1.
+    u = 2.0^51
+    a = [u, u + 1, -2u + 2]
+    slope(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :w))(args...))
+    for y in ([5.0, 3.0, 3.0], [5.0, 7.0, 11.0])
+        @test slope(Shorter.log_of_quotients, 3.0, y, a) === 1.0
+        @test slope(Shorter.log_of_quotients_in_cells, 3.0, y, a) === 1.0
+        @test slope(Shorter.log_of_quotient_columns, [3.0], permutedims(y), permutedims(a)) == [1.0]
+    end
+    # The right slope is the largest number.
+    @test slope(Shorter.log_of_quotients, 0.75, [1.1, 1.1], [0x1.9800000000001p+1021, 0x1.19fffffffffffp+1023]) === floatmax()
+    # A step to the slope is not a normal number in the last three entries: `w / y` in the first of
+    # them, `a / (w / y)` in the others, where it is tiny and 0. They are `a / w`, the rest keep every bit.
+    w, y = [3.0, 3.0, 3.0, 1.7 * 2.0^-70, 3.0, 3.0], [5.0, 7.0, 3.0, 2.0^1000, 2.0^-1000, 2.0^-1000]
+    a = 2.0^-100 .* [u, u + 1, -2u + 2, 1.3, 1.1 * 2.0^40, -0.75]
+    @test issubnormal(w[4] / y[4]) && issubnormal(a[5] / (w[5] / y[5])) && a[6] / (w[6] / y[6]) == 0
+    terms = slope(Shorter.log_of_quotients_by_entry, w, y, a)
+    @test terms[1:3] == ((a ./ (w ./ y)) ./ y)[1:3]
+    @test terms[4:6] == a[4:6] ./ w[4:6]
+    # What is 0, infinite or `NaN` by right stays so.
+    @test isequal(slope(Shorter.log_of_quotients_by_entry, [1.5, 0.0, Inf, NaN], [2.0, 2.0, 2.0, 2.0], [0.0, 3.0, 3.0, 3.0]), [0.0, Inf, 0.0, NaN])
+    # Sums that were right because two errors cancelled: the last term was 0 in the first and tiny
+    # on the way in the second, and is right now (todo `1ovqamw`).
+    w, y = 3.0, [3.0, 3.0, 3.0, 2.0^-1000]
+    @test_broken slope(Shorter.log_of_quotients, w, y, 2.0^-100 .* [u, u + 1, -2u + 2, -0.75]) * 2.0^100 == 0.75   # 0.5
+    y[4] = 2.0^-974
+    @test_broken slope(Shorter.log_of_quotients, w, y, 2.0^-100 .* [u, u + 1, -2u + 2, 2.25]) * 2.0^100 == 1.75    # 1.5
+end
+@testset "the slope beside a whole number, where the other number has 32 bits" begin
+    g = prepare(gradient_kernel(Shorter.whole_and_short; active = :x))
+    value, slope = g([1, 3], Float32[1, 0.5])
+    @test value isa Float64
+    @test value ≈ 1 + log(2) + log(exp(3) + exp(0.5)) rtol = 1e-15
+    @test slope isa Vector{Float32}
+    @test slope ≈ Float32[0.5, 1 / (1 + exp(2.5))] rtol = 4eps(Float32)
 end
 @testset "a slope that is still wrong far out" begin
     slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))

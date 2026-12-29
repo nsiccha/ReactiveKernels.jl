@@ -122,6 +122,40 @@ function without(b::Builder, T::Type, x, y)
     rest === nothing ? nothing : times!(b, T, one, rest)
 end
 same_atom(x, y) = x isa Number && y isa Number ? x == y : x === y
+# A slope as the reverse writes it, `near`, and `far`, which equals it but for rounding, where `near` is 0
+# or not finite because a number on the way to it left the range. Any other `near` stays as it is: a sum
+# of slopes that nearly cancel depends on how each of them is rounded.
+@inline unless_lost(near, far) = ifelse(isfinite(near) & (near != 0), near, far)
+# A step on the way to `near`. Below the smallest normal number it has lost digits, and 0 in its place
+# lets `unless_lost` take `far`.
+@inline unless_tiny(x) = ifelse(abs(x) < floatmin(x), zero(x), x)
+is_arithmetic(::Union{typeof(unless_lost),typeof(unless_tiny)}) = true
+function where_lost!(b::Builder, T::Type, near, far)
+    near isa Symbol && far !== nothing || return near
+    s, other = made_by(b, near), made_by(b, far)
+    if s !== nothing && s.f === unless_empty
+        far = other !== nothing && other.f === unless_empty ? first(other.args) : far
+        return counted!(b, T, where_lost!(b, T, first(s.args), far), s.args[2])
+    end
+    # One choice is enough: between what the reverse writes and what has lost the least.
+    one, two = both_ways(b, near), both_ways(b, far)
+    one === nothing || (near = first(one))
+    two === nothing || (far = last(two))
+    (minus, near), (opposite, far) = unsigned(b, near), unsigned(b, far)
+    kind = eltype(atom_type(b, near))
+    far isa Number ? (far = kind(far)) : eltype(atom_type(b, far)) === kind || return minus ? negative!(b, T, near) : near
+    minus == opposite || (far = negative!(b, T, far))
+    slope = over_entries!(b, unless_lost, near, far)
+    minus ? negative!(b, T, slope) : slope
+end
+# `(near, far)` of a slope that `where_lost!` wrote. The next step of the reverse goes on with both, as
+# a factor of its own can cancel in either, and chooses again.
+function both_ways(b::Builder, c)
+    minus, x = unsigned(b, c)
+    s = made_by(b, x)
+    s !== nothing && s.f === unless_lost || return nothing
+    Tuple(minus ? negative!(b, eltype(atom_type(b, a)), a) : a for a in s.args)
+end
 # The cotangent `c` of `w / y` times its slope `1 / y` in `w`. Where `c` is `n / (w / y)`, as
 # from `log(w / y)`, this is `n / w`, also if `w / y` is 0 or infinite.
 function over_the_divisor!(b::Builder, T::Type, c, y)
@@ -129,8 +163,9 @@ function over_the_divisor!(b::Builder, T::Type, c, y)
     s = made_by(b, x)
     quotient = by_entries(b, s) && s.f === (/) && s.args[2] isa Symbol ? get(b.definitions, s.args[2], nothing) : nothing
     by_entries(b, quotient) && quotient.f === (/) && same_atom(quotient.args[2], y) || return over!(b, T, c, y)
-    rest = over!(b, T, s.args[1], quotient.args[1])
-    minus ? negative!(b, T, rest) : rest
+    step = over_entries!(b, unless_tiny, over!(b, T, s.args[1], over_entries!(b, unless_tiny, s.args[2])))
+    slope = where_lost!(b, T, over!(b, T, step, y), over!(b, T, s.args[1], quotient.args[1]))
+    minus ? negative!(b, T, slope) : slope
 end
 # `ifelse.(condition, x, y)` of the reverse with a side that is the number 0, as
 # `(condition, x, y)`. What it is multiplied by goes to the other side alone: a
@@ -180,16 +215,6 @@ function summed!(b::Builder, T::Type, c)
     s.f === (/) && is_number(atom_type(b, s.args[2])) && return over!(b, T, summed!(b, T, s.args[1]), s.args[2])
     s.f === (*) && length(s.args) == 2 && return summed_product!(b, T, s.args...)
     write!(b, sum, with_bits!(b, T, c))
-end
-# The slope in the numerator `w` of `w ./ y`, for one number `w`. Entries `n ./ w`, as
-# `over_the_divisor!` gives them, are summed as they are: `sum(n)` can be infinite where
-# their sum is not.
-function summed_quotients!(b::Builder, T::Type, c, w)
-    minus, x = unsigned(b, c)
-    s = made_by(b, x)
-    by_entries(b, s) && s.f === (/) && same_atom(s.args[2], w) || return summed!(b, T, c)
-    total = write!(b, sum, with_bits!(b, T, x))
-    minus ? negative!(b, T, total) : total
 end
 function summed_product!(b::Builder, T::Type, x, y)
     # A number stays with whole numbers, which it makes floating-point ones: a sum
@@ -297,6 +322,8 @@ end
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
 function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     p isa Number && iszero(p) && return nothing
+    ways = both_ways(b, c)
+    ways === nothing || return where_lost!(b, T, (scaled!(b, T, way, p, rule) for way in ways)...)
     choice = selected(b, c)
     if choice !== nothing
         condition, x, y = choice
@@ -508,20 +535,26 @@ function entry_rule!(w::Sweep, s::Statement, c)
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
     kept = s.f === convert ? s.args[2] : s.f in (after, identity) ? s.args[1] : nothing
     kept === nothing || return is_active(b, kept) ? hand_entries!(w, s, kept, c) : nothing
-    # The slope of `p = logistic(x)` is `p * logistic(-x)`. A cotangent `n / p`, as from
-    # `log(3 * p)`, leaves `n * logistic(-x)`, also where `p` is so small that `1 / p` is infinite.
-    if s.f === logistic
-        (minus, n), rule = unsigned(b, c), Rule(show_call(s.ref, s.dotted), Dict{Symbol,Any}(:x => only(s.args)), nothing)
-        n = without(b, T, n, s.name)
-        n === nothing || return hand_entries!(w, s, only(s.args), scaled!(b, T, minus ? negative!(b, T, n) : n, :($logistic(-x)), rule))
-    end
     rule, partials = rule_of(with_its_exponent(b, s))
     partials === nothing && refuse("no derivative is known for ", rule.call)
     for (x, p) in zip(s.args, partials)
         is_active(b, x) || continue
         p === nothing && refuse(rule.call, " has no derivative in `", x, "`")
-        hand_entries!(w, s, x, scaled!(b, T, c, p, rule))
+        slope = scaled!(b, T, c, p, rule)
+        s.f === logistic && (slope = where_lost!(b, T, slope, without_the_logistic!(b, T, s, c, rule)))
+        hand_entries!(w, s, x, slope)
     end
+end
+
+# The slope of `p = logistic(x)` is `p * logistic(-x)`. A cotangent `n / p`, as from `log(3 * p)`, leaves
+# `n * logistic(-x)`, also where `p` is so small that `1 / p` is infinite. `nothing` for any other cotangent.
+function without_the_logistic!(b::Builder, T::Type, s::Statement, c, rule::Rule)
+    ways = both_ways(b, c)
+    minus, n = unsigned(b, ways === nothing ? c : last(ways))
+    n = without(b, T, n, s.name)
+    n === nothing && return nothing
+    x = only(s.args)
+    scaled!(b, T, minus ? negative!(b, T, n) : n, :($logistic(-x)), Rule(rule.call, Dict{Symbol,Any}(:x => x), nothing))
 end
 
 # A number that the elementwise step `s` read for every entry collects all of them.
@@ -534,8 +567,7 @@ function hand_entries!(w::Sweep, s, x, c)
     atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))
-        c = !is_array(atom_type(b, c)) ? times!(b, T, c, count) :
-            s.f === (/) && x === first(s.args) ? summed_quotients!(b, T, c, x) : summed!(b, T, c)
+        c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, count)
         c = counted!(b, T, c, count)
     end
     give!(w, x, c)

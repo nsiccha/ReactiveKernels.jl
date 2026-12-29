@@ -1075,6 +1075,13 @@ end
     out = sum(log.(p))
     return out
 end
+# One named probability stands in the exponent of the next.
+@kernel stable_logistic_nested(x::Vector{Float64}) = begin
+    p = logistic.(_counted_double(x))
+    t = logistic.(_counted_double(p))
+    out = sum(log1p.(.-p)) + sum(log1p.(.-t)) + sum(p)
+    return out
+end
 @testset "the written logistic with dots, of which both logarithms are read" begin
     x = collect(range(-50.0, 50.0; length = 1000))
     exact(x) = sum(u -> _log_sigmoid(u) / 4 + 3 * _log_sigmoid(-u) / 4, big.(x))
@@ -1095,6 +1102,16 @@ end
         value = k(x)
         @test _SIGMOID_CALLS[] == 1
         @test _close(value, exact(2x))
+    end
+    nested(x) = sum(u -> (v = 1 / (1 + exp(-2u)); _log_sigmoid(-2u) + _log_sigmoid(-2v) + v), big.(x))
+    for p in _STABLE_REWRITE_PREPARERS
+        k = p === prepare ? p(stable_logistic_nested) : p(stable_logistic_nested, x)
+        for input in (x, reverse(x) .+ 0.5)
+            _SIGMOID_CALLS[] = 0
+            value = k(input)
+            @test _SIGMOID_CALLS[] == 2
+            @test _close(value, nested(input))
+        end
     end
     @test_throws MethodError prepare(stable_dotted_sigmoid_minus)((0.5, 40.0))
     @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14

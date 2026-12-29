@@ -4,8 +4,9 @@
 
 - **Fixed, a slope that was `Inf` far out:** that of `log.(3 .* logistic.(x))` in `x` below -709, also with a parameter, data or
   a division in place of the 3, and that of `log.(w ./ exp.(x))` in `w` beyond 709 on either side. The same goes for one number.
-  The slope in a single `w` of `sum(a .* log.(w ./ y))` is now `sum(a ./ w)`. It rounds differently from before, which shows where
-  the terms of `a` nearly cancel: mostly nearer to the right number, and for some data further from it.
+  That of `a .* log.(w ./ y)` in `w` could be twice the right one, where a step in between was too small to hold all digits.
+  Of the terms that a slope adds up, only those change where a step in between was 0, not finite or that small. So a sum
+  of terms that nearly cancel can be off now where it was right because two errors cancelled.
 
 ## 0.1.9
 

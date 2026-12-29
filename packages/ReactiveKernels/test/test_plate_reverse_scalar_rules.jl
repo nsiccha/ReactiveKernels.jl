@@ -229,6 +229,40 @@ end
     end
 end
 
+# A whole number meets one of 32 bits inside a stable form: the value has Julia's type, the slope that of `x`.
+@kernel whole_and_short(k::Vector{Int64}, x::Vector{Float32}) = begin
+    cells = plate(k, x) do ki, xi
+        log(exp(ki) + exp(xi))
+    end
+    total = sum(cells)
+    return total
+end
+@kernel by_whole_exponent(k::Vector{Int64}, x::Vector{Float64}) = begin
+    cells = plate(k, x) do ki, xi
+        xi * log(1.0f0 + exp(ki))
+    end
+    total = sum(cells)
+    return total
+end
+@testset "a whole number in a stable form of a plate" begin
+    with_plate_reverse(true) do
+        backend = AutoEnzyme(; mode = Enzyme.Reverse)
+        # Enzyme takes the first plate as it stands, the second has generated rules.
+        k, x = [1, 3], Float32[1, 0.5]
+        value, slope = ad_value_and_gradient(prepare_ad(prepare(whole_and_short), backend, k, x; active = :x), k, x)
+        @test value isa Float64
+        @test value ≈ 1 + log(2) + log(exp(3) + exp(0.5)) rtol = 1e-15
+        @test slope isa Vector{Float32}
+        @test slope ≈ Float32[0.5, 1 / (1 + exp(2.5))] rtol = 4eps(Float32)
+        f, x = prepare(by_whole_exponent), [2.0, 0.5]
+        report = plate_reverse_report(f, (2,))
+        @test !isempty(report) && all(r -> last(r) == "rule", report)
+        value, slope = ad_value_and_gradient(prepare_ad(f, backend, k, x; active = :x), k, x)
+        @test slope ≈ [log(1 + exp(1)), log(1 + exp(3))] rtol = 1e-15
+        @test value ≈ 2log(1 + exp(1)) + log(1 + exp(3)) / 2 rtol = 1e-15
+    end
+end
+
 @testset "joint scalar cuts retain the generator's lazy control flow" begin
     # Exercise the generator directly, independently of the opaque conditional
     # callable boundary above. The predicate's deliberately unusable partial
@@ -299,6 +333,13 @@ end
         for u in (0.3, -2.0, -709.9, -800.0), y in (0.7, 1e-5, 0.0)
             @test isequal(g(y, u, exp(-u)), reference(y, u, exp(-u)))
         end
+    end
+    # A whole number beside one of 32 bits.
+    expanded = RK._pr_expand_stable_helper(RK._rk_log_add_of, Any[exp_ref, :k, exp_ref, :x], RK._PRCtx(@__MODULE__, 0))
+    @test expanded !== nothing
+    g = RK.compile(:((k, x) -> $expanded))
+    for k in (1, -3, 800), x in (1.0f0, 0.5f0, -90.0f0)
+        @test g(k, x) === RK._rk_log_add_of(exp, k, exp, x)
     end
 end
 end
