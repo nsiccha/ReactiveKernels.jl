@@ -79,16 +79,18 @@ function _jax_lane_pruned(r::Recipe)
     Recipe(r.id, r.inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, source)
 end
 
-# Run `f`, the translation of recipe `r` over `inputs`, knowing the conditions
-# of its decided branches (`_JAX_FACTS`): every cell of the pattern gave each
-# its decided value, so `log(m)` in the arm of `m > 0` needs no domain check,
-# as before its branch was pruned. A condition that takes statements of its
-# own is left out: the cell does not compute it.
-function _jax_with_lane_facts(f, ctx::_JaxContext, r::Recipe, op, inputs)
-    ctx.host === nothing && !isempty(_JAX_LANE_DECISIONS) && _has_source(r) || return f()
+# Run `f(ctx, p, r, op, inputs)`, the translation of recipe `r` over `inputs`,
+# knowing the conditions of its decided branches (`_JAX_FACTS`): every cell of
+# the pattern gave each its decided value, so `log(m)` in the arm of `m > 0`
+# needs no domain check, as before its branch was pruned. A condition that takes
+# statements of its own is left out: the cell does not compute it. `f` takes its
+# arguments here: a closure over `op` would be of a type of its own per operation.
+Base.@nospecializeinfer function _jax_with_lane_facts(f, ctx::_JaxContext, p::Plan, r::Recipe,
+                                                      @nospecialize(op), inputs)
+    ctx.host === nothing && !isempty(_JAX_LANE_DECISIONS) && _has_source(r) || return f(ctx, p, r, op, inputs)
     decided = Pair{Any,Bool}[]
     _jax_lane_decided!(decided, r.source)
-    isempty(decided) && return f()
+    isempty(decided) && return f(ctx, p, r, op, inputs)
     scope, facts, effects = ctx.scope, length(_JAX_FACTS), _jax_effects_mark()
     names, mod = _recipe_source_names(r), _jax_source_module(op)
     try
@@ -101,7 +103,7 @@ function _jax_with_lane_facts(f, ctx::_JaxContext, r::Recipe, op, inputs)
         end
         ctx.scope = scope
         _jax_restore_effects!(effects)
-        return f()
+        return f(ctx, p, r, op, inputs)
     finally
         ctx.scope = scope
         resize!(_JAX_FACTS, facts)
@@ -368,8 +370,8 @@ end
 function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     op = r.op
     op isa _AuthoredPlateOp || return nothing
-    body = op.kernel.plan
-    atomic_inputs = typeof(op).parameters[2]
+    body = _jax_body(op)
+    atomic_inputs = _vector(Int, _items(typeof(op).parameters[2]))
     length(body.have) == length(r.inputs) && length(r.outputs) == 1 &&
         length(body.want) == 1 || return nothing
     # Graph types may be unknown (`Any`); emission checks the argument
@@ -380,10 +382,10 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     port_of = Dict{ValueId,Int}(canon_id(cg, v.id) => i for (i, v) in enumerate(body.have))
     nested = _jax_ragged_sum_ports(body, op, port_of)
     if nested !== nothing
-        body = first(body.recipes).op.kernel.plan
+        body = _jax_body(first(body.recipes).op)
         cg = body.graph
-        port_of = Dict(canon_id(cg, v.id) => i for (v, i) in _zip(body.have, nested))
-        atomic_inputs = _jax_ragged_atomic(op, nested, valtype.(r.inputs))
+        port_of = Dict{ValueId,Int}(canon_id(cg, v.id) => i for (v, i) in _zip(body.have, nested))
+        atomic_inputs = _jax_ragged_atomic(op, nested, valtype.(r.inputs))::Vector{Int}
     end
     # Each argument is shared (passed whole: a `Ref`, or a number), a lane
     # vector (its entries are the cells, which a pattern gathers), or of a
@@ -412,14 +414,14 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     patterns = _jax_lane_patterns(sources, points)
     patterns === nothing && return nothing
     # Conditions no pattern decides are not computed.
-    used = sort!(unique(k for pat in patterns for (k, _) in pat))
-    renumber = Dict(k => j for (j, k) in enumerate(used))
-    conditions = [last(points[k]) for k in used]
+    used = sort!(unique(Int[k for pat in patterns for (k, _) in pat]))
+    renumber = Dict{Int,Int}(k => j for (j, k) in enumerate(used))
+    conditions = _JaxLaneCondition[last(points[k]) for k in used]
     nodes = Any[first(points[k]) for k in used]
-    patterns = [[renumber[k] => v for (k, v) in pat] for pat in patterns]
+    patterns = Vector{Pair{Int,Bool}}[Pair{Int,Bool}[renumber[k] => v for (k, v) in pat] for pat in patterns]
     # The plate inputs the conditions read, and at least one mapped one, whose
     # entries are the cells.
-    read = sort!(unique(p for c in conditions for p in c.ports if p != 0))
+    read = sort!(unique(Int[p for c in conditions for p in c.ports if p != 0]))
     if nested !== nothing
         read = sort!(union(read, lane_ports))
     elseif !any(in(lane_ports), read)
@@ -427,9 +429,9 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
         sort!(read)
     end
     stem = _jax_stable_name(first(r.outputs).name)
-    lanes = [Value(Symbol(stem, :_lanes_, j), Vector{Int}) for j in eachindex(patterns)]
+    lanes = Value[Value(Symbol(stem, :_lanes_, j), Vector{Int}) for j in eachindex(patterns)]
     layout = nested === nothing ? (:_lane_order,) : (:_lane_rows, :_lane_columns, :_row_lengths)
-    extra = [Value(Symbol(stem, suffix), Vector{Int}) for suffix in layout]
+    extra = Value[Value(Symbol(stem, suffix), Vector{Int}) for suffix in layout]
     prefix = Recipe(_jax_lane_prefix_id(r.id), _tuple(r.inputs[i] for i in read),
                     Tuple([lanes; extra]),
                     _JaxLanePrefix(conditions, patterns, read, Bool[i in atomic_inputs for i in read],

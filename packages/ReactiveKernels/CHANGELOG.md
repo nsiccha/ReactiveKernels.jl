@@ -22,13 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.442
+## 0.2.445
 
 - **Faster: `log1pexp.(x)`, `log.(logistic.(x))` and every other softplus written with dots,** where the call makes an
   array of `Float64` by itself: as a value, inside `sum`, or in a generated gradient. `prepare` now computes several
   entries at a time, as it does in a summed plate and as `prepare_nonallocating` did for `log1pexp.(x)`. The latter
   does it for the written-out spellings too. For 1,000 entries `sum(log1p.(-(1 ./ (1 .+ exp.(-x)))))` needs about a
-  seventh of the instructions, and its generated gradient about a fifth. That form was slower in 0.2.441 than before.
+  seventh of the instructions, and its generated gradient about a fifth. That form was slower in 0.2.444 than before.
 - **The last digits of an entry can differ from Julia's own function in these calls:** by one unit in the last place,
   and by two at a few arguments just above zero (`log1pexp(0.001488)`). In a survey of 400,000 numbers both were at
   most about 1.5 units from the exact value.
@@ -48,7 +48,7 @@ are recorded in the git history only.
 - **Fixed, wrong value: `rk_log1pexp_nonpositive(x)` for `x` between about 706.9 and 709.7** was `Inf` in a summed
   plate and with `prepare_nonallocating`. It is `x` there, as when it is called by itself.
 
-## 0.2.441
+## 0.2.444
 
 - **Fixed, wrong value: the logistic function written out, of a whole number.** `log(1 / (1 + exp(k)))` and
   `log1p(-(1 / (1 + exp(k))))` were wrong, without an error, for an unsigned `k` and for the smallest number of a
@@ -67,6 +67,40 @@ are recorded in the git history only.
   `log1p.(-(1 ./ (1 .+ exp.(u))))` where it cannot tell before the run what `u` is, as after `u, v = f(x)`.
 - `log.(1 ./ (1 + exp(-A)))` with a matrix `A` throws an error, as Julia does, where a number is added to a matrix.
   It gave numbers before.
+
+## 0.2.443
+
+- **Faster, and with a known type:** a law built from values inside a function or a plate cell, as in
+  `score(y, m, s) = normal(m, s).logpdf(y)` or `sum(normal(m, s).logpdf.(column))`. Julia did not know
+  the type of `normal(m, s).logpdf`, so every call was dispatched at run time and allocated, a plate
+  over such cells kept them in an array, and a sum over no observations threw, as in
+  `sum(normal(m, s).logpdf.(y))` for an empty `y`. It is 0 now. The core no longer warns there.
+
+## 0.2.442
+
+- **`sum(f, dots)` in a plate cell makes no array with `prepare_nonallocating`.**
+  A cell like `sum(abs2, r .- m)` made an array for `r .- m` in every cell and
+  every call. It now writes the entries into one array that all cells share, as
+  `sum(abs2.(r .- m))` did before. The last digit of such a sum can change. This
+  holds for a named `f`, also one that the kernel takes as an argument (48 bytes a
+  call are left on Julia 1.12), and entries of type `Float64` or `Float32`. These still
+  make their array: a function written in place, `sum(x -> x > 0, r .- m)`, a
+  dotted expression with a written power, `sum(abs, (r .- m) .^ 2)`, an
+  `f` for which the author wrote their own `sum` or `mapreduce`, an `f` of no
+  known type when the kernel is prepared, such as a global that is not `const`,
+  a call with a keyword, a sum inside a branch of the cell, and every cell with
+  `prepare`. The gradient of such a cell makes fewer arrays than before, not
+  none. On Julia 1.12, under `--check-bounds=yes`, it takes up to about twice the
+  memory it took before.
+
+## 0.2.441
+
+- **Fixed: building models in several tasks at once could end the process** with
+  `attempt to switch to exited task`, or leave a call inferred as `Any`.
+  Julia asks a generated function for its code while it infers a call, and may not wait for a lock
+  there. The code for a compiled kernel body, and for an endpoint of an object such as `d.logpdf`,
+  each needed locks that another task could hold at that moment. They no longer wait for one.
+  No call changes for you, and results are the same.
 
 ## 0.2.440
 

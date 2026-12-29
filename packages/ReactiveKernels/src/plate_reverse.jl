@@ -4746,7 +4746,7 @@ const _PLATE_REVERSE_SCOPE = :ReactiveKernels_plate_reverse
 const _PLATE_REVERSE_PREFERENCE = _PreferenceCache{Symbol}(nothing)
 function _plate_reverse_preference()
     _cached_preference(_PLATE_REVERSE_PREFERENCE) do
-        value = Preferences.load_preference(_PREFERENCE_UUID, "plate_reverse", nothing)
+        value = _load_preference("plate_reverse", nothing)
         value === nothing && return :unset
         value in ("off", "on", "vector") || throw(ArgumentError(
             "the ReactiveKernels preference `plate_reverse` must be \"off\", \"on\" or \"vector\"; got $(repr(value))"))

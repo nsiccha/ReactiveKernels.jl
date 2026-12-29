@@ -3,7 +3,7 @@
 ## 0.1.9
 
 - The slope of `log1p.(-(1 ./ (1 .+ exp.(-x))))` keeps its digits. It was 3.5 % off at 34, `-Inf` at 40, 300
-  and 700, `NaN` at 800, and 0 at -600. This version needs ReactiveKernels 0.2.441.
+  and 700, `NaN` at 800, and 0 at -600. This version needs ReactiveKernels 0.2.444.
 
 ## 0.1.8
 
