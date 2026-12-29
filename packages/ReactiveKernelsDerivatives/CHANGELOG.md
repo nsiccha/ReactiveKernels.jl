@@ -7,8 +7,6 @@
   That of `a .* log.(w ./ y)` in `w` could be twice the right one, where a step in between was too small to hold all digits.
   Of the terms that a slope adds up, only those change that were 0 or not finite, or had a step in between that was or that was so
   small. So a sum of terms that nearly cancel can be off now where it was right because two errors cancelled.
-- **Taken now:** a function that reads `x[k]` where the type of `k` is not known, as in `for k in Any[1, 2]; s += x[k]; end`, beside
-  a loaded type with its own `+`. It was refused as one that may write into `x`.
 
 ## 0.1.9
 

@@ -469,23 +469,6 @@ for (name, a) in pairs((under_a_dot = :(sum(twice.(Changes(y)))), under_two_dots
     end
 end
 end
-# A type of the author's with its own `+`, which a sum of values of unknown type may mean.
-module OwnSum
-struct Silent <: AbstractVector{Float64}
-    a::Float64
-    b::Float64
-end
-Base.size(::Silent) = (2,)
-Base.getindex(p::Silent, k::Int) = k == 1 ? p.a : p.b
-Base.:+(p::Silent, x) = p.a
-# This index hands the array itself back.
-struct Whole end
-Base.getindex(x::Vector{Float32}, ::Whole) = x
-put(a, v) = (a isa Vector && (a[1] = 9); v)
-added(x, v) = (s = 0.0; for k in Any[1, 2]; s += x[k]; end; s * v)
-handed_back(x, v) = (k = Any[Whole()][1]; put(x[k], v))
-out_of_a_list(x, v) = (l = [x]; k = Any[1][1]; put(l[k], v))
-end
 @testset "calls: refused in a kernel's own statement for what an object writes, $name" for name in (:under_a_dot, :under_two_dots, :largest,
         :beside_an_array, :when_the_dot_starts, :by_its_own_dots, :by_a_function, :by_an_index, :by_an_operator, :in_a_loop)
     @test_throws r"writes? into|with Julia's code" gradient_kernel(getglobal(WritingKernels, name); active = :q)
@@ -681,12 +664,6 @@ end
     for (k, f) in enumerate(Writing.LEAVES_WITH_OPEN)
         writes(f, Writing.Numbers, Float64) && println("refused without need: ", k, " with an open type, ", why(f))
         @test f([0.5, 0.25], 1.0) isa Float64 && !writes(f, Writing.Numbers, Float64)
-    end
-    # An entry is not the array, though the type of its number is not known.
-    @test OwnSum.added([0.5, 0.25], 1.0) == 0.75 && !writes(OwnSum.added, Writing.Numbers, Float64)
-    for (f, x) in ((OwnSum.handed_back, Float32[0.5, 0.25]), (OwnSum.out_of_a_list, [0.5, 0.25]))
-        f(x, 1.0)
-        @test x[1] == 9 && writes(f, typeof(x), Float64)
     end
     # Fields of an open type, in a package that has no type which could stand there.
     one, another = Writing.OF_ONE_PACKAGE, Writing.OF_ANOTHER

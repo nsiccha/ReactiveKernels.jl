@@ -25,16 +25,13 @@ const MAKES_NEW = Set{Any}(Any[copy, deepcopy, collect, similar, zeros, ones, fi
     +, -, /, \, vcat, hcat, cat, sort, sortperm, unique, reverse, findall, cumsum, cumprod, diff, inv,
     accumulate, mapslices, Base.vect, Base.collect_similar, Base.copymutable])
 "Whether a call of Julia's function `f` gives, as its result of type `T`, an array that shares nothing with an operand."
-is_new(f, types, T) = takes_entries(f, types) || T <: Array && only_numbers_in(T) && (f in MAKES_NEW || f isa Type ||
+is_new(f, types, T) = T <: Array && only_numbers_in(T) && (f in MAKES_NEW || f isa Type ||
     # With one operand these hand it back, and `repeat` may with keywords.
     f in (*, repeat) && length(types) > 2 && !(types[end] <: NamedTuple) ||
     # Of a vector alone this is a `reshape`, the same memory.
     f === permutedims && (length(types) > 2 || typeintersect(types[2], AbstractVector) === Union{}) ||
     # This computes a dot, and hands back a plain array.
     f === Base.materialize && types[2] <: Base.Broadcast.Broadcasted || f === getindex && only_numbers_in(types[2]))
-# `x[k]` of Julia's own array of numbers is a number or a new array, also where the type of `k`
-# is not known, and so that of the result. An own method for such a `k` is asked before.
-takes_entries(f, types) = f === getindex && length(types) > 1 && types[2] <: Array && only_numbers_in(types[2])
 # These give text or a number, also where the compiler does not say so, as 1.11 does for a message.
 const HOLDS_NOTHING = Set{Any}(Any[string, repr, summary, join, length, ndims, isempty, hash, nameof])
 only_numbers_in(T) = T <: AbstractArray && isbitstype(eltype(T))
