@@ -14,10 +14,14 @@
   2.2250738585072014e-308 as zero, on either side of it, so it returns the
   density of the end there. For such a negative `x` it returned `-Inf` before,
   which is right.
-- **Faster:** in a `plate` over observations bound with `prepare(...; bound)`, the
-  density of `beta` takes `log(x)` and `log1p(-x)` once, when they are bound, and the
-  normalization once a call. It took the normalization in every row, and by the log
-  odds both logarithms too. This holds for observations from 2.2250738585072014e-308
+- **Faster with default bounds checks.** For a `plate` over observations bound
+  with `prepare(...; bound)`, the Beta density takes `log(x)` and `log1p(-x)`
+  at binding. The prepared program puts the shared normalization before
+  the loop. With `--check-bounds=yes`, the loop over the bound Boolean mask
+  still reads the stored logarithms but sets the normalization inside the
+  loop. Previously the normalization was inside the loop in both modes,
+  as were both logarithms for the form by log odds.
+  This applies to observations from 2.2250738585072014e-308
   up to below 1 and both shapes from 1e-290 to 1e290. In the form by log odds it also
   needs a finite positive precision, finite log odds and `exp(-abs(logit_mu))` of at
   least 1e-290. Any other row computes its own logarithms, its own normalization or both.

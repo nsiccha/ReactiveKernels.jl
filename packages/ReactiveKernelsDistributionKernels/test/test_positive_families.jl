@@ -80,8 +80,8 @@ end
     end
 end
 
-# Over fixed observations the logarithms are taken once, when these are bound, and
-# the normalization once a call.
+# A plate binds the logarithms with the observations. The shared normalization
+# precedes the loop by default and is inside the checked loop with forced bounds.
 @kernel beta_rows_by_shapes(x::Vector{Float64}, a::Float64, b::Float64) = begin
     rows = plate(x) do xi
         S.beta(a, b).logpdf(xi)
@@ -97,30 +97,46 @@ end
 # The program as one tree: a plate's loop stands in it as an object that holds its code.
 opened(ex) = ex isa Expr ? Expr(ex.head, map(opened, ex.args)...) :
     ex isa ReactiveKernels._PlateProgram ? opened(ex.ast) : ex
-# What `ex` sets outside its loops, as pairs of a name and its value, and the first
-# arms of the conditions inside them.
-function outside_and_arms!(set, arms, ex, in_loop = false)
-    ex isa Expr || return set, arms
-    in_loop || !(ex.head === :(=) && ex.args[1] isa Symbol) || push!(set, ex.args[1] => ex.args[2])
-    in_loop && ex.head === :if && push!(arms, ex.args[2])
-    foreach(arg -> outside_and_arms!(set, arms, arg, in_loop || ex.head in (:while, :for)), ex.args)
-    set, arms
-end
 expressions(ex) = ex isa Expr ? Any[ex; mapreduce(expressions, vcat, ex.args; init = Any[])] : Any[ex]
 reads(ex, name) = any(x -> x isa Symbol && contains(String(x), name), expressions(ex))
+calls(ex, name) = any(x -> Meta.isexpr(x, :call) && x.args[1] isa GlobalRef && x.args[1].name === name, expressions(ex))
+# Collect assignments outside loops and first arms inside them. Keep the enclosing
+# loop only for the checked alternative of the plate's argument type guard.
+function outside_and_arms!(set, arms, ex, loop = nothing, fallback = false)
+    ex isa Expr || return set, arms
+    if loop === nothing
+        ex.head === :(=) && ex.args[1] isa Symbol && push!(set, ex.args[1] => ex.args[2])
+        if Meta.isexpr(ex, :if, 3) && calls(ex.args[1], :isconcretetype) && calls(ex.args[1], :_cell_array_authored_type)
+            outside_and_arms!(set, arms, ex.args[2], nothing, fallback)
+            return outside_and_arms!(set, arms, ex.args[3], nothing, true)
+        end
+        ex.head in (:while, :for) && (loop = ex)
+    elseif ex.head === :if
+        push!(arms, (ex.args[2], fallback ? loop : nothing))
+    end
+    foreach(arg -> outside_and_arms!(set, arms, arg, loop, fallback), ex.args)
+    set, arms
+end
 # The arms of an ordinary row: the innermost ones that read a logarithm bound with the
 # observations. The program can hold several copies of its loop.
 function ordinary_arms(program)
     set, arms = outside_and_arms!(Pair{Symbol,Any}[], Any[], opened(program))
     logs(arm) = reads(arm, r"log_x|log1m_x")
-    set, filter(arm -> logs(arm) && !any(x -> Meta.isexpr(x, (:if, :elseif)) && logs(x), expressions(arm)), arms)
+    ordinary(arm) = logs(arm) && !any(x -> Meta.isexpr(x, (:if, :elseif)) && logs(x), expressions(arm))
+    set, filter(pair -> ordinary(first(pair)), arms)
 end
-# Such an arm reads both logarithms and one of the names `normalizations`, and calls
-# only these functions.
-only_arithmetic(arm, normalizations) = reads(arm, "log_x") && reads(arm, "log1m_x") &&
-    any(in(normalizations), filter(x -> x isa Symbol, expressions(arm))) &&
+only_arithmetic(arm) = reads(arm, "log_x") && reads(arm, "log1m_x") &&
     all(x -> x.args[1] isa GlobalRef && x.args[1].name in (:+, :-, :*, :_plate_read, :_broadcast_getindex, :_native_mul),
         filter(x -> Meta.isexpr(x, :call), expressions(arm)))
+uses_normalization(arm, names) = any(in(names), filter(x -> x isa Symbol, expressions(arm)))
+# With forced bounds checks, a read of the bound BitVector cannot be omitted.
+# The checked loop computes logbeta per row and passes it into the arm via a let.
+function checked_normalization(arm, loop, normalization)
+    calls(loop, :_input_check) || return false
+    assignments = [x.args for x in expressions(loop) if Meta.isexpr(x, :(=)) && x.args[1] isa Symbol]
+    local_values = [n for (n, rhs) in assignments if contains(String(n), normalization) && calls(rhs, :logbeta)]
+    uses_normalization(arm, [n for (n, rhs) in assignments if rhs in local_values])
+end
 @testset "beta over fixed observations: what a call still computes, $name" for (name, density, parameters, normalization) in (
         ("by the shapes", beta_rows_by_shapes, (2.5, 4.0), "log_beta"),
         ("by the log odds", beta_rows_by_log_odds, (-0.4, 6.0), "shared_normalization"))
@@ -128,11 +144,16 @@ only_arithmetic(arm, normalizations) = reads(arm, "log_x") && reads(arm, "log1m_
     f = prepare(density; want = :lp, bound = (; x = xs))
     logs = [0 < x < 1 ? log(x) : 0.0 for x in xs], [0 < x < 1 ? log1p(-x) : 0.0 for x in xs]
     @test all(in(filter(c -> c isa Vector{Float64}, collect(Any, f.constants))), logs)
-    # The normalization is computed before the rows, and every arm of an ordinary row
-    # reads it and the bound logarithms and calls nothing but arithmetic.
     set, arms = ordinary_arms(code_expr(f))
+    @test !isempty(arms) && all(pair -> only_arithmetic(first(pair)), arms)
     before = [name for (name, value) in set if contains(String(name), normalization) && value isa Expr]
-    @test !isempty(arms) && all(arm -> only_arithmetic(arm, before), arms)
+    @test any(pair -> last(pair) === nothing, arms)
+    @test all(arms) do (arm, fallback)
+        uses_normalization(arm, before) && return true
+        Base.JLOptions().check_bounds == 1 && fallback !== nothing &&
+            any(c -> c isa BitVector && ReactiveKernels._plate_guard_argument_type(typeof(c)) === Any, f.constants) &&
+            checked_normalization(arm, fallback, normalization)
+    end
     inner = prepare(density; want = :lp, bound = (; x = xs[1:4]))
     @test inner(parameters...) ≈ sum(prepare(density; want = :lp)([x], parameters...) for x in xs[1:4])
     @test f(parameters...) === -Inf

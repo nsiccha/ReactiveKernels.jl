@@ -1380,9 +1380,9 @@ ReactiveKernels.@_record_source @inline _beta_powers(x, a, b) =
 # regularized incomplete beta I_x(a, b); `quantile` its inverse.
 @kernel _beta_linked_logpdf(x::Float64, logit_mu::Float64, precision::Float64) = begin
     # An ordinary row reads `log_x`, `log1m_x`, the shapes and the normalization.
-    # Each is a value of its own, so a plate takes the logarithms of fixed
-    # observations once, when they are bound, and the rest once a call. Any
-    # other row computes its own, and no slope of a shared value is infinite.
+    # A plate binds the logarithms with the observations. With default bounds
+    # checks the shapes and normalization precede the loop. With forced checks
+    # the loop over the bound BitVector computes them inside it.
     # The steps without a cost are parts of this one way, for the planner too.
     ordinary::Bool = _min_normal_shape() <= x && x < 1
     log_x::Float64 = ordinary ? log(x) : 0.0
@@ -1460,9 +1460,9 @@ import LogExpFunctions
         a_minus_one::Float64 = a - 1
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
-        # As in `_beta_linked_logpdf`: what an ordinary row reads is shared, and
-        # any other row computes its own. The steps without a cost leave the
-        # planner the way it takes: these shapes if given, else the log odds.
+        # As in `_beta_linked_logpdf`, the normalization for ordinary rows
+        # precedes the loop by default and is inside it with forced checks.
+        # Zero costs let the planner use the shapes if given, else the log odds.
         @recipe (cost = 0) ordinary::Bool = _min_normal_shape() <= x && x < 1
         @recipe (cost = 0) log_x::Float64 = ordinary ? log(x) : 0.0
         @recipe (cost = 0) log1m_x::Float64 = ordinary ? log1p(-x) : 0.0
