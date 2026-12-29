@@ -517,7 +517,7 @@ function _partial_scan_step(g, r::Recipe, dataonly, refused)
     selected = _partial_frontier_prefix(inner, prefix, frontier)
     n, history = length(step.have), _scan_has_history(op)
     have = vcat(inner.have[1:n-history], frontier, inner.have[n-history+1:end])
-    kernel = _position_cell_kernel(_partial_subplan(inner, have, inner.want, residual), readable)
+    kernel = _as_inner_program(_position_cell_kernel, _partial_subplan(inner, have, inner.want, residual), readable)
     K, A, I, H = typeof(op).parameters
     atomic = (filter(<=(n - history), A)..., (n - history .+ eachindex(frontier))...,
               (n + length(frontier) for _ in 1:history)...)

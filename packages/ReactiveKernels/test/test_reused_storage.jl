@@ -59,6 +59,14 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_cell_log_later plate(1:n) do i; e = exp.(f(q .* i)); c = f(w .* i); sum(log.(e)) + sum(c); end
 @reuse_case rs_scan_log_later scan(1:n; init = 0.0) do r, i; e = exp.(f(q)); c = f(w .* i); t = r + sum(log.(e)) * i + sum(c); (t, t); end
 @reuse_case rs_plate_log_entry begin us = f.((q,)); plate(1:1) do i; u = first(us); p = logistic.(u); c = f(w .* i); sum(log.(p)) * i + sum(c); end; end
+# What a step or a list keeps of an earlier call.
+@reuse_case rs_scan_log_carry scan(1:n; init = q) do s, i; e = exp.(s); u = f(w .* i); (u, sum(log.(e)) + u[1]); end
+@reuse_case rs_scan_log_shared begin u = f(q); scan(1:n; init = 0.0) do r, i; e = exp.(u .* i .+ r); c = f(w .* i); t = sum(log.(e)) + sum(c); (t, t); end; end
+@reuse_case rs_plate_log_plate plate(1:n) do i; us = plate(1:1) do j; f(q .* i .* j); end; u = us[1]; e = exp.(u .* i); c = f(w .* i); sum(log.(e)) + sum(c); end
+@reuse_case rs_loop_log_list begin t = zeros(n); h = [q]; for i in 1:n; s = h[1]; e = exp.(s); u = f(w .* i); h[1] = u; t[i] = sum(log.(e)) + u[1]; end; t; end
+@reuse_case rs_loop_log_pushed begin t = zeros(n); h = V[]; push!(h, q); for i in 1:n; s = h[end]; e = exp.(s); push!(h, f(w .* i)); t[i] = sum(log.(e)) + h[end][1]; end; t; end
+@reuse_case rs_log_copied begin us = copy([f(q)]); u = us[1]; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
+@reuse_case rs_log_joined begin a = [f(q)]; us = vcat(a, a); u = us[2]; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
 
 scanned(q, w, n, out) = (r = q; o = Float64[]; for i in 1:n; b = fresh(r .+ fresh(w)); r = b ./ sum(b); push!(o, out(r, i, o)); end; o)
@@ -86,6 +94,13 @@ const JULIA = Dict(
     "rs_log_later" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_cell_log_later" => (q, w, n) -> [sum(fresh(q .* i)) + sum(fresh(w .* i)) for i in 1:n],
     "rs_scan_log_later" => (q, w, n) -> cumsum([sum(fresh(q)) * i + sum(fresh(w .* i)) for i in 1:n]),
+    "rs_scan_log_carry" => (q, w, n) -> [sum(i == 1 ? q : fresh(w .* (i - 1))) + fresh(w .* i)[1] for i in 1:n],
+    "rs_scan_log_shared" => (q, w, n) -> accumulate((r, i) -> sum(fresh(q) .* i .+ r) + sum(fresh(w .* i)), 1:n; init = 0.0),
+    "rs_plate_log_plate" => (q, w, n) -> [sum(fresh(q .* i)) * i + sum(fresh(w .* i)) for i in 1:n],
+    "rs_loop_log_list" => (q, w, n) -> [sum(i == 1 ? q : fresh(w .* (i - 1))) + fresh(w .* i)[1] for i in 1:n],
+    "rs_loop_log_pushed" => (q, w, n) -> [sum(i == 1 ? q : fresh(w .* (i - 1))) + fresh(w .* i)[1] for i in 1:n],
+    "rs_log_copied" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
+    "rs_log_joined" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_plate_log_entry" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) + sum(fresh(w))],
     "rs_plate_cells" => (q, w, n) -> [share(fresh(q .+ fresh(w .* i))) for i in 1:n])
 const Q, Q2, W, W2 = [0.4, 0.3], [0.1, 0.9], [0.7, 0.4], [0.2, 1.3]
@@ -264,9 +279,12 @@ end
 
 warm(f, args...) = (f(args...); f(args...); @allocated f(args...))
 # Julia's functions and `logistic` keep nothing, so these take no array that the cells do not ask for.
+number(x::Float64) = 2x + 0.1
+@kernel rs_far_numbers(x::V, w::V) = begin m = number.(x); p = logistic.(m); y = sum(log.(p)) + total_of(x) + total_of(w) end
+total_of(x) = sum(x)
 @testset "no array for functions of numbers" begin
     w, x = [-800.0, -1.0], [1.0, 2.0]
-    for (kernel, args) in ((rs_far, (w, x)), (rs_far_sums, (w, x)), (rs_far_product, (w, x, [1.0 0.0; 0.0 1.0])),
+    for (kernel, args) in ((rs_far, (w, x)), (rs_far_numbers, (w, x)), (rs_far_sums, (w, x)), (rs_far_product, (w, x, [1.0 0.0; 0.0 1.0])),
                            (rs_far_moved, (w, x, 0.0)), (rs_far_entries, (w, x, [1, 2])))
         @test !copies(prepare(kernel))
         @test allocated_after(prepare_nonallocating(kernel), args...) == 0
