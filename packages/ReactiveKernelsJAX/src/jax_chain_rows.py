@@ -100,6 +100,7 @@ def _rk_row_values(row):
 
 
 def _rk_row_entry(table, index, length):
+    index = jnp.asarray(index, dtype=int)
     def read(column):
         if not column.shape[0]:
             return jnp.zeros(column.shape[1:], dtype=column.dtype)
@@ -177,7 +178,7 @@ def _rk_select_subject(column, i):
 
 
 def _rk_valid_indices(indices, count, length):
-    ids = _rk_row_values(indices)
+    ids = _rk_row_values(indices).astype(int)
     return jnp.all((jnp.arange(ids.shape[0]) >= count) | ((ids >= 1) & (ids <= length)))
 
 
