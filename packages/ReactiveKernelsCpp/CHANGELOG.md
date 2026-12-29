@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.18
+
+- `cpp_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
+  Julia, only `x` broadcasts, and `v` is computed once and goes whole to every
+  call, also when it is an array. Earlier versions stopped with
+  "a compile-time value `f` reached a numerical operand". A splat beside a
+  keyword in a dotted call raises `CppEmissionError`.
+  Needs ReactiveKernels 0.2.426.
+
 ## 0.1.17
 
 - `cpp_data_split` prepares eligible data matrices on distinct rows

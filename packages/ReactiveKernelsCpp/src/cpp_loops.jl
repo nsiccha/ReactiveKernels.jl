@@ -121,6 +121,33 @@ end
 _cpp_materialize(ctx, value::_CppValue; writable = ()) = value
 _cpp_materialize(ctx, broadcast::_CppBroadcast; writable = ()) =
     _cpp_broadcast_array(ctx, _cpp_broadcast_cells(ctx, broadcast); writable)
+# `f.(args...; k = v)`: the broadcast over the arguments alone of a function of
+# their elements that captures the keywords' values (`Emission.dotted_keywords`).
+# The core leaves such a call as written, so its parts are rewritten here.
+function _cpp_dotted_keywords(ctx, call)
+    parts = Any[(_kernel_native_broadcasts(x; in_dotted = true) for x in call.operands)...,
+                (_kernel_native_broadcasts(last(k)) for k in call.keywords)...][call.order]
+    order = _cpp_operand_order(parts)
+    values = Any[]
+    for (j, x) in enumerate(parts)
+        value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x), order, j), false)
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        push!(values, value)
+    end
+    _cpp_check_kept(ctx, order)
+    values = Any[_cpp_current(ctx, a) for a in values[invperm(call.order)]]
+    n, names = length(call.operands), first.(call.keywords)
+    # A function that a call of this function's body is in may bind the same names.
+    outer = [name => ctx.locals[name] for name in names if haskey(ctx.locals, name)]
+    f = try
+        _each(((name, value),) -> ctx.locals[name] = value, _zip(names, values[n+1:end]))
+        _cpp_closure(ctx, _kernel_native_broadcasts(call.lambda))
+    finally
+        _each(name -> delete!(ctx.locals, name), names)
+        _each(((name, value),) -> ctx.locals[name] = value, outer)
+    end
+    _cpp_materialize(ctx, _CppBroadcast(f, Any[_cpp_stored_entries(ctx, a) for a in values[1:n]]))
+end
 # The operands of the dotted expression `ex` (`f(args...)`, a materialization)
 # whose storage its loop may write: the bindings of a portable local that the
 # expression reads for the last time and only it holds (`_CppOwnership`'s

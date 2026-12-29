@@ -2,6 +2,7 @@ const SITE_PAGES = [
     "Start" => ["ReactiveKernels" => "index.md"],
     "Guides" => [
         "Graphs and queries" => "graphs.md",
+        "The sum of a plate" => "plate-sums.md",
         "Inputs stay as they are" => "inputs.md",
         "Merged kernels" => "merging.md",
         "Undefined names" => "undefined-names.md",
@@ -9,6 +10,7 @@ const SITE_PAGES = [
         "Position batching" => "position-batching.md",
         "Sequential recurrences" => "scan.md",
         "Prepared differentiation" => "automatic-differentiation.md",
+        "Faults of registered Enzyme" => "registered-enzyme.md",
         "Derivatives inside a kernel" => "derivative-kernels.md",
         "Reusable buffers" => "nonallocating.md",
         "Methods as structured forms" => "procedures.md",

@@ -1,0 +1,15 @@
+# Faults of registered Enzyme
+
+This page lists wrong derivatives and errors that we saw with registered versions of Enzyme.
+
+## Near the ends of the floating-point range
+
+With registered Enzyme, a derivative near the ends of the floating-point range can be wrong without an error. `benchmark/repro_enzyme_slopes_at_range_ends.jl` shows this in plain Julia, without ReactiveKernels. It takes the derivative in `s` of `(y / s)^2`, `y / s / s * c` and `y / s / c` in 22 cases. With Enzyme 0.13.234, 17 of them came out as `NaN`, infinite or zero on Julia 1.12.7, and 16 on Julia 1.10.12, where the exact derivative is finite and not zero. One example is `(y / s)^2` at `y = 1e160`, `s = 1e10`. At `y = 2`, `s = 1.3` the derivative was right. The fault is in Enzyme: its `dogfood` line got all 22 right on both, at `4bd0df98` with libEnzyme build `3b3f43a9` on Julia 1.12.7 and at `450d6d98` with build `f534cd91` on 1.10.12. No other registered version was run with this program, and where the errors begin is not known.
+
+## Arrays that are filled or made anew
+
+A program may fill a stored array when the lengths agree and make a new array otherwise. In `benchmark/repro_enzyme_new_or_filled_array.jl`, both examples gave wrong gradients without an error when the stored arrays were empty on Julia 1.12.7 with registered Enzyme 0.13.234. The two-step example also gave a wrong value. When a longer array was needed, both examples printed the right result before their processes ended with a segmentation fault. On Julia 1.10.12 with registered Enzyme 0.13.233, all six changes of length raised `EnzymeRuntimeActivityError`. We ran the file once on each version.
+
+## A `BoundsError` in a gradient
+
+In a separate run on Julia 1.12.7 with registered Enzyme 0.13.234, three of 30 cases stopped with a `BoundsError` while computing a gradient. All three were among the 12 cases using a prepared non-allocating kernel.
