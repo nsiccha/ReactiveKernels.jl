@@ -9,7 +9,7 @@
 
 ```toml
 compare_with = "main"
-files = ["ReactiveKernels/test_bound_scans", "ReactiveKernelsJAX/test_jax_host_*"]
+files = ["ReactiveKernels/test_bound_statistics", "ReactiveKernelsJAX/test_jax_host_*"]
 ```
 
 GitHub only knows the commits that a branch there holds. A commit named in `commit` or `compare_with` therefore has to be an ancestor of the test commit, or
