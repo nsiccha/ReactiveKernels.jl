@@ -229,7 +229,7 @@ end
     have = (:bias, :rows, :weights, :y)
     native = prepare(jcg_members; have, want = :total)
     src = jax_source(jcg_members; have, want = :total)
-    @test occursin("out = jax.vmap(", string(src))
+    @test occursin(r"out = _rk_vmap\(out_element\)\(jnp\.arange\(1, n\w* \+ 1\), ", string(src))
     if !rk_jax_available()
         @test_skip false
     else

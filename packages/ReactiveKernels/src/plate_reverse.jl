@@ -254,6 +254,19 @@ function _pr_flatten!(stmts::Vector{Any}, ex, ctx::_PRCtx)
     _pr_fail("unsupported expression `$(sprint(show, ex))`")
 end
 
+# Julia can lower M.f with M as a global reference or with a separate
+# statement that reads M. Follow that statement only for a module. An
+# object's getproperty is still a call, even if its field is a function.
+function _pr_module_member(call, ssa)
+    length(call.args) == 3 && call.args[1] == GlobalRef(Base, :getproperty) || return nothing
+    receiver, field = call.args[2], call.args[3]
+    field isa QuoteNode && field.value isa Symbol || return nothing
+    receiver isa Core.SSAValue && (receiver = ssa[receiver.id])
+    receiver isa GlobalRef && isdefined(receiver.mod, receiver.name) || return nothing
+    owner = getglobal(receiver.mod, receiver.name)
+    owner isa Module ? GlobalRef(owner, field.value) : nothing
+end
+
 # A stable-rewrite helper call (`_rk_log_of(_native_exp, u)`, emitted by
 # `src/stable_rewrites.jl`), or the twin a vector loop calls in its place
 # (`_vector_log_of`, `src/vector_cells.jl`), expanded into the body of the
@@ -312,13 +325,12 @@ function _pr_expand_stable_helper(f, argexprs, ctx::_PRCtx)
             push!(block, :($s = $(conv(st.args[2]))))
             slots[st.args[1].id] = s
             ssa[k] = s
-        elseif Meta.isexpr(st, :call, 3) && st.args[1] == GlobalRef(Base, :getproperty) &&
-               st.args[2] isa GlobalRef && st.args[3] isa QuoteNode &&
-               isdefined(st.args[2].mod, st.args[2].name) &&
-               getglobal(st.args[2].mod, st.args[2].name) isa Module
-            # `M.f`, a module member: the reference itself.
-            ssa[k] = GlobalRef(getglobal(st.args[2].mod, st.args[2].name), st.args[3].value)
         elseif Meta.isexpr(st, :call)
+            member = _pr_module_member(st, ssa)
+            if member !== nothing
+                ssa[k] = member
+                continue
+            end
             s = _pr_tmp!(ctx, :rw)
             push!(block, :($s = $(conv(st))))
             ssa[k] = s
@@ -3984,20 +3996,6 @@ function _pr_sum_leaves(@nospecialize(T), ex)
     nothing
 end
 
-# A type guard reads the row type of storage and of the arrays the compiler keeps
-# unevaluated, and `Any` for a view of such an array, so a plate over a view of a
-# lazy sum runs the arm with its authored checks, which takes no rule. Every
-# entry of a sum `_pr_sum_leaves` takes apart is converted to its element type
-# `Float64`: the guards of an AD program prepared under the `"vector"` setting
-# read that type (`_pr_lazy_sum_guards`).
-@generated _pr_guard_argument_type(::Type{T}, atomic...) where {T} =
-    isempty(atomic) && _pr_sum_leaves(T, :x) !== nothing ? Float64 :
-    :(_plate_guard_argument_type(T, atomic...))
-_pr_lazy_sum_guards(ast) = _index_run_replace(ast) do node
-    Meta.isexpr(node, :call) && _pr_is_ref(node.args[1], @__MODULE__, :_plate_guard_argument_type) || return node
-    Expr(:call, GlobalRef(@__MODULE__, :_pr_guard_argument_type), node.args[2:end]...)
-end
-
 # `f` over a call's operands with each lazy sum's terms in its place: `Sums`
 # holds, per sum, its position and those of its terms among the `N` expanded
 # operands (`M` before). A reverse's call continues with its seed, its schedule
@@ -4558,6 +4556,23 @@ _pr_row_operand(@nospecialize(T)) = _pr_dense_row_operand(T) ||
 # indices address. A plate that reads a few entries of a long vector would
 # clear and scale all of it on every call: such a call stays inline.
 const _PR_MAX_ROOT_PER_CELL = 8
+
+# Define the generator after the row predicates that `_pr_sum_leaves`
+# calls for dense and gathered operands.
+#
+# A type guard reads the row type of storage and of the arrays the compiler keeps
+# unevaluated, and `Any` for a view of such an array, so a plate over a view of a
+# lazy sum runs the arm with its authored checks, which takes no rule. Every
+# entry of a sum `_pr_sum_leaves` takes apart is converted to its element type
+# `Float64`: the guards of an AD program prepared under the `"vector"` setting
+# read that type (`_pr_lazy_sum_guards`).
+@generated _pr_guard_argument_type(::Type{T}, atomic...) where {T} =
+    isempty(atomic) && _pr_sum_leaves(T, :x) !== nothing ? Float64 :
+    :(_plate_guard_argument_type(T, atomic...))
+_pr_lazy_sum_guards(ast) = _index_run_replace(ast) do node
+    Meta.isexpr(node, :call) && _pr_is_ref(node.args[1], @__MODULE__, :_plate_guard_argument_type) || return node
+    Expr(:call, GlobalRef(@__MODULE__, :_pr_guard_argument_type), node.args[2:end]...)
+end
 
 # The target of a call with operands of types `types`, as an expression in
 # `rule` and `args` that `make` turns into the result (the target itself, or

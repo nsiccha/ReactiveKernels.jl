@@ -57,10 +57,88 @@ end
     more = scaled + 1
 end
 
+# With a single element the check in the map can still fail first under
+# jit. Its result depends only on the shape, the other check on a value.
+@traceable function before_map(x::Float64, v::Vector{Float64}, w::Vector{Float64})
+    t = log(-x)
+    s = sum((x * w[2] * a for a in v); init = 0.0)
+    t + s
+end
+@traceable function after_map(x::Float64, v::Vector{Float64}, w::Vector{Float64})
+    s = sum((x * w[2] * a for a in v); init = 0.0)
+    t = log(-x)
+    t + s
+end
+@traceable function after_branch(x::Float64, v::Vector{Float64}, w::Vector{Float64})
+    s = sum((a > 0 ? x * w[2] * a : 0.0 for a in v); init = 0.0)
+    t = log(-x)
+    t + s
+end
+@kernel mapped(x::Float64, v::Vector{Float64}, w::Vector{Float64}) = begin
+    y = before_map(x, v, w)
+    z = after_map(x, v, w)
+    b = after_branch(x, v, w)
+end
+
 message(f, args...) = try f(args...) catch e; e isa ArgumentError ? e.msg : string(nameof(typeof(e))) end
 # The function `name` of a module, and how many reports of checks it has.
 body(source, name) = match(Regex("^def $name\\(.*?(?=^def |\\z)", "ms"), string(source)).match
 reports(text) = count("_rk_check(", text)
+
+@testset "first failure across a map" begin
+    have = (:x, :v, :w)
+    functions = (before = :y, after = :z, guarded = :b)
+    source = jax_source(mapped; have, functions)
+    for (name, want) in pairs(functions)
+        native = prepare(mapped; have, want)
+        @test message(native, 2.0, [1.0], [1.0]) == (name === :before ? "DomainError" : "BoundsError")
+        @test native(-2.0, Float64[], [1.0]) ≈ log(2.0)
+    end
+    @test jax_has_checks(source)
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            write(joinpath(dir, "mapped.py"), source)
+            write(joinpath(dir, "driver.py"), raw"""
+import jax
+import jax.numpy as jnp
+import numpy as np
+import mapped
+
+def fails(expected, run, *args):
+    try:
+        jax.block_until_ready(run(*args))
+        jax.effects_barrier()
+    except Exception as error:
+        assert expected in str(error), (expected, str(error))
+    else:
+        raise AssertionError(expected)
+
+one, two = jnp.ones(1), jnp.ones(2)
+for f in mapped.before, mapped.after, mapped.guarded:
+    both = "DomainError" if f is mapped.before else "BoundsError"
+    for run, grad in ((f, False), (jax.jit(f), False), (jax.jit(jax.grad(f)), True)):
+        fails(both, run, 2., one, one)
+        fails("DomainError", run, 2., one, two)
+        fails("BoundsError", run, -2., one, one)
+        np.testing.assert_allclose(run(-2., one, two), 0.5 if grad else np.log(2.) - 2.)
+        np.testing.assert_allclose(run(-2., one[:0], one), -0.5 if grad else np.log(2.))
+    batch = jax.jit(jax.vmap(jax.grad(jax.checkpoint(f)), in_axes=(0, None, None)))
+    fails(both, batch, jnp.array([2.]), one, one)
+    assert batch(one[:0], one, one).shape == (0,)
+    np.testing.assert_allclose(batch(-two, one, two), 0.)
+
+# The map reports only active failures, even inside a batched branch.
+guarded = jax.jit(mapped.guarded)
+np.testing.assert_allclose(guarded(-2., -one, one), np.log(2.))
+fails("DomainError", guarded, 2., -one, one)
+fails("BoundsError", guarded, 2., jnp.array([-1., 1.]), one)
+""")
+            @test rk_jax_passes(`$(joinpath(dir, "driver.py"))`)
+        end
+    end
+end
 
 @testset "the checks of a straight run of code are reported once" begin
     source = jax_source(gathered; have = (:x, :y, :w), want = :total)
@@ -110,6 +188,7 @@ reports(text) = count("_rk_check(", text)
         @test cells(1.0, [3.0, 4.0]) ≈ rk_jax_evaluate(nested_source, "kernel", (1.0, [3.0, 4.0])).value
         mktempdir() do dir
             write(joinpath(dir, "gathered.py"), source)
+            write(joinpath(dir, "nested.py"), nested_source)
             write(joinpath(dir, "counted.py"), counted_source)
             write(joinpath(dir, "guarded.py"), guarded_source)
             write(joinpath(dir, "entries.py"), entries_source)
@@ -120,7 +199,7 @@ import faulthandler, re
 import jax
 import jax.numpy as jnp
 import numpy as np
-import gathered, counted, guarded, entries
+import gathered, counted, guarded, entries, nested
 from cases import POINTS, RUNS
 
 w = jnp.array([0.5, 0.25])
@@ -171,6 +250,11 @@ for name, plus in (("scaled", 0.0), ("more", 1.0)):
         assert outcome(run, 2.0, 1.5) == 6.0 + plus, name
         assert outcome(run, 2.0, 0.5) == "y is not above one", name
         assert outcome(run, -1.0, 0.5) == "x is not positive", name
+# The two gathered checks precede the helper inside the plate.
+for run in (jax.jit(nested.kernel), jax.jit(jax.grad(nested.kernel))):
+    assert outcome(run, 11., jnp.array([1.])) == "x is too large"
+    assert outcome(run, -11., jnp.array([-12.])) == "x is too small"
+    assert outcome(run, 1., jnp.array([1.])) == "log of a number that is not positive"
 # One read on the host for all checks, also of a batched gradient.
 assert callbacks(jax.make_jaxpr(f)(1.0, 1.5)) == 1
 assert callbacks(jax.make_jaxpr(jax.vmap(jax.grad(f)))(jnp.ones(3), jnp.full(3, 1.5))) == 1

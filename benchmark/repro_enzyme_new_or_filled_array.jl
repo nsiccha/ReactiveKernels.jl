@@ -15,7 +15,7 @@
 # Enzyme's `dogfood` line gives these eight rows right on Julia 1.12
 # (`94ead067`, `noinline_replaced_calls`).
 #
-# All twelve rows, each run once on Julia 1.12.7 with `--check-bounds=yes`:
+# All twelve reverse rows, each run once on Julia 1.12.7 with `--check-bounds=yes`:
 # - registered Enzyme 0.13.240: the five rows of `one_step`, `two_steps` and
 #   `scaled` that need a longer array than the stored one stop with a
 #   `BoundsError` at the first entry past it. The other seven are right.
@@ -43,6 +43,37 @@ lazy(f, args...) = Base.broadcasted(f, args...)
     end
     return stored
 end
+
+# Forward mode, one invocation per length. Only the length of the
+# buffer changes. The value is 5.25 and the slope along e₁ is 3.5.
+#   julia --check-bounds=yes --project=ENV repro_enzyme_new_or_filled_array.jl forward 0
+# Repeat with 2 (one entry short) and 3 (the buffer fits).
+forward_total(b, r, slot) = sum(fill_or_make(slot, lazy(*, b[1], r)))
+function forward_row(n)
+    n in (0, 2, 3) || error("pass forward 0, forward 2 or forward 3")
+    b, r = [1.5, 2.0, -1.0], [0.5 + i / 3 for i in 1:3]
+    # Keep space for all three products even if Enzyme loses the allocating
+    # call. Compare both owners as well as the numbers for a short buffer.
+    marks = fill(-98765.25, 131)
+    marks[65:64+n] .= 0
+    original, shadow = copy(marks), copy(marks)
+    GC.@preserve original shadow begin
+        slot = Ref(unsafe_wrap(Vector{Float64}, pointer(original, 65), n))
+        delta = Ref(unsafe_wrap(Vector{Float64}, pointer(shadow, 65), n))
+        slope, value = autodiff(ForwardWithPrimal, Const(forward_total),
+            Duplicated(b, [1.0, 0.0, 0.0]), Const(r), Duplicated(slot, delta))
+        println("forward, stored $n, needed 3, value $value for 5.25, slope $slope for 3.5")
+        intact = true
+        for (name, data) in (("original", original), ("shadow", shadow))
+            changed = [i - 64 for i in eachindex(data) if !isequal(data[i], marks[i])]
+            println(name, " changed positions ", changed)
+            intact &= n == 3 ? all(i -> 1 <= i <= n, changed) : isempty(changed)
+        end
+        @assert intact
+        @assert value ≈ 5.25 && slope ≈ 3.5
+    end
+end
+
 function one_step(x, y, slots)
     w = fill_or_make(slots[1], lazy(*, y, x))
     total = 0.0
@@ -109,6 +140,10 @@ if isempty(ARGS)
         run = Base.run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(@__FILE__) $k`))
         success(run) || println("row $k ended its process: ", run)
     end
+elseif first(ARGS) == "forward"
+    n = parse(Int, only(ARGS[2:end]))
+    loaded("forward $n")
+    forward_row(n)
 else
     loaded(only(ARGS))
     row(ROWS[parse(Int, only(ARGS))]...)
