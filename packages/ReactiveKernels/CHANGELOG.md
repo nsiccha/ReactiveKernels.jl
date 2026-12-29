@@ -27,8 +27,10 @@ are recorded in the git history only.
 - **Fixed, wrong value:** in a plate cell, `y = r .- a; sum(f, y)` passed over an author's own
   `sum(::typeof(f), ::Vector{Float64})`, or their own `mapreduce`, with `prepare_nonallocating`. The
   kernel added up `f` of each entry instead, and an empty row threw. Such a sum is now called as it is
-  written, so its cell makes the vector `y`. Any other sum keeps the array that all cells share. A
-  method that is added after the kernel was prepared is not seen. `prepare` was right.
+  written, so its cell makes the vector `y`. So is a sum whose function has no known type when the
+  kernel is prepared, such as a global that is not `const` or an entry of a `Vector{Function}`. Any
+  other sum keeps the array that all cells share. A method that is added after the kernel was
+  prepared is not seen. `prepare` was right.
 
 ## 0.2.426
 
