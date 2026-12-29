@@ -212,6 +212,12 @@ struct Compared
     n::Base.RefValue{Int}
 end
 RK._into_storage_overlap(c::Compared, ::AbstractArray) = (c.n[] += 1; false)
+# A destination that keeps the table the search holds at each vector it reaches.
+struct Handed
+    tables::Vector{Any}
+end
+RK._into_storage_overlap(::Handed, ::AbstractArray) = false
+RK._into_aliases(h::Handed, ::Vector{Float64}, seen) = (push!(h.tables, seen); false)
 @testset "the search in nested data" begin
     @test all(RK._type_bounds_walk, (Vector{Float64}, Vector{Record}, Base.RefValue{Float64},
         Tuple{Vector{Float64},Vector{Float64},String}, Union{Nothing,Vector{Int}}))
@@ -232,8 +238,10 @@ RK._into_storage_overlap(c::Compared, ::AbstractArray) = (c.n[] += 1; false)
         @test walk_bytes(d, deepcopy(value)) == 0
     end
     # Mutable entries are noted in one table, not in one each.
-    boxes(n) = [Ref([Float64(i)]) for i in 1:n]
-    @test walk_bytes(d, boxes(8)) == walk_bytes(d, boxes(1))
+    handed = Handed([])
+    @test !walk(handed, [Ref([Float64(i)]) for i in 1:8])
+    @test length(handed.tables) == 8 && first(handed.tables) isa Base.IdSet
+    @test all(t -> t === first(handed.tables), handed.tables)
     # An entry that was never set holds no array.
     partial = Vector{Vector{Float64}}(undef, 3)
     @test !walk(d, partial)
