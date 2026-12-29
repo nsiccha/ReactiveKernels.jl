@@ -616,17 +616,27 @@ and vectors, in the order of the design's columns).
 function _ls_rss_dense(s::_LSStatistics, sources::Tuple)
     _ls_sources_length(sources) == s.k || throw(DimensionMismatch(
         "least-squares statistics of $(s.k) parameters read $(_ls_sources_length(sources))"))
-    # Read each separate number once for small fits. From 64 on, keep reading
-    # the original sources. Reordering 64 Float64 distances in a tuple can
-    # silently lose slopes with registered Enzyme on Julia 1.12, even for
-    # Float32 inputs (julia-1-12-rever-29197a99).
-    if length(sources) < 64 && sources isa Tuple{Vararg{Number}}
+    if sources isa Tuple{Vararg{Number}}
         return s.rss0 + _ls_dense_norm(s, _ls_distances(s, sources))
     end
     s.rss0 + _ls_block_norm(s, 1, j -> _ls_dense_entry(sources, j))
 end
-@inline _ls_dense_norm(s::_LSStatistics, d::Tuple{T,Vararg{T}}) where {T} =
+# The extension checks the loaded Enzyme once. In repro_enzyme_permuted_squares.jl
+# a permutation of 64 Float64 distances already loses two slopes. Float32
+# coefficients give Float64 distances too (Enzyme snag julia-1-12-rever-29197a99).
+const _LS_PERMUTATION_LOST = Ref(false)
+@inline function _ls_check_permutation(d::Tuple)
+    if length(d) >= 64 && EnzymeCore.within_autodiff() && _LS_PERMUTATION_LOST[]
+        throw(ArgumentError("Enzyme on Julia 1.12 can silently return zero slopes when " *
+            "reordering 64 or more fit coefficients (seen with Enzyme 0.13.240). " *
+            "Use Enzyme dogfood with the float_stack_slot repair."))
+    end
+    nothing
+end
+@inline function _ls_dense_norm(s::_LSStatistics, d::Tuple{T,Vararg{T}}) where {T}
+    _ls_check_permutation(d)
     foldl((total, u) -> total + u * u, _ls_triangle(s, d); init = 0.0)
+end
 # Distances of different types, as a dual number beside a `Float64`: which of them the
 # fit's order asks for is known only in the call, and indexing them there would box it.
 @inline _ls_dense_norm(s::_LSStatistics, d::Tuple) =

@@ -24,15 +24,14 @@ are recorded in the git history only.
 
 ## 0.2.456
 
-- **Faster:** with bound data, a normal density whose coefficients are separate numbers, as in
-  `mu = a .+ b .* x1 .+ c .* x2`, can take its sum of squares from a stored fit. With up to 63
-  separate numbers, that sum now looks each coefficient up once. Before, it did so again for every
-  entry of a triangle, 36 times with 8 coefficients. The value keeps every bit. A slope can change
-  in its last digits. Fits with 64 or more coefficients or with a vector keep the previous calculation.
-- **Right with registered Enzyme on Julia 1.12:** the slopes of such a density with four coefficients
-  were wrong, without an error (seen with Enzyme 0.13.239, 0.13.240 and 0.13.242). The fault is in Enzyme, and
-  this change does not repair it: a loop of your own over a triangle can meet it too. See
-  `docs/src/registered-enzyme.md`.
+- A stored dense fit with separate coefficients, as in `mu = a .+ b .* x1 .+ c .* x2`,
+  now reads each coefficient once. For eight coefficients this takes eight reads
+  instead of 36. Vector inputs keep their previous calculation. Slopes can change
+  in the last digits.
+- **Breaking:** On Julia 1.12, differentiating a fit that reorders 64 or more
+  distances of one type needs Enzyme with the `float_stack_slot` repair. Without
+  it the derivative raises an error because slopes can silently become zero.
+  Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
 
 ## 0.2.455
 

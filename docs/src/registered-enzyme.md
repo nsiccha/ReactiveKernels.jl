@@ -28,15 +28,17 @@ On Julia 1.12, a gradient through a double loop over a triangle, `for r in 1:k, 
 - **It does not show with `--check-bounds=yes`,** which `Pkg.test` sets: with that flag the same file was right at every length on Julia 1.12.7 with 0.13.242. Test such a loop without the flag.
 - **If your code has such a loop:** run that file with your versions, and compare each slope of your loop with exact ones at every length that you use, as `slopes` does there. For the form of our stored fit, two changes gave right slopes at every length from 1 to 10: no comparison of the length in front, or every number looked up once in front of the loops.
 
-Before ReactiveKernels 0.2.456 a stored fit for a normal density with four separate coefficients had this fault. In 2,000 bound rows one slope was off by 0.4 %. Since 0.2.456 the dense fit reads each coefficient once for up to 63 separate numbers. With at most 16 distances of one type, it writes out the triangle. Larger fits, mixed distances and vector inputs use loops. From 64 coefficients on it keeps the original calculation. Gathered coefficients (`b[group]`) beside shared ones also use a triangular loop.
+Before ReactiveKernels 0.2.456 a stored fit for a normal density with four separate coefficients had this fault. In 2,000 bound rows one slope was off by 0.4 %. Since 0.2.456 the dense fit reads each separate coefficient once. With at most 16 distances of one type it writes out the triangle. Larger fits, mixed distances, vectors and gathered coefficients (`b[group]`) beside shared ones use loops.
 
-`test_fit_slopes.jl` checks each `Float64` slope against a reference for 1 to 32 coefficients separately or in a vector, 63, 64, 79, 80 and 101 separate numbers in reversed order, and 13 combinations of gathered and shared coefficients.
+`test_fit_slopes.jl` checks slopes for 1 to 32 coefficients separately or in a vector, five longer reversed tuples and 13 combinations of gathered and shared coefficients.
 
 ## Reordering a long tuple
 
 On Julia 1.12.7 with registered Enzyme 0.13.240, `benchmark/repro_enzyme_permuted_squares.jl` reverses 64 distances and sums their squares. The value was right, but the first two slopes were zero instead of 1/64 and 2/64. A `Float64` centre gives `Float64` distances even for `Float32` inputs.
 
 In `benchmark/repro_enzyme_long_permutation.jl` a triangular product follows the permutation. In reverse order all 79 slopes were right at length 79. At 80 one was zero instead of 1371. At 101, 22 were zero. Enzyme’s `dogfood` line at `ec4822d26` with library `566631ff6` got all 340 slopes of this second example right.
+
+On Julia 1.12, differentiating a dense fit that reorders 64 or more distances of one type raises an error unless Enzyme reports the `float_stack_slot` repair. Use Enzyme’s `dogfood` line. This precaution includes lengths where the test gave correct slopes. Plain values are unaffected.
 
 ## Plate cells that find their indices with a passed function
 

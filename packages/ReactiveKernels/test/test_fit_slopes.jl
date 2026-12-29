@@ -98,19 +98,28 @@ end
 
 # With reversed columns and ones in the upper triangle, row r adds the first
 # k+1-r numbers. Coefficient j contributes to every prefix of length at least j.
-@testset "dense fit across the tuple permutation limit, $k coefficients" for k in (63, 64, 79, 80, 101)
+@testset "permuted distances, $k coefficients" for k in (63, 64, 79, 80, 101)
     R = [Float64(r <= c) for _ in 1:1, r in 1:k, c in 1:k]
     p = reshape(collect(k:-1:1), 1, k)
     s = RK._LSStatistics(k, 1, R, p, zeros(1, k), zeros(1, k), Int[], 0.0, 4096, true)
     q = ntuple(j -> j / 128, k)
     value = sum(n -> (n * (n + 1) / 256)^2, 1:k)
+    expected = [(k * (k + 1) * (k + 2) - (j - 1) * j * (j + 1)) / 384 for j in 1:k]
+    repaired = isdefined(Enzyme, :has_dogfood_repair) && Enzyme.has_dogfood_repair(:float_stack_slot)
     for x in (q, Float32.(q))
         @test apart(s, x) === walked(s, x) === value
+        bytes(s, x)
+        @test bytes(s, x) == 0
+        if k >= 64 && v"1.12-" <= VERSION < v"1.13-" && !repaired
+            # Enzyme snag julia-1-12-rever-29197a99. Check the refusal on the
+            # reproducer that silently returned 22 zero slopes in both types.
+            if k == 101
+                @test_throws "float_stack_slot" slopes(RK._ls_rss_dense, s, x)
+            end
+        else
+            @test slopes(RK._ls_rss_dense, s, x) == expected
+        end
     end
-    bytes(s, q)
-    @test bytes(s, q) == 0
-    expected = [(k * (k + 1) * (k + 2) - (j - 1) * j * (j + 1)) / 384 for j in 1:k]
-    @test slopes(RK._ls_rss_dense, s, q) == expected
 end
 
 # The bits for other numbers too, below and above the largest triangle that is written out.
