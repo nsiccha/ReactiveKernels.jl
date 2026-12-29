@@ -191,10 +191,19 @@ end
     end
     @test agrees(halves(:(local s = 0)), (:n,), 2) === 1.0
     @test agrees(:(begin return let s::Int = 0; for i in 1:n; s += 0.5; end; s; end; end), (:n,), 2) === InexactError
+    # What a declaration's value reads and assigns belongs to the body.
+    @test agrees(:(begin s = 0; $(loop(:s)); local t = s; return t; end), (:n, :x), 3, 2) == 12
+    @test agrees(:(begin s = 0; local t::Float64 = begin; $(loop(:s)); 1; end; return (s, t); end), (:n, :x), 3, 2) == (12, 1.0)
     # A `let` hides the names it binds and shares the others.
     @test agrees(:(begin s = 1; r = 0
         v = let s = s + 1, t = s; for i in 1:n; s = s + t; r = r + i; end; u = s; u; end
         return (s, r, v); end), (:n,), 3) == (1, 6, 8)
+    # A name that a binding's value introduces may be the `let`'s: it stays.
+    ast = Expr(f, Expr(:tuple, :n), :(begin c = 1; s = 0
+        v = let m = 2, k = begin; local c = 5; c; end; for i in 1:n; s = s + k * m; end; s; end
+        return (c, s, v); end))
+    @test left(RK._loops_apart(ast))
+    @test Base.invokelatest(RK.compile(ast), 3) == (1, 30, 30)
     # A loop that may not run.
     @test agrees(:(begin return n > 2 && begin; s = 0; $(loop(:s)); s > 3; end; end), (:n, :x), 1, 2) === false
     # A loop over a variable of the body stays, and so does one in an index that

@@ -8559,8 +8559,12 @@ function _program_each_symbol(f, node, skip = nothing; declarations::Bool = true
     elseif node isa Expr && node.head !== :quote && node !== skip
         if node.head === :local && !declarations
             # A declaration names its variable without reading it; its type
-            # annotation is read.
+            # annotation and the value it starts with are read.
             for target in node.args
+                if target isa Expr && target.head === :(=)
+                    _program_each_symbol(f, target.args[2], skip; declarations)
+                    target = target.args[1]
+                end
                 target isa Expr && target.head === :(::) &&
                     foreach(arg -> _program_each_symbol(f, arg, skip; declarations),
                             target.args[2:end])

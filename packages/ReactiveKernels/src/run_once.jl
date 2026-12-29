@@ -62,15 +62,15 @@ const _LOOP_OPAQUE_HEADS = (_LIFT_OPAQUE_HEADS..., :generator, :comprehension)
 # is only assigned.
 function _scope_names!(found::Dict{Symbol,Any}, node)
     node isa Expr || return found
-    if node.head in (:for, :let, :while)
+    if node.head === :for || node.head === :while
         # Its header is evaluated in the scope around it.
         header = node.args[1]
         for part in (Meta.isexpr(header, :block) ? header.args : Any[header])
-            _scope_names!(found, node.head !== :while && Meta.isexpr(part, :(=), 2) ? part.args[2] : part)
+            _scope_names!(found, node.head === :for && Meta.isexpr(part, :(=), 2) ? part.args[2] : part)
         end
         return found
     end
-    node.head in _LOOP_OPAQUE_HEADS && return found
+    (node.head === :let || node.head in _LOOP_OPAQUE_HEADS) && return found
     node.head === :(=) && _scope_target!(found, node.args[1], nothing)
     node.head === :local && foreach(arg -> _scope_target!(found, arg, :Any), node.args)
     foreach(arg -> _scope_names!(found, arg), _program_evaluated(node))
@@ -147,18 +147,22 @@ function _let_statements!(names::_LoopNames, node::Expr)
     header, body = node.args
     own = Dict{Symbol,Any}()
     statements = Any[]
+    known(name) = haskey(own, name) || haskey(names.scope, name)
     for binding in (Meta.isexpr(header, :block) ? header.args : Any[header])
         binding isa LineNumberNode && continue
         Meta.isexpr(binding, :(=), 2) || return nothing
         name = _program_parameter(binding.args[1])
         name === nothing && return nothing
-        # The value belongs to the scope around the binding.
+        # The value reads the names around the binding. One that it introduces is
+        # the `let`'s in most forms, but not in all.
+        all(((new, type),) -> type === nothing && known(new),
+            _scope_names!(Dict{Symbol,Any}(), binding.args[2])) || return nothing
         value = _rewrite_embedded(binding.args[2], own, 0)
         own[name] = gensym(name)
         push!(statements, Expr(:(=), _rewrite_embedded(binding.args[1], own, 0), value))
     end
     for (name, type) in _scope_names!(Dict{Symbol,Any}(), body)
-        if haskey(own, name) || haskey(names.scope, name)
+        if known(name)
             type === nothing || return nothing
         else
             own[name] = gensym(name)
