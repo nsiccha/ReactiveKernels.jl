@@ -1,0 +1,31 @@
+module CppKeywordOrderTests
+# In a call with a keyword Julia computes the arguments, and the keywords before the `;`, as they
+# are written, then the keywords after it. It reads last what is only a name, a field of one or a
+# splat of those. An argument that assigns a name so changes what an earlier one passes.
+include("cpp_generator_cases.jl")
+
+@traceable shift(x; by = 0.0) = x + by
+@traceable four(x, y; by = 0.0, to = 0.0) = x + 10y + 100by + 1000to
+@traceable total(v; by = 0.0) = sum(v) + by
+
+const CASES = [
+    #                                                                                   exceptions  portable
+    (:name,            :(k = 1.0; shift(k; by = (k = x[1]; 10k))),                      nothing,    nothing),
+    (:expression,      :(k = 1.0; shift(2k; by = (k = x[1]; 10k))),                     nothing,    nothing),
+    (:no_keyword,      :(k = 1.0; four(k, (k = x[1]; 3k))),                             nothing,    nothing),
+    (:argument,        :(k = 1.0; four(k, (k = x[1]; 3k); by = 1.0)),                   nothing,    nothing),
+    (:keyword_before,  :(k = 1.0; four(by = (k = x[1]; 3k), 2k, k)),                    nothing,    nothing),
+    (:keyword_name,    :(k = 1.0; four(to = k, (k = x[1]; 3k), 2.0)),                   nothing,    nothing),
+    (:keyword_expression, :(k = 1.0; four(to = 2k, (k = x[1]; 3k), 2.0)),               nothing,    nothing),
+    (:two_keywords,    :(k = 1.0; four(1.0, 2.0; by = k, to = (k = x[1]; 3k))),         nothing,    nothing),
+    (:both_sides,      :(k = 1.0; four(k, 2.0, to = (k = 3x[1]; k); by = (k = x[1] + k; k))), nothing, nothing),
+    (:field,           :(p = (; a = 1.0); shift(p.a; by = (p = (; a = x[1]); 1.0))),    nothing,    nothing),
+    (:splat,           :(t = (1.0, 2.0); four(t...; by = (t = (x[1], 3.0); 1.0))),      nothing,    nothing),
+    (:array,           :(v = [1.0, 2.0]; total(v; by = (v = [x[1], 3.0, 5.0]; 1.0))),   nothing,    nothing),
+    (:written,         :(v = [1.0, 2.0]; total(v; by = (v[1] = x[1]; 1.0))),            nothing,    nothing),
+    (:written_copy,    :(v = [1.0, 2.0]; total(2 .* v; by = (v[1] = x[1]; 1.0))),       nothing,    nothing),
+]
+define_cases(CASES)
+check_cases(CASES)
+
+end

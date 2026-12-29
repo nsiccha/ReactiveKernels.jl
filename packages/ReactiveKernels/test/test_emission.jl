@@ -35,6 +35,33 @@ Emission.emission(::OtherTarget, ::typeof(cpp_header), p::Plan; name = :kernel) 
         desugared = without_line_numbers(desugar_do(call.args...))
         @test desugared == without_line_numbers(:(map((x,) -> x + a, xs; init = 0)))
         @test symbols_read!(Symbol[], desugared) == [:map, :+, :a, :xs]
+        @testset "call_order is the order in which Julia computes the arguments of a call" begin
+            pass(positional...; one = nothing, two = nothing, three = nothing) = (positional, one, two, three)
+            # The last assigns every name that the others read.
+            forms(v) = Any[:k, :(p.a), :(t...), :(p.t...), :(k + 1), :((k = $v; p = (; a = $v, t = ($v, $v)); t = ($v,); 10 * $v))]
+            places = (:positional, :before, :after)
+            start(body) = :(let k = 1, p = (; a = 1, t = (1, 1)), t = (1,); $(body...) end)
+            different = Expr[]
+            for at in Iterators.product(places, places, places), form in Iterators.product(1:6, 1:6, 1:6)
+                values = Any[forms(10i)[form[i]] for i in 1:3]
+                any(i -> at[i] !== :positional && Meta.isexpr(values[i], :...), 1:3) && continue
+                keyword(i) = Expr(:kw, (:one, :two, :three)[i], values[i])
+                after = Any[keyword(i) for i in 1:3 if at[i] === :after]
+                arguments = Any[at[i] === :before ? keyword(i) : values[i] for i in 1:3 if at[i] !== :after]
+                isempty(after) || pushfirst!(arguments, Expr(:parameters, after...))
+                # The same call with each argument computed ahead of it, in that order.
+                listed = [filter(i -> at[i] === place, 1:3) for place in places]
+                order = vcat(listed...)[call_order(arguments)]
+                name(i) = Symbol(:argument, i)
+                ahead = Any[:($(name(i)) = $(Meta.isexpr(values[i], :...) ? values[i].args[1] : values[i])) for i in order]
+                passed = Any[Meta.isexpr(values[i], :...) ? :($(name(i))...) : name(i) for i in listed[1]]
+                named = Expr(:parameters, (Expr(:kw, (:one, :two, :three)[i], name(i)) for i in [listed[2]; listed[3]])...)
+                call = Expr(:call, pass, arguments...)
+                Core.eval(@__MODULE__, start(Any[call])) == Core.eval(@__MODULE__, start(Any[ahead; Expr(:call, pass, named, passed...)])) ||
+                    push!(different, call)
+            end
+            @test isempty(different)
+        end
         # Only the arguments broadcast. Every keyword's value but a literal gets a name.
         parts = dotted_keywords(refuse, :(f.(x, k = g(x); l, m = 2)))
         @test parts.operands == [:x]

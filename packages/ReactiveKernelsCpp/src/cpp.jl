@@ -2543,12 +2543,17 @@ function _cpp_expr(ctx, ex; final = false)
             return _cpp_call(ctx, f, Any[_cpp_expr(ctx, x) for x in ex.args[2:end]])
         end
         args = Any[]
-        # Keyword arguments, `f(x; k = v)` or `f(x, k = v)`, are evaluated
-        # after the positional ones and bound to the callee's keyword formals.
-        # With any, Julia reads a positional argument that is a name last.
+        # Keyword arguments, `f(x; k = v)` or `f(x, k = v)`, are bound to the
+        # callee's keyword formals. Where an argument assigns a name, a call with
+        # keywords computes all of them in Julia's order (`Emission.call_order`).
         keywords = _cpp_call_keywords(ctx, @view ex.args[2:end])
-        order = _cpp_call_order(filter(!_cpp_is_keyword, ex.args[2:end]), keywords)
-        place, last_read = 0, Int[]
+        positional = filter(!_cpp_is_keyword, ex.args[2:end])
+        if !isempty(keywords) && any(_cpp_assigns, Any[positional; last.(keywords)])
+            values = _cpp_values_in_order!(ctx, positional, keywords, Emission.call_order(@view ex.args[2:end]))
+            return values isa _CppValue ? _cpp_bottom!(ctx, values) : _cpp_keyword_call(ctx, f, values...)
+        end
+        order = _cpp_operand_order(positional)
+        place = 0
         # An argument whose storage only it holds passes that storage to a
         # callee that binds it once and runs once (`_cpp_takes_storage`). A
         # function's recorded source does too, but only the call's translation
@@ -2579,11 +2584,7 @@ function _cpp_expr(ctx, ex; final = false)
                 push!(args, value)
                 continue
             end
-            if !isempty(keywords) && order !== nothing && x isa Symbol && any(o -> _cpp_rebinds(o, x), order.operands)
-                push!(args, x)
-                push!(last_read, length(args))
-                continue
-            elseif Meta.isexpr(x, :..., 1)
+            if Meta.isexpr(x, :..., 1)
                 spread = _cpp_splat!(ctx, x)
                 spread isa Vector || return _cpp_bottom!(ctx, spread)
                 append!(args, spread)
@@ -2635,31 +2636,11 @@ function _cpp_expr(ctx, ex; final = false)
         end
         kw = Pair{Symbol,Any}[]
         for (key, x) in keywords
-            value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x), order, place += 1), takes)
+            value = _cpp_bind_argument!(ctx, x, takes)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(kw, key => value)
         end
-        _each(i -> args[i] = _cpp_bind_argument!(ctx, args[i], false), last_read)
-        if order !== nothing
-            _cpp_check_kept(ctx, order)
-            map!(a -> _cpp_current(ctx, a), args, args)
-        end
-        result = f === stack ? _cpp_stack(ctx, args, kw) :
-            f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
-            f === cumsum ? _cpp_cumsum(ctx, args, kw) :
-            f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
-            f in (maximum, minimum) && any(k -> first(k) === :dims, kw) ? _cpp_dims_extremum(ctx, f, args, kw) :
-            f in (argmin, argmax, findmin, findmax) ? _cpp_dims_extreme(ctx, f, args, kw) :
-            f in (any, all) ? _cpp_dims_truth(ctx, f, args, kw) :
-            f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
-            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,NamedTuple,Number} ?
-                _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
-        result === nothing || return result
-        result = _cpp_source_call(ctx, f, args, kw)
-        result === nothing || return result
-        return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
-                          " and keywords ", join(first.(kw), ", "),
-                          " has no C++ translation or captured source yet")
+        return _cpp_keyword_call(ctx, f, args, kw)
     elseif ex.head === :block || ex.head === :let
         if ex.head === :let
             bindings = ex.args[1] isa Expr && ex.args[1].head === :block ?
@@ -3819,6 +3800,25 @@ end
 # a reference (`_cpp_returned_alias!`) refer to existing storage.
 _cpp_computes_array(code) = startswith(code, "([&]()") && !startswith(code, "([&]() RK_CPP_INLINE_LAMBDA -> auto& ") ||
     startswith(code, "rk_cpp::") && !startswith(code, "rk_cpp::at(")
+# The call of `f` with keywords, whose arguments are translated.
+function _cpp_keyword_call(ctx, f, args, kw)
+    result = f === stack ? _cpp_stack(ctx, args, kw) :
+        f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
+        f === cumsum ? _cpp_cumsum(ctx, args, kw) :
+        f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
+        f in (maximum, minimum) && any(k -> first(k) === :dims, kw) ? _cpp_dims_extremum(ctx, f, args, kw) :
+        f in (argmin, argmax, findmin, findmax) ? _cpp_dims_extreme(ctx, f, args, kw) :
+        f in (any, all) ? _cpp_dims_truth(ctx, f, args, kw) :
+        f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
+        f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,NamedTuple,Number} ?
+            _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
+    result === nothing || return result
+    result = _cpp_source_call(ctx, f, args, kw)
+    result === nothing || return result
+    return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
+                      " and keywords ", join(first.(kw), ", "),
+                      " has no C++ translation or captured source yet")
+end
 # A call argument, held in a local of its own. An argument whose storage only
 # it holds passes that storage to a callee that `takes` it.
 # `fields`, where the callee reads only those fields of a record argument
