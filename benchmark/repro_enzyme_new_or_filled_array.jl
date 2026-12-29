@@ -48,13 +48,21 @@ function two_steps(x, y, slots)
     end
     total
 end
+# The active vector `b` keeps its length, and one entry of it scales a constant
+# vector: `beta[1] .* r` beside a regression. `plain_scaled` is the same step
+# without a stored array.
+scaled(b, r, slots) = sum(fill_or_make(slots[1], lazy(*, b[1], r)))
+plain_scaled(b, r, slots) = sum(b[1] .* r)
+by_hand(::Union{typeof(scaled),typeof(plain_scaled)}, b, r) = (b[1] * sum(r), [sum(r), 0.0, 0.0])
 by_hand(::typeof(one_step), x, y) = (sum(abs2, y .* x), 2 .* y .* y .* x)
 by_hand(::typeof(two_steps), x, y) = (w = y .* x; (sum((w .+ 1) .* w), y .* (2 .* w .+ 1)))
 
+inputs(f, n) = [0.5 + i / n for i in 1:n], [0.25 + sin(i) / 9 for i in 1:n]
+inputs(::Union{typeof(scaled),typeof(plain_scaled)}, n) = [1.5, 2.0, -1.0], [0.5 + i / n for i in 1:n]
 function row(f, stored, n)
-    x, y = [0.5 + i / n for i in 1:n], [0.25 + sin(i) / 9 for i in 1:n]
+    x, y = inputs(f, n)
     slots() = (Ref(zeros(stored)), Ref(zeros(stored)))
-    slope = zeros(n)
+    slope = zeros(length(x))
     outcome = try
         _, value = autodiff(ReverseWithPrimal, Const(f), Active, Duplicated(x, slope), Const(y),
                             Duplicated(slots(), slots()))
@@ -69,7 +77,8 @@ function row(f, stored, n)
     GC.gc()   # Can end the process if the call damaged memory. That it passes shows nothing.
 end
 
-const ROWS = [(f, sizes...) for f in (one_step, two_steps) for sizes in ((3, 3), (3, 5), (5, 3), (0, 3))]
+const ROWS = [[(f, sizes...) for f in (one_step, two_steps) for sizes in ((3, 3), (3, 5), (5, 3), (0, 3))];
+              [(scaled, sizes...) for sizes in ((2, 2), (2, 3), (3, 2))]; (plain_scaled, 0, 3)]
 if isempty(ARGS)
     println("Julia ", VERSION, ", Enzyme ", pkgversion(Enzyme), " at ", pkgdir(Enzyme))
     for k in eachindex(ROWS)
