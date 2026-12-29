@@ -1086,6 +1086,7 @@ end
         @test _SIGMOID_CALLS[] == 1
         # With reused arrays the value is Julia's `-Inf`, as with `logistic.` (todo `1xgc6di`).
         @test _close(value, exact(2x)) broken = p !== prepare
+        p === prepare || @test value === -Inf
     end
     @test_throws MethodError prepare(stable_dotted_sigmoid_minus)((0.5, 40.0))
     @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
