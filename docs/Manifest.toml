@@ -819,6 +819,16 @@ version = "1.13.4"
     ArrowTypes = "31f734f8-188a-4ce0-8406-c8a06bd891cd"
     Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 
+[[deps.KrylovKit]]
+deps = ["LinearAlgebra", "PackageExtensionCompat", "Printf", "Random", "VectorInterface"]
+git-tree-sha1 = "a3babd26e875e83b461e1c0f945bff52701e8181"
+uuid = "0b1a1467-8014-51b9-945f-bf0ae24f4b77"
+version = "0.10.4"
+weakdeps = ["ChainRulesCore"]
+
+    [deps.KrylovKit.extensions]
+    KrylovKitChainRulesCoreExt = "ChainRulesCore"
+
 [[deps.LLVM]]
 deps = ["CEnum", "LLVMExtra_jll", "Libdl", "PrecompileTools", "Preferences", "Printf", "ScopedValues", "Unicode"]
 git-tree-sha1 = "a7194836881da153a30564349b1ba85e12515268"
@@ -1135,6 +1145,12 @@ weakdeps = ["StatsBase"]
     [deps.PDMats.extensions]
     StatsBaseExt = "StatsBase"
 
+[[deps.PackageExtensionCompat]]
+git-tree-sha1 = "fb28e33b8a95c4cee25ce296c817d89cc2e53518"
+uuid = "65ce6f38-6b18-4e1d-a461-8949797d7930"
+version = "1.0.2"
+weakdeps = ["Requires", "TOML"]
+
 [[deps.Parsers]]
 deps = ["Dates", "PrecompileTools"]
 git-tree-sha1 = "e5ae52d1f4f19a9591d615cb0f1ef8d415b40933"
@@ -1204,10 +1220,10 @@ uuid = "e6cf234a-135c-5ec9-84dd-332b85af5143"
 version = "1.6.0"
 
 [[deps.ReactiveKernels]]
-deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
+deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "KrylovKit", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
 path = "../packages/ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.404"
+version = "0.2.453"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1243,7 +1259,7 @@ version = "0.2.404"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
 path = "../packages/ReactiveKernelsCpp"
 uuid = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
-version = "0.1.7"
+version = "0.1.25"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsCpp.extensions]
@@ -1256,7 +1272,7 @@ weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.55"
+version = "0.1.57"
 weakdeps = ["ReactiveKernelsFlatPPL"]
 
     [deps.ReactiveKernelsDistributionKernels.extensions]
@@ -1266,7 +1282,7 @@ weakdeps = ["ReactiveKernelsFlatPPL"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels"]
 path = "../packages/ReactiveKernelsFlatPPL"
 uuid = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
-version = "0.1.20"
+version = "0.1.25"
 weakdeps = ["SpecialFunctions"]
 
     [deps.ReactiveKernelsFlatPPL.extensions]
@@ -1276,7 +1292,7 @@ weakdeps = ["SpecialFunctions"]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
 path = "../packages/ReactiveKernelsJAX"
 uuid = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
-version = "0.1.2"
+version = "0.1.23"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsJAX.extensions]
@@ -1289,7 +1305,7 @@ weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 deps = ["LinearAlgebra", "Random", "ReactiveKernels"]
 path = "../packages/ReactiveKernelsJS"
 uuid = "3b2df419-72fe-4a56-9440-54492fa0891f"
-version = "0.1.7"
+version = "0.1.12"
 weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 
     [deps.ReactiveKernelsJS.extensions]
@@ -1302,7 +1318,7 @@ weakdeps = ["AbstractFFTs", "FourierTools", "SpecialFunctions", "Statistics"]
 deps = ["ReactiveKernels"]
 path = "../packages/ReactiveKernelsWGSL"
 uuid = "ebcbc221-fc8e-4a23-af16-b327e8475fd7"
-version = "0.1.1"
+version = "0.1.8"
 weakdeps = ["SpecialFunctions"]
 
     [deps.ReactiveKernelsWGSL.extensions]
@@ -1624,6 +1640,24 @@ uuid = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
 [[deps.Unicode]]
 uuid = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
+
+[[deps.VectorInterface]]
+deps = ["LinearAlgebra"]
+git-tree-sha1 = "616c7ddfed0c9e991602f247cb754b3d632dbc14"
+uuid = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
+version = "0.6.1"
+
+    [deps.VectorInterface.extensions]
+    VectorInterfaceChainRulesCoreExt = "ChainRulesCore"
+    VectorInterfaceEnzymeExt = "Enzyme"
+    VectorInterfaceMooncakeExt = "Mooncake"
+    VectorInterfaceStaticArraysExt = "StaticArrays"
+
+    [deps.VectorInterface.weakdeps]
+    ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
+    Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+    Mooncake = "da2b9cff-9c12-43a0-ae48-6db2b0edb7d6"
+    StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [[deps.VectorizationBase]]
 deps = ["ArrayInterface", "CPUSummary", "HostCPUFeatures", "IfElse", "LayoutPointers", "Libdl", "LinearAlgebra", "SIMDTypes", "Static", "StaticArrayInterface"]
