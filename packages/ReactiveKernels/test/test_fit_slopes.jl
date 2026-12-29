@@ -29,7 +29,7 @@ function right(got, s, θ)
     _, g = exact(s, θ)
     added = zeros(k)
     for r in 1:k
-        u = sum(abs(s.factor[1, r, c]) * (abs(θ[p[c]]) + abs(s.hi[1, p[c]])) for c in r:k)
+        u = sum(abs(s.factor[1, r, c]) * abs(Float64(big(θ[p[c]]) - s.hi[1, p[c]] - s.lo[1, p[c]])) for c in r:k)
         for c in r:k
             added[p[c]] += 2 * abs(s.factor[1, r, c]) * u
         end
