@@ -52,10 +52,10 @@ end
 @kernel weighted_numbers(q::V, y::V, w::V) = begin
     lp::Float64 = w[1] * (y[1] / exp(q[1])) + w[2] * (y[2] / exp(q[2])) + w[3] * (y[3] / (w[2] * exp(q[3])))
 end
-# Their slopes are still wrong where a step in between is 0 or infinite.
 @kernel log1p_of_quotient(q::V) = begin
     lp::Float64 = sum(log1p.(-(1 ./ (1 .+ exp.(-q)))))
 end
+# Their slopes are still wrong where a step in between is 0 or infinite.
 @kernel log_of_three_logistic(q::V) = begin
     lp::Float64 = sum(log.(3 .* logistic.(q)))
 end
@@ -480,8 +480,9 @@ end
     slopes(kernel, args...; simplify = true) = last(prepare(gradient_kernel(kernel; active = :q); simplify)(args...))
     # The entries are far apart: each is compared by itself.
     close(got, right) = got isa Vector{Float64} && length(got) == length(right) && all(isapprox.(got, Float64.(right); rtol = 1e-13))
-    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], Float64[])
+    for simplify in (true, false), q in ([-700.0, 0.5], [700.0, -40.0], [-300.0], [-600.0], Float64[])
         @test close(slopes(Shorter.log_of_quotient, q; simplify), 1 ./ (1 .+ exp.(big.(q))))
+        @test close(slopes(Shorter.log1p_of_quotient, q; simplify), -1 ./ (1 .+ exp.(-big.(q))))
     end
     @test agrees(Shorter.log_of_quotient, [-3.0, 0.5, 2.0])
     y, w = [1e300, 1e-300, 2.0], [1.5, 3.0, 4.0]
@@ -509,8 +510,6 @@ end
 
 @testset "slopes that are still wrong far out" begin
     slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))
-    @test slope(Shorter.log1p_of_quotient, :q, [-300.0]) ≈ -exp(-300) rtol = 1e-13
-    @test_broken slope(Shorter.log1p_of_quotient, :q, [-600.0]) ≈ -exp(-600)      # 0
     @test slope(Shorter.log_of_three_logistic, :q, [-700.0]) ≈ 1 rtol = 1e-13
     @test_broken slope(Shorter.log_of_three_logistic, :q, [-720.0]) ≈ 1           # Inf
     @test slope(Shorter.log_of_weight, :w, [1.0], [700.0]) ≈ 1 rtol = 1e-13

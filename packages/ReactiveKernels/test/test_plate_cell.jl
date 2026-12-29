@@ -203,6 +203,116 @@ end
     @test allocated(10) == allocated(10_000)
 end
 
+# A dotted call over one array per cell, read at one row, takes that row's
+# array as one element, as it does over the whole vector. It ran over the
+# array's entries instead: `sum.(pred)` stopped with `internal: a plate of one
+# cell by construction has axes (Base.OneTo(3),)`, and a plate that reads the
+# value at an index got the first entry's (snag `partition-of-sum-ace5f2b9`).
+_cell_squared_sum(v) = sum(v)^2
+_cell_weighted_sum(v, w) = w * sum(v)
+@kernel _cell_reduced_arrays(x::Vector{Float64}, t::Vector{Vector{Float64}},
+                             y::Vector{Float64}, g::Vector{Int}, s::Float64) = begin
+    pred = plate(x, t) do xi, ti
+        (s * xi) .* ti
+    end
+    ends = plate(x) do xi
+        (s * xi, xi - s)
+    end
+    summed = sum.(pred)
+    squared = _cell_squared_sum.(pred) .+ s .* x
+    weighted = _cell_weighted_sum.(pred, x)
+    given = s .* _cell_squared_sum.(t)
+    gathered = _cell_squared_sum.(pred[g])
+    ended = last.(ends)
+    stacked = vcat(pred, t)
+    summed_dens = plate(summed, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    squared_dens = plate(squared, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    weighted_dens = plate(weighted, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    given_dens = plate(given, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    gathered_dens = plate(gathered, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    ended_dens = plate(ended, y) do m, yi
+        -(yi - m)^2 / 2
+    end
+    indexed_dens = plate(g, y) do i, yi
+        -(yi - squared[i])^2 / 2
+    end
+    stacked_dens = plate(g, y) do i, yi
+        -(yi - sum(stacked[i]))^2 / 2
+    end
+    total = sum(summed_dens) + sum(squared_dens) + sum(weighted_dens) + sum(given_dens) +
+        sum(gathered_dens) + sum(ended_dens) + sum(indexed_dens) + sum(stacked_dens)
+    return total
+end
+
+@testset "plate_cell: a dotted call over another plate's array cells" begin
+    x, y, g = [0.3, -0.2, 0.5, 0.1], [0.2, -0.4, 0.1, 0.6], [3, 1, 4, 2]
+    have = (:x, :t, :y, :g, :s)
+    cells(t, s) = [(s * xi) .* ti for (xi, ti) in zip(x, t)]
+    squared(t, s) = [sum(p)^2 + s * xi for (p, xi) in zip(cells(t, s), x)]
+    locations = (
+        summed_dens = (t, s) -> [sum(p) for p in cells(t, s)],
+        squared_dens = squared,
+        weighted_dens = (t, s) -> [xi * sum(p) for (p, xi) in zip(cells(t, s), x)],
+        given_dens = (t, s) -> [s * sum(ti)^2 for ti in t],
+        gathered_dens = (t, s) -> [sum(p)^2 for p in cells(t, s)][g],
+        ended_dens = (t, s) -> x .- s,
+        indexed_dens = (t, s) -> squared(t, s)[g],
+        stacked_dens = (t, s) -> [sum(p) for p in cells(t, s)][g])
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    @testset "$name" for (name, location) in pairs(locations)
+        cell = Symbol(name, :_cell)
+        k = prepare(plate_cell(_cell_reduced_arrays, name; index = :i);
+            have = (have..., :i), want = cell)
+        reference(t, s, i) = -(y[i] - location(t, s)[i])^2 / 2
+        # Cells of several entries, of one entry, and of none.
+        for t in ([[1.0, 2.0, 0.5], [1.0, 3.0], [0.4, 0.1, 0.2, 0.9], [2.0]],
+                  [[1.0], [1.0, 2.0], [1.0], Float64[]])
+            @test [k(x, t, y, g, 1.3, i) for i in 1:4] ≈ [reference(t, 1.3, i) for i in 1:4]
+        end
+        t = [[1.0, 2.0, 0.5], [1.0, 3.0], [0.4, 0.1, 0.2, 0.9], [2.0]]
+        ad = prepare_ad(k, backend, x, t, y, g, 1.3, 1; active = :s)
+        for i in 1:4
+            value, ds = ad_value_and_gradient(ad, x, t, y, g, 1.3, i)
+            @test value ≈ reference(t, 1.3, i)
+            @test ds ≈ _cell_central(s -> reference(t, s, i), 1.3) rtol = 1e-6
+        end
+    end
+end
+
+# Elements that a dotted call takes as one without help, `missing` and strings,
+# keep the gather inside the call at one row, without an array of that row.
+@kernel _cell_single_elements(x::Vector{Float64}, a::Vector{Union{Missing,Float64}},
+                              names::Vector{String}, y::Vector{Float64}, g::Vector{Int}) = begin
+    filled = coalesce.(a[g], x)
+    named = length.(names[g]) .* x
+    dens = plate(filled, named, y) do f, n, yi
+        f * n - yi
+    end
+    total = sum(dens)
+    return total
+end
+
+@testset "plate_cell: a gather of missing values or strings inside a dotted call" begin
+    x, y, g = [0.3, -0.2, 0.5, 0.1], [0.2, -0.4, 0.1, 0.6], [3, 1, 4, 2]
+    a, names = [0.4, missing, 0.7, -0.3], ["b", "aa", "ccc", "dd"]
+    have = (:x, :a, :names, :y, :g, :i)
+    k = prepare(plate_cell(_cell_single_elements, :dens; index = :i); have, want = :dens_cell)
+    @test [k(x, a, names, y, g, i) for i in 1:4] ≈
+        coalesce.(a[g], x) .* (length.(names[g]) .* x) .- y
+    k(x, a, names, y, g, 1)
+    @test (@allocated k(x, a, names, y, g, 1)) <= 32
+end
+
 @testset "plate_cell: Cartesian and linear positions, extruded arguments" begin
     M = reshape(collect(1.0:12.0), 3, 4)
     v = [10.0 20.0 30.0 40.0]

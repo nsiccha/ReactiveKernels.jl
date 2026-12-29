@@ -1,11 +1,36 @@
 # Changelog
 
-## 0.1.7
+## 0.1.10
 
 - **Fixed:** for an empty array, the gradient of a kernel that uses `sum(exp, x)` now reports an empty reduction instead of returning 0 beside the
   gradient, as Julia and the kernel do. The same holds for a function of yours and for any other `f` without a rule for an empty sum. The gradient
   throws an `ArgumentError`. Julia 1.10 throws a `MethodError` here, with the same text, and Julia 1.12 an `ArgumentError`. With `abs`, `abs2` or
   `identity` the empty sum still gives 0. Where you want 0 for no entries, write `sum(f.(x))` or `sum(f, x; init = 0.0)`.
+
+## 0.1.9
+
+- The slope of `log1p.(-(1 ./ (1 .+ exp.(-x))))` keeps its digits. It was 3.5 % off at 34, `-Inf` at 40, 300
+  and 700, `NaN` at 800, and 0 at -600. This version needs ReactiveKernels 0.2.444.
+
+## 0.1.8
+
+- **Fixed, wrong gradient without an error:** a method of yours that puts the bits of a number into a floating-point number was not
+  seen where Julia's own code calls it, and its slope counted as 0. With `Base.Float64(w::Wrapped) = Float64(reinterpret(Int32, w.x))`
+  this was so for `round(Int, sum(Float64, ws))`, `Float64.(ws)`, `mapreduce(w -> Float64(w), +, ws)`, `count`, `foldl` and
+  comprehensions, and where Julia converts such an object on its way into an array. Such a kernel is refused now, with the name of
+  your function, as it was where that function calls the method itself. A method that computes with the number is taken as before.
+  Where Julia does not know which type is constructed, each method that you have for such an object counts.
+  The same goes for a conversion into a type of yours, also inside of another: `convert(Tuple{Mine}, xs)`, `Ref{Mine}(x)`.
+  The check now also follows a function of yours that is passed as in `f(Val{as_bits}.parameters..., x)`, where Julia knows the list
+  of parameters there. In the same way it reads the `size` of a static array, which stands in its type, and does not take it for bits.
+  Still not found, with a gradient of 0, is such a method where Julia cannot work out which function its own code calls there.
+  `gradient_kernel` can take longer for a kernel that calls functions of yours, as more code is read.
+
+## 0.1.7
+
+- For the version of ReactiveKernels that no longer uses the protected form of an array after a write that another name may see: the
+  package now tells the core that `of_kind` gives a number. So a gradient that adds slopes into an array it has just made of such numbers
+  keeps its protected division by an array of scales, `a ./ exp.(log_sigma)`. Without that a slope could be `NaN` at `exp(-800)`.
 
 ## 0.1.6
 

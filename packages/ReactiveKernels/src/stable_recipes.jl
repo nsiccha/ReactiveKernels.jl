@@ -41,7 +41,8 @@ function _stable_rewrite(scope, p::Plan, view, operands, inputs; alone::Bool)
         append!(values, d[3])
     end
     alone || !isempty(definitions) || return nothing
-    body = _stable_body(view, params, definitions)
+    types = Dict{Symbol,Any}(name => Emission.translated_type(scope, x) for (name, x) in zip(params, values))
+    body = _stable_body(view, params, definitions, types)
     body === nothing ? nothing : (expr = body, names = params, values = values, mod = view.mod)
 end
 
@@ -59,9 +60,11 @@ function _stable_spliced_body(body, params, captures, mod::Module)
     stable === nothing ? body : stable
 end
 
-function _stable_body(view, params, definitions = Dict{Symbol,Any}())
+# `types` holds the Julia types of the parameters that the backend knows: whether
+# `exp(x)` in a dotted call is a matrix function (`_rw_term`).
+function _stable_body(view, params, definitions = Dict{Symbol,Any}(), types = Dict{Symbol,Any}())
     ast = Expr(:->, Expr(:tuple, params...), Expr(:block, _stable_lazy(view)))
-    rewritten = _stable_rewrites(ast, (), definitions; parts = false)
+    rewritten = _stable_rewrites(ast, (), definitions; parts = false, asks = types)
     rewritten === ast && return nothing
     body = rewritten.args[2]
     body = length(body.args) == 1 ? only(body.args) : body
@@ -180,7 +183,7 @@ function _stable_producer(scope, p::Plan, v::Value)
         return link === nothing ? nothing : _stable_producer(scope, link[1], link[2])
     end
     r isa Recipe && length(r.outputs) == 1 || return nothing
-    r.op isa _KernelSourceOp && !(r.op.f isa _KernelSource) && return nothing
+    r.op isa _KernelSourceOp && !(getfield(r.op, :f) isa _KernelSource) && return nothing
     # A value that is another under a new name (`mu::AbstractVector = m`) is
     # defined as that value is.
     _stable_renames(r) && return _stable_producer(scope, p, only(r.inputs))

@@ -98,12 +98,12 @@ function __init__()
     _VALUE_NAMESPACE[] = ValueNamespace(generating ? rand(RandomDevice(), UInt) : zero(UInt))
     # The module generations an image generated (`_module_generation`) name
     # that process's module objects.
-    @lock _MODULE_GENERATIONS_LOCK empty!(_MODULE_GENERATIONS)
+    _empty_entries!(_MODULE_GENERATIONS)
     # The clean value walks an image recorded name its process's programs and worlds
     # (`_CLEAN_VALUE_WALKS`).
     @lock _CLEAN_VALUE_WALKS_LOCK empty!(_CLEAN_VALUE_WALKS)
     # The inference identities of source bodies (`_source_body_token`).
-    @lock _SOURCE_BODY_TOKENS_LOCK empty!(_SOURCE_BODY_TOKENS)
+    _empty_entries!(_SOURCE_BODY_TOKENS)
     # Programs that package images compiled (`compile`): those already loaded,
     # which in a system image are all the image holds, and those loaded later.
     _register_loaded_image_programs()
@@ -121,6 +121,8 @@ function __init__()
     # and its own `plate_reverse` preference (`plate_reverse.jl`).
     _clear_preference!(_PLATE_REVERSE_PREFERENCE)
     Base.Experimental.register_error_hint(_declared_view_hint, MethodError)
+    # What a generator that is first to ask for one of them gets (`_load_preference`).
+    _LOADED_PREFERENCES[] = Base.get_preferences(_PREFERENCE_UUID)
     nothing
 end
 
@@ -525,6 +527,52 @@ macro _without_location(definition)
     esc(Base.remove_linenums!(definition))
 end
 
+# Whether this runs in a generated function's generator, where Julia refuses a
+# task switch and so any wait for a lock.
+_in_generator() = ccall(:jl_is_in_pure_context, Bool, ())
+
+# `Base.moduleroot(m)`, which takes the lock that a task loading a package holds.
+# A package's root module is its own parent; `Base`'s is not. From Julia 1.12 on
+# `Base.moduleroot` calls the compiler, a module of `Base`, a root of its own. Here
+# it is `Base`'s, as it is `Core`'s before.
+function _module_root(m::Module)
+    while !(m === Base || m === Core)
+        parent = parentmodule(m)
+        parent === m && break
+        m = parent
+    end
+    m
+end
+
+# A table that a generated function's generator reads and extends, so it has no
+# lock. Julia refuses a task switch in a generator: one that had to wait for a
+# `ReentrantLock` ended with an error that inference discards, the call was
+# inferred `Any`, and the waiting task stayed queued on the lock, to be run
+# again after it had finished, which ends the process (snag
+# `source-call-gene-902d0ddd`). Spinning is no way out: inference holds the
+# compiler lock while it runs a generator, and the task that holds the spin lock
+# may need that one to go on. Here a chain's links never change, and an entry is
+# added by atomically replacing the chain's first link.
+mutable struct _EntryLink{T}
+    const entry::T
+    const next::Union{Nothing,_EntryLink{T}}
+end
+mutable struct _EntryChain{T}
+    @atomic first::Union{Nothing,_EntryLink{T}}
+end
+_entry_chains(::Type{T}, n::Int) where {T} = [_EntryChain{T}(nothing) for _ in 1:n]
+
+# Add `entry` to a chain that was searched from `first`. Returns the chain's
+# first link and whether `entry` was added: it is not when another task added
+# one since, and the chain is then to be searched again from that link.
+function _add_entry!(chain::_EntryChain{T}, first::Union{Nothing,_EntryLink{T}}, entry::T) where {T}
+    @atomicreplace :acquire_release :acquire chain.first first => _EntryLink{T}(entry, first)
+end
+
+# For `__init__`, before the process has other tasks.
+_empty_entries!(chains::Vector{<:_EntryChain}) =
+    foreach(chain -> (@atomic chain.first = nothing), chains)
+
 # Julia limits the argument types of a call when the same caller method has
 # already made a call to the same method further up the inference stack
 # (`edge_matches_sv`): the inner call is widened as possible unbounded
@@ -542,12 +590,24 @@ end
 # by identity. Frames of one body keep the same object, so they still limit
 # each other, as frames of one closure do. A process makes its own objects
 # (`__init__`).
-const _SOURCE_BODY_TOKENS = IdDict{Any,Method}()
-const _SOURCE_BODY_TOKENS_LOCK = ReentrantLock()
+struct _SourceBodyToken
+    body::Any
+    token::Method
+end
+const _SOURCE_BODY_TOKENS = _entry_chains(_SourceBodyToken, 1024)
 function _source_body_token(@nospecialize(R))
     R isa DataType && R <: _PrecompileWarmFunction && (R = R.parameters[1])
-    @lock _SOURCE_BODY_TOKENS_LOCK get!(_SOURCE_BODY_TOKENS, R) do
-        ccall(:jl_new_method_uninit, Ref{Method}, (Any,), @__MODULE__)
+    chain = _SOURCE_BODY_TOKENS[objectid(R) % length(_SOURCE_BODY_TOKENS) + 1]
+    first = @atomic :acquire chain.first
+    while true
+        link = first
+        while link !== nothing
+            link.entry.body === R && return link.entry.token
+            link = link.next
+        end
+        token = ccall(:jl_new_method_uninit, Ref{Method}, (Any,), @__MODULE__)
+        first, added = _add_entry!(chain, first, _SourceBodyToken(R, token))
+        added && return token
     end
 end
 
@@ -2884,7 +2944,7 @@ end
     checks = _authored_argument_checks(_AuthoredCallCheck{Types,Names}(()))
     Expr(:block, [:($(checks[i])(args[$i])) for i in 1:N]..., :(nothing))
 end
-_authored_check(f) = f isa Union{_AuthoredInputCheck,_AuthoredCallCheck}
+Base.@nospecializeinfer _authored_check(@nospecialize(f)) = f isa Union{_AuthoredInputCheck,_AuthoredCallCheck}
 
 # What a recipe's assignment does to its output, for every lowering of a plan:
 # native code, the plan rewrites and each source target. `x::T = expr` in a

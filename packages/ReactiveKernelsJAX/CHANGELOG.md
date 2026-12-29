@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.1.19
+
+- `jax_source` translates `maximum` and `minimum` with `init` over an array or
+  a tuple, `maximum(abs, v; init = 0.0)`, as it did over a generator. No
+  entries give `init`, also in a row of a ragged input, and the result has the
+  type Julia gives `init` and the entries together. Earlier versions stopped
+  with "keyword arguments init to `maximum` have no JAX translation".
+- **Fixed:** re-export modules that take `maximum` or `minimum` of signed integers
+  over a generator with an unsigned `init`. `maximum(n for n in [-1, 4]; init = UInt64(1))`
+  was 18446744073709551615 without an error. The module now throws an
+  `InexactError`, as Julia does, also for a negative `init` beside unsigned entries.
+
+## 0.1.18
+
+- A Julia process that calls `jax_source` for many kernels now compiles the
+  printer once. Before, every further kernel compiled much of it again, which
+  took 0.6 to 0.8 s for a kernel of one operation and now takes a few hundredths
+  of a second. The first call still compiles the printer. The modules it
+  writes are unchanged.
+
+## 0.1.17
+
+- Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls
+  `f` for each field and gives a tuple, as Julia does. Earlier versions could
+  call `f` once with the whole tuple: `sum((v -> c).((1.0, 2.0))) + d` gave
+  9.0 for `c = 7.0` and `d = 2.0`, where Julia gives 16.0. Others stopped, some
+  with an error about `Union{}`.
+- Beside an array, a tuple of numbers of one type or of arrays is the vector of
+  its fields, also in `y .= (a, b)` and `y .+= (a, b)`.
+- `all` and `any` accept a tuple of `Bool`s, as in `all((a, b) .> 0)`.
+- `JAXEmissionError` names the broadcasts over tuples that have no translation:
+  tuples of different lengths and named tuples, which Julia refuses too, and,
+  beside an array, an empty tuple or fields of several types.
+
+## 0.1.16
+
+- On Julia 1.12 and later, `jax_source` again copies a whole block or row into
+  an array that a one-line helper makes, such as
+  `new_matrix(x, m, n) = fill(x, m, n)`. It wrote the entries one by one there.
+  It also sees again that a helper passes a value on unchanged, so a loop that
+  selects on the sign of its data keeps its groups. On every Julia version
+  this now includes helpers marked `@inline` and helpers that call `Base.fill`.
+  Values are unchanged.
+- On the prereleases of Julia 1.14, `jax_source` accepts an element type, as in
+  `zeros(Int, n)`. It used to stop with a `JAXEmissionError`.
+
+## 0.1.15
+
+- **Fixed, wrong value, without an error:** `jax_source` of a `plate_cell` or
+  `plate_partition` that reads one row of a dotted call over array cells, such
+  as `loc = norm2.(cells)`, applied the call to each number of that row's cell
+  instead of to the cell. A cell that adds up `loc[i]` then got another number,
+  and one that uses it as a number raised `JAXEmissionError`. Generate such
+  modules again. Needs ReactiveKernels 0.2.434.
+
 ## 0.1.14
 
 - **Fixed:** re-export modules that compute with an integer input narrower than

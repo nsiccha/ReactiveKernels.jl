@@ -1937,7 +1937,7 @@ function _authored_scan_column_projections(p::Plan, scan_recipe::Recipe)
     (_scan_includes_init(op) || _scan_has_history(op)) && return nothing
     g = p.graph
     rows_id = canon_id(g, only(scan_recipe.outputs).id)
-    any(v -> canon_id(g, v.id) == rows_id, (p.want..., p.have...)) && return nothing
+    _any_of(v -> canon_id(g, v.id) == rows_id, vcat(p.want, p.have)) && return nothing
     columns = Any[]
     for recipe in p.recipes
         rows_id in _operand_ids(g, recipe.inputs) || continue
@@ -2183,7 +2183,7 @@ function _authored_scan_strip_region(p::Plan, scan_recipe::Recipe)
     (_scan_includes_init(op) || _scan_has_history(op)) && return nothing
     g = p.graph
     cid(v) = canon_id(g, v.id)
-    outside = Set(cid(v) for v in (p.want..., p.have...))
+    outside = Set(cid(v) for v in vcat(p.want, p.have))
     producer = Dict{ValueId,Recipe}()
     for r in p.recipes, output in r.outputs
         producer[cid(output)] = r
@@ -6880,12 +6880,16 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
         Meta.isexpr(call, :call) && length(call.args) in (2, 3) &&
             _cell_array_function(first(call.args)) === sum || return call
         operand = last(call.args)
-        if length(call.args) == 2 && _cell_materialize(operand)
-            # The dotted form checks its actual element type at the call.
-            T = get(lanes.types, canon_id(p.graph, only(r.outputs).id), Any)
-            T in (Float32, Float64) || return call
+        if _cell_materialize(operand)
+            # `sum(dots)` or `sum(f, dots)`. The slot holds the entries, whose type
+            # `f` can change; the call checks their actual type.
+            _any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), call.args) && return call
+            T = length(call.args) == 2 ?
+                get(lanes.types, canon_id(p.graph, only(r.outputs).id), Any) :
+                _plate_dots_eltype(lanes, p, inputs, operand)
+            T in (Float32, Float64) && _plate_sum_takes_view(lanes, p, inputs, call, T) || return call
             helper = :_plate_broadcast_sum
-            args = (first(call.args), operand.args[2])
+            args = (call.args[1:end-1]..., operand.args[2])
         else
             # Only a vector computed in this cell. A nested plate already
             # stores its output in its own lane or streams it into the sum.
@@ -6911,10 +6915,10 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
     lowered === source ? nothing : lowered
 end
 
-# Whether `sum(y)` or `sum(f, y)` picks the same methods for a view of a kept array
-# as for the `Vector{T}` of the authored line. An author's own `sum` or `mapreduce`
-# for their function and a `Vector` does not take a view. Such a sum stays as it is
-# written, and its cell makes the vector.
+# Whether `sum(y)` or `sum(f, y)`, where `y` may be a dotted expression, picks the
+# same methods for a view of a kept array as for the `Vector{T}` of the authored
+# line. An author's own `sum` or `mapreduce` for their function and a `Vector` does
+# not take a view. Such a sum stays as it is written, and its cell makes the vector.
 #
 # The array cannot get each cell's length instead (`resize!`): Enzyme repeats every
 # change of length on the shadow and takes it back in the reverse pass, so after one
@@ -6923,9 +6927,7 @@ end
 Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, call::Expr, @nospecialize(T))
     F = typeof(identity)
     if length(call.args) == 3
-        types = _symbol_dict(Any, (name => get(lanes.types, canon_id(p.graph, v.id), Any)
-                                   for (name, v) in inputs))
-        F = _nonalloc_expr_type(types, _plate_sum_function(call.args[2]))
+        F = _plate_sum_type(lanes, p, inputs, call.args[2])
         F isa DataType && (isconcretetype(F) || F <: Type) || return false
     end
     V, W = Vector{T}, SubArray{T,1,Vector{T},Tuple{UnitRange{Int}},true}
@@ -6935,7 +6937,11 @@ Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, c
     (length(call.args) == 3 ? same(typeof(sum), F) : same(typeof(sum))) &&
         same(typeof(mapreduce), F, typeof(Base.add_sum))
 end
-# The function of a sum with each `Module.name` in it as a `GlobalRef`.
+# The type of an operand of a sum over the cell's own names, each `Module.name` in
+# it read as a `GlobalRef`.
+Base.@nospecializeinfer _plate_sum_type(lanes, p::Plan, inputs, @nospecialize(ex)) = _nonalloc_expr_type(
+    _symbol_dict(Any, (name => get(lanes.types, canon_id(p.graph, v.id), Any) for (name, v) in inputs)),
+    _plate_sum_function(ex))
 _plate_sum_function(x) = x
 function _plate_sum_function(x::Expr)
     if Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
@@ -6943,6 +6949,13 @@ function _plate_sum_function(x::Expr)
         owner isa Module && return GlobalRef(owner, x.args[2].value)
     end
     Expr(x.head, (_plate_sum_function(a) for a in x.args)...)
+end
+
+# The element type of a dotted vector over the cell's own names, `Any` where
+# the names' types do not tell it.
+Base.@nospecializeinfer function _plate_dots_eltype(lanes, p::Plan, inputs, @nospecialize(dots))
+    V = _plate_sum_type(lanes, p, inputs, dots)
+    V isa DataType && V <: Vector && isconcretetype(V) ? eltype(V) : Any
 end
 
 # The copy a call in the cell writes into (`_owned_copy`), in a slot the cells
@@ -8389,7 +8402,9 @@ Base.@nospecializeinfer function _cell_lowering_setup!(body, @nospecialize(recip
                 end
             else
                 program = _footprint_capture_program(plate.kernel.plan, position,
-                                                     (plate, plate_values, windows))
+                    (plate, plate_values, windows);
+                    captured = _footprint_captured_fits(plate, plate_values, position,
+                        v -> get(d.types, canon_id(d.graph, v.id), valtype(v))))
                 if program === nothing
                     _footprint_record!(cid, :whole, nothing)
                 else
@@ -8557,8 +8572,12 @@ function _program_each_symbol(f, node, skip = nothing; declarations::Bool = true
     elseif node isa Expr && node.head !== :quote && node !== skip
         if node.head === :local && !declarations
             # A declaration names its variable without reading it; its type
-            # annotation is read.
+            # annotation and the value it starts with are read.
             for target in node.args
+                if target isa Expr && target.head === :(=)
+                    _program_each_symbol(f, target.args[2], skip; declarations)
+                    target = target.args[1]
+                end
                 target isa Expr && target.head === :(::) &&
                     foreach(arg -> _program_each_symbol(f, arg, skip; declarations),
                             target.args[2:end])
@@ -9488,19 +9507,16 @@ end
 # (`_cell_pushdowns`, cell_windows.jl), first outlining with `outline` the
 # inline subexpressions that block that (`_cell_outlined_pushdowns`); without,
 # a plate several cells read that fusion left for this lowering composed into
-# those cells (`_cell_compose_shared`).
+# those cells (`_cell_compose_shared`). `captured`: whether the target runs index
+# programs that call captured functions (`_cell_captured_rewrites`).
 # The lowering below, and the batching pre-pass (`_may_batch_plates`) that
 # decides from the same plan without lowering it.
 function _lowering_cell_rewrites(p::Plan, exemplar_types; folds::Bool, pushdowns::Bool,
-                                 outline::Bool)
+                                 outline::Bool, captured::Bool = false)
     folds && (p = _normalize_plate_folds(p))
     if pushdowns
-        pushdowns_of(q) = _cell_compose_unpushed(q, _cell_pushdowns(q;
-            argument_types = exemplar_types)) do composed
-            pushdowns_of(composed)
-        end
-        p, cells = outline ? _cell_outlined_pushdowns(p; argument_types = exemplar_types) :
-            pushdowns_of(p)
+        rewrites = _CellRewrites(p, exemplar_types, outline)
+        p, cells = captured ? _cell_captured_rewrites(rewrites, p) : rewrites(nothing)
         # A value a cell reads at rows but would compute whole is refused or
         # reported by name (`locality`, plate_partition.jl).
         cells === nothing || _cell_locality_check!(p, cells)
@@ -9508,6 +9524,20 @@ function _lowering_cell_rewrites(p::Plan, exemplar_types; folds::Bool, pushdowns
     end
     _any_of(r -> r.op isa _AuthoredPlateCellOp, p.recipes) && return _cell_compose_shared(p), nothing
     p, nothing
+end
+
+# The cell rewrites of a plan, given the plates to decline (`_cell_captured_rewrites`).
+struct _CellRewrites
+    plan::Plan
+    types::Any
+    outline::Bool
+end
+function (c::_CellRewrites)(captured)
+    c.outline && return _cell_outlined_pushdowns(c.plan; argument_types = c.types, captured)
+    cells = _cell_pushdowns(c.plan; argument_types = c.types, captured)
+    _cell_compose_unpushed(c.plan, cells) do composed
+        _CellRewrites(composed, c.types, false)(captured)
+    end
 end
 
 # The optional tables are declared and not specialized on: Julia otherwise
@@ -9567,7 +9597,8 @@ Base.@nospecializeinfer function _lower_with_ops_collecting(p::Plan;
     # rebuild it over a copied graph, which carries no checks.
     input_checks = p.checks
     p, cells = _lowering_cell_rewrites(p, exemplar_types; folds = inline_embedded,
-        pushdowns = inline_embedded && pushdowns && type_hints === nothing, outline)
+        pushdowns = inline_embedded && pushdowns && type_hints === nothing, outline,
+        captured = outline && _cell_captured_enabled())
     g = p.graph
     contract_value_types = nothing
     unknown_values = nothing
@@ -11732,20 +11763,33 @@ struct _ModuleGenerations
     generations::Tuple
 end
 
-# Each path's module objects in the order they were first named. Their indices
-# are their generations, so a collected module keeps its slot.
-const _MODULE_GENERATIONS = Dict{Tuple{Vararg{Symbol}},Vector{WeakRef}}()
-const _MODULE_GENERATIONS_LOCK = ReentrantLock()
+# Each path's module objects, the last one named first. A collected module
+# keeps its generation. A law's endpoint is compiled in a generated function's
+# generator, so this table has no lock (`_EntryChain`).
+struct _ModuleGeneration
+    path::Tuple{Vararg{Symbol}}
+    ref::WeakRef
+    generation::Int
+end
+const _MODULE_GENERATIONS = _entry_chains(_ModuleGeneration, 256)
 
 function _module_generation(m::Module)
     path = fullname(m)
-    @lock _MODULE_GENERATIONS_LOCK begin
-        named = get!(() -> WeakRef[], _MODULE_GENERATIONS, path)
-        for (index, ref) in pairs(named)
-            ref.value === m && return index - 1
+    chain = _MODULE_GENERATIONS[hash(path) % length(_MODULE_GENERATIONS) + 1]
+    first = @atomic :acquire chain.first
+    while true
+        generation = 0
+        link = first
+        while link !== nothing
+            named = link.entry
+            if named.path == path
+                named.ref.value === m && return named.generation
+                generation = max(generation, named.generation + 1)
+            end
+            link = link.next
         end
-        push!(named, WeakRef(m))
-        length(named) - 1
+        first, added = _add_entry!(chain, first, _ModuleGeneration(path, WeakRef(m), generation))
+        added && return generation
     end
 end
 
@@ -14441,23 +14485,26 @@ _bound_prepare_nonallocating(args...; kwargs...) =
 # it prepares another (the data-only prefix of a bound preparation): its values
 # feed the checked program as bound data of their runtime types.
 function _prepare_plan(p::Plan; passes = (), bound = (), on_error = nothing,
-                       exemplars = nothing, _data_cache = nothing, _nonallocating = nothing)
-    on_error === nothing || return task_local_storage(_INLINE_SOURCES_OFF, true) do
-        _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating)
-    end
-    _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating)
+                       exemplars = nothing, _data_cache = nothing, _nonallocating = nothing,
+                       _exemplar_types = nothing)
+    body() = _prepare_plan_body(p; passes, bound, on_error, exemplars, _data_cache, _nonallocating,
+                                _exemplar_types)
+    # See `_CELL_CAPTURED_PROGRAMS`.
+    planned() = isempty(passes) && on_error === nothing ? body() :
+        task_local_storage(body, _CELL_CAPTURED_PROGRAMS, false)
+    on_error === nothing ? planned() : task_local_storage(planned, _INLINE_SOURCES_OFF, true)
 end
 
 function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing,
                             exemplars = nothing, _data_cache = nothing,
-                            _nonallocating = nothing)
+                            _nonallocating = nothing, _exemplar_types = nothing)
     p = _kernel_error_policy(_owned_inputs(p; bound = _bound_values(bound)), on_error)
     # The bound pre-pass uses the same exemplars to type the remaining HAVE ports.
     unbound = p
     p = _with_partial_exemplars(() -> _partial_apply(unbound, bound; _data_cache),
                                 exemplars)
     exemplar_types = if exemplars === nothing
-        nothing
+        _exemplar_types
     else
         exemplars isa Tuple || throw(ArgumentError(
             "prepare exemplars must be a tuple in positional HAVE order"))
