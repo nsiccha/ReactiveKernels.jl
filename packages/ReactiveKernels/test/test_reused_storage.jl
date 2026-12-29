@@ -288,8 +288,8 @@ end
 # another: nothing is copied there.
 @kernel rs_cumulative(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = cumsum(w); b = cumsum(q .* i .+ a); b[1] / sum(b); end end
 @kernel rs_single(w::V, n::Int) = begin y = plate(1:n) do i; a = buffered(w); a[1] * i + a[2]; end end
+copies(kernel) = occursin("_owned_copy(", string(code_expr(kernel)))
 @testset "no copy without need" begin
-    copies(kernel) = occursin("_owned_copy(", string(code_expr(kernel)))
     @test !copies(prepare(rs_cumulative))
     @test !copies(prepare(rs_single))
     @test copies(prepare(rs_plate_buffered))
@@ -297,6 +297,7 @@ end
 end
 
 warm(f, args...) = (f(args...); f(args...); @allocated f(args...))
+allocated_after(p::P, args::Vararg{Any,N}) where {P,N} = (p(args...); p(args...); @allocated p(args...))
 # Julia's functions and `logistic` keep nothing, so these take no array that the cells do not ask for.
 number(x::Float64) = 2x + 0.1
 @kernel rs_far_numbers(x::V, w::V) = begin m = number.(x); p = logistic.(m); y = sum(log.(p)) + total_of(x) + total_of(w) end
@@ -309,7 +310,6 @@ total_of(x) = sum(x)
         @test allocated_after(prepare_nonallocating(kernel), args...) == 0
     end
 end
-allocated_after(p::P, args::Vararg{Any,N}) where {P,N} = (p(args...); p(args...); @allocated p(args...))
 # A step's own parameters have no declared types: what it reads of them alone is computed once, without a copy.
 @kernel rs_steps_far(w::V, x::V) = begin
     y = scan(x; init = 0.0) do r, xi; p = logistic.(w); t = r + xi * sum(log.(p)) + maximum(w); (t, t); end
