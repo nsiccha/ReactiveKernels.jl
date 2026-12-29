@@ -2954,6 +2954,12 @@ _rw_plain_call(ex) = ex isa Expr && ex.head === :call && !isempty(ex.args) &&
 function _rw_lift_operands!(group::_RwNamed, ex, ctx::_RwContext)
     _rw_hides_operand(ex, ctx) || return ex
     _rw_plain_call(ex) || return nothing
+    # A step that fills a reused array keeps its places in the program's tables:
+    # by them the rules know it (`_rw_materialize_step`).
+    if _rw_materialize_step(ex, ctx)
+        filled = _rw_lift_operands!(group, last(ex.args), ctx)
+        return filled === nothing ? nothing : Expr(:call, ex.args[1:3]..., filled)
+    end
     f = _rw_resolve(ex.args[1], @__MODULE__)
     (_rw_wrapper(f) || _rw_is_broadcasted(f)) && return _rw_lift_dotted!(group, ex, ctx)
     args = ex.args[2:end]

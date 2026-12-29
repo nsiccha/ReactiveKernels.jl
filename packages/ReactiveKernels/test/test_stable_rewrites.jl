@@ -1059,6 +1059,11 @@ _counted_double(x) = (_SIGMOID_CALLS[] += 1; 2 .* x)
     out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
     return out
 end
+@kernel stable_logistic_counted(x::Vector{Float64}) = begin
+    p = logistic.(_counted_double(x))
+    out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
+    return out
+end
 # Julia has no `-x` of a tuple, and has `.-x`.
 @kernel stable_dotted_sigmoid_minus(x) = begin
     p = 1 ./ (1 .+ exp.(-x))
@@ -1084,9 +1089,12 @@ end
         _SIGMOID_CALLS[] = 0
         value = k(x)
         @test _SIGMOID_CALLS[] == 1
-        # With reused arrays the value is Julia's `-Inf`, as with `logistic.` (todo `1xgc6di`).
-        @test _close(value, exact(2x)) broken = p !== prepare
-        p === prepare || @test value === -Inf
+        @test _close(value, exact(2x))
+        k = p === prepare ? p(stable_logistic_counted) : p(stable_logistic_counted, x)
+        _SIGMOID_CALLS[] = 0
+        value = k(x)
+        @test _SIGMOID_CALLS[] == 1
+        @test _close(value, exact(2x))
     end
     @test_throws MethodError prepare(stable_dotted_sigmoid_minus)((0.5, 40.0))
     @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14

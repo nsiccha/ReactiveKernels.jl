@@ -28,6 +28,9 @@ are recorded in the git history only.
   `1f0 - exp(k)`, `exp(k) - 1f0`, `log(1f0 + exp(k))`, `log(1f0 - exp(k))`, `1f0 - logistic(k)`, `log(1f0 * exp(k))`,
   `y / (1f0 * exp(k))` and `log(exp(k) + exp(a))` with a 32-bit `a` were rounded to a `Float32`. `exp(k)` is a `Float64`
   in Julia, so the result is one too.
+- **Fixed, a wrong value with reused arrays:** `p = logistic.(f(x))` with a function `f` of your own, and then `log1p.(.-p)`,
+  gave `-Inf` for a large `f(x)` with `prepare_nonallocating`, as plain Julia does. It keeps its digits now, as with
+  `prepare`. The same goes for `p = 1 ./ (1 .+ exp.(-f(x)))`. `f` is still called once.
 
 ## 0.2.440
 
