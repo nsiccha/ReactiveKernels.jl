@@ -26,6 +26,8 @@ wgsl_halved_besselk(x) = besselk(2.0, x) / 2
 wgsl_moved_besselk(x) = 1 + wgsl_halved_besselk(x)
 wgsl_vectors_only(x::Vector{Float64}) = 2 .* x
 wgsl_scaled_only(x::Vector{Float64}; by) = by .* x
+wgsl_masks_only(x, keep::BitVector) = sum(x[keep])
+wgsl_a_matrix_only(m::Matrix{Float64}) = 2 .* m
 wgsl_matrices_only(x::Matrix{Float64}) = 2 .* x
 wgsl_refuses(x::AbstractVector) = throw(MethodError(wgsl_refuses, (x,)))
 # Helpers of an author whose file lies beside the sources of the core, or has a word of ours in its name.
@@ -42,6 +44,8 @@ end
     by_helpers::Float64 = wgsl_moved_besselk(x[1])
     of_vectors::Float64 = sum(wgsl_vectors_only(2 .* x))
     with_keyword::Float64 = sum(wgsl_scaled_only(2 .* x; by = 2.0))
+    of_tests::Float64 = wgsl_masks_only(x, x .> 0.2)
+    of_a_matrix::Float64 = sum(wgsl_a_matrix_only(x .* x'))
     of_matrices::Float64 = sum(wgsl_matrices_only(2 .* x))
     refused::Float64 = sum(wgsl_refuses(2 .* x))
     in_an_example::Float64 = wgsl_in_an_example(x[1])
@@ -54,6 +58,8 @@ const wgsl_needs_julias = "one of Julia's own arrays"
         :by_helpers => ("in `wgsl_moved_besselk`, which calls `wgsl_halved_besselk`, which calls `besselk`", "C function"),
         :of_vectors => (wgsl_needs_julias, "`wgsl_vectors_only` takes no others, and is called with arguments of the types Vector{Float64}"),
         :with_keyword => (wgsl_needs_julias, "`wgsl_scaled_only` takes no others, and is called with arguments of the types Vector{Float64}"),
+        :of_tests => (wgsl_needs_julias, "`wgsl_masks_only` takes no others, and is called with arguments of the types Vector{Float64}, BitVector"),
+        :of_a_matrix => (wgsl_needs_julias, "`wgsl_a_matrix_only` takes no others, and is called with arguments of the types Matrix{Float64}", "an `AbstractArray` and no `Array`"),
         :of_matrices => ("`wgsl_matrices_only` has no method for arguments of the types Vector{Float64}",),
         :in_an_example => ("in `wgsl_in_an_example`, which calls `besselk`", "C function"),
         :in_a_file => ("in `wgsl_in_a_file`, which calls `besselk`", "C function"))

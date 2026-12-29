@@ -9,7 +9,7 @@
   arguments where a function has no method for an item's arrays, and says whether it has one
   for Julia's own. With a factorization among the arguments, as in the gradient of a normal
   density over the columns of a matrix, it ended in a `MethodError`. A `MethodError` that a
-  function throws itself stays one. Requires ReactiveKernels 0.2.445.
+  matching method raises while the storage is measured stays one. Requires ReactiveKernels 0.2.445.
 
 ## 0.1.7
 

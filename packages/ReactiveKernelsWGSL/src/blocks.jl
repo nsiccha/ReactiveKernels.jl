@@ -302,10 +302,15 @@ function _type_of(code::Core.CodeInfo, @nospecialize(x))
     x isa GlobalRef && return Core.Typeof(getglobal(x.mod, x.name))
     x isa QuoteNode ? Core.Typeof(x.value) : Core.Typeof(x)
 end
-# Whether it has one for the arguments as Julia's own; tests of a broadcast are a `BitArray` there.
-function _takes_julias(@nospecialize(f), types)
-    any(bits -> (own = Any[(J = _julia_type(T); bits && J <: Array{Bool} ? BitArray{ndims(J)} : J) for T in types];
-        own != types && hasmethod(f, Tuple{own...})), (false, true))
+# The types of the arguments as Julia's own arrays, and whether the function has a method for
+# them. Tests of a broadcast are a `BitArray` there: that is said where only it has a method.
+function _as_julias_types(@nospecialize(f), types)
+    own(bits) = Any[(J = _julia_type(T); bits && J <: Array{Bool} ? BitArray{ndims(J)} : J) for T in types]
+    for bits in (false, true)
+        julias = own(bits)
+        julias != types && hasmethod(f, Tuple{julias...}) && return julias, true
+    end
+    own(false), false
 end
 # With keyword arguments, the function comes second.
 _name_of_callee(@nospecialize(f), types) = f === Core.kwcall ? _callable_name(types[2]) : f isa Function ? nameof(f) : f
@@ -313,8 +318,9 @@ _name_of_callee(@nospecialize(f), types) = f === Core.kwcall ? _callable_name(ty
 # Julia's own arrays, or not those either.
 function _why_no_method(@nospecialize(f), types)
     name = string("`", _name_of_callee(f, types), "`")
-    given = join(map(_julia_type, f === Core.kwcall ? types[3:end] : types), ", ")
-    _takes_julias(f, types) ? _why_not_julias(string(name, " takes no others, and is called with arguments of the types ", given)) :
+    julias, takes = _as_julias_types(f, types)
+    given = join(f === Core.kwcall ? julias[3:end] : julias, ", ")
+    takes ? _why_not_julias(string(name, " takes no others, and is called with arguments of the types ", given)) :
         string(name, " has no method for arguments of the types ", given)
 end
 # The same where Julia has left the call of a function that always throws, such as `l[1] = x`.

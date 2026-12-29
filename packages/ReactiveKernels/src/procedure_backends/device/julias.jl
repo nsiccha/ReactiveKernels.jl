@@ -43,7 +43,7 @@ copy. On a processor the callees of the method then get Julia's own arrays.
 struct NeedsJulias <: Exception
     why::String
 end
-Base.showerror(io::IO, e::NeedsJulias) = print(io, "NeedsJulias: ", e.why, ". An array in an item's storage is an `AbstractVector` and no `Vector`")
+Base.showerror(io::IO, e::NeedsJulias) = print(io, "NeedsJulias: ", e.why, ". An array in an item's storage is an `AbstractArray` and no `Array`")
 @noinline _needs_julias(why::String) = throw(NeedsJulias(why))
 @noinline _needs_julias(T::Type) = _needs_julias(string("something for a `", T, "` would get a copy of an array, which later writes do not reach"))
 
