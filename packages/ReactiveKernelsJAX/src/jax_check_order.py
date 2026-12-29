@@ -35,10 +35,9 @@ def _rk_has_lanes(inputs):
     # Under shard_map the flag must be able to vary on all the axes a
     # check can read, even in a branch without checks. Only the scalar
     # takes on the inputs' sharding. No input values are read.
-    active = jnp.bool_(True)
-    for x in inputs:
-        active = jax.lax.full_like(x, active, dtype=jnp.bool_, shape=())
-    return active
+    def like_input(active, x):
+        return jax.lax.full_like(x, active, dtype=jnp.bool_, shape=())
+    return jax.tree.reduce(like_input, inputs, jnp.bool_(True))
 
 
 @_rk_has_lanes.def_vmap
