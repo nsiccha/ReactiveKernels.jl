@@ -6,6 +6,7 @@
   one argument assigns a name that another reads, as in `f(p.a; by = (p = (; a = x); 1.0))`, the module
   gave wrong numbers without an error. This affected a field, a splat and a keyword before the `;`.
   A splat was affected also without a keyword, as in `f((v,)..., (v = [x, 3.0]; 1.0))`.
+  So was a generator whose `init` assigns what it runs over: `sum((2a for a in v); init = (v = [x]; 1.0))`.
   Needs ReactiveKernels 0.2.445.
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.

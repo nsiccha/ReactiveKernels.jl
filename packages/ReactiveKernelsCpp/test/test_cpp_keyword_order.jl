@@ -29,6 +29,17 @@ const CASES = [
     (:array,           :(v = [1.0, 2.0]; total(v; by = (v = [x[1], 3.0, 5.0]; 1.0))),   nothing,    nothing),
     (:written,         :(v = [1.0, 2.0]; total(v; by = (v[1] = x[1]; 1.0))),            nothing,    nothing),
     (:written_copy,    :(v = [1.0, 2.0]; total(2 .* v; by = (v[1] = x[1]; 1.0))),       nothing,    nothing),
+    # The sequences of a generator are computed before `init`, and its elements after it.
+    (:generator,       :(v = [1.0, 2.0]; sum((2a for a in v); init = (v = [x[1], 3.0, 5.0]; 1.0)) + v[1]), nothing, nothing),
+    (:generator_range, :(n = 2; sum((a * x[1] for a in 1:n); init = (n = 4; 1.0)) + n), nothing,    nothing),
+    (:generator_write, :(v = [1.0, 2.0]; sum((2a for a in v); init = (v[1] = x[1]; 1.0))), nothing, nothing),
+    (:generator_values, :(v = [1.0, 2.0]; sum((3a for a in 2 .* v); init = (v[1] = x[1]; 1.0)) + v[1]), nothing, nothing),
+    (:generator_element, :(k = 1.0; v = [1.0, 2.0]; sum((k * a for a in v); init = (k = 3x[1]; 1.0))), nothing, nothing),
+    (:generator_filter, :(v = [1.0, 2.0, 3.0]; sum((2a for a in v if a > 1.5); init = (v = [x[1], 3.0, 5.0]; 1.0)) + v[1]), nothing, nothing),
+    (:generator_two,   :(v = [1.0, 2.0]; w = [3.0, 4.0]; sum((a * b for a in v, b in w); init = (w = [x[1]]; 1.0)) + w[1]), nothing, nothing),
+    (:generator_index, :(v = [1.0, 2.0]; sum((v[i] * i for i in eachindex(v)); init = (v = [x[1], 7.0, 5.0]; 1.0)) + v[1]), nothing, nothing),
+    (:generator_function, :(v = [1.0, 2.0]; sum(abs, (3a for a in v); init = (v = [x[1]]; 1.0)) + v[1]), nothing, nothing),
+    (:generator_maximum, :(v = [1.0, 2.0]; maximum((2a for a in v); init = (v = [x[1], 30.0]; 1.0)) + v[1]), nothing, nothing),
 ]
 define_cases(CASES)
 check_cases(CASES)
