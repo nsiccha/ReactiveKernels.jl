@@ -581,9 +581,11 @@ function _body_taken!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol
     Some(name)
 end
 # An operand whose value is fixed here, before the statements of a later one. Julia
-# reads the arrays of a dotted call when it runs the loop, after its operands.
-function _body_hold!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol,Any})
-    ex isa Expr && ex.head !== :quote || return Some(ex)
+# reads the arrays of a dotted call when it runs the loop, after its operands. A method for
+# `Expr`: compared as a value of any type, its head is code that other packages discard.
+_body_hold!(out::Vector{Any}, b::_BodyLowering, ex, scope::Dict{Symbol,Any}) = Some(ex)
+function _body_hold!(out::Vector{Any}, b::_BodyLowering, ex::Expr, scope::Dict{Symbol,Any})
+    ex.head === :quote && return Some(ex)
     dotted = ex.head === :. && Meta.isexpr(ex.args[2], :tuple) ||
         ex.head === :call && ex.args[1] isa Symbol && _nonalloc_undotted(ex.args[1]) !== nothing
     dotted || ex.head in (:tuple, :...) || return ex.head in (:parameters, :kw) ? Some(ex) :

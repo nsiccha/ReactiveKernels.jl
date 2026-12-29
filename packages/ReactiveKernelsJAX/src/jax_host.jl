@@ -1888,8 +1888,9 @@ end
 
 # The names that `ex` gives another name, `alias = v`, and the `others` that it gives anything else:
 # NumPy may copy what Julia shares, as in `alias = float(v)`.
-function _host_note_bound!(bound::Set{Symbol}, others::Set{Symbol}, @nospecialize(ex))
-    ex isa Expr && !(ex.head in (:quote, :inert, :->, :function)) || return
+_host_note_bound!(bound::Set{Symbol}, others::Set{Symbol}, @nospecialize(ex)) = nothing
+function _host_note_bound!(bound::Set{Symbol}, others::Set{Symbol}, ex::Expr)
+    ex.head in (:quote, :inert, :->, :function) && return
     if ex.head === :for || ex.head === :generator
         for a in (ex.head === :for ? ex.args[1:1] : ex.args[2:end]), s in (Meta.isexpr(a, :block) ? a.args : Any[a])
             Meta.isexpr(s, :(=), 2) && _jax_write_target!(others, others, s.args[1])
