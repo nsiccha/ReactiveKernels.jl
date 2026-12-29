@@ -201,6 +201,7 @@ const FILES = [
     "test_jax_checked_conversions.jl",
     "test_jax_integer_data.jl",
     "test_jax_tuple_fold.jl",
+    "test_jax_init_reductions.jl",
     "test_procedure_table.jl",
     "test_procedure_jax.jl",
     "test_procedure_jax_source.jl",

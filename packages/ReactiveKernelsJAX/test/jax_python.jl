@@ -57,7 +57,8 @@ _rk_py(x::AbstractArray) = ndims(x) == 1 ? "[" * join(map(_rk_py, x), ", ") * "]
 # (RK 0.1.443), as Julia refuses a `Float64` there.
 _rk_py_input(x::Float32) = "np.float32(" * _rk_py(x) * ")"
 _rk_py_input(x::AbstractArray{<:Number}) = "np.asarray(" * _rk_py(x) * ", dtype=" *
-    (eltype(x) <: Bool ? "bool" : eltype(x) <: Integer ? "np.int64" :
+    (eltype(x) <: Bool ? "bool" : eltype(x) <: Unsigned ? "np." * lowercase(string(eltype(x))) :
+     eltype(x) <: Integer ? "np.int64" :
      eltype(x) === Float32 ? "np.float32" : "np.float64") * ")" *
     # An empty array of rank two or more (no ragged rows, padded to width 1)
     # prints as `[]`; it keeps its shape.
