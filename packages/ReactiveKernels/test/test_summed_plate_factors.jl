@@ -1811,6 +1811,29 @@ for (name, cell) in TYPED_FORMS
         return total
     end
 end
+# Two sums divided by the same value: what the first one keeps of it is not read where its factor cannot be used.
+@kernel two_sums_one_scale(y::Vector{Float64}, x::Vector{Float64}, m::Float64, k::Float64, b::Float64) = begin
+    first_part = plate(y) do yi; ((yi - m) / b)^2; end
+    second_part = plate(x) do xi; -abs(xi - k) / b; end
+    total = sum(first_part) + sum(second_part)
+end
+@testset "two sums divided by the same value" begin
+    y, x = [0.3, -1.2, 2.5], [1.5, 0.25]
+    k = prepare(two_sums_one_scale)
+    direct(m, k, b) = sum(((yi - m) / b)^2 for yi in y) + sum(-abs(xi - k) / b for xi in x)
+    for b in (1.7, -0.6, 1e-160, 1e160, 1e-310)
+        got, want = k(y, x, 0.1, 0.4, b), direct(0.1, 0.4, b)
+        @test isequal(got, want) || isapprox(got, want; rtol = 1e-12)
+    end
+    slopes = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active, Enzyme.Const(y), Enzyme.Const(x),
+                             Enzyme.Active(0.1), Enzyme.Active(0.4), Enzyme.Active(1.7))[1][3:5]
+    step = big(1e-20)
+    for i in 1:3
+        at(d) = direct((big.((0.1, 0.4, 1.7)) .+ (i == 1, i == 2, i == 3) .* d)...)
+        @test slopes[i] ≈ Float64((at(step) - at(-step)) / 2step) rtol = 1e-10
+    end
+end
+
 @testset "two calls that differ in the type of a literal: $name" for (name, _) in TYPED_FORMS
     cell, spec, y = getglobal(@__MODULE__, Symbol(:typed_cell_, name)), getglobal(@__MODULE__, Symbol(:typed_, name)), [1.0, 3.0]
     for b in (0.7, 2.0)
