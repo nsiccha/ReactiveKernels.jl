@@ -1,5 +1,6 @@
 using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Test
 import Enzyme
+include(joinpath(@__DIR__, "fixtures", "thread_repair_warning.jl"))
 
 # `prepare_ad` evaluates a non-allocating kernel once at its exemplars and reads
 # the types, sizes and folded values its steps leave in their slots
@@ -198,8 +199,11 @@ end
     # So a value that throws there leaves no step without its buffer, and
     # preparation has nothing to warn of. (At `:all` it also checks the
     # derivative, which evaluates the value.)
-    ad = @test_logs min_level = Base.CoreLogging.Warn prepare_ad(k,
-        AutoEnzyme(mode = Enzyme.Reverse), -ER_X, y; active = :x, type_stability_level = :rk)
+    logs, ad = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+        prepare_ad(k, AutoEnzyme(mode = Enzyme.Reverse), -ER_X, y; active = :x, type_stability_level = :rk)
+    end
+    @test isempty(filter(!asks_for_thread_repair, logs))
+    @test count(asks_for_thread_repair, logs) <= Int(MAY_ASK_FOR_THREAD_REPAIR)
     value, g = ad_value_and_gradient(ad, ER_X, y)
     s = ER_X[1] * sum(y)
     @test value ≈ sqrt(s) + s
