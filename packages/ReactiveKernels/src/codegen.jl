@@ -1937,7 +1937,7 @@ function _authored_scan_column_projections(p::Plan, scan_recipe::Recipe)
     (_scan_includes_init(op) || _scan_has_history(op)) && return nothing
     g = p.graph
     rows_id = canon_id(g, only(scan_recipe.outputs).id)
-    any(v -> canon_id(g, v.id) == rows_id, (p.want..., p.have...)) && return nothing
+    _any_of(v -> canon_id(g, v.id) == rows_id, vcat(p.want, p.have)) && return nothing
     columns = Any[]
     for recipe in p.recipes
         rows_id in _operand_ids(g, recipe.inputs) || continue
@@ -2183,7 +2183,7 @@ function _authored_scan_strip_region(p::Plan, scan_recipe::Recipe)
     (_scan_includes_init(op) || _scan_has_history(op)) && return nothing
     g = p.graph
     cid(v) = canon_id(g, v.id)
-    outside = Set(cid(v) for v in (p.want..., p.have...))
+    outside = Set(cid(v) for v in vcat(p.want, p.have))
     producer = Dict{ValueId,Recipe}()
     for r in p.recipes, output in r.outputs
         producer[cid(output)] = r
