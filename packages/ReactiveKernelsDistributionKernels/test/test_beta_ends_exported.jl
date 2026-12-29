@@ -9,11 +9,18 @@ import ReactiveKernelsJS
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: beta
 import SpecialFunctions
 include("../../ReactiveKernels/test/cpp_test_helpers.jl")
+include("beta_end_slopes.jl")
 isdefined(@__MODULE__, :rk_jax_evaluate) ||
     include("../../ReactiveKernelsJAX/test/jax_python.jl")
 
 @kernel beta_shapes(x::Float64, a::Float64, b::Float64) = begin
     result = beta(a, b).logpdf(x)
+end
+@kernel beta_at(p::Vector{Float64}) = begin
+    result = beta(p[2], p[3]).logpdf(p[1])
+end
+@kernel beta_at_log_odds(p::Vector{Float64}) = begin
+    result = beta(; logit_mu = p[2], precision = p[3]).logpdf(p[1])
 end
 @kernel beta_log_odds(x::Float64, t::Float64, precision::Float64) = begin
     result = beta(; logit_mu = t, precision).logpdf(x)
@@ -98,6 +105,19 @@ end
         else
             @test_skip "JAX is needed (RK_JAX_PYTHON)"
         end
+    end
+end
+
+@testset "beta slopes at its ends through JAX's own derivative" begin
+    if rk_jax_available()
+        by_jax(law, points) = [Tuple(answer.grad) for answer in rk_jax_evaluate_cases([(; src = jax_source(law; want = :result),
+            args = (collect(point),), grad = true, prepare = false) for point in points])]
+        test_beta_slopes(by_jax(beta_at, BETA_END_POINTS), BETA_END_POINTS, beta_end_slopes)
+        @testset "by the log odds" begin
+            test_beta_slopes(by_jax(beta_at_log_odds, BETA_ODDS_END_POINTS), BETA_ODDS_END_POINTS, beta_odds_end_slopes, BETA_ODDS_KNOWN)
+        end
+    else
+        @test_skip "JAX is needed (RK_JAX_PYTHON)"
     end
 end
 end

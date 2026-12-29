@@ -1379,10 +1379,10 @@ ReactiveKernels.@_record_source @inline _min_normal_shape() = floatmin(Float64)
         else
             # At an end one power is infinite or zero, and 1 where its shape is
             # one. The logarithms are taken here, so no other x meets log(0).
-            # With the equality `x == 1` as the condition, Enzyme's slope by x had
-            # no part from this arm.
-            power = x <= 0 && linked_a == 1 ? 0.0 : (linked_a - 1) * log(x)
-            complement_power = x >= 1 && linked_b == 1 ? 0.0 : (linked_b - 1) * log1p(-x)
+            power = x == 0 && linked_a == 1 ?
+                LogExpFunctions.xlogy(linked_a - 1, 0.0) : (linked_a - 1) * log(x)
+            complement_power = x == 1 && linked_b == 1 ?
+                LogExpFunctions.xlogy(linked_b - 1, 0.0) : (linked_b - 1) * log1p(-x)
             power + complement_power + normalization
         end
     else
@@ -1426,12 +1426,13 @@ import LogExpFunctions
         a_minus_one::Float64 = a - 1
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
-        # An end is in the support: `0 * log(0)` is 0 where its shape is one.
-        # No equality on x is a condition: see `_beta_linked_logpdf`.
+        # An end is in the support: `0 * log(0)` is 0 where its shape is one,
+        # and its slope by that shape is `log(0)`, which `xlogy` keeps. It takes
+        # the end as a number, since its slope by x is zero there and not 0 / 0.
         @recipe value::Float64 = a > 0 && b > 0 && 0 <= x && x <= 1 ?
             (0 < x && x < 1 ? a_minus_one * log(x) + b_minus_one * log1p(-x) :
-             (x <= 0 && a == 1 ? 0.0 : a_minus_one * log(x)) +
-             (x >= 1 && b == 1 ? 0.0 : b_minus_one * log1p(-x))) - logbeta(a, b) : -Inf
+             (x == 0 && a == 1 ? LogExpFunctions.xlogy(a_minus_one, 0.0) : a_minus_one * log(x)) +
+             (x == 1 && b == 1 ? LogExpFunctions.xlogy(b_minus_one, 0.0) : b_minus_one * log1p(-x))) - logbeta(a, b) : -Inf
         value
     end
     cdf(x::Float64)::Float64 =
@@ -2297,6 +2298,9 @@ const gamma = _OTHER_DISTRIBUTION_BINDINGS[11]
 
 Beta law of `x` in `[0, 1]` with shapes `a > 0` and `b > 0`: the same law as
 `Distributions.Beta(a, b)`. For nonpositive or NaN shapes, `logpdf` returns `-Inf`.
+By convention the slopes of `logpdf` by `x`, `a` and `b` at `x = 0` and `x = 1`
+are the limits of the slopes inside the interval, which can be infinite. The
+form by log odds, `logit_mu` with `precision`, does not promise its slopes there yet.
 
 Named bindings: supply `precision`, the sum of the shapes, with the mean `mu` or its log odds `logit_mu`.
 

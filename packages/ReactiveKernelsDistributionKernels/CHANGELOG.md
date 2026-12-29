@@ -12,6 +12,10 @@
   precision. It is `-Inf`, as for shapes that are `NaN`.
 - **Changed:** with an infinite shape the density at 0 and 1 was `-Inf`, and
   `NaN` everywhere between. It is `NaN` at the ends too, as in Distributions.
+- **Fixed:** where a shape is 1, the slope of `beta(a, b).logpdf(x)` by that shape is
+  `-Inf` at its end of the interval, the limit of the slopes inside. It is stated in
+  the docstring for the slopes by `x`, `a` and `b`. Enzyme's slope by `x` at `x = 1`
+  is infinite with the wrong sign where `b` is not 1.
 
 ## 0.1.57
 

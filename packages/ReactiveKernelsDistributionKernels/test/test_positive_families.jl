@@ -4,6 +4,7 @@ import Distributions as D
 import Enzyme
 import SpecialFunctions
 import ReactiveKernelsDistributionKernels.DistributionKernelSources as S
+include("beta_end_slopes.jl")
 
 const cases = (
     (S.gumbel, D.Gumbel, (:location, :scale), (0.2, 0.7)),
@@ -64,6 +65,32 @@ end
     for x in (0.0, 0.25, 1.0)
         @test from_mean(x, 0.0, 2.0) === from_mean(x, 1.0, 2.0) === from_mean(x, NaN, 2.0) === -Inf
         @test from_mean(x, 0.5, 2.0) == 0.0
+    end
+end
+
+@testset "beta slopes at the ends of its interval are the limits from inside" begin
+    law = prepare(S.beta.logpdf; have = (:x, :a, :b), want = :logpdf)
+    slopes(f, point) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active, Enzyme.Active.(point)...)[1]
+    # The reference: just inside, the slopes are near these numbers or grow without a bound.
+    for (x, a, b) in BETA_END_POINTS
+        inside = slopes(law, (x == 0 ? 1e-300 : prevfloat(1.0), a, b))
+        @test all(isinf(limit) ? sign(near) == sign(limit) && abs(near) > 15 : isapprox(near, limit; atol = 1e-10)
+            for (near, limit) in zip(inside, beta_end_slopes(x, a, b)))
+    end
+    # Enzyme differentiates `log1p(-x)` to an infinity of the wrong sign at 1.
+    wrong_sign = Dict(((1.0, a, b), 1) => (b > 1 ? Inf : -Inf) for (a, b) in ((1.0, 2.0), (2.0, 3.0), (1.0, 0.5), (0.5, 0.5), (0.5, 2.0)))
+    @testset "by the shapes" begin
+        test_beta_slopes([slopes(law, point) for point in BETA_END_POINTS], BETA_END_POINTS, beta_end_slopes, wrong_sign)
+    end
+    @testset "by the log odds" begin
+        linked = prepare(S.beta.logpdf; have = (:x, :logit_mu, :precision), want = :logpdf)
+        # At a precision of 2 both shapes are one. The compiler then puts 0 for
+        # `shape - 1` in the arm of `shape == 1`, and Enzyme's slope loses `log(0)`:
+        # `benchmark/enzyme_slope_in_equality_branch.jl`.
+        known = Dict(((0.0, 0.0, 1.0), 2) => NaN, ((0.0, 0.0, 4.0), 2) => NaN,
+            ((1.0, 0.0, 1.0), 1) => -Inf, ((1.0, 0.0, 4.0), 1) => Inf,
+            (((x, 0.0, 2.0), 2) => 0.0 for x in (0.0, 1.0))..., (((x, 0.0, 2.0), 3) => 1.0 for x in (0.0, 1.0))...)
+        test_beta_slopes([slopes(linked, point) for point in BETA_ODDS_END_POINTS], BETA_ODDS_END_POINTS, beta_odds_end_slopes, known)
     end
 end
 
