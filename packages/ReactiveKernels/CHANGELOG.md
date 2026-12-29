@@ -90,6 +90,9 @@ are recorded in the git history only.
   For WebGPU, ReactiveKernelsWGSL 0.1.8 translates the new check of the shared factor.
 - `Emission.call_order(arguments)` gives the order in which Julia computes the arguments of a call. With
   a keyword it reads last an argument that is only a name, as `k` in `f(k; by = (k = 2.0; 1.0))`.
+- `@kernel` computes `g(x)` before `h(x)` in `f(k = g(x), h(x))` and after it in `f(h(x); k = g(x))`,
+  as in Julia. It used to compute `h(x)` first in both calls, which could change the result or the
+  first exception.
 - `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
   matrix `Y` and a vector `u`. Since 0.2.436 it threw
   `MethodError: no method matching exp(::Vector{Float64})`, and with a unit, as in

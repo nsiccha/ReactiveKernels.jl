@@ -1525,6 +1525,19 @@ function _kernel_free_ports_flow!(out::Vector{Symbol}, seen::Set{Symbol}, ex,
                 end
             end
         end
+    elseif ex.head === :call && length(ex.args) > 1 && Meta.isexpr(ex.args[2], :parameters) &&
+           _kernel_call_assigns(ex)
+        # The parser puts the keyword list first. In f(2x; k = (x = y; 1))
+        # the calculation reads the input x, but in f(x; k = ...) the bare
+        # name reads the new x. Visit the normalized call in that order.
+        for arg in ex.args
+            Meta.isexpr(arg, :parameters) || _only_reads_a_name(arg) ||
+                _kernel_free_ports_flow!(out, seen, arg, known, assigned, hidden)
+        end
+        _kernel_free_ports_flow!(out, seen, ex.args[2], known, assigned, hidden)
+        for arg in ex.args
+            _only_reads_a_name(arg) && _kernel_free_ports_flow!(out, seen, arg, known, assigned, hidden)
+        end
     elseif ex.head === :kw
         _kernel_free_ports_flow!(out, seen, ex.args[2], known, assigned, hidden)
     elseif ex.head === :.
@@ -1756,36 +1769,90 @@ function _kernel_recipe(ex)
     assignment, metadata
 end
 
-# Julia parses `f(name = value)` as a keyword call, but a downstream macro-generated
-# closure cannot retain that spelling verbatim. Normalize it to the equivalent
-# `f(; name = value)` AST before endpoint and operation lowering so both authoring
-# spellings share one grammar. Keywords before a `;` come before those after it, as
-# Julia joins them, so a later `kws...` still replaces an earlier `name = value`.
+# In a call with keywords Julia delays these reads until after the computations
+# before the semicolon (see Emission.call_order).
+_only_reads_a_name(a) = a isa Symbol || Meta.isexpr(a, :..., 1) && _only_reads_a_name(a.args[1]) ||
+    Meta.isexpr(a, :., 2) && a.args[1] isa Symbol && a.args[2] isa QuoteNode
+
+# An argument can update a caller's local even inside a `let`. Tuple fields
+# and generator bindings do not assign in the caller.
+function _kernel_call_assigns(ex, binding = false)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    (ex.head === :(=) ? !binding : _plan_update_head(ex.head)) && return true
+    _any_of(arg -> _kernel_call_assigns(arg, ex.head in (:tuple, :parameters, :generator)), ex.args)
+end
+
+# The last keyword that cannot move after the semicolon: a computation before
+# a later positional computation, or after a keyword that only reads a name.
+# For example, f(k = x, l = (x = 2; 3)) reads x after computing l.
+function _kernel_keyword_prefix(call)
+    assigns = _kernel_call_assigns(call)
+    delayed = false
+    computed = prefix = 0
+    for (i, arg) in pairs(call.args)
+        if Meta.isexpr(arg, :kw)
+            value = arg.args[2]
+            if _only_reads_a_name(value)
+                # A field read may itself throw. An ordinary name keeps its
+                # value unless an argument rebinds it.
+                delayed |= value isa Expr || assigns
+            elseif value isa Expr
+                computed = i
+                delayed && (prefix = i)
+            end
+        elseif arg isa Expr && arg.head !== :parameters && !_only_reads_a_name(arg)
+            prefix = computed
+        end
+    end
+    prefix
+end
+
+# Keep the preceding computations in order, in the caller's scope. A splat
+# computes its operand here but still expands at the call.
+function _kernel_save_argument!(steps, arg)
+    arg isa Expr && !_only_reads_a_name(arg) || return arg
+    if arg.head === :kw
+        return Expr(:kw, arg.args[1], _kernel_save_argument!(steps, arg.args[2]))
+    elseif arg.head === :...
+        return Expr(:..., _kernel_save_argument!(steps, arg.args[1]))
+    end
+    name = _kernel_gensym(:argument)
+    push!(steps, Expr(:(=), name, arg))
+    name
+end
+
+# Endpoint and operation lowering take one keyword list. Join the keywords
+# before a `;` ahead of those after it, so a later `kws...` still replaces an
+# earlier `name = value`. Keep computations that would change order in place.
 function _kernel_normalize_call_kwargs(ex)
     ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
     if ex.head === :function || (ex.head === :(=) && _kernel_is_method_signature(ex.args[1]))
         return Expr(ex.head, _kernel_normalize_signature_kwargs(ex.args[1]),
             (_kernel_normalize_call_kwargs(arg) for arg in ex.args[2:end])...)
     end
-    if ex.head === :call
+    if ex.head === :call && any(a -> Meta.isexpr(a, :kw), ex.args)
+        prefix = _kernel_keyword_prefix(ex)
+        steps = Any[]
         positional = Any[]
         keywords = Any[]
         after_semicolon = Any[]
-        for arg in ex.args
-            if arg isa Expr && arg.head === :kw
-                push!(keywords, arg)
-            elseif arg isa Expr && arg.head === :parameters
+        for (i, raw) in pairs(ex.args)
+            arg = _kernel_normalize_call_kwargs(raw)
+            if Meta.isexpr(arg, :parameters)
                 append!(after_semicolon, arg.args)
             else
-                push!(positional, arg)
+                i <= prefix && (arg = _kernel_save_argument!(steps, arg))
+                push!(Meta.isexpr(arg, :kw) ? keywords : positional, arg)
             end
         end
-        if !isempty(keywords)
-            call_args = Any[positional[1], Expr(:parameters, keywords..., after_semicolon...),
-                            positional[2:end]...]
-            return Expr(:call,
-                (_kernel_normalize_call_kwargs(arg) for arg in call_args)...)
-        end
+        call = Expr(:call, positional[1], Expr(:parameters, keywords..., after_semicolon...), positional[2:end]...)
+        return isempty(steps) ? call : Expr(:block, steps..., call)
+    elseif Meta.isexpr(ex, :do, 2)
+        call = _kernel_normalize_call_kwargs(ex.args[1])
+        body = _kernel_normalize_call_kwargs(ex.args[2])
+        Meta.isexpr(call, :block) || return Expr(:do, call, body)
+        return Expr(:block, call.args[1:end-1]..., Expr(:do, call.args[end], body))
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         # `round.(x, digits = 2)`: the same for a dotted call's arguments.
         keywords = Any[arg for arg in ex.args[2].args if Meta.isexpr(arg, :kw)]
@@ -2624,6 +2691,9 @@ function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straigh
             _all_of(i -> formals.optional[length(P)+i] || _kernel_name_place(names, K[i]) != 0, eachindex(K))
     known && placed || _kernel_refuse_call(authored, formals)
     endpoint && return Expr(:call, call.args[1], positional...), true
+    # Separate recipes in formal order cannot share a caller's reassignment,
+    # as in child(x; k = (x = y; 1)). Apply the prepared child in place.
+    !isempty(names) && _kernel_call_assigns(call) && return call, false
     if splatted || !straight && (n < length(P) || length(names) < length(K))
         bound = Expr(:call, call.args[1])
         for arg in arguments
