@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.27
+
+- With the default `runtime_checks = :raise`, a compiled function and its
+  gradient report the first failed check across a map. Previously, a bounds
+  error inside a comprehension could hide an earlier domain error under
+  `jax.jit`. Re-export affected modules with `jax_source`.
+
 ## 0.1.26
 
 - Fixed a regression in 0.1.25 that could prevent export of a call on an
