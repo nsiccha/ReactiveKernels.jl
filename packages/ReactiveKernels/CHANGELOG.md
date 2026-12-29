@@ -32,7 +32,8 @@ are recorded in the git history only.
   With 32-bit literals, as in `log(1f0 / (1f0 + exp(k)))`, the value is a `Float64` now, as in Julia. It was a `Float32`.
 - **The same form with dots keeps its digits.** `log.(1 ./ (1 .+ exp.(-x)))` and `log1p.(-(1 ./ (1 .+ exp.(-x))))` are
   now computed as the form of one number was before. For `x = [40.0]` the second gave `-Inf`, as plain Julia does, and
-  gives -40.0 now. Its generated slope was 3.5 % off at 34 and `-Inf` from 40 on, and is right now.
+  gives -40.0 now. Its generated slope was 3.5 % off at 34, `-Inf` at 40, 300 and 700, and `NaN` at 800. It is right
+  now.
   Where the program reads only the logarithms of a named `p = 1 ./ (1 .+ exp.(x))` of an array of built-in floats or
   integers, a native program does not compute `p`. It still throws for arrays whose lengths do not match.
   **Update ReactiveKernelsDerivatives with it:** beside this version an earlier one stops `gradient_kernel` with a
