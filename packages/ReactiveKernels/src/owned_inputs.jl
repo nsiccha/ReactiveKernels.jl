@@ -2017,7 +2017,7 @@ _shared_names(value, names, types::Vector{Any}, mod, captures, memo) = _names_in
     loose && _loosen!(reader)
     reader, _used_anywhere!(reader, _read_stores!(reader, value))
 end::Tuple{_StoreReader,_Storage}), names)
-_names_in(s::_Storage, names) = Symbol[n for n in names if _any_of(k -> (n, k) in s.own || (n, k) in s.held, 0:1)]
+_names_in(s::_Storage, names) = Symbol[n for n in names if _any_of(k -> (n::Symbol, k) in s.own || (n::Symbol, k) in s.held, 0:1)]
 # The same for a recipe: the positions of its inputs.
 function _shared_positions(r::Recipe, memo)
     all(v -> _holds_no_array(valtype(v)), r.outputs) && return Int[]

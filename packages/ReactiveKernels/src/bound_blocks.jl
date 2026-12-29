@@ -28,8 +28,9 @@ _has_loop(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
 # The names that `ex` assigns, in any scope of it. `fixed` are those with a declared type,
 # which converts the value.
 function _assigned_in_block!(names::Set{Symbol}, fixed::Set{Symbol}, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return names
+    ex isa Expr || return names
     head, args = ex.head, ex.args
+    head in (:quote, :inert) && return names
     if (head === :(=) || _write_updating(head)) && length(args) == 2
         _kernel_assignment_names!(names, args[1])
     elseif head in (:local, :global)
@@ -124,7 +125,7 @@ function _new_part!(x::_BlockParts, source)
     _untyped(key) in x.refused && return nothing
     read = _kernel_collect_symbols!(Set{Symbol}(), source)
     inputs = Int[i for i in eachindex(x.names) if x.names[i] in read]
-    captures = NamedTuple{_tuple(n for n in keys(x.captures) if n in read)}(x.captures)
+    captures = NamedTuple{_tuple(n for n in keys(x.captures) if (n::Symbol) in read)}(x.captures)
     body = _calls_others(x, source) ? Expr(:call, GlobalRef(@__MODULE__, :_kept_value), source) : source
     op = _partial_source_op(kernel_sourceop_token(x.recipe.op), Symbol(:_block, length(x.nodes) + 1),
         x.names[inputs], body, x.mod; captures)::_KernelSourceOp
