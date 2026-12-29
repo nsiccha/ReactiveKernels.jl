@@ -2,7 +2,8 @@
 @kernel aggregate_transition(pair::Tuple{Float64,Vector{Float64}}, bank::Matrix{Float64},
                              steps::Int64, active::Bool, row::Int64, theta::Float64) = begin
     result = begin
-        state = (pair[1], copy(bank))
+        # `@kernel` counts `pair[1]` as an array that may belong to `pair`; a product is new.
+        state = (pair[1] * 1.0, copy(bank))
         for i in 1:steps
             if active
                 state[2][row, end] += theta

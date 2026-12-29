@@ -5,7 +5,7 @@ function _jax_prefix(ctx, x, indices)
     x.T <: AbstractVector{<:Number} && length(indices) == 1 || return nothing
     index = only(indices)
     Meta.isexpr(index, :call, 3) && index.args[1] === :(:) && index.args[2] == 1 || return nothing
-    hi = _jax_bind!(ctx, :prefix_stop, _jax_bound_expr(ctx, x, 1, index.args[3]))
+    hi = _jax_bind!(ctx, :prefix_stop, _jax_range_end(ctx, _jax_bound_expr(ctx, x, 1, index.args[3])))
     hi.T <: Integer || return nothing
     n = _jax_call(ctx, length, [x])
     _jax_call(ctx, _runtime_check,

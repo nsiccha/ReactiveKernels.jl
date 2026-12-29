@@ -2144,6 +2144,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         _jax_error("a literal of records needs columns for its fields, which JAX cannot stack as one array",
                    _jax_where(ctx))
     if ctx.host === nothing && T <: Union{AbstractVector{<:Number},Matrix{<:Number}}
+        values = _jax_joined_integers(ctx, values)
         # A matrix needs both sizes. Use the same column-major blocks as a
         # plate whose matrix cells have different numbers of rows and columns.
         layout = nothing
@@ -2167,6 +2168,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         count, row_lengths = _jax_length_pair(sizes)
         return _jax_group_value(name, Vector{T}, count, row_lengths, layout)
     end
+    values = _jax_joined_integers(ctx, values)
     v = _PyVal("jnp.stack([" * join((v.code for v in values), ", ") * "])", Vector{T})
     all(v -> _jax_is_scalar(v.T), values) ? _jax_row_shape(v, (length(values),)) : v
 end
@@ -2640,7 +2642,8 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
         code, extent = selected
     elseif _jax_group_rows(x) && length(values) == 1 && only(values) !== nothing
         i = only(values)
-        valid = "((" * i.code * " >= 1) & (" * i.code * " <= " * x.field_extents[1] * "))"
+        at = _jax_tested_index(ctx, i).code
+        valid = "((" * at * " >= 1) & (" * at * " <= " * x.field_extents[1] * "))"
         isempty(i.extent) || (valid = "jnp.logical_or(~" * _jax_mask(i) * ", " * valid * ")")
         _jax_call(ctx, _runtime_check, [_PyVal("jnp.all(" * valid * ")", Bool),
             _PyVal(repr("BoundsError: row index exceeds the number of rows in the group"), BoundsError)])
@@ -2719,7 +2722,7 @@ function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing,
         # On a nonempty axis both endpoints exist. The empty-axis check
         # already guards this read and can move with it before a branch.
         access !== nothing && scalar && i.static && (i.code == "1" || i.code in lengths) && continue
-        index = _py_atom(i.code)
+        index = _py_atom(_jax_tested_index(ctx, i).code)
         # A mask gathers at its zero-based positions, which are on the axis:
         # the mask was checked to be as long (`_jax_mask_part`).
         scalar || parts[dim] != i.code || continue
@@ -2923,8 +2926,8 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
     _jax_written_colon(index) && return (":", 1, nothing)
     if index isa Expr && index.head === :call && index.args[1] === :(:) &&
        length(index.args) == 3
-        lo = _jax_bound_expr(ctx, x, dim, index.args[2])
-        hi = _jax_bound_expr(ctx, x, dim, index.args[3])
+        lo = _jax_range_end(ctx, _jax_bound_expr(ctx, x, dim, index.args[2]))
+        hi = _jax_range_end(ctx, _jax_bound_expr(ctx, x, dim, index.args[3]))
         # Ends that are data with a static number of elements (a stop with a
         # static limit, or ends `_jax_trip_bound` bounds): a gather by the
         # range's elements, padded (`_jax_call_positional(::Colon)`).
@@ -3067,6 +3070,12 @@ end
 # its bounds are checked and its slice sized while tracing.
 _jax_bound_expr(ctx::_JaxContext, x::_PyVal, dim::Int, index) =
     _jax_static_scalar!(ctx, _jax_index_expr(ctx, x, dim, index))
+# The index `i` where a test compares it with a size. That is a Python integer,
+# which would take the type of `i`: 300 does not fit 8 bits, nor 40000 an `Int16`.
+function _jax_tested_index(ctx::_JaxContext, i::_PyVal)
+    E = _jax_eltype(i.T)
+    _jax_narrow_integer(E) && sizeof(E) < 4 ? _jax_as_integer(ctx, i, Int) : i
+end
 # An index expression in which `end` and `begin` name the bounds of `x`'s
 # dimension `dim`.
 function _jax_index_expr(ctx::_JaxContext, x::_PyVal, dim::Int, index)
@@ -4324,10 +4333,14 @@ function _jax_for(ctx, binding, body, running, bounds)
     end
 end
 
-# A literal -1 promotes narrower signed endpoints to Int in Julia.
+# The end `v` of a range of `Int`s, whose steps and counts are computed with it:
+# `n + 1` of a `UInt8` n of 255 would be 0.
+_jax_range_end(ctx::_JaxContext, v::_PyVal) =
+    _jax_narrow_integer(v.T) ? _jax_as_integer(ctx, v, Int) : v
+# A literal -1 promotes narrower endpoints to Int in Julia. It has no `UInt64`.
 function _jax_descending_end(ctx, hint, ex)
     v = _jax_static_scalar!(ctx, _jax_expr(ctx, ex))
-    v.T in (Int8, Int16, Int32, Int64) ||
+    _jax_fixed_integer(v.T) && v.T !== UInt64 ||
         _jax_error("a descending loop end of type `", v.T, "`", _jax_where(ctx))
     v = _jax_declared_conversion(ctx, Int, v)
     _jax_int_literal(v) ? v : _jax_bind!(ctx, hint, v)
@@ -5520,7 +5533,7 @@ function _jax_range_ends(ctx::_JaxContext, iter)
         _jax_error("the loop range `", iter, "` has no JAX translation", _jax_where(ctx))
     end
     # A loop's trip count is static: a prepared integer end is a `StaticInt`.
-    (_jax_static_scalar!(ctx, lo), _jax_static_scalar!(ctx, hi))
+    (_jax_range_end(ctx, _jax_static_scalar!(ctx, lo)), _jax_range_end(ctx, _jax_static_scalar!(ctx, hi)))
 end
 function _jax_loop_range(ctx::_JaxContext, lo::_PyVal, hi::_PyVal)
     lo.static && hi.static && return (lo, hi, "", "")
@@ -5684,19 +5697,26 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         # (`_jax_branch_type`). So is an integer value known while tracing:
         # it may be a prepared `StaticInt`, which is not a JAX value.
         none = _PyVal("None", Nothing)
+        function packed(c)
+            # The runtime cast changes the representation, not which Julia
+            # types this arm can produce. Keep them for the outer join.
+            packed_value = _jax_without_row_count(_jax_carry_value(ctx, c))
+            _jax_authored_has_types(c) || _jax_has_constant(c) ?
+                _jax_with_origin(packed_value, c.origin) : packed_value
+        end
         values = _PyVal[v.T === Nothing ? none :
                         v.static && v.T isa Type && v.T <: Integer && !(v.T <: Bool) ?
-                        _jax_carry_value(ctx, v) : v]
+                        packed(v) : v]
         types = Any[_jax_typeof(v)]
         for n in carried
             c = ctx.locals[n]
-            push!(values, _jax_without_row_count(_jax_carry_value(ctx, c)))
+            push!(values, packed(c))
             push!(types, _jax_is_scalar(c.T) && isconcretetype(c.T) ? c.T : before[n].T)
         end
         for n in fresh
             c = _jax_fresh_local(ctx, n)
             push!(reached[n], outside(c))
-            push!(values, c.T === Nothing ? none : _jax_without_row_count(_jax_carry_value(ctx, c)))
+            push!(values, c.T === Nothing ? none : packed(c))
             push!(types, c.T)
         end
         left[number] = _PyVal[outside(v); _PyVal[outside(ctx.locals[n]) for n in carried]; _PyVal[last(reached[n]) for n in fresh]]
@@ -5723,6 +5743,13 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
     branch = _jax_conditional(ctx, condition, arm(1, ex.args[2]), arm(2, otherwise); settle, cond)
     branch.T === Union{} && return branch
     result = _jax_bind!(ctx, :branch, branch)
+    # The tuple also carries locals assigned in either arm. Project their
+    # Julia type choices along with the numerical values and bounds.
+    function projected(v, k)
+        result.origin isa _JaxRecordLayout || return v
+        field = result.origin.fields[k + 1]
+        _jax_authored_has_types(field) ? _jax_with_origin(v, field.origin) : v
+    end
     function port(n, k)
         layout, T = moved[n]
         v = _jax_length_unport(ctx, _py_atom(result.code) * "[" * string(k) * "]", T, layout)
@@ -5741,6 +5768,7 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         _all_of(v -> v.code == b.code && v.limit == b.limit, ends) || isempty(b.limit) || _jax_is_array(T) ||
             (v = ctx.locals[n]; ctx.locals[n] = _jax_branch_bound(ctx,
                 _PyVal(v.code, T, false, v.extent, "", v.padded, v.origin, v.field_extents), first(ends), last(ends)))
+        ctx.locals[n] = projected(ctx.locals[n], k)
     end
     # A fresh local has the branch's type for it; an integer keeps the larger
     # of the arms' bounds, as the branch's own value does (`_jax_branch_bound`).
@@ -5750,10 +5778,11 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         T = _jax_is_tuple(result.T) && result.T <: Tuple ? fieldtype(result.T, k + 1) : Any
         v = _jax_read_by_layout(_PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false))
         values = reached[n]
-        ctx.locals[n] = isempty(values) ? v : _jax_branch_bound(ctx, v, first(values), last(values))
+        ctx.locals[n] = projected(isempty(values) ? v : _jax_branch_bound(ctx, v, first(values), last(values)), k)
     end
     haskey(moved, nothing) && return port(nothing, 0)
-    _jax_read_by_layout(_PyVal(_py_atom(result.code) * "[0]", result.T isa Type && result.T <: Tuple ? fieldtype(result.T, 1) : Any))
+    projected(_jax_read_by_layout(_PyVal(_py_atom(result.code) * "[0]",
+        result.T isa Type && result.T <: Tuple ? fieldtype(result.T, 1) : Any)), 0)
 end
 
 # The arms with a port in place of each local whose lengths an arm changes
@@ -5888,6 +5917,11 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
         condition = _jax_share_branch_record!(ctx, condition, (then_built, else_built))
     end
     A, B = then_built.value.T, else_built.value.T
+    # Keep the choice of Julia type even when both arms will have the same
+    # JAX dtype. A later `isa` must not evaluate the condition a second time.
+    if A !== Union{} && B !== Union{} && _jax_mixed_arms(then_built.value, else_built.value)
+        condition = _jax_bind!(ctx, :condition, condition)
+    end
     (_jax_translation_only(then_built.value) || _jax_translation_only(else_built.value)) &&
         _jax_error("returning a callable or type from a conditional has no JAX translation",
                    _jax_where(ctx))
@@ -5901,14 +5935,13 @@ function _jax_conditional(ctx::_JaxContext, condition::_PyVal, then_build, else_
     # physical arrays. A local length name cannot escape either arm's scope.
     if A !== Union{} && B !== Union{}
         port = _jax_conditional_ports(ctx, condition, then_built, else_built, T, seldom)
-        port === nothing || return condition.static ? port :
-            _jax_authored_branch_types(port, then_built.value, else_built.value)
+        port === nothing || return _jax_authored_branch_types(port, then_built.value, else_built.value, condition)
     end
     # A Python conditional returns the taken arm's value as Julia does.
     bounded(v) = begin
         result = _jax_branch_bound(ctx, _jax_read_by_layout(v), _jax_bound_outside(then_built.scope, then_built.value),
                                    _jax_bound_outside(else_built.scope, else_built.value))
-        condition.static ? result : _jax_authored_branch_types(result, then_built.value, else_built.value)
+        _jax_authored_branch_types(result, then_built.value, else_built.value, condition)
     end
     condition.static && return bounded(_jax_static_branch!(ctx, condition, then_built, else_built, T))
     # A `jax.lax.cond`'s arms return the branch's type (`_jax_branch_value`).
@@ -5942,11 +5975,17 @@ _jax_authored_type_alternatives(v::_PyVal) =
 _jax_authored_has_types(v::_PyVal) =
     v.origin isa NamedTuple && haskey(v.origin, :authored_type_alternatives) ||
     v.origin isa _JaxRecordLayout && _any_of(_jax_authored_has_types, v.origin.fields)
-function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal)
+_jax_mixed_arms(a, b) = a.T !== b.T || _jax_authored_has_types(a) || _jax_authored_has_types(b) ||
+    _jax_has_constant(a) || _jax_has_constant(b)
+_jax_isa_types(v::_PyVal) = v.origin isa _JaxSometimesIrrational ? (v.T, Base.AbstractIrrational) :
+    v.origin isa NamedTuple && haskey(v.origin, :authored_type_alternatives) ?
+    v.origin.authored_type_alternatives : (_jax_authored_type(v),)
+function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal, condition = nothing)
+    (a.T === Union{} || b.T === Union{}) && return value
     if _jax_is_tuple(value.T) && _jax_is_tuple(a.T) && _jax_is_tuple(b.T)
-        a.T === b.T && !_jax_authored_has_types(a) && !_jax_authored_has_types(b) && return value
+        _jax_mixed_arms(a, b) || return value
         fields = _PyVal[_jax_authored_branch_types(_jax_record_field(value, k),
-                            _jax_record_field(a, k), _jax_record_field(b, k))
+                            _jax_record_field(a, k), _jax_record_field(b, k), condition)
                         for k in 1:fieldcount(value.T)]
         old = value.origin
         origin = _JaxRecordLayout(fields, old isa _JaxRecordLayout ? old.axis_extent : "",
@@ -5954,13 +5993,16 @@ function _jax_authored_branch_types(value::_PyVal, a::_PyVal, b::_PyVal)
         return _PyVal(value.code, value.T, value.static, value.extent, value.limit,
                       value.padded, origin, value.field_extents)
     end
-    types = _unique((_jax_authored_type_alternatives(a)..., _jax_authored_type_alternatives(b)...))
+    yes, no = _jax_isa_types(a), _jax_isa_types(b)
+    types = _unique((yes..., no...))
     length(types) > 1 && all(T -> T isa Type && T <: Union{Number,AbstractArray}, types) || return value
     # The branch constructors (including array-port unpacking) create a new
     # value without an origin. Bounds live in `limit` and remain unchanged.
-    origin = (; authored_type_alternatives = Tuple(types), previous = value.origin,
-               authored_direct_branch = true)
-    _PyVal(value.code, value.T, value.static, value.extent, value.limit, value.padded, origin, value.field_extents)
+    # The arms' local names cannot leave them. Only the predicate, defined
+    # outside both arms, and the types possible on each side are needed.
+    authored_choice = condition === nothing ? nothing : (; condition.code, condition.static, yes, no)
+    _jax_with_origin(value, (; authored_type_alternatives = Tuple(types), previous = value.origin,
+                              authored_direct_branch = true, authored_choice))
 end
 
 # The integer `v` an arm leaves, its value or bound in names from outside: a
@@ -7040,8 +7082,13 @@ function _jax_branch_type(@nospecialize(A), @nospecialize(B))
     A <: Tuple && B <: Tuple && isconcretetype(A) && isconcretetype(B) &&
         fieldcount(A) == fieldcount(B) &&
         return Tuple{(_jax_branch_type(fieldtype(A, k), fieldtype(B, k)) for k in 1:fieldcount(A))...}
-    promote_type(A, B)
+    _jax_fixed_integer(A) && _jax_fixed_integer(B) ? _jax_either_integer(A, B) : promote_type(A, B)
 end
+# Julia gives one of two integers in its own type. One JAX type must hold both, which
+# their promotion need not: `UInt32` holds no negative `Int32`. No type holds each
+# `UInt64` and each negative integer.
+_jax_either_integer(A, B) =
+    (A <: Signed) == (B <: Signed) || UInt64 in (A, B) ? promote_type(A, B) : Int64
 
 # An arm's value `v` as the branch's type `T`. JAX requires both arms of a
 # `jax.lax.cond` to return one structure of one dtype, where Julia's arms may
@@ -7759,8 +7806,16 @@ function _jax_call_keywords(ctx::_JaxContext,
     length(args) in (1, 2) && _jax_fixed_tuple_type(args[end]) !== nothing &&
         return _jax_tuple_fold(ctx, f, length(args) == 2 ? _jax_function_of(args[1]) : nothing,
                                args[end], last(only(kw)))
-    reduced = _jax_call_positional(ctx, f, _jax_entries_beside_init(ctx, args, last(only(kw))))
-    _jax_call(ctx, f === sum ? (+) : (*), [last(only(kw)), reduced])
+    init = last(only(kw))
+    entries = _jax_entries_beside_init(ctx, args, init)
+    reduced = _jax_call_positional(ctx, f, entries)
+    E = length(entries) == 1 ? _jax_eltype(only(entries).T) : Any
+    if _jax_fixed_integer(E) && _jax_fixed_integer(init.T)
+        # From an `Int`, Julia adds up `UInt8` entries as `Int`s, not as the `UInt`s of `sum(x)`.
+        W = _jax_return_type(f === sum ? Base.add_sum : Base.mul_prod, Any[init.T, E])
+        _jax_fixed_integer(W) && (reduced = _jax_as_integer(ctx, reduced, W); init = _jax_as_integer(ctx, init, W))
+    end
+    _jax_call(ctx, f === sum ? (+) : (*), [init, reduced])
 end
 # Julia combines the entries with `init` one by one, so from a `Float64` it adds up `Float32`
 # entries as `Float64`s: they are converted before the reduction, not its result after it.
@@ -7842,9 +7897,11 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_Py
         # of length one, the entries themselves.
         occursin(r"^[0-9]+$", d.code) ||
             _jax_error("`cumsum` of a transposed vector over a computed `dims`", _jax_where(ctx))
+        x = _jax_summed_integers(ctx, x)
         d.code == "2" || return _PyVal(x.code, x.T, x.static)
         return _PyVal(np * "cumsum(" * x.code * ")", x.T)
     end
+    x = _jax_summed_integers(ctx, x)
     _PyVal(np * "cumsum(" * x.code * ", axis=" * _py_infix("-", [d.code, "1"]) * ")",
            _jax_reduced_array_type(sum, x.T))
 end
@@ -8835,6 +8892,9 @@ end
 # instead (2^-2 == 0.25). For the units only the parity matters.
 function _jax_power_code(ctx, x, p; broadcast = nothing)
     X, P = _jax_eltype(x.T), _jax_eltype(p.T)
+    if _jax_mixed_integers((x, p)) && !_jax_int_literal(p) && !(ctx.host === nothing && p.static)
+        return _jax_mixed_power_code(ctx, x, p; broadcast)
+    end
     api = ctx.host !== nothing || x.static && p.static ? "np" : "jnp"
     base, exponent = _py_atom(x.code), _py_atom(p.code)
     if X isa Type && X <: Integer && P isa Type && P <: Signed && !_jax_nonnegative(ctx, p)
@@ -8855,6 +8915,24 @@ function _jax_power_code(ctx, x, p; broadcast = nothing)
         end
     end
     _py_infix("**", [x.code, p.code])
+end
+
+# `x ^ p` of integers of two types is a power in the type of `x`, which may
+# wrap. JAX would take the type of `p` for a literal `x` (`2^n`), and a float
+# beside a `UInt64`. The power in 64 bits has the bits of the narrower one.
+function _jax_mixed_power_code(ctx, x, p; broadcast)
+    X, P = _jax_eltype(x.T), _jax_eltype(p.T)
+    W = UInt64 in (X, P) ? UInt64 : Int64
+    api = ctx.host === nothing ? "jnp" : "np"
+    if P <: Signed && !_jax_nonnegative(ctx, p)
+        base, exponent = _py_atom(x.code), _py_atom(p.code)
+        unit = X <: Signed ? "(($base == 1) | ($base == -1))" : "($base == 1)"
+        _jax_binary_domain!(ctx, api, "(($exponent >= 0) | $unit)",
+                            "DomainError: cannot raise an integer to a negative power", DomainError, broadcast)
+        p = _PyVal("$api.where($exponent < 0, $exponent % 2, $exponent)", p.T, p.static)
+    end
+    power = "$api.power(" * _jax_args(_PyVal[_jax_as_integer(ctx, x, W), _jax_as_integer(ctx, p, W)]) * ")"
+    _jax_as_integer(ctx, _PyVal(power, W), X).code
 end
 
 function _jax_integer_divisor!(ctx, f, x, y; broadcast = nothing)
@@ -8906,8 +8984,16 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         end
         return _jax_scalar_or_elementwise(ctx, /, logs)
     end
+    # `n * 300 * x` of a `UInt8` n is `(n * 300) * x`: each step has a type of its own.
+    length(args) > 2 && _jax_mixed_integers(args) && f in _JAX_PROMOTING_OPERATIONS &&
+        return _jax_folded_operation(ctx, f, args)
     args = _jax_float_operands(ctx, f, args)
     args = _jax_bool_operands(f, args)
+    if _jax_mixed_integers(args)
+        v = _jax_integer_comparison(ctx, f, args)
+        v === nothing || return v
+        args = _jax_integer_operands(ctx, f, args)
+    end
     any(a -> !a.static, args) && (args = _vector(a -> _jax_float_static(ctx, a), _PyVal, args))
     args = _jax_double_beside_single(ctx, f, _jax_literal_operands(ctx, f, args))
     f in ((-), (/)) && _host_scales_rows(ctx, args) && return _jax_broadcast(ctx, f, args)
@@ -8945,7 +9031,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     if f === (^) && length(args) == 2 && !_jax_is_array(args[1].T)
         return _jax_result(f, args, _jax_power_code(ctx, args...))
     end
-    f in (rem, mod) && length(args) == 2 && _jax_integer_divisor!(ctx, f, args...)
+    f in (rem, mod) && length(args) == 2 && return _jax_result(f, args, _jax_remainder_code(ctx, f, args...))
     # `max(a, b, c)` is `max(max(a, b), c)`. NumPy would write into another argument
     # (`numpy.maximum(a, b, out)`).
     f in (min, max) && length(args) > 2 &&
@@ -8974,10 +9060,22 @@ end
 # keeps its condition (`_jax_literal_operands` types its values). So does a
 # function of integers as such, a random draw's key and counter
 # (`_jax_reads_integers`).
+#
+# JAX and NumPy give the float of an integer of 32 bits or fewer fewer digits
+# than Julia's `Float64` too (`log(n)` of an `Int32` n in JAX, of a `UInt8` in
+# NumPy), and JAX divides two such integers as `Float32`s.
 _jax_reads_integers(f) = f === ifelse
 function _jax_float_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
-    ctx.host === nothing && _jax_float_type() !== Float64 && !_jax_reads_integers(f) || return args
+    _jax_reads_integers(f) && return args
     integer(a) = (E = _jax_eltype(a.T); E isa Type && E <: Integer)
+    if _jax_float_type() === Float64
+        narrow(a) = _jax_narrow_integer(_jax_eltype(a.T)) && !_jax_int_literal(a)
+        any(narrow, args) && all(integer, args) || return args
+        T = _jax_return_type(f, Any[_jax_eltype(a.T) for a in args])
+        T === Float64 || return args
+        return _vector(a -> narrow(a) ? _jax_as_float(ctx, a, Float64) : a, _PyVal, args)
+    end
+    ctx.host === nothing || return args
     any(a -> !a.static && integer(a), args) || return args
     all(a -> a.static || integer(a), args) || return args
     T = _jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args])
@@ -9010,6 +9108,175 @@ function _jax_bool_operands(f, args::Vector{_PyVal})
         _PyVal("jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(E) * ")", T, false,
                a.extent, a.limit, a.padded, nothing)
     end
+end
+
+# Julia converts two integers of different types to one type before it computes
+# with them: `1 - n` of a `UInt8` n is a difference of `Int64`s. JAX and NumPy
+# have rules of their own. A Python integer, as a literal or a size is written,
+# takes the type of the value beside it, where the result wraps (`1 - n` was 57
+# for `n = 200`) or the integer does not fit. An `Int64` and a `UInt64` give a
+# float. So where the types of the operands differ, each is converted to the type
+# that Julia computes in. Operands of one type keep their text.
+_jax_fixed_integer(@nospecialize(T)) = T isa Type && haskey(_JAX_INTEGER_DTYPES, T)
+_jax_narrow_integer(@nospecialize(T)) = _jax_fixed_integer(T) && sizeof(T) < 8
+function _jax_mixed_integers(args)
+    first_type = nothing
+    for a in args
+        E = _jax_eltype(a.T)
+        _jax_fixed_integer(E) || continue
+        first_type === nothing ? (first_type = E) : E === first_type || return true
+    end
+    false
+end
+# The integers `a` as the integer type `W`, as `a % W` converts them.
+function _jax_as_integer(ctx::_JaxContext, a::_PyVal, @nospecialize(W))
+    E = _jax_eltype(a.T)
+    E === W && return a
+    T = !(a.T isa Type && a.T <: AbstractArray) ? W :
+        _jax_adjoint_vector(a.T) ? Adjoint{W,Vector{W}} : Array{W,ndims(a.T)}
+    code = if _jax_int_literal(a)
+        # A Python integer has the type of the value beside it if it fits. JAX
+        # reads one alone as an `Int64`.
+        n = parse(Int128, a.code) % W
+        n > typemax(Int64) ? "np.uint64(" * string(n) * ")" : string(n)
+    elseif ctx.host !== nothing
+        "np.asarray(" * a.code * ").astype(" * _host_dtype(W) * ")"
+    elseif a.static && W <: Signed && T === W
+        # So has a size. A `static` input may be a NumPy integer.
+        "int(" * a.code * ")"
+    elseif a.static
+        "np.asarray(" * a.code * ").astype(np." * _jax_dtype_name(W) * ")"
+    else
+        "jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(W) * ")"
+    end
+    _PyVal(code, T, a.static, a.extent, a.limit, a.padded, a.origin, a.field_extents)
+end
+# The integers `a` as `convert` makes `W`s of them: where `a % W` wraps, it throws.
+function _jax_converted_integer(ctx::_JaxContext, a::_PyVal, @nospecialize(W))
+    E = _jax_eltype(a.T)
+    typemin(W) <= typemin(E) && typemax(E) <= typemax(W) && return _jax_as_integer(ctx, a, W)
+    if _jax_int_literal(a)
+        typemin(W) <= parse(Int128, a.code) <= typemax(W) ||
+            _jax_call(ctx, _runtime_check, [_PyVal("False", Bool, true),
+                _PyVal(repr("InexactError: inexact conversion to " * string(W)), InexactError)])
+        return _jax_as_integer(ctx, a, W)
+    end
+    _jax_declared_conversion(ctx, a.T <: AbstractArray ? Array{W,ndims(a.T)} : W, a)
+end
+# The parts of an array, `[n, 300]` or `vcat(x, 300)`: Julia converts each to the one
+# type of the array's entries.
+function _jax_joined_integers(ctx::_JaxContext, args::Vector{_PyVal})
+    _jax_mixed_integers(args) || return args
+    W = promote_type((_jax_eltype(a.T) for a in args)...)
+    _jax_fixed_integer(W) || return args
+    map(args) do a
+        E = _jax_eltype(a.T)
+        _jax_fixed_integer(E) && E !== W || return a
+        a = _jax_converted_integer(ctx, a, W)
+        # NumPy makes an `Int64` of each Python integer that it joins.
+        W === UInt64 && occursin(r"^[0-9]+$", a.code) ? _PyVal("np.uint64(" * a.code * ")", a.T, a.static) : a
+    end
+end
+# `cumsum` adds narrow integers as `Int` or `UInt`, as `sum` does. Of the two, only
+# JAX's `sum` does too.
+function _jax_summed_integers(ctx::_JaxContext, x::_PyVal)
+    E = _jax_eltype(x.T)
+    _jax_narrow_integer(E) ? _jax_as_integer(ctx, x, E <: Unsigned ? UInt : Int) : x
+end
+# The operations that promote their operands and then compute in that type.
+const _JAX_PROMOTING_OPERATIONS = ((+), (-), (*), (&), (|), xor, min, max)
+function _jax_integer_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
+    if f === ifelse && length(args) == 3 && _jax_mixed_integers(args[2:3])
+        A, B = _jax_eltype(args[2].T), _jax_eltype(args[3].T)
+        W = _jax_either_integer(A, B)
+        return W === UInt64 ? args : _PyVal[args[1]; _vector(a -> _jax_as_integer(ctx, a, W), _PyVal, args[2:3])]
+    end
+    f in _JAX_PROMOTING_OPERATIONS || return args
+    # `min` and `max` convert their operands with `convert`, arithmetic with `%`.
+    _jax_common_integers(ctx, args, f === min || f === max ? _jax_converted_integer : _jax_as_integer)
+end
+function _jax_common_integers(ctx::_JaxContext, args::Vector{_PyVal}, converted = _jax_as_integer)
+    length(args) == 2 && _jax_mixed_integers(args) || return args
+    W = promote_type((_jax_eltype(a.T) for a in args)...)
+    _vector(a -> converted(ctx, a, W), _PyVal, args)
+end
+# `f(a, b, c)` as `f(f(a, b), c)`.
+function _jax_folded_operation(ctx::_JaxContext, f, args::Vector{_PyVal})
+    v = args[1]
+    for a in Iterators.drop(args, 1)
+        v = _jax_scalar_or_elementwise(ctx, f, _PyVal[v, a])
+        v === nothing && return nothing
+    end
+    v
+end
+# Julia compares integers of two types by their values, also a negative one with
+# an unsigned one. `Int64` holds the values of both types, unless one is `UInt64`.
+# NumPy compares by value too.
+function _jax_integer_comparison(ctx::_JaxContext, f, args::Vector{_PyVal})
+    f in _JAX_COMPARISONS && length(args) == 2 && ctx.host === nothing || return nothing
+    E = _vector(a -> _jax_eltype(a.T), Any, args)
+    all(_jax_fixed_integer, E) && E[1] !== E[2] || return nothing
+    fits(k) = _jax_int_literal(args[k]) && (T = E[3 - k]; typemin(T) <= parse(Int128, args[k].code) <= typemax(T))
+    (fits(1) || fits(2) || all(a -> a.static, args)) && return nothing
+    compared(values) = _py_infix(_JAX_INFIX[f], _jax_operand_codes(values))
+    if !(UInt64 in E) || all(T -> T <: Unsigned, E)
+        W = UInt64 in E ? UInt64 : Int64
+        return _jax_elementwise_result(f, args, compared(_vector(a -> _jax_as_integer(ctx, a, W), _PyVal, args)))
+    end
+    k = E[1] === UInt64 ? 2 : 1
+    signed = _jax_int_literal(args[k]) ? args[k] : _jax_bind!(ctx, :signed, args[k])
+    values = copy(args)
+    values[k] = _jax_as_integer(ctx, signed, UInt64)
+    # A negative integer is below each unsigned one.
+    below = f === (!=) || f in (k == 1 ? ((<), (<=)) : ((>), (>=)))
+    sign = _py_infix(below ? "<" : ">=", [signed.code, "0"])
+    _jax_elementwise_result(f, args, _py_infix(below ? "|" : "&", [sign, compared(values)]))
+end
+# No integer type holds the values of a `UInt64` and of a negative integer, but
+# `UInt64` holds their magnitudes.
+const _JAX_SIGNED_DIVISION = raw"""
+def _rk_signed_division(x, y, operation, dtype):
+    # Julia's `div(x, y)`, `rem(x, y)` or `mod(x, y)` of a uint64 and a signed integer.
+    x, y = jnp.asarray(x), jnp.asarray(y)
+    a, b = x.astype(jnp.uint64), y.astype(jnp.uint64)
+    a = jnp.where(x < 0, jnp.negative(a), a)
+    b = jnp.where(y < 0, jnp.negative(b), b)
+    differ = (x < 0) != (y < 0)
+    if operation == "div":
+        r, negative = jnp.floor_divide(a, b), differ
+    else:
+        r, negative = jnp.fmod(a, b), x < 0
+        if operation == "mod":
+            r, negative = jnp.where(differ & (r != 0), b - r, r), y < 0
+    return jnp.where(negative, jnp.negative(r), r).astype(dtype)
+"""
+_jax_no_negative(a::_PyVal) =
+    _jax_eltype(a.T) <: Unsigned || _jax_int_literal(a) && !startswith(a.code, "-")
+# The type in which to divide integers of types `X` and `Y`, or `nothing` where none
+# holds both.
+_jax_division_type(x::_PyVal, y::_PyVal) = !(UInt64 in (_jax_eltype(x.T), _jax_eltype(y.T))) ? Int64 :
+    _jax_no_negative(x) && _jax_no_negative(y) ? UInt64 : nothing
+function _jax_signed_division(ctx::_JaxContext, f, x::_PyVal, y::_PyVal, @nospecialize(R))
+    helper = _jax_helper!(ctx, "_rk_signed_division", _JAX_SIGNED_DIVISION)
+    dtype = ctx.host === nothing ? _jax_dtype(R) : _host_dtype(R)
+    helper * "(" * join((x.code, y.code, repr(string(f)), dtype), ", ") * ")"
+end
+# `rem(x, y)` and `mod(x, y)`. Of integers of two types both have the value that
+# `Int64`s give, in a type of their own (`mod(n, 7)` of an `Int32` n is an `Int64`).
+function _jax_remainder_code(ctx::_JaxContext, f, x::_PyVal, y::_PyVal; broadcast = nothing)
+    call(x, y) = _JAX_ELEMENTWISE[f] * "(" * _jax_args(_PyVal[x, y]) * ")"
+    X, Y = _jax_eltype(x.T), _jax_eltype(y.T)
+    mixed = _jax_mixed_integers((x, y))
+    R = mixed ? _jax_return_type(f, Any[X, Y]) : nothing
+    if mixed && _jax_fixed_integer(R)
+        W = _jax_division_type(x, y)
+        W === nothing || ((x, y) = (_jax_as_integer(ctx, x, W), _jax_as_integer(ctx, y, W)))
+        _jax_integer_divisor!(ctx, f, x, y; broadcast)
+        W === nothing && return _jax_signed_division(ctx, f, x, y, R)
+        return _jax_as_integer(ctx, _PyVal(call(x, y), W), R).code
+    end
+    _jax_integer_divisor!(ctx, f, x, y; broadcast)
+    call(x, y)
 end
 
 # Julia's product of a `Bool` and a float is the float or a zero of its sign,
@@ -9060,9 +9327,10 @@ function _jax_integer_factors(args::Vector{_PyVal})
 end
 # The elementwise product of numbers or arrays, multiplied from the left as Julia does.
 function _jax_product_code(ctx::_JaxContext, args::Vector{_PyVal})
-    any(_jax_is_bool, args) && any(_jax_maybe_nonfinite, args) ||
+    any(_jax_is_bool, args) && any(_jax_maybe_nonfinite, args) || _jax_mixed_integers(args) ||
         return _py_infix("*", [a.code for a in args])
     foldl(args) do a, b
+        a, b = _jax_integer_operands(ctx, *, _PyVal[a, b])
         code = _jax_is_bool(a) && _jax_maybe_nonfinite(b) ? _jax_bool_times(ctx, a, b) :
             _jax_is_bool(b) && _jax_maybe_nonfinite(a) ? _jax_bool_times(ctx, b, a) :
             _py_infix("*", [a.code, b.code])
@@ -9430,16 +9698,17 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
                     _PyVal[_PyVal(a.code, Vector{eltype(a.T)}, a.static, a.extent, a.limit, a.padded), b])
             end
             _jax_equal_lengths_check!(ctx, "*", a, b)
-            a, b = _jax_integer_factors(args)
+            a, b = _jax_common_integers(ctx, _jax_integer_factors(args))
             return _jax_result(*, args, "jnp.dot(" * _jax_masked(a, "0") * ", " *
                                         _jax_masked(b, "0") * ")")
         end
         if ndims(a.T) == 1 && _jax_adjoint_vector(b.T)
+            all(v -> isempty(v.extent), args) && ((a, b) = _jax_common_integers(ctx, args))
             v = _jax_result(*, args, _jax_outer_code(ctx, a, b))
             # Padded as `a .* b` is: `a` along the rows, `b` along the columns.
             return _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
         end
-        a, b = args = _jax_integer_factors(args)
+        a, b = args = _jax_common_integers(ctx, _jax_integer_factors(args))
         (!isempty(a.extent) || !isempty(b.extent)) && return _jax_padded_matmul(ctx, args)
         # Julia's vector times a matrix (of one row) is the vector as a
         # one-column matrix times it, the outer product; NumPy's `@` would
@@ -10185,14 +10454,18 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(div), args::Vector{_PyVal
         return _jax_traceable_or_lowered(ctx, div, args)
     a, b = args
     _jax_integer_divisor!(ctx, div, a, b)
+    R = _jax_return_type(div, Any[a.T, b.T])
+    _jax_fixed_integer(R) || (R = Int)
     if _jax_known(ctx, a) && _jax_known(ctx, b)
         code = "(abs(" * a.code * ") // abs(" * b.code * ") * (1 if (" * a.code * " >= 0) == (" *
                b.code * " >= 0) else -1))"
-        return _PyVal(code, Int, true)
+        return _PyVal(code, R, true)
     end
     ctx.host === nothing || _jax_error("`div` of host values that are not known", _jax_where(ctx))
-    _PyVal("jax.lax.div(jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(Int) * "), jnp.asarray(" *
-           b.code * ", dtype=" * _jax_dtype(Int) * "))", Int)
+    W = _jax_division_type(a, b)
+    W === nothing && return _PyVal(_jax_signed_division(ctx, div, a, b, R), R)
+    _jax_as_integer(ctx, _PyVal("jax.lax.div(jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(W) *
+                                "), jnp.asarray(" * b.code * ", dtype=" * _jax_dtype(W) * "))", W), R)
 end
 
 # `x in t` for a scalar `x` and a tuple of scalars `t`: Python's `in` when
@@ -10214,6 +10487,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(in), args::Vector{_PyVal}
     _jax_known(ctx, x) && _jax_known(ctx, t) &&
         return _PyVal("(" * x.code * " in " * t.code * ")", Bool, x.static && t.static)
     ctx.host === nothing || _jax_error("`in` of host values that are not known", _jax_where(ctx))
+    # JAX compares a `UInt64` with signed integers as floats.
+    types = Any[x.T, fieldtypes(t.T)...]
+    UInt64 in types && _any_of(T -> _jax_fixed_integer(T) && T <: Signed, types) &&
+        return foldl((a, b) -> _jax_call(ctx, |, [a, b]),
+            [_jax_call(ctx, ==, [x, _jax_call(ctx, getindex, [t, _jax_literal(i)])]) for i in 1:fieldcount(t.T)])
     _PyVal("jnp.isin(" * x.code * ", jnp.asarray(" * t.code * "))", Bool)
 end
 
@@ -10227,6 +10505,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(hvcat), args::Vector{_PyV
     widths = parse.(Int, split(m.captures[1], ", "))
     allequal(widths) && sum(widths) == length(xs) ||
         _jax_error("`hvcat` with rows of unequal widths", _jax_where(ctx))
+    xs = _jax_joined_integers(ctx, xs)
     rows = [xs[sum(widths[1:i-1]; init = 0)+1:sum(widths[1:i])] for i in eachindex(widths)]
     np = ctx.host === nothing ? "jnp." : "np."
     code = np * "array([" * join(("[" * join((x.code for x in r), ", ") * "]" for r in rows), ", ") * "])"
@@ -10843,7 +11122,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.dot), args:
             _jax_bool_dot(ctx, _PyVal(linear(flags), flags.T, flags.static), _PyVal(linear(x), x.T, x.static)))
     end
     args = _jax_integer_factors(args)
-    _jax_result(LinearAlgebra.dot, args, "jnp.vdot(" * join(linear.(args), ", ") * ")")
+    factors = _jax_common_integers(ctx, _PyVal[_PyVal(linear(a), a.T, a.static) for a in args])
+    _jax_result(LinearAlgebra.dot, args, "jnp.vdot(" * join((a.code for a in factors), ", ") * ")")
 end
 # `sizehint!(x, n)` only reserves room: Julia returns `x` itself.
 function _jax_function_call(ctx::_JaxContext, ::typeof(sizehint!), args::Vector{_PyVal})
@@ -10920,7 +11200,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVa
         # Each argument is read for its entries and its stored length.
         args = [isempty(a.extent) ? a : _jax_bind!(ctx, :row, a) for a in args]
     end
-    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")" for a in args]
+    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")"
+                   for a in _jax_joined_integers(ctx, args)]
     joined = "jnp.concatenate([" * join(parts, ", ") * "])"
     isempty(padded) && return _jax_result(vcat, args, joined)
     counts = String[!isempty(a.extent) ? a.extent :
@@ -11371,7 +11652,7 @@ end
 # matrix of one row.
 function _jax_function_call(ctx::_JaxContext, ::typeof(hcat), args::Vector{_PyVal})
     any(a -> !isempty(a.extent), args) && return _jax_padded_hcat(ctx, args)
-    args = _jax_row_matrices(args)
+    args = _jax_joined_integers(ctx, _jax_row_matrices(args))
     _PyVal(_jax_hcat_code(ctx, args), Matrix{_jax_hcat_eltype(args)})
 end
 _jax_hcat_eltype(args) = promote_type((_jax_eltype(a.T) for a in args)...)
@@ -11413,7 +11694,7 @@ function _jax_padded_hcat(ctx::_JaxContext, args::Vector{_PyVal})
                 _PyVal("_rk_vcat_tail(" * a.code * ")", a.T, a.static, a.extent, a.limit, a.padded)
                 for a in args]
     end
-    args = _jax_row_matrices(args)
+    args = _jax_joined_integers(ctx, _jax_row_matrices(args))
     E = _jax_hcat_eltype(args)
     axes = map(args) do a
         isempty(a.extent) && return 0
@@ -11515,7 +11796,7 @@ end
 # length); otherwise the range is refused here rather than emitted as a
 # `jnp.arange` that JAX rejects when it traces the module.
 function _jax_call_positional(ctx::_JaxContext, ::Colon, args::Vector{_PyVal})
-    args = _jax_static_scalars!(ctx, args)
+    args = _vector(v -> _jax_range_end(ctx, v), _PyVal, _jax_static_scalars!(ctx, args))
     a, b = args[1], args[end]
     limited = !isempty(b.limit) && (length(args) == 2 || args[2].code == "1")
     unit = length(args) == 2 || args[2].code == "1"
@@ -11756,7 +12037,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_P
 end
 _jax_function_call(ctx::_JaxContext, ::typeof(cumsum), args::Vector{_PyVal}) =
     length(args) == 1 && _jax_rank(args[1].T) == 1 ?
-    _jax_result(cumsum, args, "jnp.cumsum(" * args[1].code * ")") :
+    _jax_result(cumsum, args, "jnp.cumsum(" * _jax_summed_integers(ctx, args[1]).code * ")") :
     _jax_error("this `cumsum` call", _jax_where(ctx))
 # `diff(x)` of a vector: the differences of neighbouring entries. A padded
 # row's differences are padded too, with one valid entry fewer (none for an
@@ -11795,14 +12076,47 @@ _jax_call_positional(ctx::_JaxContext, ::typeof(eltype), args::Vector{_PyVal}) =
     _jax_type_value(eltype(_jax_type_of(only(args))))
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeof), args::Vector{_PyVal}) =
     _jax_type_value(_jax_authored_type(only(args)))
+# A tuple and its fields can share one predicate. Reconstruct the type on
+# either side without enumerating combinations of independent fields.
+function _jax_isa_choice(x)
+    if x.origin isa _JaxRecordLayout && x.T isa Type && x.T <: Tuple
+        for field in x.origin.fields
+            choice = _jax_isa_choice(field)
+            choice === nothing || return choice
+        end
+    end
+    x.origin isa NamedTuple ? get(x.origin, :authored_choice, nothing) : nothing
+end
+function _jax_isa_type(x, code = nothing, take = true)
+    if x.origin isa _JaxRecordLayout && x.T isa Type && x.T <: Tuple && _jax_authored_has_types(x)
+        return Tuple{(_jax_isa_type(f, code, take) for f in x.origin.fields)...}
+    end
+    choice = _jax_isa_choice(x)
+    types = choice !== nothing && choice.code == code ? (take ? choice.yes : choice.no) : _jax_isa_types(x)
+    length(types) == 1 ? only(types) : Union{types...}
+end
+# An abstract annotation is an upper bound. Only disjoint types prove
+# false. Every possible source type must give the same answer to fold it.
+function _jax_isa_answer(@nospecialize(S), @nospecialize(T))
+    S isa Type && T isa Type || return nothing
+    S <: T && return true
+    typeintersect(S, T) === Union{} && return false
+    nothing
+end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyVal})
     x, target = args
-    S, T = _jax_authored_type(x), _jax_type_of_value(target)
-    if S isa Type && T isa Type
-        S <: T && return _jax_literal(true)
-        # An abstract annotation is an upper bound. Only disjoint types prove
-        # false; a partial overlap still needs a runtime type test.
-        typeintersect(S, T) === Union{} && return _jax_literal(false)
+    S, T = _jax_isa_type(x), _jax_type_of_value(target)
+    answer = _jax_isa_answer(S, T)
+    answer === nothing || return _jax_literal(answer)
+    choice = _jax_isa_choice(x)
+    if choice !== nothing
+        yes = _jax_isa_answer(_jax_isa_type(x, choice.code, true), T)
+        no = _jax_isa_answer(_jax_isa_type(x, choice.code, false), T)
+        if yes !== nothing && no !== nothing
+            yes == no && return _jax_literal(yes)
+            test = _PyVal(choice.code, Bool, choice.static)
+            return yes ? test : _jax_call(ctx, !, [test])
+        end
     end
     _jax_error("`isa` cannot be decided from the Julia argument type `", S,
                "` and target type `", T, "`", _jax_where(ctx))
@@ -12226,7 +12540,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     E = _jax_return_type(f, eltypes)
     T = R == 0 ? E : Array{E,R}
     if f isa _JaxRealDomainFunction && length(meta) == 1 && only(eltypes) <: Real && !any(referenced)
-        v = _jax_real_domain(ctx, f, only(meta))
+        v = _jax_real_domain(ctx, f, _jax_narrow_integer(only(eltypes)) ?
+            only(_jax_float_operands(ctx, f, _PyVal[only(meta)])) : only(meta))
         return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                       _jax_broadcast_padded(meta, R))
     end
@@ -12261,8 +12576,7 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
             _PyVal(_jax_power_code(ctx, padded...; broadcast), E)
         elseif f in (rem, mod) && length(padded) == 2
             broadcast = (T, _jax_extent(meta), _jax_broadcast_padded(meta, R))
-            _jax_integer_divisor!(ctx, f, padded...; broadcast)
-            _PyVal(_JAX_ELEMENTWISE[f] * "(" * _jax_args(padded) * ")", E)
+            _PyVal(_jax_remainder_code(ctx, f, padded...; broadcast), E)
         else
             _jax_scalar_or_elementwise(ctx, f, scalars)
         end
@@ -13855,7 +14169,10 @@ _jax_plain_function_result(v::_PyVal) = isempty(v.extent) && isempty(v.limit) &&
 function _jax_function_result(ctx, v)
     _jax_plain_function_result(v) && return v.code, v, nothing
     parts = String[]
-    pack(code) = isempty(code) ? "" : begin
+    # Multiple fields can share a predicate. They need the same name for
+    # it in the caller, including when testing the type of the whole tuple.
+    positions = Dict{String,String}()
+    pack(code) = isempty(code) ? "" : get!(positions, code) do
         push!(parts, code)
         "__rk_function_result__[" * string(length(parts) - 1) * "]"
     end
@@ -13884,12 +14201,30 @@ _jax_map_value(v::_PyVal, code) = _PyVal(code(v.code), v.T, v.static,
     code(v.extent), code(v.limit), v.padded, _jax_map_origin(v.origin, code),
     map(code, v.field_extents))
 _jax_map_origin(origin, code) = origin
+function _jax_map_choice(o::NamedTuple, code; prepared = false)
+    choice = get(o, :authored_choice, nothing)
+    choice === nothing && return o
+    mapped = merge(choice, (; code = code(choice.code), static = !prepared && choice.static))
+    merge(o, (; authored_choice = mapped))
+end
+_jax_map_origin(o::NamedTuple, code) = _jax_map_choice(o, code)
 _jax_map_origin(o::_JaxOrigin, code) =
     _JaxOrigin(o.key, o.position, code(o.offset), o.path, code(o.scale))
 _jax_map_origin(o::_JaxBetween, code) =
     _JaxBetween(_jax_map_value(o.lo, code), _jax_map_value(o.hi, code))
-_jax_map_origin(o::_JaxRecordLayout, code) = isempty(o.axis_extent) ? o :
-    _JaxRecordLayout(o.fields, code(o.axis_extent), o.padded_axes)
+function _jax_map_choice(o::_JaxRecordLayout, code; prepared = false)
+    fields = o.fields
+    if _any_of(_jax_authored_has_types, fields)
+        fields = _PyVal[_jax_authored_has_types(f) ? _jax_with_origin(f, _jax_map_choice(f.origin, code; prepared)) : f
+                        for f in fields]
+    end
+    fields === o.fields && return o
+    _JaxRecordLayout(fields, o.axis_extent, o.padded_axes)
+end
+function _jax_map_origin(o::_JaxRecordLayout, code)
+    result = _jax_map_choice(o, code)
+    isempty(o.axis_extent) ? result : _JaxRecordLayout(result.fields, code(o.axis_extent), o.padded_axes)
+end
 
 # A module-level function cannot close over a caller's branch/plate mask.
 # Pass that mask explicitly, then translate the body in its own guard scope.
@@ -14449,6 +14784,17 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getglobal), args::Vecto
         _jax_error("`getglobal` of a module not known while emitting", _jax_where(ctx))
     _jax_module_global(ctx, args[1].T.f, _jax_static_symbol(ctx, args[2]), getglobal)
 end
+# Equal promoted field types do not prove a computed index has just one
+# Julia type. The index can select a different predicate in each field.
+function _jax_indexed_types(value, x)
+    _jax_authored_has_types(x) && x.origin isa _JaxRecordLayout || return value
+    fields = x.origin.fields
+    types = _unique(t for f in fields for t in _jax_isa_types(f))
+    length(types) > 1 || return value
+    _jax_with_origin(value, (; authored_type_alternatives = Tuple(types), previous = value.origin,
+                              authored_direct_branch = false))
+end
+
 # A tuple element by a static index (lowered `getindex`/`getfield`, and
 # `first`/`last`), or an array's first or last element.
 function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
@@ -14463,7 +14809,7 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
         fields = T === nothing ? () : fieldtypes(T)
         if ctx.host !== nothing && !isempty(fields) && i.T isa Type && i.T <: Integer &&
            (allequal(fields) || i.origin isa _HostPlateIndex)
-            return _host_tuple_element(ctx, x, i, fields)
+            return _jax_indexed_types(_host_tuple_element(ctx, x, i, fields), x)
         end
         ctx.host === nothing && !isempty(fields) && first(fields) <: Number &&
             all(==(first(fields)), fields) && i.T isa Type && i.T <: Integer ||
@@ -14475,8 +14821,9 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
         # Keep its shape/provenance metadata for allocations and loops.
         length(fields) == 1 && return x.T isa _JaxAggregate ?
             only(x.T.fields) : _jax_record_field(x, 1)
-        return _PyVal("jnp.asarray(" * code * ", dtype=" * _jax_dtype(first(fields)) *
-                      ")[" * _jax_minus_one(i) * "]", first(fields))
+        value = _PyVal("jnp.asarray(" * code * ", dtype=" * _jax_dtype(first(fields)) *
+                       ")[" * _jax_minus_one(i) * "]", first(fields))
+        return _jax_indexed_types(value, x)
     end
     k = parse(Int, i.code)
     x.T isa _JaxAggregate && return x.T.fields[k]
@@ -15952,18 +16299,19 @@ function _jax_scan_plate_read(ctx, x, i)
         token = _jax_named_function(ctx, :scan_read; private = true)
         rows = ctx.scope.scan_rows
         checked = ctx.mod.layout === :chains && rows.padded && rows.direct_bounds === nothing
+        tested = _jax_tested_index(ctx, i).code
         if checked
             # A read that stays in its original step must still check the
             # logical row. Keep its lexical branch mask with its fallback.
             length_code = isempty(x.extent) ? _py_atom(_jax_mapped_array(x)) * ".shape[0]" : x.extent
-            valid = "((" * i.code * " >= 1) & (" * i.code * " <= " * length_code * "))"
+            valid = "((" * tested * " >= 1) & (" * tested * " <= " * length_code * "))"
             check = _jax_masked_check_expr(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside subject row"))
             _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
             entry = "_rk_row_entry(" * join((x.code, i.code, length_code), ", ") * ")"
             code = "(" * check * ", " * entry * ")[1]"
         end
         step_held = all(g -> _jax_scope_within(ctx.scope, first(g)), _JAX_GUARDS) ?
-            _jax_check_held(ctx, _PyVal(_jax_scan_index_valid(i.code, _jax_scan_table_limit(x)), Bool)) :
+            _jax_check_held(ctx, _PyVal(_jax_scan_index_valid(tested, _jax_scan_table_limit(x)), Bool)) :
             nothing
         push!(rows.reads, _JaxScanRowRead(token, x, i.code, guard, code, checked, step_held))
         # Keep its original evaluation site if the completed step has effects.
@@ -17378,7 +17726,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :row_positions, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound, :mask_positions, :rest_positions, :matrix_table) ||
+    bounds = filter(b -> b[2] ∉ (:branch_choice, :integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :row_positions, :sign_groups, :row_groups, :partition_rows, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound, :mask_positions, :rest_positions, :matrix_table) ||
                          b[1]::String in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
@@ -17824,6 +18172,9 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) :
             _jax_nested_records(T) ? _jax_element_layout(eltype(T)) :
             !host && keyed && _jax_listed_rows(T) ? _JaxListedRows() : nothing
+        if keyed && haskey(mod.helper_names, (:prepared_branch, key))
+            origin = mod.helper_names[(:prepared_branch, key)]
+        end
         scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, static, extent, "", fields, origin)
         # Callers may pass NumPy arrays; JAX indexes only its own arrays by a
         # traced index.
