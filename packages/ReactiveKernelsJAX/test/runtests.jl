@@ -49,6 +49,7 @@ const FILES = [
     "test_jax_shared.jl",
     "test_jax_ode_unloaded.jl",
     "test_jax_named_helpers.jl",
+    "test_jax_helper_dispatch.jl",
     "test_jax_changed_lengths.jl",
     "test_jax_static_callee.jl",
     "test_jax_specialfunctions.jl",
