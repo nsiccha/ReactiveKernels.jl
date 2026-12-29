@@ -393,10 +393,13 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
     columns = local_columns isa Tuple ? local_columns : (local_columns,)
     slots = Dict(g => j for (j, g) in enumerate(_ls_mixed_groups(fit)))
     slot = Int[slots[g] for g in index]
-    β, α = _ls_mixed_centre(fit)::_LSMixedCentre
+    # A pass has a `β` and an `α` of its own: a name that a local function reads and
+    # the loop assigns again has no known type.
+    centre = _ls_mixed_centre(fit)::_LSMixedCentre
     left = Vector{Float64}(undef, length(b))
     kept = true
     for pass in 0:_LS_REFINEMENTS
+        β, α = centre
         rss0, size2, e2, η2 = _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α)
         nearest() = _ls_mixed_nearest(fit, β)
         if _ls_centred(nearest, e2, η2, rss0)
@@ -427,8 +430,8 @@ function _ls_mixed_settled(fit, index, local_columns, X, b, scales, given)
         step.usable || break
         dβ, dα = _ls_mixed_centre(step)::_LSMixedCentre
         all(d -> all(isfinite, d), dβ) && all(d -> all(isfinite, d), dα) || break
-        β = map((x, d) -> _ls_dd_add(x..., d...), β, dβ)
-        α = map((x, d) -> _ls_dd_add(x..., d...), α, dα)
+        centre = (map((x, d) -> _ls_dd_add(x..., d...), β, dβ),
+                  map((x, d) -> _ls_dd_add(x..., d...), α, dα))
         kept = false
     end
     _ls_unusable_fit(typeof(fit), length(b))
