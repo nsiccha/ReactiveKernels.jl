@@ -29,6 +29,13 @@ linsolve(m, b) = all(isfinite, m) && LinearAlgebra.det(m) != 0 ? m \ b :
     error("linsolve requires a nonsingular matrix")
 record(; fields...) = (; fields...)
 cat(xs...) = vcat(xs...)
+function scatter(values, n, positions)
+    result = zeros(eltype(values), n)
+    for (i, v) in zip(positions, values)
+        result[i] += v
+    end
+    result
+end
 scan(f, init, xs) = columns(accumulate((s, x) -> next_state(s, f(s, x)), xs; init))
 scan(f, init, xs, data) = columns(accumulate((s, x) -> next_state(s, f(s, x, data)), xs; init))
 # Every state has the fields and the array sizes of the first one.
@@ -43,7 +50,7 @@ standard_module(name, version) = (name, version) == ("special-functions", "0.1")
     (; SpecialFunctions.erf, SpecialFunctions.erfc, SpecialFunctions.erfcx) : error(name)
 const NAMES = (:inf, :divide, :div, :loggamma, :logsumexp, :lall, :lany, :lengthof, :indicesof, :sizeof,
     :splitblocks, :joinblocks, :colstack, :rowstack, :diag, :lower_cholesky, :linsolve, :record,
-    :cat, :scan, :atan2, :invlogit, :standard_module)
+    :cat, :scan, :scatter, :atan2, :invlogit, :standard_module)
 end
 
 evaluate(src, d) = target(src)(d)

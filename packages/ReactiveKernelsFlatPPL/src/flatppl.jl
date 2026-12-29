@@ -661,6 +661,11 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
        !(only(args) isa Union{BlockColumn,CellPositions}) && is_cell_vector(only(args))
         return cell_positions(ctx, cell_layout(ctx, only(args)), 1, Base.OneTo{Int})
     end
+    if ctx.columns && ctx.row_scans && !broadcast && f in (getindex, RK._readonly_gather) &&
+       length(args) == 2 && is_real_cell_vector(args[1]) &&
+       (args[2] isa CellPositions || scalar_index(args[2]) && literal(args[2]))
+        return read_index(ctx, args...)
+    end
     ctx.columns && (reads_as_array(f, args, broadcast) || any(x -> x isa CellPositions, args)) && throw(NeedsWholeCell())
     broadcast && dots_vectors(f, args) && return dotted_cells!(ctx, f, args)
     if !broadcast && length(args) == 1
@@ -852,6 +857,8 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
         # Each cell has a range of its own, such as 2:length(x) for its vector x.
         if ctx.columns && any(x -> x.mapped, args)
             range = cell_range!(ctx, args...)
+            range === nothing || return range
+            range = counted_range(ctx, args...)
             range === nothing || return range
             ctx.positions[] = true
             unsupported(CELL_RANGE)
@@ -2243,20 +2250,23 @@ function recipe!(ctx, @nospecialize(r), @nospecialize(args))
         # just like a kernel called outside the plate.
         body = expressible(RK.plate_body(r))
         scans = any(reads_whole_cell, body.recipes)
-        if any(x -> x isa Series, args) || scans && !any(x -> x isa Term && x.element === Vector{Float64}, args)
+        if any(x -> x isa Series, args) || scans && !any(x -> x isa CellValues ||
+                x isa Term && x.element === Vector{Float64}, args) &&
+                !any(j -> args[j] isa Term && haskey(ctx.indices, args[j]), shared)
             return scan_plate!(ctx, body, args, shared)
         end
         # Most cells are one expression over the columns of all cells. A cell that
         # needs its values as one array becomes a function of them instead.
         saved = saved_state(ctx)
-        positions = Ref(false)
+        positions, counted = Ref(false), Ref(false)
         reason = try
-            inner = merge(ctx, (; columns=true, positions, row_scans=scans))
+            inner = merge(ctx, (; columns=true, positions, counted, row_scans=scans))
             return column_plate!(inner, r, args, shared, body)
         catch e
             # A range such as 1:length(v) differs in length between the cells. If the
             # columns cannot express its use, a function can for cells of one length.
             e isa NeedsWholeCell || is_refusal(e) && (scans || positions[]) || rethrow()
+            counted[] && is_refusal(e) && rethrow()
             restore!(ctx, saved)
             e
         end
@@ -2452,6 +2462,8 @@ Base.@kwdef struct Context
     columns::Bool = false
     # There, whether a cell's range of positions stopped that.
     positions::Union{Nothing,Base.RefValue{Bool}} = nothing
+    # A counted recurrence needs to keep the cell boundaries in the plate.
+    counted::Union{Nothing,Base.RefValue{Bool}} = nothing
     # Where the text is written: in a cell of a plate, in a scan's step, in a history scan
     # (`history_scan!`) or in its step (`history_step!`).
     cell::Union{Nothing,PlateCell{Context}} = nothing
@@ -2619,6 +2631,10 @@ A plate can run a scan per cell with scalar seeds and a common nonempty
 step axis. A later plate can read each cell's trajectory. When the result
 is a vector of real paths, FlatPPL concatenates them in cell order.
 Shared scalar and vector captures stay available to each step.
+For a real scalar carry returned at each step, a plate over the cells
+in order can use `2:counts[i]` with a bound integer vector. Load the
+counts as data. Each cell starts with its own seed and may take zero
+steps. Emit again for changed counts to check each cell's reads.
 A standalone scan with `history=past` accepts a nonempty `Float64` vector
 prefix, a scalar carry and one real output. Use a one-based step index
 and a lag within the prefix, or sum weighted lags over available outputs.
@@ -2671,7 +2687,8 @@ with `translate_call` is refused in an arm, unless the package also
 defines `ReactiveKernelsFlatPPL.valid_in_arm(ctx, ::typeof(f)) = true`. The
 translation then receives 1 for every number where the arm is not selected, so
 its value and its derivatives must be finite there. The parameter check above
-and `logsumexp` are declared so. An empty scan is refused anywhere.
+and `logsumexp` are declared so. Scans other than the counted cell
+scans above require a nonempty sequence.
 The caller supplies data, distributions and queries.
 """
 flatppl_source
