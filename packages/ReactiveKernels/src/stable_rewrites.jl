@@ -1719,10 +1719,11 @@ end
 # Of a square matrix `x`, `y ./ exp(x)` reads the entries of the matrix exponential,
 # which no entry of `x` gives: the division stays as written. In a dotted call
 # these two helpers stand only for a division by an undotted `f(x)`, alone or in
-# a unit product.
-@inline _native_broadcasted(helper::typeof(_rk_div_by_half_of), y, f::_RwFn, x, half) =
+# a unit product, whose shared part is one `_RwFn`. In `Y ./ exp.(u)` with one scale
+# per row that part is an array (`_nonalloc_spread_operands!`), and `f` is dotted.
+@inline _native_broadcasted(helper::typeof(_rk_div_by_half_of), y, f::_RwFn, x, half::_RwFn) =
     x isa Number ? Base.broadcasted(helper, y, f, x, half) : _native_broadcasted(/, y, f[](x))
-@inline _native_broadcasted(helper::typeof(_rk_div_by_unit_half_of), y, c, f::_RwFn, x, half) =
+@inline _native_broadcasted(helper::typeof(_rk_div_by_unit_half_of), y, c, f::_RwFn, x, half::_RwFn) =
     x isa Number ? Base.broadcasted(helper, y, c, f, x, half) :
         _native_broadcasted(/, y, something(half[], _rw_unit_left)(c, f[](x)))
 @inline _rw_shared_operand(x) = x
