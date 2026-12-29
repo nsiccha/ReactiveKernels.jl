@@ -3756,7 +3756,7 @@ _jax_number_element(ctx::_JaxContext, @nospecialize(E)) =
 # a padded vector masks its padding as a filter does. An array of numbers or
 # records with several axes has one map per axis. Returns the values, their
 # masks and the number of elements of a padded vector.
-function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condition, hint)
+function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condition, hint, ready)
     xs = _jax_stored_entries(ctx, _jax_expr(ctx, iter))
     # Dense rows (`_jax_dense_rows`) map one array per element.
     rows = _jax_dense_rows(ctx, xs)
@@ -3772,6 +3772,7 @@ function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condi
         _jax_error("a generator over a `", xs.T, "`", _jax_where(ctx))
     # An empty collection maps no element (`_jax_nonempty`).
     xs = _jax_bind!(ctx, :collection, xs)
+    ready()
     params_code, args_code = String[], String[]
     element = _jax_mapped_element!(ctx, params_code, args_code, var, xs, with_lengths)
     # A padded vector can have storage and no entry. Then no element is part of the value.
@@ -3821,10 +3822,8 @@ function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condi
     _jax_generated(values, E, rank), masks, axis
 end
 
-function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :element; reduction = nothing)
-    # The elements are computed at once: a write to what is around them would
-    # be lost.
-    _jax_lambda_check_writes!(ctx, gen, gen, Set{Symbol}())
+function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :element; reduction = nothing,
+                               before_body = nothing)
     body = gen.args[1]
     specs = Any[gen.args[2:end]...]
     condition = nothing
@@ -3834,16 +3833,25 @@ function _jax_generator_values(ctx::_JaxContext, gen::Expr, hint::Symbol = :elem
     end
     !isempty(specs) && all(s -> s isa Expr && s.head === :(=) && length(s.args) == 2, specs) ||
         _jax_error("the generator `", gen, "` has no JAX translation", _jax_where(ctx))
+    function ready()
+        before_body === nothing || before_body()
+        # Only the predicate and element run in parallel. The iterators
+        # have already run once in the surrounding scope.
+        bound = Set{Symbol}()
+        _each(s -> _jax_binder_names!(bound, s.args[1]), specs)
+        condition === nothing || _jax_lambda_check_writes!(ctx, condition, gen, bound)
+        _jax_lambda_check_writes!(ctx, body, gen, bound)
+    end
     if length(specs) == 1
         target, iter = only(specs).args
         target isa Symbol && !_jax_is_range_form(ctx, iter) && !_jax_loop_iterator(ctx, iter) &&
-            return _jax_collection_values(ctx, body, target, iter, condition, hint)
+            return _jax_collection_values(ctx, body, target, iter, condition, hint, ready)
     end
     # A reduction consumes the whole range, except for short-circuiting
     # any/all. With a filter, only the predicate must run at every position.
     required = reduction in (sum, prod, maximum, minimum) ?
         (condition === nothing ? body : condition) : nothing
-    _jax_product_values(ctx, body, specs, condition, hint, required)
+    _jax_product_values(ctx, body, specs, condition, hint, required, ready)
 end
 # A generator over one or more iterators (`[f(i, j) for i in a, j in b]`): every
 # iterator's indices, from the first iterator to the last, then the element
@@ -3851,18 +3859,21 @@ end
 # before any element, outside the others' targets. A range is read as a
 # range; any other iterator (a vector, `enumerate`, `zip`, a destructured
 # element) is its positions, as one iterator's generator reads it.
-function _jax_product_values(ctx::_JaxContext, body, specs::Vector{Any}, condition, hint, required,
+function _jax_product_values(ctx::_JaxContext, body, specs::Vector{Any}, condition, hint, required, ready,
                              vars::Vector{Any} = Any[], ranges::Vector{Tuple{_PyVal,_PyVal}} =
                              Tuple{_PyVal,_PyVal}[])
     k = length(vars) + 1
-    k > length(specs) && return _jax_indexed_values(ctx, body, vars, condition, hint, ranges, required)
+    if k > length(specs)
+        ready()
+        return _jax_indexed_values(ctx, body, vars, condition, hint, ranges, required)
+    end
     target, iter = specs[k].args
     if target isa Symbol && _jax_is_range_form(ctx, iter)
-        return _jax_product_values(ctx, body, specs, condition, hint, required, Any[vars..., target],
+        return _jax_product_values(ctx, body, specs, condition, hint, required, ready, Any[vars..., target],
                                    [ranges..., _jax_range_ends(ctx, iter)])
     end
     _jax_with_loop_element(ctx, specs[k]) do var, n
-        _jax_product_values(ctx, body, specs, condition, hint, required, Any[vars..., var],
+        _jax_product_values(ctx, body, specs, condition, hint, required, ready, Any[vars..., var],
                             [ranges..., (_jax_literal(1), n)])
     end
 end
@@ -4094,18 +4105,37 @@ function _jax_generator_nonempty!(ctx::_JaxContext, values::_PyVal, masks, count
     end
     nothing
 end
-function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
-    ctx.host === nothing || return _host_generator_reduce(ctx, f, gen, kwargs)
-    values, masks, count = _jax_generator_values(ctx, gen; reduction = f)
-    if f in (sum, prod, maximum, minimum) && !any(kw -> first(kw) === :init, kwargs)
+function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs, arguments)
+    # Constructing the generator evaluates its iterators. Its predicate and
+    # body read their captures only once both arguments have been evaluated.
+    initial = Ref{Union{Nothing,_PyVal}}(nothing)
+    function start!()
+        initial[] = _jax_bind!(ctx, :initial, _jax_expr(ctx, last(only(kwargs))))
+    end
+    before_body = nothing
+    if !isempty(kwargs)
+        length(kwargs) == 1 && first(only(kwargs)) === :init && f in (sum, prod, maximum, minimum) ||
+            _jax_error("the keywords `", first.(kwargs), "` of `", f, "` over a generator", _jax_where(ctx))
+        if first(Emission.call_order(arguments)) == 2
+            start!()
+        else
+            before_body = start!
+        end
+    end
+    if ctx.host !== nothing
+        element, clauses, E, _ = _host_generator(ctx, gen; before_body, capture = !isempty(kwargs))
+        return _host_generator_reduce(ctx, f, element, clauses, E, initial[])
+    end
+    values, masks, count = _jax_generator_values(ctx, gen; reduction = f, before_body)
+    init = initial[]
+    if f in (sum, prod, maximum, minimum) && init === nothing
         values = _jax_bind!(ctx, :values, values)
         _jax_generator_nonempty!(ctx, values, masks, count)
     end
     reduce, neutral = _JAX_GENERATOR_REDUCTIONS[f]
     E = eltype(values.T)
     _jax_number_element(ctx, E)
-    if f in (maximum, minimum) && length(kwargs) == 1 && first(only(kwargs)) === :init
-        init = _jax_expr(ctx, last(only(kwargs)))
+    if f in (maximum, minimum) && init !== nothing
         return _jax_generator_extremum(ctx, f, values.code, masks, E, init)
     end
     if !isempty(masks)
@@ -4117,10 +4147,7 @@ function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
         "jnp.where(" * _jax_generator_mask(masks) * ", " * values.code * ", " * neutral * ")"
     R = f in (any, all) ? Bool : _jax_reduced_type(f, E)
     result = _PyVal(reduce * "(" * operand * ")", R)
-    for (k, v) in kwargs
-        k === :init && f in (sum, prod) ||
-            _jax_error("the keyword `", k, "` of `", f, "` over a generator", _jax_where(ctx))
-        init = _jax_expr(ctx, v)
+    if init !== nothing
         # As `sum(x; init)` of an array (`_jax_entries_beside_init`).
         _jax_check_generator_init(ctx, init, E)
         _jax_float_type() === Float64 && init.T === Float64 && _jax_is_single(result) &&
@@ -7409,7 +7436,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex, tracked = 0)
     # A reduction over a generator, `sum(f(i) for i in r; init = x)`.
     if length(positional) == 1 && positional[1] isa Expr && positional[1].head === :generator &&
        haskey(_JAX_GENERATOR_REDUCTIONS, f)
-        return _jax_generator_reduce(ctx, f, positional[1], kwargs)
+        return _jax_generator_reduce(ctx, f, positional[1], kwargs, args)
     end
     # `collect(f(x) for x in xs)` is Julia's comprehension `[f(x) for x in xs]`
     # (the host's is in `_host_call`).
