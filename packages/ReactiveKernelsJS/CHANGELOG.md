@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.12
+
+- `log1p.(-(1 ./ (1 .+ exp.(x))))` of a vector keeps its digits in a module as it does in the kernel, since
+  ReactiveKernels 0.2.441: for `x = [-40.0]` it is -40.0 and was `-Inf`. This version needs that one.
+
 ## 0.1.11
 
 - Regenerate JavaScript for kernels that unpack a helper's named tuple

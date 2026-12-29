@@ -556,10 +556,9 @@ struct _RwContext
     program::Any                # the whole body's assignment and read counts and its
                                 # `local` declarations, before rewriting; those that
                                 # can round their value (`rounding`), the names
-                                # defined as such a local so far (`rounded`),
+                                # defined as such a local so far (`rounded`), and
                                 # whether the program asks for matrices, or the types
-                                # of its names (`asks`), and whether it runs itself or
-                                # a backend reads it (`runs`)
+                                # of its names (`asks`)
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
@@ -1432,14 +1431,14 @@ function _rw_emit_sigmoid(ctx::_RwContext, outer::_RwView, helper::Symbol, (f, c
 end
 
 # The exponent `u` of a dotted logistic behind an undotted minus, `-(1 ./ (1 .+ exp.(-u)))`,
-# or `nothing` for a tuple, which has no minus. Where the types of the program's names do
-# not rule a tuple out, a program that runs asks then, and throws as Julia does. One that
-# a backend reads has the call as written: JavaScript cannot translate the question.
+# or `nothing` for a tuple, which has no minus. Nothing asks where the types of the program's
+# names rule a tuple out. Otherwise a native program asks when it runs, and throws as Julia
+# does; C++ and JAX have the call as written.
 function _rw_undotted_minus(ctx::_RwContext, u)
     asks = ctx.program.asks
     T = asks isa _RwTypes ? _rw_type(u, asks) : nothing
     T !== nothing && typeintersect(T, _RwNoMinus) === Union{} && return u
-    ctx.program.runs && return Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
+    ctx.parts && return Expr(:call, GlobalRef(@__MODULE__, :_rw_negatable), _rw_fresh(ctx, u))
     asks isa _RwTypes ? nothing : u
 end
 const _RwNoMinus = Union{Tuple,Broadcast.Broadcasted{<:Broadcast.Style{Tuple}}}
@@ -2723,8 +2722,7 @@ _rw_first_cell_program(x, ::_RwContext) = x
 function _rw_first_cell_program(program::_PlateProgram, ctx::_RwContext)
     # Its parameters are its own, so no type is known.
     asks = ctx.program.asks isa Bool ? ctx.program.asks : Dict{Symbol,Any}()
-    ast = _stable_rewrites(program.ast, ctx.recipes; ctx.hoisted, ctx.parts, asks, ctx.program.runs,
-                           ctx.vectorize_cells)
+    ast = _stable_rewrites(program.ast, ctx.recipes; ctx.hoisted, ctx.parts, asks, ctx.vectorize_cells)
     ast === program.ast ? program : _PlateProgram(ast, program.axes, program.always_inline)
 end
 
@@ -3223,7 +3221,7 @@ end
 # --- the pass -------------------------------------------------------------------
 
 """
-    _stable_rewrites(ast::Expr, recipes::Tuple[, definitions]; hoisted = false, parts = true, asks = parts, runs = parts) -> Expr
+    _stable_rewrites(ast::Expr, recipes::Tuple[, definitions]; hoisted = false, parts = true, asks = parts) -> Expr
 
 The generated function `ast` with its numerically fragile compositions in their
 stable forms (the file header). `recipes` holds what each position of the
@@ -3243,13 +3241,12 @@ of `A` when it runs. For a source-reading backend, `asks` holds the types of the
 parameters that are known, and the program relies on no method that the backend
 replaces by its own. With `asks = false` every undotted `f(x)`
 in a dotted call has to be of a number (the gradient package gives no definition
-where it is not). With `runs = false` a backend reads the program instead of running it, and
-finds no question about a tuple in it. Returns `ast` itself when nothing applies.
+where it is not). Returns `ast` itself when nothing applies.
 """
 Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recipes::Tuple),
                           definitions::Dict{Symbol,Any} = Dict{Symbol,Any}();
                           hoisted::Bool = false, parts::Bool = true, asks::Union{Bool,Dict{Symbol,Any}} = parts,
-                          runs::Bool = parts, vectorize_cells::Bool = false)
+                          vectorize_cells::Bool = false)
     ast.head in (:function, :->) && length(ast.args) == 2 &&
         ast.args[1] isa Expr && ast.args[1].head === :tuple || return ast
     scope = _RwScope()
@@ -3271,7 +3268,7 @@ Base.@nospecializeinfer function _stable_rewrites(ast::Expr, @nospecialize(recip
         asks = _RwTypes(ast.args[2], inputs)
     end
     program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
-               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks, runs)
+               declared, rounding = _rw_rounding_types(declared), rounded = Set{Symbol}(), asks)
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     for (name, value) in definitions

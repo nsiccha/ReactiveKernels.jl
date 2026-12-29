@@ -36,7 +36,8 @@ are recorded in the git history only.
   Where the program reads only the logarithms of a named `p = 1 ./ (1 .+ exp.(x))` of an array of built-in floats or
   integers, a native program does not compute `p`. It still throws for arrays whose lengths do not match.
   **Update ReactiveKernelsDerivatives with it:** beside this version an earlier one stops `gradient_kernel` with a
-  `GradientError` for a kernel that has this form.
+  `GradientError` for a kernel that has this form. **Update ReactiveKernelsJS too:** an earlier one refuses
+  `log1p.(-(1 ./ (1 .+ exp.(u))))` where it cannot tell before the run what `u` is, as after `u, v = f(x)`.
 - `log.(1 ./ (1 + exp(-A)))` with a matrix `A` throws an error, as Julia does, where a number is added to a matrix.
   It gave numbers before.
 
