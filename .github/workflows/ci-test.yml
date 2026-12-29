@@ -1,0 +1,138 @@
+# Tests one commit on GitHub, with another beside it if asked. What runs is in .github/ci-test/request.toml, and .github/ci-test/README.md says how to ask.
+# `kb-ci-test all` starts it: the KB pushes the commit to a `ci/` branch.
+name: Test a commit
+on:
+  push:
+    branches: ['ci/**']
+permissions:
+  contents: read
+  actions: write       # let julia-actions/cache evict its own caches
+env:
+  # GitHub hands out many CPU models, and Julia rejects compiled packages built for another one.
+  JULIA_CPU_TARGET: 'haswell,-rdrnd'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  request:
+    name: read the request
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      change: ${{ steps.plan.outputs.change }}
+      main: ${{ steps.plan.outputs.main }}
+      packages: ${{ steps.plan.outputs.packages }}
+      environments: ${{ steps.plan.outputs.environments }}
+      tests: ${{ steps.plan.outputs.tests }}
+      compare: ${{ steps.plan.outputs.compare }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        run: python3 -B .github/ci-test/plan.py --fetch
+
+  # Resolves and compiles everything once. The other jobs get the checkouts and the environment from the artifact and the compiled packages from the cache.
+  environment:
+    name: compile the packages, Julia ${{ matrix.julia }}
+    needs: request
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.request.outputs.environments) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.request.outputs.change }}
+          path: change
+      - uses: actions/checkout@v7
+        if: needs.request.outputs.main
+        with:
+          ref: ${{ needs.request.outputs.main }}
+          path: main
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.julia }}
+      - uses: julia-actions/cache@v3
+        with:
+          cache-name: ${{ matrix.cache }}
+          include-matrix: false
+      - name: Resolve one environment
+        env:
+          PACKAGES: ${{ needs.request.outputs.packages }}
+          MAIN: ${{ needs.request.outputs.main && 'main' || '' }}
+        run: |
+          julia --startup-file=no .github/ci-test/environment.jl env change "$MAIN" $PACKAGES
+          python3 -B .github/ci-test/file_times.py change $MAIN env/change/.rk-deps
+      # --check-bounds=yes, as the tests run: Julia keeps separate compiled packages for each setting of that flag.
+      - name: Compile it
+        run: |
+          for side in change main; do
+            [ -d env/$side ] && julia --startup-file=no --check-bounds=yes --project=env/$side -e 'using Pkg; Pkg.precompile()'
+          done; true
+      - run: tar --zstd -cf environment.tar.zst $(ls -d change main env 2>/dev/null)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: environment-${{ matrix.julia }}
+          path: environment.tar.zst
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+
+  test:
+    name: ${{ matrix.name }}
+    needs: [request, environment]
+    # A Julia version whose packages do not compile leaves the others to run.
+    if: ${{ !cancelled() && needs.request.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.request.outputs.tests) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: environment-${{ matrix.julia }}
+      - run: tar --zstd -xf environment.tar.zst && rm environment.tar.zst
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.julia }}
+      - uses: julia-actions/cache@v3
+        with:
+          # The entry that the first job of this run saved.
+          cache-name: ${{ matrix.cache }}
+          include-matrix: false
+      - uses: actions/setup-python@v7
+        if: matrix.jax
+        with:
+          python-version: '3.14'
+      - name: JAX
+        if: matrix.jax
+        run: bash .github/ci-test/jax.sh
+      - name: Boost's headers, which emitted C++ includes for special functions
+        run: sudo apt-get update --quiet && sudo apt-get install --yes --quiet libboost-dev
+      - name: Everything is compiled already
+        run: |
+          for side in change main; do
+            [ -d env/$side ] && julia --startup-file=no --check-bounds=yes --project=env/$side -e 'using Pkg; print("COMPILED HERE, '$side': "); Pkg.precompile()'
+          done; true
+      - name: The step of the request
+        if: matrix.extra >= 0
+        env:
+          PLAN: ${{ toJSON(matrix) }}
+        run: python3 -B .github/ci-test/run.py --extra
+      - name: The files
+        if: matrix.extra < 0
+        env:
+          PLAN: ${{ toJSON(matrix) }}
+          COMPARE: ${{ needs.request.outputs.compare }}
+        run: python3 -B .github/ci-test/run.py
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && matrix.extra < 0 }}
+        with:
+          name: logs-${{ matrix.id }}
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/change/
+            ${{ runner.temp }}/main/
