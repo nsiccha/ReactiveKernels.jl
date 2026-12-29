@@ -7150,7 +7150,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex, tracked = 0)
        positional[1] isa Expr && positional[1].head === :generator
         values = _jax_device_comprehension(ctx, positional[1], _jax_element_hint(ctx, ex); stacked = f === stack)
         return f === collect ? values :
-            _jax_call(ctx, stack, [values], Pair{Symbol,_PyVal}[k => _jax_expr(ctx, v) for (k, v) in kwargs])
+            _jax_any_call(ctx, stack, [values], Pair{Symbol,_PyVal}[k => _jax_expr(ctx, v) for (k, v) in kwargs])
     end
     # Indexing spelled as a call reads its index expressions as indexing does.
     if _jax_is_indexing(f) && length(positional) >= 2 && isempty(kwargs)
@@ -7608,7 +7608,8 @@ end
 Base.@nospecializeinfer _jax_call(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal}) = _jax_any_call(ctx, f, args, Pair{Symbol,_PyVal}[])
 # A call of an `f` that inference cannot know. An extension gives its function a
 # method here (`quantile` with keywords), and a call that inference matched
-# with that method would drop the compiled code of every caller.
+# with that method would drop the compiled code of every caller. So would a call
+# of a known `f`: `_jax_call` is compiled once for all of them.
 Base.@nospecializeinfer _jax_any_call(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal}, kw) =
     _runtime_call(_jax_call, ctx, f, args, kw)
 
@@ -16727,24 +16728,28 @@ jax_source
 # `constants`, `functions` and `function_docs` have the same type for every
 # program, so the printer is compiled once.
 Base.@nospecializeinfer function _jax_entries(@nospecialize(given))
-    given isa NamedTuple ||
-        return Pair{Symbol,Any}[Pair{Symbol,Any}(Symbol(first(entry)), last(entry)) for entry in pairs(given)]
+    given isa NamedTuple || return _jax_named_entries(pairs(given))
     Pair{Symbol,Any}[Pair{Symbol,Any}(fieldname(typeof(given), i), getfield(given, i)) for i in 1:nfields(given)]
 end
+# The `name => value` pairs of a collection whose type inference cannot know: a
+# comprehension over one calls `similar`, which other packages extend.
+Base.@nospecializeinfer _jax_named_entries(@nospecialize(entries)) =
+    _vector(entry -> Pair{Symbol,Any}(Symbol(first(entry)), last(entry)), Pair{Symbol,Any}, _items(entries))
 const _JaxGivenTypes = Union{Nothing,Dict{Symbol,Any},Vector{Any}}
 _jax_given_types(@nospecialize(types)) = types === nothing ? nothing :
-    types isa NamedTuple ? Dict{Symbol,Any}(_jax_entries(types)) : Any[T for T in types]
+    types isa NamedTuple ? Dict{Symbol,Any}(_jax_entries(types)) : _items(types)
 # The data values by name, or the names alone.
 const _JaxGivenData = Union{Nothing,Dict{Symbol,Any},Vector{Symbol}}
 function _jax_given_data(@nospecialize(data))
     data === nothing && return nothing
     data isa NamedTuple && return Dict{Symbol,Any}(_jax_entries(data))
-    data isa Tuple && all(d -> d isa Symbol, data) && return Symbol[d for d in data]
+    data isa Tuple && all(d -> d isa Symbol, data) && return _vector(Symbol, _items(data))
     throw(ArgumentError("jax_source: `data` is a tuple of HAVE names or a NamedTuple " *
                         "of their values"))
 end
 _jax_data_names(data::Dict{Symbol,Any}) = keys(data)
 _jax_data_names(data::Vector{Symbol}) = data
+const _JaxGivenDefinitions = Union{Nothing,Vector{Pair{Symbol,Any}}}
 
 # One `jax_source` call. The fields that keep what the caller gave are `Any`.
 struct _JaxRequest
@@ -16757,7 +16762,7 @@ struct _JaxRequest
     data::_JaxGivenData
     constants::Vector{Pair{Symbol,Any}}
     function_docs::Dict{Symbol,Any}
-    definitions::Union{Nothing,Vector{Pair{Symbol,Any}}}
+    definitions::_JaxGivenDefinitions
     definitions_module::Module
     keep::Vector{Symbol}
     docstring::String
@@ -16786,10 +16791,9 @@ Base.@nospecializeinfer function _jax_request(@nospecialize(program), @nospecial
         @nospecialize(plate_layout), @nospecialize(static))
     _JaxRequest(program, have, want, functions, name, _jax_given_types(types), _jax_given_data(data),
         _jax_entries(constants), Dict{Symbol,Any}(_jax_entries(function_docs)),
-        definitions === nothing ? nothing :
-            Pair{Symbol,Any}[Pair{Symbol,Any}(Symbol(first(d)), last(d)) for d in definitions],
-        definitions_module, Symbol[name for name in keep], _jax_module_docstring(doc, module_docstring),
-        source_regions, Symbol[Symbol(fname) for fname in rejecting],
+        definitions === nothing ? nothing : _jax_named_entries(definitions),
+        definitions_module, _vector(Symbol, _items(keep)), _jax_module_docstring(doc, module_docstring),
+        source_regions, _vector(Symbol, Symbol, _items(rejecting)),
         float_type, runtime_checks, plate_layout, static)
 end
 
@@ -16961,8 +16965,8 @@ end
 # names data-only values `prepare_data` also returns (the functions take them
 # too), for a caller that reads them.
 Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types), constants, docstring::String;
-                            @nospecialize(data = nothing),
-                            @nospecialize(definitions = nothing), definitions_module::Module = Main,
+                            data::_JaxGivenData = nothing,
+                            definitions::_JaxGivenDefinitions = nothing, definitions_module::Module = Main,
                             keep = Symbol[], function_docs = Dict{Symbol,Any}(),
                             source_regions = _JaxSourceRegion[], rejecting = Symbol[], layout = _jax_plate_layout())
     if data === nothing
@@ -17021,7 +17025,7 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
     while true
         try
             return _jax_module_text(plans, types, constants, docstring,
-                                    (data, excluded, defs, untranslated, keep, reasons,
+                                    _JaxPreparation(data, excluded, defs, untranslated, keep, reasons,
                                      promoted, cells, cell_reasons, definitions_module, host_constants);
                                     function_docs, source_regions, rejecting, layout, static_scalars)
         catch e
@@ -17229,8 +17233,24 @@ struct _JaxStaticScalars <: Exception
     keys::Set{String}
     error::Any
 end
+# What a module with data makes its `prepare_data` of (`_jax_module_source`). Its fields
+# have types because a name read from a collection of unknown type, and looked up among
+# Symbols, is compared by a method of `isequal` that other packages extend.
+struct _JaxPreparation
+    data::Union{Dict{Symbol,Any},Vector{Symbol}}
+    excluded::Set{Int}
+    defs::_JaxGivenDefinitions
+    untranslated::Dict{Symbol,JAXEmissionError}
+    keep::Vector{Symbol}
+    reasons::Dict{Int,JAXEmissionError}
+    promoted::Set{Int}
+    cells::Dict{Int,Set{Int}}
+    cell_reasons::Dict{Tuple{Int,Int},JAXEmissionError}
+    definitions_module::Module
+    host_constants::Set{Int}
+end
 Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), constants, docstring::String,
-                          @nospecialize(prepare);
+                          prepare::Union{Nothing,_JaxPreparation};
                           function_docs = Dict{Symbol,Any}(), source_regions = _JaxSourceRegion[],
                           rejecting = Symbol[], layout = :default, static_scalars = Set{String}(),
                           common_columns = nothing)
@@ -17268,7 +17288,7 @@ function _jax_static_scalars_needed(mod::_JaxModule, e)
     nothing
 end
 Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nospecialize(types), constants,
-                           docstring::String, @nospecialize(prepare);
+                           docstring::String, prepare::Union{Nothing,_JaxPreparation};
                            function_docs, source_regions, rejecting, layout)
     append!(mod.regions, source_regions)
     union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"), _JAX_PROCESS_SHARED_NAMES,
@@ -17285,8 +17305,8 @@ Base.@nospecializeinfer function _jax_module_text!(mod::_JaxModule, plans, @nosp
         end
         _jax_functions!(mod, bodies, functions, plans, types; function_docs, rejecting)
     else
-        data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons,
-            mod.definitions_module, host_constants = prepare
+        (; data, excluded, defs, untranslated, keep, reasons, promoted, cells, cell_reasons, host_constants) = prepare
+        mod.definitions_module = prepare.definitions_module
         merge!(mod.host_reasons, reasons)
         merge!(mod.cell_reasons, cell_reasons)
         defs === nothing || union!(mod.host_definitions, (first(d) for d in defs))
@@ -17367,8 +17387,8 @@ const _jax_symbols_read! = Emission.symbols_read!
 # constants `INPUTS` (the functions' parameters) and `PREPARED` (each
 # prepared input's dtype, rank and raggedness).
 Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans,
-                                  @nospecialize(types), @nospecialize(data),
-                                  excluded, @nospecialize(defs = nothing),
+                                  @nospecialize(types), data::Union{Dict{Symbol,Any},Vector{Symbol}},
+                                  excluded, defs::_JaxGivenDefinitions = nothing,
                                   untranslated = Dict{Symbol,JAXEmissionError}(); keep = Symbol[],
                                   function_docs = Dict{Symbol,Any}(), promoted = Set{Int}(),
                                   cells = Dict{Int,Set{Int}}(), rejecting = Symbol[], host_constants = Set{Int}())
