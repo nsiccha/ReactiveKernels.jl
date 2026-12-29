@@ -360,8 +360,18 @@ end
                    (Float32.(beta), sigma), ([1, 2], sigma), ([Inf, 1.0], sigma))
         expected = literal(v, s)
         X.products[] = 0
-        @test isequal(k(v, s), expected)
+        actual = k(v, s)
         @test X.products[] == 1
+        if eltype(v) in (Float32, Int)
+            # The two fallback loops can add the 40 negative terms in different
+            # orders. Compare each to a high-precision sum of the same rows.
+            reference = native_rows(X.design, big.(y), v, big(s))
+            @test isfinite(reference)
+            @test actual ≈ reference rtol = n * eps(Float64)
+            @test expected ≈ reference rtol = n * eps(Float64)
+        else
+            @test isequal(actual, expected)
+        end
     end
     for f in (literal, k)
         X.products[] = 0
