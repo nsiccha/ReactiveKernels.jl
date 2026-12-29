@@ -371,7 +371,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     op = r.op
     op isa _AuthoredPlateOp || return nothing
     body = _jax_body(op)
-    atomic_inputs = typeof(op).parameters[2]
+    atomic_inputs = _vector(Int, _items(typeof(op).parameters[2]))
     length(body.have) == length(r.inputs) && length(r.outputs) == 1 &&
         length(body.want) == 1 || return nothing
     # Graph types may be unknown (`Any`); emission checks the argument
@@ -384,8 +384,8 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     if nested !== nothing
         body = _jax_body(first(body.recipes).op)
         cg = body.graph
-        port_of = Dict{ValueId,Int}(canon_id(cg, v.id) => i::Int for (v, i) in _zip(body.have, nested))
-        atomic_inputs = _jax_ragged_atomic(op, nested, valtype.(r.inputs))
+        port_of = Dict{ValueId,Int}(canon_id(cg, v.id) => i for (v, i) in _zip(body.have, nested))
+        atomic_inputs = _jax_ragged_atomic(op, nested, valtype.(r.inputs))::Vector{Int}
     end
     # Each argument is shared (passed whole: a `Ref`, or a number), a lane
     # vector (its entries are the cells, which a pattern gathers), or of a

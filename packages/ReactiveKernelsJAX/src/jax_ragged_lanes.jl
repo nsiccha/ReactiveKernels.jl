@@ -8,7 +8,7 @@ _jax_lane_row_type(T) = T isa Type && T <: AbstractVector &&
 _jax_lane_scalar_row_type(T) = T isa Type && T <: AbstractVector{<:Real}
 _jax_lane_entry_type(T) = _jax_lane_row_type(T) ? eltype(eltype(T)) : eltype(T)
 
-Base.@nospecializeinfer function _jax_ragged_sum_ports(body, @nospecialize(op), port_of)
+Base.@nospecializeinfer function _jax_ragged_sum_ports(body::Plan, @nospecialize(op), port_of::Dict{ValueId,Int})
     length(body.recipes) == 2 && isempty(getfield(op, :axis_checks)) || return nothing
     inner, total = body.recipes
     inner.op isa _AuthoredPlateOp && isempty(getfield(inner.op, :axis_checks)) &&
@@ -19,7 +19,7 @@ Base.@nospecializeinfer function _jax_ragged_sum_ports(body, @nospecialize(op), 
     id(v) = canon_id(body.graph, v.id)
     id(only(total.inputs)) == id(only(inner.outputs)) &&
         id(only(total.outputs)) == id(only(body.want)) || return nothing
-    ports = [get(port_of, id(v), 0) for v in inner.inputs]
+    ports = Int[get(port_of, id(v), 0) for v in inner.inputs]
     # An operand that contributes a broadcast axis must appear at both levels.
     sort(unique(ports)) == collect(1:length(body.have)) || return nothing
     inner_body = _jax_body(inner.op)
