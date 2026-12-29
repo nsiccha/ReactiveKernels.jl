@@ -71,6 +71,12 @@ end
 @kernel log_of_one_weight(w::Float64, q::V) = begin
     lp::Float64 = sum(log.(w ./ (3 .* exp.(q))))
 end
+@kernel log_of_quotients(w::Float64, y::V, a::V) = begin
+    lp::Float64 = sum(a .* log.(w ./ y))
+end
+@kernel log_of_exponentials(w::Float64, q::V, a::V) = begin
+    lp::Float64 = sum(a .* log.(w ./ exp.(q)))
+end
 @kernel log_of_numbers(w::Float64, q::Float64) = begin
     lp::Float64 = log(w / exp(q)) + 2 * log(3 * logistic(q))
 end
@@ -523,21 +529,29 @@ end
 
 @testset "the slope of a logarithm, where a step in between is 0 or infinite" begin
     slopes(kernel, active, args...) = last(prepare(gradient_kernel(kernel; active))(args...))
+    # Entry by entry, as one can be tiny beside another. A few steps where a number is close to 0.
+    near(got, right) = size(got) == size(right) && all(isapprox.(got, Float64.(right); rtol = 1e-13, atol = 4eps(0.0)))
     for q in ([-800.0, 0.5], [-720.0, 5.0], [-40.0, 40.0], [720.0, -5.0], [800.0, 700.0])
         up, down = 1 ./ (1 .+ exp.(-big.(q))), 1 ./ (1 .+ exp.(big.(q)))
-        @test slopes(Shorter.log_of_three_logistic, :q, q) ≈ Float64.(down) rtol = 1e-13
-        @test slopes(Shorter.log_of_logistics, :q, 1.5, q, [2.0, 3.0]) ≈ Float64.(3 .* down .+ up) rtol = 1e-13
+        @test near(slopes(Shorter.log_of_three_logistic, :q, q), down)
+        @test near(slopes(Shorter.log_of_logistics, :q, 1.5, q, [2.0, 3.0]), 3 .* down .+ up)
         @test slopes(Shorter.log_of_logistics, :w, 1.5, q, [2.0, 3.0]) ≈ -2 / 1.5 rtol = 1e-13
-        @test slopes(Shorter.log_of_weight, :w, [1.5, 4.0], q) ≈ [1 / 1.5, 0.25] rtol = 1e-13
-        @test slopes(Shorter.log_of_weight, :q, [1.5, 4.0], q) ≈ [-1, -1] rtol = 1e-13
+        @test near(slopes(Shorter.log_of_weight, :w, [1.5, 4.0], q), [1 / 1.5, 0.25])
+        @test near(slopes(Shorter.log_of_weight, :q, [1.5, 4.0], q), [-1, -1])
         @test slopes(Shorter.log_of_one_weight, :w, 1.5, q) ≈ 2 / 1.5 rtol = 1e-13
-        @test slopes(Shorter.log_of_one_weight, :q, 1.5, q) ≈ [-1, -1] rtol = 1e-13
+        @test near(slopes(Shorter.log_of_one_weight, :q, 1.5, q), [-1, -1])
         @test slopes(Shorter.log_of_numbers, :w, 1.5, q[1]) ≈ 1 / 1.5 rtol = 1e-13
         @test slopes(Shorter.log_of_numbers, :q, 1.5, q[1]) ≈ Float64(2down[1] - 1) rtol = 1e-13
     end
     got = slopes(Shorter.log_of_logistic32, :q, Float32[-100, -90, 0.5, 40])
     @test got isa Vector{Float32}
-    @test got ≈ Float32.(1 ./ (1 .+ exp.(big.([-100, -90, 0.5, 40])))) rtol = 8eps(Float32)
+    @test all(isapprox.(got, Float32.(1 ./ (1 .+ exp.(big.([-100, -90, 0.5, 40])))); rtol = 8eps(Float32)))
+    # The sum of the weights alone is infinite, that of the slopes is not.
+    a = fill(2.0^1023, 2)
+    @test slopes(Shorter.log_of_quotients, :w, 4.0, [4.0, 4.0], a) == 2.0^1022
+    @test slopes(Shorter.log_of_quotients, :w, 4.0, [4.0, 4.0], -a) == -2.0^1022
+    @test slopes(Shorter.log_of_quotients, :w, 4.0, Float64[], Float64[]) == 0
+    @test slopes(Shorter.log_of_exponentials, :w, 1.5, zeros(2), a) ≈ 2 * (2.0^1023 / 1.5) rtol = 1e-15
 end
 @testset "a slope that is still wrong far out" begin
     slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))

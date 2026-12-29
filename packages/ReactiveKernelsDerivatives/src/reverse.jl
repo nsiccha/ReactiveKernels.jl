@@ -181,6 +181,16 @@ function summed!(b::Builder, T::Type, c)
     s.f === (*) && length(s.args) == 2 && return summed_product!(b, T, s.args...)
     write!(b, sum, with_bits!(b, T, c))
 end
+# The slope in the numerator `w` of `w ./ y`, for one number `w`. Entries `n ./ w`, as
+# `over_the_divisor!` gives them, are summed as they are: `sum(n)` can be infinite where
+# their sum is not.
+function summed_quotients!(b::Builder, T::Type, c, w)
+    minus, x = unsigned(b, c)
+    s = made_by(b, x)
+    by_entries(b, s) && s.f === (/) && same_atom(s.args[2], w) || return summed!(b, T, c)
+    total = write!(b, sum, with_bits!(b, T, x))
+    minus ? negative!(b, T, total) : total
+end
 function summed_product!(b::Builder, T::Type, x, y)
     # A number stays with whole numbers, which it makes floating-point ones: a sum
     # of whole numbers can wrap around.
@@ -524,7 +534,8 @@ function hand_entries!(w::Sweep, s, x, c)
     atom_type(b, x) <: RowVector && return give_row!(w, x, c)
     if is_number(atom_type(b, x)) && is_array(b.types[s.name])
         T, count = eltype(b.types[x]), write!(b, length, size_name(b, s.name))
-        c = is_array(atom_type(b, c)) ? summed!(b, T, c) : times!(b, T, c, count)
+        c = !is_array(atom_type(b, c)) ? times!(b, T, c, count) :
+            s.f === (/) && x === first(s.args) ? summed_quotients!(b, T, c, x) : summed!(b, T, c)
         c = counted!(b, T, c, count)
     end
     give!(w, x, c)
