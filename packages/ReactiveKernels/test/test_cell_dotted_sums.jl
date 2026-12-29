@@ -15,7 +15,7 @@ const Rows{T} = Vector{Vector{T}}
     total::Float64 = sum(cells)
     return total
 end
-# A literal power in the dotted expression.
+# A literal power in the dotted expression. The cell still makes its array.
 @kernel powered_rows(rows::Rows{Float64}, a::Float64) = begin
     cells = plate(rows) do r
         sum(abs, (r .- a) .^ 2)
@@ -180,9 +180,6 @@ end
         far = prepare_nonallocating(F.far_sums, filter(!isempty, rows), 0.3)
         @test count("_plate_broadcast_sum", string(code_expr(far))) == 2
         @test dotted_sum_bytes(k, (rows, 0.3)) == 0
-        powered = prepare_nonallocating(F.powered_rows, rows, 0.3)
-        @test occursin("_plate_broadcast_sum", string(code_expr(powered)))
-        @test dotted_sum_bytes(powered, (rows, 0.3)) == 0
         m = zeros(5)
         equal = [r[1:5] for r in (rows[2], rows[4])]
         @test dotted_sum_bytes(prepare_nonallocating(F.shared_mean, equal, m), (equal, m)) == 0

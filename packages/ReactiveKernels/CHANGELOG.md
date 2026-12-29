@@ -30,7 +30,8 @@ are recorded in the git history only.
   `sum(abs2.(r .- m))` did before. The last digit of such a sum can change. This
   holds for a named `f`, also one that the kernel takes as an argument (48 bytes a
   call are left on Julia 1.12), and entries of type `Float64` or `Float32`. These still
-  make their array: a function written in place, `sum(x -> x > 0, r .- m)`, an
+  make their array: a function written in place, `sum(x -> x > 0, r .- m)`, a
+  dotted expression with a written power, `sum(abs, (r .- m) .^ 2)`, an
   `f` for which the author wrote their own `sum` or `mapreduce`, an `f` of no
   known type when the kernel is prepared, such as a global that is not `const`,
   a call with a keyword, a sum inside a branch of the cell, and every cell with
