@@ -643,8 +643,8 @@ end
 # Read both positions independently, even when they name the same coefficient.
 @inline function _ls_triangle(s::_LSStatistics, d::NTuple{2,Number})
     a, b = d
-    first = ifelse(@inbounds(s.perm[1, 1]) == 1, a, b)
-    second = ifelse(@inbounds(s.perm[1, 2]) == 1, a, b)
+    first = Core.ifelse(@inbounds(s.perm[1, 1]) == 1, a, b)
+    second = Core.ifelse(@inbounds(s.perm[1, 2]) == 1, a, b)
     _ls_rows_written_out(s, (first, second))
 end
 @inline @generated function _ls_rows_written_out(s::_LSStatistics, d::NTuple{K,Any}) where {K}
