@@ -2833,7 +2833,7 @@ end
 function _rw_collect_assigned!(x::_RwOrigins, ex, entry::Bool = false)
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return
     assigned!(name, value) = push!(get!(() -> Any[], x.values, name), value)
-    stored!(name, value) = (push!(x.stored, name); assigned!(name, Expr(:vect, value)))
+    stored!(name::Symbol, value) = (push!(x.stored, name); assigned!(name, Expr(:vect, value)))
     if ex.head === :(=) && length(ex.args) == 2
         left, value = ex.args
         if Meta.isexpr(left, :ref) && left.args[1] isa Symbol
@@ -2909,7 +2909,7 @@ function _rw_keep_operands(st, parts, ctx::_RwContext, env)
 end
 function _rw_put_names(ex, named)
     for (x, name) in named
-        x == ex && return name
+        _same_source(x, ex) && return name
     end
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return ex
     Expr(ex.head, Any[_rw_put_names(a, named) for a in ex.args]...)
@@ -2925,7 +2925,10 @@ function _rw_copied(ex, ctx::_RwContext)
 end
 # The names that the call `ex` and the calls in it are given, and the entries that they read in a cell.
 function _rw_call_operands!(names::Vector{Any}, ex)
-    (ex isa Symbol || _rw_read_parts(ex) !== nothing) && return ex in names ? names : push!(names, ex)
+    if ex isa Symbol || _rw_read_parts(ex) !== nothing
+        _any_of(x -> _same_source(x, ex), names) || push!(names, ex)
+        return names
+    end
     ex isa Expr || return names
     first_operand = ex.head !== :call ? 1 : _rw_is_broadcasted(_rw_resolve(ex.args[1], @__MODULE__)) ? 3 : 2
     foreach(a -> _rw_call_operands!(names, a), @view ex.args[first_operand:end])
