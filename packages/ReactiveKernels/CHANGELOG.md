@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.441
+
+- **Fixed: building models in several tasks at once could end the process** with
+  `attempt to switch to exited task`, or leave a call inferred as `Any`.
+  Julia asks a generated function for its code while it infers a call, and may not wait for a lock
+  there. The code for a compiled kernel body, and for an endpoint of an object such as `d.logpdf`,
+  each needed locks that another task could hold at that moment. They no longer wait for one.
+  No call changes for you, and results are the same.
+
 ## 0.2.440
 
 - **Fixed:** `partition_footprint` and `partition_footprints` left out entries of a

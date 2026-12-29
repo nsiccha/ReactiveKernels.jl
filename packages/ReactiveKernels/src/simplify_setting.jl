@@ -34,6 +34,19 @@ end
 
 _clear_preference!(cache::_PreferenceCache) = (@atomic cache.value = nothing)
 
+# The project's preference `name`. Reading one takes the lock that a task loading
+# a package holds, which a generated function's generator may not wait for
+# (`_in_generator`): one that is first to ask gets the project's preferences as
+# they were when this package was loaded (`__init__`). Not while Julia writes a
+# package image, which records the preferences that were read for it.
+const _LOADED_PREFERENCES = Ref{Union{Nothing,Dict{String,Any}}}(nothing)
+function _load_preference(name::String, default)
+    loaded = _LOADED_PREFERENCES[]
+    loaded !== nothing && _in_generator() && ccall(:jl_generating_output, Cint, ()) == 0 &&
+        return get(loaded, name, default)
+    Preferences.load_preference(_PREFERENCE_UUID, name, default)
+end
+
 struct _PreparationSetting
     # The preference key (`[ReactiveKernels] <name> = false` in the project's
     # `LocalPreferences.toml`) and the preparation keyword.
@@ -54,7 +67,7 @@ const _PREPARATION_SETTINGS = (_SIMPLIFY, _BOUND_STATISTICS)
 
 function _setting_preference(s::_PreparationSetting)
     _cached_preference(s.preference) do
-        value = Preferences.load_preference(_PREFERENCE_UUID, s.name, true)
+        value = _load_preference(s.name, true)
         value isa Bool || throw(ArgumentError(
             "the ReactiveKernels preference `$(s.name)` must be true or false; got $(repr(value))"))
         value
