@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 include("../../ReactiveKernels/test/plate_partition_cases.jl")
+include("../../ReactiveKernels/test/array_cell_cases.jl")
 
 const TYPES = (; label = Int)
 const DATA = (:row, :y, :unit, :reading)
@@ -279,5 +280,38 @@ called(a, t) = a * t
     end); mod = @__MODULE__)
     spec = plate_cell(kernel, :entries; index = :row, name = :selected)
     @test occursin("exp", string(cpp_source(spec; have = (:x, :s, :picks, :row), want = :selected, types = (; row = Int))))
+end
+
+@testset "C++ reads one row of a dotted call over array cells" begin
+    names, (x, y, g) = keys(ARRAY_CELL_CALLS), ARRAY_CELL_INPUTS
+    sources = [cpp_source(array_cell_selection(call); have = (:x, :y, :g, :row), want = :selected, types = (; row = Int), name)
+               for (name, call) in pairs(ARRAY_CELL_CALLS)]
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "no C++ compiler"
+    else
+        lines = mktempdir() do dir
+            calls = join(("std::printf(\"%.17g\\n\", (double)$name(V(x), V(y), V(g), row));" for name in names), "\n    ")
+            write(joinpath(dir, "main.cpp"), """
+                #include <cstdio>
+                #include <vector>
+                $(join(sources, "\n"))
+                #define V(x) x.data(), (int64_t)x.size()
+                int main() {
+                  std::vector<double> x = $(braced(x)), y = $(braced(y));
+                  std::vector<int64_t> g = $(braced(g));
+                  for (int64_t row = 1; row <= 4; ++row) {
+                    $calls
+                  }
+                }
+                """)
+            run(`$compiler -std=c++17 -O1 $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
+            readlines(`$(joinpath(dir, "main"))`)
+        end
+        values = reshape(parse.(Float64, lines), length(names), 4)
+        @testset "$name" for (k, name) in enumerate(names)
+            @test values[k, :] ≈ array_cell_entries(ARRAY_CELL_CALLS[name]) rtol = 1e-14
+        end
+    end
 end
 end

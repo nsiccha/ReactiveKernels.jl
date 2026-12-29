@@ -950,11 +950,40 @@ function needed_part(used::Set{Symbol}, l::Loop)
     end
 end
 
+"""
+Put the arrays that a region gives behind its numbers. The core makes such an array anew in each call if a later line reads an input, since that could be the
+result of the last call. With no such line it writes the array into the same memory each time. A column that a number is computed from is read through a `view`
+there, and copied at the end.
+"""
+function results_last!(b::Builder, steps, results)
+    behind = something(findlast(s -> !(s isa Union{Statement,Written}), steps), 0)
+    last, read = Any[], Set{Symbol}()
+    for k in length(steps):-1:behind+1
+        s = steps[k]
+        if s.name in results && is_array(b.types[s.name])
+            if !(s.name in read)
+                pushfirst!(last, s)
+                deleteat!(steps, k)
+                continue
+            elseif s isa Statement && s.f === getindex && any(a -> atom_type(b, a) === Colon, s.args) && reads_as_julia(b, s, packages_at_hand(b, steps))
+                copied = fresh!(b, s.name)
+                b.types[copied] = b.types[s.name]
+                b.definitions[copied] = Statement(copied, s.f, s.ref, s.args, false)
+                pushfirst!(last, b.definitions[copied])
+                replace!(results, s.name => copied)
+            end
+        end
+        union!(read, names_from_outside(s))
+    end
+    append!(steps, last)
+end
+
 "A region as one assignment to those of its names that something reads."
 function lines_of(b::Builder, r::Region, uses, operand, stored)
     read = [k for (k, n) in enumerate(r.names) if haskey(uses, n)]
     names, results = r.names[read], r.results[read]
     steps = needed_steps!(Set{Symbol}(a for a in results if a isa Symbol), r.steps)
+    results_last!(b, steps, results)
     read_in_place!(b, steps, results)
     lines, atoms = written(b, Block(steps, results); steps, stored = stored_arrays(steps))
     value = marked(Expr(:block, lines..., length(atoms) == 1 ? only(atoms) : Expr(:tuple, atoms...)))

@@ -23,8 +23,8 @@ function _jax_bounds_tests(ctx::_JaxContext, f, A::_PyVal, indices::Vector{_PyVa
     _vector(Tuple{_PyVal,_PyVal}, enumerate(indices)) do (d, i)
         n = length(indices) == 1 ? _jax_call(ctx, length, _PyVal[A]) :
             _jax_call(ctx, size, _PyVal[A, _jax_literal(d)])
-        _PyVal("((" * i.code * " >= 1) & (" * i.code * " <= " * n.code * "))", Bool, i.static && n.static),
-            n
+        at = _jax_tested_index(ctx, i).code
+        _PyVal("((" * at * " >= 1) & (" * at * " <= " * n.code * "))", Bool, i.static && n.static), n
     end
 end
 _jax_all_tests(tests) = length(tests) == 1 ? first(only(tests)) :
@@ -32,7 +32,7 @@ _jax_all_tests(tests) = length(tests) == 1 ? first(only(tests)) :
 
 # Indices that a test and a read both use.
 _jax_bound_indices!(ctx::_JaxContext, indices) =
-    _PyVal[_jax_int_literal(i) ? i : _jax_bind!(ctx, :index, i) for i in indices]
+    _PyVal[_jax_int_literal(i) ? i : _jax_bind!(ctx, :index, _jax_tested_index(ctx, i)) for i in indices]
 
 function _jax_function_call(ctx::_JaxContext, ::typeof(checkbounds), args::Vector{_PyVal})
     length(args) >= 3 && _jax_type_of_value(first(args)) === Bool && _jax_is_array(args[2].T) ||
@@ -50,6 +50,7 @@ def _rk_get(x: ArrayLike, index: tuple, default: ArrayLike, shape: tuple | None 
     # Julia's `get(x, index, default)`: the entry at the one-based `index` where
     # it lies in `shape` (a padded array's valid sizes), else `default`.
     x = jnp.asarray(x)
+    index = tuple(jnp.asarray(i, dtype=int) for i in index)
     within = True
     for i, n in zip(index, x.shape if shape is None else shape):
         within = within & (i >= 1) & (i <= n)

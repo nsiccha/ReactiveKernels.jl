@@ -1839,26 +1839,31 @@ _lowered_body(kernel) = [replace(line, r"#\d+" => "#", r"#op\d+" => "#op",
     @test occursin(scale_guard, _generated_code_text(prepare(_bound_class_matrix)))
     @test matrix(x) ≈ declared(x, scale) ≈ sum(x .* (log.(scale) .+ 0.0625))
 
-    # One compiled residual per class through a cache.
+    # One residual per type through a cache: preparation may decide from the types of
+    # the data (`reused for data of another type`, test_call_argument_checks.jl). A
+    # length alone shares it.
     cache = PreparationCache()
     range_kernel = prepare!(cache, _emitted_once_untyped; bound = (; xs = 1:4))
     vector_kernel = prepare!(cache, _emitted_once_untyped; bound = (; xs = [0.25, 3.0]))
     tuple_kernel = prepare!(cache, _emitted_once_untyped; bound = (; xs = (0.25, 3.0)))
-    @test vector_kernel.f === range_kernel.f && vector_kernel.ast === range_kernel.ast
+    longer_kernel = prepare!(cache, _emitted_once_untyped; bound = (; xs = [0.25, 3.0, 4.0]))
+    @test vector_kernel.f === range_kernel.f && vector_kernel.ast !== range_kernel.ast
+    @test longer_kernel.f === vector_kernel.f && longer_kernel.ast === vector_kernel.ast
     @test tuple_kernel.ast !== range_kernel.ast
     @test range_kernel(0.5) == typed(collect(1.0:4.0), 0.5)
     @test vector_kernel(0.5) == tuple_kernel(0.5) == typed([0.25, 3.0], 0.5)
-    @test length(only(values(cache.bound)).templates) == 2
+    @test longer_kernel(0.5) == typed([0.25, 3.0, 4.0], 0.5)
+    @test length(only(values(cache.bound)).templates) == 3
 
     cache = PreparationCache()
     first_scalar = prepare!(cache, _emitted_once_scaled; bound = (; s = 1.7))
     narrow_scalar = prepare!(cache, _emitted_once_scaled; bound = (; s = 2.5f0))
     rank0 = prepare!(cache, _emitted_once_scaled; bound = (; s = fill(1.7)))
-    @test narrow_scalar.ast === first_scalar.ast
+    @test narrow_scalar.f === first_scalar.f && narrow_scalar.ast !== first_scalar.ast
     @test rank0.ast !== first_scalar.ast
     @test first_scalar(xs) ≈ rank0(xs) ≈ sum(xs .* 1.7)
     @test narrow_scalar(xs) ≈ sum(xs .* 2.5f0)
-    # Rebinding a class seen earlier reuses its residual, also where that
+    # Rebinding a type seen earlier reuses its residual, also where that
     # residual reads a value computed at binding.
     @test prepare!(cache, _emitted_once_scaled; bound = (; s = 0.3)).ast === first_scalar.ast
     first_log = prepare!(cache, _emitted_once_invariant; bound = (; s = 1.7))

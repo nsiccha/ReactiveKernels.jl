@@ -192,9 +192,17 @@ authored_order_check(body, args) = RK.InputCheck(first(body).id,
         snapshot = copy(recipes)
         expected = authored_order_reference(g, recipes, checks, producer)
         if expected === nothing
+            # The bodies and arguments of the calls need each other. The order
+            # still computes every value after those it reads.
             stalled += 1
-            @test_throws PlanningError("authored call argument dependencies are cyclic") begin
-                RK._authored_call_order(g, recipes, checks, producer)
+            order = RK._authored_call_order(g, recipes, checks, producer)
+            place = Dict(r.id => i for (i, r) in enumerate(order))
+            @test length(place) == length(order) == length(recipes)
+            @test all(order) do r
+                all(r.inputs) do v
+                    p = get(producer, canon_id(g, v.id), nothing)
+                    p === nothing || p.id == r.id || place[p.id] < place[r.id]
+                end
             end
         else
             completed += 1
