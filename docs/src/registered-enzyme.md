@@ -38,7 +38,7 @@ On Julia 1.12.7 with registered Enzyme 0.13.240, `benchmark/repro_enzyme_permute
 
 In `benchmark/repro_enzyme_long_permutation.jl` a triangular product follows the permutation. In reverse order all 79 slopes were right at length 79. At 80 one was zero instead of 1371. At 101, 22 were zero. Enzyme’s `dogfood` line at `ec4822d26` with library `566631ff6` got all 340 slopes of this second example right.
 
-On Julia 1.12, differentiating a dense fit that reorders 64 or more distances of one type raises an error unless Enzyme reports the `float_stack_slot` repair. Use Enzyme’s `dogfood` line. This precaution includes lengths where the test gave correct slopes. Plain values are unaffected.
+On Julia 1.12, differentiating with Enzyme raises an error if a dense fit reorders 64 or more distances of one type and Enzyme does not report the `float_stack_slot` repair. Use Enzyme’s `dogfood` line. This precaution includes lengths where the test gave correct slopes. Plain values are unaffected.
 
 ## Plate cells that find their indices with a passed function
 

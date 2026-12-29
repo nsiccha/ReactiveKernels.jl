@@ -28,10 +28,10 @@ are recorded in the git history only.
   now reads each coefficient once. For eight coefficients this takes eight reads
   instead of 36. Vector inputs keep their previous calculation. Slopes can change
   in the last digits.
-- **Breaking:** On Julia 1.12, differentiating a fit that reorders 64 or more
-  distances of one type needs Enzyme with the `float_stack_slot` repair. Without
-  it the derivative raises an error because slopes can silently become zero.
-  Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
+- **Breaking:** On Julia 1.12, differentiating with Enzyme requires the
+  `float_stack_slot` repair when a dense fit reorders 64 or more distances of
+  one type. Without it the derivative raises an error because slopes can silently
+  become zero. Use Enzyme's `dogfood` line. See `docs/src/registered-enzyme.md`.
 
 ## 0.2.455
 
