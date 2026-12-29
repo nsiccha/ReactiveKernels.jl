@@ -1,5 +1,114 @@
 # Changelog
 
+## 0.1.20
+
+- **Fixed, wrong values:** an `end` in a `getindex` or `view` call that stands in
+  another array's brackets, as in `w[getindex(q, end - 1)]`, was taken as the last
+  index of `q`. In Julia it is that of `w`. The module returned another entry or
+  raised a bounds error. `w[q[end - 1]]` was right. The same holds for a tuple `w`,
+  for which `w[end - 1]` was refused. Export such modules again.
+- `jax_source` exports a plate cell that finds the entries it reads of another
+  plate's array with a function of the module, as `values[coord(a, r, j)]`. It
+  refused with "no JAX row translation for pointwise". The module computes the
+  whole array, as it does where `coord` is passed in `bindings`, so entries that
+  the cell does not read count too: one that throws, such as the `log` of a negative
+  number, makes the module raise, and one with an infinite slope, such as the `sqrt`
+  of 0, makes the gradient `NaN` there. The native cell computes only the entries it
+  reads. Requires ReactiveKernels 0.2.445.
+
+## 0.1.19
+
+- `jax_source` translates `maximum` and `minimum` with `init` over an array or
+  a tuple, `maximum(abs, v; init = 0.0)`, as it did over a generator. No
+  entries give `init`, also in a row of a ragged input, and the result has the
+  type Julia gives `init` and the entries together. Earlier versions stopped
+  with "keyword arguments init to `maximum` have no JAX translation".
+- **Fixed:** re-export modules that take `maximum` or `minimum` of signed integers
+  over a generator with an unsigned `init`. `maximum(n for n in [-1, 4]; init = UInt64(1))`
+  was 18446744073709551615 without an error. The module now throws an
+  `InexactError`, as Julia does, also for a negative `init` beside unsigned entries.
+
+## 0.1.18
+
+- A Julia process that calls `jax_source` for many kernels now compiles the
+  printer once. Before, every further kernel compiled much of it again, which
+  took 0.6 to 0.8 s for a kernel of one operation and now takes a few hundredths
+  of a second. The first call still compiles the printer. The modules it
+  writes are unchanged.
+
+## 0.1.17
+
+- Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls
+  `f` for each field and gives a tuple, as Julia does. Earlier versions could
+  call `f` once with the whole tuple: `sum((v -> c).((1.0, 2.0))) + d` gave
+  9.0 for `c = 7.0` and `d = 2.0`, where Julia gives 16.0. Others stopped, some
+  with an error about `Union{}`.
+- Beside an array, a tuple of numbers of one type or of arrays is the vector of
+  its fields, also in `y .= (a, b)` and `y .+= (a, b)`.
+- `all` and `any` accept a tuple of `Bool`s, as in `all((a, b) .> 0)`.
+- `JAXEmissionError` names the broadcasts over tuples that have no translation:
+  tuples of different lengths and named tuples, which Julia refuses too, and,
+  beside an array, an empty tuple or fields of several types.
+
+## 0.1.16
+
+- On Julia 1.12 and later, `jax_source` again copies a whole block or row into
+  an array that a one-line helper makes, such as
+  `new_matrix(x, m, n) = fill(x, m, n)`. It wrote the entries one by one there.
+  It also sees again that a helper passes a value on unchanged, so a loop that
+  selects on the sign of its data keeps its groups. On every Julia version
+  this now includes helpers marked `@inline` and helpers that call `Base.fill`.
+  Values are unchanged.
+- On the prereleases of Julia 1.14, `jax_source` accepts an element type, as in
+  `zeros(Int, n)`. It used to stop with a `JAXEmissionError`.
+
+## 0.1.15
+
+- **Fixed, wrong value, without an error:** `jax_source` of a `plate_cell` or
+  `plate_partition` that reads one row of a dotted call over array cells, such
+  as `loc = norm2.(cells)`, applied the call to each number of that row's cell
+  instead of to the cell. A cell that adds up `loc[i]` then got another number,
+  and one that uses it as a number raised `JAXEmissionError`. Generate such
+  modules again. Needs ReactiveKernels 0.2.434.
+
+## 0.1.14
+
+- **Fixed:** re-export modules that compute with an integer input narrower than
+  `Int64`, or with a `UInt64`. Beside a literal, a size or an integer of another
+  type, such an input now has the value and the type that Julia gives. `1 - n` of
+  the `UInt8` 200 was 57 instead of -199, and `n + 1` and `2 * n` of an `Int32`
+  wrapped, all without an error. The fix covers arithmetic, bit operations,
+  comparisons, `min`, `max`, `ifelse`, `div`, `rem`, `mod` and powers, also over
+  arrays, dot and matrix products, `sum(x; init)`, `n in (3, 300)`, the arms of a
+  branch, and vectors and matrices joined of such integers (`[n, 300]`,
+  `vcat(x, 300)`). Where Julia throws an `InexactError`, as `vcat` of a `UInt8` and
+  a negative `Int8` does, so does the module.
+- **Fixed:** `cumsum` of a vector of integers narrower than 64 bits adds them as
+  `Int` or `UInt`, as in Julia, where it wrapped.
+- **Fixed:** `n / 2`, `log(n)` and `sqrt(n)` of an integer input of 32 bits or
+  fewer are computed in `Float64`, as in Julia. JAX computed them in `Float32`.
+- **Fixed:** an index of 8 or 16 bits into an array longer than its type can count
+  no longer fails its bounds check, and `for i in 1:n` runs all its rounds where
+  `n` is the largest value of its type. `for i in n:-1:1` accepts an unsigned `n`
+  of 32 bits or fewer.
+
+## 0.1.13
+
+- Regenerate JAX modules that test the type of a branch result with `isa`.
+  For `x = c > 0 ? 1 : 2.0`, `x isa Float64` used to be true even when
+  Julia chose the integer. The test now follows the selected arm. If the
+  possible types disagree and the choice is unavailable, `jax_source`
+  reports the undecidable `isa` instead of guessing.
+
+## 0.1.12
+
+- `jax_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
+  Julia, only `x` broadcasts, and `v` is computed once and goes whole to every
+  call, also when it is an array. Earlier versions stopped with
+  "the construct `parameters` has no JAX translation yet". A splat beside a
+  keyword in a dotted call raises `JAXEmissionError`.
+  Needs ReactiveKernels 0.2.426.
+
 ## 0.1.11
 
 - On Julia 1.13, `jax_source` again translates positional calls such as

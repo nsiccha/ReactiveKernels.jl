@@ -1,6 +1,7 @@
 module JAXPlateCellTests
 using ReactiveKernels, Test
 include("jax_python.jl")
+include("../../ReactiveKernels/test/array_cell_cases.jl")
 
 @kernel function additive(x::Vector{Float64}, y::Vector{Float64})
     entries = plate(x, y) do a, b
@@ -134,5 +135,80 @@ called(a, t) = a * t
     end); mod = @__MODULE__)
     spec = plate_cell(kernel, :entries; index = :row, name = :selected)
     @test occursin("exp", string(jax_source(spec; have = (:x, :s, :picks, :row), want = :selected, types = (; row = Int))))
+end
+
+@testset "JAX reads one row of a dotted call over array cells" begin
+    calls = collect(ARRAY_CELL_CALLS)
+    sources = [jax_source(array_cell_selection(call); have = (:x, :y, :g, :row), want = :selected, types = (; row = Int))
+               for call in calls]
+    if rk_jax_available()
+        x, others... = ARRAY_CELL_INPUTS
+        cases = [(; src, args = (x, others..., row), grad = true, prepare = false) for src in sources for row in 1:4]
+        results = reshape(rk_jax_evaluate_cases(cases), 4, :)
+        @testset "$name" for (k, name) in enumerate(keys(ARRAY_CELL_CALLS))
+            @test [r.value for r in results[:, k]] ≈ array_cell_entries(calls[k])
+            entries, h = prepare(array_cell_kernel(calls[k])), 1e-6
+            for row in 1:4
+                at(d) = entries(x .+ d, others...)[row]
+                @test results[row, k].grad ≈ [(at(h .* (1:4 .== i)) - at(-h .* (1:4 .== i))) / 2h for i in 1:4] atol = 1e-7
+            end
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+
+# Native cells read such an array only at the positions that the function gives.
+# JAX reads the whole array, whatever the index is, and gives the same values.
+place(a, r, j) = a[2 * (r - 1) + j]
+@testset "JAX cells find their indices with a function" begin
+    have, want, types = (:x, :a, :rows, :picks, :row), :selected, (; row = Int)
+    x, a, rows, picks = [0.1, 0.2, 0.3, 0.4], [2, 3, 1, 2], [1, 2], [2, 1]
+    modules, expected = [], Any[]
+    for cell in (:(sum(field[place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[end - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[length(field) - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(sum(field[[place(a, r, j), 1]]) for j in 1:2; init = 0.0))),
+        bindings in ((;), (; place)), locality in (:ignore, :error)
+
+        source = :(found_index(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+            field = x[1:4]
+            values = plate(rows) do r
+                $cell
+            end
+            entries = plate(picks) do p
+                exp(values[p])
+            end
+            return entries
+        end)
+        kernel = kernel_from_expr(source; mod = @__MODULE__, bindings)
+        spec = plate_cell(kernel, :entries; index = :row, name = :selected, locality)
+        native = prepare(spec; have, want, bound = (; a, rows, picks))
+        @test length(partition_footprint(native, x, 1).x) < 4
+        push!(modules, jax_source(spec; have, want, types))
+        append!(expected, [native(x, row) for row in 1:2])
+    end
+    # An array without a row form is still refused by name, as in native preparation.
+    whole = kernel_from_expr(:(found_whole(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        field = cumsum(x)
+        values = plate(rows) do r
+            sum(field[place(a, r, j)] for j in 1:2; init = 0.0)
+        end
+        entries = plate(picks) do p
+            exp(values[p])
+        end
+        return entries
+    end); mod = @__MODULE__)
+    @test_throws PartitionLocalityError jax_source(
+        plate_cell(whole, :entries; index = :row, name = :selected, locality = :error); have, want, types)
+    if rk_jax_available()
+        mktempdir() do dir
+            foreach(k -> write(joinpath(dir, "cell$k.py"), modules[k]), eachindex(modules))
+            driver = joinpath(@__DIR__, "jax_cell_indices.py")
+            @test rk_jax_passes(`$driver $dir $(join(expected, ","))`)
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
 end
 end

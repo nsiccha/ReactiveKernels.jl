@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.1.23
+
+- `cpp_source` exports a plate cell that finds the entries it reads of another
+  plate's array with a function of the module, as `values[coord(a, r, j)]`. It
+  refused with "no translation for the rows of". The code computes the whole
+  array, as it does where `coord` is passed in `bindings`, so an entry that throws,
+  such as the `log` of a negative number, does so also where the cell does not read
+  it. The native cell computes only the entries it reads. Requires
+  ReactiveKernels 0.2.445.
+
+## 0.1.22
+
+- `cpp_source` translates `sum` and `prod` with `init` over an array,
+  `sum(abs, v; init = 0.0)`, and `prod`, `maximum` and `minimum` over a
+  generator, `maximum(abs(x) for x in v; init = 0.0)`, with or without `init`.
+  `maximum` and `minimum` with `init` also take a tuple or a number. No
+  entries give `init`. Earlier versions stopped with `CppEmissionError`.
+- **Fixed:** emit C++ again that calls `sum` with a function beside a generator,
+  `sum(abs, (x for x in v))`. The function was left out without an error, so the
+  sum of -1 and 2 was 1 instead of 3.
+
+## 0.1.21
+
+- `cpp_source`, `cpp_entry` and `cpp_header` refuse a `name` that C++ or the C library
+  already has, such as `double`, `size_t`, `round`, `gamma` or `index`. They returned a
+  source that the C++ compiler then refused. Names that only the headers of Eigen,
+  Boost, CBLAS or the FFT bring in, such as `time` or `link`, are refused only for a
+  source that includes them. `ProceduresCpp.cpp_function` refuses the types and macros
+  of the headers too. It still takes `round`, which is an overload there.
+
+## 0.1.20
+
+- **Fixed, wrong value, without an error:** `cpp_source` of a `plate_cell` or
+  `plate_partition` that reads one row of a dotted call over array cells, such
+  as `loc = norm2.(cells)`, applied the call to each number of that row's cell
+  instead of to the cell. A cell that adds up `loc[i]` then got another number,
+  and one that uses it as a number raised `CppEmissionError`. Generate such
+  sources again. Needs ReactiveKernels 0.2.434.
+
+## 0.1.19
+
+- `cpp_source` takes a loop with the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it, such
+  as a gradient of ReactiveKernelsDerivatives. It prints the loop as it does one under
+  `@simd` itself. It was refused as "source construct `loopinfo`".
+
+## 0.1.18
+
+- `cpp_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
+  Julia, only `x` broadcasts, and `v` is computed once and goes whole to every
+  call, also when it is an array. Earlier versions stopped with
+  "a compile-time value `f` reached a numerical operand". A splat beside a
+  keyword in a dotted call raises `CppEmissionError`.
+  Needs ReactiveKernels 0.2.426.
+
 ## 0.1.17
 
 - `cpp_data_split` prepares eligible data matrices on distinct rows

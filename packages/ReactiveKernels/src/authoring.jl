@@ -4732,7 +4732,7 @@ function _traceable_definition(def, mod::Module)
         "@traceable defines a method of a named function; got the callee `$(callee)`."))
     if callee isa Symbol && isdefined(mod, callee) && getglobal(mod, callee) isa Function
         owner = parentmodule(getglobal(mod, callee))
-        Base.moduleroot(owner) in (Base, Core, @__MODULE__) && throw(ArgumentError(
+        _module_root(owner) in (Base, Core, @__MODULE__) && throw(ArgumentError(
             "@traceable cannot add a method to `$(callee)`, which $(owner) owns; " *
             "define a helper function of your own."))
     end
@@ -5399,7 +5399,7 @@ end
 # interpolation (`_kernel_source_native_scope` sends the others to Julia's own
 # lowering), is expanded each time. Nothing is kept while Julia
 # writes a package image, whose `Dict` would hash the module key by an identity
-# the loaded image does not keep.
+# the loaded image does not keep, nor in a generator (`_keeps_results`).
 # An expression compared exactly: the same tree with every leaf egal (`===`).
 # `isequal` takes `1` for `1.0`, and two arrays with equal contents for each
 # other, so an `isequal` hit could hand one source another's literal.
@@ -5685,7 +5685,7 @@ _julia_hygiene(mod::Module, ex) =
                           _split_slurping(_qualify_outer_reads(mod, _split_property_destructuring(ex))), mod))
 
 function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module)
-    retained = ccall(:jl_generating_output, Cint, ()) == 0 && !_has_macrocall(source)
+    retained = _keeps_results() && !_has_macrocall(source)
     key = (_ExactSource(source), collect(Symbol, names), mod)
     if retained
         hit = @lock _HYGIENIC_SOURCES_LOCK get(_HYGIENIC_SOURCES, key, nothing)
@@ -7902,7 +7902,7 @@ end
 # of the package being built, this is `mod` itself.
 function _kernel_eval_module(mod::Module, construction::Expr)
     target = _image_target_module()
-    (target === nothing || Base.moduleroot(mod) === target) && return mod
+    (target === nothing || _module_root(mod) === target) && return mod
     _kernel_scope_module(target, mod, construction)
 end
 
@@ -8373,10 +8373,11 @@ end
 
 Like [`prepare`](@ref) on an authored kernel, reusing `cache`. With a
 non-empty `bound` NamedTuple the [`partial_evaluation`](@ref) pre-pass runs as
-in `prepare`, and the cache keeps its value-independent work — the plan, the
-prepared data-only prefix and the compiled residual — per bound port set, so
-rebinding new data to the same ports costs the prefix's execution and nothing
-else. Use it where one graph is prepared repeatedly with fresh bound data (a
+in `prepare`, and the cache keeps the plan and the prepared data-only prefix per
+bound port set and the compiled residual per type of the values it reads.
+Rebinding data of types seen before costs the prefix's execution and nothing
+else, but for the two kinds of kernels that [`PreparationCache`](@ref) names.
+Use it where one graph is prepared repeatedly with fresh bound data (a
 request-time binding per user interaction); the returned kernel is positional
 over the remaining HAVE ports exactly as `prepare(spec; bound)` returns it.
 A shaped `want` returns its shape, as for `prepare`.
@@ -8521,8 +8522,9 @@ Use [`prepare_into`](@ref) to supply the final storage on each call.
 
 To bind shared values, lift `prepare(spec; have, want, bound=(; shared...))` with
 `vectorize`. Rebinding new values to the same ports and vectorizing again
-reuses the position drivers lowered for an earlier binding; only the bound-data
-work runs again. To retain position-dependent work across calls, build a named
+reuses the position drivers lowered for an earlier binding with the same compiled
+residual, and only the bound-data work runs again; [`PreparationCache`](@ref)
+says when a binding is lowered again. To retain position-dependent work across calls, build a named
 intermediate with one vectorized WANT cut, then supply that stacked intermediate
 as a batched HAVE in a second cut of the same graph. No second model is needed.
 """

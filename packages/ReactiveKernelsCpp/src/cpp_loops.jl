@@ -121,6 +121,33 @@ end
 _cpp_materialize(ctx, value::_CppValue; writable = ()) = value
 _cpp_materialize(ctx, broadcast::_CppBroadcast; writable = ()) =
     _cpp_broadcast_array(ctx, _cpp_broadcast_cells(ctx, broadcast); writable)
+# `f.(args...; k = v)`: the broadcast over the arguments alone of a function of
+# their elements that captures the keywords' values (`Emission.dotted_keywords`).
+# The core leaves such a call as written, so its parts are rewritten here.
+function _cpp_dotted_keywords(ctx, call)
+    parts = Any[(_kernel_native_broadcasts(x; in_dotted = true) for x in call.operands)...,
+                (_kernel_native_broadcasts(last(k)) for k in call.keywords)...][call.order]
+    order = _cpp_operand_order(parts)
+    values = Any[]
+    for (j, x) in enumerate(parts)
+        value = _cpp_argument!(ctx, _cpp_keep!(ctx, _cpp_expr(ctx, x), order, j), false)
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        push!(values, value)
+    end
+    _cpp_check_kept(ctx, order)
+    values = Any[_cpp_current(ctx, a) for a in values[invperm(call.order)]]
+    n, names = length(call.operands), first.(call.keywords)
+    # A function that a call of this function's body is in may bind the same names.
+    outer = [name => ctx.locals[name] for name in names if haskey(ctx.locals, name)]
+    f = try
+        _each(((name, value),) -> ctx.locals[name] = value, _zip(names, values[n+1:end]))
+        _cpp_closure(ctx, _kernel_native_broadcasts(call.lambda))
+    finally
+        _each(name -> delete!(ctx.locals, name), names)
+        _each(((name, value),) -> ctx.locals[name] = value, outer)
+    end
+    _cpp_materialize(ctx, _CppBroadcast(f, Any[_cpp_stored_entries(ctx, a) for a in values[1:n]]))
+end
 # The operands of the dotted expression `ex` (`f(args...)`, a materialization)
 # whose storage its loop may write: the bindings of a portable local that the
 # expression reads for the last time and only it holds (`_CppOwnership`'s
@@ -501,23 +528,45 @@ function _cpp_own_variables(ex, iterators)
     isempty(names) ? ex : Expr(:let, Expr(:block, (Expr(:(=), name, name) for name in names)...), ex)
 end
 
-# `sum(f(i, j) for i in a, j in b if p; init)`. Julia evaluates every sequence
-# once, before any index exists, and runs the first index fastest: the last
-# iterator is the outermost loop. The condition is tested in the innermost one.
-function _cpp_generator_sum(ctx, generator, initial)
-    generator isa Expr && generator.head === :generator || _cpp_error(ctx, "expected a generator")
+# `f(generator; init)` and `f(g, generator; init)` for a reduction `f` (`_CPP_FOLDS`), of
+# which `arguments` are written in the call.
+function _cpp_generator_call(ctx, f, arguments)
+    keywords = _cpp_call_keywords(ctx, arguments)
+    first.(keywords) in ([], [:init]) || _cpp_error(ctx, "unsupported generator reduction keyword")
+    operands = filter(!_cpp_is_keyword, arguments)
+    Meta.isexpr(last(operands), :generator) && length(operands) <= 2 ||
+        _cpp_error(ctx, "`", f, "` over a generator takes at most a function beside it")
+    # The function is no part of the generator, whose variables it does not read.
+    g = length(operands) == 1 ? identity : _cpp_expr(ctx, first(operands))
+    g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
+    initial = isempty(keywords) ? nothing : _cpp_value(ctx, _cpp_expr(ctx, last(only(keywords))))
+    _cpp_generator_reduction(ctx, f, g, last(operands), initial)
+end
+
+# `f(g(h(i, j)) for i in a, j in b if p; init)` for `f` one of `sum`, `prod`, `maximum` and
+# `minimum`. Julia evaluates every sequence once, before any index exists, and runs the
+# first index fastest: the last iterator is the outermost loop. The condition is tested in
+# the innermost one.
+function _cpp_generator_reduction(ctx, f, g, generator, initial)
     element, iterators, condition = generator.args[1], generator.args[2:end], nothing
+    operation, combine = _CPP_FOLDS[f]
     if length(iterators) == 1 && Meta.isexpr(only(iterators), :filter)
         condition, iterators = only(iterators).args[1], only(iterators).args[2:end]
     end
+    # Without `init`, only a sum or product of a generator of its own variable has a value
+    # for no entries.
+    total = f in (sum, prod) && length(iterators) == 1 && Meta.isexpr(only(iterators), :(=), 2) &&
+        element === only(iterators).args[1] && g in (identity, abs, abs2)
     element, condition = (_cpp_own_variables(ex, iterators) for ex in (element, condition))
+    g === identity || (element = Expr(:call, g, element))
     child = _cpp_subcontext(ctx)
     several = length(iterators) > 1
     assigning = Expr(:block, condition, element)
     sequences, copied = _CppValue[], _CppTakenView[]
     for iterator in iterators
         Meta.isexpr(iterator, :(=), 2) && iterator.args[1] isa Symbol ||
-            _cpp_error(ctx, "a sum over a destructured index, `for (a, b) in x`, is not translated yet")
+            _cpp_error(ctx, "a ", f === sum ? "sum" : "`$f`",
+                       " over a destructured index, `for (a, b) in x`, is not translated yet")
         sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
         # An inner loop runs over its sequence again, and a range's bounds
         # proof reads its ends, so both need a name.
@@ -552,13 +601,23 @@ function _cpp_generator_sum(ctx, generator, initial)
          body, _cpp_value(body, _cpp_expr(body, element)))
     end
     _cpp_check_loop_copies(child, copied)
-    T = Base.promote_op(Base.add_sum, initial === nothing ? value.T : initial.T, value.T)
-    name = _cpp_name!(ctx, :sum)
-    init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
+    T = Base.promote_op(operation, initial === nothing ? value.T : initial.T, value.T)
+    f === sum || T in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "`", f, "` over a generator with result type ", T, " is not translated yet")
+    name = _cpp_name!(ctx, nameof(f))
+    # `false * Inf` is zero in Julia and `0.0 * Inf` is NaN: a `Bool` starts a product of
+    # floats at its first term.
+    if f === prod && initial !== nothing && initial.T === Bool && T <: AbstractFloat
+        start = _cpp_name!(ctx, :start)
+        _cpp_line!(child, "const bool $start = $(initial.code);")
+        initial = _CppValue(start, Bool)
+    else
+        start = nothing
+    end
+    init = initial !== nothing ? initial.code : f === prod ? _cpp_literal(ctx, one(T)).code : "$(_cpp_type(T)){}"
     _cpp_line!(child, "$(_cpp_type(T)) $name = $init;")
-    # Without init the first accepted term is the seed, even when it is
-    # negative zero. Only a generator of its own variable has an empty sum.
-    seeded = initial === nothing ? _cpp_name!(ctx, :seeded) : nothing
+    # Without init the first accepted term is the seed, even when it is negative zero.
+    seeded = initial === nothing || start !== nothing ? _cpp_name!(ctx, :seeded) : nothing
     seeded === nothing || _cpp_line!(child, "bool $seeded = false;")
     append!(child.lines, setup)
     # What a step assigned to a root is freed once a later step replaces it, so
@@ -582,21 +641,31 @@ function _cpp_generator_sum(ctx, generator, initial)
     end
     append!(child.lines, body.lines)
     term = value.code
-    if seeded !== nothing
+    if seeded !== nothing || f !== sum
         term = _cpp_name!(child, :term)
         _cpp_line!(child, "const auto $term = $(value.code);")
-        _cpp_line!(child, "if (!$seeded) { $name = $term; $seeded = true; } else {")
     end
-    _cpp_line!(child, T <: Integer ?
-        "$name = $(_cpp_integer_arithmetic(child, "add", T, name, term));" :
-        "$name += $term;")
+    if seeded !== nothing
+        seed = start === nothing ? term : _cpp_value(child, _cpp_call(child, *, Any[initial, _CppValue(term, value.T)])).code
+        _cpp_line!(child, "if (!$seeded) { $name = $seed; $seeded = true; } else {")
+    end
+    if f === sum
+        _cpp_line!(child, T <: Integer ?
+            "$name = $(_cpp_integer_arithmetic(child, "add", T, name, term));" :
+            "$name += $term;")
+    else
+        entry = _CppValue(term, value.T)
+        f === prod || value.T === T || (entry = _cpp_value(child, _cpp_call(child, T, Any[entry])))
+        step = _cpp_value(child, _cpp_call(child, combine, Any[_CppValue(name, T), entry]))
+        _cpp_line!(child, "$name = $(step.code);")
+    end
     seeded === nothing || _cpp_line!(child, "}")
     test === nothing || _cpp_line!(child, "}")
     mark === nothing || push!(child.lines, _cpp_loop_release(mark, roots))
     _cpp_line!(child, "}")
     _cpp_bounds_version!(child, head, last(loops)[4], element)
     _each(_ -> _cpp_line!(child, "}"), 2:length(loops))
-    if seeded !== nothing && (several || element !== only(loops)[3])
+    if initial === nothing && !total
         _cpp_guard!(child, "!$seeded", 10, "std::runtime_error(\"$(_CPP_EMPTY_REDUCTION)\")")
     end
     _cpp_line!(child, "return $name;")

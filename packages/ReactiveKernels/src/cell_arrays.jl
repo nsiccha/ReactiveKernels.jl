@@ -702,12 +702,26 @@ _cell_broadcast_fits(@nospecialize(B)) =
 # dense buffer across cells, including unequal lengths. Summing its contiguous
 # prefix keeps Base's vector reduction order (summing the lazy broadcast can
 # group floating-point additions differently). Only the filled prefix is read.
-@inline _plate_broadcast_sum(slot, f, x) = f(_native_broadcast_materialize(x))
-@inline function _plate_broadcast_sum(
-        slot::Base.RefValue{Union{Nothing,Vector{T}}}, ::typeof(sum),
-        bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1},Nothing}) where T
+# `sum(f, dots)` reads the same prefix, so `f` meets the entries as authored:
+# as often, in the same order, and after all of them are computed. An author's
+# own `sum` for their function never comes here (`_plate_sum_takes_view`).
+const _PlateSummedDots = Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1},Nothing}
+@inline _plate_broadcast_sum(slot, summation, x) =
+    summation(_native_broadcast_materialize(x))
+@inline _plate_broadcast_sum(slot, summation, f, x) =
+    summation(f, _native_broadcast_materialize(x))
+@inline _plate_broadcast_sum(slot::Base.RefValue{Union{Nothing,Vector{T}}}, ::typeof(sum),
+                             bc::_PlateSummedDots) where {T} =
+    _plate_broadcast_fits(T, bc) ? sum(_plate_broadcast_prefix!(slot, bc)) :
+        sum(_native_broadcast_materialize(bc))
+@inline _plate_broadcast_sum(slot::Base.RefValue{Union{Nothing,Vector{T}}}, ::typeof(sum), f::F,
+                             bc::_PlateSummedDots) where {T,F} =
+    _plate_broadcast_fits(T, bc) ? sum(f, _plate_broadcast_prefix!(slot, bc)) :
+        sum(f, _native_broadcast_materialize(bc))
+@inline _plate_broadcast_fits(::Type{T}, bc) where {T} =
     _cell_array_plain_operands(bc.args) && !_native_broadcast_wide(bc) &&
-        _cell_broadcast_eltype(bc) === T || return sum(_native_broadcast_materialize(bc))
+        _cell_broadcast_eltype(bc) === T
+@inline function _plate_broadcast_prefix!(slot::Base.RefValue{Union{Nothing,Vector{T}}}, bc) where {T}
     ready = Base.Broadcast.instantiate(bc)
     n = length(ready)
     buffer = slot[]
@@ -716,7 +730,7 @@ _cell_broadcast_fits(@nospecialize(B)) =
     end
     dest = view(buffer, 1:n)
     copyto!(dest, Base.Broadcast.preprocess(nothing, ready))
-    sum(dest)
+    dest
 end
 
 # A scalar sum, `sum(y)` or `sum(f, y)`, of a vector the cell computes
@@ -1399,6 +1413,17 @@ function _lower_cell_arrays_native(body::Expr, recipes)
                 Expr(:call, _cell_array_ref(:_cell_array_gathered), a, gathered[a])
             end
             return Expr(:call, _cell_array_ref(:_cell_array_input_check), ex.args[2], arguments...)
+        elseif ex.head === :call && length(ex.args) == 2 && ex.args[2] isa Symbol &&
+                _cell_array_function(first(ex.args)) === _cell_array_authored_type
+            # The test of a plate's types (`_plate_runtime_guard`) reads a
+            # gather as its check does.
+            query = _symbol_get(sources, ex.args[2], nothing)
+            Meta.isexpr(query, :call, 2) && !_symbol_in(ex.args[2], repeated) &&
+                _cell_array_function(first(query.args)) === typeof &&
+                query.args[2] isa Symbol && _symbol_haskey(gathered, query.args[2]) || return ex
+            a = query.args[2]::Symbol
+            return Expr(:call, first(ex.args), Expr(:call, first(query.args),
+                Expr(:call, _cell_array_ref(:_cell_array_gathered), a, gathered[a])))
         end
         ex
     end

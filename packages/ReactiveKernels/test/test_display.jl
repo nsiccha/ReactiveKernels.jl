@@ -336,6 +336,41 @@ using .DisplayOperators: ⪯
     return 0 ⪯ x ⪯ n ? 1.0 : 2.0
 end
 
+# Julia prints `x'` as `var"#x#op1"'` where `x` has a generated name. It reads
+# that back as an error, or, as in a sum of two, as another program.
+@kernel display_adjoint(x::Vector{Float64}, beta::Vector{Float64}) = begin
+    effects::Matrix{Float64} = x .* beta'
+    return sum(effects)
+end
+@kernel display_adjoint_product(x::Vector{Float64}, y::Vector{Float64}) = begin
+    product::Float64 = x' * y
+    return product
+end
+@kernel display_adjoint_twice(m::Matrix{Float64}, y::Vector{Float64}) = begin
+    product::Vector{Float64} = m'' * y
+    return sum(product)
+end
+@kernel display_adjoint_cells(x::Vector{Float64}, y::Vector{Float64}) = begin
+    products = plate(x) do xi
+        scaled::Vector{Float64} = xi .* y
+        scaled' * y
+    end
+    return sum(products)
+end
+@kernel display_adjoint_sum(x::Vector{Float64}, y::Vector{Float64}) = begin
+    rows::Matrix{Float64} = x' .+ y'
+    return sum(rows)
+end
+module DisplayAdjoint
+using ReactiveKernels
+const var"'" = x -> 10 .* x
+@kernel display_own_adjoint(x::Vector{Float64}, y::Vector{Float64}) = begin
+    scaled::Vector{Float64} = x' .+ y
+    return sum(scaled)
+end
+end
+using .DisplayAdjoint: display_own_adjoint
+
 @kernel display_constant() = begin
     unit::Float64 = 1.0
     return unit
@@ -348,6 +383,13 @@ _display_parse_error(x) = x isa Expr &&
     (x.head in (:error, :incomplete) || any(_display_parse_error, x.args))
 _display_text(program) = string(Base.remove_linenums!(deepcopy(program)))
 _display_parses(text) = !_display_parse_error(Meta.parseall(text))
+# The names read back from a program's text. One with a quote or a space in it is
+# a stretch of the text that Julia took for a name.
+_display_names!(names, x) = names
+_display_names!(names, x::Symbol) = push!(names, x)
+_display_names!(names, x::Expr) = foldl(_display_names!, x.args; init = names)
+_display_misread(text) = filter(name -> occursin(r"[\"\s]", String(name)),
+                                _display_names!(Set{Symbol}(), Meta.parseall(text)))
 
 @testset "the text of a program is Julia syntax" begin
     @testset "$name" for (name, kernel, args, expected) in (
@@ -360,6 +402,24 @@ _display_parses(text) = !_display_parse_error(Meta.parseall(text))
         @test prepared(args...) ≈ expected
         for program in (code_expr(plan(kernel)), code_expr(prepared))
             @test _display_parses(_display_text(program))
+        end
+    end
+    x, y, m = [1.0, 2.0], [3.0, 4.0], [1.0 2.0; 3.0 4.0]
+    @testset "$name" for (name, kernel, args, expected) in (
+            ("an adjoint", display_adjoint, (x, y), sum(x .* y')),
+            ("a product with an adjoint", display_adjoint_product, (x, y), x' * y),
+            ("an adjoint of an adjoint", display_adjoint_twice, (m, y), sum(m * y)),
+            ("a sum of two adjoints", display_adjoint_sum, (x, y), sum(x' .+ y')),
+            ("an adjoint in a plate", display_adjoint_cells, (x, y),
+             sum(xi * (y' * y) for xi in x)),
+            # `'` is the function the kernel's own module gives that name.
+            ("another module's adjoint", display_own_adjoint, (x, y), sum(10 .* x .+ y)))
+        prepared = prepare(kernel)
+        @test prepared(args...) ≈ expected
+        for program in (code_expr(plan(kernel)), code_expr(prepared))
+            text = _display_text(program)
+            @test _display_parses(text)
+            @test isempty(_display_misread(text))
         end
     end
     @test prepare(display_lazy_child)(0.3, -1.0) == -Inf

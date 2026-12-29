@@ -43,7 +43,8 @@ const CALLS = Dict{Symbol,Vector{Tuple}}(
     # Below and above the size from which the blocked reverse runs, and more than one block.
     :add_inverse! => [((zeros(n, n), cholesky(Symmetric(spd(n), uplo)), -1) for n in (3, 110), uplo in (:U, :L))..., (zeros(3, 3), LowerTriangular(spd(3)), -1)],
     :factor_back! => [((m(n, n), cholesky(Symmetric(spd(n), uplo))) for n in (3, 70), uplo in (:U, :L))..., (m(3, 3), LowerTriangular(spd(3)))],
-    :solve_both_sides! => [(cholesky(spd(3)).U, m(3, 3)), (UpperTriangular(spd(3)), m(3, 3))])
+    :solve_both_sides! => [(cholesky(spd(3)).U, m(3, 3)), (UpperTriangular(spd(3)), m(3, 3))],
+    :add_entry! => [(v(4), 3, 2.0)], :set_entry! => [(v(4), 3, 2.0)])
 
 "Bit for bit the same, also inside of a triangle or a factorization."
 same(a, b) = typeof(a) === typeof(b) && (a isa Array ? size(a) == size(b) && all(k -> same(a[k], b[k]), eachindex(a)) :
