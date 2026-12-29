@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.454
+
+- **Fixed:** code generators no longer treat `Union{}` as an array with
+  stored entries. In JAX data preparation this could stop export before a
+  branch assigned a local variable.
+
 ## 0.2.453
 
 - **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes

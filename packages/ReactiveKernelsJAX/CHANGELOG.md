@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.24
+
+- **Fixed:** `jax_source` can prepare a comprehension in an `if` branch
+  that introduces a local. It could stop with `Union{} does not have elements`
+  or mistake a temporary inside the comprehension for a write to an outer
+  variable. Requires ReactiveKernels 0.2.454.
+
 ## 0.1.23
 
 - `jax_source` translates `rk_try_largest_eigenvalue` from ReactiveKernels
