@@ -64,8 +64,9 @@ are recorded in the git history only.
   pass anew: ten passes of `s = 0.5 .* r; r .= s .+ 1.0` over 50 entries allocated 5 kB at every call
   and now allocate nothing after the first.
 - **Fixed:** loading FillArrays, and with it Distributions, discarded 418 compiled functions of
-  `prepare_nonallocating`, which Julia then compiled again. NLopt discarded 153 functions and
-  CategoricalArrays 13 that kernels with bound data and `jax_source` use. No value was wrong.
+  `prepare_nonallocating`, which Julia then compiled again, and 15 of the kept least-squares fits.
+  NLopt discarded 153 functions and CategoricalArrays 87 that kernels with bound data and
+  `jax_source` use. No value was wrong.
 - **Fixed:** the gradient of a summed `plate` was `NaN` in a shared factor, as the `t` of
   `-0.5 * ((y - m) * exp(-t))^2 - t`, where a power of the factor overflows although the sum does not:
   for a square from about `t = -709.1` down, for a cube from about `t = -355` down.

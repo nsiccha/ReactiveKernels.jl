@@ -3634,8 +3634,9 @@ function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, 
             (canon_id(g, a.id) in bound_ids || made(a)) && !_kernel_source_proves(g, a, types[k])]
         isempty(given) && continue
         names = typeof(c.f).parameters[2]
-        f = _AuthoredCallCheck{Core.apply_type(Tuple, types[given]...), Tuple(names[k] for k in given)}(c.f.body)
-        push!(checks, InputCheck(c.input, f, Tuple(c.args[k] for k in given)))
+        # `_tuple`: `Tuple` of values of unknown type calls the `similar` that CategoricalArrays extends.
+        f = _AuthoredCallCheck{Core.apply_type(Tuple, types[given]...), _tuple(names[k] for k in given)}(c.f.body)
+        push!(checks, InputCheck(c.input, f, _tuple(c.args[k] for k in given)))
     end
     length(checks) == length(plan.checks) && return plan
     Plan(g, plan.have, plan.want, _authored_call_order(g, plan.recipes, checks, plan.producer),
