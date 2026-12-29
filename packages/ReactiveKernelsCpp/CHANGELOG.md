@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.21
+
+- `cpp_source` of `exp`, `log`, `sqrt`, `sin`, `cos`, `tan`, `tanh` or `atanh` of a
+  whole matrix says that the call is not translated, and to write `exp.(x)` if each
+  entry is meant. It ended in "no method matching AbstractFloat(::Type{Matrix{Float64}})".
+
 ## 0.1.20
 
 - **Fixed, wrong value, without an error:** `cpp_source` of a `plate_cell` or

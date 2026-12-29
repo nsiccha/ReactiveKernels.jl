@@ -509,4 +509,19 @@ const SIZES = (0, 1, 3, 8, 24)
     end
 end
 
+# Julia's `exp` of a matrix is a function of the whole matrix. `exp.(A)` prints.
+for f in (:exp, :log, :sqrt, :sin, :cos, :tan, :tanh, :atanh)
+    @eval begin
+        @kernel $(Symbol(:whole_, f))(A::Matrix{Float64}) = begin y = $f(A) end
+        @kernel $(Symbol(:entries_, f))(A::Matrix{Float64}) = begin y = $f.(A) end
+    end
+end
+@testset "`$f` of a whole matrix is refused by its name" for f in (:exp, :log, :sqrt, :sin, :cos, :tan, :tanh, :atanh)
+    whole, entries = getglobal(@__MODULE__, Symbol(:whole_, f)), getglobal(@__MODULE__, Symbol(:entries_, f))
+    message = "`$f` of a whole `Matrix{Float64}` is not translated; write `$f.(x)` if each entry is meant"
+    refusal = try cpp_source(whole; want = :y, runtime = :portable); nothing catch e; e end
+    @test refusal isa CppEmissionError && occursin(message, sprint(showerror, refusal))
+    @test occursin(string(f), cpp_source(entries; want = :y, runtime = :portable))
+end
+
 end
