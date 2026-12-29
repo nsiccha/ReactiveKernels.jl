@@ -152,6 +152,11 @@ for run, grad in ((mapped.selected, False), (jax.jit(mapped.selected), False),
     np.testing.assert_allclose(run(-2., one, one), -0.5 if grad else np.log(2.))
     np.testing.assert_allclose(run(-2., -one, two), -1.5 if grad else np.log(2.) + 2.)
 
+# The logarithm reads the shared x. With no lanes, even that check is inactive.
+for f in (mapped.selected, jax.grad(mapped.selected)):
+    batch = jax.jit(jax.vmap(f, in_axes=(None, 0, None)))
+    assert jax.block_until_ready(batch(2., jnp.empty((0, 1)), one)).shape == (0,)
+
 # A single device suffices to check a named mesh. The flag must accept
 # a batch on that mesh and the empty arm must preserve manual axes.
 specs = (P("d"), P("d", None), P())
