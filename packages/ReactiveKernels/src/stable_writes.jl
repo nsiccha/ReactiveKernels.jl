@@ -286,14 +286,16 @@ _rw_step_holds(::Union{_FillForUpdate,_CollectStep}) = _RW_NOT_HELD
 _rw_step_holds(::_CopyForUpdate) = _RW_ENTRY_HELD
 _rw_step_holds(@nospecialize(op)) = _RW_HELD
 # `y = x`, where `x` got a new array in the same block and stands nowhere else in the
-# body: `y` is the array's only name. The non-allocating lowering names a step's array
+# body: `y` is the array's only name, unless the assignment to `x` gave its value to
+# something else as well, as `h = (x = zeros(2))` does. Called once `x` is noted as read
+# here, which must then be all that shares it. The non-allocating lowering names a step's array
 # before it gives it the name that the body has for it. What the lowering says of an
 # output of its own it does not say of `y`, which the body can write at any time.
 function _rw_handed_on(n::_RwNotes, name::Symbol, copied::Vector{Symbol})
     made = get(n.made, name, _RwMade[])
     length(made) == 1 && !(name in n.params) || return _RW_GIVEN
     m = only(made)
-    m.kind != _RW_GIVEN && m.path == n.path || return _RW_GIVEN
+    m.kind != _RW_GIVEN && m.path == n.path && length(get(n.shared, name, _RwShared[])) == 1 || return _RW_GIVEN
     isempty(n.occurrences) && _rw_occurrences!(n.occurrences, n.body)
     get(n.occurrences, name, 0) == 2 || return _RW_GIVEN
     append!(copied, m.copied)

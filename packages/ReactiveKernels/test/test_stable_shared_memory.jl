@@ -566,6 +566,12 @@ const WRITTEN_BETWEEN = [
     "y = hold!(Any[0], x)[1]; y[1] = 3" => _block(PRE, :(y = hold!(Any[0.0], x)[1]), :(y[1] = 3.0), FIN),
     "ys = Any[0]; hold!(ys, x); y = ys[1]" => _block(PRE, :(ys = Any[0.0]), :(hold!(ys, x)), :(y = ys[1]),
         :(y[1] = 3.0), FIN),
+    # The value of an assignment gives the array a second name before `x` hands it on.
+    "handed on after its assignment gave it to another name" => _block(:(h = (x = zeros(2))), :(g = x), :(e = exp.(h)), :(g[1] = 3.0), FIN),
+    "the same, handed on after the exponential" => _block(:(h = (x = zeros(2))), :(e = exp.(h)), :(g = x), :(g[1] = 3.0), FIN),
+    "the same through a block" => _block(:(h = begin; x = zeros(2); end), :(g = x), :(e = exp.(h)), :(g[1] = 3.0), FIN),
+    "the same through an entry" => _block(:(h = [zeros(2)]), :(h[1] = (x = zeros(2))), :(g = x), :(e = exp.(h[1])), :(g[1] = 3.0), FIN),
+    "handed on, and given on while it is" => _block(:(x = zeros(2)), :(h = (g = x)), :(e = exp.(h)), :(g[1] = 3.0), FIN),
 ]
 
 # Nothing between the two writes what the exponential read: the rewrite stays.
@@ -609,6 +615,7 @@ const NOTHING_BETWEEN = [
     "an array of the numbers that a function says it gives" => _block(PRE, :(y = add!(number_like.(q, 0.0), x)), FIN),
     "the same with a name" => _block(PRE, :(y = number_like.(q, 0.0)), :(y[1] = 3.0), FIN),
     "a new array as the second argument" => _block(PRE, :(add_to_second!(1.0, zero.(q))), FIN),
+    "a new array under the name that it is handed on to" => _block(PRE, :(z = zeros(2)), :(y = z), :(y[1] = 3.0), FIN),
 ]
 
 @testset "the pass: a write between the two" begin
