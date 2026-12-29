@@ -68,6 +68,25 @@ end
 @kernel gamma_by_count(q::Vector{Float64}, a::Vector{Float64}) = begin lp::Float64 = sum(loggamma.(a .+ q) .- loggamma.(a)) end
 @kernel gamma_rise32(q::Vector{Float32}, m::Vector{Int}) = begin lp::Float32 = sum(SpecialFunctions.loggamma.(q .+ m) .- SpecialFunctions.loggamma.(q)) end
 @kernel gamma_apart(q::Vector{Float64}, m::Vector{Int}) = begin lp::Float64 = sum(loggamma.(q .+ m) .- loggamma.(2 .* q)) end
+@kernel scaled_residuals(q::Vector{Float64}, X::Matrix{Float64}, y::Vector{Float64}) = begin
+    beta = q[1:end-1]
+    log_sigma = q[end]
+    r = (y .- X * beta) ./ exp(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - length(y) * log_sigma - sum(abs2, beta) / 2
+end
+# `a` is a view that gets a slope of its own and others by index: the gradient adds the others into `of_kind.(a, …)`.
+@kernel grouped_residuals(q::Vector{Float64}, group::Vector{Int}, y::Vector{Float64}) = begin
+    a = view(q, 1:length(q)-1)
+    log_sigma = q[end]
+    r = a ./ exp(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - length(a) * log_sigma - sum(abs2, y .- a[group]) / 2
+end
+@kernel grouped_scales(q::Vector{Float64}, group::Vector{Int}, y::Vector{Float64}) = begin
+    a = view(q, 1:2)
+    log_sigma = view(q, 3:4)
+    r = a ./ exp.(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - sum(log_sigma) - sum(abs2, y .- a[group]) / 2
+end
 const FORMS = [
     # Its name, the call of one number, the value, the slope, and where they are looked at.
     (:log1p_not, x -> :(log1p(-logistic($x))), x -> -log(1 + exp(x)), x -> -1 / (1 + exp(-x)), :far),
@@ -452,6 +471,26 @@ end
         @test bytes(fixed, x, zero(x)) == 0
     end
     @test slope_of(:sum_of_exps, T)(T[], T[]) == (-Inf, T[])
+end
+
+# The gradient divides the residuals by `exp(s)` once more, after a write into its result
+# (`add_at!(zero.(q), …)`), which writes nothing that the division reads. As it is written,
+# the division is `0 / 0` at this scale.
+@testset "a gradient that divides by a scale after a write into its result" begin
+    X, beta = [1.0 0.0; 0.0 1.0; 1.0 1.0], [0.5, -1.0]
+    for k in (prepare, prepare_nonallocating)
+        value, slopes = k(gradient_kernel(Stable.scaled_residuals; active = :q))([beta; -800.0], X, X * beta)
+        @test value ≈ 2400 - 1.25 / 2
+        @test slopes ≈ [-0.5, 1.0, -3.0]
+        gradient = gradient_kernel(Stable.grouped_residuals; active = :q)
+        value, slopes = k(gradient)([0.0, 0.0, -800.0], [1, 2, 1], [1.0, 2.0, 3.0])
+        @test value ≈ 1600 - 14 / 2
+        @test slopes ≈ [4.0, 2.0, -2.0]
+        gradient = gradient_kernel(Stable.grouped_scales; active = :q)
+        value, slopes = k(gradient)([0.0, 0.0, -800.0, -800.0], [1, 2, 1], [1.0, 2.0, 3.0])
+        @test value ≈ 1600 - 14 / 2
+        @test slopes ≈ [4.0, 2.0, -1.0, -1.0]
+    end
 end
 
 @testset "1 ./ (1 .+ exp.(-x)) loses digits as with Enzyme, $T" for T in (Float64, Float32)
