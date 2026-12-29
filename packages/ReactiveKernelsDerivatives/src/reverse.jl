@@ -105,7 +105,7 @@ function without(b::Builder, T::Type, x, y)
     s = made_by(b, x)
     by_entries(b, s) || return nothing
     one, two = s.args
-    is_y(a) = a isa Number && y isa Number ? a == y : a === y
+    is_y(a) = same_atom(a, y)
     if s.f === (/)
         is_y(two) && return floating!(b, T, one)
         # `one / (z * y)`, a product of the density: what is left is `one / z`.
@@ -120,6 +120,17 @@ function without(b::Builder, T::Type, x, y)
     s.f === (*) || return nothing
     rest = without(b, T, two, y)
     rest === nothing ? nothing : times!(b, T, one, rest)
+end
+same_atom(x, y) = x isa Number && y isa Number ? x == y : x === y
+# The cotangent `c` of `w / y` times its slope `1 / y` in `w`. Where `c` is `n / (w / y)`, as
+# from `log(w / y)`, this is `n / w`, also if `w / y` is 0 or infinite.
+function over_the_divisor!(b::Builder, T::Type, c, y)
+    minus, x = unsigned(b, c)
+    s = made_by(b, x)
+    quotient = by_entries(b, s) && s.f === (/) && s.args[2] isa Symbol ? get(b.definitions, s.args[2], nothing) : nothing
+    by_entries(b, quotient) && quotient.f === (/) && same_atom(quotient.args[2], y) || return over!(b, T, c, y)
+    rest = over!(b, T, s.args[1], quotient.args[1])
+    minus ? negative!(b, T, rest) : rest
 end
 # `ifelse.(condition, x, y)` of the reverse with a side that is the number 0, as
 # `(condition, x, y)`. What it is multiplied by goes to the other side alone: a
@@ -295,7 +306,7 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     if Meta.isexpr(p, :call)
         f = named(table_name(rule, p.args[1]))
         f === inv && return over!(b, T, c, partial!(b, T, p.args[2], rule))
-        f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3], rule))
+        f === (/) && is_one(p.args[2]) && return over_the_divisor!(b, T, c, partial!(b, T, p.args[3], rule))
         # `x / y` has the slope `-(x / y) / y` in `y`, a quotient of a quotient. It can be 0
         # where its product with `c` is not. `c / y` is the slope in `x` already.
         f === (/) && !is_one(c) && is_quotient(p.args[2], rule) &&
@@ -487,6 +498,13 @@ function entry_rule!(w::Sweep, s::Statement, c)
     s.f isa Type && s.f <: AbstractFloat && return hand_entries!(w, s, only(s.args), c)
     kept = s.f === convert ? s.args[2] : s.f in (after, identity) ? s.args[1] : nothing
     kept === nothing || return is_active(b, kept) ? hand_entries!(w, s, kept, c) : nothing
+    # The slope of `p = logistic(x)` is `p * logistic(-x)`. A cotangent `n / p`, as from
+    # `log(3 * p)`, leaves `n * logistic(-x)`, also where `p` is so small that `1 / p` is infinite.
+    if s.f === logistic
+        (minus, n), rule = unsigned(b, c), Rule(show_call(s.ref, s.dotted), Dict{Symbol,Any}(:x => only(s.args)), nothing)
+        n = without(b, T, n, s.name)
+        n === nothing || return hand_entries!(w, s, only(s.args), scaled!(b, T, minus ? negative!(b, T, n) : n, :($logistic(-x)), rule))
+    end
     rule, partials = rule_of(with_its_exponent(b, s))
     partials === nothing && refuse("no derivative is known for ", rule.call)
     for (x, p) in zip(s.args, partials)
