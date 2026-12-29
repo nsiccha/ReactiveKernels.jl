@@ -17883,13 +17883,13 @@ above a `const` binding of a kernel belongs to the binding, not to the kernel
 value `jax_source` receives, so the caller passes it. Docstrings keep their
 text as written: backslashes and quotes are escaped in the Python source.
 
-`types` gives each HAVE value's Julia type, as a `NamedTuple` by port name or
-a tuple in HAVE order; by default the ports' declared types are used, and
-they must be concrete. Of an abstract array type, the element type and the
-number of dimensions are enough: `AbstractVector{Float64}` is taken as
-`Vector{Float64}`, and `AbstractMatrix{Float64}` as `Matrix{Float64}`. Value
-ranks follow from these types, so the module is generic in array sizes: one
-module serves every size of the same program.
+`types` gives concrete Julia types as a `NamedTuple` by port name or a tuple
+in HAVE order. Omitted ports use their declarations. For example, an
+`AbstractVector{Float64}` or `AbstractMatrix{Float64}` declaration gives
+the element type and rank, so the module uses dense storage by default.
+Julia can still receive a view. Export stops if that distinction would
+change a type test or select a different user method.
+One module serves every size of the same program.
 A tuple HAVE is passed as a Python tuple. A named-tuple HAVE is passed as a
 `dict` by field name, `{"scale": 0.7, "w": w}` in any order, or as a tuple in
 field order, `(0.7, w)`; so is a named tuple inside another record. A missing

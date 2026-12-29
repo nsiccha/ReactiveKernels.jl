@@ -19,10 +19,10 @@
   `Float64`, and Julia in `Float32`. `jax_source` refuses this again and names the way out,
   `c = Float32(pi)`. No value of a kernel with `Float64` inputs alone was wrong. There, only
   `fill(c, n)` of such a number is refused again: in Julia it is an array of the constant itself.
-- `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
-  `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
-  A kernel can so take views in Julia, and its export needs no `types`. Where the element type
-  or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
+- `jax_source` now uses dense storage by default for `AbstractVector{Float64}` and
+  `AbstractMatrix{Float64}` inputs. These declarations still allow views in Julia. Export
+  refuses a type test or method choice that depends on the distinction. An open element
+  type or rank still needs a concrete type in `types`.
 - **Fixed:** a store `A[...] = x` of another length than the entries it writes gave wrong numbers in
   a `jax_source` module. With one number in `x`, `A[:, 2] = x` filled the whole column, and a matrix
   with one row or one column was repeated too, also in `prepare_data`. The module now raises a

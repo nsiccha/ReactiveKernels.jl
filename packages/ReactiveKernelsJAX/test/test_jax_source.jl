@@ -3413,6 +3413,10 @@ end
     value = sum(X * w) + w[1]
     return value
 end
+@kernel open_storage_kind(c::Float64, w::AbstractVector{Float64}) = begin
+    scale = w isa Vector ? 2.0 : 1.0
+    value = c * scale
+end
 @kernel open_number(x::Real) = begin value = 2 * x end
 @kernel open_elements(x::AbstractVector) = begin value = sum(x) end
 @kernel open_real_elements(x::AbstractVector{Real}) = begin value = sum(x) end
@@ -3421,6 +3425,14 @@ const DENSE_STORAGE = (; w = Vector{Float64}, X = Matrix{Float64})
 @testset "an input declared for any storage is taken as a dense array" begin
     text(kernel; options...) = string(jax_source(kernel; options...))
     @test text(open_storage) == text(open_storage; types = DENSE_STORAGE)
+    # The default storage says nothing about whether Julia received a view.
+    original = prepare(open_storage_kind; have = (:c, :w), want = :value)
+    w = [1.0, 2.0]
+    @test original(3.0, w) == 6.0
+    @test original(3.0, view(w, :)) == 3.0
+    for data in (nothing, (:w,))
+        @test_throws "`isa` cannot be decided" jax_source(open_storage_kind; have = (:c, :w), want = :value, data)
+    end
     # Types for some of the inputs leave the others as they are without.
     @test text(open_storage) == text(open_storage; types = (; w = Vector{Float64})) == text(open_storage; types = (; X = Matrix{Float64}))
     # Also where the inputs outside of `data` go into functions of their own.

@@ -20,7 +20,9 @@ source = jax_source(quadratic; have=(:x, :scale), want=:value)
 print(source)
 ```
 
-Annotations or `types` supply port ranks. `AbstractVector{Float64}` counts as `Vector{Float64}`. Input order follows the selected boundary.
+Annotations or `types` supply port ranks. Input order follows the selected boundary.
+An `AbstractVector{Float64}` uses dense storage by default. Julia can still receive a view.
+If a test such as `v isa Vector` could choose a different answer for that view, export stops.
 
 After the generated first line, `doc` adds a description verbatim, including backslashes and quotes. Pass a string, or `@doc(NAME)` for the docstring of a `const NAME = …`. For probabilistic models, `jax_source(built, bound; doc)` places it before the generated `Data:` and `Model documentation:` lists.
 
