@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.25
+
+- `flatppl_source` takes a dotted chain of comparisons, as in
+  `ifelse.(0.0 .< x .< b, x, -x)`, also with plain comparisons in it (`0.0 < b .< x`). It
+  stopped with "unknown binding `.<`". Needs ReactiveKernels 0.2.451.
+
 ## 0.1.24
 
 - **Fixed** A helper that checks two vector lengths before filling a fresh

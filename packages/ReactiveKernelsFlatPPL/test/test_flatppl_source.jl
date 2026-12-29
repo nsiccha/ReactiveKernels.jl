@@ -256,6 +256,20 @@ end
     @test evaluate(emit(dotted_link, [1, 2]), (x=[1, 2],)) == [1, 2]
 end
 
+# `a .< b .< c` compares entry by entry (snag `jax-and-cpp-sour-45e4ef5c`).
+@kernel between(x, b) = y = ifelse.(0.0 .< x .< b, x .* x, 3 .* x)
+@kernel between_joined(x, b) = y = ifelse.((0.0 .< x) .& (x .< b), x .* x, 3 .* x)
+@kernel between_computed(x, b) = y = ifelse.(1.0 .< exp.(x) .<= b, x .* x, 3 .* x)
+@kernel between_mixed(x, b) = y = ifelse.(0.0 < b .< x, x .* x, 3 .* x)
+@testset "A dotted chain of comparisons" begin
+    data = (x=[-1.0, 0.5, 2.5], b=2.0)
+    source(k) = RK.flatppl_source(k, data)
+    @test source(between).text == source(between_joined).text
+    for k in (between, between_computed, between_mixed)
+        @test evaluate(source(k), data) == RK.prepare(k)(data.x, data.b)
+    end
+end
+
 @testset "Structural tuples, whole-array helpers and matrix products" begin
     x = sin.(1:3)
     pair(v) = RK.flatppl_source(affine_pair, (a=0.25, b=-0.2, x=v); want=:mu)

@@ -4473,7 +4473,11 @@ function _kernel_native_broadcasts(ex; in_dotted::Bool = false,
         callee = GlobalRef(Base, ex.head === Symbol(".&&") ? :andand : :oror)
         arguments = ex.args
     else
-        return Expr(ex.head, Any[_kernel_native_broadcasts(arg; opaque) for arg in ex.args]...)
+        # A code generator can put a dotted call into a broadcast that is written
+        # already (`Emission.written_comparisons`). It is part of that one.
+        in_dotted = ex.head === :call && !isempty(ex.args) &&
+            ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
+        return Expr(ex.head, Any[_kernel_native_broadcasts(arg; in_dotted, opaque) for arg in ex.args]...)
     end
     any(arg -> arg isa Expr && arg.head === :parameters, arguments) && return ex
     if _kernel_literal_power(callee, arguments)

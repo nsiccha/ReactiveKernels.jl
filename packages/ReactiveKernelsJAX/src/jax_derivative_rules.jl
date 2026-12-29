@@ -135,6 +135,9 @@ function _jax_derivative_rule(ctx::_JaxContext,
         args::Vector{_PyVal}) where {Name,N,Inputs,Primal,Forward,Reverse,Staged}
     (ctx.host !== nothing || all(a -> a.static, args)) &&
         return _jax_rule_primal(ctx, rule, Primal, args)
+    _jax_keeps_types(ctx) && _any_of(_jax_authored_has_types, args) &&
+        _jax_error("the rule `", Name, "` of a value whose type depends on the data, in a program that ",
+                   "compares types", _jax_where(ctx))
     # Its helpers' parameters are traced too (`_jax_rule_arguments`).
     args = _jax_rule_arguments(ctx, args)
     types = Tuple(a.T for a in args)

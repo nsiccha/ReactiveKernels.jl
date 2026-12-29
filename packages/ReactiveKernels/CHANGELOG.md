@@ -22,6 +22,35 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.454
+
+- Strict preparation of a regression with bound columns could fail when
+  constructing the fitted mean, even for 31 columns and 31 scalar coefficients.
+  The fit now keeps the argument types and the same arithmetic.
+
+## 0.2.453
+
+- **Fixed:** a package that prepares kernels inside one call while it is precompiled no longer makes
+  Julia 1.12 and later print "Detected access to binding `….#_RuntimeGeneratedFunctions_cache` in a
+  world prior to its definition world". A later Julia version would refuse that access. Values and
+  prepared programs are the same.
+
+## 0.2.452
+
+- `rk_try_largest_eigenvalue(apply, start, rtol, args...)` estimates the
+  largest eigenvalue of a symmetric positive operator from vector products.
+  Julia uses KrylovKit's Lanczos solver. A failed residual check returns
+  `(NaN, false)`. A successful check can still miss a larger eigenvalue.
+
+## 0.2.451
+
+- `ReactiveKernels.Emission` exports `written_comparisons(ex)` for code generators.
+  It writes a chain that has a dotted comparison as Julia runs it: `a .< b .< c` is
+  `(a .< b) .& (b .< c)`, with an operand in the middle computed once.
+  ReactiveKernelsCpp 0.1.25, ReactiveKernelsJAX 0.1.22, ReactiveKernelsDerivatives
+  0.1.12 and ReactiveKernelsFlatPPL 0.1.25 use it. Native kernels and `js_source`
+  already ran these chains and do not change.
+
 ## 0.2.450
 
 - `prepare_nonallocating(procedure)` takes a kernel that hands a factorization or a wrapped
