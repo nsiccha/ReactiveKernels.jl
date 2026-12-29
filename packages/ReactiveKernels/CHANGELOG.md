@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.435
+
+- **Changed, faster:** one cell of a plate (`plate_cell`) that reads arrays at the rows of its group searched each row among
+  all of them, so its time grew with the square of the group. The search now uses a single pass or a table in the common cases,
+  with bisection or sorting for the others. Values, slopes and the errors for a row that does not exist are the same as before.
+
 ## 0.2.434
 
 - **Fixed, error and wrong value:** a cell or partition query that reads one row of a dotted call over

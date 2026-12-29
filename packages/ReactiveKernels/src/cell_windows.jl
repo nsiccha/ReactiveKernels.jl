@@ -158,6 +158,67 @@ end
     k === nothing && throw(BoundsError(rows, at))
     k
 end
+# The positions of all rows `asked` among `rows`, `offset` added to each. One
+# cell's rows come in the order it asks for them (`sorted` is false), and one
+# scan per row would take time that grows with the square of their number. Rows
+# that turn out to increase are read as a partition's are: the next one asked
+# for is mostly the next one there, and any other is found by bisection. Rows in
+# another order are read through a table over their span, or through their
+# sorted order where they lie far apart. Of equal rows both find the first, as
+# the scan does. All of it is work on integers, apart from the active data.
+const _CELL_SCANNED_ROWS = 16
+@inline function _cell_row_positions(rows::Vector{Int}, asked, at::F, sorted::Bool, offset::Int = 0) where {F}
+    if !sorted && !_cell_rows_increase(rows)
+        length(rows) > _CELL_SCANNED_ROWS && return _cell_positions_by_order(rows, asked, at, offset)
+        return Int[_cell_row_position(rows, row, at(row), false) + offset for row in asked]
+    end
+    positions = Vector{Int}(undef, length(asked))
+    last = 0
+    for (k, row) in enumerate(asked)
+        last = last < length(rows) && @inbounds(rows[last + 1]) == row ? last + 1 :
+            _cell_row_position(rows, row, at(row), true)
+        @inbounds positions[k] = last + offset
+    end
+    positions
+end
+@inline function _cell_rows_increase(rows::Vector{Int})
+    for k in 2:length(rows)
+        @inbounds rows[k - 1] < rows[k] || return false
+    end
+    true
+end
+# The first position of every row, at `row - low + 1`, and 0 for a row that is
+# not there; `nothing` where the span is much longer than the rows.
+@noinline function _cell_row_table(rows::Vector{Int})
+    low, high = extrema(rows)
+    Int128(high) - low < 8 * length(rows) || return nothing
+    table = zeros(Int, high - low + 1)
+    for k in reverse(eachindex(rows))
+        @inbounds table[rows[k] - low + 1] = k
+    end
+    low, table
+end
+@noinline function _cell_positions_by_order(rows::Vector{Int}, asked, at::F, offset::Int) where {F}
+    found = _cell_row_table(rows)
+    if found !== nothing
+        low, table = found
+        return Int[_cell_table_position(rows, low, table, row, at) + offset for row in asked]
+    end
+    order = sortperm(rows; alg = Base.Sort.DEFAULT_STABLE)
+    ordered = rows[order]
+    Int[_cell_ordered_position(rows, order, ordered, row, at) + offset for row in asked]
+end
+@inline function _cell_table_position(rows, low, table, row, at::F) where {F}
+    # The last row, and not the one after it: that one is no `Int` where rows end at `typemax(Int)`.
+    k = low <= row <= low + (length(table) - 1) ? @inbounds(table[row - low + 1]) : 0
+    k == 0 && throw(BoundsError(rows, at(row)))
+    k
+end
+@inline function _cell_ordered_position(rows, order, ordered, row, at::F) where {F}
+    k = searchsortedfirst(ordered, row)
+    (k > length(ordered) || @inbounds(ordered[k]) != row) && throw(BoundsError(rows, at(row)))
+    @inbounds order[k]
+end
 # The positions of rows `I`, computed before the data is read: a vector read
 # is then one gather of the data at those positions. Reading the data row by
 # row inside the position lookup instead (`[w[i, j] for i in I]`) made native
@@ -165,7 +226,6 @@ end
 # constant positions and the active data meeting in one loop.
 @inline function _cell_local_rows(w::_CellWindow{<:Any,<:Any,<:Any,Nothing},
                                   I::AbstractVector{<:Integer}, at)
-    positions = Vector{Int}(undef, length(I))
     # A partition often holds one contiguous block. Decide that once for the
     # gather: repeating the span proof inside every row lookup also repeats
     # its control flow in the ordinary reverse pass.
@@ -173,6 +233,7 @@ end
         lo, hi = first(w.rows), last(w.rows)
         if hi - lo == length(w.rows) - 1
             offset = firstindex(w.data, 1) - lo
+            positions = Vector{Int}(undef, length(I))
             for (k, i) in enumerate(I)
                 lo <= i <= hi || throw(BoundsError(w.rows, at))
                 positions[k] = Int(i) + offset
@@ -180,6 +241,9 @@ end
             return positions
         end
     end
+    w.rows isa Vector{Int} &&
+        return _cell_row_positions(w.rows, I, Returns(at), w.sorted, firstindex(w.data, 1) - 1)
+    positions = Vector{Int}(undef, length(I))
     for (k, i) in enumerate(I)
         positions[k] = _cell_local_row(w, i, at)
     end
@@ -700,6 +764,16 @@ end
 # The rows several readers ask a value for, each once: in first-asked order for
 # a cell, sorted for a partition (its windows are read by bisection).
 @inline _cell_union_rows(ats...) = unique!(_cell_gather_rows(ats...))
+# Readers mostly ask for the same rows: then those are the union, and increasing
+# ones hold no row twice.
+@inline function _cell_union_rows(rows::Vector{Int}, others::Vector{Int}...)
+    all(other -> other === rows || other == rows, others) || return unique!(_cell_gather_rows(rows, others...))
+    _cell_rows_increase(rows) && return rows
+    found = _cell_row_table(rows)
+    found === nothing && return unique(rows)
+    low, table = found
+    Int[row for (k, row) in pairs(rows) if @inbounds(table[row - low + 1]) == k]
+end
 @inline _cell_union_rows_sorted(ats...) = unique!(sort!(_cell_gather_rows(ats...)))
 # Rows as a partition's requests hold them: sorted and unique (the rows
 # themselves when they already are), so one reader's request is its value's
@@ -722,11 +796,10 @@ end
 # shaped source's are not, and get none). Integer work apart from the data,
 # which a partition's plan computes once per label.
 @inline _cell_take_positions(union::Vector{Int}, rows, sorted::Bool) =
-    Int[_cell_row_position(union, row, row, sorted)
-        for row in (rows isa Integer ? (rows,) : rows)]
+    _cell_row_positions(union, rows isa Integer ? (rows,) : rows, identity, sorted)
 @inline _cell_window_positions(union::Vector{Int}, I::AbstractVector{<:Integer}, sorted::Bool,
                                ::Union{Nothing,Tuple{Base.OneTo}}) =
-    Int[_cell_row_position(union, i, i, sorted) for i in I]
+    _cell_row_positions(union, I, identity, sorted)
 @inline _cell_window_positions(::Vector{Int}, ::AbstractVector{<:Integer}, ::Bool, ::Tuple) = Int[]
 # A single cell's window holds one row: every entry of the index is that row,
 # at the window's first position.
@@ -811,6 +884,11 @@ end
     domain = CartesianIndices(shape)
     Int[_cell_linear_row(shape, q) for q in
         (positions isa Integer ? (positions,) : positions) if checkbounds(Bool, domain, q)]
+end
+# A vector's positions are its rows, and mostly all of them exist.
+@inline function _cell_capture_rows(shape::Tuple{Base.OneTo}, positions::Vector{Int})
+    domain = only(shape)
+    all(in(domain), positions) ? copy(positions) : filter(in(domain), positions)
 end
 
 # The one row holding linear position `q` of a capture every cell reads there
