@@ -80,6 +80,10 @@ are recorded in the git history only.
   for a square from about `t = -709.1` down, for a cube from about `t = -355` down.
 - `Emission.call_order(arguments)` gives the order in which Julia computes the arguments of a call. With
   a keyword it reads last an argument that is only a name, as `k` in `f(k; by = (k = 2.0; 1.0))`.
+- `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
+  matrix `Y` and a vector `u`. Since 0.2.436 it threw
+  `MethodError: no method matching exp(::Vector{Float64})`, and with a unit, as in
+  `Y ./ (1.0 .* exp.(u))`, a `BoundsError`. `prepare` was not affected.
 - `update_in_place(procedure)` writes an array in place also where the method keeps an earlier value
   of it by an assignment, as `previous = x` before a loop that writes `x`, or gives it one back, as
   `x = previous`. The assignment then copies the array. Before, such an assignment made every write
