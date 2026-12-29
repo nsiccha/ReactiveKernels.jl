@@ -972,6 +972,12 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
         end
         append!(moved !== nothing && assigned !== nothing && _symbol_in(assigned, moved) ? prefix : statements,
                 _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
+        # A branch assigns what is read of a scan, which runs there.
+        kept !== nothing && moved === nothing && Meta.isexpr(statement, :if) && !isempty(kept) || continue
+        for name in _local_symbols!(Set{Symbol}(), statement)
+            _symbol_get(kept, name, false) === true || continue
+            append!(statements, _kept_statements(Expr(:(=), names[name], names[name]), true))
+        end
     end
     returned = _rewrite_embedded(
         bodyargs[return_index].args[1], names, op_offset)
@@ -10980,6 +10986,13 @@ function _replicated_part_ast(part::Plan; recycle = Pair{ValueId,Symbol}[],
     ast = _extract_plate_programs(ast, captures; inline_single = true)
     ast, constants, callables, recipes
 end
+# The locals of the shared part's program that are kept as copies: every position reads them after the calls of the
+# earlier ones.
+function _replicated_kept_locals(parts)
+    shared = _lowering_plan(parts.prefix)
+    calls, _ = _reusing_calls(parts.residual)
+    _kept_locals(shared, eachindex(shared.recipes), shared, nothing, calls)
+end
 
 # A bound constant keeps its exact value type (a bound view stays a view).
 function _replicated_declares(p::Plan, value::Value)
@@ -11153,7 +11166,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
               Expr(:tuple, prefix_names...)
         arguments = Any[nm(v) for v in parts.prefix.have]
         append!(arguments, last.(prefix_recycle))
-        append!(body.args, _embedded_statements(prefix_ast, arguments, lhs, 0))
+        append!(body.args, _embedded_statements(prefix_ast, arguments, lhs, 0; kept = _replicated_kept_locals(parts)))
     end
 
     # Borrowed cache slots: the stacked outputs, then one lane per HAVE port,
@@ -11364,6 +11377,7 @@ function lower_batched(p::Plan; batched, reduce = :+)
 
     assigned = Set(canon_id(g, v.id) for v in p.have)
     declared = Set{Symbol}()
+    reused = _reused_recipes(p)
     for (k, r) in enumerate(p.recipes)
         isempty(analysis.recipe_dependencies[k]) || continue
         out = only(r.outputs)
@@ -11372,6 +11386,8 @@ function lower_batched(p::Plan; batched, reduce = :+)
         push!(assigned, cid)
         r.op isa _BoundConstant || _declare_typed_output!(body, out, nm(out), declared)
         push!(body.args, Expr(:(=), nm(out), callexpr(k, r)))
+        # The entries read it after other calls, as they read what depends on some of the batched ports (`_kept_form`).
+        _keep_last!(body, length(body.args) - 1, get(reused, k, false), Any[nm(input) for input in r.inputs], nm(out))
     end
 
     # The batch-dependent recipes, grouped by the batched ports they depend on:
@@ -11415,6 +11431,8 @@ function lower_batched(p::Plan; batched, reduce = :+)
                 end
             end
             push!(block.args, Expr(:(=), name(only(r.outputs)), callexpr(k, r, args)))
+            length(analysis.recipe_dependencies[k]) == length(prepared_arguments) ||
+                _keep_last!(block, length(block.args) - 1, get(reused, k, false), args, name(only(r.outputs)))
         end
         block
     end

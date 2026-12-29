@@ -1124,7 +1124,19 @@ function _rw_invalidate!(scope, name)
     push!(scope.edges, (name, list))
     for (reader, value) in list
         now = get(scope.defs, reader, _RwAbsent())
-        (now isa _RwBeforeWrite ? now.value : now) === value && _rw_set!(scope, reader, _RwOuter())
+        (now isa _RwBeforeWrite ? now.value : now) === value || continue
+        _rw_set!(scope, reader, _RwOuter())
+        _rw_invalidate_rounded!(scope, reader, value)
+    end
+end
+# The same for the typed locals that got the value of `raw`, which `rhs` computes.
+function _rw_invalidate_rounded!(scope, raw::Symbol, rhs)
+    for (name, value) in get(scope.readers, raw, ())
+        value isa _RwRounding && value.raw === raw && value.rhs === rhs || continue
+        now = get(scope.defs, name, _RwAbsent())
+        (now isa _RwBeforeWrite ? now.value : now) === value || continue
+        _rw_set!(scope, name, _RwOuter())
+        _rw_invalidate_rounded!(scope, name, value)
     end
 end
 
@@ -2413,7 +2425,7 @@ function _rw_expr(ex, ctx::_RwContext, scope::_RwScope)
             # A definition reading an outer name the binding shadows no
             # longer reads what that name means inside.
             _rw_invalidate!(scope, name)
-            _rw_define!(scope, name, value)
+            _rw_define!(scope, name, value, value isa _RwRounding ? value.raw : nothing)
             value isa _RwRounding && push!(ctx.program.rounded::Set{Symbol}, name)
         end
         since = _rw_since(scope.writes, _rw_assigned(scope.writes, ex.args[1]))
@@ -2714,7 +2726,8 @@ function _rw_block(ex::Expr, ctx::_RwContext, scope::_RwScope)
             value = a[2]
             definition = T === nothing ? value :
                 value isa Symbol && haskey(env, value) ? _RwRounding(T, value, env[value]) : _RwOuter()
-            kept === nothing || T !== nothing ? _rw_define!(scope, a[1], definition) :
+            # A rounding local goes with the definition of the value that it got.
+            kept === nothing || T !== nothing ? _rw_define!(scope, a[1], definition, T === nothing ? nothing : value) :
                 _rw_define!(scope, a[1], kept.definition, value)
             T === nothing || push!(ctx.program.rounded::Set{Symbol}, a[1])
         end

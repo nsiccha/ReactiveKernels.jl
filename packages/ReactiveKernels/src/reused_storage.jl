@@ -144,8 +144,16 @@ _kept_form(r::Recipe, args) = (form = _kept_form(r); form isa Bool ? form : Any[
 # call, since a generator calls its function wherever it is read, as in `s .* i`. `given` holds the types
 # of the inputs outside the cell, where they are known (`_given_types`). What holds no function by these,
 # and what Julia's functions give for it, needs no question: a cell that calls only those keeps its form.
-function _reused_recipes(p::Plan, given = nothing)
+# `beside` counts such calls elsewhere that run before the values are read.
+function _reused_recipes(p::Plan, given = nothing, beside::Int = 0)
     reused = Dict{Int,Union{Bool,Vector{Int}}}()
+    calls, forms = _reusing_calls(p, given)
+    # A copy whatever the operands are goes before one that they decide.
+    calls + beside > 1 && foreach(((i, form),) -> get(reused, i, false) === true || (reused[i] = form), forms)
+    reused
+end
+# The number of such calls in `p`, and the forms of the recipes whose values they may write over.
+function _reusing_calls(p::Plan, given = nothing)
     id(v) = canon_id(p.graph, v.id)
     data = Set{ValueId}()
     inputs = Set{ValueId}()
@@ -163,10 +171,13 @@ function _reused_recipes(p::Plan, given = nothing)
             foreach(v -> push!(data, id(v)), r.outputs)
         length(r.outputs) == 1 || continue
         form = _reuses_entries(r) ? Int[] : _reuses_storage(r) || _kept_form_of(r, asked)
-        form === false || push!(forms, i => form)
+        form === false && continue
+        push!(forms, i => form)
+        # A scan that only one read of an entry or a slice needs runs where that stands and gives what is read.
+        demand = r.op isa _AuthoredScanOp ? _authored_scan_slice_demand(p, r) : nothing
+        demand === nothing || push!(forms, findfirst(q -> q === demand.reader, p.recipes)::Int => true)
     end
-    calls > 1 && foreach(((i, form),) -> reused[i] = form, forms)
-    reused
+    calls, forms
 end
 _holds_function(@nospecialize(op)) = op isa _BoundConstant && _is_other_function(getfield(op, :value))
 # Whether `r` is a dotted calculation with numbers, as `exp.(x)` and `a .+ b`.
@@ -204,18 +215,19 @@ function _kept_statements(statement, keep::Union{Bool,Vector{Any}}, out = nothin
     Any[Expr(:(=), value, statement.args[2]), Expr(:(=), statement.args[1], kept)]
 end
 # The same for the last statement of `block`, `out = value`, where `form` says how the value that a recipe
-# computes from `args` is kept and `block` had `written` statements before it.
+# computes from `args` is kept and `block` had `written` statements before it. A branch can assign `out` too.
 function _keep_last!(block::Expr, written::Int, form, args, out)
-    form === false || length(block.args) <= written || append!(block.args,
-        _kept_statements(pop!(block.args), form isa Bool ? form : Any[args[i] for i in form], out))
+    (form === false || length(block.args) <= written) && return block
+    statement = Meta.isexpr(last(block.args), :(=), 2) && last(block.args).args[1] === out ? pop!(block.args) : Expr(:(=), out, out)
+    append!(block.args, _kept_statements(statement, form isa Bool ? form : Any[args[i] for i in form], out))
     block
 end
 # The locals of the program of `q` that hold the values of the recipes `indices` of `p` and are kept as
 # copies, with `true` or the names of the operands that decide it.
-function _kept_locals(p::Plan, indices, q::Plan, given = nothing)
+function _kept_locals(p::Plan, indices, q::Plan, given = nothing, beside::Int = 0)
     names = _varnames(q)
     kept = Dict{Symbol,Union{Bool,Vector{Any}}}()
-    for (i, form) in _reused_recipes(p, given)
+    for (i, form) in _reused_recipes(p, given, beside)
         i in indices || continue
         r = p.recipes[i]
         kept[names[canon_id(q.graph, only(r.outputs).id)]] =
@@ -236,10 +248,12 @@ end
 # The same as a step of `recipes`. A plate and its total stay recognizable, since only the plate knows what
 # the total of no cells is: a recipe of its own makes the copy. `graph()` has room for a value, and `fresh()`
 # is an id for a recipe.
-function _push_kept!(recipes::Vector{Recipe}, r::Recipe, graph, fresh)
+# With `owned` it is one whatever `r` calls, since it can be a part of what an earlier call gave.
+function _push_kept!(recipes::Vector{Recipe}, r::Recipe, graph, fresh, owned::Bool = false)
     copied = _kept_recipe(r)
     entries = copied.op isa _KeptEntries
-    (copied === r || !entries && _plate_fold_description(r) === nothing) && return push!(recipes, copied)
+    owned && (copied === r || copied.op isa _AskedOperation) || !(copied === r || !entries && _plate_fold_description(r) === nothing) ||
+        return push!(recipes, copied)
     total = only(r.outputs)
     given = value!(graph(), total.name, valtype(total))
     push!(recipes, Recipe(r.id, r.inputs, (given,), r.op, r.cost, r.cse_key, r.effectful, r.source),
@@ -262,6 +276,35 @@ function _kept_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{V
     foreach(r -> r.op isa _AuthoredPlateLike && canon_id(g, only(r.outputs).id) in folded ? push!(kept, r) :
         _push_kept!(kept, r, graph, () -> id[] -= 1), recipes)
     _partial_subplan(private[], have, want, kept)
+end
+# What to copy so that the values `ids` of `recipes` can be read after later calls. A value can be a part of what an
+# earlier recipe's call gave, as `v.a` and `v[1]` are. First the recipes that give a copy of their value, which costs
+# nothing for a number, and then those that give one where their operands decide it.
+function _kept_behind(g::Graph, recipes::Vector{Recipe}, ids)
+    owned, asked = Set{Int}(), Set{Int}()
+    for id in ids
+        needed, producer = Set{ValueId}((id,)), nothing
+        for q in Iterators.reverse(recipes)
+            _any_of(v -> canon_id(g, v.id) in needed, q.outputs) || continue
+            producer === nothing && (producer = q)
+            (q.op isa Union{_KeptOperation,_KeptEntries,_SharedCall} || _all_of(v -> _holds_no_array(valtype(v)), q.outputs)) && continue
+            form = _kept_form(q)
+            if form isa Vector{Int} && !isempty(form)
+                push!(asked, q.id)
+            elseif form !== false
+                push!(owned, producer.id)
+                break
+            end
+            _gives_numbers(q) || union!(needed, _operand_ids(g, q.inputs))
+        end
+    end
+    owned, asked
+end
+# `r` as such a recipe, for one that is called and gives no value of its own to the plan.
+function _kept_recipe(r::Recipe, owned::Set{Int}, asked::Set{Int})
+    kept = r.id in owned || r.id in asked ? _kept_recipe(r) : r
+    r.id in owned && (kept === r || kept.op isa _AskedOperation) || return kept
+    Recipe(r.id, r.inputs, r.outputs, _KeptOperation(r.op), r.cost, r.cse_key, r.effectful, r.source)
 end
 # The same graph with room for values of its own.
 _with_private_values(g::Graph) =
