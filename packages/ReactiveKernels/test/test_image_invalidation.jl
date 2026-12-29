@@ -94,6 +94,13 @@ count_drops([
     # `ReactiveKernelsJAXStatisticsExt`, which any package that loads Statistics brings.
     "JAX, Statistics quantile" =>
         :(ReactiveKernelsJAX.call(ctx::ReactiveKernelsJAX.Context, ::typeof(later_function), args::Vector{ReactiveKernelsJAX.Operand}, kw) = nothing),
+    # The other functions of the printer that an extension gives a method for its own function.
+    "JAX, translated call" =>
+        :(ReactiveKernelsJAX.translate_call(ctx::ReactiveKernelsJAX.Context, ::typeof(later_function), args::Vector{ReactiveKernelsJAX.Operand}) = nothing),
+    "JAX, translated call, by position" =>
+        :(ReactiveKernelsJAX.translate_positional(ctx::ReactiveKernelsJAX.Context, ::typeof(later_function), args::Vector{ReactiveKernelsJAX.Operand}) = nothing),
+    "JAX, elementwise call" =>
+        :(ReactiveKernelsJAX.elementwise_call(ctx::ReactiveKernelsJAX.Context, ::typeof(later_function), args::Vector{ReactiveKernelsJAX.Operand}) = nothing),
     "JAX, StaticArrays length, by type" => :(Base.length(::Type{LaterVector}) = 0),
     "JAX, StaticArrays convert" => :(Base.convert(::Type{Array{T}}, ::LaterVector) where {T} = T[]),
     "JAX, StaticArrays convert(Array)" =>
@@ -170,7 +177,7 @@ count_drops([
 if VERSION < v"1.11-"
 @testset "other packages' methods drop no code from the image" begin
 @testset "$label" for (label, probe, shapes) in (
-        ("the image and JAX texts", _IMAGE_PROBE * _TEXT_PROBE * _JAX_PROBE, 81),
+        ("the image and JAX texts", _IMAGE_PROBE * _TEXT_PROBE * _JAX_PROBE, 84),
         ("C++ texts", _TEXT_PROBE * _CPP_PROBE, 11))
     counts = test_image_keeps_code(_PROBE_START * probe, shapes)
     # The log was on while the package and its dependencies loaded.

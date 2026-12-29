@@ -192,7 +192,12 @@ function _partition_loops(p::Plan)
             end
             _pointwise_cell_form(form) || _loop_refusal("no loop for `", only(made.outputs).name,
                 "`, a value of the form ", form.kind)
-            _MadeAtRow(_row_callable(made.op), map(node, Tuple(made.inputs), Tuple(form.roles)), [j in form.leaves for j in eachindex(made.inputs)])
+            held = _held_operands(form) do j
+                T = valtype(made.inputs[j])
+                T <: AbstractArray ? eltype(T) : T
+            end
+            row = _row_recipe(made, form, held; one = GlobalRef(@__MODULE__, :_cell_scalar_element))
+            _MadeAtRow(_row_callable(row.op), map(node, Tuple(made.inputs), Tuple(form.roles)), [j in form.leaves for j in eachindex(made.inputs)])
         end
         atomic, inputs = typeof(op.plate).parameters[2], Base.tail(Tuple(r.inputs))
         rows = _MadeAtRow(op.plate.kernel, map(node, inputs), [!(j in atomic) for j in eachindex(inputs)])
@@ -214,12 +219,24 @@ _row_callable(op::_KernelSourceOp) = op.f
 _row_callable(op) = op
 _with_op(r::Recipe, inputs, op) = Recipe(r.id, Tuple(inputs), r.outputs, op, r.cost, nothing, r.effectful, r.source)
 
-# A callee's prepared kernel for the device: its own, or that of its loops.
+# A prepared kernel for the device. One that finds the entries it reads with an index
+# program calling captured functions (`_cell_captured_rewrites`) is prepared without: that
+# program lists as many positions as the cell reads, so the storage of one slot, measured
+# with one cell, need not suffice for another.
+function _device_prepared(k::PreparedKernel)
+    _cell_runs_captured(k) || return k
+    S = _exact_signature(k)
+    types = S === Nothing ? nothing : Tuple(S.parameters)
+    _with_simplify(k.simplify) do
+        task_local_storage(() -> _prepare_plan(k.plan; _exemplar_types = types), _CELL_INDEX_PROGRAMS, :plain)
+    end
+end
+# A callee's: its own, or that of its loops.
 function _device_prepared(c::KernelCallee)
-    any(r -> r.op isa _PartitionTable, getfield(getfield(c, :spec), :graph).recipes) || return c.prepared
+    any(r -> r.op isa _PartitionTable, getfield(getfield(c, :spec), :graph).recipes) || return _device_prepared(c.prepared)
     p = plan(c.spec)
     loops = _partition_loops(p)
-    loops === p && return c.prepared
+    loops === p && return _device_prepared(c.prepared)
     kernel = prepare(loops; bound = _kernel_bound_pairs(c.spec, c.bound))
     any(f -> f isa _PartitionOrder, kernel.callables) && _loop_refusal(
         "the key is an argument of the kernel `", c.name, "`; bind it with the data (`bound`), so that its rows are sorted once")

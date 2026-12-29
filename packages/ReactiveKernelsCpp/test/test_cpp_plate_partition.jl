@@ -6,6 +6,7 @@ using ReactiveKernels, ReactiveKernelsCpp, Test
 using DifferentiationInterface: AutoEnzyme
 import Enzyme
 include("../../ReactiveKernels/test/plate_partition_cases.jl")
+include("../../ReactiveKernels/test/array_cell_cases.jl")
 
 const TYPES = (; label = Int)
 const DATA = (:row, :y, :unit, :reading)
@@ -279,5 +280,116 @@ called(a, t) = a * t
     end); mod = @__MODULE__)
     spec = plate_cell(kernel, :entries; index = :row, name = :selected)
     @test occursin("exp", string(cpp_source(spec; have = (:x, :s, :picks, :row), want = :selected, types = (; row = Int))))
+end
+
+@testset "C++ reads one row of a dotted call over array cells" begin
+    names, (x, y, g) = keys(ARRAY_CELL_CALLS), ARRAY_CELL_INPUTS
+    sources = [cpp_source(array_cell_selection(call); have = (:x, :y, :g, :row), want = :selected, types = (; row = Int), name)
+               for (name, call) in pairs(ARRAY_CELL_CALLS)]
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "no C++ compiler"
+    else
+        lines = mktempdir() do dir
+            calls = join(("std::printf(\"%.17g\\n\", (double)$name(V(x), V(y), V(g), row));" for name in names), "\n    ")
+            write(joinpath(dir, "main.cpp"), """
+                #include <cstdio>
+                #include <vector>
+                $(join(sources, "\n"))
+                #define V(x) x.data(), (int64_t)x.size()
+                int main() {
+                  std::vector<double> x = $(braced(x)), y = $(braced(y));
+                  std::vector<int64_t> g = $(braced(g));
+                  for (int64_t row = 1; row <= 4; ++row) {
+                    $calls
+                  }
+                }
+                """)
+            run(`$compiler -std=c++17 -O1 $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
+            readlines(`$(joinpath(dir, "main"))`)
+        end
+        values = reshape(parse.(Float64, lines), length(names), 4)
+        @testset "$name" for (k, name) in enumerate(names)
+            @test values[k, :] ≈ array_cell_entries(ARRAY_CELL_CALLS[name]) rtol = 1e-14
+        end
+    end
+end
+
+# Native cells read such an array only at the positions that the function gives.
+# C++ reads the whole array, whatever the index is, and gives the same values.
+place(a, r, j) = a[2 * (r - 1) + j]
+@testset "C++ cells find their indices with a function" begin
+    have, want, types = (:x, :a, :rows, :picks, :row), :selected, (; row = Int)
+    x, a, rows, picks = [0.1, 0.2, 0.3, 0.4], [2, 3, 1, 2], [1, 2], [2, 1]
+    sources, expected = String[], Any[]
+    for cell in (:(sum(field[place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[end - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(field[length(field) - place(a, r, j)] for j in 1:2; init = 0.0)),
+                 :(sum(sum(field[[place(a, r, j), 1]]) for j in 1:2; init = 0.0))),
+        bindings in ((;), (; place)), locality in (:ignore, :error)
+
+        source = :(found_index(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+            field = x[1:4]
+            values = plate(rows) do r
+                $cell
+            end
+            entries = plate(picks) do p
+                exp(values[p])
+            end
+            return entries
+        end)
+        kernel = kernel_from_expr(source; mod = @__MODULE__, bindings)
+        spec = plate_cell(kernel, :entries; index = :row, name = :selected, locality)
+        native = prepare(spec; have, want, bound = (; a, rows, picks))
+        @test length(partition_footprint(native, x, 1).x) < 4
+        push!(sources, cpp_source(spec; have, want, types, name = Symbol(:cell, length(sources) + 1)))
+        append!(expected, [native(x, row) for row in 1:2])
+    end
+    # An array without a row form is still refused by name, as in native preparation.
+    whole = kernel_from_expr(:(found_whole(x::Vector{Float64}, a::Vector{Int}, rows::Vector{Int}, picks::Vector{Int}) = begin
+        field = cumsum(x)
+        values = plate(rows) do r
+            sum(field[place(a, r, j)] for j in 1:2; init = 0.0)
+        end
+        entries = plate(picks) do p
+            exp(values[p])
+        end
+        return entries
+    end); mod = @__MODULE__)
+    @test_throws PartitionLocalityError cpp_source(
+        plate_cell(whole, :entries; index = :row, name = :selected, locality = :error); have, want, types)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "no C++ compiler"
+    else
+        calls = join(("shown([&] { return cell$k(V(x), V(a), V(rows), V(picks), $row); });" for k in eachindex(sources) for row in 1:2), "\n  ")
+        lines = mktempdir() do dir
+            write(joinpath(dir, "main.cpp"), """
+            #include <cstdio>
+            #include <stdexcept>
+            #include <vector>
+            $(join(sources, "\n"))
+            #define V(x) x.data(), (int64_t)x.size()
+            template<class F> void shown(F f) {
+              try { std::printf("%.17g\\n", (double)f()); }
+              catch (const std::out_of_range&) { std::printf("outside\\n"); }
+            }
+            int main() {
+              std::vector<double> x = $(braced(x));
+              std::vector<int64_t> a = $(braced(a)), rows = $(braced(rows)), picks = $(braced(picks));
+              $calls
+              a[0] = 9;
+              shown([&] { return cell1(V(x), V(a), V(rows), V(picks), 2); });
+              shown([&] { return cell1(V(x), V(a), V(rows), V(picks), 1); });
+            }
+            """)
+            run(`$compiler -std=c++17 -O1 $(joinpath(dir, "main.cpp")) -o $(joinpath(dir, "main"))`)
+            readlines(`$(joinpath(dir, "main"))`)
+        end
+        @test parse.(Float64, lines[1:length(expected)]) ≈ expected rtol = 1e-14
+        # Row 1 now reads past the array, and only position 2 picks it.
+        @test lines[end-1] == "outside"
+        @test parse(Float64, lines[end]) ≈ expected[1] rtol = 1e-14
+    end
 end
 end

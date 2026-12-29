@@ -300,6 +300,57 @@ end
     end
 end
 
+# The same allocation through helpers that Julia lowers differently, and that
+# differ between Julia versions too. One takes its arguments in another order.
+@inline inline_matrix(x, m, n) = fill(x, m, n)
+named_matrix(x, m, n) = Base.fill(x, m, n)
+turned_matrix(n, m, x) = fill(x, m, n)
+# These hand out a matrix that others hold as well.
+const HELD_MATRIX = zeros(2, 3)
+held_matrix(x, m, n) = HELD_MATRIX
+passed_matrix(A) = A
+for (name, make) in ((:inline_strip, :(inline_matrix(x, 2, length(strip)))),
+                     (:named_strip, :(named_matrix(x, 2, length(strip)))),
+                     (:turned_strip, :(turned_matrix(length(strip), 2, x))))
+    @eval @traceable function $name(x, strip)
+        out = $make
+        for j in 1:length(strip)
+            out[2, j] = strip[j]
+        end
+        out
+    end
+end
+@kernel function helper_strips(x::Float64, strip::Vector{Float64})
+    inlined = sum(inline_strip(x, strip))
+    named = sum(named_strip(x, strip))
+    turned = sum(turned_strip(x, strip))
+    return inlined, named, turned
+end
+
+@testset "A helper that only allocates counts as the allocation" begin
+    have = (:x, :strip)
+    for want in (:inlined, :named, :turned)
+        src = jax_source(helper_strips; have, want)
+        @test occursin("jax.lax.dynamic_update_slice(", string(src))
+        @test !occursin("fori_loop(", string(src))
+        rk_jax_available() || continue
+        native = prepare(helper_strips; have, want)
+        for strip in (Float64[], [0.5], [1., -2., 4.])
+            r = rk_jax_evaluate(src, :kernel, (1.5, strip); grad=true)
+            @test r.value == native(1.5, strip)
+            @test r.grad == length(strip)
+        end
+    end
+    step(f) = ReactiveKernelsJAX._jax_lowered_step(only(code_lowered(f)))
+    for f in (new_matrix, inline_matrix, named_matrix)
+        allocate, operands... = step(f).args
+        @test getglobal(allocate.mod, allocate.name) === fill
+        @test operands == Core.SlotNumber.(2:4)
+    end
+    @test !Meta.isexpr(step(held_matrix), :call)
+    @test step(passed_matrix) === Core.SlotNumber(2)
+end
+
 @traceable function copy_window(x, offset, strip)
     out = fill(x, length(strip) + 2)
     if x > 0

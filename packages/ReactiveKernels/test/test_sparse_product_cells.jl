@@ -1,5 +1,5 @@
 module SparseProductCellTests
-using ReactiveKernels, DifferentiationInterface, Enzyme, LinearAlgebra, SparseArrays, Test
+using ReactiveKernels, DifferentiationInterface, Enzyme, LinearAlgebra, MutatingFunctions, SparseArrays, Test
 
 # Row `r` of a product over a bound sparse factor reads its operand only at the
 # columns stored in row `r`. A cell computes that operand at those rows, and its
@@ -155,6 +155,27 @@ end
             minimum(@allocated(query(eta, 1)) for _ in 1:3)
         end
         @test bytes[1] == bytes[2]
+    end
+end
+
+# The stored rows of `L` are made while the cell is lowered. A later binding of the same
+# cell computes with its own, and leaves the kernels before it as they were.
+@testset "another sparse factor of the same type for the same cell: $way" for (way, ready) in (
+        ("ordinary", (cache, cell, eta; kw...) -> prepare!(cache, cell; kw...)),
+        ("the kernel's own cache", (cache, cell, eta; kw...) -> prepare(cell; kw..., exemplars = (eta, 1))),
+        ("non-allocating", (cache, cell, eta; kw...) -> prepare_nonallocating(prepare!(cache, cell; kw...), eta, 1)))
+    dense = blocks(6)
+    others = copy(dense)
+    others[1, 5], others[6, 2] = 3.0, 5.0
+    eta = [0.2 * sin(1.3 * (i + 6j)) for i in 1:6, j in 1:4]
+    cell, y = [1, 8, 15, 24], [0.1, 0.2, 0.3, 0.4]
+    factors = (sparse(dense), 2 .* sparse(dense), sparse(others), dense, sparse(dense))
+    spec = plate_cell(matrix_walk, :terms; index = :i, locality = :error)
+    cache = PreparationCache()
+    kernels = [ready(cache, spec, eta; have = (:eta, :L, :cell, :y, :i), want = :terms_cell,
+                     bound = (; L, cell, y)) for L in factors]
+    for (L, kernel) in zip(factors, kernels), i in eachindex(cell)
+        @test kernel(eta, i) ≈ -((L * eta)[cell[i]] - y[i])^2 / 2
     end
 end
 

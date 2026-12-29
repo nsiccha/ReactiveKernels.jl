@@ -1810,7 +1810,7 @@ end
     @test ReactiveKernelsJAX._jax_with_order(ex, pass) === ex
 
     callee = head -> ReactiveKernelsJAX._jax_static_callee(@__MODULE__, head, ())
-    holds(ex) = ReactiveKernelsJAX._jax_holds_function(ex, Set{Symbol}(), Set{Symbol}(), callee, Dict{Any,Any}())
+    holds(ex) = ReactiveKernelsJAX._jax_holds_function(ex, Set{Symbol}(), Set{Symbol}(), callee, ReactiveKernels._AnyTable())
     @test !holds(:(second_square.(x)))
     @test holds(:(second_scaling.(x)))
 

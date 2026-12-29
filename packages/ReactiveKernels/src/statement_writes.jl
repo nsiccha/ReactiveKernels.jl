@@ -40,7 +40,7 @@ end
 # Whether `ex` calls a function `f!` that is not one of Julia's own.
 _calls_own_writer(ex, mod) = ex isa Expr && (_any_of(a -> _calls_own_writer(a, mod), ex.args) ||
     ex.head in (:call, :.) && _is_writing_name(ex.args[1]) && !_is_julias(_written_callee(mod, ex.args[1])))
-_is_julias(f) = f isa Function && Base.moduleroot(_parentmodule(f)) in (Base, Core, LinearAlgebra, Random)
+_is_julias(f) = f isa Function && _module_root(_parentmodule(f)) in (Base, Core, LinearAlgebra, Random)
 
 # A declared integer takes one entry, just like a loop counter. It can select
 # an array to write into even when the integer itself cannot be written into.

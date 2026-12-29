@@ -5,7 +5,7 @@
 const READS_BITS = Set{Any}(Any[reinterpret, Core.bitcast, Base.significand, Base.exponent, Base.frexp])
 # Julia's own code differs between versions. It is read only on those on which the cases
 # in `test/calls.jl` have passed: 1.10 in every run of the tests, the others by hand on
-# this file alone, last on 1.11.9, 1.12.7 and 1.13.2. Run them there after a change.
+# this file alone, last on 1.11.9, 1.12.7 and 1.13.5. Run them there after a change.
 # Elsewhere every answer but that for a shape is that bits may be handed out.
 const CHECKED_VERSIONS = ((1, 10), (1, 11), (1, 12), (1, 13))
 const CAN_READ_CODE = (VERSION.major, VERSION.minor) in CHECKED_VERSIONS && isempty(VERSION.prerelease)
@@ -86,9 +86,10 @@ hands on, applies a reader of bits to a floating-point value or is given bits by
 function of Julia's. What it does with them then does not matter. The code is read
 before functions are inlined, where a step still shows whose source it is from.
 
-Not read is a method that the author adds to one of Julia's functions for a type of
-their own, such as `Base.Float64(x::Mine)`, where Julia's code calls it, as `sum` does.
-If it puts the bits into a floating-point number, the answer is `false` all the same.
+Julia's own code is read on only along calls that carry a type or a function of the author's: there it
+calls what the author has written for such a type, as `Base.Float64(x::Mine)` in `sum(Float64, xs)`.
+A function is enough: in `sum(Float64, (Mine(v) for v in x))` it makes the object, and no type names that.
+A call whose types Julia does not work out there ends the way, and the answer is `false` all the same.
 
 `here` is `false` for a function that is handed on, such as the body of a
 comprehension. Julia calls it later, and the types of its arguments are not known here.
@@ -97,10 +98,61 @@ function author_reads_bits(sig, seen = Set{Any}(), here::Bool = true)
     (sig, here) in seen && return false
     push!(seen, (sig, here))
     called = Base._which(sig; raise = false)
-    (called === nothing || of_julia(called.method.module)) && return false
+    called === nothing && return false
+    julias = of_julia(called.method.module)
+    julias && !(here && any(of_the_author_inside, sig.parameters)) && return false
+    # It is asked for the type of a result, and runs nothing of the author's.
+    signature_function(sig) === Core.Compiler.return_type && return false
     found = Base.code_typed_by_type(sig; optimize = false)
+    julias && return any(c -> first(c) isa Core.CodeInfo && calls_a_reader(first(c), seen), found)
     # Several methods where the types are not known.
     isempty(found) || any(c -> !(first(c) isa Core.CodeInfo), found) || any(c -> asks_for_bits(first(c), seen, here), found)
+end
+"Whether Julia's `code` calls a function of the author's that asks for bits, itself or further inside. A step that throws does not count."
+function calls_a_reader(code::Core.CodeInfo, seen)
+    code.ssavaluetypes isa Vector || return false
+    type_of, value_of = types_and_values(code)
+    any(enumerate(code.code)) do (i, s)
+        Meta.isexpr(s, :(=)) && (s = s.args[2])
+        Meta.isexpr(s, :call) && type_of(Core.SSAValue(i)) !== Union{} || return false
+        head, types, values = operands_of(s, code, type_of, value_of)
+        !(values[1] isa Core.Builtin) && any(F -> may_call_a_reader(F, types, seen), Base.uniontypes(head))
+    end
+end
+function may_call_a_reader(head, types, seen)
+    any(of_the_author_inside, Any[head; types]) || return false
+    Base._which(Tuple{head,types...}; raise = false) === nothing || return author_reads_bits(Tuple{head,types...}, seen)
+    # It is known only that a type is called, or not with what: each method that it can be and that is declared for a
+    # type of the author's. One that would not be called counts too.
+    head === DataType && (head = Type)
+    head <: Type || isconcretetype(head) || return false
+    found = Base._methods_by_ftype(Tuple{head,types...}, -1, Base.get_world_counter())
+    declared(m) = any(of_the_author_inside, Base.unwrap_unionall(m.method.sig).parameters[2:end])
+    any(m -> declared(m) && author_reads_bits(m.spec_types, seen, false), found)
+end
+"The type of the function that the call `s` calls, the types of its operands, and the values of all of them where they are known, the function first."
+function operands_of(s, code, type_of, value_of)
+    values = Any[value_of(a) for a in s.args]
+    head, types = type_of(s.args[1]), Any[type_of(a) for a in s.args[2:end]]
+    if values[1] === Core._apply_iterate && all(((a, T),) -> knows_entries(code, a, T), zip(s.args[4:end], types[3:end]))
+        # `f(xs...)`, where it is known what stands in `xs`.
+        head, types = types[2], Any[T for (a, each) in zip(s.args[4:end], types[3:end]) for T in entry_types(code, a, each)]
+        values = Any[values[3]; Any[T isa DataType && isdefined(T, :instance) ? T.instance : nothing for T in types]]
+    end
+    head, types, values
+end
+"""
+Whether it is known what stands in the operand `x` of type `T`: in a tuple, and in a `SimpleVector` that the compiler
+has as a constant, as it can have `T.parameters` in `tuple(T.parameters...)`. StaticArrays reads the size of an array that way.
+"""
+knows_entries(code, x, T) = T <: Tuple && isconcretetype(T) ||
+    T === Core.SimpleVector && x isa Core.SSAValue && code.ssavaluetypes[x.id] isa Core.Const
+"The types of the entries of `x` of type `T`, a tuple or a known `SimpleVector`. That one says `DataType` where `Float64` stands in it, and Julia keeps `Type{Float64}` beside it."
+function entry_types(code, x, T)
+    known = x isa Core.SSAValue ? code.ssavaluetypes[x.id] : nothing
+    known isa Core.Const && return Any[Core.Typeof(value) for value in known.val]
+    known isa Core.PartialStruct && length(known.fields) == fieldcount(T) || return fieldtypes(T)
+    Any[F === Vararg || F isa Core.TypeofVararg ? D : Core.Compiler.widenconst(F) for (F, D) in zip(known.fields, fieldtypes(T))]
 end
 function asks_for_bits(code::Core.CodeInfo, seen, here)
     code.ssavaluetypes isa Vector || return !is_constant(code)
@@ -111,13 +163,7 @@ function asks_for_bits(code::Core.CodeInfo, seen, here)
         # What an object or a closure holds can be called later.
         Meta.isexpr(s, (:new, :splatnew)) && any(a -> handed_on_reads_bits(type_of(a), seen), s.args[2:end]) && return true
         Meta.isexpr(s, :call) || continue
-        values = Any[value_of(a) for a in s.args]
-        head, types = type_of(s.args[1]), Any[type_of(a) for a in s.args[2:end]]
-        if values[1] === Core._apply_iterate && all(T -> T <: Tuple && isconcretetype(T), types[3:end])
-            # `f(xs...)`, where it is known what stands in `xs`.
-            head, types = types[2], Any[T for each in types[3:end] for T in fieldtypes(each)]
-            values = Any[values[3]; Any[T isa DataType && isdefined(T, :instance) ? T.instance : nothing for T in types]]
-        end
+        head, types, values = operands_of(s, code, type_of, value_of)
         is_input_check(values[1]) && ((head, types, values) = (types[1], types[2:end], values[2:end]))
         # One of two is called in `(c ? f : g)(x)`. Each is looked at by itself.
         heads = Base.uniontypes(head)
@@ -137,6 +183,8 @@ function call_asks_for_bits(head, types, values, result, seen, here)
     method = Base._which(callee; raise = false)
     # Read with the types it is called with, and so is a function among its arguments.
     method !== nothing && !of_julia(method.method.module) && return author_reads_bits(callee, seen, here)
+    # Julia's code calls the author's methods for a type of theirs, with the types that are known there.
+    method !== nothing && !(values[1] isa Core.Builtin) && author_reads_bits(callee, seen, here) && return true
     # Julia's code calls what it is given, and what it is itself made of, as a `ComposedFunction` is.
     values[1] in ONLY_LOOKS || !any(T -> handed_on_reads_bits(T, seen), of_the_author(head) ? types : Any[head; types]) ||
         return true
@@ -199,6 +247,13 @@ those that `T` names, and those of the fields of the author's own types.
 """
 held_in(T) = filter(of_the_author, named_in(T, Any[], true))
 """
+Whether `T` names a type of the author's, also inside of a type that is itself the value, as
+`Tuple{Mine}` is in `convert(Tuple{Mine}, xs)`: Julia's code makes a `Mine` there.
+"""
+of_the_author_inside(T) = any(named_in(T, Any[], true)) do N
+    of_the_author(N) || N isa DataType && N <: Type && any(of_the_author_inside, N.parameters)
+end
+"""
 Every type that `T` names, itself among them. A tuple, an array, a `ComposedFunction` or
 a closure names in its type what it holds.
 """
@@ -221,7 +276,9 @@ function named_in(T, found = Any[], fields = false)
 end
 "Whether `f(check, args...)` is the core's way to call `check(args...)`. It is read as that call."
 is_input_check(f) = false
-of_julia(m::Module) = Base.moduleroot(m) in (Base, Core)
+# From Julia 1.12 on the compiler is a top module of its own.
+const THE_COMPILER = Base.moduleroot(Core.Compiler)
+of_julia(m::Module) = Base.moduleroot(m) in (Base, Core, THE_COMPILER)
 "Whether nothing is left of a function but a value that the compiler has found, as Julia writes it from 1.11 on."
 is_constant(code::Core.CodeInfo) = length(code.code) == 1 && only(code.code) isa Core.ReturnNode &&
     !(isdefined(only(code.code), :val) && only(code.code).val isa Union{Core.SSAValue,Core.Argument,Core.SlotNumber})

@@ -81,6 +81,6 @@ ReactiveKernels.@_record_source function ReactiveKernels._logrising_gamma_differ
     return value, slope
 end
 
-ReactiveKernels.@_record_source ReactiveKernels._logrising_count_partial(a, m) = SpecialFunctions.digamma(a + m)
+ReactiveKernels.@_record_source ReactiveKernels._logrising_count_partial(a, m) = SpecialFunctions.digamma(float(a) + m)
 
 end

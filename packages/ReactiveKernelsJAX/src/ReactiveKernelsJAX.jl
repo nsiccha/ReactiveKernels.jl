@@ -77,8 +77,8 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _bound_shape_context, _bound_shape_type, _broadcast_operator_callee, _cell_gather_alone,
     _cell_row_plan, _check_arguments_known, _cholesky_lower, _concrete_value_type, _dict_from,
     _display_text, _each, _emission_graph_copy, _emit_ready_checks!, _field, _gathered_sum_plan,
-    _has_plate_cells, _has_source, _hoist_plan_plates, _holds_label, _identity_array_eltype,
-    _input_check, _is_authored_plate_op, _jax_text_checks, _join_first_cell_guards!,
+    _has_plate_cells, _has_source, _held_operands, _hoist_plan_plates, _holds_label, _identity_array_eltype,
+    _input_check, _is_authored_plate_op, _items, _jax_text_checks, _join_first_cell_guards!,
     _kernel_assignment_head, _kernel_branch_unwrap, _kernel_collect_symbols!,
     _kernel_destructure_first, _kernel_endpoint_source_module, _kernel_free_ports,
     _kernel_literal_power, _kernel_mentions, _kernel_native_broadcasts, _kernel_object_name,
@@ -90,7 +90,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _nested_loop_iterations, _one_part_cell_form, _only_indexed, _parentmodule, _partial_constants,
     _partial_prefix_type, _partial_prefix_values, _partial_source_op, _partial_split,
     _partial_split_parts, _partial_subplan, _partition_lanes_op, _partition_order,
-    _plain_sum_recipe, _plate_array_fold, _plate_atomic, _plate_batching_positions,
+    _plain_sum_recipe, _plate_array_fold, _plate_batching_positions,
     _plate_batching_reduce, _plate_dependencies, _plate_repeated_logsumexp, _pointwise_cell_form,
     _prepare_plan, _provided_source, _push_each!, _random_index_candidate, _random_signed_uniform,
     _readonly_gather, _recipe_line, _recipe_source_names, _record_array, _record_entries,
@@ -99,6 +99,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _rk_log1m_sigmoid, _rk_log1p_neg_of, _rk_log1p_of, _rk_log_add_of, _rk_log_odds_of, _rk_log_of,
     _rk_log_one_minus_of, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_sigmoid, _rk_log_unit_of,
     _rk_logit_of, _rk_logsumexp, _rk_minus_one_of, _rk_one_minus_of, _rk_pow_of, _rk_sqrt_of,
+    _row_recipe,
     _rule_activity, _rule_step_check, _rule_step_declared_type, _runtime_call, _runtime_check,
     _runtime_collect, _rw_float, _same_source, _scan_has_history, _scan_includes_init, _simplify,
     _slice, _source_captures, _source_first_cell_values, _source_native, _source_plate_split,
@@ -127,6 +128,7 @@ include("jax_chain_scan.jl")
 include("jax_optional.jl")
 include("jax_masked_factors.jl")
 include("jax_polynomial.jl")
+include("jax_tuple_broadcasts.jl")
 include("jax_value_ports.jl")
 include("jax_derivative_rules.jl")
 include("jax_value_and_gradient.jl")
