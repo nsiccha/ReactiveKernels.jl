@@ -1582,7 +1582,7 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
 end
 # `v` under a name of this frame.
 _host_renamed(ctx::_JaxContext, name, v::_PyVal) =
-    _PyVal(name, v.T, true, "", "", 0, _jax_typed_origin(ctx, v, nothing))
+    _PyVal(name, v.T, true, "", "", 0, _jax_typed_origin(ctx, v, _jax_known_array(v) ? v.origin : nothing))
 
 # `v` as an array like `target` stores it. NumPy cuts off what an array of integers
 # does not hold, where Julia throws an InexactError.
@@ -2209,7 +2209,7 @@ end
 function _host_joined(code, a::_PyVal, b::_PyVal, condition)
     a === b && a.code == code && _jax_authored_has_types(a) && return a
     value = _PyVal(code, _host_join(a.T, b.T), true, "", "", 0, _jax_sometimes(a, b))
-    _jax_mixed_arms(a, b) ? _jax_authored_branch_types(value, a, b, condition) : value
+    _jax_mixed_arms(a, b) || _jax_is_array(value.T) ? _jax_authored_branch_types(value, a, b, condition) : value
 end
 
 # Either arm can reassign even a plain local that held the predicate. Keep
@@ -2409,10 +2409,11 @@ function _host_iterable(ctx::_JaxContext, iter)
         if f === Colon() && length(args) == 2
             lo, hi = _jax_expr(ctx, args[1]), _jax_expr(ctx, args[2])
             _each(v -> _jax_python_value(ctx, v), (lo, hi))
-            _jax_range_of_ints(ctx, lo, hi)
+            E = _jax_unit_range_eltype(ctx, lo, hi)
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
-            return "range(" * lo.code * ", " * _jax_plus_one(_jax_range_end(ctx, hi)) * ")", Int
+            indices = "range(" * lo.code * ", " * _jax_plus_one(_jax_range_end(ctx, hi)) * ")"
+            return E === Int ? indices : "map(" * _host_dtype(E) * ", " * indices * ")", E
         elseif f === Colon() && length(args) == 3
             lo, step, hi = _vector(a -> _jax_expr(ctx, a), _PyVal, args)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
@@ -6274,6 +6275,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     returned = Set{ValueId}(canon_id(p.graph, c.id) for c in split.constants)
     for (v, T, param, name) in _zip(params, raw_types, input_locals, param_names)
         known[v.name::Symbol] = _PyVal(param, T, true)
+        T isa Type && T <: Array{<:Number} && (mod.helper_names[(:input_type, scope, param)] = T)
         code = _host_input!(ctx, param, T, (name,))
         code == param || _jax_emit!(ctx, param * " = " * code)
         # A raw value that only the definitions read is no value of the program.

@@ -659,3 +659,142 @@ end
         @test check(line) === nothing
     end
 end
+
+module JAXObservedTypes
+using ReactiveKernels, Test
+include(joinpath(@__DIR__, "jax_python.jl"))
+# Pass the declared width to the emitted Python function.
+_rk_py_input(n::Int32) = "np.int32(" * string(n) * ")"
+
+kind(::Int64) = 1.0
+kind(::Float64) = 2.0
+common(x::Real) = x + 3.0
+common(x::String) = length(x)
+array_kind(::AbstractVector) = 1.0
+array_kind(::Vector) = 2.0
+
+# No type identity comparison anywhere in these programs. Each one is a whole
+# recipe so the preparation cases exercise the same body in prepare_data.
+const PROGRAMS = [
+    :subtype_branch => :(begin x = c > 0 ? 1 : 2.0; typeof(x) <: Integer ? c + d : c - d end),
+    :method_branch => :(begin x = c > 0 ? 1 : 2.0; kind(x) * c + d end),
+    :method_loop => :(begin x = 1; r = 0.0; for i in 1:3; r += kind(x) * c; x += 0.5; end; r + d end),
+    :view_isa => :(begin x = view([c, d], 1:2); x isa Vector ? c + d : c - d end),
+    :flags_isa => :(begin x = [c, d] .> 0; x isa Vector ? c + d : c - d end),
+    :range_isa => :(begin x = (1:3) .* 2; x isa Vector ? c + d : c - d end),
+    :view_subtype => :(begin x = view([c, d], 1:2); typeof(x) <: Vector ? c + d : c - d end),
+    :branch_isa => :(begin x = [1, 2, 3]; if d > 0; x = 1:3; end; x isa Vector ? c + d : c - d end),
+    :branch_dtypes => :(begin x = [1, 2]; if d > 0; x = [1.0, c]; end; sum(x) + d end),
+    :branch_lengths => :(begin x = [1.0, 2.0]; if d > 0; x = [1.0, 2.0, c]; end; sum(x) + d end),
+    :view_target => :(begin x = [c, d]; y = view(x, 1:2); x isa typeof(y) ? c : d end),
+    :same_storage => :(begin x = [c, d]; if d > 0; x = view(x, 1:2); end; x isa Vector ? c : d end),
+    :both_vectors => :(begin x = [c, d]; if d > 0; x = [1.0, c, d]; end; x isa Vector ? c : d end),
+    :literal_method => :(array_kind([c, d]) * c + d),
+    :direct_lengths => :(begin x = d > 0 ? [1.0, c] : [1.0, c, 2.0]; sum(x) + d end),
+    :range_value => :(begin r = 0.0; for i in Int32(1):Int32(3); r += typeof(i) <: Int32 ? c * i : d; end; r end),
+    :after_loop => :(begin x = 1; for i in 1:Int(floor(abs(d))); x += 0.5; end; kind(x) * c + d end),
+    :after_while => :(begin x = 1; i = 0; while i < abs(d); x += 0.5; i += 1; end; typeof(x) <: Integer ? c : d end),
+    :method_of_view => :(array_kind(view([c, d], 1:2)) * c + d),
+    :method_of_entries => :(begin x = c > 0 ? 1 : 2.0; sum(kind.(x) .* [c, d]) end),
+    :unrelated => :(begin x = c > 0 ? 1 : 2.0; y = [x, 1]; c isa Real ? sum(y) : d end),
+    :same_method => :(begin x = c > 0 ? 1 : 2.0; common(x) * c + d end),
+    :same_test => :(begin x = c > 0 ? 1 : 2.0; typeof(x) <: Real ? c + d : c - d end),
+    :same_loop => :(begin x = 1; r = 0.0; for i in 1:Int(floor(abs(d))); r += x isa Real ? common(x) : -c; x += 0.5; end; c * common(x) + r end),
+    :abstract_array => :(begin x = view([c, d], 1:2); x isa AbstractVector && typeof(x) <: AbstractVector{Float64} ? c : d end),
+    :disjoint_array => :(begin x = [c, d] .> 0; x isa Matrix || typeof(x) <: Vector{Int} ? c : d end),
+    :literal => :(begin x = [c, d]; x isa Vector && typeof(x) <: Vector{Float64} ? c : d end),
+]
+for (name, body) in PROGRAMS
+    @eval @traceable $name(c, d) = $body
+    @eval @kernel $(Symbol(:device_, name))(c::Float64, d::Float64) = begin r = $name(c, d) end
+    @eval @kernel $(Symbol(:host_, name))(a::Float64, c::Float64, d::Float64) = begin
+        q = $name(c, d)
+        r = a * q
+    end
+end
+@traceable isa_ifelse(c, n) = begin x = ifelse(c > 0, n, 1); x isa Int64 ? c + 1.0 : c - 1.0 end
+@kernel device_isa_ifelse(c::Float64, n::Int32) = begin r = isa_ifelse(c, n) end
+@kernel host_isa_ifelse(a::Float64, c::Float64, n::Int32) = begin q = isa_ifelse(c, n); r = a * q end
+@traceable isa_range(c) = begin r = 0.0; for i in Int32(1):Int32(3); r += i isa Int64 ? c : 1.0; end; r end
+@kernel device_isa_range(c::Float64) = begin r = isa_range(c) end
+@kernel host_isa_range(a::Float64, c::Float64) = begin q = isa_range(c); r = a * q end
+
+@kernel declared(c::Float64, v::Vector{Float64}) = begin
+    r = v isa Vector && typeof(v) <: Vector{Float64} ? c : -c
+end
+@kernel prepared(a::Float64, v::Vector{Float64}) = begin
+    q = v isa Vector && typeof(v) <: Vector{Float64} ? sum(v) : -sum(v)
+    r = a * q
+end
+
+# Each refused call must name the operation that could have changed the answer.
+const REFUSED = Dict(
+    :view_target => "target of `isa`",
+    :same_storage => "`isa` cannot be decided",
+    :method_branch => "which method of `kind`",
+    :method_loop => "which method of `kind`",
+    :method_of_entries => "which method of `kind`",
+    :method_of_view => "which method of `array_kind`",
+    :after_loop => "which method of `kind`",
+    :after_while => "`<:` cannot be decided",
+    :view_isa => "`isa` cannot be decided",
+    :flags_isa => "`isa` cannot be decided",
+    :range_isa => "`isa` cannot be decided",
+    :view_subtype => "`<:` cannot be decided",
+)
+
+@testset "Julia's type tests and method choices in the module and prepare_data" begin
+    cases = NamedTuple[]
+    # Use one export with both outcomes of each choice. The last two
+    # magnitudes of d also exercise a loop with no steps.
+    pairs = ((7.0, 2.0), (-7.0, 2.0), (0.5, -2.0), (7.0, 0.5), (-7.0, 0.0))
+    for name in (first.(PROGRAMS)..., :isa_ifelse, :isa_range)
+        inputs = name === :isa_range ? ((7.5,), (-7.5,)) :
+                 name === :isa_ifelse ? ((7.5, Int32(5)), (-7.5, Int32(5))) : pairs
+        names = name === :isa_range ? (:c,) : name === :isa_ifelse ? (:c, :n) : (:c, :d)
+        f = getglobal(@__MODULE__, name)
+        for host in (false, true)
+            kernel = getglobal(@__MODULE__, Symbol(host ? :host_ : :device_, name))
+            have, data = host ? ((:a, names...), names) : (names, nothing)
+            message = !host && name === :branch_dtypes ? "an array whose element type depends on the data" :
+                      get(REFUSED, name, nothing)
+            if message !== nothing
+                err = try
+                    jax_source(kernel; have, data, want = :r)
+                catch e
+                    e
+                end
+                @test err isa JAXEmissionError && occursin(message, sprint(showerror, err))
+                continue
+            end
+            src = jax_source(kernel; have, data, want = :r)
+            if !host && name === :same_loop
+                @test count("jax.lax.fori_loop(", string(src)) == 1
+            end
+            for x in inputs
+                args = host ? (1.5, x...) : x
+                native = host ? (a -> a * f(x...)) : (c -> f(c, Base.tail(x)...))
+                value = native(first(args))
+                slope = first(rk_fd_gradient(v -> native(v[1]), [first(args)]))
+                push!(cases, (; name, src, args, value, slope, grad = true, prepare = host))
+            end
+        end
+    end
+    for (k, data) in ((declared, nothing), (prepared, (:v,)))
+        host = k === prepared
+        src = jax_source(k; have = host ? (:a, :v) : (:c, :v), data, want = :r)
+        for v in ([1.0, 2.0], [-4.0])
+            slope = host ? sum(v) : 1.0
+            push!(cases, (; name = :declared, src, args = (2.0, v), value = 2slope, slope, grad = true, prepare = host))
+        end
+    end
+    if rk_jax_available()
+        @testset "$(c.name) at $(c.args)" for (c, got) in zip(cases, rk_jax_evaluate_cases(cases))
+            @test haskey(got, :value) && got.value ≈ c.value
+            @test haskey(got, :grad) && isapprox(got.grad, c.slope; rtol = 1e-5, atol = 1e-6)
+        end
+    else
+        @test_skip false
+    end
+end
+end
