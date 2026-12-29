@@ -2024,7 +2024,7 @@ function _rw_loop_version(ctx::_RwContext, env, helper::Symbol, operands,
     for (operand, p) in loop.versions
         p === part && return operand
     end
-    operand = Symbol("#stable_operand#", ctx.reads[] += 1)
+    operand = Symbol(_RW_OPERAND, ctx.reads[] += 1)
     push!(loop.versions, operand => part)
     operand
 end
@@ -2734,6 +2734,8 @@ struct _RwOrigins
     stored::Set{Symbol}                 # the arrays that it writes into
     read::Base.RefValue{Bool}
     calls::Base.RefValue{Int}           # the calls of other functions, or -1 before they are counted
+    certain::Base.RefValue{Bool}        # whether one of them is such a call whatever the types of the parameters
+    given::Set{Symbol}                  # else the parameters whose types tell
     safe::Set{Symbol}                   # names that hold no such storage
     data::Dict{Symbol,Bool}             # whether a name holds no function
 end
@@ -2744,7 +2746,7 @@ function _RwOrigins(signature::Expr, body)
         foreach(name -> types[name] = T, _kernel_assignment_names!(Set{Symbol}(), arg))
     end
     _RwOrigins(body, types, get(task_local_storage(), _INNER_PROGRAM, false)::Bool, Dict{Symbol,Vector{Any}}(), Set{Symbol}(),
-        Ref(false), Ref(-1), Set{Symbol}(), Dict{Symbol,Bool}())
+        Ref(false), Ref(-1), Ref(false), Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Bool}())
 end
 # `f(args...)`, which prepares the step of a scan or a kernel that another one calls: what it is given can be
 # what a function gave before, as in an earlier step.
@@ -2801,17 +2803,18 @@ function _rw_keep_operands(st, parts, ctx::_RwContext, env)
     for x in _rw_call_operands!(Any[], value)
         origins = _rw_origins(ctx)
         x isa Symbol && x in origins.safe && continue
-        asked, seen = Symbol[], Set{Symbol}()
-        shared = _rw_storage_of!(asked, x, ctx, env, seen)
+        shared, asked, seen = _rw_storage_of(x, ctx, env)
         if shared == _RW_NOT_SHARED && isempty(asked)
             union!(origins.safe, seen)
             continue
         end
-        _rw_call_count(ctx) > 1 || _any_of(name -> name in origins.stored || origins.inner && haskey(origins.types, name), seen) ||
-            continue
+        _rw_call_count(ctx) > 1 ||
+            _any_of(name -> name in origins.stored || origins.inner && haskey(origins.types, name), seen) || continue
         _rw_available(x, ctx, env) || return nothing
-        push!(at, x => shared == _RW_NOT_SHARED ? Expr(:call, GlobalRef(@__MODULE__, :_owned_copy_beside), x, asked...) :
-                       shared == _RW_ENTRIES_SHARED ? Expr(:call, GlobalRef(@__MODULE__, :_owned_entries), x) : _owned_argument(x))
+        beside = shared == _RW_NOT_SHARED ? asked : origins.certain[] ? nothing : sort!(collect(origins.given))
+        copied(f, args...) = Expr(:call, GlobalRef(@__MODULE__, f), x, args...)
+        push!(at, x => beside !== nothing ? copied(:_owned_copy_beside, beside...) :
+                       shared == _RW_ENTRIES_SHARED ? copied(:_owned_entries) : _owned_argument(x))
     end
     isempty(at) && return nothing
     fresh = isempty(ctx.named) || (last(ctx.named)::_RwNamed).statements !== parts
@@ -2895,18 +2898,29 @@ end
 # its own, or `x`. Where the function is among the values of the names `asked`, their types tell. An
 # input of the program is taken to be no result of a function that the program calls, but for an inner program.
 const _RW_NOT_SHARED, _RW_ENTRIES_SHARED, _RW_SHARED = 0, 1, 2
-function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, seen::Set{Symbol})::Int
-    of(a) = _rw_storage_of!(asked, a, ctx, env, seen)
+function _rw_storage_of(x, ctx::_RwContext, env)
+    asked, levels = Symbol[], Dict{Symbol,Int}()
+    # A name can be computed from itself, as in a loop: again until nothing changes.
+    while true
+        before, seen = copy(levels), Set{Symbol}()
+        shared = _rw_storage_of!(asked, x, ctx, env, levels, seen)
+        levels == before && return (; shared, asked, seen)
+    end
+end
+function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, levels::Dict{Symbol,Int}, seen::Set{Symbol})::Int
+    of(a) = _rw_storage_of!(asked, a, ctx, env, levels, seen)
     # Reads all, for the names in `seen`.
     most(all) = (n = _RW_NOT_SHARED; foreach(a -> n = max(n, of(a)), all); n)
     entries(shared) = min(shared, _RW_ENTRIES_SHARED)
     if x isa Symbol
-        x in seen && return _RW_NOT_SHARED
+        x in seen && return get(levels, x, _RW_NOT_SHARED)
         push!(seen, x)
         origins = _rw_origins(ctx)
         values = _rw_assigned_values(origins, x)
-        given = origins.inner && haskey(origins.types, x) ? _RW_SHARED : _RW_NOT_SHARED
-        return values === nothing ? given : max(given, most(values))
+        shared = origins.inner && haskey(origins.types, x) ? _RW_SHARED : _RW_NOT_SHARED
+        values === nothing || (shared = max(shared, most(values)))
+        shared == _RW_NOT_SHARED || (levels[x] = shared)
+        return shared
     end
     x isa Expr || return _RW_NOT_SHARED
     _constant_slot(x) === nothing || return _RW_NOT_SHARED
@@ -2921,18 +2935,18 @@ function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, seen::S
         return _all_of(ask, @view x.args[3:end]) ? of(x.args[2]) : _RW_SHARED
     end
     # A dotted call makes an array of its own, whose entries can be what the function gives, and
-    # `f.(Ref(x))` is one of these. Of functions of numbers they are numbers.
-    _rw_materialize_step(x, ctx) && return _rw_dots_numbers(last(x.args)) ? _RW_NOT_SHARED : entries(of(last(x.args)))
+    # `f.(Ref(x))` is what the function gives. Of functions of numbers the entries are numbers.
+    dotted(a) = _rw_dots_numbers(a) ? _RW_NOT_SHARED : _rw_has_axis(a, ctx, Set{Symbol}()) ? entries(of(a)) : of(a)
+    _rw_materialize_step(x, ctx) && return dotted(last(x.args))
     op, args = _rw_operation(x, ctx)
     if op isa Recipe
         given = most(args)
-        length(args) == length(op.inputs) && !_calls_others(op) && _all_of(i -> ask(args[i]), _asked_inputs(op)) &&
-            given == _RW_NOT_SHARED && return _RW_NOT_SHARED
-        return op.source isa Expr && _cell_dotted_call(op.source) ? _RW_ENTRIES_SHARED : _RW_SHARED
+        return length(args) == length(op.inputs) && !_calls_others(op) && _all_of(i -> ask(args[i]), _asked_inputs(op)) &&
+            given == _RW_NOT_SHARED ? _RW_NOT_SHARED : _RW_SHARED
     end
     _rw_holds_nothing(op) && return _RW_NOT_SHARED
     if _rw_materializes(op) && length(args) == 1
-        return _rw_dots_numbers(args[1]) ? _RW_NOT_SHARED : entries(of(args[1]))
+        return dotted(args[1])
     elseif _rw_is_broadcasted(op)
         f, given = _rw_resolve(first(args), @__MODULE__), most(@view args[2:end])
         return _rw_numbers(f) || !_rw_runs_others(f) && _all_of(ask, @view args[2:end]) ? given : _RW_SHARED
@@ -2949,6 +2963,28 @@ function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, seen::S
 end
 # The functions whose result is an operand, or an array of the same entries.
 _rw_gives_operand(op) = _any_of(g -> g === op, (Base.broadcastable, Base.Broadcast.preprocess, _plate_finish_output))
+# Whether `x` is known to have an axis, so that a dotted call that reads it makes an array.
+function _rw_has_axis(x, ctx::_RwContext, seen::Set{Symbol})
+    of(a) = _rw_has_axis(a, ctx, seen)
+    if x isa Symbol
+        x in seen && return false
+        push!(seen, x)
+        origins = _rw_origins(ctx)
+        T, values = get(origins.types, x, nothing), _rw_assigned_values(origins, x)
+        T === nothing && return values !== nothing && _all_of(of, values)
+        return T <: AbstractArray && !(AbstractArray{<:Any,0} <: T || T <: AbstractArray{<:Any,0})
+    end
+    x isa Expr || return false
+    inner = _rw_parts_of(x)
+    inner === nothing || return !isempty(inner) && (_symbol_in(x.head, (:tuple, :vect)) || _all_of(of, inner))
+    x.head === :call || return false
+    copied = _rw_copied(x, ctx)
+    copied === nothing || return of(copied)
+    _rw_materialize_step(x, ctx) && return of(last(x.args))
+    op, args = _rw_operation(x, ctx)
+    _rw_is_broadcasted(op) && return _any_of(of, @view args[2:end])
+    (_rw_materializes(op) || _rw_gives_operand(op)) && !isempty(args) && of(last(args))
+end
 # The expressions one of which the value of `ex` is or is made of, where `ex` is no call: the
 # arms of a branch, the last statement of a block, `x[i]` as a call. `nothing` for a call, and none
 # where it is not known.
@@ -2983,7 +3019,8 @@ function _rw_ask!(asked::Vector{Symbol}, x, ctx::_RwContext, env)
     op, args = _rw_operation(x, ctx)
     !(op isa Recipe) && !_rw_runs_others(op) && _all_of(a -> _rw_ask!(asked, a, ctx, env), args)
 end
-# Whether `x` holds no function, by the declared types of the parameters and by what computes it.
+# Whether `x` holds no function, by the declared types of the parameters and by what computes it. With `given`,
+# parameters of another type go there.
 function _rw_is_data(x, ctx::_RwContext)
     x isa Symbol || return _rw_is_data(x, ctx, Set{Symbol}())
     known = _rw_origins(ctx).data
@@ -2994,15 +3031,18 @@ function _rw_is_data(x, ctx::_RwContext)
         data
     end
 end
-function _rw_is_data(x, ctx::_RwContext, seen::Set{Symbol})
-    of(a) = _rw_is_data(a, ctx, seen)
+function _rw_is_data(x, ctx::_RwContext, seen::Set{Symbol}, given::Union{Nothing,Set{Symbol}} = nothing)
+    of(a) = _rw_is_data(a, ctx, seen, given)
     if x isa Symbol
         x in seen && return true
         push!(seen, x)
         origins = _rw_origins(ctx)
         values = _rw_assigned_values(origins, x)
         T = get(origins.types, x, nothing)
-        (T === nothing ? values !== nothing : T !== Any && !_may_call_others(T)) || return false
+        if T === nothing ? values === nothing : T === Any || _may_call_others(T)
+            given !== nothing && x in ctx.params || return false
+            push!(given, x)
+        end
         return values === nothing || _all_of(of, values)
     end
     if !(x isa Expr)
@@ -3029,16 +3069,21 @@ function _rw_call_count(ctx::_RwContext)
     origins.calls[]
 end
 function _rw_count_calls(ex, ctx::_RwContext)::Int
-    ex isa _PlateProgram && return 2
+    ex isa _PlateProgram && return (_rw_origins(ctx).certain[] = true; 2)
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return 0
     n = 0
     foreach(a -> n += _rw_count_calls(a, ctx), ex.args)
     n + (ex.head === :call && !isempty(ex.args) && _rw_calls_other(ex, ctx))
 end
 function _rw_calls_other(ex::Expr, ctx::_RwContext)
+    _rw_calls_other(ex, ctx, a -> _rw_is_data(a, ctx)) || return false
+    origins = _rw_origins(ctx)
+    origins.certain[] |= _rw_calls_other(ex, ctx, a -> _rw_is_data(a, ctx, Set{Symbol}(), origins.given))
+    true
+end
+function _rw_calls_other(ex::Expr, ctx::_RwContext, @nospecialize(data))
     Meta.isexpr(ex.args[1], (:function, :->)) && return false    # its body is read by itself
     op, args = _rw_operation(ex, ctx)
-    data(a) = _rw_is_data(a, ctx)
     op isa Recipe && return _calls_others(op) || length(args) != length(op.inputs) ||
         !_all_of(i -> data(args[i]), _asked_inputs(op))
     _rw_numbers(op) && return false
@@ -3066,6 +3111,8 @@ end
 # called is needed, and the rest of the definition keeps the form the rules
 # read (`1 / (1 + exp(v1))`). A definition no rewrite read through gets its
 # authored statement back (`_rw_restore_named!`).
+const _RW_OPERAND = "#stable_operand#"
+_rw_is_operand_name(name::Symbol) = startswith(String(name), _RW_OPERAND)
 struct _RwNamed
     statements::Vector{Any}
     names::Vector{Symbol}
@@ -3248,7 +3295,7 @@ end
 function _rw_operand_name(group::_RwNamed, n::Int, ctx::_RwContext)
     k = length(group.names) + 1
     while true
-        name = Symbol("#stable_operand#", n, "#", k)
+        name = Symbol(_RW_OPERAND, n, "#", k)
         _symbol_get(ctx.counts, name, 0) == 0 && return name
         k += 1
     end

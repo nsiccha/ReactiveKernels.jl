@@ -66,6 +66,9 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_loop_log_list begin t = zeros(n); h = [q]; for i in 1:n; s = h[1]; e = exp.(s); u = f(w .* i); h[1] = u; t[i] = sum(log.(e)) + u[1]; end; t; end
 @reuse_case rs_loop_log_pushed begin t = zeros(n); h = V[]; push!(h, q); for i in 1:n; s = h[end]; e = exp.(s); push!(h, f(w .* i)); t[i] = sum(log.(e)) + h[end][1]; end; t; end
 @reuse_case rs_log_copied begin us = copy([f(q)]); u = us[1]; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
+@reuse_case rs_log_of_ref begin u = f.(Ref(q)); e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
+@reuse_case rs_log_first_of_ref begin us = [f(q)]; u = first.(Ref(us)); e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
+@reuse_case rs_log_copy_in_arm begin a = f(q); u = q[1] > 1 ? copy(a) : a; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_log_joined begin a = [f(q)]; us = vcat(a, a); u = us[2]; e = exp.(u); c = f(w); fill(sum(log.(e)) + sum(c), n); end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
 
@@ -100,6 +103,9 @@ const JULIA = Dict(
     "rs_loop_log_list" => (q, w, n) -> [sum(i == 1 ? q : fresh(w .* (i - 1))) + fresh(w .* i)[1] for i in 1:n],
     "rs_loop_log_pushed" => (q, w, n) -> [sum(i == 1 ? q : fresh(w .* (i - 1))) + fresh(w .* i)[1] for i in 1:n],
     "rs_log_copied" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
+    "rs_log_of_ref" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
+    "rs_log_first_of_ref" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
+    "rs_log_copy_in_arm" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_log_joined" => (q, w, n) -> fill(sum(fresh(q)) + sum(fresh(w)), n),
     "rs_plate_log_entry" => (q, w, n) -> [-sum(log1p.(exp.(.-fresh(q)))) + sum(fresh(w))],
     "rs_plate_cells" => (q, w, n) -> [share(fresh(q .+ fresh(w .* i))) for i in 1:n])
@@ -291,6 +297,22 @@ total_of(x) = sum(x)
     end
 end
 allocated_after(p::P, args::Vararg{Any,N}) where {P,N} = (p(args...); p(args...); @allocated p(args...))
+# A step's own parameters have no declared types: what it reads of them alone is computed once, without a copy.
+@kernel rs_steps_far(w::V, x::V) = begin
+    y = scan(x; init = 0.0) do r, xi; p = logistic.(w); t = r + xi * sum(log.(p)) + maximum(w); (t, t); end
+end
+@kernel rs_far_scored(u, k) = begin p = logistic.(u); r = k * sum(log.(p)) + maximum(u); end
+@kernel rs_steps_calling(w::V, x::V) = begin
+    y = scan(x; init = 0.0) do r, xi; t = r + rs_far_scored(w, xi); (t, t); end
+end
+@testset "a step of numbers computes shared work once" begin
+    w = [-800.0, -1.0, 3.0]
+    for kernel in (rs_steps_far, rs_steps_calling), prepared in (prepare(kernel), prepare_nonallocating(kernel))
+        @test prepared(w, [1.0, 2.0])[1] ≈ -798.361849039092
+        grown = allocated_after(prepared, w, collect(1.0:200.0)) - allocated_after(prepared, w, collect(1.0:100.0))
+        @test grown < 100 * (8 + 16)    # a number of the result, and less than one allocation, per step
+    end
+end
 @testset "`prepare_nonallocating` keeps the copy's array" begin
     @test warm(prepare_nonallocating(rs_scan_buffered), Q, W, 3) == 0
     @test warm(prepare_nonallocating(rs_scan_PROGRAM), Q, W, 3) == 0
