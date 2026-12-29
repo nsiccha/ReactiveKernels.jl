@@ -40,13 +40,15 @@ end
     total = sum(y .* z)
 end
 # Comprehensions: in the kernel's own code, in an expression with a function of
-# its own, over two ranges, converted to a stated type, and one in another.
+# its own, over two ranges, converted to a stated type, one in another, and one in the
+# brackets of an array, where `end` is that array's.
 @kernel comprehended(a::Float64, xs::Vector{Float64}) = begin
     y = [a * x + sum(exp.(-x .* xs)) for x in xs]
     table = [a * x + k for x in xs, k in 1:2]
     whole = Float64[k for k in eachindex(xs)]
     nested = [sum([x * z for z in xs]) for x in xs]
     total = sum(y) + sum(table) + sum([x^2 for x in xs])
+    backwards = sum(xs[[end - k for k in 0:1]] .* [1.0, 2.0])
 end
 # Reductions inside of reductions, of an expression and with the names of the outer one.
 @traceable device_three(x) = sum(v -> sum(w -> sum(x .* (v * w)), x), x)
@@ -760,12 +762,13 @@ end
 end
 
 @testset "comprehensions" begin
-    want = (:y, :table, :whole, :nested, :total)
+    want = (:y, :table, :whole, :nested, :total, :backwards)
     p = Procedure(:listed; inputs = [:a => Float64, :xs => V], outputs = want,
         body = [Call(want, KernelCallee(comprehended; want), (:a, :xs))])
     a, xs = [2.0, -1.0, 0.5], [0.5 1.0 2.0; 1.5 0.0 -1.0; 3.0 4.0 0.25]
     m = check(p, 3, (a, xs))
     @test interpret(p, a[1], xs[:, 1]).whole == [1.0, 2.0, 3.0]
+    @test interpret(p, a[1], xs[:, 1]).backwards == 3.0 + 2 * 1.5
     alone = prepare_nonallocating(p)
     inputs = (a[2], xs[:, 2])
     @test all(map(isapprox, values(alone(inputs...)), values(interpret(p, inputs...))))
@@ -774,6 +777,7 @@ end
     results = map(x -> destination(x, 3), values(interpret(p, a[1], xs[:, 1])))
     launch!(KernelAbstractions.CPU(), m, numbers, results, (a, xs))
     @test all(iszero, numbers) && results[5] ≈ [interpret(p, a[s], xs[:, s]).total for s in 1:3]
+    @test results[6] ≈ [xs[3, s] + 2xs[2, s] for s in 1:3]
 end
 
 @testset "a kernel with comprehensions, called by a kernel" begin
