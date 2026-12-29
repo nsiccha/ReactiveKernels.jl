@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.14
+
+- On Julia 1.12 and later, `jax_source` again copies a whole block or row into
+  an array that a one-line helper makes, such as
+  `new_matrix(x, m, n) = fill(x, m, n)`. It wrote the entries one by one there.
+  It also sees again that a helper passes a value on unchanged, so a loop that
+  selects on the sign of its data keeps its groups. On every Julia version
+  this now includes helpers marked `@inline` and helpers that call `Base.fill`.
+  Values are unchanged.
+- On the prereleases of Julia 1.14, `jax_source` accepts an element type, as in
+  `zeros(Int, n)`. It used to stop with a `JAXEmissionError`.
+
 ## 0.1.13
 
 - Regenerate JAX modules that test the type of a branch result with `isa`.
