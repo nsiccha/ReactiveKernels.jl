@@ -4526,6 +4526,44 @@ end
     L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
     out = L[1, 1]
 end
+@kernel ordinary_failure(K) = out = RK.rk_cholesky_lower(K, ArgumentError("bad data"))
+const paired_products = RK._RowDots()
+@kernel compact_products(a, w, rows, groups) = out = paired_products(a, w, rows, groups)
+@kernel trial_factor(K) = out = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+@kernel fixed_covariance(x, y) = begin
+    K = reshape(x, length(y), length(y))
+    L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+    out = L * y
+end
+@kernel inactive_factor(K) = out = K isa Matrix ? 1.0 :
+    RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))[1, 1]
+@kernel trial_sums(xs) = begin
+    totals = plate(xs) do x
+        sum(x)
+    end
+    out = plate(totals) do a
+        K = reshape([a + 1.0, 0.3, 5.0, 1.0], 2, 2)
+        L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+        L[2, 2]
+    end
+end
+@kernel trial_products(D, Y) = begin
+    m = size(Y, 2)
+    products = plate(axes(Y, 1)) do p
+        K = reshape(D[p, :], m, m)
+        L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+        L * Y[p, :]
+    end
+    out = sum(sum.(products))
+end
+@kernel trial_upper(x) = begin
+    entries = plate(x) do a
+        K = reshape([a, 0.3, 5.0, 1.0], 2, 2)
+        L = RK.rk_cholesky_lower(K, RK.FactorizationFailure("no factor"))
+        L[1, 2]
+    end
+    out = entries[1]
+end
 
 @kernel two_sums(x::Vector{Float64}) = begin
     total = sum(x)
@@ -4575,9 +4613,63 @@ end
     @test_throws "LowerTriangular or UpperTriangular" text(solve_full, (K=A, y))
     @test_throws "square" text(factor_matrix, (; K=ones(2, 3)))
     @test_throws "incompatible" text(factor_density, (K=A, y=[1.0, 2.0]))
-    for k in (throwing_factor, rejecting_factor)
+    # FlatPPL cannot propagate ordinary exceptions to its caller.
+    for k in (throwing_factor, ordinary_failure)
         @test_throws "rk_try_cholesky_lower returns a flag" text(k, (; K=A))
     end
+    compare(rejecting_factor, [(; K) for K in good])
+    compare(trial_factor, [(; K) for K in good])
+    trial = target(text(rejecting_factor, (; K=A)))
+    @test all(K -> isnan(trial((; K))), bad)
+    compare(inactive_factor, [(; K) for K in bad])
+    @test_throws "square" text(trial_factor, (; K=ones(2, 3)))
+end
+
+@testset "A compact table pairs its rows with the selected groups" begin
+    data = (a=[1.0 0.3; 0.4 2.0], w=[0.6 -1.2; 1.5 2.0], rows=[1, 2, 1], groups=[2, 1, 1])
+    src = emit(compact_products, data; want=:out)
+    for d in (data, (; data..., rows=[1]), (; data..., w=data.w[:, 1:1]),
+              (; data..., rows=[1, 2, 1, 2], groups=[1, 1, 2, 2]))
+        @test emit(compact_products, d; want=:out).text == src.text
+        @test evaluate(src, d) ≈ native(compact_products, d; want=:out)
+    end
+    @test_throws "row index outside" emit(compact_products, (; data..., groups=[3]); want=:out)
+    @test_throws "unequal matrix" emit(compact_products, (; data..., groups=[2, 1]); want=:out)
+end
+
+@testset "A failed Cholesky trial rejects the point across a plate" begin
+    data = (D=[0.6 0.3 5.0 1.0; 1.5 0.3 -2.0 1.0], Y=[0.4 -1.2; 1.0 2.0])
+    src = emit(trial_products, data; want=:out)
+    flat = target(src)
+    @test flat(data) ≈ native(trial_products, data; want=:out)
+    @test !occursin("no factor", src.text)
+    @test occursin("broadcast(", src.text)
+    larger = (D=repeat([2.0 0.1 0.2 7.0 1.0 0.3 -2.0 5.0 1.1], 7), Y=ones(7, 3))
+    @test emit(trial_products, larger; want=:out).text == src.text
+    @test flat(larger) ≈ native(trial_products, larger; want=:out)
+    bad = (D=copy(data.D), Y=data.Y)
+    bad.D[2, 4] = 0.0
+    @test_throws RK.FactorizationFailure native(trial_products, bad; want=:out)
+    @test isnan(flat(bad))
+    @test flat(data) ≈ native(trial_products, data; want=:out)
+
+    # Neither a structural zero nor selecting a different cell can hide
+    # Julia's exception. Only a trial, never fixed data, can be rejected.
+    good = (; x=[1.0, 2.0])
+    failed = (; x=[1.0, -1.0])
+    upper = target(emit(trial_upper, good; want=:out))
+    @test upper(good) == 0.0
+    @test isnan(upper(failed))
+    @test_throws "fixed matrix" emit(trial_upper, failed; want=:out, fixed=(:x,))
+    data = (x=[-1.0, 0.0, 0.0, 1.0], y=ones(2))
+    @test_throws "fixed matrix" emit(fixed_covariance, data; want=:out, fixed=(:x,))
+    @test_throws "empty input" emit(trial_upper, (; x=Float64[]); want=:out)
+
+    xs = [[0.5], Float64[], [0.2, 0.1]]
+    sums = target(emit(trial_sums, (; xs); want=:out))
+    @test sums((xs=RK.flatppl_segments(xs),)) ≈ native(trial_sums, (; xs); want=:out)
+    xs[3][2] = -2.0
+    @test all(isnan, sums((xs=RK.flatppl_segments(xs),)))
 end
 
 @kernel built_blocks(D::Matrix{Float64}, Y::Matrix{Float64}, len::Float64) = begin

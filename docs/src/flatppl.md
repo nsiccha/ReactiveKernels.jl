@@ -65,19 +65,18 @@ Use `sum(A; dims=2)` with a literal axis for a
 one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
 `dims=1` sums the columns, and `logsumexp` takes the same axes.
 
-Read vector lengths with `length(v)` or `size(v, 1)` and matrix dimensions
-with `size(A, d)` for `d` equal to 1 or 2. Generated helpers can embed
-the `Base` module directly in `Base.size`.
+Use `length(v)`, `size(v, 1)`, `size(A, 1)` or `size(A, 2)`.
+Generated helpers can embed `Base` in `Base.size`.
 For example, `(b * sqrt(2pi)) ^ (size(A, 2) / 2)` uses the current
 column count. Use a strictly positive base for a real exponent.
 For Julia’s constant, `2pi` and `2π` supply the same entry in `src.constants`.
 A local real `pi` stays an input.
 
 Select a row with `tau[r, :]`. A plate returning `tau[group[i], :]`
-produces a matrix with one row per cell, including repeats. Resolve
-labels against the declared axis and supply one-based positions.
-Within a plate, `A[i, :] .* B[j, :]` uses independent indices. The
-matrices must have equal widths but may have different row counts.
+keeps repeated rows. Supply one-based positions on the declared axis.
+Within a plate, `A[i, :] .* B[j, :]` needs equal widths, with independent
+row indices. Grouped dot products also work when the data split stores
+repeated rows once.
 RK checks the declared matrix dimensions against the plate length
 and row width. The result's `dims` gives both sizes.
 Select one column with `tau[:, k]`, `getindex(tau, :, k)` or
@@ -117,13 +116,14 @@ pairs_src = ReactiveKernels.flatppl_source(similarity,
 print(pairs_src)
 ```
 
-`hcat(ones(n), x)` puts vectors and matrices side by side, and `vec(A)`
-reads any matrix in column order. [Factorizations that report failure](dense-linear-algebra.md)
-translate, but `rk_cholesky_lower` does not, because it throws.
-A plate can [form a matrix in each cell](flatppl-cells.md#Form-a-matrix-in-each-cell).
+`hcat(ones(n), x)` joins columns. `vec(A)` reads column by column.
+[Factorizations](dense-linear-algebra.md) can return a flag. For sampled covariances,
+`rk_cholesky_lower(K, ReactiveKernels.FactorizationFailure("no factor"))`
+makes the whole result NaN if [any cell](flatppl-cells.md#Form-a-matrix-in-each-cell)
+fails. Fixed covariances and ordinary throws are refused.
 
-For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
-scalar method, including package translations through `ReactiveKernelsFlatPPL.translate_call`.
+For vector `x`, `f(x)` selects the vector method and `f.(x)` the scalar method,
+including `ReactiveKernelsFlatPPL.translate_call` translations.
 Helpers can also [define functions](flatppl-records.md#Helpers-that-check-sizes-or-define-functions).
 
 For `Float64`, `float(x)` preserves the value. Square scalars with `x^2`

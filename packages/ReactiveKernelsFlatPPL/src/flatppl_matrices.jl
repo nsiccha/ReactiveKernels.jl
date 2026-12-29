@@ -31,6 +31,7 @@ function grid_axis(sizes)
 end
 grid_shape(args) = (grid_axis([grid_axes(x)[1] for x in args]),
                     grid_axis([grid_axes(x)[2] for x in args]))
+row_sums(x::MatrixTerm) = Term("($x * ones(sizeof($x)[2]))", Float64, x.rows)
 
 function matrix_broadcast!(ctx, f, args)
     all(is_numeric_grid, args) || unsupported("matrix broadcast requires real or integer operands")
@@ -261,15 +262,58 @@ or_identity!(ctx) = once!(ctx, :or_identity) do id
 end
 is_square(x) = x isa MatrixTerm && x.rows == x.cols
 
-function try_cholesky!(ctx, args)
+# Follow the operands of a cell function back to the inputs of the program.
+# A constant or fixed covariance cannot improve on another trial.
+function reads_trial(ctx, code)
+    # A matrix can take its dimensions from a sample without reading
+    # any of its entries. Skip the operands of shape queries.
+    nodes, root = text_nodes(code)
+    values = String[]
+    function visit(parts)
+        occursin(r"^(lengthof|sizeof|indicesof)\(", first(parts)) && return
+        for part in parts
+            part isa Int ? visit(nodes[part]) : push!(values, part)
+        end
+    end
+    visit(root)
+    text = (join(values, " "),)
+    haskey(ctx, :cell) || return any(name -> reads(text, name), ctx.trial_ports)
+    cell = ctx.cell
+    any(j -> reads(text, "arg$j") && reads_trial(cell.parent, cell.actual[j]), eachindex(cell.actual))
+end
+
+function trial_check!(ctx, code)
+    ctx.trial_checks === nothing && unsupported("a numerical rejection inside a local function")
+    push!(ctx.trial_checks, code)
+end
+
+function checked_cholesky!(ctx, args)
+    length(args) == 2 && last(args) isa Constant && last(args).value isa RK.FactorizationFailure ||
+        unsupported("rk_cholesky_lower throws where a matrix has no " *
+            "factor, and FlatPPL has no exceptions. rk_try_cholesky_lower returns a flag instead")
+    x = first(args)
+    is_square(x) || unsupported("rk_cholesky_lower requires a square real matrix")
+    ctx.trial_checks === nothing && unsupported("a numerical rejection inside a local function")
+    reads_trial(ctx, x.code) || unsupported("rk_cholesky_lower of a fixed matrix cannot reject a trial")
+    factor, ok = try_cholesky!(ctx, (x,); reject=true)
+    # NaNs in the lower triangle alone would let a read above it return
+    # zero, or a comparison turn the failure into a finite answer.
+    trial_check!(ctx, ok.code)
+    factor
+end
+
+function try_cholesky!(ctx, args; reject=false)
     length(args) == 1 && is_square(only(args)) || unsupported("rk_try_cholesky_lower requires a square real matrix")
     x = only(args)
     lower = in_triangle!(ctx, true)
     mirrored = once!(id -> "$id(m) = ifelse.($lower, m, transpose(m))", ctx, :mirrored)
     factored = once!(id -> "$id(m) = lall(0.0 .< diag(lower_cholesky($mirrored(m)), 0))", ctx, :factored)
-    factor = once!(ctx, :factor) do id
-        "$id(m, ok) = ifelse.(ok, lower_cholesky($(or_identity!(ctx))($mirrored(m), ok)), " *
-        "ifelse.($lower, $NOT_A_NUMBER, 0.0))"
+    # In the rejecting form the caller masks the final result. Keep the
+    # identity here so a later product's reverse pass never sees a NaN factor.
+    factor = once!(ctx, reject ? :trial_factor : :factor) do id
+        safe = "lower_cholesky($(or_identity!(ctx))($mirrored(m), ok))"
+        result = reject ? safe : "ifelse.(ok, $safe, ifelse.($lower, $NOT_A_NUMBER, 0.0))"
+        "$id(m, ok) = $result"
     end
     ok = Term("$factored($x)", Bool)
     T = fieldtype(Base.promote_op(RK.rk_try_cholesky_lower, x.julia_type), 1)
