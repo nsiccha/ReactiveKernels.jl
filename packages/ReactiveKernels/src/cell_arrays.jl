@@ -114,11 +114,10 @@ end
 Base.size(a::_CellHcat) = (a.rows, a.columns)
 @inline _cell_array_materialize(a::_CellHcat) =
     _native_hcat(map(_cell_array_materialize, a.arguments)...)
-# The entry is read where the column is found, without a call: a call for each
-# entry took 40 to 70 times as long as plain Julia. LLVM can then join the reads
-# of two arrays into one. Where the column is chosen at run time and one of the
-# arrays is constant, released Enzyme then refuses the read with an
-# `EnzymeRuntimeActivityError` (`benchmark/enzyme_chosen_array_load.jl`).
+# The entry is read where the column is found, without a call for each entry.
+# LLVM can then join the reads of two arrays into one. Where the column is chosen
+# at run time and one of the arrays is constant, released Enzyme can refuse that
+# with an `EnzymeRuntimeActivityError` (`benchmark/enzyme_chosen_array_load.jl`).
 @inline _cell_hcat_entry(args::Tuple, i, j) =
     j <= size(first(args), 2) ? first(args)[i, j] :
     _cell_hcat_entry(Base.tail(args), i, j - size(first(args), 2))
