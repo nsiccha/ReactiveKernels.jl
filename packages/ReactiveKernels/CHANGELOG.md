@@ -29,7 +29,9 @@ are recorded in the git history only.
 - **Breaking for gradients with released Enzyme:** where the column is chosen at run time, as in
   `X[i, columns[i]]`, and one of the joined columns is a constant of the derivative, released Enzyme
   can now refuse with an `EnzymeRuntimeActivityError`. In our tests it gave the right gradient when
-  both columns were differentiated.
+  both columns were differentiated. With matrix inputs we saw the error for both live and bound
+  data on Julia 1.10.12 with Enzyme 0.13.235 and on Julia 1.10.14 with Enzyme 0.13.239.
+  The development build of Enzyme at `ec4822d26` gave the expected gradients on Julia 1.10.12.
 
 ## 0.2.426
 
