@@ -39,11 +39,13 @@ also retain an overwritten result between updates.
 
 [Inputs stay unchanged](inputs.md).
 
-A rank-changing `reshape` of a kernel-owned array reuses its header until the shape or storage changes. Gradients allocate that header on every call, unless one product or elementary dotted expression reads the array: `z .+ reshape(v, 1, :)`. An input vector allows several such reads. `permutedims(v)` follows these rules. Reshaping an input keeps Julia's aliasing.
+A rank-changing `reshape` reuses a kernel-owned array's header until its shape or storage changes. Gradients allocate the header per call unless a single product or elementary broadcast reads the array, as in `z .+ reshape(v, 1, :)`. Input vectors allow multiple such reads. The same rules apply to `permutedims(v)`. Reshaped inputs retain Julia's aliasing.
 
-The program runs the same recipes as ordinary preparation and routes supported operations through reusable buffers. Operations without an in-place form can allocate. After the first call, the arrays an authored `scan`'s step builds, such as a carry computed by a dotted call, a comprehension or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while writing the next. A step whose value outlives its iteration allocates afresh at every step instead: an array the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step with a loop statement (not a generator's `sum`), or a plate whose cells are arrays. Any other plate's array follows these rules; a first step run before the loop allocates it once per call. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled, not allocated, on each call.
+Operations without an in-place form can allocate. After warmup, an authored `scan` reuses step arrays from broadcasts, comprehensions and column reductions like `logsumexp(x; dims = 1)`. A `vec` reuses its header. Two buffers alternate so each step can read the previous carry. Each call refills `history`, including named columns such as `history = (alpha = 0.0, scaled = 0.0)`.
 
-A top-level lazy branch (`if`/`elseif`/`else` or `c ? a : b`) whose arm calls a kernel holding a scan or a plate runs that arm's own recipes inside the branch, including when the arm passes the kernel computed arguments (`child(log.(x))`). The taken arm's scan, plates and dotted calls take the same buffers they would take outside a branch, and the other arm is not evaluated. The branch's value has the type Julia infers for the whole branch, so when the argument types decide the condition (`typeof(x) <: AbstractMatrix ? f(x) : g(x)`), only the arm Julia runs needs to type for them. A gradient prepared from such a kernel allocates a fixed amount per call, independent of the input's length.
+A step allocates fresh arrays for collected values and carries that retain an earlier value, including named tuples that shift fields. All its arrays allocate if it contains a loop statement (a generator's `sum` is fine) or an array-valued plate. Other plates follow the usual rules. A first step outside the loop allocates their array once per call.
+
+A top-level lazy branch (`if`, `elseif`, `else` or `c ? a : b`) runs only the selected arm. A child kernel such as `child(log.(x))` reuses scan, plate and broadcast buffers as usual. Julia infers the branch's result type. When argument types decide the condition, as in `typeof(x) <: AbstractMatrix ? f(x) : g(x)`, only the selected arm must type-check. Gradient allocations per call are independent of input length.
 
 When one statement reads a dotted expression over dense floating-point arrays entry by entry, it computes each entry as needed. Multiple statements share one buffer filled once per call.
 
@@ -158,29 +160,11 @@ check in reverse mode
 
 ## Rows read at an index
 
-A row-wise product of a matrix with rows of a table read at an index,
-`vec(sum(A .* table[k, :]; dims=2))` or `sum(table[k, :] .* A; dims=2)`, the
-product on a line of its own or not, is one loop in the programs `prepare` and
-`prepare_nonallocating` compile when nothing else reads the gathered rows or
-their product (RK 0.1.608). Each row reads its table row in place and adds its
-products in column order, so the values equal the literal operations bit for
-bit, and a `prepare_nonallocating` program fills them into a buffer it reuses.
-Ordinary reverse mode differentiates that loop: it adds each row's cotangent
-into the table row it read and keeps neither the gathered rows nor their
-product. A `Float32` or
-`Float64` `Matrix`, or a contiguous view of one, with an index vector of
-machine integers takes the loop. Other types, offset axes, a one-row matrix and
-mismatched sizes keep the literal operations and their errors, and so does a
-value a plate cell reads at its own rows.
+Both `prepare` and `prepare_nonallocating` fuse `vec(sum(A .* table[k, :]; dims=2))` and `sum(table[k, :] .* A; dims=2)` into one loop when only the sum needs the rows and product (RK 0.1.608+). Naming the product is fine. Reading each row in place and summing in column order preserves the exact bits. The latter program reuses the result buffer. Reverse mode adds each cotangent to its source row without storing gathered rows or products.
 
-Every target recognizes this form: `jax_source` reads a prepared index's rows in blocks
-([JAX translations](jax-translations.md#Rows-read-at-a-prepared-index)) and
-`cpp_source` emits one loop ([C++ broadcasts](cpp-broadcasts.md#Rows-read-at-an-index)).
-Those source emitters also fuse a sum whose gathered rows another value reads,
-a source region's output included, keeping the gather for that reader; a
-native program keeps the literal operations there. Rows with a declared type
-(`rows::Matrix{Float64} = table[k, :]`) keep them on every target, since the
-conversion can change what the sum reads.
+The loop accepts `Float32` or `Float64` matrices and contiguous views with machine-integer index vectors. Other types, offset axes, single-row matrices, size mismatches and plate cells reading their own rows retain the original operations and errors.
+
+[JAX](jax-translations.md#Rows-read-at-a-prepared-index) processes prepared indices in blocks. [C++](cpp-broadcasts.md#Rows-read-at-an-index) emits one loop. Both still fuse the sum when another reader or output needs the gathered rows, keeping a gather for that reader. Native code keeps both original operations then. A declaration like `rows::Matrix{Float64} = table[k, :]` prevents fusion everywhere because conversion can change the values.
 
 ## Generated program
 

@@ -1,11 +1,6 @@
 # C++ source
 
-`cpp_source` emits a complete C++17 translation unit with runtime helpers.
-The portable runtime supports tuples, matrices, nested arrays and multiple outputs.
-
-Called bodies become `static` functions per argument signature. Enzyme closures
-and small accessors carry GCC/Clang inlining hints. The
-ABI, runtime loops, bounds checks and errors are preserved.
+`cpp_source` emits C++17 with runtime helpers. The portable runtime supports tuples, matrices, nested arrays and multiple outputs. Each argument signature gets a `static` function. Enzyme closures and small accessors carry GCC/Clang inlining hints. The ABI, runtime loops, bounds checks and errors are preserved.
 
 ## Emit a recurrence
 
@@ -127,24 +122,11 @@ operand once, as in Julia (ReactiveKernelsCpp 0.1.25+).
 A plain helper without recorded source is read from its lowered code
 ([plain helpers](cpp-functions.md#Dispatch-tags-and-plain-helpers)).
 
-`(a, b, …) = value` binds what Julia binds through `Base.indexed_iterate`
-(0.2.89+), in a plate cell, a kernel it calls, a kernel body or recorded
-source: a tuple's or named tuple's fields, `(Q, R) = qr(A)`, and a vector's
-entries in order. An extra element is dropped; a vector with fewer entries
-throws a `BoundsError`, also when no later line reads the missing one. A
-struct that defines its own `iterate` raises `CppEmissionError`: read its
-fields by name instead.
+Tuple assignment `(a, b, …) = value` follows Julia's `Base.indexed_iterate` (0.2.89+) in kernels, plate cells, their callees and recorded source. It reads tuple or named tuple fields, QR factors (`(Q, R) = qr(A)`) and vector entries in order. Extra entries are ignored. Short vectors throw `BoundsError` even for unused bindings. Custom `iterate` on a struct raises `CppEmissionError`. Read its fields by name.
 
-Construct and call a law or other method-bearing kernel inside a lazy branch
-or loop: `acc += normal(mu, sigma).cdf(x[i])`. A kernel whose loop makes this
-call can itself run inside another kernel's loop. Each
-loop keeps its runtime bounds, and a lazy endpoint branch runs only its
-selected arm.
+Laws and other method-bearing kernels work inside lazy branches and nested runtime loops, including calls such as `acc += normal(mu, sigma).cdf(x[i])`. Lazy endpoints evaluate only the chosen arm.
 
-`LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, preserves the library's lazy
-choice: `log1p(-exp(x))` below `x = log(1/2)`, `log(-expm1(x))` otherwise.
-This retains relative accuracy near and far below zero. AD differentiates only
-the selected form.
+`LogExpFunctions.log1mexp(x)` computes `log(1 - exp(x))` accurately with `log1p(-exp(x))` below `log(1/2)` and `log(-expm1(x))` otherwise. AD differentiates only the selected form.
 
 [C++ translations](cpp-translations.md) covers `logaddexp`, `dot`, integer calls, locals and generated methods.
 
