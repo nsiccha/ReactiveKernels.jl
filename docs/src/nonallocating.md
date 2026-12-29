@@ -25,7 +25,17 @@ next_result = run([4.0, 5.0, 6.0])
 (; saved, next_result=copy(next_result), input_unchanged=input == [1.0, 2.0, 3.0])
 ```
 
-Treat mutable results as borrowed. A later call can overwrite a kernel-owned array; a result that is only an input or field read can alias caller-owned storage. Copy a result if it must survive another call, also when that call takes it as input. A kernel that calls such a program makes the copies it needs.
+Treat mutable results as borrowed. A later call can overwrite a kernel-owned array.
+A result that only reads an input or field can alias caller-owned storage.
+Copy a result if it must survive another call, including when that call takes it as input.
+
+When a kernel calls a program that reuses its output, it can save a copy for
+work shared across plate cells, scan steps or batch positions. Some cases
+can still silently read overwritten values. In particular, a child kernel
+in a plate cell can call the same program again before reading its earlier
+result. A scan step can do this too when it reads an entry and calls the
+program in the same expression. A state built by `prepare_reactive` can
+also retain an overwritten result between updates.
 
 [Inputs stay unchanged](inputs.md).
 
