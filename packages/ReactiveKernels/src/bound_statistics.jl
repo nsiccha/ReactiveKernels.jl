@@ -610,14 +610,16 @@ The residual sum of squares at `θ`, the concatenation of `sources` (numbers
 and vectors, in the order of the design's columns).
 """
 function _ls_rss_dense(s::_LSStatistics, sources::Tuple)
-    _ls_check_sources(s, sources)
+    _ls_sources_length(sources) == s.k || throw(DimensionMismatch(
+        "least-squares statistics of $(s.k) parameters read $(_ls_sources_length(sources))"))
+    # Read each separate number once for small fits. From 64 on, keep reading
+    # the original sources. Reordering 64 Float64 distances in a tuple can
+    # silently lose slopes with registered Enzyme on Julia 1.12, even for
+    # Float32 inputs (julia-1-12-rever-29197a99).
+    if length(sources) < 64 && sources isa Tuple{Vararg{Number}}
+        return s.rss0 + _ls_dense_norm(s, _ls_distances(s, sources))
+    end
     s.rss0 + _ls_block_norm(s, 1, j -> _ls_dense_entry(sources, j))
-end
-# Numbers only: how many there are is known to the compiler, and each is looked up
-# once. The operations and their order are those of `_ls_distance_norm`.
-function _ls_rss_dense(s::_LSStatistics, sources::Tuple{Vararg{Number}})
-    _ls_check_sources(s, sources)
-    s.rss0 + _ls_dense_norm(s, _ls_distances(s, sources))
 end
 @inline _ls_dense_norm(s::_LSStatistics, d::Tuple{T,Vararg{T}}) where {T} =
     foldl((total, u) -> total + u * u, _ls_triangle(s, d); init = 0.0)
@@ -625,9 +627,6 @@ end
 # fit's order asks for is known only in the call, and indexing them there would box it.
 @inline _ls_dense_norm(s::_LSStatistics, d::Tuple) =
     _ls_distance_norm(s, 1, p -> _ls_dense_entry(d, p))
-@inline _ls_check_sources(s::_LSStatistics, sources::Tuple) =
-    _ls_sources_length(sources) == s.k || throw(DimensionMismatch(
-        "least-squares statistics of $(s.k) parameters read $(_ls_sources_length(sources))"))
 
 # `θ - (hi + lo)` of a dense block of numbers, in the author's order.
 @inline _ls_distances(s::_LSStatistics, sources::Tuple{Vararg{Number,K}}) where {K} =

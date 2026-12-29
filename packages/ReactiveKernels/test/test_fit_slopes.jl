@@ -39,6 +39,7 @@ end
 slopes(f, s, θ) = collect(Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active,
     Enzyme.Const(s), Enzyme.Active(θ))[1][2])
 apart(s, θ) = RK._ls_rss_dense(s, θ)
+bytes(s, x) = (apart(s, x); @allocated apart(s, x))
 # As it was written before: each entry of the triangle walks through the coefficients.
 walked(s, θ) = s.rss0 + RK._ls_block_norm(s, 1, j -> RK._ls_dense_entry(θ, j))
 
@@ -95,6 +96,23 @@ end
     @test apart(s, at) === walked(s, at) && right(slopes(apart, s, at), s, at)
 end
 
+# With reversed columns and ones in the upper triangle, row r adds the first
+# k+1-r numbers. Coefficient j contributes to every prefix of length at least j.
+@testset "dense fit across the tuple permutation limit, $k coefficients" for k in (63, 64, 79, 80, 101)
+    R = [Float64(r <= c) for _ in 1:1, r in 1:k, c in 1:k]
+    p = reshape(collect(k:-1:1), 1, k)
+    s = RK._LSStatistics(k, 1, R, p, zeros(1, k), zeros(1, k), Int[], 0.0, 4096, true)
+    q = ntuple(j -> j / 128, k)
+    value = sum(n -> (n * (n + 1) / 256)^2, 1:k)
+    for x in (q, Float32.(q))
+        @test apart(s, x) === walked(s, x) === value
+    end
+    bytes(s, q)
+    @test bytes(s, q) == 0
+    expected = [(k * (k + 1) * (k + 2) - (j - 1) * j * (j + 1)) / 384 for j in 1:k]
+    @test slopes(RK._ls_rss_dense, s, q) == expected
+end
+
 # The bits for other numbers too, below and above the largest triangle that is written out.
 @testset "the value to the bit, $k coefficients" for k in (1:12..., RK._LS_WRITTEN_OUT, RK._LS_WRITTEN_OUT + 1, 24)
     s, θ = fit(k), point(k)
@@ -127,7 +145,6 @@ end
 end
 
 @testset "no bytes in a call" begin
-    bytes(s, x) = (apart(s, x); @allocated apart(s, x))
     for k in (1, 2, 4, 8, RK._LS_WRITTEN_OUT + 1)
         s, θ = fit(k), point(k)
         bytes(s, θ)
