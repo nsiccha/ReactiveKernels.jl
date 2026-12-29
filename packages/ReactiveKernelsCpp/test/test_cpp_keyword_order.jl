@@ -7,6 +7,7 @@ include("cpp_generator_cases.jl")
 @traceable shift(x; by = 0.0) = x + by
 @traceable four(x, y; by = 0.0, to = 0.0) = x + 10y + 100by + 1000to
 @traceable total(v; by = 0.0) = sum(v) + by
+@traceable both(v, y) = sum(v) + 10y
 
 const CASES = [
     #                                                                                   exceptions  portable
@@ -23,6 +24,8 @@ const CASES = [
     (:splat,           :(t = (1.0, 2.0); four(t...; by = (t = (x[1], 3.0); 1.0))),      nothing,    nothing),
     (:splat_values,    :(k = 1.0; four((2k, k)...; by = (k = x[1]; 10k))),              nothing,    nothing),
     (:splat_array,     :(v = [1.0, 2.0]; total((v,)...; by = (v = [x[1], 3.0, 5.0]; 1.0))), nothing, nothing),
+    (:splat_no_keyword, :(k = 1.0; four((k,)..., (k = x[1]; 3k))),                  nothing,    nothing),
+    (:splat_array_no_keyword, :(v = [1.0, 2.0]; both((v,)..., (v = [x[1], 3.0, 5.0]; 1.0))), nothing,  nothing),
     (:array,           :(v = [1.0, 2.0]; total(v; by = (v = [x[1], 3.0, 5.0]; 1.0))),   nothing,    nothing),
     (:written,         :(v = [1.0, 2.0]; total(v; by = (v[1] = x[1]; 1.0))),            nothing,    nothing),
     (:written_copy,    :(v = [1.0, 2.0]; total(2 .* v; by = (v[1] = x[1]; 1.0))),       nothing,    nothing),

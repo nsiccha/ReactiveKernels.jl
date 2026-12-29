@@ -2587,7 +2587,7 @@ function _cpp_expr(ctx, ex; final = false)
             if Meta.isexpr(x, :..., 1)
                 spread = _cpp_splat!(ctx, x)
                 spread isa Vector || return _cpp_bottom!(ctx, spread)
-                append!(args, spread)
+                append!(args, Any[_cpp_keep!(ctx, value, order, place) for value in spread])
                 continue
             end
             # A literal message is part of its exception (`_CppConstantException`).

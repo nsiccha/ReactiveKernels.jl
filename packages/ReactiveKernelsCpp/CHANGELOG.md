@@ -5,6 +5,7 @@
 - **Fixed:** in a call with a keyword, `cpp_source` computed some arguments in another order than Julia. Where
   one argument assigns a name that another reads, as in `f(p.a; by = (p = (; a = x); 1.0))`, the module
   gave wrong numbers without an error. This affected a field, a splat and a keyword before the `;`.
+  A splat was affected also without a keyword, as in `f((v,)..., (v = [x, 3.0]; 1.0))`.
   Needs ReactiveKernels 0.2.428.
 
 ## 0.1.19
