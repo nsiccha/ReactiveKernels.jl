@@ -785,8 +785,8 @@ end
         sum([sum(abs2, pl_calibrated(q, r)[i]; init = 0.0) for (r, i) in zip(x, I)])
 end
 
-# A plate may fill the rows it returned last, unless an operand holds one of them. The
-# operand's rows are records here, or lie two arrays deep.
+# A plate may fill the rows it returned last, unless an operand holds one of them, at
+# any depth.
 const ScanStep = @NamedTuple{h::Float64, density::Float64}
 @kernel scaled_records(mu::Vector{Float64}, x::Vector{Vector{Float64}},
                        steps::Vector{Vector{ScanStep}}) = begin
@@ -797,9 +797,9 @@ const ScanStep = @NamedTuple{h::Float64, density::Float64}
         sum(abs2, r)
     end)
 end
-@kernel shifted_groups(mu::Vector{Float64}, groups::Vector{Vector{Vector{Float64}}}) = begin
-    rows = plate(mu, groups) do m, g
-        m .+ g[1]
+@kernel shifted_records(mu::Vector{Float64}, held) = begin
+    rows = plate(mu, held) do m, r
+        m .+ r.row .* r.h
     end
 end
 row_bytes(k, args...) = (k(args...); k(args...); @allocated k(args...))
@@ -824,16 +824,21 @@ end
     @test first(ad_value_and_gradient!(ad, g, mu, x, steps)) ≈ total(mu, x, steps)
     @test g ≈ [2sum(r) for r in expected]
 
-    groups = [[[0.1i * j for j in 1:4], [9.0]] for i in 1:3]
-    shifted(groups) = [m .+ g[1] for (m, g) in zip(mu, groups)]
-    k = prepare_nonallocating(shifted_groups, mu, groups; want = :rows, type_stability = :error)
-    @test checks_rows(k)
-    rows = k(mu, groups)
-    @test rows == shifted(groups) && k(mu, groups) === rows
-    # The last result comes back inside an operand, in another cell's place.
-    again = [[rows[i], [9.0]] for i in (2, 3, 1)]
-    kept = deepcopy(again)
-    next = k(mu, again)
-    @test next == shifted(kept) && again == kept
-    @test !any(Base.mightalias(n, g[1]) for n in next, g in again)
+    # The last result comes back inside an operand, in another cell's place: in the field
+    # that the cells read, or two arrays deep in one that they do not.
+    fresh(i) = [0.1i * j for j in 1:4]
+    for hold in ((row, i) -> (; row, h = 0.5),
+                 (row, i) -> (; row = fresh(i), h = 0.5, parts = [[9.0], row]))
+        held = [hold(fresh(i), i) for i in 1:3]
+        shifted(held) = [m .+ r.row .* r.h for (m, r) in zip(mu, held)]
+        k = prepare_nonallocating(shifted_records, mu, held; want = :rows, type_stability = :error)
+        @test checks_rows(k)
+        rows = k(mu, held)
+        @test rows == shifted(held) && k(mu, held) === rows
+        again = [hold(rows[i], i) for i in (2, 3, 1)]
+        kept = deepcopy(again)
+        next = k(mu, again)
+        @test next == shifted(kept) && again == kept
+        @test !any(Base.mightalias(n, r) for n in next, r in rows)
+    end
 end
