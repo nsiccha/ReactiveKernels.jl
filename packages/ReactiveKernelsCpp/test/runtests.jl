@@ -5,6 +5,7 @@ include(joinpath(@__DIR__, "..", "..", "ReactiveKernels", "test", "run_files.jl"
 # `test_cpp_ode.jl` needs the ODE solvers: ReactiveKernelsPPLExamples runs it.
 const FILES = [
     "test_cpp_package.jl",
+    "test_cpp_names.jl",
     "test_cpp_source.jl",
     "test_cpp_plate_invariants.jl",
     "test_cpp_eachrow.jl",

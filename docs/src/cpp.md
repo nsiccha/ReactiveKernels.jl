@@ -38,7 +38,8 @@ native = prepare(exported_recurrence; want=:total)
 Input annotations supply concrete types. For untyped ports, pass
 `types=(; x=Vector{Float64}, decay=Float64)`, or a tuple of types in HAVE order.
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
-function name and must be a valid C identifier.
+function name and must be a valid C identifier that C++ and the headers of the
+source leave free: `cpp_source` refuses `double`, `size_t` and `round`.
 
 The same plan and arguments emit identical bytes across Julia processes,
 independent of earlier emissions. Generated names follow emission order.
