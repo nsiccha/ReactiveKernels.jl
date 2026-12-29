@@ -1226,7 +1226,8 @@ end
 #
 # A statement moves only when it is the one binding of its own local (no other
 # statement assigns or declares it), and every name it reads from the step is
-# a shared parameter or the local of an earlier moved statement.
+# a shared parameter or the local of an earlier moved statement. The names that a
+# rewrite gave its operands (`_rw_is_operand_name`) are no recipes: they move with it.
 function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
     moved = Set{Symbol}()
     step = op.kernel
@@ -1253,16 +1254,22 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
     end
     allowed = Set{Symbol}(params[i] for i in shared)
     dynamic = union!(Set{Symbol}(keys(bindings)), params)
+    operands = Dict{Symbol,Set{Symbol}}()    # with the operands that each reads itself
     for s in statements
         s isa Expr && s.head === :(=) && s.args[1] isa Symbol || continue
         name = s.args[1]
-        _symbol_in(name, candidates) && _symbol_get(bindings, name, 0) == 1 || continue
+        operand = _rw_is_operand_name(name)
+        (operand || _symbol_in(name, candidates)) && _symbol_get(bindings, name, 0) == 1 || continue
         rhs = s.args[2]
         reads = setdiff(_kernel_loop_symbols!(Set{Symbol}(), rhs),
                         _local_symbols!(Set{Symbol}(), rhs))
-        any(r -> r in dynamic && !(r in allowed), reads) && continue
-        push!(moved, name)
-        push!(allowed, name)
+        _any_of(r -> r in dynamic && !(r in allowed) && !haskey(operands, r), reads) && continue
+        own = Set{Symbol}()
+        foreach(r -> haskey(operands, r) && union!(push!(own, r), operands[r]), reads)
+        operand && (operands[name] = own; continue)
+        push!(own, name)
+        union!(moved, own)
+        union!(allowed, own)
     end
     moved
 end

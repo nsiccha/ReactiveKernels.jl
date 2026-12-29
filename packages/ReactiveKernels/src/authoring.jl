@@ -2795,7 +2795,7 @@ struct _KernelPreparedChild{K,L}
     lane::L
 end
 _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
-    _KernelPreparedChild(name, kernel, _lane_kernel(kernel.plan))
+    _KernelPreparedChild(name, kernel, _as_inner_program(_lane_kernel, kernel.plan))
 # Preparing a child enters the planner. Keep the syntax walk independent of
 # its inference so loading e.g. SparseArrays cannot invalidate the walk via
 # the planner's array methods.
