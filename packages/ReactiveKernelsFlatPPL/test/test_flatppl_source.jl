@@ -5233,6 +5233,18 @@ ReactiveKernelsFlatPPL.translate_call(ctx, ::typeof(block), args) =
     end
     out = sum(ends)
 end
+# A block is a view even when the target has split the packed input into rows.
+signed_first(v::Vector) = -v[1]
+signed_first(v::AbstractVector) = v[1]
+@kernel block_helper(z, offsets, dims, pick) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    out = plate(views) do v
+        signed_first(v) - signed_first(copy(v))
+    end
+end
 @kernel block_sum(z, offsets, dims, pick) = begin
     blocks = ranges(offsets)
     views = plate(pick) do j
@@ -5318,7 +5330,7 @@ end
         @test flat(evaluate(src, map(given, shapes(d)))) ≈ julia
         src
     end
-    for k in (block_scan, block_sum)
+    for k in (block_scan, block_sum, block_helper)
         src = check_blocks(k, blocks([3, 3], [1, 2]))
         @test !occursin("cumsum(", src.text)
         # Any choice of equal blocks, of any length, has the same text.
@@ -6025,6 +6037,7 @@ Base.:*(a::Slope, b::Slope) = Slope(a.value * b.value, a.slope * b.value + a.val
 Base.:/(a::Slope, b::Slope) = Slope(a.value / b.value, (a.slope - a.value / b.value * b.slope) / b.value)
 Base.:-(a::Slope) = Slope(-a.value, -a.slope)
 Base.exp(a::Slope) = Slope(exp(a.value), exp(a.value) * a.slope)
+Base.sqrt(a::Slope) = Slope(sqrt(a.value), a.slope / (2 * sqrt(a.value)))
 Base.log(a::Slope) = Slope(log(a.value), a.slope / a.value)
 Base.:<(a::Slope, b::Slope) = a.value < b.value
 Base.:<=(a::Slope, b::Slope) = a.value <= b.value
@@ -7224,6 +7237,58 @@ function successive(x, a)
     v
 end
 @kernel successive_values(x::V, a::Float64) = y = successive(x, a)
+
+@traceable function stationary(x, a, scale)
+    v = Vector{Float64}(undef, length(x))
+    v[1] = scale * x[1] / sqrt(1.0 - a * a)
+    for i in 2:length(x)
+        v[i] = a * v[i-1] + scale * x[i]
+    end
+    v
+end
+@kernel trajectories(cells::Vector{V}, a::Float64, scale::Float64) = begin
+    y = plate(cells) do v
+        stationary(v, a, scale)
+    end
+end
+@kernel totals(x::V, groups::Vector{Vector{Int}}, a::Float64, scales::V) = begin
+    y = plate(groups, scales) do g, scale
+        sum(stationary(x[g], a, scale))
+    end
+end
+
+@testset "A recorded helper scans each cell's vector" begin
+    function separate(x, groups, a, scales)
+        map(groups, scales) do g, scale
+            start = scale * x[first(g)] / sqrt(1 - a * a)
+            path = [start]
+            for j in g[2:end]
+                push!(path, a * last(path) + scale * x[j])
+            end
+            sum(path)
+        end
+    end
+    texts = map(((1, 1), (3, 3), (2, 8), (6, 2))) do (m, n)
+        x = sin.(1.0:m*n)
+        groups = [collect(j:m:m*n) for j in m:-1:1]
+        a = -0.4
+        d = (; cells=[x[g] for g in groups], a, scale=0.3)
+        src = emit(trajectories, d)
+        @test src.dims == (m*n,)
+        expected = reduce(vcat, [stationary(v, a, d.scale) for v in d.cells])
+        @test evaluate(src, map(pack, d)) ≈ reduce(vcat, native(trajectories, d)) ≈ expected
+        # Move every innovation, the shared coefficient and each cell's scale.
+        sums = check(totals, separate, (; x, groups, a, scales=cos.(1.0:m)))
+        (src.text, sums.text)
+    end
+    @test allequal(texts)
+    @test all(t -> count("scan(", t) == 1, first(texts))
+    # A single split width cannot represent unequal lengths. An empty cell
+    # has no first entry, even though its packed representation has padding.
+    for cells in ([[0.2], [0.3, 0.4]], [V(), [0.3]], [V()])
+        @test_throws "equal nonempty cell lengths" emit(trajectories, (; cells, a=0.1, scale=0.7))
+    end
+end
 
 tick(x) = 2
 @traceable function initialized(x)

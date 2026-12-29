@@ -817,7 +817,7 @@ function call!(ctx, @nospecialize(f), @nospecialize(args); broadcast=false)
             return cell_length(ctx, items(only(args)).column)
         (f === vcat || f === RK._native_vcat) && !broadcast &&
             return any(is_cell_column, args) ? join_columns!(ctx, args) : cell_vcat!(ctx, args)
-        broadcast && any(is_cell_vector, args) || unsupported("operation $f on ragged cells")
+        broadcast && any(is_cell_vector, args) || return unhandled_cell_call(ctx, f, args, broadcast)
         if length(args) == 2 && all(is_cell_vector, args) &&
            (f === (*) || f === RK._native_mul || f === (+) || f === (-))
             a, b = items.(args)
@@ -1910,7 +1910,9 @@ struct CellSeries <: CellOperand
     n::Int
     width::Int
     fields::Union{Nothing,Tuple}
+    julia_type::Type
 end
+CellSeries(code, n, width, fields) = CellSeries(code, n, width, fields, Vector{Float64})
 
 # A dotted call such as vcat.(a) gives one real vector per row. When vcat
 # joins columns, give those rows the same boundaries as other equal blocks.
@@ -1941,7 +1943,7 @@ struct MatrixSlices <: CellOperand
 end
 const Series = Union{CellSeries,IndexSeries,MatrixSlices}
 Base.print(io::IO, x::Series) = print(io, x.code)
-rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields)
+rename(x::CellSeries, code) = CellSeries(code, x.n, x.width, x.fields, x.julia_type)
 rename(x::IndexSeries, code) = IndexSeries(code, x.n, x.width, x.bounds)
 rename(x::MatrixSlices, code) = MatrixSlices(code, x.n, x.width, x.julia_type)
 
@@ -1990,7 +1992,7 @@ function read_index(ctx, x::Series, i)
 end
 
 function series_arg(x::CellSeries, name)
-    x.fields === nothing && return Term(name, Float64, x.width)
+    x.fields === nothing && return Term(name, Float64, x.width, nothing, false, x.julia_type)
     positions = NamedTuple{x.fields}(ntuple(identity, length(x.fields)))
     ScanRows(name, positions, x.width, nothing)
 end
@@ -2057,7 +2059,11 @@ end
 # Blocks of one length, as one vector for each cell.
 function scan_argument!(ctx, inner, x::BlockColumn, name, whole)
     x.mapped && unsupported("a cell that needs whole arrays cannot take this operand")
-    scan_argument!(ctx, inner, map_cells(cell_values!(ctx, x, equal_layout(ctx, x)), false), name, whole)
+    blocks, width = uniform_blocks(cell_values!(ctx, x, equal_layout(ctx, x)))
+    # A packed view and an elementwise calculation on it have different
+    # Julia types even though the target passes both as split blocks.
+    T = x isa BlockViews ? Base.promote_op(view, x.source.julia_type, UnitRange{Int}) : Vector{Float64}
+    scan_argument!(ctx, inner, CellSeries(blocks, x.n, width, nothing, T), name, whole)
 end
 
 @noinline function scan_argument!(ctx, inner, x::Term, name, whole)
@@ -2115,7 +2121,8 @@ function whole_cells!(cell_value, ctx, args, shared)
     push!(ctx.definitions, "$name($formals) = $value")
     code = "broadcast($name, $(join(actual[kept], ", ")))"
     y.n === nothing && return Term(code, Float64, n)
-    CellSeries(code, n, y.n, y isa ScanRows ? keys(y.positions) : nothing)
+    y isa ScanRows && return CellSeries(code, n, y.n, keys(y.positions))
+    CellSeries(code, n, y.n, nothing, y.julia_type)
 end
 
 # A dotted call of small vectors, such as sum.(rows), or one that returns them,

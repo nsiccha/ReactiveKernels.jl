@@ -731,6 +731,16 @@ function cell_call!(ctx, f, args, broadcast)
     elseif any(is_cell_vector, args)
         return cell_broadcast!(ctx, f, args)
     end
+    unhandled_cell_call(ctx, f, args, broadcast)
+end
+
+# A helper takes one Julia vector, not the column of all its entries. Retry
+# the plate with a function per cell so the ordinary method and loop readers
+# see the vector, including its length. Keep the column forms above for
+# operations that also work on unequal lengths.
+function unhandled_cell_call(ctx, f, args, broadcast)
+    ctx.columns && !broadcast && any(is_real_cell_vector, args) && takes_values(f) &&
+        throw(NeedsWholeCell())
     unsupported("operation $f on ragged cells")
 end
 
