@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.28
+
+- **Fixed:** `jax_source` can prepare a comprehension in an `if` branch
+  that introduces a local. It could stop with `Union{} does not have elements`
+  or mistake a temporary inside the comprehension for a write to an outer
+  variable. Requires ReactiveKernels 0.2.456.
+
 ## 0.1.27
 
 - With the default `runtime_checks = :raise`, a compiled function and its
