@@ -138,7 +138,7 @@ _kernel_ignore_throw_op(op::_AuthoredPlateCellOp) =
     _AuthoredPlateCellOp(_kernel_ignore_throw_op(op.plate), op.locality, op.rows,
                          op.partitioned, op.plan, op.plan_constant)
 function _kernel_ignore_throw_op(op::_AuthoredScanOp{K,A,I,H}) where {K,A,I,H}
-    kernel = prepare(op.kernel.plan; on_error = :ignore)
+    kernel = _as_inner_program(_kernel_ignore_throw_op, op.kernel)
     _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 _kernel_ignore_throw_op(op::PreparedKernel) = prepare(op.plan; on_error = :ignore)

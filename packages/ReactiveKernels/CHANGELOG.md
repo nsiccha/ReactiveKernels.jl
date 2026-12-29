@@ -40,9 +40,10 @@ are recorded in the git history only.
   A form that keeps all digits read such an array after a later call, also without a loop, as `log.(e)`
   did in `u = g(q); e = exp.(u); c = g(w); y = sum(log.(e)) + sum(c)`. It now reads a copy, for which
   `prepare_nonallocating` allocates at every call.
-  Not covered, and wrong as before: a kernel that is given such an array itself and calls the
+  Not covered, and wrong as before: a kernel that the caller gives such an array itself and that calls the
   function, a method of a package for `*`, `getindex` or another function of Julia that gives such an
-  array, and a `plate` over a list of generators without a declared type.
+  array, a `plate` over a list of generators without a declared type, and a kernel that is called in the
+  cell of a `plate` with such an array and calls the function with the same values in every cell.
 - With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
   a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
   (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in

@@ -2803,7 +2803,7 @@ _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
 # them; that callable is applied as it is, as a runtime helper applies it
 # (`_helper_capture`).
 _kernel_prepare_child(name, spec) =
-    _kernel_prepared_child(name, _deferring_unbound_names(() -> prepare(spec)))
+    _kernel_prepared_child(name, _prepare_inner(spec))
 _kernel_prepared_child(name, @nospecialize(kernel::PreparedKernel)) = _KernelPreparedChild(name, kernel)
 _kernel_prepared_child(name, @nospecialize(callable::_KernelSignatureCallable)) = callable
 
@@ -4128,7 +4128,7 @@ end
 function _kernel_authored_scan(spec::KernelSpec, ::Val{A},
                                ::Val{I} = Val(false),
                                ::Val{H} = Val(false)) where {A,I,H}
-    kernel = _scan_split_shared(_deferring_unbound_names(() -> prepare(spec)), A, H)
+    kernel = _as_inner_program(_scan_split_shared, _prepare_inner(spec), A, H)
     _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 

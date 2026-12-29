@@ -2068,7 +2068,7 @@ function _owned_cells(op::_AuthoredPlateCellOp, memo)
         _AuthoredPlateCellOp(plate, op.locality, op.rows, op.partitioned, op.plan, op.plan_constant)
 end
 function _owned_cells(op::_AuthoredScanOp{K,A,I,H}, memo) where {K,A,I,H}
-    kernel = _owned_cell_kernel(op.kernel, memo)
+    kernel = _as_inner_program(_owned_cell_kernel, op.kernel, memo)
     kernel === op.kernel ? op : _AuthoredScanOp{typeof(kernel),A,I,H}(kernel)
 end
 Base.@nospecializeinfer function _owned_cell_kernel(@nospecialize(kernel), memo)

@@ -107,6 +107,9 @@ end
 @inline _owned_copy_beside(x, operands::Vararg{Any,N}) where {N} =
     _brings_functions(operands...) ? _owned_copy(x) : x
 @generated _brings_functions(operands::Vararg{Any,N}) where {N} = _any_of(_may_call_others, operands)
+# `x`, an array of its own whose entries may be such arrays: a copy, or `x` itself where they are numbers.
+@inline _owned_entries(x) = _holds_no_arrays(x) ? x : _owned_copy(x)
+@generated _holds_no_arrays(x) = _holds_no_array(eltype(x))
 
 # How a loop keeps the value of `r` for later cells or steps: `false` as it is, `true` as a copy, or
 # the positions of the inputs that decide it.

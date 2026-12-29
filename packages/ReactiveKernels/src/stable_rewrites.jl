@@ -2729,7 +2729,9 @@ end
 struct _RwOrigins
     body::Any
     types::Dict{Symbol,Any}             # the declared types of its parameters
-    values::Dict{Symbol,Vector{Any}}
+    inner::Bool                         # whether another program calls it (`_as_inner_program`)
+    values::Dict{Symbol,Vector{Any}}    # what the program writes into an array as `[x]`
+    stored::Set{Symbol}                 # the arrays that it writes into
     read::Base.RefValue{Bool}
     calls::Base.RefValue{Int}           # the calls of other functions, or -1 before they are counted
     safe::Set{Symbol}                   # names that hold no such storage
@@ -2738,50 +2740,78 @@ end
 function _RwOrigins(signature::Expr, body)
     types = Dict{Symbol,Any}()
     for arg in signature.args
-        Meta.isexpr(arg, :(::), 2) || continue
-        name, T = arg.args
-        name isa Symbol && T isa Type && (types[name] = T)
+        T = Meta.isexpr(arg, :(::), 2) && arg.args[1] isa Symbol && arg.args[2] isa Type ? arg.args[2] : Any
+        foreach(name -> types[name] = T, _kernel_assignment_names!(Set{Symbol}(), arg))
     end
-    _RwOrigins(body, types, Dict{Symbol,Vector{Any}}(), Ref(false), Ref(-1), Set{Symbol}(), Dict{Symbol,Bool}())
+    _RwOrigins(body, types, get(task_local_storage(), _INNER_PROGRAM, false)::Bool, Dict{Symbol,Vector{Any}}(), Set{Symbol}(),
+        Ref(false), Ref(-1), Set{Symbol}(), Dict{Symbol,Bool}())
 end
+# `f(args...)`, which prepares the step of a scan or a kernel that another one calls: what it is given can be
+# what a function gave before, as in an earlier step.
+const _INNER_PROGRAM = :ReactiveKernels_inner_program
+Base.@nospecializeinfer _as_inner_program(@nospecialize(f), @nospecialize(args...)) =
+    _with_task_value(f, _INNER_PROGRAM, true, args...)
+_prepare_inner(spec::KernelSpec) = _as_inner_program(_prepare_inner_spec, spec)
+_prepare_inner_spec(spec::KernelSpec) = _deferring_unbound_names(() -> prepare(spec))
 _rw_origins(ctx::_RwContext) = ctx.program.origins::_RwOrigins
 function _rw_assigned_values(x::_RwOrigins, name::Symbol)
-    x.read[] || (x.read[] = true; _rw_collect_assigned!(x.values, x.body))
+    x.read[] || (x.read[] = true; _rw_collect_assigned!(x, x.body))
     get(x.values, name, nothing)
 end
-function _rw_collect_assigned!(values, ex)
+function _rw_collect_assigned!(x::_RwOrigins, ex, entry::Bool = false)
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return
+    assigned!(name, value) = push!(get!(() -> Any[], x.values, name), value)
+    stored!(name, value) = (push!(x.stored, name); assigned!(name, Expr(:vect, value)))
     if ex.head === :(=) && length(ex.args) == 2
-        for name in _kernel_assignment_names!(Set{Symbol}(), ex.args[1])
-            push!(get!(() -> Any[], values, name), ex.args[2])
+        left, value = ex.args
+        if Meta.isexpr(left, :ref) && left.args[1] isa Symbol
+            stored!(left.args[1], value)
+        else
+            # `(a, b) = x` and `for a in x` read entries of `x`.
+            (entry || Meta.isexpr(left, :tuple)) && (value = Expr(:call, GlobalRef(Base, :getindex), value))
+            foreach(name -> assigned!(name, value), _kernel_assignment_names!(Set{Symbol}(), left))
         end
+    elseif Meta.isexpr(ex, :(.=), 2)
+        into = Meta.isexpr(ex.args[1], :ref) ? ex.args[1].args[1] : ex.args[1]
+        into isa Symbol && stored!(into, ex.args[2])
+    elseif ex.head === :call && !isempty(ex.args) && _rw_writer(ex.args[1])
+        # `push!(us, x)`: any of its arguments can be the array.
+        foreach(a -> a isa Symbol && stored!(a, ex), @view ex.args[2:end])
     end
-    foreach(a -> _rw_collect_assigned!(values, a), ex.args)
+    heads = ex.head === :for ? (1:1) : ex.head === :generator ? (2:length(ex.args)) : (1:0)
+    for (k, a) in enumerate(ex.args)
+        k in heads && Meta.isexpr(a, :block) ? foreach(b -> _rw_collect_assigned!(x, b, true), a.args) :
+            _rw_collect_assigned!(x, a, k in heads)
+    end
 end
 
 # The operands of the definition `st` that may be such storage, each copied under a new name ahead of `st`:
 # these statements and the definition that reads the new names, or `nothing`. `parts` are the
 # statements that `st` stands in (`_rw_name_operands`). Only a native program has such storage, not one
-# that an exporter reads.
+# that an exporter reads. A single call writes over what it gave only where it runs again, so then only what
+# the program keeps in an array, or is given by another one, needs a copy.
 function _rw_keep_operands(st, parts, ctx::_RwContext, env)
     a = _rw_assignment(st)
     ctx.parts && !(ctx.program.asks isa _RwTypes) && a !== nothing && _symbol_get(ctx.counts, a[1], 0) == 1 &&
-        _rw_call_count(ctx) > 1 || return nothing
+        _rw_call_count(ctx) > 0 || return nothing
     value = a[2]
     Meta.isexpr(value, :let) && (value = _rw_peel_let(value, ctx, env))
     Meta.isexpr(value, :call) && _rw_copied(value, ctx) === nothing || return nothing
     at = Pair{Any,Any}[]
     for x in _rw_call_operands!(Any[], value)
-        x isa Symbol && x in _rw_origins(ctx).safe && continue
+        origins = _rw_origins(ctx)
+        x isa Symbol && x in origins.safe && continue
         asked, seen = Symbol[], Set{Symbol}()
-        known = _rw_storage_of!(asked, x, ctx, env, seen)
-        if known && isempty(asked)
-            union!(_rw_origins(ctx).safe, seen)
+        shared = _rw_storage_of!(asked, x, ctx, env, seen)
+        if shared == _RW_NOT_SHARED && isempty(asked)
+            union!(origins.safe, seen)
             continue
         end
+        _rw_call_count(ctx) > 1 || _any_of(name -> name in origins.stored || origins.inner && haskey(origins.types, name), seen) ||
+            continue
         _rw_available(x, ctx, env) || return nothing
-        beside = Expr(:call, GlobalRef(@__MODULE__, :_owned_copy_beside), x, asked...)
-        push!(at, x => known ? beside : _owned_argument(x))
+        push!(at, x => shared == _RW_NOT_SHARED ? Expr(:call, GlobalRef(@__MODULE__, :_owned_copy_beside), x, asked...) :
+                       shared == _RW_ENTRIES_SHARED ? Expr(:call, GlobalRef(@__MODULE__, :_owned_entries), x) : _owned_argument(x))
     end
     isempty(at) && return nothing
     fresh = isempty(ctx.named) || (last(ctx.named)::_RwNamed).statements !== parts
@@ -2809,7 +2839,7 @@ function _rw_put_names(ex, named)
     ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return ex
     Expr(ex.head, Any[_rw_put_names(a, named) for a in ex.args]...)
 end
-_rw_is_copy(f) = f === _owned_copy || f === _owned_copy_beside
+_rw_is_copy(f) = f === _owned_copy || f === _owned_copy_beside || f === _owned_entries
 # What `ex` copies, also as a step of a program without allocations, or `nothing`.
 function _rw_copied(ex, ctx::_RwContext)
     Meta.isexpr(ex, :call) && length(ex.args) >= 2 || return nothing
@@ -2861,45 +2891,64 @@ function _rw_operation(ex::Expr, ctx::_RwContext)
         (1 <= slot <= length(ctx.recipes) ? ctx.recipes[slot] : nothing, args)
 end
 
-# Whether it is known what `x` can hold the storage of: of nothing that a function keeps, but for one
-# that is among the values of the names `asked`, by their types. An input of the program is taken to
-# be no result of a function that the program calls.
-function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, seen::Set{Symbol})
+# How much of `x` can be the storage of a function: nothing, its entries where `x` is an array or a tuple of
+# its own, or `x`. Where the function is among the values of the names `asked`, their types tell. An
+# input of the program is taken to be no result of a function that the program calls, but for an inner program.
+const _RW_NOT_SHARED, _RW_ENTRIES_SHARED, _RW_SHARED = 0, 1, 2
+function _rw_storage_of!(asked::Vector{Symbol}, x, ctx::_RwContext, env, seen::Set{Symbol})::Int
     of(a) = _rw_storage_of!(asked, a, ctx, env, seen)
+    # Reads all, for the names in `seen`.
+    most(all) = (n = _RW_NOT_SHARED; foreach(a -> n = max(n, of(a)), all); n)
+    entries(shared) = min(shared, _RW_ENTRIES_SHARED)
     if x isa Symbol
-        x in seen && return true
+        x in seen && return _RW_NOT_SHARED
         push!(seen, x)
-        values = _rw_assigned_values(_rw_origins(ctx), x)
-        return values === nothing || _all_of(of, values)
+        origins = _rw_origins(ctx)
+        values = _rw_assigned_values(origins, x)
+        given = origins.inner && haskey(origins.types, x) ? _RW_SHARED : _RW_NOT_SHARED
+        return values === nothing ? given : max(given, most(values))
     end
-    x isa Expr || return true
-    _constant_slot(x) === nothing || return true
+    x isa Expr || return _RW_NOT_SHARED
+    _constant_slot(x) === nothing || return _RW_NOT_SHARED
     inner = _rw_parts_of(x)
-    inner === nothing || return !isempty(inner) && _all_of(of, inner)
-    x.head === :call || return false
+    inner === nothing || return isempty(inner) ? _RW_SHARED :
+        _symbol_in(x.head, (:tuple, :vect)) ? entries(most(inner)) : most(inner)
+    x.head === :call || return _RW_SHARED
     ask(a) = _rw_ask!(asked, a, ctx, env)
-    # A copy that the types decide on can be what it was given.
-    _rw_copied(x, ctx) === nothing || return _rw_resolve(x.args[1], @__MODULE__) !== _owned_copy_beside ||
-        _all_of(ask, @view x.args[3:end]) && of(x.args[2])
+    if _rw_copied(x, ctx) !== nothing
+        # A copy that the types decide on can be what it was given.
+        _rw_resolve(x.args[1], @__MODULE__) === _owned_copy_beside || return _RW_NOT_SHARED
+        return _all_of(ask, @view x.args[3:end]) ? of(x.args[2]) : _RW_SHARED
+    end
     # A dotted call makes an array of its own, whose entries can be what the function gives, and
     # `f.(Ref(x))` is one of these. Of functions of numbers they are numbers.
-    _rw_materialize_step(x, ctx) && return _rw_dots_numbers(last(x.args)) || of(last(x.args))
+    _rw_materialize_step(x, ctx) && return _rw_dots_numbers(last(x.args)) ? _RW_NOT_SHARED : entries(of(last(x.args)))
     op, args = _rw_operation(x, ctx)
     if op isa Recipe
-        (_calls_others(op) || length(args) != length(op.inputs)) && return false
-        return _all_of(i -> ask(args[i]), _asked_inputs(op)) && _all_of(of, args)
+        given = most(args)
+        length(args) == length(op.inputs) && !_calls_others(op) && _all_of(i -> ask(args[i]), _asked_inputs(op)) &&
+            given == _RW_NOT_SHARED && return _RW_NOT_SHARED
+        return op.source isa Expr && _cell_dotted_call(op.source) ? _RW_ENTRIES_SHARED : _RW_SHARED
     end
-    # A step of a program without allocations writes into an array of its own.
-    (_nonalloc_fresh_step(op) || _rw_holds_nothing(op)) && return true
-    _rw_materializes(op) && length(args) == 1 && _rw_dots_numbers(args[1]) && return true
-    if _rw_is_broadcasted(op)
-        f, operands = _rw_resolve(first(args), @__MODULE__), @view args[2:end]
-        return _all_of(of, operands) && (_rw_numbers(f) || !_rw_runs_others(f) && _all_of(ask, operands))
+    _rw_holds_nothing(op) && return _RW_NOT_SHARED
+    if _rw_materializes(op) && length(args) == 1
+        return _rw_dots_numbers(args[1]) ? _RW_NOT_SHARED : entries(of(args[1]))
+    elseif _rw_is_broadcasted(op)
+        f, given = _rw_resolve(first(args), @__MODULE__), most(@view args[2:end])
+        return _rw_numbers(f) || !_rw_runs_others(f) && _all_of(ask, @view args[2:end]) ? given : _RW_SHARED
     end
-    (_rw_of_numbers(op) || _rw_makes(op) !== _RW_GIVEN) && return true
-    length(args) == 2 && _rw_numbers(op) && return _all_of(ask, args)
-    !_rw_runs_others(op) && (_rw_own_operation(op) || _rw_calls_nothing(op) || _all_of(ask, args)) && _all_of(of, args)
+    _rw_of_numbers(op) && return _RW_NOT_SHARED
+    # A step of a program without allocations writes into an array of its own, and so do `copy` and `fill`.
+    if _nonalloc_fresh_step(op) || _rw_makes(op) !== _RW_GIVEN
+        return most(args) == _RW_NOT_SHARED && _all_of(ask, args) ? _RW_NOT_SHARED : _RW_ENTRIES_SHARED
+    end
+    length(args) == 2 && _rw_numbers(op) && return _all_of(ask, args) ? _RW_NOT_SHARED : _RW_SHARED
+    given = most(args)
+    !_rw_runs_others(op) && (_rw_own_operation(op) || _rw_calls_nothing(op) || _all_of(ask, args)) || return _RW_SHARED
+    given == _RW_NOT_SHARED || _rw_gives_operand(op) ? given : _RW_SHARED
 end
+# The functions whose result is an operand, or an array of the same entries.
+_rw_gives_operand(op) = _any_of(g -> g === op, (Base.broadcastable, Base.Broadcast.preprocess, _plate_finish_output))
 # The expressions one of which the value of `ex` is or is made of, where `ex` is no call: the
 # arms of a branch, the last statement of a block, `x[i]` as a call. `nothing` for a call, and none
 # where it is not known.
@@ -2953,7 +3002,7 @@ function _rw_is_data(x, ctx::_RwContext, seen::Set{Symbol})
         origins = _rw_origins(ctx)
         values = _rw_assigned_values(origins, x)
         T = get(origins.types, x, nothing)
-        (T === nothing ? values !== nothing : !_may_call_others(T)) || return false
+        (T === nothing ? values !== nothing : T !== Any && !_may_call_others(T)) || return false
         return values === nothing || _all_of(of, values)
     end
     if !(x isa Expr)
