@@ -21,7 +21,7 @@ module ReactiveKernelsJAXStatisticsExt
 
 using Statistics: Statistics
 using ReactiveKernelsJAX: _JaxContext, _PyVal, _jax_error, _jax_where, _jax_is_array, _jax_known,
-    _jax_is_colon, _jax_literal, _jax_broadcast, _jax_function_of, _jax_call_positional
+    _jax_is_colon, _jax_literal, _jax_broadcast, _jax_function_of, _jax_call_positional, _jax_any_call
 using ReactiveKernels: ReactiveKernels
 import ReactiveKernelsJAX: _jax_function_call, _jax_call
 import ReactiveKernelsJAX
@@ -120,7 +120,7 @@ function _jax_mean(ctx::_JaxContext, args::Vector{_PyVal}, dims)
     _jax_is_array(x.T) ||
         _jax_error("`mean` over `dims` of a `", x.T, "` has no JAX translation", _jax_where(ctx))
     length(args) == 2 && (x = _jax_broadcast(ctx, _jax_function_of(args[1]), [x]))
-    total = _jax_call(ctx, sum, [x], Pair{Symbol,_PyVal}[:dims => dims])
+    total = _jax_any_call(ctx, sum, [x], Pair{Symbol,_PyVal}[:dims => dims])
     _jax_call(ctx, /, [total, _jax_call(ctx, size, [x, dims])])
 end
 
@@ -137,7 +137,7 @@ function _jax_spread(ctx::_JaxContext, f, args::Vector{_PyVal}, dims, corrected:
     m === nothing && (m = _jax_mean(ctx, [x], dims))
     deviations = _jax_broadcast(ctx, abs2, [_jax_broadcast(ctx, -, [x, m])])
     total = dims === nothing ? _jax_call(ctx, sum, [deviations]) :
-        _jax_call(ctx, sum, [deviations], Pair{Symbol,_PyVal}[:dims => dims])
+        _jax_any_call(ctx, sum, [deviations], Pair{Symbol,_PyVal}[:dims => dims])
     n = dims === nothing ? _jax_call(ctx, length, [x]) : _jax_call(ctx, size, [x, dims])
     corrected && (n = _jax_call(ctx, -, [n, _jax_literal(1)]))
     v = _jax_call(ctx, /, [total, _jax_call(ctx, max, [n, _jax_literal(0)])])

@@ -342,8 +342,18 @@ const DERIVATIVE_GAPS =
 const derivative_unstable_warning = (:warn,
     r"the reverse-mode derivative native Enzyme compiles for the prepared program is not type stable")
 
+# Beside another thread a reverse gradient needs a repair that a registered Enzyme
+# cannot report, and the core says so once per process
+# (`test_threaded_reverse_repairs.jl`). Julia 1.12 starts with a second thread.
+asks_for_thread_repair(log) = log.level == Base.CoreLogging.Warn &&
+    log._module === Base.get_extension(ReactiveKernels, :ReactiveKernelsEnzymeExt) &&
+    occursin("concurrent_gc_safepoints", string(log.message))
+const MAY_ASK_FOR_THREAD_REPAIR = !isdefined(Enzyme, :require_dogfood_repairs) &&
+    Threads.nthreads(:default) + Threads.nthreads(:interactive) > 1
+
 @testset "prepared programs are concretely typed" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    asked = 0
     recurse = rk_or_generated(Corpus)
     for (name, spec, bound, args, active) in CASES
         @testset "$name" begin
@@ -352,11 +362,17 @@ const derivative_unstable_warning = (:warn,
                 @test any(op -> op isa ReactiveKernels._LaneAssemble, kernel.callables)
             @test report("$name (native body)",
                          findings(kernel, map(Core.Typeof, args); recurse))
-            prepared = name in DERIVATIVE_GAPS ?
+            prepared = if name in DERIVATIVE_GAPS
                 @test_logs(derivative_unstable_warning,
-                           prepare_ad(kernel, backend, args...; active)) :
-                @test_logs(min_level = Base.CoreLogging.Warn,
                            prepare_ad(kernel, backend, args...; active))
+            else
+                logs, ad = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+                    prepare_ad(kernel, backend, args...; active)
+                end
+                asked += count(asks_for_thread_repair, logs)
+                @test isempty(filter(!asks_for_thread_repair, logs))
+                ad
+            end
             @test report("$name (gradient call)",
                          ad_call_findings(prepared, args...; recurse))
             if DERIVATIVE_REPORT
@@ -366,6 +382,7 @@ const derivative_unstable_warning = (:warn,
             end
         end
     end
+    @test asked <= Int(MAY_ASK_FOR_THREAD_REPAIR)
 end
 
 uninferred_warning(name) = (:warn, Regex("`$name` is not concretely typed"))

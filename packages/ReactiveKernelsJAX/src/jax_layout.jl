@@ -29,7 +29,7 @@ const _JAX_LAYOUT_DEFAULT_KEY = :reactivekernels_jax_plate_layout_default
 function _jax_with_plate_layout(f, layout, data)
     layout === nothing && (layout = data === nothing ? :padded :
         get(task_local_storage(), _JAX_LAYOUT_DEFAULT_KEY, :padded)::Symbol)
-    layout in _JAX_LAYOUTS || throw(ArgumentError(
+    _symbol_in(layout, _JAX_LAYOUTS) || throw(ArgumentError(
         "jax_source: `plate_layout` is `:padded`, `:groups`, `:chains`, or `:rounds`; got `$(repr(layout))`"))
     # Groups follow the prepared lengths of a plate's rows.
     layout !== :groups || data !== nothing || throw(ArgumentError(

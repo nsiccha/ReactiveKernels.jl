@@ -165,11 +165,23 @@ function gamma_step!(b::Builder, operands, dotted; base)
     swapped ? call!(b, -, GlobalRef(Base, :-), Any[x]; dotted, base, as_written = true) : x
 end
 
-# What the core's form reads: a value of these steps, a number, a function, or `-x`.
+# What the core's form reads: a value of these steps, a number, a function, or `-x` with or without a dot.
 operand!(::Builder, ::Asked, a) = a
 function operand!(b::Builder, asked::Asked, a::Expr)
     haskey(asked.made, a) && return asked.made[a]
-    f = getglobal(a.args[1].mod, a.args[1].name)
-    operands = Any[operand!(b, asked, x) for x in a.args[2:end]]
-    f === Val ? Val(only(operands)) : apply!(b, f, a.args[1], operands, false)
+    dotted = a.args[1] == GlobalRef(RK, :_native_broadcasted)
+    ref, rest... = dotted ? a.args[2:end] : a.args
+    f = getglobal(ref.mod, ref.name)
+    operands = Any[operand!(b, asked, x) for x in rest]
+    f === Val && return Val(only(operands))
+    x = f === (-) && length(operands) == 1 ? negated(b, only(operands)) : nothing
+    x === nothing ? apply!(b, f, ref, operands, dotted) : x
+end
+# `x` for a step `v = -x` or `v = .-x` of floats: the core asks for `-v` where it reads `exp.(v)`.
+negated(::Builder, v) = nothing
+function negated(b::Builder, v::Symbol)
+    s = get(b.definitions, v, nothing)
+    s isa Statement && s.f === (-) && length(s.args) == 1 || return nothing
+    x, T = only(s.args), atom_type(b, v)
+    atom_type(b, x) === T && (is_array(T) ? eltype(T) : T) <: AbstractFloat ? x : nothing
 end

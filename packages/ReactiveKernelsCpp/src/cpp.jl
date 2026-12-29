@@ -5322,7 +5322,8 @@ template<class T> view<T> prefix(const std::vector<T>& a, int64_t n) {
 Emit C++17 source for a supported RK plan. In the default exception runtime,
 one scalar, vector or tuple output is supported. Scalars are C ABI
 arguments; each vector input becomes `const T* <name>_data, int64_t <name>_size`.
-The selected `name` has C linkage. A scalar WANT returns its scalar value. A
+The selected `name` has C linkage. A name that C++ or a header of the source
+already has, such as `double` or `round`, is refused. A scalar WANT returns its scalar value. A
 vector WANT appends `T* rk_result_data, int64_t rk_result_capacity` and returns
 its length as `int64_t`; the caller owns that result storage. Passing a null
 result pointer and zero capacity queries the length without copying.
@@ -5417,6 +5418,7 @@ function Emission.emission(::CppTarget, ::typeof(cpp_source), spec::KernelSpec; 
     cpp_source(p; types, name, runtime, gradient)
 end
 
+include("cpp_names.jl")
 include("cpp_ranges.jl")
 include("cpp_aliases.jl")
 include("cpp_closures.jl")
@@ -5464,7 +5466,13 @@ Emission.emission(::CppTarget, ::typeof(cpp_source), p::Plan; types = nothing, n
 # that, and `cpp_source` its source.
 function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false)
     runtime in (:exceptions, :portable) || throw(ArgumentError("unknown C++ runtime `$runtime`"))
-    occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", String(name)) || throw(ArgumentError("invalid C++ function name `$name`"))
+    _cpp_check_entry_name(name)
+    result = _cpp_translated(p, types, name, runtime, gradient; entry)
+    # Which headers the source includes is known now.
+    _cpp_check_entry_name(name, entry ? result.source : result)
+    result
+end
+function _cpp_translated(p::Plan, types, name, runtime, gradient; entry)
     ports = _cpp_check_gradient_ports(p, _cpp_gradient_ports(gradient), runtime)
     ctx = _CppContext()
     ctx.helpers.prefix = String(name)

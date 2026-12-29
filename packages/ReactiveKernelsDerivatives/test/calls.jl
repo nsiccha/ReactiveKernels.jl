@@ -854,13 +854,11 @@ end
         (:normal_dotted, [0.5, 2.5, -1.0]), (:normal_dotted_scales, [0.5, 2.5, -1.0]), (:normal_in_cells, [0.5, 2.5, -1.0]))
     kernel = getglobal(Laws, name)
     # An array that is made anew in each call can stay unnoticed for a few rows.
-    # From Julia 1.12 on the type of the law is not known there, and the core's own call of it is taken for one that may write into `y`.
+    # On Julia 1.12 the law's call in the inner of two sets of dots is asked about with an argument of unknown type. No code can be
+    # read for that, and it is taken for one that may write into `y` (todo 1tsjs0k).
     refused = name === :weighted_in_a_helper && VERSION >= v"1.12-"
     refused && @test_throws "`weighted` writes into an array it is given" gradient_kernel(kernel; active = :q)
     for observed in (refused ? () : (y, y[1:1], y[1:0], y isa Vector{Int} ? mod.(1:1_000, 8) : [y[1] + sin(i) for i in 1:1_000])), q in ([1.5, 0.75], [0.6, 2.0])
-        # The dotted kernels themselves throw there: no entries, and Julia does not know their type.
-        isempty(observed) && name in (:normal_dotted, :normal_dotted_scales, :normal_of_a_line_dotted, :normal_with_a_known_scale,
-            :normal_for_all_in_helpers, :rows_weighted_in_a_helper) && continue
         X = [sin(i + 2j) for i in eachindex(observed), j in 1:2]
         compare(kernel, q, X, observed)
         reused = prepare_nonallocating(gradient_kernel(kernel; active = :q), q, X, observed)

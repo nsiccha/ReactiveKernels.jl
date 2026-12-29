@@ -3310,7 +3310,7 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     complete && length(partitions) == 1 && return p
     cells = _cell_pushdowns(p; argument_types, outlined, captured)
     types = cells.types
-    boundary = Set{ValueId}(cid(v) for v in (p.have..., p.want...))
+    boundary = Set{ValueId}(cid(v) for v in vcat(p.have, p.want))
     # Checks read scalar arguments at their authored call boundary. Keep those
     # arguments scalar; their checks cannot consume the lifted one-row arrays.
     checked = Set(cid(a) for c in p.checks for a in c.args if a isa Value)
@@ -3846,7 +3846,7 @@ function _cell_partition_regions(p::Plan, cells, groups)
     sets = Dict{Int,Vector{Int}}()
     cells === nothing && return Dict{Int,Int}(), sets
     cid(v) = canon_id(p.graph, v.id)
-    boundary = Set(cid(v) for v in (p.have..., p.want...))
+    boundary = Set(cid(v) for v in vcat(p.have, p.want))
     readers = Dict{ValueId,Vector{Int}}()
     for r in p.recipes, v in r.inputs
         push!(get!(readers, cid(v), Int[]), r.id)

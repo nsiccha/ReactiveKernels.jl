@@ -190,7 +190,7 @@ end
     return y, dy_dx
 end
 const own_rule = ReactiveKernels.scalar_derivative_rule(own_rule_graph; primal = :y, partials = (x = :dy_dx,), name = :own_rule)
-# Helpers that do more with the log densities than add them up. Julia does not know their type there.
+# Helpers that do more with the log densities than add them up.
 weighted(y, m, s, w) = sum(w .* normal(m, s).logpdf.(y))
 row_of(y, m, s) = normal(m, s).logpdf(y)
 weighted_rows(y, m, s, w) = sum(w .* row_of.(y, m, s))

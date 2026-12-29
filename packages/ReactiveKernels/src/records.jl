@@ -9,7 +9,7 @@
 # Whether Julia or one of its standard libraries owns `m`: their methods reach
 # internals that no source records.
 function _record_julia_module(m::Module)
-    root = Base.moduleroot(m)
+    root = _module_root(m)
     root === Main && return false
     (root === Base || root === Core || root === LinearAlgebra || root === Random) && return true
     path = pathof(root)
@@ -17,7 +17,7 @@ function _record_julia_module(m::Module)
 end
 # Their structs, and this package's own, keep the translations they have.
 _record_library_module(m::Module) =
-    Base.moduleroot(m) === (@__MODULE__) || _record_julia_module(m)
+    _module_root(m) === (@__MODULE__) || _record_julia_module(m)
 
 # An array type that fixes its own size (`StaticArrays.SVector{3,Float64}`)
 # is its entries: the translations hold one as a dense array.

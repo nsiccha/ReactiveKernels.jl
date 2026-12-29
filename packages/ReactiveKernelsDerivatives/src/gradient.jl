@@ -123,9 +123,8 @@ triangle and zeros in the other. An entry that stands for two places has the sum
 both, as with Enzyme.
 
 A composition that ReactiveKernels computes as one function, such as
-`log1p(-logistic(x))`, has the slope of that function, which keeps its digits where the
-value does. One that it computes as it is written, such as
-`log1p.(-(1 ./ (1 .+ exp.(-x))))`, loses digits for a large `x`, as with Enzyme.
+`log1p(-logistic(x))` or `log1p.(-(1 ./ (1 .+ exp.(-x))))`, has the slope of that
+function, which keeps its digits where the value does.
 
 In a loop, a term `-z^2 / 2` with `z = x / sigma` below 2.7e-162 (4.6e-23 in 32 bits) has the
 slope 0 in `sigma`, as it has the value 0. Between that and 2.1e-154 (1.5e-19) the slope
