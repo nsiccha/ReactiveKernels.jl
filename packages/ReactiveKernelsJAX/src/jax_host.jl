@@ -2374,13 +2374,13 @@ function _host_iterable(ctx::_JaxContext, iter)
             _each(v -> _jax_python_value(ctx, v), (lo, hi))
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
-            return "range(" * lo.code * ", " * _jax_plus_one(hi) * ")", Int
+            return "range(" * lo.code * ", " * _jax_plus_one(_jax_range_end(ctx, hi)) * ")", Int
         elseif f === Colon() && length(args) == 3
             lo, step, hi = _vector(a -> _jax_expr(ctx, a), _PyVal, args)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, step, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
-            stop = "(" * hi.code * ") + (1 if " * step.code * " > 0 else -1)"
+            stop = "(" * _jax_range_end(ctx, hi).code * ") + (1 if " * step.code * " > 0 else -1)"
             return "range(" * lo.code * ", " * stop * ", " * step.code * ")", Int
         elseif f === vec && length(args) == 1
             # The entries of the matrix itself, also those that the loop stores before it gets there.

@@ -687,7 +687,7 @@ end
 end
 
 # The worst call of each kind of model and each scale among the 87 of 3,920 values that the repair makes worse (GitHub's run 52357569630, whose output
-# lists all of them). The set above has those with the offset inside the first bracket. The numbers are the exact density, the one of core 0.2.420 and
+# lists all of them). The set above has those with the offset inside the first bracket. The numbers are the exact density, the one of core 0.2.418 and
 # today's, which is the one of the rows as written.
 const PINNED = Dict{Any,Any}()
 macro pinned(name, arguments, mean)
@@ -732,7 +732,7 @@ PINNED[:guarded] = (pinned_guarded, PINNED[:brackets][2])
     up(v::Float64) = nextfloat(v)
     up(v) = [v[1:end-1]; nextfloat(v[end])]
     @testset "$(kind), $(factor), offset $(offset), $(change), s = $(s)" for (kind, factor, offset, change, s, right, before, now) in (
-        # right to 1e-11 on 0.2.420
+        # right to 1e-11 on 0.2.418
         (:lossy, :tiny, 0.0, :none, 2.0^-60, 17894.7526121725, 17894.752612172448, 17850.7526121725),
         (:lossy, :tiny, 0.0, :none, 1e-30, 29989.79027291135, 29989.790272911236, -3.310192091915561e25),
         (:lossy, :tiny_and_1, 0.0, :none, 1e-160, 161697.65759217076, 161697.65759217084, -3.310192091915561e285),
@@ -752,7 +752,7 @@ PINNED[:guarded] = (pinned_guarded, PINNED[:brackets][2])
         (:shared_from_left, :tiny, 0.0, :last, 1e-30, -7.457200744667376e30, -7.457200744667377e30, -1.3692046855553092e31),
         (:shared_left, :tiny, 0.0, :last, 2.0^-60, -9894425.247387828, -9894425.24738783, -18184729.247387826),
         (:shared_left, :tiny, 0.0, :last, 1e-30, -7.457200744667376e30, -7.457200744667377e30, -1.3694132276570999e31),
-        # wrong on 0.2.420 too
+        # wrong on 0.2.418 too
         (:brackets, :plain, 0.0, :first, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
         (:guarded, :plain, 0.0, :first, 1e-160, -2.351052016591497e292, -2.7195979707494376e292, -2.7210770849467275e292),
         (:matrix_brackets, :plain, 0.0, :first, 1e-160, -9.404208066365987e292, -1.0878391882997741e293, -1.088430833978691e293),

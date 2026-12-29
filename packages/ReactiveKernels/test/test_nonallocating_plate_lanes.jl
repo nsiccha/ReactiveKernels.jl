@@ -201,6 +201,43 @@ end
     end
     total = sum(terms)
 end
+# An author's own sums for their own functions and a `Vector`. They ask how long
+# it is, which a longer array would answer wrongly.
+halved(x) = x / 2
+Base.sum(::typeof(halved), x::Vector{Float64}) = 1000.0 + length(x)
+thirds(x) = x / 3
+Base.mapreduce(::typeof(thirds), ::typeof(Base.add_sum), x::Vector{Float64}) = 2000.0 + length(x)
+@kernel lane_own_sums(x, indices, a) = begin
+    cells = plate(x, indices) do row, ids
+        shifted = row .- a
+        scaled = row .* a
+        picked = row[ids]
+        chosen = shifted[ids]
+        (sum(halved, shifted), sum(thirds, scaled), sum(halved, picked), sum(thirds, chosen))
+    end
+    return cells
+end
+# Sums without such a method beside one with it, and the same for functions that are
+# named with their module.
+@kernel lane_mixed_sums(x, a) = begin
+    cells = plate(x) do row
+        shifted = row .- a
+        (sum(shifted), sum(abs2, shifted), sum(Float32, shifted), sum(halved, shifted))
+    end
+    return cells
+end
+module Far
+twice(x) = 2x
+tenths(x) = x / 10
+Base.sum(::typeof(tenths), x::Vector{Float64}) = 3000.0 + length(x)
+end
+@kernel lane_far_sums(x, a) = begin
+    cells = plate(x) do row
+        shifted = row .- a
+        (sum(Base.abs2, shifted), sum(Far.twice, shifted), sum(Base.Fix1(*, 2.0), shifted), sum(Far.tenths, shifted))
+    end
+    return cells
+end
 # A matrix row: the borrowed row is strided, its copy is not.
 @kernel lane_matrix_rows(M, rows) = begin
     terms = plate(rows) do i
@@ -736,6 +773,28 @@ end
     end
 end
 
+@testset "gradients of a cell's sum with a call of the kernel in between" begin
+    # The array that the cells share and its shadow serve rows that grow and shrink
+    # from one gradient to the next.
+    ordinary = prepare(PL.lane_selection; have = (:q, :x, :indices), want = :total)
+    start = pl_selection_data(16, [3, 20, 5])
+    k = prepare_nonallocating(ordinary, start...)
+    ad = prepare_ad(k, PL_BACKEND, start...; active = :q)
+    q = first(start)
+    g = similar(q)
+    for counts in ([3, 20, 5], [1, 2], [24, 0, 7], [40, 1], [2, 60, 2], [5])
+        args = (q, pl_selection_data(16, counts)[2:3]...)
+        between = (q, pl_selection_data(16, reverse(counts) .+ 9)[2:3]...)
+        for _ in 1:2
+            fill!(g, NaN)
+            value, _ = ad_value_and_gradient!(ad, g, args...)
+            @test value ≈ pl_selection(args...)
+            @test g ≈ pl_selection_gradient(args...)
+            @test k(between...) === pl_selection(between...)
+        end
+    end
+end
+
 @testset "a summed selection keeps the vector sum order" begin
     ordinary = prepare(PL.lane_selection_total; have = (:q, :x, :indices), want = :total)
     k = prepare_nonallocating(ordinary, [1.0, 2.0], [[1.0, 2.0]], [[2, 1]])
@@ -751,6 +810,40 @@ end
         length(picked) > 1024 && @test foldl(+, picked) != sum(picked)
         @test k(args...) === ordinary(args...) === reference(args...)
         @test pl_bytes(k, args...) == 0
+    end
+end
+
+@testset "a cell's sum takes the author's own method for a vector" begin
+    # Rows and selections that grow, shrink and are empty.
+    _, x, I = pl_selection_data(24, [20, 3, 0, 24])
+    x = [r[1:n] for (r, n) in zip(x, (24, 5, 0, 12))]
+    I = [mod1.(i, max(1, length(r)))[1:min(end, 7length(r))] for (i, r) in zip(I, x)]
+    own(r, i, a) = (sum(PL.halved, r .- a), sum(PL.thirds, r .* a),
+                    sum(PL.halved, r[i]), sum(PL.thirds, (r .- a)[i]))
+    right = [own(r, i, 0.3) for (r, i) in zip(x, I)]
+    @test right[1] == (1024.0, 2024.0, 1020.0, 2020.0) && right[3] == (1000.0, 2000.0, 1000.0, 2000.0)
+    for k in (prepare(PL.lane_own_sums), prepare_nonallocating(PL.lane_own_sums, x, I, 0.3))
+        @test k(x, I, 0.3) == right
+        @test k(reverse(x), reverse(I), 0.3) == reverse(right)
+        @test k(x, I, 0.3) == right
+    end
+    # Any other sum keeps the array that all cells share.
+    kept(k) = count("_plate_vector_sum", string(code_expr(k)))
+    @test kept(prepare_nonallocating(PL.lane_own_sums, x, I, 0.3)) == 0
+    filled = filter(!isempty, x)
+    k = prepare_nonallocating(PL.lane_mixed_sums, filled, 0.3)
+    @test kept(k) == 3
+    for (cell, r) in zip(k(filled, 0.3), filled)
+        y = r .- 0.3
+        @test cell[1] ≈ sum(y) && cell[2] ≈ sum(abs2, y) && cell[3] ≈ sum(Float32, y) && cell[3] isa Float32
+        @test cell[4] === 1000.0 + length(r)
+    end
+    k = prepare_nonallocating(PL.lane_far_sums, filled, 0.3)
+    @test kept(k) == 3
+    for (cell, r) in zip(k(filled, 0.3), filled)
+        y = r .- 0.3
+        @test cell[1] ≈ sum(abs2, y) && cell[2] ≈ 2sum(y) && cell[3] ≈ 2sum(y)
+        @test cell[4] === 3000.0 + length(r)
     end
 end
 
@@ -783,4 +876,62 @@ end
         prepare(PL.lane_selection_init; have = (:q, :x, :indices), want = :total), q, x, I)
     @test keywords(q, x, I) ===
         sum([sum(abs2, pl_calibrated(q, r)[i]; init = 0.0) for (r, i) in zip(x, I)])
+end
+
+# A plate may fill the rows it returned last, unless an operand holds one of them, at
+# any depth.
+const ScanStep = @NamedTuple{h::Float64, density::Float64}
+@kernel scaled_records(mu::Vector{Float64}, x::Vector{Vector{Float64}},
+                       steps::Vector{Vector{ScanStep}}) = begin
+    rows = plate(mu, x, steps) do m, row, s
+        m .+ row .* s[1].h
+    end
+    total = sum(plate(rows) do r
+        sum(abs2, r)
+    end)
+end
+@kernel shifted_records(mu::Vector{Float64}, held) = begin
+    rows = plate(mu, held) do m, r
+        m .+ r.row .* r.h
+    end
+end
+row_bytes(k, args...) = (k(args...); k(args...); @allocated k(args...))
+# Whether a plate of `k` checks its operands before it fills its rows.
+checks_rows(k) = any(getfield(k, :caches)) do slot
+    slot isa Ref && hasproperty(slot[], :spans) && slot[].spans !== nothing
+end
+@testset "returned rows and nested operands" begin
+    mu, x = [0.5, -1.0, 2.0], [[0.1i * j for j in 1:4] for i in 1:3]
+    steps = [[ScanStep((0.3i, 0.0)), ScanStep((9.0, 0.0))] for i in 1:3]
+    expected = [m .+ row .* s[1].h for (m, row, s) in zip(mu, x, steps)]
+    k = prepare_nonallocating(scaled_records, mu, x, steps; want = :rows, type_stability = :error)
+    @test checks_rows(k)
+    @test k(mu, x, steps) == expected
+    @test row_bytes(k, mu, x, steps) == 0
+
+    total = prepare_nonallocating(scaled_records, mu, x, steps; want = :total, type_stability = :error)
+    @test total(mu, x, steps) ≈ sum(sum(abs2, r) for r in expected)
+    ad = prepare_ad(total, AutoEnzyme(; mode = Enzyme.Reverse), mu, x, steps; active = :mu,
+                    type_stability = :error)
+    g = similar(mu)
+    @test first(ad_value_and_gradient!(ad, g, mu, x, steps)) ≈ total(mu, x, steps)
+    @test g ≈ [2sum(r) for r in expected]
+
+    # The last result comes back inside an operand, in another cell's place: in the field
+    # that the cells read, or two arrays deep in one that they do not.
+    fresh(i) = [0.1i * j for j in 1:4]
+    for hold in ((row, i) -> (; row, h = 0.5),
+                 (row, i) -> (; row = fresh(i), h = 0.5, parts = [[9.0], row]))
+        held = [hold(fresh(i), i) for i in 1:3]
+        shifted(held) = [m .+ r.row .* r.h for (m, r) in zip(mu, held)]
+        k = prepare_nonallocating(shifted_records, mu, held; want = :rows, type_stability = :error)
+        @test checks_rows(k)
+        rows = k(mu, held)
+        @test rows == shifted(held) && k(mu, held) === rows
+        again = [hold(rows[i], i) for i in (2, 3, 1)]
+        kept = deepcopy(again)
+        next = k(mu, again)
+        @test next == shifted(kept) && again == kept
+        @test !any(Base.mightalias(n, r) for n in next, r in rows)
+    end
 end

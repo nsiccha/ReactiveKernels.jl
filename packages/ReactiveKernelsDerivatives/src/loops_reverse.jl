@@ -82,9 +82,10 @@ end
 sizes_of(T::Type, x::Symbol) = !is_structured(T) && ndims(T) == 1 ? Any[Expr(:call, GlobalRef(Base, :length), x)] :
     Any[Expr(:call, GlobalRef(Base, :size), x, k) for k in 1:ndims(total_type(T))]
 function new_shadow(b::Builder, shadows::Shadows, x::Symbol, sizes = sizes_of(b.types[x], x))
-    T = b.types[x]
+    T, name = b.types[x], shadows.names[x]
     refuse_an_own_method(b, zeros, Any[Type{eltype(T)}, (Int for _ in sizes)...])
-    Written(shadows.names[x], Expr(:call, GlobalRef(Base, :zeros), type_name(eltype(T)), sizes...), true)
+    haskey(b.definitions, name) || (b.definitions[name] = AsLongAs(x))
+    Written(name, Expr(:call, GlobalRef(Base, :zeros), type_name(eltype(T)), sizes...), true)
 end
 
 # A cotangent of all of an array that the region writes into. What stood in it
@@ -822,6 +823,7 @@ function keep!(b::Builder, steps, kept, l::Loop, a::Symbol)
     is_number(T) && isbitstype(T) || refuse("a loop whose reverse needs a ", T, " from every pass")
     array = fresh!(b, string(a, "_kept"))
     b.types[array] = Vector{T}
+    b.definitions[array] = AsLongAs(l.passes)
     push!(kept, (array, a))
     push!(steps, Written(a, Expr(:ref, array, l.position), false))
 end

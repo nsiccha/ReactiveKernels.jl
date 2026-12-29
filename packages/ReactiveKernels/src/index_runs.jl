@@ -253,8 +253,13 @@ function _index_run_arms(ex)
 end
 
 # This local emitter transformation reads only compiler-owned operation identity
-# and generated data flow. It adds no operation slots.
-function _lower_index_runs_native(body::Expr,ops)
+# and generated data flow. It adds no operation slots. `keyed` names the metadata
+# whose schedule is in the key of a bound template (`_bound_index_run_classes`):
+# that of the gathers among the plan's own recipes. A gather inside a region's arm,
+# such as a least-squares region's rows, is not in the key, so a kept program can
+# meet either schedule there and asks at run time. Without `keyed` every known
+# schedule is taken as it is, as for a body that is lowered a second time.
+function _lower_index_runs_native(body::Expr,ops,keyed::Union{Nothing,Set{Symbol}}=nothing)
     any(op->op===_readonly_gather_runs,ops) || return body
     gathers=Dict{Symbol,Symbol}();raw=Dict{Symbol,Symbol}();projections=Dict{Symbol,Symbol}()
     policies=Dict{Symbol,Bool}()
@@ -267,6 +272,7 @@ function _lower_index_runs_native(body::Expr,ops)
             # A bound constant's value, read from the constants table.
             op=ops[constant]
             op isa _BoundConstant && op.value isa _IndexRunData &&
+                (keyed===nothing || _symbol_in(lhs,keyed)) &&
                 (policies[lhs]=op.value[4])
             return
         end

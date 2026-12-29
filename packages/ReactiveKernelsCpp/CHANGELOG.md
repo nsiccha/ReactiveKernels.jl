@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.19
+
+- `cpp_source` takes a loop with the mark that `@simd` leaves,
+  `Expr(:loopinfo, Symbol("julia.simdloop"), nothing)`, as generated source writes it, such
+  as a gradient of ReactiveKernelsDerivatives. It prints the loop as it does one under
+  `@simd` itself. It was refused as "source construct `loopinfo`".
+
 ## 0.1.18
 
 - `cpp_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
