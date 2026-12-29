@@ -1,16 +1,16 @@
 # Changelog
 
-## 0.1.16
+## 0.1.19
 
 - **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
   that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
   the keywords' values, and every other argument before them. The module does the same now.
-  Needs ReactiveKernels 0.2.435.
-- **Fixed:** `prepare_data` computes two kinds of helpers again that 0.1.6 to 0.1.13 refused: one that grows a
+  Needs ReactiveKernels 0.2.439.
+- **Fixed:** `prepare_data` computes two kinds of helpers again that it has refused since 0.1.6: one that grows a
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.
 
-## 0.1.15
+## 0.1.18
 
 - **Fixed, wrong value since 0.1.13:** where a branch replaces a number by `pi` or `ℯ` and the result
   meets a `Float32` number, as in `c = 2.0; if x[1] > 0; c = pi; end; c * x[1]`, the module computed in
@@ -65,6 +65,41 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.17
+
+- Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls
+  `f` for each field and gives a tuple, as Julia does. Earlier versions could
+  call `f` once with the whole tuple: `sum((v -> c).((1.0, 2.0))) + d` gave
+  9.0 for `c = 7.0` and `d = 2.0`, where Julia gives 16.0. Others stopped, some
+  with an error about `Union{}`.
+- Beside an array, a tuple of numbers of one type or of arrays is the vector of
+  its fields, also in `y .= (a, b)` and `y .+= (a, b)`.
+- `all` and `any` accept a tuple of `Bool`s, as in `all((a, b) .> 0)`.
+- `JAXEmissionError` names the broadcasts over tuples that have no translation:
+  tuples of different lengths and named tuples, which Julia refuses too, and,
+  beside an array, an empty tuple or fields of several types.
+
+## 0.1.16
+
+- On Julia 1.12 and later, `jax_source` again copies a whole block or row into
+  an array that a one-line helper makes, such as
+  `new_matrix(x, m, n) = fill(x, m, n)`. It wrote the entries one by one there.
+  It also sees again that a helper passes a value on unchanged, so a loop that
+  selects on the sign of its data keeps its groups. On every Julia version
+  this now includes helpers marked `@inline` and helpers that call `Base.fill`.
+  Values are unchanged.
+- On the prereleases of Julia 1.14, `jax_source` accepts an element type, as in
+  `zeros(Int, n)`. It used to stop with a `JAXEmissionError`.
+
+## 0.1.15
+
+- **Fixed, wrong value, without an error:** `jax_source` of a `plate_cell` or
+  `plate_partition` that reads one row of a dotted call over array cells, such
+  as `loc = norm2.(cells)`, applied the call to each number of that row's cell
+  instead of to the cell. A cell that adds up `loc[i]` then got another number,
+  and one that uses it as a number raised `JAXEmissionError`. Generate such
+  modules again. Needs ReactiveKernels 0.2.434.
 
 ## 0.1.14
 

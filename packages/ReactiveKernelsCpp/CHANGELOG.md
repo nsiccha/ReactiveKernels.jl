@@ -1,20 +1,29 @@
 # Changelog
 
-## 0.1.21
+## 0.1.22
 
 - **Fixed:** in a call with a keyword, `cpp_source` computed some arguments in another order than Julia. Where
   one argument assigns a name that another reads, as in `f(p.a; by = (p = (; a = x); 1.0))`, the module
   gave wrong numbers without an error. This affected a field, a splat and a keyword before the `;`.
   A splat was affected also without a keyword, as in `f((v,)..., (v = [x, 3.0]; 1.0))`.
-  Needs ReactiveKernels 0.2.435.
+  Needs ReactiveKernels 0.2.439.
 
-## 0.1.20
+## 0.1.21
 
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type
   or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
   `cpp_entry` and `cpp_data_split` do the same, and the split lists the type it took in `types`.
+
+## 0.1.20
+
+- **Fixed, wrong value, without an error:** `cpp_source` of a `plate_cell` or
+  `plate_partition` that reads one row of a dotted call over array cells, such
+  as `loc = norm2.(cells)`, applied the call to each number of that row's cell
+  instead of to the cell. A cell that adds up `loc[i]` then got another number,
+  and one that uses it as a number raised `CppEmissionError`. Generate such
+  sources again. Needs ReactiveKernels 0.2.434.
 
 ## 0.1.19
 

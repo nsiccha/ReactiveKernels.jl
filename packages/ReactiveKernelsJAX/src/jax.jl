@@ -1356,8 +1356,9 @@ _jax_is_singleton_value(v::_PyVal) = v.T isa Type && v.T !== Nothing && !(v.T <:
 # lowered code and type-level calls (`Float64` read as a global, a `where T`
 # parameter, `promote_type(...)`), as `clamp`'s `convert(T, x)` passes it.
 _jax_type_of_value(v::_PyVal) = v.T isa _JaxCallable ? (v.T.f isa Type ? v.T.f : nothing) :
-    v.T isa DataType && v.T <: Type && length(v.T.parameters) == 1 ?
-        v.T.parameters[1] : nothing
+    _jax_is_type_value(v) ? v.T.parameters[1] : nothing
+# `Type{T}` is a `DataType` up to Julia 1.13 and has a type of its own from 1.14 on.
+_jax_is_type_value(v::_PyVal) = v.T isa Type && Base.isType(v.T)
 _jax_dtype(@nospecialize(E)) = (E === Char ? "jnp.uint32" : E <: Bool ? "jnp.bool_" : E <: Integer ? _jax_int_dtype(E) :
     E <: Complex ? (E in (ComplexF32,ComplexF64) ? "jnp." * _jax_dtype_name(E) :
         _jax_error("no JAX dtype for `", E, "`")) :
@@ -1702,6 +1703,8 @@ end
 # of one entry for every axis of `target` that it lacks. JAX lines the axes up
 # from the last one, Julia from the first.
 function _jax_broadcast_stored(ctx, target, v, ex)
+    fields = _jax_broadcast_fields(ctx, v)
+    fields === nothing || (v = _jax_stored_fields(ctx, _jax_eltype(target.T), v, fields))
     r = _jax_rank(target.T)
     _jax_translation_only(v) && _jax_error("`", ex, "` stores a callable or type", _jax_where(ctx))
     # A row and its length-sized temporary have the same logical axis.
@@ -7742,7 +7745,7 @@ const _JAX_SCALAR_ARITHMETIC = Base.IdSet{Any}(Any[+, -, *, /, \, ^, div, rem, m
     abs, abs2, sign, inv, min, max, muladd, fma, float, exp, log, sqrt, cbrt, log1p, expm1,
     log2, log10, exp2, Base.literal_pow, Base.add_sum, Base.mul_prod, identity, zero, one,
     _rw_float])
-_jax_number_type(v::_PyVal) = v.T isa DataType && v.T <: Type && v.T.parameters[1] isa Type &&
+_jax_number_type(v::_PyVal) = _jax_is_type_value(v) && v.T.parameters[1] isa Type &&
     v.T.parameters[1] <: Number
 # A stable rewrite of such arithmetic (`log(1 + n)`) is arithmetic too, and
 # `_rw_float` reads only its operands' types. A
@@ -11092,6 +11095,8 @@ function _jax_zero_predicate_reduction(ctx::_JaxContext, f, name, args)
 end
 for (f, name) in ((all, "jnp.all"), (any, "jnp.any"))
     @eval function _jax_function_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
+        length(args) == 1 && args[1].T isa Type && args[1].T <: Tuple{Bool,Vararg{Bool}} &&
+            return _PyVal($name * "(" * _jax_tuple_array_code(args[1]) * ")", Bool, args[1].static)
         # Padding is not an entry: `all` of an empty row is true, `any` false.
         length(args) == 1 && return _PyVal($name * "(" *
             _jax_padded_reduced(ctx, $f, args[1], $(f === all ? "True" : "False")) * ")",
@@ -12484,6 +12489,14 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
         callback = _jax_type_callee(args[2].T)
         callback === nothing || return _jax_broadcast(ctx, callback, args[1:1]; equal_sizes)
     end
+    shifted = _jax_shifted_range(ctx, f, args)
+    shifted === nothing || return shifted
+    counts = Union{Nothing,Int}[_jax_broadcast_fields(ctx, a) for a in args]
+    if _any_of(!isnothing, counts)
+        _any_of(a -> _jax_is_array(a.T) || _jax_record_array(a), args) ||
+            return _jax_tuple_broadcast(ctx, f, args, counts)
+        args = _jax_tuple_entries(ctx, f, args, counts)
+    end
     if any(a -> _jax_ragged(a.T), args)
         for a in args
             callback = _jax_type_callee(a.T)
@@ -12492,8 +12505,6 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
                            "Use a loop so that each write reaches the row", _jax_where(ctx))
         end
     end
-    shifted = _jax_shifted_range(ctx, f, args)
-    shifted === nothing || return shifted
     _any_of(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
     f === getindex && length(args) == 2 && _jax_positions(args[1].T) &&
         return _jax_position_column(ctx, args...)
@@ -12515,18 +12526,6 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     if f in (trunc, floor, ceil, round) && length(args) == 2
         T = _jax_type_of_value(args[1])
         T isa Type && T <: Integer && return _jax_function_call(ctx, f, args)
-    end
-    # Beside a vector, (v,) repeats v whole, just as Ref(v) does. NumPy
-    # would expose v's own axes. Longer tuples need their own element axis.
-    for (i, a) in pairs(args)
-        T = _jax_fixed_tuple_type(a)
-        T !== nothing && T <: Tuple && _jax_holds_vectors(T) || continue
-        fieldcount(T) == 1 && fieldtype(T, 1) <: AbstractArray &&
-            any(x -> _jax_rank(x.T) == 1, args) ||
-            _jax_error("broadcasting over a tuple containing arrays needs a single array beside a vector",
-                       _jax_where(ctx))
-        args = copy(args)
-        args[i] = _jax_call_positional(ctx, Ref, [_jax_tuple_element(ctx, a, _jax_literal(1))])
     end
     rows = _host_row_broadcast(ctx, f, args)
     rows === nothing || return rows
@@ -13742,15 +13741,10 @@ function _jax_named_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
     # A lowered dispatcher can pass the callable, its arguments and its
     # scalar result to an adapter. A contextual helper closes over these
     # inputs. If its entire body returns the result, keep the expression
-    # visible to proofs such as _jax_map_sign. Check the selected overload
-    # and allow only the empty statements left by e.g. @inline.
+    # visible to proofs such as _jax_map_sign. Check the selected overload.
     if !isempty(_JAX_LOWERING_STACK) && _any_of(a -> a.T isa _JaxCallable, args) &&
        _any_of(_jax_contextual_value, args) && _jax_is_scalar(last(args).T)
-        code = only(infos).code
-        ret = last(code)
-        ret isa Core.ReturnNode && isdefined(ret, :val) &&
-            ret.val === Core.SlotNumber(length(args) + 1) &&
-            _all_of(isnothing, @view code[1:end-1]) && return last(args)
+        _jax_lowered_step(only(infos)) === Core.SlotNumber(length(args) + 1) && return last(args)
     end
     emit(inner, arguments) = _jax_lowered_call(inner, f, arguments)
     inline() = _jax_lowered_call(ctx, f, args)
@@ -14535,6 +14529,45 @@ function _jax_lowered_code(f::_JaxClosure, types)
     m = which(Tuple{f.F, types...})
     Base.hasgenerator(m) && return Core.CodeInfo[]
     [Base.uncompressed_ast(m)]
+end
+
+# What a method returns whose lowered code does one thing: the argument it
+# passes on (a `Core.SlotNumber`), or its only call, as `Main.fill(_2, _3)`.
+# `nothing` for any other method. From Julia 1.12 on, a global's name and a
+# local's read are statements of their own: `%1 = Main.fill; %2 = (%1)(_2, _3);
+# return %2`, where Julia 1.10 has `%1 = Main.fill(_2, _3); return %1`, and
+# `Base.fill` is read from the module that `Main.Base` names. Such a statement
+# counts only where the result reads it. Any other one but the empty statement
+# that `@inline` leaves is a second thing that the method does.
+function _jax_lowered_step(ci::Core.CodeInfo)
+    code = ci.code
+    ret = last(code)
+    ret isa Core.ReturnNode && isdefined(ret, :val) || return nothing
+    read = Int[length(code)]
+    result = _jax_lowered_name!(read, code, ret.val)
+    if result isa Core.SSAValue
+        call = code[result.id]
+        Meta.isexpr(call, :call) || return nothing
+        result = Expr(:call)
+        _each(x -> push!(result.args, _jax_lowered_name!(read, code, x)), call.args)
+        _any_of(x -> x isa Core.SSAValue, result.args) && return nothing
+    end
+    _all_of(i -> code[i] === nothing || i in read, 1:length(code)) ? result : nothing
+end
+# The global or the local that `x` stands for in lowered code, or `x` itself.
+# `read` receives the statements passed on the way.
+function _jax_lowered_name!(read::Vector{Int}, code::Vector{Any}, @nospecialize(x))
+    x isa Core.SSAValue || return x
+    push!(read, x.id)
+    st = code[x.id]
+    st isa Union{GlobalRef,Core.SlotNumber,Core.SSAValue} && return _jax_lowered_name!(read, code, st)
+    Meta.isexpr(st, :call, 3) || return x
+    f, m, name = st.args
+    f isa GlobalRef && f.mod === Base && f.name === :getproperty && name isa QuoteNode && name.value isa Symbol || return x
+    m = _jax_lowered_name!(read, code, m)
+    m isa GlobalRef && isdefined(m.mod, m.name) && isconst(m.mod, m.name) || return x
+    mod = getglobal(m.mod, m.name)
+    mod isa Module ? GlobalRef(mod, name.value) : x
 end
 function _jax_call_positional(ctx::_JaxContext, f::_JaxClosure, args::Vector{_PyVal})
     v = _jax_lowered_call(ctx, f, args)

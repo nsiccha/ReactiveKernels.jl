@@ -66,6 +66,10 @@ end
 @kernel own_lengths(x::Float64, rows::Vector{Timed}, more::Vector{Flat}) = begin
     total = sum(timed_beside.(rows, more, x))
 end
+# The fields of a tuple are the entries of a vector.
+@kernel beside_tuple(x::Float64, rows::Vector{Flat}) = begin
+    total = sum(weighted.(rows, (1.0, x), x))
+end
 # Within a longer dotted expression, and other functions of a row.
 @kernel fused(x::Float64, rows::Vector{Flat}, w::Vector{Float64}) = begin
     total = sum(2 .* w .* value_flat.(rows, x) .+ x)
@@ -286,6 +290,9 @@ add(none_cells, "none_cells", (; x = 0.7, v = [0.0, 1.0, 2.0], w = [0.1, 0.4, 0.
 add(none_ragged, "none_ragged", (; x = 0.7, b = [[1.0, 2.0, 3.0], [2.0], Float64[]]))
 add(beside_integers, "beside_integers", (; x = 0.7, rows = table(:flat, 3), k = [2, 3, 4]))
 add(beside_range, "beside_range", (; x = 0.7, rows = table(:flat, 3)))
+for n in 0:3
+    add(beside_tuple, "two fields beside $n rows", (; x = 0.7, rows = table(:flat, n)))
+end
 add(holding_whole, "holding_whole", (; x = 0.7, rows = table(:timed, 3), w = [0.5, 1.0, 1.5]))
 add(mapped_row, "mapped_row", (; x = 0.7, b = [[1.0, 2.0, 3.0], [4.0]], w = [1.0, 2.0, 3.0]))
 add(mapped_rows, "mapped_rows, two lengths", (; x = 0.7, b = [[1.0, 2.0], [3.0, -1.0]], c = [[2.0, 5.0, 1.0], [5.0]]))
@@ -331,9 +338,6 @@ end
 @kernel beside_matrix(x::Float64, rows::Vector{Flat}, w::Matrix{Float64}) = begin
     total = sum(weighted.(rows, w, x))
 end
-@kernel beside_tuple(x::Float64, rows::Vector{Flat}) = begin
-    total = sum(weighted.(rows, (1.0, x), x))
-end
 @traceable first_of(r, t) = t * r.a
 @kernel listed(x::Float64, rows::Vector{Deep}) = begin
     total = sum(first_of.(rows, x))
@@ -343,7 +347,6 @@ end
     for layout in (:padded, :groups, :chains)
         refused(message, kernel, names...) = @test_throws message emitted(kernel, NamedTuple{(:x, names...)}(ntuple(_ -> nothing, length(names) + 1)), layout)
         refused("only numbers, `Ref`s and vectors", beside_matrix, :rows, :w)
-        refused("only numbers, `Ref`s and vectors", beside_tuple, :rows)
         refused("are not stored by columns", listed, :rows)
     end
 end
