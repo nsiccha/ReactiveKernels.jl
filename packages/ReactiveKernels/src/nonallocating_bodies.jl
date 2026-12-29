@@ -505,7 +505,10 @@ _body_operation(ex) = Meta.isexpr(ex, :call) && ex.args[1] isa QuoteNode &&
 function _body_operation!(out::Vector{Any}, b::_BodyLowering, name, ex::Expr, scope::Dict{Symbol,Any})
     records = _operation_records(ex.args[1].value, length(ex.args) - 1)
     isempty(records) && return false
-    parameters, source, mod, captures = only(records)
+    given, source, mod, captures = only(records)
+    # As Symbols: a lookup of an untyped name is code that another package's `==` or
+    # `isequal` with a Symbol discards (construction_iteration.jl).
+    parameters = _vector(p -> p::Symbol, Symbol, given)
     allunique(parameters) || return false
     inner = Dict{Symbol,Any}()
     for (key, value) in pairs(captures)
