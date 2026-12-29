@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.458
+
+- **Fixed:** the generated reverse of a plate can now follow a scalar call to
+  `LogExpFunctions.log1pexp` or `LogExpFunctions.loglogistic` when Julia reads
+  the module in a separate step. On Julia 1.12 with bounds checks enabled,
+  `plate_reverse_report` could report a missing derivative for a temporary
+  name in a cell computing `log1p(exp(x))` or `log(logistic(x))`.
+
 ## 0.2.457
 
 - **Breaking change for Enzyme derivatives of non-allocating kernels on Julia 1.12.**
