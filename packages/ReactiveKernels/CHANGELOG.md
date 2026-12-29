@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.447
+
+- **Faster: `log1pexp.(x)`, `log.(logistic.(x))` and every other softplus written with dots,** where the call makes an
+  array of `Float64` by itself: as a value, inside `sum`, or in a generated gradient. `prepare` now computes several
+  entries at a time, as it does in a summed plate and as `prepare_nonallocating` did for `log1pexp.(x)`. The latter
+  does it for the written-out spellings too. For 1,000 entries `sum(log1p.(-(1 ./ (1 .+ exp.(-x)))))` needs about a
+  seventh of the instructions, and its generated gradient about a fifth. That form was slower in 0.2.444 than before.
+- **The last digits of an entry can differ from Julia's own function in these calls:** by one unit in the last place,
+  and by two at a few arguments just above zero (`log1pexp(0.001488)`). In a survey of 400,000 numbers both were at
+  most about 1.5 units from the exact value.
+- **Which calls keep Julia's digits:** arrays of up to 3 entries, now also with
+  `prepare_nonallocating`, so an entry's last digit can depend on the length of the array; other number types; a
+  column or row that is spread over a matrix; processors with vectors of fewer than four numbers; and Enzyme applied
+  to a kernel from `prepare`. Applied to one with reused arrays, it takes the faster form at every length.
+- **A comparison for equality can turn:** a kernel that compares such an entry, or a sum of them, with an equal number
+  computed elsewhere can take another branch in its generated gradient than in its value alone. The slope belongs to
+  the value that is returned with it.
+- Corrected statement: a cell of a summed plate can differ from `rk_log1pexp` by two units in the last place, at a few
+  arguments between 0 and 1 (`0.0013441836354236014`). Earlier entries said one.
+- **Fixed, wrong value: an array type's own broadcast of a softplus, with `prepare_nonallocating`.** Where a package
+  defines `Base.broadcasted(::typeof(log1pexp), x::ItsArray)`, that method was not called. A softplus over an array
+  type that is not Julia's own now always runs as Julia runs it, also where that is slower than before: one entry at a
+  time.
+- **Fixed, wrong value: `rk_log1pexp_nonpositive(x)` for `x` between about 706.9 and 709.7** was `Inf` in a summed
+  plate and with `prepare_nonallocating`. It is `x` there, as when it is called by itself.
+
 ## 0.2.446
 
 - **Fixed:** a cell or a footprint of one read whose index uses a function or a
