@@ -63,6 +63,49 @@ end
 _pointwise_cell_form(form) = form.kind in (:pointwise, :identity) && form.rowmap === nothing &&
     isempty(_cell_extra_parts(form)) &&
     all(role -> role in (:leaf, :index, :whole, :scalar, :gather, :linear_gather), form.roles)
+"""
+    _row_recipe(r, form, held; one = GlobalRef(Base, :Ref)) -> Recipe
+
+The pointwise producer `r` as its operation applies to the entries at one row. A
+dotted call takes each of them as one element. An entry that is an array it would
+run over instead: `sum.(cells)` would sum each number of the cell. So each operand
+in `held`, by position, is written as one element, `sum.(Ref(cells))`, and so are
+a gather from it, `sum.(Ref(A[I]))`, and a dotted call of it inside another,
+`sum.(Ref(x .* Ref(cells)))`. That is `r` itself where `held` is empty or where
+`r` has no dotted call (a plate, or a gather `A[I]` alone).
+"""
+function _row_recipe(r::Recipe, form::_CellForm, held; one = GlobalRef(Base, :Ref))
+    dotted = form.kind === :pointwise && form.literal !== :gather && r.op isa _KernelSourceOp
+    dotted && !isempty(held) || return r
+    source, params, mod = _cell_source(r; outlined = true)
+    # A form gives an input one role: a gather's source is no operand itself.
+    gathered(j) = form.roles[j] in (:gather, :linear_gather)
+    sources = Set{Symbol}(params[j] for j in held if gathered(j))
+    operands = Set{Symbol}(params[j] for j in held if !gathered(j))
+    body = _held_as_one(source, operands, sources, one)
+    op = _partial_source_op(kernel_sourceop_token(r.op), :_row, params, body, mod;
+                            form = kernel_sourceop_form(r.op))::_KernelSourceOp
+    Recipe(r.id, r.inputs, r.outputs, op, r.cost, nothing, r.effectful, body)
+end
+# `inside`: whether `ex` is an operand of a dotted call.
+function _held_as_one(ex, operands, sources, one, inside = false)
+    ex isa Symbol && return ex in operands ? Expr(:call, one, ex) : ex
+    ex isa Expr || return ex
+    # A gather names its source first: `A[I]`, `view(A, I)`.
+    from = ex.head === :ref ? 1 : ex.head === :call ? 2 : 0
+    0 < from < length(ex.args) && ex.args[from] in sources && return Expr(:call, one, ex)
+    dotted = _cell_dotted_call(ex) || ex.head in (Symbol(".&&"), Symbol(".||")) ||
+        ex.head === :call && _broadcast_operator_callee(ex.args[1]) !== nothing
+    within = dotted || inside && ex.head === :tuple
+    args = Any[_held_as_one(arg, operands, sources, one, within) for arg in ex.args]
+    made = Expr(ex.head, args...)
+    inside && dotted && args != ex.args ? Expr(:call, one, made) : made
+end
+# The operands of a producer that `_row_recipe` holds: those whose entry, of type
+# `entry_type(j)`, may be something else than what a dotted call takes as one.
+_held_operands(entry_type, form::_CellForm) =
+    Int[j for (j, role) in enumerate(form.roles)
+        if role in (:leaf, :gather, :linear_gather) && !(entry_type(j) <: _CELL_ONE_ELEMENT)]
 # `vcat(a)` of one operand: its rows are those of `a`, and a number is one row.
 # The index of a scalar read `x[i]` in the cells of a partition is one.
 _one_part_cell_form(form) = form.kind === :vcat && length(form.parts) == 1 && length(form.leaves) == 1

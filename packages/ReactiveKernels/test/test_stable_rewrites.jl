@@ -1206,7 +1206,7 @@ end
 @testset "a plate cell's own definitions" begin
     # A conditional assignment may not run, and a let binding is local.
     # Neither makes a later read independent of the previous cell.
-    counts = RK._rw_cell_counts(quote
+    cell = quote
         x = input
         if flag
             y = x
@@ -1217,7 +1217,10 @@ end
             use(z)
         end
         use(x, y, z)
-    end, Dict{Symbol,Int}())
+    end
+    writes = RK._RwWrites()
+    RK._rw_find_writes!(writes, cell, [:input, :flag])
+    counts = RK._rw_cell_counts(cell, Dict{Symbol,Int}(), writes)
     @test counts == Dict(:x => 1, :y => 2, :z => 2)
     own = quote
         y = x[i]

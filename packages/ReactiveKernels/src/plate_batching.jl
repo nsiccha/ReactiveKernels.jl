@@ -95,7 +95,7 @@ Base.@nospecializeinfer function _may_batch_plates(p::Plan, @nospecialize(exempl
     (exemplar_types === nothing || !_plate_batching_enabled()) && return false
     exemplar_types = _items(exemplar_types)     # one vector, as for `_lower_with_ops`
     q, _ = _lowering_cell_rewrites(p, exemplar_types; folds = true, pushdowns = true,
-                                   outline = true)
+                                   outline = true, captured = _cell_captured_enabled())
     types = nothing
     for r in q.recipes
         _region_arms(r.op) === nothing || return true

@@ -430,7 +430,7 @@ function _device_source_callee(c, calls, externals)
             _device_source_call!(known, seen, typeof(f), types)
         end
     else
-        _device_source_kernel!(known, seen, f isa KernelCallee ? _device_prepared(f) : f, calls)
+        _device_source_kernel!(known, seen, _device_prepared(f), calls)
     end
     _device_binding(f, known)
 end

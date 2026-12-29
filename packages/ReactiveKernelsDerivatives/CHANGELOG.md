@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7
+
+- For the version of ReactiveKernels that no longer uses the protected form of an array after a write that another name may see: the
+  package now tells the core that `of_kind` gives a number. So a gradient that adds slopes into an array it has just made of such numbers
+  keeps its protected division by an array of scales, `a ./ exp.(log_sigma)`. Without that a slope could be `NaN` at `exp(-800)`.
+
 ## 0.1.6
 
 - A plate that the gradient writes as one loop, such as one whose cells have a condition, runs several rows at a time, as under `@simd`, also where
