@@ -455,13 +455,25 @@ function _uninferred_value_message(u::_UninferredValue; summarized = nothing, de
     # (`construction_iteration.jl`).
     text(x) = _diagnostic_text(x, summarized; limit = detail_limit)
     inputs = _diagnostic_join(text, u.input_types, "input types", summarized; delim = ", ")
-    "ReactiveKernels: $(text(_uninferred_value_label(u))) is not concretely typed. " *
-    "Its recipe `$(text(_uninferred_recipe_text(u)))` infers `$(text(u.inferred))` from " *
-    "input types ($inputs). Recipes and plate cells that read it dispatch " *
+    start = "ReactiveKernels: $(text(_uninferred_value_label(u))) is not concretely typed. " *
+        "Its recipe `$(text(_uninferred_recipe_text(u)))` infers `$(text(u.inferred))` from " *
+        "input types ($inputs). "
+    if _several_number_types(u.inferred)
+        # `xi > 0 ? xi : 0`. The two types can also come from a container or a helper,
+        # and Julia may split so small a union without a dispatch.
+        types = _diagnostic_join(T -> "`$(text(T))`", Base.uniontypes(u.inferred), "types", summarized; delim = " or ")
+        return start * "It can return $types, so its type is known only during the call. " *
+            "$_AD_INSTABILITY_WARNING If a branch returns `0` where the other returns `xi`, " *
+            "write `zero(xi)` to give both results the same type."
+    end
+    start * "Recipes and plate cells that read it dispatch " *
     "at run time on every evaluation. $_AD_INSTABILITY_WARNING " *
     "Make the called function's result inferable, or " *
     "assert its type inside that function (`f(args...) = (...)::T`)."
 end
+
+_several_number_types(@nospecialize(T)) =
+    T isa Union && all(S -> S <: Number && isconcretetype(S), Base.uniontypes(T))
 
 """
     TypeInstabilityError(messages)
