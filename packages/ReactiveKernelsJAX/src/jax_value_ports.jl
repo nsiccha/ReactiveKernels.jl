@@ -223,8 +223,15 @@ _jax_carried_local(ctx, name, v::_PyVal) =
 _jax_carried_left(ctx, left::_PyVal, v::_PyVal) =
     _jax_moving(v) ? _PyVal(_jax_length_port(ctx, left, v.origin.layout).code, v.T) : left
 
+# Even a pair of fixed-length vectors needs a length beside the array if
+# their sizes differ. Carry it through the same lazy branch as a padded row.
+function _jax_different_widths(a, b)
+    all(v -> v.T isa Type && v.T <: AbstractVector{<:Number} && isempty(v.extent) &&
+             _jax_fixed_dims(v) !== nothing, (a, b)) && _jax_fixed_dims(a) != _jax_fixed_dims(b)
+end
 function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
-    _any_of(arm -> !isempty(arm.value.extent) || _any_of(!isempty, arm.value.field_extents) ||
+    widths = !condition.static && _jax_different_widths(a.value, b.value)
+    widths || _any_of(arm -> !isempty(arm.value.extent) || _any_of(!isempty, arm.value.field_extents) ||
                _jax_counts_rows(arm.value), (a, b)) ||
         return nothing
     converted = map((a, b)) do arm
@@ -268,7 +275,7 @@ function _jax_conditional_ports(ctx, condition, a, b, T, seldom = false)
     mixed = !condition.static && a.value.T === b.value.T && T isa Type &&
             T <: Matrix{<:Number} && (layouts in ((1, 2), (2, 1)) ||
                                       _any_of(c -> _jax_packed_matrix(first(c).value), converted))
-    layout = mixed ? nothing : _jax_common_port_layout(ctx, layouts...)
+    layout = widths ? 1 : mixed ? nothing : _jax_common_port_layout(ctx, layouts...)
     mixed || _jax_port_has_layout(layout) || return nothing
     arms = map(converted) do (arm, _)
         outer = ctx.scope

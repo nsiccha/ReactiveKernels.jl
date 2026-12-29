@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.25
+
+- **Fixed wrong values in generated modules and `prepare_data`.** After
+  `x = c > 0 ? 1 : 2.0`, `typeof(x) <: Integer` now follows the branch that
+  chose `x`. An integer `ifelse` keeps that choice too, and loop variables
+  over `Int32(1):Int32(3)` have type `Int32`. Previously, tests and method
+  calls could silently use the promoted type, even on the first step of a
+  loop. Re-export affected modules and prepare the data again.
+- `jax_source` checks which Julia methods the possible types select. If
+  different user methods apply, or a type test cannot be decided, export
+  names the call or test in a `JAXEmissionError`. For example, a view
+  satisfies `isa AbstractVector` when its rank is one, but dense storage
+  alone cannot answer `isa Vector`.
+- A device branch can choose between vector literals of different lengths.
+  If a branch changes the element type of a carried array, export reports
+  the incompatible types. Both cases used to fail when JAX traced the branch.
+
 ## 0.1.24
 
 - **Fixed, wrong values and gradients:** When Julia selected a more specific
