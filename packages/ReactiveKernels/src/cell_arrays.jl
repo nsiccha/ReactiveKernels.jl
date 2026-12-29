@@ -1413,6 +1413,17 @@ function _lower_cell_arrays_native(body::Expr, recipes)
                 Expr(:call, _cell_array_ref(:_cell_array_gathered), a, gathered[a])
             end
             return Expr(:call, _cell_array_ref(:_cell_array_input_check), ex.args[2], arguments...)
+        elseif ex.head === :call && length(ex.args) == 2 && ex.args[2] isa Symbol &&
+                _cell_array_function(first(ex.args)) === _cell_array_authored_type
+            # The test of a plate's types (`_plate_runtime_guard`) reads a
+            # gather as its check does.
+            query = _symbol_get(sources, ex.args[2], nothing)
+            Meta.isexpr(query, :call, 2) && !_symbol_in(ex.args[2], repeated) &&
+                _cell_array_function(first(query.args)) === typeof &&
+                query.args[2] isa Symbol && _symbol_haskey(gathered, query.args[2]) || return ex
+            a = query.args[2]::Symbol
+            return Expr(:call, first(ex.args), Expr(:call, first(query.args),
+                Expr(:call, _cell_array_ref(:_cell_array_gathered), a, gathered[a])))
         end
         ex
     end

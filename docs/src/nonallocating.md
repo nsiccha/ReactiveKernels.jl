@@ -1,10 +1,10 @@
 # Reusable buffers
 
-Use `prepare_nonallocating` when repeated direct calls should reuse kernel-owned intermediate storage. Load MutatingFunctions to activate the extension. The documentation setup installs its pinned source dependency.
+Use `prepare_nonallocating` when repeated direct calls should reuse kernel-owned intermediate storage. Load MutatingFunctions to activate the extension.
 
 ## Returned-value lifetime
 
-The following graph copies and reverses an input vector. The prepared callable retains storage for operations with supported in-place forms.
+This graph copies and reverses a vector. The prepared callable keeps the storage of both steps.
 
 ```@example buffers
 using ReactiveKernels, MutatingFunctions
@@ -88,8 +88,8 @@ result directly. Equal-sized rows keep separate buffers.
 ## Caller-owned outputs
 
 Pass the destination first on each call to a [`prepare_into`](@ref) writer.
-Here MutatingFunctions joins two broadcasts into one loop. We can check
-that before running the kernel, even with uninitialized examples.
+Here MutatingFunctions joins two broadcasts into one loop, which we can check
+before running the kernel.
 
 ```@example buffers
 @kernel weighted_shift(x, weights) = begin
@@ -109,12 +109,16 @@ shift!(a, b, [1., 2.])
 A `true` answer from [`writes_directly`](@ref) guarantees one pass into a
 disjoint dense `Array` with the result's axes and element type. Supply all
 inputs explicitly at their prepared types, outside automatic differentiation.
-A single broadcast can qualify too. In `x .- sum(x)`, the sum already
-requires a pass over the input.
+A single broadcast can qualify too. In `x .- sum(x)`, the sum already needs
+a pass.
+
+One loop takes arithmetic, comparisons and `ifelse.` on vectors or on matrices,
+also undotted (`x + y`, `c * x`). A mask on its own line (`low = x .< y`) or a
+step with `exp.` prevents it.
 
 With `false`, a writer can still reuse private buffers and copy the result,
-allocating zero bytes. MutatingFunctions uses exemplars or concrete input
-declarations for this. Overlapping calls use independent storage.
+allocating zero bytes, given exemplars or concrete input declarations.
+Overlapping calls use independent storage.
 
 ```@example buffers
 @kernel matrix_update(A, x, c) = begin
@@ -139,8 +143,8 @@ Julia's assignment rules. Position readers also accept
 
 ForwardDiff can differentiate the pointwise writer. On Julia 1.10.12,
 Enzyme 0.13.221 raises `EnzymeNoDerivativeError` in the storage-overlap
-check when differentiating the same writer in reverse mode. A standalone
-reproducer is in `benchmark/enzyme_prepare_into_overlap.jl`.
+check when differentiating the same writer in reverse mode
+(`benchmark/enzyme_prepare_into_overlap.jl`).
 
 ## Rows read at an index
 
