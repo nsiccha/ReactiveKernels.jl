@@ -494,7 +494,7 @@ function _ls_mixed_measure!(left, fit, slot, columns, X, b, scales, β, α; thre
             shared[c] = _ls_plus_product(shared[c], Float64(X[i, c]) / w, r ./ w)
         end
     end
-    sum(rss0), size2, _ls_mixed_span(fit, sum.(own), sum.(shared)), η2
+    sum(rss0), size2, _ls_mixed_span(fit, sum.(own)::Array{Float64}, sum.(shared)::Vector{Float64}), η2
 end
 @inline function _ls_less_product((rh, rl), size, x, (hi, lo))
     ph, pl = _ls_two_prod(x, hi)

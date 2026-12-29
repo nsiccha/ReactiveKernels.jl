@@ -8776,20 +8776,22 @@ end
 # Mutually exclusive versions of one plate do not add a second plate to a
 # call. Count the largest path through branches, so retaining an optimized
 # and a literal arm preserves the original single-plate inlining choice.
+# The result is declared and `_sum_of` is a loop: a package that extends `sum` for its own values
+# would else discard the compiled code of all callers (test_nonallocating_image_invalidation.jl).
 _program_plate_count(node) = 0
-function _program_plate_count(node::Expr)
+function _program_plate_count(node::Expr)::Int
     node.head === :quote && return 0
     _is_plate_block(node) && return 1
     if _is_ls_region_block(node)
         _, rows, rest = last(node.args).args
         return max(_program_plate_count(rows), _program_plate_count(rest) +
-            sum(_program_plate_count, node.args[2:end-1]; init = 0))
+            _sum_of(_program_plate_count, @view node.args[2:end-1]))
     end
     if node.head in (:if, :elseif)
         return _program_plate_count(node.args[1]) +
             maximum(_program_plate_count, node.args[2:end]; init = 0)
     end
-    sum(_program_plate_count, node.args; init = 0)
+    _sum_of(_program_plate_count, node.args)
 end
 
 # `node` with each call of a `_PlateProgram` replaced by that program's
