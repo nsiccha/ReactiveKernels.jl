@@ -2810,7 +2810,8 @@ function _rw_keep_operands(st, parts, ctx::_RwContext, env)
         end
         _rw_call_count(ctx) > 1 ||
             _any_of(name -> name in origins.stored || origins.inner && haskey(origins.types, name), seen) || continue
-        _rw_available(x, ctx, env) || return nothing
+        # A name that `st` reads has its value there, also one that two arms assign.
+        x isa Symbol || _rw_available(x, ctx, env) || return nothing
         beside = shared == _RW_NOT_SHARED ? asked : origins.certain[] ? nothing : sort!(collect(origins.given))
         copied(f, args...) = Expr(:call, GlobalRef(@__MODULE__, f), x, args...)
         push!(at, x => beside !== nothing ? copied(:_owned_copy_beside, beside...) :
