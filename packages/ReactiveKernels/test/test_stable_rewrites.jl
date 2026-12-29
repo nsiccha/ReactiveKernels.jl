@@ -1072,6 +1072,11 @@ end
     @test k([1//1], [0.5, 1.0]) == 1.5
     @test_throws OverflowError k([typemax(Int)//1], [0.5, 1.0])
     @test_throws UndefRefError k(Vector{Real}(undef, 1), [0.5, 1.0])
+    # A broadcast that is not computed yet, of a function that can throw.
+    k = prepare(stable_dotted_sigmoid_unread_block)
+    @test k(Base.broadcasted(sqrt, [4.0]), [0.5, 1.0]) == 1.5
+    @test_throws DomainError k(Base.broadcasted(sqrt, [-1.0]), [0.5, 1.0])
+    @test_throws MethodError k(Base.broadcasted(-, [1.0], [1.0], [1.0]), [0.5, 1.0])
 end
 
 # The exponent has the type and the minus it is written with: `-UInt8(1)` is 255, and

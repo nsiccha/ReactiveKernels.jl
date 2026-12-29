@@ -3061,16 +3061,17 @@ function _rw_pure(rhs, ctx::_RwContext)
     end
     _rw_exp_or_logistic(f) && all(simple, rhs.args[2:end])
 end
-# What asks whether `p = 1 ./ (1 .+ exp.(w))`, the logistic function written out with dots,
-# where nothing reads `p` any more, need not be computed; `nothing` for any other right
-# side. `w` has sums, differences and products of names and literals.
+# What stands in place of `p = 1 ./ (1 .+ exp.(w))`, the logistic function written out with
+# dots, where nothing reads `p` any more: the right side, computed only where the types do
+# not say that no entry can throw. `nothing` for any other statement. `w` has sums,
+# differences and products of names and literals.
 function _rw_unread_sigmoid(rhs, ctx::_RwContext)
     ctx.parts && rhs isa Expr || return nothing
     if rhs.head === :let && length(rhs.args) == 2
         inner = Meta.isexpr(rhs.args[2], :block) ? Any[s for s in rhs.args[2].args if !(s isa LineNumberNode)] : Any[rhs.args[2]]
         length(inner) == 1 || return nothing
-        asked = _rw_unread_sigmoid(only(inner), ctx)
-        return asked === nothing ? nothing : Expr(:let, rhs.args[1], Expr(:block, asked))
+        unread = _rw_unread_sigmoid(only(inner), ctx)
+        return unread === nothing ? nothing : Expr(:let, rhs.args[1], Expr(:block, unread))
     end
     rhs.head === :call || return nothing
     if !_rw_materialize_step(rhs, ctx)
@@ -3084,7 +3085,7 @@ function _rw_unread_sigmoid(rhs, ctx::_RwContext)
     one, e = _rw_one(sum[2][1]) ? sum[2] : reverse(sum[2])
     called = _rw_one(one) ? _rw_dotted_call(e) : nothing
     called !== nothing && _rw_is_exp(called[1]) && length(called[2]) == 1 && _rw_dotted_arithmetic(only(called[2])) ?
-        Expr(:call, GlobalRef(@__MODULE__, :_rw_only_sizes), last(rhs.args)) : nothing
+        Expr(:if, Expr(:call, GlobalRef(@__MODULE__, :_rw_only_sizes), last(rhs.args)), nothing, rhs) : nothing
 end
 function _rw_dotted_arithmetic(ex)
     (ex isa Symbol || ex isa Number || _rw_read_parts(ex) !== nothing) && return true
@@ -3095,8 +3096,12 @@ end
 # Whether the types say that no entry of the broadcast `b` can throw. Its lengths may not
 # match, for which this throws as the broadcast does.
 @inline _rw_only_sizes(b) = _rw_plain_entries(b) && (axes(b); true)
-# One operand at a time, for the compiler.
-@inline _rw_plain_entries(b::Broadcast.Broadcasted) = _rw_all_plain(b.args...)
+# A name of the program can hold a broadcast of any function. One operand at a time, for
+# the compiler.
+@inline _rw_plain_entries(b::Broadcast.Broadcasted) = _rw_never_throws(b.f, b.args...) && _rw_all_plain(b.args...)
+@inline _rw_never_throws(::Union{typeof(+),typeof(-),typeof(*),typeof(/),typeof(_native_mul)}, a, b) = true
+@inline _rw_never_throws(::Union{typeof(-),_RwExp}, a) = true
+@inline _rw_never_throws(f, args...) = false
 @inline _rw_plain_entries(::Union{_RwPlainNumber,Bool}) = true
 @inline _rw_plain_entries(::Union{Array{<:Union{_RwPlainNumber,Bool}},SubArray{<:Union{_RwPlainNumber,Bool},<:Any,<:Array},
     Base.RefValue{<:Union{_RwPlainNumber,Bool}},Tuple{Vararg{Union{_RwPlainNumber,Bool}}}}) = true
@@ -3153,8 +3158,8 @@ function _rw_drop_dead!(ex, ctx::_RwContext, reads::Dict{Symbol,Int}, used::Bool
                 continue
             end
             if a !== nothing && !(used && i == last) && _symbol_get(ctx.counts, a[1], 0) == 1 && _symbol_get(reads, a[1], 0) == 0
-                sizes = _rw_unread_sigmoid(a[2], ctx)
-                sizes === nothing || (changed = true; st = Expr(:if, sizes, nothing, st))
+                unread = _rw_unread_sigmoid(a[2], ctx)
+                unread === nothing || (changed = true; st = unread)
             end
             push!(keep, st)
             i == last && (kept_last = length(keep))
