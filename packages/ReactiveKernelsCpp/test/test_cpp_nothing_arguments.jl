@@ -45,6 +45,17 @@ end
     d == nothing ? x : 2x
 end
 
+# The check has its own output in the plan. Its two readers need its type
+# and the check must still run before either uses the argument.
+@traceable function nothing_check(x)
+    x >= -2.0 || throw(ArgumentError("x is below -2"))
+    nothing
+end
+@kernel nothing_checked(x::Float64) = begin
+    checked = nothing_check(x)
+    y = nothing_positional(x, checked) + nothing_positional(2x, checked)
+end
+
 @kernel nothing_default(x::Float64) = begin
     y = nothing_keyword(x)
 end
@@ -147,6 +158,7 @@ const ENTRIES = (
     (:nothing_mixed, nothing_mixed), (:nothing_tests, nothing_tests),
     (:nothing_locals, nothing_locals), (:nothing_tuple, nothing_tuple),
     (:nothing_tuple_reads, nothing_tuple_reads), (:nothing_tuple_passed, nothing_tuple_passed),
+    (:nothing_checked, nothing_checked),
 )
 
 @testset "C++ of a helper whose formal or local holds nothing" begin
@@ -170,7 +182,19 @@ const ENTRIES = (
             @test error isa CppEmissionError && occursin(pattern, error.message)
         end
         Sys.which("c++") === nothing && (@test_skip "a C++17 compiler is needed to call the emitted functions"; continue)
+        if runtime === :exceptions
+            push!(sources, """
+            extern "C" int caught_check(double x, double* out) {
+              try { *out = nothing_checked(x); return 0; }
+              catch (const std::invalid_argument&) { return 1; }
+              catch (...) { return 2; }
+            }
+            """)
+        end
         compiled(sources, runtime) do handle
+            checked = runtime === :exceptions ? :caught_check : :nothing_checked
+            status, value = scalar_call(handle, checked, :portable, (-3.0,))
+            @test status == 1 && isnan(value)
             for x in (-1.5, 0.0, 3.25)
                 for (name, kernel) in ENTRIES
                     args = kernel === nothing_mixed || kernel === nothing_tuple_passed ? (x, 0.75) :
