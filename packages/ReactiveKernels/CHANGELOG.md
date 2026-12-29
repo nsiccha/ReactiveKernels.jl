@@ -84,6 +84,7 @@ are recorded in the git history only.
 - **Fixed:** the gradient of a summed `plate` was `NaN` in a shared factor, as the `t` of
   `-0.5 * ((y - m) * exp(-t))^2 - t`, where a power of the factor overflows although the sum does not:
   for a square from about `t = -709.1` down, for a cube from about `t = -355` down.
+  For WebGPU, ReactiveKernelsWGSL 0.1.8 translates the new check of the shared factor.
 - `Emission.call_order(arguments)` gives the order in which Julia computes the arguments of a call. With
   a keyword it reads last an argument that is only a name, as `k` in `f(k; by = (k = 2.0; 1.0))`.
 - `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
