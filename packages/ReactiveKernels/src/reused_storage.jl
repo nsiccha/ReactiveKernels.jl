@@ -18,6 +18,12 @@ end
 (op::_AskedOperation)(args...) =
     (x = op.f(args...); _any_of(a -> _is_other_function(a), args) ? _owned_copy(x) : x)
 
+# `f`, a plate or scan whose entries can be such arrays (`_reuses_entries`).
+struct _KeptEntries{F}
+    f::F
+end
+@inline (op::_KeptEntries)(args::Vararg{Any,N}) where {N} = _owned_entries(op.f(args...))
+
 # These operations give a value of their own, whatever they call.
 const _OwnValue = Union{_AuthoredPlateLike,_AuthoredScanOp,_SharedCall,_PositionSharedEntry,_KeptOperation,_AskedOperation,_BindingCall}
 _kernel_ignore_throw_op(op::_KeptOperation) = _KeptOperation(_kernel_ignore_throw_op(op.f))
@@ -25,6 +31,10 @@ _kernel_ignore_throw_op(op::_AskedOperation) = _AskedOperation(_kernel_ignore_th
 # Whether the value of `r` may be storage of a function that it calls.
 _reuses_storage(r::Recipe) = !r.effectful && !(r.op isa _OwnValue) &&
     _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && _calls_others(r)
+# A plate or scan gives an array of its own, whose entries may be such storage: with one cell `sum(p)` and `p[1]`
+# are what the function gave.
+_reuses_entries(r::Recipe) = r.op isa Union{_AuthoredPlateLike,_AuthoredScanOp} && !r.effectful && _calls_others(r) &&
+    _any_of(v -> !_holds_no_array(valtype(v)), r.outputs)
 _calls_others(r::Recipe) = _calls_others(r.op, r.source) || _any_of(_brings_function, _items(r.inputs))
 _calls_others(@nospecialize(op), source) = true
 _calls_others(@nospecialize(op::Type), source) = false
@@ -124,8 +134,8 @@ _has_axis(@nospecialize(T)) = T <: AbstractArray && typeintersect(T, AbstractArr
 @generated _have_axis(operands::Vararg{Any,N}) where {N} = _any_of(_has_axis, operands)
 
 # How a loop keeps the value of `r` for later cells or steps: `false` as it is, `true` as a copy, or
-# the positions of the inputs that decide it.
-_kept_form(r::Recipe) = _reuses_storage(r) || _kept_form_of(r, _asked_inputs(r))
+# the positions of the inputs that decide it, and none of them where the entries of the value do.
+_kept_form(r::Recipe) = _reuses_entries(r) ? Int[] : _reuses_storage(r) || _kept_form_of(r, _asked_inputs(r))
 _kept_form_of(r::Recipe, asked::Vector{Int}) = !isempty(asked) && !r.effectful &&
     !(r.op isa _OwnValue) && _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && asked
 _kept_form(r::Recipe, args) = (form = _kept_form(r); form isa Bool ? form : Any[args[i] for i in form])
@@ -152,7 +162,7 @@ function _reused_recipes(p::Plan, given = nothing)
         others || !_gives_numbers(r) && !_all_of(v -> id(v) in data, _items(r.inputs)) || _holds_function(r.op) ||
             foreach(v -> push!(data, id(v)), r.outputs)
         length(r.outputs) == 1 || continue
-        form = _reuses_storage(r) || _kept_form_of(r, asked)
+        form = _reuses_entries(r) ? Int[] : _reuses_storage(r) || _kept_form_of(r, asked)
         form === false || push!(forms, i => form)
     end
     calls > 1 && foreach(((i, form),) -> reused[i] = form, forms)
@@ -184,12 +194,12 @@ function _given_types(op::_AuthoredScanOp, inputs)
 end
 # The statements of `x = value` with a copy of the value, for the emission of a loop. The copy
 # is a statement of its own, for which a program without allocations keeps an array. `keep` is
-# `false`, `true` or the operands that decide it.
+# `false`, `true` or the operands that decide it, and empty where the entries of the value do.
 function _kept_statements(statement, keep::Union{Bool,Vector{Any}}, out = nothing)
     keep !== false && Meta.isexpr(statement, :(=), 2) && (out === nothing || statement.args[1] === out) ||
         return Any[statement]
     value = gensym(:reused)
-    kept = keep === true ? _owned_argument(value) :
+    kept = keep === true ? _owned_argument(value) : isempty(keep) ? Expr(:call, GlobalRef(@__MODULE__, :_owned_entries), value) :
         Expr(:call, GlobalRef(@__MODULE__, :_owned_copy_beside), value, keep...)
     Any[Expr(:(=), value, statement.args[2]), Expr(:(=), statement.args[1], kept)]
 end
@@ -215,7 +225,7 @@ function _kept_locals(p::Plan, indices, q::Plan, given = nothing)
 end
 # The operation of `r` with a copy of its value, for preparation, which only runs it.
 _kept_operation(r::Recipe) = (form = _kept_form(r);
-    form === true ? _KeptOperation(r.op) : form === false ? r.op : _AskedOperation(r.op))
+    form === true ? _KeptOperation(r.op) : form === false ? r.op : isempty(form) ? _KeptEntries(r.op) : _AskedOperation(r.op))
 # The operation of `r` for a call whose value several cells read, which also tells whether it calls others.
 _kept_call(r::Recipe) = _calls_others(r) ? _KeptOperation(r.op) : isempty(_asked_inputs(r)) ? r.op : _AskedOperation(r.op)
 function _kept_recipe(r::Recipe)
@@ -223,16 +233,17 @@ function _kept_recipe(r::Recipe)
     op === r.op ? r :
         Recipe(r.id, r.inputs, r.outputs, op, r.cost, r.cse_key, r.effectful, r.source)
 end
-# The same as a step of `recipes`. The total of a plate stays recognizable, since only the plate knows what
-# the total of no cells is: a recipe of its own copies it. It is the array of a cell where there is one cell
-# alone. `graph()` has room for a value, and `fresh()` is an id for a recipe.
+# The same as a step of `recipes`. A plate and its total stay recognizable, since only the plate knows what
+# the total of no cells is: a recipe of its own makes the copy. `graph()` has room for a value, and `fresh()`
+# is an id for a recipe.
 function _push_kept!(recipes::Vector{Recipe}, r::Recipe, graph, fresh)
     copied = _kept_recipe(r)
-    (copied === r || _plate_fold_description(r) === nothing) && return push!(recipes, copied)
+    entries = copied.op isa _KeptEntries
+    (copied === r || !entries && _plate_fold_description(r) === nothing) && return push!(recipes, copied)
     total = only(r.outputs)
     given = value!(graph(), total.name, valtype(total))
     push!(recipes, Recipe(r.id, r.inputs, (given,), r.op, r.cost, r.cse_key, r.effectful, r.source),
-        Recipe(fresh(), (given,), (total,), _owned_copy, 0.0, nothing, false))
+        Recipe(fresh(), (given,), (total,), entries ? _owned_entries : _owned_copy, 0.0, nothing, false))
 end
 # The plan of `recipes`, which preparation runs, with a copy of each value that needs one.
 function _kept_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{Value}, recipes::Vector{Recipe})
@@ -240,8 +251,16 @@ function _kept_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{V
     private = Ref(g)
     graph() = (private[] === g && (private[] = _with_private_values(g)); private[])
     id = Ref(minimum((q.id for q in recipes); init = 0))
+    # A plate that only its total reads is no array.
+    wanted, folded = Set{ValueId}(canon_id(g, v.id) for v in want), Set{ValueId}()
+    for r in recipes
+        ids = _operand_ids(g, r.inputs)
+        union!(_plate_fold_description(r) === nothing ? wanted : folded, ids)
+    end
+    setdiff!(folded, wanted)
     kept = Recipe[]
-    foreach(r -> _push_kept!(kept, r, graph, () -> id[] -= 1), recipes)
+    foreach(r -> r.op isa _AuthoredPlateLike && canon_id(g, only(r.outputs).id) in folded ? push!(kept, r) :
+        _push_kept!(kept, r, graph, () -> id[] -= 1), recipes)
     _partial_subplan(private[], have, want, kept)
 end
 # The same graph with room for values of its own.
