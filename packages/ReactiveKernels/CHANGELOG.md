@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.433
+
+- **Faster:** nested plates that take `log(p[j, 3])`, or another costly function of an array's entry, again
+  and again fill a table of it first. For a written column such as the 3 the table held every column. It
+  now holds that column alone, so a call no longer takes longer for columns that it does not read. Where
+  the sizes of the loops are known before they run, the program also counts the reads that are possible,
+  and makes the table from about 10 for each entry on for a logarithm, 5 for `exp` and 4 for a softplus.
+
 ## 0.2.432
 
 - **More kernels write straight into the caller's array.** With
