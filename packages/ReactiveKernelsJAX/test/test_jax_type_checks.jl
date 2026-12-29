@@ -164,6 +164,110 @@ for f in (m.kernel, jax.grad(m.kernel)):
     end
 end
 
+module JAXBranchTypes
+using ReactiveKernels
+
+@kernel branchy_isa(c::Float64, d::Float64) = begin
+    x = c > 0 ? 1 : 2.0
+    r = x isa Float64 ? c + d : c - d
+end
+
+# Promotion makes these values indistinguishable, even by value.
+@traceable equal_arms(c) = c > 0 ? 1 : 1.0
+@traceable pair(c) = c > 0 ? (1, 1.0) : (1.0, 1)
+const FirstInteger = Tuple{Int,Float64}
+@traceable assigned(c) = begin
+    if c > 0
+        x = 1
+    else
+        x = 1.0
+    end
+    x isa Integer ? c : -c
+end
+@traceable converted(c) = begin
+    x::Float64 = c > 0 ? 1 : 1.0
+    x isa Float64 ? c : error("untaken type arm")
+end
+@kernel checks(c::Float64) = begin
+    x = equal_arms(c)
+    p = pair(c)
+    a = x isa Integer ? c : -c
+    b = p[1] isa AbstractFloat ? 2c : -2c
+    e = p[2] isa AbstractFloat ? 4c : -4c
+    f = 8 * assigned(c)
+    g = x isa Real ? converted(c) : error("untaken type arm")
+    h = p isa FirstInteger ? 16c : -16c
+    r = x isa Bool ? error("untaken type arm") : a + b + e + f + g + h
+end
+@traceable host(c) = begin
+    x = c > 0 ? 1 : 2.0
+    x isa Float64 ? -c : c
+end
+@kernel prepared(d::Float64, c::Float64) = begin
+    q = host(c)
+    r = d * q
+end
+@kernel prepared_choice(d::Float64, c::Float64) = begin
+    x = equal_arms(c)
+    r = x isa Float64 ? c + d : c - d
+end
+@kernel nested(c::Float64) = begin
+    x = c > 0 ? (c > 1 ? 1 : 2.0) : 3.0
+    r = x isa Integer ? c : -c
+end
+@traceable assigned_nested(c) = begin
+    if c > 0
+        x = c > 1 ? 1 : 2.0
+    else
+        x = 3.0
+    end
+    x isa Integer ? c : -c
+end
+@kernel nested_local(c::Float64) = begin
+    r = assigned_nested(c)
+end
+@kernel indexed(c::Float64, i::Int) = begin
+    p = pair(c)
+    r = p[i] isa Integer ? c : -c
+end
+end
+
+@testset "jax_source: isa after branch promotion" begin
+    kernel = JAXBranchTypes.branchy_isa
+    have = (:c, :d)
+    types = (c = Float64, d = Float64)
+    src = jax_source(kernel; have, want = :r, types)
+    native = prepare(kernel; have, want = :r)
+    inputs = ((7., 2.), (-7., 2.), (7.5, -2.), (6., 3.))
+    @test map(args -> native(args...), inputs) == (5., -5., 9.5, 3.)
+    checks = jax_source(JAXBranchTypes.checks; have = (:c,), want = :r)
+    @test !occursin("untaken type arm", string(checks))
+    # The inner choice is local to one arm. The outer choice alone cannot
+    # answer this question, and the promoted value cannot answer it either.
+    for k in (JAXBranchTypes.nested, JAXBranchTypes.nested_local)
+        @test_throws "`isa` cannot be decided" jax_source(k; have = (:c,), want = :r)
+    end
+    @test_throws "`isa` cannot be decided" jax_source(JAXBranchTypes.indexed; have = (:c, :i), want = :r)
+    if rk_jax_available()
+        # Reverse the inputs too. Only the derivative in d changes sign.
+        reversed = jax_source(kernel; have = (:d, :c), want = :r, types)
+        cases = [(; src, args, grad = true, prepare = false) for args in inputs]
+        append!(cases, [(; src = reversed, args = (d, c), grad = true, prepare = false) for (c, d) in inputs])
+        values = rk_jax_evaluate_cases(cases)
+        for (i, (c, d)) in enumerate(inputs)
+            @test values[i] == (value = native(c, d), grad = 1.0)
+            @test values[i + length(inputs)] == (value = native(c, d), grad = c > 0 ? -1.0 : 1.0)
+        end
+        host_cases = [(; name = "$name at $c", kernel = getfield(JAXBranchTypes, name),
+            args = (1.5, c), have = (:d, :c), want = :r, data = (:c,), grad = true)
+            for name in (:prepared, :prepared_choice) for c in (-2., 2.)]
+        rk_jax_test_cases([[(; name = "checks at $c", kernel = JAXBranchTypes.checks,
+            args = (c,), have = (:c,), want = :r, data = (), grad = true) for c in (-2., 2.)]; host_cases])
+    else
+        @test_skip false
+    end
+end
+
 # Julia decides these conditions from types, so the other arm does not have to fit the
 # value: here it indexes a matrix as an array of three dimensions. What `f(M)` gives has
 # to stay known where `f` is an argument or a local function.

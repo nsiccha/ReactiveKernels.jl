@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.13
+## 0.1.14
 
 - `jax_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
@@ -50,6 +50,14 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.13
+
+- Regenerate JAX modules that test the type of a branch result with `isa`.
+  For `x = c > 0 ? 1 : 2.0`, `x isa Float64` used to be true even when
+  Julia chose the integer. The test now follows the selected arm. If the
+  possible types disagree and the choice is unavailable, `jax_source`
+  reports the undecidable `isa` instead of guessing.
 
 ## 0.1.12
 
