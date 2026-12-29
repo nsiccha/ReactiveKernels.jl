@@ -119,6 +119,8 @@ Source recorded by `@kernel` and `@traceable` supports scalar math,
 reductions, plates and [scans](scan.md). Scans carry scalars or numerical tuples
 with numerical history; empty sequences execute no cell or step.
 Comparison chains (`lo<=x<=hi`) evaluate shared operands once and short-circuit.
+A dotted chain, `lo.<=x.<=hi`, is `(lo.<=x) .& (x.<=hi)` and computes each
+operand once, as in Julia (ReactiveKernelsCpp 0.1.23+).
 A plain helper without recorded source is read from its lowered code
 ([plain helpers](cpp-functions.md#Dispatch-tags-and-plain-helpers)).
 

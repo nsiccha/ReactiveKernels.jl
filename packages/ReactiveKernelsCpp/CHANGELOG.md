@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.23
+
+- `cpp_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
+  also with plain comparisons in it (`0.0 < b .< w`). It stopped with "unresolved name
+  `.<`". Needs ReactiveKernels 0.2.445.
+
 ## 0.1.22
 
 - `cpp_source` translates `sum` and `prod` with `init` over an array,

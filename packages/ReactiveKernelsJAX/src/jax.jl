@@ -3208,7 +3208,10 @@ _jax_expr(ctx::_JaxContext, ::Val{:||}, ex) = _jax_short_circuit(ctx, ex, true)
 
 # Shared operands in a comparison chain are evaluated once. Later operands
 # belong to the taken continuation, including their checks and accesses.
+# A chain with a dotted comparison computes all of its operands (`Emission.written_comparisons`).
 function _jax_expr(ctx::_JaxContext, ::Val{:comparison}, ex)
+    written = Emission.written_comparisons(ex)
+    written === ex || return _jax_expr(ctx, written)
     function compare(left, i, right = _jax_expr(ctx, ex.args[i + 1]))
         last = i + 1 == length(ex.args)
         last || (right = _jax_bind!(ctx, :compared, right))

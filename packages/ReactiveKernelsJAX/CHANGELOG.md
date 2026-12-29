@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.20
+
+- `jax_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
+  also with plain comparisons in it (`0.0 < b .< w`). It stopped with "`.<` is not
+  defined in module `Main`". Needs ReactiveKernels 0.2.445.
+
 ## 0.1.19
 
 - `jax_source` translates `maximum` and `minimum` with `init` over an array or
