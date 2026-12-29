@@ -1,11 +1,14 @@
 # Changelog
 
+## 0.1.10
+
+- **Fixed, a slope that was `Inf` far out:** that of `log.(3 .* logistic.(x))` in `x` below -709, also with a parameter, data or
+  a division in place of the 3, and that of `log.(w ./ exp.(x))` in `w` beyond 709 on either side. The same goes for one number.
+
 ## 0.1.9
 
 - With the version of ReactiveKernels that takes the logistic function written out with dots, the slope of
   `log1p.(-(1 ./ (1 .+ exp.(-x))))` keeps its digits. It was 3.5 % off at 34, `-Inf` from 40 on, and 0 at -600.
-- **Fixed, a slope that was `Inf` far out:** that of `log.(3 .* logistic.(x))` in `x` below -709, also with a parameter, data or
-  a division in place of the 3, and that of `log.(w ./ exp.(x))` in `w` beyond 709 on either side. The same goes for one number.
 
 ## 0.1.8
 
