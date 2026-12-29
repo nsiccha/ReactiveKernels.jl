@@ -85,4 +85,16 @@ end
     check(data101, 101, 1)
     check(live101, 101, 101)
 end
+
+@testset "entries and magnitudes of scalar and mixed sources" begin
+    for n in (1, 31, 32, 33, 101)
+        xs = ntuple(i -> isodd(i) ? -Float64(i) : Float64(i), n)
+        @test all(i -> RK._ls_dense_entry(xs, i) === xs[i], eachindex(xs))
+        @test RK._ls_magnitude(xs) === Float64(n)
+        mixed = (xs..., [2.0, -103.0], 5.0)
+        @test RK._ls_dense_entry(mixed, n + 2) === -103.0
+        @test RK._ls_dense_entry(mixed, n + 3) === 5.0
+        @test RK._ls_magnitude(mixed) === 103.0
+    end
+end
 end
