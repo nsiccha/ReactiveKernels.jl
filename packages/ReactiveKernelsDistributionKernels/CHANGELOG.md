@@ -12,10 +12,15 @@
   precision. It is `-Inf`, as for shapes that are `NaN`.
 - **Changed:** with an infinite shape the density at 0 and 1 was `-Inf`, and
   `NaN` everywhere between. It is `NaN` at the ends too, as in Distributions.
-- **Fixed:** where a shape is 1, the slope of `beta(a, b).logpdf(x)` by that shape is
-  `-Inf` at its end of the interval, the limit of the slopes inside. It is stated in
-  the docstring for the slopes by `x`, `a` and `b`. Enzyme's slope by `x` at `x = 1`
-  is infinite with the wrong sign where `b` is not 1.
+- **Fixed:** all slopes of `beta(a, b).logpdf(x)` at 0 and 1 were 0. For finite
+  shapes they are now the limits of the slopes inside the interval, by `x`, `a`
+  and `b`, as the docstring states. Enzyme 0.13.235 gives the slope by `x` at
+  `x = 1` the wrong infinity for the shapes (1, 2), (2, 3), (1, 0.5), (0.5, 0.5)
+  and (0.5, 2), of the eight pairs that were tested.
+- **Changed:** the slopes of `beta(; logit_mu, precision).logpdf(x)` at 0 and 1 were
+  0 too. They are not promised yet: at `x = 0` and `logit_mu = 0` the one by
+  `logit_mu` is `NaN` for the precisions 1, 2 and 4 that were tested. Enzyme gives
+  0 for 2.
 
 ## 0.1.57
 

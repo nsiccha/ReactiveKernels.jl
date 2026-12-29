@@ -34,7 +34,7 @@ end
     linked = prepare(S.beta.logpdf; have = (:x, :logit_mu, :precision), want = :logpdf)
     points = (0.0, -0.0, 1.0, nextfloat(0.0), prevfloat(1.0), 0.25,
               -nextfloat(0.0), nextfloat(1.0), -0.1, 1.1, -Inf, Inf)
-    for a in (0.5, 1.0, 2.0), b in (0.5, 1.0, 2.0), x in points
+    for (a, b) in [vec([(a, b) for a in (0.5, 1.0, 2.0), b in (0.5, 1.0, 2.0)]); (2.0, 3.0)], x in points
         logit_mu, precision = log(a) - log(b), a + b
         @test shapes(x, a, b) ≈ D.logpdf(D.Beta(a, b), x)
         # The log odds state shapes that can be one rounding away from (a, b),

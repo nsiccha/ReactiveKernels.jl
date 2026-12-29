@@ -2298,9 +2298,15 @@ const gamma = _OTHER_DISTRIBUTION_BINDINGS[11]
 
 Beta law of `x` in `[0, 1]` with shapes `a > 0` and `b > 0`: the same law as
 `Distributions.Beta(a, b)`. For nonpositive or NaN shapes, `logpdf` returns `-Inf`.
-By convention the slopes of `logpdf` by `x`, `a` and `b` at `x = 0` and `x = 1`
-are the limits of the slopes inside the interval, which can be infinite. The
-form by log odds, `logit_mu` with `precision`, does not promise its slopes there yet.
+
+For finite shapes the slopes of `logpdf` by `x`, `a` and `b` at `x = 0` and `x = 1`
+are by convention the limits of the slopes inside the interval, which can be infinite.
+The sign of an infinite slope at `x = -0.0` is not promised.
+
+The form by log odds, `logit_mu` with `precision`, does not promise its slopes there yet.
+At `x = 0`, `logit_mu = 0` and `precision = 2`, for example, the limit by `logit_mu` is
+`-Inf`: `gradient_kernel` and `jax.grad` return `NaN`, and Enzyme 0.13.235 returns 0.
+The limit by `precision` is `-Inf` too, and Enzyme returns about 1.
 
 Named bindings: supply `precision`, the sum of the shapes, with the mean `mu` or its log odds `logit_mu`.
 

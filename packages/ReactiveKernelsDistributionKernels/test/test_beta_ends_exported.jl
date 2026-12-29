@@ -35,7 +35,7 @@ end
 const X = (0.0, 1.0, nextfloat(0.0), floatmin(Float64), prevfloat(1.0), 0.25, -nextfloat(0.0), nextfloat(1.0), -0.1, 1.1)
 # Log odds of zero give two exact shapes. At ±1000 one rounds to zero and the other to the precision, and Inf and NaN leave no density.
 const LAWS = (
-    (:beta_shapes, beta_shapes, beta_shapes_rows, [(x, a, b) for a in (0.5, 1.0, 2.0) for b in (0.5, 1.0, 2.0) for x in X]),
+    (:beta_shapes, beta_shapes, beta_shapes_rows, [[(x, a, b) for a in (0.5, 1.0, 2.0) for b in (0.5, 1.0, 2.0) for x in X]; [(x, 2.0, 3.0) for x in X]]),
     (:beta_log_odds, beta_log_odds, beta_log_odds_rows,
         [[(x, 0.0, precision) for precision in (1.0, 2.0, 4.0) for x in X];
          [(x, t, precision) for t in (Inf, -Inf, NaN, 1000.0, -1000.0) for precision in (1.0, 2.0) for x in (0.0, 0.25, 1.0)]]),

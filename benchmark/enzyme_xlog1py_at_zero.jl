@@ -7,7 +7,8 @@
 # its slope by `b` was wrong in the three cases tested at `x = 0.25` and at `x = 1`.
 # At `x = 0` it was right, since the missing term `log1p(-x)` is zero there.
 # Julia 1.10.12, Enzyme 0.13.234 (dogfood 450d6d986), LogExpFunctions 1.0.6.
-# Reported as Enzyme/snags/xlog1py-slope-ze-8903df1b.
+# Reported as Enzyme/snags/xlog1py-slope-ze-8903df1b, and repaired on the `dogfood` line of
+# Enzyme by `049fc4d39`. Enzyme 0.13.235, which is registered, has the fault.
 # Run in an environment with Enzyme and LogExpFunctions:
 #     julia --project=<environment> benchmark/enzyme_xlog1py_at_zero.jl
 
