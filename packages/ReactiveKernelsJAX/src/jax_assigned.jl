@@ -78,7 +78,9 @@ function _jax_axis_extents(v::_PyVal)
     [padded & (1 << (d - 1)) == 0 ? "None" : v.extent for d in 1:rank]
 end
 # The position and the value of the store `lhs = stored` into the entries `indexed` of `target`.
-function _jax_assigned(ctx::_JaxContext, target::_PyVal, position::AbstractString, lhs,
+# `position` is a `String`: a package that defines `isequal` for its own type and characters would
+# discard the compiled search in an `AbstractString` (test_image_invalidation.jl).
+function _jax_assigned(ctx::_JaxContext, target::_PyVal, position::String, lhs,
                        indexed::_PyVal, stored::_PyVal)
     E = _jax_eltype(target.T)
     E isa Type && E <: Number && !_jax_ragged(target.T) && !_jax_is_scalar(indexed.T) || return position, stored
