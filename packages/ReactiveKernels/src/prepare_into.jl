@@ -65,7 +65,12 @@ const _IntoNumeric = Union{_NativeBroadcastNumber,Array{<:_NativeBroadcastNumber
 const _INTO_NUMERIC_CALLS = (+, -, *, /, min, max, abs, abs2, sqrt, exp, log, zero,
     copy, reverse, sort, sum, prod, minimum, maximum, cumsum, cumprod, length,
     size, zeros, ones, fill, vcat, hcat, _NONALLOC_LAZY_CALLEES..., _native_vcat, _native_mul,
-    _native_broadcasted, _native_broadcast_materialize)
+    _native_broadcasted, _native_broadcast_materialize, ^, Base.literal_pow)
+# A joined loop's arithmetic is numerical too, and so are `exp` as a lowered
+# program spells it and what a dotted division by one number's exponential
+# computes before its loop (`_rw_shared`).
+_into_numeric_call(f) = any(g -> g === f, _INTO_NUMERIC_CALLS) || any(g -> g === f, _JOINED_ARITHMETIC) ||
+    any(g -> g === f, (_native_exp, _native_scalar_exp, _rw_shared, _RwFn, _rk_half_scale, _rk_unit_half_scale))
 
 function _into_operand(ctx, ex, k)
     ex isa Symbol && return haskey(ctx.argmap, ex) ? ex : nothing
@@ -74,10 +79,11 @@ function _into_operand(ctx, ex, k)
         r = _nonalloc_resolve_const(ex.mod, ex.name)
         r === nothing && return nothing
         value = something(r)
-        (value isa _IntoNumeric || any(f -> f === value, _INTO_NUMERIC_CALLS)) || return nothing
+        value isa _IntoNumeric || _into_numeric_call(value) || return nothing
         return ex
     end
     ex isa Expr || return nothing
+    _nonalloc_constant_operand(ex) && return ex     # the `Val(2)` of `x .^ 2`
     j = _constant_slot(ex)
     if j !== nothing && 1 <= j <= length(k.constants)
         value = k.constants[j]
@@ -91,17 +97,17 @@ function _into_operand(ctx, ex, k)
     j = _callable_slot(callee)
     if j !== nothing && 1 <= j <= length(k.callables)
         f = k.callables[j]
-        any(x -> x === f, _INTO_NUMERIC_CALLS) || return nothing
+        _into_numeric_call(f) || return nothing
         callee = _const_call_ref(f)
     end
     callee isa GlobalRef || return nothing
     r = _nonalloc_resolve_const(callee.mod, callee.name)
-    r !== nothing && any(f -> f === something(r), _INTO_NUMERIC_CALLS) || return nothing
+    r !== nothing && _into_numeric_call(something(r)) || return nothing
     args = Any[]
     for arg in @view ex.args[2:end]
         operand = _into_operand(ctx, arg, k)
         operand === nothing && return nothing
-        if operand isa Expr
+        if operand isa Expr && !_nonalloc_constant_operand(operand)
             # Complete each argument before computing the next. Decomposition
             # can otherwise hoist a later buffer step ahead of an earlier error.
             d = _decompose(ctx, operand, false)
@@ -182,8 +188,8 @@ _into_direct_result(T) = false
 _into_direct_result(::Type{<:_IntoBroadcast{B}}) where {B} = _into_direct_operand_type(B)
 
 # Deferring the last broadcast says nothing about work before it. Follow the
-# bindings in the prepared body, permitting scalar arithmetic and lazy broadcast
-# construction, but no eager array calls (even scalar reductions such as sum).
+# bindings in the prepared body, permitting numbers computed from numbers and lazy
+# broadcast construction, but no eager array calls (even scalar reductions such as sum).
 function _into_term(types::Dict, ex, k)
     ex isa Symbol && return get(types, ex, nothing)
     ex isa _NativeBroadcastNumber && return typeof(ex)
@@ -197,7 +203,7 @@ function _into_term(types::Dict, ex, k)
         return _IntoBroadcast{B,ex.args[3]}
     end
     lazy = f === _native_broadcasted
-    lazy || any(g -> g === f, (+, -, *, /, min, max)) || return nothing
+    lazy || _into_numeric_call(f) || return nothing
     args = Any[]
     if lazy
         length(ex.args) >= 3 || return nothing
@@ -211,7 +217,8 @@ function _into_term(types::Dict, ex, k)
         (lazy ? _into_direct_operand_type(T) : T <: _NativeBroadcastNumber) || return nothing
         push!(args, T)
     end
-    _static_type(f, args...)
+    T = _static_type(f, args...)
+    lazy || T <: _NativeBroadcastNumber ? T : nothing     # not the array of `zeros(n)`
 end
 
 function _into_callee(ex, k)
@@ -248,16 +255,36 @@ _into_input_check(stmt, ctx) = Meta.isexpr(stmt, :call) &&
     first(stmt.args) == GlobalRef(@__MODULE__, :_input_check) &&
     all(a -> !(a isa Union{Symbol,Expr}) || haskey(ctx.argmap, a), @view stmt.args[2:end])
 
-struct _IntoJoined{S,T,F}
+# A writer whose steps run in one loop into a destination of type `T` and rank `N`.
+struct _IntoJoined{S,T,N,F}
     f::F
     ast::Expr
 end
 
+# Whether a statement computes a number from numbers. It reads no array, so it
+# runs before the loop and the loop stays the only pass. One that stands behind
+# a step must be total: the step's own error comes first.
+function _into_number(ctx, ex)
+    number(x) = (T = ctx.type_of(x); T isa DataType && (T <: Union{_JoinedNumber,_RwFn} ||
+        T <: Base.Broadcast.Broadcasted{<:Base.Broadcast.AbstractArrayStyle{0}} || Base.issingletontype(T)))
+    Meta.isexpr(ex, :call) && number(ex) && all(number, @view ex.args[2:end])
+end
+_into_total(ctx, value) =
+    _cell_broadcast_tree_eltype(ctx.type_of(_into_literal_powers(value)), _task_world(), Any[])
+
+# Inference takes `Val(2)` for a `Val` of any number: name the one value.
+_into_literal_powers(ex) = ex isa Expr ? _nonalloc_constant_operand(ex) ? QuoteNode(Val(ex.args[2])) :
+    Expr(ex.head, _vector(_into_literal_powers, Any, ex.args)...) : ex
+
+# Matrix entries are numbered in storage order. The columns of a view need not
+# follow each other in memory: -1 then selects the loop over rows and columns.
+@inline _into_rows(dst, n) = IndexStyle(dst) isa IndexLinear ? n : -1
+
 # Only a chain of total elementwise steps can give up all its buffers.
-# Keep input checks and bound reads. Recover the lazy broadcast trees that
-# _into_operand named to preserve evaluation order in the general case.
+# Keep input checks, bound reads and numbers. Recover the lazy broadcast trees
+# that _into_operand named to preserve evaluation order in the general case.
 function _into_joined(ctx, constants, ports, S, result)
-    length(ctx.ops) >= 2 && all(op -> op isa _MaterializeStep, ctx.ops) || return nothing
+    all(_joined_op, ctx.ops) || return nothing
     body = Expr(:block, ctx.stmts...)
     prog = _StepProgram(ctx.ops, ctx.caches, ctx.cache_apply)
     joined = _joined_context(prog, ctx.argtypes, Recipe[], constants, body,
@@ -275,12 +302,13 @@ function _into_joined(ctx, constants, ports, S, result)
             push!(statements, stmt)
         elseif _joined_call(joined, rhs) !== nothing
             broadcasts[name] = _rw_substitute(rhs, broadcasts)
+        elseif _into_number(joined, rhs)
+            isempty(steps) || _into_total(joined, Expr(:call,
+                GlobalRef(Base.Broadcast, :broadcasted), rhs.args...)) !== nothing || return nothing
+            push!(statements, _rw_substitute(stmt, broadcasts))
         else
             node = _joined_step(joined, _rw_substitute(stmt, broadcasts))
-            # A matrix keeps its buffers: only the check of a vector's length is written below.
-            (node === nothing || !(node.array <: Vector)) && return nothing
-            B = joined.type_of(node.value)
-            _cell_broadcast_tree_eltype(B, _task_world(), Any[]) === node.T || return nothing
+            node !== nothing && _into_total(joined, node.value) === node.T || return nothing
             push!(steps, node)
         end
     end
@@ -292,7 +320,7 @@ function _into_joined(ctx, constants, ports, S, result)
     push!(statements, Expr(:return, result))
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, dst, ports...), Expr(:block, statements...))
     f = compile(ast)
-    _IntoJoined{S,last(steps).T,typeof(f)}(f, ast)
+    _IntoJoined{S,last(steps).T,ndims(last(steps).array),typeof(f)}(f, ast)
 end
 
 _into_input!(types::Dict, name, T) = types[name] = T
@@ -349,7 +377,8 @@ function _into_lowering(k, direct, types, cache_apply)
     joined === nothing || return joined
     push!(ctx.stmts, Expr(:return, result))
     buffered = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
-        _CACHES_ARG, _CACHE_APPLY_ARG, ports...), Expr(:block, ctx.stmts...))
+        _CACHES_ARG, _CACHE_APPLY_ARG, ports...),
+        Expr(:block, _vector(_nonalloc_broadcast_constants, Any, ctx.stmts)...))
     kernel = NonAllocatingKernel{S}(compile(_nonallocating_body(buffered)), k.constants,
         Tuple(ctx.ops), Tuple(ctx.caches), cache_apply, k.inputs, k.outputs, k.plan, buffered)
     _IntoScratch{S,typeof(kernel)}(kernel, false)
@@ -391,8 +420,9 @@ Values use Julia's ordinary array element conversion when needed.
 
 A terminal native array broadcast can fill the destination directly. With
 MutatingFunctions loaded and concrete input types from exemplars or declared
-ports, linked broadcasts of plain arithmetic on floating-point vectors
-can run in one loop directly into a dense vector of the result type.
+ports, linked elementwise steps can run in one loop directly into a dense array
+of the result type. The steps are plain arithmetic, comparisons and `ifelse` on
+floating-point vectors, or on matrices, dotted or as `x + y`, `x - y` and `c * x`.
 Use [`writes_directly`](@ref) to check for a one-pass write at preparation.
 Other straight-line dense numerical recipes can reuse private buffers
 before copying the result. Other recipes evaluate once and copy.
@@ -478,8 +508,8 @@ end
 _into_storage_overlap(dst, src) = _shares_storage(dst, src)
 _into_storage_overlap(dst::_ComparedArray, src) = _shares_storage(dst.array, src)
 const _IntoDense = Union{Array,SubArray{<:Any,<:Any,<:Array}}
-@inline function _into_run!(joined::_IntoJoined{S,T}, ordinary, dst::_IntoDense, args) where {S,T}
-    if args isa S && dst isa StridedVector{T} && !EnzymeCore.within_autodiff()
+@inline function _into_run!(joined::_IntoJoined{S,T,N}, ordinary, dst::_IntoDense, args) where {S,T,N}
+    if args isa S && dst isa StridedArray{T,N} && !EnzymeCore.within_autodiff()
         return joined.f(ordinary.constants, dst, args...)
     end
     _write_result!(dst, ordinary(args...))

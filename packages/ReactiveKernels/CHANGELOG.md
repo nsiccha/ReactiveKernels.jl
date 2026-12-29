@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.432
+
+- **More kernels write straight into the caller's array.** With
+  MutatingFunctions loaded, a `prepare_into` writer now runs in one loop, and
+  `writes_directly` answers `true`, wherever `prepare_nonallocating` runs all
+  elementwise steps in one loop. New are `ifelse.`, comparisons, `.&`, `.|`,
+  `.!`, `x .^ 2`, division by one number's exponential (`x ./ exp(s)`), a
+  single such step, and matrices, also into a view of some rows. The division
+  can differ from the one of `prepare` in the last digit, as it does in
+  `prepare_nonallocating`.
+- `writes_directly` also answers `true` where numbers are computed first, on
+  lines of their own or not: `s = exp(h)`, then `y = x .+ s .* g`.
+- **Undotted sums join.** `x + y`, `x - y` and `-x` of vectors or matrices run in
+  one loop with the elementwise steps beside them, in `prepare_into` and in
+  `prepare_nonallocating`. Arrays of two sizes still throw `DimensionMismatch`.
+  A total of such a step adds in the order of the loop, as that of a dotted step
+  does, so its last digit can change.
+
 ## 0.2.431
 
 - **Fixed, false warning:** `prepare_nonallocating` could warn that `_reuse_rows` is not type stable,
