@@ -3449,15 +3449,10 @@ function _jax_map_elements(value, ctx::_JaxContext, names, collections, hint; re
         args_code = ["*" * _jax_helper!(ctx, "_rk_repeated_rows", _JAX_REPEATED_ROWS) *
                      "(" * join(args_code, ", ") * ")"]
     end
-    saved = copy(ctx.locals)
-    ctx.scope = inner
-    result = try
+    result = _jax_in_callback(ctx, inner) do
         body() = value(elements)
         active !== nothing ? _jax_with_guard(body, inner, active) :
         isempty(selected) ? body() : _jax_with_guard(body, outer, selected)
-    finally
-        ctx.scope = outer
-        empty!(ctx.locals); merge!(ctx.locals, saved)
     end
     _jax_translation_only(result) &&
         _jax_error("returning a callable or type from `map` has no JAX translation", _jax_where(ctx))
@@ -3592,6 +3587,18 @@ end
 _jax_element_hint(ctx::_JaxContext, ex) =
     ctx.target !== nothing && first(ctx.target) === ex ?
         Symbol(_jax_stable_name(last(ctx.target)), :_element) : :element
+
+# Translate the body of a nested callable without leaking its local bindings.
+function _jax_in_callback(body, ctx::_JaxContext, inner::_JaxScope)
+    outer, saved = ctx.scope, copy(ctx.locals)
+    ctx.scope = inner
+    try
+        body()
+    finally
+        ctx.scope = outer
+        empty!(ctx.locals); merge!(ctx.locals, saved)
+    end
+end
 
 # The function a `jax.vmap` maps over the elements: `lambda <params>: <value>`
 # when its body emitted no statement, as a branch arm without statements is

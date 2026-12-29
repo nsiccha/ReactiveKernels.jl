@@ -241,6 +241,7 @@ const _MATRIX_CORE_TESTS = (
     "test_plate_hoist_redefinition.jl",
     "test_loop_iterations.jl",
     "test_try_factorizations.jl",
+    "test_matrix_free_eigen.jl",
     "test_identity_matrix.jl",
     "test_factorization_failure.jl",
     "test_cpp_fft.jl",

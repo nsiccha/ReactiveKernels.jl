@@ -117,6 +117,46 @@ axis([2.0 1.0; 1.0 2.0]), axis([2.0 NaN; NaN 2.0])
   [`rk_symmetric_eigvals` and `rk_symmetric_eigvecs`](jax-translations.md) have
   derivatives there.
 
+## Estimate the largest eigenvalue from vector products
+
+When a symmetric positive operator is too large to store, give
+`rk_try_largest_eigenvalue` a function that computes its product with one
+vector. For example, a diagonal matrix plus a rank-one update acts on `x` as
+`d .* x + v * dot(v, x)`. This takes two vectors to store.
+
+```@example dense
+@traceable diagonal_update(x, d, v) = d .* x + v * dot(v, x)
+
+@kernel leading(start::Vector{Float64}, d::Vector{Float64},
+                v::Vector{Float64}, rtol::Float64) = begin
+    (estimate, ok) = rk_try_largest_eigenvalue(diagonal_update, start, rtol, d, v)
+end
+
+largest = prepare(leading; want = (:estimate, :ok))
+d, v = ones(4), [1.0, 0.0, 0.0, 2.0]
+largest(ones(4), d, v, 1e-8), largest(zeros(4), d, v, 1e-8)
+```
+
+The largest eigenvalue here is `1 + dot(v, v)`, or 6. The zero start fails.
+Supply a reproducible start with a component along the leading direction.
+For a candidate value `λ`, direction `u` and product `y = apply(u, args...)`,
+`ok` means the relative residual `norm(y - λ*u) / norm(y)` is at most `rtol`.
+**A smaller eigenvalue can pass too** if the start misses the leading direction.
+A zero or nonfinite start or product, negative or nonfinite tolerance,
+unusable estimate or missed tolerance gives `(NaN, false)` for that chain.
+
+Use a pure product that preserves vector length and element type. Julia
+uses KrylovKit's Lanczos solver with a basis of at most 16 vectors and
+up to 10 cycles. [JAX](jax.md) uses `lobpcg_standard` for up to 100 steps,
+padding vectors shorter than six with zeros internally. Both check the
+original product. The solvers can converge to different values or take
+different numbers of steps. Storage grows linearly with the vector length
+for a product like the one above. These calls have no derivative support.
+
+On Julia 1.10 with KrylovKit 0.10.4 the default type audit warns about
+`Vector{Any}` storage used in deep copies and threaded work queues inside
+the solver. With `type_stability = :error` the full audit rejects this kernel.
+
 ## Least squares
 
 `(x, ok) = rk_try_least_squares(A, b)` (ReactiveKernels 0.2.258 and later) solves

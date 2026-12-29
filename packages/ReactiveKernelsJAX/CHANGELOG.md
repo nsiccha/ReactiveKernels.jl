@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.23
+
+- `jax_source` translates `rk_try_largest_eigenvalue` from ReactiveKernels
+  0.2.452 using JAX's LOBPCG solver. The Julia product acts on each column
+  of a small block of vectors. Each chain gets its own estimate and flag.
+
 ## 0.1.22
 
 - `jax_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
