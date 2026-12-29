@@ -2668,7 +2668,8 @@ end
 # (`_kernel_unspliced_call_lowering`), which binds it when it runs. A call that
 # cannot be right is refused where the caller is defined, in every position:
 # `authored` is the call as written, for the message.
-function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straight::Bool)
+function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straight::Bool;
+                           for_inspection = false)
     arguments = call.args[2:end]
     signature = getfield(spec, :call_signature)
     endpoint = signature isa _KernelEndpointCallSignature
@@ -2696,7 +2697,8 @@ function _kernel_bind_call(call::Expr, spec::KernelSpec, authored::Expr, straigh
     endpoint && return Expr(:call, call.args[1], positional...), true
     # Separate recipes in formal order cannot share a caller's reassignment,
     # as in child(x; k = (x = y; 1)). Apply the prepared child in place.
-    !isempty(names) && _kernel_call_assigns(call) && return call, false
+    # Inspection can still match the expressions to formals without running them.
+    !for_inspection && !isempty(names) && _kernel_call_assigns(call) && return call, false
     if splatted || !straight && (n < length(P) || length(names) < length(K))
         bound = Expr(:call, call.args[1])
         for arg in arguments
