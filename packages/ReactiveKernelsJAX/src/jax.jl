@@ -590,13 +590,14 @@ function _jax_padded_mask(x::_PyVal, axes::Int = _jax_padded_axes(x))
 end
 # A `:chains` cell's row can be a lazy `_RKChainRow` (an elementwise map of one,
 # `sum(abs2, r .- m)`), which `jnp.where` does not take: the padded row `v` in array
-# storage. Any other value is returned as it is.
-function _jax_stored_row(ctx, v::_PyVal)
+# storage. Any other value is returned as it is. Past the row's end are zeros, for a
+# reader that masks them, or with `repeated` its last entry, for a function mapped over it.
+function _jax_stored_row(ctx, v::_PyVal; repeated::Bool = false)
     ctx.host === nothing && ctx.mod.layout === :chains &&
         (_jax_vector_like(v.T) || !_jax_is_array(v.T)) || return v
     _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-    _jax_bind!(ctx, :row, _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static,
-        v.extent, v.limit, v.padded, v.origin, v.field_extents))
+    _jax_bind!(ctx, :row, _PyVal((repeated ? "_rk_repeated_row(" : "_rk_vcat_tail(") * v.code * ")",
+        v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents))
 end
 # The code of `v` as a reduction reads it: a padded array's padding replaced
 # by the reduction's identity `neutral`. An array whose padded axes are not
@@ -7855,7 +7856,7 @@ function _jax_init_extremum(ctx::_JaxContext, f, args::Vector{_PyVal}, init::_Py
     x = last(args)
     length(args) in (1, 2) && (_jax_is_scalar(x.T) || _jax_is_array(x.T) && !_jax_ragged(x.T)) ||
         _jax_error("`", f, "` with `init` of a `", x.T, "`", _jax_where(ctx))
-    isempty(x.extent) || (x = _jax_stored_row(ctx, x))
+    isempty(x.extent) || (x = _jax_stored_row(ctx, x; repeated = length(args) == 2))
     if length(args) == 2
         mapped = _jax_broadcast(ctx, _jax_function_of(args[1]), [x])
         x = _PyVal(mapped.code, mapped.T, mapped.static, x.extent, "", _jax_padded_axes(x))

@@ -91,6 +91,13 @@ end
     total = sum(parts)
 end
 const INTEGER_ROWS = [[3, -4], Int[], [7]]
+# The slope of `sqrt` at 0 is infinite: a shorter row must not be read as zeros past its end.
+@kernel ragged_roots(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    parts = plate(rows, Ref(a)) do row, x
+        maximum(r -> sqrt(r * x), row; init = 0.1) + minimum(r -> sqrt(r * x), row; init = 10)
+    end
+    total = sum(parts)
+end
 end
 
 @testset "reductions with init" begin
@@ -100,7 +107,8 @@ end
 @testset "rows of different lengths, $layout" for layout in (:padded, :chains, :groups)
     for (spec, rows) in ((InitReductions.ragged, InitReductions.ROWS),
                          (InitReductions.ragged, [Float64[], Float64[]]),
-                         (InitReductions.ragged_integers, InitReductions.INTEGER_ROWS))
+                         (InitReductions.ragged_integers, InitReductions.INTEGER_ROWS),
+                         (InitReductions.ragged_roots, [[1.0, 3.0, 2.0], [2.0], [4.0, 0.5]]))
         have = (:a, :rows)
         native = prepare(spec; have, want = :total)
         source = jax_source(spec; have, want = :total, data = (:rows,), plate_layout = layout)
