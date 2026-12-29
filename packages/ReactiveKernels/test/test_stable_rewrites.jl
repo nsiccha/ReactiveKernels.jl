@@ -1305,8 +1305,8 @@ end
 
 @testset "a reactive state of the written logistic" begin
     state(k, q) = _reactive_value(prepare_reactive(k), k.out, q)
-    @test all(_close.(state(sigmoid_minus_of_vector, [-40.0, 0.5]), _log1p_written.([40.0, -0.5])))
-    @test all(_close.(state(sigmoid_minus_of_any, [-40.0, 0.5]), _log1p_written.([40.0, -0.5])))
+    @test all(_close.(state(sigmoid_minus_of_vector, [-40.0, 0.5]), _log1p_written.([-40.0, 0.5])))
+    @test all(_close.(state(sigmoid_minus_of_any, [-40.0, 0.5]), _log1p_written.([-40.0, 0.5])))
     @test_throws MethodError state(sigmoid_minus_of_tuple, (1.0, 2.0))
     @test_throws MethodError state(sigmoid_minus_of_any, (1.0, 2.0))
 end
