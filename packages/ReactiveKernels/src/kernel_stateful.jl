@@ -1469,7 +1469,9 @@ end
     name === :object && return _kernel_object_of(O)
     name === :parameters && return getfield(v, :parameters)
     hasfield(P, name) && return getfield(getfield(v, :parameters), name)
-    _KernelObjectValueEndpoint{name}(v)
+    # Both parameters by name: a constructor that takes the second from its
+    # argument works out such a long type at run time.
+    _KernelObjectValueEndpoint{name,KernelObjectValue{O,P}}(v)
 end
 Base.propertynames(v::KernelObjectValue{O}, private::Bool = false) where {O} =
     (fieldnames(typeof(getfield(v, :parameters)))...,
@@ -1488,7 +1490,6 @@ end
 struct _KernelObjectValueEndpoint{E,V}
     value::V
 end
-_KernelObjectValueEndpoint{E}(v::V) where {E,V} = _KernelObjectValueEndpoint{E,V}(v)
 @inline (endpoint::_KernelObjectValueEndpoint{E})(args...) where {E} =
     _kernel_object_value_call(Val(E), getfield(endpoint, :value), args...)
 
