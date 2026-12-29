@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.21
+
+- `cpp_source` translates `sum` and `prod` with `init` over an array,
+  `sum(abs, v; init = 0.0)`, and `prod`, `maximum` and `minimum` over a
+  generator, `maximum(abs(x) for x in v; init = 0.0)`, with or without `init`.
+  `maximum` and `minimum` with `init` also take a tuple or a number. No
+  entries give `init`. Earlier versions stopped with `CppEmissionError`.
+
 ## 0.1.20
 
 - **Fixed, wrong value, without an error:** `cpp_source` of a `plate_cell` or

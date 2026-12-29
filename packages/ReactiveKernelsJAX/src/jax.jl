@@ -588,6 +588,16 @@ function _jax_padded_mask(x::_PyVal, axes::Int = _jax_padded_axes(x))
     end
     join(parts, " & ")
 end
+# A `:chains` cell's row can be a lazy `_RKChainRow` (an elementwise map of one,
+# `sum(abs2, r .- m)`), which `jnp.where` does not take: the padded row `v` in array
+# storage. Any other value is returned as it is.
+function _jax_stored_row(ctx, v::_PyVal)
+    ctx.host === nothing && ctx.mod.layout === :chains &&
+        (_jax_vector_like(v.T) || !_jax_is_array(v.T)) || return v
+    _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+    _jax_bind!(ctx, :row, _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static,
+        v.extent, v.limit, v.padded, v.origin, v.field_extents))
+end
 # The code of `v` as a reduction reads it: a padded array's padding replaced
 # by the reduction's identity `neutral`. An array whose padded axes are not
 # known is read whole, as before they were recorded; `_jax_padded_reduced`
@@ -604,14 +614,7 @@ end
 function _jax_padded_reduced(ctx, f, v::_PyVal, neutral::AbstractString)
     isempty(v.extent) && return v.code
     if _jax_vector_like(v.T) || !_jax_is_array(v.T)
-        # A `:chains` cell's row can be a lazy `_RKChainRow` (an elementwise
-        # map of one, `sum(abs2, r .- m)`), which `jnp.where` does not take:
-        # read it into array storage first.
-        if ctx.host === nothing && ctx.mod.layout === :chains
-            _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-            v = _jax_bind!(ctx, :row, _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static,
-                v.extent, v.limit, v.padded, v.origin, v.field_extents))
-        end
+        v = _jax_stored_row(ctx, v)
         return "jnp.where(" * _jax_mask(v) * ", " * v.code * ", " * neutral * ")"
     end
     _jax_padded_axes(v) == 0 && _jax_error("`", f, "` of a padded `", v.T,
@@ -7772,7 +7775,8 @@ function _jax_call_keywords(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
     _jax_call_positional(ctx, f, args)
 end
 # `sum(x; init)` and `prod(x; init)`: the reduction combined with `init`,
-# which is also the value of an empty `x` (RKPPL's per-group counts).
+# which is also the value of an empty `x` (RKPPL's per-group counts), as it is for
+# `maximum(x; init)` and `minimum(x; init)` (`_jax_init_extremum`).
 # `dims = d` (with these, `maximum`, `minimum`, `any` and `all`) reduces axis `d`
 # and keeps it, of length one, as Julia does.
 const _JAX_AXIS_REDUCTIONS = Dict{Any,String}(sum => "sum", prod => "prod",
@@ -7802,13 +7806,14 @@ function _jax_call_keywords(ctx::_JaxContext,
         return _PyVal(np * _JAX_AXIS_REDUCTIONS[f] * "(" * x.code * ", axis=" *
                       _py_infix("-", [d.code, "1"]) * ", keepdims=True)", _jax_reduced_array_type(f, x.T))
     end
-    f in (sum, prod) && names == [:init] ||
+    f in (sum, prod, maximum, minimum) && names == [:init] ||
         _jax_error("keyword arguments ", join(names, ", "), " to `", f,
                    "` have no JAX translation", _jax_where(ctx))
     # A tuple folds from `init`, so an empty one gives `init` itself.
     length(args) in (1, 2) && _jax_fixed_tuple_type(args[end]) !== nothing &&
         return _jax_tuple_fold(ctx, f, length(args) == 2 ? _jax_function_of(args[1]) : nothing,
                                args[end], last(only(kw)))
+    f in (maximum, minimum) && return _jax_init_extremum(ctx, f, args, last(only(kw)))
     init = last(only(kw))
     entries = _jax_entries_beside_init(ctx, args, init)
     reduced = _jax_call_positional(ctx, f, entries)
@@ -7833,6 +7838,30 @@ function _jax_entries_beside_init(ctx::_JaxContext, args::Vector{_PyVal}, init::
         x = _PyVal(mapped.code, mapped.T, mapped.static, x.extent, "", _jax_padded_axes(x))
     end
     _PyVal[widen && _jax_is_single(x) ? _jax_broadcast(ctx, Float64, [x]) : x]
+end
+# `maximum(x; init)`, `maximum(g, x; init)` and `minimum`'s, as over a generator
+# (`_jax_generator_extremum`). `init` is the value of no entries, so nothing has to prove
+# that there are some, and `g` is mapped over an empty `x` as in `g.(x)`.
+function _jax_init_extremum(ctx::_JaxContext, f, args::Vector{_PyVal}, init::_PyVal)
+    x = last(args)
+    length(args) in (1, 2) && (_jax_is_scalar(x.T) || _jax_is_array(x.T) && !_jax_ragged(x.T)) ||
+        _jax_error("`", f, "` with `init` of a `", x.T, "`", _jax_where(ctx))
+    isempty(x.extent) || (x = _jax_stored_row(ctx, x))
+    if length(args) == 2
+        mapped = _jax_broadcast(ctx, _jax_function_of(args[1]), [x])
+        x = _PyVal(mapped.code, mapped.T, mapped.static, x.extent, "", _jax_padded_axes(x))
+    end
+    E = _jax_eltype(x.T)
+    if isempty(x.extent)
+        result = _jax_generator_extremum(ctx, f, x.code, String[], E, init)
+        # Entries and `init` that JAX knows while tracing, such as sizes, give a value it knows.
+        return ctx.host === nothing ? _jax_typed_result(result.T, _PyVal[x, init], result.code) : result
+    end
+    x = _jax_bind!(ctx, :entries, x)
+    mask = _jax_padded_mask(x)
+    mask === nothing && _jax_error("`", f, "` of a padded `", x.T, "` whose padded axes are not known",
+                                   _jax_where(ctx))
+    _jax_generator_extremum(ctx, f, x.code, [mask], E, init)
 end
 # A padded array reduces over `dims = d` when its padded axes are known, it is
 # stored with its own axes (not an adjoint vector's one) and `d` is an integer
@@ -10303,11 +10332,12 @@ end
 # `sum`/`prod` of such a tuple, `t[; init]` or `g, t[; init]`: each element
 # (or `g` of it) combined in order from `init` with `add_sum`/`mul_prod`, as
 # Julia folds a tuple, so an empty tuple gives `init` itself and small
-# integers widen as Julia's do. The fold follows the tuple's fixed length, as
-# `afoldl` folds a fixed argument list, never a data length; `g = nothing`
-# reads each element itself.
+# integers widen as Julia's do; `maximum`/`minimum` with `init` likewise, with
+# `max`/`min`. The fold follows the tuple's fixed length, as `afoldl` folds a
+# fixed argument list, never a data length; `g = nothing` reads each element
+# itself.
 function _jax_tuple_fold(ctx::_JaxContext, f, g, t::_PyVal, init)
-    op = f === sum ? Base.add_sum : Base.mul_prod
+    op = f === sum ? Base.add_sum : f === prod ? Base.mul_prod : f === maximum ? max : min
     n = fieldcount(_jax_fixed_tuple_type(t))
     # Read a tuple expression's elements from one binding, not one copy each.
     n > 1 && (t = _jax_bind!(ctx, :values, t))

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.18
+
+- `jax_source` translates `maximum` and `minimum` with `init` over an array or
+  a tuple, `maximum(abs, v; init = 0.0)`, as it did over a generator. No
+  entries give `init`, also in a row of a ragged input, and the result has the
+  type Julia gives `init` and the entries together. Earlier versions stopped
+  with "keyword arguments init to `maximum` have no JAX translation".
+
 ## 0.1.17
 
 - Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls
