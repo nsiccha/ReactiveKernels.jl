@@ -33,8 +33,8 @@ end
 Base.@nospecializeinfer function _jax_ragged_atomic(@nospecialize(op), ports, types)
     inner = first(_jax_body(op).recipes).op
     union(Int[typeof(op).parameters[2]...],
-          (ports[i] for i in typeof(inner).parameters[2]
-           if !_jax_lane_scalar_row_type(types[ports[i]])))
+          Int[ports[i] for i in typeof(inner).parameters[2]
+              if !_jax_lane_scalar_row_type(types[ports[i]])])
 end
 
 # A branch with separate arm plans binds their inputs by name. Inspect those
