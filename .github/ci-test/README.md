@@ -20,8 +20,8 @@ on `main`.
 - **read the request** ends within seconds if something is wrong: a commit that GitHub does not have, a file that does not exist or that no runner lists, two
   commits with the same packages, or an unknown key.
 - **compile the packages**, one job for each Julia version, resolves one environment for both commits and compiles it.
-- **the files**, `jobs` for each version. They compile nothing: the lines `COMPILED HERE` say how much they still had to. Each file has a process of its own,
-  four at a time. A file that measures times runs after the others, alone.
+- **the files**, `jobs` for each version. They compile nothing: the lines `COMPILED HERE` say so, and a job that had to carries a warning. Each file has a
+  process of its own, two at a time (`at_once`, at most four). A file that measures times runs after the others, alone.
 
 With `compare = "red"` the other commit runs only the files that failed. A job is green if nothing is left to be read: every file passed, or it failed in the
 same checks with the same printed text on both commits. Look for these lines in its log:

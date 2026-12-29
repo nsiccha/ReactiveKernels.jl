@@ -3,7 +3,7 @@
 #   --fetch takes the commits from GitHub. Without it they have to be in the local repository: so a request can be checked before it is sent.
 import fnmatch, json, os, re, subprocess, sys, tomllib
 HERE = os.path.dirname(os.path.abspath(__file__))
-KEYS = {"commit": "", "compare_with": "", "compare": "red", "julia": ["1.10"], "files": [], "alone": [], "jobs": 1, "at_once": 4, "minutes": 160, "packages": [], "extra": []}
+KEYS = {"commit": "", "compare_with": "", "compare": "red", "julia": ["1.10"], "files": [], "alone": [], "jobs": 1, "at_once": 2, "minutes": 160, "packages": [], "extra": []}
 MEASURES = re.compile(r"@elapsed|@belapsed|@benchmark|@timed|\btime_ns\(\)")
 CORE = "ReactiveKernels"
 
@@ -75,10 +75,6 @@ def declared(commit, path):
     project["compat"] = {k: v for k, v in project.get("compat", {}).items() if not k.startswith("ReactiveKernels")}
     return project
 
-def cache(julia):
-    # The nightly's `lts` jobs measure coverage. Julia 1.10 cannot use in another run what it compiled then.
-    return f"julia-cache;tests;{julia}" if julia in ("1", "pre") else f"julia-cache;ci-test;{julia}"
-
 def read_request(path):
     try: request = tomllib.load(open(path, "rb"))
     except tomllib.TOMLDecodeError as e: raise Refused(f"request.toml cannot be read: {e}")
@@ -143,10 +139,10 @@ def plan(request, fetch=False):
         for k in range(r["jobs"] if files or alone else 0):
             a, b = together[k::r["jobs"]], alone[(k - len(together)) % r["jobs"]::r["jobs"]]
             both = a + b; what = f"{len(both)} files" if len(both) > 1 else both[0]
-            tests.append(dict(name=f"{what}{f', part {k + 1} of ' + str(r['jobs']) if r['jobs'] > 1 else ''}, Julia {julia}", id=f"{julia}-{k + 1}", julia=julia, cache=cache(julia), files=a, alone=b, extra=-1,
+            tests.append(dict(name=f"{what}{f', part {k + 1} of ' + str(r['jobs']) if r['jobs'] > 1 else ''}, Julia {julia}", id=f"{julia}-{k + 1}", julia=julia, files=a, alone=b, extra=-1,
                 new=[f for f in both if main and not runner(main, f)], jax=any("RK_JAX_PYTHON" in texts_of(change, f) or f.startswith("ReactiveKernelsJAX/") for f in both)))
-    tests += [dict(name=f"{e['name']}, Julia {r['julia'][0]}", id=f"extra-{i + 1}", julia=r["julia"][0], cache=cache(r["julia"][0]), files=[], alone=[], extra=i, new=[], jax="ReactiveKernelsJAX" in packages) for i, e in enumerate(r["extra"])]
-    return dict(change=change.sha, main=main.sha if main else "", packages=" ".join(packages), environments=[dict(julia=v, cache=cache(v)) for v in r["julia"]],
+    tests += [dict(name=f"{e['name']}, Julia {r['julia'][0]}", id=f"extra-{i + 1}", julia=r["julia"][0], files=[], alone=[], extra=i, new=[], jax="ReactiveKernelsJAX" in packages) for i, e in enumerate(r["extra"])]
+    return dict(change=change.sha, main=main.sha if main else "", packages=" ".join(packages), environments=[dict(julia=v) for v in r["julia"]],
         tests=[t | dict(at_once=r["at_once"], minutes=r["minutes"]) for t in tests], compare=r["compare"] if main else "")
 
 if __name__ == "__main__":
