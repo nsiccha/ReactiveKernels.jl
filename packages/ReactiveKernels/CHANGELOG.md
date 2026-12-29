@@ -22,6 +22,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.434
+
+- **Fixed, wrong value:** a kernel could return a wrong number, without an error, when a statement
+  wrote an array in place between a value and a later use of that value.
+  With `x = 2 .* q; e = exp.(x); y = x; y[1] = 3`, the kernel read `sum(log.(e))` as `sum(x)`, of the
+  array after the write. For `q = [0.5, -1]` it returned 1.0 where Julia gives -1.0. The same held for a write
+  through `view`, `vec`, `reshape` or `identity`, through an entry of a list or a field, for `x[1] += 2`,
+  for `map!(f, y, x)` and others that write another argument than the first, for a write or an assignment by a
+  function defined in the body, for `(a, b) = (b, a)`, for `x ^= 2` of a number, and for a name that a
+  `let` binds and its body changes. It held as well where a call gave the array itself: `identity.(Ref(x))`,
+  or a `sort` or `vcat` that a package defines so for its own array type. Each now has Julia's value.
+  `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
+  After such a write a form that reads only numbers is still used: with `a = q[1] - 800; e = exp(a); y = f(q);
+  y[1] = 3`, `log(e)` is `a` whatever `f` does. A form that reads an array is not, nor one that reads a number
+  which an `if` statement assigns in its branches, unless the array that is
+  written is surely new, such as `zeros(2)`, or was made later. This can cost a finite number: with
+  `x = 2 .* q; e = exp.(x); y = f(x); y[1] = 3` and an `f` that copies, `log.(e)` was `x` and is `-Inf` now
+  where `exp` gives 0, as in Julia. Whether `f` copies or gives `x` itself back is not known before the run.
+  Update ReactiveKernelsDerivatives too: its next version tells this one of a function that gives numbers.
+  With an older one, a generated gradient that divides by an array of scales can lose the protected division,
+  and a slope can be `NaN` at a scale such as `exp(-800)`.
+  A write by a function without `!` in its name is still not seen: such a function
+  [must not write](../../docs/src/inputs.md) into its arguments.
+
 ## 0.2.433
 
 - **Fixed, wrong value: a division by the exponential of a matrix.** `exp(A)` of a
