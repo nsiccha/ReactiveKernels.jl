@@ -14,7 +14,8 @@
   such an `x` selects one of several methods that a user or a package defines,
   an array whose element type depends on the data, a scan whose steps change the
   type of its carry, and a range whose entries are not `Int`s, such as
-  `Int32(1):Int32(3)`.
+  `Int32(1):Int32(3)`. When checking a call would require enumerating more
+  than 64 combinations of argument types, export stops with a diagnostic.
 - `jax_source` refuses a program in which a type or a function would reach the
   module's text as such a placeholder. The message quotes the line.
 

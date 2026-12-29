@@ -7377,7 +7377,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex, tracked = 0)
     result = _jax_with_call_arguments(ctx, f, positional, ex) do
         if tracked != 0
             _jax_keeps_types(ctx) && (_any_of(_jax_several_types, values) || _any_of(((_, v),) -> _jax_several_types(v), kw)) &&
-                (_jax_check_types(ctx, f, values, kw); length(_jax_result_types(f, values, kw)) == 1 ||
+                (_jax_check_types(ctx, f, values, kw); length(_jax_result_types(ctx, f, values, kw)) == 1 ||
                  _jax_error("what ", _jax_function_text(f), " gives has a type that depends on the data, in a program that compares types",
                             _jax_where(ctx)))
             pair = _jax_traceable_call(ctx, f, values, kw; tracked)
@@ -7854,20 +7854,35 @@ Base.@nospecializeinfer function _jax_check_types(ctx::_JaxContext, @nospecializ
     _any_of(a -> length(_jax_held_types(a)) > 1, values) &&
         _jax_error(_jax_function_text(f), " of a type that depends on the data", _jax_where(ctx))
     _each(a -> _jax_one_entry_type(ctx, a), values)
-    _jax_refuse_methods(ctx, f, _jax_type_choices(args))
-    _any_of(((_, v),) -> _jax_several_types(v), kw) || !_jax_one_method(f, args) || return nothing
+    choices = _jax_type_choices(ctx, args)
+    _jax_refuse_methods(ctx, f, choices)
+    _any_of(((_, v),) -> _jax_several_types(v), kw) || !_jax_one_method(f, choices) || return nothing
     n = length(args)
     _jax_refuse_compared(ctx, f, values) do probe, given
         _jax_untyped_call(probe, f, given[1:n], Pair{Symbol,_PyVal}[k => v for ((k, _), v) in _zip(kw, given[n+1:end])])
     end
 end
-# The types of each argument, for each choice among them.
-_jax_type_choices(args) = Iterators.product((_jax_value_types(a) for a in args)...)
+# Check the probe budget before enumerating methods or building tuple types.
+# Even length(product(...)) overflows for 64 fields with two choices each.
+# One known type costs no extra probes, regardless of the number of fields.
+function _jax_type_combinations(ctx::_JaxContext, choices)
+    remaining = 64
+    factors = Any[]
+    for types in choices
+        isempty(types) && return Iterators.product(())
+        remaining = div(remaining, length(types))
+        iszero(remaining) && _jax_error("a call with more than 64 combinations of data-dependent argument types ",
+                                       "in a program that compares types", _jax_where(ctx))
+        push!(factors, types)
+    end
+    Iterators.product(factors...)
+end
+_jax_type_choices(ctx, args) = _jax_type_combinations(ctx, (_jax_value_types(a) for a in args))
 # Whether each choice selects one method with the same `T`s.
-Base.@nospecializeinfer function _jax_one_method(@nospecialize(f), args::Vector{_PyVal})
+Base.@nospecializeinfer function _jax_one_method(@nospecialize(f), choices)
     f isa Union{_JaxClosure,_JaxLambda} && return true
     f isa Union{Function,Type} || return false
-    found = _unique(_runtime_call(_jax_selected_method, f, ts) for ts in _jax_type_choices(args))
+    found = _unique(_runtime_call(_jax_selected_method, f, ts) for ts in choices)
     length(found) == 1 && only(found) !== nothing
 end
 Base.@nospecializeinfer function _jax_selected_method(@nospecialize(f), types)
@@ -7896,7 +7911,7 @@ end
 # `value`, which the call `f(args...)` gives, with each type that it can have.
 Base.@nospecializeinfer function _jax_typed_result(ctx::_JaxContext, value::_PyVal, @nospecialize(f), args::Vector{_PyVal}, kw = Pair{Symbol,_PyVal}[])
     value.T === Union{} && return value
-    types = _jax_result_types(f, args, kw)
+    types = _jax_result_types(ctx, f, args, kw)
     known = Union{(T for T in _jax_value_types(value) if T isa Type)...}
     _all_of(T -> T !== Union{} && T <: known, types) && return value
     number(T) = T isa Type && T <: Number && isconcretetype(T)
@@ -7906,11 +7921,11 @@ Base.@nospecializeinfer function _jax_typed_result(ctx::_JaxContext, value::_PyV
     _jax_with_origin(value, (; authored_type_alternatives = Tuple(types), previous = value.origin,
                               authored_direct_branch = false))
 end
-Base.@nospecializeinfer function _jax_result_types(@nospecialize(f), args, kw)
+Base.@nospecializeinfer function _jax_result_types(ctx::_JaxContext, @nospecialize(f), args, kw)
     n, names = length(args), Tuple(k for (k, _) in kw)
     given(ts) = isempty(kw) ? _jax_return_type(f, Any[ts...]) :
         _jax_return_type(Core.kwcall, Any[NamedTuple{names,Tuple{ts[n+1:end]...}}, Core.Typeof(f), ts[1:n]...])
-    _unique(T for ts in _jax_type_choices(_PyVal[args; _PyVal[v for (_, v) in kw]]) for T in _jax_union_types(given(ts)))
+    _unique(T for ts in _jax_type_choices(ctx, _PyVal[args; _PyVal[v for (_, v) in kw]]) for T in _jax_union_types(given(ts)))
 end
 _jax_union_types(@nospecialize(T)) = T isa Union ? Base.uniontypes(T) : Any[T]
 # The entries of an array are read in many ways, each of which gives them the type that its own
@@ -12751,7 +12766,7 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     # `f` is called with each field of a tuple, or the tuple comes back here as a vector.
     _any_of(a -> _jax_broadcast_fields(ctx, a) !== nothing, args) &&
         return _jax_broadcast_untyped(ctx, f, args; equal_sizes)
-    _jax_refuse_methods(ctx, f, Iterators.product((map(eltype_or_self, _jax_value_types(a)) for a in args)...))
+    _jax_refuse_methods(ctx, f, _jax_type_combinations(ctx, (map(eltype_or_self, _jax_value_types(a)) for a in args)))
     _jax_refuse_compared(ctx, f, args) do probe, given
         _jax_call(probe, f, _PyVal[a.T isa Type ? _PyVal("x", eltype_or_self(a.T)) : a for a in given])
     end
@@ -13429,17 +13444,17 @@ end
 # comparisons would not be seen.
 Base.@nospecializeinfer function _jax_refuse_compared(translate, ctx::_JaxContext, @nospecialize(f), args)
     _jax_keeps_types(ctx) && _any_of(_jax_several_types, args) || return nothing
-    choices = Iterators.product((_jax_types_to_try(a) for a in args)...)
-    notes = length(choices) > 64 ? Any[nothing] : _unique(_jax_type_notes(translate, ctx, _PyVal[
+    choices = _jax_type_combinations(ctx, (_jax_types_to_try(ctx, a) for a in args))
+    notes = _unique(_jax_type_notes(translate, ctx, _PyVal[
         T === nothing ? a : _PyVal("x", T) for (a, T) in _zip(args, ts)]) for ts in choices)
     length(notes) == 1 && only(notes) !== nothing ||
         _jax_error(_jax_function_text(f), ", which compares types or selects a method by type, of a value whose type depends on the data", _jax_where(ctx))
     nothing
 end
-_jax_types_to_try(v::_PyVal) = !_jax_several_types(v) ? (nothing,) : v.T isa Type ? _unique(Any[v.T; _jax_concrete_types(v)]) : (Any,)
-function _jax_concrete_types(v::_PyVal)
+_jax_types_to_try(ctx, v::_PyVal) = !_jax_several_types(v) ? (nothing,) : v.T isa Type ? _unique(Any[v.T; _jax_concrete_types(ctx, v)]) : (Any,)
+function _jax_concrete_types(ctx::_JaxContext, v::_PyVal)
     v.origin isa _JaxRecordLayout && _jax_is_tuple(v.T) && _jax_authored_has_types(v) || return Any[_jax_isa_types(v)...]
-    choices = Iterators.product((_jax_concrete_types(f) for f in v.origin.fields)...)
+    choices = _jax_type_combinations(ctx, (_jax_concrete_types(ctx, f) for f in v.origin.fields))
     vec(Any[v.T <: NamedTuple ? NamedTuple{fieldnames(v.T),Tuple{ts...}} : Tuple{ts...} for ts in choices])
 end
 function _jax_type_notes(translate, ctx::_JaxContext, values)
@@ -18226,11 +18241,17 @@ end
 
 # A type or a function is a placeholder such as `<type>` in the text of a value
 # (`_jax_without_python`). A call that writes one makes a module Python cannot
-# read, so the line is refused. Python's own `<` stands between spaces.
-const _PY_QUOTED = r"#[^\n]*|\"\"\"(?s:.*?)\"\"\"|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'"
+# read, so the line is refused. Check where an operand begins. An extension
+# can also write a comparison or shift with no spaces, e.g. x<y or x<<bits.
+const _PY_QUOTED = r"#[^\n]*|\"\"\"(?s:.*?)\"\"\"|'''(?s:.*?)'''|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'"
+const _PY_PLACEHOLDER = r"""(?x)
+    (?: ^ | [(\[{:;,=+\-*/@%&|^~!] | [<>]\s |
+        \b(?:return|yield|raise|assert|if|elif|while|else|is|not|and|or|in|from)\b )
+    \s* <[A-Za-z_]
+    """
 function _jax_check_placeholders(block::AbstractString)
     for line in eachsplit(replace(block, _PY_QUOTED => "\"\""), '\n')
-        occursin(r"<[A-Za-z_]", line) &&
+        occursin(_PY_PLACEHOLDER, line) &&
             _jax_error("a type or function that is known only while the program is translated was ",
                        "used as a value of the program, in `", strip(line), "`")
     end

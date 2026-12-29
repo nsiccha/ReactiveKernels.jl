@@ -433,6 +433,16 @@ end
     # float, can be a `Float64` or not: either answer would be wrong for some input.
     branches = ReactiveKernelsJAX.Operand("x", Float64, false, "", "", 0,
         (; authored_type_alternatives = (Int64, Float64), previous = nothing, authored_direct_branch = true))
+    # Bound the combinations before expanding a call or the fields of a tuple.
+    @test length(ReactiveKernelsJAX._jax_type_choices(ctx, fill(branches, 6))) == 64
+    @test length(ReactiveKernelsJAX._jax_type_choices(ctx, fill(operand(Float64), 65))) == 1
+    for n in (7, 64)
+        fields = fill(branches, n)
+        record = ReactiveKernelsJAX.Operand("t", NTuple{n,Float64}, false, "", "", 0,
+            ReactiveKernelsJAX._JaxRecordLayout(fields, "", 0))
+        @test_throws "more than 64 combinations" ReactiveKernelsJAX._jax_check_types(narrow, +, fields, [])
+        @test_throws "more than 64 combinations" ReactiveKernelsJAX._jax_concrete_types(narrow, record)
+    end
     for x in (operand(Real), branches), f in (===, !==)
         @test_throws JAXEmissionError ReactiveKernelsJAX.call(ctx, f, [typeof_(x), type(Float64)])
     end
@@ -618,9 +628,13 @@ end
     check = ReactiveKernelsJAX._jax_check_placeholders
     @test_throws "`if (<type> is x):`" check("def f(x):\n    if (<type> is x):\n        return x")
     @test_throws JAXEmissionError check("    return g(<function abs>)")
+    for line in ("x = <type Float64>", "return <type>", "f(x,<lambda>)", "x < <type>", "x is <type>")
+        @test_throws JAXEmissionError check(line)
+    end
     # A helper of the module is read as well.
     @test_throws "`return x is <type>`" jax_source(JAXPlaceholder.kernel; have = (:c,), want = :r)
-    for line in ("x < y", "(x<<2)", "x <= y", "f(\"<type>\")", "f('<a>')", "# Julia's <type>",
+    for line in ("x < y", "(x<<2)", "x <= y", "x<y", "x<<bits", "x <y> z", "return xs[i]<limit",
+                 "'''it's a <type>'''", "f(\"<type>\")", "f('<a>')", "# Julia's <type>",
                  "\"\"\"A <type>\nof \"x\" <b>.\"\"\"", "f(\"a \\\" <b\")", "# it's\nf('<a>')")
         @test check(line) === nothing
     end
