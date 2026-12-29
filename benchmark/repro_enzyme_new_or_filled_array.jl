@@ -77,14 +77,23 @@ function row(f, stored, n)
     GC.gc()   # Can end the process if the call damaged memory. That it passes shows nothing.
 end
 
+# What this process loaded: Enzyme's commit where it is a checkout, and the native library.
+function loaded(k)
+    at = pkgdir(Enzyme)
+    commit = ispath(joinpath(at, ".git")) ? readchomp(`git -C $at rev-parse HEAD`) : "no checkout"
+    library = isdefined(Enzyme, :dogfood_libenzyme) ? Enzyme.dogfood_libenzyme() : Enzyme.Compiler.Enzyme_jll.libEnzyme_path
+    println("row $k: Julia ", VERSION, ", Enzyme ", pkgversion(Enzyme), ", ", commit, ", ", library,
+            ", check-bounds ", Base.JLOptions().check_bounds)
+end
+
 const ROWS = [[(f, sizes...) for f in (one_step, two_steps) for sizes in ((3, 3), (3, 5), (5, 3), (0, 3))];
               [(scaled, sizes...) for sizes in ((2, 2), (2, 3), (3, 2))]; (plain_scaled, 0, 3)]
 if isempty(ARGS)
-    println("Julia ", VERSION, ", Enzyme ", pkgversion(Enzyme), " at ", pkgdir(Enzyme))
     for k in eachindex(ROWS)
         run = Base.run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $(@__FILE__) $k`))
         success(run) || println("row $k ended its process: ", run)
     end
 else
+    loaded(only(ARGS))
     row(ROWS[parse(Int, only(ARGS))]...)
 end
