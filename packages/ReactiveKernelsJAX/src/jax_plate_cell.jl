@@ -76,7 +76,8 @@ end
 function _jax_cell_position(ctx, shape, row)
     n = isempty(shape) ? "1" : join(shape, " * ")
     i = _py_atom(row.code)
-    valid = _PyVal("(($i >= 1) & ($i <= $n))", Bool)
+    at = _py_atom(_jax_tested_index(ctx, row).code)
+    valid = _PyVal("(($at >= 1) & ($at <= $n))", Bool)
     _jax_masked_check(ctx, valid, repr("BoundsError: position outside plate"))
     length(shape) == 1 && return [_jax_integer_interval(row, "1", only(shape))]
     coords = _PyVal[]

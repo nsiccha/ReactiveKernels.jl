@@ -1,12 +1,33 @@
 # Changelog
 
-## 0.1.14
+## 0.1.15
 
 - A Julia process that calls `jax_source` for many kernels now compiles the
   printer once. Before, every further kernel compiled much of it again, which
   took 0.6 to 0.8 s for a kernel of one operation and now takes a few hundredths
   of a second. The first call still compiles the printer. The modules it
   writes are unchanged.
+
+## 0.1.14
+
+- **Fixed:** re-export modules that compute with an integer input narrower than
+  `Int64`, or with a `UInt64`. Beside a literal, a size or an integer of another
+  type, such an input now has the value and the type that Julia gives. `1 - n` of
+  the `UInt8` 200 was 57 instead of -199, and `n + 1` and `2 * n` of an `Int32`
+  wrapped, all without an error. The fix covers arithmetic, bit operations,
+  comparisons, `min`, `max`, `ifelse`, `div`, `rem`, `mod` and powers, also over
+  arrays, dot and matrix products, `sum(x; init)`, `n in (3, 300)`, the arms of a
+  branch, and vectors and matrices joined of such integers (`[n, 300]`,
+  `vcat(x, 300)`). Where Julia throws an `InexactError`, as `vcat` of a `UInt8` and
+  a negative `Int8` does, so does the module.
+- **Fixed:** `cumsum` of a vector of integers narrower than 64 bits adds them as
+  `Int` or `UInt`, as in Julia, where it wrapped.
+- **Fixed:** `n / 2`, `log(n)` and `sqrt(n)` of an integer input of 32 bits or
+  fewer are computed in `Float64`, as in Julia. JAX computed them in `Float32`.
+- **Fixed:** an index of 8 or 16 bits into an array longer than its type can count
+  no longer fails its bounds check, and `for i in 1:n` runs all its rounds where
+  `n` is the largest value of its type. `for i in n:-1:1` accepts an unsigned `n`
+  of 32 bits or fewer.
 
 ## 0.1.13
 

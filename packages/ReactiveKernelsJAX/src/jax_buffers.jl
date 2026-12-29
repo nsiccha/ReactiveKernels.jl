@@ -70,7 +70,8 @@ function _jax_slot_position(ctx, x, indices; checked=true)
     end
     keeps == 0 && i !== nothing || _jax_error("slicing a reference-element buffer", _jax_where(ctx))
     n = isempty(x.extent) ? _jax_slot_mask(x) * ".shape[0]" : x.extent
-    valid = "((" * i.code * " >= 1) & (" * i.code * " <= " * n * "))"
+    at = _jax_tested_index(ctx, i).code
+    valid = "((" * at * " >= 1) & (" * at * " <= " * n * "))"
     checked && _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool),
         _PyVal(repr("BoundsError: nested-vector index out of bounds"), BoundsError)])
     part, valid

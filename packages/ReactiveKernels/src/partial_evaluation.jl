@@ -299,14 +299,21 @@ function _partial_constants(resolve, p::Plan, prefix_owned::Set{ValueId},
     # arguments cross the boundary as the residual's own reads do.
     have_ids = Set(canon_id(g, v.id) for v in p.have)
     reads = _SelectionReads(g, residual, p.want)
-    for c in p.checks
+    # The plan of the residual selects the checks of its calls among the graph's
+    # (`_plan_checks`). The one check that runs for a call with several results
+    # may stand at a result that the prefix computes, while the residual computes
+    # another one and checks the call there. So every call check that the residual
+    # may select gets its arguments, but one that the declarations prove.
+    calls = InputCheck[c for c in g.checks if c.f isa _AuthoredCallCheck &&
+        _check_reads(g, c, have_ids, reads) && !_call_check_proven(g, InputCheck[c], 1, Dict(), (true,))]
+    for c in Iterators.flatten((Iterators.filter(c -> !(c.f isa _AuthoredCallCheck), p.checks), calls))
         # Explicit boundary types are checked by the prefix (or by the
         # binding API), and remaining HAVE values are checked by the residual
         # itself. Rechecking a frozen input must not retain it solely for its
         # type, especially on a staged reverse tape. Invocation guards and
         # shape checks may still need values across this boundary.
         c.f isa _AuthoredInputCheck && continue
-        _check_reads(g, c, have_ids, reads) || continue
+        c.f isa _AuthoredCallCheck || _check_reads(g, c, have_ids, reads) || continue
         for a in c.args
             a isa Value && consider(a)
         end
@@ -3449,7 +3456,7 @@ Base.@nospecializeinfer function _partial_speculative_failures(p::Plan, b::_Part
         reverse!(strict)
         values = try
             _partial_prefix_values(operands,
-                _prepare_plan(_partial_subplan(p, b.bound, operands, strict))(data...))
+                _prepare_plan(_partial_bound_plan(p, b, operands, strict))(data...))
         catch err
             err isa InterruptException && rethrow()
             return nothing
@@ -3501,6 +3508,35 @@ function _partial_alias_representatives(p::Plan, bound::Set{ValueId})
     Plan(g,p.have,p.want,map(replace,p.recipes),producer,p.cost,map(replace,p.candidates))
 end
 
+# A call whose results are all computed from bound inputs, while one of its
+# arguments is given later, is checked with that argument: neither half of the
+# plan alone holds every argument of its check. Its results stay in the prefix.
+# The `identity` that marks the call (`checked_call`, `_kernel_add!`) stands in
+# the residual as well, whose plan then selects the check.
+function _partial_call_marks!(p::Plan, prefix::Vector{Recipe}, residual::Vector{Recipe},
+                              prefix_owned::Set{ValueId})
+    g = p.graph
+    have_ids = Set(canon_id(g, v.id) for v in p.have)
+    alternatives = _authored_call_alternatives(g)
+    for c in p.checks
+        c.f isa _AuthoredCallCheck || continue
+        mark = canon_id(g, c.input)
+        mark in prefix_owned || continue
+        all(a -> !(a isa Value) || canon_id(g, a.id) in prefix_owned, c.args) && continue
+        reads = _SelectionReads(g, residual, p.want)
+        running = InputCheck[d for d in g.checks
+            if d.f isa _AuthoredCallCheck && _check_reads(g, d, have_ids, reads, alternatives)]
+        c in running && continue
+        push!(running, c)
+        _call_check_proven(g, running, length(running), _call_check_bodies(g, running),
+                           fill(true, length(running))) && continue
+        at = findfirst(r -> r.op === identity && canon_id(g, only(r.outputs).id) == mark, prefix)
+        at === nothing && continue
+        pushfirst!(residual, prefix[at])
+        delete!(prefix_owned, mark)
+    end
+end
+
 function _partial_boundary(p::Plan, bound_values::Vector{Value})
     g = p.graph
     have_ids = Set(canon_id(g, v.id) for v in p.have)
@@ -3515,6 +3551,7 @@ function _partial_boundary(p::Plan, bound_values::Vector{Value})
     end
     remaining = Value[v for v in p.have if !(canon_id(g, v.id) in bound_ids)]
     prefix, residual, prefix_owned = _partial_split(p, bound_ids)
+    _partial_call_marks!(p, prefix, residual, prefix_owned)
     constants = _partial_constants(p, prefix_owned, residual)
     kept = _shared_kept_values(p)
     one_object = Set{ValueId}()
@@ -3541,7 +3578,31 @@ end
 
 # The prefix plan: bound ports in, hoisted constants out.
 _partial_prefix_plan(p::Plan, b::_PartialBoundary) =
-    _partial_subplan(p, b.bound, b.constants, b.prefix)
+    _partial_bound_plan(p, b, b.constants, b.prefix)
+
+# The plan of `recipes`, some of the prefix's. The check of a call that is also
+# given a live argument runs in the residual. What the call computes from bound
+# arguments alone is computed here, so these are checked here, before it.
+function _partial_bound_plan(p::Plan, b::_PartialBoundary, want::Vector{Value}, recipes::Vector{Recipe})
+    plan = _partial_subplan(p, b.bound, want, recipes)
+    g = p.graph
+    bound_ids = Set(canon_id(g, v.id) for v in b.bound)
+    made(v) = haskey(plan.producer, canon_id(g, v.id))
+    checks = copy(plan.checks)
+    for c in p.checks
+        types = _call_check_types(c)
+        (types === nothing || c in plan.checks || !any(made, c.f.body)) && continue
+        given = Int[k for (k, a) in enumerate(c.args) if a isa Value &&
+            (canon_id(g, a.id) in bound_ids || made(a)) && !_kernel_source_proves(g, a, types[k])]
+        isempty(given) && continue
+        names = typeof(c.f).parameters[2]
+        f = _AuthoredCallCheck{Core.apply_type(Tuple, types[given]...), Tuple(names[k] for k in given)}(c.f.body)
+        push!(checks, InputCheck(c.input, f, Tuple(c.args[k] for k in given)))
+    end
+    length(checks) == length(plan.checks) && return plan
+    Plan(g, plan.have, plan.want, _authored_call_order(g, plan.recipes, checks, plan.producer),
+         plan.producer, plan.cost, plan.candidates, checks)
+end
 
 # Prepare and run the prefix once for one binding's values; `()` when nothing
 # the residual reads is bind-time.
@@ -3715,16 +3776,21 @@ end
 # constants. Whole-plate folds still specialize per binding on the cached plan
 # and prefix. Every other
 # binding shares the template of its plate classes
-# (`_partial_plate_classes`) and rewrites, whatever its values' element types
-# or array extents. A plate lowers differently for a scalar, vector, rank-N or
-# tuple bound argument, so each class has its own template; a residual whose
+# (`_partial_plate_classes`), its constants' types and rewrites, whatever its
+# array extents. Preparation decides many things from the type of a constant:
+# whether a call's argument check can fail, which arm a branch takes, whether a
+# plate's declared output converts its cells, how a weighted sum adds. A program
+# for data of one type may be wrong for another, so each has its own. A plate
+# lowers differently for a scalar, vector, rank-N or tuple bound argument, so
+# each class has its own template; a residual whose
 # plates read no bound argument has the one template of the empty class
 # tuple. The pass declines cheaply, before any evaluation, when a plate has
 # nothing bound to specialize. A residual without authored plates skips the
-# pass and shares the template outright. Nothing is kept per binding value, element type or
-# extent (snag inline-plate-reb-7387f072: keying templates on bound array
-# sizes re-lowered the ShinyRK simulation graph at every new schedule length
-# and kept one template per length).
+# pass and shares the template of its types. Nothing is kept per binding value or
+# extent of an array (snag inline-plate-reb-7387f072: keying templates on bound
+# array sizes re-lowered the ShinyRK simulation graph at every new schedule
+# length and kept one template per length). An extent that is part of a type, as
+# a tuple's, counts with the type.
 #
 # Nothing here is on a kernel's call path, and the kernel types involved are
 # as varied as the graphs prepared, so an entry and a template are untyped
@@ -3895,35 +3961,11 @@ struct _NonallocTemplate
     signature::Type         # the exemplar call signature (`Nothing` without exemplars)
 end
 
-# A cell can recover the body of a helper supplied by a bound input, even
-# inside a source outlined during lowering. Record its possible dependencies
-# before outlining. An intermediate argument's type can depend on its inputs.
-function _partial_cell_slots(g::Graph, b::_PartialBoundary)
-    any(r -> r.op isa _AuthoredPlateCellOp, b.residual) || return Int[]
-    needed = Set{ValueId}()
-    for r in Iterators.reverse(b.residual)
-        r.op isa _AuthoredPlateCellOp ||
-            any(v -> canon_id(g, v.id) in needed, r.outputs) || continue
-        for v in r.inputs
-            push!(needed, canon_id(g, v.id))
-        end
-    end
-    [j for (j, v) in enumerate(b.constants) if canon_id(g, v.id) in needed]
-end
-
-# Only a singleton function can supply a bound helper body. Its method and
-# the row proof (including the iterator's traversal order) depend on types.
-function _bound_cell_signature(slots::Vector{Int}, @nospecialize(hoisted))
-    for j in slots
-        _singleton_callable(typeof(hoisted[j])) === nothing && continue
-        types = Vector{Any}(undef, length(slots))
-        for (i, slot) in enumerate(slots)
-            types[i] = typeof(hoisted[slot])
-        end
-        return Tuple(types)
-    end
-    ()
-end
+# The types of the values that the inner-plate pass put into a binding's plan, such as
+# its cached columns (`_bound_residual`). With the types of the hoisted values they are
+# those of every constant the program reads.
+Base.@nospecializeinfer _added_types(@nospecialize(plan)) = plan === nothing ? () :
+    Tuple(Any[typeof(r.op.value) for r in (plan::Plan).recipes if r.op isa _BoundConstant])
 
 struct _BoundEntry
     plan::Plan
@@ -3931,17 +3973,17 @@ struct _BoundEntry
     prefix::Any          # prepared prefix kernel, or `nothing` without constants
     plates::Bool         # residual authored plates: the inner-plate pass runs per binding
     index_run_slots::Vector{Int} # finite flat/grouped policy constants
-    cell_slots::Vector{Int}      # constants feeding selected cells
     # Per plate-class tuple, the residual recipe tail after value-independent
     # plate-chain fusion. No binding's constant recipes or values are retained.
     fused::Dict{_ShapeKey,Vector{Recipe}}
-    # Per (plate classes, index-run schedule classes, cell signature, plate-rewrite
+    # Per (plate classes, constants' types, index-run schedule classes, plate-rewrite
     # signature): a `_BoundTemplate`; the kernel itself when it has no
     # constant slots; or `nothing` (a residual whose read constants do not
     # fill exactly their own operation-table slots: the per-binding path). An
     # absent key is unbuilt.
     templates::Dict{_ShapeKey,Any}
-    # Per plate-class tuple, the inner-plate pass's plate rewrites.
+    # Per plate-class tuple and types of the hoisted values, the inner-plate pass's
+    # plate rewrites.
     rewrites::Dict{_ShapeKey,_PlateRewrites}
     # The refusal key of each speculative arm node in the prefix, by recipe id
     # (`_partial_speculate_bound`).
@@ -3977,7 +4019,6 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     plates = any(r -> r.op isa Union{_AuthoredPlateOp,_AuthoredPlateCellOp} ||
                       _grouped_sum_choice(r), boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
-                _partial_cell_slots(p.graph, boundary),
                 Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
                 Dict{_ShapeKey,_PlateRewrites}(), speculative,
                 Dict{_ShapeKey,_BoundVectorizations}(), Set{Any}(), _PrefixPrograms())
@@ -4011,7 +4052,9 @@ function _bound_residual(entry::_BoundEntry, cache,
     b = entry.boundary
     residual = _partial_residual_plan(entry.plan, b, hoisted,
                                       _bound_fused_residual(entry, cache, classes))
-    rewrites = lock(() -> get!(_PlateRewrites, entry.rewrites, _ShapeKey(classes)), cache.lock)
+    # Made outside the lock: a closure over `hoisted` would compile once per width.
+    rewrite_key = _ShapeKey((classes, typeof(hoisted)))
+    rewrites = @lock cache.lock get!(_PlateRewrites, entry.rewrites, rewrite_key)
     specialized, signature = _partial_inner_plates(residual,
         _partial_known_values(entry.plan, b, hoisted), rewrites, b.one_object, context)
     residual, specialized, signature
@@ -4032,12 +4075,15 @@ _bound_residual_plan(entry::_BoundEntry, ::Nothing, @nospecialize(hoisted)) =
 # (`_drop_unread_plate_operands!`), such as a bound vector whose entries the
 # inner-plate pass cached per cell. Such a constant has no slot to rebind, and
 # the template key, which fixes the plan up to its constants, drops it for
-# every binding. `nothing` when the constants table still holds an unread
-# constant's value, which rebinding could not replace.
-function _read_bound_constants(@nospecialize(kernel::PreparedKernel),
+# every binding. `nothing` when rebinding could not replace all that `table` holds
+# of this binding's data: an unread constant's value, or one that a lowering step
+# derived from the data (`_derives_constant`).
+_read_bound_constants(@nospecialize(kernel::PreparedKernel), constants::Vector{Recipe}) =
+    _read_bound_constants(getfield(kernel, :lowered_recipes), getfield(kernel, :constants),
+                          constants)
+function _read_bound_constants(@nospecialize(recipes::Tuple), @nospecialize(table::Tuple),
                                constants::Vector{Recipe})
-    recipes = getfield(kernel, :lowered_recipes)
-    table = getfield(kernel, :constants)
+    _derives_constant(recipes, constants) && return nothing
     read = Int[]
     for (j, c) in enumerate(constants)
         if _any_of(x -> x === c, recipes)
@@ -4049,6 +4095,21 @@ function _read_bound_constants(@nospecialize(kernel::PreparedKernel),
     end
     read
 end
+
+# Whether a program holds a constant that is not one of its plan's `constants`. A
+# lowering step can derive one from bound data, as `_cell_sparse_products` does with
+# the stored rows of a bound sparse factor. It has no slot that a later binding fills,
+# so that binding would compute with the data of the first. Two constants are the same
+# for all data: an index or a dimension written in the kernel, which is its recipe's
+# source, and the one-row axis of a cell (`_cell_scalar_plates`).
+_derives_constant(@nospecialize(recipes::Tuple), constants::Vector{Recipe}) =
+    _any_of(recipes) do r
+        r.op isa _BoundConstant || return false
+        value = r.op.value
+        value isa Int && value === r.source && return false
+        value === 1:1 && r.source === nothing && return false
+        !_any_of(c -> c === r, constants)
+    end
 
 # A template key whose bindings take the non-allocating program, chosen by a
 # selecting caller (`_NonallocatingSelection`) before its ordinary program was
@@ -4187,15 +4248,8 @@ end
 function _nonalloc_template(@nospecialize(kernel::NonAllocatingKernel),
                             @nospecialize(recipes::Tuple), constants::Vector{Recipe})
     table = getfield(kernel, :constants)
-    read = Int[]
-    for (j, c) in enumerate(constants)
-        if any(x -> x === c, recipes)
-            push!(read, j)
-        else
-            value = c.op.value
-            any(x -> x === value, table) && return nothing
-        end
-    end
+    read = _read_bound_constants(recipes, table, constants)
+    read === nothing && return nothing
     used = constants[read]
     lowered = _rebind_table(recipes, used)
     lowered === nothing && return nothing
