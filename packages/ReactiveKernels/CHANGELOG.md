@@ -30,12 +30,10 @@ are recorded in the git history only.
   without a copy, and the next call of the function wrote over it: wrong numbers from the second cell
   or step on, or at every call with bound data, without an error. The same holds for a call in one arm
   of a branch, and for a function that is passed to another one, as in `map(f, (w,))` and `w |> f`,
-  also where it is no `Function` but an object that can be called, as such a program is.
+  also where it is no `Function` but an object that can be called, as such a program is, and where
+  the kernel is given it as an input or makes it.
   The kept array is now a copy, made once and not in every pass, and `prepare_nonallocating` reuses it.
   Nothing changes for a kernel that calls Julia's own functions alone.
-  Not repaired: such a function that is passed to another one from an input or a value of the kernel
-  without a declared type, as in `map(g, (w,))` with a plain input `g`. There the numbers are still
-  wrong. Declare its type (`g::Function`), or give it a copy to return.
 - With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
   a block of several lines, as `cholesky(Symmetric(S))` in `for _ in 1:n … end`, and in a method
   (`KernelSpec(procedure)`), also in a kernel or function that a step calls. It was computed again in

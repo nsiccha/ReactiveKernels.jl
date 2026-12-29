@@ -963,7 +963,13 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
         statement isa LineNumberNode && continue
         if moved !== nothing && statement isa Expr && statement.head === :(=) &&
                 statement.args[1] isa Symbol && _symbol_in(statement.args[1], moved)
-            keep = kept !== nothing && _symbol_in(statement.args[1], kept)
+            keep = kept === nothing ? false : _symbol_get(kept, statement.args[1], false)
+            if keep isa Vector{Any}
+                # An operand that the statement no longer spells is not asked: it gets the copy.
+                read = _kernel_collect_symbols!(Set{Symbol}(), statement.args[2])
+                keep = _all_of(a -> _symbol_in(a, read), keep) ?
+                    Any[_rewrite_embedded(a, names, op_offset) for a in keep] : true
+            end
             append!(prefix, _kept_statements(_rewrite_embedded(statement, names, op_offset), keep))
         else
             push!(statements, _rewrite_embedded(statement, names, op_offset))
@@ -1264,15 +1270,17 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
 end
 
 # Of the locals `moved` ahead of a scan, those whose value the steps' own calls may write
-# over (`_reuses_storage`).
+# over (`_reused_recipes`), with `true` or the names of the operands that decide it.
 function _scan_kept_locals(op::_AuthoredScanOp, moved)
-    isempty(moved) && return moved
+    isempty(moved) && return nothing
     sp = op.kernel.plan
     names = _varnames(sp)
-    kept = Set{Symbol}()
-    for i in _reused_recipes(sp)
-        name = names[canon_id(sp.graph, only(sp.recipes[i].outputs).id)]
-        _symbol_in(name, moved) && push!(kept, name)
+    kept = Dict{Symbol,Union{Bool,Vector{Any}}}()
+    for (i, form) in _reused_recipes(sp)
+        r = sp.recipes[i]
+        name = names[canon_id(sp.graph, only(r.outputs).id)]
+        _symbol_in(name, moved) || continue
+        kept[name] = form isa Bool ? form : Any[names[canon_id(sp.graph, r.inputs[k].id)] for k in form]
     end
     kept
 end
@@ -4872,8 +4880,8 @@ function _native_plate_inline_arm(entry, by_name, declarations)
             push!(invariant, output)
             T = _assigned_type(q, outval)
             push!(declarations, Expr(:local, T === Any ? local_name : Expr(:(::), local_name, T)))
-            # Later cells read it after other calls (`_reuses_storage`).
-            append!(once.args, _kept_statements(Expr(:(=), local_name, call), _reuses_storage(q)))
+            # Later cells read it after other calls (`_kept_form`).
+            append!(once.args, _kept_statements(Expr(:(=), local_name, call), _kept_form(q, args)))
         else
             q.op isa _BoundConstant ||
                 _declare_typed_output!(cell, outval, local_name, cell_declared)
@@ -7119,13 +7127,14 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     end
     cells || append!(body.args, share_tables)
     # What the plate computes once for several cells, a later cell reads after other
-    # calls: it is kept as a copy where one of those may write over it (`_reuses_storage`).
+    # calls: it is kept as a copy where one of those may write over it (`_kept_form`).
     reused = _reused_recipes(inner)
     function lower_kept!(block, recipe_index, args, out, operation, looped)
         written = length(block.args)
         lower_recipe!(block, recipe_index, args, out, operation, looped)
-        recipe_index in reused && length(block.args) > written &&
-            append!(block.args, _kept_statements(pop!(block.args), true, out))
+        form = get(reused, recipe_index, false)
+        form !== false && length(block.args) > written && append!(block.args, _kept_statements(
+            pop!(block.args), form isa Bool ? form : Any[args[i] for i in form], out))
         block
     end
     function lower_recipe!(block, recipe_index, args, out, operation, looped)

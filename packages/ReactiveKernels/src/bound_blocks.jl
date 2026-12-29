@@ -90,6 +90,14 @@ function _calls_others(x::_BlockParts, ex)
     read = _kernel_collect_symbols!(Set{Symbol}(), ex)
     _any_of(k -> x.names[k] in read && _brings_function(x.recipe.inputs[k]), eachindex(x.recipe.inputs))
 end
+# The names of unknown type that `ex` hands to a function of Julia (`_asked_inputs`).
+function _asked_names(x::_BlockParts, ex)
+    given = _handed_on!(Set{Symbol}(), ex)
+    isempty(given) && return Symbol[]
+    n = length(x.recipe.inputs)
+    Symbol[x.names[k] for k in eachindex(x.names)
+        if x.names[k] in given && (k > n || valtype(x.recipe.inputs[k]) === Any)]
+end
 function _calls_others(mod::Module, captures, ex)
     ex isa Expr || return _is_other_function(_source_value(mod, captures, ex))
     ex.head in (:quote, :inert) && return false
@@ -108,8 +116,9 @@ _source_value(mod::Module, captures, ex) =
     ex isa Symbol && haskey(captures, ex) ? getfield(captures, ex) :
     ex isa Union{Symbol,Expr,GlobalRef,QuoteNode} ? _named_callee(mod, ex) : ex
 _is_other_function(@nospecialize(f)) = _may_call_others(Core.Typeof(f))
-# Whether the value `v` may be such a function or hold one. A value of unknown type is not
-# asked: that is every one that a kernel makes without a declared type.
+# Whether the value `v` may be such a function or hold one. A value of unknown type does not
+# count here: that is every one that a kernel makes without a declared type, and every input of
+# a cell. For those the program asks (`_asked_inputs`).
 _brings_function(v::Value) = (T = valtype(v); T !== Any && _may_call_others(T))
 # Any object can be a function: a program without allocations is a struct, and so may be the
 # function of a package. Numbers, text, names, arrays of those and what Julia's own types
@@ -159,7 +168,9 @@ function _new_part!(x::_BlockParts, source)
     read = _kernel_collect_symbols!(Set{Symbol}(), source)
     inputs = Int[i for i in eachindex(x.names) if x.names[i] in read]
     captures = NamedTuple{_tuple(n for n in keys(x.captures) if (n::Symbol) in read)}(x.captures)
-    body = _calls_others(x, source) ? Expr(:call, GlobalRef(@__MODULE__, :_kept_value), source) : source
+    asked = _asked_names(x, source)
+    body = _calls_others(x, source) ? Expr(:call, GlobalRef(@__MODULE__, :_kept_value), source) :
+        isempty(asked) ? source : Expr(:call, GlobalRef(@__MODULE__, :_owned_copy_beside), source, asked...)
     op = _partial_source_op(kernel_sourceop_token(x.recipe.op), Symbol(:_block, length(x.nodes) + 1),
         x.names[inputs], body, x.mod; captures)::_KernelSourceOp
     push!(x.nodes, (; inputs, native = getfield(op, :f), source = body, key, guards = ()))

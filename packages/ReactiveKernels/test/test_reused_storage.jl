@@ -91,12 +91,49 @@ const DOUBLING, COMPOSED = Doubling(), PROGRAM ∘ identity
         Tuple{Int,typeof(buffered)}, @NamedTuple{f::typeof(buffered)}, Vector{Function}, Function, Union{Nothing,Doubling}))
     @test !any(others, (V, Int, String, Symbol, Nothing, typeof(sum), typeof(sqrt ∘ abs), Matrix{Bool}, UnitRange{Int},
         Tuple{Int,V}, @NamedTuple{a::V, b::Tuple{Int,String}}, Vector{V}, Type{Int}, Union{Nothing,V}, Dict{Symbol,V}))
+    @test !ReactiveKernels._brings_functions(W, 1, sum, (W, 2.0)) && ReactiveKernels._brings_functions(W, buffered)
+    @test ReactiveKernels._owned_copy_beside(W, 1.0, abs) === W
+    @test ReactiveKernels._owned_copy_beside(W, 1.0, buffered) == W !== ReactiveKernels._owned_copy_beside(W, 1.0, buffered)
     want = [share(fresh(Q .* i .+ fresh(W))) for i in 1:3]
     for prepared in (prepare, prepare_nonallocating)
         @test agrees(prepared(rs_object)(Q, W, 3), want)
         @test agrees(prepared(rs_named)(Q, W, 3), want)
         @test agrees(prepared(rs_given)(Q, W, 3, (; f = buffered)), want)
     end
+end
+
+# The function is an input of the kernel, or made in it. Inside a cell or step no type of it is known.
+@kernel rs_in(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; a = map(g, (w,))[1]; b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_direct(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; a = g(w); b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_piped(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; a = w |> g; b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_declared(q::V, w::V, n::Int, g::Function) = begin y = plate(1:n) do i; a = map(g, (w,))[1]; b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_both(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; a = w |> g; b = (q .* i .+ a) |> g; b[1] / sum(b); end end
+@kernel rs_in_lazy(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; s = Iterators.map(g, (w,)); a = first(s); b = g(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_arm(q::V, w::V, n::Int, g) = begin y = plate(1:n) do i; i > 0 ? (a = w |> g; b = g(q .* i .+ a); b[1] / sum(b)) : 0.0; end end
+@kernel rs_in_made(q::V, w::V, n::Int, g) = begin h = g ∘ identity; y = plate(1:n) do i; a = map(h, (w,))[1]; b = h(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_in_scan(q::V, w::V, n::Int, g) = begin y = scan(1:n; init = q) do r, i; a = map(g, (w,))[1]; b = g(r .+ a); c = b ./ sum(b); (c, c[1]); end end
+@testset "a function given to the kernel: $name" for (name, kernel) in pairs((; rs_in, rs_in_direct, rs_in_piped, rs_in_declared,
+        rs_in_both, rs_in_lazy, rs_in_arm, rs_in_made, rs_in_scan))
+    julia(q, w, n) = kernel === rs_in_scan ? scanned(q, w, n, (r, i, o) -> r[1]) : [share(fresh(q .* i .+ fresh(w))) for i in 1:n]
+    for prepared in (prepare, prepare_nonallocating), g in (buffered, fresh, PROGRAM)
+        g === PROGRAM && kernel === rs_in_declared && continue
+        free, data, both = prepared(kernel), prepared(kernel; bound = (; w = W)), prepared(kernel; bound = (; w = W, g))
+        for (q, n) in ((Q, 3), (Q2, 2), (Q, 3))
+            @test agrees(free(q, W, n, g), julia(q, W, n))
+            @test agrees(data(q, n, g), julia(q, W, n))
+            @test agrees(both(q, n), julia(q, W, n))
+        end
+        @test agrees(free(Q, W2, 3, g), julia(Q, W2, 3))
+    end
+end
+# Values that hold no function: nothing is copied, whatever the kernel knows of their types.
+@kernel rs_plain(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = extrema(w); b = foldl(max, q; init = a[1]); c = foldr(min, w; init = b); a[2] * i + b + c; end; s = sum(y) end
+@testset "no copy without a function" begin
+    allocated(k, args...) = (k(args...); @allocated k(args...))
+    kernel = prepare_nonallocating(rs_plain)
+    @test kernel(Q, W, 3) ≈ sum(maximum(W) * i + max(maximum(Q), minimum(W)) + min(minimum(W), max(maximum(Q), minimum(W))) for i in 1:3)
+    small, large = V(1:10), V(1:10_000)
+    @test allocated(kernel, small, small, 3) == allocated(kernel, large, large, 3)
 end
 
 @kernel rs_top(q::V, w::V) = begin a = PROGRAM(w); s = q .+ a; b = PROGRAM(s); y = b[1] / sum(b) end
