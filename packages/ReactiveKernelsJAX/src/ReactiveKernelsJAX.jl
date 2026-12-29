@@ -78,7 +78,7 @@ using ReactiveKernels: ADDerivativeKernel, DerivativeRule, Emission, Graph, Inpu
     _cell_row_plan, _check_arguments_known, _cholesky_lower, _concrete_value_type, _dict_from,
     _display_text, _each, _emission_graph_copy, _emit_ready_checks!, _field, _gathered_sum_plan,
     _has_plate_cells, _has_source, _hoist_plan_plates, _holds_label, _identity_array_eltype,
-    _input_check, _is_authored_plate_op, _jax_text_checks, _join_first_cell_guards!,
+    _input_check, _is_authored_plate_op, _items, _jax_text_checks, _join_first_cell_guards!,
     _kernel_assignment_head, _kernel_branch_unwrap, _kernel_collect_symbols!,
     _kernel_destructure_first, _kernel_endpoint_source_module, _kernel_free_ports,
     _kernel_literal_power, _kernel_mentions, _kernel_native_broadcasts, _kernel_object_name,
