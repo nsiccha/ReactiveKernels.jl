@@ -42,6 +42,7 @@ mutable struct _HostState
     in_function::Bool    # a function body, where `return` is a statement
     depth::Int           # nesting in conditionals and loops
     returns::Vector{Any} # the translated values an explicit `return` returns
+    jumped::Vector{Dict{Symbol,_PyVal}} # locals at each `break` and `continue` in the current loop
     growing::Set{Symbol} # locals a loop or conditional grows (`push!`): every
                          # binding of one is a list, so each pass appends to one
     maybe::Set{String}   # names that hold a list on some paths only (after a
@@ -78,16 +79,14 @@ mutable struct _HostState
     made::Set{Symbol}    # those of them that the assignment being translated gives a new array
     viewed::Set{String}  # the code of each `view`, and the names that may be one: `+v` is the view itself
     given::Dict{Symbol,Tuple{Symbol,String}} # what each of `spelled` has (`_host_given_kind`), and its code
-    jumped::Vector{Dict{Symbol,_PyVal}} # the locals at each `break` and `continue` of the loop around
-                         # the statement, in a program that compares types (`_host_loop_locals`)
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
+               Dict{Symbol,_PyVal}[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
                _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
-               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}(),
-               Dict{Symbol,_PyVal}[])
+               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}())
 # What `h` knows, to go back to after a translation that is thrown away.
 _host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
                                     for k in 1:fieldcount(_HostState)]

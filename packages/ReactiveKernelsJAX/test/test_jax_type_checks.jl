@@ -393,6 +393,16 @@ end
     typeof_(x) = ReactiveKernelsJAX.call(ctx, typeof, [x])
     named(f) = ReactiveKernelsJAX._jax_value(ctx, f, :f)
     lowered(f) = ReactiveKernelsJAX._jax_global_value(ctx, f, :f)
+    # A comparison on another task must not count towards this translation
+    # or change which answers its method probe sees.
+    notes = ReactiveKernelsJAX._jax_type_notes(ctx, nothing) do probe, _
+        mark = ReactiveKernelsJAX._jax_effects_mark()
+        other = @async ReactiveKernelsJAX._jax_same_object(type(Float64), type(Int64))
+        @test fetch(other) === false
+        @test ReactiveKernelsJAX._jax_effects_mark() == mark
+        ReactiveKernelsJAX._jax_same_object(type(Float64), type(Float64))
+    end
+    @test notes == [true]
     for (a, b, same) in ((type(Float64), type(Float64), true), (type(Float64), type(Int64), false),
                          (typeof_(operand(Float64)), named(Float64), true),
                          (typeof_(operand(Real)), type(String), false),

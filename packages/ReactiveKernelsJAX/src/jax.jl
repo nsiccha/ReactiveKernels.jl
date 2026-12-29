@@ -6966,13 +6966,19 @@ const _JAX_EFFECTS = Ref(0)
 # array arithmetic shape check (`_runtime_check` of a static condition): the
 # traced program holds one only where that condition fails.
 const _JAX_STATIC_EFFECTS = Ref(0)
-# The comparisons of two types decided so far (`_jax_keeps_types`).
-const _JAX_TYPES_COMPARED = Ref(0)
+# A concurrent export must neither trigger a second pass in this one nor
+# contribute methods or comparisons to its probe (`_jax_type_notes`).
+mutable struct _JaxTypeChecks
+    compared::Int
+    notes::Union{Nothing,Vector{Any}}
+end
+_jax_type_checks() = get!(() -> _JaxTypeChecks(0, nothing), task_local_storage(),
+                           :reactivekernels_jax_type_checks)::_JaxTypeChecks
 # A mark of the checks emitted and the types compared so far, to restore when
 # emitted code is discarded (`_jax_restore_effects!`).
-_jax_effects_mark() = (_JAX_EFFECTS[], _JAX_STATIC_EFFECTS[], _JAX_TYPES_COMPARED[])
+_jax_effects_mark() = (_JAX_EFFECTS[], _JAX_STATIC_EFFECTS[], _jax_type_checks().compared)
 function _jax_restore_effects!(mark)
-    _JAX_EFFECTS[], _JAX_STATIC_EFFECTS[], _JAX_TYPES_COMPARED[] = mark
+    _JAX_EFFECTS[], _JAX_STATIC_EFFECTS[], _jax_type_checks().compared = mark
     nothing
 end
 # The checks emitted since `mark` whose outcome can differ between the rows
@@ -7806,7 +7812,8 @@ Base.@nospecializeinfer _jax_any_call(ctx::_JaxContext, @nospecialize(f), args::
     _runtime_call(_jax_call, ctx, f, args, kw)
 
 Base.@nospecializeinfer function _jax_call(ctx::_JaxContext, @nospecialize(f), args::Vector{_PyVal}, kw)
-    _JAX_TYPE_NOTES[] === nothing || _jax_note_methods!(f, args)
+    notes = _jax_type_checks().notes
+    notes === nothing || _jax_note_methods!(notes, f, args)
     _jax_keeps_types(ctx) && (_any_of(_jax_several_types, args) || _any_of(((_, v),) -> _jax_several_types(v), kw)) &&
         return _jax_typed_call(ctx, f, args, kw)
     value = _jax_untyped_call(ctx, f, args, kw)
@@ -11392,7 +11399,7 @@ end
 function _jax_same_object(a::_PyVal, b::_PyVal)
     types(v) = _jax_type_of_value(v) isa Type
     if types(a) && types(b)
-        _JAX_TYPES_COMPARED[] += 1
+        _jax_type_checks().compared += 1
         found = _unique(_jax_same_type(S, T) for S in _jax_held_types(a) for T in _jax_held_types(b))
         return _jax_note_type!(length(found) == 1 ? only(found) : nothing)
     end
@@ -13405,12 +13412,15 @@ function _jax_in_scratch(f, ctx::_JaxContext, scratch::_JaxModule)
 end
 # What a translation reads from types: the answers of its comparisons, and the methods of a user or a
 # package that it selects. Recorded while `_jax_refuse_compared` translates.
-const _JAX_TYPE_NOTES = Ref{Union{Nothing,Vector{Any}}}(nothing)
-_jax_note_type!(x) = (_JAX_TYPE_NOTES[] === nothing || push!(_JAX_TYPE_NOTES[], x); x)
-Base.@nospecializeinfer function _jax_note_methods!(@nospecialize(f), args)
+function _jax_note_type!(x)
+    notes = _jax_type_checks().notes
+    notes === nothing || push!(notes, x)
+    x
+end
+Base.@nospecializeinfer function _jax_note_methods!(notes, @nospecialize(f), args)
     f isa Union{_JaxClosure,_JaxLambda} && return nothing
     for m in _runtime_call(_jax_selected_methods, f, Any[_jax_argument_type(a) for a in args])
-        _record_library_module(m.method.module) || push!(_JAX_TYPE_NOTES[], m.method)
+        _record_library_module(m.method.module) || push!(notes, m.method)
     end
 end
 # `f` is translated for one type of each argument, the promoted one. Where an argument can have
@@ -13433,8 +13443,9 @@ function _jax_concrete_types(v::_PyVal)
     vec(Any[v.T <: NamedTuple ? NamedTuple{fieldnames(v.T),Tuple{ts...}} : Tuple{ts...} for ts in choices])
 end
 function _jax_type_notes(translate, ctx::_JaxContext, values)
-    outer, notes = _JAX_TYPE_NOTES[], Any[]
-    _JAX_TYPE_NOTES[] = notes
+    checks = _jax_type_checks()
+    outer, notes = checks.notes, Any[]
+    checks.notes = notes
     try
         # The caller's branch masks are not those of the new module.
         _jax_with_function_guard(nothing, nothing) do
@@ -13445,7 +13456,7 @@ function _jax_type_notes(translate, ctx::_JaxContext, values)
         e isa JAXEmissionError || rethrow()
         nothing
     finally
-        _JAX_TYPE_NOTES[] = outer
+        checks.notes = outer
     end
 end
 
@@ -18092,7 +18103,7 @@ Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), c
     mod = _JaxModule(layout)
     common_columns === nothing || (mod.helper_names[:common_matrix_columns] = common_columns)
     keeps_types && (mod.helper_names[:keeps_types] = true)
-    compared = _JAX_TYPES_COMPARED[]
+    compared = _jax_type_checks().compared
     union!(mod.static_scalars, static_scalars)
     text = try
         _jax_module_text!(mod, plans, types, constants, docstring, prepare;
@@ -18111,7 +18122,7 @@ Base.@nospecializeinfer function _jax_module_text(plans, @nospecialize(types), c
         rethrow()
     end
     # The types it compared may be those of a value that a loop changes.
-    keeps_types || _JAX_TYPES_COMPARED[] == compared ||
+    keeps_types || _jax_type_checks().compared == compared ||
         return _jax_module_text(plans, types, constants, docstring, prepare;
             function_docs, source_regions, rejecting, layout, static_scalars, common_columns,
             keeps_types = true)
