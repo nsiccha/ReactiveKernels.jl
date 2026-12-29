@@ -87,7 +87,9 @@ end
 # entry took 45 ns against 32 ns and four were level; without one (four
 # doubles) seven took 128 ns against 111 ns and eight 82 ns against 118 ns
 # (Julia 1.10.12).
-@inline _vector_least() = _VECTOR_FOLDS[] == 1 ? 4 : 8
+# A kernel that a package has prepared and saved may be called before this
+# process has asked which it is: ask then, or its numbers would change later.
+@inline _vector_least() = (_VECTOR_FOLDS[] == 0 ? _vector_folds() : _VECTOR_FOLDS[] == 1) ? 4 : 8
 # Whether an instantiated call that holds a twin runs the source's function
 # after all: over too few entries, and where an operand is spread in a way that
 # leaves the loop scalar. A fresh and a reused array ask the same question, so

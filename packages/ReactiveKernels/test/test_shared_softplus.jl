@@ -512,6 +512,20 @@ Base.broadcasted(::typeof(log1pexp), x::OwnOperand) = Base.broadcasted(log1pexp,
         end
     end
 
+    # A kernel loaded with a package is called before this process has prepared
+    # one, and again after it has.
+    let x = apart[1:5], k = prepare(dotted_softplus), reused = prepare_nonallocating(dotted_softplus, x)
+        want, asked = k(x), RKS._VECTOR_FOLDS[]
+        try
+            for f in (k, reused)
+                RKS._VECTOR_FOLDS[] = 0
+                @test isequal(copy(f(x)), want)
+            end
+        finally
+            RKS._VECTOR_FOLDS[] = asked
+        end
+    end
+
     # Arithmetic of numbers and of arrays of the result's own axes, or of one
     # entry over a vector, stays in the vector loop. A column spread over a
     # matrix, or a call that keeps the loop scalar, keeps the source's call, bit
