@@ -192,7 +192,12 @@ function _partition_loops(p::Plan)
             end
             _pointwise_cell_form(form) || _loop_refusal("no loop for `", only(made.outputs).name,
                 "`, a value of the form ", form.kind)
-            _MadeAtRow(_row_callable(made.op), map(node, Tuple(made.inputs), Tuple(form.roles)), [j in form.leaves for j in eachindex(made.inputs)])
+            held = _held_operands(form) do j
+                T = valtype(made.inputs[j])
+                T <: AbstractArray ? eltype(T) : T
+            end
+            row = _row_recipe(made, form, held; one = GlobalRef(@__MODULE__, :_cell_scalar_element))
+            _MadeAtRow(_row_callable(row.op), map(node, Tuple(made.inputs), Tuple(form.roles)), [j in form.leaves for j in eachindex(made.inputs)])
         end
         atomic, inputs = typeof(op.plate).parameters[2], Base.tail(Tuple(r.inputs))
         rows = _MadeAtRow(op.plate.kernel, map(node, inputs), [!(j in atomic) for j in eachindex(inputs)])

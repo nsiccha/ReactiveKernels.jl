@@ -75,7 +75,8 @@ end
 function _jax_cell_position(ctx, shape, row)
     n = isempty(shape) ? "1" : join(shape, " * ")
     i = _py_atom(row.code)
-    valid = _PyVal("(($i >= 1) & ($i <= $n))", Bool)
+    at = _py_atom(_jax_tested_index(ctx, row).code)
+    valid = _PyVal("(($at >= 1) & ($at <= $n))", Bool)
     _jax_masked_check(ctx, valid, repr("BoundsError: position outside plate"))
     length(shape) == 1 && return [_jax_integer_interval(row, "1", only(shape))]
     coords = _PyVal[]
@@ -164,6 +165,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     shape = _jax_cell_domain(ctx, shapes)
     one_part && isempty(shape) && (shape = ["1"])
     length(shape) == 1 || _jax_error("a non-vector cell producer", _jax_where(ctx))
+    at_row = Dict{Vector{Int},Recipe}()
     function read(at)
         # A gather alone has a finite derivative: its entry is cut where it is read.
         alone = _cell_gather_alone(r)
@@ -172,7 +174,12 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         if r.op isa _AuthoredPlateOp
             return only(_jax_scalar_plate(ctx, r.op, args))
         end
-        only(_jax_recipe(ctx, p, r, r.op, args))
+        held = _held_operands(form) do j
+            T = _jax_argument_type(args[j])
+            form.roles[j] === :leaf ? T : eltype(T)
+        end
+        row = get!(() -> _row_recipe(r, form, held), at_row, held)
+        only(_jax_recipe(ctx, p, row, row.op, args))
     end
     [_PyVal("", _JaxCellRows(shape, read))]
 end

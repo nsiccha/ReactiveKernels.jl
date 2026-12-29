@@ -542,6 +542,7 @@ end
 module BufferedIntoTests
 
 using ReactiveKernels, MutatingFunctions, Test
+using LinearAlgebra: I
 
 @kernel product(A, x) = begin
     y = A * x
@@ -584,6 +585,68 @@ end
 end
 @kernel undotted(a, h, b) = begin
     y = a + h * b
+end
+# One elementwise form each, for vectors and for matrices.
+@kernel chosen(a, h, b) = begin
+    z = a .+ h .* b
+    y = ifelse.(a .< b, z, -z)
+end
+@kernel chosen_alone(a, h, b) = begin
+    y = ifelse.(a .< b, a, h)
+end
+@kernel masked(a, h, b) = begin
+    z = ifelse.((a .> 0) .& .!(b .>= h), a, zero(a))
+    y = z .* z
+end
+@kernel powered(a, h, b) = begin
+    z = a .^ 2
+    y = z .- h .* b
+end
+@kernel minus(a, h, b) = begin
+    y = a - b
+end
+@kernel negated(a, h, b) = begin
+    z = h * a
+    y = -z
+end
+@kernel summed(a, h, b) = begin
+    z = a .* b
+    y = a + b + z
+end
+@kernel halved(a, h, b) = begin
+    k = h / 2
+    z = a - k * b
+    y = z .* k
+end
+@kernel unit_shift(a, h, b) = begin
+    z = a .* h
+    y = z .+ b
+end
+# One number's exponential, computed before the loop.
+@kernel shrunk(a, h, b) = begin
+    z = a .+ b
+    y = z ./ exp(h)
+end
+@kernel grown(a, h, b) = begin
+    s = exp(h)
+    y = a .+ s .* b
+end
+# A number behind a step, which may throw or not.
+@kernel late_root(a, h, b) = begin
+    z = a .* b
+    y = z .* sqrt(h)
+end
+@kernel late_half(a, h, b) = begin
+    z = a .* b
+    y = z .* (h / 2)
+end
+@kernel exponential(a, h, b) = begin
+    z = exp.(a)
+    y = z .+ h .* b
+end
+@kernel shifted_diagonal(a, h, b) = begin
+    z = a .* b
+    y = z + h * I
 end
 @kernel ragged_copy(x) = begin
     y = reverse(x)
@@ -664,6 +727,76 @@ end
     @test writer_bytes(held, dst, (a,)) == 0
 end
 
+@testset "writers join the elementwise forms that a nonallocating kernel joins" begin
+    forms = (chosen, chosen_alone, masked, powered, undotted, minus, negated, summed, halved,
+             unit_shift, late_half, shrunk, grown)
+    for T in (Float32, Float64), spec in forms, shape in ((7,), (3, 5), (40, 50))
+        a = reshape(T[isodd(i) ? i / 4 : -i / 3 for i in 1:prod(shape)], shape)
+        b, h = reverse(a) .+ T(0.5), T(0.75)
+        have, xs = (:a, :h, :b), (a, h, b)
+        w = prepare_into(spec, xs...; have, want = :y)
+        # A division by one number's exponential rounds as the loop does, in the last digit.
+        reference = spec === shrunk ? prepare_nonallocating(spec, xs...; have, want = :y) :
+            prepare(spec; have, want = :y)
+        @test reference(xs...) ≈ prepare(spec; have, want = :y)(xs...)
+        @test writes_directly(w)
+        dst = similar(a)
+        @test (@inferred w(dst, xs...)) === dst
+        @test isequal(dst, reference(xs...))
+        writer_bytes(w, dst, xs)
+        @test writer_bytes(w, dst, xs) == 0
+        none = (similar(a, map(zero, shape)), h, similar(b, map(zero, shape)))
+        @test isempty(w(similar(first(none)), none...))
+        # The columns of a view of some rows do not follow each other in memory.
+        wide = fill(T(9), (shape[1] + 2, Base.tail(shape)...))
+        rows = view(wide, 2:shape[1]+1, ntuple(_ -> :, length(shape) - 1)...)
+        @test w(rows, xs...) === rows
+        @test spec === shrunk ? rows ≈ reference(xs...) : isequal(rows, reference(xs...))
+        @test all(==(9), selectdim(wide, 1, 1)) && all(==(9), selectdim(wide, 1, shape[1] + 2))
+        writer_bytes(w, rows, xs)
+        @test writer_bytes(w, rows, xs) == 0
+        @test_throws ArgumentError w(a, xs...)
+        @test_throws DimensionMismatch w(similar(a, shape .+ 1), xs...)
+    end
+
+    # An undotted sum repeats nothing, a dotted one does.
+    h, a, one_entry = 0.5, [1., 2., 3.], [4.]
+    dst = fill(9., 3)
+    for spec in (undotted, minus, summed, halved)
+        w = prepare_into(spec, a, h, a; have = (:a, :h, :b), want = :y)
+        f = prepare_nonallocating(spec, a, h, a; have = (:a, :h, :b), want = :y)
+        for xs in ((a, h, one_entry), (one_entry, h, a), (a, h, a[1:2]), (Float64[], h, one_entry))
+            @test_throws DimensionMismatch w(dst, xs...)
+            @test_throws DimensionMismatch f(xs...)
+        end
+        @test dst == fill(9., 3)
+    end
+    w = prepare_into(unit_shift, a, h, a; have = (:a, :h, :b), want = :y)
+    @test w(dst, a, h, one_entry) == h .* a .+ 4
+    @test w(dst, one_entry, h, a) == 2 .+ a
+    M, row = [1. 2 3; 4 5 6], [10. 20 30]
+    w = prepare_into(unit_shift, M, h, M; have = (:a, :h, :b), want = :y)
+    @test w(similar(M), M, h, row) == h .* M .+ row
+    @test w(similar(M), row, h, M) == h .* row .+ M
+    @test_throws DimensionMismatch w(similar(M), M, h, ones(2, 2))
+    @test_throws DimensionMismatch w(similar(M), M, h, permutedims(M))
+    @test_throws DimensionMismatch w(similar(permutedims(M)), M, h, M)
+
+    # What the loop cannot take keeps its buffers and its first error.
+    late = prepare_into(late_root, a, h, a; have = (:a, :h, :b), want = :y)
+    @test !writes_directly(late)
+    @test late(dst, a, 4., a) == 2 .* a .^ 2
+    @test_throws DimensionMismatch late(dst, a, -1., a[1:2])
+    @test_throws DomainError late(dst, a, -1., a)
+    curved = prepare_into(exponential, a, h, a; have = (:a, :h, :b), want = :y)
+    @test !writes_directly(curved)
+    @test curved(dst, a, h, a) == exp.(a) .+ h .* a
+    S = [1. 2; 3 4]
+    diagonal = prepare_into(shifted_diagonal, S, h, S; have = (:a, :h, :b), want = :y)
+    @test !writes_directly(diagonal)
+    @test diagonal(zeros(2, 2), S, h, S) == S .* S + h * I
+end
+
 @testset "caller-owned writers reuse private numerical results" begin
     for T in (Float32, Float64)
         x = T.(1:8)
@@ -678,7 +811,7 @@ end
                 (pointwise, (x, T(0.25), c), x .+ T(0.125) .* c))
             k = prepare(spec; have = Tuple(spec.have_names), want = :y)
             w, f = prepare_into(k, xs...), prepare_nonallocating(k, xs...)
-            @test writes_directly(w) == (spec === pointwise)
+            @test writes_directly(w) == !(spec in (product, staged))
             dst = similar(expected)
             @test (@inferred w(dst, xs...)) === dst
             @test isequal(dst, expected)
@@ -688,8 +821,8 @@ end
         end
     end
 
-    # A Float64 scale promotes the intermediate, so the addition can also
-    # allocate. Neither case writes straight into the caller's array.
+    # A Float64 scale promotes the intermediate, so the addition mixes two element
+    # types. It writes nothing straight into the caller's array.
     mixed = prepare_into(undotted, Float32[], 0.5, Float32[])
     @test !writes_directly(mixed)
     @test mixed(zeros(2), Float32[2, 4], 0.5, Float32[1, 3]) == [2.5, 5.5]

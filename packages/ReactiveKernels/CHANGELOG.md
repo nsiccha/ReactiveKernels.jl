@@ -22,13 +22,211 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.427
+## 0.2.438
 
 - **Faster, and with a known type:** a law built from values inside a function or a plate cell, as in
   `score(y, m, s) = normal(m, s).logpdf(y)` or `sum(normal(m, s).logpdf.(column))`. Julia did not know
   the type of `normal(m, s).logpdf`, so every call was dispatched at run time and allocated, a plate
   over such cells kept them in an array, and a sum over no observations threw, as in
   `sum(normal(m, s).logpdf.(y))` for an empty `y`. It is 0 now. The core no longer warns there.
+
+## 0.2.437
+
+- **Fixed, wrong value:** a kernel could return a wrong number, without an error, when a statement
+  wrote an array in place between a value and a later use of that value.
+  With `x = 2 .* q; e = exp.(x); y = x; y[1] = 3`, the kernel read `sum(log.(e))` as `sum(x)`, of the
+  array after the write. For `q = [0.5, -1]` it returned 1.0 where Julia gives -1.0. The same held for a write
+  through `view`, `vec`, `reshape` or `identity`, through an entry of a list or a field, for `x[1] += 2`,
+  for `map!(f, y, x)` and others that write another argument than the first, for a write or an assignment by a
+  function defined in the body, for `(a, b) = (b, a)`, for `x ^= 2` of a number, and for a name that a
+  `let` binds and its body changes. It held as well where a call gave the array itself: `identity.(Ref(x))`,
+  or a `sort` or `vcat` that a package defines so for its own array type. Each now has Julia's value.
+  `log.(exp.(x))` and its relatives are still computed as `x` where no such write stands between.
+  After such a write a form that reads only numbers is still used: with `a = q[1] - 800; e = exp(a); y = f(q);
+  y[1] = 3`, `log(e)` is `a` whatever `f` does. A form that reads an array is not, nor one that reads a number
+  which an `if` statement assigns in its branches, unless the array that is
+  written is surely new, such as `zeros(2)`, or was made later. This can cost a finite number: with
+  `x = 2 .* q; e = exp.(x); y = f(x); y[1] = 3` and an `f` that copies, `log.(e)` was `x` and is `-Inf` now
+  where `exp` gives 0, as in Julia. Whether `f` copies or gives `x` itself back is not known before the run.
+  Update ReactiveKernelsDerivatives too: its next version tells this one of a function that gives numbers.
+  With an older one, a generated gradient that divides by an array of scales can lose the protected division,
+  and a slope can be `NaN` at a scale such as `exp(-800)`.
+  A write by a function without `!` in its name is still not seen: such a function
+  [must not write](../../docs/src/inputs.md) into its arguments.
+
+## 0.2.436
+
+- **Fixed, wrong value: a division by the exponential of a matrix.** `exp(A)` of a
+  square matrix is the matrix exponential. In a dotted division a kernel took the
+  exponential of each entry of `A` instead, without an error: `X ./ exp(A)`, a sum
+  of it, and `X ./ (1.0 * exp(A))`. The same held for `inv.(1.0 * exp(A))`. All of
+  them now give Julia's result, in `prepare` and in `prepare_nonallocating`.
+  `simplify = false` was right before. The generated gradient of `sum(X ./ exp(A))`
+  with respect to `X`, and Enzyme's with respect to `A`, were wrong in the same way.
+- **Fixed, wrong value: the same in `jax_source`, `cpp_source` and `js_source`.**
+  JAX now computes the matrix exponential, also in `log.(exp(A))` and its relatives.
+  C++ and JavaScript have none and refuse such a kernel.
+- **Fixed:** in `log.(exp(f(x)) .+ exp.(y))` a kernel evaluated `f(x)` twice.
+- Programs with the exponential of a number keep their values. One exception: a
+  program from `jax_source` where Julia cannot infer the type of the exponent has
+  the range of plain Julia now, and so can give `Inf`, `-Inf`, `NaN` or `0` where
+  `exp` is 0 or infinite.
+
+## 0.2.435
+
+- **Changed, faster:** one cell of a plate (`plate_cell`) that reads arrays at the rows of its group searched each row among
+  all of them, so its time grew with the square of the group. The search now uses a single pass or a table in the common cases,
+  with bisection or sorting for the others. Values, slopes and the errors for a row that does not exist are the same as before.
+
+## 0.2.434
+
+- **Fixed, error and wrong value:** a cell or partition query that reads one row of a dotted call over
+  array or tuple cells applied the call to each entry of that row's cell instead of to the cell. With
+  `pred = plate(x, t) do xi, ti; xi .* ti end` and `loc = sum.(pred)`, a plate over `loc` read at one
+  row stopped with `internal: a plate of one cell by construction has axes (Base.OneTo(3),)`, and one
+  that reads `loc[i]` used the first entry's value. The same happened for a gather inside the call
+  (`sum.(pred[g])`) and for one row of a `vcat` of such values. A partition with several rows per
+  label, and the whole plate, were right.
+- **Fixed, error and wrong value:** the loop over a label's rows in the device form of a partition
+  (`KernelCallee` in a `Procedure`) did the same for every label. ReactiveKernelsCpp 0.1.20 and
+  ReactiveKernelsJAX 0.1.15 fix it for the sources they write.
+
+## 0.2.433
+
+- **Faster:** nested plates that take `log(p[j, 3])`, or another costly function of an array's entry, again
+  and again fill a table of it first. For a written column such as the 3 the table held every column. It
+  now holds that column alone, so a call no longer takes longer for columns that it does not read. Where
+  the sizes of the loops are known before they run, the program also counts the reads that are possible,
+  and makes the table from about 10 for each entry on for a logarithm, 5 for `exp` and 4 for a softplus.
+
+## 0.2.432
+
+- **More kernels write straight into the caller's array.** With
+  MutatingFunctions loaded, a `prepare_into` writer now runs in one loop, and
+  `writes_directly` answers `true`, wherever `prepare_nonallocating` runs all
+  elementwise steps in one loop. New are `ifelse.`, comparisons, `.&`, `.|`,
+  `.!`, `x .^ 2`, division by one number's exponential (`x ./ exp(s)`), a
+  single such step, and matrices, also into a view of some rows. The division
+  can differ from the one of `prepare` in the last digit, as it does in
+  `prepare_nonallocating`.
+- `writes_directly` also answers `true` where numbers are computed first, on
+  lines of their own or not: `s = exp(h)`, then `y = x .+ s .* g`.
+- **Undotted sums join.** `x + y`, `x - y` and `-x` of vectors or matrices run in
+  one loop with the elementwise steps beside them, in `prepare_into` and in
+  `prepare_nonallocating`. Arrays of two sizes still throw `DimensionMismatch`.
+  A total of such a step adds in the order of the loop, as that of a dotted step
+  does, so its last digit can change.
+
+## 0.2.431
+
+- **Fixed, false warning:** `prepare_nonallocating` could warn that `_reuse_rows` is not type stable,
+  and that a gradient might be wrong, for a plate that returns rows and reads nested data, such as a
+  `Vector` of vectors of named tuples. Values and gradients were right. The warning came from the
+  table in which RK's check for shared memory notes what it has seen; it no longer counts as a fault.
+- **No allocation for a vector of numeric rows** in that check, nor in the one `prepare_into` makes of
+  its destination: it makes the table only for data that nests deeper, holds mutable objects or can
+  contain itself.
+
+## 0.2.430
+
+- **Fixed: `loggamma(a + m) - loggamma(a)` lost its digits at a large `a`.** The
+  difference of two large numbers replaced the increment for a count `m` that is
+  no whole number and above 32, and for every count below zero. At `a = 1e6` the
+  result was off in the 11th or 12th digit, and at `a = 1e16` it was wrong: 1408
+  where 1492.08 is right for `m = 40.5`, and 0 where -18.42 is right for `m = -0.5`.
+  From `a = 256` on, these counts now go through the same series as a whole
+  count. A count below zero does so while `a + m` is at least 256 and at least
+  half of `a`. Two forms are not rewritten and still give what plain Julia gives: a
+  difference written with a minus, `loggamma(a) - loggamma(a - k)`, and one whose
+  `a` or `m` is neither a name nor a number, such as
+  `loggamma(a[i] + m[i]) - loggamma(a[i])` in a plate. There, name both first:
+  `x = a[i]; n = m[i]; loggamma(x + n) - loggamma(x)`.
+
+## 0.2.429
+
+- **Breaking, and fixed:** a kernel that calls another kernel and reads two or more of its results
+  checks the declared types of that kernel's inputs, as a call of which one result is read did.
+  With `@kernel two(bank::Vector{Float64}) = …`, the calls `two(z).b`, `s = two(z)` and
+  `(; kind, b) = two(z)` took a `z` of any type: `two` computed with it, and could write into the
+  caller's array where an author's `copy` hands back its argument. They throw a `MethodError` now.
+  A caller that hands over another type converts it, or the called kernel declares the type it
+  takes, such as `AbstractVector{Float64}`.
+- **With `bound` inputs too.** The check runs where one result is computed at preparation and
+  another at the call, and where every argument that the called kernel reads is bound and one that
+  it does not read is not. A bound argument of a wrong type is refused before the called kernel
+  computes with it, so the caller's array is not written, but for the case in a plate below.
+- **In a plate's cell too.** A call in a cell whose kernel does not read one of its arguments
+  dropped the check of all of them. An empty plate makes no cell call; the enclosing kernel still
+  checks its declared inputs. One case stays unchecked: the rows are bound, and another argument of
+  the call is neither bound nor declared. There a cell that writes into what `copy` hands back can
+  still change the bound array while the kernel is prepared.
+- **One check per call:** a plate asks once per call for the types of an array that a step of the
+  kernel makes, such as `v = 2 .* w` or `v = x[index]`, whether it holds the rows or is shared by
+  the cells. It checked such an argument of a call in every cell, and lost the vector loop with it.
+  A sum over such a plate runs the vector loop again.
+- **Breaking:** in a cell, a called kernel that declares a `SubArray` refuses the part `v = x[index]`
+  that a step chose, as a call outside a plate does: it is a copy. Write `view(x, index)` for a view.
+  Where a declared view is given an array, the message says so.
+- **An argument that only a check reads is computed.** A plan that dropped such a check can cost
+  more now, by what computes that argument. Not so for an argument that the cells of a plate
+  share, where its concrete type follows from the declared types of the kernel's inputs and
+  satisfies the called kernel's declaration: that is decided when the kernel is prepared.
+- **Breaking:** where a kernel has two ways to a value (`@recipe n = other(y, z)`) and the way that
+  costs less calls a kernel whose argument cannot be computed from what is given, `prepare` throws a
+  `PlanningError`, and the call throws where computing the argument throws. A kernel that calls such
+  a kernel took that way without its check. A kernel that has the two ways itself threw before as
+  well. Give the missing argument, or call the kernel of the other way.
+- **Fixed: a program was used again for bound data of another type, and could be wrong for it.**
+  Preparation decides from the types of the bound data, and a later binding of other types took the
+  same program. With `w = [1, 2]` bound after `w = [1.0, 2.0]`, a cell with
+  `eltype(w) <: Integer ? t * s : t - s` still took the arm for floating-point numbers. A sum over
+  an output declared `Vector{Int}` used 2.5 where the conversion throws, `dot(w, cells)` with
+  complex `w` lost its conjugation, and a called kernel's argument check could be left out. None of
+  these threw an error.
+- **Changed with it: a bound program is kept per type of the values it reads.** The first binding
+  of a type prepares the program once more; `test_authored_plate.jl` had `1:4` and `[0.25, 3.0]`
+  share one. That costs time once per new type, for kernels that shared one program before. A
+  kernel with a plate that caches a column had a program per type already. Two structs from which
+  the kernel first computes values of the same types still share one. Nothing changes at a call,
+  for data of a type seen before, or for a `Vector` of another length. A tuple's length and a
+  static array's size are part of their types. Where the bound values also choose how a plate is
+  split or rewritten, each choice has a program per type, where it had one program. Nothing is
+  evicted from a cache; `prepare(k; bound = …)` keeps the programs with the kernel's graph.
+- **Fixed: a kernel prepared again with other bound data could sum over none of its rows, without
+  an error.** It needs a bound sum of squared differences whose mean reads a parameter through a
+  bound index, `ReactiveKernels._readonly_gather(a, idx)`, the form that ReactiveKernelsPPL writes
+  for an index. The kernel is prepared first with an `idx` whose equal entries stand together in
+  long runs, then with one where they do not and which has too few rows for least-squares
+  statistics, such as a level per row. The second kernel kept the first one's loop over runs and
+  had none. With cells `s + (y - mu)^2` it returned 16.0 for 1479.9584; other kernels stopped with
+  an `UndefVarError`. A plain `prepare(k; bound = …)` keeps its programs too, so no cache of one's
+  own was needed. Such a kernel reads its rows one by one now. By the source, this was possible
+  since 0.1.586.
+- **Fixed: a cell of a product with a bound sparse matrix computed with the first matrix.**
+  `plate_cell` of a plate that reads `L * w` with a sparse `L` keeps the stored rows of `L` in its
+  program. Binding another `L` to the same cell gave the numbers of the first, without an error, in
+  the ordinary kernel; the non-allocating one was right. Such a cell is now prepared at each
+  binding, which takes longer than taking a kept program.
+
+## 0.2.428
+
+- **Faster cells that choose their scale.** Where the cells of a plate divide by
+  one number's exponential, `s = exp(t)`, the core computes `exp(-t)` once before
+  the cells. It did not where the division stood behind more than one choice, as
+  in `r / (s == 0 ? (y == m ? 1.0 : s) : s)`, or behind a choice in a branch of
+  the cell: there each cell computed its own exponential. Now it is computed once
+  behind any number of choices. What only an arm computes still runs only for the
+  cells that take the arm.
+
+## 0.2.427
+
+- **Fixed, wrong value:** in a plate cell, `y = r .- a; sum(f, y)` passed over an author's own
+  `sum(::typeof(f), ::Vector{Float64})`, or their own `mapreduce`, with `prepare_nonallocating`. The
+  kernel added up `f` of each entry instead, and an empty row threw. Such a sum is now called as it is
+  written, so its cell makes the vector `y`. So is a sum whose function has no known type when the
+  kernel is prepared, such as a global that is not `const` or an entry of a `Vector{Function}`. Any
+  other sum keeps the array that all cells share. A method that is added after the kernel was
+  prepared is not seen. `prepare` was right.
 
 ## 0.2.426
 

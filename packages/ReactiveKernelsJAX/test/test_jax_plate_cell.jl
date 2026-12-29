@@ -1,6 +1,7 @@
 module JAXPlateCellTests
 using ReactiveKernels, Test
 include("jax_python.jl")
+include("../../ReactiveKernels/test/array_cell_cases.jl")
 
 @kernel function additive(x::Vector{Float64}, y::Vector{Float64})
     entries = plate(x, y) do a, b
@@ -134,5 +135,26 @@ called(a, t) = a * t
     end); mod = @__MODULE__)
     spec = plate_cell(kernel, :entries; index = :row, name = :selected)
     @test occursin("exp", string(jax_source(spec; have = (:x, :s, :picks, :row), want = :selected, types = (; row = Int))))
+end
+
+@testset "JAX reads one row of a dotted call over array cells" begin
+    calls = collect(ARRAY_CELL_CALLS)
+    sources = [jax_source(array_cell_selection(call); have = (:x, :y, :g, :row), want = :selected, types = (; row = Int))
+               for call in calls]
+    if rk_jax_available()
+        x, others... = ARRAY_CELL_INPUTS
+        cases = [(; src, args = (x, others..., row), grad = true, prepare = false) for src in sources for row in 1:4]
+        results = reshape(rk_jax_evaluate_cases(cases), 4, :)
+        @testset "$name" for (k, name) in enumerate(keys(ARRAY_CELL_CALLS))
+            @test [r.value for r in results[:, k]] ≈ array_cell_entries(calls[k])
+            entries, h = prepare(array_cell_kernel(calls[k])), 1e-6
+            for row in 1:4
+                at(d) = entries(x .+ d, others...)[row]
+                @test results[row, k].grad ≈ [(at(h .* (1:4 .== i)) - at(-h .* (1:4 .== i))) / 2h for i in 1:4] atol = 1e-7
+            end
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
 end
 end
