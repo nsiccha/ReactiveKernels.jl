@@ -211,7 +211,7 @@ end
             end
         end
     end
-    # No byte more for longer rows. Where every index is checked, as under
-    # `Pkg.test`, Enzyme keeps numbers for each entry, and more of them for longer rows.
-    Base.JLOptions().check_bounds == 1 || @test bytes[1] == bytes[2]
+    # No byte more for longer rows. Where every index is checked, as under `Pkg.test`,
+    # that holds on Julia 1.10 and not on 1.12: there the bytes grow with the rows' length.
+    (VERSION >= v"1.11" && Base.JLOptions().check_bounds == 1) || @test bytes[1] == bytes[2]
 end

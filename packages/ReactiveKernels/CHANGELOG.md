@@ -37,8 +37,9 @@ are recorded in the git history only.
   make their array: a function written in place, `sum(x -> x > 0, r .- m)`, an
   `f` for which the author wrote their own `sum` or `mapreduce`, a call with a
   keyword, a sum inside a branch of the cell, and every cell with `prepare`. The
-  gradient of such a cell makes fewer arrays than before, not none. Under
-  `--check-bounds=yes` it takes up to twice the memory it took before.
+  gradient of such a cell makes fewer arrays than before, not none. On
+  Julia 1.12, under `--check-bounds=yes`, it takes up to about twice the memory
+  it took before.
 
 ## 0.2.418
 
