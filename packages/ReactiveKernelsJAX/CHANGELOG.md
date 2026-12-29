@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.26
+## 0.1.27
 
 - **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
   a name that the same call read. In `f(k; by = (k = 2.0 * k; k))`, Julia passes the
@@ -67,6 +67,14 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.26
+
+- Fixed a regression in 0.1.25 that could prevent export of a call on an
+  unannotated array input. For example, `types = (v = Vector{Float64},)` now
+  selects the vector method for `v` on device and in `prepare_data`.
+  An explicit `AbstractVector` declaration still permits a view. Inferring
+  dense storage alone cannot determine the Julia method.
 
 ## 0.1.25
 
