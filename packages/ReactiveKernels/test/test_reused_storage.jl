@@ -41,6 +41,8 @@ share(b) = b[1] / sum(b)
 @reuse_case rs_plate_arm plate(1:n) do i; i > 1 ? (a = f(w); b = f(q .* i .+ a); b[1] / sum(b)) : 0.0; end
 # The function is passed to one of Julia's.
 @reuse_case rs_plate_piped plate(1:n) do i; a = w |> f; b = f(q .* i .+ a); b[1] / sum(b); end
+@reuse_case rs_plate_composed plate(1:n) do i; a = (f ∘ identity)(w); b = f(q .* i .+ a); b[1] / sum(b); end
+@reuse_case rs_plate_mapped plate(1:n) do i; a = map(identity ∘ f, (w,))[1]; b = f(q .* i .+ a); b[1] / sum(b); end
 @reuse_case rs_scan_mapped scan(1:n; init = q) do r, i; a = map(f, (w,))[1]; s = r .+ a; b = f(s); c = b ./ sum(b); (c, c[1]); end
 @reuse_case rs_plate_cells plate(1:n) do i; a = f(w .* i); b = f(q .+ a); b[1] / sum(b); end
 
@@ -52,6 +54,8 @@ const JULIA = Dict(
     "rs_scan_mapped" => (q, w, n) -> scanned(q, w, n, (r, i, o) -> r[1]),
     "rs_plate_arm" => (q, w, n) -> [i > 1 ? share(fresh(q .* i .+ fresh(w))) : 0.0 for i in 1:n],
     "rs_plate_piped" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
+    "rs_plate_composed" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
+    "rs_plate_mapped" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate_one_statement" => (q, w, n) -> [share(fresh(q .* i .+ fresh(w))) for i in 1:n],
     "rs_plate_two" => (q, w, n) -> [(b = fresh(fresh(w) .* i .+ fresh(q)); b[1] / sum(b .+ fresh(w))) for i in 1:n],
@@ -70,6 +74,28 @@ agrees(x, y) = size(x) == size(y) && isapprox(x, y; rtol = 1e-12)
             @test agrees(bound(q, n), julia(q, W, n))
         end
         @test agrees(free(Q, W2, 3), julia(Q, W2, 3))
+    end
+end
+
+# Which types may hold a function that is not Julia's.
+struct Settings; scale::Float64; end
+struct Doubling; end
+(::Doubling)(x) = (BUFFER .= 2 .* x .+ 0.1; BUFFER)
+const DOUBLING, COMPOSED = Doubling(), PROGRAM ∘ identity
+@kernel rs_object(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = w |> DOUBLING; b = buffered(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_named(q::V, w::V, n::Int) = begin y = plate(1:n) do i; a = COMPOSED(w); b = COMPOSED(q .* i .+ a); b[1] / sum(b); end end
+@kernel rs_given(q::V, w::V, n::Int, o::@NamedTuple{f::typeof(buffered)}) = begin y = plate(1:n) do i; a = map(o.f, (w,))[1]; b = o.f(q .* i .+ a); b[1] / sum(b); end end
+@testset "functions of any type" begin
+    others(T) = ReactiveKernels._may_call_others(T)
+    @test all(others, (typeof(PROGRAM), typeof(prepare(rs_scaled)), typeof(buffered), typeof(COMPOSED), Doubling, Settings,
+        Tuple{Int,typeof(buffered)}, @NamedTuple{f::typeof(buffered)}, Vector{Function}, Function, Union{Nothing,Doubling}))
+    @test !any(others, (V, Int, String, Symbol, Nothing, typeof(sum), typeof(sqrt ∘ abs), Matrix{Bool}, UnitRange{Int},
+        Tuple{Int,V}, @NamedTuple{a::V, b::Tuple{Int,String}}, Vector{V}, Type{Int}, Union{Nothing,V}, Dict{Symbol,V}))
+    want = [share(fresh(Q .* i .+ fresh(W))) for i in 1:3]
+    for prepared in (prepare, prepare_nonallocating)
+        @test agrees(prepared(rs_object)(Q, W, 3), want)
+        @test agrees(prepared(rs_named)(Q, W, 3), want)
+        @test agrees(prepared(rs_given)(Q, W, 3, (; f = buffered)), want)
     end
 end
 

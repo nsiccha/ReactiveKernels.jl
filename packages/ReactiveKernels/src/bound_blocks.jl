@@ -99,19 +99,29 @@ function _calls_others(mod::Module, captures, ex)
     callee = Meta.isexpr(ex, :call) || _cell_dotted_call(ex) ? ex.args[1] : nothing
     if callee !== nothing && !(callee isa Symbol && startswith(String(callee), "."))
         f = _source_value(mod, captures, callee)
-        f isa Type || f isa Function && _julia_function(f) || return true
+        (f === nothing || _is_other_function(f)) && return true
     end
     # The name of a keyword is no value.
     _any_of(k -> _calls_others(mod, captures, ex.args[k]), (ex.head === :kw ? 2 : 1):length(ex.args))
 end
 _source_value(mod::Module, captures, ex) =
-    ex isa Symbol && haskey(captures, ex) ? getfield(captures, ex) : ex isa Function ? ex : _named_callee(mod, ex)
-_is_other_function(@nospecialize(f)) = f isa PreparedKernel || f isa Function && !_julia_function(f)
-# Whether the value `v` may be such a function.
-function _brings_function(v::Value)
-    T = valtype(v)
-    T isa Type && T !== Union{} && T <: Union{Function,PreparedKernel} || return false
-    !(Base.issingletontype(T) && _julia_function(T.instance))
+    ex isa Symbol && haskey(captures, ex) ? getfield(captures, ex) :
+    ex isa Union{Symbol,Expr,GlobalRef,QuoteNode} ? _named_callee(mod, ex) : ex
+_is_other_function(@nospecialize(f)) = _may_call_others(Core.Typeof(f))
+# Whether the value `v` may be such a function or hold one. A value of unknown type is not
+# asked: that is every one that a kernel makes without a declared type.
+_brings_function(v::Value) = (T = valtype(v); T !== Any && _may_call_others(T))
+# Any object can be a function: a program without allocations is a struct, and so may be the
+# function of a package. Numbers, text, names, arrays of those and what Julia's own types
+# make of them are none.
+function _may_call_others(@nospecialize(T), depth::Int = 0)
+    T isa Union && return _may_call_others(T.a, depth) || _may_call_others(T.b, depth)
+    T === Union{} && return false
+    T isa Type && depth < 8 || return true
+    T <: Union{Number,AbstractString,AbstractChar,Symbol,Nothing,Missing,Type,Module} && return false
+    T <: AbstractArray && return _may_call_others(eltype(T), depth + 1)
+    T isa DataType && isconcretetype(T) && _julia_function(T) || return true
+    _any_of(S -> _may_call_others(S, depth + 1), fieldtypes(T))
 end
 # The value to keep of such a call: a copy of its own.
 _kept_value(x) = _owned_copy(_no_generator(x))

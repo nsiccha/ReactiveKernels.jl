@@ -19,7 +19,7 @@ _calls_others(r::Recipe) = _calls_others(r.op, r.source) || _any_of(_brings_func
 _calls_others(@nospecialize(op), source) = true
 _calls_others(@nospecialize(op::Type), source) = false
 _calls_others(@nospecialize(op::Function), source) =
-    !_julia_function(op) && Base.moduleroot(_parentmodule(op)) !== @__MODULE__
+    _is_other_function(op) && Base.moduleroot(_parentmodule(op)) !== @__MODULE__
 _calls_others(op::_BoundConstant, source) = false
 _calls_others(op::Union{_GuardedOp,_KeptOperation,_NoGeneratorOperation}, source) = _calls_others(getfield(op, :f), source)
 _calls_others(@nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp}), source) = _calls_others(getfield(op, :kernel), source)

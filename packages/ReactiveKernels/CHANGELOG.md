@@ -29,7 +29,8 @@ are recorded in the git history only.
   values in a `plate` or `scan`, or bound data, its array was kept for later cells, steps or calls
   without a copy, and the next call of the function wrote over it: wrong numbers from the second cell
   or step on, or at every call with bound data, without an error. The same holds for a call in one arm
-  of a branch, and for a function that is passed to another one, as in `map(f, (w,))` and `w |> f`.
+  of a branch, and for a function that is passed to another one, as in `map(f, (w,))` and `w |> f`,
+  also where it is no `Function` but an object that can be called, as such a program is.
   The kept array is now a copy, made once and not in every pass, and `prepare_nonallocating` reuses it. Nothing changes for a kernel that
   calls Julia's own functions alone.
 - With bound data, `prepare` computes work on that data alone once also where it stands in a loop or
