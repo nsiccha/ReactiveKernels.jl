@@ -2,10 +2,15 @@
 
 ## 0.1.24
 
-- **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
-  that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
-  the keywords' values, and every other argument before them. The module does the same now.
-  Needs ReactiveKernels 0.2.455.
+- **Fixed:** `jax_source` could silently pass the wrong value when a keyword reassigned
+  a name that the same call read. In `f(k; by = (k = 2.0 * k; k))`, Julia passes the
+  doubled value. In `f(2k; by = (k = 2.0 * k; k))`, it computes `2k` before the assignment.
+  The module now follows Julia's order. Requires ReactiveKernels 0.2.455.
+- **Fixed:** A reduction could use the wrong vector when `init` reassigned a name.
+  With `v = [1, 2]`, `sum(init = (v = [2, 3]; 1), (a for a in v))` gives 6.
+  Starting from the same `v`, `sum((a for a in v); init = (v = [2, 3]; 1))` gives 4.
+  The generated module and `prepare_data` evaluate the iterator once and read
+  the names captured by the filter and body after both arguments are ready.
 - **Fixed:** `prepare_data` computes two kinds of helpers again that it has refused since 0.1.6: one that grows a
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.
