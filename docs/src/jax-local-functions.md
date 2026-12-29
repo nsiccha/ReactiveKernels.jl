@@ -55,3 +55,23 @@ print(jax_source(deviations; have = (:x, :w), want = :y))
 
 A splat beside a keyword, as in `f.(args...; k = v)` or `f.(x; options...)`, raises
 `JAXEmissionError`.
+
+## A dotted call over a tuple
+
+`f.((a, b), c)` calls `f` for each field and gives the tuple `(f(a, c), f(b, c))`, as in Julia
+(ReactiveKernelsJAX 0.1.14 and later; export modules of earlier versions again, since they could
+call `f` once with the whole tuple). The module has one call for each field:
+
+```@example jax-local-functions
+@kernel scaled_pair(a::Float64, b::Float64, c::Float64) = begin
+    pair = (v -> v * c + 1).((a, b))
+    y = pair[1] - pair[2]
+end
+
+print(jax_source(scaled_pair; have = (:a, :b, :c), want = :y))
+```
+
+Beside an array the fields are the entries of a vector, as in `(a, b) .* x` and `y .= (a, b)`.
+They then need one type: `JAXEmissionError` names a tuple such as `(1, 2.5)`. In `+`, `-`, `*`,
+`/`, `min` and `max` of such a tuple and an array of floats, Julia converts the integer, and so
+does the module. An empty tuple beside an array also raises `JAXEmissionError`.

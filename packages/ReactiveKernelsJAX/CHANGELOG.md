@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.14
+
+- Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls
+  `f` for each field and gives a tuple, as Julia does. Earlier versions could
+  call `f` once with the whole tuple: `sum((v -> c).((1.0, 2.0))) + d` gave
+  9.0 for `c = 7.0` and `d = 2.0`, where Julia gives 16.0. Others stopped, some
+  with an error about `Union{}`.
+- Beside an array, a tuple of numbers of one type or of arrays is the vector of
+  its fields, also in `y .= (a, b)` and `y .+= (a, b)`.
+- `all` and `any` accept a tuple of `Bool`s, as in `all((a, b) .> 0)`.
+- `JAXEmissionError` names the broadcasts over tuples that have no translation:
+  tuples of different lengths and named tuples, which Julia refuses too, and,
+  beside an array, an empty tuple or fields of several types.
+
 ## 0.1.13
 
 - Regenerate JAX modules that test the type of a branch result with `isa`.
