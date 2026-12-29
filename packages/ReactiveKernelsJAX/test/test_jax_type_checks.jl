@@ -320,3 +320,298 @@ end
     source = string(jax_source(kernel(:device_of_result); have = (:x, :M), want = :total))
     @test occursin("r = B[0, :]", source) && !occursin("[0, :, :]", source)
 end
+
+# A type has no Python value, so a comparison of two is decided while the program is
+# translated. Base compares the types of a mixed division's operands before it promotes
+# them, and the module held `if (<type> is <type>):`, which Python cannot read.
+module JAXTypeIdentity
+using ReactiveKernels
+@kernel divided(c::Float64, d::Int64) = begin r = div(c, d) end
+@kernel divided_by_float(c::Int64, d::Float64) = begin r = div(c, d) end
+@kernel divided_single(c::Float32, d::Int64) = begin r = div(c, d) end
+@kernel floored(c::Float64, d::Int64) = begin r = fld(c, d) end
+@kernel raised(c::Float64, d::Int64) = begin r = cld(c, d) end
+@kernel rounded_down(c::Float64, d::Int64) = begin r = div(c, d, RoundDown) end
+@kernel same_types(c::Float64, d::Float64) = begin r = typeof(c) === typeof(d) ? c + d : c - d end
+@kernel other_types(c::Float64, d::Int64) = begin r = typeof(c) === typeof(d) ? c + d : c - d end
+@kernel not_same_types(c::Float64, d::Int64) = begin r = typeof(c) !== typeof(d) ? c + d : c - d end
+@kernel named_type(c::Float64, d::Int64) = begin r = typeof(d) === Int64 ? c + d : c - d end
+@kernel declared(c::Real, d::Float64) = begin r = typeof(c) === typeof(d) ? c + d : c - d end
+# Which type `x` has depends on `c`.
+@traceable branch_type(c, d) = begin x = c > 0 ? 1 : 2.0; typeof(x) === Float64 ? c + d : c - d end
+@kernel of_branches(c::Float64, d::Float64) = begin r = branch_type(c, d) end
+# The same where the arms assign a new local, where one arm changes a local, and in a tuple.
+@traceable assigned_type(c, d) = begin
+    if c > 0
+        x = 1
+    else
+        x = 2.0
+    end
+    typeof(x) === Float64 ? c + d : c - d
+end
+@kernel of_assigned(c::Float64, d::Float64) = begin r = assigned_type(c, d) end
+@traceable changed_type(c, d) = begin
+    x = 1
+    if c > 0
+        x = 2.0
+    end
+    typeof(x) === Float64 ? c + d : c - d
+end
+@kernel of_changed(c::Float64, d::Float64) = begin r = changed_type(c, d) end
+@traceable field_type(c, d) = begin t = c > 0 ? (1, d) : (2.0, d); typeof(t[1]) === Float64 ? c + d : c - d end
+@kernel of_field(c::Float64, d::Float64) = begin r = field_type(c, d) end
+@traceable tuple_type(c, d) = begin t = c > 0 ? (1, d) : (2.0, d); typeof(t) === Tuple{Float64,Float64} ? c + d : c - d end
+@kernel of_tuple(c::Float64, d::Float64) = begin r = tuple_type(c, d) end
+# The loop may take no step, and `x` is an integer then.
+@traceable stepped_type(c, d) = begin
+    x = 1
+    for i in 1:Int(floor(abs(d)))
+        x = x + 0.5
+    end
+    typeof(x) === Float64 ? c + d : c - d
+end
+@kernel of_steps(c::Float64, d::Float64) = begin r = stepped_type(c, d) end
+# Both arms give a `Float64`, and `pi` in a tuple is none.
+@traceable same_arms(c, d) = begin
+    if c > 0
+        x = 1.0
+    else
+        x = 2.0
+    end
+    typeof(x) === Float64 ? c + d : c - d
+end
+@kernel of_same_arms(c::Float64, d::Float64) = begin r = same_arms(c, d) end
+@traceable constant_field(c, d) = begin t = (pi, c); typeof(t) === Tuple{Float64,Float64} ? c + d : c - d end
+@kernel of_constant(c::Float64, d::Float64) = begin r = constant_field(c, d) end
+end
+@testset "jax_source: whether two types are the same" begin
+    ctx = ReactiveKernelsJAX.Context(ReactiveKernelsJAX._JaxModule(),
+        ReactiveKernelsJAX._JaxScope(), nothing, @__MODULE__,
+        Dict{Symbol,ReactiveKernelsJAX.Operand}(), nothing)
+    operand(T) = ReactiveKernelsJAX.Operand("x", T)
+    type(T) = ReactiveKernelsJAX.type_value(T)
+    typeof_(x) = ReactiveKernelsJAX.call(ctx, typeof, [x])
+    named(f) = ReactiveKernelsJAX._jax_value(ctx, f, :f)
+    lowered(f) = ReactiveKernelsJAX._jax_global_value(ctx, f, :f)
+    for (a, b, same) in ((type(Float64), type(Float64), true), (type(Float64), type(Int64), false),
+                         (typeof_(operand(Float64)), named(Float64), true),
+                         (typeof_(operand(Real)), type(String), false),
+                         (type(Union{}), type(Union{}), true),
+                         (typeof_(ReactiveKernelsJAX._jax_literal(pi)), type(Float64), false),
+                         (type(Float64), operand(Float64), false), (lowered(sin), lowered(sin), true),
+                         (lowered(sin), named(cos), false), (lowered(sin), type(Float64), false),
+                         (lowered(sin), operand(Float64), false))
+        for (x, y) in ((a, b), (b, a))
+            @test ReactiveKernelsJAX.call(ctx, ===, [x, y]).code == (same ? "True" : "False")
+            @test ReactiveKernelsJAX.call(ctx, !==, [x, y]).code == (same ? "False" : "True")
+        end
+    end
+    # A comparison answers for the type that the exporter gives a value, so that has to be Julia's.
+    mod = ReactiveKernelsJAX._JaxModule()
+    mod.helper_names[:keeps_types] = true
+    narrow = ReactiveKernelsJAX.Context(mod, ReactiveKernelsJAX._JaxScope(), nothing, @__MODULE__,
+        Dict{Symbol,ReactiveKernelsJAX.Operand}(k => ReactiveKernelsJAX.Operand(string(k), T)
+            for (k, T) in (:n => Int32, :m => UInt8, :f => Float32, :c => Float64)), nothing)
+    for e in (:(n + 1), :(n + n), :(n * m), :(m + m), :(n / 2), :(n ^ 2), :(n << 1), :(f * 2), :(f * n), :(f + c), :(div(f, n)),
+              :(mod(n, 3)), :(rem(n, m)), :(max(n, m)), :(min(m, 1)), :(clamp(n, 1, 3)), :(muladd(f, 2, 1)), :(sum([m, m])),
+              :(cumsum([n, n])[1]), :([n, 1][1]), :([f, c][1]), :(promote(n, f)[1]), :(true + true), :(sqrt(m)))
+        native = @eval let n = Int32(5), m = 0xc8, f = 1.5f0, c = 7.5; typeof($e) end
+        @test ReactiveKernelsJAX._jax_value_types(ReactiveKernelsJAX._jax_expr(narrow, e)) == (native,)
+    end
+
+    # A value known only as a `Real`, and one whose branches gave an integer and a
+    # float, can be a `Float64` or not: either answer would be wrong for some input.
+    branches = ReactiveKernelsJAX.Operand("x", Float64, false, "", "", 0,
+        (; authored_type_alternatives = (Int64, Float64), previous = nothing, authored_direct_branch = true))
+    for x in (operand(Real), branches), f in (===, !==)
+        @test_throws JAXEmissionError ReactiveKernelsJAX.call(ctx, f, [typeof_(x), type(Float64)])
+    end
+    @test ReactiveKernelsJAX.call(ctx, ===, [typeof_(branches), type(Bool)]).code == "False"
+
+    K = JAXTypeIdentity
+    for k in (K.of_branches, K.of_assigned, K.of_changed, K.of_field, K.of_tuple, K.of_steps)
+        @test_throws "cannot be decided while the program is translated" jax_source(k; have = (:c, :d), want = :r)
+    end
+    # An input has the type that the module is written for.
+    for (T, sum_of) in ((Float64, true), (Int64, false))
+        source = string(jax_source(K.declared; have = (:c, :d), want = :r, types = (c = T, d = Float64)))
+        @test occursin("c + d", source) == sum_of && occursin("c - d", source) != sum_of
+    end
+    cases = [(k, args) for (k, all) in (
+        (K.divided, ((7.0, 2), (-7.0, 2), (7.5, -2), (0.0, 3))), (K.divided_by_float, ((7, 2.5), (-7, 2.5))),
+        (K.divided_single, ((7.5f0, 2),)), (K.floored, ((-7.0, 2),)), (K.raised, ((7.0, 2),)),
+        (K.rounded_down, ((-7.0, 2),)), (K.same_types, ((1.5, 2.0),)), (K.other_types, ((1.5, 2),)),
+        (K.not_same_types, ((1.5, 2),)), (K.named_type, ((1.5, 2),)),
+        (K.of_same_arms, ((1.5, 2.0), (-1.5, 2.0))), (K.of_constant, ((1.5, 2.0),))) for args in all]
+    for (k, args) in cases
+        source = jax_source(k; have = (:c, :d), want = :r)
+        @test !occursin("<", replace(string(source), r"\"\"\"(?s:.*?)\"\"\"" => ""))
+        if rk_jax_available()
+            @test rk_jax_evaluate(source, :kernel, args).value == prepare(k; have = (:c, :d), want = :r)(args...)
+        else
+            @test_skip false
+        end
+    end
+end
+
+# JAX holds an integer and a float that meet in a branch or a loop as one float, and the type that
+# Julia's value has is asked for later. Each program is refused by name or gives Julia's value: the
+# promoted type would decide the comparison, or select the method, without an error.
+module JAXKeptTypes
+using ReactiveKernels
+same_type(x, y) = typeof(x) === typeof(y)
+where_type(x::T, c, d) where {T} = T === Float64 ? c + d : c - d
+kind(::Int64) = 1.0
+kind(::Float64) = 2.0
+kind(::NamedTuple{(:a, :b),Tuple{Int64,Float64}}) = 3.0
+kind(::NamedTuple{(:a, :b),Tuple{Float64,Float64}}) = 4.0
+scaled(x::T, y) where {T} = x * y
+kind_of_zero(x::T, y) where {T} = kind(zero(T)) * y
+@traceable subtype(x::T, c, d) where {T} = T <: Integer ? c + d : c - d
+@traceable early(c) = begin
+    if c > 0
+        return 1
+    end
+    return 2.0
+end
+# What the message has to say, and the programs that are refused so.
+const DECIDED = "cannot be decided while the program is translated"
+const IN_LOOP = "a loop that asks for the type of `x`"
+const REFUSED = [
+    :in_loop => (IN_LOOP, :(begin x = 1; r = 0.0; for i in 1:3; r = r + (typeof(x) === Float64 ? c + d : c - d); x = x + 0.5; end; r end)),
+    :in_loop_renamed => (DECIDED, :(begin x = 1; r = 0.0; for i in 1:3; y = x; r += same_type(y, 1.0) ? c + d : c - d; x += 0.5; end; r end)),
+    :after_loop => (DECIDED, :(begin x = 1; for i in 1:Int(floor(abs(d))); x = x + 0.5; end; typeof(x) === Float64 ? c + d : c - d end)),
+    :after_while => (DECIDED, :(begin x = 1; i = 0; while i < abs(d); x = x + 0.5; i += 1; end; typeof(x) === Float64 ? c + d : c - d end)),
+    :narrowed => (DECIDED, :(begin x = 1.0; r = 0.0; for i in 1:3; r = r + (typeof(x) === Float64 ? c + d : c - d); x = 1; end; r end)),
+    :swapped => (DECIDED, :(begin x = 1; y = 2.0; for i in 1:3; x, y = y, x; end; typeof(x) === Float64 ? c + d : c - d end)),
+    :nested => (IN_LOOP, :(begin x = 1; r = 0.0; for i in 1:2; for j in 1:2; r = r + (typeof(x) === Float64 ? c : -d); end; x = x * 1.5; end; r end)),
+    :returned_early => (DECIDED, :(begin x = early(c); typeof(x) === Float64 ? c + d : c - d end)),
+    :captured => (DECIDED, :(begin x = 1; f = v -> typeof(x) === Float64 ? v + d : v - d; for i in 1:2; x = x + 0.5; end; f(c) end)),
+    :of_sum => (DECIDED, :(begin x = c > 0 ? 1 : 2.0; y = x + 1; typeof(y) === Float64 ? c + d : c - d end)),
+    :record => (DECIDED, :(begin x = c > 0 ? 1 : 2.0; t = (; a = x, b = c); typeof(t) === NamedTuple{(:a, :b),Tuple{Float64,Float64}} ? c + d : c - d end)),
+    :parameter => ("`where_type`, which compares types", :(begin x = c > 0 ? 1 : 2.0; where_type(x, c, d) end)),
+    :method => ("which method of `kind`", :(begin x = c > 0 ? 1 : 2.0; y = kind(x); typeof(y) === Float64 ? y * c : d end)),
+    :method_of_record => ("which method of `kind`", :(begin x = c > 0 ? 1 : 2.0; y = kind((; a = x, b = c)); typeof(y) === Float64 ? y * c : d end)),
+    :method_of_entries => ("which method of `kind`", :(begin x = c > 0 ? 1 : 2.0; y = kind.(x) .* [c, d]; eltype(y) === Float64 ? sum(y) : d end)),
+    :subtype => ("the use of the type `Int64` or `Float64`", :(begin x = c > 0 ? 1 : 2.0; (typeof(x) <: Integer ? c + d : c - d) + div(c, 2) end)),
+    :called_type => ("the use of the type `Int64` or `Float64`", :(begin x = c > 0 ? 1 : 2.0; T = typeof(x); y = T(3); typeof(y) === Float64 ? c + d : c - d end)),
+    :subtype_of_parameter => ("`subtype`, which compares types", :(begin x = c > 0 ? 1 : 2.0; subtype(x, c, d) + div(c, 2) end)),
+    :method_of_parameter => ("`kind_of_zero`, which compares types", :(begin x = c > 0 ? 1 : 2.0; kind_of_zero(x, c) + div(c, 2) end)),
+    :declared => ("the use of the type `Int64` or `Float64`", :(begin x = c > 0 ? 1 : 2.0; T = typeof(x); y::T = 3; typeof(y) === Float64 ? c + d : c - d end)),
+    :isa_of_type => ("the use of the type `Int64` or `Float64`", :(begin x = c > 0 ? 1 : 2.0; (d isa typeof(x) ? c + d : c - d) + div(c, 2) end)),
+    :choice_of_step => ("`isa` cannot be decided", :(begin x = 1; for i in 1:Int(floor(abs(d))); x = d > 0 ? 1 : 2.0; end; (x isa Float64 ? c + d : c - d) + div(c, 2) end)),
+    :stored => ("an array whose element type depends on the data", :(begin if c > 0; a = [1, 2]; else; a = [1.0, 2.0]; end; a[1] = 3; eltype(a) === Float64 ? c + d : c - d end)),
+    :literal => ("what `vect` gives", :(begin x = c > 0 ? 1 : 2.0; y = [x, 3]; eltype(y) === Float64 ? c + d : c - d end)),
+    :array => ("an array whose element type depends on the data", :(begin y = c > 0 ? [1, 2] : [1.0, 2.0]; typeof(y[1]) === Float64 ? c + d : c - d end)),
+    :entries => ("an entry whose type depends on the data", :(begin x = c > 0 ? 1 : 2.0; y = [x for i in 1:3]; eltype(y) === Float64 ? c + d : c - d end)),
+    :tuple_field => (DECIDED, :(begin x = c > 0 ? 1 : 2.0; sum((v -> typeof(v) === Float64 ? c : -d).((x, 2.0))) end)),
+    :tuple_field_beside_array => ("a broadcast of an array and a tuple with a field whose type", :(begin x = c > 0 ? 1 : 2.0; sum(((u, v) -> typeof(v) === Float64 ? u : -d).([c, d], (x, 2.0))) end)),
+    :tuple_beside_value => ("a local function, which compares types", :(begin x = c > 0 ? 1 : 2.0; sum(((u, v, w) -> typeof(w) === Float64 ? u * v : -d).([c, d], (1.0, 2.0), x)) end)),
+    # Two integer types meet in one JAX type too, and the entries of a range are `Int`s there.
+    :chosen_integer => (DECIDED, :(begin x = ifelse(c > 0, Int32(1), 2); typeof(x) === Int64 ? c + d : c - d end)),
+    :chosen_integer_dotted => (DECIDED, :(begin x = ifelse.(c > 0, Int32(1), 2); typeof(x) === Int64 ? c + d : c - d end)),
+    :chosen_integer_entries => ("an entry whose type depends on the data", :(begin y = [ifelse(v > 0, Int32(1), 2) for v in [c, d]]; eltype(y) === Int64 ? c + d : c - d end)),
+    :narrow_range => ("a range of `Int32`s", :(begin r = 0.0; for i in Int32(1):Int32(3); r += typeof(i) === Int64 ? c : d; end; r end)),
+    :narrow_range_value => ("a range of `Int32`s", :(begin y = Int32(1):Int32(3); eltype(y) === Int64 ? c + d : c - d end)),
+    # A branch can give an array or a tuple from before it other types.
+    :branch_array => ("an array whose element type depends on the data", :(begin x = [1, 2]; if d > 0; x = [1.0, 2.0]; end; eltype(x) === Float64 ? c + d : c - d end)),
+    :branch_tuple => (DECIDED, :(begin t = (1.0, c); if d > 0; t = (1, c); end; typeof(t[1]) === Float64 ? c + d : c - d end)),
+    # Julia has several arrays for the one of JAX.
+    :view => ("only the element type and the number of dimensions", :(begin x = view([c, d, 1.0], 1:2); typeof(x) === Vector{Float64} ? c + d : c - d end)),
+    :flags => ("only the element type and the number of dimensions", :(begin x = [c, d] .> 0; typeof(x) === Vector{Bool} ? c + d : c - d end)),
+    :branch_range => ("only the element type and the number of dimensions", :(begin x = [1, 2, 3]; if d > 0; x = 1:3; end; typeof(x) === Vector{Int64} ? c + d : c - d end)),
+    :view_in_tuple => ("only the element type and the number of dimensions", :(begin t = (view([c, d], 1:2), c); typeof(t) === Tuple{Vector{Float64},Float64} ? c + d : c - d end)),
+    # A step can end early, with other types than its last statement leaves.
+    :at_break => (DECIDED, :(begin x = 1.0; for i in 1:5; if i > abs(d); x = 1; break; end; x = 1.5; end; typeof(x) === Float64 ? c + d : c - d end)),
+    :at_continue => (DECIDED, :(begin x = 1.0; r = 0.0; for i in 1:5; r += typeof(x) === Float64 ? c : d; x = 1; i > abs(d) && continue; x = 1.5; end; r end)),
+    :at_break_of_while => (DECIDED, :(begin x = 1.0; i = 1; while i < 6; x = 1; i > abs(d) && break; x = 1.5; i += 1; end; typeof(x) === Float64 ? c + d : c - d end)),
+    :at_inner_break => (DECIDED, :(begin x = 1.0; for i in 1:3; for j in 1:4; x = 1; j > abs(d) && break; x = 1.5; end; end; typeof(x) === Float64 ? c + d : c - d end)),
+    :changed_array => ("a loop that changes the type of `a`", :(begin a = [1, 2]; for i in 1:2; a = a .+ 0.5; end; eltype(a) === Float64 ? c + d : c - d end)),
+]
+# `div(c, 2)` compares the types of its operands. The integer that a loop makes a float has no part in it.
+const TRANSLATED = [
+    :beside => :(begin s = 0; for i in 1:3; s = s + d; end; s + div(c, 2) end),
+    :left_early => :(begin x = 1.0; for i in 1:5; if i > abs(d); break; end; x = x + 0.5; end; div(x, 2) + d end),
+    :left_while => :(begin x = 1.0; i = 1; while true; i > 4 && break; x = x + div(d, 2); i += 1; end; x end),
+    :skipped_steps => :(begin x = 1.0; for i in 1:3; for j in 1:4; j > abs(d) && continue; x = x + 0.5; end; i == 2 && continue; x = x * 1.5; end; div(x, 2) + d end),
+    :type_at_break => :(begin x = 1.0; for i in 1:3; for j in 1:4; x = 1; j > abs(d) && break; x = 1.5; end; x = 2.5; end; typeof(x) === Float64 ? c + d : c - d end),
+    :checked => :(begin c > 100 && error("too large"); x = c > 0 ? 1 : 2.0; x > 5 && throw(DomainError(x, "too large")); x + div(c, 2) end),
+    :other_arrays => :(begin x = view([c, d], 1:2); r = typeof(x) === Vector{Int64} ? c : d; r + (typeof(x) === Matrix{Float64} ? c : -2d) + (eltype(x) === Float64 ? 3c : d) end),
+    :branch_same_types => :(begin t = (1.0, c); x = [1.0, 2.0]; if d > 0; t = (2.0, d); x = [c, d]; end; (typeof(t[1]) === Float64 ? c + d : c - d) + (eltype(x) === Float64 ? sum(x) : c) end),
+    :thrown_arm => :(begin x = c < 100 ? c : error("too large"); div(x, 2) + d end),
+    :in_steps => :(begin s = 0.0; for i in 1:2; for j in 1:2; s = s + (typeof(s) === Float64 ? c * i : d * j); end; end; s end),
+    :functions => :(begin s = 0; for i in 1:3; s += d; end; max(abs(s), 1) + s^2 + exp(-abs(s)) + scaled(s, c) + div(c, 2) end),
+    :arrays => :(begin s = 0; for i in 1:3; s = s + d; end; sum(s .* [c, d]) + sum([s * v for v in [c, d]]) + div(c, 2) end),
+    :masked => :(begin s = 0; for i in 1:3; s += d; end; r = c > 0 ? scaled(s, c) : 0.0; r + div(c, 2) end),
+    :other_field => :(begin x = c > 0 ? 1 : 2.0; t = (; a = x, b = c); typeof(t.b) === Float64 ? t.a + d : t.a - d end),
+    :other_record => :(begin x = c > 0 ? 1 : 2.0; t = (; a = x, b = c); typeof(t) === NamedTuple{(:a, :z),Tuple{Float64,Float64}} ? c + d : c - d end),
+    :tuple_broadcast => :(sum((v -> typeof(v) === Float64 ? c : -d).((1, 2.0)))),
+    :tuple_beside_array => :(sum(((u, v) -> typeof(v) === Float64 ? u : -d).([c, d], (1.0, 2.0)))),
+    :tuple_of_integers => :(sum(((u, v) -> typeof(v) === Float64 ? u : -d * v).([c, d], (1, 2)))),
+    :whole_tuple => :(sum(((v, t) -> typeof(v) === Float64 ? v * t[2] : t[1]).([c, d], Ref((3.0, 2.0))))),
+    :known_method => :(begin y = kind(1) + kind(c); typeof(y) === Float64 ? y * c : d end),
+    :chosen_integer_sum => :(begin x = ifelse(c > 0, Int32(1), 2); typeof(x + 1) === Int64 ? c + x : d end),
+    :chosen_signs => :(begin x = ifelse(c > 0, UInt32(1), Int32(-1)); typeof(x) === Int64 ? c + d : c - d end),
+    :widened_range => :(begin r = 0.0; for i in Int32(1):3; r += typeof(i) === Int64 ? c * i : d; end; r end),
+]
+for (name, body) in [[name => last(program) for (name, program) in REFUSED]; TRANSLATED]
+    f = Symbol(:program_, name)
+    @eval @traceable $f(c, d) = $body
+    @eval @kernel $(Symbol(:device_, name))(c::Float64, d::Float64) = begin r = $f(c, d) end
+    @eval @kernel $(Symbol(:host_, name))(d::Float64, c::Float64) = begin
+        q = $f(c, c)
+        r = d * q
+    end
+end
+# A scan reads its carry, and a loop the entries of a tuple, as one type.
+@kernel scanned(v::Vector{Float64}) = begin
+    s = scan(v; init = 1) do a, u
+        b = typeof(a) === Float64 ? a + u : 2u
+        (b, b)
+    end
+    r = sum(s)
+end
+@traceable over_tuple(c) = begin r = 0.0; for (i, x) in enumerate((1, 2.0)); r += i * (typeof(x) === Float64 ? c : -c); end; r end
+@kernel tuple_entries(d::Float64, c::Float64) = begin
+    q = over_tuple(c)
+    r = d * q
+end
+end
+@testset "jax_source: the types that a branch or a loop gives a value" begin
+    kernel(side, name) = getglobal(JAXKeptTypes, Symbol(side, name))
+    for (name, (message, _)) in JAXKeptTypes.REFUSED
+        @testset "$name" begin
+            @test_throws message jax_source(kernel(:device_, name); have = (:c, :d), want = :r)
+            @test_throws message jax_source(kernel(:host_, name); have = (:d, :c), want = :r, data = (:c,))
+        end
+    end
+    @test_throws "a scan whose steps change the type of its carry" jax_source(JAXKeptTypes.scanned; have = (:v,), want = :r)
+    @test_throws "a loop over a tuple whose entries have several types" jax_source(JAXKeptTypes.tuple_entries;
+        have = (:d, :c), want = :r, data = (:c,))
+    inputs = ((7.0, 2.0), (-7.0, 2.0), (0.5, -2.0))
+    names = first.(JAXKeptTypes.TRANSLATED)
+    rk_jax_test_cases([[(; name = "$name at $args", kernel = kernel(:device_, name), args, have = (:c, :d), data = (),
+                           want = :r, grad = false) for name in names for args in inputs];
+                       [(; name = "$name in prepare_data at $args", kernel = kernel(:host_, name), args, have = (:d, :c),
+                           data = (:c,), want = :r, grad = false) for name in names for args in inputs]])
+end
+
+# Any other call that writes a placeholder is refused as well: the module would not load.
+module JAXPlaceholder
+using ReactiveKernels
+import ReactiveKernelsJAX
+unknown(x) = x
+ReactiveKernelsJAX.elementwise(::typeof(unknown)) = "_unknown" => "def _unknown(x):\n    return x is <type>"
+@kernel kernel(c::Float64) = begin r = unknown(c) end
+end
+@testset "jax_source: no placeholder in the finished text" begin
+    check = ReactiveKernelsJAX._jax_check_placeholders
+    @test_throws "`if (<type> is x):`" check("def f(x):\n    if (<type> is x):\n        return x")
+    @test_throws JAXEmissionError check("    return g(<function abs>)")
+    # A helper of the module is read as well.
+    @test_throws "`return x is <type>`" jax_source(JAXPlaceholder.kernel; have = (:c,), want = :r)
+    for line in ("x < y", "(x<<2)", "x <= y", "f(\"<type>\")", "f('<a>')", "# Julia's <type>",
+                 "\"\"\"A <type>\nof \"x\" <b>.\"\"\"", "f(\"a \\\" <b\")", "# it's\nf('<a>')")
+        @test check(line) === nothing
+    end
+end

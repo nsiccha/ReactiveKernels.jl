@@ -78,13 +78,16 @@ mutable struct _HostState
     made::Set{Symbol}    # those of them that the assignment being translated gives a new array
     viewed::Set{String}  # the code of each `view`, and the names that may be one: `+v` is the view itself
     given::Dict{Symbol,Tuple{Symbol,String}} # what each of `spelled` has (`_host_given_kind`), and its code
+    jumped::Vector{Dict{Symbol,_PyVal}} # the locals at each `break` and `continue` of the loop around
+                         # the statement, in a program that compares types (`_host_loop_locals`)
 end
 _HostState(frame::Set{String} = Set{String}(); in_function::Bool = false) =
     _HostState(frame, Set{String}(), Set{String}(), Set{String}(), in_function, 0, Any[],
                Set{Symbol}(), Set{String}(), Set{String}(), Dict{String,Symbol}(),
                Set{Tuple{String,String}}(), Set{String}(), false, "", Set{Tuple{String,String}}(),
                _JaxAddedStore[], _JaxAddedStore[], Set{String}(), Dict{Symbol,Any}(), Dict{String,Bool}(), Set{Symbol}(),
-               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}())
+               _HostLoop[], Set{String}(), Set{String}(), Set{Symbol}(), Set{String}(), Dict{Symbol,Tuple{Symbol,String}}(),
+               Dict{Symbol,_PyVal}[])
 # What `h` knows, to go back to after a translation that is thrown away.
 _host_remember(h::_HostState) = Any[(x = getfield(h, k); x isa Union{AbstractSet,AbstractDict,AbstractVector} ? copy(x) : x)
                                     for k in 1:fieldcount(_HostState)]
@@ -367,7 +370,7 @@ function _host_read_captures(ctx::_JaxContext, a::_PyVal)
                                            f.source_captures, f.write_error)), a.static)
 end
 # A local read in place (appended to, indexed, measured, iterated).
-_host_raw(ctx::_JaxContext, ex) = ex isa Symbol && haskey(ctx.locals, ex) ? ctx.locals[ex] :
+_host_raw(ctx::_JaxContext, ex) = ex isa Symbol && haskey(ctx.locals, ex) ? _jax_one_entry_type(ctx, ctx.locals[ex]) :
     _jax_expr(ctx, ex)
 _host_list(ctx::_JaxContext, @nospecialize(T)) = _PyVal("[]", T, true)
 
@@ -529,7 +532,7 @@ function _host_rebound_arguments!(ctx::_JaxContext, f)
         for names in (h.lists, h.maybe)
             v.code in names && push!(names, name)
         end
-        ctx.locals[p] = _PyVal(name, v.T, true)
+        ctx.locals[p] = _host_renamed(ctx, name, v)
     end
 end
 # Those of the locals `names` that `ex` stores into, in a function that it calls too.
@@ -1576,8 +1579,11 @@ function _host_own!(ctx::_JaxContext, s::Symbol; stores::Bool = true)
     v.code in ctx.host.lists && push!(ctx.host.lists, name)
     v.code in ctx.host.maybe && push!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
-    ctx.locals[s] = _PyVal(name, v.T, true)
+    ctx.locals[s] = _host_renamed(ctx, name, v)
 end
+# `v` under a name of this frame.
+_host_renamed(ctx::_JaxContext, name, v::_PyVal) =
+    _PyVal(name, v.T, true, "", "", 0, _jax_typed_origin(ctx, v, nothing))
 
 # `v` as an array like `target` stores it. NumPy cuts off what an array of integers
 # does not hold, where Julia throws an InexactError.
@@ -1689,7 +1695,7 @@ function _host_deep_copy!(ctx::_JaxContext, s::Symbol, v::_PyVal)
     for a in ctx.host.missed, (x, y) in _host_joined_names(ctx, a)
         (x === s) == (y === s) || push!(ctx.host.apart, (name, ctx.locals[x === s ? y : x].code))
     end
-    ctx.locals[s] = _PyVal(name, v.T, true)
+    ctx.locals[s] = _host_renamed(ctx, name, v)
 end
 # The local that lacks a store. "a before statement 2" is a name of the pass.
 _host_missing_name(a::_JaxAddedStore) =
@@ -2020,7 +2026,7 @@ function _host_listify!(ctx::_JaxContext, s::Symbol)
     delete!(ctx.host.maybe, name)
     push!(ctx.host.safe, name)
     delete!(ctx.host.deep, name)
-    ctx.locals[s] = _PyVal(name, v.T, true)
+    ctx.locals[s] = _host_renamed(ctx, name, v)
 end
 
 # What `push!`/`append!` grows: a list or a set as it is; any other local
@@ -2103,7 +2109,7 @@ function _host_prepare!(ctx::_JaxContext, bodies; conditional::Bool = false)
                 # The frame's name holds the value the outer one did.
                 _host_share!(ctx.host, name, v.code)
                 _host_note_rows!(ctx.host, name, v)
-                ctx.locals[s] = _jax_is_constant(v) ? _PyVal(name, v.T, true, "", "", 0, v.origin) : _PyVal(name, v.T, true)
+                ctx.locals[s] = _jax_is_constant(v) ? _PyVal(name, v.T, true, "", "", 0, v.origin) : _host_renamed(ctx, name, v)
             end
         elseif conditional && s in assigned
             name = _jax_fresh(ctx, s)
@@ -2117,8 +2123,8 @@ end
 _host_outer_locals(ctx::_JaxContext, before) =
     Dict{Symbol,_PyVal}(s => get(ctx.locals, s, v) for (s, v) in before)
 # Those a loop's body leaves: one it declares `local`, or that a header `i = 1:n` in `specs`
-# gives its values, was another variable there.
-function _host_loop_locals(ctx::_JaxContext, before, body, specs = ())
+# gives its values, was another variable there. `jumped`: the locals where a step ended early.
+function _host_loop_locals(ctx::_JaxContext, before, jumped, body, specs = ())
     after, own = _host_outer_locals(ctx, before), _jax_declared_locals!(Set{Symbol}(), body)
     _each(spec -> Meta.isexpr(spec.args[1], :outer) || _jax_binder_names!(own, spec.args[1]), specs)
     _each(n -> haskey(before, n) && (after[n] = before[n]), own)
@@ -2126,8 +2132,36 @@ function _host_loop_locals(ctx::_JaxContext, before, body, specs = ())
     for (n, v) in before
         v.origin === after[n].origin || (sometimes = _jax_sometimes(v, after[n])) === nothing ||
             (after[n] = _jax_with_origin(after[n], sometimes))
+        _jax_keeps_types(ctx) || continue
+        # The condition that chose the type belongs to a step, and there may be none.
+        after[n] === v || (after[n] = _jax_without_choice(after[n]))
+        for w in _PyVal[v; _PyVal[_jax_without_choice(left[n]) for left in jumped if haskey(left, n) && !(n in own)]]
+            _jax_types_within(w, after[n]) || (after[n] = _host_local_of_types(ctx, n, after[n], w))
+        end
     end
     after
+end
+# The local `n`, which holds `v` or `other`, with the types of both (`_jax_keeps_types`).
+_host_local_of_types(ctx::_JaxContext, n::Symbol, v::_PyVal, other::_PyVal) =
+    _jax_local_of_types(ctx, n, v, other, _PyVal(v.code, _host_join(v.T, other.T), true, "", "", 0, v.origin))
+# A loop whose step gives a local another type than it began with. Where types are compared, the
+# body is translated again with the types of both.
+function _host_settled_types(translate, ctx::_JaxContext)
+    _jax_keeps_types(ctx) || return translate()
+    while true
+        locals, known, values = copy(ctx.locals), _host_remember(ctx.host), copy(ctx.scope.values)
+        lines = length(ctx.scope.lines)
+        result = translate()
+        changed = Dict{Symbol,_PyVal}(n => ctx.locals[n] for (n, v) in locals if !_jax_types_within(ctx.locals[n], v))
+        isempty(changed) && return result
+        empty!(ctx.locals); merge!(ctx.locals, locals)
+        _host_go_back!(ctx.host, known)
+        empty!(ctx.scope.values); merge!(ctx.scope.values, values)
+        resize!(ctx.scope.lines, lines)
+        for (n, left) in changed
+            ctx.locals[n] = _host_local_of_types(ctx, n, locals[n], left)
+        end
+    end
 end
 
 # --- statements -----------------------------------------------------------------------
@@ -2146,7 +2180,11 @@ function _host_return(ctx::_JaxContext, ex)
     push!(ctx.host.returns, v)
     _PyVal("None", Union{}, true)
 end
-_host_jump(ctx::_JaxContext, keyword) = (_jax_emit!(ctx, keyword); _PyVal("None", Union{}, true))
+function _host_jump(ctx::_JaxContext, keyword)
+    _jax_emit!(ctx, keyword)
+    _jax_keeps_types(ctx) && push!(ctx.host.jumped, copy(ctx.locals))
+    _PyVal("None", Union{}, true)
+end
 
 # One arm of a conditional: its statements one level in; `result`, when given,
 # takes its value. Returns its value's type.
@@ -2372,12 +2410,14 @@ function _host_iterable(ctx::_JaxContext, iter)
         if f === Colon() && length(args) == 2
             lo, hi = _jax_expr(ctx, args[1]), _jax_expr(ctx, args[2])
             _each(v -> _jax_python_value(ctx, v), (lo, hi))
+            _jax_range_of_ints(ctx, lo, hi)
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
             return "range(" * lo.code * ", " * _jax_plus_one(_jax_range_end(ctx, hi)) * ")", Int
         elseif f === Colon() && length(args) == 3
             lo, step, hi = _vector(a -> _jax_expr(ctx, a), _PyVal, args)
             _each(v -> _jax_python_value(ctx, v), (lo, step, hi))
+            _jax_range_of_ints(ctx, lo, step, hi)
             any(v -> v.T isa Type && v.T <: AbstractFloat, (lo, step, hi)) &&
                 _jax_error("a floating-point range `", iter, "` cannot use Python's integer range", _jax_where(ctx))
             stop = "(" * _jax_range_end(ctx, hi).code * ") + (1 if " * step.code * " > 0 else -1)"
@@ -2397,6 +2437,7 @@ function _host_iterable(ctx::_JaxContext, iter)
                 f === values && return x.code * ".values()", Base.valtype(x.T)
                 return x.code * ".keys()", Base.keytype(x.T)
             end
+            _host_one_type(ctx, x)
             f === values && return x.code, _jax_eltype(x.T)
             f === pairs && return "enumerate(" * x.code * ", 1)", Tuple{Int,_jax_eltype(x.T)}
             if f === eachindex && _jax_is_array(x.T)
@@ -2447,7 +2488,7 @@ function _host_iterable_value(ctx::_JaxContext, x::_PyVal)
         return helper * "(" * x.code * ")", eltype(T)
     end
     T isa Type && T <: AbstractDict && return x.code * ".items()", Tuple{Base.keytype(T),Base.valtype(T)}
-    T isa Type && T <: Tuple && return x.code, promote_type(fieldtypes(T)...)
+    T isa Type && T <: Tuple && return _host_one_type(ctx, x).code, promote_type(fieldtypes(T)...)
     if T isa Type && T <: AbstractArray && ndims(T) > 1
         helper = _jax_module_helper!(ctx.mod, "_RKColumnMajor", _HOST_COLUMN_MAJOR)
         return helper * "(" * x.code * ")", eltype(T)
@@ -2458,6 +2499,16 @@ function _host_iterable_value(ctx::_JaxContext, x::_PyVal)
     T isa Type && T <: AbstractArray || T isa Type && T <: AbstractRange ||
         _jax_error("iterating a `", T, "` has no host translation", _jax_where(ctx))
     x.code, eltype(T)
+end
+
+# A loop reads each entry of a tuple as one type, the promoted one.
+function _host_one_type(ctx::_JaxContext, x::_PyVal)
+    _jax_keeps_types(ctx) && _jax_is_tuple(x.T) || return x
+    types = x.origin isa _JaxRecordLayout ? _unique(T for f in x.origin.fields for T in _jax_value_types(f)) :
+        _unique(fieldtypes(x.T))
+    length(types) > 1 && _jax_error("a loop over a tuple whose entries have several types, ",
+                                    "in a program that compares types", _jax_where(ctx))
+    x
 end
 
 # Host preparation may read all concrete data. A Python iterator in a JAX
@@ -2600,10 +2651,18 @@ function _host_gives_new(ctx::_JaxContext, f, k::Int)
 end
 _jax_defines_function(ex) = ex isa Expr && (ex.head === :function || ex.head === :(=) && Meta.isexpr(ex.args[1], (:call, :where)) ||
     ex.head === :(=) && Meta.isexpr(ex.args[2], :->) || _any_of(_jax_defines_function, ex.args))
+# Returns the locals at each `break` and `continue` of this loop (`_host_jump`).
 function _host_loop_body!(ctx::_JaxContext, body)
-    _jax_hide_body_locals!(ctx, body)
-    _host_body!(ctx, body)
-    _host_check_rows!(ctx, nothing; owned = true)
+    outer = ctx.host.jumped
+    ctx.host.jumped = Dict{Symbol,_PyVal}[]
+    try
+        _jax_hide_body_locals!(ctx, body)
+        _host_body!(ctx, body)
+        _host_check_rows!(ctx, nothing; owned = true)
+        ctx.host.jumped
+    finally
+        ctx.host.jumped = outer
+    end
 end
 
 # The arrays that the header of a loop reads and that its body writes into through a function,
@@ -2632,7 +2691,8 @@ function _host_loop!(ctx::_JaxContext, specs, body, wanted, inner)
     _HostLoop(names, Dict{String,Set{Symbol}}(c => kinds(c) for c in keys(names) if c in h.safe), Dict{String,String}(),
               Set{Tuple{Symbol,Symbol}}(), inner)
 end
-function _host_for(ctx::_JaxContext, ex)
+_host_for(ctx::_JaxContext, ex) = _host_settled_types(() -> _host_known_for(ctx, ex), ctx)
+function _host_known_for(ctx::_JaxContext, ex)
     known = isempty(ctx.host.loops) ? nothing : get(last(ctx.host.loops).inner, ex, nothing)
     known === nothing ? _host_for(ctx, ex, Set{Tuple{Symbol,Symbol}}(), IdDict{Any,Any}()) : _host_for(ctx, ex, known...)
 end
@@ -2648,7 +2708,7 @@ function _host_for(ctx::_JaxContext, ex, wanted::Set{Tuple{Symbol,Symbol}}, inne
     facts = _host_facts(ctx.host)
     indent, copied = ctx.scope.indent, copy(ctx.host.passed)
     _host_passed!(ctx, body)
-    try
+    jumped = try
         for spec in specs
             _jax_emit!(ctx, _host_iteration!(ctx, spec) * ":")
             ctx.scope.indent += 1
@@ -2677,13 +2737,14 @@ function _host_for(ctx::_JaxContext, ex, wanted::Set{Tuple{Symbol,Symbol}}, inne
           sort!(collect(loop.held); rev = true))
     # The outer locals keep their names; the body's own end with it. The
     # loop runs its body any number of times, none included.
-    after = _host_loop_locals(ctx, before, body, specs)
+    after = _host_loop_locals(ctx, before, jumped, body, specs)
     empty!(ctx.locals); merge!(ctx.locals, after)
     _host_join_facts!(ctx.host, facts, _host_facts(ctx.host); owned = true)
     _PyVal("None", Nothing, true)
 end
 
-function _host_while(ctx::_JaxContext, ex)
+_host_while(ctx::_JaxContext, ex) = _host_settled_types(() -> _host_repeated(ctx, ex), ctx)
+function _host_repeated(ctx::_JaxContext, ex)
     condition_ex, body = ex.args
     _host_prepare!(ctx, Any[condition_ex, body])
     _host_loop_arrays!(ctx, Expr(:block, condition_ex, body))
@@ -2701,13 +2762,13 @@ function _host_while(ctx::_JaxContext, ex)
     facts, copied = _host_facts(ctx.host), copy(ctx.host.passed)
     _host_passed!(ctx, Expr(:block, condition_ex, body))
     ctx.scope.indent += 1
-    try
+    jumped = try
         _host_loop_body!(ctx, body)
     finally
         ctx.scope.indent -= 1
         ctx.host.passed = copied
     end
-    after = _host_loop_locals(ctx, before, body)
+    after = _host_loop_locals(ctx, before, jumped, body)
     empty!(ctx.locals); merge!(ctx.locals, after)
     _host_join_facts!(ctx.host, facts, _host_facts(ctx.host); owned = true)
     _PyVal("None", Nothing, true)
@@ -2744,7 +2805,7 @@ function _host_nested_function!(ctx::_JaxContext, hint, params::Vector{Symbol}, 
         for (p, n, T) in _zip(params, names, types)
             ctx.locals[p] = _PyVal(n, T, true)
         end
-        _jax_python_value(ctx, _host_read(ctx, build()))
+        _jax_one_type(ctx, _jax_python_value(ctx, _host_read(ctx, build())))
     finally
         ctx.scope = outer
         empty!(ctx.locals); merge!(ctx.locals, saved[1])
@@ -2862,7 +2923,7 @@ _host_inline_or_function(ctx::_JaxContext, hint, bound::Vector{Symbol}, ex) =
 function _host_inline_or_function(build, ctx::_JaxContext, hint, bound::Vector{Symbol}, ex = nothing)
     locals, known = copy(ctx.locals), _host_remember(ctx.host)
     v, lines = _host_capture(build, ctx)
-    _jax_python_value(ctx, v)
+    _jax_one_type(ctx, _jax_python_value(ctx, v))
     isempty(lines) && return v.code, v.T
     empty!(ctx.locals); merge!(ctx.locals, locals)
     _host_go_back!(ctx.host, known)
@@ -4038,7 +4099,10 @@ Base.@nospecializeinfer function _host_scan(ctx::_JaxContext, recipe::Recipe,
     types = Any[inputs[1].T; [eltype(inputs[i].T) for i in iterated]; [inputs[i].T for i in shared]]
     closed = Any[nothing; fill(nothing, length(iterated));
                  [_jax_closed_callable(inputs[i]) for i in shared]]
+    _each(v -> _jax_one_type(ctx, v), inputs)
     step, wants, _ = _jax_plan_function!(ctx, :step, body, types; closed)
+    _each(v -> _jax_one_type(ctx, v), wants)
+    _jax_one_carry_type(ctx, inputs[1], wants[1])
     E = _jax_typeof(wants[2])
     carry = _jax_fresh(ctx, :carry)
     outputs = _jax_fresh(ctx, :outputs)
@@ -4149,6 +4213,12 @@ function _host_function_call(ctx::_JaxContext, f, args::Vector{_PyVal})
     v = _jax_traceable_call(_host_call_context(ctx, f, args), f, args)
     v === nothing && _jax_error("the host call of `", f, "` needs recorded or provided Julia source", _jax_where(ctx))
     v
+end
+
+# What is known of the types of a call that gives one of the values `returned`, or `nothing`.
+function _host_returned_types(ctx::_JaxContext, returned)
+    v = foldl((a, b) -> _jax_types_within(b, a) ? a : _host_local_of_types(ctx, :returned, a, b), returned)
+    _jax_typed_origin(ctx, v, nothing)
 end
 
 # A `@traceable` helper on the host: a module-level function of its body. The
@@ -4283,6 +4353,9 @@ function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body
         symbols = isempty(returned) ? nothing : _jax_symbols(first(returned))
         _all_of(value -> _jax_symbols(value) == symbols, returned) || (symbols = nothing)
         ctx.mod.helper_names[(:host_traceable_symbols, name)] = symbols
+        # A `return` inside a branch gives one of several types.
+        _jax_keeps_types(ctx) && !isempty(inner.host.returns) &&
+            (ctx.mod.helper_names[(:host_returned_types, name)] = _host_returned_types(ctx, returned))
         ctx.mod.helper_names[(:host_traceable_owned, name)] = owned
         isempty(owned) && (ctx.mod.helper_names[plain] = name)
         # The key has the address of `f`, which nothing else may get.
@@ -4295,8 +4368,9 @@ function _host_function_call(caller::_JaxContext, f, names::Vector{Symbol}, body
               for (p, a) in _zip(params, passed)]
     isempty(owned) || _host_check_held(ctx, f, given, before)
     symbols = ctx.mod.helper_names[(:host_traceable_symbols, name)]
+    origin = something(get(ctx.mod.helper_names, (:host_returned_types, name), nothing), Some(symbols))
     call = _jax_bind!(ctx, :value, _PyVal(name * "(" * _jax_args(passed) * ")", T, true,
-                                         "", "", 0, symbols))
+                                         "", "", 0, origin))
     branch = get(ctx.mod.helper_names, (:host_branch_result, name), nothing)
     branch === nothing ? call : _jax_function_return!(ctx, branch..., call.code)
 end
@@ -6225,7 +6299,7 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         first_line = length(scope.lines) + 1
         T = T0
         local_val = try
-            v = _jax_expr(ctx, ex)
+            v = _jax_one_type(ctx, _jax_expr(ctx, ex))
             if _jax_translation_only(v)
                 _host_lines!(ctx, first_line)
                 v
