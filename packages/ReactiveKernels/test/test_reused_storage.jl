@@ -392,6 +392,78 @@ end
         @test vectorize(prepare(kernel; bound); batched = :theta)(thetas) ≈ [julia(h, equal, rest...) for h in eachcol(thetas)]
     end
 end
+# The same without cells: what reads no position is computed once and read by each of them.
+@kernel rs_shared_call(theta, w) = begin a = buffered(w); s = sum(theta .* a); b = buffered(theta .+ 1); y = s + sum(b) end
+@kernel rs_shared_record(theta, w) = begin r = (; a = buffered(w), n = 2); s = sum(theta .* r.a); y = s + sum(buffered(theta .+ 1)) end
+@kernel rs_shared_mapped(theta, w) = begin a = map(buffered, (w,)); s = sum(theta .* a[1]); y = s + sum(buffered(theta .+ 1)) end
+@kernel rs_shared_entry(theta, w) = begin p = plate(w[1:1]) do x; buffered(w .* x); end; s = sum(theta .* p[1]); y = s + sum(buffered(theta .+ 1)) end
+@kernel rs_shared_total(theta, w) = begin p = sum(plate(w[1:1]) do x; buffered(w .* x); end); s = sum(theta .* p); y = s + sum(buffered(theta .+ 1)) end
+@kernel rs_shared_two(theta, w) = begin (a, n) = (buffered(w), sum(w)); s = sum(theta .* a) + 0 * n; y = s + sum(buffered(theta .+ 1)) end
+@kernel rs_shared_pair(theta, w) = begin (a, n) = paired(w); s = sum(theta .* a) + 0 * n; y = s + sum(buffered(theta .+ 1)) end
+@testset "position batching without cells: $name" for (name, kernel) in (
+        ("a call", rs_shared_call), ("a record", rs_shared_record), ("a function of Julia", rs_shared_mapped),
+        ("the entry of one cell", rs_shared_entry), ("the total of one cell", rs_shared_total),
+        ("two values", rs_shared_two), ("two values of a call", rs_shared_pair))
+    thetas, w = [0.1 0.4 0.7; 0.2 0.5 0.8], [1.0, 2.0]
+    want = [sum(h .* fresh(w)) + sum(fresh(h .+ 1)) for h in eachcol(thetas)]
+    @test [prepare(kernel)(h, w) for h in eachcol(thetas)] ≈ want
+    for options in ((;), (; reuse = true), (; schedule = NativeScheduling(chunk_size = 3, workers = 1)))
+        k = vectorize(prepare(kernel); batched = :theta, options...)
+        @test k(thetas, w) ≈ want
+        @test k(thetas, w) ≈ want
+    end
+    @test vectorize(prepare(kernel; bound = (; w)); batched = :theta)(thetas) ≈ want
+end
+@kernel rs_batched_number(x::Float64, w::V) = begin a = buffered(w); s = x * a[1]; b = buffered(w .* x); y = s + b[2] end
+@testset "batched numbers" begin
+    xs = [0.1, 0.5, 0.9]
+    want = [x * fresh(W)[1] + fresh(W .* x)[2] for x in xs]
+    @test prepare_batched(rs_batched_number; batched = :x)(xs, W) ≈ want
+    @test vectorize(prepare(rs_batched_number); batched = :x)(xs, W) ≈ want
+end
+# One object stands for one value where cells share a call, so a call that reads such an array is computed for
+# each of its values.
+plus_one(v) = sum(v) + 1.0
+@kernel rs_read_shared(theta, t, g) = begin c = plate(t) do x; v = g(x); plus_one(v); end; y = theta[1] * sum(c) end
+@kernel rs_read_shared_mapped(theta, t, g) = begin c = plate(t) do x; v = map(g, (x,)); plus_one(v[1]); end; y = theta[1] * sum(c) end
+@kernel rs_read_shared_record(theta, t, g) = begin c = plate(t) do x; v = (; a = g(x)); plus_one(v.a); end; y = theta[1] * sum(c) end
+@kernel rs_read_shared_twice(theta, t, g) = begin c = plate(t) do x; v = g(x); u = plus_one(v); u + sum(v); end; y = theta[1] * sum(c) end
+@testset "cells that share a call of an overwritten array: $name" for (name, kernel, cell) in (
+        ("a call", rs_read_shared, plus_one), ("a function of Julia", rs_read_shared_mapped, plus_one),
+        ("a record", rs_read_shared_record, plus_one), ("two reads", rs_read_shared_twice, v -> plus_one(v) + sum(v)))
+    thetas, t = [0.1 0.4 0.7; 0.2 0.5 0.8], [[1.0, 2.0], [3.0, 5.0], [1.0, 2.0], [4.0, 1.0]]
+    want = [h[1] * sum(cell(fresh(x)) for x in t) for h in eachcol(thetas)]
+    for g in (buffered, fresh, PROGRAM)
+        @test [prepare(kernel)(h, t, g) for h in eachcol(thetas)] ≈ want
+        for reuse in (false, true)
+            k = vectorize(prepare(kernel); batched = :theta, reuse)
+            @test k(thetas, t, g) ≈ want
+            @test k(thetas, t, g) ≈ want
+        end
+        @test vectorize(prepare(kernel; bound = (; t, g)); batched = :theta)(thetas) ≈ want
+    end
+end
+# A scan of which only one entry is read gives that entry itself.
+@kernel rs_scan_entry(x::V, w::V, s::V, t::Vector{V}) = begin
+    y = sum(plate(t) do ti; p = scan(s; init = 0.0) do r, a; (r + a, buffered(a .* w)); end; sum(p[end] .* ti) + sum(buffered(x .* ti)); end)
+end
+@kernel rs_scan_state(x::V, w::V, s::V, t::Vector{V}) = begin
+    y = sum(plate(t) do ti; p = scan(s; init = w) do r, a; q = buffered(a .* w); (q, q); end; l = p[end]; sum(l .* ti) + sum(buffered(x .* ti)); end)
+end
+@kernel rs_scan_first(x::V, w::V, s::V, t::Vector{V}) = begin
+    y = sum(plate(t) do ti; p = scan(s; init = 0.0) do r, a; (r + a, buffered(a .* w)); end; sum(p[1] .* ti) + sum(buffered(x .* ti)); end)
+end
+# The entries of several steps are one array, in plain Julia too, so the first is read of a scan of one step.
+@testset "an entry of a scan in a cell: $name" for (name, kernel, s) in (
+        ("the last", rs_scan_entry, [1.5, 0.5, 0.8]), ("the last state", rs_scan_state, [1.5, 0.5, 0.8]), ("the first", rs_scan_first, [1.5]))
+    inputs = (; x = [0.4, 0.3], w = W, s, t = [[1.0, 2.0], [3.0, 5.0], [1.0, 2.0]])
+    want = sum(sum(fresh(last(s) .* W) .* ti) + sum(fresh(inputs.x .* ti)) for ti in inputs.t)
+    for prepared in (prepare, prepare_nonallocating), names in ((), (:t,), (:s,), (:w, :s), (:w, :s, :t), (:x, :w, :s, :t))
+        rest = [v for (name, v) in pairs(inputs) if !(name in names)]
+        k = prepared(kernel; bound = NamedTuple{names}(inputs))
+        @test k(rest...) ≈ k(rest...) ≈ want
+    end
+end
 # With one cell the total of a plate, and its first entry, are the array of that cell.
 @kernel rs_one_cell(x::V, w::V, one::V) = begin
     t = sum(plate(one) do a; buffered(a .* x); end)

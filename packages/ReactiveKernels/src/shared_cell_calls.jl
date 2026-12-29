@@ -540,6 +540,7 @@ function _shared_cell_calls(g::Graph, recipes::Vector{Recipe}, varying::Set{Valu
                             readable, one_object::Set{ValueId};
                             package_calls_only::Bool = false)
     rewritten = Recipe[]
+    compared = Set{ValueId}()
     for q in recipes
         if _shared_call_op(q.op) && !q.effectful && length(q.outputs) == 1
             ids = ValueId[canon_id(g, v.id) for v in q.inputs]
@@ -557,12 +558,19 @@ function _shared_cell_calls(g::Graph, recipes::Vector{Recipe}, varying::Set{Valu
                         readable[q.id] = shared
                         push!(one_object, output)
                         push!(rewritten, shared)
+                        union!(compared, (id for id in ids if id in varying))
                         continue
                     end
                 end
             end
         end
         push!(rewritten, q)
+    end
+    # One object is taken for one value, also in a later cell, and a table keeps it.
+    owned, asked = _kept_behind(g, rewritten, compared)
+    for (i, q) in enumerate(rewritten)
+        kept = _kept_recipe(q, owned, asked)
+        kept === q || (rewritten[i] = readable[q.id] = kept)
     end
     rewritten
 end
