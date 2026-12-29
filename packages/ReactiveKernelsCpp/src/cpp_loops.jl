@@ -536,32 +536,42 @@ function _cpp_generator_call(ctx, f, arguments)
     operands = filter(!_cpp_is_keyword, arguments)
     Meta.isexpr(last(operands), :generator) && length(operands) <= 2 ||
         _cpp_error(ctx, "`", f, "` over a generator takes at most a function beside it")
-    # The function is no part of the generator, whose variables it does not read.
-    g = length(operands) == 1 ? identity : _cpp_expr(ctx, first(operands))
-    g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
     generator = last(operands)
-    isempty(keywords) && return _cpp_generator_reduction(ctx, f, g, generator, nothing)
-    init = last(only(keywords))
-    # Julia computes the sequences before `init`, and the elements after it.
-    filtered = Meta.isexpr(generator.args[2], :filter)
-    iterators = filtered ? generator.args[2].args[2:end] : generator.args[2:end]
-    if all(x -> Meta.isexpr(x, :(=), 2), iterators) && any(x -> _cpp_changes_sequence(init, x.args[2]), iterators)
-        values = _cpp_values_in_order!(ctx, Any[x.args[2] for x in iterators], keywords, 1:length(iterators)+1)
+    if isempty(keywords)
+        g = length(operands) == 1 ? identity : _cpp_expr(ctx, first(operands))
+        initial = nothing
+    else
+        # Julia computes the sequences at the generator's place in the call, and
+        # its elements only in the reduction. A computed `init` can come first.
+        # The order matters even without common names (aliases, exceptions).
+        filtered = Meta.isexpr(generator.args[2], :filter)
+        iterators = filtered ? generator.args[2].args[2:end] : generator.args[2:end]
+        all(x -> Meta.isexpr(x, :(=), 2), iterators) ||
+            _cpp_error(ctx, "unsupported generator iterator")
+        positional = Any[operands[1:end-1]..., (x.args[2] for x in iterators)...]
+        steps = Int[]
+        for step in Emission.call_order(arguments)
+            if step == length(operands)
+                append!(steps, step:length(positional))
+            else
+                push!(steps, step < length(operands) ? step : length(positional) + 1)
+            end
+        end
+        values = _cpp_values_in_order!(ctx, positional, keywords, steps)
         values isa _CppValue && return _cpp_bottom!(ctx, values)
         sequences, given = values
+        # An empty splat before the generator passes no function.
+        g = length(sequences) == length(iterators) ? identity : popfirst!(sequences)
+        length(sequences) == length(iterators) ||
+            _cpp_error(ctx, "`", f, "` over a generator takes at most a function beside it")
         iterators = Any[Expr(:(=), x.args[1], _CppEvaluated(v)) for (x, v) in _zip(iterators, sequences)]
         generator = Expr(:generator, generator.args[1],
             (filtered ? (Expr(:filter, generator.args[2].args[1], iterators...),) : iterators)...)
         initial = _cpp_value(ctx, last(only(given)))
-    else
-        initial = _cpp_value(ctx, _cpp_expr(ctx, init))
     end
+    g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
     _cpp_generator_reduction(ctx, f, g, generator, initial)
 end
-# Whether `init` may change what the expression `sequence` gives: it assigns a name or writes an
-# array, and names what `sequence` reads. An array itself is read where it lies, with such a write.
-_cpp_changes_sequence(init, sequence) = _cpp_assigns(init) && (sequence isa Symbol ? _cpp_rebinds(init, sequence) :
-    any(name -> _cpp_mentions(init, (name,)), Emission.symbols_read!(Symbol[], sequence)))
 
 # `f(g(h(i, j)) for i in a, j in b if p; init)` for `f` one of `sum`, `prod`, `maximum` and
 # `minimum`. Julia evaluates every sequence once, before any index exists, and runs the
