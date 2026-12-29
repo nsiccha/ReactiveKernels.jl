@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.455
+## 0.2.456
 
 - The native sum in `plate(spec; have, want, batched)` now infers the cell type when the
   output has no annotation. For `y = 2x` it used to stop at `zero(Any)` even for a nonempty
@@ -185,6 +185,17 @@ are recorded in the git history only.
   ReactiveKernelsCpp 0.1.26, ReactiveKernelsJAX 0.1.27 and ReactiveKernelsJS 0.1.13.
 - The repairs of `jax_source` that were made together with this version are in the changelog of
   ReactiveKernelsJAX, under 0.1.27.
+
+## 0.2.455
+
+- Inspect a kernel without running it. `recipe_source` gives the stored
+  equation, input names, scope and captures. `call_bindings` matches written
+  arguments to inputs and exposes omitted defaults. `statement_writes`
+  reports the writes visible to the kernel's syntax check.
+- Translators can ask `Emission.is_record_type` which structs are represented
+  by fields and `Emission.has_recorded_source` whether Julia selects a method
+  with recorded source. Reading a keyword record no longer evaluates the
+  method's argument type expressions again.
 
 ## 0.2.454
 

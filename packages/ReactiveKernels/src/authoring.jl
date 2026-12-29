@@ -5117,14 +5117,9 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
     # the source method its `where` names are bound to the matched types.
     method_type = Expr(:curly, GlobalRef(Core, :Tuple),
                        Expr(:call, GlobalRef(Core, :typeof), callee), bounds...)
-    keyword_type = Expr(:curly, GlobalRef(Core, :Tuple),
-                       Expr(:call, GlobalRef(Core, :typeof), GlobalRef(Core, :kwcall)),
-                       GlobalRef(Core, :NamedTuple),
-                       Expr(:call, GlobalRef(Core, :typeof), callee), bounds...)
     for layer in reverse(wheres)
         signature = Expr(:where, signature, layer...)
         method_type = Expr(:where, method_type, layer...)
-        keyword_type = Expr(:where, keyword_type, layer...)
     end
     # A constant of the defining module, which may be one a package image
     # defines and this method is added to at run time.
@@ -5138,9 +5133,18 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
     end
     record = Expr(:tuple, QuoteNode(Tuple(names)), QuoteNode(body), mod, held,
                   Expr(:tuple, statics...), vararg)
-    keywords === nothing || append!(record.args,
-        (QuoteNode(Tuple(keywords)), keyword_type, QuoteNode(defaults)))
+    if keywords !== nothing
+        # A type annotation can be a call. Reading the record must not
+        # evaluate it again. Prefix the already recorded positional signature.
+        keyword_type = Expr(:call, GlobalRef(@__MODULE__, :_traceable_keyword_signature), held)
+        append!(record.args, (QuoteNode(Tuple(keywords)), keyword_type, QuoteNode(defaults)))
+    end
     Any[Expr(:const, Expr(:(=), held, method_type)), Expr(:(=), signature, record)]
+end
+
+function _traceable_keyword_signature(@nospecialize(signature))
+    args = Base.unwrap_unionall(signature).parameters
+    Base.rewrap_unionall(Tuple{typeof(Core.kwcall),NamedTuple,args...}, signature)
 end
 
 # Record a method as one expression. A body-level return ends that path;

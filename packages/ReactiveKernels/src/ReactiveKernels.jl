@@ -116,6 +116,7 @@ include("stateful.jl")
 include("stateful_cells.jl")
 include("visualization.jl")
 include("display.jl")
+include("inspection.jl")
 include("beta_continued_fraction.jl")
 include("logrising.jl")
 include("gamma_incomplete.jl")
@@ -224,6 +225,7 @@ export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_s
     cpp_r_registration, cpp_wasm_bindings, cpp_wasm_runtime, cpp_library, cpp_library_tools, CppBuildError
 export DAGVisualization, visualize, dot_source, save_visualization
 export recipe_kind, recipe_inventory, calls_input, call_arguments, selected_recipe
+export recipe_source, call_bindings, statement_writes
 export KernelCallee
 # Reactive layer
 export ReactiveState, set!, get!, freeze!, unfreeze!, checkpoint, materialize!

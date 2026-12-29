@@ -10,7 +10,8 @@ plan, its recipes and operations); those are not declared.
 
 - The code of an operation: [`operation_body`](@ref), [`recorded_lambda`](@ref),
   [`written_generators`](@ref), [`translates_whole_branch`](@ref),
-  [`captured_values`](@ref), [`record_module`](@ref).
+  [`captured_values`](@ref), [`record_module`](@ref), [`has_recorded_source`](@ref).
+- Data represented by fields: [`is_record_type`](@ref).
 - Reading expressions: [`desugar_do`](@ref), [`call_order`](@ref), [`dotted_keywords`](@ref),
   [`written_comparisons`](@ref), [`without_line_numbers`](@ref),
   [`splice_static_parameters`](@ref), [`binder_names!`](@ref), [`symbols_read!`](@ref).
@@ -41,6 +42,7 @@ import ..ReactiveKernels: _KernelSource, _KernelSplit, _KernelReduction, _Kernel
     _symbol_dict, _symbol_haskey, _tuple, _vector, _zip, _only_reads_a_name
 
 export operation_body, recorded_lambda, written_generators, translates_whole_branch, captured_values, record_module,
+    is_record_type, has_recorded_source,
     desugar_do, call_order, dotted_keywords, written_comparisons, without_line_numbers,
     splice_static_parameters, binder_names!, symbols_read!,
     in_latest_world, is_internal_function, is_internal_module,
@@ -451,6 +453,98 @@ Base.@nospecializeinfer companion_module(@nospecialize(c::_PrecompileWarmFunctio
 Base.@nospecializeinfer companion_module(@nospecialize(c::RuntimeGeneratedFunctions.RuntimeGeneratedFunction),
                                           @nospecialize(f)) = parentmodule(typeof(c).parameters[3])
 Base.@nospecializeinfer companion_module(@nospecialize(c), @nospecialize(f)) = _kernel_endpoint_source_module(f)
+
+"""
+    is_record_type(T) -> Bool
+
+Whether source targets represent a Julia struct of type `T` by its fields.
+Apply this to each type of interest. For example, a vector of records gives
+`false` for the vector and `true` for its element type. An immutable custom
+array can itself be a record. Tuples, named tuples and numeric types have
+their own representations. This does not check support for individual fields
+or operations in a particular target.
+"""
+is_record_type(@nospecialize(T)) = ReactiveKernels._record_struct(T)
+
+"""
+    has_recorded_source(f, types; keywords = (;)) -> Union{Bool,Nothing}
+
+Does the method Julia selects for `f` have a matching recorded formula
+(`@traceable`)? Give positional argument types as a tuple, vector or tuple
+type and the **supplied** keyword names and types as a named tuple. Test
+`has_recorded_source(f, (Vector{Float64},); keywords = (scale = Int,)) === true`.
+Omitting keywords asks about ordinary positional dispatch, which can select a
+different method.
+
+`false` means the selected method has no matching record for that call.
+`nothing` means unknown, including missing or ambiguous dispatch, incomplete
+types, an outdated record or a wrapper that dispatches again with defaults.
+Only `true` identifies a matching source. The query uses the caller's world
+and reads the source tables without running the function, its defaults or
+external source providers. Query again after definitions change.
+
+This checks method selection and keyword names. It does not check keyword
+type assertions, prove that execution or translation will succeed, establish
+purity or give permission to write.
+"""
+function has_recorded_source(@nospecialize(f), types; keywords::NamedTuple = (;))
+    f isa Function && !(f isa Core.Builtin) || return nothing
+    arguments = Base.to_tuple_type(types)
+    Base.isdispatchtuple(arguments) || return nothing
+    args = arguments.parameters
+    supplied = !isempty(keywords)
+    if supplied
+        fields = Base.to_tuple_type(values(keywords))
+        Base.isdispatchtuple(fields) || return nothing
+        kwargs = NamedTuple{keys(keywords),fields}
+        signature = Tuple{typeof(Core.kwcall),kwargs,typeof(f),args...}
+    else
+        signature = Tuple{typeof(f),args...}
+    end
+    ReactiveKernels._in_generator() && return nothing
+    world = ReactiveKernels._task_world()
+    selected = Base._which(signature; world, raise = false)
+    selected === nothing && return nothing
+    # A method with keyword defaults can also supply a positional call.
+    # Each table sees only its own methods. Dispatch can be ambiguous in
+    # the table even when an unrecorded overload resolves the actual call.
+    answer = false
+    for registry in (ReactiveKernels._traceable_source, ReactiveKernels._traceable_keyword_source)
+        keyword = registry === ReactiveKernels._traceable_keyword_source
+        supplied && !keyword && continue
+        lookup = Tuple{typeof(registry),Type{typeof(f)},(Type{T} for T in args)...}
+        record = Base._which(lookup; world, raise = false)
+        record === nothing && return nothing
+        source = registry(typeof(f), args...)
+        source === nothing && continue
+        length(source) >= (keyword ? 9 : 6) || return nothing
+        selected.method.sig == source[supplied ? 8 : 4] || continue
+        # A replacement with the same signature leaves the old record in
+        # place. A fresh record of the other kind can still supersede it.
+        if selected.method.primary_world > record.method.primary_world
+            answer = nothing
+            continue
+        end
+        keyword || return true
+        isempty(source[9]) || return nothing
+        return _recorded_keywords(source[7], keywords)
+    end
+    answer
+end
+
+function _recorded_keywords(formals, keywords)
+    matched = 0
+    for formal in formals
+        Meta.isexpr(formal, :...) && return nothing
+        name = ReactiveKernels._source_keyword_name(formal)
+        if haskey(keywords, name)
+            matched += 1
+        elseif !Meta.isexpr(formal, :kw)
+            return false
+        end
+    end
+    matched == length(keywords)
+end
 
 # --- reading expressions ------------------------------------------------------
 
