@@ -329,7 +329,7 @@ end
 # rewritten body may then read a producer's operand in place of its value, and
 # takes every producer's inputs, in order, after the recipe's own. A reactive
 # getter names none.
-function _stable_recipe_op(r::Recipe, producers = ())
+function _stable_recipe_op(r::Recipe, producers = (); runs::Bool = false)
     params = Any[Symbol("#reactive_input#", i) for i in eachindex(r.inputs)]
     form = _stable_statement(r, params, 1)
     form === nothing && return r.op
@@ -345,7 +345,7 @@ function _stable_recipe_op(r::Recipe, producers = ())
     end
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, params...), Expr(:block, form))
     # `js_source` reads this program, with broadcasts of its own.
-    rewritten = _stable_rewrites(ast, Tuple(recipes), definitions; asks = types)
+    rewritten = _stable_rewrites(ast, Tuple(recipes), definitions; asks = types, runs)
     rewritten === ast && return r.op
     constants, callables = _lowering_tables(Any[q.op for q in recipes])
     _StableRecipeOp(compile(rewritten), constants, _native_table(rewritten, callables))
@@ -453,7 +453,7 @@ function _reactive_ops(plan::Plan, index, mutating_slots::Set{Int})
         in_place ? (recipe.op isa _AuthoredPlateOp ?
                     _reactive_native_op(plan, recipe; in_place) : recipe.op) :
             recipe.op isa _LoweredOnlyOp ? _reactive_native_op(plan, recipe) :
-            _simplify() ? _stable_recipe_op(recipe) : recipe.op
+            _simplify() ? _stable_recipe_op(recipe; runs = true) : recipe.op
     end for recipe in plan.recipes)
 end
 

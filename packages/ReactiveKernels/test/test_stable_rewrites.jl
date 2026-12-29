@@ -1294,6 +1294,23 @@ end
     end
 end
 
+# A reactive state knows the types of a recipe's operands. Where they do not tell, as for
+# `q` without a type, it asks when it runs.
+@kernel sigmoid_minus_of_vector(q::Vector{Float64}) = begin
+    out = log1p.(-(1 ./ (1 .+ exp.(q))))
+end
+@kernel sigmoid_minus_of_any(q) = begin
+    out = log1p.(-(1 ./ (1 .+ exp.(q))))
+end
+
+@testset "a reactive state of the written logistic" begin
+    state(k, q) = _reactive_value(prepare_reactive(k), k.out, q)
+    @test all(_close.(state(sigmoid_minus_of_vector, [-40.0, 0.5]), _log1p_written.([40.0, -0.5])))
+    @test all(_close.(state(sigmoid_minus_of_any, [-40.0, 0.5]), _log1p_written.([40.0, -0.5])))
+    @test_throws MethodError state(sigmoid_minus_of_tuple, (1.0, 2.0))
+    @test_throws MethodError state(sigmoid_minus_of_any, (1.0, 2.0))
+end
+
 # The spellings of a location the samplers' programs give it (snag
 # `rk-0-1-409-logis-00ccd623`): the non-allocating program materializes a
 # dotted call over a scalar with Base's own `materialize`; the ordinary one
