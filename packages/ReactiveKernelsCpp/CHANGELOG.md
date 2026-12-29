@@ -9,7 +9,7 @@
   So was a generator whose `init` assigns what it runs over: `sum((2a for a in v); init = (v = [x]; 1.0))`.
   The generator's input and `init` now follow Julia's argument order even when they use
   different names for the same array or the call puts `init` first.
-  Needs ReactiveKernels 0.2.454.
+  Needs ReactiveKernels 0.2.455.
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type

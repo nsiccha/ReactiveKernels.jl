@@ -13,7 +13,7 @@ SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 ReactiveKernelsWGSLSpecialFunctionsExt = "SpecialFunctions"
 
 [compat]
-ReactiveKernels = "0.2.454"
+ReactiveKernels = "0.2.455"
 SpecialFunctions = "2.6.1"
 julia = "1.10"
 
