@@ -673,6 +673,54 @@ end
     end
 end
 
+# `form` with the statement `plant` before each of its parts in turn. Julia does not take
+# every such body, but the pass must follow it wherever Julia does: `Vector{(h = g; Int)}`.
+function _planted(form, plant)
+    places(ex, path) = ex isa Expr ? mapreduce(i -> [[[path; i]]; places(ex.args[i], [path; i])], vcat, eachindex(ex.args); init = Vector{Int}[]) : Vector{Int}[]
+    map(places(form, Int[])) do path
+        new = deepcopy(form)
+        at = foldl((ex, i) -> ex.args[i], path[1:end-1]; init = new)
+        at.args[path[end]] = Expr(:block, plant, at.args[path[end]])
+        new
+    end
+end
+mutable struct OneField
+    f::Any
+end
+@testset "the pass: an assignment or a write before each part of $(replace(string(form), r"\s+" => " "))" for form in [
+        # Types that are computed. Julia computes that of `z::T = v` at each assignment to `z`.
+        :(k = Vector{eltype(q)}(undef, 2)), :(k = q::typeof(q)), _block(:(z::typeof(q) = q), :(z = 2 .* q)), :(local z::typeof(q) = q),
+        :((a::Float64, b::typeof(q[1])) = q),
+        # The ranges of a loop, and the names that it binds.
+        :(for i in 1:2, j in 1:2; k = i + j; end), :(for (i, a) in enumerate(q); k = a; end), _block(:(i = 0), :(for outer i in 1:2; k = i; end)),
+        # Functions that run where they stand, and the call that a `do` block belongs to.
+        :(k = ((v, w) -> v + w)(q[1], q[2])), :(k = map(q) do v; v + 1; end),
+        # Fields, entries and keys.
+        :(k = (; a = OneField(q)).a.f), _block(:(r = OneField(1.0)), :(r.f = 2.0)), _block(:(d = Dict{Any,Any}()), :(d[1] = 2)), _block(:(k = zeros(2)), :(k[1:2] .+= q[1]))]
+    ran = 0
+    # What a body does before `e = exp.(h)` or after it.
+    for (plant, before) in ((:(h = g), true), (:(h = g), false), (:(g[1] = 3.0), false), (:(h[1] = 3.0), false)), planted in _planted(Base.remove_linenums!(deepcopy(form)), plant)
+        between = before ? Any[planted, :(e = exp.(h)), :(g[1] = 3.0)] : Any[:(e = exp.(h)), planted]
+        body = _block(:(g = zeros(2)), plant == :(g[1] = 3.0) ? :(h = g) : :(h = ones(2)), between, FIN)
+        julia = try
+            _value(:(q -> $(deepcopy(body))))
+        catch
+            continue
+        end
+        ran += 1
+        @test _value(_rewritten(deepcopy(body))) ≈ julia rtol = 1e-14
+    end
+    @test ran > 8
+end
+@testset "the pass: a loop that binds the name itself" begin
+    for loop in (:(for outer h in (zeros(2),); end), :(for i in 1:2, outer h in (g,); end), :(for i in (h = zeros(2); 1:0); end),
+                 :(for i in 1:2, j in (h = zeros(2); 1:0); end), :(for i in (h[1] = 3.0; 1:0); end), :(for (h, a) in ((g, 1),); end)),
+        between in ([:(e = exp.(h)), loop], [loop, :(e = exp.(h)), :(g[1] = 3.0)])
+        body = _block(:(g = zeros(2)), :(h = ones(2)), between, FIN)
+        @test _value(_rewritten(deepcopy(body))) ≈ _value(:(q -> $(deepcopy(body)))) rtol = 1e-14
+    end
+end
+
 # No write into an array changes a number, so a form that reads only numbers stays
 # after a write that another name may see. The program asks the types which it is.
 given(x) = x

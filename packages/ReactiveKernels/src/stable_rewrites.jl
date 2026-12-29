@@ -2063,8 +2063,9 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
     if ex.head === :for
         spec = ex.args[1]
         for s in (spec isa Expr && spec.head === :block ? spec.args : Any[spec])
-            s isa Expr && s.head === :(=) && s.args[1] isa Symbol &&
-                _rw_count_name!(counts, writes, s.args[1], 2)
+            s isa Expr && s.head === :(=) || continue
+            foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_binds!(Symbol[], s.args[1]))
+            _rw_count!(counts, s.args[2], writes)
         end
     elseif ex.head in _RW_CLOSURES
         # A closure can assign a name of the enclosing body (a boxed capture):
@@ -2073,8 +2074,7 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
         _rw_closure_assigned!(counts, ex, writes)
         ex.head === :function && Meta.isexpr(ex.args[1], (:call, :where, :(::))) &&
             (name = _called_name(_rw_signature(ex.args[1]).args[1])) isa Symbol && _rw_count_name!(counts, writes, name, 2)
-        writes !== nothing && _rw_writes_every(writes.found, ex) &&
-            _rw_count_name!(counts, writes, _RW_EVERY_ARRAY, 2)
+        writes === nothing || _rw_count_written!(counts, writes, ex)
         return counts
     elseif ex.head === :(=) && ex.args[1] isa Symbol
         _rw_count_name!(counts, writes, ex.args[1], 1)
@@ -2097,6 +2097,14 @@ function _rw_count!(counts::Dict{Symbol,Int}, ex, writes = nothing)
         end
     end
     counts
+end
+
+# The names that `ex` and all that stands inside it write in place. What a function
+# writes counts where it stands: `(v -> (x[1] = v))(3.0)` runs there.
+function _rw_count_written!(counts, writes, ex)
+    ex isa Expr && !(ex.head in _RW_OPAQUE) || return
+    foreach(name -> _rw_count_name!(counts, writes, name, 2), _rw_written_names(writes.found, ex))
+    foreach(a -> _rw_count_written!(counts, writes, a), ex.args)
 end
 
 function _rw_count_name!(counts, writes, name::Symbol, n)

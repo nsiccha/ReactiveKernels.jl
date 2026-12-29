@@ -123,7 +123,10 @@ function _rw_may_write(ex)
     _any_of(a -> _rw_may_write(a) || _rw_names_writer(a), ex.args)
 end
 
-_rw_jumps(ex::Expr) = ex.head === :symbolicgoto || ex.head === :macrocall && _called_name(ex.args[1]) === Symbol("@goto")
+# Whether what `ex` does can be done again later. Julia computes the type in `z::T = v`
+# at every assignment to `z`, so a type that assigns or writes is a jump too.
+_rw_jumps(ex::Expr) = ex.head === :symbolicgoto || ex.head === :macrocall && _called_name(ex.args[1]) === Symbol("@goto") ||
+    ex.head === :(::) && (_rw_may_write(last(ex.args)) || !isempty(_rw_closure_assigned!(Dict{Symbol,Int}(), last(ex.args), nothing)))
 
 # A function `f!`, but for the lowering's own that take and give back buffers.
 # Where the lowering puts a call of these, the first argument is a slot, a table
@@ -366,13 +369,13 @@ function _rw_inside(f, n::_RwNotes, again::Bool, closure::Bool = false)
     nothing
 end
 
-# The names that an assignment's left side or a parameter binds.
+# The names that an assignment's left side, a loop (`for outer x in xs`) or a parameter binds.
 function _rw_binds!(names::Vector{Symbol}, left)
     if left isa Symbol
         push!(names, left)
     elseif left isa Expr && _symbol_in(left.head, (:tuple, :parameters))
         foreach(a -> _rw_binds!(names, a), left.args)
-    elseif left isa Expr && _symbol_in(left.head, (:(::), :kw, :..., :(=), :where)) && !isempty(left.args)
+    elseif left isa Expr && _symbol_in(left.head, (:(::), :kw, :..., :(=), :where, :outer)) && !isempty(left.args)
         _rw_binds!(names, left.args[1])
     end
     names
@@ -420,7 +423,7 @@ function _rw_note!(n::_RwNotes, ex, held::Int)
         _rw_note_left!(n, ex, ex.args[1], _RW_GIVEN)
     elseif head === :local || head === :global
         # `h = (local x = zeros(2))` gives the value on as `h = (x = zeros(2))` does.
-        foreach(a -> a isa Expr && a.head !== :(::) && _rw_note!(n, a, held), ex.args)
+        foreach(a -> a isa Expr && _rw_note!(n, a, a.head === :(::) ? _RW_NOT_HELD : held), ex.args)
     elseif head === :let && length(ex.args) == 2
         bindings = ex.args[1]
         _rw_inside(n, false) do
@@ -452,7 +455,7 @@ function _rw_note!(n::_RwNotes, ex, held::Int)
         end
     elseif head === :ref
         base = ex.args[1]
-        _rw_named_type(n, base) === nothing && _rw_note!(n, base, min(held, _RW_ENTRY_HELD))
+        _rw_note!(n, base, _rw_named_type(n, base) === nothing ? min(held, _RW_ENTRY_HELD) : _RW_NOT_HELD)
         # `A[x]` is a list that holds `x` where `A` is a type, which a name of the body can be.
         foreach(a -> _rw_note!(n, a, _RW_HELD), @view ex.args[2:end])
     elseif head === :call && !isempty(ex.args)
@@ -460,14 +463,16 @@ function _rw_note!(n::_RwNotes, ex, held::Int)
     elseif _rw_is_dotted(ex)
         _rw_note_applied!(n, ex, held)
     elseif head === :. || head === :(::)
-        _rw_note!(n, ex.args[1], held)
+        # The name of a field can be computed: `r.((h = g; :f))`.
+        foreach(i -> _rw_note!(n, ex.args[i], i == 1 ? held : _RW_NOT_HELD), eachindex(ex.args))
     elseif head === :kw && length(ex.args) == 2
         _rw_note!(n, ex.args[2], _RW_HELD)
     elseif head === :tuple
         # `(a = x,)` names a field.
         foreach(a -> _rw_note!(n, Meta.isexpr(a, :(=), 2) ? a.args[2] : a, _RW_HELD), ex.args)
     elseif head === :curly
-        return
+        # No type holds an array, but `Vector{eltype((h = g))}` gives one a second name.
+        foreach(a -> _rw_note!(n, a, _RW_NOT_HELD), ex.args)
     else
         # What a macro makes of its arguments is not known.
         head === :macrocall && !_symbol_in(_called_name(ex.args[1]), _RW_PLAIN_MACROS) && _rw_write!(n, nothing, ex)
@@ -502,12 +507,14 @@ function _rw_note_left!(n::_RwNotes, ex::Expr, left, kind::Int, copied::Vector{S
         _rw_write!(n, _rw_target(ex, left.args[1]), ex)
     elseif Meta.isexpr(left, :(::)) && left.args[1] isa Symbol
         _rw_made!(n, left.args[1], kind, copied)
+        _rw_jumps(left) && (n.jumps = true)
     elseif Meta.isexpr(left, (:tuple, :parameters))
         # `(a, b) = t`: what each name gets is not read.
         foreach(a -> _rw_note_left!(n, ex, a, _RW_GIVEN), left.args)
-    elseif Meta.isexpr(left, :...)
+    elseif Meta.isexpr(left, (:..., :outer))
         _rw_note_left!(n, ex, left.args[1], _RW_GIVEN)
     else
+        _rw_note!(n, left, _RW_NOT_HELD)
         _rw_write!(n, nothing, ex)
     end
     # The count of a body's assignments (`_rw_count!`) reads plain names only.
@@ -772,10 +779,6 @@ function _rw_since(writes, assigned)
 end
 # Whether `name` got its last value before that place.
 _rw_made_before(writes, name::Symbol, since::Int) = since == typemax(Int) || since > 0 && get(writes.made, name, since) < since
-
-# Whether `ex` holds a write that another name may see.
-_rw_writes_every(found::IdDict{Expr,Any}, ex) = ex isa Expr && !(ex.head in _RW_OPAQUE) &&
-    (_symbol_in(_RW_EVERY_ARRAY, _rw_written_names(found, ex)) || _any_of(a -> _rw_writes_every(found, a), ex.args))
 
 # Whether `ex` gives the name that a `let` around it binds another value, or
 # writes its array. A `let` inside that binds the name has one of its own.
