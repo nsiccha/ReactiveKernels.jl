@@ -673,11 +673,10 @@ end
         slot::Base.RefValue, bc::Base.Broadcast.Broadcasted)
     cache = slot[]
     instantiated = Base.Broadcast.instantiate(bc)
-    same_axes = cache isa AbstractArray && Base.axes(cache) == Base.axes(instantiated)
-    same_type = same_axes &&
-        Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) === eltype(cache)
-    reads_whole = same_type && _broadcast_reads_whole(cache, instantiated)
-    if same_type && !reads_whole
+    if cache isa AbstractArray &&
+       Base.axes(cache) == Base.axes(instantiated) &&
+       Base.Broadcast.combine_eltypes(instantiated.f, instantiated.args) ===
+       eltype(cache) && !_broadcast_reads_whole(cache, instantiated)
         # Index both sides with the `Broadcasted`'s own indices (the plate
         # loop's shape): a linear `Int` over `eachindex(cache)` is rejected
         # for N-D `Broadcasted` getindex on Julia 1.10, while the
@@ -700,9 +699,7 @@ end
     # arm. Even a numerically correct derivative has overwritten a Float32
     # buffer with a Float64 product when the axes agreed.
     if EnzymeCore.within_autodiff() && _AD_NEW_ARRAY_LOST[]
-        reason = !(cache isa AbstractArray) ? :absent : !same_axes ? :axes :
-                 !same_type ? :eltype : reads_whole ? :whole : :shared
-        _ad_refuse_new_array(cache, instantiated, reason)
+        _ad_refuse_new_array(cache, instantiated)
     end
     return Base.@noinline Base.Broadcast.materialize(bc)
 end
@@ -747,9 +744,16 @@ function Base.showerror(io::IO, e::NewArrayGradientError)
           "`noinline_replaced_calls`. Without it the derivative can silently give a ",
           "wrong result, overwrite a buffer or write past its end.")
 end
-@noinline _ad_refuse_new_array(cache, ready, reason) =
+@noinline _ad_refuse_new_array(cache, ready) =
     throw(NewArrayGradientError(cache isa AbstractArray ? size(cache) : nothing,
-                                length.(Base.axes(ready)), reason))
+                                length.(Base.axes(ready)), _ad_new_array_reason(cache, ready)))
+# The first condition of `_ad_na_materialize_loop!` that does not hold, in its order.
+function _ad_new_array_reason(cache, ready)
+    cache isa AbstractArray || return :absent
+    Base.axes(cache) == Base.axes(ready) || return :axes
+    Base.Broadcast.combine_eltypes(ready.f, ready.args) === eltype(cache) || return :eltype
+    return _broadcast_reads_whole(cache, ready) ? :whole : :shared
+end
 
 # Whether an operand other than the destination itself shares its memory. In
 # `v = view(v, n:-1:1) .+ 1` inside a loop, `v` is the array that the pass before
