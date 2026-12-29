@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.450
+
+- `rk_try_largest_eigenvalue(apply, start, rtol, args...)` estimates the
+  largest eigenvalue of a symmetric positive operator from vector products.
+  Julia uses KrylovKit's Lanczos solver. A failed residual check returns
+  `(NaN, false)`. A successful check can still miss a larger eigenvalue.
+
 ## 0.2.449
 
 - `prepare_nonallocating` divides a matrix by one scale per row again, as in `Y ./ exp.(u)` with a
