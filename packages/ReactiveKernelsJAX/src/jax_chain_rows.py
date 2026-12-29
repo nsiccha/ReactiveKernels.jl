@@ -233,6 +233,19 @@ def _rk_vcat_tail(row):
     return jax.lax.map(read, jnp.arange(row.shape[0]))
 
 
+def _rk_repeated_row(row):
+    """Copy a numeric row into array storage, its last entry repeated past its end.
+
+    A function of one entry then has a value and a slope at every stored one. An array
+    is stored that way already."""
+    if not isinstance(row, _RKChainRow):
+        return row
+    if not row.shape[0]:
+        return jnp.empty(0, dtype=row.dtype)
+    at = jnp.minimum(jnp.arange(row.shape[0]), jnp.maximum(row.length - 1, 0))
+    return _rk_vcat_tail(row)[at] if row.gather is None else row.gather(at)
+
+
 def _rk_row_broadcast(fn, args, lengths, dtype, scalar_fn=False):
     packed = any(isinstance(x, _RKChainRow) for x in args)
     capacities = [x.shape[0] for x, count in zip(args, lengths) if count is not None]

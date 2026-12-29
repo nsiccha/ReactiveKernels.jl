@@ -23,6 +23,7 @@ const FILES = [
     "test_cpp_shared_names.jl",
     "test_cpp_broadcast.jl",
     "test_cpp_dotted_keywords.jl",
+    "test_cpp_init_reductions.jl",
     "test_cpp_matrix_broadcast.jl",
     "test_cpp_cubes.jl",
     "test_cpp_slice_writes.jl",

@@ -41,6 +41,13 @@ continues [Base operations in helpers](base-operations.md).
   from it, and a row without entries gives `init`. Julia stores the result in
   the type of `init`, so `init = 0` for a matrix of floats, an `InexactError`
   for most of them, is refused.
+- `sum`, `prod`, `maximum` and `minimum` with `init`, of an array, a tuple or a
+  number and of a function of its entries: `prod(v; init = 1.0)`,
+  `maximum(abs, v; init = 0.0)` (`sum` and `prod` of an array need
+  ReactiveKernelsCpp 0.1.22). The loop starts from `init` and takes the
+  entries in order, as Julia's does, and no entries give `init`. The result
+  has the type Julia gives `init` and the entries together, so
+  `maximum(k; init = -Inf)` of integers is a `Float64`.
 - `getfield(r, :a)`, `getproperty(r, :a)` and `getfield(t, 2)` of a tuple or
   named tuple with the field written in the call (0.2.114 and later), also
   broadcast, `getfield.(rows, :a)`. `Tuple(f(q) for q in t)` over a tuple
