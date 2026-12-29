@@ -92,7 +92,7 @@ end
     @test ReactiveKernelsWGSL._why_no_method(wgsl_matrices_only, Any[Vector{Float64}]) == words
     refused = said(:refused, nothing)
     @test refused isa MethodError && refused.f === wgsl_refuses
-    # With the storage given nothing runs, and neither function would take Julia's own arrays.
+    # With the storage given nothing runs. Neither failure comes from a need for Julia's own arrays.
     for want in (:of_matrices, :refused)
         given = said(want, [Float64 => 60, Int => 40, Bool => 0])
         @test !(given isa Exception) || given isa WGSLEmissionError && !occursin(wgsl_needs_julias, given.message)

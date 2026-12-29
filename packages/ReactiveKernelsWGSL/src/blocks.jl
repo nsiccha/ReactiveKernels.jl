@@ -283,16 +283,17 @@ function _refuse_needed(statements)
         _or_refuse(() -> ProceduresDevice._needs_julias(why isa Union{String,Type} ? why : "a step of it"))
     end
 end
-# The function and the types of the arguments of a call for which it has no method: Julia
-# leaves such a call as it is. `nothing` for any other statement.
+# The function and the types of the arguments of a call for which it has no method: Julia 1.10
+# leaves such a call `f(x)` as it is, and 1.12 writes `Core.throw_methoderror(f, x)` in its
+# place. `nothing` for any other statement.
 function _without_method(code::Core.CodeInfo, i::Int)
     st = code.code[i]
     Meta.isexpr(st, :call) && CC.widenconst(code.ssavaluetypes[i]) === Union{} || return nothing
-    f = st.args[1]
-    f isa GlobalRef && (f = getglobal(f.mod, f.name))
-    f isa QuoteNode && (f = f.value)
+    named(x) = x isa GlobalRef ? getglobal(x.mod, x.name) : x isa QuoteNode ? x.value : x
+    f, arguments = named(st.args[1]), st.args[2:end]
+    isdefined(Core, :throw_methoderror) && f === Core.throw_methoderror && ((f, arguments) = (named(arguments[1]), arguments[2:end]))
     f isa Union{Core.Builtin,Core.SSAValue,Core.Argument,Core.SlotNumber,Expr} && return nothing
-    types = Any[_type_of(code, x) for x in st.args[2:end]]
+    types = Any[_type_of(code, x) for x in arguments]
     hasmethod(f, Tuple{types...}) ? nothing : (f, types)
 end
 function _type_of(code::Core.CodeInfo, @nospecialize(x))
