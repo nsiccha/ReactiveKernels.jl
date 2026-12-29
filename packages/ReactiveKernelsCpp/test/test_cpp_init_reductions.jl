@@ -136,4 +136,28 @@ const RUNTIME_LOOPS = count("for (", string(cpp_source(no_reduction; want = :tot
     end
 end
 
+# The slope of each entry, by static Enzyme and by differences of the native kernel. No two
+# candidates of an extremum are equal here.
+@testset "slopes" begin
+    if any(isnothing, cpp_library_tools())
+        @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+        return
+    end
+    @testset "$(FORMS[k])" for k in eachindex(FORMS)
+        spec = getglobal(@__MODULE__, Symbol(:form_, k))
+        reference = prepare(spec; want = :total)
+        source = cpp_source(spec; want = :total, name = :total, runtime = :portable, gradient = :v)
+        entry = Libdl.dlsym(Libdl.dlopen(cpp_library(source)), :total_gradient)
+        for v in (Float64[], [-1.25], [0.3, -2.0, 1.1]), start in (0.7, -3.0)
+            isempty(v) && !occursin("init", string(FORMS[k])) && continue
+            value, slopes = Ref(NaN), fill(NaN, length(v))
+            @test ccall(entry, Cint, (Ptr{Float64}, Int64, Float64, Ref{Float64}, Ptr{Float64}),
+                        v, length(v), start, value, slopes) == 0
+            @test value[] ≈ reference(v, start)
+            at(i, h) = reference([j == i ? v[j] + h : v[j] for j in eachindex(v)], start)
+            @test slopes ≈ [(at(i, 1e-6) - at(i, -1e-6)) / 2e-6 for i in eachindex(v)] atol = 1e-7
+        end
+    end
+end
+
 end
