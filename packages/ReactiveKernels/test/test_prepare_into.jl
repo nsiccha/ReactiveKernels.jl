@@ -16,6 +16,14 @@ end
 @kernel keyword_step(x; h = 1) = begin
     y = x .+ h
 end
+@kernel exponential_step(x, h, g) = begin
+    s = exp(h)
+    y = x .+ s .* g
+end
+@kernel shifted_by_zeros(x, n) = begin
+    z = zeros(n)
+    y = x .+ z
+end
 @kernel guarded(x, i) = begin
     y = if i == 0
         x
@@ -178,6 +186,13 @@ end
     kw! = prepare_into(keyword_step, a, 2)
     @test writes_directly(kw!)
     @test kw!(similar(a), a; h = 2) == a .+ 2
+    # Numbers computed from numbers need no pass. An array of zeros does.
+    grow! = prepare_into(exponential_step, a, 0.5, b; want = :y)
+    @test writes_directly(grow!)
+    @test grow!(similar(a), a, 0.5, b) == a .+ exp(0.5) .* b
+    pad! = prepare_into(shifted_by_zeros, a, 2; want = :y)
+    @test !writes_directly(pad!)
+    @test pad!(similar(a), a, 2) == a
 end
 
 @kernel scaled_entry(t, s::Float64) = begin

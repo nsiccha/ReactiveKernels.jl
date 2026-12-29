@@ -59,7 +59,7 @@ A splat beside a keyword, as in `f.(args...; k = v)` or `f.(x; options...)`, rai
 ## A dotted call over a tuple
 
 `f.((a, b), c)` calls `f` for each field and gives the tuple `(f(a, c), f(b, c))`, as in Julia
-(ReactiveKernelsJAX 0.1.14 and later; export modules of earlier versions again, since they could
+(ReactiveKernelsJAX 0.1.15 and later; export modules of earlier versions again, since they could
 call `f` once with the whole tuple). The module has one call for each field:
 
 ```@example jax-local-functions
