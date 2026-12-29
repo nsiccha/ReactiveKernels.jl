@@ -6838,6 +6838,7 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
             V = get(lanes.types, id, Any)
             V === Vector{Float32} || V === Vector{Float64} || return call
             T = eltype(V)
+            _plate_sum_takes_view(lanes, p, inputs, call, T) || return call
             helper = :_plate_vector_sum
             args = call.args
         end
@@ -6846,6 +6847,40 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
         Expr(:call, GlobalRef(@__MODULE__, helper), slot, args...)
     end
     lowered === source ? nothing : lowered
+end
+
+# Whether `sum(y)` or `sum(f, y)` picks the same methods for a view of a kept array
+# as for the `Vector{T}` of the authored line. An author's own `sum` or `mapreduce`
+# for their function and a `Vector` does not take a view. Such a sum stays as it is
+# written, and its cell makes the vector.
+#
+# The array cannot get each cell's length instead (`resize!`): Enzyme repeats every
+# change of length on the shadow and takes it back in the reverse pass, so after one
+# gradient the array and its shadow differ in length (`_unresized` keeps other
+# buffers from it).
+Base.@nospecializeinfer function _plate_sum_takes_view(lanes, p::Plan, inputs, call::Expr, @nospecialize(T))
+    F = typeof(identity)
+    if length(call.args) == 3
+        types = _symbol_dict(Any, (name => get(lanes.types, canon_id(p.graph, v.id), Any)
+                                   for (name, v) in inputs))
+        F = _nonalloc_expr_type(types, _plate_sum_function(call.args[2]))
+        F isa DataType && (isconcretetype(F) || F <: Type) || return false
+    end
+    V, W = Vector{T}, SubArray{T,1,Vector{T},Tuple{UnitRange{Int}},true}
+    picked(types...) = Base._which(Tuple{types...}; raise = false)
+    same(types...) = (a = picked(types..., V); b = picked(types..., W);
+                      a !== nothing && b !== nothing && a.method === b.method)
+    (length(call.args) == 3 ? same(typeof(sum), F) : same(typeof(sum))) &&
+        same(typeof(mapreduce), F, typeof(Base.add_sum))
+end
+# The function of a sum with each `Module.name` in it as a `GlobalRef`.
+_plate_sum_function(x) = x
+function _plate_sum_function(x::Expr)
+    if Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+        owner = x.args[1] isa Module ? x.args[1] : _cell_array_function(x.args[1])
+        owner isa Module && return GlobalRef(owner, x.args[2].value)
+    end
+    Expr(x.head, (_plate_sum_function(a) for a in x.args)...)
 end
 
 # The copy a call in the cell writes into (`_owned_copy`), in a slot the cells
