@@ -175,7 +175,7 @@ function _take_parts!(x::_BlockParts, ex, data)
 end
 function _with_children(ex::Expr, taken)
     put(a) = get(taken, a, a)
-    _cell_dotted_call(ex) && return Expr(:., ex.args[1], Expr(:tuple, map(put, ex.args[2].args)...))
+    _cell_dotted_call(ex) && return Expr(:., ex.args[1], Expr(:tuple, _vector(put, Any, ex.args[2].args)...))
     Expr(ex.head, Any[Meta.isexpr(a, (:(=), :kw), 2) && !haskey(taken, a) ? Expr(a.head, a.args[1], put(a.args[2])) : put(a)
         for a in ex.args]...)
 end
@@ -262,7 +262,7 @@ _with_values(x::_BlockParts, ex) = ex isa Symbol ? get(x.values, ex, ex) :
 # `ex` in terms of inputs and parts, unless it grows long.
 function _expression_of(ex, data)
     put(a) = a isa Symbol ? get(data, a, a) : a isa Expr && !(a.head in (:quote, :inert)) ?
-        Expr(a.head, a.args[1:(a.head === :kw)]..., map(put, a.args[(a.head === :kw)+1:end])...) : a
+        Expr(a.head, a.args[1:(a.head === :kw)]..., _vector(put, Any, @view a.args[(a.head === :kw)+1:end])...) : a
     whole = put(ex)
     _expression_size(whole) <= 200 ? whole : nothing
 end
@@ -433,14 +433,14 @@ function _partial_scan_step(g, r::Recipe, dataonly, refused)
     isempty(data) && return nothing
     # What the step returns, it computes.
     wants = Set{ValueId}(canon_id(step.graph, v.id) for v in step.want)
-    kept(q) = q.effectful || length(q.outputs) != 1 || (:scan_recipe, r.id, q.id) in refused ||
+    kept(q) = q.effectful || length(q.outputs) != 1 || _untyped((:scan_recipe, r.id, q.id)) in refused ||
         canon_id(step.graph, only(q.outputs).id) in wants
     readable = _dict_from(Dict{Int,Any}, (q.id => source for (q, source) in
                                           _zip(step.recipes, op.kernel.lowered_recipes)))
     excluded = Set{Int}(q.id for q in step.recipes if q.effectful || length(q.outputs) != 1)
     inner = _partial_split_recipes(step, data, excluded, readable)
-    node_key = (:scan_node, r.id)
-    nodes = Set{Any}(last(key) for key in refused if key isa Tuple && length(key) == 3 && key[1:2] == node_key)
+    nodes = _runtime_call(Set, (key[3] for key in refused
+        if key isa Tuple && length(key) == 3 && key[1] === :scan_node && key[2] === r.id))::Set
     inner, speculative = _partial_speculate_recipes(inner, data, excluded, readable, nodes; blocks = true)
     union!(excluded, (q.id for q in inner.recipes if kept(q)))
     prefix, residual, owned = _partial_split(inner, data, excluded)
@@ -465,7 +465,7 @@ function _partial_scan_step(g, r::Recipe, dataonly, refused)
     K, A, I, H = typeof(op).parameters
     atomic = (filter(<=(n - history), A)..., (n - history .+ eachindex(frontier))...,
               (n + length(frontier) for _ in 1:history)...)
-    keys = Dict{Int,Any}(q.id => haskey(speculative, q.id) ? (node_key..., speculative[q.id]) :
+    keys = Dict{Int,Any}(q.id => haskey(speculative, q.id) ? (:scan_node, r.id, speculative[q.id]) :
                                  (:scan_recipe, r.id, q.id) for q in selected)
     (; inner, selected, frontier, keys, op = _AuthoredScanOp{typeof(kernel),atomic,I,H}(kernel))
 end

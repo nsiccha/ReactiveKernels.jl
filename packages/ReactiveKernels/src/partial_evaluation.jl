@@ -104,7 +104,7 @@ function _prefix_plan(p, have, outputs, recipes, speculative)
     private = Graph(copy(g.values), g.recipes, g.producers, g.aliases, g.version,
                     nothing, g.checks)
     context = value!(private, :binding_cache, _BindingContext)
-    wrapped = map(recipes) do r
+    wrapped = _vector(Recipe, recipes) do r
         _binding_candidate(r, speculative) || return _kept_recipe(r)
         Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(_kept_operation(r)),
                r.cost, nothing, false)
