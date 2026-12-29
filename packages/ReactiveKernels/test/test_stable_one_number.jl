@@ -340,6 +340,32 @@ end
     end
 end
 
+# The scale under a name and a shift beside it, as in a normal density with one scale per row.
+# A square matrix of scales under a three-dimensional array: with a dot, `exp` has nothing of
+# the matrix exponential there.
+@kernel son_shifted_rows(Y::Matrix{Float64}, m::Float64, u::Vector{Float64}) = begin
+    sigma = exp.(u)
+    Z = (Y .- m) ./ sigma
+    total = sum(abs2, Z)
+    return (Z, total)
+end
+@kernel son_shifted_places(Y::Array{Float64,3}, m::Float64, u::Matrix{Float64}) = begin
+    sigma = exp.(u)
+    Z = (Y .- m) ./ sigma
+    total = sum(abs2, Z)
+    return (Z, total)
+end
+@testset "scales under a name: $name" for (name, kernel, Y, u) in (
+        ("one per row", son_shifted_rows, [sin(i + 7j) for i in 1:4, j in 1:5], cos.(1:4)),
+        ("a square matrix of them", son_shifted_places, [sin(i + 7j + 3k) for i in 1:3, j in 1:3, k in 1:4], [cos(i + 2j) for i in 1:3, j in 1:3]))
+    plain = (Y .- 0.3) ./ exp.(u)
+    for k in (prepare(kernel), prepare_nonallocating(kernel), prepare_nonallocating(kernel, Y, 0.3, u))
+        Z, total = k(Y, 0.3, u)
+        @test size(Z) == size(plain) && isapprox(Z, plain; rtol = 1e-14)
+        @test total ≈ sum(abs2, plain) rtol = 1e-13
+    end
+end
+
 # `prepare_into` divides by the exponential of a number in the loop that writes the
 # caller's array. That loop reads the exponent entry by entry, so a matrix stays out.
 @kernel son_into_plain(x, s) = begin

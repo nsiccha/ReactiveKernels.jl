@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.12
+
+- `gradient_kernel` takes a dotted chain of comparisons, as in `sum(q .* (0.0 .< q .< b))`,
+  also with plain comparisons in it (`0.0 < b .< q`). It stopped with "a branch on a
+  BitVector". Needs ReactiveKernels 0.2.451.
+
+## 0.1.11
+
+- **Fixed:** for an empty array, the gradient of a kernel that uses `sum(exp, x)` now reports an empty reduction instead of returning 0 beside the
+  gradient, as Julia and the kernel do. The same holds for a function of yours and for any other `f` without a rule for an empty sum. The gradient
+  throws an `ArgumentError`. Julia 1.10 throws a `MethodError` here, with the same text, and Julia 1.12 an `ArgumentError`. With `abs`, `abs2` or
+  `identity` the empty sum still gives 0. Where you want 0 for no entries, write `sum(f.(x))` or `sum(f, x; init = 0.0)`.
+
+## 0.1.10
+
+- **Fixed, a slope that was `Inf` far out:** that of `log.(3 .* logistic.(x))` in `x` below -709, also with a parameter, data or
+  a division in place of the 3, and that of `log.(w ./ exp.(x))` in `w` beyond 709 on either side. The same goes for one number.
+  That of `a .* log.(w ./ y)` in `w` could be twice the right one, where a step in between was too small to hold all digits.
+  Of the terms that a slope adds up, only those change that were 0 or not finite, or had a step in between that was or that was so
+  small. So a sum of terms that nearly cancel can be off now where it was right because two errors cancelled.
+
 ## 0.1.9
 
 - The slope of `log1p.(-(1 ./ (1 .+ exp.(-x))))` keeps its digits. It was 3.5 % off at 34, `-Inf` at 40, 300

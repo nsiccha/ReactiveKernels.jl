@@ -105,7 +105,7 @@ function without(b::Builder, T::Type, x, y)
     s = made_by(b, x)
     by_entries(b, s) || return nothing
     one, two = s.args
-    is_y(a) = a isa Number && y isa Number ? a == y : a === y
+    is_y(a) = same_atom(a, y)
     if s.f === (/)
         is_y(two) && return floating!(b, T, one)
         # `one / (z * y)`, a product of the density: what is left is `one / z`.
@@ -120,6 +120,52 @@ function without(b::Builder, T::Type, x, y)
     s.f === (*) || return nothing
     rest = without(b, T, two, y)
     rest === nothing ? nothing : times!(b, T, one, rest)
+end
+same_atom(x, y) = x isa Number && y isa Number ? x == y : x === y
+# A slope as the reverse writes it, `near`, and `far`, which equals it but for rounding, where `near` is 0
+# or not finite because a number on the way to it left the range. Any other `near` stays as it is: a sum
+# of slopes that nearly cancel depends on how each of them is rounded.
+@inline unless_lost(near, far) = ifelse(isfinite(near) & (near != 0), near, far)
+# A step on the way to `near`. Below the smallest normal number it has lost digits, and 0 in its place
+# lets `unless_lost` take `far`.
+@inline unless_tiny(x) = ifelse(abs(x) < floatmin(x), zero(x), x)
+is_arithmetic(::Union{typeof(unless_lost),typeof(unless_tiny)}) = true
+function where_lost!(b::Builder, T::Type, near, far)
+    near isa Symbol && far !== nothing || return near
+    s, other = made_by(b, near), made_by(b, far)
+    if s !== nothing && s.f === unless_empty
+        far = other !== nothing && other.f === unless_empty ? first(other.args) : far
+        return counted!(b, T, where_lost!(b, T, first(s.args), far), s.args[2])
+    end
+    # One choice is enough: between what the reverse writes and what has lost the least.
+    one, two = both_ways(b, near), both_ways(b, far)
+    one === nothing || (near = first(one))
+    two === nothing || (far = last(two))
+    (minus, near), (opposite, far) = unsigned(b, near), unsigned(b, far)
+    kind = eltype(atom_type(b, near))
+    far isa Number ? (far = kind(far)) : eltype(atom_type(b, far)) === kind || return minus ? negative!(b, T, near) : near
+    minus == opposite || (far = negative!(b, T, far))
+    slope = over_entries!(b, unless_lost, near, far)
+    minus ? negative!(b, T, slope) : slope
+end
+# `(near, far)` of a slope that `where_lost!` wrote. The next step of the reverse goes on with both, as
+# a factor of its own can cancel in either, and chooses again.
+function both_ways(b::Builder, c)
+    minus, x = unsigned(b, c)
+    s = made_by(b, x)
+    s !== nothing && s.f === unless_lost || return nothing
+    Tuple(minus ? negative!(b, eltype(atom_type(b, a)), a) : a for a in s.args)
+end
+# The cotangent `c` of `w / y` times its slope `1 / y` in `w`. Where `c` is `n / (w / y)`, as
+# from `log(w / y)`, this is `n / w`, also if `w / y` is 0 or infinite.
+function over_the_divisor!(b::Builder, T::Type, c, y)
+    minus, x = unsigned(b, c)
+    s = made_by(b, x)
+    quotient = by_entries(b, s) && s.f === (/) && s.args[2] isa Symbol ? get(b.definitions, s.args[2], nothing) : nothing
+    by_entries(b, quotient) && quotient.f === (/) && same_atom(quotient.args[2], y) || return over!(b, T, c, y)
+    step = over_entries!(b, unless_tiny, over!(b, T, s.args[1], over_entries!(b, unless_tiny, s.args[2])))
+    slope = where_lost!(b, T, over!(b, T, step, y), over!(b, T, s.args[1], quotient.args[1]))
+    minus ? negative!(b, T, slope) : slope
 end
 # `ifelse.(condition, x, y)` of the reverse with a side that is the number 0, as
 # `(condition, x, y)`. What it is multiplied by goes to the other side alone: a
@@ -276,6 +322,8 @@ end
 "The cotangent `c` times the derivative `p` of a value with entries of type `T`."
 function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     p isa Number && iszero(p) && return nothing
+    ways = both_ways(b, c)
+    ways === nothing || return where_lost!(b, T, (scaled!(b, T, way, p, rule) for way in ways)...)
     choice = selected(b, c)
     if choice !== nothing
         condition, x, y = choice
@@ -295,7 +343,7 @@ function scaled!(b::Builder, T::Type, c, p, rule::Rule)
     if Meta.isexpr(p, :call)
         f = named(table_name(rule, p.args[1]))
         f === inv && return over!(b, T, c, partial!(b, T, p.args[2], rule))
-        f === (/) && is_one(p.args[2]) && return over!(b, T, c, partial!(b, T, p.args[3], rule))
+        f === (/) && is_one(p.args[2]) && return over_the_divisor!(b, T, c, partial!(b, T, p.args[3], rule))
         # `x / y` has the slope `-(x / y) / y` in `y`, a quotient of a quotient. It can be 0
         # where its product with `c` is not. `c / y` is the slope in `x` already.
         f === (/) && !is_one(c) && is_quotient(p.args[2], rule) &&
@@ -492,8 +540,21 @@ function entry_rule!(w::Sweep, s::Statement, c)
     for (x, p) in zip(s.args, partials)
         is_active(b, x) || continue
         p === nothing && refuse(rule.call, " has no derivative in `", x, "`")
-        hand_entries!(w, s, x, scaled!(b, T, c, p, rule))
+        slope = scaled!(b, T, c, p, rule)
+        s.f === logistic && (slope = where_lost!(b, T, slope, without_the_logistic!(b, T, s, c, rule)))
+        hand_entries!(w, s, x, slope)
     end
+end
+
+# The slope of `p = logistic(x)` is `p * logistic(-x)`. A cotangent `n / p`, as from `log(3 * p)`, leaves
+# `n * logistic(-x)`, also where `p` is so small that `1 / p` is infinite. `nothing` for any other cotangent.
+function without_the_logistic!(b::Builder, T::Type, s::Statement, c, rule::Rule)
+    ways = both_ways(b, c)
+    minus, n = unsigned(b, ways === nothing ? c : last(ways))
+    n = without(b, T, n, s.name)
+    n === nothing && return nothing
+    x = only(s.args)
+    scaled!(b, T, minus ? negative!(b, T, n) : n, :($logistic(-x)), Rule(rule.call, Dict{Symbol,Any}(:x => x), nothing))
 end
 
 # A number that the elementwise step `s` read for every entry collects all of them.

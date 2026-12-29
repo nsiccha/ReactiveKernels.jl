@@ -55,13 +55,44 @@ end
 @kernel log1p_of_quotient(q::V) = begin
     lp::Float64 = sum(log1p.(-(1 ./ (1 .+ exp.(-q)))))
 end
-# Their slopes are still wrong where a step in between is 0 or infinite.
+# A step in between is 0 or infinite where the slope is a plain number.
 @kernel log_of_three_logistic(q::V) = begin
     lp::Float64 = sum(log.(3 .* logistic.(q)))
+end
+@kernel log_of_logistics(w::Float64, q::V, y::V) = begin
+    lp::Float64 = sum(log.(logistic.(q) .* 3) .+ log.(logistic.(q) ./ 3) .- log.(w .* logistic.(.-q)) .+ log.(logistic.(q) ./ y))
+end
+@kernel log_of_logistic32(q::Vector{Float32}) = begin
+    lp::Float32 = sum(log.(3 .* logistic.(q)))
 end
 @kernel log_of_weight(w::V, q::V) = begin
     lp::Float64 = sum(log.(w ./ exp.(q)))
 end
+@kernel log_of_one_weight(w::Float64, q::V) = begin
+    lp::Float64 = sum(log.(w ./ (3 .* exp.(q))))
+end
+@kernel log_of_quotients(w::Float64, y::V, a::V) = begin
+    lp::Float64 = sum(a .* log.(w ./ y))
+end
+@kernel log_of_quotients_by_entry(w::V, y::V, a::V) = begin
+    lp::Float64 = sum(a .* log.(w ./ y))
+end
+@kernel log_of_quotients_in_cells(w::Float64, y::V, a::V) = begin
+    lp::Float64 = sum(plate(y, a) do yi, ai; ai * log(w / yi); end)
+end
+@kernel log_of_quotient_columns(w::V, y::Matrix{Float64}, a::Matrix{Float64}) = begin
+    lp::Float64 = sum(a .* log.(w ./ y))
+end
+@kernel whole_and_short(k::Vector{Int64}, x::Vector{Float32}) = begin
+    lp = sum(plate(k, x) do ki, xi; log(exp(ki) + exp(xi)); end)
+end
+@kernel log_of_exponentials(w::Float64, q::V, a::V) = begin
+    lp::Float64 = sum(a .* log.(w ./ exp.(q)))
+end
+@kernel log_of_numbers(w::Float64, q::Float64) = begin
+    lp::Float64 = log(w / exp(q)) + 2 * log(3 * logistic(q))
+end
+# Its value is 0 there, and so is its slope.
 @kernel root_of_weight(w::V, q::V) = begin
     lp::Float64 = sum(sqrt.(w ./ exp.(q)))
 end
@@ -508,12 +539,76 @@ end
     end
 end
 
-@testset "slopes that are still wrong far out" begin
+@testset "the slope of a logarithm, where a step in between is 0 or infinite" begin
+    slopes(kernel, active, args...) = last(prepare(gradient_kernel(kernel; active))(args...))
+    # Entry by entry, as one can be tiny beside another. A few steps where a number is close to 0.
+    near(got, right) = size(got) == size(right) && all(isapprox.(got, Float64.(right); rtol = 1e-13, atol = 4eps(0.0)))
+    for q in ([-800.0, 0.5], [-720.0, 5.0], [-40.0, 40.0], [720.0, -5.0], [800.0, 700.0])
+        up, down = 1 ./ (1 .+ exp.(-big.(q))), 1 ./ (1 .+ exp.(big.(q)))
+        @test near(slopes(Shorter.log_of_three_logistic, :q, q), down)
+        @test near(slopes(Shorter.log_of_logistics, :q, 1.5, q, [2.0, 3.0]), 3 .* down .+ up)
+        @test slopes(Shorter.log_of_logistics, :w, 1.5, q, [2.0, 3.0]) ≈ -2 / 1.5 rtol = 1e-13
+        @test near(slopes(Shorter.log_of_weight, :w, [1.5, 4.0], q), [1 / 1.5, 0.25])
+        @test near(slopes(Shorter.log_of_weight, :q, [1.5, 4.0], q), [-1, -1])
+        @test slopes(Shorter.log_of_one_weight, :w, 1.5, q) ≈ 2 / 1.5 rtol = 1e-13
+        @test near(slopes(Shorter.log_of_one_weight, :q, 1.5, q), [-1, -1])
+        @test slopes(Shorter.log_of_numbers, :w, 1.5, q[1]) ≈ 1 / 1.5 rtol = 1e-13
+        @test slopes(Shorter.log_of_numbers, :q, 1.5, q[1]) ≈ Float64(2down[1] - 1) rtol = 1e-13
+    end
+    got = slopes(Shorter.log_of_logistic32, :q, Float32[-100, -90, 0.5, 40])
+    @test got isa Vector{Float32}
+    @test all(isapprox.(got, Float32.(1 ./ (1 .+ exp.(big.([-100, -90, 0.5, 40])))); rtol = 8eps(Float32)))
+    # The sum of the weights alone is infinite, that of the slopes is not.
+    a = fill(2.0^1023, 2)
+    @test slopes(Shorter.log_of_quotients, :w, 4.0, [4.0, 4.0], a) == 2.0^1022
+    @test slopes(Shorter.log_of_quotients, :w, 4.0, [4.0, 4.0], -a) == -2.0^1022
+    @test slopes(Shorter.log_of_quotients, :w, 4.0, Float64[], Float64[]) == 0
+    @test slopes(Shorter.log_of_exponentials, :w, 1.5, zeros(2), a) ≈ 2 * (2.0^1023 / 1.5) rtol = 1e-15
+end
+@testset "the slope of a logarithm, where each step is an ordinary number" begin
+    # The weights nearly cancel, so the sum of the slopes shows how each of them is rounded. The right one is 1.
+    u = 2.0^51
+    a = [u, u + 1, -2u + 2]
+    slope(kernel, args...) = last(prepare(gradient_kernel(kernel; active = :w))(args...))
+    for y in ([5.0, 3.0, 3.0], [5.0, 7.0, 11.0])
+        @test slope(Shorter.log_of_quotients, 3.0, y, a) === 1.0
+        @test slope(Shorter.log_of_quotients_in_cells, 3.0, y, a) === 1.0
+        @test slope(Shorter.log_of_quotient_columns, [3.0], permutedims(y), permutedims(a)) == [1.0]
+    end
+    # The right slope is the largest number.
+    @test slope(Shorter.log_of_quotients, 0.75, [1.1, 1.1], [0x1.9800000000001p+1021, 0x1.19fffffffffffp+1023]) === floatmax()
+    # A step to the slope is not a normal number in the last three entries: `w / y` in the first of
+    # them, `a / (w / y)` in the others, where it is tiny and 0. They are `a / w`, the rest keep every bit.
+    w, y = [3.0, 3.0, 3.0, 1.7 * 2.0^-70, 3.0, 3.0], [5.0, 7.0, 3.0, 2.0^1000, 2.0^-1000, 2.0^-1000]
+    a = 2.0^-100 .* [u, u + 1, -2u + 2, 1.3, 1.1 * 2.0^40, -0.75]
+    @test issubnormal(w[4] / y[4]) && issubnormal(a[5] / (w[5] / y[5])) && a[6] / (w[6] / y[6]) == 0
+    terms = slope(Shorter.log_of_quotients_by_entry, w, y, a)
+    @test terms[1:3] == ((a ./ (w ./ y)) ./ y)[1:3]
+    @test terms[4:6] == a[4:6] ./ w[4:6]
+    # Both steps are normal numbers in this one, and only the last division leaves the range.
+    @test slope(Shorter.log_of_quotients_by_entry, [1.0], [0.9913264050649684], [floatmax()]) == [floatmax()]
+    # What is 0, infinite or `NaN` by right stays so.
+    @test isequal(slope(Shorter.log_of_quotients_by_entry, [1.5, 0.0, Inf, NaN], [2.0, 2.0, 2.0, 2.0], [0.0, 3.0, 3.0, 3.0]), [0.0, Inf, 0.0, NaN])
+    # Sums that were right because two errors cancelled: the last term was 0 in the first and tiny
+    # on the way in the second, and is right now (todo `1ovqamw`).
+    for (yn, an, term, right, known) in ((2.0^-1000, -0.75, -0.25, 0.75, 0.5), (2.0^-974, 2.25, 0.75, 1.75, 1.5))
+        y, a = [3.0, 3.0, 3.0, yn], 2.0^-100 .* [u, u + 1, -2u + 2, an]
+        @test slope(Shorter.log_of_quotients_by_entry, fill(3.0, 4), y, a)[4] * 2.0^100 == term
+        got = slope(Shorter.log_of_quotients, 3.0, y, a) * 2.0^100
+        @test got in (right, known)
+        @test_broken got == right
+    end
+end
+@testset "the slope beside a whole number, where the other number has 32 bits" begin
+    g = prepare(gradient_kernel(Shorter.whole_and_short; active = :x))
+    value, slope = g([1, 3], Float32[1, 0.5])
+    @test value isa Float64
+    @test value ≈ 1 + log(2) + log(exp(3) + exp(0.5)) rtol = 1e-15
+    @test slope isa Vector{Float32}
+    @test slope ≈ Float32[0.5, 1 / (1 + exp(2.5))] rtol = 4eps(Float32)
+end
+@testset "a slope that is still wrong far out" begin
     slope(kernel, active, args...) = only(last(prepare(gradient_kernel(kernel; active))(args...)))
-    @test slope(Shorter.log_of_three_logistic, :q, [-700.0]) ≈ 1 rtol = 1e-13
-    @test_broken slope(Shorter.log_of_three_logistic, :q, [-720.0]) ≈ 1           # Inf
-    @test slope(Shorter.log_of_weight, :w, [1.0], [700.0]) ≈ 1 rtol = 1e-13
-    @test_broken slope(Shorter.log_of_weight, :w, [1.0], [720.0]) ≈ 1             # Inf
     @test slope(Shorter.root_of_weight, :w, [1.0], [700.0]) ≈ exp(-350) / 2 rtol = 1e-13
     # The root is 0 there, and so are both slopes. The one in `q` is about -1e-324.
     @test slope(Shorter.root_of_weight, :q, [1e-300], [800.0]) == 0
@@ -579,6 +674,103 @@ end
         value, slopes = prepare(g)(q, y)
         @test isempty(y) ? slopes == [0.0, 0.0] : slopes ≈ [-2, 2 * 0.3 - 3] ./ exp(0.5)
         @test agree_elsewhere(g, q, y)
+    end
+end
+
+# `sum(f, x)` over no entries. Julia throws, but where it has a rule for `f`.
+module SumsOfNone
+using ReactiveKernels
+const V = Vector{Float64}
+half(v) = v / 2
+@kernel of_exp(q::V, y::V) = begin
+    lp::Float64 = sum(exp, y .* q[1])
+end
+@kernel of_a_function(q::V, y::V) = begin
+    lp::Float64 = sum(half, q) * sum(y)
+end
+@kernel of_data(q::V, y::V) = begin
+    lp::Float64 = q[1] * sum(exp, y)
+end
+@kernel of_a_part(q::V, y::V) = begin
+    lp::Float64 = sum(half, view(q, 1:length(y))) + q[1]
+end
+@kernel of_32_bits(q::Vector{Float32}, y::V) = begin
+    lp::Float32 = sum(half, q)
+end
+@kernel of_a_matrix(q::V, y::V) = begin
+    lp::Float64 = sum(half, y .* q')
+end
+@kernel in_a_loop(q::V, y::V) = begin
+    lp::Float64 = begin
+        s = 0.0
+        for k in 1:2
+            s += sum(half, y .* q[k])
+        end
+        s
+    end
+end
+@kernel in_an_arm(q::V, y::V) = begin
+    lp = if q[1] > 0
+        sum(half, y .* q[2])
+    else
+        q[1]^2
+    end
+end
+const THROWS = (; of_exp, of_a_function, of_data, of_a_part, of_a_matrix, in_a_loop, in_an_arm)
+@kernel squares(q::V, y::V) = begin
+    lp::Float64 = sum(abs2, y .* q[1])
+end
+@kernel distances(q::V, y::V) = begin
+    lp::Float64 = sum(abs, y .* q[1])
+end
+@kernel entries(q::V, y::V) = begin
+    lp::Float64 = sum(identity, y .* q[1])
+end
+@kernel dotted(q::V, y::V) = begin
+    lp::Float64 = sum(exp.(y .* q[1]))
+end
+@kernel from_zero(q::V, y::V) = begin
+    lp::Float64 = sum(exp, y .* q[1]; init = 0.0)
+end
+const ZERO = (; squares, distances, entries, dotted, from_zero)
+end
+@testset "a sum of `f` over no entries throws as in Julia" begin
+    none, y = Float64[], [0.5, 2.0]
+    @testset "$name" for (name, k) in pairs(SumsOfNone.THROWS)
+        q = [0.3, 0.4]
+        without = k === SumsOfNone.of_a_function ? (none, y) : (q, none)
+        g, plain = prepare(gradient_kernel(k; active = :q, want = :lp)), prepare(k)
+        # The same gradient without entries, with some, and without any again.
+        for _ in 1:2
+            @test_throws "reducing over an empty collection" plain(without...)
+            @test_throws "reducing over an empty collection" g(without...)
+            value, slopes = g(q, y)
+            @test value ≈ plain(q, y)
+            @test slopes ≈ difference(plain, (q, y), 1) rtol = 1e-6
+        end
+    end
+    g = prepare(gradient_kernel(SumsOfNone.of_32_bits; active = :q, want = :lp))
+    @test_throws "reducing over an empty collection" g(Float32[], y)
+    @test g(Float32[1, 2], y) == (1.5f0, Float32[0.5, 0.5])
+    # On every Julia. The kernel throws what Julia does: a `MethodError` on 1.10, an `ArgumentError` on 1.12.
+    @test_throws ArgumentError prepare(gradient_kernel(SumsOfNone.of_exp; active = :q, want = :lp))([0.3], none)
+    # An arm that does not run throws nothing.
+    @test prepare(gradient_kernel(SumsOfNone.in_an_arm; active = :q, want = :lp))([-0.3, 0.4], none) == (0.09, [-0.6, 0.0])
+    # Of these Julia's sum is 0, and nothing is asked.
+    @testset "$name" for (name, k) in pairs(SumsOfNone.ZERO)
+        g = gradient_kernel(k; active = :q, want = :lp)
+        @test !occursin("has_entries", source_of(g))
+        @test prepare(g)([0.3], none) == (prepare(k)([0.3], none), [0.0]) == (0.0, [0.0])
+    end
+end
+
+@testset "a sum of `f` over no entries, in JavaScript and in the form that runs on a GPU" begin
+    for k in (SumsOfNone.of_exp, SumsOfNone.of_data)
+        g = gradient_kernel(k; active = :q, want = :lp)
+        @test agree_elsewhere(g, [0.3], [0.5, 2.0])
+        ReactiveKernelsJS.default_node() === nothing && continue
+        there = only(ReactiveKernels.js_run(ReactiveKernels.js_source(g; name = :f), :f, [([0.3], Float64[])]))
+        @test there.value === nothing && occursin("reducing over an empty collection", there.message)
     end
 end
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.24
+## 0.1.26
 
 - **Fixed:** in a call with a keyword, `cpp_source` computed some arguments in another order than Julia. Where
   one argument assigns a name that another reads, as in `f(p.a; by = (p = (; a = x); 1.0))`, the module
@@ -9,12 +9,25 @@
   So was a generator whose `init` assigns what it runs over: `sum((2a for a in v); init = (v = [x]; 1.0))`.
   The generator's input and `init` now follow Julia's argument order even when they use
   different names for the same array or the call puts `init` first.
-  Needs ReactiveKernels 0.2.446.
+  Needs ReactiveKernels 0.2.453.
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type
   or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
   `cpp_entry` and `cpp_data_split` do the same, and the split lists the type it took in `types`.
+
+## 0.1.25
+
+- `cpp_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
+  also with plain comparisons in it (`0.0 < b .< w`). It stopped with "unresolved name
+  `.<`". Needs ReactiveKernels 0.2.451.
+
+## 0.1.24
+
+- With `runtime = :portable`, `cpp_source` of `exp`, `log`, `sqrt`, `sin`, `cos`, `tan`,
+  `tanh` or `atanh` of a whole matrix says that the call is not translated, and to write
+  `exp.(x)` if each entry is meant. It ended in "no method matching
+  AbstractFloat(::Type{Matrix{Float64}})". The default runtime takes no matrix as an input.
 
 ## 0.1.23
 

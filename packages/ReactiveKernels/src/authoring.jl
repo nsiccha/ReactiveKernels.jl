@@ -4574,7 +4574,11 @@ function _kernel_native_broadcasts(ex; in_dotted::Bool = false,
         callee = GlobalRef(Base, ex.head === Symbol(".&&") ? :andand : :oror)
         arguments = ex.args
     else
-        return Expr(ex.head, Any[_kernel_native_broadcasts(arg; opaque) for arg in ex.args]...)
+        # A code generator can put a dotted call into a broadcast that is written
+        # already (`Emission.written_comparisons`). It is part of that one.
+        in_dotted = ex.head === :call && !isempty(ex.args) &&
+            ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
+        return Expr(ex.head, Any[_kernel_native_broadcasts(arg; in_dotted, opaque) for arg in ex.args]...)
     end
     any(arg -> arg isa Expr && arg.head === :parameters, arguments) && return ex
     if _kernel_literal_power(callee, arguments)
@@ -5477,7 +5481,8 @@ Base.@nospecializeinfer function _kernel_compiled_source(
     body = _type_capture_scope(source.args[2], captures)
     body === source.args[2] || (source = Expr(:->, params, body))
     params = params isa Expr && params.head === :tuple ? params.args : Any[params]
-    companion = compile(_kernel_hygienic_source(source, names, params, mod))
+    # Printers and the plate reverse read the companion's calls.
+    companion = _compile_as_written(_kernel_hygienic_source(source, names, params, mod))
     T = _KernelSource{typeof(captures),typeof(companion),Nothing}
     _kernel_new_instance(T, (captures, companion, nothing))::_KernelSource
 end

@@ -12,6 +12,7 @@ const FILES = [
     "test_jax_array_lists.jl",
     "test_jax_dotted_stores.jl",
     "test_jax_stored_lengths.jl",
+    "test_jax_dotted_comparisons.jl",
     "test_jax_dotted_keywords.jl",
     "test_jax_keyword_order.jl",
     "test_jax_tuple_broadcasts.jl",

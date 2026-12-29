@@ -161,7 +161,8 @@ function _source_callable(f, source, mod, n, inputs, known)
     form = if _grows(source)
         _answered(f, source, names, mod, captured, known)
     else
-        code, values = _functions_in_place(source, captured, known)
+        # An index comprehension runs before the array read.
+        code, values = _functions_in_place(_constructor_spell_ends(source), captured, known)
         _in_arena(f, code, names, mod, values, known, _holding_types(names, inputs))
     end
     form === nothing && asks(_left_in(known), Set{Symbol}(names))

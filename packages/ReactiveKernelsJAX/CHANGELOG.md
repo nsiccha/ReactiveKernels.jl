@@ -1,11 +1,11 @@
 # Changelog
 
-## 0.1.21
+## 0.1.24
 
 - **Fixed:** `jax_source` gave a wrong value, without an error, where the value of a keyword assigns a name
   that the call also reads, as in `f(k; by = (k = 2.0 * k; k))`. Julia reads `k`, `p.a` and `t...` after
   the keywords' values, and every other argument before them. The module does the same now.
-  Needs ReactiveKernels 0.2.446.
+  Needs ReactiveKernels 0.2.453.
 - **Fixed:** `prepare_data` computes two kinds of helpers again that it has refused since 0.1.6: one that grows a
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.
@@ -63,6 +63,37 @@
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
 
+## 0.1.23
+
+- `jax_source` translates `rk_try_largest_eigenvalue` from ReactiveKernels
+  0.2.452 using JAX's LOBPCG solver. The Julia product acts on each column
+  of a small block of vectors. Each chain gets its own estimate and flag.
+
+## 0.1.22
+
+- `jax_source` takes a dotted chain of comparisons, as in `sum(w .* (0.0 .< w .< b))`,
+  also with plain comparisons in it (`0.0 < b .< w`). It stopped with "`.<` is not
+  defined in module `Main`". Needs ReactiveKernels 0.2.451.
+
+## 0.1.21
+
+- **Fixed:** `jax_source` translates `div`, `fld` and `cld` of a float and an
+  integer, such as `div(7.0, 2)`, and `typeof(x) === typeof(y)`. It wrote
+  `if (<type> is <type>):`, and Python could not load the module.
+  A comparison that depends on the data, such as `typeof(x) === Float64`
+  after `x = c > 0 ? 1 : 2.0`, is refused by name. So is one in or after a
+  loop whose steps change the type of `x`, and one of two array types with the
+  same element type and number of dimensions, such as
+  `typeof(x) === Vector{Float64}`: `x` can be a view or a range in Julia.
+- In a program that compares types, `jax_source` also refuses a call for which
+  such an `x` selects one of several methods that a user or a package defines,
+  an array whose element type depends on the data, a scan whose steps change the
+  type of its carry, and a range whose entries are not `Int`s, such as
+  `Int32(1):Int32(3)`. When checking a call would require enumerating more
+  than 64 combinations of argument types, export stops with a diagnostic.
+- `jax_source` refuses a program in which a type or a function would reach the
+  module's text as such a placeholder. The message quotes the line.
+
 ## 0.1.20
 
 - **Fixed, wrong values:** an `end` in a `getindex` or `view` call that stands in
@@ -81,6 +112,9 @@
 
 ## 0.1.19
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - `jax_source` translates `maximum` and `minimum` with `init` over an array or
   a tuple, `maximum(abs, v; init = 0.0)`, as it did over a generator. No
   entries give `init`, also in a row of a ragged input, and the result has the
@@ -93,6 +127,9 @@
 
 ## 0.1.18
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - A Julia process that calls `jax_source` for many kernels now compiles the
   printer once. Before, every further kernel compiled much of it again, which
   took 0.6 to 0.8 s for a kernel of one operation and now takes a few hundredths
@@ -100,6 +137,9 @@
   writes are unchanged.
 
 ## 0.1.17
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - Re-export modules that broadcast over a tuple. `f.((a, b), c)` now calls
   `f` for each field and gives a tuple, as Julia does. Earlier versions could
@@ -115,6 +155,9 @@
 
 ## 0.1.16
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - On Julia 1.12 and later, `jax_source` again copies a whole block or row into
   an array that a one-line helper makes, such as
   `new_matrix(x, m, n) = fill(x, m, n)`. It wrote the entries one by one there.
@@ -127,6 +170,9 @@
 
 ## 0.1.15
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - **Fixed, wrong value, without an error:** `jax_source` of a `plate_cell` or
   `plate_partition` that reads one row of a dotted call over array cells, such
   as `loc = norm2.(cells)`, applied the call to each number of that row's cell
@@ -135,6 +181,9 @@
   modules again. Needs ReactiveKernels 0.2.434.
 
 ## 0.1.14
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - **Fixed:** re-export modules that compute with an integer input narrower than
   `Int64`, or with a `UInt64`. Beside a literal, a size or an integer of another
@@ -157,6 +206,9 @@
 
 ## 0.1.13
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - Regenerate JAX modules that test the type of a branch result with `isa`.
   For `x = c > 0 ? 1 : 2.0`, `x isa Float64` used to be true even when
   Julia chose the integer. The test now follows the selected arm. If the
@@ -164,6 +216,9 @@
   reports the undecidable `isa` instead of guessing.
 
 ## 0.1.12
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - `jax_source` translates a dotted call with keywords, `f.(x; k = v)`. As in
   Julia, only `x` broadcasts, and `v` is computed once and goes whole to every
@@ -174,12 +229,18 @@
 
 ## 0.1.11
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - On Julia 1.13, `jax_source` again translates positional calls such as
   `p = Base.Fix1(f, x)` followed by `p(y)`, and likewise for `Base.Fix2`.
   It could stop at an empty keyword collection even when no keywords
   were supplied.
 
 ## 0.1.10
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - Re-export modules that broadcast a function with an inner reduction.
   For empty `x`, `(v -> sum(w * v for w in x)).(x)` now returns an empty
@@ -189,6 +250,9 @@
 
 ## 0.1.9
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - Extensions can use `ReactiveKernelsJAX.host_call(ctx, f, args)` to run a
   Julia helper on values known while JAX traces, such as array dimensions.
   Calling a host helper from device code no longer assumes the caller has
@@ -196,12 +260,18 @@
 
 ## 0.1.8
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - `jax_source` now accepts a helper that writes into `z = x[at]` after
   another helper passed `x` to a callback. For a numeric vector `x` and
   a vector or range of indices `at`, the selection already makes a copy.
   A write into a shared row still reaches the original array.
 
 ## 0.1.7
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - `jax_source` translates generators and comprehensions in a function built with
   `compile_helper`, such as `sum(2v for v in x)` and `[v * s for v in x]`. It refused
@@ -212,6 +282,9 @@
   another empty vector, as in `sum(map(v -> sum(w * v for w in x), x))`.
 
 ## 0.1.6
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - **Fixed, wrong results and overwritten inputs.** Re-export modules that
   write through a slice in a loop, pass a list such as `[y, z]` to a helper
@@ -230,6 +303,9 @@
 - Export reuses the analysis of writes in nested loops and callbacks.
 
 ## 0.1.5
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - **Fixed, wrong results.** Re-export modules that apply a function to a
   vector of arrays or use `pi` next to `Float32` data. A dotted call,
@@ -252,6 +328,9 @@
 
 ## 0.1.4
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - `jax_source` translates a helper that writes an array it is given and returns the
   whole array, also where it returns early or passes on what another helper returned:
   after `v = fill!(out, x)` a later write through `v` or `out` is read through both. It
@@ -259,6 +338,9 @@
   argument on one path and another array on the other is still refused.
 
 ## 0.1.3
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - Re-export modules to pick up fixes for shared arrays in `prepare_data`.
   The printer now preserves more writes and rejects some programs where
@@ -268,6 +350,9 @@
 
 ## 0.1.2
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - The JAX printer, including `ProceduresJAX` and the translations for
   AbstractFFTs, FourierTools, SpecialFunctions and Statistics, lives here.
   Load this package before calling `jax_source` or `jax_driver` with
@@ -275,10 +360,16 @@
 
 ## 0.1.1
 
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
+
 - Exports `jax_driver`, `jax_has_checks` and `jax_requirements`. Needs ReactiveKernels
   0.2.308.
 
 ## 0.1.0
+
+**Broken, do not use. Use 0.1.20.** Re-export modules with `end` inside a
+`getindex` or `view` call in another array’s brackets. See [0.1.20](#0120).
 
 - The package exists. It loads ReactiveKernels, whose generator it names, and
   declares the functions another package may use or add methods to. The

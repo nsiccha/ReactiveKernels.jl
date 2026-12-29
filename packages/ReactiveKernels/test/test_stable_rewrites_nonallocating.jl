@@ -12,6 +12,7 @@ include("run_files.jl")
          "test_stable_rewrites.jl:plate outputs and inline predictors",
          "test_stable_rewrites.jl:the written logistic with dots",
          "test_stable_rewrites.jl:the written logistic of a whole number",
+         "test_stable_rewrites.jl:a whole-number exponent beside a literal of 32 bits",
          "test_stable_rewrites.jl:the written logistic of a rational number",
          "test_stable_rewrites.jl:the written logistic of a tuple",
          "test_stable_rewrites.jl:a block that ends by assigning a name"],

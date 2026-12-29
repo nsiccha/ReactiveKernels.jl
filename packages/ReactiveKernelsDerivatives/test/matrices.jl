@@ -188,9 +188,16 @@ reads_an_entry = (:symmetric_entries, :scaled_triangle, :factor_in_branch, :from
     name in reads_an_entry && continue
     g, args = gradient_kernel(kernel; active = (:A, :m, :y)), points_of(0)
     reusing = prepare_nonallocating(g, args...)
+    # All but these four have a mapped sum, such as `sum(log, x)`, that Julia refuses for no numbers. The gradient throws there as the density does.
+    is_zero, density = name in (:normal_lower_triangle, :lower_of_factor, :upper_solve, :shared_cotangent), prepare(kernel; want = :lp)
+    is_zero ? (@test density(args...) == 0) : @test_throws "reducing over an empty collection" density(args...)
     for slope in (prepare(g), reusing)
+        if !is_zero
+            @test_throws "reducing over an empty collection" slope(args...)
+            @test_throws ArgumentError slope(args...)
+            continue
+        end
         value, slopes... = slope(args...)
-        # The density may throw here: Julia 1.10 has no `sum(sin, x)` of no numbers.
         @test value == 0
         @test map(size, slopes) == ((0, 0), (0,), (0,))
     end
@@ -1032,11 +1039,12 @@ end
     exact = prepare(gradient_kernel(NormalColumns.upper; active = (:A, :m)))(args...)
     @test all(close_to(a, b; tolerance = 1e-5) for (a, b) in zip(Tuple(ours)[2:3], Tuple(exact)[2:3]))
     @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(g; name = :f)
-    # WebGPU does not take this one yet: an item has no storage for the factorization, and
-    # `add_inverse!` no method for its arrays.
+    # The shader has no storage for the factorization. The diagnostic names the failing call.
     numbers = map(x -> Float32.(x), args)
     needs_factor() = any(r -> occursin("`Cholesky{Float32, Matrix{Float32}}`, for which an item has no storage", string(r)), ReactiveKernelsWGSL.wgsl_refusals(g, numbers...))
-    source = shader_unless(e -> e isa ReactiveKernelsWGSL.WGSLEmissionError && occursin("no method", e.message) && needs_factor(), g, numbers...)
+    source = shader_unless(e -> e isa ReactiveKernelsWGSL.WGSLEmissionError &&
+        occursin(r"`add_inverse!` takes no others, and is called with arguments of the types .*Cholesky", e.message) &&
+        needs_factor(), g, numbers...)
     @test source === nothing || occursin("@compute", source.shader)
 end
 @testset "a normal density over no columns, with an infinite weight" begin

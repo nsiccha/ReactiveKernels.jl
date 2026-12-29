@@ -220,7 +220,7 @@ end
 # The local that enters a loop's body as `name`, and what it leaves a step as.
 _jax_carried_local(ctx, name, v::_PyVal) =
     _jax_moving(v) ? _jax_length_unport(ctx, name, v.T, v.origin.layout) :
-    _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_handed_origin(v), v.field_extents)
+    _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_typed_origin(ctx, v), v.field_extents)
 _jax_carried_left(ctx, left::_PyVal, v::_PyVal) =
     _jax_moving(v) ? _PyVal(_jax_length_port(ctx, left, v.origin.layout).code, v.T) : left
 

@@ -3474,6 +3474,9 @@ function _cpp_call(ctx, f, args)
         return _CppValue("(" * value.code * (f === iszero ? " == 0)" : " == 1)"), Bool)
     elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, trunc, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
+        # Julia's `exp` of a matrix is that of the whole matrix, not of each entry.
+        value.T <: AbstractArray && _cpp_error(ctx, "`", f, "` of a whole `", value.T,
+            "` is not translated; write `", f, ".(x)` if each entry is meant")
         name = string(nameof(f))
         name = f === abs ? "abs" : name
         T = f in (isfinite, isnan, isinf) ? Bool :

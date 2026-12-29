@@ -21,6 +21,84 @@ end
     end
 end
 
+# Functions that call C or themselves, called by the kernel and by functions of the author's.
+wgsl_halved_besselk(x) = besselk(2.0, x) / 2
+wgsl_moved_besselk(x) = 1 + wgsl_halved_besselk(x)
+wgsl_vectors_only(x::Vector{Float64}) = 2 .* x
+wgsl_scaled_only(x::Vector{Float64}; by) = by .* x
+wgsl_masks_only(x, keep::BitVector) = sum(x[keep])
+wgsl_a_matrix_only(m::Matrix{Float64}) = 2 .* m
+wgsl_matrices_only(x::Matrix{Float64}) = 2 .* x
+# These two return where the first entry is at most 1. A kernel that can only throw is refused before its shader is made.
+wgsl_no_method_above_1(x) = x[1] > 1 ? wgsl_matrices_only(x) : 2 .* x
+wgsl_refuses(x::AbstractVector) = x[1] > 1 ? throw(MethodError(wgsl_refuses, (x,))) : 2 .* x
+# Helpers of an author whose file lies beside the sources of the core, or has a word of ours in its name.
+for (name, file) in ((:wgsl_in_an_example, joinpath(pkgdir(ReactiveKernels), "examples", "mine.jl")),
+                     (:wgsl_in_a_file, joinpath(tempdir(), "usesRuntimeGeneratedFunctions.jl")))
+    include_string(@__MODULE__, "$name(x) = besselk(2.0, x) / 2", file)
+end
+@kernel wgsl_not_in_shaders(x::Vector{Float64}) = begin
+    direct::Float64 = besselk(2.0, x[1])
+    scaled::Float64 = besselix(0.0, x[1])
+    of_zeta::Float64 = zeta(2.0, x[1])
+    dotted::Float64 = sum(besselk.(2.0, x))
+    in_a_function::Float64 = sum(v -> besselk(2.0, v), x)
+    by_helpers::Float64 = wgsl_moved_besselk(x[1])
+    of_vectors::Float64 = sum(wgsl_vectors_only(2 .* x))
+    with_keyword::Float64 = sum(wgsl_scaled_only(2 .* x; by = 2.0))
+    of_tests::Float64 = wgsl_masks_only(x, x .> 0.2)
+    of_a_matrix::Float64 = sum(wgsl_a_matrix_only(x .* x'))
+    of_matrices::Float64 = sum(wgsl_no_method_above_1(2 .* x))
+    refused::Float64 = sum(wgsl_refuses(2 .* x))
+    in_an_example::Float64 = wgsl_in_an_example(x[1])
+    in_a_file::Float64 = wgsl_in_a_file(x[1])
+end
+const wgsl_needs_julias = "one of Julia's own arrays"
+@testset "WebGPU: a refusal names the call that stands in the kernel: $want" for (want, words) in (
+        :direct => ("in `besselk`", "C function"), :scaled => ("in `besselix`", "C function"), :of_zeta => ("`zeta`",),
+        :dotted => ("in `besselk`", "C function"), :in_a_function => ("in `besselk`", "C function"),
+        :by_helpers => ("in `wgsl_moved_besselk`, which calls `wgsl_halved_besselk`, which calls `besselk`", "C function"),
+        :of_vectors => (wgsl_needs_julias, "`wgsl_vectors_only` takes no others, and is called with arguments of the types Vector{Float64}"),
+        :with_keyword => (wgsl_needs_julias, "`wgsl_scaled_only` takes no others, and is called with arguments of the types Vector{Float64}"),
+        :of_tests => (wgsl_needs_julias, "`wgsl_masks_only` takes no others, and is called with arguments of the types Vector{Float64}, BitVector"),
+        :of_a_matrix => (wgsl_needs_julias, "`wgsl_a_matrix_only` takes no others, and is called with arguments of the types Matrix{Float64}", "an `AbstractArray` and no `Array`"),
+        :in_an_example => ("in `wgsl_in_an_example`, which calls `besselk`", "C function"),
+        :in_a_file => ("in `wgsl_in_a_file`, which calls `besselk`", "C function"))
+    # The storage that an item needs is measured by a run, or given.
+    for storage in (nothing, [Float64 => 60, Int => 40, Bool => 0])
+        message = try
+            wgsl_source(wgsl_not_in_shaders, [1.5, 0.5]; want, storage)
+            "a shader"
+        catch e
+            e isa WGSLEmissionError || rethrow()
+            e.message
+        end
+        @test all(word -> occursin(word, message), words)
+        # A function that would not take Julia's own arrays either does not ask for them.
+        @test occursin(wgsl_needs_julias, message) == (wgsl_needs_julias in words)
+    end
+end
+@testset "WebGPU: a function without a method for Julia's own arrays either, and one that throws a `MethodError` itself" begin
+    x = [1.5, 0.5]
+    for f in (wgsl_no_method_above_1, wgsl_refuses)
+        @test f([0.5, 1.0]) == [1.0, 2.0]
+        @test_throws MethodError f(2 .* x)
+    end
+    said(want, storage) = try wgsl_source(wgsl_not_in_shaders, x; want, storage) catch e; e end
+    # The run that measures the storage comes to the call.
+    lacking = said(:of_matrices, nothing)
+    words = "`wgsl_matrices_only` has no method for arguments of the types Vector{Float64}"
+    @test lacking isa WGSLEmissionError && lacking.message == words
+    @test ReactiveKernelsWGSL._why_no_method(wgsl_matrices_only, Any[Vector{Float64}]) == words
+    refused = said(:refused, nothing)
+    @test refused isa MethodError && refused.f === wgsl_refuses
+    # With the storage given nothing runs. Neither failure comes from a need for Julia's own arrays.
+    for want in (:of_matrices, :refused)
+        given = said(want, [Float64 => 60, Int => 40, Bool => 0])
+        @test !(given isa Exception) || given isa WGSLEmissionError && !occursin(wgsl_needs_julias, given.message)
+    end
+end
+
 @testset "WebGPU: loggamma and the series of rk_logbesselix" begin
     @test Base.get_extension(ReactiveKernelsWGSL, :ReactiveKernelsWGSLSpecialFunctionsExt) !== nothing
     xs = [1e-28, 0.125, 0.5, 0.9, 1.0, 1.5, 2.0, 2.5, 7.5, 8.0, 1e4, 1e20, -1.5, -3.25]

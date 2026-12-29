@@ -1059,6 +1059,11 @@ _counted_double(x) = (_SIGMOID_CALLS[] += 1; 2 .* x)
     out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
     return out
 end
+@kernel stable_logistic_counted(x::Vector{Float64}) = begin
+    p = logistic.(_counted_double(x))
+    out = sum(0.25 .* log.(p) .+ 0.75 .* log1p.(.-p))
+    return out
+end
 # Julia has no `-x` of a tuple, and has `.-x`.
 @kernel stable_dotted_sigmoid_minus(x) = begin
     p = 1 ./ (1 .+ exp.(-x))
@@ -1068,6 +1073,13 @@ end
 @kernel stable_dotted_sigmoid_dotted_minus(x) = begin
     p = 1 ./ (1 .+ exp.(.-x))
     out = sum(log.(p))
+    return out
+end
+# One named probability stands in the exponent of the next.
+@kernel stable_logistic_nested(x::Vector{Float64}) = begin
+    p = logistic.(_counted_double(x))
+    t = logistic.(_counted_double(p))
+    out = sum(log1p.(.-p)) + sum(log1p.(.-t)) + sum(p)
     return out
 end
 @testset "the written logistic with dots, of which both logarithms are read" begin
@@ -1084,9 +1096,22 @@ end
         _SIGMOID_CALLS[] = 0
         value = k(x)
         @test _SIGMOID_CALLS[] == 1
-        # With reused arrays the value is Julia's `-Inf`, as with `logistic.` (todo `1xgc6di`).
-        @test _close(value, exact(2x)) broken = p !== prepare
-        p === prepare || @test value === -Inf
+        @test _close(value, exact(2x))
+        k = p === prepare ? p(stable_logistic_counted) : p(stable_logistic_counted, x)
+        _SIGMOID_CALLS[] = 0
+        value = k(x)
+        @test _SIGMOID_CALLS[] == 1
+        @test _close(value, exact(2x))
+    end
+    nested(x) = sum(u -> (v = 1 / (1 + exp(-2u)); _log_sigmoid(-2u) + _log_sigmoid(-2v) + v), big.(x))
+    for p in _STABLE_REWRITE_PREPARERS
+        k = p === prepare ? p(stable_logistic_nested) : p(stable_logistic_nested, x)
+        for input in (x, reverse(x) .+ 0.5)
+            _SIGMOID_CALLS[] = 0
+            value = k(input)
+            @test _SIGMOID_CALLS[] == 2
+            @test _close(value, nested(input))
+        end
     end
     @test_throws MethodError prepare(stable_dotted_sigmoid_minus)((0.5, 40.0))
     @test prepare(stable_dotted_sigmoid_dotted_minus)((0.5, 40.0)) ≈ log(1 / (1 + exp(-0.5))) rtol = 1e-14
@@ -1206,6 +1231,47 @@ end
                              (f, _log_written.(q)), (g, _log_written.(q)))
             @test got isa Vector{Float64} && all(_close.(got, value))
         end
+    end
+end
+
+# The same for the other forms the pass knows, beside plain Julia. `y` has 32 bits as well.
+const _WHOLE_EXPONENTS = (
+    :(1.0f0 - exp(v)), :(exp(v) - 1.0f0), :(1.0f0 - logistic(v)), :(log(1.0f0 + exp(v))), :(log(1.0f0 * exp(v))),
+    :(log(1.0f0 * logistic(v))), :(log(1.0f0 - logistic(v))), :(log(1.0f0 - exp(w))), :(y / (1.0f0 * exp(v))), :(log(exp(v) + exp(y))),
+    :(log1p(exp(v))), :(y / exp(v)), :(exp(v)^2), :(sqrt(exp(v))))
+_with_dots(x) = get((; v = :vs, w = :ws, y = :ys), x isa Symbol ? x : :none, x)
+_with_dots(x::Expr) = Base.isbinaryoperator(x.args[1]) ? Expr(:call, Symbol(:., x.args[1]), map(_with_dots, x.args[2:end])...) :
+    Expr(:., x.args[1], Expr(:tuple, map(_with_dots, x.args[2:end])...))
+for T in (Int64, Int8, UInt8, Bool, Float32), (i, form) in enumerate(_WHOLE_EXPONENTS)
+    # `w` is negative, for `log(1 - exp(w))`.
+    W = T === UInt8 || T === Bool ? Int8 : T
+    @eval $(Symbol(:whole_exponent_plain_, T, i))(v, w, y) = $form
+    @eval @kernel $(Symbol(:whole_exponent_, T, i))(vs::Vector{$T}, ws::Vector{$W}, ys::Vector{Float32}) = begin
+        v = vs[1]
+        w = ws[1]
+        y = ys[1]
+        number = $form
+        entries = $(_with_dots(form))
+        cells = plate(vs, ws, ys) do v, w, y
+            $form
+        end
+        out = (number, entries, cells)
+        return out
+    end
+end
+@testset "a whole-number exponent beside a literal of 32 bits, $T" for T in (Int64, Int8, UInt8, Bool, Float32)
+    vs, ys = T[1, 0, 1], Float32[0.5, 2, 3]
+    ws = (T === UInt8 || T === Bool ? Int8 : T)[-1, -2, -3]
+    @testset "$form with $p" for (i, form) in enumerate(_WHOLE_EXPONENTS), p in _STABLE_REWRITE_PREPARERS
+        # The type is Julia's. The number is that of 64 bits: `exp(y)` of 32 bits rounds inside a sum.
+        plain = getfield(@__MODULE__, Symbol(:whole_exponent_plain_, T, i))
+        F = eltype(plain.(vs, ws, ys))
+        exact = F.(plain.(Float64.(vs), Float64.(ws), Float64.(ys)))
+        number, entries, cells = p(getfield(@__MODULE__, Symbol(:whole_exponent_, T, i)))(vs, ws, ys)
+        @test (typeof(number), typeof(entries), typeof(cells)) === (F, Vector{F}, Vector{F})
+        @test number ≈ exact[1] rtol = 8eps(F)
+        @test entries ≈ exact rtol = 8eps(F)
+        @test cells ≈ exact rtol = 8eps(F)
     end
 end
 
