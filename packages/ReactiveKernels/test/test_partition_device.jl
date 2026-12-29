@@ -88,6 +88,44 @@ end
     @test_throws "domain has 2 dimensions" ReactiveKernels._device_prepared(c)([1.0, 2.0], 1)
 end
 
+# A dotted call over array cells takes the cell of a row as one element. `sum(value)` reads
+# the value there also where it is, wrongly, an array.
+total_square(v) = sum(v)^2
+@kernel array_cells(u::V, t::Vector{V}, y::V, pick::Vector{Int}, unit::Vector{Int}) = begin
+    cells = plate(u, t) do a, b
+        a .* b
+    end
+    called = total_square.(cells)
+    gathered = total_square.(t[pick]) .* u
+    nested = total_square.(u .* t .+ t)
+    of_called = plate(called, y) do value, b
+        -(b - sum(value))^2 / 2
+    end
+    of_gathered = plate(gathered, y) do value, b
+        -(b - sum(value))^2 / 2
+    end
+    of_nested = plate(nested, y) do value, b
+        -(b - sum(value))^2 / 2
+    end
+end
+@testset "a dotted call over the array cells of a label: $want" for want in (:of_called, :of_gathered, :of_nested)
+    u, unit = [0.3, -0.2, 0.5, 0.1], [1, 2, 1, 2]
+    data = (; t = [[1.0, 2.0, 0.5], [1.0, 3.0], [0.4, 0.1, 0.2, 0.9], [2.0]], y = [0.2, -0.4, 0.1, 0.6], pick = [3, 1, 4, 2], unit)
+    want === :of_gathered || (data = Base.structdiff(data, NamedTuple{(:pick,)}))
+    entries = prepare(array_cells; have = (:u, keys(data)...), want)(u, data...)
+    expected = [sum(entries[unit .== label]) for label in 1:2]
+    c = KernelCallee(plate_partition(array_cells, want; by = :unit, index = :label, name = :total);
+        have = (:u, :label), want = :total, bound = data)
+    @test [c.prepared(u, label) for label in 1:2] ≈ expected
+    kernel = ReactiveKernels._device_prepared(c)
+    @test [kernel(u, label) for label in 1:2] ≈ expected
+    p = Procedure(:units; inputs = [:u => V, :label => Int], outputs = :total, body = [Call(:total, c, (:u, :label))])
+    m = prepare_device(p, 2; storage = storage_needed(p, u, 1))
+    totals, numbers = zeros(2), fill(-1, 2)
+    launch!(m, numbers, (totals,), ([u u], [1, 2]))
+    @test numbers == [0, 0] && totals ≈ expected
+end
+
 @testset "the gradient of a label's cells, in the slot" begin
     slope = External(:slope, (V, Float64, Int), (Float64, V))
     p = Procedure(:slopes; inputs = [:q => V, :scale => Float64, :label => Int], outputs = (:value, :g),

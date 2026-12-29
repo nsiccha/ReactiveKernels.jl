@@ -26,6 +26,9 @@ end
     cells = plate(m) do k; loggamma(k + a) - loggamma(a); end
     lp::Float64 = sum(cells)
 end
+# Of a matrix, `exp(u)` is the matrix exponential, and the dotted division reads its entries.
+@kernel by_matrix_exp(u::Matrix{Float64}, x::Matrix{Float64}) = begin lp::Float64 = sum(abs2, x ./ exp(u)) end
+@kernel by_named_matrix_exp(u::Matrix{Float64}, x::Matrix{Float64}) = begin e = exp(u); lp::Float64 = sum(abs2, x ./ e) end
 # A Student prior on many scales, with a gradient for its degrees of freedom, and with a
 # place that is an input.
 @kernel student_in_cells(q::Vector{Float64}, nu::Float64) = begin
@@ -65,6 +68,25 @@ end
 @kernel gamma_by_count(q::Vector{Float64}, a::Vector{Float64}) = begin lp::Float64 = sum(loggamma.(a .+ q) .- loggamma.(a)) end
 @kernel gamma_rise32(q::Vector{Float32}, m::Vector{Int}) = begin lp::Float32 = sum(SpecialFunctions.loggamma.(q .+ m) .- SpecialFunctions.loggamma.(q)) end
 @kernel gamma_apart(q::Vector{Float64}, m::Vector{Int}) = begin lp::Float64 = sum(loggamma.(q .+ m) .- loggamma.(2 .* q)) end
+@kernel scaled_residuals(q::Vector{Float64}, X::Matrix{Float64}, y::Vector{Float64}) = begin
+    beta = q[1:end-1]
+    log_sigma = q[end]
+    r = (y .- X * beta) ./ exp(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - length(y) * log_sigma - sum(abs2, beta) / 2
+end
+# `a` is a view that gets a slope of its own and others by index: the gradient adds the others into `of_kind.(a, …)`.
+@kernel grouped_residuals(q::Vector{Float64}, group::Vector{Int}, y::Vector{Float64}) = begin
+    a = view(q, 1:length(q)-1)
+    log_sigma = q[end]
+    r = a ./ exp(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - length(a) * log_sigma - sum(abs2, y .- a[group]) / 2
+end
+@kernel grouped_scales(q::Vector{Float64}, group::Vector{Int}, y::Vector{Float64}) = begin
+    a = view(q, 1:2)
+    log_sigma = view(q, 3:4)
+    r = a ./ exp.(log_sigma)
+    lp::Float64 = -sum(abs2, r) / 2 - sum(log_sigma) - sum(abs2, y .- a[group]) / 2
+end
 const FORMS = [
     # Its name, the call of one number, the value, the slope, and where they are looked at.
     (:log1p_not, x -> :(log1p(-logistic($x))), x -> -log(1 + exp(x)), x -> -1 / (1 + exp(-x)), :far),
@@ -452,6 +474,26 @@ end
     @test slope_of(:sum_of_exps, T)(T[], T[]) == (-Inf, T[])
 end
 
+# The gradient divides the residuals by `exp(s)` once more, after a write into its result
+# (`add_at!(zero.(q), …)`), which writes nothing that the division reads. As it is written,
+# the division is `0 / 0` at this scale.
+@testset "a gradient that divides by a scale after a write into its result" begin
+    X, beta = [1.0 0.0; 0.0 1.0; 1.0 1.0], [0.5, -1.0]
+    for k in (prepare, prepare_nonallocating)
+        value, slopes = k(gradient_kernel(Stable.scaled_residuals; active = :q))([beta; -800.0], X, X * beta)
+        @test value ≈ 2400 - 1.25 / 2
+        @test slopes ≈ [-0.5, 1.0, -3.0]
+        gradient = gradient_kernel(Stable.grouped_residuals; active = :q)
+        value, slopes = k(gradient)([0.0, 0.0, -800.0], [1, 2, 1], [1.0, 2.0, 3.0])
+        @test value ≈ 1600 - 14 / 2
+        @test slopes ≈ [4.0, 2.0, -2.0]
+        gradient = gradient_kernel(Stable.grouped_scales; active = :q)
+        value, slopes = k(gradient)([0.0, 0.0, -800.0, -800.0], [1, 2, 1], [1.0, 2.0, 3.0])
+        @test value ≈ 1600 - 14 / 2
+        @test slopes ≈ [4.0, 2.0, -1.0, -1.0]
+    end
+end
+
 @testset "1 ./ (1 .+ exp.(-x)) loses digits as with Enzyme, $T" for T in (Float64, Float32)
     # The value has lost them too: at 34 it is -33.96, and the slope 3% off.
     enzyme = ad_value_and_gradient_kernel(of(:written_out_dotted, T), AutoEnzyme(); active = :q, want = :lp)
@@ -490,6 +532,15 @@ end
     @test slopes isa Matrix{T} && isapprox(slopes, T.(exp.(big.(A)) ./ sum(exp.(big.(A))) .- sigmoid.(big.(A))); rtol = 8eps(T))
 end
 
+@testset "a division by a matrix exponential: $name" for name in (:by_matrix_exp, :by_named_matrix_exp)
+    u, x = [0.1 0.2; 0.3 0.4], [1.0 2.0; 3.0 4.0]
+    g = gradient_kernel(getglobal(Stable, name); active = :x)
+    for prepared in (prepare(g), prepare_nonallocating(g))
+        value, slopes = prepared(u, x)
+        @test value ≈ sum(abs2, x ./ exp(u)) rtol = 1e-12
+        @test slopes ≈ 2 .* x ./ exp(u) .^ 2 rtol = 1e-12
+    end
+end
 @testset "a law of a probability close to 1, as the cell of a plate" begin
     q, far, seen = [0.1, -0.2, 0.3, 0.0, 0.5], [20.0, 34.0, 700.0, -34.0, 40.0], Bool[0, 0, 0, 1, 1]
     for simplify in (true, false)
