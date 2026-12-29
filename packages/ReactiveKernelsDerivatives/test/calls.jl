@@ -253,6 +253,21 @@ const MADE_BY_JULIA = (x -> round(Int, sum(Float64, (Wrapped(v) for v in x))), x
     x -> round(Int, sum(Float64 ∘ Wrapped, x)), x -> round(Int, x[1] |> Wrapped |> Float64), x -> round(Int, sum(Float64, ntuple(i -> Wrapped(x[i]), 2))))
 const MADE_WITHOUT_BITS = (x -> round(Int, sum(Float64, (Doubled(v) for v in x))), x -> round(Int, sum(Float64 ∘ (v -> Doubled(v)), x)),
     x -> round(Int, sum(Float64.(Doubled.(x)))), x -> round(Int, sum(Float64, (Either(v) for v in x))))
+# The parameters of a type, handed on one by one: the size of an array that stands in its type, as in StaticArrays, ...
+entries_of(::Type{T}) where {T} = tuple(T.parameters...)
+struct Sized{S,T} <: AbstractVector{T}
+    data::Vector{T}
+end
+Base.size(::Sized{S}) where {S} = entries_of(S)
+Base.getindex(a::Sized, i::Int) = a.data[i]
+sized(x) = Sized{Tuple{2},eltype(x)}(x)
+const BY_THE_SIZE = (x -> size(sized(x), 1), x -> length(sized(x)), x -> lastindex(sized(x)), x -> size(sized(x))[1])
+# ... and the type to read the bits as, or the function that reads them.
+as_float32s_bits(x) = Float64(reinterpret(Int32, x))
+run_on(f, xs...) = f(xs...)
+const BY_PARAMETERS = (x -> round(Int, Float64(reinterpret(Tuple{Int32}.parameters..., x[1]))),
+    x -> round(Int, Float64(run_on(Val{reinterpret}.parameters..., Int32, x[1]))),
+    x -> round(Int, run_on(Val{as_float32s_bits}.parameters..., x[1])))
 # A variable that Julia 1.10 knows more about where it is read than where it is made.
 from_a_loop(xs) = (last_one = nothing; for x in xs; last_one = x; end; last_one === nothing ? 0 : round(Int, typed(last_one)))
 struct Box{F}
@@ -400,6 +415,11 @@ end
     @test asked(Whole.through_julia, Vector{Float32}) && asked(Whole.by_the_other, Vector{Float32})
     @test all(f -> asked(f, Vector{Float32}), (Whole.MADE_BY_JULIA..., Whole.CONVERTED...))
     @test all(f -> asked(f, Vector{Float32}) == closed, (Whole.MADE_WITHOUT_BITS..., Whole.CONVERTED_WITHOUT_BITS...))
+    for T in (Float32, Float64)
+        @test all(f -> asked(f, Vector{T}) == closed, Whole.BY_THE_SIZE)
+        @test asked(size, Whole.Sized{Tuple{2},T}, Int) == closed
+    end
+    @test all(f -> asked(f, Vector{Float32}), Whole.BY_PARAMETERS)
     @testset "$name" for name in keys(Whole.by_julia(Whole.Wrapped))
         @test asked(Whole.by_julia(Whole.Wrapped)[name], Vector{Float32})
         # `Either` has another method that hands out bits, which none of these calls. From Julia 1.12 on the

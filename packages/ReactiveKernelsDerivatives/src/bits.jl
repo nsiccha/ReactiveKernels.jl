@@ -134,14 +134,20 @@ end
 function operands_of(s, code, type_of, value_of)
     values = Any[value_of(a) for a in s.args]
     head, types = type_of(s.args[1]), Any[type_of(a) for a in s.args[2:end]]
-    if values[1] === Core._apply_iterate && all(T -> T <: Tuple && isconcretetype(T), types[3:end])
+    if values[1] === Core._apply_iterate && all(((a, T),) -> knows_entries(code, a, T), zip(s.args[4:end], types[3:end]))
         # `f(xs...)`, where it is known what stands in `xs`.
         head, types = types[2], Any[T for (a, each) in zip(s.args[4:end], types[3:end]) for T in entry_types(code, a, each)]
         values = Any[values[3]; Any[T isa DataType && isdefined(T, :instance) ? T.instance : nothing for T in types]]
     end
     head, types, values
 end
-"The types of the entries of the tuple `x` of type `T`. That one says `DataType` where `Float64` stands in it, and Julia keeps `Type{Float64}` beside it."
+"""
+Whether it is known what stands in the operand `x` of type `T`: in a tuple, and in the parameters of a type that the
+compiler knows, as in `tuple(T.parameters...)`. StaticArrays reads the size of an array that way.
+"""
+knows_entries(code, x, T) = T <: Tuple && isconcretetype(T) ||
+    T === Core.SimpleVector && x isa Core.SSAValue && code.ssavaluetypes[x.id] isa Core.Const
+"The types of the entries of `x` of type `T`, a tuple or known parameters. That one says `DataType` where `Float64` stands in it, and Julia keeps `Type{Float64}` beside it."
 function entry_types(code, x, T)
     known = x isa Core.SSAValue ? code.ssavaluetypes[x.id] : nothing
     known isa Core.Const && return Any[Core.Typeof(value) for value in known.val]
