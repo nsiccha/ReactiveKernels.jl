@@ -1412,7 +1412,7 @@ end
 const _JAX_RUNTIME_CHECKS_KEY = :reactivekernels_jax_runtime_checks
 _jax_runtime_checks() = get(task_local_storage(), _JAX_RUNTIME_CHECKS_KEY, :raise)::Symbol
 function _jax_with_runtime_checks(f, runtime_checks)
-    runtime_checks in (:raise, :nan, :checkify, :debug_check) || throw(ArgumentError(
+    _symbol_in(runtime_checks, (:raise, :nan, :checkify, :debug_check)) || throw(ArgumentError(
         "jax_source: `runtime_checks` is `:raise`, `:nan`, `:checkify` or `:debug_check`; got `$(repr(runtime_checks))`"))
     task_local_storage(f, _JAX_RUNTIME_CHECKS_KEY, runtime_checks)
 end
@@ -1422,7 +1422,7 @@ end
 const _JAX_STATIC_INPUTS_KEY = :reactivekernels_jax_static_inputs
 _jax_static_inputs() = get(task_local_storage(), _JAX_STATIC_INPUTS_KEY, ())::Tuple{Vararg{Symbol}}
 function _jax_with_static_inputs(f, static, plans, types, data)
-    names = static isa Symbol ? (static,) : Tuple(Symbol(n) for n in static)
+    names = static isa Symbol ? Symbol[static] : _vector(Symbol, Symbol, _items(static))
     isempty(names) && return f()
     prepared = data === nothing ? () : _jax_data_names(data)
     for n in names
@@ -1436,7 +1436,7 @@ function _jax_with_static_inputs(f, static, plans, types, data)
         end
         found || throw(ArgumentError("jax_source: `static` names `$n`, which is not an input of the module"))
     end
-    task_local_storage(f, _JAX_STATIC_INPUTS_KEY, names)
+    task_local_storage(f, _JAX_STATIC_INPUTS_KEY, Tuple(names))
 end
 # A static input as a Python integer, and a traced value refused where it enters:
 # the helper the form's own printer uses.
@@ -9055,7 +9055,7 @@ Base.@nospecializeinfer function _jax_scalar_or_elementwise(ctx::_JaxContext, @n
     # (`numpy.maximum(a, b, out)`).
     _jax_one_of(f, (min, max)) && length(args) > 2 &&
         return foldl((a, b) -> _jax_scalar_or_elementwise(ctx, f, _PyVal[a, b]), args)
-    v = _jax_elementwise_call(ctx, f, args)
+    v = _runtime_call(_jax_elementwise_call, ctx, f, args)::Union{Nothing,_PyVal}
     v === nothing || return v
     length(args) > _jax_elementwise_arguments(f) && return nothing
     name = _jax_elementwise_name(ctx, f, args)
@@ -12417,7 +12417,7 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal
     # `floor.(Int, x)`: the rule of `floor(Int, x)` takes an array's entries too.
     if f in (trunc, floor, ceil, round) && length(args) == 2
         T = _jax_type_of_value(args[1])
-        T isa Type && T <: Integer && return _jax_function_call(ctx, f, args)
+        T isa Type && T <: Integer && return _runtime_call(_jax_function_call, ctx, f, args)
     end
     # Beside a vector, (v,) repeats v whole, just as Ref(v) does. NumPy
     # would expose v's own axes. Longer tuples need their own element axis.
@@ -12578,7 +12578,7 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
         return _PyVal(code, Array{E,R}, false, _jax_extent(meta), "",
                       _jax_broadcast_padded(meta, R))
     end
-    v = _jax_elementwise_call(ctx, f, scalars)
+    v = _runtime_call(_jax_elementwise_call, ctx, f, scalars)::Union{Nothing,_PyVal}
     v === nothing && (v = _jax_array_expression(ctx, f, scalars))
     v === nothing || return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                                    _jax_broadcast_padded(meta, R))
@@ -17353,7 +17353,7 @@ Base.@nospecializeinfer function _jax_module_source(plans, @nospecialize(types),
     if !isempty(keep)
         p = first(plans).second[1]
         ports = _jax_data_names(data)
-        bound = Value[v for v in p.have if v.name in ports]
+        bound = Value[v for v in p.have if _symbol_in(v.name, ports)]
         retained = Value[]
         for name in keep
             push!(retained, _jax_keep_value(p.graph, name))
@@ -17785,7 +17785,7 @@ Base.@nospecializeinfer function _jax_prepared_functions!(mod::_JaxModule, bodie
                               for (fname, (p, w)) in plans]
         _push_each!(ports, (v.name for v in values))
     end
-    p1 = first(plans).second[1]
+    p1 = first(plans).second[1]::Plan
     # Raw data enters host code, so its types need not be concrete (a column
     # with missing values); the functions' inputs must be.
     have_types = Dict{Symbol,Any}()
@@ -18044,7 +18044,7 @@ end
 Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, @nospecialize(types);
                          names = nothing, keyword_from = nothing,
                          function_docs = Dict{Symbol,Any}(), rejecting = Symbol[])
-    public_names = Dict(fname => _jax_identifier(mod.used, fname) for (fname, _) in plans)
+    public_names = _symbol_dict(String, (fname => _jax_identifier(mod.used, fname) for (fname, _) in plans))
     blocks = Union{String,_JaxEntry}[]
     groups = Vector{eltype(plans)}[]
     for entry in plans
@@ -18060,8 +18060,8 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
         if length(group) == 1 && isempty(mod.regions)
             fname, (p, w) = only(group)
             lines, f = _jax_function!(mod, fname, p, types, w; names, keyword_from,
-                name_override = public_names[fname],
-                                      doc = get(function_docs, fname, nothing))
+                name_override = public_names[fname::Symbol],
+                                      doc = get(function_docs, fname::Symbol, nothing))
             shown = keyword_from === nothing ? f.inputs : f.inputs[1:keyword_from]
             args = String[first(io) for io in shown]
             keyword_from === nothing || push!(args, "**prepared")
@@ -18126,10 +18126,10 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
         end
         for (fname, (q, w)) in group
             wants = outputs[fname::Symbol]
-            name = public_names[fname]
+            name = public_names[fname::Symbol]
             wrapper = ["def " * name * "(" * join(signature, ", ") * ") -> " *
                        _jax_return_annotation(w, wants) * ":",
-                _jax_docstring(something(get(function_docs, fname, nothing), _jax_default_doc(w)), "    ")]
+                _jax_docstring(something(get(function_docs, fname::Symbol, nothing), _jax_default_doc(w)), "    ")]
             push!(blocks, _JaxEntry(fname, wrapper, shared.name, [repr(String(fname)); args]))
             emitted[fname::Symbol] = JAXFunction(name, copy(shared.inputs),
                 Pair{String,Any}[_named_type(String(v.name), x.T) for (v, x) in _zip(q.want, wants)])
@@ -18140,7 +18140,7 @@ Base.@nospecializeinfer function _jax_functions!(mod, bodies, functions, plans, 
     end
     if _jax_runtime_checks() === :nan
         _jax_checkified(mod) || _jax_module_helper!(mod, "_rk_checked_gradient", _JAX_UNCHECKED_GRADIENT)
-        push!(bodies, "_RK_DENSITIES = (" * join([public_names[n] for n in rejecting], ", ") * ",)")
+        push!(bodies, "_RK_DENSITIES = (" * join(String[public_names[n] for n in rejecting], ", ") * ",)")
     end
     append!(functions, (emitted[fname::Symbol] for (fname, _) in plans))
 end

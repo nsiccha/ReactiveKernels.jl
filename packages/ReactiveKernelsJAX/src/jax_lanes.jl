@@ -384,7 +384,7 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     if nested !== nothing
         body = _jax_body(first(body.recipes).op)
         cg = body.graph
-        port_of = Dict(canon_id(cg, v.id) => i for (v, i) in _zip(body.have, nested))
+        port_of = Dict{ValueId,Int}(canon_id(cg, v.id) => i::Int for (v, i) in _zip(body.have, nested))
         atomic_inputs = _jax_ragged_atomic(op, nested, valtype.(r.inputs))
     end
     # Each argument is shared (passed whole: a `Ref`, or a number), a lane
@@ -414,14 +414,14 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
     patterns = _jax_lane_patterns(sources, points)
     patterns === nothing && return nothing
     # Conditions no pattern decides are not computed.
-    used = sort!(unique(k for pat in patterns for (k, _) in pat))
-    renumber = Dict(k => j for (j, k) in enumerate(used))
-    conditions = [last(points[k]) for k in used]
+    used = sort!(unique(Int[k for pat in patterns for (k, _) in pat]))
+    renumber = Dict{Int,Int}(k => j for (j, k) in enumerate(used))
+    conditions = _JaxLaneCondition[last(points[k]) for k in used]
     nodes = Any[first(points[k]) for k in used]
-    patterns = [[renumber[k] => v for (k, v) in pat] for pat in patterns]
+    patterns = Vector{Pair{Int,Bool}}[Pair{Int,Bool}[renumber[k] => v for (k, v) in pat] for pat in patterns]
     # The plate inputs the conditions read, and at least one mapped one, whose
     # entries are the cells.
-    read = sort!(unique(p for c in conditions for p in c.ports if p != 0))
+    read = sort!(unique(Int[p for c in conditions for p in c.ports if p != 0]))
     if nested !== nothing
         read = sort!(union(read, lane_ports))
     elseif !any(in(lane_ports), read)
@@ -429,9 +429,9 @@ function _jax_lane_partition(g::Graph, r::Recipe, dependent::Set{ValueId})
         sort!(read)
     end
     stem = _jax_stable_name(first(r.outputs).name)
-    lanes = [Value(Symbol(stem, :_lanes_, j), Vector{Int}) for j in eachindex(patterns)]
+    lanes = Value[Value(Symbol(stem, :_lanes_, j), Vector{Int}) for j in eachindex(patterns)]
     layout = nested === nothing ? (:_lane_order,) : (:_lane_rows, :_lane_columns, :_row_lengths)
-    extra = [Value(Symbol(stem, suffix), Vector{Int}) for suffix in layout]
+    extra = Value[Value(Symbol(stem, suffix), Vector{Int}) for suffix in layout]
     prefix = Recipe(_jax_lane_prefix_id(r.id), _tuple(r.inputs[i] for i in read),
                     Tuple([lanes; extra]),
                     _JaxLanePrefix(conditions, patterns, read, Bool[i in atomic_inputs for i in read],
