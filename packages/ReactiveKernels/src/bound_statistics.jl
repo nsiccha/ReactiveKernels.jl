@@ -639,6 +639,14 @@ const _LS_WRITTEN_OUT = 16
     sorted = ntuple(c -> @inbounds(d[s.perm[1, c]]), Val(K))
     K <= _LS_WRITTEN_OUT ? _ls_rows_written_out(s, sorted) : _ls_rows_looped(s, sorted)
 end
+# For two scalar coefficients, select between the two distances directly.
+# Read both positions independently, even when they name the same coefficient.
+@inline function _ls_triangle(s::_LSStatistics, d::NTuple{2,Number})
+    a, b = d
+    first = ifelse(@inbounds(s.perm[1, 1]) == 1, a, b)
+    second = ifelse(@inbounds(s.perm[1, 2]) == 1, a, b)
+    _ls_rows_written_out(s, (first, second))
+end
 @inline @generated function _ls_rows_written_out(s::_LSStatistics, d::NTuple{K,Any}) where {K}
     row(r) = foldl((u, c) -> :($u + @inbounds(s.factor[1, $r, $c]) * d[$c]), r:K; init = 0.0)
     Expr(:tuple, (row(r) for r in 1:K)...)

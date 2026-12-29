@@ -69,7 +69,11 @@ written(s, θ) = RK._ls_rss_dense(s, ([θ...],))
 beside(s, θ) = RK._ls_rss_dense(s, (first(θ), [Base.tail(θ)...]))
 static(s, θ) = RK._ls_rss_dense(s, (SVector(θ),))
 # The fit's own order of the columns, others, and one in which places repeat.
-orders(s) = (k = s.k; unique([s.perm[1, :], collect(1:k), collect(k:-1:1), collect(circshift(1:k, 1)), mod1.(1:k, 2)]))
+function orders(s)
+    k = s.k
+    k == 2 && return [[1, 2], [2, 1], [1, 1], [2, 2]]
+    unique([s.perm[1, :], collect(1:k), collect(k:-1:1), collect(circshift(1:k, 1)), mod1.(1:k, 2)])
+end
 @testset "each slope of a fit, $k coefficients" for k in 1:EVERY
     s, θ = fit(k), point(k)
     @test s.usable
@@ -106,6 +110,13 @@ end
 end
 
 @testset "a coefficient that stands in two columns" begin
+    pair(s, x) = RK._ls_rss_dense(s, (x[1], x[1]))
+    two = fit(2)
+    for p in ([1, 2], [2, 1])
+        t = placed(two, p)
+        @test pair(t, (0.3,)) === walked(t, (0.3, 0.3))
+        @test only(slopes(pair, t, (0.3,))) ≈ Float64(sum(exact(t, (0.3, 0.3))[2])) rtol = 1e-12
+    end
     twice(s, x) = RK._ls_rss_dense(s, (x[1], x[2], x[1], x[3], x[2]))
     s, x = fit(5), (0.3, -0.7, 1.1)
     g = exact(s, (x[1], x[2], x[1], x[3], x[2]))[2]
@@ -117,7 +128,7 @@ end
 
 @testset "no bytes in a call" begin
     bytes(s, x) = (apart(s, x); @allocated apart(s, x))
-    for k in (1, 4, 8, RK._LS_WRITTEN_OUT + 1)
+    for k in (1, 2, 4, 8, RK._LS_WRITTEN_OUT + 1)
         s, θ = fit(k), point(k)
         bytes(s, θ)
         @test bytes(s, θ) == 0
