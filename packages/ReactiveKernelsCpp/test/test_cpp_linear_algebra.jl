@@ -88,6 +88,17 @@ end
     result = dot(rk_cholesky_lower(A) \ b, w)
 end
 
+@kernel la_entries(A::Matrix{Float64}) = begin
+    y_exp = exp.(A)
+    y_log = log.(A)
+    y_sqrt = sqrt.(A)
+    y_sin = sin.(A)
+    y_cos = cos.(A)
+    y_tan = tan.(A)
+    y_tanh = tanh.(A)
+    y_atanh = atanh.(A)
+end
+
 # Kernels the emitter refuses.
 @kernel la_dense_solve(A::Matrix{Float64}, b::Vector{Float64}) = begin x = A \ b end
 @kernel la_plain_eigen(A::Matrix{Float64}) = begin v = eigvals(A) end
@@ -111,7 +122,8 @@ for (spec, name, wants) in (
         (la_qr_pair, :la_qr_pair, (:Q,)), (la_least_squares, :la_least_squares, (:x,)),
         (la_eigen, :la_eigen, (:values, :vectors, :lower_values)),
         (la_products, :la_products, (:MN, :Mtv, :MtP, :MMt, :MNtt, :Mt)),
-        (la_structured, :la_structured, (:Lv, :Utv, :LN, :NU, :UNt, :S, :SL, :L)))
+        (la_structured, :la_structured, (:Lv, :Utv, :LN, :NU, :UNt, :S, :SL, :L)),
+        (la_entries, :la_entries, (:y_exp, :y_log, :y_sqrt, :y_sin, :y_cos, :y_tan, :y_tanh, :y_atanh)))
     for want in wants
         push!(ENTRIES, (spec, want, Symbol(name, :_, want)))
     end
@@ -235,6 +247,14 @@ const SIZES = (0, 1, 3, 8, 24)
         end
         @test_throws ArgumentError native(la_covariance_factor, :F, [1.0 0.0; 0.0 -1.0])
         @test status(la_covariance_factor, :F, [1.0 0.0; 0.0 -1.0]; matrix = true) == 1
+    end
+
+    @testset "a function of each entry" begin
+        # Between 0.1 and 0.9, where all of them are defined.
+        for n in SIZES, want in (:y_exp, :y_log, :y_sqrt, :y_sin, :y_cos, :y_tan, :y_tanh, :y_atanh)
+            (s, y), expected = both(la_entries, want, [0.5 + 0.4 * sin(i + 2j) for i in 1:n, j in 1:n])
+            @test s == 0 && close(y, expected)
+        end
     end
 
     @testset "triangular solves" begin
@@ -507,6 +527,18 @@ const SIZES = (0, 1, 3, 8, 24)
             end
         end
     end
+end
+
+# Julia's `exp` of a matrix is a function of the whole matrix. `exp.(A)`, of each entry, is
+# compiled and compared above.
+for f in (:exp, :log, :sqrt, :sin, :cos, :tan, :tanh, :atanh)
+    @eval @kernel $(Symbol(:whole_, f))(A::Matrix{Float64}) = begin y = $f(A) end
+end
+@testset "`$f` of a whole matrix is refused by its name" for f in (:exp, :log, :sqrt, :sin, :cos, :tan, :tanh, :atanh)
+    whole = getglobal(@__MODULE__, Symbol(:whole_, f))
+    message = "`$f` of a whole `Matrix{Float64}` is not translated; write `$f.(x)` if each entry is meant"
+    refusal = try cpp_source(whole; want = :y, runtime = :portable); nothing catch e; e end
+    @test refusal isa CppEmissionError && occursin(message, sprint(showerror, refusal))
 end
 
 end
