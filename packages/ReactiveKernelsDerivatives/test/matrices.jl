@@ -188,9 +188,16 @@ reads_an_entry = (:symmetric_entries, :scaled_triangle, :factor_in_branch, :from
     name in reads_an_entry && continue
     g, args = gradient_kernel(kernel; active = (:A, :m, :y)), points_of(0)
     reusing = prepare_nonallocating(g, args...)
+    # All but these four have a mapped sum, such as `sum(log, x)`, that Julia refuses for no numbers. The gradient throws there as the density does.
+    is_zero, density = name in (:normal_lower_triangle, :lower_of_factor, :upper_solve, :shared_cotangent), prepare(kernel; want = :lp)
+    is_zero ? (@test density(args...) == 0) : @test_throws "reducing over an empty collection" density(args...)
     for slope in (prepare(g), reusing)
+        if !is_zero
+            @test_throws "reducing over an empty collection" slope(args...)
+            @test_throws ArgumentError slope(args...)
+            continue
+        end
         value, slopes... = slope(args...)
-        # The density may throw here: Julia 1.10 has no `sum(sin, x)` of no numbers.
         @test value == 0
         @test map(size, slopes) == ((0, 0), (0,), (0,))
     end
