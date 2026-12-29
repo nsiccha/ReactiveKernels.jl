@@ -170,6 +170,9 @@ Base.@nospecializeinfer function _replicated_split_plate(
     same = Set{ValueId}(canon_id(ig, inner.have[j].id) for j in positions
                         if !(j in atomic) && canon_id(g, recipe.inputs[j].id) in one_object)
     selected = _shared_cell_calls(cg, selected, varying, readable, same)
+    # A position reads them after the calls of every cell.
+    stored = Set{ValueId}(canon_id(ig, v.id) for v in frontier)
+    selected = Recipe[canon_id(ig, only(q.outputs).id) in stored ? _kept_recipe(q) : q for q in selected]
 
     template = Plan(cg, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)

@@ -18,18 +18,24 @@ end
 (op::_AskedOperation)(args...) =
     (x = op.f(args...); _any_of(a -> _is_other_function(a), args) ? _owned_copy(x) : x)
 
+# These operations give a value of their own, whatever they call.
+const _OwnValue = Union{_AuthoredPlateLike,_AuthoredScanOp,_SharedCall,_PositionSharedEntry,_KeptOperation,_AskedOperation}
+_kernel_ignore_throw_op(op::_KeptOperation) = _KeptOperation(_kernel_ignore_throw_op(op.f))
+_kernel_ignore_throw_op(op::_AskedOperation) = _AskedOperation(_kernel_ignore_throw_op(op.f))
 # Whether the value of `r` may be storage of a function that it calls.
-_reuses_storage(r::Recipe) = !r.effectful && !(r.op isa Union{_AuthoredPlateLike,_AuthoredScanOp}) &&
+_reuses_storage(r::Recipe) = !r.effectful && !(r.op isa _OwnValue) &&
     _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && _calls_others(r)
-_calls_others(r::Recipe) = _calls_others(r.op, r.source) || _any_of(_brings_function, r.inputs)
+_calls_others(r::Recipe) = _calls_others(r.op, r.source) || _any_of(_brings_function, _items(r.inputs))
 _calls_others(@nospecialize(op), source) = true
 _calls_others(@nospecialize(op::Type), source) = false
-_calls_others(@nospecialize(op::Function), source) =
-    _is_other_function(op) && Base.moduleroot(_parentmodule(op)) !== @__MODULE__
+_calls_others(@nospecialize(op::Function), source) = _calls_out(op)
 _calls_others(op::_BoundConstant, source) = false
-_calls_others(op::Union{_GuardedOp,_KeptOperation,_AskedOperation,_NoGeneratorOperation}, source) = _calls_others(getfield(op, :f), source)
+_calls_others(op::Union{_GuardedOp,_KeptOperation,_AskedOperation,_NoGeneratorOperation,_IgnoredThrowFunction}, source) = _calls_others(getfield(op, :f), source)
 _calls_others(@nospecialize(op::Union{_AuthoredPlateOp,_AuthoredScanOp}), source) = _calls_others(getfield(op, :kernel), source)
 _calls_others(op::_AuthoredPlateCellOp, source) = _calls_others(op.plate, source)
+# Cells share the copy that such a call makes (`_kept_call`); to read an entry of it calls nothing.
+_calls_others(@nospecialize(op::_SharedCall), source) = getfield(op, :f) isa Union{_KeptOperation,_AskedOperation}
+_calls_others(op::_PositionSharedEntry, source) = false
 _calls_others(@nospecialize(op::PreparedKernel), source) =
     !(getfield(op, :plan) isa Plan) || _any_of(_calls_others, op.plan.recipes)
 _calls_others(@nospecialize(op::_KernelSourceOp), source) = !(source isa Union{Expr,Symbol}) ||
@@ -41,8 +47,9 @@ _calls_others(@nospecialize(op::_KernelSourceOp), source) = !(source isa Union{E
 # whatever type the kernel declares. The program knows their types and decides
 # (`_owned_copy_beside`).
 function _asked_inputs(r::Recipe)
-    asked = Int[i for (i, v) in enumerate(r.inputs) if valtype(v) === Any]
+    asked = Int[i for (i, v) in enumerate(_items(r.inputs)) if valtype(v) === Any]
     isempty(asked) && return asked
+    r.op isa Union{_SharedCall,_PositionSharedEntry} && return empty!(asked)
     r.op isa Function && _symbol_in(nameof(r.op), _CALL_NOTHING_ALONE) && return empty!(asked)
     p = _called_plan(r.op)
     p === nothing || return _any_of(_may_call_given, p.recipes) ? asked : empty!(asked)
@@ -120,7 +127,7 @@ _has_axis(@nospecialize(T)) = T <: AbstractArray && typeintersect(T, AbstractArr
 # the positions of the inputs that decide it.
 _kept_form(r::Recipe) = _reuses_storage(r) || _kept_form_of(r, _asked_inputs(r))
 _kept_form_of(r::Recipe, asked::Vector{Int}) = !isempty(asked) && !r.effectful &&
-    !(r.op isa Union{_AuthoredPlateLike,_AuthoredScanOp}) && _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && asked
+    !(r.op isa _OwnValue) && _any_of(v -> !_holds_no_array(valtype(v)), r.outputs) && asked
 _kept_form(r::Recipe, args) = (form = _kept_form(r); form isa Bool ? form : Any[args[i] for i in form])
 # The recipes of a cell or step whose value another call there may write over, with the form in which
 # each is kept: with one such call alone nothing does. To read an input that holds a function counts as a
@@ -141,8 +148,8 @@ function _reused_recipes(p::Plan, given = nothing)
     for (i, r) in enumerate(p.recipes)
         others = _calls_others(r)
         asked = others ? Int[] : filter!(k -> !(id(r.inputs[k]) in data), _asked_inputs(r))
-        (others || !isempty(asked) || _any_of(v -> id(v) in inputs, r.inputs)) && (calls += 1)
-        others || !_gives_numbers(r) && !_all_of(v -> id(v) in data, r.inputs) || _holds_function(r.op) ||
+        (others || !isempty(asked) || _any_of(v -> id(v) in inputs, _items(r.inputs))) && (calls += 1)
+        others || !_gives_numbers(r) && !_all_of(v -> id(v) in data, _items(r.inputs)) || _holds_function(r.op) ||
             foreach(v -> push!(data, id(v)), r.outputs)
         length(r.outputs) == 1 || continue
         form = _reuses_storage(r) || _kept_form_of(r, asked)
@@ -209,6 +216,8 @@ end
 # The operation of `r` with a copy of its value, for preparation, which only runs it.
 _kept_operation(r::Recipe) = (form = _kept_form(r);
     form === true ? _KeptOperation(r.op) : form === false ? r.op : _AskedOperation(r.op))
+# The operation of `r` for a call whose value several cells read, which also tells whether it calls others.
+_kept_call(r::Recipe) = _calls_others(r) ? _KeptOperation(r.op) : isempty(_asked_inputs(r)) ? r.op : _AskedOperation(r.op)
 function _kept_recipe(r::Recipe)
     op = _kept_operation(r)
     op === r.op ? r :
