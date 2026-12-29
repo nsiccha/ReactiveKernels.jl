@@ -89,7 +89,9 @@ const _RwExp = Union{typeof(exp),typeof(_native_exp),typeof(_native_scalar_exp),
 const _RwNonNegative = Union{_RwExp,typeof(abs),typeof(abs2),
                              typeof(LogExpFunctions.logistic)}
 
-# The float type the authored arithmetic over these operands produces.
+# The float type the authored arithmetic over these operands produces. For the exponent of
+# `exp(x)` and `logistic(x)` the operand is `float(x)`: `exp(2)` is a `Float64` before it meets
+# a literal `1f0`.
 _rw_float(xs...) = float(promote_type(map(typeof, xs)...))
 
 # The inner callable of a dotted helper call, `_rk_log_of.(exp, x)`. Base
@@ -117,9 +119,9 @@ _cell_array_plain_operand(::_RwFn) = true
 # argument (`_float64_port`, `1.0 * s` for `s = exp(a)`), which converts the
 # value without changing it. The stable methods convert as the product would.
 @_record_source @inline _rk_log_unit_of(c, f::F, x) where {F} = log(c * f(x))
-@_record_source @inline _rk_log_unit_of(c::Real, ::_RwExp, x::Real) = convert(_rw_float(c, x), x)
+@_record_source @inline _rk_log_unit_of(c::Real, ::_RwExp, x::Real) = convert(_rw_float(c, float(x)), x)
 @_record_source @inline _rk_log_unit_of(c::Real, ::typeof(LogExpFunctions.logistic), x::Real) =
-    convert(_rw_float(c, x), LogExpFunctions.loglogistic(x))
+    convert(_rw_float(c, float(x)), LogExpFunctions.loglogistic(x))
 
 # `log1p(f(x))`.
 @_record_source @inline _rk_log1p_of(f::F, x) where {F} = log1p(f(x))
@@ -134,9 +136,9 @@ _cell_array_plain_operand(::_RwFn) = true
 # `log(c - f(x))` with `c` a literal one.
 @_record_source @inline _rk_log_one_minus_of(c, f::F, x) where {F} = log(c - f(x))
 @_record_source @inline _rk_log_one_minus_of(c::Real, ::typeof(LogExpFunctions.logistic), x::Real) =
-    convert(_rw_float(c, LogExpFunctions.logistic(x)), LogExpFunctions.log1mlogistic(x))
+    convert(_rw_float(c, float(x)), LogExpFunctions.log1mlogistic(x))
 @_record_source @inline _rk_log_one_minus_of(c::Real, ::_RwExp, x::Real) =
-    LogExpFunctions.log1mexp(convert(_rw_float(c, x), x))
+    LogExpFunctions.log1mexp(convert(_rw_float(c, float(x)), x))
 
 # `c - f(x)` with `c` a literal one: the complement of a probability (the second
 # shape of a mean-precision Beta, `(1 - logistic(eta)) * kappa`) and of an
@@ -149,14 +151,14 @@ _cell_array_plain_operand(::_RwFn) = true
 # rounding error.
 @_record_source @inline _rk_one_minus_of(c, f::F, x) where {F} = c - f(x)
 @_record_source @inline _rk_one_minus_of(c::Real, ::typeof(LogExpFunctions.logistic), x::Real) =
-    _rk_logistic_complement(convert(_rw_float(c, x), x))
+    _rk_logistic_complement(convert(_rw_float(c, float(x)), x))
 @_record_source @inline function _rk_logistic_complement(x)
     upper = x >= 0
     odds = exp(ifelse(upper, -x, x))
     ifelse(upper, odds, one(odds)) / (one(odds) + odds)
 end
 @_record_source @inline _rk_one_minus_of(c::Real, ::_RwExp, x::Real) =
-    -expm1(convert(_rw_float(c, x), x))
+    -expm1(convert(_rw_float(c, float(x)), x))
 
 # `log(c + y)` with `c` a literal one.
 @_record_source @inline _rk_log_one_plus(c, y) = log(c + y)
@@ -165,13 +167,13 @@ end
 # `log(c + f(x))` with `c` a literal one.
 @_record_source @inline _rk_log_one_plus_of(c, f::F, x) where {F} = log(c + f(x))
 @_record_source @inline _rk_log_one_plus_of(c::Real, ::_RwExp, x::Real) =
-    LogExpFunctions.log1pexp(convert(_rw_float(c, x), x))
+    LogExpFunctions.log1pexp(convert(_rw_float(c, float(x)), x))
 
 # `log(f(a) + g(b))`. The stable form is `_tie_exact_logaddexp`, whose
 # derivative at a tie is the literal one, (1/2, 1/2).
 @_record_source @inline _rk_log_add_of(f::F, a, g::G, b) where {F,G} = log(f(a) + g(b))
 @_record_source @inline function _rk_log_add_of(::_RwExp, a::Real, ::_RwExp, b::Real)
-    T = _rw_float(a, b)
+    T = _rw_float(float(a), float(b))
     _tie_exact_logaddexp(convert(T, a), convert(T, b))
 end
 
@@ -212,7 +214,7 @@ end
 
 # `f(x) - c` with `c` a literal one.
 @_record_source @inline _rk_minus_one_of(f::F, x, c) where {F} = f(x) - c
-@_record_source @inline _rk_minus_one_of(::_RwExp, x::Real, c::Real) = expm1(convert(_rw_float(c, x), x))
+@_record_source @inline _rk_minus_one_of(::_RwExp, x::Real, c::Real) = expm1(convert(_rw_float(c, float(x)), x))
 
 # `inv(f(x))`.
 @_record_source @inline _rk_inv_of(f::F, x) where {F} = inv(f(x))
@@ -251,7 +253,7 @@ end
 # types, as `_rk_log_unit_of` does.
 @_record_source @inline _rk_div_by_unit_of(y, c, f::F, x) where {F} = y / (c * f(x))
 @_record_source @inline _rk_div_by_unit_of(y::Real, c::Real, ::_RwExp, x::Real) =
-    _rk_times_exp(y, -convert(_rw_float(c, x), x)) / c
+    _rk_times_exp(y, -convert(_rw_float(c, float(x)), x)) / c
 
 # The numbers whose exponential is a built-in float's: `exp(2)` is `exp(2.0)`.
 const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
@@ -282,7 +284,7 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
                                          half::Base.IEEEFloat) = y * half * half
 @_record_source @inline _rk_unit_half_scale(c, f, x) = nothing
 @_record_source @inline _rk_unit_half_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
-    exp(-convert(_rw_float(c, x), x) / 2)
+    exp(-convert(_rw_float(c, float(x)), x) / 2)
 @_record_source @inline _rk_div_by_unit_half_of(y, c, f, x, half) = _rk_div_by_unit_of(y, c, f, x)
 @_record_source @inline _rk_div_by_unit_half_of(y::Real, c::Real, ::_RwExp, x::_RwPlainNumber,
                                               half::Base.IEEEFloat) = y * half * half / c
@@ -305,7 +307,7 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 # only.
 @_record_source @inline _rk_div_by_unit_scale(c, f, x) = nothing
 @_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::_RwPlainNumber) =
-    _rk_finite_exp(-convert(_rw_float(c, x), x))
+    _rk_finite_exp(-convert(_rw_float(c, float(x)), x))
 @_record_source @inline _rk_div_by_finite_scale(f, x) = nothing
 @_record_source @inline _rk_div_by_finite_scale(::_RwExp, x::_RwPlainNumber) = _rk_finite_exp(-float(x))
 # `exp(t)` where it is finite: `log(floatmax)` itself may round up, so the
@@ -316,7 +318,7 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 # `_rk_div_by_scale` is for `_rk_div_by_of` (`_rw_part_value`).
 @_record_source @inline _rk_div_by_unit_inv(c, f, x) = nothing
 @_record_source @inline _rk_div_by_unit_inv(c::Real, ::_RwExp, x::_RwPlainNumber) =
-    exp(-convert(_rw_float(c, x), x))
+    exp(-convert(_rw_float(c, float(x)), x))
 # Whether such a part selects the copy whose cells read it, and what they read.
 @_record_source @inline _rk_part_ok(part) = false
 @_record_source @inline _rk_part_ok(part::NamedTuple{(:ok, :scale)}) = part.ok
@@ -363,35 +365,35 @@ const _RwPlainNumber = Union{Base.IEEEFloat,Base.BitInteger}
 _cell_known_total_return(::Type{typeof(_rk_one_minus_of)}, args::Vector{Any}) =
     length(args) == 3 && _cell_real_type(args[1]) && _cell_real_type(args[3]) &&
         (args[2] === typeof(LogExpFunctions.logistic) || args[2] <: _RwExp) ?
-        float(promote_type(args[1], args[3])) : nothing
+        float(promote_type(args[1], float(args[3]))) : nothing
 _cell_known_total_return(::Type{typeof(_rk_minus_one_of)}, args::Vector{Any}) =
     length(args) == 3 && args[1] <: _RwExp &&
         _cell_real_type(args[2]) && _cell_real_type(args[3]) ?
-        float(promote_type(args[2], args[3])) : nothing
+        float(promote_type(float(args[2]), args[3])) : nothing
 _cell_known_total_return(::Type{typeof(_rk_log_of)}, args::Vector{Any}) =
     length(args) == 2 && args[1] === typeof(LogExpFunctions.logistic) &&
         _cell_real_type(args[2]) ? float(args[2]) : nothing
 _cell_known_total_return(::Type{typeof(_rk_log_unit_of)}, args::Vector{Any}) =
     length(args) == 3 && _cell_real_type(args[1]) &&
         args[2] === typeof(LogExpFunctions.logistic) && _cell_real_type(args[3]) ?
-        float(promote_type(args[1], args[3])) : nothing
+        float(promote_type(args[1], float(args[3]))) : nothing
 _cell_known_total_return(::Type{typeof(_rk_log1p_of)}, args::Vector{Any}) =
     length(args) == 2 && args[1] <: _RwExp && _cell_real_type(args[2]) ?
         float(args[2]) : nothing
 _cell_known_total_return(::Type{typeof(_rk_log_one_plus_of)}, args::Vector{Any}) =
     length(args) == 3 && _cell_real_type(args[1]) && args[2] <: _RwExp &&
-        _cell_real_type(args[3]) ? float(promote_type(args[1], args[3])) : nothing
+        _cell_real_type(args[3]) ? float(promote_type(args[1], float(args[3]))) : nothing
 _cell_known_total_return(::Type{typeof(_rk_log1p_neg_of)}, args::Vector{Any}) =
     length(args) == 2 && args[1] === typeof(LogExpFunctions.logistic) &&
         _cell_real_type(args[2]) ? float(args[2]) : nothing
 _cell_known_total_return(::Type{typeof(_rk_log_one_minus_of)}, args::Vector{Any}) =
     length(args) == 3 && _cell_real_type(args[1]) &&
         args[2] === typeof(LogExpFunctions.logistic) && _cell_real_type(args[3]) ?
-        float(promote_type(args[1], args[3])) : nothing
+        float(promote_type(args[1], float(args[3]))) : nothing
 _cell_known_total_return(::Type{typeof(_rk_log_add_of)}, args::Vector{Any}) =
     length(args) == 4 && args[1] <: _RwExp && _cell_real_type(args[2]) &&
         args[3] <: _RwExp && _cell_real_type(args[4]) ?
-        float(promote_type(args[2], args[4])) : nothing
+        float(promote_type(float(args[2]), float(args[4]))) : nothing
 _cell_known_total_return(::Type{<:Union{typeof(_rk_log_sigmoid),typeof(_rk_log1m_sigmoid)}},
                          args::Vector{Any}) =
     length(args) == 4 && _cell_real_type(args[1]) && _cell_real_type(args[2]) &&

@@ -1209,6 +1209,47 @@ end
     end
 end
 
+# The same for the other forms the pass knows, beside plain Julia. `y` has 32 bits as well.
+const _WHOLE_EXPONENTS = (
+    :(1.0f0 - exp(v)), :(exp(v) - 1.0f0), :(1.0f0 - logistic(v)), :(log(1.0f0 + exp(v))), :(log(1.0f0 * exp(v))),
+    :(log(1.0f0 * logistic(v))), :(log(1.0f0 - logistic(v))), :(log(1.0f0 - exp(w))), :(y / (1.0f0 * exp(v))), :(log(exp(v) + exp(y))),
+    :(log1p(exp(v))), :(y / exp(v)), :(exp(v)^2), :(sqrt(exp(v))))
+_with_dots(x) = get((; v = :vs, w = :ws, y = :ys), x isa Symbol ? x : :none, x)
+_with_dots(x::Expr) = Base.isbinaryoperator(x.args[1]) ? Expr(:call, Symbol(:., x.args[1]), map(_with_dots, x.args[2:end])...) :
+    Expr(:., x.args[1], Expr(:tuple, map(_with_dots, x.args[2:end])...))
+for T in (Int64, Int8, UInt8, Bool, Float32), (i, form) in enumerate(_WHOLE_EXPONENTS)
+    # `w` is negative, for `log(1 - exp(w))`.
+    W = T === UInt8 || T === Bool ? Int8 : T
+    @eval $(Symbol(:whole_exponent_plain_, T, i))(v, w, y) = $form
+    @eval @kernel $(Symbol(:whole_exponent_, T, i))(vs::Vector{$T}, ws::Vector{$W}, ys::Vector{Float32}) = begin
+        v = vs[1]
+        w = ws[1]
+        y = ys[1]
+        number = $form
+        entries = $(_with_dots(form))
+        cells = plate(vs, ws, ys) do v, w, y
+            $form
+        end
+        out = (number, entries, cells)
+        return out
+    end
+end
+@testset "a whole-number exponent beside a literal of 32 bits, $T" for T in (Int64, Int8, UInt8, Bool, Float32)
+    vs, ys = T[1, 0, 1], Float32[0.5, 2, 3]
+    ws = (T === UInt8 || T === Bool ? Int8 : T)[-1, -2, -3]
+    @testset "$form with $p" for (i, form) in enumerate(_WHOLE_EXPONENTS), p in _STABLE_REWRITE_PREPARERS
+        # The type is Julia's. The number is that of 64 bits: `exp(y)` of 32 bits rounds inside a sum.
+        plain = getfield(@__MODULE__, Symbol(:whole_exponent_plain_, T, i))
+        F = eltype(plain.(vs, ws, ys))
+        exact = F.(plain.(Float64.(vs), Float64.(ws), Float64.(ys)))
+        number, entries, cells = p(getfield(@__MODULE__, Symbol(:whole_exponent_, T, i)))(vs, ws, ys)
+        @test (typeof(number), typeof(entries), typeof(cells)) === (F, Vector{F}, Vector{F})
+        @test number ≈ exact[1] rtol = 8eps(F)
+        @test entries ≈ exact rtol = 8eps(F)
+        @test cells ≈ exact rtol = 8eps(F)
+    end
+end
+
 @kernel sigmoid_of_tuple(q::Tuple{Float64,Float64}) = begin
     out = log.(1 ./ (1 .+ exp.(q)))
     return out

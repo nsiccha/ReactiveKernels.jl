@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.441
+
+- **Fixed: a whole-number exponent beside a 32-bit literal gives the `Float64` that Julia gives.** For a whole number `k`,
+  `1f0 - exp(k)`, `exp(k) - 1f0`, `log(1f0 + exp(k))`, `log(1f0 - exp(k))`, `1f0 - logistic(k)`, `log(1f0 * exp(k))`,
+  `y / (1f0 * exp(k))` and `log(exp(k) + exp(a))` with a 32-bit `a` were rounded to a `Float32`. `exp(k)` is a `Float64`
+  in Julia, so the result is one too.
+
 ## 0.2.440
 
 - **Fixed, wrong value: the logistic function written out, of a whole number.** `log(1 / (1 + exp(k)))` and
