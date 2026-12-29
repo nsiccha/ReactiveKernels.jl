@@ -809,7 +809,7 @@ end
 
 # The modules whose functions neither keep nor write an array they are passed, except
 # those named with `!`.
-_body_known_module(f) = Base.moduleroot(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) in
+_body_known_module(f) = _module_root(_parentmodule(f isa Union{Function,Type} ? f : typeof(f))) in
     (Base, Core, @__MODULE__, LinearAlgebra, LogExpFunctions)
 
 # Whether an expression calls a function that may be a helper, whose body is then

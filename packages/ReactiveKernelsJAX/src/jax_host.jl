@@ -3971,9 +3971,10 @@ end
 # A plate over vectors: the cell as a function, called on each element.
 # Uses the shared plate-invariant chokepoint (`plate_invariants.jl`) to evaluate
 # invariant recipes once inside a nonempty guard before the comprehension.
-function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}, inputs;
-                     split = nothing) where {K,A}
-    body = op.kernel.plan
+Base.@nospecializeinfer function _host_plate(ctx::_JaxContext, recipe::Recipe,
+                     @nospecialize(op::_AuthoredPlateOp), inputs; split = nothing)
+    A = _jax_atomic(op)
+    body = _jax_body(op)
     inputs = [i in A ? v : _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs)]
     inputs = [!(i in A) && _jax_numeric_tuple(v.T) ?
               _PyVal("np.stack(" * v.code * ")", Vector{eltype(v.T)}, true) : v
@@ -4073,9 +4074,10 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
 end
 
 # A scan: the step called on each element of the sequences in turn.
-function _host_scan(ctx::_JaxContext, recipe::Recipe, op::_AuthoredScanOp{K,A,I,H},
-                    inputs) where {K,A,I,H}
-    body = op.kernel.plan
+Base.@nospecializeinfer function _host_scan(ctx::_JaxContext, recipe::Recipe,
+                    @nospecialize(op::_AuthoredScanOp), inputs)
+    A, (I, _) = _jax_atomic(op), _jax_scan_form(op)
+    body = _jax_body(op)
     iterated = [i for i in 2:length(inputs) if !(i in A)]
     shared = [i for i in 2:length(inputs) if i in A]
     order = [1; iterated; shared]
@@ -4137,7 +4139,7 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T)
     origin = _jax_authored_has_types(v) ? _jax_map_choice(v.origin, predicate) : _host_value_origin(v)
     _PyVal(name, T, true, "", "", 0, origin)
 end
-function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxCallable)
+Base.@nospecializeinfer function _host_function_input!(scope, params, passed, hint, v::_PyVal, @nospecialize(T::_JaxCallable))
     T.f isa _HostLocalFunction && !isempty(T.f.captures) && !T.f.given &&
         _jax_error("a local named function with captures, passed to another helper, ",
                    "has no host translation")
@@ -5315,7 +5317,7 @@ end
 function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::Set{Int}, mapped;
                          compact::Bool = false, complete_domain::Bool = false)
     op = r.op
-    body = op.kernel.plan
+    body = _jax_body(op)
     atomic_inputs = typeof(op).parameters[2]
     length(body.have) == length(r.inputs) || return nothing
     cg = body.graph
@@ -5402,7 +5404,7 @@ function _jax_cell_split(g::Graph, r::Recipe, dependent::Set{ValueId}, hoisted::
     shared = Tuple(k for (k, i) in enumerate(kept) if i in atomic_inputs)
     added = Tuple(length(kept) .+ shared_outputs)
     plate = Recipe(r.id, (_tuple(r.inputs[i] for i in kept)..., values...), r.outputs,
-                   _authored_plate_op(kernel, (shared..., added...), op.axis_checks),
+                   _authored_plate_op(kernel, (shared..., added...), getfield(op, :axis_checks)),
                    r.cost, r.cse_key, r.effectful, r.source)
     (; prefix, plate)
 end
@@ -5530,7 +5532,7 @@ function _jax_cell_data!(mod::_JaxModule, split, rp::Plan)
         inputs = plate.op isa _JaxLanePlate ? plate.op.recipe.inputs : plate.inputs
         op = plate.op isa _JaxLanePlate ? plate.op.plate : plate.op
         op isa _AuthoredPlateOp || continue
-        cell = op.kernel.plan
+        cell = _jax_body(op)
         length(cell.have) == length(inputs) || continue
         bound = Set{ValueId}(canon_id(cell.graph, cell.have[i].id) for i in eachindex(inputs)
                              if canon_id(rp.graph, inputs[i].id) in prepared)
@@ -5558,7 +5560,7 @@ function _jax_cell_failure(mod::_JaxModule, split, rp::Plan, e::JAXEmissionError
     # Fusing a gathered row sum can give the emitted cell a new plan. It
     # keeps the graph and recipe ids. Check the id and its data dependencies
     # in the plan that _jax_cell_split will actually split.
-    cell = plate_op.kernel.plan
+    cell = _jax_body(plate_op)
     emitted.graph === cell.graph || return nothing
     plate.op isa _JaxLanePlate && (plate = plate.op.recipe)
     length(cell.have) == length(plate.inputs) || return nothing
@@ -5721,13 +5723,13 @@ data alone (in an order that computes each after its inputs), the boundary
 values the functions read from them, and each function's residual plan over
 its remaining ports followed by those values.
 """
-function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); have_types, keep = (),
+function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); have_types, keep = Symbol[],
                             cells = Dict{Int,Set{Int}}(), host_constants = Set{Int}(),
                             layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}(),
                             helper_names = _AnyTable())
     g = _emission_graph_copy(first(plans).second[1].graph)
     split = Dict{Int,Any}()
-    plans = [fname => (_jax_split_statements(_jax_on_graph(p, g),
+    plans = _JaxPlanEntry[_jax_plan_entry(fname, _jax_split_statements(_jax_on_graph(p, g),
                            Set{ValueId}(canon_id(g, v.id) for v in p.have if _symbol_in(v.name, data_ports)), excluded,
                            Dict(canon_id(g, v.id) => have_types[v.name] for v in p.have), split), w)
              for (fname, (p, w)) in plans]
@@ -5736,7 +5738,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     seen_recipes = Set{Int}()
     constants = Value[]
     seen_values = Set{ValueId}()
-    boundaries = []
+    boundaries = Tuple{Symbol,Plan,Any,Any}[]
     # The plates whose cells `prepare_data` computes in part (`cells`), split
     # once for every function that has them.
     rewrites = Dict{Int,Any}()
@@ -5826,7 +5828,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             if complete_domain
                 # Follow the data-dependent cut inside the cell as well. A
                 # shared structural constant belongs to the compiled program.
-                body = r.op.kernel.plan
+                body = _jax_body(r.op)
                 bound = Set{ValueId}(canon_id(body.graph, port.id)
                     for (port, input) in _zip(body.have, r.inputs)
                     if canon_id(g, input.id) in dependent)
@@ -5842,7 +5844,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
                     if parted !== whole
                         body = parted
                         r = Recipe(r.id, r.inputs, r.outputs,
-                                   _authored_plate_op((; plan = body), atomic, r.op.axis_checks),
+                                   _authored_plate_op((; plan = body), atomic, getfield(r.op, :axis_checks)),
                                    r.cost, r.cse_key, r.effectful, r.source)
                     end
                 end
@@ -5940,8 +5942,8 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     prefix = reverse!(kept)
     raw = Value[v for v in p1.have if _symbol_in(v.name, data_ports)]
     remaining = Value[v for v in p1.have if !_symbol_in(v.name, data_ports)]
-    residuals = Any[fname => (_partial_subplan(p, [remaining; constants], p.want, residual), w)
-                    for (fname, p, w, residual) in boundaries]
+    residuals = _JaxPlanEntry[_jax_plan_entry(fname, _partial_subplan(p, [remaining; constants], p.want, residual), w)
+                              for (fname, p, w, residual) in boundaries]
     left = Recipe[]
     for (_, (p, _)) in plans, r in p.recipes
         r.id in excluded && !any(x -> x.id == r.id, left) && push!(left, r)

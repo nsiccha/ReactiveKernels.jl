@@ -129,8 +129,10 @@ const MORE_FORMS = [
     # A Student prior on a scale, as such and divided by a scale of its own.
     (:student_of_exp, x -> :(_student_log1p(3.0, exp($x))), x -> log(1 + exp(2x) / 3), [712, 5000, 1, -40]),
     (:student_over, x -> :(_student_log1p(3.0, (exp($x) - 0.0) / 2.5)), x -> log(1 + exp(2x) / big(18.75)), [712, 5000, 1, -40]),
-    # The number is one call for the core, the dotted one is computed as it is written.
+    # With dots the exponent is `exp.(.-x)`; `written_out_dotted` has `exp.(-x)`.
     (:sigmoid, x -> :(log(1 / (1 + exp(-$x)))), x -> log(sigmoid(x)), [800, 1, -30, -700]),
+    (:sigmoid_complement, x -> :(log1p(-(1 / (1 + exp(-$x))))), x -> log(sigmoid(-x)), [800, 40, 34, 1, -30, -600]),
+    (:sigmoid_of_plus, x -> :(log1p(-(1 / (1 + exp($x))))), x -> log(sigmoid(x)), [600, 1, -34, -40, -800]),
 ]
 const POINTS = Dict((Float64, :far) => [5, 20, 34, 40, 700, 800, 0, -1, -40, -745, -800], (Float32, :far) => [5, 12, 16, 20, 80, 100, 0, -1, -40, -100],
     (Float64, :below) => [-1e-10, -1e-3, -1, -40, -745, -800], (Float32, :below) => [-1e-5, -1e-2, -1, -40, -100],
@@ -235,7 +237,7 @@ for T in (Float64, Float32)
             s = 1 / (1 + exp(-q[1]))
             lp::$T = log1p(-s) + 2 * log(1 / (1 + exp(-q[2])))
         end
-        # With dots the core computes it as it is written.
+        # The same with dots.
         @kernel $(here(:written_out_dotted))(q::$V) = begin
             lp::$T = sum(log1p.(-(1 ./ (1 .+ exp.(-q))))) + sum(log.(1 ./ (1 .+ exp.(-q))))
         end
@@ -494,12 +496,11 @@ end
     end
 end
 
-@testset "1 ./ (1 .+ exp.(-x)) loses digits as with Enzyme, $T" for T in (Float64, Float32)
-    # The value has lost them too: at 34 it is -33.96, and the slope 3% off.
-    enzyme = ad_value_and_gradient_kernel(of(:written_out_dotted, T), AutoEnzyme(); active = :q, want = :lp)
-    for x in (T === Float64 ? T[5, 20, 34, 36, 40, 700, 800, -5, -40] : T[5, 12, 15, 20, 80, 100, -5, -20]), simplify in (true, false)
-        (value, slopes), (their_value, their_slopes) = slope_of(:written_out_dotted, T; simplify)(T[x]), enzyme(T[x])
-        @test value === their_value && isapprox(slopes, their_slopes; rtol = 4eps(T), nans = true)
+@testset "1 ./ (1 .+ exp.(-x)) keeps its digits, $T" for T in (Float64, Float32)
+    for x in (T === Float64 ? T[5, 20, 34, 36, 40, 700, 800, -5, -40, -600] : T[5, 12, 15, 20, 80, 100, -5, -20, -80]), simplify in (true, false)
+        value, slopes = slope_of(:written_out_dotted, T; simplify)(T[x])
+        @test value ≈ T(-log1p(exp(big(x))) - log1p(exp(-big(x)))) rtol = 8eps(T)
+        @test only(slopes) ≈ T(1 - 2 / (1 + exp(-big(x)))) rtol = 8eps(T)
     end
 end
 

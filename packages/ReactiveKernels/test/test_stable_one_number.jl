@@ -339,4 +339,37 @@ end
         @test only(son_run(stable, s, [1e-300], [s, 1.0], (; s))) ≈ value(s) rtol = 1e-11
     end
 end
+
+# `prepare_into` divides by the exponential of a number in the loop that writes the
+# caller's array. That loop reads the exponent entry by entry, so a matrix stays out.
+@kernel son_into_plain(x, s) = begin
+    y = x ./ exp(s)
+end
+@kernel son_into_named(x, s) = begin
+    e = exp(s)
+    y = x ./ e
+end
+@kernel son_into_unit(x, s) = begin
+    y = x ./ (1.0 * exp(s))
+end
+@kernel son_into_shifted(x, s) = begin
+    y = (x .- 1.0) ./ exp(s)
+end
+@kernel son_into_sum(x, s) = begin
+    z = x + x
+    y = z ./ exp(s)
+end
+@testset "prepare_into, a division by the exponential, $name" for (name, kernel, numerator) in (
+        ("plain", son_into_plain, x -> x), ("named", son_into_named, x -> x), ("times 1", son_into_unit, x -> x),
+        ("of a shifted array", son_into_shifted, x -> x .- 1), ("of an undotted sum", son_into_sum, x -> x + x))
+    x = [1.0 2.0; 3.0 4.0]
+    for s in ([0.1 0.2; 0.3 0.4], 0.7)
+        w = prepare_into(kernel, x, s; want = :y)
+        y = fill(NaN, 2, 2)
+        @test w(y, x, s) === y
+        @test y ≈ numerator(x) ./ exp(s) rtol = 1e-13
+        # The loop is what this test is about: a number runs in it.
+        s isa Number && name != "times 1" && @test writes_directly(w)
+    end
+end
 end

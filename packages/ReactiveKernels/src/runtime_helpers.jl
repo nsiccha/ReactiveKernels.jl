@@ -70,7 +70,7 @@ end
 # The source emitters resolve a module or type from the captured object.
 # Unpack just the leading bindings generated above, leaving the authored
 # body and any ordinary Val arguments untouched.
-function _helper_unpack_scope(body, captures)
+Base.@nospecializeinfer function _helper_unpack_scope(body, @nospecialize(captures))
     Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block) || return body, captures
     fields = Pair{Symbol,Any}[]
     for binding in body.args[1].args

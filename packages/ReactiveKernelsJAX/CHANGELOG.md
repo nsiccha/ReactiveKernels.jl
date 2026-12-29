@@ -9,9 +9,6 @@
 - **Fixed:** `prepare_data` computes two kinds of helpers again that it has refused since 0.1.6: one that grows a
   vector, gives it a second name and grows it again (`w = v; push!(v, 7.0); length(w)`), and one that
   sorts or writes `collect(zip(a, b))`, which is a new vector.
-
-## 0.1.18
-
 - **Fixed, wrong value since 0.1.13:** where a branch replaces a number by `pi` or `ℯ` and the result
   meets a `Float32` number, as in `c = 2.0; if x[1] > 0; c = pi; end; c * x[1]`, the module computed in
   `Float64`, and Julia in `Float32`. `jax_source` refuses this again and names the way out,
@@ -65,6 +62,14 @@
 - **Fixed:** `jax_source` refuses `maximum`, `minimum`, `prod`, `dot`, `cumsum` and the transpose of a
   vector of rows (`Vector{Vector{Float64}}`). Julia compares or multiplies whole rows there. Most
   modules gave a wrong value from the numbers of all rows: `maximum(rows)` was the largest number.
+
+## 0.1.18
+
+- A Julia process that calls `jax_source` for many kernels now compiles the
+  printer once. Before, every further kernel compiled much of it again, which
+  took 0.6 to 0.8 s for a kernel of one operation and now takes a few hundredths
+  of a second. The first call still compiles the printer. The modules it
+  writes are unchanged.
 
 ## 0.1.17
 

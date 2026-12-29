@@ -2557,6 +2557,15 @@ function _js_broadcasted_with_keywords(ir, args, T)
     _JsBroadcast(_js_settle!(ir, _JsStruct(C, Any[f, keywords], C), "k"), Any[args[4:end]...], T)
 end
 
+# What a dotted logistic behind an undotted minus reads: `u` itself, which may be a dotted
+# call. Julia has no minus for a tuple.
+function _js_function_call(ir::_JsIR, ::typeof(_rw_negatable), args, T)
+    S = _js_type(only(args))
+    S isa Type && S !== Nothing || return nothing
+    S <: _RwNoMinus && _js_error(ir.fn.mod, "Julia has no `-` of a tuple; write `.-` for that of each entry")
+    typeintersect(S, _RwNoMinus) === Union{} ? only(args) : nothing
+end
+
 # An array known while translating (a `const` global), not a range.
 _js_static_array(x) = x isa AbstractArray && !(x isa AbstractRange)
 _js_holds_array(x) = _js_static_array(x) || (x isa Base.RefValue && _js_holds_array(x[])) ||

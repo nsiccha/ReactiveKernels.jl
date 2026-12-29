@@ -7,14 +7,20 @@
   gave wrong numbers without an error. This affected a field, a splat and a keyword before the `;`.
   A splat was affected also without a keyword, as in `f((v,)..., (v = [x, 3.0]; 1.0))`.
   Needs ReactiveKernels 0.2.441.
-
-## 0.1.21
-
 - `cpp_source` takes an input declared `AbstractVector{Float64}` as `Vector{Float64}`, and
   `AbstractMatrix{Float64}` as `Matrix{Float64}`, where `types` does not name it. It stopped before.
   A kernel can so take views in Julia, and its export needs no `types`. Where the element type
   or the number of dimensions is open, as in `Real` or `AbstractVector`, it still stops.
   `cpp_entry` and `cpp_data_split` do the same, and the split lists the type it took in `types`.
+
+## 0.1.21
+
+- `cpp_source`, `cpp_entry` and `cpp_header` refuse a `name` that C++ or the C library
+  already has, such as `double`, `size_t`, `round`, `gamma` or `index`. They returned a
+  source that the C++ compiler then refused. Names that only the headers of Eigen,
+  Boost, CBLAS or the FFT bring in, such as `time` or `link`, are refused only for a
+  source that includes them. `ProceduresCpp.cpp_function` refuses the types and macros
+  of the headers too. It still takes `round`, which is an overload there.
 
 ## 0.1.20
 

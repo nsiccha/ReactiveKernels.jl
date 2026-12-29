@@ -7,8 +7,9 @@ end
 
 # A zero-dimensional plate and a selected cell both call the scalar body
 # once. In particular an array returned by that body is the cell itself.
-function _jax_scalar_plate(ctx, op::_AuthoredPlateOp{K,A}, inputs) where {K,A}
-    body = op.kernel.plan
+Base.@nospecializeinfer function _jax_scalar_plate(ctx, @nospecialize(op::_AuthoredPlateOp), inputs)
+    A = _jax_atomic(op)
+    body = _jax_body(op)
     function argument(i, value)
         T = _jax_argument_type(value)
         if value.T isa _JaxCellRows
@@ -186,8 +187,8 @@ end
 
 # The arguments of a plate as its cells read them, and the shape each gives
 # the plate's domain.
-function _jax_cell_arguments(ctx, plate, inputs)
-    A = _plate_atomic(plate)
+Base.@nospecializeinfer function _jax_cell_arguments(ctx, @nospecialize(plate), inputs)
+    A = _jax_atomic(plate)
     args = [i in A ? v : _jax_numeric_tuple(v.T) ?
             _PyVal("jnp.stack(" * v.code * ")", Vector{eltype(v.T)}) :
             _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs)]

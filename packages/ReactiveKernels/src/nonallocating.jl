@@ -1168,18 +1168,28 @@ end
 # `promote_op` infers in the task's world (`Base.tls_world_age`), and in one
 # world the method tables, and so the answer for one signature, are fixed. Any
 # other world empties the table. Nothing is kept while Julia writes a package
-# image: the image would keep a world that is not the loaded process's.
+# image: the image would keep a world that is not the loaded process's. Nor in a
+# generated function's generator (`_keeps_results`).
 const _RETURN_TYPES = IdDict{Any,Any}()
 const _RETURN_TYPES_WORLD = Ref{UInt}(0)
 const _RETURN_TYPES_LOCK = ReentrantLock()
 const _RETURN_TYPES_LIMIT = 4096
+
+# Whether a table that a `ReentrantLock` guards may be read or extended here.
+# Not while Julia writes a package image, and not while a generated function's
+# generator runs, which prepares a law's endpoint (`_kernel_object_value_body`):
+# Julia refuses a task switch there, so a lock that another task holds cannot be
+# waited for. The generator failed instead, inference discarded its error and
+# typed the call `Any` (snag `source-call-gene-902d0ddd`). It also runs in its
+# method's world, not its caller's.
+_keeps_results() = ccall(:jl_generating_output, Cint, ()) == 0 && !_in_generator()
 
 # The world the calling task runs in.
 _task_world() = @static isdefined(Base, :tls_world_age) ? Base.tls_world_age() :
     ccall(:jl_get_tls_world_age, UInt, ())
 
 Base.@nospecializeinfer function _inferred_return_type(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    retained = ccall(:jl_generating_output, Cint, ()) == 0
+    retained = _keeps_results()
     world = _task_world()
     signature = Tuple{Core.Typeof(f), argtypes...}
     if retained

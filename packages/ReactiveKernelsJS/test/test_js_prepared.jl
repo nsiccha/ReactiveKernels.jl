@@ -61,6 +61,29 @@ end
 @kernel js_dot_div_unit(x::Vector{Float64}, s::Float64) = begin y = s ./ (1.0 .* exp.(x)) end
 @kernel js_dot_pow(x::Vector{Float64}) = begin y = exp.(x) .^ -2 end
 @kernel js_dot_sqrt(x::Vector{Float64}) = begin y = sqrt.(exp.(x)) end
+# The logistic function written out. A tuple has no undotted minus, so the type of `x` counts.
+@kernel js_dot_written(x::Vector{Float64}) = begin y = log.(1 ./ (1 .+ exp.(-x))) end
+@kernel js_dot_written_minus(x::Vector{Float64}) = begin y = log1p.(-(1 ./ (1 .+ exp.(x)))) end
+@kernel js_dot_written_minus_of_minus(x::Vector{Float64}) = begin y = log1p.(-(1 ./ (1 .+ exp.(-x)))) end
+@kernel js_dot_written_minus_of_dotted_minus(x::Vector{Float64}) = begin y = log1p.(-(1 ./ (1 .+ exp.(.-x)))) end
+@kernel js_dot_written_minus_named(x::Vector{Float64}) = begin
+    p = 1 ./ (1 .+ exp.(1.0 .- 2.0 .* x))
+    y = log1p.(-p)
+end
+@kernel js_dot_written_minus_whole(x::Vector{Int64}) = begin y = log1p.(-(1 ./ (1 .+ exp.(-x)))) end
+# The types of the recipe's names do not tell what `u` is; the printer knows.
+@kernel js_dot_written_minus_unknown(x::Vector{Float64}) = begin
+    y = begin
+        u, v = (2.0 .* x, 1.0)
+        log1p.(-(1 ./ (1 .+ exp.(u)))) .* v
+    end
+end
+@kernel js_written_minus_tuple(a::Float64, b::Float64) = begin
+    y = begin
+        q = (a, b)
+        sum(log1p.(-(1 ./ (1 .+ exp.(q)))))
+    end
+end
 # The other routes a broadcast takes: a matrix, a reduction, and plate cells
 # over numbers and over ragged rows.
 @kernel js_dot_matrix(m::Matrix{Float64}, s::Float64) = begin y = s .* (1 .- exp.(m)) end
@@ -102,6 +125,13 @@ const DOTTED = [
     (:js_dot_log_unit, "_rk_log_unit_of", [(DOTTED_X,)]),
     (:js_dot_log1p, "_rk_log1p_of", [(DOTTED_X,)]),
     (:js_dot_log1p_neg, "_rk_log1p_neg_of", [(DOTTED_X,)]),
+    (:js_dot_written, "_rk_log_sigmoid", [(DOTTED_X,)]),
+    (:js_dot_written_minus, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
+    (:js_dot_written_minus_of_minus, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
+    (:js_dot_written_minus_of_dotted_minus, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
+    (:js_dot_written_minus_named, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
+    (:js_dot_written_minus_whole, "_rk_log1m_sigmoid", [([-40, -1, 0, 3],)]),
+    (:js_dot_written_minus_unknown, "_rk_log1m_sigmoid", [(DOTTED_X,)]),
     (:js_dot_log_one_minus, "_rk_log_one_minus_of", [(DOTTED_X,)]),
     (:js_dot_log_one_plus, "_rk_log_one_plus_of", [(DOTTED_X,)]),
     (:js_dot_log_add, "_rk_log_add_of", [(DOTTED_X,)]),
@@ -272,6 +302,16 @@ end
         @test occursin(Regex(helper * "\\b"), code) == simplify
         source = ReactiveKernels.js_source(native)
         NODE ? check_against(native, source, :kernel, cases) : @test_skip "no node on the PATH"
+    end
+
+    @testset "a written logistic whose operand's type the recipe does not tell" begin
+        native = prepare(js_dot_written_minus_unknown; want = :y)
+        @test native([-20.0]) == [-40.0]        # `-Inf` as written
+        source = ReactiveKernels.js_source(js_dot_written_minus_unknown; name = :kernel, want = :y)
+        NODE ? check_against(native, source, :kernel, [(DOTTED_X,), ([-20.0],)]) : @test_skip "no node on the PATH"
+        # Julia has no minus for a tuple, and the module does not get one.
+        @test_throws MethodError prepare(js_written_minus_tuple; want = :y)(0.5, 1.0)
+        @test_throws "no `-` of a tuple" ReactiveKernels.js_source(js_written_minus_tuple; want = :y)
     end
 
     @testset "a prepared kernel's module holds its bound data" begin

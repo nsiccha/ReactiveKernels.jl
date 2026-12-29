@@ -376,9 +376,8 @@ function _jax_sharing_defaults(names, given, defaults, callee, returned, memo)
 end
 # `o.f(a)` of `f(u; b = u)`: the call does not show that `b` is `u`, so `b` lacks what `f`
 # writes into `u`. `given` are the keywords that the call has.
-function _jax_check_left_out(ctx, f, given)
-    known = (:defaults_left_out, f, sort!(collect(Symbol, given)))
-    left = get!(ctx.mod.helper_names, known) do
+Base.@nospecializeinfer function _jax_check_left_out(ctx, @nospecialize(f), given)
+    left = _jax_fact!(ctx.mod.helper_names, f, :defaults_left_out, sort!(collect(Symbol, given))) do @nospecialize(f)
         memo, returned = _jax_written_arguments(ctx), _AnyTable()
         for (names, body, mod, vararg, captures, _, defaults) in _jax_recorded_sources(f)
             !vararg && !isempty(defaults) && _jax_writes_arguments(f, memo) || continue
@@ -607,7 +606,7 @@ struct _JaxLooped
     position::Union{Nothing,Symbol}
 end
 _jax_called(callee, ex) = Meta.isexpr(ex, :call) ? callee(ex.args[1]) : nothing
-_jax_numbers(f) = f === enumerate || f === pairs
+Base.@nospecializeinfer _jax_numbers(@nospecialize(f)) = f === enumerate || f === pairs
 function _jax_looped_arrays!(arrays, callee, variable, over, place = ())
     f = _jax_called(callee, over)
     splat = Meta.isexpr(over, :call) && _any_of(a -> Meta.isexpr(a, :...), over.args)
@@ -810,7 +809,7 @@ const _JAX_CALLING_NONE = (identity, tuple, NamedTuple, merge, getfield, getprop
                            isa, ===, !==, ==, !=, isequal, <, <=, >, >=)
 # Whether the call of `f` hands no array to a function that it is given. One of Base with
 # one argument, `sum(c)`, has no array to give to it.
-_jax_calls_none(f, arguments) = _any_of(g -> g === f, _JAX_CALLING_NONE) ||
+Base.@nospecializeinfer _jax_calls_none(@nospecialize(f), arguments) = _any_of(g -> g === f, _JAX_CALLING_NONE) ||
     f isa Function && length(arguments) == 1 && !Meta.isexpr(arguments[1], (:parameters, :kw, :...)) &&
     _parentmodule(f) in (Base, Core) && f !== map && f !== foreach
 # Whether the value of `ex` may be a function or hold one, by its spelling.
@@ -843,11 +842,28 @@ function _jax_holds_function(ex, hidden::Set{Symbol}, shown::Set{Symbol}, callee
     given = Int[k for (k, a) in enumerate(filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])) if holds(a)]
     _jax_returns_function(returned, f, given)
 end
-_jax_has_source(returned, f) = f isa Function && !(f isa _JaxLambda) &&
-    get!(() -> !isempty(_jax_recorded_sources(f)), returned, (f, :source))
+# A fact about the function `f`, as a key of `returned`. The type of a tuple `(f, :source)`
+# has that of `f` in it, and so has a closure that captures `f`: looking either up would be
+# compiled again for every function that a kernel calls. This key is of one type, and
+# `_jax_fact!` gives `f` to `make`, which takes it `@nospecialize`.
+struct _JaxFact
+    f::Any
+    what::_AnyKey
+end
+Base.@nospecializeinfer _jax_fact(@nospecialize(f), what...) = _JaxFact(f, _AnyKey(what))
+Base.hash(k::_JaxFact, h::UInt) = hash(k.what, hash(objectid(k.f), h))
+Base.:(==)(a::_JaxFact, b::_JaxFact) = a.f === b.f && a.what == b.what
+Base.isequal(a::_JaxFact, b::_JaxFact) = a == b
+Base.@nospecializeinfer function _jax_fact!(make, returned::_AnyTable, @nospecialize(f), what...)
+    key = _JaxFact(f, _AnyKey(what))
+    haskey(returned, key) || (returned[key] = make(f))
+    returned[key]
+end
+Base.@nospecializeinfer _jax_has_source(returned, @nospecialize(f)) = f isa Function && !(f isa _JaxLambda) &&
+    _jax_fact!((@nospecialize(f)) -> !isempty(_jax_recorded_sources(f)), returned, f, :source)::Bool
 # Whether `f`, given functions at the positions `given`, may return a function.
-function _jax_returns_function(returned, f, given)
-    key = (f, :returns_function, given)
+Base.@nospecializeinfer function _jax_returns_function(returned, @nospecialize(f), given)
+    key = _jax_fact(f, :returns_function, given)
     haskey(returned, key) && return returned[key]
     returned[key] = false
     returned[key] = _any_of(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
@@ -957,7 +973,7 @@ _jax_stores_or_calls(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
     (_jax_dotted_store(ex) || (ex.head === :call || Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)) && _jax_names_writer(ex.args[1]) ||
      (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && Meta.isexpr(ex.args[1], :ref) ||
      any(_jax_stores_or_calls, ex.args))
-_jax_names_writer(f) = !(f isa Symbol && Base.isoperator(f))
+Base.@nospecializeinfer _jax_names_writer(@nospecialize(f)) = !(f isa Symbol && Base.isoperator(f))
 function _jax_all_symbols!(names, ex)
     ex isa Symbol && push!(names, ex)
     ex isa Expr && _each(a -> _jax_all_symbols!(names, a), ex.args)
@@ -1377,7 +1393,7 @@ function _jax_end_collections!(w, looped)
     end
     _jax_names_prune!(w)
 end
-_jax_loop_range_call(f) = _any_of(g -> g === f, (:, eachindex, axes, Base.OneTo))
+Base.@nospecializeinfer _jax_loop_range_call(@nospecialize(f)) = _any_of(g -> g === f, (:, eachindex, axes, Base.OneTo))
 # The variables of a loop that have another value in each pass.
 function _jax_counting!(found, callee, variable, over)
     Meta.isexpr(over, :call) || return found
@@ -1535,7 +1551,7 @@ function _jax_target_values!(found, target, value)
     found
 end
 # The element of `over` at the step `k` of a loop, and the steps.
-function _jax_loop_step(f, over, k)
+Base.@nospecializeinfer function _jax_loop_step(@nospecialize(f), over, k)
     f === eachcol && return Expr(:call, QuoteNode(view), over.args[2], :(:), k),
         Expr(:call, QuoteNode(axes), over.args[2], 2)
     f === eachrow && return Expr(:call, QuoteNode(view), over.args[2], k, :(:)),
@@ -2204,8 +2220,8 @@ function _jax_names_closure!(w, bound, body, elements = Dict{Symbol,Vector{_JaxL
 end
 # The fields of its argument `k` that `f` may read as they were at the call,
 # `nothing` for any. `d = cache.work` whose next use is `d .= x` reads none.
-function _jax_read_fields(returned, f, k)
-    get!(returned, (f, :reads, k)) do
+Base.@nospecializeinfer function _jax_read_fields(returned, @nospecialize(f), k)
+    _jax_fact!(returned, f, :reads, k) do @nospecialize(f)
         sources = f isa Function ? _jax_recorded_sources(f) : ()
         isempty(sources) && return nothing
         fields = Set{Any}()
@@ -2293,7 +2309,7 @@ end
 _jax_without(ex, part) = ex == part ? nothing :
     ex isa Expr ? Expr(ex.head, Any[_jax_without(a, part) for a in ex.args]...) : ex
 # The `init` of `foldl((held, x) -> ..., xs; init)`.
-function _jax_fold_start(f, arguments)
+Base.@nospecializeinfer function _jax_fold_start(@nospecialize(f), arguments)
     any(g -> g === f, (foldl, foldr, reduce)) || return nothing
     for a in arguments, item in (Meta.isexpr(a, :parameters) ? a.args : Any[a])
         item === :init && return item
@@ -2473,7 +2489,7 @@ function _jax_names_call!(w::_JaxNamesPass, ex, call = ex)
         _jax_names_put!(w, call, f, positional, _jax_given_keywords(arguments))
     # A field that `f` writes through a view: its translation hands none back.
     _jax_returned_arguments!(w.returned, f, w.memo)
-    for (k, field, container) in get(_jax_function_facts(w.returned), (f, :fields), ())
+    for (k, field, container) in get(_jax_function_facts(w.returned), _jax_fact(f, :fields), ())
         arg = k isa Int ? get(positional, k, nothing) : get(Dict(_jax_given_keywords(arguments)), k, nothing)
         arg === nothing && continue
         a, path = _jax_store_path(arg)
@@ -2531,7 +2547,7 @@ end
 
 # The steps to the entries of argument `k` that `f` may give other values (`nothing`
 # for any), and whether every such store needs an entry that can share memory.
-_jax_stored_at(returned, f, k, memo) = get!(returned, (f, :stored_at, k)) do
+Base.@nospecializeinfer _jax_stored_at(returned, @nospecialize(f), k, memo) = _jax_fact!(returned, f, :stored_at, k) do @nospecialize(f)
     found = Set{Any}()
     for (names, stored, vararg) in _jax_stores_made(returned, f, memo)
         k <= length(names) - vararg ? union!(found, stored[names[k]]) : vararg && push!(found, (nothing, false))
@@ -2564,14 +2580,14 @@ function _jax_replacing_first(steps)
     isempty(steps) ? Any[nothing] : sort!(_unique(steps); by = at -> (unknown(at), at === nothing ? 0 : length(at), string(at)))
 end
 # For each recorded source of `f` its arguments, and what it stores into each.
-function _jax_stores_made(returned, f, memo)
+Base.@nospecializeinfer function _jax_stores_made(returned, @nospecialize(f), memo)
     returned = _jax_function_facts(returned)
-    haskey(returned, (f, :stores_made)) && return returned[(f, :stores_made)]
+    haskey(returned, _jax_fact(f, :stores_made)) && return returned[_jax_fact(f, :stores_made)]
     sources = _jax_recorded_sources(f)
     # A call of itself may store anywhere.
-    returned[(f, :stores_made)] = Any[(names, Dict{Symbol,Set{Any}}(n => Set{Any}(((nothing, false),)) for n in names), vararg)
+    returned[_jax_fact(f, :stores_made)] = Any[(names, Dict{Symbol,Set{Any}}(n => Set{Any}(((nothing, false),)) for n in names), vararg)
                                       for (names, _, _, vararg, _) in sources]
-    returned[(f, :stores_made)] = _vector(Any, sources) do (names, body, mod, vararg, captures)
+    returned[_jax_fact(f, :stores_made)] = _vector(Any, sources) do (names, body, mod, vararg, captures)
         reached = Dict{Symbol,Set{Any}}(n => Set{Any}() for n in names)
         _jax_complete_writes(body, names, _jax_source_callee(mod, captures); live = names, memo, returned, reached)
         # After `if c; b = copy(b); end` a store into `b` is one into the caller's array, or not.
@@ -2603,7 +2619,7 @@ end
 # The stores that a call makes through function values: the local function that it
 # calls, and those that it is given, which may be called with any of its other
 # arguments. The translation of a function that has no name hands no array back.
-function _jax_names_function_stores!(w, call, head, f, arguments, closure)
+Base.@nospecializeinfer function _jax_names_function_stores!(w, call, head, @nospecialize(f), arguments, closure)
     closure === nothing && _jax_calls_none(f, arguments) && return
     unseen, found, by = Any[], Set{Symbol}(), Int[]
     for (k, a) in enumerate(arguments)
@@ -2993,8 +3009,8 @@ function _jax_note_call!(s, ex)
 end
 # The positions of the arguments into which `f` puts nothing but numbers and new arrays,
 # each once.
-_jax_puts_new(returned, f, count, memo) = get!(returned, (f, :puts_new, count)) do
-    returned[(f, :puts_new, count)] = Int[]
+Base.@nospecializeinfer _jax_puts_new(returned, @nospecialize(f), count, memo) = _jax_fact!(returned, f, :puts_new, count) do @nospecialize(f)
+    returned[_jax_fact(f, :puts_new, count)] = Int[]
     _jax_has_source(returned, f) || return Int[]
     new = collect(1:count)
     for (names, s) in _jax_sources_of(returned, f, memo)
@@ -3013,9 +3029,9 @@ _jax_new_put(s, v) = Meta.isexpr(v, :...) ? _jax_own_entries(s, v.args[1]) >= 2 
     _jax_fresh_value(s, v)
 # The sources of `f` with what each says of its values: `(names, values)`, where
 # `values` is `nothing` while those are being made.
-function _jax_sources_of(returned, f, memo)
+Base.@nospecializeinfer function _jax_sources_of(returned, @nospecialize(f), memo)
     returned = _jax_function_facts(returned)
-    key = (f, :source_values)
+    key = _jax_fact(f, :source_values)
     haskey(returned, key) && return returned[key]
     records = _jax_recorded_sources(f)
     returned[key] = Any[(first(r), nothing) for r in records]
@@ -3041,8 +3057,8 @@ function _jax_puts_entries(s, a)
     f = a isa Union{Symbol,GlobalRef,QuoteNode} ? _jax_known_head(s, a) : nothing
     f isa Function ? _jax_may_put(s.returned, f) : true
 end
-_jax_may_put(returned, f) = get!(returned, (f, :may_put)) do
-    returned[(f, :may_put)] = false
+Base.@nospecializeinfer _jax_may_put(returned, @nospecialize(f)) = _jax_fact!(returned, f, :may_put) do @nospecialize(f)
+    returned[_jax_fact(f, :may_put)] = false
     # A kernel's operation is a callable without a name, and writes into no argument.
     _jax_has_source(returned, f) || return f isa Function && endswith(String(_nameof(f)), "!")
     # What the functions that it is given put there is for its callers to see.
@@ -3061,23 +3077,23 @@ function _jax_put_entries(returned, ex, callee, own = ())
     _any_of(a -> _jax_put_entries(returned, a, callee, own), _jax_tuple_items(ex))
 end
 # Whether `f` calls a function that its own source does not name.
-_jax_calls_given(returned, f) = get!(returned, (f, :calls_given)) do
+Base.@nospecializeinfer _jax_calls_given(returned, @nospecialize(f)) = _jax_fact!(returned, f, :calls_given) do @nospecialize(f)
     _any_of(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         _jax_calls_unnamed(body, _jax_source_callee(mod, captures))
     end
 end
 # The positions of the arguments that `f` calls, or gives to a function that calls them.
-function _jax_called_positions(returned, f)
+Base.@nospecializeinfer function _jax_called_positions(returned, @nospecialize(f))
     _any_of(g -> g === f, _JAX_CALLING_FIRST) && return [1]
     _jax_has_source(returned, f) || return Int[]
-    haskey(returned, (f, :called)) && return returned[(f, :called)]
-    returned[(f, :called)] = Int[]
+    haskey(returned, _jax_fact(f, :called)) && return returned[_jax_fact(f, :called)]
+    returned[_jax_fact(f, :called)] = Int[]
     found = Int[]
     for (names, body, mod, _, captures) in _jax_recorded_sources(f)
         callee = _jax_source_callee(mod, captures)
         append!(found, findall(n -> _jax_calls_name(returned, body, n, callee), names))
     end
-    returned[(f, :called)] = _unique(found)
+    returned[_jax_fact(f, :called)] = _unique(found)
 end
 function _jax_calls_name(returned, ex, n, callee)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return false
@@ -3106,14 +3122,14 @@ const _JAX_NEW_VALUES = (_JAX_SHAPE_READERS..., +, -, *, /, \, ^, %, ÷, div, re
     range, LinRange, ==, !=, <, <=, >, >=, !, ===, !==, isless, isequal, exp, exp2, exp10, expm1, log, log2, log10, log1p, sqrt,
     cbrt, abs, abs2, sign, floor, ceil, round, trunc, inv, hypot, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh,
     any, all, count, argmax, argmin, findfirst, isnan, isfinite, isinf, iseven, isodd)
-_jax_new_value(f, count) = f isa Type ? f <: Number : _any_of(g -> g === f, _JAX_NEW_VALUES) &&
+Base.@nospecializeinfer _jax_new_value(@nospecialize(f), count) = f isa Type ? f <: Number : _any_of(g -> g === f, _JAX_NEW_VALUES) &&
     !(count == 1 && _any_of(g -> g === f, (+, *)) || count > 1 && _any_of(g -> g === f, (argmax, argmin)))
 # Functions whose result is a new array or list with entries of the arguments.
 const _JAX_COPIES = (copy, deepcopy, collect, vcat, hcat, reverse, repeat, filter, sort, unique, cumsum, cumprod, permutedims,
     circshift, merge)
-_jax_copies(f) = f isa Type ? f <: Union{Array,Tuple} : _any_of(g -> g === f, _JAX_COPIES)
+Base.@nospecializeinfer _jax_copies(@nospecialize(f)) = f isa Type ? f <: Union{Array,Tuple} : _any_of(g -> g === f, _JAX_COPIES)
 # Functions whose result has the entries of the first argument at other places.
-_jax_reshapes(f) = _any_of(g -> g === f, (vec, reshape, transpose, adjoint))
+Base.@nospecializeinfer _jax_reshapes(@nospecialize(f)) = _any_of(g -> g === f, (vec, reshape, transpose, adjoint))
 const _JAX_KNOWN_NAMES = (:end, :begin, :nothing, :undef, :missing, :pi, :π, :NaN, :Inf, :(:), _JAX_SOME_ENTRY)
 # Adds the names that the value of `ex` may share memory with to `found`, each with what
 # the value is of it, where `part` is asked of the value. `false` where the source does
@@ -3303,8 +3319,8 @@ function _jax_applied(s, head, given, part)
     all_found
 end
 # The same for a function with a recorded source: `(position of the argument, part)`.
-function _jax_result_parts(returned, f, count, part, memo)
-    key = (f, :result_parts, count, part)
+Base.@nospecializeinfer function _jax_result_parts(returned, @nospecialize(f), count, part, memo)
+    key = _jax_fact(f, :result_parts, count, part)
     haskey(returned, key) && return returned[key]
     returned[key] = nothing
     results, known = Set{Tuple{Int,_JaxPart}}(), false
@@ -3439,8 +3455,8 @@ _jax_own_put(s, v) = Meta.isexpr(v, :...) ? min(_jax_own_entries(s, v.args[1]), 
     min(_jax_put_level(s, v), _jax_list_level(_jax_own_entries(s, v)))
 _jax_put_level(s, v) = (shared = _jax_shared_names(s, v); shared === nothing || !isempty(shared[1]) ? 1 : isempty(shared[2]) ? 3 : 2)
 # The same of what `f` returns, where that of its arguments is `level`.
-_jax_own_returned(returned, f, memo, level) = get!(returned, (f, :own_entries, level)) do
-    returned[(f, :own_entries, level)] = min(1, level)
+Base.@nospecializeinfer _jax_own_returned(returned, @nospecialize(f), memo, level) = _jax_fact!(returned, f, :own_entries, level) do @nospecialize(f)
+    returned[_jax_fact(f, :own_entries, level)] = min(1, level)
     minimum(_jax_sources_of(returned, f, memo); init = 3) do (names, s)
         s === nothing && return min(1, level)
         s = _JaxSourceValues(s.callee, s.parameters, s.source, s.renamed, s.values, s.stored, s.inner, s.bound, s.unknown,
@@ -3663,8 +3679,8 @@ end
 # gives it a new array and `a`. `nothing` where the sources do not tell, as `f` does more
 # than call it. `once`: nor where it is called twice, as what it puts into a list is not
 # followed. `count` is that of the arguments: a method may fill in others.
-function _jax_given_on(returned, f, k, count, memo, once = false)
-    key = (f, :given_on, k, count, once)
+Base.@nospecializeinfer function _jax_given_on(returned, @nospecialize(f), k, count, memo, once = false)
+    key = _jax_fact(f, :given_on, k, count, once)
     haskey(returned, key) && return returned[key]
     returned[key] = nothing
     calls, found = Vector{Set{Tuple{Int,_JaxPart}}}[], false
@@ -3711,7 +3727,7 @@ function _jax_note_given!(calls, s, ex, once)
 end
 # The same for one call of `f` with `arguments`: these, or their entries, with their
 # positions.
-function _jax_given_here(w, f, k, arguments, once)
+Base.@nospecializeinfer function _jax_given_here(w, @nospecialize(f), k, arguments, once)
     _any_of(a -> Meta.isexpr(a, (:parameters, :kw, :...)), arguments) && return nothing
     on = _jax_given_on(w.returned, f, k, length(arguments), w.memo, once)
     on === nothing && return nothing
@@ -3741,7 +3757,7 @@ function _jax_part_spelled(a, part)
 end
 # Whether it may matter to `f` that the entries of its argument `k` are different arrays:
 # it has more than one of them.
-_jax_takes_entries(returned, f, k) = get!(returned, (f, :takes_entries, k)) do
+Base.@nospecializeinfer _jax_takes_entries(returned, @nospecialize(f), k) = _jax_fact!(returned, f, :takes_entries, k) do @nospecialize(f)
     _any_of(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         callee = _jax_source_callee(mod, captures)
         k isa Symbol && return _jax_entry_reads(body, k, callee, names) > 1
@@ -3769,7 +3785,7 @@ end
 # Whether the indices are those of several entries, `r[1:2]`, or of several columns.
 _jax_several(indices) = _all_of(i -> _jax_written_slice(i) || Meta.isexpr(i, :vect), indices)
 # Whether `f` makes functions itself that write.
-_jax_makes_writers(returned, f, memo) = get!(returned, (f, :makes_writers)) do
+Base.@nospecializeinfer _jax_makes_writers(returned, @nospecialize(f), memo) = _jax_fact!(returned, f, :makes_writers) do @nospecialize(f)
     _any_of(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         callee = _jax_source_callee(mod, captures)
         !isempty(_jax_local_writers(body, callee, memo)) || !isempty(_jax_hidden_functions(body, callee, returned, ()))
@@ -3777,7 +3793,7 @@ _jax_makes_writers(returned, f, memo) = get!(returned, (f, :makes_writers)) do
 end
 # `f` takes several entries of a list or of a matrix, and gives them to functions that
 # write. The entries must be arrays of their own.
-function _jax_check_entries!(w, call, f, arguments, unseen)
+Base.@nospecializeinfer function _jax_check_entries!(w, call, @nospecialize(f), arguments, unseen)
     positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), arguments)
     for (k, a) in Tuple{Any,Any}[collect(enumerate(positional)); _jax_given_keywords(arguments)]
         a isa Union{Symbol,Expr} && !Meta.isexpr(a, :...) && !_jax_function_name(w, a) && _jax_takes_entries(w.returned, f, k) || continue
@@ -3827,7 +3843,7 @@ function _jax_only_called(ex, n, known)
         _all_of(a -> a === n ? head !== n && known(head) : _jax_only_called(a, n, known), arguments)
 end
 # The fields of its argument `k` that `f` names, `nothing` where it names the whole.
-_jax_named_fields(returned, f, k) = get!(returned, (f, :named_fields, k)) do
+Base.@nospecializeinfer _jax_named_fields(returned, @nospecialize(f), k) = _jax_fact!(returned, f, :named_fields, k) do @nospecialize(f)
     fields = Set{Symbol}()
     for (names, body, _, vararg, _) in _jax_recorded_sources(f)
         k > length(names) - vararg && return nothing
@@ -3849,7 +3865,7 @@ end
 # call names or has as its head, `(w -> ...)(a)`.
 _jax_head_writes(w, head) = head isa Symbol ? get(w.writers, head, Int[]) :
     Meta.isexpr(head, (:->, :function), 2) ? _jax_literal_writes(w, head) : Int[]
-_jax_literal_writes(w, f) = get!(w.returned, (:literal_writes, objectid(f), f)) do
+Base.@nospecializeinfer _jax_literal_writes(w, @nospecialize(f)) = get!(w.returned, (:literal_writes, objectid(f), f)) do
     _jax_parameters_written(_jax_parameters(f.args[1]), f.args[2], w.callee, w.memo, w.writers, w)
 end
 function _jax_parameters_written(parameters, body, callee, memo, writers, w = nothing)
@@ -3874,8 +3890,10 @@ _jax_path_root(a) = a isa Symbol ? a :
 _jax_function_name(w, a) = a isa Symbol ? haskey(w.functions, a) || haskey(w.writers, a) || w.callee(a) isa Function && !(a in w.known) :
     Meta.isexpr(a, (:->, :function)) || a isa Union{GlobalRef,QuoteNode} || Meta.isexpr(a, :.) && _jax_hidden_path(w, a)
 # Whether `f` may store into an argument.
-_jax_writes_arguments(f, memo, returned = nothing) =
-    _any_of(((names, _),) -> _any_of(k -> _jax_may_write(f, k, memo; perhaps = true, returned), eachindex(names)), _jax_recorded_sources(f))
+Base.@nospecializeinfer function _jax_writes_arguments(@nospecialize(f), memo, returned = nothing)
+    held = Ref{Any}(f)      # a closure over `f` would be of a type of its own for each
+    _any_of(((names, _),) -> _any_of(k -> _jax_may_write(held[], k, memo; perhaps = true, returned), eachindex(names)), _jax_recorded_sources(f))
+end
 # The functions in the argument `a` that write what they are given. `found` takes
 # `:shown` for a local one, `:lent` for one that this function was given and
 # `:named` for a named one; `unseen` takes the paths of those that are not shown.
@@ -3906,7 +3924,7 @@ function _jax_given_functions!(found, unseen, w, a)
 end
 # Whether the call `ex` of `f`, or of a local function, returns a function that
 # writes what it is given: `mk(2.0)`, given to another call without a name.
-function _jax_makes_writer(w, ex, f)
+Base.@nospecializeinfer function _jax_makes_writer(w, ex, @nospecialize(f))
     writes(v, callee, writers, hidden) = v isa Symbol ? haskey(writers, v) || v in hidden :
         Meta.isexpr(v, (:->, :function), 2) ? !isempty(_jax_parameters_written(_jax_parameters(v.args[1]), v.args[2], callee,
                                                                                w.memo, writers)) :
@@ -3972,7 +3990,7 @@ end
 
 # A call of a local function that this function was given. Its translation hands
 # back no array that it writes.
-function _jax_names_given_function!(w, f, positional)
+Base.@nospecializeinfer function _jax_names_given_function!(w, @nospecialize(f), positional)
     written = _jax_lambda_writes(w, f)
     for (n, a) in _zip(f.params, positional)
         n in written && _jax_names_lost_store!(w, a, n, true)
@@ -4018,7 +4036,7 @@ function _jax_lambda_writes(f::_JaxLambda, memo)
                        holders, stores = u -> _jax_unseen_stores(p -> _jax_path_type(n -> get(held, n, nothing), p), u, memo) !== :none)
 end
 # The function that a call's head names in the body of `f`, a captured one too.
-function _jax_lambda_callee(f)
+Base.@nospecializeinfer function _jax_lambda_callee(@nospecialize(f))
     around = _jax_source_callee(f.source_module, something(f.source_captures, (;)))
     function (head)
         k = head isa Symbol ? findfirst(==(head), f.capture_names) : nothing
@@ -4028,12 +4046,12 @@ end
 
 # What the types of translated values say about the functions in them. The
 # function that a value of the type `T` is, `nothing` for none.
-_jax_type_callee(T) = T isa _JaxCallable ? T.f :
+Base.@nospecializeinfer _jax_type_callee(@nospecialize(T)) = T isa _JaxCallable ? T.f :
     T isa DataType && T <: Function && Base.issingletontype(T) ? T.instance : nothing
-_jax_held_types(T) = T isa _JaxAggregate ? Any[v.T for v in T.fields] :
+Base.@nospecializeinfer _jax_held_types(@nospecialize(T)) = T isa _JaxAggregate ? Any[v.T for v in T.fields] :
     T isa DataType && T <: Union{Tuple,NamedTuple} && isconcretetype(T) ? Any[fieldtypes(T)...] : Any[]
-_jax_holds_functions(T) = _any_of(_jax_has_functions, _jax_held_types(T))
-_jax_has_functions(T) = _jax_type_callee(T) !== nothing || _jax_holds_functions(T)
+Base.@nospecializeinfer _jax_holds_functions(@nospecialize(T)) = _any_of(_jax_has_functions, _jax_held_types(T))
+Base.@nospecializeinfer _jax_has_functions(@nospecialize(T)) = _jax_type_callee(T) !== nothing || _jax_holds_functions(T)
 # The type at `path` from a name whose type `type` gives.
 function _jax_path_type(type, path)
     path isa Symbol && return type(path)
@@ -4075,7 +4093,7 @@ function _jax_unseen_stores(type, unseen::_JaxUnseen, memo)
     _any_of(g -> g === :handed, given) || return own
     unseen.named || unseen.head !== nothing && !(_jax_type_callee(type(unseen.head)) isa _JaxLambda) ? :handed : :kept
 end
-function _jax_type_stores(T, memo)
+Base.@nospecializeinfer function _jax_type_stores(@nospecialize(T), memo)
     f = _jax_type_callee(T)
     f isa _JaxLambda && return isempty(_jax_lambda_writes(f, memo)) ? :none : :kept
     f === nothing || return _jax_writes_arguments(f, memo) ? :handed : :none
@@ -4319,14 +4337,17 @@ end
 # `f(a, a)`: the function reads one array under two names. Where a store of `f`
 # through one of them would be missed under the other, the call says what they
 # share (`_JAX_SHARED_CALL`), and the function's own source is completed for it.
-function _jax_names_share!(w, call, f, positional, keywords)
+Base.@nospecializeinfer function _jax_names_share!(w, call, @nospecialize(f), positional, keywords)
     delete!(w.shared, call)
     together = Tuple{Symbol,Symbol}[]
     isempty(_jax_recorded_sources(f)) && return together
     _jax_returned_arguments!(w.returned, f, w.memo)
-    fields = get(_jax_function_facts(w.returned), (f, :fields), ())
-    written = Int[k for k in eachindex(positional)
-                  if _jax_may_write(f, k, w.memo; perhaps = true, w.returned) || _any_of(x -> first(x) == k, fields)]
+    fields = get(_jax_function_facts(w.returned), _jax_fact(f, :fields), ())
+    # A loop: the comprehension's condition would be a closure over `f`.
+    written = Int[]
+    for k in eachindex(positional)
+        (_jax_may_write(f, k, w.memo; perhaps = true, w.returned) || _any_of(x -> first(x) == k, fields)) && push!(written, k)
+    end
     isempty(written) && return together
     names = Any[a isa Expr ? _jax_names_part!(w, a, k) : a isa Symbol && a in w.known ? a : nothing
                 for (k, a) in enumerate(Any[positional; _vector(last, Any, keywords)])]
@@ -4347,7 +4368,7 @@ function _jax_names_share!(w, call, f, positional, keywords)
     _jax_names_prune!(w)
     together
 end
-_jax_writes_keyword(returned, f, n, memo) = get!(returned, (f, :writes_keyword, n)) do
+Base.@nospecializeinfer _jax_writes_keyword(returned, @nospecialize(f), n, memo) = _jax_fact!(returned, f, :writes_keyword, n) do @nospecialize(f)
     _any_of(_jax_recorded_sources(f)) do (_, body, mod, _, captures)
         callee = _jax_source_callee(mod, captures)
         !isempty(_jax_written_names(body, Set{Symbol}((n,)), callee, memo, _jax_local_writers(body, callee, memo)))
@@ -4380,9 +4401,9 @@ function _jax_shared_query(shared)
     end
     _jax_shared_key(shared)
 end
-function _jax_misses_shared(w, f, shared)
+Base.@nospecializeinfer function _jax_misses_shared(w, @nospecialize(f), shared)
     returned = _jax_function_facts(w.returned)
-    key = (f, :shared, Tuple(shared.keywords), string(_jax_shared_query(shared)))
+    key = _jax_fact(f, :shared, Tuple(shared.keywords), string(_jax_shared_query(shared)))
     # A recursive edge adds no store yet. Only callers that saw such an
     # unfinished answer need to reconsider a negative result. Independent
     # calls of the same helper can reuse both answers.
@@ -4395,7 +4416,7 @@ function _jax_misses_shared(w, f, shared)
     end
     open = get!(() -> Any[], returned, :open_shared)
     # One that gives itself more every time may miss a store.
-    count(k -> first(k) === f, open) > 5 && return true
+    count(k -> k.f === key.f, open) > 5 && return true
     returned[key] = nothing
     push!(open, key)
     missed = _any_of(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
@@ -4731,7 +4752,7 @@ function _jax_put_entries!(w, r, ex)
     end
 end
 # What the function `f` puts into the lists that it is given: `r[2] = r[1]`.
-function _jax_names_put!(w, call, f, positional, keywords)
+Base.@nospecializeinfer function _jax_names_put!(w, call, @nospecialize(f), positional, keywords)
     for (k, r) in enumerate(positional)
         r isa Symbol && r in w.known || continue
         for (j, part, places) in _jax_puts_shared(w.returned, f, k, length(positional), w.memo)
@@ -4771,7 +4792,7 @@ end
 # What `f` puts into its argument `k` that is no new array: `(position, part)` of an
 # argument, 0 for one that it makes and puts there twice, or `(name, part)` of a keyword.
 # Last, the places (`_jax_put_places`).
-_jax_puts_shared(returned, f, k, count, memo) = get!(returned, (f, :puts_shared, k, count)) do
+Base.@nospecializeinfer _jax_puts_shared(returned, @nospecialize(f), k, count, memo) = _jax_fact!(returned, f, :puts_shared, k, count) do @nospecialize(f)
     found = Set{Tuple{Union{Int,Symbol},_JaxPart,Vector{Any}}}()
     for (names, s) in _jax_sources_of(returned, f, memo)
         s !== nothing && length(names) == count || continue
@@ -4828,7 +4849,7 @@ function _jax_names_view(w::_JaxNamesPass, ex)
         any(g -> g === f, (view, transpose, adjoint)) && return true
         (any(g -> g === f, (vec, reshape, identity, float)) || f === (+) && length(ex.args) == 2) && return _jax_names_view(w, ex.args[2])
         f === nothing || _jax_returned_arguments!(w.returned, f, w.memo)
-        return get(_jax_function_facts(w.returned), (f, :view), false)
+        return get(_jax_function_facts(w.returned), _jax_fact(f, :view), false)
     end
     false
 end
@@ -4851,8 +4872,8 @@ function _jax_plus_view(w, a)
         l.kind in (:entry, :field) && any(o -> o.whole === l.whole && o.part in w.state.views, w.state.links)
     end
 end
-function _jax_plus_arguments(w, f)
-    get!(_jax_function_facts(w.returned), (f, :unary_plus)) do
+Base.@nospecializeinfer function _jax_plus_arguments(w, @nospecialize(f))
+    _jax_fact!(_jax_function_facts(w.returned), f, :unary_plus) do @nospecialize(f)
         indices = Int[]
         function visit(ex, names, callee)
             ex isa Expr && !(ex.head in (:inert, :quote)) || return
@@ -5346,7 +5367,7 @@ end
 _jax_own_position(i) = i === _JAX_SOME_ENTRY || Meta.isexpr(i, :call, 3) && _symbol_in(i.args[1], (:+, :-, :*)) &&
     _any_of(((a, b),) -> _jax_own_position(a) && !_jax_reads_name(b, _JAX_SOME_ENTRY), ((i.args[2], i.args[3]), (i.args[3], i.args[2])))
 # What a call of a function of one expression returns, spelled with its arguments.
-function _jax_called_value(w, ex, f)
+Base.@nospecializeinfer function _jax_called_value(w, ex, @nospecialize(f))
     definitions = _jax_local_definitions(w, ex.args[1])
     isempty(definitions) && f isa Function &&
         (definitions = Any[(names, body) for (names, body, _, vararg, _) in _jax_recorded_sources(f) if !vararg])
@@ -5379,9 +5400,9 @@ end
 # In `call(f, a) = f(a)` the result can be an array that f captures or
 # one of its arguments. Read the actual call for this question only. A
 # function's summary without its caller cannot name a captured array.
-function _jax_forwarded_call(w, f, args)
+Base.@nospecializeinfer function _jax_forwarded_call(w, @nospecialize(f), args)
     _jax_has_source(w.returned, f) || return nothing
-    positions = get!(w.returned, (f, :forwarded_call, length(args))) do
+    positions = _jax_fact!(w.returned, f, :forwarded_call, length(args)) do @nospecialize(f)
         sources = _jax_recorded_sources(f)
         length(sources) == 1 || return nothing
         names, body, _, vararg = only(sources)
@@ -5408,7 +5429,7 @@ function _jax_forwarded_call(w, f, args)
 end
 # A function with a recorded source may return its argument, a view of it or a
 # record that holds it. `field`: only this one of the result is meant.
-function _jax_returned_links(w, name, f, ex, field = nothing)
+Base.@nospecializeinfer function _jax_returned_links(w, name, @nospecialize(f), ex, field = nothing)
     positional = filter(a -> !Meta.isexpr(a, (:parameters, :kw)), ex.args[2:end])
     _any_of(a -> Meta.isexpr(a, :...), positional) && return _JaxLink[]
     # `same(a)` of `same(u) = u` is `a`.
@@ -5438,8 +5459,8 @@ end
 # A helper ends with its parameter, which it sometimes replaces by a fresh
 # array. Track that choice in the helper itself. Repeating the test in the
 # caller would read its operands a second time, possibly after a store.
-function _jax_keeps_argument(w, f, k, count)
-    get!(w.returned, (f, :keeps, k, count)) do
+Base.@nospecializeinfer function _jax_keeps_argument(w, @nospecialize(f), k, count)
+    _jax_fact!(w.returned, f, :keeps, k, count) do @nospecialize(f)
         sources = _jax_sources_of(w.returned, f, w.memo)
         length(sources) == 1 || return false
         names, s = only(sources)
@@ -5485,14 +5506,14 @@ end
 # `f` ends with that parameter, or with a call that gives it back, wherever it returns, and
 # never gives its name another value. What `f` stores into the array before that stays in it:
 # the caller has the array as the call left it under both names (`_jax_writeback!`).
-function _jax_gives_back(returned, f, memo, count)
-    key = (f, :gives_back, count)
+Base.@nospecializeinfer function _jax_gives_back(returned, @nospecialize(f), memo, count)
+    key = _jax_fact(f, :gives_back, count)
     haskey(returned, key) && return returned[key]::Int
     # A call of itself says nothing about what it returns.
     returned[key] = 0
     returned[key] = _jax_given_back(returned, f, memo, count)
 end
-function _jax_given_back(returned, f, memo, count)
+Base.@nospecializeinfer function _jax_given_back(returned, @nospecialize(f), memo, count)
     sources = _jax_has_source(returned, f) ? _jax_sources_of(returned, f, memo) : ()
     length(sources) == 1 && last(only(sources)) !== nothing && length(first(only(sources))) == count || return 0
     names, s = only(sources)
@@ -5603,7 +5624,7 @@ function _jax_local_links(w, name, ex, field = nothing)
 end
 # The same of a function that this one was given: what it reads around it has no
 # name here, so that it is the function itself that shares it.
-function _jax_given_function_links(w, name, f, ex)
+Base.@nospecializeinfer function _jax_given_function_links(w, name, @nospecialize(f), ex)
     inner = Symbol[f.params..., f.capture_names...]
     pass = _JaxNamesPass(_jax_lambda_callee(f), w.memo, inner, inner, _jax_all_symbols!(Set{Symbol}(inner), f.body), f.body; w.returned)
     _jax_names_statement!(pass, f.body, true)
@@ -5734,11 +5755,11 @@ function _jax_merged_links(w, name, records)
 end
 # `R(a, b)` of a struct holds its arguments, as `(; v = a, s = b)` does. A constructor may copy
 # or convert one, so no statement hands a store on.
-_jax_builds_record(f) = f isa Type && isstructtype(f) &&
+Base.@nospecializeinfer _jax_builds_record(@nospecialize(f)) = f isa Type && isstructtype(f) &&
     !(f <: Union{AbstractArray,AbstractDict,AbstractSet,Number,AbstractString,Tuple,NamedTuple,Function,Type})
 # Whether `R(a, b)` puts its arguments into the fields in their order, as the constructors that
 # Julia makes do. One that is written, `R(a, b) = new(b, a)`, may put them anywhere.
-function _jax_constructs_in_order(f)
+Base.@nospecializeinfer function _jax_constructs_in_order(@nospecialize(f))
     n = fieldcount(Base.unwrap_unionall(f))
     found = Method[m for m in methods(f) if m.nargs == n + 1 && !m.isva]
     news(m) = Any[x for ex in Base.uncompressed_ast(m).code if ex isa Expr for x in Any[ex; ex.args] if Meta.isexpr(x, :new)]
@@ -5746,7 +5767,7 @@ function _jax_constructs_in_order(f)
     !isempty(found) && _all_of(m -> m.line == found[1].line && m.file === found[1].file, found) &&
         _any_of(m -> !Base.hasgenerator(m) && (made = news(m); length(made) == 1 && in_order(made[1])), found)
 end
-function _jax_constructed_links(w, name, f, ex)
+Base.@nospecializeinfer function _jax_constructed_links(w, name, @nospecialize(f), ex)
     links, T = _JaxLink[], Base.unwrap_unionall(f)
     # Those that may have an array.
     fields = Symbol[fieldname(T, k) for k in 1:fieldcount(T) if !(fieldtype(T, k) isa Type && fieldtype(T, k) <: Union{Number,AbstractString,Symbol})]
@@ -5791,7 +5812,7 @@ end
 # it, and which field of the argument it is. `memo` is that of `_jax_may_write`,
 # which asks for these in turn: with one of its own, a function that calls itself
 # would be followed without end.
-function _jax_returned_arguments!(returned, f, memo)
+Base.@nospecializeinfer function _jax_returned_arguments!(returned, @nospecialize(f), memo)
     returned = _jax_function_facts(returned)
     haskey(returned, f) && return returned[f]
     # A call of itself adds none.
@@ -5817,8 +5838,8 @@ function _jax_returned_arguments!(returned, f, memo)
             result in found || push!(found, result)
         end
     end
-    returned[(f, :view)] = !isempty(views) && all(views)
-    returned[(f, :fields)] = unique(fields)
+    returned[_jax_fact(f, :view)] = !isempty(views) && all(views)
+    returned[_jax_fact(f, :fields)] = unique(fields)
     found
 end
 # Adds what the values of `body`, which `w` has walked, share with `names`.
@@ -6836,7 +6857,7 @@ function _jax_check_statement_stores(ctx::_JaxContext, p::Plan, recipe::Recipe, 
     # A store that has no spelling, `z = c ? y : w; z .+= 1`, may be one into `y`.
     lost = Set{Symbol}()
     _jax_each_added(completed) do a
-        if a.unseen !== nothing && !(recipe.op.f isa _KernelBranch)
+        if a.unseen !== nothing && !(getfield(recipe.op, :f) isa _KernelBranch)
             _each(n -> a.name in (n, _jax_caller_name(n)) && !(n in unsettled) && push!(unsettled, n), live)
             return
         end

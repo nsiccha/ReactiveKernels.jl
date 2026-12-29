@@ -10,6 +10,10 @@ include("run_files.jl")
     RunFiles.load(@__MODULE__, only(RunFiles.choose(
         ["test_stable_rewrites.jl:log(exp(u)) across statements",
          "test_stable_rewrites.jl:plate outputs and inline predictors",
+         "test_stable_rewrites.jl:the written logistic with dots",
+         "test_stable_rewrites.jl:the written logistic of a whole number",
+         "test_stable_rewrites.jl:the written logistic of a rational number",
+         "test_stable_rewrites.jl:the written logistic of a tuple",
          "test_stable_rewrites.jl:a block that ends by assigning a name"],
         ["test_stable_rewrites.jl"]; dir = @__DIR__)))
     # A write that another name for the array may see, between a value and its reader.

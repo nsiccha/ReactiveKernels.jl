@@ -41,7 +41,8 @@ An input declared `AbstractVector{Float64}` is exported as `Vector{Float64}`
 unless `types` says otherwise, and `AbstractMatrix{Float64}` as `Matrix{Float64}`.
 A wider type, such as `Real`, has to be named in `types`.
 An existing `Plan` can also be passed to `cpp_source`. `name` selects the C-linkage
-function name and must be a valid C identifier.
+function name and must be a valid C identifier that C++ and the headers of the
+source leave free: `cpp_source` refuses `double`, `size_t` and `round`.
 
 The same plan and arguments emit identical bytes across Julia processes,
 independent of earlier emissions. Generated names follow emission order.

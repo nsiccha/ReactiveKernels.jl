@@ -155,6 +155,7 @@ const _MATRIX_CORE_TESTS = (
     "test_type_selected_plate_cells.jl",
     "test_cell_exemplar_types.jl",
     "test_nested_source_inference.jl",
+    "test_generator_locks.jl",
     "test_authored_scan.jl",
     "test_scan_terminal_minima.jl",
     "test_scan_slice_demand.jl",
