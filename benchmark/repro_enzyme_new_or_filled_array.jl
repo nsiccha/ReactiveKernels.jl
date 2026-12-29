@@ -14,6 +14,13 @@
 # Enzyme's `dogfood` line gives these eight rows right on Julia 1.12
 # (`94ead067`, `noinline_replaced_calls`).
 #
+# All twelve rows, each run once on Julia 1.12.7 with `--check-bounds=yes`:
+# - registered Enzyme 0.13.240: the five rows of `one_step`, `two_steps` and
+#   `scaled` that need a longer array than the stored one stop with a
+#   `BoundsError` at the first entry past it. The other seven are right.
+# - the `dogfood` line at `ec4822d26`, with its own library: all are right.
+#   Which commit of that line is the first to have `scaled` right is not known.
+#
 # ReactiveKernels reaches this in `_ad_na_materialize_loop!`: a prepared
 # gradient is called with arrays of another length, or takes the arm of a
 # branch that did not run before (`test_nonallocating_gradient_lengths.jl`,
